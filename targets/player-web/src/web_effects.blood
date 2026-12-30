@@ -23,7 +23,11 @@ struct WebEffects {
     pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
     pcg_recipe_digest: str = ""
     pcg_auto_queued_count: u64 = 0u64
+    pcg_sync_cache: WebPcgSyncCache = WebPcgSyncCache {}
     // #endif pe-pcg
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
     ready: bool = false
 }
 
@@ -33,19 +37,49 @@ fn WebEffects.queue_pcg_scatter(mut fx: WebEffects, id: str, move plan: pe_pcg.G
 }
 
 /// Extracts & auto-queues compiled `GpuPcgPlan`s from `project.scene.recipes` (`pcg.*`,
-/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), keyed by deterministic
-/// recipe+terrain BLAKE3 digest so GPU scatter dispatches once per edit and remains idle otherwise.
+/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), gated by a zero-alloc
+/// view-only terrain + recipe cache and deterministic BLAKE3 digest so steady-state frames
+/// perform 0 Terrain clones, 0 recipe string clones, and 0 heap allocations.
 fn WebEffects.sync_project_pcg(
     mut fx: WebEffects,
     project: world.Project,
     terrain_override: Option<view world.Terrain> = .None,
 ) -> Result<u64, str> {
-    let terrain = match terrain_override {
-        .Some(t) => t.clone_terrain()
-        .None => project.game.terrain_or_default()
+    let recipes: view pe_codec.SortedMap<str> = project.scene.recipes
+    if recipes.is_empty() {
+        if !fx.pcg_recipe_digest.is_empty() || fx.pcg_sync_cache.valid {
+            if !fx.pcg_recipe_digest.is_empty() {
+                fx.pcg_recipe_digest.clear()
+                fx.pcg.clear_pending_recipes()
+            }
+            fx.pcg_sync_cache.invalidate()
+        }
+        return .Ok(0u64)
     }
     let water_y = project.game.environment.water_y
-    web_sync_recipes_pcg(mut fx.pcg, mut fx.pcg_recipe_digest, mut fx.pcg_auto_queued_count, project.scene.recipes, terrain, water_y)
+    let stamp = web_pcg_terrain_stamp(terrain_override, project.game.terrain, water_y)
+    if fx.pcg_sync_cache.matches(stamp, recipes) {
+        return .Ok(0u64)
+    }
+    match terrain_override {
+        .Some(t) => web_sync_recipes_pcg(
+            mut fx.pcg, mut fx.pcg_recipe_digest, mut fx.pcg_auto_queued_count,
+            mut fx.pcg_sync_cache, move stamp, recipes, t, water_y,
+        )
+        .None => match project.game.terrain {
+            .Some(t) => web_sync_recipes_pcg(
+                mut fx.pcg, mut fx.pcg_recipe_digest, mut fx.pcg_auto_queued_count,
+                mut fx.pcg_sync_cache, move stamp, recipes, t, water_y,
+            )
+            .None => {
+                let def_t = world.Terrain.default()
+                web_sync_recipes_pcg(
+                    mut fx.pcg, mut fx.pcg_recipe_digest, mut fx.pcg_auto_queued_count,
+                    mut fx.pcg_sync_cache, move stamp, recipes, def_t, water_y,
+                )
+            }
+        }
+    }
 }
 // #endif pe-pcg
 
@@ -86,7 +120,11 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #if pe-pcg
     fx.pcg.retire_all(mut d)
     fx.pcg_recipe_digest = ""
+    fx.pcg_sync_cache.invalidate()
     // #endif pe-pcg
+    // #if pe-vfx
+    fx.vfx.retire_all(mut d)
+    // #endif pe-vfx
 }
 
 fn WebEffects.precompile(
@@ -104,6 +142,16 @@ fn WebEffects.precompile(
         let _ = fx.sync_project_pcg(proj, .None)?
     }
     // #endif pe-pcg
+    // #if pe-vfx
+    if web_visible_vfx(plugins) is .Some(sim) {
+        let vframe = pe_plugin.FrameView.default()
+        vframe.restart = true
+        vframe.reset = true
+        fx.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, fx.vfx.last_depth_view_id)?
+        fx.vfx.active = false
+        fx.vfx.niagara_active = false
+    }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -174,6 +222,21 @@ fn WebEffects.prepare(
         fx.pcg.prepare(mut k.dev, .Some(rs.painter.plugin_frame_layout()))?
     }
     // #endif pe-pcg
+    // #if pe-vfx
+    let restart_vfx = !fx.vfx.active
+    fx.vfx.active = false
+    fx.vfx.niagara_active = false
+    if web_visible_vfx(plugins) is .Some(sim) {
+        let vframe = rs.painter.frame_view(rs.picture, restart_vfx)
+        vframe.alpha = alpha
+        vframe.restart = restart_vfx
+        vframe.origin = rs.picture.origin.truncate()
+        if vframe.time_seconds <= 0.0f32 {
+            vframe.time_seconds = if sim.tick > 0u32 { sim.tick.to_f32() * pe_vfx.VFX_DT } else { vframe.gpu_frame.to_f32() * vframe.dt }
+        }
+        fx.vfx.prepare(mut k.dev, rs.painter.plugin_frame_layout(), sim, vframe, fx.vfx.last_depth_view_id)?
+    }
+    // #endif pe-vfx
     fx.ready = true
     .Ok(())
 }
@@ -200,6 +263,11 @@ fn WebEffects.encode(
     // #if pe-destruction
     fx.debris.encode(point, ctx, mut e, mut d)
     // #endif pe-destruction
+    // #if pe-vfx
+    if fx.vfx.active {
+        fx.vfx.encode(point, mut e, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
+    }
+    // #endif pe-vfx
 }
 
 fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
@@ -221,6 +289,9 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
     // #if pe-pcg
     fx.pcg.check()?
     // #endif pe-pcg
+    // #if pe-vfx
+    if fx.vfx.active { fx.vfx.check()? }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -234,6 +305,14 @@ fn WebEffects.camera(
         }, false, .Some(seconds))?
     fx.check()
 }
+
+// #if pe-vfx
+fn web_visible_vfx(plugins: WebPluginSet) -> Option<view pe_vfx.VfxState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].vfx) else { return .None }
+    if pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
+}
+// #endif pe-vfx
 
 // #if pe-pcg
 priv fn web_pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {
@@ -278,9 +357,149 @@ priv fn web_pcg_j_range2(v: std.json.Value, key: str) -> Option<[f32; 2]> {
     if std.f32.is_finite(a) && std.f32.is_finite(b) && a <= b { .Some([a, b]) } else { .None }
 }
 
+priv struct WebPcgTerrainStamp {
+    form: u8 = 0u8
+    seed: u32 = 83u32
+    elevation_bits: u32 = 0u32
+    relief_bits: u32 = 0u32
+    wavelength_bits: u32 = 0u32
+    center0_bits: u32 = 0u32
+    center1_bits: u32 = 0u32
+    radius0_bits: u32 = 0u32
+    radius1_bits: u32 = 0u32
+    water_y_bits: u32 = 0u32
+    paths_len: u64 = 0u64
+    brushes_len: u64 = 0u64
+    field_cols: u64 = 0u64
+    field_rows: u64 = 0u64
+}
+
+priv fn web_pcg_landform_tag(f: world.Landform) -> u8 {
+    match f {
+        .Flat => 0u8
+        .Hills => 1u8
+        .Island => 2u8
+        .Valley => 3u8
+        .Void => 4u8
+    }
+}
+
+priv fn web_pcg_stamp_of_terrain(t: view world.Terrain, water_y: f32) -> WebPcgTerrainStamp {
+    let (fc, fr) = match t.field {
+        .Some(hf) => (hf.columns, hf.rows)
+        .None => (0u64, 0u64)
+    }
+    WebPcgTerrainStamp {
+        form: web_pcg_landform_tag(t.form)
+        seed: t.seed
+        elevation_bits: std.f32.to_bits(t.elevation)
+        relief_bits: std.f32.to_bits(t.relief)
+        wavelength_bits: std.f32.to_bits(t.wavelength)
+        center0_bits: std.f32.to_bits(t.center[0u64])
+        center1_bits: std.f32.to_bits(t.center[1u64])
+        radius0_bits: std.f32.to_bits(t.radius[0u64])
+        radius1_bits: std.f32.to_bits(t.radius[1u64])
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: t.paths.len()
+        brushes_len: t.brushes.len()
+        field_cols: fc
+        field_rows: fr
+    }
+}
+
+priv fn web_pcg_terrain_stamp(
+    terrain_override: Option<view world.Terrain>,
+    game_terrain: Option<world.Terrain>,
+    water_y: f32,
+) -> WebPcgTerrainStamp {
+    if terrain_override is .Some(t) { return web_pcg_stamp_of_terrain(t, water_y) }
+    if game_terrain is .Some(t) { return web_pcg_stamp_of_terrain(t, water_y) }
+    WebPcgTerrainStamp {
+        form: 0u8
+        seed: 83u32
+        elevation_bits: std.f32.to_bits(0.0f32)
+        relief_bits: std.f32.to_bits(1.65f32)
+        wavelength_bits: std.f32.to_bits(19.0f32)
+        center0_bits: std.f32.to_bits(0.0f32)
+        center1_bits: std.f32.to_bits(0.0f32)
+        radius0_bits: std.f32.to_bits(32.0f32)
+        radius1_bits: std.f32.to_bits(32.0f32)
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: 0u64
+        brushes_len: 0u64
+        field_cols: 0u64
+        field_rows: 0u64
+    }
+}
+
+priv fn web_pcg_stamp_eq(a: WebPcgTerrainStamp, b: WebPcgTerrainStamp) -> bool {
+    a.form == b.form
+        && a.seed == b.seed
+        && a.elevation_bits == b.elevation_bits
+        && a.relief_bits == b.relief_bits
+        && a.wavelength_bits == b.wavelength_bits
+        && a.center0_bits == b.center0_bits
+        && a.center1_bits == b.center1_bits
+        && a.radius0_bits == b.radius0_bits
+        && a.radius1_bits == b.radius1_bits
+        && a.water_y_bits == b.water_y_bits
+        && a.paths_len == b.paths_len
+        && a.brushes_len == b.brushes_len
+        && a.field_cols == b.field_cols
+        && a.field_rows == b.field_rows
+}
+
+priv struct WebPcgSyncCache {
+    valid: bool = false
+    stamp: WebPcgTerrainStamp = WebPcgTerrainStamp {}
+    recipes_total_len: u64 = 0u64
+    matched_keys: Vec<str> = []
+    matched_raws: Vec<str> = []
+}
+
+priv fn WebPcgSyncCache.invalidate(mut c: WebPcgSyncCache) {
+    c.valid = false
+    c.recipes_total_len = 0u64
+    c.matched_keys.clear()
+    c.matched_raws.clear()
+}
+
+priv fn WebPcgSyncCache.matches(
+    c: WebPcgSyncCache,
+    stamp: WebPcgTerrainStamp,
+    recipes: pe_codec.SortedMap<str>,
+) -> bool {
+    if !c.valid || c.recipes_total_len != recipes.len() || !web_pcg_stamp_eq(c.stamp, stamp) {
+        return false
+    }
+    let matched_i: u64 = 0u64
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        if !web_pcg_recipe_is_scatter_candidate(k, r) { continue }
+        if matched_i >= c.matched_keys.len()
+            || c.matched_keys[matched_i] != k
+            || c.matched_raws[matched_i] != r
+        {
+            return false
+        }
+        matched_i += 1u64
+    }
+    matched_i == c.matched_keys.len()
+}
+
+priv fn web_pcg_str_has_non_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return true }
+    }
+    false
+}
+
 priv fn web_pcg_recipe_is_scatter_candidate(key: str, raw: str) -> bool {
     if key.starts_with("pcg.") || key.starts_with("geometry.scatter.") {
-        return !raw.trim().is_empty()
+        return web_pcg_str_has_non_ws(raw)
     }
     if key.starts_with("geometry.output.") {
         return raw.contains("\"kind\":\"pcg\"") || raw.contains("\"kind\": \"pcg\"")
@@ -421,6 +640,8 @@ priv fn web_sync_recipes_pcg(
     mut pcg: pe_pcg.PcgScatterPresentation,
     mut last_digest: str,
     mut auto_queued_count: u64,
+    mut cache: WebPcgSyncCache,
+    move stamp: WebPcgTerrainStamp,
     recipes: pe_codec.SortedMap<str>,
     terrain: world.Terrain,
     water_y: f32,
@@ -430,10 +651,10 @@ priv fn web_sync_recipes_pcg(
             last_digest = ""
             pcg.clear_pending_recipes()
         }
+        cache.invalidate()
         return .Ok(0u64)
     }
-    let matched_keys = Vec.new<str>()
-    let matched_raws = Vec.new<str>()
+    let matched_indices = Vec.new<u64>()
     let h = pe_codec.Blake3Hasher.new()
     h.update_str("pe.pcg.auto_queue.v1")
     h.update_u32_le(terrain.seed)
@@ -443,35 +664,90 @@ priv fn web_sync_recipes_pcg(
     for i in 0u64..recipes.len() {
         let .Some(k) = recipes.key_at(i) else { continue }
         let .Some(r) = recipes.val_at_view(i) else { continue }
-        let ks = k.to_owned()
-        let rs = r.to_owned()
-        if !web_pcg_recipe_is_scatter_candidate(ks, rs) { continue }
-        h.update_str(ks)
-        h.update_str(rs)
-        matched_keys.push(move ks)
-        matched_raws.push(move rs)
+        if !web_pcg_recipe_is_scatter_candidate(k, r) { continue }
+        h.update_str(k)
+        h.update_str(r)
+        matched_indices.push(i)
     }
-    if matched_keys.is_empty() {
+    if matched_indices.is_empty() {
         if !last_digest.is_empty() {
             last_digest = ""
             pcg.clear_pending_recipes()
         }
+        cache.stamp = move stamp
+        cache.recipes_total_len = recipes.len()
+        cache.matched_keys.clear()
+        cache.matched_raws.clear()
+        cache.valid = true
         return .Ok(0u64)
     }
     let digest = h.finish_hex()
-    if digest == last_digest {
-        return .Ok(0u64)
-    }
     let queued: u64 = 0u64
-    for i in 0u64..matched_keys.len() {
-        if web_pcg_compile_recipe_plan(matched_keys[i], matched_raws[i], terrain, water_y) is .Some(plan) {
-            pcg.queue_plan(matched_keys[i], move plan)
-            queued += 1u64
+    if digest != last_digest {
+        for m in 0u64..matched_indices.len() {
+            let idx = matched_indices[m]
+            let .Some(k) = recipes.key_at(idx) else { continue }
+            let .Some(r) = recipes.val_at_view(idx) else { continue }
+            if web_pcg_compile_recipe_plan(k, r, terrain, water_y) is .Some(plan) {
+                pcg.queue_plan(k.to_owned(), move plan)
+                queued += 1u64
+            }
+        }
+        last_digest = move digest
+        auto_queued_count += queued
+    }
+    cache.stamp = move stamp
+    cache.recipes_total_len = recipes.len()
+    cache.matched_keys.clear()
+    cache.matched_raws.clear()
+    for m in 0u64..matched_indices.len() {
+        let idx = matched_indices[m]
+        if recipes.key_at(idx) is .Some(k) && recipes.val_at_view(idx) is .Some(r) {
+            cache.matched_keys.push(k.to_owned())
+            cache.matched_raws.push(r.to_owned())
         }
     }
-    last_digest = move digest
-    auto_queued_count += queued
+    cache.valid = true
     .Ok(queued)
+}
+
+test "B0-2 P1-5a: WebEffects.sync_project_pcg performs 0 heap allocations on steady-state frames" {
+    let game = world.Game.default("b02_web_pcg_gate", "B0-2 Web PCG Gate")
+    let ground = world.Terrain.default()
+    ground.form = .Flat; ground.water = .Dry
+    game.terrain = .Some(move ground)
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let fx = WebEffects {}
+
+    // 1. Empty recipes: 0 allocs on steady-state calls.
+    let override_t = world.Terrain.default()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    let a_empty = std.perf.heap_allocs()
+    for _ in 0u32..5u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("WebEffects empty-recipe sync allocs", std.perf.heap_allocs() - a_empty, 0u64)
+
+    // 2. Active PCG recipes: first sync queues plans; steady-state syncs allocate 0 bytes!
+    let _ = proj.scene.recipes.insert("pcg.trees",
+        r##"{"seed":77,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    let _ = proj.scene.recipes.insert("model.unrelated", r##"{"box":true}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady = std.perf.heap_allocs()
+    for _ in 0u32..10u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("WebEffects steady-state PCG sync allocs", std.perf.heap_allocs() - a_steady, 0u64)
+
+    // 3. Recipe edit or terrain change invalidates cache immediately and re-queues!
+    let _ = proj.scene.recipes.insert("pcg.trees",
+        r##"{"seed":88,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    override_t.seed = 444u32
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady2 = std.perf.heap_allocs()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    std.test.assert_eq("WebEffects post-edit steady-state allocs", std.perf.heap_allocs() - a_steady2, 0u64)
 }
 // #endif pe-pcg
 
@@ -577,3 +853,134 @@ test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 le
     let _ = dev.complete_fence(f3)
     assert dev.leases.live_count() == 0u64
 }
+
+// #if pe-vfx
+test "w13b5 WebEffects mounts live VfxPresentation for authored gpuSim vfx.Source with depth_view, multi-emitter .Opaque/.Translucent, and 0 leaked GPU leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("web_vfx_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let dummy_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+    let color_img = dev.create_image("web_vfx_color", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+    }) catch { _ => { assert false; return } }
+    let color_view = dev.create_image_view(color_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D,
+    }) catch { _ => { assert false; return } }
+    let depth_img = dev.create_image("web_vfx_depth", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+    }) catch { _ => { assert false; return } }
+    let depth_view = dev.create_image_view(depth_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH,
+    }) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let fx = WebEffects {}
+    // 1. Dormant WebEffects allocates 0 VFX GPU resources!
+    assert !fx.vfx.has_gpu() && !fx.vfx.active
+    let empty_plugins = WebPluginSet.new()
+    assert web_visible_vfx(empty_plugins) is .None
+    assert dev.leases.live_count() == base_leases
+
+    // 2. Author a multi-emitter GPU Niagara state (gpuSim:true sprite < 4096 + gpuSim:true 3D mesh < 4096).
+    let doc = pe_vfx.parse_json_str(r#"{"schema":1,"id":"web_multi_niagara","seed":9,"emitters":[{"id":"sparks_small","gpuSim":true,"capacity":512,"spawn":{"rate":600,"bursts":[{"time":0,"count":256}]},"shape":{"type":"sphere","radius":0.4},"init":{"life":1.5,"width":0.12,"velocity":[0,-4.0,0],"tint":[2.0,0.6,0.1,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.8,0]}],"render":[{"type":"sprite","blend":"add"}]},{"id":"shards_small","gpuSim":true,"capacity":256,"spawn":{"rate":200,"bursts":[{"time":0,"count":128}]},"shape":{"type":"sphere","radius":0.5},"init":{"life":1.5,"width":0.18,"velocity":[0,2.0,0],"tint":[0.8,0.7,0.6,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.8,0]}],"render":[{"type":"mesh","blend":"alpha"}]}]}"#) catch {
+        _ => { assert false; return }
+    }
+    let (clean_doc, gpu_mask) = pe_vfx.extract_and_strip_gpu_sim_mask(doc)
+    assert gpu_mask == 3u32
+    let compiled = pe_vfx.compile_doc(clean_doc, pe_vfx.cook_files_new()) catch {
+        _ => { assert false; return }
+    }
+    let bundle = pe_vfx.ProjectVfxBundle {
+        config: pe_vfx.VfxConfig.default()
+        compiled: move compiled
+        config_hash: [9u8; 32]
+        auto_instances: Vec.new<pe_vfx.VfxInstanceSpec>()
+        gpu_sim_mask: gpu_mask
+    }
+    let no_ids: [str; 0] = []
+    let vfx_state = pe_vfx.VfxState.from_bundle(move bundle, 9u32, no_ids)
+    assert vfx_state.runtime.particles.len() <= 2u64
+    let slots = WebPluginSlots.empty()
+    slots.vfx = .Some(std.Cow.new(pe_vfx.SimState {
+        vfx: move vfx_state
+        air_volumes: std.Cow.new(Vec.new<world.AirVolume>())
+    }))
+    let plugins = WebPluginSet.new()
+    plugins.order.push(5u64)
+    plugins.slots.push(move slots)
+
+    // 3. Extract via web_visible_vfx -> prepare -> encode (.PreCompute, .Opaque, .Translucent) -> check!
+    let .Some(sim_view) = web_visible_vfx(plugins) else { assert false; return }
+    let eye = pe_math.Vec3.new(4.0f32, 3.0f32, 5.0f32)
+    let target = pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let proj = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 128.0f32 / 72.0f32, 0.1f32)
+    let view_m = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+    let vframe = pe_plugin.FrameView.default()
+    vframe.clip = proj.mul_mat4(view_m)
+    vframe.eye = eye
+    vframe.screen = pe_math.Vec4.new(128.0f32, 72.0f32, 128.0f32, 72.0f32)
+    vframe.dt = pe_vfx.VFX_DT
+    vframe.tick = 1u32
+    vframe.gpu_frame = 1u32
+    assert fx.vfx.prepare(mut dev, frame_bgl, sim_view, vframe, fx.vfx.last_depth_view_id) is .Ok(())
+    assert fx.vfx.has_gpu() && fx.vfx.active && fx.vfx.niagara_count() == 2u64
+
+    let sctx = pe_render.PainterStageCtx {
+        stage: .PreCompute
+        frame_layout: frame_bgl
+        frame_group: dummy_bg
+        frame_buf
+        color_image: color_img
+        color_view
+        motion_view: color_view
+        depth_view
+        width: 128u32
+        height: 72u32
+        turn: 0u64
+        pass_ctx: pe_plugin.RenderPassCtx {
+            color_view_id: color_view.id
+            depth_view_id: depth_view.id
+            width: 128u32
+            height: 72u32
+            origin: pe_math.Vec3.zero()
+        }
+        path_shown: false
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.encode(.PreCompute, sctx, mut enc, mut dev)
+    fx.encode(.Opaque, sctx, mut enc, mut dev)
+    fx.encode(.Translucent, sctx, mut enc, mut dev)
+    assert fx.check() is .Ok(())
+    assert fx.vfx.last_depth_view_id == depth_view.id
+    assert fx.vfx.niagara_stages[0u64].stage.active_depth_view_id == depth_view.id
+    assert fx.vfx.niagara_stages[1u64].stage.active_depth_view_id == depth_view.id
+    assert (fx.vfx.niagara_stages[0u64].stage.last_flags & pe_vfx.NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    assert fx.vfx.draws_encoded == 2u64
+    let f1 = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    // 4. Clean teardown -> 0 leaked GPU leases!
+    fx.retire_all(mut dev)
+    assert !fx.vfx.has_gpu() && !fx.vfx.active
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == base_leases
+
+    let _ = dev.retire_resource(depth_view.lease)
+    let _ = dev.retire_resource(depth_img.lease)
+    let _ = dev.retire_resource(color_view.lease)
+    let _ = dev.retire_resource(color_img.lease)
+    let _ = dev.retire_resource(dummy_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
+    assert dev.leases.live_count() == 0u64
+}
+// #endif pe-vfx

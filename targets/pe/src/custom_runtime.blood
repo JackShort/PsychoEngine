@@ -176,3 +176,71 @@ fn PlayerFiles.add_runtime_sources(
     }
     .Ok(())
 }
+
+test "B0-2 P0-BUILD: custom_runtime strips all optional // #if pe-* plugin blocks and PLAYER_NEEDS excludes pe.ffi.codecs" {
+    // 1. PLAYER_NEEDS must NEVER include author-only `pe.ffi.codecs`.
+    for i in 0u64..PLAYER_NEEDS.len() {
+        assert PLAYER_NEEDS[i] != "pe.ffi.codecs"
+    }
+
+    // 2. `runtime_for_plugins` strips `pe-pcg`, `pe-terrain`, `pe-atmosphere`, `pe-vfx`,
+    //    `pe-deformer`, `pe-hair`, `pe-cloth`, `pe-fluids`, `pe-ocean`, `pe-destruction` cleanly
+    //    when absent, and preserves + remaps slots for linked plugins.
+    let sample = r#"struct Effects {
+    // #if pe-pcg
+    pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    // #endif pe-pcg
+    // #if pe-terrain
+    terrain: pe_terrain.TerrainPresentation = pe_terrain.TerrainPresentation {}
+    // #endif pe-terrain
+    // #if pe-atmosphere
+    atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    // #endif pe-atmosphere
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerPresentation = pe_deformer.DeformerPresentation {}
+    // #endif pe-deformer
+    // #if pe-hair
+    hair: pe_hair.HairPresentation = pe_hair.HairPresentation {}
+    // #endif pe-hair
+    active: bool = false
+}
+fn check(plugins: Linked) {
+    // #if pe-atmosphere
+    let _ = plugins.slots[0u64].atmosphere
+    // #endif pe-atmosphere
+    // #if pe-terrain
+    let _ = plugins.slots[0u64].terrain
+    // #endif pe-terrain
+    // #if pe-vfx
+    let _ = plugins.slots[0u64].vfx
+    // #endif pe-vfx
+}
+"#
+    let empty_world: [str; 0] = []
+    let .Ok(stripped_all) = runtime_for_plugins(sample, empty_world, false) else {
+        assert false; return
+    }
+    assert stripped_all.contains("struct Effects") && stripped_all.contains("active: bool = false")
+    assert !stripped_all.contains("pe_pcg.") && !stripped_all.contains("pe-pcg")
+    assert !stripped_all.contains("pe_terrain.") && !stripped_all.contains("pe-terrain")
+    assert !stripped_all.contains("pe_atmosphere.") && !stripped_all.contains("pe-atmosphere")
+    assert !stripped_all.contains("pe_vfx.") && !stripped_all.contains("pe-vfx")
+    assert !stripped_all.contains("pe_deformer.") && !stripped_all.contains("pe-deformer")
+    assert !stripped_all.contains("pe_hair.") && !stripped_all.contains("pe-hair")
+
+    // When `pe-atmosphere` (p0) and `pe-vfx` (p1) are linked, only those remain and slots remap!
+    let chosen: [str; 2] = ["pe-atmosphere", "pe-vfx"]
+    let .Ok(kept_some) = runtime_for_plugins(sample, chosen, false) else {
+        assert false; return
+    }
+    assert kept_some.contains("pe_atmosphere.AtmospherePresentation")
+    assert kept_some.contains("plugins.slots[0u64].p0")
+    assert !kept_some.contains("plugins.slots[0u64].atmosphere")
+    assert kept_some.contains("pe_vfx.VfxPresentation")
+    assert kept_some.contains("plugins.slots[0u64].p1")
+    assert !kept_some.contains("plugins.slots[0u64].vfx")
+    assert !kept_some.contains("pe_pcg.") && !kept_some.contains("pe_terrain.") && !kept_some.contains("pe_deformer.")
+}

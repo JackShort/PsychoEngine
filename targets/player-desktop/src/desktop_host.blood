@@ -33,7 +33,7 @@ fn LaunchSeed.select(mut s: LaunchSeed, value: std.json.Value, fallback: u32) ->
 }
 
 pub enum PlatformOp {
-    Reset { seed: u32, seat: u32, menu: bool }
+    Reset { seed: u32, seat: u32, menu: bool, level: str }
     Save { slot: str }
     Load { slot: str, replay: bool }
     Seek { tick: u32 }
@@ -66,7 +66,10 @@ pub fn build_ui_game_model(
     g.push("cameras",session.cameras)
     g.push("view",session.selected_camera)
     g.push("controller",std.json.Value.parse(devices.input.hub.controller_json()) catch { _=>std.json.Value.Null })
-    g.push("progress",std.json.Value.parse(session.progress.progress.book.status.text()) catch { _=>std.json.Value.Null })
+    let progress = if session.mode == "replay" || session.progress.foreign {
+        session.progress.progress.book.status.text()
+    } else { session.progress.progress.book.ui_text() }
+    g.push("progress",std.json.Value.parse(progress) catch { _=>std.json.Value.Null })
 
     if session.run is .Some(r) {
         refresh_view_value(mut session.view_state,r.module.state_json)
@@ -476,7 +479,7 @@ fn PlaySession.queue_launch(mut session: PlaySession, name: str, data: std.json.
     let current = 0u32
     if session.run is .Some(r) {
         current = r.state.player
-        if r.template() is .Some(project) { fallback = project.game.seed }
+        if r.template is .Some(project) { fallback = project.game.seed }
     }
     let menu = name=="menu"
     let seed = if menu { fallback } else {
@@ -485,7 +488,8 @@ fn PlaySession.queue_launch(mut session: PlaySession, name: str, data: std.json.
     }
     let own = if name=="restart" { current } else { 0u32 }
     let seat = if menu { 0u32 } else { match world.named_seat(data,own) { .Ok(n) => n, .Err(_) => own } }
-    session.ops.push(.Reset { seed, seat, menu })
+    let level = interface.j_get_str(data,"level") ?? ""
+    session.ops.push(.Reset { seed, seat, menu, level })
 }
 
 fn PlaySession.set_speed(mut session: PlaySession, data: std.json.Value) {
@@ -521,8 +525,8 @@ pub fn flush_desktop_ops(
     }
     for i in 0u64..limit {
         match ops[i] {
-            .Reset { seed, seat, menu } => {
-                if session.restart_with(project,seed,seat,now_ns) is .Err(why) {
+            .Reset { seed, seat, menu, level } => {
+                if session.restart_with(project,seed,seat,now_ns,level) is .Err(why) {
                     session.ui.notice = why
                     continue
                 }

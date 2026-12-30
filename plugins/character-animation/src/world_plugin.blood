@@ -72,6 +72,56 @@ pub fn SimState.skin_actor_vertices(s: SimState, actor: str, verts: [SkinVertexI
     s.anim.skin_actor_vertices(actor, verts)
 }
 
+@deterministic
+pub fn SimState.has_live_facial_rigs(s: SimState) -> bool {
+    s.anim.has_live_facial_rigs()
+}
+
+@deterministic
+pub fn SimState.has_live_ml_deformers(s: SimState) -> bool {
+    s.anim.has_live_ml_deformers()
+}
+
+@deterministic
+pub fn SimState.live_facial_rig_outputs(s: SimState) -> Vec<LiveFacialRigOutput> {
+    s.anim.live_facial_rig_outputs()
+}
+
+@deterministic
+pub fn SimState.live_ml_deformer_outputs(s: SimState) -> Vec<LiveMlDeformerOutput> {
+    s.anim.live_ml_deformer_outputs()
+}
+
+pub fn SimState.attach_rig_logic(
+    mut s: SimState,
+    actor: str,
+    move asset: RigLogicAsset,
+    opts: RigLogicAttachOptions = RigLogicAttachOptions {},
+    wrinkle_material_id: str = "",
+) fails { AnimError } {
+    s.anim.attach_rig_logic(actor, move asset, opts, wrinkle_material_id)?
+}
+
+@deterministic
+pub fn SimState.set_facial_control(mut s: SimState, actor: str, control_name: str, value: f32) -> bool {
+    s.anim.set_facial_control(actor, control_name, value)
+}
+
+pub fn SimState.attach_ml_deformer(
+    mut s: SimState,
+    actor: str,
+    move asset: MlDeformerAsset,
+    strength: f32,
+    evaluate_cpu_deltas: bool = true,
+    piece: u32 = 0u32,
+) fails { AnimError } {
+    s.anim.attach_ml_deformer(actor, move asset, strength, evaluate_cpu_deltas, piece)?
+}
+
+pub fn SimState.set_ml_deformer_bone_rotations(mut s: SimState, actor: str, move rots: Vec<[f32; 4]>) {
+    s.anim.set_ml_deformer_bone_rotations(actor, move rots)
+}
+
 @derive(Copy)
 pub struct Sim<O> {}
 
@@ -370,6 +420,39 @@ pub fn anim_world_methods() -> Vec<world.PluginMethod> {
             args_json: r##"{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["lbs","dualQuat"]},"actor":{"type":"string"},"dqBlend":{"type":"number","minimum":0,"maximum":1}}}"##
             result_json: r##"{"type":"object","required":["accepted","mode","dqBlend"],"properties":{"accepted":{"type":"boolean"},"actor":{"type":"string"},"mode":{"type":"string"},"dqBlend":{"type":"number"}}}"##
         },
+        // ====================================================================
+        // W13B-7 Live MetaHuman RigLogic & Neural ML Deformer Script Methods
+        // ====================================================================
+        world.PluginMethod {
+            name: "attachRigLogic", command: true
+            about: r##"Attach or detach a MetaHuman RigLogic facial rig on an actor (preset or RLG1 base64)."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"preset":{"type":"string","enum":["metahuman_arkit52","metahuman","arkit52","default"]},"rlg1Base64":{"type":["string","null"]},"headJoint":{"type":"integer","minimum":0,"maximum":4095},"lod":{"type":"integer","minimum":0,"maximum":7},"enabled":{"type":"boolean"},"syncFromFacs":{"type":"boolean"},"applyToBones":{"type":"boolean"},"wrinkleMaterialId":{"type":"string"},"controls":{"type":"object","additionalProperties":{"type":"number","minimum":-1.0,"maximum":1.0}},"detach":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","actor"],"properties":{"accepted":{"type":"boolean"},"actor":{"type":"string"},"guiControls":{"type":"integer"},"joints":{"type":"integer"},"morphs":{"type":"integer"},"lod":{"type":"integer"},"syncFromFacs":{"type":"boolean"},"applyToBones":{"type":"boolean"},"detached":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setFacialControls", command: true
+            about: r##"Set named or indexed RigLogic GUI facial control weights and evaluate morphs, bones, and wrinkles."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"controls":{"type":"object","additionalProperties":{"type":"number","minimum":-1.0,"maximum":1.0}},"indices":{"type":"array"},"reset":{"type":"boolean"},"lod":{"type":"integer","minimum":0,"maximum":7},"enabled":{"type":"boolean"},"syncFromFacs":{"type":"boolean"},"applyToBones":{"type":"boolean"},"wrinkleMaterialId":{"type":["string","null"]},"evaluate":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","found","applied","wrinkleWeights"],"properties":{"accepted":{"type":"boolean"},"found":{"type":"boolean"},"applied":{"type":"integer"},"wrinkleWeights":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}}}"##
+        },
+        world.PluginMethod {
+            name: "facialState", command: false
+            about: r##"Inspect an actor's live RigLogic facial rig state, evaluated morph weights, active controls, and 4-region wrinkle weights."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"includeAllMorphs":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["found","enabled","lod","headJoint","wrinkleWeights","morphWeights","activeMorphs","guiControls"],"properties":{"found":{"type":"boolean"},"enabled":{"type":"boolean"},"lod":{"type":"integer"},"headJoint":{"type":"integer"},"syncFromFacs":{"type":"boolean"},"applyToBones":{"type":"boolean"},"lastTick":{"type":"integer"},"wrinkleMaterialId":{"type":"string"},"wrinkleWeights":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"morphWeights":{"type":"array","items":{"type":"number"}},"activeMorphs":{"type":"object"},"guiControls":{"type":"object"}}}"##
+        },
+        world.PluginMethod {
+            name: "attachMlDeformer", command: true
+            about: r##"Attach, update, or detach a Neural ML Deformer corrective vertex network on an actor (preset or MLD1 base64)."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"preset":{"type":"string","enum":["demo_muscle_cloth","muscle_cloth","default"]},"mld1Base64":{"type":["string","null"]},"vertexCount":{"type":"integer","minimum":1,"maximum":262144},"piece":{"type":"integer","minimum":0},"strength":{"type":"number","minimum":0.0,"maximum":2.0},"enabled":{"type":"boolean"},"evaluateCpuDeltas":{"type":"boolean"},"quantizeInt8":{"type":"boolean"},"boneRotations":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"detach":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","actor"],"properties":{"accepted":{"type":"boolean"},"actor":{"type":"string"},"vertexCount":{"type":"integer"},"pcaDim":{"type":"integer"},"boneCount":{"type":"integer"},"strength":{"type":"number"},"piece":{"type":"integer"},"evaluateCpuDeltas":{"type":"boolean"},"quantized":{"type":"boolean"},"detached":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "mlDeformerState", command: false
+            about: r##"Inspect an actor's live Neural ML Deformer PCA coefficients, corrective vertex deltas, and runtime status."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"maxDeltas":{"type":"integer","minimum":0},"sampleVertex":{"type":"integer","minimum":0}}}"##
+            result_json: r##"{"type":"object","required":["found","enabled","vertexCount","pcaDim","boneCount","piece","strength","evaluateCpuDeltas","lastTick","maxDeltaLen","pcaCoeffs","deltas"],"properties":{"found":{"type":"boolean"},"enabled":{"type":"boolean"},"vertexCount":{"type":"integer"},"pcaDim":{"type":"integer"},"boneCount":{"type":"integer"},"piece":{"type":"integer"},"strength":{"type":"number"},"evaluateCpuDeltas":{"type":"boolean"},"lastTick":{"type":"integer"},"maxDeltaLen":{"type":"number"},"pcaCoeffs":{"type":"array","items":{"type":"number"}},"deltas":{"type":"array"},"sampleDelta":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+        },
     ]
 }
 
@@ -412,7 +495,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     }
 
     fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
-        validate_world_anim_project(project)
+        let issues = validate_world_anim_project(project)
+        let extra = validate_world_ue6_char_project(project)
+        for i in 0u64..extra.len() {
+            issues.push(world.Issue { path: extra[i].path.clone(), message: extra[i].message.clone() })
+        }
+        issues
     }
 
     fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
@@ -435,6 +523,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             AnimationConfig.from_json_str(trimmed) catch { e => fail anim_refused(e) }
         }
         let anim = AnimationState.from_world_project(project, move cfg, seed, terrain) catch {
+            e => fail anim_refused(e)
+        }
+        anim.load_world_ue6_char_components(project) catch {
             e => fail anim_refused(e)
         }
         SimState { anim: move anim }
@@ -470,9 +561,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         ) catch {
             e => fail anim_refused(e)
         }
+        state.anim.step_ue6_runtime(at.tick)
         if state.anim.config.write_presentation {
             bindings_sync_presentation_world(state.anim.rigs, state.anim.postures, state.anim.dialogues, mut poses)
             facs_sync_presentation_world(state.anim.facs_rigs, mut poses)
+            if state.anim.ue6 is .Some(ue6_cow) {
+                rig_logic_sync_presentation_world(ue6_cow.view(), mut poses)
+            }
         }
     }
 
@@ -554,4 +649,179 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message.clone() }
         }
     }
+}
+
+// ============================================================================
+// W13B-7 Verification Tests: Live Mounted RigLogic & ML Deformer in `pe_animation`
+// ============================================================================
+
+@derive(Copy)
+priv struct W13B7NoServices {}
+impl world.PluginServices for W13B7NoServices {}
+
+test "W13B-7: Sim.animation steps live Ue6CharacterRuntime via script methods, round-trips rollback bit-identically, and allocates 0 bytes when dormant" {
+    let scene = world.SceneData.new("main")
+    let hero = world.Entity.new("hero", "Hero")
+    hero.transform.translation = [0.0f32, 0.0f32, 0.0f32]
+    scene.entities.push(move hero)
+    let game = world.Game.default("w13b7_anim", "W13B7 Anim")
+    let _ = game.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}")
+    let project = world.Project.new(move game, move scene)
+
+    let sim = Sim<W13B7NoServices> {}
+    let terrain = world.Terrain.default()
+    let .Ok(physics) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    poses.set("hero", world.ActorPose.new(world.Presentation.default()))
+    let others = W13B7NoServices {}
+
+    // 1. Validate project & start cleanly -> dormant (`ue6 is .None`), 0 allocs during Sim.animation ticks!
+    assert world.WorldPlugin.validate_project(sim, project).is_empty()
+    let .Ok(st) = (try world.WorldPlugin.start(sim, project, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}", 7u32, terrain)) else {
+        assert false; return
+    }
+    assert st.anim.ue6 is .None
+    assert st.anim.ue6_meta is .None
+    assert !st.has_live_facial_rigs()
+    assert !st.has_live_ml_deformers()
+
+    // Warm up one tick, then assert strictly 0 heap allocations during dormant Sim.animation + getters!
+    let tick0 = world.PluginTick.at(1u32, 7u32, 0.0f32)
+    assert (try world.WorldPlugin.animation(sim, mut st, tick0, terrain, others, mut physics, mut poses)) is .Ok(())
+    let alloc0 = std.perf.heap_allocs()
+    for t in 2u32..=12u32 {
+        let tk = world.PluginTick.at(t, 7u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+        assert !st.has_live_facial_rigs()
+        assert !st.has_live_ml_deformers()
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+
+    // Legacy PEAN snapshot stays 0-overhead (no UE6F footer appended when dormant!)
+    let snap_dormant = pe_plugin.PluginState.snapshot(st)
+    assert snap_dormant.len() >= 16u64
+    assert peek_u32_le(snap_dormant.view_of(), snap_dormant.len() - 4u64) != UE6_CHAR_FOOTER_MAGIC
+
+    // 2. Seed a live 24-joint skeleton + DQ palette on "hero"
+    let mats = Vec.filled<pe_math.Mat4>(24u64, pe_math.Mat4.identity())
+    mats[0u64] = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.68f32, 0.0f32))
+    let cache = ActorJointCache.default()
+    cache.publish(0u32, move mats)
+    let _ = st.anim.pose_cache.insert("hero", move cache)
+    st.set_skinning_mode("hero", .DualQuat, 1.0f32)
+
+    // 3. Drive RigLogic & ML Deformer exclusively via real script methods!
+    let tk20 = world.PluginTick.at(20u32, 7u32, 0.0f32)
+    let .Ok(r_att_rl) = (try world.WorldPlugin.command(
+        sim, mut st, "attachRigLogic",
+        r##"{"actor":"hero","preset":"metahuman_arkit52","headJoint":0,"lod":0,"wrinkleMaterialId":"hero_face_mat"}"##,
+        tk20, terrain, others, mut physics, mut poses,
+    )) else { assert false; return }
+    assert r_att_rl.contains("\"accepted\":true")
+
+    let .Ok(r_ctrl) = (try world.WorldPlugin.command(
+        sim, mut st, "setFacialControls",
+        r##"{"actor":"hero","controls":{"jawOpen":0.75,"mouthSmileLeft":0.9,"browInnerUp":0.85,"eyeSquintLeft":0.7}}"##,
+        tk20, terrain, others, mut physics, mut poses,
+    )) else { assert false; return }
+    assert r_ctrl.contains("\"accepted\":true") && r_ctrl.contains("\"applied\":4")
+
+    let q_sh = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], 0.70f32)
+    let q_el = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], 1.45f32)
+    let ml_args = "{\"actor\":\"hero\",\"preset\":\"demo_muscle_cloth\",\"vertexCount\":256,\"piece\":0,\"strength\":1.0,\"evaluateCpuDeltas\":true,\"boneRotations\":[${json_fmt_v4(q_sh)},${json_fmt_v4(q_el)}]}"
+    let .Ok(r_att_ml) = (try world.WorldPlugin.command(
+        sim, mut st, "attachMlDeformer", ml_args, tk20, terrain, others, mut physics, mut poses,
+    )) else { assert false; return }
+    assert r_att_ml.contains("\"accepted\":true") && r_att_ml.contains("\"vertexCount\":256")
+
+    // 4. Step `Sim.animation` -> runs `step_with_animation_state` + `rig_logic_sync_presentation_world`!
+    assert (try world.WorldPlugin.animation(sim, mut st, tk20, terrain, others, mut physics, mut poses)) is .Ok(())
+    assert st.has_live_facial_rigs()
+    assert st.has_live_ml_deformers()
+
+    // Query methods `facialState` and `mlDeformerState` return real live outputs!
+    let .Ok(q_face) = (try world.WorldPlugin.query(sim, st, "facialState", "{\"actor\":\"hero\"}", tk20, terrain, others, physics, poses)) else {
+        assert false; return
+    }
+    assert q_face.contains("\"found\":true") && q_face.contains("\"jawOpen\"") && q_face.contains("\"hero_face_mat\"")
+
+    let .Ok(q_ml) = (try world.WorldPlugin.query(sim, st, "mlDeformerState", "{\"actor\":\"hero\",\"sampleVertex\":128,\"maxDeltas\":4}", tk20, terrain, others, physics, poses)) else {
+        assert false; return
+    }
+    assert q_ml.contains("\"found\":true") && q_ml.contains("\"lastTick\":20")
+
+    // Live extraction getters return real facial morph/wrinkle/DQ + ML deltas (with non-double-scaled strength == 1.0)!
+    let facial_outs = st.live_facial_rig_outputs()
+    assert facial_outs.len() == 1u64
+    assert facial_outs[0u64].entity_id == "hero"
+    assert facial_outs[0u64].wrinkle_material_id == "hero_face_mat"
+    assert facial_outs[0u64].wrinkle_weights[WRINKLE_FOREHEAD] > 0.5f32
+    assert facial_outs[0u64].wrinkle_weights[WRINKLE_NASOLABIAL] > 0.3f32
+    assert !facial_outs[0u64].morph_weights.is_empty()
+    assert facial_outs[0u64].dq_palette.len() == 24u64
+
+    let ml_outs = st.live_ml_deformer_outputs()
+    assert ml_outs.len() == 1u64
+    assert ml_outs[0u64].entity_id == "hero"
+    assert ml_outs[0u64].deltas.len() == 256u64
+    assert ml_outs[0u64].strength == 1.0f32
+    assert ml_outs[0u64].deltas[128u64][1u64] > 0.01f32
+
+    // Verify `rig_logic_sync_presentation_world` populated `world.Poses` on "hero"!
+    if poses.get_view("hero") is .Some(hp) && hp.look.animation is .Some(anim_cow) {
+        let av = anim_cow.view()
+        assert !av.morphs.is_empty()
+        assert av.expression_weight("wrinkle_forehead") is .Some(wf) && wf > 0.5f32
+    } else {
+        assert false
+    }
+
+    // 5. Bit-exact Rollback Snapshot / Restore round-trip (`PEAN` + `AUE6` + `UE6C`/`UE6F`)!
+    let snap20 = pe_plugin.PluginState.snapshot(st)
+    assert peek_u32_le(snap20.view_of(), snap20.len() - 4u64) == UE6_CHAR_FOOTER_MAGIC
+    let restored = SimState { anim: AnimationState.default() }
+    assert (try pe_plugin.PluginState.restore(mut restored, snap20.view_of())) is .Ok(())
+    assert pe_plugin.PluginState.snapshot(restored) == snap20
+
+    // Immediate post-restore ML deltas & facial outputs match bit-for-bit BEFORE even stepping!
+    let ml_restored0 = restored.live_ml_deformer_outputs()
+    assert ml_restored0.len() == 1u64
+    assert ml_restored0[0u64].deltas == ml_outs[0u64].deltas
+    let face_restored0 = restored.live_facial_rig_outputs()
+    assert face_restored0.len() == 1u64
+    assert face_restored0[0u64].wrinkle_weights == facial_outs[0u64].wrinkle_weights
+
+    // Advance both original and restored to tick 21 -> bit-identical outputs & snapshots!
+    let tk21 = world.PluginTick.at(21u32, 7u32, 0.0f32)
+    let poses2 = poses.clone()
+    let .Ok(physics2) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    assert (try world.WorldPlugin.animation(sim, mut st, tk21, terrain, others, mut physics, mut poses)) is .Ok(())
+    assert (try world.WorldPlugin.animation(sim, mut restored, tk21, terrain, others, mut physics2, mut poses2)) is .Ok(())
+    assert pe_plugin.PluginState.snapshot(st) == pe_plugin.PluginState.snapshot(restored)
+    assert st.live_ml_deformer_outputs()[0u64].deltas == restored.live_ml_deformer_outputs()[0u64].deltas
+
+    // 6. Restoring the earlier dormant snapshot cleanly resets `ue6` back to `.None`!
+    assert (try pe_plugin.PluginState.restore(mut restored, snap_dormant.view_of())) is .Ok(())
+    assert restored.anim.ue6 is .None && !restored.has_live_facial_rigs() && !restored.has_live_ml_deformers()
+
+    // 7. Authoring `PluginData["character-animation.RigLogic"]` & `["character-animation.MlDeformer"]` load on `Sim.start`!
+    let sc2 = world.SceneData.new("main")
+    let auth_hero = world.Entity.new("hero", "Hero")
+    let _ = auth_hero.plugin_data.insert("character-animation.RigLogic", r##"{"preset":"metahuman_arkit52","wrinkleMaterialId":"skin_mat","controls":{"jawOpen":0.6,"browInnerUp":0.8}}"##)
+    let _ = auth_hero.plugin_data.insert("character-animation.MlDeformer", "{\"preset\":\"demo_muscle_cloth\",\"vertexCount\":32,\"strength\":0.8,\"boneRotations\":[${json_fmt_v4(q_sh)},${json_fmt_v4(q_el)}]}")
+    sc2.entities.push(move auth_hero)
+    let g2 = world.Game.default("w13b7_auth", "W13B7 Auth")
+    let _ = g2.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"rigLogic\":{\"enabled\":true},\"mlDeformer\":{\"enabled\":true}}")
+    let proj2 = world.Project.new(move g2, move sc2)
+    assert world.WorldPlugin.validate_project(sim, proj2).is_empty()
+    let .Ok(st2) = (try world.WorldPlugin.start(sim, proj2, "{\"enabled\":true,\"rigLogic\":{\"enabled\":true},\"mlDeformer\":{\"enabled\":true}}", 9u32, terrain)) else {
+        assert false; return
+    }
+    assert st2.has_live_facial_rigs() && st2.has_live_ml_deformers()
+    assert (try world.WorldPlugin.animation(sim, mut st2, tk20, terrain, others, mut physics2, mut poses2)) is .Ok(())
+    let f2 = st2.live_facial_rig_outputs()
+    assert f2.len() == 1u64 && f2[0u64].wrinkle_weights[WRINKLE_FOREHEAD] > 0.4f32 && f2[0u64].wrinkle_material_id == "skin_mat"
+    let m2 = st2.live_ml_deformer_outputs()
+    assert m2.len() == 1u64 && m2[0u64].deltas.len() == 32u64
 }

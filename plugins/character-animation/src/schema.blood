@@ -12,6 +12,9 @@ pub const SNAPSHOT_MAGIC: u32 = 0x4e414550u32 // "PEAN" LE
 pub const SNAPSHOT_VERSION: u32 = 1u32
 pub const UE6_TRAILER_MAGIC: u32 = 0x36455541u32 // "AUE6" LE
 pub const UE6_TRAILER_VERSION: u32 = 1u32
+pub const UE6_CHAR_FOOTER_MAGIC: u32 = 0x46364555u32 // "UE6F" LE
+pub const UE6_CHAR_META_VERSION: u32 = 1u32
+pub const MAX_ML_DEFORMER_VERTS: u32 = 262144u32
 pub const POSE_SEARCH_LINEAR_THRESHOLD: u64 = 2048u64
 
 pub const MAX_RIG_JOINTS: u64 = 4096u64
@@ -122,6 +125,8 @@ pub fn AnimWorldAnchor.clone_anchor(a: AnimWorldAnchor) -> AnimWorldAnchor {
 @derive(Copy, Eq, Show, std.Component) pub struct PoseInputMeta { pub part: u32, pub asset: u32, pub strict: bool, pub feed: bool, pub stage: u32, pub capture: bool, pub status: u32 }
 @derive(Copy, Eq, Show, std.Component) pub struct AttachmentsMeta { pub part: u32, pub asset: u32, pub mask: u32, pub role: bool, pub status: u32 }
 @derive(Copy, Eq, Show, std.Component) pub struct AdaptationMeta { pub owned: u32, pub apply_contacts: bool, pub mix: f32, pub clipped: u32, pub plant_mask: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct RigLogicMeta { pub head_joint: u32, pub lod: u32, pub enabled: bool, pub sync_from_facs: bool, pub apply_to_bones: bool }
+@derive(Copy, Eq, Show, std.Component) pub struct MlDeformerMeta { pub vertex_count: u32, pub piece: u32, pub strength: f32, pub enabled: bool, pub evaluate_cpu_deltas: bool, pub quantize_int8: bool }
 
 // ============================================================================
 // Validation & Padding Helpers
@@ -498,6 +503,453 @@ pub struct LibraryKdIndex {
     pub frame_refs: Vec<KdFrameRef>
 }
 
+/// Compact 4-byte global MetaHuman RigLogic defaults in `AnimationConfig`.
+@derive(Copy, Eq, Show)
+pub struct RigLogicGlobalConfig {
+    pub enabled: bool
+    pub lod: u8
+    pub sync_from_facs: bool
+    pub apply_to_bones: bool
+}
+
+pub fn RigLogicGlobalConfig.default() -> RigLogicGlobalConfig {
+    RigLogicGlobalConfig {
+        enabled: false
+        lod: 0u8
+        sync_from_facs: false
+        apply_to_bones: true
+    }
+}
+
+@deterministic
+pub fn RigLogicGlobalConfig.is_default(c: RigLogicGlobalConfig) -> bool {
+    !c.enabled && c.lod == 0u8 && !c.sync_from_facs && c.apply_to_bones
+}
+
+@deterministic
+pub fn RigLogicGlobalConfig.validate(c: RigLogicGlobalConfig) fails { AnimError } {
+    if c.lod > 7u8 {
+        fail anim_err("character-animation.rigLogic.lod must be within [0, 7]")
+    }
+}
+
+pub fn RigLogicGlobalConfig.to_json_str(c: RigLogicGlobalConfig) -> str {
+    "{\"enabled\":${if c.enabled { "true" } else { "false" }},\"lod\":${c.lod},\"syncFromFacs\":${if c.sync_from_facs { "true" } else { "false" }},\"applyToBones\":${if c.apply_to_bones { "true" } else { "false" }}}"
+}
+
+pub fn RigLogicGlobalConfig.from_json_value(v: std.json.Value) -> RigLogicGlobalConfig fails { AnimError } {
+    match v {
+        .Bool { value } => {
+            let cfg = RigLogicGlobalConfig.default()
+            cfg.enabled = value
+            cfg
+        }
+        .Null => RigLogicGlobalConfig.default()
+        .Object { keys, values } => {
+            let cfg = RigLogicGlobalConfig.default()
+            cfg.enabled = true
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" { cfg.enabled = json_parse_bool(val, "rigLogic.enabled")? }
+                else if k == "lod" {
+                    let l = json_parse_u32(val, "rigLogic.lod")?
+                    if l > 7u32 { fail anim_err("character-animation.rigLogic.lod must be within [0, 7]") }
+                    cfg.lod = l.to_u8()
+                }
+                else if k == "syncFromFacs" { cfg.sync_from_facs = json_parse_bool(val, "rigLogic.syncFromFacs")? }
+                else if k == "applyToBones" { cfg.apply_to_bones = json_parse_bool(val, "rigLogic.applyToBones")? }
+                else { fail anim_err("character-animation.rigLogic: unknown field '${k}'") }
+            }
+            cfg.validate()?
+            cfg
+        }
+        _ => fail anim_err("character-animation.rigLogic must be boolean, object, or null")
+    }
+}
+
+/// Compact 8-byte global Neural ML Deformer defaults in `AnimationConfig`.
+@derive(Copy, Eq, Show)
+pub struct MlDeformerGlobalConfig {
+    pub enabled: bool
+    pub evaluate_cpu_deltas: bool
+    pub quantize_int8: bool
+    pub pad: u8
+    pub strength: f32
+}
+
+pub fn MlDeformerGlobalConfig.default() -> MlDeformerGlobalConfig {
+    MlDeformerGlobalConfig {
+        enabled: false
+        evaluate_cpu_deltas: true
+        quantize_int8: false
+        pad: 0u8
+        strength: 1.0f32
+    }
+}
+
+@deterministic
+pub fn MlDeformerGlobalConfig.is_default(c: MlDeformerGlobalConfig) -> bool {
+    !c.enabled && c.evaluate_cpu_deltas && !c.quantize_int8 && c.strength == 1.0f32
+}
+
+@deterministic
+pub fn MlDeformerGlobalConfig.validate(c: MlDeformerGlobalConfig) fails { AnimError } {
+    check_f32_range(c.strength, 0.0f32, 2.0f32, "character-animation.mlDeformer.strength")?
+}
+
+pub fn MlDeformerGlobalConfig.to_json_str(c: MlDeformerGlobalConfig) -> str {
+    "{\"enabled\":${if c.enabled { "true" } else { "false" }},\"strength\":${json_fmt_f32(c.strength)},\"evaluateCpuDeltas\":${if c.evaluate_cpu_deltas { "true" } else { "false" }},\"quantizeInt8\":${if c.quantize_int8 { "true" } else { "false" }}}"
+}
+
+pub fn MlDeformerGlobalConfig.from_json_value(v: std.json.Value) -> MlDeformerGlobalConfig fails { AnimError } {
+    match v {
+        .Bool { value } => {
+            let cfg = MlDeformerGlobalConfig.default()
+            cfg.enabled = value
+            cfg
+        }
+        .Null => MlDeformerGlobalConfig.default()
+        .Object { keys, values } => {
+            let cfg = MlDeformerGlobalConfig.default()
+            cfg.enabled = true
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" { cfg.enabled = json_parse_bool(val, "mlDeformer.enabled")? }
+                else if k == "strength" { cfg.strength = json_parse_f32(val, "mlDeformer.strength")? }
+                else if k == "evaluateCpuDeltas" { cfg.evaluate_cpu_deltas = json_parse_bool(val, "mlDeformer.evaluateCpuDeltas")? }
+                else if k == "quantizeInt8" { cfg.quantize_int8 = json_parse_bool(val, "mlDeformer.quantizeInt8")? }
+                else { fail anim_err("character-animation.mlDeformer: unknown field '${k}'") }
+            }
+            cfg.validate()?
+            cfg
+        }
+        _ => fail anim_err("character-animation.mlDeformer must be boolean, object, or null")
+    }
+}
+
+/// Compact 8-byte attach options for `AnimationState.attach_rig_logic` / `SimState.attach_rig_logic`.
+@derive(Copy, Eq, Show)
+pub struct RigLogicAttachOptions {
+    pub head_joint_index: u32 = 0u32
+    pub lod: u8 = 0u8
+    pub sync_from_facs: bool = false
+    pub apply_to_bones: bool = true
+}
+
+/// Optional per-actor metadata paired with `Ue6CharacterRuntime` (stored inside `Option<std.Cow<Ue6CharMeta>>`
+/// so dormant states perform strictly 0 heap allocations).
+pub struct Ue6CharMeta {
+    pub wrinkle_materials: pe_codec.SortedMap<str>
+    pub ml_pieces: pe_codec.SortedMap<u32>
+    pub ml_local_rots: pe_codec.SortedMap<Vec<[f32; 4]>>
+}
+
+pub fn Ue6CharMeta.new() -> Ue6CharMeta {
+    Ue6CharMeta {
+        wrinkle_materials: pe_codec.SortedMap.new<str>()
+        ml_pieces: pe_codec.SortedMap.new<u32>()
+        ml_local_rots: pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+    }
+}
+
+pub fn Ue6CharMeta.is_empty(m: view Ue6CharMeta) -> bool {
+    m.wrinkle_materials.is_empty() && m.ml_pieces.is_empty() && m.ml_local_rots.is_empty()
+}
+
+/// Live named facial morph-target output extracted from `Ue6CharacterRuntime` for host forwarding.
+pub struct LiveFacialMorphOutput {
+    pub node: str
+    pub target: str
+    pub weight: f32
+    pub mix: f32
+}
+
+/// Live per-actor RigLogic facial output extracted from `pe_animation.SimState` for Desktop/Web hosts.
+pub struct LiveFacialRigOutput {
+    pub entity_id: str
+    pub morph_weights: Vec<LiveFacialMorphOutput>
+    pub wrinkle_weights: [f32; 4]
+    pub wrinkle_material_id: str
+    pub dq_palette: Vec<[f32; 8]>
+    pub dq_blend: f32
+}
+
+/// Live per-actor Neural ML Deformer vertex delta output extracted from `pe_animation.SimState` for Desktop/Web hosts.
+pub struct LiveMlDeformerOutput {
+    pub entity_id: str
+    pub piece: u64
+    pub strength: f32
+    pub deltas: Vec<[f32; 3]>
+}
+
+/// Authoring JSON component schema for `character-animation.RigLogic` (`"rigLogic"`).
+pub struct RigLogicComponent {
+    pub preset: str
+    pub rlg1_base64: Option<str>
+    pub head_joint: u32
+    pub lod: u8
+    pub enabled: bool
+    pub sync_from_facs: bool
+    pub apply_to_bones: bool
+    pub wrinkle_material_id: str
+    pub controls: pe_codec.SortedMap<f32>
+}
+
+pub fn RigLogicComponent.default() -> RigLogicComponent {
+    RigLogicComponent {
+        preset: "metahuman_arkit52"
+        rlg1_base64: .None
+        head_joint: 0u32
+        lod: 0u8
+        enabled: true
+        sync_from_facs: false
+        apply_to_bones: true
+        wrinkle_material_id: ""
+        controls: pe_codec.SortedMap.new<f32>()
+    }
+}
+
+@deterministic
+pub fn RigLogicComponent.validate(c: RigLogicComponent) fails { AnimError } {
+    if c.head_joint.to_u64() >= MAX_RIG_JOINTS {
+        fail anim_err("RigLogic.headJoint must be < ${MAX_RIG_JOINTS}")
+    }
+    if c.lod > 7u8 {
+        fail anim_err("RigLogic.lod must be within [0, 7]")
+    }
+    if !c.preset.is_empty()
+        && c.preset != "default"
+        && c.preset != "metahuman"
+        && c.preset != "metahuman_arkit52"
+        && c.preset != "arkit52"
+    {
+        fail anim_err("RigLogic.preset must be 'metahuman_arkit52', 'metahuman', 'arkit52', or 'default'")
+    }
+    for i in 0u64..c.controls.len() {
+        if c.controls.val_at_view(i) is .Some(v) {
+            check_f32_range(v, -1.0f32, 1.0f32, "RigLogic.controls")?
+        }
+    }
+}
+
+pub fn RigLogicComponent.from_json_value(v: std.json.Value) -> RigLogicComponent fails { AnimError } {
+    match v {
+        .Bool { value } => {
+            let c = RigLogicComponent.default()
+            c.enabled = value
+            return c
+        }
+        .Object { keys, values } => {
+            let c = RigLogicComponent.default()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "preset" { c.preset = json_parse_str(val, "RigLogic.preset")? }
+                else if k == "rlg1Base64" { c.rlg1_base64 = json_parse_opt_str(val, "RigLogic.rlg1Base64")? }
+                else if k == "headJoint" { c.head_joint = json_parse_u32(val, "RigLogic.headJoint")? }
+                else if k == "lod" {
+                    let l = json_parse_u32(val, "RigLogic.lod")?
+                    if l > 7u32 { fail anim_err("RigLogic.lod must be within [0, 7]") }
+                    c.lod = l.to_u8()
+                }
+                else if k == "enabled" { c.enabled = json_parse_bool(val, "RigLogic.enabled")? }
+                else if k == "syncFromFacs" { c.sync_from_facs = json_parse_bool(val, "RigLogic.syncFromFacs")? }
+                else if k == "applyToBones" { c.apply_to_bones = json_parse_bool(val, "RigLogic.applyToBones")? }
+                else if k == "wrinkleMaterialId" {
+                    c.wrinkle_material_id = match val {
+                        .Null => ""
+                        _ => json_parse_str(val, "RigLogic.wrinkleMaterialId")?
+                    }
+                }
+                else if k == "controls" {
+                    let .Object { keys: ck, values: cv } = val else {
+                        fail anim_err("RigLogic.controls must be an object of controlName -> number")
+                    }
+                    for j in 0u64..ck.len() {
+                        let w = json_parse_f32(cv[j], "RigLogic.controls.${ck[j]}")?
+                        let _ = c.controls.insert(ck[j].clone(), w)
+                    }
+                }
+                else { fail anim_err("RigLogic: unknown field '${k}'") }
+            }
+            c.validate()?
+            c
+        }
+        _ => fail anim_err("RigLogic: expected object or boolean")
+    }
+}
+
+pub fn RigLogicComponent.to_json_str(c: RigLogicComponent) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"preset\":")
+    b.push_str(json_esc(c.preset))
+    if opt_str_is_nonempty(c.rlg1_base64) {
+        b.push_str(",\"rlg1Base64\":")
+        b.push_str(json_fmt_opt_str(c.rlg1_base64))
+    }
+    b.push_str(",\"headJoint\":")
+    b.push_u64(c.head_joint.to_u64())
+    b.push_str(",\"lod\":")
+    b.push_u64(c.lod.to_u64())
+    b.push_str(",\"enabled\":")
+    b.push_str(if c.enabled { "true" } else { "false" })
+    b.push_str(",\"syncFromFacs\":")
+    b.push_str(if c.sync_from_facs { "true" } else { "false" })
+    b.push_str(",\"applyToBones\":")
+    b.push_str(if c.apply_to_bones { "true" } else { "false" })
+    b.push_str(",\"wrinkleMaterialId\":")
+    b.push_str(json_esc(c.wrinkle_material_id))
+    b.push_str(",\"controls\":{")
+    for i in 0u64..c.controls.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        if c.controls.key_at(i) is .Some(ck) && c.controls.val_at_view(i) is .Some(cv) {
+            b.push_str(json_esc(ck))
+            b.push_byte(58u8)
+            b.push_str(json_fmt_f32(cv))
+        }
+    }
+    b.push_str("}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn RigLogicComponent.build_asset(c: RigLogicComponent) -> RigLogicAsset fails { AnimError } {
+    c.validate()?
+    if c.rlg1_base64 is .Some(b64) && !b64.is_empty() {
+        let raw = pe_codec.base64_decode(b64) catch {
+            std.Malformed => fail anim_err("RigLogic.rlg1Base64: invalid base64 payload")
+        }
+        let asset = RigLogicAsset.decode_rlg1(raw.view_of())?
+        asset.validate()?
+        return move asset
+    }
+    let asset = RigLogicAsset.default_metahuman_arkit52()
+    asset.validate()?
+    move asset
+}
+
+/// Authoring JSON component schema for `character-animation.MlDeformer` (`"mlDeformer"`).
+pub struct MlDeformerComponent {
+    pub preset: str
+    pub mld1_base64: Option<str>
+    pub vertex_count: u32
+    pub piece: u32
+    pub strength: f32
+    pub enabled: bool
+    pub evaluate_cpu_deltas: bool
+    pub quantize_int8: bool
+    pub bone_rotations: Vec<[f32; 4]>
+}
+
+pub fn MlDeformerComponent.default() -> MlDeformerComponent {
+    MlDeformerComponent {
+        preset: "demo_muscle_cloth"
+        mld1_base64: .None
+        vertex_count: 256u32
+        piece: 0u32
+        strength: 1.0f32
+        enabled: true
+        evaluate_cpu_deltas: true
+        quantize_int8: false
+        bone_rotations: Vec.new<[f32; 4]>()
+    }
+}
+
+@deterministic
+pub fn MlDeformerComponent.validate(c: MlDeformerComponent) fails { AnimError } {
+    if c.vertex_count == 0u32 || c.vertex_count > MAX_ML_DEFORMER_VERTS {
+        fail anim_err("MlDeformer.vertexCount must be within [1, ${MAX_ML_DEFORMER_VERTS}]")
+    }
+    check_f32_range(c.strength, 0.0f32, 2.0f32, "MlDeformer.strength")?
+    if !c.preset.is_empty()
+        && c.preset != "default"
+        && c.preset != "demo_muscle_cloth"
+        && c.preset != "muscle_cloth"
+    {
+        fail anim_err("MlDeformer.preset must be 'demo_muscle_cloth', 'muscle_cloth', or 'default'")
+    }
+    if c.bone_rotations.len() > MAX_RIG_JOINTS {
+        fail anim_err("MlDeformer.boneRotations exceeds ${MAX_RIG_JOINTS} entries")
+    }
+    for i in 0u64..c.bone_rotations.len() {
+        check_quat_val(c.bone_rotations[i], "MlDeformer.boneRotations")?
+    }
+}
+
+pub fn MlDeformerComponent.from_json_value(v: std.json.Value) -> MlDeformerComponent fails { AnimError } {
+    match v {
+        .Bool { value } => {
+            let c = MlDeformerComponent.default()
+            c.enabled = value
+            return c
+        }
+        .Object { keys, values } => {
+            let c = MlDeformerComponent.default()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "preset" { c.preset = json_parse_str(val, "MlDeformer.preset")? }
+                else if k == "mld1Base64" { c.mld1_base64 = json_parse_opt_str(val, "MlDeformer.mld1Base64")? }
+                else if k == "vertexCount" { c.vertex_count = json_parse_u32(val, "MlDeformer.vertexCount")? }
+                else if k == "piece" { c.piece = json_parse_u32(val, "MlDeformer.piece")? }
+                else if k == "strength" { c.strength = json_parse_f32(val, "MlDeformer.strength")? }
+                else if k == "enabled" { c.enabled = json_parse_bool(val, "MlDeformer.enabled")? }
+                else if k == "evaluateCpuDeltas" { c.evaluate_cpu_deltas = json_parse_bool(val, "MlDeformer.evaluateCpuDeltas")? }
+                else if k == "quantizeInt8" { c.quantize_int8 = json_parse_bool(val, "MlDeformer.quantizeInt8")? }
+                else if k == "boneRotations" { c.bone_rotations = json_parse_vec_v4(val, "MlDeformer.boneRotations")? }
+                else { fail anim_err("MlDeformer: unknown field '${k}'") }
+            }
+            c.validate()?
+            c
+        }
+        _ => fail anim_err("MlDeformer: expected object or boolean")
+    }
+}
+
+pub fn MlDeformerComponent.to_json_str(c: MlDeformerComponent) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"preset\":")
+    b.push_str(json_esc(c.preset))
+    if opt_str_is_nonempty(c.mld1_base64) {
+        b.push_str(",\"mld1Base64\":")
+        b.push_str(json_fmt_opt_str(c.mld1_base64))
+    }
+    b.push_str(",\"vertexCount\":")
+    b.push_u64(c.vertex_count.to_u64())
+    b.push_str(",\"piece\":")
+    b.push_u64(c.piece.to_u64())
+    b.push_str(",\"strength\":")
+    b.push_str(json_fmt_f32(c.strength))
+    b.push_str(",\"enabled\":")
+    b.push_str(if c.enabled { "true" } else { "false" })
+    b.push_str(",\"evaluateCpuDeltas\":")
+    b.push_str(if c.evaluate_cpu_deltas { "true" } else { "false" })
+    b.push_str(",\"quantizeInt8\":")
+    b.push_str(if c.quantize_int8 { "true" } else { "false" })
+    b.push_str(",\"boneRotations\":")
+    b.push_str(json_fmt_v4_slice(c.bone_rotations.view_of()))
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn MlDeformerComponent.build_asset(c: MlDeformerComponent) -> MlDeformerAsset fails { AnimError } {
+    c.validate()?
+    let asset = if c.mld1_base64 is .Some(b64) && !b64.is_empty() {
+        let raw = pe_codec.base64_decode(b64) catch {
+            std.Malformed => fail anim_err("MlDeformer.mld1Base64: invalid base64 payload")
+        }
+        MlDeformerAsset.decode_mld1(raw.view_of())?
+    } else {
+        MlDeformerAsset.demo_muscle_cloth(c.vertex_count)
+    }
+    if c.quantize_int8 {
+        asset = asset.quantize_int8()
+    }
+    asset.validate()?
+    move asset
+}
+
 // ============================================================================
 // AnimationConfig (`game.pluginConfigs["character-animation"]`)
 // ============================================================================
@@ -512,6 +964,8 @@ pub struct AnimationConfig {
     pub pose_search_mode: PoseSearchMode
     pub skinning_mode: SkinningMode
     pub facs: FacsGlobalConfig
+    pub rig_logic: RigLogicGlobalConfig
+    pub ml_deformer: MlDeformerGlobalConfig
 }
 
 pub fn AnimationConfig.default() -> AnimationConfig {
@@ -525,6 +979,8 @@ pub fn AnimationConfig.default() -> AnimationConfig {
         pose_search_mode: .Auto
         skinning_mode: .Lbs
         facs: FacsGlobalConfig.default()
+        rig_logic: RigLogicGlobalConfig.default()
+        ml_deformer: MlDeformerGlobalConfig.default()
     }
 }
 
@@ -539,6 +995,8 @@ pub fn AnimationConfig.clone_cfg(c: AnimationConfig) -> AnimationConfig {
         pose_search_mode: c.pose_search_mode
         skinning_mode: c.skinning_mode
         facs: c.facs
+        rig_logic: c.rig_logic
+        ml_deformer: c.ml_deformer
     }
 }
 
@@ -558,6 +1016,8 @@ pub fn AnimationConfig.validate(c: AnimationConfig) fails { AnimError } {
         }
     }
     c.facs.validate()?
+    c.rig_logic.validate()?
+    c.ml_deformer.validate()?
 }
 
 pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fails { AnimError } {
@@ -586,6 +1046,12 @@ pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fai
                 }
                 else if k == "facs" {
                     cfg.facs = FacsGlobalConfig.from_json_value(val)?
+                }
+                else if k == "rigLogic" {
+                    cfg.rig_logic = RigLogicGlobalConfig.from_json_value(val)?
+                }
+                else if k == "mlDeformer" {
+                    cfg.ml_deformer = MlDeformerGlobalConfig.from_json_value(val)?
                 }
                 else if k == "profiles" {
                     let .Object { keys: pk, values: pv } = val else {
@@ -617,8 +1083,8 @@ pub fn AnimationConfig.from_json_str(s: str) -> AnimationConfig fails { AnimErro
 }
 
 /// Canonical JSON matching Rust `serde_json::to_vec` field order for `PEAN` v1 snapshots.
-/// Optional UE6 fields (`poseSearchMode`, `skinningMode`, `facs`) are omitted when at legacy
-/// defaults so existing Rust `PEAN` v1 snapshots and digests match byte-for-byte!
+/// Optional UE6 fields (`poseSearchMode`, `skinningMode`, `facs`, `rigLogic`, `mlDeformer`) are omitted
+/// when at legacy defaults so existing Rust `PEAN` v1 snapshots and digests match byte-for-byte!
 pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
     let b = std.bytes.Bytes.with_capacity(128u64)
     b.push_str("{\"enabled\":")
@@ -665,6 +1131,14 @@ pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
             b.push_str(if c.facs.lip_sync_merge { "true" } else { "false" })
             b.push_byte(125u8)
         }
+    }
+    if !c.rig_logic.is_default() {
+        b.push_str(",\"rigLogic\":")
+        b.push_str(c.rig_logic.to_json_str())
+    }
+    if !c.ml_deformer.is_default() {
+        b.push_str(",\"mlDeformer\":")
+        b.push_str(c.ml_deformer.to_json_str())
     }
     b.push_byte(125u8)
     std.text.from_utf8_lossy(b.view_of())

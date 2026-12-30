@@ -1,0 +1,1031 @@
+/// W13-4 (1/3): Per-Material Separable Christensen-Burley Subsurface Scattering (SSS) Profile LUTs.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, Wasm32-clean) GPU subsurface scattering pipeline:
+///   - `SssProfileCatalog` supporting up to 32 simultaneous per-material SSS profiles, pre-loaded
+///     with 8 physically measured optical presets (`HumanSkinCaucasian`, `HumanSkinMelaninRich`,
+///     `HumanEarCartilage`, `Marble`, `Jade`, `CandleWax`, `FoliageLeaf`, `Milk`) plus arbitrary
+///     custom `SssProfileDesc` entries.
+///   - Exact Christensen-Burley (2015) normalized radial diffusion profile
+///       `R(r) = (exp(-r / d) + exp(-r / (3 * d))) / (8 * pi * d * r)`
+///     pre-integrated into a compact `256 x 32` `FMT_RGBA16FLOAT` GPU LUT:
+///       * Columns `0..239`: quadratic-warped radial diffusion kernel `2*pi*r*R(r)` (RGB) + exact CDF (A)
+///       * Columns `240..252`: 13 importance-sampled 1D separable Burley tap weights `(wR, wG, wB)`
+///         and signed millimeter offsets `(offset_mm)` obtained via quadrature of the 1D marginal
+///         `K_1D(x) = 2 * integral_0^inf R(sqrt(x^2 + y^2)) dy`, strictly energy-normalized per channel!
+///       * Columns `253..255`: per-profile `(dR, dG, dB, r_max)`, `(scatter_rgb, dual_lobe_weight)`,
+///         and `(boundary_bleed, ...)`.
+///   - Real GPU 2-pass bilateral screen-space separable Burley SSS stage (`SssProfileStage`):
+///     horizontal + vertical 13-tap depth/normal/profile-aware diffusion scaled by projected
+///     world-space `fov` & pixel depth so scattering radius stays physically constant in millimeters
+///     at any camera distance, with strict zero light bleeding across depth discontinuities!
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 1. Constants & Compact Configurations (all `@derive(Copy)` structs <= 96 B)
+// ---------------------------------------------------------------------------
+
+pub const SSS_MAX_PROFILES: u32        = 32u32
+pub const SSS_LUT_WIDTH: u32           = 256u32
+pub const SSS_LUT_HEIGHT: u32          = 32u32
+pub const SSS_RADIAL_COLS: u32         = 240u32
+pub const SSS_TAP_COL_START: u32       = 240u32
+pub const SSS_TAP_COUNT: u32           = 13u32
+pub const SSS_META0_COL: u32           = 253u32
+pub const SSS_META1_COL: u32           = 254u32
+pub const SSS_META2_COL: u32           = 255u32
+pub const SSS_DEPTH_LINEAR_METERS: u32 = 0u32
+pub const SSS_DEPTH_REVERSE_Z: u32     = 1u32
+pub const SSS_PROFILE_NONE: u32        = 0u32
+pub const SSS_PROFILE_HUMAN_SKIN: u32  = 1u32
+pub const SSS_PROFILE_MELANIN: u32     = 2u32
+pub const SSS_PROFILE_CARTILAGE: u32   = 3u32
+pub const SSS_PROFILE_MARBLE: u32      = 4u32
+pub const SSS_PROFILE_JADE: u32        = 5u32
+pub const SSS_PROFILE_WAX: u32         = 6u32
+pub const SSS_PROFILE_FOLIAGE: u32     = 7u32
+pub const SSS_PROFILE_MILK: u32        = 8u32
+priv const SSS_PI: f32                 = 3.14159265358979323846f32
+
+/// Physically measured built-in subsurface scattering material presets (mask IDs `1..=8`,
+/// catalog slots `0..=7`). Mask ID `0` is reserved for non-SSS opaque surfaces.
+@derive(Copy, Eq, Show)
+pub enum SssProfilePreset {
+    HumanSkinCaucasian
+    HumanSkinMelaninRich
+    HumanEarCartilage
+    Marble
+    Jade
+    CandleWax
+    FoliageLeaf
+    Milk
+}
+
+/// 1-based mask ID (`1..=8`) written into the per-pixel `profile_mask` texture for built-in presets.
+@inline @deterministic
+pub fn SssProfilePreset.mask_id(p: SssProfilePreset) -> u32 {
+    match p {
+        .HumanSkinCaucasian   => 1u32
+        .HumanSkinMelaninRich => 2u32
+        .HumanEarCartilage    => 3u32
+        .Marble               => 4u32
+        .Jade                 => 5u32
+        .CandleWax            => 6u32
+        .FoliageLeaf          => 7u32
+        .Milk                 => 8u32
+    }
+}
+
+/// 0-based catalog row index (`0..=7`) in the `256 x 32` LUT for built-in presets.
+@inline @deterministic
+pub fn SssProfilePreset.slot_index(p: SssProfilePreset) -> u32 {
+    p.mask_id() - 1u32
+}
+
+/// Compact 32-byte per-material Subsurface Scattering profile descriptor (`32 B < 104 B`).
+/// - `mean_free_path_mm`: RGB optical mean free path in millimeters (`[R, G, B]`).
+/// - `scatter_color`: RGB subsurface albedo / transmission tint in `[0, 1]`.
+/// - `dual_lobe_weight`: blend weight `[0, 0.8]` of tight epidermal/surface specular-diffuse lobe (`0.35 * d`).
+/// - `boundary_bleed`: cross-profile bleed allowance `[0, 1]` between two adjacent SSS materials.
+@derive(Copy, Eq, Show)
+pub struct SssProfileDesc {
+    pub mean_free_path_mm: [f32; 3]
+    pub scatter_color: [f32; 3]
+    pub dual_lobe_weight: f32
+    pub boundary_bleed: f32
+}
+
+/// Returns the physically measured `SssProfileDesc` for a built-in optical preset.
+@deterministic
+pub fn SssProfileDesc.from_preset(preset: SssProfilePreset) -> SssProfileDesc {
+    match preset {
+        .HumanSkinCaucasian => SssProfileDesc {
+            mean_free_path_mm: [3.67f32, 1.37f32, 0.68f32]
+            scatter_color: [1.00f32, 0.90f32, 0.84f32]
+            dual_lobe_weight: 0.25f32
+            boundary_bleed: 0.15f32
+        }
+        .HumanSkinMelaninRich => SssProfileDesc {
+            mean_free_path_mm: [2.15f32, 0.82f32, 0.38f32]
+            scatter_color: [0.85f32, 0.66f32, 0.52f32]
+            dual_lobe_weight: 0.30f32
+            boundary_bleed: 0.12f32
+        }
+        .HumanEarCartilage => SssProfileDesc {
+            mean_free_path_mm: [6.80f32, 1.95f32, 0.85f32]
+            scatter_color: [1.00f32, 0.72f32, 0.60f32]
+            dual_lobe_weight: 0.20f32
+            boundary_bleed: 0.25f32
+        }
+        .Marble => SssProfileDesc {
+            mean_free_path_mm: [8.51f32, 5.57f32, 3.95f32]
+            scatter_color: [0.95f32, 0.94f32, 0.91f32]
+            dual_lobe_weight: 0.15f32
+            boundary_bleed: 0.10f32
+        }
+        .Jade => SssProfileDesc {
+            mean_free_path_mm: [1.20f32, 6.40f32, 2.35f32]
+            scatter_color: [0.62f32, 0.98f32, 0.76f32]
+            dual_lobe_weight: 0.18f32
+            boundary_bleed: 0.14f32
+        }
+        .CandleWax => SssProfileDesc {
+            mean_free_path_mm: [9.80f32, 6.20f32, 2.40f32]
+            scatter_color: [1.00f32, 0.92f32, 0.74f32]
+            dual_lobe_weight: 0.12f32
+            boundary_bleed: 0.20f32
+        }
+        .FoliageLeaf => SssProfileDesc {
+            mean_free_path_mm: [1.45f32, 4.90f32, 0.75f32]
+            scatter_color: [0.76f32, 0.96f32, 0.48f32]
+            dual_lobe_weight: 0.22f32
+            boundary_bleed: 0.18f32
+        }
+        .Milk => SssProfileDesc {
+            mean_free_path_mm: [10.90f32, 12.20f32, 13.80f32]
+            scatter_color: [0.98f32, 0.98f32, 0.99f32]
+            dual_lobe_weight: 0.10f32
+            boundary_bleed: 0.08f32
+        }
+    }
+}
+
+/// Clamps all physical parameters of a profile into valid non-singular ranges.
+@deterministic
+pub fn SssProfileDesc.sanitized(d: SssProfileDesc) -> SssProfileDesc {
+    SssProfileDesc {
+        mean_free_path_mm: [
+            pe_math.f32_clamp(d.mean_free_path_mm[0u64], 0.05f32, 80.0f32),
+            pe_math.f32_clamp(d.mean_free_path_mm[1u64], 0.05f32, 80.0f32),
+            pe_math.f32_clamp(d.mean_free_path_mm[2u64], 0.05f32, 80.0f32),
+        ]
+        scatter_color: [
+            pe_math.f32_clamp(d.scatter_color[0u64], 0.01f32, 1.0f32),
+            pe_math.f32_clamp(d.scatter_color[1u64], 0.01f32, 1.0f32),
+            pe_math.f32_clamp(d.scatter_color[2u64], 0.01f32, 1.0f32),
+        ]
+        dual_lobe_weight: pe_math.f32_clamp(d.dual_lobe_weight, 0.0f32, 0.85f32)
+        boundary_bleed: pe_math.f32_clamp(d.boundary_bleed, 0.0f32, 1.0f32)
+    }
+}
+
+/// Compact runtime bilateral SSS stage configuration (`44 B < 104 B`).
+@derive(Copy, Eq, Show)
+pub struct SssStageConfig {
+    pub fov_y_rad: f32 = 0.78539816f32 // 45 degrees
+    pub near_m: f32 = 0.05f32
+    pub depth_mode: u32 = SSS_DEPTH_LINEAR_METERS
+    pub max_screen_radius_px: f32 = 64.0f32
+    pub depth_falloff_mm: f32 = 6.0f32
+    pub depth_discontinuity_mm: f32 = 18.0f32
+    pub normal_power: f32 = 4.0f32
+    pub scatter_strength: f32 = 1.0f32
+}
+
+pub fn SssStageConfig.default() -> SssStageConfig { SssStageConfig {} }
+
+/// Compact GPU uniform block for `SssProfileStage` (`64 B <= 96 B`, `std140`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct SssStageParamsGpu {
+    /// `(width, height, depth_mode, active_profile_count)`
+    pub dims_mode: simd<u32, 4>
+    /// `(fov_y_rad, near_m, max_screen_radius_px, focal_y_px)`
+    pub proj_params: simd<f32, 4>
+    /// `(depth_falloff_inv_mm, normal_power, depth_discontinuity_mm, scatter_strength)`
+    pub bilateral_params: simd<f32, 4>
+    /// `(axis_x, axis_y, lut_width_f, lut_height_f)`
+    pub axis_lut: simd<f32, 4>
+}
+
+pub fn SssStageParamsGpu.from_config(
+    width: u32,
+    height: u32,
+    active_profiles: u32,
+    cfg: SssStageConfig,
+) -> SssStageParamsGpu {
+    let fov = pe_math.f32_clamp(cfg.fov_y_rad, 0.1f32, 2.8f32)
+    let half_tan = std.f32.sin(fov * 0.5f32) / pe_math.f32_max(std.f32.cos(fov * 0.5f32), 1.0e-4f32)
+    let focal_y_px = (0.5f32 * pe_math.f32_max(height.to_f32(), 1.0f32)) / pe_math.f32_max(half_tan, 1.0e-4f32)
+    let falloff_inv = 1.0f32 / pe_math.f32_max(cfg.depth_falloff_mm, 0.1f32)
+    SssStageParamsGpu {
+        dims_mode: std.simd.u32x4.from_array([width, height, cfg.depth_mode, active_profiles])
+        proj_params: std.simd.f32x4.from_array([
+            fov,
+            pe_math.f32_max(cfg.near_m, 1.0e-4f32),
+            pe_math.f32_clamp(cfg.max_screen_radius_px, 2.0f32, 128.0f32),
+            focal_y_px,
+        ])
+        bilateral_params: std.simd.f32x4.from_array([
+            falloff_inv,
+            pe_math.f32_clamp(cfg.normal_power, 0.5f32, 32.0f32),
+            pe_math.f32_max(cfg.depth_discontinuity_mm, 0.5f32),
+            pe_math.f32_clamp(cfg.scatter_strength, 0.0f32, 1.0f32),
+        ])
+        axis_lut: std.simd.f32x4.from_array([1.0f32, 0.0f32, SSS_LUT_WIDTH.to_f32(), SSS_LUT_HEIGHT.to_f32()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact Christensen-Burley (2015) Diffusion Math & Octahedral Normal Helpers
+// ---------------------------------------------------------------------------
+
+/// Christensen-Burley (2015) searchlight albedo scaling factor `s(A) = 1.85 - A + 7 * |A - 0.8|^3`.
+@inline @deterministic
+pub fn burley_scaling_factor(albedo: f32) -> f32 {
+    let a = pe_math.f32_clamp(albedo, 0.01f32, 0.99f32)
+    let diff = std.f32.abs(a - 0.8f32)
+    1.85f32 - a + 7.0f32 * diff * diff * diff
+}
+
+/// Converts physical mean free path `mfp_mm` and surface albedo `A` into Burley shape `d` (mm).
+@inline @deterministic
+pub fn burley_shape_d(mfp_mm: f32, albedo: f32) -> f32 {
+    let s = pe_math.f32_max(burley_scaling_factor(albedo), 0.1f32)
+    pe_math.f32_max(mfp_mm / s, 0.02f32)
+}
+
+/// Exact Christensen-Burley (2015) normalized radial diffusion profile:
+///   `R(r) = (exp(-r / d) + exp(-r / (3 * d))) / (8 * pi * d * r)`
+/// Satisfies `integral_0^inf 2 * pi * r * R(r) dr == 1`.
+@inline @deterministic
+pub fn burley_diffusion_r(r_mm: f32, d_mm: f32) -> f32 {
+    let d = pe_math.f32_max(d_mm, 1.0e-4f32)
+    let r = pe_math.f32_max(r_mm, 1.0e-5f32)
+    let e1 = std.f32.exp(-r / d)
+    let e3 = std.f32.exp(-r / (3.0f32 * d))
+    (e1 + e3) / (8.0f32 * SSS_PI * d * r)
+}
+
+/// Exact radial probability density `2 * pi * r * R(r) = (exp(-r / d) + exp(-r / (3 * d))) / (4 * d)`.
+/// Bounded at `r = 0` (value `0.5 / d`), ideal for `FMT_RGBA16FLOAT` LUT storage.
+@inline @deterministic
+pub fn burley_radial_pdf(r_mm: f32, d_mm: f32) -> f32 {
+    let d = pe_math.f32_max(d_mm, 1.0e-4f32)
+    let r = pe_math.f32_max(r_mm, 0.0f32)
+    (std.f32.exp(-r / d) + std.f32.exp(-r / (3.0f32 * d))) / (4.0f32 * d)
+}
+
+/// Exact analytical Christensen-Burley radial CDF:
+///   `F(r) = integral_0^r 2 * pi * u * R(u) du = 1 - 0.25 * exp(-r / d) - 0.75 * exp(-r / (3 * d))`.
+@inline @deterministic
+pub fn burley_radial_cdf(r_mm: f32, d_mm: f32) -> f32 {
+    let d = pe_math.f32_max(d_mm, 1.0e-4f32)
+    let r = pe_math.f32_max(r_mm, 0.0f32)
+    pe_math.f32_clamp(1.0f32 - 0.25f32 * std.f32.exp(-r / d) - 0.75f32 * std.f32.exp(-r / (3.0f32 * d)), 0.0f32, 1.0f32)
+}
+
+/// Exact 1D separable marginal of Christensen-Burley `R(r)`:
+///   `K_1D(x) = 2 * integral_0^inf R(sqrt(x^2 + y^2)) dy`
+/// Evaluated via smooth hyperbolic quadrature `y = s * sinh(t)`, `dy = s * cosh(t) dt`.
+@deterministic
+pub fn burley_marginal_1d(x_mm: f32, d_mm: f32) -> f32 {
+    let d = pe_math.f32_max(d_mm, 1.0e-4f32)
+    let ax = pe_math.f32_max(std.f32.abs(x_mm), 0.015f32 * d)
+    let s = pe_math.f32_max(ax, 0.12f32 * d)
+    let t_max = 6.5f32
+    let steps = 48u32
+    let dt = t_max / steps.to_f32()
+    let sum = 0.0f32
+    for i in 0u32..steps {
+        let t = (i.to_f32() + 0.5f32) * dt
+        let ep = std.f32.exp(t)
+        let em = 1.0f32 / ep
+        let sh = 0.5f32 * (ep - em)
+        let ch = 0.5f32 * (ep + em)
+        let y = s * sh
+        let r = std.f32.sqrt(ax * ax + y * y)
+        sum += burley_diffusion_r(r, d) * (s * ch) * dt
+    }
+    2.0f32 * sum
+}
+
+/// Dual-lobe 1D Burley marginal combining deep dermal diffusion `d` with tight surface lobe `0.35 * d`.
+@deterministic
+pub fn burley_dual_marginal_1d(x_mm: f32, d_mm: f32, dual_lobe_weight: f32) -> f32 {
+    let w = pe_math.f32_clamp(dual_lobe_weight, 0.0f32, 0.85f32)
+    let deep = burley_marginal_1d(x_mm, d_mm)
+    if w <= 1.0e-5f32 { return deep }
+    let tight = burley_marginal_1d(x_mm, pe_math.f32_max(0.35f32 * d_mm, 0.01f32))
+    (1.0f32 - w) * deep + w * tight
+}
+
+/// Octahedral unit-vector encoding matching `WGSL_SSS_BURLEY::sss_oct_decode` (`[-1, 1]^2`).
+@deterministic
+pub fn sss_oct_encode(n_in: pe_math.Vec3) -> pe_math.Vec2 {
+    let n = n_in.normalize()
+    let denom = pe_math.f32_max(std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z), 1.0e-6f32)
+    let ox = n.x / denom
+    let oy = n.y / denom
+    if n.z < 0.0f32 {
+        let sx = if ox >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if oy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        pe_math.Vec2.new((1.0f32 - std.f32.abs(oy)) * sx, (1.0f32 - std.f32.abs(ox)) * sy)
+    } else {
+        pe_math.Vec2.new(ox, oy)
+    }
+}
+
+/// Octahedral unit-vector decoding matching `WGSL_SSS_BURLEY::sss_oct_decode`.
+@deterministic
+pub fn sss_oct_decode(e: pe_math.Vec2) -> pe_math.Vec3 {
+    let nx = e.x
+    let ny = e.y
+    let nz = 1.0f32 - std.f32.abs(nx) - std.f32.abs(ny)
+    if nz < 0.0f32 {
+        let sx = if nx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if ny >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let fx = (1.0f32 - std.f32.abs(ny)) * sx
+        let fy = (1.0f32 - std.f32.abs(nx)) * sy
+        pe_math.Vec3.new(fx, fy, nz).normalize()
+    } else {
+        pe_math.Vec3.new(nx, ny, nz).normalize()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `SssProfileCatalog`: Up to 32 Simultaneous Per-Material Burley LUT Baking
+// ---------------------------------------------------------------------------
+
+/// Manages up to 32 simultaneous per-material SSS profiles and pre-integrates them into
+/// a compact `256 x 32` `FMT_RGBA16FLOAT` GPU LUT texture (`65,536 bytes`).
+pub struct SssProfileCatalog {
+    pub profiles: Vec<SssProfileDesc>
+    pub dirty: bool = true
+}
+
+pub fn SssProfileCatalog.new() -> SssProfileCatalog {
+    SssProfileCatalog {
+        profiles: Vec.with_capacity<SssProfileDesc>(SSS_MAX_PROFILES.to_u64())
+        dirty: true
+    }
+}
+
+/// Creates a catalog pre-populated with all 8 physically measured optical presets at
+/// slots `0..=7` (per-pixel mask IDs `1..=8`).
+pub fn SssProfileCatalog.with_builtin_presets() -> SssProfileCatalog {
+    let cat = SssProfileCatalog.new()
+    cat.profiles.push(SssProfileDesc.from_preset(.HumanSkinCaucasian))
+    cat.profiles.push(SssProfileDesc.from_preset(.HumanSkinMelaninRich))
+    cat.profiles.push(SssProfileDesc.from_preset(.HumanEarCartilage))
+    cat.profiles.push(SssProfileDesc.from_preset(.Marble))
+    cat.profiles.push(SssProfileDesc.from_preset(.Jade))
+    cat.profiles.push(SssProfileDesc.from_preset(.CandleWax))
+    cat.profiles.push(SssProfileDesc.from_preset(.FoliageLeaf))
+    cat.profiles.push(SssProfileDesc.from_preset(.Milk))
+    cat.dirty = true
+    cat
+}
+
+pub fn SssProfileCatalog.count(c: view SssProfileCatalog) -> u32 {
+    c.profiles.len().to_u32()
+}
+
+/// Appends a custom `SssProfileDesc` and returns its 1-based `profile_mask` ID (`1..=32`),
+/// or `.None` if all 32 slots are occupied.
+pub fn SssProfileCatalog.register(mut c: SssProfileCatalog, desc: SssProfileDesc) -> Option<u32> {
+    if c.profiles.len() >= SSS_MAX_PROFILES.to_u64() {
+        return .None
+    }
+    c.profiles.push(desc.sanitized())
+    c.dirty = true
+    .Some(c.profiles.len().to_u32())
+}
+
+/// Replaces or fills a specific 0-based slot (`0..31`). Returns `true` on success.
+pub fn SssProfileCatalog.set_slot(mut c: SssProfileCatalog, slot: u32, desc: SssProfileDesc) -> bool {
+    if slot >= SSS_MAX_PROFILES { return false }
+    let clean = desc.sanitized()
+    let idx = slot.to_u64()
+    let fallback = SssProfileDesc.from_preset(.HumanSkinCaucasian)
+    let need = idx + 1u64
+    if c.profiles.len() < need {
+        c.profiles.reserve(need - c.profiles.len())
+        while c.profiles.len() < need {
+            c.profiles.push(fallback)
+        }
+    }
+    c.profiles[idx] = clean
+    c.dirty = true
+    true
+}
+
+pub fn SssProfileCatalog.get_slot(c: view SssProfileCatalog, slot: u32) -> Option<SssProfileDesc> {
+    let idx = slot.to_u64()
+    if idx < c.profiles.len() { .Some(c.profiles[idx]) } else { .None }
+}
+
+priv fn sss_write_rgba16f(mut dst: Vec<u8>, texel_idx: u64, r: f32, g: f32, b: f32, a: f32) {
+    let off = texel_idx * 8u64
+    let hr = pe_math.f16_from_f32(r)
+    let hg = pe_math.f16_from_f32(g)
+    let hb = pe_math.f16_from_f32(b)
+    let ha = pe_math.f16_from_f32(a)
+    dst[off + 0u64] = (hr & 0xffu16).to_u8()
+    dst[off + 1u64] = ((hr >> 8u16) & 0xffu16).to_u8()
+    dst[off + 2u64] = (hg & 0xffu16).to_u8()
+    dst[off + 3u64] = ((hg >> 8u16) & 0xffu16).to_u8()
+    dst[off + 4u64] = (hb & 0xffu16).to_u8()
+    dst[off + 5u64] = ((hb >> 8u16) & 0xffu16).to_u8()
+    dst[off + 6u64] = (ha & 0xffu16).to_u8()
+    dst[off + 7u64] = ((ha >> 8u16) & 0xffu16).to_u8()
+}
+
+/// Computes the 13 importance-sampled 1D separable Burley tap offsets (mm) and strictly
+/// energy-normalized RGB weights (`sum_t w[t][c] == 1.0`) for a single `SssProfileDesc`.
+@deterministic
+pub fn sss_integrate_profile_taps(desc: SssProfileDesc) -> ([f32; 13], [[f32; 3]; 13], [f32; 3], f32) {
+    let p = desc.sanitized()
+    let d_rgb = [
+        burley_shape_d(p.mean_free_path_mm[0u64], p.scatter_color[0u64]),
+        burley_shape_d(p.mean_free_path_mm[1u64], p.scatter_color[1u64]),
+        burley_shape_d(p.mean_free_path_mm[2u64], p.scatter_color[2u64]),
+    ]
+    let d_max = pe_math.f32_max(d_rgb[0u64], pe_math.f32_max(d_rgb[1u64], d_rgb[2u64]))
+    let r_max = 5.0f32 * d_max
+
+    // Non-uniform importance-sampled positive radial quantiles clustered tightly near center
+    // so both narrow blue/green MFPs and wide red/jade/marble MFPs resolve accurately!
+    let pos_q: [f32; 6] = [0.045f32, 0.125f32, 0.255f32, 0.440f32, 0.690f32, 1.000f32]
+    let offsets: [f32; 13] = [0.0f32; 13]
+    offsets[6u64] = 0.0f32
+    for k in 0u64..6u64 {
+        let dist = r_max * pos_q[k]
+        offsets[5u64 - k] = -dist
+        offsets[7u64 + k] = dist
+    }
+
+    // Integrate exact dual-lobe 1D Burley marginal over each tap's Voronoi bin `[x_lo, x_hi]`
+    let weights: [[f32; 3]; 13] = [[0.0f32; 3]; 13]
+    let totals: [f32; 3] = [0.0f32; 3]
+    let quad_n = 12u32
+    for t in 0u64..13u64 {
+        let x_lo = if t == 0u64 {
+            -1.35f32 * r_max
+        } else {
+            0.5f32 * (offsets[t - 1u64] + offsets[t])
+        }
+        let x_hi = if t == 12u64 {
+            1.35f32 * r_max
+        } else {
+            0.5f32 * (offsets[t] + offsets[t + 1u64])
+        }
+        let dx = (x_hi - x_lo) / quad_n.to_f32()
+        for c in 0u64..3u64 {
+            let acc = 0.0f32
+            for q in 0u32..quad_n {
+                let x = x_lo + (q.to_f32() + 0.5f32) * dx
+                acc += burley_dual_marginal_1d(x, d_rgb[c], p.dual_lobe_weight) * dx
+            }
+            weights[t][c] = acc
+            totals[c] += acc
+        }
+    }
+
+    // Strictly normalize per RGB channel so sum_t weights[t][c] == 1.0 (exact energy conservation!)
+    for t in 0u64..13u64 {
+        for c in 0u64..3u64 {
+            let denom = pe_math.f32_max(totals[c], 1.0e-8f32)
+            weights[t][c] = weights[t][c] / denom
+        }
+    }
+
+    (offsets, weights, d_rgb, r_max)
+}
+
+/// Pre-integrates all active profiles (up to 32) into a `256 x 32` `FMT_RGBA16FLOAT` byte buffer
+/// (`65,536` bytes) ready for direct GPU upload via `k.dev.write_image(...)`.
+pub fn SssProfileCatalog.bake_lut_rgba16f(c: view SssProfileCatalog) -> Vec<u8> {
+    let total_texels = SSS_LUT_WIDTH.to_u64() * SSS_LUT_HEIGHT.to_u64()
+    let out = Vec.filled<u8>(total_texels * 8u64, 0u8)
+    let fallback = SssProfileDesc.from_preset(.HumanSkinCaucasian)
+
+    for row in 0u32..SSS_LUT_HEIGHT {
+        let desc = if row.to_u64() < c.profiles.len() { c.profiles[row.to_u64()] } else { fallback }
+        let p = desc.sanitized()
+        let (offsets, weights, d_rgb, r_max) = sss_integrate_profile_taps(p)
+        let d_max = pe_math.f32_max(d_rgb[0u64], pe_math.f32_max(d_rgb[1u64], d_rgb[2u64]))
+        let row_base = row.to_u64() * SSS_LUT_WIDTH.to_u64()
+
+        // Columns 0..239: Quadratic-warped exact radial Burley PDF (RGB) + exact analytical CDF (A)
+        let denom_u = (SSS_RADIAL_COLS - 1u32).to_f32()
+        for col in 0u32..SSS_RADIAL_COLS {
+            let u = col.to_f32() / denom_u
+            let r_mm = r_max * (u * u)
+            let w_dl = p.dual_lobe_weight
+            let kr = (1.0f32 - w_dl) * burley_radial_pdf(r_mm, d_rgb[0u64])
+                + w_dl * burley_radial_pdf(r_mm, pe_math.f32_max(0.35f32 * d_rgb[0u64], 0.01f32))
+            let kg = (1.0f32 - w_dl) * burley_radial_pdf(r_mm, d_rgb[1u64])
+                + w_dl * burley_radial_pdf(r_mm, pe_math.f32_max(0.35f32 * d_rgb[1u64], 0.01f32))
+            let kb = (1.0f32 - w_dl) * burley_radial_pdf(r_mm, d_rgb[2u64])
+                + w_dl * burley_radial_pdf(r_mm, pe_math.f32_max(0.35f32 * d_rgb[2u64], 0.01f32))
+            let cdf = burley_radial_cdf(r_mm, d_max)
+            sss_write_rgba16f(mut out, row_base + col.to_u64(), kr, kg, kb, cdf)
+        }
+
+        // Columns 240..252: 13 importance-sampled separable tap weights (RGB) + signed offset_mm (A)
+        for t in 0u64..13u64 {
+            let col = SSS_TAP_COL_START.to_u64() + t
+            sss_write_rgba16f(
+                mut out,
+                row_base + col,
+                weights[t][0u64],
+                weights[t][1u64],
+                weights[t][2u64],
+                offsets[t],
+            )
+        }
+
+        // Columns 253..255: Per-profile optical metadata packed directly in LUT
+        sss_write_rgba16f(mut out, row_base + SSS_META0_COL.to_u64(), d_rgb[0u64], d_rgb[1u64], d_rgb[2u64], r_max)
+        sss_write_rgba16f(
+            mut out,
+            row_base + SSS_META1_COL.to_u64(),
+            p.scatter_color[0u64],
+            p.scatter_color[1u64],
+            p.scatter_color[2u64],
+            p.dual_lobe_weight,
+        )
+        sss_write_rgba16f(mut out, row_base + SSS_META2_COL.to_u64(), p.boundary_bleed, 0.001f32, 0.0f32, 1.0f32)
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 4. Inline WGSL 2-Pass Bilateral Separable Burley SSS Compute Shader
+// ---------------------------------------------------------------------------
+
+pub const WGSL_SSS_BURLEY_SEPARABLE: str = r#"
+struct SssStageParams {
+    dims_mode: vec4u,         // (width, height, depth_mode, active_profiles)
+    proj_params: vec4f,       // (fov_y_rad, near_m, max_screen_radius_px, focal_y_px)
+    bilateral_params: vec4f,  // (depth_falloff_inv_mm, normal_power, depth_discontinuity_mm, scatter_strength)
+    axis_lut: vec4f,          // (unused, unused, lut_width_f, lut_height_f)
+};
+
+@group(0) @binding(0) var<uniform> sss_params: SssStageParams;
+@group(0) @binding(1) var sss_lut_tex: texture_2d<f32>;
+@group(0) @binding(2) var sss_src_hdr: texture_2d<f32>;
+@group(0) @binding(3) var sss_depth_tex: texture_2d<f32>;
+@group(0) @binding(4) var sss_normal_tex: texture_2d<f32>;
+@group(0) @binding(5) var sss_profile_mask: texture_2d<u32>;
+@group(0) @binding(6) var sss_dst_hdr: texture_storage_2d<rgba16float, write>;
+
+const SSS_TAP_COL_START: i32 = 240;
+const SSS_META1_COL: i32 = 254;
+const SSS_META2_COL: i32 = 255;
+
+fn sss_decode_linear_depth_m(raw_z: f32) -> f32 {
+    if (sss_params.dims_mode.z == 0u) {
+        return max(raw_z, 0.005);
+    }
+    // Perspective Reverse-Z (`z_ndc = near / z_view`)
+    return sss_params.proj_params.y / max(raw_z, 1e-5);
+}
+
+fn sss_oct_decode(e: vec2f) -> vec3f {
+    let nz = 1.0 - abs(e.x) - abs(e.y);
+    var v = vec3f(e.x, e.y, nz);
+    if (nz < 0.0) {
+        let sx = select(-1.0, 1.0, e.x >= 0.0);
+        let sy = select(-1.0, 1.0, e.y >= 0.0);
+        v = vec3f((1.0 - abs(e.y)) * sx, (1.0 - abs(e.x)) * sy, nz);
+    }
+    let len = length(v);
+    if (len < 1e-6) { return vec3f(0.0, 0.0, 1.0); }
+    return v / len;
+}
+
+fn sss_run_axis(gid: vec3u, axis: vec2f, is_vertical: bool) {
+    let w = sss_params.dims_mode.x;
+    let h = sss_params.dims_mode.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let center_xy = vec2i(i32(gid.x), i32(gid.y));
+    let center_rgba = textureLoad(sss_src_hdr, center_xy, 0);
+    let center_prof = textureLoad(sss_profile_mask, center_xy, 0).x;
+
+    // Mask ID 0 = non-SSS opaque surface -> exact passthrough!
+    if (center_prof == 0u) {
+        textureStore(sss_dst_hdr, center_xy, center_rgba);
+        return;
+    }
+
+    let max_slot = max(sss_params.dims_mode.w, 1u) - 1u;
+    let lut_row = i32(min(center_prof - 1u, min(max_slot, 31u)));
+
+    let c_depth_m = sss_decode_linear_depth_m(textureLoad(sss_depth_tex, center_xy, 0).x);
+    let c_normal = sss_oct_decode(textureLoad(sss_normal_tex, center_xy, 0).xy);
+
+    // Project 1 mm at linear depth `c_depth_m` into screen-space pixels using exact vertical focal length!
+    let focal_y_px = sss_params.proj_params.w;
+    let max_radius_px = sss_params.proj_params.z;
+    let px_per_mm = (0.001 * focal_y_px) / max(c_depth_m, 0.01);
+
+    let falloff_inv_mm = sss_params.bilateral_params.x;
+    let normal_pow = sss_params.bilateral_params.y;
+    let disc_mm = sss_params.bilateral_params.z;
+    let strength = sss_params.bilateral_params.w;
+
+    let meta1 = textureLoad(sss_lut_tex, vec2i(SSS_META1_COL, lut_row), 0);
+    let meta2 = textureLoad(sss_lut_tex, vec2i(SSS_META2_COL, lut_row), 0);
+    let boundary_bleed = clamp(meta2.x, 0.0, 1.0);
+    let scatter_tint = clamp(meta1.rgb, vec3f(0.01), vec3f(1.0));
+
+    // Scale taps uniformly if outermost tap exceeds `max_radius_px` so aspect & relative channel ratios stay intact
+    let outer_tap = textureLoad(sss_lut_tex, vec2i(SSS_TAP_COL_START + 12, lut_row), 0);
+    let outer_px = abs(outer_tap.w) * px_per_mm;
+    let radius_scale = select(1.0, max_radius_px / max(outer_px, 1e-4), outer_px > max_radius_px);
+
+    let max_xy = vec2i(i32(w) - 1, i32(h) - 1);
+    var accum_rgb = vec3f(0.0);
+    var weight_sum = vec3f(0.0);
+
+    for (var t: i32 = 0; t < 13; t = t + 1) {
+        let tap = textureLoad(sss_lut_tex, vec2i(SSS_TAP_COL_START + t, lut_row), 0);
+        let tap_w = max(tap.rgb, vec3f(0.0));
+        let offset_px = tap.w * px_per_mm * radius_scale;
+
+        if (t == 6) {
+            accum_rgb = accum_rgb + center_rgba.rgb * tap_w;
+            weight_sum = weight_sum + tap_w;
+            continue;
+        }
+
+        let sample_f = vec2f(f32(center_xy.x), f32(center_xy.y)) + axis * offset_px;
+        let sample_xy = clamp(vec2i(i32(round(sample_f.x)), i32(round(sample_f.y))), vec2i(0, 0), max_xy);
+
+        let s_prof = textureLoad(sss_profile_mask, sample_xy, 0).x;
+        var w_prof = 0.0;
+        if (s_prof == center_prof) {
+            w_prof = 1.0;
+        } else if (s_prof != 0u) {
+            w_prof = boundary_bleed;
+        }
+
+        if (w_prof <= 0.0) {
+            continue;
+        }
+
+        let s_depth_m = sss_decode_linear_depth_m(textureLoad(sss_depth_tex, sample_xy, 0).x);
+        let dz_mm = abs(s_depth_m - c_depth_m) * 1000.0;
+        if (dz_mm > disc_mm) {
+            // Strict zero bleed across depth discontinuities!
+            continue;
+        }
+
+        let dz_scaled = dz_mm * falloff_inv_mm;
+        let w_depth = exp(-(dz_scaled * dz_scaled));
+
+        let s_normal = sss_oct_decode(textureLoad(sss_normal_tex, sample_xy, 0).xy);
+        let ndot = clamp(dot(c_normal, s_normal), 0.0, 1.0);
+        let w_normal = pow(ndot, normal_pow);
+
+        let b_w = w_prof * w_depth * w_normal;
+        let eff_w = tap_w * b_w;
+        let s_rgb = textureLoad(sss_src_hdr, sample_xy, 0).rgb;
+        accum_rgb = accum_rgb + s_rgb * eff_w;
+        weight_sum = weight_sum + eff_w;
+    }
+
+    // Energy-conserving bilateral normalization: rejected taps re-fold cleanly onto valid surface taps
+    let scattered = accum_rgb / max(weight_sum, vec3f(1e-5));
+    var out_rgb = scattered;
+    if (is_vertical) {
+        // Apply subtle profile scatter tint only to the diffused delta so white-balance stays energy-conserving
+        let diffused_delta = scattered - center_rgba.rgb;
+        let tinted = max(center_rgba.rgb + diffused_delta * scatter_tint, vec3f(0.0));
+        out_rgb = mix(center_rgba.rgb, tinted, strength);
+    }
+    textureStore(sss_dst_hdr, center_xy, vec4f(out_rgb, center_rgba.a));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn sss_burley_horiz(@builtin(global_invocation_id) gid: vec3u) {
+    sss_run_axis(gid, vec2f(1.0, 0.0), false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn sss_burley_vert(@builtin(global_invocation_id) gid: vec3u) {
+    sss_run_axis(gid, vec2f(0.0, 1.0), true);
+}
+"#
+
+// ---------------------------------------------------------------------------
+// 5. Live GPU 2-Pass Bilateral Separable Burley SSS Stage (`SssProfileStage`)
+// ---------------------------------------------------------------------------
+
+/// Live GPU 2-pass bilateral screen-space separable Burley SSS stage with cached bind groups,
+/// `256 x 32` `FMT_RGBA16FLOAT` profile LUT, optional hardware timestamp queries, and clean
+/// zero-leak `give_back` teardown.
+pub struct SssProfileStage {
+    pub width: u32
+    pub height: u32
+    pub active_profiles: u32
+    pub lut_img: pe_gpu_abi.Image
+    pub lut_view: pe_gpu_abi.ImageView
+    pub temp_img: pe_gpu_abi.Image
+    pub temp_view: pe_gpu_abi.ImageView
+    pub output_img: pe_gpu_abi.Image
+    pub output_view: pe_gpu_abi.ImageView
+    pub params_buf: pe_gpu_abi.Buffer
+    shader_mod: pe_gpu_abi.ShaderModule
+    pub horiz_pipe: pe_gpu_abi.ComputePipeline
+    pub vert_pipe: pe_gpu_abi.ComputePipeline
+    horiz_bg: Option<pe_gpu_abi.BindGroup> = .None
+    vert_bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_diffuse_id: u32 = 0u32
+    bound_depth_id: u32 = 0u32
+    bound_normal_id: u32 = 0u32
+    bound_mask_id: u32 = 0u32
+    pub dispatches: u64 = 0u64
+}
+
+priv fn sss_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
+    match query_set_id {
+        .Some(qid) => .Some(pe_gpu_abi.PassClock { queries: qid, begin, end })
+        .None => .None
+    }
+}
+
+/// Allocates the `256 x 32` `FMT_RGBA16FLOAT` profile LUT, intermediate/output HDR buffers,
+/// uniform block, and both horizontal + vertical separable Burley compute pipelines.
+pub fn SssProfileStage.create(
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    catalog: view SssProfileCatalog,
+    cfg: SssStageConfig,
+) -> SssProfileStage fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let prof_cnt = std.num.max(catalog.count(), 1u32)
+
+    let (lut_img, lut_view) = k.seen(
+        .Textures,
+        "sss_burley_lut_256x32",
+        pe_gpu_abi.ImageDesc {
+            width: SSS_LUT_WIDTH
+            height: SSS_LUT_HEIGHT
+            format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
+        },
+        pe_gpu_abi.VIEW_2D,
+    )?
+    let lut_bytes = catalog.bake_lut_rgba16f()
+    k.dev.write_image(
+        lut_img,
+        0u32,
+        [0u32, 0u32, 0u32],
+        [SSS_LUT_WIDTH, SSS_LUT_HEIGHT, 1u32],
+        SSS_LUT_WIDTH * 8u32,
+        SSS_LUT_HEIGHT,
+        lut_bytes.view_of(),
+    )?
+
+    let hdr_usage = gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let (temp_img, temp_view) = k.seen(
+        .Rest,
+        "sss_burley_temp_hdr",
+        pe_gpu_abi.ImageDesc { width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: hdr_usage },
+        pe_gpu_abi.VIEW_2D,
+    )?
+    let (output_img, output_view) = k.seen(
+        .Rest,
+        "sss_burley_output_hdr",
+        pe_gpu_abi.ImageDesc { width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: hdr_usage },
+        pe_gpu_abi.VIEW_2D,
+    )?
+
+    let init_u = SssStageParamsGpu.from_config(w, h, prof_cnt, cfg)
+    let init_bytes = std.pod.to_bytes<SssStageParamsGpu>(init_u)
+    let params_buf = k.filled(.Rest, "sss_burley_params", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_bytes.view_of())?
+
+    let shader_mod = k.dev.create_shader_module("sss_burley_separable", WGSL_SSS_BURLEY_SEPARABLE)?
+    let horiz_pipe = k.dev.create_wide_compute("sss_burley_horiz", 0u32, shader_mod, "sss_burley_horiz", [])?
+    let vert_pipe = k.dev.create_wide_compute("sss_burley_vert", 0u32, shader_mod, "sss_burley_vert", [])?
+
+    SssProfileStage {
+        width: w
+        height: h
+        active_profiles: prof_cnt
+        lut_img, lut_view
+        temp_img, temp_view
+        output_img, output_view
+        params_buf
+        shader_mod
+        horiz_pipe
+        vert_pipe
+    }
+}
+
+/// Re-bakes and uploads the `256 x 32` `FMT_RGBA16FLOAT` profile LUT when materials change.
+pub fn SssProfileStage.upload_catalog(
+    mut s: SssProfileStage,
+    mut k: Keeper,
+    catalog: view SssProfileCatalog,
+) fails { pe_gpu_abi.AbiError } {
+    s.active_profiles = std.num.max(catalog.count(), 1u32)
+    let lut_bytes = catalog.bake_lut_rgba16f()
+    k.dev.write_image(
+        s.lut_img,
+        0u32,
+        [0u32, 0u32, 0u32],
+        [SSS_LUT_WIDTH, SSS_LUT_HEIGHT, 1u32],
+        SSS_LUT_WIDTH * 8u32,
+        SSS_LUT_HEIGHT,
+        lut_bytes.view_of(),
+    )?
+}
+
+/// Updates bilateral projection parameters without reallocating pipelines or textures.
+pub fn SssProfileStage.update_config(
+    s: view SssProfileStage,
+    mut k: Keeper,
+    cfg: SssStageConfig,
+) fails { pe_gpu_abi.AbiError } {
+    let u = SssStageParamsGpu.from_config(s.width, s.height, s.active_profiles, cfg)
+    let bytes = std.pod.to_bytes<SssStageParamsGpu>(u)
+    k.dev.queue_write_buffer(s.params_buf, 0u32, bytes.view_of())?
+}
+
+/// Encodes the 2-pass bilateral separable Burley SSS dispatch (Pass 1 horizontal -> `temp_img`,
+/// Pass 2 vertical -> `output_img`), with optional 4-slot hardware timestamp queries (`0..1`, `2..3`).
+pub fn SssProfileStage.encode_passes_timed(
+    mut s: SssProfileStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    diffuse_view: pe_gpu_abi.ImageView,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    profile_mask_view: pe_gpu_abi.ImageView,
+    query_set_id: Option<u32>,
+) fails { pe_gpu_abi.AbiError } {
+    let needs_rebind = s.horiz_bg is .None
+        || s.bound_diffuse_id != diffuse_view.id
+        || s.bound_depth_id != depth_view.id
+        || s.bound_normal_id != normal_view.id
+        || s.bound_mask_id != profile_mask_view.id
+
+    if needs_rebind {
+        if std.mem.replace(mut s.horiz_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_h) {
+            k.let_go([old_h.lease])
+        }
+        if std.mem.replace(mut s.vert_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_v) {
+            k.let_go([old_v.lease])
+        }
+        let hbg = k.dev.create_bind_group(s.horiz_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.params_buf),
+            view(1u32, s.lut_view),
+            view(2u32, diffuse_view),
+            view(3u32, depth_view),
+            view(4u32, normal_view),
+            view(5u32, profile_mask_view),
+            view(6u32, s.temp_view),
+        ])?
+        let vbg = k.dev.create_bind_group(s.vert_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.params_buf),
+            view(1u32, s.lut_view),
+            view(2u32, s.temp_view),
+            view(3u32, depth_view),
+            view(4u32, normal_view),
+            view(5u32, profile_mask_view),
+            view(6u32, s.output_view),
+        ])?
+        s.horiz_bg = .Some(hbg)
+        s.vert_bg = .Some(vbg)
+        s.bound_diffuse_id = diffuse_view.id
+        s.bound_depth_id = depth_view.id
+        s.bound_normal_id = normal_view.id
+        s.bound_mask_id = profile_mask_view.id
+    }
+
+    let gx = (s.width + 7u32) / 8u32
+    let gy = (s.height + 7u32) / 8u32
+
+    if s.horiz_bg is .Some(hbg) {
+        enc.begin_wide_compute("sss_burley_horiz", sss_pass_clock(query_set_id, 0u32, 1u32))
+        enc.set_compute_pipeline(s.horiz_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, hbg, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    if s.vert_bg is .Some(vbg) {
+        enc.begin_wide_compute("sss_burley_vert", sss_pass_clock(query_set_id, 2u32, 3u32))
+        enc.set_compute_pipeline(s.vert_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vbg, [])
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+    s.dispatches += 1u64
+}
+
+pub fn SssProfileStage.encode_passes(
+    mut s: SssProfileStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    diffuse_view: pe_gpu_abi.ImageView,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    profile_mask_view: pe_gpu_abi.ImageView,
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_passes_timed(mut k, mut enc, diffuse_view, depth_view, normal_view, profile_mask_view, .None)?
+}
+
+/// Releases ALL GPU textures, views, buffers, bind groups, pipelines, and shader module (0 leaked leases!).
+pub fn SssProfileStage.give_back(mut s: SssProfileStage, mut k: Keeper) {
+    if std.mem.replace(mut s.horiz_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(hbg) {
+        k.let_go([hbg.lease])
+    }
+    if std.mem.replace(mut s.vert_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(vbg) {
+        k.let_go([vbg.lease])
+    }
+    k.release(.Textures, s.lut_img)
+    k.release(.Rest, s.temp_img)
+    k.release(.Rest, s.output_img)
+    k.release_buffer(.Rest, s.params_buf)
+    k.let_go([
+        s.lut_view.lease,
+        s.temp_view.lease,
+        s.output_view.lease,
+        s.horiz_pipe.lease,
+        s.vert_pipe.lease,
+        s.shader_mod.lease,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pure Deterministic Unit Tests (Burley Exactness, LUT Energy, Presets)
+// ---------------------------------------------------------------------------
+
+test "Christensen-Burley 2015 radial diffusion profile normalization & exactness" {
+    // Verify 2*pi*r*R(r) integrates to 1.0 over r in [0, 30*d] and matches analytical CDF
+    let d = 2.4f32
+    let r_max = 30.0f32 * d
+    let n = 4096u32
+    let dr = r_max / n.to_f32()
+    let area = 0.0f32
+    for i in 0u32..n {
+        let r = (i.to_f32() + 0.5f32) * dr
+        let pdf = 2.0f32 * SSS_PI * r * burley_diffusion_r(r, d)
+        area += pdf * dr
+    }
+    assert std.f32.abs(area - 1.0f32) < 1.0e-3f32
+    assert std.f32.abs(burley_radial_cdf(0.0f32, d)) < 1.0e-6f32
+    assert burley_radial_cdf(5.0f32 * d, d) > 0.85f32 && burley_radial_cdf(5.0f32 * d, d) < 0.90f32
+}
+
+test "SssProfileCatalog presets, 32-slot capacity & energy-conserving 256x32 RGBA16F LUT" {
+    let cat = SssProfileCatalog.with_builtin_presets()
+    assert cat.count() == 8u32
+    assert SssProfilePreset.HumanSkinCaucasian.mask_id() == 1u32
+    assert SssProfilePreset.Marble.mask_id() == 4u32
+    assert SssProfilePreset.Jade.mask_id() == 5u32
+
+    // Fill up to 32 simultaneous profiles
+    let custom = SssProfileDesc {
+        mean_free_path_mm: [4.2f32, 2.1f32, 1.1f32]
+        scatter_color: [0.92f32, 0.80f32, 0.72f32]
+        dual_lobe_weight: 0.2f32
+        boundary_bleed: 0.15f32
+    }
+    for _ in 0u32..24u32 {
+        assert cat.register(custom) is .Some(_)
+    }
+    assert cat.count() == 32u32
+    assert cat.register(custom) is .None
+
+    // Verify tap weights sum strictly to 1.0 per RGB channel and distinct RGB spread across presets
+    let (_, w_skin, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.HumanSkinCaucasian))
+    let (_, w_jade, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.Jade))
+    let (_, w_marble, _, _) = sss_integrate_profile_taps(SssProfileDesc.from_preset(.Marble))
+    for c in 0u64..3u64 {
+        let ss = 0.0f32; let sj = 0.0f32; let sm = 0.0f32
+        for t in 0u64..13u64 {
+            ss += w_skin[t][c]
+            sj += w_jade[t][c]
+            sm += w_marble[t][c]
+        }
+        assert std.f32.abs(ss - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(sj - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(sm - 1.0f32) < 1.0e-5f32
+    }
+    // Skin scatters red wider than blue -> outer red tap weight > outer blue tap weight
+    assert w_skin[10u64][0u64] > w_skin[10u64][2u64] * 3.0f32
+    // Jade scatters green wider than red -> outer green tap weight > outer red tap weight
+    assert w_jade[10u64][1u64] > w_jade[10u64][0u64] * 3.0f32
+    // Marble scatters blue much wider than skin
+    assert w_marble[10u64][2u64] > w_skin[10u64][2u64] * 2.0f32
+
+    let lut = cat.bake_lut_rgba16f()
+    assert lut.len() == (SSS_LUT_WIDTH * SSS_LUT_HEIGHT * 8u32).to_u64()
+
+    // Octahedral normal roundtrip precision
+    let n = pe_math.Vec3.new(0.35f32, -0.52f32, 0.778f32).normalize()
+    let dec = sss_oct_decode(sss_oct_encode(n))
+    assert n.sub(dec).length() < 1.0e-5f32
+}

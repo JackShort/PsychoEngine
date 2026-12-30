@@ -61,6 +61,7 @@ function parseArgs(argv) {
     strictAssert: true,
     useAsyncPipelines: false,
     compactJson: false,
+    selfTest: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -88,6 +89,7 @@ function parseArgs(argv) {
       case '--async-pipelines': opts.useAsyncPipelines = true; break
       case '--compact': opts.compactJson = true; break
       case '--no-assert': opts.strictAssert = false; break
+      case '--self-test': opts.selfTest = true; break
       case '-h':
       case '--help':
         console.log(
@@ -116,6 +118,108 @@ function parseArgs(argv) {
     opts.scenes = ['exported-web']
   }
   return opts
+}
+
+// Exact overlap-conserving completion-order sweep-line attribution: partitions
+// every active elementary interval [t_k, t_{k+1}] in the union to the earliest-
+// completing active pass (tie-broken by earliest beginMs, then pass index).
+// Guarantees sum(deltas) === exact union even for nested intervals (e.g. A=[0,5], B=[1,4]).
+function attributeCompletionOrderSweep(passes) {
+  const n = passes.length
+  const deltas = new Array(n).fill(0)
+  if (n === 0) return { deltas, unionMs: 0, sumMs: 0 }
+  const ptsSet = new Set()
+  const valid = []
+  for (let i = 0; i < n; i++) {
+    const p = passes[i]
+    const b = p.beginMs
+    const e = p.endMs
+    if (!Number.isFinite(b) || !Number.isFinite(e) || e <= b) continue
+    valid.push({ idx: i, beginMs: b, endMs: e })
+    ptsSet.add(b)
+    ptsSet.add(e)
+  }
+  if (valid.length === 0) return { deltas, unionMs: 0, sumMs: 0 }
+  const pts = Array.from(ptsSet).sort((x, y) => x - y)
+  let unionMs = 0
+  for (let k = 0; k + 1 < pts.length; k++) {
+    const t0 = pts[k]
+    const t1 = pts[k + 1]
+    const dt = t1 - t0
+    if (dt <= 0) continue
+    let winner = null
+    for (let j = 0; j < valid.length; j++) {
+      const iv = valid[j]
+      if (iv.beginMs <= t0 && iv.endMs >= t1) {
+        if (
+          winner === null ||
+          iv.endMs < winner.endMs ||
+          (iv.endMs === winner.endMs && (iv.beginMs < winner.beginMs || (iv.beginMs === winner.beginMs && iv.idx < winner.idx)))
+        ) {
+          winner = iv
+        }
+      }
+    }
+    if (winner === null) continue
+    unionMs += dt
+    deltas[winner.idx] += dt
+  }
+  let sumMs = 0
+  for (let i = 0; i < n; i++) sumMs += deltas[i]
+  assert.ok(
+    Math.abs(sumMs - unionMs) < 1e-6,
+    `Completion-order sweep conservation violated: sum=${sumMs} union=${unionMs}`
+  )
+  return { deltas, unionMs, sumMs }
+}
+
+function runIntervalMathSelfTest() {
+  // Nested intervals A=[0,5], B=[1,4]: must conserve [0,1] (A=2, B=3, sum=union=5)
+  const nested = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 5 },
+    { label: 'B', beginMs: 1, endMs: 4 },
+  ])
+  assert.ok(Math.abs(nested.unionMs - 5) < 1e-6)
+  assert.ok(Math.abs(nested.sumMs - nested.unionMs) < 1e-6)
+  assert.ok(Math.abs(nested.deltas[0] - 2) < 1e-6)
+  assert.ok(Math.abs(nested.deltas[1] - 3) < 1e-6)
+
+  // Staggered overlap A=[0,3], B=[1,5]: A gets [0,3]=3, B gets tail [3,5]=2
+  const staggered = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 3 },
+    { label: 'B', beginMs: 1, endMs: 5 },
+  ])
+  assert.ok(Math.abs(staggered.unionMs - 5) < 1e-6)
+  assert.ok(Math.abs(staggered.deltas[0] - 3) < 1e-6)
+  assert.ok(Math.abs(staggered.deltas[1] - 2) < 1e-6)
+
+  // Deeply nested + disjoint gap: [0,10] containing [1,8],[2,5],[3,4] + disjoint [12,15]
+  const deep = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 10 },
+    { label: 'B', beginMs: 1, endMs: 8 },
+    { label: 'C', beginMs: 2, endMs: 5 },
+    { label: 'D', beginMs: 3, endMs: 4 },
+    { label: 'E', beginMs: 12, endMs: 15 },
+  ])
+  assert.ok(Math.abs(deep.unionMs - 13) < 1e-6)
+  assert.ok(Math.abs(deep.sumMs - 13) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[0] - 3) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[1] - 4) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[2] - 2) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[3] - 1) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[4] - 3) < 1e-6)
+
+  // Identical intervals and empty/degenerate inputs
+  const tied = attributeCompletionOrderSweep([
+    { label: 'X', beginMs: 2.5, endMs: 6.5 },
+    { label: 'Y', beginMs: 2.5, endMs: 6.5 },
+    { label: 'Z', beginMs: 4.0, endMs: 4.0 },
+  ])
+  assert.ok(Math.abs(tied.unionMs - 4) < 1e-6)
+  assert.ok(Math.abs(tied.sumMs - 4) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[0] - 4) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[1] - 0) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[2] - 0) < 1e-6)
 }
 
 function discoverClientDir(explicitDir) {
@@ -1095,38 +1199,73 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
       if (l.includes('shadow') || l.includes('cascade')) return 'shadows'
       if (l.includes('ddgi') || l.includes('radiance cache') || l.includes('probe') || l.includes('ssgi') || l.includes('near-field gi')) return 'gi'
       if (l.includes('cloud') || l.includes('volumetric')) return 'clouds'
-      if (l.includes('sky and forward') || l.includes('visbuffer') || l.includes('vis_material')) return 'forward'
+      if (l.includes('sky and forward') || l.includes('visbuffer') || l.includes('vis_') || l.includes('scenery_gbuf') || l.includes('deferred_')) return 'forward'
       if (l.includes('contact, atmosphere') || l.includes('motion reprojection') || l.includes('spatial resolve') || l.includes('glossy') || l.includes('contact shadow') || l.includes('occlusion filter')) return 'compose'
-      if (l.includes('bloom') || l.includes('present') || l.includes('transfer') || l.includes('ui')) return 'post'
+      if (l.includes('bloom') || l.includes('present') || l.includes('transfer') || l.includes('histogram') || l.includes('exposure') || l.includes('dof') || l.includes('motion blur') || l.includes('velocity') || l.includes('ui')) return 'post'
       return 'other'
     }
     let sweepSummary = null
     if (Array.isArray(raw.sweepSamples) && raw.sweepSamples.length > 0) {
       const byBucket = { depth: [], shadows: [], gi: [], forward: [], clouds: [], compose: [], post: [], other: [] }
+      const byBucketEndDelta = { depth: [], shadows: [], gi: [], forward: [], clouds: [], compose: [], post: [], other: [] }
       const byLabelAttr = new Map()
       const byLabelRaw = new Map()
+      const byLabelBegin = new Map()
+      const byLabelEnd = new Map()
+      const byLabelExcl = new Map()
+      const byLabelEndDelta = new Map()
       const overlapRatios = []
       const unionMsArr = []
+      const pushMap = (m, k, v) => {
+        let arr = m.get(k)
+        if (!arr) { arr = []; m.set(k, arr) }
+        arr.push(v)
+      }
       for (const s of raw.sweepSamples) {
         overlapRatios.push(s.overlapRatio)
         unionMsArr.push(s.unionMs)
         const frameSum = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
-        for (const p of s.passes) {
+        const frameEndDelta = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
+        const endSweep = attributeCompletionOrderSweep(s.passes)
+        let attrSum = 0
+        for (let i = 0; i < s.passes.length; i++) {
+          const p = s.passes[i]
           const b = classifyPassBucket(p.label)
+          const endDelta = endSweep.deltas[i]
           frameSum[b] += p.attributedMs
-          let la = byLabelAttr.get(p.label)
-          if (!la) { la = []; byLabelAttr.set(p.label, la) }
-          la.push(p.attributedMs)
-          let lr = byLabelRaw.get(p.label)
-          if (!lr) { lr = []; byLabelRaw.set(p.label, lr) }
-          lr.push(p.rawMs)
+          attrSum += p.attributedMs
+          frameEndDelta[b] += endDelta
+          pushMap(byLabelAttr, p.label, p.attributedMs)
+          pushMap(byLabelEndDelta, p.label, endDelta)
+          pushMap(byLabelRaw, p.label, p.rawMs)
+          pushMap(byLabelBegin, p.label, p.beginMs)
+          pushMap(byLabelEnd, p.label, p.endMs)
+          pushMap(byLabelExcl, p.label, p.exclusiveMs)
         }
-        for (const k of Object.keys(frameSum)) byBucket[k].push(frameSum[k])
+        const bucketEndSum = Object.values(frameEndDelta).reduce((acc, v) => acc + v, 0)
+        assert.ok(
+          Math.abs(bucketEndSum - endSweep.unionMs) < 1e-6,
+          `Bucket end-delta sum violated union conservation: sum=${bucketEndSum} union=${endSweep.unionMs}`
+        )
+        if (Number.isFinite(s.unionMs)) {
+          assert.ok(
+            Math.abs(attrSum - s.unionMs) < 1e-4,
+            `Attributed sweep sum violated union conservation: sum=${attrSum} union=${s.unionMs}`
+          )
+        }
+        for (const k of Object.keys(frameSum)) {
+          byBucket[k].push(frameSum[k])
+          byBucketEndDelta[k].push(frameEndDelta[k])
+        }
       }
       const perPass = Array.from(byLabelAttr.keys()).map(label => ({
         label,
         bucket: classifyPassBucket(label),
         attributed_p50_ms: summarizeStats(byLabelAttr.get(label)).p50,
+        end_delta_p50_ms: summarizeStats(byLabelEndDelta.get(label) || []).p50,
+        exclusive_p50_ms: summarizeStats(byLabelExcl.get(label) || []).p50,
+        begin_p50_ms: summarizeStats(byLabelBegin.get(label) || []).p50,
+        end_p50_ms: summarizeStats(byLabelEnd.get(label) || []).p50,
         raw_p50_ms: summarizeStats(byLabelRaw.get(label)).p50,
       })).sort((a, b) => (b.attributed_p50_ms ?? 0) - (a.attributed_p50_ms ?? 0))
       sweepSummary = {
@@ -1135,6 +1274,9 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         overlap_ratio_p50: summarizeStats(overlapRatios).p50,
         buckets_attributed_p50_ms: Object.fromEntries(
           Object.entries(byBucket).map(([k, arr]) => [k, summarizeStats(arr).p50])
+        ),
+        buckets_end_delta_p50_ms: Object.fromEntries(
+          Object.entries(byBucketEndDelta).map(([k, arr]) => [k, summarizeStats(arr).p50])
         ),
         per_pass: perPass,
       }
@@ -1251,6 +1393,11 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
+  if (opts.selfTest) {
+    runIntervalMathSelfTest()
+    console.log(JSON.stringify({ self_test: 'pass', nested_interval_conservation: true }))
+    return
+  }
   const clientDir = discoverClientDir(opts.clientDir)
   const executablePath = discoverChromeExecutable()
   const pw = await importPlaywright()

@@ -740,6 +740,75 @@ pub struct CookedSceneryResult {
     pub target_name: str
 }
 
+priv fn is_hgrm_payload(bytes: [u8]) -> bool {
+    bytes.len() >= 64u64
+        && bytes[0u64] == 72u8
+        && bytes[1u64] == 71u8
+        && bytes[2u64] == 82u8
+        && bytes[3u64] == 77u8
+}
+
+/// Packs every distributable `"format": "hair"` `HGRM` asset available in memory into `assets/hair/<id>.hgrm`.
+priv fn pack_hair_assets_mem(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    mut files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), EngineFault> {
+    for i in 0u64..p.assets.len() {
+        let .Some(aid_k) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "hair" || !asset.distribute { continue }
+        let aid = aid_k.to_owned()
+        let dest = "assets/hair/${aid}.hgrm"
+        if files.contains(dest) { continue }
+        let found: Option<Vec<u8>> = match lookup_mem_asset(asset_blobs, aid, asset) {
+            .Some(raw) => .Some(move raw)
+            .None => if asset_blobs.get_view(dest) is .Some(v) {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else if asset_blobs.get_view("hair/${aid}.hgrm") is .Some(v) {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        if move found is .Some(raw) {
+            if !is_hgrm_payload(raw.view_of()) {
+                return .Err(EngineFault.new("cook_failed", "hair asset '${aid}' is not a valid HGRM payload"))
+            }
+            if is_hex_64(asset.digest) && ((asset.bytes > 0u64 && raw.len() != asset.bytes) || pe_codec.digest(raw.view_of()) != asset.digest) {
+                return .Err(EngineFault.new("corrupt_asset", "hair asset '${aid}' does not match its BLAKE3 digest"))
+            }
+            let _ = files.insert(move dest, move raw)
+        }
+    }
+    .Ok(())
+}
+
+/// Packs every distributable `"format": "hair"` `HGRM` asset from disk (`.engine/blobs/<digest>` or
+/// `assets/data/<digest>.hair`) into `assets/hair/<id>.hgrm` with full BLAKE3 & `HGRM` verification.
+priv fn pack_hair_assets_disk(
+    p: Project,
+    project_dir: str,
+    mut files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    for i in 0u64..p.assets.len() {
+        let .Some(aid_k) = p.assets.key_at(i) else { continue }
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "hair" || !asset.distribute { continue }
+        let aid = aid_k.to_owned()
+        let dest = "assets/hair/${aid}.hgrm"
+        if files.contains(dest) { continue }
+        let raw = read_verified_project_asset(project_dir, aid, asset)?
+        if !is_hgrm_payload(raw.view_of()) {
+            return .Err(EngineFault.new("cook_failed", "hair asset '${aid}' is not a valid HGRM payload"))
+        }
+        let _ = files.insert(move dest, move raw)
+    }
+    .Ok(())
+}
+
 priv fn finalize_cooked_scenery(
     world_proj: world.Project,
     move cooked: art.CookedScene,
@@ -1159,6 +1228,7 @@ priv fn cook_project_levels_scenery_mem(
 
     let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
     let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+    pack_hair_assets_mem(p, asset_blobs, mut all_files)?
 
     .Ok(CookedSceneryResult {
         files: move all_files
@@ -1308,6 +1378,7 @@ priv fn cook_project_levels_scenery_disk(
 
     let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
     let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+    pack_hair_assets_disk(p, project_dir, mut all_files)?
 
     .Ok(CookedSceneryResult {
         files: move all_files
@@ -3281,6 +3352,7 @@ pub fn cook_project_streamed_scenery_mem_with_threshold(
     }
     let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
     res.files = merge_cooked_file_maps(move res.files, move stream_files)?
+    pack_hair_assets_mem(p, asset_blobs, mut res.files)?
     .Ok(move res)
 }
 
@@ -3443,7 +3515,9 @@ priv fn cook_project_streamed_scenery_disk(
     let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
     let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
     let cache_key = cook_scenery_cache_key_with_digests("stream", "", p, p, source_digests, fail_on_faults)
-    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
+    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_in) {
+        let cached = move cached_in
+        pack_hair_assets_disk(p, project_dir, mut cached.files)?
         shelf.finish()
         return .Ok(move cached)
     }
@@ -3453,6 +3527,7 @@ priv fn cook_project_streamed_scenery_disk(
     }
     let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
     res.files = merge_cooked_file_maps(move res.files, move stream_files)?
+    pack_hair_assets_disk(p, project_dir, mut res.files)?
     shelf_store_cooked_scenery(mut shelf, cache_key, res)
     shelf.finish()
     .Ok(move res)
@@ -3491,7 +3566,9 @@ pub fn cook_project_scenery_mem(
     let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), art.scene_cell_patch(world_proj), .None, reading.library) catch {
         e => return .Err(EngineFault.new("cook_failed", "art.cook_scene failed: ${e}"))
     }
-    finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)
+    let res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
+    pack_hair_assets_mem(p, asset_blobs, mut res.files)?
+    .Ok(move res)
 }
 
 /// Disk-backed scenery/model/surface/sky cooking loading every asset named by `art.scene_assets`
@@ -3515,7 +3592,9 @@ pub fn cook_project_scenery_disk(
     let wanted = art.scene_assets(world_proj)
     let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
     let cache_key = cook_scenery_cache_key_with_digests("scene", "", p, p, source_digests, fail_on_faults)
-    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
+    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_in) {
+        let cached = move cached_in
+        pack_hair_assets_disk(p, project_dir, mut cached.files)?
         shelf.finish()
         return .Ok(move cached)
     }
@@ -3523,6 +3602,7 @@ pub fn cook_project_scenery_disk(
         e => return .Err(EngineFault.new("cook_failed", "art.cook_scene failed: ${e}"))
     }
     let res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
+    pack_hair_assets_disk(p, project_dir, mut res.files)?
     shelf_store_cooked_scenery(mut shelf, cache_key, res)
     shelf.finish()
     .Ok(move res)
@@ -4599,4 +4679,53 @@ fn check_model_pins_mem(
         verify_model_pin(pin, a, model.view_of())?
     }
     .Ok(())
+}
+
+test "W13B-6: export_web_project and pack_project_bundle validate and pack HGRM hair blobs" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-engine-w13b6-hair-export"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/project"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine/blobs")).is_ok()
+
+        let p = Project.blank("hair-export", "Hair Export")
+        let hgrm = Vec.filled<u8>(96u64, 0u8)
+        hgrm[0u64] = 72u8; hgrm[1u64] = 71u8; hgrm[2u64] = 82u8; hgrm[3u64] = 77u8
+        hgrm[4u64] = 1u8; hgrm[8u64] = 2u8; hgrm[12u64] = 4u8; hgrm[16u64] = 6u8
+        let hd = pe_codec.digest(hgrm.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${hd}", hgrm)).is_ok()
+        let .Ok(rec) = import_asset_bytes(mut p, "hero-hair", "hair", hgrm.view_of(), "GroomArtist", "CC0-1.0", true, "{\"strandCount\":4,\"guideCount\":2,\"cvsPerStrand\":6}") else {
+            assert false
+            return
+        }
+        assert rec.format == "hair"
+        assert p.validate().is_ok()
+        assert build_plan_memory(p, "rev-hair", true) is .Ok(plan) && plan.contains("\"deliverable\":true")
+
+        // 1. In-memory `pack_project_bundle` packs `assets/hair/hero-hair.hgrm` cleanly
+        let mem_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let hgrm_mem = Vec.with_capacity<u8>(hgrm.len())
+        hgrm_mem.push_bytes(hgrm.view_of())
+        let _ = mem_blobs.insert("hero-hair", move hgrm_mem)
+        let .Ok(bundle) = pack_project_bundle(p, mem_blobs, ExportOptions.default()) else { assert false; return }
+        assert verify_packed_bundle(bundle).is_ok()
+        assert bundle.manifest_json.contains("\"assets/hair/hero-hair.hgrm\"")
+        let packed_path = "app-${bundle.build_id}/assets/hair/hero-hair.hgrm"
+        let .Some(packed_bytes) = bundle.files.get_view(packed_path) else { assert false; return }
+        assert std.bytes.eq(packed_bytes.view_of(), hgrm.view_of())
+
+        // 2. Disk-backed `export_web_project` validates and writes `assets/hair/hero-hair.hgrm` from `.engine/blobs/<digest>`
+        let out_dir = "${tmp}/dist"
+        let req = WebExportRequest.defaults(proj_dir, out_dir)
+        req.include_frontend = false
+        let rep = match export_web_project(p, req) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "export_web_project hair failed"); return }
+        }
+        let disk_hgrm = std.sys.Fs.read("${out_dir}/app-${rep.build_id}/assets/hair/hero-hair.hgrm") catch { _ => Vec.new<u8>() }
+        assert std.bytes.eq(disk_hgrm.view_of(), hgrm.view_of())
+        let m_txt = std.sys.Fs.read_text("${out_dir}/manifest.json") catch { _ => "" }
+        assert m_txt.contains("\"assets/hair/hero-hair.hgrm\"")
+    }
 }

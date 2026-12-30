@@ -1,0 +1,1050 @@
+/// Wave W13-7 Real Apple M2 Max Metal GPU Verification & 1,048,576-Particle Benchmark Suite:
+///   1. `W13-7 METAL-1 (1,048,576 Live GPU Particles Benchmark + Dead-List Recycling + Collisions)`:
+///      - Opens Dawn Metal with `FLAG_VALIDATION` + `FEAT_TIMESTAMP_QUERY`.
+///      - Spawns, simulates (gravity + 3D analytic curl noise + point vortex + analytical ground
+///        plane collision bounce), compacts (`dead_list` <-> double-buffered `alive_a`/`alive_b`),
+///        and indirect-renders (`draw_indirect`) **1,048,576 (1M+) live GPU particles** onto
+///        `512x512` `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT`.
+///      - Measures real Apple M2 Max Metal hardware timestamps (`sim_ms`, `render_ms`, `total_ms`),
+///        proves non-zero rendered HDR pixel delta (`changed_px > 1000`), `0` NaNs across particle
+///        samples & rendered pixels, exact `alive + dead == 1_048_576` conservation across
+///        multi-cycle death + `dead_list` respawn recycling (`total_spawned > 1_048_576`,
+///        `total_died > 0`, `collision_hits > 0`), `0` Metal validation errors, `0` leaked leases!
+///   2. `W13-7 METAL-2 (Connected GPU Ribbons + Instanced 3D Mesh Particles + Bitonic Depth Sort)`:
+///      - Verifies all 3 indirect render modes (`Sprite`, `Ribbon`, `Mesh 3D`) produce distinct
+///        non-zero rendered Metal pixel deltas with `0` NaNs & `0` validation errors.
+///      - Proves GPU Local + Global Bitonic Depth Sort produces 100% monotonically decreasing
+///        camera-distance back-to-front ordering across 3,000 live translucent sprites!
+///   3. `W13-7 METAL-3 (Live VfxPresentation + VfxRenderPlugin wired into Painter on Metal)`:
+///      - Proves `0` Niagara GPU allocations when idle/dormant, automatic activation from compiled
+///        `"niagara_embers"` (`capacity >= 4096`) `VfxState` against `painter.plugin_frame_layout()`
+///        and real Reverse-Z `canvas.depth`, non-zero HDR composite pixel delta vs baseline,
+///        `0` Metal validation errors, and `0` leaked GPU leases after `retire_all` + `give_back`!
+namespace pe_player_desktop
+
+priv const W13_RB_BASE: u32 = 137_000u32
+
+priv fn w13_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn w13_read_u64_le(b: [u8], off: u64) -> u64 {
+    w13_read_u32_le(b, off).to_u64() | (w13_read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn w13_read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(w13_read_u32_le(b, off))
+}
+
+priv fn w13_f16_to_f32(bits: u32) -> f32 {
+    let sign = (bits >> 15u32) & 1u32
+    let exp = (bits >> 10u32) & 0x1fu32
+    let frac = bits & 0x3ffu32
+    if exp == 0u32 {
+        if frac == 0u32 { return if sign != 0u32 { -0.0f32 } else { 0.0f32 } }
+        let v = (frac.to_f32() / 1024.0f32) * (1.0f32 / 16384.0f32)
+        return if sign != 0u32 { -v } else { v }
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits((sign << 31u32) | 0x7f80_0000u32 | (frac << 13u32))
+    }
+    let f_exp = exp + 112u32
+    std.f32.from_bits((sign << 31u32) | (f_exp << 23u32) | (frac << 13u32))
+}
+
+priv fn w13_read_rgba16f(b: [u8], off: u64) -> [f32; 4] {
+    let w0 = w13_read_u32_le(b, off)
+    let w1 = w13_read_u32_le(b, off + 4u64)
+    [
+        w13_f16_to_f32(w0 & 0xffffu32),
+        w13_f16_to_f32((w0 >> 16u32) & 0xffffu32),
+        w13_f16_to_f32(w1 & 0xffffu32),
+        w13_f16_to_f32((w1 >> 16u32) & 0xffffu32),
+    ]
+}
+
+priv fn w13_push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+    out.push(((bits >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn w13_push_mat4(mut out: Vec<u8>, m: pe_math.Mat4) {
+    for row in [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array(), m.w_axis.to_array()] {
+        for c in 0u64..4u64 { w13_push_f32_le(mut out, row[c]) }
+    }
+}
+
+/// Builds a 384-byte `NiagaraFrameUniform` / `PluginFrame @binding(0)` camera header matching
+/// `plugin_frame_layout()` (`clip`, `previous`, `inv_clip`, `sun_near`, `sun_far`, `eye`, `view_dir`, `sun`).
+priv fn w13_build_camera_uniform(
+    eye: pe_math.Vec3,
+    target: pe_math.Vec3,
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, pe_vfx.NiagaraCamProjGpu) {
+    let aspect = width.to_f32() / pe_math.f32_max(height.to_f32(), 1.0f32)
+    let fovy = 52.0f32 * (3.14159265f32 / 180.0f32)
+    let near = 0.08f32
+    let proj = pe_math.Mat4.perspective_infinite_reverse_rh(fovy, aspect, near)
+    let view_m = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+    let clip = proj.mul_mat4(view_m)
+    let id = pe_math.Mat4.identity()
+    let fwd = target.sub(eye).normalize()
+    let right = fwd.cross(pe_math.Vec3.unit_y()).normalize()
+    let up = right.cross(fwd).normalize()
+    let sun = pe_math.Vec3.new(0.42f32, 0.84f32, 0.34f32).normalize()
+
+    let out = Vec.with_capacity<u8>(512u64)
+    w13_push_mat4(mut out, clip)
+    w13_push_mat4(mut out, clip)
+    w13_push_mat4(mut out, id)
+    w13_push_mat4(mut out, id)
+    w13_push_mat4(mut out, id)
+    for v in [eye.x, eye.y, eye.z, 1.0f32] { w13_push_f32_le(mut out, v) }
+    for v in [fwd.x, fwd.y, fwd.z, 0.0f32] { w13_push_f32_le(mut out, v) }
+    for v in [sun.x, sun.y, sun.z, 3.2f32] { w13_push_f32_le(mut out, v) }
+    while out.len() < 512u64 { out.push(0u8) }
+
+    let cam_proj = pe_vfx.NiagaraCamProjGpu.from_clip_and_basis(clip, width, height, fwd, right, up)
+    (move out, cam_proj)
+}
+
+priv fn w13_open_validated_metal_ctx() -> (u64, u32) needs { pe.ffi.wgpu.WgpuRaw } {
+    let no_path: [u8; 0] = []
+    let ctx = pe.ffi.wgpu.WgpuRaw.context_create(
+        pe.ffi.wgpu.BACKEND_ALL,
+        pe.ffi.wgpu.FLAG_VALIDATION,
+        pe.ffi.wgpu.DX12_DXC,
+        no_path,
+        0u32, 0u64, 0u64, 0u32,
+        pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY,
+        pe.ffi.wgpu.MEMORY_HINT_PERFORMANCE,
+    )
+    if ctx == 0u64 { return (0u64, 0u32) }
+    let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    let _ = pe.ffi.wgpu.WgpuRaw.context_adapter_info(ctx, mut info)
+    (ctx, info.features)
+}
+
+priv fn w13_exec_check(ctx: u64, mut k: pe_render.Keeper) -> Result<(), str> needs { std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
+    let rep = match send_and_wait(ctx, mut k) {
+        .Ok(r) => r
+        .Err(why) => {
+            std.sys.Stdio.eprintln(why)
+            return .Err(move why)
+        }
+    }
+    if rep.validation_errors != 0u32 {
+        let msg = "Metal GPU error (val_errs=${rep.validation_errors}): ${last_words(ctx)}"
+        std.sys.Stdio.eprintln(msg)
+        return .Err(move msg)
+    }
+    .Ok(())
+}
+
+priv fn w13_drain_keeper(ctx: u64, mut k: pe_render.Keeper) -> Result<(), str> needs { std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => return .Err("drain submit failed") }
+    w13_exec_check(ctx, mut k)?
+    let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32)
+    hear_from_card(ctx, mut k)
+    if !k.dev.stream.cmds.is_empty() {
+        w13_exec_check(ctx, mut k)?
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32)
+        hear_from_card(ctx, mut k)
+    }
+    .Ok(())
+}
+
+priv fn w13_analyze_rgba16f(raw: [u8], pixel_count: u64) -> (u64, u64, f64) {
+    let changed: u64 = 0u64
+    let nans: u64 = 0u64
+    let sum_luma: f64 = 0.0
+    for i in 0u64..pixel_count {
+        let px = w13_read_rgba16f(raw, i * 8u64)
+        let finite = std.f32.is_finite(px[0u64])
+            && std.f32.is_finite(px[1u64])
+            && std.f32.is_finite(px[2u64])
+            && std.f32.is_finite(px[3u64])
+        if !finite {
+            nans += 1u64
+            continue
+        }
+        let luma = 0.2126 * px[0u64].to_f64() + 0.7152 * px[1u64].to_f64() + 0.0722 * px[2u64].to_f64()
+        sum_luma += luma
+        if px[0u64] > 0.01f32 || px[1u64] > 0.01f32 || px[2u64] > 0.01f32 {
+            changed += 1u64
+        }
+    }
+    (changed, nans, if pixel_count > 0u64 { sum_luma / pixel_count.to_f64() } else { 0.0 })
+}
+
+priv fn w13_diff_rgba16f(a: [u8], b: [u8], pixel_count: u64) -> u64 {
+    let diff_px: u64 = 0u64
+    for i in 0u64..pixel_count {
+        let pa = w13_read_rgba16f(a, i * 8u64)
+        let pb = w13_read_rgba16f(b, i * 8u64)
+        let dr = std.f32.abs(pa[0u64] - pb[0u64])
+        let dg = std.f32.abs(pa[1u64] - pb[1u64])
+        let db = std.f32.abs(pa[2u64] - pb[2u64])
+        if dr > 0.02f32 || dg > 0.02f32 || db > 0.02f32 {
+            diff_px += 1u64
+        }
+    }
+    diff_px
+}
+
+// ============================================================================
+// Test 1: Real Apple M2 Max Metal 1,048,576 (1M+) Live GPU Particles Benchmark
+//         + Dead-List Recycling + Plane Collision Bounce + 0 NaNs + 0 Leaks
+// ============================================================================
+
+test "W13-7 Metal GPU: 1,048,576 live persistent GPU Niagara particles benchmark, recycling, collision, 0 NaNs, 0 errors, 0 leaks" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        if ctx == 0u64 { return }
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+        let has_ts = (feats & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32
+
+        let (w, h) = (512u32, 512u32)
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        k.dev.set_features(feats)
+        assert k.dev.leases.live_count() == 0u64
+
+        // Minimal @group(0) camera layout matching `NiagaraFrameUniform` (`plugin_frame_layout()` @binding(0))
+        let frame_bgl = k.dev.create_layout([
+            pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
+        ]) catch { _ => { assert false; return } }
+        let frame_buf = k.dev.create_buffer("w13_1m_frame", gpu.BufferDesc {
+            size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let frame_bg = k.dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 }
+        ]) catch { _ => { assert false; return } }
+
+        let color_img = k.dev.create_image("w13_1m_hdr", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+        }) catch { _ => { assert false; return } }
+        let color_view = k.dev.create_image_view(color_img, pe_gpu_abi.ViewDesc {
+            format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D
+        }) catch { _ => { assert false; return } }
+        let depth_img = k.dev.create_image("w13_1m_depth", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }) catch { _ => { assert false; return } }
+        let depth_view = k.dev.create_image_view(depth_img, pe_gpu_abi.ViewDesc {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+        }) catch { _ => { assert false; return } }
+
+        let cap = pe_vfx.NIAGARA_1M_CAPACITY // 1,048,576 persistent GPU particles!
+        let stage = pe_vfx.GpuNiagaraStage.create(mut k.dev, frame_bgl, pe_vfx.GpuNiagaraConfig.default_for(cap, false)) catch {
+            e => { std.test.assert_eq("create 1M stage", "${e}", ""); return }
+        }
+
+        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
+            .Some(k.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 4u32) catch { _ => { assert false; return } })
+        } else {
+            .None
+        }
+        let qset_id: u32 = match qset_opt { .Some(q) => q.id, .None => 0u32 }
+        let ts_res = k.dev.create_buffer("w13_ts_res", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)
+        }) catch { _ => { assert false; return } }
+        let ts_rb = k.dev.create_buffer("w13_ts_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let cnt_rb = k.dev.create_buffer("w13_cnt_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let ind_rb = k.dev.create_buffer("w13_ind_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let sample_n: u64 = 4096u64
+        let sample_bytes = sample_n * 64u64
+        let part_head_rb = k.dev.create_buffer("w13_part_head_rb", gpu.BufferDesc {
+            size: sample_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let part_tail_rb = k.dev.create_buffer("w13_part_tail_rb", gpu.BufferDesc {
+            size: sample_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let fb_row_bytes: u32 = w * 8u32 // 512 * 8 = 4096 B (256 B aligned)
+        let fb_bytes: u64 = fb_row_bytes.to_u64() * h.to_u64()
+        let fb_rb = k.dev.create_buffer("w13_fb_rb", gpu.BufferDesc {
+            size: fb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        let (cam_bytes, cam_proj) = w13_build_camera_uniform(
+            pe_math.Vec3.new(0.0f32, 3.2f32, 11.5f32),
+            pe_math.Vec3.new(0.0f32, 1.8f32, 0.0f32),
+            w, h,
+        )
+        k.dev.queue_write_buffer(frame_buf, 0u32, cam_bytes.view_of()) catch { _ => { assert false; return } }
+
+        // Phase A: Spawn ALL 1,048,576 particles live simultaneously on frame 0, then simulate + indirect render 3 steady frames!
+        let flags_1m = pe_vfx.NIAGARA_FLAG_CURL_NOISE
+            | pe_vfx.NIAGARA_FLAG_VORTEX
+            | pe_vfx.NIAGARA_FLAG_PLANE_COLLIDE
+            | pe_vfx.NIAGARA_FLAG_VELOCITY_STRETCH
+            | pe_vfx.NIAGARA_FLAG_ADDITIVE
+
+        let sim_ms_best: f64 = 1.0e9
+        let render_ms_best: f64 = 1.0e9
+        let total_ms_best: f64 = 1.0e9
+        let sim_ms_last: f64 = 0.0
+        let render_ms_last: f64 = 0.0
+
+        for fidx in 0u32..4u32 {
+            let spawn_n = if fidx == 0u32 { cap } else { 0u32 }
+            let params = pe_vfx.NiagaraSimParamsGpu.default_for(cap)
+            params.counts = std.simd.u32x4.from_array([cap, spawn_n, 1001u32 + fidx, flags_1m])
+            params.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_SPHERE, pe_vfx.NIAGARA_MODE_SPRITE, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+            params.clock = std.simd.f32x4.from_array([fidx.to_f32() * 0.0166667f32, 0.0166667f32, 0.85f32, 1.85f32])
+            params.emitter_origin = std.simd.f32x4.from_array([0.0f32, 2.2f32, 0.0f32, 2.6f32])
+            params.init_vel_spread = std.simd.f32x4.from_array([0.0f32, 1.4f32, 0.0f32, 2.4f32])
+            params.gravity_drag = std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, 0.15f32])
+            params.curl_params = std.simd.f32x4.from_array([3.8f32, 0.65f32, 0.9f32, 1.0f32])
+            params.vortex_pos_str = std.simd.f32x4.from_array([0.0f32, 1.8f32, 0.0f32, 2.2f32])
+            params.collide_plane = std.simd.f32x4.from_array([0.0f32, 0.65f32, 0.15f32, 0.35f32])
+            params.color_start = std.simd.f32x4.from_array([1.2f32, 0.65f32, 0.22f32, 0.35f32])
+            params.color_end = std.simd.f32x4.from_array([0.35f32, 0.15f32, 0.95f32, 0.08f32])
+            params.size_stretch_spin = std.simd.f32x4.from_array([0.032f32, 0.014f32, 0.10f32, 2.0f32])
+            params.camera_eye_near = std.simd.f32x4.from_array([0.0f32, 3.2f32, 11.5f32, 0.08f32])
+
+            stage.prepare(mut k.dev, params, cam_proj) catch { _ => { assert false; return } }
+
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            let sim_clk: Option<pe_gpu_abi.PassClock> = if has_ts { .Some(pe_gpu_abi.PassClock { queries: qset_id, begin: 0u32, end: 1u32 }) } else { .None }
+            let ren_clk: Option<pe_gpu_abi.PassClock> = if has_ts { .Some(pe_gpu_abi.PassClock { queries: qset_id, begin: 2u32, end: 3u32 }) } else { .None }
+            stage.encode_compute(mut enc, sim_clk, .None)
+            stage.encode_render_pass(mut enc, frame_bg, color_view.id, depth_view.id, true, ren_clk)
+            if has_ts {
+                if qset_opt is .Some(qs) {
+                    enc.resolve_query_set(qs, 0u32, 4u32, ts_res, 0u32)
+                    enc.copy_buffer_to_buffer(ts_res, 0u32, ts_rb, 0u32, 32u32)
+                    enc.read_later(W13_RB_BASE + fidx, ts_rb, 0u32, 32u32)
+                }
+            }
+            if fidx == 3u32 {
+                enc.copy_buffer_to_buffer(stage.counters_buf, 0u32, cnt_rb, 0u32, 64u32)
+                enc.read_later(W13_RB_BASE + 10u32, cnt_rb, 0u32, 64u32)
+                enc.copy_buffer_to_buffer(stage.indirect_buf, 0u32, ind_rb, 0u32, 64u32)
+                enc.read_later(W13_RB_BASE + 11u32, ind_rb, 0u32, 64u32)
+                enc.copy_buffer_to_buffer(stage.particles_buf, 0u32, part_head_rb, 0u32, sample_bytes.to_u32())
+                enc.read_later(W13_RB_BASE + 12u32, part_head_rb, 0u32, sample_bytes.to_u32())
+                let tail_off = ((cap.to_u64() - sample_n) * 64u64).to_u32()
+                enc.copy_buffer_to_buffer(stage.particles_buf, tail_off, part_tail_rb, 0u32, sample_bytes.to_u32())
+                enc.read_later(W13_RB_BASE + 13u32, part_tail_rb, 0u32, sample_bytes.to_u32())
+                enc.copy_image(
+                    .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Texels { buffer: fb_rb.id, offset: 0u32, row_bytes: fb_row_bytes, rows: h },
+                    [w, h, 1u32],
+                )
+                enc.read_later(W13_RB_BASE + 14u32, fb_rb, 0u32, fb_bytes.to_u32())
+            }
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("1M frame ${fidx}", why, ""); return }
+
+            if has_ts {
+                let ts_bytes = match rc_gpu_take_readback(ctx, W13_RB_BASE + fidx, 32u64) {
+                    .Ok(bs) => move bs
+                    .Err(why) => { std.test.assert_eq("1M ts readback", why, ""); return }
+                }
+                let t0 = w13_read_u64_le(ts_bytes.view_of(), 0u64)
+                let t1 = w13_read_u64_le(ts_bytes.view_of(), 8u64)
+                let t2 = w13_read_u64_le(ts_bytes.view_of(), 16u64)
+                let t3 = w13_read_u64_le(ts_bytes.view_of(), 24u64)
+                let s_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1.0e6 } else { 0.0 }
+                let r_ms = if t3 >= t2 { (t3 - t2).to_f64() / 1.0e6 } else { 0.0 }
+                if fidx >= 1u32 {
+                    sim_ms_last = s_ms
+                    render_ms_last = r_ms
+                    if s_ms < sim_ms_best { sim_ms_best = s_ms }
+                    if r_ms < render_ms_best { render_ms_best = r_ms }
+                    if s_ms + r_ms < total_ms_best { total_ms_best = s_ms + r_ms }
+                }
+            }
+        }
+
+        let cnt_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 10u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M counters rb", why, ""); return }
+        }
+        let ind_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 11u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M indirect rb", why, ""); return }
+        }
+        let head_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 12u32, sample_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M head rb", why, ""); return }
+        }
+        let tail_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 13u32, sample_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M tail rb", why, ""); return }
+        }
+        let fb_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 14u32, fb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M fb rb", why, ""); return }
+        }
+
+        let alive_a = w13_read_u32_le(cnt_raw.view_of(), 0u64)
+        let dead_a = w13_read_u32_le(cnt_raw.view_of(), 8u64)
+        let spawned_a = w13_read_u32_le(cnt_raw.view_of(), 20u64)
+        let nan_fixes_a = w13_read_u32_le(cnt_raw.view_of(), 52u64)
+        let ind_verts = w13_read_u32_le(ind_raw.view_of(), 0u64)
+        let ind_insts = w13_read_u32_le(ind_raw.view_of(), 4u64)
+
+        std.test.assert_eq("1M live alive_count", alive_a, cap)
+        std.test.assert_eq("1M live dead_count", dead_a, 0u32)
+        std.test.assert_eq("1M live total_spawned", spawned_a, cap)
+        std.test.assert_eq("1M live nan_fixes", nan_fixes_a, 0u32)
+        std.test.assert_eq("1M indirect sprite vertex_count", ind_verts, 6u32)
+        std.test.assert_eq("1M indirect sprite instance_count", ind_insts, cap)
+
+        // Verify 0 NaNs/Infs across 8,192 sampled particles (head + tail of 1,048,576 buffer)
+        let part_nans: u64 = 0u64
+        for s_buf in [head_raw.view_of(), tail_raw.view_of()] {
+            for i in 0u64..sample_n {
+                for w_i in 0u64..16u64 {
+                    let v = w13_read_f32_le(s_buf, i * 64u64 + w_i * 4u64)
+                    if !std.f32.is_finite(v) { part_nans += 1u64 }
+                }
+            }
+        }
+        std.test.assert_eq("1M particle buffer NaNs", part_nans, 0u64)
+
+        let (changed_px, fb_nans, mean_luma) = w13_analyze_rgba16f(fb_raw.view_of(), (w * h).to_u64())
+        std.test.assert_eq("1M framebuffer NaNs", fb_nans, 0u64)
+        assert changed_px > 5000u64
+
+        // Phase B: Multi-cycle death, dead_list recycling, compaction & analytical plane collision bounce!
+        for step in 0u32..16u32 {
+            let params = pe_vfx.NiagaraSimParamsGpu.default_for(cap)
+            params.counts = std.simd.u32x4.from_array([cap, 262_144u32, 5000u32 + step, flags_1m])
+            params.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_SPHERE, pe_vfx.NIAGARA_MODE_SPRITE, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+            params.clock = std.simd.f32x4.from_array([(4u32 + step).to_f32() * 0.08f32, 0.08f32, 0.55f32, 1.35f32])
+            params.emitter_origin = std.simd.f32x4.from_array([0.0f32, 1.6f32, 0.0f32, 2.0f32])
+            params.init_vel_spread = std.simd.f32x4.from_array([0.0f32, -2.0f32, 0.0f32, 2.0f32])
+            params.gravity_drag = std.simd.f32x4.from_array([0.0f32, -14.0f32, 0.0f32, 0.10f32])
+            params.curl_params = std.simd.f32x4.from_array([3.2f32, 0.6f32, 1.0f32, 1.0f32])
+            params.collide_plane = std.simd.f32x4.from_array([0.0f32, 0.65f32, 0.15f32, 0.35f32])
+            stage.prepare(mut k.dev, params, cam_proj) catch { _ => { assert false; return } }
+
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_compute(mut enc)
+            if step == 15u32 {
+                enc.copy_buffer_to_buffer(stage.counters_buf, 0u32, cnt_rb, 0u32, 64u32)
+                enc.read_later(W13_RB_BASE + 20u32, cnt_rb, 0u32, 64u32)
+            }
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("1M recycle step ${step}", why, ""); return }
+        }
+
+        let rec_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 20u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("1M recycle cnt rb", why, ""); return }
+        }
+        let alive_r = w13_read_u32_le(rec_raw.view_of(), 0u64)
+        let dead_r = w13_read_u32_le(rec_raw.view_of(), 8u64)
+        let total_spawned_r = w13_read_u32_le(rec_raw.view_of(), 20u64)
+        let total_died_r = w13_read_u32_le(rec_raw.view_of(), 24u64)
+        let coll_hits_r = w13_read_u32_le(rec_raw.view_of(), 28u64)
+        let nan_fixes_r = w13_read_u32_le(rec_raw.view_of(), 52u64)
+
+        // Exact conservation invariants across death + dead_list respawn recycling!
+        std.test.assert_eq("1M conservation alive + dead == capacity", alive_r + dead_r, cap)
+        std.test.assert_eq("1M conservation spawned - died == alive", total_spawned_r - total_died_r, alive_r)
+        assert total_died_r > 100_000u32
+        assert total_spawned_r > cap // strictly recycled dead_list slots beyond buffer capacity!
+        assert coll_hits_r > 10_000u32
+        std.test.assert_eq("1M recycle nan_fixes", nan_fixes_r, 0u32)
+
+        std.sys.Stdio.eprintln(
+            "[W13-7 METAL-1M] alive=${alive_a} best_sim_ms=${sim_ms_best} best_render_ms=${render_ms_best} best_total_ms=${total_ms_best} last_sim_ms=${sim_ms_last} last_render_ms=${render_ms_last} changed_px=${changed_px}/262144 mean_luma=${mean_luma} recycled_spawned=${total_spawned_r} died=${total_died_r} bounces=${coll_hits_r}"
+        )
+
+        // Clean retirement -> 0 leaked GPU leases!
+        stage.retire_all(mut k.dev)
+        if qset_opt is .Some(qs) { let _ = k.dev.retire_resource(qs.lease) }
+        let _ = k.dev.retire_resource(ts_res.lease)
+        let _ = k.dev.retire_resource(ts_rb.lease)
+        let _ = k.dev.retire_resource(cnt_rb.lease)
+        let _ = k.dev.retire_resource(ind_rb.lease)
+        let _ = k.dev.retire_resource(part_head_rb.lease)
+        let _ = k.dev.retire_resource(part_tail_rb.lease)
+        let _ = k.dev.retire_resource(fb_rb.lease)
+        let _ = k.dev.retire_resource(color_view.lease)
+        let _ = k.dev.retire_resource(color_img.lease)
+        let _ = k.dev.retire_resource(depth_view.lease)
+        let _ = k.dev.retire_resource(depth_img.lease)
+        let _ = k.dev.retire_resource(frame_bg.lease)
+        let _ = k.dev.retire_resource(frame_buf.lease)
+        let _ = k.dev.retire_resource(frame_bgl.lease)
+
+        if w13_drain_keeper(ctx, mut k) is .Err(why) { std.test.assert_eq("1M drain", why, ""); return }
+        std.test.assert_eq("1M zero leaked live leases", k.dev.leases.live_count(), 0u64)
+        std.test.assert_eq("1M zero leaked retired leases", k.dev.leases.retired_count(), 0u64)
+    }
+}
+
+// ============================================================================
+// Test 2: Real Metal Connected GPU Ribbon Trails + Instanced 3D Mesh Particles
+//         + GPU Bitonic Back-to-Front Depth Sort Monotonicity + 0 Leaks
+// ============================================================================
+
+test "W13-7 Metal GPU: Ribbon trails, Instanced 3D Mesh particles, and GPU Bitonic Depth Sort monotonicity with 0 errors and 0 leaks" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        if ctx == 0u64 { return }
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+
+        let (w, h) = (256u32, 256u32)
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(feats)
+        assert k.dev.leases.live_count() == 0u64
+
+        let frame_bgl = k.dev.create_layout([
+            pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
+        ]) catch { _ => { assert false; return } }
+        let frame_buf = k.dev.create_buffer("w13_m2_frame", gpu.BufferDesc {
+            size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let frame_bg = k.dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 }
+        ]) catch { _ => { assert false; return } }
+
+        let color_img = k.dev.create_image("w13_m2_hdr", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+        }) catch { _ => { assert false; return } }
+        let color_view = k.dev.create_image_view(color_img, pe_gpu_abi.ViewDesc {
+            format: pe_gpu_abi.FMT_RGBA16FLOAT, dimension: pe_gpu_abi.VIEW_2D
+        }) catch { _ => { assert false; return } }
+        let depth_img = k.dev.create_image("w13_m2_depth", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }) catch { _ => { assert false; return } }
+        let depth_view = k.dev.create_image_view(depth_img, pe_gpu_abi.ViewDesc {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+        }) catch { _ => { assert false; return } }
+
+        let eye = pe_math.Vec3.new(0.0f32, 2.4f32, 9.5f32)
+        let (cam_bytes, cam_proj) = w13_build_camera_uniform(eye, pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), w, h)
+        k.dev.queue_write_buffer(frame_buf, 0u32, cam_bytes.view_of()) catch { _ => { assert false; return } }
+
+        let fb_row_bytes: u32 = w * 8u32
+        let fb_bytes: u64 = fb_row_bytes.to_u64() * h.to_u64()
+        let fb_rb = k.dev.create_buffer("w13_m2_fb_rb", gpu.BufferDesc {
+            size: fb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let ind_rb = k.dev.create_buffer("w13_m2_ind_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        // --- Mode 1: Connected GPU Ribbon Trails (16 trails x 32 segments = 512 particles) ---
+        let rib_stage = pe_vfx.GpuNiagaraStage.create(mut k.dev, frame_bgl, pe_vfx.GpuNiagaraConfig.default_for(4096u32, false)) catch {
+            _ => { assert false; return }
+        }
+        let rib_params = pe_vfx.NiagaraSimParamsGpu.default_for(4096u32)
+        rib_params.counts = std.simd.u32x4.from_array([4096u32, 512u32, 77u32, pe_vfx.NIAGARA_FLAG_CURL_NOISE | pe_vfx.NIAGARA_FLAG_ADDITIVE])
+        rib_params.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_SPHERE, pe_vfx.NIAGARA_MODE_RIBBON, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+        rib_params.ribbon_cfg = std.simd.u32x4.from_array([0u32, 32u32, 0u32, 0u32])
+        rib_params.clock = std.simd.f32x4.from_array([0.2f32, 0.0166667f32, 2.0f32, 3.0f32])
+        rib_params.emitter_origin = std.simd.f32x4.from_array([0.0f32, 1.5f32, 0.0f32, 2.2f32])
+        rib_params.emitter_extents = std.simd.f32x4.from_array([2.0f32, 1.8f32, 2.0f32, 0.5f32])
+        rib_params.color_start = std.simd.f32x4.from_array([0.15f32, 0.85f32, 1.8f32, 0.95f32])
+        rib_params.color_end = std.simd.f32x4.from_array([0.85f32, 0.25f32, 1.4f32, 0.35f32])
+        rib_params.size_stretch_spin = std.simd.f32x4.from_array([0.16f32, 0.04f32, 0.0f32, 1.0f32])
+        rib_params.camera_eye_near = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 0.08f32])
+        rib_stage.prepare(mut k.dev, rib_params, cam_proj) catch { _ => { assert false; return } }
+        {
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            rib_stage.encode_compute(mut enc)
+            rib_stage.encode_render_pass(mut enc, frame_bg, color_view.id, depth_view.id, true)
+            enc.copy_buffer_to_buffer(rib_stage.indirect_buf, 0u32, ind_rb, 0u32, 64u32)
+            enc.read_later(W13_RB_BASE + 100u32, ind_rb, 0u32, 64u32)
+            enc.copy_image(
+                .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Texels { buffer: fb_rb.id, offset: 0u32, row_bytes: fb_row_bytes, rows: h },
+                [w, h, 1u32],
+            )
+            enc.read_later(W13_RB_BASE + 101u32, fb_rb, 0u32, fb_bytes.to_u32())
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("ribbon exec", why, ""); return }
+        }
+        let rib_ind = match rc_gpu_take_readback(ctx, W13_RB_BASE + 100u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("ribbon ind rb", why, ""); return }
+        }
+        let rib_fb = match rc_gpu_take_readback(ctx, W13_RB_BASE + 101u32, fb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("ribbon fb rb", why, ""); return }
+        }
+        std.test.assert_eq("ribbon indirect instance_count", w13_read_u32_le(rib_ind.view_of(), 20u64), 512u32)
+        let (rib_px, rib_nans, _) = w13_analyze_rgba16f(rib_fb.view_of(), (w * h).to_u64())
+        std.test.assert_eq("ribbon NaNs", rib_nans, 0u64)
+        assert rib_px > 500u64
+
+        // --- Mode 2: Instanced 3D Mesh Particles (2,048 lit faceted 3D shards) ---
+        let mesh_stage = pe_vfx.GpuNiagaraStage.create(mut k.dev, frame_bgl, pe_vfx.GpuNiagaraConfig.default_for(4096u32, false)) catch {
+            _ => { assert false; return }
+        }
+        let mesh_params = pe_vfx.NiagaraSimParamsGpu.default_for(4096u32)
+        mesh_params.counts = std.simd.u32x4.from_array([4096u32, 2048u32, 133u32, pe_vfx.NIAGARA_FLAG_CURL_NOISE | pe_vfx.NIAGARA_FLAG_PLANE_COLLIDE])
+        mesh_params.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_MESH_SURFACE, pe_vfx.NIAGARA_MODE_MESH, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+        mesh_params.clock = std.simd.f32x4.from_array([0.1f32, 0.0166667f32, 2.0f32, 3.0f32])
+        mesh_params.emitter_origin = std.simd.f32x4.from_array([0.0f32, 1.5f32, 0.0f32, 2.1f32])
+        mesh_params.init_vel_spread = std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 2.4f32])
+        mesh_params.color_start = std.simd.f32x4.from_array([1.4f32, 0.45f32, 0.15f32, 1.0f32])
+        mesh_params.color_end = std.simd.f32x4.from_array([0.85f32, 0.72f32, 0.35f32, 1.0f32])
+        mesh_params.size_stretch_spin = std.simd.f32x4.from_array([0.18f32, 0.14f32, 0.0f32, 6.0f32])
+        mesh_params.camera_eye_near = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 0.08f32])
+        mesh_stage.prepare(mut k.dev, mesh_params, cam_proj) catch { _ => { assert false; return } }
+        {
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            mesh_stage.encode_compute(mut enc)
+            mesh_stage.encode_render_pass(mut enc, frame_bg, color_view.id, depth_view.id, true)
+            enc.copy_buffer_to_buffer(mesh_stage.indirect_buf, 0u32, ind_rb, 0u32, 64u32)
+            enc.read_later(W13_RB_BASE + 102u32, ind_rb, 0u32, 64u32)
+            enc.copy_image(
+                .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Texels { buffer: fb_rb.id, offset: 0u32, row_bytes: fb_row_bytes, rows: h },
+                [w, h, 1u32],
+            )
+            enc.read_later(W13_RB_BASE + 103u32, fb_rb, 0u32, fb_bytes.to_u32())
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("mesh exec", why, ""); return }
+        }
+        let mesh_ind = match rc_gpu_take_readback(ctx, W13_RB_BASE + 102u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("mesh ind rb", why, ""); return }
+        }
+        let mesh_fb = match rc_gpu_take_readback(ctx, W13_RB_BASE + 103u32, fb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("mesh fb rb", why, ""); return }
+        }
+        std.test.assert_eq("mesh indirect index_count", w13_read_u32_le(mesh_ind.view_of(), 32u64), pe_vfx.NIAGARA_MESH_INDEX_COUNT)
+        std.test.assert_eq("mesh indirect instance_count", w13_read_u32_le(mesh_ind.view_of(), 36u64), 2048u32)
+        let (mesh_px, mesh_nans, _) = w13_analyze_rgba16f(mesh_fb.view_of(), (w * h).to_u64())
+        std.test.assert_eq("mesh NaNs", mesh_nans, 0u64)
+        assert mesh_px > 500u64
+
+        // --- Mode 3: Translucent Alpha Sprites + GPU Local & Global Bitonic Depth Sort (3,000 live) ---
+        let sort_cap = 4096u32
+        let sort_n = 3000u32
+        let sort_stage = pe_vfx.GpuNiagaraStage.create(mut k.dev, frame_bgl, pe_vfx.GpuNiagaraConfig.default_for(sort_cap, true)) catch {
+            _ => { assert false; return }
+        }
+        let sort_params = pe_vfx.NiagaraSimParamsGpu.default_for(sort_cap)
+        sort_params.counts = std.simd.u32x4.from_array([sort_cap, sort_n, 991u32, pe_vfx.NIAGARA_FLAG_CURL_NOISE | pe_vfx.NIAGARA_FLAG_DEPTH_SORT])
+        sort_params.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_BOX, pe_vfx.NIAGARA_MODE_SPRITE, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+        sort_params.clock = std.simd.f32x4.from_array([0.05f32, 0.0166667f32, 2.0f32, 3.0f32])
+        sort_params.emitter_origin = std.simd.f32x4.from_array([0.0f32, 1.5f32, 0.0f32, 2.0f32])
+        sort_params.emitter_extents = std.simd.f32x4.from_array([2.5f32, 1.8f32, 4.5f32, 0.5f32])
+        sort_params.color_start = std.simd.f32x4.from_array([0.25f32, 1.15f32, 0.35f32, 0.72f32])
+        sort_params.color_end = std.simd.f32x4.from_array([0.15f32, 0.55f32, 0.25f32, 0.20f32])
+        sort_params.size_stretch_spin = std.simd.f32x4.from_array([0.14f32, 0.08f32, 0.0f32, 1.5f32])
+        sort_params.camera_eye_near = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 0.08f32])
+        sort_stage.prepare(mut k.dev, sort_params, cam_proj) catch { _ => { assert false; return } }
+
+        let alive_rb_bytes = sort_n.to_u64() * 4u64
+        let parts_rb_bytes = sort_cap.to_u64() * 64u64
+        let alive_rb = k.dev.create_buffer("w13_sort_alive_rb", gpu.BufferDesc {
+            size: alive_rb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let parts_rb = k.dev.create_buffer("w13_sort_parts_rb", gpu.BufferDesc {
+            size: parts_rb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        {
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            sort_stage.encode_compute(mut enc)
+            sort_stage.encode_render_pass(mut enc, frame_bg, color_view.id, depth_view.id, true)
+            enc.copy_buffer_to_buffer(sort_stage.active_alive_buf(), 0u32, alive_rb, 0u32, alive_rb_bytes.to_u32())
+            enc.read_later(W13_RB_BASE + 104u32, alive_rb, 0u32, alive_rb_bytes.to_u32())
+            enc.copy_buffer_to_buffer(sort_stage.particles_buf, 0u32, parts_rb, 0u32, parts_rb_bytes.to_u32())
+            enc.read_later(W13_RB_BASE + 105u32, parts_rb, 0u32, parts_rb_bytes.to_u32())
+            enc.copy_image(
+                .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Texels { buffer: fb_rb.id, offset: 0u32, row_bytes: fb_row_bytes, rows: h },
+                [w, h, 1u32],
+            )
+            enc.read_later(W13_RB_BASE + 106u32, fb_rb, 0u32, fb_bytes.to_u32())
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("sort exec", why, ""); return }
+        }
+        let sorted_alive = match rc_gpu_take_readback(ctx, W13_RB_BASE + 104u32, alive_rb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("sort alive rb", why, ""); return }
+        }
+        let sorted_parts = match rc_gpu_take_readback(ctx, W13_RB_BASE + 105u32, parts_rb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("sort parts rb", why, ""); return }
+        }
+        let sprite_fb = match rc_gpu_take_readback(ctx, W13_RB_BASE + 106u32, fb_bytes) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("sprite fb rb", why, ""); return }
+        }
+        let (sprite_px, sprite_nans, _) = w13_analyze_rgba16f(sprite_fb.view_of(), (w * h).to_u64())
+        std.test.assert_eq("sprite NaNs", sprite_nans, 0u64)
+        assert sprite_px > 500u64
+
+        // Verify STRICT back-to-front monotonic camera distance ordering across all 3,000 sorted sprites!
+        let violations: u64 = 0u64
+        let prev_d2: f32 = 1.0e30f32
+        let min_d2: f32 = 1.0e30f32
+        let max_d2: f32 = 0.0f32
+        for i in 0u64..sort_n.to_u64() {
+            let slot = w13_read_u32_le(sorted_alive.view_of(), i * 4u64)
+            assert slot < sort_cap
+            let off = slot.to_u64() * 64u64
+            let px = w13_read_f32_le(sorted_parts.view_of(), off) - eye.x
+            let py = w13_read_f32_le(sorted_parts.view_of(), off + 4u64) - eye.y
+            let pz = w13_read_f32_le(sorted_parts.view_of(), off + 8u64) - eye.z
+            let d2 = px * px + py * py + pz * pz
+            if d2 > max_d2 { max_d2 = d2 }
+            if d2 < min_d2 { min_d2 = d2 }
+            if d2 > prev_d2 + 1.0e-4f32 { violations += 1u64 }
+            prev_d2 = d2
+        }
+        std.test.assert_eq("bitonic sort back-to-front monotonicity violations", violations, 0u64)
+        assert max_d2 > min_d2 + 10.0f32
+
+        // Verify all 3 render modes produce visually distinct rendered images!
+        let diff_sr = w13_diff_rgba16f(sprite_fb.view_of(), rib_fb.view_of(), (w * h).to_u64())
+        let diff_sm = w13_diff_rgba16f(sprite_fb.view_of(), mesh_fb.view_of(), (w * h).to_u64())
+        let diff_rm = w13_diff_rgba16f(rib_fb.view_of(), mesh_fb.view_of(), (w * h).to_u64())
+        assert diff_sr > 500u64 && diff_sm > 500u64 && diff_rm > 500u64
+
+        // --- Mode 4: Screen-Space Reverse-Z Depth-Buffer Collision Bounce (plane collide OFF!) ---
+        let depth_stage = pe_vfx.GpuNiagaraStage.create(mut k.dev, frame_bgl, pe_vfx.GpuNiagaraConfig.default_for(1024u32, false)) catch {
+            _ => { assert false; return }
+        }
+        depth_stage.attach_scene_depth(mut k.dev, depth_view.id) catch { _ => { assert false; return } }
+        let d_cnt_rb = k.dev.create_buffer("w13_depth_cnt_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        // Clear `depth_view` to Reverse-Z depth = 0.016 (`surf_lin = near / 0.016 = 5.0m` from eye=(0,2.4,9.5) -> wall at z ~ +4.5)
+        {
+            let enc_clr = pe_gpu_abi.CommandEncoder.new()
+            let c0 = pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+            let d0 = pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.016f32, read_only: false }
+            enc_clr.begin_wide_pass("w13_depth_wall", [c0], .Some(d0), pe_gpu_abi.PassExtra {})
+            enc_clr.end_render_pass()
+            let _ = k.submit(enc_clr) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("depth wall clear", why, ""); return }
+        }
+        for ds in 0u32..4u32 {
+            let dp = pe_vfx.NiagaraSimParamsGpu.default_for(1024u32)
+            dp.counts = std.simd.u32x4.from_array([1024u32, if ds == 0u32 { 512u32 } else { 0u32 }, 404u32 + ds, pe_vfx.NIAGARA_FLAG_DEPTH_COLLIDE])
+            dp.emitter_cfg = std.simd.u32x4.from_array([pe_vfx.NIAGARA_SHAPE_BOX, pe_vfx.NIAGARA_MODE_SPRITE, pe_vfx.NIAGARA_MESH_INDEX_COUNT, 16u32])
+            dp.clock = std.simd.f32x4.from_array([ds.to_f32() * 0.03f32, 0.03f32, 2.0f32, 3.0f32])
+            dp.emitter_origin = std.simd.f32x4.from_array([0.0f32, 2.0f32, 4.7f32, 0.5f32])
+            dp.emitter_extents = std.simd.f32x4.from_array([1.2f32, 0.8f32, 0.1f32, 0.5f32])
+            dp.init_vel_spread = std.simd.f32x4.from_array([0.0f32, 0.0f32, -8.0f32, 0.5f32])
+            dp.gravity_drag = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            dp.collide_plane = std.simd.f32x4.from_array([-100.0f32, 0.7f32, 0.1f32, 0.8f32])
+            dp.camera_eye_near = std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 0.08f32])
+            depth_stage.prepare(mut k.dev, dp, cam_proj) catch { _ => { assert false; return } }
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            depth_stage.encode_compute(mut enc)
+            if ds == 3u32 {
+                enc.copy_buffer_to_buffer(depth_stage.counters_buf, 0u32, d_cnt_rb, 0u32, 64u32)
+                enc.read_later(W13_RB_BASE + 107u32, d_cnt_rb, 0u32, 64u32)
+            }
+            let _ = k.submit(enc) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("depth collide exec", why, ""); return }
+        }
+        let d_cnt_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 107u32, 64u64) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("depth cnt rb", why, ""); return }
+        }
+        let depth_hits = w13_read_u32_le(d_cnt_raw.view_of(), 28u64)
+        assert depth_hits > 100u32
+
+        std.sys.Stdio.eprintln(
+            "[W13-7 METAL-3MODES] sprite_px=${sprite_px} ribbon_px=${rib_px} mesh_px=${mesh_px} diff(S/R)=${diff_sr} diff(S/M)=${diff_sm} diff(R/M)=${diff_rm} sort_n=${sort_n} violations=${violations} d2=[${max_d2}..${min_d2}] depth_bounces=${depth_hits}"
+        )
+
+        depth_stage.retire_all(mut k.dev)
+        let _ = k.dev.retire_resource(d_cnt_rb.lease)
+        rib_stage.retire_all(mut k.dev)
+        mesh_stage.retire_all(mut k.dev)
+        sort_stage.retire_all(mut k.dev)
+        let _ = k.dev.retire_resource(alive_rb.lease)
+        let _ = k.dev.retire_resource(parts_rb.lease)
+        let _ = k.dev.retire_resource(fb_rb.lease)
+        let _ = k.dev.retire_resource(ind_rb.lease)
+        let _ = k.dev.retire_resource(color_view.lease)
+        let _ = k.dev.retire_resource(color_img.lease)
+        let _ = k.dev.retire_resource(depth_view.lease)
+        let _ = k.dev.retire_resource(depth_img.lease)
+        let _ = k.dev.retire_resource(frame_bg.lease)
+        let _ = k.dev.retire_resource(frame_buf.lease)
+        let _ = k.dev.retire_resource(frame_bgl.lease)
+
+        if w13_drain_keeper(ctx, mut k) is .Err(why) { std.test.assert_eq("m2 drain", why, ""); return }
+        std.test.assert_eq("m2 zero leaked live leases", k.dev.leases.live_count(), 0u64)
+        std.test.assert_eq("m2 zero leaked retired leases", k.dev.leases.retired_count(), 0u64)
+    }
+}
+
+// ============================================================================
+// Test 3: Live `VfxPresentation` + `Painter` (`plugin_frame_layout()`) E2E on
+//         Real Apple M2 Max Metal (Dormancy, Auto-Activation, Composite Delta, 0 Leaks)
+// ============================================================================
+
+test "W13-7 Metal GPU: Live VfxPresentation Niagara auto-activation on Painter plugin_frame_layout with visible delta and 0 leaks" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        if ctx == 0u64 { return }
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+
+        let (w, h) = (160u32, 96u32)
+        let game = world.Game.default("w13_niagara_e2e", "W13 Niagara E2E")
+        let ground = world.Terrain.default()
+        ground.form = .Flat; ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.8f32, 0.0f32)
+
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(feats)
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("niagara Painter.open", why, ""); return }
+        }
+
+        // 1. Baseline frame with idle `VfxPresentation` -> 0 Niagara GPU allocations!
+        let pres = pe_vfx.VfxPresentation {}
+        assert !pres.has_gpu()
+        let _ = painter.draw_with_stages(
+            mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true },
+            { _st: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _enc: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => },
+        )?
+        if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("niagara baseline exec", why, ""); return }
+        let base_rgba = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("niagara baseline rb", why, ""); return }
+        }
+        assert !pres.has_gpu()
+
+        // 2. Compile a `"niagara_embers"` VFX effect (`capacity: 8192`) -> auto-activates `GpuNiagaraStage`!
+        let doc = pe_vfx.parse_json_str(r#"{"schema":1,"id":"niagara_live","seed":42,"emitters":[{"id":"niagara_embers","capacity":8192,"spawn":{"rate":4000,"bursts":[{"time":0,"count":4096}]},"shape":{"type":"sphere","radius":2.0},"init":{"life":2.5,"width":0.16,"velocity":[0,1.5,0],"spread":[1.5,1.5,1.5],"tint":[2.2,0.55,0.12,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-4.0,0]},{"id":"c","type":"curlNoise","strength":2.2,"frequency":0.7,"speed":1.0}],"render":[{"type":"sprite","blend":"add"}]}]}"#) catch {
+            _ => { assert false; return }
+        }
+        let compiled = pe_vfx.compile_doc(doc, pe_vfx.cook_files_new()) catch {
+            _ => { assert false; return }
+        }
+        let bundle = pe_vfx.ProjectVfxBundle {
+            config: pe_vfx.VfxConfig.default()
+            compiled: move compiled
+            config_hash: [42u8; 32]
+            auto_instances: Vec.new<pe_vfx.VfxInstanceSpec>()
+        }
+        let no_ids: [str; 0] = []
+        let vfx_state = pe_vfx.VfxState.from_bundle(move bundle, 42u32, no_ids)
+        let fv = painter.frame_view(pic, true)
+        fv.dt = pe_vfx.VFX_DT
+        fv.tick = 1u32
+        fv.gpu_frame = 1u32
+
+        pres.prepare_niagara_state(mut k.dev, painter.plugin_frame_layout(), vfx_state, fv) catch {
+            e => { std.test.assert_eq("pres.prepare_niagara_state", "${e}", ""); return }
+        }
+        assert pres.has_gpu() && pres.niagara_active
+
+        let _ = painter.draw_with_stages(
+            mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true },
+            { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice =>
+                pres.encode_niagara(st, mut enc, sctx.frame_group, sctx.pass_ctx)
+            },
+        )?
+        if w13_exec_check(ctx, mut k) is .Err(why) { std.test.assert_eq("niagara live exec", why, ""); return }
+        let live_rgba = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs, .Err(why) => { std.test.assert_eq("niagara live rb", why, ""); return }
+        }
+        assert pres.draws_encoded == 1u64
+
+        let mean_diff = w9_b1_metal_diff(base_rgba.view_of(), live_rgba.view_of())
+        std.sys.Stdio.eprintln("[W13-7 METAL-PAINTER] VfxPresentation Niagara live mean_diff=${mean_diff} draws=${pres.draws_encoded}")
+        assert mean_diff > 1.0f32
+
+        // 3. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        pres.retire_all(mut k.dev)
+        if w9_b1_metal_drain_give_back(ctx, mut k, mut painter) is .Err(why) {
+            std.test.assert_eq("niagara painter drain", why, ""); return
+        }
+        std.test.assert_eq("painter niagara zero live leases", k.dev.leases.live_count(), 0u64)
+        std.test.assert_eq("painter niagara zero retired leases", k.dev.leases.retired_count(), 0u64)
+    }
+}
+
+// ============================================================================
+// Test 4: W13B-5 Authored `vfx.Source` (`"gpuSim": true`, capacity < 4096)
+//         Live Through `DesktopEffects` with Real Reverse-Z `depth_view`
+//         Collision, Non-Identity Rotated Camera, Visible Delta, 0 Errors, 0 Leaks
+// ============================================================================
+
+// #if pe-vfx
+test "W13-7 Metal GPU: Authored gpuSim vfx.Source runs live through DesktopEffects with real Reverse-Z depth_view collision, rotated camera, visible delta, 0 errors, and 0 leaks" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        if ctx == 0u64 { return }
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+
+        let (w, h) = (160u32, 96u32)
+        let game = world.Game.default("w13b5_desktop_vfx", "W13B5 DesktopEffects VFX")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.4f32, 0.8f32, 0.45f32]
+        game.environment.sun_strength = 3.0f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        // Non-identity oblique rotated camera (non-axis-aligned forward, right, and pitched up vectors).
+        pic.lens.eye = pe_math.Vec3.new(6.4f32, 3.8f32, 5.6f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(feats)
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("w13b5 Painter.open", why, ""); return }
+        }
+
+        // 1. Dormant DesktopEffects allocates 0 VFX GPU resources and renders baseline flat ground + depth buffer!
+        let fx = DesktopEffects {}
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("w13b5 baseline draw", why, ""); return
+        }
+        if w13_exec_check(ctx, mut k) is .Err(why) {
+            std.test.assert_eq("w13b5 baseline exec", why, ""); return
+        }
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        let px_base = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 baseline rb", why, ""); return }
+        }
+
+        // 2. Author a `vfx.Source` entity with `"gpuSim": true` and `capacity: 2048` (< 4096) via canonical compiler.
+        let pview = pe_vfx.VfxProjectView.default()
+        let ent = pe_vfx.VfxEntityView.new("spark_fountain")
+        let src_json = pe_vfx.parse_json_str(r#"{"gpuSim":true,"capacity":2048,"burst":1024,"rate":1500,"lifetime":[2.0,3.0],"velocity":[0.0,-5.5,0.0],"spread":[1.4,0.4,1.4],"acceleration":[0.0,-9.81,0.0],"radius":[0.20,0.10],"color":[2.8,0.75,0.14,1.0],"blend":"add"}"#) catch {
+            _ => { assert false; return }
+        }
+        let _ = ent.plugin_data.insert(pe_vfx.COMP_VFX_SOURCE.clone(), move src_json)
+        pview.entities.push(move ent)
+        let bundle = pe_vfx.compile_project_vfx(pview) catch {
+            e => { std.test.assert_eq("w13b5 compile_project_vfx", "${e}", ""); return }
+        }
+        assert bundle.gpu_sim_mask == 1u32
+        let eids = ["spark_fountain"]
+        let vfx_state = pe_vfx.VfxState.from_bundle(move bundle, 137u32, eids)
+        let tr = pe_vfx.EntityTransform.identity()
+        tr.translation = [0.0f32, 0.35f32, 0.0f32]
+        vfx_state.register_entity("spark_fountain", tr)
+        // Zero CPU particle-array bloat for GPU-owned emitter!
+        assert vfx_state.runtime.particles.len() <= 2u64
+        assert vfx_state.packed_rows.view().is_empty()
+
+        let slots = pe_stock.DesktopPluginSlots.empty()
+        slots.vfx = .Some(std.Cow.new(pe_vfx.SimState {
+            vfx: move vfx_state
+            air_volumes: std.Cow.new(Vec.new<world.AirVolume>())
+        }))
+        let plugins = pe_stock.DesktopPluginSet.new()
+        plugins.order.push(5u64)
+        plugins.slots.push(move slots)
+
+        // 3. Drive 10 live frames through `DesktopEffects.draw_picture` so particles fall into the
+        //    rendered flat ground (`y = 0`), collide strictly against Painter's real Reverse-Z `depth_view`,
+        //    and render glowing sprites from the rotated camera!
+        let n_frames: u32 = 10u32
+        for fi in 0u32..n_frames {
+            pic.lens.seconds = (fi.to_f32() + 1.0f32) * pe_vfx.VFX_DT
+            let want_read = fi + 1u32 == n_frames
+            if fx.draw_picture(
+                mut painter, mut k, pic,
+                pe_render.Onset { cut: fi == 0u32, jitter: false, read: want_read },
+                1.0f32, .Some(plugins),
+            ) is .Err(why) {
+                std.test.assert_eq("w13b5 live draw frame=${fi}", why, ""); return
+            }
+            if w13_exec_check(ctx, mut k) is .Err(why) {
+                std.test.assert_eq("w13b5 live exec frame=${fi}", why, ""); return
+            }
+        }
+        assert fx.vfx.has_gpu() && fx.vfx.active && fx.vfx.niagara_active
+        assert fx.vfx.niagara_count() == 1u64
+        assert fx.vfx.last_depth_view_id != 0u32
+        assert fx.vfx.niagara_stages[0u64].stage.active_depth_view_id == fx.vfx.last_depth_view_id
+        let flags = fx.vfx.niagara_stages[0u64].stage.last_flags
+        // Strictly Reverse-Z scene depth collision (analytical plane collision OFF!).
+        assert (flags & pe_vfx.NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+        assert (flags & pe_vfx.NIAGARA_FLAG_PLANE_COLLIDE) == 0u32
+        assert fx.vfx.draws_encoded == n_frames.to_u64()
+
+        // Verify rotated camera basis derived from `frame.clip` is truly non-identity.
+        let (cam_check, p23_check) = pe_vfx.niagara_camera_from_clip(pic.lens.sight().clip, w, h)
+        assert std.f32.abs(cam_check.cam_right.to_array()[2u64]) > 0.5f32
+        assert std.f32.abs(cam_check.cam_fwd.to_array()[0u64]) > 0.5f32
+        assert p23_check > 0.01f32
+
+        let px_live = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 live rb", why, ""); return }
+        }
+        let mean_diff = w9_b1_metal_diff(px_base.view_of(), px_live.view_of())
+
+        // Read back live GPU Niagara counters to verify real Reverse-Z `depth_view` collision hits & 0 NaNs!
+        let cnt_rb = k.dev.create_buffer("w13b5_cnt_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        }) catch { _ => { assert false; return } }
+        {
+            let enc_rb = pe_gpu_abi.CommandEncoder.new()
+            enc_rb.copy_buffer_to_buffer(fx.vfx.niagara_stages[0u64].stage.counters_buf, 0u32, cnt_rb, 0u32, 64u32)
+            enc_rb.read_later(W13_RB_BASE + 210u32, cnt_rb, 0u32, 64u32)
+            let _ = k.submit(enc_rb) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) {
+                std.test.assert_eq("w13b5 cnt rb exec", why, ""); return
+            }
+        }
+        let cnt_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 210u32, 64u64) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 cnt rb take", why, ""); return }
+        }
+        let alive_n = w13_read_u32_le(cnt_raw.view_of(), 0u64)
+        let spawned_n = w13_read_u32_le(cnt_raw.view_of(), 20u64)
+        let depth_bounces = w13_read_u32_le(cnt_raw.view_of(), 28u64)
+        let nan_fixes = w13_read_u32_le(cnt_raw.view_of(), 52u64)
+
+        std.sys.Stdio.eprintln(
+            "[W13B5-METAL-DESKTOPEFFECTS-VFX] gpuSim=true cap=2048 alive=${alive_n} spawned=${spawned_n} depth_bounces=${depth_bounces} nan_fixes=${nan_fixes} depth_view_id=${fx.vfx.last_depth_view_id} mean_diff=${mean_diff} draws=${fx.vfx.draws_encoded}"
+        )
+        assert alive_n > 500u32
+        assert depth_bounces > 50u32
+        std.test.assert_eq("w13b5 nan_fixes", nan_fixes, 0u32)
+        assert mean_diff > 1.0f32
+
+        // 4. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        let _ = k.dev.retire_resource(cnt_rb.lease)
+        fx.retire_all(mut k.dev)
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        if w9_b1_metal_drain_give_back(ctx, mut k, mut painter) is .Err(why) {
+            std.test.assert_eq("w13b5 drain", why, ""); return
+        }
+        std.test.assert_eq("w13b5 zero live leases", k.dev.leases.live_count(), 0u64)
+        std.test.assert_eq("w13b5 zero retired leases", k.dev.leases.retired_count(), 0u64)
+    }
+}
+// #endif pe-vfx

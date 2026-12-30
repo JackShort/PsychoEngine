@@ -49,17 +49,17 @@ priv struct Pace {
     plays: bool
     /// Its layers or a fade have clocks of their own
     runs: bool
-    /// It walks by itself, so its feet are put on the ground every tick
-    walks: bool
+    /// It walks by itself, so its feet are put on the ground every tick. `Poses.locomotion_count` counts them.
+    locomotes: bool
 }
 
 priv fn Pace.of(look: ActorLook) -> Pace {
-    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false, walks: false }
+    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false, locomotes: false }
     if look.animation is .Some(shared) {
         let a = shared.view()
         pace.rate = a.rate
         pace.runs = a.runs()
-        pace.walks = a.locomotion is .Some(_)
+        pace.locomotes = a.locomotion is .Some(_)
     }
     pace
 }
@@ -123,6 +123,8 @@ pub struct Poses {
     body_places: std.Cow<Vec<u32>>
     /// How often a look was copied since the world began
     copies: u64
+    /// Exact count of poses whose `animation.locomotion` is `.Some(_)` (O(1) dormancy check).
+    locomotion_count: u64 = 0u64
 }
 
 pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
@@ -193,6 +195,7 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     let clocks = Vec.with_capacity<f32>(n)
     let pace = Vec.with_capacity<Pace>(n)
     let off = Vec.with_capacity<bool>(n)
+    let loco_count = 0u64
     for row in 0u64..p.names.len() {
         let number: u32 = p.names.val(row)
         let .Some(Standing { at, look, at_before, look_before, seconds: runs, clock, off: hidden }) =
@@ -200,7 +203,9 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
         places[number.to_u64()] = ats.len().to_u32()
         numbers.push(number)
         rows.push(row.to_u32())
-        pace.push(Pace.of(look.view()))
+        let pc = Pace.of(look.view())
+        if pc.locomotes { loco_count += 1u64 }
+        pace.push(pc)
         ats.push(at)
         ats_before.push(at_before)
         looks.push(move look)
@@ -224,6 +229,7 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     p.written.clear()
     p.bodies = std.Cow.new(Vec.new<BodyRef>())
     p.body_places = std.Cow.new(Vec.new<u32>())
+    p.locomotion_count = loco_count
 }
 
 // --- Finding an actor
@@ -400,13 +406,6 @@ fn Poses.kept_order(p: Poses) -> bool { !p.reordered && !p.shifted && !p.moved_o
 /// have either, only the clocks went on.
 fn Poses.touched(p: Poses) -> [u32] { p.written.view_of() }
 
-/// Whether its feet are put on the ground every tick
-@inline
-fn Poses.walks(p: Poses, place: u64) -> bool {
-    let paces: view Vec<Pace> = p.pace.view()
-    paces[place].walks
-}
-
 /// How the actor was shown a tick before
 pub fn Poses.before_of(p: Poses, id: str) -> Option<PoseView> from { p } {
     let .Some(place) = p.find(id) else { return .None }
@@ -465,10 +464,30 @@ priv fn Poses.own_look(mut p: Poses, place: u64) -> [ActorLook] from { p } {
     row[0u64].edit()
 }
 
+/// How many poses currently carry active `animation.locomotion`.
+@inline
+pub fn Poses.locomotion_count(p: Poses) -> u64 { p.locomotion_count }
+
+/// Whether the pose at `place` currently carries active `animation.locomotion`.
+@inline
+fn Poses.locomotes_at(p: Poses, place: u64) -> bool {
+    if place >= p.len() { return false }
+    let paces: view Vec<Pace> = p.pace.view()
+    paces[place].locomotes
+}
+
 /// A look was written. Its clock may run differently now.
 priv fn Poses.keep_pace(mut p: Poses, place: u64) {
     let pace = Pace.of(p.look_at(place))
-    if p.pace.view()[place] == pace { return }
+    let old = {
+        let paces: view Vec<Pace> = p.pace.view()
+        paces[place]
+    }
+    if old == pace { return }
+    if old.locomotes != pace.locomotes {
+        if pace.locomotes { p.locomotion_count += 1u64 }
+        else if p.locomotion_count != 0u64 { p.locomotion_count -= 1u64 }
+    }
     let paces = p.pace.edit()
     paces[0u64][place] = pace
 }

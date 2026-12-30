@@ -1,0 +1,483 @@
+/// Wave B0-1 — 1,000-unit 60 Hz Tick Dormancy Proofs (`P1-1`, `P1-2`, `P1-3`):
+/// - `SdkStore.register_actor()` keeps one binding of each name, so no tick looks for a second one
+///   among 1,000 actors, and `follow_body()` moves them without copying a row.
+/// - `Timelines.locomote_unlocked()`: O(1) & 0 heap allocations across 1,000 poses with 0
+///   locomotion actors, immediate bit-identical activation when 1 actor enables motion matching,
+///   and CoW rollback safety.
+/// - `plan_wheels()` & `plan_character_moves()`: O(1) & 0 heap allocations across 1,000 rigid
+///   bodies with 0 wheels / 0 character controllers, immediate bit-identical activation on the
+///   exact tick 1 body queues a wheel or `CharacterMove`, snapshot/restore fidelity, lock safety,
+///   and CoW rollback safety.
+namespace world
+
+priv fn b0_unit_name(i: u64) -> str {
+    let d3 = (i / 1000u64) % 10u64
+    let d2 = (i / 100u64) % 10u64
+    let d1 = (i / 10u64) % 10u64
+    let d0 = i % 10u64
+    "unit_${d3}${d2}${d1}${d0}"
+}
+
+priv fn b0_make_binding(name: str, state: str) -> BehaviorBinding {
+    BehaviorBinding {
+        name: name.clone()
+        module: "crowd_ai"
+        params_json: "{\"speed\":1.5}"
+        state_json: state.clone()
+        initial_state_json: "{\"hp\":100}"
+    }
+}
+
+priv fn b0_make_sdk_actor(i: u64) -> SdkActor {
+    let bs = Vec.with_capacity<BehaviorBinding>(2u64)
+    bs.push(b0_make_binding("ai", "{\"hp\":100,\"idx\":${i}}"))
+    bs.push(b0_make_binding("combat", "{\"ready\":true}"))
+    SdkActor {
+        id: b0_unit_name(i)
+        pool: .None
+        active: true
+        generation: 1u32
+        components: pe_codec.SortedMap.new<str>()
+        bindings: move bs
+    }
+}
+
+priv fn b0_spot(i: u64) -> ActorSpot {
+    ActorSpot { translation: [i.to_f32() * 2.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32], visible: true }
+}
+
+priv fn b0_pose_json(pose: PoseView, seconds: f32) -> str {
+    let jb = JsonBuf.with_capacity(512u64)
+    push_actor_pose_json(mut jb, pose, seconds)
+    jb.into_str()
+}
+
+priv fn b0_make_1000_physics() -> Physics {
+    let w = Physics.default()
+    let items = Vec.with_capacity<BodyInsert>(1000u64)
+    for i in 0u64..1000u64 {
+        let body = Body.default()
+        if i == 500u64 {
+            body.kind = .Kinematic
+            body.shape = .Capsule { radius: 0.35f32, half_height: 0.55f32 }
+        } else if i == 10u64 {
+            body.kind = .Dynamic
+            body.shape = .Box { half_extents: [0.8f32, 0.25f32, 1.5f32] }
+            body.mass = 400.0f32
+            body.can_sleep = false
+        } else {
+            body.kind = .Static
+            body.shape = .Box { half_extents: [0.4f32, 0.4f32, 0.4f32] }
+        }
+        let col = (i % 50u64).to_f32() * 4.0f32 + 10.0f32
+        let row = (i / 50u64).to_f32() * 4.0f32 + 10.0f32
+        let pos: [f32; 3] = if i == 10u64 {
+            [0.0f32, 0.65f32, 0.0f32]
+        } else if i == 500u64 {
+            [-10.0f32, 0.90f32, 0.0f32]
+        } else {
+            [col, 0.4f32, row]
+        }
+        items.push(BodyInsert { id: b0_unit_name(i), body: move body, translation: pos, rotation: IDENTITY_QUAT })
+    }
+    assert w.insert_batch(items.view_of()) is .Ok(_)
+    w
+}
+
+priv fn b0_test_wheel(mount: [f32; 3]) -> Wheel {
+    let wh = Wheel.default()
+    wh.mount = mount
+    wh.radius = 0.3f32
+    wh.rest_length = 0.4f32
+    wh.stiffness = 12000.0f32
+    wh.damping = 1800.0f32
+    wh.friction = 1.2f32
+    wh.drive = 1000.0f32
+    wh
+}
+
+test "w13_b0_1000_unit_sdk_one_binding_of_each_name_and_moves_without_copies" {
+    let sdk = SdkStore.new("b0_crowd")
+    for i in 0u64..1000u64 { sdk.register_actor(b0_make_sdk_actor(i), b0_spot(i)) }
+    assert sdk.actor_count() == 1000u64
+
+    // A binding that comes twice under one name goes as the actor arrives. The first one stays.
+    let twice = b0_make_sdk_actor(1000u64)
+    twice.bindings.push(b0_make_binding("ai", "{\"hp\":999}"))
+    twice.bindings.push(b0_make_binding("combat", "{\"ready\":false}"))
+    sdk.register_actor(move twice, b0_spot(1000u64))
+    assert sdk.actor(1000u64).bindings.len() == 2u64
+    assert sdk.actor(1000u64).bindings[0u64].name == "ai" && sdk.actor(1000u64).bindings[0u64].state_json == "{\"hp\":100,\"idx\":1000}"
+    assert sdk.actor(1000u64).bindings[1u64].name == "combat" && sdk.actor(1000u64).bindings[1u64].state_json == "{\"ready\":true}"
+
+    // Moving all of them, or switching one off and on, copies nothing.
+    let allocs = std.perf.heap_allocs()
+    for i in 0u64..1000u64 { sdk.follow_body(i, [i.to_f32() * 2.0f32 + 0.1f32, 0.5f32, 0.0f32], IDENTITY_QUAT) }
+    sdk.set_active(0u64, false)
+    sdk.set_active(0u64, true)
+    assert std.perf.heap_allocs() - allocs == 0u64
+
+    // A retained copy keeps its own bindings and places.
+    let retained = sdk.clone()
+    assert sdk.actors.shares(retained.actors)
+    {
+        let own = sdk.edit_actor(42u64)
+        own[0u64].bindings[0u64].state_json = "{\"hp\":1}"
+    }
+    assert retained.actor(42u64).bindings[0u64].state_json == "{\"hp\":100,\"idx\":42}"
+    assert sdk.actors.view()[43u64].shares(retained.actors.view()[43u64])
+}
+
+test "w13_b0_1000_unit_locomotion_dormancy_and_immediate_activation" {
+    let names = Vec.with_capacity<str>(1000u64)
+    let init_poses = Vec.with_capacity<Option<ActorPose>>(1000u64)
+    for i in 0u64..1000u64 {
+        names.push(b0_unit_name(i))
+        let p = ActorPose.new(Presentation {
+            translation: [i.to_f32() * 2.0f32, 0.0f32, 0.0f32]
+            rotation: IDENTITY_QUAT
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+        p.look.clip = .Some("idle")
+        init_poses.push(.Some(move p))
+    }
+    let poses = Poses.of(move names, move init_poses)
+    assert poses.len() == 1000u64
+    assert poses.locomotion_count() == 0u64
+
+    let db = test_motion_db()
+    let .Ok(idx) = MotionIndex.new(db) else { assert false; return }
+    let timelines = Timelines.empty()
+    let _ = timelines.indexes.insert("walker", move idx)
+    let _ = timelines.actors.insert("unit_0500", ActorMotionBinding {
+        asset: "walker"
+        offset: [0.0f32, 0.0f32, 0.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        rotation: IDENTITY_QUAT
+        speed: 1.0f32
+        looping: true
+    })
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // Dormant O(1) proof: 60 calls to `locomote_unlocked` with 1,000 non-locomoting poses
+    // perform 0 heap allocations and 0 pose copies. Even an invalid timeline error is untouched
+    // when 0 actors carry `animation.locomotion`.
+    timelines.invalid = .Some("dormant_sentinel")
+    let copies_before = poses.copies()
+    let alloc0 = std.perf.heap_allocs()
+    for tick in 1u32..61u32 {
+        assert timelines.locomote_unlocked(terrain, physics, mut poses, tick, .None) is .Ok(_)
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+    assert poses.copies() == copies_before
+    timelines.invalid = .None
+
+    // Clone before activation to verify CoW rollback independence.
+    let kept = poses.clone()
+
+    // Enable motion matching on 1 actor (`unit_0500`) out of 1,000 and verify bit-identical
+    // activation on the exact same tick compared against a 1-actor reference world.
+    let req = LocomotionRequest.default()
+    req.mode = .Match
+    req.velocity = .Some([0.0f32, 0.0f32, 4.2f32])
+    let .Some(hero_id) = poses.ref_of("unit_0500") else { assert false; return }
+    assert poses.edit(hero_id, { mut p: ActorLook =>
+        p.set_animation(.Some(Animation { locomotion: .Some(Locomotion { request: req.clone_req(), ..Locomotion.default() }) }))
+    })
+    assert poses.locomotion_count() == 1u64
+    assert kept.locomotion_count() == 0u64
+
+    // Build standalone 1-actor reference with identical initial pose.
+    let ref_names: Vec<str> = ["unit_0500"]
+    let ref_init = Vec.new<Option<ActorPose>>()
+    let ref_pose = ActorPose.new(Presentation {
+        translation: [1000.0f32, 0.0f32, 0.0f32]
+        rotation: IDENTITY_QUAT
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    ref_pose.look.clip = .Some("idle")
+    ref_pose.look.set_animation(.Some(Animation { locomotion: .Some(Locomotion { request: req.clone_req(), ..Locomotion.default() }) }))
+    ref_init.push(.Some(move ref_pose))
+    let ref_poses = Poses.of(move ref_names, move ref_init)
+    assert ref_poses.locomotion_count() == 1u64
+
+    assert timelines.locomote_unlocked(terrain, physics, mut poses, 1u32, .None) is .Ok(_)
+    assert timelines.locomote_unlocked(terrain, physics, mut ref_poses, 1u32, .None) is .Ok(_)
+
+    let .Some(crowd_hero) = poses.get_view("unit_0500") else { assert false; return }
+    let .Some(solo_hero) = ref_poses.get_view("unit_0500") else { assert false; return }
+    assert crowd_hero.look.clip == .Some("run")
+    assert b0_pose_json(crowd_hero, poses.clock_of("unit_0500")) == b0_pose_json(solo_hero, ref_poses.clock_of("unit_0500"))
+
+    // Retained CoW copy stayed completely dormant with 0 allocations.
+    assert kept.locomotion_count() == 0u64
+    let alloc_kept = std.perf.heap_allocs()
+    assert timelines.locomote_unlocked(terrain, physics, mut kept, 1u32, .None) is .Ok(_)
+    assert std.perf.heap_allocs() - alloc_kept == 0u64
+
+    // Turning locomotion back off returns `poses` to O(1) zero-alloc dormancy immediately.
+    assert poses.edit(hero_id, { mut p: ActorLook => p.set_animation(.None) })
+    assert poses.locomotion_count() == 0u64
+    let alloc_off = std.perf.heap_allocs()
+    for tick in 2u32..32u32 {
+        assert timelines.locomote_unlocked(terrain, physics, mut poses, tick, .None) is .Ok(_)
+    }
+    assert std.perf.heap_allocs() - alloc_off == 0u64
+
+    // `Poses.set` / `Poses.remove` keep `locomotion_count` exact across rearrangements.
+    let extra = ActorPose.new(Presentation.default())
+    extra.look.set_animation(.Some(Animation { locomotion: .Some(Locomotion { request: req.clone_req(), ..Locomotion.default() }) }))
+    poses.set("extra_runner", move extra)
+    assert poses.locomotion_count() == 1u64
+    poses.remove("extra_runner")
+    assert poses.locomotion_count() == 0u64
+}
+
+test "w13_b0_1000_unit_physics_wheels_and_controllers_dormancy_and_activation" {
+    let terrain = Terrain.flat(0.0f32)
+    let w = b0_make_1000_physics()
+    assert w.len() == 1000u64
+    assert w.queued_wheel_bodies() == 0u64
+    assert w.queued_controller_bodies() == 0u64
+
+    // 1. Dormant O(1) proof: 60 calls to `plan_character_moves` and `plan_wheels` with
+    //    1,000 bodies and 0 queued controllers/wheels allocate 0 heap blocks.
+    let mover_globals = Vec.new<u32>()
+    let alloc0 = std.perf.heap_allocs()
+    for _ in 0u64..60u64 {
+        let .Ok(ms) = plan_character_moves(mut w, terrain, false, mut mover_globals) else { assert false; return }
+        assert ms.is_empty() && mover_globals.is_empty()
+        let .Ok(wp) = w.plan_wheels(terrain, false) else { assert false; return }
+        assert wp.chassis.is_empty() && wp.force_bodies.is_empty()
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // Step once to let sleep/queries settle; counts remain 0.
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert w.queued_wheel_bodies() == 0u64
+    assert w.queued_controller_bodies() == 0u64
+
+    // Clone before activation to verify CoW rollback independence.
+    let kept = w.clone_physics()
+
+    // 2. Wheel activation: queue 4 wheels on 1 chassis (`unit_0010`) out of 1,000 bodies.
+    let mounts: [[f32; 3]; 4] = [
+        [-0.75f32, -0.15f32, -1.2f32],
+        [0.75f32, -0.15f32, -1.2f32],
+        [-0.75f32, -0.15f32, 1.2f32],
+        [0.75f32, -0.15f32, 1.2f32],
+    ]
+    let ref_w = Physics.default()
+    let ref_chassis = Body.default()
+    ref_chassis.kind = .Dynamic
+    ref_chassis.shape = .Box { half_extents: [0.8f32, 0.25f32, 1.5f32] }
+    ref_chassis.mass = 400.0f32
+    ref_chassis.can_sleep = false
+    let .Some(start_car) = w.pose("unit_0010") else { assert false; return }
+    ref_chassis.velocity = start_car.velocity
+    ref_chassis.angular_velocity = start_car.angular_velocity
+    assert ref_w.insert("unit_0010", ref_chassis, start_car.translation, start_car.rotation) is .Ok(_)
+
+    for m in 0u64..4u64 {
+        let wh = b0_test_wheel(mounts[m])
+        assert w.apply("unit_0010", .Wheel { wheel: wh }) is .Ok(_)
+        assert ref_w.apply("unit_0010", .Wheel { wheel: wh }) is .Ok(_)
+    }
+    // 4 wheels on 1 chassis counts as 1 wheeled body; CoW clone stays at 0.
+    assert w.queued_wheel_bodies() == 1u64
+    assert kept.queued_wheel_bodies() == 0u64
+
+    // Snapshot & restore WITH queued wheels preserves `wheel_body_count` and produces bit-exact step.
+    let snap_wheels_json = ref_w.snapshot_json()
+    let .Ok(restored_wheels) = Physics.from_snapshot_json(snap_wheels_json) else { assert false; return }
+    assert restored_wheels.queued_wheel_bodies() == 1u64
+
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert ref_w.step(terrain, -100.0f32) is .Ok(_)
+    assert restored_wheels.step(terrain, -100.0f32) is .Ok(_)
+    assert w.queued_wheel_bodies() == 0u64
+    assert ref_w.queued_wheel_bodies() == 0u64
+    assert restored_wheels.queued_wheel_bodies() == 0u64
+
+    let .Some(crowd_car) = w.pose("unit_0010") else { assert false; return }
+    let .Some(solo_car) = ref_w.pose("unit_0010") else { assert false; return }
+    let .Some(restored_car) = restored_wheels.pose("unit_0010") else { assert false; return }
+    assert crowd_car.wheels.len() == 4u64 && crowd_car.grounded
+    assert same_bits(crowd_car.translation, solo_car.translation)
+    assert same_bits(crowd_car.rotation, solo_car.rotation)
+    assert same_bits(crowd_car.velocity, solo_car.velocity)
+    assert same_bits(restored_car.translation, solo_car.translation)
+    for wi in 0u64..4u64 {
+        assert crowd_car.wheels[wi].compression.to_bits() == solo_car.wheels[wi].compression.to_bits()
+        assert same_bits(crowd_car.wheels[wi].force, solo_car.wheels[wi].force)
+    }
+
+    // 3. Character controller activation: queue `MoveAndSlide` on 1 kinematic body (`unit_0500`)
+    //    out of 1,000 bodies and verify bit-identical movement against standalone reference.
+    let ref_c = Physics.default()
+    let ref_walker = Body.default()
+    ref_walker.kind = .Kinematic
+    ref_walker.shape = .Capsule { radius: 0.35f32, half_height: 0.55f32 }
+    assert ref_c.insert("unit_0500", ref_walker, [-10.0f32, 0.90f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let cm = CharacterMove.default()
+    cm.displacement = [0.25f32, -0.05f32, 0.15f32]
+    assert w.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+    assert ref_c.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+    assert w.queued_controller_bodies() == 1u64
+    assert kept.queued_controller_bodies() == 0u64
+
+    // Snapshot & restore WITH queued controller preserves `controller_body_count`.
+    let .Ok(restored_ctrl) = Physics.from_snapshot_json(ref_c.snapshot_json()) else { assert false; return }
+    assert restored_ctrl.queued_controller_bodies() == 1u64
+
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert ref_c.step(terrain, -100.0f32) is .Ok(_)
+    assert restored_ctrl.step(terrain, -100.0f32) is .Ok(_)
+    assert w.queued_controller_bodies() == 0u64
+
+    let .Some(crowd_walker) = w.pose("unit_0500") else { assert false; return }
+    let .Some(solo_walker) = ref_c.pose("unit_0500") else { assert false; return }
+    let .Some(restored_walker) = restored_ctrl.pose("unit_0500") else { assert false; return }
+    assert crowd_walker.movement is .Some(_) && crowd_walker.grounded
+    assert same_bits(crowd_walker.translation, solo_walker.translation)
+    assert same_bits(restored_walker.translation, solo_walker.translation)
+
+    // 4. `walk_rows_each`, cancellation via `.Velocity` / `.Teleport` / `.Enabled(false)` /
+    //    `apply_rows` / `remove_many`, and `step_locked` all keep counters 100% exact.
+    let .Some(wref) = w.body_ref("unit_0500") else { assert false; return }
+    let walk_row = WalkRow {
+        body: wref
+        displacement: [0.1f32, 0.0f32, 0.0f32]
+        step_height: cm.step_height
+        snap_distance: cm.snap_distance
+        max_slope_degrees: cm.max_slope_degrees
+        max_slides: cm.max_slides.to_u32()
+        carry: cm.carry
+    }
+    assert w.walk_rows_each([walk_row]) == 0u32
+    assert w.queued_controller_bodies() == 1u64
+    // Overwriting with a second walk on the same body keeps count at 1.
+    assert w.walk_rows_each([walk_row]) == 0u32
+    assert w.queued_controller_bodies() == 1u64
+    // Cancelling via `apply_rows` (.Velocity) drops count to 0.
+    assert w.apply_rows([BodyRow.velocity(wref, [0.0f32, 0.0f32, 0.0f32])]) is .Ok(_)
+    assert w.queued_controller_bodies() == 0u64
+
+    // Cancelling via `.Teleport` drops controller count to 0.
+    assert w.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+    assert w.queued_controller_bodies() == 1u64
+    assert w.apply("unit_0500", .Teleport { translation: [-10.0f32, 0.90f32, 0.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
+    assert w.queued_controller_bodies() == 0u64
+
+    // Cancelling via `.Enabled { enabled: false }` drops both wheel and controller counts to 0.
+    assert w.apply("unit_0010", .Wheel { wheel: b0_test_wheel(mounts[0u64]) }) is .Ok(_)
+    assert w.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+    assert w.queued_wheel_bodies() == 1u64 && w.queued_controller_bodies() == 1u64
+    assert w.apply("unit_0010", .Enabled { enabled: false }) is .Ok(_)
+    assert w.apply("unit_0500", .Enabled { enabled: false }) is .Ok(_)
+    assert w.queued_wheel_bodies() == 0u64 && w.queued_controller_bodies() == 0u64
+    assert w.apply("unit_0010", .Enabled { enabled: true }) is .Ok(_)
+    assert w.apply("unit_0500", .Enabled { enabled: true }) is .Ok(_)
+
+    // `step_locked` preserves a locked body's queued controller across the locked tick and
+    // executes it immediately once unlocked.
+    assert w.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+    assert w.queued_controller_bodies() == 1u64
+    let before_locked = w.pose("unit_0500")
+    let locks = ExperimentLocks { actors: ["unit_0500"], systems: [] }
+    assert w.step_locked(NoPlugins {}, terrain, -100.0f32, 2u32, .Some(move locks)) is .Ok(_)
+    assert w.queued_controller_bodies() == 1u64
+    let .Some(bl) = before_locked else { assert false; return }
+    let .Some(al) = w.pose("unit_0500") else { assert false; return }
+    assert same_bits(bl.translation, al.translation)
+    // Next unlocked tick immediately consumes and executes the preserved controller move.
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert w.queued_controller_bodies() == 0u64
+    let .Some(after_unlock) = w.pose("unit_0500") else { assert false; return }
+    assert after_unlock.translation[0u64] > bl.translation[0u64] + 0.1f32
+
+    // Removing a body with queued wheels drops `wheel_body_count` to 0.
+    assert w.apply("unit_0010", .Wheel { wheel: b0_test_wheel(mounts[0u64]) }) is .Ok(_)
+    assert w.queued_wheel_bodies() == 1u64
+    assert w.remove_many(["unit_0010"]) is .Ok(_)
+    assert w.queued_wheel_bodies() == 0u64
+
+    // CoW retained copy still has all 1,000 bodies and 0 allocations on dormant checks.
+    assert kept.len() == 1000u64
+    let alloc_kept = std.perf.heap_allocs()
+    let .Ok(ms_k) = plan_character_moves(mut kept, terrain, false, mut mover_globals) else { assert false; return }
+    let .Ok(wp_k) = kept.plan_wheels(terrain, false) else { assert false; return }
+    assert std.perf.heap_allocs() - alloc_kept == 0u64
+    assert ms_k.is_empty() && wp_k.chassis.is_empty()
+}
+
+test "w13_b0_1000_unit_combined_arcade_dormancy_and_cow_rollback" {
+    let sdk = SdkStore.new("b0_arcade")
+    let names = Vec.with_capacity<str>(1000u64)
+    let init_poses = Vec.with_capacity<Option<ActorPose>>(1000u64)
+    for i in 0u64..1000u64 {
+        sdk.register_actor(b0_make_sdk_actor(i), b0_spot(i))
+        names.push(b0_unit_name(i))
+        init_poses.push(.Some(ActorPose.new(Presentation {
+            translation: [i.to_f32() * 2.0f32, 0.5f32, 0.0f32]
+            rotation: IDENTITY_QUAT
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })))
+    }
+    let phys = b0_make_1000_physics()
+    let terrain = Terrain.flat(0.0f32)
+    let arc = Arcade.bare(move phys, terrain, -100.0f32, move sdk)
+    arc.poses = Poses.of(move names, move init_poses)
+
+    // Take a `before_tick()` CoW snapshot of the entire 1,000-unit Arcade.
+    let kept = arc.before_tick()
+    assert arc.sdk.actors.shares(kept.sdk.actors)
+
+    // Verify all 3 dormant hotpaths execute in O(1) with 0 heap allocations across 60 ticks.
+    let mover_globals = Vec.new<u32>()
+    let alloc_steady = std.perf.heap_allocs()
+    for tick in 1u32..61u32 {
+        assert arc.timelines.locomote_unlocked(arc.terrain, arc.physics, mut arc.poses, tick, .None) is .Ok(_)
+        let .Ok(ms) = plan_character_moves(mut arc.physics, arc.terrain, false, mut mover_globals) else { assert false; return }
+        let .Ok(wp) = arc.physics.plan_wheels(arc.terrain, false) else { assert false; return }
+        assert ms.is_empty() && wp.chassis.is_empty()
+    }
+    assert std.perf.heap_allocs() - alloc_steady == 0u64
+
+    // Mutate live branch (another binding + wheel + controller + locomotion), then roll back
+    // to `kept` and verify all counters and rows remain bit-exact and independent.
+    {
+        let own = arc.sdk.edit_actor(0u64)
+        own[0u64].bindings.push(b0_make_binding("ai", "{\"hp\":0}"))
+    }
+    let .Some(first_id) = arc.poses.ref_of("unit_0000") else { assert false; return }
+    assert arc.poses.edit(first_id, { mut p: ActorLook =>
+        p.set_animation(.Some(Animation { locomotion: .Some(Locomotion.default()) }))
+    })
+    assert arc.physics.apply("unit_0010", .Wheel { wheel: b0_test_wheel([0.0f32, -0.15f32, 0.0f32]) }) is .Ok(_)
+    let cm = CharacterMove.default()
+    cm.displacement = [0.2f32, 0.0f32, 0.0f32]
+    assert arc.physics.apply("unit_0500", .MoveAndSlide { request: cm }) is .Ok(_)
+
+    assert arc.poses.locomotion_count() == 1u64
+    assert arc.physics.queued_wheel_bodies() == 1u64
+    assert arc.physics.queued_controller_bodies() == 1u64
+    assert kept.poses.locomotion_count() == 0u64
+    assert kept.physics.queued_wheel_bodies() == 0u64
+    assert kept.physics.queued_controller_bodies() == 0u64
+
+    // Roll back to `kept`: all dormant counters return to 0 and stay 0-alloc.
+    arc = move kept
+    assert arc.sdk.actor(0u64).bindings.len() == 2u64
+    assert arc.poses.locomotion_count() == 0u64
+    assert arc.physics.queued_wheel_bodies() == 0u64
+    assert arc.physics.queued_controller_bodies() == 0u64
+    let alloc_after_rb = std.perf.heap_allocs()
+    assert arc.timelines.locomote_unlocked(arc.terrain, arc.physics, mut arc.poses, 1u32, .None) is .Ok(_)
+    let .Ok(ms2) = plan_character_moves(mut arc.physics, arc.terrain, false, mut mover_globals) else { assert false; return }
+    let .Ok(wp2) = arc.physics.plan_wheels(arc.terrain, false) else { assert false; return }
+    assert std.perf.heap_allocs() - alloc_after_rb == 0u64
+    assert ms2.is_empty() && wp2.chassis.is_empty()
+}

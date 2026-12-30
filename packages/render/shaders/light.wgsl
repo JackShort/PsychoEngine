@@ -637,13 +637,14 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
 // A moving surface can pass almost exactly through a probe. With a linear
 // footprint that one noisy probe then supplies the whole surface. Near the
-// receiver use a quadratic B-spline, which is continuous through cell centres
-// and keeps contributions from both neighbours. Fade back to the linear
-// footprint before leaving the high detail region.
+// receiver broaden the quadratic B-spline at cell centres: transfer equal
+// weight to each neighbour, preserving constant and linear irradiance.
+// The shift and its slope vanish at cell boundaries. No extra grid taps.
 fn probe_kernel(t:f32,amount:f32)->vec3f{
    let tent=vec3f(max(0.,.5-t),1.-abs(t-.5),max(0.,t-.5));
    let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));
-   return mix(tent,quadratic,amount);
+   let d=.8*sq(t*(1.-t));
+   return mix(tent,quadratic+vec3f(d,-2.*d,d),amount);
 }
 fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair{
    let coord=(biased-v.origin)/v.spacing+vec3f(.5);

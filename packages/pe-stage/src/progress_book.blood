@@ -66,6 +66,9 @@ pub struct ProgressBook {
     pub writes: Vec<BookWrite>
     pending: Option<ProgressFile>
     pub status: ProgressStatus
+    // Only accepted documents are exposed to menus. Do not read the
+    // filesystem or verify a save on every display frame.
+    sections_json: str
     memory: Option<ProgressFile>
     /// The document that this run was given last, and the last one that it wrote itself.
     pub offered: u64
@@ -77,6 +80,22 @@ fn ProgressStatus.of(mode: ProgressMode, serial: u64) -> ProgressStatus {
 }
 
 pub fn ProgressStatus.text(s: ProgressStatus) -> str {
+    s.with_sections("")
+}
+
+/// The same status as before, plus the gameplay sections needed by a
+/// level selector or records screen even when the run has not ticked.
+pub fn ProgressBook.ui_text(p: ProgressBook) -> str {
+    p.status.with_sections(p.sections_json)
+}
+
+priv fn section_text(sections: [world.ProgressSection]) -> str {
+    let out = world.JsonBuf.with_capacity(256u64)
+    world.push_progress_sections(mut out, sections)
+    out.into_str()
+}
+
+priv fn ProgressStatus.with_sections(s: ProgressStatus, sections: str) -> str {
     let out = world.JsonBuf.with_capacity(96u64)
     let mode = match s.mode { .None => "none", .Memory => "memory", .Persistent => "persistent" }
     out.push_raw("{\"mode\":\"${mode}\"")
@@ -96,6 +115,10 @@ pub fn ProgressStatus.text(s: ProgressStatus) -> str {
         }
         out.push_raw("]")
     }
+    if !sections.is_empty() {
+        out.push_raw(",\"sections\":")
+        out.push_raw(sections)
+    }
     out.push_raw("}")
     out.into_str()
 }
@@ -109,6 +132,7 @@ pub fn ProgressBook.new(game: str, build: str) -> ProgressBook {
         writes: Vec.new<BookWrite>()
         pending: .None
         status: ProgressStatus.of(.None, 0u64)
+        sections_json: ""
         memory: .None
         offered: 0u64
         own: 0u64
@@ -126,9 +150,11 @@ pub fn ProgressBook.offer(mut p: ProgressBook, resumed: bool) -> Option<world.Pr
     if found.blocked { status.reason = "newer" }
     else if found.damaged { status.reason = "damaged" }
     p.status = move status
+    p.sections_json = ""
     match found.document {
         .Some(d) => {
             p.offered = d.serial
+            p.sections_json = section_text(d.sections.view_of())
             .Some(world.ProgressDocument { serial: d.serial, sections: d.sections.clone(), resumed })
         }
         .None => .None
@@ -142,6 +168,7 @@ pub fn ProgressBook.store(mut p: ProgressBook, write: world.ProgressWrite) -> Op
     if found.blocked {
         p.status = ProgressStatus.of(.None, 0u64)
         p.status.reason = "newer"
+        p.sections_json = ""
         return .None
     }
     let now = serial_of(found.document)
@@ -261,6 +288,7 @@ priv fn ProgressBook.plan(mut p: ProgressBook, found: FoundProgress, file: Progr
 
 pub fn ProgressBook.finish(mut p: ProgressBook, success: bool) {
     if p.pending is .Some(file) {
+        p.sections_json = section_text(file.sections.view_of())
         if success {
             p.own = file.serial
             p.memory = .None

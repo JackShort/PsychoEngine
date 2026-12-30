@@ -663,9 +663,10 @@ pub fn SpineSlot.from_name(name: str) -> Option<SpineSlot> {
     }
 }
 
-/// Compact per-frame render & Wave W10/W12 GPU stage toggles (`17 B`, `< 64 B`, UE5 `ShowFlags` analog).
+/// Compact per-frame render & Wave W10/W12/W13 GPU stage toggles (`24 B`, `< 64 B`, UE5 `ShowFlags` analog).
 /// Drives shader permutation specialization (`Signals`), pass gating (`Painter.draw`),
-/// W10/W12 stage activation (`VSM`, `MegaLights`, `W10-G1..G7`, real-time `SVGF`), and `pe profile.gpu --dissect` ablations.
+/// W10/W12/W13 stage activation (`VSM`, `MegaLights`, `W10-G1..G7`, real-time `SVGF`, `RVT`,
+/// `WeatherSurface`, `SSS Profiles`, `FFT Bloom`, `EyePhotoreal`, `NRC`, `Nanite 2.0`), and `pe profile.gpu --dissect` ablations.
 @derive(Copy, Eq, Show)
 pub struct RenderToggles {
     pub lamps: bool = true
@@ -685,6 +686,13 @@ pub struct RenderToggles {
     pub cross_vendor_upscale: bool = false
     pub svgf_realtime: bool = false
     pub serialize_passes: bool = false
+    pub rvt: bool = false
+    pub weather_surface: bool = false
+    pub sss_profiles: bool = false
+    pub fft_bloom: bool = false
+    pub eye_photoreal: bool = false
+    pub neural_radiance_cache: bool = false
+    pub nanite_tessellation: bool = false
 }
 
 pub fn RenderToggles.default() -> RenderToggles { RenderToggles {} }
@@ -702,6 +710,20 @@ pub fn RenderToggles.all_w10_enabled() -> RenderToggles {
     }
 }
 
+/// Convenience preset enabling all 7 Wave W13 GPU stages simultaneously (with `restir_gi_pt` for NRC).
+pub fn RenderToggles.all_w13_enabled() -> RenderToggles {
+    RenderToggles {
+        rvt: true
+        weather_surface: true
+        sss_profiles: true
+        fft_bloom: true
+        eye_photoreal: true
+        restir_gi_pt: true
+        neural_radiance_cache: true
+        nanite_tessellation: true
+    }
+}
+
 priv fn parse_toggle_env_bool(raw: Option<str>) -> Option<bool> {
     let .Some(s) = raw else { return .None }
     if s == "1" || s == "true" || s == "TRUE" || s == "on" || s == "ON" || s == "yes" { return .Some(true) }
@@ -712,9 +734,10 @@ priv fn parse_toggle_env_bool(raw: Option<str>) -> Option<bool> {
 /// Derives `RenderToggles` defaults from `game.json` / `world.Environment` configuration.
 /// Keeps `RenderToggles.from_environment(world.Environment.default()) == RenderToggles.default()`
 /// (100% backward-compatible defaults) while plumbing `shadow_mode`, `mega_lights`, `upscaler`,
-/// AND all 9 authored `environment.renderToggles` overrides (`vsm`, `mega_lights`, `hwrt_tlas`,
+/// AND all 16 authored `environment.renderToggles` overrides (`vsm`, `mega_lights`, `hwrt_tlas`,
 /// `vis_binned`, `hair_groom`, `rt_translucency`, `restir_gi_pt`, `hdr10_display`,
-/// `cross_vendor_upscale`).
+/// `cross_vendor_upscale`, `rvt`, `weather_surface`, `sss_profiles`, `fft_bloom`,
+/// `eye_photoreal`, `neural_radiance_cache`, `nanite_tessellation`).
 pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
     let out = RenderToggles {}
     if env.shadow_mode == .Vsm { out.vsm = true }
@@ -730,13 +753,22 @@ pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
         if rt.restir_gi_pt is .Some(v) { out.restir_gi_pt = v }
         if rt.hdr10_display is .Some(v) { out.hdr10_display = v }
         if rt.cross_vendor_upscale is .Some(v) { out.cross_vendor_upscale = v }
+        if rt.rvt is .Some(v) { out.rvt = v }
+        if rt.weather_surface is .Some(v) { out.weather_surface = v }
+        if rt.sss_profiles is .Some(v) { out.sss_profiles = v }
+        if rt.fft_bloom is .Some(v) { out.fft_bloom = v }
+        if rt.eye_photoreal is .Some(v) { out.eye_photoreal = v }
+        if rt.neural_radiance_cache is .Some(v) { out.neural_radiance_cache = v }
+        if rt.nanite_tessellation is .Some(v) { out.nanite_tessellation = v }
     }
     out
 }
 
 /// Applies explicit environment-variable / CLI toggle overrides (`PE_RENDER_VSM`, `PE_RENDER_MEGALIGHTS`,
 /// `PE_RENDER_HWRT_TLAS`, `PE_RENDER_VIS_BINNED`, `PE_RENDER_HAIR_GROOM`, `PE_RENDER_RT_TRANSLUCENCY`,
-/// `PE_RENDER_RESTIR_GI_PT`, `PE_RENDER_HDR10_DISPLAY`, `PE_RENDER_CROSS_VENDOR_UPSCALE`, `PE_RENDER_SVGF`)
+/// `PE_RENDER_RESTIR_GI_PT`, `PE_RENDER_HDR10_DISPLAY`, `PE_RENDER_CROSS_VENDOR_UPSCALE`, `PE_RENDER_SVGF`,
+/// `PE_RENDER_RVT`, `PE_RENDER_WEATHER_SURFACE`, `PE_RENDER_SSS_PROFILES`, `PE_RENDER_FFT_BLOOM`,
+/// `PE_RENDER_EYE_PHOTOREAL`, `PE_RENDER_NEURAL_RADIANCE_CACHE`, `PE_RENDER_NANITE_TESSELLATION`)
 /// cleanly onto `base`, keeping unset flags untouched.
 pub fn RenderToggles.with_env_overrides(base: RenderToggles, lookup: |str| -> Option<str>) -> RenderToggles {
     let out = base
@@ -750,6 +782,13 @@ pub fn RenderToggles.with_env_overrides(base: RenderToggles, lookup: |str| -> Op
     if parse_toggle_env_bool(lookup("PE_RENDER_HDR10_DISPLAY")) is .Some(v) { out.hdr10_display = v }
     if parse_toggle_env_bool(lookup("PE_RENDER_CROSS_VENDOR_UPSCALE")) is .Some(v) { out.cross_vendor_upscale = v }
     if parse_toggle_env_bool(lookup("PE_RENDER_SVGF")) is .Some(v) { out.svgf_realtime = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_RVT")) is .Some(v) { out.rvt = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_WEATHER_SURFACE")) is .Some(v) { out.weather_surface = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_SSS_PROFILES")) is .Some(v) { out.sss_profiles = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_FFT_BLOOM")) is .Some(v) { out.fft_bloom = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_EYE_PHOTOREAL")) is .Some(v) { out.eye_photoreal = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_NEURAL_RADIANCE_CACHE")) is .Some(v) { out.neural_radiance_cache = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_NANITE_TESSELLATION")) is .Some(v) { out.nanite_tessellation = v }
     out
 }
 
@@ -793,6 +832,13 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
             cross_vendor_upscale: base.cross_vendor_upscale
             svgf_realtime: base.svgf_realtime
             serialize_passes: base.serialize_passes
+            rvt: base.rvt
+            weather_surface: base.weather_surface
+            sss_profiles: base.sss_profiles
+            fft_bloom: base.fft_bloom
+            eye_photoreal: base.eye_photoreal
+            neural_radiance_cache: base.neural_radiance_cache
+            nanite_tessellation: base.nanite_tessellation
         }))
     }
     out
@@ -803,6 +849,13 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
 pub fn RenderToggles.has_any_w10_stage(t: RenderToggles) -> bool {
     t.vis_binned || t.hwrt_tlas || t.hair_groom || t.rt_translucency
         || t.restir_gi_pt || t.hdr10_display || t.cross_vendor_upscale
+}
+
+/// Whether any opt-in Wave W13 GPU stage is activated.
+@inline
+pub fn RenderToggles.has_any_w13_stage(t: RenderToggles) -> bool {
+    t.rvt || t.weather_surface || t.sss_profiles || t.fft_bloom
+        || t.eye_photoreal || t.neural_radiance_cache || t.nanite_tessellation
 }
 
 /// Maps `RenderToggles` onto compile-time `Signals` WGSL specialization flags
@@ -833,6 +886,13 @@ pub fn RenderToggles.to_json(t: RenderToggles) -> str {
     w.field_bool("crossVendorUpscale", t.cross_vendor_upscale)
     w.field_bool("svgfRealtime", t.svgf_realtime)
     w.field_bool("serializePasses", t.serialize_passes)
+    w.field_bool("rvt", t.rvt)
+    w.field_bool("weatherSurface", t.weather_surface)
+    w.field_bool("sssProfiles", t.sss_profiles)
+    w.field_bool("fftBloom", t.fft_bloom)
+    w.field_bool("eyePhotoreal", t.eye_photoreal)
+    w.field_bool("neuralRadianceCache", t.neural_radiance_cache)
+    w.field_bool("naniteTessellation", t.nanite_tessellation)
     w.end_object()
     w.finish()
 }
@@ -882,23 +942,32 @@ pub struct LiveFrameSpine {
     pub slot_executed: [bool; 10] = [false; 10]
     pub total_lease_delta: i64 = 0i64
     pub serialized_barriers: u32 = 0u32
+    priv record_pool: Vec<SpineStageRecord> = []
+    priv pool_primed: bool = false
 }
 
 pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFrameSpine {
     let stages: Vec<RenderStage> = [
         RenderStage.new(.PreCompute, "hwrt_tlas", "hwrt_tlas", "toggle", toggles.hwrt_tlas),
         RenderStage.new(.PreCompute, "hair_groom_sim_dsm", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.PreCompute, "rvt_virtual_texture", "rvt", "toggle", toggles.rvt),
+        RenderStage.new(.PreCompute, "weather_surface_sim", "weather_surface", "toggle", toggles.weather_surface),
+        RenderStage.new(.PreCompute, "nanite_tessellation", "nanite_tessellation", "toggle", toggles.nanite_tessellation),
         RenderStage.new(.VisResolve, "vis_material_bin", "vis_binned", "toggle", toggles.vis_binned),
         RenderStage.new(.DirectLight, "vsm_shadows", "shadow_mode", "game.json", false),
         RenderStage.new(.DirectLight, "forward_direct", "lamps", "default", toggles.lamps),
         RenderStage.new(.DirectLight, "megalights_restir_di", "mega_lights", "game.json", false),
         RenderStage.new(.IndirectGI, "gi10_ddgi", "ddgi", "default", toggles.ddgi),
         RenderStage.new(.IndirectGI, "restir_gi_pt", "restir_gi_pt", "toggle", toggles.restir_gi_pt),
+        RenderStage.new(.IndirectGI, "neural_radiance_cache", "neural_radiance_cache", "toggle", toggles.restir_gi_pt && toggles.neural_radiance_cache),
         RenderStage.new(.Reflections, "glossy_reflections", "traces", "default", toggles.traces),
         RenderStage.new(.Reflections, "rt_translucency_refl", "rt_translucency", "toggle", toggles.rt_translucency),
         RenderStage.new(.Hair, "hair_groom_resolve", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.Translucency, "sss_burley_profiles", "sss_profiles", "toggle", toggles.sss_profiles),
+        RenderStage.new(.Translucency, "eye_photoreal", "eye_photoreal", "toggle", toggles.eye_photoreal),
         RenderStage.new(.Translucency, "rt_translucency", "rt_translucency", "toggle", toggles.rt_translucency),
         RenderStage.new(.Translucency, "atmosphere_fog_clouds", "clouds", "default", toggles.clouds || toggles.fog),
+        RenderStage.new(.PostToneMap, "fft_convolution_bloom", "fft_bloom", "toggle", toggles.fft_bloom),
         RenderStage.new(.PostToneMap, "aces2_agx_lut_optics", "post_tonemap", "default", true),
         RenderStage.new(.Upscale, "cross_vendor_upscale", "cross_vendor_upscale", "game.json", toggles.cross_vendor_upscale),
         RenderStage.new(.DisplayEncode, "hdr10_display", "hdr10_display", "toggle", toggles.hdr10_display),
@@ -907,10 +976,25 @@ pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFram
         frame_index: 0u32
         toggles
         stages: move stages
-        records: Vec.with_capacity<SpineStageRecord>(20u64)
+        records: Vec.with_capacity<SpineStageRecord>(32u64)
         slot_executed: [false; 10]
         total_lease_delta: 0i64
         serialized_barriers: 0u32
+        record_pool: Vec.with_capacity<SpineStageRecord>(32u64)
+        pool_primed: true
+    }
+}
+
+priv fn spine_assign_str(mut dst: str, src: str) {
+    if dst == src { return }
+    dst.clear()
+    dst.push(src)
+}
+
+priv fn LiveFrameSpine.take_pooled_record(mut s: LiveFrameSpine) -> Option<SpineStageRecord> {
+    match try s.record_pool.pop() {
+        .Ok(rec) => .Some(move rec)
+        .Err(_) => .None
     }
 }
 
@@ -927,7 +1011,21 @@ pub fn LiveFrameSpine.register_stage(mut s: LiveFrameSpine, move stage: RenderSt
 pub fn LiveFrameSpine.begin_frame(mut s: LiveFrameSpine, frame_index: u32, toggles: RenderToggles) {
     s.frame_index = frame_index
     s.toggles = toggles
-    s.records.clear()
+    if !s.pool_primed && s.records.is_empty() && s.record_pool.is_empty() {
+        s.records = Vec.with_capacity<SpineStageRecord>(32u64)
+        s.record_pool = Vec.with_capacity<SpineStageRecord>(32u64)
+        s.pool_primed = true
+    } else {
+        // Recycle previous frame's records in reverse order so the next frame pops them in
+        // identical forward order and reuses their existing `str` buffers with 0 heap allocs.
+        while !s.records.is_empty() {
+            if (try s.records.pop()) is .Ok(rec) {
+                s.record_pool.push(move rec)
+            } else {
+                break
+            }
+        }
+    }
     s.slot_executed = [false; 10]
     s.total_lease_delta = 0i64
     s.serialized_barriers = 0u32
@@ -948,19 +1046,38 @@ pub fn LiveFrameSpine.record_executed(
     if idx < 10u64 { s.slot_executed[idx] = true }
     s.total_lease_delta += lease_delta
     if s.toggles.serialize_passes { s.serialized_barriers += 1u32 }
-    s.records.push(SpineStageRecord {
-        slot
-        stage_name: stage_name.clone()
-        enabled: true
-        executed: true
-        skip_reason: ""
-        activation_source: activation_source.clone()
-        toggle_name: toggle_name.clone()
-        toggle_state
-        lease_delta
-        dispatches
-        draw_calls
-    })
+    match s.take_pooled_record() {
+        .Some(rec_in) => {
+            let rec = move rec_in
+            rec.slot = slot
+            spine_assign_str(mut rec.stage_name, stage_name)
+            rec.enabled = true
+            rec.executed = true
+            rec.skip_reason.clear()
+            spine_assign_str(mut rec.activation_source, activation_source)
+            spine_assign_str(mut rec.toggle_name, toggle_name)
+            rec.toggle_state = toggle_state
+            rec.lease_delta = lease_delta
+            rec.dispatches = dispatches
+            rec.draw_calls = draw_calls
+            s.records.push(move rec)
+        }
+        .None => {
+            s.records.push(SpineStageRecord {
+                slot
+                stage_name: stage_name.clone()
+                enabled: true
+                executed: true
+                skip_reason: ""
+                activation_source: activation_source.clone()
+                toggle_name: toggle_name.clone()
+                toggle_state
+                lease_delta
+                dispatches
+                draw_calls
+            })
+        }
+    }
 }
 
 pub fn LiveFrameSpine.record_skipped(
@@ -972,19 +1089,38 @@ pub fn LiveFrameSpine.record_skipped(
     toggle_name: str,
     toggle_state: bool,
 ) {
-    s.records.push(SpineStageRecord {
-        slot
-        stage_name: stage_name.clone()
-        enabled: toggle_state
-        executed: false
-        skip_reason: skip_reason.clone()
-        activation_source: activation_source.clone()
-        toggle_name: toggle_name.clone()
-        toggle_state
-        lease_delta: 0i64
-        dispatches: 0u32
-        draw_calls: 0u32
-    })
+    match s.take_pooled_record() {
+        .Some(rec_in) => {
+            let rec = move rec_in
+            rec.slot = slot
+            spine_assign_str(mut rec.stage_name, stage_name)
+            rec.enabled = toggle_state
+            rec.executed = false
+            spine_assign_str(mut rec.skip_reason, skip_reason)
+            spine_assign_str(mut rec.activation_source, activation_source)
+            spine_assign_str(mut rec.toggle_name, toggle_name)
+            rec.toggle_state = toggle_state
+            rec.lease_delta = 0i64
+            rec.dispatches = 0u32
+            rec.draw_calls = 0u32
+            s.records.push(move rec)
+        }
+        .None => {
+            s.records.push(SpineStageRecord {
+                slot
+                stage_name: stage_name.clone()
+                enabled: toggle_state
+                executed: false
+                skip_reason: skip_reason.clone()
+                activation_source: activation_source.clone()
+                toggle_name: toggle_name.clone()
+                toggle_state
+                lease_delta: 0i64
+                dispatches: 0u32
+                draw_calls: 0u32
+            })
+        }
+    }
 }
 
 pub fn LiveFrameSpine.executed_count(s: LiveFrameSpine) -> u32 {
@@ -1148,4 +1284,81 @@ pub fn format_gpu_dissect_json(
     w.end_array()
     w.end_object()
     w.finish()
+}
+
+test "B0-2 P1-4a: LiveFrameSpine steady-state begin_frame + 20 record_skipped performs 0 heap allocations" {
+    let toggles = RenderToggles.default()
+    let sp = LiveFrameSpine.new(toggles)
+    let stages: [(SpineSlot, str, str, str, str)] = [
+        (.PreCompute, "hwrt_tlas", "toggle_off", "toggle", "hwrt_tlas"),
+        (.PreCompute, "hair_groom_sim_dsm", "toggle_off", "toggle", "hair_groom"),
+        (.PreCompute, "rvt_virtual_texture", "toggle_off", "toggle", "rvt"),
+        (.PreCompute, "weather_surface_sim", "toggle_off", "toggle", "weather_surface"),
+        (.PreCompute, "nanite_tessellation", "toggle_off", "toggle", "nanite_tessellation"),
+        (.VisResolve, "vis_material_bin", "toggle_off", "toggle", "vis_binned"),
+        (.DirectLight, "vsm_shadows", "csm_default", "game.json", "shadow_mode"),
+        (.DirectLight, "megalights_restir_di", "toggle_off", "game.json", "mega_lights"),
+        (.IndirectGI, "gi10_ddgi", "toggle_off", "default", "ddgi"),
+        (.IndirectGI, "restir_gi_pt", "toggle_off", "toggle", "restir_gi_pt"),
+        (.IndirectGI, "neural_radiance_cache", "toggle_off", "toggle", "neural_radiance_cache"),
+        (.Reflections, "glossy_reflections", "inactive", "default", "traces"),
+        (.Reflections, "rt_translucency_refl", "toggle_off", "toggle", "rt_translucency"),
+        (.Hair, "hair_groom_resolve", "toggle_off", "toggle", "hair_groom"),
+        (.Translucency, "sss_burley_profiles", "toggle_off", "toggle", "sss_profiles"),
+        (.Translucency, "eye_photoreal", "toggle_off", "toggle", "eye_photoreal"),
+        (.Translucency, "rt_translucency", "toggle_off", "toggle", "rt_translucency"),
+        (.Translucency, "atmosphere_fog_clouds", "toggle_off", "default", "clouds"),
+        (.PostToneMap, "fft_convolution_bloom", "toggle_off", "toggle", "fft_bloom"),
+        (.DisplayEncode, "hdr10_display", "toggle_off", "toggle", "hdr10_display"),
+    ]
+    assert stages.len() == 20u64
+
+    // Frame 1: warm record pool and string capacities.
+    sp.begin_frame(1u32, toggles)
+    for i in 0u64..stages.len() {
+        let (sl, nm, why, src, tog) = stages[i]
+        sp.record_skipped(sl, nm, why, src, tog, false)
+    }
+    sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 4u32)
+    assert sp.skipped_count() == 20u32
+    assert sp.executed_count() == 1u32
+    assert sp.records.len() == 21u64
+
+    // Steady-state Frames 2..5: MUST perform 0 heap allocations!
+    let alloc0 = std.perf.heap_allocs()
+    for frame in 2u32..6u32 {
+        sp.begin_frame(frame, toggles)
+        for i in 0u64..stages.len() {
+            let (sl, nm, why, src, tog) = stages[i]
+            sp.record_skipped(sl, nm, why, src, tog, false)
+        }
+        sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 4u32)
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc0
+    std.test.assert_eq("LiveFrameSpine steady-state heap allocs", alloc_delta, 0u64)
+
+    // Verify all inspection APIs remain 100% accurate after reuse.
+    assert sp.frame_index == 5u32
+    assert sp.skipped_count() == 20u32
+    assert sp.executed_count() == 1u32
+    assert sp.slot_was_executed(.DirectLight)
+    assert !sp.slot_was_executed(.PreCompute)
+    assert sp.stage_executed("forward_direct")
+    assert !sp.stage_executed("vsm_shadows")
+    let .Some(rec) = sp.find_record("vsm_shadows") else { assert false; return }
+    assert !rec.executed && rec.skip_reason == "csm_default" && rec.activation_source == "game.json"
+    let json = sp.to_json()
+    assert json.contains("\"skippedStages\":20") && json.contains("\"executedStages\":1")
+    assert json.contains("\"vsm_shadows\"") && json.contains("\"forward_direct\"")
+
+    // Changing skip_reason to a shorter string reuses buffer with 0 heap allocs.
+    let alloc_shorter0 = std.perf.heap_allocs()
+    sp.begin_frame(6u32, toggles)
+    for i in 0u64..stages.len() {
+        let (sl, nm, _, src, tog) = stages[i]
+        sp.record_skipped(sl, nm, "gated", src, tog, false)
+    }
+    std.test.assert_eq("shorter skip_reason reuse allocs", std.perf.heap_allocs() - alloc_shorter0, 0u64)
+    let .Some(rec2) = sp.find_record("hwrt_tlas") else { assert false; return }
+    assert rec2.skip_reason == "gated" && sp.records.len() == 20u64
 }

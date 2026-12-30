@@ -14,6 +14,16 @@ test "effects_follow_the_displayed_tick_when_play_falls_behind" {
     assert presentation_clock(412u32, 4.02f64, true) == (1.0f64, 412.0f64 / 60.0f64)
 }
 
+test "hidden GPU capture requires a script and leaves ordinary windows visible" {
+    assert !parse_cli(["game"]).script_hidden
+    assert !parse_cli(["game","--script","run.json"]).script_hidden
+    assert parse_cli(["game","--script-hidden"]).mistake is .Some(_)
+    assert parse_cli(["game","--headless","--script","run.json","--script-hidden"]).mistake is .Some(_)
+    let cli = parse_cli(["game","--script-hidden","--script","run.json"])
+    assert cli.mistake is .None && cli.script_hidden && cli.script == .Some("run.json")
+    assert !cli.headless && cli.keeps_results()
+}
+
 test "live_input_is_opt_in_and_keeps_real_controllers" {
     let default_cli = parse_cli(["game"])
     assert default_cli.mistake is .None
@@ -205,8 +215,7 @@ pub fn step(state: str, _input: str) -> Result<str, str> {
 
 test "live_stdin: end_to_end_session_status_swap_fence_unchanged_rollback_redo_and_restart" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let tmp = "/tmp/pe-test-live-stdin-e2e"
-        let _ = try std.sys.Fs.remove_tree(tmp)
+        let tmp = fresh_saves("live-stdin-e2e-${std.sys.Process.pid()}")
         defer { let _ = try std.sys.Fs.remove_tree(tmp) }
 
         let b1 = "${tmp}/b1"
@@ -835,6 +844,71 @@ test "live_stdin: quality profile commands preserve pending work and reset graph
     }
 }
 
+test "level selection on menu, start and retry keeps the current run on a bad target" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = fresh_saves("platform-level-selection")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-levels","1","dark")
+        let game = r#"{"schema":1,"id":"ui-levels","name":"Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"fog":0.25},"play":{"levels":{"version":1,"initial":"a","scenes":{"a":{"camera":"cam_a"},"b":{"roots":["cam_b"],"camera":"cam_b","environment":{"fog":1.75,"exposure":0.5}}}}}}"#
+        let scene = r#"{"schema":1,"scene":"main","entities":[
+            {"id":"cam_a","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":48}}},
+            {"id":"cam_b","name":"Camera","components":{"Transform":{"translation":[4,6,2]},"Camera":{"target":[0,0,0],"fov":66}}}
+        ]}"#
+        assert (try std.sys.Fs.write("${dir}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/game.json",std.bytes.of_str(game))).is_ok()
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        assert session.has_started()
+        let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        session.cancel_opening()
+        flush_desktop_ops(mut session,project,mut devices,mut audio,1000u64,false)
+        assert session.mode=="menu" && session.run is .Some(r) && desktop_active_level_id(project,.Some(r.state.play))=="b"
+        assert session.presentation_lens() is .Some(preview) && preview.lens.fov==66.0f32
+        let rendered = project.clone_project()
+        desktop_scope_project_for_level(mut rendered, .None, game, "b", true)
+        assert rendered.game.environment.fog == 1.75f32 && rendered.game.environment.exposure == 0.5f32
+        assert session.run is .Some(preview_run) && preview_run.state.play.weather.current().fog == rendered.game.environment.fog
+        session.refresh_cameras(project,script_step_options(r#"{"openingCamera":"cam_a"}"#))
+        assert session.presentation_lens() is .Some(override_lens) && override_lens.lens.fov==48.0f32
+        session.queue_launch("start",script_step_options(r#"{"level":"a","seed":43}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,2000u64,false)
+        assert session.mode=="playing" && session.run is .Some(s) && s.state.seed==43u32 && desktop_active_level_id(project,.Some(s.state.play))=="a"
+        assert session.run is .Some(opening_run) && opening_run.state.play.weather.current().fog == 0.25f32
+        session.queue_launch("restart",script_step_options(r#"{"level":"b","seat":2}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,3000u64,false)
+        assert session.run is .Some(t) && t.state.player==2u8 && desktop_active_level_id(project,.Some(t.state.play))=="b"
+        assert session.run is .Some(retry_run) && retry_run.state.play.weather.current().exposure == rendered.game.environment.exposure
+        let shown = ShownScene.open_plane()
+        shown.ticks = 90u32
+        shown.fresh = false
+        session.sync_replacement(mut shown, false)
+        assert !session.stage_replaced && shown.ticks == 90u32
+        session.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,3200u64,false)
+        session.sync_replacement(mut shown, true)
+        assert session.mode=="menu" && session.tick()==0u32 && shown.ticks==0u32 && shown.fresh
+        shown.fresh = false
+        session.sync_replacement(mut shown, true)
+        assert !shown.fresh
+        session.queue_launch("restart",script_step_options(r#"{"level":"b","seat":2}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,3400u64,false)
+        session.queue_launch("menu",script_step_options(r#"{"level":"void"}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,4000u64,false)
+        assert session.mode=="playing" && session.ui.notice.contains("unknown level")
+        assert session.run is .Some(u) && u.state.player==2u8 && desktop_active_level_id(project,.Some(u.state.play))=="b"
+        // A failed selection cannot alter the running template. A retry
+        // without a level keeps the last successful one and its seat.
+        assert desktop_active_level_id(project,.None)=="a"
+        assert desktop_active_level_id(session.launch_template(project),.None)=="b"
+        session.queue_launch("restart",script_step_options("{}"))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,4500u64,false)
+        assert session.run is .Some(v) && v.state.player==2u8 && desktop_active_level_id(project,.Some(v.state.play))=="b"
+    }
+}
+
 test "live_stdin: start and restart honor seed, seat and speed and reset active commands" {
     let seed = LaunchSeed { entropy: 8299u32 }
     assert seed.select(.Null,42u32)==42u32
@@ -846,8 +920,7 @@ test "live_stdin: start and restart honor seed, seat and speed and reset active 
     assert seed.select(interface.j_str("session"),1u32)==stable
     assert seed.select(.Null,42u32)==42u32
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = "/tmp/pe-test-live-restart-input"
-        let _ = try std.sys.Fs.remove_tree(dir)
+        let dir = fresh_saves("live-restart-input-${std.sys.Process.pid()}")
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert write_live_fixture(dir,"ui-restart","1","dark")
         let project = read_folder(dir).project
@@ -883,6 +956,48 @@ test "live_stdin: start and restart honor seed, seat and speed and reset active 
         if session.run is .Some(r) {
             assert r.state.seed==project.game.seed && r.state.player==0u32
         } else { assert false }
+    }
+}
+
+test "a stopped gameplay tick can restart from the keyboard without polling game input" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
+              std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "${test_temp_dir()}/pe-retry-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"retry","1","dark")
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("start",script_step_options(r#"{"seed":46,"seat":3}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,1000u64,false)
+        let key = key_event(pe.ffi.sdl3.EV_KEY_DOWN,21i64)
+        assert !session.retry_fault(key)
+        for _ in 0u64..2u64 {
+            assert session.step_turn(35_000_000u64,mut devices,false,mut audio,35_001_000u64)>0u32
+            session.fault = "gameplay tick stopped before commit"
+            assert !session.is_running()
+            assert !session.retry_fault(key_event(pe.ffi.sdl3.EV_KEY_UP,21i64))
+            assert !session.retry_fault(key_event(pe.ffi.sdl3.EV_KEY_DOWN,26i64))
+            key.id_b = 1i64
+            assert !session.retry_fault(key)
+            key.id_b = 0i64
+            key.mods = pe.ffi.sdl3.MOD_CTRL
+            assert !session.retry_fault(key)
+            key.mods = 0u32
+            session.mode = "replay"
+            assert !session.retry_fault(key)
+            session.mode = "playing"
+            assert session.retry_fault(key) && session.retry_fault(key)
+            assert session.ops.len()==1u64
+            flush_desktop_ops(mut session,project,mut devices,mut audio,35_001_000u64,false)
+            assert session.fault.is_empty() && session.is_running() && session.tick()==0u32
+            let .Some(r) = session.run else { assert false; return }
+            assert r.state.seed==46u32 && r.state.player==3u8
+        }
+        session.close(mut devices,36_001_000u64)
     }
 }
 

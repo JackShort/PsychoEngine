@@ -125,6 +125,8 @@ priv fn desktop_camera_roll_from_quat(eye: [f32; 3], target: [f32; 3], rot: [f64
 /// Extracts the active live `CinemaSimPlugin` `CameraRig` (or active sequencer) camera pose
 /// `(eye, target, fov_deg, roll_rad)` directly from `plugins.slots[0u64].cinema`.
 pub fn desktop_cinema_rig_camera(plugins: view pe_stock.DesktopPluginSet) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+    let _ = plugins
+    // #if pe-cinema
     if plugins.slots.is_empty() { return .None }
     let .Some(cin_cow) = plugins.slots[0u64].cinema else { return .None }
     let sim = cin_cow.view()
@@ -158,6 +160,7 @@ pub fn desktop_cinema_rig_camera(plugins: view pe_stock.DesktopPluginSet) -> Opt
         let roll = if std.f64.is_finite(lp.roll) { lp.roll.to_f32() } else { 0.0f32 }
         return .Some((eye, target, fov, roll))
     }
+    // #endif pe-cinema
     .None
 }
 
@@ -166,6 +169,8 @@ pub fn desktop_cinema_rig_camera(plugins: view pe_stock.DesktopPluginSet) -> Opt
 /// into `Vec<pe_stage.StageDqPalette>` so `StageMotion.deform` pushes DQ skinning offsets to GPU.
 priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet) -> Vec<pe_stage.StageDqPalette> {
     let out = Vec.new<pe_stage.StageDqPalette>()
+    let _ = plugins
+    // #if pe-animation
     if plugins.slots.is_empty() { return out }
     let .Some(anim_cow) = plugins.slots[0u64].animation else { return out }
     let sim: view pe_animation.SimState = anim_cow.view()
@@ -190,9 +195,83 @@ priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet) -> 
             dual_quats: move packed
         })
     }
+    // #endif pe-animation
     out
 }
 // #endif pe-animation
+
+/// Forwards live `pe_animation` MetaHuman RigLogic facial states (`morph_weights`, `wrinkle_weights`,
+/// facial DQ deltas) and Neural ML Deformer per-vertex deltas from `DesktopPluginSet` into `RunningScene`.
+/// Strictly **0 heap allocations & 0 calls** when `animation.ue6` has no active RigLogic or ML Deformer rigs!
+priv fn desktop_forward_ue6_character_state(
+    plugins: view pe_stock.DesktopPluginSet,
+    mut stage: pe_stage.RunningScene,
+) {
+    let _ = plugins
+    // #if pe-animation
+    if plugins.slots.is_empty() { return }
+    let .Some(anim_cow) = plugins.slots[0u64].animation else { return }
+    let sim: view pe_animation.SimState = anim_cow.view()
+    if sim.has_live_facial_rigs() {
+        let rigs = sim.live_facial_rig_outputs()
+        if stage.facial_rig_count() > rigs.len() {
+            stage.clear_facial_rig_state()
+        }
+        for i in 0u64..rigs.len() {
+            let r: view pe_animation.LiveFacialRigOutput = rigs[i]
+            let morphs = Vec.with_capacity<pe_stage.StageMorphWeight>(r.morph_weights.len())
+            for mi in 0u64..r.morph_weights.len() {
+                let m: view pe_animation.LiveFacialMorphOutput = r.morph_weights[mi]
+                morphs.push(pe_stage.StageMorphWeight {
+                    node: m.node.clone()
+                    target: m.target.clone()
+                    weight: m.weight
+                    mix: m.mix
+                })
+            }
+            let dq_opt: Option<pe_stage.StageDqPalette> = if r.dq_blend > 0.0f32 && !r.dq_palette.is_empty() {
+                let dqs = Vec.with_capacity<[f32; 8]>(r.dq_palette.len())
+                for ji in 0u64..r.dq_palette.len() { dqs.push(r.dq_palette[ji]) }
+                .Some(pe_stage.StageDqPalette {
+                    entity_id: r.entity_id.clone()
+                    dual_quats: move dqs
+                    blend: r.dq_blend
+                })
+            } else {
+                .None
+            }
+            stage.set_facial_rig_state(pe_stage.StageFacialRigState {
+                entity_id: r.entity_id.clone()
+                morph_weights: move morphs
+                wrinkle_weights: r.wrinkle_weights
+                wrinkle_material_id: r.wrinkle_material_id.clone()
+                dq_palette: move dq_opt
+            })
+        }
+    } else if stage.has_staged_facial_rigs() {
+        stage.clear_facial_rig_state()
+    }
+
+    if sim.has_live_ml_deformers() {
+        let mls = sim.live_ml_deformer_outputs()
+        let staged = Vec.with_capacity<pe_stage.StageMlDeformerDeltas>(mls.len())
+        for i in 0u64..mls.len() {
+            let md: view pe_animation.LiveMlDeformerOutput = mls[i]
+            let ds = Vec.with_capacity<[f32; 3]>(md.deltas.len())
+            for vi in 0u64..md.deltas.len() { ds.push(md.deltas[vi]) }
+            staged.push(pe_stage.StageMlDeformerDeltas {
+                entity_id: md.entity_id.clone()
+                deltas: move ds
+                strength: md.strength
+                piece: md.piece
+            })
+        }
+        stage.set_ml_deformer_deltas(move staged)
+    } else if stage.has_staged_ml_deformers() {
+        stage.set_ml_deformer_deltas([])
+    }
+    // #endif pe-animation
+}
 
 /// Live scene bridge backing both `pe_stage.RunningScene` (full dynamic actors, skins, lamps,
 /// particles, streamed pages/textures) and direct `pe_render.Painter` fallback, plus optional
@@ -480,10 +559,10 @@ pub fn ShownScene.reset_cut(mut s: ShownScene) {
     s.jumped = .None
 }
 
-/// Called only when a tick of the run already on screen changed the active
-/// place. Requests in flight still address the same signed asset catalog.
+/// A same-level restart or a move within a streamed world replaces the
+/// live poses. In-flight requests still address the same asset catalog.
 fn ShownScene.relocate(mut s: ShownScene, a: world.Arcade, tick: u32) {
-    if s.stage.is_empty() { s.ticks=tick; return }
+    if s.stage.is_empty() { s.ticks=tick; s.reset_cut(); return }
     s.stage[0u64].relocate(a, tick)
     s.effects.restart = true
     s.ticks = tick
@@ -640,6 +719,7 @@ fn ShownScene.draw(
             let dqs = desktop_extract_dq_palettes(active)
             if !dqs.is_empty() { s.stage[0u64].set_dq_palettes(move dqs) }
             // #endif pe-animation
+            desktop_forward_ue6_character_state(active, mut s.stage[0u64])
         }
         s.stage[0u64].picture.lens.look_preview=preview
         let _ = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins, eff_project)?
@@ -1972,3 +2052,246 @@ test "w12d2_shown_scene_draw_forwards_project_to_pcg_with_zero_idle_alloc_and_li
     assert k1.dev.leases.live_count() == 0u64
 }
 // #endif pe-pcg
+
+priv fn w13b7_desktop_make_morph_skinned_model() -> Vec<u8> {
+    let verts = Vec.new<art.ModelVertex>()
+    let p0 = art.ModelVertex.new(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32))
+    p0.joints = [0u16, 0u16, 0u16, 0u16]
+    p0.weights = [255u8, 0u8, 0u8, 0u8]
+    let p1 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32))
+    p1.joints = [0u16, 1u16, 0u16, 0u16]
+    p1.weights = [128u8, 127u8, 0u8, 0u8]
+    let p2 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32))
+    p2.joints = [1u16, 0u16, 0u16, 0u16]
+    p2.weights = [255u8, 0u8, 0u8, 0u8]
+    verts.push(p0); verts.push(p1); verts.push(p2)
+
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = [0u32, 1u32, 2u32]
+    let d0 = art.MorphDelta { position: [0i16, -16384i16, 0i16], normal: [0i16, 0i16, 0i16] }
+    stream.deltas = [d0, d0, d0]
+
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    rig.nodes.push(world.RigNode { name: "head", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    rig.skins.push(world.RigSkin {
+        joints: [0u64, 1u64]
+        inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()]
+    })
+    rig.morphs.push(world.MorphRow {
+        node: 1u64
+        targets: [world.MorphTarget { name: "jawOpen", weight: 0.0f32, wrinkle: [0.0f32, 0.5f32, 0.0f32, 0.8f32] }]
+    })
+    let model = art.Model.none()
+    model.source = "hero_face.model"
+    model.rig = move rig
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32
+        min: [-1.0f32, -1.0f32, -1.0f32], max: [1.0f32, 1.0f32, 1.0f32]
+        node: .Some(1u64)
+        skin: .Some(0u64)
+        morph: .Some(art.MorphSpan {
+            vertex: 0u32, vertices: 3u32, first: 0u32, scales: [0.1f32], blocks: [], ends: []
+        })
+    })
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
+}
+
+priv fn w13b7_desktop_count_nonzero_buf_writes(dev: pe_gpu_abi.GpuDevice, target_buf_id: u32) -> (u32, bool) {
+    let hits = 0u32
+    let any_nonzero = false
+    let cmds = dev.stream.cmds.view_of()
+    let pay = dev.stream.payload.view_of()
+    let ip = 0u64
+    while ip < cmds.len() {
+        let hdr = cmds[ip]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        if words == 0u64 || ip + words > cmds.len() { break }
+        if op == pe_gpu_abi.OP_WRITE_BUFFER && words >= 5u64 && cmds[ip + 1u64] == target_buf_id {
+            let pay_off = cmds[ip + 3u64].to_u64()
+            let pay_len = cmds[ip + 4u64].to_u64()
+            hits += 1u32
+            if pay_off + pay_len <= pay.len() {
+                for b in 0u64..pay_len {
+                    if pay[pay_off + b] != 0u8 { any_nonzero = true; break }
+                }
+            }
+        }
+        ip += words
+    }
+    (hits, any_nonzero)
+}
+
+test "W13B-7: Desktop ShownScene forwards live RigLogic facial states & ML Deformer deltas from pe_animation into RunningScene with 0 dormant allocs & 0 leaks" {
+    let (w, h) = (96u32, 72u32)
+    let scene = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "Camera")
+    cam.transform.translation = [0.0f32, 1.5f32, 2.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, -4.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    scene.entities.push(move cam)
+
+    let hero = world.Entity.new("hero", "Hero")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    hero.visual = .Some(move v)
+    hero.driver = .Some(world.Driver {})
+    hero.transform.translation = [0.0f32, 1.0f32, -4.0f32]
+    let _ = hero.custom_json.insert("mlDeformer", "true")
+    scene.entities.push(move hero)
+
+    let game = world.Game.default("w13b7_desktop_ue6", "W13B7 Desktop UE6")
+    game.play = .Some(world.Play.default())
+    let _ = game.plugin_configs.insert("character-animation", "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}")
+    let mat_g = world.GraphMaterial {
+        id: "hero_skin"
+        entities: ["hero"]
+        params: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        source: "return SurfaceOutput(p.base, p.roughness, p.metallic, p.params.rgb * 0.01);"
+    }
+    game.gpu = .Some(world.ScreenGraph {
+        version: 1u32
+        budget: world.GraphBudget { width: w, height: h, bytes: 1048576u64, operations_per_pixel: 32u32 }
+        materials: [move mat_g]
+        passes: []
+    })
+
+    let p = world.Project.new(move game, move scene)
+    let raw = w13b7_desktop_make_morph_skinned_model()
+    let raw_bytes = raw.view_of()
+    let _ = p.assets.insert("hero", world.Asset {
+        digest: pe_codec.digest(raw_bytes), format: "model", source: "hero_face.model",
+        license: "", author: "", distribute: true, bytes: raw_bytes.len(), settings: "", surface: .None,
+    })
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw))
+    let cooked = art.cook_scene(p, inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+
+    let .Ok(run) = world.Run.start_with(p.clone_project(), "", world.StillModule.new(), pe_stock.DesktopPluginSet.new(), 7u32) else {
+        assert false; return
+    }
+    let k = pe_render.Keeper.new(w, h, 1024u64 * 1024u64 * 1024u64)
+
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = pe_stage.ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let opts = pe_stage.SceneOptions { drawn: [w, h], shown: [w, h], traces: false }
+        let .Ok(shown) = ShownScene.open_stage(mut k, move pack, run.state.play, move opts, .Some(run.plugins)) else {
+            assert false; return
+        }
+        assert shown.stage[0u64].ml_deformer_count() == 1u64
+
+        // 1. Dormant phase (`animation.ue6 is .None`): strictly 0 heap allocations & 0 calls!
+        let alloc0 = std.perf.heap_allocs()
+        desktop_forward_ue6_character_state(run.plugins, mut shown.stage[0u64])
+        let alloc1 = std.perf.heap_allocs()
+        assert alloc1 == alloc0
+        assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        assert shown.stage[0u64].facial_rig_updates() == 0u64
+        assert shown.stage[0u64].ml_deformer_updates() == 0u64
+
+        // 2. Activate live RigLogic & ML Deformer on `run.plugins.slots[0u64].animation` via real PluginSet commands!
+        let at = world.PluginTick.at(run.state.tick, 7u32, 0.0f32)
+        let terrain = p.game.terrain_or_default()
+        assert world.PluginSet.command(
+            mut run.plugins, "character-animation", "attachRigLogic",
+            r##"{"actor":"hero","preset":"metahuman_arkit52","headJoint":0,"lod":0,"wrinkleMaterialId":"hero_skin","controls":{"jawOpen":0.75,"mouthSmileLeft":0.9,"browInnerUp":0.85,"eyeSquintLeft":0.7}}"##,
+            at, terrain, mut run.state.play.physics, mut run.state.play.poses,
+        ) is .Ok(_)
+        assert world.PluginSet.command(
+            mut run.plugins, "character-animation", "attachMlDeformer",
+            r##"{"actor":"hero","preset":"demo_muscle_cloth","vertexCount":8,"piece":0,"strength":1.0,"evaluateCpuDeltas":true,"boneRotations":[[0,0,0.3428978,0.9393727],[0.6631325,0,0,0.748502]]}"##,
+            at, terrain, mut run.state.play.physics, mut run.state.play.poses,
+        ) is .Ok(_)
+        assert run.step() is .Ok(_)
+
+        // 3. Draw live Desktop frame -> forwards RigLogic facial state + ML Deformer deltas into RunningScene!
+        k.dev.begin_frame()
+        assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        assert shown.stage[0u64].facial_rig_updates() >= 1u64
+        assert shown.stage[0u64].ml_deformer_updates() >= 1u64
+
+        // 3a. Non-zero wrinkle weights landed in ScreenGraph material params!
+        let .Some(wr) = shown.stage[0u64].painter.extras.screen.moves.materials.get_cloned("hero_skin") else {
+            assert false; return
+        }
+        assert wr[0u64] > 0.5f32 && wr[1u64] > 0.3f32
+
+        // 3b. Non-zero morph weight (`jawOpen` ~ 0.75) landed in GPU shapes buffer!
+        let shapes = shown.stage[0u64].painter.scene[0u64].living[0u64].posed.shapes.view_of()
+        assert shapes.len() >= 2u64
+        let morph_w = std.f32.from_bits(shapes[1u64][2u64])
+        assert std.f32.abs(morph_w - 0.75f32) < 1.0e-4f32
+
+        // 3c. Non-zero ML Deformer vertex deltas landed in GPU `LivingModels.motion_buffer()`!
+        let mot_buf = shown.stage[0u64].painter.scene[0u64].living[0u64].motion_buffer()
+        let (mot_writes, mot_nonzero) = w13b7_desktop_count_nonzero_buf_writes(k.dev, mot_buf.id)
+        assert mot_writes >= 1u32 && mot_nonzero
+        let _ = k.dev.finish_frame()
+        k.sent(2u64)
+        k.finished(2u64)
+
+        // 3d. Repeated active frame creates 0 new GPU buffers (0 per-frame DQ/morph/ML leaks!)
+        assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        let _ = k.dev.finish_frame()
+        k.sent(3u64)
+        k.finished(3u64)
+        assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        {
+            let cmds = k.dev.stream.cmds.view_of()
+            let buf_creates = 0u32
+            let ip = 0u64
+            while ip < cmds.len() {
+                let hdr = cmds[ip]
+                let op = hdr & 0xffffu32
+                let words = (hdr >> 16u32).to_u64()
+                if words == 0u64 || ip + words > cmds.len() { break }
+                if op == pe_gpu_abi.OP_CREATE_BUFFER { buf_creates += 1u32 }
+                ip += words
+            }
+            assert buf_creates == 0u32
+        }
+        let _ = k.dev.finish_frame()
+        k.sent(4u64)
+        k.finished(4u64)
+        assert k.dev.leases.retired_count() == 0u64
+
+        // 4. Detach RigLogic & ML Deformer -> cleanly returns to 0-alloc dormant state!
+        let at2 = world.PluginTick.at(run.state.tick, 7u32, 0.0f32)
+        assert world.PluginSet.command(
+            mut run.plugins, "character-animation", "attachRigLogic",
+            r##"{"actor":"hero","detach":true}"##,
+            at2, terrain, mut run.state.play.physics, mut run.state.play.poses,
+        ) is .Ok(_)
+        assert world.PluginSet.command(
+            mut run.plugins, "character-animation", "attachMlDeformer",
+            r##"{"actor":"hero","detach":true}"##,
+            at2, terrain, mut run.state.play.physics, mut run.state.play.poses,
+        ) is .Ok(_)
+        let f_before_detach = shown.stage[0u64].facial_rig_updates()
+        let m_before_detach = shown.stage[0u64].ml_deformer_updates()
+        assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        let _ = k.dev.finish_frame()
+        k.sent(5u64)
+        k.finished(5u64)
+        assert !shown.stage[0u64].has_staged_facial_rigs()
+        assert !shown.stage[0u64].has_staged_ml_deformers()
+        assert shown.stage[0u64].facial_rig_updates() == f_before_detach
+        assert shown.stage[0u64].ml_deformer_updates() == m_before_detach
+
+        // 5. Clean teardown -> retires painter & effects leases with 0 dangling retired leases!
+        let before_ret = k.dev.leases.live_count()
+        shown.effects.retire_all(mut k.dev)
+        shown.stage[0u64].painter.give_back(mut k)
+        let f_end = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        k.sent(10u64)
+        k.finished(10u64)
+        let _ = k.dev.complete_fence(f_end)
+        assert k.dev.leases.live_count() < before_ret
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}

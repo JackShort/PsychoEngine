@@ -8,7 +8,7 @@ namespace pe_importers
 
 pub const IMPORTERS_PLUGIN_ID: str = "importers"
 
-pub const IMPORT_MODEL_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"asset\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"glb\",\"gltf\",\"usda\",\"usdc\",\"usdz\",\"obj\",\"stl-binary\",\"stl-ascii\",\"ply-ascii\",\"ply-binary-le\",\"ply-binary-be\"]},\"triangles\":{\"type\":\"integer\",\"minimum\":0},\"vertices\":{\"type\":\"integer\",\"minimum\":0},\"pieces\":{\"type\":\"integer\",\"minimum\":0},\"digest\":{\"type\":\"string\",\"pattern\":\"^[a-f0-9]{64}$\"}}}"
+pub const IMPORT_MODEL_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"asset\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"glb\",\"gltf\",\"usda\",\"usdc\",\"usdz\",\"abc\",\"hair\",\"obj\",\"stl-binary\",\"stl-ascii\",\"ply-ascii\",\"ply-binary-le\",\"ply-binary-be\"]},\"triangles\":{\"type\":\"integer\",\"minimum\":0},\"vertices\":{\"type\":\"integer\",\"minimum\":0},\"pieces\":{\"type\":\"integer\",\"minimum\":0},\"digest\":{\"type\":\"string\",\"pattern\":\"^[a-f0-9]{64}$\"}}}"
 pub const IMPORT_MATERIAL_SLOT_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"slotName\":{\"type\":\"string\"},\"materialRef\":{\"type\":\"string\"},\"shadingFamily\":{\"type\":\"string\",\"enum\":[\"standard\",\"glass\",\"clearcoat\",\"hair\",\"skin\",\"foliage\",\"unlit\"]},\"metallic\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"roughness\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"ior\":{\"type\":\"number\",\"minimum\":1,\"maximum\":2.5}}}"
 pub const IMPORT_RIG_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"nodeCount\":{\"type\":\"integer\",\"minimum\":0},\"skinCount\":{\"type\":\"integer\",\"minimum\":0},\"jointCount\":{\"type\":\"integer\",\"minimum\":0},\"clipCount\":{\"type\":\"integer\",\"minimum\":0},\"morphTargets\":{\"type\":\"integer\",\"minimum\":0}}}"
 
@@ -518,6 +518,106 @@ priv fn stage_fab_prototype(
         ctx.write("assets/${id}.asset.json", encode_json_val(rec))
     }
     encode_json_val(details.finish())
+}
+
+/// Builds a canonical `hairGroom` metadata JSON object from a cooked `HGRM` asset output.
+priv fn imp_hair_groom_meta_val(out: view CookedHairGroomOutput, byte_len: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("codec", j_str("HGRM"))
+    o.push("sourceFormat", j_str(out.source_format))
+    o.push("name", j_str(out.name))
+    o.push("guideCount", j_u64(out.guide_count.to_u64()))
+    o.push("strandCount", j_u64(out.strand_count.to_u64()))
+    o.push("cvsPerStrand", j_u64(out.cvs_per_strand.to_u64()))
+    o.push("totalCvs", j_u64(out.total_cvs.to_u64()))
+    o.push("totalSegments", j_u64(out.total_segments.to_u64()))
+    o.push("bytes", j_u64(byte_len))
+    o.push("scalpRadiusM", mo_f32_json(out.scalp_radius_m))
+    o.push("scalpCenter", mo_vec3_json(out.scalp_center))
+    o.finish()
+}
+
+/// Stages a cooked `HGRM` hair groom asset (`"format": "hair"`) via `ctx.keep("hair", ...)` and
+/// `ctx.write("assets/<id>.asset.json", ...)` for both `import.model` and `fab.import`.
+priv fn stage_hair_groom_asset(
+    mut ctx: pe_plugin.AuthorCtx,
+    id: str,
+    file: str,
+    raw: [u8],
+    settings_val: std.json.Value,
+    author: str,
+    license: str,
+    distribute: bool,
+    dry_run: bool,
+    provenance: Option<std.json.Value>,
+) -> str fails { pe_plugin.PluginError } {
+    if !world.valid_id(id) {
+        fail pe_plugin.refused("invalid_request", "invalid hair groom asset id", "{}")
+    }
+    let settings_str = std.json.encode<std.json.Value>(settings_val)
+    let limits = ImportLimits.verified_model(raw.len())
+    let cooked = cook_hair_groom_hgrm(file, raw, settings_str, limits) catch {
+        e => fail pe_plugin.refused("import_failed", e.message(), "{}")
+    }
+    let byte_len = cooked.hgrm_bytes.len()
+    let meta = imp_hair_groom_meta_val(cooked, byte_len)
+    let rep_v = std.json.Value.parse(cooked.report_json) catch { _ => std.json.object().finish() }
+    let packed = std.json.object()
+    if settings_val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k != "hairGroom" && k != "report" && k != "importer" && !fab_protected_setting(k) {
+                packed.push(k, values[i])
+            }
+        }
+    }
+    packed.push("sourceDigest", j_str(pe_codec.digest(raw)))
+    packed.push("hairGroom", meta)
+    packed.push("report", rep_v)
+    packed.push("importer", j_u64(2u64))
+    if provenance is .Some(prov) {
+        packed.push("provenance", prov)
+    }
+    let packed_settings = packed.finish()
+    let digest = if dry_run {
+        cooked.digest.clone()
+    } else {
+        let kept = ctx.keep("hair", move cooked.hgrm_bytes)
+        if kept != cooked.digest {
+            fail pe_plugin.refused("import_failed", "hair groom digest changed during storage", "{}")
+        }
+        kept
+    }
+    let asset_rec = imp_build_asset_record_val(digest, byte_len, author, license, distribute, packed_settings, "hair")
+    if !dry_run {
+        ctx.write("assets/${id}.asset.json", encode_json_val(asset_rec))
+    }
+    let details = std.json.object()
+    details.push("id", j_str(id))
+    details.push("format", j_str("hair"))
+    details.push("codec", j_str("HGRM"))
+    details.push("digest", j_str(digest))
+    details.push("strandCount", j_u64(cooked.strand_count.to_u64()))
+    details.push("guideCount", j_u64(cooked.guide_count.to_u64()))
+    details.push("cvsPerStrand", j_u64(cooked.cvs_per_strand.to_u64()))
+    details.push("bytes", j_u64(byte_len))
+    details.push("asset", asset_rec)
+    details.push("report", rep_v)
+    encode_json_val(details.finish())
+}
+
+priv fn stage_fab_hair_groom(
+    mut ctx: pe_plugin.AuthorCtx, id: str, digest: str, file: str, raw: [u8], settings: std.json.Value, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    if !world.valid_id(id) || pe_codec.digest(raw) != digest {
+        fail pe_plugin.refused("invalid_request", "invalid hair groom ID or source digest", "{}")
+    }
+    let (source, catalogued) = fab_source_record(mut ctx, digest, settings, args)?
+    let src_file = mo_json_str(source, "file", file)
+    let author = mo_json_str(source, "seller", "Author")
+    let license = fab_record_license(source, catalogued)
+    let dry_run = mo_json_bool(args, "dryRun", false)
+    stage_hair_groom_asset(mut ctx, id, src_file, raw, settings, author, license, catalogued, dry_run, .Some(source))?
 }
 
 priv fn imp_summarize_pose_binding(
@@ -1382,6 +1482,29 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             ctx.require_grant(.Read, cmd)?
             let file = mo_json_str(args, "file", "asset.bin")
             let raw = decode_arg_bytes(args)?
+            if is_alembic_source(file, raw.view_of()) {
+                let detail = match try parse_alembic_ogawa(raw.view_of(), ImportLimits.default()) {
+                    .Ok(arch) => {
+                        if !arch.curves.is_empty() && !arch.meshes.is_empty() {
+                            "Alembic Ogawa archive (${arch.meshes.len()} poly meshes, ${arch.curves.len()} hair curve sets)"
+                        } else if !arch.curves.is_empty() {
+                            "Alembic Ogawa hair groom archive (${arch.curves.len()} ICurves objects)"
+                        } else {
+                            "Alembic Ogawa mesh archive (${arch.meshes.len()} IPolyMesh objects)"
+                        }
+                    }
+                    .Err(_) => "Alembic Ogawa binary archive (.abc)"
+                }
+                let o = std.json.object()
+                o.push("file", j_str(file))
+                o.push("format", j_str("abc"))
+                o.push("byteLen", j_u64(raw.len()))
+                o.push("digest", j_str(pe_codec.digest(raw.view_of())))
+                o.push("isModel", j_bool(true))
+                o.push("needsNativeCodec", j_bool(false))
+                o.push("detail", j_str(detail))
+                return encode_json_val(o.finish())
+            }
             let p = probe_asset(file, raw.view_of())
             let o = std.json.object()
             o.push("file", j_str(p.file))
@@ -1399,6 +1522,42 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             let strict = mo_json_bool(args, "strict", false)
             let raw = decode_arg_bytes(args)?
             let limits = if strict { ImportLimits.strict_untrusted() } else { ImportLimits.default() }
+            let empty_settings = std.json.object().finish()
+            if is_hair_groom_source(file, raw.view_of(), empty_settings, limits) {
+                let o = std.json.object()
+                match try cook_hair_groom_hgrm(file, raw.view_of(), "{}", limits) {
+                    .Ok(h) => {
+                        o.push("valid", j_bool(true))
+                        o.push("format", j_str("hair"))
+                        o.push("sourceFormat", j_str(h.source_format))
+                        o.push("vertices", j_u64(h.total_cvs.to_u64()))
+                        o.push("triangles", j_u64(0u64))
+                        o.push("nodes", j_u64(1u64))
+                        o.push("materials", j_u64(0u64))
+                        o.push("guideCount", j_u64(h.guide_count.to_u64()))
+                        o.push("strandCount", j_u64(h.strand_count.to_u64()))
+                        o.push("cvsPerStrand", j_u64(h.cvs_per_strand.to_u64()))
+                        o.push("bytes", j_u64(h.hgrm_bytes.len()))
+                        o.push("issues", j_list(Vec.new<std.json.Value>()))
+                    }
+                    .Err(e) => {
+                        let iss = Vec.new<std.json.Value>()
+                        let io = std.json.object()
+                        io.push("severity", j_str("error"))
+                        io.push("code", j_str("hair_parse_error"))
+                        io.push("message", j_str(e.message()))
+                        iss.push(io.finish())
+                        o.push("valid", j_bool(false))
+                        o.push("format", j_str("hair"))
+                        o.push("vertices", j_u64(0u64))
+                        o.push("triangles", j_u64(0u64))
+                        o.push("nodes", j_u64(0u64))
+                        o.push("materials", j_u64(0u64))
+                        o.push("issues", j_list(move iss))
+                    }
+                }
+                return encode_json_val(o.finish())
+            }
             let seam = PureFallbackCodecSeam {}
             let o = std.json.object()
             match try import_scene_auto(file, raw.view_of(), .None, limits, seam) {
@@ -1442,14 +1601,47 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             ctx.require_grant(.Stage, cmd)?
             let file = mo_json_str(args, "file", "model.glb")
             let raw = decode_arg_bytes(args)?
+            let settings_val = match args.get_view("settings") {
+                .Some(sv) => sv.to_owned()
+                .None => std.json.object().finish()
+            }
+            let limits = ImportLimits.verified_model(raw.len())
+            // Route Alembic `.abc` `ICurves` and USD `UsdGeomBasisCurves` into canonical `HGRM` hair assets!
+            if is_hair_groom_source(file, raw.view_of(), settings_val, limits) {
+                let asset_id = mo_json_str(args, "id", "")
+                if !asset_id.is_empty() {
+                    let author = mo_json_str(args, "author", "Author")
+                    let license = mo_json_str(args, "license", "Custom")
+                    let distribute = mo_json_bool(args, "distribute", false)
+                    let dry_run = mo_json_bool(args, "dryRun", false)
+                    return stage_hair_groom_asset(
+                        mut ctx, asset_id, file, raw.view_of(), settings_val, author, license, distribute, dry_run, .None,
+                    )?
+                }
+                let settings_str = std.json.encode<std.json.Value>(settings_val)
+                let cooked = cook_hair_groom_hgrm(file, raw.view_of(), settings_str, limits) catch {
+                    e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+                }
+                let o = std.json.object()
+                o.push("file", j_str(file))
+                o.push("format", j_str("hair"))
+                o.push("codec", j_str("HGRM"))
+                o.push("sourceFormat", j_str(cooked.source_format))
+                o.push("digest", j_str(cooked.digest))
+                o.push("guideCount", j_u64(cooked.guide_count.to_u64()))
+                o.push("strandCount", j_u64(cooked.strand_count.to_u64()))
+                o.push("cvsPerStrand", j_u64(cooked.cvs_per_strand.to_u64()))
+                o.push("totalCvs", j_u64(cooked.total_cvs.to_u64()))
+                o.push("totalSegments", j_u64(cooked.total_segments.to_u64()))
+                o.push("bytes", j_u64(cooked.hgrm_bytes.len()))
+                o.push("fuelConsumed", j_u64(cooked.fuel_consumed))
+                o.push("warnings", j_list(Vec.new<std.json.Value>()))
+                return encode_json_val(o.finish())
+            }
             // When `id` is provided, cook a real project `VMD1` (`art.ModelFile`), store via `ctx.keep`,
             // and write `assets/<id>.asset.json` via `ctx.write`!
             let asset_id = mo_json_str(args, "id", "")
             if !asset_id.is_empty() {
-                let settings_val = match args.get_view("settings") {
-                    .Some(sv) => sv.to_owned()
-                    .None => std.json.object().finish()
-                }
                 let settings_str = std.json.encode<std.json.Value>(settings_val)
                 let cooked = import_model_asset(file, raw.view_of(), settings_str) catch {
                     e => fail pe_plugin.refused("import_failed", e.message(), "{}")
@@ -1472,7 +1664,6 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
             if args.get_view("weldVertices") is .Some(v) { cfg.weld_vertices = v.as_bool() ?? true }
             if args.get_view("generateTangents") is .Some(v) { cfg.generate_tangents = v.as_bool() ?? true }
-            let limits = ImportLimits.default()
             let outcome = import_and_cook_metered(file, raw.view_of(), cfg, limits, PureFallbackCodecSeam {}) catch {
                 e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
             }
@@ -1803,6 +1994,12 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             if mo_json_str(args, "kind", "") == "prototype" {
                 return stage_fab_prototype(mut ctx, id, digest, raw.view_of(), settings_val, args)?
             }
+            let fab_kind = ascii_lower(mo_json_str(args, "kind", ""))
+            if fab_kind == "hair" || fab_kind == "groom"
+                || is_hair_groom_source(file, raw.view_of(), settings_val, ImportLimits.verified_model(raw.len()))
+            {
+                return stage_fab_hair_groom(mut ctx, id, digest, file, raw.view_of(), settings_val, args)?
+            }
             return stage_fab_model(mut ctx,id,digest,file,raw.view_of(),settings_val,args)?
         }
         if cmd == "fab.acquire" || cmd == "fab.files" {
@@ -1825,4 +2022,71 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: IMPORTERS_PLUGIN_ID, method: cmd.clone() }
     }
+}
+
+test "W13-WIRE-2: ImportersAuthorPlugin import.model stages Alembic .abc & USD BasisCurves as HGRM hair assets" {
+    let plugin = ImportersAuthorPlugin.new()
+
+    // 1. Build a real binary Ogawa `.abc` curve groom
+    let arch = AlembicArchive.new()
+    let c = AlembicCurves.new("AuthorHairAbc", "/AuthorHairAbc")
+    c.curve_type = .Cubic
+    c.basis = .CatmullRom
+    c.n_vertices = [4u32, 4u32, 4u32, 4u32]
+    for ci in 0u32..4u32 {
+        let ang = ci.to_f32() * 1.57f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..4u32 {
+            let s = k.to_f32() / 3.0f32
+            c.points.push([ca * (0.09f32 + 0.03f32 * s), 1.68f32 - 0.25f32 * s, sa * (0.09f32 + 0.03f32 * s)])
+            c.widths.push(0.00008f32 * (1.0f32 - 0.5f32 * s))
+        }
+    }
+    c.bounds_min = [-0.14f32, 1.40f32, -0.14f32]
+    c.bounds_max = [ 0.14f32, 1.72f32,  0.14f32]
+    arch.curves.push(move c)
+    let abc_bytes = write_alembic_ogawa(arch)
+    let abc_b64 = pe_codec.base64_encode(abc_bytes.view_of())
+
+    let ctx_abc = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-0")
+    let args_abc = "{\"id\":\"hero_hair_abc\",\"file\":\"hero_hair.abc\",\"dataBase64\":\"${abc_b64}\",\"author\":\"Artist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":8,\"childStrandsPerGuide\":2}}"
+    let res_abc = pe_plugin.AuthorPlugin.execute_command(plugin, mut ctx_abc, "import.model", args_abc)?
+    assert res_abc.contains("\"format\":\"hair\"")
+    assert res_abc.contains("\"strandCount\":12")
+    assert res_abc.contains("\"guideCount\":4")
+    assert res_abc.contains("\"cvsPerStrand\":8")
+    assert ctx_abc.kept.len() == 1u64
+    assert ctx_abc.kept[0u64].format == "hair"
+    let kept_abc = ctx_abc.kept[0u64].bytes.view_of()
+    assert kept_abc.len() >= 64u64 && kept_abc[0u64] == 72u8 && kept_abc[1u64] == 71u8 && kept_abc[2u64] == 82u8 && kept_abc[3u64] == 77u8
+    assert ctx_abc.changed.len() == 1u64 && ctx_abc.changed[0u64].path == "assets/hero_hair_abc.asset.json"
+    let abc_rec_txt = ctx_abc.changed[0u64].text ?? ""
+    assert abc_rec_txt.contains("\"format\":\"hair\"")
+
+    // 2. Real OpenUSD `.usda` BasisCurves -> stored `"format": "hair"` HGRM asset
+    let usda = """
+#usda 1.0
+def BasisCurves "AuthorUsdGroom"
+{
+    uniform token type = "cubic"
+    uniform token basis = "catmullRom"
+    int[] curveVertexCounts = [4, 4]
+    point3f[] points = [
+        (0.08, 1.70, 0.00), (0.10, 1.62, 0.00), (0.11, 1.50, 0.00), (0.10, 1.38, 0.00),
+        (-0.08, 1.70, 0.00), (-0.10, 1.62, 0.00), (-0.11, 1.50, 0.00), (-0.10, 1.38, 0.00)
+    ]
+}
+"""
+    let usda_raw: [u8] = usda
+    let usda_b64 = pe_codec.base64_encode(usda_raw)
+    let ctx_usd = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-0")
+    let args_usd = "{\"id\":\"hero_hair_usd\",\"file\":\"hero_hair.usda\",\"dataBase64\":\"${usda_b64}\",\"author\":\"Artist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":6,\"childStrandsPerGuide\":3}}"
+    let res_usd = pe_plugin.AuthorPlugin.execute_command(plugin, mut ctx_usd, "import.model", args_usd)?
+    assert res_usd.contains("\"format\":\"hair\"")
+    assert res_usd.contains("\"strandCount\":8")
+    assert res_usd.contains("\"guideCount\":2")
+    assert res_usd.contains("\"cvsPerStrand\":6")
+    assert ctx_usd.kept.len() == 1u64 && ctx_usd.kept[0u64].format == "hair"
+    let kept_usd = ctx_usd.kept[0u64].bytes.view_of()
+    assert kept_usd[0u64] == 72u8 && kept_usd[1u64] == 71u8 && kept_usd[2u64] == 82u8 && kept_usd[3u64] == 77u8
 }

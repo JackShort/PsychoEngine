@@ -38,10 +38,11 @@ pub struct PainterOptions {
     pub toggles: RenderToggles = RenderToggles {}
 }
 
-/// Applies opt-in realism modes AND all 9 authored `environment.renderToggles` overrides
+/// Applies opt-in realism modes AND all 16 authored `environment.renderToggles` overrides
 /// (`vsm`, `mega_lights`, `hwrt_tlas`, `vis_binned`, `hair_groom`, `rt_translucency`,
-/// `restir_gi_pt`, `hdr10_display`, `cross_vendor_upscale`) from `world.Environment`
-/// onto `PainterOptions`.
+/// `restir_gi_pt`, `hdr10_display`, `cross_vendor_upscale`, `rvt`, `weather_surface`,
+/// `sss_profiles`, `fft_bloom`, `eye_photoreal`, `neural_radiance_cache`, `nanite_tessellation`)
+/// from `world.Environment` onto `PainterOptions`.
 pub fn PainterOptions.with_environment(o: PainterOptions, env: world.Environment) -> PainterOptions {
     let next_t = o.toggles
     let eff_shadow = env.shadow_mode
@@ -64,6 +65,13 @@ pub fn PainterOptions.with_environment(o: PainterOptions, env: world.Environment
         if rt.restir_gi_pt is .Some(v) { next_t.restir_gi_pt = v }
         if rt.hdr10_display is .Some(v) { next_t.hdr10_display = v }
         if rt.cross_vendor_upscale is .Some(v) { next_t.cross_vendor_upscale = v }
+        if rt.rvt is .Some(v) { next_t.rvt = v }
+        if rt.weather_surface is .Some(v) { next_t.weather_surface = v }
+        if rt.sss_profiles is .Some(v) { next_t.sss_profiles = v }
+        if rt.fft_bloom is .Some(v) { next_t.fft_bloom = v }
+        if rt.eye_photoreal is .Some(v) { next_t.eye_photoreal = v }
+        if rt.neural_radiance_cache is .Some(v) { next_t.neural_radiance_cache = v }
+        if rt.nanite_tessellation is .Some(v) { next_t.nanite_tessellation = v }
     }
     PainterOptions {
         sky_model: env.sky_model
@@ -985,10 +993,22 @@ fn Painter.draw_deformed(
     let flesh = t.compute_flesh_reach(p)
     t.extras.skin.last_reach = flesh
     let spread_skin = if t.signals.scatter && q.has(SHADE_SUBSURFACE) && p.debug == 0u32 {
-        f.leave_skin(flesh)
+        let near_legacy = f.leave_skin(flesh)
+        if !near_legacy && toggles.sss_profiles && flesh > 0.0f32 {
+            f.word(OFF_FRAME_SHADING + 4u64, 1u32)
+            true
+        } else {
+            near_legacy
+        }
     } else {
         f.word(OFF_FRAME_SHADING + 4u64, 0u32)
         false
+    }
+    // Bit 2 (`4u`) of `f.shading.y` signals `deferred_light.wgsl` to populate diffuse-only scatter for
+    // per-material W13 Burley SSS profiles (Skin, Marble, Jade, Wax, Foliage) without touching viewmodel bit 1.
+    if !secondary && !ids && toggles.sss_profiles && p.debug == 0u32 {
+        let cur_sy = frame_word_at(f, OFF_FRAME_SHADING + 4u64)
+        f.word(OFF_FRAME_SHADING + 4u64, cur_sy | 4u32)
     }
     if t.extras.screen.programs is .Some(sp) {
         write_graph_targets(mut f.bytes, sp.graph, t.extras.screen.entities.view_of(), t.extras.screen.moves)
@@ -1056,9 +1076,15 @@ fn Painter.draw_deformed(
     if moves {
         t.sync_living_skin_mode(mut k)
         t.scene[0u64].send(mut k, t.light, state)?
-        t.sync_living_skin_mode(mut k)
-        t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
-        t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { ids, signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
+        if !t.scene[0u64].living.is_empty() && t.scene[0u64].living[0u64].skin_mode != .Lbs {
+            t.sync_living_skin_mode(mut k)
+        }
+        if t.scene[0u64].needs_bind(t.surfaces.absent) {
+            t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
+        }
+        if !t.scene[0u64].wear.is_empty() {
+            t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { ids, signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
+        }
         t.prepare_haze_materials(mut k)?
     }
     if t.atlas is .Some(a) {
@@ -1066,6 +1092,14 @@ fn Painter.draw_deformed(
         if t.target_plan is .Some(plan) {
             f.enter_target(t.common_light[0u64], plan, mask, t.settled)
         } else { f.words(OFF_FRAME_RTT, [0u32, mask, 0u32, 0u32]) }
+    }
+    // W13-4 FFT Bloom Zero-Double-Bloom Invariant: capture `f.display[3].z` (`grade_bloom`) and zero
+    // legacy bloom intensity BEFORE uploading `t.frame` so `Finish.glow`, `Finish.develop` (`t.bloom.record`),
+    // `screen.wgsl::soft_bloom`, AND `Hdr10DisplayStage` run 0 legacy bloom passes when `fft_bloom == true`!
+    let fft_grade_bloom = f.row_at(OFF_FRAME_DISPLAY + 48u64).z
+    if !secondary && !ids && toggles.fft_bloom {
+        let d3 = f.row_at(OFF_FRAME_DISPLAY + 48u64)
+        f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, 0.0f32, d3.w))
     }
     t.frame_mirror.send(mut k.dev, t.frame, f.bytes.view_of())?
     if shadow_primary {
@@ -1092,6 +1126,8 @@ fn Painter.draw_deformed(
     if !secondary && !how.unseen && !p.tiles_only {
         t.record_w10_hwrt_tlas(mut k, mut e, p)?
         t.record_w10_hair_precompute(mut k, mut e, p)?
+        t.record_w13_weather_surface(mut k, mut e, p, fresh)?
+        t.record_w13_nanite_tessellation(mut k, mut e, p)?
     }
     if !secondary && t.extras.storm.active {
         if t.extras.storm.programs is .Some(sp) {
@@ -1233,11 +1269,18 @@ fn Painter.draw_deformed(
     if !secondary && !ids {
         t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
     }
+    // W13 Live World-Surface Shading Composites (RVT + VT decals, Interactive Weather Puddles/Ripples,
+    // and Nanite 2.0 Reverse-Z Resolve) run directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
+    if !secondary && !ids && !how.unseen && !p.tiles_only {
+        t.record_w13_rvt(mut k, mut e, p)?
+        t.record_w13_weather_surface_composite(mut k, mut e, p)?
+        t.record_w13_nanite_composite(mut k, mut e)?
+    }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count
-    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
+    if !q.offline && !secondary && t.smooth.is_temporal() && !toggles.fft_bloom { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
     if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
     // SpineSlot.Reflections: Glossy reflections + W10-G4 RT Reflections/Translucency
     let before_glossy = e.stream.cmd_count
@@ -1261,8 +1304,23 @@ fn Painter.draw_deformed(
         t.record_w10_rt_translucency(mut k, mut e, p, fresh)?
     }
     let before_skin = e.stream.cmd_count
-    t.record_skin_diffusion(mut k, mut e, spread_skin)?
+    if !secondary && !ids && toggles.sss_profiles {
+        t.record_w13_sss_profiles(mut k, mut e, p, spread_skin)?
+        t.extras.skin.last_active = spread_skin
+    } else {
+        if !secondary {
+            t.extras.w13.last_sss_profiles_used = false
+            t.extras.spine.record_skipped(.Translucency, "sss_burley_profiles", if toggles.sss_profiles { "gated" } else { "toggle_off" }, "toggle", "sss_profiles", toggles.sss_profiles)
+        }
+        t.record_skin_diffusion(mut k, mut e, spread_skin)?
+    }
     if before_skin != e.stream.cmd_count { t.journal.add(.Subsurface) }
+    if !secondary && !ids {
+        t.record_w13_eye_photoreal(mut k, mut e, p)?
+    } else if !secondary {
+        t.extras.w13.last_eye_photoreal_used = false
+        t.extras.spine.record_skipped(.Translucency, "eye_photoreal", if toggles.eye_photoreal { "gated" } else { "toggle_off" }, "toggle", "eye_photoreal", toggles.eye_photoreal)
+    }
     if ids { t.glass.rest(mut e) } else { t.draw_clear(mut k, mut e, t.surfaces.absent, q.has(SHADE_REFRACTION))? }
     t.contact.record(mut e)
     t.journal.add(.Occlusion)
@@ -1420,7 +1478,7 @@ fn Painter.draw_deformed(
     // combined HDR image. An offline sample never acquires a display.
     let display = !q.offline || how.read
     let aloft = laid && display && !q.offline && !how.draws_overlay && t.finish.is_done(f)
-        && !t.present_to_swapchain && !t.finish.hdr10_direct && !toggles.hdr10_display && t.seats.active is .None
+        && !t.present_to_swapchain && !t.finish.hdr10_direct && !toggles.hdr10_display && !toggles.fft_bloom && t.seats.active is .None
     let from = turn
     if laid && !aloft {
         from = t.aloft[0u64].lay(mut e, t.layers[0u64], turn)
@@ -1430,7 +1488,7 @@ fn Painter.draw_deformed(
     let resolved = from
     if display && !aloft {
         let before_dev = e.stream.draw_calls
-        if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        if !toggles.fft_bloom && f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
         resolved = t.finish.develop(mut k, mut e, f, from)?
         t.extras.spine.record_executed(.PostToneMap, "aces2_agx_lut_optics", "default", "post_tonemap", true, 0i64, 0u32, std.u32.saturating_sub(e.stream.draw_calls, before_dev))
     } else {
@@ -1443,6 +1501,20 @@ fn Painter.draw_deformed(
     if resolved == 2u64 && t.finish.lens is .Some(work) {
         image = work.images[0u64]
         overlay_view = work.blurred
+    }
+    // W13-4 FFT Bloom runs AFTER Finish.develop into its own `st.output_view` (preserving `.a` depth!)
+    // so `t.canvas.history_images[from]` stays 100% pure & bloom-free for next frame's TAA!
+    if display && !aloft && !secondary && !ids {
+        t.record_w13_fft_bloom(mut k, mut e, overlay_view, fft_grade_bloom)?
+    } else if !secondary {
+        t.extras.w13.last_fft_bloom_used = false
+        t.extras.spine.record_skipped(.PostToneMap, "fft_convolution_bloom", if toggles.fft_bloom { "gated" } else { "toggle_off" }, "toggle", "fft_bloom", toggles.fft_bloom)
+    }
+    if t.extras.w13.last_fft_bloom_used {
+        if t.extras.fft_bloom is .Some(st) {
+            image = st.output_img
+            overlay_view = st.output_view
+        }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
     on_stage(.Overlay, t.make_stage_ctx(.Overlay, image, overlay_view, t.shown, turn), mut e, mut k.dev)
@@ -1481,10 +1553,12 @@ fn Painter.draw_deformed(
         } else {
             t.picture_view()
         }
-        if t.seats.active is .Some(i) {
-            t.finish.transfer(mut e, target_view, resolved, .Some(t.seats.screens[i].size.port), i > 0u64)
+        let seat_port: Option<[u32; 4]> = match t.seats.active { .Some(i) => .Some(t.seats.screens[i].size.port), .None => .None }
+        let seat_keep = match t.seats.active { .Some(i) => i > 0u64, .None => false }
+        if t.extras.w13.last_fft_bloom_used {
+            t.transfer_fft_bloom_present(mut k, mut e, target_view, seat_port, seat_keep)?
         } else {
-            t.finish.transfer(mut e, target_view, resolved, .None, false)
+            t.finish.transfer(mut e, target_view, resolved, seat_port, seat_keep)
         }
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present", "default", "present", true, 0i64, 0u32, 1u32)
     } else if skip_sdr_swapchain {
@@ -1811,6 +1885,7 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     let shown = [std.num.max(shown_in[0u64], 1u32), std.num.max(shown_in[1u64], 1u32)]
     if t.drawn == drawn && t.shown == shown { return }
     let drawn_changed = t.drawn != drawn
+    let shown_changed = t.shown != shown
     if drawn_changed {
         t.release_visibility(mut k)
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
@@ -1836,6 +1911,8 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         old_um.give_back(mut k)
     }
     t.extras.w10.on_resize(mut k, drawn_changed)
+    let w13_rmask = (if drawn_changed { 1u32 } else { 0u32 }) | (if shown_changed { 2u32 } else { 0u32 })
+    t.extras.on_resize_w13(mut k, w13_rmask)
 
     t.release_hdr_region_readback(mut k)
     if t.pixels is .Some(buf) {
@@ -2088,7 +2165,15 @@ pub fn Painter.encode_view_readback(
         let dims = if resolved { s.size.shown } else { s.size.drawn }
         (if resolved { s.history.1 } else { s.color.1 }, dims[0u64], dims[1u64])
     } else if resolved {
-        (t.canvas.history[t.last_shown_turn], t.shown[0u64], t.shown[1u64])
+        let res_view = if t.extras.w13.last_fft_bloom_used {
+            match t.extras.fft_bloom {
+                .Some(st) => if st.dst_width == t.shown[0u64] && st.dst_height == t.shown[1u64] { st.output_view } else { t.canvas.history[t.last_shown_turn] }
+                .None => t.canvas.history[t.last_shown_turn]
+            }
+        } else {
+            t.canvas.history[t.last_shown_turn]
+        }
+        (res_view, t.shown[0u64], t.shown[1u64])
     } else {
         (t.canvas.color, t.drawn[0u64], t.drawn[1u64])
     }
@@ -2358,7 +2443,11 @@ priv fn Painter.record_mega_lights_stage(
         t.mega_bvh_digest = 0u64
         t.mega_bvh_uploaded = false
     }
-    let extra_lights = t.collect_megalights_extra_lights()
+    let has_em_cdf = match t.extras.w13.emissive_cdf {
+        .Some(cdf) => !cdf.triangles.is_empty()
+        .None => false
+    }
+    let extra_lights = t.collect_megalights_extra_lights(!has_em_cdf)
     let taken = std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None)
     let .Some(stage_in) = taken else { return }
     let stage = move stage_in
@@ -2372,8 +2461,49 @@ priv fn Painter.record_mega_lights_stage(
     let indirect_gbuf_view = t.beside[0u64]
     let k_err: Option<KeepError> = .None
     let a_err: Option<pe_gpu_abi.AbiError> = .None
-    let _ = stage.update_lamps_and_extras(mut k, lamp_rows, extra_lights.view_of(), t.count) catch {
-        err => { a_err = .Some(err); false }
+    if has_em_cdf {
+        if t.extras.w13.emissive_cdf is .Some(em_cdf) {
+            let em_dig = 0xcbf2_9ce4_8422_2325u64
+            em_dig = (em_dig ^ t.extras.w10.scene_bvh_digest).wrapping_mul(0x100_0000_01b3u64)
+            em_dig = (em_dig ^ em_cdf.triangles.len()).wrapping_mul(0x100_0000_01b3u64)
+            em_dig = (em_dig ^ lamp_rows.len()).wrapping_mul(0x100_0000_01b3u64)
+            em_dig = (em_dig ^ extra_lights.len()).wrapping_mul(0x100_0000_01b3u64)
+            for li in 0u64..lamp_rows.len() {
+                let rl = lamp_rows[li]
+                for c in 0u64..4u64 {
+                    em_dig = (em_dig ^ std.f32.to_bits(rl.pos_radius[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                    em_dig = (em_dig ^ std.f32.to_bits(rl.color_watts[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                }
+            }
+            for ei in 0u64..extra_lights.len() {
+                let pr = extra_lights[ei].pos_range.to_array()
+                let cf = extra_lights[ei].color_flux.to_array()
+                for c in 0u64..4u64 {
+                    em_dig = (em_dig ^ std.f32.to_bits(pr[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                    em_dig = (em_dig ^ std.f32.to_bits(cf[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+                }
+            }
+            if !stage.emissive_cdf_active || t.extras.w13.mega_em_digest != em_dig {
+                let reg_lights = Vec.with_capacity<RestirLight>(lamp_rows.len() + extra_lights.len())
+                for li in 0u64..lamp_rows.len() {
+                    let rl = lamp_rows[li]
+                    if rl.color_watts[3u64] <= 0.0f32 || rl.pos_radius[3u64] <= 1.0e-4f32 { continue }
+                    reg_lights.push(RestirLight.from_radiance_light(rl))
+                }
+                for ei in 0u64..extra_lights.len() { reg_lights.push(extra_lights[ei]) }
+                stage.update_lights_and_emissive_cdf(mut k, reg_lights.view_of(), em_cdf, t.count) catch {
+                    err => { a_err = .Some(err) }
+                }
+                if a_err is .None { t.extras.w13.mega_em_digest = em_dig }
+            } else {
+                stage.frame_index = t.count
+                stage.last_stats.frame_index = t.count
+            }
+        }
+    } else {
+        let _ = stage.update_lamps_and_extras(mut k, lamp_rows, extra_lights.view_of(), t.count) catch {
+            err => { a_err = .Some(err); false }
+        }
     }
     if a_err is .None {
         let scene_digest = t.extras.w10.scene_bvh_digest
@@ -2765,8 +2895,26 @@ pub fn Painter.apply_environment(mut t: Painter, mut k: Keeper, env: world.Envir
         if rt.restir_gi_pt is .Some(v) { next_t.restir_gi_pt = v }
         if rt.hdr10_display is .Some(v) { next_t.hdr10_display = v }
         if rt.cross_vendor_upscale is .Some(v) { next_t.cross_vendor_upscale = v }
+        if rt.rvt is .Some(v) { next_t.rvt = v }
+        if rt.weather_surface is .Some(v) { next_t.weather_surface = v }
+        if rt.sss_profiles is .Some(v) { next_t.sss_profiles = v }
+        if rt.fft_bloom is .Some(v) { next_t.fft_bloom = v }
+        if rt.eye_photoreal is .Some(v) { next_t.eye_photoreal = v }
+        if rt.neural_radiance_cache is .Some(v) { next_t.neural_radiance_cache = v }
+        if rt.nanite_tessellation is .Some(v) { next_t.nanite_tessellation = v }
         t.set_render_toggles(mut k, next_t) catch { _ => {} }
     }
+}
+
+/// Enables or disables the GI-1.0 shared world-space spatial-hash radiance cache (`RC_FLAG_ENABLED`)
+/// used by `update_probes` and `glossy_trace`. Useful for bit-exact deterministic A/B parity tests
+/// where concurrent intra-pass spatial-hash `atomicAdd` accumulation order would otherwise vary on frame 0.
+pub fn Painter.set_radiance_cache_enabled(mut t: Painter, mut k: Keeper, enabled: bool) fails { pe_gpu_abi.AbiError } {
+    let flags: u32 = if enabled { RC_DEFAULT_FLAGS } else { 0u32 }
+    let bytes = Vec.with_capacity<u8>(4u64)
+    push_word(mut bytes, flags)
+    // Byte offset 24 = word 6 = `RadianceCacheHeader.flags`
+    k.dev.queue_write_buffer(t.light.bounced.radiance_cache_buffer(), 24u32, bytes.view_of())?
 }
 
 /// Whether `Glossy` and diffuse GI (`BouncedLight`) share one unified GI-1.0 radiance cache buffer.
@@ -2863,7 +3011,7 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     t.release_w12_compose(mut k)
     t.release_mega_fog(mut k)
     t.release_video_registry(mut k)
-    t.extras.w10.give_back(mut k)
+    t.extras.give_back(mut k)
     if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(vsm_stage) {
         vsm_stage.give_back(mut k)
     }
@@ -3422,9 +3570,11 @@ priv fn w12c1_test_picture(w: u32, h: u32, with_mapped_lamp: bool) -> Picture fa
     }
 }
 
-test "W12C-1: environment.renderToggles plumbs all 9 fields through from_environment and PainterOptions.with_environment" {
+test "W12C-1: environment.renderToggles plumbs all 16 W10+W13 fields through from_environment, PainterOptions.with_environment, and apply_environment" {
     let def_env = world.Environment.default()
     assert RenderToggles.from_environment(def_env) == RenderToggles.default()
+    assert !RenderToggles.default().has_any_w13_stage()
+    assert RenderToggles.all_w13_enabled().has_any_w13_stage()
 
     let env = world.Environment.default()
     env.render_toggles = .Some(world.RenderToggles {
@@ -3437,17 +3587,51 @@ test "W12C-1: environment.renderToggles plumbs all 9 fields through from_environ
         restir_gi_pt: .Some(true)
         hdr10_display: .Some(true)
         cross_vendor_upscale: .Some(true)
+        rvt: .Some(true)
+        weather_surface: .Some(true)
+        sss_profiles: .Some(true)
+        fft_bloom: .Some(true)
+        eye_photoreal: .Some(true)
+        neural_radiance_cache: .Some(true)
+        nanite_tessellation: .Some(true)
     })
     let from_e = RenderToggles.from_environment(env)
     assert from_e.vsm && from_e.mega_lights && from_e.hwrt_tlas && from_e.vis_binned
     assert from_e.hair_groom && from_e.rt_translucency && from_e.restir_gi_pt
     assert from_e.hdr10_display && from_e.cross_vendor_upscale
+    assert from_e.rvt && from_e.weather_surface && from_e.sss_profiles && from_e.fft_bloom
+    assert from_e.eye_photoreal && from_e.neural_radiance_cache && from_e.nanite_tessellation
+    let tj = from_e.to_json()
+    assert tj.contains("\"rvt\":true") && tj.contains("\"weatherSurface\":true")
+    assert tj.contains("\"sssProfiles\":true") && tj.contains("\"fftBloom\":true")
+    assert tj.contains("\"eyePhotoreal\":true") && tj.contains("\"neuralRadianceCache\":true")
+    assert tj.contains("\"naniteTessellation\":true")
 
     let opts = PainterOptions.with_environment(PainterOptions {}, env)
     assert opts.shadow_mode == .Vsm && opts.mega_lights
     assert opts.toggles.vsm && opts.toggles.mega_lights && opts.toggles.hwrt_tlas && opts.toggles.vis_binned
     assert opts.toggles.hair_groom && opts.toggles.rt_translucency && opts.toggles.restir_gi_pt
     assert opts.toggles.hdr10_display && opts.toggles.cross_vendor_upscale
+    assert opts.toggles.rvt && opts.toggles.weather_surface && opts.toggles.sss_profiles && opts.toggles.fft_bloom
+    assert opts.toggles.eye_photoreal && opts.toggles.neural_radiance_cache && opts.toggles.nanite_tessellation
+
+    // Live `Painter.apply_environment` plumbs all 7 W13 toggles too (0 allocs before draw, 0 leaks on teardown).
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off })?
+    assert !t.has_w13_resources()
+    t.apply_environment(mut k, env)
+    let live_t = t.render_toggles()
+    assert live_t.rvt && live_t.weather_surface && live_t.sss_profiles && live_t.fft_bloom
+    assert live_t.eye_photoreal && live_t.neural_radiance_cache && live_t.nanite_tessellation
+    t.leave(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+
+    // Verify inline W13 SSS helper WGSL passes all browser WGSL lints cleanly.
+    assert find_wgsl_hidden_builtins(WGSL_W13_SSS_HELPERS).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_W13_SSS_HELPERS).is_empty()
+    assert find_wgsl_lost_stores(WGSL_W13_SSS_HELPERS).is_empty()
 
     // Explicit `false` overrides legacy shadow_mode / mega_lights cleanly too.
     let env_off = world.Environment.default()

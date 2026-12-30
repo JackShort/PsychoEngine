@@ -27,6 +27,11 @@ function card({maps=true}={}){
   }
   return device
 }
+// `deepEqual` would write out how thousands of bytes differ, which takes minutes.
+const alike=(got,due)=>{
+  assert.equal(got.length,due.length)
+  got.forEach((one,i)=>assert.ok(Buffer.compare(one,due[i])===0,`buffer ${i} of ${got.length} differs`))
+}
 const settle=()=>new Promise(r=>setImmediate(r))
 let seed=7
 const random=n=>{seed=Math.imul(seed^seed>>>15,2246822519)+0x9e3779b9|0;return (seed>>>0)%n}
@@ -68,8 +73,7 @@ test('one upload for a stream leaves the same in every buffer as single writes, 
   const pictures=Array.from({length:40},(_,i)=>picture(70000+random(i%5?60000:900000)))
   const a=card(),b=card()
   const one=await play(a,pictures,true),two=await play(b,pictures,false)
-  assert.equal(one.seen.length,two.seen.length)
-  for(let i=0;i<one.seen.length;i++)assert.deepEqual(two.seen[i],one.seen[i])
+  alike(two.seen,one.seen)
   assert.equal(b.log.filter(x=>x[0]==='write').length,0,'no single write is left')
   const stages=b.log.filter(x=>x[0]==='create'&&x[1]==='uploads').length
   assert.ok(stages<=8,`the same few stages are used again, not ${stages}`)
@@ -84,7 +88,7 @@ test('a small stream and a card that maps nothing keep single writes',async()=>{
   assert.ok(a.log.some(x=>x[0]==='write'))
   const pictures=[picture(200000),picture(200000)],b=card({maps:false}),c=card()
   const plain=await play(c,pictures,true),other=await play(b,pictures,false)
-  assert.deepEqual(other.seen,plain.seen)
+  alike(other.seen,plain.seen)
   assert.equal(b.log.filter(x=>x[1]==='uploads').length,1,'it asks once')
 })
 

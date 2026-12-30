@@ -82,3 +82,145 @@ fn finish_prepared_import_with<E: ImpExec + Copy>(
         model_file: move mf
     }
 }
+
+// ============================================================================
+// W13-WIRE-2: Alembic `.abc` & USD `UsdGeomBasisCurves` Hair Groom Detection
+//             and `HairGroomCookConfig` Settings Extraction
+// ============================================================================
+
+/// Returns true when `file` or `bytes` identifies an Alembic Ogawa (`.abc`) archive.
+pub fn is_alembic_source(file: str, bytes: [u8]) -> bool {
+    is_alembic_ogawa(bytes) || ascii_lower(file).ends_with(".abc")
+}
+
+/// Returns true when `file` or `bytes` identifies an OpenUSD layer/archive (`.usd`/`.usda`/`.usdc`/`.usdz`).
+pub fn is_usd_source(file: str, bytes: [u8]) -> bool {
+    match detect_format(file, bytes) {
+        .Usda | .Usdc | .Usdz => true
+        _ => {
+            let low = ascii_lower(file)
+            low.ends_with(".usd") || low.ends_with(".usda") || low.ends_with(".usdc") || low.ends_with(".usdz")
+        }
+    }
+}
+
+/// Returns true when import `settings` explicitly requests hair groom (`HGRM`) cooking
+/// (`settings.hairGroom == true|{...}`, `settings.groom == true|{...}`, or `settings.kind == "hair"|"groom"`).
+pub fn settings_requests_hair_groom(settings: std.json.Value) -> bool {
+    let kind = ascii_lower(mo_json_str(settings, "kind", ""))
+    if kind == "hair" || kind == "groom" { return true }
+    for key in ["hairGroom", "hair_groom", "groom"] {
+        if settings.get_view(key) is .Some(v) {
+            if v.as_bool() == .Some(true) || v.is_object() { return true }
+        }
+    }
+    false
+}
+
+priv fn apply_hair_groom_json_node(mut cfg: HairGroomCookConfig, node: std.json.Value) {
+    if node.get_view("cvsPerStrand") is .Some(_) {
+        cfg.cvs_per_strand = std.num.clamp(mo_json_u64(node, "cvsPerStrand", cfg.cvs_per_strand.to_u64()).to_u32(), 2u32, HGRM_MAX_CVS)
+    }
+    if node.get_view("cvs_per_strand") is .Some(_) {
+        cfg.cvs_per_strand = std.num.clamp(mo_json_u64(node, "cvs_per_strand", cfg.cvs_per_strand.to_u64()).to_u32(), 2u32, HGRM_MAX_CVS)
+    }
+    if node.get_view("guideStride") is .Some(_) {
+        cfg.guide_stride = std.num.max(mo_json_u64(node, "guideStride", cfg.guide_stride.to_u64()).to_u32(), 1u32)
+    }
+    if node.get_view("guide_stride") is .Some(_) {
+        cfg.guide_stride = std.num.max(mo_json_u64(node, "guide_stride", cfg.guide_stride.to_u64()).to_u32(), 1u32)
+    }
+    if node.get_view("childStrandsPerGuide") is .Some(_) {
+        cfg.child_strands_per_guide = mo_json_u64(node, "childStrandsPerGuide", cfg.child_strands_per_guide.to_u64()).to_u32()
+    }
+    if node.get_view("child_strands_per_guide") is .Some(_) {
+        cfg.child_strands_per_guide = mo_json_u64(node, "child_strands_per_guide", cfg.child_strands_per_guide.to_u64()).to_u32()
+    }
+    if node.get_view("basis") is .Some(_) {
+        let b = ascii_lower(mo_json_str(node, "basis", ""))
+        if b == "linear" {
+            cfg.force_basis = true
+            cfg.basis_override = .Linear
+        } else if b == "catmullrom" || b == "catmull_rom" || b == "catmull-rom" {
+            cfg.force_basis = true
+            cfg.basis_override = .CatmullRom
+        } else if b == "bspline" || b == "b_spline" || b == "b-spline" {
+            cfg.force_basis = true
+            cfg.basis_override = .BSpline
+        } else if b == "bezier" {
+            cfg.force_basis = true
+            cfg.basis_override = .Bezier
+        }
+    }
+    if node.get_view("rootWidth") is .Some(_) { cfg.default_root_width_m = pe_math.f32_max(mo_json_f32(node, "rootWidth", cfg.default_root_width_m), 1.0e-6f32) }
+    if node.get_view("rootWidthM") is .Some(_) { cfg.default_root_width_m = pe_math.f32_max(mo_json_f32(node, "rootWidthM", cfg.default_root_width_m), 1.0e-6f32) }
+    if node.get_view("tipWidth") is .Some(_) { cfg.default_tip_width_m = pe_math.f32_max(mo_json_f32(node, "tipWidth", cfg.default_tip_width_m), 1.0e-6f32) }
+    if node.get_view("tipWidthM") is .Some(_) { cfg.default_tip_width_m = pe_math.f32_max(mo_json_f32(node, "tipWidthM", cfg.default_tip_width_m), 1.0e-6f32) }
+    if node.get_view("clumpStrength") is .Some(_) { cfg.clump_strength = pe_math.f32_clamp(mo_json_f32(node, "clumpStrength", cfg.clump_strength), 0.0f32, 0.95f32) }
+    if node.get_view("clumpRadius") is .Some(_) { cfg.clump_radius_m = pe_math.f32_max(mo_json_f32(node, "clumpRadius", cfg.clump_radius_m), 0.0f32) }
+    if node.get_view("clumpRadiusM") is .Some(_) { cfg.clump_radius_m = pe_math.f32_max(mo_json_f32(node, "clumpRadiusM", cfg.clump_radius_m), 0.0f32) }
+    if node.get_view("frizzAmp") is .Some(_) { cfg.frizz_amp_m = pe_math.f32_max(mo_json_f32(node, "frizzAmp", cfg.frizz_amp_m), 0.0f32) }
+    if node.get_view("frizzAmpM") is .Some(_) { cfg.frizz_amp_m = pe_math.f32_max(mo_json_f32(node, "frizzAmpM", cfg.frizz_amp_m), 0.0f32) }
+    if node.get_view("curlFreq") is .Some(_) { cfg.curl_freq = pe_math.f32_max(mo_json_f32(node, "curlFreq", cfg.curl_freq), 0.0f32) }
+    if node.get_view("scalpRadius") is .Some(_) { cfg.scalp_radius_m = pe_math.f32_clamp(mo_json_f32(node, "scalpRadius", cfg.scalp_radius_m), 0.03f32, 2.0f32) }
+    if node.get_view("scalpRadiusM") is .Some(_) { cfg.scalp_radius_m = pe_math.f32_clamp(mo_json_f32(node, "scalpRadiusM", cfg.scalp_radius_m), 0.03f32, 2.0f32) }
+    if node.get_view("seed") is .Some(_) { cfg.seed = mo_json_u64(node, "seed", cfg.seed.to_u64()).to_u32() }
+    if node.get_view("scalpCenter") is .Some(.List { items }) && items.len() >= 3u64 {
+        cfg.scalp_center_x = mo_val_f32(items[0u64], cfg.scalp_center_x)
+        cfg.scalp_center_y = mo_val_f32(items[1u64], cfg.scalp_center_y)
+        cfg.scalp_center_z = mo_val_f32(items[2u64], cfg.scalp_center_z)
+        cfg.use_explicit_scalp = true
+    }
+}
+
+/// Parses optional `HairGroomCookConfig` overrides from `settings` (top-level or under `hairGroom`/`groom`).
+pub fn parse_hair_groom_cook_config(settings: std.json.Value) -> HairGroomCookConfig {
+    let cfg = HairGroomCookConfig.default()
+    apply_hair_groom_json_node(mut cfg, settings)
+    for key in ["hairGroom", "hair_groom", "groom"] {
+        if settings.get_view(key) is .Some(sub) && sub.is_object() {
+            apply_hair_groom_json_node(mut cfg, sub.to_owned())
+        }
+    }
+    cfg
+}
+
+/// Determines whether `(file, bytes, settings)` should dispatch to the `HGRM` hair groom cooker
+/// instead of the polygonal `VMD1` model pipeline:
+/// - Alembic `.abc` with `ICurves` (when explicit `hairGroom`/`groom` OR when no `IPolyMesh` exists)
+/// - OpenUSD `.usda`/`.usdc`/`.usdz` with `def BasisCurves` (when explicit `hairGroom`/`groom` OR when no `Mesh` exists)
+pub fn is_hair_groom_source(
+    file: str,
+    bytes: [u8],
+    settings: std.json.Value,
+    limits: ImportLimits,
+) -> bool {
+    let explicit = settings_requests_hair_groom(settings)
+    if is_alembic_source(file, bytes) {
+        return match try parse_alembic_ogawa(bytes, limits) {
+            .Ok(arch) => !arch.curves.is_empty() && (explicit || arch.meshes.is_empty())
+            .Err(_) => explicit
+        }
+    }
+    if is_usd_source(file, bytes) {
+        // Fast path: skip BasisCurves parsing for plain ASCII `.usda` meshes without `"BasisCurves"`.
+        let is_binary_usd = bytes_starts_with_str(bytes, "PXR-USDC")
+            || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8])
+        if !explicit && !is_binary_usd {
+            let txt = std.text.from_utf8_lossy(bytes)
+            if !txt.contains("BasisCurves") { return false }
+        }
+        return match try parse_usd_basis_curves(file, bytes, limits) {
+            .Ok(curves) => {
+                if curves.is_empty() { return false }
+                if explicit { return true }
+                match try parse_usd_scene(file, bytes, limits) {
+                    .Ok(sc) => sc.meshes.is_empty()
+                    .Err(_) => true
+                }
+            }
+            .Err(_) => false
+        }
+    }
+    false
+}

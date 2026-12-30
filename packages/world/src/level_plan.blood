@@ -31,6 +31,10 @@ pub struct LevelScene {
     /// The camera that the level opens with. Without one it is the first that the level has.
     pub camera: Option<str>
     pub terrain_json: Option<str> = .None
+    /// Complete environment for this discrete scene, resolved on entry.
+    pub environment_json: Option<str> = .None
+    /// World-space translation of shared actor roots when this level opens.
+    pub shared_translation: [f32; 3] = [0.0f32; 3]
 }
 
 pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
@@ -42,6 +46,8 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
             roots: s.roots.clone()
             tags: s.tags.clone()
             terrain_json: match s.terrain_json { .Some(t) => .Some(t.clone()), .None => .None }
+            environment_json: match s.environment_json { .Some(e) => .Some(e.clone()), .None => .None }
+            shared_translation: s.shared_translation
             camera: match s.camera { .Some(c) => .Some(c.clone()), .None => .None }
         })
     }
@@ -76,6 +82,8 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
     for (id, v) in move scenes {
         let .Some(s) = Fields.of(move v, "${f.path}.scenes.${id}", mut f.found) else { continue }
         p.scenes.push(LevelScene { id: move id, roots: s.texts("roots"), tags: s.texts("tags"), camera: s.maybe_text("camera"),
+            environment_json: match move s.maybe("environment") { .Some(e) => .Some(e.encode()), .None => .None },
+            shared_translation: s.triple("sharedTranslation", [0.0f32; 3]),
             terrain_json: match move s.maybe("terrain") { .Some(t) => .Some(t.encode()), .None => .None } })
         s.leave(mut f.found)
     }
@@ -220,6 +228,60 @@ pub fn Project.opening_entities(p: Project) -> Result<Vec<u64>, str> {
     let all = Vec.with_capacity<u64>(p.scene.entities.len())
     for i in 0u64..p.scene.entities.len() { all.push(i) }
     .Ok(move all)
+}
+
+/// Select a discrete opening on a private launch copy, before constructing
+/// the run. Ordinary roots omitted by the author belong to the original
+/// opening. Make those assignments explicit before changing the entry.
+/// A rejected selection must leave the running project intact.
+pub fn Project.select_opening_level(mut p: Project, id: str) -> Result<(), str> {
+    let .Some(play) = p.game.play else { return .Err("no levels in this game") }
+    let .Some(plan) = play.levels else { return .Err("no levels in this game") }
+    if id == plan.initial { return .Ok(()) }
+    if plan.streamed { return .Err("a streamed world must open at its authored origin") }
+    let _ = p.level_entities(plan, id)?
+    let places = std.Map.new<str,u64>()
+    for i in 0u64..p.scene.entities.len() {
+        let _ = places.insert(p.scene.entities[i].id.clone(), i)
+    }
+    let (_, owned) = p.named_roots(plan, places)?
+    let next = plan.clone_plan()
+    for i in 0u64..plan.scenes.len() {
+        if plan.scenes[i].id != plan.initial { continue }
+        for k in 0u64..p.scene.entities.len() {
+            let e = p.scene.entities[k]
+            if !owned[k] && e.parent is .None { next.scenes[i].roots.push(e.id.clone()) }
+        }
+        break
+    }
+    next.initial = id.clone()
+    if p.game.play.take() is .Some(updated) {
+        updated.levels = .Some(move next)
+        p.game.play = .Some(move updated)
+    }
+    .Ok(())
+}
+
+/// Resolve once per entry. Every descendant uses the same translation
+/// as its root. The authored project stays untouched on retries and visits.
+struct SharedPlacement {
+    delta: [f32; 3] = [0.0f32; 3]
+    owners: Vec<str> = []
+}
+
+fn Project.shared_placement(p: Project, level: str) -> Result<SharedPlacement, str> {
+    if p.game.play is .Some(play) && play.levels is .Some(plan) && !plan.streamed && !plan.shared.is_empty() {
+        for scene in plan.scenes {
+            if scene.id == level && scene.shared_translation != [0.0f32; 3] {
+                return .Ok(SharedPlacement { delta: scene.shared_translation, owners: p.level_owners(plan)? })
+            }
+        }
+    }
+    .Ok(SharedPlacement {})
+}
+
+fn SharedPlacement.offset(s: SharedPlacement, index: u64) -> [f32; 3] {
+    if index < s.owners.len() && s.owners[index].is_empty() { s.delta } else { [0.0f32; 3] }
 }
 
 /// The same for any level of a plan.

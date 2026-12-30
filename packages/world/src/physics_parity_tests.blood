@@ -94,6 +94,33 @@ test "ccd stops fast dynamic ball at thin wall while non-ccd tunnels through" {
     assert np.translation[0u64] > 2.0f32
 }
 
+test "ccd saturated ricochet stays contained while other bodies keep moving" {
+    let terrain = parity_flat_terrain()
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    w.config.substeps = 1u8
+    // A 10 mm free path gives hundreds of elastic impacts per tick.
+    let wall = parity_box(.Static, 0.025f32, 0.5f32, 0.5f32)
+    wall.restitution = 1.0f32
+    assert w.insert("left", wall, [-0.08f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("right", wall, [0.08f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let ball = parity_sphere(.Dynamic, 0.05f32)
+    ball.ccd = true
+    ball.restitution = 1.0f32
+    ball.velocity = [200.0f32, 0.0f32, 0.0f32]
+    assert w.insert("ball", ball, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    ball.velocity = [6.0f32, 0.0f32, 0.0f32]
+    assert w.insert("free", ball, [0.0f32, 3.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for _ in 0u64..4u64 {
+        assert w.step(terrain, 0.0f32) is .Ok(_)
+        let .Some(p) = w.pose("ball") else { assert false; return }
+        assert std.f32.abs(p.translation[0]) < 0.0051f32
+        assert std.f32.abs(p.velocity[0]) > 190.0f32
+    }
+    let .Some(free) = w.pose("free") else { assert false; return }
+    assert std.f32.abs(free.translation[0] - 0.4f32) < 0.01f32
+}
+
 test "ccd impact uses exact margins only for participating pairs" {
     let w = Physics.default()
     w.config.gravity = [0.0f32, 0.0f32, 0.0f32]

@@ -1648,6 +1648,20 @@ priv fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], 
     change
 }
 
+/// Color groups store rows with local (0, 1) indices. Read the two
+/// post-drift tensors from the group's original island pair.
+@deterministic
+priv fn JointColorBatch.refresh_hinges(mut b: JointColorBatch, moving: [SolverBody]) {
+    for g in 0u64..b.active {
+        let p = b.groups[g].pair
+        let a: view SolverBody = moving[p.a.to_u64()]
+        let other: view SolverBody = moving[p.b.to_u64()]
+        for i in 0u64..b.groups[g].rows.len() {
+            b.groups[g].rows[i].refresh_hinge(a, other)
+        }
+    }
+}
+
 @deterministic
 priv fn JointColorBatch.commit(b: JointColorBatch, mut states: [JointState]) {
     for g in 0u64..b.active {
@@ -2249,6 +2263,10 @@ priv fn solve_large_island(
         // 5. Bias-free velocity relaxation
         if has_joint_rows {
             if use_colored_joints {
+                for c in 0u64..active_j_colors {
+                    joint_batches[c].refresh_hinges(moving.view_of())
+                }
+                joint_overflow.refresh_hinges(moving.view_of())
                 for _ in 0u64..joint_passes.relax {
                     let _ = joint_overflow.sweep(mut moving.slice_mut(0u64, nm), inv_h, false, false, false)
                     let c = active_j_colors
@@ -2420,14 +2438,20 @@ priv fn find_cached_manifold_subset(
 
 /// Plans the walks that were asked for. The answer has the places of those bodies and their ways.
 priv fn plan_character_moves(mut w: Physics, terrain: Terrain, is_partial: bool, mut mover_globals: Vec<u32>) -> Result<Vec<Movement>, str> {
+    if w.controller_body_count == 0u64 { return .Ok(Vec.new<Movement>()) }
     let requests = Vec.new<CharacterMove>()
     let count = if is_partial { w.sleep_groups.view().active_bodies.len() } else { w.entries.len() }
+    let remaining = w.controller_body_count
     for k in 0u64..count {
         let at = if is_partial { w.sleep_groups.view().active_bodies[k] } else { k.to_u32() }
-        if !w.entries[at.to_u64()].view().pose.enabled { continue }
-        if w.entries[at.to_u64()].view().controller is .Some(request) {
-            mover_globals.push(at)
-            requests.push(request)
+        let e: view BodyEntry = w.entries[at.to_u64()].view()
+        if e.controller is .Some(request) {
+            if e.pose.enabled {
+                mover_globals.push(at)
+                requests.push(request)
+            }
+            remaining -= 1u64
+            if remaining == 0u64 { break }
         }
     }
     if mover_globals.is_empty() { return .Ok(Vec.new<Movement>()) }
@@ -4618,8 +4642,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         }
         // Most bodies in the solve are walls that nobody pushes. They stay shared.
         if w.entries[gi].view().has_requests() {
-            let own = w.entries[gi].edit()
-            own[0u64].drop_requests()
+            w.drop_entry_requests(gi)
         }
     }
 

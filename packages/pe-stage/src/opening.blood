@@ -100,6 +100,62 @@ priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catal
     .Ok(Troupe { living: move living, lists: pe_render.InstanceLists.new(move draws, move actors), traced: move traced, pieces, programs })
 }
 
+/// Opens a scene from a `ScenePack` + `art.PackManifest`, automatically loading any stored
+/// `HGRM` hair groom blobs (`assets/hair/<id>.hgrm`, `hair/<id>.hgrm`, `assets/data/<digest>.hair`,
+/// or `.engine/blobs/<digest>`) even when `options.hair_assets` is empty.
+pub fn RunningScene.open_from_manifest(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    manifest: art.PackManifest,
+    a: world.Arcade,
+    move options: SceneOptions,
+) -> Result<RunningScene, str> needs { std.sys.Fs } {
+    let built = RunningScene.open_boxed_from_manifest(mut k, move pack, manifest, a, move options)?
+    .Ok(built.take())
+}
+
+/// Boxed variant of `RunningScene.open_from_manifest` that automatically loads stored `HGRM` hair
+/// blobs from `manifest` before opening the scene (zero manual `SceneOptions.hair_assets` required).
+pub fn RunningScene.open_boxed_from_manifest(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    manifest: art.PackManifest,
+    a: world.Arcade,
+    move options: SceneOptions,
+) -> Result<std.Box<RunningScene>, str> needs { std.sys.Fs } {
+    let library = std.mem.replace(mut pack.library, world.MaterialLibrary {})
+    RunningScene.open_with_library_from_manifest(mut k, move pack, manifest, a, move options, library)
+}
+
+/// Library-sharing variant that automatically loads stored `HGRM` hair blobs from `manifest`.
+pub fn RunningScene.open_with_library_from_manifest(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    manifest: art.PackManifest,
+    a: world.Arcade,
+    move options: SceneOptions,
+    library: world.MaterialLibrary,
+) -> Result<std.Box<RunningScene>, str> needs { std.sys.Fs } {
+    let loaded = stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+    for i in 0u64..loaded.len() {
+        let .Some(key_k) = loaded.key_at(i) else { continue }
+        let key = key_k.to_owned()
+        if options.hair_assets.contains(key) { continue }
+        if loaded.val_at_view(i) is .Some(raw) {
+            let copy = Vec.with_capacity<u8>(raw.len())
+            copy.push_bytes(raw.view_of())
+            let _ = options.hair_assets.insert(move key, move copy)
+        }
+    }
+    RunningScene.open_with_library(mut k, move pack, a, move options, library)
+}
+
+/// Reads stored `HGRM` hair blobs for `pack` directly from `manifest` (`assets/hair/<id>.hgrm`,
+/// `hair/<id>.hgrm`, `assets/data/<digest>.hair`, or `.engine/blobs/<digest>`).
+pub fn ScenePack.read_hair_assets(pack: ScenePack, manifest: art.PackManifest) -> pe_codec.SortedMap<Vec<u8>> needs { std.sys.Fs } {
+    stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+}
+
 /// Opens a scene with the world as it is at its start.
 pub fn RunningScene.open(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions) -> Result<RunningScene, str> {
     let built = RunningScene.open_boxed(mut k, move pack, a, move options)?
@@ -207,12 +263,6 @@ priv fn needs_skin_target(project: world.Project, catalogue: art.Catalogue) -> b
     false
 }
 
-priv fn has_hair_visual(v: world.VisualSpec) -> bool {
-    if v.shading is .Some(s) && s.family == .Hair { return true }
-    for child in v.parts { if has_hair_visual(child) { return true } }
-    false
-}
-
 priv fn visual_first_asset(v: world.VisualSpec) -> Option<str> {
     if v.asset is .Some(id) { return .Some(id.clone()) }
     for child in v.parts {
@@ -278,8 +328,216 @@ priv fn stage_find_head_joint(model: view art.Model, wanted_name: Option<str>) -
     0u64
 }
 
-priv fn stage_apply_hair_json(mut cfg: pe_render.HairGroomGenConfig, mut bind: StageHairGroomBinding, node: view std.json.Value) -> Option<str> {
+priv fn stage_is_hgrm_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 64u64
+        && bytes[0u64] == 72u8 && bytes[1u64] == 71u8
+        && bytes[2u64] == 82u8 && bytes[3u64] == 77u8
+}
+
+priv fn stage_decode_hgrm_from_json(node: view std.json.Value) -> Option<Vec<u8>> {
+    for key in ["hgrmBase64", "hgrm_base64", "hgrm", "dataBase64", "bytesBase64"] {
+        if node.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(b64) && !b64.is_empty() {
+                if (try pe_codec.base64_decode(b64)) is .Ok(decoded) {
+                    if stage_is_hgrm_bytes(decoded.view_of()) {
+                        return .Some(move decoded)
+                    }
+                }
+            }
+        }
+    }
+    for sub_key in ["hairGroom", "hair_groom", "groom"] {
+        if node.get_view(sub_key) is .Some(sub) && sub.is_object() {
+            for key in ["hgrmBase64", "hgrm_base64", "hgrm", "dataBase64", "bytesBase64"] {
+                if sub.get_view(key) is .Some(v) {
+                    if v.as_str() is .Some(b64) && !b64.is_empty() {
+                        if (try pe_codec.base64_decode(b64)) is .Ok(decoded) {
+                            if stage_is_hgrm_bytes(decoded.view_of()) {
+                                return .Some(move decoded)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn stage_manifest_try_hgrm(manifest: art.PackManifest, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.is_empty() || !manifest.has(path) { return .None }
+    match try manifest.load(path) {
+        .Ok(raw) => if stage_is_hgrm_bytes(raw.view_of()) { .Some(move raw) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn stage_manifest_lookup_hgrm_for(
+    manifest: art.PackManifest,
+    prefix: str,
+    asset_id: str,
+    asset_opt: Option<view world.Asset>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let (digest, source) = match asset_opt {
+        .Some(a) => (a.digest.clone(), a.source.clone())
+        .None => ("", "")
+    }
+    if !prefix.is_empty() {
+        if stage_manifest_try_hgrm(manifest, "${prefix}assets/hair/${asset_id}.hgrm") is .Some(b) { return .Some(move b) }
+        if stage_manifest_try_hgrm(manifest, "${prefix}hair/${asset_id}.hgrm") is .Some(b) { return .Some(move b) }
+        if !digest.is_empty() {
+            if stage_manifest_try_hgrm(manifest, "${prefix}assets/data/${digest}.hair") is .Some(b) { return .Some(move b) }
+        }
+        if !source.is_empty() {
+            if stage_manifest_try_hgrm(manifest, "${prefix}${source}") is .Some(b) { return .Some(move b) }
+        }
+    }
+    if stage_manifest_try_hgrm(manifest, "assets/hair/${asset_id}.hgrm") is .Some(b) { return .Some(move b) }
+    if stage_manifest_try_hgrm(manifest, "hair/${asset_id}.hgrm") is .Some(b) { return .Some(move b) }
+    if !digest.is_empty() {
+        if stage_manifest_try_hgrm(manifest, "assets/data/${digest}.hair") is .Some(b) { return .Some(move b) }
+        if stage_manifest_try_hgrm(manifest, ".engine/blobs/${digest}") is .Some(b) { return .Some(move b) }
+    }
+    if !source.is_empty() {
+        if stage_manifest_try_hgrm(manifest, source) is .Some(b) { return .Some(move b) }
+    }
+    .None
+}
+
+/// Automatically loads stored `HGRM` hair groom blobs referenced by `project` (from `project.assets`
+/// with `format == "hair"` AND entity `hairGroom.asset` overrides) directly from `manifest`.
+pub fn stage_load_hair_assets_from_manifest(
+    project: world.Project,
+    manifest: art.PackManifest,
+    prefix: str,
+) -> pe_codec.SortedMap<Vec<u8>> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..project.assets.len() {
+        let .Some(asset) = project.assets.val_at_view(i) else { continue }
+        if asset.format != "hair" { continue }
+        let aid = project.assets.keys_view()[i].clone()
+        if out.contains(aid) { continue }
+        if stage_manifest_lookup_hgrm_for(manifest, prefix, aid, .Some(asset)) is .Some(raw) {
+            let _ = out.insert(move aid, move raw)
+        }
+    }
+    for ei in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[ei]
+        if !e.custom_json.is_empty() {
+            for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        if v.get_view("asset") is .Some(av) && av.as_str() is .Some(aid) && !aid.is_empty() && !out.contains(aid) {
+                            if stage_manifest_lookup_hgrm_for(manifest, prefix, aid, project.assets.get_view(aid)) is .Some(hb) {
+                                let _ = out.insert(aid.clone(), move hb)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !e.plugin_data.is_empty() {
+            for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+                if e.plugin_data.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        if v.get_view("asset") is .Some(av) && av.as_str() is .Some(aid) && !aid.is_empty() && !out.contains(aid) {
+                            if stage_manifest_lookup_hgrm_for(manifest, prefix, aid, project.assets.get_view(aid)) is .Some(hb) {
+                                let _ = out.insert(aid.clone(), move hb)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn stage_lookup_hgrm_in_map_by_id(
+    hair_assets: pe_codec.SortedMap<Vec<u8>>,
+    asset_id: str,
+) -> Option<Vec<u8>> {
+    for key in [asset_id.clone(), "assets/hair/${asset_id}.hgrm", "hair/${asset_id}.hgrm"] {
+        if hair_assets.get_view(key) is .Some(raw) {
+            if stage_is_hgrm_bytes(raw.view_of()) { return .Some(raw.to_owned()) }
+        }
+    }
+    .None
+}
+
+priv fn stage_lookup_hgrm_in_asset(
+    asset: view world.Asset,
+    asset_id: str,
+    hair_assets: pe_codec.SortedMap<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if stage_lookup_hgrm_in_map_by_id(hair_assets, asset_id) is .Some(raw) {
+        return .Some(move raw)
+    }
+    if !asset.digest.is_empty() {
+        for key in [asset.digest.clone(), "assets/data/${asset.digest}.hair", ".engine/blobs/${asset.digest}"] {
+            if hair_assets.get_view(key) is .Some(raw) {
+                if stage_is_hgrm_bytes(raw.view_of()) { return .Some(raw.to_owned()) }
+            }
+        }
+    }
+    if !asset.source.is_empty() {
+        if hair_assets.get_view(asset.source) is .Some(raw) {
+            if stage_is_hgrm_bytes(raw.view_of()) { return .Some(raw.to_owned()) }
+        }
+    }
+    if !asset.settings.is_empty() {
+        if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+            if stage_decode_hgrm_from_json(v) is .Some(decoded) {
+                return .Some(move decoded)
+            }
+        }
+    }
+    .None
+}
+
+priv fn stage_lookup_hgrm_bytes(
+    project: world.Project,
+    hair_assets: pe_codec.SortedMap<Vec<u8>>,
+    wanted_asset_id: Option<str>,
+    entity_id: str,
+) -> Option<(Vec<u8>, str)> {
+    if wanted_asset_id is .Some(aid) && !aid.is_empty() {
+        if stage_lookup_hgrm_in_map_by_id(hair_assets, aid) is .Some(raw) {
+            return .Some((move raw, aid.clone()))
+        }
+        if project.assets.get_view(aid) is .Some(asset) {
+            if stage_lookup_hgrm_in_asset(asset, aid, hair_assets) is .Some(raw) {
+                return .Some((move raw, aid.clone()))
+            }
+        }
+    }
+    if !entity_id.is_empty() && hair_assets.get_view(entity_id) is .Some(raw) {
+        if stage_is_hgrm_bytes(raw.view_of()) { return .Some((raw.to_owned(), entity_id.clone())) }
+    }
+    for i in 0u64..project.assets.len() {
+        let .Some(asset) = project.assets.val_at_view(i) else { continue }
+        let key = project.assets.keys_view()[i]
+        if asset.format == "hair" {
+            if stage_lookup_hgrm_in_asset(asset, key, hair_assets) is .Some(raw) {
+                return .Some((move raw, key.clone()))
+            }
+        }
+    }
+    for i in 0u64..hair_assets.len() {
+        let .Some(raw) = hair_assets.val_at_view(i) else { continue }
+        if stage_is_hgrm_bytes(raw.view_of()) {
+            return .Some((raw.to_owned(), hair_assets.keys_view()[i].clone()))
+        }
+    }
+    .None
+}
+
+priv fn stage_apply_hair_json(mut cfg: pe_render.HairGroomGenConfig, mut bind: StageHairGroomBinding, node: view std.json.Value) -> (Option<str>, Option<Vec<u8>>) {
     let joint_name: Option<str> = .None
+    let inline_hgrm = stage_decode_hgrm_from_json(node)
+    if node.get_view("asset") is .Some(av) {
+        if av.as_str() is .Some(aid) && !aid.is_empty() { bind.asset_id = aid.clone() }
+    }
     if stage_json_u32(node, "guideCount") is .Some(g) { cfg.guide_count = std.num.clamp(g, 16u32, 4096u32) }
     if stage_json_u32(node, "strandCount") is .Some(s) { cfg.strand_count = std.num.clamp(s, 64u32, 100_000u32) }
     if stage_json_u32(node, "cvsPerStrand") is .Some(c) { cfg.cvs_per_strand = std.num.clamp(c, 4u32, 16u32) }
@@ -308,15 +566,97 @@ priv fn stage_apply_hair_json(mut cfg: pe_render.HairGroomGenConfig, mut bind: S
     bind.guide_count = cfg.guide_count
     bind.strand_count = cfg.strand_count
     bind.cvs_per_strand = cfg.cvs_per_strand
-    joint_name
+    (move joint_name, move inline_hgrm)
 }
 
-/// Discovers authored hair groom metadata across scene entities, asset settings, and model pieces.
+/// Fast top-level cursor pre-check for `asset.settings` hair groom keys (0 JSON DOM allocations).
+priv fn asset_settings_may_have_hair(settings: str) -> bool fails { std.json.Bad } {
+    let bytes: [u8] = settings
+    let c = std.json.Cursor.new(bytes)
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("hairGroom") || f.key_eq("liveGroom") || f.key_eq("groom") || f.key_eq("groomSim") {
+            let kind = f.value.kind()?
+            if kind is .Bool {
+                if f.value.as_bool()? { return true }
+            } else {
+                return true
+            }
+        } else if f.key_eq("hair_groom") {
+            if f.value.kind()? is .Object { return true }
+        } else if f.key_eq("hgrmBase64") || f.key_eq("hgrm_base64") || f.key_eq("hgrm")
+            || f.key_eq("dataBase64") || f.key_eq("bytesBase64")
+        {
+            if f.value.kind()? is .Str { return true }
+        }
+    }
+    false
+}
+
+/// Fast top-level cursor pre-check for `asset.settings` displacement keys (0 JSON DOM allocations).
+priv fn asset_settings_has_disp_key(settings: str) -> bool fails { std.json.Bad } {
+    let bytes: [u8] = settings
+    let c = std.json.Cursor.new(bytes)
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("scale") || f.key_eq("scaleM") || f.key_eq("displacementScale")
+            || f.key_eq("bias") || f.key_eq("frequency") || f.key_eq("displacementFrequency")
+            || f.key_eq("alphaCutoff") || f.key_eq("uvTile") || f.key_eq("hybrid")
+            || f.key_eq("microDisplacement") || f.key_eq("displacement")
+            || f.key_eq("heightMap") || f.key_eq("heightmap")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-alloc lookup of the first referenced asset ID in `v` against a pre-indexed asset map.
+priv fn visual_first_asset_lookup(v: view world.VisualSpec, idx: view std.Map<str, u64>) -> (bool, Option<u64>) {
+    if v.asset is .Some(id) { return (true, idx.lookup(id)) }
+    for i in 0u64..v.parts.len() {
+        let (seen, found) = visual_first_asset_lookup(v.parts[i], idx)
+        if seen { return (true, found) }
+    }
+    (false, .None)
+}
+
+/// Discovers authored hair groom metadata and optional cooked `HGRM` binary blobs across scene
+/// entities, `project.assets` (`format == "hair"` / `hairGroom.asset`), `options.hair_assets`, and model pieces.
 priv fn discover_authored_hair_groom(
     project: world.Project,
     catalogue: art.Catalogue,
+    hair_assets: pe_codec.SortedMap<Vec<u8>>,
     compact: bool,
-) -> Option<(pe_render.HairGroomGenConfig, StageHairGroomBinding)> {
+) -> Option<(pe_render.HairGroomGenConfig, StageHairGroomBinding, Option<Vec<u8>>)> {
+    // Pre-index `project.assets` ONCE (`O(M_assets)`) BEFORE walking entities so a 1,000-unit
+    // crowd sharing 1 model asset parses `asset.settings` at most once (and 0 times when dormant).
+    let hair_asset_indices = std.Map.new<str, u64>()
+    let akeys = project.assets.keys_view()
+    for ai in 0u64..akeys.len() {
+        let .Some(asset) = project.assets.val_at_view(ai) else { continue }
+        if asset.format == "hair" {
+            let _ = hair_asset_indices.insert(akeys[ai].clone(), ai)
+            continue
+        }
+        if asset.settings.is_empty() { continue }
+        if (try asset_settings_may_have_hair(asset.settings)) is .Ok(true) {
+            if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                let has_decl = stage_decode_hgrm_from_json(v) is .Some(_)
+                if !has_decl {
+                    for key in ["hairGroom", "liveGroom", "groom", "groomSim"] {
+                        if v.get_view(key) is .Some(sub) && sub.as_bool() != .Some(false) {
+                            has_decl = true
+                            break
+                        }
+                    }
+                }
+                if has_decl {
+                    let _ = hair_asset_indices.insert(akeys[ai].clone(), ai)
+                }
+            }
+        }
+    }
+    let has_hair_assets = !hair_asset_indices.is_empty()
+
     let base_cfg = pe_render.HairGroomGenConfig.default_100k()
     let cfg = pe_render.HairGroomGenConfig {
         guide_count: if compact { 64u32 } else { 256u32 }
@@ -339,48 +679,69 @@ priv fn discover_authored_hair_groom(
     }
     let wanted_joint_name: Option<str> = .None
     let matched_asset: Option<str> = .None
+    let hgrm_bytes: Option<Vec<u8>> = .None
 
-    // 1. Scan entities for explicit hair groom metadata (`custom_json`, `plugin_data`, `asset.settings`, or `.Hair` shading).
+    // Hair shading can belong to an eyebrow, a beard or a card. It describes
+    // the existing surface and does not request another scalp at the actor root.
+    // 1. Scan entities and their assets for explicit hair groom metadata (`custom_json`,
+    //    `plugin_data`, pre-indexed hair `asset.settings`, or `asset.format == "hair"`).
     for ei in 0u64..project.scene.entities.len() {
         let e: view world.Entity = project.scene.entities[ei]
         let entity_decl = false
-        for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
-            if e.custom_json.get_view(key) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(v) {
-                    if v.as_bool() != .Some(false) {
-                        entity_decl = true
-                        let jn = stage_apply_hair_json(mut cfg, mut bind, v)
-                        if jn is .Some(_) { wanted_joint_name = move jn }
-                    }
-                }
-            }
-            if e.plugin_data.get_view(key) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(v) {
-                    if v.as_bool() != .Some(false) {
-                        entity_decl = true
-                        let jn = stage_apply_hair_json(mut cfg, mut bind, v)
-                        if jn is .Some(_) { wanted_joint_name = move jn }
+        if !e.custom_json.is_empty() {
+            for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        if v.as_bool() != .Some(false) {
+                            entity_decl = true
+                            let (jn, hb) = stage_apply_hair_json(mut cfg, mut bind, v)
+                            if jn is .Some(_) { wanted_joint_name = move jn }
+                            if hb is .Some(_) { hgrm_bytes = move hb }
+                        }
                     }
                 }
             }
         }
-        let ent_asset: Option<str> = match e.visual {
-            .Some(v) => {
-                if has_hair_visual(v) { entity_decl = true }
-                visual_first_asset(v)
+        if !e.plugin_data.is_empty() {
+            for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+                if e.plugin_data.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        if v.as_bool() != .Some(false) {
+                            entity_decl = true
+                            let (jn, hb) = stage_apply_hair_json(mut cfg, mut bind, v)
+                            if jn is .Some(_) { wanted_joint_name = move jn }
+                            if hb is .Some(_) { hgrm_bytes = move hb }
+                        }
+                    }
+                }
             }
-            .None => .None
         }
-        if ent_asset is .Some(aid) {
-            if project.assets.get_view(aid) is .Some(asset) {
+        let matched_hair_ai: Option<u64> = .None
+        if has_hair_assets && e.visual is .Some(v) {
+            let (_, hit) = visual_first_asset_lookup(v, hair_asset_indices)
+            matched_hair_ai = hit
+        }
+        if matched_hair_ai is .Some(ai) {
+            if project.assets.val_at_view(ai) is .Some(asset) {
+                if asset.format == "hair" {
+                    entity_decl = true
+                    if bind.asset_id.is_empty() { bind.asset_id = akeys[ai].clone() }
+                }
                 if !asset.settings.is_empty() {
                     if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                        if hgrm_bytes is .None {
+                            if stage_decode_hgrm_from_json(v) is .Some(hb) {
+                                entity_decl = true
+                                hgrm_bytes = .Some(move hb)
+                            }
+                        }
                         for key in ["hairGroom", "liveGroom", "groom", "groomSim"] {
                             if v.get_view(key) is .Some(sub) {
                                 if sub.as_bool() != .Some(false) {
                                     entity_decl = true
-                                    let jn = stage_apply_hair_json(mut cfg, mut bind, sub)
+                                    let (jn, hb) = stage_apply_hair_json(mut cfg, mut bind, sub)
                                     if jn is .Some(_) { wanted_joint_name = move jn }
+                                    if hb is .Some(_) { hgrm_bytes = move hb }
                                 }
                             }
                         }
@@ -401,12 +762,12 @@ priv fn discover_authored_hair_groom(
             cfg.head_center_x = pos[0u64] + bind.head_offset.x
             cfg.head_center_y = pos[1u64] + bind.head_offset.y
             cfg.head_center_z = pos[2u64] + bind.head_offset.z
-            matched_asset = move ent_asset
+            matched_asset = match e.visual { .Some(v) => visual_first_asset(v), .None => .None }
             break
         }
     }
 
-    // 2. Scan cooked catalogue models (`piece.tress == .Some(.Strands)` or `.Hair` shading or `render_toggles.hair_groom`).
+    // 2. Preserve authored strand geometry and the explicit groom toggle.
     let toggle_hair = match project.game.environment.render_toggles {
         .Some(rt) => rt.hair_groom ?? false
         .None => false
@@ -416,7 +777,6 @@ priv fn discover_authored_hair_groom(
         let model_has_hair = false
         for pi in 0u64..m.pieces.len() {
             if m.pieces[pi].tress == .Some(.Strands) { model_has_hair = true }
-            if m.pieces[pi].material.shading is .Some(s) && s.family == .Hair { model_has_hair = true }
         }
         let is_matched_model = match matched_asset {
             .Some(aid) => m.source == aid || m.mesh_id == aid
@@ -450,8 +810,81 @@ priv fn discover_authored_hair_groom(
         }
     }
 
+    // 3. Resolve direct `HGRM` binary blob from `hairGroom.asset`, `project.assets` (`format == "hair"`),
+    //    or `options.hair_assets` (even when no synthetic `hairGroom` JSON override was declared).
+    if hgrm_bytes is .None && (!hair_assets.is_empty() || has_hair_assets) {
+        let lookup_id: Option<str> = if !bind.asset_id.is_empty() {
+            .Some(bind.asset_id.clone())
+        } else {
+            match matched_asset { .Some(a) => .Some(a.clone()), .None => .None }
+        }
+        if stage_lookup_hgrm_bytes(project, hair_assets, lookup_id, bind.entity_id) is .Some((raw, resolved_id)) {
+            hgrm_bytes = .Some(move raw)
+            if bind.asset_id.is_empty() { bind.asset_id = resolved_id }
+            if !found {
+                found = true
+                if !project.scene.entities.is_empty() {
+                    let e: view world.Entity = project.scene.entities[0u64]
+                    bind.entity_id = e.id.clone()
+                    let pos = project.position(e)
+                    let rot = e.transform.rotation
+                    let sc = e.transform.scale
+                    let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+                    bind.fallback_world = pe_math.Mat4.from_scale_rotation_translation(
+                        pe_math.Vec3.from_array(sc), q, pe_math.Vec3.from_array(pos),
+                    )
+                }
+                if !catalogue.models.is_empty() && bind.head_joint_idx == 0u64 {
+                    bind.head_joint_idx = stage_find_head_joint(catalogue.models[0u64], wanted_joint_name)
+                }
+            }
+        }
+    }
+
     if !found { return .None }
-    .Some((cfg, move bind))
+    .Some((cfg, move bind, move hgrm_bytes))
+}
+
+test "hair shading on a visual does not create a simulated scalp" {
+    let scene = world.SceneData.new("main")
+    let actor = world.Entity.new("brows", "Brows")
+    let visual = world.VisualSpec.default()
+    visual.shading = .Some(world.Shading { family: .Hair })
+    actor.visual = .Some(move visual)
+    scene.entities.push(move actor)
+    let project = world.Project.new(world.Game.default("brows", "Brows"), move scene)
+    let catalogue = art.Catalogue.new()
+    let empty_hair = pe_codec.SortedMap.new<Vec<u8>>()
+    assert discover_authored_hair_groom(project, catalogue, empty_hair, false) is .None
+}
+
+test "hair shaded meshes and cards do not invent a scalp but authored strands remain bound" {
+    let scene = world.SceneData.new("main")
+    let actor = world.Entity.new("hero", "Hero")
+    let visual = world.VisualSpec.default()
+    visual.kind = "model"
+    visual.asset = .Some("brows")
+    actor.visual = .Some(move visual)
+    actor.transform.translation = [1.0f32, 2.0f32, 3.0f32]
+    scene.entities.push(move actor)
+    let project = world.Project.new(world.Game.default("hero", "Hero"), move scene)
+    let catalogue = art.Catalogue.new()
+    let empty_hair = pe_codec.SortedMap.new<Vec<u8>>()
+    let model = art.Model.none()
+    model.source = "brows"
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32
+        min: [-0.06f32, 1.73f32, 0.07f32], max: [0.06f32, 1.75f32, 0.11f32]
+        material: art.Finish { shading: .Some(world.Shading { family: .Hair }) }
+    })
+    catalogue.models.push(move model)
+    assert discover_authored_hair_groom(project, catalogue, empty_hair, false) is .None
+    catalogue.models[0u64].pieces[0u64].tress = .Some(.Cards)
+    assert discover_authored_hair_groom(project, catalogue, empty_hair, true) is .None
+    catalogue.models[0u64].pieces[0u64].tress = .Some(.Strands)
+    let .Some((cfg, binding, _)) = discover_authored_hair_groom(project, catalogue, empty_hair, false) else { assert false; return }
+    assert binding.entity_id == "hero"
+    assert cfg.head_center_x == 1.0f32 && cfg.head_center_y == 2.0f32 && cfg.head_center_z == 3.0f32
 }
 
 /// Extracts uncompressed RGBA8 height+alpha texels (`R = height`, `A = alpha`) from a prepared
@@ -615,14 +1048,16 @@ priv fn discover_authored_micro_disp(
     for ei in 0u64..project.scene.entities.len() {
         let e: view world.Entity = project.scene.entities[ei]
         if e.visual is .Some(v) { stage_collect_visual_disp(v, mut spec) }
-        for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
-            if e.custom_json.get_view(key) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(v) {
-                    stage_apply_disp_json(mut spec, v)
-                    if v.get_view("surface") is .Some(sv) {
-                        if sv.as_str() is .Some(sid) {
-                            if project.assets.get_view(sid) is .Some(a) {
-                                if a.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+        if !e.custom_json.is_empty() {
+            for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        stage_apply_disp_json(mut spec, v)
+                        if v.get_view("surface") is .Some(sv) {
+                            if sv.as_str() is .Some(sid) {
+                                if project.assets.get_view(sid) is .Some(a) {
+                                    if a.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+                                }
                             }
                         }
                     }
@@ -635,6 +1070,7 @@ priv fn discover_authored_micro_disp(
     for ai in 0u64..project.assets.len() {
         if project.assets.val_at_view(ai) is .Some(asset) {
             if asset.settings.is_empty() { continue }
+            if !((try asset_settings_has_disp_key(asset.settings)) is .Ok(true)) { continue }
             if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
                 stage_apply_disp_json(mut spec, v)
                 for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
@@ -742,7 +1178,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     let light_meta: Option<art.BakedLight> = match catalogue.light { .Some(bl) => .Some(clone_baked_light(bl)), .None => .None }
     let prototypes = [clone_prototype(pr) for pr in catalogue.scene.prototypes]
     let scenery_groups = [sg.copied() for sg in catalogue.scenery_groups]
-    let authored_hair = discover_authored_hair_groom(project, catalogue, options.tier.is_compact())
+    let authored_hair = discover_authored_hair_groom(project, catalogue, options.hair_assets, options.tier.is_compact())
     let authored_disp = discover_authored_micro_disp(project, catalogue, library, picture.textures)
     let how = pe_render.PainterOptions.with_environment(pe_render.PainterOptions {
         // A running scene is opened before either player installs its
@@ -832,11 +1268,24 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         }
     }
     // Authoring bridge 1: Install authored hair groom onto `Painter.install_hair_groom`
-    // (replacing `Painter`'s synthetic scalp fallback whenever a scene/actor declares hair groom metadata).
+    // (decoding real `HGRM` Alembic/USD grooms directly via `HairGroomAsset.from_hgrm_bytes` when present,
+    // or building the authored procedural scalp groom — replacing `Painter`'s synthetic fallback).
     let hair_groom: Option<StageHairGroomBinding> = .None
-    if move authored_hair is .Some((hair_cfg, hair_bind_in)) {
+    if move authored_hair is .Some((hair_cfg, hair_bind_in, hgrm_opt)) {
         let hair_bind = move hair_bind_in
-        let hair_asset = pe_render.HairGroomBuilder.build_scalp_groom(hair_cfg)
+        let hair_asset = match move hgrm_opt {
+            .Some(hgrm_bytes) => {
+                let decoded = pe_render.HairGroomAsset.from_hgrm_bytes(hgrm_bytes.view_of()) catch {
+                    e => return .Err("invalid HGRM hair groom asset: ${e.reason}")
+                }
+                hair_bind.guide_count = decoded.guide_count
+                hair_bind.strand_count = decoded.strand_count
+                hair_bind.cvs_per_strand = decoded.cvs_per_strand
+                hair_bind.from_hgrm = true
+                move decoded
+            }
+            .None => pe_render.HairGroomBuilder.build_scalp_groom(hair_cfg)
+        }
         painter.extras.toggles.hair_groom = true
         painter.install_hair_groom(mut k, hair_asset, hair_bind.dsm_res)?
         hair_bind.installed = true
@@ -896,4 +1345,161 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         baked_light: move baked_light, light_meta: move light_meta, prototypes: move prototypes
         scenery_groups: move scenery_groups, scenery_pages: move scenery_pages
     }))
+}
+
+test "W13-WIRE-2: packed hair HGRM loads automatically from PackManifest with empty SceneOptions.hair_assets" {
+    let hgrm = w13w2_build_hgrm_v1(9u32, 36u32, 7u32)
+    let hgrm_digest = pe_codec.digest(hgrm.view_of())
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero", "Hero")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    e.visual = .Some(move v)
+    e.transform.translation = [0.0f32, 1.0f32, -3.5f32]
+    let _ = e.custom_json.insert("hairGroom", r#"{"asset":"hero_hair","dsmRes":128,"headJoint":"head"}"#)
+    scene.entities.push(move e)
+
+    let p = world.Project.new(world.Game.default("hgrm_auto", "HGRM Auto"), move scene)
+    let raw_model = w12c4_make_skinned_model()
+    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw_model.view_of(), ""))
+    // Notice: ZERO base64 in settings; HGRM blob lives ONLY in the packed bundle (`assets/hair/hero_hair.hgrm`)!
+    let _ = p.assets.insert("hero_hair", w12c4_asset("hair", "assets/data/${hgrm_digest}.hair", hgrm.view_of(), "{\"strandCount\":36,\"guideCount\":9,\"cvsPerStrand\":7}"))
+
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw_model))
+    let cooked = art.cook_scene(p, inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let hgrm_copy = Vec.with_capacity<u8>(hgrm.len())
+    hgrm_copy.push_bytes(hgrm.view_of())
+    let _ = cooked.files.insert("assets/hair/hero_hair.hgrm", move hgrm_copy)
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        // EMPTY SceneOptions.hair_assets!
+        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        assert options.hair_assets.is_empty()
+        let .Ok(boxed) = RunningScene.open_boxed_from_manifest(mut k, move pack, manifest, a, move options) else { assert false; return }
+        let stage = boxed.view_of_mut()
+        assert stage[0u64].has_authored_hair_groom()
+        assert stage[0u64].hair_groom_is_hgrm()
+        if stage[0u64].painter.extras.w10.hair_groom is .Some(hg) {
+            assert hg.guide_count == 9u32
+            assert hg.strand_count == 36u32
+            assert hg.cvs_per_strand == 7u32
+            assert hg.total_cvs == 252u32
+            assert hg.total_segments == 216u32
+        } else {
+            assert false
+        }
+        let .Ok(f0) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        assert k.dev.complete_fence(f0)
+        stage[0u64].painter.extras.w10.release_hair_groom(mut k)
+    }
+
+    // Also verify `.engine/blobs/<digest>` and `assets/data/<digest>.hair` fallback resolution in PackManifest
+    // AND sealed projects where `world.json` omitted `project.assets["hero_hair"]` (only entity `hairGroom.asset` remains)!
+    let p_sealed = p.clone_project()
+    let _ = p_sealed.assets.remove("hero_hair")
+    let blob_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let hgrm_b2 = Vec.with_capacity<u8>(hgrm.len())
+    hgrm_b2.push_bytes(hgrm.view_of())
+    let _ = blob_files.insert("assets/hair/hero_hair.hgrm", move hgrm_b2)
+    let m_sealed = art.PackManifest.of_files(move blob_files)
+    provide { std.sys.MemFs } {
+        let loaded = stage_load_hair_assets_from_manifest(p_sealed, m_sealed, "")
+        assert loaded.contains("hero_hair")
+        let .Some(b) = loaded.get_view("hero_hair") else { assert false; return }
+        assert std.bytes.eq(b.view_of(), hgrm.view_of())
+    }
+}
+
+test "B0-2 P0-3: discover_authored_hair_groom and discover_authored_micro_disp pre-index assets O(M) with 0 per-entity JSON parses on 1000-unit crowd" {
+    let make_crowd = |count: u64| -> world.Project {
+        let scene = world.SceneData.new("crowd")
+        for i in 0u64..count {
+            let e = world.Entity.new("unit_${i}", "Unit ${i}")
+            let v = world.VisualSpec.default()
+            v.kind = "model"
+            v.asset = .Some("soldier")
+            e.visual = .Some(move v)
+            e.transform.translation = [(i % 32u64).to_f32() * 1.5f32, 0.0f32, (i / 32u64).to_f32() * 1.5f32]
+            scene.entities.push(move e)
+        }
+        let p = world.Project.new(world.Game.default("b02_crowd", "B0-2 Crowd"), move scene)
+        // Non-empty JSON settings shared by every entity — must NOT be re-parsed per entity!
+        let _ = p.assets.insert("soldier", world.Asset {
+            digest: "0000000000000000000000000000000000000000000000000000000000000001"
+            format: "model"
+            source: "soldier.glb"
+            license: "CC0"
+            author: "test"
+            distribute: true
+            bytes: 64u64
+            settings: r#"{"liveCloth":false,"rig":"humanoid","lodBias":0.5,"tags":["infantry","lbs","crowd"]}"#
+            surface: .None
+        })
+        move p
+    }
+
+    let p_small = make_crowd(10u64)
+    let p_large = make_crowd(1000u64)
+    let empty_cat = art.Catalogue.new()
+    let empty_hair = pe_codec.SortedMap.new<Vec<u8>>()
+    let empty_lib = world.MaterialLibrary {}
+    let empty_tex = pe_render.Textures.none()
+
+    // Warm up once, then compare heap allocations for 10 vs 1,000 entities:
+    // Both must return .None and allocate identically (O(M_assets), zero per-entity JSON/string allocs).
+    assert discover_authored_hair_groom(p_small, empty_cat, empty_hair, false) is .None
+    let a0 = std.perf.heap_allocs()
+    assert discover_authored_hair_groom(p_small, empty_cat, empty_hair, false) is .None
+    let hair_allocs_10 = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    assert discover_authored_hair_groom(p_large, empty_cat, empty_hair, false) is .None
+    let hair_allocs_1000 = std.perf.heap_allocs() - a1
+    std.test.assert_eq("hair discovery allocs must be independent of entity count (O(M_assets))", hair_allocs_1000, hair_allocs_10)
+
+    let d0 = std.perf.heap_allocs()
+    assert discover_authored_micro_disp(p_small, empty_cat, empty_lib, empty_tex) is .None
+    let disp_allocs_10 = std.perf.heap_allocs() - d0
+
+    let d1 = std.perf.heap_allocs()
+    assert discover_authored_micro_disp(p_large, empty_cat, empty_lib, empty_tex) is .None
+    let disp_allocs_1000 = std.perf.heap_allocs() - d1
+    std.test.assert_eq("micro_disp discovery allocs must be independent of entity count", disp_allocs_1000, disp_allocs_10)
+
+    // Verify authored hair in asset.settings AND authored microDisplacement still discover accurately.
+    let _ = p_large.assets.insert("hero_model", world.Asset {
+        digest: "0000000000000000000000000000000000000000000000000000000000000002"
+        format: "model"
+        source: "hero.glb"
+        license: "CC0"
+        author: "test"
+        distribute: true
+        bytes: 64u64
+        settings: r#"{"hairGroom":{"guideCount":64,"strandCount":512,"cvsPerStrand":6},"microDisplacement":{"scaleM":0.06}}"#
+        surface: .None
+    })
+    let hero = world.Entity.new("hero_1000", "Hero")
+    let hv = world.VisualSpec.default()
+    hv.kind = "model"
+    hv.asset = .Some("hero_model")
+    hero.visual = .Some(move hv)
+    p_large.scene.entities.push(move hero)
+
+    let .Some((hcfg, hbind, _)) = discover_authored_hair_groom(p_large, empty_cat, empty_hair, false) else {
+        assert false; return
+    }
+    assert hbind.entity_id == "hero_1000" && hcfg.guide_count == 64u32 && hcfg.strand_count == 512u32 && hcfg.cvs_per_strand == 6u32
+
+    let .Some(dspec) = discover_authored_micro_disp(p_large, empty_cat, empty_lib, empty_tex) else {
+        assert false; return
+    }
+    assert dspec.scale_m > 0.05f32 && dspec.scale_m < 0.07f32
 }

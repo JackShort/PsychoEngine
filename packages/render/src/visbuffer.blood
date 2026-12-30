@@ -14,7 +14,7 @@ pub const SW_MAX_TRIS: u32            = 512u32
 pub const FOLIAGE_DENSE_TRI_PX: f32   = 6.0f32
 pub const VIS_TIMING_PAIR: u32        = 11u32
 pub const VIS_RASTER_WORKGROUPS: u32  = 512u32
-pub const MAX_RASTER_BBOX_PIXELS: i32 = 16384i32
+pub const MAX_RASTER_BBOX_PIXELS: i32 = 262144i32
 pub const MAX_VOXEL_SPLAT_RAD: i32    = 16i32
 pub const VIS_PLAIN_INDEX_BIT: u32    = 1u32 << 25u32
 pub const VIS_FOLIAGE_DENSE_BIT: u32  = 1u32 << 24u32
@@ -30,6 +30,37 @@ pub const SW_DISP_HYBRID: u32           = 3u32
 pub const SW_CFG_ALPHA_MAP: u32         = 1u32
 pub const SW_CFG_WIND_OVERRIDE: u32     = 2u32
 pub const SW_CFG_VOXEL_TEMPORAL: u32    = 4u32
+pub const SW_CFG_BACKFACE_CULL: u32     = 8u32
+pub const SW_CFG_HIER_TILE_CULL: u32    = 16u32
+pub const SW_CFG_RASTER_LARGE_SW: u32   = 32u32
+
+/// Maximum single-pass SW triangle bounding-box edge in pixels (`<= 64 px` -> SW, `> 64 px` -> HW indirect unless `SW_CFG_RASTER_LARGE_SW` is set).
+pub const SW_SINGLE_PASS_MAX_BBOX_EDGE: i32 = 64i32
+
+/// Optional GPU capability bit for native 64-bit integer atomics.
+/// Disjoint from `pe_gpu_abi.FEAT_*` bits 0..14 and `COLOR_BYTES_SHIFT` bits 24..31.
+/// Note: WebGPU / Dawn Tint does NOT support `enable shader_int64_atomic;` or `atomic<u64>`,
+/// so all `vis_raster.wgsl` codegen variants strictly emit portable Tint-valid `atomic<u32>`.
+pub const FEAT_SHADER_INT64_ATOMIC: u32 = 1u32 << 15u32
+
+/// Whether the active GPU device advertises `FEAT_SHADER_INT64_ATOMIC`.
+@inline
+pub fn device_has_int64_atomic(device: pe_gpu_abi.GpuDevice) -> bool {
+    (device.features & FEAT_SHADER_INT64_ATOMIC) != 0u32
+}
+
+/// WGSL codegen options for `vis_raster_shader_wgsl_variant`.
+/// Every configuration strictly produces 100% Tint-valid portable WebGPU WGSL (zero `atomic<u64>`):
+/// - `single_pass_packed = true` (default): 1-instruction race-free `atomicMax<u32>` packed 20:12
+///   visibility mode plus full 32+32-bit 2-pass tear-free depth-then-payload kernels.
+/// - `single_pass_packed = false`: exact full 32-bit depth + 32-bit payload 2-pass tear-free mode.
+/// - `int64_atomic` is kept for API compatibility and lowers cleanly to Tint-valid `atomic<u32>`.
+@derive(Copy, Eq, Show)
+pub struct VisRasterVariant {
+    pub subgroups: bool = false
+    pub single_pass_packed: bool = true
+    pub int64_atomic: bool = false
+}
 
 // Material & fast-path bits in `SwTriPacketGpu.info.y`.
 pub const SW_PKT_SINGLE_PX_BIT: u32     = 1u32 << 30u32
@@ -344,9 +375,256 @@ pub struct FoliageVoxelQueueHeader {
     pub count: u32
 }
 
+/// Exact 64-byte (1 GPU cache line) `std430` screen-space micro-triangle matching `vis_raster.wgsl::SwMicroTri`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroTriGpu {
+    pub p0_z0: simd<f32, 4>    // (p0.x, p0.y, z0, inv_w0)
+    pub p1_z1: simd<f32, 4>    // (p1.x, p1.y, z1, inv_w1)
+    pub p2_z2: simd<f32, 4>    // (p2.x, p2.y, z2, inv_w2)
+    pub tri_meta: simd<u32, 4> // (vis_id, instance_mat, normal_oct, flags)
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::SwMicroTriQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroTriQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
+/// Exact 32-byte `std430` HW overflow indirect draw record + SW telemetry matching `vis_raster.wgsl::SwHwIndirectArgs`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwHwIndirectArgsGpu {
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+    pub overflow_tris: u32
+    pub sw_raster_tris: u32
+    pub culled_tris: u32
+}
+
+pub fn SwHwIndirectArgsGpu.empty() -> SwHwIndirectArgsGpu {
+    SwHwIndirectArgsGpu {
+        index_count: 0u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32
+        first_instance: 0u32, overflow_tris: 0u32, sw_raster_tris: 0u32, culled_tris: 0u32
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_backface_cull(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let flags = if enabled { gm[3u64] | SW_CFG_BACKFACE_CULL } else { gm[3u64] & (~SW_CFG_BACKFACE_CULL) }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: cfg.wind_ctrl
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Enables or disables direct SW rasterization of `> 64 px` micro-triangles (when no HW indirect
+/// fallback draw pass is attached, setting `enabled = true` guarantees zero dropped triangles).
+pub fn SwMicroDispConfigGpu.with_raster_large_sw(cfg: SwMicroDispConfigGpu, enabled: bool) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let flags = if enabled { gm[3u64] | SW_CFG_RASTER_LARGE_SW } else { gm[3u64] & (~SW_CFG_RASTER_LARGE_SW) }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: cfg.wind_ctrl
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Exact 48-byte `std140` uniform for `vis_merge_to_color_wgsl` (`encode_merge_vis_to_color`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VisMergeParamsGpu {
+    pub dims_mode: simd<u32, 4>         // (width, height, packed_mode, flags)
+    pub sun_dir_intensity: simd<f32, 4> // (sun_dir.xyz, sun_intensity)
+    pub tint_rough: simd<f32, 4>        // (base_tint.rgb, roughness)
+}
+
+pub fn VisMergeParamsGpu.make(
+    width: u32,
+    height: u32,
+    packed_mode: bool,
+    sun_dir: pe_math.Vec3,
+    sun_intensity: f32,
+    base_tint: pe_math.Vec3 = pe_math.Vec3.one(),
+    roughness: f32 = 0.45f32,
+) -> VisMergeParamsGpu {
+    let sd = sun_dir.normalize()
+    VisMergeParamsGpu {
+        dims_mode: u32x4(width, height, if packed_mode { 1u32 } else { 0u32 }, 0u32)
+        sun_dir_intensity: f32x4(sd.x, sd.y, sd.z, pe_math.f32_max(sun_intensity, 0.0f32))
+        tint_rough: f32x4(base_tint.x, base_tint.y, base_tint.z, pe_math.f32_clamp(roughness, 0.08f32, 1.0f32))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic VisBuffer Math (Reverse-Z Depth Ordering, Payload Packing, Octahedral Normals)
 // ---------------------------------------------------------------------------
+
+/// Encodes a Reverse-Z depth `z` in `(0.0, 1.0]` and a 12-bit visibility slot into one `u32`
+/// (`(depth_20 << 12) | (slot & 0xfff)`) for 1-instruction lock-free `atomicMax` on WebGPU/Metal.
+@deterministic
+pub fn vis_pack_depth20_slot12(z: f32, slot12: u32) -> u32 {
+    let zb = vis_encode_depth(z)
+    let d20 = (zb >> 11u32) & 0x000f_ffffu32
+    (d20 << 12u32) | (slot12 & 0x0fffu32)
+}
+
+@deterministic
+pub fn vis_unpack_depth20_slot12(word: u32) -> (u32, u32) {
+    ((word >> 12u32) & 0x000f_ffffu32, word & 0x0fffu32)
+}
+
+/// Packs exact 32-bit Reverse-Z depth bits and 32-bit visibility ID into a single `u64`
+/// matching the native `FEAT_SHADER_INT64_ATOMIC` `atomicMax(&vis64[px], (z << 32) | vis_id)`.
+@deterministic
+pub fn vis_pack_u64_depth_payload(z: f32, vis_id: u32) -> u64 {
+    let zb = vis_encode_depth(z)
+    (zb.to_u64() << 32u64) | vis_id.to_u64()
+}
+
+@deterministic
+pub fn vis_unpack_u64_depth_payload(word: u64) -> (u32, u32) {
+    ((word >> 32u64).to_u32(), (word & 0xffff_ffffu64).to_u32())
+}
+
+/// CPU reference rasterizer output for bit-accurate coverage & Z-ordering verification.
+pub struct SwRefRasterOutput {
+    pub depth: Vec<u32>
+    pub payload: Vec<u32>
+    pub sw_tris: u32
+    pub hw_overflow_tris: u32
+    pub culled_tris: u32
+}
+
+priv fn sw_ref_edge(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn sw_ref_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    (by < ay) || ((by == ay) && (bx > ax))
+}
+
+/// Deterministic CPU reference matching `vis_raster.wgsl::rasterize_tri_single_pass` bit-for-bit:
+/// 1/256 px sub-pixel snapping, exact top-left fill rule, optional backface culling,
+/// `<= 64 px` SW bbox threshold (`> 64 px` routed to `hw_overflow_tris`), and Reverse-Z max depth.
+@deterministic
+pub fn vis_raster_micro_tris_ref_cpu(
+    tris: [SwMicroTriGpu],
+    width: u32,
+    height: u32,
+    backface_cull: bool,
+) -> SwRefRasterOutput {
+    let n_px = width.to_u64() * height.to_u64()
+    let depth = Vec.filled<u32>(n_px, 0u32)
+    let payload = Vec.filled<u32>(n_px, 0u32)
+    let sw_tris = 0u32
+    let hw_overflow_tris = 0u32
+    let culled_tris = 0u32
+    let wi = width.to_i32()
+    let hi = height.to_i32()
+    for i in 0u64..tris.len() {
+        let mt = tris[i]
+        let meta = std.simd.u32x4.to_array(mt.tri_meta)
+        let vis_id = meta[0u64]
+        if vis_id == 0u32 { continue }
+        let a0 = std.simd.f32x4.to_array(mt.p0_z0)
+        let a1 = std.simd.f32x4.to_array(mt.p1_z1)
+        let a2 = std.simd.f32x4.to_array(mt.p2_z2)
+        let p0x = std.f32.round(a0[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p0y = std.f32.round(a0[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p1x = std.f32.round(a1[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p1y = std.f32.round(a1[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p2x = std.f32.round(a2[0u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let p2y = std.f32.round(a2[1u64] * 256.0f32) * (1.0f32 / 256.0f32)
+        let z0 = a0[2u64]
+        let z1 = a1[2u64]
+        let z2 = a2[2u64]
+        let area = sw_ref_edge(p0x, p0y, p1x, p1y, p2x, p2y)
+        if backface_cull {
+            if area <= 1.0e-6f32 { culled_tris += 1u32; continue }
+        } else {
+            if std.f32.abs(area) < 1.0e-6f32 { culled_tris += 1u32; continue }
+            if area < 0.0f32 {
+                let tx = p1x; p1x = p2x; p2x = tx
+                let ty = p1y; p1y = p2y; p2y = ty
+                let tz = z1; z1 = z2; z2 = tz
+                area = sw_ref_edge(p0x, p0y, p1x, p1y, p2x, p2y)
+                if area <= 1.0e-6f32 { culled_tris += 1u32; continue }
+            }
+        }
+        let lox = pe_math.f32_min(p0x, pe_math.f32_min(p1x, p2x))
+        let loy = pe_math.f32_min(p0y, pe_math.f32_min(p1y, p2y))
+        let hix = pe_math.f32_max(p0x, pe_math.f32_max(p1x, p2x))
+        let hiy = pe_math.f32_max(p0y, pe_math.f32_max(p1y, p2y))
+        let min_x = std.num.max(0i32, std.f32.ceil(lox - 0.5f32).to_i32())
+        let min_y = std.num.max(0i32, std.f32.ceil(loy - 0.5f32).to_i32())
+        let max_x = std.num.min(wi - 1i32, std.f32.floor(hix - 0.5f32).to_i32())
+        let max_y = std.num.min(hi - 1i32, std.f32.floor(hiy - 0.5f32).to_i32())
+        if min_x > max_x || min_y > max_y { culled_tris += 1u32; continue }
+        let span_x = max_x - min_x + 1i32
+        let span_y = max_y - min_y + 1i32
+        if span_x > SW_SINGLE_PASS_MAX_BBOX_EDGE || span_y > SW_SINGLE_PASS_MAX_BBOX_EDGE {
+            hw_overflow_tris += 1u32
+            continue
+        }
+        sw_tris += 1u32
+        let inv_area = 1.0f32 / area
+        let tl0 = sw_ref_top_left(p1x, p1y, p2x, p2y)
+        let tl1 = sw_ref_top_left(p2x, p2y, p0x, p0y)
+        let tl2 = sw_ref_top_left(p0x, p0y, p1x, p1y)
+        for py in min_y..=max_y {
+            let cy = py.to_f32() + 0.5f32
+            let row_off = py.to_u64() * width.to_u64()
+            for px in min_x..=max_x {
+                let cx = px.to_f32() + 0.5f32
+                let w0 = sw_ref_edge(p1x, p1y, p2x, p2y, cx, cy)
+                let w1 = sw_ref_edge(p2x, p2y, p0x, p0y, cx, cy)
+                let w2 = sw_ref_edge(p0x, p0y, p1x, p1y, cx, cy)
+                let in0 = (w0 > 0.0f32) || (w0 == 0.0f32 && tl0)
+                let in1 = (w1 > 0.0f32) || (w1 == 0.0f32 && tl1)
+                let in2 = (w2 > 0.0f32) || (w2 == 0.0f32 && tl2)
+                if in0 && in1 && in2 {
+                    let l0 = w0 * inv_area
+                    let l1 = w1 * inv_area
+                    let l2 = (1.0f32 - l0) - l1
+                    let z = ((l0 * z0) + (l1 * z1)) + (l2 * z2)
+                    if z > 0.0f32 && z <= 1.0f32 {
+                        let zb = std.f32.to_bits(z)
+                        let idx = row_off + px.to_u64()
+                        let cur_z = depth[idx]
+                        if zb > cur_z || (zb == cur_z && vis_id > payload[idx]) {
+                            depth[idx] = zb
+                            payload[idx] = vis_id
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SwRefRasterOutput { depth: move depth, payload: move payload, sw_tris, hw_overflow_tris, culled_tris }
+}
 
 /// Encodes a Reverse-Z depth `z` in `(0.0, 1.0]` as an unsigned `u32` whose natural
 /// `atomicMax` order equals exact Reverse-Z depth order (nearer = larger `u32`).
@@ -626,7 +904,165 @@ pub fn vis_raster_shader_wgsl() -> str fails { ShaderError } {
 /// Links `vis_raster.wgsl` with optional `FEAT_SUBGROUPS` (`enable subgroups;`) hardware prefix scans
 /// or the portable 3-barrier 2-level tiled shared-memory fallback (`subgroups = false`).
 pub fn vis_raster_shader_wgsl_for(subgroups: bool) -> str fails { ShaderError } {
-    linked_text(WGSL_VIS_RASTER, TextOptions { subgroups })?
+    vis_raster_shader_wgsl_variant(VisRasterVariant { subgroups, single_pass_packed: true, int64_atomic: false })?
+}
+
+priv struct VisMarkSpan {
+    begin: str
+    end: str
+}
+
+priv fn vis_replace_between(text: str, span: VisMarkSpan, code: str) -> str fails { ShaderError } {
+    let .Some(start) = place(text, span.begin) else { fail ShaderError.Mark { mark: span.begin.clone(), found: 0u64 } }
+    let after = start + span.begin.len
+    let .Some(rel_end) = place(text[after..text.len], span.end) else { fail ShaderError.Mark { mark: span.end.clone(), found: 0u64 } }
+    let finish = after + rel_end + span.end.len
+    let out = std.bytes.Bytes.with_capacity(start + code.len + (text.len - finish))
+    out.push_str(text[0u64..start])
+    out.push_str(code)
+    out.push_str(text[finish..text.len])
+    out.into_str_lossy()
+}
+
+/// Links `vis_raster.wgsl` emitting 100% Dawn-Tint-valid portable WebGPU / Apple Metal WGSL across
+/// EVERY `VisRasterVariant` configuration (NEVER emits invalid `enable shader_int64_atomic;` or
+/// `atomic<u64>`):
+/// - `single_pass_packed = true` (default): 1-instruction race-free `atomicMax<u32>` packed 20:12
+///   plus full 32+32-bit 2-pass tear-free depth-then-payload kernels.
+/// - `single_pass_packed = false`: exact full 32-bit depth + 32-bit payload 2-pass tear-free mode.
+/// - `subgroups = true`: enables standard WGSL `enable subgroups;` wave scans (`subgroupExclusiveAdd`).
+pub fn vis_raster_shader_wgsl_variant(variant: VisRasterVariant) -> str fails { ShaderError } {
+    let packed_decl = if variant.single_pass_packed {
+        "const VIS_SINGLE_PASS_PACKED_DEFAULT: bool = true;"
+    } else {
+        "const VIS_SINGLE_PASS_PACKED_DEFAULT: bool = false;"
+    }
+    let configured = vis_replace_between(
+        WGSL_VIS_RASTER,
+        VisMarkSpan { begin: "/*OE_VIS_PACKED_MODE*/", end: "/*OE_VIS_PACKED_MODE_END*/" },
+        packed_decl,
+    )?
+    linked_text(configured, TextOptions { subgroups: variant.subgroups })?
+}
+
+/// Fullscreen Reverse-Z merge & shading pass compositing `(vis_depth, vis_payload)` visibility
+/// buffer pixels (from `AdaptiveTessStage`, `NaniteAssemblyStage`, `NaniteSkinnedStage`, or
+/// packed 20:12 `vis_depth`) straight onto a live HDR `FMT_RGBA16FLOAT` color target and
+/// `FMT_DEPTH32FLOAT` Reverse-Z depth target (`CMP_GREATER`, `write: true`).
+pub fn vis_merge_to_color_wgsl() -> str {
+    r#"
+struct VisMergeParams {
+    dims_mode: vec4u,         // (width, height, packed_mode, flags)
+    sun_dir_intensity: vec4f, // (sun_dir.xyz, sun_intensity)
+    tint_rough: vec4f,        // (base_tint.rgb, roughness)
+}
+
+@group(0) @binding(0) var<uniform> params: VisMergeParams;
+@group(0) @binding(1) var<storage, read> vis_depth: array<u32>;
+@group(0) @binding(2) var<storage, read> vis_payload: array<u32>;
+
+struct VisMergeVert {
+    @builtin(position) pos: vec4f,
+}
+
+struct VisMergeOut {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+}
+
+@vertex
+fn vis_merge_vs(@builtin(vertex_index) vi: u32) -> VisMergeVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    return VisMergeVert(vec4f(x, y, 0.0, 1.0));
+}
+
+fn vis_merge_decode_z(idx: u32, packed_mode: bool) -> f32 {
+    let raw = vis_depth[idx];
+    if raw == 0u { return 0.0; }
+    if packed_mode {
+        let d20 = (raw >> 12u) & 0x000fffffu;
+        return bitcast<f32>(d20 << 11u);
+    }
+    return bitcast<f32>(raw);
+}
+
+fn vis_merge_palette_rgb(tag: u32) -> vec3f {
+    let h0 = (tag * 747796405u) + 2891336453u;
+    let h1 = ((h0 >> ((h0 >> 28u) + 4u)) ^ h0) * 277803737u;
+    let h = (h1 >> 22u) ^ h1;
+    let r = f32(h & 255u) * (1.0 / 255.0);
+    let g = f32((h >> 8u) & 255u) * (1.0 / 255.0);
+    let b = f32((h >> 16u) & 255u) * (1.0 / 255.0);
+    return vec3f(0.28 + (0.52 * r), 0.28 + (0.52 * g), 0.28 + (0.52 * b));
+}
+
+@fragment
+fn vis_merge_fs(v_in: VisMergeVert) -> VisMergeOut {
+    let w = max(params.dims_mode.x, 1u);
+    let h = max(params.dims_mode.y, 1u);
+    let px = min(u32(max(v_in.pos.x, 0.0)), w - 1u);
+    let py = min(u32(max(v_in.pos.y, 0.0)), h - 1u);
+    let idx = (py * w) + px;
+    let cap_d = arrayLength(&vis_depth);
+    let cap_p = arrayLength(&vis_payload);
+    if idx >= cap_d { discard; }
+    let packed_mode = params.dims_mode.z != 0u;
+    let raw_d = vis_depth[idx];
+    if raw_d == 0u { discard; }
+    var payload = 0u;
+    if packed_mode {
+        payload = raw_d & 0x0fffu;
+    } else {
+        if idx >= cap_p { discard; }
+        payload = vis_payload[idx];
+    }
+    if payload == 0u { discard; }
+    let z = vis_merge_decode_z(idx, packed_mode);
+    if (z <= 0.0) || (z > 1.0) { discard; }
+
+    let xl = select(px - 1u, px, px == 0u);
+    let xr = min(px + 1u, w - 1u);
+    let yu = select(py - 1u, py, py == 0u);
+    let yd = min(py + 1u, h - 1u);
+    let zl = vis_merge_decode_z((py * w) + xl, packed_mode);
+    let zr = vis_merge_decode_z((py * w) + xr, packed_mode);
+    let zu = vis_merge_decode_z((yu * w) + px, packed_mode);
+    let zd = vis_merge_decode_z((yd * w) + px, packed_mode);
+    let dz_scale = max(z * 0.08, 1e-4);
+    var gx = 0.0;
+    if (zr > 0.0) && (abs(zr - z) < dz_scale) {
+        gx = zr - z;
+    } else if (zl > 0.0) && (abs(z - zl) < dz_scale) {
+        gx = z - zl;
+    }
+    var gy = 0.0;
+    if (zd > 0.0) && (abs(zd - z) < dz_scale) {
+        gy = zd - z;
+    } else if (zu > 0.0) && (abs(z - zu) < dz_scale) {
+        gy = z - zu;
+    }
+    let scale_n = 1.0 / max(z * 0.015, 1e-4);
+    let n = normalize(vec3f(-gx * scale_n, gy * scale_n, 1.0));
+
+    let sun_dir = normalize(params.sun_dir_intensity.xyz + vec3f(0.0, 1e-5, 0.0));
+    let sun_int = max(params.sun_dir_intensity.w, 0.0);
+    let ndl = max(dot(n, sun_dir), 0.0);
+    let view_dir = vec3f(0.0, 0.0, 1.0);
+    let half_v = normalize(sun_dir + view_dir);
+    let ndh = max(dot(n, half_v), 0.0);
+    let rough = clamp(params.tint_rough.w, 0.08, 1.0);
+    let spec_pow = mix(64.0, 6.0, rough);
+    let spec = pow(ndh, spec_pow) * (0.18 * (1.0 - (0.6 * rough)));
+
+    let mat_tag = payload & 0x0fffu;
+    let albedo = vis_merge_palette_rgb(mat_tag) * params.tint_rough.xyz;
+    let hemi = mix(vec3f(0.10, 0.11, 0.13), vec3f(0.26, 0.32, 0.42), clamp((n.y * 0.5) + 0.5, 0.0, 1.0));
+    let direct = (albedo * ndl) + vec3f(spec);
+    let lit = (albedo * hemi) + (direct * (sun_int * 0.85));
+    return VisMergeOut(vec4f(lit, 1.0), z);
+}
+"#
 }
 
 /// Links the real `main.wgsl` forward material shader containing `@fragment fn vis_resolve`
@@ -641,12 +1077,15 @@ pub struct VisBufferPipelines {
     pub width: u32
     pub height: u32
     pub subgroups_enabled: bool
+    pub int64_atomic_enabled: bool
     pub frame_buf: pe_gpu_abi.Buffer
     pub sw_queue_buf: pe_gpu_abi.Buffer
     pub sw_cfg_buf: pe_gpu_abi.Buffer
     pub sw_packets_buf: pe_gpu_abi.Buffer
     pub sw_height_alpha_buf: pe_gpu_abi.Buffer
     pub foliage_voxels_buf: pe_gpu_abi.Buffer
+    pub sw_micro_tris_buf: pe_gpu_abi.Buffer
+    pub sw_hw_indirect_buf: pe_gpu_abi.Buffer
     pub depth_buf: pe_gpu_abi.Buffer
     pub payload_buf: pe_gpu_abi.Buffer
     pub resolve_args_buf: pe_gpu_abi.Buffer
@@ -695,6 +1134,12 @@ pub struct VisBufferPipelines {
     pub payload_bg: pe_gpu_abi.BindGroup
     pub depth_cached_bg: pe_gpu_abi.BindGroup
     pub payload_cached_bg: pe_gpu_abi.BindGroup
+    pub sw_depth_bg: pe_gpu_abi.BindGroup
+    pub sw_payload_bg: pe_gpu_abi.BindGroup
+    pub single_pass_packed_bg: pe_gpu_abi.BindGroup
+    pub micro_tris_depth_bg: pe_gpu_abi.BindGroup
+    pub micro_tris_payload_bg: pe_gpu_abi.BindGroup
+    pub micro_tris_packed_bg: pe_gpu_abi.BindGroup
     pub foliage_voxels_bg: pe_gpu_abi.BindGroup
     pub foliage_voxels_payload_bg: pe_gpu_abi.BindGroup
     pub unpack_bg: pe_gpu_abi.BindGroup
@@ -705,6 +1150,12 @@ pub struct VisBufferPipelines {
     pub raster_payload_pipe: pe_gpu_abi.ComputePipeline
     pub raster_depth_cached_pipe: pe_gpu_abi.ComputePipeline
     pub raster_payload_cached_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_sw_depth_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_sw_payload_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_single_pass_packed_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_micro_tris_depth_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_micro_tris_payload_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_micro_tris_packed_pipe: pe_gpu_abi.ComputePipeline
     pub raster_foliage_voxels_pipe: pe_gpu_abi.ComputePipeline
     pub raster_foliage_voxels_payload_pipe: pe_gpu_abi.ComputePipeline
     pub unpack_pipe: pe_gpu_abi.ComputePipeline
@@ -729,7 +1180,9 @@ pub fn VisBufferPipelines.create(
     let pkt_bytes = 16u64 + max_pkts * std.Pod.pod_size<SwTriPacketGpu>()
     let voxel_cap = std.num.max(max_clusters.to_u64(), 16u64)
     let voxel_bytes = 16u64 + voxel_cap * std.Pod.pod_size<FoliageVoxelBrickGpu>()
+    let micro_tri_bytes = 16u64 + std.Pod.pod_size<SwMicroTriGpu>()
     let subgroups_enabled = device.has_subgroups()
+    let int64_atomic_enabled = false
     let global_frame = if frame_buf.size >= GLOBAL_FRAME_BYTES {
         frame_buf
     } else {
@@ -758,6 +1211,14 @@ pub fn VisBufferPipelines.create(
     let foliage_voxels_buf = device.create_buffer("visbuffer_foliage_voxels", gpu.BufferDesc {
         size: voxel_bytes
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let sw_micro_tris_buf = device.create_buffer("visbuffer_sw_micro_tris", gpu.BufferDesc {
+        size: micro_tri_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let sw_hw_indirect_buf = device.create_buffer("visbuffer_sw_hw_indirect", gpu.BufferDesc {
+        size: std.Pod.pod_size<SwHwIndirectArgsGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
     })?
     let depth_buf = device.create_buffer("visbuffer_depth_u32", gpu.BufferDesc {
         size: pixels * 4u64
@@ -872,7 +1333,11 @@ pub fn VisBufferPipelines.create(
         wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
     })?
 
-    let raster_wgsl = vis_raster_shader_wgsl_for(subgroups_enabled) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let raster_wgsl = vis_raster_shader_wgsl_variant(VisRasterVariant {
+        subgroups: subgroups_enabled
+        single_pass_packed: true
+        int64_atomic: int64_atomic_enabled
+    }) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
     let raster_module = device.create_shader_module("pe_vis_raster", raster_wgsl)?
     let resolve_wgsl = vis_resolve_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
     let resolve_module = device.create_shader_module("pe_vis_resolve", resolve_wgsl)?
@@ -881,6 +1346,12 @@ pub fn VisBufferPipelines.create(
     let raster_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload", false)?
     let raster_depth_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_depth_cached", false)?
     let raster_payload_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload_cached", false)?
+    let raster_sw_depth_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_sw_depth", false)?
+    let raster_sw_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_sw_payload", false)?
+    let raster_single_pass_packed_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_single_pass_packed", false)?
+    let raster_micro_tris_depth_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_micro_tris_depth", false)?
+    let raster_micro_tris_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_micro_tris_payload", false)?
+    let raster_micro_tris_packed_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_micro_tris_packed", false)?
     let raster_foliage_voxels_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_foliage_voxels", false)?
     let raster_foliage_voxels_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_foliage_voxels_payload", false)?
     let unpack_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_unpack", false)?
@@ -922,6 +1393,33 @@ pub fn VisBufferPipelines.create(
         whole(0u32, global_frame), whole(6u32, depth_buf), whole(7u32, payload_buf),
         whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(18u32, sw_packets_buf), whole(19u32, sw_height_alpha_buf),
     ])?
+    let sw_depth_bg = device.create_bind_group(raster_sw_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(17u32, sw_cfg_buf), whole(60u32, vertices_buf),
+    ])?
+    let sw_payload_bg = device.create_bind_group(raster_sw_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(60u32, vertices_buf),
+    ])?
+    let single_pass_packed_bg = device.create_bind_group(raster_single_pass_packed_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(22u32, sw_hw_indirect_buf), whole(60u32, vertices_buf),
+    ])?
+    let micro_tris_depth_bg = device.create_bind_group(raster_micro_tris_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(6u32, depth_buf), whole(16u32, resolve_args_buf),
+        whole(17u32, sw_cfg_buf), whole(21u32, sw_micro_tris_buf), whole(22u32, sw_hw_indirect_buf),
+    ])?
+    let micro_tris_payload_bg = device.create_bind_group(raster_micro_tris_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(6u32, depth_buf), whole(7u32, payload_buf),
+        whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(21u32, sw_micro_tris_buf),
+    ])?
+    let micro_tris_packed_bg = device.create_bind_group(raster_micro_tris_packed_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(6u32, depth_buf), whole(16u32, resolve_args_buf),
+        whole(17u32, sw_cfg_buf), whole(21u32, sw_micro_tris_buf), whole(22u32, sw_hw_indirect_buf),
+    ])?
     let foliage_voxels_bg = device.create_bind_group(raster_foliage_voxels_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(4u32, instances_buf), whole(6u32, depth_buf),
         whole(17u32, sw_cfg_buf), whole(20u32, foliage_voxels_buf),
@@ -958,10 +1456,11 @@ pub fn VisBufferPipelines.create(
         whole(46u32, lamp_tables_buf), view(47u32, clouds_view), view(50u32, gbuf0_view), view(51u32, gbuf1_view),
     ])?
 
-    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes + 28u64 + pkt_bytes + voxel_bytes + 128u64
+    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes + 28u64 + pkt_bytes + voxel_bytes + micro_tri_bytes + 32u64 + 128u64
     VisBufferPipelines {
-        width: w, height: h, subgroups_enabled, frame_buf: global_frame
+        width: w, height: h, subgroups_enabled, int64_atomic_enabled, frame_buf: global_frame
         sw_queue_buf, sw_cfg_buf, sw_packets_buf, sw_height_alpha_buf, foliage_voxels_buf
+        sw_micro_tris_buf, sw_hw_indirect_buf
         depth_buf, payload_buf, resolve_args_buf
         vertices_buf, indices_buf, instances_buf, joints_buf
         probes_buf, surfaces_buf, nodes_buf, lamps_buf, cells_buf, shadow_book_buf, lamp_tables_buf
@@ -972,12 +1471,55 @@ pub fn VisBufferPipelines.create(
         profiles_img, profiles_view, clouds_img, clouds_view
         nearer_sampler, tile_sampler, raster_module, resolve_module
         depth_bg, payload_bg, depth_cached_bg, payload_cached_bg
+        sw_depth_bg, sw_payload_bg, single_pass_packed_bg
+        micro_tris_depth_bg, micro_tris_payload_bg, micro_tris_packed_bg
         foliage_voxels_bg, foliage_voxels_payload_bg
         unpack_bg, unpack_displaced_bg, unpack_voxels_bg, resolve_bg
         raster_depth_pipe, raster_payload_pipe, raster_depth_cached_pipe, raster_payload_cached_pipe
+        raster_sw_depth_pipe, raster_sw_payload_pipe, raster_single_pass_packed_pipe
+        raster_micro_tris_depth_pipe, raster_micro_tris_payload_pipe, raster_micro_tris_packed_pipe
         raster_foliage_voxels_pipe, raster_foliage_voxels_payload_pipe
         unpack_pipe, unpack_displaced_pipe, unpack_voxels_pipe, resolve_pipe, buffer_bytes
     }
+}
+
+/// Encodes the tear-free tiled 8x8 2-pass SW compute rasterizer (`vis_raster_sw_depth` ->
+/// `vis_raster_sw_payload` -> `vis_unpack_displaced`): 0 torn `(depth, payload)` pixels and 0 dropped `>64px` triangles.
+pub fn encode_visbuffer_single_pass(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cluster_count: u32,
+) {
+    let wg: u32 = if cluster_count == 0u32 {
+        1u32
+    } else if cluster_count > VIS_RASTER_WORKGROUPS {
+        VIS_RASTER_WORKGROUPS
+    } else {
+        cluster_count
+    }
+    enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
+    enc.clear_buffer(vis.payload_buf, 0u32, vis.payload_buf.size.to_u32())
+    run_over(mut enc, "visbuffer_raster_sw_depth", vis.raster_sw_depth_pipe, vis.sw_depth_bg, wg, 1u32)
+    run_over(mut enc, "visbuffer_raster_sw_payload", vis.raster_sw_payload_pipe, vis.sw_payload_bg, wg, 1u32)
+    run_over(mut enc, "visbuffer_unpack_displaced", vis.unpack_displaced_pipe, vis.unpack_displaced_bg, (vis.width + 7u32) / 8u32, (vis.height + 7u32) / 8u32)
+}
+
+/// Encodes the 1-instruction race-free packed 20:12 `atomicMax<u32>` single-pass SW rasterizer
+/// (`vis_raster_single_pass_packed`) into `vis.depth_buf`.
+pub fn encode_visbuffer_single_pass_packed(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cluster_count: u32,
+) {
+    let wg: u32 = if cluster_count == 0u32 {
+        1u32
+    } else if cluster_count > VIS_RASTER_WORKGROUPS {
+        VIS_RASTER_WORKGROUPS
+    } else {
+        cluster_count
+    }
+    enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
+    run_over(mut enc, "visbuffer_raster_single_pass_packed", vis.raster_single_pass_packed_pipe, vis.single_pass_packed_bg, wg, 1u32)
 }
 
 /// Encodes the lock-free 3-pass compute visibility pipeline (`vis_raster_depth` ->

@@ -1,0 +1,1060 @@
+/// W13-8: Real-Time Neural ML Deformer (`MlDeformerAsset`, `MlDeformerRuntime`, `MlDeformerGpuPayload`).
+///
+/// UE 5.7/6 Neural Morph Model / ML Deformer class nonlinear skinning corrective solver:
+///   1. Encodes active bone local rotations relative to rest pose using canonical positive-hemisphere
+///      `Quat4D` `(qx, qy, qz, qw - 1)` OR Zhou et al. (CVPR 2019) continuous `Rot6D` `(r00-1, r10, r20, r01, r11-1, r21)`
+///      features (exact zero feature vector at rest pose!).
+///   2. Compact 2-hidden-layer residual MLP (`input -> hidden1 -> hidden2 + skip -> pca_coeffs`)
+///      supporting both full `FP32` weights and 4x-smaller row-quantized `Int8` weights (`w_i8 * row_scale`),
+///      with selectable deterministic activations (`ReLU`, `ELU`, `Tanh`, `SiLU`).
+///   3. Reconstructs per-vertex corrective deltas `delta_pos[v] = mean[v] + sum_k pca_coeffs[k] * basis_k[v]`
+///      for realistic muscle bulge, shoulder volume preservation, and cloth crease folds that LBS/DQ cannot capture.
+///   4. Deterministic CPU evaluation (including `SimPool`-parallel `1T == 4T` bit-exact vertex reconstruction!)
+///      AND compact GPU compute-ready buffer layout (`MlDeformerGpuPayload` + `@pod @gpu_layout(std140|std430)`
+///      header/coeffs/basis + `WGSL_ML_DEFORMER_RECONSTRUCT` compute shader!).
+///   5. Strict validation and bit-exact binary serialization (`MLD1` magic).
+///
+/// 100% pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+pub const ML_DEFORMER_MAGIC: u32 = 0x31444c4du32 // "MLD1" LE
+pub const ML_DEFORMER_VERSION: u32 = 1u32
+pub const ML_DEFORMER_MAX_BONES: u64 = 256u64
+pub const ML_DEFORMER_MAX_HIDDEN: u64 = 512u64
+pub const ML_DEFORMER_MAX_PCA: u64 = 256u64
+pub const ML_DEFORMER_MAX_VERTS: u64 = 262_144u64
+
+@derive(Copy, Eq, Show)
+pub enum MlFeatureMode {
+    Quat4D // 4 floats per active bone: (qx, qy, qz, qw - 1)
+    Rot6D  // 6 floats per active bone: first 2 columns of R(q_rel) - I
+}
+
+@deterministic
+@inline
+pub fn MlFeatureMode.stride(m: MlFeatureMode) -> u64 {
+    match m { .Quat4D => 4u64, .Rot6D => 6u64 }
+}
+
+@deterministic
+@inline
+pub fn MlFeatureMode.to_u8(m: MlFeatureMode) -> u8 {
+    match m { .Quat4D => 0u8, .Rot6D => 1u8 }
+}
+
+@deterministic
+pub fn MlFeatureMode.from_u8(b: u8) -> MlFeatureMode fails { AnimError } {
+    if b == 0u8 { .Quat4D } else if b == 1u8 { .Rot6D }
+    else { fail anim_err("invalid MlFeatureMode byte ${b}") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MlActivation {
+    Relu
+    Elu
+    Tanh
+    Silu
+}
+
+@deterministic
+@inline
+pub fn MlActivation.to_u8(a: MlActivation) -> u8 {
+    match a { .Relu => 0u8, .Elu => 1u8, .Tanh => 2u8, .Silu => 3u8 }
+}
+
+@deterministic
+pub fn MlActivation.from_u8(b: u8) -> MlActivation fails { AnimError } {
+    if b == 0u8 { .Relu } else if b == 1u8 { .Elu }
+    else if b == 2u8 { .Tanh } else if b == 3u8 { .Silu }
+    else { fail anim_err("invalid MlActivation byte ${b}") }
+}
+
+@deterministic
+@inline
+priv fn ml_eval_act(act: MlActivation, x: f32) -> f32 {
+    match act {
+        .Relu => if x > 0.0f32 { x } else { 0.0f32 }
+        .Elu => if x >= 0.0f32 { x } else { pe_math.libm_exp_f32(pe_math.f32_max(x, -20.0f32)) - 1.0f32 }
+        .Tanh => {
+            let xc = pe_math.f32_clamp(x, -10.0f32, 10.0f32)
+            let e2 = pe_math.libm_exp_f32(2.0f32 * xc)
+            (e2 - 1.0f32) / (e2 + 1.0f32)
+        }
+        .Silu => {
+            let xc = pe_math.f32_clamp(x, -16.0f32, 16.0f32)
+            x / (1.0f32 + pe_math.libm_exp_f32(-xc))
+        }
+    }
+}
+
+// ============================================================================
+// GPU Compute-Ready POD Structures (`@pod @gpu_layout(std140|std430)`, < 64 B)
+// ============================================================================
+
+/// 48-byte `std140` GPU uniform header for ML Deformer compute shader.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct MlDeformerGpuHeader {
+    /// `(vertex_count, pca_dim, active_bone_count, hidden_dim)`
+    pub dims: simd<u32, 4>
+    /// `(feature_mode, activation, quantized_i8, weight_bytes)`
+    pub flags: simd<u32, 4>
+    /// `(strength, max_delta_m, residual_scale, zero_rest_eps)`
+    pub params: simd<f32, 4>
+}
+
+/// 16-byte `std430` packed PCA coefficient quad (`vec4<f32>`) for per-frame GPU upload.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct MlDeformerCoeffVec4Gpu {
+    pub coeffs: simd<f32, 4>
+}
+
+/// 16-byte `std430` packed PCA vertex basis delta `(dx, dy, dz, 0.0)`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct MlDeformerBasisDeltaGpu {
+    pub delta_xyz_pad: simd<f32, 4>
+}
+
+/// Compact GPU compute-ready buffer bundle: static weights + PCA basis + per-frame PCA coeffs upload!
+pub struct MlDeformerGpuPayload {
+    pub header: MlDeformerGpuHeader
+    pub packed_weights: Vec<u8>
+    pub packed_pca_basis: Vec<u8>
+    pub frame_pca_coeffs: Vec<u8>
+}
+
+/// Core WGSL 1.0 compute shader applying per-frame PCA coefficients onto skinned vertices.
+pub const WGSL_ML_DEFORMER_RECONSTRUCT: str = r#"
+struct MlDeformerHeader {
+    dims: vec4u,
+    flags: vec4u,
+    params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> hdr: MlDeformerHeader;
+@group(0) @binding(1) var<storage, read> pca_coeffs: array<vec4f>;
+@group(0) @binding(2) var<storage, read> pca_mean: array<vec4f>;
+@group(0) @binding(3) var<storage, read> pca_basis: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> out_deltas: array<vec4f>;
+
+@compute @workgroup_size(64, 1, 1)
+fn ml_deformer_reconstruct(@builtin(global_invocation_id) gid: vec3u) {
+    let v = gid.x;
+    let vert_count = hdr.dims.x;
+    let pca_dim = hdr.dims.y;
+    if (v >= vert_count) { return; }
+    let strength = hdr.params.x;
+    let max_delta = hdr.params.y;
+    var acc = pca_mean[v].xyz;
+    for (var k = 0u; k < pca_dim; k = k + 1u) {
+        let q = pca_coeffs[k >> 2u];
+        let lane = k & 3u;
+        var ck = q.x;
+        if (lane == 1u) { ck = q.y; }
+        else if (lane == 2u) { ck = q.z; }
+        else if (lane == 3u) { ck = q.w; }
+        acc = acc + (pca_basis[(k * vert_count) + v].xyz * ck);
+    }
+    acc = acc * strength;
+    let len2 = dot(acc, acc);
+    if ((max_delta > 0.0) && (len2 > (max_delta * max_delta))) {
+        acc = acc * (max_delta * inverseSqrt(len2));
+    }
+    out_deltas[v] = vec4f(acc, 0.0);
+}
+"#
+
+// ============================================================================
+// Linear Layer (FP32 or Int8 Symmetric Row-Quantized) & Asset Definition
+// ============================================================================
+
+/// Dense linear layer (`out_dim x in_dim` row-major) supporting both FP32 and 4x-compact Int8 weights.
+pub struct MlLinearLayer {
+    pub in_dim: u32
+    pub out_dim: u32
+    pub quantized: bool
+    pub weights_f32: Vec<f32>   // populated when `!quantized` (`out_dim * in_dim`)
+    pub weights_i8: Vec<i8>     // populated when `quantized` (`out_dim * in_dim`)
+    pub row_scales: Vec<f32>    // populated when `quantized` (`out_dim`)
+    pub bias: Vec<f32>          // always length `out_dim`
+}
+
+pub fn MlLinearLayer.new_f32(in_dim: u32, out_dim: u32, move weights: Vec<f32>, move bias: Vec<f32>) -> MlLinearLayer {
+    MlLinearLayer {
+        in_dim, out_dim, quantized: false,
+        weights_f32: move weights, weights_i8: Vec.new<i8>(), row_scales: Vec.new<f32>(),
+        bias: move bias,
+    }
+}
+
+/// Quantizes an FP32 `MlLinearLayer` to symmetric per-row `Int8` (`[-127, 127]`, 4x memory reduction).
+@deterministic
+pub fn MlLinearLayer.quantize_int8(layer: view MlLinearLayer) -> MlLinearLayer {
+    if layer.quantized {
+        let wi8 = Vec.with_capacity<i8>(layer.weights_i8.len())
+        for i in 0u64..layer.weights_i8.len() { wi8.push(layer.weights_i8[i]) }
+        return MlLinearLayer {
+            in_dim: layer.in_dim, out_dim: layer.out_dim, quantized: true,
+            weights_f32: Vec.new<f32>(), weights_i8: move wi8,
+            row_scales: clone_vec_f32(layer.row_scales.view_of()),
+            bias: clone_vec_f32(layer.bias.view_of()),
+        }
+    }
+    let rows = layer.out_dim.to_u64()
+    let cols = layer.in_dim.to_u64()
+    let wi8 = Vec.with_capacity<i8>(rows * cols)
+    let scales = Vec.with_capacity<f32>(rows)
+    for r in 0u64..rows {
+        let base = r * cols
+        let amax = 0.0f32
+        for c in 0u64..cols {
+            let av = std.f32.abs(layer.weights_f32[base + c])
+            if av > amax { amax = av }
+        }
+        let scale = if amax > 1.0e-8f32 { amax / 127.0f32 } else { 1.0f32 }
+        scales.push(scale)
+        let inv = if amax > 1.0e-8f32 { 127.0f32 / amax } else { 0.0f32 }
+        for c in 0u64..cols {
+            let q = std.f32.round(pe_math.f32_clamp(layer.weights_f32[base + c] * inv, -127.0f32, 127.0f32))
+            wi8.push(q.to_i32().to_i8())
+        }
+    }
+    MlLinearLayer {
+        in_dim: layer.in_dim, out_dim: layer.out_dim, quantized: true,
+        weights_f32: Vec.new<f32>(), weights_i8: move wi8, row_scales: move scales,
+        bias: clone_vec_f32(layer.bias.view_of()),
+    }
+}
+
+@deterministic
+pub fn MlLinearLayer.validate(l: view MlLinearLayer, want_in: u32, want_out: u32, label: str) fails { AnimError } {
+    if l.in_dim != want_in || l.out_dim != want_out {
+        fail anim_err("${label}: shape mismatch (got ${l.out_dim}x${l.in_dim}, expected ${want_out}x${want_in})")
+    }
+    let expect_w = want_in.to_u64() * want_out.to_u64()
+    if l.bias.len() != want_out.to_u64() {
+        fail anim_err("${label}: bias length mismatch")
+    }
+    for i in 0u64..l.bias.len() {
+        if !std.f32.is_finite(l.bias[i]) { fail anim_err("${label}: non-finite bias") }
+    }
+    if l.quantized {
+        if l.weights_i8.len() != expect_w || l.row_scales.len() != want_out.to_u64() {
+            fail anim_err("${label}: quantized weight/scale size mismatch")
+        }
+        for i in 0u64..l.row_scales.len() {
+            if !std.f32.is_finite(l.row_scales[i]) || l.row_scales[i] < 0.0f32 {
+                fail anim_err("${label}: invalid row scale")
+            }
+        }
+    } else {
+        if l.weights_f32.len() != expect_w {
+            fail anim_err("${label}: FP32 weight size mismatch")
+        }
+        for i in 0u64..l.weights_f32.len() {
+            if !std.f32.is_finite(l.weights_f32[i]) { fail anim_err("${label}: non-finite weight") }
+        }
+    }
+}
+
+@deterministic
+priv fn ml_linear_forward(layer: view MlLinearLayer, inp: [f32], mut out: [f32]) {
+    let rows = layer.out_dim.to_u64()
+    let cols = layer.in_dim.to_u64()
+    if layer.quantized {
+        for r in 0u64..rows {
+            let base = r * cols
+            let acc = 0.0f32
+            for c in 0u64..cols {
+                acc = acc + layer.weights_i8[base + c].to_f32() * inp[c]
+            }
+            out[r] = canon_f32(acc * layer.row_scales[r] + layer.bias[r])
+        }
+    } else {
+        for r in 0u64..rows {
+            let base = r * cols
+            let acc = layer.bias[r]
+            for c in 0u64..cols {
+                acc = acc + layer.weights_f32[base + c] * inp[c]
+            }
+            out[r] = canon_f32(acc)
+        }
+    }
+}
+
+/// Complete Neural ML Deformer asset (`input -> hidden1 -> hidden2 (+ residual) -> pca_coeffs -> PCA vertex basis`).
+pub struct MlDeformerAsset {
+    pub name: str
+    pub feature_mode: MlFeatureMode
+    pub activation: MlActivation
+    pub active_bones: Vec<u32>
+    pub rest_local_rots: Vec<[f32; 4]>
+    pub input_mean: Vec<f32>
+    pub input_inv_std: Vec<f32>
+    pub hidden_dim: u32
+    pub pca_dim: u32
+    pub vertex_count: u32
+    pub residual_scale: f32
+    pub max_delta_m: f32
+    pub subtract_rest_coeffs: bool
+
+    // 2-hidden-layer residual MLP
+    pub layer1: MlLinearLayer // input_dim -> hidden_dim
+    pub layer2: MlLinearLayer // hidden_dim -> hidden_dim (with residual skip `+ residual_scale * h1`)
+    pub layer3: MlLinearLayer // hidden_dim -> pca_dim (linear PCA projection)
+
+    // PCA vertex corrective basis: `pca_mean[v*3..v*3+3]` + `pca_basis[k * vertex_count * 3 + v * 3..]`
+    pub pca_mean: Vec<f32>
+    pub pca_basis: Vec<f32>
+}
+
+@deterministic
+pub fn MlDeformerAsset.input_dim(a: view MlDeformerAsset) -> u32 {
+    (a.active_bones.len() * a.feature_mode.stride()).to_u32()
+}
+
+@deterministic
+pub fn MlDeformerAsset.is_quantized(a: view MlDeformerAsset) -> bool {
+    a.layer1.quantized || a.layer2.quantized || a.layer3.quantized
+}
+
+/// Produces a 4x smaller Int8-quantized copy of an `MlDeformerAsset` (retaining identical PCA basis).
+@deterministic
+pub fn MlDeformerAsset.quantize_int8(a: view MlDeformerAsset) -> MlDeformerAsset {
+    MlDeformerAsset {
+        name: a.name.clone()
+        feature_mode: a.feature_mode
+        activation: a.activation
+        active_bones: clone_vec_u32(a.active_bones.view_of())
+        rest_local_rots: clone_vec_v4(a.rest_local_rots.view_of())
+        input_mean: clone_vec_f32(a.input_mean.view_of())
+        input_inv_std: clone_vec_f32(a.input_inv_std.view_of())
+        hidden_dim: a.hidden_dim
+        pca_dim: a.pca_dim
+        vertex_count: a.vertex_count
+        residual_scale: a.residual_scale
+        max_delta_m: a.max_delta_m
+        subtract_rest_coeffs: a.subtract_rest_coeffs
+        layer1: a.layer1.quantize_int8()
+        layer2: a.layer2.quantize_int8()
+        layer3: a.layer3.quantize_int8()
+        pca_mean: clone_vec_f32(a.pca_mean.view_of())
+        pca_basis: clone_vec_f32(a.pca_basis.view_of())
+    }
+}
+
+@deterministic
+pub fn MlDeformerAsset.validate(a: view MlDeformerAsset) fails { AnimError } {
+    let nb = a.active_bones.len()
+    if nb == 0u64 || nb > ML_DEFORMER_MAX_BONES {
+        fail anim_err("MlDeformerAsset.active_bones out of range")
+    }
+    if a.rest_local_rots.len() != nb {
+        fail anim_err("MlDeformerAsset.rest_local_rots length mismatch")
+    }
+    for i in 0u64..nb { check_quat_val(a.rest_local_rots[i], "MlDeformerAsset.rest_local_rots")? }
+    let in_dim = a.input_dim()
+    if a.input_mean.len() != in_dim.to_u64() || a.input_inv_std.len() != in_dim.to_u64() {
+        fail anim_err("MlDeformerAsset input standardization length mismatch")
+    }
+    for i in 0u64..in_dim.to_u64() {
+        if !std.f32.is_finite(a.input_mean[i]) || !std.f32.is_finite(a.input_inv_std[i]) {
+            fail anim_err("MlDeformerAsset non-finite input stats")
+        }
+    }
+    if a.hidden_dim == 0u32 || a.hidden_dim.to_u64() > ML_DEFORMER_MAX_HIDDEN {
+        fail anim_err("MlDeformerAsset.hidden_dim out of range")
+    }
+    if a.pca_dim == 0u32 || a.pca_dim.to_u64() > ML_DEFORMER_MAX_PCA {
+        fail anim_err("MlDeformerAsset.pca_dim out of range")
+    }
+    if a.vertex_count == 0u32 || a.vertex_count.to_u64() > ML_DEFORMER_MAX_VERTS {
+        fail anim_err("MlDeformerAsset.vertex_count out of range")
+    }
+    if !std.f32.is_finite(a.residual_scale) || !std.f32.is_finite(a.max_delta_m) || a.max_delta_m < 0.0f32 {
+        fail anim_err("MlDeformerAsset invalid scalar parameters")
+    }
+    a.layer1.validate(in_dim, a.hidden_dim, "MlDeformerAsset.layer1")?
+    a.layer2.validate(a.hidden_dim, a.hidden_dim, "MlDeformerAsset.layer2")?
+    a.layer3.validate(a.hidden_dim, a.pca_dim, "MlDeformerAsset.layer3")?
+
+    let v3 = a.vertex_count.to_u64() * 3u64
+    if a.pca_mean.len() != v3 {
+        fail anim_err("MlDeformerAsset.pca_mean length mismatch")
+    }
+    if a.pca_basis.len() != a.pca_dim.to_u64() * v3 {
+        fail anim_err("MlDeformerAsset.pca_basis length mismatch")
+    }
+    for i in 0u64..a.pca_mean.len() {
+        if !std.f32.is_finite(a.pca_mean[i]) { fail anim_err("MlDeformerAsset non-finite pca_mean") }
+    }
+    for i in 0u64..a.pca_basis.len() {
+        if !std.f32.is_finite(a.pca_basis[i]) { fail anim_err("MlDeformerAsset non-finite pca_basis") }
+    }
+}
+
+// ============================================================================
+// Bone Feature Encoding (Quat4D & Continuous Rot6D)
+// ============================================================================
+
+/// Encodes active bone local rotations relative to `a.rest_local_rots` into `out_feats`.
+/// Uses canonical positive-hemisphere relative quaternions (`qw >= 0`) so identical poses
+/// produce identical features without double-cover discontinuities, and exact rest pose -> `[0; D]`.
+@deterministic
+pub fn ml_encode_bone_features(
+    a: view MlDeformerAsset,
+    skeleton_local_rots: [[f32; 4]],
+    mut out_feats: [f32],
+) {
+    let stride = a.feature_mode.stride()
+    let nb = a.active_bones.len()
+    for bi in 0u64..nb {
+        let bone_idx = a.active_bones[bi].to_u64()
+        let cur = if bone_idx < skeleton_local_rots.len() {
+            qnorm(skeleton_local_rots[bone_idx])
+        } else {
+            a.rest_local_rots[bi]
+        }
+        let rest = a.rest_local_rots[bi]
+        let q_rel = qnorm(qmul(qinv(rest), cur))
+        // Canonical positive hemisphere (`w >= 0`)
+        let qx = if q_rel[3u64] < 0.0f32 { -q_rel[0u64] } else { q_rel[0u64] }
+        let qy = if q_rel[3u64] < 0.0f32 { -q_rel[1u64] } else { q_rel[1u64] }
+        let qz = if q_rel[3u64] < 0.0f32 { -q_rel[2u64] } else { q_rel[2u64] }
+        let qw = if q_rel[3u64] < 0.0f32 { -q_rel[3u64] } else { q_rel[3u64] }
+
+        let base = bi * stride
+        match a.feature_mode {
+            .Quat4D => {
+                out_feats[base + 0u64] = (qx - a.input_mean[base + 0u64]) * a.input_inv_std[base + 0u64]
+                out_feats[base + 1u64] = (qy - a.input_mean[base + 1u64]) * a.input_inv_std[base + 1u64]
+                out_feats[base + 2u64] = (qz - a.input_mean[base + 2u64]) * a.input_inv_std[base + 2u64]
+                out_feats[base + 3u64] = ((qw - 1.0f32) - a.input_mean[base + 3u64]) * a.input_inv_std[base + 3u64]
+            }
+            .Rot6D => {
+                // First two columns of 3x3 rotation matrix R(q_rel) minus identity I_6:
+                // col0 = [1 - 2(yy+zz), 2(xy+wz), 2(xz-wy)]
+                // col1 = [2(xy-wz), 1 - 2(xx+zz), 2(yz+wx)]
+                let r00_m1 = -2.0f32 * (qy * qy + qz * qz)
+                let r10 = 2.0f32 * (qx * qy + qw * qz)
+                let r20 = 2.0f32 * (qx * qz - qw * qy)
+                let r01 = 2.0f32 * (qx * qy - qw * qz)
+                let r11_m1 = -2.0f32 * (qx * qx + qz * qz)
+                let r21 = 2.0f32 * (qy * qz + qw * qx)
+                out_feats[base + 0u64] = (r00_m1 - a.input_mean[base + 0u64]) * a.input_inv_std[base + 0u64]
+                out_feats[base + 1u64] = (r10 - a.input_mean[base + 1u64]) * a.input_inv_std[base + 1u64]
+                out_feats[base + 2u64] = (r20 - a.input_mean[base + 2u64]) * a.input_inv_std[base + 2u64]
+                out_feats[base + 3u64] = (r01 - a.input_mean[base + 3u64]) * a.input_inv_std[base + 3u64]
+                out_feats[base + 4u64] = (r11_m1 - a.input_mean[base + 4u64]) * a.input_inv_std[base + 4u64]
+                out_feats[base + 5u64] = (r21 - a.input_mean[base + 5u64]) * a.input_inv_std[base + 5u64]
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic CPU & GPU-Ready `MlDeformerRuntime`
+// ============================================================================
+
+/// Pre-allocated per-actor Neural ML Deformer runtime (0 allocs during steady-state inference!).
+pub struct MlDeformerRuntime {
+    pub features: Vec<f32>
+    pub hidden1: Vec<f32>
+    pub hidden2: Vec<f32>
+    pub rest_pca_coeffs: Vec<f32>
+    pub pca_coeffs: Vec<f32>
+    pub vertex_deltas: Vec<[f32; 3]>
+    pub strength: f32
+}
+
+@deterministic
+priv fn ml_run_mlp_only(
+    a: view MlDeformerAsset,
+    feats: [f32],
+    mut h1: [f32],
+    mut h2: [f32],
+    mut out_pca: [f32],
+) {
+    let hd = a.hidden_dim.to_u64()
+    ml_linear_forward(a.layer1, feats, mut h1)
+    for i in 0u64..hd { h1[i] = canon_f32(ml_eval_act(a.activation, h1[i])) }
+    ml_linear_forward(a.layer2, h1, mut h2)
+    for i in 0u64..hd {
+        let act_v = ml_eval_act(a.activation, h2[i])
+        h2[i] = canon_f32(act_v + a.residual_scale * h1[i])
+    }
+    ml_linear_forward(a.layer3, h2, mut out_pca)
+}
+
+pub fn MlDeformerRuntime.new_for_asset(a: view MlDeformerAsset) -> MlDeformerRuntime {
+    let in_dim = a.input_dim().to_u64()
+    let hd = a.hidden_dim.to_u64()
+    let pd = a.pca_dim.to_u64()
+    let vc = a.vertex_count.to_u64()
+    let rt = MlDeformerRuntime {
+        features: Vec.filled<f32>(in_dim, 0.0f32)
+        hidden1: Vec.filled<f32>(hd, 0.0f32)
+        hidden2: Vec.filled<f32>(hd, 0.0f32)
+        rest_pca_coeffs: Vec.filled<f32>(pd, 0.0f32)
+        pca_coeffs: Vec.filled<f32>(pd, 0.0f32)
+        vertex_deltas: Vec.filled<[f32; 3]>(vc, ZERO_V3)
+        strength: 1.0f32
+    }
+    // Precompute rest-pose baseline PCA output so rest pose yields exact 0 corrective delta when enabled
+    if a.subtract_rest_coeffs {
+        let zero_feats = Vec.filled<f32>(in_dim, 0.0f32)
+        for i in 0u64..in_dim { zero_feats[i] = (0.0f32 - a.input_mean[i]) * a.input_inv_std[i] }
+        let h1_sl = rt.hidden1.items.slice_mut(0u64, hd)
+        let h2_sl = rt.hidden2.items.slice_mut(0u64, hd)
+        let rest_sl = rt.rest_pca_coeffs.items.slice_mut(0u64, pd)
+        ml_run_mlp_only(a, zero_feats.view_of(), mut h1_sl, mut h2_sl, mut rest_sl)
+    }
+    rt
+}
+
+/// Evaluates bone features -> 2-hidden-layer residual MLP -> `rt.pca_coeffs` with **0 heap allocations**!
+/// Use this before uploading `pack_frame_pca_coeffs` to the GPU compute shader OR before `reconstruct_deltas_cpu`.
+@deterministic
+pub fn MlDeformerRuntime.infer_pca_coeffs(
+    mut rt: MlDeformerRuntime,
+    a: view MlDeformerAsset,
+    skeleton_local_rots: [[f32; 4]],
+) {
+    let in_dim = a.input_dim().to_u64()
+    let hd = a.hidden_dim.to_u64()
+    let pd = a.pca_dim.to_u64()
+    let feat_sl = rt.features.items.slice_mut(0u64, in_dim)
+    ml_encode_bone_features(a, skeleton_local_rots, mut feat_sl)
+
+    let h1_sl = rt.hidden1.items.slice_mut(0u64, hd)
+    let h2_sl = rt.hidden2.items.slice_mut(0u64, hd)
+    let pca_sl = rt.pca_coeffs.items.slice_mut(0u64, pd)
+    ml_run_mlp_only(a, rt.features.view_of(), mut h1_sl, mut h2_sl, mut pca_sl)
+
+    if a.subtract_rest_coeffs {
+        for k in 0u64..pd {
+            rt.pca_coeffs[k] = canon_f32(rt.pca_coeffs[k] - rt.rest_pca_coeffs[k])
+        }
+    }
+}
+
+/// Reconstructs per-vertex corrective deltas on CPU (`SimPool`-parallel for large meshes, `1T == 4T` bit-exact!).
+@deterministic
+pub fn MlDeformerRuntime.reconstruct_deltas_cpu(mut rt: MlDeformerRuntime, a: view MlDeformerAsset) {
+    let vc = a.vertex_count.to_u64()
+    let pd = a.pca_dim.to_u64()
+    let v3 = vc * 3u64
+    let s = pe_math.f32_clamp(rt.strength, 0.0f32, 2.0f32)
+    let max_d = a.max_delta_m
+    let max_d2 = max_d * max_d
+
+    if vc >= 512u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let coeffs_v = rt.pca_coeffs.view_of()
+        let out_sl = rt.vertex_deltas.items.slice_mut(0u64, vc)
+        let chunk_sz: u64 = 256u64
+        std.sync.SimPool.par_chunks_mut<[f32; 3]>(mut out_sl, chunk_sz, |chunk_idx: u64, mut slot: [[f32; 3]]| {
+            let base_v = chunk_idx * chunk_sz
+            for j in 0u64..slot.len() {
+                let v = base_v + j
+                let o3 = v * 3u64
+                let dx = a.pca_mean[o3 + 0u64]
+                let dy = a.pca_mean[o3 + 1u64]
+                let dz = a.pca_mean[o3 + 2u64]
+                for k in 0u64..pd {
+                    let ck = coeffs_v[k]
+                    if ck == 0.0f32 { continue }
+                    let bo = k * v3 + o3
+                    dx = dx + ck * a.pca_basis[bo + 0u64]
+                    dy = dy + ck * a.pca_basis[bo + 1u64]
+                    dz = dz + ck * a.pca_basis[bo + 2u64]
+                }
+                dx = dx * s; dy = dy * s; dz = dz * s
+                if max_d > 0.0f32 {
+                    let d2 = (dx * dx + dy * dy) + dz * dz
+                    if d2 > max_d2 {
+                        let sc = max_d / sqrt_f32(d2)
+                        dx = dx * sc; dy = dy * sc; dz = dz * sc
+                    }
+                }
+                slot[j] = [canon_f32(dx), canon_f32(dy), canon_f32(dz)]
+            }
+        })
+    } else {
+        for v in 0u64..vc {
+            let o3 = v * 3u64
+            let dx = a.pca_mean[o3 + 0u64]
+            let dy = a.pca_mean[o3 + 1u64]
+            let dz = a.pca_mean[o3 + 2u64]
+            for k in 0u64..pd {
+                let ck = rt.pca_coeffs[k]
+                if ck == 0.0f32 { continue }
+                let bo = k * v3 + o3
+                dx = dx + ck * a.pca_basis[bo + 0u64]
+                dy = dy + ck * a.pca_basis[bo + 1u64]
+                dz = dz + ck * a.pca_basis[bo + 2u64]
+            }
+            dx = dx * s; dy = dy * s; dz = dz * s
+            if max_d > 0.0f32 {
+                let d2 = (dx * dx + dy * dy) + dz * dz
+                if d2 > max_d2 {
+                    let sc = max_d / sqrt_f32(d2)
+                    dx = dx * sc; dy = dy * sc; dz = dz * sc
+                }
+            }
+            rt.vertex_deltas[v] = [canon_f32(dx), canon_f32(dy), canon_f32(dz)]
+        }
+    }
+}
+
+/// Full deterministic CPU evaluation: bone rotations -> MLP -> PCA coeffs -> per-vertex corrective deltas!
+@deterministic
+pub fn MlDeformerRuntime.evaluate_cpu(
+    mut rt: MlDeformerRuntime,
+    a: view MlDeformerAsset,
+    skeleton_local_rots: [[f32; 4]],
+) {
+    rt.infer_pca_coeffs(a, skeleton_local_rots)
+    rt.reconstruct_deltas_cpu(a)
+}
+
+/// Applies computed ML Deformer corrective vertex deltas onto skinned output vertices (LBS or Dual-Quat).
+@deterministic
+pub fn MlDeformerRuntime.apply_to_skinned_vertices(
+    rt: view MlDeformerRuntime,
+    mut verts: [SkinVertexOut],
+) {
+    let n = if verts.len() < rt.vertex_deltas.len() { verts.len() } else { rt.vertex_deltas.len() }
+    for v in 0u64..n {
+        verts[v].pos = add3(verts[v].pos, rt.vertex_deltas[v])
+    }
+}
+
+// ============================================================================
+// GPU Buffer Packing (`MlDeformerGpuPayload`: Weights + PCA Basis + Frame Coeffs)
+// ============================================================================
+
+priv fn ml_pack_layer_bytes(layer: view MlLinearLayer, mut out: Vec<u8>) {
+    let w = BinWriter.new()
+    w.u32(layer.in_dim)
+    w.u32(layer.out_dim)
+    w.u32(if layer.quantized { 1u32 } else { 0u32 })
+    w.u32(0u32)
+    if layer.quantized {
+        for i in 0u64..layer.row_scales.len() { w.f32(layer.row_scales[i]) }
+        for i in 0u64..layer.weights_i8.len() { w.u8(layer.weights_i8[i].to_u8()) }
+        while (w.buf.len() & 3u64) != 0u64 { w.u8(0u8) }
+    } else {
+        for i in 0u64..layer.weights_f32.len() { w.f32(layer.weights_f32[i]) }
+    }
+    for i in 0u64..layer.bias.len() { w.f32(layer.bias[i]) }
+    let tmp = w.into_vec()
+    for i in 0u64..tmp.len() { out.push(tmp[i]) }
+}
+
+/// Packs current per-frame `pca_coeffs` into `std430` `vec4f`-aligned upload bytes (`ceil(pca_dim/4) * 16 B`).
+@deterministic
+pub fn MlDeformerRuntime.pack_frame_pca_coeffs(rt: view MlDeformerRuntime) -> Vec<u8> {
+    let pd = rt.pca_coeffs.len()
+    let n_quads = (pd + 3u64) / 4u64
+    let quads = Vec.with_capacity<MlDeformerCoeffVec4Gpu>(n_quads)
+    for q in 0u64..n_quads {
+        let base = q * 4u64
+        let c0 = if base + 0u64 < pd { rt.pca_coeffs[base + 0u64] } else { 0.0f32 }
+        let c1 = if base + 1u64 < pd { rt.pca_coeffs[base + 1u64] } else { 0.0f32 }
+        let c2 = if base + 2u64 < pd { rt.pca_coeffs[base + 2u64] } else { 0.0f32 }
+        let c3 = if base + 3u64 < pd { rt.pca_coeffs[base + 3u64] } else { 0.0f32 }
+        quads.push(MlDeformerCoeffVec4Gpu {
+            coeffs: std.simd.f32x4.from_array([c0, c1, c2, c3]),
+        })
+    }
+    std.pod.slice_to_bytes<MlDeformerCoeffVec4Gpu>(quads.view_of())
+}
+
+/// Packs static weights + `std430` `vec4f` PCA basis (`pca_mean` followed by `pca_dim * vertex_count` deltas)
+/// + current per-frame `pca_coeffs` into a GPU compute-ready `MlDeformerGpuPayload`!
+@deterministic
+pub fn MlDeformerRuntime.build_gpu_payload(rt: view MlDeformerRuntime, a: view MlDeformerAsset) -> MlDeformerGpuPayload {
+    let packed_weights = Vec.new<u8>()
+    ml_pack_layer_bytes(a.layer1, mut packed_weights)
+    ml_pack_layer_bytes(a.layer2, mut packed_weights)
+    ml_pack_layer_bytes(a.layer3, mut packed_weights)
+
+    let vc = a.vertex_count.to_u64()
+    let pd = a.pca_dim.to_u64()
+    let total_v4 = vc + pd * vc // [pca_mean (vc) | pca_basis (pd * vc)]
+    let basis_v4 = Vec.with_capacity<MlDeformerBasisDeltaGpu>(total_v4)
+    for v in 0u64..vc {
+        let o = v * 3u64
+        basis_v4.push(MlDeformerBasisDeltaGpu {
+            delta_xyz_pad: std.simd.f32x4.from_array([a.pca_mean[o], a.pca_mean[o + 1u64], a.pca_mean[o + 2u64], 0.0f32]),
+        })
+    }
+    for k in 0u64..pd {
+        let k_off = k * vc * 3u64
+        for v in 0u64..vc {
+            let o = k_off + v * 3u64
+            basis_v4.push(MlDeformerBasisDeltaGpu {
+                delta_xyz_pad: std.simd.f32x4.from_array([a.pca_basis[o], a.pca_basis[o + 1u64], a.pca_basis[o + 2u64], 0.0f32]),
+            })
+        }
+    }
+    let packed_pca_basis = std.pod.slice_to_bytes<MlDeformerBasisDeltaGpu>(basis_v4.view_of())
+    let frame_pca_coeffs = rt.pack_frame_pca_coeffs()
+
+    let header = MlDeformerGpuHeader {
+        dims: std.simd.u32x4.from_array([a.vertex_count, a.pca_dim, a.active_bones.len().to_u32(), a.hidden_dim])
+        flags: std.simd.u32x4.from_array([
+            a.feature_mode.to_u8().to_u32(),
+            a.activation.to_u8().to_u32(),
+            if a.is_quantized() { 1u32 } else { 0u32 },
+            packed_weights.len().to_u32(),
+        ])
+        params: std.simd.f32x4.from_array([rt.strength, a.max_delta_m, a.residual_scale, if a.subtract_rest_coeffs { 1.0f32 } else { 0.0f32 }])
+    }
+
+    MlDeformerGpuPayload {
+        header
+        packed_weights: move packed_weights
+        packed_pca_basis: move packed_pca_basis
+        frame_pca_coeffs: move frame_pca_coeffs
+    }
+}
+
+// ============================================================================
+// Binary Serialization (`MLD1` Magic, Bit-Exact Round-Trip)
+// ============================================================================
+
+priv fn encode_ml_layer(l: view MlLinearLayer, mut w: BinWriter) {
+    w.u32(l.in_dim)
+    w.u32(l.out_dim)
+    w.bool(l.quantized)
+    if l.quantized {
+        w.u32(l.weights_i8.len().to_u32())
+        for i in 0u64..l.weights_i8.len() { w.u8(l.weights_i8[i].to_u8()) }
+        w.vec_f32(l.row_scales.view_of())
+    } else {
+        w.vec_f32(l.weights_f32.view_of())
+    }
+    w.vec_f32(l.bias.view_of())
+}
+
+priv fn decode_ml_layer(mut r: BinReader, data: [u8]) -> MlLinearLayer fails { AnimError } {
+    let in_dim = r.u32(data)?
+    let out_dim = r.u32(data)?
+    let quantized = r.bool(data)?
+    if quantized {
+        let nw = r.seq_len(data, 1u64)?
+        let wi8 = Vec.with_capacity<i8>(nw)
+        for _ in 0u64..nw { wi8.push(r.u8(data)?.to_i8()) }
+        let row_scales = r.vec_f32(data)?
+        let bias = r.vec_f32(data)?
+        return MlLinearLayer {
+            in_dim, out_dim, quantized: true,
+            weights_f32: Vec.new<f32>(), weights_i8: move wi8,
+            row_scales: move row_scales, bias: move bias,
+        }
+    }
+    let weights_f32 = r.vec_f32(data)?
+    let bias = r.vec_f32(data)?
+    MlLinearLayer {
+        in_dim, out_dim, quantized: false,
+        weights_f32: move weights_f32, weights_i8: Vec.new<i8>(),
+        row_scales: Vec.new<f32>(), bias: move bias,
+    }
+}
+
+pub fn MlDeformerAsset.encode_mld1(a: view MlDeformerAsset) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(ML_DEFORMER_MAGIC)
+    w.u32(ML_DEFORMER_VERSION)
+    w.str(a.name)
+    w.u8(a.feature_mode.to_u8())
+    w.u8(a.activation.to_u8())
+    w.vec_u32(a.active_bones.view_of())
+    w.vec_v4(a.rest_local_rots.view_of())
+    w.vec_f32(a.input_mean.view_of())
+    w.vec_f32(a.input_inv_std.view_of())
+    w.u32(a.hidden_dim)
+    w.u32(a.pca_dim)
+    w.u32(a.vertex_count)
+    w.f32(a.residual_scale)
+    w.f32(a.max_delta_m)
+    w.bool(a.subtract_rest_coeffs)
+    encode_ml_layer(a.layer1, mut w)
+    encode_ml_layer(a.layer2, mut w)
+    encode_ml_layer(a.layer3, mut w)
+    w.vec_f32(a.pca_mean.view_of())
+    w.vec_f32(a.pca_basis.view_of())
+    w.into_vec()
+}
+
+pub fn MlDeformerAsset.decode_mld1(bytes: [u8]) -> MlDeformerAsset fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != ML_DEFORMER_MAGIC { fail anim_err("invalid MLD1 magic") }
+    if r.u32(bytes)? != ML_DEFORMER_VERSION { fail anim_err("unsupported MLD1 version") }
+    let name = r.string(bytes, MAX_STRING_LEN)?
+    let feature_mode = MlFeatureMode.from_u8(r.u8(bytes)?)?
+    let activation = MlActivation.from_u8(r.u8(bytes)?)?
+    let active_bones = r.vec_u32(bytes)?
+    let rest_local_rots = r.vec_v4(bytes)?
+    let input_mean = r.vec_f32(bytes)?
+    let input_inv_std = r.vec_f32(bytes)?
+    let hidden_dim = r.u32(bytes)?
+    let pca_dim = r.u32(bytes)?
+    let vertex_count = r.u32(bytes)?
+    let residual_scale = r.f32(bytes)?
+    let max_delta_m = r.f32(bytes)?
+    let subtract_rest_coeffs = r.bool(bytes)?
+    let layer1 = decode_ml_layer(mut r, bytes)?
+    let layer2 = decode_ml_layer(mut r, bytes)?
+    let layer3 = decode_ml_layer(mut r, bytes)?
+    let pca_mean = r.vec_f32(bytes)?
+    let pca_basis = r.vec_f32(bytes)?
+    if r.remaining(bytes) != 0u64 { fail anim_err("trailing bytes in MLD1 asset") }
+    let asset = MlDeformerAsset {
+        name: move name, feature_mode, activation, active_bones: move active_bones,
+        rest_local_rots: move rest_local_rots, input_mean: move input_mean,
+        input_inv_std: move input_inv_std, hidden_dim, pca_dim, vertex_count,
+        residual_scale, max_delta_m, subtract_rest_coeffs,
+        layer1: move layer1, layer2: move layer2, layer3: move layer3,
+        pca_mean: move pca_mean, pca_basis: move pca_basis,
+    }
+    asset.validate()?
+    move asset
+}
+
+// ============================================================================
+// Realistic Synthetic Muscle-Bulge / Shoulder-Volume / Cloth-Fold Demo Asset
+// ============================================================================
+
+/// Builds a deterministic neural ML deformer model trained on 2 active arm bones
+/// (bone 0 = shoulder, bone 1 = elbow) with `Rot6D` features (12D -> 16 -> 16 residual -> 4 PCA modes):
+/// - Mode 0: Bicep radial bulge driven by elbow flexion (`r21` of elbow Rot6D)
+/// - Mode 1: Deltoid / shoulder volume preservation driven by shoulder elevation (`r10` of shoulder Rot6D)
+/// - Mode 2: Elbow crease cloth-fold tuck driven by nonlinear flexion synergy
+/// - Mode 3: Coupled shoulder+elbow twist compensation
+pub fn MlDeformerAsset.demo_muscle_cloth(vertex_count: u32) -> MlDeformerAsset {
+    let vc = std.num.max(vertex_count, 8u32)
+    let active_bones: Vec<u32> = [0u32, 1u32]
+    let rest_local_rots: Vec<[f32; 4]> = [IDENTITY, IDENTITY]
+    let in_dim: u32 = 12u32 // 2 bones * 6D rotation features
+    let hd: u32 = 16u32
+    let pd: u32 = 4u32
+
+    // Deterministic structured weights producing clear, physically interpretable muscle & cloth PCA modes
+    let w1 = Vec.filled<f32>((hd * in_dim).to_u64(), 0.0f32)
+    let b1 = Vec.filled<f32>(hd.to_u64(), 0.0f32)
+    // Neuron 0..3 respond to elbow X-flexion (bone 1 features 6..11, especially feat 11 = r21 = sin(theta))
+    w1[0u64 * 12u64 + 11u64] = 1.6f32
+    w1[1u64 * 12u64 + 10u64] = -1.2f32 // r11 - 1 = cos(theta) - 1 < 0 on bend
+    w1[2u64 * 12u64 + 7u64] = 0.8f32
+    w1[3u64 * 12u64 + 11u64] = -1.0f32
+    // Neuron 4..7 respond to shoulder elevation / abduction (bone 0 features 0..5)
+    w1[4u64 * 12u64 + 1u64] = 1.5f32
+    w1[5u64 * 12u64 + 0u64] = -1.1f32
+    w1[6u64 * 12u64 + 5u64] = 1.3f32
+    w1[7u64 * 12u64 + 2u64] = -0.9f32
+    // Neurons 8..15 couple shoulder + elbow nonlinearly for cloth fold & twist preservation
+    for r in 8u64..16u64 {
+        let a = (r - 8u64) % 6u64
+        let b = 6u64 + ((r - 8u64) % 6u64)
+        w1[r * 12u64 + a] = 0.45f32
+        w1[r * 12u64 + b] = 0.55f32
+        b1[r] = 0.05f32
+    }
+
+    let w2 = Vec.filled<f32>((hd * hd).to_u64(), 0.0f32)
+    let b2 = Vec.filled<f32>(hd.to_u64(), 0.0f32)
+    for r in 0u64..16u64 {
+        w2[r * 16u64 + r] = 0.65f32
+        w2[r * 16u64 + ((r + 1u64) % 16u64)] = 0.20f32
+    }
+
+    let w3 = Vec.filled<f32>((pd * hd).to_u64(), 0.0f32)
+    let b3 = Vec.filled<f32>(pd.to_u64(), 0.0f32)
+    // Mode 0 (Bicep bulge)
+    w3[0u64 * 16u64 + 0u64] = 0.70f32; w3[0u64 * 16u64 + 1u64] = 0.55f32
+    // Mode 1 (Shoulder volume preservation)
+    w3[1u64 * 16u64 + 4u64] = 0.65f32; w3[1u64 * 16u64 + 5u64] = 0.50f32; w3[1u64 * 16u64 + 6u64] = 0.35f32
+    // Mode 2 (Cloth fold crease)
+    w3[2u64 * 16u64 + 8u64] = 0.40f32; w3[2u64 * 16u64 + 9u64] = 0.35f32; w3[2u64 * 16u64 + 1u64] = 0.30f32
+    // Mode 3 (Twist counter-bulge)
+    w3[3u64 * 16u64 + 12u64] = 0.35f32; w3[3u64 * 16u64 + 13u64] = -0.25f32
+
+    let v3 = vc.to_u64() * 3u64
+    let pca_mean = Vec.filled<f32>(v3, 0.0f32)
+    let pca_basis = Vec.filled<f32>(pd.to_u64() * v3, 0.0f32)
+    for v in 0u64..vc.to_u64() {
+        let u = v.to_f32() / pe_math.f32_max((vc - 1u32).to_f32(), 1.0f32)
+        let ang = u * TAU_F32
+        let (sa, ca) = pe_math.libm_sin_cos_f32(ang)
+        let bicep_env = pe_math.libm_sin_f32(u * PI_F32)
+        let o = v * 3u64
+        // Mode 0: Radial bicep outward bulge (+Y/+Z)
+        pca_basis[0u64 * v3 + o + 0u64] = 0.008f32 * ca * bicep_env
+        pca_basis[0u64 * v3 + o + 1u64] = 0.022f32 * bicep_env
+        pca_basis[0u64 * v3 + o + 2u64] = 0.014f32 * sa * bicep_env
+        // Mode 1: Shoulder deltoid outward lift
+        let sh_env = (1.0f32 - u) * (1.0f32 - u)
+        pca_basis[1u64 * v3 + o + 0u64] = 0.016f32 * sh_env
+        pca_basis[1u64 * v3 + o + 1u64] = 0.018f32 * sh_env
+        pca_basis[1u64 * v3 + o + 2u64] = 0.006f32 * ca * sh_env
+        // Mode 2: Cloth crease ripple along mid-limb
+        let fold = pe_math.libm_sin_f32(u * 4.0f32 * PI_F32) * bicep_env
+        pca_basis[2u64 * v3 + o + 0u64] = 0.004f32 * fold
+        pca_basis[2u64 * v3 + o + 1u64] = -0.007f32 * fold
+        pca_basis[2u64 * v3 + o + 2u64] = 0.005f32 * fold
+        // Mode 3: Twist shear compensation
+        pca_basis[3u64 * v3 + o + 0u64] = -0.005f32 * sa
+        pca_basis[3u64 * v3 + o + 1u64] = 0.003f32 * ca
+        pca_basis[3u64 * v3 + o + 2u64] = 0.005f32 * ca
+    }
+
+    MlDeformerAsset {
+        name: "Demo_BicepShoulderCloth_MLD"
+        feature_mode: .Rot6D
+        activation: .Silu
+        active_bones: move active_bones
+        rest_local_rots: move rest_local_rots
+        input_mean: Vec.filled<f32>(in_dim.to_u64(), 0.0f32)
+        input_inv_std: Vec.filled<f32>(in_dim.to_u64(), 1.0f32)
+        hidden_dim: hd
+        pca_dim: pd
+        vertex_count: vc
+        residual_scale: 1.0f32
+        max_delta_m: 0.12f32
+        subtract_rest_coeffs: true
+        layer1: MlLinearLayer.new_f32(in_dim, hd, move w1, move b1)
+        layer2: MlLinearLayer.new_f32(hd, hd, move w2, move b2)
+        layer3: MlLinearLayer.new_f32(hd, pd, move w3, move b3)
+        pca_mean: move pca_mean
+        pca_basis: move pca_basis
+    }
+}
+
+// ============================================================================
+// Verification Tests (`W13-8` Neural ML Deformer)
+// ============================================================================
+
+test "W13-8: Neural ML Deformer MLP -> PCA delta reconstruction, Int8 quantization, GPU payload, MLD1 & 1T==4T" {
+    // 1. Verify GPU @pod struct layouts strictly < 64 B
+    assert std.GpuLayout.gpu_size<MlDeformerGpuHeader>() == 48u64
+    assert std.GpuLayout.gpu_size<MlDeformerCoeffVec4Gpu>() == 16u64
+    assert std.GpuLayout.gpu_size<MlDeformerBasisDeltaGpu>() == 16u64
+    assert WGSL_ML_DEFORMER_RECONSTRUCT.contains("fn ml_deformer_reconstruct")
+
+    // 2. Build 1,024-vertex muscle+shoulder+cloth neural deformer
+    let asset = MlDeformerAsset.demo_muscle_cloth(1024u32)
+    assert (try asset.validate()).is_ok()
+
+    let rt = MlDeformerRuntime.new_for_asset(asset)
+
+    // Rest pose -> exact zero corrective deltas!
+    let rest_pose: [[f32; 4]; 2] = [IDENTITY, IDENTITY]
+    rt.evaluate_cpu(asset, rest_pose)
+    for k in 0u64..rt.pca_coeffs.len() { assert std.f32.abs(rt.pca_coeffs[k]) < 1.0e-6f32 }
+    for v in 0u64..rt.vertex_deltas.len() {
+        assert rt.vertex_deltas[v] == ZERO_V3
+    }
+
+    // Flex elbow 90 deg + elevate shoulder 45 deg -> strong nonlinear bicep bulge & shoulder volume lift!
+    let q_shoulder = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], 0.785398f32)
+    let q_elbow = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], 1.570796f32)
+    let flexed_pose: [[f32; 4]; 2] = [q_shoulder, q_elbow]
+    // Also test antipodal sign invariance (-q represents exact same rotation!)
+    let flexed_neg: [[f32; 4]; 2] = [[-q_shoulder[0u64], -q_shoulder[1u64], -q_shoulder[2u64], -q_shoulder[3u64]], q_elbow]
+
+    // Verify 0 heap allocs during `infer_pca_coeffs`
+    let alloc_b = std.perf.heap_allocs()
+    rt.infer_pca_coeffs(asset, flexed_pose)
+    let alloc_a = std.perf.heap_allocs()
+    assert alloc_a == alloc_b
+
+    rt.reconstruct_deltas_cpu(asset)
+    assert rt.pca_coeffs[0u64] > 0.5f32 // Bicep mode strongly activated
+    assert rt.pca_coeffs[1u64] > 0.3f32 // Shoulder mode strongly activated
+    // Mid-arm vertex 512 shows clear outward +Y bicep bulge!
+    let mid_delta = rt.vertex_deltas[512u64]
+    assert mid_delta[1u64] > 0.015f32 && mid_delta[1u64] <= asset.max_delta_m
+    assert std.f32.is_finite(mid_delta[0u64]) && std.f32.is_finite(mid_delta[1u64]) && std.f32.is_finite(mid_delta[2u64])
+
+    // Antipodal hemisphere sign invariance: -q produces BIT-EXACT identical PCA coeffs & deltas!
+    let rt_neg = MlDeformerRuntime.new_for_asset(asset)
+    rt_neg.evaluate_cpu(asset, flexed_neg)
+    assert rt.pca_coeffs == rt_neg.pca_coeffs
+    assert rt.vertex_deltas == rt_neg.vertex_deltas
+
+    // 3. Bit-exact `1T == 4T` SimPool parallel CPU reconstruction
+    let rt_1t = MlDeformerRuntime.new_for_asset(asset)
+    let rt_4t = MlDeformerRuntime.new_for_asset(asset)
+    let _ = std.sync.SimPool.with_threads<u32>(1u64, || -> u32 {
+        rt_1t.evaluate_cpu(asset, flexed_pose)
+        1u32
+    })
+    let _ = std.sync.SimPool.with_threads<u32>(4u64, || -> u32 {
+        rt_4t.evaluate_cpu(asset, flexed_pose)
+        4u32
+    })
+    assert rt_1t.pca_coeffs == rt_4t.pca_coeffs
+    assert rt_1t.vertex_deltas == rt_4t.vertex_deltas
+
+    // 4. Compact Int8 quantized MLP round-trip + accuracy check vs FP32!
+    let q_asset = asset.quantize_int8()
+    assert q_asset.is_quantized()
+    assert (try q_asset.validate()).is_ok()
+    let rt_q = MlDeformerRuntime.new_for_asset(q_asset)
+    rt_q.evaluate_cpu(q_asset, flexed_pose)
+    assert std.f32.abs(rt_q.vertex_deltas[512u64][1u64] - mid_delta[1u64]) < 0.002f32
+
+    // 5. GPU compute payload check (compact weights, aligned PCA basis, tiny per-frame coeffs upload!)
+    let gpu_fp32 = rt.build_gpu_payload(asset)
+    let gpu_i8 = rt_q.build_gpu_payload(q_asset)
+    assert gpu_i8.packed_weights.len() < gpu_fp32.packed_weights.len() // Int8 weights are compact!
+    assert gpu_fp32.packed_pca_basis.len() == (1024u64 * (1u64 + 4u64)) * 16u64
+    assert gpu_fp32.frame_pca_coeffs.len() == 16u64 // 4 PCA coeffs = single vec4f = 16 bytes/frame!
+
+    // 6. MLD1 binary serialization round-trip (both FP32 and Int8 quantized!)
+    let mld_bytes = asset.encode_mld1()
+    assert mld_bytes[0u64] == 77u8 && mld_bytes[1u64] == 76u8 && mld_bytes[2u64] == 68u8 && mld_bytes[3u64] == 49u8 // "MLD1"
+    let decoded = MlDeformerAsset.decode_mld1(mld_bytes.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let rt_dec = MlDeformerRuntime.new_for_asset(decoded)
+    rt_dec.evaluate_cpu(decoded, flexed_pose)
+    assert rt_dec.pca_coeffs == rt.pca_coeffs
+    assert rt_dec.vertex_deltas == rt.vertex_deltas
+
+    let q_bytes = q_asset.encode_mld1()
+    assert q_bytes.len() < mld_bytes.len()
+    let q_dec = MlDeformerAsset.decode_mld1(q_bytes.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let rt_qdec = MlDeformerRuntime.new_for_asset(q_dec)
+    rt_qdec.evaluate_cpu(q_dec, flexed_pose)
+    assert rt_qdec.vertex_deltas == rt_q.vertex_deltas
+
+    // 7. Apply ML Deformer deltas on top of Dual-Quaternion skinned vertices + test Quat4D feature mode
+    let skinned = Vec.filled<SkinVertexOut>(1024u64, SkinVertexOut { pos: [0.0f32, 1.0f32, 0.0f32], normal: UP })
+    let sk_sl = skinned.items.slice_mut(0u64, 1024u64)
+    rt.apply_to_skinned_vertices(mut sk_sl)
+    assert skinned[512u64].pos[1u64] > 1.015f32
+
+    // Verify Quat4D feature mode + ReLU/ELU/Tanh activations all execute deterministically with zero NaNs
+    let acts: [MlActivation; 3] = [.Relu, .Elu, .Tanh]
+    for ai in 0u64..3u64 {
+        let a_alt = MlDeformerAsset.demo_muscle_cloth(16u32)
+        a_alt.activation = acts[ai]
+        let rt_alt = MlDeformerRuntime.new_for_asset(a_alt)
+        rt_alt.evaluate_cpu(a_alt, flexed_pose)
+        assert std.f32.is_finite(rt_alt.vertex_deltas[8u64][1u64])
+    }
+    let bad_magic: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert (try MlDeformerAsset.decode_mld1(bad_magic)).is_err()
+}

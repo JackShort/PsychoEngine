@@ -289,6 +289,13 @@ def compile_clang(args):
     if "-c" not in args or "--" not in args or not args[-1].endswith(".ll"):
         become(cc, args)
     source = Path(args[-1])
+    if os.name == "nt":
+        # Venom puts hashed shards several folders below the staged checkout.
+        # On Windows a normal temp root can put both the input and the
+        # rewritten sibling beyond MAX_PATH, even when clang can open them.
+        name = os.path.abspath(source)
+        if len(name) >= 248 and not name.startswith(("\\\\?\\", "\\\\.\\")):
+            source = Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
     opts = ["-matomics", "-mbulk-memory", "-mmutable-globals", *args]
     original = source.read_text(encoding="utf-8")
     updated = lower(original)

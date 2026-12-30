@@ -1065,7 +1065,7 @@ export function createUploads(device) {
     return device.createBuffer({ label: 'uploads', size: Math.ceil(need / STAGE_STEP) * STAGE_STEP, usage: MAP_WRITE_COPY_SRC, mappedAtCreation: true })
   }
   // The data of a stream lies in `length` bytes from `base` on.
-  function begin(bytes, base, length) {
+  function begin(bytes, base = 0, length = bytes.length) {
     data = base || length !== bytes.length ? bytes.subarray(base, base + length) : bytes
   }
   function staged() {

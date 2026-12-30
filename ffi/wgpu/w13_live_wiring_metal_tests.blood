@@ -1,0 +1,1165 @@
+/// Wave W13-WIRE-1 Real Apple M2 Max Metal End-to-End Live Wiring Proof Suite:
+///   Proves every Wave W13 GPU system wired cleanly end-to-end from real `game.json`
+///   (`environment.renderToggles`) -> `world.Environment` -> `pe_render.RenderToggles` ->
+///   `Painter` / `PainterExtras` on real Metal hardware (`FLAG_VALIDATION`, 0 validation errors, 0 leaks):
+///     1. Default `Painter` (all W13 toggles `false`): 0 W13 GPU stages allocated, 0 leaks.
+///     2. `fftBloom: true` via `game.json`: real GPU 2D Stockham FFT convolution bloom executes
+///        live inside `Painter.draw_deformed` with measurable non-zero linear HDR & SDR pixel delta.
+///     3. `sssProfiles: true` via `game.json`: real 2-pass bilateral Burley SSS LUT executes
+///        live inside `Painter.draw_deformed` with pixel delta, 0 validation errors & 0 leaks.
+///     4. `rvt: true` & `weatherSurface: true` via `game.json`: both initialize lazily, execute live
+///        across multi-frame motion, advance RVT baked/resident pages + weather ripples/footprints/puddles.
+///     5. `restirGiPt: true, neuralRadianceCache: true` via `game.json`: `nrc_enabled() == true`,
+///        trains & infers live inside `Painter.draw_deformed` (both GI and PT modes!), 0 leaks.
+///     6. `megaLights: true` with emissive mesh (`EmissiveMeshCdf`) & analytical area lights
+///        (`Sphere`/`Quad`/`Disk`/`Tube`): executes inside `Painter.draw_deformed` with non-zero
+///        pixel delta, `mega_lights_emissive_cdf_active() == true`, and 0 leaks.
+///     7. `eyePhotoreal: true` + `naniteTessellation: true` + ALL 7 W13 toggles active simultaneously
+///        + live resize + dynamic toggle-off + full `Painter.leave` -> `live_count == 0`,
+///        `retired_count == 0`, `validation_errors == 0`!
+namespace pe.ffi.wgpu
+
+@derive(Copy)
+struct W13wDiff {
+    changed_px: u64
+    total_px: u64
+    changed_pct: f64
+    mean_abs_rgb: f64
+    max_abs_rgb: u32
+    mean_luma_a: f64
+    mean_luma_b: f64
+}
+
+priv fn w13w_fmt2(v: f64) -> str {
+    let scaled = std.f64.round(v * 100.0f64).to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 100i64
+    let frac = mag % 100i64
+    let pad = if frac < 10i64 { "0" } else { "" }
+    "${if neg { "-" } else { "" }}${whole}.${pad}${frac}"
+}
+
+priv fn w13w_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W13_WIRE_REPORT") ?? ""
+    if path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next = "${prev}${line}\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
+}
+
+priv fn w13w_open_ctx() -> (u64, u32, u32) needs { WgpuRaw, std.test.Asserts } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+        0u32, 0u64, 0u64, 0u32,
+        FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY,
+        MEMORY_HINT_PERFORMANCE,
+    )
+    assert ctx != 0u64
+    let info = PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    let st = WgpuRaw.context_adapter_info(ctx, mut info)
+    assert st == 0i32
+    let max_bl = WgpuRaw.context_max_bindless_textures(ctx)
+    (ctx, info.features, max_bl)
+}
+
+priv fn w13w_send_checked(ctx: u64, mut dev: pe_gpu_abi.GpuDevice, label: str) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let cmds = dev.stream.cmds.view_of()
+    let payload = dev.stream.payload.view_of()
+    let status = execute_stream(ctx, cmds, payload, mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("${label} Metal error (status=${status}, val_errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+}
+
+priv fn w13w_wait_readback(ctx: u64, req_id: u32, size: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 20000u32 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    assert got == size.to_i64()
+    move bytes
+}
+
+priv fn w13w_read_picture_rgba(ctx: u64, width: u32, height: u32) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let row_bytes = (width * 4u32 + 255u32) / 256u32 * 256u32
+    let size = row_bytes.to_u64() * height.to_u64()
+    let raw = w13w_wait_readback(ctx, pe_render.PICTURE_READBACK, size)
+    let v = raw.view_of()
+    let out = Vec.with_capacity<u32>(width.to_u64() * height.to_u64())
+    for y in 0u32..height {
+        let row_off = y.to_u64() * row_bytes.to_u64()
+        for x in 0u32..width {
+            out.push(read_u32_le(v, row_off + x.to_u64() * 4u64))
+        }
+    }
+    move out
+}
+
+priv fn w13w_read_hdr_f32(ctx: u64, byte_len: u32) -> Vec<f32> needs { WgpuRaw, std.test.Asserts } {
+    let raw = w13w_wait_readback(ctx, pe_render.HDR_REGION_READBACK_ID, byte_len.to_u64())
+    let v = raw.view_of()
+    let n = byte_len.to_u64() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(std.f32.from_bits(read_u32_le(v, i * 4u64)))
+    }
+    move out
+}
+
+priv fn w13w_pixel_diff(a: [u32], b: [u32]) -> W13wDiff {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0u64 {
+        return W13wDiff { changed_px: 0u64, total_px: 0u64, changed_pct: 0.0f64, mean_abs_rgb: 0.0f64, max_abs_rgb: 0u32, mean_luma_a: 0.0f64, mean_luma_b: 0.0f64 }
+    }
+    let changed = 0u64
+    let sum_abs = 0.0f64
+    let max_d = 0u32
+    let luma_a = 0.0f64
+    let luma_b = 0.0f64
+    for i in 0u64..n {
+        let pa = a[i]
+        let pb = b[i]
+        let ra = (pa & 255u32).to_i32()
+        let ga = ((pa >> 8u32) & 255u32).to_i32()
+        let ba = ((pa >> 16u32) & 255u32).to_i32()
+        let rb = (pb & 255u32).to_i32()
+        let gb = ((pb >> 8u32) & 255u32).to_i32()
+        let bb = ((pb >> 16u32) & 255u32).to_i32()
+        let dr = std.i32.abs(ra - rb).to_u32()
+        let dg = std.i32.abs(ga - gb).to_u32()
+        let db = std.i32.abs(ba - bb).to_u32()
+        let peak = std.num.max(dr, std.num.max(dg, db))
+        if peak > max_d { max_d = peak }
+        if dr + dg + db >= 3u32 { changed += 1u64 }
+        sum_abs += (dr + dg + db).to_f64()
+        luma_a += 0.2126f64 * ra.to_f64() + 0.7152f64 * ga.to_f64() + 0.0722f64 * ba.to_f64()
+        luma_b += 0.2126f64 * rb.to_f64() + 0.7152f64 * gb.to_f64() + 0.0722f64 * bb.to_f64()
+    }
+    let nf = n.to_f64()
+    W13wDiff {
+        changed_px: changed, total_px: n
+        changed_pct: 100.0f64 * changed.to_f64() / nf
+        mean_abs_rgb: sum_abs / (nf * 3.0f64)
+        max_abs_rgb: max_d
+        mean_luma_a: luma_a / nf
+        mean_luma_b: luma_b / nf
+    }
+}
+
+priv fn w13w_retire_and_verify_zero_leaks(
+    ctx: u64, mut t: pe_render.Painter, mut k: pe_render.Keeper, baseline: u64, label: str,
+) needs { WgpuRaw, std.test.Asserts } {
+    t.leave(mut k)
+    let f = try k.submit(pe_gpu_abi.CommandEncoder.new())
+    assert f is .Ok(_)
+    w13w_send_checked(ctx, mut k.dev, "${label}_retire")
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    if f is .Ok(fence) {
+        assert k.dev.complete_fence(fence)
+    }
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+    assert k.dev.leases.live_count() == baseline
+}
+
+/// Parses a REAL `game.json` project string with an authored `environment` block through
+/// `world.read_project_playable` and returns its hydrated `world.Environment`.
+priv fn w13w_parse_game_env(env_inner_json: str) -> world.Environment needs { std.test.Asserts } {
+    let game_json = "{\"schema\":1,\"id\":\"w13-live-wiring\",\"name\":\"W13 Live Wiring\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":600,\"environment\":{${env_inner_json}}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"ground\",\"name\":\"Ground\",\"components\":{\"Transform\":{\"translation\":[0,0,0]}}}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let world.Reading { project, issues } = world.read_project_playable(texts)
+    if !issues.is_empty() {
+        std.test.assert_eq("unexpected game.json parse issues", "${issues[0u64].path}: ${issues[0u64].message}", "")
+    }
+    assert issues.is_empty()
+    project.game.environment
+}
+
+const W13W_SCENE_SKIN: u32 = 1u32
+const W13W_SCENE_DARK: u32 = 2u32
+
+priv fn w13w_build_scene(
+    w: u32,
+    h: u32,
+    rain: f32,
+    glow: pe_math.Vec3,
+    scene_flags: u32,
+) -> pe_render.Picture fails { art.ArtError } {
+    let skin_hero = (scene_flags & W13W_SCENE_SKIN) != 0u32
+    let dark_ambient = (scene_flags & W13W_SCENE_DARK) != 0u32
+    let ground = art.Mesh.new()
+    ground.cuboid(pe_math.vec3(0.0f32, -0.5f32, 0.0f32), pe_math.vec3(40.0f32, 1.0f32, 40.0f32), art.surface_mat(0x888888u32, art.MAT_GROUND))
+    let scenery = art.Geometry.new()
+    scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.6f32, 1.6f32, 1.6f32]))?
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [0.85f32, 0.85f32, 0.85f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.meshes.push(move sphere_mesh)
+
+    // Hero subject directly in front of camera
+    models.placed.push(pe_render.Placed {
+        mesh: if skin_hero { 1u32 } else { 0u32 }
+        tag: 7001u32
+        look: pe_render.Look {
+            color: if skin_hero { pe_math.vec3(0.84f32, 0.62f32, 0.50f32) } else { pe_math.vec3(0.68f32, 0.64f32, 0.60f32) }
+            roughness: if skin_hero { 0.38f32 } else { 0.42f32 }
+            program: if skin_hero { pe_render.SurfaceProgram.Living } else { pe_render.SurfaceProgram.Plain }
+            shading: if skin_hero { world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32 } else { 0u32 }
+            weight: if skin_hero { 1.0f32 } else { 0.0f32 }
+            glow
+        }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, -2.5f32))
+    })
+    // Secondary receiver block nearby (lit by emissive mesh + area lights!)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32
+        tag: 7002u32
+        look: pe_render.Look {
+            color: pe_math.vec3(0.76f32, 0.74f32, 0.72f32)
+            roughness: 0.55f32
+        }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(2.1f32, 0.8f32, -3.2f32))
+    })
+
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    env.rain = rain
+    let air = pe_render.PictureAir.of(env)
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.32f32, 0.32f32, 0.0f32)
+    let sky_tbl = Vec.with_capacity<u8>(32u64 * 8u64)
+    for _ in 0u32..32u32 {
+        let b: [u8; 8] = if dark_ambient {
+            [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 60u8]
+        } else {
+            [102u8, 46u8, 102u8, 46u8, 102u8, 46u8, 0u8, 60u8]
+        }
+        for x in b { sky_tbl.push(x) }
+    }
+    let sun_str = if dark_ambient { 0.02f32 } else { 3.5f32 }
+    let amb = if dark_ambient { pe_math.vec3(0.01f32, 0.01f32, 0.015f32) } else { pe_math.vec3(0.18f32, 0.20f32, 0.24f32) }
+    let grade = world.Grade.default()
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 1.8f32, 3.2f32)
+            target: pe_math.vec3(0.2f32, 0.9f32, -2.6f32)
+            near: 0.1f32, far: 150.0f32, width: w, height: h
+        }
+        scenery: move scenery
+        models: move models
+        lamps: []
+        still: []
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.35f32, 0.85f32, 0.38f32, sun_str)
+            direct: pe_math.vec4(1.0f32, 0.96f32, 0.90f32, 1.0f32)
+            solar: pe_math.vec4(0.35f32, 0.85f32, 0.38f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: amb
+            diffuse: [none; 9], table: move sky_tbl, table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            graded: true
+            display: grade.compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, rain, -10.0f32)
+            fog: 0.0f32
+            land: gray, trail: gray, lake: gray
+        }
+        air: move air
+        tier: .Standard
+        traces: true
+    }
+}
+
+priv fn w13w_append_box_verts(
+    mut verts: Vec<pe_render.TessCoarseVertGpu>,
+    mut indices: Vec<u32>,
+    bmin: pe_math.Vec3,
+    bmax: pe_math.Vec3,
+) -> (u32, u32, u32) {
+    let first_tri = (indices.len() / 3u64).to_u32()
+    let base_v = verts.len().to_u32()
+    let corners: [pe_math.Vec3; 8] = [
+        pe_math.vec3(bmin.x, bmin.y, bmin.z), pe_math.vec3(bmax.x, bmin.y, bmin.z),
+        pe_math.vec3(bmax.x, bmax.y, bmin.z), pe_math.vec3(bmin.x, bmax.y, bmin.z),
+        pe_math.vec3(bmin.x, bmin.y, bmax.z), pe_math.vec3(bmax.x, bmin.y, bmax.z),
+        pe_math.vec3(bmax.x, bmax.y, bmax.z), pe_math.vec3(bmin.x, bmax.y, bmax.z),
+    ]
+    let center = bmin.add(bmax).scale(0.5f32)
+    for i in 0u64..8u64 {
+        let n = corners[i].sub(center).normalize()
+        verts.push(pe_render.TessCoarseVertGpu.make(corners[i], n, pe_math.Vec2.new((i & 1u64).to_f32(), ((i >> 1u64) & 1u64).to_f32())))
+    }
+    let idx: [u32; 36] = [
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
+        5u32, 1u32, 2u32, 5u32, 2u32, 6u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        7u32, 6u32, 2u32, 7u32, 2u32, 3u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+    ]
+    for i in 0u64..36u64 { indices.push(base_v + idx[i]) }
+    (first_tri, 12u32, 8u32)
+}
+
+test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires with 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        WgpuRaw.clear_resources(ctx)
+
+        let env = w13w_parse_game_env("")
+        let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+        assert !opts.toggles.has_any_w13_stage()
+
+        let k = pe_render.Keeper.new(192u32, 128u32, 512u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let p = w13w_build_scene(192u32, 128u32, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+        let t = pe_render.Painter.new(mut k, p, opts)?
+        assert !t.has_w13_resources()
+        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
+        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        w13w_send_checked(ctx, mut k.dev, "w13w_default_open")
+
+        let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+        w13w_send_checked(ctx, mut k.dev, "w13w_default_draw")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        assert k.dev.complete_fence(ff)
+
+        // Strictly ZERO W13 GPU stages allocated or run when all toggles are default false!
+        assert !t.has_w13_resources()
+        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
+        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !t.uses_rvt() && !t.uses_weather_surface() && !t.uses_sss_profiles()
+        assert !t.uses_fft_bloom() && !t.uses_eye_photoreal() && !t.uses_nanite_tessellation() && !t.uses_neural_radiance_cache()
+
+        w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_default")
+        w13w_append_report("W13W_1_DORMANT | w13_allocs=0 leaks=0 val_errors=0")
+    }
+}
+
+test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT Bloom in Painter.draw with measurable HDR & SDR delta" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+        let bright_glow = pe_math.vec3(24.0f32, 16.0f32, 8.0f32)
+
+        // Run A: fftBloom = false
+        let hdr_off = Vec.new<f32>()
+        let sdr_off = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":false}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_open")
+
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert !t.has_fft_bloom() && !t.uses_fft_bloom()
+            sdr_off = w13w_read_picture_rgba(ctx, w, h)
+
+            let .Ok(rb_len) = t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, w, h) else { assert false; return }
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_hdr")
+            hdr_off = w13w_read_hdr_f32(ctx, rb_len)
+            t.release_hdr_region_readback(mut k)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_off")
+        }
+
+        // Run B: fftBloom = true via real game.json
+        let hdr_on = Vec.new<f32>()
+        let sdr_on = Vec.new<u32>()
+        let fft_disp = 0u64
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            assert opts.toggles.fft_bloom
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_open")
+
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert t.has_fft_bloom() && t.uses_fft_bloom()
+            fft_disp = t.fft_bloom_dispatches()
+            assert fft_disp == 1u64
+            sdr_on = w13w_read_picture_rgba(ctx, w, h)
+
+            let .Ok(rb_len) = t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, w, h) else { assert false; return }
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_hdr")
+            hdr_on = w13w_read_hdr_f32(ctx, rb_len)
+            t.release_hdr_region_readback(mut k)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_on")
+        }
+
+        let hdr_changed = 0u64
+        let hdr_max_delta = 0.0f32
+        let px_n = (w * h).to_u64()
+        for i in 0u64..px_n {
+            let dr = std.f32.abs(hdr_on[i * 3u64] - hdr_off[i * 3u64])
+            let dg = std.f32.abs(hdr_on[i * 3u64 + 1u64] - hdr_off[i * 3u64 + 1u64])
+            let db = std.f32.abs(hdr_on[i * 3u64 + 2u64] - hdr_off[i * 3u64 + 2u64])
+            let pk = pe_math.f32_max(dr, pe_math.f32_max(dg, db))
+            if pk > hdr_max_delta { hdr_max_delta = pk }
+            if pk > 0.005f32 { hdr_changed += 1u64 }
+        }
+        let sdr_diff = w13w_pixel_diff(sdr_off.view_of(), sdr_on.view_of())
+        assert hdr_changed > 50u64 && hdr_max_delta > 0.02f32
+        assert sdr_diff.changed_px > 20u64 && sdr_diff.max_abs_rgb >= 4u32
+
+        // Run C (3-frame TAA/TSR enabled `smooth != .Off`!): verify crisp starburst delta on
+        // frames 1..3, ZERO legacy bloom passes, AND ZERO recursive TAA brightness runaway!
+        let taa_off_f1 = Vec.new<u32>()
+        let taa_off_f3 = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":false}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Tsr }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_off_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.016f32
+                let read_now = fi == 0u32 || fi == 2u32
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_off_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                if fi == 0u32 { taa_off_f1 = w13w_read_picture_rgba(ctx, w, h) }
+                if fi == 2u32 { taa_off_f3 = w13w_read_picture_rgba(ctx, w, h) }
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_taa_off")
+        }
+
+        let taa_on_f1 = Vec.new<u32>()
+        let taa_on_f3 = Vec.new<u32>()
+        let legacy_bloom_passes = 0u32
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Tsr }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.016f32
+                let read_now = fi == 0u32 || fi == 2u32
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert t.has_fft_bloom() && t.uses_fft_bloom()
+                if t.has_frame_pass(.Bloom) || t.has_frame_pass(.Glow) {
+                    legacy_bloom_passes += 1u32
+                }
+                if fi == 0u32 { taa_on_f1 = w13w_read_picture_rgba(ctx, w, h) }
+                if fi == 2u32 { taa_on_f3 = w13w_read_picture_rgba(ctx, w, h) }
+            }
+            assert t.fft_bloom_dispatches() == 3u64
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_taa_on")
+        }
+
+        let taa_d1 = w13w_pixel_diff(taa_off_f1.view_of(), taa_on_f1.view_of())
+        let taa_d3 = w13w_pixel_diff(taa_off_f3.view_of(), taa_on_f3.view_of())
+        let frame1_luma = taa_d1.mean_luma_b
+        let frame3_luma = taa_d3.mean_luma_b
+        w13w_append_report("W13W_2_FFT_BLOOM | dispatches=${fft_disp} hdr_changed=${hdr_changed} hdr_max_delta=${w13w_fmt2(hdr_max_delta.to_f64())} sdr_changed=${sdr_diff.changed_px} sdr_max=${sdr_diff.max_abs_rgb} | taa_f1_changed=${taa_d1.changed_px} taa_f3_changed=${taa_d3.changed_px} taa_luma_f1=${w13w_fmt2(frame1_luma)} taa_luma_f3=${w13w_fmt2(frame3_luma)} legacy_bloom_passes=${legacy_bloom_passes} leaks=0")
+        assert legacy_bloom_passes == 0u32
+        assert taa_d1.changed_px > 20u64 && taa_d3.changed_px > 20u64
+        assert frame3_luma <= frame1_luma * 1.15f64
+    }
+}
+
+test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley SSS LUT in Painter.draw with pixel delta & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (640u32, 480u32)
+
+        // Run 0 (Zero-Work Skip Proof): pure opaque stone scene with `sssProfiles: true` executes
+        // STRICTLY 0 SSS GPU passes and allocates 0 SSS resources!
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"sssProfiles\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert !t.has_sss_profiles() && !t.uses_sss_profiles() && t.sss_profile_dispatches() == 0u64
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_skip")
+        }
+
+        // Run A: sssProfiles = false (opaque/no Burley SSS LUT) on a close-up portrait sphere with sharp side-grazing terminator
+        let px_off = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"sssProfiles\":false}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
+            let no_bloom = world.Grade.default()
+            no_bloom.bloom = 0.0f32
+            no_bloom.auto_exposure = .None
+            p.now.display = no_bloom.compile().params
+            p.lens.near = 0.05f32
+            p.lens.eye = pe_math.vec3(0.0f32, 1.02f32, -1.55f32)
+            p.lens.target = pe_math.vec3(0.35f32, 1.0f32, -2.5f32)
+            p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_off_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_off_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert !t.has_sss_profiles() && !t.uses_sss_profiles()
+            px_off = w13w_read_picture_rgba(ctx, w, h)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_off")
+        }
+
+        // Run B: sssProfiles = true via real game.json (WITHOUT force_foreground -> exact non-SSS isolation!)
+        let px_on = Vec.new<u32>()
+        let sss_disp = 0u64
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"sssProfiles\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            assert opts.toggles.sss_profiles
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
+            let no_bloom = world.Grade.default()
+            no_bloom.bloom = 0.0f32
+            no_bloom.auto_exposure = .None
+            p.now.display = no_bloom.compile().params
+            p.lens.near = 0.05f32
+            p.lens.eye = pe_math.vec3(0.0f32, 1.02f32, -1.55f32)
+            p.lens.target = pe_math.vec3(0.35f32, 1.0f32, -2.5f32)
+            p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert t.has_sss_profiles() && t.uses_sss_profiles()
+            sss_disp = t.sss_profile_dispatches()
+            assert sss_disp == 1u64
+            px_on = w13w_read_picture_rgba(ctx, w, h)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_on")
+        }
+
+        // Verify exact non-SSS pixel isolation in top-right 16x16 sky & bottom-right 16x16 ground/stone corners (0 changed pixels!).
+        let border_changed = 0u64
+        for y in 0u32..16u32 {
+            for x in (w - 16u32)..w {
+                let top_idx = (y * w + x).to_u64()
+                if px_off[top_idx] != px_on[top_idx] { border_changed += 1u64 }
+                let bot_idx = ((h - 16u32 + y) * w + x).to_u64()
+                if px_off[bot_idx] != px_on[bot_idx] { border_changed += 1u64 }
+            }
+        }
+        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
+
+        // Run C (Deferred VisBuffer Per-Material SSS Profile Classification: Skin + Jade + Marble + Stone isolation!)
+        let df_off = Vec.new<u32>()
+        let df_on = Vec.new<u32>()
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let tog_s = if mode == 0u32 {
+                "\"renderToggles\":{\"visBinned\":true,\"sssProfiles\":false}"
+            } else {
+                "\"renderToggles\":{\"visBinned\":true,\"sssProfiles\":true}"
+            }
+            let env = w13w_parse_game_env(tog_s)
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
+            // Add a Jade translucent sphere (green-dominant -> profile 5) & Marble sphere (bright white -> profile 4)!
+            p.models.placed.push(pe_render.Placed {
+                mesh: 1u32, tag: 7010u32
+                look: pe_render.Look { color: pe_math.vec3(0.18f32, 0.78f32, 0.42f32), roughness: 0.30f32, program: pe_render.SurfaceProgram.Living, shading: world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32, weight: 1.0f32 }
+                place: pe_math.Mat4.from_translation(pe_math.vec3(-1.05f32, 0.95f32, -2.6f32))
+            })
+            p.models.placed.push(pe_render.Placed {
+                mesh: 1u32, tag: 7011u32
+                look: pe_render.Look { color: pe_math.vec3(0.90f32, 0.89f32, 0.88f32), roughness: 0.28f32, program: pe_render.SurfaceProgram.Living, shading: world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32, weight: 1.0f32 }
+                place: pe_math.Mat4.from_translation(pe_math.vec3(1.05f32, 0.95f32, -2.6f32))
+            })
+            p.lens.eye = pe_math.vec3(0.0f32, 1.05f32, -0.65f32)
+            p.lens.target = pe_math.vec3(0.0f32, 0.95f32, -2.6f32)
+            p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_open_${mode}")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_draw_${mode}")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.uses_sss_profiles()
+                df_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_sss_profiles() && t.uses_sss_profiles() && t.sss_profile_dispatches() == 1u64
+                df_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_df_${mode}")
+        }
+        let df_border_changed = 0u64
+        for y in 0u32..24u32 {
+            for x in 0u32..24u32 {
+                let idx = (y * w + x).to_u64()
+                if df_off[idx] != df_on[idx] { df_border_changed += 1u64 }
+            }
+        }
+        let df_diff = w13w_pixel_diff(df_off.view_of(), df_on.view_of())
+        w13w_append_report("W13W_3_SSS_PROFILES | skip_opaque=0_disp dispatches=${sss_disp} fwd_changed=${diff.changed_px} max_abs=${diff.max_abs_rgb} border_isolated=${border_changed} | deferred_multi_mat_changed=${df_diff.changed_px} df_max_abs=${df_diff.max_abs_rgb} df_border_isolated=${df_border_changed} leaks=0")
+        assert sss_disp == 1u64 && diff.changed_px > 10u64 && border_changed == 0u64
+        assert df_diff.changed_px > 20u64 && df_border_changed == 0u64
+    }
+}
+
+test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live with REAL final-output SDR pixel deltas & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        // Sub-proof A (RVT Live Composite Pixel Delta):
+        // Render real scene with `rvt: true` WITHOUT a VT decal vs WITH a bright red/yellow
+        // `push_rvt_decal` stamped on the visible ground -> assert `changed_px > 100` on FINAL SDR OUTPUT!
+        let px_rvt_no_decal = Vec.new<u32>()
+        let px_rvt_with_decal = Vec.new<u32>()
+        let rvt_res_cnt = 0u32
+        let rvt_bakes = 0u64
+        let rvt_decals = 0u32
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"rvt\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            assert opts.toggles.rvt
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 4096u32, phys_pages_x: 8u32, phys_pages_y: 8u32, max_bakes_per_frame: 24u32 })
+            if mode == 1u32 {
+                // Bright yellow-crimson VT decal stamped right on the visible foreground ground!
+                t.push_rvt_decal(pe_render.RvtDecalStampGpu.rect(
+                    0.0f32, -0.5f32, 3.5f32, 3.5f32, 0.0f32,
+                    pe_math.vec3(0.98f32, 0.14f32, 0.04f32), 0.35f32, 0.98f32, 0.0f32,
+                ))
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert t.has_rvt() && t.uses_rvt()
+            if mode == 0u32 {
+                px_rvt_no_decal = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                let .Some(rst) = t.rvt_stats() else { assert false; return }
+                rvt_res_cnt = rst.resident_count
+                rvt_bakes = rst.total_bakes
+                rvt_decals = rst.decal_count
+                px_rvt_with_decal = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_rvt_m${mode}")
+        }
+        let rvt_diff = w13w_pixel_diff(px_rvt_no_decal.view_of(), px_rvt_with_decal.view_of())
+
+        // Sub-proof B (Weather Surface Live Composite Pixel Delta + Pre-Draw Queue Proof):
+        // Render real scene with `weatherSurface: false` vs `weatherSurface: true` (rain + pre-draw
+        // splash impulse + pre-draw boot footprint!) -> assert `changed_px > 100` on FINAL SDR OUTPUT!
+        let px_wx_off = Vec.new<u32>()
+        let px_wx_on = Vec.new<u32>()
+        let wx_frames = 0u32
+        let wx_wet = 0.0f32
+        let wx_puddle = 0.0f32
+        let wx_fp = 0u64
+        let wx_imp = 0u64
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"rain\":0.90,\"renderToggles\":{\"weatherSurface\":false}"
+            } else {
+                "\"rain\":0.90,\"renderToggles\":{\"weatherSurface\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, env.rain, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            if mode == 1u32 {
+                t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 256u32, world_extent_m: 24.0f32 })
+                // Queue splash impulse & boot footprint BEFORE first `draw()` -> must NEVER be silently dropped!
+                t.push_weather_impulse(pe_render.WeatherImpulseGpu.splash(0.0f32, -0.5f32, 0.55f32, 1.0f32))
+                t.push_weather_footprint(pe_render.FootprintStampGpu.boot(-0.35f32, -0.4f32, 0.35f32, -0.8f32, 0.30f32, 0.14f32))
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.05f32
+                p.models.placed[0u64].place = pe_math.Mat4.from_translation(pe_math.vec3(fi.to_f32() * 0.35f32, 1.0f32, -2.5f32))
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: fi == 2u32 })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+            }
+            if mode == 0u32 {
+                assert !t.has_weather_surface() && !t.uses_weather_surface()
+                px_wx_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_weather_surface() && t.uses_weather_surface()
+                let .Some(wst) = t.weather_surface_stats() else { assert false; return }
+                wx_frames = wst.frame_index
+                wx_wet = wst.wetness_level
+                wx_puddle = wst.puddle_fill
+                wx_fp = wst.total_footprints
+                wx_imp = wst.total_impulses
+                px_wx_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_wx_m${mode}")
+        }
+        let wx_diff = w13w_pixel_diff(px_wx_off.view_of(), px_wx_on.view_of())
+
+        w13w_append_report("W13W_4_RVT_WEATHER | rvt_resident=${rvt_res_cnt} rvt_bakes=${rvt_bakes} rvt_decals=${rvt_decals} rvt_decal_changed_px=${rvt_diff.changed_px} rvt_max_abs=${rvt_diff.max_abs_rgb} | wx_frames=${wx_frames} wet=${w13w_fmt2(wx_wet.to_f64())} puddle=${w13w_fmt2(wx_puddle.to_f64())} fp=${wx_fp} imp=${wx_imp} wx_changed_px=${wx_diff.changed_px} wx_max_abs=${wx_diff.max_abs_rgb} leaks=0")
+        assert rvt_res_cnt >= 1u32 && rvt_bakes >= 1u64 && rvt_decals == 1u32
+        assert rvt_diff.changed_px > 100u64 && rvt_diff.max_abs_rgb >= 10u32
+        assert wx_frames == 3u32 && wx_wet > 0.0f32 && wx_puddle > 0.0f32
+        assert wx_fp >= 1u64 && wx_imp >= 1u64
+        assert wx_diff.changed_px > 100u64 && wx_diff.max_abs_rgb >= 6u32
+    }
+}
+
+test "W13-WIRE-1-METAL-5: game.json restirGiPt:true + neuralRadianceCache:true trains & infers live in Painter.draw (GI & PT) with 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        WgpuRaw.clear_resources(ctx)
+        let (w, h) = (160u32, 96u32)
+
+        let env = w13w_parse_game_env("\"renderToggles\":{\"restirGiPt\":true,\"neuralRadianceCache\":true}")
+        let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+        assert opts.toggles.restir_gi_pt && opts.toggles.neural_radiance_cache
+
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let p = w13w_build_scene(w, h, 0.0f32, pe_math.vec3(6.0f32, 4.0f32, 2.0f32), 0u32)?
+        let t = pe_render.Painter.new(mut k, p, opts)?
+        w13w_send_checked(ctx, mut k.dev, "w13w_nrc_open")
+
+        // 2 frames in ReSTIR GI + NRC mode
+        for fi in 0u32..2u32 {
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_nrc_gi_${fi}")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+        }
+        assert t.uses_restir_gi_pt() && t.nrc_enabled() && t.uses_neural_radiance_cache()
+        let .Some(st_gi) = t.nrc_stats() else { assert false; return }
+        assert st_gi.enabled && st_gi.frame_index == 2u32 && st_gi.adam_steps >= 4u32
+
+        // Switch to ReSTIR PT + NRC mode and verify PT NRC path executes cleanly too!
+        t.set_restir_pt_mode(mut k, true)
+        let f_pt = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+        w13w_send_checked(ctx, mut k.dev, "w13w_nrc_pt")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        assert k.dev.complete_fence(f_pt)
+        assert t.nrc_enabled() && t.uses_neural_radiance_cache()
+        let .Some(st_pt) = t.nrc_stats() else { assert false; return }
+        assert st_pt.enabled && st_pt.frame_index >= 1u32 && st_pt.adam_steps >= 2u32
+
+        w13w_append_report("W13W_5_NRC_RESTIR | gi_frames=${st_gi.frame_index} gi_adam=${st_gi.adam_steps} pt_frames=${st_pt.frame_index} pt_adam=${st_pt.adam_steps} params=${st_pt.total_params} leaks=0")
+
+        // Dynamically disable NRC while keeping ReSTIR active -> nrc_enabled drops to false cleanly!
+        let tog_no_nrc = t.render_toggles()
+        tog_no_nrc.neural_radiance_cache = false
+        t.set_render_toggles(mut k, tog_no_nrc)?
+        assert !t.nrc_enabled()
+
+        w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_nrc")
+    }
+}
+
+test "W13-WIRE-1-METAL-6: game.json megaLights:true with EmissiveMeshCdf + analytical area lights produces non-zero pixel delta & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        // Run A: dark scene, megaLights:true, NO emissive glow, NO area lights
+        let px_dark = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"megaLights\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_DARK)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_ml_dark_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_ml_dark_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert t.uses_mega_lights() && !t.mega_lights_emissive_cdf_active()
+            px_dark = w13w_read_picture_rgba(ctx, w, h)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_ml_dark")
+        }
+
+        // Run B: megaLights:true WITH glowing emissive mesh (`EmissiveMeshCdf`) + 4 analytical area lights!
+        let px_lit = Vec.new<u32>()
+        let em_tris = 0u64
+        let area_cnt = 0u64
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"megaLights\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.vec3(16.0f32, 8.0f32, 3.0f32), W13W_SCENE_DARK)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            // Register all 4 analytical area light shapes: Sphere, Quad (Rect), Disk, Tube!
+            t.push_area_light(pe_render.RestirLight.sphere(
+                pe_math.vec3(-1.5f32, 2.5f32, -1.5f32), 0.35f32, 18.0f32, pe_math.vec3(45.0f32, 32.0f32, 18.0f32), true,
+            ))
+            t.push_area_light(pe_render.RestirLight.rect(
+                pe_math.vec3(1.8f32, 3.0f32, -2.5f32), pe_math.vec3(0.8f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 0.6f32),
+                20.0f32, pe_math.vec3(24.0f32, 30.0f32, 42.0f32), true, true,
+            ))
+            t.push_area_light(pe_render.RestirLight.disk(
+                pe_math.vec3(0.0f32, 3.5f32, -2.0f32), pe_math.vec3(0.0f32, -1.0f32, 0.0f32), 0.5f32,
+                16.0f32, pe_math.vec3(36.0f32, 28.0f32, 22.0f32), pe_render.AREA_FLAG_CASTS_SHADOW,
+            ))
+            t.push_area_light(pe_render.RestirLight.tube(
+                pe_math.vec3(2.5f32, 2.2f32, -1.2f32), pe_math.vec3(0.0f32, 0.6f32, 0.0f32), 0.12f32,
+                16.0f32, pe_math.vec3(18.0f32, 38.0f32, 28.0f32), true, true,
+            ))
+            w13w_send_checked(ctx, mut k.dev, "w13w_ml_lit_open")
+
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_ml_lit_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert t.uses_mega_lights()
+            assert t.mega_lights_emissive_cdf_active()
+            em_tris = t.emissive_cdf_triangle_count()
+            area_cnt = t.area_light_count()
+            assert em_tris >= 12u64 && area_cnt == 4u64
+            px_lit = w13w_read_picture_rgba(ctx, w, h)
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_ml_lit")
+        }
+
+        let diff = w13w_pixel_diff(px_dark.view_of(), px_lit.view_of())
+        w13w_append_report("W13W_6_MEGALIGHTS_CDF_AREA | em_cdf_tris=${em_tris} area_lights=${area_cnt} changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} luma=${w13w_fmt2(diff.mean_luma_a)}->${w13w_fmt2(diff.mean_luma_b)} leaks=0")
+        assert diff.changed_px > 100u64 && diff.max_abs_rgb > 20u32 && diff.mean_luma_b > diff.mean_luma_a
+    }
+}
+
+test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+Asm+Skinned DQ) + resize + toggle-off + Painter.leave 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        WgpuRaw.clear_resources(ctx)
+        let (w, h) = (192u32, 128u32)
+
+        let env = w13w_parse_game_env("\"rain\":0.6,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true,\"sssProfiles\":true,\"fftBloom\":true,\"eyePhotoreal\":true,\"restirGiPt\":true,\"neuralRadianceCache\":true,\"naniteTessellation\":true}")
+        let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+        assert opts.toggles.rvt && opts.toggles.weather_surface && opts.toggles.sss_profiles
+        assert opts.toggles.fft_bloom && opts.toggles.eye_photoreal && opts.toggles.restir_gi_pt
+        assert opts.toggles.neural_radiance_cache && opts.toggles.nanite_tessellation
+
+        let k = pe_render.Keeper.new(w, h, 1u64 << 30u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let p = w13w_build_scene(w, h, env.rain, pe_math.vec3(10.0f32, 6.0f32, 4.0f32), W13W_SCENE_SKIN)?
+        let t = pe_render.Painter.new(mut k, p, opts)?
+        t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
+        t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 128u32, world_extent_m: 16.0f32 })
+        t.push_eye_instance(
+            pe_math.vec3(-0.9f32, 1.35f32, -0.5f32), 0.28f32,
+            pe_math.vec3(0.15f32, 0.05f32, 1.0f32).normalize(), .OceanBlue,
+        )
+
+        // Populate all 3 Nanite 2.0 stages (Adaptive Tessellation + Assemblies + Skinned DQ)
+        let t_verts = Vec.new<pe_render.TessCoarseVertGpu>()
+        let t_idxs = Vec.new<u32>()
+        let bmin = pe_math.vec3(-1.0f32, 0.0f32, -3.5f32)
+        let bmax = pe_math.vec3(1.0f32, 2.0f32, -1.5f32)
+        let (ft, tc, vc) = w13w_append_box_verts(mut t_verts, mut t_idxs, bmin, bmax)
+        let patches: [pe_render.DicePatchGpu; 1] = [
+            pe_render.DicePatchGpu.make(ft, tc, 0u32, 1u32, 0.06f32, 0.5f32, pe_math.Vec2.new(1.0f32, 1.0f32), bmin, bmax, 4u32, pe_render.TESS_HEIGHT_ANALYTIC),
+        ]
+        t.upload_nanite_tess_scene(mut k, patches, t_verts.view_of(), t_idxs.view_of(), 8192u32)?
+
+        let parts: [pe_render.AssemblyPartDesc; 1] = [
+            pe_render.AssemblyPartDesc.make(bmin, bmax, 0.05f32, ft, tc, vc, 10u32),
+        ]
+        let nodes: [pe_render.AssemblyNodeInstance; 1] = [
+            pe_render.AssemblyNodeInstance.from_mat4(pe_math.Mat4.identity(), 0u32, pe_render.ASM_MATERIAL_INHERIT),
+        ]
+        let roots: [pe_render.AssemblyRootInstance; 1] = [
+            pe_render.AssemblyRootInstance.from_mat4(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -2.0f32)), 0u32, 1u32, 0u32),
+        ]
+        t.upload_nanite_assembly_dag(mut k, parts, nodes, roots, t_verts.view_of(), t_idxs.view_of(), 256u32)?
+
+        let sk_verts = Vec.new<pe_render.SkinnedClusterVertGpu>()
+        let sk_idxs = Vec.new<u32>()
+        let sk_lo = pe_math.vec3(-0.4f32, 0.2f32, -2.8f32)
+        let sk_hi = pe_math.vec3(0.4f32, 1.2f32, -2.2f32)
+        let sk_corners: [pe_math.Vec3; 8] = [
+            pe_math.vec3(sk_lo.x, sk_lo.y, sk_lo.z), pe_math.vec3(sk_hi.x, sk_lo.y, sk_lo.z),
+            pe_math.vec3(sk_hi.x, sk_hi.y, sk_lo.z), pe_math.vec3(sk_lo.x, sk_hi.y, sk_lo.z),
+            pe_math.vec3(sk_lo.x, sk_lo.y, sk_hi.z), pe_math.vec3(sk_hi.x, sk_lo.y, sk_hi.z),
+            pe_math.vec3(sk_hi.x, sk_hi.y, sk_hi.z), pe_math.vec3(sk_lo.x, sk_hi.y, sk_hi.z),
+        ]
+        let sk_c = sk_lo.add(sk_hi).scale(0.5f32)
+        for ci in 0u64..8u64 {
+            sk_verts.push(pe_render.SkinnedClusterVertGpu.make(
+                sk_corners[ci], sk_corners[ci].sub(sk_c).normalize(), pe_math.Vec2.new(0.0f32, 0.0f32),
+                [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            ))
+        }
+        let sk_box: [u32; 36] = [
+            4u32, 5u32, 6u32, 4u32, 6u32, 7u32, 1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
+            5u32, 1u32, 2u32, 5u32, 2u32, 6u32, 0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+            7u32, 6u32, 2u32, 7u32, 2u32, 3u32, 0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        ]
+        for ii in 0u64..36u64 { sk_idxs.push(sk_box[ii]) }
+        let sk_bounds: [pe_render.SkinnedClusterBoundGpu; 1] = [
+            pe_render.SkinnedClusterBoundGpu.make(
+                sk_lo, sk_hi, 0.04f32, 1.0f32, [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+                0u32, 12u32, 0u32, 0u32, 1u32,
+            ),
+        ]
+        let dq_id = pe_render.SkinDqJointGpu.identity()
+        t.upload_nanite_skinned_mesh(mut k, sk_bounds, sk_verts.view_of(), sk_idxs.view_of(), [dq_id, dq_id])?
+        w13w_send_checked(ctx, mut k.dev, "w13w_all7_open")
+
+        // Frame 1: ALL 7 W13 GPU stages execute simultaneously!
+        let f1 = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+        w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw1")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        assert k.dev.complete_fence(f1)
+
+        assert t.has_rvt() && t.uses_rvt()
+        assert t.has_weather_surface() && t.uses_weather_surface()
+        assert t.has_sss_profiles() && t.uses_sss_profiles()
+        assert t.has_fft_bloom() && t.uses_fft_bloom()
+        assert t.has_eye_photoreal() && t.uses_eye_photoreal() && t.eye_photoreal_draws() == 1u64
+        assert t.eye_photoreal_target_image() is .Some(_)
+        assert t.nrc_enabled() && t.uses_neural_radiance_cache()
+        assert t.has_nanite_tessellation() && t.uses_nanite_tessellation()
+        assert t.extras.w13.last_nanite_tess_used && t.extras.w13.last_nanite_asm_used && t.extras.w13.last_nanite_skinned_used
+
+        // Live resize + Frame 2 -> zero validation errors, all 7 stages continue seamlessly!
+        p.lens.width = 160u32
+        p.lens.height = 96u32
+        t.resize_targets(mut k, [160u32, 96u32], [160u32, 96u32])?
+        let f2 = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+        w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw2_resized")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        assert k.dev.complete_fence(f2)
+        assert t.eye_photoreal_draws() == 2u64 && t.fft_bloom_dispatches() == 1u64 && t.sss_profile_dispatches() == 1u64
+
+        // Toggle ALL 7 W13 stages OFF -> strictly 0 W13 resources retained!
+        t.set_render_toggles(mut k, pe_render.RenderToggles.default())?
+        assert !t.has_w13_resources()
+        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
+        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+
+        // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
+        w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_all7")
+        w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=tess+asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
+    }
+}
+
+test "W13-WIRE-1-METAL-8: game.json eyePhotoreal:true projects live 5-phenomenon MetaHuman eye onto Painter output with pixel delta & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        let px_off = Vec.new<u32>()
+        let px_on = Vec.new<u32>()
+        let eye_draws = 0u64
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"renderToggles\":{\"eyePhotoreal\":false}"
+            } else {
+                "\"renderToggles\":{\"eyePhotoreal\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            if mode == 1u32 {
+                // Foreground eye in full view + occluded eye behind opaque hero box (Reverse-Z depth tested!)
+                t.push_eye_instance(
+                    pe_math.vec3(0.0f32, 1.35f32, -0.55f32), 0.36f32,
+                    pe_math.vec3(0.0f32, 0.08f32, 1.0f32).normalize(), .OceanBlue,
+                )
+                t.push_eye_instance(
+                    pe_math.vec3(0.0f32, 1.0f32, -4.5f32), 0.30f32,
+                    pe_math.vec3(0.0f32, 0.0f32, 1.0f32), .HazelGreen,
+                )
+                assert t.eye_instance_count() == 2u64
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.has_eye_photoreal() && !t.uses_eye_photoreal()
+                px_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_eye_photoreal() && t.uses_eye_photoreal()
+                eye_draws = t.eye_photoreal_draws()
+                assert eye_draws == 1u64
+                px_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_eye_m${mode}")
+        }
+
+        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
+        w13w_append_report("W13W_8_EYE_PHOTOREAL | draws=${eye_draws} changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
+        assert eye_draws == 1u64 && diff.changed_px > 50u64 && diff.max_abs_rgb >= 16u32
+    }
+}
+
+test "W13-WIRE-1-METAL-9: game.json naniteTessellation:true auto-extracts Picture meshes & composites live pixel delta with 0 manual uploads & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        let px_off = Vec.new<u32>()
+        let px_on = Vec.new<u32>()
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"renderToggles\":{\"naniteTessellation\":false}"
+            } else {
+                "\"renderToggles\":{\"naniteTessellation\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            // ZERO manual `upload_nanite_*` calls! Painter MUST auto-extract `p.models` and composite live!
+            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.has_nanite_tessellation() && !t.uses_nanite_tessellation()
+                px_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_nanite_tessellation() && t.uses_nanite_tessellation()
+                assert t.extras.w13.last_nanite_tess_used && t.extras.w13.last_nanite_asm_used
+                px_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_nanite_m${mode}")
+        }
+
+        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
+        w13w_append_report("W13W_9_NANITE_AUTO_LIVE | auto_extract=ok changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
+        assert diff.changed_px > 50u64 && diff.max_abs_rgb >= 8u32
+    }
+}

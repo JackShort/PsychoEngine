@@ -25,7 +25,11 @@ struct DesktopEffects {
     pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
     pcg_recipe_digest: str = ""
     pcg_auto_queued_count: u64 = 0u64
+    pcg_sync_cache: DesktopPcgSyncCache = DesktopPcgSyncCache {}
     // #endif pe-pcg
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
 }
 
 // #if pe-pcg
@@ -34,19 +38,49 @@ fn DesktopEffects.queue_pcg_scatter(mut e: DesktopEffects, id: str, move plan: p
 }
 
 /// Extracts & auto-queues compiled `GpuPcgPlan`s from `project.scene.recipes` (`pcg.*`,
-/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), keyed by deterministic
-/// recipe+terrain BLAKE3 digest so GPU scatter dispatches once per edit and remains idle otherwise.
+/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), gated by a zero-alloc
+/// view-only terrain + recipe cache and deterministic BLAKE3 digest so steady-state frames
+/// perform 0 Terrain clones, 0 recipe string clones, and 0 heap allocations.
 fn DesktopEffects.sync_project_pcg(
     mut e: DesktopEffects,
     project: world.Project,
     terrain_override: Option<view world.Terrain> = .None,
 ) -> Result<u64, str> {
-    let terrain = match terrain_override {
-        .Some(t) => t.clone_terrain()
-        .None => project.game.terrain_or_default()
+    let recipes: view pe_codec.SortedMap<str> = project.scene.recipes
+    if recipes.is_empty() {
+        if !e.pcg_recipe_digest.is_empty() || e.pcg_sync_cache.valid {
+            if !e.pcg_recipe_digest.is_empty() {
+                e.pcg_recipe_digest.clear()
+                e.pcg.clear_pending_recipes()
+            }
+            e.pcg_sync_cache.invalidate()
+        }
+        return .Ok(0u64)
     }
     let water_y = project.game.environment.water_y
-    desktop_sync_recipes_pcg(mut e.pcg, mut e.pcg_recipe_digest, mut e.pcg_auto_queued_count, project.scene.recipes, terrain, water_y)
+    let stamp = desktop_pcg_terrain_stamp(terrain_override, project.game.terrain, water_y)
+    if e.pcg_sync_cache.matches(stamp, recipes) {
+        return .Ok(0u64)
+    }
+    match terrain_override {
+        .Some(t) => desktop_sync_recipes_pcg(
+            mut e.pcg, mut e.pcg_recipe_digest, mut e.pcg_auto_queued_count,
+            mut e.pcg_sync_cache, move stamp, recipes, t, water_y,
+        )
+        .None => match project.game.terrain {
+            .Some(t) => desktop_sync_recipes_pcg(
+                mut e.pcg, mut e.pcg_recipe_digest, mut e.pcg_auto_queued_count,
+                mut e.pcg_sync_cache, move stamp, recipes, t, water_y,
+            )
+            .None => {
+                let def_t = world.Terrain.default()
+                desktop_sync_recipes_pcg(
+                    mut e.pcg, mut e.pcg_recipe_digest, mut e.pcg_auto_queued_count,
+                    mut e.pcg_sync_cache, move stamp, recipes, def_t, water_y,
+                )
+            }
+        }
+    }
 }
 // #endif pe-pcg
 
@@ -90,7 +124,11 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-pcg
     e.pcg.retire_all(mut d)
     e.pcg_recipe_digest = ""
+    e.pcg_sync_cache.invalidate()
     // #endif pe-pcg
+    // #if pe-vfx
+    e.vfx.retire_all(mut d)
+    // #endif pe-vfx
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -163,6 +201,17 @@ fn DesktopEffects.precompile(
         let _ = fx.sync_project_pcg(proj, .Some(picture.terrain))?
     }
     // #endif pe-pcg
+    // #if pe-vfx
+    if plugins is .Some(set) && desktop_visible_vfx(set) is .Some(sim) {
+        let vframe = painter.frame_view(picture, true)
+        vframe.alpha = 0.0f32
+        vframe.restart = true
+        vframe.origin = picture.origin.truncate()
+        fx.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, fx.vfx.last_depth_view_id)?
+        fx.vfx.active = false
+        fx.vfx.niagara_active = false
+    }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -233,6 +282,22 @@ fn DesktopEffects.prepare(
     }
     if e.pcg.active { e.active = true }
     // #endif pe-pcg
+    // #if pe-vfx
+    let restart_vfx = !e.vfx.active
+    e.vfx.active = false
+    e.vfx.niagara_active = false
+    if plugins is .Some(set) && desktop_visible_vfx(set) is .Some(sim) {
+        let vframe = painter.frame_view(picture, restart_vfx)
+        vframe.alpha = alpha
+        vframe.restart = restart_vfx
+        vframe.origin = picture.origin.truncate()
+        if vframe.time_seconds <= 0.0f32 {
+            vframe.time_seconds = if sim.tick > 0u32 { sim.tick.to_f32() * pe_vfx.VFX_DT } else { vframe.gpu_frame.to_f32() * vframe.dt }
+        }
+        e.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, e.vfx.last_depth_view_id)?
+        if e.vfx.active { e.active = true }
+    }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -258,6 +323,11 @@ fn DesktopEffects.encode(
     // #if pe-destruction
     e.debris.encode(stage, ctx, mut enc, mut d)
     // #endif pe-destruction
+    // #if pe-vfx
+    if e.vfx.active {
+        e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
+    }
+    // #endif pe-vfx
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -279,6 +349,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-pcg
     e.pcg.check()?
     // #endif pe-pcg
+    // #if pe-vfx
+    if e.vfx.active { e.vfx.check()? }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -362,6 +435,14 @@ fn desktop_visible_terrain(plugins: pe_stock.DesktopPluginSet) -> Option<view pe
 }
 // #endif pe-terrain
 
+// #if pe-vfx
+fn desktop_visible_vfx(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_vfx.VfxState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].vfx) else { return .None }
+    if pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
+}
+// #endif pe-vfx
+
 // #if pe-pcg
 priv fn pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {
     let .Some(x) = v.get_view(key) else { return .None }
@@ -405,9 +486,149 @@ priv fn pcg_j_range2(v: std.json.Value, key: str) -> Option<[f32; 2]> {
     if std.f32.is_finite(a) && std.f32.is_finite(b) && a <= b { .Some([a, b]) } else { .None }
 }
 
+priv struct DesktopPcgTerrainStamp {
+    form: u8 = 0u8
+    seed: u32 = 83u32
+    elevation_bits: u32 = 0u32
+    relief_bits: u32 = 0u32
+    wavelength_bits: u32 = 0u32
+    center0_bits: u32 = 0u32
+    center1_bits: u32 = 0u32
+    radius0_bits: u32 = 0u32
+    radius1_bits: u32 = 0u32
+    water_y_bits: u32 = 0u32
+    paths_len: u64 = 0u64
+    brushes_len: u64 = 0u64
+    field_cols: u64 = 0u64
+    field_rows: u64 = 0u64
+}
+
+priv fn desktop_pcg_landform_tag(f: world.Landform) -> u8 {
+    match f {
+        .Flat => 0u8
+        .Hills => 1u8
+        .Island => 2u8
+        .Valley => 3u8
+        .Void => 4u8
+    }
+}
+
+priv fn desktop_pcg_stamp_of_terrain(t: view world.Terrain, water_y: f32) -> DesktopPcgTerrainStamp {
+    let (fc, fr) = match t.field {
+        .Some(hf) => (hf.columns, hf.rows)
+        .None => (0u64, 0u64)
+    }
+    DesktopPcgTerrainStamp {
+        form: desktop_pcg_landform_tag(t.form)
+        seed: t.seed
+        elevation_bits: std.f32.to_bits(t.elevation)
+        relief_bits: std.f32.to_bits(t.relief)
+        wavelength_bits: std.f32.to_bits(t.wavelength)
+        center0_bits: std.f32.to_bits(t.center[0u64])
+        center1_bits: std.f32.to_bits(t.center[1u64])
+        radius0_bits: std.f32.to_bits(t.radius[0u64])
+        radius1_bits: std.f32.to_bits(t.radius[1u64])
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: t.paths.len()
+        brushes_len: t.brushes.len()
+        field_cols: fc
+        field_rows: fr
+    }
+}
+
+priv fn desktop_pcg_terrain_stamp(
+    terrain_override: Option<view world.Terrain>,
+    game_terrain: Option<world.Terrain>,
+    water_y: f32,
+) -> DesktopPcgTerrainStamp {
+    if terrain_override is .Some(t) { return desktop_pcg_stamp_of_terrain(t, water_y) }
+    if game_terrain is .Some(t) { return desktop_pcg_stamp_of_terrain(t, water_y) }
+    DesktopPcgTerrainStamp {
+        form: 0u8
+        seed: 83u32
+        elevation_bits: std.f32.to_bits(0.0f32)
+        relief_bits: std.f32.to_bits(1.65f32)
+        wavelength_bits: std.f32.to_bits(19.0f32)
+        center0_bits: std.f32.to_bits(0.0f32)
+        center1_bits: std.f32.to_bits(0.0f32)
+        radius0_bits: std.f32.to_bits(32.0f32)
+        radius1_bits: std.f32.to_bits(32.0f32)
+        water_y_bits: std.f32.to_bits(water_y)
+        paths_len: 0u64
+        brushes_len: 0u64
+        field_cols: 0u64
+        field_rows: 0u64
+    }
+}
+
+priv fn desktop_pcg_stamp_eq(a: DesktopPcgTerrainStamp, b: DesktopPcgTerrainStamp) -> bool {
+    a.form == b.form
+        && a.seed == b.seed
+        && a.elevation_bits == b.elevation_bits
+        && a.relief_bits == b.relief_bits
+        && a.wavelength_bits == b.wavelength_bits
+        && a.center0_bits == b.center0_bits
+        && a.center1_bits == b.center1_bits
+        && a.radius0_bits == b.radius0_bits
+        && a.radius1_bits == b.radius1_bits
+        && a.water_y_bits == b.water_y_bits
+        && a.paths_len == b.paths_len
+        && a.brushes_len == b.brushes_len
+        && a.field_cols == b.field_cols
+        && a.field_rows == b.field_rows
+}
+
+priv struct DesktopPcgSyncCache {
+    valid: bool = false
+    stamp: DesktopPcgTerrainStamp = DesktopPcgTerrainStamp {}
+    recipes_total_len: u64 = 0u64
+    matched_keys: Vec<str> = []
+    matched_raws: Vec<str> = []
+}
+
+priv fn DesktopPcgSyncCache.invalidate(mut c: DesktopPcgSyncCache) {
+    c.valid = false
+    c.recipes_total_len = 0u64
+    c.matched_keys.clear()
+    c.matched_raws.clear()
+}
+
+priv fn DesktopPcgSyncCache.matches(
+    c: DesktopPcgSyncCache,
+    stamp: DesktopPcgTerrainStamp,
+    recipes: pe_codec.SortedMap<str>,
+) -> bool {
+    if !c.valid || c.recipes_total_len != recipes.len() || !desktop_pcg_stamp_eq(c.stamp, stamp) {
+        return false
+    }
+    let matched_i: u64 = 0u64
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        if !pcg_recipe_is_scatter_candidate(k, r) { continue }
+        if matched_i >= c.matched_keys.len()
+            || c.matched_keys[matched_i] != k
+            || c.matched_raws[matched_i] != r
+        {
+            return false
+        }
+        matched_i += 1u64
+    }
+    matched_i == c.matched_keys.len()
+}
+
+priv fn pcg_str_has_non_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return true }
+    }
+    false
+}
+
 priv fn pcg_recipe_is_scatter_candidate(key: str, raw: str) -> bool {
     if key.starts_with("pcg.") || key.starts_with("geometry.scatter.") {
-        return !raw.trim().is_empty()
+        return pcg_str_has_non_ws(raw)
     }
     if key.starts_with("geometry.output.") {
         return raw.contains("\"kind\":\"pcg\"") || raw.contains("\"kind\": \"pcg\"")
@@ -549,6 +770,8 @@ priv fn desktop_sync_recipes_pcg(
     mut pcg: pe_pcg.PcgScatterPresentation,
     mut last_digest: str,
     mut auto_queued_count: u64,
+    mut cache: DesktopPcgSyncCache,
+    move stamp: DesktopPcgTerrainStamp,
     recipes: pe_codec.SortedMap<str>,
     terrain: world.Terrain,
     water_y: f32,
@@ -558,10 +781,10 @@ priv fn desktop_sync_recipes_pcg(
             last_digest = ""
             pcg.clear_pending_recipes()
         }
+        cache.invalidate()
         return .Ok(0u64)
     }
-    let matched_keys = Vec.new<str>()
-    let matched_raws = Vec.new<str>()
+    let matched_indices = Vec.new<u64>()
     let h = pe_codec.Blake3Hasher.new()
     h.update_str("pe.pcg.auto_queue.v1")
     h.update_u32_le(terrain.seed)
@@ -571,35 +794,90 @@ priv fn desktop_sync_recipes_pcg(
     for i in 0u64..recipes.len() {
         let .Some(k) = recipes.key_at(i) else { continue }
         let .Some(r) = recipes.val_at_view(i) else { continue }
-        let ks = k.to_owned()
-        let rs = r.to_owned()
-        if !pcg_recipe_is_scatter_candidate(ks, rs) { continue }
-        h.update_str(ks)
-        h.update_str(rs)
-        matched_keys.push(move ks)
-        matched_raws.push(move rs)
+        if !pcg_recipe_is_scatter_candidate(k, r) { continue }
+        h.update_str(k)
+        h.update_str(r)
+        matched_indices.push(i)
     }
-    if matched_keys.is_empty() {
+    if matched_indices.is_empty() {
         if !last_digest.is_empty() {
             last_digest = ""
             pcg.clear_pending_recipes()
         }
+        cache.stamp = move stamp
+        cache.recipes_total_len = recipes.len()
+        cache.matched_keys.clear()
+        cache.matched_raws.clear()
+        cache.valid = true
         return .Ok(0u64)
     }
     let digest = h.finish_hex()
-    if digest == last_digest {
-        return .Ok(0u64)
-    }
     let queued: u64 = 0u64
-    for i in 0u64..matched_keys.len() {
-        if pcg_compile_recipe_plan(matched_keys[i], matched_raws[i], terrain, water_y) is .Some(plan) {
-            pcg.queue_plan(matched_keys[i], move plan)
-            queued += 1u64
+    if digest != last_digest {
+        for m in 0u64..matched_indices.len() {
+            let idx = matched_indices[m]
+            let .Some(k) = recipes.key_at(idx) else { continue }
+            let .Some(r) = recipes.val_at_view(idx) else { continue }
+            if pcg_compile_recipe_plan(k, r, terrain, water_y) is .Some(plan) {
+                pcg.queue_plan(k.to_owned(), move plan)
+                queued += 1u64
+            }
+        }
+        last_digest = move digest
+        auto_queued_count += queued
+    }
+    cache.stamp = move stamp
+    cache.recipes_total_len = recipes.len()
+    cache.matched_keys.clear()
+    cache.matched_raws.clear()
+    for m in 0u64..matched_indices.len() {
+        let idx = matched_indices[m]
+        if recipes.key_at(idx) is .Some(k) && recipes.val_at_view(idx) is .Some(r) {
+            cache.matched_keys.push(k.to_owned())
+            cache.matched_raws.push(r.to_owned())
         }
     }
-    last_digest = move digest
-    auto_queued_count += queued
+    cache.valid = true
     .Ok(queued)
+}
+
+test "B0-2 P1-5a: DesktopEffects.sync_project_pcg performs 0 heap allocations on steady-state frames" {
+    let game = world.Game.default("b02_desktop_pcg_gate", "B0-2 Desktop PCG Gate")
+    let ground = world.Terrain.default()
+    ground.form = .Flat; ground.water = .Dry
+    game.terrain = .Some(move ground)
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let fx = DesktopEffects {}
+
+    // 1. Empty recipes: 0 allocs on steady-state calls (even with terrain_override).
+    let override_t = world.Terrain.default()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    let a_empty = std.perf.heap_allocs()
+    for _ in 0u32..5u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("DesktopEffects empty-recipe sync allocs", std.perf.heap_allocs() - a_empty, 0u64)
+
+    // 2. Active PCG recipes: first sync queues plans; steady-state syncs allocate 0 bytes!
+    let _ = proj.scene.recipes.insert("pcg.forest",
+        r##"{"seed":101,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    let _ = proj.scene.recipes.insert("model.unrelated", r##"{"box":true}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady = std.perf.heap_allocs()
+    for _ in 0u32..10u32 {
+        assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    }
+    std.test.assert_eq("DesktopEffects steady-state PCG sync allocs", std.perf.heap_allocs() - a_steady, 0u64)
+
+    // 3. Recipe edit or terrain seed change invalidates cache immediately and re-queues!
+    let _ = proj.scene.recipes.insert("pcg.forest",
+        r##"{"seed":202,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    override_t.seed = 999u32
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(1u64)
+    let a_steady2 = std.perf.heap_allocs()
+    assert fx.sync_project_pcg(proj, .Some(override_t)) == .Ok(0u64)
+    std.test.assert_eq("DesktopEffects post-edit steady-state allocs", std.perf.heap_allocs() - a_steady2, 0u64)
 }
 // #endif pe-pcg
 

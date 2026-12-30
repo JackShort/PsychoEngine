@@ -59,6 +59,92 @@ pub struct VfxState {
     pub last_physics_count: u64 = 0u64
     pub last_poses_count: u64 = 0u64
     pub entity_index_synced: bool = false
+    /// Bitmask of emitters authored with `"gpuSim": true` (from `vfx.Source` or effect JSON).
+    pub gpu_sim_mask: u32 = 0u32
+    /// Bitmask of ALL GPU-Niagara-owned emitters (`gpuSim: true` OR `capacity >= 4096` OR niagara name).
+    pub niagara_emitter_mask: u32 = 0u32
+    /// Full authored `Plan` retained when GPU Niagara owns particle storage (while `plan` holds a
+    /// compact 1-slot/emitter CPU stub so 1M GPU emitters allocate zero CPU particle buffers).
+    pub gpu_plan: Option<std.Cow<Plan>> = .None
+    /// Cumulative scripted burst requests targeting GPU-Niagara-owned emitters.
+    pub gpu_burst_counts: [u32; 16] = [0u32; 16]
+    pub gpu_burst_seq: u32 = 0u32
+}
+
+/// Returns `true` when an emitter name explicitly requests GPU Niagara simulation.
+pub fn vfx_name_requests_niagara(name: str) -> bool {
+    let lower = name.lower()
+    lower.contains("gpuparticles") || lower.contains("niagara")
+}
+
+/// Returns `true` iff emitter `ei` is owned by the persistent GPU Niagara engine
+/// (`gpuSim: true`, `capacity >= 4096`, or `"niagara"`/`"gpuparticles"` name), excluding
+/// native-light-only emitters that feed CPU `LightFeed`.
+pub fn vfx_emitter_is_gpu_niagara(plan: Plan, names: [str], gpu_sim_mask: u32, ei: u64) -> bool {
+    if ei >= plan.emitter_count.to_u64() || ei >= PLAN_EMITTERS { return false }
+    let e = plan.emitters[ei]
+    if (e.flags & NATIVE_LIGHT) != 0u32 && (e.render & 7u32) == 0u32 { return false }
+    if (gpu_sim_mask & (1u32 << ei.to_u32())) != 0u32 { return true }
+    if e.capacity >= NIAGARA_AUTO_CAPACITY_THRESHOLD { return true }
+    if ei < names.len() && vfx_name_requests_niagara(names[ei]) { return true }
+    false
+}
+
+/// Computes the 16-bit mask of all GPU-Niagara-owned emitters in `plan`.
+pub fn compute_niagara_emitter_mask(plan: Plan, names: [str], gpu_sim_mask: u32) -> u32 {
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    let mask: u32 = 0u32
+    for i in 0u64..ec {
+        if vfx_emitter_is_gpu_niagara(plan, names, gpu_sim_mask, i) {
+            mask = mask | (1u32 << i.to_u32())
+        }
+    }
+    mask
+}
+
+/// Builds a compact, `plan_valid`-compliant CPU plan where GPU-Niagara-owned emitters occupy
+/// only 1 dummy slot with zero CPU spawn/burst rate (preserving instance transforms, params,
+/// and any mixed CPU emitters without allocating 1M CPU `Particle` slots).
+priv fn build_cpu_plan_for_niagara(full: Plan, niagara_mask: u32) -> Plan {
+    let cpu = full.duplicate()
+    let ec = if cpu.emitter_count.to_u64() < PLAN_EMITTERS { cpu.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    let next_first: u32 = 0u32
+    for i in 0u64..ec {
+        let em = cpu.emitters[i]
+        em.first = next_first
+        if (niagara_mask & (1u32 << i.to_u32())) != 0u32 {
+            em.capacity = 1u32
+            em.rate = 0.0f32
+            em.per_metre = 0.0f32
+            em.burst_count = 0u32
+        }
+        next_first = sat_add_u32(next_first, em.capacity)
+        cpu.emitters[i] = move em
+    }
+    cpu
+}
+
+/// Returns the full authored `Plan` for GPU Niagara parameters (capacity, rate, bursts, modules).
+pub fn VfxState.niagara_plan(s: VfxState) -> view Plan from { s } {
+    match s.gpu_plan {
+        .Some(gp) => gp.view()
+        .None => s.plan.view()
+    }
+}
+
+/// Returns `true` iff any emitter in `VfxState` is GPU-Niagara-owned.
+pub fn VfxState.has_niagara_emitters(s: VfxState) -> bool {
+    if s.niagara_emitter_mask != 0u32 { return true }
+    compute_niagara_emitter_mask(s.niagara_plan(), s.emitter_names.view().view_of(), s.gpu_sim_mask) != 0u32
+}
+
+/// CPU-only particle slot capacity (never inflates to 1M when GPU Niagara owns particle storage).
+pub fn VfxState.cpu_slot_cap(s: VfxState) -> u64 {
+    if s.niagara_emitter_mask != 0u32 {
+        let ts = s.plan.view().total_slots()
+        return if ts > 1u32 { ts.to_u64() } else { 1u64 }
+    }
+    s.effective_slots()
 }
 
 /// Binary searches a sorted `(u32, str)` entity key table for key existence (zero allocations).
@@ -159,74 +245,91 @@ pub fn VfxState.sync_world_anchor(mut s: VfxState) {
 }
 
 pub fn VfxState.rebuild_derived_outputs(mut s: VfxState, prev_lamps: [PriorLamp]) {
-    let slot_cap = s.effective_slots()
-    let rows = Vec.filled<[u32; 16]>(slot_cap, [0u32; 16])
-    let extras = Vec.filled<[u32; 4]>(slot_cap, [0u32; 4])
-    let live_count = s.runtime.pack(s.plan.view(), mut rows, mut extras, slot_cap)
-    rows.truncate(live_count)
-    extras.truncate(live_count)
+    let plan = s.plan.view()
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    let total_live: u64 = 0u64
+    for ei in 0u64..ec {
+        total_live += s.runtime.emitters[ei].live.to_u64()
+    }
+    let slot_cap = s.cpu_slot_cap()
+    let pack_cap = if total_live < slot_cap { total_live } else { slot_cap }
+    let rows = Vec.with_capacity<[u32; 16]>(pack_cap)
+    let extras = Vec.with_capacity<[u32; 4]>(pack_cap)
+    if pack_cap > 0u64 {
+        let live_count = s.runtime.pack(plan, mut rows, mut extras, pack_cap)
+        rows.truncate(live_count)
+        extras.truncate(live_count)
+    }
 
     let inst_cap = if s.runtime.instance_len() > 1u64 { s.runtime.instance_len() } else { 1u64 }
-    let veils = Vec.filled<[f32; 24]>(inst_cap * PLAN_EMITTERS, [0.0f32; 24])
-    let veil_count = s.runtime.pack_veils(s.plan.view(), mut veils)
-    veils.truncate(veil_count)
-
-    let display = Vec.filled<[[f32; 4]; 17]>(inst_cap, [[0.0f32; 4]; 17])
-    let display_count = if (s.plan.view().flags & FLAG_PRESENTATION) != 0u32 {
-        s.runtime.pack_display(s.plan.view(), mut display)
+    let veils = if total_live > 0u64 {
+        let v = Vec.with_capacity<[f32; 24]>(inst_cap * PLAN_EMITTERS)
+        let veil_count = s.runtime.pack_veils(plan, mut v)
+        v.truncate(veil_count)
+        move v
     } else {
-        0u64
+        Vec.new<[f32; 24]>()
     }
-    display.truncate(display_count)
+
+    let display = if (plan.flags & FLAG_PRESENTATION) != 0u32 {
+        let d = Vec.filled<[[f32; 4]; 17]>(inst_cap, [[0.0f32; 4]; 17])
+        let display_count = s.runtime.pack_display(plan, mut d)
+        d.truncate(display_count)
+        move d
+    } else {
+        Vec.new<[[f32; 4]; 17]>()
+    }
 
     let max_lights = if s.budgets.max_lights.to_u64() < LAMP_CAPACITY { s.budgets.max_lights.to_u64() } else { LAMP_CAPACITY }
-    let emitted = Vec.new<RankedLamp>()
-    let _ = s.runtime.collect_lamps(s.plan.view(), mut emitted)
     let lights = Vec.new<pe_plugin.PluginLight>()
-    let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
-    for i in 0u64..emitted.len() {
-        let el = emitted[i]
-        let lumens = el.spec.lumens * el.particle.tint[3u64]
-        ranked.push((el.rank, el.particle.id, lumens))
-        if el.rank < max_lights && el.row_idx < rows.len() {
-            let row = rows[el.row_idx]
-            let extra = extras[el.row_idx]
-            let pos = pe_math.Vec3.new(
-                std.f32.from_bits(row[0u64]),
-                std.f32.from_bits(row[1u64]),
-                std.f32.from_bits(row[2u64]),
-            )
-            let prev = pe_math.Vec3.new(
-                std.f32.from_bits(extra[0u64]),
-                std.f32.from_bits(extra[1u64]),
-                std.f32.from_bits(extra[2u64]),
-            )
-            let prev_lum: f32 = 0.0f32
-            for pl in 0u64..prev_lamps.len() {
-                if prev_lamps[pl].id == el.particle.id { prev_lum = prev_lamps[pl].lumens; break }
-            }
-            lights.push(pe_plugin.PluginLight {
-                id: el.particle.id
-                priority: el.spec.priority
-                position: pos
-                previous_position: prev
-                radius: el.spec.radius
-                color: pe_math.Vec3.new(
-                    pe_math.f32_clamp(el.particle.tint[0u64], 0.0f32, 1.0f32),
-                    pe_math.f32_clamp(el.particle.tint[1u64], 0.0f32, 1.0f32),
-                    pe_math.f32_clamp(el.particle.tint[2u64], 0.0f32, 1.0f32),
+    let current_lamps = Vec.new<PriorLamp>()
+    if plan.has_lights() && total_live > 0u64 {
+        let emitted = Vec.new<RankedLamp>()
+        let _ = s.runtime.collect_lamps(plan, mut emitted)
+        let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
+        for i in 0u64..emitted.len() {
+            let el = emitted[i]
+            let lumens = el.spec.lumens * el.particle.tint[3u64]
+            ranked.push((el.rank, el.particle.id, lumens))
+            if el.rank < max_lights && el.row_idx < rows.len() {
+                let row = rows[el.row_idx]
+                let extra = extras[el.row_idx]
+                let pos = pe_math.Vec3.new(
+                    std.f32.from_bits(row[0u64]),
+                    std.f32.from_bits(row[1u64]),
+                    std.f32.from_bits(row[2u64]),
                 )
-                lumens
-                previous_lumens: prev_lum
-                scattering: el.spec.scattering
-            })
+                let prev = pe_math.Vec3.new(
+                    std.f32.from_bits(extra[0u64]),
+                    std.f32.from_bits(extra[1u64]),
+                    std.f32.from_bits(extra[2u64]),
+                )
+                let prev_lum: f32 = 0.0f32
+                for pl in 0u64..prev_lamps.len() {
+                    if prev_lamps[pl].id == el.particle.id { prev_lum = prev_lamps[pl].lumens; break }
+                }
+                lights.push(pe_plugin.PluginLight {
+                    id: el.particle.id
+                    priority: el.spec.priority
+                    position: pos
+                    previous_position: prev
+                    radius: el.spec.radius
+                    color: pe_math.Vec3.new(
+                        pe_math.f32_clamp(el.particle.tint[0u64], 0.0f32, 1.0f32),
+                        pe_math.f32_clamp(el.particle.tint[1u64], 0.0f32, 1.0f32),
+                        pe_math.f32_clamp(el.particle.tint[2u64], 0.0f32, 1.0f32),
+                    )
+                    lumens
+                    previous_lumens: prev_lum
+                    scattering: el.spec.scattering
+                })
+            }
         }
-    }
-    // O(L log L) sort `ranked` by ascending rank (1:1 parity with `sim.rs::ranked_lamps.sort_unstable_by_key`)
-    ranked.sort_by(|a: (u64, u32, f32), b: (u64, u32, f32)| -> Ordering { a.0.cmp(b.0) })
-    let current_lamps = Vec.with_capacity<PriorLamp>(ranked.len())
-    for i in 0u64..ranked.len() {
-        current_lamps.push(PriorLamp { id: ranked[i].1, lumens: ranked[i].2 })
+        // O(L log L) sort `ranked` by ascending rank (1:1 parity with `sim.rs::ranked_lamps.sort_unstable_by_key`)
+        ranked.sort_by(|a: (u64, u32, f32), b: (u64, u32, f32)| -> Ordering { a.0.cmp(b.0) })
+        for i in 0u64..ranked.len() {
+            current_lamps.push(PriorLamp { id: ranked[i].1, lumens: ranked[i].2 })
+        }
     }
     s.prior_lamps = move current_lamps
     s.active_lights = move lights
@@ -261,15 +364,25 @@ pub fn VfxState.register_entity(mut s: VfxState, id: str, tr: EntityTransform) {
 }
 
 /// Reconfigure the active plan dynamically (host/script hot-reload transaction).
-pub fn VfxState.reconfigure_plan(mut s: VfxState, move next: CompiledEffect) -> TransitionReport {
+pub fn VfxState.reconfigure_plan(mut s: VfxState, move next: CompiledEffect, next_gpu_sim_mask: u32 = 0u32) -> TransitionReport {
     let hash = next.hash()
-    let report = s.runtime.reconfigure(s.plan.view(), next.plan)
+    let next_niag_mask = compute_niagara_emitter_mask(next.plan, next.emitter_names.view_of(), next_gpu_sim_mask)
+    let next_cpu_plan = if next_niag_mask != 0u32 {
+        build_cpu_plan_for_niagara(next.plan, next_niag_mask)
+    } else {
+        next.plan.duplicate()
+    }
+    let report = s.runtime.reconfigure(s.plan.view(), next_cpu_plan)
     if report.status == STATUS_ACCEPTED {
-        let old_plan = std.mem.replace(mut s.plan, std.Cow.new(move next.plan))
+        let old_plan = std.mem.replace(mut s.plan, std.Cow.new(move next_cpu_plan))
         s.previous_plan = .Some(move old_plan)
-        let ts = s.plan.view().total_slots()
+        s.gpu_sim_mask = next_gpu_sim_mask
+        s.niagara_emitter_mask = next_niag_mask
+        s.gpu_plan = if next_niag_mask != 0u32 { .Some(std.Cow.new(move next.plan)) } else { .None }
+        s.gpu_burst_counts = [0u32; 16]
+        let ts = s.niagara_plan().total_slots()
         if ts > s.budgets.max_slots { s.budgets.max_slots = ts }
-        s.runtime.ensure_slots(s.effective_slots())
+        s.runtime.ensure_slots(s.cpu_slot_cap())
         s.presentation_code = std.Cow.new(move next.presentation)
         s.surfaces_table = std.Cow.new(move next.surfaces)
         s.bank = std.Cow.new(move next.bank)
@@ -303,6 +416,10 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         }
         entity_key_u32.truncate(w)
     }
+    let gpu_sim_mask = bundle.gpu_sim_mask
+    let niagara_mask = compute_niagara_emitter_mask(
+        bundle.compiled.plan, bundle.compiled.emitter_names.view_of(), gpu_sim_mask,
+    )
     let eff_slots = if bundle.compiled.plan.total_slots() > bundle.config.budgets.max_slots {
         bundle.compiled.plan.total_slots()
     } else {
@@ -310,8 +427,20 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
     }
     let budgets = bundle.config.budgets
     budgets.max_slots = eff_slots
+    let (cpu_plan, gpu_plan_opt): (Plan, Option<std.Cow<Plan>>) = if niagara_mask != 0u32 {
+        let cp = build_cpu_plan_for_niagara(bundle.compiled.plan, niagara_mask)
+        (move cp, .Some(std.Cow.new(move bundle.compiled.plan)))
+    } else {
+        (move bundle.compiled.plan, .None)
+    }
+    let cpu_slots = if niagara_mask != 0u32 {
+        let ts = cpu_plan.total_slots()
+        if ts > 1u32 { ts.to_u64() } else { 1u64 }
+    } else {
+        eff_slots.to_u64()
+    }
     let runtime = EngineState.empty()
-    runtime.ensure_slots(eff_slots.to_u64())
+    runtime.ensure_slots(cpu_slots)
 
     for idx in 0u64..bundle.auto_instances.len() {
         let inst = bundle.auto_instances[idx]
@@ -339,11 +468,11 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         }
         let r = if inst.priority > 0u32 || !overrides.is_empty() {
             runtime.start_priority_slice(
-                bundle.compiled.plan, effect_key, req, inst.seed, inst.position, owner_key,
+                cpu_plan, effect_key, req, inst.seed, inst.position, owner_key,
                 inst.priority, overrides.view_of(),
             )
         } else {
-            runtime.start(bundle.compiled.plan, effect_key, req, inst.seed, inst.position, owner_key)
+            runtime.start(cpu_plan, effect_key, req, inst.seed, inst.position, owner_key)
         }
         if r.status == STATUS_ACCEPTED && (inst.reduced_flash || bundle.config.reduced_flash) {
             let _ = runtime.comfort(r.handle, true)
@@ -355,7 +484,7 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         world_seed: seed
         config_hash: bundle.config_hash
         budgets
-        plan: std.Cow.new(move bundle.compiled.plan)
+        plan: std.Cow.new(move cpu_plan)
         previous_plan: .None
         presentation_code: std.Cow.new(move bundle.compiled.presentation)
         surfaces_table: std.Cow.new(move bundle.compiled.surfaces)
@@ -373,6 +502,9 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         packed_extras: std.Cow.new(Vec.new<[u32; 4]>())
         packed_veils: std.Cow.new(Vec.new<[f32; 24]>())
         packed_display: std.Cow.new(Vec.new<[[f32; 4]; 17]>())
+        gpu_sim_mask
+        niagara_emitter_mask: niagara_mask
+        gpu_plan: move gpu_plan_opt
     }
     let empty: [PriorLamp; 0] = []
     state.rebuild_derived_outputs(empty)
@@ -462,7 +594,7 @@ impl pe_plugin.PluginState for VfxState {
         if !plan_valid(s.plan.view()) {
             fail pe_plugin.PluginError.RestoreFailed { reason: "VFX snapshot plan failed invariant check" }
         }
-        restored.ensure_slots(s.effective_slots())
+        restored.ensure_slots(s.cpu_slot_cap())
         s.tick = tick
         s.world_seed = world_seed
         s.runtime = move restored
@@ -1154,9 +1286,23 @@ pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
         } else {
             return tr_report_to_json(TransitionReport.rejected(s.runtime.tick, TR_NO_PREVIOUS_INPUT, 0u32, 0u32))
         }
-        let compiled = compile_doc(doc, cook_files_new())?
-        let report = s.reconfigure_plan(move compiled)
+        let (clean_doc, next_gpu_mask) = extract_and_strip_gpu_sim_mask(doc)
+        let compiled = compile_doc(clean_doc, cook_files_new())?
+        let report = s.reconfigure_plan(move compiled, next_gpu_mask)
         return tr_report_to_json(report)
+    }
+    if method == "burst" && s.niagara_emitter_mask != 0u32 {
+        let h = sarg_u32(args, "handle")
+        let cnt = sarg_u32(args, "count")
+        if emitter_index(s.niagara_plan(), sarg_u32(args, "emitter")) is .Some(ei) {
+            if (s.niagara_emitter_mask & (1u32 << ei.to_u32())) != 0u32 {
+                if s.runtime.inspect(h) is .Some(_) && cnt > 0u32 {
+                    s.gpu_burst_counts[ei] = sat_add_u32(s.gpu_burst_counts[ei], cnt)
+                    s.gpu_burst_seq = sat_add_u32(s.gpu_burst_seq, 1u32)
+                    return reply_to_json(Reply { status: STATUS_ACCEPTED, handle: h })
+                }
+            }
+        }
     }
     vfx_runtime_command_with_env_ctx(mut s.runtime, s.plan.view(), method, args, mut env, ctx)?
 }
@@ -1165,4 +1311,94 @@ pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
 pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
     let env = VfxWorldEnv.from_state(s, s.tick)
     vfx_script_command_with_env_ctx(mut s, method, args, mut env, ())?
+}
+
+test "w13b5_gpu_sim_source_1m_zero_cpu_alloc_and_small_capacity_activation" {
+    // 1. Direct `emitter_json_from_source` propagates `gpuSim` truthfully
+    let src_on = VfxSourceComponent.default()
+    src_on.capacity = 256u32
+    src_on.gpu_sim = true
+    let em_on = emitter_json_from_source("test_src", src_on)
+    assert jget_or_null(em_on, "gpuSim").as_bool().unwrap_or(false)
+
+    let src_off = VfxSourceComponent.default()
+    src_off.capacity = 256u32
+    src_off.gpu_sim = false
+    let em_off = emitter_json_from_source("test_src", src_off)
+    assert !jget_or_null(em_off, "gpuSim").as_bool().unwrap_or(true)
+
+    // 2. Small-capacity (< 4096) `vfx.Source` with `gpuSim: true` activates GPU Niagara; `gpuSim: false` stays CPU!
+    let proj_small = VfxProjectView.default()
+    let e_small = VfxEntityView.new("small_gpu")
+    let _ = e_small.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":60,"capacity":256,"burst":64,"gpuSim":true}"#)?)
+    proj_small.entities.push(move e_small)
+    let b_small = compile_project_vfx(proj_small)?
+    assert b_small.gpu_sim_mask == 1u32
+    let st_small = VfxState.from_bundle(move b_small, 11u32, ["small_gpu"])
+    assert st_small.has_niagara_emitters()
+    let req_small = vfx_state_requests_niagara(st_small)
+    assert req_small is .Some(_)
+    if req_small is .Some(r) {
+        assert r.capacity == 256u32
+        assert (r.flags & NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    }
+
+    let proj_cpu = VfxProjectView.default()
+    let e_cpu = VfxEntityView.new("small_cpu")
+    let _ = e_cpu.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":60,"capacity":256,"burst":16,"gpuSim":false}"#)?)
+    proj_cpu.entities.push(move e_cpu)
+    let b_cpu = compile_project_vfx(proj_cpu)?
+    assert b_cpu.gpu_sim_mask == 0u32
+    let st_cpu = VfxState.from_bundle(move b_cpu, 12u32, ["small_cpu"])
+    assert !st_cpu.has_niagara_emitters()
+    assert vfx_state_requests_niagara(st_cpu) is .None
+
+    // 3. 1,000,000-capacity `"gpuSim": true` `vfx.Source` allocates < 1 MiB on CPU (NOT 160 MiB + 80 MiB/tick!)
+    let proj_1m = VfxProjectView.default()
+    let e_1m = VfxEntityView.new("mega_sparks")
+    let _ = e_1m.plugin_data.insert(
+        COMP_VFX_SOURCE.clone(),
+        parse_json_str(r#"{"rate":100000,"capacity":1000000,"burst":500000,"velocity":[0,4,0],"acceleration":[0,-9.81,0],"gpuSim":true}"#)?,
+    )
+    proj_1m.entities.push(move e_1m)
+    let b_1m = compile_project_vfx(proj_1m)?
+    assert b_1m.gpu_sim_mask == 1u32
+    assert b_1m.compiled.plan.emitters[0u64].capacity == 1_000_000u32
+
+    let bytes_before = std.perf.heap_bytes()
+    let st_1m = VfxState.from_bundle(move b_1m, 77u32, ["mega_sparks"])
+    st_1m.register_entity("mega_sparks", EntityTransform {
+        translation: [1.0f32, 2.0f32, 3.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    let env = VfxWorldEnv.from_state(st_1m, 1u32)
+    for tick in 1u32..11u32 {
+        env.tick = tick
+        st_1m.step_tick_env(tick, mut env)?
+    }
+    let bytes_used = std.perf.heap_bytes() - bytes_before
+    assert st_1m.runtime.particles.len() == 1u64
+    assert st_1m.packed_rows.view().len() == 0u64
+    assert st_1m.packed_extras.view().len() == 0u64
+    assert bytes_used < 1_048_576u64 // strictly < 1 MiB across creation + 10 ticks!
+    let req_1m = vfx_state_requests_niagara(st_1m)
+    assert req_1m is .Some(_)
+    if req_1m is .Some(r) { assert r.capacity == 1_000_000u32 }
+
+    // 4. Multi-emitter scene with 2 simultaneous Niagara emitters -> BOTH emitted!
+    let proj_multi = VfxProjectView.default()
+    let e_a = VfxEntityView.new("sparks_a")
+    let _ = e_a.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":500,"capacity":1024,"color":[1,0.5,0.1,1],"gpuSim":true}"#)?)
+    let e_b = VfxEntityView.new("embers_b")
+    let _ = e_b.plugin_data.insert(COMP_VFX_SOURCE.clone(), parse_json_str(r#"{"rate":800,"capacity":2048,"color":[0.2,0.7,1.0,1],"gpuSim":true}"#)?)
+    proj_multi.entities.push(move e_a)
+    proj_multi.entities.push(move e_b)
+    let b_multi = compile_project_vfx(proj_multi)?
+    assert b_multi.gpu_sim_mask == 3u32
+    let st_multi = VfxState.from_bundle(move b_multi, 99u32, ["sparks_a", "embers_b"])
+    let reqs_multi = vfx_state_niagara_requests(st_multi)
+    assert reqs_multi.len() == 2u64
+    assert reqs_multi[0u64].emitter_idx == 0u64 && reqs_multi[0u64].capacity == 1024u32
+    assert reqs_multi[1u64].emitter_idx == 1u64 && reqs_multi[1u64].capacity == 2048u32
 }

@@ -292,6 +292,15 @@ pub struct PainterExtras {
     pub toggles: RenderToggles
     pub spine: LiveFrameSpine
     pub w10: PainterW10Stages
+    pub rvt: Option<RvtStage> = .None
+    pub weather_surface: Option<WeatherSurfaceStage> = .None
+    pub sss_profiles: Option<SssProfileStage> = .None
+    pub eye_photoreal: Option<EyePhotorealStage> = .None
+    pub fft_bloom: Option<FftBloomStage> = .None
+    pub nanite_tess: Option<AdaptiveTessStage> = .None
+    pub nanite_assemblies: Option<NaniteAssemblyStage> = .None
+    pub nanite_skinned: Option<NaniteSkinnedStage> = .None
+    pub w13: PainterW13State
     pub video: Option<VideoSurfaceRegistry> = .None
     pub last_stage_mask: u32
     pub last_passes: Vec<str>
@@ -349,6 +358,7 @@ fn PainterExtras.new(
         toggles
         spine: LiveFrameSpine.new(toggles)
         w10: PainterW10Stages.new()
+        w13: PainterW13State.new()
         last_stage_mask: 0u32
         last_passes: []
         last_quality: ShadingQuality.new(tier.is_compact(), false, ShadingOverrides {}, height).with_anti_aliasing(smooth)
@@ -958,10 +968,30 @@ fn Painter.compute_flesh_reach(t: Painter, p: Picture) -> f32 {
     let sight = p.lens.sight()
     for i in 0u64..p.models.placed.len() {
         let one = p.models.placed[i]
-        if one.look.program != .Living { continue }
+        let fam = (one.look.shading >> 8u32) & 7u32
+        if one.look.program != .Living && fam != SHADING_FAMILY_SKIN { continue }
         let pos = one.place.w_axis.truncate()
-        let axial = pos.sub(p.lens.eye).dot(sight.direction)
-        if axial <= 0.0f32 { continue }
+        let axial_c = pos.sub(p.lens.eye).dot(sight.direction)
+        let bound_r = if one.mesh.to_u64() < p.models.meshes.len() && !p.models.meshes[one.mesh.to_u64()].vertices.is_empty() {
+            let max_r = 0.0f32
+            let verts: view Vec<art.ModelVertex> = p.models.meshes[one.mesh.to_u64()].vertices
+            let step = std.num.max(verts.len() / 64u64, 1u64)
+            let vi = 0u64
+            while vi < verts.len() {
+                let r = pe_math.Vec3.from_array(verts[vi].pos).length()
+                if r > max_r { max_r = r }
+                vi += step
+            }
+            let sc = pe_math.f32_max(
+                one.place.x_axis.truncate().length(),
+                pe_math.f32_max(one.place.y_axis.truncate().length(), one.place.z_axis.truncate().length()),
+            )
+            max_r * pe_math.f32_max(sc, 1.0e-3f32)
+        } else {
+            0.0f32
+        }
+        if axial_c + bound_r <= 0.0f32 { continue }
+        let axial = pe_math.f32_max(axial_c - bound_r, pe_math.f32_max(p.lens.near, 0.10f32))
         let w = if one.look.weight > 0.0f32 { one.look.weight } else { 1.0f32 }
         reach = pe_math.f32_max(reach, flesh_reach(w, sight.pixels, axial))
     }
@@ -3048,6 +3078,20 @@ pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: Render
     }
     if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
     if !toggles.cross_vendor_upscale { t.extras.w10.release_cross_upscaler(mut k) }
+    if !toggles.rvt { t.extras.release_rvt(mut k) }
+    if !toggles.weather_surface { t.extras.release_weather_surface(mut k) }
+    if !toggles.sss_profiles { t.extras.release_sss_profiles(mut k) }
+    if !toggles.fft_bloom { t.extras.release_fft_bloom(mut k) }
+    if !toggles.eye_photoreal { t.extras.release_eye_photoreal(mut k) }
+    if !toggles.neural_radiance_cache {
+        if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(br_in) {
+            let br = move br_in
+            if br.nrc_enabled() { br.disable_nrc(mut k) }
+            t.extras.w10.restir_bridge = .Some(move br)
+        }
+        t.extras.w13.last_nrc_used = false
+    }
+    if !toggles.nanite_tessellation { t.extras.release_nanite_tessellation(mut k) }
     let next_signals = t.signals.with_toggles(toggles)
     if Signals.specialization_changed(t.signals, next_signals) {
         t.signals = next_signals
@@ -3285,14 +3329,20 @@ pub fn Painter.skin_mode(t: Painter) -> SkinMode {
 
 /// Synchronizes `SceneModels.geometry.joints` and `ROW_SKIN_DQ` / `ROW_SKIN_DQ_COMPACT` instance bits
 /// with `LivingModels.skin_mode` right before `SceneModels.send(...)`.
+/// Strictly O(1) with 0 instance scans when `skin_mode == .Lbs` and no DQ bits were ever applied.
 fn Painter.sync_living_skin_mode(mut t: Painter, mut k: Keeper) {
     if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return }
     let mode = t.scene[0u64].living[0u64].skin_mode
+    let prev_flag = t.scene[0u64].living[0u64].last_applied_skin_flag
     let desired = t.scene[0u64].living[0u64].geometry_for_mode(
         t.scene[0u64].geometry.vertices,
         t.scene[0u64].geometry.indices,
     )
-    if desired.joints.id != t.scene[0u64].geometry.joints.id {
+    let geom_changed = desired.joints.id != t.scene[0u64].geometry.joints.id
+    if mode == .Lbs && prev_flag == 0u32 && !geom_changed {
+        return
+    }
+    if geom_changed {
         t.scene[0u64].geometry = desired
         t.scene[0u64].unbind(mut k)
     }
@@ -3305,14 +3355,16 @@ fn Painter.sync_living_skin_mode(mut t: Painter, mut k: Keeper) {
     let skin_mask = ROW_SKIN_DQ | ROW_SKIN_DQ_COMPACT
     let changed = false
     for i in 0u64..t.scene[0u64].lists.instances.len() {
-        let row = t.scene[0u64].lists.instances[i]
+        let row: view ObjectRow = t.scene[0u64].lists.instances[i]
         if (row.refs[1u64] & ROW_JOINT_MASK) == 0u32 { continue }
-        let next_z = (row.custom[2u64] & ~skin_mask) | want_flag
-        if next_z != row.custom[2u64] {
+        let cur_z = row.custom[2u64]
+        let next_z = (cur_z & ~skin_mask) | want_flag
+        if next_z != cur_z {
             t.scene[0u64].lists.instances[i].custom[2u64] = next_z
             changed = true
         }
     }
+    t.scene[0u64].living[0u64].last_applied_skin_flag = want_flag
     if changed {
         t.scene[0u64].lists.pool_full_dirty = true
     }
@@ -3495,6 +3547,7 @@ priv fn w12_push_oriented_box(
     mut tris: Vec<GiPtTriangleGpu>,
     mut vsm_verts: Vec<[f32; 3]>,
     mut emissive: Vec<RestirLight>,
+    mut em_cdf: EmissiveMeshCdf,
     lo: pe_math.Vec3,
     hi: pe_math.Vec3,
     xf: pe_math.Mat4,
@@ -3535,18 +3588,20 @@ priv fn w12_push_oriented_box(
         }
         if is_em && emissive.len() < 512u64 {
             emissive.push(RestirLight.triangle(a, b0, c, range_m, glow, true, true))
+            em_cdf.push_triangle(a, b0, c, glow, range_m, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW)
             if emissive.len() < 512u64 {
                 emissive.push(RestirLight.triangle(a, c, d, range_m, glow, true, true))
+                em_cdf.push_triangle(a, c, d, glow, range_m, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW)
             }
         }
     }
 }
 
-/// W12-WIRE-1 / W12C-3: Extracts real world-space triangles, PBR materials, VSM caster triangles, and
-/// emissive triangle lights from `p.scenery` + `p.models` + `t.light.traced.mesh` (`ScenePages` +
-/// `LiveModels` glTF meshes) + `t.scene[0]` (`InstanceLists` + `LivingModels` live moving & skinned
-/// actors, plus box proxies only when mesh-free) into one cached unified `GiPtBvh` shared by
-/// `VsmLiveStage`, `HwrtTlasManager`, `MegaLightsLiveStage`, `RestirGi/Pt`, and `build_path_scene_buffers`.
+/// W12-WIRE-1 / W12C-3 / W13-WIRE-1: Extracts real world-space triangles, PBR materials, VSM caster triangles,
+/// emissive triangle lights, AND a power-weighted `EmissiveMeshCdf` alias table from `p.scenery` + `p.models`
+/// + `t.light.traced.mesh` (`ScenePages` + `LiveModels` glTF meshes) + `t.scene[0]` (`InstanceLists` +
+/// `LivingModels` live moving & skinned actors, plus box proxies only when mesh-free) into one cached unified
+/// `GiPtBvh` shared by `VsmLiveStage`, `HwrtTlasManager`, `MegaLightsLiveStage`, `RestirGi/Pt`, and `build_path_scene_buffers`.
 fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
     let digest = w12_scene_geometry_digest(t, p)
     if t.extras.w10.scene_bvh is .Some(_) && t.extras.w10.scene_bvh_digest == digest {
@@ -3556,6 +3611,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
     let mats = Vec.new<GiPtMaterialGpu>()
     let vsm_verts = Vec.new<[f32; 3]>()
     let emissive = Vec.new<RestirLight>()
+    let em_cdf = EmissiveMeshCdf.new()
 
     // 1. Real scenery triangles (`p.scenery.mesh`)
     let s_verts: view Vec<art.Vertex> = p.scenery.mesh.verts
@@ -3625,6 +3681,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
                 let peak = pe_math.f32_max(glow.x, pe_math.f32_max(glow.y, glow.z))
                 let range_m = pe_math.f32_clamp(std.f32.sqrt(peak) * 14.0f32, 6.0f32, 64.0f32)
                 emissive.push(RestirLight.triangle(w0, w1, w2, range_m, glow, true, true))
+                em_cdf.push_triangle(w0, w1, w2, glow, range_m, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW)
             }
         }
     }
@@ -3682,6 +3739,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
                             let peak = pe_math.f32_max(em_rgb.x, pe_math.f32_max(em_rgb.y, em_rgb.z))
                             let range_m = pe_math.f32_clamp(std.f32.sqrt(pe_math.f32_max(peak, 0.0f32)) * 14.0f32, 6.0f32, 64.0f32)
                             emissive.push(RestirLight.triangle(w0, w1, w2, range_m, em_rgb, true, true))
+                            em_cdf.push_triangle(w0, w1, w2, em_rgb, range_m, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW)
                         }
                     }
                     tris.push(GiPtTriangleGpu.new(w0, w1, w2, use_mat, true))
@@ -3735,7 +3793,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
                         }
                         let mat_id = mats.len().to_u32()
                         mats.push(GiPtMaterialGpu.new(alb, rough, glow, 0.0f32))
-                        w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, lo, hi, xf, mat_id, part.casts, glow)
+                        w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, mut em_cdf, lo, hi, xf, mat_id, part.casts, glow)
                     }
                 }
             }
@@ -3747,7 +3805,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
             mats.push(GiPtMaterialGpu.new(pe_math.vec3(0.62f32, 0.62f32, 0.62f32), 0.55f32, pe_math.Vec3.zero(), 0.0f32))
             for bi in 0u64..bn {
                 let pb = sm.lists.boxes[bi]
-                w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, pb.lo, pb.hi, pe_math.Mat4.identity(), box_mat, true, pe_math.Vec3.zero())
+                w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, mut em_cdf, pb.lo, pb.hi, pe_math.Mat4.identity(), box_mat, true, pe_math.Vec3.zero())
             }
         }
         let _ = has_joints
@@ -3761,7 +3819,7 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
             let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
             let mat_id = mats.len().to_u32()
             mats.push(GiPtMaterialGpu.new(pe_math.vec3(b.albedo[0u64], b.albedo[1u64], b.albedo[2u64]), 0.65f32, pe_math.Vec3.zero(), 0.0f32))
-            w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, lo, hi, pe_math.Mat4.identity(), mat_id, true, pe_math.Vec3.zero())
+            w12_push_oriented_box(mut tris, mut vsm_verts, mut emissive, mut em_cdf, lo, hi, pe_math.Mat4.identity(), mat_id, true, pe_math.Vec3.zero())
         }
     }
     if mats.is_empty() {
@@ -3772,13 +3830,26 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
     t.extras.w10.scene_bvh_digest = digest
     t.extras.w10.vsm_caster_verts = move vsm_verts
     t.extras.w10.emissive_lights = move emissive
+    if !em_cdf.triangles.is_empty() {
+        em_cdf.build()
+        t.extras.w13.emissive_cdf = .Some(move em_cdf)
+    } else {
+        t.extras.w13.emissive_cdf = .None
+    }
+    t.extras.w13.mega_em_digest = 0u64
 }
 
-/// W12-WIRE-1: Collects emissive mesh triangle lights AND live particle lights for MegaLights Everywhere.
-fn Painter.collect_megalights_extra_lights(t: Painter) -> Vec<RestirLight> {
+/// W12-WIRE-1 / W13-5: Collects registered analytical area lights (`Sphere`/`Quad`/`Disk`/`Tube`),
+/// optional emissive mesh triangle lights, and live particle point lights for `MegaLightsLiveStage`.
+fn Painter.collect_megalights_extra_lights(t: Painter, include_emissive_tris: bool = true) -> Vec<RestirLight> {
     let em: view Vec<RestirLight> = t.extras.w10.emissive_lights
-    let out = Vec.with_capacity<RestirLight>(em.len() + 32u64)
-    for i in 0u64..em.len() { out.push(em[i]) }
+    let area: view Vec<RestirLight> = t.extras.w13.area_lights
+    let base_cap = area.len() + (if include_emissive_tris { em.len() } else { 0u64 }) + 32u64
+    let out = Vec.with_capacity<RestirLight>(base_cap)
+    for ai in 0u64..area.len() { out.push(area[ai]) }
+    if include_emissive_tris {
+        for i in 0u64..em.len() { out.push(em[i]) }
+    }
     // Live particle emitter & newborn particle point lights from `SceneParticles` (`t.particles`)
     if !t.particles.is_empty() {
         let sp: view SceneParticles = t.particles[0u64]
@@ -4160,6 +4231,23 @@ priv fn Painter.ensure_vis_deferred_materials(mut t: Painter, p: Picture) -> boo
                 looks.push(one.look)
             }
             let tbl = SubstrateCompiler.from_looks(looks.view_of(), std.num.max(looks.len(), 32u64))
+            for li in 0u64..looks.len() {
+                let lk = looks[li]
+                let fam = (lk.shading >> 8u32) & 7u32
+                if lk.program == .Living || fam == SHADING_FAMILY_SKIN || fam == SHADING_FAMILY_FOLIAGE {
+                    let g = SubstrateGraph.new()
+                    let mfp: [f32; 3] = if fam == SHADING_FAMILY_FOLIAGE {
+                        [0.005f32, 0.009f32, 0.002f32]
+                    } else {
+                        [0.008f32, 0.0028f32, 0.0012f32]
+                    }
+                    let root = g.add_leaf(SlabParams.subsurface([lk.color.x, lk.color.y, lk.color.z], mfp, 0.30f32, lk.roughness, 0.032f32))
+                    g.set_root(root)
+                    if SubstrateCompiler.compile(g) is .Ok(compiled) {
+                        let _ = tbl.set(li.to_u32(), compiled)
+                    }
+                }
+            }
             t.extras.w10.vis_materials = .Some(move tbl)
             t.extras.w10.vis_inst_mat_slots = move slots
         } else {
@@ -4423,7 +4511,9 @@ fn Painter.record_w10_vis_deferred_stage_b(
 fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     if !t.extras.toggles.restir_gi_pt {
         t.extras.w10.last_restir_used = false
+        t.extras.w13.last_nrc_used = false
         t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", "toggle_off", "toggle", "restir_gi_pt", false)
+        t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", if t.extras.toggles.neural_radiance_cache { "restir_off" } else { "toggle_off" }, "toggle", "neural_radiance_cache", t.extras.toggles.neural_radiance_cache)
         return
     }
     t.ensure_real_scene_cache(p)
@@ -4432,6 +4522,10 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
     let gw = std.num.max(t.drawn[0u64], 1u32)
     let gh = std.num.max(t.drawn[1u64], 1u32)
     let use_pt = t.extras.w10.restir_use_pt
+    let want_nrc = t.extras.toggles.neural_radiance_cache
+    let nrc_dispatches = 0u32
+    let nrc_leases = 0i64
+    let nrc_active = false
     let slot = t.extras.w10.restir_slot
     let sun = p.sky.sun.truncate()
     let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
@@ -4484,6 +4578,38 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
             old_b.leave(mut k)
         }
         t.extras.w10.restir_bridge = .Some(RestirGiPtLiveBridge.create(mut k, gw, gh)?)
+    }
+
+    // W13-6: Lazily enable or disable real-time GPU Neural Radiance Caching on `RestirGiPtLiveBridge`.
+    if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(br_in) {
+        let br = move br_in
+        let nrc_k_err: Option<KeepError> = .None
+        let nrc_a_err: Option<pe_gpu_abi.AbiError> = .None
+        if want_nrc {
+            if !br.nrc_enabled() {
+                let nrc_l0 = k.dev.leases.live_count().to_i64()
+                let ncfg = w13_clone_nrc_config(t.extras.w13.nrc_config)
+                if !t.extras.w13.nrc_bounds_override {
+                    if t.extras.w10.scene_bvh is .Some(bvh) {
+                        let (wmin, wmax) = w13_scene_bvh_bounds(bvh)
+                        ncfg.world_min = wmin
+                        ncfg.world_max = wmax
+                    }
+                }
+                br.enable_nrc(mut k, ncfg) catch {
+                    KeepError.Full { label, wanted, left } => { nrc_k_err = .Some(KeepError.Full { label, wanted, left }) }
+                    KeepError.Format { label, format } => { nrc_k_err = .Some(KeepError.Format { label, format }) }
+                    err => { nrc_a_err = .Some(err) }
+                }
+                nrc_leases += k.dev.leases.live_count().to_i64() - nrc_l0
+            }
+            nrc_active = br.nrc_enabled()
+        } else if br.nrc_enabled() {
+            br.disable_nrc(mut k)
+        }
+        t.extras.w10.restir_bridge = .Some(move br)
+        if nrc_k_err is .Some(err) { fail err }
+        if nrc_a_err is .Some(err) { fail err }
     }
 
     let scene_digest = t.extras.w10.scene_bvh_digest
@@ -4551,6 +4677,12 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
                         let br_res: Result<(), pe_gpu_abi.AbiError> = try {
                             br.encode_pack_gbuf_full(mut k, mut e, t.canvas.depth, normal_view, indirect_view, albedo_view, motion_view, res.gbuf_a, res.gbuf_b, normal_mode, cur_lens, prev_cam, slot)?
                             res.record_passes(pipes, mut e, slot)
+                            if want_nrc && br.nrc_enabled() {
+                                let d0 = e.stream.compute_dispatches
+                                br.encode_nrc_pt_step(mut k, mut e, res, slot)?
+                                nrc_dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, d0)
+                                nrc_active = true
+                            }
                             br.encode_resolve_tex_svgf(mut k, mut e, res.radiance_buf, t.canvas.depth, motion_view, res.gbuf_a, res.gbuf_b, slot, GiPtResolveOpts { use_svgf, reset: fresh })?
                         }
                         t.extras.w10.restir_bridge = .Some(move br)
@@ -4616,6 +4748,12 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
                         let br_res: Result<(), pe_gpu_abi.AbiError> = try {
                             br.encode_pack_gbuf_full(mut k, mut e, t.canvas.depth, normal_view, indirect_view, albedo_view, motion_view, res.gbuf_a, res.gbuf_b, normal_mode, cur_lens, prev_cam, slot)?
                             res.record_passes(pipes, mut e, slot)
+                            if want_nrc && br.nrc_enabled() {
+                                let d0 = e.stream.compute_dispatches
+                                br.encode_nrc_gi_step(mut k, mut e, res, slot)?
+                                nrc_dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, d0)
+                                nrc_active = true
+                            }
                             br.encode_resolve_tex_svgf(mut k, mut e, res.radiance_buf, t.canvas.depth, motion_view, res.gbuf_a, res.gbuf_b, slot, GiPtResolveOpts { use_svgf, reset: fresh })?
                         }
                         t.extras.w10.restir_bridge = .Some(move br)
@@ -4629,10 +4767,17 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
     }
     t.extras.w10.restir_slot = 1u32 - slot
     t.extras.w10.last_restir_used = true
+    t.extras.w13.last_nrc_used = nrc_active
     t.extras.last_passes.push(if use_pt { "restir pt" } else { "restir gi" })
     let delta = k.dev.leases.live_count().to_i64() - before_leases
     let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
-    t.extras.spine.record_executed(.IndirectGI, "restir_gi_pt", "toggle", "restir_gi_pt", true, delta, dispatches, 0u32)
+    t.extras.spine.record_executed(.IndirectGI, "restir_gi_pt", "toggle", "restir_gi_pt", true, delta, std.u32.saturating_sub(dispatches, nrc_dispatches), 0u32)
+    if nrc_active {
+        t.extras.last_passes.push("neural radiance cache")
+        t.extras.spine.record_executed(.IndirectGI, "neural_radiance_cache", "toggle", "neural_radiance_cache", true, nrc_leases, nrc_dispatches, 0u32)
+    } else {
+        t.extras.spine.record_skipped(.IndirectGI, "neural_radiance_cache", "toggle_off", "toggle", "neural_radiance_cache", false)
+    }
 }
 
 /// `W10-G4`: Full-Resolution Ray-Traced Specular Reflections & Translucent Refraction (`SpineSlot.Reflections` & `SpineSlot.Translucency`).
@@ -4883,6 +5028,2468 @@ fn Painter.record_w10_hdr10_display(
     t.extras.last_passes.push(if direct_swapchain { "hdr10 display direct" } else { "hdr10 display" })
     let delta = k.dev.leases.live_count().to_i64() - before_leases
     t.extras.spine.record_executed(.DisplayEncode, "hdr10_display", "toggle", "hdr10_display", true, delta, 0u32, 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// 16. W13-WIRE-1: Live Wave W13 GPU Stages Mounted on `PainterExtras` / `Painter`
+//     (RVT + VT Decals, Interactive Weather Surface, Burley SSS Profile LUTs,
+//      Eye Photorealism, 2D Stockham FFT Bloom, NRC in ReSTIR GI/PT,
+//      Nanite 2.0 Adaptive Tessellation / Assemblies / Skinned DQ,
+//      and W13-5 MegaLights EmissiveMeshCdf + Analytical Area Lights)
+//     Strictly 0 GPU allocations & 0 overhead when dormant, 0 leaks on teardown!
+// ---------------------------------------------------------------------------
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+struct W13SssPrepParamsGpu {
+    dims_flags: simd<u32, 4>
+    proj_near: simd<f32, 4>
+}
+
+priv const WGSL_W13_SSS_HELPERS: str = r#"
+struct W13SssPrepParams {
+    dims_flags: vec4u,
+    proj_near: vec4f,
+};
+
+const DF_GBUF_VALID: u32    = 1u;
+const DF_GBUF_UNLIT: u32    = 32u;
+const DF_GBUF_CANOPY: u32   = 256u;
+const DF_GBUF_ORGANIC: u32  = 512u;
+const DF_GBUF_HAS_EXT: u32  = 32768u;
+const DF_EXT_FLESH: u32     = 4u;
+
+@group(0) @binding(0) var<uniform> prep_u: W13SssPrepParams;
+@group(0) @binding(1) var prep_depth_in: texture_depth_2d;
+@group(0) @binding(2) var prep_scatter_in: texture_2d<f32>;
+@group(0) @binding(3) var prep_normal_in: texture_2d<f32>;
+@group(0) @binding(4) var prep_depth_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(5) var prep_normal_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var prep_mask_out: texture_storage_2d<r32uint, write>;
+@group(0) @binding(7) var prep_gbuf_extra: texture_2d<u32>;
+@group(0) @binding(8) var prep_gbuf_albedo: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> prep_gbuf_ext: array<vec4u>;
+@group(0) @binding(10) var sss_blit_src: texture_2d<f32>;
+@group(0) @binding(11) var sss_blit_orig: texture_2d<f32>;
+@group(0) @binding(12) var sss_blit_mask: texture_2d<u32>;
+
+fn w13_sss_oct_encode(n_in: vec3f) -> vec2f {
+    let l = length(n_in);
+    if (l < 1e-6) { return vec2f(0.0, 0.0); }
+    let n = n_in / l;
+    let s = abs(n.x) + abs(n.y) + abs(n.z);
+    var e = n.xy / max(s, 1e-6);
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, e.x >= 0.0);
+        let sy = select(-1.0, 1.0, e.y >= 0.0);
+        e = vec2f((1.0 - abs(e.y)) * sx, (1.0 - abs(e.x)) * sy);
+    }
+    return e;
+}
+
+fn w13_classify_deferred_sss_profile(albedo: vec3f, skin_level: u32, def_prof: u32) -> u32 {
+    let cmin = min(albedo.r, min(albedo.g, albedo.b));
+    let cmax = max(albedo.r, max(albedo.g, albedo.b));
+    let chroma = cmax - cmin;
+    // 5 = Jade: green-dominant translucent stone
+    if ((albedo.g > albedo.r * 1.15) && (albedo.g > albedo.b * 1.05)) {
+        return 5u;
+    }
+    // 4 = Marble: bright low-chroma translucent stone
+    if ((cmin > 0.72) && (chroma < 0.14)) {
+        return 4u;
+    }
+    // 6 = CandleWax: warm ivory/amber high-radius wax
+    if ((albedo.r > 0.78) && (albedo.g > 0.68) && (albedo.b < albedo.r * 0.78) && (skin_level >= 5u)) {
+        return 6u;
+    }
+    // 2 = Melanin-rich skin
+    let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722));
+    if ((lum < 0.35) && (albedo.r > albedo.b * 1.12)) {
+        return 2u;
+    }
+    // 1 = HumanSkinCaucasian (or explicit custom default profile)
+    return max(def_prof, 1u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn w13_sss_prep(@builtin(global_invocation_id) gid: vec3u) {
+    let w = prep_u.dims_flags.x;
+    let h = prep_u.dims_flags.y;
+    if ((gid.x >= w) || (gid.y >= h)) { return; }
+    let xy = vec2i(i32(gid.x), i32(gid.y));
+    let flags = prep_u.dims_flags.z;
+    let def_prof = prep_u.dims_flags.w;
+    let raw_z = textureLoad(prep_depth_in, xy, 0);
+    let near_m = prep_u.proj_near.x;
+    let far_m = prep_u.proj_near.y;
+    let linear_m = select(far_m, (near_m * far_m) / max(near_m + raw_z * (far_m - near_m), 1e-5), raw_z > 1e-6);
+    textureStore(prep_depth_out, xy, vec4f(linear_m, 0.0, 0.0, 0.0));
+
+    var oct_n = vec2f(0.0, 0.0);
+    if ((flags & 2u) != 0u) {
+        oct_n = textureLoad(prep_normal_in, xy, 0).xy;
+    } else if ((flags & 4u) != 0u) {
+        let wn = textureLoad(prep_normal_in, xy, 0).xyz * 2.0 - vec3f(1.0);
+        oct_n = w13_sss_oct_encode(wn);
+    }
+    textureStore(prep_normal_out, xy, vec4f(oct_n.x, oct_n.y, 0.0, 1.0));
+
+    var prof_id: u32 = 0u;
+    let is_deferred = (flags & 16u) != 0u;
+    if (is_deferred) {
+        let ex = textureLoad(prep_gbuf_extra, xy, 0);
+        let gflags = ex.y;
+        let am = textureLoad(prep_gbuf_albedo, xy, 0);
+        // Strict isolation: never blur sky, unlit/emissive, or metallic pixels!
+        if (((gflags & DF_GBUF_VALID) != 0u) && ((gflags & DF_GBUF_UNLIT) == 0u) && (am.a <= 0.25)) {
+            if ((gflags & (DF_GBUF_CANOPY | DF_GBUF_ORGANIC)) != 0u) {
+                prof_id = 7u; // FoliageLeaf
+            } else if ((gflags & DF_GBUF_HAS_EXT) != 0u) {
+                let eidx = gid.y * w + gid.x;
+                if (eidx < arrayLength(&prep_gbuf_ext)) {
+                    let ext = prep_gbuf_ext[eidx];
+                    let ext_flags = (ext.x >> 24u) & 255u;
+                    if ((ext_flags & DF_EXT_FLESH) != 0u) {
+                        prof_id = w13_classify_deferred_sss_profile(am.rgb, ext.w & 7u, def_prof);
+                    }
+                }
+            }
+        }
+    } else if ((flags & 1u) != 0u) {
+        // Forward path: strictly honor skin scatter mark `abs(sc.a) >= 1.0` so non-SSS stone/metal/emissives stay 0!
+        let sc = textureLoad(prep_scatter_in, xy, 0);
+        if ((abs(sc.a) >= 1.0) && (max(sc.r, max(sc.g, sc.b)) > prep_u.proj_near.z)) {
+            prof_id = def_prof;
+        }
+    }
+    if ((prof_id == 0u) && ((flags & 8u) != 0u) && (raw_z > 1e-6)) {
+        prof_id = def_prof;
+    }
+    textureStore(prep_mask_out, xy, vec4u(prof_id, 0u, 0u, 0u));
+}
+
+@vertex
+fn vs_w13_sss_blit(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    let p = select(
+        select(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vi == 1u),
+        vec2f(-1.0, 3.0),
+        vi == 2u,
+    );
+    return vec4f(p, 0.0, 1.0);
+}
+
+@fragment
+fn fs_w13_sss_blit_replace(@builtin(position) frag_pos: vec4f) -> @location(0) vec4f {
+    let xy = vec2i(i32(frag_pos.x), i32(frag_pos.y));
+    if (textureLoad(sss_blit_mask, xy, 0).x == 0u) { discard; }
+    let rgb = textureLoad(sss_blit_src, xy, 0).rgb;
+    return vec4f(rgb, 0.0);
+}
+
+@fragment
+fn fs_w13_sss_blit_delta(@builtin(position) frag_pos: vec4f) -> @location(0) vec4f {
+    let xy = vec2i(i32(frag_pos.x), i32(frag_pos.y));
+    if (textureLoad(sss_blit_mask, xy, 0).x == 0u) { discard; }
+    let blurred = textureLoad(sss_blit_src, xy, 0).rgb;
+    let orig = textureLoad(sss_blit_orig, xy, 0).rgb;
+    return vec4f(blurred - orig, 0.0);
+}
+"#
+
+/// Lazily allocated compute prep (reverse-Z depth -> linear R32F + oct normal + per-material R32U profile mask)
+/// and energy-conserving HDR blit pipelines for `SssProfileStage` (0 GPU allocations when unused).
+struct PainterSssHelper {
+    width: u32
+    height: u32
+    shader_mod: pe_gpu_abi.ShaderModule
+    prep_pipe: pe_gpu_abi.ComputePipeline
+    blit_replace_pipe: pe_gpu_abi.RenderPipeline
+    blit_add_pipe: pe_gpu_abi.RenderPipeline
+    prep_params_buf: pe_gpu_abi.Buffer
+    dummy_ext_buf: pe_gpu_abi.Buffer
+    depth_img: pe_gpu_abi.Image
+    depth_view: pe_gpu_abi.ImageView
+    normal_img: pe_gpu_abi.Image
+    normal_view: pe_gpu_abi.ImageView
+    mask_img: pe_gpu_abi.Image
+    mask_view: pe_gpu_abi.ImageView
+    prep_bg: Option<pe_gpu_abi.BindGroup> = .None
+    blit_replace_bg: Option<pe_gpu_abi.BindGroup> = .None
+    blit_add_bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_depth_id: u32 = 0u32
+    bound_scatter_id: u32 = 0u32
+    bound_normal_id: u32 = 0u32
+    bound_gbuf_extra_id: u32 = 0u32
+    bound_gbuf_albedo_id: u32 = 0u32
+    bound_gbuf_ext_id: u32 = 0u32
+    bound_blit_src_id: u32 = 0u32
+    bound_blit_orig_id: u32 = 0u32
+    bound_blit_mask_id: u32 = 0u32
+}
+
+priv fn PainterSssHelper.create(mut k: Keeper, width: u32, height: u32) -> PainterSssHelper fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let init_u = W13SssPrepParamsGpu {
+        dims_flags: u32x4(w, h, 0u32, 1u32)
+        proj_near: f32x4(0.1f32, 1.0e-4f32, 0.0f32, 0.0f32)
+    }
+    let init_bytes = std.pod.to_bytes<W13SssPrepParamsGpu>(init_u)
+    let prep_params_buf = k.filled(.Rest, "w13_sss_prep_params", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_bytes.view_of())?
+    let zero16: [u8; 16] = [0u8; 16]
+    let dummy_ext_buf = k.filled(.Rest, "w13_sss_dummy_ext", gpu.BUF_STORAGE, zero16)?
+    let rw_usage = gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    let (depth_img, depth_view) = k.seen(.Rest, "w13_sss_linear_depth", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_R32FLOAT, usage: rw_usage
+    }, pe_gpu_abi.VIEW_2D)?
+    let (normal_img, normal_view) = k.seen(.Rest, "w13_sss_oct_normal", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: rw_usage
+    }, pe_gpu_abi.VIEW_2D)?
+    let (mask_img, mask_view) = k.seen(.Rest, "w13_sss_profile_mask", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_R32UINT, usage: rw_usage
+    }, pe_gpu_abi.VIEW_2D)?
+
+    let shader_mod = k.dev.create_shader_module("w13_sss_helpers", WGSL_W13_SSS_HELPERS)?
+    let prep_pipe = k.dev.create_wide_compute("w13_sss_prep", 0u32, shader_mod, "w13_sss_prep", [])?
+    let blit_replace_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "w13_sss_blit_replace"
+        vertex: shader_mod
+        vertex_entry: "vs_w13_sss_blit"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_w13_sss_blit_replace"
+        targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR }]
+    })?
+    let add_blend = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE }
+    }
+    let blit_add_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "w13_sss_blit_delta"
+        vertex: shader_mod
+        vertex_entry: "vs_w13_sss_blit"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_w13_sss_blit_delta"
+        targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(add_blend) }]
+    })?
+    PainterSssHelper {
+        width: w, height: h, shader_mod, prep_pipe, blit_replace_pipe, blit_add_pipe
+        prep_params_buf, dummy_ext_buf, depth_img, depth_view, normal_img, normal_view, mask_img, mask_view
+    }
+}
+
+priv fn PainterSssHelper.give_back(mut h: PainterSssHelper, mut k: Keeper) {
+    if std.mem.replace(mut h.prep_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    if std.mem.replace(mut h.blit_replace_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    if std.mem.replace(mut h.blit_add_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    k.release_buffer(.Rest, h.prep_params_buf)
+    k.release_buffer(.Rest, h.dummy_ext_buf)
+    k.release(.Rest, h.depth_img)
+    k.release(.Rest, h.normal_img)
+    k.release(.Rest, h.mask_img)
+    k.let_go([
+        h.depth_view.lease, h.normal_view.lease, h.mask_view.lease,
+        h.prep_pipe.lease, h.blit_replace_pipe.lease, h.blit_add_pipe.lease, h.shader_mod.lease,
+    ])
+}
+
+/// 112-byte uniform block (`std140`, non-Copy) for live Nanite micro-tri raster & Reverse-Z shading resolve.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+struct W13NaniteResolveParamsGpu {
+    inv_view_proj: Mat4Gpu
+    cam_pos_bias: simd<f32, 4>
+    sun_rad_amb: simd<f32, 4>
+    dims_flags: simd<u32, 4>
+}
+
+priv const WGSL_W13_NANITE_COMPOSITE: str = r#"
+struct W13NaniteResolveParams {
+    inv_view_proj: mat4x4<f32>,
+    cam_pos_bias: vec4<f32>,  // (cam_x, cam_y, cam_z, depth_bias)
+    sun_rad_amb: vec4<f32>,   // (sun_dir * sun_int, ambient_luma)
+    dims_flags: vec4<u32>,    // (width, height, has_tess, pad)
+};
+
+struct W13SwMicroTri {
+    p0_z0: vec4<f32>,
+    p1_z1: vec4<f32>,
+    p2_z2: vec4<f32>,
+    tri_meta: vec4<u32>,
+};
+
+struct W13SwMicroTriQueue {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    count: u32,
+    items: array<W13SwMicroTri>,
+};
+
+@group(0) @binding(0) var<uniform> n_u: W13NaniteResolveParams;
+@group(0) @binding(1) var<storage, read> micro_tris: W13SwMicroTriQueue;
+@group(0) @binding(2) var<storage, read_write> vis_depth: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> vis_payload: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> vis_depth_ro: array<u32>;
+@group(0) @binding(5) var<storage, read> vis_payload_ro: array<u32>;
+
+fn w13_n_edge(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
+    return ((b.x - a.x) * (c.y - a.y)) - ((b.y - a.y) * (c.x - a.x));
+}
+
+fn w13_n_commit(idx: u32, z_bits: u32, payload: u32) {
+    if (atomicLoad(&vis_depth[idx]) > z_bits) { return; }
+    let prev_z = atomicMax(&vis_depth[idx], z_bits);
+    if (prev_z > z_bits) { return; }
+    var expected = atomicLoad(&vis_payload[idx]);
+    for (var attempt = 0u; attempt < 8u; attempt = attempt + 1u) {
+        if (atomicLoad(&vis_depth[idx]) != z_bits) { return; }
+        if ((prev_z == z_bits) && (expected >= payload)) { return; }
+        let cas = atomicCompareExchangeWeak(&vis_payload[idx], expected, payload);
+        if (cas.exchanged) { return; }
+        expected = cas.old_value;
+    }
+}
+
+/// Software-rasterizes `AdaptiveTessStage`'s displaced `SwMicroTriQueue` directly into `nanite_vis_scratch`!
+@compute @workgroup_size(64, 1, 1)
+fn w13_nanite_tess_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = n_u.dims_flags.x;
+    let h = n_u.dims_flags.y;
+    let dim_i = vec2<i32>(i32(w), i32(h));
+    let total = min(micro_tris.count, arrayLength(&micro_tris.items));
+    let stride_t = 128u * 64u;
+    for (var ti = gid.x; ti < total; ti = ti + stride_t) {
+        let mt = micro_tris.items[ti];
+        var p0 = mt.p0_z0.xy;
+        var p1 = mt.p1_z1.xy;
+        var p2 = mt.p2_z2.xy;
+        var z0 = mt.p0_z0.z;
+        var z1 = mt.p1_z1.z;
+        var z2 = mt.p2_z2.z;
+        var area = w13_n_edge(p0, p1, p2);
+        if (abs(area) < 1e-6) { continue; }
+        if (area < 0.0) {
+            let tp = p1; p1 = p2; p2 = tp;
+            let tz = z1; z1 = z2; z2 = tz;
+            area = -area;
+        }
+        let lo = min(p0, min(p1, p2));
+        let hi = max(p0, max(p1, p2));
+        let min_px = max(vec2<i32>(0), vec2<i32>(floor(lo)));
+        let max_px = min(dim_i - vec2<i32>(1), vec2<i32>(ceil(hi)));
+        if (min_px.x > max_px.x || min_px.y > max_px.y) { continue; }
+        let span = (max_px - min_px) + vec2<i32>(1);
+        if (span.x * span.y > 4096) { continue; }
+        let inv_area = 1.0 / area;
+        // Bit 31 marks a displaced `AdaptiveTessStage` micro-tri with exact packed displaced normal in bits 0..15!
+        let payload = 0x80000000u | (mt.tri_meta.z & 0xffffu) | ((mt.tri_meta.y & 0x7fffu) << 16u);
+        for (var py = min_px.y; py <= max_px.y; py = py + 1) {
+            let row_off = u32(py) * w;
+            for (var px = min_px.x; px <= max_px.x; px = px + 1) {
+                let pt = vec2<f32>(f32(px) + 0.5, f32(py) + 0.5);
+                let e0 = w13_n_edge(p1, p2, pt);
+                let e1 = w13_n_edge(p2, p0, pt);
+                let e2 = w13_n_edge(p0, p1, pt);
+                if (e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4) {
+                    let l0 = e0 * inv_area;
+                    let l1 = e1 * inv_area;
+                    let l2 = 1.0 - l0 - l1;
+                    let z = l0 * z0 + l1 * z1 + l2 * z2;
+                    if (z > 0.0 && z <= 1.0) {
+                        w13_n_commit(row_off + u32(px), bitcast<u32>(z), payload);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn w13_n_oct_decode(packed: u32) -> vec3<f32> {
+    let ux = (f32(packed & 255u) / 255.0) * 2.0 - 1.0;
+    let uy = (f32((packed >> 8u) & 255u) / 255.0) * 2.0 - 1.0;
+    let nz = 1.0 - abs(ux) - abs(uy);
+    var v = vec3<f32>(ux, uy, nz);
+    if (nz < 0.0) {
+        let sx = select(-1.0, 1.0, ux >= 0.0);
+        let sy = select(-1.0, 1.0, uy >= 0.0);
+        v = vec3<f32>((1.0 - abs(uy)) * sx, (1.0 - abs(ux)) * sy, nz);
+    }
+    return normalize(v + vec3<f32>(0.0, 1e-6, 0.0));
+}
+
+fn w13_n_unproj(px: vec2<i32>, dims: vec2<u32>, raw_z: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(f32(dims.x), f32(dims.y));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let h = n_u.inv_view_proj * vec4<f32>(ndc, raw_z, 1.0);
+    let s = select(-1.0, 1.0, h.w >= 0.0);
+    return h.xyz / max(abs(h.w), 1e-7) * s;
+}
+
+struct W13NaniteFsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@vertex
+fn vs_w13_nanite_resolve(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let p = select(
+        select(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vi == 1u),
+        vec2<f32>(-1.0, 3.0),
+        vi == 2u,
+    );
+    return vec4<f32>(p, 0.0, 1.0);
+}
+
+@fragment
+fn fs_w13_nanite_resolve(@builtin(position) frag_pos: vec4<f32>) -> W13NaniteFsOut {
+    let w = n_u.dims_flags.x;
+    let h = n_u.dims_flags.y;
+    let dims = vec2<u32>(w, h);
+    let px = vec2<i32>(i32(frag_pos.x), i32(frag_pos.y));
+    if (px.x < 0 || px.y < 0 || u32(px.x) >= w || u32(px.y) >= h) { discard; }
+    let idx = u32(px.y) * w + u32(px.x);
+    let z_bits = vis_depth_ro[idx];
+    let payload = vis_payload_ro[idx];
+    if (z_bits == 0u || payload == 0u) { discard; }
+    let z_ndc = bitcast<f32>(z_bits);
+    if (z_ndc <= 1e-6 || z_ndc > 1.0) { discard; }
+
+    let world_pos = w13_n_unproj(px, dims, z_ndc);
+    let cam_pos = n_u.cam_pos_bias.xyz;
+    let V = normalize(cam_pos - world_pos);
+
+    var n = vec3<f32>(0.0, 1.0, 0.0);
+    let is_tess = (payload & 0x80000000u) != 0u;
+    if (is_tess) {
+        n = w13_n_oct_decode(payload & 0xffffu);
+        if (dot(n, V) < 0.0) { n = -n; }
+    } else {
+        // Reconstruct smooth surface normal from neighboring Nanite VisBuffer depth pixels.
+        let max_px = vec2<i32>(i32(w) - 1, i32(h) - 1);
+        let pxl = vec2<i32>(max(px.x - 1, 0), px.y);
+        let pxr = vec2<i32>(min(px.x + 1, max_px.x), px.y);
+        let pxu = vec2<i32>(px.x, max(px.y - 1, 0));
+        let pxd = vec2<i32>(px.x, min(px.y + 1, max_px.y));
+        let zl = bitcast<f32>(vis_depth_ro[u32(pxl.y) * w + u32(pxl.x)]);
+        let zr = bitcast<f32>(vis_depth_ro[u32(pxr.y) * w + u32(pxr.x)]);
+        let zu = bitcast<f32>(vis_depth_ro[u32(pxu.y) * w + u32(pxu.x)]);
+        let zd = bitcast<f32>(vis_depth_ro[u32(pxd.y) * w + u32(pxd.x)]);
+        var dpdx = vec3<f32>(1.0, 0.0, 0.0);
+        if (zr > 1e-6 && (zl <= 1e-6 || abs(zr - z_ndc) <= abs(zl - z_ndc))) {
+            dpdx = w13_n_unproj(pxr, dims, zr) - world_pos;
+        } else if (zl > 1e-6) {
+            dpdx = world_pos - w13_n_unproj(pxl, dims, zl);
+        }
+        var dpdy = vec3<f32>(0.0, 1.0, 0.0);
+        if (zd > 1e-6 && (zu <= 1e-6 || abs(zd - z_ndc) <= abs(zu - z_ndc))) {
+            dpdy = w13_n_unproj(pxd, dims, zd) - world_pos;
+        } else if (zu > 1e-6) {
+            dpdy = world_pos - w13_n_unproj(pxu, dims, zu);
+        }
+        let cr = cross(dpdy, dpdx);
+        if (length(cr) > 1e-7) {
+            n = normalize(cr);
+            if (dot(n, V) < 0.0) { n = -n; }
+        } else {
+            n = V;
+        }
+    }
+
+    // Material-aware PBR lighting for displaced micro-tris, assemblies, and DQ skinned meshes.
+    let mat_id = select(payload & 0x0fffu, (payload >> 16u) & 0x7fffu, is_tess);
+    let relief_hi = 0.78 + 0.34 * sin(world_pos.x * 9.0 + world_pos.y * 7.0 + world_pos.z * 8.0);
+    var base_alb = vec3<f32>(0.68, 0.56, 0.44);
+    if (is_tess) {
+        base_alb = vec3<f32>(0.76, 0.58, 0.42) * relief_hi;
+    } else if ((mat_id % 3u) == 1u) {
+        base_alb = vec3<f32>(0.52, 0.64, 0.72);
+    } else if ((mat_id % 3u) == 2u) {
+        base_alb = vec3<f32>(0.70, 0.48, 0.42);
+    }
+    let sun_int = length(n_u.sun_rad_amb.xyz);
+    let sun_dir = select(vec3<f32>(0.35, 0.85, 0.38), n_u.sun_rad_amb.xyz / max(sun_int, 1e-5), sun_int > 1e-4);
+    let amb = n_u.sun_rad_amb.w;
+    let ndl = max(dot(n, sun_dir), 0.0);
+    let h_vec = normalize(V + sun_dir);
+    let spec = pow(max(dot(n, h_vec), 0.0), 36.0) * 0.35 * sun_int;
+    let fres = pow(1.0 - max(dot(n, V), 0.0), 4.0) * 0.14;
+    let lit = base_alb * (vec3<f32>(1.0, 0.96, 0.90) * sun_int * ndl * 0.31831 + vec3<f32>(0.85, 0.92, 1.0) * amb)
+        + vec3<f32>(spec + fres * amb);
+
+    let z_out = min(z_ndc + n_u.cam_pos_bias.w, 0.99999);
+    return W13NaniteFsOut(vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(65000.0)), 0.0), z_out);
+}
+"#
+
+/// Lazily allocated live Nanite micro-tri SW rasterizer + Reverse-Z depth-tested shading resolve
+/// composite helper (`0` GPU allocations when `toggles.nanite_tessellation == false`).
+struct PainterNaniteCompositeHelper {
+    shader_mod: pe_gpu_abi.ShaderModule
+    tess_raster_pipe: pe_gpu_abi.ComputePipeline
+    resolve_pipe: pe_gpu_abi.RenderPipeline
+    params_buf: pe_gpu_abi.Buffer
+    tess_raster_bg: Option<pe_gpu_abi.BindGroup> = .None
+    resolve_bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_micro_id: u32 = 0u32
+    bound_depth_id: u32 = 0u32
+    bound_payload_id: u32 = 0u32
+    bound_res_depth_id: u32 = 0u32
+    bound_res_payload_id: u32 = 0u32
+}
+
+priv fn PainterNaniteCompositeHelper.create(mut k: Keeper) -> PainterNaniteCompositeHelper fails { KeepError, pe_gpu_abi.AbiError } {
+    let init_u = W13NaniteResolveParamsGpu {
+        inv_view_proj: Mat4Gpu.from_mat4(pe_math.Mat4.identity())
+        cam_pos_bias: f32x4(0.0f32, 1.8f32, 3.2f32, 0.0004f32)
+        sun_rad_amb: f32x4(1.0f32, 2.5f32, 1.0f32, 0.20f32)
+        dims_flags: u32x4(1u32, 1u32, 0u32, 0u32)
+    }
+    let init_bytes = std.pod.to_bytes<W13NaniteResolveParamsGpu>(init_u)
+    let params_buf = k.filled(.Rest, "w13_nanite_resolve_u", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_bytes.view_of())?
+    let shader_mod = k.dev.create_shader_module("w13_nanite_composite", WGSL_W13_NANITE_COMPOSITE)?
+    let tess_raster_pipe = k.dev.create_wide_compute("w13_nanite_tess_raster", 0u32, shader_mod, "w13_nanite_tess_raster", [])?
+    let resolve_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "w13_nanite_resolve"
+        vertex: shader_mod
+        vertex_entry: "vs_w13_nanite_resolve"
+        fragment: .Some(shader_mod)
+        fragment_entry: "fs_w13_nanite_resolve"
+        targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR }]
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: true
+            compare: pe_gpu_abi.CMP_GREATER_EQUAL
+        })
+    })?
+    PainterNaniteCompositeHelper {
+        shader_mod, tess_raster_pipe, resolve_pipe, params_buf
+    }
+}
+
+priv fn PainterNaniteCompositeHelper.give_back(mut h: PainterNaniteCompositeHelper, mut k: Keeper) {
+    if std.mem.replace(mut h.tess_raster_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    if std.mem.replace(mut h.resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+    k.release_buffer(.Rest, h.params_buf)
+    k.let_go([h.tess_raster_pipe.lease, h.resolve_pipe.lease, h.shader_mod.lease])
+}
+
+/// Configuration, helper targets, and telemetry for all Wave W13 GPU stages on `PainterExtras`.
+/// Holds 0 GPU allocations until each opt-in toggle is enabled!
+pub struct PainterW13State {
+    // RVT
+    pub rvt_config: RvtConfig = RvtConfig {}
+    pub rvt_pending_decals: Vec<RvtDecalStampGpu> = []
+    pub last_rvt_used: bool = false
+    pub last_rvt_baked_pages: u32 = 0u32
+
+    // Interactive Weather Surface
+    pub weather_config: WeatherSurfaceConfig = WeatherSurfaceConfig {}
+    pub weather_pending_impulses: Vec<WeatherImpulseGpu> = []
+    pub weather_pending_footprints: Vec<FootprintStampGpu> = []
+    pub weather_prev_time: Option<f32> = .None
+    pub weather_actor_pos: Vec<(u32, f32, f32)> = []
+    pub last_weather_surface_used: bool = false
+
+    // Separable Burley SSS Profiles
+    pub sss_config: SssStageConfig = SssStageConfig { depth_falloff_mm: 24.0f32, depth_discontinuity_mm: 80.0f32, normal_power: 2.0f32 }
+    pub sss_catalog: Option<SssProfileCatalog> = .None
+    pub sss_catalog_dirty: bool = false
+    pub sss_default_profile: u32 = 1u32
+    pub sss_force_foreground: bool = false
+    pub sss_mask_override: Option<pe_gpu_abi.ImageView> = .None
+    sss_helper: Option<PainterSssHelper> = .None
+    pub last_sss_profiles_used: bool = false
+
+    // Cinematic Eye Photorealism
+    pub eye_preset: EyeIrisPreset = .HazelGreen
+    pub eye_optics_override: Option<EyeOpticsParamsGpu> = .None
+    pub eye_view_override: Option<EyeViewParamsGpu> = .None
+    pub eye_instances: Vec<EyeSceneInstance> = []
+    eye_target: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2])> = .None
+    pub last_eye_photoreal_used: bool = false
+
+    // GPU 2D Stockham FFT Convolution Bloom (TAA-safe separate output present bind groups!)
+    pub fft_grid: FftGridSize = .Grid256
+    pub fft_aperture: FftApertureDesc = FftApertureDesc {}
+    pub fft_aperture_dirty: bool = false
+    pub last_fft_bloom_scale: f32 = 1.0f32
+    fft_present_bg: Option<pe_gpu_abi.BindGroup> = .None
+    fft_present_lut_bg: Option<pe_gpu_abi.BindGroup> = .None
+    fft_present_key: [u32; 5] = [0u32; 5]
+    pub last_fft_bloom_used: bool = false
+
+    // Neural Radiance Cache inside ReSTIR GI/PT
+    pub nrc_config: NrcConfig = NrcConfig {}
+    pub nrc_bounds_override: bool = false
+    pub last_nrc_used: bool = false
+
+    // Nanite 2.0 (Adaptive Tessellation + Assemblies + Skeletal DQ)
+    pub nanite_target_edge_px: f32 = TESS_DEFAULT_TARGET_EDGE_PX
+    pub nanite_max_subdiv: u32 = 8u32
+    pub nanite_disp_scale_m: f32 = 0.08f32
+    pub nanite_disp_bias: f32 = 0.5f32
+    pub nanite_manual_tess: bool = false
+    pub nanite_manual_asm: bool = false
+    pub nanite_manual_skinned: bool = false
+    pub nanite_auto_digest: u64 = 0u64
+    nanite_vis_scratch: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, [u32; 2])> = .None
+    nanite_comp_helper: Option<PainterNaniteCompositeHelper> = .None
+    pub last_nanite_tess_used: bool = false
+    pub last_nanite_asm_used: bool = false
+    pub last_nanite_skinned_used: bool = false
+
+    // W13-5 MegaLights Emissive Mesh CDF + Analytical Area Lights
+    pub emissive_cdf: Option<EmissiveMeshCdf> = .None
+    pub area_lights: Vec<RestirLight> = []
+    pub mega_em_digest: u64 = 0u64
+}
+
+pub fn PainterW13State.new() -> PainterW13State {
+    PainterW13State {}
+}
+
+priv fn w13_clone_nrc_config(c: view NrcConfig) -> NrcConfig {
+    NrcConfig {
+        world_min: c.world_min
+        world_max: c.world_max
+        learning_rate: c.learning_rate
+        quick_adapt_lr: c.quick_adapt_lr
+        ema_decay: c.ema_decay
+        adam_beta1: c.adam_beta1
+        adam_beta2: c.adam_beta2
+        adam_eps: c.adam_eps
+        weight_decay: c.weight_decay
+        rel_l2_eps: c.rel_l2_eps
+        max_radiance: c.max_radiance
+        spread_threshold: c.spread_threshold
+        max_train_records: c.max_train_records
+        train_steps_per_frame: c.train_steps_per_frame
+        quick_adapt_frames: c.quick_adapt_frames
+        use_relative_l2: c.use_relative_l2
+        seed: c.seed
+    }
+}
+
+priv fn w13_scene_bvh_bounds(bvh: view GiPtBvh) -> ([f32; 3], [f32; 3]) {
+    if bvh.tris.is_empty() {
+        return ([-8.0f32, -2.0f32, -12.0f32], [8.0f32, 10.0f32, 8.0f32])
+    }
+    let lo = [1.0e9f32, 1.0e9f32, 1.0e9f32]
+    let hi = [-1.0e9f32, -1.0e9f32, -1.0e9f32]
+    let lim = std.num.min(bvh.tris.len(), 16384u64)
+    for i in 0u64..lim {
+        let tr = bvh.tris[i]
+        let v0 = tr.v0_mat.to_array()
+        let e1 = tr.e1_area.to_array()
+        let e2 = tr.e2_pad.to_array()
+        let pts: [[f32; 3]; 3] = [
+            [v0[0u64], v0[1u64], v0[2u64]],
+            [v0[0u64] + e1[0u64], v0[1u64] + e1[1u64], v0[2u64] + e1[2u64]],
+            [v0[0u64] + e2[0u64], v0[1u64] + e2[1u64], v0[2u64] + e2[2u64]],
+        ]
+        for p in pts {
+            for c in 0u64..3u64 {
+                if p[c] < lo[c] { lo[c] = p[c] }
+                if p[c] > hi[c] { hi[c] = p[c] }
+            }
+        }
+    }
+    for c in 0u64..3u64 {
+        lo[c] = lo[c] - 1.5f32
+        hi[c] = pe_math.f32_max(hi[c] + 1.5f32, lo[c] + 4.0f32)
+    }
+    (lo, hi)
+}
+
+fn PainterExtras.release_rvt(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    ex.w13.last_rvt_used = false
+    ex.w13.last_rvt_baked_pages = 0u32
+}
+
+fn PainterExtras.release_weather_surface(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    ex.w13.weather_prev_time = .None
+    ex.w13.weather_actor_pos.clear()
+    ex.w13.last_weather_surface_used = false
+}
+
+fn PainterExtras.release_sss_profiles(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.sss_profiles, Option<SssProfileStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    if std.mem.replace(mut ex.w13.sss_helper, Option<PainterSssHelper>.None) is .Some(h_in) {
+        let h = move h_in
+        h.give_back(mut k)
+    }
+    ex.w13.last_sss_profiles_used = false
+}
+
+fn PainterExtras.release_eye_photoreal(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.eye_photoreal, Option<EyePhotorealStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    if std.mem.replace(mut ex.w13.eye_target, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2])>.None) is .Some((img, v, _)) {
+        k.let_go([v.lease])
+        k.release(.Rest, img)
+    }
+    ex.w13.last_eye_photoreal_used = false
+}
+
+fn PainterExtras.release_fft_bloom(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.w13.fft_present_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+        k.let_go([g.lease])
+    }
+    if std.mem.replace(mut ex.w13.fft_present_lut_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+        k.let_go([g.lease])
+    }
+    ex.w13.fft_present_key = [0u32; 5]
+    if std.mem.replace(mut ex.fft_bloom, Option<FftBloomStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    ex.w13.last_fft_bloom_used = false
+}
+
+fn PainterExtras.release_nanite_vis_scratch(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.w13.nanite_comp_helper, Option<PainterNaniteCompositeHelper>.None) is .Some(h_in) {
+        let h = move h_in
+        h.give_back(mut k)
+    }
+    if std.mem.replace(mut ex.w13.nanite_vis_scratch, Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, [u32; 2])>.None) is .Some((vd, vp, _)) {
+        k.release_buffer(.Rest, vd)
+        k.release_buffer(.Rest, vp)
+    }
+}
+
+fn PainterExtras.release_nanite_tessellation(mut ex: PainterExtras, mut k: Keeper) {
+    if std.mem.replace(mut ex.nanite_tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.leave(mut k)
+    }
+    if std.mem.replace(mut ex.nanite_assemblies, Option<NaniteAssemblyStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.leave(mut k)
+    }
+    if std.mem.replace(mut ex.nanite_skinned, Option<NaniteSkinnedStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.leave(mut k)
+    }
+    ex.release_nanite_vis_scratch(mut k)
+    ex.w13.nanite_auto_digest = 0u64
+    ex.w13.nanite_manual_tess = false
+    ex.w13.nanite_manual_asm = false
+    ex.w13.nanite_manual_skinned = false
+    ex.w13.last_nanite_tess_used = false
+    ex.w13.last_nanite_asm_used = false
+    ex.w13.last_nanite_skinned_used = false
+}
+
+fn PainterExtras.on_resize_w13(mut ex: PainterExtras, mut k: Keeper, resize_mask: u32) {
+    if (resize_mask & 1u32) != 0u32 {
+        ex.release_sss_profiles(mut k)
+        ex.release_nanite_vis_scratch(mut k)
+    }
+    if (resize_mask & 2u32) != 0u32 {
+        ex.release_fft_bloom(mut k)
+    }
+}
+
+/// Retires ALL Wave W10 and Wave W13 GPU stages owned by `PainterExtras` with `0` leaked GPU leases.
+pub fn PainterExtras.give_back(mut ex: PainterExtras, mut k: Keeper) {
+    ex.w10.give_back(mut k)
+    ex.release_rvt(mut k)
+    ex.release_weather_surface(mut k)
+    ex.release_sss_profiles(mut k)
+    ex.release_eye_photoreal(mut k)
+    ex.release_fft_bloom(mut k)
+    ex.release_nanite_tessellation(mut k)
+}
+
+/// Alias matching `Painter.leave` convention.
+pub fn PainterExtras.leave(mut ex: PainterExtras, mut k: Keeper) {
+    ex.give_back(mut k)
+}
+
+// --- W13 Public Telemetry & Configuration APIs on `Painter` ---
+
+pub fn Painter.has_rvt(t: Painter) -> bool { !(t.extras.rvt is .None) }
+pub fn Painter.has_weather_surface(t: Painter) -> bool { !(t.extras.weather_surface is .None) }
+pub fn Painter.has_sss_profiles(t: Painter) -> bool { !(t.extras.sss_profiles is .None) || !(t.extras.w13.sss_helper is .None) }
+pub fn Painter.has_fft_bloom(t: Painter) -> bool { !(t.extras.fft_bloom is .None) }
+pub fn Painter.has_eye_photoreal(t: Painter) -> bool { !(t.extras.eye_photoreal is .None) || !(t.extras.w13.eye_target is .None) }
+pub fn Painter.has_nanite_tessellation(t: Painter) -> bool {
+    !(t.extras.nanite_tess is .None)
+        || !(t.extras.nanite_assemblies is .None)
+        || !(t.extras.nanite_skinned is .None)
+        || !(t.extras.w13.nanite_vis_scratch is .None)
+        || !(t.extras.w13.nanite_comp_helper is .None)
+}
+pub fn Painter.nrc_enabled(t: Painter) -> bool {
+    match t.extras.w10.restir_bridge {
+        .Some(br) => br.nrc_enabled()
+        .None => false
+    }
+}
+pub fn Painter.has_neural_radiance_cache(t: Painter) -> bool { t.nrc_enabled() }
+pub fn Painter.has_w13_resources(t: Painter) -> bool {
+    t.has_rvt() || t.has_weather_surface() || t.has_sss_profiles()
+        || t.has_fft_bloom() || t.has_eye_photoreal()
+        || t.has_nanite_tessellation() || t.nrc_enabled()
+}
+
+pub fn Painter.has_frame_pass(t: Painter, pass: FramePass) -> bool { t.journal.has(pass) }
+pub fn Painter.uses_rvt(t: Painter) -> bool { t.extras.w13.last_rvt_used }
+pub fn Painter.uses_weather_surface(t: Painter) -> bool { t.extras.w13.last_weather_surface_used }
+pub fn Painter.uses_sss_profiles(t: Painter) -> bool { t.extras.w13.last_sss_profiles_used }
+pub fn Painter.uses_fft_bloom(t: Painter) -> bool { t.extras.w13.last_fft_bloom_used }
+pub fn Painter.uses_eye_photoreal(t: Painter) -> bool { t.extras.w13.last_eye_photoreal_used }
+pub fn Painter.uses_neural_radiance_cache(t: Painter) -> bool { t.extras.w13.last_nrc_used }
+pub fn Painter.uses_nanite_tessellation(t: Painter) -> bool {
+    t.extras.w13.last_nanite_tess_used || t.extras.w13.last_nanite_asm_used || t.extras.w13.last_nanite_skinned_used
+}
+
+pub fn Painter.rvt_stats(t: Painter) -> Option<RvtStats> {
+    match t.extras.rvt { .Some(st) => .Some(st.stats()), .None => .None }
+}
+pub fn Painter.weather_surface_stats(t: Painter) -> Option<WeatherSurfaceStats> {
+    match t.extras.weather_surface { .Some(st) => .Some(st.stats()), .None => .None }
+}
+pub fn Painter.sss_profile_dispatches(t: Painter) -> u64 {
+    match t.extras.sss_profiles { .Some(st) => st.dispatches, .None => 0u64 }
+}
+pub fn Painter.fft_bloom_dispatches(t: Painter) -> u64 {
+    match t.extras.fft_bloom { .Some(st) => st.bloom_dispatches, .None => 0u64 }
+}
+pub fn Painter.eye_photoreal_draws(t: Painter) -> u64 {
+    match t.extras.eye_photoreal { .Some(st) => st.draws, .None => 0u64 }
+}
+pub fn Painter.eye_photoreal_target_image(t: Painter) -> Option<pe_gpu_abi.Image> {
+    if t.extras.w13.last_eye_photoreal_used {
+        return .Some(t.canvas.painted)
+    }
+    match t.extras.w13.eye_target { .Some((img, _, _)) => .Some(img), .None => .None }
+}
+pub fn Painter.nrc_stats(t: Painter) -> Option<NrcStats> {
+    match t.extras.w10.restir_bridge { .Some(br) => br.nrc_stats(), .None => .None }
+}
+
+pub fn Painter.set_rvt_config(mut t: Painter, mut k: Keeper, cfg: RvtConfig) {
+    t.extras.w13.rvt_config = cfg.clamped()
+    t.extras.release_rvt(mut k)
+}
+pub fn Painter.push_rvt_decal(mut t: Painter, decal: RvtDecalStampGpu) {
+    t.extras.w13.rvt_pending_decals.push(decal)
+}
+
+/// Feeds raw GPU RVT feedback readback bytes directly into `RvtStage.ingest_gpu_feedback`.
+pub fn Painter.ingest_rvt_feedback_bytes(mut t: Painter, feedback_bytes: [u8]) -> RvtDemandResult {
+    let out = RvtDemandResult {}
+    if std.mem.replace(mut t.extras.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        out = st.ingest_gpu_feedback(feedback_bytes, t.count.to_u64())
+        t.extras.rvt = .Some(move st)
+    }
+    out
+}
+
+pub fn Painter.set_weather_surface_config(mut t: Painter, mut k: Keeper, cfg: WeatherSurfaceConfig) {
+    t.extras.w13.weather_config = cfg.clamped()
+    t.extras.release_weather_surface(mut k)
+}
+pub fn Painter.push_weather_impulse(mut t: Painter, impulse: WeatherImpulseGpu) {
+    // Always queue on `PainterW13State` so impulses pushed before the first `draw()` are never dropped!
+    t.extras.w13.weather_pending_impulses.push(impulse)
+}
+pub fn Painter.push_weather_footprint(mut t: Painter, fp: FootprintStampGpu) {
+    // Always queue on `PainterW13State` so footprints pushed before the first `draw()` are never dropped!
+    t.extras.w13.weather_pending_footprints.push(fp)
+}
+
+pub fn Painter.set_sss_config(mut t: Painter, cfg: SssStageConfig) {
+    t.extras.w13.sss_config = cfg
+}
+pub fn Painter.set_sss_catalog(mut t: Painter, move catalog: SssProfileCatalog) {
+    t.extras.w13.sss_catalog = .Some(move catalog)
+    t.extras.w13.sss_catalog_dirty = true
+}
+pub fn Painter.set_sss_default_profile(mut t: Painter, profile_id: u32, force_foreground: bool = false) {
+    t.extras.w13.sss_default_profile = std.num.clamp(profile_id, 1u32, SSS_MAX_PROFILES)
+    t.extras.w13.sss_force_foreground = force_foreground
+}
+pub fn Painter.set_sss_profile_mask_view(mut t: Painter, mask_view: Option<pe_gpu_abi.ImageView>) {
+    t.extras.w13.sss_mask_override = mask_view
+}
+
+pub fn Painter.set_fft_bloom_grid(mut t: Painter, mut k: Keeper, grid: FftGridSize) {
+    if t.extras.w13.fft_grid != grid {
+        t.extras.w13.fft_grid = grid
+        t.extras.release_fft_bloom(mut k)
+    }
+}
+pub fn Painter.set_fft_bloom_aperture(mut t: Painter, aperture: FftApertureDesc) {
+    t.extras.w13.fft_aperture = aperture
+    t.extras.w13.fft_aperture_dirty = true
+}
+
+pub fn Painter.set_eye_photoreal_preset(mut t: Painter, preset: EyeIrisPreset) {
+    t.extras.w13.eye_preset = preset
+}
+pub fn Painter.set_eye_photoreal_overrides(
+    mut t: Painter,
+    optics: Option<EyeOpticsParamsGpu>,
+    view_u: Option<EyeViewParamsGpu>,
+) {
+    t.extras.w13.eye_optics_override = optics
+    t.extras.w13.eye_view_override = view_u
+}
+
+/// Registers a world-space photorealistic eye projected directly onto `t.canvas.color` with Reverse-Z
+/// depth testing when `toggles.eye_photoreal == true`.
+pub fn Painter.push_eye_instance(
+    mut t: Painter,
+    world_pos: pe_math.Vec3,
+    radius: f32,
+    look_dir: pe_math.Vec3,
+    preset: EyeIrisPreset = .HazelGreen,
+) {
+    if t.extras.w13.eye_instances.len().to_u32() >= EYE_MAX_OVERLAY_INSTANCES { return }
+    t.extras.w13.eye_instances.push(EyeSceneInstance { world_pos, radius, look_dir, preset, depth_bias: 0.0f32 })
+}
+pub fn Painter.clear_eye_instances(mut t: Painter) {
+    t.extras.w13.eye_instances.clear()
+}
+pub fn Painter.eye_instance_count(t: Painter) -> u64 {
+    t.extras.w13.eye_instances.len()
+}
+
+pub fn Painter.set_nrc_config(mut t: Painter, mut k: Keeper, move cfg: NrcConfig) {
+    t.extras.w13.nrc_config = move cfg
+    t.extras.w13.nrc_bounds_override = true
+    if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(br_in) {
+        let br = move br_in
+        if br.nrc_enabled() { br.disable_nrc(mut k) }
+        t.extras.w10.restir_bridge = .Some(move br)
+    }
+}
+
+/// Registers explicit analytical area lights (`Sphere`/`Quad`/`Disk`/`Tube` via `RestirLight.*`)
+/// for live stochastic sampling inside `MegaLightsLiveStage`.
+pub fn Painter.set_area_lights(mut t: Painter, move lights: Vec<RestirLight>) {
+    t.extras.w13.area_lights = move lights
+    t.extras.w13.mega_em_digest = 0u64
+}
+pub fn Painter.push_area_light(mut t: Painter, light: RestirLight) {
+    t.extras.w13.area_lights.push(light)
+    t.extras.w13.mega_em_digest = 0u64
+}
+pub fn Painter.clear_area_lights(mut t: Painter) {
+    t.extras.w13.area_lights.clear()
+    t.extras.w13.mega_em_digest = 0u64
+}
+pub fn Painter.area_light_count(t: Painter) -> u64 { t.extras.w13.area_lights.len() }
+pub fn Painter.mega_lights_emissive_cdf_active(t: Painter) -> bool {
+    match t.mega_lights {
+        .Some(ml) => ml.emissive_cdf_active
+        .None => false
+    }
+}
+pub fn Painter.emissive_cdf_triangle_count(t: Painter) -> u64 {
+    match t.extras.w13.emissive_cdf {
+        .Some(cdf) => cdf.triangles.len()
+        .None => 0u64
+    }
+}
+
+/// Uploads coarse displaced patches into `PainterExtras.nanite_tess` (lazily instantiating when enabled).
+pub fn Painter.upload_nanite_tess_scene(
+    mut t: Painter,
+    mut k: Keeper,
+    patches: [DicePatchGpu],
+    verts: [TessCoarseVertGpu],
+    indices: [u32],
+    max_micro_tris: u32 = 65536u32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.nanite_tess is .None {
+        t.extras.nanite_tess = .Some(AdaptiveTessStage.new_empty())
+    }
+    if std.mem.replace(mut t.extras.nanite_tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        st.upload_scene(mut k, patches, verts, indices, max_micro_tris) catch {
+            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+            err => { a_err = .Some(err) }
+        }
+        t.extras.nanite_tess = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+        t.extras.w13.nanite_manual_tess = true
+    }
+}
+
+pub fn Painter.upload_nanite_tess_heightmap_r16(
+    mut t: Painter,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    samples: [u16],
+) fails { pe_gpu_abi.AbiError } {
+    if std.mem.replace(mut t.extras.nanite_tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r = try st.upload_heightmap_r16(mut k, width, height, samples)
+        t.extras.nanite_tess = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+}
+
+/// Uploads a hierarchical Nanite Assembly DAG onto `PainterExtras.nanite_assemblies`.
+pub fn Painter.upload_nanite_assembly_dag(
+    mut t: Painter,
+    mut k: Keeper,
+    parts: [AssemblyPartDesc],
+    nodes: [AssemblyNodeInstance],
+    roots: [AssemblyRootInstance],
+    part_verts: [TessCoarseVertGpu],
+    part_indices: [u32],
+    max_visible: u32 = 16384u32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.nanite_assemblies is .None {
+        t.extras.nanite_assemblies = .Some(NaniteAssemblyStage.new_empty())
+    }
+    if std.mem.replace(mut t.extras.nanite_assemblies, Option<NaniteAssemblyStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        st.upload_dag(mut k, parts, nodes, roots, part_verts, part_indices, max_visible) catch {
+            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+            err => { a_err = .Some(err) }
+        }
+        t.extras.nanite_assemblies = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+        t.extras.w13.nanite_manual_asm = true
+    }
+}
+
+/// Uploads a skeletal DQ Nanite mesh onto `PainterExtras.nanite_skinned`.
+pub fn Painter.upload_nanite_skinned_mesh(
+    mut t: Painter,
+    mut k: Keeper,
+    bounds: [SkinnedClusterBoundGpu],
+    verts: [SkinnedClusterVertGpu],
+    indices: [u32],
+    dq_joints: [SkinDqJointGpu],
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.nanite_skinned is .None {
+        t.extras.nanite_skinned = .Some(NaniteSkinnedStage.new_empty())
+    }
+    if std.mem.replace(mut t.extras.nanite_skinned, Option<NaniteSkinnedStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        let max_j = std.num.max(dq_joints.len().to_u32(), 2u32)
+        st.upload_mesh(mut k, bounds, verts, indices, max_j) catch {
+            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+            err => { a_err = .Some(err) }
+        }
+        if k_err is .None && a_err is .None && !dq_joints.is_empty() {
+            let ur = try st.update_dq_palette(mut k, dq_joints)
+            if ur is .Err(err) { a_err = .Some(err) }
+        }
+        t.extras.nanite_skinned = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+        t.extras.w13.nanite_manual_skinned = true
+    }
+}
+
+pub fn Painter.update_nanite_skinned_dq_palette(
+    mut t: Painter,
+    mut k: Keeper,
+    dq_joints: [SkinDqJointGpu],
+) -> u64 fails { pe_gpu_abi.AbiError } {
+    let written = 0u64
+    if std.mem.replace(mut t.extras.nanite_skinned, Option<NaniteSkinnedStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r = try st.update_dq_palette(mut k, dq_joints)
+        t.extras.nanite_skinned = .Some(move st)
+        match r {
+            .Ok(n) => { written = n }
+            .Err(err) => { fail err }
+        }
+    }
+    written
+}
+
+// --- W13 Live Frame Encoders Called Inside `Painter.draw_deformed` ---
+
+priv fn w13_srgb_hex_to_linear(hex: u32) -> pe_math.Vec3 {
+    let r = ((hex >> 16u32) & 255u32).to_f32() / 255.0f32
+    let g = ((hex >> 8u32) & 255u32).to_f32() / 255.0f32
+    let b = (hex & 255u32).to_f32() / 255.0f32
+    pe_math.vec3(r * r, g * g, b * b)
+}
+
+priv fn w13_scene_ground_y(p: Picture) -> f32 {
+    if p.terrain.form != .Flat || std.f32.abs(p.terrain.elevation) > 1.0e-3f32 {
+        return p.terrain.elevation
+    }
+    let sv: view Vec<art.Vertex> = p.scenery.mesh.verts
+    if !sv.is_empty() {
+        let max_y = -1.0e9f32
+        let lim = std.num.min(sv.len(), 2048u64)
+        for i in 0u64..lim {
+            let wp = p.scenery.mesh.xf.transform_point3(pe_math.Vec3.from_array(sv[i].pos))
+            if wp.y > max_y && wp.y <= 4.0f32 { max_y = wp.y }
+        }
+        if max_y > -1.0e8f32 { return max_y }
+    }
+    0.0f32
+}
+
+priv fn w13_build_rvt_terrain_layers(p: Picture) -> Vec<RvtTerrainLayerGpu> {
+    let has_scenery = !p.scenery.mesh.verts.is_empty()
+    let has_terrain_auth = p.terrain.form != .Flat || p.terrain.relief > 0.01f32 || p.terrain.turf != 0u32
+    if !has_scenery && !has_terrain_auth {
+        return rvt_default_terrain_layers(16u32)
+    }
+    let turf = if p.terrain.turf != 0u32 { w13_srgb_hex_to_linear(p.terrain.turf) } else { p.now.land.truncate() }
+    let trail = if p.terrain.trail != 0u32 { w13_srgb_hex_to_linear(p.terrain.trail) } else { p.now.trail.truncate() }
+    let beach = if p.terrain.beach != 0u32 { w13_srgb_hex_to_linear(p.terrain.beach) } else { turf.scale(1.15f32) }
+    let sc_base = if has_scenery {
+        let c = p.scenery.mesh.verts[0u64].color
+        let r = pe_math.f32_max(c[0u64].to_f32() / 255.0f32, 0.05f32)
+        let g = pe_math.f32_max(c[1u64].to_f32() / 255.0f32, 0.05f32)
+        let b = pe_math.f32_max(c[2u64].to_f32() / 255.0f32, 0.05f32)
+        pe_math.vec3(r * r, g * g, b * b)
+    } else {
+        turf
+    }
+    // Blend authored terrain palette with scenery ground tint across 12 elevation/slope bands.
+    let base_col = pe_math.vec3(
+        0.55f32 * sc_base.x + 0.45f32 * turf.x,
+        0.55f32 * sc_base.y + 0.45f32 * turf.y,
+        0.55f32 * sc_base.z + 0.45f32 * turf.z,
+    )
+    let layers = Vec.with_capacity<RvtTerrainLayerGpu>(12u64)
+    let n = 12u32
+    for i in 0u32..n {
+        let t = i.to_f32() / (n - 1u32).to_f32()
+        let h_center = -24.0f32 + t * 48.0f32
+        let is_cliff = (i % 4u32) == 3u32
+        let col = if is_cliff {
+            trail.scale(0.85f32)
+        } else if t < 0.28f32 {
+            beach
+        } else if t < 0.72f32 {
+            base_col.scale(0.88f32 + 0.24f32 * t)
+        } else {
+            pe_math.vec3(
+                pe_math.f32_min(base_col.x * 1.15f32 + 0.08f32, 0.92f32),
+                pe_math.f32_min(base_col.y * 1.12f32 + 0.08f32, 0.92f32),
+                pe_math.f32_min(base_col.z * 1.10f32 + 0.08f32, 0.92f32),
+            )
+        }
+        layers.push(RvtTerrainLayerGpu.new(
+            col,
+            if is_cliff { 0.85f32 } else { 0.76f32 },
+            0.0f32,
+            if t < 0.20f32 { 0.35f32 } else { 0.04f32 },
+            h_center - 6.0f32,
+            h_center + 6.0f32,
+            if is_cliff { 0.22f32 } else { 0.0f32 },
+            if is_cliff { 1.0f32 } else { 0.55f32 },
+            0.05f32 + 0.02f32 * (i % 5u32).to_f32(),
+            1.2f32,
+            1.0f32,
+            0.0f32,
+            0.25f32,
+            (i + 1u32).to_f32(),
+        ))
+    }
+    layers
+}
+
+priv fn w13_push_u32_le(mut out: Vec<u8>, w: u32) {
+    out.push((w & 0xffu32).to_u8())
+    out.push(((w >> 8u32) & 0xffu32).to_u8())
+    out.push(((w >> 16u32) & 0xffu32).to_u8())
+    out.push(((w >> 24u32) & 0xffu32).to_u8())
+}
+
+/// W13-3 RVT: Lazily creates `RvtStage` with scene terrain layers, feeds real `t.canvas.depth` into
+/// GPU feedback demand, ingests visible frustum + decal page keys via `ingest_gpu_feedback`, bakes
+/// dirty physical pages, AND executes `encode_live_composite` directly onto `t.canvas.color`!
+fn Painter.record_w13_rvt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.rvt {
+        t.extras.w13.last_rvt_used = false
+        t.extras.w13.last_rvt_baked_pages = 0u32
+        t.extras.spine.record_skipped(.PreCompute, "rvt_virtual_texture", "toggle_off", "toggle", "rvt", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let before_draws = e.stream.draw_calls
+    if t.extras.rvt is .None {
+        let made = RvtStage.create(mut k, t.extras.w13.rvt_config)?
+        let layers = w13_build_rvt_terrain_layers(p)
+        made.set_terrain_layers(mut k, layers.view_of())?
+        t.extras.rvt = .Some(move made)
+    }
+    let baked = 0u32
+    let ground_y = w13_scene_ground_y(p)
+    let cur_lens = Lens { width: std.num.max(t.drawn[0u64], 1u32), height: std.num.max(t.drawn[1u64], 1u32), ..p.lens }
+    let sight = cur_lens.sight()
+    if std.mem.replace(mut t.extras.rvt, Option<RvtStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        if !t.extras.w13.rvt_pending_decals.is_empty() {
+            for i in 0u64..t.extras.w13.rvt_pending_decals.len() {
+                st.push_decal(t.extras.w13.rvt_pending_decals[i])
+            }
+            t.extras.w13.rvt_pending_decals.clear()
+            let up_r = try st.upload_decals(mut k)
+            if up_r is .Err(err) { a_err = .Some(err) }
+        }
+        if a_err is .None {
+            let cam = RvtFeedbackCameraGpu.from_camera(
+                sight.inverse, cur_lens.eye, 0.0f32, st.cfg.feedback_width, st.cfg.feedback_height, t.count,
+            )
+            // Feed REAL `t.canvas.depth` into GPU screen-tile RVT feedback demand!
+            let fb_r = try st.encode_feedback_demand(mut k, mut e, cam, .None, .Some(t.canvas.depth))
+            if fb_r is .Err(err) { a_err = .Some(err) }
+        }
+        if a_err is .None {
+            // Derive visible camera-frustum ground hits + active VT decal bounds, pack in exact GPU
+            // feedback key format, and ingest directly via `RvtStage.ingest_gpu_feedback`!
+            let keys = Vec.with_capacity<u32>(48u64)
+            let max_mip = if st.pool.mip_count > 0u32 { st.pool.mip_count - 1u32 } else { 0u32 }
+            keys.push(rvt_pack_vpage_key(0u32, 0u32, max_mip))
+            // Active VT decal centers at finest mip 0 so stamped decals bake immediately on frame 1!
+            for di in 0u64..std.num.min(st.decals_cpu.len(), 16u64) {
+                let ch = st.decals_cpu[di].center_half.to_array()
+                let (dx, dy) = st.pool.world_to_vpage(ch[0u64], ch[1u64], 0u32)
+                keys.push(rvt_pack_vpage_key(dx, dy, 0u32))
+            }
+            // Camera eye & target neighborhood + coarse 5x3 frustum ray-ground intersections
+            let foci: [[f32; 2]; 2] = [
+                [cur_lens.target.x, cur_lens.target.z],
+                [cur_lens.eye.x, cur_lens.eye.z],
+            ]
+            for fi in 0u64..2u64 {
+                let fine_mip = if fi == 0u64 { 0u32 } else { std.num.min(1u32, max_mip) }
+                let (cx, cy) = st.pool.world_to_vpage(foci[fi][0u64], foci[fi][1u64], fine_mip)
+                let side = st.pool.mip_sides[fine_mip.to_u64()]
+                for dy in 0u32..3u32 {
+                    for dx in 0u32..3u32 {
+                        let px = if cx + dx > 0u32 { std.num.min(cx + dx - 1u32, side - 1u32) } else { 0u32 }
+                        let py = if cy + dy > 0u32 { std.num.min(cy + dy - 1u32, side - 1u32) } else { 0u32 }
+                        keys.push(rvt_pack_vpage_key(px, py, fine_mip))
+                    }
+                }
+            }
+            let ndc_xs: [f32; 3] = [-0.65f32, 0.0f32, 0.65f32]
+            let ndc_ys: [f32; 3] = [-0.75f32, -0.35f32, 0.15f32]
+            for ny in ndc_ys {
+                for nx in ndc_xs {
+                    let hn = sight.inverse.mul_vec4(pe_math.vec4(nx, ny, 1.0f32, 1.0f32))
+                    let hf = sight.inverse.mul_vec4(pe_math.vec4(nx, ny, 0.0f32, 1.0f32))
+                    let pn = hn.truncate().scale(1.0f32 / pe_math.f32_max(std.f32.abs(hn.w), 1.0e-6f32))
+                    let pf = hf.truncate().scale(1.0f32 / pe_math.f32_max(std.f32.abs(hf.w), 1.0e-6f32))
+                    let rd = pf.sub(pn).normalize()
+                    if rd.y < -0.02f32 {
+                        let t_hit = pe_math.f32_clamp((ground_y - cur_lens.eye.y) / rd.y, 0.5f32, 128.0f32)
+                        let hx = cur_lens.eye.x + rd.x * t_hit
+                        let hz = cur_lens.eye.z + rd.z * t_hit
+                        let (vx, vy) = st.pool.world_to_vpage(hx, hz, 0u32)
+                        keys.push(rvt_pack_vpage_key(vx, vy, 0u32))
+                    }
+                }
+            }
+            let fb_bytes = Vec.with_capacity<u8>((keys.len() + 1u64) * 4u64)
+            w13_push_u32_le(mut fb_bytes, keys.len().to_u32())
+            for ki in 0u64..keys.len() { w13_push_u32_le(mut fb_bytes, keys[ki]) }
+            let _ = st.ingest_gpu_feedback(fb_bytes.view_of(), t.count.to_u64())
+
+            let bk_r = try st.bake_dirty_pages(mut k, mut e, .None)
+            match bk_r {
+                .Ok(n) => { baked = n }
+                .Err(err) => { a_err = .Some(err) }
+            }
+        }
+        if a_err is .None {
+            let amb_luma = pe_math.f32_max(
+                0.2126f32 * p.sky.ambient.x + 0.7152f32 * p.sky.ambient.y + 0.0722f32 * p.sky.ambient.z,
+                0.04f32,
+            ) * pe_math.f32_max(p.sky.ambient_gain, 0.1f32)
+            let comp_u = RvtCompositeUniformsGpu.make(
+                sight.inverse, cur_lens.eye, ground_y, p.sky.sun.truncate(), p.sky.sun.w, amb_luma,
+            )
+            st.encode_live_composite(mut k, mut e, comp_u, t.canvas.depth, t.canvas.color) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+        }
+        t.extras.rvt = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+    }
+    t.extras.w13.last_rvt_used = true
+    t.extras.w13.last_rvt_baked_pages = baked
+    t.extras.last_passes.push("rvt virtual texture")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+    t.extras.spine.record_executed(.PreCompute, "rvt_virtual_texture", "toggle", "rvt", true, delta, disp, draws)
+}
+
+/// W13-3 Interactive Weather Surface: Lazily creates `WeatherSurfaceStage`, drains pre-draw queued
+/// impulses/footprints + moving actors, and runs `step_and_compose` every frame driven by `p.now.weather`.
+fn Painter.record_w13_weather_surface(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.weather_surface {
+        t.extras.w13.last_weather_surface_used = false
+        t.extras.spine.record_skipped(.PreCompute, "weather_surface_sim", "toggle_off", "toggle", "weather_surface", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let before_draws = e.stream.draw_calls
+    let rain = pe_math.f32_clamp(p.now.weather.z, 0.0f32, 1.0f32)
+    if t.extras.weather_surface is .None {
+        let made = WeatherSurfaceStage.create(mut k, t.extras.w13.weather_config)?
+        // When a scene opens in active rain (`game.json` `rain > 0`), seed natural initial soaked wetness & puddles!
+        if rain > 0.05f32 {
+            made.wetness_level = pe_math.f32_clamp(rain * 0.45f32, 0.0f32, 0.85f32)
+            made.puddle_fill = pe_math.f32_clamp(rain * 0.42f32, 0.0f32, 0.85f32)
+        }
+        t.extras.weather_surface = .Some(move made)
+    }
+    let dt_sec = match t.extras.w13.weather_prev_time {
+        .Some(prev_t) => {
+            let d = p.lens.seconds - prev_t
+            if d > 1.0e-4f32 && d <= 0.1f32 { d } else { WEATHER_DEFAULT_DT_SEC }
+        }
+        .None => WEATHER_DEFAULT_DT_SEC
+    }
+    t.extras.w13.weather_prev_time = .Some(p.lens.seconds)
+
+    // Detect moving placed models / scene actors and emit boot footprints + wet splashes automatically.
+    let auto_fps = Vec.new<FootprintStampGpu>()
+    let auto_imps = Vec.new<WeatherImpulseGpu>()
+    let next_pos = Vec.new<(u32, f32, f32)>()
+    let record_actor = |tag: u32, ax: f32, az: f32| {
+        next_pos.push((tag, ax, az))
+        for pi in 0u64..t.extras.w13.weather_actor_pos.len() {
+            let (ptag, px, pz) = t.extras.w13.weather_actor_pos[pi]
+            if ptag == tag {
+                let dx = ax - px
+                let dz = az - pz
+                let dist2 = dx * dx + dz * dz
+                if dist2 >= 0.0025f32 && dist2 <= 64.0f32 && auto_fps.len() < 16u64 {
+                    let inv_d = 1.0f32 / std.f32.sqrt(dist2)
+                    let hx = ax - dx * inv_d * 0.12f32
+                    let hz = az - dz * inv_d * 0.12f32
+                    let tx = ax + dx * inv_d * 0.12f32
+                    let tz = az + dz * inv_d * 0.12f32
+                    let mat_k = if rain > 0.2f32 { WEATHER_FOOTPRINT_MUD } else { WEATHER_FOOTPRINT_SNOW }
+                    auto_fps.push(FootprintStampGpu.boot(hx, hz, tx, tz, 0.14f32, 0.08f32, 0.02f32, 0.08f32, mat_k))
+                    if rain > 0.05f32 && auto_imps.len() < 16u64 {
+                        auto_imps.push(WeatherImpulseGpu.splash(ax, az, 0.25f32, 0.65f32))
+                    }
+                }
+                break
+            }
+        }
+    }
+    let placed: view Vec<Placed> = p.models.placed
+    let pl_lim = std.num.min(placed.len(), 64u64)
+    for i in 0u64..pl_lim {
+        let one = placed[i]
+        record_actor(one.tag, one.place.w_axis.x, one.place.w_axis.z)
+    }
+    if !t.scene.is_empty() {
+        let sm: view SceneModels = t.scene[0u64]
+        for gi in 0u64..sm.lists.groups.len() {
+            let actors: view Vec<SceneActor> = sm.lists.groups[gi].actors
+            let alim = std.num.min(actors.len(), 64u64)
+            for ai in 0u64..alim {
+                let a: view SceneActor = actors[ai]
+                if a.visible {
+                    record_actor(a.tag, a.last_parent.w_axis.x, a.last_parent.w_axis.z)
+                }
+            }
+        }
+    }
+    t.extras.w13.weather_actor_pos = move next_pos
+
+    if std.mem.replace(mut t.extras.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
+        let st = move st_in
+        if !t.extras.w13.weather_pending_footprints.is_empty() {
+            st.push_footprints(t.extras.w13.weather_pending_footprints.view_of())
+            t.extras.w13.weather_pending_footprints.clear()
+        }
+        if !t.extras.w13.weather_pending_impulses.is_empty() {
+            st.push_impulses(t.extras.w13.weather_pending_impulses.view_of())
+            t.extras.w13.weather_pending_impulses.clear()
+        }
+        if !auto_fps.is_empty() { st.push_footprints(auto_fps.view_of()) }
+        if !auto_imps.is_empty() { st.push_impulses(auto_imps.view_of()) }
+        let step_p = WeatherStepParams {
+            focus_x: p.lens.eye.x
+            focus_z: p.lens.eye.z
+            dt_sec
+            rain_intensity: rain
+            reset: fresh && st.frame_index == 0u32
+        }
+        let r = try st.step_and_compose(mut k, mut e, step_p, .None)
+        t.extras.weather_surface = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+    t.extras.w13.last_weather_surface_used = true
+    t.extras.last_passes.push("weather surface")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+    t.extras.spine.record_executed(.PreCompute, "weather_surface_sim", "toggle", "weather_surface", true, delta, disp, draws)
+}
+
+/// W13-3 Interactive Weather Surface Live Composite: shades puddles, porous wetness darkening,
+/// ripple-perturbed sky/sun reflections, and footprint troughs directly onto `t.canvas.color`!
+fn Painter.record_w13_weather_surface_composite(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.weather_surface || !t.extras.w13.last_weather_surface_used { return }
+    let cur_lens = Lens { width: std.num.max(t.drawn[0u64], 1u32), height: std.num.max(t.drawn[1u64], 1u32), ..p.lens }
+    let sight = cur_lens.sight()
+    let amb_luma = pe_math.f32_max(
+        0.2126f32 * p.sky.ambient.x + 0.7152f32 * p.sky.ambient.y + 0.0722f32 * p.sky.ambient.z,
+        0.04f32,
+    ) * pe_math.f32_max(p.sky.ambient_gain, 0.1f32)
+    let sky_scale = pe_math.f32_clamp(0.45f32 + p.sky.sun.w * 0.25f32, 0.35f32, 2.2f32)
+    let comp_u = WeatherCompositeParamsGpu.make(
+        sight.inverse, cur_lens.eye, sky_scale, p.sky.sun.truncate(), p.sky.sun.w, amb_luma,
+    )
+    if std.mem.replace(mut t.extras.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        st.encode_live_composite(mut k, mut e, comp_u, t.canvas.depth, t.canvas.color) catch {
+            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+            err => { a_err = .Some(err) }
+        }
+        t.extras.weather_surface = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+    }
+    t.extras.last_passes.push("weather surface composite")
+}
+
+priv fn w13_nanite_scene_digest(t: view Painter, p: Picture) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = w12_hash_u64(h, p.models.meshes.len())
+    h = w12_hash_u64(h, p.models.placed.len())
+    h = w12_hash_u64(h, p.models.joints.len())
+    for i in 0u64..std.num.min(p.models.placed.len(), 64u64) {
+        let one = p.models.placed[i]
+        h = w12_hash_u64(h, one.mesh.to_u64())
+        h = w12_hash_u64(h, one.tag.to_u64())
+        h = w12_hash_u64(h, one.joints.to_u64())
+        h = w12_hash_f32(h, one.place.w_axis.x)
+        h = w12_hash_f32(h, one.place.w_axis.y)
+        h = w12_hash_f32(h, one.place.w_axis.z)
+    }
+    h = w12_hash_u64(h, t.light.traced.mesh.placed.len())
+    h = w12_hash_u64(h, t.light.traced.mesh.model_rows.len())
+    h
+}
+
+priv fn w13_auto_extract_nanite_scene(mut t: Painter, mut k: Keeper, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+    let need_t = !t.extras.w13.nanite_manual_tess
+    let need_a = !t.extras.w13.nanite_manual_asm
+    let need_s = !t.extras.w13.nanite_manual_skinned
+    if !need_t && !need_a && !need_s { return }
+
+    let dig = w13_nanite_scene_digest(t, p)
+    if dig == t.extras.w13.nanite_auto_digest && dig != 0u64 { return }
+
+    let tess_verts = Vec.new<TessCoarseVertGpu>()
+    let tess_idxs = Vec.new<u32>()
+    let tess_patches = Vec.new<DicePatchGpu>()
+
+    let asm_verts = Vec.new<TessCoarseVertGpu>()
+    let asm_idxs = Vec.new<u32>()
+    let asm_parts = Vec.new<AssemblyPartDesc>()
+    let asm_nodes = Vec.new<AssemblyNodeInstance>()
+    let asm_roots = Vec.new<AssemblyRootInstance>()
+
+    let sk_verts = Vec.new<SkinnedClusterVertGpu>()
+    let sk_idxs = Vec.new<u32>()
+    let sk_bounds = Vec.new<SkinnedClusterBoundGpu>()
+    let sk_joints = Vec.new<SkinDqJointGpu>()
+
+    // 1. Primary path: extract eligible opaque scene models from `p.models`!
+    let mesh_part_map = Vec.filled<u32>(p.models.meshes.len(), 0xffff_ffffu32)
+    let placed_lim = std.num.min(p.models.placed.len(), 32u64)
+    for pi in 0u64..placed_lim {
+        let one = p.models.placed[pi]
+        if one.look.clear() { continue }
+        let mi = one.mesh.to_u64()
+        if mi >= p.models.meshes.len() { continue }
+        let mesh: view art.PrimitiveMesh = p.models.meshes[mi]
+        if mesh.vertices.is_empty() || mesh.indices.len() < 3u64 { continue }
+        let tri_total = std.num.min((mesh.indices.len() / 3u64).to_u32(), 2048u32)
+        if tri_total == 0u32 { continue }
+
+        if one.joints > 0u32 && !p.models.joints.is_empty() && need_s && sk_bounds.len() < 8u64 {
+            let j_base = one.joints - 1u32
+            let base_v = sk_verts.len().to_u32()
+            let first_tri = (sk_idxs.len() / 3u64).to_u32()
+            let lo = pe_math.vec3(1.0e9f32, 1.0e9f32, 1.0e9f32)
+            let hi = pe_math.vec3(-1.0e9f32, -1.0e9f32, -1.0e9f32)
+            for vi in 0u64..mesh.vertices.len() {
+                let mv = mesh.vertices[vi]
+                let wp = one.place.transform_point3(pe_math.Vec3.from_array(mv.pos))
+                let wn = one.place.transform_vector3(pe_math.vec3(
+                    mv.normal[0u64].to_f32() / 127.0f32,
+                    mv.normal[1u64].to_f32() / 127.0f32,
+                    mv.normal[2u64].to_f32() / 127.0f32,
+                )).normalize()
+                if wp.x < lo.x { lo.x = wp.x }; if wp.y < lo.y { lo.y = wp.y }; if wp.z < lo.z { lo.z = wp.z }
+                if wp.x > hi.x { hi.x = wp.x }; if wp.y > hi.y { hi.y = wp.y }; if wp.z > hi.z { hi.z = wp.z }
+                let w0 = mv.weights[0u64].to_f32() / 255.0f32
+                let w1 = mv.weights[1u64].to_f32() / 255.0f32
+                let w2 = mv.weights[2u64].to_f32() / 255.0f32
+                let w3 = mv.weights[3u64].to_f32() / 255.0f32
+                let wsum = pe_math.f32_max(w0 + w1 + w2 + w3, 1.0e-4f32)
+                sk_verts.push(SkinnedClusterVertGpu.make(
+                    wp, wn, pe_math.Vec2.new(mv.uv[0u64], mv.uv[1u64]),
+                    [mv.joints[0u64].to_u32(), mv.joints[1u64].to_u32(), mv.joints[2u64].to_u32(), mv.joints[3u64].to_u32()],
+                    [w0 / wsum, w1 / wsum, w2 / wsum, w3 / wsum],
+                ))
+            }
+            for ti in 0u64..(tri_total.to_u64() * 3u64) {
+                sk_idxs.push(base_v + mesh.indices[ti])
+            }
+            let jb = sk_joints.len().to_u32()
+            let j_end = std.num.min(p.models.joints.len(), j_base.to_u64() + 64u64)
+            for ji in j_base.to_u64()..j_end {
+                let jm = p.models.joints[ji]
+                sk_joints.push(SkinDqJointGpu.from_mat4s(jm, jm))
+            }
+            if sk_joints.len().to_u32() == jb { sk_joints.push(SkinDqJointGpu.identity()) }
+            sk_bounds.push(SkinnedClusterBoundGpu.make(
+                lo, hi, 0.04f32, 1.0f32, [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+                first_tri, tri_total, jb, pi.to_u32(), 1u32,
+            ))
+            continue
+        }
+
+        // Rigid/displaced mesh -> populate AdaptiveTessStage (world-space coarse patches) + NaniteAssemblyStage DAG!
+        if need_t && tess_patches.len() < 16u64 {
+            let base_v = tess_verts.len().to_u32()
+            let first_tri = (tess_idxs.len() / 3u64).to_u32()
+            let lo = pe_math.vec3(1.0e9f32, 1.0e9f32, 1.0e9f32)
+            let hi = pe_math.vec3(-1.0e9f32, -1.0e9f32, -1.0e9f32)
+            for vi in 0u64..mesh.vertices.len() {
+                let mv = mesh.vertices[vi]
+                let wp = one.place.transform_point3(pe_math.Vec3.from_array(mv.pos))
+                let wn = one.place.transform_vector3(pe_math.vec3(
+                    mv.normal[0u64].to_f32() / 127.0f32,
+                    mv.normal[1u64].to_f32() / 127.0f32,
+                    mv.normal[2u64].to_f32() / 127.0f32,
+                )).normalize()
+                if wp.x < lo.x { lo.x = wp.x }; if wp.y < lo.y { lo.y = wp.y }; if wp.z < lo.z { lo.z = wp.z }
+                if wp.x > hi.x { hi.x = wp.x }; if wp.y > hi.y { hi.y = wp.y }; if wp.z > hi.z { hi.z = wp.z }
+                tess_verts.push(TessCoarseVertGpu.make(wp, wn, pe_math.Vec2.new(mv.uv[0u64], mv.uv[1u64])))
+            }
+            for ti in 0u64..(tri_total.to_u64() * 3u64) {
+                tess_idxs.push(base_v + mesh.indices[ti])
+            }
+            tess_patches.push(DicePatchGpu.make(
+                first_tri, tri_total, pi.to_u32(), (pi.to_u32() % 4u32) + 1u32,
+                t.extras.w13.nanite_disp_scale_m, t.extras.w13.nanite_disp_bias,
+                pe_math.Vec2.new(1.0f32, 1.0f32), lo, hi,
+                std.num.clamp(t.extras.w13.nanite_max_subdiv, 2u32, 6u32), TESS_HEIGHT_ANALYTIC,
+            ))
+        }
+        if need_a && asm_roots.len() < 32u64 {
+            let part_id = mesh_part_map[mi]
+            if part_id == 0xffff_ffffu32 {
+                let base_v = asm_verts.len().to_u32()
+                let first_tri = (asm_idxs.len() / 3u64).to_u32()
+                let lo = pe_math.vec3(1.0e9f32, 1.0e9f32, 1.0e9f32)
+                let hi = pe_math.vec3(-1.0e9f32, -1.0e9f32, -1.0e9f32)
+                for vi in 0u64..mesh.vertices.len() {
+                    let mv = mesh.vertices[vi]
+                    let lp = pe_math.Vec3.from_array(mv.pos)
+                    let ln = pe_math.vec3(
+                        mv.normal[0u64].to_f32() / 127.0f32,
+                        mv.normal[1u64].to_f32() / 127.0f32,
+                        mv.normal[2u64].to_f32() / 127.0f32,
+                    ).normalize()
+                    if lp.x < lo.x { lo.x = lp.x }; if lp.y < lo.y { lo.y = lp.y }; if lp.z < lo.z { lo.z = lp.z }
+                    if lp.x > hi.x { hi.x = lp.x }; if lp.y > hi.y { hi.y = lp.y }; if lp.z > hi.z { hi.z = lp.z }
+                    asm_verts.push(TessCoarseVertGpu.make(lp, ln, pe_math.Vec2.new(mv.uv[0u64], mv.uv[1u64])))
+                }
+                for ti in 0u64..(tri_total.to_u64() * 3u64) {
+                    asm_idxs.push(base_v + mesh.indices[ti])
+                }
+                part_id = asm_parts.len().to_u32()
+                asm_parts.push(AssemblyPartDesc.make(lo, hi, 0.05f32, first_tri, tri_total, mesh.vertices.len().to_u32(), (part_id + 1u32)))
+                mesh_part_map[mi] = part_id
+            }
+            let node_idx = asm_nodes.len().to_u32()
+            asm_nodes.push(AssemblyNodeInstance.from_mat4(pe_math.Mat4.identity(), part_id, (pi.to_u32() % 4u32) + 1u32))
+            asm_roots.push(AssemblyRootInstance.from_mat4(one.place, node_idx, 1u32, pi.to_u32()))
+        }
+    }
+
+    // 2. Fallback: extract glTF meshes from `t.light.traced.mesh` when `p.models.placed` had no eligible meshes!
+    if tess_patches.is_empty() && need_t {
+        let tm: view TraceMesh = t.light.traced.mesh
+        let base_cap = tm.tree_capacity.to_u64()
+        for ii in 0u64..std.num.min(tm.placed.len(), 8u64) {
+            let inst = tm.placed[ii]
+            if !inst.active { continue }
+            let midx = inst.model.to_u64()
+            if midx >= tm.shapes.len() { continue }
+            let shape = tm.shapes[midx]
+            if shape.first.to_u64() < base_cap || shape.end.to_u64() <= shape.first.to_u64() { continue }
+            let at = shape.first.to_u64() - base_cap
+            let stop = std.num.min(shape.end.to_u64() - base_cap, tm.model_rows.len())
+            let first_tri = (tess_idxs.len() / 3u64).to_u32()
+            let lo = pe_math.vec3(1.0e9f32, 1.0e9f32, 1.0e9f32)
+            let hi = pe_math.vec3(-1.0e9f32, -1.0e9f32, -1.0e9f32)
+            let added_tris = 0u32
+            let cur = at
+            while cur < stop && added_tris < 256u32 {
+                let count = tm.model_rows[cur].hi[3u64].to_u64()
+                for ri in (cur + 1u64)..std.num.min(cur + 1u64 + count, stop) {
+                    if added_tris >= 256u32 { break }
+                    let r = tm.model_rows[ri]
+                    let v0 = pe_math.vec3(r.lo[0u64], r.lo[1u64], r.lo[2u64])
+                    let e1 = pe_math.vec3(r.hi[0u64], r.hi[1u64], r.hi[2u64])
+                    let e2 = pe_math.vec3(r.last[0u64], r.last[1u64], r.last[2u64])
+                    let w0 = inst.world.transform_point3(v0)
+                    let w1 = inst.world.transform_point3(v0.add(e1))
+                    let w2 = inst.world.transform_point3(v0.add(e2))
+                    let wn = w1.sub(w0).cross(w2.sub(w0)).normalize()
+                    let bv = tess_verts.len().to_u32()
+                    for wp in [w0, w1, w2] {
+                        if wp.x < lo.x { lo.x = wp.x }; if wp.y < lo.y { lo.y = wp.y }; if wp.z < lo.z { lo.z = wp.z }
+                        if wp.x > hi.x { hi.x = wp.x }; if wp.y > hi.y { hi.y = wp.y }; if wp.z > hi.z { hi.z = wp.z }
+                        tess_verts.push(TessCoarseVertGpu.make(wp, wn, pe_math.Vec2.new(wp.x, wp.z)))
+                    }
+                    tess_idxs.push(bv); tess_idxs.push(bv + 1u32); tess_idxs.push(bv + 2u32)
+                    added_tris += 1u32
+                }
+                cur += 1u64 + count
+            }
+            if added_tris > 0u32 {
+                tess_patches.push(DicePatchGpu.make(
+                    first_tri, added_tris, ii.to_u32(), 1u32,
+                    t.extras.w13.nanite_disp_scale_m, t.extras.w13.nanite_disp_bias,
+                    pe_math.Vec2.new(1.0f32, 1.0f32), lo, hi, 4u32, TESS_HEIGHT_ANALYTIC,
+                ))
+            }
+        }
+    }
+
+    if need_t && !tess_patches.is_empty() {
+        if std.mem.replace(mut t.extras.nanite_tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
+            let st = move st_in
+            let k_err: Option<KeepError> = .None
+            let a_err: Option<pe_gpu_abi.AbiError> = .None
+            st.upload_scene(mut k, tess_patches.view_of(), tess_verts.view_of(), tess_idxs.view_of(), 16384u32) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+            t.extras.nanite_tess = .Some(move st)
+            if k_err is .Some(err) { fail err }
+            if a_err is .Some(err) { fail err }
+        }
+    }
+    if need_a && !asm_roots.is_empty() {
+        if std.mem.replace(mut t.extras.nanite_assemblies, Option<NaniteAssemblyStage>.None) is .Some(st_in) {
+            let st = move st_in
+            let k_err: Option<KeepError> = .None
+            let a_err: Option<pe_gpu_abi.AbiError> = .None
+            st.upload_dag(mut k, asm_parts.view_of(), asm_nodes.view_of(), asm_roots.view_of(), asm_verts.view_of(), asm_idxs.view_of(), 1024u32) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+            t.extras.nanite_assemblies = .Some(move st)
+            if k_err is .Some(err) { fail err }
+            if a_err is .Some(err) { fail err }
+        }
+    }
+    if need_s && !sk_bounds.is_empty() {
+        if std.mem.replace(mut t.extras.nanite_skinned, Option<NaniteSkinnedStage>.None) is .Some(st_in) {
+            let st = move st_in
+            let k_err: Option<KeepError> = .None
+            let a_err: Option<pe_gpu_abi.AbiError> = .None
+            let max_j = std.num.max(sk_joints.len().to_u32(), 2u32)
+            st.upload_mesh(mut k, sk_bounds.view_of(), sk_verts.view_of(), sk_idxs.view_of(), max_j) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+            if k_err is .None && a_err is .None && !sk_joints.is_empty() {
+                let ur = try st.update_dq_palette(mut k, sk_joints.view_of())
+                if ur is .Err(err) { a_err = .Some(err) }
+            }
+            t.extras.nanite_skinned = .Some(move st)
+            if k_err is .Some(err) { fail err }
+            if a_err is .Some(err) { fail err }
+        }
+    }
+    t.extras.w13.nanite_auto_digest = dig
+}
+
+/// W13-2 Nanite 2.0: Lazily exposes `AdaptiveTessStage`, `NaniteAssemblyStage`, and `NaniteSkinnedStage`,
+/// auto-extracts eligible scene meshes when no manual override was uploaded, and rasterizes all active
+/// Nanite micro-tris / assemblies / DQ-skinned clusters into `nanite_vis_scratch`!
+fn Painter.record_w13_nanite_tessellation(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    t.extras.w13.last_nanite_tess_used = false
+    t.extras.w13.last_nanite_asm_used = false
+    t.extras.w13.last_nanite_skinned_used = false
+    if !t.extras.toggles.nanite_tessellation {
+        t.extras.spine.record_skipped(.PreCompute, "nanite_tessellation", "toggle_off", "toggle", "nanite_tessellation", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    if t.extras.nanite_tess is .None { t.extras.nanite_tess = .Some(AdaptiveTessStage.new_empty()) }
+    if t.extras.nanite_assemblies is .None { t.extras.nanite_assemblies = .Some(NaniteAssemblyStage.new_empty()) }
+    if t.extras.nanite_skinned is .None { t.extras.nanite_skinned = .Some(NaniteSkinnedStage.new_empty()) }
+
+    // Auto-extract eligible scene meshes from `Picture` (`p.models` / `t.light.traced.mesh`) when no manual override!
+    w13_auto_extract_nanite_scene(mut t, mut k, p)?
+
+    let w = std.num.max(t.drawn[0u64], 1u32)
+    let h = std.num.max(t.drawn[1u64], 1u32)
+    let cur_lens = Lens { width: w, height: h, ..p.lens }
+    let sight = cur_lens.sight()
+    let ran_any = false
+    let micro_buf_opt: Option<pe_gpu_abi.Buffer> = .None
+
+    // 1. Adaptive Nanite Tessellation (`AdaptiveTessStage.encode_dice`) when patches are populated.
+    if std.mem.replace(mut t.extras.nanite_tess, Option<AdaptiveTessStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r: Result<(), pe_gpu_abi.AbiError> = if st.active_patches > 0u32 && st.is_allocated() {
+            let tcfg = TessConfigGpu.make(
+                sight.clip, w, h, sight.pixels,
+                t.extras.w13.nanite_target_edge_px, t.extras.w13.nanite_max_subdiv,
+                t.extras.w13.nanite_disp_scale_m, t.extras.w13.nanite_disp_bias,
+                pe_math.Vec2.new(1.0f32, 1.0f32),
+                st.height_w, st.height_h, st.height_mode,
+                TESS_FLAG_BACKFACE_CULL | TESS_FLAG_CURVATURE_BOOST,
+                cur_lens.near, cur_lens.far, st.active_patches,
+            )
+            let dr = try st.encode_dice(mut k, mut e, tcfg)
+            if dr is .Ok(()) {
+                t.extras.w13.last_nanite_tess_used = true
+                micro_buf_opt = st.micro_tris_buffer()
+                ran_any = true
+            }
+            dr
+        } else {
+            .Ok(())
+        }
+        t.extras.nanite_tess = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+
+    // 2. Allocate `nanite_vis_scratch` (`vis_depth` + `vis_payload`) whenever ANY Nanite stage is active!
+    let need_tess_rast = !(micro_buf_opt is .None)
+    let need_asm = match t.extras.nanite_assemblies { .Some(a) => a.root_count > 0u32 && a.is_allocated(), .None => false }
+    let need_skin = match t.extras.nanite_skinned { .Some(s) => s.cluster_count > 0u32 && s.is_allocated(), .None => false }
+    if need_tess_rast || need_asm || need_skin {
+        let need_scratch = match t.extras.w13.nanite_vis_scratch {
+            .Some((_, _, sz)) => sz != [w, h]
+            .None => true
+        }
+        if need_scratch {
+            t.extras.release_nanite_vis_scratch(mut k)
+            let vis_bytes = w.to_u64() * h.to_u64() * 4u64
+            let vbuf_u = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+            let vd = k.buffer(.Rest, "w13_nanite_vis_depth", vis_bytes, vbuf_u)?
+            let vp = k.buffer(.Rest, "w13_nanite_vis_payload", vis_bytes, vbuf_u)?
+            t.extras.w13.nanite_vis_scratch = .Some((vd, vp, [w, h]))
+        }
+        if t.extras.w13.nanite_comp_helper is .None {
+            t.extras.w13.nanite_comp_helper = .Some(PainterNaniteCompositeHelper.create(mut k)?)
+        }
+        if t.extras.w13.nanite_vis_scratch is .Some((vis_depth, vis_payload, _)) {
+            let clear_sz = (w.to_u64() * h.to_u64() * 4u64).to_u32()
+            e.clear_buffer(vis_depth, 0u32, clear_sz)
+            e.clear_buffer(vis_payload, 0u32, clear_sz)
+
+            // Update resolve/raster uniform block once for both micro-tri SW raster & post-forward resolve!
+            let sun_v = p.sky.sun.truncate()
+            let sun_d = if sun_v.length_squared() > 1.0e-6f32 { sun_v.normalize() } else { pe_math.vec3(0.35f32, 0.85f32, 0.38f32).normalize() }
+            let amb_luma = pe_math.f32_max(
+                0.2126f32 * p.sky.ambient.x + 0.7152f32 * p.sky.ambient.y + 0.0722f32 * p.sky.ambient.z,
+                0.05f32,
+            ) * pe_math.f32_max(p.sky.ambient_gain, 0.1f32)
+            let nu = W13NaniteResolveParamsGpu {
+                inv_view_proj: Mat4Gpu.from_mat4(sight.inverse)
+                cam_pos_bias: f32x4(cur_lens.eye.x, cur_lens.eye.y, cur_lens.eye.z, 0.0004f32)
+                sun_rad_amb: f32x4(sun_d.x * p.sky.sun.w, sun_d.y * p.sky.sun.w, sun_d.z * p.sky.sun.w, amb_luma)
+                dims_flags: u32x4(w, h, if need_tess_rast { 1u32 } else { 0u32 }, 0u32)
+            }
+            if std.mem.replace(mut t.extras.w13.nanite_comp_helper, Option<PainterNaniteCompositeHelper>.None) is .Some(hlp_in) {
+                let hlp = move hlp_in
+                let a_err: Option<pe_gpu_abi.AbiError> = .None
+                let ur = try {
+                    let nb = std.pod.to_bytes<W13NaniteResolveParamsGpu>(nu)
+                    k.dev.queue_write_buffer(hlp.params_buf, 0u32, nb.view_of())?
+                    if micro_buf_opt is .Some(mbuf) {
+                        if hlp.tess_raster_bg is .None
+                            || hlp.bound_micro_id != mbuf.id
+                            || hlp.bound_depth_id != vis_depth.id
+                            || hlp.bound_payload_id != vis_payload.id
+                        {
+                            if std.mem.replace(mut hlp.tess_raster_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+                                k.let_go([g.lease])
+                            }
+                            hlp.tess_raster_bg = .Some(k.dev.create_bind_group(hlp.tess_raster_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                                whole(0u32, hlp.params_buf),
+                                whole(1u32, mbuf),
+                                whole(2u32, vis_depth),
+                                whole(3u32, vis_payload),
+                            ])?)
+                            hlp.bound_micro_id = mbuf.id
+                            hlp.bound_depth_id = vis_depth.id
+                            hlp.bound_payload_id = vis_payload.id
+                        }
+                        if hlp.tess_raster_bg is .Some(tbg) {
+                            e.begin_wide_compute("w13_nanite_tess_raster", .None)
+                            e.set_compute_pipeline(hlp.tess_raster_pipe)
+                            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, tbg, [])
+                            e.dispatch_workgroups(128u32, 1u32, 1u32)
+                            e.end_compute_pass()
+                        }
+                    }
+                }
+                if ur is .Err(err) { a_err = .Some(err) }
+                t.extras.w13.nanite_comp_helper = .Some(move hlp)
+                if a_err is .Some(err) { fail err }
+            }
+
+            let hiz_view = t.air.pyramid.fine
+            let hiz_w = (w + 7u32) / 8u32
+            let hiz_h = (h + 7u32) / 8u32
+            let hiz_mips = pyramid_mip_count(hiz_w, hiz_h)
+            if need_asm {
+                if std.mem.replace(mut t.extras.nanite_assemblies, Option<NaniteAssemblyStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    let acfg = AssemblyCullConfigGpu.make(
+                        sight.clip, w, h, sight.pixels, cur_lens.near,
+                        hiz_w, hiz_h, hiz_mips, 0.002f32,
+                        st.root_count, st.node_count, st.part_count, st.max_visible, 1u32,
+                    )
+                    let r = try st.encode_cull_and_raster(mut k, mut e, acfg, hiz_view, vis_depth, vis_payload)
+                    t.extras.nanite_assemblies = .Some(move st)
+                    if r is .Err(err) { fail err }
+                    t.extras.w13.last_nanite_asm_used = true
+                    ran_any = true
+                }
+            }
+            if need_skin {
+                if std.mem.replace(mut t.extras.nanite_skinned, Option<NaniteSkinnedStage>.None) is .Some(st_in) {
+                    let st = move st_in
+                    let scfg = SkinnedCullConfigGpu.make(
+                        sight.clip, w, h, sight.pixels, cur_lens.near,
+                        hiz_w, hiz_h, hiz_mips, 0.002f32,
+                        st.cluster_count, st.cluster_count, 1u32,
+                    )
+                    let r = try st.encode_cull_and_raster(mut k, mut e, scfg, hiz_view, vis_depth, vis_payload)
+                    t.extras.nanite_skinned = .Some(move st)
+                    if r is .Err(err) { fail err }
+                    t.extras.w13.last_nanite_skinned_used = true
+                    ran_any = true
+                }
+            }
+        }
+    }
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    if ran_any {
+        t.extras.last_passes.push("nanite tessellation")
+        t.extras.spine.record_executed(.PreCompute, "nanite_tessellation", "toggle", "nanite_tessellation", true, delta, disp, 0u32)
+    } else {
+        t.extras.spine.record_skipped(.PreCompute, "nanite_tessellation", "no_inputs", "toggle", "nanite_tessellation", true)
+    }
+}
+
+/// W13-2 Nanite 2.0 Live Resolve Composite: shades rasterized Nanite depth+payload (`nanite_vis_scratch`
+/// containing displaced `AdaptiveTessStage` micro-tris, `NaniteAssemblyStage` parts, and DQ skinned clusters)
+/// directly onto `t.canvas.color` + `t.canvas.depth` with Reverse-Z hardware depth testing!
+fn Painter.record_w13_nanite_composite(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+) fails { pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.nanite_tessellation || !t.uses_nanite_tessellation() { return }
+    let .Some((vis_depth, vis_payload, _)) = t.extras.w13.nanite_vis_scratch else { return }
+    if std.mem.replace(mut t.extras.w13.nanite_comp_helper, Option<PainterNaniteCompositeHelper>.None) is .Some(hlp_in) {
+        let hlp = move hlp_in
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        let r = try {
+            if hlp.resolve_bg is .None
+                || hlp.bound_res_depth_id != vis_depth.id
+                || hlp.bound_res_payload_id != vis_payload.id
+            {
+                if std.mem.replace(mut hlp.resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) {
+                    k.let_go([g.lease])
+                }
+                hlp.resolve_bg = .Some(k.dev.create_bind_group(hlp.resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                    whole(0u32, hlp.params_buf),
+                    whole(4u32, vis_depth),
+                    whole(5u32, vis_payload),
+                ])?)
+                hlp.bound_res_depth_id = vis_depth.id
+                hlp.bound_res_payload_id = vis_payload.id
+            }
+            if hlp.resolve_bg is .Some(rbg) {
+                e.begin_wide_pass(
+                    "w13_nanite_live_resolve",
+                    [pe_gpu_abi.PassColor { view: t.canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }],
+                    .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }),
+                    pe_gpu_abi.PassExtra {},
+                )
+                e.set_render_pipeline(hlp.resolve_pipe)
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, rbg, [])
+                e.draw(3u32, 1u32, 0u32, 0u32)
+                e.end_render_pass()
+            }
+        }
+        if r is .Err(err) { a_err = .Some(err) }
+        t.extras.w13.nanite_comp_helper = .Some(move hlp)
+        if a_err is .Some(err) { fail err }
+    }
+    t.extras.last_passes.push("nanite live resolve")
+}
+
+/// Returns `true` if Deferred VisBuffer is active and the current scene contains any SSS-eligible
+/// material (Living/Skin, Foliage, or Substrate Subsurface slab).
+priv fn Painter.scene_has_deferred_sss(t: Painter, p: Picture) -> bool {
+    if !t.extras.w10.vis_deferred_stage_a_ready { return false }
+    for i in 0u64..p.models.placed.len() {
+        let one = p.models.placed[i]
+        let fam = (one.look.shading >> 8u32) & 7u32
+        if one.look.program == .Living || fam == SHADING_FAMILY_SKIN || fam == SHADING_FAMILY_FOLIAGE {
+            return true
+        }
+    }
+    if t.extras.w10.vis_materials is .Some(tbl) {
+        let count = std.num.min(tbl.active_count.to_u64(), tbl.materials.len())
+        for mi in 0u64..count {
+            if mi < tbl.bins.len() && tbl.bins[mi] == .Subsurface { return true }
+            let feat_flags = std.simd.u32x4.to_array(tbl.materials[mi].header)[3u64] >> 8u32
+            if (feat_flags & SUBSTRATE_FEAT_SSS) != 0u32 { return true }
+        }
+    }
+    false
+}
+
+/// W13-4 Separable Burley SSS Profiles: Strictly skips with 0 GPU work when no SSS pixels exist;
+/// reads real per-material SSS profile IDs (1=Skin, 4=Marble, 5=Jade, 6=Wax, 7=Foliage) from
+/// `VisDeferredState`'s G-buffer when Deferred VisBuffer is active, and preserves non-SSS isolation!
+fn Painter.record_w13_sss_profiles(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, spread_skin: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.sss_profiles {
+        t.extras.w13.last_sss_profiles_used = false
+        t.extras.spine.record_skipped(.Translucency, "sss_burley_profiles", "toggle_off", "toggle", "sss_profiles", false)
+        return
+    }
+    let has_custom_sss_mask = !(t.extras.w13.sss_mask_override is .None)
+    let deferred_has_sss = t.scene_has_deferred_sss(p)
+    // Strictly 0 GPU work (and 0 allocations!) when no SSS surfaces, custom mask, or override exist!
+    if !spread_skin && !t.extras.w13.sss_force_foreground && !has_custom_sss_mask && !deferred_has_sss {
+        t.extras.w13.last_sss_profiles_used = false
+        t.extras.spine.record_skipped(.Translucency, "sss_burley_profiles", "no_sss_pixels", "toggle", "sss_profiles", true)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let before_draws = e.stream.draw_calls
+    let w = std.num.max(t.drawn[0u64], 1u32)
+    let h = std.num.max(t.drawn[1u64], 1u32)
+
+    if t.extras.w13.sss_catalog is .None {
+        t.extras.w13.sss_catalog = .Some(SssProfileCatalog.with_builtin_presets())
+    }
+    let recreate_sss = match t.extras.sss_profiles {
+        .Some(st) => st.width != w || st.height != h
+        .None => true
+    }
+    if recreate_sss {
+        t.extras.release_sss_profiles(mut k)
+        if t.extras.w13.sss_catalog is .Some(cat) {
+            t.extras.sss_profiles = .Some(SssProfileStage.create(mut k, w, h, cat, t.extras.w13.sss_config)?)
+            t.extras.w13.sss_catalog_dirty = false
+        }
+    }
+    let recreate_helper = match t.extras.w13.sss_helper {
+        .Some(hlp) => hlp.width != w || hlp.height != h
+        .None => true
+    }
+    if recreate_helper {
+        if std.mem.replace(mut t.extras.w13.sss_helper, Option<PainterSssHelper>.None) is .Some(old_h) {
+            let h_mv = move old_h
+            h_mv.give_back(mut k)
+        }
+        t.extras.w13.sss_helper = .Some(PainterSssHelper.create(mut k, w, h)?)
+    }
+
+    let is_deferred_active = false
+    let normal_src = t.blank.flat
+    let normal_flag = 0u32
+    let gbuf_extra_src = t.blank.numbers
+    let gbuf_albedo_src = t.blank.flat
+    let gbuf_ext_opt: Option<pe_gpu_abi.Buffer> = .None
+    if t.extras.w10.vis_deferred_stage_a_ready {
+        if t.extras.w10.vis_binned is .Some(vb) {
+            if vb.deferred is .Some(df) {
+                is_deferred_active = true
+                normal_src = df.gbuf_normal_view
+                normal_flag = 2u32
+                gbuf_extra_src = df.gbuf_extra_view
+                gbuf_albedo_src = df.gbuf_albedo_view
+                gbuf_ext_opt = .Some(df.gbuf_ext_buf)
+            }
+        }
+    } else if t.signals.normals && !t.canvas.more.is_empty() {
+        normal_src = t.canvas.more[0u64]
+        normal_flag = 4u32
+    }
+
+    let (scatter_src, has_scatter): (pe_gpu_abi.ImageView, bool) = match t.extras.skin.scatter_view {
+        .Some(sv) => (sv, spread_skin || (is_deferred_active && deferred_has_sss))
+        .None => (t.blank.flat, false)
+    }
+    let prep_flags: u32 = normal_flag
+        | (if has_scatter { 1u32 } else { 0u32 })
+        | (if t.extras.w13.sss_force_foreground { 8u32 } else { 0u32 })
+        | (if is_deferred_active { 16u32 } else { 0u32 })
+    let diffuse_in = if has_scatter { scatter_src } else { t.canvas.color }
+
+    if std.mem.replace(mut t.extras.w13.sss_helper, Option<PainterSssHelper>.None) is .Some(hlp_in) {
+        let hlp = move hlp_in
+        let gbuf_ext_buf = gbuf_ext_opt ?? hlp.dummy_ext_buf
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        let prep_r: Result<(), pe_gpu_abi.AbiError> = try {
+            if hlp.prep_bg is .None
+                || hlp.bound_depth_id != t.canvas.depth.id
+                || hlp.bound_scatter_id != scatter_src.id
+                || hlp.bound_normal_id != normal_src.id
+                || hlp.bound_gbuf_extra_id != gbuf_extra_src.id
+                || hlp.bound_gbuf_albedo_id != gbuf_albedo_src.id
+                || hlp.bound_gbuf_ext_id != gbuf_ext_buf.id
+            {
+                if std.mem.replace(mut hlp.prep_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g) {
+                    k.let_go([old_g.lease])
+                }
+                hlp.prep_bg = .Some(k.dev.create_bind_group(hlp.prep_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                    whole(0u32, hlp.prep_params_buf),
+                    view(1u32, t.canvas.depth),
+                    view(2u32, scatter_src),
+                    view(3u32, normal_src),
+                    view(4u32, hlp.depth_view),
+                    view(5u32, hlp.normal_view),
+                    view(6u32, hlp.mask_view),
+                    view(7u32, gbuf_extra_src),
+                    view(8u32, gbuf_albedo_src),
+                    whole(9u32, gbuf_ext_buf),
+                ])?)
+                hlp.bound_depth_id = t.canvas.depth.id
+                hlp.bound_scatter_id = scatter_src.id
+                hlp.bound_normal_id = normal_src.id
+                hlp.bound_gbuf_extra_id = gbuf_extra_src.id
+                hlp.bound_gbuf_albedo_id = gbuf_albedo_src.id
+                hlp.bound_gbuf_ext_id = gbuf_ext_buf.id
+            }
+            let near_m = pe_math.f32_max(p.lens.near, 1.0e-3f32)
+            let far_m = pe_math.f32_max(p.lens.far, near_m + 1.0f32)
+            let pu = W13SssPrepParamsGpu {
+                dims_flags: u32x4(w, h, prep_flags, t.extras.w13.sss_default_profile)
+                proj_near: f32x4(near_m, far_m, 1.0e-4f32, 0.0f32)
+            }
+            let p_bytes = std.pod.to_bytes<W13SssPrepParamsGpu>(pu)
+            k.dev.queue_write_buffer(hlp.prep_params_buf, 0u32, p_bytes.view_of())?
+            if hlp.prep_bg is .Some(pbg) {
+                run_over(mut e, "w13_sss_prep", hlp.prep_pipe, pbg, (w + 7u32) / 8u32, (h + 7u32) / 8u32)
+            }
+        }
+        if prep_r is .Err(err) { a_err = .Some(err) }
+
+        if a_err is .None {
+            if std.mem.replace(mut t.extras.sss_profiles, Option<SssProfileStage>.None) is .Some(st_in) {
+                let st = move st_in
+                let sss_r: Result<(), pe_gpu_abi.AbiError> = try {
+                    if t.extras.w13.sss_catalog_dirty {
+                        if t.extras.w13.sss_catalog is .Some(cat) {
+                            st.upload_catalog(mut k, cat)?
+                        }
+                        t.extras.w13.sss_catalog_dirty = false
+                    }
+                    let cfg = t.extras.w13.sss_config
+                    cfg.fov_y_rad = p.lens.projected_fov() * (std.f32.PI / 180.0f32)
+                    cfg.near_m = pe_math.f32_max(p.lens.near, 1.0e-3f32)
+                    cfg.depth_mode = SSS_DEPTH_LINEAR_METERS
+                    st.update_config(mut k, cfg)?
+                    let mask_v = t.extras.w13.sss_mask_override ?? hlp.mask_view
+                    st.encode_passes(mut k, mut e, diffuse_in, hlp.depth_view, hlp.normal_view, mask_v)?
+                    if hlp.blit_replace_bg is .None
+                        || hlp.bound_blit_src_id != st.output_view.id
+                        || hlp.bound_blit_orig_id != diffuse_in.id
+                        || hlp.bound_blit_mask_id != mask_v.id
+                    {
+                        if std.mem.replace(mut hlp.blit_replace_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+                        if std.mem.replace(mut hlp.blit_add_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+                        hlp.blit_replace_bg = .Some(k.dev.create_bind_group(hlp.blit_replace_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                            view(10u32, st.output_view),
+                            view(12u32, mask_v),
+                        ])?)
+                        hlp.blit_add_bg = .Some(k.dev.create_bind_group(hlp.blit_add_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                            view(10u32, st.output_view),
+                            view(11u32, diffuse_in),
+                            view(12u32, mask_v),
+                        ])?)
+                        hlp.bound_blit_src_id = st.output_view.id
+                        hlp.bound_blit_orig_id = diffuse_in.id
+                        hlp.bound_blit_mask_id = mask_v.id
+                    }
+                    if has_scatter {
+                        if hlp.blit_add_bg is .Some(bg) {
+                            e.begin_wide_pass("w13_sss_composite_delta", [pe_gpu_abi.PassColor { view: t.canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+                            e.set_render_pipeline(hlp.blit_add_pipe)
+                            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+                            e.draw(3u32, 1u32, 0u32, 0u32)
+                            e.end_render_pass()
+                        }
+                    } else if hlp.blit_replace_bg is .Some(bg) {
+                        e.begin_wide_pass("w13_sss_composite_replace", [pe_gpu_abi.PassColor { view: t.canvas.color.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+                        e.set_render_pipeline(hlp.blit_replace_pipe)
+                        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+                        e.draw(3u32, 1u32, 0u32, 0u32)
+                        e.end_render_pass()
+                    }
+                }
+                t.extras.sss_profiles = .Some(move st)
+                if sss_r is .Err(err) { a_err = .Some(err) }
+            }
+        }
+        t.extras.w13.sss_helper = .Some(move hlp)
+        if a_err is .Some(err) { fail err }
+    }
+    t.extras.w13.last_sss_profiles_used = true
+    t.extras.last_passes.push("sss burley profiles")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+    t.extras.spine.record_executed(.Translucency, "sss_burley_profiles", "toggle", "sss_profiles", true, delta, disp, draws)
+}
+
+priv fn Painter.make_live_eye_params(t: Painter, p: Picture, w: u32, h: u32) -> (EyeOpticsParamsGpu, EyeViewParamsGpu) {
+    let sun = p.sky.sun.truncate()
+    let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.45f32, 0.70f32, 0.55f32).normalize() }
+    let scene_nits = pe_math.f32_max(p.now.exposure * 180.0f32, 1.0f32)
+    let optics = match t.extras.w13.eye_optics_override {
+        .Some(ov) => ov
+        .None => EyeOpticsParamsGpu.from_preset(t.extras.w13.eye_preset, 0.28f32, sun_dir)
+            .with_exposure_luminance(scene_nits)
+            .with_tear_meniscus(1.0f32, p.lens.seconds)
+    }
+    let view_u = match t.extras.w13.eye_view_override {
+        .Some(ov) => ov
+        .None => {
+            let base = EyeViewParamsGpu.default_closeup(w, h)
+            let cp = base.cam_pos_fov.to_array()
+            let vp = base.viewport_exp.to_array()
+            let fov_rad = p.lens.projected_fov() * (std.f32.PI / 180.0f32)
+            EyeViewParamsGpu {
+                cam_pos_fov: f32x4(cp[0u64], cp[1u64], cp[2u64], pe_math.f32_clamp(fov_rad, 0.35f32, 1.25f32))
+                gaze_scale: base.gaze_scale
+                light_col_amb: f32x4(p.sky.direct.x, p.sky.direct.y, p.sky.direct.z, 0.24f32)
+                viewport_exp: f32x4(w.to_f32(), h.to_f32(), pe_math.f32_max(p.now.exposure, 0.1f32), vp[3u64])
+            }
+        }
+    }
+    (optics, view_u)
+}
+
+/// Public live render hook rendering the cinematic `EyePhotorealStage` driven by `p.lens` & scene exposure
+/// directly into any caller-supplied HDR `target_view` (`FMT_RGBA16FLOAT`).
+pub fn Painter.draw_eye_photoreal(
+    mut t: Painter,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    p: Picture,
+    target_view: pe_gpu_abi.ImageView,
+    target_w: u32,
+    target_h: u32,
+    optics_override: Option<EyeOpticsParamsGpu> = .None,
+    view_override: Option<EyeViewParamsGpu> = .None,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(target_w, 1u32)
+    let h = std.num.max(target_h, 1u32)
+    let (def_opt, def_view) = t.make_live_eye_params(p, w, h)
+    let optics = optics_override ?? def_opt
+    let view_u = view_override ?? def_view
+    if t.extras.eye_photoreal is .None {
+        t.extras.eye_photoreal = .Some(EyePhotorealStage.create(mut k, HDR, optics, view_u)?)
+    }
+    if std.mem.replace(mut t.extras.eye_photoreal, Option<EyePhotorealStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r: Result<(), pe_gpu_abi.AbiError> = try {
+            st.update_optics(mut k, optics)?
+            st.update_view(mut k, view_u)?
+            st.encode_render_pass(mut e, target_view)
+        }
+        t.extras.eye_photoreal = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+    t.extras.w13.last_eye_photoreal_used = true
+}
+
+/// W13-4 Eye Photorealism live world-projected overlay inside `Painter.draw_deformed`: projects active
+/// scene eyes (`push_eye_instance` + auto-discovered `SHADING_FAMILY_EYE` models) directly onto
+/// `t.canvas.color` with Reverse-Z depth testing against `t.canvas.depth` (ZERO unread offscreen targets!).
+fn Painter.record_w13_eye_photoreal(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.eye_photoreal {
+        t.extras.w13.last_eye_photoreal_used = false
+        t.extras.spine.record_skipped(.Translucency, "eye_photoreal", "toggle_off", "toggle", "eye_photoreal", false)
+        return
+    }
+    let active_eyes = Vec.with_capacity<EyeSceneInstance>(EYE_MAX_OVERLAY_INSTANCES.to_u64())
+    for i in 0u64..std.num.min(t.extras.w13.eye_instances.len(), EYE_MAX_OVERLAY_INSTANCES.to_u64()) {
+        active_eyes.push(t.extras.w13.eye_instances[i])
+    }
+    // Auto-discover any eye-tagged (`SHADING_FAMILY_EYE == 7`) model instances from `p.models.placed`.
+    for pi in 0u64..p.models.placed.len() {
+        if active_eyes.len().to_u32() >= EYE_MAX_OVERLAY_INSTANCES { break }
+        let one = p.models.placed[pi]
+        if ((one.look.shading >> 8u32) & 7u32) != SHADING_FAMILY_EYE { continue }
+        let center = one.place.w_axis.truncate()
+        let sx = one.place.x_axis.truncate().length()
+        let mesh_r = if one.mesh.to_u64() < p.models.meshes.len() && !p.models.meshes[one.mesh.to_u64()].vertices.is_empty() {
+            let max_r = 0.0f32
+            let verts: view Vec<art.ModelVertex> = p.models.meshes[one.mesh.to_u64()].vertices
+            for vi in 0u64..std.num.min(verts.len(), 256u64) {
+                let r = pe_math.Vec3.from_array(verts[vi].pos).length()
+                if r > max_r { max_r = r }
+            }
+            if max_r > 1.0e-3f32 { max_r } else { 0.5f32 }
+        } else {
+            0.5f32
+        }
+        let rad = pe_math.f32_max(mesh_r * sx, 0.02f32)
+        let z_dir = one.place.z_axis.truncate().normalize()
+        let to_cam = p.lens.eye.sub(center).normalize()
+        let look = if z_dir.dot(to_cam) >= 0.0f32 { z_dir } else { to_cam }
+        active_eyes.push(EyeSceneInstance {
+            world_pos: center, radius: rad, look_dir: look, preset: t.extras.w13.eye_preset, depth_bias: 0.0006f32,
+        })
+    }
+    if active_eyes.is_empty() {
+        t.extras.w13.last_eye_photoreal_used = false
+        t.extras.spine.record_skipped(.Translucency, "eye_photoreal", "no_eyes", "toggle", "eye_photoreal", true)
+        return
+    }
+
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_draws = e.stream.draw_calls
+    let w = std.num.max(t.drawn[0u64], 1u32)
+    let h = std.num.max(t.drawn[1u64], 1u32)
+    let (optics, view_u) = t.make_live_eye_params(p, w, h)
+    if t.extras.eye_photoreal is .None {
+        t.extras.eye_photoreal = .Some(EyePhotorealStage.create(mut k, HDR, optics, view_u)?)
+    }
+    let cur_lens = Lens { width: w, height: h, ..p.lens }
+    let sight = cur_lens.sight()
+    let cam_u = EyeOverlayCameraGpu.make(sight.clip, cur_lens.eye, p.lens.seconds, p.sky.sun.truncate(), p.now.exposure)
+    let pupil_r = optics.eye_geometry.to_array()[3u64]
+    let light_rgb = p.sky.direct.truncate()
+    let light_int = pe_math.f32_max(p.sky.sun.w, 1.2f32)
+    let gpu_insts = Vec.with_capacity<EyeOverlayInstanceGpu>(active_eyes.len())
+    for i in 0u64..active_eyes.len() {
+        gpu_insts.push(EyeOverlayInstanceGpu.from_scene(active_eyes[i], pupil_r, light_rgb, light_int))
+    }
+
+    if std.mem.replace(mut t.extras.eye_photoreal, Option<EyePhotorealStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let k_err: Option<KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        let r = try {
+            st.update_optics(mut k, optics)?
+            st.update_view(mut k, view_u)?
+        }
+        if r is .Err(err) {
+            a_err = .Some(err)
+        } else {
+            st.encode_live_overlay(mut k, mut e, cam_u, gpu_insts.view_of(), t.canvas.color, t.canvas.depth) catch {
+                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                err => { a_err = .Some(err) }
+            }
+        }
+        t.extras.eye_photoreal = .Some(move st)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+    }
+    t.extras.w13.last_eye_photoreal_used = true
+    t.extras.last_passes.push("eye photoreal live")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
+    t.extras.spine.record_executed(.Translucency, "eye_photoreal", "toggle", "eye_photoreal", true, delta, 0u32, draws)
+}
+
+/// W13-4 GPU 2D Stockham FFT Convolution Bloom: lazily creates `FftBloomStage` (`256×256` default),
+/// scales bloom intensity cleanly by `grade_bloom` (`f.display[3].z`), convolves `src_hdr_view` into
+/// its own `st.output_view` (preserving `.a` depth!), and NEVER overwrites `t.canvas.history_images`
+/// so next frame's TAA history stays 100% pure & bloom-free!
+fn Painter.record_w13_fft_bloom(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    src_hdr_view: pe_gpu_abi.ImageView, grade_bloom: f32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.fft_bloom {
+        t.extras.w13.last_fft_bloom_used = false
+        t.extras.spine.record_skipped(.PostToneMap, "fft_convolution_bloom", "toggle_off", "toggle", "fft_bloom", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let sw = std.num.max(t.shown[0u64], 1u32)
+    let sh = std.num.max(t.shown[1u64], 1u32)
+    let bloom_scale = if grade_bloom > 0.0f32 {
+        pe_math.f32_clamp(grade_bloom / 0.129f32, 0.05f32, 4.0f32)
+    } else {
+        1.0f32
+    }
+    let scaled_ap = t.extras.w13.fft_aperture
+    scaled_ap.bloom_intensity = t.extras.w13.fft_aperture.bloom_intensity * bloom_scale
+
+    let recreate = match t.extras.fft_bloom {
+        .Some(st) => st.dst_width != sw || st.dst_height != sh || st.grid != t.extras.w13.fft_grid
+        .None => true
+    }
+    if recreate {
+        t.extras.release_fft_bloom(mut k)
+        t.extras.fft_bloom = .Some(FftBloomStage.create(mut k, t.extras.w13.fft_grid, sw, sh, scaled_ap)?)
+        t.extras.w13.fft_aperture_dirty = false
+        t.extras.w13.last_fft_bloom_scale = bloom_scale
+    }
+    if std.mem.replace(mut t.extras.fft_bloom, Option<FftBloomStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let r: Result<(), pe_gpu_abi.AbiError> = try {
+            if t.extras.w13.fft_aperture_dirty || std.f32.abs(bloom_scale - t.extras.w13.last_fft_bloom_scale) > 1.0e-4f32 {
+                st.update_aperture(mut k, sw, sh, scaled_ap)?
+                t.extras.w13.fft_aperture_dirty = false
+                t.extras.w13.last_fft_bloom_scale = bloom_scale
+            }
+            st.encode_bloom(mut k, mut e, src_hdr_view)?
+        }
+        t.extras.fft_bloom = .Some(move st)
+        if r is .Err(err) { fail err }
+    }
+    t.extras.w13.last_fft_bloom_used = true
+    t.extras.last_passes.push("fft convolution bloom")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.PostToneMap, "fft_convolution_bloom", "toggle", "fft_bloom", true, delta, disp, 0u32)
+}
+
+/// Presents `FftBloomStage.output_view` directly through `Finish.present` / `Finish.present_lut`
+/// without ever writing bloom back into `t.canvas.history_images` (100% TAA-history safe!).
+fn Painter.transfer_fft_bloom_present(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    shown: pe_gpu_abi.ImageView, port: Option<[u32; 4]>, keep: bool,
+) fails { pe_gpu_abi.AbiError } {
+    if t.finish.hdr10_direct && shown.id == 0u32 { return }
+    let .Some(st_ref) = t.extras.fft_bloom else { return }
+    let out_view = st_ref.output_view
+    let (near_v, far_v) = match t.finish.lens {
+        .Some(work) => (work.near, work.far)
+        .None => match t.finish.idle {
+            .Some(idle) => (idle.views[5u64], idle.views[6u64])
+            .None => (t.blank.flat, t.blank.flat)
+        }
+    }
+    let use_lut_pass = t.finish.use_lut && (t.finish.present_lut is .Some(_)) && (t.finish.lut_view is .Some(_))
+    let lut_id = match t.finish.lut_view { .Some(lv) => lv.id, .None => 0u32 }
+    let pipe_id = match (use_lut_pass, t.finish.present_lut) {
+        (true, .Some(lp)) => lp.id
+        _ => t.finish.present.id
+    }
+    let key: [u32; 5] = [pipe_id, out_view.id, near_v.id, far_v.id, lut_id]
+    if key != t.extras.w13.fft_present_key || (use_lut_pass && t.extras.w13.fft_present_lut_bg is .None) || (!use_lut_pass && t.extras.w13.fft_present_bg is .None) {
+        if std.mem.replace(mut t.extras.w13.fft_present_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+        if std.mem.replace(mut t.extras.w13.fft_present_lut_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(g) { k.let_go([g.lease]) }
+        if use_lut_pass {
+            if t.finish.present_lut is .Some(lp) && t.finish.lut_view is .Some(lv) {
+                t.extras.w13.fft_present_lut_bg = .Some(seeing(mut k.dev, lp, [
+                    whole(0u32, t.frame), view(1u32, out_view), sampler(4u32, t.samplers.smooth),
+                    view(6u32, t.finish.bloom.half), view(10u32, t.finish.bloom.quarter),
+                    whole(15u32, t.under.exposure), view(16u32, lv), view(19u32, near_v), view(20u32, far_v),
+                ])?)
+            }
+        } else {
+            t.extras.w13.fft_present_bg = .Some(seeing(mut k.dev, t.finish.present, [
+                whole(0u32, t.frame), view(1u32, out_view), sampler(4u32, t.samplers.smooth),
+                view(6u32, t.finish.bloom.half), view(10u32, t.finish.bloom.quarter),
+                whole(15u32, t.under.exposure), view(19u32, near_v), view(20u32, far_v),
+            ])?)
+        }
+        t.extras.w13.fft_present_key = key
+    }
+    let (pipe, group_opt, pass_label) = match (use_lut_pass, t.finish.present_lut) {
+        (true, .Some(lp)) => (lp, t.extras.w13.fft_present_lut_bg, "present_lut_fft")
+        _ => (t.finish.present, t.extras.w13.fft_present_bg, "present_fft")
+    }
+    let .Some(group) = group_opt else { return }
+    if port is .Some(p) {
+        let (x, y, w, h) = (p[0u64], p[1u64], p[2u64], p[3u64])
+        let load = if keep { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        e.begin_wide_pass(pass_label, [pe_gpu_abi.PassColor { view: shown.id, load }], .None, pe_gpu_abi.PassExtra {})
+        e.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0f32, 1.0f32)
+        if gpu.DeviceBox.new(x, y, x + w, y + h) is .Some(area) { e.set_scissor_rect(area) }
+        e.set_render_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+    } else {
+        cover(mut e, pass_label, pipe, [group], shown)
+    }
 }
 
 test "W12C-3: ScenePages + TracedScene glTF cache, live HWRT TLAS binding across 3 stages, dry-scene & BVH dirty-hash, zero leaks" {

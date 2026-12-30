@@ -37,12 +37,16 @@ pub struct SceneOptions {
     pub effects: bool = true
     /// Asks for the pixels of every picture, as `pe_render.PICTURE_READBACK`
     pub read: bool = false
+    /// Optional raw `HGRM` binary hair groom blobs keyed by asset ID, digest, entity ID, or `"*"`.
+    /// Decoded directly via `pe_render.HairGroomAsset.from_hgrm_bytes` during scene opening (0 cost when empty).
+    pub hair_assets: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
 }
 
 /// Authored hair groom binding discovered from scene/actor/model metadata and installed
 /// onto `Painter.install_hair_groom` (replacing the synthetic scalp fallback).
 pub struct StageHairGroomBinding {
     pub entity_id: str
+    pub asset_id: str = ""
     pub head_joint_idx: u64 = 0u64
     pub scalp_radius_m: f32 = 0.095f32
     pub head_offset: pe_math.Vec3 = pe_math.Vec3.zero()
@@ -52,6 +56,7 @@ pub struct StageHairGroomBinding {
     pub cvs_per_strand: u32 = 8u32
     pub dsm_res: u32 = 256u32
     pub installed: bool = false
+    pub from_hgrm: bool = false
     pub skeleton_updates: u64 = 0u64
 }
 
@@ -501,8 +506,26 @@ priv fn RunningScene.sample_presented(
     let motion = std.mem.replace(mut s.motion, StageMotion {})
     // Idle workers do the lamps, the decals and the particles meanwhile.
     let moved = s.painter.sample_beside<Result<(), str>>(mut s.picture, mut s.decals, mut s.particle_rows, a, s.book, s.tops, at, now, hands, |mut painter: pe_render.Painter, picture: pe_render.Picture| -> Result<(), str> {
-        painter.sample_materials(a.runtime, t, if cut { .None } else { .Some(ticks) })
-        if !painter.scene.is_empty() { painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
+        if motion.facial_rigs.is_empty() {
+            painter.sample_materials(a.runtime, t, if cut { .None } else { .Some(ticks) })
+            if !painter.scene.is_empty() { painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
+        } else {
+            // Active RigLogic facial state: forward 4-region wrinkle weights to material params
+            // and facial morph weights into CoW `world.Poses` (0 overhead when `facial_rigs` is empty!).
+            let eff_rt = a.runtime.clone()
+            let wrinkles_applied = motion.apply_facial_wrinkles_to_runtime(mut eff_rt)
+            painter.sample_materials(eff_rt, t, if cut || wrinkles_applied { .None } else { .Some(ticks) })
+            motion.apply_facial_wrinkles_to_screen_graph(mut painter, cut)
+            let eff_poses = a.poses.clone()
+            let morphs_applied = motion.apply_facial_to_poses(mut eff_poses)
+            if !painter.scene.is_empty() {
+                if morphs_applied > 0u64 && !painter.scene[0u64].living.is_empty() {
+                    painter.scene[0u64].living[0u64].tick(eff_poses, true)
+                }
+                painter.scene[0u64].step_living(eff_poses, t, seconds, cut, pivot, hands)
+            }
+            motion.facial_updates += 1u64
+        }
         motion.present(mut painter, mut k, a, picture, ticks, cut, t)
     })
     s.motion = move motion
@@ -663,6 +686,135 @@ pub fn RunningScene.has_authored_hair_groom(s: RunningScene) -> bool {
         .None => false
     }
 }
+
+/// Whether the active `HairGroomGpuStage` was decoded directly from an imported `HGRM` binary groom.
+pub fn RunningScene.hair_groom_is_hgrm(s: RunningScene) -> bool {
+    match s.hair_groom {
+        .Some(hg) => hg.installed && hg.from_hgrm
+        .None => false
+    }
+}
+
+/// Installs or hot-swaps a cooked `HGRM` v1 binary hair groom directly onto `Painter`'s `HairGroomGpuStage`
+/// (replacing any synthetic dome fallback with exact imported `.abc`/`.usda` strands).
+pub fn RunningScene.install_hair_groom_hgrm(
+    mut s: RunningScene,
+    mut k: pe_render.Keeper,
+    hgrm_bytes: [u8],
+    entity_id: str = "",
+    dsm_res: u32 = 256u32,
+    head_joint_idx: u64 = 0u64,
+) -> Result<(), str> {
+    let decoded = pe_render.HairGroomAsset.from_hgrm_bytes(hgrm_bytes) catch {
+        e => return .Err("invalid HGRM hair groom asset: ${e.reason}")
+    }
+    let guide_count = decoded.guide_count
+    let strand_count = decoded.strand_count
+    let cvs_per_strand = decoded.cvs_per_strand
+    s.painter.extras.toggles.hair_groom = true
+    s.painter.install_hair_groom(mut k, decoded, dsm_res) catch {
+        _ => return .Err("failed to install HGRM hair groom")
+    }
+    s.hair_groom = .Some(StageHairGroomBinding {
+        entity_id: entity_id.clone()
+        head_joint_idx
+        guide_count
+        strand_count
+        cvs_per_strand
+        dsm_res
+        installed: true
+        from_hgrm: true
+    })
+    .Ok(())
+}
+
+/// Installs or updates a full live `Ue6CharacterRuntime` RigLogic facial rig state for one actor:
+/// forwards optional facial DQ joint palette deltas -> `set_dq_palettes`, morph weights -> `world.Poses`
+/// & GPU morph targets, and 4-region `wrinkle_weights` -> material custom params (0 overhead when unused!).
+pub fn RunningScene.set_facial_rig_state(mut s: RunningScene, move state: StageFacialRigState) {
+    let pal_opt = state.dq_palette.take()
+    s.motion.upsert_facial_rig_state(move state)
+    if pal_opt is .Some(pal) {
+        let merged = std.mem.take(mut s.motion.dq_palettes)
+        let target_idx: Option<u64> = .None
+        for i in 0u64..merged.len() {
+            if merged[i].entity_id == pal.entity_id {
+                target_idx = .Some(i)
+                break
+            }
+        }
+        match target_idx {
+            .Some(idx) => { merged[idx] = move pal }
+            .None => { merged.push(move pal) }
+        }
+        s.set_dq_palettes(move merged)
+    }
+}
+
+/// Forwards live RigLogic facial blendshape / morph-target weights for `entity_id` (0 cost when unused).
+pub fn RunningScene.set_facial_morph_weights(
+    mut s: RunningScene,
+    entity_id: str,
+    move weights: Vec<StageMorphWeight>,
+) {
+    s.motion.set_facial_morph_weights(entity_id, move weights)
+}
+
+/// Forwards live RigLogic 4-region dynamic wrinkle-map weights `[Forehead, Nasolabial, Crow's-Feet, Chin]`
+/// into material custom params (`ArcadeRuntime.actor_materials` + `ScreenGraph` `f.material_params`).
+pub fn RunningScene.set_facial_wrinkle_weights(
+    mut s: RunningScene,
+    entity_id: str,
+    weights: [f32; 4],
+    material_id: str = "",
+) {
+    s.motion.set_facial_wrinkle_weights(entity_id, weights, material_id)
+}
+
+/// Clears live facial rig state for `entity_id` (or all actors when `entity_id` is empty), restoring 0-overhead dormancy.
+pub fn RunningScene.clear_facial_rig_state(mut s: RunningScene, entity_id: str = "") {
+    s.motion.clear_facial_rig_state(entity_id)
+}
+
+/// Reads the currently staged 4-region RigLogic wrinkle weights for `entity_id`, if any.
+pub fn RunningScene.facial_wrinkle_weights(s: RunningScene, entity_id: str) -> Option<[f32; 4]> {
+    s.motion.facial_wrinkle_weights(entity_id)
+}
+
+/// Number of staged RigLogic facial morph weights for `entity_id`.
+pub fn RunningScene.facial_morph_count(s: RunningScene, entity_id: str) -> u64 {
+    s.motion.facial_morph_count(entity_id)
+}
+
+/// Number of live RigLogic facial presentation updates dispatched on `RunningScene`.
+pub fn RunningScene.facial_rig_updates(s: RunningScene) -> u64 { s.motion.facial_updates }
+
+/// Zero-allocation check whether any RigLogic facial rig states are currently staged on `RunningScene`.
+pub fn RunningScene.has_staged_facial_rigs(s: RunningScene) -> bool { !s.motion.facial_rigs.is_empty() }
+
+/// Number of RigLogic facial rig states currently staged on `RunningScene`.
+pub fn RunningScene.facial_rig_count(s: RunningScene) -> u64 { s.motion.facial_rigs.len() }
+
+/// Zero-allocation check whether any ML Deformer delta streams are currently staged on `RunningScene`.
+pub fn RunningScene.has_staged_ml_deformers(s: RunningScene) -> bool { !s.motion.ml_deltas.is_empty() }
+
+/// Applies all staged RigLogic facial morph & wrinkle weights directly into a live `world.Poses` table.
+/// Strictly 0 heap allocations and 0 work when no facial rigs are installed.
+pub fn RunningScene.apply_facial_to_poses(s: RunningScene, mut poses: world.Poses) -> u64 {
+    s.motion.apply_facial_to_poses(mut poses)
+}
+
+/// Forwards live `Ue6CharacterRuntime` Neural ML Deformer per-vertex corrective deltas for GPU upload
+/// via `LivingModels.send_motion` (`VertexMotion` buffer). Passing an empty slice retires ML streams cleanly.
+pub fn RunningScene.set_ml_deformer_deltas(mut s: RunningScene, move deltas: Vec<StageMlDeformerDeltas>) {
+    s.motion.set_ml_deformer_deltas(move deltas)
+}
+
+/// Number of live Neural ML Deformer GPU `VertexMotion` buffer uploads completed.
+pub fn RunningScene.ml_deformer_updates(s: RunningScene) -> u64 { s.motion.ml_deformer_updates }
+
+/// Number of discovered ML Deformer `VertexMotion` GPU streams bound on this scene.
+pub fn RunningScene.ml_deformer_count(s: RunningScene) -> u64 { s.motion.ml_deformer_count() }
 
 /// Number of live skeleton-driven hair groom updates dispatched via `Painter.update_hair_from_skeleton`.
 pub fn RunningScene.hair_skeleton_updates(s: RunningScene) -> u64 {

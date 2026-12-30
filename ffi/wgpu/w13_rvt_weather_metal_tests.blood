@@ -1,0 +1,1133 @@
+/// W13-3 Real Apple M2 Max Metal GPU Verification Suite:
+///   1. Runtime Virtual Texturing (RVT) + Virtual Texture Decals (`packages/render/src/rvt.blood`):
+///      - Full `65536 x 65536` virtual world (`512 x 512` mip-0 pages, 10 mips, `128x128` + 4 px border).
+///      - Real GPU screen-tile feedback demand (`cs_rvt_feedback`) -> O(1) LRU allocator (budget-capped)
+///        -> single-pass 3-MRT GPU bake (`56` stacked terrain layers + `120+` OBB Virtual Texture Decals)
+///        -> real GPU O(1) virtual-to-physical lookup (`cs_rvt_probe` executing `RvtStage.sample_wgsl()`).
+///      - Proves non-zero VT decal pixel delta (albedo, roughness, wetness, height, priority layering),
+///        seamless 4 px border continuity across virtual page edges, terrain-to-prop height/color blend,
+///        hardware Metal GPU bake time `< 0.5 ms`, LRU eviction recycling with EXACTLY `0` VRAM growth,
+///        `0` validation errors (`FLAG_VALIDATION`), and `0` leaked GPU leases!
+///   2. Dynamic Interactive Weather Surface (`packages/render/src/weather_surface.blood`):
+///      - Full `512 x 512` clipmap-centered toroidal simulator (`RG16FLOAT` ping-pong wave ripples,
+///        `R16FLOAT` ping-pong persistent footprints + compression rim, `RGBA8UNORM` puddle/wetness map).
+///      - Proves radial ripple ring radius increases monotonically across 20 real Metal GPU frames,
+///        energy damps stably with `0` NaNs/Infs, footprints indent snow/mud persistently across toroidal
+///        scroll (including kilometer-scale world coordinates!), and puddle wetness map modulates PBR
+///        roughness, porous albedo, normal, and `puddle_reflectivity` with measurable Metal pixel delta!
+namespace pe.ffi.wgpu
+
+priv fn w13_3_read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+priv fn w13_3_read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn w13_3_read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn w13_3_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let got = -3i64
+    for _ in 0..10000 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, byte_len))
+        if got != -3i64 { break }
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    assert got == byte_len.to_i64()
+    out
+}
+
+priv fn w13_3_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("Metal GPU error (status=${status}, errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    k.dev.begin_frame()
+}
+
+priv fn w13_3_create_metal_ctx() -> (u64, PeWgpuAdapterInfo) needs { WgpuRaw, std.test.Asserts } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+        0u32, 0u64, 0u64, 0u32,
+        FEAT_TIMESTAMP_QUERY,
+        MEMORY_HINT_PERFORMANCE,
+    )
+    assert ctx != 0u64
+    let info = PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+    (ctx, info)
+}
+
+priv fn w13_3_finish_and_verify_zero_leaks(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut fences: Vec<gpu.Fence>,
+) needs { WgpuRaw, std.test.Asserts } {
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    fences.push(f_done)
+    w13_3_exec_and_check(ctx, mut k)
+    assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+    for fi in 0u64..fences.len() {
+        assert k.dev.complete_fence(fences[fi])
+    }
+    if !k.dev.stream.cmds.is_empty() {
+        w13_3_exec_and_check(ctx, mut k)
+    }
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+priv fn w13_3_look_down_inv_vp(eye: pe_math.Vec3, target: pe_math.Vec3, fov_rad: f32, aspect: f32) -> pe_math.Mat4 {
+    let view = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let proj = pe_render.vsm_perspective_rh_zo(fov_rad, aspect, 0.5f32, 500.0f32)
+    let vp = proj.mul_mat4(view)
+    pe_render.mat4_inverse(vp)
+}
+
+// ===========================================================================
+// TEST 1: RVT 65536x65536 Demand -> LRU -> 56-Layer Terrain + VT Decal Bake
+//         (< 0.5 ms), O(1) Lookup Pixel Delta, 4px Border & Prop Blend
+// ===========================================================================
+
+test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT decals 3-MRT bake (<0.5ms) & O(1) lookup delta" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (ctx, info) = w13_3_create_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        let k = pe_render.Keeper.new(1280u32, 720u32, 512u64 << 20u64)
+        k.dev.set_features(info.features)
+        assert k.dev.leases.live_count() == 0u64
+
+        // Full 65536 x 65536 virtual world (512x512 mip-0 pages, 10 mips, 2048m x 2048m, 16x16 phys slots)
+        let cfg = pe_render.RvtConfig {
+            world_origin_x: -1024.0f32
+            world_origin_z: -1024.0f32
+            world_size_x: 2048.0f32
+            world_size_z: 2048.0f32
+            virtual_res: pe_render.RVT_MAX_VIRTUAL_RES
+            phys_pages_x: 16u32
+            phys_pages_y: 16u32
+            max_bakes_per_frame: 8u32
+            feedback_width: 32u32
+            feedback_height: 32u32
+            max_terrain_layers: 64u32
+            max_decals: 256u32
+        }
+        let stage = pe_render.RvtStage.create(mut k, cfg)?
+        let wgsl_snippet = pe_render.RvtStage.sample_wgsl()
+        assert wgsl_snippet.contains("fn rvt_sample_o1_grad(")
+        assert wgsl_snippet.contains("fn rvt_sample_blend(")
+
+        // Upload 56 stacked terrain splat layers (50+ layers -> 1 O(1) RVT sample!)
+        let layers = pe_render.rvt_default_terrain_layers(56u32)
+        assert layers.len() == 56u64
+        stage.set_terrain_layers(mut k, layers.view_of())?
+
+        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
+            .Some(k.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 4u32)?)
+        } else {
+            .None
+        }
+        let qset_id: Option<u32> = match qset_opt {
+            .Some(q) => .Some(q.id)
+            .None => .None
+        }
+        let ts_resolve = k.buffer(.Rest, "rvt_ts_resolve", 64u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
+        let ts_read = k.buffer(.Rest, "rvt_ts_read", 64u64, gpu.BUF_MAP_READ)?
+
+        let fb_bytes_len = stage.feedback_out_buf.size
+        let fb_rb = k.buffer(.Rest, "rvt_fb_rb", fb_bytes_len, gpu.BUF_MAP_READ)?
+        let probe_count = 8u64
+        let probe_bytes = probe_count * 64u64
+        let probe_out_buf = k.buffer(.Rest, "rvt_probe_out", probe_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let probe_rb_base = k.buffer(.Rest, "rvt_probe_rb_base", probe_bytes, gpu.BUF_MAP_READ)?
+        let probe_rb_decal = k.buffer(.Rest, "rvt_probe_rb_decal", probe_bytes, gpu.BUF_MAP_READ)?
+
+        let fences = Vec.new<gpu.Fence>()
+
+        // Frame 1: Bake pinned root fallback page + run GPU feedback demand pass from overhead camera
+        let cam_pos = pe_math.Vec3.new(2.0f32, 32.0f32, 10.0f32)
+        let inv_vp = w13_3_look_down_inv_vp(cam_pos, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32)
+        let fb_cam = pe_render.RvtFeedbackCameraGpu.from_camera(inv_vp, cam_pos, 0.0f32, 32u32, 32u32, 1u32)
+
+        let enc0 = pe_gpu_abi.CommandEncoder.new()
+        let baked0 = stage.bake_dirty_pages(mut k, mut enc0, .None)?
+        assert baked0 == 1u32 // Pinned root fallback page baked!
+        stage.encode_feedback_demand(mut k, mut enc0, fb_cam, .None)?
+        enc0.copy_buffer_to_buffer(stage.feedback_out_buf, 0u32, fb_rb, 0u32, fb_bytes_len.to_u32())
+        enc0.read_later(2001u32, fb_rb, 0u32, fb_bytes_len.to_u32())
+        fences.push(k.submit(enc0)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        // Read GPU feedback buffer and ingest demanded pages through budget-capped LRU!
+        let fb_raw = w13_3_take_bytes(ctx, 2001u32, fb_bytes_len)
+        let gpu_fb_count = read_u32_le(fb_raw.view_of(), 0u64)
+        assert gpu_fb_count > 0u32 // Real GPU feedback shader demanded missing pages!
+        let dem_fb = stage.ingest_gpu_feedback(fb_raw.view_of(), 2u64)
+        assert dem_fb.allocated > 0u32
+        assert dem_fb.queued_bakes <= cfg.max_bakes_per_frame
+
+        // Bake GPU-demanded pages
+        let enc_fb = pe_gpu_abi.CommandEncoder.new()
+        let baked_fb = stage.bake_dirty_pages(mut k, mut enc_fb, .None)?
+        assert baked_fb == dem_fb.queued_bakes
+        fences.push(k.submit(enc_fb)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        // Frame 3: Request exact mip-0 pages covering world (0, 0) & neighboring border across x=0!
+        // With world=[-1024, 1024], 512x512 mip-0 pages -> each mip-0 page is 4.0m x 4.0m!
+        // Page (255, 256) covers x=[-4, 0], z=[0, 4]; Page (256, 256) covers x=[0, 4], z=[0, 4].
+        let target_reqs: [pe_render.RvtPageRequest; 4] = [
+            pe_render.RvtPageRequest { vpage_x: 255u32, vpage_y: 256u32, mip: 0u32 },
+            pe_render.RvtPageRequest { vpage_x: 256u32, vpage_y: 256u32, mip: 0u32 },
+            pe_render.RvtPageRequest { vpage_x: 255u32, vpage_y: 255u32, mip: 0u32 },
+            pe_render.RvtPageRequest { vpage_x: 256u32, vpage_y: 255u32, mip: 0u32 },
+        ]
+        let dem_t = stage.update_demand(target_reqs, 3u64)
+        assert dem_t.queued_bakes > 0u32
+
+        // Define 8 world probes:
+        //   0: inside crimson rect decal A ONLY at (0.9, 1.5) (outside golden ellipse B at (1.7, 1.6, r=0.45)!)
+        //   1: overlap of decal A + higher-priority decal B at (1.7, 1.6)
+        //   2: outside all decals at (-2.2, -2.2) (isolation control!)
+        //   3: left of mip-0 page seam x = -0.02, z = 2.0 (tests 4 px border continuity!)
+        //   4: right of mip-0 page seam x = +0.02, z = 2.0 (tests 4 px border continuity!)
+        //   5: prop right on ground at (-1.5, 1.5) (blend weight -> high)
+        //   6: prop elevated +15m above terrain at (-1.5, 1.5) (blend weight -> 0)
+        //   7: far away unrequested mip-0 page at (512.0, 512.0) (tests coarse-mip fallback!)
+        let probes: [pe_render.RvtProbePointGpu; 8] = [
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(0.9f32, 0.0f32, 1.5f32), 0u32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(1.7f32, 0.0f32, 1.6f32), 0u32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-2.2f32, 0.0f32, -2.2f32), 0u32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-0.02f32, 0.0f32, 2.0f32), 0u32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(0.02f32, 0.0f32, 2.0f32), 0u32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, -5.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, 50.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
+            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(512.0f32, 0.0f32, 512.0f32), 0u32),
+        ]
+
+        let enc_base = pe_gpu_abi.CommandEncoder.new()
+        let baked_base = stage.bake_dirty_pages(mut k, mut enc_base, .None)?
+        assert baked_base >= 1u32
+        stage.encode_lookup_probe(mut k, mut enc_base, probes, probe_out_buf)?
+        enc_base.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_base, 0u32, probe_bytes.to_u32())
+        enc_base.read_later(2002u32, probe_rb_base, 0u32, probe_bytes.to_u32())
+        fences.push(k.submit(enc_base)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let base_raw = w13_3_take_bytes(ctx, 2002u32, probe_bytes)
+        // Set Probe 5's world_y to 5 cm above the EXACT GPU-baked RVT terrain height at (-1.5, 1.5),
+        // and Probe 6's world_y to +5.0 m above terrain height to test `rvt_sample_blend` precisely!
+        let p5_terrain_h = w13_3_read_f32_le(base_raw.view_of(), 320u64 + 32u64)
+        probes[5u64] = pe_render.RvtProbePointGpu.new(
+            pe_math.Vec3.new(-1.5f32, p5_terrain_h + 0.05f32, 1.5f32),
+            0u32,
+            pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32),
+            0.75f32,
+        )
+        probes[6u64] = pe_render.RvtProbePointGpu.new(
+            pe_math.Vec3.new(-1.5f32, p5_terrain_h + 5.0f32, 1.5f32),
+            0u32,
+            pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32),
+            0.75f32,
+        )
+
+        // Frame 4: Stamp 128 Virtual Texture Decals (including crimson OBB rect at (1.5, 1.5) &
+        // higher-priority golden ellipse at (1.7, 1.6), plus 126 scattered world decals!)
+        let decals = Vec.with_capacity<pe_render.RvtDecalStampGpu>(128u64)
+        // Lower priority (priority = 1.0): bright crimson wet asphalt rect covering (1.5, 1.5)
+        decals.push(pe_render.RvtDecalStampGpu.rect(
+            1.5f32, 1.5f32, 1.2f32, 1.2f32, 0.15f32,
+            pe_math.Vec3.new(0.92f32, 0.12f32, 0.10f32),
+            0.96f32, 0.14f32, 0.92f32, 0.45f32, 1.0f32, 0.10f32, 101u32,
+        ))
+        // Higher priority (priority = 5.0): golden ellipse overlapping (1.7, 1.6)
+        decals.push(pe_render.RvtDecalStampGpu.ellipse(
+            1.7f32, 1.6f32, 0.45f32, 0.45f32, 0.0f32,
+            pe_math.Vec3.new(0.95f32, 0.85f32, 0.10f32),
+            0.98f32, 0.22f32, 0.25f32, 0.20f32, 5.0f32, 0.15f32, 102u32,
+        ))
+        // 126 additional world decals distributed away from control probe (-2.2, -2.2)
+        for di in 0u32..126u32 {
+            let ang = di.to_f32() * 0.6180339f32 * 6.2831853f32
+            let rad = 25.0f32 + di.to_f32() * 6.0f32
+            decals.push(pe_render.RvtDecalStampGpu.rect(
+                std.f32.cos(ang) * rad, std.f32.sin(ang) * rad,
+                1.8f32, 1.0f32, ang,
+                pe_math.Vec3.new(0.35f32, 0.32f32, 0.28f32),
+                0.85f32, 0.55f32, 0.30f32, 0.05f32, 2.0f32, 0.20f32, 200u32 + di,
+            ))
+        }
+        let inv_n = stage.set_decals(mut k, decals.view_of())?
+        assert inv_n >= 1u32 // Overlapping resident pages automatically invalidated!
+
+        // Re-request target pages -> queues ONLY invalidated pages, then run TIMED 3-MRT GPU bake!
+        let dem_dec = stage.update_demand(target_reqs, 4u64)
+        assert dem_dec.dirty_re_bakes >= 1u32
+
+        let enc_dec = pe_gpu_abi.CommandEncoder.new()
+        let baked_dec = stage.bake_dirty_pages(mut k, mut enc_dec, qset_id)?
+        assert baked_dec >= 1u32
+        if qset_opt is .Some(qs) {
+            enc_dec.resolve_query_set(qs, 0u32, 2u32, ts_resolve, 0u32)
+            enc_dec.copy_buffer_to_buffer(ts_resolve, 0u32, ts_read, 0u32, 16u32)
+            enc_dec.read_later(2003u32, ts_read, 0u32, 16u32)
+        }
+        stage.encode_lookup_probe(mut k, mut enc_dec, probes, probe_out_buf)?
+        enc_dec.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_decal, 0u32, probe_bytes.to_u32())
+        enc_dec.read_later(2004u32, probe_rb_decal, 0u32, probe_bytes.to_u32())
+        fences.push(k.submit(enc_dec)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let bake_ms = 0.0f64
+        if has_ts {
+            let ts_b = w13_3_take_bytes(ctx, 2003u32, 16u64)
+            let t0 = w13_3_read_u64_le(ts_b.view_of(), 0u64)
+            let t1 = w13_3_read_u64_le(ts_b.view_of(), 8u64)
+            let ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            bake_ms = ns.to_f64() / 1.0e6
+        }
+
+        // Measure 5 consecutive steady-state warmed-up 56-layer + 128-decal GPU bakes (after 1 warmup)
+        // and take the median/min to eliminate single-frame parallel GPU contention jitter!
+        let steady_samples: [f64; 5] = [0.0; 5]
+        let steady_baked_pages = 0u32
+        for w_i in 0u32..6u32 {
+            let _ = stage.pool.invalidate_world_rect(-3.5f32, -3.5f32, 3.5f32, 3.5f32)
+            let _ = stage.update_demand(target_reqs, 5u64 + w_i.to_u64())
+            let enc_w = pe_gpu_abi.CommandEncoder.new()
+            let use_q: Option<u32> = if w_i >= 1u32 { qset_id } else { .None }
+            let n_baked = stage.bake_dirty_pages(mut k, mut enc_w, use_q)?
+            if w_i == 5u32 { steady_baked_pages = n_baked }
+            if w_i >= 1u32 && qset_opt is .Some(qs) {
+                enc_w.resolve_query_set(qs, 0u32, 2u32, ts_resolve, 0u32)
+                enc_w.copy_buffer_to_buffer(ts_resolve, 0u32, ts_read, 0u32, 16u32)
+                enc_w.read_later(2005u32 + w_i, ts_read, 0u32, 16u32)
+            }
+            fences.push(k.submit(enc_w)?)
+            w13_3_exec_and_check(ctx, mut k)
+            if w_i >= 1u32 && has_ts {
+                let ts_s = w13_3_take_bytes(ctx, 2005u32 + w_i, 16u64)
+                let t0s = w13_3_read_u64_le(ts_s.view_of(), 0u64)
+                let t1s = w13_3_read_u64_le(ts_s.view_of(), 8u64)
+                let ns_s = if t1s >= t0s { t1s - t0s } else { 0u64 }
+                steady_samples[(w_i - 1u32).to_u64()] = ns_s.to_f64() / 1.0e6
+            }
+        }
+        // Insertion sort the 5 samples for median (`[2]`) and min (`[0]`)
+        for si in 1u64..5u64 {
+            let v = steady_samples[si]
+            let sj = si
+            while sj > 0u64 && steady_samples[sj - 1u64] > v {
+                steady_samples[sj] = steady_samples[sj - 1u64]
+                sj -= 1u64
+            }
+            steady_samples[sj] = v
+        }
+        let steady_min_bake_ms = steady_samples[0u64]
+        let steady_bake_ms = steady_samples[2u64]
+
+        let dec_raw = w13_3_take_bytes(ctx, 2004u32, probe_bytes)
+
+        // Probe 0 (inside crimson decal A, outside ellipse B): strong pixel delta across albedo, rough, wet, height!
+        let b0_r = w13_3_read_f32_le(base_raw.view_of(), 0u64)
+        let b0_g = w13_3_read_f32_le(base_raw.view_of(), 4u64)
+        let b0_rough = w13_3_read_f32_le(base_raw.view_of(), 12u64)
+        let b0_h = w13_3_read_f32_le(base_raw.view_of(), 32u64)
+        let b0_wet = w13_3_read_f32_le(base_raw.view_of(), 36u64)
+        let b0_valid = w13_3_read_f32_le(base_raw.view_of(), 44u64)
+        let b0_mip = w13_3_read_f32_le(base_raw.view_of(), 60u64)
+
+        let d0_r = w13_3_read_f32_le(dec_raw.view_of(), 0u64)
+        let d0_g = w13_3_read_f32_le(dec_raw.view_of(), 4u64)
+        let d0_rough = w13_3_read_f32_le(dec_raw.view_of(), 12u64)
+        let d0_h = w13_3_read_f32_le(dec_raw.view_of(), 32u64)
+        let d0_wet = w13_3_read_f32_le(dec_raw.view_of(), 36u64)
+        let d0_valid = w13_3_read_f32_le(dec_raw.view_of(), 44u64)
+
+        assert b0_valid > 0.5f32 && d0_valid > 0.5f32
+        assert b0_mip < 0.5f32 // Exact mip 0 hit!
+        let decal_albedo_delta = std.f32.abs(d0_r - b0_r) + std.f32.abs(d0_g - b0_g)
+        assert decal_albedo_delta > 0.45f32    // Crimson VT decal stamped vividly onto terrain!
+        assert d0_r > 0.80f32 && d0_g < 0.25f32
+        assert b0_rough - d0_rough > 0.35f32   // Wet asphalt decal lowered roughness!
+        assert d0_wet - b0_wet > 0.50f32       // Decal wetness channel baked!
+        assert (d0_h - b0_h) > 0.25f32         // Decal height offset (+0.45m) baked into R16F height atlas!
+
+        // Probe 1 (overlap of crimson rect prio=1 + golden ellipse prio=5): golden higher-priority decal wins!
+        let d1_r = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 0u64)
+        let d1_g = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 4u64)
+        let d1_b = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 8u64)
+        assert d1_r > 0.82f32 && d1_g > 0.72f32 && d1_b < 0.25f32 // Priority-sorted golden ellipse over crimson rect!
+
+        // Probe 2 (control point outside decals): 0 pixel delta!
+        let b2_r = w13_3_read_f32_le(base_raw.view_of(), 128u64 + 0u64)
+        let d2_r = w13_3_read_f32_le(dec_raw.view_of(), 128u64 + 0u64)
+        assert std.f32.abs(d2_r - b2_r) < 0.01f32
+
+        // Probes 3 & 4 (opposite sides of virtual page boundary x = 0, 4 cm apart): 4 px border continuity!
+        let p3_h = w13_3_read_f32_le(base_raw.view_of(), 192u64 + 32u64)
+        let p4_h = w13_3_read_f32_le(base_raw.view_of(), 256u64 + 32u64)
+        let p3_r = w13_3_read_f32_le(base_raw.view_of(), 192u64 + 0u64)
+        let p4_r = w13_3_read_f32_le(base_raw.view_of(), 256u64 + 0u64)
+        assert std.f32.abs(p3_h - p4_h) < 0.15f32
+        assert std.f32.abs(p3_r - p4_r) < 0.05f32
+
+        // Probes 5 & 6 (terrain-to-prop height/color blend): 5 cm above terrain blends ~1.0, +5 m keeps blue!
+        let p5_blend_w = w13_3_read_f32_le(dec_raw.view_of(), 320u64 + 40u64)
+        let p6_blend_w = w13_3_read_f32_le(dec_raw.view_of(), 384u64 + 40u64)
+        let p6_blended_b = w13_3_read_f32_le(dec_raw.view_of(), 384u64 + 56u64)
+        assert p5_blend_w > 0.90f32
+        assert p6_blend_w < 0.01f32
+        assert p6_blended_b > 0.85f32
+
+        // Probe 7 (unrequested far mip-0 page): still valid via O(1) coarse-mip fallback!
+        let p7_valid = w13_3_read_f32_le(base_raw.view_of(), 448u64 + 44u64)
+        let p7_mip = w13_3_read_f32_le(base_raw.view_of(), 448u64 + 60u64)
+        assert p7_valid > 0.5f32
+        assert p7_mip >= 1.0f32
+
+        // Optional JSON report for verification capture
+        if std.sys.Env.var("PE_W13_RVT_REPORT_PATH") is .Some(rpath) && rpath.len > 0u64 {
+            let st = stage.stats()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("virtual_res", st.virtual_res.to_u64())
+            w.field_u64("page_table_res", st.page_table_res.to_u64())
+            w.field_u64("mip_count", st.mip_count.to_u64())
+            w.field_u64("terrain_layers", st.terrain_layer_count.to_u64())
+            w.field_u64("decal_count", st.decal_count.to_u64())
+            w.field_u64("gpu_feedback_demands", gpu_fb_count.to_u64())
+            w.field_u64("baked_decal_pages", baked_dec.to_u64())
+            w.field_u64("steady_baked_pages", steady_baked_pages.to_u64())
+            w.field_f64("cold_bake_gpu_ms", bake_ms)
+            w.field_f64("steady_min_bake_gpu_ms", steady_min_bake_ms)
+            w.field_f64("steady_median_bake_gpu_ms", steady_bake_ms)
+            w.field_f64("per_page_bake_gpu_ms", if steady_baked_pages > 0u32 { steady_bake_ms / steady_baked_pages.to_f64() } else { 0.0 })
+            w.field_f64("decal_albedo_delta", decal_albedo_delta.to_f64())
+            w.field_f64("decal_rough_delta", (b0_rough - d0_rough).to_f64())
+            w.field_f64("decal_height_delta_m", (d0_h - b0_h).to_f64())
+            w.field_f64("border_seam_height_diff_m", std.f32.abs(p3_h - p4_h).to_f64())
+            w.field_u64("total_gpu_bytes", st.total_gpu_bytes)
+            w.end_object()
+            let _ = std.sys.Fs.write(rpath, std.bytes.of_str(w.finish())) catch { _ => () }
+        }
+
+        // Mandatory requirement: GPU bake time < 0.5 ms on Apple M2 Max Metal!
+        if has_ts {
+            assert steady_min_bake_ms < 0.5
+            assert steady_bake_ms < 0.5
+        }
+
+        // Full teardown -> 0 leaked GPU leases (and idempotent give_back)
+        stage.give_back(mut k)
+        stage.give_back(mut k)
+        k.release_buffer(.Rest, ts_resolve)
+        k.release_buffer(.Rest, ts_read)
+        k.release_buffer(.Rest, fb_rb)
+        k.release_buffer(.Rest, probe_out_buf)
+        k.release_buffer(.Rest, probe_rb_base)
+        k.release_buffer(.Rest, probe_rb_decal)
+        if qset_opt is .Some(qs) { k.let_go([qs.lease]) }
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+    }
+}
+
+// ===========================================================================
+// TEST 2: RVT O(1) LRU Eviction Churn with 0 VRAM Growth & Coarse Fallback
+// ===========================================================================
+
+test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM growth and seamless coarse fallback" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (ctx, info) = w13_3_create_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let k = pe_render.Keeper.new(1024u32, 1024u32, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        // Small 4x4 = 16-slot physical pool (1 pinned root + 15 LRU slots) over 4096x4096 virtual world
+        let cfg = pe_render.RvtConfig {
+            world_origin_x: 0.0f32
+            world_origin_z: 0.0f32
+            world_size_x: 512.0f32
+            world_size_z: 512.0f32
+            virtual_res: 4096u32
+            phys_pages_x: 4u32
+            phys_pages_y: 4u32
+            max_bakes_per_frame: 8u32
+            feedback_width: 16u32
+            feedback_height: 16u32
+            max_terrain_layers: 16u32
+            max_decals: 32u32
+        }
+        let stage = pe_render.RvtStage.create(mut k, cfg)?
+        let layers = pe_render.rvt_default_terrain_layers(12u32)
+        stage.set_terrain_layers(mut k, layers.view_of())?
+
+        let probe_out_buf = k.buffer(.Rest, "rvt_lru_probe_out", 128u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let probe_rb = k.buffer(.Rest, "rvt_lru_probe_rb", 128u64, gpu.BUF_MAP_READ)?
+        let vram_after_create = k.total()
+
+        let fences = Vec.new<gpu.Fence>()
+
+        // Bake pinned root fallback page on frame 0
+        let enc_init = pe_gpu_abi.CommandEncoder.new()
+        assert stage.bake_dirty_pages(mut k, mut enc_init, .None)? == 1u32
+        fences.push(k.submit(enc_init)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        // Stream 60 distinct mip-0 pages across 12 frames (5 pages/frame = 3.75x pool capacity!)
+        for f in 0u32..12u32 {
+            let reqs = Vec.with_capacity<pe_render.RvtPageRequest>(5u64)
+            for j in 0u32..5u32 {
+                let idx = f * 5u32 + j
+                reqs.push(pe_render.RvtPageRequest {
+                    vpage_x: idx % 32u32
+                    vpage_y: idx / 32u32
+                    mip: 0u32
+                })
+            }
+            let dr = stage.update_demand(reqs.view_of(), (f + 1u32).to_u64())
+            assert dr.allocated == 5u32
+            assert dr.queued_bakes == 5u32
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            assert stage.bake_dirty_pages(mut k, mut enc, .None)? == 5u32
+            fences.push(k.submit(enc)?)
+            w13_3_exec_and_check(ctx, mut k)
+        }
+
+        let st = stage.stats()
+        assert st.phys_capacity == 16u32
+        assert st.resident_count == 16u32
+        assert st.peak_resident_count == 16u32
+        assert st.total_evictions >= 45u64 // 60 streamed pages into 15 dynamic slots => 45 evictions!
+        // STRICT 0 VRAM GROWTH!
+        assert k.total() == vram_after_create
+
+        // Verify evicted cold page (0, 0) falls back seamlessly to pinned root mip,
+        // while MRU page (27, 1) (idx=59) resolves at exact mip 0!
+        // Each mip-0 page is 512 / 32 = 16 m wide.
+        let p_evicted = pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(8.0f32, 0.0f32, 8.0f32), 0u32)
+        let p_mru = pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(27.5f32 * 16.0f32, 0.0f32, 1.5f32 * 16.0f32), 0u32)
+        let enc_p = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_lookup_probe(mut k, mut enc_p, [p_evicted, p_mru], probe_out_buf)?
+        enc_p.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb, 0u32, 128u32)
+        enc_p.read_later(2101u32, probe_rb, 0u32, 128u32)
+        fences.push(k.submit(enc_p)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let pr = w13_3_take_bytes(ctx, 2101u32, 128u64)
+        let ev_valid = w13_3_read_f32_le(pr.view_of(), 44u64)
+        let ev_mip = w13_3_read_f32_le(pr.view_of(), 60u64)
+        let mru_valid = w13_3_read_f32_le(pr.view_of(), 64u64 + 44u64)
+        let mru_mip = w13_3_read_f32_le(pr.view_of(), 64u64 + 60u64)
+        assert ev_valid > 0.5f32 && ev_mip >= 4.0f32   // Evicted page falls back cleanly to root mip 5!
+        assert mru_valid > 0.5f32 && mru_mip < 0.5f32  // MRU page resolves at exact mip 0!
+
+        stage.give_back(mut k)
+        k.release_buffer(.Rest, probe_out_buf)
+        k.release_buffer(.Rest, probe_rb)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+    }
+}
+
+// ===========================================================================
+// TEST 3: Weather Ripples Propagate Outward Radially Across 20 Real GPU Frames
+//         (Monotonic Ring Radius, Stable Energy Damping, 0 NaNs!)
+// ===========================================================================
+
+priv fn w13_3_analyze_ripple_field(
+    raw_rg16f: [u8],
+    res: u32,
+    center_wtx: i32,
+    center_wtz: i32,
+    c2_eff: f64,
+) -> (f64, f64, f64, f64, u64) {
+    // Returns `(mean_ring_radius_tx, peak_ring_radius_tx, physical_hamiltonian_energy, max_abs_h, nan_count)`.
+    let row_bytes = (res * 4u32).to_u64()
+    let energy_sum = 0.0f64
+    let r_weight_sum = 0.0f64
+    let h2_sum = 0.0f64
+    let max_abs_h = 0.0f64
+    let nan_count = 0u64
+    let max_r_bins = 64u64
+    let radial_bin_e = Vec.filled<f64>(max_r_bins, 0.0f64)
+    let radial_bin_n = Vec.filled<u64>(max_r_bins, 0u64)
+    let half_i = (res / 2u32).to_i32()
+    let mask_i = (res - 1u32).to_i32()
+
+    for pz in 0u32..res {
+        let pz_u = ((pz + 1u32) & (res - 1u32)).to_u64()
+        for px in 0u32..res {
+            let off = pz.to_u64() * row_bytes + px.to_u64() * 4u64
+            let h = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, off))
+            let v = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, off + 2u64))
+            if !std.f32.is_finite(h) || !std.f32.is_finite(v) {
+                nan_count += 1u64
+                continue
+            }
+            let px_r = ((px + 1u32) & (res - 1u32)).to_u64()
+            let h_r = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, pz.to_u64() * row_bytes + px_r * 4u64))
+            let h_u = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, pz_u * row_bytes + px.to_u64() * 4u64))
+            let ah = std.f32.abs(h).to_f64()
+            if ah > max_abs_h { max_abs_h = ah }
+            let h2 = h.to_f64() * h.to_f64()
+            // Exact discrete physical wave Hamiltonian: E = 0.5 * (v^2 + c2_eff * |grad h|^2)
+            let dhx = h_r.to_f64() - h.to_f64()
+            let dhz = h_u.to_f64() - h.to_f64()
+            let e = 0.5 * (v.to_f64() * v.to_f64() + c2_eff * (dhx * dhx + dhz * dhz))
+            energy_sum += e
+
+            // Signed toroidal delta from impulse center
+            let mut_dx = (px.to_i32() - center_wtx) & mask_i
+            if mut_dx >= half_i { mut_dx -= res.to_i32() }
+            let mut_dz = (pz.to_i32() - center_wtz) & mask_i
+            if mut_dz >= half_i { mut_dz -= res.to_i32() }
+            let r = std.f64.sqrt((mut_dx * mut_dx + mut_dz * mut_dz).to_f64())
+            if h2 > 1.0e-8 {
+                r_weight_sum += r * h2
+                h2_sum += h2
+            }
+            let bin = std.f64.floor(r).to_u64()
+            if bin < max_r_bins {
+                radial_bin_e[bin] += h2
+                radial_bin_n[bin] += 1u64
+            }
+        }
+    }
+
+    let mean_r = if h2_sum > 1.0e-12 { r_weight_sum / h2_sum } else { 0.0f64 }
+    let peak_r = 0.0f64
+    let best_ring_density = 0.0f64
+    for b in 0u64..max_r_bins {
+        if radial_bin_n[b] == 0u64 { continue }
+        let dens = radial_bin_e[b] / radial_bin_n[b].to_f64()
+        if dens > best_ring_density {
+            best_ring_density = dens
+            peak_r = b.to_f64()
+        }
+    }
+    (mean_r, peak_r, energy_sum, max_abs_h, nan_count)
+}
+
+test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically across 20 frames with stable damping and 0 NaNs" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (ctx, info) = w13_3_create_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        let k = pe_render.Keeper.new(512u32, 512u32, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        let cfg = pe_render.WeatherSurfaceConfig {
+            grid_res: 512u32
+            world_extent_m: 32.0f32
+            wave_speed_mps: 2.2f32
+            wave_damping_rate: 1.8f32
+            ripple_normal_strength: 4.0f32
+        }
+        let stage = pe_render.WeatherSurfaceStage.create(mut k, cfg)?
+        let wgsl_snippet = pe_render.WeatherSurfaceStage.sample_wgsl()
+        assert wgsl_snippet.contains("fn weather_sample_surface(")
+        assert wgsl_snippet.contains("fn weather_modulate_pbr(")
+
+        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
+            .Some(k.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 6u32)?)
+        } else {
+            .None
+        }
+        let qset_id: Option<u32> = match qset_opt {
+            .Some(q) => .Some(q.id)
+            .None => .None
+        }
+        let ts_resolve = k.buffer(.Rest, "wx_ts_resolve", 64u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
+        let ts_read = k.buffer(.Rest, "wx_ts_read", 64u64, gpu.BUF_MAP_READ)?
+
+        // 512 x 512 RG16FLOAT = 1,048,576 bytes (row_bytes = 2048, aligned to 256!)
+        let rip_bytes = 512u64 * 512u64 * 4u64
+        let rip_rb = k.buffer(.Rest, "wx_rip_rb", rip_bytes, gpu.BUF_MAP_READ)?
+        let fences = Vec.new<gpu.Fence>()
+
+        // Inject a single crisp splash impulse at world (0.0, 0.0) on frame 0!
+        stage.push_impulses([pe_render.WeatherImpulseGpu.splash(0.0f32, 0.0f32, 0.14f32, 0.45f32)])
+
+        let checkpoints: [u32; 5] = [3u32, 7u32, 12u32, 16u32, 20u32]
+        let radii: [f64; 5] = [0.0; 5]
+        let energies: [f64; 5] = [0.0; 5]
+        let max_amps: [f64; 5] = [0.0; 5]
+        let weather_gpu_ms = 0.0f64
+        let cp_idx = 0u64
+
+        for step in 1u32..21u32 {
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            let use_ts: Option<u32> = if step == 10u32 { qset_id } else { .None }
+            stage.step_and_compose(
+                mut k,
+                mut enc,
+                pe_render.WeatherStepParams {
+                    focus_x: 0.0f32
+                    focus_z: 0.0f32
+                    dt_sec: 1.0f32 / 60.0f32
+                    rain_intensity: 0.0f32
+                    puddle_fill_override: 0.90f32
+                    wetness_override: 0.85f32
+                },
+                use_ts,
+            )?
+            if step == 10u32 && qset_opt is .Some(qs) {
+                enc.resolve_query_set(qs, 0u32, 6u32, ts_resolve, 0u32)
+                enc.copy_buffer_to_buffer(ts_resolve, 0u32, ts_read, 0u32, 48u32)
+                enc.read_later(3001u32, ts_read, 0u32, 48u32)
+            }
+            let do_read = cp_idx < 5u64 && step == checkpoints[cp_idx]
+            if do_read {
+                let cur_rip = stage.current_ripple_image()
+                enc.track_lease(cur_rip.lease)
+                enc.track_lease(rip_rb.lease)
+                enc.copy_image(
+                    .Image { image: cur_rip.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Texels { buffer: rip_rb.id, offset: 0u32, row_bytes: 2048u32, rows: 512u32 },
+                    [512u32, 512u32, 1u32],
+                )
+                enc.read_later(3010u32 + cp_idx.to_u32(), rip_rb, 0u32, rip_bytes.to_u32())
+            }
+            fences.push(k.submit(enc)?)
+            w13_3_exec_and_check(ctx, mut k)
+
+            if step == 10u32 && has_ts {
+                let tb = w13_3_take_bytes(ctx, 3001u32, 48u64)
+                let total_ns = 0u64
+                for pi in 0u64..3u64 {
+                    let t0 = w13_3_read_u64_le(tb.view_of(), (pi * 2u64) * 8u64)
+                    let t1 = w13_3_read_u64_le(tb.view_of(), (pi * 2u64 + 1u64) * 8u64)
+                    if t1 >= t0 { total_ns += t1 - t0 }
+                }
+                weather_gpu_ms = total_ns.to_f64() / 1.0e6
+            }
+            if do_read {
+                let rb_bytes = w13_3_take_bytes(ctx, 3010u32 + cp_idx.to_u32(), rip_bytes)
+                let (mean_r, _peak_r, energy, max_h, nans) = w13_3_analyze_ripple_field(rb_bytes.view_of(), 512u32, 0i32, 0i32, 0.22)
+                assert nans == 0u64
+                assert max_h > 1.0e-4 && max_h < 3.5
+                radii[cp_idx] = mean_r
+                energies[cp_idx] = energy
+                max_amps[cp_idx] = max_h
+                cp_idx += 1u64
+            }
+        }
+
+        // Strict monotonic radial outward expansion across all 5 checkpoints (frames 3 -> 7 -> 12 -> 16 -> 20)!
+        assert radii[0u64] > 0.5
+        assert radii[1u64] > radii[0u64] + 0.5
+        assert radii[2u64] > radii[1u64] + 0.5
+        assert radii[3u64] > radii[2u64] + 0.5
+        assert radii[4u64] > radii[3u64] + 0.5
+
+        // Strict stable energy & peak-amplitude damping (0 instability, 0 blowup, 0 NaNs)!
+        assert energies[0u64] > energies[1u64]
+        assert energies[1u64] > energies[2u64]
+        assert energies[2u64] > energies[3u64]
+        assert energies[3u64] > energies[4u64]
+        assert energies[4u64] > 1.0e-4
+        assert max_amps[0u64] > max_amps[4u64]
+
+        // Also run 5 frames of heavy stochastic rain (rain_intensity = 0.85) -> excites widespread ripples, 0 NaNs!
+        for _ in 0u32..5u32 {
+            let enc_r = pe_gpu_abi.CommandEncoder.new()
+            stage.step_and_compose(
+                mut k,
+                mut enc_r,
+                pe_render.WeatherStepParams {
+                    focus_x: 0.0f32
+                    focus_z: 0.0f32
+                    dt_sec: 1.0f32 / 60.0f32
+                    rain_intensity: 0.85f32
+                    puddle_fill_override: 0.90f32
+                    wetness_override: 0.90f32
+                },
+                .None,
+            )?
+            fences.push(k.submit(enc_r)?)
+            w13_3_exec_and_check(ctx, mut k)
+        }
+        let enc_rain_rb = pe_gpu_abi.CommandEncoder.new()
+        let cur_rip2 = stage.current_ripple_image()
+        enc_rain_rb.track_lease(cur_rip2.lease)
+        enc_rain_rb.track_lease(rip_rb.lease)
+        enc_rain_rb.copy_image(
+            .Image { image: cur_rip2.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rip_rb.id, offset: 0u32, row_bytes: 2048u32, rows: 512u32 },
+            [512u32, 512u32, 1u32],
+        )
+        enc_rain_rb.read_later(3020u32, rip_rb, 0u32, rip_bytes.to_u32())
+        fences.push(k.submit(enc_rain_rb)?)
+        w13_3_exec_and_check(ctx, mut k)
+        let rain_raw = w13_3_take_bytes(ctx, 3020u32, rip_bytes)
+        let (_, _, rain_energy, rain_max_h, rain_nans) = w13_3_analyze_ripple_field(rain_raw.view_of(), 512u32, 0i32, 0i32, 0.22)
+        assert rain_nans == 0u64
+        assert rain_energy > energies[4u64] * 2.0 // Stochastic rain injected real wave energy across the clipmap!
+        assert rain_max_h < 3.5
+
+        if std.sys.Env.var("PE_W13_WEATHER_REPORT_PATH") is .Some(rpath) && rpath.len > 0u64 {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_f64("weather_3pass_gpu_ms", weather_gpu_ms)
+            w.field_f64("r_f3_tx", radii[0u64])
+            w.field_f64("r_f7_tx", radii[1u64])
+            w.field_f64("r_f12_tx", radii[2u64])
+            w.field_f64("r_f16_tx", radii[3u64])
+            w.field_f64("r_f20_tx", radii[4u64])
+            w.field_f64("e_f3", energies[0u64])
+            w.field_f64("e_f12", energies[2u64])
+            w.field_f64("e_f20", energies[4u64])
+            w.field_f64("rain_energy", rain_energy)
+            w.end_object()
+            let _ = std.sys.Fs.write(rpath, std.bytes.of_str(w.finish())) catch { _ => () }
+        }
+
+        stage.give_back(mut k)
+        stage.give_back(mut k)
+        k.release_buffer(.Rest, ts_resolve)
+        k.release_buffer(.Rest, ts_read)
+        k.release_buffer(.Rest, rip_rb)
+        if qset_opt is .Some(qs) { k.let_go([qs.lease]) }
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+    }
+}
+
+// ===========================================================================
+// TEST 4: Persistent Footprints Across Toroidal Scroll (inc. Kilometer Scale)
+//         & Puddle Wetness Map PBR Roughness / Albedo / Normal Pixel Delta
+// ===========================================================================
+
+test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints across toroidal scroll and PBR wetness/normal delta" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (ctx, info) = w13_3_create_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let k = pe_render.Keeper.new(512u32, 512u32, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        // Zero recovery first so we verify exact toroidal footprint preservation across 10 scrolling frames!
+        let cfg = pe_render.WeatherSurfaceConfig {
+            grid_res: 512u32
+            world_extent_m: 32.0f32
+            wave_speed_mps: 2.0f32
+            wave_damping_rate: 1.5f32
+            ripple_normal_strength: 6.0f32
+            footprint_recovery_rate: 0.0f32
+            puddles_in_footprints: true
+        }
+        let stage = pe_render.WeatherSurfaceStage.create(mut k, cfg)?
+
+        let probe_count = 4u64
+        let probe_bytes = probe_count * 64u64
+        let probe_out_buf = k.buffer(.Rest, "wx_pbr_out", probe_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let probe_rb_dry = k.buffer(.Rest, "wx_pbr_dry_rb", probe_bytes, gpu.BUF_MAP_READ)?
+        let probe_rb_wet = k.buffer(.Rest, "wx_pbr_wet_rb", probe_bytes, gpu.BUF_MAP_READ)?
+        let probe_rb_km = k.buffer(.Rest, "wx_pbr_km_rb", probe_bytes, gpu.BUF_MAP_READ)?
+
+        // 512 x 512 R16FLOAT = 524,288 bytes (row_bytes = 1024, aligned to 256!)
+        let fp_bytes = 512u64 * 512u64 * 2u64
+        let fp_rb = k.buffer(.Rest, "wx_fp_rb", fp_bytes, gpu.BUF_MAP_READ)?
+        let fences = Vec.new<gpu.Fence>()
+
+        // Probes around world (2.0, 1.5):
+        //   0: center of boot footprint trough at (2.0, 1.5)
+        //   1: compression rim ridge beside boot at (2.0 + 0.30, 1.5) (radius=0.22, rim_w=0.16 -> mid-rim at 0.30m)
+        //   2: splash slope offset at (2.0 + 0.35, 1.5 + 0.15) for non-zero ripple normal tilt
+        //   3: undisturbed ground at (6.0, 5.0)
+        let base_albedo = pe_math.Vec3.new(0.62f32, 0.56f32, 0.48f32)
+        let base_rough = 0.86f32
+        let probes: [pe_render.WeatherPbrProbeInGpu; 4] = [
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(2.0f32, 0.0f32, 1.5f32), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(2.30f32, 0.0f32, 1.5f32), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(2.35f32, 0.0f32, 1.65f32), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(6.0f32, 0.0f32, 5.0f32), base_albedo, base_rough),
+        ]
+
+        // 1. Dry baseline frame -> read dry PBR probe values
+        let enc_dry = pe_gpu_abi.CommandEncoder.new()
+        stage.step_and_compose(
+            mut k,
+            mut enc_dry,
+            pe_render.WeatherStepParams {
+                focus_x: 0.0f32
+                focus_z: 0.0f32
+                rain_intensity: 0.0f32
+                puddle_fill_override: 0.0f32
+                wetness_override: 0.0f32
+            },
+            .None,
+        )?
+        stage.encode_pbr_probe(mut k, mut enc_dry, probes, probe_out_buf)?
+        enc_dry.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_dry, 0u32, probe_bytes.to_u32())
+        enc_dry.read_later(4001u32, probe_rb_dry, 0u32, probe_bytes.to_u32())
+        fences.push(k.submit(enc_dry)?)
+        w13_3_exec_and_check(ctx, mut k)
+        let dry_raw = w13_3_take_bytes(ctx, 4001u32, probe_bytes)
+
+        // 2. Stamp boot footprint at (2.0, 1.5) + tire track, then scroll camera toroidally across 10 steps (+9.5m, +7.2m)!
+        stage.push_footprints([
+            pe_render.FootprintStampGpu.boot(2.0f32, 1.35f32, 2.0f32, 1.65f32, 0.22f32, 0.11f32, 0.032f32, 0.16f32, pe_render.WEATHER_FOOTPRINT_MUD),
+            pe_render.FootprintStampGpu.tire_track(3.2f32, 0.5f32, 3.2f32, 4.0f32, 0.20f32, 0.08f32),
+        ])
+        for step in 0u32..10u32 {
+            let frac = (step + 1u32).to_f32() / 10.0f32
+            let fx = frac * 9.5f32
+            let fz = frac * 7.2f32
+            let enc_sc = pe_gpu_abi.CommandEncoder.new()
+            stage.step_and_compose(
+                mut k,
+                mut enc_sc,
+                pe_render.WeatherStepParams {
+                    focus_x: fx
+                    focus_z: fz
+                    rain_intensity: 0.0f32
+                    puddle_fill_override: 0.0f32
+                    wetness_override: 0.0f32
+                },
+                .None,
+            )?
+            fences.push(k.submit(enc_sc)?)
+            w13_3_exec_and_check(ctx, mut k)
+        }
+        assert stage.stats().total_scroll_texels > 200u64
+
+        // Read back full 512x512 R16FLOAT footprint map after 10 toroidal scrolls!
+        let enc_fp_rb = pe_gpu_abi.CommandEncoder.new()
+        let cur_fp = stage.current_footprint_image()
+        enc_fp_rb.track_lease(cur_fp.lease)
+        enc_fp_rb.track_lease(fp_rb.lease)
+        enc_fp_rb.copy_image(
+            .Image { image: cur_fp.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: fp_rb.id, offset: 0u32, row_bytes: 1024u32, rows: 512u32 },
+            [512u32, 512u32, 1u32],
+        )
+        enc_fp_rb.read_later(4002u32, fp_rb, 0u32, fp_bytes.to_u32())
+        fences.push(k.submit(enc_fp_rb)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let fp_raw = w13_3_take_bytes(ctx, 4002u32, fp_bytes)
+        let texel_m = cfg.texel_size_m()
+        let trough_px = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(2.0f32, texel_m), 512u32)
+        let trough_pz = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(1.5f32, texel_m), 512u32)
+        let rim_px = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(2.30f32, texel_m), 512u32)
+        let edge_px = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(24.0f32, texel_m), 512u32)
+        let edge_pz = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(22.0f32, texel_m), 512u32)
+
+        let trough_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + trough_px.to_u64() * 2u64))
+        let rim_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + rim_px.to_u64() * 2u64))
+        let edge_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), edge_pz.to_u64() * 1024u64 + edge_px.to_u64() * 2u64))
+
+        assert trough_disp < -0.075f32           // Persistent boot indentation preserved across 10 toroidal scrolls!
+        assert rim_disp > 0.015f32               // Displaced mud/snow compression ridge preserved cleanly!
+        assert std.f32.abs(edge_disp) < 1.0e-4f32 // Newly scrolled-in leading-edge ground cleanly cleared to 0!
+
+        // 3. Activate rain/puddle fill + splash impulse at (2.0, 1.5) -> step 4 frames -> read wet PBR probe!
+        stage.push_impulses([pe_render.WeatherImpulseGpu.splash(2.0f32, 1.5f32, 0.22f32, 1.35f32)])
+        for _ in 0u32..4u32 {
+            let enc_w = pe_gpu_abi.CommandEncoder.new()
+            stage.step_and_compose(
+                mut k,
+                mut enc_w,
+                pe_render.WeatherStepParams {
+                    focus_x: 9.5f32
+                    focus_z: 7.2f32
+                    rain_intensity: 0.70f32
+                    puddle_fill_override: 0.95f32
+                    wetness_override: 0.92f32
+                },
+                .None,
+            )?
+            fences.push(k.submit(enc_w)?)
+            w13_3_exec_and_check(ctx, mut k)
+        }
+
+        let enc_wet_p = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_pbr_probe(mut k, mut enc_wet_p, probes, probe_out_buf)?
+        enc_wet_p.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_wet, 0u32, probe_bytes.to_u32())
+        enc_wet_p.read_later(4003u32, probe_rb_wet, 0u32, probe_bytes.to_u32())
+        fences.push(k.submit(enc_wet_p)?)
+        w13_3_exec_and_check(ctx, mut k)
+        let wet_raw = w13_3_take_bytes(ctx, 4003u32, probe_bytes)
+
+        // Compare dry vs wet/puddled PBR modulation at probe 0 (inside puddled footprint!) and probe 2 (ripple wave slope!)
+        let dry_r0 = w13_3_read_f32_le(dry_raw.view_of(), 0u64)
+        let dry_rough0 = w13_3_read_f32_le(dry_raw.view_of(), 12u64)
+        let dry_refl0 = w13_3_read_f32_le(dry_raw.view_of(), 28u64)
+
+        let wet_r0 = w13_3_read_f32_le(wet_raw.view_of(), 0u64)
+        let wet_rough0 = w13_3_read_f32_le(wet_raw.view_of(), 12u64)
+        let wet_refl0 = w13_3_read_f32_le(wet_raw.view_of(), 28u64)
+        let wet_puddle0 = w13_3_read_f32_le(wet_raw.view_of(), 32u64)
+        let wet_poro0 = w13_3_read_f32_le(wet_raw.view_of(), 36u64)
+        let wet_fp0 = w13_3_read_f32_le(wet_raw.view_of(), 48u64)
+
+        let wet_nx2 = w13_3_read_f32_le(wet_raw.view_of(), 128u64 + 16u64)
+        let wet_nz2 = w13_3_read_f32_le(wet_raw.view_of(), 128u64 + 24u64)
+        let ripple_tilt2 = std.f32.sqrt(wet_nx2 * wet_nx2 + wet_nz2 * wet_nz2)
+
+        assert std.f32.abs(dry_rough0 - base_rough) < 0.02f32
+        assert dry_refl0 < 0.01f32
+        assert wet_puddle0 > 0.70f32                        // Deep puddle pooled in terrain + boot footprint!
+        assert wet_poro0 > 0.85f32                          // Porosity wetness high!
+        assert dry_rough0 - wet_rough0 > 0.60f32            // Strong puddle roughness darkening!
+        assert wet_rough0 < 0.22f32                         // Mirror-like wet puddle roughness!
+        assert wet_r0 < dry_r0 * 0.70f32                    // Porous albedo visibly darkened!
+        assert wet_refl0 > 0.55f32                          // High puddle reflectivity ready for RT reflections!
+        assert wet_fp0 < -0.06f32                           // Probe shader reads persistent footprint displacement!
+        assert ripple_tilt2 > 0.02f32                       // Analytical ripple normal tilts specular reflection normal!
+
+        // 4. Multi-kilometer toroidal coordinate test at (4096.0 m, -3072.0 m): zero detail loss 5 km from origin!
+        let km_x = 4096.0f32
+        let km_z = -3072.0f32
+        stage.push_footprints([
+            pe_render.FootprintStampGpu.boot(km_x, km_z - 0.12f32, km_x, km_z + 0.12f32, 0.20f32, 0.10f32, 0.025f32, 0.14f32, pe_render.WEATHER_FOOTPRINT_SNOW),
+        ])
+        let km_probes: [pe_render.WeatherPbrProbeInGpu; 4] = [
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(km_x, 0.0f32, km_z), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(km_x + 0.27f32, 0.0f32, km_z), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(km_x + 4.0f32, 0.0f32, km_z + 4.0f32), base_albedo, base_rough),
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), base_albedo, base_rough),
+        ]
+        let enc_km = pe_gpu_abi.CommandEncoder.new()
+        stage.step_and_compose(
+            mut k,
+            mut enc_km,
+            pe_render.WeatherStepParams {
+                focus_x: km_x
+                focus_z: km_z
+                rain_intensity: 0.0f32
+                puddle_fill_override: 0.0f32
+                wetness_override: 0.0f32
+            },
+            .None,
+        )?
+        stage.encode_pbr_probe(mut k, mut enc_km, km_probes, probe_out_buf)?
+        enc_km.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_km, 0u32, probe_bytes.to_u32())
+        enc_km.read_later(4004u32, probe_rb_km, 0u32, probe_bytes.to_u32())
+        fences.push(k.submit(enc_km)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let km_raw = w13_3_take_bytes(ctx, 4004u32, probe_bytes)
+        let km_trough = w13_3_read_f32_le(km_raw.view_of(), 48u64)
+        let km_rim = w13_3_read_f32_le(km_raw.view_of(), 64u64 + 48u64)
+        let km_outside = w13_3_read_f32_le(km_raw.view_of(), 192u64 + 56u64)
+        assert km_trough < -0.07f32     // Crisp snow footprint 5 km from origin!
+        assert km_rim > 0.01f32         // Crisp rim ridge 5 km from origin!
+        assert km_outside < 0.5f32      // Origin (0,0) properly outside 5 km clipmap window!
+
+        stage.give_back(mut k)
+        k.release_buffer(.Rest, probe_out_buf)
+        k.release_buffer(.Rest, probe_rb_dry)
+        k.release_buffer(.Rest, probe_rb_wet)
+        k.release_buffer(.Rest, probe_rb_km)
+        k.release_buffer(.Rest, fp_rb)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+    }
+}
+
+// ===========================================================================
+// TEST 5: Combined PainterExtras Integration (RvtStage + WeatherSurfaceStage
+//         on Single Keeper + Rain Accumulation + Snowfill Recovery + 0 Leaks)
+// ===========================================================================
+
+test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage co-mounted with snowfill recovery and 0 leaks" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (ctx, info) = w13_3_create_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let k = pe_render.Keeper.new(1280u32, 720u32, 512u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        let rvt = pe_render.RvtStage.create(mut k, pe_render.RvtConfig {
+            virtual_res: 8192u32
+            phys_pages_x: 8u32
+            phys_pages_y: 8u32
+            max_bakes_per_frame: 4u32
+        })?
+        let weather = pe_render.WeatherSurfaceStage.create(mut k, pe_render.WeatherSurfaceConfig {
+            grid_res: 256u32
+            world_extent_m: 16.0f32
+            footprint_recovery_rate: 0.40f32 // Accelerated wind/snowfill rate to verify recovery cleanly in 6 frames!
+        })?
+
+        let rvt_entries = rvt.painter_entries(10u32)
+        let wx_entries = weather.painter_entries(16u32)
+        assert rvt_entries.len() == 6u64 && wx_entries.len() == 4u64
+
+        let layers = pe_render.rvt_default_terrain_layers(52u32)
+        rvt.set_terrain_layers(mut k, layers.view_of())?
+        let _ = rvt.set_decals(mut k, [
+            pe_render.RvtDecalStampGpu.rect(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, pe_math.Vec3.new(0.80f32, 0.25f32, 0.15f32), 0.9f32, 0.3f32, 0.8f32, 0.1f32),
+        ])?
+        let _ = rvt.update_demand([pe_render.RvtPageRequest { vpage_x: 32u32, vpage_y: 32u32, mip: 0u32 }], 1u64)
+
+        let wx_probe_out = k.buffer(.Rest, "comb_wx_out", 64u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let wx_rb0 = k.buffer(.Rest, "comb_wx_rb0", 64u64, gpu.BUF_MAP_READ)?
+        let wx_rb1 = k.buffer(.Rest, "comb_wx_rb1", 64u64, gpu.BUF_MAP_READ)?
+        let probes: [pe_render.WeatherPbrProbeInGpu; 1] = [
+            pe_render.WeatherPbrProbeInGpu.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.75f32, 0.78f32, 0.82f32), 0.75f32),
+        ]
+
+        let fences = Vec.new<gpu.Fence>()
+
+        // Frame 1: Run RVT bake AND Weather footprint stamp + rain start in ONE shared CommandEncoder!
+        weather.push_footprints([pe_render.FootprintStampGpu.boot(0.0f32, -0.1f32, 0.0f32, 0.1f32, 0.20f32, 0.12f32, 0.02f32, 0.12f32, pe_render.WEATHER_FOOTPRINT_SNOW)])
+        let enc1 = pe_gpu_abi.CommandEncoder.new()
+        assert rvt.bake_dirty_pages(mut k, mut enc1, .None)? >= 1u32
+        weather.step_and_compose(mut k, mut enc1, pe_render.WeatherStepParams { focus_x: 0.0f32, focus_z: 0.0f32, dt_sec: 0.05f32, rain_intensity: 0.9f32 }, .None)?
+        weather.encode_pbr_probe(mut k, mut enc1, probes, wx_probe_out)?
+        enc1.copy_buffer_to_buffer(wx_probe_out, 0u32, wx_rb0, 0u32, 64u32)
+        enc1.read_later(5001u32, wx_rb0, 0u32, 64u32)
+        fences.push(k.submit(enc1)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let raw0 = w13_3_take_bytes(ctx, 5001u32, 64u64)
+        let disp0 = w13_3_read_f32_le(raw0.view_of(), 48u64)
+        assert disp0 < -0.09f32 // Deep initial snow indentation!
+
+        // Frames 2..7: Run 6 frames with wind/snowfill recovery + dynamic rain accumulation
+        for _ in 0u32..6u32 {
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            weather.step_and_compose(mut k, mut enc, pe_render.WeatherStepParams { focus_x: 0.0f32, focus_z: 0.0f32, dt_sec: 0.05f32, rain_intensity: 0.9f32 }, .None)?
+            fences.push(k.submit(enc)?)
+            w13_3_exec_and_check(ctx, mut k)
+        }
+        let enc_end = pe_gpu_abi.CommandEncoder.new()
+        weather.encode_pbr_probe(mut k, mut enc_end, probes, wx_probe_out)?
+        enc_end.copy_buffer_to_buffer(wx_probe_out, 0u32, wx_rb1, 0u32, 64u32)
+        enc_end.read_later(5002u32, wx_rb1, 0u32, 64u32)
+        fences.push(k.submit(enc_end)?)
+        w13_3_exec_and_check(ctx, mut k)
+
+        let raw1 = w13_3_take_bytes(ctx, 5002u32, 64u64)
+        let disp1 = w13_3_read_f32_le(raw1.view_of(), 48u64)
+        // Footprint filled back in smoothly toward 0 (|disp1| < |disp0|) while dynamic rain built up wetness!
+        assert disp1 > disp0 + 0.05f32 && disp1 <= 0.001f32
+        assert weather.stats().wetness_level > 0.12f32
+
+        // Teardown both co-mounted stages -> 0 validation errors, 0 leaked GPU leases!
+        rvt.give_back(mut k)
+        weather.give_back(mut k)
+        k.release_buffer(.Rest, wx_probe_out)
+        k.release_buffer(.Rest, wx_rb0)
+        k.release_buffer(.Rest, wx_rb1)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+    }
+}

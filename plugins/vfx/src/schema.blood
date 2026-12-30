@@ -244,7 +244,8 @@ pub fn VfxConfig.validate(c: VfxConfig) fails { VfxError } {
         let _ = compile_doc(doc, cook_files_new())?
     }
     if c.effect is .Some(eff) {
-        let _ = compile_doc(eff, cook_files_new())?
+        let (clean_eff, _) = extract_and_strip_gpu_sim_mask(eff)
+        let _ = compile_doc(clean_eff, cook_files_new())?
     }
     for i in 0u64..c.instances.len() { c.instances[i].validate(i)? }
 }
@@ -651,7 +652,7 @@ pub fn uses_engine_particles(proj: VfxProjectView) -> bool {
     false
 }
 
-priv fn emitter_json_from_source(id: str, src: VfxSourceComponent) -> std.json.Value {
+pub fn emitter_json_from_source(id: str, src: VfxSourceComponent) -> std.json.Value {
     let updates = Vec.new<std.json.Value>()
     if src.acceleration[0u64] != 0.0f32 || src.acceleration[1u64] != 0.0f32 || src.acceleration[2u64] != 0.0f32 {
         let u = JObj.new(); u.put("id", jstr("accel")); u.put("type", jstr("gravity")); u.put("value", jvec3(src.acceleration))
@@ -712,6 +713,7 @@ priv fn emitter_json_from_source(id: str, src: VfxSourceComponent) -> std.json.V
     em.put("id", jstr(id)); em.put("capacity", ju32(src.capacity)); em.put("space", jstr(src.space))
     em.put("spawn", spawn.build()); em.put("shape", sh.build()); em.put("init", ini.build())
     em.put("update", jlist(move updates)); em.put("render", jlist(move rl))
+    em.put("gpuSim", jbool(src.gpu_sim))
     em.build()
 }
 
@@ -762,6 +764,63 @@ pub struct ProjectVfxBundle {
     pub compiled: CompiledEffect
     pub auto_instances: Vec<VfxInstanceSpec>
     pub config_hash: [u8; 32]
+    pub gpu_sim_mask: u32 = 0u32
+}
+
+priv fn strip_emitter_gpu_sim(em: std.json.Value) -> (std.json.Value, bool) {
+    let clean = jclone(em)
+    let wants_gpu = match jget(clean, "gpuSim") {
+        .Some(v) => v.as_bool().unwrap_or(false)
+        .None => false
+    }
+    let _ = jremove(mut clean, "gpuSim")
+    (move clean, wants_gpu)
+}
+
+/// Extracts per-emitter `"gpuSim": true` flags into a 16-bit mask matching flat emitter order
+/// across both single-effect `"emitters"` and compound `"members"` documents, and strips
+/// `"gpuSim"` from the copy forwarded to the strict vfx.plan binary cooker.
+pub fn extract_and_strip_gpu_sim_mask(doc: std.json.Value) -> (std.json.Value, u32) {
+    let out = jclone(doc)
+    let mask: u32 = 0u32
+    if jget(out, "emitters") is .Some(.List { items }) {
+        let cleaned = Vec.with_capacity<std.json.Value>(items.len())
+        for i in 0u64..items.len() {
+            let (em, is_gpu) = strip_emitter_gpu_sim(items[i])
+            if is_gpu && i < PLAN_EMITTERS {
+                mask = mask | (1u32 << i.to_u32())
+            }
+            cleaned.push(move em)
+        }
+        jset(mut out, "emitters", jlist(move cleaned))
+        return (move out, mask)
+    }
+    if jget(out, "members") is .Some(.List { items }) {
+        let flat_idx: u64 = 0u64
+        let cleaned_mems = Vec.with_capacity<std.json.Value>(items.len())
+        for mi in 0u64..items.len() {
+            let mem = jclone(items[mi])
+            if jget(mem, "source") is .Some(src_val) {
+                let src_clean = jclone(src_val)
+                if jget(src_clean, "emitters") is .Some(.List { items: ems }) {
+                    let cleaned_ems = Vec.with_capacity<std.json.Value>(ems.len())
+                    for ei in 0u64..ems.len() {
+                        let (em, is_gpu) = strip_emitter_gpu_sim(ems[ei])
+                        if is_gpu && flat_idx < PLAN_EMITTERS {
+                            mask = mask | (1u32 << flat_idx.to_u32())
+                        }
+                        flat_idx += 1u64
+                        cleaned_ems.push(move em)
+                    }
+                    jset(mut src_clean, "emitters", jlist(move cleaned_ems))
+                }
+                jset(mut mem, "source", move src_clean)
+            }
+            cleaned_mems.push(move mem)
+        }
+        jset(mut out, "members", jlist(move cleaned_mems))
+    }
+    (move out, mask)
 }
 
 priv struct SynthArch {
@@ -939,13 +998,15 @@ pub fn compile_project_vfx(proj: VfxProjectView) -> ProjectVfxBundle fails { Vfx
         d.build()
     }
 
-    let compiled = compile_doc(doc, cook_files_new())?
+    let (clean_doc, gpu_sim_mask) = extract_and_strip_gpu_sim_mask(doc)
+    let compiled = compile_doc(clean_doc, cook_files_new())?
     let config_hash = compiled.hash()
     ProjectVfxBundle {
         config: move config
         compiled: move compiled
         auto_instances: move auto_instances
         config_hash
+        gpu_sim_mask
     }
 }
 
