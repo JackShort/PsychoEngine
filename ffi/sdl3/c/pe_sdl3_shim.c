@@ -270,6 +270,7 @@ void pe_sdl_quit(void) {
         free(g_rest.text);
         g_rest.text = NULL;
         SDL_Quit();
+        memset(g_pointers, 0, sizeof(g_pointers));
     }
 }
 
@@ -590,6 +591,23 @@ int32_t pe_sdl_window_set_cursor_mode(uint64_t win_id, uint32_t mode) {
         return SDL_SetWindowMouseGrab(s->win, true) ? 0 : -2;
     }
     return -1;
+}
+
+/* The system's own cursors, made when first used and kept until SDL ends. */
+static SDL_Cursor *g_pointers[PE_SDL_POINTER_NONE];
+
+int32_t pe_sdl_window_set_pointer(uint64_t win_id, uint32_t shape) {
+    static const SDL_SystemCursor own[PE_SDL_POINTER_NONE] = {
+        SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_POINTER, SDL_SYSTEM_CURSOR_TEXT,
+        SDL_SYSTEM_CURSOR_MOVE, SDL_SYSTEM_CURSOR_CROSSHAIR, SDL_SYSTEM_CURSOR_NOT_ALLOWED,
+        SDL_SYSTEM_CURSOR_WAIT, SDL_SYSTEM_CURSOR_PROGRESS, SDL_SYSTEM_CURSOR_EW_RESIZE,
+        SDL_SYSTEM_CURSOR_NS_RESIZE, SDL_SYSTEM_CURSOR_NWSE_RESIZE, SDL_SYSTEM_CURSOR_NESW_RESIZE,
+    };
+    if (!win_slot(win_id) || shape > PE_SDL_POINTER_NONE) return -1;
+    if (shape == PE_SDL_POINTER_NONE) return SDL_HideCursor() ? 0 : -2;
+    if (!g_pointers[shape]) g_pointers[shape] = SDL_CreateSystemCursor(own[shape]);
+    if (!g_pointers[shape] || !SDL_SetCursor(g_pointers[shape])) return -2;
+    return SDL_ShowCursor() ? 0 : -2;
 }
 
 int32_t pe_sdl_window_set_ime(uint64_t win_id, uint32_t enabled) {

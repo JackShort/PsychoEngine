@@ -28,6 +28,14 @@ for(const other of [{...event,isTrusted:false},{...event,pointerType:'touch'},
 }
 assert.equal(tried,0)
 assert.equal(c.read().actual,'hidden')
+// What the interface has under the mouse counts only while the cursor can be seen.
+c.point('pointer')
+assert.equal(surface.style.cursor,'none')
+c.set('visible')
+assert.equal(surface.style.cursor,'pointer')
+c.point()
+assert.equal(surface.style.cursor,'')
+c.set('captured')
 doc.defaultView.navigator.userActivation.isActive=false
 c.arm(event);c.sync(true)
 doc.defaultView.navigator.userActivation.isActive=true

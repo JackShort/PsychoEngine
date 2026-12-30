@@ -1,0 +1,71 @@
+/// The shape of the mouse over what the interface shows. The interface is one picture for a browser and
+/// for a window system, so neither can tell a button from the sky behind it. Both players ask here once
+/// a picture and set the shape themselves.
+namespace interface
+
+@derive(Copy, Eq, Show)
+pub enum PointerShape {
+    /// Whatever fits the element: a hand over what can be pressed, a beam over text that can be edited.
+    Auto
+    Arrow
+    Hand
+    Beam
+    Grab
+    Grabbing
+    Move
+    Crosshair
+    Refused
+    Wait
+    Progress
+    EastWest
+    NorthSouth
+    Falling
+    Rising
+    Nothing
+}
+
+/// The names are those of `cursor` in CSS.
+priv const SHAPES: [(PointerShape, str); 16] = [
+    (.Auto, "auto"), (.Arrow, "default"), (.Hand, "pointer"), (.Beam, "text"), (.Grab, "grab"),
+    (.Grabbing, "grabbing"), (.Move, "move"), (.Crosshair, "crosshair"), (.Refused, "not-allowed"),
+    (.Wait, "wait"), (.Progress, "progress"), (.EastWest, "ew-resize"), (.NorthSouth, "ns-resize"),
+    (.Falling, "nwse-resize"), (.Rising, "nesw-resize"), (.Nothing, "none"),
+]
+
+pub fn PointerShape.name(shape: PointerShape) -> str {
+    for i in 0u64..SHAPES.len() { if SHAPES[i].0 == shape { return SHAPES[i].1.clone() } }
+    "default"
+}
+
+fn PointerShape.parse(text: str) -> PointerShape fails { UiError } {
+    for (shape, name) in SHAPES { if name == text { return shape } }
+    fail UiError.Invalid("Unknown cursor ${text}. Use auto, default, pointer, text, grab, grabbing, move, crosshair, not-allowed, wait, progress, ew-resize, ns-resize, nwse-resize, nesw-resize or none")
+}
+
+/// What an element that names no shape gets. `.None` leaves it to the element around it.
+priv fn natural_shape(n: Node) -> Option<PointerShape> {
+    if n.disabled { return if n.action() { .Some(.Arrow) } else { .None } }
+    if n.editable() { return .Some(.Beam) }
+    let pressed = n.role == "button" || n.role == "link" || n.role == "option" || n.role == "checkbox"
+        || n.role == "tab" || n.role == "radio" || n.role == "switch" || n.role == "menuitem"
+        || n.role == "combobox" || n.role == "slider"
+    if pressed || j_has(n.props, "onPress") || j_has(n.props, "action") || j_has(n.props, "optionOf") {
+        return .Some(.Hand)
+    }
+    if n.flag("draggable") { return .Some(.Grab) }
+    .None
+}
+
+/// The shape for where the mouse is now. An element takes the shape of the one around it unless it names
+/// its own or can be used itself.
+pub fn Surface.pointer_shape(s: Surface) -> PointerShape {
+    if !s.router.input.carry.is_empty() { return .Grabbing }
+    let at = s.tree.find_index(s.router.input.hover)
+    while at is .Some(i) {
+        let own = s.tree.nodes[i].paint.cursor
+        if own != .Auto { return own }
+        if natural_shape(s.tree.nodes[i]) is .Some(shape) { return shape }
+        at = s.tree.nodes[i].parent
+    }
+    .Arrow
+}

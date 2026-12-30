@@ -340,6 +340,8 @@ Run `scripts/with-env node tests/e2e/modifier-input.mjs` to check an exported ga
 
 ### Mouse cursor and relative look
 
+A visible cursor becomes a hand over buttons, links, options, tabs, switches and sliders and over anything with `onPress`, a text beam over fields, and a grabbing hand over what can be dragged. Text and pictures inside a button count as the button, and a disabled one keeps the arrow. Choose another with the `cursor` style, which also covers the elements inside: `auto`, `default`, `pointer`, `text`, `grab`, `grabbing`, `move`, `crosshair`, `not-allowed`, `wait`, `progress`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize` or `none`. Browser and desktop players follow it.
+
 Set `controls.cursor` in the project’s gameplay controls or in `presentation.controls`. A supplied presentation map replaces the gameplay map. Inspect the compiled choice with `ui.bindings` and discover the contract with `ui.schema`.
 
 | Mode | During gameplay |

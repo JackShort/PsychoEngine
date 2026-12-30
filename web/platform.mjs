@@ -1010,6 +1010,7 @@ function feedbackReceived(packet,list){
      input.button(event.button,event.device==='mouse'?undefined:String(event.id),down,event.modifiers??0)
    }
    if(phase!=='loading')for(const c of packet.commands||[])command(c,list)
+   cursor.point(packet.cursor)
    cursorSync()
 }
 function receive({data:d}){

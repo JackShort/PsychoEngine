@@ -47,6 +47,21 @@ extern "C" {
 #define PE_SDL_CURSOR_HIDDEN   1u
 #define PE_SDL_CURSOR_CAPTURED 2u
 
+/* What a visible cursor looks like. */
+#define PE_SDL_POINTER_ARROW      0u
+#define PE_SDL_POINTER_HAND       1u
+#define PE_SDL_POINTER_BEAM       2u
+#define PE_SDL_POINTER_MOVE       3u
+#define PE_SDL_POINTER_CROSSHAIR  4u
+#define PE_SDL_POINTER_REFUSED    5u
+#define PE_SDL_POINTER_WAIT       6u
+#define PE_SDL_POINTER_PROGRESS   7u
+#define PE_SDL_POINTER_EW         8u
+#define PE_SDL_POINTER_NS         9u
+#define PE_SDL_POINTER_NWSE       10u
+#define PE_SDL_POINTER_NESW       11u
+#define PE_SDL_POINTER_NONE       12u
+
 /* Event kinds emitted by pe_sdl_poll_events. */
 #define PE_SDL_EV_NONE               0u
 #define PE_SDL_EV_QUIT               1u
@@ -279,6 +294,8 @@ int32_t  pe_sdl_window_hdr_info(uint64_t win_id, PeSdlHdrInfo *out);
 uint32_t pe_sdl_window_has_fullscreen(uint64_t win_id);
 int32_t  pe_sdl_window_set_mode(uint64_t win_id, uint32_t mode);
 int32_t  pe_sdl_window_set_cursor_mode(uint64_t win_id, uint32_t mode);
+/* One of PE_SDL_POINTER_*, only while the cursor is visible */
+int32_t  pe_sdl_window_set_pointer(uint64_t win_id, uint32_t shape);
 int32_t  pe_sdl_window_set_ime(uint64_t win_id, uint32_t enabled);
 int32_t  pe_sdl_window_set_draggable(uint64_t win_id, uint32_t enabled);
 int32_t  pe_sdl_window_set_title(uint64_t win_id, const uint8_t *title, size_t title_len);

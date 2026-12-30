@@ -891,3 +891,54 @@ test "replacement snapshot retains version, view, XR ray, pointer, serial and te
     assert (try restored.replace_with_atlas(move incompatible)).is_err()
     assert !restored.can_rollback() && restored.revision==1u32
 }
+
+// ---------------------------------------------------------------------------
+// The mouse's shape over what the interface shows
+// ---------------------------------------------------------------------------
+
+priv struct ShapeProg { closed: bool }
+
+impl UiProgram for ShapeProg {
+    fn handle(mut _p: ShapeProg, _event: std.json.Value, mut _ctx: UiContext) fails { UiError } {}
+
+    fn view(mut p: ShapeProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let on = |id: str| -> std.json.Value { j_obj_kv([("id", j_str(id))]) }
+        let inside: Vec<Piece> = [Piece.element("text", on("word"), "START", Vec.new<Piece>())]
+        let all = Vec.new<Piece>()
+        all.push(Piece.element("button", j_obj_kv([("id", j_str("go")), ("onPress", j_str("go")), ("disabled", j_bool(p.closed))]), "", move inside))
+        all.push(Piece.element("input", j_obj_kv([("id", j_str("name")), ("value", j_str("A")), ("onChange", j_str("name"))]), "", Vec.new<Piece>()))
+        for id in ["plain", "sight", "ghost"] { all.push(Piece.element("panel", on(id), "", Vec.new<Piece>())) }
+        all.push(Piece.element("panel", j_obj_kv([("id", j_str("card")), ("draggable", j_bool(true))]), "", Vec.new<Piece>()))
+        [Piece.element("screen", on("page"), "", move all)]
+    }
+}
+
+priv fn shape_over(mut s: Surface, mut p: ShapeProg, id: str) -> PointerShape fails { UiError } {
+    let at = wgi_center(s, id)
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointermove")), ("x", j_f32(at.x)), ("y", j_f32(at.y))]))?
+    s.pointer_shape()
+}
+
+test "the mouse takes the shape of what is under it" {
+    let s = Surface.new(wgi_pkg("screen{flex-direction:column;gap:10px}panel,button,input{width:100px;height:30px}#word{width:80px;height:20px}#sight{cursor:crosshair}#ghost{cursor:none}")?)
+    let p = ShapeProg { closed: false }
+    let _ = wgi_step(mut s, mut p, .Null)?
+    assert s.pointer_shape() == .Arrow
+    // A letter on a button belongs to the button.
+    assert shape_over(mut s, mut p, "go")? == .Hand && shape_over(mut s, mut p, "word")? == .Hand
+    assert shape_over(mut s, mut p, "plain")? == .Arrow
+    assert shape_over(mut s, mut p, "name")? == .Beam
+    assert shape_over(mut s, mut p, "sight")? == .Crosshair && shape_over(mut s, mut p, "ghost")? == .Nothing
+    assert shape_over(mut s, mut p, "card")? == .Grab
+    p.closed = true
+    let _ = wgi_step(mut s, mut p, .Null)?
+    assert shape_over(mut s, mut p, "word")? == .Arrow
+}
+
+test "a style names the mouse's shape as CSS does and refuses other names" {
+    for (name, shape) in [("pointer", PointerShape.Hand), ("text", .Beam), ("ew-resize", .EastWest), ("auto", .Auto)] {
+        assert PointerShape.parse(name)? == shape && shape.name() == name
+    }
+    let refused = try { let _ = PointerShape.parse("banana")?; false } catch { _ => true }
+    assert refused
+}

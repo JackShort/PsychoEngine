@@ -31,6 +31,8 @@ pub struct MouseHold {
     restore: Option<DragRestore>
     /// Ignore the second Escape delivered just after leaving mouse capture.
     released_at: Option<u64> = .None
+    /// What the cursor looks like now, while it is visible
+    drawn: Option<u32> = .None
 }
 
 pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold {
@@ -179,6 +181,8 @@ fn MouseHold.refused(mut h: MouseHold, why: str) {
 /// Applies an explicit SDL cursor mode transition (from `set_mode`, `drag`, or `end_drag`).
 pub fn MouseHold.apply_mode(mut h: MouseHold, window: u64, sdl_mode: Option<u32>) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
     let .Some(mode) = sdl_mode else { return .None }
+    // The system shows or hides the cursor anew.
+    h.drawn = .None
     if mode==pe.ffi.sdl3.CURSOR_CAPTURED { h.attempts+=1u64 }
     if h.simulated || window == 0u64 { return .None }
     if pe.ffi.sdl3.Sdl3Raw.window_set_cursor_mode(window, mode) == 0i32 { return .None }
@@ -192,6 +196,59 @@ pub fn MouseHold.apply_mode(mut h: MouseHold, window: u64, sdl_mode: Option<u32>
 /// Once a frame. Answers why the mouse cannot be had, when that is new.
 pub fn MouseHold.sync(mut h: MouseHold, window: u64, active: bool) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
     h.apply_mode(window, h.follow(active))
+}
+
+priv fn pointer_sdl(shape: interface.PointerShape) -> u32 {
+    match shape {
+        .Auto | .Arrow => pe.ffi.sdl3.POINTER_ARROW
+        .Hand => pe.ffi.sdl3.POINTER_HAND
+        .Beam => pe.ffi.sdl3.POINTER_BEAM
+        .Grab | .Grabbing | .Move => pe.ffi.sdl3.POINTER_MOVE
+        .Crosshair => pe.ffi.sdl3.POINTER_CROSSHAIR
+        .Refused => pe.ffi.sdl3.POINTER_REFUSED
+        .Wait => pe.ffi.sdl3.POINTER_WAIT
+        .Progress => pe.ffi.sdl3.POINTER_PROGRESS
+        .EastWest => pe.ffi.sdl3.POINTER_EW
+        .NorthSouth => pe.ffi.sdl3.POINTER_NS
+        .Falling => pe.ffi.sdl3.POINTER_NWSE
+        .Rising => pe.ffi.sdl3.POINTER_NESW
+        .Nothing => pe.ffi.sdl3.POINTER_NONE
+    }
+}
+
+/// What the system has to be told of the shape under the mouse, if anything.
+fn MouseHold.points(mut h: MouseHold, shape: interface.PointerShape) -> Option<u32> {
+    if h.actual_name() != "visible" { return .None }
+    let wanted = pointer_sdl(shape)
+    if h.drawn == .Some(wanted) { return .None }
+    h.drawn = .Some(wanted)
+    .Some(wanted)
+}
+
+/// Once a frame, after `sync`: the cursor takes the shape of what the interface has under it.
+fn MouseHold.point(mut h: MouseHold, window: u64, shape: interface.PointerShape) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(wanted) = h.points(shape) else { return }
+    if h.simulated || window == 0u64 { return }
+    // A system without that shape keeps the last one.
+    let _ = pe.ffi.sdl3.Sdl3Raw.window_set_pointer(window, wanted)
+}
+
+test "a visible cursor takes each new shape once and again after it was gone" {
+    provide { pe.ffi.sdl3.Sdl3Raw } {
+        let h = MouseHold.new(.Visible)
+        h.simulated = true
+        let _ = h.apply_mode(0u64, h.follow(true))
+        assert h.points(.Hand) == .Some(pe.ffi.sdl3.POINTER_HAND)
+        assert h.points(.Hand) == .None
+        assert h.points(.Auto) == .Some(pe.ffi.sdl3.POINTER_ARROW)
+        assert h.points(.Arrow) == .None
+        let _ = h.apply_mode(0u64, h.set_mode(.Hidden))
+        assert h.points(.Hand) == .None
+        let _ = h.apply_mode(0u64, h.set_mode(.Visible))
+        assert h.points(.Arrow) == .Some(pe.ffi.sdl3.POINTER_ARROW)
+        let _ = h.apply_mode(0u64, h.set_mode(.Captured))
+        assert h.points(.Beam) == .None
+    }
 }
 
 test "losing a drag can cancel it without pausing or recapturing" {

@@ -221,6 +221,7 @@ export class PlayCursor {
   #promise
   #dirty=true
   #closed=false
+  #shape='default'
   constructor(surface,{lost,report=()=>{},signal}){
     this.surface=surface
     this.doc=surface.ownerDocument
@@ -262,8 +263,7 @@ export class PlayCursor {
     },this.#rules)
     if(!plan)return
     this.#state=plan
-    const style=plan.view.actual==='visible'?'':'none'
-    if(this.surface.style.cursor!==style)this.surface.style.cursor=style
+    this.#draw()
     if(plan.exit)this.doc.exitPointerLock()
     if(plan.report)this.report(plan.report)
     if(plan.lost){this.lost(plan.lost);this.report(this.read())}
@@ -281,6 +281,12 @@ export class PlayCursor {
         this.#event('granted',{attempt})
       },reject)
     }catch(error){reject(error)}
+  }
+  // The interface is one picture for the browser, so it says itself what the mouse is over.
+  point(shape='default'){this.#shape=shape;this.#draw()}
+  #draw(){
+    const actual=this.#state?.view.actual??'visible',style=actual==='visible'?(this.#shape==='default'?'':this.#shape):'none'
+    if(this.surface.style.cursor!==style)this.surface.style.cursor=style
   }
   press(event){
     if(event.pointerType!=='mouse'||(event.type==='pointermove'&&!this.held))return
