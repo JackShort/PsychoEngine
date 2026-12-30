@@ -68,8 +68,10 @@ test('a new game that comes while a save opens stays',async()=>{
   const from=runtime.indexOf("case 'reset':"),to=runtime.indexOf("case 'progress':",from)
   assert(from>=0&&to>from)
   const w=worker(),sent=[]
+  let stops=0
   const take=vm.runInNewContext(`(async(data,id)=>{switch('reset'){${runtime.slice(from,to)}}})`,{
     saveOpening:w.opening,message:String,send:type=>sent.push(type),navigate:async go=>go({reset:seed=>w.log.push(['new game',seed])}),
+    g:{},ticks:{has_live:()=>false,stop(){stops++}},
   })
   await w.opening.start({name:'a',length:500})
   await w.run(1)
@@ -77,6 +79,7 @@ test('a new game that comes while a save opens stays',async()=>{
   await w.run()
   same(w.log,[['a',50,500],['a',74,500],['new game',7]])
   same(sent,['reset'])
+  assert.equal(stops,1,'no tick of the old game is left')
   assert.equal(w.replays[0].freed,1)
 })
 test('a save that does not fit says so once',async()=>{
