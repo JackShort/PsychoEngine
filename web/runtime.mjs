@@ -854,7 +854,11 @@ let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, l
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
-const text = data => new TextDecoder().decode(data)
+// Browser decoders reject views of shared Wasm memory. Copy only the
+// requested slice for worker strings, leaving ordinary asset bytes in place.
+const utf8Reader = new TextDecoder()
+const text = data => utf8Reader.decode(typeof SharedArrayBuffer !== 'undefined' &&
+  data.buffer instanceof SharedArrayBuffer ? data.slice() : data)
 const message = e => String(e?.message || e)
 const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))

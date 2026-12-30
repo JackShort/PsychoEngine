@@ -19,6 +19,35 @@ function encodeStandalone(plain) {
   })
 }
 
+test('worker text reads short and expanded replies from a shared Wasm heap',()=>{
+  const source=fs.readFileSync(path.resolve('web/runtime.mjs'),'utf8')
+  const strings=source.slice(source.indexOf('const now = () => performance.now()'),source.indexOf('const message = e =>'))
+  const reader=source.slice(source.indexOf('function readWasmOutString('),source.indexOf('function disposeAutoVideos()'))
+  // Node accepts shared views where the browser's Encoding API rejects them.
+  let received
+  class BrowserDecoder extends TextDecoder {
+    decode(view){
+      assert.ok(!(view.buffer instanceof SharedArrayBuffer),'shared text passed to browser decoder')
+      received=view
+      return super.decode(view)
+    }
+  }
+  const {text,read}=new Function('TextDecoder',strings+reader+';return {text,read:readWasmOutString}')(BrowserDecoder)
+  const bytes=new TextEncoder().encode('café → 🐴')
+  const memory=new WebAssembly.Memory({initial:1,maximum:1,shared:true})
+  const write=(_,at,n)=>{
+    new Uint8Array(memory.buffer,at,n).set(bytes.subarray(0,n))
+    return bytes.length
+  }
+  const ex={memory,blood_alloc:n=>n<8?32:128,blood_free(){},value:write,again:write}
+  for(const capacity of [64,4]){
+    assert.equal(read(ex,'value','again',1n,capacity),'café → 🐴')
+    assert.equal(received.buffer.byteLength,bytes.length)
+  }
+  assert.equal(text(bytes),'café → 🐴')
+  assert.equal(received,bytes)
+})
+
 function loadRuntimeHelpers(baseUrl, manifest, fetchImpl, entries=[], decoderFetch) {
   const runtimeSource = fs.readFileSync(path.resolve('web/runtime.mjs'), 'utf8')
   const startIdx = runtimeSource.indexOf('let explicitTransfer')
