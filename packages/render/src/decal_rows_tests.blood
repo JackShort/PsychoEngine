@@ -588,6 +588,37 @@ test "packed writer keeps every contributing decal in order over fine, middle an
     assert card.view_of()[DECAL_ROWS_AT * 4u64..] == std.pod.vec_as_bytes(g.rows)
 }
 
+test "packed writer subdivides broad rigid projectors only near the origin" {
+    let g = GroundDecals.new(false)
+    let f = FrameBlock.new()
+    let marks = [mark_at(i, 2.0f32, 2.0f32, 1.0f32) for i in 0u32..48u32]
+    for i in 0u64..48u64 {
+        marks[i].size = pe_math.vec3(3.375f32, 0.16f32, 0.8f32)
+        marks[i].rotation = pe_math.Quat.from_rotation_y(i.to_f32() * 0.01f32 - 0.24f32)
+        marks[i].paint.pooled = true
+        if i >= 32u64 {
+            if i < 36u64 { marks[i].size.x = 4.01f32 }
+            else if i < 40u64 { marks[i].size.y = 0.10f32 }
+            else if i < 44u64 { marks[i].size.y = 0.125f32 }
+            else { marks[i].translation.y = 129.0f32 }
+        }
+    }
+    assert update_plain(mut g, 0.0f32, 0.0f32, [], marks, 200.0f32)
+    g.enter(mut f)
+    assert f.read_word(OFF_FRAME_DECAL) == 3u32
+    assert near_candidates(g, f, pe_math.vec3(3.95f32, 0.0f32, 3.95f32)) == [i for i in 32u64..48u64]
+    for iz in 0u64..41u64 {
+        for ix in 0u64..41u64 {
+            let p = pe_math.vec3(ix.to_f32() * 0.1f32, 0.0f32, iz.to_f32() * 0.1f32)
+            let broad = decals_at(g, p.x, p.z)
+            let fine = near_candidates(g, f, p)
+            let a = [i for i in broad if inside_box(g, i, p)]
+            let b = [i for i in fine if inside_box(g, i, p)]
+            assert a == b
+        }
+    }
+}
+
 test "packed writer preserves the old list on fine decal pool pressure or compact overflow" {
     let marks = [mark_at(i, 1.0f32, 1.0f32, if i < 3200u32 { 0.003f32 } else { 0.1f32 }) for i in 0u32..4000u32]
     for compact in [false, true] {
