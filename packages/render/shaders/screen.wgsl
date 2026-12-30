@@ -897,17 +897,32 @@ fn compose_atmosphere_w12(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:
    let solid=z>0.;
    if solid{
       c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,seen);
-      if w12_compose_u.x>0.{
-         let ml=max(textureSampleLevel(w12_megalights_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
-         c+=ml*(w12_compose_u.x*seen);
-      }
-      if w12_compose_u.y>0.{
-         let gi=max(textureSampleLevel(w12_restir_gi_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+      if (w12_compose_u.x>0.)||(w12_compose_u.y>0.){
+         // Pre-fog attenuation: MegaLights & ReSTIR GI evaluate un-fogged surface radiance,
+         // so attenuate by aerial_transmittance so distant fogged surfaces never glow through fog,
+         // and preserve top-layer clearcoat dielectric Fresnel energy conservation.
+         let through=aerial_transmittance(f.eye.xyz,p,d);
          let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
-         if ind.valid&&w12_compose_u.w>.5{
-            c=max(vec3f(0.),c-ind.gi_fwd*ind.diffuse_tint*(w12_compose_u.w*seen));
+         var coat_trans=vec3f(1.);
+         if ind.valid{
+            let inv_t=1./max(through,1e-4);
+            let un_dt=clamp(ind.diffuse_tint*inv_t,vec3f(0.),vec3f(1.));
+            let un_sw=clamp(ind.spec_weight*inv_t,vec3f(0.),vec3f(.96));
+            let dielec_share=sat(luma(un_dt)*4.);
+            let coat_f=clamp(un_sw-vec3f(.04),vec3f(0.),vec3f(.92))*dielec_share;
+            coat_trans=clamp(vec3f(1.)-coat_f,vec3f(.04),vec3f(1.));
          }
-         c+=gi*(w12_compose_u.y*seen);
+         if w12_compose_u.x>0.{
+            let ml=max(textureSampleLevel(w12_megalights_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+            c+=ml*coat_trans*(w12_compose_u.x*seen*through);
+         }
+         if w12_compose_u.y>0.{
+            let gi=max(textureSampleLevel(w12_restir_gi_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+            if ind.valid&&ind.gi_ok&&(w12_compose_u.w>0.){
+               c=max(vec3f(0.),c-ind.gi_fwd*(w12_compose_u.w*seen));
+            }
+            c+=gi*coat_trans*(w12_compose_u.y*seen*through);
+         }
       }
    }
    return compose_atmosphere_w12(c,uv,ray,d,solid,v.pos.xy,veil,w12_compose_u.z>.5);

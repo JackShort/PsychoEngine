@@ -274,3 +274,125 @@ test "vis_material_bin: all 7 SubstrateBinClass bins active simultaneously with 
     }
     assert total == 256u32
 }
+
+test "vis_material_bin: W12C-2 Bug #2 Metal 48-texture compute limit clamped in both create_live and create_deferred with 0 leaks" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 64u32, 1202u64)
+    dev.set_features(pe_gpu_abi.FEAT_BINDLESS_TEXTURES | pe_gpu_abi.FEAT_SUBGROUPS)
+    dev.set_max_bindless_textures(48u32)
+
+    // 1. `create_live` with `plugin_frame_layout()` (6 sampled textures) + 2 vis gbuf textures = 8 reserved -> <= 40 bindless (8 + 40 = 48 <= 48!)
+    let pfl = plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let live_pipe = MaterialBinnedVisResolve.create_live(mut dev, 128u32, 64u32, 32u32, 48u32, .Some(pfl)) catch { _ => { assert false; return } }
+    assert live_pipe.bindless_enabled
+    assert live_pipe.bindless_slots == 40u32
+    assert live_pipe.bindless_slots + 8u32 <= 48u32
+    live_pipe.retire(mut dev)
+    assert dev.retire_resource(pfl.lease)
+
+    // 2. `create_live` with `.None` (internally creates `plugin_frame_layout()` with 6 sampled textures) -> <= 40 bindless!
+    let live_default = MaterialBinnedVisResolve.create_live(mut dev, 128u32, 64u32, 32u32, 48u32, .None) catch { _ => { assert false; return } }
+    assert live_default.bindless_enabled
+    assert live_default.bindless_slots == 40u32
+    live_default.retire(mut dev)
+
+    // 3. `create_deferred` reserves 5 sampled textures (`df_material_map`, `df_materials_rgb`, `df_materials_orm`, `vis_gbuf0`, `vis_gbuf1`) -> 43 <= 44 (5 + 43 = 48 <= 48!)
+    let full_sig = Signals { normals: true, ids: true, material_ids: true, scatter: true, feedback: true, indirect: true, glossy: true }
+    let df_pipe = MaterialBinnedVisResolve.create_deferred(mut dev, 128u32, 64u32, 32u32, full_sig, true, 48u32) catch { _ => { assert false; return } }
+    assert df_pipe.bindless_enabled
+    assert df_pipe.bindless_slots == 43u32
+    assert df_pipe.bindless_slots <= 44u32
+    assert df_pipe.bindless_slots + 5u32 <= 48u32
+    df_pipe.retire(mut dev)
+
+    assert dev.leases.live_count() == 0u64 && dev.leases.retired_count() == 0u64
+}
+
+test "vis_material_bin: W12C-2 deferred + resolve + light + screen WGSL pass all browser lints and restore full forward parity" {
+    // 1. Verify `vis_bin_classify_gbuf_wgsl` (portable & subgroups)
+    let cls_g_port = vis_bin_classify_gbuf_wgsl(false)
+    let cls_g_sg = vis_bin_classify_gbuf_wgsl(true)
+    verify_linked_wgsl_module("vis_bin_classify_gbuf_portable", cls_g_port, ["vis_bin_count_gbuf", "vis_bin_scatter_gbuf"])
+    verify_linked_wgsl_module("vis_bin_classify_gbuf_subgroups", cls_g_sg, ["vis_bin_count_gbuf", "vis_bin_scatter_gbuf"])
+
+    // 2. Verify `vis_gbuf_resolve_live_wgsl` (portable & 43-slot bindless)
+    let res_entries: [str; 7] = [
+        "vis_gbuf_resolve_simple_opaque",
+        "vis_gbuf_resolve_aniso_coat",
+        "vis_gbuf_resolve_subsurface",
+        "vis_gbuf_resolve_thin_film_fuzz",
+        "vis_gbuf_resolve_multi_layer_complex",
+        "vis_gbuf_resolve_hair_eye",
+        "vis_gbuf_resolve_emissive_only",
+    ]
+    let res0 = vis_gbuf_resolve_live_wgsl(0u32) catch { _ => { assert false; return } }
+    let res43 = vis_gbuf_resolve_live_wgsl(43u32) catch { _ => { assert false; return } }
+    verify_linked_wgsl_module("vis_gbuf_resolve_live_0", res0, res_entries)
+    verify_linked_wgsl_module("vis_gbuf_resolve_live_43", res43, res_entries)
+    // Verify missing-tangent cotangent frame uses actual `(ds, dt)`, restores `spec_var`, and separates coat/irid into `gbuf_ext_out`
+    assert res0.contains("let t_v = a * ds.x + b * dt.x;")
+    assert res0.contains("let b_v = a * ds.y + b * dt.y;")
+    assert res0.contains("let spec_var = geom_var + nrm_var;")
+    assert res0.contains("gbuf_ext_out[eidx] = ext_in;")
+    assert res0.contains("extra_w = (coat.coat_ior_u8 & 255u) | ((coat.coat_n_scale_u8 & 255u) << 8u);")
+    assert res0.contains("fn df_surface_detail(")
+    assert res0.contains("fn df_decals_model(")
+    assert res0.contains("fn df_skin_pores(")
+    assert res0.contains("fn df_fibre_axis(")
+    assert res0.contains("DF_GBUF_LIGHTMAPPED")
+    assert res0.contains("DF_GBUF_CONDUCTS")
+
+    // 3. Verify `deferred_link_wgsl` across default, full-signals (zero-init DfPixel tags!), VSM, and stripped permutations
+    let df_entries: [str; 9] = [
+        "deferred_vis_models_vs",
+        "deferred_vis_models_fs",
+        "deferred_scenery_vs",
+        "deferred_scenery_fs",
+        "deferred_sun_csm_vsm",
+        "deferred_lamps_mapped",
+        "deferred_lamps_ris",
+        "deferred_reflections",
+        "deferred_gi_ibl",
+    ]
+    let sig_full = Signals { normals: true, ids: true, material_ids: true, scatter: true, feedback: true, indirect: true, glossy: true }
+    let sig_strip = Signals { strip_lamps: true, strip_traces: true, strip_soft_shadows: true, indirect: true }
+    let df_def = deferred_link_wgsl(Signals {}, false) catch { _ => { assert false; return } }
+    let df_full = deferred_link_wgsl(sig_full, true) catch { _ => { assert false; return } }
+    let df_strip = deferred_link_wgsl(sig_strip, false) catch { _ => { assert false; return } }
+    verify_linked_wgsl_module("deferred_light_default", df_def, df_entries)
+    verify_linked_wgsl_module("deferred_light_full_vsm", df_full, df_entries)
+    verify_linked_wgsl_module("deferred_light_stripped", df_strip, df_entries)
+
+    // Verify `DfPixel` zero-initializes tag targets & restores all 11 forward shading terms
+    assert df_full.contains("o.objectTag = 0u;")
+    assert df_full.contains("o.materialId = 0u;")
+    assert df_full.contains("o.tileRequest = 0u;")
+    assert df_def.contains("let coat_n = select(n, normalize(mix(gn, n, coat_n_scale) + vec3f(1e-20)), has_coat);")
+    assert df_def.contains("df_hit_umbra(p, n)")
+    assert df_def.contains("df_hit_lamps(p, n)")
+    assert df_def.contains("df_lamp_map_in_bounds(")
+    assert df_strip.contains("fn df_hit_lamps(p: vec3f, n: vec3f) -> vec3f {return vec3f(0.0);}")
+    assert df_def.contains("df_flesh_diffuse")
+    assert df_def.contains("df_charlie_brdf")
+    assert df_def.contains("df_gloss_lobe_mk")
+    assert df_def.contains("df_fibre(")
+    assert df_def.contains("df_sun_wrap")
+    assert df_def.contains("DF_THIN_BOTH")
+    assert df_def.contains("df_bend_stir")
+    assert df_def.contains("motion_w = -1.0 - motion_w;")
+    assert df_def.contains("1.0 - metal * select(0.698, 1.0, conducts)")
+
+    // 4. Verify MegaLights translucency/water exemption (`light.wgsl`) & pre-fog attenuation (`screen.wgsl`)
+    assert WGSL_LIGHT.contains("const LAMP_ALLOW_MEGA:u32=64u;")
+    assert WGSL_LIGHT.contains("&&(!on_glass)")
+    assert WGSL_LIGHT.contains("fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,LAMP_ALLOW_MEGA);}")
+    assert find_wgsl_hidden_builtins(WGSL_LIGHT).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_LIGHT).is_empty()
+    assert find_wgsl_lost_stores(WGSL_LIGHT).is_empty()
+
+    assert WGSL_SCREEN.contains("let through=aerial_transmittance(f.eye.xyz,p,d);")
+    assert WGSL_SCREEN.contains("c+=ml*coat_trans*(w12_compose_u.x*seen*through);")
+    assert WGSL_SCREEN.contains("c+=gi*coat_trans*(w12_compose_u.y*seen*through);")
+    assert find_wgsl_hidden_builtins(WGSL_SCREEN).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_SCREEN).is_empty()
+    assert find_wgsl_lost_stores(WGSL_SCREEN).is_empty()
+}
