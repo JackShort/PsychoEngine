@@ -1,7 +1,7 @@
 import '../runtime/display-player.mjs'
 // Test stale grant, rapid mode changes and ownership without browser privileges.
 import assert from 'node:assert/strict'
-import {PlayCursor} from '../../web/input.mjs'
+import {PlayCursor,lookUnderMouse} from '../../web/input.mjs'
 const doc=Object.assign(new EventTarget(),{
   defaultView:{navigator:{userActivation:{isActive:true}}},
   pointerLockElement:null,
@@ -265,3 +265,15 @@ for(const [units,delta,want] of [[0,-0.25,-0.25],[1,2,200],[2,-1,-480]]){
 assert.equal(pageRules('mouseBinding','',{button:2}),null)
 assert.deepEqual(pageRules('mouseBinding','',{button:2,shift:true}),{bind:'Shift+Mouse2'})
 console.log('Deferred grants, mouse chords, modified bindings and wheel units passed')
+// The first event of a mouse changes the hidden node once, and a finger never does.
+{
+  const page=new EventTarget(),sizes=[]
+  const node={style:{set height(v){sizes.push(v)}}}
+  const send=(type,pointerType)=>page.dispatchEvent(Object.assign(new Event(type),{pointerType}))
+  lookUnderMouse(page,node)
+  send('pointerdown','touch')
+  assert.deepEqual(sizes,[])
+  send('pointermove','mouse')
+  send('pointerdown','mouse')
+  assert.deepEqual(sizes,['2px'])
+}

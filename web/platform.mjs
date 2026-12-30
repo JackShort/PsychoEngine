@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,keyFlags,pointerFlags,wheelDelta} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,keyFlags,pointerFlags,wheelDelta,lookUnderMouse} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
@@ -10,6 +10,7 @@ import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} fro
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),shown=new ShownCanvas(surface),startup=byId('startup'),mirror=byId('semantics')
 const loadingText=startup.textContent
+lookUnderMouse(globalThis,mirror.parentElement)
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
 const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
 function preference(key){

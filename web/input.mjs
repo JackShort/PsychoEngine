@@ -329,3 +329,20 @@ export class XrInput {
     return out.sample
   }
 }
+
+/**
+ * Chrome on macOS stops the page for 30 to 45 ms, once, when it first looks
+ * again at what lies under a resting mouse. It does so in the first frame after
+ * a change of layout, which used to be the one where the opening menu gives way
+ * to the game. With the first mouse event `node` gets another size, so that
+ * the wait falls into the menu or into loading. No player sees `node`.
+ */
+export function lookUnderMouse(page,node){
+  const types=['pointermove','pointerdown'],first={capture:true}
+  const begin=e=>{
+    if(e.pointerType!=='mouse')return
+    for(const type of types)page.removeEventListener(type,begin,first)
+    node.style.height='2px'
+  }
+  for(const type of types)page.addEventListener(type,begin,first)
+}
