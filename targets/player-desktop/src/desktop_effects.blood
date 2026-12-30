@@ -97,6 +97,9 @@ struct DesktopEffects {
     photoreal_bloom: pe_photoreal.PhotorealBloomExt = pe_photoreal.PhotorealBloomExt {}
     photoreal_sss: pe_photoreal.PhotorealSubsurfaceExt = pe_photoreal.PhotorealSubsurfaceExt {}
     // #endif pe-photoreal
+    // #if pe-vsm
+    vsm: pe_vsm.VsmShadowProvider = pe_vsm.VsmShadowProvider.dormant()
+    // #endif pe-vsm
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -213,6 +216,9 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     pe_plugin.BloomExtension.retire(mut e.photoreal_bloom, mut d)
     pe_plugin.SubsurfaceExtension.retire(mut e.photoreal_sss, mut d)
     // #endif pe-photoreal
+    // #if pe-vsm
+    pe_plugin.ShadowProvider.retire(mut e.vsm, mut d)
+    // #endif pe-vsm
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -626,10 +632,56 @@ fn DesktopEffects.draw_picture(
     project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
     e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64, project)?
+    // #if pe-vsm
+    e.vsm.prepare_from_painter(mut k.dev, mut painter, picture)
+    if e.vsm.enabled { e.active = true }
+    // #endif pe-vsm
     // #if pe-atmosphere
     painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
     // #endif pe-atmosphere
     if !e.active { return painter.next(mut k, picture, onset) }
+    // #if pe-vsm
+    if e.vsm.enabled {
+        // #if pe-photoreal
+        if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+            let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+            let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+            let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: move vsm_ext
+                bloom: move bloom_ext
+                subsurface: move sss_ext
+                lighting: pe_plugin.NoLightingExtension {}
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.vsm = move ext.shadow
+            e.photoreal_bloom = move ext.bloom
+            e.photoreal_sss = move ext.subsurface
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-photoreal
+        let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+        let ext = pe_vsm.vsm_extensions(move vsm_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.vsm = move ext.shadow
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-vsm
     // #if pe-photoreal
     if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
         let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())

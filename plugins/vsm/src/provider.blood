@@ -1,0 +1,363 @@
+/// `VsmShadowProvider`: Pure-Venom implementation of `pe_plugin.ShadowProvider` wrapping
+/// `VsmLiveStage` (16k² Virtual Shadow Maps + 128×128 physical `Depth32Float` page pool +
+/// dual static/dynamic caching + 7-level SPD HPB caster culling + real-mesh depth rasterization).
+///
+/// - Strictly O(1) dormant (`is_active() == false`, `0` GPU allocs, `0` shaders compiled,
+///   returns `.None` from `forward_bindings` and `.FallbackCsm` from `encode_shadows`) when
+///   `ShadowMode.Csm` / disabled.
+/// - Lazily creates GPU resources ONLY on first active frame, supplies the 5 forward shadow-map
+///   bindings (`@group(0) @binding(64..68)`) via `pe_plugin.ShadowForwardBindings` so forward &
+///   deferred shaders sample the 16k² VSM clipmaps identically to before.
+/// - Automatically rebinds screen depth on viewport resize, supports quality-tier & config
+///   overrides, and releases 100% of GPU leases idempotently in `retire(mut dev)`.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vsm
+
+priv fn vsm_tier_from_ordinal(ord: u32) -> pe_render.QualityTier {
+    match ord {
+        0u32 => .Mobile
+        1u32 => .Compact
+        2u32 => .Standard
+        3u32 => .High
+        _    => .Ultra
+    }
+}
+
+/// Plugin-owned 16k² Virtual Shadow Map shadow provider plugged behind `pe_plugin.ShadowProvider`.
+pub struct VsmShadowProvider {
+    pub enabled: bool = false
+    pub tier: pe_render.QualityTier = .Standard
+    pub config_override: Option<VsmQualityConfig> = .None
+    pub max_casters: u32 = 4096u32
+    pub max_page_draws: u32 = VSM_MAX_PAGE_DRAWS_DEFAULT
+    pub subgroups_override: Option<bool> = .None
+    stage: Option<VsmLiveStage> = .None
+    staged_casters: Vec<VsmCasterBox> = []
+    staged_lamps: Vec<art.RadianceLight> = []
+    staged_tri_verts: Vec<[f32; 3]> = []
+    staged_lens: Option<pe_render.Lens> = .None
+    staged_sun_dir: Option<pe_math.Vec3> = .None
+    has_staged_scene: bool = false
+    pub last_used: bool = false
+}
+
+/// Constructs a strictly dormant `VsmShadowProvider` (`is_active() == false`, 0 GPU allocs).
+pub fn VsmShadowProvider.dormant() -> VsmShadowProvider {
+    VsmShadowProvider {}
+}
+
+/// Constructs a provider enabled when `mode == .Vsm` (dormant when `.Csm`).
+pub fn VsmShadowProvider.from_mode(
+    mode: world.ShadowMode,
+    tier: pe_render.QualityTier = .Standard,
+) -> VsmShadowProvider {
+    VsmShadowProvider {
+        enabled: mode == .Vsm
+        tier
+    }
+}
+
+/// Constructs a provider driven by `pe_render.RenderToggles.vsm`.
+pub fn VsmShadowProvider.from_toggles(
+    toggles: pe_render.RenderToggles,
+    tier: pe_render.QualityTier = .Standard,
+) -> VsmShadowProvider {
+    VsmShadowProvider {
+        enabled: toggles.vsm
+        tier
+    }
+}
+
+/// Constructs a provider with an explicit `VsmQualityConfig` override.
+pub fn VsmShadowProvider.with_config(
+    cfg: VsmQualityConfig,
+    enabled: bool = true,
+) -> VsmShadowProvider {
+    VsmShadowProvider {
+        enabled
+        config_override: .Some(cfg)
+    }
+}
+
+/// Synchronizes enabled state; disabling immediately retires all VSM GPU resources (0 retained leases).
+pub fn VsmShadowProvider.sync_enabled(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    enabled: bool,
+) {
+    p.enabled = enabled
+    if !enabled {
+        pe_plugin.ShadowProvider.retire(mut p, mut dev)
+    }
+}
+
+/// Switches between `.Csm` (dormant, releases GPU resources immediately) and `.Vsm` (active).
+pub fn VsmShadowProvider.set_mode(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mode: world.ShadowMode,
+) {
+    p.sync_enabled(mut dev, mode == .Vsm)
+}
+
+/// Updates the `VsmQualityConfig` override (`.None` selects `VsmQualityConfig.for_tier(tier)`).
+/// Retires any existing GPU pool immediately so the new dimensions allocate lazily on next draw.
+pub fn VsmShadowProvider.set_config(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    cfg: Option<VsmQualityConfig>,
+) {
+    if p.config_override == cfg { return }
+    p.config_override = cfg
+    pe_plugin.ShadowProvider.retire(mut p, mut dev)
+}
+
+/// Updates the quality tier used when `config_override` is `.None`.
+pub fn VsmShadowProvider.set_tier(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    tier: pe_render.QualityTier,
+) {
+    if p.tier == tier { return }
+    p.tier = tier
+    if p.config_override is .None {
+        pe_plugin.ShadowProvider.retire(mut p, mut dev)
+    }
+}
+
+/// Whether GPU VSM buffers/pipelines are currently resident (`false` when dormant).
+@inline
+pub fn VsmShadowProvider.has_gpu(p: view VsmShadowProvider) -> bool {
+    !(p.stage is .None)
+}
+
+/// Whether 16k² VSM executed on the last frame.
+@inline
+pub fn VsmShadowProvider.uses_vsm(p: view VsmShadowProvider) -> bool {
+    p.enabled && !(p.stage is .None) && p.last_used
+}
+
+/// Latest live VSM telemetry snapshot when GPU resources are resident.
+pub fn VsmShadowProvider.stats(p: view VsmShadowProvider) -> Option<VsmLiveStats> {
+    match p.stage {
+        .Some(st) => .Some(st.stats())
+        .None => .None
+    }
+}
+
+/// Stages custom world-space caster AABBs, optional real-mesh triangle vertices, local lamps,
+/// and lens/sun metadata for standalone callers not using `prepare_from_painter`.
+pub fn VsmShadowProvider.stage_scene_inputs(
+    mut p: VsmShadowProvider,
+    casters: [VsmCasterBox],
+    tri_verts: [[f32; 3]] = [],
+    lamps: [art.RadianceLight] = [],
+    lens: Option<pe_render.Lens> = .None,
+    sun_dir: Option<pe_math.Vec3> = .None,
+) {
+    p.staged_casters.clear()
+    for i in 0u64..casters.len() { p.staged_casters.push(casters[i]) }
+    p.staged_tri_verts.clear()
+    for i in 0u64..tri_verts.len() { p.staged_tri_verts.push(tri_verts[i]) }
+    p.staged_lamps.clear()
+    for i in 0u64..lamps.len() { p.staged_lamps.push(lamps[i]) }
+    p.staged_lens = lens
+    p.staged_sun_dir = sun_dir
+    p.has_staged_scene = true
+}
+
+/// Synchronizes enabled state and extracts live scene shadow casters, real-mesh triangle vertices,
+/// local lamps, and lens from `Painter` + `Picture`.
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when `shadow_mode != .Vsm`
+/// and `render_toggles().vsm == false`.
+pub fn VsmShadowProvider.prepare_from_painter(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mut painter: pe_render.Painter,
+    picture: pe_render.Picture,
+) {
+    let want = painter.shadow_mode() == .Vsm || painter.render_toggles().vsm
+    if !want {
+        if p.enabled || p.has_gpu() {
+            p.sync_enabled(mut dev, false)
+        }
+        p.last_used = false
+        return
+    }
+    p.enabled = true
+    if p.tier != picture.tier && p.config_override is .None {
+        p.set_tier(mut dev, picture.tier)
+    } else {
+        p.tier = picture.tier
+    }
+
+    // 1. Ensure Painter's unified real-scene geometry cache is up to date & copy triangle verts.
+    painter.prepare_shadow_scene_cache(picture)
+    p.staged_tri_verts.clear()
+    {
+        let verts: view Vec<[f32; 3]> = painter.shadow_caster_verts()
+        for i in 0u64..verts.len() {
+            p.staged_tri_verts.push(verts[i])
+        }
+    }
+
+    // 2. Collect static & dynamic shadow-caster world AABBs.
+    let (statics, dynamics) = painter.collect_shadow_casters(picture)
+    p.staged_casters = vsm_casters_from_boxes(statics.view_of(), dynamics.view_of())
+
+    // 3. Collect local lamp rows for spot/point VSM local views.
+    p.staged_lamps.clear()
+    for i in 0u64..picture.lamps.len() {
+        p.staged_lamps.push(picture.lamps[i].light)
+    }
+
+    let drawn = painter.drawn_size()
+    p.staged_lens = .Some(pe_render.Lens { width: drawn[0u64], height: drawn[1u64], ..picture.lens })
+    p.staged_sun_dir = .Some(picture.sky.sun.truncate())
+    p.has_staged_scene = true
+}
+
+/// Convenience `Keeper` teardown helper forwarding to `pe_plugin.ShadowProvider.retire`.
+pub fn VsmShadowProvider.give_back(mut p: VsmShadowProvider, mut k: pe_render.Keeper) {
+    pe_plugin.ShadowProvider.retire(mut p, mut k.dev)
+}
+
+priv fn VsmShadowProvider.ensure_stage(
+    mut p: VsmShadowProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    depth_view_id: u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if !(p.stage is .None) { return true }
+    if depth_view_id == 0u32 { return false }
+    let cfg = p.config_override ?? VsmQualityConfig.for_tier(p.tier)
+    let made = VsmLiveStage.create_on_device(
+        mut dev, cfg, depth_view_id, p.max_casters, p.max_page_draws, p.subgroups_override,
+    ) catch {
+        pe_render.ShaderError.Mark { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+        err => fail err
+    }
+    p.stage = .Some(move made)
+    true
+}
+
+impl pe_plugin.ShadowProvider for VsmShadowProvider {
+    fn is_active(p: VsmShadowProvider) -> bool {
+        p.enabled
+    }
+
+    fn forward_bindings(
+        mut p: VsmShadowProvider,
+        view: pe_plugin.SceneRenderView,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<pe_plugin.ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        if !p.enabled {
+            if p.has_gpu() { pe_plugin.ShadowProvider.retire(mut p, mut dev) }
+            return .None
+        }
+        if view.depth_view == 0u32 { return .None }
+        if !p.ensure_stage(mut dev, view.depth_view)? { return .None }
+        match p.stage {
+            .Some(st) => .Some(st.forward_bindings())
+            .None => .None
+        }
+    }
+
+    fn encode_shadows(
+        mut p: VsmShadowProvider,
+        view: pe_plugin.SceneRenderView,
+        input: pe_plugin.ShadowPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_used = false
+        if !p.enabled {
+            if p.has_gpu() { pe_plugin.ShadowProvider.retire(mut p, mut dev) }
+            return .FallbackCsm
+        }
+        if input.depth_view == 0u32 || input.drawn[0u64] == 0u32 || input.drawn[1u64] == 0u32 {
+            return .FallbackCsm
+        }
+        if !p.has_staged_scene && p.config_override is .None {
+            let input_tier = vsm_tier_from_ordinal(view.tier_ordinal)
+            if p.stage is .None {
+                p.tier = input_tier
+            }
+        }
+        if !p.ensure_stage(mut dev, input.depth_view)? {
+            return .FallbackCsm
+        }
+
+        let vsm_lens = match p.staged_lens {
+            .Some(l) => pe_render.Lens { width: input.drawn[0u64], height: input.drawn[1u64], ..l }
+            .None => pe_render.Lens {
+                eye: pe_math.Vec3.from_array(view.eye)
+                target: pe_math.Vec3.from_array(view.target)
+                fov: if view.fov_deg > 1.0f32 { view.fov_deg } else { 60.0f32 }
+                near: pe_math.f32_max(view.near_m, 1.0e-3f32)
+                far: pe_math.f32_max(view.far_m, pe_math.f32_max(view.near_m, 1.0e-3f32) + 1.0f32)
+                width: input.drawn[0u64]
+                height: input.drawn[1u64]
+                seconds: view.seconds
+            }
+        }
+        let sun_dir = p.staged_sun_dir ?? pe_math.Vec3.from_array(input.sun_dir)
+
+        let abi_err: Option<pe_gpu_abi.AbiError> = .None
+        if std.mem.replace(mut p.stage, Option<VsmLiveStage>.None) is .Some(st_in) {
+            let stage = move st_in
+            let run_r: Result<(), pe_gpu_abi.AbiError> = try {
+                if !p.staged_tri_verts.is_empty() {
+                    stage.upload_scene_triangles_on_device(mut dev, p.staged_tri_verts.view_of())?
+                }
+                let _ = stage.prepare_frame_on_device(
+                    mut dev, vsm_lens, sun_dir, p.staged_casters.view_of(), p.staged_lamps.view_of(),
+                )?
+                let tri_h = stage.tri_draw_handle()
+                if tri_h.tri_vert_count >= 3u32 {
+                    stage.encode_passes_with_draw_on_device(
+                        mut dev, mut enc, input.depth_view, p.staged_casters.view_of(),
+                        |mut e: pe_gpu_abi.CommandEncoder, pd: VsmPageDrawEntry| {
+                            tri_h.draw_page(mut e, pd.draw_index)
+                        },
+                    )?
+                } else {
+                    stage.encode_passes_on_device(mut dev, mut enc, input.depth_view, p.staged_casters.view_of())?
+                }
+            }
+            if run_r is .Err(err) { abi_err = .Some(err) }
+            p.stage = .Some(move stage)
+        }
+        if abi_err is .Some(err) { fail err }
+        p.last_used = true
+        p.has_staged_scene = false
+        .Handled
+    }
+
+    fn retire(mut p: VsmShadowProvider, mut dev: pe_gpu_abi.GpuDevice) {
+        if std.mem.replace(mut p.stage, Option<VsmLiveStage>.None) is .Some(st_in) {
+            let st = move st_in
+            st.retire(mut dev)
+        }
+        p.staged_casters.clear()
+        p.staged_lamps.clear()
+        p.staged_tri_verts.clear()
+        p.staged_lens = .None
+        p.staged_sun_dir = .None
+        p.has_staged_scene = false
+        p.last_used = false
+    }
+}
+
+/// Zero-overhead `pe_plugin.RenderExtensionBundle` wrapping `VsmShadowProvider` for `Painter.draw_with_extensions`.
+pub fn vsm_extensions(
+    move vsm: VsmShadowProvider,
+) -> pe_plugin.RenderExtensionBundle<
+    pe_plugin.NoUpscaler,
+    VsmShadowProvider,
+    pe_plugin.NoBloomExtension,
+    pe_plugin.NoSubsurfaceExtension,
+    pe_plugin.NoLightingExtension,
+> {
+    pe_plugin.render_extensions_shadow(move vsm)
+}

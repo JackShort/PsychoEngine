@@ -638,15 +638,18 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             tog.mega_lights = true
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
             w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_open")
-            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let vsm_ext = pe_vsm.vsm_extensions(pe_vsm.VsmShadowProvider.dormant())
+            vsm_ext.shadow.prepare_from_painter(mut k.dev, mut t, p)
+            let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut vsm_ext)?
             w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
             let px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-            assert t.uses_vis_binned() && t.uses_vsm() && t.uses_mega_lights()
+            assert t.uses_vis_binned() && t.uses_ext_shadow() && t.has_ext_shadow_bindings() && vsm_ext.shadow.uses_vsm() && t.uses_mega_lights()
             let diff = w12b_pixel_diff(base_px.view_of(), px.view_of())
             w12b_append_report("E2E_DEFERRED_VSM_MEGALIGHTS | luma=${w12b_fmt2(diff.mean_luma_b)} changed_px=${diff.changed_px} psnr=${w12b_fmt2(diff.psnr_db)}dB")
             assert diff.mean_luma_b > 5.0f64
+            pe_plugin.RenderExtensions.retire(mut vsm_ext, mut k.dev)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_def_vsm_ml")
         }
 

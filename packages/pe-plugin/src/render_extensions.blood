@@ -100,6 +100,11 @@ pub struct SceneRenderView {
 
     // Camera & lighting metadata
     pub eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub target: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    pub fov_deg: f32 = 60.0f32
+    pub near_m: f32 = 0.1f32
+    pub far_m: f32 = 200.0f32
+    pub tier_ordinal: u32 = 2u32
     pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
     pub sun_dir: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
     pub sun_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
@@ -197,7 +202,7 @@ impl UpscalerProvider for NoUpscaler {
 // 4. Swap Seam 2 — ShadowProvider (VSM replacing core CSM)
 // ---------------------------------------------------------------------------
 
-/// Per-frame shadow pass inputs passed to `ShadowProvider.encode_shadows`.
+/// Per-frame shadow pass inputs passed to `ShadowProvider.encode_shadows` (`56 B <= 64 B`).
 @derive(Copy, Eq, Show)
 pub struct ShadowPassInput {
     pub frame_buf: u32 = 0u32
@@ -209,6 +214,33 @@ pub struct ShadowPassInput {
     pub drawn: [u32; 2] = [0u32, 0u32]
     pub frame_index: u64 = 0u64
     pub cut: bool = false
+}
+
+/// Optional 5-binding external shadow-map resource bundle (`@group(0) @binding(64..68)`)
+/// returned by an active `ShadowProvider` so core forward/deferred shaders sample external
+/// shadow maps cleanly without hardcoding any plugin types in core `packages/render` (`20 B`).
+/// All resource fields are `pe_gpu_abi` wire IDs (`0u32` = absent).
+@derive(Copy, Eq, Show)
+pub struct ShadowForwardBindings {
+    /// `@binding(64)` uniform buffer (shadow parameters).
+    pub params_buf: u32 = 0u32
+    /// `@binding(65)` read-only storage buffer (shadow view/level descriptors).
+    pub views_buf: u32 = 0u32
+    /// `@binding(66)` read-only storage buffer (page / indirection table).
+    pub page_table_buf: u32 = 0u32
+    /// `@binding(67)` `texture_depth_2d_array` view (physical shadow depth pool).
+    pub depth_pool_view: u32 = 0u32
+    /// `@binding(68)` `sampler_comparison` (hardware PCF comparison sampler).
+    pub compare_sampler: u32 = 0u32
+}
+
+@inline
+pub fn ShadowForwardBindings.is_complete(b: ShadowForwardBindings) -> bool {
+    b.params_buf != 0u32
+        && b.views_buf != 0u32
+        && b.page_table_buf != 0u32
+        && b.depth_pool_view != 0u32
+        && b.compare_sampler != 0u32
 }
 
 /// Outcome returned by `ShadowProvider.encode_shadows`.
@@ -223,6 +255,17 @@ pub enum ShadowOutcome {
 /// Narrow shadow-map provider swap trait (e.g. 16k² VSM replacing core CSM).
 pub trait ShadowProvider {
     fn is_active(p: Self) -> bool
+
+    /// Returns the optional 5-binding `@group(0) @binding(64..68)` forward/deferred shadow
+    /// sampling bundle before opaque/deferred bind-group assembly. Returns `.None` when inactive
+    /// so core uses standard CSM with zero overhead.
+    fn forward_bindings(
+        mut _p: Self,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        .None
+    }
 
     fn encode_shadows(
         mut p: Self,
@@ -475,6 +518,14 @@ impl LightingExtension for NoLightingExtension {
 pub trait RenderExtensions {
     fn slot_mask(_e: Self) -> u32 { EXT_NONE }
 
+    fn shadow_forward_bindings(
+        mut _e: Self,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        .None
+    }
+
     fn encode_shadows(
         mut _e: Self,
         _view: SceneRenderView,
@@ -639,6 +690,15 @@ impl<
         mask
     }
 
+    fn shadow_forward_bindings(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        if !ShadowProvider.is_active(e.shadow) { return .None }
+        ShadowProvider.forward_bindings(mut e.shadow, view, mut dev)?
+    }
+
     fn encode_shadows(
         mut e: RenderExtensionBundle<U, S, B, SS, L>,
         view: SceneRenderView,
@@ -782,6 +842,8 @@ test "no_render_extensions_is_strictly_zero_alloc_and_dormant" {
     let srv = SceneRenderView.empty()
     assert RenderExtensions.slot_mask(no_ext) == EXT_NONE
     assert RenderExtensions.slot_mask(bundle) == EXT_NONE
+    assert RenderExtensions.shadow_forward_bindings(mut no_ext, srv, mut dev)? is .None
+    assert RenderExtensions.shadow_forward_bindings(mut bundle, srv, mut dev)? is .None
     assert RenderExtensions.encode_upscale(mut no_ext, srv, UpscalerInput {}, mut enc, mut dev)? == .FallbackTsr
     assert RenderExtensions.encode_shadows(mut no_ext, srv, ShadowPassInput {}, mut enc, mut dev)? == .FallbackCsm
     assert RenderExtensions.encode_bloom(mut no_ext, srv, BloomPassInput {}, mut enc, mut dev)? == .FallbackPyramid
@@ -817,4 +879,57 @@ test "render_extension_bundle_computes_exact_slot_mask_and_dispatches" {
     assert RenderExtensions.encode_shadows(mut bundle, srv, ShadowPassInput {}, mut enc, mut dev)? == .FallbackCsm
     RenderExtensions.retire(mut bundle, mut dev)
     assert bundle.upscaler.retired && bundle.bloom.retired
+}
+
+@derive(Copy)
+priv struct TestMockShadowWithBindings {
+    active: bool
+    bindings: ShadowForwardBindings
+    calls: u32 = 0u32
+    retired: bool = false
+}
+
+impl ShadowProvider for TestMockShadowWithBindings {
+    fn is_active(p: TestMockShadowWithBindings) -> bool { p.active }
+    fn forward_bindings(
+        mut p: TestMockShadowWithBindings,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        if p.active { .Some(p.bindings) } else { .None }
+    }
+    fn encode_shadows(
+        mut p: TestMockShadowWithBindings,
+        _view: SceneRenderView,
+        _input: ShadowPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        p.calls += 1u32
+        if p.active { .Handled } else { .FallbackCsm }
+    }
+    fn retire(mut p: TestMockShadowWithBindings, mut _dev: pe_gpu_abi.GpuDevice) { p.retired = true }
+}
+
+test "shadow_forward_bindings_pod_sizes_and_bundle_forwarding" {
+    assert std.mem.size_of<ShadowPassInput>() < 104u64
+    assert std.mem.size_of<ShadowForwardBindings>() < 104u64
+    let empty_b = ShadowForwardBindings {}
+    assert !empty_b.is_complete()
+    let full_b = ShadowForwardBindings {
+        params_buf: 10u32, views_buf: 11u32, page_table_buf: 12u32
+        depth_pool_view: 13u32, compare_sampler: 14u32
+    }
+    assert full_b.is_complete()
+
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let srv = SceneRenderView.empty()
+    let bundle = render_extensions_shadow(TestMockShadowWithBindings { active: true, bindings: full_b })
+    assert RenderExtensions.slot_mask(bundle) == EXT_SHADOW
+    assert RenderExtensions.shadow_forward_bindings(mut bundle, srv, mut dev)? == .Some(full_b)
+    assert RenderExtensions.encode_shadows(mut bundle, srv, ShadowPassInput {}, mut enc, mut dev)? == .Handled
+    assert bundle.shadow.calls == 1u32
+    RenderExtensions.retire(mut bundle, mut dev)
+    assert bundle.shadow.retired
 }

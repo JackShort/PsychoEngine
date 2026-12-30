@@ -382,7 +382,7 @@ priv fn w12bs_w10_toggles_off() -> pe_render.RenderToggles {
         ddgi: true
         clouds: false
         fog: true
-        vsm: true
+        vsm: false
         mega_lights: true
         vis_binned: false
         hwrt_tlas: false
@@ -634,12 +634,16 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         let hair_draws: u64 = 0u64
         let rt_composites: u64 = 0u64
         let bindless_dispatches: u64 = 0u64
-        let up_ext = pe_plugin.render_extensions_upscaler(
-            pe_upscalers.VendorUpscalerProvider.from_policy(
+        let up_ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_upscalers.VendorUpscalerProvider.from_policy(
                 pe_upscalers.CrossVendorUpscalerPolicy { requested: .MetalFxTemporal },
                 .None,
-            ),
-        )
+            )
+            shadow: pe_vsm.VsmShadowProvider.dormant()
+            bloom: pe_plugin.NoBloomExtension {}
+            subsurface: pe_plugin.NoSubsurfaceExtension {}
+            lighting: pe_plugin.NoLightingExtension {}
+        }
 
         for fi in 0u32..300u32 {
             // 1. Mid-soak viewport resizes: 640x360 -> 1280x720 -> 960x540 -> 640x360
@@ -670,7 +674,8 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 w10_enabled = false
                 painter.set_render_toggles(mut k, w12bs_w10_toggles_off())?
                 up_ext.upscaler.set_policy(mut k.dev, pe_upscalers.CrossVendorUpscalerPolicy { requested: .None }, .None)
-                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources()
+                up_ext.shadow.sync_enabled(mut k.dev, false)
+                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu()
                 toggle_flips += 1u32
                 did_toggle = true
             } else if fi == 65u32 || fi == 125u32 || fi == 185u32 || fi == 245u32 {
@@ -722,6 +727,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             let last_depth_view: Option<pe_gpu_abi.ImageView> = .None
             let last_color_view: Option<pe_gpu_abi.ImageView> = .None
 
+            up_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
             let onset = pe_render.Onset { cut: fi == 0u32 || did_resize || did_toggle, jitter: true, read: false }
             let sent = match painter.next_with_stages_and_extensions(
                 mut k, pic, onset,
@@ -791,7 +797,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             }
 
             if w10_enabled {
-                if painter.uses_vsm() { saw_vsm = true }
+                if painter.uses_ext_shadow() && up_ext.shadow.uses_vsm() { saw_vsm = true }
                 if painter.uses_mega_lights() { saw_megalights = true }
                 if painter.uses_hwrt_tlas() { saw_hwrt = true }
                 if painter.uses_vis_binned() { saw_vis = true }

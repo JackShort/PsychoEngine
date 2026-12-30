@@ -481,10 +481,12 @@ priv fn w12_render_capture(
     let _ = w12_drain_whole_ms(ctx)
     let last_ms = 0.0f64
     let pixels = Vec.new<u32>()
+    let vsm_ext = pe_vsm.vsm_extensions(pe_vsm.VsmShadowProvider.dormant())
     let n_frames = std.num.max(frames, 1u32)
     for fi in 0u32..n_frames {
+        vsm_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
         let read_it = fi + 1u32 == n_frames
-        let sent = match painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: read_it }) {
+        let sent = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: read_it }, mut vsm_ext) {
             .Ok(f) => f
             .Err(why) => {
                 std.test.assert_eq("${label} draw f${fi}: ${why}", why, "")
@@ -499,18 +501,19 @@ priv fn w12_render_capture(
             pixels = answer(ctx, pe_render.PICTURE_READBACK, (w * h).to_u64())
         }
     }
-    let u_vsm = painter.uses_vsm()
+    let u_vsm = painter.uses_ext_shadow() && vsm_ext.shadow.uses_vsm()
     let u_ml = painter.uses_mega_lights()
     let u_hwrt = painter.uses_hwrt_tlas()
     let u_gi = painter.uses_restir_gi_pt()
-    let vsm_alloc = match painter.vsm_stats() { .Some(st) => st.allocated_pages, .None => 0u32 }
+    let vsm_alloc = match vsm_ext.shadow.stats() { .Some(st) => st.allocated_pages, .None => 0u32 }
     let ml_extra = match painter.mega_lights_stats() { .Some(st) => st.extra_light_count, .None => 0u32 }
     let ml_total = match painter.mega_lights_stats() { .Some(st) => st.total_light_count, .None => 0u32 }
     let had_vsm_pass = false
     let passes = painter.last_pass_log()
     for pi in 0u64..passes.len() {
-        if passes[pi] == "vsm" { had_vsm_pass = true }
+        if passes[pi] == "ext shadows" { had_vsm_pass = true }
     }
+    pe_plugin.RenderExtensions.retire(mut vsm_ext, mut k.dev)
     painter.leave(mut k)
     match try k.submit(pe_gpu_abi.CommandEncoder.new()) {
         .Ok(f_done) => {

@@ -259,9 +259,9 @@ test "w9_b1 Metal GPU: Default Painter frame allocates 0 optional realism resour
         assert painter.shares_radiance_cache()
         let (b_rc, g_rc) = painter.radiance_cache_buffer_ids()
         assert b_rc > 0u32 && b_rc == g_rc
-        assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources()
+        assert !painter.has_ext_shadow_bindings() && !painter.has_mega_lights_resources()
         assert !painter.has_color_lut_resources()
-        assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
+        assert !painter.uses_hillaire_sky() && !painter.uses_ext_shadow() && !painter.uses_mega_lights()
         assert !painter.uses_ext_upscaler() && !painter.uses_color_lut()
 
         for frame_i in 0u32..2u32 {
@@ -274,9 +274,9 @@ test "w9_b1 Metal GPU: Default Painter frame allocates 0 optional realism resour
             }
         }
         // Still ZERO optional allocations after live frames!
-        assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources()
+        assert !painter.has_ext_shadow_bindings() && !painter.has_mega_lights_resources()
         assert !painter.has_color_lut_resources()
-        assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
+        assert !painter.uses_hillaire_sky() && !painter.uses_ext_shadow() && !painter.uses_mega_lights()
         assert !painter.uses_ext_upscaler() && !painter.uses_color_lut()
 
         let rgba = match picture_rows(b.wgpu_ctx, [w, h]) {
@@ -405,20 +405,29 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
         let (b_rc, g_rc) = painter.radiance_cache_buffer_ids()
         assert b_rc > 0u32 && b_rc == g_rc
         assert painter.uses_hillaire_sky() && painter.hillaire_sky_updates() == 1u32
-        assert painter.uses_vsm() && painter.has_vsm_resources()
+        assert painter.uses_ext_shadow() && painter.has_ext_shadow_bindings()
+        assert fx.vsm.uses_vsm() && fx.vsm.has_gpu()
         assert painter.uses_mega_lights() && painter.has_mega_lights_resources()
         assert painter.uses_color_lut() && painter.has_color_lut_resources()
         assert fx.debris.active && fx.debris.gpu_debris_32k
 
-        // Verify VSM + MegaLights ran with real Metal SIMD subgroups!
-        let .Some(vs) = painter.vsm_stats() else { assert false; return }
+        // Verify VSM (via `pe_plugin.ShadowProvider`) + MegaLights ran with real Metal SIMD subgroups!
+        let .Some(vs) = fx.vsm.stats() else { assert false; return }
         assert vs.subgroups_enabled && vs.allocated_pages > 0u32 && vs.active_casters > 0u32 && vs.active_locals >= 1u32
         let .Some(ms) = painter.mega_lights_stats() else { assert false; return }
         assert ms.subgroups_enabled && ms.light_count >= 2u32 && ms.bvh_rebuilds == 1u32
 
-        // Run 2 frames through `pe_upscalers.VendorUpscalerProvider` (`pe_plugin.UpscalerProvider` seam) on real MetalFX Temporal!
-        let up_ext = pe_plugin.render_extensions_upscaler(pe_upscalers.VendorUpscalerProvider.from_mode(.MetalfxTemporal))
+        // Run 2 frames composing BOTH `pe_upscalers.VendorUpscalerProvider` AND `pe_vsm.VsmShadowProvider` on real MetalFX Temporal!
+        let vsm_moved = std.mem.replace(mut fx.vsm, pe_vsm.VsmShadowProvider.dormant())
+        let up_ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_upscalers.VendorUpscalerProvider.from_mode(.MetalfxTemporal)
+            shadow: move vsm_moved
+            bloom: pe_plugin.NoBloomExtension {}
+            subsurface: pe_plugin.NoSubsurfaceExtension {}
+            lighting: pe_plugin.NoLightingExtension {}
+        }
         for frame_i in 0u32..2u32 {
+            up_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
             let onset = pe_render.Onset { cut: frame_i == 0u32, jitter: true, read: frame_i == 1u32 }
             if painter.next_with_extensions(mut k, pic, onset, mut up_ext) is .Err(why) {
                 std.test.assert_eq("realism upscaler frame ${frame_i} draw", why, ""); return
@@ -428,6 +437,7 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
             }
         }
         assert painter.uses_ext_upscaler() && up_ext.upscaler.has_gpu_resources()
+        assert painter.uses_ext_shadow() && up_ext.shadow.uses_vsm()
 
         // Verify hardware/portable upscaler executed inside Painter.draw_deformed_ext (`provider == 2` on MetalFX Temporal, `3` on Windows/Linux Lanczos+RCAS)!
         let tp_id = up_ext.upscaler.handle_id()
@@ -487,8 +497,9 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
         assert rgba_orbit.len() == (out_w * out_h * 4u32).to_u64()
         assert w9_b1_metal_diff(rgba_realism.view_of(), rgba_orbit.view_of()) > 5.0f32
 
-        // 4. Clean VendorUpscalerProvider + Painter.give_back on real Metal -> 0 Metal validation errors & 0 leaked GPU leases!
+        // 4. Clean RenderExtensions (VSM + VendorUpscalerProvider) + DesktopEffects + Painter.give_back on real Metal -> 0 validation errors & 0 leaks!
         pe_plugin.RenderExtensions.retire(mut up_ext, mut k.dev)
+        fx.retire_all(mut k.dev)
         if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut painter) is .Err(why) {
             std.test.assert_eq("realism give_back Metal exec", why, ""); return
         }

@@ -6,7 +6,7 @@
 /// - 7-level HPB O(1) caster culling (0 false culls across 5,000 random AABBs)
 /// - Seamless cross-page PCF/PCSS across 128x128 boundaries (x = 127.5 -> 128.5, 0 seam error)
 /// - Local spot/point VSM views, `SunTiles`/`ShadowBackendMode` bridges, and `pe-gpu-abi` encoding
-namespace pe_render
+namespace pe_vsm
 
 priv fn vsm_prng(mut state: u32) -> u32 {
     let x = state
@@ -46,9 +46,9 @@ priv fn build_synthetic_depth_scene(
 ) -> (Vec<f32>, pe_math.Mat4, f32) {
     let aspect = width.to_f32() / height.to_f32()
     let view = pe_math.Mat4.look_at_rh(cam_pos, target, pe_math.Vec3.unit_y())
-    let proj = perspective_reverse_rh(fov_y_rad, aspect, near_m, far_m)
+    let proj = pe_render.perspective_reverse_rh(fov_y_rad, aspect, near_m, far_m)
     let clip = proj.mul_mat4(view)
-    let inv_clip = mat4_inverse(clip)
+    let inv_clip = pe_render.mat4_inverse(clip)
     let tan_half_y = std.f32.tan(fov_y_rad * 0.5f32)
     let focal_px = 0.5f32 * height.to_f32() / tan_half_y
 
@@ -162,12 +162,12 @@ test "vsm: WGSL shaders (portable + subgroups) pass all lints and @pod/@gpu_layo
     assert subgroups.contains("subgroupBallot")
     assert !subgroups.contains("/*OE_VSM_SG_")
 
-    for src in [portable, subgroups, WGSL_SUN_TILES, WGSL_LIGHT, WGSL_SOURCES] {
+    for src in [portable, subgroups, pe_render.WGSL_SUN_TILES, pe_render.WGSL_LIGHT, pe_render.WGSL_SOURCES] {
         assert !src.contains("#import")
         assert vsm_delims_balanced(src)
-        assert find_wgsl_hidden_builtins(src).is_empty()
-        assert find_wgsl_unclear_operators(src).is_empty()
-        assert find_wgsl_lost_stores(src).is_empty()
+        assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
+        assert pe_render.find_wgsl_unclear_operators(src).is_empty()
+        assert pe_render.find_wgsl_lost_stores(src).is_empty()
     }
 
     // Verify exact byte-size lockstep between Venom `@pod @gpu_layout` structs and `vsm.wgsl`.
@@ -179,7 +179,7 @@ test "vsm: WGSL shaders (portable + subgroups) pass all lints and @pod/@gpu_layo
         ("VsmCaster", std.GpuLayout.gpu_size<VsmCasterGpu>()),
     ]
     for (name, expected_bytes) in checks {
-        let .Some(layout) = wgsl_struct_layout(WGSL_VSM, name) else { assert false; return }
+        let .Some(layout) = pe_render.wgsl_struct_layout(WGSL_VSM, name) else { assert false; return }
         assert layout.size == expected_bytes
     }
     assert std.GpuLayout.gpu_size<VsmParamsGpu>() == 64u64
@@ -189,13 +189,13 @@ test "vsm: WGSL shaders (portable + subgroups) pass all lints and @pod/@gpu_layo
     assert std.GpuLayout.gpu_size<VsmCasterGpu>() == 32u64
 
     // Verify updated `light.wgsl`, `sources.wgsl`, and `sun_tiles.wgsl` preserve all existing entry points & link cleanly.
-    assert WGSL_SUN_TILES.contains("fn part") && WGSL_SUN_TILES.contains("fn restore")
-    assert WGSL_SUN_TILES.contains("fn moved") && WGSL_SUN_TILES.contains("fn shift")
-    assert WGSL_SUN_TILES.contains("fn vsm_page_part") && WGSL_SUN_TILES.contains("fn vsm_page_copy")
-    let fwd_lit = linked_text(forward_text(ForwardText {}) catch { _ => { assert false; return } }, TextOptions { lighting: true }) catch { _ => { assert false; return } }
+    assert pe_render.WGSL_SUN_TILES.contains("fn part") && pe_render.WGSL_SUN_TILES.contains("fn restore")
+    assert pe_render.WGSL_SUN_TILES.contains("fn moved") && pe_render.WGSL_SUN_TILES.contains("fn shift")
+    assert pe_render.WGSL_SUN_TILES.contains("fn vsm_page_part") && pe_render.WGSL_SUN_TILES.contains("fn vsm_page_copy")
+    let fwd_lit = pe_render.linked_text(pe_render.forward_text(pe_render.ForwardText {}) catch { _ => { assert false; return } }, pe_render.TextOptions { lighting: true }) catch { _ => { assert false; return } }
     assert fwd_lit.contains("fn vsm_sun_compare_quad")
     assert fwd_lit.contains("fn vsm_local_compare_quad")
-    assert find_wgsl_hidden_builtins(fwd_lit).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(fwd_lit).is_empty()
 }
 
 test "vsm: 16k virtual clipmap, 128x128 physical pool tiers, dual static/dynamic cache & O(1) LRU eviction" {
@@ -600,16 +600,16 @@ test "vsm: local spot/point VSM views, SunTiles/ShadowBackendMode bridges, and p
     assert st.local_requested_pages > 0u64
 
     // 2. SunTiles & ShadowBackendMode bridge helpers + telemetry JSON
-    assert LocalShadowBudget.vsm_pool_side(.Standard) == 4096u32
-    assert LocalShadowBudget.vsm_pool_side(.Ultra) == 8192u32
+    assert vsm_pool_side(.Standard) == 4096u32
+    assert vsm_pool_side(.Ultra) == 8192u32
     let mode_a = ShadowBackendMode.CsmAndAtlas
     let mode_b = ShadowBackendMode.VirtualShadowMap
     let mode_c = ShadowBackendMode.Hybrid
     assert mode_a != mode_b && mode_b != mode_c
 
-    let dirty_tiles = SunTiles {}
+    let dirty_tiles = pe_render.SunTiles {}
     dirty_tiles.add([-0.25f32, -0.25f32, 0.25f32, 0.25f32])
-    let vsm_marked = dirty_tiles.invalidate_vsm_level(mut sys, 0u32, true)
+    let vsm_marked = vsm_invalidate_from_sun_tiles(dirty_tiles, mut sys, 0u32, true)
     assert vsm_marked == dirty_tiles.count() * 4u64
     assert vsm_clip_rect_to_pages([-1.0f32, -1.0f32, 1.0f32, 1.0f32]) == .Some([0u32, 0u32, 127u32, 127u32])
     assert vsm_clip_rect_to_pages([2.0f32, 0.0f32, 3.0f32, 1.0f32]) is .None
@@ -623,7 +623,7 @@ test "vsm: local spot/point VSM views, SunTiles/ShadowBackendMode bridges, and p
 
     // 3. Real `pe-gpu-abi` pipeline & resource lifecycle (portable + subgroups) with zero lease leaks!
     for mode in 0u32..2u32 {
-        let k = Keeper.new(1920u32, 1080u32, 512u64 << 20u64)
+        let k = pe_render.Keeper.new(1920u32, 1080u32, 512u64 << 20u64)
         k.dev.set_features(if mode == 1u32 { pe_gpu_abi.FEAT_SUBGROUPS } else { 0u32 })
         let (_, depth_view) = k.seen(.Rest, "screen depth", pe_gpu_abi.ImageDesc {
             width: 1920u32, height: 1080u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
@@ -648,4 +648,260 @@ test "vsm: local spot/point VSM views, SunTiles/ShadowBackendMode bridges, and p
         assert k.dev.complete_fence(f1)
         assert k.dev.leases.live_count() == live_before
     }
+}
+
+priv fn vsm_test_lens(width: u32, height: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> pe_render.Lens {
+    pe_render.Lens {
+        eye, target
+        fov: 60.0f32
+        near: 0.1f32
+        far: 500.0f32
+        width, height
+    }
+}
+
+priv fn vsm_test_spot_lamp(pos: pe_math.Vec3, dir: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
+    let d = dir.normalize()
+    art.RadianceLight {
+        pos_radius: [pos.x, pos.y, pos.z, radius]
+        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+        direction: [d.x, d.y, d.z, 0.0f32]
+        cone: [0.90f32, 0.70f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "w9_r3_vsm_live_stage_end_to_end_lifecycle_and_zero_leaks" {
+    assert std.mem.size_of<VsmCasterBox>() < 104u64
+    assert std.mem.size_of<VsmLiveStats>() < 104u64
+    assert std.GpuLayout.gpu_size<VsmPageDrawGpu>() == 80u64
+
+    let modes: [bool; 2] = [false, true]
+    for mi in 0u64..2u64 {
+        let sg = modes[mi]
+        let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+        let (depth_img, depth_view) = k.seen(.Rest, "depth0", pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let live_before = k.dev.leases.live_count()
+
+        let cfg = VsmQualityConfig {
+            pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
+            base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
+        }
+        let stage = VsmLiveStage.create_with_config(mut k, cfg, depth_view, 256u32, 128u32, .Some(sg))?
+        assert stage.stats().subgroups_enabled == sg
+        assert stage.physical_pool_view().id > 0u32
+        assert stage.page_table_view().id > 0u32
+
+        let cam = vsm_test_lens(320u32, 180u32, pe_math.vec3(0.0f32, 6.0f32, 14.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
+        let sun = pe_math.vec3(0.4f32, 0.85f32, 0.33f32).normalize()
+        let static_box = art.BoxProxy {
+            min: [-2.0f32, 0.0f32, -2.0f32, 0.0f32], max: [2.0f32, 4.0f32, 2.0f32, 0.0f32]
+            albedo: [0.5f32, 0.5f32, 0.5f32, 1.0f32]
+        }
+        let casters_static = vsm_casters_from_boxes([static_box], [])
+        let lamps = [vsm_test_spot_lamp(pe_math.vec3(3.0f32, 5.0f32, 3.0f32), pe_math.vec3(-0.3f32, -0.9f32, -0.2f32), [1.0f32, 0.9f32, 0.8f32], 500.0f32, 20.0f32)]
+
+        // Frame 1: cold start allocates physical pages and rasterizes them into `pool_live_view`.
+        k.dev.begin_frame()
+        let st1 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
+        assert st1.frame == 1u64
+        assert st1.active_casters == 1u32 && st1.active_locals == 1u32
+        assert st1.allocated_pages > 0u32 && st1.dirty_page_draws > 0u32
+        let enc1 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc1, depth_view, casters_static.view_of())?
+        stage.encode_eval_samples(mut enc1, 1u32)
+        let f1 = k.submit(enc1)?
+        assert k.dev.complete_fence(f1)
+        let fh1 = k.dev.finish_frame()
+        assert fh1.compute_dispatches >= 4u32 && fh1.draw_calls >= 1u32
+        assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
+
+        // Frame 2: static scene -> 100% static cache hits, 0 dirty page draws!
+        k.dev.begin_frame()
+        let st2 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
+        assert st2.static_cache_hits > 0u32 && st2.dirty_page_draws == 0u32
+        let enc2 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc2, depth_view, casters_static.view_of())?
+        let f2 = k.submit(enc2)?
+        assert k.dev.complete_fence(f2)
+        let _ = k.dev.finish_frame()
+
+        // Frame 3: moving caster + resized depth attachment -> dynamic page dirty + depth rebind + custom callback!
+        let (depth2_img, depth2_view) = k.seen(.Rest, "depth1", pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let moving_box = art.BoxProxy {
+            min: [0.5f32, 0.0f32, 0.5f32, 0.0f32], max: [1.5f32, 2.0f32, 1.5f32, 0.0f32]
+            albedo: [0.6f32, 0.4f32, 0.3f32, 1.0f32]
+        }
+        let casters_dyn = vsm_casters_from_boxes([static_box], [moving_box])
+        k.dev.begin_frame()
+        let st3 = stage.prepare_frame(mut k, cam, sun, casters_dyn.view_of(), lamps)?
+        assert st3.dynamic_pages_rendered > 0u32 && st3.dirty_page_draws > 0u32
+        let enc3 = pe_gpu_abi.CommandEncoder.new()
+        let cb_draws = 0u32
+        stage.encode_passes_with_draw(mut k, mut enc3, depth2_view, casters_dyn.view_of(), |_e, _pd| {
+            cb_draws += 1u32
+        })?
+        assert cb_draws == st3.dirty_page_draws
+        assert stage.stats().depth_rebinds == 1u32
+        let f3 = k.submit(enc3)?
+        assert k.dev.complete_fence(f3)
+        let _ = k.dev.finish_frame()
+
+        // Clean teardown -> zero GPU lease leaks!
+        k.release(.Rest, depth2_img)
+        k.let_go([depth2_view.lease])
+        stage.give_back(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done)
+        assert k.dev.leases.live_count() == live_before
+        k.release(.Rest, depth_img)
+        k.let_go([depth_view.lease])
+        let f_done2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done2)
+        assert k.dev.leases.live_count() == 0u64
+    }
+}
+
+priv fn vsm_provider_test_picture(width: u32, height: u32) -> pe_render.Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.5f32, 1.5f32, 1.5f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 3001u32
+        look: pe_render.Look { color: pe_math.vec3(0.65f32, 0.60f32, 0.55f32), roughness: 0.45f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.75f32, 0.0f32))
+    })
+    let still: Vec<art.BoxProxy> = [
+        art.BoxProxy {
+            min: [-1.0f32, 0.0f32, -1.0f32, 0.0f32], max: [1.0f32, 1.5f32, 1.0f32, 0.0f32]
+            albedo: [0.6f32, 0.6f32, 0.6f32, 1.0f32]
+        },
+    ]
+    let lamps: Vec<pe_render.Lamp> = [
+        pe_render.Lamp {
+            id: "vsm_spot_0"
+            light: vsm_test_spot_lamp(
+                pe_math.vec3(0.5f32, 5.5f32, 3.0f32),
+                pe_math.vec3(-0.1f32, -0.9f32, -0.4f32),
+                [1.0f32, 0.96f32, 0.88f32], 450.0f32, 24.0f32,
+            )
+            shadow: .Proxy
+        },
+    ]
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.2f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 0.8f32, 0.0f32)
+            near: 0.1f32, far: 300.0f32, width, height
+        }
+        scenery: art.Geometry.new()
+        models: move models
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            graded: false
+            display: world.Grade.default().compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard
+    }
+}
+
+test "Wave B4-VSM: VsmShadowProvider is O(1) dormant when disabled and runs end-to-end through Painter ShadowProvider seam with 0 leaks" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    k.dev.set_features(pe_gpu_abi.FEAT_SUBGROUPS)
+    let pic = vsm_provider_test_picture(64u32, 32u32)?
+    let painter = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions { smooth: .Off })?
+
+    // 1. Strictly O(1) dormant when ShadowMode.Csm / off: 0 GPU allocs, 0 heap allocs, .None bindings, .FallbackCsm!
+    let prov = VsmShadowProvider.dormant()
+    assert !pe_plugin.ShadowProvider.is_active(prov)
+    assert !prov.has_gpu() && !prov.uses_vsm() && prov.stats() is .None
+    let enc_d = pe_gpu_abi.CommandEncoder.new()
+    let srv_d = painter.scene_render_view(pic, false)
+    let leases_before = k.dev.leases.live_count()
+    let cmds_before = k.dev.stream.cmds.len()
+    let alloc0 = std.perf.heap_allocs()
+    prov.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert pe_plugin.ShadowProvider.forward_bindings(mut prov, srv_d, mut k.dev)? is .None
+    assert pe_plugin.ShadowProvider.encode_shadows(mut prov, srv_d, pe_plugin.ShadowPassInput {}, mut enc_d, mut k.dev)? == .FallbackCsm
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert k.dev.leases.live_count() == leases_before
+    assert k.dev.stream.cmds.len() == cmds_before
+    assert !prov.has_gpu() && !painter.has_ext_shadow_bindings() && !painter.uses_ext_shadow()
+
+    // 2. Enable VSM with compact test config & plug behind `pe_plugin.ShadowProvider`!
+    painter.set_shadow_mode(mut k, .Vsm)
+    prov.set_config(mut k.dev, .Some(VsmQualityConfig {
+        pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
+        base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
+    }))
+    prov.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert pe_plugin.ShadowProvider.is_active(prov)
+    let ext = vsm_extensions(move prov)
+
+    // Frame 1 (cold): lazily creates VSM GPU resources, binds bindings 64..68, skips CSM sun!
+    let f1 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f1)
+    assert painter.uses_ext_shadow() && painter.has_ext_shadow_bindings()
+    assert ext.shadow.has_gpu() && ext.shadow.uses_vsm()
+    assert painter.spine_stage_executed("vsm_shadows")
+    let .Some(vs1) = ext.shadow.stats() else { assert false; return }
+    assert vs1.frame == 1u64 && vs1.subgroups_enabled && vs1.allocated_pages > 0u32 && vs1.active_casters >= 1u32 && vs1.active_locals >= 1u32
+
+    // Frame 2 (steady): same bindings 64..68 (no redundant forward recompile), static cache hits!
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    let f2 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: false, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f2)
+    let .Some(vs2) = ext.shadow.stats() else { assert false; return }
+    assert vs2.frame == 2u64 && vs2.static_cache_hits > 0u32
+
+    // Frame 3 (viewport resize 64x32 -> 80x40): rebinds screen depth cleanly!
+    pic.lens.width = 80u32
+    pic.lens.height = 40u32
+    painter.resize_targets(mut k, [80u32, 40u32], [80u32, 40u32])?
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    let f3 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f3)
+    let .Some(vs3) = ext.shadow.stats() else { assert false; return }
+    assert vs3.depth_rebinds == 1u32
+
+    // Frame 4 (switch back to CSM): retires VSM GPU resources immediately, strips bindings 64..68!
+    painter.set_shadow_mode(mut k, .Csm)
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert !ext.shadow.has_gpu() && !pe_plugin.ShadowProvider.is_active(ext.shadow)
+    assert !painter.has_ext_shadow_bindings()
+    let f4 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f4)
+    assert !painter.uses_ext_shadow() && !painter.has_ext_shadow_bindings()
+
+    // Idempotent zero-leak teardown!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    painter.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
 }
