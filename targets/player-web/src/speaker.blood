@@ -106,7 +106,7 @@ priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Resul
 @export("pe_speaker_open")
 pub fn pe_speaker_open(config:[u8],mut err:[u8]) -> u64 {
     let cfg_str = std.text.from_utf8_lossy(config)
-    match move sound.Playback.open(cfg_str) {
+    match move sound.Playback.open_with_provider(cfg_str, web_dsp_library_provider()) {
         .Ok(player) => {
             if !player.conductor.spatial_sync.is_empty() {
                 player.mixer.apply_spatial_sync(player.conductor.take_spatial_sync())
@@ -311,16 +311,19 @@ pub fn pe_speaker_sync_game_acoustics(h: u64, game_handle: u64) -> bool {
     }
     defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
     let g = gb.view_of()
+    let _ = g
+    // #if pe-audio
     if g[0u64].run.plugins.slots.is_empty() { return false }
     if g[0u64].run.plugins.slots[0u64].audio is .Some(acow) {
         let av: view pe_audio.SimState = acow.view()
         if av.audio.ray_acoustics is .Some(ra_cow) {
             let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
-            let res = sound.ray_acoustics_result_from_probe(rv)
+            let res = pe_audio.ray_acoustics_result_from_probe(rv)
             p[0u64].player.mixer.set_ray_acoustics(move res)
             return true
         }
     }
+    // #endif pe-audio
     false
 }
 
@@ -377,7 +380,7 @@ priv fn speaker_apply_acoustics_value(mut player: sound.Playback, v: std.json.Va
     if !has_fields { return false }
 
     let rt60 = match v.get_view("rt60") {
-        .Some(rv) => pe_audio.Rt60Estimate {
+        .Some(rv) => pe_plugin.Rt60Estimate {
             low: ac_f32(rv, "low", 0.4f32)
             mid: ac_f32(rv, "mid", 0.35f32)
             high: ac_f32(rv, "high", 0.25f32)
@@ -386,20 +389,20 @@ priv fn speaker_apply_acoustics_value(mut player: sound.Playback, v: std.json.Va
             mean_free_path: ac_f32(rv, "meanFreePath", 4.0f32)
             escape_fraction: ac_f32(rv, "escapeFraction", 0.1f32)
         }
-        .None => pe_audio.Rt60Estimate {
+        .None => pe_plugin.Rt60Estimate {
             low: 0.4f32, mid: 0.35f32, high: 0.25f32,
             early_to_late_ratio: 0.5f32, wet_gain: 0.2f32,
             mean_free_path: 4.0f32, escape_fraction: 0.1f32,
         }
     }
 
-    let early_taps = Vec.new<pe_audio.EarlyReflectionTap>()
+    let early_taps = Vec.new<pe_plugin.EarlyReflectionTap>()
     if v.get_view("earlyTaps") is .Some(.List { items }) {
         let cap = if items.len() > 64u64 { 64u64 } else { items.len() }
         for i in 0u64..cap {
             let tv = items[i]
             if !tv.is_object() { continue }
-            early_taps.push(pe_audio.EarlyReflectionTap {
+            early_taps.push(pe_plugin.EarlyReflectionTap {
                 delay_s: ac_f32(tv, "delayS", 0.01f32)
                 distance: ac_f32(tv, "distance", 3.43f32)
                 dir: ac_vec3(tv, "dir", [0.0f32, 0.0f32, -1.0f32])
@@ -412,7 +415,7 @@ priv fn speaker_apply_acoustics_value(mut player: sound.Playback, v: std.json.Va
         }
     }
 
-    let res = pe_audio.RayAcousticsResult {
+    let res = pe_plugin.RayAcousticsResult {
         direct_visible: ac_bool(v, "directVisible", true)
         direct_distance: ac_f32(v, "directDistance", 1.0f32)
         direct_delay_s: ac_f32(v, "directDelayS", 0.0f32)

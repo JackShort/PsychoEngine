@@ -88,12 +88,21 @@ pub struct WebSoundBank {
     pub last_err: str
 }
 
+/// Optional host DSP library provider wired to `pe_audio.dsp_library()` when `pe-audio` is linked.
+pub fn web_dsp_library_provider() -> Option<pe_plugin.DspLibraryProvider> {
+    let out: Option<pe_plugin.DspLibraryProvider> = .None
+    // #if pe-audio
+    out = .Some(pe_audio.dsp_library_provider())
+    // #endif pe-audio
+    out
+}
+
 /// Fallible 1:1 constructor matching `origin/main:crates/render/src/audio.rs::SoundBank::new`.
 /// Keeps the game-session `Conductor`/`Mixer` dormant until `feed_tick`/`render_stereo`/`bind_sample`
 /// is invoked, so standalone Wasm `SoundBank` avoids baking unused mixer clips and room IRs.
 pub fn WebSoundBank.open(config_json: str) -> Result<WebSoundBank, str> {
     let raw = if config_json.trim().is_empty() { "{}" } else { config_json.clone() }
-    let bank = sound.GraphBank.compile(raw)?
+    let bank = sound.GraphBank.compile_with_provider(raw, web_dsp_library_provider())?
     let stream = sound.BankStream.new(bank)
     if sound.parse_audio_spatial_mode(raw) is .Some(sm) {
         stream.set_spatial_mode(sm)
@@ -118,7 +127,7 @@ pub fn WebSoundBank.open(config_json: str) -> Result<WebSoundBank, str> {
 
 priv fn WebSoundBank.ensure_live(mut b: WebSoundBank) {
     if b.live_ready { return }
-    let plan = match move sound.SoundPlan.read(b.config_json) {
+    let plan = match move sound.SoundPlan.read_with_provider(b.config_json, web_dsp_library_provider()) {
         .Ok(p) => move p
         .Err(_) => sound.SoundPlan.new()
     }
@@ -372,22 +381,27 @@ pub fn WebSoundBank.control(mut b: WebSoundBank, command_json: str) -> Result<st
     .Err(move err)
 }
 
-/// Feeds a live `pe_audio.RayAcousticsResult` directly into `WebSoundBank`'s Ambisonics mixer.
-pub fn WebSoundBank.set_ray_acoustics(mut b: WebSoundBank, move res: pe_audio.RayAcousticsResult) {
+/// Feeds a live `pe_plugin.RayAcousticsResult` directly into `WebSoundBank`'s Ambisonics mixer.
+pub fn WebSoundBank.set_ray_acoustics(mut b: WebSoundBank, move res: pe_plugin.RayAcousticsResult) {
     b.ensure_live()
     b.conductor.set_ray_acoustics(move res)
     b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
 }
 
+// #if pe-audio
 /// Feeds `pe_audio.SimState.audio.ray_acoustics` (`RayAcousticsProbeState`) into `WebSoundBank`.
 pub fn WebSoundBank.set_ray_acoustics_probe(mut b: WebSoundBank, probe: pe_audio.RayAcousticsProbeState) {
     b.ensure_live()
-    b.conductor.set_ray_acoustics_probe(probe)
+    b.conductor.set_ray_acoustics(pe_audio.ray_acoustics_result_from_probe(probe))
     b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
 }
+// #endif pe-audio
 
 /// Synchronizes live `pe_audio.SimState.audio.ray_acoustics` directly from `WebPluginSet` into `WebSoundBank`.
 pub fn WebSoundBank.sync_from_plugins(mut b: WebSoundBank, plugins: WebPluginSet) -> bool {
+    let _ = b
+    let _ = plugins
+    // #if pe-audio
     if plugins.slots.is_empty() { return false }
     if plugins.slots[0u64].audio is .Some(acow) {
         let av: view pe_audio.SimState = acow.view()
@@ -397,6 +411,7 @@ pub fn WebSoundBank.sync_from_plugins(mut b: WebSoundBank, plugins: WebPluginSet
             return true
         }
     }
+    // #endif pe-audio
     false
 }
 
@@ -413,7 +428,7 @@ pub fn WebSoundBank.set_voip_seat_pose(mut b: WebSoundBank, seat_id: u16, world_
 }
 
 /// Applies ray-traced acoustics to a remote VOIP seat in `WebSoundBank.mixer`.
-pub fn WebSoundBank.set_voip_seat_ray_acoustics(mut b: WebSoundBank, seat_id: u16, res: pe_audio.RayAcousticsResult) {
+pub fn WebSoundBank.set_voip_seat_ray_acoustics(mut b: WebSoundBank, seat_id: u16, res: pe_plugin.RayAcousticsResult) {
     b.ensure_live()
     b.mixer.voip_set_seat_ray_acoustics(seat_id, res)
 }
@@ -545,7 +560,7 @@ pub struct WebSoundProbe {
 
 @inline(never)
 pub fn WebSoundProbe.open(config: str) -> Result<Option<std.Box<WebSoundProbe>>, str> {
-    let bank = sound.GraphBank.compile(config)?
+    let bank = sound.GraphBank.compile_with_provider(config, web_dsp_library_provider())?
     let .Some(probe) = sound.LiveProbe.new(bank) else { return .Ok(.None) }
     .Ok(.Some(std.Box.new(WebSoundProbe { bank: move bank, probe: move probe, cues: sound.LiveCues.open(config)? })))
 }
@@ -565,6 +580,7 @@ pub fn WebSoundProbe.measure_events(mut p: WebSoundProbe, game: world.Arcade, ti
     p.cues.measure(mut p.probe, p.bank, game, tick, text)
 }
 
+// #if pe-audio
 test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
     let cfg = r##"{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":480,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
     let .Ok(bank_leg) = WebSoundBank.open(cfg) else { assert false; return }
@@ -611,7 +627,13 @@ test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
         diff += std.f32.abs(pcm_leg[i] - pcm_amb[i]).to_f64()
     }
     assert energy_amb > 1.0 && diff > 1.0
+
+    // Verify `pe_audio.dsp_library_provider()` links `"plugin": "audio", "node": "glass"` via host boundary!
+    let glass_cfg = r##"{"graphs":{"hit":{"gain":0.3,"duration":0.05,"nodes":[{"id":"body","type":"plugin","plugin":"audio","node":"glass","controls":{"hz":660}}]}}}"##
+    let .Ok(glass_bank) = WebSoundBank.open(glass_cfg) else { assert false; return }
+    assert glass_bank.bank.ensure_clip("hit") is .Ok(_)
 }
+// #endif pe-audio
 
 test "w12c_7_web_sound_bank_control_spatial_mode_and_voip" {
     let cfg = r##"{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##

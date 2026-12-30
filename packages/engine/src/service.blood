@@ -683,7 +683,7 @@ fn EngineService.call_checked(
                     let _ = svc.trial_kit_edit(sess, base, next, items[oi], "{}")?
                 }
                 if sub_op == "audio.set" || sub_op == "audio.remove" {
-                    svc_validate_audio_edit(old, next, sub_op, items[oi])?
+                    svc_validate_audio_edit(old, next, sub_op, items[oi], svc.plugins.dsp_library)?
                 }
             }
         }
@@ -701,7 +701,7 @@ fn EngineService.call_checked(
         if op == "kit.apply" { details = svc.trial_kit_edit(sess, base, next, args, details)? }
         preflight_changed_shaders(old, next)?
         if op == "audio.set" || op == "audio.remove" {
-            svc_validate_audio_edit(old, next, op, args)?
+            svc_validate_audio_edit(old, next, op, args, svc.plugins.dsp_library)?
         }
         next.validate_since_with_host(old, svc.plugins)?
         return svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
@@ -3030,6 +3030,7 @@ priv fn svc_validate_audio_edit(
     next: Project,
     op: str,
     args: std.json.Value,
+    dsp_library: Option<pe_plugin.DspLibraryProvider>,
 ) -> Result<(), EngineFault> {
     let audio = svc_effective_audio(next)?
     if !audio.is_object() { return .Ok(()) }
@@ -3040,7 +3041,7 @@ priv fn svc_validate_audio_edit(
         }
         if !has_nodes { return .Ok(()) }
         let audio_json = std.json.encode<std.json.Value>(audio)
-        if sound.GraphBank.compile(audio_json) is .Err(why) {
+        if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
             return .Err(EngineFault.new("validation_failed", why))
         }
         return .Ok(())
@@ -3077,7 +3078,7 @@ priv fn svc_validate_audio_edit(
         }
         if any_real_graph {
             let audio_json = std.json.encode<std.json.Value>(audio)
-            if sound.GraphBank.compile(audio_json) is .Err(why) {
+            if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
                 return .Err(EngineFault.new("validation_failed", why))
             }
         }
@@ -3094,7 +3095,7 @@ priv fn EngineService.dispatch_audio_inspect(svc: EngineService, rev: str, args:
         _ => svc_effective_audio(p)?
     }
     let config_json = if config.is_object() { std.json.encode<std.json.Value>(config) } else { "{}" }
-    let bank = match move sound.GraphBank.compile(config_json) {
+    let bank = match move sound.GraphBank.compile_with_provider(config_json, svc.plugins.dsp_library) {
         .Ok(b) => move b
         .Err(why) => return .Err(EngineFault.new("invalid_request", why))
     }
@@ -3669,7 +3670,7 @@ priv fn EngineService.dispatch_audio_render(
             return .Err(EngineFault.new("invalid_request", "set play.audio.graphs before rendering procedural audio"))
         }
         let samples = std.num.min(std.num.max(j_opt_u64(mix_in, "samples", 24000u64)?, 1u64), sound.BANK_MAX_SAMPLES.to_u64())
-        let om = match sound.OfflineMixer.new(audio_json, 48000.0f64) {
+        let om = match sound.OfflineMixer.new_with_provider(audio_json, 48000.0f64, svc.plugins.dsp_library) {
             .Ok(m) => move m
             .Err(e) => return .Err(EngineFault.new("invalid_request", e))
         }
@@ -3764,7 +3765,7 @@ priv fn EngineService.dispatch_audio_render(
     }
 
     // 2. Full `origin/main` Procedural Graph Path (`sound.GraphBank` + `sound.bank_mix_render`)!
-    let bank = match move sound.GraphBank.compile(audio_json) {
+    let bank = match move sound.GraphBank.compile_with_provider(audio_json, svc.plugins.dsp_library) {
         .Ok(b) => move b
         .Err(e) => return .Err(EngineFault.new("invalid_request", e))
     }

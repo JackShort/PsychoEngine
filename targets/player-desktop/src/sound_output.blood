@@ -93,6 +93,15 @@ pub struct SoundOutput {
     called_at: u64
 }
 
+/// Optional host DSP library provider wired to `pe_audio.dsp_library()` when `pe-audio` is linked.
+pub fn desktop_dsp_library_provider() -> Option<pe_plugin.DspLibraryProvider> {
+    let out: Option<pe_plugin.DspLibraryProvider> = .None
+    // #if pe-audio
+    out = .Some(pe_audio.dsp_library_provider())
+    // #endif pe-audio
+    out
+}
+
 /// Starts the sound. It never fails: without a device the game goes on, and the sound comes with the first one.
 /// SDL has to be open, except for `.Silent` and `.File`.
 pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: sound.SoundPrefs) -> SoundOutput needs { std.sys.Threads, pe.ffi.sdl3.Sdl3Raw } {
@@ -137,7 +146,8 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
         connected: false, paused: false, unsure: false, retry_at: .None, calls: 0u64, called_at: now
     }
     if !s.conductor.plan.graph_source.is_empty() && !s.conductor.plan.graph_plans.is_empty() {
-        match move sound.GraphBank.compile(s.conductor.plan.graph_source) {
+        let dsp_provider = desktop_dsp_library_provider()
+        match move sound.GraphBank.compile_with_provider(s.conductor.plan.graph_source, dsp_provider) {
             .Ok(bank) => {
                 if init_spatial is .None {
                     if bank.routing.spatial is .Some(sp) {
@@ -149,7 +159,7 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
             }
             .Err(message) => { s.state = "unavailable: ${message}" }
         }
-        match move sound.WorldHearing.open(s.conductor.plan.graph_source) {
+        match move sound.WorldHearing.open_with_provider(s.conductor.plan.graph_source, dsp_provider) {
             .Ok(.Some(h)) => { s.hearing.push(move h) }
             .Ok(.None) => {}
             .Err(message) => { s.state = "unavailable: ${message}" }
@@ -173,7 +183,7 @@ pub fn SoundOutput.apply_audio_config(mut s: SoundOutput, audio_json: str) -> Op
 /// Opens `SoundOutput` directly from raw `game.json` `play.audio` JSON, automatically applying
 /// `spatialMode` (even without `graphs` or `pe_audio.ray_acoustics`).
 pub fn SoundOutput.open_audio_json(mode: SoundMode, audio_json: str, prefs: sound.SoundPrefs) -> Result<SoundOutput, str> needs { std.sys.Threads, pe.ffi.sdl3.Sdl3Raw } {
-    let plan = sound.SoundPlan.read(audio_json)?
+    let plan = sound.SoundPlan.read_with_provider(audio_json, desktop_dsp_library_provider())?
     let out = SoundOutput.open(mode, move plan, prefs)
     let _ = out.apply_audio_config(audio_json)
     .Ok(move out)
@@ -363,17 +373,19 @@ pub fn SoundOutput.set_spatial_mode(mut s: SoundOutput, mode: sound.SpatialMode)
     s.send()
 }
 
-/// Propagates a live ray-traced `pe_audio.RayAcousticsResult` to the mixing thread (`AmbisonicEarlyReflectionRenderer`).
-pub fn SoundOutput.set_ray_acoustics(mut s: SoundOutput, move res: pe_audio.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
+/// Propagates a live ray-traced `pe_plugin.RayAcousticsResult` to the mixing thread (`AmbisonicEarlyReflectionRenderer`).
+pub fn SoundOutput.set_ray_acoustics(mut s: SoundOutput, move res: pe_plugin.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.conductor.set_ray_acoustics(move res)
     s.send()
 }
 
+// #if pe-audio
 /// Propagates `pe_audio.SimState.audio.ray_acoustics` (`RayAcousticsProbeState`) to the live mixer.
 pub fn SoundOutput.set_ray_acoustics_probe(mut s: SoundOutput, probe: pe_audio.RayAcousticsProbeState) needs { pe.ffi.sdl3.Sdl3Raw } {
-    s.conductor.set_ray_acoustics_probe(probe)
+    s.conductor.set_ray_acoustics(pe_audio.ray_acoustics_result_from_probe(probe))
     s.send()
 }
+// #endif pe-audio
 
 /// Mounts the zero-allocation 48 kHz `VoipSpatialMixer` inside the live `Booth`/`Mixer`.
 pub fn SoundOutput.enable_voip(mut s: SoundOutput, order: sound.AmbisonicOrder, max_seats: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
@@ -388,7 +400,7 @@ pub fn SoundOutput.set_voip_seat_pose(mut s: SoundOutput, seat_id: u16, world_po
 }
 
 /// Updates a remote VOIP seat's ray-traced room acoustics (occlusion LPF + early reflections + RT60).
-pub fn SoundOutput.set_voip_seat_ray_acoustics(mut s: SoundOutput, seat_id: u16, move res: pe_audio.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
+pub fn SoundOutput.set_voip_seat_ray_acoustics(mut s: SoundOutput, seat_id: u16, move res: pe_plugin.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.conductor.set_voip_seat_ray_acoustics(seat_id, move res)
     s.send()
 }
@@ -599,6 +611,7 @@ pub fn SoundOutput.close(move s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     std.sync.Shared.release_mutex(move letters)
 }
 
+// #if pe-audio
 test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delta" {
     provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
         let cfg = r##"{"reverb":0.15,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
@@ -664,6 +677,7 @@ test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delt
         out_amb.close()
     }
 }
+// #endif pe-audio
 
 test "w12c_7_desktop_sound_output_auto_spatial_mode_from_game_json_without_ray_acoustics" {
     provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {

@@ -45,7 +45,7 @@ pub struct VoipSeatPcmFrame {
 /// Per-seat ray-acoustics snapshot routed into `VoipSpatialMixer`.
 pub struct VoipSeatAcousticsUpdate {
     pub seat_id: u16
-    pub result: pe_audio.RayAcousticsResult
+    pub result: pe_plugin.RayAcousticsResult
 }
 
 /// Sideband spatialization, RayAcoustics, 3D listener basis, and VOIP control batch passed from
@@ -54,7 +54,7 @@ pub struct SpatialSync {
     pub spatial_mode: Option<SpatialMode>
     pub listener_pos: Option<[f32; 3]>
     pub listener_frame: Option<([f32; 3], [f32; 3], [f32; 3])>
-    pub ray_acoustics: Option<pe_audio.RayAcousticsResult>
+    pub ray_acoustics: Option<pe_plugin.RayAcousticsResult>
     pub voip_enable: Option<(AmbisonicOrder, u64)>
     pub voip_poses: Vec<VoipSeatPoseUpdate>
     pub voip_acoustics: Vec<VoipSeatAcousticsUpdate>
@@ -141,7 +141,7 @@ pub struct Mixer {
     ray_er: Vec<AmbisonicEarlyReflectionRenderer>
     ray_er_buf: Vec<AmbisonicBuffer>
     ray_er_dec: Vec<AmbisonicBinauralDecoder>
-    ray_acoustics: Vec<pe_audio.RayAcousticsResult>
+    ray_acoustics: Vec<pe_plugin.RayAcousticsResult>
     ray_mono: Vec<f32>
     ray_out_l: Vec<f32>
     ray_out_r: Vec<f32>
@@ -223,9 +223,9 @@ pub fn Mixer.set_listener_pose(
     m.set_listener_frame(forward, right, up)
 }
 
-/// Installs a live ray-traced `pe_audio.RayAcousticsResult` into `Mixer`, activating Ambisonics +
+/// Installs a live ray-traced `pe_plugin.RayAcousticsResult` into `Mixer`, activating Ambisonics +
 /// `AmbisonicEarlyReflectionRenderer` pre-allocated buffers (zero allocs during `render`!).
-pub fn Mixer.set_ray_acoustics(mut m: Mixer, move res: pe_audio.RayAcousticsResult) {
+pub fn Mixer.set_ray_acoustics(mut m: Mixer, move res: pe_plugin.RayAcousticsResult) {
     if !m.spatial_mode.is_ambisonics() {
         m.set_spatial_mode(.AmbisonicsFoa)
     }
@@ -265,7 +265,7 @@ pub fn Mixer.voip_set_seat_pose(mut m: Mixer, seat_id: u16, world_pos: [f32; 3],
     m.voip[0u64].set_seat_pose(seat_id, world_pos, gain, muted)
 }
 
-pub fn Mixer.voip_set_seat_ray_acoustics(mut m: Mixer, seat_id: u16, res: pe_audio.RayAcousticsResult) {
+pub fn Mixer.voip_set_seat_ray_acoustics(mut m: Mixer, seat_id: u16, res: pe_plugin.RayAcousticsResult) {
     if m.voip.is_empty() { m.enable_voip(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
     m.voip[0u64].set_seat_ray_acoustics(seat_id, res)
 }
@@ -337,7 +337,7 @@ pub fn Mixer.new(rate: f64, reverb: f32) -> Mixer {
         listener_pos: [0.0f32, 0.0f32, 0.0f32]
         listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
         ray_er: Vec.new<AmbisonicEarlyReflectionRenderer>(), ray_er_buf: Vec.new<AmbisonicBuffer>()
-        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_audio.RayAcousticsResult>()
+        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_plugin.RayAcousticsResult>()
         ray_mono: Vec.new<f32>(), ray_out_l: Vec.new<f32>(), ray_out_r: Vec.new<f32>()
         voip: Vec.new<VoipSpatialMixer>(), voip_l: Vec.new<f32>(), voip_r: Vec.new<f32>()
     }
@@ -361,7 +361,7 @@ pub fn Mixer.dormant(rate: f64) -> Mixer {
         listener_pos: [0.0f32, 0.0f32, 0.0f32]
         listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
         ray_er: Vec.new<AmbisonicEarlyReflectionRenderer>(), ray_er_buf: Vec.new<AmbisonicBuffer>()
-        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_audio.RayAcousticsResult>()
+        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_plugin.RayAcousticsResult>()
         ray_mono: Vec.new<f32>(), ray_out_l: Vec.new<f32>(), ray_out_r: Vec.new<f32>()
         voip: Vec.new<VoipSpatialMixer>(), voip_l: Vec.new<f32>(), voip_r: Vec.new<f32>()
     }
@@ -745,17 +745,44 @@ test "w12_wire_6_mixer_ambisonics_ray_acoustics_and_booth_voip_zero_alloc_pcm_de
     let m_ambi = make_placed_mixer(.AmbisonicsSoa)
     let m_ray = make_placed_mixer(.AmbisonicsSoa)
 
-    // Build concrete room RayAcousticsResult with real early reflection taps
-    let sc = pe_audio.AcousticScene.new()
-    let conc = sc.material_index(.Concrete)
-    let _ = sc.add_room_box([-6.0f32, 0.0f32, -6.0f32], [6.0f32, 4.0f32, 6.0f32], conc, conc, [conc, conc, conc, conc])
-    let bvh = sc.build_bvh()
-    let ray_res = pe_audio.trace_acoustic_probe(
-        bvh,
-        [-2.0f32, 1.7f32, -1.0f32],
-        [0.0f32, 1.7f32, 0.0f32],
-        pe_audio.AcousticProbeConfig.default(),
-    )
+    // Construct concrete-room `pe_plugin.RayAcousticsResult` fixture with directional early reflection taps
+    // (full BVH ray-trace -> `Mixer` integration is covered in `packages/pe-verify` & player tests).
+    let ray_taps = Vec.new<pe_plugin.EarlyReflectionTap>()
+    ray_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.0085f32, distance: 2.91f32, dir: [-0.7071f32, 0.0f32, -0.7071f32],
+        gain_low: 0.34f32, gain_mid: 0.30f32, gain_high: 0.24f32, order: 1u32, group_id: 1u32,
+    })
+    ray_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.0145f32, distance: 4.97f32, dir: [0.60f32, 0.25f32, -0.76f32],
+        gain_low: 0.26f32, gain_mid: 0.22f32, gain_high: 0.16f32, order: 1u32, group_id: 2u32,
+    })
+    ray_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.0210f32, distance: 7.20f32, dir: [-0.30f32, 0.80f32, -0.52f32],
+        gain_low: 0.20f32, gain_mid: 0.17f32, gain_high: 0.12f32, order: 1u32, group_id: 3u32,
+    })
+    ray_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.0285f32, distance: 9.77f32, dir: [0.45f32, -0.45f32, 0.77f32],
+        gain_low: 0.15f32, gain_mid: 0.12f32, gain_high: 0.09f32, order: 2u32, group_id: 4u32,
+    })
+    let ray_res = pe_plugin.RayAcousticsResult {
+        direct_visible: true
+        direct_distance: 2.236f32
+        direct_delay_s: 0.0065f32
+        direct_dir: [-0.894427f32, 0.0f32, -0.447214f32]
+        direct_gain: [0.44f32, 0.43f32, 0.41f32]
+        early_taps: move ray_taps
+        rt60: pe_plugin.Rt60Estimate {
+            low: 1.40f32, mid: 1.15f32, high: 0.82f32,
+            early_to_late_ratio: 0.65f32, wet_gain: 0.40f32,
+            mean_free_path: 6.0f32, escape_fraction: 0.0f32,
+        }
+        edc_bin_s: 0.01f32
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: 512u32
+        total_bounces: 2048u64
+    }
     m_ray.set_ray_acoustics(clone_ray_acoustics_result(ray_res))
     assert m_ray.has_ray_acoustics()
 

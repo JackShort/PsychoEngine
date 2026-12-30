@@ -4,7 +4,7 @@
 ///    - Right speaker -> Right vs Left ear energy ratio > 4x (mirror symmetry)!
 ///    - Front center speaker -> balanced L == R!
 ///    - 180-degree Wigner-D listener head rotation flips Left speaker to Right ear!
-/// 2. Ray-traced room acoustics (`pe_audio.AcousticScene` + `trace_acoustic_probe`):
+/// 2. Ray-traced room acoustics (`pe_plugin.RayAcousticsResult` fixtures):
 ///    - Unoccluded vs behind concrete wall -> dramatic occlusion attenuation + high-frequency LPF rolloff!
 ///    - Early reflections + RT60 late reverb tail rings out after dry speech stops!
 /// 3. Master bus `Limiter` prevents clipping above full scale (`peak <= 1.0`).
@@ -125,20 +125,61 @@ test "voip_spatial_mixer_ambisonics_lateral_panning_exceeds_4x_energy_ratio_and_
 }
 
 test "voip_spatial_mixer_ray_acoustics_occlusion_lpf_and_rt60_reverb_tail" {
-    // Build a concrete acoustic room with a solid concrete dividing wall between listener and occluded speaker!
-    let sc = pe_audio.AcousticScene.new()
-    let m_conc = sc.material_index(.Concrete)
-    let _ = sc.add_room_box([-8.0f32, 0.0f32, -8.0f32], [8.0f32, 5.0f32, 8.0f32], m_conc, m_conc, [m_conc, m_conc, m_conc, m_conc])
-    // Thick wall blocking z = -2.5 from x = -4..4, y = 0..4.5
-    let _ = sc.add_box([0.0f32, 2.25f32, -2.5f32], [4.0f32, 2.25f32, 0.2f32], m_conc, 10u32)
-    let bvh = sc.build_bvh()
-
+    // Construct clear-LOS vs concrete-wall-occluded `pe_plugin.RayAcousticsResult` fixtures
+    // (full BVH ray-trace -> `VoipSpatialMixer` integration is covered in `packages/pe-verify`).
     let listener: [f32; 3] = [0.0f32, 1.7f32, 0.0f32]
     let clear_pos: [f32; 3] = [0.0f32, 1.7f32, -1.5f32]
     let occluded_pos: [f32; 3] = [0.0f32, 1.7f32, -4.0f32]
 
-    let probe_clear = pe_audio.trace_acoustic_probe(bvh, clear_pos, listener, pe_audio.AcousticProbeConfig.default())
-    let probe_occ = pe_audio.trace_acoustic_probe(bvh, occluded_pos, listener, pe_audio.AcousticProbeConfig.default())
+    let clear_taps = Vec.new<pe_plugin.EarlyReflectionTap>()
+    clear_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.012f32, distance: 4.1f32, dir: [0.7f32, 0.1f32, -0.7f32],
+        gain_low: 0.30f32, gain_mid: 0.26f32, gain_high: 0.20f32, order: 1u32, group_id: 1u32,
+    })
+    clear_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.021f32, distance: 7.2f32, dir: [-0.65f32, 0.25f32, -0.71f32],
+        gain_low: 0.22f32, gain_mid: 0.18f32, gain_high: 0.14f32, order: 1u32, group_id: 2u32,
+    })
+    let occ_taps = Vec.new<pe_plugin.EarlyReflectionTap>()
+    occ_taps.push(pe_plugin.EarlyReflectionTap {
+        delay_s: 0.028f32, distance: 9.6f32, dir: [0.6f32, 0.3f32, -0.74f32],
+        gain_low: 0.10f32, gain_mid: 0.08f32, gain_high: 0.04f32, order: 2u32, group_id: 3u32,
+    })
+    let conc_rt60 = pe_plugin.Rt60Estimate {
+        low: 1.85f32, mid: 1.50f32, high: 1.05f32,
+        early_to_late_ratio: 0.55f32, wet_gain: 0.45f32,
+        mean_free_path: 7.4f32, escape_fraction: 0.0f32,
+    }
+    let probe_clear = pe_plugin.RayAcousticsResult {
+        direct_visible: true
+        direct_distance: 1.5f32
+        direct_delay_s: 0.0044f32
+        direct_dir: [0.0f32, 0.0f32, -1.0f32]
+        direct_gain: [0.66f32, 0.65f32, 0.63f32]
+        early_taps: move clear_taps
+        rt60: conc_rt60
+        edc_bin_s: 0.01f32
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: 512u32
+        total_bounces: 2048u64
+    }
+    let probe_occ = pe_plugin.RayAcousticsResult {
+        direct_visible: false
+        direct_distance: 4.0f32
+        direct_delay_s: 0.0117f32
+        direct_dir: [0.0f32, 0.0f32, -1.0f32]
+        direct_gain: [0.04f32, 0.03f32, 0.01f32]
+        early_taps: move occ_taps
+        rt60: conc_rt60
+        edc_bin_s: 0.01f32
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: 512u32
+        total_bounces: 2048u64
+    }
     assert probe_clear.direct_visible
     assert !probe_occ.direct_visible
 

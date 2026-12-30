@@ -167,6 +167,23 @@ pub struct Playback {
 }
 
 pub fn Playback.open(text:str) -> Result<Playback,str> {
+    Playback.open_with_provider(text, .None)
+}
+
+pub fn Playback.open_with_libs(text:str, raw_libs: pe_codec.SortedMap<std.json.Value>) -> Result<Playback,str> {
+    playback_open_impl(text, raw_libs, .None, true)
+}
+
+pub fn Playback.open_with_provider(text:str, provider: Option<pe_plugin.DspLibraryProvider>) -> Result<Playback,str> {
+    playback_open_impl(text, pe_codec.SortedMap.new<std.json.Value>(), provider, false)
+}
+
+priv fn playback_open_impl(
+    text:str,
+    raw_libs: pe_codec.SortedMap<std.json.Value>,
+    provider: Option<pe_plugin.DspLibraryProvider>,
+    use_libs: bool,
+) -> Result<Playback,str> {
     let options=std.json.Value.parse(text) catch {std.json.Bad {..} => return .Err("Invalid sound player options")}
     let rate=io_cap(options,"rate",48000u64)
     if rate<8000u64 || rate>192000u64 {return .Err("Invalid device sample rate")}
@@ -197,7 +214,11 @@ pub fn Playback.open(text:str) -> Result<Playback,str> {
             if !is_sound_name(name) {return .Err("Invalid audio asset identity")}
         }
     }
-    let plan=SoundPlan.read(encoded)?
+    let plan = if use_libs {
+        SoundPlan.read_with_libs(encoded, raw_libs)?
+    } else {
+        SoundPlan.read_with_provider(encoded, provider)?
+    }
     let film:Option<FilmTrack> = .None
     if !(take is .Null) {
         film=.Some(FilmTrack.read(take,plan,rate)?)
@@ -218,7 +239,11 @@ pub fn Playback.open(text:str) -> Result<Playback,str> {
     }
     let graph:Option<GraphBank> = .None
     if !plan.graph_plans.is_empty() {
-        let bank=GraphBank.compile(encoded)?
+        let bank = if use_libs {
+            GraphBank.compile_with_libs(encoded, raw_libs)?
+        } else {
+            GraphBank.compile_with_provider(encoded, provider)?
+        }
         let budgets=sound_part(options,"budgets")
         if !(budgets is .Null) {bank.limit_samples(budgets.encode())?}
         let b=bank.limits

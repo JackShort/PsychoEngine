@@ -50,11 +50,21 @@ test "Playback finite noise and filter voices use the exported bank clip" {
     assert player.mixer.stream.device[0u64].bank.cache.is_empty()
 }
 
+priv fn mock_plugin_dsp_lookup(plugin_id: str) -> Option<std.json.Value> {
+    if plugin_id != "mock" { return .None }
+    let lib_json = r#"{"version":1,"nodes":{"bell":{"inputs":[],"controls":{"hz":{"default":440,"min":20,"max":12000}},"nodes":[{"id":"tone","type":"oscillator","wave":"sine","hz":{"control":"hz"}}],"output":"tone"}}}"#
+    let v = std.json.Value.parse(lib_json) catch { _ => return .None }
+    .Some(move v)
+}
+
 test "Playback linked plugin voices use the exported bank clip" {
-    let base = r#"{"graphs":{"hit":{"gain":0.3,"duration":0.03,"nodes":[{"id":"body","type":"plugin","plugin":"audio","node":"glass","controls":{"hz":660}}]}}}"#
-    let .Ok(bank) = GraphBank.compile(base) else { assert false; return }
+    let base = r#"{"graphs":{"hit":{"gain":0.3,"duration":0.03,"nodes":[{"id":"body","type":"plugin","plugin":"mock","node":"bell","controls":{"hz":660}}]}}}"#
+    // Without a registered plugin library provider, plugin DSP nodes fail cleanly.
+    assert GraphBank.compile(base) is .Err(_)
+    let prov: Option<pe_plugin.DspLibraryProvider> = .Some(pe_plugin.DspLibraryProvider { lookup: mock_plugin_dsp_lookup })
+    let .Ok(bank) = GraphBank.compile_with_provider(base, prov) else { assert false; return }
     let .Ok(i) = bank.ensure_clip("hit") else { assert false; return }
-    let .Ok(player) = Playback.open("{\"base\":${base}}") else { assert false; return }
+    let .Ok(player) = Playback.open_with_provider("{\"base\":${base}}", prov) else { assert false; return }
     assert player.begin() is .Ok(_)
     assert player.inspect().contains(bank.cache[i].digest)
     let .Some(rec) = player.conductor.baked_graphs[0u64] else { assert false; return }
