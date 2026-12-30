@@ -9,6 +9,7 @@ identical deterministic multi-prop architectural scene.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import statistics
@@ -111,8 +112,18 @@ def _ensure_city_web_export(ctx: BenchContext, cfg: EngineConfig) -> Path:
     return project / "dist/web"
 
 
+def _want_browser_1440p() -> bool:
+    return os.environ.get("PE_BENCH_1440P", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
     avail = cfg.availability()
+    if _want_browser_1440p():
+        if ctx.node_bin is None:
+            return False, "Node.js not found for 2560x1440 browser WebGPU benchmark"
+        if avail["client_ready"] or avail["web_export_ready"]:
+            return True, "2560x1440 browser WebGPU harness ready (webgpu-1440p-bench.mjs)"
+        return False, f"client player_bg.wasm missing: {avail['client']}"
     if ctx.browser or cfg.web_export is not None:
         if ctx.node_bin is None:
             return False, "Node.js not found for browser city-parity.mjs"
@@ -124,6 +135,95 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
     if not avail["engine_ready"]:
         return False, f"engine binary missing: {avail['engine']}"
     return True, "native headless render.capture ready"
+
+
+def _run_browser_1440p_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> SampleResult:
+    frames = 20 if ctx.quick else 48
+    warmup = 8 if ctx.quick else 16
+    work = ctx.out_dir / "rendering" / f"browser-1440p-{sample_idx}-{cfg.label}"
+    work.mkdir(parents=True, exist_ok=True)
+    out_json = work / "report-1440p.json"
+    script = ROOT / "tests/e2e/webgpu-1440p-bench.mjs"
+    args: List[Any] = [
+        "--width=2560",
+        "--height=1440",
+        f"--frames={frames}",
+        f"--warmup={warmup}",
+        "--compact",
+        f"--out={out_json}",
+    ]
+    if cfg.client.is_dir() and (cfg.client / "player_bg.wasm").is_file():
+        args.append(f"--client={cfg.client}")
+    if cfg.web_export and cfg.web_export.is_dir():
+        args.append(f"--web={cfg.web_export}")
+        args.append(f"--orders={cfg.orders_filename}")
+    else:
+        scenes = os.environ.get("PE_BENCH_1440P_SCENES", "bell-yard,city-lamps,city-vis-binned")
+        args.append(f"--scenes={scenes}")
+
+    report, proc = ctx.run_node(
+        script,
+        args,
+        timeout=max(240, (frames + warmup) * 3 + 120),
+    )
+    scenes_out = report.get("scenes") or []
+    primary_scene = next((s for s in scenes_out if s.get("scene") == "city-lamps"), None) or (
+        scenes_out[0] if scenes_out else {}
+    )
+    gpu_passes = primary_scene.get("gpu_passes_ms") or {}
+    cpu_ms = primary_scene.get("cpu_ms") or {}
+    startup = primary_scene.get("startup") or {}
+    mem = primary_scene.get("memory") or {}
+    fps = primary_scene.get("fps") or {}
+
+    gpu_p50 = float(gpu_passes.get("total_gpu_ms") or 0.0)
+    frame_p50 = float(startup.get("steady_frame_ms") or gpu_p50)
+    metrics: Dict[str, float] = {
+        "frame_p50_ms": frame_p50,
+        "gpu_p50_ms": gpu_p50,
+        "gpu_p95_ms": float(gpu_passes.get("total_gpu_p95_ms") or gpu_p50),
+        "gpu_p99_ms": float(gpu_passes.get("total_gpu_p99_ms") or gpu_p50),
+        "fps_p50": float(fps.get("effective_p50") or 0.0),
+        "first_frame_ms": float(startup.get("first_frame_ms") or 0.0),
+        "steady_frame_ms": frame_p50,
+        "wasm_tick_p50_ms": float((cpu_ms.get("wasm_tick_ms") or {}).get("p50") or 0.0),
+        "wasm_prepare_p50_ms": float((cpu_ms.get("wasm_prepare_ms") or {}).get("p50") or 0.0),
+        "decode_p50_ms": float((cpu_ms.get("decode_ms") or {}).get("p50") or 0.0),
+        "submit_p50_ms": float((cpu_ms.get("submit_ms") or {}).get("p50") or 0.0),
+        "gpu_depth_ms": float(gpu_passes.get("depth") or 0.0),
+        "gpu_forward_ms": float(gpu_passes.get("forward") or 0.0),
+        "gpu_clouds_ms": float(gpu_passes.get("clouds") or 0.0),
+        "gpu_compose_ms": float(gpu_passes.get("compose") or 0.0),
+        "gpu_post_ms": float(gpu_passes.get("post") or 0.0),
+        "validation_errors": float(report.get("validation_error_count") or 0),
+        "width": 2560.0,
+        "height": 1440.0,
+    }
+    return SampleResult(
+        engine=cfg.label,
+        sample_index=sample_idx,
+        primary_value=frame_p50,
+        primary_unit="ms",
+        metrics=metrics,
+        digests={
+            "resolution": "2560x1440",
+            "scenes_sha256": sha256_json([s.get("scene") for s in scenes_out]),
+        },
+        memory_bytes={
+            "wasm_opened": int(mem.get("wasmMemoryOpeningBytes") or 0),
+            "wasm_warmed": int(mem.get("wasmMemoryWarmedBytes") or 0),
+            "wasm_final": int(mem.get("wasmMemoryBytes") or 0),
+            "gpu_estimate": int(mem.get("gpuMemoryEstimateBytes") or 0),
+            "native_rss_max": int(proc["max_rss_bytes"]),
+        },
+        bytes_copied=out_json.stat().st_size if out_json.is_file() else 0,
+        notes={
+            "mode": "browser-webgpu-1440p",
+            "primary_scene": primary_scene.get("scene"),
+            "adapter": primary_scene.get("adapter"),
+            "report_path": str(out_json),
+        },
+    )
 
 
 def _run_browser_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> SampleResult:
@@ -257,6 +357,8 @@ def _run_native_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) ->
 
 
 def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> SampleResult:
+    if _want_browser_1440p():
+        return _run_browser_1440p_sample(ctx, cfg, sample_idx)
     if ctx.browser or cfg.web_export is not None:
         return _run_browser_sample(ctx, cfg, sample_idx)
     return _run_native_sample(ctx, cfg, sample_idx)
@@ -269,13 +371,28 @@ BENCHMARK = SubsystemSpec(
     primary_metric="frame_or_capture_p50",
     primary_unit="ms",
     lower_is_better=True,
-    surfaces=["WebGPU Browser (city-parity.mjs)", "Native Headless (render.capture)", "Desktop (scene_speed.py)"],
-    reuses=["tests/e2e/city_parity.py", "tests/e2e/city-parity.mjs", "tests/e2e/scene_speed.py"],
-    description="24,265-entity WebGPU city rendering parity (--browser) & native headless render.capture throughput.",
+    surfaces=[
+        "WebGPU Browser (city-parity.mjs)",
+        "WebGPU Browser 2560x1440 (webgpu-1440p-bench.mjs)",
+        "Native Headless (render.capture)",
+        "Desktop (scene_speed.py)",
+    ],
+    reuses=[
+        "tests/e2e/city_parity.py",
+        "tests/e2e/city-parity.mjs",
+        "tests/e2e/webgpu-1440p-bench.mjs",
+        "tests/e2e/scene_speed.py",
+    ],
+    description="24,265-entity WebGPU city rendering parity (--browser), 2560x1440 Chrome WebGPU profiling (--1440p / PE_BENCH_1440P=1) & native headless render.capture throughput.",
     check_prereqs=_check_prereqs,
     run_sample=_run_sample,
     root_cause_hint="Check draw-list sorting, shadow cascade refresh, visibility culling, or WGSL pipeline overhead",
 )
 
 if __name__ == "__main__":
+    if "--1440p" in sys.argv or "--browser-1440p" in sys.argv:
+        sys.argv = [a for a in sys.argv if a not in ("--1440p", "--browser-1440p")]
+        os.environ["PE_BENCH_1440P"] = "1"
+        if "--browser" not in sys.argv:
+            sys.argv.append("--browser")
     run_standalone_suite(BENCHMARK)
