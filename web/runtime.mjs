@@ -854,7 +854,9 @@ let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, l
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
-const text = data => new TextDecoder().decode(data)
+// Browsers refuse to read text out of memory that threads share, so that is copied first.
+const text = data => new TextDecoder().decode(
+  typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer ? data.slice() : data)
 const message = e => String(e?.message || e)
 const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
