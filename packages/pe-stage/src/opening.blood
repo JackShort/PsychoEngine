@@ -207,12 +207,6 @@ priv fn needs_skin_target(project: world.Project, catalogue: art.Catalogue) -> b
     false
 }
 
-priv fn has_hair_visual(v: world.VisualSpec) -> bool {
-    if v.shading is .Some(s) && s.family == .Hair { return true }
-    for child in v.parts { if has_hair_visual(child) { return true } }
-    false
-}
-
 priv fn visual_first_asset(v: world.VisualSpec) -> Option<str> {
     if v.asset is .Some(id) { return .Some(id.clone()) }
     for child in v.parts {
@@ -340,7 +334,9 @@ priv fn discover_authored_hair_groom(
     let wanted_joint_name: Option<str> = .None
     let matched_asset: Option<str> = .None
 
-    // 1. Scan entities for explicit hair groom metadata (`custom_json`, `plugin_data`, `asset.settings`, or `.Hair` shading).
+    // Hair shading can belong to an eyebrow, a beard or a card. It describes
+    // the existing surface and does not request another scalp at the actor root.
+    // 1. Scan entities and their assets for explicit hair groom metadata.
     for ei in 0u64..project.scene.entities.len() {
         let e: view world.Entity = project.scene.entities[ei]
         let entity_decl = false
@@ -365,10 +361,7 @@ priv fn discover_authored_hair_groom(
             }
         }
         let ent_asset: Option<str> = match e.visual {
-            .Some(v) => {
-                if has_hair_visual(v) { entity_decl = true }
-                visual_first_asset(v)
-            }
+            .Some(v) => visual_first_asset(v)
             .None => .None
         }
         if ent_asset is .Some(aid) {
@@ -406,7 +399,7 @@ priv fn discover_authored_hair_groom(
         }
     }
 
-    // 2. Scan cooked catalogue models (`piece.tress == .Some(.Strands)` or `.Hair` shading or `render_toggles.hair_groom`).
+    // 2. Preserve authored strand geometry and the explicit groom toggle.
     let toggle_hair = match project.game.environment.render_toggles {
         .Some(rt) => rt.hair_groom ?? false
         .None => false
@@ -416,7 +409,6 @@ priv fn discover_authored_hair_groom(
         let model_has_hair = false
         for pi in 0u64..m.pieces.len() {
             if m.pieces[pi].tress == .Some(.Strands) { model_has_hair = true }
-            if m.pieces[pi].material.shading is .Some(s) && s.family == .Hair { model_has_hair = true }
         }
         let is_matched_model = match matched_asset {
             .Some(aid) => m.source == aid || m.mesh_id == aid
@@ -452,6 +444,46 @@ priv fn discover_authored_hair_groom(
 
     if !found { return .None }
     .Some((cfg, move bind))
+}
+
+test "hair shading on a visual does not create a simulated scalp" {
+    let scene = world.SceneData.new("main")
+    let actor = world.Entity.new("brows", "Brows")
+    let visual = world.VisualSpec.default()
+    visual.shading = .Some(world.Shading { family: .Hair })
+    actor.visual = .Some(move visual)
+    scene.entities.push(move actor)
+    let project = world.Project.new(world.Game.default("brows", "Brows"), move scene)
+    let catalogue = art.Catalogue.new()
+    assert discover_authored_hair_groom(project, catalogue, false) is .None
+}
+
+test "hair shaded meshes and cards do not invent a scalp but authored strands remain bound" {
+    let scene = world.SceneData.new("main")
+    let actor = world.Entity.new("hero", "Hero")
+    let visual = world.VisualSpec.default()
+    visual.kind = "model"
+    visual.asset = .Some("brows")
+    actor.visual = .Some(move visual)
+    actor.transform.translation = [1.0f32, 2.0f32, 3.0f32]
+    scene.entities.push(move actor)
+    let project = world.Project.new(world.Game.default("hero", "Hero"), move scene)
+    let catalogue = art.Catalogue.new()
+    let model = art.Model.none()
+    model.source = "brows"
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32
+        min: [-0.06f32, 1.73f32, 0.07f32], max: [0.06f32, 1.75f32, 0.11f32]
+        material: art.Finish { shading: .Some(world.Shading { family: .Hair }) }
+    })
+    catalogue.models.push(move model)
+    assert discover_authored_hair_groom(project, catalogue, false) is .None
+    catalogue.models[0u64].pieces[0u64].tress = .Some(.Cards)
+    assert discover_authored_hair_groom(project, catalogue, true) is .None
+    catalogue.models[0u64].pieces[0u64].tress = .Some(.Strands)
+    let .Some((cfg, binding)) = discover_authored_hair_groom(project, catalogue, false) else { assert false; return }
+    assert binding.entity_id == "hero"
+    assert cfg.head_center_x == 1.0f32 && cfg.head_center_y == 2.0f32 && cfg.head_center_z == 3.0f32
 }
 
 /// Extracts uncompressed RGBA8 height+alpha texels (`R = height`, `A = alpha`) from a prepared
