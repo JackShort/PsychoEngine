@@ -231,15 +231,11 @@ TEMP_VIEW_INDEX_PROJ_RE = re.compile(
 LARGE_COPY_BYTES_RE = re.compile(r"\bis\s+(\d+)\s+bytes\b")
 
 # ---------------------------------------------------------------------------
-# Guard 7 baselines: Core-to-Plugin Dependency Hygiene (Wave B1 ratchet -> 0/0)
+# Guard 7 baselines: Core-to-Plugin Dependency Hygiene (Wave B1 complete: 0/0!)
 # ---------------------------------------------------------------------------
 CORE_PLUGIN_HYGIENE_EXCLUDED = frozenset({"pe-stock", "pe-verify"})
 
-LEGACY_CORE_TO_PLUGIN_DEPS: frozenset[tuple[str, str]] = frozenset({
-    ("pe-stage", "pe-atmosphere"),
-    ("pe-stage", "pe-cloth"),
-    ("sound", "pe-audio"),
-})
+LEGACY_CORE_TO_PLUGIN_DEPS: frozenset[tuple[str, str]] = frozenset()
 
 # ---------------------------------------------------------------------------
 # Guard 8 baselines: Shipped Player Manifest Purity (Wave B2 ratchet -> 0/0)
@@ -2982,6 +2978,7 @@ Package {
         )
 
         # 7b. Guard 7 allows the 3 frozen Wave B1 legacy deps and emits tighten notes when removed
+        # 7b. Guard 7 rejects re-introduced sound -> pe-audio (Wave B1 tightened ratchet to 0/0)
         g7_leg = tmp_root / "g7_legacy"
         files = _clean_synthetic_repo()
         files["packages/sound/package.blood"] = """
@@ -2996,24 +2993,27 @@ Package {
 """
         _write_tree(g7_leg, files)
         r7_leg = guard_core_plugin_dependency_hygiene(g7_leg)
-        check("g7_allows_legacy_sound_audio_and_ignores_comments", r7_leg["ok"] and r7_leg["stats"]["legacy_present"] == 1, str(r7_leg))
+        check("g7_rejects_reintroduced_sound_audio_and_ignores_comments", (not r7_leg["ok"]) and len(r7_leg["violations"]) == 1, str(r7_leg))
 
-        # 7c. Guard 7 emits tighten note once a legacy dep (sound -> pe-audio) is removed
+        # 7c. Guard 7 passes clean sound -> pe-plugin with 0/0 legacy cap
         g7_tight = tmp_root / "g7_tighten"
         files = _clean_synthetic_repo()
         files["packages/sound/package.blood"] = """
 Package {
     name: "sound"
     caps: []
-    deps: [Dep { name: "pe-plugin", caps: [] }]
+    deps: [
+        // Dep { name: "pe-destruction", caps: [] }
+        Dep { name: "pe-plugin", caps: [] }
+    ]
 }
 """
         _write_tree(g7_tight, files)
         r7_tight = guard_core_plugin_dependency_hygiene(g7_tight)
         check(
-            "g7_emits_tighten_note_when_legacy_eliminated",
-            r7_tight["ok"] and any("sound -> pe-audio" in n for n in r7_tight["notes"]),
-            str(r7_tight["notes"]),
+            "g7_passes_clean_core_with_zero_legacy_cap",
+            r7_tight["ok"] and r7_tight["stats"]["legacy_present"] == 0 and r7_tight["stats"]["legacy_cap"] == 0,
+            str(r7_tight),
         )
 
         # 8a. Guard 8 catches `pe.ffi.codecs` re-entering player-desktop OR PLAYER_NEEDS
