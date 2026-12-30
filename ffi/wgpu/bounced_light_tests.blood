@@ -110,3 +110,142 @@ test "a flash at the edge of the grids does not light the country beyond" {
         }
     }
 }
+
+/// Half floats
+priv const HALF_ONE: u32 = 0x3c00u32
+priv const HALF_TWO: u32 = 0x4000u32
+priv const HALF_THREE: u32 = 0x4200u32
+
+/// A record of a light probe: its place, the light alike in all three colours, how much more of that
+/// comes from above than from the horizon, and whether it stands.
+priv fn probe_words(at: [f32; 3], half: u32, balance: i32, stands: bool) -> Vec<u32> {
+    let row: Vec<u32> = [std.f32.to_bits(at[0u64]), std.f32.to_bits(at[1u64]), std.f32.to_bits(at[2u64])]
+    row.push((if stands { 1u32 } else { 600u32 << 1u32 }) | (7u32 << 11u32) | ((balance & 4095i32).to_u32() << 20u32))
+    row.push(half | half << 16u32)
+    row.push(half)
+    while row.len() < 16u64 { row.push(0u32) }
+    row
+}
+
+test "what surfaces read of a probe moves towards what its rays found" {
+    provide { WgpuRaw } {
+        let c = { let .Some(one) = Card.open(0u32) else { return }; one }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let place: [f32; 3] = [4.0f32, 1.0f32, -3.0f32]
+        let (shown, found): (Vec<u32>, Vec<u32>) = ([], [])
+        let put = |mut out: Vec<u32>, row: Vec<u32>| -> () { out.append_copy(row) }
+        // 0 gets brighter, 1 vanishes in something solid, 2 comes out of it, 3 becomes another
+        // cell's, 4 steps aside in its cell, 5 waits for its first rays and 6 is the light past the grid.
+        for _ in 0u64..7u64 { put(mut shown, probe_words(place, HALF_ONE, 1000i32, true)) }
+        shown[2u64 * 16u64 + 3u64] = 0u32
+        put(mut found, probe_words(place, HALF_THREE, 0i32, true))
+        put(mut found, probe_words(place, 0u32, 0i32, false))
+        put(mut found, probe_words(place, HALF_TWO, 0i32, true))
+        put(mut found, probe_words([4.0f32, 1.0f32, 26.0f32], HALF_TWO, 0i32, true))
+        put(mut found, probe_words([4.5f32, 1.0f32, -3.0f32], HALF_TWO, 0i32, true))
+        for _ in 0u64..16u64 { found.push(0u32) }
+        put(mut found, probe_words(place, HALF_THREE, 0i32, true))
+        let use_of = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+        let (field, next) = (c.buffer(shown.view_of(), use_of)?, c.buffer(found.view_of(), use_of)?)
+        let by = pe_render.Glide { light: 0.25f32, fade: 0.25f32 }
+        let bytes = pe_render.glide_words([[0.0f32, 8.0f32], [100.0f32, 8.0f32], [200.0f32, 8.0f32]], 6u32, by)
+        let pace = c.buffer([std.bytes.load_u32_le(bytes, i * 4u64) for i in 0u64..bytes.len() / 4u64].view_of(), gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+        let code = c.d.create_shader_module("way of the light", pe_render.WGSL_PROBE_CARRY)?
+        let pipe = c.d.create_compute_pipeline(0u32, code, "glide_probes", false)?
+        let group = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, field), whole(1u32, next), whole(3u32, pace)])?
+        let (light, there, x, balance): (Vec<[f32; 7]>, Vec<[f32; 7]>, Vec<[f32; 7]>, Vec<f32>) = ([], [], [], [])
+        for turn in 0u32..40u32 {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("way of the light")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+            e.dispatch_workgroups(1u32, 1u32, 1u32)
+            e.end_compute_pass()
+            c.ask(mut e, turn + 1u32, field, 7u32 * 64u32)?
+            let _ = c.d.queue_submit(e)?
+            c.run()
+            let words = c.answer(turn + 1u32, 7u64 * 16u64)
+            let (l, t, a) = ([0.0f32; 7], [0.0f32; 7], [0.0f32; 7])
+            for i in 0u64..7u64 {
+                let meta = words[i * 16u64 + 3u64]
+                l[i] = pe_render.half_to_float(words[i * 16u64 + 4u64] & 0xffffu32)
+                t[i] = if (meta & 1u32) == 0u32 { 0.0f32 } else { 1.0f32 - ((meta >> 1u32) & 1023u32).to_f32() / 1023.0f32 }
+                a[i] = std.f32.from_bits(words[i * 16u64])
+            }
+            balance.push((words[3].to_i32() >> 20i32).to_f32())
+            light.push(l)
+            there.push(t)
+            x.push(a)
+        }
+        let near = |a: f32, b: f32| -> bool { std.f32.abs(a - b) < 0.004f32 }
+        // A quarter of what is left in every frame, and in the end all of it.
+        assert near(light[0u64][0u64], 1.5f32) && near(light[1u64][0u64], 1.875f32) && near(light[39u64][0u64], 3.0f32)
+        assert near(there[0u64][0u64], 1.0f32)
+        // Its balance is that of the mixed light: (1000 * 1) * 0.75 / 1.5, then on to none.
+        assert std.f32.abs(balance[0u64] - 500.0f32) < 2.0f32 && std.f32.abs(balance[39u64]) < 2.0f32
+        // It fades with the light that it had.
+        assert near(there[0u64][1u64], 0.75f32) && near(there[2u64][1u64], 0.25f32) && there[3u64][1u64] == 0.0f32 && there[39u64][1u64] == 0.0f32
+        assert near(light[2u64][1u64], 1.0f32)
+        // It comes with the light that it has.
+        assert near(there[0u64][2u64], 0.25f32) && near(there[1u64][2u64], 0.5f32) && near(there[3u64][2u64], 1.0f32)
+        assert near(light[0u64][2u64], 2.0f32)
+        // Nothing of another cell's probe stays.
+        assert near(light[0u64][3u64], 2.0f32) && near(there[0u64][3u64], 0.25f32) && near(there[4u64][3u64], 1.0f32)
+        // First it fades where it stood, then it comes where it stands.
+        assert near(x[2u64][4u64], 4.0f32) && near(there[2u64][4u64], 0.25f32)
+        assert near(x[3u64][4u64], 4.5f32) && near(there[3u64][4u64], 0.25f32) && near(there[6u64][4u64], 1.0f32)
+        assert there[0u64][5u64] == 0.0f32 && there[39u64][5u64] == 0.0f32
+        assert near(light[0u64][6u64], 3.0f32) && there[0u64][6u64] == 1.0f32
+    }
+}
+
+test "a lamp that goes out leaves the shade beside it in small steps" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x9a9a9au32, art.MAT_ROCK))
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        // A roof keeps the sun away. It is a model, since rays meet the boxes of models.
+        let size: [f32; 3] = [30.0f32, 0.5f32, 30.0f32]
+        let mesh = art.build_primitive(art.VisualSpec.new("box", size)) catch { _ => { assert false; return } }
+        let models = pe_render.Models.none()
+        models.meshes.push(move mesh)
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32, look: pe_render.Look { color: pe_math.Vec3.new(0.8f32, 0.8f32, 0.8f32), roughness: 0.9f32 }
+            place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(size), pe_math.Quat.identity(), pe_math.Vec3.new(0.0f32, 6.0f32, 0.0f32))
+        })
+        // The lamp hangs below the roof and lights that only. The picture shows the floor, so that
+        // no glow goes with the lamp at once.
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(1.5f32, 3.5f32, 1.2f32), target: pe_math.Vec3.new(1.5f32, 0.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 512u32, height: 256u32 }
+        let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.new(0.6f32, 0.8f32, 0.0f32)), scenery: move scenery, models: move models, absent: pe_render.FWD_ABSENT_ALL - pe_render.FWD_ABSENT_LAMPS,
+            now: pe_render.Conditions { exposure: 1.0f32, graded: true, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+        }
+        let beside = pe_math.Vec3.new(0.5f32, 0.0f32, 0.0f32)
+        let light = art.RadianceLight { pos_radius: [0.0f32, 5.0f32, 0.0f32, 2.4f32], color_watts: [1.0f32, 1.0f32, 1.0f32, 3000.0f32], direction: [0.0f32; 4], cone: [0.0f32; 4] }
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            p.tier = tier
+            p.lamps = [pe_render.Lamp { id: "lamp", light, shadow: .None }]
+            let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            let before = brightness(drawn(ctx, mut k, mut painter, p, 60u32, false), lens, beside)
+            // What has settled outlasts a cut, or a game would start with black shade.
+            let after = brightness(drawn(ctx, mut k, mut painter, p, 1u32, true), lens, beside)
+            if std.f32.abs(after - before) > 3.0f32 { std.test.assert_eq("after a cut", "${after}", "${before}") }
+            before = brightness(drawn(ctx, mut k, mut painter, p, 30u32, false), lens, beside)
+            p.lamps = []
+            let (last, step, row) = (before, 0.0f32, "")
+            for _ in 0u32..90u32 {
+                let now = brightness(drawn(ctx, mut k, mut painter, p, 1u32, false), lens, beside)
+                step = pe_math.f32_max(step, std.f32.abs(now - last))
+                last = now
+                row = "${row} ${std.f32.round(now * 10.0f32) / 10.0f32}"
+            }
+            let all = before - last
+            if !(all > 8.0f32 && step < all * 0.3f32) { std.test.assert_eq("from ${before}, largest step ${step}:${row}", row, "") }
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}

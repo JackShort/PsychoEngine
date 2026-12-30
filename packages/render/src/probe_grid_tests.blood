@@ -197,7 +197,7 @@ test "the shaders have the numbers of the probe grids" {
 
 test "the near probe footprint preserves constant and linear light at every blend" {
     assert WGSL_LIGHT.contains("let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));")
-    assert WGSL_LIGHT.contains("let sp=wx[rel.x]*wy[rel.y]*wz[rel.z];")
+    assert WGSL_LIGHT.contains("let part=wx[rel.x]*wy[rel.y]*wz[rel.z];") && WGSL_LIGHT.contains("let sp=part*probe_there(pos_u.w);")
     assert WGSL_LIGHT.contains("if level==1u&&!grid_before&&!oe_compact()&&f.aux.x>=0.")
     // Three separable axes. For one axis, a unit weight sum reproduces a
     // constant field and a matching centroid reproduces a linear ramp.
@@ -650,5 +650,32 @@ test "strong lamp changes get local updates in a full queue" {
         f.flash_at(p)
         f.follow(pe_math.vec3(500.0f32, 0.0f32, 0.0f32))
         for n in f.flash { assert n == 0u8 }
+    }
+}
+
+test "the light glides as far in one slow frame as in several fast ones" {
+    let slow = Glide.after(1.0f32 / 15.0f32)
+    let fast = Glide.after(1.0f32 / 60.0f32)
+    let left = 1.0f32 - fast.light
+    assert std.f32.abs(1.0f32 - slow.light - left * left * left * left) < 1.0e-5f32
+    assert std.f32.abs(slow.fade - 4.0f32 * fast.fade) < 1.0e-5f32
+    // A game that stands still comes to rest too, and one that was away for long shows all at once.
+    assert Glide.after(0.0f32) == fast && Glide.after(-1.0f32) == fast
+    assert Glide.after(3.0f32).light > 0.999f32 && Glide.after(3.0f32).fade == 1.0f32
+}
+
+test "a probe that steps aside in its cell is told from one of another cell" {
+    for compact in [true, false] {
+        let f = ProbeGrids.new(compact)
+        let reaches = f.reaches_of()
+        for k in 0u64..3u64 {
+            let l = f.levels[k]
+            let far = reaches[k][1u64]
+            assert reaches[k][0u64] == f.offset(k).to_f32()
+            // Half a step along every axis stays below it, and the other end of the grid lies past it.
+            assert 0.5f32 * l.step.length() < far
+            let size = l.size()
+            for reach in [size.x.to_f32() * l.step.x, size.y.to_f32() * l.step.y, size.z.to_f32() * l.step.z] { assert reach > far }
+        }
     }
 }

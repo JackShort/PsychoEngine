@@ -9209,6 +9209,10 @@ fn probe_pos(p:Probe)->vec3f{
 }
 fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
 
+
+fn probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
+
+
 fn probe_enclosed(p:Probe)->f32{return f32((p.pos.w>>1u)&1023u)*(1./1023.);}
 
 
@@ -9795,12 +9799,13 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
-      let sp=t.x*t.y*t.z;
-      if sp<=0.{continue;}
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
       let slot=select(c.lo,c.hi,k);
       let idx=first+slot.x+dx*(slot.z+slot.y*dz);
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
@@ -9834,11 +9839,12 @@ fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair
    var along_n=vec4f(0.);var along_r=vec3f(0.);
    for(var j=0u;j<27u;j++){
       let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
-      let sp=wx[rel.x]*wy[rel.y]*wz[rel.z];
-      if sp<=0.{continue;}
+      let part=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if part<=0.{continue;}
       let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
@@ -9877,12 +9883,13 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
-      let sp=t.x*t.y*t.z;
-      if sp<=0.{continue;}
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
       let slot=select(c.lo,c.hi,k);
       let idx=first+slot.x+dx*(slot.z+slot.y*dz);
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
@@ -17495,17 +17502,70 @@ fn pt_plume_lit(p:vec3f,d:vec3f,weight:vec3f){
 
 pub const WGSL_PROBE_CARRY: str = r#"
 
-
 struct Record{pos:vec4u,light:array<vec4u,3>}
 @group(0) @binding(0) var<storage,read_write> field:array<Record>;
 @group(0) @binding(1) var<storage,read_write> next_field:array<Record>;
+
 @group(0) @binding(2) var<uniform> by:vec4f;
+fn carried(pos:vec4u)->vec4u{return vec4u(bitcast<vec3u>(bitcast<vec3f>(pos.xyz)+by.xyz),pos.w);}
 @compute @workgroup_size(64) fn carry_probes(@builtin(global_invocation_id) id:vec3u){
     if id.x>=arrayLength(&field){return;}
-    let old=field[id.x].pos;
-    let pos=vec4u(bitcast<vec3u>(bitcast<vec3f>(old.xyz)+by.xyz),old.w);
-    field[id.x].pos=pos;
-    next_field[id.x].pos=pos;
+    field[id.x].pos=carried(field[id.x].pos);
+    next_field[id.x].pos=carried(next_field[id.x].pos);
+}
+
+
+
+
+
+struct Glide{
+    levels:array<vec4f,3>,
+    way:vec4f,
+}
+@group(0) @binding(3) var<uniform> glide:Glide;
+const SAME_PLACE:f32=.18;
+fn glided(old:vec4u,goal:vec4u)->vec4u{
+    var out:vec4u;
+    for(var i=0u;i<4u;i++){out[i]=pack2x16float(mix(unpack2x16float(old[i]),unpack2x16float(goal[i]),glide.way.x));}
+    return out;
+}
+fn mean_light(p:Record)->f32{
+    return dot(vec3f(unpack2x16float(p.light[0].x),unpack2x16float(p.light[0].y).x),vec3f(.2126,.7152,.0722));
+}
+fn balance(p:Record)->f32{return f32(bitcast<i32>(p.pos.w)>>20u);}
+fn shown(p:Record,there:f32)->Record{
+    var out=p;
+    out.pos.w=(p.pos.w&0xfffff800u)|select(0u,1u|(u32(round((1.-there)*1023.))<<1u),there>0.);
+    return out;
+}
+@compute @workgroup_size(64) fn glide_probes(@builtin(global_invocation_id) id:vec3u){
+    let i=id.x;
+    if i>=arrayLength(&field){return;}
+    let goal=next_field[i];
+
+    if i>=u32(glide.way.z){field[i]=goal;return;}
+    let stands=(goal.pos.w&1u)!=0u;
+    if glide.way.x>=1.{field[i]=shown(goal,select(0.,1.,stands));return;}
+    let old=field[i];
+    let level=glide.levels[select(select(0u,1u,i>=u32(glide.levels[1].x)),2u,i>=u32(glide.levels[2].x))];
+    let away=distance(bitcast<vec3f>(goal.pos.xyz),bitcast<vec3f>(old.pos.xyz));
+
+    let kept=(old.pos.w&1u)!=0u&&goal.pos.w!=0u&&away<level.y;
+    let there=select(0.,1.-f32((old.pos.w>>1u)&1023u)*(1./1023.),kept);
+    if stands&&there>0.&&away<SAME_PLACE{
+        var out=shown(goal,min(1.,there+glide.way.y));
+        out.light[0]=glided(old.light[0],goal.light[0]);
+        out.light[1]=vec4u(glided(old.light[1],goal.light[1]).xy,goal.light[1].zw);
+
+        let high=mix(mean_light(old)*balance(old),mean_light(goal)*balance(goal),glide.way.x);
+        let most=clamp(high/max(1e-6,mean_light(out)),-1023.,2047.);
+        out.pos.w=(out.pos.w&0xfffffu)|(bitcast<u32>(i32(round(most)))<<20u);
+        field[i]=out;
+        return;
+    }
+
+    if there>glide.way.y{field[i]=shown(old,there-glide.way.y);return;}
+    field[i]=shown(goal,select(0.,glide.way.y,stands));
 }
 "#
 
@@ -18280,7 +18340,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     }
     let start=probe_starts[group];
 
-    let prev=field[id];
+    let prev=next_field[id];
     let inv=1./f32(total);
 
     let named=f32((entry>>18u)&63u);
@@ -18407,7 +18467,7 @@ fn far_record(i:u32,side:u32)->u32{
         all.red+=s.red;all.green+=s.green;all.blue+=s.blue;all.high+=s.high;all.count+=s.count;
     }
     let id=grid_first(2u)+dims.w+group.x;
-    let old=field[id];
+    let old=next_field[id];
     let known=f.trace.y<=LIVE_RAYS&&f.counts.w>0u&&f.grid_old[2].w>0.&&(old.pos.w&1u)!=0u;
 
     if all.count<1.{
@@ -22489,6 +22549,8 @@ fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
     return max(vec3f(0.),vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
 
+fn ssr_probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
+
 
 fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
     let share=grid_weight(p,level);
@@ -22508,9 +22570,11 @@ fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
         let t=select(1.-w.yz,w.yz,k);
         let sp=t.x*t.y;
         let pa=gi_probes[row+lo.x];
-        if (pa.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pa,r)*sp*(1.-w.x),sp*(1.-w.x));}
+        let ta=sp*(1.-w.x)*ssr_probe_there(pa.pos.w);
+        if ta>0.{acc+=vec4f(ssr_probe_dir(pa,r)*ta,ta);}
         let pb=gi_probes[row+hi.x];
-        if (pb.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pb,r)*sp*w.x,sp*w.x);}
+        let tb=sp*w.x*ssr_probe_there(pb.pos.w);
+        if tb>0.{acc+=vec4f(ssr_probe_dir(pb,r)*tb,tb);}
     }
     if acc.w<.001{return vec4f(0.);}
     return vec4f(acc.xyz/acc.w,share*sat(acc.w*2.));

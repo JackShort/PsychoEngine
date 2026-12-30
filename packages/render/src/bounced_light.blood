@@ -59,7 +59,14 @@ pub struct BouncedLight {
     heard: (u32, u64)
     /// Rays for the volumes in this frame
     texels: u32 = 0u32
+    /// How far the light goes in this frame, and the frames since a cut in which it arrives at once
+    glide: Glide = Glide {}
+    leap: u32 = 0u32
 }
+
+/// Frames after a cut in which nobody can tell a step of the light, while that of the scene before
+/// would show.
+priv const LEAP_FRAMES: u32 = 12u32
 
 /// What a frame wants of the bounced light.
 @derive(Copy)
@@ -231,6 +238,13 @@ pub fn BouncedLight.follow(
     }
     f.words(OFF_FRAME_TRACE, [t.grids.list.len().to_u32(), rays, t.card.count, if changed { 1u32 } else { 0u32 }])
     t.card.ask(mut k.dev, t.grids.list.view_of())?
+    if begins || fresh { t.leap = LEAP_FRAMES }
+    // Nobody sees the frames that let the light settle, and a film depends on no frame before.
+    t.glide = if film || t.grids.hurry || t.leap > 0u32 { Glide {} } else {
+        Glide.after(f.read_row(OFF_FRAME_EYE).w - f.read_row(OFF_FRAME_VIEW).w)
+    }
+    t.leap = std.u32.saturating_sub(t.leap, 1u32)
+    if t.grids.list.len() > 0u64 || t.card.moving() { t.card.pace(mut k.dev, t.grids.reaches_of(), t.glide)? }
 
     let other = t.volumes.follow(focus.sub(t.origin))
     let (texels, first_layer) = t.volumes.turn(other, VolumeNews {
@@ -246,9 +260,9 @@ pub fn BouncedLight.follow(
 }
 
 /// The passes of the frame that `follow` was called for.
-pub fn BouncedLight.record(t: BouncedLight, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup) fails { pe_gpu_abi.AbiError } {
+pub fn BouncedLight.record(mut t: BouncedLight, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup) fails { pe_gpu_abi.AbiError } {
     if t.carried is .Some(by) { t.card.shift(mut d, mut e, by)? }
-    t.card.record(mut e, group, t.grids.list.len().to_u32(), t.texels)
+    t.card.record(mut e, group, t.grids.list.len().to_u32(), t.texels, t.glide)
 }
 
 /// GPU buffer backing this bounced-light system's GI-1.0 world-space spatial-hash radiance cache.

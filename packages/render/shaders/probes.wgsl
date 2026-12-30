@@ -769,7 +769,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     }
     let start=probe_starts[group];
     // The record of a probe that just entered lies elsewhere.
-    let prev=field[id];
+    let prev=next_field[id];
     let inv=1./f32(total);
     // Six bits have no room for the samples that a long quiet time gathers.
     let named=f32((entry>>18u)&63u);
@@ -896,7 +896,7 @@ fn far_record(i:u32,side:u32)->u32{
         all.red+=s.red;all.green+=s.green;all.blue+=s.blue;all.high+=s.high;all.count+=s.count;
     }
     let id=grid_first(2u)+dims.w+group.x;
-    let old=field[id];
+    let old=next_field[id];
     let known=f.trace.y<=LIVE_RAYS&&f.counts.w>0u&&f.grid_old[2].w>0.&&(old.pos.w&1u)!=0u;
     // A side without any light yet, or inside a mountain, says nothing.
     if all.count<1.{

@@ -13,10 +13,44 @@ pub const PROBE_BYTES: u64 = 64u64
 /// the same number.
 pub const FAR_SIDES: u32 = 4u32
 
+/// Seconds in which what surfaces read comes to within a third of what the rays found, and those in
+/// which a probe comes or goes
+pub const GLIDE_LIGHT: f32 = 0.1f32
+pub const GLIDE_FADE: f32 = 0.25f32
+/// Way that is left when what surfaces read counts as arrived
+priv const GLIDE_REST: f32 = 0.002f32
+/// `Glide` in probe_carry.wgsl
+pub const GLIDE_BYTES: u64 = 64u64
+
+/// How far what surfaces read moves in a frame towards what the rays found.
+@derive(Copy, Eq, Show)
+pub struct Glide {
+    /// Share of the way that light goes. With 1 everything arrives at once.
+    pub light: f32 = 1.0f32
+    /// The part of a probe that comes or goes
+    pub fade: f32 = 1.0f32
+}
+
+/// That of a frame `seconds` after the last one. Where time stands still, a picture counts as a
+/// sixtieth of a second, so that it comes to rest too.
+pub fn Glide.after(seconds: f32) -> Glide {
+    let t = if seconds > 0.0f32 { seconds } else { 1.0f32 / 60.0f32 }
+    Glide { light: 1.0f32 - std.f32.exp(-t / GLIDE_LIGHT), fade: pe_math.f32_min(t / GLIDE_FADE, 1.0f32) }
+}
+
+/// `Glide` of probe_carry.wgsl for `count` records of cells. For `levels` see `ProbeGrids.reaches_of`.
+pub fn glide_words(levels: [[f32; 2]; 3], count: u32, by: Glide) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(GLIDE_BYTES)
+    for l in levels { for v in [l[0u64], l[1u64], 0.0f32, 0.0f32] { push_word(mut bytes, std.f32.to_bits(v)) } }
+    for v in [by.light, by.fade, count.to_f32(), 0.0f32] { push_word(mut bytes, std.f32.to_bits(v)) }
+    bytes
+}
+
 pub struct Bounce {
-    /// What the frame reads
+    /// What surfaces read. It moves towards what the rays found, or a few rays would change the
+    /// light of a whole cell from one frame to the next.
     pub probes: pe_gpu_abi.Buffer
-    /// What the update writes. It is copied over the first once it is done.
+    /// What the rays found
     next: pe_gpu_abi.Buffer
     pub count: u32
     /// Boxes, then traced triangles
@@ -44,6 +78,11 @@ pub struct Bounce {
     carry: pe_gpu_abi.ComputePipeline
     carry_group: pe_gpu_abi.BindGroup
     moved: pe_gpu_abi.Buffer
+    glide: pe_gpu_abi.ComputePipeline
+    glide_group: pe_gpu_abi.BindGroup
+    pace: pe_gpu_abi.Buffer
+    /// The part of the way that is left for the last update
+    left: f32 = 0.0f32
 }
 
 /// `count` probes, `side` and `layers` of the cube maps, and the rows of traced triangles in words.
@@ -63,17 +102,20 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
     let moved = k.buffer(.Rest, "moved origin", 16u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
     let carry_code = k.dev.create_shader_module("moved origin", WGSL_PROBE_CARRY)?
     let carry = k.dev.create_compute_pipeline(0u32, carry_code, "carry_probes", false)?
+    let glide = k.dev.create_compute_pipeline(0u32, carry_code, "glide_probes", false)?
+    let pace = k.buffer(.Rest, "way of the light", GLIDE_BYTES, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
     let code = k.dev.create_shader_module("probe traversal", linked_text(WGSL_PROBES, TextOptions { lighting: true })?)?
     let rc_resolve = k.dev.create_compute_pipeline(0u32, code, "resolve_radiance_cache", false)?
     let extra = if traced.len() > 0u64 { BOX_ROWS } else { 0u64 }
     Bounce {
-        probes, next, count, rows, volumes, carry, moved, volume_image: image
+        probes, next, count, rows, volumes, carry, moved, glide, pace, volume_image: image
         radiance_cache, rc_cells, rc_resolve
         classifier: if extra > 0u64 { .Some(k.dev.create_compute_pipeline(0u32, code, "classify_probe_boxes", false)?) } else { .None }
         list: k.buffer(.Rest, "probes to update", (count.to_u64() + extra) * 4u64, kept)?
         volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
         update: k.dev.create_compute_pipeline(0u32, code, "update_probes", false)?
         far: k.dev.create_compute_pipeline(0u32, code, "far_light", false)?
+        glide_group: k.dev.create_bind_group(glide.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(3u32, pace)])?
         carry_group: k.dev.create_bind_group(carry.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(2u32, moved)])?
     }
 }
@@ -91,7 +133,7 @@ pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_a
                     b.rc_resolve_group = .Some(d.create_bind_group(b.rc_resolve.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(BIND_RADIANCE_CACHE, b.radiance_cache)])?)
                 }
                 if b.far_group is .None {
-                    b.far_group = .Some(d.create_bind_group(b.far.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(6u32, b.probes), whole(7u32, b.next)])?)
+                    b.far_group = .Some(d.create_bind_group(b.far.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(7u32, b.next)])?)
                 }
                 break
             }
@@ -123,8 +165,18 @@ pub fn Bounce.shift(b: Bounce, mut d: pe_gpu_abi.GpuDevice, mut e: pe_gpu_abi.Co
     run_over(mut e, "moved origin", b.carry, b.carry_group, (b.count + 63u32) / 64u32, 1u32)
 }
 
-/// Sends the rays of `probes` entries of the list and of `texels` of the reflection volumes.
-pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, probes: u32, texels: u32) {
+/// Tells the card how far the light goes in this frame. `levels` have the first record of each level,
+/// and the metres from which on a probe is another cell's.
+pub fn Bounce.pace(b: Bounce, mut d: pe_gpu_abi.GpuDevice, levels: [[f32; 2]; 3], by: Glide) fails { pe_gpu_abi.AbiError } {
+    d.queue_write_buffer(b.pace, 0u32, glide_words(levels, b.count, by).view_of())?
+}
+
+/// Whether the light would still move without another update.
+pub fn Bounce.moving(b: Bounce) -> bool { b.left > 0.0f32 }
+
+/// Sends the rays of `probes` entries of the list and of `texels` of the reflection volumes, and
+/// moves what surfaces read by the pace that the card was told.
+pub fn Bounce.record(mut b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_abi.BindGroup, probes: u32, texels: u32, by: Glide) {
     if probes > 0u32 && b.trace_nodes > 0u64 && b.classifier is .Some(classifier) && b.classifier_group is .Some(reads) {
         run_over(mut e, "probe box interiors", classifier, reads, (b.trace_nodes.to_u32() + 63u32) / 64u32, 1u32)
     }
@@ -132,7 +184,12 @@ pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_
     if (probes > 0u32 || texels > 0u32) && b.rc_resolve_group is .Some(rc_grp) {
         run_over(mut e, "radiance cache resolve", b.rc_resolve, rc_grp, (b.rc_cells + 63u32) / 64u32, 1u32)
     }
-    if probes == 0u32 { return }
-    if b.far_group is .Some(reads) { run_over(mut e, "light past the probes", b.far, reads, FAR_SIDES, 1u32) }
-    e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, (b.count + FAR_SIDES) * PROBE_BYTES.to_u32())
+    if probes > 0u32 {
+        if b.far_group is .Some(reads) { run_over(mut e, "light past the probes", b.far, reads, FAR_SIDES, 1u32) }
+        b.left = 1.0f32
+    }
+    if b.left <= 0.0f32 { return }
+    b.left *= 1.0f32 - by.light
+    if b.left < GLIDE_REST { b.left = 0.0f32 }
+    run_over(mut e, "way of the light", b.glide, b.glide_group, (b.count + FAR_SIDES + 63u32) / 64u32, 1u32)
 }

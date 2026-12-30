@@ -73,6 +73,8 @@ fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
     let balance=f32(bitcast<i32>(p.pos.w)>>20u)*(1./2047.);
     return max(vec3f(0.),vec3f(r0,r1.x)*(1.+balance*(1.875*n.y*n.y-.625*dot(n,n)))+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
+// How much a probe counts: see probe_there in light.wgsl.
+fn ssr_probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
 // Evaluate the 64-byte FP16 GI probe field as an indoor/local reflection fallback
 // whenever a screen-space reflection ray misses or exits the viewport.
 fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
@@ -93,9 +95,11 @@ fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
         let t=select(1.-w.yz,w.yz,k);
         let sp=t.x*t.y;
         let pa=gi_probes[row+lo.x];
-        if (pa.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pa,r)*sp*(1.-w.x),sp*(1.-w.x));}
+        let ta=sp*(1.-w.x)*ssr_probe_there(pa.pos.w);
+        if ta>0.{acc+=vec4f(ssr_probe_dir(pa,r)*ta,ta);}
         let pb=gi_probes[row+hi.x];
-        if (pb.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pb,r)*sp*w.x,sp*w.x);}
+        let tb=sp*w.x*ssr_probe_there(pb.pos.w);
+        if tb>0.{acc+=vec4f(ssr_probe_dir(pb,r)*tb,tb);}
     }
     if acc.w<.001{return vec4f(0.);}
     return vec4f(acc.xyz/acc.w,share*sat(acc.w*2.));

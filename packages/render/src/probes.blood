@@ -493,6 +493,10 @@ pub struct ProbePipelines {
     pub rc_resolve_bg: pe_gpu_abi.BindGroup
     pub update_pipe: pe_gpu_abi.ComputePipeline
     pub carry_pipe: pe_gpu_abi.ComputePipeline
+    /// Hands what the rays found to what surfaces read, all of it at once
+    pub glide_buf: pe_gpu_abi.Buffer
+    pub glide_bg: pe_gpu_abi.BindGroup
+    pub glide_pipe: pe_gpu_abi.ComputePipeline
     pub rc_resolve_pipe: pe_gpu_abi.ComputePipeline
 }
 
@@ -595,6 +599,11 @@ pub fn ProbePipelines.create(
     let carry_module = device.create_shader_module("pe_probe_carry", WGSL_PROBE_CARRY)?
     let update_pipe = device.create_compute_pipeline(0u32, shader_module, "update_probes", false)?
     let carry_pipe = device.create_compute_pipeline(0u32, carry_module, "carry_probes", false)?
+    let glide_pipe = device.create_compute_pipeline(0u32, carry_module, "glide_probes", false)?
+    let glide_buf = device.create_buffer("pe_gi_glide", gpu.BufferDesc {
+        size: GLIDE_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    device.queue_write_buffer(glide_buf, 0u32, glide_words([[0.0f32; 2]; 3], count.to_u32(), Glide {}).view_of())?
     let rc_resolve_pipe = device.create_compute_pipeline(0u32, shader_module, "resolve_radiance_cache", false)?
 
     // Exact 20 bindings of `probes.wgsl::update_probes` (19 base + @binding(56) GI-1.0 radiance cache)
@@ -610,6 +619,9 @@ pub fn ProbePipelines.create(
     let carry_bg = device.create_bind_group(carry_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(2u32, carry_by_buf),
     ])?
+    let glide_bg = device.create_bind_group(glide_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(3u32, glide_buf),
+    ])?
     let rc_resolve_bg = device.create_bind_group(rc_resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(BIND_RADIANCE_CACHE, radiance_cache_buf),
     ])?
@@ -621,12 +633,12 @@ pub fn ProbePipelines.create(
         shadow_atlas_img, shadow_atlas_view, sun_wide_img, sun_wide_view
         sun_pair_img, sun_pair_view, profiles_img, profiles_view, clouds_img, clouds_view
         nearer_sampler, tile_sampler, shader_module, carry_module
-        bg, carry_bg, rc_resolve_bg, update_pipe, carry_pipe, rc_resolve_pipe
+        bg, carry_bg, rc_resolve_bg, update_pipe, carry_pipe, rc_resolve_pipe, glide_buf, glide_bg, glide_pipe
     }
 }
 
 /// Encodes `probes.wgsl::update_probes` (`PROBE_LANES = 16` threads per probe), resolves the
-/// GI-1.0 radiance cache, and copies updated `next_probe_buf` into `probe_buf`.
+/// GI-1.0 radiance cache, and hands the updated `next_probe_buf` to `probe_buf`.
 pub fn encode_probe_update(
     pp: ProbePipelines,
     mut enc: pe_gpu_abi.CommandEncoder,
@@ -636,7 +648,7 @@ pub fn encode_probe_update(
     let groups = (scheduled_count * PROBE_LANES + 63u32) / 64u32
     run_over(mut enc, "gi_probes_update", pp.update_pipe, pp.bg, groups, 1u32)
     run_over(mut enc, "gi_radiance_cache_resolve", pp.rc_resolve_pipe, pp.rc_resolve_bg, (pp.rc_cells + 63u32) / 64u32, 1u32)
-    enc.copy_buffer_to_buffer(pp.next_probe_buf, 0u32, pp.probe_buf, 0u32, pp.probe_buf.size.to_u32())
+    run_over(mut enc, "gi_probes_glide", pp.glide_pipe, pp.glide_bg, ((pp.probe_buf.size / PROBE_BYTES).to_u32() + 63u32) / 64u32, 1u32)
 }
 
 /// Encodes `probe_carry.wgsl::carry_probes` for floating-origin rebasing of all probe positions.

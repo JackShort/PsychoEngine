@@ -25,7 +25,11 @@ fn probe_pos(p:Probe)->vec3f{
    return vec3f(bitcast<f32>(p.pos.x),bitcast<f32>(p.pos.y),bitcast<f32>(p.pos.z));
 }
 fn probe_valid(p:Probe)->f32{return f32(p.pos.w&1u);}
-// The share of its rays that met something solid from within: see BURIED.
+// How much a probe of the live grids counts, from its last word: 1, or less while it fades
+// (glide_probes in probe_carry.wgsl).
+fn probe_there(w:u32)->f32{return f32(w&1u)*(1.-f32((w>>1u)&1023u)*(1./1023.));}
+// The share of its rays that met something solid from within: see BURIED. Only what the
+// rays wrote holds it.
 fn probe_enclosed(p:Probe)->f32{return f32((p.pos.w>>1u)&1023u)*(1./1023.);}
 // How much more of a probe's light comes from above and below than from the
 // horizon: its mean times (3y*y-1)/2, over its mean. From -.5 to 1, and 0 where
@@ -612,12 +616,13 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
-      let sp=t.x*t.y*t.z;
-      if sp<=0.{continue;}
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
       let slot=select(c.lo,c.hi,k);
       let idx=first+slot.x+dx*(slot.z+slot.y*dz);
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
@@ -651,11 +656,12 @@ fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair
    var along_n=vec4f(0.);var along_r=vec3f(0.);
    for(var j=0u;j<27u;j++){
       let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
-      let sp=wx[rel.x]*wy[rel.y]*wz[rel.z];
-      if sp<=0.{continue;}
+      let part=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if part<=0.{continue;}
       let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
@@ -694,12 +700,13 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    for(var j=0u;j<8u;j++){
       let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
       let t=select(1.-c.w,c.w,k);
-      let sp=t.x*t.y*t.z;
-      if sp<=0.{continue;}
+      let part=t.x*t.y*t.z;
+      if part<=0.{continue;}
       let slot=select(c.lo,c.hi,k);
       let idx=first+slot.x+dx*(slot.z+slot.y*dz);
       let pos_u=field[idx].pos;
-      if (pos_u.w&1u)==0u{continue;}
+      let sp=part*probe_there(pos_u.w);
+      if sp<=0.{continue;}
       grid_held+=sp;
       let sh1=field[idx].sh1;
       let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
