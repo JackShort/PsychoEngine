@@ -207,6 +207,470 @@ priv fn needs_skin_target(project: world.Project, catalogue: art.Catalogue) -> b
     false
 }
 
+priv fn has_hair_visual(v: world.VisualSpec) -> bool {
+    if v.shading is .Some(s) && s.family == .Hair { return true }
+    for child in v.parts { if has_hair_visual(child) { return true } }
+    false
+}
+
+priv fn visual_first_asset(v: world.VisualSpec) -> Option<str> {
+    if v.asset is .Some(id) { return .Some(id.clone()) }
+    for child in v.parts {
+        if visual_first_asset(child) is .Some(id) { return .Some(move id) }
+    }
+    .None
+}
+
+priv fn stage_json_f32(v: view std.json.Value, key: str) -> Option<f32> {
+    let .Some(val) = v.get_view(key) else { return .None }
+    match val.as_f64() {
+        .Some(x) => .Some(x.to_f32())
+        .None => match val.as_i64() {
+            .Some(n) => .Some(n.to_f32())
+            .None => .None
+        }
+    }
+}
+
+priv fn stage_json_u32(v: view std.json.Value, key: str) -> Option<u32> {
+    let .Some(val) = v.get_view(key) else { return .None }
+    match val.as_u64() {
+        .Some(n) => .Some(n.to_u32())
+        .None => match val.as_f64() {
+            .Some(x) => if x >= 0.0 { .Some(x.to_u32()) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+priv fn stage_json_vec3(v: view std.json.Value, key: str) -> Option<pe_math.Vec3> {
+    let .Some(arr) = v.get_view(key) else { return .None }
+    match arr {
+        .List { items } => {
+            if items.len() < 3u64 { return .None }
+            let x = items[0u64].as_f64() ?? 0.0
+            let y = items[1u64].as_f64() ?? 0.0
+            let z = items[2u64].as_f64() ?? 0.0
+            .Some(pe_math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()))
+        }
+        _ => .None
+    }
+}
+
+priv fn stage_find_head_joint(model: view art.Model, wanted_name: Option<str>) -> u64 {
+    if !model.rig.skins.is_empty() {
+        let skin: view world.RigSkin = model.rig.skins[0u64]
+        for ji in 0u64..skin.joints.len() {
+            let node_idx = skin.joints[ji]
+            if node_idx >= model.rig.nodes.len() { continue }
+            let nm = model.rig.nodes[node_idx].name
+            if wanted_name is .Some(w) && nm == w { return ji }
+        }
+        for ji in 0u64..skin.joints.len() {
+            let node_idx = skin.joints[ji]
+            if node_idx >= model.rig.nodes.len() { continue }
+            let nm = model.rig.nodes[node_idx].name
+            if nm.contains("head") || nm.contains("Head") || nm.contains("HEAD") || nm.contains("scalp") || nm.contains("Scalp") {
+                return ji
+            }
+        }
+    }
+    0u64
+}
+
+priv fn stage_apply_hair_json(mut cfg: pe_render.HairGroomGenConfig, mut bind: StageHairGroomBinding, node: view std.json.Value) -> Option<str> {
+    let joint_name: Option<str> = .None
+    if stage_json_u32(node, "guideCount") is .Some(g) { cfg.guide_count = std.num.clamp(g, 16u32, 4096u32) }
+    if stage_json_u32(node, "strandCount") is .Some(s) { cfg.strand_count = std.num.clamp(s, 64u32, 100_000u32) }
+    if stage_json_u32(node, "cvsPerStrand") is .Some(c) { cfg.cvs_per_strand = std.num.clamp(c, 4u32, 16u32) }
+    if stage_json_f32(node, "scalpRadius") is .Some(r) { cfg.scalp_radius_m = pe_math.f32_clamp(r, 0.03f32, 2.0f32) }
+    if stage_json_f32(node, "scalpRadiusM") is .Some(r) { cfg.scalp_radius_m = pe_math.f32_clamp(r, 0.03f32, 2.0f32) }
+    if stage_json_f32(node, "strandLength") is .Some(l) { cfg.strand_length_m = pe_math.f32_clamp(l, 0.02f32, 2.5f32) }
+    if stage_json_f32(node, "strandLengthM") is .Some(l) { cfg.strand_length_m = pe_math.f32_clamp(l, 0.02f32, 2.5f32) }
+    if stage_json_f32(node, "rootWidth") is .Some(w) { cfg.root_width_m = pe_math.f32_clamp(w, 0.00002f32, 0.05f32) }
+    if stage_json_f32(node, "rootWidthM") is .Some(w) { cfg.root_width_m = pe_math.f32_clamp(w, 0.00002f32, 0.05f32) }
+    if stage_json_f32(node, "tipWidth") is .Some(w) { cfg.tip_width_m = pe_math.f32_clamp(w, 0.00001f32, 0.05f32) }
+    if stage_json_f32(node, "tipWidthM") is .Some(w) { cfg.tip_width_m = pe_math.f32_clamp(w, 0.00001f32, 0.05f32) }
+    if stage_json_f32(node, "clumpStrength") is .Some(c) { cfg.clump_strength = pe_math.f32_clamp(c, 0.0f32, 1.0f32) }
+    if stage_json_f32(node, "frizzAmp") is .Some(f) { cfg.frizz_amp_m = pe_math.f32_clamp(f, 0.0f32, 0.1f32) }
+    if stage_json_f32(node, "frizzAmpM") is .Some(f) { cfg.frizz_amp_m = pe_math.f32_clamp(f, 0.0f32, 0.1f32) }
+    if stage_json_f32(node, "curlFreq") is .Some(f) { cfg.curl_freq = pe_math.f32_clamp(f, 0.0f32, 16.0f32) }
+    if stage_json_u32(node, "dsmRes") is .Some(d) { bind.dsm_res = std.num.clamp(d, 64u32, 512u32) }
+    if stage_json_vec3(node, "headOffset") is .Some(off) { bind.head_offset = off }
+    if node.get_view("headJoint") is .Some(hj) {
+        if hj.as_u64() is .Some(idx) {
+            bind.head_joint_idx = idx
+        } else if hj.as_str() is .Some(nm) {
+            joint_name = .Some(nm.clone())
+        }
+    }
+    bind.scalp_radius_m = cfg.scalp_radius_m
+    bind.guide_count = cfg.guide_count
+    bind.strand_count = cfg.strand_count
+    bind.cvs_per_strand = cfg.cvs_per_strand
+    joint_name
+}
+
+/// Discovers authored hair groom metadata across scene entities, asset settings, and model pieces.
+priv fn discover_authored_hair_groom(
+    project: world.Project,
+    catalogue: art.Catalogue,
+    compact: bool,
+) -> Option<(pe_render.HairGroomGenConfig, StageHairGroomBinding)> {
+    let base_cfg = pe_render.HairGroomGenConfig.default_100k()
+    let cfg = pe_render.HairGroomGenConfig {
+        guide_count: if compact { 64u32 } else { 256u32 }
+        strand_count: if compact { 1024u32 } else { 4096u32 }
+        cvs_per_strand: 8u32
+        scalp_radius_m: 0.095f32
+        strand_length_m: 0.30f32
+        head_center_x: 0.0f32
+        head_center_y: 0.0f32
+        head_center_z: 0.0f32
+        ..base_cfg
+    }
+    let found = false
+    let bind = StageHairGroomBinding {
+        entity_id: ""
+        guide_count: cfg.guide_count
+        strand_count: cfg.strand_count
+        cvs_per_strand: cfg.cvs_per_strand
+        dsm_res: if compact { 128u32 } else { 256u32 }
+    }
+    let wanted_joint_name: Option<str> = .None
+    let matched_asset: Option<str> = .None
+
+    // 1. Scan entities for explicit hair groom metadata (`custom_json`, `plugin_data`, `asset.settings`, or `.Hair` shading).
+    for ei in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[ei]
+        let entity_decl = false
+        for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+            if e.custom_json.get_view(key) is .Some(raw) {
+                if (try std.json.Value.parse(raw)) is .Ok(v) {
+                    if v.as_bool() != .Some(false) {
+                        entity_decl = true
+                        let jn = stage_apply_hair_json(mut cfg, mut bind, v)
+                        if jn is .Some(_) { wanted_joint_name = move jn }
+                    }
+                }
+            }
+            if e.plugin_data.get_view(key) is .Some(raw) {
+                if (try std.json.Value.parse(raw)) is .Ok(v) {
+                    if v.as_bool() != .Some(false) {
+                        entity_decl = true
+                        let jn = stage_apply_hair_json(mut cfg, mut bind, v)
+                        if jn is .Some(_) { wanted_joint_name = move jn }
+                    }
+                }
+            }
+        }
+        let ent_asset: Option<str> = match e.visual {
+            .Some(v) => {
+                if has_hair_visual(v) { entity_decl = true }
+                visual_first_asset(v)
+            }
+            .None => .None
+        }
+        if ent_asset is .Some(aid) {
+            if project.assets.get_view(aid) is .Some(asset) {
+                if !asset.settings.is_empty() {
+                    if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                        for key in ["hairGroom", "liveGroom", "groom", "groomSim"] {
+                            if v.get_view(key) is .Some(sub) {
+                                if sub.as_bool() != .Some(false) {
+                                    entity_decl = true
+                                    let jn = stage_apply_hair_json(mut cfg, mut bind, sub)
+                                    if jn is .Some(_) { wanted_joint_name = move jn }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if entity_decl {
+            found = true
+            bind.entity_id = e.id.clone()
+            let pos = project.position(e)
+            let rot = e.transform.rotation
+            let sc = e.transform.scale
+            let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+            bind.fallback_world = pe_math.Mat4.from_scale_rotation_translation(
+                pe_math.Vec3.from_array(sc), q, pe_math.Vec3.from_array(pos),
+            )
+            cfg.head_center_x = pos[0u64] + bind.head_offset.x
+            cfg.head_center_y = pos[1u64] + bind.head_offset.y
+            cfg.head_center_z = pos[2u64] + bind.head_offset.z
+            matched_asset = move ent_asset
+            break
+        }
+    }
+
+    // 2. Scan cooked catalogue models (`piece.tress == .Some(.Strands)` or `.Hair` shading or `render_toggles.hair_groom`).
+    let toggle_hair = match project.game.environment.render_toggles {
+        .Some(rt) => rt.hair_groom ?? false
+        .None => false
+    }
+    for mi in 0u64..catalogue.models.len() {
+        let m: view art.Model = catalogue.models[mi]
+        let model_has_hair = false
+        for pi in 0u64..m.pieces.len() {
+            if m.pieces[pi].tress == .Some(.Strands) { model_has_hair = true }
+            if m.pieces[pi].material.shading is .Some(s) && s.family == .Hair { model_has_hair = true }
+        }
+        let is_matched_model = match matched_asset {
+            .Some(aid) => m.source == aid || m.mesh_id == aid
+            .None => false
+        }
+        if found && is_matched_model && bind.head_joint_idx == 0u64 {
+            bind.head_joint_idx = stage_find_head_joint(m, wanted_joint_name)
+        } else if !found && (model_has_hair || (toggle_hair && !m.rig.skins.is_empty())) {
+            found = true
+            bind.head_joint_idx = stage_find_head_joint(m, wanted_joint_name)
+            // Find the entity displaying this model (or first entity).
+            for ei in 0u64..project.scene.entities.len() {
+                let e: view world.Entity = project.scene.entities[ei]
+                let ea: Option<str> = match e.visual { .Some(v) => visual_first_asset(v), .None => .None }
+                let matches = match ea { .Some(id) => id == m.source || id == m.mesh_id, .None => false }
+                if matches || bind.entity_id.is_empty() {
+                    bind.entity_id = e.id.clone()
+                    let pos = project.position(e)
+                    let rot = e.transform.rotation
+                    let sc = e.transform.scale
+                    let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+                    bind.fallback_world = pe_math.Mat4.from_scale_rotation_translation(
+                        pe_math.Vec3.from_array(sc), q, pe_math.Vec3.from_array(pos),
+                    )
+                    cfg.head_center_x = pos[0u64] + bind.head_offset.x
+                    cfg.head_center_y = pos[1u64] + bind.head_offset.y
+                    cfg.head_center_z = pos[2u64] + bind.head_offset.z
+                    if matches { break }
+                }
+            }
+        }
+    }
+
+    if !found { return .None }
+    .Some((cfg, move bind))
+}
+
+/// Extracts uncompressed RGBA8 height+alpha texels (`R = height`, `A = alpha`) from a prepared
+/// `MLV1` or `MLB1` relief/height texture packet (`relief_texel` stores height in alpha channel `3`).
+priv fn stage_extract_height_rgba8_from_packet(packet: [u8], is_relief_channel_a: bool) -> (u32, u32, Vec<u8>) {
+    if packet.len() < 20u64 { return (0u32, 0u32, []) }
+    let b0 = packet[0u64]; let b1 = packet[1u64]; let b2 = packet[2u64]; let b3 = packet[3u64]
+    let edge = packet[8u64].to_u32() | (packet[9u64].to_u32() << 8u32) | (packet[10u64].to_u32() << 16u32) | (packet[11u64].to_u32() << 24u32)
+    if edge == 0u32 || edge > 2048u32 { return (0u32, 0u32, []) }
+    let is_mlv1 = b0 == 77u8 && b1 == 76u8 && b2 == 86u8 && b3 == 49u8
+    let is_mlb1 = b0 == 77u8 && b1 == 76u8 && b2 == 66u8 && b3 == 49u8
+    let side = 0u32
+    let src_off = 0u64
+    if is_mlv1 {
+        let cap_side = std.num.min(edge, 64u32)
+        if edge <= 64u32 && 16u64 + edge.to_u64() * edge.to_u64() * 4u64 <= packet.len() {
+            side = edge
+            src_off = 16u64
+        } else if 16u64 + cap_side.to_u64() * cap_side.to_u64() * 4u64 <= packet.len() {
+            // Walk down mip chain until side <= 64
+            let cur = edge
+            let off = 16u64
+            while cur > 64u32 && off + cur.to_u64() * cur.to_u64() * 4u64 <= packet.len() {
+                off += cur.to_u64() * cur.to_u64() * 4u64
+                cur = cur / 2u32
+            }
+            if cur > 0u32 && off + cur.to_u64() * cur.to_u64() * 4u64 <= packet.len() {
+                side = cur
+                src_off = off
+            }
+        }
+    } else if is_mlb1 {
+        // `MLB1` appends an uncompressed RGBA8 `min(edge, ALBEDO_EDGE)` mip at the end of the packet.
+        let s = std.num.min(edge, art.ALBEDO_EDGE)
+        let bytes = s.to_u64() * s.to_u64() * 4u64
+        if packet.len() >= 20u64 + bytes {
+            side = s
+            src_off = packet.len() - bytes
+        }
+    }
+    if side == 0u32 { return (0u32, 0u32, []) }
+    let count = side.to_u64() * side.to_u64()
+    let out = Vec.with_capacity<u8>(count * 4u64)
+    for i in 0u64..count {
+        let base = src_off + i * 4u64
+        let h = if is_relief_channel_a { packet[base + 3u64] } else { packet[base] }
+        let a = if is_relief_channel_a { 255u8 } else { packet[base + 3u64] }
+        out.push(h); out.push(h); out.push(h); out.push(a)
+    }
+    (side, side, move out)
+}
+
+priv fn stage_apply_disp_json(mut spec: StageMicroDispSpec, node: view std.json.Value) {
+    if stage_json_f32(node, "scale") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if stage_json_f32(node, "scaleM") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if stage_json_f32(node, "displacementScale") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if stage_json_f32(node, "bias") is .Some(b) { spec.bias = pe_math.f32_clamp(b, 0.0f32, 1.0f32) }
+    if stage_json_f32(node, "frequency") is .Some(f) { spec.world_freq = pe_math.f32_clamp(f, 0.5f32, 32.0f32) }
+    if stage_json_f32(node, "displacementFrequency") is .Some(f) { spec.world_freq = pe_math.f32_clamp(f, 0.5f32, 32.0f32) }
+    if stage_json_f32(node, "alphaCutoff") is .Some(a) { spec.alpha_cutoff = pe_math.f32_clamp(a, 0.0f32, 1.0f32) }
+    if stage_json_f32(node, "uvTile") is .Some(t) && t > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(t, t) }
+    if node.get_view("hybrid") is .Some(hv) && hv.as_bool() == .Some(true) { spec.hybrid = true }
+}
+
+priv fn stage_collect_visual_disp(v: world.VisualSpec, mut spec: StageMicroDispSpec) {
+    if v.shading is .Some(s) {
+        let sc = s.displacement_scale ?? 0.0f32
+        if sc > spec.scale_m {
+            spec.scale_m = pe_math.f32_clamp(sc, 0.0f32, world.MAX_DISPLACEMENT_M)
+            if s.displacement_frequency is .Some(freq) {
+                spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32)
+            }
+        }
+    }
+    for child in v.parts { stage_collect_visual_disp(child, mut spec) }
+}
+
+/// Discovers authored material displacement & heightmap/relief textures across scene models,
+/// materials, entities, and assets so `Painter`'s `ModelVisibility` gets real `scale_m > 0`.
+priv fn discover_authored_micro_disp(
+    project: world.Project,
+    catalogue: art.Catalogue,
+    library: world.MaterialLibrary,
+    textures: pe_render.Textures,
+) -> Option<StageMicroDispSpec> {
+    let spec = StageMicroDispSpec {}
+    let relief_slot_found: Option<u32> = .None
+    let height_tex_slot: Option<u32> = .None
+
+    // 1. Model pieces (`relief_map` + `height` + `shading.displacement_scale`).
+    for mi in 0u64..catalogue.models.len() {
+        let m: view art.Model = catalogue.models[mi]
+        for pi in 0u64..m.pieces.len() {
+            let f: view art.Finish = m.pieces[pi].material
+            if f.height > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(f.height, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if f.repeat > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(f.repeat, f.repeat) }
+                if f.cutoff > 0.0f32 { spec.alpha_cutoff = f.cutoff }
+                if f.relief_map is .Some(rs) { relief_slot_found = .Some(rs) }
+            }
+            if f.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                    if f.repeat > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(f.repeat, f.repeat) }
+                    if f.cutoff > 0.0f32 { spec.alpha_cutoff = f.cutoff }
+                }
+            }
+        }
+    }
+
+    // 2. Scene material layers (`layer.relief` + `layer.height`).
+    for li in 0u64..catalogue.scene.materials.len() {
+        let layer: view art.MaterialLayer = catalogue.scene.materials[li]
+        let lh = layer.height ?? 0.0f32
+        if lh > spec.scale_m {
+            spec.scale_m = pe_math.f32_clamp(lh, 0.0f32, world.MAX_DISPLACEMENT_M)
+            if layer.relief is .Some(rs) { relief_slot_found = .Some(rs) }
+            if (layer.flags & art.MAT_FLAG_CUTOUT) != 0u32 { spec.alpha_cutoff = art.mat_cutoff(layer.flags) }
+        } else if relief_slot_found is .None && layer.relief is .Some(rs) && lh > 0.0f32 {
+            relief_slot_found = .Some(rs)
+        }
+    }
+
+    // 3. Programmed / authored `MaterialLibrary` masters & instances.
+    for i in 0u64..library.masters.len() {
+        if library.masters.val_at_view(i) is .Some(m) {
+            let md = m.max_displacement ?? 0.0f32
+            if md > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(md, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if m.cutoff is .Some(co) { spec.alpha_cutoff = co }
+            }
+            if m.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                }
+            }
+        }
+    }
+    for i in 0u64..library.instances.len() {
+        if library.instances.val_at_view(i) is .Some(inst) {
+            let md = inst.max_displacement ?? 0.0f32
+            if md > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(md, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if inst.cutoff is .Some(co) { spec.alpha_cutoff = co }
+            }
+            if inst.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                }
+            }
+        }
+    }
+
+    // 4. Entities (`visual.shading.displacement_scale` and explicit `custom_json` displacement/heightmap config).
+    for ei in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[ei]
+        if e.visual is .Some(v) { stage_collect_visual_disp(v, mut spec) }
+        for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
+            if e.custom_json.get_view(key) is .Some(raw) {
+                if (try std.json.Value.parse(raw)) is .Ok(v) {
+                    stage_apply_disp_json(mut spec, v)
+                    if v.get_view("surface") is .Some(sv) {
+                        if sv.as_str() is .Some(sid) {
+                            if project.assets.get_view(sid) is .Some(a) {
+                                if a.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Asset settings JSON (`microDisplacement` / `displacement` / `displacementScale` / `heightMap`).
+    for ai in 0u64..project.assets.len() {
+        if project.assets.val_at_view(ai) is .Some(asset) {
+            if asset.settings.is_empty() { continue }
+            if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                stage_apply_disp_json(mut spec, v)
+                for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
+                    if v.get_view(key) is .Some(sub) {
+                        stage_apply_disp_json(mut spec, sub)
+                        if spec.scale_m <= 0.0f32 && sub.as_bool() == .Some(true) {
+                            spec.scale_m = 0.04f32
+                        }
+                        if asset.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+                    }
+                }
+            }
+        }
+    }
+
+    if spec.scale_m <= 0.0f32 { return .None }
+
+    // 6. If a relief map or explicit heightmap texture slot exists in `textures.all`, extract its RGBA8 heightmap.
+    let target_slot: Option<u32> = if relief_slot_found is .Some(rs) { .Some(rs) } else { height_tex_slot }
+    let is_relief = relief_slot_found is .Some(_)
+    if target_slot is .Some(slot_id) {
+        for ti in 0u64..textures.all.len() {
+            if textures.all[ti].layer.slot == slot_id {
+                let (w, h, rgba) = stage_extract_height_rgba8_from_packet(textures.all[ti].packet.view_of(), is_relief)
+                if w > 0u32 && h > 0u32 && !rgba.is_empty() {
+                    spec.height_w = w
+                    spec.height_h = h
+                    spec.height_rgba8 = move rgba
+                }
+                break
+            }
+        }
+    }
+    .Some(move spec)
+}
+
 priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary) -> Result<std.Box<RunningScene>, str> fails {
     pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
 } {
@@ -278,6 +742,8 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     let light_meta: Option<art.BakedLight> = match catalogue.light { .Some(bl) => .Some(clone_baked_light(bl)), .None => .None }
     let prototypes = [clone_prototype(pr) for pr in catalogue.scene.prototypes]
     let scenery_groups = [sg.copied() for sg in catalogue.scenery_groups]
+    let authored_hair = discover_authored_hair_groom(project, catalogue, options.tier.is_compact())
+    let authored_disp = discover_authored_micro_disp(project, catalogue, library, picture.textures)
     let how = pe_render.PainterOptions.with_environment(pe_render.PainterOptions {
         // A running scene is opened before either player installs its
         // live view. Standalone pictures still draw every face at once.
@@ -355,6 +821,61 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         .Ok(sites) => move sites
         .Err(e) => return .Err(e)
     }
+    // Seed cross-vendor upscaler adapter identity from live Dawn capability bits so Windows/Linux
+    // NVIDIA DLSS 4 and Intel XeSS 2 are not masked by a `vendor_id = 0` webgpu default.
+    if painter.extras.w10.upscaler_adapter is .None {
+        let vendor_bits = k.dev.features & (pe_gpu_abi.FEAT_UPSCALE_DLSS | pe_gpu_abi.FEAT_UPSCALE_XESS | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL)
+        if vendor_bits != 0u32 {
+            let prof = pe_render.UpscalerAdapterProfile.from_features(k.dev.features | pe_gpu_abi.FEAT_UPSCALE_FSR3)
+            let up_pol = painter.extras.w10.upscaler_policy
+            painter.set_upscaler_policy(up_pol, .Some(prof))
+        }
+    }
+    // Authoring bridge 1: Install authored hair groom onto `Painter.install_hair_groom`
+    // (replacing `Painter`'s synthetic scalp fallback whenever a scene/actor declares hair groom metadata).
+    let hair_groom: Option<StageHairGroomBinding> = .None
+    if move authored_hair is .Some((hair_cfg, hair_bind_in)) {
+        let hair_bind = move hair_bind_in
+        let hair_asset = pe_render.HairGroomBuilder.build_scalp_groom(hair_cfg)
+        painter.extras.toggles.hair_groom = true
+        painter.install_hair_groom(mut k, hair_asset, hair_bind.dsm_res)?
+        hair_bind.installed = true
+        hair_groom = .Some(move hair_bind)
+    }
+    // Authoring bridge 2: Install authored Nanite 2.0 micro-displacement (`scale_m > 0`) &
+    // heightmap/relief textures directly onto `Painter`'s `ModelVisibility`.
+    let micro_disp: Option<StageMicroDispSpec> = .None
+    if move authored_disp is .Some(disp_in) {
+        let disp = move disp_in
+        if disp.scale_m > 0.0f32 && painter.ensure_visibility(mut k)? {
+            if disp.height_w > 0u32 && disp.height_h > 0u32 && !disp.height_rgba8.is_empty() {
+                let _ = painter.upload_vis_height_alpha_rgba8(
+                    mut k,
+                    disp.height_w,
+                    disp.height_h,
+                    disp.height_rgba8.view_of(),
+                    disp.scale_m,
+                    disp.bias,
+                    disp.uv_tile,
+                    disp.alpha_cutoff,
+                    disp.hybrid,
+                )?
+            } else {
+                let cfg = pe_render.SwMicroDispConfigGpu.analytic_world_uv(
+                    disp.scale_m,
+                    disp.bias,
+                    disp.world_freq,
+                    0.5f32,
+                    disp.uv_tile,
+                )
+                if disp.alpha_cutoff > 0.0f32 {
+                    cfg = cfg.with_alpha_cutout(disp.alpha_cutoff, false, 0u32, 0u32)
+                }
+                let _ = painter.set_vis_micro_disp_config(mut k, cfg)?
+            }
+            micro_disp = .Some(move disp)
+        }
+    }
     // #if pe-cloth
     if options.gpu_cloth && !motion.live.is_empty() && !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
         motion.live[0u64].attach_gpu(mut painter.scene[0u64].living[0u64],mut k)
@@ -369,6 +890,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     }
     .Ok(std.Box.new(RunningScene {
         arm_source: move arm_source, decals: move decals, motion: move motion
+        hair_groom: move hair_groom, micro_disp: move micro_disp
         painter: move painter, picture: move picture, options: move options, feed: move feed, sky: move sky
         book: move book, mounts: move mounts, tops: move tops
         baked_light: move baked_light, light_meta: move light_meta, prototypes: move prototypes
