@@ -1,0 +1,2336 @@
+/// W13-3: Runtime Virtual Texturing (RVT) & Virtual Texture Decals.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, zero idle GPU allocations)
+/// implementing a production-grade paged Runtime Virtual Texture cache over `pe-gpu-abi` & `Keeper`:
+///   - Up to `65536 x 65536` virtual world-space texels across `128 x 128` pages with 4 px border
+///     padding (`136 x 136` physical tile slots) for seamless hardware bilinear & anisotropic filtering.
+///   - Full mipmapped `FMT_R32UINT` indirection page table (`(vpage_x, vpage_y, mip)` ->
+///     `(phys_x, phys_y, resident_mip, flags)`) with top-down coarse-mip fallback propagation so
+///     every shading lookup is a single O(1) `textureLoad` + physical atlas sample with zero pop-in.
+///   - O(1) intrusive doubly-linked LRU physical page pool (`RvtPagePool`) managing three physical
+///     atlases (`FMT_RGBA8UNORM` albedo+roughness, `FMT_RGBA8UNORM` normal+metallic+wetness, and
+///     `FMT_R16FLOAT` world-space height), pinned root fallback mip, per-frame bake budget capping
+///     for zero frame-time spikes, and localized world-rect invalidation for dynamic VT decals.
+///   - GPU feedback demand compute pass (`cs_rvt_feedback`) writing missing virtual page keys to a
+///     compact screen-tile feedback buffer.
+///   - Single-pass 3-MRT GPU RVT Page Baker (`vs_rvt_bake` / `fs_rvt_bake`) baking 50+ stacked
+///     terrain splat layers (`RvtTerrainLayerGpu`) and hundreds of priority-ordered projected OBB
+///     Virtual Texture Decals (`RvtDecalStampGpu`) directly into newly allocated physical slots.
+///   - Drop-in `RvtStage.sample_wgsl()` (`rvt_sample_o1_grad`, `rvt_sample_o1_lod`, `rvt_sample_blend`)
+///     ready for live `Painter` & prop-to-terrain height/color blending hookup.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 1. Constants & Page-Table Packing (Byte-Locked to Inline WGSL)
+// ---------------------------------------------------------------------------
+
+pub const RVT_PAGE_SIZE: u32          = 128u32
+pub const RVT_PAGE_BORDER: u32        = 4u32
+pub const RVT_PHYS_TILE_SIZE: u32     = 136u32
+pub const RVT_MAX_VIRTUAL_RES: u32    = 65536u32
+pub const RVT_MIN_VIRTUAL_RES: u32    = 256u32
+pub const RVT_MAX_PAGE_TABLE_RES: u32 = 512u32
+pub const RVT_MAX_MIPS: u32           = 10u32
+pub const RVT_MAX_PHYS_SIDE: u32      = 32u32
+pub const RVT_MAX_TILE_DECALS: u32    = 128u32
+pub const RVT_MAX_TERRAIN_LAYERS: u32 = 64u32
+pub const RVT_NONE_SLOT: u32          = 0xffff_ffffu32
+pub const RVT_INVALID_KEY: u32        = 0xffff_ffffu32
+
+// R32UINT Page Table Entry layout:
+//   bits  0.. 7: phys_x (0..255)
+//   bits  8..15: phys_y (0..255)
+//   bits 16..23: resident_mip (0..15)
+//   bit  24    : RVT_PTE_VALID (1 = mapped to a resident physical page)
+//   bit  25    : RVT_PTE_EXACT (1 = exact mip resident, 0 = coarse-mip fallback)
+pub const RVT_PTE_VALID: u32          = 0x0100_0000u32
+pub const RVT_PTE_EXACT: u32          = 0x0200_0000u32
+
+// Packed virtual page request key layout:
+//   bits  0.. 9: vpage_x (0..1023)
+//   bits 10..19: vpage_y (0..1023)
+//   bits 20..27: mip (0..15)
+//   bit  28    : RVT_KEY_VALID (nonzero sentinel)
+pub const RVT_KEY_VALID: u32          = 0x1000_0000u32
+
+// Virtual Texture Decal shapes & channel flags
+pub const RVT_DECAL_SHAPE_RECT: u32       = 0u32
+pub const RVT_DECAL_SHAPE_ELLIPSE: u32    = 1u32
+pub const RVT_DECAL_SHAPE_ROAD: u32       = 2u32
+
+pub const RVT_DECAL_FLAG_ALBEDO: u32      = 1u32
+pub const RVT_DECAL_FLAG_NORMAL: u32      = 2u32
+pub const RVT_DECAL_FLAG_HEIGHT: u32      = 4u32
+pub const RVT_DECAL_FLAG_WETNESS: u32     = 8u32
+pub const RVT_DECAL_FLAG_ALL: u32         = 15u32
+
+@inline @deterministic
+pub fn rvt_pack_vpage_key(vx: u32, vy: u32, mip: u32) -> u32 {
+    RVT_KEY_VALID | (vx & 0x3ffu32) | ((vy & 0x3ffu32) << 10u32) | ((mip & 0xffu32) << 20u32)
+}
+
+@inline @deterministic
+pub fn rvt_key_is_valid(key: u32) -> bool {
+    key != RVT_INVALID_KEY && (key & RVT_KEY_VALID) != 0u32
+}
+
+@inline @deterministic
+pub fn rvt_unpack_vpage_key(key: u32) -> (u32, u32, u32) {
+    let vx = key & 0x3ffu32
+    let vy = (key >> 10u32) & 0x3ffu32
+    let mip = (key >> 20u32) & 0xffu32
+    (vx, vy, mip)
+}
+
+@inline @deterministic
+pub fn rvt_pack_pte(phys_x: u32, phys_y: u32, resident_mip: u32, exact: bool) -> u32 {
+    (phys_x & 0xffu32)
+        | ((phys_y & 0xffu32) << 8u32)
+        | ((resident_mip & 0xffu32) << 16u32)
+        | RVT_PTE_VALID
+        | (if exact { RVT_PTE_EXACT } else { 0u32 })
+}
+
+@inline @deterministic
+pub fn rvt_pte_is_valid(pte: u32) -> bool { (pte & RVT_PTE_VALID) != 0u32 }
+
+@inline @deterministic
+pub fn rvt_pte_is_exact(pte: u32) -> bool { (pte & RVT_PTE_EXACT) != 0u32 }
+
+@inline @deterministic
+pub fn rvt_pte_phys_x(pte: u32) -> u32 { pte & 0xffu32 }
+
+@inline @deterministic
+pub fn rvt_pte_phys_y(pte: u32) -> u32 { (pte >> 8u32) & 0xffu32 }
+
+@inline @deterministic
+pub fn rvt_pte_resident_mip(pte: u32) -> u32 { (pte >> 16u32) & 0xffu32 }
+
+priv fn rvt_clamp_pow2(val: u32, lo: u32, hi: u32) -> u32 {
+    let clamped = std.num.clamp(val, lo, hi)
+    let p = lo
+    while (p << 1u32) <= clamped && (p << 1u32) <= hi {
+        p = p << 1u32
+    }
+    p
+}
+
+priv fn rvt_log2_u32(val: u32) -> u32 {
+    let v = val
+    let n = 0u32
+    while v > 1u32 {
+        v = v >> 1u32
+        n += 1u32
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// 2. GPU Data Structures (`@pod @gpu_layout(std140|std430)`, ALL <= 96 Bytes!)
+// ---------------------------------------------------------------------------
+
+/// 64-byte RVT uniform block shared across feedback, bake, and O(1) shading lookup (`std140`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtUniformsGpu {
+    /// `(world_origin_x, world_origin_z, inv_world_size_x, inv_world_size_z)`
+    pub world_bounds: simd<f32, 4>
+    /// `(world_size_x, world_size_z, f32(virtual_res), f32(page_table_res))`
+    pub virtual_metrics: simd<f32, 4>
+    /// `(f32(phys_atlas_w), f32(phys_atlas_h), f32(RVT_PAGE_SIZE), f32(RVT_PAGE_BORDER))`
+    pub phys_metrics: simd<f32, 4>
+    /// `(page_table_res, mip_count, terrain_layer_count, decal_count)`
+    pub counts_and_mips: simd<u32, 4>
+}
+
+/// 64-byte per-page bake instance job (`std430`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtBakeJobGpu {
+    /// `(phys_x, phys_y, vpage_x, vpage_y)`
+    pub phys_vpage: simd<u32, 4>
+    /// `(mip, strip_slots, tile_decal_start, tile_decal_count)`
+    pub mip_counts: simd<u32, 4>
+    /// `(tile_world_min_x, tile_world_min_z, tile_world_size_x, tile_world_size_z)`
+    pub world_tile: simd<f32, 4>
+    /// `(active_layer_mask_lo, active_layer_mask_hi, pad0, pad1)` — 64-bit per-tile terrain layer bitmask!
+    pub layer_mask: simd<u32, 4>
+}
+
+/// 64-byte terrain splat layer descriptor (`std430`) — supports 50+ stacked layers baked in 1 pass.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtTerrainLayerGpu {
+    /// `(albedo_r, albedo_g, albedo_b, roughness)`
+    pub albedo_rough: simd<f32, 4>
+    /// `(normal_strength, metallic, wetness, height_offset_m)`
+    pub norm_metal_wet_h: simd<f32, 4>
+    /// `(height_min_m, height_max_m, slope_min, slope_max)`
+    pub height_slope_range: simd<f32, 4>
+    /// `(noise_freq, blend_sharpness, layer_weight, layer_seed)`
+    pub noise_blend: simd<f32, 4>
+}
+
+pub fn RvtTerrainLayerGpu.new(
+    albedo: pe_math.Vec3,
+    roughness: f32,
+    metallic: f32,
+    wetness: f32,
+    height_min_m: f32,
+    height_max_m: f32,
+    slope_min: f32,
+    slope_max: f32,
+    noise_freq: f32,
+    blend_sharpness: f32,
+    layer_weight: f32,
+    height_offset_m: f32 = 0.0f32,
+    normal_strength: f32 = 0.35f32,
+    layer_seed: f32 = 1.0f32,
+) -> RvtTerrainLayerGpu {
+    RvtTerrainLayerGpu {
+        albedo_rough: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
+        norm_metal_wet_h: f32x4(normal_strength, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32), pe_math.f32_clamp(wetness, 0.0f32, 1.0f32), height_offset_m)
+        height_slope_range: f32x4(height_min_m, height_max_m, slope_min, slope_max)
+        noise_blend: f32x4(noise_freq, blend_sharpness, layer_weight, layer_seed)
+    }
+}
+
+/// 96-byte Virtual Texture Decal projected OBB/rect stamp (`std430`).
+/// Supports hundreds of world decals baked directly into RVT physical pages.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtDecalStampGpu {
+    /// `(center_world_x, center_world_z, half_width_m, half_length_m)`
+    pub center_half: simd<f32, 4>
+    /// `(cos_yaw, sin_yaw, edge_fade_01, blend_priority)`
+    pub rot_fade_prio: simd<f32, 4>
+    /// `(albedo_r, albedo_g, albedo_b, opacity)`
+    pub albedo_opacity: simd<f32, 4>
+    /// `(roughness, metallic, wetness, height_offset_m)`
+    pub pbr_height: simd<f32, 4>
+    /// `(normal_x, normal_z, normal_strength, height_blend_contrast)`
+    pub normal_blend: simd<f32, 4>
+    /// `(shape_kind, channel_flags, decal_id, pad)`
+    pub stamp_meta: simd<u32, 4>
+}
+
+pub fn RvtDecalStampGpu.rect(
+    center_x: f32,
+    center_z: f32,
+    half_w_m: f32,
+    half_l_m: f32,
+    yaw_rad: f32,
+    albedo: pe_math.Vec3,
+    opacity: f32,
+    roughness: f32,
+    wetness: f32 = 0.0f32,
+    height_offset_m: f32 = 0.0f32,
+    priority: f32 = 1.0f32,
+    edge_fade: f32 = 0.15f32,
+    decal_id: u32 = 1u32,
+) -> RvtDecalStampGpu {
+    RvtDecalStampGpu {
+        center_half: f32x4(center_x, center_z, pe_math.f32_max(half_w_m, 0.05f32), pe_math.f32_max(half_l_m, 0.05f32))
+        rot_fade_prio: f32x4(std.f32.cos(yaw_rad), std.f32.sin(yaw_rad), pe_math.f32_clamp(edge_fade, 0.01f32, 0.99f32), priority)
+        albedo_opacity: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(opacity, 0.0f32, 1.0f32))
+        pbr_height: f32x4(pe_math.f32_clamp(roughness, 0.04f32, 1.0f32), 0.0f32, pe_math.f32_clamp(wetness, 0.0f32, 1.0f32), height_offset_m)
+        normal_blend: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        stamp_meta: u32x4(RVT_DECAL_SHAPE_RECT, RVT_DECAL_FLAG_ALL, decal_id, 0u32)
+    }
+}
+
+pub fn RvtDecalStampGpu.ellipse(
+    center_x: f32,
+    center_z: f32,
+    radius_x_m: f32,
+    radius_z_m: f32,
+    yaw_rad: f32,
+    albedo: pe_math.Vec3,
+    opacity: f32,
+    roughness: f32,
+    wetness: f32 = 0.0f32,
+    height_offset_m: f32 = 0.0f32,
+    priority: f32 = 1.0f32,
+    edge_fade: f32 = 0.25f32,
+    decal_id: u32 = 1u32,
+) -> RvtDecalStampGpu {
+    let d = RvtDecalStampGpu.rect(
+        center_x, center_z, radius_x_m, radius_z_m, yaw_rad,
+        albedo, opacity, roughness, wetness, height_offset_m, priority, edge_fade, decal_id,
+    )
+    d.stamp_meta = u32x4(RVT_DECAL_SHAPE_ELLIPSE, RVT_DECAL_FLAG_ALL, decal_id, 0u32)
+    d
+}
+
+pub fn RvtDecalStampGpu.world_aabb(d: RvtDecalStampGpu) -> (f32, f32, f32, f32) {
+    let ch = d.center_half.to_array()
+    let rf = d.rot_fade_prio.to_array()
+    let c = std.f32.abs(rf[0u64])
+    let s = std.f32.abs(rf[1u64])
+    let ex = ch[2u64] * c + ch[3u64] * s
+    let ez = ch[2u64] * s + ch[3u64] * c
+    (ch[0u64] - ex, ch[1u64] - ez, ch[0u64] + ex, ch[1u64] + ez)
+}
+
+/// 96-byte camera parameters for the GPU screen-tile RVT feedback demand pass (`std140`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtFeedbackCameraGpu {
+    /// Inverse view-projection matrix mapping NDC `[-1, 1]` rays into world space.
+    pub inv_view_proj: Mat4Gpu
+    /// `(cam_x, cam_y, cam_z, lod_bias)`
+    pub cam_pos_lod: simd<f32, 4>
+    /// `(feedback_w, feedback_h, max_feedback_entries, frame_index)`
+    pub grid_dims: simd<u32, 4>
+}
+
+pub fn RvtFeedbackCameraGpu.from_camera(
+    inv_view_proj: pe_math.Mat4,
+    cam_pos: pe_math.Vec3,
+    lod_bias: f32,
+    fb_w: u32,
+    fb_h: u32,
+    frame_index: u32,
+) -> RvtFeedbackCameraGpu {
+    RvtFeedbackCameraGpu {
+        inv_view_proj: Mat4Gpu.from_mat4(inv_view_proj)
+        cam_pos_lod: f32x4(cam_pos.x, cam_pos.y, cam_pos.z, lod_bias)
+        grid_dims: u32x4(fb_w, fb_h, fb_w * fb_h, frame_index)
+    }
+}
+
+/// 32-byte world-space lookup / terrain-to-prop blend probe input (`std430`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtProbePointGpu {
+    /// `(world_x, world_y, world_z, desired_mip_f32)`
+    pub world_pos_mip: simd<f32, 4>
+    /// `(prop_r, prop_g, prop_b, blend_height_range_m)`
+    pub prop_blend: simd<f32, 4>
+}
+
+pub fn RvtProbePointGpu.new(
+    world_pos: pe_math.Vec3,
+    desired_mip: u32,
+    prop_albedo: pe_math.Vec3 = pe_math.Vec3.new(0.45f32, 0.42f32, 0.40f32),
+    blend_height_range_m: f32 = 0.50f32,
+) -> RvtProbePointGpu {
+    RvtProbePointGpu {
+        world_pos_mip: f32x4(world_pos.x, world_pos.y, world_pos.z, desired_mip.to_f32())
+        prop_blend: f32x4(prop_albedo.x, prop_albedo.y, prop_albedo.z, blend_height_range_m)
+    }
+}
+
+/// 64-byte GPU RVT lookup & terrain-to-prop blend probe output (`std430`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RvtProbeResultGpu {
+    /// `(albedo_r, albedo_g, albedo_b, roughness)`
+    pub albedo_rough: simd<f32, 4>
+    /// `(normal_x, normal_y, normal_z, metallic)`
+    pub normal_metal: simd<f32, 4>
+    /// `(world_height_m, wetness, prop_blend_weight, valid_f32)`
+    pub height_wet_blend: simd<f32, 4>
+    /// `(blended_r, blended_g, blended_b, resident_mip_f32)`
+    pub blended_rgb_mip: simd<f32, 4>
+}
+
+// ---------------------------------------------------------------------------
+// 3. Configuration, Requests & Telemetry (`@derive(Copy)` <= 80 Bytes!)
+// ---------------------------------------------------------------------------
+
+/// Compact RVT runtime configuration (`48 B < 104 B`).
+@derive(Copy, Eq, Show)
+pub struct RvtConfig {
+    pub world_origin_x: f32 = -1024.0f32
+    pub world_origin_z: f32 = -1024.0f32
+    pub world_size_x: f32 = 2048.0f32
+    pub world_size_z: f32 = 2048.0f32
+    /// Virtual texels along each world edge (power-of-two `256..=65536`, default `65536`).
+    pub virtual_res: u32 = RVT_MAX_VIRTUAL_RES
+    /// Physical pool tiles along X (`1..=32`, each tile is `136 x 136` with 4 px border).
+    pub phys_pages_x: u32 = 16u32
+    /// Physical pool tiles along Y (`1..=32`).
+    pub phys_pages_y: u32 = 16u32
+    /// Maximum physical pages baked per frame to guarantee zero frame-time spikes.
+    pub max_bakes_per_frame: u32 = 16u32
+    /// Compact GPU feedback tile grid width.
+    pub feedback_width: u32 = 32u32
+    /// Compact GPU feedback tile grid height.
+    pub feedback_height: u32 = 32u32
+    /// Maximum stacked terrain splat layers (50+ supported in one pass).
+    pub max_terrain_layers: u32 = 64u32
+    /// Maximum Virtual Texture Decals in the world decal buffer.
+    pub max_decals: u32 = 512u32
+}
+
+pub fn RvtConfig.clamped(c: RvtConfig) -> RvtConfig {
+    let vres = rvt_clamp_pow2(c.virtual_res, RVT_MIN_VIRTUAL_RES, RVT_MAX_VIRTUAL_RES)
+    let px = std.num.clamp(c.phys_pages_x, 1u32, RVT_MAX_PHYS_SIDE)
+    let py = std.num.clamp(c.phys_pages_y, 1u32, RVT_MAX_PHYS_SIDE)
+    let cap = px * py
+    RvtConfig {
+        world_origin_x: c.world_origin_x
+        world_origin_z: c.world_origin_z
+        world_size_x: pe_math.f32_max(c.world_size_x, 1.0f32)
+        world_size_z: pe_math.f32_max(c.world_size_z, 1.0f32)
+        virtual_res: vres
+        phys_pages_x: px
+        phys_pages_y: py
+        max_bakes_per_frame: std.num.clamp(c.max_bakes_per_frame, 1u32, std.num.max(cap, 1u32))
+        feedback_width: std.num.clamp(c.feedback_width, 4u32, 256u32)
+        feedback_height: std.num.clamp(c.feedback_height, 4u32, 256u32)
+        max_terrain_layers: std.num.clamp(c.max_terrain_layers, 1u32, RVT_MAX_TERRAIN_LAYERS)
+        max_decals: std.num.clamp(c.max_decals, 1u32, 2048u32)
+    }
+}
+
+pub fn RvtConfig.page_table_res(c: RvtConfig) -> u32 {
+    std.num.max(c.virtual_res / RVT_PAGE_SIZE, 1u32)
+}
+
+pub fn RvtConfig.mip_count(c: RvtConfig) -> u32 {
+    rvt_log2_u32(c.page_table_res()) + 1u32
+}
+
+pub fn RvtConfig.phys_atlas_width(c: RvtConfig) -> u32 { c.phys_pages_x * RVT_PHYS_TILE_SIZE }
+pub fn RvtConfig.phys_atlas_height(c: RvtConfig) -> u32 { c.phys_pages_y * RVT_PHYS_TILE_SIZE }
+pub fn RvtConfig.phys_capacity(c: RvtConfig) -> u32 { c.phys_pages_x * c.phys_pages_y }
+
+/// One virtual page demand entry (`16 B`).
+@derive(Copy, Eq, Show)
+pub struct RvtPageRequest {
+    pub vpage_x: u32
+    pub vpage_y: u32
+    pub mip: u32
+    pub priority: u32 = 0u32
+}
+
+/// Per-frame LRU demand resolution summary (`32 B`).
+@derive(Copy, Eq, Show)
+pub struct RvtDemandResult {
+    pub processed: u32 = 0u32
+    pub hits: u32 = 0u32
+    pub allocated: u32 = 0u32
+    pub evicted: u32 = 0u32
+    pub queued_bakes: u32 = 0u32
+    pub deferred_by_budget: u32 = 0u32
+    pub dirty_re_bakes: u32 = 0u32
+    pub skipped_in_use: u32 = 0u32
+}
+
+/// Compact runtime telemetry snapshot for `RvtStage`.
+@derive(Eq, Show)
+pub struct RvtStats {
+    pub virtual_res: u32 = 0u32
+    pub page_table_res: u32 = 0u32
+    pub mip_count: u32 = 0u32
+    pub phys_capacity: u32 = 0u32
+    pub resident_count: u32 = 0u32
+    pub peak_resident_count: u32 = 0u32
+    pub terrain_layer_count: u32 = 0u32
+    pub decal_count: u32 = 0u32
+    pub total_hits: u64 = 0u64
+    pub total_misses: u64 = 0u64
+    pub total_evictions: u64 = 0u64
+    pub total_bakes: u64 = 0u64
+    pub total_gpu_bytes: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. O(1) LRU Physical Page Pool & Mipmapped Page Table (`RvtPagePool`)
+// ---------------------------------------------------------------------------
+
+/// Metadata for one physical `136 x 136` page slot (`48 B < 104 B`).
+@derive(Copy, Eq, Show)
+pub struct RvtPhysicalSlot {
+    pub phys_x: u32
+    pub phys_y: u32
+    pub occupied: bool = false
+    pub pinned: bool = false
+    pub dirty: bool = false
+    pub queued: bool = false
+    pub vpage_x: u32 = 0u32
+    pub vpage_y: u32 = 0u32
+    pub mip: u32 = 0u32
+    pub flat_pt_idx: u32 = RVT_NONE_SLOT
+    pub last_used_frame: u64 = 0u64
+    pub lru_prev: u32 = RVT_NONE_SLOT
+    pub lru_next: u32 = RVT_NONE_SLOT
+}
+
+@derive(Copy, Eq, Show)
+priv struct RvtDirtyRect {
+    pub dirty: bool = false
+    pub min_x: u32 = 0u32
+    pub min_y: u32 = 0u32
+    pub max_x: u32 = 0u32
+    pub max_y: u32 = 0u32
+}
+
+/// CPU-side O(1) LRU physical page pool and full mipmapped indirection table mirror.
+/// Maintains exact coarse-mip fallback entries so shaders resolve any world coordinate in O(1).
+pub struct RvtPagePool {
+    pub cfg: RvtConfig
+    pub page_table_res: u32
+    pub mip_count: u32
+    pub capacity: u32
+    pub mip_offsets: [u32; 10]
+    pub mip_sides: [u32; 10]
+    pub total_pt_entries: u32
+    /// Direct physical slot index (`0..cap-1` or `RVT_NONE_SLOT`) for each virtual `(vx, vy, mip)`.
+    pub resident_slot: Vec<u32>
+    /// Resolved `FMT_R32UINT` page table words (including coarse-mip fallback) mirrored to GPU.
+    pub pte_words: Vec<u32>
+    pub slots: Vec<RvtPhysicalSlot>
+    pub free_stack: Vec<u32>
+    pub lru_head: u32 = RVT_NONE_SLOT
+    pub lru_tail: u32 = RVT_NONE_SLOT
+    pub resident_count: u32 = 0u32
+    pub peak_resident_count: u32 = 0u32
+    pub pending_bake_slots: Vec<u32>
+    dirty_rects: [RvtDirtyRect; 10]
+    pub total_hits: u64 = 0u64
+    pub total_misses: u64 = 0u64
+    pub total_evictions: u64 = 0u64
+    pub total_bakes: u64 = 0u64
+}
+
+pub fn RvtPagePool.new(raw_cfg: RvtConfig) -> RvtPagePool {
+    let cfg = raw_cfg.clamped()
+    let pt_res = cfg.page_table_res()
+    let mips = cfg.mip_count()
+    let cap = cfg.phys_capacity()
+
+    let mip_offsets: [u32; 10] = [0u32; 10]
+    let mip_sides: [u32; 10] = [1u32; 10]
+    let cursor = 0u32
+    for m in 0u32..mips {
+        let side = std.num.max(pt_res >> m, 1u32)
+        mip_offsets[m.to_u64()] = cursor
+        mip_sides[m.to_u64()] = side
+        cursor += side * side
+    }
+
+    let slots = Vec.with_capacity<RvtPhysicalSlot>(cap.to_u64())
+    let free_stack = Vec.with_capacity<u32>(cap.to_u64())
+    for i in 0u32..cap {
+        slots.push(RvtPhysicalSlot {
+            phys_x: i % cfg.phys_pages_x
+            phys_y: i / cfg.phys_pages_x
+        })
+    }
+    let idx = cap
+    while idx > 0u32 {
+        idx -= 1u32
+        free_stack.push(idx)
+    }
+
+    let dirty_rects: [RvtDirtyRect; 10] = [RvtDirtyRect {}; 10]
+    RvtPagePool {
+        cfg
+        page_table_res: pt_res
+        mip_count: mips
+        capacity: cap
+        mip_offsets
+        mip_sides
+        total_pt_entries: cursor
+        resident_slot: Vec.filled<u32>(cursor.to_u64(), RVT_NONE_SLOT)
+        pte_words: Vec.filled<u32>(cursor.to_u64(), 0u32)
+        slots: move slots
+        free_stack: move free_stack
+        pending_bake_slots: Vec.with_capacity<u32>(cfg.max_bakes_per_frame.to_u64())
+        dirty_rects
+    }
+}
+
+@inline
+pub fn RvtPagePool.flat_index(p: view RvtPagePool, vx: u32, vy: u32, mip: u32) -> Option<u32> {
+    if mip >= p.mip_count { return .None }
+    let side = p.mip_sides[mip.to_u64()]
+    if vx >= side || vy >= side { return .None }
+    .Some(p.mip_offsets[mip.to_u64()] + vy * side + vx)
+}
+
+priv fn RvtPagePool.mark_dirty_texel(mut p: RvtPagePool, mip: u32, vx: u32, vy: u32) {
+    let m = mip.to_u64()
+    if !p.dirty_rects[m].dirty {
+        p.dirty_rects[m] = RvtDirtyRect { dirty: true, min_x: vx, min_y: vy, max_x: vx, max_y: vy }
+    } else {
+        if vx < p.dirty_rects[m].min_x { p.dirty_rects[m].min_x = vx }
+        if vy < p.dirty_rects[m].min_y { p.dirty_rects[m].min_y = vy }
+        if vx > p.dirty_rects[m].max_x { p.dirty_rects[m].max_x = vx }
+        if vy > p.dirty_rects[m].max_y { p.dirty_rects[m].max_y = vy }
+    }
+}
+
+priv fn RvtPagePool.propagate_fallback(mut p: RvtPagePool, vx: u32, vy: u32, mip: u32, fallback_pte: u32) {
+    // Non-recursive iterative top-down propagation over descendants of `(vx, vy, mip)`.
+    let .Some(root_idx) = p.flat_index(vx, vy, mip) else { return }
+    if p.pte_words[root_idx.to_u64()] != fallback_pte {
+        p.pte_words[root_idx.to_u64()] = fallback_pte
+        p.mark_dirty_texel(mip, vx, vy)
+    }
+    if mip == 0u32 { return }
+    let child_pte = fallback_pte & ~RVT_PTE_EXACT
+    let cur_mip = mip
+    while cur_mip > 0u32 {
+        cur_mip -= 1u32
+        let shift = mip - cur_mip
+        let span = 1u32 << shift
+        let x0 = vx << shift
+        let y0 = vy << shift
+        let side = p.mip_sides[cur_mip.to_u64()]
+        let base = p.mip_offsets[cur_mip.to_u64()]
+        for dy in 0u32..span {
+            let cy = y0 + dy
+            if cy >= side { continue }
+            for dx in 0u32..span {
+                let cx = x0 + dx
+                if cx >= side { continue }
+                let cidx = (base + cy * side + cx).to_u64()
+                if p.resident_slot[cidx] != RVT_NONE_SLOT {
+                    // Direct resident child overrides any coarser ancestor.
+                    continue
+                }
+                // Pull from immediate parent in case an intermediate level is directly resident.
+                let pmip = cur_mip + 1u32
+                let pside = p.mip_sides[pmip.to_u64()]
+                let pbase = p.mip_offsets[pmip.to_u64()]
+                let pidx = (pbase + (cy >> 1u32) * pside + (cx >> 1u32)).to_u64()
+                let desired = if pmip == mip { child_pte } else { p.pte_words[pidx] & ~RVT_PTE_EXACT }
+                if p.pte_words[cidx] != desired {
+                    p.pte_words[cidx] = desired
+                    p.mark_dirty_texel(cur_mip, cx, cy)
+                }
+            }
+        }
+    }
+}
+
+priv fn RvtPagePool.lru_unlink(mut p: RvtPagePool, slot_idx: u32) {
+    let prev = p.slots[slot_idx.to_u64()].lru_prev
+    let next = p.slots[slot_idx.to_u64()].lru_next
+    if prev != RVT_NONE_SLOT {
+        p.slots[prev.to_u64()].lru_next = next
+    } else if p.lru_head == slot_idx {
+        p.lru_head = next
+    }
+    if next != RVT_NONE_SLOT {
+        p.slots[next.to_u64()].lru_prev = prev
+    } else if p.lru_tail == slot_idx {
+        p.lru_tail = prev
+    }
+    p.slots[slot_idx.to_u64()].lru_prev = RVT_NONE_SLOT
+    p.slots[slot_idx.to_u64()].lru_next = RVT_NONE_SLOT
+}
+
+priv fn RvtPagePool.lru_push_front(mut p: RvtPagePool, slot_idx: u32) {
+    let old_head = p.lru_head
+    p.slots[slot_idx.to_u64()].lru_prev = RVT_NONE_SLOT
+    p.slots[slot_idx.to_u64()].lru_next = old_head
+    if old_head != RVT_NONE_SLOT {
+        p.slots[old_head.to_u64()].lru_prev = slot_idx
+    } else {
+        p.lru_tail = slot_idx
+    }
+    p.lru_head = slot_idx
+}
+
+/// Marks a resident physical slot as most-recently-used in O(1).
+pub fn RvtPagePool.touch(mut p: RvtPagePool, slot_idx: u32, frame: u64) {
+    if slot_idx >= p.capacity { return }
+    p.slots[slot_idx.to_u64()].last_used_frame = frame
+    if p.lru_head == slot_idx { return }
+    p.lru_unlink(slot_idx)
+    p.lru_push_front(slot_idx)
+}
+
+/// Converts a world-space `(x, z)` coordinate into the virtual page `(vx, vy)` at `mip`.
+pub fn RvtPagePool.world_to_vpage(p: view RvtPagePool, world_x: f32, world_z: f32, mip: u32) -> (u32, u32) {
+    let m = std.num.min(mip, p.mip_count - 1u32)
+    let side = p.mip_sides[m.to_u64()]
+    let u = pe_math.f32_clamp((world_x - p.cfg.world_origin_x) / p.cfg.world_size_x, 0.0f32, 0.999999f32)
+    let v = pe_math.f32_clamp((world_z - p.cfg.world_origin_z) / p.cfg.world_size_z, 0.0f32, 0.999999f32)
+    let vx = std.num.min(std.f32.floor(u * side.to_f32()).to_u32(), side - 1u32)
+    let vy = std.num.min(std.f32.floor(v * side.to_f32()).to_u32(), side - 1u32)
+    (vx, vy)
+}
+
+/// Computes the world-space rectangle `(min_x, min_z, size_x, size_z)` of virtual page `(vx, vy, mip)`.
+pub fn RvtPagePool.vpage_world_rect(p: view RvtPagePool, vx: u32, vy: u32, mip: u32) -> (f32, f32, f32, f32) {
+    let m = std.num.min(mip, p.mip_count - 1u32)
+    let side_f = p.mip_sides[m.to_u64()].to_f32()
+    let tw = p.cfg.world_size_x / side_f
+    let th = p.cfg.world_size_z / side_f
+    (p.cfg.world_origin_x + vx.to_f32() * tw, p.cfg.world_origin_z + vy.to_f32() * th, tw, th)
+}
+
+/// Ensures the coarsest `1 x 1` root page (`mip = mip_count - 1`) is resident and pinned so
+/// every virtual lookup has a valid coarse fallback.
+pub fn RvtPagePool.pin_root_page(mut p: RvtPagePool, frame: u64) -> Option<u32> {
+    let root_mip = p.mip_count - 1u32
+    let .Some(root_idx) = p.flat_index(0u32, 0u32, root_mip) else { return .None }
+    let existing = p.resident_slot[root_idx.to_u64()]
+    if existing != RVT_NONE_SLOT {
+        p.slots[existing.to_u64()].pinned = true
+        p.touch(existing, frame)
+        return .Some(existing)
+    }
+    let res = p.request_single(0u32, 0u32, root_mip, frame, true, false)
+    let slot = p.resident_slot[root_idx.to_u64()]
+    if slot != RVT_NONE_SLOT {
+        let _ = res
+        return .Some(slot)
+    }
+    .None
+}
+
+/// Marks all resident physical pages overlapping world rectangle `[min_x, max_x] x [min_z, max_z]`
+/// as dirty so they are re-baked cleanly under the per-frame budget (e.g. when VT decals change).
+pub fn RvtPagePool.invalidate_world_rect(
+    mut p: RvtPagePool,
+    min_x: f32,
+    min_z: f32,
+    max_x: f32,
+    max_z: f32,
+) -> u32 {
+    let invalidated = 0u32
+    for si in 0u64..p.slots.len() {
+        let s = p.slots[si]
+        if !s.occupied { continue }
+        let (tx, tz, tw, th) = p.vpage_world_rect(s.vpage_x, s.vpage_y, s.mip)
+        // Expand by 4-texel border margin so decals near a page border also re-bake neighbors.
+        let bx = tw * (RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32())
+        let bz = th * (RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32())
+        if max_x >= tx - bx && min_x <= tx + tw + bx && max_z >= tz - bz && min_z <= tz + th + bz {
+            p.slots[si].dirty = true
+            invalidated += 1u32
+        }
+    }
+    invalidated
+}
+
+/// Marks every currently resident physical page dirty (e.g. after changing terrain splat layers).
+pub fn RvtPagePool.invalidate_all_resident(mut p: RvtPagePool) -> u32 {
+    let count = 0u32
+    for si in 0u64..p.slots.len() {
+        if p.slots[si].occupied {
+            p.slots[si].dirty = true
+            count += 1u32
+        }
+    }
+    count
+}
+
+priv fn RvtPagePool.enqueue_slot_for_bake(mut p: RvtPagePool, slot_idx: u32) -> bool {
+    if p.slots[slot_idx.to_u64()].queued { return false }
+    if p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame { return false }
+    p.slots[slot_idx.to_u64()].queued = true
+    p.pending_bake_slots.push(slot_idx)
+    true
+}
+
+priv fn RvtPagePool.find_eviction_victim(p: view RvtPagePool, frame: u64, allow_same_frame: bool) -> u32 {
+    let cand = p.lru_tail
+    while cand != RVT_NONE_SLOT {
+        let s = p.slots[cand.to_u64()]
+        if !s.pinned && (allow_same_frame || s.last_used_frame < frame) {
+            return cand
+        }
+        cand = s.lru_prev
+    }
+    RVT_NONE_SLOT
+}
+
+priv fn RvtPagePool.evict_slot(mut p: RvtPagePool, slot_idx: u32) {
+    let victim = p.slots[slot_idx.to_u64()]
+    if !victim.occupied { return }
+    let old_idx = victim.flat_pt_idx
+    if old_idx != RVT_NONE_SLOT {
+        p.resident_slot[old_idx.to_u64()] = RVT_NONE_SLOT
+        let parent_pte = if victim.mip + 1u32 < p.mip_count {
+            let pm = victim.mip + 1u32
+            match p.flat_index(victim.vpage_x >> 1u32, victim.vpage_y >> 1u32, pm) {
+                .Some(pidx) => p.pte_words[pidx.to_u64()] & ~RVT_PTE_EXACT
+                .None => 0u32
+            }
+        } else {
+            0u32
+        }
+        p.propagate_fallback(victim.vpage_x, victim.vpage_y, victim.mip, parent_pte)
+    }
+    p.lru_unlink(slot_idx)
+    p.slots[slot_idx.to_u64()].occupied = false
+    p.slots[slot_idx.to_u64()].dirty = false
+    p.slots[slot_idx.to_u64()].queued = false
+    p.slots[slot_idx.to_u64()].flat_pt_idx = RVT_NONE_SLOT
+    p.resident_count -= 1u32
+    p.total_evictions += 1u64
+}
+
+priv fn RvtPagePool.request_single(
+    mut p: RvtPagePool,
+    vx: u32,
+    vy: u32,
+    mip: u32,
+    frame: u64,
+    pin: bool,
+    respect_budget: bool,
+) -> (bool, bool, bool, bool) {
+    // Returns `(was_hit, was_evicted, was_queued_bake, was_deferred)`.
+    let .Some(fidx) = p.flat_index(vx, vy, mip) else { return (false, false, false, false) }
+    let cur = p.resident_slot[fidx.to_u64()]
+    if cur != RVT_NONE_SLOT {
+        p.touch(cur, frame)
+        if pin { p.slots[cur.to_u64()].pinned = true }
+        p.total_hits += 1u64
+        if p.slots[cur.to_u64()].dirty {
+            if !respect_budget || p.pending_bake_slots.len().to_u32() < p.cfg.max_bakes_per_frame {
+                let q = p.enqueue_slot_for_bake(cur)
+                return (true, false, q, false)
+            }
+            return (true, false, false, true)
+        }
+        return (true, false, false, false)
+    }
+
+    p.total_misses += 1u64
+    if respect_budget && p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame {
+        return (false, false, false, true)
+    }
+
+    let slot_idx = RVT_NONE_SLOT
+    let evicted = false
+    if !p.free_stack.is_empty() {
+        slot_idx = p.free_stack.pop() catch { NotFound => RVT_NONE_SLOT }
+    } else {
+        let victim = p.find_eviction_victim(frame, false)
+        if victim == RVT_NONE_SLOT {
+            return (false, false, false, false)
+        }
+        p.evict_slot(victim)
+        slot_idx = victim
+        evicted = true
+    }
+
+    if slot_idx == RVT_NONE_SLOT { return (false, false, false, false) }
+    let sx = p.slots[slot_idx.to_u64()].phys_x
+    let sy = p.slots[slot_idx.to_u64()].phys_y
+    p.slots[slot_idx.to_u64()].occupied = true
+    p.slots[slot_idx.to_u64()].pinned = pin
+    p.slots[slot_idx.to_u64()].dirty = true
+    p.slots[slot_idx.to_u64()].queued = false
+    p.slots[slot_idx.to_u64()].vpage_x = vx
+    p.slots[slot_idx.to_u64()].vpage_y = vy
+    p.slots[slot_idx.to_u64()].mip = mip
+    p.slots[slot_idx.to_u64()].flat_pt_idx = fidx
+    p.slots[slot_idx.to_u64()].last_used_frame = frame
+    p.lru_push_front(slot_idx)
+    p.resident_slot[fidx.to_u64()] = slot_idx
+    p.resident_count += 1u32
+    if p.resident_count > p.peak_resident_count { p.peak_resident_count = p.resident_count }
+
+    let exact_pte = rvt_pack_pte(sx, sy, mip, true)
+    p.propagate_fallback(vx, vy, mip, exact_pte)
+    let queued = p.enqueue_slot_for_bake(slot_idx)
+    (false, evicted, queued, false)
+}
+
+/// Processes a batch of virtual page requests through the O(1) LRU allocator, respecting
+/// `cfg.max_bakes_per_frame` so GPU bake cost never spikes.
+pub fn RvtPagePool.update_demand(
+    mut p: RvtPagePool,
+    requests: [RvtPageRequest],
+    frame: u64,
+) -> RvtDemandResult {
+    let out = RvtDemandResult {}
+    // Also re-queue any previously invalidated resident pages up to budget.
+    for si in 0u64..p.slots.len() {
+        if p.pending_bake_slots.len().to_u32() >= p.cfg.max_bakes_per_frame { break }
+        if p.slots[si].occupied && p.slots[si].dirty && !p.slots[si].queued {
+            if p.enqueue_slot_for_bake(si.to_u32()) {
+                out.queued_bakes += 1u32
+                out.dirty_re_bakes += 1u32
+            }
+        }
+    }
+
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        if req.mip >= p.mip_count { continue }
+        let side = p.mip_sides[req.mip.to_u64()]
+        if req.vpage_x >= side || req.vpage_y >= side { continue }
+        out.processed += 1u32
+        let (hit, ev, q, deferred) = p.request_single(req.vpage_x, req.vpage_y, req.mip, frame, false, true)
+        if hit {
+            out.hits += 1u32
+            if q {
+                out.queued_bakes += 1u32
+                out.dirty_re_bakes += 1u32
+            } else if deferred {
+                out.deferred_by_budget += 1u32
+            }
+        } else if deferred {
+            out.deferred_by_budget += 1u32
+        } else if q {
+            out.allocated += 1u32
+            out.queued_bakes += 1u32
+            if ev { out.evicted += 1u32 }
+        } else {
+            out.skipped_in_use += 1u32
+        }
+    }
+    out
+}
+
+/// Drains the queued physical slots into GPU `RvtBakeJobGpu` descriptors and clears their dirty flags.
+pub fn RvtPagePool.take_bake_jobs(mut p: RvtPagePool) -> Vec<RvtBakeJobGpu> {
+    let n = p.pending_bake_slots.len()
+    let jobs = Vec.with_capacity<RvtBakeJobGpu>(n)
+    for i in 0u64..n {
+        let si = p.pending_bake_slots[i].to_u64()
+        let s = p.slots[si]
+        if !s.occupied { continue }
+        let (tx, tz, tw, th) = p.vpage_world_rect(s.vpage_x, s.vpage_y, s.mip)
+        jobs.push(RvtBakeJobGpu {
+            phys_vpage: u32x4(s.phys_x, s.phys_y, s.vpage_x, s.vpage_y)
+            mip_counts: u32x4(s.mip, p.mip_sides[s.mip.to_u64()], 0u32, 0u32)
+            world_tile: f32x4(tx, tz, tw, th)
+            layer_mask: u32x4(0xffff_ffffu32, 0xffff_ffffu32, 0u32, 0u32)
+        })
+        p.slots[si].dirty = false
+        p.slots[si].queued = false
+        p.total_bakes += 1u64
+    }
+    p.pending_bake_slots.clear()
+    jobs
+}
+
+// ---------------------------------------------------------------------------
+// 5. Inline WGSL Constants (Zero `shader_files.blood` Conflict!)
+// ---------------------------------------------------------------------------
+
+/// Drop-in WGSL snippet exposing `RvtUniforms`, `RvtSample`, `rvt_sample_o1_grad`,
+/// `rvt_sample_o1_lod`, and `rvt_sample_blend` (seamless terrain-to-prop height/color blending)
+/// ready for live `Painter` hookup!
+priv const WGSL_RVT_SAMPLE_SNIPPET: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    normal: vec3<f32>,
+    metallic: f32,
+    wetness: f32,
+    world_height: f32,
+    resident_mip: u32,
+    valid: bool,
+};
+
+const RVT_PTE_VALID_BIT: u32 = 0x01000000u;
+
+fn rvt_world_to_uv(u: RvtUniforms, world_xz: vec2<f32>) -> vec2<f32> {
+    return (world_xz - u.world_bounds.xy) * u.world_bounds.zw;
+}
+
+fn rvt_decode_normal_xy(enc: vec2<f32>) -> vec3<f32> {
+    let nxy = enc * 2.0 - vec2<f32>(1.0, 1.0);
+    let ny = sqrt(max(1.0 - dot(nxy, nxy), 0.0001));
+    return normalize(vec3<f32>(nxy.x, ny, nxy.y));
+}
+
+fn rvt_resolve_phys_uv(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    v_uv: vec2<f32>,
+    desired_mip: u32,
+) -> vec4<f32> {
+    let max_mip = u.counts_and_mips.y - 1u;
+    let clamped_mip = min(desired_mip, max_mip);
+    let pt_res = u.counts_and_mips.x;
+    let side = max(pt_res >> clamped_mip, 1u);
+    let uv_c = clamp(v_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
+    let page_coord = vec2<i32>(floor(uv_c * f32(side)));
+    let pte = textureLoad(page_table, clamp(page_coord, vec2<i32>(0), vec2<i32>(i32(side) - 1)), i32(clamped_mip)).x;
+    if ((pte & RVT_PTE_VALID_BIT) == 0u) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let phys_x = f32(pte & 0xffu);
+    let phys_y = f32((pte >> 8u) & 0xffu);
+    let res_mip = (pte >> 16u) & 0xffu;
+    let res_side = f32(max(pt_res >> res_mip, 1u));
+    let frac_uv = fract(uv_c * res_side);
+    let page_px = u.phys_metrics.z;
+    let border_px = u.phys_metrics.w;
+    let tile_px = page_px + 2.0 * border_px;
+    let phys_px = vec2<f32>(phys_x, phys_y) * tile_px + vec2<f32>(border_px) + frac_uv * page_px;
+    let phys_uv = phys_px / u.phys_metrics.xy;
+    return vec4<f32>(phys_uv.x, phys_uv.y, f32(res_mip), 1.0);
+}
+
+fn rvt_sample_o1_lod(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    phys_albedo: texture_2d<f32>,
+    phys_normal: texture_2d<f32>,
+    phys_height: texture_2d<f32>,
+    phys_samp: sampler,
+    world_xz: vec2<f32>,
+    desired_mip: u32,
+) -> RvtSample {
+    let v_uv = rvt_world_to_uv(u, world_xz);
+    let resolved = rvt_resolve_phys_uv(u, page_table, v_uv, desired_mip);
+    if (resolved.w < 0.5) {
+        return RvtSample(vec3<f32>(0.0), 0.8, vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0, 0u, false);
+    }
+    let ar = textureSampleLevel(phys_albedo, phys_samp, resolved.xy, 0.0);
+    let nm = textureSampleLevel(phys_normal, phys_samp, resolved.xy, 0.0);
+    let ht = textureSampleLevel(phys_height, phys_samp, resolved.xy, 0.0).x;
+    return RvtSample(
+        ar.xyz,
+        ar.w,
+        rvt_decode_normal_xy(nm.xy),
+        nm.z,
+        nm.w,
+        ht,
+        u32(resolved.z + 0.5),
+        true,
+    );
+}
+
+fn rvt_sample_o1_grad(
+    u: RvtUniforms,
+    page_table: texture_2d<u32>,
+    phys_albedo: texture_2d<f32>,
+    phys_normal: texture_2d<f32>,
+    phys_height: texture_2d<f32>,
+    phys_samp: sampler,
+    world_xz: vec2<f32>,
+    ddx_world_uv: vec2<f32>,
+    ddy_world_uv: vec2<f32>,
+) -> RvtSample {
+    let texel_grad_x = ddx_world_uv * u.virtual_metrics.z;
+    let texel_grad_y = ddy_world_uv * u.virtual_metrics.z;
+    let rho = max(length(texel_grad_x), length(texel_grad_y));
+    let desired_mip = u32(max(floor(log2(max(rho, 1.0))), 0.0));
+    let v_uv = rvt_world_to_uv(u, world_xz);
+    let resolved = rvt_resolve_phys_uv(u, page_table, v_uv, desired_mip);
+    if (resolved.w < 0.5) {
+        return RvtSample(vec3<f32>(0.0), 0.8, vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0, 0u, false);
+    }
+    let res_mip = u32(resolved.z + 0.5);
+    let res_side = f32(max(u.counts_and_mips.x >> res_mip, 1u));
+    let uv_scale = (res_side * u.phys_metrics.z) / u.phys_metrics.xy;
+    // Clamp footprint to 4 px border padding so hardware aniso never crosses tile edges.
+    let max_grad = vec2<f32>(u.phys_metrics.w) / u.phys_metrics.xy;
+    let gx = clamp(ddx_world_uv * uv_scale, -max_grad, max_grad);
+    let gy = clamp(ddy_world_uv * uv_scale, -max_grad, max_grad);
+    let ar = textureSampleGrad(phys_albedo, phys_samp, resolved.xy, gx, gy);
+    let nm = textureSampleGrad(phys_normal, phys_samp, resolved.xy, gx, gy);
+    let ht = textureSampleGrad(phys_height, phys_samp, resolved.xy, gx, gy).x;
+    return RvtSample(
+        ar.xyz,
+        ar.w,
+        rvt_decode_normal_xy(nm.xy),
+        nm.z,
+        nm.w,
+        ht,
+        res_mip,
+        true,
+    );
+}
+
+// Seamless terrain-to-prop height & material blending ready for Painter hookup.
+// Returns `vec4f(blended_albedo.rgb, terrain_blend_weight)` where weight=1 near ground height.
+fn rvt_sample_blend(
+    rvt: RvtSample,
+    world_y: f32,
+    prop_albedo: vec3<f32>,
+    blend_height_range_m: f32,
+) -> vec4<f32> {
+    if (!rvt.valid || blend_height_range_m <= 0.0001) {
+        return vec4<f32>(prop_albedo, 0.0);
+    }
+    let delta_h = max(world_y - rvt.world_height, 0.0);
+    let t = 1.0 - smoothstep(0.0, blend_height_range_m, delta_h);
+    let blended = mix(prop_albedo, rvt.albedo, t);
+    return vec4<f32>(blended, t);
+}
+"#
+
+/// GPU Screen-Tile Feedback Demand Compute Shader (`cs_rvt_feedback`).
+/// Identifies missing or coarse-fallback virtual pages across the camera view and writes
+/// compact packed virtual page keys to `feedback_out` (`[0] = count`, `[1..N] = keys`).
+priv const WGSL_RVT_FEEDBACK: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtFeedbackCamera {
+    inv_view_proj: mat4x4<f32>,
+    cam_pos_lod: vec4<f32>,
+    grid_dims: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var<uniform> cam_u: RvtFeedbackCamera;
+@group(0) @binding(2) var rvt_page_table: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read_write> feedback_out: array<atomic<u32>>;
+
+const RVT_PTE_EXACT_BIT: u32 = 0x02000000u;
+const RVT_KEY_VALID_BIT: u32 = 0x10000000u;
+
+fn pack_vpage_key(vx: u32, vy: u32, mip: u32) -> u32 {
+    return RVT_KEY_VALID_BIT | (vx & 0x3ffu) | ((vy & 0x3ffu) << 10u) | ((mip & 0xffu) << 20u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_rvt_feedback(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let fb_w = cam_u.grid_dims.x;
+    let fb_h = cam_u.grid_dims.y;
+    if (gid.x >= fb_w || gid.y >= fb_h) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(fb_w), f32(fb_h));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near_h = cam_u.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
+    let far_h = cam_u.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let p_near = near_h.xyz / max(abs(near_h.w), 1e-6) * select(-1.0, 1.0, near_h.w >= 0.0);
+    let p_far = far_h.xyz / max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
+    let ray_o = cam_u.cam_pos_lod.xyz;
+    let ray_d = normalize(p_far - p_near);
+    // Intersect camera ray with ground reference plane y = 0 (or fallback beneath camera).
+    var hit_xz = ray_o.xz;
+    var hit_dist = max(abs(ray_o.y), 1.0);
+    if (ray_d.y < -0.005) {
+        let t = clamp(-ray_o.y / ray_d.y, 0.5, 4096.0);
+        hit_xz = ray_o.xz + ray_d.xz * t;
+        hit_dist = t;
+    }
+    let v_uv = (hit_xz - rvt_u.world_bounds.xy) * rvt_u.world_bounds.zw;
+    if (v_uv.x < 0.0 || v_uv.x >= 1.0 || v_uv.y < 0.0 || v_uv.y >= 1.0) {
+        return;
+    }
+    // Screen-footprint desired mip from distance and virtual texel density.
+    let world_texel_m = rvt_u.virtual_metrics.x / max(rvt_u.virtual_metrics.z, 1.0);
+    let screen_footprint_m = hit_dist / max(f32(fb_h) * 4.0, 1.0);
+    let raw_mip = log2(max(screen_footprint_m / max(world_texel_m, 1e-4), 1.0)) + cam_u.cam_pos_lod.w;
+    let max_mip = rvt_u.counts_and_mips.y - 1u;
+    let desired_mip = u32(clamp(floor(max(raw_mip, 0.0)), 0.0, f32(max_mip)));
+    let side = max(rvt_u.counts_and_mips.x >> desired_mip, 1u);
+    let vx = min(u32(floor(v_uv.x * f32(side))), side - 1u);
+    let vy = min(u32(floor(v_uv.y * f32(side))), side - 1u);
+    let pte = textureLoad(rvt_page_table, vec2<i32>(i32(vx), i32(vy)), i32(desired_mip)).x;
+    if ((pte & RVT_PTE_EXACT_BIT) == 0u) {
+        let slot = atomicAdd(&feedback_out[0], 1u);
+        if (slot < cam_u.grid_dims.z) {
+            atomicStore(&feedback_out[1u + slot], pack_vpage_key(vx, vy, desired_mip));
+        }
+    }
+}
+"#
+
+/// Single-Pass 3-MRT GPU RVT Page Baker (`vs_rvt_bake` / `fs_rvt_bake`).
+/// Bakes 50+ stacked terrain splat layers + hundreds of OBB Virtual Texture Decals directly into
+/// newly allocated `136 x 136` bordered physical page slots across all 3 atlases in one pass!
+priv const WGSL_RVT_BAKE: str = r#"
+struct RvtUniforms {
+    world_bounds: vec4<f32>,
+    virtual_metrics: vec4<f32>,
+    phys_metrics: vec4<f32>,
+    counts_and_mips: vec4<u32>,
+};
+
+struct RvtBakeJob {
+    phys_vpage: vec4<u32>,
+    mip_counts: vec4<u32>,
+    world_tile: vec4<f32>,
+    layer_mask: vec4<u32>,
+};
+
+struct RvtTerrainLayer {
+    albedo_rough: vec4<f32>,
+    norm_metal_wet_h: vec4<f32>,
+    height_slope_range: vec4<f32>,
+    noise_blend: vec4<f32>,
+};
+
+struct RvtDecalStamp {
+    center_half: vec4<f32>,
+    rot_fade_prio: vec4<f32>,
+    albedo_opacity: vec4<f32>,
+    pbr_height: vec4<f32>,
+    normal_blend: vec4<f32>,
+    stamp_meta: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var<storage, read> bake_jobs: array<RvtBakeJob>;
+@group(0) @binding(2) var<uniform> terrain_layers: array<RvtTerrainLayer, 64>;
+@group(0) @binding(3) var<storage, read> decals: array<RvtDecalStamp>;
+@group(0) @binding(4) var<storage, read> tile_decal_indices: array<u32>;
+
+struct BakeVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_xz: vec2<f32>,
+    @location(1) @interpolate(flat) job_idx: u32,
+};
+
+struct BakeFsOut {
+    @location(0) albedo_rough: vec4<f32>,
+    @location(1) normal_metal_wet: vec4<f32>,
+    @location(2) world_height: vec4<f32>,
+};
+
+@vertex
+fn vs_rvt_bake(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) inst: u32,
+) -> BakeVsOut {
+    let job = bake_jobs[inst];
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let q = corners[vid];
+    let page_px = rvt_u.phys_metrics.z;
+    let border_px = rvt_u.phys_metrics.w;
+    let tile_px = page_px + 2.0 * border_px;
+    // Render into compact per-frame scratch tile strip slot `inst` (`[inst * tile_px, 0]`) with
+    // LOAD_CLEAR (zero DRAM load of the full 4K physical atlas on Apple Silicon TBDR!), then
+    // blit each baked 136x136 tile directly into `(phys_x, phys_y)` of the 3 physical atlases!
+    let strip_w = f32(max(job.mip_counts.y, 1u)) * tile_px;
+    let px0 = vec2<f32>(f32(inst) * tile_px, 0.0);
+    let px = px0 + q * tile_px;
+    let strip_uv = px / vec2<f32>(strip_w, tile_px);
+    let ndc = vec2<f32>(strip_uv.x * 2.0 - 1.0, 1.0 - strip_uv.y * 2.0);
+    // Extend world-space sample coordinates across the 4 px border padding so neighboring
+    // virtual pages match seamlessly under hardware bilinear/anisotropic filtering!
+    let border_uv = border_px / page_px;
+    let local_uv = q * (1.0 + 2.0 * border_uv) - vec2<f32>(border_uv);
+    let world_xz = job.world_tile.xy + local_uv * job.world_tile.zw;
+    return BakeVsOut(vec4<f32>(ndc, 0.0, 1.0), world_xz, inst);
+}
+
+fn rvt_hash21(p: vec2<f32>) -> f32 {
+    let ip = vec2<i32>(p);
+    var h = (bitcast<u32>(ip.x) * 374761393u) ^ (bitcast<u32>(ip.y) * 668265263u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return f32((h ^ (h >> 16u)) & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn rvt_vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = rvt_hash21(i);
+    let b = rvt_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = rvt_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = rvt_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn rvt_vnoise_deriv(p: vec2<f32>) -> vec3<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = rvt_hash21(i);
+    let b = rvt_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = rvt_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = rvt_hash21(i + vec2<f32>(1.0, 1.0));
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = a - b - c + d;
+    let val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    let dvx = (k1 + k3 * u.y) * du.x;
+    let dvz = (k2 + k3 * u.x) * du.y;
+    return vec3<f32>(val, dvx, dvz);
+}
+
+fn rvt_terrain_height_grad_noise(p: vec2<f32>) -> vec4<f32> {
+    let sx = sin(p.x * 0.015);
+    let cx = cos(p.x * 0.015);
+    let sz = sin(p.y * 0.013);
+    let cz = cos(p.y * 0.013);
+    let h0 = sx * cz * 18.0;
+    let g0x = cx * cz * (18.0 * 0.015);
+    let g0z = -sx * sz * (18.0 * 0.013);
+
+    let n1 = rvt_vnoise_deriv(p * 0.035);
+    let n2 = rvt_vnoise_deriv(p * 0.14 + vec2<f32>(17.3, 9.1));
+    let n3 = rvt_vnoise_deriv(p * 0.55 + vec2<f32>(3.7, 29.4));
+
+    let h = h0 + (n1.x - 0.5) * 12.0 + (n2.x - 0.5) * 3.2 + (n3.x - 0.5) * 0.65;
+    let dhdx = g0x + n1.y * (12.0 * 0.035) + n2.y * (3.2 * 0.14) + n3.y * (0.65 * 0.55);
+    let dhdz = g0z + n1.z * (12.0 * 0.035) + n2.z * (3.2 * 0.14) + n3.z * (0.65 * 0.55);
+    // Pack reuseable multi-octave detail noise in `.w` to avoid redundant noise fetches in splat loop!
+    return vec4<f32>(h, dhdx, dhdz, n2.x * 0.65 + n3.x * 0.35);
+}
+
+@fragment
+fn fs_rvt_bake(in: BakeVsOut) -> BakeFsOut {
+    let job = bake_jobs[in.job_idx];
+    let p = in.world_xz;
+    let hg = rvt_terrain_height_grad_noise(p);
+    var height = hg.x;
+    var normal = normalize(vec3<f32>(-hg.y, 1.0, -hg.z));
+    let slope = clamp(1.0 - normal.y, 0.0, 1.0);
+
+    // 1. Evaluate 50+ stacked terrain splat layers via per-tile 64-bit active layer bitmask
+    //    (iterates ONLY overlapping elevation bands via `countTrailingZeros`, constant-cache broadcast!)
+    var albedo_acc = vec3<f32>(0.0);
+    var rough_acc = 0.0;
+    var metal_acc = 0.0;
+    var wet_acc = 0.0;
+    var h_off_acc = 0.0;
+    var n_pert_acc = vec2<f32>(0.0);
+    var w_sum = 0.0;
+
+    let n_shared = hg.w;
+    let micro = 0.90 + 0.20 * n_shared;
+    for (var word_i = 0u; word_i < 2u; word_i = word_i + 1u) {
+        var bits = select(job.layer_mask.x, job.layer_mask.y, word_i == 1u);
+        let base_li = word_i * 32u;
+        while (bits != 0u) {
+            let bit = countTrailingZeros(bits);
+            bits = bits & (bits - 1u);
+            let li = base_li + bit;
+            let lay = terrain_layers[li];
+            let hsr = lay.height_slope_range;
+            if (slope < hsr.z || slope > hsr.w || height < hsr.x || height > hsr.y) {
+                continue;
+            }
+            let h_mid = (hsr.x + hsr.y) * 0.5;
+            let inv_h_half = 2.0 / max(hsr.y - hsr.x, 1.0);
+            let ht = clamp(1.0 - abs(height - h_mid) * inv_h_half, 0.0, 1.0);
+            let s_mid = (hsr.z + hsr.w) * 0.5;
+            let inv_s_half = 2.0 / max(hsr.w - hsr.z, 0.1);
+            let st = clamp(1.0 - abs(slope - s_mid) * inv_s_half, 0.0, 1.0);
+            let nb = lay.noise_blend;
+            let hs = ht * ht * (3.0 - 2.0 * ht) * st * max(nb.z, 0.0);
+            if (hs <= 1e-4) {
+                continue;
+            }
+            let ar = lay.albedo_rough;
+            let nmwh = lay.norm_metal_wet_h;
+            let phase = fract(n_shared * (1.25 + nb.x * 3.0) + nb.w * 0.1731);
+            let n_val = 1.0 - abs(phase * 2.0 - 1.0);
+            let w = hs * (0.4 + 0.6 * n_val);
+            albedo_acc += ar.xyz * micro * w;
+            rough_acc += ar.w * w;
+            metal_acc += nmwh.y * w;
+            wet_acc += nmwh.z * w;
+            h_off_acc += nmwh.w * w;
+            n_pert_acc += vec2<f32>(n_val - 0.5, micro - 1.0) * nmwh.x * w;
+            w_sum += w;
+        }
+    }
+
+    var albedo = vec3<f32>(0.24, 0.30, 0.18);
+    var roughness = 0.78;
+    var metallic = 0.0;
+    var wetness = 0.0;
+    if (w_sum > 1e-4) {
+        let inv_w = 1.0 / w_sum;
+        albedo = albedo_acc * inv_w;
+        roughness = rough_acc * inv_w;
+        metallic = metal_acc * inv_w;
+        wetness = wet_acc * inv_w;
+        height += h_off_acc * inv_w;
+        normal = normalize(vec3<f32>(normal.x + n_pert_acc.x * inv_w, normal.y, normal.z + n_pert_acc.y * inv_w));
+    }
+
+    // 2. Composite tile-culled, priority-ordered Virtual Texture Decals (OBB rect / ellipse / road strip)
+    let dec_start = job.mip_counts.z;
+    let dec_count = job.mip_counts.w;
+    for (var k = 0u; k < dec_count; k = k + 1u) {
+        let di = tile_decal_indices[dec_start + k];
+        let dec = decals[di];
+        let rel = p - dec.center_half.xy;
+        let c = dec.rot_fade_prio.x;
+        let s = dec.rot_fade_prio.y;
+        let lx = rel.x * c + rel.y * s;
+        let lz = -rel.x * s + rel.y * c;
+        let uv_l = vec2<f32>(lx / dec.center_half.z, lz / dec.center_half.w);
+        if (abs(uv_l.x) > 1.0 || abs(uv_l.y) > 1.0) {
+            continue;
+        }
+        let fade = clamp(dec.rot_fade_prio.z, 0.01, 0.99);
+        var mask = 1.0;
+        let shape = dec.stamp_meta.x;
+        if (shape == 1u) {
+            let r = length(uv_l);
+            if (r >= 1.0) { continue; }
+            mask = 1.0 - smoothstep(1.0 - fade, 1.0, r);
+        } else if (shape == 2u) {
+            let edge_x = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.x));
+            let edge_z = 1.0 - smoothstep(1.0 - fade * 0.25, 1.0, abs(uv_l.y));
+            mask = edge_x * edge_z;
+        } else {
+            let mx = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.x));
+            let mz = 1.0 - smoothstep(1.0 - fade, 1.0, abs(uv_l.y));
+            mask = mx * mz;
+        }
+        let alpha = clamp(mask * dec.albedo_opacity.w, 0.0, 1.0);
+        if (alpha <= 1e-4) {
+            continue;
+        }
+        let flags = dec.stamp_meta.y;
+        if ((flags & 1u) != 0u) {
+            albedo = mix(albedo, dec.albedo_opacity.xyz, alpha);
+            roughness = mix(roughness, dec.pbr_height.x, alpha);
+            metallic = mix(metallic, dec.pbr_height.y, alpha);
+        }
+        if ((flags & 2u) != 0u && dec.normal_blend.z > 1e-4) {
+            let d_nx = dec.normal_blend.x * c - dec.normal_blend.y * s;
+            let d_nz = dec.normal_blend.x * s + dec.normal_blend.y * c;
+            let dn = normalize(vec3<f32>(d_nx, 1.0, d_nz));
+            normal = normalize(mix(normal, dn, alpha * clamp(dec.normal_blend.z, 0.0, 1.0)));
+        }
+        if ((flags & 4u) != 0u) {
+            height += dec.pbr_height.w * alpha;
+        }
+        if ((flags & 8u) != 0u) {
+            wetness = mix(wetness, dec.pbr_height.z, alpha);
+        }
+    }
+
+    let enc_n = clamp(normal.xz * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    return BakeFsOut(
+        vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(roughness, 0.04, 1.0)),
+        vec4<f32>(enc_n.x, enc_n.y, clamp(metallic, 0.0, 1.0), clamp(wetness, 0.0, 1.0)),
+        vec4<f32>(height, 0.0, 0.0, 1.0),
+    );
+}
+"#
+
+priv const WGSL_RVT_PROBE_TAIL: str = r#"
+struct RvtProbePoint {
+    world_pos_mip: vec4<f32>,
+    prop_blend: vec4<f32>,
+};
+
+struct RvtProbeResult {
+    albedo_rough: vec4<f32>,
+    normal_metal: vec4<f32>,
+    height_wet_blend: vec4<f32>,
+    blended_rgb_mip: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
+@group(0) @binding(1) var rvt_page_table: texture_2d<u32>;
+@group(0) @binding(2) var rvt_phys_albedo: texture_2d<f32>;
+@group(0) @binding(3) var rvt_phys_normal: texture_2d<f32>;
+@group(0) @binding(4) var rvt_phys_height: texture_2d<f32>;
+@group(0) @binding(5) var rvt_sampler: sampler;
+@group(0) @binding(6) var<storage, read> probes_in: array<RvtProbePoint>;
+@group(0) @binding(7) var<storage, read_write> probes_out: array<RvtProbeResult>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_rvt_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = arrayLength(&probes_in);
+    if (idx >= total || idx >= arrayLength(&probes_out)) {
+        return;
+    }
+    let pt = probes_in[idx];
+    let mip = u32(max(pt.world_pos_mip.w, 0.0));
+    let s = rvt_sample_o1_lod(
+        rvt_u,
+        rvt_page_table,
+        rvt_phys_albedo,
+        rvt_phys_normal,
+        rvt_phys_height,
+        rvt_sampler,
+        pt.world_pos_mip.xz,
+        mip,
+    );
+    let blend = rvt_sample_blend(s, pt.world_pos_mip.y, pt.prop_blend.xyz, pt.prop_blend.w);
+    probes_out[idx] = RvtProbeResult(
+        vec4<f32>(s.albedo, s.roughness),
+        vec4<f32>(s.normal, s.metallic),
+        vec4<f32>(s.world_height, s.wetness, blend.w, select(0.0, 1.0, s.valid)),
+        vec4<f32>(blend.xyz, f32(s.resident_mip)),
+    );
+}
+"#
+
+priv fn rvt_probe_wgsl() -> str {
+    let out = std.bytes.Bytes.with_capacity(WGSL_RVT_SAMPLE_SNIPPET.len + WGSL_RVT_PROBE_TAIL.len + 2u64)
+    out.push_str(WGSL_RVT_SAMPLE_SNIPPET)
+    out.push_str("\n")
+    out.push_str(WGSL_RVT_PROBE_TAIL)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Default Procedural Multi-Layer Terrain Preset (56 Stacked Biome Layers!)
+// ---------------------------------------------------------------------------
+
+/// Generates a rich multi-biome terrain splat stack (up to 64 stacked layers: river silt,
+/// wet moss, lush grass, alpine tundra, scree, basalt cliffs, snow caps) for RVT baking.
+pub fn rvt_default_terrain_layers(count: u32 = 56u32) -> Vec<RvtTerrainLayerGpu> {
+    let n = std.num.clamp(count, 1u32, 64u32)
+    let layers = Vec.with_capacity<RvtTerrainLayerGpu>(n.to_u64())
+    for i in 0u32..n {
+        let t = if n > 1u32 { i.to_f32() / (n - 1u32).to_f32() } else { 0.5f32 }
+        let h_center = -20.0f32 + t * 44.0f32
+        let h_half = 2.6f32 + (i % 3u32).to_f32() * 0.9f32
+        let is_cliff = (i % 4u32) == 3u32
+        let slope_lo = if is_cliff { 0.25f32 } else { 0.0f32 }
+        let slope_hi = if is_cliff { 1.0f32 } else { 0.42f32 }
+        let albedo = if is_cliff {
+            pe_math.Vec3.new(0.28f32 + 0.06f32 * t, 0.27f32 + 0.05f32 * t, 0.26f32 + 0.06f32 * t)
+        } else if t < 0.22f32 {
+            // Wet valley silt / mud
+            pe_math.Vec3.new(0.22f32 + 0.08f32 * t, 0.19f32 + 0.07f32 * t, 0.15f32 + 0.05f32 * t)
+        } else if t < 0.68f32 {
+            // Meadow grass & moss variation
+            let g_var = ((i * 37u32) % 11u32).to_f32() / 11.0f32
+            pe_math.Vec3.new(0.16f32 + 0.14f32 * g_var, 0.34f32 + 0.16f32 * (1.0f32 - g_var), 0.12f32 + 0.06f32 * g_var)
+        } else if t < 0.85f32 {
+            // Alpine scree & lichen
+            pe_math.Vec3.new(0.42f32, 0.40f32, 0.36f32)
+        } else {
+            // High-altitude snow
+            pe_math.Vec3.new(0.86f32, 0.89f32, 0.93f32)
+        }
+        let rough = if t < 0.20f32 { 0.42f32 } else if is_cliff { 0.86f32 } else if t > 0.85f32 { 0.62f32 } else { 0.78f32 }
+        let wet = if t < 0.20f32 { 0.55f32 } else { 0.05f32 }
+        layers.push(RvtTerrainLayerGpu.new(
+            albedo,
+            rough,
+            0.0f32,
+            wet,
+            h_center - h_half,
+            h_center + h_half,
+            slope_lo,
+            slope_hi,
+            0.04f32 + 0.015f32 * (i % 7u32).to_f32(),
+            1.4f32,
+            1.0f32,
+            (t - 0.5f32) * 0.12f32,
+            0.30f32,
+            (i + 1u32).to_f32(),
+        ))
+    }
+    layers
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live GPU RVT Stage (`RvtStage`) — Painter-Ready, Leak-Free, Wasm32-Clean
+// ---------------------------------------------------------------------------
+
+/// Production-grade Runtime Virtual Texturing & Virtual Texture Decal GPU stage.
+/// Zero GPU allocations when unused; `give_back` retires 100% of GPU leases (`live == 0`).
+pub struct RvtStage {
+    pub cfg: RvtConfig
+    pub pool: RvtPagePool
+    pub terrain_layer_count: u32 = 0u32
+    pub decal_count: u32 = 0u32
+    pub layers_cpu: Vec<RvtTerrainLayerGpu>
+    pub decals_cpu: Vec<RvtDecalStampGpu>
+    pub uniforms_buf: pe_gpu_abi.Buffer
+    pub bake_jobs_buf: pe_gpu_abi.Buffer
+    pub terrain_layers_buf: pe_gpu_abi.Buffer
+    pub decals_buf: pe_gpu_abi.Buffer
+    pub tile_decal_indices_buf: pe_gpu_abi.Buffer
+    pub tile_decal_cap: u32
+    pub feedback_cam_buf: pe_gpu_abi.Buffer
+    pub feedback_out_buf: pe_gpu_abi.Buffer
+    pub probe_in_buf: pe_gpu_abi.Buffer
+    pub probe_in_cap: u32
+    pub page_table_img: pe_gpu_abi.Image
+    pub page_table_view: pe_gpu_abi.ImageView
+    pub phys_albedo_img: pe_gpu_abi.Image
+    pub phys_albedo_view: pe_gpu_abi.ImageView
+    pub phys_normal_img: pe_gpu_abi.Image
+    pub phys_normal_view: pe_gpu_abi.ImageView
+    pub phys_height_img: pe_gpu_abi.Image
+    pub phys_height_view: pe_gpu_abi.ImageView
+    pub scratch_albedo_img: pe_gpu_abi.Image
+    pub scratch_albedo_view: pe_gpu_abi.ImageView
+    pub scratch_normal_img: pe_gpu_abi.Image
+    pub scratch_normal_view: pe_gpu_abi.ImageView
+    pub scratch_height_img: pe_gpu_abi.Image
+    pub scratch_height_view: pe_gpu_abi.ImageView
+    pub linear_sampler: pe_gpu_abi.Sampler
+    pub feedback_mod: pe_gpu_abi.ShaderModule
+    pub bake_mod: pe_gpu_abi.ShaderModule
+    pub probe_mod: pe_gpu_abi.ShaderModule
+    pub feedback_pipe: pe_gpu_abi.ComputePipeline
+    pub bake_pipe: pe_gpu_abi.RenderPipeline
+    pub probe_pipe: pe_gpu_abi.ComputePipeline
+    pub feedback_bg: pe_gpu_abi.BindGroup
+    pub bake_bg: pe_gpu_abi.BindGroup
+    probe_bg: Option<pe_gpu_abi.BindGroup> = .None
+    probe_out_buf_id: u32 = 0u32
+    pub total_gpu_bytes: u64 = 0u64
+    pub feedback_dispatches: u64 = 0u64
+    pub bake_passes: u64 = 0u64
+    released: bool = false
+}
+
+priv fn rvt_pack_uniforms(cfg: RvtConfig, terrain_layers: u32, decals: u32) -> RvtUniformsGpu {
+    RvtUniformsGpu {
+        world_bounds: f32x4(
+            cfg.world_origin_x,
+            cfg.world_origin_z,
+            1.0f32 / cfg.world_size_x,
+            1.0f32 / cfg.world_size_z,
+        )
+        virtual_metrics: f32x4(
+            cfg.world_size_x,
+            cfg.world_size_z,
+            cfg.virtual_res.to_f32(),
+            cfg.page_table_res().to_f32(),
+        )
+        phys_metrics: f32x4(
+            cfg.phys_atlas_width().to_f32(),
+            cfg.phys_atlas_height().to_f32(),
+            RVT_PAGE_SIZE.to_f32(),
+            RVT_PAGE_BORDER.to_f32(),
+        )
+        counts_and_mips: u32x4(
+            cfg.page_table_res(),
+            cfg.mip_count(),
+            terrain_layers,
+            decals,
+        )
+    }
+}
+
+priv fn rvt_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
+    match query_set_id {
+        .Some(qid) => .Some(pe_gpu_abi.PassClock { queries: qid, begin, end })
+        .None => .None
+    }
+}
+
+/// Allocates the full paged RVT atlases, mipmapped `R32UINT` page table, feedback demand buffer,
+/// bake/feedback/probe shaders & pipelines, and pins the `1 x 1` coarse fallback root page.
+pub fn RvtStage.create(
+    mut k: Keeper,
+    raw_cfg: RvtConfig,
+) -> RvtStage fails { KeepError, pe_gpu_abi.AbiError } {
+    let cfg = raw_cfg.clamped()
+    let pool = RvtPagePool.new(cfg)
+    let pt_res = cfg.page_table_res()
+    let mips = cfg.mip_count()
+    let phys_w = cfg.phys_atlas_width()
+    let phys_h = cfg.phys_atlas_height()
+
+    // 1. Allocate GPU textures: mipmapped R32UINT page table + 3 bordered physical atlases
+    let pt_desc = pe_gpu_abi.ImageDesc {
+        width: pt_res, height: pt_res, mips
+        format: pe_gpu_abi.FMT_R32UINT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
+    }
+    let (page_table_img, page_table_view) = k.seen(.Textures, "rvt_page_table", pt_desc, pe_gpu_abi.VIEW_2D)?
+
+    let phys_rgba_desc = pe_gpu_abi.ImageDesc {
+        width: phys_w, height: phys_h
+        format: pe_gpu_abi.FMT_RGBA8UNORM
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    }
+    let (phys_albedo_img, phys_albedo_view) = k.seen(.Textures, "rvt_phys_albedo_rough", phys_rgba_desc, pe_gpu_abi.VIEW_2D)?
+    let (phys_normal_img, phys_normal_view) = k.seen(.Textures, "rvt_phys_normal_metal", phys_rgba_desc, pe_gpu_abi.VIEW_2D)?
+
+    let phys_h_desc = pe_gpu_abi.ImageDesc {
+        width: phys_w, height: phys_h
+        format: pe_gpu_abi.FMT_R16FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    }
+    let (phys_height_img, phys_height_view) = k.seen(.Textures, "rvt_phys_height", phys_h_desc, pe_gpu_abi.VIEW_2D)?
+
+    // Compact per-frame 3-MRT tile bake strip (`max_bakes_per_frame * 136 x 136`) so Apple Silicon
+    // TBDR never loads/stores untouched regions of the multi-megabyte physical atlases!
+    let strip_w = cfg.max_bakes_per_frame * RVT_PHYS_TILE_SIZE
+    let scratch_rgba_desc = pe_gpu_abi.ImageDesc {
+        width: strip_w, height: RVT_PHYS_TILE_SIZE
+        format: pe_gpu_abi.FMT_RGBA8UNORM
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+    }
+    let (scratch_albedo_img, scratch_albedo_view) = k.seen(.Rest, "rvt_scratch_albedo", scratch_rgba_desc, pe_gpu_abi.VIEW_2D)?
+    let (scratch_normal_img, scratch_normal_view) = k.seen(.Rest, "rvt_scratch_normal", scratch_rgba_desc, pe_gpu_abi.VIEW_2D)?
+    let scratch_h_desc = pe_gpu_abi.ImageDesc {
+        width: strip_w, height: RVT_PHYS_TILE_SIZE
+        format: pe_gpu_abi.FMT_R16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+    }
+    let (scratch_height_img, scratch_height_view) = k.seen(.Rest, "rvt_scratch_height", scratch_h_desc, pe_gpu_abi.VIEW_2D)?
+
+    let linear_sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR
+        min: pe_gpu_abi.LINEAR
+        mip: pe_gpu_abi.LINEAR
+        anisotropy: 4u32
+    })?
+
+    // 2. Allocate fixed-capacity uniform & storage buffers (zero per-frame GPU allocations!)
+    let init_u = rvt_pack_uniforms(cfg, 0u32, 0u32)
+    let init_u_bytes = std.pod.to_bytes<RvtUniformsGpu>(init_u)
+    let uniforms_buf = k.filled(.Rest, "rvt_uniforms", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_u_bytes.view_of())?
+
+    let jobs_size = std.num.max(cfg.max_bakes_per_frame.to_u64() * 64u64, 64u64)
+    let bake_jobs_buf = k.buffer(.Rest, "rvt_bake_jobs", jobs_size, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+
+    let layers_size = RVT_MAX_TERRAIN_LAYERS.to_u64() * 64u64
+    let terrain_layers_buf = k.buffer(.Rest, "rvt_terrain_layers", layers_size, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+
+    let decals_size = std.num.max(cfg.max_decals.to_u64() * 96u64, 96u64)
+    let decals_buf = k.buffer(.Rest, "rvt_decals", decals_size, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+
+    let tile_decal_cap = std.num.max(cfg.max_bakes_per_frame * RVT_MAX_TILE_DECALS, 16u32)
+    let tile_decal_indices_buf = k.buffer(.Rest, "rvt_tile_decal_indices", tile_decal_cap.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+
+    let init_cam = RvtFeedbackCameraGpu.from_camera(pe_math.Mat4.identity(), pe_math.Vec3.new(0.0f32, 40.0f32, 0.0f32), 0.0f32, cfg.feedback_width, cfg.feedback_height, 0u32)
+    let init_cam_bytes = std.pod.to_bytes<RvtFeedbackCameraGpu>(init_cam)
+    let feedback_cam_buf = k.filled(.Rest, "rvt_feedback_cam", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, init_cam_bytes.view_of())?
+
+    let fb_words = (cfg.feedback_width * cfg.feedback_height + 1u32).to_u64()
+    let feedback_out_buf = k.buffer(.Rest, "rvt_feedback_out", fb_words * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)?
+
+    let probe_in_cap = 256u32
+    let probe_in_buf = k.buffer(.Rest, "rvt_probe_in", probe_in_cap.to_u64() * 32u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+
+    // 3. Compile inline WGSL shaders & pipelines
+    let feedback_mod = k.dev.create_shader_module("rvt_feedback_wgsl", WGSL_RVT_FEEDBACK)?
+    let bake_mod = k.dev.create_shader_module("rvt_bake_wgsl", WGSL_RVT_BAKE)?
+    let probe_mod = k.dev.create_shader_module("rvt_probe_wgsl", rvt_probe_wgsl())?
+
+    let feedback_pipe = k.dev.create_compute_pipeline(0u32, feedback_mod, "cs_rvt_feedback", false)?
+    let bake_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "rvt_bake_pages_3mrt"
+        vertex: bake_mod
+        vertex_entry: "vs_rvt_bake"
+        fragment: .Some(bake_mod)
+        fragment_entry: "fs_rvt_bake"
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R16FLOAT },
+        ]
+    })?
+    let probe_pipe = k.dev.create_compute_pipeline(0u32, probe_mod, "cs_rvt_probe", false)?
+
+    // 4. Create persistent bind groups (0 per-frame allocations)
+    let feedback_bg = k.dev.create_bind_group(feedback_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, uniforms_buf),
+        whole(1u32, feedback_cam_buf),
+        view(2u32, page_table_view),
+        whole(3u32, feedback_out_buf),
+    ])?
+    let bake_bg = k.dev.create_bind_group(bake_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(0u32, uniforms_buf),
+        whole(1u32, bake_jobs_buf),
+        whole(2u32, terrain_layers_buf),
+        whole(3u32, decals_buf),
+        whole(4u32, tile_decal_indices_buf),
+    ])?
+
+    // Pin root fallback page (`1 x 1` coarsest mip) so O(1) lookup is valid everywhere after first bake.
+    let _ = pool.pin_root_page(0u64)
+
+    let pt_bytes = image_bytes(pt_desc) ?? 0u64
+    let albedo_bytes = image_bytes(phys_rgba_desc) ?? 0u64
+    let height_bytes = image_bytes(phys_h_desc) ?? 0u64
+    let scratch_bytes = (image_bytes(scratch_rgba_desc) ?? 0u64) * 2u64 + (image_bytes(scratch_h_desc) ?? 0u64)
+    let total_gpu_bytes = pt_bytes + albedo_bytes * 2u64 + height_bytes + scratch_bytes
+        + uniforms_buf.size + bake_jobs_buf.size + terrain_layers_buf.size
+        + decals_buf.size + tile_decal_indices_buf.size
+        + feedback_cam_buf.size + feedback_out_buf.size + probe_in_buf.size
+
+    RvtStage {
+        cfg
+        pool: move pool
+        layers_cpu: Vec.with_capacity<RvtTerrainLayerGpu>(64u64)
+        decals_cpu: Vec.with_capacity<RvtDecalStampGpu>(32u64)
+        uniforms_buf, bake_jobs_buf, terrain_layers_buf, decals_buf
+        tile_decal_indices_buf, tile_decal_cap
+        feedback_cam_buf, feedback_out_buf, probe_in_buf, probe_in_cap
+        page_table_img, page_table_view
+        phys_albedo_img, phys_albedo_view
+        phys_normal_img, phys_normal_view
+        phys_height_img, phys_height_view
+        scratch_albedo_img, scratch_albedo_view
+        scratch_normal_img, scratch_normal_view
+        scratch_height_img, scratch_height_view
+        linear_sampler
+        feedback_mod, bake_mod, probe_mod
+        feedback_pipe, bake_pipe, probe_pipe
+        feedback_bg, bake_bg
+        total_gpu_bytes
+    }
+}
+
+priv fn RvtStage.sync_uniforms(s: view RvtStage, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let u = rvt_pack_uniforms(s.cfg, s.terrain_layer_count, s.decal_count)
+    let u_bytes = std.pod.to_bytes<RvtUniformsGpu>(u)
+    k.dev.queue_write_buffer(s.uniforms_buf, 0u32, u_bytes.view_of())?
+}
+
+/// Uploads up to `cfg.max_terrain_layers` stacked terrain splat layers and marks resident
+/// physical pages dirty for progressive re-bake.
+pub fn RvtStage.set_terrain_layers(
+    mut s: RvtStage,
+    mut k: Keeper,
+    layers: [RvtTerrainLayerGpu],
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let n = std.num.min(layers.len(), s.cfg.max_terrain_layers.to_u64())
+    s.terrain_layer_count = n.to_u32()
+    s.layers_cpu.clear()
+    for i in 0u64..n { s.layers_cpu.push(layers[i]) }
+    if n > 0u64 {
+        let bytes = std.pod.slice_to_bytes<RvtTerrainLayerGpu>(layers[0u64..n])
+        k.dev.queue_write_buffer(s.terrain_layers_buf, 0u32, bytes.view_of())?
+    }
+    s.sync_uniforms(mut k)?
+    let _ = s.pool.invalidate_all_resident()
+}
+
+/// Replaces the world Virtual Texture Decal list (sorted ascending by priority), uploads to GPU,
+/// and invalidates ONLY the overlapping resident physical pages for crisp O(1) decal baking!
+pub fn RvtStage.set_decals(
+    mut s: RvtStage,
+    mut k: Keeper,
+    decals: [RvtDecalStampGpu],
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    if s.released { return 0u32 }
+    // Invalidate regions covered by previously stamped decals first.
+    let invalidated = 0u32
+    for i in 0u64..s.decals_cpu.len() {
+        let (x0, z0, x1, z1) = s.decals_cpu[i].world_aabb()
+        invalidated += s.pool.invalidate_world_rect(x0, z0, x1, z1)
+    }
+
+    let n = std.num.min(decals.len(), s.cfg.max_decals.to_u64())
+    s.decals_cpu.clear()
+    for i in 0u64..n {
+        s.decals_cpu.push(decals[i])
+    }
+    // Insertion sort by ascending priority so higher-priority decals layer cleanly on top.
+    for i in 1u64..s.decals_cpu.len() {
+        let cur = s.decals_cpu[i]
+        let cur_p = cur.rot_fade_prio.to_array()[3u64]
+        let j = i
+        while j > 0u64 && s.decals_cpu[j - 1u64].rot_fade_prio.to_array()[3u64] > cur_p {
+            s.decals_cpu[j] = s.decals_cpu[j - 1u64]
+            j -= 1u64
+        }
+        s.decals_cpu[j] = cur
+    }
+
+    for i in 0u64..s.decals_cpu.len() {
+        let (x0, z0, x1, z1) = s.decals_cpu[i].world_aabb()
+        invalidated += s.pool.invalidate_world_rect(x0, z0, x1, z1)
+    }
+
+    s.decal_count = s.decals_cpu.len().to_u32()
+    if s.decal_count > 0u32 {
+        let bytes = std.pod.slice_to_bytes<RvtDecalStampGpu>(s.decals_cpu.view_of())
+        k.dev.queue_write_buffer(s.decals_buf, 0u32, bytes.view_of())?
+    }
+    s.sync_uniforms(mut k)?
+    invalidated
+}
+
+/// Appends a single Virtual Texture Decal to the CPU list (call `upload_decals` to commit).
+pub fn RvtStage.push_decal(mut s: RvtStage, decal: RvtDecalStampGpu) {
+    if s.decals_cpu.len().to_u32() >= s.cfg.max_decals { return }
+    s.decals_cpu.push(decal)
+}
+
+/// Commits all queued `push_decal` entries to GPU and invalidates their overlapping pages.
+pub fn RvtStage.upload_decals(mut s: RvtStage, mut k: Keeper) -> u32 fails { pe_gpu_abi.AbiError } {
+    let copy = Vec.with_capacity<RvtDecalStampGpu>(s.decals_cpu.len())
+    for i in 0u64..s.decals_cpu.len() { copy.push(s.decals_cpu[i]) }
+    s.set_decals(mut k, copy.view_of())?
+}
+
+/// Encodes the compact GPU screen-tile feedback demand pass (`cs_rvt_feedback`), identifying
+/// missing or coarse-fallback virtual pages across the camera view.
+pub fn RvtStage.encode_feedback_demand(
+    mut s: RvtStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cam: RvtFeedbackCameraGpu,
+    query_set_id: Option<u32> = .None,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let cam_bytes = std.pod.to_bytes<RvtFeedbackCameraGpu>(cam)
+    k.dev.queue_write_buffer(s.feedback_cam_buf, 0u32, cam_bytes.view_of())?
+    enc.clear_buffer(s.feedback_out_buf, 0u32, 4u32)
+    enc.track_lease(s.page_table_img.lease)
+    enc.track_lease(s.page_table_view.lease)
+    enc.begin_wide_compute("rvt_feedback_demand", rvt_pass_clock(query_set_id, 2u32, 3u32))
+    enc.set_compute_pipeline(s.feedback_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.feedback_bg, [])
+    enc.dispatch_workgroups((s.cfg.feedback_width + 7u32) / 8u32, (s.cfg.feedback_height + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+    s.feedback_dispatches += 1u64
+}
+
+/// Resolves virtual page demand requests through the O(1) LRU allocator, respecting the per-frame
+/// bake budget (`cfg.max_bakes_per_frame`) for zero frame-time spikes.
+pub fn RvtStage.update_demand(
+    mut s: RvtStage,
+    requests: [RvtPageRequest],
+    frame_num: u64,
+) -> RvtDemandResult {
+    if s.released { return RvtDemandResult {} }
+    s.pool.update_demand(requests, frame_num)
+}
+
+priv fn rvt_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// Parses raw bytes read back from `feedback_out_buf`, deduplicates demanded virtual page keys,
+/// and feeds them directly into `update_demand`.
+pub fn RvtStage.ingest_gpu_feedback(
+    mut s: RvtStage,
+    feedback_bytes: [u8],
+    frame_num: u64,
+) -> RvtDemandResult {
+    if s.released || feedback_bytes.len() < 4u64 { return RvtDemandResult {} }
+    let raw_count = rvt_read_u32_le(feedback_bytes, 0u64)
+    let max_entries = ((feedback_bytes.len() - 4u64) / 4u64).to_u32()
+    let n = std.num.min(raw_count, max_entries)
+    let seen = std.Map.new<u32, bool>()
+    let reqs = Vec.with_capacity<RvtPageRequest>(std.num.min(n.to_u64(), 256u64))
+    for i in 0u32..n {
+        let key = rvt_read_u32_le(feedback_bytes, 4u64 + i.to_u64() * 4u64)
+        if !rvt_key_is_valid(key) { continue }
+        if seen.lookup(key) is .Some(_) { continue }
+        seen.insert(key, true)
+        let (vx, vy, mip) = rvt_unpack_vpage_key(key)
+        reqs.push(RvtPageRequest { vpage_x: vx, vpage_y: vy, mip })
+    }
+    s.update_demand(reqs.view_of(), frame_num)
+}
+
+priv fn RvtStage.upload_dirty_page_table_mips(mut s: RvtStage, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    for m in 0u32..s.pool.mip_count {
+        let r = s.pool.dirty_rects[m.to_u64()]
+        if !r.dirty { continue }
+        let w = r.max_x - r.min_x + 1u32
+        let h = r.max_y - r.min_y + 1u32
+        let side = s.pool.mip_sides[m.to_u64()]
+        let base = s.pool.mip_offsets[m.to_u64()]
+        let bytes = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+        for dy in 0u32..h {
+            let y = r.min_y + dy
+            for dx in 0u32..w {
+                let x = r.min_x + dx
+                let word = s.pool.pte_words[(base + y * side + x).to_u64()]
+                bytes.push((word & 0xffu32).to_u8())
+                bytes.push(((word >> 8u32) & 0xffu32).to_u8())
+                bytes.push(((word >> 16u32) & 0xffu32).to_u8())
+                bytes.push(((word >> 24u32) & 0xffu32).to_u8())
+            }
+        }
+        k.dev.write_image(
+            s.page_table_img,
+            m,
+            [r.min_x, r.min_y, 0u32],
+            [w, h, 1u32],
+            w * 4u32,
+            h,
+            bytes.view_of(),
+        )?
+        s.pool.dirty_rects[m.to_u64()].dirty = false
+    }
+}
+
+/// Uploads any dirty `R32UINT` page-table subrects and encodes the single-pass 3-MRT GPU bake pass
+/// for all queued dirty physical pages (returns the number of pages baked this frame).
+pub fn RvtStage.bake_dirty_pages(
+    mut s: RvtStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    query_set_id: Option<u32> = .None,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    if s.released { return 0u32 }
+    s.upload_dirty_page_table_mips(mut k)?
+    let jobs = s.pool.take_bake_jobs()
+    let count = jobs.len().to_u32()
+    if count == 0u32 { return 0u32 }
+
+    // Per-tile AABB & mip-footprint decal culling: only decals overlapping each physical page's
+    // bordered rect (and visible at its mip resolution) are shaded!
+    let tile_indices = Vec.with_capacity<u32>(std.num.min(count.to_u64() * 8u64, s.tile_decal_cap.to_u64()))
+    let border_ratio = RVT_PAGE_BORDER.to_f32() / RVT_PAGE_SIZE.to_f32()
+    for ji in 0u64..jobs.len() {
+        let wt = jobs[ji].world_tile.to_array()
+        let tx = wt[0u64]; let tz = wt[1u64]; let tw = wt[2u64]; let th = wt[3u64]
+        let bx = tw * border_ratio
+        let bz = th * border_ratio
+        let mc = jobs[ji].mip_counts.to_array()
+        let mip = mc[0u64]
+        let min_decal_span = if mip >= 2u32 { pe_math.f32_min(tw, th) / RVT_PAGE_SIZE.to_f32() * 0.25f32 } else { 0.0f32 }
+        let start = tile_indices.len().to_u32()
+        let added = 0u32
+        for di in 0u64..s.decals_cpu.len() {
+            if added >= RVT_MAX_TILE_DECALS || tile_indices.len().to_u32() >= s.tile_decal_cap { break }
+            let (dx0, dz0, dx1, dz1) = s.decals_cpu[di].world_aabb()
+            if pe_math.f32_max(dx1 - dx0, dz1 - dz0) < min_decal_span { continue }
+            if dx1 >= tx - bx && dx0 <= tx + tw + bx && dz1 >= tz - bz && dz0 <= tz + th + bz {
+                tile_indices.push(di.to_u32())
+                added += 1u32
+            }
+        }
+        // Pack `cfg.max_bakes_per_frame` into `mip_counts.y` so `vs_rvt_bake` maps slot `inst` cleanly onto the scratch strip!
+        jobs[ji].mip_counts = u32x4(mip, s.cfg.max_bakes_per_frame, start, added)
+
+        // Build per-tile 64-bit active terrain layer bitmask from conservative tile elevation bounds!
+        let mask_lo = 0u32
+        let mask_hi = 0u32
+        let n_lay = std.num.min(s.layers_cpu.len().to_u32(), RVT_MAX_TERRAIN_LAYERS)
+        if tw > 96.0f32 || th > 96.0f32 {
+            for li in 0u32..n_lay {
+                if li < 32u32 { mask_lo |= 1u32 << li } else { mask_hi |= 1u32 << (li - 32u32) }
+            }
+        } else {
+            // Fast conservative height envelope of tile: `h0 = 18 * sin(0.015x)*cos(0.013z)` + noise bound `±8.0 m`.
+            let h_min = 1.0e6f32
+            let h_max = -1.0e6f32
+            for gy in 0u32..3u32 {
+                let wz = tz - bz + (th + 2.0f32 * bz) * (gy.to_f32() * 0.5f32)
+                let cz = std.f32.cos(wz * 0.013f32)
+                for gx in 0u32..3u32 {
+                    let wx = tx - bx + (tw + 2.0f32 * bx) * (gx.to_f32() * 0.5f32)
+                    let h0 = std.f32.sin(wx * 0.015f32) * cz * 18.0f32
+                    if h0 < h_min { h_min = h0 }
+                    if h0 > h_max { h_max = h0 }
+                }
+            }
+            let lo_bound = h_min - 8.5f32
+            let hi_bound = h_max + 8.5f32
+            for li in 0u32..n_lay {
+                let hsr = s.layers_cpu[li.to_u64()].height_slope_range.to_array()
+                if hsr[1u64] >= lo_bound && hsr[0u64] <= hi_bound {
+                    if li < 32u32 { mask_lo |= 1u32 << li } else { mask_hi |= 1u32 << (li - 32u32) }
+                }
+            }
+        }
+        jobs[ji].layer_mask = u32x4(mask_lo, mask_hi, 0u32, 0u32)
+    }
+    if !tile_indices.is_empty() {
+        let idx_bytes = Vec.with_capacity<u8>(tile_indices.len() * 4u64)
+        for ti in 0u64..tile_indices.len() {
+            let w = tile_indices[ti]
+            idx_bytes.push((w & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 8u32) & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 16u32) & 0xffu32).to_u8())
+            idx_bytes.push(((w >> 24u32) & 0xffu32).to_u8())
+        }
+        k.dev.queue_write_buffer(s.tile_decal_indices_buf, 0u32, idx_bytes.view_of())?
+    }
+    let job_bytes = std.pod.slice_to_bytes<RvtBakeJobGpu>(jobs.view_of())
+    k.dev.queue_write_buffer(s.bake_jobs_buf, 0u32, job_bytes.view_of())?
+
+    enc.track_lease(s.scratch_albedo_img.lease)
+    enc.track_lease(s.scratch_albedo_view.lease)
+    enc.track_lease(s.scratch_normal_img.lease)
+    enc.track_lease(s.scratch_normal_view.lease)
+    enc.track_lease(s.scratch_height_img.lease)
+    enc.track_lease(s.scratch_height_view.lease)
+    enc.begin_wide_pass(
+        "rvt_bake_pages_3mrt",
+        [
+            pe_gpu_abi.PassColor { view: s.scratch_albedo_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: s.scratch_normal_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+            pe_gpu_abi.PassColor { view: s.scratch_height_view.id, load: pe_gpu_abi.LOAD_CLEAR },
+        ],
+        .None,
+        pe_gpu_abi.PassExtra { clock: rvt_pass_clock(query_set_id, 0u32, 1u32) },
+    )
+    enc.set_render_pipeline(s.bake_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, s.bake_bg, [])
+    enc.draw(6u32, count, 0u32, 0u32)
+    enc.end_render_pass()
+
+    // Blit ONLY the `count` freshly baked 136x136 tiles into the 3 physical atlases (zero untouched atlas traffic!)
+    enc.track_lease(s.phys_albedo_img.lease)
+    enc.track_lease(s.phys_normal_img.lease)
+    enc.track_lease(s.phys_height_img.lease)
+    let tile_sz: [u32; 3] = [RVT_PHYS_TILE_SIZE, RVT_PHYS_TILE_SIZE, 1u32]
+    for ji in 0u64..jobs.len() {
+        let pv = jobs[ji].phys_vpage.to_array()
+        let src_o: [u32; 3] = [ji.to_u32() * RVT_PHYS_TILE_SIZE, 0u32, 0u32]
+        let dst_o: [u32; 3] = [pv[0u64] * RVT_PHYS_TILE_SIZE, pv[1u64] * RVT_PHYS_TILE_SIZE, 0u32]
+        enc.copy_image(
+            .Image { image: s.scratch_albedo_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_albedo_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+        enc.copy_image(
+            .Image { image: s.scratch_normal_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_normal_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+        enc.copy_image(
+            .Image { image: s.scratch_height_img.id, mip: 0u32, origin: src_o },
+            .Image { image: s.phys_height_img.id, mip: 0u32, origin: dst_o },
+            tile_sz,
+        )
+    }
+    s.bake_passes += 1u64
+    count
+}
+
+/// Runs the real GPU `cs_rvt_probe` compute shader executing `rvt_sample_o1_lod` +
+/// `rvt_sample_blend` against the live physical atlases and page table for up to 256 world probes.
+pub fn RvtStage.encode_lookup_probe(
+    mut s: RvtStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    probes: [RvtProbePointGpu],
+    out_buf: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released || probes.is_empty() { return }
+    let n = std.num.min(probes.len(), s.probe_in_cap.to_u64())
+    let p_bytes = std.pod.slice_to_bytes<RvtProbePointGpu>(probes[0u64..n])
+    k.dev.queue_write_buffer(s.probe_in_buf, 0u32, p_bytes.view_of())?
+    if s.probe_bg is .None || s.probe_out_buf_id != out_buf.id {
+        if std.mem.replace(mut s.probe_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+            k.let_go([old_bg.lease])
+        }
+        s.probe_bg = .Some(k.dev.create_bind_group(s.probe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.uniforms_buf),
+            view(1u32, s.page_table_view),
+            view(2u32, s.phys_albedo_view),
+            view(3u32, s.phys_normal_view),
+            view(4u32, s.phys_height_view),
+            sampler(5u32, s.linear_sampler),
+            whole(6u32, s.probe_in_buf),
+            whole(7u32, out_buf),
+        ])?)
+        s.probe_out_buf_id = out_buf.id
+    }
+    if s.probe_bg is .Some(bg) {
+        enc.track_lease(s.page_table_img.lease)
+        enc.track_lease(s.phys_albedo_img.lease)
+        enc.track_lease(s.phys_normal_img.lease)
+        enc.track_lease(s.phys_height_img.lease)
+        enc.track_lease(out_buf.lease)
+        enc.begin_wide_compute("rvt_lookup_probe", .None)
+        enc.set_compute_pipeline(s.probe_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups((n.to_u32() + 63u32) / 64u32, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
+/// Returns the drop-in WGSL snippet (`RvtUniforms`, `RvtSample`, `rvt_sample_o1_grad`,
+/// `rvt_sample_o1_lod`, `rvt_sample_blend`) ready for direct `Painter` shader hookup!
+pub fn RvtStage.sample_wgsl() -> str {
+    WGSL_RVT_SAMPLE_SNIPPET.clone()
+}
+
+/// Returns the 6 bind-group entries (`uniforms`, `page_table`, `phys_albedo`, `phys_normal`,
+/// `phys_height`, `linear_sampler`) starting at `base_binding` for direct `Painter` mounting.
+pub fn RvtStage.painter_entries(s: view RvtStage, base_binding: u32) -> [pe_gpu_abi.BindGroupEntry; 6] {
+    [
+        whole(base_binding + 0u32, s.uniforms_buf),
+        view(base_binding + 1u32, s.page_table_view),
+        view(base_binding + 2u32, s.phys_albedo_view),
+        view(base_binding + 3u32, s.phys_normal_view),
+        view(base_binding + 4u32, s.phys_height_view),
+        sampler(base_binding + 5u32, s.linear_sampler),
+    ]
+}
+
+/// Compact runtime telemetry snapshot for `RvtStage`.
+pub fn RvtStage.stats(s: view RvtStage) -> RvtStats {
+    RvtStats {
+        virtual_res: s.cfg.virtual_res
+        page_table_res: s.pool.page_table_res
+        mip_count: s.pool.mip_count
+        phys_capacity: s.pool.capacity
+        resident_count: s.pool.resident_count
+        peak_resident_count: s.pool.peak_resident_count
+        terrain_layer_count: s.terrain_layer_count
+        decal_count: s.decal_count
+        total_hits: s.pool.total_hits
+        total_misses: s.pool.total_misses
+        total_evictions: s.pool.total_evictions
+        total_bakes: s.pool.total_bakes
+        total_gpu_bytes: s.total_gpu_bytes
+    }
+}
+
+/// Releases EVERY GPU buffer, texture, view, sampler, shader module, pipeline, and bind group
+/// with 0 leaked GPU leases (idempotent).
+pub fn RvtStage.give_back(mut s: RvtStage, mut k: Keeper) {
+    if s.released { return }
+    s.released = true
+    k.release_buffer(.Rest, s.uniforms_buf)
+    k.release_buffer(.Rest, s.bake_jobs_buf)
+    k.release_buffer(.Rest, s.terrain_layers_buf)
+    k.release_buffer(.Rest, s.decals_buf)
+    k.release_buffer(.Rest, s.tile_decal_indices_buf)
+    k.release_buffer(.Rest, s.feedback_cam_buf)
+    k.release_buffer(.Rest, s.feedback_out_buf)
+    k.release_buffer(.Rest, s.probe_in_buf)
+    k.release(.Textures, s.page_table_img)
+    k.release(.Textures, s.phys_albedo_img)
+    k.release(.Textures, s.phys_normal_img)
+    k.release(.Textures, s.phys_height_img)
+    k.release(.Rest, s.scratch_albedo_img)
+    k.release(.Rest, s.scratch_normal_img)
+    k.release(.Rest, s.scratch_height_img)
+    let leases = Vec.new<gpu.ResourceId>()
+    leases.push(s.page_table_view.lease)
+    leases.push(s.phys_albedo_view.lease)
+    leases.push(s.phys_normal_view.lease)
+    leases.push(s.phys_height_view.lease)
+    leases.push(s.scratch_albedo_view.lease)
+    leases.push(s.scratch_normal_view.lease)
+    leases.push(s.scratch_height_view.lease)
+    leases.push(s.linear_sampler.lease)
+    leases.push(s.feedback_mod.lease)
+    leases.push(s.bake_mod.lease)
+    leases.push(s.probe_mod.lease)
+    leases.push(s.feedback_pipe.lease)
+    leases.push(s.bake_pipe.lease)
+    leases.push(s.probe_pipe.lease)
+    leases.push(s.feedback_bg.lease)
+    leases.push(s.bake_bg.lease)
+    if std.mem.replace(mut s.probe_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        leases.push(bg.lease)
+    }
+    k.let_go(leases.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 8. Pure-Venom Unit Tests (Wasm32-Clean, Zero FFI)
+// ---------------------------------------------------------------------------
+
+test "W13-3 RVT: 65536x65536 page table packing, coarse-mip fallback, O(1) LRU eviction & decal invalidation" {
+    let key = rvt_pack_vpage_key(511u32, 307u32, 4u32)
+    assert rvt_key_is_valid(key)
+    let (vx, vy, mip) = rvt_unpack_vpage_key(key)
+    assert vx == 511u32 && vy == 307u32 && mip == 4u32
+
+    let pte = rvt_pack_pte(14u32, 9u32, 2u32, true)
+    assert rvt_pte_is_valid(pte) && rvt_pte_is_exact(pte)
+    assert rvt_pte_phys_x(pte) == 14u32 && rvt_pte_phys_y(pte) == 9u32 && rvt_pte_resident_mip(pte) == 2u32
+
+    // Full 65536x65536 virtual world with compact 2x2=4 physical slots (1 pinned root + 3 LRU)
+    let cfg = RvtConfig {
+        world_origin_x: -1024.0f32
+        world_origin_z: -1024.0f32
+        world_size_x: 2048.0f32
+        world_size_z: 2048.0f32
+        virtual_res: RVT_MAX_VIRTUAL_RES
+        phys_pages_x: 2u32
+        phys_pages_y: 2u32
+        max_bakes_per_frame: 2u32
+    }
+    let pool = RvtPagePool.new(cfg)
+    assert pool.page_table_res == 512u32
+    assert pool.mip_count == 10u32
+    assert pool.pin_root_page(0u64) is .Some(_)
+    let _ = pool.take_bake_jobs()
+
+    // Every mip-0 page immediately resolves via O(1) coarse fallback to pinned mip 9!
+    let .Some(i0) = pool.flat_index(256u32, 256u32, 0u32) else { assert false; return }
+    assert rvt_pte_is_valid(pool.pte_words[i0.to_u64()])
+    assert !rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 9u32
+
+    // Request 4 pages in frame 1 -> budget caps at 2 queued bakes (2 deferred)!
+    let dr1 = pool.update_demand([
+        RvtPageRequest { vpage_x: 256u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 257u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 258u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 259u32, vpage_y: 256u32, mip: 0u32 },
+    ], 1u64)
+    assert dr1.allocated == 2u32 && dr1.queued_bakes == 2u32 && dr1.deferred_by_budget == 2u32
+    let _ = pool.take_bake_jobs()
+    assert rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 0u32
+
+    // Frame 2: fill 3rd dynamic slot + evict LRU page (256, 256) cleanly!
+    let dr2 = pool.update_demand([
+        RvtPageRequest { vpage_x: 258u32, vpage_y: 256u32, mip: 0u32 },
+        RvtPageRequest { vpage_x: 259u32, vpage_y: 256u32, mip: 0u32 },
+    ], 2u64)
+    assert dr2.allocated == 2u32 && dr2.evicted == 1u32
+    assert pool.resident_count == 4u32 && pool.peak_resident_count == 4u32
+    // Evicted page (256, 256) automatically reverted to pinned root mip 9 fallback!
+    assert rvt_pte_is_valid(pool.pte_words[i0.to_u64()])
+    assert !rvt_pte_is_exact(pool.pte_words[i0.to_u64()])
+    assert rvt_pte_resident_mip(pool.pte_words[i0.to_u64()]) == 9u32
+
+    // Localized decal invalidation marks ONLY overlapping pages dirty!
+    let _ = pool.take_bake_jobs()
+    let inv = pool.invalidate_world_rect(9.0f32, 1.0f32, 11.0f32, 3.0f32)
+    assert inv >= 1u32
+}
+
+test "W13-3 RVT: RvtStage lifecycle, painter_entries, and 0 leaked GPU leases on give_back" {
+    let k = Keeper.new(640u32, 480u32, 256u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+    let stage = RvtStage.create(mut k, RvtConfig {
+        virtual_res: 2048u32
+        phys_pages_x: 4u32
+        phys_pages_y: 4u32
+        max_bakes_per_frame: 4u32
+    })?
+    let entries = stage.painter_entries(10u32)
+    assert entries.len() == 6u64 && entries[0u64].binding == 10u32 && entries[5u64].binding == 15u32
+    let layers = rvt_default_terrain_layers(56u32)
+    stage.set_terrain_layers(mut k, layers.view_of())?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    assert stage.bake_dirty_pages(mut k, mut enc, .None)? == 1u32
+    let f1 = k.submit(enc)?
+    stage.give_back(mut k)
+    stage.give_back(mut k)
+    let f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f1)
+    assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
