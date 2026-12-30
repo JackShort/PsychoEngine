@@ -382,6 +382,12 @@ pub struct Finish {
     /// When true, `Hdr10DisplayStage.encode_to_swapchain` owns swapchain view `0` directly,
     /// so `Finish.transfer` will not overwrite swapchain view `0` with SDR `present`.
     pub hdr10_direct: bool = false
+    /// Developed post-processing parameters & turn captured during `Finish.develop` so
+    /// `Hdr10DisplayStage` preserves full bloom, DoF, motion blur, `lensOptics`, exposure, and vignette.
+    last_post: Hdr10PostParamsGpu = Hdr10PostParamsGpu.neutral()
+    last_adapt: bool = false
+    last_has_dof: bool = false
+    last_resolved_turn: u64 = 0u64
 }
 
 pub fn Finish.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Finish fails { KeepError, pe_gpu_abi.AbiError } {
@@ -510,8 +516,31 @@ pub fn Finish.lut_view_opt(t: Finish) -> Option<pe_gpu_abi.ImageView> {
 /// Configures whether `Hdr10DisplayStage.encode_to_swapchain` owns swapchain view `0` directly.
 pub fn Finish.set_hdr10_direct(mut t: Finish, active: bool) { t.hdr10_direct = active }
 
+/// Packages developed bloom, two-layer bokeh DoF, auto-exposure, `lensOptics`, and vignette
+/// inputs from `Finish` for `Hdr10DisplayStage`.
+pub fn Finish.hdr10_post_inputs(t: Finish) -> Hdr10PostInputs {
+    let (dof_near, dof_far) = match t.lens {
+        .Some(work) => (work.near, work.far)
+        .None => match t.idle {
+            .Some(idle) => (idle.views[5u64], idle.views[6u64])
+            .None => (t.of.blank, t.of.blank)
+        }
+    }
+    Hdr10PostInputs {
+        bloom_half: t.bloom.half
+        bloom_quarter: t.bloom.quarter
+        dof_near
+        dof_far
+        exposure_buf: t.of.exposure
+        params: t.last_post
+        adapt_exposure: t.last_adapt
+        has_dof: t.last_has_dof && (t.lens is .Some(_))
+    }
+}
+
 /// Encodes HDR10/EDR/HLG presentation directly into `swapchain_view` (targeting view `0`) with
-/// optional SDR UI overlay and active 32^3 3D grading LUT.
+/// full developed bloom, DoF, motion blur, `lensOptics`, auto-exposure, vignette, optional SDR
+/// UI overlay, and active 32^3 3D grading LUT.
 pub fn Finish.transfer_hdr10(
     t: Finish,
     mut k: Keeper,
@@ -523,7 +552,13 @@ pub fn Finish.transfer_hdr10(
     width: u32,
     height: u32,
 ) fails { pe_gpu_abi.AbiError } {
-    stage.encode_to_swapchain(mut k, mut e, src_hdr, ui_overlay_opt, t.lut_view_opt(), swapchain_view, width, height)?
+    if swapchain_view.id == 0u32 && t.present_format != pe_gpu_abi.FMT_NONE {
+        stage.retarget(mut k, t.present_format)?
+    }
+    stage.encode_to_swapchain(
+        mut k, mut e, src_hdr, ui_overlay_opt, t.lut_view_opt(), swapchain_view, width, height,
+        .Some(t.hdr10_post_inputs()),
+    )?
 }
 
 /// Updates the 32^3 3D color grading LUT look (`build_graded_lut_32` / `build_identity_lut_32`).
@@ -610,6 +645,22 @@ pub fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEnc
     }
     if blooms(f) { t.bloom.record(mut e, from) }
     if adapts(f) { t.eye.record(mut e, from) }
+    let opt = unpack_lens_optics(f.row_at(OFF_FRAME_AIR_REACH).z)
+    let disp0 = f.row_at(OFF_FRAME_DISPLAY)
+    let disp3 = f.row_at(OFF_FRAME_DISPLAY + 48u64)
+    let f_optics = f.row_at(OFF_FRAME_OPTICS)
+    let f_aux = f.row_at(OFF_FRAME_AUX)
+    let focus_dist = f.row_at(OFF_FRAME_EYE).truncate().distance(f.row_at(OFF_FRAME_VIEW).truncate())
+    let frame_exp = f.row_at(OFF_FRAME_GRADE).y
+    t.last_post = Hdr10PostParamsGpu {
+        optics: f32x4(opt.chromatic_aberration, opt.lens_distortion, opt.bloom_streak, opt.lut_strength)
+        bloom_vig: f32x4(disp3.z, disp3.x, f_aux.x, focus_dist)
+        dof_params: f32x4(f_optics.x, f_optics.y, f_optics.z, f_optics.w)
+        grade: f32x4(disp0.x, disp0.y, disp0.z, frame_exp)
+    }
+    t.last_adapt = adapts(f)
+    t.last_has_dof = focuses(f) && (t.lens is .Some(_))
+    t.last_resolved_turn = from
     from
 }
 

@@ -21,7 +21,26 @@ priv struct W12bPassTime {
 
 priv struct W12bFrameTime {
     whole_ms: f64
+    max_pass_ms: f64
     passes: Vec<W12bPassTime>
+}
+
+priv fn w12b_def_interval_summary(f: StageIntervalFrame) -> pe_render.GpuIntervalSummary {
+    let passes = Vec.with_capacity<pe_render.GpuStageInterval>(f.passes.len())
+    for i in 0u64..f.passes.len() {
+        let s: view StageIntervalSample = f.passes[i]
+        passes.push(pe_render.GpuStageInterval {
+            name: s.label.clone()
+            part: s.part
+            flags: s.flags
+            group: s.group
+            stage: s.stage
+            start_ns: s.start_ns
+            end_ns: s.end_ns
+            duration_ns: s.duration_ns
+        })
+    }
+    pe_render.analyze_gpu_intervals(f.frame, f.frame_start_ns, f.frame_end_ns, passes.view_of(), f.flags)
 }
 
 priv fn w12b_read_u64_le(b: [u8], at: u64) -> u64 {
@@ -50,6 +69,7 @@ priv fn w12b_drain_timings(ctx: u64) -> Vec<W12bFrameTime> needs { WgpuRaw } {
         }
         off += extra.to_u64()
         let passes = Vec.new<W12bPassTime>()
+        let max_pass_ms = 0.0f64
         for _ in 0u32..count {
             if off + 28u64 > total { break }
             let start = w12b_read_u64_le(v, off + 8u64)
@@ -59,10 +79,15 @@ priv fn w12b_drain_timings(ctx: u64) -> Vec<W12bFrameTime> needs { WgpuRaw } {
             if off + sz > total { break }
             let label = std.text.from_utf8_lossy(v[off..off + sz])
             off += sz
-            let ms = if end >= start { (end - start).to_f64() * 1.0e-6f64 } else { 0.0f64 }
+            let ms = if start > 0u64 && end >= start && (end - start) <= 10_000_000_000u64 {
+                (end - start).to_f64() * 1.0e-6f64
+            } else {
+                0.0f64
+            }
+            if ms > max_pass_ms { max_pass_ms = ms }
             passes.push(W12bPassTime { label, ms })
         }
-        out.push(W12bFrameTime { whole_ms, passes: move passes })
+        out.push(W12bFrameTime { whole_ms, max_pass_ms, passes: move passes })
     }
     out
 }
@@ -256,6 +281,8 @@ priv fn w12b_retire_and_verify_zero_leaks(ctx: u64, mut t: pe_render.Painter, mu
 priv struct W12bBenchResult {
     fwd_or_total_ms: f64
     whole_ms: f64
+    union_busy_ms: f64
+    max_pass_ms: f64
     vis_geom_ms: f64
     vis_classify_ms: f64
     vis_gbuf_resolve_ms: f64
@@ -266,6 +293,7 @@ priv struct W12bBenchResult {
     refl_ms: f64
     gi_ibl_ms: f64
     sky_ms: f64
+    mega_bvh_uploads: u32
     pixels: Vec<u32>
 }
 
@@ -307,9 +335,12 @@ priv fn w12b_run_bench_mode(
         k.finished(seq)
     }
     let _ = w12b_drain_timings(ctx)
+    let _ = take_stage_intervals(ctx)
 
     let total_list = Vec.new<f64>()
     let whole_list = Vec.new<f64>()
+    let union_list = Vec.new<f64>()
+    let max_pass_list = Vec.new<f64>()
     let geom_list = Vec.new<f64>()
     let cls_list = Vec.new<f64>()
     let res_list = Vec.new<f64>()
@@ -322,7 +353,7 @@ priv fn w12b_run_bench_mode(
     let sky_list = Vec.new<f64>()
     let pixels = Vec.new<u32>()
 
-    // 1. Measure true unserialized GPU whole-frame time (production throughput)
+    // 1. Measure true unserialized GPU whole-frame time (production throughput) + kStageIntervals union busy ms
     let _ = WgpuRaw.context_serialize_passes(ctx, 0u32)
     for fi in 0u32..frames {
         p.lens.seconds = 2.0f32 + fi.to_f32() * 0.016f32
@@ -338,7 +369,16 @@ priv fn w12b_run_bench_mode(
         }
         let batch = w12b_drain_timings(ctx)
         for bi in 0u64..batch.len() {
-            whole_list.push(batch[bi].whole_ms)
+            let fr: view W12bFrameTime = batch[bi]
+            // Honest envelope invariant: whole_ms can NEVER be smaller than any pass inside the frame!
+            assert fr.whole_ms >= fr.max_pass_ms
+            whole_list.push(fr.whole_ms)
+            max_pass_list.push(fr.max_pass_ms)
+        }
+        let ivs = take_stage_intervals(ctx)
+        for ii in 0u64..ivs.len() {
+            let sum = w12b_def_interval_summary(ivs[ii])
+            union_list.push(sum.union_busy_ms)
         }
     }
 
@@ -353,8 +393,10 @@ priv fn w12b_run_bench_mode(
         k.sent(seq)
         k.finished(seq)
         let batch = w12b_drain_timings(ctx)
+        let _ = take_stage_intervals(ctx)
         for bi in 0u64..batch.len() {
             let fr: view W12bFrameTime = batch[bi]
+            assert fr.whole_ms >= fr.max_pass_ms
             if vis_binned {
                 let vg = w12b_pass_ms(fr, "vis_hw_models") + w12b_pass_ms(fr, "scenery_gbuf") + w12b_pass_ms(fr, "vis_sw_merge")
                 let vc = w12b_prefix_ms(fr, "vis_classify_")
@@ -384,12 +426,20 @@ priv fn w12b_run_bench_mode(
     }
     let _ = WgpuRaw.context_serialize_passes(ctx, 0u32)
 
+    let mega_bvh_uploads = t.mega_lights_bvh_uploads()
     if vis_binned { assert t.uses_vis_binned() } else { assert !t.uses_vis_binned() }
+    if mega_lights { assert mega_bvh_uploads <= 1u32 }
     w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, name)
+
+    let med_whole = w12b_median(mut whole_list)
+    let med_max_pass = w12b_median(mut max_pass_list)
+    assert med_whole >= med_max_pass
 
     W12bBenchResult {
         fwd_or_total_ms: w12b_median(mut total_list)
-        whole_ms: w12b_median(mut whole_list)
+        whole_ms: med_whole
+        union_busy_ms: w12b_median(mut union_list)
+        max_pass_ms: med_max_pass
         vis_geom_ms: w12b_median(mut geom_list)
         vis_classify_ms: w12b_median(mut cls_list)
         vis_gbuf_resolve_ms: w12b_median(mut res_list)
@@ -400,6 +450,7 @@ priv fn w12b_run_bench_mode(
         refl_ms: w12b_median(mut refl_list)
         gi_ibl_ms: w12b_median(mut gi_list)
         sky_ms: w12b_median(mut sky_list)
+        mega_bvh_uploads
         pixels: move pixels
     }
 }
@@ -424,10 +475,10 @@ test "W12B-BENCH-1440P: apples-to-apples 2560x1440 Monolithic Forward vs Full-Fi
             let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "1_FULL_1440P_STD_DEF", mut p_def, true, false, 5u32)?
 
             let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
-            let line = "1_FULL_1440P_STD | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            let line = "1_FULL_1440P_STD | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
             w12b_append_report(line)
             assert diff.mean_luma_b > 5.0f64
-            assert diff.psnr_db >= 24.0f64
+            assert diff.psnr_db >= 38.0f64
         }
 
         // 2. 2_BACKFACING_SUN
@@ -439,10 +490,10 @@ test "W12B-BENCH-1440P: apples-to-apples 2560x1440 Monolithic Forward vs Full-Fi
             let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "2_BACKFACING_SUN_DEF", mut p_def, true, false, 5u32)?
 
             let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
-            let line = "2_BACKFACING_SUN | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            let line = "2_BACKFACING_SUN | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
             w12b_append_report(line)
             assert diff.mean_luma_b > 5.0f64
-            assert diff.psnr_db >= 24.0f64
+            assert diff.psnr_db >= 38.0f64
         }
 
         // 3. 3_NIGHT_16_LAMPS (Monolithic Forward vs Deferred Clustered Lamps vs Deferred + MegaLights)
@@ -454,17 +505,18 @@ test "W12B-BENCH-1440P: apples-to-apples 2560x1440 Monolithic Forward vs Full-Fi
             let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "3_NIGHT_16_LAMPS_DEF", mut p_def, true, false, 5u32)?
 
             let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
-            let line = "3_NIGHT_16_LAMPS | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            let line = "3_NIGHT_16_LAMPS | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
             w12b_append_report(line)
             assert diff.mean_luma_b > 2.0f64
-            assert diff.psnr_db >= 24.0f64
+            assert diff.psnr_db >= 38.0f64
 
             let p_ml = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.0f32, -0.5f32, 0.86f32), 0.0f32, 16u32, true, false, false, true, 0u32, true, 4u32)?
             let r_ml = w12b_run_bench_mode(ctx, feats, max_bl, "3_NIGHT_16_LAMPS_DEF_ML", mut p_ml, true, true, 5u32)?
             let diff_ml = w12b_pixel_diff(r_fwd.pixels.view_of(), r_ml.pixels.view_of())
-            let line_ml = "3_NIGHT_16_LAMPS_MEGALIGHTS | DEF_ML_total=${w12b_fmt2(r_ml.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_ml.whole_ms)}ms (vis_geom=${w12b_fmt2(r_ml.vis_geom_ms)} vis_classify=${w12b_fmt2(r_ml.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_ml.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_ml.sun_ms)} mega=${w12b_fmt2(r_ml.mega_ms)} refl=${w12b_fmt2(r_ml.refl_ms)} gi_ibl=${w12b_fmt2(r_ml.gi_ibl_ms)} sky=${w12b_fmt2(r_ml.sky_ms)}) | luma_ml=${w12b_fmt2(diff_ml.mean_luma_b)}"
+            let line_ml = "3_NIGHT_16_LAMPS_MEGALIGHTS | DEF_ML_total=${w12b_fmt2(r_ml.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_ml.whole_ms)}ms union=${w12b_fmt2(r_ml.union_busy_ms)}ms max_pass=${w12b_fmt2(r_ml.max_pass_ms)}ms bvh_uploads=${r_ml.mega_bvh_uploads} (vis_geom=${w12b_fmt2(r_ml.vis_geom_ms)} vis_classify=${w12b_fmt2(r_ml.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_ml.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_ml.sun_ms)} mega=${w12b_fmt2(r_ml.mega_ms)} refl=${w12b_fmt2(r_ml.refl_ms)} gi_ibl=${w12b_fmt2(r_ml.gi_ibl_ms)} sky=${w12b_fmt2(r_ml.sky_ms)}) | PSNR=${w12b_fmt2(diff_ml.psnr_db)}dB mean_abs=${w12b_fmt2(diff_ml.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff_ml.mean_luma_a)} luma_ml=${w12b_fmt2(diff_ml.mean_luma_b)}"
             w12b_append_report(line_ml)
             assert diff_ml.mean_luma_b > 2.0f64
+            assert diff_ml.psnr_db > 0.0f64
         }
     }
 }
@@ -656,7 +708,51 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_cp0")
             let hdr_raw0 = w12b_wait_readback(ctx, 0x512bu32, hdr_sz)
 
-            // Pass 2: Attach real SDR-in-HDR UI overlay + 32^3 3D Color Grading LUT!
+            // Pass 2: Enable Bloom + lensOptics (CA + radial distortion + anamorphic streak) + 32^3 3D LUT
+            // WITHOUT UI overlay -> proves Bloom + lensOptics + 3D LUT visibly transform HDR10 PQ output!
+            let g_post = world.Grade.default()
+            g_post.bloom = 0.65f32
+            g_post.vignette = 0.45f32
+            g_post.lens_optics = .Some(world.LensOptics {
+                chromatic_aberration: 0.025f32
+                lens_distortion: -0.18f32
+                bloom_streak: 0.65f32
+                lut_strength: 0.90f32
+            })
+            let lut_cfg = world.ColorLutConfig { contrast: 1.18f32, warmth: 0.35f32, teal_shadows: 0.25f32, saturation: 1.25f32 }
+            g_post.color_lut = .Some(lut_cfg)
+            p.now.graded = true
+            p.now.display = g_post.compile().params
+            p.now.lens_optics = pe_render.lens_optics_from_world(g_post.lens_optics)
+            p.now.color_lut = .Some(lut_cfg)
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_post_optics_lut")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(2u64); k.finished(2u64)
+
+            let .Some(hdr_img_post) = t.hdr10_target_image() else { assert false; return }
+            let cp_post = pe_gpu_abi.CommandEncoder.new()
+            cp_post.copy_image(.Image { image: hdr_img_post.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: 180u32 }, [320u32, 180u32, 1u32])
+            cp_post.request_readback(0x512du32, rb_buf, 0u32, hdr_sz.to_u32())
+            let _ = k.submit(cp_post)?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_cp_post")
+            let hdr_raw_post = w12b_wait_readback(ctx, 0x512du32, hdr_sz)
+
+            let diff_post_words = 0u64
+            let v0 = hdr_raw0.view_of()
+            let vp = hdr_raw_post.view_of()
+            for y in 0u32..180u32 {
+                let ro = y.to_u64() * row_bytes.to_u64()
+                for x in 0u32..320u32 {
+                    if read_u32_le(v0, ro + x.to_u64() * 4u64) != read_u32_le(vp, ro + x.to_u64() * 4u64) {
+                        diff_post_words += 1u64
+                    }
+                }
+            }
+            w12b_append_report("E2E_HDR10_PQ_BLOOM_OPTICS_LUT | changed_rgb10a2_px=${diff_post_words} / 57600")
+            assert diff_post_words > 10000u64
+
+            // Pass 3: Attach real SDR-in-HDR UI overlay on top of Bloom + lensOptics + 32^3 3D LUT!
             let (ui_img, ui_view) = k.seen(.Rest, "w12b_hdr10_ui", pe_gpu_abi.ImageDesc {
                 width: 32u32, height: 32u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST,
             }, pe_gpu_abi.VIEW_2D)?
@@ -672,11 +768,10 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             }
             k.dev.write_image(ui_img, 0u32, [0u32, 0u32, 0u32], [32u32, 32u32, 1u32], 128u32, 32u32, ui_px.view_of())?
             t.set_hdr10_ui_overlay(.Some(ui_view))
-            p.now.color_lut = .Some(world.ColorLutConfig { contrast: 1.18f32, warmth: 0.35f32, teal_shadows: 0.25f32, saturation: 1.25f32 })
             let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
             w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_ui_lut")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-            k.sent(2u64); k.finished(2u64)
+            k.sent(3u64); k.finished(3u64)
 
             let .Some(hdr_img1) = t.hdr10_target_image() else { assert false; return }
             let cp1 = pe_gpu_abi.CommandEncoder.new()
@@ -687,12 +782,11 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             let hdr_raw1 = w12b_wait_readback(ctx, 0x512cu32, hdr_sz)
 
             let diff_words = 0u64
-            let v0 = hdr_raw0.view_of()
             let v1 = hdr_raw1.view_of()
             for y in 0u32..180u32 {
                 let ro = y.to_u64() * row_bytes.to_u64()
                 for x in 0u32..320u32 {
-                    if read_u32_le(v0, ro + x.to_u64() * 4u64) != read_u32_le(v1, ro + x.to_u64() * 4u64) {
+                    if read_u32_le(vp, ro + x.to_u64() * 4u64) != read_u32_le(v1, ro + x.to_u64() * 4u64) {
                         diff_words += 1u64
                     }
                 }
@@ -811,6 +905,72 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             k.release_buffer(.Geometry, vb)
             k.release_buffer(.Geometry, ib)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_dq_skin")
+        }
+
+        // --- 2H. Live Painter PsoPrewarmCache + RdgAliasedPool + game.json renderToggles + Resize Fence Drain on Real Metal ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 1u64 << 30u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+
+            let env = world.Environment.default()
+            env.render_toggles = .Some(world.RenderToggles {
+                vis_binned: .Some(true)
+                hdr10_display: .Some(true)
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            assert !t.has_pso_cache() && !t.has_rdg_pool()
+
+            let pso_st = t.prewarm_psos(mut k)?
+            assert t.has_pso_cache() && pso_st.prewarm_compiled >= 4u64
+            let saved_manifest = t.save_pso_manifest()
+            assert t.load_pso_manifest(saved_manifest)? >= 4u64
+            assert t.enable_rdg_aliasing(mut k, true)?
+            assert t.has_rdg_pool()
+            let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+            assert rdg_m.hazard_count == 0u32 && rdg_m.savings_pct >= 40.0f64
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_open")
+
+            // 4 consecutive resizes + HDR readbacks draining ONLY k.dev.complete_fence(frame_fence) on real Metal!
+            for ri in 0u32..4u32 {
+                let rw = if (ri & 1u32) == 0u32 { 320u32 } else { 256u32 }
+                let rh = if (ri & 1u32) == 0u32 { 180u32 } else { 144u32 }
+                p.lens.width = rw
+                p.lens.height = rh
+                t.resize_targets(mut k, [rw, rh], [rw, rh])?
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+                w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_draw_${ri}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert k.dev.leases.in_flight() == 0u64
+                assert k.dev.leases.retired_count() == 0u64
+            }
+            assert t.uses_vis_binned() && t.uses_hdr10_display() && t.has_rdg_pool()
+
+            // Verify live PsoPrewarmCache cache-hit on HDR region readback + zero-leak release on real Metal!
+            let rb_len = match t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 8u32, 8u32) {
+                .Ok(n) => n
+                .Err(_) => { assert false; 0u32 }
+            }
+            let pso_hits = t.pso_cache_stats().cache_hits
+            assert pso_hits >= 1u64
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_hdr_rb")
+            let _ = w12b_wait_readback(ctx, pe_render.HDR_REGION_READBACK_ID, rb_len.to_u64())
+            t.release_hdr_region_readback(mut k)
+
+            t.leave(mut k)
+            let fin = k.submit(pe_gpu_abi.CommandEncoder.new())?
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_retire")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(fin)
+            assert k.dev.leases.in_flight() == 0u64
+            assert k.dev.leases.retired_count() == 0u64
+            assert k.dev.leases.live_count() == baseline
+            w12b_append_report("E2E_W12C1_LIVE_PSO_RDG_RESIZE | pso_compiled=${pso_st.prewarm_compiled} pso_hits=${pso_hits} rdg_saved=${w12b_fmt2(rdg_m.savings_pct)}% resizes=4 in_flight=0 leaked=0")
         }
     }
 }

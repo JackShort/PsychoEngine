@@ -1709,3 +1709,117 @@ pub fn encode_async_compute_wave(
         enc.end_compute_pass()
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Live `Painter` Transient RDG Pool Integration (Opt-In, 0 VRAM Dormant, 0 Leaks)
+// ---------------------------------------------------------------------------
+
+/// Whether `Painter`'s opt-in `RdgAliasedPool` currently holds live aliased physical GPU targets.
+pub fn Painter.has_rdg_pool(t: Painter) -> bool {
+    t.rdg_pool is .Some(_)
+}
+
+/// Enables or disables `Painter`'s live RDG transient heap aliasing pool (`RdgAliasedPool`).
+/// - When `enabled == true`: compiles the canonical 10-slot `LiveFrameSpine` RDG for `t.drawn`
+///   and `t.extras.toggles` and allocates ONLY the aliased physical GPU backing textures & buffers.
+/// - When `enabled == false`: releases every physical backing GPU texture, view, and buffer
+///   immediately via `RdgAliasedPool.give_back` (0 retained VRAM, 0 leaked leases!).
+pub fn Painter.enable_rdg_aliasing(
+    mut t: Painter, mut k: Keeper, enabled: bool,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    t.rdg_enabled = enabled
+    if !enabled {
+        if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+            let old_rp = move old_rp_in
+            old_rp.give_back(mut k)
+        }
+        t.rdg_plan = .None
+        t.rdg_handles = .None
+        return false
+    }
+    t.ensure_rdg_pool(mut k)?
+    t.rdg_pool is .Some(_)
+}
+
+/// Synchronizes `Painter`'s live `RdgAliasedPool` with the current render resolution (`t.drawn`)
+/// and active `RenderToggles`. No-op when `t.rdg_enabled == false` or dimensions already match.
+pub fn Painter.ensure_rdg_pool(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.rdg_enabled { return }
+    let w = std.num.max<u32>(t.drawn[0u64], 1u32)
+    let h = std.num.max<u32>(t.drawn[1u64], 1u32)
+    let need_build = match t.rdg_plan {
+        .Some(pl) => pl.width != w || pl.height != h || t.rdg_pool is .None
+        .None => true
+    }
+    if !need_build { return }
+    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+        let old_rp = move old_rp_in
+        old_rp.give_back(mut k)
+    }
+    let (graph, handles) = build_w12_spine_rdg(w, h, t.extras.toggles)
+    let plan = graph.compile()
+    let pool = RdgAliasedPool.allocate(mut k, plan)?
+    t.rdg_plan = .Some(move plan)
+    t.rdg_pool = .Some(move pool)
+    t.rdg_handles = .Some(handles)
+}
+
+/// Returns live RDG transient heap aliasing metrics (`virtual/physical` counts, `hazard_count`,
+/// `unaliased/aliased` bytes, `savings_pct`) when `Painter`'s RDG pool is active, or `.None` when dormant.
+pub fn Painter.rdg_aliasing_stats(t: Painter) -> Option<RdgAliasingMetrics> {
+    match t.rdg_plan {
+        .Some(pl) => {
+            let m: view RdgAliasingMetrics = pl.metrics
+            .Some(RdgAliasingMetrics {
+                virtual_textures: m.virtual_textures
+                physical_textures: m.physical_textures
+                virtual_buffers: m.virtual_buffers
+                physical_buffers: m.physical_buffers
+                hazard_count: m.hazard_count
+                aliased_reuses: m.aliased_reuses
+                unaliased_tex_bytes: m.unaliased_tex_bytes
+                aliased_tex_bytes: m.aliased_tex_bytes
+                unaliased_buf_bytes: m.unaliased_buf_bytes
+                aliased_buf_bytes: m.aliased_buf_bytes
+                peak_concurrent_bytes: m.peak_concurrent_bytes
+                savings_pct: m.savings_pct
+            })
+        }
+        .None => .None
+    }
+}
+
+/// Returns the structured JSON telemetry report for `Painter`'s live `RdgAliasPlan`, if active.
+pub fn Painter.rdg_aliasing_report_json(t: Painter) -> Option<str> {
+    match t.rdg_plan {
+        .Some(pl) => .Some(pl.to_json())
+        .None => .None
+    }
+}
+
+/// Named virtual resource handles for `Painter`'s live `RdgAliasedPool`, if active.
+pub fn Painter.rdg_handles_opt(t: Painter) -> Option<W12SpineRdgHandles> { t.rdg_handles }
+
+/// O(1) lookup of an aliased physical GPU `Image` in `Painter`'s live `RdgAliasedPool`.
+pub fn Painter.rdg_transient_image(t: Painter, virt_id: u32) -> Option<pe_gpu_abi.Image> {
+    match t.rdg_pool {
+        .Some(p) => p.image_for(virt_id)
+        .None => .None
+    }
+}
+
+/// O(1) lookup of an aliased physical GPU `ImageView` in `Painter`'s live `RdgAliasedPool`.
+pub fn Painter.rdg_transient_view(t: Painter, virt_id: u32) -> Option<pe_gpu_abi.ImageView> {
+    match t.rdg_pool {
+        .Some(p) => p.view_for(virt_id)
+        .None => .None
+    }
+}
+
+/// O(1) lookup of an aliased physical GPU `Buffer` in `Painter`'s live `RdgAliasedPool`.
+pub fn Painter.rdg_transient_buffer(t: Painter, virt_id: u32) -> Option<pe_gpu_abi.Buffer> {
+    match t.rdg_pool {
+        .Some(p) => p.buffer_for(virt_id)
+        .None => .None
+    }
+}

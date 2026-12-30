@@ -38,18 +38,37 @@ pub struct PainterOptions {
     pub toggles: RenderToggles = RenderToggles {}
 }
 
-/// Applies opt-in realism modes from `world.Environment` onto `PainterOptions`.
+/// Applies opt-in realism modes AND all 9 authored `environment.renderToggles` overrides
+/// (`vsm`, `mega_lights`, `hwrt_tlas`, `vis_binned`, `hair_groom`, `rt_translucency`,
+/// `restir_gi_pt`, `hdr10_display`, `cross_vendor_upscale`) from `world.Environment`
+/// onto `PainterOptions`.
 pub fn PainterOptions.with_environment(o: PainterOptions, env: world.Environment) -> PainterOptions {
-    let base_t = o.toggles
-    let next_t = RenderToggles {
-        vsm: env.shadow_mode == .Vsm || base_t.vsm
-        mega_lights: env.mega_lights || base_t.mega_lights
-        ..base_t
+    let next_t = o.toggles
+    let eff_shadow = env.shadow_mode
+    let eff_mega = env.mega_lights
+    if eff_shadow == .Vsm { next_t.vsm = true }
+    if eff_mega { next_t.mega_lights = true }
+    if env.render_toggles is .Some(rt) {
+        if rt.vsm is .Some(v) {
+            next_t.vsm = v
+            eff_shadow = if v { .Vsm } else { .Csm }
+        }
+        if rt.mega_lights is .Some(v) {
+            next_t.mega_lights = v
+            eff_mega = v
+        }
+        if rt.hwrt_tlas is .Some(v) { next_t.hwrt_tlas = v }
+        if rt.vis_binned is .Some(v) { next_t.vis_binned = v }
+        if rt.hair_groom is .Some(v) { next_t.hair_groom = v }
+        if rt.rt_translucency is .Some(v) { next_t.rt_translucency = v }
+        if rt.restir_gi_pt is .Some(v) { next_t.restir_gi_pt = v }
+        if rt.hdr10_display is .Some(v) { next_t.hdr10_display = v }
+        if rt.cross_vendor_upscale is .Some(v) { next_t.cross_vendor_upscale = v }
     }
     PainterOptions {
         sky_model: env.sky_model
-        shadow_mode: env.shadow_mode
-        mega_lights: env.mega_lights
+        shadow_mode: eff_shadow
+        mega_lights: eff_mega
         upscaler: env.upscaler
         toggles: next_t
         ..o
@@ -188,6 +207,13 @@ pub struct Painter {
     /// Lazy compute pipeline & temporary resource leases for exact `resolvedPixels` / `linearPixels` readback.
     hdr_reader_pipe: Option<pe_gpu_abi.ComputePipeline>
     hdr_read_leases: Vec<gpu.ResourceId>
+    /// Internal fences emitted outside `Painter.draw` (`resize_targets`, `encode_view_readback`,
+    /// `release_hdr_region_readback`), drained on subsequent draws and teardown so callers draining
+    /// `k.dev.complete_fence(frame_fence)` never orphan retired flights or VRAM.
+    internal_fences: Vec<gpu.Fence> = []
+    /// Frame index for which swapchain view `0` was already presented by `Hdr10DisplayStage`
+    /// so SDR + HDR10 (or internal + external HDR10) never double-present to view `0`.
+    hdr10_swapchain_frame: u32 = 0u32
     /// Snapshot of pre-existing GPU resources captured before `Painter.over` so `Painter.give_back`
     /// retires every Painter-owned GPU lease with zero leaks while preserving external resources.
     opening_resources: pe_gpu_abi.ResourceSet = pe_gpu_abi.ResourceSet {}
@@ -205,6 +231,9 @@ pub struct Painter {
     /// W9-B1 opt-in MegaLights ReSTIR DI/GRIS (`UE6-T2-H`) — `.None` by default (0 extra GPU bytes).
     mega_lights_enabled: bool = false
     mega_lights: Option<MegaLightsLiveStage> = .None
+    mega_bvh_digest: u64 = 0u64
+    mega_bvh_uploaded: bool = false
+    mega_bvh_uploads: u32 = 0u32
     last_mega_lights_used: bool = false
     last_mega_fog_used: bool = false
     prev_lens: Option<Lens> = .None
@@ -227,17 +256,24 @@ pub struct Painter {
     last_upscaler_used: bool = false
     /// Last applied 32^3 3D Color Grading LUT config (`UE6-T1-C`).
     last_color_lut: Option<world.ColorLutConfig> = .None
+    /// Opt-in live PSO pre-warming & manifest cache (lazy init: `.None` = 0 overhead/0 GPU leases).
+    pso_cache: Option<PsoPrewarmCache> = .None
+    /// Opt-in live RDG transient heap aliasing plan & physical GPU backing pool (`.None` = 0 VRAM).
+    rdg_plan: Option<RdgAliasPlan> = .None
+    rdg_pool: Option<RdgAliasedPool> = .None
+    rdg_handles: Option<W12SpineRdgHandles> = .None
+    rdg_enabled: bool = false
 }
 
 /// Readback request ID for `Painter.encode_hdr_region_readback` (`resolvedPixels` / `linearPixels`).
 pub const HDR_REGION_READBACK_ID: u32 = 0x4844_5252u32
 
-priv const WGSL_HDR_REGION_READBACK: str = "struct ReadParams { x: u32, y: u32, w: u32, h: u32 }\n@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> dst_rgb: array<f32>;\n@group(0) @binding(2) var<uniform> params: ReadParams;\n@compute @workgroup_size(8, 8)\nfn read_hdr_rgb(@builtin(global_invocation_id) gid: vec3u) {\n    if (gid.x >= params.w || gid.y >= params.h) { return; }\n    let c = textureLoad(src_tex, vec2i(i32(params.x + gid.x), i32(params.y + gid.y)), 0);\n    let base = (gid.y * params.w + gid.x) * 3u;\n    dst_rgb[base] = c.r;\n    dst_rgb[base + 1u] = c.g;\n    dst_rgb[base + 2u] = c.b;\n}\n"
+const WGSL_HDR_REGION_READBACK: str = "struct ReadParams { x: u32, y: u32, w: u32, h: u32 }\n@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> dst_rgb: array<f32>;\n@group(0) @binding(2) var<uniform> params: ReadParams;\n@compute @workgroup_size(8, 8)\nfn read_hdr_rgb(@builtin(global_invocation_id) gid: vec3u) {\n    if (gid.x >= params.w || gid.y >= params.h) { return; }\n    let c = textureLoad(src_tex, vec2i(i32(params.x + gid.x), i32(params.y + gid.y)), 0);\n    let base = (gid.y * params.w + gid.x) * 3u;\n    dst_rgb[base] = c.r;\n    dst_rgb[base + 1u] = c.g;\n    dst_rgb[base + 2u] = c.b;\n}\n"
 
 /// Converts `Canvas.motion` (`RGBA16Float`, UV-space `cur - prev`) into `RG16Float` pixel-space
 /// motion vectors (`CopySrc` compatible) for `MTLFXTemporalScaler`. Lazily allocated ONLY when
 /// `.MetalfxTemporal` activates on a temporal-capable device (0 extra bytes in default/spatial/TSR frames).
-priv const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture_2d<f32>;\n@vertex fn vs_motion(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(uv * 2.0 - vec2f(1.0), 0.0, 1.0);\n}\n@fragment fn fs_motion(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    let dim = textureDimensions(src_motion, 0);\n    let xy = clamp(vec2i(p.xy), vec2i(0), vec2i(dim) - vec2i(1));\n    let mv = textureLoad(src_motion, xy, 0).xy;\n    return vec4f(-mv * vec2f(dim), 0.0, 0.0);\n}\n"
+const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture_2d<f32>;\n@vertex fn vs_motion(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(uv * 2.0 - vec2f(1.0), 0.0, 1.0);\n}\n@fragment fn fs_motion(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    let dim = textureDimensions(src_motion, 0);\n    let xy = clamp(vec2i(p.xy), vec2i(0), vec2i(dim) - vec2i(1));\n    let mv = textureLoad(src_motion, xy, 0).xy;\n    return vec4f(-mv * vec2f(dim), 0.0, 0.0);\n}\n"
 
 struct UpscalerMotionPass {
     pipeline: pe_gpu_abi.RenderPipeline
@@ -795,6 +831,8 @@ fn Painter.draw_deformed(
         t.last_color_lut = p.now.color_lut
     }
     if !secondary {
+        let _ = t.drain_internal_fences(mut k)
+        if t.rdg_enabled { t.ensure_rdg_pool(mut k)? }
         t.last_vsm_used = false
         t.last_mega_lights_used = false
         t.last_mega_fog_used = false
@@ -1093,7 +1131,8 @@ fn Painter.draw_deformed(
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     let skip_csm_sun = !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm
-    if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e, skip_csm_sun) }
+    let skip_lamp_shadows = !secondary && !ids && !how.unseen && t.mega_lights_enabled
+    if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e, skip_csm_sun, skip_lamp_shadows) }
     if !follower { t.journal.shadows(t.light) }
     if !follower && !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm {
         let vsm_leases = k.dev.leases.live_count().to_i64()
@@ -1350,7 +1389,7 @@ fn Painter.draw_deformed(
     // combined HDR image. An offline sample never acquires a display.
     let display = !q.offline || how.read
     let aloft = laid && display && !q.offline && !how.draws_overlay && t.finish.is_done(f)
-        && !t.present_to_swapchain && t.seats.active is .None
+        && !t.present_to_swapchain && !t.finish.hdr10_direct && !toggles.hdr10_display && t.seats.active is .None
     let from = turn
     if laid && !aloft {
         from = t.aloft[0u64].lay(mut e, t.layers[0u64], turn)
@@ -1379,18 +1418,31 @@ fn Painter.draw_deformed(
     if !secondary && !ids {
         t.record_video_overlay(mut k, mut e, overlay_view, t.shown[0u64], t.shown[1u64])?
     }
-    // SpineSlot.DisplayEncode: W10-G6 HDR10 PQ Rec.2020 / EDR / HLG + SDR Present
-    if display {
-        t.record_w10_hdr10_display(mut k, mut e, overlay_view)?
-    } else {
-        t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "offline", "toggle", "hdr10_display", toggles.hdr10_display)
+    // SpineSlot.DisplayEncode: W10-G6 HDR10 PQ Rec.2020 / EDR / HLG + SDR Present.
+    // Enforce single-present invariant on swapchain view 0: when either `hdr10_direct` OR
+    // `toggles.hdr10_display` is active on a live swapchain, ONLY ONE pass writes view 0!
+    let prev_hdr10_direct = t.finish.hdr10_direct
+    let skip_sdr_swapchain = false
+    {
+        defer { t.finish.hdr10_direct = prev_hdr10_direct }
+        if display && t.present_to_swapchain && toggles.hdr10_display && !t.finish.hdr10_direct {
+            t.finish.hdr10_direct = true
+        }
+        if display {
+            t.record_w10_hdr10_display(mut k, mut e, overlay_view)?
+        } else {
+            t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "offline", "toggle", "hdr10_display", toggles.hdr10_display)
+        }
+        if display && t.present_to_swapchain && t.finish.hdr10_direct && t.extras.w10.last_hdr10_used {
+            t.hdr10_swapchain_frame = t.count
+        }
+        skip_sdr_swapchain = display && t.present_to_swapchain && (t.finish.hdr10_direct || toggles.hdr10_display)
     }
-    let hdr10_presented_direct = display && t.present_to_swapchain && t.finish.hdr10_direct && t.extras.w10.last_hdr10_used
-    if aloft && !hdr10_presented_direct {
+    if aloft && !skip_sdr_swapchain {
         t.aloft[0u64].present(mut e, t.layers[0u64], t.canvas.shown.id, turn)
         t.journal.add(.PresentAloft)
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present_aloft", "default", "present", true, 0i64, 0u32, 1u32)
-    } else if display && !hdr10_presented_direct {
+    } else if display && !skip_sdr_swapchain {
         t.journal.add(.Present)
         let target_view = if t.present_to_swapchain {
             pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
@@ -1403,8 +1455,9 @@ fn Painter.draw_deformed(
             t.finish.transfer(mut e, target_view, resolved, .None, false)
         }
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present", "default", "present", true, 0i64, 0u32, 1u32)
-    } else if hdr10_presented_direct {
+    } else if skip_sdr_swapchain {
         t.journal.add(.Present)
+        t.extras.spine.record_skipped(.DisplayEncode, "sdr_present", "hdr10_direct", "toggle", "hdr10_display", true)
     }
     t.keep_view(mut k, mut e, turn, laid)?
     if how.read { t.read(mut k, mut e)? }
@@ -1441,7 +1494,7 @@ priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBloc
 /// Whether bounced light would still change with another unseen picture after the last one.
 pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
 
-priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder, skip_sun: bool = false) {
+priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder, skip_sun: bool = false, skip_lamps: bool = false) {
     if !skip_sun {
         light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
             let of = if c == 1u64 { 1u64 } else { 0u64 }
@@ -1453,13 +1506,15 @@ priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, cr
             far.cast_sun(mut e, c, which)
         })
     }
-    light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, which: SunDraw =>
-        if which != .Moving {
-            casters.draw_ground(mut e, 0u64, casters.lamps[face.slot], scenery)
-            casters.draw_crowd(mut e, 0u64, casters.lamps[face.slot], crowd)
-        }
-        if !scene.is_empty() { scene[0u64].cast_lamp(mut e, casters, face, which == .Moving) }
-    })
+    if !skip_lamps {
+        light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, which: SunDraw =>
+            if which != .Moving {
+                casters.draw_ground(mut e, 0u64, casters.lamps[face.slot], scenery)
+                casters.draw_crowd(mut e, 0u64, casters.lamps[face.slot], crowd)
+            }
+            if !scene.is_empty() { scene[0u64].cast_lamp(mut e, casters, face, which == .Moving) }
+        })
+    }
 }
 
 /// What throws a shadow, and whether the maps of the sun may keep its depth.
@@ -1713,8 +1768,16 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
             old_ml.give_back(mut k)
         }
+        t.mega_bvh_digest = 0u64
+        t.mega_bvh_uploaded = false
         t.release_mega_fog(mut k)
         t.release_w12_compose(mut k)
+        if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+            let old_rp = move old_rp_in
+            old_rp.give_back(mut k)
+        }
+        t.rdg_plan = .None
+        t.rdg_handles = .None
     }
     t.upscaler.retire_keeper(mut k)
     if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
@@ -1876,7 +1939,36 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     }
 
     old_canvas.leave(mut k)
-    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    let _ = t.drain_internal_fences(mut k)
+    let resize_fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    t.internal_fences.push(resize_fence)
+}
+
+/// Returns the latest retained internal submission fence emitted by `resize_targets`,
+/// `encode_hdr_region_readback`, or `release_hdr_region_readback`, if any is pending.
+pub fn Painter.last_internal_fence(t: Painter) -> Option<gpu.Fence> {
+    if t.internal_fences.is_empty() { return .None }
+    .Some(t.internal_fences[t.internal_fences.len() - 1u64])
+}
+
+/// Completes and clears all retained internal fences on `k.dev`, returning how many were drained.
+pub fn Painter.drain_internal_fences(mut t: Painter, mut k: Keeper) -> u64 {
+    let drained = 0u64
+    for i in 0u64..t.internal_fences.len() {
+        if k.dev.complete_fence(t.internal_fences[i]) {
+            drained += 1u64
+        }
+    }
+    t.internal_fences.clear()
+    drained
+}
+
+/// Convenience wrapper over `Painter.resize_targets` returning its retained internal submission fence.
+pub fn Painter.resize_targets_fence(
+    mut t: Painter, mut k: Keeper, drawn_in: [u32; 2], shown_in: [u32; 2],
+) -> Option<gpu.Fence> fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    t.resize_targets(mut k, drawn_in, shown_in)?
+    t.last_internal_fence()
 }
 
 /// `Painter.resize_targets` with its failure in words.
@@ -1954,14 +2046,17 @@ pub fn Painter.encode_view_readback(
     }
     let byte_len = byte_len_u64.to_u32()
     let res = try {
-        let pipe = match t.hdr_reader_pipe {
-            .Some(p) => p
-            .None => {
-                let sh = k.dev.create_shader_module("hdr region readback", WGSL_HDR_REGION_READBACK)?
-                let made = k.dev.create_compute_pipeline(0u32, sh, "read_hdr_rgb", false)?
-                k.let_go([sh.lease])
-                t.hdr_reader_pipe = .Some(made)
-                made
+        let pipe = match t.lookup_or_compile_hdr_readback_pso(mut k)? {
+            .Some(cached_p) => cached_p
+            .None => match t.hdr_reader_pipe {
+                .Some(p) => p
+                .None => {
+                    let sh = k.dev.create_shader_module("hdr region readback", WGSL_HDR_REGION_READBACK)?
+                    let made = k.dev.create_compute_pipeline(0u32, sh, "read_hdr_rgb", false)?
+                    k.let_go([sh.lease])
+                    t.hdr_reader_pipe = .Some(made)
+                    made
+                }
             }
         }
         let params_buf = k.dev.create_buffer(
@@ -1987,7 +2082,8 @@ pub fn Painter.encode_view_readback(
         run_over(mut e, "hdr region readback", pipe, bg, (width + 7u32) / 8u32, (height + 7u32) / 8u32)
         e.copy_buffer_to_buffer(dst_buf, 0u32, staging_buf, 0u32, byte_len)
         e.read_later(HDR_REGION_READBACK_ID, staging_buf, 0u32, byte_len)
-        let _ = k.submit(e)?
+        let readback_fence = k.submit(e)?
+        t.internal_fences.push(readback_fence)
         t.hdr_read_leases.push(bg.lease)
         t.hdr_read_leases.push(params_buf.lease)
         t.hdr_read_leases.push(dst_buf.lease)
@@ -1999,13 +2095,17 @@ pub fn Painter.encode_view_readback(
     res
 }
 
-/// Releases temporary GPU buffers and bind groups created by `encode_hdr_region_readback`.
+/// Releases temporary GPU buffers and bind groups created by `encode_hdr_region_readback`,
+/// draining prior readback fences first so all temporary leases reclaim cleanly with zero leaks.
 pub fn Painter.release_hdr_region_readback(mut t: Painter, mut k: Keeper) {
     if t.hdr_read_leases.is_empty() { return }
+    let _ = t.drain_internal_fences(mut k)
     k.let_go(t.hdr_read_leases.view_of())
     t.hdr_read_leases.clear()
     let e = pe_gpu_abi.CommandEncoder.new()
-    let _ = try k.submit(e)
+    if (try k.submit(e)) is .Ok(rel_fence) {
+        t.internal_fences.push(rel_fence)
+    }
 }
 
 /// Resets per-capture temporal, bounced-light, and shadow-cache state so a warm reused
@@ -2016,6 +2116,7 @@ pub fn Painter.reset_capture(mut t: Painter) {
     t.count = 0u32
     t.last = FrameBlock.new()
     t.last_shown_turn = 0u64
+    t.hdr10_swapchain_frame = 0u32
     t.prev_lens = .None
     t.light.bounced.reset_capture()
     t.invalidate_shadow_maps()
@@ -2198,6 +2299,8 @@ priv fn Painter.record_mega_lights_stage(
         }
         t.release_mega_fog(mut k)
         t.mega_lights = .Some(MegaLightsLiveStage.create(mut k, t.drawn[0u64], t.drawn[1u64])?)
+        t.mega_bvh_digest = 0u64
+        t.mega_bvh_uploaded = false
     }
     let extra_lights = t.collect_megalights_extra_lights()
     let taken = std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None)
@@ -2217,11 +2320,19 @@ priv fn Painter.record_mega_lights_stage(
         err => { a_err = .Some(err); false }
     }
     if a_err is .None {
+        let scene_digest = t.extras.w10.scene_bvh_digest
         if t.extras.w10.scene_bvh is .Some(bvh) && !bvh.tris.is_empty() {
-            stage.update_scene_bvh(mut k, bvh) catch {
-                KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
-                KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
-                err => { a_err = .Some(err) }
+            if !t.mega_bvh_uploaded || t.mega_bvh_digest != scene_digest || !stage.gpu.use_scene_bvh {
+                stage.update_scene_bvh(mut k, bvh) catch {
+                    KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
+                    KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
+                    err => { a_err = .Some(err) }
+                }
+                if k_err is .None && a_err is .None {
+                    t.mega_bvh_digest = scene_digest
+                    t.mega_bvh_uploaded = true
+                    t.mega_bvh_uploads += 1u32
+                }
             }
         } else {
             let occ = t.collect_megalights_occluders(p)
@@ -2532,9 +2643,14 @@ pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
         if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
             old_ml.give_back(mut k)
         }
+        t.mega_bvh_digest = 0u64
+        t.mega_bvh_uploaded = false
         t.last_mega_lights_used = false
     }
 }
+
+/// Number of times `record_mega_lights_stage` uploaded the scene triangle BVH to GPU.
+pub fn Painter.mega_lights_bvh_uploads(t: Painter) -> u32 { t.mega_bvh_uploads }
 
 /// Switches the live frame upscaler mode (`.Tsr`, `.Metalfx`, `.MetalfxTemporal`).
 /// Switching back to `.Tsr` retires any native MetalFX scaler and motion-convert target immediately.
@@ -2551,7 +2667,8 @@ pub fn Painter.set_upscaler(mut t: Painter, mut k: Keeper, mode: world.UpscalerM
     }
 }
 
-/// Applies all opt-in realism settings from `world.Environment` onto a live `Painter`.
+/// Applies all opt-in realism settings AND `environment.renderToggles` from `world.Environment`
+/// onto a live `Painter`.
 pub fn Painter.apply_environment(mut t: Painter, mut k: Keeper, env: world.Environment) {
     t.set_sky_model(mut k, env.sky_model)
     if env.atmosphere is .Some(atm) && atm.optics is .Some(opt) {
@@ -2560,6 +2677,19 @@ pub fn Painter.apply_environment(mut t: Painter, mut k: Keeper, env: world.Envir
     t.set_shadow_mode(mut k, env.shadow_mode)
     t.set_mega_lights(mut k, env.mega_lights)
     t.set_upscaler(mut k, env.upscaler)
+    if env.render_toggles is .Some(rt) {
+        let next_t = t.extras.toggles
+        if rt.vsm is .Some(v) { next_t.vsm = v }
+        if rt.mega_lights is .Some(v) { next_t.mega_lights = v }
+        if rt.hwrt_tlas is .Some(v) { next_t.hwrt_tlas = v }
+        if rt.vis_binned is .Some(v) { next_t.vis_binned = v }
+        if rt.hair_groom is .Some(v) { next_t.hair_groom = v }
+        if rt.rt_translucency is .Some(v) { next_t.rt_translucency = v }
+        if rt.restir_gi_pt is .Some(v) { next_t.restir_gi_pt = v }
+        if rt.hdr10_display is .Some(v) { next_t.hdr10_display = v }
+        if rt.cross_vendor_upscale is .Some(v) { next_t.cross_vendor_upscale = v }
+        t.set_render_toggles(mut k, next_t) catch { _ => {} }
+    }
 }
 
 /// Whether `Glossy` and diffuse GI (`BouncedLight`) share one unified GI-1.0 radiance cache buffer.
@@ -2636,7 +2766,19 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.given_back { return }
     t.given_back = true
 
-    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7, W12 compose/fog, Video)
+    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7,
+    //    W12 compose/fog, Video, PsoPrewarmCache, RdgAliasedPool)
+    if std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None) is .Some(pc_in) {
+        let pc = move pc_in
+        pc.give_back(mut k)
+    }
+    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(rp_in) {
+        let rp = move rp_in
+        rp.give_back(mut k)
+    }
+    t.rdg_plan = .None
+    t.rdg_handles = .None
+    t.rdg_enabled = false
     t.release_w12_compose(mut k)
     t.release_mega_fog(mut k)
     t.release_video_registry(mut k)
@@ -2647,6 +2789,9 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(ml_stage) {
         ml_stage.give_back(mut k)
     }
+    t.mega_bvh_digest = 0u64
+    t.mega_bvh_uploaded = false
+    t.hdr10_swapchain_frame = 0u32
     t.upscaler.retire_keeper(mut k)
     if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um) {
         um.give_back(mut k)
@@ -2717,8 +2862,10 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.canvas.shown.id != t.canvas.composed_own.id { k.release(.Rest, t.canvas.picture) }
     for i in 0u64..t.canvas.images.len() { k.release(.Rest, t.canvas.images[i]) }
 
-    // 4. Retire every remaining Painter-owned GPU lease created since `Painter.over` via the
-    // fence-aware retirement queue so `k.dev.leases.live_count()` returns cleanly to baseline (0 leaks).
+    // 4. Complete any retained internal fences (`resize_targets` / readback) and retire every
+    // remaining Painter-owned GPU lease created since `Painter.over` so `k.dev.leases.live_count()`
+    // and `in_flight()` return cleanly to baseline with 0 leaks.
+    let _ = t.drain_internal_fences(mut k)
     k.dev.retire_except(t.opening_resources)
 }
 
@@ -3096,4 +3243,290 @@ test "Painter.reset_capture resets frame, temporal, and bounced-light settle sta
     assert t.count == 0u32
     assert t.last_shown_turn == 0u64
     assert t.light.bounced.lamps.is_empty()
+}
+
+priv fn count_swapchain_view0_passes(d: pe_gpu_abi.GpuDevice) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 4u64 < cmds.len() {
+            let color_count = cmds[at + 3u64].to_u64()
+            for ci in 0u64..color_count {
+                let idx = at + 4u64 + ci * 8u64
+                if idx < cmds.len() && cmds[idx] == 0u32 { n += 1u32 }
+            }
+        } else if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS && at + 1u64 < cmds.len() {
+            if cmds[at + 1u64] == 0u32 { n += 1u32 }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn count_pass_labels_starting_with(d: pe_gpu_abi.GpuDevice, prefix: str) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    let pay = d.stream.payload.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 2u64 < cmds.len() {
+            let off = cmds[at + 1u64].to_u64()
+            let sz = cmds[at + 2u64].to_u64()
+            if off + sz <= pay.len() {
+                let label = std.text.from_utf8_lossy(pay[off..off + sz])
+                if label.starts_with(prefix) { n += 1u32 }
+            }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn w12c1_test_picture(w: u32, h: u32, with_mapped_lamp: bool) -> Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
+    let models = Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(Placed {
+        mesh: 0u32, tag: 42u32
+        look: Look { color: pe_math.vec3(0.7f32, 0.5f32, 0.4f32), roughness: 0.35f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, -3.0f32))
+    })
+    let lamps: Vec<Lamp> = if with_mapped_lamp {
+        [
+            Lamp {
+                id: "w12c1_lamp_0"
+                light: art.RadianceLight {
+                    pos_radius: [0.0f32, 4.0f32, -2.0f32, 18.0f32]
+                    color_watts: [1.0f32, 0.9f32, 0.75f32, 350.0f32]
+                    direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+                    cone: [-1.0f32, -1.0f32, 0.2f32, 0.0f32]
+                }
+                shadow: .Map
+            },
+        ]
+    } else {
+        []
+    }
+    let g = world.Grade.default()
+    g.bloom = 0.25f32
+    let cond = Conditions {
+        exposure: 1.0f32, graded: true, display: g.compile().params
+        weather: pe_math.Vec4.zero(), fog: 0.0f32
+        land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+    }
+    Picture {
+        lens: Lens {
+            eye: pe_math.vec3(0.0f32, 2.5f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 1.0f32, -3.0f32)
+            near: 0.1f32, far: 200.0f32, width: w, height: h
+        }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.4f32, 3.0f32)
+            direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.vec3(0.25f32, 0.3f32, 0.35f32)
+            diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: move cond
+        scenery: art.Geometry.new(), models: move models, lamps: move lamps, absent: FWD_ABSENT_ALL
+    }
+}
+
+test "W12C-1: environment.renderToggles plumbs all 9 fields through from_environment and PainterOptions.with_environment" {
+    let def_env = world.Environment.default()
+    assert RenderToggles.from_environment(def_env) == RenderToggles.default()
+
+    let env = world.Environment.default()
+    env.render_toggles = .Some(world.RenderToggles {
+        vsm: .Some(true)
+        mega_lights: .Some(true)
+        hwrt_tlas: .Some(true)
+        vis_binned: .Some(true)
+        hair_groom: .Some(true)
+        rt_translucency: .Some(true)
+        restir_gi_pt: .Some(true)
+        hdr10_display: .Some(true)
+        cross_vendor_upscale: .Some(true)
+    })
+    let from_e = RenderToggles.from_environment(env)
+    assert from_e.vsm && from_e.mega_lights && from_e.hwrt_tlas && from_e.vis_binned
+    assert from_e.hair_groom && from_e.rt_translucency && from_e.restir_gi_pt
+    assert from_e.hdr10_display && from_e.cross_vendor_upscale
+
+    let opts = PainterOptions.with_environment(PainterOptions {}, env)
+    assert opts.shadow_mode == .Vsm && opts.mega_lights
+    assert opts.toggles.vsm && opts.toggles.mega_lights && opts.toggles.hwrt_tlas && opts.toggles.vis_binned
+    assert opts.toggles.hair_groom && opts.toggles.rt_translucency && opts.toggles.restir_gi_pt
+    assert opts.toggles.hdr10_display && opts.toggles.cross_vendor_upscale
+
+    // Explicit `false` overrides legacy shadow_mode / mega_lights cleanly too.
+    let env_off = world.Environment.default()
+    env_off.shadow_mode = .Vsm
+    env_off.mega_lights = true
+    env_off.render_toggles = .Some(world.RenderToggles { vsm: .Some(false), mega_lights: .Some(false) })
+    let opts_off = PainterOptions.with_environment(PainterOptions {}, env_off)
+    assert opts_off.shadow_mode == .Csm && !opts_off.mega_lights
+    assert !opts_off.toggles.vsm && !opts_off.toggles.mega_lights
+}
+
+test "W12C-1: resize_targets and HDR readback retain and drain internal fences with zero leaked flights or VRAM" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off })?
+
+    let f0 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert k.dev.complete_fence(f0)
+    assert k.dev.leases.in_flight() == 0u64
+
+    // 10 consecutive resizes + HDR readbacks draining ONLY frame_fence via complete_fence (W12B-SOAK Bug #3!)
+    for step in 0u32..10u32 {
+        let w = if (step & 1u32) == 0u32 { 80u32 } else { 64u32 }
+        let h = if (step & 1u32) == 0u32 { 40u32 } else { 32u32 }
+        p.lens.width = w
+        p.lens.height = h
+        t.resize_targets(mut k, [w, h], [w, h])?
+        assert t.last_internal_fence() is .Some(_)
+        let fr = t.next_with_stages(mut k, p, Onset { cut: true, jitter: false }, { _s, _c, mut _e, mut _d => })
+        let .Ok(frame_fence) = fr else { assert false; return }
+        assert k.dev.complete_fence(frame_fence)
+        assert k.dev.leases.in_flight() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+
+        let rb = t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 8u32, 8u32)
+        assert rb is .Ok(_)
+        assert t.last_internal_fence() is .Some(_)
+        t.release_hdr_region_readback(mut k)
+    }
+
+    t.leave(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "W12C-1: MegaLights skips local lamp shadow-atlas draws and dirty-gates static scene BVH uploads" {
+    // 1. MegaLights OFF: mapped local lamp casts into local shadow atlas.
+    let k0 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p0 = w12c1_test_picture(64u32, 32u32, true)?
+    let t0 = Painter.new(mut k0, p0, PainterOptions { smooth: .Off })?
+    k0.dev.begin_frame()
+    let f0 = t0.draw(mut k0, p0, Onset { cut: true, jitter: false })?
+    let local_draws_off = count_pass_labels_starting_with(k0.dev, "local shadow")
+    assert k0.dev.complete_fence(f0)
+    t0.leave(mut k0)
+    let f0d = k0.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k0.dev.complete_fence(f0d) && k0.dev.leases.live_count() == 0u64
+
+    // 2. MegaLights ON: local lamp shadow-atlas draws are skipped AND static scene BVH uploads exactly once!
+    let k1 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p1 = w12c1_test_picture(64u32, 32u32, true)?
+    let tog = RenderToggles { mega_lights: true }
+    let t1 = Painter.new(mut k1, p1, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    for fi in 0u32..4u32 {
+        k1.dev.begin_frame()
+        let f = t1.draw(mut k1, p1, Onset { cut: fi == 0u32, jitter: false })?
+        assert count_pass_labels_starting_with(k1.dev, "local shadow") == 0u32
+        assert k1.dev.complete_fence(f)
+    }
+    assert local_draws_off > 0u32
+    assert t1.mega_lights_bvh_uploads() == 1u32
+    t1.leave(mut k1)
+    let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
+}
+
+test "W12C-1: HDR10 single-present on swapchain view 0 + Bloom/DoF/lensOptics + live PsoPrewarmCache & RdgAliasedPool" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(64u32, 32u32, false)?
+    p.now.lens_optics = LensOpticsParams {
+        chromatic_aberration: 0.015f32, lens_distortion: -0.12f32, bloom_streak: 0.4f32, lut_strength: 0.85f32,
+    }
+    p.now.color_lut = .Some(world.ColorLutConfig { contrast: 1.15f32, warmth: 0.2f32, teal_shadows: 0.2f32, saturation: 1.1f32 })
+    let tog = RenderToggles { hdr10_display: true }
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, toggles: tog })?
+
+    // Untouched PSO cache & RDG pool allocate 0 resources!
+    assert !t.has_pso_cache() && !t.has_rdg_pool()
+    assert t.rdg_aliasing_stats() is .None
+
+    // Pre-warm live Painter PSO cache + round-trip manifest + enable live RDG aliased pool!
+    let pso_st = t.prewarm_psos(mut k)?
+    assert t.has_pso_cache() && pso_st.prewarm_compiled >= 4u64
+    let manifest_json = t.save_pso_manifest()
+    assert manifest_json.contains(PSO_MANIFEST_SCHEMA)
+    assert t.load_pso_manifest(manifest_json)? >= 4u64
+
+    assert t.enable_rdg_aliasing(mut k, true)?
+    assert t.has_rdg_pool()
+    let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+    assert rdg_m.hazard_count == 0u32 && rdg_m.aliased_tex_bytes < rdg_m.unaliased_tex_bytes && rdg_m.savings_pct > 5.0f64
+    let rdg_1440p = build_w12_spine_rdg(2560u32, 1440u32, tog).0.compile()
+    assert rdg_1440p.metrics.hazard_count == 0u32 && rdg_1440p.metrics.savings_pct >= 50.0f64
+    if t.rdg_handles_opt() is .Some(h) {
+        assert t.rdg_transient_view(h.hdr_scene_color) is .Some(_)
+        assert t.rdg_transient_buffer(h.froxel_grid_buf) is .Some(_)
+    } else {
+        assert false
+    }
+
+    // Configure swapchain present (RGB10A2Unorm) and verify ONLY 1 pass writes swapchain view 0!
+    assert t.use_swapchain_present(mut k, pe_gpu_abi.FMT_RGB10A2UNORM, 0.0f32) is .Ok(())
+    k.dev.begin_frame()
+    let f1 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert count_swapchain_view0_passes(k.dev) == 1u32
+    assert count_pass_labels_starting_with(k.dev, "hdr10_display_present") == 1u32
+    assert count_pass_labels_starting_with(k.dev, "present") == 0u32
+
+    // Verify Bloom + lensOptics + LUT populated into Finish.hdr10_post_inputs()!
+    let post = t.finish.hdr10_post_inputs()
+    let op = std.simd.f32x4.to_array(post.params.optics)
+    let bv = std.simd.f32x4.to_array(post.params.bloom_vig)
+    assert op[0u64] > 0.01f32 && op[1u64] < -0.05f32 && op[2u64] > 0.3f32 && op[3u64] > 0.8f32
+    assert bv[0u64] > 0.2f32
+    assert t.finish.lut_view_opt() is .Some(_)
+
+    // Calling external encode_hdr10_to_swapchain(ui = .None, view = 0) on the same frame must NOT double-present!
+    let ext_stage = Hdr10DisplayStage.create(mut k, Hdr10DisplayConfig.hdr10_1000_nit(), pe_gpu_abi.FMT_RGB10A2UNORM)?
+    let ext_enc = pe_gpu_abi.CommandEncoder.new()
+    t.encode_hdr10_to_swapchain(mut k, mut ext_enc, mut ext_stage, .None, 0u32)?
+    assert ext_enc.stream.draw_calls == 0u32
+    assert k.dev.complete_fence(f1)
+
+    // Now test hdr10_direct = true with toggles.hdr10_display = false: Painter skips view 0, external encodes ONCE!
+    let tog_off = RenderToggles.default()
+    t.set_render_toggles(mut k, tog_off)?
+    t.set_hdr10_direct_swapchain(true)
+    k.dev.begin_frame()
+    let f2 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert count_swapchain_view0_passes(k.dev) == 0u32
+    let ext_enc2 = pe_gpu_abi.CommandEncoder.new()
+    t.encode_hdr10_to_swapchain(mut k, mut ext_enc2, mut ext_stage, .None, 0u32)?
+    assert ext_enc2.stream.draw_calls == 1u32
+    let f2_ext = k.submit(ext_enc2)?
+    assert k.dev.complete_fence(f2) && k.dev.complete_fence(f2_ext)
+
+    // Exercise live PsoPrewarmCache cache-hit inside Painter.encode_hdr_region_readback!
+    assert t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 4u32, 4u32) is .Ok(_)
+    assert t.pso_cache_stats().cache_hits >= 1u64
+    t.release_hdr_region_readback(mut k)
+
+    // Full teardown -> 0 leaks across Painter, PsoPrewarmCache, RdgAliasedPool, and Hdr10DisplayStage!
+    ext_stage.give_back(mut k)
+    t.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
 }
