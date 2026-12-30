@@ -46,7 +46,7 @@ test "the opening pose table reserves the populated rows and keeps sparse actor 
     }
     let p = Poses.of(move names, move rows)
     assert p.actor_count() == 111u64 && p.len() == 37u64
-    assert p.now.view().cap() == Vec.with_capacity<std.Cow<ActorPose>>(37u64).cap()
+    assert p.ats.view().cap() == Vec.with_capacity<Presentation>(37u64).cap()
     for i in 0u64..111u64 {
         let .Some(id) = p.id_of("name${200u64 - i}") else { assert false; return }
         assert id.index.to_u64() == i
@@ -100,8 +100,8 @@ test "only who looks different counts as changed" {
     // Written with what is there, there and back again, and by the way for everything else
     p.begin_tick()
     assert p.place(number(0u32), there, straight)
-    assert p.edit(number(2u32), { mut pose: ActorPose => pose.opacity = 0.5f32 })
-    assert p.edit(number(2u32), { mut pose: ActorPose => pose.opacity = 1.0f32 })
+    assert p.edit(number(2u32), { mut pose: ActorLook => pose.opacity = 0.5f32 })
+    assert p.edit(number(2u32), { mut pose: ActorLook => pose.opacity = 1.0f32 })
     p.finish_tick()
     assert is_changed(p, [])
 
@@ -143,9 +143,9 @@ test "a write between two ticks is seen after the next one" {
     p.finish_tick()
     assert p.show(number(2u32), false, "")
     // The tick before stays as it was
-    assert p.before_at(0u64) is .Some(before) && before.visible
+    assert p.before_at(0u64) is .Some(before) && before.look.visible
     p.begin_tick()
-    assert p.before_at(0u64) is .Some(last) && !last.visible
+    assert p.before_at(0u64) is .Some(last) && !last.look.visible
     p.finish_tick()
     assert is_changed(p, [0u32])
 }
@@ -240,7 +240,7 @@ test "a world says who moved and whose body was switched off" {
     assert run.step() is .Ok(())
     assert is_changed(run.state.play.poses, [0u32, 2u32])
     assert !run.state.play.is_shown(2u64)
-    assert run.state.play.shown(2u64, 0.5f32) is .Some(gone) && !gone.visible
+    assert run.state.play.shown(2u64, 0.5f32) is .Some(gone) && !gone.look.visible
     assert run.step() is .Ok(())
     assert is_changed(run.state.play.poses, [0u32])
 
@@ -255,7 +255,7 @@ test "a world says who moved and whose body was switched off" {
     assert run.state.play.poses.reordered()
 }
 
-test "a tick with 20,000 actors copies those that move" {
+test "a tick with 20,000 actors of which some move copies no look" {
     let names = Vec.with_capacity<str>(20000u64)
     let poses = Vec.with_capacity<Option<ActorPose>>(20000u64)
     for i in 0u64..20000u64 {
@@ -277,10 +277,16 @@ test "a tick with 20,000 actors copies those that move" {
     p.begin_tick()
     assert p.place_rows(rows.view_of()) == 0u32
     p.finish_tick()
-    std.test.assert_eq("copies", p.copies() - before, 300u64)
+    std.test.assert_eq("copies", p.copies() - before, 0u64)
     assert p.changed().len() == 300u64
-    // A copy from before the tick shares all the others
-    assert !kept.now.view()[299u64].shares(p.now.view()[299u64]) && kept.now.view()[300u64].shares(p.now.view()[300u64])
+    // A copy from before the tick has its own places and the same looks
+    assert kept.shown_at(299u64).at.translation[0u64] == 0.0f32 && p.shown_at(299u64).at.translation[0u64] == 1.0f32
+    assert kept.looks.shares_row(p.looks, 0u64) && p.ats_before.shares(kept.ats)
+
+    // A row that is written costs a copy of its own and leaves its neighbours
+    assert p.edit(number(5u32), { mut look: ActorLook => look.opacity = 0.5f32 })
+    std.test.assert_eq("copies", p.copies() - before, 1u64)
+    assert !kept.looks.at(5u64).shares(p.looks.at(5u64)) && kept.looks.at(6u64).shares(p.looks.at(6u64))
 }
 
 test "a driver hint is checked and a whole new pose leaves the one of the tick before" {
@@ -324,7 +330,7 @@ test "a script view may keep ordinary clock advances but must read edits and new
     p.finish_tick()
     assert p.kept_order() && p.clock_only(0u64) && p.clock_only(1u64)
     p.begin_tick()
-    assert p.edit(number(2u32), { mut pose: ActorPose => pose.opacity = 0.5f32 })
+    assert p.edit(number(2u32), { mut pose: ActorLook => pose.opacity = 0.5f32 })
     p.finish_tick()
     assert p.kept_order() && !p.clock_only(0u64) && p.clock_only(1u64)
     p.begin_tick()
@@ -361,12 +367,12 @@ test "saved_before_at only returns a separate pose from the previous tick" {
     p.begin_tick()
     assert p.show(number(2u32), false, "")
     p.finish_tick()
-    assert p.saved_before_at(0u64) is .Some(old) && old.visible
+    assert p.saved_before_at(0u64) is .Some(old) && old.look.visible
     assert p.saved_before_at(1u64) is .None
     p.begin_tick()
     p.finish_tick()
     assert p.saved_before_at(0u64) is .None
-    assert p.before_at(0u64) is .Some(last) && !last.visible
+    assert p.before_at(0u64) is .Some(last) && !last.look.visible
 }
 
 /// One of eight ticks that touch all that a list of poses knows
@@ -390,8 +396,8 @@ test "what a worker hands over stays as it was while the worker goes on" {
     for i in 0u64..64u64 {
         names.push("agent${100u64 + i}")
         let pose = ActorPose.new(Presentation.default())
-        if i % 2u64 == 0u64 { pose.clip = .Some("idle") }
-        if i == 7u64 { pose.set_animation(.Some(Animation { rate: 0.25f32 })) }
+        if i % 2u64 == 0u64 { pose.look.clip = .Some("idle") }
+        if i == 7u64 { pose.look.set_animation(.Some(Animation { rate: 0.25f32 })) }
         poses.push(.Some(move pose))
     }
     let worker = Poses.of(move names, move poses)
@@ -426,7 +432,7 @@ test "a clock runs beside a pose that stays shared, and stands still when it is 
     p.begin_tick()
     p.finish_tick()
     assert is_changed(p, [0u32, 1u32]) && p.copies() == copies
-    assert p.now.view()[1u64].shares(p.before.view()[1u64]) && p.seconds_at(1u64) > p.seconds_before(1u64)
+    assert p.looks.at(1u64).shares(p.looks_before.at(1u64)) && p.seconds_at(1u64) > p.seconds_before(1u64)
 
     p.begin_with_locks(.None, true)
     p.finish_tick()
@@ -456,15 +462,13 @@ test "a jump takes what is there at that moment" {
     let p = few_poses()
     p.begin_tick()
     p.jump("tree")
-    assert p.edit(number(0u32), { mut pose: ActorPose =>
-        pose.opacity = 0.275f32
-        pose.at.translation = [12.0f32, -0.0f32, 4.0f32]
-    })
+    assert p.edit(number(0u32), { mut look: ActorLook => look.opacity = 0.275f32 })
+    assert p.place(number(0u32), [12.0f32, -0.0f32, 4.0f32], IDENTITY_QUAT)
     p.jump("tree")
     assert p.show(number(0u32), false, "stop")
     p.finish_tick()
     let .Some(old) = p.before_at(1u64) else { assert false; return }
-    assert old.visible && old.clip is .None && old.opacity == 0.275f32
+    assert old.look.visible && old.look.clip is .None && old.look.opacity == 0.275f32
     assert old.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
 }
 

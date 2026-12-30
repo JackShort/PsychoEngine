@@ -1,10 +1,11 @@
 /// How every actor is shown now and how it was a tick before, sorted by name.
 ///
-/// Each pose is a row that its copies share until one of them is written to (`std.Cow`). A tick begins
-/// with the poses of the last one as the ones before, which copies none of them, and whoever writes a
-/// pose then gets a row of its own. So a tick copies the poses that it changes and no other, a state
-/// that somebody keeps costs a count, and a tick that failed is forgotten by going on with the state
-/// from before it. What was written is known, so a picture has to look at nothing else (`changed`).
+/// Many actors move in every tick and few look different, so a pose lies in two parts. The places are
+/// numbers in one table, which the first move of a tick copies in one go. What there is to see of an
+/// actor is a row that its copies share until one of them is written to (`std.Cow`). A tick begins
+/// with the poses of the last one as the ones before, which copies neither, and a state that somebody
+/// keeps costs a count. A tick that failed is forgotten by going on with the state from before it.
+/// What was written is known, so a picture has to look at nothing else (`changed`).
 ///
 /// The clocks of the clips run in every tick for every actor, so they stand in a list of their own.
 /// Only an actor with layers or in a fade has more clocks, and its pose changes in every tick.
@@ -50,9 +51,9 @@ priv struct Pace {
     runs: bool
 }
 
-priv fn Pace.of(pose: ActorPose) -> Pace {
-    let pace = Pace { rate: 1.0f32, plays: pose.clip is .Some(_), runs: false }
-    if pose.animation is .Some(shared) {
+priv fn Pace.of(look: ActorLook) -> Pace {
+    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false }
+    if look.animation is .Some(shared) {
         let a = shared.view()
         pace.rate = a.rate
         pace.runs = a.runs()
@@ -62,11 +63,20 @@ priv fn Pace.of(pose: ActorPose) -> Pace {
 
 /// All that is known of one actor's pose, while the places shift
 priv struct Standing {
-    now: std.Cow<ActorPose>
-    before: std.Cow<ActorPose>
+    at: Presentation
+    look: std.Cow<ActorLook>
+    at_before: Presentation
+    look_before: std.Cow<ActorLook>
     seconds: f32
     clock: f32
     off: bool
+}
+
+/// An actor that was the same a tick before
+priv fn Standing.still(move pose: ActorPose, seconds: f32) -> Standing {
+    let ActorPose { at, look } = move pose
+    let row = std.Cow.new(move look)
+    Standing { at, at_before: at, look: row.clone(), look_before: move row, seconds, clock: seconds, off: false }
 }
 
 pub struct Poses {
@@ -81,15 +91,17 @@ pub struct Poses {
     rows: std.Cow<Vec<u32>>
 
     // --- How they are shown, by place
-    now: std.Cow<Vec<std.Cow<ActorPose>>>
+    ats: std.Cow<Vec<Presentation>>
+    looks: pe_codec.Pages<std.Cow<ActorLook>>
     /// What the clock of each says, and how it runs
     seconds: std.Cow<Vec<f32>>
     pace: std.Cow<Vec<Pace>>
     /// Whether its body is switched off
     off: std.Cow<Vec<bool>>
 
-    // --- The same a tick before. A pose that nobody wrote since is the very same row.
-    before: std.Cow<Vec<std.Cow<ActorPose>>>
+    // --- The same a tick before. A look that nobody wrote since is the very same row.
+    ats_before: std.Cow<Vec<Presentation>>
+    looks_before: pe_codec.Pages<std.Cow<ActorLook>>
     clocks: std.Cow<Vec<f32>>
 
     /// `WRITTEN` or `SURE` for the places in `written`
@@ -106,7 +118,7 @@ pub struct Poses {
     /// anew when either no longer fits.
     bodies: std.Cow<Vec<BodyRef>>
     body_places: std.Cow<Vec<u32>>
-    /// How often a pose was copied since the world began
+    /// How often a look was copied since the world began
     copies: u64
 }
 
@@ -129,8 +141,7 @@ pub fn Poses.of(move names: Vec<str>, move poses: Vec<Option<ActorPose>>) -> Pos
     let given = move poses
     for i in 0u64..n {
         if std.mem.replace(mut given[i], Option<ActorPose>.None) is .Some(pose) {
-            let row = std.Cow.new(move pose)
-            standing.push(.Some(Standing { now: row.clone(), before: move row, seconds: 0.0f32, clock: 0.0f32, off: false }))
+            standing.push(.Some(Standing.still(move pose, 0.0f32)))
         } else {
             standing.push(Option<Standing>.None)
         }
@@ -141,11 +152,13 @@ pub fn Poses.of(move names: Vec<str>, move poses: Vec<Option<ActorPose>>) -> Pos
         lives: std.Cow.new(Vec.filled<u32>(n, 1u32))
         numbers: std.Cow.new(Vec.new<u32>())
         rows: std.Cow.new(Vec.new<u32>())
-        now: std.Cow.new(Vec.new<std.Cow<ActorPose>>())
+        ats: std.Cow.new(Vec.new<Presentation>())
+        looks: pe_codec.Pages.new<std.Cow<ActorLook>>()
         seconds: std.Cow.new(Vec.new<f32>())
         pace: std.Cow.new(Vec.new<Pace>())
         off: std.Cow.new(Vec.new<bool>())
-        before: std.Cow.new(Vec.new<std.Cow<ActorPose>>())
+        ats_before: std.Cow.new(Vec.new<Presentation>())
+        looks_before: pe_codec.Pages.new<std.Cow<ActorLook>>()
         clocks: std.Cow.new(Vec.new<f32>())
         marks: Vec.new<u8>()
         written: Vec.new<u32>()
@@ -169,31 +182,37 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     let places = Vec.filled<u32>(rest.len(), NOWHERE)
     let numbers = Vec.with_capacity<u32>(n)
     let rows = Vec.with_capacity<u32>(n)
-    let now = Vec.with_capacity<std.Cow<ActorPose>>(n)
-    let before = Vec.with_capacity<std.Cow<ActorPose>>(n)
+    let ats = Vec.with_capacity<Presentation>(n)
+    let ats_before = Vec.with_capacity<Presentation>(n)
+    let looks = pe_codec.Pages.new<std.Cow<ActorLook>>()
+    let looks_before = pe_codec.Pages.new<std.Cow<ActorLook>>()
     let seconds = Vec.with_capacity<f32>(n)
     let clocks = Vec.with_capacity<f32>(n)
     let pace = Vec.with_capacity<Pace>(n)
     let off = Vec.with_capacity<bool>(n)
     for row in 0u64..p.names.len() {
         let number: u32 = p.names.val(row)
-        let .Some(Standing { now: shown, before: was, seconds: at, clock, off: hidden }) =
+        let .Some(Standing { at, look, at_before, look_before, seconds: runs, clock, off: hidden }) =
             std.mem.replace(mut rest[number.to_u64()], Option<Standing>.None) else { continue }
-        places[number.to_u64()] = now.len().to_u32()
+        places[number.to_u64()] = ats.len().to_u32()
         numbers.push(number)
         rows.push(row.to_u32())
-        pace.push(Pace.of(shown.view()))
-        now.push(move shown)
-        before.push(move was)
-        seconds.push(at)
+        pace.push(Pace.of(look.view()))
+        ats.push(at)
+        ats_before.push(at_before)
+        looks.push(move look)
+        looks_before.push(move look_before)
+        seconds.push(runs)
         clocks.push(clock)
         off.push(hidden)
     }
     p.places = std.Cow.new(move places)
     p.numbers = std.Cow.new(move numbers)
     p.rows = std.Cow.new(move rows)
-    p.now = std.Cow.new(move now)
-    p.before = std.Cow.new(move before)
+    p.ats = std.Cow.new(move ats)
+    p.ats_before = std.Cow.new(move ats_before)
+    p.looks = move looks
+    p.looks_before = move looks_before
     p.seconds = std.Cow.new(move seconds)
     p.clocks = std.Cow.new(move clocks)
     p.pace = std.Cow.new(move pace)
@@ -248,33 +267,42 @@ fn Poses.driver_place(p: Poses, hint: u64, id: str) -> Option<u64> {
     p.place_of(who)
 }
 
-pub fn Poses.contains(p: Poses, id: str) -> bool { p.ref_of(id) is .Some(_) }
-
-pub fn Poses.get_view(p: Poses, id: str) -> Option<view ActorPose> {
+/// Where the pose of an actor lies, by its name
+pub fn Poses.find(p: Poses, id: str) -> Option<u64> {
     let .Some(who) = p.ref_of(id) else { return .None }
-    p.at(who)
+    p.place_of(who)
 }
 
-pub fn Poses.at(p: Poses, who: ActorId) -> Option<view ActorPose> {
+pub fn Poses.contains(p: Poses, id: str) -> bool { p.ref_of(id) is .Some(_) }
+
+pub fn Poses.get_view(p: Poses, id: str) -> Option<PoseView> from { p } {
+    let .Some(place) = p.find(id) else { return .None }
+    p.val_at_view(place)
+}
+
+pub fn Poses.at(p: Poses, who: ActorId) -> Option<PoseView> from { p } {
     let .Some(place) = p.place_of(who) else { return .None }
     p.val_at_view(place)
 }
 
 /// The pose at a place that there is
 @inline
-priv fn Poses.shown_at(p: Poses, place: u64) -> view ActorPose from { p } {
-    let rows: view Vec<std.Cow<ActorPose>> = p.now.view()
-    rows[place].view()
+fn Poses.shown_at(p: Poses, place: u64) -> PoseView from { p } {
+    let ats: view Vec<Presentation> = p.ats.view()
+    PoseView { at: ats[place], look: p.look_at(place) }
 }
 
-/// The row of a pose, for whoever keeps it over the ticks
-fn Poses.row_at(p: Poses, place: u64) -> std.Cow<ActorPose> { p.now.view()[place].clone() }
+@inline
+priv fn Poses.look_at(p: Poses, place: u64) -> view ActorLook from { p } {
+    let row: view std.Cow<ActorLook> = p.looks.at(place)
+    row.view()
+}
 
 // --- Going through all, or through those that changed
 
 /// How many actors have a pose
 @inline
-pub fn Poses.len(p: Poses) -> u64 { p.now.view().len() }
+pub fn Poses.len(p: Poses) -> u64 { p.ats.view().len() }
 
 @inline
 pub fn Poses.is_empty(p: Poses) -> bool { p.len() == 0u64 }
@@ -296,15 +324,14 @@ pub fn Poses.key_at(p: Poses, place: u64) -> Option<view str> {
     p.names.key_at(p.name_position(place))
 }
 
-pub fn Poses.val_at_view(p: Poses, place: u64) -> Option<view ActorPose> {
+pub fn Poses.val_at_view(p: Poses, place: u64) -> Option<PoseView> from { p } {
     if place >= p.len() { return .None }
     .Some(p.shown_at(place))
 }
 
 /// The same by name. Zero for an actor without a pose.
 pub fn Poses.clock_of(p: Poses, id: str) -> f32 {
-    let .Some(who) = p.ref_of(id) else { return 0.0f32 }
-    let .Some(place) = p.place_of(who) else { return 0.0f32 }
+    let .Some(place) = p.find(id) else { return 0.0f32 }
     p.seconds_at(place)
 }
 
@@ -316,18 +343,22 @@ pub fn Poses.seconds_at(p: Poses, place: u64) -> f32 {
 
 /// Whether this is still the pose of the tick before, but for its clock
 @inline
-priv fn Poses.stands(p: Poses, place: u64) -> bool { std.Cow.shares(p.now.view()[place], p.before.view()[place]) }
-
-/// How the actor was shown a tick before. What its clock said then is `seconds_before`.
-pub fn Poses.before_at(p: Poses, place: u64) -> Option<view ActorPose> {
-    if place >= p.len() { return .None }
-    let rows: view Vec<std.Cow<ActorPose>> = p.before.view()
-    .Some(rows[place].view())
+priv fn Poses.stands(p: Poses, place: u64) -> bool {
+    std.Cow.shares(p.looks.at(place), p.looks_before.at(place))
+        && (p.ats.shares(p.ats_before) || p.ats.view()[place].same_bits(p.ats_before.view()[place]))
 }
 
-/// The pose of the tick before, if somebody has written to it since. Otherwise it is the one of now.
+/// How the actor was shown a tick before. What its clock said then is `seconds_before`.
+pub fn Poses.before_at(p: Poses, place: u64) -> Option<PoseView> from { p } {
+    if place >= p.len() { return .None }
+    let ats: view Vec<Presentation> = p.ats_before.view()
+    let row: view std.Cow<ActorLook> = p.looks_before.at(place)
+    .Some(PoseView { at: ats[place], look: row.view() })
+}
+
+/// The pose of the tick before, if it was another one. Otherwise it is the one of now.
 @inline
-pub fn Poses.saved_before_at(p: Poses, place: u64) -> Option<view ActorPose> {
+pub fn Poses.saved_before_at(p: Poses, place: u64) -> Option<PoseView> from { p } {
     if place >= p.len() || p.stands(place) { return .None }
     p.before_at(place)
 }
@@ -343,9 +374,8 @@ fn Poses.clock_only(p: Poses, place: u64) -> bool {
 }
 
 /// How the actor was shown a tick before
-pub fn Poses.before_of(p: Poses, id: str) -> Option<view ActorPose> {
-    let .Some(who) = p.ref_of(id) else { return .None }
-    let .Some(place) = p.place_of(who) else { return .None }
+pub fn Poses.before_of(p: Poses, id: str) -> Option<PoseView> from { p } {
+    let .Some(place) = p.find(id) else { return .None }
     p.before_at(place)
 }
 
@@ -375,7 +405,7 @@ pub fn Poses.changed(p: Poses) -> [u32] { p.changed.view_of() }
 /// Then every place may belong to somebody else.
 pub fn Poses.reordered(p: Poses) -> bool { p.reordered }
 
-/// How often a pose was copied since the world began, for the tests
+/// How often a look was copied since the world began, for the tests
 pub fn Poses.copies(p: Poses) -> u64 { p.copies }
 
 /// Whether the body of the actor is switched off, so that it does not show whatever its pose says
@@ -393,17 +423,17 @@ priv fn Poses.mark(mut p: Poses, place: u64, how: u8) {
 /// pose the same as before, and yet the picture is not.
 priv fn Poses.mark_write(mut p: Poses, place: u64) { p.mark(place, if p.moved_on { WRITTEN } else { SURE }) }
 
-/// The pose at a place, to write to. Everybody else who has this row keeps it as it is.
-priv fn Poses.own(mut p: Poses, place: u64) -> [ActorPose] from { p } {
+/// What there is to see at a place, to write to. Everybody else who has this row keeps it as it is.
+priv fn Poses.own_look(mut p: Poses, place: u64) -> [ActorLook] from { p } {
     p.mark_write(place)
-    if !p.now.is_unique() || !p.now.view()[place].is_unique() { p.copies += 1u64 }
-    let rows = p.now.edit()
-    rows[0u64][place].edit()
+    if !p.looks.owns_row(place) || !p.looks.at(place).is_unique() { p.copies += 1u64 }
+    let row = p.looks.edit(place)
+    row[0u64].edit()
 }
 
-/// A pose was written. Its clock may run differently now.
+/// A look was written. Its clock may run differently now.
 priv fn Poses.keep_pace(mut p: Poses, place: u64) {
-    let pace = Pace.of(p.shown_at(place))
+    let pace = Pace.of(p.look_at(place))
     if p.pace.view()[place] == pace { return }
     let paces = p.pace.edit()
     paces[0u64][place] = pace
@@ -416,19 +446,19 @@ priv fn Poses.set_clock(mut p: Poses, place: u64, seconds: f32) {
 }
 
 /// Says that the actor was shown like this a tick ago, with this on its clock.
-fn Poses.set_before(mut p: Poses, place: u64, move pose: std.Cow<ActorPose>, seconds: f32) {
+fn Poses.set_before(mut p: Poses, place: u64, at: Presentation, move look: std.Cow<ActorLook>, seconds: f32) {
     p.mark(place, SURE)
-    let rows = p.before.edit()
-    rows[0u64][place] = move pose
+    let ats = p.ats_before.edit()
+    ats[0u64][place] = at
+    p.looks_before.set(place, move look)
     let clocks = p.clocks.edit()
     clocks[0u64][place] = seconds
 }
 
 /// The actor jumped to where it is now, so no picture blends the way there.
 fn Poses.jump(mut p: Poses, id: str) {
-    let .Some(who) = p.ref_of(id) else { return }
-    let .Some(place) = p.place_of(who) else { return }
-    p.set_before(place, p.row_at(place), p.seconds_at(place))
+    let .Some(place) = p.find(id) else { return }
+    p.set_before(place, p.ats.view()[place], p.looks.at(place).to_owned(), p.seconds_at(place))
 }
 
 /// Equal to the last bit. `==` takes -0 for 0, and the text of the state tells them apart.
@@ -438,12 +468,20 @@ fn same_bits(a: [f32], b: [f32]) -> bool {
     true
 }
 
+fn Presentation.same_bits(a: Presentation, b: Presentation) -> bool {
+    same_bits(a.translation, b.translation) && same_bits(a.rotation, b.rotation) && same_bits(a.scale, b.scale)
+}
+
+/// The actor at a place is there now.
+fn Poses.put_at(mut p: Poses, place: u64, at: Presentation) {
+    if p.ats.view()[place].same_bits(at) { return }
+    p.mark_write(place)
+    let ats = p.ats.edit()
+    ats[0u64][place] = at
+}
+
 priv fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation: [f32; 4]) {
-    let at = p.shown_at(place).at
-    if same_bits(at.translation, translation) && same_bits(at.rotation, rotation) { return }
-    let own = p.own(place)
-    own[0u64].at.translation = translation
-    own[0u64].at.rotation = rotation
+    p.put_at(place, Presentation { translation, rotation, scale: p.ats.view()[place].scale })
 }
 
 /// Puts an actor somewhere. An actor with a body is put where that is after the physics, whatever was
@@ -451,6 +489,13 @@ priv fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation
 pub fn Poses.place(mut p: Poses, who: ActorId, translation: [f32; 3], rotation: [f32; 4]) -> bool {
     let .Some(place) = p.place_of(who) else { return false }
     p.place_at(place, translation, rotation)
+    true
+}
+
+/// The same with its size
+pub fn Poses.put(mut p: Poses, who: ActorId, at: Presentation) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    p.put_at(place, at)
     true
 }
 
@@ -467,12 +512,12 @@ pub fn Poses.place_rows(mut p: Poses, rows: [PoseRow]) -> u32 {
 /// goes on, another one begins at its start.
 pub fn Poses.show(mut p: Poses, who: ActorId, visible: bool, clip: str) -> bool {
     let .Some(place) = p.place_of(who) else { return false }
-    let was = p.shown_at(place)
+    let was = p.look_at(place)
     let same = match was.clip { .Some(name) => name == clip, .None => clip.is_empty() }
     if same && was.visible == visible { return true }
     let rate = was.clip_rate()
     let seconds = p.seconds_at(place)
-    let own = p.own(place)
+    let own = p.own_look(place)
     own[0u64].visible = visible
     if !same {
         own[0u64].play(mut seconds, clip, rate)
@@ -482,17 +527,17 @@ pub fn Poses.show(mut p: Poses, who: ActorId, visible: bool, clip: str) -> bool 
     true
 }
 
-/// Everything else of a pose:
-/// `poses.edit(who, { mut pose: world.ActorPose => pose.opacity = 0.5f32 })`
-pub fn Poses.edit(mut p: Poses, who: ActorId, change: |mut ActorPose| -> ()) -> bool {
-    p.edit_clock(who, |mut pose: ActorPose, mut _: f32| -> () { change(mut pose) })
+/// Everything else there is to see:
+/// `poses.edit(who, { mut look: world.ActorLook => look.opacity = 0.5f32 })`
+pub fn Poses.edit(mut p: Poses, who: ActorId, change: |mut ActorLook| -> ()) -> bool {
+    p.edit_clock(who, |mut look: ActorLook, mut _: f32| -> () { change(mut look) })
 }
 
 /// The same with the clock of its clip
-pub fn Poses.edit_clock(mut p: Poses, who: ActorId, change: |mut ActorPose, mut f32| -> ()) -> bool {
+pub fn Poses.edit_clock(mut p: Poses, who: ActorId, change: |mut ActorLook, mut f32| -> ()) -> bool {
     let .Some(place) = p.place_of(who) else { return false }
     let seconds = p.seconds_at(place)
-    let own = p.own(place)
+    let own = p.own_look(place)
     change(mut own[0u64], mut seconds)
     p.set_clock(place, seconds)
     p.keep_pace(place)
@@ -508,17 +553,22 @@ pub fn Poses.touch(mut p: Poses, who: ActorId) -> bool {
 
 /// The whole pose of an actor that has one, and its clock
 fn Poses.replace_at(mut p: Poses, place: u64, move pose: ActorPose, seconds: f32) {
+    let ActorPose { at, look } = move pose
+    p.put_at(place, at)
+    p.replace_look_at(place, move look, seconds)
+}
+
+/// All there is to see of an actor that has a pose, and its clock
+fn Poses.replace_look_at(mut p: Poses, place: u64, move look: ActorLook, seconds: f32) {
     p.mark_write(place)
-    let rows = p.now.edit()
-    rows[0u64][place] = std.Cow.new(move pose)
+    p.looks.set(place, std.Cow.new(move look))
     p.set_clock(place, seconds)
     p.keep_pace(place)
 }
 
 /// The whole pose of an actor. Its clock goes on, and that of a new one begins at zero.
 pub fn Poses.set(mut p: Poses, id: str, move pose: ActorPose) {
-    let seconds = if p.ref_of(id) is .Some(who) && p.place_of(who) is .Some(place) { p.seconds_at(place) } else { 0.0f32 }
-    p.set_with_clock(id, move pose, seconds)
+    p.set_with_clock(id, move pose, p.clock_of(id))
 }
 
 /// The whole pose of an actor, and what its clock says. One that is new gets the next number, and was
@@ -535,17 +585,17 @@ pub fn Poses.set_with_clock(mut p: Poses, id: str, move pose: ActorPose, seconds
         lives[0u64].push(1u32)
         let _ = p.names.insert(id.clone(), index.to_u32())
     }
-    let row = std.Cow.new(move pose)
-    p.rearrange(index, .Some(Standing { now: row.clone(), before: move row, seconds, clock: seconds, off: false }))
+    p.rearrange(index, .Some(Standing.still(move pose, seconds)))
 }
 
 /// The poses of a run that goes on here with other actors: one of them as it was there.
 fn Poses.carry(mut p: Poses, place: u64, from: Poses, there: u64) {
-    let rows = p.now.edit()
-    rows[0u64][place] = from.row_at(there)
+    let ats = p.ats.edit()
+    ats[0u64][place] = from.ats.view()[there]
+    p.looks.set(place, from.looks.at(there).to_owned())
     p.set_clock(place, from.seconds_at(there))
     p.keep_pace(place)
-    p.set_before(place, from.before.view()[there].clone(), from.seconds_before(there))
+    p.set_before(place, from.ats_before.view()[there], from.looks_before.at(there).to_owned(), from.seconds_before(there))
 }
 
 /// The clock of an actor goes on here as it ran there.
@@ -571,7 +621,8 @@ priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<Standing>) {
     for _ in 0u64..p.actor_count() { standing.push(Option<Standing>.None) }
     for place in 0u64..p.len() {
         standing[p.numbers.view()[place].to_u64()] = .Some(Standing {
-            now: p.row_at(place), before: p.before.view()[place].clone(), off: p.is_off(place)
+            at: p.ats.view()[place], look: p.looks.at(place).to_owned()
+            at_before: p.ats_before.view()[place], look_before: p.looks_before.at(place).to_owned(), off: p.is_off(place)
             seconds: p.seconds_at(place), clock: p.seconds_before(place)
         })
     }
@@ -587,7 +638,8 @@ priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<Standing>) {
 pub fn Poses.begin_tick(mut p: Poses) { p.begin_with_locks(.None, false) }
 
 fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animation_locked: bool) {
-    p.before = p.now.clone()
+    p.ats_before = p.ats.clone()
+    p.looks_before = p.looks.clone()
     p.clocks = p.seconds.clone()
     p.moved_on = true
     if animation_locked { return }
@@ -601,7 +653,7 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
             continue
         }
         if pace.runs {
-            let own = p.own(place)
+            let own = p.own_look(place)
             own[0u64].advance_animation()
             p.keep_pace(place)
         }
@@ -636,7 +688,7 @@ fn Poses.jumped(mut p: Poses) {
 
 priv fn Poses.differs(p: Poses, place: u64) -> bool {
     let now = p.shown_at(place)
-    if (now.clip is .Some(_)) && p.seconds_at(place) != p.seconds_before(place) { return true }
+    if (now.look.clip is .Some(_)) && p.seconds_at(place) != p.seconds_before(place) { return true }
     match p.saved_before_at(place) { .Some(old) => !now.looks_like(old), .None => false }
 }
 

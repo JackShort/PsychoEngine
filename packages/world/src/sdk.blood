@@ -39,12 +39,29 @@ pub struct SdkActor {
     pub pool: Option<str>
     pub active: bool
     pub generation: u32
+    pub components: pe_codec.SortedMap<str>
+    pub bindings: Vec<BehaviorBinding>
+}
+
+/// Where the scripts find an actor, and whether it can be seen. Many change in every tick, so they lie
+/// apart from the rest of an actor, which seldom does.
+@derive(Copy, Eq, Show)
+pub struct ActorSpot {
     pub translation: [f32; 3]
     pub rotation: [f32; 4]
     pub scale: [f32; 3]
     pub visible: bool
-    pub components: pe_codec.SortedMap<str>
-    pub bindings: Vec<BehaviorBinding>
+}
+
+pub fn ActorSpot.of(at: Presentation, visible: bool) -> ActorSpot {
+    ActorSpot { translation: at.translation, rotation: at.rotation, scale: at.scale, visible }
+}
+
+@inline
+fn ActorSpot.put(mut s: ActorSpot, at: Presentation) {
+    s.translation = at.translation
+    s.rotation = at.rotation
+    s.scale = at.scale
 }
 
 pub fn SdkActor.clone_actor(a: SdkActor) -> SdkActor {
@@ -107,6 +124,8 @@ pub struct SdkStore {
     /// Retained copies of the store hold the same rows until one of them changes a row, which then
     /// becomes its own. Read with `actor`, write with `edit_actor`.
     actors: std.Cow<Vec<std.Cow<SdkActor>>>
+    /// Where each of them is. A copy of the store holds the same table until one is moved.
+    spots: std.Cow<Vec<ActorSpot>>
     recipients: u64 = 0u64
     pub timers: Vec<SdkTimer>
     pub inbox: Vec<SdkMessage>
@@ -118,6 +137,7 @@ pub fn SdkStore.new(world_id: str) -> SdkStore {
         scene_id: world_id.clone()
         world_id: world_id.clone()
         actors: std.Cow.new(Vec.new<std.Cow<SdkActor>>())
+        spots: std.Cow.new(Vec.new<ActorSpot>())
         timers: Vec.new<SdkTimer>()
         inbox: Vec.new<SdkMessage>()
         behaviors: Vec.new<BehaviorDef>()
@@ -143,6 +163,17 @@ pub fn SdkStore.edit_actor(mut s: SdkStore, i: u64) -> [SdkActor] from { s } {
     all[0u64][i].edit()
 }
 
+/// Where the scripts find an actor
+@inline
+pub fn SdkStore.spot(s: SdkStore, i: u64) -> ActorSpot { s.spots.view()[i] }
+
+/// The same to write to, as `[0]`
+@inline
+pub fn SdkStore.edit_spot(mut s: SdkStore, i: u64) -> [ActorSpot] from { s } {
+    let all = s.spots.edit()
+    all[0u64].slice_mut(i, i + 1u64)
+}
+
 pub fn SdkStore.find_actor(s: SdkStore, id: str) -> Option<u64> {
     for i in 0u64..s.actor_count() {
         if s.actor(i).id == id { return .Some(i) }
@@ -155,12 +186,13 @@ pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
     for i in 0u64..s.actor_count() {
         let a = s.actor(i)
         if a.active {
+            let at = s.spot(i)
             out.push(ActorView {
                 id: a.id.clone()
-                translation: a.translation
-                rotation: a.rotation
-                scale: a.scale
-                visible: a.visible
+                translation: at.translation
+                rotation: at.rotation
+                scale: at.scale
+                visible: at.visible
                 generation: a.generation
                 active: a.active
                 components: a.components.clone()
@@ -189,24 +221,33 @@ pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
     out
 }
 
-pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
+pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor, spot: ActorSpot) {
     if actor.active && actor.receives { s.recipients += 1u64 }
     let all = s.actors.edit()
     all[0u64].push(std.Cow.new(move actor))
+    let spots = s.spots.edit()
+    spots[0u64].push(spot)
 }
 
 /// The rows for a new store, which can take over those of another one as they are
 fn SdkStore.rows(s: SdkStore) -> [std.Cow<SdkActor>] from { s } { s.actors.view().view_of() }
 
-fn SdkStore.set_rows(mut s: SdkStore, move rows: Vec<std.Cow<SdkActor>>) {
+fn SdkStore.set_rows(mut s: SdkStore, move rows: Vec<std.Cow<SdkActor>>, move spots: Vec<ActorSpot>) {
+    assert rows.len() == spots.len()
     s.actors = std.Cow.new(move rows)
+    s.spots = std.Cow.new(move spots)
     s.recount_recipients()
 }
 
 fn SdkStore.forget_actors(mut s: SdkStore, gone: std.Set<str>) {
-    let all = s.actors.edit()
-    all[0u64].retain(|row: std.Cow<SdkActor>| -> bool { !gone.contains(row.view().id) })
-    s.recount_recipients()
+    let rows = Vec.with_capacity<std.Cow<SdkActor>>(s.actor_count())
+    let spots = Vec.with_capacity<ActorSpot>(s.actor_count())
+    for i in 0u64..s.actor_count() {
+        if gone.contains(s.actor(i).id) { continue }
+        rows.push(s.rows()[i].clone())
+        spots.push(s.spot(i))
+    }
+    s.set_rows(move rows, move spots)
 }
 
 /// Keep the live total on the same side of the tick transaction as the
@@ -222,10 +263,11 @@ fn SdkStore.set_active(mut s: SdkStore, i: u64, active: bool) {
 }
 
 /// Kinematic bodies and sleeping actors commonly have no motion to publish. Compare against the
-/// row itself because a script can have changed it independently of the previous physics pose.
+/// place itself because a script can have changed it independently of the previous physics pose.
 fn SdkStore.follow_body(mut s: SdkStore, i: u64, at: [f32; 3], turn: [f32; 4]) {
-    if same_bits(s.actor(i).translation, at) && same_bits(s.actor(i).rotation, turn) { return }
-    let own = s.edit_actor(i)
+    let was = s.spot(i)
+    if same_bits(was.translation, at) && same_bits(was.rotation, turn) { return }
+    let own = s.edit_spot(i)
     own[0u64].translation = at
     own[0u64].rotation = turn
 }
@@ -318,6 +360,7 @@ pub fn SdkStore.append_snapshot_json(s: SdkStore, mut jb: JsonBuf) {
     for i in 0u64..s.actor_count() {
         if i > 0u64 { jb.push_byte(44u8) }
         let a = s.actor(i)
+        let at = s.spot(i)
         jb.push_raw("{\"id\":")
         jb.push_str(a.id)
         jb.push_raw(",\"active\":")
@@ -325,11 +368,11 @@ pub fn SdkStore.append_snapshot_json(s: SdkStore, mut jb: JsonBuf) {
         jb.push_raw(",\"generation\":")
         jb.push_u64(a.generation.to_u64())
         jb.push_raw(",\"translation\":")
-        jb.push_f32_3(a.translation)
+        jb.push_f32_3(at.translation)
         jb.push_raw(",\"rotation\":")
-        jb.push_f32_4(a.rotation)
+        jb.push_f32_4(at.rotation)
         jb.push_raw(",\"visible\":")
-        jb.push_bool(a.visible)
+        jb.push_bool(at.visible)
         jb.push_raw(",\"components\":{")
         for ci in 0u64..a.components.len() {
             if ci > 0u64 { jb.push_byte(44u8) }

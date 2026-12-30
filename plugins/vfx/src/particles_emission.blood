@@ -762,8 +762,8 @@ priv fn emission_blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 /// Applies actor emitter overrides (`rate`, `color`, `scale`) directly from a borrowed
-/// `ActorPose`, avoiding both `ActorPose` cloning and redundant color string allocation.
-priv fn EmissionSite.apply_pose_settings(mut site: EmissionSite, p: world.ActorPose) -> world.BirthScale {
+/// `ActorLook`, avoiding both its copy and redundant color string allocation.
+priv fn EmissionSite.apply_pose_settings(mut site: EmissionSite, p: world.ActorLook) -> world.BirthScale {
     if p.emitter is .Some(eb) {
         let e = eb.view()
         site.source.rate = e.rate
@@ -779,7 +779,7 @@ priv fn EmissionSite.apply_pose_settings(mut site: EmissionSite, p: world.ActorP
 /// (`plugins/vfx/src/particles/emission.rs::Site::settings`, `d92fbb4fe`).
 pub fn EmissionSite.settings(mut site: EmissionSite, pose: Option<world.ActorPose>) -> world.BirthScale {
     match pose {
-        .Some(p) => site.apply_pose_settings(p)
+        .Some(p) => site.apply_pose_settings(p.look)
         .None => world.BirthScale {}
     }
 }
@@ -787,7 +787,7 @@ pub fn EmissionSite.settings(mut site: EmissionSite, pose: Option<world.ActorPos
 priv fn EmissionSite.apply_dormant(
     mut site: EmissionSite,
     trail: world.EmitterTrail,
-    p: world.ActorPose,
+    p: world.ActorLook,
     disabled: bool,
     enabled: bool,
     now: f64,
@@ -820,15 +820,15 @@ pub fn EmissionSite.dormant(
     if !(row.previous_place is .None) { return false }
     let .Some(cp) = row.current_place else { return false }
     let .Some(p) = state.play.poses.val_at_view(cp) else { return false }
-    if !(p.staged is .None) { return false }
+    if !(p.look.staged is .None) { return false }
     match row.trail {
         .None => false
         .Book { index } => match book.trail(index) {
-            .Some(trail) => site.apply_dormant(trail, p, row.disabled, enabled, now)
+            .Some(trail) => site.apply_dormant(trail, p.look, row.disabled, enabled, now)
             .None => false
         }
         .Map { index } => match emitter_trails.val_at_view(index) {
-            .Some(trail) => site.apply_dormant(trail, p, row.disabled, enabled, now)
+            .Some(trail) => site.apply_dormant(trail, p.look, row.disabled, enabled, now)
             .None => false
         }
     }
@@ -866,7 +866,7 @@ pub fn EmissionSite.appearance(
 ) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
     if row.current_place is .Some(cp) {
         if state.play.poses.val_at_view(cp) is .Some(p) {
-            let prev_view: view world.ActorPose = match row.previous_place {
+            let prev_view = match row.previous_place {
                 .Some(pp) => match state.play.poses.before_at(pp) {
                     .Some(prev) => prev
                     .None => p
@@ -877,32 +877,32 @@ pub fn EmissionSite.appearance(
             // themselves always come from the current tick, even when hidden.
             // Let blending handle zero scalars too, to preserve the sign of zero.
             let resting = prev_view.at.translation == p.at.translation
-                && prev_view.tint == p.tint
-                && prev_view.emission == p.emission
-                && prev_view.opacity == p.opacity
-                && p.emission > 0.0f32
-                && p.opacity > 0.0f32
+                && prev_view.look.tint == p.look.tint
+                && prev_view.look.emission == p.look.emission
+                && prev_view.look.opacity == p.look.opacity
+                && p.look.emission > 0.0f32
+                && p.look.opacity > 0.0f32
                 && std.f32.is_finite(alpha)
-            let (trans, tint, em, op) = if alpha >= 1.0f32 || prev_view.visible != p.visible || resting {
-                (p.at.translation, p.tint, p.emission, p.opacity)
+            let (trans, tint, em, op) = if alpha >= 1.0f32 || prev_view.look.visible != p.look.visible || resting {
+                (p.at.translation, p.look.tint, p.look.emission, p.look.opacity)
             } else {
                 let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
                 if t >= 1.0f32 {
-                    (p.at.translation, p.tint, p.emission, p.opacity)
+                    (p.at.translation, p.look.tint, p.look.emission, p.look.opacity)
                 } else {
                     (
                         emission_blend3(prev_view.at.translation, p.at.translation, t),
-                        emission_blend3(prev_view.tint, p.tint, t),
-                        prev_view.emission + (p.emission - prev_view.emission) * t,
-                        prev_view.opacity + (p.opacity - prev_view.opacity) * t,
+                        emission_blend3(prev_view.look.tint, p.look.tint, t),
+                        prev_view.look.emission + (p.look.emission - prev_view.look.emission) * t,
+                        prev_view.look.opacity + (p.look.opacity - prev_view.look.opacity) * t,
                     )
                 }
             }
-            let scale = site.apply_pose_settings(p)
+            let scale = site.apply_pose_settings(p.look)
             let base_color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
             let base_opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
             // Hiding stops the drawing only. The emitter carries on out of sight.
-            site.enabled = enabled && !row.disabled && p.visible
+            site.enabled = enabled && !row.disabled && p.look.visible
             let pos = pe_math.Vec3.from_array(trans)
             let tint_em = pe_math.Vec3.from_array(tint).scale(em)
             let color = pe_math.vec3(base_color.x * tint_em.x, base_color.y * tint_em.y, base_color.z * tint_em.z)
@@ -916,11 +916,11 @@ pub fn EmissionSite.appearance(
     if !site.mount.direct {
         if state.presentation(site.mount.root, alpha) is .Some(ep) {
             // Hiding stops the drawing only. The emitter carries on out of sight.
-            site.enabled = site.enabled && ep.visible
+            site.enabled = site.enabled && ep.look.visible
             pos = site.mount.model(ep).w_axis.truncate()
-            let tint_em = pe_math.Vec3.from_array(ep.tint).scale(ep.emission)
+            let tint_em = pe_math.Vec3.from_array(ep.look.tint).scale(ep.look.emission)
             color = pe_math.vec3(color.x * tint_em.x, color.y * tint_em.y, color.z * tint_em.z)
-            opacity = opacity * ep.opacity
+            opacity = opacity * ep.look.opacity
         }
     }
     (pos, color, opacity, world.BirthScale {})
@@ -939,9 +939,9 @@ pub fn StatefulEmissionSite.appearance(
 ) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
     if !(row.trail is .None) && (row.previous_place is .None) {
         if row.current_place is .Some(cp) {
-            if state.play.poses.val_at_view(cp) is .Some(p) && (p.staged is .None) {
-                let scale = s.site.apply_pose_settings(p)
-                s.site.enabled = enabled && !row.disabled && p.visible
+            if state.play.poses.val_at_view(cp) is .Some(p) && (p.look.staged is .None) {
+                let scale = s.site.apply_pose_settings(p.look)
+                s.site.enabled = enabled && !row.disabled && p.look.visible
                 return (pe_math.Vec3.from_array(p.at.translation), pe_math.Vec3.zero(), 0.0f32, scale)
             }
         }

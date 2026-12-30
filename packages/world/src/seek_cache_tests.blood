@@ -13,10 +13,9 @@ priv fn cache_roster() -> Result<Run<StillModule, NoPlugins>, str> {
             })
         }
         sdk.register_actor(SdkActor {
-            id: id.clone(), pool: .None, active: true, generation: 1u32, visible: true
-            translation: [0.0f32; 3], rotation: IDENTITY_QUAT, scale: [1.0f32; 3]
+            id: id.clone(), pool: .None, active: true, generation: 1u32
             components: pe_codec.SortedMap.new<str>(), bindings: move binds
-        })
+        }, ActorSpot { translation: [0.0f32; 3], rotation: IDENTITY_QUAT, scale: [1.0f32; 3], visible: true })
         names.push(move id)
         if i == 2u64 { poses.push(.Some(ActorPose.new(Presentation.default()))) }
         else { poses.push(.None) }
@@ -31,10 +30,12 @@ test "seek cache owns edits independently of the journal and shares the actors t
     let .Ok(run) = cache_roster() else { assert false; return }
     run.cache.push(run.cache_point())
     assert run.cache[0u64].state.play.sdk.actors.shares(run.state.play.sdk.actors)
-    assert run.cache[0u64].state.play.poses.now.shares(run.state.play.poses.now)
-    let own = run.state.play.sdk.edit_actor(1u64)
+    assert run.cache[0u64].state.play.sdk.spots.shares(run.state.play.sdk.spots)
+    assert run.cache[0u64].state.play.poses.ats.shares(run.state.play.poses.ats)
+    assert run.cache[0u64].state.play.poses.looks.shares_row(run.state.play.poses.looks, 0u64)
+    let own = run.state.play.sdk.edit_spot(1u64)
     own[0u64].translation[2u64] = -0.0f32
-    let own = run.state.play.sdk.edit_actor(2u64)
+    let own = run.state.play.sdk.edit_spot(2u64)
     own[0u64].scale[1u64] = 1.2f32
     let own = run.state.play.sdk.edit_actor(3u64)
     own[0u64].bindings[0u64].initial_state_json = "3"
@@ -42,25 +43,26 @@ test "seek cache owns edits independently of the journal and shares the actors t
     own[0u64].pool = .Some("lantern")
     let own = run.state.play.sdk.edit_actor(5u64)
     own[0u64].generation = 11u32
-    let own = run.state.play.sdk.edit_actor(6u64)
+    let own = run.state.play.sdk.edit_spot(6u64)
     own[0u64].visible = false
     let own = run.state.play.sdk.edit_actor(7u64)
     own[0u64].active = false
     let own = run.state.play.sdk.edit_actor(8u64)
     let _ = own[0u64].components.insert("extra", "8")
-    let own = run.state.play.sdk.edit_actor(9u64)
+    let own = run.state.play.sdk.edit_spot(9u64)
     own[0u64].rotation[1u64] = 0.61f32
     run.state.tick = 120u32
     let full = run.save_snapshot()
     assert full.state.play.sdk.actor_count() == 96u64
     assert full.state.play.poses.actor_count() == 96u64
     run.cache.push(run.cache_point())
-    // Both points hold the same rows but for the nine actors that were written to
+    // Both points hold the same rows but for the five actors that were written to. The four that only
+    // moved or were hidden cost none.
     let own_rows = 0u64
     for i in 0u64..96u64 {
         if !run.cache[1u64].state.play.sdk.actors.view()[i].shares(run.cache[0u64].state.play.sdk.actors.view()[i]) { own_rows += 1u64 }
     }
-    assert own_rows == 9u64
+    assert own_rows == 5u64
     let cloned = run.cache[1u64].clone_point()
     run.cache.clear()
     run.cache.push(move cloned)
@@ -68,7 +70,7 @@ test "seek cache owns edits independently of the journal and shares the actors t
     run.state.play.poses = Poses.new()
     assert run.restore_cached(0u64) is .Ok(_)
     assert run.digest() == full.digest
-    assert run.state.play.sdk.actor(1u64).translation[2u64].to_bits() == 2147483648u32
+    assert run.state.play.sdk.spot(1u64).translation[2u64].to_bits() == 2147483648u32
     assert run.state.play.sdk.actor(3u64).bindings[0u64].initial_state_json == "3"
     assert run.state.play.poses.id_of("actor_2") == .Some(ActorId { index: 2u32, generation: 1u32 })
     let own = run.state.play.sdk.edit_actor(3u64)
@@ -82,19 +84,21 @@ test "seek cache owns edits independently of the journal and shares the actors t
 
 test "seek cache keeps dense rosters, actor generations, streamed placements and resized tables" {
     let .Ok(run) = cache_roster() else { assert false; return }
-    for i in 0u64..62u64 { let own = run.state.play.sdk.edit_actor(i); own[0u64].visible = false }
+    for i in 0u64..62u64 { let own = run.state.play.sdk.edit_spot(i); own[0u64].visible = false }
     run.state.play.poses.begin_life(15u64, 9u32)
     let own = run.state.play.sdk.edit_actor(15u64)
     own[0u64].generation = 9u32
     run.cache.push(run.cache_point())
     let list = run.state.play.sdk.actors.edit()
     list[0u64].truncate(82u64)
+    let spots = run.state.play.sdk.spots.edit()
+    spots[0u64].truncate(82u64)
     run.state.play.poses.set("other", ActorPose.new(Presentation.default()))
     run.cache.push(run.cache_point())
     run.state.play.sdk = SdkStore.new("stage")
     assert run.restore_cached(0u64) is .Ok(_)
     assert run.state.play.sdk.actor_count() == 96u64
-    assert !run.state.play.sdk.actor(61u64).visible
+    assert !run.state.play.sdk.spot(61u64).visible
     assert run.state.play.poses.id_of("actor_15") == .Some(ActorId { index: 15u32, generation: 9u32 })
     assert run.state.play.poses.id_of("other") is .None
     assert run.restore_cached(1u64) is .Ok(_)
@@ -108,16 +112,16 @@ test "seek cache keeps clocks and poses with all that belongs to them, whatever 
     for i in 0u64..96u64 {
         let pose = ActorPose.new(Presentation.default())
         pose.at.translation = [i.to_f32(), -0.0f32, 2.0f32]
-        pose.sort_offset = -0.0f32
-        pose.visible = i % 7u64 != 0u64
-        pose.wetness_direct = .Some(true)
-        pose.layer_blend_offset = .Some(-0.0f32)
-        pose.tint = [1.0f32, 0.2f32, 0.3f32]
-        pose.clip = .Some("walk")
-        if i == 1u64 { pose.set_light(.Some(LightSpec.default())) }
-        if i == 5u64 { pose.set_animation(.Some(Animation {})) }
-        if i == 90u64 { pose.set_emitter(.Some(ActorEmission { color: "#112233", rate: 14.0f32, size: 1.2f32 })) }
-        if i == 47u64 { pose.set_billboard(.Some(Billboard { roll: 0.2f32 })) }
+        pose.look.sort_offset = -0.0f32
+        pose.look.visible = i % 7u64 != 0u64
+        pose.look.wetness_direct = .Some(true)
+        pose.look.layer_blend_offset = .Some(-0.0f32)
+        pose.look.tint = [1.0f32, 0.2f32, 0.3f32]
+        pose.look.clip = .Some("walk")
+        if i == 1u64 { pose.look.set_light(.Some(LightSpec.default())) }
+        if i == 5u64 { pose.look.set_animation(.Some(Animation {})) }
+        if i == 90u64 { pose.look.set_emitter(.Some(ActorEmission { color: "#112233", rate: 14.0f32, size: 1.2f32 })) }
+        if i == 47u64 { pose.look.set_billboard(.Some(Billboard { roll: 0.2f32 })) }
         names.push("actor_${i + 100u64}")
         rows.push(.Some(move pose))
     }
@@ -125,7 +129,7 @@ test "seek cache keeps clocks and poses with all that belongs to them, whatever 
     arc.poses = Poses.of(move names, move rows)
     for i in 0u32..96u32 {
         let who = ActorId { index: i, generation: 1u32 }
-        assert arc.poses.edit_clock(who, |mut _: ActorPose, mut seconds: f32| -> () { seconds = i.to_f32() * 0.1f32 })
+        assert arc.poses.edit_clock(who, |mut _: ActorLook, mut seconds: f32| -> () { seconds = i.to_f32() * 0.1f32 })
     }
     let .Ok(run) = Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), StillModule.new(), "seek") else { assert false; return }
     run.state.play.poses.begin_tick()
@@ -138,7 +142,7 @@ test "seek cache keeps clocks and poses with all that belongs to them, whatever 
     let before = run.state.play.poses.clone()
     run.cache.push(run.cache_point())
     for i in 0u32..36u32 {
-        assert run.state.play.poses.edit(ActorId { index: i, generation: 1u32 }, { mut pose: ActorPose => pose.set_animation(.Some(Animation {})) })
+        assert run.state.play.poses.edit(ActorId { index: i, generation: 1u32 }, { mut pose: ActorLook => pose.set_animation(.Some(Animation {})) })
     }
     run.cache.push(run.cache_point())
     for _ in 0u64..2u64 {
@@ -154,12 +158,12 @@ test "seek cache keeps clocks and poses with all that belongs to them, whatever 
             assert (actual.saved_before_at(j) is .Some(_)) == (before.saved_before_at(j) is .Some(_))
             assert actual.seconds_at(j).to_bits() == before.seconds_at(j).to_bits()
             assert actual.seconds_before(j).to_bits() == before.seconds_before(j).to_bits()
-            assert now.sort_offset.to_bits() == (-0.0f32).to_bits()
+            assert now.look.sort_offset.to_bits() == (-0.0f32).to_bits()
             assert restored.at.translation[1u64].to_bits() == (-0.0f32).to_bits()
-            assert now.layer_blend_offset is .Some(x) && x.to_bits() == (-0.0f32).to_bits()
+            assert now.look.layer_blend_offset is .Some(x) && x.to_bits() == (-0.0f32).to_bits()
         }
         assert run.restore_cached(1u64) is .Ok(_)
-        assert run.state.play.poses.get_view("actor_100") is .Some(p) && p.animation is .Some(_)
+        assert run.state.play.poses.get_view("actor_100") is .Some(p) && p.look.animation is .Some(_)
     }
 }
 
@@ -214,6 +218,9 @@ test "player visible SDK order is independent of scene, pool, and binding storag
     let list = run.state.play.sdk.actors.edit()
     list[0u64].swap(1u64, 3u64)
     list[0u64].swap(9u64, 10u64)
+    let spots = run.state.play.sdk.spots.edit()
+    spots[0u64].swap(1u64, 3u64)
+    spots[0u64].swap(9u64, 10u64)
     assert run.seen() == seen && run.digest() == digest
     run.state.play.sdk.schedule_timer("actor_3", "early", "on", 120u32, 0u32, "{}")
     assert run.seen() == seen && run.digest() != digest

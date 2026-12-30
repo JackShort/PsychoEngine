@@ -225,7 +225,7 @@ test "more changes of one actor in a tick are one, and the last value counts" {
     assert run.state.play.wishes.actor_count() == 1u64
     assert run.step() is .Ok(_) && run.state.play.wishes.actor_count() == 0u64
     let .Some(pose) = run.state.play.poses.get_view("crate") else { assert false; return }
-    assert pose.tint == [1.0f32, 0.0f32, 0.0f32] && pose.opacity == 0.5f32
+    assert pose.look.tint == [1.0f32, 0.0f32, 0.0f32] && pose.look.opacity == 0.5f32
 }
 
 test "a billboard preserves the simulated pose and clears explicitly" {
@@ -251,13 +251,13 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let .Some(pose) = run.state.presentation("crate", 0.5f32) else { assert false; return }
     assert pose.at.translation[0u64] == 2.0f32 && pose.at.translation[2u64] == 4.0f32
     assert pose.at.scale == [1.5f32, 1.5f32, 1.5f32]
-    let .Some(bb_b) = pose.billboard else { assert false; return }
+    let .Some(bb_b) = pose.look.billboard else { assert false; return }
     let bb = bb_b.get()
     assert bb.anchor == 0.2f32 && bb.roll == -0.3f32
         && bb.clearance == 2.0f32 && bb.sort_center == 0.5f32 && bb.sort_clearance == .Some(3.0f32)
 
     let jb = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut jb, pose, run.state.play.shown_seconds("crate", 0.5f32))
+    push_actor_pose_json(mut jb, pose.seen(), run.state.play.shown_seconds("crate", 0.5f32))
     let saved = jb.into_str()
     assert saved.contains("\"billboard\":")
     let parsed_v = std.json.Value.parse(saved) catch { _ => { assert false; return } }
@@ -266,9 +266,9 @@ pub fn step(state: str, input: str) -> Result<str, str> {
 
     assert run.step() is .Ok(_)
     let .Some(cleared) = run.state.presentation("crate", 1.0f32) else { assert false; return }
-    assert cleared.billboard is .None
+    assert cleared.look.billboard is .None
     let jb2 = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut jb2, cleared, run.state.play.shown_seconds("crate", 1.0f32))
+    push_actor_pose_json(mut jb2, cleared.seen(), run.state.play.shown_seconds("crate", 1.0f32))
     assert !jb2.into_str().contains("billboard")
 
     // Invalid billboard payloads must be rejected deterministically.
@@ -310,16 +310,16 @@ test "a picture shows every actor as a search for it does" {
             rotation: IDENTITY_QUAT
             scale: [1.0f32, 1.0f32, 1.0f32]
         })
-        p.roughness = .Some(0.25f32)
-        if i == 6u64 { p.visible = false }
+        p.look.roughness = .Some(0.25f32)
+        if i == 6u64 { p.look.visible = false }
         run.state.play.poses.set("n${i}", p.clone_pose())
         // n4 is new in this tick; n5 was hidden in the tick before and became visible now.
         if i != 4u64 {
             let prev = p.clone_pose()
             prev.at.translation[2u64] += 1.0f32
-            prev.visible = i != 5u64
+            prev.look.visible = i != 5u64
             if run.state.play.poses.ref_of("n${i}") is .Some(who) && run.state.play.poses.place_of(who) is .Some(pl) {
-                run.state.play.poses.set_before(pl, std.Cow.new(move prev), 0.0f32)
+                run.state.play.poses.set_before(pl, prev.at, std.Cow.new(move prev.look), 0.0f32)
             }
         }
     }
@@ -358,7 +358,7 @@ test "a picture shows every actor as a search for it does" {
                 let .Some(s) = seen else { assert false; return }
                 let .Some(f) = found else { assert false; return }
                 let expected_hidden = ActorPose.new(f.at)
-                expected_hidden.visible = false
+                expected_hidden.look.visible = false
                 assert s.looks_like(expected_hidden)
                 continue
             }
@@ -397,7 +397,7 @@ test "a picture shows every actor as a search for it does" {
         assert shown.hidden(run.state.play, "missing") is .None
         // A disabled body still supplies its interpolated display fields.
         let .Some(disabled) = shown.get(run.state.play, "n1") else { assert false; return }
-        assert !disabled.visible && disabled.roughness == .Some(0.25f32)
+        assert !disabled.look.visible && disabled.look.roughness == .Some(0.25f32)
         assert disabled.at.translation[2u64] == 2.0f32 - pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
         let .Some(n5) = shown.get(run.state.play, "n5") else { assert false; return }
         assert n5.at.translation[2u64] == 5.0f32
@@ -512,14 +512,14 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let at_two = run.digest()
     let .Some(pose) = run.state.presentation("flare", 0.5f32) else { assert false; return }
     assert pose.at.translation == [2.0f32, 3.0f32, 4.0f32] && pose.at.scale == [1.5f32; 3]
-    let .Some(bb_b) = pose.billboard else { assert false; return }
+    let .Some(bb_b) = pose.look.billboard else { assert false; return }
     let bb = bb_b.get()
     assert bb.axis == .Some([0.0f32, 2.0f32, 1.0f32]) && bb.sort_clearance == .Some(3.0f32)
-    let .Some(light_b) = pose.light else { assert false; return }
+    let .Some(light_b) = pose.look.light else { assert false; return }
     let light = light_b.view()
     assert light.flicker == .Some(FlickerSpec { amount: 0.375f32, rate: 7.0f32, sway: 0.125f32 })
     let jb = JsonBuf.with_capacity(512u64)
-    push_actor_pose_json(mut jb, pose, run.state.play.shown_seconds("flare", 0.5f32))
+    push_actor_pose_json(mut jb, pose.seen(), run.state.play.shown_seconds("flare", 0.5f32))
     let record = std.json.Value.parse(jb.into_str()) catch { _ => { assert false; return } }
     let .Some(b) = record.get_view("billboard") else { assert false; return }
     let .Some(l) = record.get_view("light") else { assert false; return }
@@ -529,18 +529,50 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     assert run.step() is .Ok(_)
     let at_three = run.digest()
     let .Some(clear) = run.state.presentation("flare", 1.0f32) else { assert false; return }
-    assert clear.billboard is .None && clear.light is .Some(lamp) && lamp.view().flicker is .None && lamp.view().lumens == 999.0f32
+    assert clear.look.billboard is .None && clear.look.light is .Some(lamp) && lamp.view().flicker is .None && lamp.view().lumens == 999.0f32
     assert run.seek(0u32) is .Ok(_)
     assert run.seek(2u32) == .Ok(at_two)
     let .Some(replayed) = run.state.presentation("flare", 0.5f32) else { assert false; return }
-    assert replayed.billboard_value() == .Some(bb) && replayed.light is .Some(lamp) && lamp.view().flicker == light.flicker
+    assert replayed.look.billboard_value() == .Some(bb) && replayed.look.light is .Some(lamp) && lamp.view().flicker == light.flicker
     assert run.seek(3u32) == .Ok(at_three)
 }
 
 /// What an edit does to a pose, whose clock is no matter here
 priv fn changed(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
     let seconds = 0.0f32
-    p.change(mut seconds, c)
+    c.move_to(mut p.at)?
+    if !p.at.is_valid() { return .Err("invalid place") }
+    p.look.change(mut seconds, c)
+}
+
+test "a change that only moves an actor leaves its look to the last bit" {
+    let .Ok(run) = changes_run() else { assert false; return }
+    let .Some(place) = run.state.play.poses.find("crate") else { assert false; return }
+    let .Some(actor) = run.state.play.actor_index("crate") else { assert false; return }
+    let kept = run.state.play.poses.clone()
+    let move_it = ActorChange.none()
+    move_it.translation = .Some([2.0f32, 3.0f32, 4.0f32])
+    assert !move_it.changes_look()
+    assert run.state.play.change_actor(actor, move_it) is .Ok(_)
+    assert run.state.play.poses.shown_at(place).at.translation == [2.0f32, 3.0f32, 4.0f32]
+    assert run.state.play.sdk.spot(actor).translation == [2.0f32, 3.0f32, 4.0f32]
+    assert kept.looks.at(place).shares(run.state.play.poses.looks.at(place))
+
+    let paint_it = ActorChange.none()
+    paint_it.opacity = .Some(0.5f32)
+    assert paint_it.changes_look()
+    assert run.state.play.change_actor(actor, paint_it) is .Ok(_)
+    assert !kept.looks.at(place).shares(run.state.play.poses.looks.at(place))
+
+    // A wrong place is refused with and without a new look, and leaves both as they were
+    for both in [false, true] {
+        let wrong = ActorChange.none()
+        wrong.scale = .Some([0.0f32, 1.0f32, 1.0f32])
+        if both { wrong.opacity = .Some(0.25f32) }
+        assert run.state.play.change_actor(actor, wrong) == .Err("invalid dynamic transform, material or animation value")
+        assert run.state.play.poses.shown_at(place).look.opacity == 0.5f32
+        assert run.state.play.poses.shown_at(place).at.translation == [2.0f32, 3.0f32, 4.0f32]
+    }
 }
 
 test "an axial billboard preserves its anchor and direction across save and restore" {
@@ -551,7 +583,7 @@ test "an axial billboard preserves its anchor and direction across save and rest
     let pose = ActorPose.new(Presentation.default())
     assert changed(mut pose, patch) is .Ok(_)
     let text = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut text, pose, 0.0f32)
+    push_actor_pose_json(mut text, pose.seen(), 0.0f32)
     let value = std.json.Value.parse(text.into_str()) catch { _ => std.json.Value.Null }
     let .Some(saved) = value.get_view("billboard") else { assert false; return }
     assert Billboard.from_value(saved.to_owned()) == .Ok(b)
@@ -564,36 +596,36 @@ test "an axial billboard preserves its anchor and direction across save and rest
 
 test "a light edit can set, preserve and clear flicker" {
     let p = ActorPose.new(Presentation.default())
-    p.set_light(.Some(LightSpec.default()))
+    p.look.set_light(.Some(LightSpec.default()))
     let edit = ActorChange.none()
     edit.light_json = .Some(r#"{"flicker":{"amount":0.4,"rate":9,"sway":0.23}}"#)
     assert changed(mut p, edit) is .Ok(_)
     let expected = FlickerSpec { amount: 0.4f32, rate: 9.0f32, sway: 0.23f32 }
-    assert p.light is .Some(lamp) && lamp.view().flicker == .Some(expected)
+    assert p.look.light is .Some(lamp) && lamp.view().flicker == .Some(expected)
     edit.light_json = .Some(r#"{"lumens":1600}"#)
     assert changed(mut p, edit) is .Ok(_)
-    assert p.light is .Some(next) && next.view().flicker == .Some(expected) && next.view().lumens == 1600.0f32
+    assert p.look.light is .Some(next) && next.view().flicker == .Some(expected) && next.view().lumens == 1600.0f32
     for invalid in [
         r#"{"amount":1.1,"rate":1}"#, r#"{"amount":0.5}"#, r#"{"amount":0.4,"rate":0}"#,
         r#"{"amount":0.4,"rate":2,"sway":20}"#, r#"{"amount":1,"rate":1,"extra":1}"#, "true"
     ] {
         edit.light_json = .Some("{\"lumens\":2,\"flicker\":${invalid}}")
         assert changed(mut p, edit) is .Err(_)
-        assert p.light is .Some(old) && old.view().flicker == .Some(expected) && old.view().lumens == 1600.0f32
+        assert p.look.light is .Some(old) && old.view().flicker == .Some(expected) && old.view().lumens == 1600.0f32
     }
     edit.light_json = .Some(r#"{"flicker":null}"#)
     assert changed(mut p, edit) is .Ok(_)
-    assert p.light is .Some(quiet) && quiet.view().flicker is .None
+    assert p.look.light is .Some(quiet) && quiet.view().flicker is .None
     let text = JsonBuf.with_capacity(256u64)
-    push_actor_pose_json(mut text, p, 0.0f32)
+    push_actor_pose_json(mut text, p.seen(), 0.0f32)
     assert !text.into_str().contains("flicker")
 }
 
 test "compact script light and emitter numbers agree with complete edits" {
     for token in ["0", "-0.0", "3.5e-30", "2.99999988079071044921875", "12345.12345678", "100000", "-1", "null", "true", "1e300", "01", "3,4"] {
         let p = ActorPose.new(Presentation.default())
-        p.set_light(.Some(LightSpec.default()))
-        p.set_emitter(.Some(ActorEmission { color: "#112233", rate: 40.0f32, size: 1.5f32 }))
+        p.look.set_light(.Some(LightSpec.default()))
+        p.look.set_emitter(.Some(ActorEmission { color: "#112233", rate: 40.0f32, size: 1.5f32 }))
         let q = p.clone_pose()
         let edit = ActorChange.none()
         edit.light_json = .Some("{\"lumens\":${token}}")
@@ -602,11 +634,11 @@ test "compact script light and emitter numbers agree with complete edits" {
         other.light_json = .Some("{ \"lumens\":${token} }")
         other.emitter_json = .Some("{ \"rate\":${token} }")
         assert changed(mut p, edit) == changed(mut q, other)
-        let .Some(lb) = p.light else { assert false; return }
-        let .Some(mb) = q.light else { assert false; return }
+        let .Some(lb) = p.look.light else { assert false; return }
+        let .Some(mb) = q.look.light else { assert false; return }
         assert std.f32.to_bits(lb.view().lumens) == std.f32.to_bits(mb.view().lumens)
-        let .Some(eb) = p.emitter else { assert false; return }
-        let .Some(db) = q.emitter else { assert false; return }
+        let .Some(eb) = p.look.emitter else { assert false; return }
+        let .Some(db) = q.look.emitter else { assert false; return }
         let (e, d) = (eb.view(), db.view())
         assert std.f32.to_bits(e.rate) == std.f32.to_bits(d.rate) && e.color == d.color && e.size == d.size
     }
@@ -629,32 +661,32 @@ test "numeric effect rows preserve the last representation, validate and clone" 
     let light = LightSpec.default()
     light.source = .Some(.Sphere { radius: 0.1f32 })
     light.radius = 1.0f32
-    p.set_light(.Some(move light))
+    p.look.set_light(.Some(move light))
     edit.emitter_rate = .Some(100000.0f32)
     assert changed(mut p, edit) == .Err("missing Emitter component")
-    p.set_emitter(.Some(ActorEmission { color: "#112233", rate: 2.0f32, size: 1.5f32 }))
+    p.look.set_emitter(.Some(ActorEmission { color: "#112233", rate: 2.0f32, size: 1.5f32 }))
     let general = ActorChange.none()
     general.light_json = .Some(r#"{"lumens":9}"#)
     general.emitter_json = .Some(r#"{"rate":11}"#)
     let changes = general.clone_change()
     changes.take_over(edit.clone_change())
     assert changed(mut p, changes) is .Ok(_)
-    assert p.light is .Some(l) && l.view().lumens == 23.5f32 && l.view().source is .Some(.Sphere { .. })
-    assert p.emitter is .Some(e) && e.view().rate == 100000.0f32 && e.view().size == 1.5f32
+    assert p.look.light is .Some(l) && l.view().lumens == 23.5f32 && l.view().source is .Some(.Sphere { .. })
+    assert p.look.emitter is .Some(e) && e.view().rate == 100000.0f32 && e.view().size == 1.5f32
     changes.take_over(move general)
     assert changed(mut p, changes) is .Ok(_)
-    assert p.light is .Some(l) && l.view().lumens == 9.0f32
-    assert p.emitter is .Some(e) && e.view().rate == 11.0f32
+    assert p.look.light is .Some(l) && l.view().lumens == 9.0f32
+    assert p.look.emitter is .Some(e) && e.view().rate == 11.0f32
     for bad in [-1.0f32, std.f32.NAN, std.f32.INFINITY] {
         edit.light_lumens = .Some(bad)
         assert changed(mut p, edit) is .Err(_)
-        assert p.light is .Some(l) && l.view().lumens == 9.0f32
+        assert p.look.light is .Some(l) && l.view().lumens == 9.0f32
     }
     edit.light_lumens = .None
     for bad in [-1.0f32, 100001.0f32, std.f32.NAN, std.f32.INFINITY] {
         edit.emitter_rate = .Some(bad)
         assert changed(mut p, edit) is .Err(_)
-        assert p.emitter is .Some(e) && e.view().rate == 11.0f32
+        assert p.look.emitter is .Some(e) && e.view().rate == 11.0f32
     }
 }
 
@@ -693,13 +725,15 @@ test "simulation budget recipient totals survive activation, rollback and roster
     slot.id = "guest"
     slot.active = false
     slot.pool = .Some("guests")
-    run.state.play.sdk.register_actor(move slot)
+    run.state.play.sdk.register_actor(move slot, run.state.play.sdk.spot(crate))
     let last = run.state.play.sdk.actor_count() - 1u64
     assert run.state.play.sdk.recipients == before
     run.state.play.sdk.set_active(last, true)
     assert run.state.play.sdk.recipients == before + 1u64
     let list = run.state.play.sdk.actors.edit()
     list[0u64].truncate(last)
+    let spots = run.state.play.sdk.spots.edit()
+    spots[0u64].truncate(last)
     run.state.play.sdk.recount_recipients()
     assert run.state.play.sdk.recipients == before
 }

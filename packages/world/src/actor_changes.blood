@@ -314,20 +314,15 @@ pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Resu
         let (wt, wq, ws) = compose_world_pose(pp, local)
         let is_snap = eff_snap.contains(cid)
         let moved = false
-        let child_now: Option<ActorPose> = match a.poses.get_view(cid) { .Some(cp) => .Some(cp.clone_pose()), .None => .None }
-        if child_now is .Some(cp) {
-            moved = cp.at.translation != wt || cp.at.rotation != wq || cp.at.scale != ws
-            cp.at.translation = wt
-            cp.at.rotation = wq
-            cp.at.scale = ws
-            if !cp.is_valid() { return .Err("actors.${cid}: invalid propagated transform") }
-            a.poses.set(cid, move cp)
+        let next = Presentation { translation: wt, rotation: wq, scale: ws }
+        if a.poses.find(cid) is .Some(place) {
+            moved = a.poses.shown_at(place).at != next
+            if !next.is_valid() { return .Err("actors.${cid}: invalid propagated transform") }
+            a.poses.put_at(place, next)
         }
         if a.actor_index(cid) is .Some(ai) {
-            let own = a.sdk.edit_actor(ai)
-            own[0u64].translation = wt
-            own[0u64].rotation = wq
-            own[0u64].scale = ws
+            let own = a.sdk.edit_spot(ai)
+            own[0u64].put(next)
         }
         let (has_body, bplace) = a.physics.find_body(cid)
         if has_body {
@@ -371,21 +366,14 @@ pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
         } else if a.locals.get_view(cid) is .Some(lt) {
             let local = Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
             let (wt, wq, ws) = compose_world_pose(pp, local)
-            let child_now: Option<ActorPose> = match a.poses.get_view(cid) { .Some(cp) => .Some(cp.clone_pose()), .None => .None }
-            if child_now is .Some(cp) {
-                if cp.at.translation != wt || cp.at.rotation != wq || cp.at.scale != ws {
-                    cp.at.translation = wt
-                    cp.at.rotation = wq
-                    cp.at.scale = ws
-                    if !cp.is_valid() { return .Err("actors.${cid}: invalid hierarchy transform") }
-                    a.poses.set(cid, move cp)
-                }
+            let next = Presentation { translation: wt, rotation: wq, scale: ws }
+            if a.poses.find(cid) is .Some(place) && a.poses.shown_at(place).at != next {
+                if !next.is_valid() { return .Err("actors.${cid}: invalid hierarchy transform") }
+                a.poses.put_at(place, next)
             }
             if a.actor_index(cid) is .Some(ai) {
-                let own = a.sdk.edit_actor(ai)
-                own[0u64].translation = wt
-                own[0u64].rotation = wq
-                own[0u64].scale = ws
+                let own = a.sdk.edit_spot(ai)
+                own[0u64].put(next)
             }
         }
     }
@@ -421,31 +409,27 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [
 
     let .Some(row) = a.poses.driver_place(actor, id) else { return .Err("unknown driver ${id}") }
     let .Some(shown) = a.poses.val_at_view(row) else { return .Err("unknown driver ${id}") }
-    let pose = shown.to_owned()
-    let seconds = a.poses.seconds_at(row)
-    if parented {
-        let pose_change = c.clone_change()
-        pose_change.translation = .None
-        pose_change.rotation = .None
-        pose_change.scale = .None
-        pose.change(mut seconds, pose_change)?
-    } else {
-        pose.change(mut seconds, c)?
-    }
-    if !expressions.is_empty() { pose.apply_expressions(expressions)? }
+    let at: Presentation = shown.at
+    // Whoever has a parent stands where its local place says
+    if !parented { c.move_to(mut at)? }
+    let visible = shown.look.visible
+    if c.changes_look() || !expressions.is_empty() {
+        let look = shown.look.to_owned()
+        let seconds = a.poses.seconds_at(row)
+        look.change(mut seconds, c)?
+        if !at.is_valid() { return .Err(INVALID_CHANGE) }
+        if !expressions.is_empty() { look.apply_expressions(expressions)? }
+        visible = look.visible
+        a.poses.replace_look_at(row, move look, seconds)
+    } else if !at.is_valid() { return .Err(INVALID_CHANGE) }
     if c.materials_json is .Some(mj) {
         apply_actor_materials_json(mut a.runtime, id, mj)?
     }
-    let at = pose.at
-    let visible = pose.visible
-    a.poses.replace_at(row, move pose, seconds)
+    a.poses.put_at(row, at)
 
     // The scripts read places from here
-    let own = a.sdk.edit_actor(actor)
-    own[0u64].translation = at.translation
-    own[0u64].rotation = at.rotation
-    own[0u64].scale = at.scale
-    own[0u64].visible = visible
+    let own = a.sdk.edit_spot(actor)
+    own[0u64] = ActorSpot.of(at, visible)
 
     // Build optional mass properties patch
     let has_mass_edit = !(c.mass_properties is .None) || !(c.mass is .None) || !(c.inertia is .None)
@@ -483,17 +467,33 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [
     .Ok(())
 }
 
-/// How it looks after a change, and what the clock of its clip says. Nothing of a wrong one is taken by
-/// whoever drops the pose then.
-fn ActorPose.change(mut p: ActorPose, mut seconds: f32, c: ActorChange) -> Result<(), str> {
+priv const INVALID_CHANGE: str = "invalid dynamic transform, material or animation value"
+
+/// Where it is after a change. Whether anything can be there is asked by `Presentation.is_valid`.
+fn ActorChange.move_to(c: ActorChange, mut at: Presentation) -> Result<(), str> {
     if c.rotation is .Some(r) {
         let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
         if !q.is_finite() || q.length_squared() < 0.000001f32 { return .Err("degenerate quaternion") }
         let unit = q.normalize()
-        p.at.rotation = [unit.x, unit.y, unit.z, unit.w]
+        at.rotation = [unit.x, unit.y, unit.z, unit.w]
     }
-    if c.translation is .Some(v) { p.at.translation = v }
-    if c.scale is .Some(v) { p.at.scale = v }
+    if c.translation is .Some(v) { at.translation = v }
+    if c.scale is .Some(v) { at.scale = v }
+    .Ok(())
+}
+
+/// Whether anything of it is about what there is to see of the actor. Most changes only move one.
+fn ActorChange.changes_look(c: ActorChange) -> bool {
+    !(c.visible is .None && c.section_mask is .None && c.tint is .None && c.emission is .None
+        && c.opacity is .None && c.sort_offset is .None && c.billboard is .None && c.roughness is .None
+        && c.metallic is .None && c.wetness is .None && c.wetness_direct is .None && c.layer_blend is .None
+        && c.layer_blend_offset is .None && c.clip is .None && c.seconds is .None && c.animation_json is .None
+        && c.light_json is .None && c.light_lumens is .None && c.emitter_json is .None && c.emitter_rate is .None)
+}
+
+/// How it looks after a change, and what the clock of its clip says. Nothing of a wrong one is taken by
+/// whoever drops the look then.
+fn ActorLook.change(mut p: ActorLook, mut seconds: f32, c: ActorChange) -> Result<(), str> {
     if c.tint is .Some(v) { p.tint = v }
     if c.layer_blend is .Some(.Some(_)) && c.layer_blend_offset is .Some(.Some(_)) {
         return .Err("cannot set both layerBlend and layerBlendOffset in the same change")
@@ -552,7 +552,7 @@ fn ActorPose.change(mut p: ActorPose, mut seconds: f32, c: ActorChange) -> Resul
     if c.opacity is .Some(v) { p.opacity = v }
     if p.billboard is .Some(bb) { bb.view().validate()? }
     let clock_fits = seconds >= 0.0f32 && seconds <= 1000000.0f32
-    if !clock_fits || !p.is_valid() { return .Err("invalid dynamic transform, material or animation value") }
+    if !clock_fits || !p.is_valid() { return .Err(INVALID_CHANGE) }
     .Ok(())
 }
 
@@ -567,7 +567,7 @@ priv fn scalar_edit(raw: str, prefix: str) -> Option<f32> {
     .Some(x)
 }
 
-priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
+priv fn apply_light_edit_json(mut p: ActorLook, json_text: str) -> Result<(), str> {
     let .Some(l0_b) = p.light else { return .Err("missing Light component") }
     let l0 = l0_b.view()
     // Inherited area lights also check their radius and spot constraints.
@@ -607,7 +607,7 @@ priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), st
     .Ok(())
 }
 
-priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
+priv fn apply_emitter_edit_json(mut p: ActorLook, json_text: str) -> Result<(), str> {
     let .Some(e0_b) = p.emitter else { return .Err("missing Emitter component") }
     if scalar_edit(json_text, r#"{"rate":"#) is .Some(x) && x >= 0.0f32 && x <= 100000.0f32 {
         if p.emitter.take() is .Some(eb) {
@@ -770,18 +770,22 @@ priv fn is_share(v: Option<f32>) -> bool {
     match v { .Some(x) => x >= 0.0f32 && x <= 1.0f32, .None => true }
 }
 
-priv fn ActorPose.is_valid(p: ActorPose) -> bool {
-    let r = p.at.rotation
+/// Whether something can be there
+fn Presentation.is_valid(at: Presentation) -> bool {
+    let r = at.rotation
     let long = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).length_squared()
+    within3(at.translation, -100000.0f32, 100000.0f32) && within3(at.scale, 0.0001f32, 1000.0f32)
+        && long >= 0.999f32 && long <= 1.001f32
+}
+
+fn ActorLook.is_valid(p: ActorLook) -> bool {
     let clip_fits = match p.clip { .Some(c) => c.len() <= MAX_CLIP_NAME, .None => true }
     let offset_fits = match p.layer_blend_offset { .Some(x) => x >= -1.0f32 && x <= 1.0f32, .None => true }
     let billboard_fits = match p.billboard { .Some(bb) => bb.view().is_valid(), .None => true }
-    within3(p.at.translation, -100000.0f32, 100000.0f32) && within3(p.at.scale, 0.0001f32, 1000.0f32)
-        && within3(p.tint, 0.0f32, 64.0f32)
+    within3(p.tint, 0.0f32, 64.0f32)
         && p.emission >= 0.0f32 && p.emission <= 10000.0f32
         && p.opacity >= 0.0f32 && p.opacity <= 1.0f32
         && p.sort_offset >= -MAX_SORT_OFFSET && p.sort_offset <= MAX_SORT_OFFSET
         && is_share(p.roughness) && is_share(p.metallic) && is_share(p.wetness) && is_share(p.layer_blend) && offset_fits
-        && billboard_fits
-        && long >= 0.999f32 && long <= 1.001f32 && clip_fits
+        && billboard_fits && clip_fits
 }

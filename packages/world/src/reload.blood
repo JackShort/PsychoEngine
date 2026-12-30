@@ -125,7 +125,7 @@ pub fn moved_entities(old: Project, new: Project) -> std.Set<str> {
 priv fn live_actor_pose(play: Arcade, entity: Entity) -> Option<Presentation> {
     let pose_opt: Option<Presentation> = match play.poses.id_of(entity.id) {
         .Some(who) => {
-            let act = play.sdk.actor(who.index.to_u64())
+            let act = play.sdk.spot(who.index.to_u64())
             .Some(Presentation { translation: act.translation, rotation: act.rotation, scale: act.scale })
         }
         .None => .None
@@ -307,21 +307,18 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
 
     // Those that go on are the same rows. One that was moved is put where the project has it now.
     let next_actors = Vec.with_capacity<std.Cow<SdkActor>>(fresh_play.sdk.actor_count())
+    let next_spots = Vec.with_capacity<ActorSpot>(fresh_play.sdk.actor_count())
     for i in 0u64..fresh_play.sdk.actor_count() {
         let id = fresh_play.sdk.actor(i).id
         let live = if pose_mode == .Authored { Option<ActorId>.None } else { r.state.play.poses.id_of(id) }
         let .Some(who) = live else {
             next_actors.push(fresh_play.sdk.rows()[i].clone())
+            next_spots.push(fresh_play.sdk.spot(i))
             continue
         }
-        let row = r.state.play.sdk.rows()[who.index.to_u64()].clone()
-        if moved.contains(id) {
-            let own = row.edit()
-            own[0u64].translation = fresh_play.sdk.actor(i).translation
-            own[0u64].rotation = fresh_play.sdk.actor(i).rotation
-            own[0u64].scale = fresh_play.sdk.actor(i).scale
-        }
-        next_actors.push(move row)
+        let spot = r.state.play.sdk.spot(who.index.to_u64())
+        next_spots.push(if moved.contains(id) { ActorSpot { visible: spot.visible, ..fresh_play.sdk.spot(i) } } else { spot })
+        next_actors.push(r.state.play.sdk.rows()[who.index.to_u64()].clone())
     }
 
     let relit = match r.template { .Some(old) => relit_entities(old, effective), .None => std.Set.new<str>() }
@@ -342,7 +339,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
             let .Some(fresh_pose) = fresh_play.poses.val_at_view(place) else { continue }
             let pose = cur.clone_pose()
             if is_moved { pose.at = fresh_pose.at }
-            if relit.contains(id) { pose.light = fresh_pose.light.clone() }
+            if relit.contains(id) { pose.look.light = fresh_pose.look.light.clone() }
             next_poses.replace_at(place, move pose, r.state.play.poses.seconds_at(there))
             if is_moved { next_poses.jump(id) }
         }
@@ -387,7 +384,7 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet + std.Storable>(
     r.state.play.progress.most = fresh_play.progress.most
     r.state.play.weather = fresh_play.weather
     r.state.play.runtime.weather_set = fresh_play.runtime.weather_set
-    r.state.play.sdk.set_rows(move next_actors)
+    r.state.play.sdk.set_rows(move next_actors, move next_spots)
     next_poses.jumped()
     r.state.play.poses = move next_poses
     r.state.play.locals = move next_locals

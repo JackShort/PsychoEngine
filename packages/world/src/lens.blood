@@ -332,12 +332,25 @@ fn push_billboard_json(mut jb: JsonBuf, b: Billboard) {
     jb.push_byte(125u8)
 }
 
-/// How an actor is shown: its place, and what its animation and the script make of it.
-/// How long `clip` has been running stands beside it in `Poses`, for it changes every tick and the
-/// rest does not. (`Pose` is the one of a body.) What few actors have (`light`, `emitter`, `animation`,
-/// `staged`, `billboard`) is shared, 8 bytes each when absent, so an ordinary actor pays 176 B inline
-/// instead of 1.3 KB.
+/// How an actor is shown: its place, and what its animation and the script make of it. (`Pose` is the
+/// one of a body.) This is a pose of its own, for whoever makes or changes one. `Poses` keeps the
+/// places and the looks of all actors apart and hands out a `PoseView`.
 pub struct ActorPose {
+    pub at: Presentation
+    pub look: ActorLook
+}
+
+/// The pose of an actor where it lies in `Poses`, which copies nothing
+pub struct PoseView {
+    pub at: view Presentation
+    pub look: view ActorLook
+}
+
+/// What there is to see of an actor, wherever it is.
+/// How long `clip` has been running stands beside it in `Poses`, for it changes every tick and the
+/// rest does not. What few actors have (`light`, `emitter`, `animation`, `staged`, `billboard`) is
+/// shared, 8 bytes each when absent, so an ordinary actor pays 136 B inline instead of 1.3 KB.
+pub struct ActorLook {
     /// As its lamp shines now
     pub light: Option<std.Cow<LightSpec>> = .None
     /// As its emitter gives off particles now
@@ -349,7 +362,6 @@ pub struct ActorPose {
     /// Optional camera-facing billboard override (drawn pose only).
     pub billboard: Option<std.Cow<Billboard>> = .None
     pub clip: Option<str>
-    pub at: Presentation
     pub tint: [f32; 3]
     pub emission: f32
     pub opacity: f32
@@ -369,9 +381,11 @@ pub struct ActorPose {
 
 priv const ALL_SECTIONS: u32 = 4294967295u32
 
-pub fn ActorPose.new(at: Presentation) -> ActorPose {
-    ActorPose {
-        at: at
+pub fn ActorPose.new(at: Presentation) -> ActorPose { ActorPose { at, look: ActorLook.new() } }
+
+/// It can be seen, and is as its model says.
+pub fn ActorLook.new() -> ActorLook {
+    ActorLook {
         visible: true
         clip: .None
         tint: [1.0f32, 1.0f32, 1.0f32]
@@ -391,7 +405,14 @@ pub fn ActorPose.new(at: Presentation) -> ActorPose {
 
 pub fn ActorPose.clone_pose(p: ActorPose) -> ActorPose { p.clone() }
 
-pub fn ActorPose.set_light(mut p: ActorPose, move light: Option<LightSpec>) {
+/// The same as the table hands one out, for whatever only looks at it
+@inline
+pub fn ActorPose.seen(p: ActorPose) -> PoseView from { p } { PoseView { at: p.at, look: p.look } }
+
+/// A copy of its own
+pub fn PoseView.clone_pose(p: PoseView) -> ActorPose { ActorPose { at: p.at, look: p.look.to_owned() } }
+
+pub fn ActorLook.set_light(mut p: ActorLook, move light: Option<LightSpec>) {
     match move light {
         .Some(v) => match p.light.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.light = .Some(move bx) }
@@ -401,7 +422,7 @@ pub fn ActorPose.set_light(mut p: ActorPose, move light: Option<LightSpec>) {
     }
 }
 
-pub fn ActorPose.set_emitter(mut p: ActorPose, move emitter: Option<ActorEmission>) {
+pub fn ActorLook.set_emitter(mut p: ActorLook, move emitter: Option<ActorEmission>) {
     match move emitter {
         .Some(v) => match p.emitter.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.emitter = .Some(move bx) }
@@ -411,7 +432,7 @@ pub fn ActorPose.set_emitter(mut p: ActorPose, move emitter: Option<ActorEmissio
     }
 }
 
-pub fn ActorPose.set_animation(mut p: ActorPose, move animation: Option<Animation>) {
+pub fn ActorLook.set_animation(mut p: ActorLook, move animation: Option<Animation>) {
     match move animation {
         .Some(v) => match p.animation.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.animation = .Some(move bx) }
@@ -421,7 +442,7 @@ pub fn ActorPose.set_animation(mut p: ActorPose, move animation: Option<Animatio
     }
 }
 
-pub fn ActorPose.set_staged(mut p: ActorPose, move staged: Option<StagedPose>) {
+pub fn ActorLook.set_staged(mut p: ActorLook, move staged: Option<StagedPose>) {
     match move staged {
         .Some(v) => match p.staged.take() {
             .Some(b) => { let bx = move b; bx.set(move v); p.staged = .Some(move bx) }
@@ -431,7 +452,7 @@ pub fn ActorPose.set_staged(mut p: ActorPose, move staged: Option<StagedPose>) {
     }
 }
 
-pub fn ActorPose.set_billboard(mut p: ActorPose, billboard: Option<Billboard>) {
+pub fn ActorLook.set_billboard(mut p: ActorLook, billboard: Option<Billboard>) {
     match billboard {
         .Some(v) => match p.billboard.take() {
             .Some(b) => { let bx = move b; bx.set(v); p.billboard = .Some(move bx) }
@@ -441,7 +462,7 @@ pub fn ActorPose.set_billboard(mut p: ActorPose, billboard: Option<Billboard>) {
     }
 }
 
-pub fn ActorPose.billboard_value(p: ActorPose) -> Option<Billboard> {
+pub fn ActorLook.billboard_value(p: ActorLook) -> Option<Billboard> {
     match p.billboard {
         .Some(b) => .Some(b.get())
         .None => .None
@@ -456,7 +477,7 @@ priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
 }
 
 @cold
-priv fn push_actor_pose_head_optional(mut jb: JsonBuf, p: ActorPose) {
+priv fn push_actor_pose_head_optional(mut jb: JsonBuf, p: ActorLook) {
     if p.light is .Some(lb) {
         jb.push_raw("\"light\":")
         push_light_json(mut jb, lb.view())
@@ -487,17 +508,18 @@ priv fn push_actor_pose_billboard(mut jb: JsonBuf, b: Billboard) {
 
 /// `seconds` stands beside the pose, since that of the tick before has its clock elsewhere (`Poses`).
 @inline(never)
-fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32, slots: Option<view ActorMaterialSlots> = .None) {
+fn push_actor_pose_json(mut jb: JsonBuf, pose: PoseView, seconds: f32, slots: Option<view ActorMaterialSlots> = .None) {
+    let p: view ActorLook = pose.look
     jb.push_byte(123u8)
     if p.light is .Some(_) || p.emitter is .Some(_) || p.animation is .Some(_) || p.staged is .Some(_) {
         push_actor_pose_head_optional(mut jb, p)
     }
     jb.push_raw("\"translation\":")
-    jb.push_f32_3(p.at.translation)
+    jb.push_f32_3(pose.at.translation)
     jb.push_raw(",\"rotation\":")
-    jb.push_f32_4(p.at.rotation)
+    jb.push_f32_4(pose.at.rotation)
     jb.push_raw(",\"scale\":")
-    jb.push_f32_3(p.at.scale)
+    jb.push_f32_3(pose.at.scale)
     jb.push_raw(",\"visible\":")
     jb.push_bool(p.visible)
     if p.section_mask != ALL_SECTIONS {
@@ -533,14 +555,18 @@ fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32, slots: Opti
 }
 
 /// Whether both look the same, whatever their clocks say
-fn ActorPose.looks_like(p: ActorPose, o: ActorPose) -> bool {
-    p.at == o.at && p.visible == o.visible && p.clip == o.clip && p.tint == o.tint && p.emission == o.emission
+fn PoseView.looks_like(p: PoseView, o: PoseView) -> bool { p.at == o.at && p.look.looks_like(o.look) }
+
+fn ActorLook.looks_like(p: ActorLook, o: ActorLook) -> bool {
+    p.visible == o.visible && p.clip == o.clip && p.tint == o.tint && p.emission == o.emission
         && p.opacity == o.opacity && p.section_mask == o.section_mask && p.sort_offset == o.sort_offset
         && p.billboard == o.billboard
         && p.roughness == o.roughness && p.metallic == o.metallic && p.wetness == o.wetness
         && p.wetness_direct == o.wetness_direct && p.layer_blend == o.layer_blend && p.layer_blend_offset == o.layer_blend_offset
         && same_boxed_light(p.light, o.light) && p.emitter == o.emitter && p.animation == o.animation && p.staged == o.staged
 }
+
+fn ActorPose.looks_like(p: ActorPose, o: ActorPose) -> bool { p.seen().looks_like(o.seen()) }
 
 /// What rests keeps its exact value, which blending could change in its last bit.
 priv fn resting3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { if a == b { b } else { blend3(a, b, t) } }
@@ -553,9 +579,31 @@ priv fn mixed_set(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
 /// How an actor is shown `t` of the way from `old`, whose clock says `old_seconds`, to now
 /// (`Presentation::sample`). Clones only fields that carry over: light and animation interpolation
 /// already produce fresh copies.
-fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> ActorPose {
+fn PoseView.sample(p: PoseView, old: PoseView, old_seconds: f32, t: f32) -> ActorPose {
+    let look = p.look.sample(old.look, old_seconds, t)
+    if t >= 1.0f32 || p.look.visible != old.look.visible { return ActorPose { at: p.at, look } }
+    ActorPose { at: p.at.sample(old.at, t), look }
+}
+
+/// The place `t` of the way from `old`
+fn Presentation.sample(p: Presentation, old: Presentation, t: f32) -> Presentation {
+    let rotation = p.rotation
+    if old.rotation != p.rotation {
+        let (a, b) = (old.rotation, p.rotation)
+        let turned = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
+            .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
+        rotation = [turned.x, turned.y, turned.z, turned.w]
+    }
+    Presentation {
+        translation: resting3(old.translation, p.translation, t)
+        rotation: rotation
+        scale: resting3(old.scale, p.scale, t)
+    }
+}
+
+fn ActorLook.sample(p: ActorLook, old: ActorLook, old_seconds: f32, t: f32) -> ActorLook {
     if t >= 1.0f32 || p.visible != old.visible {
-        let out = p.clone_pose()
+        let out = p.clone()
         out.stage(.None, 1.0f32)
         return out
     }
@@ -565,23 +613,11 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
     } else {
         .None
     }
-    let rotation = p.at.rotation
-    if old.at.rotation != p.at.rotation {
-        let (a, b) = (old.at.rotation, p.at.rotation)
-        let turned = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
-            .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
-        rotation = [turned.x, turned.y, turned.z, turned.w]
-    }
-    let out = ActorPose {
+    let out = ActorLook {
         light: move light
         emitter: p.emitter.clone()
         animation: match Animation.between(p, old, old_seconds, t) { .Some(a) => .Some(std.Cow.new(move a)), .None => .None }
         staged: p.staged.clone()
-        at: Presentation {
-            translation: resting3(old.at.translation, p.at.translation, t)
-            rotation: rotation
-            scale: resting3(old.at.scale, p.at.scale, t)
-        }
         visible: p.visible
         clip: p.clip.clone()
         tint: resting3(old.tint, p.tint, t)
@@ -603,7 +639,7 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
 
 /// What the clock of its clip says `t` of the way from `old_seconds` to `seconds`. A clip that began in
 /// this tick, or a gait that jumped to another sample of the very same clip, has no way to there.
-fn ActorPose.clock_between(p: ActorPose, seconds: f32, old: ActorPose, old_seconds: f32, t: f32) -> f32 {
+fn ActorLook.clock_between(p: ActorLook, seconds: f32, old: ActorLook, old_seconds: f32, t: f32) -> f32 {
     if t >= 1.0f32 || p.visible != old.visible || p.clip != old.clip || seconds < old_seconds { return seconds }
     if p.animation is .Some(ab) && ab.view().locomotion is .Some(gait) && gait.jumped { return seconds }
     old_seconds + (seconds - old_seconds) * t
@@ -642,14 +678,14 @@ test "a gait can jump forward within one clip without playing the skipped part" 
     let before = ActorPose.new(Presentation {
         translation: [1.0f32, 2.0f32, 3.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32]
     })
-    before.clip = .Some("walk")
+    before.look.clip = .Some("walk")
     let now = before.clone_pose()
     now.at.translation[0u64] = 3.0f32
-    now.set_animation(.Some(Animation { locomotion: .Some(Locomotion { jumped: true }) }))
+    now.look.set_animation(.Some(Animation { locomotion: .Some(Locomotion { jumped: true }) }))
     for t in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
-        assert now.clock_between(2.25f32, before, 0.25f32, t) == 2.25f32
-        assert now.sample_root(before, 0.25f32, t, true).at.translation[0u64] == 1.0f32 + 2.0f32 * t
+        assert now.look.clock_between(2.25f32, before.look, 0.25f32, t) == 2.25f32
+        assert now.seen().sample_root(before.seen(), 0.25f32, t, true).at.translation[0u64] == 1.0f32 + 2.0f32 * t
     }
-    now.set_animation(.Some(Animation { locomotion: .Some(Locomotion {}) }))
-    assert now.clock_between(2.25f32, before, 0.25f32, 0.5f32) == 1.25f32
+    now.look.set_animation(.Some(Animation { locomotion: .Some(Locomotion {}) }))
+    assert now.look.clock_between(2.25f32, before.look, 0.25f32, 0.5f32) == 1.25f32
 }

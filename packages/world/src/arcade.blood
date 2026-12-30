@@ -351,7 +351,7 @@ pub fn Shown.find(s: Shown, a: Arcade, id: str, from: u64) -> Option<u64> {
 /// An actor that was already hidden often stays hidden. Its last placement still matters,
 /// but there is no reason to build a whole pose. Disabled physics bodies still need sampling
 /// for their interpolated pose.
-pub fn Shown.hidden(mut s: Shown, a: Arcade, id: str) -> Option<view ActorPose> {
+pub fn Shown.hidden(mut s: Shown, a: Arcade, id: str) -> Option<PoseView> from { a } {
     let hint = 18446744073709551615u64
     s.hidden_at(a, id, mut hint)
 }
@@ -370,11 +370,11 @@ priv fn Shown.locate(s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<u64>
     .Some(at)
 }
 
-pub fn Shown.hidden_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<view ActorPose> {
+pub fn Shown.hidden_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<PoseView> from { a } {
     let .Some(at) = s.locate(a, id, mut hint) else { return .None }
     let row = s.rows[at]
     let .Some(p) = a.poses.val_at_view(row.place) else { return .None }
-    if p.visible { return .None }
+    if p.look.visible { return .None }
     s.next = at + 1u64
     .Some(p)
 }
@@ -391,9 +391,9 @@ pub fn Shown.get_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<A
     let row = s.rows[at]
     let .Some(current) = a.poses.val_at_view(row.place) else { return .None }
     // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
-    if !current.visible {
+    if !current.look.visible {
         let hidden = ActorPose.new(current.at)
-        hidden.visible = false
+        hidden.look.visible = false
         return .Some(move hidden)
     }
     a.root_with_enabled(row.place, s.alpha, row.enabled)
@@ -401,15 +401,15 @@ pub fn Shown.get_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<A
 
 /// Samples an actor's root pose without requesting fracture piece joints
 /// (`origin/main:crates/world/src/arcade.rs::Presentation::sample_root`, `a2fcfd164`).
-pub fn ActorPose.sample_root(
-    p: ActorPose,
-    previous: ActorPose,
+pub fn PoseView.sample_root(
+    p: PoseView,
+    previous: PoseView,
     old_seconds: f32,
     alpha: f32,
     enabled: bool,
 ) -> ActorPose {
     let pose = p.sample(previous, old_seconds, alpha)
-    pose.visible = pose.visible && enabled
+    pose.look.visible = pose.look.visible && enabled
     pose
 }
 
@@ -431,7 +431,7 @@ pub fn Shown.get_into<M: GameplayModule, P: PluginSet + PluginServices>(
     mut s: Shown, r: Run<M, P>, id: str, mut out: ShownPieces,
 ) -> Option<ActorPose> {
     let .Some(root) = s.get(r.state.play, id) else { out.clear(); return .None }
-    if r.state.play.poses.get_view(id) is .Some(actor) && actor.visible {
+    if r.state.play.poses.get_view(id) is .Some(actor) && actor.look.visible {
         let _ = r.pieces_into(id, s.alpha, mut out)
     } else { out.clear() }
     .Some(move root)
@@ -441,7 +441,7 @@ pub fn Shown.get_into<M: GameplayModule, P: PluginSet + PluginServices>(
 pub fn Arcade.is_shown(a: Arcade, place: u64) -> bool {
     let .Some(pose) = a.poses.val_at_view(place) else { return false }
     let .Some(id) = a.poses.key_at(place) else { return false }
-    if !pose.visible { return false }
+    if !pose.look.visible { return false }
     match a.physics.find_body_present(id) {
         .Some(at) => a.physics.entries[at].view().pose.enabled
         .None => true
@@ -458,9 +458,9 @@ priv fn Arcade.root_with_enabled(a: Arcade, place: u64, clamped_alpha: f32, enab
 /// games keep more actors ready than they show. There is nothing to tell of those but their place.
 pub fn Arcade.shown(a: Arcade, place: u64, alpha: f32) -> Option<ActorPose> {
     let .Some(pose) = a.poses.val_at_view(place) else { return .None }
-    if !pose.visible {
+    if !pose.look.visible {
         let hidden = ActorPose.new(pose.at)
-        hidden.visible = false
+        hidden.look.visible = false
         return .Some(move hidden)
     }
     let enabled = a.is_shown(place)
@@ -514,7 +514,7 @@ pub fn Arcade.shown_table(a: Arcade, alpha: f32) -> Shown {
     // avoiding a separate physics search for every visible actor.
     while pi < pn && phys[pi].view().pose.enabled { pi += 1u64 }
     for place in 0u64..n {
-        let visible = match a.poses.val_at_view(place) { .Some(p) => p.visible, .None => false }
+        let visible = match a.poses.val_at_view(place) { .Some(p) => p.look.visible, .None => false }
         let enabled = true
         if visible {
             if a.poses.key_at(place) is .Some(id) {
@@ -744,12 +744,12 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
     let pose: Option<ActorPose> = if e.has_pose() || (setup.roster.graph && (e.parent is .Some(_) || setup.roster.parents.contains(e.id))) {
         let pose = ActorPose.new(wp)
         let hidden = is_pooled || (match e.driver { .Some(d) => d.hidden, .None => false })
-        pose.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
-        if e.visual is .Some(v) { pose.section_mask = v.section_mask }
-        pose.clip = match e.visual { .Some(v) => v.clip.clone(), .None => .None }
-        pose.set_light(match e.light { .Some(l) => .Some(l.in_game()), .None => .None })
+        pose.look.visible = !hidden && (match e.visual { .Some(v) => v.visible, .None => true })
+        if e.visual is .Some(v) { pose.look.section_mask = v.section_mask }
+        pose.look.clip = match e.visual { .Some(v) => v.clip.clone(), .None => .None }
+        pose.look.set_light(match e.light { .Some(l) => .Some(l.in_game()), .None => .None })
         if e.emitter is .Some(em) {
-            pose.set_emitter(.Some(ActorEmission { color: em.color.clone(), rate: em.rate, size: 1.0f32, speed: 1.0f32 }))
+            pose.look.set_emitter(.Some(ActorEmission { color: em.color.clone(), rate: em.rate, size: 1.0f32, speed: 1.0f32 }))
         }
         .Some(move pose)
     } else {
@@ -819,10 +819,6 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
         pool: move pool_name
         active: !is_pooled
         generation: if is_pooled { 0u32 } else { 1u32 }
-        translation: wp.translation
-        rotation: wp.rotation
-        scale: wp.scale
-        visible: !is_pooled
         components: move actor_comps
         bindings: move actor_binds
     }
@@ -908,7 +904,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         if e.plugin_data.get_view("npc.Policy") is .Some(pv) {
             let _ = policies.insert(e.id.clone(), pv.to_owned())
         }
-        sdk.register_actor(move actor)
+        sdk.register_actor(move actor, ActorSpot.of(wp, !is_pooled))
         if bodies && e.body is .Some(b) {
             if !setup.roster.graph && !(e.parent is .None) && !(b.kind is .Static) { return .Err("${e.id}: Body belongs on scene roots") }
             phys.insert(e.id, b, wp.translation, wp.rotation)?
@@ -1243,7 +1239,7 @@ fn arcade_npc_view_json(a: Arcade) -> str {
                     let spot_pos: Option<[f32; 3]> = if a.poses.get_view(spot_id) is .Some(pose) {
                         .Some(pose.at.translation)
                     } else if a.actor_index(spot_id) is .Some(ai) {
-                        .Some(a.sdk.actor(ai).translation)
+                        .Some(a.sdk.spot(ai).translation)
                     } else {
                         .None
                     }
@@ -1321,9 +1317,9 @@ pub fn Arcade.make_world_view(
     let actor_views = a.sdk.actor_views()
     for ai in 0u64..actor_views.len() {
         if a.poses.get_view(actor_views[ai].id) is .Some(p) {
-            actor_views[ai].clip = match p.clip { .Some(c) => .Some(c.clone()), .None => .None }
+            actor_views[ai].clip = match p.look.clip { .Some(c) => .Some(c.clone()), .None => .None }
             actor_views[ai].seconds = a.clock_of(actor_views[ai].id)
-            if p.animation is .Some(anim_b) {
+            if p.look.animation is .Some(anim_b) {
                 let ab = JsonBuf.with_capacity(64u64)
                 push_animation_json(mut ab, anim_b.view())
                 actor_views[ai].animation_json = ab.into_str()
@@ -1403,9 +1399,9 @@ priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView
 
 priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
     if a.actor_index(id) is .Some(ai) {
-        let own = a.sdk.edit_actor(ai)
+        let own = a.sdk.edit_spot(ai)
         own[0u64].translation = tr
-        let rot = a.sdk.actor(ai).rotation
+        let rot = a.sdk.spot(ai).rotation
         let _ = a.physics.apply(id, .Teleport { translation: tr, rotation: rot })
     }
 }
@@ -1786,15 +1782,15 @@ priv fn arcade_apply_put_area(mut a: Arcade, area: str, text: str, tick: u32, mu
 priv fn Arcade.wake_actor(mut a: Arcade, actor: u64, translation: Option<[f32; 3]>) -> ([f32; 3], [f32; 4]) {
     a.sdk.set_active(actor, true)
     let own = a.sdk.edit_actor(actor)
-    own[0u64].visible = true
     own[0u64].generation += 1u32
     for bi in 0u64..own[0u64].bindings.len() {
         own[0u64].bindings[bi].state_json = own[0u64].bindings[bi].initial_state_json.clone()
     }
-    if translation is .Some(tr) { own[0u64].translation = tr }
-    let (generation, at, turn) = (own[0u64].generation, own[0u64].translation, own[0u64].rotation)
-    a.poses.begin_life(actor, generation)
-    (at, turn)
+    a.poses.begin_life(actor, own[0u64].generation)
+    let spot = a.sdk.edit_spot(actor)
+    spot[0u64].visible = true
+    if translation is .Some(tr) { spot[0u64].translation = tr }
+    (spot[0u64].translation, spot[0u64].rotation)
 }
 
 /// Applies all non-recursive `ScriptIntent` values onto `a` (shared by `arcade_process_intents`
@@ -1819,7 +1815,7 @@ pub fn Arcade.apply_intents(
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) && a.sdk.actor(ai).active {
                     a.sdk.set_active(ai, false)
-                    let own = a.sdk.edit_actor(ai)
+                    let own = a.sdk.edit_spot(ai)
                     own[0u64].visible = false
                     a.sdk.clear_timers_for(target.id)
                     let _ = a.physics.apply(target.id, .Enabled { enabled: false })
@@ -1972,7 +1968,7 @@ priv fn arcade_process_intents<M: GameplayModule>(
                             )?
                         }
                         a.sdk.set_active(ai, false)
-                        let own = a.sdk.edit_actor(ai)
+                        let own = a.sdk.edit_spot(ai)
                         own[0u64].visible = false
                         a.sdk.clear_timers_for(target.id)
                         let _ = a.physics.apply(target.id, .Enabled { enabled: false })
@@ -2537,7 +2533,7 @@ priv fn Arcade.apply_cutscene_staged(mut a: Arcade, staged_list: [(str, StagedPo
             continue
         }
         if a.poses.ref_of(prev_staged[pi]) is .Some(who) {
-            let _ = a.poses.edit(who, |mut pose: ActorPose| -> () { pose.staged = .None })
+            let _ = a.poses.edit(who, |mut look: ActorLook| -> () { look.staged = .None })
         }
     }
     for si in 0u64..staged_list.len() {
@@ -2545,7 +2541,7 @@ priv fn Arcade.apply_cutscene_staged(mut a: Arcade, staged_list: [(str, StagedPo
         if a.runtime.frozen_actor(aid) { continue }
         if a.poses.ref_of(aid) is .Some(who) {
             let sp = staged_list[si].1.clone()
-            let _ = a.poses.edit(who, |mut pose: ActorPose| -> () { pose.set_staged(.Some(sp.clone())) })
+            let _ = a.poses.edit(who, |mut look: ActorLook| -> () { look.set_staged(.Some(sp.clone())) })
             a.runtime.sequences.staged_actors.push(move aid)
         }
     }
@@ -2744,14 +2740,12 @@ pub fn echo_build_arcade() -> Result<Arcade, str> {
 
     sdk.register_actor(SdkActor {
         id: "player", pool: .None, active: true, generation: 1u32,
-        translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
         components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
-    })
+    }, ActorSpot { translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true })
     sdk.register_actor(SdkActor {
         id: "gate", pool: .None, active: true, generation: 1u32,
-        translation: [0.0f32, 1.1f32, -2.41f32], rotation: id_q, scale: unit_s, visible: true,
         components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
-    })
+    }, ActorSpot { translation: [0.0f32, 1.1f32, -2.41f32], rotation: id_q, scale: unit_s, visible: true })
     let plate_names: [str; 2] = ["left", "right"]
     let plate_xs: [f32; 2] = [-3.0f32, 3.0f32]
     for i in 0u64..2u64 {
@@ -2765,9 +2759,8 @@ pub fn echo_build_arcade() -> Result<Arcade, str> {
         })
         sdk.register_actor(SdkActor {
             id: plate_names[i].clone(), pool: .None, active: true, generation: 1u32,
-            translation: [plate_xs[i], 0.06f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
             components: move comps, bindings: move binds,
-        })
+        }, ActorSpot { translation: [plate_xs[i], 0.06f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true })
     }
     let echo_comps = pe_codec.SortedMap.new<str>()
     let _ = echo_comps.insert("Memory", "{\"path\":[]}")
@@ -2779,9 +2772,8 @@ pub fn echo_build_arcade() -> Result<Arcade, str> {
     })
     sdk.register_actor(SdkActor {
         id: "afterimage_0", pool: .Some("afterimage"), active: false, generation: 0u32,
-        translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: false,
         components: move echo_comps, bindings: move echo_binds,
-    })
+    }, ActorSpot { translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: false })
 
     .Ok(Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk))
 }
@@ -2853,7 +2845,7 @@ pub fn Arcade.switch_level(
                 let placement = old.pending_places.get_view(cid)
                 if placement is .Some(place) && place.translation is .Some(t) { pose.at.translation = t }
                 else if old.pending_rebase { pose.at.translation = old.rebase_point(target_level, pose.at.translation)? }
-                if old.pending_rebase { old.rebase_staged(target_level, mut pose)? }
+                if old.pending_rebase { old.rebase_staged(target_level, mut pose.look)? }
                 if placement is .Some(place) {
                     if place.rotation is .Some(q) { pose.at.rotation = q }
                     stop = place.stop
@@ -2889,18 +2881,20 @@ pub fn Arcade.switch_level(
         let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None)?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let (pose, actor) = setup.instantiate(e, wp)
+        let spot = ActorSpot.of(wp, actor.active)
         if carried_poses.get_view(e.id) is .Some(cp) {
             poses.push(.Some(cp.clone_pose()))
-            if a.sdk.find_actor(e.id) is .Some(held) { actor = a.sdk.actor(held).to_owned() }
-            actor.translation = wp.translation
-            actor.rotation = wp.rotation
+            if a.sdk.find_actor(e.id) is .Some(held) {
+                actor = a.sdk.actor(held).to_owned()
+                spot = ActorSpot { translation: wp.translation, rotation: wp.rotation, ..a.sdk.spot(held) }
+            }
         } else { poses.push(move pose) }
         names.push(e.id.clone())
         if setup.roster.live_links() && e.parent is .Some(_) { let _ = locals.insert(e.id.clone(), e.transform) }
         if e.plugin_data.get_view("npc.Spot") is .Some(sv) { let _ = spots.insert(e.id.clone(), sv.to_owned()) }
         if e.plugin_data.get_view("npc.Policy") is .Some(pv) { let _ = policies.insert(e.id.clone(), pv.to_owned()) }
         let enabled = actor.active
-        sdk.register_actor(move actor)
+        sdk.register_actor(move actor, spot)
         if e.body is .Some(b) {
             phys.insert(e.id, b, wp.translation, wp.rotation)?
             if !enabled { phys.apply(e.id, .Enabled { enabled: false })? }
@@ -3094,17 +3088,13 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
         // Shift all poses & SDK actors
         let np = a.poses.len()
         for pi in 0u64..np {
-            let .Some(id_v) = a.poses.key_at(pi) else { continue }
-            let id = id_v.to_owned()
-            if a.poses.ref_of(id) is .Some(who) {
-                let _ = a.poses.edit(who, |mut pose: ActorPose| -> () {
-                    pose.at.translation = [pose.at.translation[0u64] - dx, pose.at.translation[1u64] - dy, pose.at.translation[2u64] - dz]
-                })
-            }
+            let at: Presentation = a.poses.shown_at(pi).at
+            at.translation = [at.translation[0u64] - dx, at.translation[1u64] - dy, at.translation[2u64] - dz]
+            a.poses.put_at(pi, at)
         }
         for ai in 0u64..a.sdk.actor_count() {
-            let t = a.sdk.actor(ai).translation
-            let own = a.sdk.edit_actor(ai)
+            let t = a.sdk.spot(ai).translation
+            let own = a.sdk.edit_spot(ai)
             own[0u64].translation = [t[0u64] - dx, t[1u64] - dy, t[2u64] - dz]
         }
         a.shift_sound_sources([-dx, -dy, -dz], [-shift.x, -shift.y, -shift.z])
@@ -3207,15 +3197,15 @@ test "a_picture_root_presentation_matches_full_presentation" {
             rotation: IDENTITY_QUAT
             scale: [1.0f32, 1.0f32, 1.0f32]
         })
-        p.roughness = .Some(0.25f32)
-        if i == 6u64 { p.visible = false }
+        p.look.roughness = .Some(0.25f32)
+        if i == 6u64 { p.look.visible = false }
         run.state.play.poses.set("n${i}", p.clone_pose())
         if i != 4u64 {
             let prev = p.clone_pose()
             prev.at.translation[2u64] += 1.0f32
-            prev.visible = i != 5u64
+            prev.look.visible = i != 5u64
             if run.state.play.poses.ref_of("n${i}") is .Some(who) && run.state.play.poses.place_of(who) is .Some(pl) {
-                run.state.play.poses.set_before(pl, std.Cow.new(move prev), 0.0f32)
+                run.state.play.poses.set_before(pl, prev.at, std.Cow.new(move prev.look), 0.0f32)
             }
         }
     }
@@ -3240,7 +3230,7 @@ test "a_picture_root_presentation_matches_full_presentation" {
             if id == "n6" {
                 let .Some(s) = seen else { assert false; return }
                 let .Some(f) = found else { assert false; return }
-                assert !s.visible && !f.visible && s.at.translation[2u64] == 6.0f32
+                assert !s.look.visible && !f.look.visible && s.at.translation[2u64] == 6.0f32
             } else {
                 match (seen, found) {
                     (.None, .None) => {}

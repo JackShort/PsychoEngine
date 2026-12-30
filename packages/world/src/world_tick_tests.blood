@@ -144,7 +144,7 @@ test "streamed_cells_load_unload_and_rebase_floating_origin" {
     // Far tower is now resident & placed at 130 - 128 = 2.0 m!
     let .Some(ftp) = arc.poses.get_view("far_tower") else { assert false; return }
     std.test.assert_eq("far_tower local x", ftp.at.translation[0u64], 2.0f32)
-    assert ftp.visible
+    assert ftp.look.visible
     // Rust removes the pose and member altogether. On return this entity
     // gets its own original transform and membership again.
     assert arc.poses.get_view("near_post") is .None
@@ -157,7 +157,7 @@ test "streamed_cells_load_unload_and_rebase_floating_origin" {
     assert arc.carry_out_actors(1u32) is .Ok(_)
     assert arc.step_stream_levels(project, 6u32) is .Ok(_)
     assert arc.poses.get_view("far_tower") is .None
-    assert arc.poses.get_view("near_post") is .Some(v) && v.visible && v.at.translation[0u64] == 4.0f32
+    assert arc.poses.get_view("near_post") is .Some(v) && v.look.visible && v.at.translation[0u64] == 4.0f32
 }
 
 // ---------------------------------------------------------------------------
@@ -220,9 +220,8 @@ test "behavior_batch_runs_before_physics_and_echo_digest_is_preserved" {
     binds.push(BehaviorBinding { name: "p", module: "pusher", params_json: "{}", state_json: "{}", initial_state_json: "{}" })
     sdk.register_actor(SdkActor {
         id: "mover", pool: .None, active: true, generation: 1u32
-        translation: [-5.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32]
-        visible: true, components: pe_codec.SortedMap.new<str>(), bindings: move binds
-    })
+        components: pe_codec.SortedMap.new<str>(), bindings: move binds
+    }, ActorSpot { translation: [-5.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32], visible: true })
     let arc = Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk)
     arc.poses.set("mover", ActorPose.new(Presentation { translation: [-5.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32] }))
 
@@ -561,11 +560,11 @@ test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
     let .Some(sled_pose) = run.arcade.physics.pose("sled") else { assert false; return }
     assert sled_pose.translation[0u64] > 0.08f32
     let .Some(lamp_pose) = run.arcade.poses.get_view("lamp") else { assert false; return }
-    let .Some(lamp_light_b) = lamp_pose.light else { assert false; return }
+    let .Some(lamp_light_b) = lamp_pose.look.light else { assert false; return }
     let lamp_light = lamp_light_b.view()
     std.test.assert_eq("light color", lamp_light.color, "#ffcc66")
     std.test.assert_eq("light lumens", lamp_light.lumens, 450.0f32)
-    let .Some(lamp_anim_b) = lamp_pose.animation else { assert false; return }
+    let .Some(lamp_anim_b) = lamp_pose.look.animation else { assert false; return }
     let lamp_anim = lamp_anim_b.view()
     assert lamp_anim.expressions.len() == 1u64 && lamp_anim.expression_weight("smile") == .Some(0.75f32)
     let .Some(motion) = lamp_anim.locomotion else { assert false; return }
@@ -708,7 +707,7 @@ test "cutscene_sequences_drive_shots_lights_staged_poses_and_voters_skip" {
     std.test.assert_eq("shot1 fov", run.state.play.camera.fov, 50.0f32)
     std.test.assert_eq("shot1 lights", run.state.play.runtime.sequences.active_shot_lights.len(), 1u64)
     let .Some(hp) = run.state.play.poses.get_view("hero") else { assert false; return }
-    assert hp.staged is .Some(sp) && sp.view().part == "upper" && sp.view().layers.len() == 1u64 && sp.view().layers[0u64].clip == "wave"
+    assert hp.look.staged is .Some(sp) && sp.view().part == "upper" && sp.view().layers.len() == 1u64 && sp.view().layers[0u64].clip == "wave"
 
     // Advance to tick 7 (elapsed_ticks == 6 from tick 1 start) -> hard cut to Shot 2 (fov 35, cut == true, event `cut_to_wide` emitted!)
     assert run.step_n(6u32) is .Ok(7u32)
@@ -773,8 +772,8 @@ test "controls_presentation_fallback_rebindings_and_rich_inputs" {
 test "animation_graph_transitions_and_audio_events_in_live_tick" {
     let arc = Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("main"))
     let pose = ActorPose.new(Presentation.default())
-    pose.clip = .Some("idle")
-    pose.set_animation(.Some(Animation {
+    pose.look.clip = .Some("idle")
+    pose.look.set_animation(.Some(Animation {
         graph: .Some("idle")
         graph_params: [NamedWeight { name: "speed", value: 3.5f32 }]
         locomotion: .Some(Locomotion { velocity: [2.8f32, 0.0f32, 0.0f32], scale: 1.0f32, ..Locomotion.default() })
@@ -812,8 +811,8 @@ test "animation_graph_transitions_and_audio_events_in_live_tick" {
     arc.poses.begin_tick()
     arc.runtime.step_animation_subsystems(mut arc.poses)
     let .Some(after) = arc.poses.get_view("runner") else { assert false; return }
-    std.test.assert_eq("graph switched clip", after.clip ?? "", "run")
-    let .Some(an_b) = after.animation else { assert false; return }
+    assert after.look.clip is .Some(shown) && shown == "run"
+    let .Some(an_b) = after.look.animation else { assert false; return }
     let an = an_b.view()
     assert an.transition is .Some(tr) && tr.duration == 0.25f32
     assert an.locomotion is .Some(loc) && loc.velocity[0u64] > 0.0f32
@@ -967,7 +966,7 @@ test "scripted_run_live_cast_named_sound_progress_spawn_and_weather_transition" 
     assert run.arcade.progress.returned is .Some(_)
     // 3. Pooled `spark_0` spawned and visible!
     let .Some(sp_pose) = run.arcade.poses.get_view("spark_0") else { assert false; return }
-    assert sp_pose.visible
+    assert sp_pose.look.visible
 
     // 4. Advance 4 more ticks -> weather smoothly reaches wind=9.0, rain=1.0 AND named sound advances!
     assert run.step_n(4u32) is .Ok(5u32)
