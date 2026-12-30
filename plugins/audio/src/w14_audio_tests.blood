@@ -1,0 +1,655 @@
+/// Wave W14-2 (Beat-UE6 Track 5) verification suite for:
+/// 1. Audio Synesthesia: Radix-2 Cooley-Tukey FFT vs exact DFT, Parseval energy conservation,
+///    Hann/Blackman-Harris windowing, 50%/75% overlap, 7-band + Constant-Q log-spaced spectrum,
+///    spectral centroid/flux/flatness/RMS/Peak/ZCR, zero-allocation `push_block`, and real
+///    120 BPM & 138 BPM synthetic kick-drum beat/BPM locking.
+/// 2. SOFA 1.0/2.0 (`SimpleFreeFieldHRIR`) Custom HRTF Loader: `SOF1` binary round-trip,
+///    SOFA-JSON round-trip, HDF5 `.sofa` contiguous + chunked v3 B-Tree parsing & inspection,
+///    structured `.UnsupportedFilterPipeline` error reporting, ITD-separated minimum-phase
+///    spherical interpolation (zero comb-filtering proof), left/right ear ILD & ITD symmetry,
+///    and zero-allocation `SofaHrtfConvolver`.
+/// 3. Zero-cost dormant `AudioState` / `AudioSimPlugin` mount (`0` dormant allocs) & CoW isolation.
+namespace pe_audio
+
+// ============================================================================
+// Helper Signal Generators (Deterministic Pure Venom)
+// ============================================================================
+
+/// Exact O(N^2) complex DFT reference for validating `Radix2Fft`.
+@deterministic
+priv fn exact_dft_reference(x: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let n = x.len()
+    let out = Vec.with_capacity<[f64; 2]>(n)
+    let inv_n = 1.0 / n.to_f64()
+    for k in 0u64..n {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for m in 0u64..n {
+            let angle = -pe_math.TAU_F64 * (k * m).to_f64() * inv_n
+            let (s, c) = pe_math.libm_sin_cos(angle)
+            let xm = x[m]
+            re = re + xm[0u64] * c - xm[1u64] * s
+            im = im + xm[0u64] * s + xm[1u64] * c
+        }
+        out.push([re, im])
+    }
+    out
+}
+
+/// Synthesizes a realistic kick-drum track at exact `bpm` (`48 kHz`, `seconds` long):
+/// pitch-swept body (165 Hz -> 48 Hz) + sharp beater transient + exponential decay.
+@deterministic @overflow(wrap)
+priv fn synth_kick_track(bpm: f64, seconds: f64, sample_rate: f64) -> Vec<f32> {
+    let total = (seconds * sample_rate).to_u64()
+    let out = Vec.filled<f32>(total, 0.0f32)
+    let period_s = 60.0 / bpm
+    let beat_idx: u64 = 0u64
+    let kick_dur_s: f64 = 0.16
+    let kick_len = (kick_dur_s * sample_rate).to_u64()
+    // Start first kick cleanly at 0.12 s so window history starts silent before beat 0
+    while true {
+        let t_beat = 0.12 + beat_idx.to_f64() * period_s
+        let start_s = std.f64.round(t_beat * sample_rate).to_u64()
+        if start_s >= total { break }
+        let phase: f64 = 0.0
+        let st: u32 = (beat_idx.to_u32() + 1u32) * 0x9e37_79b9u32
+        for k in 0u64..kick_len {
+            let idx = start_s + k
+            if idx >= total { break }
+            let t = k.to_f64() / sample_rate
+            let freq = 48.0 + 117.0 * pe_math.libm_exp(-t * 36.0)
+            phase = phase + pe_math.TAU_F64 * freq / sample_rate
+            let (sv, _) = pe_math.libm_sin_cos(phase)
+            let attack = pe_math.f64_min(t / 0.002, 1.0)
+            let env = attack * pe_math.libm_exp(-t * 22.0)
+            // Short 3 ms beater click burst for crisp broadband spectral flux onset
+            let click_env = pe_math.libm_exp(-t * 420.0)
+            let click_n = voice_noise_tick(mut st).to_f64() * 0.45 * click_env
+            let sample = (sv * 0.85 * env + click_n).to_f32()
+            out[idx] = pe_math.f32_clamp(out[idx] + sample, -1.0f32, 1.0f32)
+        }
+        beat_idx += 1u64
+    }
+    out
+}
+
+/// Computes single-sided FFT magnitude spectrum of a real IR of length `ir.len()` zero-padded to 512.
+@deterministic
+priv fn ir_magnitude_spectrum_512(ir: [f32]) -> Vec<f64> {
+    let fft = Radix2Fft.new_unchecked(512u64)
+    let buf = Vec.filled<[f64; 2]>(512u64, [0.0, 0.0])
+    let lim = if ir.len() < 512u64 { ir.len() } else { 512u64 }
+    for i in 0u64..lim { buf[i] = [ir[i].to_f64(), 0.0] }
+    fft.forward_in_place(mut buf.items.slice_mut(0u64, 512u64))
+    let mags = Vec.with_capacity<f64>(257u64)
+    for k in 0u64..257u64 {
+        let z = buf[k]
+        mags.push(std.f64.sqrt(z[0u64] * z[0u64] + z[1u64] * z[1u64]))
+    }
+    mags
+}
+
+// ============================================================================
+// 1. Synesthesia FFT Accuracy, Parseval Energy & Inverse Round-Trip Tests
+// ============================================================================
+
+test "w14_synesthesia_radix2_fft_vs_exact_dft_and_parseval_all_sizes" {
+    let sizes: [u64; 4] = [256u64, 512u64, 1024u64, 2048u64]
+    for si in 0u64..4u64 {
+        let n = sizes[si]
+        let fft = Radix2Fft.new(n) catch { _ => { assert false; return } }
+        let input = Vec.with_capacity<[f64; 2]>(n)
+        let time_energy: f64 = 0.0
+        for i in 0u64..n {
+            let t = i.to_f64() / RATE_F64
+            let (s1, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 440.0 * t)
+            let (s2, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 1760.0 * t + 0.37)
+            let (s3, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 5280.0 * t - 0.81)
+            let x = 0.55 * s1 + 0.35 * s2 + 0.15 * s3 + 0.04
+            input.push([x, 0.0])
+            time_energy = time_energy + x * x
+        }
+
+        let buf = Vec.with_capacity<[f64; 2]>(n)
+        for i in 0u64..n { buf.push(input[i]) }
+        fft.forward_in_place(mut buf.items.slice_mut(0u64, n))
+
+        // Exact Parseval energy conservation: sum |x[n]|^2 == (1/N) * sum |X[k]|^2
+        let freq_energy: f64 = 0.0
+        for k in 0u64..n {
+            let z = buf[k]
+            freq_energy = freq_energy + (z[0u64] * z[0u64] + z[1u64] * z[1u64])
+        }
+        freq_energy = freq_energy / n.to_f64()
+        let parseval_err = std.f64.abs(time_energy - freq_energy)
+        assert parseval_err < 1.0e-9
+
+        // Compare against exact O(N^2) DFT on 256, 512, 1024 (and verify inverse round-trip on all 4)
+        if n <= 1024u64 {
+            let ref_dft = exact_dft_reference(input.view_of())
+            let max_err: f64 = 0.0
+            for k in 0u64..n {
+                let dr = std.f64.abs(buf[k][0u64] - ref_dft[k][0u64])
+                let di = std.f64.abs(buf[k][1u64] - ref_dft[k][1u64])
+                let e = std.f64.sqrt(dr * dr + di * di)
+                if e > max_err { max_err = e }
+            }
+            assert max_err < 1.0e-5
+        }
+
+        // Exact IFFT round-trip back to time domain
+        fft.inverse_in_place(mut buf.items.slice_mut(0u64, n))
+        let max_rt_err: f64 = 0.0
+        for i in 0u64..n {
+            let er = std.f64.abs(buf[i][0u64] - input[i][0u64])
+            let ei = std.f64.abs(buf[i][1u64] - input[i][1u64])
+            if er > max_rt_err { max_rt_err = er }
+            if ei > max_rt_err { max_rt_err = ei }
+        }
+        assert max_rt_err < 1.0e-10
+    }
+}
+
+// ============================================================================
+// 2. Synesthesia Spectral Features, Constant-Q & 0-Alloc Steady-State Proof
+// ============================================================================
+
+test "w14_synesthesia_spectral_features_bands_and_zero_steady_allocs" {
+    let cfg = SynesthesiaConfig.default_48k()
+    cfg.fft_size = 1024u64
+    cfg.window = .BlackmanHarris
+    cfg.overlap = .Overlap75
+    cfg.num_log_bands = 24u64
+    let a = SynesthesiaAnalyzer.new(cfg) catch { _ => { assert false; return } }
+
+    // 1. Pure 440 Hz full-scale sine wave
+    let block = Vec.filled<f32>(512u64, 0.0f32)
+    let sample_idx: u64 = 0u64
+    for _ in 0u64..12u64 {
+        for i in 0u64..512u64 {
+            let (s, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 440.0 * sample_idx.to_f64() / RATE_F64)
+            block[i] = s.to_f32()
+            sample_idx += 1u64
+        }
+        let _ = a.push_block(block.view_of())
+    }
+    let f440 = a.latest_frame()
+    assert f440.frame_index >= 16u64
+    // Centroid near 440 Hz, tonal flatness near 0, peak ~1.0 (0 dBFS), RMS ~0.707 (-3 dBFS)
+    assert std.f32.abs(f440.features.centroid_hz - 440.0f32) < 35.0f32
+    assert f440.features.flatness < 0.05f32
+    assert std.f32.abs(f440.features.peak - 1.0f32) < 0.01f32
+    assert std.f32.abs(f440.features.rms - 0.7071f32) < 0.02f32
+    assert std.f32.abs(f440.features.rms_dbfs - (-3.01f32)) < 0.3f32
+    // Expected ZCR for 440 Hz at 48 kHz = 2 * 440 / 48000 = 0.01833
+    assert std.f32.abs(f440.features.zcr - 0.01833f32) < 0.004f32
+    // 440 Hz falls squarely in Low-Mid (250..500 Hz)
+    assert f440.bands.low_mid > 0.4f32
+    assert f440.bands.low_mid > f440.bands.brilliance * 20.0f32
+    assert a.log_band_count() == 24u64
+
+    // Verify 24-band Constant-Q analyzer peaks near 440 Hz
+    let peak_band: u64 = 0u64
+    let peak_e: f32 = -1.0f32
+    for b in 0u64..a.log_band_count() {
+        let e = a.log_band_energy(b)
+        if e > peak_e { peak_e = e; peak_band = b }
+    }
+    let peak_hz = a.log_band_center_hz(peak_band)
+    assert peak_hz > 300.0f32 && peak_hz < 650.0f32
+
+    // 2. Steady-state ZERO heap allocations across 80 consecutive `push_block` calls!
+    let alloc_before = std.perf.heap_allocs()
+    let total_hops: u64 = 0u64
+    for _ in 0u64..80u64 {
+        for i in 0u64..512u64 {
+            let (s, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 440.0 * sample_idx.to_f64() / RATE_F64)
+            block[i] = s.to_f32()
+            sample_idx += 1u64
+        }
+        total_hops += a.push_block(block.view_of())
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc_before
+    assert total_hops == 160u64 // 80 blocks * 512 / (hop=256)
+    assert alloc_delta == 0u64
+
+    // 3. White noise produces much higher spectral flatness and brilliance energy than sine
+    let st: u32 = 0x51a7_cafeu32
+    for _ in 0u64..16u64 {
+        for i in 0u64..512u64 { block[i] = voice_noise_tick(mut st) * 0.5f32 }
+        let _ = a.push_block(block.view_of())
+    }
+    let f_noise = a.latest_frame()
+    assert f_noise.features.flatness > 0.35f32
+    assert f_noise.features.flatness > f440.features.flatness * 8.0f32
+    assert f_noise.features.centroid_hz > 8000.0f32
+    assert f_noise.bands.brilliance > 0.1f32
+}
+
+// ============================================================================
+// 3. Real 120 BPM & 138 BPM Synthetic Kick-Drum Beat/BPM Lock & Zero Allocs
+// ============================================================================
+
+test "w14_synesthesia_120bpm_and_138bpm_kick_track_tempo_lock_and_zero_allocs" {
+    let targets: [f64; 2] = [120.0, 138.0]
+    for ti in 0u64..2u64 {
+        let target_bpm = targets[ti]
+        let track = synth_kick_track(target_bpm, 9.0, RATE_F64)
+        let cfg = SynesthesiaConfig.default_48k()
+        cfg.fft_size = 1024u64
+        cfg.window = .Hann
+        cfg.overlap = .Overlap50
+        let a = SynesthesiaAnalyzer.new(cfg) catch { _ => { assert false; return } }
+
+        // Stream in realistic 256-sample audio callbacks and prove 0 steady-state allocs!
+        let alloc_before = std.perf.heap_allocs()
+        let beat_pulses: u64 = 0u64
+        let onset_pulses: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < track.len() {
+            let end = if pos + 256u64 < track.len() { pos + 256u64 } else { track.len() }
+            let hops = a.push_block(track.view_of()[pos..end])
+            if hops > 0u64 {
+                let fr = a.latest_frame()
+                assert fr.beat.beat_phase >= 0.0f32 && fr.beat.beat_phase < 1.0f32
+                if fr.beat.beat_triggered { beat_pulses += 1u64 }
+                if fr.beat.onset_detected { onset_pulses += 1u64 }
+            }
+            pos = end
+        }
+        let alloc_delta = std.perf.heap_allocs() - alloc_before
+        assert alloc_delta == 0u64
+
+        let final_fr = a.latest_frame()
+        let bpm_err = std.f32.abs(final_fr.beat.bpm - target_bpm.to_f32())
+        let expected_beats = ((9.0 - 0.12) * target_bpm / 60.0).to_u64()
+        assert bpm_err <= 1.5f32
+        assert final_fr.beat.confidence > 0.7f32
+        assert final_fr.beat.onset_count >= expected_beats - 2u64
+        assert final_fr.beat.onset_count <= expected_beats + 2u64
+        assert final_fr.beat.beat_count >= expected_beats - 3u64
+        assert beat_pulses > 0u64 && onset_pulses > 0u64
+
+        // Determinism check: identical replay yields bit-exact identical BPM & confidence
+        let a2 = SynesthesiaAnalyzer.new(cfg) catch { _ => { assert false; return } }
+        let _ = a2.push_block(track.view_of())
+        let f2 = a2.latest_frame()
+        assert std.f32.to_bits(f2.beat.bpm) == std.f32.to_bits(final_fr.beat.bpm)
+        assert std.f32.to_bits(f2.beat.confidence) == std.f32.to_bits(final_fr.beat.confidence)
+        assert f2.beat.onset_count == final_fr.beat.onset_count
+    }
+}
+
+// ============================================================================
+// 4. SOFA SOF1, SOFA-JSON & HDF5 (.sofa Contiguous/Chunked/Filter-Error) Tests
+// ============================================================================
+
+test "w14_sofa_sof1_json_and_hdf5_contiguous_chunked_roundtrip_and_filter_errors" {
+    let kemar = SofaHrtfDataset.kemar_reference()
+    assert kemar.convention == "SimpleFreeFieldHRIR"
+    assert kemar.num_measurements == 170u64
+    assert kemar.ir_length == 128u64
+    assert kemar.sample_rate == 48_000.0
+
+    // 1. Compact binary SOF1 round-trip (via auto-detecting `from_bytes`)
+    let sof1_bytes = kemar.encode_sof1()
+    let from_sof1 = SofaHrtfDataset.from_bytes(sof1_bytes.view_of()) catch { _ => { assert false; return } }
+    assert from_sof1.num_measurements == kemar.num_measurements
+    assert from_sof1.ir_length == kemar.ir_length
+    assert from_sof1.sample_rate == kemar.sample_rate
+    assert from_sof1.title == kemar.title
+    for i in 0u64..kemar.raw_ir_left.len() {
+        assert std.f32.to_bits(from_sof1.raw_ir_left[i]) == std.f32.to_bits(kemar.raw_ir_left[i])
+        assert std.f32.to_bits(from_sof1.raw_ir_right[i]) == std.f32.to_bits(kemar.raw_ir_right[i])
+    }
+
+    // Build a compact 12-measurement horizontal ring subset for JSON & HDF5 round-trip tests
+    let sub_pos = Vec.with_capacity<SofaSourcePos>(12u64)
+    let sub_l = Vec.with_capacity<f32>(12u64 * 128u64)
+    let sub_r = Vec.with_capacity<f32>(12u64 * 128u64)
+    for m in 0u64..kemar.num_measurements {
+        let p = kemar.positions[m]
+        if std.f32.abs(p.elev_deg) < 0.1f32 && ((std.f32.round(p.azim_deg).to_i64() % 30i64) == 0i64) {
+            sub_pos.push(p)
+            let b = m * 128u64
+            for k in 0u64..128u64 {
+                sub_l.push(kemar.raw_ir_left[b + k])
+                sub_r.push(kemar.raw_ir_right[b + k])
+            }
+        }
+    }
+    assert sub_pos.len() == 12u64
+    let sub_ds = SofaHrtfDataset.from_raw(
+        "SimpleFreeFieldHRIR", "2.0", "Horizontal Ring 30deg", 48_000.0,
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32],
+        move sub_pos, 128u64, move sub_l, move sub_r,
+    ) catch { _ => { assert false; return } }
+
+    // 2. SOFA-JSON round-trip (via auto-detecting `from_bytes`)
+    let json_txt = jencode_canonical(sub_ds.to_sofa_json())
+    let json_bytes: [u8] = json_txt
+    let from_json = SofaHrtfDataset.from_bytes(json_bytes) catch { _ => { assert false; return } }
+    assert from_json.num_measurements == 12u64
+    assert from_json.ir_length == 128u64
+    for i in 0u64..sub_ds.raw_ir_left.len() {
+        assert std.f32.abs(from_json.raw_ir_left[i] - sub_ds.raw_ir_left[i]) < 1.0e-5f32
+        assert std.f32.abs(from_json.raw_ir_right[i] - sub_ds.raw_ir_right[i]) < 1.0e-5f32
+    }
+
+    // 3. Real HDF5 `.sofa` Contiguous layout inspection & parsing
+    let h5_contig = sub_ds.encode_sofa_hdf5(.Contiguous)
+    let info_c = inspect_sofa_hdf5(h5_contig.view_of()) catch { _ => { assert false; return } }
+    assert info_c.superblock_version == 2u8
+    assert info_c.convention == "SimpleFreeFieldHRIR"
+    assert info_c.datasets.len() == 6u64
+    let from_h5c = SofaHrtfDataset.from_bytes(h5_contig.view_of()) catch { _ => { assert false; return } }
+    assert from_h5c.num_measurements == 12u64
+    assert from_h5c.ir_length == 128u64
+    assert from_h5c.sample_rate == 48_000.0
+    for i in 0u64..sub_ds.raw_ir_left.len() {
+        assert std.f32.to_bits(from_h5c.raw_ir_left[i]) == std.f32.to_bits(sub_ds.raw_ir_left[i])
+        assert std.f32.to_bits(from_h5c.raw_ir_right[i]) == std.f32.to_bits(sub_ds.raw_ir_right[i])
+    }
+
+    // 4. Real HDF5 `.sofa` Chunked v3 B-Tree layout inspection & parsing
+    let h5_chunked = sub_ds.encode_sofa_hdf5(.Chunked)
+    let info_k = inspect_sofa_hdf5(h5_chunked.view_of()) catch { _ => { assert false; return } }
+    let saw_chunked_ir = false
+    for di in 0u64..info_k.datasets.len() {
+        if info_k.datasets[di].name == "Data.IR" && info_k.datasets[di].layout_name == "chunked" {
+            saw_chunked_ir = true
+        }
+    }
+    assert saw_chunked_ir
+    let from_h5k = SofaHrtfDataset.parse_sofa_hdf5(h5_chunked.view_of()) catch { _ => { assert false; return } }
+    assert from_h5k.num_measurements == 12u64
+    for i in 0u64..sub_ds.raw_ir_left.len() {
+        assert std.f32.to_bits(from_h5k.raw_ir_left[i]) == std.f32.to_bits(sub_ds.raw_ir_left[i])
+        assert std.f32.to_bits(from_h5k.raw_ir_right[i]) == std.f32.to_bits(sub_ds.raw_ir_right[i])
+    }
+
+    // 5. Structured error reporting when an HDF5 `.sofa` uses an unsupported filter pipeline (Deflate id=1)
+    let h5_deflate = sub_ds.encode_sofa_hdf5(.ChunkedWithDeflateFilter)
+    let res_deflate = try SofaHrtfDataset.parse_sofa_hdf5(h5_deflate.view_of())
+    match res_deflate {
+        .Ok(_) => { assert false }
+        .Err(err) => {
+            assert err.kind is .UnsupportedFilterPipeline
+            assert err.dataset == "Data.IR"
+            assert err.filter_id == 1u16
+            assert err.filter_name == "deflate"
+        }
+    }
+
+    // 6. Corrupt / truncated buffers fail cleanly with structured errors
+    let bad_buf: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let res_bad = try SofaHrtfDataset.from_bytes(bad_buf)
+    assert res_bad is .Err(_)
+    let trunc_sof1 = sof1_bytes.view_of()[0u64..24u64]
+    let res_trunc = try SofaHrtfDataset.decode_sof1(trunc_sof1)
+    assert res_trunc is .Err(_)
+}
+
+// ============================================================================
+// 5. ITD-Aligned Interpolation (Zero Comb-Filter Dip) & Left/Right ILD/ITD Proof
+// ============================================================================
+
+test "w14_sofa_itd_aligned_interpolation_prevents_comb_filtering_at_mid_azimuth" {
+    // Build a coarse 30-degree horizontal ring from KEMAR so +30° and +60° have large ITD separation (~10 samples)
+    let kemar = SofaHrtfDataset.kemar_reference()
+    let pos30 = Vec.new<SofaSourcePos>()
+    let rl30 = Vec.new<f32>()
+    let rr30 = Vec.new<f32>()
+    let idx_30: u64 = 0u64
+    let idx_60: u64 = 0u64
+    for m in 0u64..kemar.num_measurements {
+        let p = kemar.positions[m]
+        if std.f32.abs(p.elev_deg) < 0.1f32 {
+            let az_i = std.f32.round(p.azim_deg).to_i64()
+            if (az_i % 30i64) == 0i64 {
+                if az_i == 30i64 { idx_30 = pos30.len() }
+                if az_i == 60i64 { idx_60 = pos30.len() }
+                pos30.push(p)
+                let b = m * 128u64
+                for k in 0u64..128u64 {
+                    rl30.push(kemar.raw_ir_left[b + k])
+                    rr30.push(kemar.raw_ir_right[b + k])
+                }
+            }
+        }
+    }
+    let coarse = SofaHrtfDataset.from_raw(
+        "SimpleFreeFieldHRIR", "2.0", "Coarse 30deg", 48_000.0,
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32],
+        move pos30, 128u64, move rl30, move rr30,
+    ) catch { _ => { assert false; return } }
+
+    // Verify contralateral (right ear) arrival delay jumps significantly between +30° and +60°
+    let dr_30 = coarse.delay_right[idx_30]
+    let dr_60 = coarse.delay_right[idx_60]
+    assert (dr_60 - dr_30) > 6.0f32
+
+    // Interpolate at mid-azimuth +45° using our ITD-aligned minimum-phase interpolator
+    let aligned_l = Vec.filled<f32>(128u64, 0.0f32)
+    let aligned_r = Vec.filled<f32>(128u64, 0.0f32)
+    let (dl_45, dr_45, iw_45) = coarse.interpolate_hrir_into(
+        45.0f32, 0.0f32,
+        mut aligned_l.items.slice_mut(0u64, 128u64),
+        mut aligned_r.items.slice_mut(0u64, 128u64),
+    )
+    assert dr_45 > dr_30 && dr_45 < dr_60
+    assert dl_45 < dr_45
+    assert std.f32.abs((iw_45.weights[0u64] + iw_45.weights[1u64] + iw_45.weights[2u64]) - 1.0f32) < 1.0e-5f32
+
+    // Compare against NAIVE unaligned 50/50 raw-IR blend of +30° and +60° right-ear HRIRs!
+    let naive_r = Vec.filled<f32>(128u64, 0.0f32)
+    let ref_30_r = Vec.filled<f32>(128u64, 0.0f32)
+    let ref_60_r = Vec.filled<f32>(128u64, 0.0f32)
+    for k in 0u64..128u64 {
+        let a = coarse.raw_ir_right[idx_30 * 128u64 + k]
+        let b = coarse.raw_ir_right[idx_60 * 128u64 + k]
+        ref_30_r[k] = a
+        ref_60_r[k] = b
+        naive_r[k] = 0.5f32 * (a + b)
+    }
+
+    let spec_30 = ir_magnitude_spectrum_512(ref_30_r.view_of())
+    let spec_60 = ir_magnitude_spectrum_512(ref_60_r.view_of())
+    let spec_aligned = ir_magnitude_spectrum_512(aligned_r.view_of())
+    let spec_naive = ir_magnitude_spectrum_512(naive_r.view_of())
+
+    // Measure worst spectral dip (in dB) relative to the neighbor average across 1 kHz .. 12 kHz!
+    // Bin spacing = 48000 / 512 = 93.75 Hz -> bins 11..128 cover 1.03 kHz .. 12.0 kHz
+    let worst_dip_aligned_db: f64 = 0.0
+    let worst_dip_naive_db: f64 = 0.0
+    for k in 11u64..128u64 {
+        let target = 0.5 * (spec_30[k] + spec_60[k])
+        if target > 1.0e-4 {
+            let db_al = 20.0 * pe_math.libm_log10(pe_math.f64_max(spec_aligned[k], 1.0e-9) / target)
+            let db_nv = 20.0 * pe_math.libm_log10(pe_math.f64_max(spec_naive[k], 1.0e-9) / target)
+            if -db_al > worst_dip_aligned_db { worst_dip_aligned_db = -db_al }
+            if -db_nv > worst_dip_naive_db { worst_dip_naive_db = -db_nv }
+        }
+    }
+    // Naive direct raw-IR blending suffers massive comb-filter cancellation (> 12 dB dip!),
+    // while ITD-aligned minimum-phase interpolation has essentially ZERO comb-filter dip (< 1.5 dB)!
+    assert worst_dip_naive_db > 12.0
+    assert worst_dip_aligned_db < 1.5
+}
+
+test "w14_sofa_convolver_left_right_ild_itd_symmetry_and_zero_allocs" {
+    let kemar = SofaHrtfDataset.kemar_reference()
+
+    // Verify full 3D spherical triangle hit on off-grid direction (+22.5°, +10°)
+    let iw_3d = kemar.interpolate_weights(22.5f32, 10.0f32)
+    assert iw_3d.used_triangle
+    assert iw_3d.count == 3u32
+    assert std.f32.abs((iw_3d.weights[0u64] + iw_3d.weights[1u64] + iw_3d.weights[2u64]) - 1.0f32) < 1.0e-5f32
+
+    // Verify world-to-SOFA direction helper (+90° = left, -90° = right, +90° elev = up)
+    let (az_l, el_l, d_l) = sofa_direction_from_world(
+        [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], [0.0f32, 1.0f32, 0.0f32], [-3.0f32, 0.0f32, 0.0f32],
+    )
+    assert std.f32.abs(az_l - 90.0f32) < 0.05f32 && std.f32.abs(el_l) < 0.05f32 && std.f32.abs(d_l - 3.0f32) < 1.0e-4f32
+    let (az_r, _, _) = sofa_direction_from_world(
+        [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], [0.0f32, 1.0f32, 0.0f32], [3.0f32, 0.0f32, 0.0f32],
+    )
+    assert std.f32.abs(az_r - (-90.0f32)) < 0.05f32
+
+    // Impulse response test at +90° (LEFT), -90° (RIGHT), and 0° (FRONT)
+    let impulse = Vec.filled<f32>(256u64, 0.0f32)
+    impulse[0u64] = 1.0f32
+    let out_pos90 = Vec.filled<[f32; 2]>(256u64, [0.0f32, 0.0f32])
+    let out_neg90 = Vec.filled<[f32; 2]>(256u64, [0.0f32, 0.0f32])
+    let out_front = Vec.filled<[f32; 2]>(256u64, [0.0f32, 0.0f32])
+
+    let conv_l = SofaHrtfConvolver.new(kemar.ir_length)
+    conv_l.process_block(kemar, 90.0f32, 0.0f32, 1.0f32, impulse.view_of(), mut out_pos90.items.slice_mut(0u64, 256u64))
+
+    let conv_r = SofaHrtfConvolver.new(kemar.ir_length)
+    conv_r.process_block(kemar, -90.0f32, 0.0f32, 1.0f32, impulse.view_of(), mut out_neg90.items.slice_mut(0u64, 256u64))
+
+    let conv_f = SofaHrtfConvolver.new(kemar.ir_length)
+    conv_f.process_block(kemar, 0.0f32, 0.0f32, 1.0f32, impulse.view_of(), mut out_front.items.slice_mut(0u64, 256u64))
+
+    // Measure peak index (ITD) & energy (ILD) at +90° (LEFT source)
+    let peak_l_idx: u64 = 0u64; let peak_l_val: f32 = 0.0f32; let energy_l: f64 = 0.0
+    let peak_r_idx: u64 = 0u64; let peak_r_val: f32 = 0.0f32; let energy_r: f64 = 0.0
+    for i in 0u64..256u64 {
+        let lv = out_pos90[i][0u64]
+        let rv = out_pos90[i][1u64]
+        energy_l = energy_l + lv.to_f64() * lv.to_f64()
+        energy_r = energy_r + rv.to_f64() * rv.to_f64()
+        if std.f32.abs(lv) > peak_l_val { peak_l_val = std.f32.abs(lv); peak_l_idx = i }
+        if std.f32.abs(rv) > peak_r_val { peak_r_val = std.f32.abs(rv); peak_r_idx = i }
+    }
+    let ild_db = 10.0 * pe_math.libm_log10(energy_l / pe_math.f64_max(energy_r, 1.0e-12))
+    // +90° LEFT: left ear arrives ~31 samples (~0.65 ms) earlier and is significantly louder!
+    assert peak_r_idx > peak_l_idx + 24u64
+    assert peak_r_idx < peak_l_idx + 38u64
+    assert ild_db > 4.0
+
+    // -90° RIGHT is the exact mirror image of +90° LEFT (L <-> R)!
+    let max_mirror_err: f32 = 0.0f32
+    for i in 0u64..256u64 {
+        let e0 = std.f32.abs(out_neg90[i][0u64] - out_pos90[i][1u64])
+        let e1 = std.f32.abs(out_neg90[i][1u64] - out_pos90[i][0u64])
+        if e0 > max_mirror_err { max_mirror_err = e0 }
+        if e1 > max_mirror_err { max_mirror_err = e1 }
+    }
+    assert max_mirror_err < 1.0e-4f32
+
+    // 0° FRONT has symmetric L == R output!
+    let max_front_diff: f32 = 0.0f32
+    for i in 0u64..256u64 {
+        let d = std.f32.abs(out_front[i][0u64] - out_front[i][1u64])
+        if d > max_front_diff { max_front_diff = d }
+    }
+    assert max_front_diff < 1.0e-5f32
+
+    // Zero heap allocations in steady-state `SofaHrtfConvolver.process_block` while sweeping azimuth!
+    let mono = Vec.filled<f32>(256u64, 0.25f32)
+    let stereo = Vec.filled<[f32; 2]>(256u64, [0.0f32, 0.0f32])
+    let alloc_before = std.perf.heap_allocs()
+    for step in 0u64..24u64 {
+        let az = -180.0f32 + step.to_f32() * 15.0f32
+        conv_f.process_block(kemar, az, 12.0f32, 2.0f32, mono.view_of(), mut stereo.items.slice_mut(0u64, 256u64))
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc_before
+    assert alloc_delta == 0u64
+}
+
+// ============================================================================
+// 6. Zero-Cost Dormancy on `AudioState` / `AudioSimPlugin` & CoW Isolation
+// ============================================================================
+
+test "w14_audio_sim_dormant_zero_allocs_and_cow_opt_in_isolation" {
+    // 1. Default `AudioSimPlugin` state starts 100% dormant (`None` for both synesthesia & sofa_hrtf)
+    let sim = AudioSimPlugin {}
+    let state = pe_plugin.SimPlugin.init(sim, 42u32, "") catch { _ => { assert false; return } }
+    assert state.synesthesia is .None
+    assert state.sofa_hrtf is .None
+    assert audio_world_methods().len() == 18u64
+
+    let dummy_pcm = Vec.filled<f32>(512u64, 0.1f32)
+    // Run 10 ticks + dormant synesthesia/SOFA calls and verify 0 heap allocations!
+    let ctx0 = pe_plugin.SimTickCtx { tick: 0u32, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+    // Warm up tick 0 once if any lazy empty containers initialize, then verify 0 allocs on dormant calls & ticks
+    assert (try pe_plugin.SimPlugin.pre_physics(sim, mut state, ctx0)).is_ok()
+    assert (try pe_plugin.SimPlugin.post_physics(sim, mut state, ctx0)).is_ok()
+
+    let alloc_before = std.perf.heap_allocs()
+    for t in 1u32..11u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        assert (try pe_plugin.SimPlugin.pre_physics(sim, mut state, ctx)).is_ok()
+        assert (try pe_plugin.SimPlugin.post_physics(sim, mut state, ctx)).is_ok()
+        assert state.feed_synesthesia_mono(dummy_pcm.view_of()) == 0u64
+        assert state.synesthesia_frame() is .None
+        assert !state.set_active_sofa("kemar")
+        assert state.sofa_dataset_count() == 0u64
+    }
+    let dormant_allocs = std.perf.heap_allocs() - alloc_before
+    assert dormant_allocs == 0u64
+
+    // 2. Opt-in mount of both Synesthesia & SOFA HRTF preserves O(1) CoW clone & full rollback isolation
+    assert (try state.enable_synesthesia(SynesthesiaConfig.default_48k())).is_ok()
+    state.mount_sofa_dataset("kemar", SofaHrtfDataset.kemar_reference())
+    assert state.synesthesia is .Some(_)
+    assert state.sofa_dataset_count() == 1u64
+
+    let cow_clone = state.clone()
+    // Mutating the clone does NOT affect the original state!
+    let analyzed = cow_clone.feed_synesthesia_mono(dummy_pcm.view_of())
+    let analyzed2 = cow_clone.feed_synesthesia_mono(dummy_pcm.view_of())
+    let analyzed3 = cow_clone.feed_synesthesia_mono(dummy_pcm.view_of())
+    assert (analyzed + analyzed2 + analyzed3) >= 1u64
+    if state.synesthesia_frame() is .Some(orig_f) && cow_clone.synesthesia_frame() is .Some(clone_f) {
+        assert orig_f.sample_position == 0u64
+        assert clone_f.sample_position == 1536u64
+    } else {
+        assert false
+    }
+
+    // Disabling restores zero-cost `.None` dormancy cleanly
+    state.disable_synesthesia()
+    state.disable_sofa_hrtf()
+    assert state.synesthesia is .None
+    assert state.sofa_hrtf is .None
+}
+
+test "w14_synesthesia_all_fft_sizes_windows_and_sofa_cartesian_json" {
+    // Verify all 4 FFT sizes (256, 512, 1024, 2048), Hann & Blackman-Harris, 50% & 75% overlap via `push_samples`
+    let sizes: [u64; 4] = [256u64, 512u64, 1024u64, 2048u64]
+    let sig = Vec.with_capacity<f32>(4096u64)
+    for i in 0u64..4096u64 {
+        let (s, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * 1000.0 * i.to_f64() / RATE_F64)
+        sig.push((s * 0.8).to_f32())
+    }
+    for si in 0u64..4u64 {
+        let cfg = SynesthesiaConfig.default_48k()
+        cfg.fft_size = sizes[si]
+        cfg.window = if (si & 1u64) == 0u64 { .Hann } else { .BlackmanHarris }
+        cfg.overlap = if (si & 1u64) == 0u64 { .Overlap50 } else { .Overlap75 }
+        cfg.num_log_bands = 16u64
+        let a = SynesthesiaAnalyzer.new(cfg) catch { _ => { assert false; return } }
+        let alloc0 = std.perf.heap_allocs()
+        let frames = a.push_samples(sig.view_of())
+        let alloc_d = std.perf.heap_allocs() - alloc0
+        assert frames >= 3u64
+        assert alloc_d == 0u64
+        let fr = a.latest_frame()
+        assert std.f32.abs(fr.features.centroid_hz - 1000.0f32) < 95.0f32
+        assert fr.bands.mid > 0.3f32
+    }
+
+    // Verify SOFA-JSON cartesian SourcePosition conversion (+Y = left = +90 deg, -Y = right = -90 deg)
+    let cart_json = "{\"SOFAConventions\":\"SimpleFreeFieldHRIR\",\"SOFAConventionsVersion\":\"2.0\",\"Title\":\"Cartesian Test\",\"Data.SamplingRate\":48000,\"SourcePosition:Type\":\"cartesian\",\"SourcePosition\":[[0,1.4,0],[0,-1.4,0],[1.4,0,0]],\"Data.IR\":[[[1,0,0,0,0,0,0,0],[0,0,0,1,0,0,0,0]],[[0,0,0,1,0,0,0,0],[1,0,0,0,0,0,0,0]],[[1,0,0,0,0,0,0,0],[1,0,0,0,0,0,0,0]]]}"
+    let ds = SofaHrtfDataset.parse_sofa_json(cart_json) catch { _ => { assert false; return } }
+    assert ds.num_measurements == 3u64
+    assert std.f32.abs(ds.positions[0u64].azim_deg - 90.0f32) < 0.1f32
+    assert std.f32.abs(ds.positions[1u64].azim_deg - (-90.0f32)) < 0.1f32
+    assert std.f32.abs(ds.positions[2u64].azim_deg) < 0.1f32
+    assert ds.itd_samples[0u64] > 2.5f32
+    assert ds.itd_samples[1u64] < -2.5f32
+    assert std.f32.abs(ds.itd_samples[2u64]) < 0.05f32
+}

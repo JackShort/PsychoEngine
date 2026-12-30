@@ -273,6 +273,11 @@ pub struct AudioState {
 
     // Opt-in multi-bounce geometric ray-acoustics auto-RT60 probe state (CoW-clean O(1) clone)
     pub ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
+
+    // Opt-in real-time Audio Synesthesia FFT/spectral/beat analysis & SOFA custom HRTF catalog
+    // (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant)
+    pub synesthesia: Option<std.Cow<SynesthesiaState>> = .None
+    pub sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -300,6 +305,8 @@ pub fn AudioState.default() -> AudioState {
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: .None,
+        synesthesia: .None,
+        sofa_hrtf: .None,
     }
 }
 
@@ -517,6 +524,8 @@ pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfi
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: .None,
+        synesthesia: .None,
+        sofa_hrtf: .None,
     }
     state.rebuild_derived()
     state.sync_anchor()
@@ -2437,6 +2446,8 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: move ray_acoustics,
+        synesthesia: .None,
+        sofa_hrtf: .None,
     }
     s.rebuild_derived()
     s.sync_anchor()
@@ -2493,6 +2504,40 @@ pub fn AudioState.carry_with_extensions(
     next.sync_anchor()
 }
 
+@deterministic
+priv fn AudioState.is_sim_dormant(s: AudioState) -> bool {
+    let cfg = s.config.view()
+    s.emitters.is_empty()
+        && s.zones.view().is_empty()
+        && s.rooms.is_empty()
+        && s.score is .None
+        && cfg.music is .None
+        && cfg.soundscapes.is_empty()
+        && cfg.ray_acoustics is .None
+        && s.environment.soundscape_gains.is_empty()
+        && s.last_zone_eval.sends.is_empty()
+        && s.last_zone_eval.active_zone is .None
+        && s.last_zone_eval.active_soundscape is .None
+        && s.last_zone_eval.lowpass_hz is .None
+        && s.last_zone_eval.peak_send == 0.0f32
+        && !s.environment.submerged
+        && s.environment.wind_speed == 0.0f32
+        && s.environment.wind_norm == 0.0f32
+        && s.environment.rain == 0.0f32
+        && s.environment.snow == 0.0f32
+        && s.environment.wetness == 0.0f32
+        && s.environment.fog == 0.0f32
+        && s.environment.submersion_depth == 0.0f32
+        && s.environment.water_proximity == 0.0f32
+        && s.environment.water_speed == 0.0f32
+        && s.environment.water_foam == 0.0f32
+        && s.environment.waterfall_proximity == 0.0f32
+        && s.environment.underwater_cutoff_hz == 20_000.0f32
+        && s.environment.underwater_gain == 1.0f32
+        && s.synesthesia is .None
+        && s.sofa_hrtf is .None
+}
+
 @derive(Copy, Eq, Show)
 pub struct AudioSimPlugin {}
 
@@ -2533,6 +2578,11 @@ impl pe_plugin.SimPlugin<AudioState> for AudioSimPlugin {
     }
 
     fn post_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if state.is_sim_dormant() {
+            state.tick = ctx.tick
+            state.listener.cut = false
+            return
+        }
         state.post_physics_tick(ctx.tick, AudioScene.empty(), .None, .None, .None, .None) catch {
             AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
         }
