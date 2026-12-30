@@ -1,0 +1,113 @@
+/// Engine-owned physical sky & cloud-layer swap contract (`SkyProvider`).
+///
+/// Core `packages/pe-stage` depends ONLY on this domain-agnostic interface (never on
+/// `plugins/atmosphere`), shipping a lightweight analytical procedural sky fallback for
+/// unlinked `--no-plugins` builds while allowing `plugins/atmosphere` (behind `// #if pe-atmosphere`)
+/// to supply full physical sky LUTs, multi-scattering, 9-band SH irradiance, resolved clouds,
+/// and optics telemetry with 0 bytes leaked when unlinked.
+namespace pe_plugin
+
+/// Per-frame camera, timing, and weather query passed to a `SkyProvider`.
+pub struct SkySample {
+    pub eye: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub seconds: f32 = 0.0f32
+    pub offline: bool = false
+    pub sun: [f32; 3] = [-0.64f32, 0.59f32, -0.49f32]
+    pub sun_strength: f32 = 3.6f32
+    pub fog: f32 = 0.7f32
+    pub clouds: f32 = 0.45f32
+    pub rain: f32 = 0.0f32
+    pub snow: f32 = 0.0f32
+    pub cloud_type: Option<f32> = .None
+    pub cloud_density: Option<f32> = .None
+    pub cirrus: Option<f32> = .None
+}
+
+pub fn SkySample.default() -> SkySample {
+    SkySample {}
+}
+
+/// Resolved planet-scale volumetric cloud parameters returned by a `SkyProvider`.
+pub struct CloudLayerInfo {
+    pub active: bool = false
+    pub shadow_active: bool = false
+    pub cirrus_active: bool = false
+    pub sky_coupled: bool = false
+    pub sea_level: f32 = 0.0f32
+    pub planet_radius: f32 = 6371000.0f32
+    pub base_altitude: f32 = 1500.0f32
+    pub thickness: f32 = 2800.0f32
+    pub coverage: f32 = 0.0f32
+    pub cloud_type: f32 = 0.5f32
+    pub density: f32 = 1.0f32
+    pub detail: f32 = 0.38f32
+    pub erosion: f32 = 0.35f32
+    pub curl: f32 = 0.35f32
+    pub anvil: f32 = 0.25f32
+    pub cirrus: f32 = 0.0f32
+    pub cirrus_altitude: f32 = 9500.0f32
+    pub multi_scatter: f32 = 1.0f32
+    pub silver_lining: f32 = 0.85f32
+    pub wind: [f32; 2] = [14.0f32, -6.0f32]
+    pub evolution: f32 = 0.25f32
+    pub seed: u32 = 42u32
+    pub shadow_strength: f32 = 0.72f32
+    pub shadow_reach: f32 = 2400.0f32
+}
+
+pub fn CloudLayerInfo.inactive() -> CloudLayerInfo {
+    CloudLayerInfo {}
+}
+
+/// Diagnostic snapshot of the active sky radiance lookup table (`rgba16float`).
+pub struct SkyLookupReport {
+    pub size: [u32; 2] = [0u32, 0u32]
+    pub bytes: u64 = 0u64
+    pub orders: u32 = 0u32
+    pub altitude_m: f32 = 0.0f32
+    pub zenith: [f32; 4] = [0.0f32; 4]
+    pub horizon: [f32; 4] = [0.0f32; 4]
+    pub hemisphere: [f32; 3] = [0.0f32; 3]
+    pub multiple: [f32; 3] = [0.0f32; 3]
+    pub optical_depth: [f32; 3] = [0.0f32; 3]
+    pub updates: u32 = 0u32
+    pub last_upload_bytes: u64 = 0u64
+    pub last_build_ms: f64 = 0.0
+}
+
+/// Per-frame sky illumination & cache diagnostics for atmosphere optics reporting.
+pub struct SkyOpticsReport {
+    pub altitude_m: f32 = 0.0f32
+    pub is_moon: bool = false
+    pub solar_visibility: f32 = 0.0f32
+    pub lunar_visibility: f32 = 0.0f32
+    pub solar_tau: [f32; 3] = [0.0f32; 3]
+    pub has_authored_sky: bool = false
+    pub cache_reason: str = "initial"
+    pub sky_ms: f64 = 0.0
+    pub lookup: Option<SkyLookupReport> = .None
+}
+
+/// Complete physical sky illumination, optional updated `rgba16float` LUT bytes,
+/// planet cloud layer parameters, and optics telemetry for one rendered frame.
+pub struct SkyFrameOutput {
+    pub sun: pe_math.Vec4 = pe_math.Vec4.zero()
+    pub direct: pe_math.Vec4 = pe_math.Vec4.zero()
+    pub solar: pe_math.Vec4 = pe_math.Vec4.zero()
+    pub lunar: pe_math.Vec4 = pe_math.Vec4.zero()
+    pub aerial: pe_math.Vec4 = pe_math.Vec4.zero()
+    pub ambient_gain: f32 = 1.0f32
+    pub ambient: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub diffuse: [pe_math.Vec4; 9] = [pe_math.Vec4.zero(); 9]
+    pub exposure_gain: f32 = 1.0f32
+    /// Non-empty only when the sky lookup table was rebuilt or `need_table` was requested.
+    pub table_size: [u32; 2] = [0u32, 0u32]
+    pub table: Vec<u8> = []
+    pub clouds: CloudLayerInfo = CloudLayerInfo {}
+    pub report: SkyOpticsReport = SkyOpticsReport {}
+}
+
+/// Generic swap trait implemented by physical sky/atmosphere plugins (such as `pe-atmosphere`).
+pub trait SkyProvider {
+    fn evaluate_sky(mut p: Self, sample: SkySample, need_table: bool) -> SkyFrameOutput
+}

@@ -1,10 +1,76 @@
 namespace pe_player_web
 
+/// Host-mounted surface deformation & film history adapter for `pe_stage.RunningScene` (cloth & hair strands).
+struct WebStageSurface {
+    // #if pe-cloth
+    cloth: pe_cloth.LiveClothHost = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+}
+
+impl pe_stage.StageSurfaceHost for WebStageSurface {
+    fn present_surface(
+        mut s: WebStageSurface, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+        a: world.Arcade, picture: pe_render.Picture, ctx: pe_stage.StagePresentContext,
+    ) -> Result<(), str> {
+        // #if pe-cloth
+        if !s.cloth.is_empty() {
+            return s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)
+        }
+        // #endif pe-cloth
+        let _ = s; let _ = painter; let _ = k; let _ = a; let _ = picture; let _ = ctx
+        .Ok(())
+    }
+
+    fn surface_needs_projection(s: WebStageSurface) -> bool {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.needs_projection() }
+        // #endif pe-cloth
+        let _ = s
+        false
+    }
+
+    fn encode_surface_deform(
+        mut s: WebStageSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
+    ) -> bool {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.encode_gpu(mut living, mut k, projected) }
+        // #endif pe-cloth
+        let _ = s; let _ = living; let _ = k; let _ = projected
+        true
+    }
+
+    fn hold_surface_film(mut s: WebStageSurface) -> u64 {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.hold_film_staged() }
+        // #endif pe-cloth
+        let _ = s
+        0u64
+    }
+
+    fn commit_surface_film(mut s: WebStageSurface, token: u64, lead: view pe_stage.StageLead) {
+        // #if pe-cloth
+        if !s.cloth.is_empty() {
+            s.cloth.commit_film_staged(token, |tok: u64| -> bool { lead.has_token(tok) })
+        }
+        // #endif pe-cloth
+        let _ = s; let _ = token; let _ = lead
+    }
+
+    fn resume_surface_film(mut s: WebStageSurface, token: u64) -> Result<(), str> {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.resume_film(token) }
+        // #endif pe-cloth
+        let _ = s; let _ = token
+        .Ok(())
+    }
+}
+
 /// GPU state belongs to the current scene. The game can advance, seek and
 /// restore independently, without putting GPU resources into its snapshots.
 struct WebEffects {
     // #if pe-atmosphere
     atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    sky_provider: Option<pe_atmosphere.PhysicalSkyProvider> = .None
     // #endif pe-atmosphere
     // #if pe-ocean
     ocean: pe_ocean.OceanPresentation = pe_ocean.OceanPresentation {}
@@ -31,6 +97,7 @@ struct WebEffects {
     // #if pe-deformer
     deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
     // #endif pe-deformer
+    surface: WebStageSurface = WebStageSurface {}
     ready: bool = false
 }
 
@@ -131,6 +198,19 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #if pe-deformer
     fx.deformer.retire_all(mut d)
     // #endif pe-deformer
+    // #if pe-cloth
+    fx.surface.cloth.clear()
+    // #endif pe-cloth
+}
+
+fn WebEffects.reset_scene_surfaces(mut fx: WebEffects) {
+    // #if pe-cloth
+    fx.surface.cloth.clear()
+    // #endif pe-cloth
+    // #if pe-atmosphere
+    fx.sky_provider = .None
+    // #endif pe-atmosphere
+    let _ = fx
 }
 
 fn WebEffects.precompile(
@@ -352,16 +432,127 @@ fn WebEffects.prepare_deformers(
 }
 // #endif pe-deformer
 
+// #if pe-atmosphere
+fn WebEffects.init_sky(mut fx: WebEffects, env: world.Environment, compact: bool) {
+    fx.sky_provider = .Some(pe_atmosphere.PhysicalSkyProvider.of(env, compact))
+}
+
+fn WebEffects.resolve_sky_for_stage(
+    mut fx: WebEffects,
+    mut rs: pe_stage.RunningScene,
+    w: world.Weather,
+    water_y: f32,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    consume_next: bool,
+) {
+    if std.mem.replace(mut fx.sky_provider, Option<pe_atmosphere.PhysicalSkyProvider>.None) is .Some(prov_in) {
+        let prov = move prov_in
+        rs.resolve_weather_with(mut prov, w, water_y, eye, seconds, consume_next)
+        fx.sky_provider = .Some(move prov)
+    }
+}
+// #endif pe-atmosphere
+
+// #if pe-cloth
+fn web_sync_cloth_report(h: view pe_cloth.LiveClothHost, mut rs: pe_stage.RunningScene) {
+    if h.is_empty() { return }
+    let s = h.summary()
+    rs.motion.set_external_surface(pe_stage.StageExternalSurfaceReport {
+        present: s.present, active_cloth: s.active_cloth, active_grooms: s.active_grooms
+        cloth_count: s.cloth_count, groom_count: s.groom_count, vertices: s.vertices
+        fine_vertices: s.fine_vertices, limbs: s.limbs, tears: s.tears, limit: s.limit
+        bank_bytes: s.bank_bytes, gpu_bytes: s.gpu_bytes, gpu_cloth: s.gpu_cloth
+        gpu_attachments: s.gpu_attachments, gpu_dispatches: s.gpu_dispatches
+        gpu_fallback: s.gpu_fallback, skipped: s.skipped, has_anchored: s.has_anchored
+        anchored_patterns: s.anchored_patterns, active_anchored: s.active_anchored
+        active_controls: s.active_controls, active_body_replacements: s.active_body_replacements
+        anchor_issues: move s.anchor_issues
+    })
+}
+// #endif pe-cloth
+
+fn WebEffects.write_presentation_report(fx: WebEffects, m: pe_stage.StageMotion, mut w: std.json.Writer) {
+    // #if pe-cloth
+    if !fx.surface.cloth.is_empty() && !m.has_non_cloth_presentation() {
+        fx.surface.cloth.write_report(mut w)
+        return
+    }
+    // #endif pe-cloth
+    let _ = fx
+    m.write_report(mut w)
+}
+
+fn WebEffects.advance_film(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, path: pe_stage.FilmPath, keep: bool,
+) -> Result<(), str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.advance_film_with(mut k, a, path, keep, true, mut surf)?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    .Ok(())
+}
+
+fn WebEffects.from_lead(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, path: pe_stage.FilmPath, advance: bool,
+) -> Result<(), str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.from_lead_with(mut k, a, path, advance, mut surf)?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    .Ok(())
+}
+
+fn WebEffects.sample_camera(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, alpha: f32, camera_seconds: f32,
+) -> Result<pe_stage.StageSubmission, str> {
+    // #if pe-atmosphere
+    let sky_t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let sky_seen = a.camera.interpolated(a.previous_camera, sky_t)
+    let sky_eye = pe_math.Vec3.from_array(sky_seen.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = rs.resolved_sky_seconds(sky_t, .Some(camera_seconds))
+    fx.resolve_sky_for_stage(mut rs, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    // #endif pe-atmosphere
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.sample_camera_presented(mut k, a, alpha, camera_seconds, mut surf)
+}
+
+fn WebEffects.sample_resolved(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, t: f32, cut: bool, how: pe_render.Onset, has_views: bool, display: [u32; 2],
+) -> Result<pe_stage.StageSubmission, str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.sample_resolved_presented(mut k, a, t, cut, how, has_views, display, mut surf)
+}
+
 fn WebEffects.camera(
     mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
     a: world.Arcade, alpha: f32, settle: bool, seconds: f32,
 ) -> Result<(), str> {
+    // #if pe-atmosphere
+    let sky_t = pe_math.f32_clamp(if settle { 1.0f32 } else { alpha }, 0.0f32, 1.0f32)
+    let sky_seen = a.camera.interpolated(a.previous_camera, sky_t)
+    let sky_eye = pe_math.Vec3.from_array(sky_seen.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = rs.resolved_sky_seconds(sky_t, .Some(seconds))
+    fx.resolve_sky_for_stage(mut rs, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    // #endif pe-atmosphere
     // #if pe-deformer
     fx.prepare_deformers(mut k, mut rs)?
     let def_host = std.mem.replace(mut fx.deformer, pe_deformer.DeformerHost.new())
     defer { fx.deformer = move def_host }
     // #endif pe-deformer
-    let _ = rs.draw_single_with_stages_deformed(mut k, a, alpha, settle,
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    let _ = rs.draw_single_with_stages_presented(mut k, a, alpha, settle, mut surf,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             fx.encode(point, ctx, mut e, mut d)
         },
@@ -374,6 +565,9 @@ fn WebEffects.camera(
             let _ = kp
             ok
         }, false, .Some(seconds))?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
     fx.check()
 }
 

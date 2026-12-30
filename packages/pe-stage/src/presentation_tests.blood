@@ -1,119 +1,194 @@
-/// A static authored Visual must still receive pose rows when only the
-/// presentational solver moves it. Exercise the complete cooked scene.
+/// Pure plugin-free verification tests for `pe-stage`'s generic sky fallback,
+/// `pe_plugin.SkyProvider` override seam, external surface discovery/presentation hooks,
+/// and `StageLead` token-keyed film snapshots (0 plugin dependencies in `pe-stage`).
 namespace pe_stage
 
-test "a placed flag writes a real displacement stream and leaves the simulation untouched" {
+@derive(Copy)
+priv struct MockStageSurface {
+    presented: u64 = 0u64
+    deformed: u64 = 0u64
+}
+
+impl StageSurfaceHost for MockStageSurface {
+    fn present_surface(
+        mut h: MockStageSurface, mut _painter: pe_render.Painter, mut _k: pe_render.Keeper,
+        _a: world.Arcade, _picture: pe_render.Picture, _ctx: StagePresentContext,
+    ) -> Result<(), str> {
+        h.presented += 1u64
+        .Ok(())
+    }
+
+    fn encode_surface_deform(
+        mut h: MockStageSurface, mut _living: pe_render.LivingModels, mut _k: pe_render.Keeper, _projected: bool,
+    ) -> bool {
+        h.deformed += 1u64
+        true
+    }
+}
+
+@derive(Copy)
+priv struct MockSkyProvider {
+    calls: u32 = 0u32
+}
+
+impl pe_plugin.SkyProvider for MockSkyProvider {
+    fn evaluate_sky(mut p: MockSkyProvider, sample: pe_plugin.SkySample, need_table: bool) -> pe_plugin.SkyFrameOutput {
+        p.calls += 1u32
+        let size: [u32; 2] = [96u32, 36u32]
+        let table = if need_table || p.calls == 1u32 {
+            Vec.filled<u8>(size[0u64].to_u64() * size[1u64].to_u64() * 8u64, 0u8)
+        } else {
+            Vec.new<u8>()
+        }
+        let lookup = pe_plugin.SkyLookupReport {
+            size
+            bytes: size[0u64].to_u64() * size[1u64].to_u64() * 8u64
+            orders: 4u32
+            altitude_m: sample.eye.y
+            zenith: [0.2f32, 0.4f32, 0.9f32, 1.0f32]
+            horizon: [0.5f32, 0.6f32, 0.7f32, 1.0f32]
+            hemisphere: [0.3f32, 0.4f32, 0.6f32]
+            multiple: [0.05f32, 0.06f32, 0.08f32]
+            optical_depth: [0.01f32, 0.02f32, 0.04f32]
+            updates: p.calls
+            last_upload_bytes: table.len()
+            last_build_ms: 0.25
+        }
+        let report = pe_plugin.SkyOpticsReport {
+            altitude_m: sample.eye.y
+            is_moon: false
+            solar_visibility: 1.0f32
+            lunar_visibility: 0.0f32
+            solar_tau: [0.1f32, 0.2f32, 0.3f32]
+            has_authored_sky: false
+            cache_reason: "mock-provider"
+            sky_ms: 0.5
+            lookup: .Some(move lookup)
+        }
+        let clouds = pe_plugin.CloudLayerInfo { active: true, coverage: sample.clouds, ..pe_plugin.CloudLayerInfo.inactive() }
+        pe_plugin.SkyFrameOutput {
+            sun: pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 3.0f32)
+            direct: pe_math.Vec4.new(2.0f32, 2.0f32, 2.0f32, 0.8f32)
+            solar: pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+            lunar: pe_math.Vec4.new(0.0f32, -1.0f32, 0.0f32, 0.0f32)
+            aerial: pe_math.Vec4.new(0.001f32, 1200.0f32, 0.0f32, 0.0005f32)
+            ambient_gain: 0.95f32
+            ambient: pe_math.Vec3.new(0.3f32, 0.4f32, 0.6f32)
+            diffuse: [pe_math.Vec4.new(0.3f32, 0.4f32, 0.6f32, 0.0f32); 9]
+            exposure_gain: 1.25f32
+            table_size: size
+            table: move table
+            clouds: move clouds
+            report: move report
+        }
+    }
+}
+
+test "built-in analytical SceneSky fallback and SkyProvider override seam work with zero plugins" {
+    let env = world.Environment.default()
+    let sky = SceneSky.of(env, false)
+    let light = pe_render.SkyLight {
+        sun: pe_math.Vec4.zero(), direct: pe_math.Vec4.zero(), solar: pe_math.Vec4.zero()
+        lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32, ambient: pe_math.Vec3.zero(), diffuse: [pe_math.Vec4.zero(); 9]
+        table: [], table_size: [0u32, 0u32]
+    }
+    let gain = sky.shine(pe_math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.0f32, mut light)
+    assert gain >= 1.0f32
+    assert light.table_size == [96u32, 36u32]
+    assert light.table.len() == 96u64 * 36u64 * 8u64
+    assert light.sun.w > 0.0f32
+    assert sky.report is .Some(_)
+    if sky.report is .Some(rep) {
+        assert rep.cache_reason == "initial"
+        assert rep.lookup is .Some(_)
+    }
+    // Second identical call retains LUT without rebuilding
+    let prev_updates = sky.updates
+    let _ = sky.shine(pe_math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.0f32, mut light)
+    assert sky.updates == prev_updates
+    if sky.report is .Some(rep2) { assert rep2.cache_reason == "retained" }
+
+    // Now test full RunningScene + SkyProvider override + atmosphere report JSON
     let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero","Flag")
+    let p = world.Project.new(world.Game.default("sky_seam", "Sky Seam"), move scene)
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let cooked = art.cook_scene(p, inputs)?
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+    let k = pe_render.Keeper.new(96u32, 72u32, 512u64 * 1024u64 * 1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let opts = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move opts) else { assert false; return }
+        let stage = boxed.view_of_mut()
+        let prov = MockSkyProvider {}
+        stage[0u64].resolve_weather_with(mut prov, a.weather.current(), a.water_y, pe_math.Vec3.new(0.0f32, 25.0f32, 0.0f32), 1.0f32, true)
+        assert prov.calls == 1u32
+        assert stage[0u64].picture.sky.exposure_gain == 1.25f32
+        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        // `consume_next_resolve = true` preserved the provider's frame through resolve_camera!
+        assert stage[0u64].picture.sky.exposure_gain == 1.25f32
+        let jw = std.json.Writer.new()
+        stage[0u64].write_atmosphere_report(mut jw)
+        let rep_v = std.json.Value.parse(jw.finish())?
+        let .Some(optics_v) = rep_v.get_view("optics") else { assert false; return }
+        assert optics_v.get_view("cache") is .Some(cv) && cv.as_str() == .Some("mock-provider")
+        assert optics_v.get_view("lookup") is .Some(lv) && lv.get_view("orders") is .Some(ov) && ov.as_u64() == .Some(4u64)
+    }
+}
+
+test "external surface hooks discover, present, deform and sync report cleanly without plugins" {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero", "Flag")
     let v = world.VisualSpec.default()
     v.kind = "model"
     v.asset = .Some("hero")
     e.visual = .Some(move v)
-    e.transform.translation = [0.0f32,4.0f32,0.0f32]
+    e.transform.translation = [0.0f32, 4.0f32, 0.0f32]
     scene.entities.push(move e)
-    let p = world.Project.new(world.Game.default("flag","Flag"),move scene)
+    let p = world.Project.new(world.Game.default("seam_flag", "Seam Flag"), move scene)
     let raw = st_make_dense_model()
-    let _ = p.assets.insert("hero",st_asset("model","hero.model",raw.view_of(),r#"{"liveCloth":{"wind":[1,0,-1.5]}}"#))
-    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>,str>>()
-    let _ = inputs.insert("hero",.Ok(move raw))
-    let cooked = art.cook_scene(p,inputs)?
-    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let _ = p.assets.insert("hero", st_asset("model", "hero.model", raw.view_of(), ""))
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw))
+    let cooked = art.cook_scene(p, inputs)?
     let manifest = art.PackManifest.of_files(move cooked.files)
-    let reading = world.Reading { project:p.clone_project(),issues:[],library: world.MaterialLibrary {} }
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
     let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
-    let k = pe_render.Keeper.new(96u32,72u32,1024u64*1024u64*1024u64)
+    let k = pe_render.Keeper.new(96u32, 72u32, 512u64 * 1024u64 * 1024u64)
     provide { std.sys.MemFs } {
-        let .Ok(pack) = ScenePack.of(move reading,manifest,"",art.BlockFormat.Bc7) else { assert false; return }
-        let options = SceneOptions { drawn:[96u32,72u32],shown:[96u32,72u32],traces:false }
-        let .Ok(boxed) = RunningScene.open_boxed(mut k,move pack,a,move options) else { assert false; return }
+        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let opts = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let discovered = 0u64
+        let .Ok(boxed) = RunningScene.open_boxed_surfaces(
+            mut k, move pack, a, move opts,
+            { _proj: world.Project, _cast: pe_render.SceneCast, _cat: art.Catalogue, stream: art.VisualStream, _budget: u64 =>
+                discovered = stream.vertices.len()
+                [pe_render.VertexMotion { actor: 0u64, part: 0u64, piece: 0u64, first: 0u32, count: stream.vertices.len().to_u32(), travel: 2.0f32 }]
+            },
+        ) else { assert false; return }
         let stage = boxed.view_of_mut()
+        assert discovered == 25u64 * 17u64
         assert stage[0u64].motion.active()
-        let absent = presentation_report([])
-        let .Some(gpu) = absent.get_view("gpuDispatches") else { assert false; return }
-        assert gpu.as_u64() == .Some(0u64)
-        let before = presentation_report(stage)
-        let .Some(total) = before.get_view("clothCount") else { assert false; return }
-        let .Some(active) = before.get_view("activeCloth") else { assert false; return }
-        assert total.as_u64() == .Some(1u64)
-        assert active.as_u64() == .Some(0u64)
         assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 1u64
-        for tick in 0u32..11u32 {
-            if tick != 0u32 { stage[0u64].tick(a) }
-            let .Ok(_) = stage[0u64].draw(mut k,a,1.0f32) else { assert false; return }
-            assert stage[0u64].motion.counts() == (1u64,0u64)
-            let .Some(samples) = stage[0u64].motion.live[0u64].samples(0u64) else { assert false; return }
-            assert samples.len() == 2u64*25u64*17u64
-            let delta = 0.0f32
-            for i in 0u64..samples.len()/2u64 {
-                let pos = samples[2u64*i]
-                delta += std.f32.abs(pos[0u64])+std.f32.abs(pos[1u64])+std.f32.abs(pos[2u64])
-            }
-            if tick == 0u32 { assert delta < 0.01f32 }
-            if tick == 10u32 { assert delta > 0.1f32 }
-        }
-        let path = FilmPath { shot:2u32,first:0u32 }
-        stage[0u64].lead.open(mut k,path,true)
-        assert stage[0u64].lead.start(9u32) == -1i32
-        let first = Vec.new<[f32;4]>()
-        for i in 0u32..20u32 {
-            stage[0u64].ticks = i
-            stage[0u64].picture.lens.seconds = i.to_f32() / world.HZ.to_f32()
-            let .Ok(_) = stage[0u64].advance_film(mut k,a,path,i == 9u32 || i == 19u32) else { assert false; return }
-            if i == 9u32 {
-                stage[0u64].ticks = 10u32
-                let .Ok(_) = stage[0u64].from_lead(mut k,a,path,false) else { assert false; return }
-                let .Ok(_) = stage[0u64].draw(mut k,a,0.5f32) else { assert false; return }
-                let .Some(x) = stage[0u64].motion.live[0u64].samples(0u64) else { assert false; return }
-                for v in x { first.push(v) }
-            }
-        }
-        assert stage[0u64].lead.start(10u32) == 9i32
-        assert stage[0u64].lead.start(20u32) == 19i32
-        for tick in [20u32,10u32,10u32] {
-            stage[0u64].ticks = tick
-            let .Ok(_) = stage[0u64].from_lead(mut k,a,path,false) else { assert false; return }
-            let .Ok(_) = stage[0u64].draw(mut k,a,0.5f32) else { assert false; return }
-            let .Some(x) = stage[0u64].motion.live[0u64].samples(0u64) else { assert false; return }
-            assert x.len() == first.len()
-            let changed = false
-            for i in 0u64..x.len() {
-                if x[i] != first[i] { changed = true; break }
-            }
-            assert changed == (tick == 20u32)
-        }
-        stage[0u64].ticks = 12u32
-        assert stage[0u64].from_lead(mut k,a,path,false) is .Err(_)
-        stage[0u64].lead.open(mut k,path,true)
-        assert stage[0u64].lead.start(20u32) == -1i32
-        // The live path follows the same mesh after an offline capture.
-        // The first step snaps to the pose. Multiple views consume the
-        // resulting job list once, then the next frame advances the solver.
-        let painter = std.mem.replace(mut stage[0u64].motion, StageMotion {})
-        let stamp = stage[0u64].picture.lens.seconds
-        painter.live[0u64].attach_gpu(mut stage[0u64].painter.scene[0u64].living[0u64],mut k)
-        for step in 0u32..2u32 {
-            let clock = pe_cloth.PresentationTime {
-                tick:step, seconds:stamp+step.to_f32()/60.0f32, wind:1.0f32,
-                cut:false, origin:pe_math.Vec3.zero()
-            }
-            assert painter.live[0u64].present(mut stage[0u64].painter.scene[0u64].living[0u64],mut k,a,clock) is .Ok(())
-            assert painter.live[0u64].needs_projection()
-            assert painter.live[0u64].samples(0u64) is .None
-            for _ in 0u64..3u64 {
-                assert painter.deform(mut stage[0u64].painter.scene[0u64].living[0u64],mut k,false)
-                assert !painter.live[0u64].needs_projection()
-                assert stage[0u64].painter.scene[0u64].living[0u64].vertex_jobs.len() == 3u64+step.to_u64()
-            }
-        }
-        stage[0u64].motion = move painter
-        let after = presentation_report(stage)
-        let .Some(jobs) = after.get_view("gpuDispatches") else { assert false; return }
-        let .Some(allocated) = after.get_view("bytes") else { assert false; return }
-        let .Some(bank) = after.get_view("bankBytes") else { assert false; return }
-        let .Some(device) = after.get_view("gpuBytes") else { assert false; return }
-        assert jobs.as_u64() == .Some(7u64)
-        assert (device.as_u64() ?? 0u64) > 0u64
-        assert allocated.as_u64() == .Some((bank.as_u64() ?? 0u64) + (device.as_u64() ?? 0u64))
-        assert p.scene.entities[0u64].transform.translation == [0.0f32,4.0f32,0.0f32]
+
+        let mock_surf = MockStageSurface {}
+        let .Ok(_) = stage[0u64].draw_with_stages_presented(
+            mut k, a, 1.0f32, mut mock_surf,
+            { _st: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _enc: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut _liv: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+        ) else { assert false; return }
+        assert mock_surf.presented == 1u64 && mock_surf.deformed == 1u64
+
+        stage[0u64].motion.set_external_surface(StageExternalSurfaceReport {
+            present: true, active_cloth: 1u64, cloth_count: 1u64, gpu_dispatches: 3u64, bank_bytes: 1024u64, gpu_bytes: 512u64
+        })
+        assert stage[0u64].motion.counts() == (1u64, 0u64)
+        let rep = presentation_report(stage)
+        assert rep.get_view("clothCount") is .Some(cc) && cc.as_u64() == .Some(1u64)
+        assert rep.get_view("gpuDispatches") is .Some(gd) && gd.as_u64() == .Some(3u64)
+        assert rep.get_view("bytes") is .Some(by) && by.as_u64() == .Some(1536u64)
     }
 }

@@ -16,7 +16,11 @@ priv struct Troupe {
 
 /// Measures all models and lets the actors take their places. `s` is the geometry of the models, which is
 /// packed after this.
-priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream, ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion, binding: u64) -> Result<Troupe, str> fails {
+priv fn cast_scene(
+    mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream,
+    ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion, binding: u64,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<Troupe, str> fails {
     pe_render.KeepError, pe_gpu_abi.AbiError
 } {
     let tracks = s.take_tracks()
@@ -89,8 +93,10 @@ priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catal
     s.indices.append_copy(more)
     let deltas = s.deltas.len()
     for m in models { for p in m.model.pieces { if p.detail_morph is .Some(d) { deltas += d.count() } } }
-    motion.discover(project,cast,c,s,poses,deltas,binding)
-    cast.require_motion(mut draws,motion.bindings)
+    let budget = pe_render.deformation_budget(cast, poses, deltas, binding)
+    let external_bindings = on_discover(project, cast, c, s, budget)
+    motion.discover_with(project, cast, c, s, budget, move external_bindings)
+    cast.require_motion(mut draws, motion.bindings)
     s.pack()
     let pieces = 0u64
     for a in cast.actors { for p in a.parts { pieces += p.paints.len() } }
@@ -162,6 +168,19 @@ pub fn RunningScene.open(mut k: pe_render.Keeper, move pack: ScenePack, a: world
     .Ok(built.take())
 }
 
+/// Opens a scene while allowing an optional host-mounted surface plugin (e.g. cloth/hair) to
+/// discover `VertexMotion` bindings against the unpacked `VisualStream` before GPU packing.
+pub fn RunningScene.open_surfaces(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    a: world.Arcade,
+    move options: SceneOptions,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<RunningScene, str> {
+    let built = RunningScene.open_boxed_surfaces(mut k, move pack, a, move options, on_discover)?
+    .Ok(built.take())
+}
+
 /// Keep the scene in a single allocation from its construction through the caller's handoff.
 /// Returning it by value through nested Results also reserves a full scene in each caller frame,
 /// exhausting the browser's stack budget during painter setup.
@@ -170,11 +189,34 @@ pub fn RunningScene.open_boxed(mut k: pe_render.Keeper, move pack: ScenePack, a:
     RunningScene.open_with_library(mut k, move pack, a, move options, library)
 }
 
+/// Boxed variant accepting a host-owned external surface discovery callback.
+pub fn RunningScene.open_boxed_surfaces(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    a: world.Arcade,
+    move options: SceneOptions,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> {
+    let library = std.mem.replace(mut pack.library, world.MaterialLibrary {})
+    RunningScene.open_with_library_surfaces(mut k, move pack, a, move options, library, on_discover)
+}
+
 /// Open with the material definitions held by a live session across its levels.
 pub fn RunningScene.open_with_library(
     mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
 ) -> Result<std.Box<RunningScene>, str> {
-    open_scene(mut k, move pack, a, move options, library) catch {
+    RunningScene.open_with_library_surfaces(
+        mut k, move pack, a, move options, library,
+        { _p: world.Project, _cast: pe_render.SceneCast, _cat: art.Catalogue, _s: art.VisualStream, _budget: u64 => Vec.new<pe_render.VertexMotion>() },
+    )
+}
+
+/// Open with a shared material library AND a host-owned external surface discovery callback.
+pub fn RunningScene.open_with_library_surfaces(
+    mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> {
+    open_scene(mut k, move pack, a, move options, library, on_discover) catch {
         pe_render.KeepError.Full { label, wanted, left } => .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         pe_render.KeepError.Format { label, format } => .Err("${label} has the format ${format}, whose size nobody entered")
         pe_render.ShaderError.Mark { mark, found } => .Err("the shader holds the mark ${mark} ${found} times")
@@ -1107,7 +1149,10 @@ priv fn discover_authored_micro_disp(
     .Some(move spec)
 }
 
-priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary) -> Result<std.Box<RunningScene>, str> fails {
+priv fn open_scene(
+    mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> fails {
     pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
 } {
     let ScenePack { project, catalogue, base, textures, sky: backdrop, prefix, native, baked_light, scenery_pages, cell_patch, landscape, .. } = move pack
@@ -1207,7 +1252,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         pe_render.Painter.opened(mut k, picture, how, move traced, .None, move graph, native)?
     } else {
         table.teach(library, mut looks, layer_of)
-        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces, mut motion, options.binding)?
+        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces, mut motion, options.binding, on_discover)?
         how.presentation_sim = motion.active()
         let Troupe { living, lists, traced: over, pieces, programs } = match move made { .Ok(t) => move t, .Err(why) => return .Err(why) }
         over.colour(picture.textures)
@@ -1325,11 +1370,6 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
             micro_disp = .Some(move disp)
         }
     }
-    // #if pe-cloth
-    if options.gpu_cloth && !motion.live.is_empty() && !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
-        motion.live[0u64].attach_gpu(mut painter.scene[0u64].living[0u64],mut k)
-    }
-    // #endif pe-cloth
     let arm_source = Vec.new<ArmSource>()
     if options.retain_arm {
         let positions = art.VisualStream.new()

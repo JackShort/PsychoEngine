@@ -1486,11 +1486,49 @@ priv fn open_running_scene_boxed(
     move pack_box: std.Box<pe_stage.ScenePack>,
     game: WebGameSession,
     move opts: pe_stage.SceneOptions,
+    mut effects: WebEffects,
 ) -> Result<std.Box<pe_stage.RunningScene>, str> {
+    let gpu_cloth = opts.gpu_cloth
+    let compact = opts.tier.is_compact()
+    let open_env = pack_box.view_of()[0u64].project.game.environment.clone_env()
     let shore = WebPluginSet.static_water(pack_box.view_of()[0u64].project)
     let packs = pack_box.view_of_mut()
-    packs[0u64].terrain_in_water(opts.tier.is_compact(), move shore)
-    pe_stage.RunningScene.open_with_library(mut keeper, pack_box.take(), game.run.state.play, move opts, game.material_library)
+    packs[0u64].terrain_in_water(compact, move shore)
+    // #if pe-cloth
+    let cloth_host = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+    let built = pe_stage.RunningScene.open_with_library_surfaces(
+        mut keeper, pack_box.take(), game.run.state.play, move opts, game.material_library,
+        { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
+            let out = Vec.new<pe_render.VertexMotion>()
+            // #if pe-cloth
+            out = cloth_host.discover_into(proj, cast, cat, stream, budget)
+            // #endif pe-cloth
+            let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
+            move out
+        },
+    )?
+    // #if pe-cloth
+    {
+        let rsl = built.view_of_mut()
+        if gpu_cloth && !cloth_host.is_empty() && !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
+            cloth_host.attach_gpu(mut rsl[0u64].painter.scene[0u64].living[0u64], mut keeper)
+        }
+        web_sync_cloth_report(cloth_host, mut rsl[0u64])
+    }
+    effects.surface.cloth = move cloth_host
+    // #endif pe-cloth
+    let _ = gpu_cloth
+    // #if pe-atmosphere
+    {
+        let rsl = built.view_of_mut()
+        effects.init_sky(open_env, compact)
+        effects.resolve_sky_for_stage(mut rsl[0u64], open_env.weather(), open_env.water_y, rsl[0u64].picture.lens.eye, 0.0f32, false)
+    }
+    // #endif pe-atmosphere
+    let _ = open_env
+    let _ = effects
+    .Ok(move built)
 }
 
 priv struct ParsedOpenOpts {
@@ -1802,6 +1840,7 @@ pub fn WebScenePainter.open_boxed(
     ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format, move given)?
 
     let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json, opts.gpu_features, opts.max_bindless_textures)
+    let effects = WebEffects {}
     let running = {
         let kl = keeper_box.view_of_mut()
         open_running_scene_boxed(mut kl[0u64], move pack_box, game, pe_stage.SceneOptions {
@@ -1816,14 +1855,13 @@ pub fn WebScenePainter.open_boxed(
             notes: false // WebGPU core does not expose PRIMITIVE_INDEX
             jitter: opts.smooth.is_temporal()
             read: false
-        })?
+        }, mut effects)?
     }
 
     let can_coat = false
     for i in 0u64..authored.scripts.len() {
         if authored.scripts.val_at_view(i) is .Some(raw) && raw.contains("coat") { can_coat = true; break }
     }
-    let effects = WebEffects {}
     let keepers = keeper_box.view_of_mut()
     effects.precompile(mut keepers[0u64], running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
     .Ok(finish_web_scene_painter_boxed(
@@ -2655,10 +2693,10 @@ fn WebScenePainter.prepare_picture(
             if film_advance {
                 rsl[0u64].picture.lens.seconds = camera_seconds
                 rsl[0u64].picture.now.weather.x = weather.wind
-                rsl[0u64].advance_film(mut sp.keeper,game.run.state.play,path,film_keep)?
+                sp.effects.advance_film(mut rsl[0u64], mut sp.keeper, game.run.state.play, path, film_keep)?
                 return .Ok(.Finished(sp.keeper.dev.finish_frame()))
             }
-            rsl[0u64].from_lead(mut sp.keeper,game.run.state.play,path,false)?
+            sp.effects.from_lead(mut rsl[0u64], mut sp.keeper, game.run.state.play, path, false)?
         }
         rsl[0u64].picture.lens.focus = focus
         rsl[0u64].picture.lens.rays = rays
@@ -2821,10 +2859,21 @@ fn WebScenePainter.present_picture(
 }
 
 fn apply_live_lens(
-    mut rs: pe_stage.RunningScene, arcade: world.Arcade, weather: world.Weather,
+    mut effects: WebEffects, mut rs: pe_stage.RunningScene, arcade: world.Arcade, weather: world.Weather,
     eye: pe_math.Vec3, target: pe_math.Vec3, fov: f32, roll_rad: f32, seconds: f32,
 ) -> Result<(), str> {
-    rs.resolve_weather(weather, arcade.water_y, eye.sub(pe_render.scene_origin(arcade).truncate()), seconds)
+    let sky_eye = eye.sub(pe_render.scene_origin(arcade).truncate())
+    let sky_resolved = false
+    // #if pe-atmosphere
+    if effects.sky_provider is .Some(_) {
+        effects.resolve_sky_for_stage(mut rs, weather, arcade.water_y, sky_eye, seconds, false)
+        sky_resolved = true
+    }
+    // #endif pe-atmosphere
+    let _ = effects
+    if !sky_resolved {
+        rs.resolve_weather(weather, arcade.water_y, sky_eye, seconds)
+    }
     rs.picture.lens.eye = eye
     rs.picture.lens.target = target
     rs.picture.lens.fov = fov
@@ -2853,16 +2902,18 @@ priv fn running_draw_custom_cam(
     views: [pe_render.SeatLens],
     display: [u32; 2],
 ) -> Result<(), str> {
-    apply_live_lens(mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
+    apply_live_lens(mut effects, mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
     // #if pe-deformer
     effects.prepare_deformers(mut keeper, mut rs)?
     let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
     defer { effects.deformer = move def_host }
     // #endif pe-deformer
-    let _ = rs.resolve_with_stages_deformed(
+    let surf = std.mem.replace(mut effects.surface, WebStageSurface {})
+    defer { effects.surface = move surf }
+    let _ = rs.resolve_with_stages_presented(
         mut keeper, arcade, alpha, is_cut,
         pe_render.Onset { cut: is_cut, relight: clear_gi, jitter: want_jitter, read: false, unseen },
-        views, display,
+        views, display, mut surf,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             effects.encode(point, ctx, mut e, mut d)
         },
@@ -2876,6 +2927,9 @@ priv fn running_draw_custom_cam(
             ok
         },
     )?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
     effects.check()?
     if !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].living.is_empty() {
         rs.painter.diag_apply_animation_morphs(arcade.poses, is_cut)
@@ -3024,6 +3078,7 @@ pub fn WebScenePainter.replace_scene(
         csb.release(mut sp.keeper)
     }
 
+    sp.effects.reset_scene_surfaces()
     let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, pe_stage.SceneOptions {
         gpu_cloth: true
         half_floats: sp.half_floats
@@ -3035,7 +3090,7 @@ pub fn WebScenePainter.replace_scene(
         notes: false
         jitter: sp.smooth.is_temporal()
         read: false
-    })?
+    }, mut sp.effects)?
 
     sp.effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
     // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
@@ -3309,11 +3364,23 @@ pub fn WebScenePainter.install_material_slice(
 }
 
 priv fn running_stream_models(
+    mut effects: WebEffects,
     mut rs: pe_stage.RunningScene,
     mut keeper: pe_render.Keeper,
     mut files: art.PackFiles,
     budget: Option<u64>,
 ) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    // #if pe-cloth
+    if !effects.surface.cloth.is_empty() {
+        let cloth = std.mem.replace(mut effects.surface.cloth, pe_cloth.LiveClothHost.new())
+        defer { effects.surface.cloth = move cloth }
+        rs.stream_models_with(mut keeper, mut files, budget, |n: pe_render.ModelNews, model: art.Model| {
+            cloth.on_detail_installed(n, model)
+        })?
+        return
+    }
+    // #endif pe-cloth
+    let _ = effects
     rs.stream_models(mut keeper, mut files, budget)?
 }
 
@@ -3321,7 +3388,7 @@ priv fn WebScenePainter.step_model_pages_before_draw(mut sp: WebScenePainter) {
     let rsl = sp.running.view_of_mut()
     if rsl[0u64].painter.scene.is_empty() || rsl[0u64].painter.scene[0u64].pages.is_empty() { return }
     let empty_files = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
-    let _: Option<()> = try running_stream_models(mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)
+    let _: Option<()> = try running_stream_models(mut sp.effects, mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)
     art.PackFiles.close(move empty_files)
 }
 
@@ -3430,7 +3497,7 @@ fn WebScenePainter.install_packet(
         rsl[0u64].painter.scene[0u64].pages[0u64].pages.take(move arrival)
         let empty_files = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
         let stream_res = try {
-            running_stream_models(mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)?
+            running_stream_models(mut sp.effects, mut rsl[0u64], mut sp.keeper, mut empty_files, sp.pages_budget_opt)?
             Result<(), str>.Ok(())
         } catch {
             _ => Result<(), str>.Err("Page ${page_id} GPU install failed")
@@ -4643,7 +4710,7 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
         write_page_report_json(mut jw, pr)
     }
     jw.key("presentationSim")
-    rsl[0u64].motion.write_report(mut jw)
+    sp.effects.write_presentation_report(rsl[0u64].motion, mut jw)
     jw.key("visuals")
     jw.begin_object()
     rsl[0u64].painter.write_visual_report(mut jw)
@@ -4656,7 +4723,7 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.key("clusterAdvice")
     write_cluster_advice_json(mut jw, sp.models_meta.view_of())
     jw.key("presentationSim")
-    rsl[0u64].motion.write_report(mut jw)
+    sp.effects.write_presentation_report(rsl[0u64].motion, mut jw)
     jw.end_object()
     jw.end_object()
 

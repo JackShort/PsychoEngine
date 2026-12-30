@@ -1,55 +1,265 @@
 /// The light of the sky for the painter.
+///
+/// Ships a lightweight analytical procedural sky fallback for unlinked (`--no-plugins`) games
+/// with zero dependency on external atmosphere plugins. When a physical atmosphere plugin is
+/// linked by a host, `SceneSky.apply_frame` / `RunningScene.resolve_weather_with` plugs full
+/// multi-scatter LUTs, 9-band SH diffuse irradiance, resolved clouds, and optics reports straight in.
 namespace pe_stage
+
+priv const SKY_INV_PI: f32 = 0.31830988618379067154f32
 
 /// The sky of a scene, with what it keeps from picture to picture.
 pub struct SceneSky {
-    solver: pe_atmosphere.SkySolver
-    env: pe_atmosphere.SkyEnvironment
+    optics: world.AtmosphereOptics
+    clouds_cfg: Option<world.Clouds> = .None
+    has_authored_sky: bool = false
+    day_cycle: f32 = 0.0f32
+    compact: bool = false
     weather: world.Weather
-    source: Option<pe_atmosphere.SkySource> = .None
+    cached_alt: f32 = -1.0e9f32
+    cached_sun_y: f32 = -2.0f32
+    cached_moon_y: f32 = -2.0f32
+    has_cache: bool = false
+    updates: u32 = 0u32
     build_ms: f64 = 0.0
     sky_ms: f64 = 0.0
     uploaded: u64 = 0u64
+    report: Option<pe_plugin.SkyOpticsReport> = .None
+    external_for_frame: bool = false
 }
 
 pub fn SceneSky.of(e: world.Environment, compact: bool = false) -> SceneSky {
-    SceneSky { solver: pe_atmosphere.SkySolver.new(if compact { .Compact } else { .Standard }), env: pe_atmosphere.SkyEnvironment.of(e), weather: e.weather() }
+    let optics = world.AtmosphereOptics.default()
+    let clouds_cfg: Option<world.Clouds> = .None
+    if e.atmosphere is .Some(a) {
+        if a.optics is .Some(o) { optics = o }
+        clouds_cfg = a.clouds
+    }
+    SceneSky {
+        optics
+        clouds_cfg
+        has_authored_sky: e.sky is .Some(_)
+        day_cycle: e.day_cycle
+        compact
+        weather: e.weather()
+    }
 }
 
-/// Works out the light at a height and a time. Returns how much more the eye opens in the dark. The table is
-/// made anew only if the sky is another one.
+/// Converts a `world.Weather` + observer query into a `pe_plugin.SkySample`.
+pub fn sky_sample_from_weather(w: world.Weather, eye: pe_math.Vec3, seconds: f32, offline: bool = false) -> pe_plugin.SkySample {
+    pe_plugin.SkySample {
+        eye, seconds, offline
+        sun: w.sun, sun_strength: w.sun_strength, fog: w.fog, clouds: w.clouds, rain: w.rain, snow: w.snow
+        cloud_type: w.cloud_type, cloud_density: w.cloud_density, cirrus: w.cirrus
+    }
+}
+
+/// Converts a plugin-supplied `pe_plugin.CloudLayerInfo` into `pe_render.PlanetClouds`.
+pub fn planet_clouds_from_info(c: pe_plugin.CloudLayerInfo) -> pe_render.PlanetClouds {
+    pe_render.PlanetClouds {
+        active: c.active, shadow_active: c.shadow_active, cirrus_active: c.cirrus_active, sky_coupled: c.sky_coupled
+        sea_level: c.sea_level, planet_radius: c.planet_radius, base_altitude: c.base_altitude, thickness: c.thickness
+        coverage: c.coverage, cloud_type: c.cloud_type, density: c.density, detail: c.detail, erosion: c.erosion
+        curl: c.curl, anvil: c.anvil, cirrus: c.cirrus, cirrus_altitude: c.cirrus_altitude, multi_scatter: c.multi_scatter
+        silver_lining: c.silver_lining, wind: c.wind, evolution: c.evolution, seed: c.seed
+        shadow_strength: c.shadow_strength, shadow_reach: c.shadow_reach
+    }
+}
+
+/// Evaluates an analytical Rayleigh/Mie procedural sky radiance sample for direction elevation
+/// `y` (`[0, 1]`) and sun cosine `mu` (`[-1, 1]`), used when no external `SkyProvider` is linked.
+priv fn analytical_sky_radiance(
+    o: world.AtmosphereOptics,
+    src: world.Ephemeris,
+    y: f32,
+    mu: f32,
+    airglow: pe_math.Vec3,
+) -> pe_math.Vec4 {
+    let day = world.sky_smooth(-0.18f32, 0.25f32, src.sun.y)
+    let sunset = world.sky_smooth(-0.12f32, 0.08f32, src.sun.y) * (1.0f32 - world.sky_smooth(0.08f32, 0.35f32, src.sun.y))
+    let h1 = pe_math.f32_clamp(1.0f32 - y, 0.0f32, 1.0f32)
+    let horizon_t = h1 * h1 * std.f32.sqrt(h1)
+    let zenith_col = pe_math.Vec3.new(0.07f32, 0.19f32, 0.48f32).scale(day)
+        .add(pe_math.Vec3.new(0.05f32, 0.06f32, 0.14f32).scale(sunset))
+    let horiz_col = pe_math.Vec3.new(0.42f32, 0.56f32, 0.72f32).scale(day)
+        .add(pe_math.Vec3.new(0.75f32, 0.32f32, 0.14f32).scale(sunset))
+    let base = zenith_col.scale(1.0f32 - horizon_t).add(horiz_col.scale(horizon_t))
+    let ray_phase = 0.75f32 * (1.0f32 + mu * mu)
+    let g = pe_math.f32_clamp(o.aerosol_g, 0.0f32, 0.92f32)
+    let denom = pe_math.f32_max(1.0f32 + g * g - 2.0f32 * g * mu, 0.02f32)
+    let mie_phase = (1.0f32 - g * g) / (4.0f32 * denom * std.f32.sqrt(denom))
+    let sun_glow = src.direct.scale(0.012f32 * mie_phase * (0.35f32 + 0.65f32 * horizon_t))
+    let moon_glow = src.lunar_energy.scale(0.04f32 * world.sky_smooth(-0.05f32, 0.25f32, src.moon.y))
+    let rad = base.scale(0.55f32 + 0.45f32 * ray_phase).add(sun_glow).add(moon_glow).add(airglow)
+    let clamped = rad.max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(65000.0f32))
+    let trans = pe_math.f32_clamp(0.35f32 + 0.65f32 * y, 0.0f32, 1.0f32)
+    clamped.extend(trans)
+}
+
+priv fn analytical_dark_exposure(o: world.AtmosphereOptics, src: world.Ephemeris) -> f32 {
+    let twilight = 1.0f32 - world.sky_smooth(-0.046f32, 0.035f32, src.sun.y)
+    std.f32.exp2(o.dark_exposure_stops * twilight)
+}
+
+/// Applies an external `pe_plugin.SkyFrameOutput` (from a host-mounted `SkyProvider`)
+/// directly onto `SceneSky`, `SkyLight`, and `PictureAir`.
+pub fn SceneSky.apply_frame(
+    mut s: SceneSky,
+    move frame: pe_plugin.SkyFrameOutput,
+    mut into: pe_render.SkyLight,
+    mut air: pe_render.PictureAir,
+) {
+    into.sun = frame.sun
+    into.direct = frame.direct
+    into.solar = frame.solar
+    into.lunar = frame.lunar
+    into.aerial = frame.aerial
+    into.ambient_gain = frame.ambient_gain
+    into.ambient = frame.ambient
+    into.diffuse = frame.diffuse
+    into.exposure_gain = frame.exposure_gain
+    if !frame.table.is_empty() {
+        into.table_size = frame.table_size
+        into.table = move frame.table
+    }
+    air.clouds = .Some(planet_clouds_from_info(frame.clouds))
+    s.sky_ms = frame.report.sky_ms
+    if frame.report.lookup is .Some(lk) {
+        s.uploaded = lk.last_upload_bytes
+        s.build_ms = lk.last_build_ms
+        s.updates = lk.updates
+    } else {
+        s.uploaded = 0u64
+    }
+    s.report = .Some(move frame.report)
+}
+
+/// Built-in analytical sky fallback for unlinked (`--no-plugins`) games. Returns how much more
+/// the eye opens in the dark. The LUT is rebuilt only when altitude or sun/moon elevation changes.
 pub fn SceneSky.shine(mut s: SceneSky, eye: pe_math.Vec3, seconds: f32, mut into: pe_render.SkyLight, offline: bool = false) -> f32 {
     let started = std.perf.now_ns()
-    let known = s.solver.updates
-    let light = s.solver.illuminate(s.env, s.weather, eye, seconds, offline)
-    s.source = .Some(light.source)
+    let o = s.optics
+    let w = s.weather
+    let src = world.Ephemeris.evaluate(o, w, eye.y, seconds, s.day_cycle)
+    let alt_q = if offline { src.altitude } else { std.f32.floor(src.altitude * 0.5f32) * 2.0f32 }
+    let reason = if !s.has_cache || into.table.is_empty() {
+        "initial"
+    } else if s.cached_alt != alt_q {
+        "altitude"
+    } else if s.cached_sun_y != src.sun.y || s.cached_moon_y != src.moon.y {
+        "lighting"
+    } else {
+        "retained"
+    }
+    let airglow = pe_math.Vec3.new(0.003f32, 0.005f32, 0.010f32)
+        .scale(1.0f32 - world.sky_smooth(-0.25f32, 0.0f32, src.sun.y))
+        .scale(pe_math.f32_min(o.night_gain / 18000.0f32, 2.0f32))
+    let size: [u32; 2] = if s.compact { [64u32, 24u32] } else { [96u32, 36u32] }
+    let width = size[0u64]
+    let height = size[1u64]
     s.uploaded = 0u64
-    into.sun = light.sun
-    into.direct = light.direct
-    into.solar = light.solar
-    into.lunar = light.lunar
-    into.aerial = light.aerial
-    into.ambient_gain = light.ambient_gain
-    into.ambient = light.ambient_color
-    into.diffuse = light.sky_diffuse
-    if s.solver.updates != known || into.table.is_empty() {
-        into.table_size = s.solver.quality.size()
-        into.table = match s.solver.lookup { .Some(found) => found.encode_rgba16f_bytes(), .None => Vec.new<u8>() }
+    let zenith = analytical_sky_radiance(o, src, 1.0f32, src.primary.y, airglow)
+    let horiz_mu = std.f32.sqrt(pe_math.f32_max(1.0f32 - src.primary.y * src.primary.y, 0.0f32))
+    let horizon = analytical_sky_radiance(o, src, 0.0f32, horiz_mu, airglow)
+    let ambient = zenith.truncate().scale(0.45f32).add(horizon.truncate().scale(0.55f32))
+    if reason != "retained" {
+        let out = std.bytes.Bytes.with_capacity(width.to_u64() * height.to_u64() * 8u64)
+        for k in 0u32..height {
+            let uy = k.to_f32() / (height - 1u32).to_f32()
+            let y = uy * uy
+            for i in 0u32..width {
+                let ux = i.to_f32() / (width - 1u32).to_f32()
+                let mu = 1.0f32 - 2.0f32 * ux * ux
+                let px = analytical_sky_radiance(o, src, y, mu, airglow)
+                out.push_u16_le(pe_math.f16_from_f32(px.x))
+                out.push_u16_le(pe_math.f16_from_f32(px.y))
+                out.push_u16_le(pe_math.f16_from_f32(px.z))
+                out.push_u16_le(pe_math.f16_from_f32(px.w))
+            }
+        }
+        into.table_size = size
+        into.table = std.bytes.Bytes.into_vec(move out)
         s.uploaded = into.table.len()
+        s.cached_alt = alt_q
+        s.cached_sun_y = src.sun.y
+        s.cached_moon_y = src.moon.y
+        s.has_cache = true
+        s.updates += 1u32
         s.build_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
     }
+    let dir_rgb = world.sky_direct(src.direct, w)
+    let amb_gain = world.sky_ambient_gain(w)
+    let sky_power = pe_math.f32_clamp(world.sky_luma(ambient) * 4.0f32, 0.0f32, 1.25f32) * amb_gain
+    let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let ground_rad = ground_albedo.mul(src.direct.scale(pe_math.f32_max(src.primary.y, 0.0f32) * SKY_INV_PI).add(ambient))
+    let sh_dc = ambient.add(ground_rad).scale(0.5f32)
+    let sh_y = ambient.sub(ground_rad).scale(0.5f32)
+    let z4 = pe_math.Vec4.zero()
+    let diffuse: [pe_math.Vec4; 9] = [sh_dc.extend(0.0f32), z4, sh_y.extend(0.0f32), z4, z4, z4, z4, z4, z4]
+    into.sun = src.primary.extend(world.sky_luma(dir_rgb))
+    into.direct = dir_rgb.extend(sky_power)
+    into.solar = src.sun.extend(src.solar_visibility)
+    into.lunar = src.moon.extend(src.phase)
+    into.aerial = world.sky_aerial(o, w)
+    into.ambient_gain = amb_gain
+    into.ambient = ambient
+    into.diffuse = diffuse
+    let exposure_gain = if !s.has_authored_sky { analytical_dark_exposure(o, src) } else { 1.0f32 }
     s.sky_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
-    light.exposure_gain
+    let spec = world.SkySpectrum.new(o)
+    let od = spec.tau(world.sky_lengths(o, src.altitude, 1.0f32, 40u32))
+    let lk_rep: Option<pe_plugin.SkyLookupReport> = if s.has_authored_sky {
+        .None
+    } else {
+        .Some(pe_plugin.SkyLookupReport {
+            size
+            bytes: width.to_u64() * height.to_u64() * 8u64
+            orders: 1u32
+            altitude_m: alt_q
+            zenith: zenith.to_array()
+            horizon: horizon.to_array()
+            hemisphere: ambient.to_array()
+            multiple: pe_math.Vec3.zero().to_array()
+            optical_depth: od.to_array()
+            updates: s.updates
+            last_upload_bytes: s.uploaded
+            last_build_ms: s.build_ms
+        })
+    }
+    s.report = .Some(pe_plugin.SkyOpticsReport {
+        altitude_m: src.altitude
+        is_moon: src.is_moon
+        solar_visibility: src.solar_visibility
+        lunar_visibility: src.lunar_visibility
+        solar_tau: src.solar_tau.to_array()
+        has_authored_sky: s.has_authored_sky
+        cache_reason: reason.clone()
+        sky_ms: s.sky_ms
+        lookup: move lk_rep
+    })
+    exposure_gain
 }
 
-/// The clouds over the planet.
+/// The clouds over the planet (built-in fallback matching `world.Clouds` defaults when
+/// no external atmosphere plugin is linked).
 pub fn SceneSky.clouds(s: SceneSky) -> pe_render.PlanetClouds {
-    let c = pe_atmosphere.ResolvedClouds.resolve(s.env, s.weather)
+    let cfg = s.clouds_cfg ?? world.Clouds.default()
+    let perm = match cfg.enabled { .Some(en) => en, .None => !s.has_authored_sky }
+    let coverage = pe_math.f32_clamp(s.weather.clouds, 0.0f32, 1.0f32)
+    let cloud_type = pe_math.f32_clamp(s.weather.cloud_type ?? cfg.cloud_type, 0.0f32, 1.0f32)
+    let density = pe_math.f32_clamp(s.weather.cloud_density ?? cfg.density, 0.0f32, 4.0f32)
+    let cirrus = pe_math.f32_clamp(s.weather.cirrus ?? cfg.cirrus, 0.0f32, 1.0f32)
+    let has_cumulus = coverage > 0.0001f32 && density > 0.0001f32
+    let cirrus_active = perm && cirrus > 0.0001f32
+    let active = perm && (has_cumulus || cirrus_active)
+    let shadow_active = active && has_cumulus && cfg.shadows.strength > 0.0001f32
+    let sky_coupled = active && !s.has_authored_sky
     pe_render.PlanetClouds {
-        active: c.active, shadow_active: c.shadow_active, cirrus_active: c.cirrus_active, sky_coupled: c.sky_coupled, sea_level: c.sea_level
-        planet_radius: c.planet_radius, base_altitude: c.base_altitude, thickness: c.thickness, coverage: c.coverage, cloud_type: c.cloud_type
-        density: c.density, detail: c.detail, erosion: c.erosion, curl: c.curl, anvil: c.anvil, cirrus: c.cirrus, cirrus_altitude: c.cirrus_altitude
-        multi_scatter: c.multi_scatter, silver_lining: c.silver_lining, wind: c.wind, evolution: c.evolution, seed: c.seed
-        shadow_strength: c.shadows.strength, shadow_reach: c.shadows.reach
+        active, shadow_active, cirrus_active, sky_coupled, sea_level: s.optics.sea_level_m
+        planet_radius: cfg.planet_radius ?? s.optics.planet_radius_m, base_altitude: cfg.base_altitude, thickness: cfg.thickness
+        coverage, cloud_type, density, detail: cfg.detail, erosion: cfg.erosion, curl: cfg.curl, anvil: cfg.anvil
+        cirrus, cirrus_altitude: cfg.cirrus_altitude, multi_scatter: cfg.multi_scatter, silver_lining: cfg.silver_lining
+        wind: cfg.wind, evolution: cfg.evolution, seed: cfg.seed
+        shadow_strength: cfg.shadows.strength, shadow_reach: cfg.shadows.reach
     }
 }

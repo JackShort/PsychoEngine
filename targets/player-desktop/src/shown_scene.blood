@@ -431,11 +431,39 @@ pub fn ShownScene.open_stage(
 ) -> Result<ShownScene, str> {
     let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     options.retain_arm = true
+    let gpu_cloth = options.gpu_cloth
+    let compact = options.tier.is_compact()
+    let open_env = pack.project.game.environment.clone_env()
     let destruction = DesktopEffects.has_destruction(pack.project)
     let pcg_project = shown_pcg_project_snapshot(pack.project)
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
-    pack.terrain_in_water(options.tier.is_compact(), move shoreline)
-    let running = pe_stage.RunningScene.open(mut k, move pack, a, move options)?
+    pack.terrain_in_water(compact, move shoreline)
+    let effects = DesktopEffects {}
+    // #if pe-cloth
+    let cloth_host = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+    let running = pe_stage.RunningScene.open_surfaces(mut k, move pack, a, move options,
+        { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
+            let out = Vec.new<pe_render.VertexMotion>()
+            // #if pe-cloth
+            out = cloth_host.discover_into(proj, cast, cat, stream, budget)
+            // #endif pe-cloth
+            let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
+            move out
+        })?
+    // #if pe-cloth
+    if gpu_cloth && !cloth_host.is_empty() && !running.painter.scene.is_empty() && !running.painter.scene[0u64].living.is_empty() {
+        cloth_host.attach_gpu(mut running.painter.scene[0u64].living[0u64], mut k)
+    }
+    desktop_sync_cloth_report(cloth_host, mut running)
+    effects.surface.cloth = move cloth_host
+    // #endif pe-cloth
+    let _ = gpu_cloth
+    // #if pe-atmosphere
+    effects.init_sky(open_env, compact)
+    effects.resolve_sky_for_stage(mut running, open_env.weather(), open_env.water_y, running.picture.lens.eye, 0.0f32, false)
+    // #endif pe-atmosphere
+    let _ = open_env
     // Prewarm every built-in forward surface variant (opaque + transparent/glass) authored anywhere
     // in the scene so startup `overlap_pipelines()` compiles them in parallel instead of stalling
     // Frame 1 or mid-flight camera turns (ER-188, ER-238).
@@ -443,7 +471,6 @@ pub fn ShownScene.open_stage(
     running.painter.admit_opening_surfaces(mut k, authored_surfaces) catch {
         e => return .Err("opening scene surfaces could not be prepared: ${e}")
     }
-    let effects = DesktopEffects {}
     let pcg_view: Option<view world.Project> = match pcg_project {
         .Some(p) => .Some(p)
         .None => .None
@@ -546,6 +573,9 @@ pub fn ShownScene.has_bindless_textures(s: ShownScene) -> bool { (s.gpu_features
 
 /// Active `(activeCloth, activeGrooms)` presentation simulation counts for `inspect()`.
 pub fn ShownScene.presentation_sim(s: ShownScene) -> (u64, u64) {
+    // #if pe-cloth
+    if !s.effects.surface.cloth.is_empty() { return s.effects.surface.cloth.counts() }
+    // #endif pe-cloth
     if s.stage.is_empty() { (0u64,0u64) } else { s.stage[0u64].motion.counts() }
 }
 
@@ -620,6 +650,16 @@ fn ShownScene.hear(mut s: ShownScene, request: u32, answer: [u8]) {
 /// Brings what the next staged pictures need and do not have yet from `files`.
 pub fn ShownScene.stream_stage(mut s: ShownScene, mut k: pe_render.Keeper, mut files: art.PackFiles) -> Result<(), str> {
     if !s.stage.is_empty() {
+        // #if pe-cloth
+        if !s.effects.surface.cloth.is_empty() {
+            let cloth = std.mem.replace(mut s.effects.surface.cloth, pe_cloth.LiveClothHost.new())
+            defer { s.effects.surface.cloth = move cloth }
+            s.stage[0u64].stream_with(mut k, mut files, |n: pe_render.ModelNews, model: art.Model| {
+                cloth.on_detail_installed(n, model)
+            })?
+            return .Ok(())
+        }
+        // #endif pe-cloth
         s.stage[0u64].stream(mut k, mut files)?
     }
     .Ok(())
