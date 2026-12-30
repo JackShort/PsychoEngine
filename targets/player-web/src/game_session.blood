@@ -641,20 +641,37 @@ pub fn WebGameSession.command(mut g: WebGameSession, cmd_json: str) -> Result<u3
 /// from level to level is built again, because the ground for walking follows the level. So is one
 /// that came from a recording or that a module of the page plays, whose opening is its own.
 fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
+    g.opened_as_game(seed) && g.run.state.play.runtime.levels is .None
+}
+
+priv fn WebGameSession.opened_as_game(g: WebGameSession, seed: u32) -> bool {
     let .Some(opened) = g.opened_from else { return false }
-    opened == seed && g.started_as_game && !g.wasm_bridge.attached && g.run.state.play.runtime.levels is .None
+    opened == seed && g.started_as_game && !g.wasm_bridge.attached
         && g.run.program_epochs.is_empty() && g.run.interventions.is_empty()
+}
+
+/// Whether the run is still in the level that it opened with, and on its way to no other.
+priv fn WebGameSession.in_first_level(g: WebGameSession) -> bool {
+    if g.run.state.play.runtime.levels is .Some(levels) {
+        return g.opens_in(levels.active_level) && levels.entered_tick == 0u32
+            && levels.loader.phase == .Idle && levels.loader.transitions == 0u32 && !levels.pending_rebase
+    }
+    true
 }
 
 /// Whether the run opens at `level`, or no level is asked for.
 fn WebGameSession.opens_at(g: WebGameSession, level: Option<str>) -> bool {
     let .Some(id) = level else { return true }
-    g.run.template is .Some(p) && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.initial == id
+    g.opens_in(id)
+}
+
+priv fn WebGameSession.opens_in(g: WebGameSession, level: str) -> bool {
+    g.run.template is .Some(p) && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.initial == level
 }
 
 /// Whether the run is the new game from `seed` already: it stands at its opening, and nobody has touched it.
 fn WebGameSession.stands_at_opening(g: WebGameSession, seed: u32) -> bool {
-    let still = g.begins_as_opened(seed) && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u32
+    let still = g.opened_as_game(seed) && g.in_first_level() && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u32
         && g.param_previews.is_empty() && g.program_changes.is_empty() && g.pending_reload.is_empty()
     // #if pe-cinema
     if g.sequence is .Some(_) { return false }
