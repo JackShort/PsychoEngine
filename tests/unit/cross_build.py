@@ -424,12 +424,18 @@ class WasmCheckout(unittest.TestCase):
         self.base = Path(tmp.name)
         self.source = self.base / "targets/player-web/src/lib.blood"
         self.source.parent.mkdir(parents=True)
-        for name in ["pkg", "scripts", "web", *("packages/" + p for p in wasm_stage.PACKAGES),
-                     *("plugins/" + p for p in wasm_stage.PLUGINS)]:
+        for name in ["pkg", "scripts", "web"]:
             (self.base / name).mkdir(parents=True)
+        # The player links a package, which links a plugin. Nobody links the last one.
+        for name, links in [("packages/art", ["pe-pcg"]), ("plugins/pcg", []), ("packages/engine", [])]:
+            (self.base / name / "src").mkdir(parents=True)
+            package = {"plugins/pcg": "pe-pcg"}.get(name, name.split("/")[1])
+            deps = "".join(f'Dep {{ name: "{link}", caps: [] }} ' for link in links)
+            (self.base / name / "package.blood").write_text(f'Package {{ name: "{package}", deps: [{deps}] }}')
         for name in ["wasm_profile.py", "release_env.py", "wasm_threads.ll"]:
             (self.base / "scripts" / name).write_text("")
-        (self.base / "targets/player-web/package.blood").write_text('Package { name: "player-web", deps: [] }')
+        (self.base / "targets/player-web/package.blood").write_text(
+            'Package { name: "player-web", deps: [Dep { name: "art", caps: [] }] }')
         (self.base / "web/player.mjs").write_text("adapter")
         self.compiler = self.base / "compiler.py"
         self.compiler.write_text("""
@@ -523,6 +529,13 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         self.assertFalse(paths["objects"].is_relative_to(paths["stage"]))
         self.assertEqual(paths["objects"].parent, database)
         self.assertFalse(paths["stage"].exists())
+
+    def test_stage_holds_what_the_manifests_link(self):
+        stage = self.base / "stage"
+        stage.mkdir()
+        wasm_stage.prepare(self.base, stage)
+        found = sorted(p.parent.relative_to(stage).as_posix() for p in stage.rglob("package.blood"))
+        self.assertEqual(found, ["packages/art", "plugins/pcg", "targets/player-web"])
 
     def test_parallel_builds_see_their_own_checkout(self):
         first = self.launch("first")

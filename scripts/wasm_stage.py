@@ -18,18 +18,15 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-linked pe-menu pe-plugin pe-walk test-plugin unwrap "
-            "art world sound interface render pe-stage").split()
-PLUGINS = ("ocean atmosphere vfx cloth fluids vegetation audio character-animation "
-           "vehicles destruction crowds navigation npc ui network cinema").split()
 
 
 def prepare(root, stage):
     (stage / "workspace.blood").write_text(
         'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
     )
-    for path in ["pkg", *("packages/" + x for x in PACKAGES),
-                 *("plugins/" + x for x in PLUGINS), "targets/player-web"]:
+    # What the manifests link, and nothing else. A list by hand would miss the next package.
+    folders = {p.relative_to(root).as_posix() for p in player_sources.linked(root, player_sources.WEB_PLAYER)}
+    for path in ["pkg", *sorted(p for p in folders if not p.startswith("pkg/"))]:
         shutil.copytree(root / path, stage / path, symlinks=True)
     for path in player_sources.PINS[player_sources.WEB_PLAYER]:
         (stage / path).parent.mkdir(exist_ok=True)
