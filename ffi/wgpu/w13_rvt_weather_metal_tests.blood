@@ -17,19 +17,19 @@
 ///        roughness, porous albedo, normal, and `puddle_reflectivity` with measurable Metal pixel delta!
 namespace pe.ffi.wgpu
 
-priv fn w13_read_f32_le(b: [u8], off: u64) -> f32 {
+priv fn w13_3_read_f32_le(b: [u8], off: u64) -> f32 {
     std.f32.from_bits(read_u32_le(b, off))
 }
 
-priv fn w13_read_u16_le(b: [u8], off: u64) -> u16 {
+priv fn w13_3_read_u16_le(b: [u8], off: u64) -> u16 {
     (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
 }
 
-priv fn w13_read_u64_le(b: [u8], off: u64) -> u64 {
+priv fn w13_3_read_u64_le(b: [u8], off: u64) -> u64 {
     read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
 }
 
-priv fn w13_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+priv fn w13_3_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
     let out = Vec.filled<u8>(byte_len, 0u8)
     let got = -3i64
     for _ in 0..10000 {
@@ -41,7 +41,7 @@ priv fn w13_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { 
     out
 }
 
-priv fn w13_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, std.test.Asserts } {
+priv fn w13_3_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, std.test.Asserts } {
     let report = PeWgpuExecReport.zero()
     let status = execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
     if status != 0i32 || report.validation_errors != 0u32 {
@@ -54,7 +54,7 @@ priv fn w13_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, s
     k.dev.begin_frame()
 }
 
-priv fn w13_create_metal_ctx() -> (u64, PeWgpuAdapterInfo) needs { WgpuRaw, std.test.Asserts } {
+priv fn w13_3_create_metal_ctx() -> (u64, PeWgpuAdapterInfo) needs { WgpuRaw, std.test.Asserts } {
     let no_path: [u8; 0] = []
     let ctx = WgpuRaw.context_create(
         BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
@@ -71,26 +71,26 @@ priv fn w13_create_metal_ctx() -> (u64, PeWgpuAdapterInfo) needs { WgpuRaw, std.
     (ctx, info)
 }
 
-priv fn w13_finish_and_verify_zero_leaks(
+priv fn w13_3_finish_and_verify_zero_leaks(
     ctx: u64,
     mut k: pe_render.Keeper,
     mut fences: Vec<gpu.Fence>,
 ) needs { WgpuRaw, std.test.Asserts } {
     let f_done = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
     fences.push(f_done)
-    w13_exec_and_check(ctx, mut k)
+    w13_3_exec_and_check(ctx, mut k)
     assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
     for fi in 0u64..fences.len() {
         assert k.dev.complete_fence(fences[fi])
     }
     if !k.dev.stream.cmds.is_empty() {
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
     }
     assert k.dev.leases.live_count() == 0u64
     assert k.dev.leases.retired_count() == 0u64
 }
 
-priv fn w13_look_down_inv_vp(eye: pe_math.Vec3, target: pe_math.Vec3, fov_rad: f32, aspect: f32) -> pe_math.Mat4 {
+priv fn w13_3_look_down_inv_vp(eye: pe_math.Vec3, target: pe_math.Vec3, fov_rad: f32, aspect: f32) -> pe_math.Mat4 {
     let view = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
     let proj = pe_render.vsm_perspective_rh_zo(fov_rad, aspect, 0.5f32, 500.0f32)
     let vp = proj.mul_mat4(view)
@@ -104,7 +104,7 @@ priv fn w13_look_down_inv_vp(eye: pe_math.Vec3, target: pe_math.Vec3, fov_rad: f
 
 test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT decals 3-MRT bake (<0.5ms) & O(1) lookup delta" {
     provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
-        let (ctx, info) = w13_create_metal_ctx()
+        let (ctx, info) = w13_3_create_metal_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
         let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
 
@@ -161,7 +161,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
 
         // Frame 1: Bake pinned root fallback page + run GPU feedback demand pass from overhead camera
         let cam_pos = pe_math.Vec3.new(2.0f32, 32.0f32, 10.0f32)
-        let inv_vp = w13_look_down_inv_vp(cam_pos, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32)
+        let inv_vp = w13_3_look_down_inv_vp(cam_pos, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32)
         let fb_cam = pe_render.RvtFeedbackCameraGpu.from_camera(inv_vp, cam_pos, 0.0f32, 32u32, 32u32, 1u32)
 
         let enc0 = pe_gpu_abi.CommandEncoder.new()
@@ -171,10 +171,10 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         enc0.copy_buffer_to_buffer(stage.feedback_out_buf, 0u32, fb_rb, 0u32, fb_bytes_len.to_u32())
         enc0.read_later(2001u32, fb_rb, 0u32, fb_bytes_len.to_u32())
         fences.push(k.submit(enc0)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
         // Read GPU feedback buffer and ingest demanded pages through budget-capped LRU!
-        let fb_raw = w13_take_bytes(ctx, 2001u32, fb_bytes_len)
+        let fb_raw = w13_3_take_bytes(ctx, 2001u32, fb_bytes_len)
         let gpu_fb_count = read_u32_le(fb_raw.view_of(), 0u64)
         assert gpu_fb_count > 0u32 // Real GPU feedback shader demanded missing pages!
         let dem_fb = stage.ingest_gpu_feedback(fb_raw.view_of(), 2u64)
@@ -186,7 +186,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         let baked_fb = stage.bake_dirty_pages(mut k, mut enc_fb, .None)?
         assert baked_fb == dem_fb.queued_bakes
         fences.push(k.submit(enc_fb)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
         // Frame 3: Request exact mip-0 pages covering world (0, 0) & neighboring border across x=0!
         // With world=[-1024, 1024], 512x512 mip-0 pages -> each mip-0 page is 4.0m x 4.0m!
@@ -227,12 +227,12 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         enc_base.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_base, 0u32, probe_bytes.to_u32())
         enc_base.read_later(2002u32, probe_rb_base, 0u32, probe_bytes.to_u32())
         fences.push(k.submit(enc_base)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let base_raw = w13_take_bytes(ctx, 2002u32, probe_bytes)
+        let base_raw = w13_3_take_bytes(ctx, 2002u32, probe_bytes)
         // Set Probe 5's world_y to 5 cm above the EXACT GPU-baked RVT terrain height at (-1.5, 1.5),
         // and Probe 6's world_y to +5.0 m above terrain height to test `rvt_sample_blend` precisely!
-        let p5_terrain_h = w13_read_f32_le(base_raw.view_of(), 320u64 + 32u64)
+        let p5_terrain_h = w13_3_read_f32_le(base_raw.view_of(), 320u64 + 32u64)
         probes[5u64] = pe_render.RvtProbePointGpu.new(
             pe_math.Vec3.new(-1.5f32, p5_terrain_h + 0.05f32, 1.5f32),
             0u32,
@@ -291,13 +291,13 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         enc_dec.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_decal, 0u32, probe_bytes.to_u32())
         enc_dec.read_later(2004u32, probe_rb_decal, 0u32, probe_bytes.to_u32())
         fences.push(k.submit(enc_dec)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
         let bake_ms = 0.0f64
         if has_ts {
-            let ts_b = w13_take_bytes(ctx, 2003u32, 16u64)
-            let t0 = w13_read_u64_le(ts_b.view_of(), 0u64)
-            let t1 = w13_read_u64_le(ts_b.view_of(), 8u64)
+            let ts_b = w13_3_take_bytes(ctx, 2003u32, 16u64)
+            let t0 = w13_3_read_u64_le(ts_b.view_of(), 0u64)
+            let t1 = w13_3_read_u64_le(ts_b.view_of(), 8u64)
             let ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
             bake_ms = ns.to_f64() / 1.0e6
         }
@@ -319,11 +319,11 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
                 enc_w.read_later(2005u32 + w_i, ts_read, 0u32, 16u32)
             }
             fences.push(k.submit(enc_w)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
             if w_i >= 1u32 && has_ts {
-                let ts_s = w13_take_bytes(ctx, 2005u32 + w_i, 16u64)
-                let t0s = w13_read_u64_le(ts_s.view_of(), 0u64)
-                let t1s = w13_read_u64_le(ts_s.view_of(), 8u64)
+                let ts_s = w13_3_take_bytes(ctx, 2005u32 + w_i, 16u64)
+                let t0s = w13_3_read_u64_le(ts_s.view_of(), 0u64)
+                let t1s = w13_3_read_u64_le(ts_s.view_of(), 8u64)
                 let ns_s = if t1s >= t0s { t1s - t0s } else { 0u64 }
                 steady_samples[(w_i - 1u32).to_u64()] = ns_s.to_f64() / 1.0e6
             }
@@ -341,23 +341,23 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         let steady_min_bake_ms = steady_samples[0u64]
         let steady_bake_ms = steady_samples[2u64]
 
-        let dec_raw = w13_take_bytes(ctx, 2004u32, probe_bytes)
+        let dec_raw = w13_3_take_bytes(ctx, 2004u32, probe_bytes)
 
         // Probe 0 (inside crimson decal A, outside ellipse B): strong pixel delta across albedo, rough, wet, height!
-        let b0_r = w13_read_f32_le(base_raw.view_of(), 0u64)
-        let b0_g = w13_read_f32_le(base_raw.view_of(), 4u64)
-        let b0_rough = w13_read_f32_le(base_raw.view_of(), 12u64)
-        let b0_h = w13_read_f32_le(base_raw.view_of(), 32u64)
-        let b0_wet = w13_read_f32_le(base_raw.view_of(), 36u64)
-        let b0_valid = w13_read_f32_le(base_raw.view_of(), 44u64)
-        let b0_mip = w13_read_f32_le(base_raw.view_of(), 60u64)
+        let b0_r = w13_3_read_f32_le(base_raw.view_of(), 0u64)
+        let b0_g = w13_3_read_f32_le(base_raw.view_of(), 4u64)
+        let b0_rough = w13_3_read_f32_le(base_raw.view_of(), 12u64)
+        let b0_h = w13_3_read_f32_le(base_raw.view_of(), 32u64)
+        let b0_wet = w13_3_read_f32_le(base_raw.view_of(), 36u64)
+        let b0_valid = w13_3_read_f32_le(base_raw.view_of(), 44u64)
+        let b0_mip = w13_3_read_f32_le(base_raw.view_of(), 60u64)
 
-        let d0_r = w13_read_f32_le(dec_raw.view_of(), 0u64)
-        let d0_g = w13_read_f32_le(dec_raw.view_of(), 4u64)
-        let d0_rough = w13_read_f32_le(dec_raw.view_of(), 12u64)
-        let d0_h = w13_read_f32_le(dec_raw.view_of(), 32u64)
-        let d0_wet = w13_read_f32_le(dec_raw.view_of(), 36u64)
-        let d0_valid = w13_read_f32_le(dec_raw.view_of(), 44u64)
+        let d0_r = w13_3_read_f32_le(dec_raw.view_of(), 0u64)
+        let d0_g = w13_3_read_f32_le(dec_raw.view_of(), 4u64)
+        let d0_rough = w13_3_read_f32_le(dec_raw.view_of(), 12u64)
+        let d0_h = w13_3_read_f32_le(dec_raw.view_of(), 32u64)
+        let d0_wet = w13_3_read_f32_le(dec_raw.view_of(), 36u64)
+        let d0_valid = w13_3_read_f32_le(dec_raw.view_of(), 44u64)
 
         assert b0_valid > 0.5f32 && d0_valid > 0.5f32
         assert b0_mip < 0.5f32 // Exact mip 0 hit!
@@ -369,35 +369,35 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         assert (d0_h - b0_h) > 0.25f32         // Decal height offset (+0.45m) baked into R16F height atlas!
 
         // Probe 1 (overlap of crimson rect prio=1 + golden ellipse prio=5): golden higher-priority decal wins!
-        let d1_r = w13_read_f32_le(dec_raw.view_of(), 64u64 + 0u64)
-        let d1_g = w13_read_f32_le(dec_raw.view_of(), 64u64 + 4u64)
-        let d1_b = w13_read_f32_le(dec_raw.view_of(), 64u64 + 8u64)
+        let d1_r = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 0u64)
+        let d1_g = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 4u64)
+        let d1_b = w13_3_read_f32_le(dec_raw.view_of(), 64u64 + 8u64)
         assert d1_r > 0.82f32 && d1_g > 0.72f32 && d1_b < 0.25f32 // Priority-sorted golden ellipse over crimson rect!
 
         // Probe 2 (control point outside decals): 0 pixel delta!
-        let b2_r = w13_read_f32_le(base_raw.view_of(), 128u64 + 0u64)
-        let d2_r = w13_read_f32_le(dec_raw.view_of(), 128u64 + 0u64)
+        let b2_r = w13_3_read_f32_le(base_raw.view_of(), 128u64 + 0u64)
+        let d2_r = w13_3_read_f32_le(dec_raw.view_of(), 128u64 + 0u64)
         assert std.f32.abs(d2_r - b2_r) < 0.01f32
 
         // Probes 3 & 4 (opposite sides of virtual page boundary x = 0, 4 cm apart): 4 px border continuity!
-        let p3_h = w13_read_f32_le(base_raw.view_of(), 192u64 + 32u64)
-        let p4_h = w13_read_f32_le(base_raw.view_of(), 256u64 + 32u64)
-        let p3_r = w13_read_f32_le(base_raw.view_of(), 192u64 + 0u64)
-        let p4_r = w13_read_f32_le(base_raw.view_of(), 256u64 + 0u64)
+        let p3_h = w13_3_read_f32_le(base_raw.view_of(), 192u64 + 32u64)
+        let p4_h = w13_3_read_f32_le(base_raw.view_of(), 256u64 + 32u64)
+        let p3_r = w13_3_read_f32_le(base_raw.view_of(), 192u64 + 0u64)
+        let p4_r = w13_3_read_f32_le(base_raw.view_of(), 256u64 + 0u64)
         assert std.f32.abs(p3_h - p4_h) < 0.15f32
         assert std.f32.abs(p3_r - p4_r) < 0.05f32
 
         // Probes 5 & 6 (terrain-to-prop height/color blend): 5 cm above terrain blends ~1.0, +5 m keeps blue!
-        let p5_blend_w = w13_read_f32_le(dec_raw.view_of(), 320u64 + 40u64)
-        let p6_blend_w = w13_read_f32_le(dec_raw.view_of(), 384u64 + 40u64)
-        let p6_blended_b = w13_read_f32_le(dec_raw.view_of(), 384u64 + 56u64)
+        let p5_blend_w = w13_3_read_f32_le(dec_raw.view_of(), 320u64 + 40u64)
+        let p6_blend_w = w13_3_read_f32_le(dec_raw.view_of(), 384u64 + 40u64)
+        let p6_blended_b = w13_3_read_f32_le(dec_raw.view_of(), 384u64 + 56u64)
         assert p5_blend_w > 0.90f32
         assert p6_blend_w < 0.01f32
         assert p6_blended_b > 0.85f32
 
         // Probe 7 (unrequested far mip-0 page): still valid via O(1) coarse-mip fallback!
-        let p7_valid = w13_read_f32_le(base_raw.view_of(), 448u64 + 44u64)
-        let p7_mip = w13_read_f32_le(base_raw.view_of(), 448u64 + 60u64)
+        let p7_valid = w13_3_read_f32_le(base_raw.view_of(), 448u64 + 44u64)
+        let p7_mip = w13_3_read_f32_le(base_raw.view_of(), 448u64 + 60u64)
         assert p7_valid > 0.5f32
         assert p7_mip >= 1.0f32
 
@@ -443,7 +443,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         k.release_buffer(.Rest, probe_rb_base)
         k.release_buffer(.Rest, probe_rb_decal)
         if qset_opt is .Some(qs) { k.let_go([qs.lease]) }
-        w13_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
     }
 }
 
@@ -453,7 +453,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
 
 test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM growth and seamless coarse fallback" {
     provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
-        let (ctx, info) = w13_create_metal_ctx()
+        let (ctx, info) = w13_3_create_metal_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
 
         let k = pe_render.Keeper.new(1024u32, 1024u32, 256u64 << 20u64)
@@ -488,7 +488,7 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
         let enc_init = pe_gpu_abi.CommandEncoder.new()
         assert stage.bake_dirty_pages(mut k, mut enc_init, .None)? == 1u32
         fences.push(k.submit(enc_init)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
         // Stream 60 distinct mip-0 pages across 12 frames (5 pages/frame = 3.75x pool capacity!)
         for f in 0u32..12u32 {
@@ -507,7 +507,7 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
             let enc = pe_gpu_abi.CommandEncoder.new()
             assert stage.bake_dirty_pages(mut k, mut enc, .None)? == 5u32
             fences.push(k.submit(enc)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
         }
 
         let st = stage.stats()
@@ -528,20 +528,20 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
         enc_p.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb, 0u32, 128u32)
         enc_p.read_later(2101u32, probe_rb, 0u32, 128u32)
         fences.push(k.submit(enc_p)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let pr = w13_take_bytes(ctx, 2101u32, 128u64)
-        let ev_valid = w13_read_f32_le(pr.view_of(), 44u64)
-        let ev_mip = w13_read_f32_le(pr.view_of(), 60u64)
-        let mru_valid = w13_read_f32_le(pr.view_of(), 64u64 + 44u64)
-        let mru_mip = w13_read_f32_le(pr.view_of(), 64u64 + 60u64)
+        let pr = w13_3_take_bytes(ctx, 2101u32, 128u64)
+        let ev_valid = w13_3_read_f32_le(pr.view_of(), 44u64)
+        let ev_mip = w13_3_read_f32_le(pr.view_of(), 60u64)
+        let mru_valid = w13_3_read_f32_le(pr.view_of(), 64u64 + 44u64)
+        let mru_mip = w13_3_read_f32_le(pr.view_of(), 64u64 + 60u64)
         assert ev_valid > 0.5f32 && ev_mip >= 4.0f32   // Evicted page falls back cleanly to root mip 5!
         assert mru_valid > 0.5f32 && mru_mip < 0.5f32  // MRU page resolves at exact mip 0!
 
         stage.give_back(mut k)
         k.release_buffer(.Rest, probe_out_buf)
         k.release_buffer(.Rest, probe_rb)
-        w13_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
     }
 }
 
@@ -550,7 +550,7 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
 //         (Monotonic Ring Radius, Stable Energy Damping, 0 NaNs!)
 // ===========================================================================
 
-priv fn w13_analyze_ripple_field(
+priv fn w13_3_analyze_ripple_field(
     raw_rg16f: [u8],
     res: u32,
     center_wtx: i32,
@@ -574,15 +574,15 @@ priv fn w13_analyze_ripple_field(
         let pz_u = ((pz + 1u32) & (res - 1u32)).to_u64()
         for px in 0u32..res {
             let off = pz.to_u64() * row_bytes + px.to_u64() * 4u64
-            let h = pe_math.f16_to_f32(w13_read_u16_le(raw_rg16f, off))
-            let v = pe_math.f16_to_f32(w13_read_u16_le(raw_rg16f, off + 2u64))
+            let h = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, off))
+            let v = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, off + 2u64))
             if !std.f32.is_finite(h) || !std.f32.is_finite(v) {
                 nan_count += 1u64
                 continue
             }
             let px_r = ((px + 1u32) & (res - 1u32)).to_u64()
-            let h_r = pe_math.f16_to_f32(w13_read_u16_le(raw_rg16f, pz.to_u64() * row_bytes + px_r * 4u64))
-            let h_u = pe_math.f16_to_f32(w13_read_u16_le(raw_rg16f, pz_u * row_bytes + px.to_u64() * 4u64))
+            let h_r = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, pz.to_u64() * row_bytes + px_r * 4u64))
+            let h_u = pe_math.f16_to_f32(w13_3_read_u16_le(raw_rg16f, pz_u * row_bytes + px.to_u64() * 4u64))
             let ah = std.f32.abs(h).to_f64()
             if ah > max_abs_h { max_abs_h = ah }
             let h2 = h.to_f64() * h.to_f64()
@@ -626,7 +626,7 @@ priv fn w13_analyze_ripple_field(
 
 test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically across 20 frames with stable damping and 0 NaNs" {
     provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
-        let (ctx, info) = w13_create_metal_ctx()
+        let (ctx, info) = w13_3_create_metal_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
         let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
 
@@ -706,21 +706,21 @@ test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically 
                 enc.read_later(3010u32 + cp_idx.to_u32(), rip_rb, 0u32, rip_bytes.to_u32())
             }
             fences.push(k.submit(enc)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
 
             if step == 10u32 && has_ts {
-                let tb = w13_take_bytes(ctx, 3001u32, 48u64)
+                let tb = w13_3_take_bytes(ctx, 3001u32, 48u64)
                 let total_ns = 0u64
                 for pi in 0u64..3u64 {
-                    let t0 = w13_read_u64_le(tb.view_of(), (pi * 2u64) * 8u64)
-                    let t1 = w13_read_u64_le(tb.view_of(), (pi * 2u64 + 1u64) * 8u64)
+                    let t0 = w13_3_read_u64_le(tb.view_of(), (pi * 2u64) * 8u64)
+                    let t1 = w13_3_read_u64_le(tb.view_of(), (pi * 2u64 + 1u64) * 8u64)
                     if t1 >= t0 { total_ns += t1 - t0 }
                 }
                 weather_gpu_ms = total_ns.to_f64() / 1.0e6
             }
             if do_read {
-                let rb_bytes = w13_take_bytes(ctx, 3010u32 + cp_idx.to_u32(), rip_bytes)
-                let (mean_r, _peak_r, energy, max_h, nans) = w13_analyze_ripple_field(rb_bytes.view_of(), 512u32, 0i32, 0i32, 0.22)
+                let rb_bytes = w13_3_take_bytes(ctx, 3010u32 + cp_idx.to_u32(), rip_bytes)
+                let (mean_r, _peak_r, energy, max_h, nans) = w13_3_analyze_ripple_field(rb_bytes.view_of(), 512u32, 0i32, 0i32, 0.22)
                 assert nans == 0u64
                 assert max_h > 1.0e-4 && max_h < 3.5
                 radii[cp_idx] = mean_r
@@ -762,7 +762,7 @@ test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically 
                 .None,
             )?
             fences.push(k.submit(enc_r)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
         }
         let enc_rain_rb = pe_gpu_abi.CommandEncoder.new()
         let cur_rip2 = stage.current_ripple_image()
@@ -775,9 +775,9 @@ test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically 
         )
         enc_rain_rb.read_later(3020u32, rip_rb, 0u32, rip_bytes.to_u32())
         fences.push(k.submit(enc_rain_rb)?)
-        w13_exec_and_check(ctx, mut k)
-        let rain_raw = w13_take_bytes(ctx, 3020u32, rip_bytes)
-        let (_, _, rain_energy, rain_max_h, rain_nans) = w13_analyze_ripple_field(rain_raw.view_of(), 512u32, 0i32, 0i32, 0.22)
+        w13_3_exec_and_check(ctx, mut k)
+        let rain_raw = w13_3_take_bytes(ctx, 3020u32, rip_bytes)
+        let (_, _, rain_energy, rain_max_h, rain_nans) = w13_3_analyze_ripple_field(rain_raw.view_of(), 512u32, 0i32, 0i32, 0.22)
         assert rain_nans == 0u64
         assert rain_energy > energies[4u64] * 2.0 // Stochastic rain injected real wave energy across the clipmap!
         assert rain_max_h < 3.5
@@ -805,7 +805,7 @@ test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically 
         k.release_buffer(.Rest, ts_read)
         k.release_buffer(.Rest, rip_rb)
         if qset_opt is .Some(qs) { k.let_go([qs.lease]) }
-        w13_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
     }
 }
 
@@ -816,7 +816,7 @@ test "W13-3 Metal GPU [Weather Ripples]: radial wave ring expands monotonically 
 
 test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints across toroidal scroll and PBR wetness/normal delta" {
     provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
-        let (ctx, info) = w13_create_metal_ctx()
+        let (ctx, info) = w13_3_create_metal_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
 
         let k = pe_render.Keeper.new(512u32, 512u32, 256u64 << 20u64)
@@ -878,8 +878,8 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         enc_dry.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_dry, 0u32, probe_bytes.to_u32())
         enc_dry.read_later(4001u32, probe_rb_dry, 0u32, probe_bytes.to_u32())
         fences.push(k.submit(enc_dry)?)
-        w13_exec_and_check(ctx, mut k)
-        let dry_raw = w13_take_bytes(ctx, 4001u32, probe_bytes)
+        w13_3_exec_and_check(ctx, mut k)
+        let dry_raw = w13_3_take_bytes(ctx, 4001u32, probe_bytes)
 
         // 2. Stamp boot footprint at (2.0, 1.5) + tire track, then scroll camera toroidally across 10 steps (+9.5m, +7.2m)!
         stage.push_footprints([
@@ -904,7 +904,7 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
                 .None,
             )?
             fences.push(k.submit(enc_sc)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
         }
         assert stage.stats().total_scroll_texels > 200u64
 
@@ -920,9 +920,9 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         )
         enc_fp_rb.read_later(4002u32, fp_rb, 0u32, fp_bytes.to_u32())
         fences.push(k.submit(enc_fp_rb)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let fp_raw = w13_take_bytes(ctx, 4002u32, fp_bytes)
+        let fp_raw = w13_3_take_bytes(ctx, 4002u32, fp_bytes)
         let texel_m = cfg.texel_size_m()
         let trough_px = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(2.0f32, texel_m), 512u32)
         let trough_pz = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(1.5f32, texel_m), 512u32)
@@ -930,9 +930,9 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         let edge_px = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(24.0f32, texel_m), 512u32)
         let edge_pz = pe_render.weather_toroidal_coord(pe_render.weather_world_to_texel(22.0f32, texel_m), 512u32)
 
-        let trough_disp = pe_math.f16_to_f32(w13_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + trough_px.to_u64() * 2u64))
-        let rim_disp = pe_math.f16_to_f32(w13_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + rim_px.to_u64() * 2u64))
-        let edge_disp = pe_math.f16_to_f32(w13_read_u16_le(fp_raw.view_of(), edge_pz.to_u64() * 1024u64 + edge_px.to_u64() * 2u64))
+        let trough_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + trough_px.to_u64() * 2u64))
+        let rim_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), trough_pz.to_u64() * 1024u64 + rim_px.to_u64() * 2u64))
+        let edge_disp = pe_math.f16_to_f32(w13_3_read_u16_le(fp_raw.view_of(), edge_pz.to_u64() * 1024u64 + edge_px.to_u64() * 2u64))
 
         assert trough_disp < -0.075f32           // Persistent boot indentation preserved across 10 toroidal scrolls!
         assert rim_disp > 0.015f32               // Displaced mud/snow compression ridge preserved cleanly!
@@ -955,7 +955,7 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
                 .None,
             )?
             fences.push(k.submit(enc_w)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
         }
 
         let enc_wet_p = pe_gpu_abi.CommandEncoder.new()
@@ -963,23 +963,23 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         enc_wet_p.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_wet, 0u32, probe_bytes.to_u32())
         enc_wet_p.read_later(4003u32, probe_rb_wet, 0u32, probe_bytes.to_u32())
         fences.push(k.submit(enc_wet_p)?)
-        w13_exec_and_check(ctx, mut k)
-        let wet_raw = w13_take_bytes(ctx, 4003u32, probe_bytes)
+        w13_3_exec_and_check(ctx, mut k)
+        let wet_raw = w13_3_take_bytes(ctx, 4003u32, probe_bytes)
 
         // Compare dry vs wet/puddled PBR modulation at probe 0 (inside puddled footprint!) and probe 2 (ripple wave slope!)
-        let dry_r0 = w13_read_f32_le(dry_raw.view_of(), 0u64)
-        let dry_rough0 = w13_read_f32_le(dry_raw.view_of(), 12u64)
-        let dry_refl0 = w13_read_f32_le(dry_raw.view_of(), 28u64)
+        let dry_r0 = w13_3_read_f32_le(dry_raw.view_of(), 0u64)
+        let dry_rough0 = w13_3_read_f32_le(dry_raw.view_of(), 12u64)
+        let dry_refl0 = w13_3_read_f32_le(dry_raw.view_of(), 28u64)
 
-        let wet_r0 = w13_read_f32_le(wet_raw.view_of(), 0u64)
-        let wet_rough0 = w13_read_f32_le(wet_raw.view_of(), 12u64)
-        let wet_refl0 = w13_read_f32_le(wet_raw.view_of(), 28u64)
-        let wet_puddle0 = w13_read_f32_le(wet_raw.view_of(), 32u64)
-        let wet_poro0 = w13_read_f32_le(wet_raw.view_of(), 36u64)
-        let wet_fp0 = w13_read_f32_le(wet_raw.view_of(), 48u64)
+        let wet_r0 = w13_3_read_f32_le(wet_raw.view_of(), 0u64)
+        let wet_rough0 = w13_3_read_f32_le(wet_raw.view_of(), 12u64)
+        let wet_refl0 = w13_3_read_f32_le(wet_raw.view_of(), 28u64)
+        let wet_puddle0 = w13_3_read_f32_le(wet_raw.view_of(), 32u64)
+        let wet_poro0 = w13_3_read_f32_le(wet_raw.view_of(), 36u64)
+        let wet_fp0 = w13_3_read_f32_le(wet_raw.view_of(), 48u64)
 
-        let wet_nx2 = w13_read_f32_le(wet_raw.view_of(), 128u64 + 16u64)
-        let wet_nz2 = w13_read_f32_le(wet_raw.view_of(), 128u64 + 24u64)
+        let wet_nx2 = w13_3_read_f32_le(wet_raw.view_of(), 128u64 + 16u64)
+        let wet_nz2 = w13_3_read_f32_le(wet_raw.view_of(), 128u64 + 24u64)
         let ripple_tilt2 = std.f32.sqrt(wet_nx2 * wet_nx2 + wet_nz2 * wet_nz2)
 
         assert std.f32.abs(dry_rough0 - base_rough) < 0.02f32
@@ -1022,12 +1022,12 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         enc_km.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb_km, 0u32, probe_bytes.to_u32())
         enc_km.read_later(4004u32, probe_rb_km, 0u32, probe_bytes.to_u32())
         fences.push(k.submit(enc_km)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let km_raw = w13_take_bytes(ctx, 4004u32, probe_bytes)
-        let km_trough = w13_read_f32_le(km_raw.view_of(), 48u64)
-        let km_rim = w13_read_f32_le(km_raw.view_of(), 64u64 + 48u64)
-        let km_outside = w13_read_f32_le(km_raw.view_of(), 192u64 + 56u64)
+        let km_raw = w13_3_take_bytes(ctx, 4004u32, probe_bytes)
+        let km_trough = w13_3_read_f32_le(km_raw.view_of(), 48u64)
+        let km_rim = w13_3_read_f32_le(km_raw.view_of(), 64u64 + 48u64)
+        let km_outside = w13_3_read_f32_le(km_raw.view_of(), 192u64 + 56u64)
         assert km_trough < -0.07f32     // Crisp snow footprint 5 km from origin!
         assert km_rim > 0.01f32         // Crisp rim ridge 5 km from origin!
         assert km_outside < 0.5f32      // Origin (0,0) properly outside 5 km clipmap window!
@@ -1038,7 +1038,7 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
         k.release_buffer(.Rest, probe_rb_wet)
         k.release_buffer(.Rest, probe_rb_km)
         k.release_buffer(.Rest, fp_rb)
-        w13_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
     }
 }
 
@@ -1049,7 +1049,7 @@ test "W13-3 Metal GPU [Weather Footprints & Puddles]: persistent footprints acro
 
 test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage co-mounted with snowfill recovery and 0 leaks" {
     provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
-        let (ctx, info) = w13_create_metal_ctx()
+        let (ctx, info) = w13_3_create_metal_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
 
         let k = pe_render.Keeper.new(1280u32, 720u32, 512u64 << 20u64)
@@ -1096,10 +1096,10 @@ test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage c
         enc1.copy_buffer_to_buffer(wx_probe_out, 0u32, wx_rb0, 0u32, 64u32)
         enc1.read_later(5001u32, wx_rb0, 0u32, 64u32)
         fences.push(k.submit(enc1)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let raw0 = w13_take_bytes(ctx, 5001u32, 64u64)
-        let disp0 = w13_read_f32_le(raw0.view_of(), 48u64)
+        let raw0 = w13_3_take_bytes(ctx, 5001u32, 64u64)
+        let disp0 = w13_3_read_f32_le(raw0.view_of(), 48u64)
         assert disp0 < -0.09f32 // Deep initial snow indentation!
 
         // Frames 2..7: Run 6 frames with wind/snowfill recovery + dynamic rain accumulation
@@ -1107,17 +1107,17 @@ test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage c
             let enc = pe_gpu_abi.CommandEncoder.new()
             weather.step_and_compose(mut k, mut enc, pe_render.WeatherStepParams { focus_x: 0.0f32, focus_z: 0.0f32, dt_sec: 0.05f32, rain_intensity: 0.9f32 }, .None)?
             fences.push(k.submit(enc)?)
-            w13_exec_and_check(ctx, mut k)
+            w13_3_exec_and_check(ctx, mut k)
         }
         let enc_end = pe_gpu_abi.CommandEncoder.new()
         weather.encode_pbr_probe(mut k, mut enc_end, probes, wx_probe_out)?
         enc_end.copy_buffer_to_buffer(wx_probe_out, 0u32, wx_rb1, 0u32, 64u32)
         enc_end.read_later(5002u32, wx_rb1, 0u32, 64u32)
         fences.push(k.submit(enc_end)?)
-        w13_exec_and_check(ctx, mut k)
+        w13_3_exec_and_check(ctx, mut k)
 
-        let raw1 = w13_take_bytes(ctx, 5002u32, 64u64)
-        let disp1 = w13_read_f32_le(raw1.view_of(), 48u64)
+        let raw1 = w13_3_take_bytes(ctx, 5002u32, 64u64)
+        let disp1 = w13_3_read_f32_le(raw1.view_of(), 48u64)
         // Footprint filled back in smoothly toward 0 (|disp1| < |disp0|) while dynamic rain built up wetness!
         assert disp1 > disp0 + 0.05f32 && disp1 <= 0.001f32
         assert weather.stats().wetness_level > 0.12f32
@@ -1128,6 +1128,6 @@ test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage c
         k.release_buffer(.Rest, wx_probe_out)
         k.release_buffer(.Rest, wx_rb0)
         k.release_buffer(.Rest, wx_rb1)
-        w13_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
+        w13_3_finish_and_verify_zero_leaks(ctx, mut k, mut fences)
     }
 }
