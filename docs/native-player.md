@@ -666,7 +666,9 @@ You can include screen effects in the same list. Use these views with one gamepl
 | `linear` | Preview of the painted scene before temporal resolve, at internal resolution. |
 | `history` | Preview of the resolved history before particle overlays, at the history resolution. This can be larger than the other views when upscaling. |
 
-The PNGs for color buffers are exposure-adjusted previews. The player uses the committed camera, transforms and light data without advancing simulation or temporal history between views. Additional draws, readbacks and PNG encoding increase the time to record a frame. Use `fixedStep` for consecutive ticks and a separate uncaptured run for timing. Surface and screen views use two successive readback batches. Each batch allows up to 128 MiB including row padding. Reduce the window size or request fewer passes if either exceeds that limit.
+The PNGs for color buffers are exposure-adjusted previews. The player uses the committed camera, transforms and light data without advancing simulation or temporal history between views. Additional draws, readbacks and PNG encoding increase the time to record a frame. Use `fixedStep` for consecutive ticks and a separate uncaptured run for timing.
+
+You can request all the views for one frame together. The desktop player groups shared channels, then reads back at most 128 MiB at a time, including row padding. It reads visibility once and reuses the coverage for later surface batches. For example, at 2560 × 1440, `lit`, `direct`, `indirect` and `normal` use two transfers of 112.5 and 56.25 MiB. The same request also works at 3840 × 2160. If a single attachment is too large, the error identifies the attachment and dimensions. In that case, reduce the capture viewport.
 
 ## How it is built
 

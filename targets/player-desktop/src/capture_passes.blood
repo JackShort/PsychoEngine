@@ -41,22 +41,50 @@ fn capture_pass_path(path: str, name: str) -> str {
     "${stem}.${name}.png"
 }
 
-/// One sight buffer is always present. Several views can use one physical
-/// attachment, e.g. the three components of material. Include row padding.
-fn capture_pass_budget(views: [str], size: [u32; 2]) -> Result<u64, str> {
-    let w = size[0u64].to_u64()
-    let h = size[1u64].to_u64()
-    if w == 0u64 || h == 0u64 { return .Err("empty capture viewport") }
-    let pitch = 0u64
-    for key in pwe_device_passes(views) {
-        let bpp = if key == "sight" { 16u64 } else { pe_render.diagnostic_channel_bpp(key) ?? 0u64 }
+/// The limit bounds one live set of staging buffers, not the capture request.
+/// Group physical keys before splitting. Aliases share a single device read.
+struct CaptureBatch {
+    keys: Vec<str>
+    bytes: u64
+}
+
+fn capture_batches(keys: [str], size: [u32; 2], history: [u32; 2], screen: bool) -> Result<Vec<CaptureBatch>, str> {
+    let batches = Vec.new<CaptureBatch>()
+    for key in keys {
+        let dimensions = if screen && key == "history" { history } else { size }
+        let w = dimensions[0u64].to_u64()
+        let h = dimensions[1u64].to_u64()
+        if w == 0u64 || h == 0u64 { return .Err("empty capture viewport") }
+        let bpp = if screen { 8u64 } else if key == "sight" { 16u64 } else { pe_render.diagnostic_channel_bpp(key) ?? 0u64 }
         if bpp == 0u64 { return .Err("invalid capture channel '${key}'") }
-        pitch += if key == "cost" { w * bpp } else { (w * bpp + 255u64) / 256u64 * 256u64 }
+        let row = if key == "cost" { w * bpp } else { (w * bpp + 255u64) / 256u64 * 256u64 }
+        if row > pe_render.DIAG_READBACK_BUDGET / h {
+            return .Err("capture attachment '${key}' exceeds 128 MiB at ${w}x${h}. Reduce the capture viewport.")
+        }
+        let bytes = row * h
+        if batches.is_empty() || batches[batches.len() - 1u64].bytes + bytes > pe_render.DIAG_READBACK_BUDGET {
+            batches.push(CaptureBatch { keys: [], bytes: 0u64 })
+        }
+        let at = batches.len() - 1u64
+        batches[at].keys.push(key.clone())
+        batches[at].bytes += bytes
     }
-    if pitch > pe_render.DIAG_READBACK_BUDGET / h {
-        return .Err("reduce capture passes or viewport to fit 128 MiB of diagnostic readback")
+    .Ok(move batches)
+}
+
+fn capture_surface_batches(views: [str], size: [u32; 2]) -> Result<Vec<CaptureBatch>, str> {
+    if views.is_empty() { return .Ok([]) }
+    // Read coverage once even if it consumes an entire batch at 4K.
+    let keys: Vec<str> = ["sight"]
+    for key in pwe_device_passes(views) {
+        if key != "sight" { keys.push(key.clone()) }
     }
-    .Ok(pitch * h)
+    capture_batches(keys.view_of(), size, size, false)
+}
+
+fn capture_in_batch(keys: [str], key: str) -> bool {
+    for item in keys { if item == key { return true } }
+    false
 }
 
 fn write_capture_png(path: str, size: [u32; 2], rgba: [u8]) -> Result<(), str> needs { std.sys.Fs } {
@@ -70,20 +98,25 @@ fn write_capture_png(path: str, size: [u32; 2], rgba: [u8]) -> Result<(), str> n
 /// The shading path stores the ambient share in alpha. A fully direct-lit
 /// surface or an emissive material can be visible with zero ambient share.
 /// The sight buffer supplies actual coverage for all shaded PNGs.
-fn capture_coverage(mut raw: Vec<(str, Vec<u8>)>, pixels: u64) -> Result<(), str> {
-    let .Some(at) = pwe_view_index(raw.view_of(), "sight") else { return .Err("missing capture sight buffer") }
-    if raw[at].1.len() != pixels * 16u64 { return .Err("incomplete capture sight buffer") }
-    let sight = std.mem.take(mut raw[at].1)
+fn capture_coverage(mut raw: Vec<(str, Vec<u8>)>, pixels: u64, mut alpha: Vec<u8>) -> Result<(), str> {
+    if alpha.is_empty() {
+        let .Some(at) = pwe_view_index(raw.view_of(), "sight") else { return .Err("missing capture sight buffer") }
+        if raw[at].1.len() != pixels * 16u64 { return .Err("incomplete capture sight buffer") }
+        // Keep only the high byte of binary16 alpha (1.0 or 0.0) between batches.
+        let sight = raw[at].1.view_of()
+        for i in 0u64..pixels {
+            alpha.push(if pwe_pixel_word(sight, i * 16u64 + 4u64) != 0u32 { 60u8 } else { 0u8 })
+        }
+    }
+    if alpha.len() != pixels { return .Err("incomplete capture coverage") }
     for n in 0u64..raw.len() {
         if pe_render.diagnostic_channel_code(raw[n].0) is .None { continue }
         if raw[n].1.len() != pixels * 8u64 { return .Err("incomplete shaded capture") }
         for i in 0u64..pixels {
-            let hit = pwe_pixel_word(sight.view_of(), i * 16u64 + 4u64) != 0u32
             raw[n].1[i * 8u64 + 6u64] = 0u8
-            raw[n].1[i * 8u64 + 7u64] = if hit { 60u8 } else { 0u8 } // binary16 1.0 or 0.0
+            raw[n].1[i * 8u64 + 7u64] = alpha[i]
         }
     }
-    raw[at].1 = move sight
     .Ok(())
 }
 
@@ -103,25 +136,35 @@ fn capture_committed_passes(
     ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture, path: str, names: [str]
 ) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let (surface, screen) = capture_pass_groups(names)
-    // Release one scope completely before acquiring the next. Each retains
-    // its own readback budget, with no intervening render or simulation.
+    let (_, size, _, _, exposure) = painter.diag_frame_meta()
+    let views = [capture_view_name(name) for name in surface]
+    let surfaces = capture_surface_batches(views.view_of(), size)?
+    let history = if capture_in_batch(screen.view_of(), "history") { painter.diag_screen_size("history") } else { size }
+    let screens = capture_batches(screen.view_of(), size, history, true)?
+    // Preflight both scopes before drawing. Each batch releases all GPU
+    // leases and CPU images before the next, without advancing the picture.
     let stamp = painter.diag_state_fingerprint()
-    if !surface.is_empty() { capture_surface_passes(ctx, mut k, painter, picture, path, surface.view_of())? }
-    if !screen.is_empty() {
-        let batch = painter.encode_screen_capture(mut k, screen.view_of())?
+    if !surfaces.is_empty() {
+        let alpha = Vec.with_capacity<u8>(size[0u64].to_u64() * size[1u64].to_u64())
+        for group in surfaces {
+            capture_surface_passes(ctx, mut k, painter, picture, path, surface.view_of(), views.view_of(), group.keys.view_of(), mut alpha)?
+        }
+    }
+    for group in screens {
+        let batch = painter.encode_screen_capture(mut k, group.keys.view_of())?
         let raw = read_capture_batch(ctx, mut k, move batch)?
-        let (_, _, _, _, exposure) = painter.diag_frame_meta()
         for name in names {
             let .Some(key) = pe_render.diag_screen_key(name) else { continue }
+            if !capture_in_batch(group.keys.view_of(), key) { continue }
             let .Some(index) = pwe_view_index(raw.view_of(), key) else { return .Err("missing screen pass '${key}'") }
             let data = raw[index].1.view_of()
-            let size = painter.diag_screen_size(key)
-            if data.len() != size[0u64].to_u64() * size[1u64].to_u64() * 8u64 {
+            let dimensions = painter.diag_screen_size(key)
+            if data.len() != dimensions[0u64].to_u64() * dimensions[1u64].to_u64() * 8u64 {
                 return .Err("incomplete screen pass '${key}'")
             }
             let view_name = if name == "cloud" { "cloudHistory" } else { name.clone() }
-            let preview = pe_render.diag_render_preview_rgba(view_name, data, 8u64, size[0u64], exposure, picture.lens.near, picture.lens.far, .None)
-            write_capture_png(capture_pass_path(path, name), size, preview.view_of())?
+            let preview = pe_render.diag_render_preview_rgba(view_name, data, 8u64, dimensions[0u64], exposure, picture.lens.near, picture.lens.far, .None)
+            write_capture_png(capture_pass_path(path, name), dimensions, preview.view_of())?
         }
     }
     if painter.diag_state_fingerprint() != stamp { return .Err("diagnostics changed the committed frame") }
@@ -143,17 +186,21 @@ fn capture_pass_groups(names: [str]) -> (Vec<str>, Vec<str>) {
 }
 
 fn capture_surface_passes(
-    ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture, path: str, names: [str]
+    ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture, path: str,
+    names: [str], views: [str], keys: [str], mut alpha: Vec<u8>
 ) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
-    let views = [capture_view_name(name) for name in names]
     let (_, size, _, _, exposure) = painter.diag_frame_meta()
-    let _ = capture_pass_budget(views.view_of(), size)?
-    let raw = pwe_observe_frame(ctx, mut k, painter, picture.scenery.mesh.indices.view_of(), views.view_of())?
+    let opts = pe_render.GpuDiagnosticOptions {
+        passes: [key.clone() for key in keys], overlays: [], reuse_sight: !alpha.is_empty(),
+    }
+    let batch = painter.encode_diagnostic_scope(mut k, opts, picture.scenery.mesh.indices.view_of(), [])?
+    let raw = read_capture_batch(ctx, mut k, move batch)?
     let pixels = size[0u64].to_u64() * size[1u64].to_u64()
-    capture_coverage(mut raw, pixels)?
+    capture_coverage(mut raw, pixels, mut alpha)?
     for i in 0u64..views.len() {
         let name = views[i]
         let key = pwe_buffer_key(name)
+        if !capture_in_batch(keys, key) { continue }
         let .Some(index) = pwe_view_index(raw.view_of(), key) else { return .Err("GPU did not return '${key}'") }
         let data = raw[index].1.view_of()
         let stride = if key == "sight" { 16u64 } else { pe_render.diagnostic_channel_bpp(key) ?? 0u64 }

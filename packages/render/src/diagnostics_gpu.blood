@@ -46,6 +46,8 @@ pub struct GpuDiagnosticOptions {
     pub isolate: bool = false
     pub xray: bool = false
     pub ground_y: Option<f32> = .None
+    /// The caller holds coverage from an earlier batch of this same committed frame.
+    pub reuse_sight: bool = false
 }
 
 pub fn GpuDiagnosticOptions.wants(o: GpuDiagnosticOptions, name: str) -> bool {
@@ -750,6 +752,9 @@ priv fn diag_screen_inner(t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, ke
             batch.leases.push(pipe.lease)
             let bindings: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame), view(3u32, t.canvas.depth)]
             if cloud {
+                // Match the screen pass when bilateral reconstruction gathers
+                // cloud metadata or interpolates the low-resolution color.
+                bindings.push(sampler(4u32, t.samplers.smooth))
                 bindings.push(view(48u32, t.outlook.clouds[turn]))
                 bindings.push(view(49u32, t.outlook.behind[turn]))
             } else {
@@ -882,31 +887,37 @@ priv fn encode_diagnostic_scope_inner(
     // 3. Sight pass (`FMT_RGBA32UINT` 16 B/px: [tag, material_id+1, axial_bits, device_z_bits])
     let sight_frame = k.filled(.Rest, "diag frame sight", gpu.BUF_UNIFORM, diag_obs_frame_bytes(t.last, 0u32, mask).view_of())?
     batch.buffers.push(sight_frame)
-    let (sight_img, sight_view) = k.seen(
-        .Rest,
-        "diagnostic sight",
-        pe_gpu_abi.ImageDesc {
-            width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT,
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
-        },
-        pe_gpu_abi.VIEW_2D,
-    )?
-    batch.images.push(sight_img)
-    batch.leases.push(sight_view.lease)
+    // Only passes that depend on observation depth still need a sight draw
+    // when the host has already read coverage from this committed picture.
+    if !opts.reuse_sight || opts.wants("cost") || opts.wants("wireframe") || (!opts.isolate && !overlay_layers.is_empty()) {
+        let (sight_img, sight_view) = k.seen(
+            .Rest,
+            "diagnostic sight",
+            pe_gpu_abi.ImageDesc {
+                width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT,
+                usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+            },
+            pe_gpu_abi.VIEW_2D,
+        )?
+        batch.images.push(sight_img)
+        batch.leases.push(sight_view.lease)
 
-    let sight = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage { fragment: "diagnostic_sight", format: pe_gpu_abi.FMT_RGBA32UINT, depth: true }, sw)?
-    sight.read(t, mut k, mut batch, sight_frame, sw)?
+        let sight = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage { fragment: "diagnostic_sight", format: pe_gpu_abi.FMT_RGBA32UINT, depth: true }, sw)?
+        sight.read(t, mut k, mut batch, sight_frame, sw)?
 
-    e.begin_wide_pass(
-        "diagnostic sight",
-        [pe_gpu_abi.PassColor { view: sight_view.id }],
-        .Some(pe_gpu_abi.PassDepth { view: obs_depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
-        pe_gpu_abi.PassExtra {},
-    )
-    sight.draw(t, mut e, faces, sw)
-    e.end_render_pass()
-    diag_schedule_image_readback(mut k, mut e, mut batch, next_id, "sight", sight_img, 16u32)?
-    next_id += 1u32
+        e.begin_wide_pass(
+            "diagnostic sight",
+            [pe_gpu_abi.PassColor { view: sight_view.id }],
+            .Some(pe_gpu_abi.PassDepth { view: obs_depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        sight.draw(t, mut e, faces, sw)
+        e.end_render_pass()
+        if !opts.reuse_sight {
+            diag_schedule_image_readback(mut k, mut e, mut batch, next_id, "sight", sight_img, 16u32)?
+            next_id += 1u32
+        }
+    }
 
     // 4. Fragment cost pass (`diagnostic_cost`, atomic counters in `@binding(25)` vs `observation_depth` at `@binding(24)`)
     if opts.wants("cost") {

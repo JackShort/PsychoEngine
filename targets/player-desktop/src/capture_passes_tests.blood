@@ -40,11 +40,40 @@ test "capture passes keep the requested filenames and share diagnostic attachmen
     assert capture_pass_path("leg.png/03.PNG", names[5]) == "leg.png/03.ao.png"
     assert capture_pass_path("03", "lit") == "03.lit.png"
     assert capture_view_name("unlit") == "albedo"
-    let .Ok(bytes) = capture_pass_budget(views.view_of(), [1920u32, 1080u32]) else { assert false; return }
-    assert bytes == 1920u64 * 1080u64 * 64u64
-    assert capture_pass_budget(views.view_of(), [3840u32, 2160u32]) is .Err(_)
-    let .Ok(padded) = capture_pass_budget(views.view_of(), [31u32, 1u32]) else { assert false; return }
-    assert padded == 6u64 * 256u64 + 512u64
+    let .Ok(hd) = capture_surface_batches(views.view_of(), [1920u32, 1080u32]) else { assert false; return }
+    assert hd.len() == 1u64 && hd[0].bytes == 1920u64 * 1080u64 * 64u64
+    let .Ok(uhd) = capture_surface_batches(views.view_of(), [3840u32, 2160u32]) else { assert false; return }
+    assert uhd.len() == 4u64 && uhd[0].keys.len() == 1u64 && uhd[0].keys[0] == "sight"
+    assert uhd[3].keys[1] == "material"
+    for batch in uhd { assert batch.bytes <= pe_render.DIAG_READBACK_BUDGET }
+    let .Ok(padded) = capture_surface_batches(views.view_of(), [31u32, 1u32]) else { assert false; return }
+    assert padded.len() == 1u64 && padded[0].bytes == 6u64 * 256u64 + 512u64
+}
+
+test "capture passes batch 1440p lighting and reuse one visibility plane" {
+    let size = [2560u32, 1440u32]
+    let .Ok(plan) = capture_surface_batches(["color", "direct", "indirect", "normals"], size) else { assert false; return }
+    assert plan.len() == 2u64
+    assert plan[0].bytes == 2560u64 * 1440u64 * 32u64 && plan[1].bytes == 2560u64 * 1440u64 * 16u64
+    assert plan[0].keys[0] == "sight" && plan[0].keys[2] == "direct"
+    assert plan[1].keys[0] == "indirect" && plan[1].keys[1] == "normals"
+    assert !capture_in_batch(plan[1].keys.view_of(), "sight")
+    assert capture_surface_batches(["color"], [0u32, 1u32]) is .Err(_)
+    assert capture_surface_batches(["color"], [4096u32, 2160u32]) is .Err(_)
+    let .Ok(edge) = capture_surface_batches(["cost"], [4096u32, 2048u32]) else { assert false; return }
+    assert edge.len() == 2u64 && edge[1].bytes == pe_render.DIAG_READBACK_BUDGET
+    assert capture_surface_batches(["cost"], [4097u32, 2048u32]) is .Err(_)
+}
+
+test "capture passes count history at its own resolution in screen batches" {
+    let keys = ["screenVisibility", "cloudHistory", "linear", "history"]
+    let hi = [3840u32, 2160u32]
+    let .Ok(plan) = capture_batches(keys, [2560u32, 1440u32], hi, true) else { assert false; return }
+    assert plan.len() == 2u64 && plan[0].keys.len() == 3u64 && plan[1].keys[0] == "history"
+    assert plan[1].bytes == 3840u64 * 2160u64 * 8u64
+    let .Ok(full) = capture_batches(keys, hi, hi, true) else { assert false; return }
+    assert full.len() == 2u64 && full[0].keys.len() == 2u64 && full[1].keys.len() == 2u64
+    assert capture_batches(keys, hi, [7680u32, 4320u32], true) is .Err(_)
 }
 
 test "capture passes are opt in and reject invalid channel names before any output" {
@@ -65,7 +94,14 @@ test "capture passes use the same sight buffer for lit coverage and decode norma
     color[1] = 60u8
     color[15] = 60u8
     let buffers: Vec<(str, Vec<u8>)> = [("sight", move sight), ("color", move color)]
-    assert capture_coverage(mut buffers, 2u64) is .Ok(_)
+    let alpha = Vec.new<u8>()
+    assert capture_coverage(mut buffers, 2u64, mut alpha) is .Ok(_)
+    let later: Vec<(str, Vec<u8>)> = [("indirect", Vec.filled<u8>(16u64, 255u8))]
+    assert capture_coverage(mut later, 2u64, mut alpha) is .Ok(_)
+    assert later[0].1[6] == 0u8 && later[0].1[7] == 60u8 && later[0].1[15] == 0u8
+    let missing = Vec.new<u8>()
+    assert capture_coverage(mut later, 2u64, mut missing) is .Err(_)
+    assert capture_coverage(mut later, 3u64, mut alpha) is .Err(_)
     assert buffers[0].1[4] == 1u8
     let lit = pe_render.diag_render_preview_rgba("color", buffers[1].1.view_of(), 8u64, 2u32, 1.0f32, 0.1f32, 100.0f32, .None)
     assert lit[0] > 0u8 && lit[3] == 255u8 && lit[7] == 0u8
