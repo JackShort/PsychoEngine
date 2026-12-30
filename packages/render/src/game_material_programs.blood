@@ -43,8 +43,10 @@ pub enum MaterialPass {
     LitDeep
     LitLiving
     LitHair
-    /// See-through, and those that bring their own light
+    /// See-through: any kind of surface, one without skin, hair, a relief map or an eye, and those
+    /// that bring their own light
     Blend
+    BlendPlain
     BlendUnlit
     /// See-through things that the player holds
     Held
@@ -52,17 +54,28 @@ pub enum MaterialPass {
 }
 
 priv const FIRST_LIT: u64 = 14u64
-priv const PASSES: [MaterialPass; 22] = [
+priv const PASSES: [MaterialPass; 23] = [
     .Model, .Layer, .Haze, .Solid, .Holes, .Tags, .ShadowNear, .ShadowFar, .HolesNear, .HolesFar, .Note, .NoteLate, .Fill, .FillPlain
-    .LitPlain, .LitDeep, .LitLiving, .LitHair, .Blend, .BlendUnlit, .Held, .Ground
+    .LitPlain, .LitDeep, .LitLiving, .LitHair, .Blend, .BlendPlain, .BlendUnlit, .Held, .Ground
 ]
 
 pub fn MaterialPass.slot(p: MaterialPass) -> u64 {
     match p {
         .Model => 0u64, .Layer => 1u64, .Haze => 2u64, .Solid => 3u64, .Holes => 4u64, .Tags => 5u64, .ShadowNear => 6u64, .ShadowFar => 7u64
         .HolesNear => 8u64, .HolesFar => 9u64, .Note => 10u64, .NoteLate => 11u64, .Fill => 12u64, .FillPlain => 13u64
-        .LitPlain => 14u64, .LitDeep => 15u64, .LitLiving => 16u64, .LitHair => 17u64, .Blend => 18u64, .BlendUnlit => 19u64, .Held => 20u64, .Ground => 21u64
+        .LitPlain => 14u64, .LitDeep => 15u64, .LitLiving => 16u64, .LitHair => 17u64, .Blend => 18u64, .BlendPlain => 19u64, .BlendUnlit => 20u64, .Held => 21u64, .Ground => 22u64
     }
+}
+
+/// The place of a pass among those that see the scene behind them.
+fn MaterialPass.behind(p: MaterialPass) -> Option<u64> {
+    match p { .Blend => .Some(0u64), .BlendPlain => .Some(1u64), .BlendUnlit => .Some(2u64), .Held => .Some(3u64), _ => .None }
+}
+
+/// The program of a see-through piece that `program`, a number of `SurfaceProgram`, would draw solid.
+@inline
+pub fn MaterialPass.blend_of(program: u32, unlit: bool) -> MaterialPass {
+    if unlit { .BlendUnlit } else if program == 0u32 { .BlendPlain } else { .Blend }
 }
 
 // What a master needs, one bit each. A pair of programs shares its bit.
@@ -85,7 +98,8 @@ pub const NEED_BLEND: u32 = 8192u32
 pub const NEED_BLEND_UNLIT: u32 = 16384u32
 pub const NEED_HELD: u32 = 32768u32
 pub const NEED_GROUND: u32 = 65536u32
-priv const NEEDS_LIT: u32 = 130560u32
+pub const NEED_BLEND_PLAIN: u32 = 131072u32
+priv const NEEDS_LIT: u32 = 261632u32
 
 fn MaterialPass.need(p: MaterialPass) -> u32 {
     match p {
@@ -93,7 +107,7 @@ fn MaterialPass.need(p: MaterialPass) -> u32 {
         .ShadowNear => NEED_SHADOW, .ShadowFar => NEED_SHADOW, .HolesNear => NEED_SHADOW_HOLES, .HolesFar => NEED_SHADOW_HOLES
         .Note => NEED_NOTES, .NoteLate => NEED_NOTES, .Fill => NEED_NOTES, .FillPlain => NEED_NOTES
         .LitPlain => NEED_LIT_PLAIN, .LitDeep => NEED_LIT_DEEP, .LitLiving => NEED_LIT_LIVING, .LitHair => NEED_LIT_HAIR
-        .Blend => NEED_BLEND, .BlendUnlit => NEED_BLEND_UNLIT, .Held => NEED_HELD, .Ground => NEED_GROUND
+        .Blend => NEED_BLEND, .BlendPlain => NEED_BLEND_PLAIN, .BlendUnlit => NEED_BLEND_UNLIT, .Held => NEED_HELD, .Ground => NEED_GROUND
     }
 }
 
@@ -200,11 +214,17 @@ priv struct Looks {
     opaque: bool = false
     masked: bool = false
     see_through: bool = false
-    lit_blend: bool = false
-    unlit_blend: bool = false
+    /// Programs of the see-through pass
+    blend: u32 = 0u32
     thin: bool = false
     /// Programs of the lit pass
     lit: u32 = 0u32
+}
+
+/// The number of the `SurfaceProgram` that draws such a material solid, without a relief map.
+priv fn solid_program(shading: Option<world.Shading>) -> u32 {
+    let .Some(s) = shading else { return 0u32 }
+    SurfaceProgram.of(s.family.index().to_u32(), false).index().to_u32()
 }
 
 priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<world.Shading>, unlit: bool) {
@@ -213,7 +233,7 @@ priv fn Looks.add(mut l: Looks, blend: world.MaterialBlend, shading: Option<worl
         .Masked => { l.masked = true }
         .Translucent => {
             l.see_through = true
-            if unlit { l.unlit_blend = true } else { l.lit_blend = true }
+            l.blend |= MaterialPass.blend_of(solid_program(shading), unlit).need()
             return
         }
     }
@@ -267,8 +287,7 @@ pub fn plan_materials(l: world.MaterialLibrary, ground: str, held: [str], shade:
         if moves { need |= NEED_TAGS }
         if looks.masked || (moves && looks.see_through) { need |= NEED_SHADOW_HOLES }
         need |= looks.lit
-        if looks.lit_blend && !m.on_surface { need |= NEED_BLEND }
-        if looks.unlit_blend && !m.on_surface { need |= NEED_BLEND_UNLIT }
+        if !m.on_surface { need |= looks.blend }
         if looks.see_through && in_hand[i] { need |= NEED_HELD }
         if under == .Some(i) && shader.has_surface { need |= NEED_GROUND }
         out.push(MaterialPlan { number, blend: m.blend, displacement: std.num.max(m.max_displacement ?? 0.0f32, 0.0f32), shader: move shader, need })
@@ -301,7 +320,7 @@ priv fn plan_fading_slot(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary,
         return
     }
     if r.blend == .Translucent || (plans[i].need & NEED_LAYER) != 0u32 { return }
-    plans[i].need |= if used.held { NEED_HELD } else if r.unlit { NEED_BLEND_UNLIT } else { NEED_BLEND }
+    plans[i].need |= if used.held { NEED_HELD } else { MaterialPass.blend_of(solid_program(r.shading), r.unlit).need() }
     if plans[i].shader.has_vertex { plans[i].need |= NEED_SHADOW_HOLES }
 }
 
@@ -370,6 +389,7 @@ priv fn MaterialPass.targets(p: MaterialPass, s: Signals) -> Vec<pe_gpu_abi.Targ
         .Fill => fill_targets(s.feedback)
         .FillPlain => fill_targets(s.feedback)
         .Blend => veil_targets()
+        .BlendPlain => veil_targets()
         .BlendUnlit => veil_targets()
         .ShadowNear => []
         .ShadowFar => []
@@ -426,6 +446,7 @@ priv fn MaterialPass.depth(p: MaterialPass) -> Option<pe_gpu_abi.DepthState> {
         // In front of the scene or level with it, and nothing behind it is hidden from the next one.
         .Layer => .Some(pe_gpu_abi.DepthState { write: false })
         .Blend => .Some(pe_gpu_abi.DepthState { write: false })
+        .BlendPlain => .Some(pe_gpu_abi.DepthState { write: false })
         .BlendUnlit => .Some(pe_gpu_abi.DepthState { write: false })
         .Held => .Some(pe_gpu_abi.DepthState { write: false })
         _ => .Some(pe_gpu_abi.DepthState { write: false, compare: pe_gpu_abi.CMP_EQUAL })
@@ -454,6 +475,7 @@ fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
         .LitLiving => (s.lit_vertex(), "living_surface")
         .LitHair => (s.lit_vertex(), "hair_surface")
         .Blend => ("visual", "transparent")
+        .BlendPlain => ("visual", "transparent_plain")
         .BlendUnlit => ("visual", "transparent")
         .Held => ("visual", "transparent_held")
         .Ground => ("scenery", "surface")

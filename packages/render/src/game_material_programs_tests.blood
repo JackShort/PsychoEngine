@@ -115,17 +115,17 @@ test "what a frame draws and the plan did not foresee is made once" {
     assert p.program(tile, .Model) is .Some(_) && p.program(tile, .Blend) is .None && p.program(tile, .Haze) is .None
     // It fades, and shows in the picture of IDs.
     let needs = Vec.filled<u32>(5u64, 0u32)
-    p.want_blend(mut needs, tile, false, MaterialWish { ids: true })
-    assert needs == [0u32, 0u32, 0u32, 0u32, NEED_BLEND | NEED_TAGS]
+    p.want_blend(mut needs, tile, 0u32, false, MaterialWish { ids: true })
+    assert needs == [0u32, 0u32, 0u32, 0u32, NEED_BLEND_PLAIN | NEED_TAGS]
     let before = p.generation
     assert p.ensure(mut k, needs.view_of())?
-    assert p.program(tile, .Blend) is .Some(_) && p.program(tile, .BlendUnlit) is .None
+    assert p.program(tile, .BlendPlain) is .Some(_) && p.program(tile, .Blend) is .None && p.program(tile, .BlendUnlit) is .None
     assert p.generation == before + 1u64
     assert !p.ensure(mut k, needs.view_of())?
     assert p.generation == before + 1u64
     // It stays when the scene changes, since it may be drawn again.
     let _ = p.change(mut k, MaterialEnv { signals: Signals { normals: true } })?
-    assert p.program(tile, .Blend) is .Some(_)
+    assert p.program(tile, .BlendPlain) is .Some(_)
 }
 
 test "a solid master that takes notes has no other program until something asks for it" {
@@ -222,13 +222,13 @@ test "driven actor fades use the opening batch and leave static masters alone" {
     prop.visual = .Some(look.clone_visual())
     let plans = planned(library)?
     plan_actor_fades(mut plans, library, [actor.clone_entity(), prop.clone_entity()])
-    assert plans[0u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND | NEED_BLEND_UNLIT)
+    assert plans[0u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND_PLAIN | NEED_BLEND_UNLIT)
     assert plans[1u64].need == (NEED_MODEL | NEED_NOTES)
     let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
     let p = MaterialPrograms.new(mut k, MaterialEnv {}, move plans)?
     let needs = Vec.filled<u32>(2u64, 0u32)
-    p.want_blend(mut needs, 1u32, true, MaterialWish {})
-    p.want_blend(mut needs, 1u32, false, MaterialWish {})
+    p.want_blend(mut needs, 1u32, 0u32, true, MaterialWish {})
+    p.want_blend(mut needs, 1u32, 0u32, false, MaterialWish {})
     let changed = p.ensure(mut k, needs.view_of())?
     assert !changed
     body.shadow_only = true
@@ -238,7 +238,28 @@ test "driven actor fades use the opening batch and leave static masters alone" {
     let other = planned(library)?
     plan_actor_fades(mut other, library, [move actor, move prop])
     assert other[0u64].need == (NEED_MODEL | NEED_NOTES)
-    assert other[1u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND)
+    assert other[1u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND_PLAIN)
+}
+
+/// A solid vehicle that fades needs no code for skin, hair, relief or eyes. Its program with all of
+/// them took the graphics card several milliseconds for a few hundred pixels.
+test "what fades takes the small see-through program unless its surface is of a special kind" {
+    let plain = SurfaceProgram.Plain.index().to_u32()
+    assert MaterialPass.blend_of(plain, false) == .BlendPlain
+    for kind in [SurfaceProgram.Deep, SurfaceProgram.Living, SurfaceProgram.Hair, SurfaceProgram.Coat] {
+        assert MaterialPass.blend_of(kind.index().to_u32(), false) == .Blend
+        assert MaterialPass.blend_of(kind.index().to_u32(), true) == .BlendUnlit
+    }
+    assert MaterialPass.BlendPlain.stages(Signals {}).1 == "transparent_plain" && MaterialPass.Blend.stages(Signals {}).1 == "transparent"
+
+    let none = pe_codec.SortedMap.new<str>()
+    let masters = pe_codec.SortedMap.new<str>()
+    let surface = "\"surface\": \"var o = oe_surface(p); return o;\""
+    let _ = masters.insert("hide", "{${surface}, \"blend\": \"translucent\", \"shading\": {\"family\": \"skin\"}}")
+    let _ = masters.insert("mist", "{${surface}, \"blend\": \"translucent\"}")
+    let plan = planned(materials_of(none, masters, pe_codec.SortedMap.new<str>()))?
+    assert plan[0u64].shader.id == "hide" && (plan[0u64].need & (NEED_BLEND | NEED_BLEND_PLAIN)) == NEED_BLEND
+    assert plan[1u64].shader.id == "mist" && (plan[1u64].need & (NEED_BLEND | NEED_BLEND_PLAIN)) == NEED_BLEND_PLAIN
 }
 
 test "translucent shadow casters reuse the prepared haze program" {

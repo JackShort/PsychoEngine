@@ -104,8 +104,8 @@ pub struct MaterialGroups {
     scope: MaterialScope
     /// By the number of the master less one, then by the slot of the pass
     made: Vec<Vec<Option<pe_gpu_abi.BindGroup>>>
-    /// Those of the scene behind see-through surfaces, for `Blend`, `BlendUnlit` and `Held`
-    behind: Vec<[Option<pe_gpu_abi.BindGroup>; 3]>
+    /// Those of the scene behind see-through surfaces, by `MaterialPass.behind`
+    behind: Vec<[Option<pe_gpu_abi.BindGroup>; 4]>
     generation: u64
 }
 
@@ -117,7 +117,7 @@ pub fn MaterialGroups.fit(g: MaterialGroups, p: MaterialPrograms) -> bool { g.ge
 fn MaterialGroups.empty(mut g: MaterialGroups, mut k: Keeper) {
     let leases = Vec.new<gpu.ResourceId>()
     for i in 0u64..g.made.len() { for j in 0u64..g.made[i].len() { if g.made[i][j] is .Some(one) { leases.push(one.lease) } } }
-    for i in 0u64..g.behind.len() { for j in 0u64..3u64 { if g.behind[i][j] is .Some(one) { leases.push(one.lease) } } }
+    for i in 0u64..g.behind.len() { for j in 0u64..4u64 { if g.behind[i][j] is .Some(one) { leases.push(one.lease) } } }
     k.let_go(leases.view_of())
     g.made.clear()
     g.behind.clear()
@@ -136,14 +136,14 @@ pub fn MaterialGroups.make(
         let number = p.active[i].plan.number
         let own = p.active[i].plan.shader.reads
         let row = Vec.filled<Option<pe_gpu_abi.BindGroup>>(PASSES.len(), .None)
-        let behind: [Option<pe_gpu_abi.BindGroup>; 3] = [.None, .None, .None]
+        let behind: [Option<pe_gpu_abi.BindGroup>; 4] = [.None, .None, .None, .None]
         for pass in PASSES {
             if !g.scope.has(pass) { continue }
             let .Some(program) = p.program(number, pass) else { continue }
             let entries = entries_for(reads, pass.bindings(own, p.env).view_of(), p.active[i].plan.shader.id)?
             row[pass.slot()] = .Some(k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?)
-            if pass == .Blend || pass == .BlendUnlit || pass == .Held {
-                behind[pass.slot() - 18u64] = .Some(k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, scene)?)
+            if pass.behind() is .Some(at) {
+                behind[at] = .Some(k.dev.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, scene)?)
             }
         }
         g.made.push(move row)
@@ -160,9 +160,8 @@ pub fn MaterialGroups.group(g: MaterialGroups, master: u32, pass: MaterialPass) 
 pub fn MaterialGroups.bind(g: MaterialGroups, mut e: pe_gpu_abi.CommandEncoder, p: MaterialPrograms, master: u32, pass: MaterialPass) -> bool {
     let .Some(program) = p.program(master, pass) else { return false }
     let .Some(group) = g.group(master, pass) else { return false }
-    let see_through = pass == .Blend || pass == .BlendUnlit || pass == .Held
-    let behind: Option<pe_gpu_abi.BindGroup> = if see_through { g.behind[master.to_u64() - 1u64][pass.slot() - 18u64] } else { .None }
-    if see_through && behind is .None { return false }
+    let behind: Option<pe_gpu_abi.BindGroup> = match pass.behind() { .Some(at) => g.behind[master.to_u64() - 1u64][at], .None => .None }
+    if !(pass.behind() is .None) && behind is .None { return false }
     e.set_render_pipeline(program)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
     if behind is .Some(b) { e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, b, []) }

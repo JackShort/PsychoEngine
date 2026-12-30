@@ -1284,7 +1284,7 @@ fn PainterClear.prepare(
         } else {
             has_custom_clear = true
             // Also keep built-in fallback available if a custom master has no Blend/BlendUnlit program.
-            let has_own = !m.wear.is_empty() && m.wear[0u64].programs.program(d.master, if d.unlit { .BlendUnlit } else { .Blend }) is .Some(_)
+            let has_own = !m.wear.is_empty() && m.wear[0u64].programs.program(d.master, MaterialPass.blend_of(d.program, d.unlit)) is .Some(_)
             if !has_own { needed[clear_prog_index(d.program)] = true }
         }
     }
@@ -1387,26 +1387,26 @@ fn PainterClear.rest(mut g: PainterClear, mut e: pe_gpu_abi.CommandEncoder) {
 }
 
 priv fn draw_clear_layer_with_custom(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, layer: GlassLayer) {
-    // Active key: (master, unlit_u32, builtin_idx)
-    let bound: Option<(u32, bool, u64)> = .None
+    // The master with the slot of its pass, or none and the place of the built-in program
+    let bound: Option<(u32, u64)> = .None
     let has_wear = !m.wear.is_empty()
     for run in layer.runs {
         let d = m.lists.clear_ones.draws[run.draw]
         let use_custom = false
-        let pass = if d.unlit { MaterialPass.BlendUnlit } else { MaterialPass.Blend }
+        let pass = MaterialPass.blend_of(d.program, d.unlit)
         if d.master != 0u32 && has_wear {
             let w: view SceneMaterials = m.wear[0u64]
             if w.programs.program(d.master, pass) is .Some(_) && w.shown.group(d.master, pass) is .Some(_) {
                 use_custom = true
             }
         }
-        let key = if use_custom { (d.master, d.unlit, 0u64) } else { (0u32, false, clear_prog_index(d.program)) }
+        let key = if use_custom { (d.master, pass.slot()) } else { (0u32, clear_prog_index(d.program)) }
         if bound != .Some(key) {
             if use_custom {
                 let w: view SceneMaterials = m.wear[0u64]
                 if !w.shown.bind(mut e, w.programs, d.master, pass) { continue }
             } else {
-                let .Some(c) = m.clear[key.2] else { continue }
+                let .Some(c) = m.clear[key.1] else { continue }
                 let (.Some(group), .Some(behind)) = (c.group, c.behind) else { continue }
                 e.set_render_pipeline(c.pipeline)
                 e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])

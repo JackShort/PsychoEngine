@@ -3332,7 +3332,8 @@ struct Held{
    @location(1) motion:vec4f,
 }
 @fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}
-// Glass and faded pieces without skin, hair, a relief map, an eye or a coat.
+// Glass and faded pieces without skin, hair, a relief map, an eye or a coat. The
+// material of a game can still give its surface a coat of its own.
 @fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
 @fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
 // The scene behind a surface that shifts it by `bend` metres.
@@ -3447,7 +3448,7 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);
    let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
-   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind,true,px,py,ux,uy,nx,ny,spec_var);
+   var out=finish_surface_lighting(v,state,true,any_kind&&lit,any_kind,any_kind||PLAIN_COAT,true,px,py,ux,uy,nx,ny,spec_var);
    // What brings its light with it is no pane of glass.
    let layer=coating(select(0u,v.props.w,lit));
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
