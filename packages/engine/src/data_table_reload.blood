@@ -1,0 +1,558 @@
+/// Wave W14-5: Transactional File Hot-Reload Pipeline for Typed `DataTable` & `CurveTable`
+/// assets (`packages/engine/src/data_table_reload.blood`).
+///
+/// Guarantees:
+/// - **O(1) dormant fast path:** `poll_reload` returns immediately with 0 syscalls & 0 allocations
+///   when no watched table paths are registered.
+/// - **Stat-gated reading:** checks `(size, mtime_ns)` and content BLAKE3 digest so untouched or
+///   merely `touch`-ed files never trigger re-parsing or spurious reload events.
+/// - **Atomic validation before swap:** candidate CSV/JSON files are parsed and schema-validated
+///   completely into a candidate table BEFORE mutating `Option<std.Cow<world.DataTableRegistry>>`.
+/// - **Zero live-gameplay breakage:** syntax or schema errors keep the previous valid table live
+///   and untouched, emitting `TableReloadEvent.Rejected { name, error }` until fixed.
+namespace engine
+
+/// Format/target kind for a watched table file on disk.
+@derive(Copy, Eq, Show)
+pub enum TableWatchKind {
+    DataTableCsv
+    DataTableJson
+    CurveTableCsv
+    CurveTableJson
+}
+
+/// Event emitted by `DataTableHotReloader.poll_reload`.
+@derive(Eq, Show)
+pub enum TableReloadEvent {
+    Reloaded {
+        name: str
+        old_revision: u64
+        new_revision: u64
+        added_rows: u64
+        updated_rows: u64
+        removed_rows: u64
+    }
+    Rejected {
+        name: str
+        error: world.TableError
+    }
+}
+
+/// Per-file tracking state for one watched DataTable or CurveTable asset.
+pub struct TableWatchEntry {
+    pub name: str
+    pub path: str
+    pub kind: TableWatchKind
+    pub schema: Option<world.TableSchema>
+    pub default_interp: world.CurveInterpMode
+    pub last_hash: str
+    pub last_size: u64
+    pub last_mtime_ns: i64
+    pub last_revision: u64
+    pub loaded_once: bool
+    pub has_failed: bool
+    pub last_failed_hash: str
+    pub last_failed_size: u64
+    pub last_failed_mtime_ns: i64
+}
+
+/// Watches registered `.csv` and `.json` table files and atomically hot-reloads validated updates
+/// into a `world.DataTableRegistry` without ever corrupting live gameplay state.
+pub struct DataTableHotReloader {
+    pub watches: Vec<TableWatchEntry>
+    /// Diagnostic counter of file reads performed (0 when dormant or stat-unchanged).
+    pub total_reads: u64
+}
+
+pub fn DataTableHotReloader.new() -> DataTableHotReloader {
+    DataTableHotReloader {
+        watches: Vec.new<TableWatchEntry>()
+        total_reads: 0u64
+    }
+}
+
+@inline
+pub fn DataTableHotReloader.watch_count(r: DataTableHotReloader) -> u64 {
+    r.watches.len()
+}
+
+@inline
+pub fn DataTableHotReloader.is_empty(r: DataTableHotReloader) -> bool {
+    r.watches.is_empty()
+}
+
+priv fn DataTableHotReloader.upsert_watch(mut r: DataTableHotReloader, move entry: TableWatchEntry) {
+    for i in 0u64..r.watches.len() {
+        if r.watches[i].name == entry.name {
+            r.watches[i] = move entry
+            return
+        }
+    }
+    r.watches.push(move entry)
+}
+
+/// Registers a watched RFC-4180 CSV `DataTable` file with strict `schema`.
+pub fn DataTableHotReloader.watch_data_table_csv(
+    mut r: DataTableHotReloader,
+    name: str,
+    path: str,
+    move schema: world.TableSchema,
+) {
+    r.upsert_watch(TableWatchEntry {
+        name: name.clone()
+        path: path.clone()
+        kind: .DataTableCsv
+        schema: .Some(move schema)
+        default_interp: .Linear
+        last_hash: ""
+        last_size: 0u64
+        last_mtime_ns: 0i64
+        last_revision: 0u64
+        loaded_once: false
+        has_failed: false
+        last_failed_hash: ""
+        last_failed_size: 0u64
+        last_failed_mtime_ns: 0i64
+    })
+}
+
+/// Registers a watched JSON `DataTable` file validated against `schema` (or self-describing when `.None`).
+pub fn DataTableHotReloader.watch_data_table_json(
+    mut r: DataTableHotReloader,
+    name: str,
+    path: str,
+    move schema: Option<world.TableSchema>,
+) {
+    r.upsert_watch(TableWatchEntry {
+        name: name.clone()
+        path: path.clone()
+        kind: .DataTableJson
+        schema: move schema
+        default_interp: .Linear
+        last_hash: ""
+        last_size: 0u64
+        last_mtime_ns: 0i64
+        last_revision: 0u64
+        loaded_once: false
+        has_failed: false
+        last_failed_hash: ""
+        last_failed_size: 0u64
+        last_failed_mtime_ns: 0i64
+    })
+}
+
+/// Registers a watched UE-compatible CSV `CurveTable` file.
+pub fn DataTableHotReloader.watch_curve_table_csv(
+    mut r: DataTableHotReloader,
+    name: str,
+    path: str,
+    default_interp: world.CurveInterpMode = .Linear,
+) {
+    r.upsert_watch(TableWatchEntry {
+        name: name.clone()
+        path: path.clone()
+        kind: .CurveTableCsv
+        schema: .None
+        default_interp
+        last_hash: ""
+        last_size: 0u64
+        last_mtime_ns: 0i64
+        last_revision: 0u64
+        loaded_once: false
+        has_failed: false
+        last_failed_hash: ""
+        last_failed_size: 0u64
+        last_failed_mtime_ns: 0i64
+    })
+}
+
+/// Registers a watched JSON `CurveTable` file.
+pub fn DataTableHotReloader.watch_curve_table_json(
+    mut r: DataTableHotReloader,
+    name: str,
+    path: str,
+) {
+    r.upsert_watch(TableWatchEntry {
+        name: name.clone()
+        path: path.clone()
+        kind: .CurveTableJson
+        schema: .None
+        default_interp: .Linear
+        last_hash: ""
+        last_size: 0u64
+        last_mtime_ns: 0i64
+        last_revision: 0u64
+        loaded_once: false
+        has_failed: false
+        last_failed_hash: ""
+        last_failed_size: 0u64
+        last_failed_mtime_ns: 0i64
+    })
+}
+
+/// Stops watching table `name`. Returns `true` if removed.
+pub fn DataTableHotReloader.unwatch(mut r: DataTableHotReloader, name: str) -> bool {
+    let n = r.watches.len()
+    for i in 0u64..n {
+        if r.watches[i].name == name {
+            let last = n - 1u64
+            if i != last {
+                r.watches.swap(i, last)
+            }
+            let _ = r.watches.pop() catch { std.NotFound => return true }
+            return true
+        }
+    }
+    false
+}
+
+/// Exact O(R_old + R_new) sorted-merge row diff between two `DataTable` revisions.
+priv fn diff_data_tables(old_t: world.DataTable, new_t: world.DataTable) -> (u64, u64, u64) {
+    let old_ids = old_t.row_ids_view()
+    let new_ids = new_t.row_ids_view()
+    let schema_changed = old_t.schema != new_t.schema
+    let i = 0u64
+    let j = 0u64
+    let added = 0u64
+    let updated = 0u64
+    let removed = 0u64
+    while i < old_ids.len() && j < new_ids.len() {
+        match pe_codec.cmp_str_bytes(old_ids[i], new_ids[j]) {
+            .Less => {
+                removed += 1u64
+                i += 1u64
+            }
+            .Greater => {
+                added += 1u64
+                j += 1u64
+            }
+            .Equal => {
+                let id = old_ids[i]
+                let changed = if schema_changed {
+                    true
+                } else {
+                    match (old_t.get_row(id), new_t.get_row(id)) {
+                        (.Some(orow), .Some(nrow)) => orow != nrow
+                        _ => true
+                    }
+                }
+                if changed {
+                    updated += 1u64
+                }
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+    removed += old_ids.len() - i
+    added += new_ids.len() - j
+    (added, updated, removed)
+}
+
+/// Exact O(C_old + C_new) sorted-merge curve diff between two `CurveTable` revisions.
+priv fn diff_curve_tables(old_t: world.CurveTable, new_t: world.CurveTable) -> (u64, u64, u64) {
+    let old_names = old_t.curve_names_view()
+    let new_names = new_t.curve_names_view()
+    let i = 0u64
+    let j = 0u64
+    let added = 0u64
+    let updated = 0u64
+    let removed = 0u64
+    while i < old_names.len() && j < new_names.len() {
+        match pe_codec.cmp_str_bytes(old_names[i], new_names[j]) {
+            .Less => {
+                removed += 1u64
+                i += 1u64
+            }
+            .Greater => {
+                added += 1u64
+                j += 1u64
+            }
+            .Equal => {
+                let cname = old_names[i]
+                let changed = match (old_t.get_curve(cname), new_t.get_curve(cname)) {
+                    (.Some(orow), .Some(nrow)) => orow != nrow
+                    _ => true
+                }
+                if changed {
+                    updated += 1u64
+                }
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+    removed += old_names.len() - i
+    added += new_names.len() - j
+    (added, updated, removed)
+}
+
+priv fn reload_reject_entry(
+    mut entry: TableWatchEntry,
+    hash: str,
+    size: u64,
+    mtime_ns: i64,
+    move err: world.TableError,
+) -> TableReloadEvent {
+    entry.has_failed = true
+    entry.last_failed_hash = hash.clone()
+    entry.last_failed_size = size
+    entry.last_failed_mtime_ns = mtime_ns
+    TableReloadEvent.Rejected {
+        name: entry.name.clone()
+        error: move err
+    }
+}
+
+priv fn parse_candidate_data_table(entry: TableWatchEntry, text: str) -> Result<world.DataTable, world.TableError> {
+    match entry.kind {
+        .DataTableCsv => {
+            let .Some(schema) = entry.schema else {
+                return .Err(world.TableError.simple("DataTableCsv watch '${entry.name}' is missing its TableSchema"))
+            }
+            world.DataTable.from_csv(schema.clone(), text)
+        }
+        .DataTableJson => {
+            match entry.schema {
+                .Some(schema) => world.DataTable.from_json(schema.clone(), text)
+                .None => world.DataTable.from_json_with_schema(text)
+            }
+        }
+        _ => .Err(world.TableError.simple("internal error: expected DataTable watch kind"))
+    }
+}
+
+priv fn parse_candidate_curve_table(entry: TableWatchEntry, text: str) -> Result<world.CurveTable, world.TableError> {
+    match entry.kind {
+        .CurveTableCsv => world.CurveTable.from_csv(entry.name, text, entry.default_interp)
+        .CurveTableJson => world.CurveTable.from_json_named(entry.name, text)
+        _ => .Err(world.TableError.simple("internal error: expected CurveTable watch kind"))
+    }
+}
+
+/// Polls only registered watched paths, reads changed files, validates atomically, and swaps
+/// valid updates into `registry`. Returns in O(1) with 0 syscalls & 0 allocations when empty.
+pub fn DataTableHotReloader.poll_reload(
+    mut r: DataTableHotReloader,
+    mut registry: Option<std.Cow<world.DataTableRegistry>>,
+) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if r.watches.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    let events = Vec.new<TableReloadEvent>()
+
+    for i in 0u64..r.watches.len() {
+        let path = r.watches[i].path.clone()
+        let name = r.watches[i].name.clone()
+        let st_res = try std.sys.Fs.stat(path)
+        let st = match st_res {
+            .Ok(s) => s
+            .Err(_) => {
+                // Only emit missing-file error once until file reappears or changes
+                if !r.watches[i].has_failed || r.watches[i].last_failed_hash != "<missing>" {
+                    events.push(reload_reject_entry(
+                        mut r.watches[i],
+                        "<missing>",
+                        0u64,
+                        0i64,
+                        world.TableError.simple("watched table file not found or unreadable: '${path}'"),
+                    ))
+                }
+                continue
+            }
+        }
+        if !(st.kind is .File) {
+            if !r.watches[i].has_failed || r.watches[i].last_failed_hash != "<not_file>" {
+                events.push(reload_reject_entry(
+                    mut r.watches[i],
+                    "<not_file>",
+                    st.len,
+                    st.modified.ns,
+                    world.TableError.simple("watched table path is not a regular file: '${path}'"),
+                ))
+            }
+            continue
+        }
+
+        // Fast O(1) stat skip: avoid reading file when size & nanosecond mtime are unchanged
+        let cur_size = st.len
+        let cur_mtime = st.modified.ns
+        if cur_mtime != 0i64 {
+            if r.watches[i].has_failed {
+                if cur_size == r.watches[i].last_failed_size && cur_mtime == r.watches[i].last_failed_mtime_ns {
+                    continue
+                }
+            } else if r.watches[i].loaded_once {
+                if cur_size == r.watches[i].last_size && cur_mtime == r.watches[i].last_mtime_ns {
+                    continue
+                }
+            }
+        }
+
+        // Read file content and hash it
+        r.total_reads += 1u64
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                events.push(reload_reject_entry(
+                    mut r.watches[i],
+                    "<io_error>",
+                    cur_size,
+                    cur_mtime,
+                    world.TableError.simple("failed to read watched table file '${path}'"),
+                ))
+                continue
+            }
+            std.Malformed => {
+                events.push(reload_reject_entry(
+                    mut r.watches[i],
+                    "<utf8_error>",
+                    cur_size,
+                    cur_mtime,
+                    world.TableError.simple("watched table file '${path}' is not valid UTF-8"),
+                ))
+                continue
+            }
+        }
+        let hash = pe_codec.digest_str(text)
+
+        // Content-hash dedup: skip untouched content (e.g. `touch` without edits)
+        if !r.watches[i].has_failed && r.watches[i].loaded_once && hash == r.watches[i].last_hash {
+            r.watches[i].last_size = cur_size
+            r.watches[i].last_mtime_ns = cur_mtime
+            continue
+        }
+        if r.watches[i].has_failed && hash == r.watches[i].last_failed_hash {
+            r.watches[i].last_failed_size = cur_size
+            r.watches[i].last_failed_mtime_ns = cur_mtime
+            continue
+        }
+
+        // Atomic parse & validation BEFORE mutating `registry`
+        let is_curve = match r.watches[i].kind {
+            .CurveTableCsv => true
+            .CurveTableJson => true
+            _ => false
+        }
+
+        if is_curve {
+            let parsed = parse_candidate_curve_table(r.watches[i], text)
+            let candidate = match parsed {
+                .Ok(ct) => move ct
+                .Err(err) => {
+                    events.push(reload_reject_entry(mut r.watches[i], hash, cur_size, cur_mtime, move err))
+                    continue
+                }
+            }
+            let old_rev = r.watches[i].last_revision
+            let added = candidate.curve_count()
+            let updated = 0u64
+            let removed = 0u64
+            if registry is .Some(reg_cow) {
+                let reg_v = reg_cow.view()
+                if reg_v.curve_table(name) is .Some(prev_cow) {
+                    let prev_ct = prev_cow.view()
+                    if prev_ct.revision > old_rev { old_rev = prev_ct.revision }
+                    let (a, u, rem) = diff_curve_tables(prev_ct, candidate)
+                    added = a
+                    updated = u
+                    removed = rem
+                }
+            }
+            let new_rev = old_rev + 1u64
+            candidate.revision = new_rev
+
+            let reg_box = match registry.take() {
+                .Some(existing) => move existing
+                .None => std.Cow.new(world.DataTableRegistry.new())
+            }
+            {
+                let own = reg_box.edit()
+                let _ = own[0u64].mount_curve_table(name.clone(), move candidate)
+            }
+            registry = .Some(move reg_box)
+
+            r.watches[i].last_hash = move hash
+            r.watches[i].last_size = cur_size
+            r.watches[i].last_mtime_ns = cur_mtime
+            r.watches[i].last_revision = new_rev
+            r.watches[i].loaded_once = true
+            r.watches[i].has_failed = false
+            r.watches[i].last_failed_hash = ""
+            r.watches[i].last_failed_size = 0u64
+            r.watches[i].last_failed_mtime_ns = 0i64
+
+            events.push(TableReloadEvent.Reloaded {
+                name: move name
+                old_revision: old_rev
+                new_revision: new_rev
+                added_rows: added
+                updated_rows: updated
+                removed_rows: removed
+            })
+        } else {
+            let parsed = parse_candidate_data_table(r.watches[i], text)
+            let candidate = match parsed {
+                .Ok(dt) => move dt
+                .Err(err) => {
+                    events.push(reload_reject_entry(mut r.watches[i], hash, cur_size, cur_mtime, move err))
+                    continue
+                }
+            }
+            let old_rev = r.watches[i].last_revision
+            let added = candidate.row_count()
+            let updated = 0u64
+            let removed = 0u64
+            if registry is .Some(reg_cow) {
+                let reg_v = reg_cow.view()
+                if reg_v.data_table(name) is .Some(prev_cow) {
+                    let prev_dt = prev_cow.view()
+                    if prev_dt.revision > old_rev { old_rev = prev_dt.revision }
+                    let (a, u, rem) = diff_data_tables(prev_dt, candidate)
+                    added = a
+                    updated = u
+                    removed = rem
+                }
+            }
+            let new_rev = old_rev + 1u64
+            candidate.revision = new_rev
+
+            let reg_box = match registry.take() {
+                .Some(existing) => move existing
+                .None => std.Cow.new(world.DataTableRegistry.new())
+            }
+            {
+                let own = reg_box.edit()
+                let _ = own[0u64].mount_data_table(name.clone(), move candidate)
+            }
+            registry = .Some(move reg_box)
+
+            r.watches[i].last_hash = move hash
+            r.watches[i].last_size = cur_size
+            r.watches[i].last_mtime_ns = cur_mtime
+            r.watches[i].last_revision = new_rev
+            r.watches[i].loaded_once = true
+            r.watches[i].has_failed = false
+            r.watches[i].last_failed_hash = ""
+            r.watches[i].last_failed_size = 0u64
+            r.watches[i].last_failed_mtime_ns = 0i64
+
+            events.push(TableReloadEvent.Reloaded {
+                name: move name
+                old_revision: old_rev
+                new_revision: new_rev
+                added_rows: added
+                updated_rows: updated
+                removed_rows: removed
+            })
+        }
+    }
+    move events
+}
+
+/// Convenience helper polling all watched files directly into `arcade.data_tables`.
+pub fn DataTableHotReloader.poll_arcade(
+    mut r: DataTableHotReloader,
+    mut arcade: world.Arcade,
+) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    r.poll_reload(mut arcade.data_tables)
+}

@@ -196,6 +196,8 @@ pub struct Arcade {
     pub mover_player_seats: Option<std.Cow<pe_codec.SortedMap<u32>>> = .None
     /// Optional per-scene rendering feature overrides (`game.environment.renderToggles`).
     pub render_toggles: Option<RenderToggles> = .None
+    /// Optional CoW-backed hot-reloaded DataTables & CurveTables registry (`W14-5`, `.None` when unused -> 0 overhead).
+    pub data_tables: Option<std.Cow<DataTableRegistry>> = .None
 }
 
 /// A world at its start, with nothing in it but what is given. Every place that builds an
@@ -1250,6 +1252,21 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
             append_arcade_movers_snapshot(mv, mut jb)
         }
     }
+    if a.data_tables is .Some(dt) {
+        let reg = dt.view()
+        if !reg.is_empty() {
+            append_arcade_data_tables_snapshot(reg, mut jb)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+@cold
+priv fn append_arcade_data_tables_snapshot(reg: DataTableRegistry, mut jb: JsonBuf) {
+    jb.push_raw(",\"dataTables\":{\"revision\":")
+    jb.push_u64(reg.revision)
+    jb.push_raw(",\"digest\":")
+    jb.push_u64(reg.digest_u64())
     jb.push_byte(125u8)
 }
 
@@ -4903,6 +4920,97 @@ pub fn Arcade.set_mover_player_control(mut a: Arcade, id: str, seat: Option<u32>
 pub fn Arcade.mover_player_control(a: Arcade, id: str) -> Option<u32> {
     let .Some(ps) = a.mover_player_seats else { return .None }
     ps.view().get_cloned(id)
+}
+
+// ---- Public Hot-Reloaded DataTables & CurveTables (`W14-5`) APIs ----
+
+/// Returns a CoW handle to the named `DataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.data_table(a: Arcade, name: str) -> Option<std.Cow<DataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().data_table(name)
+}
+
+/// Returns a CoW handle to the named `CompositeDataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.composite_data_table(a: Arcade, name: str) -> Option<std.Cow<CompositeDataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().composite(name)
+}
+
+/// Returns a CoW handle to the named `CurveTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.curve_table(a: Arcade, name: str) -> Option<std.Cow<CurveTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_table(name)
+}
+
+/// Evaluates `curve_name` in `table_name` at `x` with zero allocations (O(1) `.None` when dormant).
+@deterministic
+pub fn Arcade.curve_eval(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval(table_name, curve_name, x)
+}
+
+/// Evaluates the analytical derivative `dv/dx` of `curve_name` in `table_name` at `x`.
+@deterministic
+pub fn Arcade.curve_eval_derivative(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval_derivative(table_name, curve_name, x)
+}
+
+/// Returns the global monotonic registry revision (0 when dormant).
+@deterministic
+pub fn Arcade.data_tables_revision(a: Arcade) -> u64 {
+    match a.data_tables {
+        .Some(dt) => dt.view().revision
+        .None => 0u64
+    }
+}
+
+/// Mounts (or replaces) a `DataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_data_table(mut a: Arcade, move name: str, move table: DataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_data_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CompositeDataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_composite_data_table(mut a: Arcade, move name: str, move composite: CompositeDataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_composite(move name, move composite)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CurveTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_curve_table(mut a: Arcade, move name: str, move table: CurveTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_curve_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
 }
 
 // ---- Public ArchetypeEcs Entity Auto-Sync Binding APIs ----
