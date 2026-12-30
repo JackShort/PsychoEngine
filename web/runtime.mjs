@@ -1217,7 +1217,7 @@ async function render(data) {
       }
     }
   }
-  const depth=frameClock.commit(g.tick(),g.ended(),level)
+  const depth=frameClock.commit(g.tick(),g.ended(),level,ticks?.spare())
   if(depth){
     if(pipeline)inputTick=scheduleLive(data)
     else ticks.start(g,depth)

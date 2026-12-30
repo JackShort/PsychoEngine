@@ -7399,8 +7399,8 @@ export class FrameClock {
         !!play, data.input !== undefined, !!data.pulse, !!workers?.advance_live)
     return {rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold}
   }
-  commit(tick, ended, level) {
-    return this._read('pe_frame_commit', tick, !!ended, level?.advanced, !!level?.resetCarry)[0]
+  commit(tick, ended, level, spare = 0) {
+    return this._read('pe_frame_commit', tick, !!ended, level?.advanced, !!level?.resetCarry, spare)[0]
   }
   inputTick(accepted, recorded) {
     return this._exports.pe_frame_input_tick(this._handle, accepted, recorded) >>> 0

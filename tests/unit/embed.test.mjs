@@ -120,7 +120,7 @@ test('snapshots retire predicted work without dropping elapsed time or delaying 
     save:()=>String(tick),hud:()=>JSON.stringify({tick})
   },()=>false)
   worker.attach({
-    can_predict:()=>true,stop(){},start(){return true},
+    can_predict:()=>true,spare:()=>0,stop(){},start(){return true},
     publish_live(_g,n){published.push(n);return tick+=Math.min(n,1)},
     advance_live(){assert.fail('the interactive queue publishes an already started prefix')},
     queue_live(){return tick+1}
@@ -175,7 +175,7 @@ test('linked games commit input on the owning thread when prediction is unavaila
     controls:raw=>controls.push([tick+1,JSON.parse(raw)])
   },()=>false)
   worker.attach({
-    can_predict(g){checks.push(g.tick());return false},
+    can_predict(g){checks.push(g.tick());return false},spare:()=>0,
     stop(){stopped++},
     start(){assert.fail('an attached worker cannot predict linked gameplay')},
     queue_live(){assert.fail('linked controls belong to the owner')},
@@ -199,7 +199,7 @@ test('threaded mouse samples follow started ticks and preview only pending look'
     return false
   })
   worker.attach({
-    can_predict:g=>g.tick()===tick,
+    can_predict:g=>g.tick()===tick,spare:()=>0,
     start(g,depth){until=Math.max(until,tick+depth)},
     stop(){until=tick},
     queue_live(g,raw,after){const at=Math.max(until,after)+1;rows.push([at,JSON.parse(raw)]);return at},

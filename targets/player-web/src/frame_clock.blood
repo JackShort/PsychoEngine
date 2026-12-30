@@ -67,6 +67,44 @@ priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64) -> WebFramePlan {
     }
 }
 
+/// Finished ticks that the simulation keeps ahead of the pictures. A tick that takes longer than a
+/// picture then shows nowhere. Every one of them delays what a player does by a tick, so there are none
+/// until a tick came late, and they go again once they have not been needed for a while.
+@derive(Copy, Eq, Show)
+priv struct TickReserve {
+    ticks: u32 = 0u32
+    /// Pictures in a row that found a finished tick beyond the one they took
+    calm: u32 = 0u32
+    /// So many of them end the reserve. A tick that is late again soon after that asks for more.
+    patience: u32 = RESERVE_CALM
+    /// Pictures since a tick was last given up
+    since: u32 = RESERVE_CALM_MOST
+}
+
+priv const RESERVE_MOST: u32 = 2u32
+/// Ten seconds at 60 pictures a second, up to ten minutes
+priv const RESERVE_CALM: u32 = 600u32
+priv const RESERVE_CALM_MOST: u32 = 36000u32
+
+/// After a picture for which `due` ticks were due, `paid` were finished, and `spare` more are.
+priv fn TickReserve.saw(mut r: TickReserve, due: u32, paid: u32, spare: u32) {
+    if r.since < RESERVE_CALM_MOST { r.since += 1u32 }
+    if paid < due {
+        if r.since < RESERVE_CALM { r.patience = std.num.min<u32>(r.patience * 4u32, RESERVE_CALM_MOST) }
+        r.since = RESERVE_CALM_MOST
+        r.ticks = std.num.min<u32>(r.ticks + 1u32, RESERVE_MOST)
+        r.calm = 0u32
+        return
+    }
+    if r.ticks == 0u32 { return }
+    r.calm = if spare > 0u32 { r.calm + 1u32 } else { 0u32 }
+    if r.calm >= r.patience {
+        r.ticks -= 1u32
+        r.calm = 0u32
+        r.since = 0u32
+    }
+}
+
 @derive(Copy)
 priv struct WebLookDelta {
     tick: u32
@@ -99,6 +137,7 @@ priv struct WebFrameClock {
     asynchronous: bool
     ended: bool
     pipelined: bool = false
+    reserve: TickReserve = TickReserve {}
     depth: u32
     alpha: f64
     fov_scale: f64
@@ -146,12 +185,15 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
 
 /// Debit only the prefix actually published when a worker defers work.
 /// Streaming can discard the waiting interval explicitly at a level change.
-priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advanced: u32, reset: bool) {
+/// `spare` ticks beyond this one are finished too.
+priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advanced: u32, reset: bool, spare: u32) {
     c.tick = tick
     c.ended = ended
     c.depth = 0u32
     let paid = if tick > c.before { tick - c.before } else { 0u32 }
     if !c.plan.predict || ended || !c.asynchronous { c.pipelined = false }
+    // The first picture of a pipeline has nothing to take yet.
+    if c.plan.pipeline && c.pipelined && !ended && c.plan.steps > 0u32 { c.reserve.saw(c.plan.steps, paid, spare) }
     if !c.overlap && c.plan.steps > 0u32 {
         if c.levels {
             c.carry = if reset { 0.0 } else { c.carry - advanced.to_f64() }
@@ -159,7 +201,7 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
             c.carry -= paid.to_f64()
             if !ended {
                 if paid > 0u32 {
-                    c.depth = frame_bound(std.f64.floor(c.carry + 1.34), 1.0, 4.0).to_u32()
+                    c.depth = frame_bound(std.f64.floor(c.carry + 1.34) + c.reserve.ticks.to_f64(), 1.0, 4.0).to_u32()
                     c.pipelined = true
                 } else if !c.pipelined && !c.plan.pulse {
                     // Restarting prediction after a stop schedules full lookahead immediately
@@ -348,12 +390,12 @@ pub fn pe_frame_begin(handle: u64, tick: u32, elapsed: f64, speed: f64, stopping
 }
 
 @export("pe_frame_commit")
-pub fn pe_frame_commit(handle: u64, tick: u32, ended: bool, advanced: u32, reset: bool, mut out: [f64]) -> bool {
+pub fn pe_frame_commit(handle: u64, tick: u32, ended: bool, advanced: u32, reset: bool, spare: u32, mut out: [f64]) -> bool {
     if out.is_empty() { return false }
     let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
     defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
     let c = b.view_of_mut()
-    c[0].commit(tick, ended, advanced, reset)
+    c[0].commit(tick, ended, advanced, reset, spare)
     out[0] = c[0].depth.to_f64()
     true
 }
@@ -503,14 +545,14 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     c.begin(r)
     assert c.available && c.reserve_batch() == 0u32
     assert !c.overlap && c.plan.steps == 7u32
-    c.commit(12u32, false, 0u32, false)
+    c.commit(12u32, false, 0u32, false, 0u32)
     assert c.carry == 0.5 && c.input_tick(12u32, 0u32) == 6u32
     c = WebFrameClock.new()
     c.carry = 0.25
     r.elapsed = 6.25 / 60.0
     c.begin(r)
     assert c.available && c.reserve_batch() == 6u32
-    c.commit(5u32, false, 0u32, false)
+    c.commit(5u32, false, 0u32, false, 0u32)
     assert c.present(false, 0.0, absent, absent, 1.0, false) == 4.25 / 60.0
     assert c.alpha == 0.25 && c.carry == 6.5
     assert c.input_tick(5u32, 6u32) == 0u32
@@ -522,13 +564,13 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     r.elapsed = 0.0
     c.begin(r)
     assert c.carry == 6.5 && c.reserve_batch() == 6u32
-    c.commit(5u32, false, 0u32, false)
+    c.commit(5u32, false, 0u32, false, 0u32)
     c.sent = true
     // Only four of the submitted steps reached the authoritative session.
     r.tick = 9u32
     c.begin(r)
     assert c.before == 9u32 && c.carry == 2.5 && c.reserve_batch() == 2u32
-    c.commit(9u32, false, 0u32, false)
+    c.commit(9u32, false, 0u32, false, 0u32)
     c.sent = true
     r.tick = 11u32
     c.begin(r)
@@ -559,7 +601,7 @@ test "A fresh look pulse follows completed worker ticks without losing its previ
         r.elapsed = (steps.to_f64() + 0.5) / 60.0
         c.begin(r)
         assert !c.available && c.plan.steps == steps
-        c.commit(3u32 + steps, false, 0u32, false)
+        c.commit(3u32 + steps, false, 0u32, false, 0u32)
         let expected = if steps > 0u32 { 4u32 } else { 0u32 }
         assert c.input_tick(3u32 + steps, 0u32) == expected
         c.look(0u32, [0.8, -0.4])
@@ -623,4 +665,55 @@ test "WebFrameClock.look drains queued deltas in FIFO order across compaction an
     c.menu = true
     c.look(63u32, [9.0, 9.0])
     assert c.committed == [0.0, 0.0] && c.pending == [0.0, 0.0] && c.queued.is_empty() && c.queued_head == 0u64
+}
+
+/// Pictures of a pipeline at the rate of the ticks. `late` says for which the simulation has none finished.
+priv fn piped(mut c: WebFrameClock, mut tick: u32, pictures: u32, spare: u32, late: bool) {
+    let r = WebFrameInput {
+        tick, elapsed: 1.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: false, timeline: false, menu: false, stereo: false
+        ended: false, worker: true, publish: true, asynchronous: true
+        play: true, input: true, pulse: false, live: true
+    }
+    for _ in 0u32..pictures {
+        r.tick = tick
+        c.begin(r)
+        if !late { tick += c.plan.steps }
+        c.commit(tick, false, 0u32, false, spare)
+    }
+}
+
+test "a tick that comes late gives the pictures a reserve, and a long calm ends it" {
+    let c = WebFrameClock.new()
+    c.carry = 0.5
+    let tick = 5u32
+    piped(mut c, mut tick, 1u32, 0u32, true)
+    assert c.pipelined && c.reserve.ticks == 0u32
+    // Ticks that are there in time need none, also when none is left over.
+    piped(mut c, mut tick, 700u32, 0u32, false)
+    assert c.reserve.ticks == 0u32 && c.depth == 1u32
+
+    piped(mut c, mut tick, 1u32, 0u32, true)
+    assert c.reserve.ticks == 1u32
+    piped(mut c, mut tick, 1u32, 0u32, false)
+    assert c.depth == 2u32
+    // As long as nothing is ever left over, the reserve is needed.
+    piped(mut c, mut tick, 5000u32, 0u32, false)
+    assert c.reserve.ticks == 1u32
+    piped(mut c, mut tick, 599u32, 1u32, false)
+    assert c.reserve.ticks == 1u32
+    piped(mut c, mut tick, 1u32, 1u32, false)
+    assert c.reserve.ticks == 0u32
+    // It was needed after all: the next calm has to be four times as long.
+    piped(mut c, mut tick, 30u32, 0u32, false)
+    piped(mut c, mut tick, 1u32, 0u32, true)
+    piped(mut c, mut tick, 2399u32, 1u32, false)
+    assert c.reserve.ticks == 1u32 && c.depth == 2u32
+    piped(mut c, mut tick, 1u32, 1u32, false)
+    assert c.reserve.ticks == 0u32
+    // Two at most, however late
+    piped(mut c, mut tick, 5u32, 0u32, true)
+    assert c.reserve.ticks == 2u32
+    piped(mut c, mut tick, 1u32, 0u32, false)
+    assert c.depth <= 4u32
 }

@@ -210,6 +210,13 @@ export class PendingTick {
     return first ? first.commands === commands : this.epoch === (commands >> 32n)
   }
 
+  // How many ticks in a row are finished and wait to be published
+  spare() {
+    let n = 0
+    while (n < this.outstanding.length && Atomics.load(this.cpu, this.outstanding[n].slot) === PE_READY) n++
+    return n
+  }
+
   _begun(g) {
     const curTick = g.tick()
     return this._valid(g, curTick) ? this.tick + this.outstanding.length : curTick
