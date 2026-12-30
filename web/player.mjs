@@ -847,6 +847,7 @@ const GPU_CAP_FEATURE_KEYS = [
   'texture-compression-astc',
   'texture-compression-etc2',
   'timestamp-query',
+  'indirect-first-instance',
 ]
 
 function gpuMasterOffset(label) {
@@ -4857,7 +4858,7 @@ function gpuDevicePlan(device, options, compact, preferredFormat, context, pages
     maxComputeWorkgroupStorageSize: l.maxComputeWorkgroupStorageSize,
     maxBufferSize: l.maxBufferSize, maxStorageBufferBindingSize: l.maxStorageBufferBindingSize,
   }
-  for (const f of ['shader-f16','texture-compression-bc','texture-compression-astc','texture-compression-etc2','timestamp-query']) {
+  for (const f of GPU_CAP_FEATURE_KEYS) {
     caps[f] = Boolean(device.features?.has?.(f))
   }
   const rows = new Uint32Array((pages?.length ?? 0) * 3)
@@ -4896,6 +4897,7 @@ function describeWebGpuDevice(adapter, device, surface, format) {
     headless: !surface,
     softwareFallback: Boolean(info.isFallbackAdapter ?? adapter?.isFallbackAdapter),
     timestampsAvailable: available('timestamp-query'),
+    indirectFirstInstanceEnabled: enabled('indirect-first-instance'),
     f16Available: available('shader-f16'),
     f16Enabled: enabled('shader-f16'),
     bcAvailable: available('texture-compression-bc'),
@@ -5404,6 +5406,7 @@ export class Renderer {
       submitWorker: undefined,
       submitWorkerUrl: undefined,
       shaderF16: deviceReport.f16Enabled,
+      indirectFirstInstance: deviceReport.indirectFirstInstanceEnabled,
       tier: plan.tier,
       scale,
       output: plan.requested,

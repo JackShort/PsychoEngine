@@ -117,6 +117,9 @@ pub struct Behind {
     /// drawn late by this frame's
     latest: [u32; 4] = [0u32; 4]
     fresh: bool = false
+    /// The device grants indirect firstInstance. Pack the row offset in
+    /// each indirect argument so all draws can share a single binding.
+    indirect_first: bool = false
     /// Where the rows of each draw begin, in bytes
     starts: Vec<u32> = []
     pieces: Vec<PieceBox> = []
@@ -148,7 +151,8 @@ fn Behind.with_visibility(mut k: Keeper, module: pe_gpu_abi.ShaderModule) -> Beh
     let lists = [k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?]
     let ring = [k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?]
     let dummy_rows = k.buffer(.Geometry, "piece source rows fallback", 4u64, gpu.BUF_STORAGE)?
-    Behind { programs, buffers: .None, lists, tally: k.buffer(.Geometry, "hidden pieces", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, ring, dummy_rows, bound: .None, leases: [] }
+    let indirect_first = (k.dev.features & pe_gpu_abi.FEAT_INDIRECT_FIRST_INSTANCE) != 0u32
+    Behind { programs, indirect_first, buffers: .None, lists, tally: k.buffer(.Geometry, "hidden pieces", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, ring, dummy_rows, bound: .None, leases: [] }
 }
 
 priv fn BehindBuffers.new(mut k: Keeper, pieces: u64, draws: u64) -> BehindBuffers fails { KeepError, pe_gpu_abi.AbiError } {
@@ -227,8 +231,8 @@ pub fn Behind.prepare_solid(mut b: Behind, mut k: Keeper, draws: [ListDraw], box
         if instances == 0u32 { any_zero = true }
         if i > 0u64 && first <= prev_first { strict_starts = false }
         prev_first = first
-        b.args.push(PieceArgs { indices: d.count, instances: 0u32, first_index: d.first, base: 0u32, first_instance: 0u32 })
-        b.starts.push(first * 4u32)
+        b.args.push(PieceArgs { indices: d.count, instances: 0u32, first_index: d.first, base: 0u32, first_instance: if b.indirect_first { first } else { 0u32 } })
+        if !b.indirect_first { b.starts.push(first * 4u32) }
         for n in first..first + instances {
             let from = boxes[n.to_u64()]
             b.pieces.push(PieceBox { lo: [from.lo.x, from.lo.y, from.lo.z], draw: i.to_u32(), hi: [from.hi.x, from.hi.y, from.hi.z], first })
@@ -263,8 +267,8 @@ pub fn Behind.prepare_indexed(mut b: Behind, mut k: Keeper, draws: [PieceDraw], 
         if d.instances == 0u32 { any_zero = true }
         if i > 0u64 && first <= prev_first { strict_starts = false }
         prev_first = first
-        b.args.push(PieceArgs { indices: d.indices, instances: 0u32, first_index: d.first_index, base: 0u32, first_instance: 0u32 })
-        b.starts.push(first * 4u32)
+        b.args.push(PieceArgs { indices: d.indices, instances: 0u32, first_index: d.first_index, base: 0u32, first_instance: if b.indirect_first { first } else { 0u32 } })
+        if !b.indirect_first { b.starts.push(first * 4u32) }
         for n in first..first + d.instances {
             let from = boxes[n.to_u64()]
             b.pieces.push(PieceBox { lo: from.lo, draw: i.to_u32(), hi: from.hi, first })
@@ -382,7 +386,18 @@ pub fn Behind.hear(mut b: Behind, slot: u64, answer: [u8]) {
 /// the index buffer.
 pub fn Behind.draw(b: Behind, mut e: pe_gpu_abi.CommandEncoder, from: u64, end: u64, share: PieceShare) {
     let .Some(own) = b.buffers else { return }
+    if from >= end { return }
     let list = share.list()
+    if b.indirect_first {
+        // piece_pack writes row indices at first + place. This addresses
+        // the same four-byte instance attribute as the fallback below.
+        let count = (end - from).to_u32()
+        e.set_vertex_buffer(0u32, own.rows[list], 0u32, 0u32)
+        e.multi_draw_indexed_indirect(own.draws[list], (from * BEHIND_ARGS).to_u32(), count)
+        // The web decoder expands the batch. Preserve physical draw counts.
+        e.stream.draw_calls += count - 1u32
+        return
+    }
     for i in from..end {
         e.set_vertex_buffer(0u32, own.rows[list], b.starts[i], 0u32)
         e.draw_indexed_indirect(own.draws[list], (i * BEHIND_ARGS).to_u32())
