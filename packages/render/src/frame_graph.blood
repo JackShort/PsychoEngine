@@ -663,9 +663,10 @@ pub fn SpineSlot.from_name(name: str) -> Option<SpineSlot> {
     }
 }
 
-/// Compact per-frame render & Wave W10/W12 GPU stage toggles (`17 B`, `< 64 B`, UE5 `ShowFlags` analog).
+/// Compact per-frame render & Wave W10/W12/W13 GPU stage toggles (`24 B`, `< 64 B`, UE5 `ShowFlags` analog).
 /// Drives shader permutation specialization (`Signals`), pass gating (`Painter.draw`),
-/// W10/W12 stage activation (`VSM`, `MegaLights`, `W10-G1..G7`, real-time `SVGF`), and `pe profile.gpu --dissect` ablations.
+/// W10/W12/W13 stage activation (`VSM`, `MegaLights`, `W10-G1..G7`, real-time `SVGF`, `RVT`,
+/// `WeatherSurface`, `SSS Profiles`, `FFT Bloom`, `EyePhotoreal`, `NRC`, `Nanite 2.0`), and `pe profile.gpu --dissect` ablations.
 @derive(Copy, Eq, Show)
 pub struct RenderToggles {
     pub lamps: bool = true
@@ -685,6 +686,13 @@ pub struct RenderToggles {
     pub cross_vendor_upscale: bool = false
     pub svgf_realtime: bool = false
     pub serialize_passes: bool = false
+    pub rvt: bool = false
+    pub weather_surface: bool = false
+    pub sss_profiles: bool = false
+    pub fft_bloom: bool = false
+    pub eye_photoreal: bool = false
+    pub neural_radiance_cache: bool = false
+    pub nanite_tessellation: bool = false
 }
 
 pub fn RenderToggles.default() -> RenderToggles { RenderToggles {} }
@@ -702,6 +710,20 @@ pub fn RenderToggles.all_w10_enabled() -> RenderToggles {
     }
 }
 
+/// Convenience preset enabling all 7 Wave W13 GPU stages simultaneously (with `restir_gi_pt` for NRC).
+pub fn RenderToggles.all_w13_enabled() -> RenderToggles {
+    RenderToggles {
+        rvt: true
+        weather_surface: true
+        sss_profiles: true
+        fft_bloom: true
+        eye_photoreal: true
+        restir_gi_pt: true
+        neural_radiance_cache: true
+        nanite_tessellation: true
+    }
+}
+
 priv fn parse_toggle_env_bool(raw: Option<str>) -> Option<bool> {
     let .Some(s) = raw else { return .None }
     if s == "1" || s == "true" || s == "TRUE" || s == "on" || s == "ON" || s == "yes" { return .Some(true) }
@@ -712,9 +734,10 @@ priv fn parse_toggle_env_bool(raw: Option<str>) -> Option<bool> {
 /// Derives `RenderToggles` defaults from `game.json` / `world.Environment` configuration.
 /// Keeps `RenderToggles.from_environment(world.Environment.default()) == RenderToggles.default()`
 /// (100% backward-compatible defaults) while plumbing `shadow_mode`, `mega_lights`, `upscaler`,
-/// AND all 9 authored `environment.renderToggles` overrides (`vsm`, `mega_lights`, `hwrt_tlas`,
+/// AND all 16 authored `environment.renderToggles` overrides (`vsm`, `mega_lights`, `hwrt_tlas`,
 /// `vis_binned`, `hair_groom`, `rt_translucency`, `restir_gi_pt`, `hdr10_display`,
-/// `cross_vendor_upscale`).
+/// `cross_vendor_upscale`, `rvt`, `weather_surface`, `sss_profiles`, `fft_bloom`,
+/// `eye_photoreal`, `neural_radiance_cache`, `nanite_tessellation`).
 pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
     let out = RenderToggles {}
     if env.shadow_mode == .Vsm { out.vsm = true }
@@ -730,13 +753,22 @@ pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
         if rt.restir_gi_pt is .Some(v) { out.restir_gi_pt = v }
         if rt.hdr10_display is .Some(v) { out.hdr10_display = v }
         if rt.cross_vendor_upscale is .Some(v) { out.cross_vendor_upscale = v }
+        if rt.rvt is .Some(v) { out.rvt = v }
+        if rt.weather_surface is .Some(v) { out.weather_surface = v }
+        if rt.sss_profiles is .Some(v) { out.sss_profiles = v }
+        if rt.fft_bloom is .Some(v) { out.fft_bloom = v }
+        if rt.eye_photoreal is .Some(v) { out.eye_photoreal = v }
+        if rt.neural_radiance_cache is .Some(v) { out.neural_radiance_cache = v }
+        if rt.nanite_tessellation is .Some(v) { out.nanite_tessellation = v }
     }
     out
 }
 
 /// Applies explicit environment-variable / CLI toggle overrides (`PE_RENDER_VSM`, `PE_RENDER_MEGALIGHTS`,
 /// `PE_RENDER_HWRT_TLAS`, `PE_RENDER_VIS_BINNED`, `PE_RENDER_HAIR_GROOM`, `PE_RENDER_RT_TRANSLUCENCY`,
-/// `PE_RENDER_RESTIR_GI_PT`, `PE_RENDER_HDR10_DISPLAY`, `PE_RENDER_CROSS_VENDOR_UPSCALE`, `PE_RENDER_SVGF`)
+/// `PE_RENDER_RESTIR_GI_PT`, `PE_RENDER_HDR10_DISPLAY`, `PE_RENDER_CROSS_VENDOR_UPSCALE`, `PE_RENDER_SVGF`,
+/// `PE_RENDER_RVT`, `PE_RENDER_WEATHER_SURFACE`, `PE_RENDER_SSS_PROFILES`, `PE_RENDER_FFT_BLOOM`,
+/// `PE_RENDER_EYE_PHOTOREAL`, `PE_RENDER_NEURAL_RADIANCE_CACHE`, `PE_RENDER_NANITE_TESSELLATION`)
 /// cleanly onto `base`, keeping unset flags untouched.
 pub fn RenderToggles.with_env_overrides(base: RenderToggles, lookup: |str| -> Option<str>) -> RenderToggles {
     let out = base
@@ -750,6 +782,13 @@ pub fn RenderToggles.with_env_overrides(base: RenderToggles, lookup: |str| -> Op
     if parse_toggle_env_bool(lookup("PE_RENDER_HDR10_DISPLAY")) is .Some(v) { out.hdr10_display = v }
     if parse_toggle_env_bool(lookup("PE_RENDER_CROSS_VENDOR_UPSCALE")) is .Some(v) { out.cross_vendor_upscale = v }
     if parse_toggle_env_bool(lookup("PE_RENDER_SVGF")) is .Some(v) { out.svgf_realtime = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_RVT")) is .Some(v) { out.rvt = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_WEATHER_SURFACE")) is .Some(v) { out.weather_surface = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_SSS_PROFILES")) is .Some(v) { out.sss_profiles = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_FFT_BLOOM")) is .Some(v) { out.fft_bloom = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_EYE_PHOTOREAL")) is .Some(v) { out.eye_photoreal = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_NEURAL_RADIANCE_CACHE")) is .Some(v) { out.neural_radiance_cache = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_NANITE_TESSELLATION")) is .Some(v) { out.nanite_tessellation = v }
     out
 }
 
@@ -793,6 +832,13 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
             cross_vendor_upscale: base.cross_vendor_upscale
             svgf_realtime: base.svgf_realtime
             serialize_passes: base.serialize_passes
+            rvt: base.rvt
+            weather_surface: base.weather_surface
+            sss_profiles: base.sss_profiles
+            fft_bloom: base.fft_bloom
+            eye_photoreal: base.eye_photoreal
+            neural_radiance_cache: base.neural_radiance_cache
+            nanite_tessellation: base.nanite_tessellation
         }))
     }
     out
@@ -803,6 +849,13 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
 pub fn RenderToggles.has_any_w10_stage(t: RenderToggles) -> bool {
     t.vis_binned || t.hwrt_tlas || t.hair_groom || t.rt_translucency
         || t.restir_gi_pt || t.hdr10_display || t.cross_vendor_upscale
+}
+
+/// Whether any opt-in Wave W13 GPU stage is activated.
+@inline
+pub fn RenderToggles.has_any_w13_stage(t: RenderToggles) -> bool {
+    t.rvt || t.weather_surface || t.sss_profiles || t.fft_bloom
+        || t.eye_photoreal || t.neural_radiance_cache || t.nanite_tessellation
 }
 
 /// Maps `RenderToggles` onto compile-time `Signals` WGSL specialization flags
@@ -833,6 +886,13 @@ pub fn RenderToggles.to_json(t: RenderToggles) -> str {
     w.field_bool("crossVendorUpscale", t.cross_vendor_upscale)
     w.field_bool("svgfRealtime", t.svgf_realtime)
     w.field_bool("serializePasses", t.serialize_passes)
+    w.field_bool("rvt", t.rvt)
+    w.field_bool("weatherSurface", t.weather_surface)
+    w.field_bool("sssProfiles", t.sss_profiles)
+    w.field_bool("fftBloom", t.fft_bloom)
+    w.field_bool("eyePhotoreal", t.eye_photoreal)
+    w.field_bool("neuralRadianceCache", t.neural_radiance_cache)
+    w.field_bool("naniteTessellation", t.nanite_tessellation)
     w.end_object()
     w.finish()
 }
@@ -888,17 +948,24 @@ pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFram
     let stages: Vec<RenderStage> = [
         RenderStage.new(.PreCompute, "hwrt_tlas", "hwrt_tlas", "toggle", toggles.hwrt_tlas),
         RenderStage.new(.PreCompute, "hair_groom_sim_dsm", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.PreCompute, "rvt_virtual_texture", "rvt", "toggle", toggles.rvt),
+        RenderStage.new(.PreCompute, "weather_surface_sim", "weather_surface", "toggle", toggles.weather_surface),
+        RenderStage.new(.PreCompute, "nanite_tessellation", "nanite_tessellation", "toggle", toggles.nanite_tessellation),
         RenderStage.new(.VisResolve, "vis_material_bin", "vis_binned", "toggle", toggles.vis_binned),
         RenderStage.new(.DirectLight, "vsm_shadows", "shadow_mode", "game.json", false),
         RenderStage.new(.DirectLight, "forward_direct", "lamps", "default", toggles.lamps),
         RenderStage.new(.DirectLight, "megalights_restir_di", "mega_lights", "game.json", false),
         RenderStage.new(.IndirectGI, "gi10_ddgi", "ddgi", "default", toggles.ddgi),
         RenderStage.new(.IndirectGI, "restir_gi_pt", "restir_gi_pt", "toggle", toggles.restir_gi_pt),
+        RenderStage.new(.IndirectGI, "neural_radiance_cache", "neural_radiance_cache", "toggle", toggles.restir_gi_pt && toggles.neural_radiance_cache),
         RenderStage.new(.Reflections, "glossy_reflections", "traces", "default", toggles.traces),
         RenderStage.new(.Reflections, "rt_translucency_refl", "rt_translucency", "toggle", toggles.rt_translucency),
         RenderStage.new(.Hair, "hair_groom_resolve", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.Translucency, "sss_burley_profiles", "sss_profiles", "toggle", toggles.sss_profiles),
+        RenderStage.new(.Translucency, "eye_photoreal", "eye_photoreal", "toggle", toggles.eye_photoreal),
         RenderStage.new(.Translucency, "rt_translucency", "rt_translucency", "toggle", toggles.rt_translucency),
         RenderStage.new(.Translucency, "atmosphere_fog_clouds", "clouds", "default", toggles.clouds || toggles.fog),
+        RenderStage.new(.PostToneMap, "fft_convolution_bloom", "fft_bloom", "toggle", toggles.fft_bloom),
         RenderStage.new(.PostToneMap, "aces2_agx_lut_optics", "post_tonemap", "default", true),
         RenderStage.new(.Upscale, "cross_vendor_upscale", "cross_vendor_upscale", "game.json", toggles.cross_vendor_upscale),
         RenderStage.new(.DisplayEncode, "hdr10_display", "hdr10_display", "toggle", toggles.hdr10_display),
@@ -907,7 +974,7 @@ pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFram
         frame_index: 0u32
         toggles
         stages: move stages
-        records: Vec.with_capacity<SpineStageRecord>(20u64)
+        records: Vec.with_capacity<SpineStageRecord>(28u64)
         slot_executed: [false; 10]
         total_lease_delta: 0i64
         serialized_barriers: 0u32
