@@ -40,7 +40,7 @@ async function buildRevision(sid, rev, key) {
   return waited.result
 }
 
-test('live runtime.graphics reads, gates read-only attachments, mutates GPU shading & tier live, and resets to Auto', { timeout: 240_000 }, async () => {
+test('live runtime.graphics gates controls, changes shading and restores fixed resolution', { timeout: 240_000 }, async () => {
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'pe-live-graphics-'))
   const proj = path.join(work, 'demo')
   let sid = null
@@ -68,9 +68,10 @@ test('live runtime.graphics reads, gates read-only attachments, mutates GPU shad
     const readAtt = (await pe(['runtime.attach', JSON.stringify({ instance, access: 'read', requestKey: 'k-read-att' })], sid)).attachment
     const ctrlAtt = (await pe(['runtime.attach', JSON.stringify({ instance, access: 'control', requestKey: 'k-ctrl-att' })], sid)).attachment
 
-    // 1. Read works on read-only attachment and exposes default Auto state + options.
+    // 1. Automatic quality and a fixed internal resolution are independent.
     const initial = await pe(['runtime.graphics', JSON.stringify({ attachment: readAtt })], sid)
     assert.equal(initial.display.profile, 'standard')
+    assert.equal(initial.display.resolution, 1)
     assert.equal(initial.graphics.customized, false)
     assert.equal(initial.graphics.shadows, 'auto')
     assert.equal(initial.graphics.ambientOcclusion, 'auto')
@@ -157,7 +158,14 @@ test('live runtime.graphics reads, gates read-only attachments, mutates GPU shad
     assert.equal(switched.display.quality, 'compact')
     assert.equal(switched.graphics.customized, false)
 
-    // 7. resetAll restores Auto tier, TSR, and default shading.
+    assert.equal(switched.display.resolution, 0.75)
+    const optedIn = await pe([
+      'runtime.graphics',
+      JSON.stringify({ attachment: ctrlAtt, resolution: 'auto', requestKey: 'k-dynamic' }),
+    ], sid)
+    assert.equal(optedIn.display.resolution, 'auto')
+
+    // 7. resetAll restores automatic quality, fixed scale, TSR and default shading.
     const restored = await pe([
       'runtime.graphics',
       JSON.stringify({ attachment: ctrlAtt, resetAll: true, requestKey: 'k-reset' }),

@@ -1705,11 +1705,13 @@ priv fn discover_live_node_bin() -> Result<str, engine.EngineFault> needs { std.
         if (std.sys.Fs.exists(n) catch { _ => false }) { return .Ok(n) }
     }
     if std.sys.Env.var("PATH") is .Some(path_env) {
-        let dirs = path_env.split(":")
+        let windows = std.os.target() is .Windows
+        let dirs = path_env.split(if windows { ";" } else { ":" })
+        let exe = if windows { "node.exe" } else { "node" }
         for i in 0u64..dirs.len() {
             let d = dirs[i].trim()
-            if d.is_empty() { continue }
-            let cand = "${d}/node"
+            if d.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), d) { continue }
+            let cand = "${d}/${exe}"
             if (std.sys.Fs.exists(cand) catch { _ => false }) { return .Ok(cand) }
         }
     }
@@ -1726,7 +1728,7 @@ priv fn live_request(
     args_json: str,
     timeout_ms: u64,
 ) -> Result<std.json.Value, engine.EngineFault>
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock } {
     let jb = engine.JsonOut.with_capacity(args_json.len() + 128u64)
     jb.push_raw("{\"op\":"); jb.push_str(op)
     jb.push_raw(",\"args\":"); jb.push_raw(args_json)
@@ -1735,6 +1737,15 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let payload = jb.into_str()
     if payload.len() > 16777216u64 {
         return .Err(engine.EngineFault.new("invalid_request", "development request exceeds 16 MiB"))
+    }
+    let max_bytes = match op {
+        "capture" | "selection" => 134217728u64
+        "audioCapture" => 335544320u64
+        _ => 67108864u64
+    }
+    if std.os.target() is .Windows {
+        let line = live_pipe_request(rec.socket, payload, timeout_ms, max_bytes)?
+        return live_decode_response(rec, line)
     }
     let fd = std.sys.Unix.connect(rec.socket) catch {
         _ => return .Err(engine.EngineFault.new("runtime_unavailable", "Development host is unavailable. Check runtime.list"))
@@ -1766,11 +1777,6 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
     let line_opt: Option<str> = .None
-    let max_bytes = match op {
-        "capture" | "selection" => 134217728u64
-        "audioCapture" => 335544320u64
-        _ => 67108864u64
-    }
     let examined = 0u64
     loop {
         let view = rx.view_of()
@@ -1818,6 +1824,10 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(line) = line_opt else {
         return .Err(engine.EngineFault.new("runtime_unavailable", "Development host closed connection before replying"))
     }
+    live_decode_response(rec, line)
+}
+
+priv fn live_decode_response(rec: LiveGameDiskRecord, line: str) -> Result<std.json.Value, engine.EngineFault> {
     let resp = engine.parse_json_obj(line)?
     if !engine.j_opt_bool(resp, "ok", false) {
         let emsg = engine.j_opt_str(resp, "error") ?? "Game observation failed"
@@ -1842,7 +1852,7 @@ priv fn live_host_runtime_open(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Execute)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -1937,7 +1947,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
 
     let instance = "game_${new_random_hex()?}"
     let channel = "local_${new_random_hex()?}"
-    let sock_dir = "/tmp/pe-live-${new_random_hex()?}"
+    let parent = if std.os.target() is .Windows { pe_script.temp_dir() } else { "/tmp" }
+    let sock_dir = "${parent}/pe-live-${new_random_hex()?}"
     std.sys.Fs.create_dir_mode(sock_dir, 448u32) catch {
         _ => return .Err(engine.EngineFault.new("io_error", "cannot create live runtime dir '${sock_dir}'"))
     }
@@ -2026,13 +2037,18 @@ priv fn live_launch_browser(
     sock_dir: str, cfg_path: str, log_path: str,
     move runtime: Option<engine.BrowserPreviewRuntime>,
 ) -> Result<std.json.Value, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
-    let cmd = std.sys.command("/bin/sh")
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    // Windows has no /bin/sh. Pass each path as a separate argument,
+    // including the host's private diagnostic log.
+    let windows = std.os.target() is .Windows
+    let cmd = std.sys.command(if windows { node_bin.clone() } else { "/bin/sh" })
     if move runtime is .Some(browser) { cmd.env = .Some(move browser.child_env) }
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "exec \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>\"$4\"")
-    std.sys.arg(mut cmd, "_")
-    std.sys.arg(mut cmd, node_bin)
+    if !windows {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "exec \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>\"$4\"")
+        std.sys.arg(mut cmd, "_")
+        std.sys.arg(mut cmd, node_bin)
+    }
     std.sys.arg(mut cmd, host_script)
     std.sys.arg(mut cmd, cfg_path)
     std.sys.arg(mut cmd, log_path)
@@ -2103,7 +2119,7 @@ priv fn live_host_runtime_list(
     mut direct_db: Option<engine.SqliteProjectStore>,
     args: std.json.Value,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Read)?
     let project_root = match svc.folder {
         .Some(f) => f.root.clone()
@@ -2159,7 +2175,7 @@ priv fn live_host_runtime_attach(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Read)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -2223,7 +2239,7 @@ priv fn live_host_runtime_close(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Execute)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -2500,7 +2516,7 @@ priv fn execute_host_runtime_op(
     op: str,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let no_db: Option<engine.SqliteProjectStore> = .None
     execute_host_runtime_op_unlocked("", mut svc, mut no_db, home, op, args_json)
 }
@@ -2513,7 +2529,7 @@ priv fn execute_host_runtime_op_unlocked(
     op: str,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let args = engine.parse_json_obj(args_json)?
     if op == "runtime.open" { return live_host_runtime_open(pdir, mut svc, mut direct_db, home, args, args_json) }
     if op == "runtime.list" { return live_host_runtime_list(mut svc, mut direct_db, args) }
@@ -2854,7 +2870,7 @@ priv fn try_mcp_host_runtime_call(
     home: str,
     trimmed: str,
 ) -> Option<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -2900,7 +2916,7 @@ fn execute_host_script(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     svc.run_script_hosted(payload_json, |mut s: engine.EngineService, cop: str, cargs: str| -> Result<str, engine.EngineFault> {
         if cop == "build.create" && !s.jobs.has_worker && s.folder is .Some(_) {
             execute_sync_build_create(mut s, cargs)
@@ -2964,7 +2980,7 @@ priv fn dispatch_program(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
     } else if op == "script.run" {
@@ -3022,7 +3038,7 @@ priv fn try_mcp_execution_call(
     trimmed: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Option<str>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -3286,7 +3302,7 @@ priv fn execute_pe_play_cli(
     args: [str],
 ) -> Result<str, engine.EngineFault>
 needs {
-    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net,
+    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net,
     std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw,
 } {
     if !svc.allowed_grants.has(.Execute) {
@@ -3563,7 +3579,7 @@ pub fn run_mcp_stdio(
 ) -> Result<(), engine.EngineFault>
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
-    std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
+    std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
     run_mcp_stdio_with(
@@ -3589,7 +3605,7 @@ priv fn run_mcp_stdio_with(
 ) -> Result<(), engine.EngineFault>
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
-    std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
+    std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
     let mcp = engine.McpServer.compact(domains, initial_session, include_output_schema)

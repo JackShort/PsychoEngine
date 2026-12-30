@@ -1,0 +1,50 @@
+/// The Windows live browser uses listenLocal in tests/runtime/harness.mjs.
+/// It publishes a random identifier in place of a Unix socket. Never treat
+/// the file contents as a path. PipeRaw checks ownership before sending.
+namespace pe
+
+priv fn live_pipe_address(nonce: str) -> Result<str, engine.EngineFault> {
+    let bytes: [u8] = nonce
+    let valid = bytes.len() == 48u64
+    for b in bytes {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { valid = false; break }
+    }
+    if !valid { return .Err(engine.EngineFault.new("runtime_unavailable", "Invalid development host endpoint")) }
+    validate_pipe_channel_address("\\\\.\\pipe\\psychoengine-${nonce}")
+}
+
+priv fn live_pipe_request(socket: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.pipe.PipeRaw } {
+    let nonce = std.sys.Fs.read_text(socket) catch {
+        _ => return .Err(engine.EngineFault.new("runtime_unavailable", "Development host is unavailable. Check runtime.list"))
+    }
+    let address = live_pipe_address(nonce)?
+    // send_over_pipe already supplies the terminating newline.
+    let pipe = send_over_pipe(address, payload.trim(), 4000u32)?
+    defer { close_pipe(pipe) }
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk: [u8; 16384] = [0u8; 16384]
+    loop {
+        if std.perf.now_ns() >= deadline {
+            return .Err(engine.EngineFault.new("runtime_timeout", "Development host did not respond within the observation window"))
+        }
+        let r = pe.ffi.pipe.no_result()
+        pe.ffi.pipe.PipeRaw.recv(pipe, mut chunk, mut r)
+        if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK {
+            let _ = pe.ffi.pipe.PipeRaw.wait(10u32)
+            continue
+        }
+        if r.status != pe.ffi.pipe.PIPE_OK { return .Err(pipe_fault(address, r)) }
+        if rx.len() + r.bytes > max_bytes {
+            return .Err(engine.EngineFault.new("runtime_io", "observation exceeds buffer, narrow parts or use pagination"))
+        }
+        let piece = chunk[0u64..r.bytes]
+        let end = std.bytes.find_byte(piece, 0u64, r.bytes, 10u8)
+        if end < r.bytes {
+            rx.push_bytes(piece[0u64..end])
+            return .Ok(std.text.from_utf8_lossy(rx.view_of()))
+        }
+        rx.push_bytes(piece)
+    }
+}

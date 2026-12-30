@@ -90,15 +90,20 @@ priv fn pipe_exchange(address: str, request_json: str) -> Result<str, engine.Eng
 }
 
 /// Opens the pipe of the service, sends one line and returns the open end.
-priv fn send_over_pipe(address: str, line: str) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+priv fn send_over_pipe(address: str, line: str, timeout_ms: u32 = 0u32) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
     let valid_addr = validate_pipe_channel_address(address)?
     let framed = engine.encode_framed_line(line)?
     let name: [u8] = valid_addr
     let r = pe.ffi.pipe.no_result()
-    let pipe = pe.ffi.pipe.PipeRaw.connect(name, PIPE_PATIENCE_MS, mut r)
+    let deadline = std.perf.now_ns() + timeout_ms.to_u64() * 1000000u64
+    let pipe = pe.ffi.pipe.PipeRaw.connect(name, if timeout_ms == 0u32 { PIPE_PATIENCE_MS } else { timeout_ms }, mut r)
     if pipe == 0u64 { return .Err(pipe_fault(valid_addr, r)) }
     let sent: u64 = 0u64
     while sent < framed.len() {
+        if timeout_ms > 0u32 && std.perf.now_ns() >= deadline {
+            close_pipe(pipe)
+            return .Err(engine.EngineFault.new("runtime_timeout", "Timed out sending to development host"))
+        }
         pe.ffi.pipe.PipeRaw.send(pipe, framed.view_of()[sent..framed.len()], mut r)
         if r.status == pe.ffi.pipe.PIPE_WOULD_BLOCK {
             let _ = pe.ffi.pipe.PipeRaw.wait(250u32)
