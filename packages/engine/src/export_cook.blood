@@ -3992,28 +3992,51 @@ pub fn check_notice_link(html: str, folder: str, present: bool) -> Result<(), En
     .Ok(())
 }
 
-priv fn is_portable_web_file(name: str) -> bool {
-    name == NOTICES_FILENAME
-        || name == "platform.mjs"
-        || name == "resolution.mjs"
-        || name == "input.mjs"
-        || name == "storage.mjs"
-        || name == "progress.mjs"
-        || name == "audio.mjs"
-        || name == "audio-graphs.mjs"
-        || name == "audio-worklet.mjs"
-        || name == "runtime.mjs"
-        || name == "pipelines.mjs"
-        || name == "embed.mjs"
-        || name == "transfer.mjs"
-        || name == "transfer.wasm"
-        || name == "levels.mjs"
-        || name == "keep.mjs"
-        || name == "player.js"
-        || name == "player_bg.wasm"
-        || name == "materials.mjs"
-        || name == "support.mjs"
-        || name == "xr.mjs"
+/// The files a page module names as its neighbours: what it imports, and what it starts as a worker or a
+/// worklet. A name in a comment counts as well, which costs one file at most.
+pub fn page_neighbours(text: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    let i = 1u64
+    while i + 2u64 < text.len() {
+        let quote = text.byte(i - 1u64)
+        if text.byte(i) == 46u8 && text.byte(i + 1u64) == 47u8 && (quote == 39u8 || quote == 34u8) {
+            let from = i + 2u64
+            let to = from
+            while to < text.len() && page_name_byte(text.byte(to)) { to += 1u64 }
+            let name = text[from..to].clone()
+            if name.ends_with(".mjs") || name.ends_with(".js") || name.ends_with(".wasm") { found.push(name) }
+            i = to
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn page_name_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8
+}
+
+/// Takes these files out of `sources`, and everything their modules reach. No list has to be kept beside the
+/// modules, and a page never asks its server for a file that the export left out.
+priv fn take_reached(mut sources: pe_codec.SortedMap<Vec<u8>>, first: [str]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let taken = pe_codec.SortedMap.new<Vec<u8>>()
+    let open: Vec<(str, str)> = []
+    for name in first { open.push((name.clone(), "the page")) }
+    while open.try_pop() is .Some((name, by)) {
+        if taken.contains(name) { continue }
+        let .Some(bytes) = sources.remove(name) else {
+            return .Err(EngineFault.new("missing_frontend", "'${by}' needs '${name}', and the web player has no such file"))
+        }
+        if name.ends_with(".mjs") || name.ends_with(".js") {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+                _ => return .Err(EngineFault.new("missing_frontend", "'${name}' is not UTF-8 text"))
+            }
+            let wanted = page_neighbours(text)
+            for next in wanted { open.push((next.to_owned(), name.to_owned())) }
+        }
+        let _ = taken.insert(name, move bytes)
+    }
+    .Ok(move taken)
 }
 
 priv fn is_web_asset_ext(name: str) -> bool {
@@ -4150,34 +4173,28 @@ fn load_target_frontend(
     let mod_count: u64 = 0u64
     let raw_keys = raw_files.keys_cloned()
 
-    if portable {
-        for i in 0u64..raw_keys.len() {
-            let name = raw_keys[i]
-            if !is_portable_web_file(name) { continue }
-            let .Some(v) = raw_files.remove(name) else { continue }
-            let dest_name = if name == "platform.mjs" { "main.mjs" } else { name.clone() }
-            let _ = files.insert(dest_name, move v)
+    // The page itself, and what is no module: a card's decoder is started by name, and the notices are linked.
+    let entry = if portable { "platform.mjs" } else { "arcade.mjs" }
+    if !raw_files.contains(entry) {
+        return .Err(EngineFault.new("missing_frontend", "missing web/${entry}, the page of the ${if portable { "portable" } else { "arcade" }} player"))
+    }
+    let first: Vec<str> = [entry.clone(), "player.js", "player_bg.wasm", NOTICES_FILENAME.clone()]
+    if raw_files.contains("transfer.wasm") { first.push("transfer.wasm") }
+    if !portable {
+        if !raw_files.contains("arcade.css") {
+            return .Err(EngineFault.new("missing_frontend", "missing web/arcade.css, the style of the arcade player"))
         }
-        if !files.contains("main.mjs") {
-            return .Err(EngineFault.new("missing_frontend", "missing web/platform.mjs portable player"))
-        }
-    } else {
-        for i in 0u64..raw_keys.len() {
-            let name = raw_keys[i]
-            if name == "platform.mjs" || name == "resolution.mjs" || name == "xr.mjs" { continue }
-            let .Some(v) = raw_files.remove(name) else { continue }
-            let dest_name = if name == "arcade.css" {
-                "style.css"
-            } else if name == "arcade.mjs" {
-                "main.mjs"
-            } else {
-                name.clone()
+        for name in raw_keys {
+            if name.ends_with(".css") || name.ends_with(".svg") || name.ends_with(".woff2") || (name.ends_with(".txt") && name != NOTICES_FILENAME) {
+                first.push(name.clone())
             }
-            let _ = files.insert(dest_name, move v)
         }
-        if !files.contains("main.mjs") || !files.contains("style.css") {
-            return .Err(EngineFault.new("missing_frontend", "missing web/arcade.mjs or web/arcade.css game player"))
-        }
+    }
+    let reached = take_reached(mut raw_files, first.view_of())?
+    for name in reached.keys_cloned() {
+        let .Some(bytes) = reached.remove(name) else { continue }
+        let dest_name = if name == entry { "main.mjs" } else if name == "arcade.css" { "style.css" } else { name.clone() }
+        let _ = files.insert(dest_name, move bytes)
     }
 
     // All sources feed the same device transport.

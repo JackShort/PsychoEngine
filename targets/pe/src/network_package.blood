@@ -34,7 +34,7 @@ fn network_gpu_file(name: str) -> bool {
 
 fn network_cooked_file(name: str) -> bool {
     match name {
-        "player.js" | "player_bg.wasm" | "world.json" | "orders.venom" | "scripts/game.wasm"
+        "player.js" | "video.mjs" | "webrtc_voip.mjs" | "player_bg.wasm" | "world.json" | "orders.venom" | "scripts/game.wasm"
         | "navigation.tiles" | "audio.mjs" | "audio-graphs.mjs" | "audio-worklet.mjs"
         | "input.mjs" | "interface.pui" | "credits.txt"
         | "THIRD-PARTY-NOTICES.txt" | "ubuntu-font-license.txt" | "hack-font-license.txt" => true
@@ -291,4 +291,22 @@ fn host_network_package(
         std.sys.Fs.rename(stage, dest) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot publish network game at ${folder}")) }
     }
     .Ok(text)
+}
+
+test "a multiplayer package holds every module that its modules import" {
+    provide { std.sys.SystemFs } {
+        for name in ["network.mjs", "network-render.mjs", "pipelines.mjs", "network-session.mjs", "network-controls.mjs"
+                "network-effects.mjs", "player.js", "video.mjs", "webrtc_voip.mjs", "audio.mjs", "audio-graphs.mjs", "audio-worklet.mjs", "input.mjs"] {
+            assert network_cooked_file(name) || network_shell_file(name)
+            let source = if name == "player.js" { "player.mjs" } else { name.clone() }
+            for (src, dst) in NET_SHELL { if dst == name { source = src.clone() } }
+            let text = std.sys.Fs.read_text("web/${source}") catch { _ => "" }
+            std.test.assert_eq("web/${source} is there", text.is_empty(), false)
+            let parts = text.split("from './")
+            for i in 1u64..parts.len() {
+                let wanted = parts[i].split("'")[0u64].clone()
+                std.test.assert_eq("${name} imports ${wanted}", network_cooked_file(wanted) || network_shell_file(wanted), true)
+            }
+        }
+    }
 }

@@ -1702,3 +1702,27 @@ pub fn step(state: str, input: str) -> Result<str, str> {
         }
     }
 }
+
+test "an export holds every module that its page reaches, and refuses a page that lacks one" {
+    let named = page_neighbours("import {a} from './a.mjs'; new URL(\"./b.mjs?role\", x); import('./c.js'); fetch('./d.json'); '../e.mjs'")
+    assert std.text.join(named.view_of(), " ") == "a.mjs b.mjs c.js"
+    provide { std.sys.SystemFs } {
+        for page in ["platform.mjs", "arcade.mjs"] {
+            let sources = pe_codec.SortedMap.new<Vec<u8>>()
+            for entry in std.sys.Fs.list("web")? {
+                if entry.name.ends_with(".mjs") { let _ = sources.insert(entry.name.clone(), std.sys.Fs.read("web/${entry.name}")?) }
+            }
+            let _ = sources.insert("player.js", std.sys.Fs.read("web/player.mjs")?)
+            let _ = sources.insert("player_bg.wasm", [])
+            let reached = take_reached(mut sources, [page.clone()]) catch { fault => { std.test.assert_eq(fault.message, 1u32, 2u32); return } }
+            for name in ["runtime.mjs", "player.js", "video.mjs", "audio.mjs", "webrtc_voip.mjs", "levels.mjs", "keep.mjs", "transfer.mjs"] {
+                std.test.assert_eq("${page} brings ${name}", reached.contains(name), true)
+            }
+            assert !reached.contains("network.mjs") && !reached.contains("player.mjs") && !reached.contains("thread-player.mjs")
+        }
+    }
+    let torn = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = torn.insert("main.mjs", std.bytes.of_str("import {Mixer} from './audio.mjs'"))
+    let .Err(fault) = take_reached(mut torn, ["main.mjs"]) else { assert false; return }
+    assert fault.message.contains("'main.mjs' needs 'audio.mjs'")
+}
