@@ -1312,13 +1312,14 @@ fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f3
 // Lean lamp loop for standard opaque surfaces (`surface` / `model_surface`):
 // zero Flesh (19 floats), zero hair/fibre, zero clearcoat, zero anisotropy,
 // and zero iridescence on scenery, keeping register count and Metal occupancy optimal.
-fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_irid:bool)->Reflections{
+fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_irid:bool,allow_mega:bool)->Reflections{
    var lit:Reflections;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
    let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u;
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
    var proxy_count=0u;
    var first0=0u;var first1=0u;
    var res0=0u;var w0=0.;
@@ -1365,7 +1366,7 @@ fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_ir
             }
          }
       }
-      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked),select(run_floor,0.,picked));
+      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
       if sample.cosine>0.{
          lit.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
@@ -1378,15 +1379,16 @@ fn lamp_light_plain(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_ir
 struct CoatLamps { surface:Reflections, coat:vec3f }
 // Lean single-pass lamp loop for coated opaque models (`coat_surface` & `custom_lamps`):
 // evaluates base + clearcoat specular in one lamp/shadow walk with zero Flesh/hair/aniso overhead.
-fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32)->CoatLamps{
+fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->CoatLamps{
    var lit:CoatLamps;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
    let ms_k=ggx_ms_k(sat(dot(n,v)),rough);
    var coat_ms_k=0.;
    if has_coat{coat_ms_k=ggx_ms_k(sat(dot(coat_n,v)),coat_r);}
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u;
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
    var proxy_count=0u;
    var first0=0u;var first1=0u;
    var res0=0u;var w0=0.;
@@ -1434,7 +1436,7 @@ fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_i
             }
          }
       }
-      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked),select(run_floor,0.,picked));
+      let sample=lamp_sample_at(lamp,p,n,gn,select(0u,32u,picked)|mega_flag,select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
       if sample.cosine>0.{
          lit.surface.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
@@ -1453,11 +1455,12 @@ fn lamp_light_coated(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,floor_i
 // surfaces that never go there. `family` 3 is skin, shaded through `s`,
 // `tight` and `broad`. 4 is hair along `axis`, which also fills `gloss` and
 // `body`. Anything else is a plain surface.
-fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32)->Tress{
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f,has_coat:bool,coat_n:vec3f,coat_r:f32,coat_f0:f32,allow_mega:bool)->Tress{
    var lit:Tress;
    if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    if list.count==0u{return lit;}
+   let mega_flag=select(0u,LAMP_ALLOW_MEGA,allow_mega);
    let flesh=family==3u;
    let hair=family==4u;
    // Hoist only the scalar multiscatter coefficient (1 VGPR) outside the lamp
@@ -1487,7 +1490,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    // proxy lights) on interactive Standard non-diagnostic surfaces. Evaluates
    // unshadowed and atlas-mapped lights deterministically, and keeps diagnostic
    // views (lampIrradiance), offline film, Compact, skin, and hair exact.
-   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u&&!(allow_mega&&((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass));
    var proxy_count=0u;
    var first0=0u;var first1=0u;
    var res0=0u;var w0=0.;
@@ -1548,7 +1551,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
       }
       if hair{hair_tint=vec3f(1.);}
-      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
+      var sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked)|mega_flag,select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
       if hair{sample.radiance*=hair_tint;}
       if behind{
@@ -2809,15 +2812,16 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        var tress:Tress;
        var coat_lamps=vec3f(0.);
        irid_slab=s.irid;
+       let allow_mega=over||on_glass;
        if TOLD{
            tress.surface.diffuse=told_light.diffuse;
            tress.surface.glossy=told_light.glossy;
            coat_lamps=told_light.coat;
        }else if !coated&&!strands&&!deep&&!flesh{
-           tress.surface=lamp_light_plain(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u),s.pos_xy,model_slot);
+           tress.surface=lamp_light_plain(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u),s.pos_xy,model_slot,allow_mega);
        }else if !strands&&!deep&&!flesh{
            let floor_r=select(spec_rough,min(spec_rough,coat_r),has_coat);
-           let got=lamp_light_coated(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),s.pos_xy,has_coat,coat_n,coat_r,coat_f0);
+           let got=lamp_light_coated(p,n,gn,V,f0,spec_rough,select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),s.pos_xy,has_coat,coat_n,coat_r,coat_f0,allow_mega);
            tress.surface=got.surface;
            coat_lamps=got.coat;
        }else{
@@ -2825,7 +2829,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            tress=lamp_light(p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),
                skin,tight,broad,strand,base,layer,thin,
                select(0.,base_irrad*sat(floor_r*2.),f.settings.z==0u),s.pos_xy,
-               has_coat,coat_n,coat_r,coat_f0);
+               has_coat,coat_n,coat_r,coat_f0,allow_mega);
            coat_lamps=tress.coat;
        }
        let local=tress.surface;
@@ -3419,7 +3423,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
    let floor_r=select(rough,min(rough,coat_r),has_coat);
    let got=lamp_light_coated(t.p,t.n,t.gn,t.V,surface_f0(t.base,t.metal,t.wetness),rough,
        select(0.,floor_irrad*sat(floor_r*2.),f.settings.z==0u),q.pos.xy,
-       has_coat,t.n,coat_r,.04);
+       has_coat,t.n,coat_r,.04,false);
    var out:LampsOut;
    out.diffuse=pack_rgb9e5(got.surface.diffuse);
    out.glossy=pack_rgb9e5(got.surface.glossy);

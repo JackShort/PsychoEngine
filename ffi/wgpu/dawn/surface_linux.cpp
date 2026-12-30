@@ -116,14 +116,25 @@ struct WlRegistryListener {
     void (*globalRemove)(void *data, void *registry, uint32_t name);
 };
 
+struct WpImageDescriptionListener {
+    void (*failed)(void *data, void *imgDesc, uint32_t cause, const char *msg);
+    void (*ready)(void *data, void *imgDesc, uint32_t identity);
+};
+
 // Wayland `color-management-v1` named transfer function & primary enums
-constexpr uint32_t kWpTfSrgb = 4u;
-constexpr uint32_t kWpTfSt2084Pq = 5u;
-constexpr uint32_t kWpTfHlg = 6u;
-constexpr uint32_t kWpTfExtLinear = 9u;
+// (wayland-protocols staging/color-management/color-management-v1.xml):
+//   transfer_function: bt1886=1, gamma22=2, gamma28=3, st240=4, ext_linear=5,
+//                      log_100=6, log_316=7, xvycc=8, srgb=9, ext_srgb=10,
+//                      st2084_pq=11, st428=12, hlg=13
+//   primaries:         srgb=1, pal_m=2, pal=3, ntsc=4, generic_film=5, bt2020=6,
+//                      cie1931_xyz=7, dci_p3=8, display_p3=9, adobe_rgb=10
+constexpr uint32_t kWpTfExtLinear = 5u;
+constexpr uint32_t kWpTfSrgb = 9u;
+constexpr uint32_t kWpTfSt2084Pq = 11u;
+constexpr uint32_t kWpTfHlg = 13u;
 constexpr uint32_t kWpPrimariesSrgb = 1u;
-constexpr uint32_t kWpPrimariesBt2020 = 4u;
-constexpr uint32_t kWpPrimariesDisplayP3 = 5u;
+constexpr uint32_t kWpPrimariesBt2020 = 6u;
+constexpr uint32_t kWpPrimariesDisplayP3 = 9u;
 constexpr uint32_t kWpRenderIntentPerceptual = 0u;
 constexpr uint32_t kWlMarshalFlagDestroy = 1u << 0u;
 
@@ -151,11 +162,16 @@ const WlInterface kWlRegistryInterface = {
     "wl_registry", 1, 1, kWlRegistryRequests, 2, kWlRegistryEvents,
 };
 
-const WlMessage kWpImageDescRequests[1] = {
+const WlMessage kWpImageDescRequests[2] = {
     {"destroy", "", kNullTypes},
+    {"get_information", "n", kNullTypes},
+};
+const WlMessage kWpImageDescEvents[2] = {
+    {"failed", "us", kNullTypes},
+    {"ready", "u", kNullTypes},
 };
 const WlInterface kWpImageDescV1Interface = {
-    "wp_image_description_v1", 1, 1, kWpImageDescRequests, 0, nullptr,
+    "wp_image_description_v1", 1, 2, kWpImageDescRequests, 2, kWpImageDescEvents,
 };
 
 const WlMessage kWpCreatorParamsRequests[10] = {
@@ -192,8 +208,15 @@ const WlMessage kWpColorManagerRequests[7] = {
     {"create_parametric_creator", "n", kColorMgrParamCreatorTypes},
     {"create_windows_scrgb", "n", kCreatorCreateTypes},
 };
+const WlMessage kWpColorManagerEvents[5] = {
+    {"supported_intent", "u", kNullTypes},
+    {"supported_feature", "u", kNullTypes},
+    {"supported_tf_named", "u", kNullTypes},
+    {"supported_primaries_named", "u", kNullTypes},
+    {"done", "", kNullTypes},
+};
 const WlInterface kWpColorManagerV1Interface = {
-    "wp_color_manager_v1", 1, 7, kWpColorManagerRequests, 0, nullptr,
+    "wp_color_manager_v1", 1, 7, kWpColorManagerRequests, 5, kWpColorManagerEvents,
 };
 
 using FnWlProxyMarshalFlags = void *(*)(void *proxy, uint32_t opcode, const WlInterface *interface,
@@ -285,6 +308,21 @@ struct LinuxWaylandColorApi {
         return true;
     }
 
+    struct ImageDescState {
+        bool ready = false;
+        bool failed = false;
+    };
+
+    static void onImageDescFailed(void *data, void *, uint32_t, const char *) {
+        if (auto *st = static_cast<ImageDescState *>(data))
+            st->failed = true;
+    }
+
+    static void onImageDescReady(void *data, void *, uint32_t) {
+        if (auto *st = static_cast<ImageDescState *>(data))
+            st->ready = true;
+    }
+
     bool applyColorDescription(void *wlDisplay, void *colorManager, void *colorSurface, U space,
                                float minNits, float maxNits, float maxCll, float maxFall,
                                float paperWhiteNits) const {
@@ -297,6 +335,8 @@ struct LinuxWaylandColorApi {
                 pFlush(wlDisplay);
             return true;
         }
+        if (!wlDisplay)
+            return false;
         void *creator = pMarshalFlags(colorManager, 5u /* create_parametric_creator */,
                                       &kWpImageDescCreatorParamsV1Interface, pGetVersion(colorManager), 0u, nullptr);
         if (!creator)
@@ -330,10 +370,22 @@ struct LinuxWaylandColorApi {
         void *imgDesc = pMarshalFlags(creator, 0u, &kWpImageDescV1Interface, creatorVer, kWlMarshalFlagDestroy, nullptr);
         if (!imgDesc)
             return false;
+        ImageDescState descState{};
+        static const WpImageDescriptionListener kImageDescListener{&onImageDescFailed, &onImageDescReady};
+        const int listenErr = pAddListener(
+            imgDesc,
+            reinterpret_cast<void (**)(void)>(const_cast<WpImageDescriptionListener *>(&kImageDescListener)),
+            &descState);
+        if (listenErr != 0 || pRoundtrip(wlDisplay) < 0 || descState.failed || !descState.ready) {
+            pMarshalFlags(imgDesc, 0u /* destroy */, nullptr, pGetVersion(imgDesc), kWlMarshalFlagDestroy);
+            if (pFlush)
+                pFlush(wlDisplay);
+            return false;
+        }
         pMarshalFlags(colorSurface, 1u /* set_image_description */, nullptr, surfVer, 0u, imgDesc,
                       kWpRenderIntentPerceptual);
         pMarshalFlags(imgDesc, 0u /* destroy */, nullptr, pGetVersion(imgDesc), kWlMarshalFlagDestroy);
-        if (wlDisplay && pFlush)
+        if (pFlush)
             pFlush(wlDisplay);
         return true;
     }

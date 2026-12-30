@@ -906,7 +906,7 @@ std::vector<uint32_t> buildRayQuerySpirv() {
             w.push_back(a);
     };
 
-    // Fixed SSA IDs (bound = 140)
+    // Fixed SSA IDs (dynamic temporaries start at ID_TMP_START; header bound patched to nextTmp)
     enum Id : uint32_t {
         ID_VOID = 1, ID_FN_VOID, ID_BOOL, ID_U32, ID_F32, ID_VEC2F, ID_VEC3F, ID_VEC3U,
         ID_AS, ID_RQ, ID_RTA_U32, ID_BUF_IN, ID_BUF_OUT, ID_PC_STRUCT,
@@ -1018,7 +1018,7 @@ std::vector<uint32_t> buildRayQuerySpirv() {
     emit(61, {ID_U32, ID_GIDX, ID_P_GIDX});
     emit(65, {ID_PTR_PC_U32, ID_P_CNT, ID_V_PC, ID_C0});
     emit(61, {ID_U32, ID_CNT, ID_P_CNT});
-    emit(175, {ID_BOOL, ID_OOB, ID_GIDX, ID_CNT}); // OpUGreaterThanEqual
+    emit(174, {ID_BOOL, ID_OOB, ID_GIDX, ID_CNT}); // OpUGreaterThanEqual
     emit(247, {ID_LBL_RET, 0});                    // OpSelectionMerge
     emit(250, {ID_OOB, ID_LBL_RET, ID_LBL_BODY});  // OpBranchConditional
 
@@ -1061,7 +1061,7 @@ std::vector<uint32_t> buildRayQuerySpirv() {
     emit(249, {ID_LBL_LOOP_COND});
 
     emit(248, {ID_LBL_LOOP_COND});
-    emit(4476, {ID_BOOL, ID_PROCEED, ID_VAR_RQ}); // OpRayQueryProceedKHR
+    emit(4477, {ID_BOOL, ID_PROCEED, ID_VAR_RQ}); // OpRayQueryProceedKHR
     emit(250, {ID_PROCEED, ID_LBL_LOOP_CONT, ID_LBL_AFTER_LOOP});
 
     emit(248, {ID_LBL_LOOP_CONT});
@@ -1091,7 +1091,7 @@ std::vector<uint32_t> buildRayQuerySpirv() {
     storeOut(10, ID_C0);
     storeOut(11, ID_C0);
 
-    emit(4477, {ID_U32, ID_ITYPE, ID_VAR_RQ, ID_C1}); // OpRayQueryGetIntersectionTypeKHR (committed = 1)
+    emit(4479, {ID_U32, ID_ITYPE, ID_VAR_RQ, ID_C1}); // OpRayQueryGetIntersectionTypeKHR (committed = 1)
     emit(170, {ID_BOOL, ID_IS_TRI, ID_ITYPE, ID_C1}); // RayQueryCommittedIntersectionTriangleKHR == 1
     emit(247, {ID_LBL_DONE, 0});
     emit(250, {ID_IS_TRI, ID_LBL_HIT, ID_LBL_DONE});
