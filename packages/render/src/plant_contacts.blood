@@ -36,27 +36,34 @@ pub fn PictureAir.sample_plants(mut air: PictureAir, a: world.Arcade, alpha: f32
     }
 }
 
-/// The fragment shader checks for disocclusion on *every* surface. A
-/// conservative sphere around the moving volumes avoids a row scan for
-/// the rest of the picture, including the sky and distant ground. Use a
-/// row centre as the origin so floating origin shifts change no radius.
-priv fn stir_reach(rows: [BendRow], center: pe_math.Vec3) -> f32 {
-    let far = 0.0f32
+/// The vertex shader needs every press, including still contacts. The
+/// fragment shader checks disocclusion only around moving contacts.
+/// Keep its tighter bound and the same centre for the two spheres.
+@budget(max_heap_allocs: 0)
+priv fn plant_reaches(rows: [BendRow], center: pe_math.Vec3) -> (f32, f32) {
+    let (pressure, stir) = (0.0f32, 0.0f32)
     for r in rows {
+        let distance = r.base.truncate().distance(center)
+        let radius = std.f32.sqrt(r.reach.x)
+        pressure = pe_math.f32_max(pressure, distance + radius)
         if r.reach.w <= 0.0f32 { continue }
-        let radius = std.f32.sqrt(r.reach.x) + 0.351f32
-        far = pe_math.f32_max(far, r.base.truncate().distance(center) + radius)
+        stir = pe_math.f32_max(stir, distance + (radius + 0.351f32))
     }
-    far
+    (pressure, stir)
 }
 
 fn FoliageBends.near_motion(b: FoliageBends, mut f: FrameBlock) {
+    if b.rows.is_empty() && b.last.is_empty() { return }
     let bits = b.stirred[0u64] | b.stirred[1u64]
-    if bits == 0u32 { return }
     let center = if b.rows.is_empty() { b.last[0u64].base.truncate() } else { b.rows[0u64].base.truncate() }
-    let far = pe_math.f32_max(stir_reach(b.rows, center), stir_reach(b.last, center))
-    f.word(OFF_FRAME_BEND_HDR + 8u64, bits)
-    f.float(OFF_FRAME_BEND_HDR + 12u64, far * far)
+    let (now, stir_now) = plant_reaches(b.rows, center)
+    let (old, stir_old) = plant_reaches(b.last, center)
+    // Allow for CPU/GPU rounding at a sphere's edge. The fragment path
+    // reads z as a motion flag and w only when that flag is set.
+    let pressure = pe_math.f32_max(now, old) * 1.0001f32 + 0.001f32
+    let far = pe_math.f32_max(stir_now, stir_old)
+    f.float(OFF_FRAME_BEND_HDR + 8u64, if bits != 0u32 { pressure * pressure } else { 0.0f32 })
+    f.float(OFF_FRAME_BEND_HDR + 12u64, if bits != 0u32 { far * far } else { pressure * pressure })
 }
 
 priv fn include_plants(mut b: PieceBounds, rows: [BendRow]) {

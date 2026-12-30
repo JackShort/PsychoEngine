@@ -59,7 +59,7 @@ priv fn axial_factors(axis: [f32; 3], s: [f32; 3]) -> Result<(f32, f32), str> {
     .Err("bodyScale would shear a cylinder or cone or make its cross section elliptical")
 }
 
-fn Shape.stretched(shape: Shape, s: [f32; 3]) -> Result<Shape, str> {
+priv fn Shape.stretched(shape: Shape, s: [f32; 3], retry_caps: bool = false) -> Result<Shape, str> {
     let uniform = s[0u64] == s[1u64] && s[1u64] == s[2u64]
     match shape {
         .Sphere { radius } => {
@@ -84,14 +84,16 @@ fn Shape.stretched(shape: Shape, s: [f32; 3]) -> Result<Shape, str> {
             let points = Vec.with_capacity<[f32; 3]>(vertices.len())
             for i in 0u64..vertices.len() { points.push(scaled_point(vertices[i], s)) }
             if shape is .Convex { .. } {
-                .Ok(.Convex { vertices: move points, triangles: triangles.clone() })
+                let faces = triangles.clone()
+                if retry_caps { scaled_cap_faces(points.view_of(), mut faces) }
+                .Ok(.Convex { vertices: move points, triangles: move faces })
             } else {
                 .Ok(.Mesh { vertices: move points, triangles: triangles.clone() })
             }
         }
         .Compound { parts } => {
             let out = Vec.with_capacity<Shape>(parts.len())
-            for i in 0u64..parts.len() { out.push(parts[i].stretched(s)?) }
+            for i in 0u64..parts.len() { out.push(parts[i].stretched(s, retry_caps)?) }
             .Ok(.Compound { parts: move out })
         }
     }
@@ -140,16 +142,38 @@ fn ScaleMass.apply_to(source: ScaleMass, mut b: Body, scale: [f32; 3]) {
     }
 }
 
-priv fn BodyEntry.resized_body(e: BodyEntry, scale: [f32; 3]) -> Result<Body, str> {
-    let (shape, mass) = if e.scale_basis is .Some(saved) {
+/// Keep authored topology whenever possible. A retry may change only
+/// internal diagonals of nearly planar caps on an already valid solid.
+priv fn Shape.built_stretch(source: Shape, scale: [f32; 3]) -> Result<(Shape, Built), str> {
+    let shape = source.stretched(scale)?
+    let checked = shape.build()
+    match move checked {
+        .Ok(built) => .Ok((move shape, move built))
+        .Err(why) => {
+            if scale == BODY_UNIT_SCALE || (!(source is .Convex { .. }) && !(source is .Compound { .. })) {
+                return .Err(why)
+            }
+            let _ = source.build()?
+            let retry = source.stretched(scale, true)?
+            let attempt = retry.build()
+            match move attempt {
+                .Ok(built) => .Ok((move retry, move built))
+                .Err(_) => .Err(why)
+            }
+        }
+    }
+}
+
+priv fn BodyEntry.resized_body(e: BodyEntry, scale: [f32; 3]) -> Result<(Body, Built), str> {
+    let ((shape, built), mass) = if e.scale_basis is .Some(saved) {
         let basis = saved.view()
-        (basis.shape.view().stretched(scale)?, basis.mass)
+        (basis.shape.view().built_stretch(scale)?, basis.mass)
     } else {
-        (e.body.view().shape.stretched(scale)?, ScaleMass.of(e.body.view(), BODY_UNIT_SCALE))
+        (e.body.view().shape.built_stretch(scale)?, ScaleMass.of(e.body.view(), BODY_UNIT_SCALE))
     }
     let next = e.body.view().with_shape(move shape)
     mass.apply_to(mut next, scale)
-    .Ok(move next)
+    .Ok((move next, move built))
 }
 
 priv fn BodyEntry.save_scale(mut e: BodyEntry, old: Body, scale: [f32; 3]) {
@@ -180,8 +204,7 @@ pub fn Physics.body_scale(w: Physics, id: str) -> Option<[f32; 3]> {
 fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool, str> {
     if !valid_body_scale(scale) { return .Err("bodyScale requires three factors between 0.0001 and 1000") }
     if scale == w.entries[idx].view().body_scale() { return .Ok(false) }
-    let next = w.entries[idx].view().resized_body(scale)?
-    let built = next.shape.build()?
+    let (next, built) = w.entries[idx].view().resized_body(scale)?
     next.check_around()?
     next.check_solids(built)?
     if next.shape is .Mesh { .. } {
@@ -256,7 +279,15 @@ fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Optio
     if f.found.is_empty() && shape is .Some(original) {
         match original.stretched(scale) {
             .Ok(current) => {
-                if current != body.shape { f.issue("shape", "scaled shape does not match body") }
+                if current != body.shape {
+                    // A saved resized hull may carry the alternate diagonal.
+                    // Reproduce the same validation and repair before accepting it.
+                    let matches = match original.built_stretch(scale) {
+                        .Ok(pair) => pair.0 == body.shape
+                        .Err(_) => false
+                    }
+                    if !matches { f.issue("shape", "scaled shape does not match body") }
+                }
             }
             .Err(why) => f.issue("scale", why)
         }

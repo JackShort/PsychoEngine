@@ -42,7 +42,7 @@ priv struct WebFramePlan {
 }
 
 /// `seconds` of the elapsed time count for the game.
-priv fn WebFrameInput.plan(r: WebFrameInput, seconds: f64, mut carry: f64) -> WebFramePlan {
+priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64, seconds: f64) -> WebFramePlan {
     let rate = if r.hold && !r.timeline && !r.menu && !r.stereo { 0.0 } else { frame_bound(r.speed, 0.0, 16.0) }
     let elapsed = frame_bound(seconds, 0.0, 0.24)
     // A timeline owns its clock. A level load or explicit stop tick must
@@ -120,7 +120,17 @@ priv struct WebLookDelta {
     delta: [f64; 2]
 }
 
+@derive(Copy)
+priv struct WebDisplayInterval {
+    owner: u64 = 0u64
+    epoch: u32 = 0u32
+    sequence: u32 = 0u32
+    seconds: f64 = 0.0
+}
+
 priv struct WebFrameClock {
+    display: WebDisplayInterval = WebDisplayInterval {}
+    banked: WebDisplayInterval = WebDisplayInterval {}
     feedback: world.FrameFeedback = world.FrameFeedback {}
     // Only already-due ticks may overlap drawing. Their exact fractional
     // time belongs to the following submitted picture.
@@ -171,15 +181,44 @@ priv fn WebFrameClock.new() -> WebFrameClock {
     }
 }
 
-/// How much of the time since the last picture counts.
-priv fn WebFrameClock.settle(mut c: WebFrameClock, r: WebFrameInput) -> f64 {
-    if c.settling == 0u32 { return r.elapsed }
+/// How much of the time since the last picture counts, of the `live` seconds that are due.
+priv fn WebFrameClock.settle(mut c: WebFrameClock, r: WebFrameInput, live: f64) -> f64 {
+    if c.settling == 0u32 { return live }
     // Only a simulation beside the pictures can get ahead of them.
-    if !(r.worker && r.publish && r.asynchronous && r.play && r.input && r.speed == 1.0) || r.ended { return r.elapsed }
-    if r.stopping || r.hold || r.levels || r.timeline || r.menu || r.stereo { return r.elapsed }
+    if !(r.worker && r.publish && r.asynchronous && r.play && r.input && r.speed == 1.0) || r.ended { return live }
+    if r.stopping || r.hold || r.levels || r.timeline || r.menu || r.stereo { return live }
     c.settling -= 1u32
     if c.spare >= SETTLE_TICKS && r.elapsed <= SETTLE_CALM { c.settling = 0u32 }
+    // What went by before the game's time began is not owed to it.
+    c.banked = WebDisplayInterval {}
     if c.settling == 0u32 { r.elapsed } else { 0.0 }
+}
+
+/// The ordinary page budget is 200 ms. After a late display callback,
+/// bank at most one normal-speed 30-step window. Spend it only out of
+/// spare time in subsequent callbacks. A longer gap is a suspension.
+priv fn WebFrameClock.live_elapsed(mut c: WebFrameClock, r: WebFrameInput) -> f64 {
+    let now = c.display
+    let prior = c.banked
+    c.display = WebDisplayInterval {}
+    c.banked = WebDisplayInterval {}
+    let limit = 0.2f64
+    let window = 30.0f64 / 60.0f64
+    if now.owner == 0u64 || now.sequence == 0u32 || !std.f64.is_finite(now.seconds) ||
+        now.seconds <= 0.0 || now.seconds > limit + window ||
+        !r.play || !r.input || r.speed != 1.0 || r.hold || r.menu || r.levels ||
+        r.timeline || r.stopping || r.stereo || r.ended ||
+        std.f64.abs(std.num.min(now.seconds, limit) - r.elapsed) > 1e-6 {
+        return r.elapsed
+    }
+    c.banked = now
+    c.banked.seconds = 0.0
+    if prior.owner != now.owner || prior.epoch != now.epoch || prior.sequence != now.sequence - 1u32 {
+        return r.elapsed
+    }
+    let due = now.seconds + prior.seconds
+    if due > limit { c.banked.seconds = std.num.min(due - limit, window) }
+    std.num.min(due, limit)
 }
 
 priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
@@ -199,8 +238,9 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     c.available = !request.stopping && !request.menu && !request.levels && !request.timeline &&
         !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
         !request.ended && request.play && request.speed == 1.0
-    let seconds = c.settle(request)
-    c.plan = request.plan(seconds, mut c.carry)
+    let live = c.live_elapsed(request)
+    let seconds = c.settle(request, live)
+    c.plan = request.plan(mut c.carry, seconds)
     c.levels = request.levels
     c.timeline = request.timeline
     c.menu = request.menu
@@ -245,6 +285,25 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
         c.pipelined = true
     }
     if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
+}
+
+/// A drained mailbox may have covered only the speculative prefix. Pay
+/// the remainder of the original bounded plan, never a second plan.
+/// After cancellation the tape can end in a pulse without its release.
+/// Record the next sample before starting fresh work in that case.
+@export("pe_frame_unpublished")
+pub fn pe_frame_unpublished(handle: u64, accepted: u32, cold: bool) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of()
+    let before = c[0].before
+    let steps = c[0].plan.steps
+    if !c[0].plan.pipeline || accepted < before { return 0u32 }
+    if cold {
+        if accepted != before || before == 0u32 { return 0u32 }
+    } else if steps <= 4u32 || accepted == before { return 0u32 }
+    let paid = accepted - before
+    if paid < steps { steps - paid } else { 0u32 }
 }
 
 /// The envelope is sampled before the worker advances. The input queue
@@ -298,7 +357,9 @@ priv fn WebFrameClock.look(mut c: WebFrameClock, input_tick: u32, delta: [f64; 2
         c.queued.truncate(keep)
         c.queued_head = 0u64
     }
-    if !c.plan.pipeline && advanced == 1u32 { c.committed = delta }
+    // Only a direct pulse bypasses the tape above. A held-only resume
+    // must not erase the look delta of an earlier command just accepted.
+    if !c.plan.pipeline && c.plan.pulse && advanced == 1u32 && input_tick == 0u32 { c.committed = delta }
     if advanced == 0u32 { c.pending = delta }
     for i in c.queued_head..c.queued.len() {
         c.pending[0] += c.queued[i].delta[0]
@@ -353,12 +414,30 @@ pub fn pe_frame_close(handle: u64) -> bool {
     std.hot.try_box_drop<std.Box<WebFrameClock>>(handle)
 }
 
+/// An optional wall interval belongs only to the immediately following
+/// frame on this clock. Older and embedded callers keep their own delta.
+@export("pe_frame_display_interval")
+pub fn pe_frame_display_interval(handle: u64, game: u64, sequence: u32, ms: f64) {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return }
+    defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
+    let c = b.view_of_mut()
+    let .Some(g) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game, move g) }
+    c[0].display = WebDisplayInterval {
+        owner: game, epoch: g.view_of()[0].scene_epoch, sequence, seconds: ms * 0.001
+    }
+}
+
 @export("pe_frame_reset")
 pub fn pe_frame_reset(handle: u64, cuts_only: bool) -> bool {
     let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
     defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
     let c = b.view_of_mut()
-    if cuts_only { c[0].cuts = [.None, .None, .None] }
+    if cuts_only {
+        c[0].cuts = [.None, .None, .None]
+        c[0].display = WebDisplayInterval {}
+        c[0].banked = WebDisplayInterval {}
+    }
     else {
         // Reset the picture timing without replaying the event log.
         let feedback = c[0].feedback

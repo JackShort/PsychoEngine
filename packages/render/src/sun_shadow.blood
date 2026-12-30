@@ -14,6 +14,9 @@ namespace pe_render
 pub struct SunState {
     pub static_hashes: [u64; 5] = [0u64; 5]
     pub static_counts: [u32; 5] = [0u32; 5]
+    /// A stationary driver with independently placed model nodes contributed
+    /// depth. It can move or disappear between turns of a wide map.
+    pub tracked_static: [bool; 5] = [false; 5]
     /// The still ones without their levels of detail
     pub static_places: [u64; 5] = [0u64; 5]
     /// Of still casters that are not among the models of the scene
@@ -121,6 +124,7 @@ pub struct SunShadows {
     held: [HeldCascade; 2]
     /// The frame that last gathered the still casters of each wide map
     kept: [u32; 2] = [0u32; 2]
+    tracked: [bool; 2] = [false; 2]
     near: Option<[NearCascade; 3]> = .None
     pub actions: [CascadeAction; 5] = [CascadeAction.Skip; 5]
     pub reasons: Vec<Vec<RefreshReason>>
@@ -260,7 +264,13 @@ pub fn SunShadows.look(s: SunShadows, ask: SunAsk) -> SunViews {
         let changed = s.left_out[k] || s.caches[k].scene_changed(s.scene_gen)
         let width = DISTANT_WIDTHS[layer]
         let held: Option<HeldCascade> = if !fresh && s.valid[layer] { .Some(s.held[layer]) } else { .None }
-        if HeldCascade.next(held, HeldCascade { center: ask.center, sun: ask.sun }, width, side, turn || changed) is .Some(view) {
+        let selected = HeldCascade.next(held, HeldCascade { center: ask.center, sun: ask.sun }, width, side, turn || changed)
+        // Keep the normal cadence and precisely the same held view. A
+        // driver in the backup can move, change sections, or withdraw
+        // between turns. Recheck its placement so the tile diff removes
+        // its old imprint before a mover can be drawn over stale depth.
+        if selected is .None && s.tracked[layer] && s.caches[k].keeps_still() { selected = held }
+        if selected is .Some(view) {
             out.frustums[k] = OrthoFrustum.from_clip(cascade_matrix(view.center, view.sun, width, side, cascade_reach(width)))
             out.frustums[k].calm = !ask.offline
             out.lasts[k] = !ask.offline
@@ -431,6 +441,15 @@ fn SunShadows.write_refresh_totals(s: SunShadows, mut w: std.json.Writer, plan: 
     w.end_object()
 }
 
+/// An unchanged list needs no replacement storage. A shifted view or
+/// unfinished detail still goes through the full tile planner.
+priv fn SunMap.same_stills(m: SunMap, now: [SunStill]) -> bool {
+    let .Some(old) = m.kept else { return false }
+    if old.stills.len() != now.len() || !old.stale.is_empty() { return false }
+    for i in 0u64..now.len() { if old.stills[i] != now[i] { return false } }
+    true
+}
+
 /// Decides what this picture draws of each map, takes the memory that needs, and enters the maps
 /// into the frame. The bytes of the last three uniforms go to the card with it.
 pub fn SunShadows.prepare(
@@ -473,16 +492,21 @@ pub fn SunShadows.prepare(
         // In the same view a wide map draws only what changed, and in one that has moved on also
         // what came into it.
         let turn: Option<SunTurn> = .None
+        let same = false
         if (c == 2u64 || c == 3u64) && !force {
             if trial[c].moved(still, state.others[c]) is .Some(from) {
                 if SunShift.between(from, views.frustums[c].clip, s.map_side(c)) is .Some(shift) {
                     turn = s.maps[c - 2u64].look(casters[c - 2u64].stills.view_of(), .Some(shift))
                 }
             } else if trial[c].keeps(still, state.others[c]) {
-                turn = s.maps[c - 2u64].look(casters[c - 2u64].stills.view_of(), .None)
+                let rows = casters[c - 2u64].stills.view_of()
+                same = s.maps[c - 2u64].same_stills(rows)
+                if !same { turn = s.maps[c - 2u64].look(rows, .None) }
             }
         }
-        let decision = if turn is .Some(found) {
+        let decision = if same {
+            trial[c].renew(still, false, state.static_places[c], moving, state.wind_hashes[c], state.non_wind_hashes[c])
+        } else if turn is .Some(found) {
             let some = !found.tiles.is_empty() || found.shift is .Some(_)
             let patched = trial[c].renew(still, some, state.static_places[c], moving, state.wind_hashes[c], state.non_wind_hashes[c])
             if some { turns[c - 2u64] = .Some(found) }
@@ -517,6 +541,7 @@ pub fn SunShadows.prepare(
             s.valid[layer] = true
             if layer < CASCADE_DISTANT {
                 s.kept[layer] = ask.frame
+                s.tracked[layer] = state.tracked_static[c]
                 let at = views.centers[c]
                 s.held[layer] = HeldCascade { center: pe_math.vec3(std.f32.from_bits(at[0u64]), std.f32.from_bits(at[1u64]), std.f32.from_bits(at[2u64])), sun: views.suns[c] }
             }

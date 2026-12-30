@@ -7505,6 +7505,11 @@ export class FrameClock {
   overlap(game) {
     return this._exports.pe_frame_overlap(this._handle, game._handle)
   }
+  displayInterval(game, data) {
+    if (game?._handle && data.liveIntervalMs > 0 && data.sequence) {
+      this._exports.pe_frame_display_interval?.(this._handle, game._handle, data.sequence, data.liveIntervalMs)
+    }
+  }
   begin(data, tick, ended, hold, levels, timeline, play, workers, asynchronous) {
     const [rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold] =
       this._read('pe_frame_begin', tick, Number(data.elapsed) || 0, Number(data.speed) || 0,
@@ -7518,6 +7523,9 @@ export class FrameClock {
   }
   inputTick(accepted, recorded) {
     return this._exports.pe_frame_input_tick(this._handle, accepted, recorded) >>> 0
+  }
+  unpublished(accepted, cold) {
+    return this._exports.pe_frame_unpublished?.(this._handle, accepted, cold) ?? 0
   }
   release(first) {
     const [release, count] = this._read('pe_frame_release', first)
