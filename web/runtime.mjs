@@ -3,9 +3,235 @@ import { VideoSurfaceManager } from './video.mjs'
 let Renderer, PlanarRenderer, pipelineBatch, compileLater, completing=null
 let fixedProducts=true
 const videoSurfaces = new VideoSurfaceManager()
+const autoVideoTracks = new Map()
 let videoPaused = false
 let videoSkipped = false
 let videoTickRateHz = 60
+let enhancedInputHandle = 0n
+let speakerHandle = 0n
+const utf8Enc = new TextEncoder()
+
+function wasmExports() {
+  return wasm?.exports ?? wasm ?? null
+}
+
+function withWasmBytes(ex, value, fn) {
+  const bytes = typeof value === 'string' ? utf8Enc.encode(value) : value
+  if (!bytes || bytes.byteLength === 0) return fn(0, 0)
+  if (typeof ex?.blood_alloc !== 'function' || typeof ex?.blood_free !== 'function' || !ex?.memory) {
+    return fn(0, 0)
+  }
+  const len = bytes.byteLength
+  const ptr = ex.blood_alloc(len, 16) >>> 0
+  if (!ptr) return fn(0, 0)
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, len).set(bytes)
+    return fn(ptr, len)
+  } finally {
+    ex.blood_free(ptr, len)
+  }
+}
+
+function readWasmOutString(ex, fnName, readOutName, handle, initCap = 2048) {
+  if (!ex || typeof ex[fnName] !== 'function' || !handle) return null
+  if (typeof ex.blood_alloc !== 'function' || typeof ex.blood_free !== 'function' || !ex.memory) return null
+  const slot = ex.blood_alloc(initCap, 16) >>> 0
+  if (!slot) return null
+  try {
+    const need = Number(ex[fnName](handle, slot, initCap)) >>> 0
+    if (need === 0) return ''
+    if (need <= initCap) {
+      return text(new Uint8Array(ex.memory.buffer, slot, need))
+    }
+    if (readOutName && typeof ex[readOutName] === 'function') {
+      const big = ex.blood_alloc(need, 16) >>> 0
+      if (!big) return null
+      try {
+        const got = Number(ex[readOutName](handle, big, need)) >>> 0
+        return text(new Uint8Array(ex.memory.buffer, big, Math.min(got, need)))
+      } finally {
+        ex.blood_free(big, need)
+      }
+    }
+    return null
+  } finally {
+    ex.blood_free(slot, initCap)
+  }
+}
+
+function disposeAutoVideos() {
+  const ex = wasmExports()
+  const gpuHandle = renderer?._handle ?? 0n
+  for (const trackId of Array.from(autoVideoTracks.keys())) {
+    videoSurfaces.close(trackId)
+    if (ex && typeof ex.pe_gpu_video_unregister === 'function' && gpuHandle) {
+      try {
+        withWasmBytes(ex, trackId, (p, n) => ex.pe_gpu_video_unregister(gpuHandle, p, n))
+      } catch {}
+    }
+    autoVideoTracks.delete(trackId)
+  }
+}
+
+function syncArcadeVideos(pictureTick, data = {}) {
+  const ex = wasmExports()
+  const gameHandle = g?._handle ?? 0n
+  const gpuHandle = renderer?._handle ?? 0n
+  if (ex && typeof ex.pe_game_active_videos_json === 'function' && gameHandle) {
+    const raw = readWasmOutString(ex, 'pe_game_active_videos_json', 'pe_game_read_out', gameHandle, 2048)
+    let activeList = []
+    if (raw && raw !== '[]') {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) activeList = parsed
+      } catch {}
+    }
+    const seenIds = new Set()
+    for (const tr of activeList) {
+      if (!tr || !tr.trackId) continue
+      const trackId = String(tr.trackId)
+      seenIds.add(trackId)
+      let meta = autoVideoTracks.get(trackId)
+      if (!meta) {
+        let targetTextureId = 0
+        if (typeof ex.pe_gpu_video_register === 'function' && gpuHandle) {
+          const targetKind = Number(tr.targetKind) || (tr.targetMode === 'ui_panel' ? 1 : tr.targetMode === 'world_surface' ? 2 : 0)
+          const targetId = tr.targetMode === 'ui_panel' ? String(tr.widgetId || '') : tr.targetMode === 'world_surface' ? String(tr.entityId || '') : ''
+          try {
+            targetTextureId = withWasmBytes(ex, trackId, (tp, tl) =>
+              withWasmBytes(ex, targetId, (dp, dl) =>
+                ex.pe_gpu_video_register(
+                  gpuHandle, tp, tl,
+                  Math.max(1, Number(tr.width) || 1920) >>> 0,
+                  Math.max(1, Number(tr.height) || 1080) >>> 0,
+                  targetKind >>> 0, dp, dl,
+                  (Number(tr.materialSlot) || 0) >>> 0,
+                  tr.letterbox === false ? 0 : 1,
+                ) >>> 0
+              )
+            )
+          } catch {}
+        }
+        let resolvedUrl = String(tr.assetPath || '')
+        if (resolvedUrl && !/^[a-z]+:/i.test(resolvedUrl)) {
+          try {
+            resolvedUrl = new URL(levelPrefix + resolvedUrl, import.meta.url).href
+          } catch {}
+        }
+        const openOpts = {
+          targetMode: tr.targetMode || 'fullscreen',
+          widgetId: tr.widgetId || '',
+          entityId: tr.entityId || '',
+          materialSlot: Number(tr.materialSlot) || 0,
+          targetTextureId,
+          loop: Boolean(tr.looping),
+          startTick: Number(tr.startTick) || 0,
+        }
+        let domOpened = false
+        if (resolvedUrl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          try {
+            videoSurfaces.openVideoElement(trackId, resolvedUrl, openOpts)
+            domOpened = true
+          } catch {}
+        }
+        if (!domOpened) {
+          send('video', {
+            action: 'autoOpen',
+            trackId,
+            url: resolvedUrl,
+            width: Number(tr.width) || 1920,
+            height: Number(tr.height) || 1080,
+            tickRateHz: Number(tr.tickRateHz) || 60,
+            ...openOpts,
+          })
+        }
+        meta = { targetTextureId, domOpened }
+        autoVideoTracks.set(trackId, meta)
+      }
+      const tickRate = Number(tr.tickRateHz) || Number(data.videoTickRateHz) || videoTickRateHz
+      const paused = Boolean(tr.paused || data.videoPaused || videoPaused)
+      const skipped = Boolean(tr.skipped || data.videoSkipped || videoSkipped)
+      if (videoSurfaces.has(trackId)) {
+        videoSurfaces.syncToTick(trackId, pictureTick, tickRate, paused, skipped)
+      }
+      if (typeof ex.pe_gpu_video_note_frame === 'function' && gpuHandle) {
+        try {
+          withWasmBytes(ex, trackId, (tp, tl) =>
+            ex.pe_gpu_video_note_frame(gpuHandle, tp, tl, BigInt(Math.max(0, Math.trunc(Number(tr.ptsNs) || 0))))
+          )
+        } catch {}
+      }
+    }
+    for (const [trackId, meta] of Array.from(autoVideoTracks.entries())) {
+      if (seenIds.has(trackId)) continue
+      videoSurfaces.close(trackId)
+      if (typeof ex.pe_gpu_video_unregister === 'function' && gpuHandle) {
+        try {
+          withWasmBytes(ex, trackId, (tp, tl) => ex.pe_gpu_video_unregister(gpuHandle, tp, tl))
+        } catch {}
+      }
+      if (!meta.domOpened) {
+        send('video', { action: 'autoClose', trackId })
+      }
+      autoVideoTracks.delete(trackId)
+    }
+  }
+  if (videoSurfaces.size > 0) {
+    const tickRate = Number(data.videoTickRateHz) || videoTickRateHz
+    for (const tid of videoSurfaces.ids()) {
+      if (!autoVideoTracks.has(tid)) {
+        videoSurfaces.syncToTick(tid, pictureTick, tickRate, Boolean(data.videoPaused ?? videoPaused), Boolean(data.videoSkipped ?? videoSkipped))
+      }
+    }
+    renderer?.presentVideoSurfaces?.(videoSurfaces, pictureTick)
+  }
+}
+
+function closeEnhancedInput() {
+  const ex = wasmExports()
+  if (enhancedInputHandle && ex && typeof ex.pe_input_rules_close === 'function') {
+    try { ex.pe_input_rules_close(enhancedInputHandle) } catch {}
+  }
+  enhancedInputHandle = 0n
+}
+
+function initEnhancedInput() {
+  closeEnhancedInput()
+  const contexts = source?.game?.inputContexts
+  if (!Array.isArray(contexts) || contexts.length === 0) return
+  const ex = wasmExports()
+  if (!ex || typeof ex.pe_input_rules_open !== 'function' || typeof ex.pe_input_bind_enhanced_json !== 'function') return
+  try {
+    const h = ex.pe_input_rules_open()
+    if (!h) return
+    const ok = withWasmBytes(ex, JSON.stringify(contexts), (p, n) => ex.pe_input_bind_enhanced_json(h, p, n) >>> 0)
+    if (ok) {
+      enhancedInputHandle = h
+    } else if (typeof ex.pe_input_rules_close === 'function') {
+      ex.pe_input_rules_close(h)
+    }
+  } catch {}
+}
+
+function stepEnhancedInput(data, tick) {
+  if (!enhancedInputHandle || data?.input === undefined) return
+  const ex = wasmExports()
+  if (!ex || typeof ex.pe_input_step_enhanced_json !== 'function') return
+  try {
+    const payload = data.pulse ? JSON.stringify({ ...data.input, ...data.pulse }) : JSON.stringify(data.input)
+    withWasmBytes(ex, payload, (p, n) => ex.pe_input_step_enhanced_json(enhancedInputHandle, p, n, tick >>> 0, 0, 0))
+  } catch {}
+}
+
+function syncSpeakerGameAcoustics() {
+  const gameHandle = g?._handle ?? 0n
+  if (!speakerHandle || !gameHandle) return
+  if (typeof wasm?.pe_speaker_sync_game_acoustics === 'function') {
+    try { wasm.pe_speaker_sync_game_acoustics(speakerHandle, gameHandle) } catch {}
+  } else if (typeof wasm?.exports?.pe_speaker_sync_game_acoustics === 'function') {
+    try { wasm.exports.pe_speaker_sync_game_acoustics(speakerHandle, gameHandle) } catch {}
+  }
+}
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
@@ -609,6 +835,7 @@ async function connect(lost=!!graphics?.lost) {
   failed.clear()
   if(typeof failedDetails!=='undefined')failedDetails.clear()
   const restoreUI=interfacePack&&renderer?.interface_snapshot()
+  disposeAutoVideos()
   discardArm()
   renderer?.free()
   renderer = null
@@ -776,6 +1003,8 @@ async function start(data) {
     }finally{rules.free()}
   }
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
+  if(data.speakerHandle)speakerHandle=BigInt(data.speakerHandle)
+  initEnhancedInput()
   if(gameWasmModule && typeof bindings.instantiateGameWasm==='function'){
     const compiledGame = await bindings.instantiateGameWasm(gameWasmModule)
     g.attachGameWasm?.(compiledGame)
@@ -1240,6 +1469,10 @@ async function render(data) {
     }
   }
   const depth=frameClock.commit(g.tick(),g.ended(),level)
+  if(steps>0){
+    stepEnhancedInput(data,g.tick())
+    syncSpeakerGameAcoustics()
+  }
   if(depth){
     if(pipeline&&!sampled)inputTick=scheduleLive(data)
     else ticks.start(g,depth)
@@ -1312,11 +1545,7 @@ async function render(data) {
     send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=pictureTick
-  if(videoSurfaces.size>0){
-    const tickRate=Number(data.videoTickRateHz)||videoTickRateHz
-    videoSurfaces.syncAllToTick(pictureTick,tickRate,Boolean(data.videoPaused??videoPaused),Boolean(data.videoSkipped??videoSkipped))
-    renderer.presentVideoSurfaces?.(videoSurfaces,pictureTick)
-  }
+  syncArcadeVideos(pictureTick,data)
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -1397,9 +1626,11 @@ async function handle(data) {
     case 'unseen': return streamUnseen(data)
     case 'acoustics':
       // Sound plays without occlusion if this cannot start.
+      if(data.speakerHandle!==undefined)speakerHandle=data.speakerHandle?BigInt(data.speakerHandle):0n
       occlusion?.free()
       try{occlusion=new (await import('./audio.mjs')).Occlusion(SoundProbe,data.config)}
       catch{occlusion=null}
+      syncSpeakerGameAcoustics()
       return
     case 'retryDetail': {
       const entries = [...failedDetails.values()]
@@ -1457,9 +1688,10 @@ async function handle(data) {
       return
     }
     case 'reset':
+      disposeAutoVideos()
       videoSurfaces.dispose()
       saveOpening.leave() // Or its run would take the place of the new one.
-      try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
+      try{await navigate(next=>next.reset(data.seed,data.seat));initEnhancedInput();return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
     case 'progress':
       try{g.offerProgress(JSON.stringify(data.document))}
@@ -1564,6 +1796,8 @@ async function recover(e,request){
 }
 function fatal(reason){
    suspended=true
+   disposeAutoVideos()
+   closeEnhancedInput()
    videoSurfaces.dispose()
    saveOpening.leave()
    if (g) {try {checkpoint('recovery')}catch{}}

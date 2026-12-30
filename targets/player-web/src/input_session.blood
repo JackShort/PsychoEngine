@@ -361,6 +361,72 @@ pub fn WebInputRules.action_triggered(r: WebInputRules, seat: u32, action_name: 
     }
 }
 
+priv fn trigger_event_name(ev: world.TriggerEvent) -> str {
+    match ev {
+        .None => "none"
+        .Started => "started"
+        .Ongoing => "ongoing"
+        .Triggered => "triggered"
+        .Completed => "completed"
+        .Canceled => "canceled"
+    }
+}
+
+/// Serializes the latest evaluated Enhanced Input events across all active seats as JSON.
+pub fn WebInputRules.enhanced_state_json(r: WebInputRules) -> str {
+    let .Some(seats) = r.enhanced else { return "{\"bound\":false,\"tick\":0,\"seats\":[]}" }
+    let jw = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_bool("bound", true)
+    jw.field_u64("tick", r.enhanced_tick.to_u64())
+    jw.key("seats")
+    jw.begin_array()
+    let n = seats.len()
+    for i in 0u64..n {
+        let seat_id = seats.seat_at(i)
+        let .Some(st) = seats.get(seat_id) else { continue }
+        jw.begin_object()
+        jw.field_u64("seat", seat_id.to_u64())
+        jw.key("events")
+        jw.begin_array()
+        let evs = st.events_view()
+        for ei in 0u64..evs.len() {
+            let ev = evs[ei]
+            jw.begin_object()
+            jw.field_str("action", ev.action)
+            jw.field_str("context", ev.context_id)
+            jw.field_str("event", trigger_event_name(ev.sample.event))
+            jw.field_bool("triggered", ev.sample.event == .Triggered)
+            jw.field_bool("actuated", ev.sample.actuated)
+            jw.field_f64("progress", ev.sample.progress.to_f64())
+            jw.key("value")
+            match ev.sample.value {
+                .Digital(b) => jw.bool(b)
+                .Axis1D(x) => jw.f64(x.to_f64())
+                .Axis2D(v) => {
+                    jw.begin_array()
+                    jw.f64(v.x.to_f64())
+                    jw.f64(v.y.to_f64())
+                    jw.end_array()
+                }
+                .Axis3D(v) => {
+                    jw.begin_array()
+                    jw.f64(v.x.to_f64())
+                    jw.f64(v.y.to_f64())
+                    jw.f64(v.z.to_f64())
+                    jw.end_array()
+                }
+            }
+            jw.end_object()
+        }
+        jw.end_array()
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.end_object()
+    jw.finish()
+}
+
 test "w12_web_input_rules_pumps_enhanced_input_seats" {
     let rules = WebInputRules.new()
     assert rules.bind_json(r#"{"move":false,"look":false,"bindings":[{"id":"dash","label":"Dash","action":true,"keys":["KeyE"]}]}"#)

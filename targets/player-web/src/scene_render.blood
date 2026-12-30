@@ -932,6 +932,73 @@ pub struct WebScenePainter {
     priv scratch_enc: Option<pe_gpu_abi.CommandEncoder> = .None
 }
 
+/// Computes camera roll (radians) matching `packages/render/src/frame_block.blood::lens_axes`
+/// and `plugins/cinema/src/optics.blood::camera_basis` from a camera world quaternion `[x, y, z, w]`.
+priv fn web_camera_roll_from_quat(eye: [f32; 3], target: [f32; 3], rot: [f64; 4]) -> f32 {
+    let dir = pe_math.Vec3.new(
+        target[0u64] - eye[0u64],
+        target[1u64] - eye[1u64],
+        target[2u64] - eye[2u64],
+    ).normalize_or_zero()
+    if dir.length_squared() <= 1.0e-8f32 { return 0.0f32 }
+    let world_up = if std.f32.abs(dir.y) > 0.99995f32 {
+        pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+    } else {
+        pe_math.Vec3.unit_y()
+    }
+    let side = dir.cross(world_up).normalize_or_zero()
+    if side.length_squared() <= 1.0e-8f32 { return 0.0f32 }
+    let up = side.cross(dir)
+    let q = pe_math.Quat.from_xyzw(
+        rot[0u64].to_f32(),
+        rot[1u64].to_f32(),
+        rot[2u64].to_f32(),
+        rot[3u64].to_f32(),
+    ).normalize()
+    let right_actual = q.mul_vec3(pe_math.Vec3.unit_x())
+    let roll = std.f32.atan2(right_actual.dot(up), right_actual.dot(side))
+    if std.f32.is_finite(roll) { roll } else { 0.0f32 }
+}
+
+/// Extracts the active live `CinemaSimPlugin` `CameraRig` (or active sequencer) camera pose
+/// `(eye, target, fov_deg, roll_rad)` directly from `plugins.slots[0u64].cinema`.
+pub fn web_cinema_rig_camera(plugins: view WebPluginSet) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(cin_cow) = plugins.slots[0u64].cinema else { return .None }
+    let sim = cin_cow.view()
+    if !sim.active { return .None }
+    let rigs = sim.rigs.view()
+    for i in 0u64..rigs.len() {
+        let rv = rigs[i].view()
+        if !rv.active { continue }
+        let eye: [f32; 3] = [
+            rv.last_eye[0u64].to_f32(),
+            rv.last_eye[1u64].to_f32(),
+            rv.last_eye[2u64].to_f32(),
+        ]
+        let target: [f32; 3] = [
+            rv.last_target[0u64].to_f32(),
+            rv.last_target[1u64].to_f32(),
+            rv.last_target[2u64].to_f32(),
+        ]
+        let raw_fov = if rv.last_fov_y_deg > 0.0 { rv.last_fov_y_deg.to_f32() } else { 50.0f32 }
+        let fov = pe_math.f32_clamp(raw_fov, 5.0f32, 155.0f32)
+        let roll = web_camera_roll_from_quat(eye, target, rv.last_rotation)
+        return .Some((eye, target, fov, roll))
+    }
+    let seq = sim.sim.view()
+    if seq.active && seq.last_pose.ok {
+        let lp = seq.last_pose
+        let eye: [f32; 3] = [lp.eye.x.to_f32(), lp.eye.y.to_f32(), lp.eye.z.to_f32()]
+        let target: [f32; 3] = [lp.target.x.to_f32(), lp.target.y.to_f32(), lp.target.z.to_f32()]
+        let raw_fov = if lp.fov > 0.0 { lp.fov.to_f32() } else { 50.0f32 }
+        let fov = pe_math.f32_clamp(raw_fov, 5.0f32, 155.0f32)
+        let roll = if std.f64.is_finite(lp.roll) { lp.roll.to_f32() } else { 0.0f32 }
+        return .Some((eye, target, fov, roll))
+    }
+    .None
+}
+
 /// Extracts live `pe_animation` Dual-Quaternion skinning palettes (`dq_palettes`) from `WebPluginSet`
 /// into `Vec<pe_stage.StageDqPalette>` so `StageMotion.deform` uploads DQ skinning offsets on WebGPU.
 priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.StageDqPalette> {
@@ -965,6 +1032,7 @@ priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.Stag
 
 /// Registers a GPU-resident video surface texture (`Fullscreen`, `UiPanel`, or `WorldSurface`)
 /// whose texture ID can be written by `web/video.mjs` (`copyExternalImageToTexture` / `importExternalTexture`).
+/// Preserves queued GPU create commands into the next `draw_frame` submission via `pending_setup`.
 pub fn WebScenePainter.register_video_surface(
     mut sp: WebScenePainter,
     track_id: str,
@@ -972,6 +1040,12 @@ pub fn WebScenePainter.register_video_surface(
     height: u32,
     target: world.CutsceneVideoTarget,
 ) -> Result<u32, str> {
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
     if sp.video_registry is .None {
         let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else { pe_gpu_abi.FMT_BGRA8UNORM }
         let reg = pe_render.VideoSurfaceRegistry.create(mut sp.keeper, dst_fmt) catch {
@@ -983,7 +1057,7 @@ pub fn WebScenePainter.register_video_surface(
         return .Err("web video surface registry unavailable")
     }
     let reg = move reg_in
-    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), width, height)
+    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), w, h)
     sp.video_registry = .Some(move reg)
     match tex_opt {
         .Some(tex_id) => .Ok(tex_id)
@@ -996,9 +1070,17 @@ pub fn WebScenePainter.unregister_video_surface(mut sp: WebScenePainter, track_i
     let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
         return false
     }
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
     let reg = move reg_in
     let removed = reg.unregister_surface(mut sp.keeper, track_id)
-    sp.video_registry = .Some(move reg)
+    if reg.surfaces.is_empty() {
+        reg.give_back(mut sp.keeper)
+    } else {
+        sp.video_registry = .Some(move reg)
+    }
     removed
 }
 
@@ -1803,6 +1885,56 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
     res
 }
 
+/// Resolves normalized `[x, y, w, h]` screen rects from `surf.tree` for active `UiPanel` video tracks.
+priv fn web_resolve_ui_video_rects(
+    reg: pe_render.VideoSurfaceRegistry,
+    surf: interface.Surface,
+    shown: [u32; 2],
+) -> Vec<(str, [f32; 4])> {
+    let out = Vec.new<(str, [f32; 4])>()
+    let panels = reg.ui_panel_tracks()
+    if panels.is_empty() || surf.tree.nodes.is_empty() { return out }
+    let vp_w = if surf.tree.viewport.size[0u64] > 0.0f32 {
+        surf.tree.viewport.size[0u64]
+    } else {
+        std.num.max<u32>(shown[0u64], 1u32).to_f32()
+    }
+    let vp_h = if surf.tree.viewport.size[1u64] > 0.0f32 {
+        surf.tree.viewport.size[1u64]
+    } else {
+        std.num.max<u32>(shown[1u64], 1u32).to_f32()
+    }
+    for i in 0u64..panels.len() {
+        let tid = panels[i].0
+        let wid = panels[i].1
+        let node_idx: Option<u64> = surf.tree.lookup.get_cloned(wid)
+        if node_idx is .None {
+            for ni in 0u64..surf.tree.nodes.len() {
+                let attr_match = match surf.tree.nodes[ni].attr("videoTrack") {
+                    .Some(vt) => vt == tid
+                    .None => false
+                }
+                if surf.tree.nodes[ni].id == wid || attr_match {
+                    node_idx = .Some(ni)
+                    break
+                }
+            }
+        }
+        let .Some(ni) = node_idx else { continue }
+        if ni >= surf.tree.nodes.len() { continue }
+        let node = surf.tree.nodes[ni]
+        if !node.visible { continue }
+        let nx = pe_math.f32_clamp(node.bounds.x / vp_w, 0.0f32, 1.0f32)
+        let ny = pe_math.f32_clamp(node.bounds.y / vp_h, 0.0f32, 1.0f32)
+        let nw = pe_math.f32_clamp(node.bounds.width / vp_w, 0.0f32, 1.0f32 - nx)
+        let nh = pe_math.f32_clamp(node.bounds.height / vp_h, 0.0f32, 1.0f32 - ny)
+        if nw > 0.0f32 && nh > 0.0f32 {
+            out.push((wid.clone(), [nx, ny, nw, nh]))
+        }
+    }
+    out
+}
+
 /// Both paths draw exactly the same per-eye batches. Only explicit layer
 /// capture requests a transparent result when no visible quads survive.
 priv fn WebScenePainter.encode_layer(
@@ -1814,12 +1946,28 @@ priv fn WebScenePainter.encode_layer(
     let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
     let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
     defer { ui.atlas = .Some(move atlas) }
-    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() { return .Ok(0u32) }
+    let video_rects = match sp.video_registry {
+        .Some(reg) => web_resolve_ui_video_rects(reg, surf, sp.shown)
+        .None => Vec.new<(str, [f32; 4])>()
+    }
+    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() && video_rects.is_empty() { return .Ok(0u32) }
     sp.ensure_ui_layer(sp.shown[0u64], sp.shown[1u64])?
     let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
-    pe_render.encode_interface_views(
+    let n = pe_render.encode_interface_views(
         mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, sp.shown, views.view_of(), headset, capture,
-    )
+    )?
+    if !video_rects.is_empty() {
+        if std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+            let reg = move reg_in
+            let ov = pe_render.UiOverlayView.screen_default(sp.shown[0u64], sp.shown[1u64], 0u32)
+            let vc_res = try pe_render.encode_ui_video_panels(
+                mut reg, mut sp.keeper, mut enc, view.id, ov, video_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
+            )
+            sp.video_registry = .Some(move reg)
+            if vc_res is .Ok(vc) { n += vc }
+        }
+    }
+    .Ok(n)
 }
 
 priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) -> Result<(), str> {
@@ -2314,6 +2462,16 @@ fn WebScenePainter.prepare_picture(
     }
 
     let base_lens = interpolate_lens(game.run.state.play.previous_camera, game.run.state.play.camera, alpha)
+    let cinema_rig_active = false
+    if !has_custom_cam && !offline {
+        if web_cinema_rig_camera(game.run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+            base_lens.eye = c_eye
+            base_lens.target = c_target
+            base_lens.fov = c_fov
+            base_lens.roll = c_roll
+            cinema_rig_active = true
+        }
+    }
     if has_custom_cam || offline {
         fov_ovr = .Some(fov_ovr ?? 49.0f32)
         roll_ovr = .Some(roll_ovr ?? 0.0f32)
@@ -2452,7 +2610,7 @@ fn WebScenePainter.prepare_picture(
         && (match roll_ovr { .Some(v) => std.f32.abs(v - base_lens.roll) <= 1.0e-4f32, .None => true })
     )
 
-    if offline || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
+    if offline || cinema_rig_active || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
     sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha)?
     if settle_ovr {
         let fresh_scene = sp.scene_frames == 0u32 && !sp.settled_any
@@ -4336,4 +4494,83 @@ test "W9-R1 web: open options propagate Subgroups & Bindless to Keeper and grade
     write_web_grade_json(mut jw, parsed)
     let emitted = jw.finish()
     assert emitted.contains("\"agxPunchy\"") && emitted.contains("\"lensOptics\"") && emitted.contains("\"colorLut\"")
+}
+
+test "w12c6_web_cinema_rig_drives_rendered_camera" {
+    let world_json = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12c6-web-cin",
+        "name": "W12C6 Web Cinema",
+        "scene": "main",
+        "seed": 53,
+        "tickLimit": 600,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } },
+        "pluginConfigs": { "cinema": { "enabled": true } }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "components": {
+              "Transform": { "translation": [-6, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 1, 0], "fov": 50 },
+              "PluginData": {
+                "cinema.CameraRig": {
+                  "kind": "dolly",
+                  "name": "web_live_dolly",
+                  "durationSec": 2.0,
+                  "lookTarget": [0, 1, 0],
+                  "rail": {
+                    "mode": "catmullRom",
+                    "waypoints": [
+                      { "position": [-6, 3, 8], "bankDeg": 15.0 },
+                      { "position": [6, 3, 8], "bankDeg": 15.0 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "scripts": {
+        "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+      }
+    }"##
+    let .Ok(game) = WebGameSession.open_boxed(world_json, []) else { assert false; return }
+    {
+        let gl = game.view_of_mut()
+        assert gl[0u64].run.step_n(30u32) is .Ok(30u32)
+    }
+    let .Some((c_eye, c_target, c_fov, c_roll)) = web_cinema_rig_camera(game.view_of()[0u64].run.plugins) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(c_eye[0u64] - game.view_of()[0u64].run.state.play.camera.eye[0u64]) > 1.0f32
+
+    let empty_b: [u8; 0] = []
+    let .Ok((spb, _)) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        320u32, 180u32, 320u32, 180u32, false, 0u32, 0u64, false, "{}",
+    ) else {
+        assert false
+        return
+    }
+    let ui = WebUiSession.new(320u32, 180u32)
+    let spl = spb.view_of_mut()
+    assert spl[0u64].draw_frame(game.view_of()[0u64], mut ui, 0.0f32, "{}") is .Ok(_)
+    let lens = spl[0u64].running.view_of()[0u64].picture.lens
+    assert std.f32.abs(lens.eye.x - c_eye[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.y - c_eye[1u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.z - c_eye[2u64]) < 1e-4f32
+    assert std.f32.abs(lens.target.x - c_target[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.fov - c_fov) < 1e-4f32
+    assert std.f32.abs(lens.roll - c_roll) < 1e-4f32
 }

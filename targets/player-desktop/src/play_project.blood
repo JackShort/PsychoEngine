@@ -1694,8 +1694,117 @@ fn heard_from_view(mut slot: DesktopViewValue, a: world.Arcade) -> sound.SoundSc
     heard_with_hud(a, slot.value)
 }
 
-/// Live desktop multiplayer client rollback predictor + 48 kHz Opus Spatial VOIP bridge.
-/// Lives strictly outside `world.SimState` so VOIP audio never enters deterministic digests!
+/// Parses `"127.0.0.1:4433"`, `"localhost:4433"`, or `"https://127.0.0.1:4433/room"` into `(PeNetAddr, sni)`.
+pub fn parse_desktop_net_host(raw: str) -> Option<(pe.ffi.net_tls.PeNetAddr, str)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let schemes: [str; 5] = ["https://", "http://", "quic://", "wss://", "ws://"]
+    for si in 0u64..5u64 {
+        let sc = schemes[si]
+        if s.starts_with(sc) {
+            let bs: [u8] = s
+            s = std.text.from_utf8_lossy(bs[sc.len()..bs.len()])
+            break
+        }
+    }
+    let bs2: [u8] = s
+    let slash_pos = bs2.len()
+    for i in 0u64..bs2.len() {
+        if bs2[i] == 47u8 || bs2[i] == 63u8 { slash_pos = i; break }
+    }
+    let authority = std.text.from_utf8_lossy(bs2[0u64..slash_pos])
+    let ab: [u8] = authority
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..ab.len() {
+        if ab[i] == 58u8 { colon_pos = .Some(i) }
+    }
+    let (host, port): (str, u16) = match colon_pos {
+        .Some(ci) => {
+            let h = std.text.from_utf8_lossy(ab[0u64..ci])
+            let ps = std.text.from_utf8_lossy(ab[(ci + 1u64)..ab.len()])
+            let p_u64 = parse_u64_ascii(ps) ?? 0u64
+            if p_u64 == 0u64 || p_u64 > 65535u64 { return .None }
+            (h, p_u64.to_u16())
+        }
+        .None => (authority.clone(), 4433u16)
+    }
+    if host.is_empty() { return .None }
+    let sni = host.clone()
+    let ip_str = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let parts = ip_str.split(".")
+    if parts.len() != 4u64 { return .None }
+    let ip: [u8; 16] = [0u8; 16]
+    for i in 0u64..4u64 {
+        let .Some(oct) = parse_u64_ascii(parts[i]) else { return .None }
+        if oct > 255u64 { return .None }
+        ip[i] = oct.to_u8()
+    }
+    .Some((
+        pe.ffi.net_tls.PeNetAddr {
+            ip
+            port
+            family: pe.ffi.net_tls.NET_FAMILY_IPV4
+            scope_id: 0u32
+        },
+        move sni,
+    ))
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    let bs: [u8] = s.trim()
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Resolves an opt-in desktop multiplayer host target from `PE_NET_HOST` (plus `PE_NET_SEAT`,
+/// `PE_NET_ENTITY`) or `project.game.play.network` JSON (`host`/`url`/`addr`/`server`, `seat`, `entity`, `rollback`).
+pub fn desktop_multiplayer_target(project: world.Project) -> Option<(str, u16, str, pe_network.WorldRollbackConfig)> needs { std.sys.Env } {
+    let cfg = pe_network.WorldRollbackConfig.default()
+    let host = ""
+    let seat: u16 = 0u16
+    let entity = ""
+    if project.game.play is .Some(play) && play.network_json is .Some(nj) {
+        if (try std.json.Value.parse(nj)) is .Ok(v) && v.is_object() {
+            cfg = pe_network.WorldRollbackConfig.from_json(v)
+            let keys: [str; 4] = ["host", "url", "addr", "server"]
+            for ki in 0u64..4u64 {
+                if v.get_view(keys[ki]) is .Some(.Str { value }) && !value.trim().is_empty() {
+                    host = value.trim()
+                    break
+                }
+            }
+            if v.get_view("seat") is .Some(sv) && sv.as_u64() is .Some(sn) {
+                seat = std.num.min<u64>(sn, 65534u64).to_u16()
+            }
+            if v.get_view("entity") is .Some(.Str { value }) && !value.is_empty() {
+                entity = value.clone()
+            }
+        }
+    }
+    if std.sys.Env.var("PE_NET_HOST") is .Some(eh) && !eh.trim().is_empty() {
+        host = eh.trim()
+    }
+    if std.sys.Env.var("PE_NET_SEAT") is .Some(es) {
+        if parse_u64_ascii(es) is .Some(sn) {
+            seat = std.num.min<u64>(sn, 65534u64).to_u16()
+        }
+    }
+    if std.sys.Env.var("PE_NET_ENTITY") is .Some(ee) && !ee.trim().is_empty() {
+        entity = ee.trim()
+    }
+    if host.is_empty() { return .None }
+    .Some((move host, seat, move entity, cfg))
+}
+
+/// Live desktop multiplayer client rollback predictor + RFC 9221 QUIC / `NetSession` transport
+/// + 48 kHz Opus Spatial VOIP bridge.
+/// Lives strictly outside `world.SimState` so network/VOIP transport never enters deterministic digests!
 pub struct DesktopMultiplayerClient {
     pub seat_id: u16
     pub entity_id: str
@@ -1705,6 +1814,21 @@ pub struct DesktopMultiplayerClient {
     pub opus_enc: Option<pe.ffi.net_tls.OpusEncoder>
     pub opus_dec: Option<pe.ffi.net_tls.OpusDecoder>
     pub last_reconcile: Option<pe_network.RollbackReconcileResult>
+    pub host_addr: str = ""
+    pub sni: str = "localhost"
+    pub quic: Option<pe.ffi.net_tls.QuicEndpoint> = .None
+    pub conn_id: u64 = 0u64
+    pub net_session: pe_network.NetSession = pe_network.NetSession.new()
+    pub net_id_names: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    pub connected: bool = false
+    pub packets_sent: u64 = 0u64
+    pub packets_recv: u64 = 0u64
+    pub authority_frames_reconciled: u64 = 0u64
+    pub voip_packets_sent: u64 = 0u64
+    pub voip_packets_recv: u64 = 0u64
+    pub pending_outbound: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    pub pending_mic_pcm: Vec<f32> = Vec.new<f32>()
+    pub last_net_error: str = ""
 }
 
 pub fn DesktopMultiplayerClient.new(
@@ -1714,6 +1838,10 @@ pub fn DesktopMultiplayerClient.new(
 ) -> DesktopMultiplayerClient needs { pe.ffi.net_tls.NetTlsRaw } {
     let enc_opt = pe.ffi.net_tls.OpusEncoder.default_voip().ok()
     let dec_opt = pe.ffi.net_tls.OpusDecoder.default_voip().ok()
+    let ns_cfg = std.json.object()
+    ns_cfg.push("seat", interface.j_u64(seat_id.to_u64()))
+    ns_cfg.push("fullRollback", interface.j_bool(true))
+    ns_cfg.push("voip", interface.j_bool(true))
     DesktopMultiplayerClient {
         seat_id
         entity_id: entity_id.clone()
@@ -1723,10 +1851,16 @@ pub fn DesktopMultiplayerClient.new(
         opus_enc: move enc_opt
         opus_dec: move dec_opt
         last_reconcile: .None
+        net_session: pe_network.NetSession.with_config(ns_cfg.finish())
     }
 }
 
 pub fn DesktopMultiplayerClient.destroy(mut c: DesktopMultiplayerClient) needs { pe.ffi.net_tls.NetTlsRaw } {
+    if std.mem.replace(mut c.quic, .None) is .Some(ep) { ep.close() }
+    c.conn_id = 0u64
+    c.connected = false
+    c.pending_outbound.clear()
+    c.pending_mic_pcm.clear()
     if std.mem.replace(mut c.opus_enc, .None) is .Some(enc) { enc.destroy() }
     if std.mem.replace(mut c.opus_dec, .None) is .Some(dec) { dec.destroy() }
 }
@@ -2164,7 +2298,20 @@ pub fn PlaySession.phase_now(s: PlaySession) -> sound.SoundPhase {
 
 pub fn PlaySession.camera_json(s: PlaySession) -> str {
     let .Some(r) = s.run else { return "null" }
-    let cam = s.listener_lens() ?? r.state.play.camera
+    let cam = match s.listener_lens() {
+        .Some(l) => l
+        .None => {
+            let base = r.state.play.camera
+            if desktop_cinema_rig_camera(r.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+                base.eye = c_eye
+                base.target = c_target
+                base.fov = c_fov
+                base.roll = c_roll
+                base.arm = .None
+            }
+            base
+        }
+    }
     let jb = world.JsonBuf.with_capacity(256u64)
     world.push_lens_json(mut jb, cam)
     jb.into_str()
@@ -2393,6 +2540,13 @@ fn PlaySession.hear_committed(
     if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
         scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
         if s.view_camera is .Some(_) { scene_audio.listener_cut = viewpoint.cut }
+    } else if desktop_cinema_rig_camera(run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+        let rig_lens = run.state.play.camera
+        rig_lens.eye = c_eye
+        rig_lens.target = c_target
+        rig_lens.fov = c_fov
+        rig_lens.roll = c_roll
+        scene_audio.ear = .Some(listener_ear(rig_lens, sound_origin(run.state.play)))
     }
     if !run.plugins.slots.is_empty() {
         if run.plugins.slots[0u64].audio is .Some(acow) {
@@ -2428,8 +2582,364 @@ pub fn PlaySession.enable_multiplayer_client(
     .Ok(())
 }
 
-/// Predicts one deterministic client tick via `WorldRollbackPredictor.predict_tick` and feeds
-/// live audio + RayAcoustics into `speaker`.
+/// Opens a live RFC 9221 `QuicEndpoint` + `NetSession` multiplayer transport to `host_addr`,
+/// mounts `DesktopMultiplayerClient` (`WorldRollbackPredictor` + 48 kHz Opus Spatial VOIP) via
+/// `enable_multiplayer_client`, and initiates the non-blocking QUIC handshake!
+pub fn PlaySession.connect_multiplayer(
+    mut s: PlaySession,
+    host_addr: str,
+    seat: u16,
+    mut speaker: SoundOutput,
+    entity_id: str = "",
+    config: pe_network.WorldRollbackConfig = pe_network.WorldRollbackConfig.default(),
+) -> Result<(), str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+    let .Some((remote_addr, sni)) = parse_desktop_net_host(host_addr) else {
+        return .Err("Invalid multiplayer host address '${host_addr}'")
+    }
+    let is_loopback = remote_addr.ip[0u64] == 127u8
+    let bind_ip: [u8; 16] = if is_loopback {
+        [127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    } else {
+        [0u8; 16]
+    }
+    let bind_addr = pe.ffi.net_tls.PeNetAddr {
+        ip: bind_ip
+        port: 0u16
+        family: pe.ffi.net_tls.NET_FAMILY_IPV4
+        scope_id: 0u32
+    }
+    let ep = pe.ffi.net_tls.QuicEndpoint.open_client(bind_addr, "h3", 1200u32, 0u32)?
+    let conn_id = match ep.connect(remote_addr, sni) {
+        .Ok(cid) => cid
+        .Err(why) => {
+            ep.close()
+            return .Err(why)
+        }
+    }
+    let _ = ep.poll(16u32)
+    let eff_entity = if !entity_id.is_empty() { entity_id.clone() } else { "seat_${seat}" }
+    if s.enable_multiplayer_client(seat, eff_entity, config, mut speaker) is .Err(why) {
+        ep.close()
+        return .Err(why)
+    }
+    if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+        mp.host_addr = host_addr.clone()
+        mp.sni = move sni
+        mp.quic = .Some(move ep)
+        mp.conn_id = conn_id
+        mp.connected = true
+        let hello = "{\"type\":\"hello\",\"seat\":${seat},\"entity\":\"${mp.entity_id}\"}"
+        let hb: [u8] = hello
+        let hvec = Vec.with_capacity<u8>(hb.len())
+        hvec.push_bytes(hb)
+        mp.pending_outbound.push(move hvec)
+        s.multiplayer = .Some(move mp)
+    }
+    .Ok(())
+}
+
+/// Queues captured 48 kHz mono microphone PCM samples to be encoded via `push_voip_mic_pcm`
+/// and transmitted over the live multiplayer QUIC transport on the next transport pump!
+pub fn PlaySession.queue_voip_mic_pcm(mut s: PlaySession, pcm: [f32]) -> bool {
+    let .Some(mp) = std.mem.replace(mut s.multiplayer, .None) else { return false }
+    for i in 0u64..pcm.len() { mp.pending_mic_pcm.push(pcm[i]) }
+    s.multiplayer = .Some(move mp)
+    true
+}
+
+priv fn desktop_encode_mp_input_wire(seq: u64, tick: u32, seat_id: u16, input_json: str) -> Vec<u8> {
+    let clean = if input_json.trim().is_empty() { "{}" } else { input_json }
+    let txt = "{\"type\":\"input\",\"seq\":${seq},\"tick\":${tick},\"seat\":${seat_id},\"input\":${clean}}"
+    let bs: [u8] = txt
+    let out = Vec.with_capacity<u8>(bs.len())
+    out.push_bytes(bs)
+    out
+}
+
+priv fn desktop_parse_authority_json(
+    v: std.json.Value,
+    default_seat: u8,
+) -> Option<pe_network.ServerAuthorityFrame<pe_stock.DesktopPluginSet>> {
+    if !v.is_object() { return .None }
+    let tick_u64 = match v.get_view("tick") {
+        .Some(tv) => tv.as_u64() ?? 0u64
+        .None => match v.get_view("serverTick") {
+            .Some(tv) => tv.as_u64() ?? 0u64
+            .None => return .None
+        }
+    }
+    let ack_seq = match v.get_view("ackSeq") {
+        .Some(av) => av.as_u64() ?? 0u64
+        .None => match v.get_view("ack") {
+            .Some(av) => av.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let digest = match v.get_view("digest") {
+        .Some(.Str { value }) => value.clone()
+        _ => match v.get_view("serverDigest") {
+            .Some(.Str { value }) => value.clone()
+            _ => ""
+        }
+    }
+    let poses = pe_codec.SortedMap.new<pe_network.ActorPose>()
+    if v.get_view("poses") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let pv = values[i]
+            if !pv.is_object() { continue }
+            let at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            if pv.get_view("at") is .Some(.List { items }) && items.len() >= 3u64 {
+                at[0u64] = (items[0u64].as_f64() ?? 0.0).to_f32()
+                at[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
+                at[2u64] = (items[2u64].as_f64() ?? 0.0).to_f32()
+            }
+            let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            if pv.get_view("rotation") is .Some(.List { items }) && items.len() >= 4u64 {
+                rot[0u64] = (items[0u64].as_f64() ?? 0.0).to_f32()
+                rot[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
+                rot[2u64] = (items[2u64].as_f64() ?? 0.0).to_f32()
+                rot[3u64] = (items[3u64].as_f64() ?? 1.0).to_f32()
+            }
+            let _ = poses.insert(keys[i].clone(), pe_network.ActorPose { at, rotation: rot })
+        }
+    }
+    let remote_cmds = match v.get_view("remoteCommands") {
+        .Some(rv) => pe_network.parse_world_commands_json(rv, tick_u64.to_u32(), default_seat, "remote")
+        .None => Vec.new<world.Command>()
+    }
+    .Some(pe_network.ServerAuthorityFrame.from_digest_and_poses<pe_stock.DesktopPluginSet>(
+        tick_u64.to_u32(), ack_seq, digest, move poses, move remote_cmds,
+    ))
+}
+
+priv fn desktop_authority_from_binary_delta(
+    frame: pe_network.BinaryDeltaFrame,
+    mut names: pe_codec.SortedMap<str>,
+) -> pe_network.ServerAuthorityFrame<pe_stock.DesktopPluginSet> {
+    for ni in 0u64..frame.names.len() {
+        let nb = frame.names[ni]
+        let _ = names.insert("${nb.net_id}", nb.name.clone())
+    }
+    let poses = pe_codec.SortedMap.new<pe_network.ActorPose>()
+    for ei in 0u64..frame.entities.len() {
+        let ent = frame.entities[ei]
+        let eid = match names.get_cloned("${ent.net_id}") {
+            .Some(nm) => nm
+            .None => "net_${ent.net_id}"
+        }
+        let at = pe_network.dequantize_pos(ent.pos)
+        let rot = pe_network.unpack_quat_smallest_three(ent.rot)
+        let _ = poses.insert(move eid, pe_network.ActorPose { at, rotation: rot })
+    }
+    let eff_tick = if frame.to_tick > 0u32 { frame.to_tick } else { frame.server_tick }
+    let eff_ack = match frame.ack_seq {
+        .Some(a) => a.to_u64()
+        .None => frame.ack.to_u64()
+    }
+    pe_network.ServerAuthorityFrame.from_digest_and_poses<pe_stock.DesktopPluginSet>(
+        eff_tick, eff_ack, frame.digest.clone(), move poses, Vec.new<world.Command>(),
+    )
+}
+
+priv fn PlaySession.resolve_voip_seat_pos(s: PlaySession, seat_id: u16) -> [f32; 3] {
+    let .Some(r) = s.run else { return [0.0f32, 0.0f32, 0.0f32] }
+    let candidates: [str; 2] = ["seat_${seat_id}", "player_${seat_id}"]
+    for i in 0u64..2u64 {
+        if r.state.play.poses.get_view(candidates[i]) is .Some(p) {
+            return p.at.translation
+        }
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn PlaySession.handle_multiplayer_payload(
+    mut s: PlaySession,
+    raw: [u8],
+    arrival_ms: u32,
+    mut speaker: SoundOutput,
+) -> bool needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+    if raw.is_empty() { return false }
+    // 1. ChannelFrame wrapper (0xC1): unwrap inner payload recursively.
+    if raw[0u64] == 0xC1u8 {
+        if (try pe_network.decode_channel_frame(raw)) is .Ok(cf) {
+            return s.handle_multiplayer_payload(cf.payload.view_of(), arrival_ms, mut speaker)
+        }
+        return false
+    }
+    // 2. Spatial VOIP wire packet ("VOIP" magic): decode Opus/ADPCM & mix into speaker!
+    if raw.len() >= 16u64
+        && raw[0u64] == pe_network.VOIP_MAGIC_0
+        && raw[1u64] == pe_network.VOIP_MAGIC_1
+        && raw[2u64] == pe_network.VOIP_MAGIC_2
+        && raw[3u64] == pe_network.VOIP_MAGIC_3
+    {
+        let seat_id = raw[4u64].to_u16() | (raw[5u64].to_u16() << 8u16)
+        let pos = s.resolve_voip_seat_pos(seat_id)
+        if s.receive_voip_wire_to_speaker(raw, arrival_ms, pos, mut speaker) is .Ok(ok) {
+            if ok {
+                if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                    mp.voip_packets_recv += 1u64
+                    s.multiplayer = .Some(move mp)
+                }
+            }
+            return ok
+        }
+        return false
+    }
+    // 3. BinaryDeltaFrame (0xB1): decode authoritative poses & reconcile rollback predictor!
+    if raw[0u64] == pe_network.BINARY_MAGIC {
+        if (try pe_network.decode_delta(raw)) is .Ok(df) {
+            let auth_opt: Option<pe_network.ServerAuthorityFrame<pe_stock.DesktopPluginSet>> = .None
+            if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                auth_opt = .Some(desktop_authority_from_binary_delta(df, mut mp.net_id_names))
+                s.multiplayer = .Some(move mp)
+            }
+            if move auth_opt is .Some(auth) {
+                if s.reconcile_multiplayer_authority(move auth) is .Ok(_) {
+                    if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                        mp.authority_frames_reconciled += 1u64
+                        s.multiplayer = .Some(move mp)
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // 4. JSON authority / NetSession message (`{...}`).
+    if raw[0u64] == 123u8 {
+        let text = std.text.from_utf8_lossy(raw)
+        if (try std.json.Value.parse(text)) is .Ok(v) && v.is_object() {
+            let kind = match v.get_view("type") { .Some(.Str { value }) => value.clone(), _ => "" }
+            if kind == "authority" || v.get_view("digest") is .Some(_) || v.get_view("serverDigest") is .Some(_) || v.get_view("poses") is .Some(_) {
+                let seat_u8 = match s.multiplayer { .Some(mp) => mp.seat_id.to_u8(), .None => 0u8 }
+                if desktop_parse_authority_json(v, seat_u8) is .Some(auth) {
+                    if s.reconcile_multiplayer_authority(move auth) is .Ok(_) {
+                        if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                            mp.authority_frames_reconciled += 1u64
+                            s.multiplayer = .Some(move mp)
+                        }
+                        return true
+                    }
+                }
+            } else if kind == "voip_pose" {
+                if v.get_view("seat") is .Some(sv) && sv.as_u64() is .Some(sid) {
+                    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    if v.get_view("pos") is .Some(.List { items }) && items.len() >= 3u64 {
+                        pos[0u64] = (items[0u64].as_f64() ?? 0.0).to_f32()
+                        pos[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
+                        pos[2u64] = (items[2u64].as_f64() ?? 0.0).to_f32()
+                    }
+                    let gain = match v.get_view("gain") { .Some(g) => (g.as_f64() ?? 1.0).to_f32(), .None => 1.0f32 }
+                    let muted = match v.get_view("muted") { .Some(.Bool { value }) => value, _ => false }
+                    speaker.set_voip_seat_pose(sid.to_u16(), pos, gain, muted)
+                    return true
+                }
+            } else if !kind.is_empty() {
+                if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                    let _ = mp.net_session.command(kind, v)
+                    s.multiplayer = .Some(move mp)
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pumps the live desktop QUIC multiplayer transport once per frame:
+/// 1. Polls `QuicEndpoint` events,
+/// 2. Sends queued local predicted input datagrams,
+/// 3. Encodes & transmits queued 48 kHz microphone PCM via `push_voip_mic_pcm`,
+/// 4. Receives inbound authoritative snapshots -> `reconcile_multiplayer_authority` and
+///    inbound VOIP packets -> `receive_voip_wire_to_speaker`!
+pub fn PlaySession.pump_multiplayer_transport(
+    mut s: PlaySession,
+    mut speaker: SoundOutput,
+    now_ms: u32,
+) -> Result<u32, str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+    if s.multiplayer is .None { return .Ok(0u32) }
+
+    // 1. Drain complete 960-sample (20 ms @ 48 kHz) mic frames through `push_voip_mic_pcm`.
+    let mic_frames = Vec.new<Vec<f32>>()
+    if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+        while mp.pending_mic_pcm.len() >= pe_network.VOIP_FRAME_SAMPLES {
+            let chunk = Vec.with_capacity<f32>(pe_network.VOIP_FRAME_SAMPLES)
+            for i in 0u64..pe_network.VOIP_FRAME_SAMPLES { chunk.push(mp.pending_mic_pcm[i]) }
+            let rem_n = mp.pending_mic_pcm.len() - pe_network.VOIP_FRAME_SAMPLES
+            let rem = Vec.with_capacity<f32>(rem_n)
+            for i in pe_network.VOIP_FRAME_SAMPLES..mp.pending_mic_pcm.len() { rem.push(mp.pending_mic_pcm[i]) }
+            mp.pending_mic_pcm = move rem
+            mic_frames.push(move chunk)
+        }
+        s.multiplayer = .Some(move mp)
+    }
+    for fi in 0u64..mic_frames.len() {
+        if s.push_voip_mic_pcm(mic_frames[fi].view_of()) is .Ok(wires) {
+            if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                for wi in 0u64..wires.len() {
+                    let w = Vec.with_capacity<u8>(wires[wi].len())
+                    w.push_bytes(wires[wi].view_of())
+                    mp.pending_outbound.push(move w)
+                    mp.voip_packets_sent += 1u64
+                }
+                s.multiplayer = .Some(move mp)
+            }
+        }
+    }
+
+    // 2. Poll QUIC endpoint, flush outbound datagrams, and collect inbound datagrams.
+    let inbound = Vec.new<Vec<u8>>()
+    if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+        if std.mem.replace(mut mp.quic, .None) is .Some(ep) {
+            let _ = ep.poll(32u32)
+            let cid = mp.conn_id
+            if cid != 0u64 && ep.stats().handshakes_completed >= 1u32 && !mp.pending_outbound.is_empty() {
+                let unsent = Vec.new<Vec<u8>>()
+                for oi in 0u64..mp.pending_outbound.len() {
+                    match ep.send_datagram(cid, mp.pending_outbound[oi].view_of()) {
+                        .Ok(_) => { mp.packets_sent += 1u64 }
+                        .Err(why) => {
+                            mp.last_net_error = why
+                            let copy = Vec.with_capacity<u8>(mp.pending_outbound[oi].len())
+                            copy.push_bytes(mp.pending_outbound[oi].view_of())
+                            unsent.push(move copy)
+                        }
+                    }
+                }
+                mp.pending_outbound = move unsent
+                let _ = ep.poll(16u32)
+            }
+            for _ in 0u32..64u32 {
+                match ep.try_recv_datagram_ex() {
+                    .Ok(.Some(rx)) => {
+                        mp.packets_recv += 1u64
+                        inbound.push(move rx.data)
+                    }
+                    .Ok(.None) => break
+                    .Err(why) => {
+                        mp.last_net_error = why
+                        break
+                    }
+                }
+            }
+            mp.quic = .Some(move ep)
+        }
+        s.multiplayer = .Some(move mp)
+    }
+
+    // 3. Process inbound authority snapshots & spatial VOIP packets!
+    let handled = 0u32
+    for ii in 0u64..inbound.len() {
+        if s.handle_multiplayer_payload(inbound[ii].view_of(), now_ms, mut speaker) {
+            handled += 1u32
+        }
+    }
+    .Ok(handled)
+}
+
+/// Predicts one deterministic client tick via `WorldRollbackPredictor.predict_tick`, queues the
+/// predicted input packet for QUIC transmission, and feeds live audio + RayAcoustics into `speaker`.
 pub fn PlaySession.predict_multiplayer_tick(
     mut s: PlaySession,
     input_json: str,
@@ -2446,7 +2956,10 @@ pub fn PlaySession.predict_multiplayer_tick(
     let cmds = Vec.with_capacity<world.Command>(1u64)
     cmds.push(world.Command.input("mp_${seq}", next_tick, mp.seat_id.to_u8(), input_json))
     let res = mp.rollback.predict_tick(mut run, seq, move cmds)
-    if res is .Ok(_) {
+    if res is .Ok(pred_tick) {
+        if mp.connected {
+            mp.pending_outbound.push(desktop_encode_mp_input_wire(seq, pred_tick, mp.seat_id, input_json))
+        }
         s.hear_committed(run, mut speaker)
     }
     s.multiplayer = .Some(move mp)
@@ -2621,7 +3134,7 @@ fn PlaySession.step_with_worker(
     let first_tick: Option<u32> = .None
 
     let offer = if s.is_playing() && s.mode!="replay" {
-        devices.offer(true, s.ui.is_menu_open(), locked)
+        devices.offer(true, s.ui.is_menu_open(), locked, false)
     } else {
         world.InputOffer { held: pe_codec.SortedMap.new<f64>(), once: pe_codec.SortedMap.new<f64>() }
     }
@@ -2632,6 +3145,7 @@ fn PlaySession.step_with_worker(
     let .Some(run) = s.run.take() else { return 0u32 }
     let events_before = run.events.len()
     let levels = run.state.play.runtime.levels is .Some(_)
+    let mp_active = s.multiplayer is .Some(_) && s.mode == "playing"
     let room = s.ticks.most(duration.to_f64() * 0.000001f64)
     let most = if levels { std.f64.clamp(30.0f64 * s.speed, 30.0f64, 240.0f64).to_u32() } else { room }
     let due = if moving && s.carry > 0i64 { (s.carry / PLAY_SECOND_NS.to_i64()).to_u32() } else { 0u32 }
@@ -2639,8 +3153,12 @@ fn PlaySession.step_with_worker(
     let began = std.perf.now_ns()
     while played < due && s.fault.is_empty() && run.state.result is .None && run.state.tick < last {
         let before = run.state.tick
+        let is_first = first_tick is .None
+        if devices.enhanced is .Some(_) && s.mode != "replay" {
+            let _ = devices.step_enhanced_from_offer(offer, before + 1u32, is_first)
+        }
         let accepted = false
-        if worker is .Some(pipe) && !s.ticks.pending.is_empty() {
+        if !mp_active && worker is .Some(pipe) && !s.ticks.pending.is_empty() {
             match s.ticks.take(pipe, mut run, played == 0u32, mut s.compiled) {
                 .Ok(done) => accepted = done
                 .Err(why) => { s.fault = why; s.ticks.forget(mut s.compiled); break }
@@ -2655,25 +3173,55 @@ fn PlaySession.step_with_worker(
             // beside the next picture. A late input starts a new batch.
             if s.ticks.beside > 0u32 || played >= most { break }
             if s.ticks.active { s.ticks.forget(mut s.compiled) }
-            s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, first_tick is .None)
-            if first_tick is .None { first_tick = .Some(before + 1u32) }
-            let start = std.perf.now_ns()
-            if s.fault.is_empty() {
-                if !s.compiled.is_empty() {
-                    if step_desktop_compiled_tick(mut run,mut s.compiled[0u64]) is .Err(why) { s.fault=why.clone() }
-                    else if run.simulation!=s.compiled[0u64].simulation {
-                        match replay_guest(s.compiled.view_of(),s.old_guests.view_of(),run) {
-                            .Ok(next) => { s.archive_guest(); s.compiled.push(move next) }
-                            .Err(why) => s.fault=why
+            if mp_active {
+                let pulse = is_first && devices.menu.pending()
+                let stamps = if is_first && devices.focused && !s.ui.is_menu_open() {
+                    devices.input.queue.subticks()
+                } else { pe_codec.SortedMap.new<f64>() }
+                let levels_json = session_input_json_with_voters(offer, is_first, voters.view_of(), multi_seat, stamps)
+                let inp_json = if pulse { devices.menu.with_levels(levels_json, offer.once) } else { move levels_json }
+                if first_tick is .None { first_tick = .Some(before + 1u32) }
+                let start = std.perf.now_ns()
+                if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
+                    let seq = mp.next_seq
+                    mp.next_seq += 1u64
+                    let cmds = Vec.with_capacity<world.Command>(1u64)
+                    cmds.push(world.Command.input("mp_${seq}", before + 1u32, mp.seat_id.to_u8(), inp_json))
+                    match mp.rollback.predict_tick(mut run, seq, move cmds) {
+                        .Ok(pred_tick) => {
+                            if mp.connected {
+                                mp.pending_outbound.push(desktop_encode_mp_input_wire(seq, pred_tick, mp.seat_id, inp_json))
+                            }
                         }
+                        .Err(why) => { s.fault = why }
                     }
-                } else {
-                    if run.step() is .Err(why) { s.fault = why.clone() }
+                    s.multiplayer = .Some(move mp)
                 }
-            }
-            if run.state.tick > before {
-                s.ticks.here += 1u32
-                s.ticks.measure(std.perf.now_ns() - start)
+                if run.state.tick > before {
+                    s.ticks.here += 1u32
+                    s.ticks.measure(std.perf.now_ns() - start)
+                }
+            } else {
+                s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, is_first)
+                if first_tick is .None { first_tick = .Some(before + 1u32) }
+                let start = std.perf.now_ns()
+                if s.fault.is_empty() {
+                    if !s.compiled.is_empty() {
+                        if step_desktop_compiled_tick(mut run,mut s.compiled[0u64]) is .Err(why) { s.fault=why.clone() }
+                        else if run.simulation!=s.compiled[0u64].simulation {
+                            match replay_guest(s.compiled.view_of(),s.old_guests.view_of(),run) {
+                                .Ok(next) => { s.archive_guest(); s.compiled.push(move next) }
+                                .Err(why) => s.fault=why
+                            }
+                        }
+                    } else {
+                        if run.step() is .Err(why) { s.fault = why.clone() }
+                    }
+                }
+                if run.state.tick > before {
+                    s.ticks.here += 1u32
+                    s.ticks.measure(std.perf.now_ns() - start)
+                }
             }
         }
         if run.state.tick > before { s.carry -= PLAY_SECOND_NS.to_i64() }
@@ -2684,7 +3232,7 @@ fn PlaySession.step_with_worker(
     if moving {
         s.ticks.waited_ms = (std.perf.now_ns() - began).to_f64() * 0.000001f64
         if !levels { s.carry = std.num.min(s.carry, (elapsed + 3u64 * PLAY_SECOND_NS).to_i64()) }
-        if !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
+        if !mp_active && !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
             let wanted = wanted_ticks(std.num.max(0i64, s.carry + elapsed.to_i64()).to_u64(), 0u64, room).to_u64()
             while s.ticks.pending.len() < wanted {
                 if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
@@ -3258,8 +3806,9 @@ priv fn DesktopVideo.feedback(mut v: DesktopVideo, frame: u32, interval_ns: u64,
     v.pacing.update(frame, memory, gpu, timestamps, v.cadence.selected)
 }
 
-priv fn LiveWindowPicture.close(move g: LiveWindowPicture) {
-    let LiveWindowPicture { stage_files, .. } = move g
+priv fn LiveWindowPicture.close(move g: LiveWindowPicture) needs { pe.ffi.wgpu.WgpuRaw } {
+    let LiveWindowPicture { keeper, scene, stage_files, .. } = move g
+    scene.close_all_videos(mut keeper)
     match move stage_files {
         .Some(sf) => LiveStageFiles.close(move sf)
         .None => {}
@@ -3887,6 +4436,12 @@ priv fn LiveWindowPicture.show(
 
     g.scene.menu = session.mode == "menu"
     if session.camera_cut {g.scene.reset_cut();session.camera_cut=false}
+    if session.run is .Some(r) {
+        let _ = g.scene.sync_arcade_videos(b.wgpu_ctx, mut g.keeper, session.root, r.state.play, r.state.tick)
+        if !g.scene.video_tracks.is_empty() {
+            let _ = g.scene.tick_and_present_videos(mut g.keeper, r.state.tick, size, g.scene.planar)
+        }
+    }
     let before=g.scene.apply_view(session.presentation_lens())
     let reduce=!g.scene.menu && interface.j_get_flag(session.ui.viewport_preferences,"reducedMotion")
     let draw=if g.scene.planar { Result<(),str>.Ok(()) } else { match session.run {
@@ -3972,6 +4527,7 @@ needs {
     pe.ffi.wgpu.MetalVramObjc,
     objc.ObjcArc,
     pe.ffi.crash.CrashRaw,
+    pe.ffi.net_tls.NetTlsRaw,
     pe_script.GameDlRaw,
     std.Unsafe,
 } {
@@ -4160,6 +4716,9 @@ needs {
     let devices = DeviceInput.new(move plan, initial_focused)
     devices.layout=layout
     let _ = devices.load_bindings(SaveFolder.new(session.data_dir), session.game_id)
+    if !project_copy.game.input_contexts.is_empty() {
+        devices.bind_enhanced_contexts(project_copy.game.input_contexts.view_of())
+    }
     let hold=MouseHold.new(devices.input.plan.cursor)
     if session.settings.cursor_preference is .Some(mode) {let _=hold.set_mode(mode)}
     let sound_mode = if cli.audio_dump is .Some(_) {
@@ -4176,6 +4735,13 @@ needs {
     }
     session.settings.apply_to(mut devices, mut speaker)
     session.begin_sound(mut speaker)
+
+    if desktop_multiplayer_target(project_copy) is .Some((mp_host, mp_seat, mp_entity, mp_cfg)) {
+        if session.connect_multiplayer(mp_host, mp_seat, mut speaker, mp_entity, mp_cfg) is .Err(why) {
+            std.sys.Stdio.eprintln("player-desktop: multiplayer connect (${mp_host}): ${why}")
+            session.ui.notice = "Multiplayer unavailable: ${why}"
+        }
+    }
 
     let tick_worker = DesktopTickWorker.start()
     let exit_code = play_until_closed_session(
@@ -4205,6 +4771,7 @@ needs {
     let win_min = (window.seen.flags & pe.ffi.sdl3.SEEN_MINIMIZED) != 0u32
     placement.keep(window.id, settled_win, window.modes.pending() is .Some(_), win_min)
     if move editor is .Some(ed) { LiveStdinEditor.close(move ed) }
+    session.close_multiplayer_client()
     if session.mode != "failure" {
         session.close(mut devices, now_end)
     }
@@ -4286,6 +4853,7 @@ needs {
     pe.ffi.wgpu.MetalVramObjc,
     objc.ObjcArc,
     pe.ffi.crash.CrashRaw,
+    pe.ffi.net_tls.NetTlsRaw,
 } {
     let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
     let times = FrameTimesTracker.new()
@@ -4631,6 +5199,10 @@ needs {
             session.step_with_worker(dt_ns, mut devices, hold.locked, mut speaker, now, .Some(worker))
         } else {
             session.step_turn(dt_ns, mut devices, hold.locked, mut speaker, now)
+        }
+        if session.multiplayer is .Some(_) {
+            let mp_now_ms = ((now - started_ns) / 1_000_000u64).to_u32()
+            let _ = session.pump_multiplayer_transport(mut speaker, mp_now_ms)
         }
         let switched_level = false
         if ticks_played > 0u32 {
@@ -5016,4 +5588,159 @@ fn PlayerUi.script_input(
         o.push("modifiers",interface.j_u64(world.Modifiers.flags(shift,ctrl,alt,meta).bits.to_u64()))
     }
     (false,.Some(o.finish()))
+}
+
+test "w12c6_desktop_play_session_enhanced_input_auto_bind_and_step" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let root = "tests/fixtures/bell-yard"
+        let read = read_folder(root)
+        let ctx_json = "[{\"id\":\"gameplay\",\"priority\":0,\"autoEnable\":true,\"actions\":[{\"name\":\"throw\",\"valueKind\":\"digital\",\"triggers\":[\"pressed\"]}],\"mappings\":[{\"action\":\"throw\",\"source\":\"throw\"}]}]"
+        let .Ok(ctx_val) = (try std.json.Value.parse(ctx_json)) else { assert false; return }
+        let issues = Vec.new<world.Issue>()
+        read.project.game.input_contexts = world.read_input_contexts(ctx_val, "game.inputContexts", mut issues)
+        assert issues.is_empty() && read.project.game.input_contexts.len() == 1u64
+
+        let proj_copy = read.project.clone_project()
+        let data_dir = "/tmp/pe-w12c6-enh-input"
+        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(data_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let session = PlaySession.open(root, read, data_dir, "w12c6-test", 1_000_000_000u64)
+        assert session.has_started()
+
+        let devices = DeviceInput.new(controls_of(proj_copy), true)
+        assert devices.bind_project_enhanced_contexts(proj_copy)
+        assert devices.enhanced is .Some(_)
+
+        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        session.begin_sound(mut speaker)
+
+        // Press Space: a 0-tick render frame must NOT advance enhanced input.
+        let one_tick_ns: u64 = 16_666_667u64
+        devices.input.key_down("Space", world.Modifiers.none())
+        let n0 = session.step_turn(0u64, mut devices, false, mut speaker, 1_005_000_000u64)
+        assert n0 == 0u32 && devices.enhanced_tick == 0u32
+
+        // Tick 1: Space pressed -> Enhanced Input evaluates tick 1 and triggers `throw`!
+        let n1 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_020_000_000u64)
+        assert n1 == 1u32 && devices.enhanced_tick == 1u32
+        let .Some(enh1) = devices.enhanced else { assert false; return }
+        let .Some(st1) = enh1.get(0u32) else { assert false; return }
+        assert st1.event("throw") == .Triggered
+
+        // Tick 2 while Space remains held: `pressed` trigger must NOT re-fire!
+        let n2 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_040_000_000u64)
+        assert n2 == 1u32 && devices.enhanced_tick == 2u32
+        let .Some(enh2) = devices.enhanced else { assert false; return }
+        let .Some(st2) = enh2.get(0u32) else { assert false; return }
+        assert st2.event("throw") == .None
+        session.close(mut devices, 1_060_000_000u64)
+    }
+}
+
+test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
+        ) else {
+            assert false
+            return
+        }
+        defer { srv.close() }
+        assert srv.local_port != 0u16
+
+        let root = "tests/fixtures/first-game"
+        let read = read_folder(root)
+        let data_dir = "/tmp/pe-w12c6-mp-quic"
+        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(data_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let session = PlaySession.open(root, read, data_dir, "w12c6-mp", 2_000_000_000u64)
+        assert session.has_started()
+
+        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        session.begin_sound(mut speaker)
+
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 1u16, mut speaker, "crate") is .Ok(())
+        defer { session.close_multiplayer_client() }
+
+        // Complete QUIC handshake and observe client's `"hello"` datagram on the server!
+        let srv_conn_id: u64 = 0u64
+        let saw_hello = false
+        for _ in 0u32..800u32 {
+            let _ = srv.poll(16u32)
+            let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
+            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                srv_conn_id = rx.conn_id
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"type\":\"hello\"") {
+                    saw_hello = true
+                    break
+                }
+            }
+        }
+        assert saw_hello && srv_conn_id != 0u64
+
+        // Predict a local multiplayer tick and queue 960 samples of 48 kHz mic PCM -> pump QUIC!
+        assert session.predict_multiplayer_tick("{}", mut speaker) is .Ok(1u32)
+        let mic: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            mic[i] = 0.35f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+        }
+        assert session.queue_voip_mic_pcm(mic)
+
+        let saw_input = false
+        let saw_voip = false
+        for _ in 0u32..400u32 {
+            let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
+            let _ = srv.poll(16u32)
+            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let d = rx.data.view_of()
+                if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
+                    saw_voip = true
+                } else if std.text.from_utf8_lossy(d).contains("\"type\":\"input\"") {
+                    saw_input = true
+                }
+            }
+            if saw_input && saw_voip { break }
+        }
+        assert saw_input && saw_voip
+
+        // Server sends back an authoritative JSON snapshot + a remote-seat spatial VOIP wire packet!
+        let auth_json = "{\"type\":\"authority\",\"tick\":1,\"ackSeq\":1,\"digest\":\"${session.digest()}\",\"poses\":{\"crate\":{\"at\":[0.0,3.95,0.0],\"rotation\":[0.0,0.0,0.0,1.0]}}}"
+        let auth_bytes: [u8] = auth_json
+        assert srv.send_datagram(srv_conn_id, auth_bytes) is .Ok(_)
+
+        let remote_cap = pe_network.VoipMicCapture.new(pe_network.VoipCaptureConfig.default(2u16))
+        let remote_pkts = remote_cap.push_sdl3_capture_pcm(mic)
+        assert !remote_pkts.is_empty()
+        let .Ok(voip_wire) = (try pe_network.encode_voip_packet(remote_pkts[0u64])) else { assert false; return }
+        assert srv.send_datagram(srv_conn_id, voip_wire.view_of()) is .Ok(_)
+
+        let reconciled_ok = false
+        let voip_rx_ok = false
+        for _ in 0u32..400u32 {
+            let _ = srv.poll(16u32)
+            let _ = session.pump_multiplayer_transport(mut speaker, 40u32)
+            if session.multiplayer is .Some(mp) {
+                reconciled_ok = mp.authority_frames_reconciled >= 1u64
+                voip_rx_ok = mp.voip_packets_recv >= 1u64
+            }
+            if reconciled_ok && voip_rx_ok { break }
+        }
+        assert reconciled_ok && voip_rx_ok
+
+        session.close_multiplayer_client()
+        assert session.multiplayer is .None
+    }
 }
