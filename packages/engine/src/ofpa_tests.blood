@@ -1,0 +1,791 @@
+/// Wave W16-2: Comprehensive unit, filesystem, 3-way merge, and adversarial security tests
+/// for World Partition OFPA (`packages/engine/src/ofpa.blood`).
+namespace engine
+
+priv fn ofpa_make_actor_json(
+    id: str,
+    name: str,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    size_x: f64,
+    size_y: f64,
+    size_z: f64,
+    color: str,
+    layers: [str],
+) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(id)
+    jb.push_raw(",\"name\":")
+    jb.push_str(name)
+    jb.push_raw(",\"tags\":[\"prop\"]")
+    if layers.len() > 0u64 {
+        jb.push_raw(",\"dataLayers\":")
+        jb.push_str_list(layers)
+    }
+    jb.push_raw(",\"components\":{\"Transform\":{\"translation\":[")
+    jb.push_f64(tx); jb.push_byte(44u8); jb.push_f64(ty); jb.push_byte(44u8); jb.push_f64(tz)
+    jb.push_raw("],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"kind\":\"box\",\"size\":[")
+    jb.push_f64(size_x); jb.push_byte(44u8); jb.push_f64(size_y); jb.push_byte(44u8); jb.push_f64(size_z)
+    jb.push_raw("],\"color\":")
+    jb.push_str(color)
+    jb.push_raw("}}}")
+    jb.into_str()
+}
+
+priv fn ofpa_wrap_scene_json(scene_name: str, actors_json: [str], extra_meta: str) -> str {
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"schema\":1,\"scene\":")
+    jb.push_str(scene_name)
+    if !extra_meta.is_empty() {
+        jb.push_byte(44u8)
+        jb.push_raw(extra_meta)
+    }
+    jb.push_raw(",\"entities\":[")
+    for i in 0u64..actors_json.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(actors_json[i])
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+priv fn ofpa_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try std.sys.Fs.read_text(path)
+    move out
+}
+
+priv fn ofpa_pad_id(prefix: str, idx: u64) -> str {
+    if idx < 10u64 { "${prefix}_000${idx}" }
+    else if idx < 100u64 { "${prefix}_00${idx}" }
+    else if idx < 1000u64 { "${prefix}_0${idx}" }
+    else { "${prefix}_${idx}" }
+}
+
+test "w16_2_ofpa_o1_dormant_zero_alloc_when_empty" {
+    provide { std.sys.SystemFs } {
+        let .Ok(ws) = OfpaWorkspace.empty("/tmp/unused-ofpa", "dormant_level", "main", 128.0) else {
+            assert false; return
+        }
+        let cells: [GridCellCoord; 1] = [GridCellCoord { x: 0i32, z: 0i32 }]
+        let empty_layers: [str; 0] = []
+        let alloc0 = std.perf.heap_allocs()
+        for _ in 0u64..500u64 {
+            let .Ok(sub) = ws.load_cells(cells, empty_layers) else { assert false; return }
+            assert sub.actors.is_empty()
+            assert sub.files_read == 0u64
+        }
+        std.test.assert_eq("dormant load_cells allocates 0 heap blocks", std.perf.heap_allocs() - alloc0, 0u64)
+        std.test.assert_eq("dormant files_read == 0", ws.last_load_files_read, 0u64)
+    }
+}
+
+test "w16_2_ofpa_sharded_layout_and_lossless_roundtrip_multi_layer_multi_cell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-roundtrip-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // Deliberately unsorted entity order, negative & positive cells, multi-layer, prefabs, recipes, custom fields
+        let actors = Vec.new<str>()
+        actors.push(ofpa_make_actor_json("zeta_beacon", "Zeta Beacon", 260.5, 12.0, -135.25, 4.0, 10.0, 4.0, "#ffaa00", ["lighting", "base"]))
+        actors.push("{\"name\":\"Alpha Hero\",\"id\":\"alpha_hero\",\"parent\":null,\"tags\":[\"player\",\"hero\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"scale\":[1.0,1.0,1.0],\"rotation\":[0.0,0.0,0.0,1.0],\"translation\":[-45.0,0.0,-10.0]},\"Body\":{\"kind\":\"dynamic\",\"mass\":72.5,\"shape\":{\"type\":\"sphere\",\"radius\":0.75}},\"PluginData\":{\"ocean.Buoyancy\":{\"drag\":0.42,\"submerged\":false}}}}")
+        actors.push("{\"id\":\"mid_shrine\",\"name\":\"Mid Shrine\",\"tags\":[],\"dataLayers\":[\"quest_01\"],\"bounds\":{\"min\":[120.0,0.0,120.0],\"max\":[136.0,18.0,136.0]},\"components\":{\"Transform\":{\"translation\":[128.0,0.0,128.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":1200.0,\"radius\":14.0}}}")
+        actors.push(ofpa_make_actor_json("case_Hero", "Case Hero", 5.0, 1.0, 5.0, 2.0, 2.0, 2.0, "#2288ff", []))
+        actors.push(ofpa_make_actor_json("case_hero", "Lower Hero", 8.0, 1.0, 5.0, 2.0, 2.0, 2.0, "#8822ff", []))
+
+        let extra_meta = "\"prefabs\":{\"pine\":{\"kind\":\"tree\",\"lod\":3}},\"instances\":{\"pine_01\":{\"prefab\":\"pine\",\"overrides\":{},\"removed\":[]}},\"recipes\":{\"cliff_01\":{\"seed\":42}},\"customExtension\":{\"author\":\"studio\",\"version\":7}"
+        let scene_json = ofpa_wrap_scene_json("highlands", actors.view_of(), extra_meta)
+
+        let layers = Vec.new<DataLayerDef>()
+        layers.push(DataLayerDef.new("base", .Activated, true, .None))
+        layers.push(DataLayerDef.new("lighting", .Loaded, true, .Some("base")))
+        layers.push(DataLayerDef.new("quest_01", .Unloaded, false, .Some("base")))
+
+        let .Ok(expected_canon) = canonicalize_scene_json(scene_json) else { assert false; return }
+        let .Ok(ws) = explode_scene_to_ofpa(root, "highlands_west", scene_json, 128.0, move layers) else {
+            assert false; return
+        }
+        std.test.assert_eq("5 actors exploded", ws.manifest.actors.len(), 5u64)
+        std.test.assert_eq("3 data layers registered", ws.manifest.data_layers.len(), 3u64)
+
+        // Verify deterministic sharded layout `__external_actors__/<level_slug>/<h0>/<h1>/<hash>.actor.json`
+        for i in 0u64..ws.manifest.actors.len() {
+            let entry = ws.manifest.actors[i]
+            let .Ok(expected_rel) = ofpa_actor_rel_path("highlands_west", entry.actor_id) else { assert false; return }
+            std.test.assert_eq("canonical sharded rel path", entry.file_rel_path, expected_rel)
+            assert entry.file_rel_path.starts_with("__external_actors__/highlands_west/")
+            assert entry.file_rel_path.ends_with(".actor.json")
+            assert (try std.sys.Fs.lstat("${root}/${entry.file_rel_path}")).is_ok()
+        }
+        // Verify case-sensitive actor IDs (`case_Hero` vs `case_hero`) map to DISTINCT files!
+        let .Ok(rel_upper) = ofpa_actor_rel_path("highlands_west", "case_Hero") else { assert false; return }
+        let .Ok(rel_lower) = ofpa_actor_rel_path("highlands_west", "case_hero") else { assert false; return }
+        assert rel_upper != rel_lower
+
+        // Verify spatial cells computed properly (negative & positive coordinates)
+        let .Some(alpha_i) = ws.manifest.find_actor_index("alpha_hero") else { assert false; return }
+        std.test.assert_eq("alpha_hero cell_x", ws.manifest.actors[alpha_i].cell_x, -1i32)
+        std.test.assert_eq("alpha_hero cell_z", ws.manifest.actors[alpha_i].cell_z, -1i32)
+        let .Some(zeta_i) = ws.manifest.find_actor_index("zeta_beacon") else { assert false; return }
+        std.test.assert_eq("zeta_beacon cell_x", ws.manifest.actors[zeta_i].cell_x, 2i32)
+        std.test.assert_eq("zeta_beacon cell_z", ws.manifest.actors[zeta_i].cell_z, -2i32)
+
+        // Lossless canonical bit-exact roundtrip via manifest AND via raw filesystem scan (independent of readdir order!)
+        let .Ok(reassembled) = reassemble_scene_from_ofpa(root) else { assert false; return }
+        std.test.assert_eq("bit-exact canonical scene roundtrip", reassembled, expected_canon)
+        std.test.assert_eq("bit-exact canonical digest", pe_codec.digest_str(reassembled), pe_codec.digest_str(expected_canon))
+
+        let .Ok(scanned) = reassemble_scene_from_ofpa_disk_scan(root) else { assert false; return }
+        std.test.assert_eq("disk-scan reassembly matches manifest reassembly bit-for-bit", scanned, expected_canon)
+
+        // Second roundtrip produces byte-identical manifest on disk (idempotency proof)
+        let root2 = "${root}_rt2"
+        let layers2 = Vec.new<DataLayerDef>()
+        layers2.push(DataLayerDef.new("quest_01", .Unloaded, false, .Some("base")))
+        layers2.push(DataLayerDef.new("base", .Activated, true, .None))
+        layers2.push(DataLayerDef.new("lighting", .Loaded, true, .Some("base")))
+        let .Ok(_) = explode_scene_to_ofpa(root2, "highlands_west", reassembled, 128.0, move layers2) else {
+            assert false; return
+        }
+        defer { let _ = try std.sys.Fs.remove_tree(root2) }
+        let .Some(m1_text) = ofpa_read_text_opt("${root}/level.ofpa.json") else { assert false; return }
+        let .Some(m2_text) = ofpa_read_text_opt("${root2}/level.ofpa.json") else { assert false; return }
+        std.test.assert_eq("idempotent level.ofpa.json byte-identical", m1_text, m2_text)
+
+        // Also roundtrip the real PsychoEngine bell-yard scene fixture if available
+        if ofpa_read_text_opt("tests/fixtures/bell-yard/scenes/main.scene.json") is .Some(bell_scene) {
+            let bell_root = "${root}_bellyard"
+            defer { let _ = try std.sys.Fs.remove_tree(bell_root) }
+            let .Ok(bell_canon) = canonicalize_scene_json(bell_scene) else { assert false; return }
+            let .Ok(_) = explode_scene_to_ofpa(bell_root, "bell_yard", bell_scene, 64.0, Vec.new<DataLayerDef>()) else {
+                assert false; return
+            }
+            let .Ok(bell_back) = reassemble_scene_from_ofpa(bell_root) else { assert false; return }
+            std.test.assert_eq("bell-yard real fixture bit-exact roundtrip", bell_back, bell_canon)
+        }
+
+        // Also verify `explode_scene_doc_to_ofpa` on a `Project.blank` in-memory `SceneDoc`
+        let blank_proj = Project.blank("ofpa-blank", "OFPA Blank")
+        let blank_root = "${root}_blank_doc"
+        defer { let _ = try std.sys.Fs.remove_tree(blank_root) }
+        let .Ok(blank_canon) = canonicalize_scene_json(blank_proj.scene.to_json()) else { assert false; return }
+        let .Ok(_) = explode_scene_doc_to_ofpa(blank_root, "blank_lvl", blank_proj.scene, 64.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        let .Ok(blank_back) = reassemble_scene_from_ofpa(blank_root) else { assert false; return }
+        std.test.assert_eq("SceneDoc OFPA roundtrip exact", blank_back, blank_canon)
+    }
+}
+
+test "w16_2_ofpa_incremental_dirty_save_200_actors_touches_only_1" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-dirty200-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let total = 200u64
+        let actors_v1 = Vec.with_capacity<str>(total)
+        let base_layers: [str; 1] = ["world_geo"]
+        for i in 0u64..total {
+            let aid = ofpa_pad_id("prop", i)
+            let x = ((i % 20u64).to_f64() - 10.0) * 32.0
+            let z = ((i / 20u64).to_f64() - 5.0) * 32.0
+            actors_v1.push(ofpa_make_actor_json(aid, aid, x, 0.0, z, 2.0, 2.0, 2.0, "#707070", base_layers))
+        }
+        let scene_v1 = ofpa_wrap_scene_json("open_field", actors_v1.view_of(), "")
+        let dls = Vec.new<DataLayerDef>()
+        dls.push(DataLayerDef.new("world_geo", .Activated, true, .None))
+
+        let .Ok(ws) = explode_scene_to_ofpa(root, "open_field", scene_v1, 128.0, move dls) else {
+            assert false; return
+        }
+        std.test.assert_eq("initial save wrote 200 actors", ws.last_save_written_actors, 200u64)
+
+        // Snapshot (mtime_ns, len, bytes_digest) of every single one of the 200 actor files on disk
+        let mtimes_before = Vec.with_capacity<i64>(total)
+        let lens_before = Vec.with_capacity<u64>(total)
+        let digests_before = Vec.with_capacity<str>(total)
+        let rels = Vec.with_capacity<str>(total)
+        for i in 0u64..total {
+            let aid = ofpa_pad_id("prop", i)
+            let .Ok(rel) = ofpa_actor_rel_path("open_field", aid) else { assert false; return }
+            let full = "${root}/${rel}"
+            let .Ok(st) = try std.sys.Fs.lstat(full) else { assert false; return }
+            let .Some(raw) = ofpa_read_text_opt(full) else { assert false; return }
+            rels.push(move rel)
+            mtimes_before.push(st.modified.ns)
+            lens_before.push(st.len)
+            digests_before.push(pe_codec.digest_str(raw))
+        }
+
+        // Edit ONLY actor #73 (`prop_0073`)
+        let target_idx = 73u64
+        let actors_v2 = Vec.with_capacity<str>(total)
+        for i in 0u64..total {
+            if i == target_idx {
+                let aid = ofpa_pad_id("prop", i)
+                actors_v2.push(ofpa_make_actor_json(aid, "Edited Hero Prop", 512.0, 4.0, 256.0, 3.5, 3.5, 3.5, "#ff3300", base_layers))
+            } else {
+                actors_v2.push(actors_v1[i].clone())
+            }
+        }
+        let scene_v2 = ofpa_wrap_scene_json("open_field", actors_v2.view_of(), "")
+
+        // Re-open workspace fresh from disk and verify dirty save STILL touches ONLY 1 of 200 actors!
+        let .Ok(ws_reopened) = OfpaWorkspace.open(root) else { assert false; return }
+        let .Ok(rep1) = ws_reopened.save_dirty_actors(scene_v2) else { assert false; return }
+        std.test.assert_eq("exactly 1 actor file written", rep1.written_actor_ids.len(), 1u64)
+        std.test.assert_eq("written actor is prop_0073", rep1.written_actor_ids[0u64], "prop_0073")
+        std.test.assert_eq("0 actors removed", rep1.removed_actor_ids.len(), 0u64)
+        std.test.assert_eq("199 actors skipped untouched", rep1.unchanged_actor_count, 199u64)
+        assert rep1.manifest_written
+
+        // Verify ALL 199 untouched files have IDENTICAL mtime_ns, len, and content digest on disk!
+        for i in 0u64..total {
+            let full = "${root}/${rels[i]}"
+            let .Ok(st) = try std.sys.Fs.lstat(full) else { assert false; return }
+            let .Some(raw) = ofpa_read_text_opt(full) else { assert false; return }
+            let dig = pe_codec.digest_str(raw)
+            if i == target_idx {
+                assert dig != digests_before[i]
+                assert raw.contains("Edited Hero Prop")
+            } else {
+                std.test.assert_eq("untouched actor mtime unchanged", st.modified.ns, mtimes_before[i])
+                std.test.assert_eq("untouched actor len unchanged", st.len, lens_before[i])
+                std.test.assert_eq("untouched actor bytes unchanged", dig, digests_before[i])
+            }
+        }
+
+        // Re-saving identical scene writes 0 actor files AND skips manifest write!
+        let .Ok(rep_noop) = ws_reopened.save_dirty_actors(scene_v2) else { assert false; return }
+        std.test.assert_eq("noop save writes 0 actors", rep_noop.written_actor_ids.len(), 0u64)
+        std.test.assert_eq("noop save removes 0 actors", rep_noop.removed_actor_ids.len(), 0u64)
+        std.test.assert_eq("noop save skips all 200", rep_noop.unchanged_actor_count, 200u64)
+        assert !rep_noop.manifest_written
+
+        // Delete prop_0005 and add prop_new -> writes 1, removes 1, leaves 199 untouched
+        let actors_v3 = Vec.with_capacity<str>(total)
+        for i in 0u64..total {
+            if i == 5u64 { continue }
+            actors_v3.push(actors_v2[i].clone())
+        }
+        actors_v3.push(ofpa_make_actor_json("prop_new", "Brand New", 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, "#00ff88", base_layers))
+        let scene_v3 = ofpa_wrap_scene_json("open_field", actors_v3.view_of(), "")
+
+        let .Ok(rep3) = ws_reopened.save_dirty_actors(scene_v3) else { assert false; return }
+        std.test.assert_eq("v3 wrote 1 actor", rep3.written_actor_ids.len(), 1u64)
+        std.test.assert_eq("v3 wrote prop_new", rep3.written_actor_ids[0u64], "prop_new")
+        std.test.assert_eq("v3 removed 1 actor", rep3.removed_actor_ids.len(), 1u64)
+        std.test.assert_eq("v3 removed prop_0005", rep3.removed_actor_ids[0u64], "prop_0005")
+        std.test.assert_eq("v3 skipped 199 actors", rep3.unchanged_actor_count, 199u64)
+        assert (try std.sys.Fs.lstat("${root}/${rels[5u64]}")).is_err()
+
+        let .Ok(expected_v3) = canonicalize_scene_json(scene_v3) else { assert false; return }
+        let .Ok(back_v3) = reassemble_scene_from_ofpa(root) else { assert false; return }
+        std.test.assert_eq("v3 reassembly exact", back_v3, expected_v3)
+    }
+}
+
+test "w16_2_ofpa_spatial_cell_and_data_layer_selective_load" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-selective-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let actors = Vec.new<str>()
+        // Cell (0,0) persistent base (no data layer)
+        actors.push(ofpa_make_actor_json("c00_persistent", "Persistent", 10.0, 0.0, 10.0, 2.0, 2.0, 2.0, "#aaaaaa", []))
+        // Cell (0,0) env_day (Activated)
+        actors.push(ofpa_make_actor_json("c00_day_tree", "Day Tree", 20.0, 0.0, 30.0, 4.0, 8.0, 4.0, "#228833", ["env_day"]))
+        // Cell (0,0) env_night (Loaded, not always requested)
+        actors.push(ofpa_make_actor_json("c00_night_lantern", "Night Lantern", 25.0, 2.0, 35.0, 1.0, 1.0, 1.0, "#ffcc66", ["env_night"]))
+        // Cell (0,0) dlc_boss (Unloaded)
+        actors.push(ofpa_make_actor_json("c00_boss", "DLC Boss", 40.0, 0.0, 40.0, 3.0, 5.0, 3.0, "#cc0000", ["dlc_boss"]))
+        // Cell (0,0) dlc_boss_fx (Activated child of Unloaded dlc_boss -> effectively Unloaded!)
+        actors.push(ofpa_make_actor_json("c00_boss_fx", "DLC Boss FX", 42.0, 1.0, 42.0, 2.0, 2.0, 2.0, "#ff00ff", ["dlc_boss_fx"]))
+        // Spanning AABB actor centered in (0,0) at x=126, size_x=12 -> [120, 132], overlapping (0,0) AND (1,0)!
+        actors.push(ofpa_make_actor_json("c00_c10_bridge", "Spanning Bridge", 126.0, 0.0, 32.0, 12.0, 2.0, 6.0, "#886644", ["env_day"]))
+        // Cell (1,0) actor
+        actors.push(ofpa_make_actor_json("c10_gate", "East Gate", 180.0, 0.0, 20.0, 4.0, 6.0, 4.0, "#555555", ["env_day"]))
+        // Cell (-1,-1) distant actor
+        actors.push(ofpa_make_actor_json("cm1m1_ruins", "SW Ruins", -80.0, 0.0, -80.0, 6.0, 6.0, 6.0, "#444444", []))
+        // Cell (2,2) distant actor
+        actors.push(ofpa_make_actor_json("c22_peak", "NE Peak", 300.0, 50.0, 300.0, 10.0, 20.0, 10.0, "#eeeeee", ["env_day"]))
+
+        let scene_json = ofpa_wrap_scene_json("partitioned_realm", actors.view_of(), "")
+        let dls = Vec.new<DataLayerDef>()
+        dls.push(DataLayerDef.new("env_day", .Activated, true, .None))
+        dls.push(DataLayerDef.new("env_night", .Loaded, true, .None))
+        dls.push(DataLayerDef.new("dlc_boss", .Unloaded, false, .None))
+        dls.push(DataLayerDef.new("dlc_boss_fx", .Activated, true, .Some("dlc_boss")))
+
+        let .Ok(_) = explode_scene_to_ofpa(root, "realm_01", scene_json, 128.0, move dls) else {
+            assert false; return
+        }
+
+        // Open fresh workspace: reads ONLY level.ofpa.json, 0 actor files eagerly loaded
+        let .Ok(ws) = OfpaWorkspace.open(root) else { assert false; return }
+        std.test.assert_eq("open loads 0 actors eagerly", ws.actors.len(), 0u64)
+        std.test.assert_eq("manifest indexes all 9 actors", ws.manifest.actors.len(), 9u64)
+
+        // Query 1: cell (0,0) requesting ["env_day", "dlc_boss", "dlc_boss_fx"]
+        // Must load ONLY: c00_persistent, c00_day_tree, c00_c10_bridge (3 files read, 6 skipped!)
+        // Must SKIP: c00_night_lantern (not requested), c00_boss (Unloaded), c00_boss_fx (parent Unloaded!),
+        //            c10_gate / cm1m1_ruins / c22_peak (different cells)
+        let q1_cells: [GridCellCoord; 1] = [GridCellCoord { x: 0i32, z: 0i32 }]
+        let q1_layers: [str; 3] = ["env_day", "dlc_boss", "dlc_boss_fx"]
+        let .Ok(sub1) = ws.load_cells(q1_cells, q1_layers) else { assert false; return }
+        std.test.assert_eq("q1 loaded 3 actors", sub1.actors.len(), 3u64)
+        std.test.assert_eq("q1 read exactly 3 files", sub1.files_read, 3u64)
+        std.test.assert_eq("q1 skipped 6 actors", sub1.actors_skipped, 6u64)
+        std.test.assert_eq("q1[0]", sub1.actors[0u64].entry.actor_id, "c00_c10_bridge")
+        std.test.assert_eq("q1[1]", sub1.actors[1u64].entry.actor_id, "c00_day_tree")
+        std.test.assert_eq("q1[2]", sub1.actors[2u64].entry.actor_id, "c00_persistent")
+
+        // Query 2: cell (1,0) requesting ["env_day"] -> picks up BOTH c10_gate AND spanning c00_c10_bridge!
+        let q2_cells: [GridCellCoord; 1] = [GridCellCoord { x: 1i32, z: 0i32 }]
+        let q2_layers: [str; 1] = ["env_day"]
+        let .Ok(sub2) = ws.load_cells(q2_cells, q2_layers) else { assert false; return }
+        std.test.assert_eq("q2 loaded 2 actors (gate + spanning bridge)", sub2.actors.len(), 2u64)
+        std.test.assert_eq("q2 read exactly 2 files", sub2.files_read, 2u64)
+        std.test.assert_eq("q2[0]", sub2.actors[0u64].entry.actor_id, "c00_c10_bridge")
+        std.test.assert_eq("q2[1]", sub2.actors[1u64].entry.actor_id, "c10_gate")
+
+        // Query 3: empty active_data_layers -> loads ONLY persistent actors with no data layer!
+        let q3_layers: [str; 0] = []
+        let .Ok(sub3) = ws.load_cells(q1_cells, q3_layers) else { assert false; return }
+        std.test.assert_eq("q3 loaded only persistent actor", sub3.actors.len(), 1u64)
+        std.test.assert_eq("q3[0]", sub3.actors[0u64].entry.actor_id, "c00_persistent")
+
+        // Query 4: Activate `dlc_boss` -> both `dlc_boss` AND child `dlc_boss_fx` now load with active layers!
+        assert ws.set_data_layer_state("dlc_boss", .Activated).is_ok()
+        let .Ok(sub4) = ws.load_cells_active_layers(q1_cells) else { assert false; return }
+        std.test.assert_eq("q4 loaded all 6 actors in (0,0)", sub4.actors.len(), 6u64)
+        std.test.assert_eq("q4 skipped 3 distant-cell actors", sub4.actors_skipped, 3u64)
+    }
+}
+
+test "w16_2_ofpa_semantic_diff_and_digest_skip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-diff-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let dir_v1 = "${root}/v1"
+        let dir_v2 = "${root}/v2"
+
+        let v1_actors = Vec.new<str>()
+        let v2_actors = Vec.new<str>()
+        // 40 completely untouched actors (must NEVER be read from disk during diff!)
+        for i in 0u64..40u64 {
+            let aid = ofpa_pad_id("static", i)
+            let a = ofpa_make_actor_json(aid, aid, i.to_f64() * 4.0, 0.0, 0.0, 1.0, 1.0, 1.0, "#777777", ["base"])
+            v1_actors.push(a.clone())
+            v2_actors.push(move a)
+        }
+        // Removed actor
+        v1_actors.push(ofpa_make_actor_json("old_barrel", "Old Barrel", 5.0, 0.0, 5.0, 1.0, 1.0, 1.0, "#553311", ["base"]))
+        // Added actor
+        v2_actors.push(ofpa_make_actor_json("new_statue", "New Statue", 15.0, 0.0, 15.0, 2.0, 5.0, 2.0, "#dddddd", ["base"]))
+        // Cell-moved actor
+        v1_actors.push(ofpa_make_actor_json("rover", "Rover", 10.0, 0.0, 10.0, 2.0, 1.5, 3.0, "#336699", ["base"]))
+        v2_actors.push(ofpa_make_actor_json("rover", "Rover", 200.0, 0.0, 150.0, 2.0, 1.5, 3.0, "#336699", ["base"]))
+        // DataLayer-changed actor
+        v1_actors.push(ofpa_make_actor_json("banner", "Banner", 30.0, 4.0, 30.0, 1.0, 3.0, 0.2, "#990000", ["base", "old_event"]))
+        v2_actors.push(ofpa_make_actor_json("banner", "Banner", 30.0, 4.0, 30.0, 1.0, 3.0, 0.2, "#990000", ["base", "winter_event"]))
+        // Component field-modified actor
+        v1_actors.push("{\"id\":\"beacon\",\"name\":\"Beacon\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,5.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":500.0,\"radius\":8.0}}}")
+        v2_actors.push("{\"id\":\"beacon\",\"name\":\"Beacon\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,5.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":1250.0,\"radius\":8.0},\"Audio\":{\"gain\":0.75}}}")
+
+        let dls1 = Vec.new<DataLayerDef>()
+        dls1.push(DataLayerDef.new("base", .Activated, true, .None))
+        dls1.push(DataLayerDef.new("old_event", .Loaded, true, .None))
+
+        let dls2 = Vec.new<DataLayerDef>()
+        dls2.push(DataLayerDef.new("base", .Activated, true, .None))
+        dls2.push(DataLayerDef.new("winter_event", .Activated, true, .None))
+
+        let .Ok(_) = explode_scene_to_ofpa(dir_v1, "diff_level", ofpa_wrap_scene_json("main", v1_actors.view_of(), ""), 128.0, move dls1) else {
+            assert false; return
+        }
+        let .Ok(_) = explode_scene_to_ofpa(dir_v2, "diff_level", ofpa_wrap_scene_json("main", v2_actors.view_of(), ""), 128.0, move dls2) else {
+            assert false; return
+        }
+
+        let .Ok(diff) = diff_ofpa_trees(dir_v1, dir_v2) else { assert false; return }
+        // Only the 3 modified-in-place actors (banner, beacon, rover) were read from disk (2 reads each = 6)!
+        // All 40 untouched actors were skipped via manifest content_digest!
+        std.test.assert_eq("diff skipped all 40 untouched actors (6 reads total)", diff.actor_files_read, 6u64)
+        std.test.assert_eq("added data layer def", diff.added_data_layer_defs.len(), 1u64)
+        std.test.assert_eq("added data layer def name", diff.added_data_layer_defs[0u64], "winter_event")
+        std.test.assert_eq("removed data layer def", diff.removed_data_layer_defs.len(), 1u64)
+        std.test.assert_eq("removed data layer def name", diff.removed_data_layer_defs[0u64], "old_event")
+
+        let saw_added = false
+        let saw_removed = false
+        let saw_cell_moved = false
+        let saw_dl_changed = false
+        let saw_lumens_diff = false
+        let saw_audio_added = false
+        for i in 0u64..diff.changes.len() {
+            match diff.changes[i] {
+                .Added { actor_id, .. } => {
+                    if actor_id == "new_statue" { saw_added = true }
+                }
+                .Removed { actor_id, .. } => {
+                    if actor_id == "old_barrel" { saw_removed = true }
+                }
+                .CellMoved { actor_id, from_cell, to_cell } => {
+                    if actor_id == "rover" {
+                        std.test.assert_eq("rover from cell", from_cell, GridCellCoord { x: 0i32, z: 0i32 })
+                        std.test.assert_eq("rover to cell", to_cell, GridCellCoord { x: 1i32, z: 1i32 })
+                        saw_cell_moved = true
+                    }
+                }
+                .DataLayerChanged { actor_id, added_layers, removed_layers } => {
+                    if actor_id == "banner" {
+                        std.test.assert_eq("banner added layer", added_layers.len(), 1u64)
+                        std.test.assert_eq("banner added winter_event", added_layers[0u64], "winter_event")
+                        std.test.assert_eq("banner removed layer", removed_layers.len(), 1u64)
+                        std.test.assert_eq("banner removed old_event", removed_layers[0u64], "old_event")
+                        saw_dl_changed = true
+                    }
+                }
+                .Modified { actor_id, field_diffs, .. } => {
+                    if actor_id == "beacon" {
+                        for j in 0u64..field_diffs.len() {
+                            let fd = field_diffs[j]
+                            if fd.component == "Light" && fd.field_path == "lumens" && fd.kind == .Modified {
+                                std.test.assert_eq("lumens before", fd.before_json, .Some("500.0"))
+                                std.test.assert_eq("lumens after", fd.after_json, .Some("1250.0"))
+                                saw_lumens_diff = true
+                            }
+                            if fd.component == "Audio" && fd.kind == .Added {
+                                saw_audio_added = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert saw_added
+        assert saw_removed
+        assert saw_cell_moved
+        assert saw_dl_changed
+        assert saw_lumens_diff
+        assert saw_audio_added
+    }
+}
+
+test "w16_2_ofpa_three_way_merge_clean_and_conflict_detection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-merge-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let dir_base = "${root}/base"
+        let dir_ours = "${root}/ours"
+        let dir_theirs = "${root}/theirs"
+        let dir_merged = "${root}/merged"
+
+        // --- Part 1: Clean 3-way merge across disjoint actors, disjoint components, and disjoint fields ---
+        let base_actors = Vec.new<str>()
+        base_actors.push(ofpa_make_actor_json("tower_north", "North Tower", 0.0, 0.0, -200.0, 8.0, 20.0, 8.0, "#666666", ["base"]))
+        base_actors.push(ofpa_make_actor_json("bridge_south", "South Bridge", 0.0, 0.0, 200.0, 20.0, 2.0, 6.0, "#886644", ["base"]))
+        base_actors.push(ofpa_make_actor_json("temp_crate", "Temp Crate", 5.0, 0.5, 5.0, 1.0, 1.0, 1.0, "#aa8855", ["base"]))
+        base_actors.push("{\"id\":\"hero_lamp\",\"name\":\"Hero Lamp\",\"tags\":[\"light\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[1.8,3.6,-1.4],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900.0,\"radius\":9.0}}}")
+        base_actors.push("{\"id\":\"shrine_bell\",\"name\":\"Shrine Bell\",\"tags\":[\"bell\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[0.0,2.35,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"kind\":\"cylinder\",\"color\":\"#d8a038\",\"roughness\":0.3,\"metallic\":0.9}}}")
+        // Actor with NO `dataLayers` and NO `PluginData` in base; both branches add disjoint ones!
+        base_actors.push("{\"id\":\"dock_buoy\",\"name\":\"Dock Buoy\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[10.0,0.0,10.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}")
+
+        // Dev A (`ours`):
+        //  - Edits `tower_north` color
+        //  - Removes `temp_crate`
+        //  - Adds `npc_scout`
+        //  - Edits `hero_lamp.components.Light.lumens` (900 -> 1500) [disjoint component from Dev B!]
+        //  - Edits `shrine_bell.components.Visual.roughness` (0.3 -> 0.15) AND adds dataLayer `quest_a` [disjoint field inside same component!]
+        //  - Adds `dataLayers: ["quest_a"]` and `PluginData["ocean.Buoyancy"]` to `dock_buoy`
+        let ours_actors = Vec.new<str>()
+        ours_actors.push(ofpa_make_actor_json("tower_north", "North Tower", 0.0, 0.0, -200.0, 8.0, 20.0, 8.0, "#445566", ["base"]))
+        ours_actors.push(ofpa_make_actor_json("bridge_south", "South Bridge", 0.0, 0.0, 200.0, 20.0, 2.0, 6.0, "#886644", ["base"]))
+        ours_actors.push(ofpa_make_actor_json("npc_scout", "Scout", 12.0, 0.0, -180.0, 1.0, 2.0, 1.0, "#22aa44", ["base"]))
+        ours_actors.push("{\"id\":\"hero_lamp\",\"name\":\"Hero Lamp\",\"tags\":[\"light\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[1.8,3.6,-1.4],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":1500.0,\"radius\":9.0}}}")
+        ours_actors.push("{\"id\":\"shrine_bell\",\"name\":\"Shrine Bell\",\"tags\":[\"bell\"],\"dataLayers\":[\"base\",\"quest_a\"],\"components\":{\"Transform\":{\"translation\":[0.0,2.35,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"kind\":\"cylinder\",\"color\":\"#d8a038\",\"roughness\":0.15,\"metallic\":0.9}}}")
+        ours_actors.push("{\"id\":\"dock_buoy\",\"name\":\"Dock Buoy\",\"tags\":[],\"dataLayers\":[\"quest_a\"],\"components\":{\"Transform\":{\"translation\":[10.0,0.0,10.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"ocean.Buoyancy\":{\"drag\":0.5}}}}")
+
+        // Dev B (`theirs`):
+        //  - Edits `bridge_south` color
+        //  - Adds `npc_smith`
+        //  - Moves `hero_lamp.components.Transform.translation` to [140.0, 3.6, -1.4] (cell (1, -1)!) [disjoint component from Dev A!]
+        //  - Edits `shrine_bell.components.Visual.color` (#d8a038 -> #ffdd66) AND adds dataLayer `audio_zone` [disjoint field inside same component!]
+        //  - Adds `dataLayers: ["audio_zone"]` and `PluginData["audio.Emitter"]` to `dock_buoy`
+        let theirs_actors = Vec.new<str>()
+        theirs_actors.push(ofpa_make_actor_json("tower_north", "North Tower", 0.0, 0.0, -200.0, 8.0, 20.0, 8.0, "#666666", ["base"]))
+        theirs_actors.push(ofpa_make_actor_json("bridge_south", "South Bridge", 0.0, 0.0, 200.0, 20.0, 2.0, 6.0, "#aa7733", ["base"]))
+        theirs_actors.push(ofpa_make_actor_json("temp_crate", "Temp Crate", 5.0, 0.5, 5.0, 1.0, 1.0, 1.0, "#aa8855", ["base"]))
+        theirs_actors.push(ofpa_make_actor_json("npc_smith", "Smith", 4.0, 0.0, 190.0, 1.0, 2.0, 1.0, "#cc6622", ["base"]))
+        theirs_actors.push("{\"id\":\"hero_lamp\",\"name\":\"Hero Lamp\",\"tags\":[\"light\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[140.0,3.6,-1.4],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900.0,\"radius\":9.0}}}")
+        theirs_actors.push("{\"id\":\"shrine_bell\",\"name\":\"Shrine Bell\",\"tags\":[\"bell\"],\"dataLayers\":[\"base\",\"audio_zone\"],\"components\":{\"Transform\":{\"translation\":[0.0,2.35,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"kind\":\"cylinder\",\"color\":\"#ffdd66\",\"roughness\":0.3,\"metallic\":0.9}}}")
+        theirs_actors.push("{\"id\":\"dock_buoy\",\"name\":\"Dock Buoy\",\"tags\":[],\"dataLayers\":[\"audio_zone\"],\"components\":{\"Transform\":{\"translation\":[10.0,0.0,10.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"audio.Emitter\":{\"gain\":0.8}}}}")
+
+        let b_dls = Vec.new<DataLayerDef>()
+        b_dls.push(DataLayerDef.new("base", .Activated, true, .None))
+        let o_dls = Vec.new<DataLayerDef>()
+        o_dls.push(DataLayerDef.new("base", .Activated, true, .None))
+        o_dls.push(DataLayerDef.new("quest_a", .Loaded, true, .Some("base")))
+        let t_dls = Vec.new<DataLayerDef>()
+        t_dls.push(DataLayerDef.new("base", .Activated, true, .None))
+        t_dls.push(DataLayerDef.new("audio_zone", .Activated, true, .Some("base")))
+
+        let .Ok(_) = explode_scene_to_ofpa(dir_base, "valley", ofpa_wrap_scene_json("valley", base_actors.view_of(), ""), 128.0, move b_dls) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(dir_ours, "valley", ofpa_wrap_scene_json("valley", ours_actors.view_of(), ""), 128.0, move o_dls) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(dir_theirs, "valley", ofpa_wrap_scene_json("valley", theirs_actors.view_of(), ""), 128.0, move t_dls) else { assert false; return }
+
+        let .Ok(merged) = three_way_merge_ofpa(dir_base, dir_ours, dir_theirs) else { assert false; return }
+        assert merged.clean
+        std.test.assert_eq("0 conflicts on clean parallel merge", merged.conflicts.len(), 0u64)
+        std.test.assert_eq("7 merged actors (6 base - 1 removed + 2 added)", merged.merged_manifest.actors.len(), 7u64)
+        std.test.assert_eq("3 merged data layer defs", merged.merged_manifest.data_layers.len(), 3u64)
+        assert merged.auto_merged_actors.contains("hero_lamp")
+        assert merged.auto_merged_actors.contains("shrine_bell")
+        assert merged.auto_merged_actors.contains("dock_buoy")
+        assert merged.added_from_ours.contains("npc_scout")
+        assert merged.added_from_theirs.contains("npc_smith")
+        assert merged.removed_actors.contains("temp_crate")
+
+        // Verify `dock_buoy` auto-merged BOTH disjoint PluginData entries AND disjoint newly-added dataLayers!
+        let .Some(buoy_json) = merged.merged_actors.get_view("dock_buoy") else { assert false; return }
+        assert buoy_json.contains("\"ocean.Buoyancy\"")
+        assert buoy_json.contains("\"audio.Emitter\"")
+        let .Some(buoy_idx) = merged.merged_manifest.find_actor_index("dock_buoy") else { assert false; return }
+        std.test.assert_eq("dock_buoy merged 2 data layers", merged.merged_manifest.actors[buoy_idx].data_layers.len(), 2u64)
+
+        // Verify `hero_lamp` has BOTH Dev A's lumens AND Dev B's new cell (1, -1)!
+        let .Some(lamp_idx) = merged.merged_manifest.find_actor_index("hero_lamp") else { assert false; return }
+        std.test.assert_eq("merged hero_lamp moved to cell_x=1", merged.merged_manifest.actors[lamp_idx].cell_x, 1i32)
+        std.test.assert_eq("merged hero_lamp cell_z=-1", merged.merged_manifest.actors[lamp_idx].cell_z, -1i32)
+        let .Some(lamp_json) = merged.merged_actors.get_view("hero_lamp") else { assert false; return }
+        assert lamp_json.contains("\"lumens\":1500.0")
+        assert lamp_json.contains("[140.0,3.6,-1.4]")
+
+        // Verify `shrine_bell` has BOTH Dev A's roughness, Dev B's color, AND merged dataLayers!
+        let .Some(bell_idx) = merged.merged_manifest.find_actor_index("shrine_bell") else { assert false; return }
+        std.test.assert_eq("shrine_bell merged 3 data layers", merged.merged_manifest.actors[bell_idx].data_layers.len(), 3u64)
+        let .Some(bell_json) = merged.merged_actors.get_view("shrine_bell") else { assert false; return }
+        assert bell_json.contains("\"roughness\":0.15")
+        assert bell_json.contains("\"color\":\"#ffdd66\"")
+
+        // Write merged tree to disk & verify lossless reassembly
+        let .Ok(wrep) = merged.write_to_dir(dir_merged) else { assert false; return }
+        std.test.assert_eq("wrote all 7 merged actors", wrep.written_actor_ids.len(), 7u64)
+        assert wrep.manifest_written
+        let .Ok(reassembled_merged) = reassemble_scene_from_ofpa(dir_merged) else { assert false; return }
+        assert reassembled_merged.contains("\"id\":\"npc_scout\"")
+        assert reassembled_merged.contains("\"id\":\"npc_smith\"")
+        assert !reassembled_merged.contains("\"id\":\"temp_crate\"")
+
+        // --- Part 2: True same-field conflict + modify/delete + add/add conflict ---
+        let dir_ours_c = "${root}/ours_conflict"
+        let dir_theirs_c = "${root}/theirs_conflict"
+
+        let oc_actors = Vec.new<str>()
+        oc_actors.push(ofpa_make_actor_json("tower_north", "North Tower", 0.0, 0.0, -200.0, 8.0, 20.0, 8.0, "#666666", ["base"]))
+        oc_actors.push(ofpa_make_actor_json("bridge_south", "South Bridge", 0.0, 0.0, 200.0, 20.0, 2.0, 6.0, "#886644", ["base"]))
+        // Ours modifies `temp_crate`, Theirs deletes `temp_crate` -> ModifyDeleteConflict
+        oc_actors.push(ofpa_make_actor_json("temp_crate", "Renamed Crate", 5.0, 0.5, 5.0, 1.0, 1.0, 1.0, "#aa8855", ["base"]))
+        // Both edit `hero_lamp.components.Light.lumens` to DIFFERENT values -> FieldConflict
+        oc_actors.push("{\"id\":\"hero_lamp\",\"name\":\"Hero Lamp\",\"tags\":[\"light\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[1.8,3.6,-1.4],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":1500.0,\"radius\":9.0}}}")
+        oc_actors.push("{\"id\":\"shrine_bell\",\"name\":\"Shrine Bell\",\"tags\":[\"bell\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[0.0,2.35,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"kind\":\"cylinder\",\"color\":\"#aa0000\",\"roughness\":0.3,\"metallic\":0.9}}}")
+        oc_actors.push("{\"id\":\"dock_buoy\",\"name\":\"Dock Buoy\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[10.0,0.0,10.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}")
+        // Both add `boss_gate` with different colors -> AddAddConflict
+        oc_actors.push(ofpa_make_actor_json("boss_gate", "Gate A", 10.0, 0.0, 10.0, 4.0, 6.0, 1.0, "#ff0000", ["base"]))
+
+        let tc_actors = Vec.new<str>()
+        tc_actors.push(ofpa_make_actor_json("tower_north", "North Tower", 0.0, 0.0, -200.0, 8.0, 20.0, 8.0, "#666666", ["base"]))
+        tc_actors.push(ofpa_make_actor_json("bridge_south", "South Bridge", 0.0, 0.0, 200.0, 20.0, 2.0, 6.0, "#886644", ["base"]))
+        // temp_crate deleted in theirs!
+        tc_actors.push("{\"id\":\"hero_lamp\",\"name\":\"Hero Lamp\",\"tags\":[\"light\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[1.8,3.6,-1.4],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":2400.0,\"radius\":9.0}}}")
+        // Theirs removes `Visual` component on `shrine_bell` while Ours edited `Visual.color` -> Component ModifyDeleteConflict!
+        tc_actors.push("{\"id\":\"shrine_bell\",\"name\":\"Shrine Bell\",\"tags\":[\"bell\"],\"dataLayers\":[\"base\"],\"components\":{\"Transform\":{\"translation\":[0.0,2.35,-3.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}")
+        tc_actors.push("{\"id\":\"dock_buoy\",\"name\":\"Dock Buoy\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[10.0,0.0,10.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}")
+        tc_actors.push(ofpa_make_actor_json("boss_gate", "Gate B", 50.0, 0.0, 50.0, 4.0, 6.0, 1.0, "#0000ff", ["base"]))
+
+        let dls_oc = Vec.new<DataLayerDef>()
+        dls_oc.push(DataLayerDef.new("base", .Activated, true, .None))
+        let dls_tc = Vec.new<DataLayerDef>()
+        dls_tc.push(DataLayerDef.new("base", .Activated, true, .None))
+        let .Ok(_) = explode_scene_to_ofpa(dir_ours_c, "valley", ofpa_wrap_scene_json("valley", oc_actors.view_of(), ""), 128.0, move dls_oc) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(dir_theirs_c, "valley", ofpa_wrap_scene_json("valley", tc_actors.view_of(), ""), 128.0, move dls_tc) else { assert false; return }
+
+        let .Ok(conflicted) = three_way_merge_ofpa(dir_base, dir_ours_c, dir_theirs_c) else { assert false; return }
+        assert !conflicted.clean
+        std.test.assert_eq("exactly 4 structured conflicts reported", conflicted.conflicts.len(), 4u64)
+
+        let saw_field_c = false
+        let saw_mod_del_c = false
+        let saw_comp_mod_del_c = false
+        let saw_add_add_c = false
+        for i in 0u64..conflicted.conflicts.len() {
+            let c = conflicted.conflicts[i]
+            if c.actor_id == "hero_lamp" && c.component == "Light" && c.field_path == "lumens" && c.kind == .FieldConflict {
+                std.test.assert_eq("conflict base", c.base_json, .Some("900.0"))
+                std.test.assert_eq("conflict ours", c.ours_json, .Some("1500.0"))
+                std.test.assert_eq("conflict theirs", c.theirs_json, .Some("2400.0"))
+                saw_field_c = true
+            } else if c.actor_id == "temp_crate" && c.kind == .ModifyDeleteConflict {
+                saw_mod_del_c = true
+            } else if c.actor_id == "shrine_bell" && c.component == "Visual" && c.kind == .ModifyDeleteConflict {
+                saw_comp_mod_del_c = true
+            } else if c.actor_id == "boss_gate" && c.kind == .AddAddConflict {
+                saw_add_add_c = true
+            }
+        }
+        assert saw_field_c
+        assert saw_mod_del_c
+        assert saw_comp_mod_del_c
+        assert saw_add_add_c
+
+        // Refuses to write unresolved conflicts to disk
+        match conflicted.write_to_dir("${root}/should_not_write") {
+            .Err(f) => std.test.assert_eq("conflict write fault code", f.code, "ofpa_merge_conflict")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "w16_2_ofpa_security_path_traversal_symlink_and_malformed_manifest_rejection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 1. Actor ID traversal & illegal-character rejection
+        let bad_ids = [
+            "",
+            ".",
+            "..",
+            "../etc/passwd",
+            "foo/../bar",
+            "/abs/actor",
+            "nested/actor",
+            "win\\actor",
+            "C:drive",
+            "~root",
+            "actor\u{0000}nul",
+            "actor\nnewline",
+        ]
+        for i in 0u64..bad_ids.len() {
+            match validate_actor_id(bad_ids[i]) {
+                .Err(f) => std.test.assert_eq("bad actor_id code", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+
+        // 2. Level slug & relative-path traversal rejection
+        let bad_slugs = ["", "..", "../escape", "a/b", "a.b", "slug with space", "bad\u{0000}slug"]
+        for i in 0u64..bad_slugs.len() {
+            match validate_level_slug(bad_slugs[i]) {
+                .Err(f) => std.test.assert_eq("bad slug code", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+        let bad_rels = [
+            "",
+            "/etc/passwd",
+            "__external_actors__/lvl/../../etc/passwd",
+            "__external_actors__/lvl/aa/bb/..\\..\\evil.actor.json",
+            "__external_actors__/lvl/aa/bb/deadbeef.actor.json",
+            "__external_actors__/lvl/ff/00/0000000000000000000000000000000000000000000000000000000000000000.actor.json",
+            "other_dir/lvl/00/00/0000000000000000000000000000000000000000000000000000000000000000.actor.json",
+            "__external_actors__/lvl/00/00/0000000000000000000000000000000000000000000000000000000000000000.actor.json\u{0000}",
+        ]
+        for i in 0u64..bad_rels.len() {
+            match validate_ofpa_rel_path(bad_rels[i]) {
+                .Err(f) => std.test.assert_eq("bad rel_path code", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+
+        // 3. Malformed manifest rejection
+        assert OfpaManifest.from_json("{not json").is_err()
+        assert OfpaManifest.from_json("[]").is_err()
+        // Negative/zero gridCellSize
+        assert OfpaManifest.from_json("{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":0,\"dataLayers\":[],\"sceneMeta\":{},\"actors\":[]}").is_err()
+        assert OfpaManifest.from_json("{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":-64.0,\"dataLayers\":[],\"sceneMeta\":{},\"actors\":[]}").is_err()
+        // Cyclic data layer hierarchy (`a -> b -> a`)
+        assert OfpaManifest.from_json("{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":128.0,\"dataLayers\":[{\"name\":\"a\",\"runtimeState\":\"activated\",\"editorVisible\":true,\"parentLayer\":\"b\"},{\"name\":\"b\",\"runtimeState\":\"activated\",\"editorVisible\":true,\"parentLayer\":\"a\"}],\"sceneMeta\":{},\"actors\":[]}").is_err()
+        // Missing parent data layer
+        assert OfpaManifest.from_json("{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":128.0,\"dataLayers\":[{\"name\":\"a\",\"runtimeState\":\"activated\",\"editorVisible\":true,\"parentLayer\":\"ghost\"}],\"sceneMeta\":{},\"actors\":[]}").is_err()
+        // Spoofed fileRelPath pointing to a DIFFERENT actor's valid hash path!
+        let .Ok(other_rel) = ofpa_actor_rel_path("lvl", "other_actor") else { assert false; return }
+        let spoof_manifest = "{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":128.0,\"dataLayers\":[],\"sceneMeta\":{},\"actors\":[{\"actorId\":\"hero\",\"fileRelPath\":\"${other_rel}\",\"cellX\":0,\"cellZ\":0,\"boundsMin\":[0,0,0],\"boundsMax\":[1,1,1],\"dataLayers\":[],\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}"
+        match OfpaManifest.from_json(spoof_manifest) {
+            .Err(f) => std.test.assert_eq("spoofed actor path rejected", f.code, "ofpa_path_traversal")
+            .Ok(_) => assert false
+        }
+
+        // 4. On-disk digest tampering & real OS symlink escape rejection
+        let root = host_temp_dir("pe-w16-2-ofpa-sec-${std.sys.Process.pid()}")
+        let outside = "${root}_outside"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.remove_tree(outside)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(outside)
+        }
+
+        let actors = Vec.new<str>()
+        actors.push(ofpa_make_actor_json("safe_actor", "Safe", 1.0, 0.0, 1.0, 2.0, 2.0, 2.0, "#123456", []))
+        let scene = ofpa_wrap_scene_json("sec", actors.view_of(), "")
+        let .Ok(ws) = explode_scene_to_ofpa(root, "sec_lvl", scene, 128.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        let rel = ws.manifest.actors[0u64].file_rel_path.clone()
+        let full = "${root}/${rel}"
+
+        // Tamper 1 byte in `.actor.json` -> BLAKE3 digest mismatch must reject!
+        let .Some(orig_actor_text) = ofpa_read_text_opt(full) else { assert false; return }
+        let tampered = orig_actor_text.replace("#123456", "#654321")
+        assert (try std.sys.Fs.write(full, std.bytes.of_str(tampered))).is_ok()
+        match reassemble_scene_from_ofpa(root) {
+            .Err(f) => std.test.assert_eq("tampered actor rejected", f.code, "ofpa_malformed_actor")
+            .Ok(_) => assert false
+        }
+
+        // Replace `.actor.json` with a symlink pointing outside OFPA root -> must reject on read AND write!
+        assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
+        let secret_file = "${outside}/secret.actor.json"
+        assert (try std.sys.Fs.write(secret_file, std.bytes.of_str(orig_actor_text))).is_ok()
+        assert (try std.sys.Fs.remove(full)).is_ok()
+        if (try std.sys.Fs.symlink(secret_file, full)).is_ok() {
+            match reassemble_scene_from_ofpa(root) {
+                .Err(f) => std.test.assert_eq("symlink read rejected", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+            let cells: [GridCellCoord; 1] = [GridCellCoord { x: 0i32, z: 0i32 }]
+            let no_layers: [str; 0] = []
+            match ws.load_cells(cells, no_layers) {
+                .Err(f) => std.test.assert_eq("symlink load_cells rejected", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+            // Attempt to overwrite through symlink via save_dirty_actors must ALSO fail!
+            let actors_mod = Vec.new<str>()
+            actors_mod.push(ofpa_make_actor_json("safe_actor", "Overwrite Attempt", 2.0, 0.0, 2.0, 2.0, 2.0, 2.0, "#abcdef", []))
+            let scene_mod = ofpa_wrap_scene_json("sec", actors_mod.view_of(), "")
+            match ws.save_dirty_actors(scene_mod) {
+                .Err(f) => std.test.assert_eq("symlink write rejected", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+            // Also verify symlinked `level.ofpa.json` is rejected!
+            let manifest_path = "${root}/${OFPA_MANIFEST_FILE}"
+            let .Some(orig_manifest) = ofpa_read_text_opt(manifest_path) else { assert false; return }
+            let outside_manifest = "${outside}/level.ofpa.json"
+            assert (try std.sys.Fs.write(outside_manifest, std.bytes.of_str(orig_manifest))).is_ok()
+            assert (try std.sys.Fs.remove(manifest_path)).is_ok()
+            if (try std.sys.Fs.symlink(outside_manifest, manifest_path)).is_ok() {
+                match read_ofpa_manifest(root) {
+                    .Err(f) => std.test.assert_eq("symlinked manifest rejected", f.code, "ofpa_path_traversal")
+                    .Ok(_) => assert false
+                }
+            }
+        }
+    }
+}
