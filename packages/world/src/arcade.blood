@@ -177,10 +177,6 @@ pub struct Arcade {
     pub ecs_auto_step: bool = false
     /// Optional ECS entity -> scene actor bindings auto-synced every tick when `archetype_ecs` is active.
     pub ecs_entity_bindings: Option<std.Cow<Vec<(EcsEntity, str)>>> = .None
-    /// Optional CoW-wrapped Cutscene & Runtime Video Director (`W11-1`, `.None` when unused -> 0 overhead).
-    pub cutscene_video: Option<std.Cow<CutsceneVideoDirector>> = .None
-    /// Authored video specs from `game.json` `"videos"`, shared via `std.Cow`.
-    pub video_catalog: Option<std.Cow<pe_codec.SortedMap<CutsceneVideoSpec>>> = .None
     /// Optional CoW-wrapped multi-seat Enhanced Input runtime (`W11-3`, `.None` when unused -> 0 overhead).
     pub enhanced_input: Option<std.Cow<EnhancedInputSeats>> = .None
     /// Authored Enhanced Input contexts from `game.json` `"inputContexts"`, shared via `std.Cow`.
@@ -1028,22 +1024,6 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         a.params = ParamStore.read(play.params_json, play.triggers_json)?
         a.runtime.sequences.validate_bindings(a.params)?
     }
-    // Wire W11-1 Cutscene Video tracks from `game.videos` (0 allocations when absent).
-    if !project.game.videos.is_empty() {
-        let vcat = pe_codec.SortedMap.new<CutsceneVideoSpec>()
-        let vdir = CutsceneVideoDirector.new()
-        for vi in 0u64..project.game.videos.len() {
-            let vspec = project.game.videos[vi]
-            let tid = vspec.track.track_id.clone()
-            if vspec.auto_play {
-                let st = vspec.into_playback(0u32)
-                let _ = vdir.tracks.insert(tid.clone(), move st)
-            }
-            let _ = vcat.insert(move tid, vspec.clone_spec())
-        }
-        a.video_catalog = .Some(std.Cow.new(move vcat))
-        a.cutscene_video = .Some(std.Cow.new(move vdir))
-    }
     // Wire W11-3 Enhanced Input mapping contexts from `game.inputContexts` (0 allocations when absent).
     if !project.game.input_contexts.is_empty() {
         let seats_n: u32 = match project.game.play {
@@ -1236,11 +1216,6 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     if a.archetype_ecs is .Some(ecs) {
         append_arcade_ecs_snapshot(ecs.view(), mut jb)
     }
-    if a.cutscene_video is .Some(cv) {
-        if !cv.view().tracks.is_empty() {
-            append_arcade_video_snapshot(cv.view(), mut jb)
-        }
-    }
     if a.enhanced_input is .Some(ei) {
         if !ei.view().is_empty() {
             append_arcade_enhanced_input_snapshot(ei.view(), mut jb)
@@ -1266,44 +1241,6 @@ priv fn append_arcade_data_tables_snapshot(reg: DataTableRegistry, mut jb: JsonB
     jb.push_u64(reg.revision)
     jb.push_raw(",\"digest\":")
     jb.push_u64(reg.digest_u64())
-    jb.push_byte(125u8)
-}
-
-@cold
-priv fn append_arcade_video_snapshot(dir: CutsceneVideoDirector, mut jb: JsonBuf) {
-    jb.push_raw(",\"cutsceneVideo\":{")
-    let keys = dir.tracks.keys_view()
-    let vals = dir.tracks.vals_view()
-    for i in 0u64..keys.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        jb.push_key(keys[i])
-        let st = vals[i]
-        jb.push_raw("{\"start\":")
-        jb.push_u32(st.start_tick)
-        jb.push_raw(",\"dur\":")
-        jb.push_u32(st.duration_ticks)
-        jb.push_raw(",\"paused\":")
-        jb.push_bool(st.paused)
-        jb.push_raw(",\"pausedElapsed\":")
-        jb.push_u32(st.paused_elapsed_ticks)
-        jb.push_raw(",\"skipped\":")
-        match st.skipped_at_tick {
-            .Some(t) => jb.push_u32(t)
-            .None => jb.push_raw("null")
-        }
-        jb.push_raw(",\"votes\":")
-        jb.push_u32(st.vote_count())
-        let vkeys = st.skip_votes.keys_view()
-        if !vkeys.is_empty() {
-            jb.push_raw(",\"voters\":[")
-            for vi in 0u64..vkeys.len() {
-                if vi > 0u64 { jb.push_byte(44u8) }
-                jb.push_str(vkeys[vi])
-            }
-            jb.push_byte(93u8)
-        }
-        jb.push_byte(125u8)
-    }
     jb.push_byte(125u8)
 }
 
@@ -2923,12 +2860,8 @@ fn Arcade.step_pre_scripts_compiled(
     if a.metrics.phases.len() <= 2u64 { a.metrics.cut("cpu.perception") }
     a.telemetry.record_receiving(a.sdk.recipients)?
     let seq_due = a.advance_sequence_staged(tick, mut events)?
-    let video_holding = a.step_cutscene_video_pre(tick, mut events)
-    if video_holding {
-        a.runtime.sequences.skip_isolation.held_input = true
-    }
-    a.step_enhanced_input_pre(tick, video_holding)
-    a.publish_frame_runtime_bridge(tick)
+    a.step_enhanced_input_pre(tick, a.runtime.sequences.skip_isolation.held_input)
+    a.publish_frame_runtime_bridge()
     .Ok(move seq_due)
 }
 
@@ -2947,7 +2880,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
 ) -> Result<(), str> {
     a.telemetry.record_changes(a.wishes.actor_count())?
     a.clear_frame_runtime_bridge()
-    a.consume_script_runtime_directives(tick, mut events)?
+    a.consume_script_runtime_directives()?
     let audio_held = a.runtime.frozen("audio")
     a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
@@ -4055,94 +3988,12 @@ priv fn arcade_parse_sync_mode(v: std.json.Value, fallback: RootMotionSyncMode) 
     }
 }
 
-priv fn arcade_active_video_seats(a: Arcade) -> u32 {
-    if a.controls.voters is .Some(roster) && !roster.is_empty() {
-        return roster.len().to_u32()
-    }
-    let seats = a.controls.active_seats()
-    if seats.is_empty() { 1u32 } else { seats.len().to_u32() }
-}
-
-/// Advances cutscene video skip-voting & completion notifications before scripts run.
-/// Returns true iff an active Fullscreen cutscene video is currently holding gameplay input.
-priv fn Arcade.step_cutscene_video_pre(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> bool {
-    let has_tracks = match a.cutscene_video {
-        .Some(cv) => !cv.view().tracks.is_empty()
-        .None => false
-    }
-    if !has_tracks { return false }
-
-    // Emit completion notifications on the exact tick a finite non-looping track reaches EOF.
-    if a.cutscene_video is .Some(cv) {
-        let dir = cv.view()
-        let keys = dir.tracks.keys_view()
-        let vals = dir.tracks.vals_view()
-        for i in 0u64..keys.len() {
-            let st = vals[i]
-            if !st.looping && !st.paused && st.skipped_at_tick is .None && st.duration_ticks > 0u32 {
-                if tick == st.start_tick + st.duration_ticks {
-                    events.push(SimEvent.new(tick, "video.finished", keys[i].clone()))
-                }
-            }
-        }
-    }
-
-    // Collect skip button rising edges (`videoSkip` and `skip`) across seats.
-    let skip_seats = a.controls.cutscene_presses("videoSkip")
-    let alt_presses = a.controls.cutscene_presses("skip")
-    for i in 0u64..alt_presses.len() {
-        let seat = alt_presses[i]
-        let dup = for j in 0u64..skip_seats.len() {
-            if skip_seats[j] == seat { break true }
-        } else { false }
-        if !dup { skip_seats.push(seat) }
-    }
-
-    let has_roster_update = a.controls.voters is .Some(_)
-    if has_roster_update || !skip_seats.is_empty() {
-        let total_seats = arcade_active_video_seats(a)
-        let .Some(cv) = a.cutscene_video.take() else { return false }
-        let own = cv.edit()
-        let dir = own[0u64]
-        let keys_copy = Vec.with_capacity<str>(dir.tracks.len())
-        for i in 0u64..dir.tracks.len() {
-            keys_copy.push((dir.tracks.key_at(i) ?? "").to_owned())
-        }
-        let vals = dir.tracks.edit_vals()
-        for i in 0u64..vals.len() {
-            if vals[i].is_done(tick) { continue }
-            if a.controls.voters is .Some(roster) {
-                let was_skipped = vals[i].skipped_at_tick is .Some(_)
-                let now_skipped = vals[i].prune_roster(roster.view_of(), tick)
-                if !was_skipped && now_skipped {
-                    events.push(SimEvent.new(tick, "video.skipped", keys_copy[i].clone()))
-                    continue
-                }
-            }
-            if !vals[i].skippable { continue }
-            for si in 0u64..skip_seats.len() {
-                if vals[i].is_done(tick) { break }
-                let was_skipped = vals[i].skipped_at_tick is .Some(_)
-                let now_skipped = vals[i].vote_skip(skip_seats[si], total_seats, tick)
-                if !was_skipped && now_skipped {
-                    events.push(SimEvent.new(tick, "video.skipped", keys_copy[i].clone()))
-                    break
-                }
-            }
-        }
-        own[0u64] = move dir
-        a.cutscene_video = .Some(move cv)
-    }
-
-    a.video_is_holding_input(tick)
-}
-
 /// Steps multi-seat Enhanced Input (`W11-3`) from `a.controls` (or zeroed frames when a blocking
-/// fullscreen cutscene video is holding gameplay input). Zero allocations when `.None`.
-priv fn Arcade.step_enhanced_input_pre(mut a: Arcade, tick: u32, video_holding: bool) {
+/// sequence is holding gameplay input). Zero allocations when `.None`.
+priv fn Arcade.step_enhanced_input_pre(mut a: Arcade, tick: u32, input_held: bool) {
     let .Some(ei) = a.enhanced_input.take() else { return }
     let own = ei.edit()
-    if video_holding {
+    if input_held {
         let total = own[0u64].len()
         for i in 0u64..total {
             let seat = own[0u64].seat_at(i)
@@ -4176,11 +4027,11 @@ priv fn Arcade.clear_frame_runtime_bridge(mut a: Arcade) {
     a.runtime.sound_rt.parameters = move kept
 }
 
-/// Publishes read-only Enhanced Input, Mover 2.0, Cutscene Video, and ArchetypeEcs telemetry
+/// Publishes read-only Enhanced Input, Mover 2.0, and ArchetypeEcs telemetry
 /// into `pe.VALUE_SOUND_PARAMETERS` under reserved `"__pe.*"` keys for the script step, then
 /// cleared at the top of `step_post_scripts`. Complete no-op (0 allocs) on legacy scenes.
-priv fn Arcade.publish_frame_runtime_bridge(mut a: Arcade, tick: u32) {
-    if a.enhanced_input is .None && a.movers is .None && a.cutscene_video is .None && a.archetype_ecs is .None {
+priv fn Arcade.publish_frame_runtime_bridge(mut a: Arcade) {
+    if a.enhanced_input is .None && a.movers is .None && a.archetype_ecs is .None {
         return
     }
     a.clear_frame_runtime_bridge()
@@ -4209,19 +4060,6 @@ priv fn Arcade.publish_frame_runtime_bridge(mut a: Arcade, tick: u32) {
             let _ = a.runtime.sound_rt.parameters.insert("__pe.mv.${id}.mode", st_cow.view().mode.tag().to_f32())
         }
     }
-    if a.cutscene_video is .Some(cv_cow) {
-        let dir = cv_cow.view()
-        let any_active = false
-        for i in 0u64..dir.tracks.len() {
-            let .Some(tid) = dir.tracks.key_at(i) else { continue }
-            let .Some(st) = dir.tracks.val_at_view(i) else { continue }
-            let act = !st.is_done(tick)
-            if act { any_active = true }
-            let _ = a.runtime.sound_rt.parameters.insert("__pe.vid.${tid}.act", if act { 1.0f32 } else { 0.0f32 })
-        }
-        let _ = a.runtime.sound_rt.parameters.insert("__pe.vid.any", if any_active { 1.0f32 } else { 0.0f32 })
-        let _ = a.runtime.sound_rt.parameters.insert("__pe.vid.hold", if dir.is_holding_input(tick) { 1.0f32 } else { 0.0f32 })
-    }
     if a.archetype_ecs is .Some(ecs_cow) {
         let _ = a.runtime.sound_rt.parameters.insert("__pe.ecs.cnt", ecs_cow.view().alive_count.to_f32())
     }
@@ -4229,7 +4067,7 @@ priv fn Arcade.publish_frame_runtime_bridge(mut a: Arcade, tick: u32) {
 
 /// Intercepts reserved `"__pe.*"` runtime directives emitted by `pe.Frame` scripts (via `OP_EVENT`)
 /// before audio/events/physics run, leaving ordinary gameplay events untouched.
-priv fn Arcade.consume_script_runtime_directives(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> Result<(), str> {
+priv fn Arcade.consume_script_runtime_directives(mut a: Arcade) -> Result<(), str> {
     let has_dir = false
     for i in 0u64..a.effects.signals.len() {
         if a.effects.signals[i].kind.starts_with("__pe.") {
@@ -4293,48 +4131,6 @@ priv fn Arcade.consume_script_runtime_directives(mut a: Arcade, tick: u32, mut e
                     match items[3u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
                 } else { 0.0f32 }
                 a.set_mover_root_delta(id, RootMotionDelta.new([rx, ry, rz], dyaw))
-            }
-        } else if kind == "__pe.video.play" {
-            let .Some(tid) = arcade_json_str(parsed, "id") else { return .Err("__pe.video.play: missing id") }
-            let asset_override = arcade_json_str(parsed, "asset")
-            let in_catalog = match a.video_catalog {
-                .Some(cat) => cat.view().contains(tid)
-                .None => false
-            }
-            if in_catalog && asset_override is .None {
-                a.play_video_by_id(tid, tick)?
-            } else {
-                let mode = arcade_json_str(parsed, "mode") ?? "fullscreen"
-                let target: CutsceneVideoTarget = if mode == "ui" || mode == "uiPanel" {
-                    .UiPanel { widget_id: arcade_json_str(parsed, "widget") ?? tid.clone() }
-                } else if mode == "world" || mode == "worldSurface" {
-                    .WorldSurface {
-                        entity_id: arcade_json_str(parsed, "entity") ?? tid.clone()
-                        material_slot: arcade_json_u32(parsed, "materialSlot", 0u32)
-                    }
-                } else {
-                    .Fullscreen { letterbox: arcade_json_bool(parsed, "letterbox", true) }
-                }
-                let tr = CutsceneVideoTrack {
-                    track_id: tid.clone()
-                    asset_path: asset_override ?? ""
-                    target: move target
-                    start_tick: tick
-                    duration_ticks: arcade_json_u32(parsed, "duration", 60u32)
-                    looping: arcade_json_bool(parsed, "loop", false)
-                    skippable: arcade_json_bool(parsed, "skippable", true)
-                    hold_input: arcade_json_bool(parsed, "holdInput", mode == "fullscreen")
-                }
-                let skip_by = arcade_json_str(parsed, "skipBy") ?? "all"
-                a.play_video(move tr, tick, skip_by)
-            }
-            events.push(SimEvent.new(tick, "video.started", tid))
-        } else if kind == "__pe.video.vote_skip" {
-            let .Some(tid) = arcade_json_str(parsed, "id") else { return .Err("__pe.video.vote_skip: missing id") }
-            let seat = arcade_json_u32(parsed, "seat", 0u32)
-            let total = arcade_json_u32(parsed, "totalSeats", arcade_active_video_seats(a))
-            if a.vote_skip_video(tid, seat, total, tick) {
-                events.push(SimEvent.new(tick, "video.skipped", tid))
             }
         } else if kind == "__pe.softbody.impulse" {
             let .Some(id) = arcade_json_str(parsed, "id") else { return .Err("__pe.softbody.impulse: missing id") }
@@ -4667,74 +4463,6 @@ priv fn Arcade.shift_movers(mut a: Arcade, offset: [f32; 3]) {
         }
     }
     a.movers = .Some(move movers_map)
-}
-
-// ---- Public Cutscene Video (`W11-1`) APIs ----
-
-pub fn Arcade.play_video(mut a: Arcade, move track: CutsceneVideoTrack, tick: u32, skip_by: str = "all") {
-    let cv = match a.cutscene_video.take() {
-        .Some(c) => move c
-        .None => std.Cow.new(CutsceneVideoDirector.new())
-    }
-    let own = cv.edit()
-    let tid = track.track_id.clone()
-    let st = CutscenePlaybackState.start(move track, tick)
-    st.with_skip_by(skip_by)
-    let _ = own[0u64].tracks.insert(move tid, move st)
-    a.cutscene_video = .Some(move cv)
-}
-
-pub fn Arcade.play_video_by_id(mut a: Arcade, track_id: str, tick: u32) -> Result<(), str> {
-    let .Some(cat) = a.video_catalog else { return .Err("video track not found: ${track_id}") }
-    let .Some(spec_v) = cat.view().get_view(track_id) else { return .Err("video track not found: ${track_id}") }
-    let st = spec_v.into_playback(tick)
-    let cv = match a.cutscene_video.take() {
-        .Some(c) => move c
-        .None => std.Cow.new(CutsceneVideoDirector.new())
-    }
-    let own = cv.edit()
-    let _ = own[0u64].tracks.insert(track_id.clone(), move st)
-    a.cutscene_video = .Some(move cv)
-    .Ok(())
-}
-
-pub fn Arcade.stop_video(mut a: Arcade, track_id: str) -> bool {
-    let .Some(cv) = a.cutscene_video.take() else { return false }
-    let own = cv.edit()
-    let removed = own[0u64].stop(track_id)
-    a.cutscene_video = .Some(move cv)
-    removed
-}
-
-pub fn Arcade.vote_skip_video(mut a: Arcade, track_id: str, seat_id: u32, total_seats: u32, tick: u32) -> bool {
-    let .Some(cv) = a.cutscene_video.take() else { return false }
-    let own = cv.edit()
-    let skipped = own[0u64].vote_skip(track_id, seat_id, total_seats, tick)
-    a.cutscene_video = .Some(move cv)
-    skipped
-}
-
-pub fn Arcade.video_active(a: Arcade, track_id: str, tick: u32) -> bool {
-    let .Some(cv) = a.cutscene_video else { return false }
-    match cv.view().tracks.get_view(track_id) {
-        .Some(st) => !st.is_done(tick)
-        .None => false
-    }
-}
-
-pub fn Arcade.video_is_holding_input(a: Arcade, tick: u32) -> bool {
-    match a.cutscene_video {
-        .Some(cv) => cv.view().is_holding_input(tick)
-        .None => false
-    }
-}
-
-pub fn Arcade.video_sample(a: Arcade, track_id: str, tick: u32, total_seats: u32) -> Option<CutsceneVideoTickSample> {
-    let .Some(cv) = a.cutscene_video else { return .None }
-    match cv.view().tracks.get_view(track_id) {
-        .Some(st) => .Some(st.sample(tick, total_seats))
-        .None => .None
-    }
 }
 
 // ---- Public Enhanced Input (`W11-3`) APIs ----

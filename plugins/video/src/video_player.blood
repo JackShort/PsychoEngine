@@ -1,11 +1,14 @@
-/// Pure-Venom Runtime Video & Pre-rendered Cutscene Surface Router (`caps: []`, zero `std.Unsafe`).
+/// Pure-Venom Runtime Video & Pre-rendered Cutscene Surface Router (`caps: []`, zero `std.Unsafe`)
+/// in `plugins/video` (`pe-video`).
 ///
 /// Manages GPU-resident video target textures, shared `WGSL_VIDEO_SURFACE` blit + sRGB/HDR-PQ
-/// transfer pipelines, and clean `Keeper` lease teardown across all three presentation modes:
+/// transfer pipelines, and clean idempotent 0-leak `Keeper`/`GpuDevice` lease teardown across all
+/// three presentation modes:
 ///   1. `Fullscreen` (aspect-preserving letterbox / pillarbox present pass)
 ///   2. `UiPanel { widget_id }` (UI quad bindable `ImageView` + sub-rect overlay draw)
-///   3. `WorldSurface { entity_id, material_slot }` (in-world PBR albedo/emissive texture override)
-namespace pe_render
+///   3. `WorldSurface { entity_id, material_slot }` (in-world PBR material texture override via
+///      `pe_render.TextureStore`'s generic external texture override seam)
+namespace pe_video
 
 pub const VIDEO_TRANSFER_PASSTHROUGH: u32    = 0u32
 pub const VIDEO_TRANSFER_SRGB_TO_LINEAR: u32 = 1u32
@@ -170,10 +173,10 @@ pub fn VideoSurfaceParamsGpu.build(
     transfer_mode: u32 = VIDEO_TRANSFER_PASSTHROUGH,
 ) -> VideoSurfaceParamsGpu {
     VideoSurfaceParamsGpu {
-        viewport_rect: f32x4(viewport_rect[0u64], viewport_rect[1u64], viewport_rect[2u64], viewport_rect[3u64])
-        uv_rect: f32x4(uv_rect[0u64], uv_rect[1u64], uv_rect[2u64], uv_rect[3u64])
-        border_color: f32x4(border_color[0u64], border_color[1u64], border_color[2u64], border_color[3u64])
-        color_params: f32x4(exposure, opacity, pq_max_nits, transfer_mode.to_f32())
+        viewport_rect: std.simd.f32x4.from_array(viewport_rect)
+        uv_rect: std.simd.f32x4.from_array(uv_rect)
+        border_color: std.simd.f32x4.from_array(border_color)
+        color_params: std.simd.f32x4.from_array([exposure, opacity, pq_max_nits, transfer_mode.to_f32()])
     }
 }
 
@@ -272,13 +275,13 @@ priv fn make_video_pipeline(
     })?
 }
 
-/// Initializes shared WGSL shader, sampler, bind-group layout, and default target pipeline.
-pub fn VideoSurfaceRegistry.create(
-    mut k: Keeper,
+/// Initializes shared WGSL shader, sampler, bind-group layout, and default target pipeline directly on `GpuDevice`.
+pub fn VideoSurfaceRegistry.create_on_device(
+    mut dev: pe_gpu_abi.GpuDevice,
     default_target_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
 ) -> VideoSurfaceRegistry fails { pe_gpu_abi.AbiError } {
-    let shader = k.dev.create_shader_module("pe_video_surface", WGSL_VIDEO_SURFACE)?
-    let sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+    let shader = dev.create_shader_module("pe_video_surface", WGSL_VIDEO_SURFACE)?
+    let sampler = dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
         wrap: [pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP]
         mag: pe_gpu_abi.LINEAR
         min: pe_gpu_abi.LINEAR
@@ -294,9 +297,9 @@ pub fn VideoSurfaceRegistry.create(
         pe_gpu_abi.Slot.texture(1u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
         pe_gpu_abi.Slot.sampler(2u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLER_FILTERING),
     ]
-    let bgl = k.dev.create_layout(slots)?
-    let pipe_layout = k.dev.create_pipeline_layout([bgl])?
-    let default_pipe = make_video_pipeline(mut k.dev, pipe_layout, shader, default_target_format, false)?
+    let bgl = dev.create_layout(slots)?
+    let pipe_layout = dev.create_pipeline_layout([bgl])?
+    let default_pipe = make_video_pipeline(mut dev, pipe_layout, shader, default_target_format, false)?
     let pipelines = Vec.new<VideoFormatPipeline>()
     pipelines.push(VideoFormatPipeline { format: default_target_format, alpha_blend: false, pipe: default_pipe })
     VideoSurfaceRegistry {
@@ -310,6 +313,14 @@ pub fn VideoSurfaceRegistry.create(
     }
 }
 
+/// Initializes shared WGSL shader, sampler, bind-group layout, and default target pipeline via `Keeper`.
+pub fn VideoSurfaceRegistry.create(
+    mut k: pe_render.Keeper,
+    default_target_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
+) -> VideoSurfaceRegistry fails { pe_gpu_abi.AbiError } {
+    VideoSurfaceRegistry.create_on_device(mut k.dev, default_target_format)?
+}
+
 priv fn VideoSurfaceRegistry.find_index(reg: VideoSurfaceRegistry, track_id: str) -> Option<u64> {
     for i in 0u64..reg.surfaces.len() {
         if reg.surfaces[i].track_id == track_id {
@@ -319,9 +330,9 @@ priv fn VideoSurfaceRegistry.find_index(reg: VideoSurfaceRegistry, track_id: str
     .None
 }
 
-priv fn VideoSurfaceRegistry.pipeline_for(
+priv fn VideoSurfaceRegistry.pipeline_for_device(
     mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut dev: pe_gpu_abi.GpuDevice,
     target_format: u32,
     alpha_blend: bool,
 ) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
@@ -331,28 +342,35 @@ priv fn VideoSurfaceRegistry.pipeline_for(
             return p.pipe
         }
     }
-    let created = make_video_pipeline(mut k.dev, reg.pipe_layout, reg.shader, target_format, alpha_blend)?
+    let created = make_video_pipeline(mut dev, reg.pipe_layout, reg.shader, target_format, alpha_blend)?
     reg.pipelines.push(VideoFormatPipeline { format: target_format, alpha_blend, pipe: created })
     created
 }
 
-priv fn release_surface_gpu(mut k: Keeper, entry: VideoSurfaceEntry) {
+priv fn release_surface_gpu(mut k: pe_render.Keeper, entry: VideoSurfaceEntry) {
     k.let_go([entry.bind_group.lease, entry.video_view.lease])
     k.release(.Textures, entry.video_tex)
     k.release_buffer(.Rest, entry.params_buf)
+}
+
+priv fn release_surface_on_device(mut dev: pe_gpu_abi.GpuDevice, entry: VideoSurfaceEntry) {
+    let _ = dev.retire_resource(entry.bind_group.lease)
+    let _ = dev.retire_resource(entry.video_view.lease)
+    let _ = dev.retire_resource(entry.video_tex.lease)
+    let _ = dev.retire_resource(entry.params_buf.lease)
 }
 
 /// Allocates (or replaces) a GPU video target texture (`TEX_SAMPLED | TEX_COPY_DST | TEX_COPY_SRC |
 /// TEX_RENDER_ATTACHMENT`) and returns `video_tex.id` for `pe_wgpu_video_open` / `open_mem`.
 pub fn VideoSurfaceRegistry.register_surface(
     mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     move track_id: str,
     move target: world.CutsceneVideoTarget,
     width: u32,
     height: u32,
     video_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
-) -> u32 fails { KeepError, pe_gpu_abi.AbiError } {
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     assert !reg.retired
     let w = if width == 0u32 { 2u32 } else { width }
     let h = if height == 0u32 { 2u32 } else { height }
@@ -392,8 +410,20 @@ pub fn VideoSurfaceRegistry.register_surface(
             offset: 0u32
             size: params_size
         },
-        view(1u32, video_view),
-        sampler(2u32, reg.sampler),
+        pe_gpu_abi.BindGroupEntry {
+            binding: 1u32
+            res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+            res_id: video_view.id
+            offset: 0u32
+            size: 0u32
+        },
+        pe_gpu_abi.BindGroupEntry {
+            binding: 2u32
+            res_kind: pe_gpu_abi.RES_SAMPLER
+            res_id: reg.sampler.id
+            offset: 0u32
+            size: 0u32
+        },
     ])?
     let tex_id = video_tex.id
     reg.surfaces.push(VideoSurfaceEntry {
@@ -415,7 +445,7 @@ pub fn VideoSurfaceRegistry.register_surface(
 /// Unregisters a single video surface and retires all of its GPU resources cleanly via `Keeper`.
 pub fn VideoSurfaceRegistry.unregister_surface(
     mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     track_id: str,
 ) -> bool {
     let .Some(idx) = reg.find_index(track_id) else { return false }
@@ -547,12 +577,12 @@ pub fn VideoSurfaceRegistry.note_frame(
     true
 }
 
-/// Encodes a `WGSL_VIDEO_SURFACE` blit pass presenting `track_id` into `opts.dst_view_id`.
+/// Encodes a `WGSL_VIDEO_SURFACE` blit pass presenting `track_id` into `opts.dst_view_id` on `GpuDevice`.
 /// Automatically computes aspect-preserving letterbox/pillarbox for `Fullscreen` targets,
 /// sub-rectangle overlay with alpha blend for `UiPanel` targets, or full-UV blit for `WorldSurface`.
-pub fn VideoSurfaceRegistry.encode_present(
+pub fn VideoSurfaceRegistry.encode_present_on_device(
     mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut dev: pe_gpu_abi.GpuDevice,
     mut enc: pe_gpu_abi.CommandEncoder,
     track_id: str,
     opts: VideoPresentOptions,
@@ -588,10 +618,10 @@ pub fn VideoSurfaceRegistry.encode_present(
     let dyn_slot = (reg.surfaces[idx].frames_presented % VIDEO_PARAMS_SLOTS.to_u64()).to_u32()
     let dyn_off = dyn_slot * VIDEO_PARAMS_STRIDE
     let bytes = std.pod.to_bytes<VideoSurfaceParamsGpu>(gpu_params)
-    k.dev.queue_write_buffer(params_buf, dyn_off, bytes.view_of())?
+    dev.queue_write_buffer(params_buf, dyn_off, bytes.view_of())?
 
     let use_blend = is_ui || opts.opacity < 0.999f32
-    let pipe = reg.pipeline_for(mut k, opts.dst_format, use_blend)?
+    let pipe = reg.pipeline_for_device(mut dev, opts.dst_format, use_blend)?
     let dyn_offs: [u32; 1] = [dyn_off]
     let color = pe_gpu_abi.PassColor {
         view: opts.dst_view_id
@@ -610,9 +640,20 @@ pub fn VideoSurfaceRegistry.encode_present(
     true
 }
 
+/// Encodes a `WGSL_VIDEO_SURFACE` blit pass presenting `track_id` into `opts.dst_view_id` via `Keeper`.
+pub fn VideoSurfaceRegistry.encode_present(
+    mut reg: VideoSurfaceRegistry,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    track_id: str,
+    opts: VideoPresentOptions,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    reg.encode_present_on_device(mut k.dev, mut enc, track_id, opts)?
+}
+
 /// Releases EVERY video surface, cached pipeline, layout, sampler, and shader module via `Keeper`.
-/// Guarantees `0` leaked GPU leases once submitted fences complete.
-pub fn VideoSurfaceRegistry.give_back(mut reg: VideoSurfaceRegistry, mut k: Keeper) {
+/// Idempotent; guarantees `0` leaked GPU leases once submitted fences complete.
+pub fn VideoSurfaceRegistry.give_back(mut reg: VideoSurfaceRegistry, mut k: pe_render.Keeper) {
     if reg.retired {
         return
     }
@@ -630,4 +671,115 @@ pub fn VideoSurfaceRegistry.give_back(mut reg: VideoSurfaceRegistry, mut k: Keep
     leases.push(reg.shader.lease)
     k.let_go(leases.view_of())
     reg.retired = true
+}
+
+/// Idempotent alias for `give_back` matching the Wave B plugin teardown convention.
+pub fn VideoSurfaceRegistry.retire(mut reg: VideoSurfaceRegistry, mut k: pe_render.Keeper) {
+    reg.give_back(mut k)
+}
+
+/// Releases EVERY video surface, cached pipeline, layout, sampler, and shader module directly on `GpuDevice`.
+/// Idempotent; guarantees `0` leaked GPU leases without requiring a `Keeper`.
+pub fn VideoSurfaceRegistry.retire_on_device(mut reg: VideoSurfaceRegistry, mut dev: pe_gpu_abi.GpuDevice) {
+    if reg.retired {
+        return
+    }
+    while reg.surfaces.try_pop() is .Some(entry) {
+        release_surface_on_device(mut dev, entry)
+    }
+    for i in 0u64..reg.pipelines.len() {
+        let _ = dev.retire_resource(reg.pipelines[i].pipe.lease)
+    }
+    reg.pipelines.clear()
+    let _ = dev.retire_resource(reg.pipe_layout.lease)
+    let _ = dev.retire_resource(reg.bgl.lease)
+    let _ = dev.retire_resource(reg.sampler.lease)
+    let _ = dev.retire_resource(reg.shader.lease)
+    reg.retired = true
+}
+
+// ---------------------------------------------------------------------------
+// UI Panel Video Overlay & In-World PBR Material Texture Override Bridges
+// ---------------------------------------------------------------------------
+
+/// Resolves the live GPU video `ImageView` ID routed to UI widget `widget_id`.
+pub fn resolve_ui_video_panel_view(reg: VideoSurfaceRegistry, widget_id: str) -> Option<u32> {
+    reg.ui_panel_view(widget_id)
+}
+
+/// Composites all active `CutsceneVideoTarget.UiPanel` video surfaces from `reg` onto a target
+/// render view using normalized `[x, y, w, h]` widget rects (`plugins/ui` does NOT depend on `pe-video`).
+pub fn encode_ui_video_panels(
+    mut reg: VideoSurfaceRegistry,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    viewport_w: u32,
+    viewport_h: u32,
+    widget_rects: [(str, [f32; 4])],
+    target_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let drawn = 0u32
+    let panels = reg.ui_panel_tracks()
+    let dw = std.num.max(viewport_w, 1u32)
+    let dh = std.num.max(viewport_h, 1u32)
+    for i in 0u64..panels.len() {
+        let track_id = panels[i].0
+        let widget_id = panels[i].1
+        if resolve_ui_video_panel_view(reg, widget_id) is .None { continue }
+        let rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+        let has_rect = for ri in 0u64..widget_rects.len() {
+            if widget_rects[ri].0 == widget_id {
+                rect = widget_rects[ri].1
+                break true
+            }
+        } else { false }
+        let presented = reg.encode_present(mut k, mut enc, track_id, VideoPresentOptions {
+            dst_view_id: target_view_id
+            dst_width: dw
+            dst_height: dh
+            dst_format: target_format
+            clear_target: false
+            letterbox: !has_rect
+            use_custom_rect: has_rect
+            discard_outside: has_rect
+            custom_rect: rect
+        })?
+        if presented { drawn += 1u32 }
+    }
+    drawn
+}
+
+/// Looks up an active in-world video texture `ImageView` ID overriding `(entity_id, material_slot)`.
+pub fn world_video_override_view(
+    reg: VideoSurfaceRegistry,
+    wear: pe_render.TextureStore,
+    entity_id: str,
+    material_slot: u32,
+) -> Option<u32> {
+    if reg.world_material_override(entity_id, material_slot) is .Some(vid) {
+        return .Some(vid)
+    }
+    wear.external_texture_override(material_slot)
+}
+
+/// Synchronizes all active `CutsceneVideoTarget.WorldSurface` video tracks from `reg` into
+/// `pe_render.TextureStore` via its generic external texture override seam.
+pub fn sync_world_video_overrides(
+    reg: VideoSurfaceRegistry,
+    mut wear: pe_render.TextureStore,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    wear.clear_all_external_texture_overrides()
+    let tracks = reg.world_surface_tracks()
+    let applied = 0u32
+    for i in 0u64..tracks.len() {
+        let entity_id = tracks[i].1
+        let slot = tracks[i].2
+        let .Some((vid_tex, vid_view_id, vid_w, vid_h)) = reg.world_material_surface(entity_id, slot) else { continue }
+        let _ = wear.copy_external_image_to_slot(mut k, mut enc, slot, vid_tex.id, vid_view_id, vid_w, vid_h)?
+        applied += 1u32
+    }
+    applied
 }

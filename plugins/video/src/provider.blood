@@ -1,0 +1,409 @@
+/// `plugins/video` Engine-Owned `SimPlugin` + `RenderPlugin` Seam Providers:
+///   - `VideoSimPlugin` (`pe_plugin.SimPlugin<CutsceneVideoState>`, `@deterministic`, O(1) dormant,
+///     `std.Cow` rollback-safe cutscene tick sync + skip-voting)
+///   - `VideoRenderPlugin` (`pe_plugin.RenderPlugin<CutsceneVideoState, VideoRenderState>`, `.Overlay`
+///     stage driving full-screen, UI panel, and in-world material texture overrides via
+///     `pe_render.TextureStore`'s generic external texture override seam, idempotent 0-leak `retire`)
+///
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations when unused), 100% pure Venom
+/// (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_video
+
+pub const VIDEO_PLUGIN_ID: str = "video"
+
+// ---------------------------------------------------------------------------
+// 1. Simulation Plugin (`VideoSimPlugin: pe_plugin.SimPlugin<CutsceneVideoState>`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct VideoSimPlugin {}
+
+priv fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn json_field_u32(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_u64() { .Some(n) => n.to_u32(), .None => fallback }
+        .None => fallback
+    }
+}
+
+priv fn json_field_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+priv fn parse_config_video_specs(config_json: str) -> Vec<world.CutsceneVideoSpec> fails { pe_plugin.PluginError } {
+    let trimmed = config_json.trim()
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" || trimmed == "[]" {
+        return Vec.new<world.CutsceneVideoSpec>()
+    }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON for pe-video config" }
+    }
+    let items_opt: Option<view std.json.Value> = match parsed {
+        .List { .. } => .Some(parsed)
+        .Object { .. } => parsed.get_view("videos")
+        _ => .None
+    }
+    let .Some(list_val) = items_opt else {
+        return Vec.new<world.CutsceneVideoSpec>()
+    }
+    let out = Vec.new<world.CutsceneVideoSpec>()
+    if list_val is .List { items } {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let tid = json_field_str(item, "id") ?? json_field_str(item, "trackId") ?? "video_${i}"
+            let src = json_field_str(item, "source") ?? json_field_str(item, "assetPath") ?? ""
+            let mode = json_field_str(item, "mode") ?? "fullscreen"
+            let target: world.CutsceneVideoTarget = if mode == "ui" || mode == "uiPanel" {
+                .UiPanel { widget_id: json_field_str(item, "widgetId") ?? tid.clone() }
+            } else if mode == "world" || mode == "worldSurface" {
+                .WorldSurface {
+                    entity_id: json_field_str(item, "entityId") ?? tid.clone()
+                    material_slot: json_field_u32(item, "materialSlot", 0u32)
+                }
+            } else {
+                .Fullscreen { letterbox: json_field_bool(item, "letterbox", true) }
+            }
+            let default_hold = target is .Fullscreen { .. }
+            out.push(world.CutsceneVideoSpec {
+                track: world.CutsceneVideoTrack {
+                    track_id: move tid
+                    asset_path: move src
+                    target: move target
+                    start_tick: json_field_u32(item, "startTick", 0u32)
+                    duration_ticks: json_field_u32(item, "durationTicks", 60u32)
+                    fps_num: json_field_u32(item, "fpsNum", 60u32)
+                    fps_den: json_field_u32(item, "fpsDen", 1u32)
+                    width: json_field_u32(item, "width", 1920u32)
+                    height: json_field_u32(item, "height", 1080u32)
+                    looping: json_field_bool(item, "looping", false)
+                    skippable: json_field_bool(item, "skippable", true)
+                    hold_input: json_field_bool(item, "holdInput", default_hold)
+                }
+                skip_by: json_field_str(item, "skipBy") ?? "all"
+                auto_play: json_field_bool(item, "autoPlay", false)
+            })
+        }
+    }
+    out
+}
+
+impl pe_plugin.SimPlugin<CutsceneVideoState> for VideoSimPlugin {
+    fn id(_p: VideoSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(VIDEO_PLUGIN_ID)
+    }
+
+    fn init(_p: VideoSimPlugin, _seed: u32, config_json: str) -> CutsceneVideoState fails { pe_plugin.PluginError } {
+        let specs = parse_config_video_specs(config_json)?
+        if specs.is_empty() {
+            return CutsceneVideoState.dormant()
+        }
+        CutsceneVideoState.from_specs(specs.view_of(), 0u32)
+    }
+
+    fn pre_physics(_p: VideoSimPlugin, mut state: CutsceneVideoState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        // Strictly O(1) dormant when no tracks exist.
+        if state.is_dormant() {
+            return
+        }
+        let no_skips: [u32; 0] = []
+        let _ = state.step_tick(ctx.tick, no_skips, state.total_seats)
+    }
+
+    fn carry(
+        _p: VideoSimPlugin,
+        prev: CutsceneVideoState,
+        mut next: CutsceneVideoState,
+        info: pe_plugin.CarryInfo,
+    ) fails { pe_plugin.PluginError } {
+        if info.has_extension(VIDEO_PLUGIN_ID) {
+            next = prev.snapshot_cow()
+        }
+    }
+
+    fn shift_frame(_p: VideoSimPlugin, mut _state: CutsceneVideoState, _delta: pe_math.Vec3) fails { pe_plugin.PluginError } {}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Render Plugin (`VideoRenderState` & `VideoRenderPlugin: pe_plugin.RenderPlugin`)
+// ---------------------------------------------------------------------------
+
+/// Live device-owned GPU video render state mounted behind `pe_plugin.RenderPlugin` (`.Overlay`)
+/// and host renderers. Strictly O(1) dormant (0 GPU allocations until a surface is registered),
+/// idempotent 0-leak `retire` / `retire_on_device`.
+pub struct VideoRenderState {
+    pub registry: Option<VideoSurfaceRegistry> = .None
+    pub last_overlay_draws: u32 = 0u32
+    pub prepared_frames: u64 = 0u64
+    pub passes_encoded: u64 = 0u64
+    pub active_track_count: u32 = 0u32
+    pub current_tick: u32 = 0u32
+    pub target_format: u32 = pe_gpu_abi.FMT_RGBA16FLOAT
+    pub transfer_mode: u32 = VIDEO_TRANSFER_SRGB_TO_LINEAR
+    pub fault: Option<str> = .None
+}
+
+pub fn VideoRenderState.dormant() -> VideoRenderState {
+    VideoRenderState {}
+}
+
+@inline
+pub fn VideoRenderState.has_gpu_resources(s: view VideoRenderState) -> bool {
+    !(s.registry is .None)
+}
+
+@inline
+pub fn VideoRenderState.is_dormant(s: view VideoRenderState) -> bool {
+    s.registry is .None
+}
+
+pub fn VideoRenderState.check(s: view VideoRenderState) -> Result<(), str> {
+    if s.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Lazily allocates `VideoSurfaceRegistry` on first registration and allocates a video target texture.
+pub fn VideoRenderState.register_surface(
+    mut s: VideoRenderState,
+    mut k: pe_render.Keeper,
+    move track_id: str,
+    move target: world.CutsceneVideoTarget,
+    width: u32,
+    height: u32,
+    video_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    if s.registry is .None {
+        s.registry = .Some(VideoSurfaceRegistry.create(mut k, s.target_format)?)
+    }
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        let k_err: Option<pe_render.KeepError> = .None
+        let a_err: Option<pe_gpu_abi.AbiError> = .None
+        let tex_id = reg.register_surface(mut k, move track_id, move target, width, height, video_format) catch {
+            pe_render.KeepError.Full { label, wanted, left } => { k_err = .Some(pe_render.KeepError.Full { label, wanted, left }); 0u32 }
+            pe_render.KeepError.Format { label, format } => { k_err = .Some(pe_render.KeepError.Format { label, format }); 0u32 }
+            err => { a_err = .Some(err); 0u32 }
+        }
+        s.active_track_count = reg.surfaces.len().to_u32()
+        s.registry = .Some(move reg)
+        if k_err is .Some(err) { fail err }
+        if a_err is .Some(err) { fail err }
+        return tex_id
+    }
+    0u32
+}
+
+/// Unregisters a surface and immediately retires the entire registry when zero surfaces remain (0 leaks).
+pub fn VideoRenderState.unregister_surface(
+    mut s: VideoRenderState,
+    mut k: pe_render.Keeper,
+    track_id: str,
+) -> bool {
+    let removed = false
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        removed = reg.unregister_surface(mut k, track_id)
+        if reg.surfaces.is_empty() {
+            reg.give_back(mut k)
+            s.active_track_count = 0u32
+        } else {
+            s.active_track_count = reg.surfaces.len().to_u32()
+            s.registry = .Some(move reg)
+        }
+    }
+    removed
+}
+
+pub fn VideoRenderState.texture_id_of(s: VideoRenderState, track_id: str) -> Option<u32> {
+    match s.registry {
+        .Some(reg) => reg.texture_id_of(track_id)
+        .None => .None
+    }
+}
+
+pub fn VideoRenderState.view_id_of(s: VideoRenderState, track_id: str) -> Option<u32> {
+    match s.registry {
+        .Some(reg) => reg.view_id_of(track_id)
+        .None => .None
+    }
+}
+
+pub fn VideoRenderState.note_frame(mut s: VideoRenderState, track_id: str, pts_ns: u64) -> bool {
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        let ok = reg.note_frame(track_id, pts_ns)
+        s.registry = .Some(move reg)
+        return ok
+    }
+    false
+}
+
+/// Synchronizes all active `WorldSurface` video tracks into `pe_render.TextureStore`.
+pub fn VideoRenderState.sync_world_overrides(
+    s: VideoRenderState,
+    mut wear: pe_render.TextureStore,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let .Some(reg) = s.registry else { return 0u32 }
+    sync_world_video_overrides(reg, mut wear, mut k, mut enc)?
+}
+
+/// Composites all active `UiPanel` video tracks onto a UI render target.
+pub fn VideoRenderState.encode_ui_panels(
+    mut s: VideoRenderState,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    viewport_w: u32,
+    viewport_h: u32,
+    widget_rects: [(str, [f32; 4])],
+    target_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        let res = try encode_ui_video_panels(
+            mut reg, mut k, mut enc, target_view_id, viewport_w, viewport_h, widget_rects, target_format,
+        )
+        s.registry = .Some(move reg)
+        match res {
+            .Ok(n) => return n
+            .Err(err) => fail err
+        }
+    }
+    0u32
+}
+
+/// Encodes active `Fullscreen` video tracks inside `Painter.draw_with_stages` at `.Overlay` stage!
+/// Strictly O(1) dormant no-op when `stage != .Overlay` or no registry is allocated.
+pub fn VideoRenderState.encode_stage(
+    mut s: VideoRenderState,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut dev: pe_gpu_abi.GpuDevice,
+) {
+    if stage != .Overlay || s.registry is .None {
+        return
+    }
+    s.last_overlay_draws = 0u32
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        let tracks = reg.fullscreen_tracks()
+        let drawn = 0u32
+        for i in 0u64..tracks.len() {
+            let (tid, lb) = tracks[i]
+            let opts = VideoPresentOptions {
+                dst_view_id: ctx.color_view.id
+                dst_width: ctx.width
+                dst_height: ctx.height
+                dst_format: s.target_format
+                clear_target: false
+                letterbox: lb
+                transfer_mode: s.transfer_mode
+            }
+            let pres = try reg.encode_present_on_device(mut dev, mut enc, tid, opts)
+            match pres {
+                .Ok(ok) => {
+                    if ok { drawn += 1u32 }
+                }
+                .Err(err) => {
+                    s.fault = .Some("video overlay encode failed: ${err}")
+                    break
+                }
+            }
+        }
+        s.registry = .Some(move reg)
+        s.last_overlay_draws = drawn
+        if drawn > 0u32 {
+            s.passes_encoded += 1u64
+        }
+    }
+}
+
+/// Idempotently retires every GPU resource held by `VideoRenderState` via `Keeper` (0 leaks).
+pub fn VideoRenderState.retire(mut s: VideoRenderState, mut k: pe_render.Keeper) {
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        reg.give_back(mut k)
+    }
+    s.last_overlay_draws = 0u32
+    s.active_track_count = 0u32
+    s.fault = .None
+}
+
+/// Idempotent alias matching `Keeper` cleanup convention.
+pub fn VideoRenderState.give_back(mut s: VideoRenderState, mut k: pe_render.Keeper) {
+    s.retire(mut k)
+}
+
+/// Idempotently retires every GPU resource held by `VideoRenderState` directly on `GpuDevice` (0 leaks).
+pub fn VideoRenderState.retire_on_device(mut s: VideoRenderState, mut dev: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut s.registry, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        let reg = move reg_in
+        reg.retire_on_device(mut dev)
+    }
+    s.last_overlay_draws = 0u32
+    s.active_track_count = 0u32
+    s.fault = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<CutsceneVideoState, VideoRenderState> for VideoRenderPlugin {
+    fn id(_p: VideoRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(VIDEO_PLUGIN_ID)
+    }
+
+    fn stages(_p: VideoRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        let out = Vec.with_capacity<pe_plugin.RenderStage>(1u64)
+        out.push(.Overlay)
+        out
+    }
+
+    fn create(_p: VideoRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> VideoRenderState fails { pe_plugin.PluginError } {
+        // Strictly O(1) dormant: 0 GPU allocations at creation time!
+        VideoRenderState.dormant()
+    }
+
+    fn prepare(
+        _p: VideoRenderPlugin,
+        mut inst: VideoRenderState,
+        mut _device: pe_gpu_abi.GpuDevice,
+        sim: CutsceneVideoState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.prepared_frames += 1u64
+        inst.current_tick = frame.tick
+        if sim.is_dormant() {
+            inst.active_track_count = 0u32
+            return
+        }
+        if sim.director is .Some(cv) {
+            inst.active_track_count = cv.view().tracks.len().to_u32()
+        }
+    }
+
+    fn encode(
+        _p: VideoRenderPlugin,
+        mut inst: VideoRenderState,
+        stage: pe_plugin.RenderStage,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        _ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        // Strictly O(1) dormant when unused or outside `.Overlay`.
+        if stage != .Overlay || inst.registry is .None {
+            return
+        }
+        inst.passes_encoded += 1u64
+    }
+}

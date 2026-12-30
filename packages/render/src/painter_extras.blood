@@ -187,7 +187,6 @@ pub struct PainterExtras {
     pub toggles: RenderToggles
     pub spine: LiveFrameSpine
     pub w10: PainterW10Stages
-    pub video: Option<VideoSurfaceRegistry> = .None
     pub last_stage_mask: u32
     pub last_opaque_plugin_dispatches: u32 = 0u32
     pub last_opaque_plugin_draws: u32 = 0u32
@@ -1931,115 +1930,6 @@ pub fn Painter.hdr10_target_image(t: Painter) -> Option<pe_gpu_abi.Image> {
     match t.extras.w10.hdr10_target {
         .Some((img, _, _, _)) => .Some(img)
         .None => .None
-    }
-}
-
-/// Lazily registers a live runtime video surface on `PainterExtras.video` (`0` GPU leases when unused).
-pub fn Painter.register_video_surface(
-    mut t: Painter,
-    mut k: Keeper,
-    move track_id: str,
-    move target: world.CutsceneVideoTarget,
-    width: u32,
-    height: u32,
-    video_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
-) -> u32 fails { KeepError, pe_gpu_abi.AbiError } {
-    if t.extras.video is .None {
-        t.extras.video = .Some(VideoSurfaceRegistry.create(mut k)?)
-    }
-    if std.mem.replace(mut t.extras.video, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
-        let reg = move reg_in
-        let k_err: Option<KeepError> = .None
-        let a_err: Option<pe_gpu_abi.AbiError> = .None
-        let tex_id = reg.register_surface(mut k, move track_id, move target, width, height, video_format) catch {
-            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }); 0u32 }
-            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }); 0u32 }
-            err => { a_err = .Some(err); 0u32 }
-        }
-        t.extras.video = .Some(move reg)
-        if k_err is .Some(err) { fail err }
-        if a_err is .Some(err) { fail err }
-        return tex_id
-    }
-    0u32
-}
-
-/// Unregisters a runtime video surface and retires all of its GPU resources immediately.
-pub fn Painter.unregister_video_surface(mut t: Painter, mut k: Keeper, track_id: str) -> bool {
-    let removed = false
-    let empty_after = false
-    if std.mem.replace(mut t.extras.video, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
-        let reg = move reg_in
-        removed = reg.unregister_surface(mut k, track_id)
-        empty_after = reg.surfaces.is_empty()
-        if empty_after {
-            reg.give_back(mut k)
-        } else {
-            t.extras.video = .Some(move reg)
-        }
-    }
-    removed
-}
-
-pub fn Painter.video_texture_id(t: Painter, track_id: str) -> Option<u32> {
-    match t.extras.video {
-        .Some(reg) => reg.texture_id_of(track_id)
-        .None => .None
-    }
-}
-
-pub fn Painter.video_view_id(t: Painter, track_id: str) -> Option<u32> {
-    match t.extras.video {
-        .Some(reg) => reg.view_id_of(track_id)
-        .None => .None
-    }
-}
-
-pub fn Painter.has_video_resources(t: Painter) -> bool {
-    !(t.extras.video is .None)
-}
-
-/// Retires `PainterExtras.video` (`VideoSurfaceRegistry`) cleanly with 0 leaked GPU leases.
-pub fn Painter.release_video_registry(mut t: Painter, mut k: Keeper) {
-    if std.mem.replace(mut t.extras.video, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
-        let reg = move reg_in
-        reg.give_back(mut k)
-    }
-}
-
-/// Presents any registered `Fullscreen` video tracks into `overlay_view` during `.Overlay` stage.
-fn Painter.record_video_overlay(
-    mut t: Painter,
-    mut k: Keeper,
-    mut e: pe_gpu_abi.CommandEncoder,
-    overlay_view: pe_gpu_abi.ImageView,
-    width: u32,
-    height: u32,
-) fails { pe_gpu_abi.AbiError } {
-    if std.mem.replace(mut t.extras.video, Option<VideoSurfaceRegistry>.None) is .Some(reg_in) {
-        let reg = move reg_in
-        let tracks = reg.fullscreen_tracks()
-        let err_out: Option<pe_gpu_abi.AbiError> = .None
-        for i in 0u64..tracks.len() {
-            let (tid, lb) = tracks[i]
-            let opts = VideoPresentOptions {
-                dst_view_id: overlay_view.id
-                dst_width: width
-                dst_height: height
-                dst_format: HDR
-                clear_target: false
-                letterbox: lb
-                transfer_mode: VIDEO_TRANSFER_SRGB_TO_LINEAR
-            }
-            let pres = try reg.encode_present(mut k, mut e, tid, opts)
-            if pres is .Err(err) {
-                err_out = .Some(err)
-                break
-            }
-        }
-        t.extras.video = .Some(move reg)
-        if !tracks.is_empty() { t.extras.last_passes.push("video overlay") }
-        if err_out is .Some(err) { fail err }
     }
 }
 

@@ -1246,6 +1246,7 @@ pub fn pe_gpu_set_debug_draw(handle: u64, on: u32) -> u32 {
     0u32
 }
 
+// #if pe-video
 /// Registers a GPU video surface on `WebScenePainter.video_registry`.
 /// `target_kind`: `0` = Fullscreen (`letterbox != 0`), `1` = UiPanel (`target_id` = widget_id),
 /// `2` = WorldSurface (`target_id` = entity_id, `material_slot`).
@@ -1322,6 +1323,7 @@ pub fn pe_gpu_video_note_frame(handle: u64, track_id: [u8], pts_ns: u64) -> u32 
     }
     0u32
 }
+// #endif pe-video
 
 @export("pe_gpu_sky")
 pub fn pe_gpu_sky(handle: u64, sky_bytes: [u8], mut header: [u32]) -> u32 {
@@ -3065,18 +3067,9 @@ pub fn pe_game_camera(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
     write_str_out(merged, mut out)
 }
 
-priv fn video_phase_name(p: world.CutsceneVideoPhase) -> str {
-    match p {
-        .Pending => "pending"
-        .Playing => "playing"
-        .Paused => "paused"
-        .Skipped => "skipped"
-        .Finished => "finished"
-    }
-}
-
-/// Serializes all currently active (non-EOF, started) `Arcade.cutscene_video` tracks on `WebGameSession`
-/// as a JSON array so `web/runtime.mjs` automatically opens/syncs/closes `VideoSurfaceManager` tracks!
+// #if pe-video
+/// Serializes all currently active (non-EOF, started) authored `game.videos` tracks on `WebGameSession`
+/// via `pe_video.serialize_active_videos_from_specs` so `web/runtime.mjs` opens/syncs/closes tracks!
 @export("pe_game_active_videos_json")
 pub fn pe_game_active_videos_json(handle: u64, mut out: [u8]) -> u32 {
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
@@ -3084,72 +3077,15 @@ pub fn pe_game_active_videos_json(handle: u64, mut out: [u8]) -> u32 {
     let json = {
         let gv = gb.view_of()
         let tick = gv[0u64].run.state.tick
-        match gv[0u64].run.state.play.cutscene_video {
+        match gv[0u64].run.template {
             .None => "[]"
-            .Some(cv) => {
-                let dir = cv.view()
-                if dir.tracks.is_empty() {
+            .Some(proj) => {
+                if proj.game.videos.is_empty() {
                     "[]"
                 } else {
                     let seats = gv[0u64].run.state.play.controls.active_seats()
                     let total_seats = if seats.is_empty() { 1u32 } else { seats.len().to_u32() }
-                    let jw = std.json.Writer.new()
-                    jw.begin_array()
-                    let keys = dir.tracks.keys_view()
-                    let vals = dir.tracks.vals_view()
-                    for i in 0u64..keys.len() {
-                        let st = vals[i]
-                        if st.is_done(tick) || tick < st.start_tick { continue }
-                        let tr = st.track.view()
-                        let smp = st.sample(tick, total_seats)
-                        jw.begin_object()
-                        jw.field_str("trackId", keys[i])
-                        jw.field_str("assetPath", tr.asset_path)
-                        match tr.target {
-                            .Fullscreen { letterbox } => {
-                                jw.field_str("targetMode", "fullscreen")
-                                jw.field_u64("targetKind", 0u64)
-                                jw.field_bool("letterbox", letterbox)
-                                jw.field_str("widgetId", "")
-                                jw.field_str("entityId", "")
-                                jw.field_u64("materialSlot", 0u64)
-                            }
-                            .UiPanel { widget_id } => {
-                                jw.field_str("targetMode", "ui_panel")
-                                jw.field_u64("targetKind", 1u64)
-                                jw.field_bool("letterbox", false)
-                                jw.field_str("widgetId", widget_id)
-                                jw.field_str("entityId", "")
-                                jw.field_u64("materialSlot", 0u64)
-                            }
-                            .WorldSurface { entity_id, material_slot } => {
-                                jw.field_str("targetMode", "world_surface")
-                                jw.field_u64("targetKind", 2u64)
-                                jw.field_bool("letterbox", false)
-                                jw.field_str("widgetId", "")
-                                jw.field_str("entityId", entity_id)
-                                jw.field_u64("materialSlot", material_slot.to_u64())
-                            }
-                        }
-                        jw.field_u64("width", tr.width.to_u64())
-                        jw.field_u64("height", tr.height.to_u64())
-                        jw.field_u64("startTick", st.start_tick.to_u64())
-                        jw.field_u64("durationTicks", st.duration_ticks.to_u64())
-                        jw.field_u64("tickRateHz", st.tick_rate_hz.to_u64())
-                        jw.field_bool("looping", st.looping)
-                        jw.field_bool("paused", st.paused)
-                        jw.field_bool("skipped", st.skipped_at_tick is .Some(_))
-                        jw.field_bool("eof", smp.eof)
-                        jw.field_str("phase", video_phase_name(smp.phase))
-                        jw.field_u64("ptsNs", smp.pts_ns)
-                        jw.field_u64("frameIndex", smp.frame_index)
-                        jw.field_bool("holdInput", tr.hold_input)
-                        jw.field_f64("audioGain", tr.audio_gain.to_f64())
-                        jw.field_bool("hdrPq", tr.hdr_pq)
-                        jw.end_object()
-                    }
-                    jw.end_array()
-                    jw.finish()
+                    pe_video.serialize_active_videos_from_specs(proj.game.videos.view_of(), tick, total_seats)
                 }
             }
         }
@@ -3159,6 +3095,7 @@ pub fn pe_game_active_videos_json(handle: u64, mut out: [u8]) -> u32 {
     gl[0u64].last_out_is_save = false
     write_str_out(json, mut out)
 }
+// #endif pe-video
 
 priv fn write_json_f32_3(mut jw: std.json.Writer, v: [f32; 3]) {
     jw.begin_array()
@@ -4430,6 +4367,39 @@ test "w12c6_web_exports_active_videos_gpu_video_and_enhanced_input" {
         "environment": { "waterY": -10.0 },
         "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
         "play": { "state": {}, "controls": { "move": false } },
+        "videos": [
+          {
+            "id": "intro_web",
+            "source": "videos/intro.webm",
+            "mode": "fullscreen",
+            "letterbox": true,
+            "width": 1280,
+            "height": 720,
+            "fpsNum": 30,
+            "fpsDen": 1,
+            "startTick": 30,
+            "durationTicks": 3,
+            "looping": false,
+            "skippable": true,
+            "holdInput": false,
+            "autoPlay": true
+          },
+          {
+            "id": "hud_panel",
+            "source": "videos/hud.webm",
+            "target": { "mode": "ui", "widgetId": "vid-box" },
+            "width": 320,
+            "height": 180,
+            "fpsNum": 30,
+            "fpsDen": 1,
+            "startTick": 30,
+            "durationTicks": 60,
+            "looping": true,
+            "skippable": false,
+            "holdInput": false,
+            "autoPlay": true
+          }
+        ],
         "pluginConfigs": { "cinema": { "enabled": true } }
       },
       "scene": {
@@ -4483,45 +4453,8 @@ test "w12c6_web_exports_active_videos_gpu_video_and_enhanced_input" {
     let cam_str1 = std.text.from_utf8_lossy(cam_buf1[0u64..n_cam1.to_u64()])
     assert cam_str1 != cam_str0
 
-    // 2. Arcade.cutscene_video -> pe_game_active_videos_json & EOF auto-pruning!
-    if std.hot.try_box_take<std.Box<WebGameSession>>(gh) is .Some(gb) {
-        let gl = gb.view_of_mut()
-        let cur_tick = gl[0u64].run.state.tick
-        gl[0u64].run.state.play.play_video(world.CutsceneVideoTrack {
-            track_id: "intro_web"
-            asset_path: "videos/intro.webm"
-            target: .Fullscreen { letterbox: true }
-            width: 1280u32
-            height: 720u32
-            fps_num: 30u32
-            fps_den: 1u32
-            duration_ticks: 3u32
-            looping: false
-            skippable: true
-            hold_input: false
-            audio_gain: 1.0f32
-            hdr_pq: false
-        }, cur_tick, "any")
-        gl[0u64].run.state.play.play_video(world.CutsceneVideoTrack {
-            track_id: "hud_panel"
-            asset_path: "videos/hud.webm"
-            target: .UiPanel { widget_id: "vid-box" }
-            width: 320u32
-            height: 180u32
-            fps_num: 30u32
-            fps_den: 1u32
-            duration_ticks: 60u32
-            looping: true
-            skippable: false
-            hold_input: false
-            audio_gain: 1.0f32
-            hdr_pq: false
-        }, cur_tick, "any")
-        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
-    } else {
-        assert false
-        return
-    }
+    // #if pe-video
+    // 2. game.videos -> pe_game_active_videos_json & EOF auto-pruning!
     let vid_buf: [u8; 4096] = [0u8; 4096]
     let vn = pe_game_active_videos_json(gh, mut vid_buf)
     assert vn > 2u32
@@ -4529,7 +4462,7 @@ test "w12c6_web_exports_active_videos_gpu_video_and_enhanced_input" {
     assert vjson.contains("\"trackId\":\"intro_web\"") && vjson.contains("\"targetMode\":\"fullscreen\"")
     assert vjson.contains("\"trackId\":\"hud_panel\"") && vjson.contains("\"widgetId\":\"vid-box\"")
 
-    // Advance 4 ticks past `intro_web` EOF (`durationTicks: 3`): only `hud_panel` remains active!
+    // Advance 4 ticks past `intro_web` EOF (`startTick: 30, durationTicks: 3`): only `hud_panel` remains active!
     assert pe_game_advance(gh, 4u32) == 34i64
     let vn2 = pe_game_active_videos_json(gh, mut vid_buf)
     let vjson2 = std.text.from_utf8_lossy(vid_buf[0u64..vn2.to_u64()])
@@ -4551,6 +4484,7 @@ test "w12c6_web_exports_active_videos_gpu_video_and_enhanced_input" {
     assert pe_gpu_video_note_frame(rh, tid_b, 16_666_667u64) == 1u32
     assert pe_gpu_video_unregister(rh, tid_b) == 1u32
     assert pe_gpu_video_unregister(rh, tid_b) == 0u32
+    // #endif pe-video
 
     // 4. pe_input_bind_enhanced_json & pe_input_step_enhanced_json!
     let ih = pe_input_rules_open()

@@ -684,3 +684,48 @@ test "Wave B2-UI-PASS: unlinked compile-time stripping removes 100% of pe-ui sym
         assert !web_off_pr.contains("pe_ui.") && !web_off_pr.contains("pe-ui") && !web_off_pr.contains("UiOverlayPipelines")
     }
 }
+
+test "Wave B5-VIDEO: unlinked compile-time stripping removes 100% of pe-video symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let video_files: [str; 3] = [
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-web/src/lib.blood",
+            "targets/player-web/src/scene_render.blood",
+        ]
+        let linked_video: [str; 1] = ["pe-video"]
+        for i in 0u64..video_files.len() {
+            let src = std.sys.Fs.read_text(video_files[i])?
+            assert src.contains("// #if pe-video") && src.contains("// #endif pe-video")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_video.")
+            assert !stripped.contains("pe-video")
+            assert !stripped.contains("VideoSurfaceRegistry")
+            assert !stripped.contains("CutsceneVideoDirector")
+            let .Ok(kept) = runtime_for_plugins(src, linked_video, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_video.")
+        }
+
+        // Offline custom desktop & web players without `pe-video` carry 0 bytes of `plugins/video`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_sc = text_of(off.files, "program/src/shown_scene.blood")
+        assert !off_ws.contains("plugins/video")
+        assert !off_pkg.contains("pe-video")
+        assert !off_sc.contains("pe_video.") && !off_sc.contains("pe-video") && !off_sc.contains("VideoSurfaceRegistry")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_ex = text_of(web_off.files, "program/src/exports.blood")
+        let web_off_sr = text_of(web_off.files, "program/src/scene_render.blood")
+        assert !web_off_ws.contains("plugins/video")
+        assert !web_off_pkg.contains("pe-video")
+        assert !web_off_ex.contains("pe_video.") && !web_off_ex.contains("pe-video") && !web_off_ex.contains("pe_gpu_video_")
+        assert !web_off_sr.contains("pe_video.") && !web_off_sr.contains("pe-video") && !web_off_sr.contains("VideoSurfaceRegistry")
+    }
+}

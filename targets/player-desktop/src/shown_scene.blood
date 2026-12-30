@@ -75,7 +75,7 @@ priv fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
     let _ = d.retire_resource(b.layer.lease)
 }
 
-/// Native desktop hardware video decoder handle bound to a `pe_render.VideoSurfaceRegistry` track.
+/// Native desktop hardware video decoder handle bound to an active runtime video track.
 pub struct DesktopVideoTrack {
     pub track_id: str
     pub video_handle: u64
@@ -90,7 +90,6 @@ pub struct DesktopVideoTrack {
     pub paused: bool = false
     pub has_target_pts: bool = false
     pub target_pts_ns: u64 = 0u64
-    pub uses_painter_registry: bool = false
     pub asset_path: str = ""
 }
 
@@ -336,8 +335,10 @@ struct ShownScene {
     surface_white: f32 = 0.0f32
     /// Live HDR10 PQ / HLG / EDR swapchain display encoder targeting view `0` directly.
     hdr10_stage: Option<pe_render.Hdr10DisplayStage> = .None
-    /// Live W11-1 GPU video player registry & native Dawn hardware video tracks.
-    video_registry: Option<pe_render.VideoSurfaceRegistry> = .None
+    // #if pe-video
+    video_registry: Option<pe_video.VideoSurfaceRegistry> = .None
+    video_director: Option<std.Cow<pe_video.CutsceneVideoDirector>> = .None
+    // #endif pe-video
     video_tracks: Vec<DesktopVideoTrack> = Vec.new<DesktopVideoTrack>()
     video_ui_rects: Vec<(str, [f32; 4])> = Vec.new<(str, [f32; 4])>()
     video_failed_tracks: Vec<(str, u32)> = Vec.new<(str, u32)>()
@@ -454,6 +455,14 @@ pub fn ShownScene.open_stage(
     let open_env = pack.project.game.environment.clone_env()
     let destruction = DesktopEffects.has_destruction(pack.project)
     let pcg_project = shown_pcg_project_snapshot(pack.project)
+    // #if pe-video
+    let video_director: Option<std.Cow<pe_video.CutsceneVideoDirector>> = if !pack.project.game.videos.is_empty() {
+        let dir = pe_video.CutsceneVideoDirector.from_specs(pack.project.game.videos.view_of(), 0u32)
+        if dir.tracks.is_empty() { .None } else { .Some(std.Cow.new(move dir)) }
+    } else {
+        .None
+    }
+    // #endif pe-video
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(compact, move shoreline)
     let effects = DesktopEffects {}
@@ -552,6 +561,9 @@ pub fn ShownScene.open_stage(
         active_cloth
         active_grooms
         gpu_features
+        // #if pe-video
+        video_director: move video_director
+        // #endif pe-video
         pcg_project: move pcg_project
     })
 }
@@ -813,6 +825,11 @@ fn ShownScene.draw(
         if s.hdr10_direct_active() {
             let _ = s.present_hdr10_to_swapchain(mut k, .None)?
         }
+        // #if pe-video
+        if !s.hdr10_direct_active() && s.video_registry is .Some(_) {
+            let _ = s.present_video_overlay(mut k, render_size)?
+        }
+        // #endif pe-video
         s.fresh = false
         return .Ok(())
     }
@@ -840,6 +857,11 @@ fn ShownScene.draw(
                 if s.hdr10_direct_active() {
                     let _ = s.present_hdr10_to_swapchain(mut k, .None)?
                 }
+                // #if pe-video
+                if !s.hdr10_direct_active() && s.video_registry is .Some(_) {
+                    let _ = s.present_video_overlay(mut k, render_size)?
+                }
+                // #endif pe-video
                 return .Ok(())
             }
             .Err(why) => return .Err("the picture could not be prepared: ${why}")
@@ -889,13 +911,11 @@ pub fn ShownScene.has_active_fullscreen_video(s: ShownScene) -> bool {
             return true
         }
     }
-    if !s.stage.is_empty() {
-        if s.stage[0u64].painter.extras.video is .Some(reg) && !reg.fullscreen_tracks().is_empty() { return true }
-    } else if !s.painter.is_empty() {
-        if s.painter[0u64].extras.video is .Some(reg) && !reg.fullscreen_tracks().is_empty() { return true }
-    } else if s.video_registry is .Some(reg) && !reg.fullscreen_tracks().is_empty() {
+    // #if pe-video
+    if s.video_registry is .Some(reg) && !reg.fullscreen_tracks().is_empty() {
         return true
     }
+    // #endif pe-video
     false
 }
 
@@ -954,41 +974,18 @@ pub fn ShownScene.draw_ui(
     }
     if n == 0u32 && s.video_ui_rects.is_empty() { return .Ok(0u32) }
     let ui_video_count = 0u32
+    // #if pe-video
     if !s.video_ui_rects.is_empty() {
-        let ov = pe_ui.UiOverlayView {
-            vp: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
-            port: [0u32, 0u32, need_w, need_h]
-            depth_view_id: 0u32
-            depth_offset: [0.0f32, 0.0f32]
-        }
-        if !s.stage.is_empty() {
-            if std.mem.replace(mut s.stage[0u64].painter.extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-                let reg = move reg_in
-                let vc_res = try pe_ui.encode_ui_video_panels(
-                    mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
-                )
-                s.stage[0u64].painter.extras.video = .Some(move reg)
-                if vc_res is .Ok(vc) { ui_video_count += vc }
-            }
-        } else if !s.painter.is_empty() {
-            if std.mem.replace(mut s.painter[0u64].extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-                let reg = move reg_in
-                let vc_res = try pe_ui.encode_ui_video_panels(
-                    mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
-                )
-                s.painter[0u64].extras.video = .Some(move reg)
-                if vc_res is .Ok(vc) { ui_video_count += vc }
-            }
-        }
-        if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+        if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg_in) {
             let reg = move reg_in
-            let vc_res = try pe_ui.encode_ui_video_panels(
-                mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
+            let vc_res = try pe_video.encode_ui_video_panels(
+                mut reg, mut k, mut enc, blit.target_view.id, need_w, need_h, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
             )
             s.video_registry = .Some(move reg)
             if vc_res is .Ok(vc) { ui_video_count += vc }
         }
     }
+    // #endif pe-video
     if n == 0u32 && ui_video_count == 0u32 { return .Ok(0u32) }
     // When direct HDR10 PQ/HLG swapchain presentation is active, composite the SDR UI layer
     // linearly in display nits inside `Hdr10DisplayStage.encode_to_swapchain` targeting view `0`!
@@ -1111,9 +1108,39 @@ pub fn ShownScene.resolve_video_asset_path(root: str, asset_path: str) -> Option
     .Some(trimmed.clone())
 }
 
+// #if pe-video
+/// Returns true iff `ShownScene` currently owns allocated GPU video surface resources.
+pub fn ShownScene.has_video_resources(s: ShownScene) -> bool {
+    !(s.video_registry is .None)
+}
+
+/// Starts deterministic runtime cutscene video playback on `ShownScene.video_director`.
+pub fn ShownScene.play_video(
+    mut s: ShownScene,
+    move track: world.CutsceneVideoTrack,
+    tick: u32,
+    skip_by: str = "all",
+) {
+    let cv = match s.video_director.take() {
+        .Some(c) => move c
+        .None => std.Cow.new(pe_video.CutsceneVideoDirector.new())
+    }
+    let own = cv.edit()
+    own[0u64].play_with_skip_by(move track, tick, skip_by)
+    s.video_director = .Some(move cv)
+}
+
+/// Stops a track in `ShownScene.video_director`.
+pub fn ShownScene.stop_video(mut s: ShownScene, track_id: str) -> bool {
+    let .Some(cv) = s.video_director.take() else { return false }
+    let own = cv.edit()
+    let removed = own[0u64].stop(track_id)
+    s.video_director = .Some(move cv)
+    removed
+}
+
 /// Opens a hardware-decoded runtime video file (`MP4`/`MOV`/AV1/H.264/HEVC/PEV0) via `WgpuRaw.video_open`,
-/// binding its GPU target texture into `Painter.register_video_surface` (or `s.video_registry` in planar mode)
-/// for fullscreen, UI panel, or in-world material playback.
+/// binding its GPU target texture into `s.video_registry` for fullscreen, UI panel, or in-world playback.
 pub fn ShownScene.open_video_file(
     mut s: ShownScene,
     ctx_id: u64,
@@ -1130,41 +1157,22 @@ pub fn ShownScene.open_video_file(
     let _ = s.close_video_track(mut k, track_id)
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
-    let uses_painter = !s.stage.is_empty() || !s.painter.is_empty()
-    let tex_id: u32 = if !s.stage.is_empty() {
-        s.stage[0u64].painter.register_video_surface(
-            mut k, track_id.clone(), target.clone(), w, h,
-        ) catch {
-            pe_render.KeepError.Full { label, .. } => return .Err("video surface '${label}' out of GPU budget")
-            pe_render.KeepError.Format { label, .. } => return .Err("video surface '${label}' unsupported format")
-            _ => return .Err("video surface registration failed")
+    let target_fmt = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
+    if s.video_registry is .None {
+        let reg = pe_video.VideoSurfaceRegistry.create(mut k, target_fmt) catch {
+            e => return .Err("video surface registry creation failed: ${e}")
         }
-    } else if !s.painter.is_empty() {
-        s.painter[0u64].register_video_surface(
-            mut k, track_id.clone(), target.clone(), w, h,
-        ) catch {
-            pe_render.KeepError.Full { label, .. } => return .Err("video surface '${label}' out of GPU budget")
-            pe_render.KeepError.Format { label, .. } => return .Err("video surface '${label}' unsupported format")
-            _ => return .Err("video surface registration failed")
-        }
-    } else {
-        let target_fmt = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
-        if s.video_registry is .None {
-            let reg = pe_render.VideoSurfaceRegistry.create(mut k, target_fmt) catch {
-                e => return .Err("video surface registry creation failed: ${e}")
-            }
-            s.video_registry = .Some(move reg)
-        }
-        let .Some(reg_in) = std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
-            return .Err("video surface registry unavailable")
-        }
-        let reg = move reg_in
-        let tex_id_opt: Option<u32> = try reg.register_surface(mut k, track_id.clone(), target.clone(), w, h)
         s.video_registry = .Some(move reg)
-        match tex_id_opt {
-            .Some(id) => id
-            .None => return .Err("video surface registration failed")
-        }
+    }
+    let .Some(reg_in) = std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) else {
+        return .Err("video surface registry unavailable")
+    }
+    let reg = move reg_in
+    let tex_id_opt: Option<u32> = try reg.register_surface(mut k, track_id.clone(), target.clone(), w, h)
+    s.video_registry = .Some(move reg)
+    let tex_id = match tex_id_opt {
+        .Some(id) => id
+        .None => return .Err("video surface registration failed")
     }
     if tex_id == 0u32 {
         return .Err("video surface registration returned zero texture id")
@@ -1176,21 +1184,21 @@ pub fn ShownScene.open_video_file(
     let flags = if looping { pe.ffi.wgpu.VIDEO_FLAG_LOOP } else { 0u32 }
     let handle = pe.ffi.wgpu.WgpuRaw.video_open(ctx_id, std.bytes.of_str(path), tex_id, flags)
     if handle == 0u64 {
-        if !s.stage.is_empty() {
-            let _ = s.stage[0u64].painter.unregister_video_surface(mut k, track_id)
-        } else if !s.painter.is_empty() {
-            let _ = s.painter[0u64].unregister_video_surface(mut k, track_id)
-        } else if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(r2) {
+        if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(r2) {
             let r = move r2
             let _ = r.unregister_surface(mut k, track_id)
-            s.video_registry = .Some(move r)
+            if r.surfaces.is_empty() {
+                r.give_back(mut k)
+            } else {
+                s.video_registry = .Some(move r)
+            }
         }
         return .Err("WgpuRaw.video_open failed for '${path}'")
     }
     s.video_tracks.push(DesktopVideoTrack {
         track_id: track_id.clone(), video_handle: handle, target: target.clone(), width: w, height: h
         start_tick, tick_rate_hz: std.num.max<u32>(tick_rate_hz, 1u32), looping, eof: false, last_pts_ns: 0u64
-        paused: false, has_target_pts: false, target_pts_ns: 0u64, uses_painter_registry: uses_painter, asset_path: path.clone()
+        paused: false, has_target_pts: false, target_pts_ns: 0u64, asset_path: path.clone()
     })
     .Ok(handle)
 }
@@ -1210,7 +1218,6 @@ pub fn ShownScene.close_video_track(
     }
     let .Some(idx) = found_idx else { return false }
     let vh = s.video_tracks[idx].video_handle
-    let uses_painter = s.video_tracks[idx].uses_painter_registry
     let widget_to_drop: Option<str> = match s.video_tracks[idx].target {
         .UiPanel { widget_id } => .Some(widget_id.clone())
         _ => .None
@@ -1222,13 +1229,7 @@ pub fn ShownScene.close_video_track(
         .Ok(_) => {}
         .Err(_) => {}
     }
-    if uses_painter {
-        if !s.stage.is_empty() {
-            let _ = s.stage[0u64].painter.unregister_video_surface(mut k, track_id)
-        } else if !s.painter.is_empty() {
-            let _ = s.painter[0u64].unregister_video_surface(mut k, track_id)
-        }
-    } else if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+    if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg_in) {
         let reg = move reg_in
         let _ = reg.unregister_surface(mut k, track_id)
         if reg.surfaces.is_empty() {
@@ -1258,24 +1259,15 @@ priv fn ShownScene.has_failed_video(s: ShownScene, track_id: str, start_tick: u3
     false
 }
 
-/// Synchronizes `ShownScene`'s live desktop hardware video tracks 1:1 with `a.cutscene_video`
-/// (`world.CutsceneVideoDirector`): opens newly active tracks via `ShownScene.open_video_file`,
-/// updates deterministic `target_pts_ns`/`paused` sync state, and closes finished/skipped/stopped tracks!
-pub fn ShownScene.sync_arcade_videos(
+/// Synchronizes `ShownScene`'s live desktop hardware video tracks 1:1 with a `pe_video.CutsceneVideoDirector`.
+pub fn ShownScene.sync_video_director(
     mut s: ShownScene,
     ctx_id: u64,
     mut k: pe_render.Keeper,
     root: str,
-    a: world.Arcade,
+    dir: pe_video.CutsceneVideoDirector,
     tick: u32,
 ) -> Result<u32, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
-    let .Some(cv) = a.cutscene_video else {
-        if !s.video_tracks.is_empty() {
-            s.close_all_videos(mut k)
-        }
-        return .Ok(0u32)
-    }
-    let dir = cv.view()
     if dir.tracks.is_empty() {
         if !s.video_tracks.is_empty() {
             s.close_all_videos(mut k)
@@ -1352,6 +1344,31 @@ pub fn ShownScene.sync_arcade_videos(
     }
     .Ok(active_count)
 }
+// #endif pe-video
+
+/// Synchronizes `ShownScene`'s live desktop hardware video tracks with its active cutscene director
+/// (when the optional video plugin is linked; O(1) no-op when unlinked).
+pub fn ShownScene.sync_arcade_videos(
+    mut s: ShownScene,
+    ctx_id: u64,
+    mut k: pe_render.Keeper,
+    root: str,
+    a: world.Arcade,
+    tick: u32,
+) -> Result<u32, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let _ = a
+    // #if pe-video
+    if s.video_director is .Some(cv) {
+        let dir = cv.clone()
+        return s.sync_video_director(ctx_id, mut k, root, dir.view(), tick)
+    }
+    if !s.video_tracks.is_empty() {
+        s.close_all_videos(mut k)
+    }
+    // #endif pe-video
+    let _ = s; let _ = ctx_id; let _ = k; let _ = root; let _ = tick
+    .Ok(0u32)
+}
 
 /// Populates `s.video_ui_rects` with normalized `[x, y, w, h]` rects resolved from active `interface.Surface`
 /// layout nodes for every registered `CutsceneVideoTarget.UiPanel { widget_id }` track.
@@ -1366,22 +1383,14 @@ pub fn ShownScene.sync_video_ui_rects(
             want_widgets.push((s.video_tracks[i].track_id.clone(), widget_id.clone()))
         }
     }
+    // #if pe-video
     if want_widgets.is_empty() {
-        if !s.stage.is_empty() {
-            if s.stage[0u64].painter.extras.video is .Some(reg) {
-                let panels = reg.ui_panel_tracks()
-                for pi in 0u64..panels.len() { want_widgets.push((panels[pi].0.clone(), panels[pi].1.clone())) }
-            }
-        } else if !s.painter.is_empty() {
-            if s.painter[0u64].extras.video is .Some(reg) {
-                let panels = reg.ui_panel_tracks()
-                for pi in 0u64..panels.len() { want_widgets.push((panels[pi].0.clone(), panels[pi].1.clone())) }
-            }
-        } else if s.video_registry is .Some(reg) {
+        if s.video_registry is .Some(reg) {
             let panels = reg.ui_panel_tracks()
             for pi in 0u64..panels.len() { want_widgets.push((panels[pi].0.clone(), panels[pi].1.clone())) }
         }
     }
+    // #endif pe-video
     s.video_ui_rects.clear()
     if want_widgets.is_empty() || surf.tree.nodes.is_empty() { return }
     let vp_w = if surf.tree.viewport.size[0u64] > 0.0f32 {
@@ -1424,9 +1433,10 @@ pub fn ShownScene.sync_video_ui_rects(
     }
 }
 
+// #if pe-video
 priv fn ShownScene.encode_fullscreen_videos_from(
     s: ShownScene,
-    mut reg: pe_render.VideoSurfaceRegistry,
+    mut reg: pe_video.VideoSurfaceRegistry,
     mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     shown_size: [u32; 2],
@@ -1440,7 +1450,7 @@ priv fn ShownScene.encode_fullscreen_videos_from(
     let count = 0u32
     for fi in 0u64..fs_tracks.len() {
         let (tid, lb) = fs_tracks[fi]
-        let ok = reg.encode_present(mut k, mut enc, tid, pe_render.VideoPresentOptions {
+        let ok = reg.encode_present(mut k, mut enc, tid, pe_video.VideoPresentOptions {
             dst_view_id: target_view_id
             dst_width: dw
             dst_height: dh
@@ -1463,21 +1473,7 @@ pub fn ShownScene.present_video_overlay(
 ) -> Result<u32, str> {
     let enc = pe_gpu_abi.CommandEncoder.new()
     let presented = 0u32
-    if !s.stage.is_empty() {
-        if std.mem.replace(mut s.stage[0u64].painter.extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-            let reg = move reg_in
-            let res = s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size)
-            s.stage[0u64].painter.extras.video = .Some(move reg)
-            presented += res?
-        }
-    } else if !s.painter.is_empty() {
-        if std.mem.replace(mut s.painter[0u64].extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-            let reg = move reg_in
-            let res = s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size)
-            s.painter[0u64].extras.video = .Some(move reg)
-            presented += res?
-        }
-    } else if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+    if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg_in) {
         let reg = move reg_in
         let res = s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size)
         s.video_registry = .Some(move reg)
@@ -1489,10 +1485,11 @@ pub fn ShownScene.present_video_overlay(
     }
     .Ok(presented)
 }
+// #endif pe-video
 
 /// Decodes all active desktop hardware videos synced to `tick`, publishes in-world material slot
-/// overrides into `Painter.wear` (`TextureStore.sync_video_overrides`), optionally presents
-/// fullscreen cutscene videos onto the scene/swapchain target, and closes non-looping tracks on EOF!
+/// overrides into `Painter.wear`, optionally presents fullscreen cutscene videos, and closes
+/// non-looping tracks on EOF (O(1) no-op when the optional video plugin is unlinked).
 pub fn ShownScene.tick_and_present_videos(
     mut s: ShownScene,
     mut k: pe_render.Keeper,
@@ -1501,6 +1498,7 @@ pub fn ShownScene.tick_and_present_videos(
     present_fullscreen: bool = true,
 ) -> Result<u32, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if s.video_tracks.is_empty() { return .Ok(0u32) }
+    // #if pe-video
     let decoded = 0u32
     let eof_tracks = Vec.new<str>()
     let note_updates = Vec.new<(str, u64)>()
@@ -1538,64 +1536,34 @@ pub fn ShownScene.tick_and_present_videos(
     let enc = pe_gpu_abi.CommandEncoder.new()
     let did_work = false
     let fs_presented: u32 = 0u32
-    if !s.stage.is_empty() {
-        if std.mem.replace(mut s.stage[0u64].painter.extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-            let reg = move reg_in
-            for ni in 0u64..note_updates.len() {
-                let _ = reg.note_frame(note_updates[ni].0, note_updates[ni].1)
-            }
-            let sw_res: Result<u32, str> = try {
-                Result<u32, str>.Ok(s.stage[0u64].painter.wear.sync_video_overrides(mut k, mut enc, reg)?)
-            } catch {
-                e => Result<u32, str>.Err("video present failed: ${e}")
-            }
-            let sync_res: Result<u32, str> = match sw_res {
-                .Ok(sw) => if present_fullscreen {
-                    match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
-                        .Ok(fs) => { fs_presented += fs; .Ok(sw + fs) }
-                        .Err(why) => .Err(why)
-                    }
-                } else { .Ok(sw) }
-                .Err(why) => .Err(why)
-            }
-            s.stage[0u64].painter.extras.video = .Some(move reg)
-            if sync_res? > 0u32 { did_work = true }
-        }
-    } else if !s.painter.is_empty() {
-        if std.mem.replace(mut s.painter[0u64].extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
-            let reg = move reg_in
-            for ni in 0u64..note_updates.len() {
-                let _ = reg.note_frame(note_updates[ni].0, note_updates[ni].1)
-            }
-            let sw_res: Result<u32, str> = try {
-                Result<u32, str>.Ok(s.painter[0u64].wear.sync_video_overrides(mut k, mut enc, reg)?)
-            } catch {
-                e => Result<u32, str>.Err("video present failed: ${e}")
-            }
-            let sync_res: Result<u32, str> = match sw_res {
-                .Ok(sw) => if present_fullscreen {
-                    match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
-                        .Ok(fs) => { fs_presented += fs; .Ok(sw + fs) }
-                        .Err(why) => .Err(why)
-                    }
-                } else { .Ok(sw) }
-                .Err(why) => .Err(why)
-            }
-            s.painter[0u64].extras.video = .Some(move reg)
-            if sync_res? > 0u32 { did_work = true }
-        }
-    } else if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+    if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg_in) {
         let reg = move reg_in
         for ni in 0u64..note_updates.len() {
             let _ = reg.note_frame(note_updates[ni].0, note_updates[ni].1)
         }
-        let sync_res: Result<u32, str> = if present_fullscreen {
-            match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
-                .Ok(fs) => { fs_presented += fs; .Ok(fs) }
-                .Err(why) => .Err(why)
+        let sw_res: Result<u32, str> = if !s.stage.is_empty() {
+            try {
+                Result<u32, str>.Ok(pe_video.sync_world_video_overrides(reg, mut s.stage[0u64].painter.wear, mut k, mut enc)?)
+            } catch {
+                e => Result<u32, str>.Err("video present failed: ${e}")
+            }
+        } else if !s.painter.is_empty() {
+            try {
+                Result<u32, str>.Ok(pe_video.sync_world_video_overrides(reg, mut s.painter[0u64].wear, mut k, mut enc)?)
+            } catch {
+                e => Result<u32, str>.Err("video present failed: ${e}")
             }
         } else {
             .Ok(0u32)
+        }
+        let sync_res: Result<u32, str> = match sw_res {
+            .Ok(sw) => if present_fullscreen {
+                match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
+                    .Ok(fs) => { fs_presented += fs; .Ok(sw + fs) }
+                    .Err(why) => .Err(why)
+                }
+            } else { .Ok(sw) }
+            .Err(why) => .Err(why)
         }
         s.video_registry = .Some(move reg)
         if sync_res? > 0u32 { did_work = true }
@@ -1612,10 +1580,13 @@ pub fn ShownScene.tick_and_present_videos(
     if fs_presented > 0u32 {
         s.fullscreen_video_presented = true
     }
-    .Ok(decoded)
+    return .Ok(decoded)
+    // #endif pe-video
+    let _ = k; let _ = tick; let _ = shown_size; let _ = present_fullscreen
+    .Ok(0u32)
 }
 
-/// Closes all native desktop video decoders and releases all `VideoSurfaceRegistry` GPU leases.
+/// Closes all native desktop video decoders and releases all GPU video leases (O(1) no-op when unlinked).
 pub fn ShownScene.close_all_videos(mut s: ShownScene, mut k: pe_render.Keeper) needs { pe.ffi.wgpu.WgpuRaw } {
     for i in 0u64..s.video_tracks.len() {
         if s.video_tracks[i].video_handle != 0u64 {
@@ -1626,15 +1597,12 @@ pub fn ShownScene.close_all_videos(mut s: ShownScene, mut k: pe_render.Keeper) n
     s.video_ui_rects.clear()
     s.video_failed_tracks.clear()
     s.fullscreen_video_presented = false
-    if !s.stage.is_empty() {
-        s.stage[0u64].painter.release_video_registry(mut k)
-    }
-    if !s.painter.is_empty() {
-        s.painter[0u64].release_video_registry(mut k)
-    }
-    if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg) {
+    // #if pe-video
+    if std.mem.replace(mut s.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(reg) {
         reg.give_back(mut k)
     }
+    // #endif pe-video
+    let _ = k
 }
 
 /// Routes the active painter's final `present` pass directly into swapchain view `0`, eliminating
@@ -1891,6 +1859,7 @@ test "w12c6_desktop_cinema_rig_drives_shown_scene_camera" {
     assert std.f32.abs(scene.picture[0u64].lens.roll - c_roll) < 1e-4f32
 }
 
+// #if pe-video
 test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
     provide {
         std.sys.SystemStdio,
@@ -1904,7 +1873,7 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
     } {
         let tmp_dir = "/tmp/pe-w12c6-video-test"
         std.sys.Fs.make_dir_all("${tmp_dir}/videos") catch { _ => { assert false; return } }
-        let clip_bytes = world.pev0_encode_solid_clip(16u32, 16u32, 30u32, 1u32, [
+        let clip_bytes = pe_video.pev0_encode_solid_clip(16u32, 16u32, 30u32, 1u32, [
             [255u8, 40u8, 20u8, 255u8],
             [20u8, 240u8, 60u8, 255u8],
             [30u8, 80u8, 255u8, 255u8],
@@ -1945,7 +1914,7 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
 
         let .Ok(run) = world.Run.start(proj_run, "", world.StillModule.new(), 1u32) else { assert false; return }
         let play = run.state.play
-        play.play_video(world.CutsceneVideoTrack {
+        scene.play_video(world.CutsceneVideoTrack {
             track_id: "intro"
             asset_path: "videos/intro.pev0"
             target: .Fullscreen { letterbox: true }
@@ -1960,7 +1929,7 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
             audio_gain: 1.0f32
             hdr_pq: false
         }, 0u32, "any")
-        play.play_video(world.CutsceneVideoTrack {
+        scene.play_video(world.CutsceneVideoTrack {
             track_id: "hud_vid"
             asset_path: "videos/intro.pev0"
             target: .UiPanel { widget_id: "vid-box" }
@@ -1976,12 +1945,12 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
             hdr_pq: false
         }, 0u32, "any")
 
-        // 1. Auto-open both active Arcade.cutscene_video tracks into ShownScene + Painter!
+        // 1. Auto-open both active pe-video CutsceneVideoDirector tracks into ShownScene!
         assert scene.sync_arcade_videos(b.wgpu_ctx, mut k, tmp_dir, play, 1u32) is .Ok(2u32)
         assert scene.video_tracks.len() == 2u64
         assert scene.video_tracks[0u64].video_handle != 0u64
         assert scene.video_tracks[1u64].video_handle != 0u64
-        assert scene.painter[0u64].has_video_resources()
+        assert scene.has_video_resources()
 
         // 2. Populate video_ui_rects directly from live interface.Surface layout!
         let pkg = interface.Package.empty()
@@ -2003,19 +1972,20 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
         assert std.f32.abs(scene.video_ui_rects[0u64].1[2u64] - 0.50f32) < 1e-3f32
         assert std.f32.abs(scene.video_ui_rects[0u64].1[3u64] - 0.50f32) < 1e-3f32
 
-        // 3. Tick & present active video tracks via Dawn decoder + Painter overlay!
+        // 3. Tick & present active video tracks via Dawn decoder + overlay!
         assert scene.tick_and_present_videos(mut k, 1u32, [w, h], true) is .Ok(2u32)
         let (st1, _) = send_stream(b.wgpu_ctx, mut k)
         assert st1 == 0i32
 
-        // 4. Stop UI video & reach Fullscreen EOF -> both auto-close & release Painter resources!
-        assert play.stop_video("hud_vid")
+        // 4. Stop UI video & reach Fullscreen EOF -> both auto-close & release video resources!
+        assert scene.stop_video("hud_vid")
         assert scene.sync_arcade_videos(b.wgpu_ctx, mut k, tmp_dir, play, 5u32) is .Ok(0u32)
         assert scene.video_tracks.is_empty()
         assert scene.video_ui_rects.is_empty()
-        assert !scene.painter[0u64].has_video_resources()
+        assert !scene.has_video_resources()
     }
 }
+// #endif pe-video
 
 priv fn w12d2_last_wide_pass_clear(stream: pe_gpu_abi.CommandStream, pass_name: str) -> Option<bool> {
     let found: Option<bool> = .None
@@ -2042,6 +2012,7 @@ priv fn w12d2_last_wide_pass_clear(stream: pe_gpu_abi.CommandStream, pass_name: 
     found
 }
 
+// #if pe-video
 test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_and_load_clear_when_idle" {
     let (w, h) = (128u32, 72u32)
     let k = pe_render.Keeper.new(w, h, 1u64 << 28u64)
@@ -2069,7 +2040,7 @@ test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_a
 
     // 2. Register & present a fullscreen cutscene video on the planar scene before `draw_ui`:
     //    `has_active_fullscreen_video()` is true -> `ui_over_scene` MUST use `LOAD_KEEP` (clear == false) so video is NOT clobbered!
-    let reg = match try pe_render.VideoSurfaceRegistry.create(mut k, scene.surface_format) {
+    let reg = match try pe_video.VideoSurfaceRegistry.create(mut k, scene.surface_format) {
         .Ok(r) => move r
         .Err(_) => { assert false; return }
     }
@@ -2084,7 +2055,7 @@ test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_a
     let _ = k.dev.finish_frame()
 
     // 3. Unregister fullscreen video -> planar mode returns cleanly to `LOAD_CLEAR` (clear == true).
-    if std.mem.replace(mut scene.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(old_reg) {
+    if std.mem.replace(mut scene.video_registry, Option<pe_video.VideoSurfaceRegistry>.None) is .Some(old_reg) {
         old_reg.give_back(mut k)
     }
     assert !scene.has_active_fullscreen_video()
@@ -2101,6 +2072,7 @@ test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_a
     let _ = k.dev.complete_fence(f_end)
     assert k.dev.leases.retired_count() == 0u64
 }
+// #endif pe-video
 
 // #if pe-pcg
 test "w12d2_shown_scene_draw_forwards_project_to_pcg_with_zero_idle_alloc_and_live_opaque_draw" {

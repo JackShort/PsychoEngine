@@ -1,0 +1,1235 @@
+/// Deterministic Pre-rendered Cutscene & Runtime Video Playback Sync (`caps: []`, zero `std.Unsafe`,
+/// `@deterministic`, `std.Cow`-friendly rollback) in `plugins/video` (`pe-video`).
+///
+/// Maps fixed-rate simulation ticks to exact nanosecond presentation timestamps (`pts_ns`),
+/// coordinates multi-seat skip voting (matching PsychoEngine's deterministic `CutsceneRuntime`
+/// roster pruning & threshold rules), routes video tracks to `Fullscreen`, `UiPanel`, or
+/// `WorldSurface` render targets (`world.CutsceneVideoTarget`), provides O(1)-dormant
+/// `CutsceneVideoState` (`Option<std.Cow<CutsceneVideoDirector>>`, `pe_plugin.PluginState`),
+/// and includes a pure-Venom `PEV0` encoder for zero-dependency headless GPU verification clips.
+namespace pe_video
+
+pub const VIDEO_NS_PER_SEC: u64 = 1_000_000_000u64
+pub const VIDEO_DEFAULT_TICK_HZ: u32 = 60u32
+
+/// Deterministic lifecycle state of a cutscene/runtime video track at a given simulation tick.
+@derive(Copy, Eq, Show)
+pub enum CutsceneVideoPhase {
+    Pending
+    Playing
+    Paused
+    Skipped
+    Finished
+}
+
+pub fn CutsceneVideoPhase.name(p: CutsceneVideoPhase) -> str {
+    match p {
+        .Pending => "pending"
+        .Playing => "playing"
+        .Paused => "paused"
+        .Skipped => "skipped"
+        .Finished => "finished"
+    }
+}
+
+/// Lightweight per-tick evaluation snapshot (40 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct CutsceneVideoTickSample {
+    pub pts_ns: u64
+    pub frame_index: u64
+    pub elapsed_ticks: u32
+    pub phase: CutsceneVideoPhase
+    pub eof: bool
+    pub skip_votes_cast: u32
+    pub skip_votes_needed: u32
+}
+
+/// Canonical deterministic seat key (`seat_00`..`seat_99`...) for `pe_codec.SortedMap<bool>`.
+@deterministic
+pub fn cutscene_video_seat_key(seat_id: u32) -> str {
+    if seat_id < 10u32 {
+        "seat_0${seat_id}"
+    } else {
+        "seat_${seat_id}"
+    }
+}
+
+/// Exact deterministic integer tick -> nanosecond PTS conversion (`tick * 1e9 / tick_rate_hz`).
+/// Uses 64-bit quotient/remainder splitting so multi-hour cutscenes never overflow `u64`.
+@deterministic
+pub fn cutscene_tick_to_pts_ns(elapsed_ticks: u32, tick_rate_hz: u32) -> u64 {
+    let rate = if tick_rate_hz == 0u32 { VIDEO_DEFAULT_TICK_HZ } else { tick_rate_hz }.to_u64()
+    let ticks = elapsed_ticks.to_u64()
+    let whole_secs = ticks / rate
+    let rem_ticks = ticks % rate
+    whole_secs * VIDEO_NS_PER_SEC + (rem_ticks * VIDEO_NS_PER_SEC) / rate
+}
+
+/// Exact deterministic nanosecond PTS -> source video frame index conversion.
+@deterministic
+pub fn cutscene_pts_ns_to_frame(pts_ns: u64, fps_num: u32, fps_den: u32) -> u64 {
+    let num = if fps_num == 0u32 { 60u32 } else { fps_num }.to_u64()
+    let den = if fps_den == 0u32 { 1u32 } else { fps_den }.to_u64()
+    let whole_secs = pts_ns / VIDEO_NS_PER_SEC
+    let rem_ns = pts_ns % VIDEO_NS_PER_SEC
+    let total_scaled = whole_secs * num + (rem_ns * num) / VIDEO_NS_PER_SEC
+    total_scaled / den
+}
+
+/// Deterministic playback & multi-seat skip-voting state for one cutscene/runtime video track.
+/// All heavy tables (`track` via `std.Cow`, `skip_votes` via `pe_codec.SortedMap<bool>`) share
+/// backing storage across copies until mutated, making tick rollback O(1).
+@derive(Eq)
+pub struct CutscenePlaybackState {
+    pub track: std.Cow<world.CutsceneVideoTrack>
+    pub start_tick: u32
+    pub duration_ticks: u32
+    pub tick_rate_hz: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub looping: bool
+    pub skippable: bool
+    pub paused: bool
+    pub paused_elapsed_ticks: u32
+    pub skip_votes: pe_codec.SortedMap<bool>
+    pub skip_threshold_num: u32
+    pub skip_threshold_den: u32
+    pub strict_majority: bool
+    pub skipped_at_tick: Option<u32>
+}
+
+/// Starts deterministic video playback at `current_tick` using `track`'s parameters.
+@deterministic
+pub fn CutscenePlaybackState.start(
+    move track: world.CutsceneVideoTrack,
+    current_tick: u32,
+    tick_rate_hz: u32 = VIDEO_DEFAULT_TICK_HZ,
+) -> CutscenePlaybackState {
+    let rate = if tick_rate_hz == 0u32 { VIDEO_DEFAULT_TICK_HZ } else { tick_rate_hz }
+    let eff_start = if track.start_tick > current_tick { track.start_tick } else { current_tick }
+    let dur = track.duration_ticks
+    let fnum = if track.fps_num == 0u32 { 60u32 } else { track.fps_num }
+    let fden = if track.fps_den == 0u32 { 1u32 } else { track.fps_den }
+    let looping = track.looping
+    let skippable = track.skippable
+    CutscenePlaybackState {
+        track: std.Cow.new(move track)
+        start_tick: eff_start
+        duration_ticks: dur
+        tick_rate_hz: rate
+        fps_num: fnum
+        fps_den: fden
+        looping
+        skippable
+        paused: false
+        paused_elapsed_ticks: 0u32
+        skip_votes: pe_codec.SortedMap.new<bool>()
+        skip_threshold_num: 1u32
+        skip_threshold_den: 1u32
+        strict_majority: false
+        skipped_at_tick: .None
+    }
+}
+
+/// Starts deterministic video playback from an authored `world.CutsceneVideoSpec` (`game.videos`).
+@deterministic
+pub fn CutscenePlaybackState.from_spec(
+    spec: world.CutsceneVideoSpec,
+    current_tick: u32,
+    tick_rate_hz: u32 = VIDEO_DEFAULT_TICK_HZ,
+) -> CutscenePlaybackState {
+    let st = CutscenePlaybackState.start(spec.track.clone(), current_tick, tick_rate_hz)
+    if spec.skip_by == "one" || spec.skip_by == "majority" || spec.skip_by == "all" {
+        st.with_skip_by(spec.skip_by)
+    } else {
+        st.with_skip_threshold(spec.skip_threshold_num, spec.skip_threshold_den, spec.strict_majority)
+    }
+    st
+}
+
+/// Configures rational skip-vote threshold (`votes * den >= total_seats * num`, or strict `>`
+/// when `strict_majority` is true — e.g. `1/2` + `strict_majority = true` requires `floor(N/2) + 1`).
+@deterministic
+pub fn CutscenePlaybackState.with_skip_threshold(
+    mut s: CutscenePlaybackState,
+    num: u32,
+    den: u32,
+    strict_majority: bool = false,
+) {
+    s.skip_threshold_num = if num == 0u32 { 1u32 } else { num }
+    s.skip_threshold_den = if den == 0u32 { 1u32 } else { den }
+    s.strict_majority = strict_majority
+}
+
+/// Configures skip policy matching `CutsceneRuntime` (`"one"`, `"majority"`, or `"all"`).
+@deterministic
+pub fn CutscenePlaybackState.with_skip_by(mut s: CutscenePlaybackState, skip_by: str) {
+    if skip_by == "all" {
+        s.skip_threshold_num = 1u32
+        s.skip_threshold_den = 1u32
+        s.strict_majority = false
+    } else if skip_by == "majority" {
+        s.skip_threshold_num = 1u32
+        s.skip_threshold_den = 2u32
+        s.strict_majority = true
+    } else {
+        // "one": any single seat skips (represented cleanly by 0/1 with strict_majority = true -> 1 vote needed)
+        s.skip_threshold_num = 0u32
+        s.skip_threshold_den = 1u32
+        s.strict_majority = true
+    }
+}
+
+/// Clones playback state with O(1) `std.Cow` sharing of both track metadata and vote table.
+@deterministic
+pub fn CutscenePlaybackState.snapshot(s: CutscenePlaybackState) -> CutscenePlaybackState {
+    CutscenePlaybackState {
+        track: s.track.clone()
+        start_tick: s.start_tick
+        duration_ticks: s.duration_ticks
+        tick_rate_hz: s.tick_rate_hz
+        fps_num: s.fps_num
+        fps_den: s.fps_den
+        looping: s.looping
+        skippable: s.skippable
+        paused: s.paused
+        paused_elapsed_ticks: s.paused_elapsed_ticks
+        skip_votes: s.skip_votes.clone_map()
+        skip_threshold_num: s.skip_threshold_num
+        skip_threshold_den: s.skip_threshold_den
+        strict_majority: s.strict_majority
+        skipped_at_tick: s.skipped_at_tick
+    }
+}
+
+/// Whether two playback snapshots still share their `std.Cow` track & vote storage.
+pub fn CutscenePlaybackState.shares_storage(a: CutscenePlaybackState, b: CutscenePlaybackState) -> bool {
+    a.track.shares(b.track) && a.skip_votes.shares(b.skip_votes)
+}
+
+/// Deterministic elapsed ticks since `start_tick` (clamped at 0 before start, frozen while paused).
+@deterministic
+pub fn CutscenePlaybackState.elapsed_ticks(s: CutscenePlaybackState, current_tick: u32) -> u32 {
+    if s.paused {
+        return s.paused_elapsed_ticks
+    }
+    if current_tick <= s.start_tick {
+        return 0u32
+    }
+    current_tick - s.start_tick
+}
+
+/// Total nominal clip duration in nanoseconds.
+@deterministic
+pub fn CutscenePlaybackState.duration_ns(s: CutscenePlaybackState) -> u64 {
+    cutscene_tick_to_pts_ns(s.duration_ticks, s.tick_rate_hz)
+}
+
+/// Exact deterministic target presentation timestamp (ns) at `current_tick`.
+/// When skipped, immediately jumps to `duration_ns` so decoders present the end frame / EOF.
+@deterministic
+pub fn CutscenePlaybackState.target_pts_ns(s: CutscenePlaybackState, current_tick: u32) -> u64 {
+    if s.skipped_at_tick is .Some(_) {
+        return s.duration_ns()
+    }
+    if s.duration_ticks == 0u32 {
+        return 0u64
+    }
+    let elapsed = s.elapsed_ticks(current_tick)
+    let eff_tick = if s.looping {
+        elapsed % s.duration_ticks
+    } else if elapsed >= s.duration_ticks {
+        s.duration_ticks
+    } else {
+        elapsed
+    }
+    cutscene_tick_to_pts_ns(eff_tick, s.tick_rate_hz)
+}
+
+/// Exact deterministic source video frame index at `current_tick`.
+@deterministic
+pub fn CutscenePlaybackState.target_frame_index(s: CutscenePlaybackState, current_tick: u32) -> u64 {
+    cutscene_pts_ns_to_frame(s.target_pts_ns(current_tick), s.fps_num, s.fps_den)
+}
+
+/// Current lifecycle phase at `current_tick`.
+@deterministic
+pub fn CutscenePlaybackState.phase(s: CutscenePlaybackState, current_tick: u32) -> CutsceneVideoPhase {
+    if s.skipped_at_tick is .Some(_) {
+        return .Skipped
+    }
+    if s.paused {
+        return .Paused
+    }
+    if current_tick < s.start_tick {
+        return .Pending
+    }
+    let elapsed = current_tick - s.start_tick
+    if !s.looping && elapsed >= s.duration_ticks {
+        return .Finished
+    }
+    .Playing
+}
+
+/// Whether the video is finished or skipped at `current_tick`.
+@deterministic
+pub fn CutscenePlaybackState.is_done(s: CutscenePlaybackState, current_tick: u32) -> bool {
+    match s.phase(current_tick) {
+        .Skipped => true
+        .Finished => true
+        _ => false
+    }
+}
+
+/// Pauses playback cleanly at `current_tick`, preserving exact elapsed ticks.
+@deterministic
+pub fn CutscenePlaybackState.pause(mut s: CutscenePlaybackState, current_tick: u32) {
+    if s.paused || s.skipped_at_tick is .Some(_) {
+        return
+    }
+    s.paused_elapsed_ticks = s.elapsed_ticks(current_tick)
+    s.paused = true
+}
+
+/// Resumes playback at `current_tick` without any timestamp discontinuity.
+@deterministic
+pub fn CutscenePlaybackState.resume(mut s: CutscenePlaybackState, current_tick: u32) {
+    if !s.paused {
+        return
+    }
+    s.start_tick = std.u32.saturating_sub(current_tick, s.paused_elapsed_ticks)
+    s.paused = false
+}
+
+/// Number of affirmative skip votes currently cast.
+@deterministic
+pub fn CutscenePlaybackState.vote_count(s: CutscenePlaybackState) -> u32 {
+    let count = 0u32
+    let vals = s.skip_votes.vals_view()
+    for i in 0u64..vals.len() {
+        if vals[i] {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Exact number of votes required to skip given `total_seats`.
+/// Matches `CutsceneRuntime` semantics: an empty room (`total_seats == 0`) requires 1 vote
+/// (cannot auto-skip), `"one"` requires 1, `"majority"` requires `total_seats / 2 + 1`,
+/// `"all"` requires `total_seats`, and arbitrary `num/den` uses exact ceiling rational math.
+@deterministic
+pub fn CutscenePlaybackState.votes_needed(s: CutscenePlaybackState, total_seats: u32) -> u32 {
+    if total_seats == 0u32 {
+        return 1u32
+    }
+    if s.skip_threshold_num == 0u32 {
+        return 1u32
+    }
+    let den = if s.skip_threshold_den == 0u32 { 1u32 } else { s.skip_threshold_den }.to_u64()
+    let prod = total_seats.to_u64() * s.skip_threshold_num.to_u64()
+    let needed = if s.strict_majority {
+        (prod / den) + 1u64
+    } else {
+        (prod + den - 1u64) / den
+    }
+    let clamped = if needed == 0u64 { 1u64 } else if needed > total_seats.to_u64() { total_seats.to_u64() } else { needed }
+    clamped.to_u32()
+}
+
+/// Casts a deterministic skip vote for `seat_id` out of `total_seats` at `current_tick`.
+/// Returns `true` when the skip threshold is reached (and locks `skipped_at_tick = .Some(current_tick)`).
+@deterministic
+pub fn CutscenePlaybackState.vote_skip(
+    mut s: CutscenePlaybackState,
+    seat_id: u32,
+    total_seats: u32,
+    current_tick: u32,
+) -> bool {
+    if !s.skippable {
+        return false
+    }
+    if s.skipped_at_tick is .Some(_) {
+        return true
+    }
+    if total_seats == 0u32 {
+        return false
+    }
+    let key = cutscene_video_seat_key(seat_id)
+    let _ = s.skip_votes.insert(move key, true)
+    let cast = s.vote_count()
+    let needed = s.votes_needed(total_seats)
+    if cast >= needed {
+        s.skipped_at_tick = .Some(current_tick)
+        return true
+    }
+    false
+}
+
+/// Prunes skip votes belonging to seats no longer in `active_seats`, then recounts against the
+/// updated roster size — skipping immediately if remaining votes now satisfy the threshold!
+@deterministic
+pub fn CutscenePlaybackState.prune_roster(
+    mut s: CutscenePlaybackState,
+    active_seats: [u32],
+    current_tick: u32,
+) -> bool {
+    if s.skipped_at_tick is .Some(_) {
+        return true
+    }
+    // Build a deterministic replacement map containing only votes from seats still present.
+    let kept = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..active_seats.len() {
+        let key = cutscene_video_seat_key(active_seats[i])
+        if s.skip_votes.get_view(key) is .Some(v) && v {
+            let _ = kept.insert(move key, true)
+        }
+    }
+    s.skip_votes = move kept
+    if !s.skippable || active_seats.is_empty() {
+        return false
+    }
+    let total_seats = active_seats.len().to_u32()
+    if s.vote_count() >= s.votes_needed(total_seats) {
+        s.skipped_at_tick = .Some(current_tick)
+        return true
+    }
+    false
+}
+
+/// Evaluates all deterministic playback & skip-vote telemetry for `current_tick`.
+@deterministic
+pub fn CutscenePlaybackState.sample(
+    s: CutscenePlaybackState,
+    current_tick: u32,
+    total_seats: u32,
+) -> CutsceneVideoTickSample {
+    let phase = s.phase(current_tick)
+    let pts_ns = s.target_pts_ns(current_tick)
+    let frame_index = cutscene_pts_ns_to_frame(pts_ns, s.fps_num, s.fps_den)
+    let eof = match phase {
+        .Skipped => true
+        .Finished => true
+        _ => false
+    }
+    CutsceneVideoTickSample {
+        pts_ns
+        frame_index
+        elapsed_ticks: s.elapsed_ticks(current_tick)
+        phase
+        eof
+        skip_votes_cast: s.vote_count()
+        skip_votes_needed: s.votes_needed(total_seats)
+    }
+}
+
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ v, 1099511628211u64)
+}
+
+/// Deterministic FNV-1a state digest for replay/rollback bit-exact verification.
+@deterministic
+pub fn CutscenePlaybackState.digest(s: CutscenePlaybackState, current_tick: u32) -> u64 {
+    let h = 14695981039346656037u64
+    h = fnv_mix_u64(h, s.start_tick.to_u64())
+    h = fnv_mix_u64(h, s.duration_ticks.to_u64())
+    h = fnv_mix_u64(h, s.tick_rate_hz.to_u64())
+    h = fnv_mix_u64(h, s.target_pts_ns(current_tick))
+    h = fnv_mix_u64(h, s.target_frame_index(current_tick))
+    h = fnv_mix_u64(h, if s.paused { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, match s.skipped_at_tick { .Some(t) => t.to_u64() + 1u64, .None => 0u64 })
+    let keys = s.skip_votes.keys_view()
+    let vals = s.skip_votes.vals_view()
+    for i in 0u64..keys.len() {
+        let kb: [u8] = keys[i]
+        for b in 0u64..kb.len() {
+            h = fnv_mix_u64(h, kb[b].to_u64())
+        }
+        h = fnv_mix_u64(h, if vals[i] { 1u64 } else { 0u64 })
+    }
+    h
+}
+
+/// Multi-track deterministic coordinator managing simultaneous Fullscreen, UiPanel, and
+/// WorldSurface video playbacks with O(1) `std.Cow` rollback via `pe_codec.SortedMap`.
+@derive(Eq)
+pub struct CutsceneVideoDirector {
+    pub tracks: pe_codec.SortedMap<CutscenePlaybackState>
+}
+
+pub fn CutsceneVideoDirector.new() -> CutsceneVideoDirector {
+    CutsceneVideoDirector { tracks: pe_codec.SortedMap.new<CutscenePlaybackState>() }
+}
+
+/// Builds a director pre-populated with all `auto_play` tracks from authored `world.CutsceneVideoSpec`s.
+@deterministic
+pub fn CutsceneVideoDirector.from_specs(
+    specs: [world.CutsceneVideoSpec],
+    current_tick: u32 = 0u32,
+) -> CutsceneVideoDirector {
+    let dir = CutsceneVideoDirector.new()
+    for i in 0u64..specs.len() {
+        if specs[i].auto_play {
+            let tid = specs[i].track.track_id.clone()
+            let st = CutscenePlaybackState.from_spec(specs[i], current_tick)
+            let _ = dir.tracks.insert(move tid, move st)
+        }
+    }
+    dir
+}
+
+@deterministic
+pub fn CutsceneVideoDirector.snapshot(d: CutsceneVideoDirector) -> CutsceneVideoDirector {
+    CutsceneVideoDirector { tracks: d.tracks.clone_map() }
+}
+
+@deterministic
+pub fn CutsceneVideoDirector.play(
+    mut d: CutsceneVideoDirector,
+    move track: world.CutsceneVideoTrack,
+    current_tick: u32,
+    tick_rate_hz: u32 = VIDEO_DEFAULT_TICK_HZ,
+) {
+    let key = track.track_id.clone()
+    let st = CutscenePlaybackState.start(move track, current_tick, tick_rate_hz)
+    let _ = d.tracks.insert(move key, move st)
+}
+
+@deterministic
+pub fn CutsceneVideoDirector.play_with_skip_by(
+    mut d: CutsceneVideoDirector,
+    move track: world.CutsceneVideoTrack,
+    current_tick: u32,
+    skip_by: str,
+    tick_rate_hz: u32 = VIDEO_DEFAULT_TICK_HZ,
+) {
+    let key = track.track_id.clone()
+    let st = CutscenePlaybackState.start(move track, current_tick, tick_rate_hz)
+    st.with_skip_by(skip_by)
+    let _ = d.tracks.insert(move key, move st)
+}
+
+@deterministic
+pub fn CutsceneVideoDirector.stop(mut d: CutsceneVideoDirector, track_id: str) -> bool {
+    d.tracks.remove(track_id) is .Some(_)
+}
+
+@deterministic
+pub fn CutsceneVideoDirector.vote_skip(
+    mut d: CutsceneVideoDirector,
+    track_id: str,
+    seat_id: u32,
+    total_seats: u32,
+    current_tick: u32,
+) -> bool {
+    let .Some(idx) = d.tracks.index_of(track_id) else { return false }
+    let mut_arg = (seat_id, total_seats, current_tick)
+    d.tracks.with_val_mut_arg(idx, move mut_arg, |mut st, move a| -> bool {
+        st.vote_skip(a.0, a.1, a.2)
+    })
+}
+
+/// Whether any active Fullscreen cutscene is currently holding gameplay input at `current_tick`.
+@deterministic
+pub fn CutsceneVideoDirector.is_holding_input(d: CutsceneVideoDirector, current_tick: u32) -> bool {
+    let vals = d.tracks.vals_view()
+    for i in 0u64..vals.len() {
+        let st = vals[i]
+        if !st.is_done(current_tick) {
+            let tr = st.track.view()
+            if tr.hold_input && tr.target is .Fullscreen { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Serializes all currently active (started, non-EOF) tracks in `dir` as a JSON array matching
+/// `web/runtime.mjs`'s `VideoSurfaceManager` wire format. Returns `"[]"` in O(1) when empty.
+pub fn CutsceneVideoDirector.active_videos_json(
+    dir: CutsceneVideoDirector,
+    tick: u32,
+    total_seats: u32 = 1u32,
+) -> str {
+    if dir.tracks.is_empty() {
+        return "[]"
+    }
+    let seats = if total_seats == 0u32 { 1u32 } else { total_seats }
+    let jw = std.json.Writer.new()
+    jw.begin_array()
+    let keys = dir.tracks.keys_view()
+    let vals = dir.tracks.vals_view()
+    for i in 0u64..keys.len() {
+        let st = vals[i]
+        if st.is_done(tick) || tick < st.start_tick { continue }
+        let tr = st.track.view()
+        let smp = st.sample(tick, seats)
+        jw.begin_object()
+        jw.field_str("trackId", keys[i])
+        jw.field_str("assetPath", tr.asset_path)
+        match tr.target {
+            .Fullscreen { letterbox } => {
+                jw.field_str("targetMode", "fullscreen")
+                jw.field_u64("targetKind", 0u64)
+                jw.field_bool("letterbox", letterbox)
+                jw.field_str("widgetId", "")
+                jw.field_str("entityId", "")
+                jw.field_u64("materialSlot", 0u64)
+            }
+            .UiPanel { widget_id } => {
+                jw.field_str("targetMode", "ui_panel")
+                jw.field_u64("targetKind", 1u64)
+                jw.field_bool("letterbox", false)
+                jw.field_str("widgetId", widget_id)
+                jw.field_str("entityId", "")
+                jw.field_u64("materialSlot", 0u64)
+            }
+            .WorldSurface { entity_id, material_slot } => {
+                jw.field_str("targetMode", "world_surface")
+                jw.field_u64("targetKind", 2u64)
+                jw.field_bool("letterbox", false)
+                jw.field_str("widgetId", "")
+                jw.field_str("entityId", entity_id)
+                jw.field_u64("materialSlot", material_slot.to_u64())
+            }
+        }
+        jw.field_u64("width", tr.width.to_u64())
+        jw.field_u64("height", tr.height.to_u64())
+        jw.field_u64("startTick", st.start_tick.to_u64())
+        jw.field_u64("durationTicks", st.duration_ticks.to_u64())
+        jw.field_u64("tickRateHz", st.tick_rate_hz.to_u64())
+        jw.field_bool("looping", st.looping)
+        jw.field_bool("paused", st.paused)
+        jw.field_bool("skipped", st.skipped_at_tick is .Some(_))
+        jw.field_bool("eof", smp.eof)
+        jw.field_str("phase", smp.phase.name())
+        jw.field_u64("ptsNs", smp.pts_ns)
+        jw.field_u64("frameIndex", smp.frame_index)
+        jw.field_bool("holdInput", tr.hold_input)
+        jw.field_f64("audioGain", tr.audio_gain.to_f64())
+        jw.field_bool("hdrPq", tr.hdr_pq)
+        jw.end_object()
+    }
+    jw.end_array()
+    jw.finish()
+}
+
+/// Evaluates authored `world.CutsceneVideoSpec` auto-play tracks at `tick` into the web runtime
+/// JSON array format. Returns `"[]"` in O(1) with 0 allocations when `specs` is empty.
+pub fn serialize_active_videos_from_specs(
+    specs: [world.CutsceneVideoSpec],
+    tick: u32,
+    total_seats: u32 = 1u32,
+) -> str {
+    if specs.is_empty() {
+        return "[]"
+    }
+    let dir = CutsceneVideoDirector.from_specs(specs, 0u32)
+    dir.active_videos_json(tick, total_seats)
+}
+
+// ---------------------------------------------------------------------------
+// O(1)-Dormant CoW Simulation State (`CutsceneVideoState` + `PluginState`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic CoW-backed runtime video simulation state managed by `VideoSimPlugin`.
+/// Strictly O(1) dormant (`.None` director & catalog, 0 heap allocations) when no tracks exist.
+@derive(Eq)
+pub struct CutsceneVideoState {
+    pub director: Option<std.Cow<CutsceneVideoDirector>> = .None
+    pub catalog: Option<std.Cow<pe_codec.SortedMap<world.CutsceneVideoSpec>>> = .None
+    pub current_tick: u32 = 0u32
+    pub total_seats: u32 = 1u32
+    pub revision: u64 = 0u64
+}
+
+pub fn CutsceneVideoState.dormant() -> CutsceneVideoState {
+    CutsceneVideoState {}
+}
+
+/// Initializes state from authored `world.CutsceneVideoSpec` entries (`0` allocs when empty).
+@deterministic
+pub fn CutsceneVideoState.from_specs(specs: [world.CutsceneVideoSpec], current_tick: u32 = 0u32) -> CutsceneVideoState {
+    if specs.is_empty() {
+        return CutsceneVideoState.dormant()
+    }
+    let cat = pe_codec.SortedMap.new<world.CutsceneVideoSpec>()
+    let dir = CutsceneVideoDirector.new()
+    for i in 0u64..specs.len() {
+        let tid = specs[i].track.track_id.clone()
+        if specs[i].auto_play {
+            let st = CutscenePlaybackState.from_spec(specs[i], current_tick)
+            let _ = dir.tracks.insert(tid.clone(), move st)
+        }
+        let _ = cat.insert(move tid, specs[i].clone_spec())
+    }
+    CutsceneVideoState {
+        director: .Some(std.Cow.new(move dir))
+        catalog: .Some(std.Cow.new(move cat))
+        current_tick
+        total_seats: 1u32
+        revision: 1u64
+    }
+}
+
+@inline
+pub fn CutsceneVideoState.is_dormant(s: CutsceneVideoState) -> bool {
+    match s.director {
+        .None => true
+        .Some(d) => d.view().tracks.is_empty()
+    }
+}
+
+/// O(1) CoW snapshot clone sharing `director` and `catalog` until mutated.
+@deterministic
+pub fn CutsceneVideoState.snapshot_cow(s: CutsceneVideoState) -> CutsceneVideoState {
+    CutsceneVideoState {
+        director: match s.director { .Some(d) => .Some(d.clone()), .None => .None }
+        catalog: match s.catalog { .Some(c) => .Some(c.clone()), .None => .None }
+        current_tick: s.current_tick
+        total_seats: s.total_seats
+        revision: s.revision
+    }
+}
+
+pub fn CutsceneVideoState.shares_storage(a: CutsceneVideoState, b: CutsceneVideoState) -> bool {
+    let dir_ok = match (a.director, b.director) {
+        (.Some(da), .Some(db)) => da.shares(db)
+        (.None, .None) => true
+        _ => false
+    }
+    let cat_ok = match (a.catalog, b.catalog) {
+        (.Some(ca), .Some(cb)) => ca.shares(cb)
+        (.None, .None) => true
+        _ => false
+    }
+    dir_ok && cat_ok
+}
+
+@deterministic
+pub fn CutsceneVideoState.play_track(
+    mut s: CutsceneVideoState,
+    move track: world.CutsceneVideoTrack,
+    tick: u32,
+    skip_by: str = "all",
+) {
+    let cv = match s.director.take() {
+        .Some(c) => move c
+        .None => std.Cow.new(CutsceneVideoDirector.new())
+    }
+    let own = cv.edit()
+    own[0u64].play_with_skip_by(move track, tick, skip_by)
+    s.director = .Some(move cv)
+    s.current_tick = tick
+    s.revision += 1u64
+}
+
+@deterministic
+pub fn CutsceneVideoState.play_by_id(
+    mut s: CutsceneVideoState,
+    track_id: str,
+    tick: u32,
+) -> Result<(), str> {
+    let .Some(cat) = s.catalog else { return .Err("video track not found: ${track_id}") }
+    let .Some(spec_v) = cat.view().get_view(track_id) else { return .Err("video track not found: ${track_id}") }
+    let st = CutscenePlaybackState.from_spec(spec_v, tick)
+    let cv = match s.director.take() {
+        .Some(c) => move c
+        .None => std.Cow.new(CutsceneVideoDirector.new())
+    }
+    let own = cv.edit()
+    let _ = own[0u64].tracks.insert(track_id.clone(), move st)
+    s.director = .Some(move cv)
+    s.current_tick = tick
+    s.revision += 1u64
+    .Ok(())
+}
+
+@deterministic
+pub fn CutsceneVideoState.stop(mut s: CutsceneVideoState, track_id: str) -> bool {
+    let .Some(cv) = s.director.take() else { return false }
+    let own = cv.edit()
+    let removed = own[0u64].stop(track_id)
+    if removed { s.revision += 1u64 }
+    s.director = .Some(move cv)
+    removed
+}
+
+@deterministic
+pub fn CutsceneVideoState.vote_skip(
+    mut s: CutsceneVideoState,
+    track_id: str,
+    seat_id: u32,
+    total_seats: u32,
+    tick: u32,
+) -> bool {
+    let .Some(cv) = s.director.take() else { return false }
+    let own = cv.edit()
+    let skipped = own[0u64].vote_skip(track_id, seat_id, total_seats, tick)
+    s.director = .Some(move cv)
+    s.current_tick = tick
+    s.revision += 1u64
+    skipped
+}
+
+@deterministic
+pub fn CutsceneVideoState.prune_roster(
+    mut s: CutsceneVideoState,
+    active_seats: [u32],
+    tick: u32,
+) -> u32 {
+    let .Some(cv) = s.director.take() else { return 0u32 }
+    let skipped_now = 0u32
+    let own = cv.edit()
+    let vals = own[0u64].tracks.edit_vals()
+    for i in 0u64..vals.len() {
+        if vals[i].is_done(tick) { continue }
+        let was_skipped = vals[i].skipped_at_tick is .Some(_)
+        let now_skipped = vals[i].prune_roster(active_seats, tick)
+        if !was_skipped && now_skipped {
+            skipped_now += 1u32
+        }
+    }
+    s.director = .Some(move cv)
+    s.current_tick = tick
+    s.total_seats = if active_seats.is_empty() { 1u32 } else { active_seats.len().to_u32() }
+    if skipped_now > 0u32 { s.revision += 1u64 }
+    skipped_now
+}
+
+@deterministic
+pub fn CutsceneVideoState.is_active(s: CutsceneVideoState, track_id: str, tick: u32) -> bool {
+    let .Some(cv) = s.director else { return false }
+    match cv.view().tracks.get_view(track_id) {
+        .Some(st) => !st.is_done(tick)
+        .None => false
+    }
+}
+
+@deterministic
+pub fn CutsceneVideoState.is_holding_input(s: CutsceneVideoState, tick: u32) -> bool {
+    match s.director {
+        .Some(cv) => cv.view().is_holding_input(tick)
+        .None => false
+    }
+}
+
+@deterministic
+pub fn CutsceneVideoState.sample(
+    s: CutsceneVideoState,
+    track_id: str,
+    tick: u32,
+    total_seats: u32,
+) -> Option<CutsceneVideoTickSample> {
+    let .Some(cv) = s.director else { return .None }
+    match cv.view().tracks.get_view(track_id) {
+        .Some(st) => .Some(st.sample(tick, total_seats))
+        .None => .None
+    }
+}
+
+/// Advances cutscene video tick bookkeeping & skip-voting in O(1) when dormant.
+/// Returns `true` iff any active Fullscreen track is currently holding gameplay input.
+@deterministic
+pub fn CutsceneVideoState.step_tick(
+    mut s: CutsceneVideoState,
+    tick: u32,
+    skip_seats: [u32],
+    total_seats: u32,
+) -> bool {
+    if s.is_dormant() {
+        return false
+    }
+    s.current_tick = tick
+    let seats = if total_seats == 0u32 { s.total_seats } else { total_seats }
+    if !skip_seats.is_empty() {
+        if s.director.take() is .Some(cv) {
+            let own = cv.edit()
+            let vals = own[0u64].tracks.edit_vals()
+            for i in 0u64..vals.len() {
+                if vals[i].is_done(tick) || !vals[i].skippable { continue }
+                for si in 0u64..skip_seats.len() {
+                    if vals[i].is_done(tick) { break }
+                    let _ = vals[i].vote_skip(skip_seats[si], seats, tick)
+                }
+            }
+            s.director = .Some(move cv)
+            s.revision += 1u64
+        }
+    }
+    s.is_holding_input(tick)
+}
+
+pub fn CutsceneVideoState.active_videos_json(s: CutsceneVideoState, tick: u32, total_seats: u32 = 1u32) -> str {
+    match s.director {
+        .Some(cv) => cv.view().active_videos_json(tick, total_seats)
+        .None => "[]"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Deterministic Binary Snapshot for `pe_plugin.PluginState` (`PEVS` v1)
+// ---------------------------------------------------------------------------
+
+priv fn snap_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn snap_push_u64(mut out: Vec<u8>, v: u64) {
+    snap_push_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    snap_push_u32(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn snap_push_str(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    snap_push_u32(mut out, b.len().to_u32())
+    for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+priv fn snap_read_u32(bytes: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > bytes.len() { return .None }
+    let v = bytes[pos].to_u32()
+        | (bytes[pos + 1u64].to_u32() << 8u32)
+        | (bytes[pos + 2u64].to_u32() << 16u32)
+        | (bytes[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn snap_read_u64(bytes: [u8], mut pos: u64) -> Option<u64> {
+    let lo = snap_read_u32(bytes, mut pos)?
+    let hi = snap_read_u32(bytes, mut pos)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn snap_read_str(bytes: [u8], mut pos: u64) -> Option<str> {
+    let n = snap_read_u32(bytes, mut pos)?.to_u64()
+    if pos + n > bytes.len() { return .None }
+    let s = std.text.from_utf8_lossy(bytes[pos..(pos + n)])
+    pos += n
+    .Some(move s)
+}
+
+impl pe_plugin.PluginState for CutsceneVideoState {
+    fn snapshot(s: CutsceneVideoState) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(64u64)
+        // Magic "PEVS" + version 1
+        out.push(80u8); out.push(69u8); out.push(86u8); out.push(83u8)
+        snap_push_u32(mut out, 1u32)
+        snap_push_u32(mut out, s.current_tick)
+        snap_push_u32(mut out, s.total_seats)
+        snap_push_u64(mut out, s.revision)
+        match s.director {
+            .None => snap_push_u32(mut out, 0u32)
+            .Some(cv) => {
+                let dir = cv.view()
+                let keys = dir.tracks.keys_view()
+                let vals = dir.tracks.vals_view()
+                snap_push_u32(mut out, keys.len().to_u32())
+                for i in 0u64..keys.len() {
+                    let st = vals[i]
+                    let tr = st.track.view()
+                    snap_push_str(mut out, keys[i])
+                    snap_push_str(mut out, tr.asset_path)
+                    match tr.target {
+                        .Fullscreen { letterbox } => {
+                            out.push(0u8)
+                            out.push(if letterbox { 1u8 } else { 0u8 })
+                        }
+                        .UiPanel { widget_id } => {
+                            out.push(1u8)
+                            snap_push_str(mut out, widget_id)
+                        }
+                        .WorldSurface { entity_id, material_slot } => {
+                            out.push(2u8)
+                            snap_push_str(mut out, entity_id)
+                            snap_push_u32(mut out, material_slot)
+                        }
+                    }
+                    snap_push_u32(mut out, st.start_tick)
+                    snap_push_u32(mut out, st.duration_ticks)
+                    snap_push_u32(mut out, st.tick_rate_hz)
+                    snap_push_u32(mut out, st.fps_num)
+                    snap_push_u32(mut out, st.fps_den)
+                    snap_push_u32(mut out, tr.width)
+                    snap_push_u32(mut out, tr.height)
+                    let flags: u32 = (if st.looping { 1u32 } else { 0u32 })
+                        | (if st.skippable { 2u32 } else { 0u32 })
+                        | (if st.paused { 4u32 } else { 0u32 })
+                        | (if tr.hold_input { 8u32 } else { 0u32 })
+                        | (if tr.hdr_pq { 16u32 } else { 0u32 })
+                        | (if st.strict_majority { 32u32 } else { 0u32 })
+                        | (if st.skipped_at_tick is .Some(_) { 64u32 } else { 0u32 })
+                    snap_push_u32(mut out, flags)
+                    snap_push_u32(mut out, st.paused_elapsed_ticks)
+                    snap_push_u32(mut out, st.skip_threshold_num)
+                    snap_push_u32(mut out, st.skip_threshold_den)
+                    snap_push_u32(mut out, st.skipped_at_tick ?? 0u32)
+                    snap_push_u32(mut out, std.f32.to_bits(tr.audio_gain))
+                    let vkeys = st.skip_votes.keys_view()
+                    let vvals = st.skip_votes.vals_view()
+                    snap_push_u32(mut out, vkeys.len().to_u32())
+                    for vi in 0u64..vkeys.len() {
+                        snap_push_str(mut out, vkeys[vi])
+                        out.push(if vvals[vi] { 1u8 } else { 0u8 })
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn restore(mut s: CutsceneVideoState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 28u64 || bytes[0u64] != 80u8 || bytes[1u64] != 69u8 || bytes[2u64] != 86u8 || bytes[3u64] != 83u8 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PEVS video snapshot header" }
+        }
+        let pos: u64 = 4u64
+        let .Some(ver) = snap_read_u32(bytes, mut pos) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS version" }
+        }
+        if ver != 1u32 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PEVS version ${ver}" }
+        }
+        let .Some(cur_tick) = snap_read_u32(bytes, mut pos) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS current_tick" }
+        }
+        let .Some(seats) = snap_read_u32(bytes, mut pos) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS total_seats" }
+        }
+        let .Some(rev) = snap_read_u64(bytes, mut pos) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS revision" }
+        }
+        let .Some(n_tracks) = snap_read_u32(bytes, mut pos) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS track count" }
+        }
+        s.current_tick = cur_tick
+        s.total_seats = seats
+        s.revision = rev
+        if n_tracks == 0u32 {
+            s.director = .None
+            return
+        }
+        let dir = CutsceneVideoDirector.new()
+        for _ in 0u32..n_tracks {
+            let .Some(tid) = snap_read_str(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS track_id" }
+            }
+            let .Some(asset_path) = snap_read_str(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS asset_path" }
+            }
+            if pos >= bytes.len() {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS target kind" }
+            }
+            let tkind = bytes[pos]
+            pos += 1u64
+            let target: world.CutsceneVideoTarget = if tkind == 0u8 {
+                if pos >= bytes.len() {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS letterbox" }
+                }
+                let lb = bytes[pos] != 0u8
+                pos += 1u64
+                .Fullscreen { letterbox: lb }
+            } else if tkind == 1u8 {
+                let .Some(wid) = snap_read_str(bytes, mut pos) else {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS widget_id" }
+                }
+                .UiPanel { widget_id: move wid }
+            } else {
+                let .Some(eid) = snap_read_str(bytes, mut pos) else {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS entity_id" }
+                }
+                let .Some(slot) = snap_read_u32(bytes, mut pos) else {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS material_slot" }
+                }
+                .WorldSurface { entity_id: move eid, material_slot: slot }
+            }
+            let .Some(start_tick) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS start_tick" }
+            }
+            let .Some(duration_ticks) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS duration_ticks" }
+            }
+            let .Some(tick_rate_hz) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS tick_rate_hz" }
+            }
+            let .Some(fps_num) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS fps_num" }
+            }
+            let .Some(fps_den) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS fps_den" }
+            }
+            let .Some(width) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS width" }
+            }
+            let .Some(height) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS height" }
+            }
+            let .Some(flags) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS flags" }
+            }
+            let .Some(paused_elapsed_ticks) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS paused_elapsed" }
+            }
+            let .Some(skip_threshold_num) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS skip_num" }
+            }
+            let .Some(skip_threshold_den) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS skip_den" }
+            }
+            let .Some(skipped_val) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS skipped_at" }
+            }
+            let .Some(gain_bits) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS audio_gain" }
+            }
+            let .Some(n_votes) = snap_read_u32(bytes, mut pos) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS vote count" }
+            }
+            let votes = pe_codec.SortedMap.new<bool>()
+            for _ in 0u32..n_votes {
+                let .Some(vk) = snap_read_str(bytes, mut pos) else {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS vote key" }
+                }
+                if pos >= bytes.len() {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PEVS vote val" }
+                }
+                let vv = bytes[pos] != 0u8
+                pos += 1u64
+                let _ = votes.insert(move vk, vv)
+            }
+            let looping = (flags & 1u32) != 0u32
+            let skippable = (flags & 2u32) != 0u32
+            let paused = (flags & 4u32) != 0u32
+            let hold_input = (flags & 8u32) != 0u32
+            let hdr_pq = (flags & 16u32) != 0u32
+            let strict_majority = (flags & 32u32) != 0u32
+            let skipped_at_tick: Option<u32> = if (flags & 64u32) != 0u32 { .Some(skipped_val) } else { .None }
+            let track = world.CutsceneVideoTrack {
+                track_id: tid.clone()
+                asset_path: move asset_path
+                target: move target
+                start_tick
+                duration_ticks
+                fps_num
+                fps_den
+                width
+                height
+                looping
+                skippable
+                hold_input
+                audio_gain: std.f32.from_bits(gain_bits)
+                hdr_pq
+            }
+            let st = CutscenePlaybackState {
+                track: std.Cow.new(move track)
+                start_tick
+                duration_ticks
+                tick_rate_hz
+                fps_num
+                fps_den
+                looping
+                skippable
+                paused
+                paused_elapsed_ticks
+                skip_votes: move votes
+                skip_threshold_num
+                skip_threshold_den
+                strict_majority
+                skipped_at_tick
+            }
+            let _ = dir.tracks.insert(move tid, move st)
+        }
+        s.director = .Some(std.Cow.new(move dir))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom PEV0 Lightweight Test Clip Encoder (matches ffi/wgpu/dawn/video.cpp)
+// ---------------------------------------------------------------------------
+
+priv fn pev0_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn pev0_push_u64_le(mut out: Vec<u8>, v: u64) {
+    pev0_push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    pev0_push_u32_le(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+/// Encodes a deterministic `PEV0` clip where each frame `i` is a solid RGBA8 color (`encoding = 1`).
+/// Zero external assets or dependencies; decodes directly in `pe_wgpu_video_open_mem`.
+@deterministic
+pub fn pev0_encode_solid_clip(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    colors_rgba: [[u8; 4]],
+) -> Vec<u8> {
+    let n = colors_rgba.len()
+    let fnum = if fps_num == 0u32 { 60u32 } else { fps_num }
+    let fden = if fps_den == 0u32 { 1u32 } else { fps_den }
+    let out = Vec.with_capacity<u8>(24u64 + n * 17u64)
+    // Magic "PEV0"
+    out.push(80u8); out.push(69u8); out.push(86u8); out.push(48u8)
+    pev0_push_u32_le(mut out, width)
+    pev0_push_u32_le(mut out, height)
+    pev0_push_u32_le(mut out, fnum)
+    pev0_push_u32_le(mut out, fden)
+    pev0_push_u32_le(mut out, n.to_u32())
+    for i in 0u64..n {
+        let pts_ns = (i * VIDEO_NS_PER_SEC * fden.to_u64()) / fnum.to_u64()
+        out.push(1u8) // encoding = 1 (solid RGBA8 fill)
+        pev0_push_u64_le(mut out, pts_ns)
+        pev0_push_u32_le(mut out, 4u32)
+        let c = colors_rgba[i]
+        out.push(c[0u64]); out.push(c[1u64]); out.push(c[2u64]); out.push(c[3u64])
+    }
+    out
+}
+
+/// Encodes a deterministic `PEV0` clip where each frame `i` uses RLE (`encoding = 2`) with top/bottom
+/// horizontal bands of two distinct RGBA8 colors (useful for UV orientation & crop tests).
+@deterministic
+pub fn pev0_encode_split_clip(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    top_colors: [[u8; 4]],
+    bottom_colors: [[u8; 4]],
+) -> Vec<u8> {
+    let n = std.num.min(top_colors.len(), bottom_colors.len())
+    let fnum = if fps_num == 0u32 { 60u32 } else { fps_num }
+    let fden = if fps_den == 0u32 { 1u32 } else { fps_den }
+    let top_px = width * (height / 2u32)
+    let bot_px = width * height - top_px
+    let out = Vec.with_capacity<u8>(24u64 + n * 33u64)
+    out.push(80u8); out.push(69u8); out.push(86u8); out.push(48u8)
+    pev0_push_u32_le(mut out, width)
+    pev0_push_u32_le(mut out, height)
+    pev0_push_u32_le(mut out, fnum)
+    pev0_push_u32_le(mut out, fden)
+    pev0_push_u32_le(mut out, n.to_u32())
+    for i in 0u64..n {
+        let pts_ns = (i * VIDEO_NS_PER_SEC * fden.to_u64()) / fnum.to_u64()
+        out.push(2u8) // encoding = 2 (RLE RGBA8)
+        pev0_push_u64_le(mut out, pts_ns)
+        pev0_push_u32_le(mut out, 20u32) // 4B run_count + 2 * 8B runs
+        pev0_push_u32_le(mut out, 2u32)
+        let tc = top_colors[i]
+        pev0_push_u32_le(mut out, top_px)
+        out.push(tc[0u64]); out.push(tc[1u64]); out.push(tc[2u64]); out.push(tc[3u64])
+        let bc = bottom_colors[i]
+        pev0_push_u32_le(mut out, bot_px)
+        out.push(bc[0u64]); out.push(bc[1u64]); out.push(bc[2u64]); out.push(bc[3u64])
+    }
+    out
+}

@@ -1,8 +1,8 @@
 /// W11-1 Real Apple M2 Max Metal GPU + VideoToolbox IOSurface Zero-Copy Verification Suite:
 ///   1. Real macOS hardware H.264 `.mp4` decode via AVFoundation / VideoToolbox directly into
 ///      `IOSurfaceRef` -> Dawn Metal `SharedTextureMemoryIOSurface` (ZERO CPU pixel copy!),
-///      driven by deterministic `world.CutscenePlaybackState` ticks, presented through
-///      `pe_render.VideoSurfaceRegistry` (`WGSL_VIDEO_SURFACE`) with pillarbox aspect framing
+///      driven by deterministic `pe_video.CutscenePlaybackState` ticks, presented through
+///      `pe_video.VideoSurfaceRegistry` (`WGSL_VIDEO_SURFACE`) with pillarbox aspect framing
 ///      onto a live Metal render target, verified by pixel readback across forward ticks AND
 ///      deterministic backward seek!
 ///   2. Deterministic in-memory `PEV0` cutscene tick stepping + multi-seat skip-voting cut-to-end
@@ -91,7 +91,7 @@ priv fn vid_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { 
 priv fn vid_present_and_read_rgba(
     ctx: u64,
     mut k: pe_render.Keeper,
-    mut reg: pe_render.VideoSurfaceRegistry,
+    mut reg: pe_video.VideoSurfaceRegistry,
     track_id: str,
     dst_tex: pe_gpu_abi.Image,
     dst_view: pe_gpu_abi.ImageView,
@@ -105,7 +105,7 @@ priv fn vid_present_and_read_rgba(
 ) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
     let total_bytes = row_bytes.to_u64() * dst_h.to_u64()
     let enc = pe_gpu_abi.CommandEncoder.new()
-    assert reg.encode_present(mut k, mut enc, track_id, pe_render.VideoPresentOptions {
+    assert reg.encode_present(mut k, mut enc, track_id, pe_video.VideoPresentOptions {
         dst_view_id: dst_view.id
         dst_width: dst_w
         dst_height: dst_h
@@ -160,7 +160,7 @@ test "W11-1 Metal GPU: Real Apple Silicon VideoToolbox H.264 MP4 -> IOSurface Ze
 
         // 2. Create VideoSurfaceRegistry + 64x64 BGRA8 video target + 128x64 RGBA8 pillarbox output
         let k = pe_render.Keeper.new(128u32, 64u32, 64u64 << 20u64)
-        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let reg = pe_video.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
         let target_tex_id = reg.register_surface(
             mut k,
             "vt_h264",
@@ -203,7 +203,7 @@ test "W11-1 Metal GPU: Real Apple Silicon VideoToolbox H.264 MP4 -> IOSurface Ze
         }
 
         // 4. Drive deterministic 60Hz cutscene ticks -> 30fps H.264 frames (tick 0=Red, 2=Green, 4=Blue)
-        let pb = world.CutscenePlaybackState.start(world.CutsceneVideoTrack {
+        let pb = pe_video.CutscenePlaybackState.start(world.CutsceneVideoTrack {
             track_id: "vt_h264"
             asset_path: mp4_path.clone()
             target: .Fullscreen { letterbox: true }
@@ -288,7 +288,7 @@ test "W11-1 Metal GPU: Deterministic PEV0 cutscene tick stepping, skip-voting cu
         defer { WgpuRaw.context_destroy(ctx) }
 
         // 4-frame 60fps deterministic PEV0 clip: Red -> Green -> Blue -> White
-        let pev0 = world.pev0_encode_solid_clip(64u32, 64u32, 60u32, 1u32, [
+        let pev0 = pe_video.pev0_encode_solid_clip(64u32, 64u32, 60u32, 1u32, [
             [240u8, 20u8, 20u8, 255u8],
             [20u8, 240u8, 20u8, 255u8],
             [20u8, 20u8, 240u8, 255u8],
@@ -296,7 +296,7 @@ test "W11-1 Metal GPU: Deterministic PEV0 cutscene tick stepping, skip-voting cu
         ])
 
         let k = pe_render.Keeper.new(64u32, 64u32, 32u64 << 20u64)
-        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let reg = pe_video.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
         let fs_tex = reg.register_surface(mut k, "cut_fs", .Fullscreen { letterbox: false }, 64u32, 64u32, pe_gpu_abi.FMT_RGBA8UNORM)?
         let _ui_tex = reg.register_surface(mut k, "cut_ui", .UiPanel { widget_id: "hud_comms" }, 32u32, 32u32, pe_gpu_abi.FMT_RGBA8UNORM)?
         let _world_tex = reg.register_surface(mut k, "cut_world", .WorldSurface { entity_id: "tv_monitor", material_slot: 1u32 }, 32u32, 32u32, pe_gpu_abi.FMT_RGBA8UNORM)?
@@ -330,7 +330,7 @@ test "W11-1 Metal GPU: Deterministic PEV0 cutscene tick stepping, skip-voting cu
         std.test.assert_eq("PEV0 height", vinfo.height, 64u32)
 
         // Deterministic cutscene playback with skipBy="all" across 2 seats
-        let pb = world.CutscenePlaybackState.start(world.CutsceneVideoTrack {
+        let pb = pe_video.CutscenePlaybackState.start(world.CutsceneVideoTrack {
             track_id: "cut_fs"
             asset_path: "mem://pev0"
             target: .Fullscreen { letterbox: false }
@@ -428,7 +428,7 @@ test "W11-1 Metal GPU: In-memory H.264 MP4 -> IOSurface GPU BGRA->RGBA blit + de
 
         // Target surface is RGBA8Unorm (different from native BGRA IOSurface -> exercises GPU zero-copy blit!)
         let k = pe_render.Keeper.new(64u32, 64u32, 32u64 << 20u64)
-        let reg = pe_render.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
+        let reg = pe_video.VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
         let ui_tex_id = reg.register_surface(
             mut k,
             "mem_ui_h264",
@@ -474,7 +474,7 @@ test "W11-1 Metal GPU: In-memory H.264 MP4 -> IOSurface GPU BGRA->RGBA blit + de
         assert VideoRaw.decode_tick(vid, 2u32, 60u32, mut out_pts, mut out_w, mut out_h, mut out_eof) == 0i32
         // Present into bottom-right UI sub-rect [0.5, 0.5, 0.5, 0.5] + also run HDR-PQ ST.2084 pass!
         let enc = pe_gpu_abi.CommandEncoder.new()
-        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_render.VideoPresentOptions {
+        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_video.VideoPresentOptions {
             dst_view_id: dst_view.id
             dst_width: 64u32
             dst_height: 64u32
@@ -486,7 +486,7 @@ test "W11-1 Metal GPU: In-memory H.264 MP4 -> IOSurface GPU BGRA->RGBA blit + de
             custom_rect: [0.5f32, 0.5f32, 0.5f32, 0.5f32]
             opacity: 1.0f32
         })?
-        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_render.VideoPresentOptions {
+        assert reg.encode_present(mut k, mut enc, "mem_ui_h264", pe_video.VideoPresentOptions {
             dst_view_id: hdr_view.id
             dst_width: 64u32
             dst_height: 64u32
@@ -494,7 +494,7 @@ test "W11-1 Metal GPU: In-memory H.264 MP4 -> IOSurface GPU BGRA->RGBA blit + de
             clear_target: true
             letterbox: false
             pq_max_nits: 1000.0f32
-            transfer_mode: pe_render.VIDEO_TRANSFER_PQ_TO_LINEAR
+            transfer_mode: pe_video.VIDEO_TRANSFER_PQ_TO_LINEAR
         })?
         enc.copy_image(
             .Image { image: dst_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
