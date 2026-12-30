@@ -1269,9 +1269,12 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         cur_rgb=clamp(taa_untonemap(clamp(rec_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
-    if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
+    // A scale transition resets the depth and visibility buffers while
+    // retaining the display-sized history and its previous camera.
+    let cut_history=(f.settings.y&1u)!=0u;
+    if any(abs(old-.5)>vec2f(.5))||cut_history{
         // What comes into view starts anew. After a cut, motion_ctrl.w counts for all.
-        return vec4f(cur_rgb,with_state(out_w,select(select(FRESH,0u,f.settings.y>0u),LEFT,moves)));
+        return vec4f(cur_rgb,with_state(out_w,select(select(FRESH,0u,cut_history),LEFT,moves)));
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -1599,7 +1602,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         let correction=(2.*current.rgb-around.cross_x)*gain.x+(2.*current.rgb-around.cross_y)*gain.y;
         let reach=min(current.rgb*.24+vec3f(.002),(around.cross_hi-around.cross_lo)*.22);
         let delta=clamp(correction*mix(.42,.45,moving),-reach,reach);
-        let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
+        let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),!cut_history&&jittered);
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
@@ -2581,7 +2584,7 @@ fn histogram_adapt(@builtin(local_invocation_index) lid:u32){
     let goal=clamp(key/max(avg_lum,1e-4),f.exposure_ctrl.y,f.exposure_ctrl.z);
     let dt=clamp(abs(f.eye.w-f.view.w),1./120.,.25);
     let rate=1.-exp(-dt*max(.05,f.exposure_ctrl.w));
-    let has_prev=exposure_buf.state.w>.5&&f.settings.y==0u;
+    let has_prev=exposure_buf.state.w>.5&&(f.settings.y&1u)==0u;
     let adapted=select(goal,mix(exposure_buf.state.x,goal,rate),has_prev);
     exposure_buf.state=vec4f(adapted,goal,avg_lum,1.);
 }

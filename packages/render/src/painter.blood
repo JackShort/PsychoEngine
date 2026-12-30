@@ -107,6 +107,9 @@ pub struct Painter {
     models_origin: pe_math.Vec3 = pe_math.Vec3.zero()
     /// Pictures since the last cut, since the light began, and in all
     settled: u32
+    /// History at display resolution survived a render-scale change.
+    /// Screen-sized buffers such as visibility and cloud depth did not.
+    rescaled: bool = false
     lit: u32
     count: u32
     frame: pe_gpu_abi.Buffer
@@ -776,6 +779,12 @@ fn Painter.draw_deformed(
         else { pe_math.Vec2.new(0.0f32, 0.0f32) }
     let effective_bounce = if toggles.ddgi { p.bounce } else { 3u32 }
     let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown, bounce: effective_bounce, compact, debug: p.debug }, t.last)
+    if !secondary && t.rescaled {
+        // The low bit is a camera cut. Other nonzero values invalidate
+        // internal-resolution buffers but keep the display history.
+        if !fresh { f.word(OFF_FRAME_SETTINGS + 4u64, 2u32) }
+        t.rescaled = false
+    }
     f.put_origin(p.origin)
     f.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
     if t.surface_white != 0.0f32 { f.float(OFF_FRAME_GRID_PARAMS + 12u64, t.surface_white) }
@@ -1678,8 +1687,8 @@ pub fn Painter.set_anti_aliasing(mut t: Painter, smooth: AntiAliasing) {
     }
 }
 
-/// Recreates only screen-sized targets and dependent bind groups for `(drawn, shown)` — matching
-/// `origin/main:crates/render/src/render.rs::Renderer::resize` (`Targets::new` + `self.generation = 0`).
+/// Recreate screen-sized targets and their bindings. Preserve both temporal
+/// resolves when adaptive resolution changes only the internal dimensions.
 /// Preserves `light` (`BouncedLight` DDGI probes, `TracedScene` BVH, `SunShadows`, `LampLight`, `Sky`),
 /// `lit`, `count`, `scenery`, `crowd`, `wear`, `scene`, `frame`, `finish.of.exposure`, `present_to_swapchain`,
 /// and `surface_white` intact while retiring all old screen-sized GPU targets via `Keeper`.
@@ -1709,7 +1718,10 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     }
 
     let (width, height) = (drawn[0u64], drawn[1u64])
-    let next_canvas = Canvas.new(mut k, t.signals, width, height, shown)?
+    let keep = shown == t.shown && t.smooth.is_temporal() && t.settled > 0u32 &&
+        t.target_plan is .None && t.seats.screens.is_empty() &&
+        t.canvas.history[0].id != t.canvas.composed_own.id
+    let next_canvas = Canvas.new(mut k, t.signals, width, height, shown, true, !keep)?
     if t.extras.storm.composed_img is .Some((old_img, old_view)) {
         let pair = k.seen(.Rest, "composed for storm", pe_gpu_abi.ImageDesc {
             width, height, format: HDR, usage: DRAWN | gpu.TEX_COPY_SRC
@@ -1720,13 +1732,17 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         next_canvas.composed = pair.1
     }
 
+    if keep { next_canvas.take_resolves(mut t.canvas) }
     let sv = signal_views(t.signals, next_canvas, t.blank)
     let old_canvas = std.mem.replace(mut t.canvas, move next_canvas)
     t.drawn = drawn
     t.shown = shown
     t.journal.order.clear()
-    t.settled = 0u32
-    t.last_shown_turn = 0u64
+    t.rescaled = keep
+    if !keep {
+        t.settled = 0u32
+        t.last_shown_turn = 0u64
+    }
     t.feedback_view = sv.feedback
 
     t.air.resize(mut k, drawn, t.canvas.depth, t.samplers.smooth) catch {

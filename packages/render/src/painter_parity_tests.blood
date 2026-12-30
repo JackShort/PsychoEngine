@@ -1334,13 +1334,17 @@ test "painter parity: resize preserves DDGI probes, TracedScene, swapchain prese
     let rows_id = painter.light.bounced.card.rows.id
     let exp_id = painter.finish.of.exposure.id
     let bytes_before = k.total()
+    let history = painter.canvas.history_images
+    let last_view = painter.last_shown_turn
 
     // Dynamic resolution scale step: upscaling -> 1:1 -> back to original
     k.sent(3u64)
     k.finished(2u64)
     assert painter.resize(mut k, [80u32, 40u32], [80u32, 40u32]) is .Ok(_)
     assert painter.drawn == [80u32, 40u32] && painter.shown == [80u32, 40u32]
-    assert painter.settled == 0u32
+    assert painter.settled == 2u32 && painter.rescaled
+    assert painter.canvas.history_images[0].id == history[0].id && painter.canvas.history_images[1].id == history[1].id
+    assert painter.last_shown_turn == last_view
     assert painter.lit == 2u32
     assert painter.count == 2u32
     assert painter.light.bounced.card.probes.id == probes_id
@@ -1357,7 +1361,8 @@ test "painter parity: resize preserves DDGI probes, TracedScene, swapchain prese
     let _ = painter.draw(mut k, p, Onset {})?
     assert painter.lit == 3u32
     assert painter.count == 3u32
-    assert painter.settled == 1u32
+    assert painter.settled == 3u32 && !painter.rescaled
+    assert painter.last.read_word(OFF_FRAME_SETTINGS + 4u64) == 2u32
 
     // Resizing back to original dimensions returns `Keeper.total()` to exact starting byte count (zero leak!)
     k.sent(5u64)
@@ -1367,6 +1372,17 @@ test "painter parity: resize preserves DDGI probes, TracedScene, swapchain prese
     k.finished(6u64)
     assert k.total() == bytes_before
     assert k.parting == 0u64
+    assert painter.canvas.history_images[0].id == history[0].id && painter.rescaled
+    // A cut at the same time takes priority over reusing the last picture.
+    p.lens.width = 64u32
+    p.lens.height = 32u32
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    assert painter.settled == 1u32 && !painter.rescaled
+    assert painter.last.read_word(OFF_FRAME_SETTINGS + 4u64) == 1u32
+    // A new display size really does require new history images.
+    assert painter.resize(mut k, [64u32, 32u32], [96u32, 48u32]) is .Ok(_)
+    assert painter.settled == 0u32 && !painter.rescaled
+    assert painter.canvas.history_images[0].width == 96u32 && painter.canvas.history_images[1].height == 48u32
 }
 
 // ---------------------------------------------------------------------------
