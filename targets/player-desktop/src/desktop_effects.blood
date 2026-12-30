@@ -26,6 +26,9 @@ struct DesktopEffects {
     pcg_recipe_digest: str = ""
     pcg_auto_queued_count: u64 = 0u64
     // #endif pe-pcg
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
 }
 
 // #if pe-pcg
@@ -91,6 +94,9 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     e.pcg.retire_all(mut d)
     e.pcg_recipe_digest = ""
     // #endif pe-pcg
+    // #if pe-vfx
+    e.vfx.retire_all(mut d)
+    // #endif pe-vfx
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -163,6 +169,17 @@ fn DesktopEffects.precompile(
         let _ = fx.sync_project_pcg(proj, .Some(picture.terrain))?
     }
     // #endif pe-pcg
+    // #if pe-vfx
+    if plugins is .Some(set) && desktop_visible_vfx(set) is .Some(sim) {
+        let vframe = painter.frame_view(picture, true)
+        vframe.alpha = 0.0f32
+        vframe.restart = true
+        vframe.origin = picture.origin.truncate()
+        fx.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, fx.vfx.last_depth_view_id)?
+        fx.vfx.active = false
+        fx.vfx.niagara_active = false
+    }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -233,6 +250,22 @@ fn DesktopEffects.prepare(
     }
     if e.pcg.active { e.active = true }
     // #endif pe-pcg
+    // #if pe-vfx
+    let restart_vfx = !e.vfx.active
+    e.vfx.active = false
+    e.vfx.niagara_active = false
+    if plugins is .Some(set) && desktop_visible_vfx(set) is .Some(sim) {
+        let vframe = painter.frame_view(picture, restart_vfx)
+        vframe.alpha = alpha
+        vframe.restart = restart_vfx
+        vframe.origin = picture.origin.truncate()
+        if vframe.time_seconds <= 0.0f32 {
+            vframe.time_seconds = if sim.tick > 0u32 { sim.tick.to_f32() * pe_vfx.VFX_DT } else { vframe.gpu_frame.to_f32() * vframe.dt }
+        }
+        e.vfx.prepare(mut k.dev, painter.plugin_frame_layout(), sim, vframe, e.vfx.last_depth_view_id)?
+        if e.vfx.active { e.active = true }
+    }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -258,6 +291,11 @@ fn DesktopEffects.encode(
     // #if pe-destruction
     e.debris.encode(stage, ctx, mut enc, mut d)
     // #endif pe-destruction
+    // #if pe-vfx
+    if e.vfx.active {
+        e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
+    }
+    // #endif pe-vfx
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -279,6 +317,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-pcg
     e.pcg.check()?
     // #endif pe-pcg
+    // #if pe-vfx
+    if e.vfx.active { e.vfx.check()? }
+    // #endif pe-vfx
     .Ok(())
 }
 
@@ -361,6 +402,14 @@ fn desktop_visible_terrain(plugins: pe_stock.DesktopPluginSet) -> Option<view pe
     if sim.terrain.active && !sim.terrain.chunks.view().is_empty() { .Some(sim) } else { .None }
 }
 // #endif pe-terrain
+
+// #if pe-vfx
+fn desktop_visible_vfx(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_vfx.VfxState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].vfx) else { return .None }
+    if pe_vfx.vfx_state_has_niagara(sim.vfx) { .Some(sim.vfx) } else { .None }
+}
+// #endif pe-vfx
 
 // #if pe-pcg
 priv fn pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {

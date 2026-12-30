@@ -230,6 +230,62 @@ pub fn NiagaraCamProjGpu.default_for(width: u32, height: u32) -> NiagaraCamProjG
     )
 }
 
+/// Derives true camera world basis `(fwd, right, up)` and Reverse-Z linear-depth parameters
+/// `(p22, p23)` directly from `clip = proj * view` (works for BOTH finite `perspective_reverse_rh`
+/// and infinite `perspective_infinite_reverse_rh`, arbitrary yaw/pitch/roll, and TAA jitter).
+@deterministic
+pub fn niagara_camera_from_clip(
+    clip: pe_math.Mat4,
+    width: u32,
+    height: u32,
+) -> (NiagaraCamProjGpu, f32) {
+    // Row 3 of `clip = proj * view` is `(fwd.x, fwd.y, fwd.z, -dot(fwd, eye))`
+    let raw_fwd = pe_math.Vec3.new(clip.x_axis.w, clip.y_axis.w, clip.z_axis.w)
+    let fwd_l2 = raw_fwd.length_squared()
+    if fwd_l2 <= 1.0e-8f32 || !raw_fwd.is_finite() {
+        return (NiagaraCamProjGpu.from_clip_and_basis(
+            clip, width, height,
+            pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ), 0.08f32)
+    }
+    let fwd = raw_fwd.scale(1.0f32 / std.f32.sqrt(fwd_l2))
+
+    // Row 0 of `clip` is `p00 * right - p02 * fwd`; orthogonalizing against `fwd` strips TAA jitter/off-axis skew.
+    let raw_r = pe_math.Vec3.new(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x)
+    let r_orth = raw_r.sub(fwd.scale(raw_r.dot(fwd)))
+    let r_l2 = r_orth.length_squared()
+    let right = if r_l2 > 1.0e-8f32 && r_orth.is_finite() {
+        r_orth.scale(1.0f32 / std.f32.sqrt(r_l2))
+    } else {
+        let fb_up = if std.f32.abs(fwd.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+        fwd.cross(fb_up).normalize()
+    }
+
+    // Row 1 of `clip` is `p11 * up - p12 * fwd`; orthogonalize against `fwd` and `right`.
+    let raw_u = pe_math.Vec3.new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y)
+    let u_orth = raw_u.sub(fwd.scale(raw_u.dot(fwd))).sub(right.scale(raw_u.dot(right)))
+    let u_l2 = u_orth.length_squared()
+    let up = if u_l2 > 1.0e-8f32 && u_orth.is_finite() {
+        u_orth.scale(1.0f32 / std.f32.sqrt(u_l2))
+    } else {
+        right.cross(fwd).normalize()
+    }
+
+    // Row 2 of Reverse-Z `clip` is `(-p22 * fwd, p22 * dot(fwd, eye) + p23)`
+    // so `ndc.z = -p22 + p23 / d` => linear camera distance `d = p23 / (ndc.z + p22)`.
+    let row2_xyz = pe_math.Vec3.new(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z)
+    let p22_raw = -(row2_xyz.dot(fwd))
+    let p22 = if std.f32.is_finite(p22_raw) && p22_raw >= 0.0f32 { p22_raw } else { 0.0f32 }
+    let p23_raw = clip.w_axis.z + p22 * clip.w_axis.w
+    let p23 = if std.f32.is_finite(p23_raw) && p23_raw > 1.0e-4f32 { p23_raw } else { 0.08f32 }
+
+    let cam = NiagaraCamProjGpu.from_clip_and_basis(clip, width, height, fwd, right, up)
+    cam.cam_fwd = std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, p22])
+    (cam, p23)
+}
+
 // ============================================================================
 // Inline WGSL Shaders (100% Portable WebGPU / Dawn / Tint / Metal Validated)
 // ============================================================================
@@ -822,18 +878,42 @@ fn cs_simulate(
                                 let px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), vec2i(d_dims) - vec2i(1));
                                 let sz = textureLoad(scene_depth, px, 0);
                                 if (sz > 1.0e-5) {
-                                    let near_p = max(u.camera_eye_near.w, 0.01);
-                                    let part_lin = near_p / max(ndc.z, 1.0e-6);
-                                    let surf_lin = near_p / max(sz, 1.0e-6);
+                                    let p23 = max(u.camera_eye_near.w, 0.01);
+                                    let p22 = max(cam.cam_fwd.w, 0.0);
+                                    let part_lin = p23 / max(ndc.z + p22, 1.0e-6);
+                                    let surf_lin = p23 / max(sz + p22, 1.0e-6);
                                     let thick = max(u.collide_plane.w, 0.15);
                                     if (part_lin >= surf_lin && (part_lin - surf_lin) < thick) {
                                         let px_r = min(px + vec2i(1, 0), vec2i(d_dims) - vec2i(1));
                                         let px_d = min(px + vec2i(0, 1), vec2i(d_dims) - vec2i(1));
-                                        let dz_x = textureLoad(scene_depth, px_r, 0) - sz;
-                                        let dz_y = textureLoad(scene_depth, px_d, 0) - sz;
-                                        let raw_n = -cam.cam_fwd.xyz + cam.cam_right.xyz * (dz_x * 64.0) - cam.cam_up.xyz * (dz_y * 64.0);
-                                        let n_l2 = dot(raw_n, raw_n);
-                                        let surf_n = select(vec3f(0.0, 1.0, 0.0), raw_n * inverseSqrt(n_l2), n_l2 > 1.0e-6);
+                                        let sz_r = textureLoad(scene_depth, px_r, 0);
+                                        let sz_d = textureLoad(scene_depth, px_d, 0);
+                                        let cf = cam.cam_fwd.xyz;
+                                        let cr = cam.cam_right.xyz;
+                                        let cu = cam.cam_up.xyz;
+                                        var surf_n = -cf;
+                                        if (sz_r > 1.0e-5 && sz_d > 1.0e-5) {
+                                            let lin_r = p23 / max(sz_r + p22, 1.0e-6);
+                                            let lin_d = p23 / max(sz_d + p22, 1.0e-6);
+                                            if (abs(lin_r - surf_lin) < thick * 2.0 && abs(lin_d - surf_lin) < thick * 2.0) {
+                                                let raw_rx = vec3f(cam.clip_c0.x, cam.clip_c1.x, cam.clip_c2.x);
+                                                let raw_uy = vec3f(cam.clip_c0.y, cam.clip_c1.y, cam.clip_c2.y);
+                                                let p00 = max(length(raw_rx - cf * dot(raw_rx, cf)), 1.0e-4);
+                                                let p11 = max(length(raw_uy - cf * dot(raw_uy, cf)), 1.0e-4);
+                                                let inv_dims = vec2f(1.0) / max(vec2f(d_dims), vec2f(1.0));
+                                                let ray_c = cf + cr * (ndc.x / p00) + cu * (ndc.y / p11);
+                                                let ray_r = cf + cr * ((ndc.x + 2.0 * inv_dims.x) / p00) + cu * (ndc.y / p11);
+                                                let ray_d = cf + cr * (ndc.x / p00) + cu * ((ndc.y - 2.0 * inv_dims.y) / p11);
+                                                let t_r = ray_r * lin_r - ray_c * surf_lin;
+                                                let t_d = ray_d * lin_d - ray_c * surf_lin;
+                                                let raw_n = cross(t_d, t_r);
+                                                let n_l2 = dot(raw_n, raw_n);
+                                                if (n_l2 > 1.0e-12) {
+                                                    let cand = raw_n * inverseSqrt(n_l2);
+                                                    surf_n = select(cand, -cand, dot(cand, cf) > 0.0);
+                                                }
+                                            }
+                                        }
                                         let vn = dot(vel, surf_n);
                                         if (vn < 0.0) {
                                             let rest = clamp(u.collide_plane.y, 0.0, 1.0);
@@ -2263,6 +2343,93 @@ pub fn GpuNiagaraStage.encode_draws_in_pass(
     enc.draw_indirect(s.indirect_buf, NIAGARA_OFF_SPRITE_INDIRECT)
 }
 
+/// Returns `true` when this Niagara stage renders opaque instanced 3D mesh particles (`.Opaque` stage).
+pub fn GpuNiagaraStage.has_opaque_meshes(s: GpuNiagaraStage) -> bool {
+    s.last_render_mode == NIAGARA_MODE_MESH || s.last_render_mode == NIAGARA_MODE_MIXED
+}
+
+/// Returns `true` when this Niagara stage renders translucent sprites or connected ribbons (`.Translucent` stage).
+pub fn GpuNiagaraStage.has_translucent_draws(s: GpuNiagaraStage) -> bool {
+    s.last_render_mode != NIAGARA_MODE_MESH
+}
+
+/// Opens a single-target `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` render pass in `.Opaque`
+/// and issues ONLY opaque lit instanced 3D mesh particles (`draw_indexed_indirect`, writing depth).
+pub fn GpuNiagaraStage.encode_opaque_mesh_pass(
+    s: GpuNiagaraStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view_id: u32,
+    depth_view_id: u32,
+    clear_targets: bool = false,
+    clock: Option<pe_gpu_abi.PassClock> = .None,
+) {
+    let load_op = if clear_targets { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    let color = pe_gpu_abi.PassColor {
+        view: color_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let depth = pe_gpu_abi.PassDepth {
+        view: depth_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: 0.0f32
+        read_only: false
+    }
+    let empty_dyn: [u32; 0] = []
+    let draw_bg = s.active_draw_bg()
+    enc.begin_wide_pass("niagara_opaque_mesh", [color], .Some(depth), pe_gpu_abi.PassExtra { clock })
+    enc.set_render_pipeline(s.mesh_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.set_vertex_buffer(0u32, s.mesh_vb, 0u32, s.mesh_vb.size.to_u32())
+    enc.set_index_buffer(s.mesh_ib, .U16, 0u32, s.mesh_ib.size.to_u32())
+    enc.draw_indexed_indirect(s.indirect_buf, NIAGARA_OFF_MESH_INDIRECT)
+    enc.end_render_pass()
+}
+
+/// Opens a single-target `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` render pass in `.Translucent`
+/// and issues connected GPU ribbons + camera-facing sprites (`draw_indirect`, Reverse-Z depth test).
+pub fn GpuNiagaraStage.encode_translucent_pass(
+    s: GpuNiagaraStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view_id: u32,
+    depth_view_id: u32,
+    clear_targets: bool = false,
+    clock: Option<pe_gpu_abi.PassClock> = .None,
+) {
+    let load_op = if clear_targets { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    let color = pe_gpu_abi.PassColor {
+        view: color_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let depth = pe_gpu_abi.PassDepth {
+        view: depth_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: 0.0f32
+        read_only: false
+    }
+    let empty_dyn: [u32; 0] = []
+    let draw_bg = s.active_draw_bg()
+    let is_add = (s.last_flags & NIAGARA_FLAG_ADDITIVE) != 0u32
+    enc.begin_wide_pass("niagara_translucent", [color], .Some(depth), pe_gpu_abi.PassExtra { clock })
+    enc.set_render_pipeline(if is_add { s.ribbon_add_pipe } else { s.ribbon_alpha_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.draw_indirect(s.indirect_buf, NIAGARA_OFF_RIBBON_INDIRECT)
+    enc.set_render_pipeline(if is_add { s.sprite_add_pipe } else { s.sprite_alpha_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.draw_indirect(s.indirect_buf, NIAGARA_OFF_SPRITE_INDIRECT)
+    enc.end_render_pass()
+}
+
 /// Opens a clean single-target `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` render pass
 /// and issues all 3 GPU indirect draws with optional hardware timestamp queries.
 pub fn GpuNiagaraStage.encode_render_pass(
@@ -2439,4 +2606,60 @@ test "gpu_niagara_stage_encode_and_zero_leaked_gpu_leases" {
     let _ = dev.retire_resource(frame_buf.lease)
     let _ = dev.retire_resource(frame_bgl.lease)
     std.test.assert_eq("niagara zero leaked leases", dev.leases.live_count(), 0u64)
+}
+
+test "w13b5_niagara_camera_from_clip_recovers_rotated_basis_and_reverse_z" {
+    let eye = pe_math.Vec3.new(7.5f32, 4.2f32, 6.8f32)
+    let target = pe_math.Vec3.new(-1.0f32, 0.8f32, -2.0f32)
+    let fwd_exp = target.sub(eye).normalize()
+    let right_exp = fwd_exp.cross(pe_math.Vec3.unit_y()).normalize()
+    let up_exp = right_exp.cross(fwd_exp).normalize()
+    let view_m = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+
+    // 1. Infinite Reverse-Z projection
+    let near_inf = 0.12f32
+    let proj_inf = pe_math.Mat4.perspective_infinite_reverse_rh(50.0f32 * (3.14159265f32 / 180.0f32), 16.0f32 / 9.0f32, near_inf)
+    let (cam_inf, p23_inf) = niagara_camera_from_clip(proj_inf.mul_mat4(view_m), 1280u32, 720u32)
+    let fi = cam_inf.cam_fwd.to_array()
+    let ri = cam_inf.cam_right.to_array()
+    let ui = cam_inf.cam_up.to_array()
+    assert std.f32.abs(fi[0u64] - fwd_exp.x) < 1.0e-4f32 && std.f32.abs(fi[1u64] - fwd_exp.y) < 1.0e-4f32 && std.f32.abs(fi[2u64] - fwd_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ri[0u64] - right_exp.x) < 1.0e-4f32 && std.f32.abs(ri[1u64] - right_exp.y) < 1.0e-4f32 && std.f32.abs(ri[2u64] - right_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ui[0u64] - up_exp.x) < 1.0e-4f32 && std.f32.abs(ui[1u64] - up_exp.y) < 1.0e-4f32 && std.f32.abs(ui[2u64] - up_exp.z) < 1.0e-4f32
+    assert std.f32.abs(fi[3u64]) < 1.0e-5f32
+    assert std.f32.abs(p23_inf - near_inf) < 1.0e-4f32
+
+    // 2. Finite Reverse-Z projection (matching Painter's `perspective_reverse_rh`) + TAA jitter!
+    let near_fin = 0.25f32
+    let far_fin = 200.0f32
+    let f = 1.0f32 / pe_math.camera_tan(0.5f32 * 50.0f32 * (3.14159265f32 / 180.0f32))
+    let inv_span = 1.0f32 / (far_fin - near_fin)
+    let proj_fin = pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(f / (16.0f32 / 9.0f32), 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, near_fin * inv_span, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, (near_fin * far_fin) * inv_span, 0.0f32)
+    }
+    let jitter = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        pe_math.Vec4.new(0.008f32, -0.005f32, 0.0f32, 1.0f32),
+    )
+    let clip_fin = jitter.mul_mat4(proj_fin.mul_mat4(view_m))
+    let (cam_fin, p23_fin) = niagara_camera_from_clip(clip_fin, 1280u32, 720u32)
+    let ff = cam_fin.cam_fwd.to_array()
+    let rf = cam_fin.cam_right.to_array()
+    let uf = cam_fin.cam_up.to_array()
+    assert std.f32.abs(ff[0u64] - fwd_exp.x) < 1.0e-4f32 && std.f32.abs(ff[1u64] - fwd_exp.y) < 1.0e-4f32 && std.f32.abs(ff[2u64] - fwd_exp.z) < 1.0e-4f32
+    assert std.f32.abs(rf[0u64] - right_exp.x) < 1.0e-4f32 && std.f32.abs(rf[1u64] - right_exp.y) < 1.0e-4f32 && std.f32.abs(rf[2u64] - right_exp.z) < 1.0e-4f32
+    assert std.f32.abs(uf[0u64] - up_exp.x) < 1.0e-4f32 && std.f32.abs(uf[1u64] - up_exp.y) < 1.0e-4f32 && std.f32.abs(uf[2u64] - up_exp.z) < 1.0e-4f32
+    assert std.f32.abs(ff[3u64] - near_fin * inv_span) < 1.0e-5f32
+    assert std.f32.abs(p23_fin - near_fin * far_fin * inv_span) < 1.0e-4f32
+    // Verify depth linearization `d = p23 / (ndc.z + p22)` at known 5.0m world point!
+    let p_test = eye.add(fwd_exp.scale(5.0f32))
+    let cp = clip_fin.mul_vec4(pe_math.Vec4.new(p_test.x, p_test.y, p_test.z, 1.0f32))
+    let ndc_z = cp.z / cp.w
+    let lin_d = p23_fin / (ndc_z + ff[3u64])
+    assert std.f32.abs(lin_d - 5.0f32) < 1.0e-3f32
 }

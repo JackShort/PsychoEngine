@@ -880,3 +880,171 @@ test "W13-7 Metal GPU: Live VfxPresentation Niagara auto-activation on Painter p
         std.test.assert_eq("painter niagara zero retired leases", k.dev.leases.retired_count(), 0u64)
     }
 }
+
+// ============================================================================
+// Test 4: W13B-5 Authored `vfx.Source` (`"gpuSim": true`, capacity < 4096)
+//         Live Through `DesktopEffects` with Real Reverse-Z `depth_view`
+//         Collision, Non-Identity Rotated Camera, Visible Delta, 0 Errors, 0 Leaks
+// ============================================================================
+
+// #if pe-vfx
+test "W13-7 Metal GPU: Authored gpuSim vfx.Source runs live through DesktopEffects with real Reverse-Z depth_view collision, rotated camera, visible delta, 0 errors, and 0 leaks" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw } {
+        let (ctx, feats) = w13_open_validated_metal_ctx()
+        assert ctx != 0u64
+        if ctx == 0u64 { return }
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+
+        let (w, h) = (160u32, 96u32)
+        let game = world.Game.default("w13b5_desktop_vfx", "W13B5 DesktopEffects VFX")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.4f32, 0.8f32, 0.45f32]
+        game.environment.sun_strength = 3.0f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        // Non-identity oblique rotated camera (non-axis-aligned forward, right, and pitched up vectors).
+        pic.lens.eye = pe_math.Vec3.new(6.4f32, 3.8f32, 5.6f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(feats)
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("w13b5 Painter.open", why, ""); return }
+        }
+
+        // 1. Dormant DesktopEffects allocates 0 VFX GPU resources and renders baseline flat ground + depth buffer!
+        let fx = DesktopEffects {}
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("w13b5 baseline draw", why, ""); return
+        }
+        if w13_exec_check(ctx, mut k) is .Err(why) {
+            std.test.assert_eq("w13b5 baseline exec", why, ""); return
+        }
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        let px_base = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 baseline rb", why, ""); return }
+        }
+
+        // 2. Author a `vfx.Source` entity with `"gpuSim": true` and `capacity: 2048` (< 4096) via canonical compiler.
+        let pview = pe_vfx.VfxProjectView.default()
+        let ent = pe_vfx.VfxEntityView.new("spark_fountain")
+        let src_json = pe_vfx.parse_json_str(r#"{"gpuSim":true,"capacity":2048,"burst":1024,"rate":1500,"lifetime":[2.0,3.0],"velocity":[0.0,-5.5,0.0],"spread":[1.4,0.4,1.4],"acceleration":[0.0,-9.81,0.0],"radius":[0.20,0.10],"color":[2.8,0.75,0.14,1.0],"blend":"add"}"#) catch {
+            _ => { assert false; return }
+        }
+        let _ = ent.plugin_data.insert(pe_vfx.COMP_VFX_SOURCE.clone(), move src_json)
+        pview.entities.push(move ent)
+        let bundle = pe_vfx.compile_project_vfx(pview) catch {
+            e => { std.test.assert_eq("w13b5 compile_project_vfx", "${e}", ""); return }
+        }
+        assert bundle.gpu_sim_mask == 1u32
+        let eids = ["spark_fountain"]
+        let vfx_state = pe_vfx.VfxState.from_bundle(move bundle, 137u32, eids)
+        let tr = pe_vfx.EntityTransform.identity()
+        tr.translation = [0.0f32, 0.35f32, 0.0f32]
+        vfx_state.register_entity("spark_fountain", tr)
+        // Zero CPU particle-array bloat for GPU-owned emitter!
+        assert vfx_state.runtime.particles.len() <= 2u64
+        assert vfx_state.packed_rows.view().is_empty()
+
+        let slots = pe_stock.DesktopPluginSlots.empty()
+        slots.vfx = .Some(std.Cow.new(pe_vfx.SimState {
+            vfx: move vfx_state
+            air_volumes: std.Cow.new(Vec.new<world.AirVolume>())
+        }))
+        let plugins = pe_stock.DesktopPluginSet.new()
+        plugins.order.push(5u64)
+        plugins.slots.push(move slots)
+
+        // 3. Drive 10 live frames through `DesktopEffects.draw_picture` so particles fall into the
+        //    rendered flat ground (`y = 0`), collide strictly against Painter's real Reverse-Z `depth_view`,
+        //    and render glowing sprites from the rotated camera!
+        let n_frames: u32 = 10u32
+        for fi in 0u32..n_frames {
+            pic.lens.seconds = (fi.to_f32() + 1.0f32) * pe_vfx.VFX_DT
+            let want_read = fi + 1u32 == n_frames
+            if fx.draw_picture(
+                mut painter, mut k, pic,
+                pe_render.Onset { cut: fi == 0u32, jitter: false, read: want_read },
+                1.0f32, .Some(plugins),
+            ) is .Err(why) {
+                std.test.assert_eq("w13b5 live draw frame=${fi}", why, ""); return
+            }
+            if w13_exec_check(ctx, mut k) is .Err(why) {
+                std.test.assert_eq("w13b5 live exec frame=${fi}", why, ""); return
+            }
+        }
+        assert fx.vfx.has_gpu() && fx.vfx.active && fx.vfx.niagara_active
+        assert fx.vfx.niagara_count() == 1u64
+        assert fx.vfx.last_depth_view_id != 0u32
+        assert fx.vfx.niagara_stages[0u64].stage.active_depth_view_id == fx.vfx.last_depth_view_id
+        let flags = fx.vfx.niagara_stages[0u64].stage.last_flags
+        // Strictly Reverse-Z scene depth collision (analytical plane collision OFF!).
+        assert (flags & pe_vfx.NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+        assert (flags & pe_vfx.NIAGARA_FLAG_PLANE_COLLIDE) == 0u32
+        assert fx.vfx.draws_encoded == n_frames.to_u64()
+
+        // Verify rotated camera basis derived from `frame.clip` is truly non-identity.
+        let (cam_check, p23_check) = pe_vfx.niagara_camera_from_clip(pic.lens.sight().clip, w, h)
+        assert std.f32.abs(cam_check.cam_right.to_array()[2u64]) > 0.5f32
+        assert std.f32.abs(cam_check.cam_fwd.to_array()[0u64]) > 0.5f32
+        assert p23_check > 0.01f32
+
+        let px_live = match picture_rows(ctx, [w, h]) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 live rb", why, ""); return }
+        }
+        let mean_diff = w9_b1_metal_diff(px_base.view_of(), px_live.view_of())
+
+        // Read back live GPU Niagara counters to verify real Reverse-Z `depth_view` collision hits & 0 NaNs!
+        let cnt_rb = k.dev.create_buffer("w13b5_cnt_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        }) catch { _ => { assert false; return } }
+        {
+            let enc_rb = pe_gpu_abi.CommandEncoder.new()
+            enc_rb.copy_buffer_to_buffer(fx.vfx.niagara_stages[0u64].stage.counters_buf, 0u32, cnt_rb, 0u32, 64u32)
+            enc_rb.read_later(W13_RB_BASE + 210u32, cnt_rb, 0u32, 64u32)
+            let _ = k.submit(enc_rb) catch { _ => { assert false; return } }
+            if w13_exec_check(ctx, mut k) is .Err(why) {
+                std.test.assert_eq("w13b5 cnt rb exec", why, ""); return
+            }
+        }
+        let cnt_raw = match rc_gpu_take_readback(ctx, W13_RB_BASE + 210u32, 64u64) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("w13b5 cnt rb take", why, ""); return }
+        }
+        let alive_n = w13_read_u32_le(cnt_raw.view_of(), 0u64)
+        let spawned_n = w13_read_u32_le(cnt_raw.view_of(), 20u64)
+        let depth_bounces = w13_read_u32_le(cnt_raw.view_of(), 28u64)
+        let nan_fixes = w13_read_u32_le(cnt_raw.view_of(), 52u64)
+
+        std.sys.Stdio.eprintln(
+            "[W13B5-METAL-DESKTOPEFFECTS-VFX] gpuSim=true cap=2048 alive=${alive_n} spawned=${spawned_n} depth_bounces=${depth_bounces} nan_fixes=${nan_fixes} depth_view_id=${fx.vfx.last_depth_view_id} mean_diff=${mean_diff} draws=${fx.vfx.draws_encoded}"
+        )
+        assert alive_n > 500u32
+        assert depth_bounces > 50u32
+        std.test.assert_eq("w13b5 nan_fixes", nan_fixes, 0u32)
+        assert mean_diff > 1.0f32
+
+        // 4. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        let _ = k.dev.retire_resource(cnt_rb.lease)
+        fx.retire_all(mut k.dev)
+        assert !fx.vfx.has_gpu() && !fx.vfx.active
+        if w9_b1_metal_drain_give_back(ctx, mut k, mut painter) is .Err(why) {
+            std.test.assert_eq("w13b5 drain", why, ""); return
+        }
+        std.test.assert_eq("w13b5 zero live leases", k.dev.leases.live_count(), 0u64)
+        std.test.assert_eq("w13b5 zero retired leases", k.dev.leases.retired_count(), 0u64)
+    }
+}
+// #endif pe-vfx

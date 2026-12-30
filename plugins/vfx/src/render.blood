@@ -550,6 +550,14 @@ priv fn mk_vfx_rp(
 // `VfxRenderInst` & `VfxRenderPlugin: pe_plugin.RenderPlugin`
 // ============================================================================
 
+/// Persistent GPU Niagara runtime slot bound to a single emitter index inside `VfxState`.
+pub struct NiagaraEmitterSlot {
+    pub emitter_idx: u64
+    pub render_mode: u32
+    pub burst_emitted: bool
+    pub stage: GpuNiagaraStage
+}
+
 pub struct VfxRenderInst {
     pub extent: [u32; 2]
     pub uploaded_config_hash: [u8; 32]
@@ -578,10 +586,12 @@ pub struct VfxRenderInst {
     pub external_frame_bg: Option<pe_gpu_abi.BindGroup>
     pub external_frame_layout: Option<pe_gpu_abi.BindGroupLayout>
 
-    // Lazy 1M+ persistent GPU Niagara stage (0 GPU allocations until an emitter requests Niagara mode)
-    pub gpu_niagara: Option<GpuNiagaraStage>
+    // Lazy 1M+ persistent GPU Niagara stages (0 GPU allocations until an emitter requests Niagara mode)
+    pub niagara_stages: Vec<NiagaraEmitterSlot>
     pub niagara_active: bool
-    pub niagara_burst_emitted: bool
+    pub scene_depth_view_id: u32
+    pub last_gpu_burst_seq: u32
+    pub last_gpu_burst_counts: [u32; 16]
 
     // Owned ShaderModule & PipelineLayout leases retired cleanly in `retire_all`
     owned_leases: Vec<gpu.ResourceId>
@@ -683,19 +693,28 @@ pub fn VfxRenderInst.set_external_frame_layout(mut inst: VfxRenderInst, layout: 
     inst.external_frame_layout = layout
 }
 
-/// Returns `true` iff the lazy 1M+ `GpuNiagaraStage` has allocated GPU resources.
+/// Supplies the live Reverse-Z scene `FMT_DEPTH32FLOAT` texture view ID (`PainterStageCtx.depth_view.id`)
+/// for GPU Niagara screen-space depth collision bounce inside `VfxRenderPlugin.prepare`.
+pub fn VfxRenderInst.set_scene_depth_view(mut inst: VfxRenderInst, depth_view_id: u32) {
+    inst.scene_depth_view_id = depth_view_id
+}
+
+/// Returns `true` iff any lazy 1M+ `GpuNiagaraStage` has allocated GPU resources.
 pub fn VfxRenderInst.has_niagara_gpu(inst: VfxRenderInst) -> bool {
-    inst.gpu_niagara is .Some(_)
+    !inst.niagara_stages.is_empty()
 }
 
 /// Retires EVERY GPU buffer, texture, view, bind group, layout, shader, pipeline, and any
 /// lazily allocated `GpuNiagaraStage` owned by `VfxRenderInst` -> `0` leaked GPU leases!
 pub fn VfxRenderInst.retire_all(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) {
-    if std.mem.replace(mut inst.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(niag) {
-        niag.retire_all(mut dev)
+    let old_stages = std.mem.replace(mut inst.niagara_stages, Vec.new<NiagaraEmitterSlot>())
+    for i in 0u64..old_stages.len() {
+        old_stages[i].stage.retire_all(mut dev)
     }
     inst.niagara_active = false
-    inst.niagara_burst_emitted = false
+    inst.scene_depth_view_id = 0u32
+    inst.last_gpu_burst_seq = 0u32
+    inst.last_gpu_burst_counts = [0u32; 16]
 
     let _ = dev.retire_resource(inst.generate_bg.lease)
     let _ = dev.retire_resource(inst.publish_bg.lease)
@@ -1031,13 +1050,17 @@ pub fn VfxRenderInst.report_json(inst: VfxRenderInst) -> std.json.Value {
     o.put("slots", ju32(inst.slot_capacity)); o.put("instances", ju32(inst.instance_capacity))
     o.put("emitters", ju64(PLAN_EMITTERS)); o.put("passesEncoded", ju64(inst.passes_encoded))
     o.put("niagaraActive", jbool(inst.niagara_active))
-    let niag_cap = match inst.gpu_niagara { .Some(n) => n.capacity, .None => 0u32 }
+    o.put("niagaraEmitters", ju64(inst.niagara_stages.len()))
+    let niag_cap: u32 = 0u32
+    for i in 0u64..inst.niagara_stages.len() {
+        niag_cap = sat_add_u32(niag_cap, inst.niagara_stages[i].stage.capacity)
+    }
     o.put("niagaraCapacity", ju32(niag_cap))
     o.build()
 }
 
 // ============================================================================
-// Automatic Niagara GPU Particle Detection from `VfxState`
+// Automatic Multi-Emitter Niagara GPU Particle Detection from `VfxState`
 // ============================================================================
 
 @derive(Copy, Eq, Show)
@@ -1050,46 +1073,10 @@ pub struct NiagaraPlanRequest {
     pub enable_sort: bool
 }
 
-priv fn str_requests_niagara(name: str) -> bool {
-    let lower = name.lower()
-    lower.contains("gpuparticles") || lower.contains("niagara")
-}
-
-/// Inspects `VfxState` and activates GPU Niagara mode automatically when ANY emitter specifies
-/// `"gpuParticles"` / `"niagara"` in its identifier OR requests high particle capacity `>= 4096`.
-pub fn vfx_state_requests_niagara(sim: VfxState) -> Option<NiagaraPlanRequest> {
-    let plan = sim.plan.view()
-    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
-    if ec == 0u64 { return .None }
-
-    let names = sim.emitter_names.view()
-    let best_idx: u64 = 0u64
-    let best_cap: u32 = 0u32
-    let matched = false
-    for i in 0u64..ec {
-        let e = plan.emitters[i]
-        let by_name = if i < names.len() { str_requests_niagara(names[i]) } else { false }
-        let by_cap = e.capacity >= NIAGARA_AUTO_CAPACITY_THRESHOLD
-        if by_name || by_cap {
-            let cap = if e.capacity >= NIAGARA_WG_SIZE { e.capacity } else { NIAGARA_AUTO_CAPACITY_THRESHOLD }
-            if !matched || cap > best_cap {
-                matched = true
-                best_idx = i
-                best_cap = cap
-            }
-        }
-    }
-    if !matched && (plan.total_slots() >= NIAGARA_AUTO_CAPACITY_THRESHOLD || sim.budgets.max_slots >= NIAGARA_AUTO_CAPACITY_THRESHOLD) {
-        matched = true
-        best_idx = 0u64
-        let ts = plan.total_slots()
-        let ms = sim.budgets.max_slots
-        best_cap = if ts > ms { ts } else { ms }
-    }
-    if !matched { return .None }
-
-    let em = plan.emitters[best_idx]
-    let cap_clamped = if best_cap > NIAGARA_MAX_CAPACITY { NIAGARA_MAX_CAPACITY } else { best_cap }
+priv fn build_niagara_request(plan: Plan, gpu_sim_mask: u32, ei: u64) -> NiagaraPlanRequest {
+    let em = plan.emitters[ei]
+    let raw_cap = if em.capacity >= NIAGARA_WG_SIZE { em.capacity } else { NIAGARA_WG_SIZE }
+    let cap_clamped = if raw_cap > NIAGARA_MAX_CAPACITY { NIAGARA_MAX_CAPACITY } else { raw_cap }
     let has_sprite = (em.render & 1u32) != 0u32
     let has_mesh = (em.render & 2u32) != 0u32
     let has_ribbon = (em.render & 4u32) != 0u32
@@ -1110,27 +1097,78 @@ pub fn vfx_state_requests_niagara(sim: VfxState) -> Option<NiagaraPlanRequest> {
     let flags: u32 = 0u32
     if (em.render & 64u32) != 0u32 { flags = flags | NIAGARA_FLAG_ADDITIVE }
     if (em.render & 256u32) != 0u32 || em.stretch > 0.01f32 { flags = flags | NIAGARA_FLAG_VELOCITY_STRETCH }
+    let explicit_gpu_sim = (gpu_sim_mask & (1u32 << ei.to_u32())) != 0u32
+    if explicit_gpu_sim {
+        // Explicit `gpuSim: true` emitters automatically collide against live Reverse-Z scene depth
+        // when a real scene depth view is attached (safe no-op against 1x1 dummy depth).
+        flags = flags | NIAGARA_FLAG_DEPTH_COLLIDE
+    }
     let mc = if em.module_count.to_u64() < 16u64 { em.module_count.to_u64() } else { 16u64 }
     for mi in 0u64..mc {
-        let op = em.modules[mi].op
+        let m = em.modules[mi]
+        let op = m.op
         if op == OP_NOISE { flags = flags | NIAGARA_FLAG_CURL_NOISE }
         else if op == OP_VORTEX { flags = flags | NIAGARA_FLAG_VORTEX }
         else if op == OP_ATTRACT { flags = flags | NIAGARA_FLAG_ATTRACTOR }
-        else if op == OP_COLLIDE { flags = flags | NIAGARA_FLAG_PLANE_COLLIDE }
+        else if op == OP_COLLIDE {
+            flags = flags | NIAGARA_FLAG_DEPTH_COLLIDE
+            if (m.mode & COLL_SCENE) == 0u32 || (m.mode & COLL_PLANE_FALLBACK) != 0u32 {
+                flags = flags | NIAGARA_FLAG_PLANE_COLLIDE
+            }
+        }
     }
     let enable_sort = render_mode == NIAGARA_MODE_SPRITE
         && (flags & NIAGARA_FLAG_ADDITIVE) == 0u32
         && cap_clamped <= 65_536u32
     if enable_sort { flags = flags | NIAGARA_FLAG_DEPTH_SORT }
 
-    .Some(NiagaraPlanRequest {
+    NiagaraPlanRequest {
         capacity: cap_clamped
-        emitter_idx: best_idx
+        emitter_idx: ei
         render_mode
         shape
         flags
         enable_sort
-    })
+    }
+}
+
+/// Inspects `VfxState` and returns ALL simultaneous GPU Niagara emitters (every emitter with
+/// `"gpuSim": true`, `"gpuParticles"`/`"niagara"` name, or `capacity >= 4096`).
+pub fn vfx_state_niagara_requests(sim: VfxState) -> Vec<NiagaraPlanRequest> {
+    let reqs = Vec.new<NiagaraPlanRequest>()
+    let plan = sim.niagara_plan()
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    if ec == 0u64 { return reqs }
+
+    let names = sim.emitter_names.view().view_of()
+    for i in 0u64..ec {
+        if vfx_emitter_is_gpu_niagara(plan, names, sim.gpu_sim_mask, i) {
+            reqs.push(build_niagara_request(plan, sim.gpu_sim_mask, i))
+        }
+    }
+    reqs
+}
+
+/// Returns `true` iff `VfxState` contains at least one active GPU Niagara emitter.
+pub fn vfx_state_has_niagara(sim: VfxState) -> bool {
+    let plan = sim.niagara_plan()
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    let names = sim.emitter_names.view().view_of()
+    for i in 0u64..ec {
+        if vfx_emitter_is_gpu_niagara(plan, names, sim.gpu_sim_mask, i) { return true }
+    }
+    false
+}
+
+/// Inspects `VfxState` and returns the highest-capacity GPU Niagara request when present.
+pub fn vfx_state_requests_niagara(sim: VfxState) -> Option<NiagaraPlanRequest> {
+    let reqs = vfx_state_niagara_requests(sim)
+    if reqs.is_empty() { return .None }
+    let best = reqs[0u64]
+    for i in 1u64..reqs.len() {
+        if reqs[i].capacity > best.capacity { best = reqs[i] }
+    }
+    .Some(best)
 }
 
 priv fn niagara_params_from_state(
@@ -1139,27 +1177,56 @@ priv fn niagara_params_from_state(
     frame: pe_plugin.FrameView,
     emit_initial_burst: bool,
     seq_cursor: u32,
+    extra_burst: u32 = 0u32,
 ) -> (NiagaraSimParamsGpu, NiagaraCamProjGpu) {
-    let plan = sim.plan.view()
+    let plan = sim.niagara_plan()
     let em = plan.emitters[req.emitter_idx]
     let dt = if frame.dt > 0.0f32 { frame.dt } else { VFX_DT }
 
+    let target_member = plan.members[req.emitter_idx]
     let origin = em.a
+    let matched_inst: i64 = -1i64
     for i in 0u64..sim.runtime.instances.len() {
-        if sim.runtime.instances[i].active() {
-            let p = sim.runtime.instances[i].current.position
-            origin = [p[0u64] + em.a[0u64], p[1u64] + em.a[1u64], p[2u64] + em.a[2u64]]
+        let inst = sim.runtime.instances[i]
+        if inst.active() && inst.effect == target_member {
+            matched_inst = i.to_i64()
             break
         }
     }
+    if matched_inst < 0i64 {
+        for i in 0u64..sim.runtime.instances.len() {
+            let inst = sim.runtime.instances[i]
+            if inst.active() && inst.effect == 0u32 {
+                matched_inst = i.to_i64()
+                break
+            }
+        }
+    }
+    if matched_inst >= 0i64 {
+        let inst = sim.runtime.instances[matched_inst.to_u64()]
+        let p = inst.current.position
+        // Before tick 1 (`attachment_tick == 0`), use registered entity transform when owner is bound.
+        if inst.attachment_tick == 0u32 && inst.owner != 0u32 {
+            if lookup_entity_key_u32(sim.entity_key_u32.view().view_of(), inst.owner) is .Some(eid) {
+                if sim.entity_transforms.get_cloned(eid) is .Some(tr) {
+                    p = [
+                        tr.translation[0u64] + inst.offset[0u64],
+                        tr.translation[1u64] + inst.offset[1u64],
+                        tr.translation[2u64] + inst.offset[2u64],
+                    ]
+                }
+            }
+        }
+        origin = [p[0u64] + em.a[0u64], p[1u64] + em.a[1u64], p[2u64] + em.a[2u64]]
+    }
 
     let rate_spawn = if em.rate > 0.0f32 { (em.rate * dt + 0.5f32).to_u32() } else { 0u32 }
-    let burst_spawn: u32 = 0u32
+    let burst_spawn: u32 = extra_burst
     if emit_initial_burst {
         let bc = if em.burst_count.to_u64() < 8u64 { em.burst_count.to_u64() } else { 8u64 }
-        for bi in 0u64..bc { burst_spawn += em.bursts[bi][1u64] }
+        for bi in 0u64..bc { burst_spawn = sat_add_u32(burst_spawn, em.bursts[bi][1u64]) }
     }
-    let spawn_req = rate_spawn + burst_spawn
+    let spawn_req = sat_add_u32(rate_spawn, burst_spawn)
     let spawn_clamped = if spawn_req > req.capacity { req.capacity } else { spawn_req }
 
     let grav = [0.0f32, 0.0f32, 0.0f32]
@@ -1167,7 +1234,7 @@ priv fn niagara_params_from_state(
     let curl = [0.0f32, 0.5f32, 0.5f32, 1.0f32]
     let vortex = [origin[0u64], origin[1u64], origin[2u64], 0.0f32]
     let attract = [origin[0u64], origin[1u64], origin[2u64], 0.0f32]
-    let collide = [0.0f32, 0.5f32, 0.15f32, 0.35f32]
+    let collide = [0.0f32, 0.65f32, 0.15f32, 0.55f32]
     let mc = if em.module_count.to_u64() < 16u64 { em.module_count.to_u64() } else { 16u64 }
     for mi in 0u64..mc {
         let m = em.modules[mi]
@@ -1182,7 +1249,8 @@ priv fn niagara_params_from_state(
         } else if m.op == OP_ATTRACT {
             attract = [m.a[0u64], m.a[1u64], m.a[2u64], m.a[3u64]]
         } else if m.op == OP_COLLIDE {
-            collide = [m.a[0u64], pe_math.f32_clamp(m.a[1u64], 0.0f32, 1.0f32), pe_math.f32_clamp(m.a[2u64], 0.0f32, 1.0f32), 0.35f32]
+            let thick = pe_math.f32_max(m.a[1u64] * 2.0f32, 0.45f32)
+            collide = [m.a[0u64], pe_math.f32_clamp(m.a[2u64], 0.0f32, 1.0f32), pe_math.f32_clamp(m.a[3u64], 0.0f32, 1.0f32), thick]
         }
     }
 
@@ -1192,7 +1260,11 @@ priv fn niagara_params_from_state(
     let width = pe_math.f32_max(em.width, 0.01f32)
     let tint = em.tint
     let tint_end = [tint[0u64] * 0.65f32, tint[1u64] * 0.55f32, tint[2u64] * 0.45f32, 0.0f32]
-    let seed = sim.world_seed ^ frame.tick.wrapping_mul(0x9e37_79b9u32) ^ frame.gpu_frame.wrapping_mul(0x85eb_ca6bu32) ^ 1u32
+    let seed = sim.world_seed ^ frame.tick.wrapping_mul(0x9e37_79b9u32) ^ frame.gpu_frame.wrapping_mul(0x85eb_ca6bu32) ^ req.emitter_idx.to_u32().wrapping_mul(0x27d4_eb2du32) ^ 1u32
+
+    let sw = pe_math.f32_max(frame.screen.x, 1.0f32).to_u32()
+    let sh = pe_math.f32_max(frame.screen.y, 1.0f32).to_u32()
+    let (cam, p23_near) = niagara_camera_from_clip(frame.clip, sw, sh)
 
     let params = NiagaraSimParamsGpu {
         counts: std.simd.u32x4.from_array([req.capacity, spawn_clamped, seed, req.flags])
@@ -1210,18 +1282,137 @@ priv fn niagara_params_from_state(
         color_start: std.simd.f32x4.from_array(tint)
         color_end: std.simd.f32x4.from_array(tint_end)
         size_stretch_spin: std.simd.f32x4.from_array([width, width * 0.35f32, em.stretch, 2.5f32])
-        camera_eye_near: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, 0.08f32])
+        camera_eye_near: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, p23_near])
+    }
+    (params, cam)
+}
+
+/// Synchronizes all simultaneous GPU Niagara emitter slots against `reqs`, creating/recreating
+/// stages lazily (0 GPU allocations when `reqs` is empty), attaching live Reverse-Z scene depth,
+/// and retiring any unused slots cleanly -> `0` leaked GPU leases.
+priv fn sync_niagara_slots(
+    mut slots: Vec<NiagaraEmitterSlot>,
+    mut dev: pe_gpu_abi.GpuDevice,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
+    sim: VfxState,
+    reqs: [NiagaraPlanRequest],
+    frame: pe_plugin.FrameView,
+    scene_depth_view_id: u32,
+    mut last_burst_seq: u32,
+    mut last_burst_counts: [u32; 16],
+) -> bool fails { pe_plugin.PluginError } {
+    if reqs.is_empty() {
+        return false
+    }
+    let old_slots = std.mem.replace(mut slots, Vec.with_capacity<NiagaraEmitterSlot>(reqs.len()))
+    let taken = Vec.filled<bool>(old_slots.len(), false)
+    let next_slots = Vec.with_capacity<NiagaraEmitterSlot>(reqs.len())
+
+    // Move out old slots into an Option array so each surviving stage can be moved without cloning.
+    let pool = Vec.with_capacity<Option<NiagaraEmitterSlot>>(old_slots.len())
+    while !old_slots.is_empty() {
+        if (try old_slots.pop()) is .Ok(sl) {
+            pool.push(.Some(move sl))
+        }
     }
 
-    let sw = pe_math.f32_max(frame.screen.x, 1.0f32).to_u32()
-    let sh = pe_math.f32_max(frame.screen.y, 1.0f32).to_u32()
-    let cam = NiagaraCamProjGpu.from_clip_and_basis(
-        frame.clip, sw, sh,
-        pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
-        pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
-        pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
-    )
-    (params, cam)
+    let err_opt: Option<pe_plugin.PluginError> = .None
+    for ri in 0u64..reqs.len() {
+        let req = reqs[ri]
+        let found_idx: i64 = -1i64
+        for pi in 0u64..pool.len() {
+            if !taken[pi] {
+                if pool[pi] is .Some(existing) && existing.emitter_idx == req.emitter_idx {
+                    found_idx = pi.to_i64()
+                    break
+                }
+            }
+        }
+        let slot_opt: Option<NiagaraEmitterSlot> = if found_idx >= 0i64 {
+            let fi = found_idx.to_u64()
+            taken[fi] = true
+            std.mem.replace(mut pool[fi], Option<NiagaraEmitterSlot>.None)
+        } else {
+            .None
+        }
+
+        let need_create = match slot_opt {
+            .None => true
+            .Some(es) => es.stage.capacity < req.capacity
+                || (req.enable_sort && !es.stage.enable_sort)
+                || es.stage.frame_layout_id != frame_layout.id
+                || es.stage.frame_layout_lease != frame_layout.lease
+                || es.stage.device_gen != dev.device_gen
+        }
+
+        let active_slot: NiagaraEmitterSlot = if need_create {
+            if slot_opt is .Some(old_es) {
+                old_es.stage.retire_all(mut dev)
+            }
+            let cfg = GpuNiagaraConfig.default_for(req.capacity, req.enable_sort)
+            let created = try GpuNiagaraStage.create(mut dev, frame_layout, cfg)
+            match created {
+                .Ok(stg) => NiagaraEmitterSlot {
+                    emitter_idx: req.emitter_idx
+                    render_mode: req.render_mode
+                    burst_emitted: false
+                    stage: move stg
+                }
+                .Err(e) => {
+                    err_opt = .Some(move e)
+                    break
+                }
+            }
+        } else {
+            let .Some(es) = slot_opt else { continue }
+            move es
+        }
+
+        let emit_burst = !active_slot.burst_emitted || frame.reset || frame.restart
+        if frame.reset || frame.restart {
+            active_slot.stage.initialized = false
+            active_slot.stage.ribbon_seq_cursor = 0u32
+        }
+        let attach_r = try active_slot.stage.attach_scene_depth(mut dev, scene_depth_view_id)
+        if attach_r is .Err(e) {
+            next_slots.push(move active_slot)
+            err_opt = .Some(move e)
+            break
+        }
+        let extra_burst: u32 = if sim.gpu_burst_seq != last_burst_seq && req.emitter_idx < PLAN_EMITTERS {
+            sat_sub_u32(sim.gpu_burst_counts[req.emitter_idx], last_burst_counts[req.emitter_idx])
+        } else {
+            0u32
+        }
+        let (n_params, n_cam) = niagara_params_from_state(
+            sim, req, frame, emit_burst, active_slot.stage.ribbon_seq_cursor, extra_burst,
+        )
+        let prep_r = try active_slot.stage.prepare(mut dev, n_params, n_cam)
+        if req.render_mode == NIAGARA_MODE_RIBBON {
+            active_slot.stage.ribbon_seq_cursor = (active_slot.stage.ribbon_seq_cursor + 1u32) & 1023u32
+        }
+        active_slot.render_mode = req.render_mode
+        active_slot.burst_emitted = true
+        next_slots.push(move active_slot)
+        if prep_r is .Err(e) {
+            err_opt = .Some(move e)
+            break
+        }
+    }
+
+    // Retire any unconsumed old stages so zero GPU leases leak!
+    for pi in 0u64..pool.len() {
+        if std.mem.replace(mut pool[pi], Option<NiagaraEmitterSlot>.None) is .Some(unused) {
+            unused.stage.retire_all(mut dev)
+        }
+    }
+    slots = move next_slots
+    if err_opt is .Some(e) { fail e }
+    if sim.gpu_burst_seq != last_burst_seq {
+        last_burst_seq = sim.gpu_burst_seq
+        last_burst_counts = sim.gpu_burst_counts
+    }
+    true
 }
 
 @derive(Copy, Eq, Show)
@@ -1233,8 +1424,9 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
     }
 
     fn stages(_p: VfxRenderPlugin) -> Vec<pe_plugin.RenderStage> {
-        let s = Vec.with_capacity<pe_plugin.RenderStage>(2u64)
+        let s = Vec.with_capacity<pe_plugin.RenderStage>(3u64)
         s.push(.PreCompute)
+        s.push(.Opaque)
         s.push(.Translucent)
         s
     }
@@ -1524,9 +1716,11 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             frame_buf, frame_lights, frame_clusters, frame_bgl, frame_bg
             external_frame_bg: .None
             external_frame_layout: .None
-            gpu_niagara: .None
+            niagara_stages: Vec.new<NiagaraEmitterSlot>()
             niagara_active: false
-            niagara_burst_emitted: false
+            scene_depth_view_id: 0u32
+            last_gpu_burst_seq: 0u32
+            last_gpu_burst_counts: [0u32; 16]
             owned_leases: move owned_leases
             source, extra, veils, pose, particles, projected, counters, bins, bits, ordered,
             trails, links, lengths, scratch, forms, atlas, looks, fields, controls, endpoints, surfaces
@@ -1553,9 +1747,9 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
         let sh = pe_math.f32_max(frame.screen.y, 1.0f32)
         let profile_flag: u32 = if frame.compact_profile { 4u32 } else { 0u32 }
 
-        let niagara_req = vfx_state_requests_niagara(sim)
+        let niagara_reqs = vfx_state_niagara_requests(sim)
 
-        let req_slots_a = if niagara_req is .Some(_) { PLAN_SLOTS.to_u32() } else { sim.effective_slots().to_u32() }
+        let req_slots_a = if !niagara_reqs.is_empty() { PLAN_SLOTS.to_u32() } else { sim.effective_slots().to_u32() }
         let req_slots_b = sim.packed_rows.view().len().to_u32()
         let req_slots = if req_slots_a > req_slots_b { req_slots_a } else { req_slots_b }
         let req_inst_a = sim.runtime.instance_len().to_u32()
@@ -1618,7 +1812,9 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             false
         }
         if hash_diff {
-            inst.niagara_burst_emitted = false
+            for ni in 0u64..inst.niagara_stages.len() {
+                inst.niagara_stages[ni].burst_emitted = false
+            }
             inst.uploaded_config_hash = sim.config_hash
             inst.upload_bank(mut device, sim.bank.view())?
             if !sim.presentation_code.view().is_empty() {
@@ -1690,48 +1886,22 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
 
-        // Lazy 1M+ persistent GPU Niagara mount (0 GPU allocations when no Niagara emitter is present)
-        match niagara_req {
-            .None => {
-                inst.niagara_active = false
-            }
-            .Some(req) => {
-                let target_layout = match inst.external_frame_layout { .Some(l) => l, .None => inst.frame_bgl }
-                let need_create = match inst.gpu_niagara {
-                    .None => true
-                    .Some(n) => n.capacity < req.capacity
-                        || (req.enable_sort && !n.enable_sort)
-                        || n.frame_layout_id != target_layout.id
-                        || n.frame_layout_lease != target_layout.lease
-                        || n.device_gen != device.device_gen
-                }
-                if need_create {
-                    if std.mem.replace(mut inst.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(old_n) {
-                        old_n.retire_all(mut device)
-                    }
-                    let cfg = GpuNiagaraConfig.default_for(req.capacity, req.enable_sort)
-                    inst.gpu_niagara = .Some(GpuNiagaraStage.create(mut device, target_layout, cfg)?)
-                    inst.niagara_burst_emitted = false
-                }
-                let emit_burst = !inst.niagara_burst_emitted || frame.reset || frame.restart
-                let cur_n = std.mem.replace(mut inst.gpu_niagara, Option<GpuNiagaraStage>.None)
-                if cur_n is .Some(n_in) {
-                    let niag = move n_in
-                    if frame.reset || frame.restart {
-                        niag.initialized = false
-                        niag.ribbon_seq_cursor = 0u32
-                    }
-                    let (n_params, n_cam) = niagara_params_from_state(sim, req, frame, emit_burst, niag.ribbon_seq_cursor)
-                    let prep_r = try niag.prepare(mut device, n_params, n_cam)
-                    if req.render_mode == NIAGARA_MODE_RIBBON {
-                        niag.ribbon_seq_cursor = (niag.ribbon_seq_cursor + 1u32) & 1023u32
-                    }
-                    inst.gpu_niagara = .Some(move niag)
-                    if prep_r is .Err(e) { fail e }
-                    inst.niagara_burst_emitted = true
-                    inst.niagara_active = true
-                }
-            }
+        // Lazy multi-emitter 1M+ persistent GPU Niagara mount (0 GPU allocations when no Niagara emitter is present)
+        if niagara_reqs.is_empty() {
+            inst.niagara_active = false
+        } else {
+            let target_layout = match inst.external_frame_layout { .Some(l) => l, .None => inst.frame_bgl }
+            inst.niagara_active = sync_niagara_slots(
+                mut inst.niagara_stages,
+                mut device,
+                target_layout,
+                sim,
+                niagara_reqs.view_of(),
+                frame,
+                inst.scene_depth_view_id,
+                mut inst.last_gpu_burst_seq,
+                mut inst.last_gpu_burst_counts,
+            )?
         }
     }
 
@@ -1768,11 +1938,22 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
                 inst.passes_encoded += 1u64
             }
             if inst.niagara_active {
-                if std.mem.replace(mut inst.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(n_in) {
-                    let niag = move n_in
-                    niag.encode_compute(mut enc)
-                    inst.gpu_niagara = .Some(move niag)
+                for ni in 0u64..inst.niagara_stages.len() {
+                    inst.niagara_stages[ni].stage.encode_compute(mut enc)
                     inst.passes_encoded += 1u64
+                }
+            }
+            return
+        }
+
+        if stage is .Opaque {
+            if inst.niagara_active {
+                let g0 = match inst.external_frame_bg { .Some(ext) => ext, .None => inst.frame_bg }
+                for ni in 0u64..inst.niagara_stages.len() {
+                    if inst.niagara_stages[ni].stage.has_opaque_meshes() {
+                        inst.niagara_stages[ni].stage.encode_opaque_mesh_pass(mut enc, g0, ctx.color_view_id, ctx.depth_view_id, false)
+                        inst.passes_encoded += 1u64
+                    }
                 }
             }
             return
@@ -1898,11 +2079,13 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
                 inst.passes_encoded += 1u64
             }
 
-            // 4. Lazy 1M+ Persistent GPU Niagara Indirect Render Pass (sprites + ribbons + 3D meshes)
+            // 4. Lazy Multi-Emitter 1M+ Persistent GPU Niagara Translucent Indirect Render Passes (ribbons + sprites)
             if inst.niagara_active {
-                if inst.gpu_niagara is .Some(niag) {
-                    niag.encode_render_pass(mut enc, g0, ctx.color_view_id, ctx.depth_view_id, false)
-                    inst.passes_encoded += 1u64
+                for ni in 0u64..inst.niagara_stages.len() {
+                    if inst.niagara_stages[ni].stage.has_translucent_draws() {
+                        inst.niagara_stages[ni].stage.encode_translucent_pass(mut enc, g0, ctx.color_view_id, ctx.depth_view_id, false)
+                        inst.passes_encoded += 1u64
+                    }
                 }
             }
         }
@@ -1936,25 +2119,34 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
 // `VfxPresentation`: Lazy Zero-Allocation-When-Dormant Host for Desktop & Web
 // ============================================================================
 
-/// Lazy, zero-allocation-when-dormant VFX & 1M+ GPU Niagara presentation host.
-/// Allocates `0` GPU resources until an active `VfxState` or explicit Niagara emitter is prepared,
-/// and retires every single GPU buffer/pipeline/shader/BGL/BG in `retire_all` -> `0` leaks.
+/// Lazy, zero-allocation-when-dormant multi-emitter VFX & 1M+ GPU Niagara presentation host.
+/// Allocates `0` GPU resources until an active `VfxState` Niagara emitter is prepared,
+/// binds live Reverse-Z scene `depth_view` for screen-space depth collision bounce, encodes
+/// `.PreCompute` (spawn/sim/sort), `.Opaque` (instanced 3D mesh particles), and `.Translucent`
+/// (sprites + ribbons), and retires every GPU lease in `retire_all` -> `0` leaks.
 pub struct VfxPresentation {
     pub inst: Option<VfxRenderInst> = .None
-    pub gpu_niagara: Option<GpuNiagaraStage> = .None
+    pub niagara_stages: Vec<NiagaraEmitterSlot> = []
     pub active: bool = false
     pub niagara_active: bool = false
-    pub niagara_burst_emitted: bool = false
     pub draws_encoded: u64 = 0u64
+    pub last_depth_view_id: u32 = 0u32
+    pub last_gpu_burst_seq: u32 = 0u32
+    pub last_gpu_burst_counts: [u32; 16] = [0u32; 16]
+    pub first_error: Option<str> = .None
 }
 
 pub fn VfxPresentation.has_gpu(p: VfxPresentation) -> bool {
-    (p.inst is .Some(_)) || (p.gpu_niagara is .Some(_))
+    (p.inst is .Some(_)) || !p.niagara_stages.is_empty()
 }
 
-/// Prepares `VfxPresentation` directly against a host `plugin_frame_layout()` for Niagara-mode
-/// `VfxState` emitters (`"gpuParticles"` / `"niagara"` / `capacity >= 4096`) with `0` allocations
-/// when no emitter requests Niagara mode.
+pub fn VfxPresentation.niagara_count(p: VfxPresentation) -> u64 {
+    p.niagara_stages.len()
+}
+
+/// Prepares `VfxPresentation` directly against a host `plugin_frame_layout()` for ALL Niagara-mode
+/// `VfxState` emitters (`"gpuSim": true` / `"gpuParticles"` / `"niagara"` / `capacity >= 4096`)
+/// with strictly `0` GPU allocations when no emitter requests Niagara mode.
 pub fn VfxPresentation.prepare_niagara_state(
     mut p: VfxPresentation,
     mut dev: pe_gpu_abi.GpuDevice,
@@ -1963,54 +2155,92 @@ pub fn VfxPresentation.prepare_niagara_state(
     frame: pe_plugin.FrameView,
     scene_depth_view_id: u32 = 0u32,
 ) fails { pe_plugin.PluginError } {
-    let req_opt = vfx_state_requests_niagara(sim)
-    let .Some(req) = req_opt else {
+    p.first_error = .None
+    let reqs = vfx_state_niagara_requests(sim)
+    if reqs.is_empty() {
         p.niagara_active = false
         p.active = false
         return
     }
-    let need_create = match p.gpu_niagara {
-        .None => true
-        .Some(n) => n.capacity < req.capacity
-            || (req.enable_sort && !n.enable_sort)
-            || n.frame_layout_id != frame_layout.id
-            || n.frame_layout_lease != frame_layout.lease
-            || n.device_gen != dev.device_gen
+    if scene_depth_view_id != 0u32 { p.last_depth_view_id = scene_depth_view_id }
+    let eff_depth_id = if scene_depth_view_id != 0u32 { scene_depth_view_id } else { p.last_depth_view_id }
+    let ok = sync_niagara_slots(
+        mut p.niagara_stages,
+        mut dev,
+        frame_layout,
+        sim,
+        reqs.view_of(),
+        frame,
+        eff_depth_id,
+        mut p.last_gpu_burst_seq,
+        mut p.last_gpu_burst_counts,
+    )?
+    p.niagara_active = ok
+    p.active = ok
+}
+
+/// Host-friendly `Result<(), str>` prepare entry point for `DesktopEffects` and `WebEffects`.
+pub fn VfxPresentation.prepare(
+    mut p: VfxPresentation,
+    mut dev: pe_gpu_abi.GpuDevice,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
+    sim: VfxState,
+    frame: pe_plugin.FrameView,
+    scene_depth_view_id: u32 = 0u32,
+) -> Result<(), str> {
+    p.prepare_niagara_state(mut dev, frame_layout, sim, frame, scene_depth_view_id) catch {
+        e => return .Err("prepare vfx: ${e}")
     }
-    if need_create {
-        if std.mem.replace(mut p.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(old_n) {
-            old_n.retire_all(mut dev)
+    .Ok(())
+}
+
+/// Encodes `.PreCompute` (binding live Reverse-Z `ctx.depth_view_id` before spawn/sim/sort),
+/// `.Opaque` (instanced 3D mesh particles), and `.Translucent` (connected ribbons + sprites).
+pub fn VfxPresentation.encode(
+    mut p: VfxPresentation,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    ctx: pe_plugin.RenderPassCtx,
+    mut dev: pe_gpu_abi.GpuDevice,
+    path_shown: bool = false,
+) {
+    if !p.niagara_active || p.first_error is .Some(_) { return }
+    if stage is .PreCompute {
+        if ctx.depth_view_id != 0u32 {
+            p.last_depth_view_id = ctx.depth_view_id
+            for ni in 0u64..p.niagara_stages.len() {
+                p.niagara_stages[ni].stage.attach_scene_depth(mut dev, ctx.depth_view_id) catch {
+                    e => { p.first_error = .Some("bind vfx scene depth: ${e}"); return }
+                }
+            }
         }
-        let cfg = GpuNiagaraConfig.default_for(req.capacity, req.enable_sort)
-        p.gpu_niagara = .Some(GpuNiagaraStage.create(mut dev, frame_layout, cfg)?)
-        p.niagara_burst_emitted = false
+        for ni in 0u64..p.niagara_stages.len() {
+            p.niagara_stages[ni].stage.encode_compute(mut enc)
+        }
+        return
     }
-    let emit_burst = !p.niagara_burst_emitted || frame.reset || frame.restart
-    if std.mem.replace(mut p.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(n_in) {
-        let niag = move n_in
-        if frame.reset || frame.restart {
-            niag.initialized = false
-            niag.ribbon_seq_cursor = 0u32
+    if path_shown { return }
+    if stage is .Opaque {
+        for ni in 0u64..p.niagara_stages.len() {
+            if p.niagara_stages[ni].stage.has_opaque_meshes() {
+                p.niagara_stages[ni].stage.encode_opaque_mesh_pass(mut enc, frame_bg, ctx.color_view_id, ctx.depth_view_id, false)
+                p.draws_encoded += 1u64
+            }
         }
-        let attach_r = try niag.attach_scene_depth(mut dev, scene_depth_view_id)
-        if attach_r is .Err(e) {
-            p.gpu_niagara = .Some(move niag)
-            fail e
+        return
+    }
+    if stage is .Translucent {
+        for ni in 0u64..p.niagara_stages.len() {
+            if p.niagara_stages[ni].stage.has_translucent_draws() {
+                p.niagara_stages[ni].stage.encode_translucent_pass(mut enc, frame_bg, ctx.color_view_id, ctx.depth_view_id, false)
+                p.draws_encoded += 1u64
+            }
         }
-        let (n_params, n_cam) = niagara_params_from_state(sim, req, frame, emit_burst, niag.ribbon_seq_cursor)
-        let prep_r = try niag.prepare(mut dev, n_params, n_cam)
-        if req.render_mode == NIAGARA_MODE_RIBBON {
-            niag.ribbon_seq_cursor = (niag.ribbon_seq_cursor + 1u32) & 1023u32
-        }
-        p.gpu_niagara = .Some(move niag)
-        if prep_r is .Err(e) { fail e }
-        p.niagara_burst_emitted = true
-        p.niagara_active = true
-        p.active = true
     }
 }
 
-/// Encodes `.PreCompute` GPU Niagara simulation and `.Translucent` GPU indirect draw passes.
+/// Encodes `.PreCompute`, `.Opaque`, and `.Translucent` GPU Niagara passes without device rebind.
 pub fn VfxPresentation.encode_niagara(
     mut p: VfxPresentation,
     stage: pe_plugin.RenderStage,
@@ -2018,27 +2248,43 @@ pub fn VfxPresentation.encode_niagara(
     frame_bg: pe_gpu_abi.BindGroup,
     ctx: pe_plugin.RenderPassCtx,
 ) {
-    if !p.niagara_active { return }
+    if !p.niagara_active || p.first_error is .Some(_) { return }
     if stage is .PreCompute {
-        if std.mem.replace(mut p.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(n_in) {
-            let niag = move n_in
-            niag.encode_compute(mut enc)
-            p.gpu_niagara = .Some(move niag)
+        for ni in 0u64..p.niagara_stages.len() {
+            p.niagara_stages[ni].stage.encode_compute(mut enc)
+        }
+        return
+    }
+    if stage is .Opaque {
+        for ni in 0u64..p.niagara_stages.len() {
+            if p.niagara_stages[ni].stage.has_opaque_meshes() {
+                p.niagara_stages[ni].stage.encode_opaque_mesh_pass(mut enc, frame_bg, ctx.color_view_id, ctx.depth_view_id, false)
+                p.draws_encoded += 1u64
+            }
         }
         return
     }
     if stage is .Translucent {
-        if p.gpu_niagara is .Some(niag) {
-            niag.encode_render_pass(mut enc, frame_bg, ctx.color_view_id, ctx.depth_view_id, false)
-            p.draws_encoded += 1u64
+        for ni in 0u64..p.niagara_stages.len() {
+            if p.niagara_stages[ni].stage.has_translucent_draws() {
+                p.niagara_stages[ni].stage.encode_translucent_pass(mut enc, frame_bg, ctx.color_view_id, ctx.depth_view_id, false)
+                p.draws_encoded += 1u64
+            }
         }
     }
 }
 
-/// Retires every GPU lease owned by `VfxPresentation` (`inst` + `gpu_niagara`) -> `0` leaks!
+/// Reports any deferred GPU binding error recorded during stage encoding.
+pub fn VfxPresentation.check(p: VfxPresentation) -> Result<(), str> {
+    if p.first_error is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Retires every GPU lease owned by `VfxPresentation` (`inst` + all `niagara_stages`) -> `0` leaks!
 pub fn VfxPresentation.retire_all(mut p: VfxPresentation, mut dev: pe_gpu_abi.GpuDevice) {
-    if std.mem.replace(mut p.gpu_niagara, Option<GpuNiagaraStage>.None) is .Some(niag) {
-        niag.retire_all(mut dev)
+    let old_stages = std.mem.replace(mut p.niagara_stages, Vec.new<NiagaraEmitterSlot>())
+    for i in 0u64..old_stages.len() {
+        old_stages[i].stage.retire_all(mut dev)
     }
     if std.mem.replace(mut p.inst, Option<VfxRenderInst>.None) is .Some(ri_in) {
         let ri = move ri_in
@@ -2046,7 +2292,10 @@ pub fn VfxPresentation.retire_all(mut p: VfxPresentation, mut dev: pe_gpu_abi.Gp
     }
     p.active = false
     p.niagara_active = false
-    p.niagara_burst_emitted = false
+    p.last_depth_view_id = 0u32
+    p.last_gpu_burst_seq = 0u32
+    p.last_gpu_burst_counts = [0u32; 16]
+    p.first_error = .None
 }
 
 // ============================================================================
@@ -2082,8 +2331,8 @@ test "vfx_render_plugin_lazy_niagara_auto_activation_and_zero_leaks" {
     assert !inst.has_niagara_gpu()
     assert !inst.niagara_active
 
-    // 2. Emitter with `"niagara"` name or `capacity >= 4096` auto-activates `GpuNiagaraStage`!
-    let doc = parse_json_str(r#"{"schema":1,"id":"niagara_auto","seed":7,"emitters":[{"id":"niagara_sparks","capacity":8192,"spawn":{"rate":1200,"bursts":[{"time":0,"count":2048}]},"shape":{"type":"sphere","radius":1.5},"init":{"life":2.0,"width":0.06,"velocity":[0,3,0],"spread":[1,1,1],"tint":[1.0,0.6,0.2,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.81,0]},{"id":"c","type":"curlNoise","strength":2.5,"frequency":0.6,"speed":1.0}],"render":[{"type":"sprite","blend":"add"}]}]}"#)?
+    // 2. Multi-emitter scene (`niagara_sparks` sprites + `niagara_shards` 3D mesh with `OP_COLLIDE`) auto-activates BOTH stages!
+    let doc = parse_json_str(r#"{"schema":1,"id":"niagara_auto","seed":7,"emitters":[{"id":"niagara_sparks","capacity":8192,"spawn":{"rate":1200,"bursts":[{"time":0,"count":2048}]},"shape":{"type":"sphere","radius":1.5},"init":{"life":2.0,"width":0.06,"velocity":[0,3,0],"spread":[1,1,1],"tint":[1.0,0.6,0.2,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.81,0]},{"id":"c","type":"curlNoise","strength":2.5,"frequency":0.6,"speed":1.0},{"id":"col","type":"collide","surface":"scene","response":"bounce","restitution":0.6,"friction":0.15}],"render":[{"type":"sprite","blend":"add"}]},{"id":"niagara_shards","capacity":1024,"spawn":{"rate":400,"bursts":[{"time":0,"count":256}]},"shape":{"type":"box","from":[-1,-1,-1],"to":[1,1,1]},"init":{"life":2.0,"width":0.12,"velocity":[0,2,0],"spread":[1,1,1],"tint":[0.8,0.4,0.2,1.0]},"update":[{"id":"g","type":"gravity","value":[0,-9.81,0]}],"render":[{"type":"mesh"}]}]}"#)?
     let compiled = compile_doc(doc, cook_files_new())?
     let bundle = ProjectVfxBundle {
         config: VfxConfig.default()
@@ -2093,43 +2342,71 @@ test "vfx_render_plugin_lazy_niagara_auto_activation_and_zero_leaks" {
     }
     let no_ids: [str; 0] = []
     let niag_state = VfxState.from_bundle(move bundle, 7u32, no_ids)
-    let req = vfx_state_requests_niagara(niag_state)
-    assert req is .Some(_)
+    let reqs = vfx_state_niagara_requests(niag_state)
+    assert reqs.len() == 2u64
+    assert (reqs[0u64].flags & NIAGARA_FLAG_DEPTH_COLLIDE) != 0u32
+    assert reqs[1u64].render_mode == NIAGARA_MODE_MESH
+
+    let scene_depth_img = dev.create_image("test_scene_depth", pe_gpu_abi.ImageDesc {
+        width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }) catch { _ => { assert false; return } }
+    let scene_depth_view = dev.create_image_view(scene_depth_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+    }) catch { _ => { assert false; return } }
+    inst.set_scene_depth_view(scene_depth_view.id)
 
     dev.begin_frame()
     pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, niag_state, frame)?
     assert inst.has_niagara_gpu()
     assert inst.niagara_active
+    assert inst.niagara_stages.len() == 2u64
+    assert inst.niagara_stages[0u64].stage.active_depth_view_id == scene_depth_view.id
+    assert inst.niagara_stages[1u64].stage.active_depth_view_id == scene_depth_view.id
     let pass_ctx = pe_plugin.RenderPassCtx {
-        color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero()
+        color_view_id: 0u32, depth_view_id: scene_depth_view.id, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero()
     }
     let enc = pe_gpu_abi.CommandEncoder.new()
     pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pass_ctx)?
     pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
     let fence = dev.queue_submit(enc)?
     let _ = dev.complete_fence(fence)
     let hdr = dev.finish_frame()
-    assert hdr.compute_dispatches >= 5u32
+    assert hdr.compute_dispatches >= 10u32
     assert hdr.draw_calls >= 3u32
 
-    // 3. `retire_all` retires EVERY legacy + Niagara GPU lease -> 0 leaks!
+    // 3. `retire_all` retires EVERY legacy + multi-emitter Niagara GPU lease -> 0 leaks!
     dev.begin_frame()
     inst.retire_all(mut dev)
+    let _ = dev.retire_resource(scene_depth_view.lease)
+    let _ = dev.retire_resource(scene_depth_img.lease)
     let _ = dev.finish_frame()
     std.test.assert_eq("VfxRenderInst.retire_all zero leaks", dev.leases.live_count(), 0u64)
 
-    // 4. `VfxPresentation` lazy dormancy & zero-leak retirement
+    // 4. `VfxPresentation` lazy dormancy, multi-emitter depth binding & zero-leak retirement
     let pres = VfxPresentation {}
     assert !pres.has_gpu()
     dev.begin_frame()
     let fl = dev.create_layout([
         pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
     ]) catch { _ => { assert false; return } }
-    pres.prepare_niagara_state(mut dev, fl, small_state, frame)?
+    let d_img = dev.create_image("pres_scene_depth", pe_gpu_abi.ImageDesc {
+        width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }) catch { _ => { assert false; return } }
+    let d_view = dev.create_image_view(d_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT, dimension: pe_gpu_abi.VIEW_2D, aspect: pe_gpu_abi.ASPECT_DEPTH
+    }) catch { _ => { assert false; return } }
+    pres.prepare_niagara_state(mut dev, fl, small_state, frame, d_view.id)?
     assert !pres.has_gpu() // still 0 GPU allocations for non-Niagara state!
-    pres.prepare_niagara_state(mut dev, fl, niag_state, frame)?
-    assert pres.has_gpu() && pres.niagara_active
+    pres.prepare_niagara_state(mut dev, fl, niag_state, frame, d_view.id)?
+    assert pres.has_gpu() && pres.niagara_active && pres.niagara_count() == 2u64
+    assert pres.niagara_stages[0u64].stage.active_depth_view_id == d_view.id
+    assert pres.check() is .Ok(())
     pres.retire_all(mut dev)
+    let _ = dev.retire_resource(d_view.lease)
+    let _ = dev.retire_resource(d_img.lease)
     let _ = dev.retire_resource(fl.lease)
     let _ = dev.finish_frame()
     std.test.assert_eq("VfxPresentation.retire_all zero leaks", dev.leases.live_count(), 0u64)
