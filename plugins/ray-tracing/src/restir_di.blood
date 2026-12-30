@@ -14,7 +14,7 @@
 ///    compute pipelines and `pe-gpu-abi` resource lifecycle (`RestirDiPipelines`, `RestirDiGpuResources`).
 ///
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
-namespace pe_render
+namespace pe_ray_tracing
 
 // ---------------------------------------------------------------------------
 // Constants & Packed Flag Bits (Byte-Locked to `shaders/restir_di.wgsl`)
@@ -101,7 +101,7 @@ pub struct RestirParamsGpu {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct RestirCameraGpu {
-    pub inv_clip: Mat4Gpu
+    pub inv_clip: pe_render.Mat4Gpu
     pub cam_forward_tan: simd<f32, 4>
     pub cam_right_aspect: simd<f32, 4>
 }
@@ -258,7 +258,7 @@ priv const RESTIR_SG_TILE_RED_WGSL: str = r#"fn restir_tile_reduce_64(
     workgroupBarrier();
 }"#
 
-priv fn restir_replace_block(text: str, begin: str, end: str, code: str) -> str fails { ShaderError } {
+priv fn restir_replace_block(text: str, begin: str, end: str, code: str) -> str fails { pe_render.ShaderError } {
     let .Some(start) = place(text, begin) else { fail .Mark { mark: begin.clone(), found: 0u64 } }
     let after_begin = start + begin.len
     let .Some(rel_end) = place(text[after_begin..text.len], end) else {
@@ -273,7 +273,7 @@ priv fn restir_replace_block(text: str, begin: str, end: str, code: str) -> str 
 }
 
 /// Assembles `restir_di.wgsl` in portable (`subgroups = false`) or `enable subgroups;` mode.
-pub fn restir_di_shader_wgsl(subgroups: bool) -> str fails { ShaderError } {
+pub fn restir_di_shader_wgsl(subgroups: bool) -> str fails { pe_render.ShaderError } {
     if !subgroups {
         return WGSL_RESTIR_DI.clone()
     }
@@ -289,16 +289,16 @@ pub fn restir_di_shader_wgsl(subgroups: bool) -> str fails { ShaderError } {
         "/*OE_RESTIR_SG_EXCHANGE_END*/",
         RESTIR_SG_EXCHANGE_WGSL,
     )?
-    let n_params = count_marks(text, "/*OE_RESTIR_SG_PARAMS*/")
-    text = put_code(
+    let n_params = pe_render.count_marks(text, "/*OE_RESTIR_SG_PARAMS*/")
+    text = pe_render.put_code(
         text,
         "/*OE_RESTIR_SG_PARAMS*/",
         ",\n    @builtin(subgroup_invocation_id) sg_lane: u32,\n    @builtin(subgroup_size) sg_size: u32",
         n_params,
     )?
-    let n_args = count_marks(text, "/*OE_RESTIR_SG_ARGS*/")
-    text = put_code(text, "/*OE_RESTIR_SG_ARGS*/", ", sg_lane, sg_size", n_args)?
-    join_text(["enable subgroups;", text])
+    let n_args = pe_render.count_marks(text, "/*OE_RESTIR_SG_ARGS*/")
+    text = pe_render.put_code(text, "/*OE_RESTIR_SG_ARGS*/", ", sg_lane, sg_size", n_args)?
+    pe_render.join_text(["enable subgroups;", text])
 }
 
 // ---------------------------------------------------------------------------
@@ -3413,7 +3413,7 @@ pub struct RestirDiPipelines {
 pub fn RestirDiPipelines.new_with_subgroups(
     mut d: pe_gpu_abi.GpuDevice,
     subgroups: bool,
-) -> RestirDiPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+) -> RestirDiPipelines fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
     let src = restir_di_shader_wgsl(subgroups)?
     let module = d.create_shader_module(if subgroups { "restir_di_subgroups" } else { "restir_di_portable" }, src)?
     RestirDiPipelines {
@@ -3427,11 +3427,11 @@ pub fn RestirDiPipelines.new_with_subgroups(
     }
 }
 
-pub fn RestirDiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirDiPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+pub fn RestirDiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirDiPipelines fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
     RestirDiPipelines.new_with_subgroups(mut d, d.has_subgroups())?
 }
 
-pub fn RestirDiPipelines.leave(p: RestirDiPipelines, mut k: Keeper) {
+pub fn RestirDiPipelines.leave(p: RestirDiPipelines, mut k: pe_render.Keeper) {
     k.let_go([
         p.module.lease, p.initial.lease, p.temporal.lease,
         p.spatial.lease, p.shade.lease, p.volumetric.lease,
@@ -3480,7 +3480,7 @@ pub struct RestirDiGpuResources {
 }
 
 pub fn RestirDiGpuResources.new(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirDiPipelines,
     width: u32,
     height: u32,
@@ -3489,7 +3489,7 @@ pub fn RestirDiGpuResources.new(
     froxel_x: u32,
     froxel_y: u32,
     froxel_z: u32,
-) -> RestirDiGpuResources fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RestirDiGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let px_count = (w * h).to_u64()
@@ -3713,7 +3713,7 @@ pub fn restir_make_camera(
     let f = fwd.normalize()
     let r = right.normalize()
     RestirCameraGpu {
-        inv_clip: Mat4Gpu.from_mat4(inv_clip)
+        inv_clip: pe_render.Mat4Gpu.from_mat4(inv_clip)
         cam_forward_tan: f32x4(f.x, f.y, f.z, tan_half_y)
         cam_right_aspect: f32x4(r.x, r.y, r.z, aspect)
     }
@@ -3721,7 +3721,7 @@ pub fn restir_make_camera(
 
 priv fn RestirDiGpuResources.rebuild_occ_bgs(
     mut res: RestirDiGpuResources,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirDiPipelines,
     tlas_id: u32,
 ) fails { pe_gpu_abi.AbiError } {
@@ -3779,7 +3779,7 @@ priv fn RestirDiGpuResources.rebuild_occ_bgs(
 /// shadow ray visibility backend (falling back to software BVH2 `occluders_buf` when `.None`).
 pub fn RestirDiGpuResources.bind_hwrt_tlas(
     mut res: RestirDiGpuResources,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirDiPipelines,
     tlas: Option<pe_gpu_abi.Tlas>,
 ) fails { pe_gpu_abi.AbiError } {
@@ -3799,10 +3799,10 @@ pub fn RestirDiGpuResources.bind_hwrt_tlas(
 /// keeping module-wide storage buffer count strictly at 8 (<= 6 per pass!).
 pub fn RestirDiGpuResources.update_scene_bvh(
     mut res: RestirDiGpuResources,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirDiPipelines,
-    bvh: view GiPtBvh,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+    bvh: view pe_render.GiPtBvh,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     if bvh.tris.is_empty() || bvh.nodes.is_empty() {
         res.use_scene_bvh = false
         return
@@ -3832,12 +3832,12 @@ pub fn RestirDiGpuResources.update_scene_bvh(
         )
         bmax_flags: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     })
-    let nodes: view Vec<GiPtBvhNodeGpu> = bvh.nodes
+    let nodes: view Vec<pe_render.GiPtBvhNodeGpu> = bvh.nodes
     for i in 0u64..nodes.len() {
         let nd = nodes[i]
         packed.push(RestirOccluder { bmin_pad: nd.bmin_left, bmax_flags: nd.bmax_right })
     }
-    let tris: view Vec<GiPtTriangleGpu> = bvh.tris
+    let tris: view Vec<pe_render.GiPtTriangleGpu> = bvh.tris
     for i in 0u64..tris.len() {
         let tr = tris[i]
         packed.push(RestirOccluder { bmin_pad: tr.v0_mat, bmax_flags: tr.e1_area })
@@ -3849,7 +3849,7 @@ pub fn RestirDiGpuResources.update_scene_bvh(
 }
 
 /// Releases every GPU buffer and bind group cleanly with zero lease leaks.
-pub fn RestirDiGpuResources.leave(res: RestirDiGpuResources, mut k: Keeper) {
+pub fn RestirDiGpuResources.leave(res: RestirDiGpuResources, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, res.params_buf)
     k.release_buffer(.Rest, res.camera_buf)
     k.release_buffer(.Rest, res.lights_buf)
@@ -3891,7 +3891,7 @@ pub fn RestirDiGpuResources.leave(res: RestirDiGpuResources, mut k: Keeper) {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct MegaGbufInfoGpu {
-    pub inv_clip: Mat4Gpu
+    pub inv_clip: pe_render.Mat4Gpu
     pub dims_flags: simd<u32, 4> // x=w, y=h, z=normal_mode (0=depth-deriv, 1=float, 2=unorm), w=use_albedo
     pub eye_near: simd<f32, 4>   // xyz=eye, w=near
 }
@@ -3903,7 +3903,7 @@ pub struct MegaGbufInfoGpu {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct MegaPrevClipGpu {
-    pub prev_clip: Mat4Gpu
+    pub prev_clip: pe_render.Mat4Gpu
 }
 
 /// 32-byte `std140` parameters uniform for motion-reprojected À-Trous SVGF (`< 104 B`).
@@ -4710,7 +4710,7 @@ pub struct MegaLightsLiveStage {
 
 /// Creates a `Painter`-ready `MegaLightsLiveStage` with explicit subgroup toggle.
 pub fn MegaLightsLiveStage.create_with_subgroups(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     width: u32,
     height: u32,
     subgroups: bool,
@@ -4718,7 +4718,7 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
     max_lights: u32 = 4096u32,
     max_occluders: u32 = 256u32,
     froxel_dims: [u32; 3] = [32u32, 18u32, 16u32],
-) -> MegaLightsLiveStage fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+) -> MegaLightsLiveStage fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let pipes = RestirDiPipelines.new_with_subgroups(mut k.dev, subgroups)?
@@ -4831,14 +4831,14 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
 
 /// Creates a `Painter`-ready `MegaLightsLiveStage` auto-detecting WGSL subgroup support on `k.dev`.
 pub fn MegaLightsLiveStage.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     width: u32,
     height: u32,
     config: RestirDiConfig = RestirDiConfig.default(),
     max_lights: u32 = 4096u32,
     max_occluders: u32 = 256u32,
     froxel_dims: [u32; 3] = [32u32, 18u32, 16u32],
-) -> MegaLightsLiveStage fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+) -> MegaLightsLiveStage fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
     let sg = k.dev.has_subgroups()
     MegaLightsLiveStage.create_with_subgroups(mut k, width, height, sg, config, max_lights, max_occluders, froxel_dims)?
 }
@@ -4847,7 +4847,7 @@ pub fn MegaLightsLiveStage.create(
 /// live particle point lights into the unified 2-level Light BVH (dirty-cached!).
 pub fn MegaLightsLiveStage.update_lamps_and_extras(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     rows: [art.RadianceLight],
     extras: [RestirLight],
     frame_idx: u32,
@@ -4911,7 +4911,7 @@ pub fn MegaLightsLiveStage.update_lamps_and_extras(
 /// + Binary-Search CDF packed into `bvh_buf`'s tail (zero extra storage buffers, O(1) GPU emissive sampling!).
 pub fn MegaLightsLiveStage.update_lights_and_emissive_cdf(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     reg_lights: [RestirLight],
     em_cdf: view EmissiveMeshCdf,
     frame_idx: u32,
@@ -5036,7 +5036,7 @@ priv fn MegaLightsLiveStage.patch_emissive_params(s: view MegaLightsLiveStage, m
 /// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) as the hardware shadow ray visibility backend.
 pub fn MegaLightsLiveStage.bind_hwrt_tlas(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     tlas: Option<pe_gpu_abi.Tlas>,
 ) fails { pe_gpu_abi.AbiError } {
     s.gpu.bind_hwrt_tlas(mut k, s.pipes, tlas)?
@@ -5045,9 +5045,9 @@ pub fn MegaLightsLiveStage.bind_hwrt_tlas(
 /// Uploads real-scene triangle BVH2 (`GiPtBvh`) for exact triangle shadow occlusion in MegaLights.
 pub fn MegaLightsLiveStage.update_scene_bvh(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
-    bvh: view GiPtBvh,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+    mut k: pe_render.Keeper,
+    bvh: view pe_render.GiPtBvh,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     s.gpu.update_scene_bvh(mut k, s.pipes, bvh)?
     if s.gpu.use_scene_bvh {
         s.last_stats.occluder_count = bvh.tris.len().to_u32()
@@ -5059,7 +5059,7 @@ pub fn MegaLightsLiveStage.update_scene_bvh(
 /// Returns `true` if the Light BVH was rebuilt and uploaded; `false` on unchanged static light rigs.
 pub fn MegaLightsLiveStage.update_lamps(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     rows: [art.RadianceLight],
     frame_idx: u32,
 ) -> bool fails { pe_gpu_abi.AbiError } {
@@ -5069,7 +5069,7 @@ pub fn MegaLightsLiveStage.update_lamps(
 /// Uploads AABB shadow occluders (from `occluders_from_lamp_casters` or scene proxies) to GPU.
 pub fn MegaLightsLiveStage.update_occluders(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     occluders: [RestirOccluder],
 ) fails { pe_gpu_abi.AbiError } {
     let n = std.num.min(occluders.len().to_u32(), s.gpu.max_occluders)
@@ -5084,7 +5084,7 @@ pub fn MegaLightsLiveStage.update_occluders(
 /// Rebinds `mega_pack_gbuf` ping-pong bind groups if any G-buffer texture view changed (e.g. resize).
 priv fn MegaLightsLiveStage.sync_gbuf_views(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     albedo_view: pe_gpu_abi.ImageView,
@@ -5125,7 +5125,7 @@ priv fn MegaLightsLiveStage.sync_gbuf_views(
 
 priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     indirect_gbuf_view: pe_gpu_abi.ImageView,
@@ -5166,7 +5166,7 @@ priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
 
 priv fn MegaLightsLiveStage.encode_resolve_svgf(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     do_reset: bool,
@@ -5233,9 +5233,9 @@ priv fn MegaLightsLiveStage.encode_resolve_svgf(
     s.svgf_slot = (s.svgf_slot + 1u32) & 1u32
 }
 
-priv fn mega_camera_uniform(camera: Lens, sight: Sight) -> RestirCameraGpu {
+priv fn mega_camera_uniform(camera: pe_render.Lens, sight: pe_render.Sight) -> RestirCameraGpu {
     let dir = camera.target.sub(camera.eye).normalize()
-    let (side, _) = lens_axes(dir, camera.roll, camera.up)
+    let (side, _) = pe_render.lens_axes(dir, camera.roll, camera.up)
     let f_dir = if camera.orientation is .Some(q) { q.normalize().mul_vec3(pe_math.vec3(0.0f32, 0.0f32, -1.0f32)) } else { dir }
     let r_dir = if camera.orientation is .Some(q) { q.normalize().mul_vec3(pe_math.vec3(1.0f32, 0.0f32, 0.0f32)) } else { side }
     let angle = pe_math.f32_clamp(camera.fov, 5.0f32, 155.0f32) * (std.f32.PI / 180.0f32)
@@ -5253,13 +5253,13 @@ priv fn mega_camera_uniform(camera: Lens, sight: Sight) -> RestirCameraGpu {
 ///   6. Optional `restir_di_volumetric` (3D froxel volumetric ReSTIR into `froxel_reservoirs_buf` + `froxel_scatter_buf`)
 pub fn MegaLightsLiveStage.encode_passes(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     albedo_view: pe_gpu_abi.ImageView,
-    camera: Lens,
-    prev_camera: Lens,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
     temporal_reset: bool = false,
     run_volumetric: bool = true,
 ) fails { pe_gpu_abi.AbiError } {
@@ -5285,13 +5285,13 @@ pub fn MegaLightsLiveStage.encode_passes(
     let cam_u = mega_camera_uniform(camera, sight)
     let pack_flags = s.pack_gbuf_flags(s.use_albedo, mask_flag)
     let ginfo = MegaGbufInfoGpu {
-        inv_clip: Mat4Gpu.from_mat4(sight.inverse)
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
         dims_flags: std.simd.u32x4.from_array([
             s.gpu.width, s.gpu.height, s.normal_mode, pack_flags,
         ])
         eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
     }
-    let pclip = MegaPrevClipGpu { prev_clip: Mat4Gpu.from_mat4(prev_sight.clip) }
+    let pclip = MegaPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
 
     let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
     let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
@@ -5341,13 +5341,13 @@ pub fn MegaLightsLiveStage.encode_passes(
 /// + optional Motion-Reprojected À-Trous SVGF).
 pub fn MegaLightsLiveStage.encode_passes_indirect(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     indirect_gbuf_view: pe_gpu_abi.ImageView,
-    camera: Lens,
-    prev_camera: Lens,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
     temporal_reset: bool = false,
     run_volumetric: bool = true,
 ) fails { pe_gpu_abi.AbiError } {
@@ -5381,13 +5381,13 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
     let eff_normal_mode = if use_deferred_gbuf { 3u32 } else { s.normal_mode }
     let pack_flags = s.pack_gbuf_flags(s.use_albedo || use_deferred_gbuf, mask_flag)
     let ginfo = MegaGbufInfoGpu {
-        inv_clip: Mat4Gpu.from_mat4(sight.inverse)
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
         dims_flags: std.simd.u32x4.from_array([
             s.gpu.width, s.gpu.height, eff_normal_mode, pack_flags,
         ])
         eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
     }
-    let pclip = MegaPrevClipGpu { prev_clip: Mat4Gpu.from_mat4(prev_sight.clip) }
+    let pclip = MegaPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
 
     let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
     let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
@@ -5441,14 +5441,14 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
 /// `surface_class_mask_view` (or `default_class` hint when `surface_class_mask_view` is omitted).
 pub fn MegaLightsLiveStage.encode_post_hair_translucent_pass(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     albedo_view: pe_gpu_abi.ImageView,
     surface_class_mask_view: Option<pe_gpu_abi.ImageView>,
-    camera: Lens,
-    prev_camera: Lens,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
     default_class: u32 = RESTIR_SURFACE_HAIR,
     temporal_reset: bool = false,
 ) fails { pe_gpu_abi.AbiError } {
@@ -5480,10 +5480,10 @@ pub fn MegaLightsLiveStage.encode_post_hair_translucent_pass(
 /// Alternate entry point accepting a pre-packed `[RestirSurface]` CPU G-buffer slice directly.
 pub fn MegaLightsLiveStage.encode_passes_with_gbuf(
     mut s: MegaLightsLiveStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     gbuf: [RestirSurface],
-    camera: Lens,
+    camera: pe_render.Lens,
     temporal_reset: bool = false,
     run_volumetric: bool = true,
 ) fails { pe_gpu_abi.AbiError } {
@@ -5549,7 +5549,7 @@ pub fn MegaLightsLiveStage.froxel_scatter_buf(s: view MegaLightsLiveStage) -> pe
 pub fn MegaLightsLiveStage.stats(s: view MegaLightsLiveStage) -> MegaLightsStats { s.last_stats }
 
 /// Releases EVERY GPU buffer, texture, view, shader module, pipeline, and bind group with 0 leaks.
-pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: Keeper) {
+pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: pe_render.Keeper) {
     k.release(.Rest, s.resolved_radiance_tex)
     k.release(.Rest, s.dummy_motion_tex)
     k.release(.Rest, s.dummy_depth_tex)
@@ -5600,31 +5600,31 @@ test "W12C-3: MegaLights HWRT TLAS, Deferred G-Buffer normals/roughness & Motion
     let di_src = restir_di_shader_wgsl(false)?
     assert !(place(di_src, "fn restir_trace_hwrt_tlas_any_hit(") is .None)
     assert !(place(di_src, "RESTIR_PFLAG_USE_HWRT_TLAS") is .None)
-    assert find_wgsl_hidden_builtins(di_src).is_empty()
-    assert find_wgsl_unclear_operators(di_src).is_empty()
-    assert find_wgsl_lost_stores(di_src).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(di_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(di_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(di_src).is_empty()
 
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "fn mega_oct_decode(") is .None)
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "n_mode == 3u") is .None)
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "mega_motion") is .None)
-    assert find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
-    assert find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
 
     assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_temporal(") is .None)
     assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_atrous(") is .None)
     assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "fn mega_svgf_atrous_final(") is .None)
     assert !(place(WGSL_MEGALIGHTS_RADIANCE_COPY, "prev_uv = uv - mv;") is .None)
-    assert find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
-    assert find_wgsl_lost_stores(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
 }
 
 test "W13-5: EmissiveMeshCdf O(1) Alias/CDF + Full Surface Coverage (Hair/Foliage/Translucent) & Disk/Capsule audit" {
     // 1. WGSL symbols & linters (both portable and subgroups)
     let di_port = restir_di_shader_wgsl(false)?
     let di_sg = restir_di_shader_wgsl(true)?
-    assert count_marks(di_port, "var<storage,") == 8u64
+    assert pe_render.count_marks(di_port, "var<storage,") == 8u64
     for src in [di_port, di_sg] {
         assert !(place(src, "fn restir_sample_emitter_surface(") is .None)
         assert !(place(src, "fn restir_sample_emissive_alias(") is .None)
@@ -5633,9 +5633,9 @@ test "W13-5: EmissiveMeshCdf O(1) Alias/CDF + Full Surface Coverage (Hair/Foliag
         assert !(place(src, "fn restir_eval_foliage_bsdf(") is .None)
         assert !(place(src, "fn restir_eval_translucent_bsdf(") is .None)
         assert !(place(src, "RESTIR_LIGHT_DISK") is .None)
-        assert find_wgsl_hidden_builtins(src).is_empty()
-        assert find_wgsl_unclear_operators(src).is_empty()
-        assert find_wgsl_lost_stores(src).is_empty()
+        assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
+        assert pe_render.find_wgsl_unclear_operators(src).is_empty()
+        assert pe_render.find_wgsl_lost_stores(src).is_empty()
     }
     assert std.GpuLayout.gpu_size<EmissiveTriangleGpu>() == 64u64
 
@@ -5717,9 +5717,9 @@ test "W13B-4: EmissiveMeshCdf cap_l=4096 overflow clamp (reg_n=4090, em_n=32 -> 
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_FOLIAGE_TWOSIDED") is .None)
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_TRANSLUCENT") is .None)
     assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "bitcast<f32>(cls.meta_u32)") is .None)
-    assert find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
-    assert find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
 
     // 2. EmissiveMeshCdf overflow clamp: reg_n = 4090, em_n = 32, cap_l = 4096 -> clamps cleanly to 6 tris!
     let cap_l = 4096u32
@@ -5772,7 +5772,7 @@ test "W13B-4: EmissiveMeshCdf cap_l=4096 overflow clamp (reg_n=4090, em_n=32 -> 
     }
 
     // Live MegaLightsLiveStage.update_lights_and_emissive_cdf verification with cap_l = 4096 & 0 leaks!
-    let k = Keeper.new(32u32, 16u32, 256u64 << 20u64)
+    let k = pe_render.Keeper.new(32u32, 16u32, 256u64 << 20u64)
     let live0 = k.dev.leases.live_count()
     let stage = MegaLightsLiveStage.create_with_subgroups(mut k, 32u32, 16u32, false, RestirDiConfig.default(), cap_l, 64u32, [8u32, 8u32, 8u32])?
     stage.update_lights_and_emissive_cdf(mut k, reg_lights.view_of(), em_cdf, 1u32)?

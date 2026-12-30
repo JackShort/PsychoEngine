@@ -25,7 +25,7 @@
 ///      `give_back` with `0` leaked GPU leases.
 ///
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, inline WGSL constants).
-namespace pe_render
+namespace pe_ray_tracing
 
 // ---------------------------------------------------------------------------
 // Constants & Flag Bits (1:1 Byte-Locked to `WGSL_NRC_INFER` & `WGSL_NRC_TRAIN`)
@@ -807,12 +807,12 @@ fn nrc_adam_step(@builtin(global_invocation_id) gid: vec3u) {
 
 /// Returns the complete portable WGSL source for NRC batched inference.
 pub fn nrc_infer_shader_wgsl() -> str {
-    join_text([WGSL_NRC_COMMON, WGSL_NRC_INFER_BODY])
+    pe_render.join_text([WGSL_NRC_COMMON, WGSL_NRC_INFER_BODY])
 }
 
 /// Returns the complete portable WGSL source for NRC online training + Adam/EMA update.
 pub fn nrc_train_shader_wgsl() -> str {
-    join_text([WGSL_NRC_COMMON, WGSL_NRC_TRAIN_BODY])
+    pe_render.join_text([WGSL_NRC_COMMON, WGSL_NRC_TRAIN_BODY])
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,9 +1107,9 @@ pub struct NeuralRadianceCacheStage {
 
 /// Creates a live GPU `NeuralRadianceCacheStage` and uploads deterministic initial weights.
 pub fn NeuralRadianceCacheStage.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     cfg_in: NrcConfig,
-) -> NeuralRadianceCacheStage fails { KeepError, pe_gpu_abi.AbiError } {
+) -> NeuralRadianceCacheStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let cfg = cfg_in.clone()
     cfg.max_train_records = std.num.max<u32>(cfg.max_train_records, 64u32)
     cfg.train_steps_per_frame = std.num.clamp<u32>(cfg.train_steps_per_frame, 1u32, NRC_MAX_STEPS_PER_FRAME)
@@ -1334,7 +1334,7 @@ pub fn NeuralRadianceCacheStage.record_train_step(
 /// RGB (`vec4f(rgb, valid)`) into `out_radiance_buf`.
 pub fn NeuralRadianceCacheStage.record_infer_batch(
     mut s: NeuralRadianceCacheStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     queries_buf: pe_gpu_abi.Buffer,
     out_radiance_buf: pe_gpu_abi.Buffer,
@@ -1392,7 +1392,7 @@ pub fn NeuralRadianceCacheStage.stats(s: view NeuralRadianceCacheStage) -> NrcSt
 }
 
 /// Releases EVERY GPU buffer, shader module, compute pipeline, and bind group with 0 leaked leases.
-pub fn NeuralRadianceCacheStage.leave(s: NeuralRadianceCacheStage, mut k: Keeper) {
+pub fn NeuralRadianceCacheStage.leave(s: NeuralRadianceCacheStage, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, s.weights_buf)
     k.release_buffer(.Rest, s.ema_weights_buf)
     k.release_buffer(.Rest, s.adam_m_buf)
@@ -1419,7 +1419,7 @@ pub fn NeuralRadianceCacheStage.leave(s: NeuralRadianceCacheStage, mut k: Keeper
 }
 
 /// Alias matching `pe_render` teardown convention (`give_back` == `leave`).
-pub fn NeuralRadianceCacheStage.give_back(s: NeuralRadianceCacheStage, mut k: Keeper) {
+pub fn NeuralRadianceCacheStage.give_back(s: NeuralRadianceCacheStage, mut k: pe_render.Keeper) {
     s.leave(mut k)
 }
 
@@ -1454,18 +1454,18 @@ test "W13-6 NRC: WGSL shaders pass all lints, storage budget <= 8, and @pod/@gpu
     assert !infer_src.contains("#import")
     assert !infer_src.contains("atomic<u64>")
     assert nrc_delims_balanced(infer_src)
-    assert count_marks(infer_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(infer_src).is_empty()
-    assert find_wgsl_unclear_operators(infer_src).is_empty()
-    assert find_wgsl_lost_stores(infer_src).is_empty()
+    assert pe_render.count_marks(infer_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(infer_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(infer_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(infer_src).is_empty()
 
     assert !train_src.contains("#import")
     assert !train_src.contains("atomic<u64>")
     assert nrc_delims_balanced(train_src)
-    assert count_marks(train_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(train_src).is_empty()
-    assert find_wgsl_unclear_operators(train_src).is_empty()
-    assert find_wgsl_lost_stores(train_src).is_empty()
+    assert pe_render.count_marks(train_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(train_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(train_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(train_src).is_empty()
 
     let checks: [(str, u64, u64); 3] = [
         ("NrcParams", std.GpuLayout.gpu_size<NrcParamsGpu>(), 96u64),
@@ -1475,7 +1475,7 @@ test "W13-6 NRC: WGSL shaders pass all lints, storage budget <= 8, and @pod/@gpu
     for (name, gpu_sz, expected) in checks {
         assert gpu_sz == expected
         assert gpu_sz < 104u64
-        let .Some(layout) = wgsl_struct_layout(infer_src, name) else { assert false; return }
+        let .Some(layout) = pe_render.wgsl_struct_layout(infer_src, name) else { assert false; return }
         assert layout.size == expected
     }
 
@@ -1514,7 +1514,7 @@ test "W13-6 NRC: deterministic CPU forward oracle, spatial hash smoothness, and 
     assert r_inv.length() == 0.0f32
 
     // Full pe-gpu-abi lifecycle: create -> upload -> train -> infer -> reset -> leave (0 leaks!)
-    let k = Keeper.new(64u32, 32u32, 128u64 << 20u64)
+    let k = pe_render.Keeper.new(64u32, 32u32, 128u64 << 20u64)
     let live_before = k.dev.leases.live_count()
     let stage = NeuralRadianceCacheStage.create(mut k, cfg)?
     let qbuf = k.buffer(.Rest, "nrc test queries", 64u64 * 64u64, gpu.BUF_STORAGE)?

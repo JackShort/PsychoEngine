@@ -15,7 +15,7 @@
 ///     and applying normal/depth/roughness/material/variance A-Trous edge-stopping weights so
 ///     choppy water variance collapses rapidly while sharp water ripples and mirror/glass edges
 ///     never smear.
-namespace pe_render
+namespace pe_ray_tracing
 
 // ---------------------------------------------------------------------------
 // 1. Constants & Packed Flag Bits (Byte-Locked to WGSL Shaders)
@@ -136,7 +136,7 @@ pub struct RtTranslucencyParamsGpu {
 @derive(abi.C, abi.Wgsl)
 pub struct RtTranslucencyCameraGpu {
     /// Inverse view-projection matrix (`Sight.inverse`).
-    pub inv_proj_view: Mat4Gpu
+    pub inv_proj_view: pe_render.Mat4Gpu
     /// `xyz = camera world eye`, `w = wave_time_sec`.
     pub cam_pos_time: simd<f32, 4>
     /// `xyz = normalized sun direction`, `w = tan_half_fov_y`.
@@ -151,7 +151,7 @@ pub struct RtTranslucencyCameraGpu {
 @derive(abi.C, abi.Wgsl)
 pub struct RtTranslucencyReprojGpu {
     /// Previous frame view-projection matrix (`prev_sight.clip`) for virtual reflection parallax.
-    pub prev_view_proj: Mat4Gpu
+    pub prev_view_proj: pe_render.Mat4Gpu
     /// `xyz = prev camera world eye`, `w = temporal_alpha_min`.
     pub prev_cam_alpha: simd<f32, 4>
     /// `x = sigma_normal`, `y = sigma_depth`, `z = sigma_roughness`, `w = sigma_luma`.
@@ -246,7 +246,7 @@ pub fn RtTranslucencyConfig.default_for(width: u32, height: u32) -> RtTranslucen
 }
 
 /// Syncs Hillaire 2020 zenith & horizon sky colors from an active `SkyPicture` into the config.
-pub fn RtTranslucencyConfig.apply_sky_picture(mut cfg: RtTranslucencyConfig, sky: SkyPicture) {
+pub fn RtTranslucencyConfig.apply_sky_picture(mut cfg: RtTranslucencyConfig, sky: pe_render.SkyPicture) {
     if sky.use_hillaire && sky.ready {
         if sky.zenith_color.max_element() > 1e-4f32 { cfg.sky_zenith = sky.zenith_color }
         if sky.horizon_color.max_element() > 1e-4f32 { cfg.sky_horizon = sky.horizon_color }
@@ -297,13 +297,13 @@ pub fn RtTranslucencyCameraGpu.new(
     let sd = sun_dir.normalize_or_zero()
     let sun = if sd.length_squared() > 0.5f32 { sd } else { pe_math.vec3(0.3f32, 0.88f32, 0.36f32).normalize() }
     RtTranslucencyCameraGpu {
-        inv_proj_view: Mat4Gpu.from_mat4(inv_proj_view)
+        inv_proj_view: pe_render.Mat4Gpu.from_mat4(inv_proj_view)
         cam_pos_time: f32x4(cam_pos.x, cam_pos.y, cam_pos.z, wave_time)
         sun_dir_fov: f32x4(sun.x, sun.y, sun.z, pe_math.f32_max(tan_half_fov, 0.05f32))
     }
 }
 
-pub fn RtTranslucencyCameraGpu.from_lens(lens: Lens, wave_time: f32, sun_dir: pe_math.Vec3) -> RtTranslucencyCameraGpu {
+pub fn RtTranslucencyCameraGpu.from_lens(lens: pe_render.Lens, wave_time: f32, sun_dir: pe_math.Vec3) -> RtTranslucencyCameraGpu {
     let sight = lens.sight()
     let fov_rad = pe_math.f32_clamp(lens.fov, 5.0f32, 155.0f32) * (RT_PI / 180.0f32)
     RtTranslucencyCameraGpu.new(sight.inverse, lens.eye, wave_time, sun_dir, std.f32.tan(fov_rad * 0.5f32))
@@ -315,7 +315,7 @@ pub fn RtTranslucencyReprojGpu.new(
     cfg: RtTranslucencyConfig,
 ) -> RtTranslucencyReprojGpu {
     RtTranslucencyReprojGpu {
-        prev_view_proj: Mat4Gpu.from_mat4(prev_view_proj)
+        prev_view_proj: pe_render.Mat4Gpu.from_mat4(prev_view_proj)
         prev_cam_alpha: f32x4(prev_cam_pos.x, prev_cam_pos.y, prev_cam_pos.z, pe_math.f32_clamp(cfg.temporal_alpha_min, 0.02f32, 1.0f32))
         edge_weights: f32x4(
             pe_math.f32_max(cfg.sigma_normal, 1.0f32),
@@ -326,7 +326,7 @@ pub fn RtTranslucencyReprojGpu.new(
     }
 }
 
-pub fn RtTranslucencyReprojGpu.from_prev_lens(prev_lens: Lens, cfg: RtTranslucencyConfig) -> RtTranslucencyReprojGpu {
+pub fn RtTranslucencyReprojGpu.from_prev_lens(prev_lens: pe_render.Lens, cfg: RtTranslucencyConfig) -> RtTranslucencyReprojGpu {
     RtTranslucencyReprojGpu.new(prev_lens.sight().clip, prev_lens.eye, cfg)
 }
 
@@ -1815,7 +1815,7 @@ fn rt_translucency_denoise(@builtin(global_invocation_id) gid: vec3u) {
 
 /// Returns the complete WGSL source for Pass 1 (`rt_water_translucency_trace`).
 pub fn rt_translucency_trace_wgsl() -> str {
-    join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_TRACE_BODY_WGSL])
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_TRACE_BODY_WGSL])
 }
 
 /// Returns Pass 1 WGSL with optional hardware `binding_array<texture_2d<f32>, N>` bindless texture
@@ -1974,7 +1974,7 @@ fn rt_translucency_extract_surfaces(@builtin(global_invocation_id) gid: vec3u) {
     out_surfaces[idx] = surf;
 }
 "#
-    join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
 }
 
 /// Fullscreen compositor shader blending `rt_denoised` (`denoised_buf`) cleanly onto `canvas.color`
@@ -2022,12 +2022,12 @@ fn rt_translucency_composite_fs(in: RtCompVert) -> @location(0) vec4f {
     return vec4f(max(den.rgb, vec3f(0.0)), alpha);
 }
 "#
-    join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
 }
 
 /// Returns the complete WGSL source for Pass 2 (`rt_translucency_denoise`).
 pub fn rt_translucency_denoise_wgsl() -> str {
-    join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_DENOISE_BODY_WGSL])
+    pe_render.join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_DENOISE_BODY_WGSL])
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,23 +2089,23 @@ pub struct RtTranslucencyStage {
 /// `rt_water_translucency_trace` + `rt_translucency_denoise` + HDR `encode_composite`),
 /// optionally sharing an external GI-1.0 `RadianceCache` buffer.
 pub fn RtTranslucencyStage.new(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     cfg: RtTranslucencyConfig,
     max_bvh_rows: u64,
     shared_rc: Option<pe_gpu_abi.Buffer>,
-) -> RtTranslucencyStage fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RtTranslucencyStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     RtTranslucencyStage.new_with_bindless(mut k, cfg, max_bvh_rows, shared_rc, 0u32)?
 }
 
 /// Creates `RtTranslucencyStage` with optional hardware `binding_array` bindless textures
 /// (guarded by `k.dev.has_bindless_textures()` with automatic portable fallback).
 pub fn RtTranslucencyStage.new_with_bindless(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     cfg: RtTranslucencyConfig,
     max_bvh_rows: u64,
     shared_rc: Option<pe_gpu_abi.Buffer>,
     requested_bindless_slots: u32,
-) -> RtTranslucencyStage fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RtTranslucencyStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max(cfg.width, 1u32)
     let h = std.num.max(cfg.height, 1u32)
     let px_count = w.to_u64() * h.to_u64()
@@ -2190,8 +2190,8 @@ pub fn RtTranslucencyStage.new_with_bindless(
     let (rc_buf, rc_owned) = match shared_rc {
         .Some(buf) => (buf, false)
         .None => {
-            let rc_cfg = RadianceCacheConfig.compact()
-            let buf = rc_alloc_buffer(mut k, "rt_transl_radiance_cache", rc_cfg)?
+            let rc_cfg = pe_render.RadianceCacheConfig.compact()
+            let buf = pe_render.rc_alloc_buffer(mut k, "rt_transl_radiance_cache", rc_cfg)?
             (buf, true)
         }
     }
@@ -2294,7 +2294,7 @@ pub fn RtTranslucencyStage.set_bindless_textures(
 
 priv fn RtTranslucencyStage.rebuild_trace_bg(
     mut s: RtTranslucencyStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     tlas_id: u32,
 ) fails { pe_gpu_abi.AbiError } {
     let tlas_entry = if tlas_id != 0u32 {
@@ -2320,7 +2320,7 @@ priv fn RtTranslucencyStage.rebuild_trace_bg(
 /// water/glass reflection & refraction rays (falling back to `TracedScene` BVH when `.None`).
 pub fn RtTranslucencyStage.bind_hwrt_tlas(
     mut s: RtTranslucencyStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     tlas: Option<pe_gpu_abi.Tlas>,
 ) fails { pe_gpu_abi.AbiError } {
     let want_id = match tlas {
@@ -2340,9 +2340,9 @@ pub fn RtTranslucencyStage.bind_hwrt_tlas(
 /// growing `nodes_buf` and rebinding `trace_bg` cleanly when the live scene exceeds prior capacity.
 pub fn RtTranslucencyStage.upload_traced_scene(
     mut s: RtTranslucencyStage,
-    mut k: Keeper,
-    scene: view TracedScene,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+    mut k: pe_render.Keeper,
+    scene: view pe_render.TracedScene,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let has_rows = !scene.mesh.rows.is_empty()
     let cap_u64 = scene.mesh.tree_capacity.to_u64()
     let total = if has_rows {
@@ -2411,7 +2411,7 @@ pub fn RtTranslucencyStage.upload_surfaces(
 /// into `s.surfaces_buf` (replacing synthetic CPU surface fixtures on live frames!).
 pub fn RtTranslucencyStage.encode_extract_surfaces(
     mut s: RtTranslucencyStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     gbuf0_opt: Option<pe_gpu_abi.ImageView>,
@@ -2538,7 +2538,7 @@ pub fn RtTranslucencyStage.bytes(s: RtTranslucencyStage) -> u64 {
 }
 
 /// Releases ALL GPU buffers, bind groups, pipelines, and shader modules with 0 leaked leases.
-pub fn RtTranslucencyStage.leave(s: RtTranslucencyStage, mut k: Keeper) {
+pub fn RtTranslucencyStage.leave(s: RtTranslucencyStage, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, s.params_buf)
     k.release_buffer(.Rest, s.camera_buf)
     k.release_buffer(.Rest, s.reproj_buf)
@@ -3407,8 +3407,8 @@ pub fn rt_prism_triangles_xz(
 /// - Shallow submerged yellow seabed (`y = -1.0`) and deep submerged yellow seabed (`y = -6.0`)
 /// - Thick transmissive 30° dispersive wedge glass prism (`z = -4.5 .. -5.5`) + RGB dispersive backdrop panels
 /// - Thick transmissive 45°-45°-90° right-angle TIR glass prism (`z = 2.5 .. 4.5`) redirecting to Green pillar!
-pub fn rt_translucency_build_test_scene() -> TraceMesh {
-    let lib = TraceLibrary.new(4096u64)
+pub fn rt_translucency_build_test_scene() -> pe_render.TraceMesh {
+    let lib = pe_render.TraceLibrary.new(4096u64)
     let id_mat = pe_math.Mat4.identity()
     let white = pe_math.Vec3.one()
 
@@ -3443,10 +3443,10 @@ pub fn rt_translucency_build_test_scene() -> TraceMesh {
     let all_models = [red_tris, green_tris, blue_tris, shallow_bed, deep_bed, disp_prism, band_r, band_g, band_b, tir_prism]
     for i in 0u64..all_models.len() {
         if lib.model(all_models[i].view_of(), [], .None) is .Some(mid) {
-            let _ = lib.place(TraceInstance.still(mid, id_mat, white, 0.0f32, 3000u32 + i.to_u32()))
+            let _ = lib.place(pe_render.TraceInstance.still(mid, id_mat, white, 0.0f32, 3000u32 + i.to_u32()))
         }
     }
-    assemble_trace([lib], 0u32)
+    pe_render.assemble_trace([lib], 0u32)
 }
 
 test "W12C-3: RtTranslucencyStage dry_scene disables water plane, glass bit excludes opaque, HWRT TLAS wired" {
@@ -3460,16 +3460,16 @@ test "W12C-3: RtTranslucencyStage dry_scene disables water plane, glass bit excl
     // W12D-5: VisBuffer writer (`deferred_vis_models_vs/fs`) sets DF_VIS_GLASS_BIT (`0x80000000u`)
     // on `g0.x` ONLY for glass (`fam == 2u`) pixels so `RT_EXTRACT_GBUF_GLASS` fires on real glass
     // while opaque pixels keep bit 31 == 0!
-    assert !(place(WGSL_DEFERRED_LIGHT, "const DF_VIS_GLASS_BIT: u32") is .None)
-    assert !(place(WGSL_DEFERRED_LIGHT, "let is_glass = fam == 2u;") is .None)
-    assert !(place(WGSL_DEFERRED_LIGHT, "bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass)") is .None)
-    assert find_wgsl_hidden_builtins(ext).is_empty()
-    assert find_wgsl_unclear_operators(ext).is_empty()
-    assert find_wgsl_lost_stores(ext).is_empty()
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "const DF_VIS_GLASS_BIT: u32") is .None)
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "let is_glass = fam == 2u;") is .None)
+    assert !(place(pe_render.WGSL_DEFERRED_LIGHT, "bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass)") is .None)
+    assert pe_render.find_wgsl_hidden_builtins(ext).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(ext).is_empty()
+    assert pe_render.find_wgsl_lost_stores(ext).is_empty()
     let tr = rt_translucency_trace_wgsl()
     assert !(place(tr, "fn rt_hwrt_tlas_trace(") is .None)
     assert !(place(tr, "rt_hwrt_tlas: array<u32>") is .None)
-    assert find_wgsl_hidden_builtins(tr).is_empty()
-    assert find_wgsl_unclear_operators(tr).is_empty()
-    assert find_wgsl_lost_stores(tr).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(tr).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(tr).is_empty()
+    assert pe_render.find_wgsl_lost_stores(tr).is_empty()
 }

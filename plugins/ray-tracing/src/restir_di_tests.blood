@@ -8,7 +8,7 @@
 /// 4. Unbiased Pairwise MIS shadow-boundary zero-darkening proof, area-light Jacobian & M_max <= 20
 /// 5. Unified Froxel Volumetric Fog ReSTIR (Henyey-Greenstein phase) convergence vs brute force
 /// 6. `pe-gpu-abi` portable + subgroups pipeline & resource lifecycle with zero lease leaks
-namespace pe_render
+namespace pe_ray_tracing
 
 priv fn rtest_prng(mut state: u32) -> u32 {
     let x = state
@@ -171,15 +171,15 @@ test "restir_di: WGSL shaders (portable + subgroups) pass all lints, storage bud
     assert !subgroups.contains("/*OE_RESTIR_SG_")
 
     // Count storage buffers in restir_di.wgsl: must be strictly <= 8 (WebGPU portable limit!).
-    let storage_decls = count_marks(portable, "var<storage,")
+    let storage_decls = pe_render.count_marks(portable, "var<storage,")
     assert storage_decls == 8u64
 
-    for src in [portable, subgroups, WGSL_LIGHT, WGSL_AIR] {
+    for src in [portable, subgroups, pe_render.WGSL_LIGHT, pe_render.WGSL_AIR] {
         assert !src.contains("#import")
         assert rtest_delims_balanced(src)
-        assert find_wgsl_hidden_builtins(src).is_empty()
-        assert find_wgsl_unclear_operators(src).is_empty()
-        assert find_wgsl_lost_stores(src).is_empty()
+        assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
+        assert pe_render.find_wgsl_unclear_operators(src).is_empty()
+        assert pe_render.find_wgsl_lost_stores(src).is_empty()
     }
 
     // Exact byte-size lockstep between Venom @pod/@gpu_layout structs and `restir_di.wgsl`, ALL < 104 B!
@@ -195,7 +195,7 @@ test "restir_di: WGSL shaders (portable + subgroups) pass all lints, storage bud
     for (name, gpu_sz, expected) in checks {
         assert gpu_sz == expected
         assert gpu_sz < 104u64
-        let .Some(layout) = wgsl_struct_layout(WGSL_RESTIR_DI, name) else { assert false; return }
+        let .Some(layout) = pe_render.wgsl_struct_layout(WGSL_RESTIR_DI, name) else { assert false; return }
         assert layout.size == expected
     }
     assert std.Pod.pod_size<RestirLight>() == 64u64
@@ -204,10 +204,10 @@ test "restir_di: WGSL shaders (portable + subgroups) pass all lints, storage bud
     assert std.Pod.pod_size<RestirAliasEntry>() == 8u64
 
     // Verify opt-in hooks in light.wgsl and air.wgsl link cleanly into forward shaders with zero added bindings.
-    let fwd_lit = linked_text(forward_text(ForwardText {}) catch { _ => { assert false; return } }, TextOptions { lighting: true }) catch { _ => { assert false; return } }
+    let fwd_lit = pe_render.linked_text(pe_render.forward_text(pe_render.ForwardText {}) catch { _ => { assert false; return } }, pe_render.TextOptions { lighting: true }) catch { _ => { assert false; return } }
     assert fwd_lit.contains("fn restir_di_lamp_incident(")
-    assert WGSL_AIR.contains("fn restir_di_air_reservoir(")
-    assert find_wgsl_hidden_builtins(fwd_lit).is_empty()
+    assert pe_render.WGSL_AIR.contains("fn restir_di_air_reservoir(")
+    assert pe_render.find_wgsl_hidden_builtins(fwd_lit).is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -625,8 +625,8 @@ test "restir_di: volumetric froxel ReSTIR (Henyey-Greenstein) converges to brute
             }
         }
     }
-    let tmp_rmse = rtest_rel_rmse_luma(tmp_end.view_of(), gt.view_of())
-    let f11_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of())
+    let _tmp_rmse = rtest_rel_rmse_luma(tmp_end.view_of(), gt.view_of())
+    let _f11_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of())
 
     let vol_rmse = rtest_rel_rmse_luma(scatter.view_of(), gt.view_of())
     let vol_acc_rmse = rtest_rel_rmse_luma(accum.view_of(), gt.view_of())
@@ -655,7 +655,7 @@ test "restir_di: pe-gpu-abi portable and subgroup pipelines encode all 5 compute
     let occs = [RestirOccluder.aabb(pe_math.vec3(-1.0f32, 0.0f32, -1.0f32), pe_math.vec3(1.0f32, 2.0f32, 1.0f32))]
 
     for mode in 0u32..2u32 {
-        let k = Keeper.new(64u32, 32u32, 256u64 << 20u64)
+        let k = pe_render.Keeper.new(64u32, 32u32, 256u64 << 20u64)
         k.dev.set_features(if mode == 1u32 { pe_gpu_abi.FEAT_SUBGROUPS } else { 0u32 })
         let live_before = k.dev.leases.live_count()
         let pipes = RestirDiPipelines.new(mut k.dev)?

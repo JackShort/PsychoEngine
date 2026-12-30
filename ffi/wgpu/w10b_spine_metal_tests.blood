@@ -365,14 +365,19 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
             .Err(why) => { std.test.assert_eq("open w10 all: ${why}", why, ""); return }
         }
 
-        let up_ext = pe_plugin.render_extensions_upscaler(
-            pe_upscalers.VendorUpscalerProvider.from_policy(
+        let up_ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_upscalers.VendorUpscalerProvider.from_policy(
                 pe_upscalers.CrossVendorUpscalerPolicy { requested: .Auto },
                 .None,
-            ),
-        )
+            )
+            shadow: pe_plugin.NoShadowProvider {}
+            bloom: pe_plugin.NoBloomExtension {}
+            subsurface: pe_plugin.NoSubsurfaceExtension {}
+            lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
+        }
 
-        // Frame 1: Cold execution of ALL Wave W10 stages + external `VendorUpscalerProvider` across all 10 SpineSlots on real Metal!
+        // Frame 1: Cold execution of ALL Wave W10 stages + external `VendorUpscalerProvider` + `RayTracingLightingExt` across all 10 SpineSlots on real Metal!
+        up_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
         let f1 = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut up_ext) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f1: ${why}", why, ""); return }
@@ -380,11 +385,11 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
         send(ctx, mut k.dev)
         assert k.dev.complete_fence(f1)
         assert painter.has_w10_resources()
-        assert painter.uses_hwrt_tlas()
+        assert painter.uses_ext_accel() && up_ext.lighting.uses_hwrt_tlas()
         assert painter.uses_vis_binned()
         assert painter.uses_hair_groom()
-        assert painter.uses_rt_translucency()
-        assert painter.uses_restir_gi_pt()
+        assert painter.uses_ext_reflections_translucency() && up_ext.lighting.uses_rt_translucency()
+        assert painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt()
         assert painter.uses_hdr10_display()
         assert painter.uses_ext_upscaler()
         for sl in pe_render.SpineSlot.all() {
@@ -392,19 +397,20 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
         }
 
         // Frame 2: Switch ReSTIR GI -> ReSTIR PT and run steady-state frame on Metal!
-        painter.set_restir_pt_mode(mut k, true)
+        up_ext.lighting.set_restir_pt_mode(mut k.dev, true)
+        up_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
         let f2 = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: false, jitter: true }, mut up_ext) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f2: ${why}", why, ""); return }
         }
         send(ctx, mut k.dev)
         assert k.dev.complete_fence(f2)
-        assert painter.uses_restir_gi_pt()
+        assert painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt()
 
-        // Frame 3: Dynamically toggle ALL W10 stages OFF + retire upscaler and verify immediate GPU release!
+        // Frame 3: Dynamically toggle ALL W10 stages OFF + retire upscaler & ray-tracing and verify immediate GPU release!
         pe_plugin.RenderExtensions.retire(mut up_ext, mut k.dev)
         painter.set_render_toggles(mut k, pe_render.RenderToggles.default())?
-        assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources()
+        assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.lighting.has_any_gpu()
         let f3 = match painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false }) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f3: ${why}", why, ""); return }

@@ -1,0 +1,415 @@
+/// Wave B4-RAY-TRACING Pure-Venom Integration & Zero-Leak Lifecycle Tests for `plugins/ray-tracing`:
+///   1. Strictly O(1) dormant `RayTracingLightingExt` (0 GPU allocs, 0 heap allocs, 0 shaders)
+///   2. `MegaLightsLiveStage` ReSTIR DI/GRIS end-to-end lifecycle (subgroups OFF & ON, 0 leaks)
+///   3. `W12C-1` MegaLights via `LightingExtension`: skips local lamp shadow atlas + dirty-gates BVH upload (1x)
+///   4. `W12C-3` `ScenePages` + `TracedScene` glTF cache, live HWRT TLAS bound across all 3 RT stages (`7u32`),
+///      dry-scene extraction, BVH dirty-hash, resize, ReSTIR GI->PT switch, NRC, toggle-off, 0 leaks
+///   5. Shared `pe_plugin.DeformedBlasView` BLAS build & refit (`skin_dispatches == 0`, 0 cross-plugin dep)
+namespace pe_ray_tracing
+
+priv fn rt_test_lens(width: u32, height: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> pe_render.Lens {
+    pe_render.Lens {
+        eye, target
+        fov: 60.0f32
+        near: 0.1f32
+        far: 500.0f32
+        width, height
+    }
+}
+
+priv fn rt_point_lamp(pos: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
+    art.RadianceLight {
+        pos_radius: [pos.x, pos.y, pos.z, radius]
+        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+        direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+        cone: [-1.0f32, -1.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn rt_spot_lamp(pos: pe_math.Vec3, dir: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
+    let d = dir.normalize()
+    art.RadianceLight {
+        pos_radius: [pos.x, pos.y, pos.z, radius]
+        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+        direction: [d.x, d.y, d.z, 0.0f32]
+        cone: [0.90f32, 0.70f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn rt_count_pass_labels_starting_with(d: pe_gpu_abi.GpuDevice, prefix: str) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    let pay = d.stream.payload.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 2u64 < cmds.len() {
+            let off = cmds[at + 1u64].to_u64()
+            let sz = cmds[at + 2u64].to_u64()
+            if off + sz <= pay.len() {
+                let label = std.text.from_utf8_lossy(pay[off..off + sz])
+                if label.starts_with(prefix) { n += 1u32 }
+            }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn rt_test_picture(w: u32, h: u32, mapped_lamp: bool) -> pe_render.Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 77u32
+        look: pe_render.Look { color: pe_math.vec3(0.75f32, 0.55f32, 0.45f32), roughness: 0.35f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, -3.0f32))
+    })
+    let ground = art.Mesh.new()
+    ground.cuboid(pe_math.vec3(0.0f32, -0.5f32, 0.0f32), pe_math.vec3(30.0f32, 1.0f32, 30.0f32), art.surface_mat(0xbbbbbbu32, art.MAT_GROUND))
+    let scenery = art.Geometry.new()
+    scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    let air = pe_render.PictureAir.of(env)
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    let sky_tbl = Vec.with_capacity<u8>(32u64 * 8u64)
+    for _ in 0u32..32u32 { for b in [102u8, 46u8, 102u8, 46u8, 102u8, 46u8, 0u8, 60u8] { sky_tbl.push(b) } }
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 0.5f32, -3.0f32)
+            near: 0.1f32, far: 100.0f32, width: w, height: h
+        }
+        scenery: move scenery
+        models: move models
+        lamps: [pe_render.Lamp {
+            id: "rt_test_key"
+            light: art.RadianceLight {
+                pos_radius: [0.0f32, 6.0f32, -3.0f32, 20.0f32]
+                color_watts: [1.0f32, 0.9f32, 0.8f32, 400.0f32]
+                direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+                cone: [-1.0f32, -1.0f32, 0.25f32, 0.0f32]
+            }
+            shadow: if mapped_lamp { .Map } else { .None }
+        }]
+        still: []
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.2f32, 0.95f32, 0.25f32, 4.0f32)
+            direct: pe_math.vec4(1.0f32, 0.96f32, 0.90f32, 1.0f32)
+            solar: pe_math.vec4(0.2f32, 0.95f32, 0.25f32, 1.0f32)
+            lunar: none, aerial: none, ambient_gain: 1.0f32, ambient: pe_math.vec3(0.08f32, 0.08f32, 0.10f32)
+            diffuse: [none; 9], table: move sky_tbl, table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32, display: world.Grade.default().compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32, land: gray, trail: gray, lake: gray
+        }
+        air: move air
+        tier: .Standard, traces: true
+    }
+}
+
+test "B4-RT-1: Dormant RayTracingLightingExt is strictly O(1) with 0 GPU allocs and 0 heap allocs" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = rt_test_picture(64u32, 32u32, false)?
+    let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+    let ext = ray_tracing_extensions(RayTracingLightingExt.dormant())
+    assert !ext.lighting.is_any_enabled()
+    assert !ext.lighting.has_any_gpu()
+    assert pe_plugin.RenderExtensions.slot_mask(ext) == pe_plugin.EXT_NONE
+
+    let leases_before = k.dev.leases.live_count()
+    let allocs_before = std.perf.heap_allocs()
+    ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+    let mask = pe_plugin.RenderExtensions.slot_mask(ext)
+    let allocs_after = std.perf.heap_allocs()
+
+    assert mask == pe_plugin.EXT_NONE
+    assert allocs_after == allocs_before
+    assert k.dev.leases.live_count() == leases_before
+    assert !ext.lighting.has_any_gpu()
+
+    let f0 = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f0)
+    assert t.ext_mask == 0u32
+    assert !t.uses_ext_lighting() && !t.uses_ext_accel() && !t.uses_ext_reflections_translucency()
+    assert !ext.lighting.has_any_gpu()
+
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+}
+
+test "B4-RT-2: MegaLightsLiveStage end-to-end lifecycle (subgroups OFF & ON) and zero leaks" {
+    assert std.GpuLayout.gpu_size<MegaGbufInfoGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<MegaPrevClipGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<MegaCopyDimsGpu>() == 16u64
+    assert std.mem.size_of<MegaLightsStats>() < 104u64
+
+    let modes: [bool; 2] = [false, true]
+    for mi in 0u64..2u64 {
+        let sg = modes[mi]
+        let k = pe_render.Keeper.new(128u32, 72u32, 512u64 << 20u64)
+        let (d_img, d_view) = k.seen(.Rest, "mega depth", pe_gpu_abi.ImageDesc {
+            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let (n_img, n_view) = k.seen(.Rest, "mega norm", pe_gpu_abi.ImageDesc {
+            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let (a_img, a_view) = k.seen(.Rest, "mega alb", pe_gpu_abi.ImageDesc {
+            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let live_before = k.dev.leases.live_count()
+
+        let stage = MegaLightsLiveStage.create_with_subgroups(
+            mut k, 128u32, 72u32, sg, RestirDiConfig.default(), 512u32, 64u32, [16u32, 12u32, 8u32],
+        )?
+        assert stage.stats().subgroups_enabled == sg
+        assert stage.resolved_radiance_view().id > 0u32
+        assert stage.froxel_reservoirs_buf().id > 0u32
+
+        let rows: [art.RadianceLight; 4] = [
+            rt_point_lamp(pe_math.vec3(-4.0f32, 3.0f32, 0.0f32), [1.0f32, 0.7f32, 0.4f32], 180.0f32, 16.0f32),
+            rt_point_lamp(pe_math.vec3( 4.0f32, 3.5f32, 1.0f32), [0.4f32, 0.7f32, 1.0f32], 220.0f32, 18.0f32),
+            rt_spot_lamp(pe_math.vec3(0.0f32, 6.0f32, 2.0f32), pe_math.vec3(0.0f32, -1.0f32, -0.2f32), [1.0f32, 1.0f32, 0.9f32], 400.0f32, 24.0f32),
+            rt_point_lamp(pe_math.vec3(0.0f32, 2.0f32, -3.0f32), [0.9f32, 0.3f32, 0.8f32], 150.0f32, 12.0f32),
+        ]
+        let lamp_caster = pe_render.LampCaster {
+            center: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), half: pe_math.vec3(0.8f32, 1.0f32, 0.8f32)
+            stamp: 1u64, sway: 0u64, cut: false, step: 0.0f32
+        }
+        let occ = restir_occluders_from_lamp_casters([lamp_caster], [])
+
+        k.dev.begin_frame()
+        assert stage.update_lamps(mut k, rows, 0u32)?
+        stage.update_occluders(mut k, occ.view_of())?
+        let st0 = stage.stats()
+        assert st0.light_count == 4u32 && st0.bvh_node_count >= 1u32 && st0.bvh_rebuilds == 1u32 && st0.occluder_count == 1u32
+
+        let cam0 = rt_test_lens(128u32, 72u32, pe_math.vec3(0.0f32, 3.0f32, 9.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
+        let enc0 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc0, d_view, n_view, a_view, cam0, cam0, false, true)?
+        let f0 = k.submit(enc0)?
+        assert k.dev.complete_fence(f0)
+        let fh0 = k.dev.finish_frame()
+        assert fh0.compute_dispatches == 6u32
+        assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
+        let frox0 = stage.froxel_reservoirs_buf().id
+
+        k.dev.begin_frame()
+        assert !stage.update_lamps(mut k, rows, 1u32)?
+        assert stage.stats().bvh_rebuilds == 1u32
+        let cam1 = rt_test_lens(128u32, 72u32, pe_math.vec3(0.2f32, 3.0f32, 8.9f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
+        let enc1 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc1, d_view, n_view, a_view, cam1, cam0, false, true)?
+        let f1 = k.submit(enc1)?
+        assert k.dev.complete_fence(f1)
+        let fh1 = k.dev.finish_frame()
+        assert fh1.compute_dispatches == 6u32
+        assert stage.froxel_reservoirs_buf().id != frox0
+        assert stage.stats().gbuf_rebinds == 1u32
+
+        stage.give_back(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done)
+        assert k.dev.leases.live_count() == live_before
+        k.release(.Rest, d_img); k.release(.Rest, n_img); k.release(.Rest, a_img)
+        k.let_go([d_view.lease, n_view.lease, a_view.lease])
+        let f_done2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done2)
+        assert k.dev.leases.live_count() == 0u64
+    }
+}
+
+test "B4-RT-3: W12C-1 MegaLights via RayTracingLightingExt skips local shadows and dirty-gates BVH uploads" {
+    let k1 = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p1 = rt_test_picture(64u32, 32u32, true)?
+    let tog = pe_render.RenderToggles { mega_lights: true }
+    let t1 = pe_render.Painter.new(mut k1, p1, pe_render.PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    let ext = ray_tracing_extensions(RayTracingLightingExt.dormant())
+
+    for fi in 0u32..4u32 {
+        k1.dev.begin_frame()
+        ext.lighting.prepare_from_painter(mut k1.dev, mut t1, p1)?
+        let f = t1.draw_with_extensions(mut k1, p1, pe_render.Onset { cut: fi == 0u32, jitter: false }, mut ext)?
+        assert rt_count_pass_labels_starting_with(k1.dev, "local shadow") == 0u32
+        assert k1.dev.complete_fence(f)
+    }
+    assert ext.lighting.uses_mega_lights() && ext.lighting.has_mega_lights_resources()
+    assert ext.lighting.mega_lights_bvh_uploads() == 1u32
+    assert t1.uses_ext_lighting() && t1.has_ext_compose_resources()
+
+    pe_plugin.RenderExtensions.retire(mut ext, mut k1.dev)
+    t1.leave(mut k1)
+    let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
+}
+
+test "B4-RT-4: W12C-3 ScenePages + TracedScene glTF cache, live HWRT TLAS across 3 stages, ReSTIR GI->PT, NRC, resize, toggle-off, 0 leaks" {
+    let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 30u64)
+
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
+    let lib = pe_render.TraceLibrary.new(65536u64)
+    let canopy_tris = Vec.new<art.RayTriangle>()
+    for ti in 0u64..(box_mesh.indices.len() / 3u64) {
+        let p0 = box_mesh.vertices[box_mesh.indices[ti * 3u64].to_u64()].pos
+        let p1 = box_mesh.vertices[box_mesh.indices[ti * 3u64 + 1u64].to_u64()].pos
+        let p2 = box_mesh.vertices[box_mesh.indices[ti * 3u64 + 2u64].to_u64()].pos
+        canopy_tris.push(art.RayTriangle {
+            points: [
+                pe_math.Vec3.new(p0[0u64], p0[1u64], p0[2u64]),
+                pe_math.Vec3.new(p1[0u64], p1[1u64], p1[2u64]),
+                pe_math.Vec3.new(p2[0u64], p2[1u64], p2[2u64]),
+            ]
+            albedo: pe_math.vec3(0.75f32, 0.35f32, 0.25f32)
+            emission: 0.0f32
+            two_sided: false
+        })
+    }
+    let mid = lib.model(canopy_tris, [], .None) ?? 0u32
+    let m_init = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.one(), pe_math.Quat.identity(), pe_math.vec3(0.0f32, 3.0f32, -4.0f32),
+    )
+    let _ = lib.place(pe_render.TraceInstance.still(mid, m_init, pe_math.Vec3.one(), 0.0f32, 77u32))
+
+    let pic = rt_test_picture(64u32, 64u32, false)?
+    pic.models = pe_render.Models.none()
+    let t = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions {})?
+    t.replace_traced_mesh(pe_render.assemble_trace([lib], 0u32))
+
+    let toggles = pe_render.RenderToggles {
+        mega_lights: true
+        hwrt_tlas: true
+        vis_binned: true
+        restir_gi_pt: true
+        neural_radiance_cache: true
+        rt_translucency: true
+        svgf_realtime: true
+        ..pe_render.RenderToggles {}
+    }
+    t.set_render_toggles(mut k, toggles)?
+
+    let ext = ray_tracing_extensions(RayTracingLightingExt.dormant())
+
+    // Frame 1: extract ScenePages/TracedScene glTF mesh + bind HWRT TLAS across ALL 3 RT stages!
+    ext.lighting.prepare_from_painter(mut k.dev, mut t, pic)?
+    let f1 = t.draw_with_extensions(mut k, pic, pe_render.Onset {}, mut ext)?
+    assert k.dev.complete_fence(f1)
+    assert t.vsm_caster_vert_count() >= 72u64
+    assert t.scene_bvh_tri_count() >= 24u64
+    assert !(ext.lighting.hwrt_tlas_handle() is .None)
+    assert ext.lighting.hwrt_tlas_bound_stages() == 7u32
+    assert ext.lighting.uses_hwrt_tlas() && ext.lighting.uses_mega_lights()
+    assert ext.lighting.uses_restir_gi_pt() && ext.lighting.uses_neural_radiance_cache()
+    assert ext.lighting.uses_rt_translucency()
+    assert t.spine_stage_executed("hwrt_tlas")
+    assert t.spine_stage_executed("megalights_restir_di")
+    assert t.spine_stage_executed("restir_gi_pt")
+    assert t.spine_stage_executed("neural_radiance_cache")
+    assert t.spine_stage_executed("rt_translucency")
+
+    // Move instance in TracedScene without changing rows.len() -> digest changes & RT Translucency re-uploads BVH!
+    let d_before = t.traced_scene_digest()
+    t.move_traced_placed(0u64, pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.one(), pe_math.Quat.identity(), pe_math.vec3(2.5f32, 3.0f32, -4.0f32),
+    ))
+    let d_after = t.traced_scene_digest()
+    assert d_after != d_before
+
+    // Frame 2: Switch to ReSTIR PT + move camera + moved instance!
+    ext.lighting.set_restir_pt_mode(mut k.dev, true)
+    pic.lens.eye = pe_math.vec3(0.6f32, 2.0f32, 6.0f32)
+    ext.lighting.prepare_from_painter(mut k.dev, mut t, pic)?
+    let f2 = t.draw_with_extensions(mut k, pic, pe_render.Onset {}, mut ext)?
+    assert k.dev.complete_fence(f2)
+    assert ext.lighting.rt_scene_digest == d_after
+    assert ext.lighting.hwrt_tlas_bound_stages() == 7u32
+    assert ext.lighting.uses_restir_gi_pt() && ext.lighting.uses_neural_radiance_cache()
+
+    // Frame 3: Resize target 64x64 -> 80x48!
+    pic.lens.width = 80u32
+    pic.lens.height = 48u32
+    t.resize_targets(mut k, [80u32, 48u32], [80u32, 48u32])?
+    ext.lighting.prepare_from_painter(mut k.dev, mut t, pic)?
+    let f3 = t.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true }, mut ext)?
+    assert k.dev.complete_fence(f3)
+    if ext.lighting.mega_lights_stats() is .Some(ms) {
+        assert ms.width == 80u32 && ms.height == 48u32
+    } else {
+        assert false
+    }
+
+    // Frame 4: Dynamically toggle all RT off -> retires ALL RT GPU resources immediately!
+    t.set_render_toggles(mut k, pe_render.RenderToggles.default())?
+    ext.lighting.prepare_from_painter(mut k.dev, mut t, pic)?
+    assert !ext.lighting.has_any_gpu() && !ext.lighting.is_any_enabled()
+    let f4 = t.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true }, mut ext)?
+    assert k.dev.complete_fence(f4)
+    assert !t.uses_ext_lighting() && !t.uses_ext_accel() && !t.uses_ext_reflections_translucency()
+
+    // Teardown -> 0 leaked leases!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "B4-RT-5: HwrtTlasManager.bind_deformed_blas_views consumes generic pe_plugin.DeformedBlasView with skin_dispatches == 0" {
+    let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
+    let mgr = HwrtTlasManager.create(mut k, 8u32)?
+    let rest: [HwrtRestVertexGpu; 3] = [
+        HwrtRestVertexGpu.new(pe_math.vec3(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), [0.0f32, 0.0f32], [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        HwrtRestVertexGpu.new(pe_math.vec3(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), [1.0f32, 0.0f32], [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        HwrtRestVertexGpu.new(pe_math.vec3(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), [0.0f32, 1.0f32], [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    ]
+    let idxs: [u32; 3] = [0u32, 1u32, 2u32]
+    let ch = mgr.add_skinned_character(mut k, HwrtSkinnedDesc {
+        label: "hero_shared", custom_id: 901u32, mask: HWRT_MASK_SKINNED, joint_count: 1u32, world: pe_math.Mat4.identity(),
+    }, rest, idxs)?
+    assert ch == 0u32
+
+    let ext_vb = k.buffer(.Geometry, "shared_deformed_vb", 3u64 * 48u64, gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT)?
+    let view_desc = pe_plugin.DeformedBlasView {
+        actor_tag: 901u32
+        buffer: ext_vb
+        first_vertex: 0u32
+        vertex_count: 3u32
+        byte_stride: 48u32
+    }
+    assert mgr.bind_deformed_blas_views([view_desc], ext_vb.id) == 1u32
+
+    let e0 = pe_gpu_abi.CommandEncoder.new()
+    mgr.encode_frame_update(mut e0)
+    let f0 = k.submit(e0)?
+    assert k.dev.complete_fence(f0)
+
+    let e1 = pe_gpu_abi.CommandEncoder.new()
+    mgr.encode_frame_update(mut e1)
+    let f1 = k.submit(e1)?
+    assert k.dev.complete_fence(f1)
+
+    assert mgr.skinned_characters[0u64].skin_dispatches == 0u64
+    assert mgr.skinned_characters[0u64].external_blas_updates == 2u64
+    assert mgr.skinned_characters[0u64].blas_builds == 1u64
+    assert mgr.skinned_characters[0u64].blas_refits == 1u64
+
+    let er = pe_gpu_abi.CommandEncoder.new()
+    mgr.release(mut k, mut er)
+    k.release_buffer(.Geometry, ext_vb)
+    let fd = k.submit(er)?
+    assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+}

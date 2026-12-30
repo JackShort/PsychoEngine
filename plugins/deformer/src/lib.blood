@@ -982,24 +982,28 @@ pub fn DeformerHost.enqueue_vertex_jobs(
     ok
 }
 
-/// Binds each active opted-in figure's shared `SKIN_REPLACED` deformed vertex bank onto matching
-/// `HwrtSkinnedCharacter` entries so HWRT refits directly from the same GPU buffer (0 second skin pass!).
-pub fn DeformerHost.bind_hwrt_shared_views(
+/// Exports each active opted-in figure's shared `SKIN_REPLACED` deformed vertex bank as a
+/// domain-agnostic `pe_plugin.DeformedBlasView` so external ray-tracing plugins (`plugins/ray-tracing`)
+/// refit BLASes directly from the same GPU buffer with 0 second skinning pass and 0 plugin coupling!
+pub fn DeformerHost.collect_deformed_blas_views(
     h: view DeformerHost,
     living: view pe_render.LivingModels,
-    mut mgr: pe_render.HwrtTlasManager,
-) -> u32 {
-    if h.actors.is_empty() { return 0u32 }
-    let bound = 0u32
+) -> Vec<pe_plugin.DeformedBlasView> {
+    let out = Vec.new<pe_plugin.DeformedBlasView>()
+    if h.actors.is_empty() { return move out }
     for i in 0u64..h.actors.len() {
         if !h.actors[i].active || h.actors[i].actor_tag == 0u32 { continue }
         if living.motion_current_bank_view(h.actors[i].stream_index) is .Some((buf, first_v, stride)) {
-            if mgr.bind_external_deformed_vb_by_custom_id(h.actors[i].actor_tag, buf, first_v, stride) {
-                bound += 1u32
-            }
+            out.push(pe_plugin.DeformedBlasView {
+                actor_tag: h.actors[i].actor_tag
+                buffer: buf
+                first_vertex: first_v
+                vertex_count: h.actors[i].vertex_count
+                byte_stride: stride
+            })
         }
     }
-    bound
+    move out
 }
 
 /// Releases every GPU buffer, bind group, shader, layout, and pipeline owned by `DeformerHost`

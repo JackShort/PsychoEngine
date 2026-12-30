@@ -12,7 +12,7 @@
 ///     live `RES_TLAS` path-tracing compute kernel with smooth normal interpolation, rich material
 ///     shading, skinned character hits, NEE shadow rays, cosine-weighted multi-bounce GI, and
 ///     progressive accumulation + Temporal SVGF G-buffer AOV outputs compatible with `GpuPathTracer`.
-namespace pe_render
+namespace pe_ray_tracing
 
 // ---------------------------------------------------------------------------
 // Visibility Masks, Material Flags, and TLAS Metadata Constants
@@ -867,12 +867,12 @@ pub struct HwrtSkinnedCharacter {
 }
 
 pub fn HwrtSkinnedCharacter.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     skin_bgl: pe_gpu_abi.BindGroupLayout,
     desc: HwrtSkinnedDesc,
     rest_verts: [HwrtRestVertexGpu],
     indices: [u32],
-) -> HwrtSkinnedCharacter fails { KeepError, pe_gpu_abi.AbiError } {
+) -> HwrtSkinnedCharacter fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let vcount = rest_verts.len().to_u32()
     let icount = indices.len().to_u32()
     let jcount = std.num.max(desc.joint_count, 1u32)
@@ -906,7 +906,7 @@ pub fn HwrtSkinnedCharacter.create(
 
     let init_mats = Vec.with_capacity<u8>(jcount.to_u64() * 64u64)
     let init_dqs = Vec.with_capacity<u8>(jcount.to_u64() * 32u64)
-    let id_mat = std.pod.to_bytes<Mat4Gpu>(Mat4Gpu.identity())
+    let id_mat = std.pod.to_bytes<pe_render.Mat4Gpu>(pe_render.Mat4Gpu.identity())
     let id_dq = std.pod.to_bytes<HwrtDualQuatGpu>(HwrtDualQuatGpu.identity())
     for _ in 0u32..jcount {
         for b in 0u64..id_mat.len() { init_mats.push(id_mat[b]) }
@@ -964,7 +964,7 @@ pub fn HwrtSkinnedCharacter.upload_pose_mats(
     if n == 0u64 { return }
     let bytes = Vec.with_capacity<u8>(n * 64u64)
     for i in 0u64..n {
-        let mb = std.pod.to_bytes<Mat4Gpu>(Mat4Gpu.from_mat4(mats[i]))
+        let mb = std.pod.to_bytes<pe_render.Mat4Gpu>(pe_render.Mat4Gpu.from_mat4(mats[i]))
         for b in 0u64..mb.len() { bytes.push(mb[b]) }
     }
     dev.queue_write_buffer(ch.joints_mat_buf, 0u32, bytes.view_of())?
@@ -1058,7 +1058,7 @@ pub fn HwrtSkinnedCharacter.encode_skin_and_update_blas(
     }
 }
 
-pub fn HwrtSkinnedCharacter.release(move ch: HwrtSkinnedCharacter, mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+pub fn HwrtSkinnedCharacter.release(move ch: HwrtSkinnedCharacter, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
     enc.used_leases.push(ch.blas.lease)
     enc.used_leases.push(ch.skin_bg.lease)
     enc.used_leases.push(ch.rest_vb.lease)
@@ -1119,7 +1119,7 @@ pub struct HwrtTlasManager {
     pub skinned_characters: Vec<HwrtSkinnedCharacter>
 }
 
-pub fn HwrtTlasManager.create(mut k: Keeper, max_instances: u32) -> HwrtTlasManager fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn HwrtTlasManager.create(mut k: pe_render.Keeper, max_instances: u32) -> HwrtTlasManager fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let cap = std.num.max(max_instances, 1u32)
     let tlas = k.dev.create_tlas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, cap)?
 
@@ -1144,12 +1144,12 @@ pub fn HwrtTlasManager.create(mut k: Keeper, max_instances: u32) -> HwrtTlasMana
 /// and creates its `TREE_FAST_TRACE` BLAS. Returns the static mesh index.
 pub fn HwrtTlasManager.add_static_mesh(
     mut mgr: HwrtTlasManager,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     label: str,
     positions: [[f32; 3]],
     indices: [u32],
     opaque: bool = true,
-) -> u32 fails { KeepError, pe_gpu_abi.AbiError } {
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let vcount = positions.len().to_u32()
     let icount = indices.len().to_u32()
     let vbytes = Vec.with_capacity<u8>(positions.len() * 12u64)
@@ -1191,11 +1191,11 @@ pub fn HwrtTlasManager.add_static_instance(mut mgr: HwrtTlasManager, inst: HwrtS
 
 pub fn HwrtTlasManager.add_skinned_character(
     mut mgr: HwrtTlasManager,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     desc: HwrtSkinnedDesc,
     rest_verts: [HwrtRestVertexGpu],
     indices: [u32],
-) -> u32 fails { KeepError, pe_gpu_abi.AbiError } {
+) -> u32 fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let ch = HwrtSkinnedCharacter.create(mut k, mgr.skin_bgl, desc, rest_verts, indices)?
     let idx = mgr.skinned_characters.len().to_u32()
     mgr.skinned_characters.push(move ch)
@@ -1247,6 +1247,35 @@ pub fn HwrtTlasManager.clear_character_external_deformed_vb(mut mgr: HwrtTlasMan
     if i < mgr.skinned_characters.len() {
         mgr.skinned_characters[i].clear_external_deformed_vb()
     }
+}
+
+/// Binds generic `pe_plugin.DeformedBlasView` descriptors (exported by `plugins/deformer` or
+/// `pe_render.Painter.collect_living_deformed_blas_views`) to matching `HwrtSkinnedCharacter`s
+/// so `OP_BUILD_BLAS` / `OP_REFIT_BLAS` reads the shared deformed vertex buffer directly with
+/// ZERO redundant skinning dispatches (`skin_dispatches == 0`).
+pub fn HwrtTlasManager.bind_deformed_blas_views(
+    mut mgr: HwrtTlasManager,
+    views: [pe_plugin.DeformedBlasView],
+    motion_buf_id: u32 = 0u32,
+) -> u32 {
+    let matched = 0u32
+    for ci in 0u64..mgr.skinned_characters.len() {
+        let cid = mgr.skinned_characters[ci].custom_id
+        let found = for vi in 0u64..views.len() {
+            let v = views[vi]
+            if v.actor_tag != 0u32 && v.actor_tag == cid {
+                mgr.skinned_characters[ci].bind_external_deformed_vb(v.buffer, v.first_vertex, v.byte_stride)
+                matched += 1u32
+                break true
+            }
+        } else { false }
+        if !found && motion_buf_id != 0u32 {
+            if mgr.skinned_characters[ci].external_deformed_vb is .Some((ext_buf, _, _)) && ext_buf.id == motion_buf_id {
+                mgr.skinned_characters[ci].clear_external_deformed_vb()
+            }
+        }
+    }
+    matched
 }
 
 pub fn HwrtTlasManager.set_static_transform(mut mgr: HwrtTlasManager, idx: u32, world: pe_math.Mat4) {
@@ -1328,7 +1357,7 @@ pub fn HwrtTlasManager.encode_frame_update(mut mgr: HwrtTlasManager, mut enc: pe
 
 /// Releases every GPU buffer, BLAS, TLAS, shader, layout, and pipeline owned by `HwrtTlasManager`
 /// with zero leaked leases.
-pub fn HwrtTlasManager.release(move mgr: HwrtTlasManager, mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+pub fn HwrtTlasManager.release(move mgr: HwrtTlasManager, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
     while !mgr.skinned_characters.is_empty() {
         if (try mgr.skinned_characters.pop()) is .Ok(ch) {
             ch.release(mut k, mut enc)
@@ -1470,13 +1499,13 @@ pub struct HwrtPathTracer {
 }
 
 pub fn HwrtPathTracer.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     tlas: pe_gpu_abi.Tlas,
     width: u32,
     height: u32,
     max_tris: u32,
     max_materials: u32,
-) -> HwrtPathTracer fails { KeepError, pe_gpu_abi.AbiError } {
+) -> HwrtPathTracer fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max(width, 1u32)
     let h = std.num.max(height, 1u32)
     let mt = std.num.max(max_tris, 1u32)
@@ -1588,7 +1617,7 @@ pub fn HwrtPathTracer.encode_trace(
     pt.frame_index += 1u32
 }
 
-pub fn HwrtPathTracer.release(move pt: HwrtPathTracer, mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
+pub fn HwrtPathTracer.release(move pt: HwrtPathTracer, mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder) {
     enc.used_leases.push(pt.bg.lease)
     enc.used_leases.push(pt.pipe.lease)
     enc.used_leases.push(pt.pl.lease)

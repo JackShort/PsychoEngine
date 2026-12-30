@@ -100,6 +100,9 @@ struct DesktopEffects {
     // #if pe-vsm
     vsm: pe_vsm.VsmShadowProvider = pe_vsm.VsmShadowProvider.dormant()
     // #endif pe-vsm
+    // #if pe-ray-tracing
+    ray_tracing: pe_ray_tracing.RayTracingLightingExt = pe_ray_tracing.RayTracingLightingExt.dormant()
+    // #endif pe-ray-tracing
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -219,6 +222,9 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-vsm
     pe_plugin.ShadowProvider.retire(mut e.vsm, mut d)
     // #endif pe-vsm
+    // #if pe-ray-tracing
+    pe_plugin.LightingExtension.retire(mut e.ray_tracing, mut d)
+    // #endif pe-ray-tracing
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -636,10 +642,110 @@ fn DesktopEffects.draw_picture(
     e.vsm.prepare_from_painter(mut k.dev, mut painter, picture)
     if e.vsm.enabled { e.active = true }
     // #endif pe-vsm
+    // #if pe-ray-tracing
+    e.ray_tracing.prepare_from_painter(mut k.dev, mut painter, picture) catch {
+        _ => return .Err("ray-tracing prepare failed")
+    }
+    if e.ray_tracing.is_any_enabled() { e.active = true }
+    // #endif pe-ray-tracing
     // #if pe-atmosphere
     painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
     // #endif pe-atmosphere
     if !e.active { return painter.next(mut k, picture, onset) }
+    // #if pe-ray-tracing
+    if e.ray_tracing.is_any_enabled() {
+        // #if pe-vsm
+        if e.vsm.enabled {
+            // #if pe-photoreal
+            if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+                let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+                let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+                let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+                let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+                let ext = pe_plugin.RenderExtensionBundle {
+                    upscaler: pe_plugin.NoUpscaler {}
+                    shadow: move vsm_ext
+                    bloom: move bloom_ext
+                    subsurface: move sss_ext
+                    lighting: move rt_ext
+                }
+                let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                    { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                        e.encode(point, ctx, mut enc, mut d)
+                    },
+                    mut ext,
+                )
+                e.vsm = move ext.shadow
+                e.photoreal_bloom = move ext.bloom
+                e.photoreal_sss = move ext.subsurface
+                e.ray_tracing = move ext.lighting
+                let sent_ext = sent_res?
+                e.check()?
+                return .Ok(sent_ext)
+            }
+            // #endif pe-photoreal
+            let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+            let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: move vsm_ext
+                bloom: pe_plugin.NoBloomExtension {}
+                subsurface: pe_plugin.NoSubsurfaceExtension {}
+                lighting: move rt_ext
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.vsm = move ext.shadow
+            e.ray_tracing = move ext.lighting
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-vsm
+        // #if pe-photoreal
+        if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+            let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+            let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+            let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: pe_plugin.NoShadowProvider {}
+                bloom: move bloom_ext
+                subsurface: move sss_ext
+                lighting: move rt_ext
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.photoreal_bloom = move ext.bloom
+            e.photoreal_sss = move ext.subsurface
+            e.ray_tracing = move ext.lighting
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-photoreal
+        let rt_ext = std.mem.replace(mut e.ray_tracing, pe_ray_tracing.RayTracingLightingExt.dormant())
+        let ext = pe_ray_tracing.ray_tracing_extensions(move rt_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.ray_tracing = move ext.lighting
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-ray-tracing
     // #if pe-vsm
     if e.vsm.enabled {
         // #if pe-photoreal

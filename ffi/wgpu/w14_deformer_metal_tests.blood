@@ -671,12 +671,12 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
         )?
         assert actor_tag != 0u32
 
-        // Pre-populate HWRT TLAS with one HwrtSkinnedCharacter matching `actor_tag` at world (0, 0, -4)
-        let mgr = pe_render.HwrtTlasManager.create(mut k, 16u32)?
-        let hwrt_rest = Vec.with_capacity<pe_render.HwrtRestVertexGpu>(rest_verts.len())
+        // Pre-populate HWRT TLAS in `pe_ray_tracing.RayTracingLightingExt` with one `HwrtSkinnedCharacter` matching `actor_tag` at world (0, 0, -4)
+        let mgr = pe_ray_tracing.HwrtTlasManager.create(mut k, 16u32)?
+        let hwrt_rest = Vec.with_capacity<pe_ray_tracing.HwrtRestVertexGpu>(rest_verts.len())
         for vi in 0u64..rest_verts.len() {
             let mv = rest_verts[vi]
-            hwrt_rest.push(pe_render.HwrtRestVertexGpu.new(
+            hwrt_rest.push(pe_ray_tracing.HwrtRestVertexGpu.new(
                 pe_math.Vec3.from_array(mv.pos),
                 pe_math.vec3(mv.normal[0u64].to_f32() / 127.0f32, mv.normal[1u64].to_f32() / 127.0f32, mv.normal[2u64].to_f32() / 127.0f32),
                 mv.uv,
@@ -684,20 +684,20 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
                 [mv.weights[0u64].to_f32() / 255.0f32, mv.weights[1u64].to_f32() / 255.0f32, mv.weights[2u64].to_f32() / 255.0f32, mv.weights[3u64].to_f32() / 255.0f32],
             ))
         }
-        let ch_idx = mgr.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
+        let ch_idx = mgr.add_skinned_character(mut k, pe_ray_tracing.HwrtSkinnedDesc {
             label: "w14_dq_hero_hwrt"
             custom_id: actor_tag
-            mask: pe_render.HWRT_MASK_SKINNED
+            mask: pe_ray_tracing.HWRT_MASK_SKINNED
             joint_count: 2u32
             world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
         }, hwrt_rest.view_of(), indices.view_of())?
         assert ch_idx == 0u32
-        let blas_id = mgr.skinned_characters[0u64].blas.id
-        let tlas_id = mgr.tlas.id
+        let blas2_id = mgr.skinned_characters[0u64].blas.id
+        let tlas2_id = mgr.tlas.id
 
-        // Prime scene_bvh_digest so Painter.record_w10_hwrt_tlas keeps our live HwrtTlasManager!
         t.extras.toggles.hwrt_tlas = true
-        t.extras.w10.hwrt_tlas = .Some(move mgr)
+        let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+        rt_ext.lighting.set_hwrt_tlas_override(mut k.dev, move mgr)
 
         // Opt the hero into `pe-deformer`
         let deformer = pe_deformer.DeformerHost.new()
@@ -711,59 +711,20 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
             rest_verts.view_of(),
         ) else { assert false; return }
 
-        // Frame 0: Rest pose DQ [identity, identity] -> VertexDeform writes SKIN_REPLACED bank,
-        // then Painter.record_w10_hwrt_tlas builds BLAS directly from that bank (`skin_dispatches == 0`!)
+        // Frame 1 (Rest pose): VertexDeform writes SKIN_REPLACED bank, then `RayTracingLightingExt.encode_accel_update`
+        // consumes `DeformerHost.collect_deformed_blas_views` & issues OP_BUILD_BLAS directly (`skin_dispatches == 0`)!
         let dq_id = pe_render.DualQuatGpu.identity()
-        let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
+        let .Ok(_) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
         let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
-        // Keep `hwrt_scene_digest` synchronized by computing it before draw (draw skips rebuild when digest matches)
-        let .Ok(f0) = t.next_deformed(
+        let blas_views1 = deformer.collect_deformed_blas_views(t.scene[0u64].living[0u64])
+        assert blas_views1.len() == 1u64
+        rt_ext.lighting.set_deformed_blas_views(blas_views1.view_of())
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let .Ok(f1) = t.next_deformed_with_extensions(
             mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
             { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
-            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
-                let ok = deformer.enqueue_vertex_jobs(mut liv, mut kp)
-                // Also bind our live HwrtTlasManager before record_w10_hwrt_tlas if Painter recreated it on frame 0
-                ok
-            },
-        ) else { assert false; return }
-        w14_send_checked(ctx, mut k.dev, "w14_test3_frame0_warmup")
-        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-        let _ = k.dev.complete_fence(f0)
-        k.sent(9999u64); k.finished(9999u64)
-
-        // Now attach our `HwrtSkinnedCharacter` manager matching the live `scene_bvh_digest` so Painter
-        // preserves it across Frame 1 (OP_BUILD_BLAS) and Frame 2 (OP_REFIT_BLAS)!
-        let mgr2 = pe_render.HwrtTlasManager.create(mut k, 16u32)?
-        let _ = mgr2.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
-            label: "w14_dq_hero_hwrt2"
-            custom_id: actor_tag
-            mask: pe_render.HWRT_MASK_SKINNED
-            joint_count: 2u32
-            world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
-        }, hwrt_rest.view_of(), indices.view_of())?
-        let blas2_id = mgr2.skinned_characters[0u64].blas.id
-        let tlas2_id = mgr2.tlas.id
-        if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(old_m) {
-            let re = pe_gpu_abi.CommandEncoder.new()
-            old_m.release(mut k, mut re)
-            let rf = k.submit(re)?
-            w14_send_checked(ctx, mut k.dev, "w14_test3_release_warmup_mgr")
-            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-            let _ = k.dev.complete_fence(rf)
-            k.sent(9999u64); k.finished(9999u64)
-        }
-        t.extras.w10.hwrt_tlas = .Some(move mgr2)
-        t.extras.w10.hwrt_scene_digest = t.extras.w10.scene_bvh_digest
-        let _ = blas_id
-        let _ = tlas_id
-
-        // Frame 1 (Rest pose): OP_BUILD_BLAS directly from `LivingModels.motion_buffer()` (`skin_dispatches == 0`)!
-        let .Ok(_) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
-        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
-        let .Ok(f1) = t.next_deformed(
-            mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
-            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
             { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            mut rt_ext,
         ) else { assert false; return }
         w14_send_checked(ctx, mut k.dev, "w14_test3_hwrt_build")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
@@ -789,10 +750,15 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
         )
         let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_shift0, dq_shift1]) else { assert false; return }
         let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
-        let .Ok(f2) = t.next_deformed(
+        let blas_views2 = deformer.collect_deformed_blas_views(t.scene[0u64].living[0u64])
+        assert blas_views2.len() == 1u64
+        rt_ext.lighting.set_deformed_blas_views(blas_views2.view_of())
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let .Ok(f2) = t.next_deformed_with_extensions(
             mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
             { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
             { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            mut rt_ext,
         ) else { assert false; return }
         w14_send_checked(ctx, mut k.dev, "w14_test3_hwrt_refit")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
@@ -801,12 +767,12 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
 
         // Check HWRT counters: 0 skin_to_blas_verts dispatches, 2 external BLAS updates (1 build + 1 refit)!
         let (skin_disp, ext_upd, b_builds, b_refits) = (999u64, 0u64, 0u64, 0u64)
-        if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(m_chk) {
+        if std.mem.replace(mut rt_ext.lighting.hwrt_tlas, Option<pe_ray_tracing.HwrtTlasManager>.None) is .Some(m_chk) {
             skin_disp = m_chk.skinned_characters[0u64].skin_dispatches
             ext_upd = m_chk.skinned_characters[0u64].external_blas_updates
             b_builds = m_chk.skinned_characters[0u64].blas_builds
             b_refits = m_chk.skinned_characters[0u64].blas_refits
-            t.extras.w10.hwrt_tlas = .Some(move m_chk)
+            rt_ext.lighting.hwrt_tlas = .Some(move m_chk)
         }
         assert skin_disp == 0u64
         assert ext_upd == 2u64
@@ -827,6 +793,7 @@ test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REP
         assert hits2[1u64].hit == 1u32 && hits2[1u64].instance_custom == actor_tag
         assert std.f32.abs(hits2[1u64].t - 3.0f32) < 0.05f32
 
+        pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
         deformer.retire_all(mut k.dev)
         k.release_buffer(.Geometry, vb)
         k.release_buffer(.Geometry, ib)
@@ -996,10 +963,10 @@ test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on
             assert actor_tag != 0u32
             let vcount = rest_verts.len().to_u32()
 
-            let hwrt_rest = Vec.with_capacity<pe_render.HwrtRestVertexGpu>(rest_verts.len())
+            let hwrt_rest = Vec.with_capacity<pe_ray_tracing.HwrtRestVertexGpu>(rest_verts.len())
             for vi in 0u64..rest_verts.len() {
                 let mv = rest_verts[vi]
-                hwrt_rest.push(pe_render.HwrtRestVertexGpu.new(
+                hwrt_rest.push(pe_ray_tracing.HwrtRestVertexGpu.new(
                     pe_math.Vec3.from_array(mv.pos),
                     pe_math.vec3(mv.normal[0u64].to_f32() / 127.0f32, mv.normal[1u64].to_f32() / 127.0f32, mv.normal[2u64].to_f32() / 127.0f32),
                     mv.uv,
@@ -1025,51 +992,33 @@ test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on
             assert deformer.actor_corrective_buffer_count(slot) == 3u64
             assert deformer.actor_ml_buffer_count(slot) == 0u64
 
-            // Warmup frame 0 to prime scene_bvh_digest before attaching persistent HwrtTlasManager
-            t.extras.toggles.hwrt_tlas = true
-            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
-            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
-            let .Ok(fw) = t.next_deformed(
-                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
-                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
-                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
-            ) else { assert false; return }
-            w14_send_checked(ctx, mut k.dev, "w14_test5_warmup")
-            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-            let _ = k.dev.complete_fence(fw)
-            k.sent(9999u64); k.finished(9999u64)
-
-            let mgr = pe_render.HwrtTlasManager.create(mut k, 16u32)?
-            let _ = mgr.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
+            let mgr = pe_ray_tracing.HwrtTlasManager.create(mut k, 16u32)?
+            let _ = mgr.add_skinned_character(mut k, pe_ray_tracing.HwrtSkinnedDesc {
                 label: "w14_rbf_hero_hwrt"
                 custom_id: actor_tag
-                mask: pe_render.HWRT_MASK_SKINNED
+                mask: pe_ray_tracing.HWRT_MASK_SKINNED
                 joint_count: 2u32
                 world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
             }, hwrt_rest.view_of(), indices.view_of())?
             let blas_id = mgr.skinned_characters[0u64].blas.id
             let tlas_id = mgr.tlas.id
-            if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(old_m) {
-                let re = pe_gpu_abi.CommandEncoder.new()
-                old_m.release(mut k, mut re)
-                let rf = k.submit(re)?
-                w14_send_checked(ctx, mut k.dev, "w14_test5_release_warmup_mgr")
-                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
-                let _ = k.dev.complete_fence(rf)
-                k.sent(9999u64); k.finished(9999u64)
-            }
-            t.extras.w10.hwrt_tlas = .Some(move mgr)
-            t.extras.w10.hwrt_scene_digest = t.extras.w10.scene_bvh_digest
+            t.extras.toggles.hwrt_tlas = true
+            let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+            rt_ext.lighting.set_hwrt_tlas_override(mut k.dev, move mgr)
 
             // Frame 1 (Rest pose = 0 deg bend): RBF weight == 0.0, output matches pure DQ bit-for-bit!
             let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
             let w_rest = deformer.actor_corrective_weights(slot)
             assert w_rest.len() == 1u64 && w_rest[0u64] == 0.0f32
-            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
-            let .Ok(f1) = t.next_deformed(
-                mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            let bv1 = deformer.collect_deformed_blas_views(t.scene[0u64].living[0u64])
+            rt_ext.lighting.set_deformed_blas_views(bv1.view_of())
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+            let .Ok(f1) = t.next_deformed_with_extensions(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
                 { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
                 { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+                mut rt_ext,
             ) else { assert false; return }
             w14_send_checked(ctx, mut k.dev, "w14_test5_rest_pose")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
@@ -1107,10 +1056,14 @@ test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on
             let w_bent = deformer.actor_corrective_weights(slot)
             assert w_bent.len() == 1u64 && w_bent[0u64] > 0.9f32
             let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
-            let .Ok(f2) = t.next_deformed(
+            let bv2 = deformer.collect_deformed_blas_views(t.scene[0u64].living[0u64])
+            rt_ext.lighting.set_deformed_blas_views(bv2.view_of())
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+            let .Ok(f2) = t.next_deformed_with_extensions(
                 mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
                 { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
                 { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+                mut rt_ext,
             ) else { assert false; return }
             w14_send_checked(ctx, mut k.dev, "w14_test5_bent_90_rbf")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
@@ -1162,12 +1115,12 @@ test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on
 
             // Verify HWRT shared BLAS: 0 skin_to_blas_verts dispatches, 1 build + 1 refit!
             let (skin_disp, ext_upd, b_builds, b_refits) = (999u64, 0u64, 0u64, 0u64)
-            if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(m_chk) {
+            if std.mem.replace(mut rt_ext.lighting.hwrt_tlas, Option<pe_ray_tracing.HwrtTlasManager>.None) is .Some(m_chk) {
                 skin_disp = m_chk.skinned_characters[0u64].skin_dispatches
                 ext_upd = m_chk.skinned_characters[0u64].external_blas_updates
                 b_builds = m_chk.skinned_characters[0u64].blas_builds
                 b_refits = m_chk.skinned_characters[0u64].blas_refits
-                t.extras.w10.hwrt_tlas = .Some(move m_chk)
+                rt_ext.lighting.hwrt_tlas = .Some(move m_chk)
             }
             assert skin_disp == 0u64 && ext_upd == 2u64 && b_builds == 1u64 && b_refits == 1u64
             let (kb, bb, rb_cnt, ib_stat) = (0u32, 0u32, 0u32, 0u32)
@@ -1181,6 +1134,7 @@ test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on
             assert hits_bent[0u64].t < hits_rest[0u64].t - 0.55f32
             assert std.f32.abs(hits_bent[0u64].t - 2.385f32) < 0.05f32
 
+            pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
             deformer.retire_all(mut k.dev)
             k.release_buffer(.Geometry, vb)
             k.release_buffer(.Geometry, ib)

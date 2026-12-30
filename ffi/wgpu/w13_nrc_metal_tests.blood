@@ -261,7 +261,7 @@ priv fn w13_6_eval_mse_psnr(pred: [[f32; 4]], gt: [pe_math.Vec3], max_val: f64) 
 /// Builds a vivid Cornell-box triangle BVH2 + floor G-buffer specifically showcasing multi-bounce
 /// color bleeding: bright overhead white ceiling emitter, matte RED left wall, matte GREEN right
 /// wall, warm neutral back wall, and matte white floor (`width x height`).
-priv fn w13_6_build_cornell_colorbleed_scene(width: u32, height: u32) -> (pe_render.GiPtBvh, Vec<pe_render.GiPtSurfaceGpu>, pe_math.Vec3) {
+priv fn w13_6_build_cornell_colorbleed_scene(width: u32, height: u32) -> (pe_render.GiPtBvh, Vec<pe_ray_tracing.GiPtSurfaceGpu>, pe_math.Vec3) {
     let mats: [pe_render.GiPtMaterialGpu; 6] = [
         // 0: Matte white floor
         pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
@@ -302,7 +302,7 @@ priv fn w13_6_build_cornell_colorbleed_scene(width: u32, height: u32) -> (pe_ren
 
     let bvh = pe_render.GiPtBvh.build(tris.view_of(), mats)
     let eye = pe_math.vec3(0.0f32, 2.2f32, 1.9f32)
-    let gbuf = Vec.with_capacity<pe_render.GiPtSurfaceGpu>((width * height).to_u64())
+    let gbuf = Vec.with_capacity<pe_ray_tracing.GiPtSurfaceGpu>((width * height).to_u64())
     for py in 0u32..height {
         let fv = (py.to_f32() + 0.5f32) / height.to_f32()
         let wz = -1.75f32 + fv * 3.5f32
@@ -311,7 +311,7 @@ priv fn w13_6_build_cornell_colorbleed_scene(width: u32, height: u32) -> (pe_ren
             let wx = -1.85f32 + fu * 3.7f32
             let pos = pe_math.vec3(wx, 0.0f32, wz)
             let depth = pos.sub(eye).length()
-            gbuf.push(pe_render.GiPtSurfaceGpu.new(
+            gbuf.push(pe_ray_tracing.GiPtSurfaceGpu.new(
                 pos, depth, pe_math.Vec3.unit_y(), 0.85f32,
                 pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.0f32, fu, fv, 1u32, 0u32,
             ))
@@ -332,7 +332,7 @@ test "W13-NRC-METAL-1: Online GPU hash-grid + MLP training converges (>10x MSE d
         assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
 
         let k = pe_render.Keeper.new(128u32, 64u32, 256u64 << 20u64)
-        let cfg = pe_render.NrcConfig {
+        let cfg = pe_ray_tracing.NrcConfig {
             world_min: [-2.2f32, -0.2f32, -2.2f32]
             world_max: [2.2f32, 3.2f32, 2.2f32]
             learning_rate: 0.015f32
@@ -342,15 +342,15 @@ test "W13-NRC-METAL-1: Online GPU hash-grid + MLP training converges (>10x MSE d
             train_steps_per_frame: 2u32
             quick_adapt_frames: 6u32
             use_relative_l2: true
-            ..pe_render.NrcConfig {}
+            ..pe_ray_tracing.NrcConfig {}
         }
-        let stage = pe_render.NeuralRadianceCacheStage.create(mut k, cfg)?
+        let stage = pe_ray_tracing.NeuralRadianceCacheStage.create(mut k, cfg)?
         let mark_mod = k.dev.create_shader_module("w13_present_mark", W13_PRESENT_MARKER_WGSL)?
         let mark_pipe = k.dev.create_compute_pipeline(0u32, mark_mod, "main", false)?
 
         // Held-out 1024-point evaluation grid across all 4 Cornell-box surfaces (16x16 per surface)
         let n_eval = 1024u32
-        let eval_queries = Vec.with_capacity<pe_render.NrcQueryGpu>(n_eval.to_u64())
+        let eval_queries = Vec.with_capacity<pe_ray_tracing.NrcQueryGpu>(n_eval.to_u64())
         let eval_gt = Vec.with_capacity<pe_math.Vec3>(n_eval.to_u64())
         for sid in 0u32..4u32 {
             for gy in 0u32..16u32 {
@@ -358,18 +358,18 @@ test "W13-NRC-METAL-1: Online GPU hash-grid + MLP training converges (>10x MSE d
                     let u = (gx.to_f32() + 0.5f32) / 16.0f32
                     let v = (gy.to_f32() + 0.5f32) / 16.0f32
                     let (pos, norm, wo, rough, alb, rad) = w13_6_cornell_field_sample(sid, u, v, false)
-                    eval_queries.push(pe_render.NrcQueryGpu.new(pos, norm, wo, rough, alb))
+                    eval_queries.push(pe_ray_tracing.NrcQueryGpu.new(pos, norm, wo, rough, alb))
                     eval_gt.push(rad)
                 }
             }
         }
 
-        let q_bytes = n_eval.to_u64() * std.GpuLayout.gpu_size<pe_render.NrcQueryGpu>()
+        let q_bytes = n_eval.to_u64() * std.GpuLayout.gpu_size<pe_ray_tracing.NrcQueryGpu>()
         let out_bytes = n_eval.to_u64() * 16u64
         let q_buf = k.buffer(.Rest, "nrc eval queries", q_bytes, gpu.BUF_STORAGE)?
         let out_buf = k.buffer(.Rest, "nrc eval out", out_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
         let stg_buf = k.buffer(.Rest, "nrc eval staging", out_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
-        let qb = std.pod.slice_to_bytes<pe_render.NrcQueryGpu>(eval_queries.view_of())
+        let qb = std.pod.slice_to_bytes<pe_ray_tracing.NrcQueryGpu>(eval_queries.view_of())
         k.dev.queue_write_buffer(q_buf, 0u32, qb.view_of())?
 
         // Helper: run GPU inference on held-out eval set and measure MSE & PSNR
@@ -399,14 +399,14 @@ test "W13-NRC-METAL-1: Online GPU hash-grid + MLP training converges (>10x MSE d
         // Online GPU training for 40 frames (2048 stochastic Cornell-box records/frame, 4 Adam steps/frame!)
         let n_train = 2048u32
         for fi in 1u32..41u32 {
-            let recs = Vec.with_capacity<pe_render.NrcTrainRecordGpu>(n_train.to_u64())
+            let recs = Vec.with_capacity<pe_ray_tracing.NrcTrainRecordGpu>(n_train.to_u64())
             let rng = fi.wrapping_mul(0x9e37_79b9u32) ^ 0x51a7_3311u32
             for si in 0u32..n_train {
                 let sid = si & 3u32
                 let u = w13_6_pcg(mut rng)
                 let v = w13_6_pcg(mut rng)
                 let (pos, norm, wo, rough, alb, rad) = w13_6_cornell_field_sample(sid, u, v, false)
-                recs.push(pe_render.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
+                recs.push(pe_ray_tracing.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
             }
             let uploaded = stage.upload_train_records(mut k.dev, recs.view_of())?
             assert uploaded == n_train
@@ -414,7 +414,7 @@ test "W13-NRC-METAL-1: Online GPU hash-grid + MLP training converges (>10x MSE d
             let enc = pe_gpu_abi.CommandEncoder.new()
             stage.record_train_step(
                 mut k.dev, mut enc,
-                pe_render.NrcTrainStepOpts { record_count: uploaded, use_gpu_counter: false },
+                pe_ray_tracing.NrcTrainStepOpts { record_count: uploaded, use_gpu_counter: false },
             )?
             let do_eval = fi == 5u32 || fi == 10u32 || fi == 20u32 || fi == 40u32
             stage.record_infer_batch(mut k, mut enc, q_buf, out_buf, n_eval)?
@@ -506,8 +506,8 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
         let rad_bytes = n_px * 16u64
         let (bvh, gbuf, eye) = w13_6_build_cornell_colorbleed_scene(w, h)
         let sun = pe_math.Vec3.unit_y()
-        let gi_cfg = pe_render.RestirGiPtConfig {
-            m_max: pe_render.RESTIR_GI_MAX_M
+        let gi_cfg = pe_ray_tracing.RestirGiPtConfig {
+            m_max: pe_ray_tracing.RESTIR_GI_MAX_M
             spatial_neighbors: 4u32
             spatial_radius_px: 5.0f32
             max_bounces: 1u32
@@ -515,14 +515,14 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
         }
 
         let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
-        let gi_pipes = pe_render.RestirGiPipelines.new(mut k.dev)?
-        let gi_res = pe_render.RestirGiGpuResources.new(
+        let gi_pipes = pe_ray_tracing.RestirGiPipelines.new(mut k.dev)?
+        let gi_res = pe_ray_tracing.RestirGiGpuResources.new(
             mut k, gi_pipes, w, h,
             bvh.tris.len().to_u32(), bvh.nodes.len().to_u32(), bvh.materials.len().to_u32(),
         )?
         gi_res.upload_scene(mut k.dev, bvh)?
 
-        let bridge = pe_render.RestirGiPtLiveBridge.create(mut k, w, h)?
+        let bridge = pe_ray_tracing.RestirGiPtLiveBridge.create(mut k, w, h)?
         assert !bridge.nrc_enabled()
         assert bridge.nrc_stats() is .None
         let bytes_without_nrc = k.total()
@@ -535,7 +535,7 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
         // Phase A: 1-Bounce Baseline (NRC OFF) over 20 frames -> readback frame 20
         for fi in 0u32..20u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh.tris.len().to_u32(), bvh.nodes.len().to_u32(), bvh.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
             )
@@ -555,7 +555,7 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
         let _ = w13_6_drain_stage_intervals(ctx)
 
         // Phase B: Enable NRC on RestirGiPtLiveBridge and run 20 live frames on real Metal!
-        let nrc_cfg = pe_render.NrcConfig {
+        let nrc_cfg = pe_ray_tracing.NrcConfig {
             world_min: [-2.2f32, -0.2f32, -2.2f32]
             world_max: [2.2f32, 3.2f32, 2.2f32]
             learning_rate: 0.015f32
@@ -565,7 +565,7 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
             train_steps_per_frame: 2u32
             quick_adapt_frames: 6u32
             use_relative_l2: true
-            ..pe_render.NrcConfig {}
+            ..pe_ray_tracing.NrcConfig {}
         }
         bridge.enable_nrc(mut k, nrc_cfg)?
         assert bridge.nrc_enabled()
@@ -578,7 +578,7 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
 
         for fi in 0u32..20u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh.tris.len().to_u32(), bvh.nodes.len().to_u32(), bvh.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
             )
@@ -589,7 +589,7 @@ test "W13-NRC-METAL-2: Live RestirGiPt + NRC produces multi-bounce GI pixel delt
             bridge.encode_resolve_tex_svgf(
                 mut k, mut enc, gi_res.radiance_buf,
                 bridge.dummy_f32_view, bridge.dummy_f32_view, gi_res.gbuf_a, gi_res.gbuf_b,
-                slot, pe_render.GiPtResolveOpts { use_svgf: false, reset: fi == 0u32 },
+                slot, pe_ray_tracing.GiPtResolveOpts { use_svgf: false, reset: fi == 0u32 },
             )?
             w13_6_record_frame_marker(mut enc, mark_pipe)
             if fi == 19u32 {
@@ -727,7 +727,7 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
         defer { WgpuRaw.context_destroy(ctx) }
 
         let k = pe_render.Keeper.new(64u32, 32u32, 256u64 << 20u64)
-        let cfg = pe_render.NrcConfig {
+        let cfg = pe_ray_tracing.NrcConfig {
             world_min: [-2.2f32, -0.2f32, -2.2f32]
             world_max: [2.2f32, 3.2f32, 2.2f32]
             learning_rate: 0.012f32
@@ -737,13 +737,13 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
             train_steps_per_frame: 4u32
             quick_adapt_frames: 6u32
             use_relative_l2: true
-            ..pe_render.NrcConfig {}
+            ..pe_ray_tracing.NrcConfig {}
         }
-        let stage = pe_render.NeuralRadianceCacheStage.create(mut k, cfg)?
+        let stage = pe_ray_tracing.NeuralRadianceCacheStage.create(mut k, cfg)?
 
         // Part A: Exact 1:1 CPU vs Apple M2 Max Metal GPU forward inference parity!
         let n_eval = 256u32
-        let queries = Vec.with_capacity<pe_render.NrcQueryGpu>(n_eval.to_u64())
+        let queries = Vec.with_capacity<pe_ray_tracing.NrcQueryGpu>(n_eval.to_u64())
         let gt_swapped = Vec.with_capacity<pe_math.Vec3>(n_eval.to_u64())
         for sid in 0u32..4u32 {
             for gy in 0u32..8u32 {
@@ -751,18 +751,18 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
                     let u = (gx.to_f32() + 0.5f32) / 8.0f32
                     let v = (gy.to_f32() + 0.5f32) / 8.0f32
                     let (pos, norm, wo, rough, alb, rad_sw) = w13_6_cornell_field_sample(sid, u, v, true)
-                    queries.push(pe_render.NrcQueryGpu.new(pos, norm, wo, rough, alb))
+                    queries.push(pe_ray_tracing.NrcQueryGpu.new(pos, norm, wo, rough, alb))
                     gt_swapped.push(rad_sw)
                 }
             }
         }
-        let init_w = pe_render.nrc_build_initial_weights(cfg.seed)
-        let q_bytes = n_eval.to_u64() * std.GpuLayout.gpu_size<pe_render.NrcQueryGpu>()
+        let init_w = pe_ray_tracing.nrc_build_initial_weights(cfg.seed)
+        let q_bytes = n_eval.to_u64() * std.GpuLayout.gpu_size<pe_ray_tracing.NrcQueryGpu>()
         let out_bytes = n_eval.to_u64() * 16u64
         let q_buf = k.buffer(.Rest, "nrc parity q", q_bytes, gpu.BUF_STORAGE)?
         let out_buf = k.buffer(.Rest, "nrc parity out", out_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
         let stg_buf = k.buffer(.Rest, "nrc parity stg", out_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
-        let qb = std.pod.slice_to_bytes<pe_render.NrcQueryGpu>(queries.view_of())
+        let qb = std.pod.slice_to_bytes<pe_ray_tracing.NrcQueryGpu>(queries.view_of())
         k.dev.queue_write_buffer(q_buf, 0u32, qb.view_of())?
 
         let enc_p = pe_gpu_abi.CommandEncoder.new()
@@ -776,7 +776,7 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
 
         let max_parity_err = 0.0f32
         for i in 0u64..n_eval.to_u64() {
-            let cpu_r = pe_render.nrc_infer_cpu(init_w.view_of(), cfg, queries[i])
+            let cpu_r = pe_ray_tracing.nrc_infer_cpu(init_w.view_of(), cfg, queries[i])
             let gp = gpu_p[i]
             let err = pe_math.f32_max(
                 std.f32.abs(cpu_r.x - gp[0u64]),
@@ -788,15 +788,15 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
 
         // Part B: Train 15 frames on original lighting -> trigger quick-adapt + lighting flip -> recover in 15 frames!
         for fi in 0u32..15u32 {
-            let recs = Vec.with_capacity<pe_render.NrcTrainRecordGpu>(1024u64)
+            let recs = Vec.with_capacity<pe_ray_tracing.NrcTrainRecordGpu>(1024u64)
             let rng = (fi + 1u32).wrapping_mul(0x85eb_ca6bu32)
             for si in 0u32..1024u32 {
                 let (pos, norm, wo, rough, alb, rad) = w13_6_cornell_field_sample(si & 3u32, w13_6_pcg(mut rng), w13_6_pcg(mut rng), false)
-                recs.push(pe_render.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
+                recs.push(pe_ray_tracing.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
             }
             let up = stage.upload_train_records(mut k.dev, recs.view_of())?
             let enc = pe_gpu_abi.CommandEncoder.new()
-            stage.record_train_step(mut k.dev, mut enc, pe_render.NrcTrainStepOpts { record_count: up, use_gpu_counter: false })?
+            stage.record_train_step(mut k.dev, mut enc, pe_ray_tracing.NrcTrainStepOpts { record_count: up, use_gpu_counter: false })?
             let f = k.submit(enc)?
             w13_6_send_checked(ctx, mut k.dev, "w13_pre_flip_${fi}")
             assert k.dev.complete_fence(f)
@@ -817,15 +817,15 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
         // Trigger quick-adapt & train 15 frames on flipped lighting
         stage.trigger_quick_adapt(8u32)
         for fi in 0u32..15u32 {
-            let recs = Vec.with_capacity<pe_render.NrcTrainRecordGpu>(1024u64)
+            let recs = Vec.with_capacity<pe_ray_tracing.NrcTrainRecordGpu>(1024u64)
             let rng = (fi + 101u32).wrapping_mul(0xc2b2_ae35u32)
             for si in 0u32..1024u32 {
                 let (pos, norm, wo, rough, alb, rad) = w13_6_cornell_field_sample(si & 3u32, w13_6_pcg(mut rng), w13_6_pcg(mut rng), true)
-                recs.push(pe_render.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
+                recs.push(pe_ray_tracing.NrcTrainRecordGpu.new(pos, norm, wo, rough, alb, rad))
             }
             let up = stage.upload_train_records(mut k.dev, recs.view_of())?
             let enc = pe_gpu_abi.CommandEncoder.new()
-            stage.record_train_step(mut k.dev, mut enc, pe_render.NrcTrainStepOpts { record_count: up, use_gpu_counter: false })?
+            stage.record_train_step(mut k.dev, mut enc, pe_ray_tracing.NrcTrainStepOpts { record_count: up, use_gpu_counter: false })?
             let f = k.submit(enc)?
             w13_6_send_checked(ctx, mut k.dev, "w13_post_flip_${fi}")
             assert k.dev.complete_fence(f)
@@ -856,20 +856,20 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
         // Part C: ReSTIR PT + NRC (`encode_nrc_pt_step`) over 4 frames on real Metal with 0 leaks!
         let (pw, ph) = (64u32, 32u32)
         let (bvh, gbuf, eye) = w13_6_build_cornell_colorbleed_scene(pw, ph)
-        let pt_pipes = pe_render.RestirPtPipelines.new(mut k.dev)?
-        let pt_res = pe_render.RestirPtGpuResources.new(
+        let pt_pipes = pe_ray_tracing.RestirPtPipelines.new(mut k.dev)?
+        let pt_res = pe_ray_tracing.RestirPtGpuResources.new(
             mut k, pt_pipes, pw, ph,
             bvh.tris.len().to_u32(), bvh.nodes.len().to_u32(), bvh.materials.len().to_u32(),
         )?
         pt_res.upload_scene(mut k.dev, bvh)?
-        let pt_bridge = pe_render.RestirGiPtLiveBridge.create(mut k, pw, ph)?
+        let pt_bridge = pe_ray_tracing.RestirGiPtLiveBridge.create(mut k, pw, ph)?
         pt_bridge.enable_nrc(mut k, cfg)?
         assert pt_bridge.nrc_enabled()
         for fi in 0u32..4u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 pw, ph, bvh.tris.len().to_u32(), bvh.nodes.len().to_u32(), bvh.materials.len().to_u32(),
-                eye, pe_math.Vec3.unit_y(), 0.0f32, pe_render.RestirGiPtConfig { max_bounces: 2u32 },
+                eye, pe_math.Vec3.unit_y(), 0.0f32, pe_ray_tracing.RestirGiPtConfig { max_bounces: 2u32 },
                 fi, fi == 0u32, 1u32, 0u32,
             )
             pt_res.upload_frame(mut k.dev, p, gbuf.view_of(), slot)?
@@ -908,7 +908,7 @@ priv fn w13_6_build_cornell_scaled(
     height: u32,
     emit_scale: f32,
     open_ceiling: bool,
-) -> (pe_render.GiPtBvh, Vec<pe_render.GiPtSurfaceGpu>, pe_math.Vec3) {
+) -> (pe_render.GiPtBvh, Vec<pe_ray_tracing.GiPtSurfaceGpu>, pe_math.Vec3) {
     let mats: [pe_render.GiPtMaterialGpu; 6] = [
         pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
         pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.78f32, 0.78f32, 0.78f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
@@ -949,7 +949,7 @@ priv fn w13_6_build_cornell_scaled(
 
     let bvh = pe_render.GiPtBvh.build(tris.view_of(), mats)
     let eye = pe_math.vec3(0.0f32, 2.2f32, 1.9f32)
-    let gbuf = Vec.with_capacity<pe_render.GiPtSurfaceGpu>((width * height).to_u64())
+    let gbuf = Vec.with_capacity<pe_ray_tracing.GiPtSurfaceGpu>((width * height).to_u64())
     for py in 0u32..height {
         let fv = (py.to_f32() + 0.5f32) / height.to_f32()
         let wz = -1.75f32 + fv * 3.5f32
@@ -958,7 +958,7 @@ priv fn w13_6_build_cornell_scaled(
             let wx = -1.85f32 + fu * 3.7f32
             let pos = pe_math.vec3(wx, 0.0f32, wz)
             let depth = pos.sub(eye).length()
-            gbuf.push(pe_render.GiPtSurfaceGpu.new(
+            gbuf.push(pe_ray_tracing.GiPtSurfaceGpu.new(
                 pos, depth, pe_math.Vec3.unit_y(), 0.85f32,
                 pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.0f32, fu, fv, 1u32, 0u32,
             ))
@@ -1000,13 +1000,13 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         let (bvh_dark, _, _) = w13_6_build_cornell_scaled(w, h, 0.0f32, false)
         let (bvh_sky, _, _) = w13_6_build_cornell_scaled(w, h, 0.0f32, true)
 
-        let gi_pipes = pe_render.RestirGiPipelines.new(mut k.dev)?
-        let gi_res = pe_render.RestirGiGpuResources.new(
+        let gi_pipes = pe_ray_tracing.RestirGiPipelines.new(mut k.dev)?
+        let gi_res = pe_ray_tracing.RestirGiGpuResources.new(
             mut k, gi_pipes, w, h,
             bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
         )?
-        let bridge = pe_render.RestirGiPtLiveBridge.create(mut k, w, h)?
-        let nrc_cfg = pe_render.NrcConfig {
+        let bridge = pe_ray_tracing.RestirGiPtLiveBridge.create(mut k, w, h)?
+        let nrc_cfg = pe_ray_tracing.NrcConfig {
             world_min: [-2.2f32, -0.2f32, -2.2f32]
             world_max: [2.2f32, 3.2f32, 2.2f32]
             learning_rate: 0.018f32
@@ -1016,13 +1016,13 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
             train_steps_per_frame: 2u32
             quick_adapt_frames: 4u32
             use_relative_l2: true
-            ..pe_render.NrcConfig {}
+            ..pe_ray_tracing.NrcConfig {}
         }
         bridge.enable_nrc(mut k, nrc_cfg)?
         let stg_rad = k.buffer(.Rest, "w13b4 stg rad", rad_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
 
-        let gi_cfg = pe_render.RestirGiPtConfig {
-            m_max: pe_render.RESTIR_GI_MAX_M
+        let gi_cfg = pe_ray_tracing.RestirGiPtConfig {
+            m_max: pe_ray_tracing.RESTIR_GI_MAX_M
             spatial_neighbors: 4u32
             spatial_radius_px: 5.0f32
             max_bounces: 1u32
@@ -1038,7 +1038,7 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         gi_res.upload_scene(mut k.dev, bvh_100)?
         for fi in 0u32..16u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
             )
@@ -1063,7 +1063,7 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         gi_res.upload_scene(mut k.dev, bvh_10)?
         for fi in 16u32..48u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh_10.tris.len().to_u32(), bvh_10.nodes.len().to_u32(), bvh_10.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, false, 1u32, 0u32,
             )
@@ -1091,14 +1091,14 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         // ===================================================================
         gi_res.upload_scene(mut k.dev, bvh_dark)?
         bridge.reset_nrc(mut k)?
-        let lamp = pe_render.RestirLight.point(
+        let lamp = pe_ray_tracing.RestirLight.point(
             pe_math.vec3(0.0f32, 2.55f32, 0.0f32), 14.0f32,
             pe_math.vec3(45.0f32, 42.0f32, 36.0f32), true,
         )
         bridge.update_nrc_lights(mut k, [lamp])?
         for fi in 0u32..18u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh_dark.tris.len().to_u32(), bvh_dark.nodes.len().to_u32(), bvh_dark.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
             )
@@ -1115,30 +1115,30 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         // Both are directly illuminated by the analytical overhead lamp; proves primary hits are NOT
         // dragged down by conflicting indirect-only `xv` training targets!
         let n_probe = 64u32
-        let probes = Vec.with_capacity<pe_render.NrcQueryGpu>(n_probe.to_u64())
+        let probes = Vec.with_capacity<pe_ray_tracing.NrcQueryGpu>(n_probe.to_u64())
         for i in 0u32..32u32 {
             let fx = -0.9f32 + (i % 8u32).to_f32() * 0.25f32
             let fz = -0.6f32 + (i / 8u32).to_f32() * 0.40f32
             let pos = pe_math.vec3(fx, 0.01f32, fz)
             let wo = eye.sub(pos).normalize()
-            probes.push(pe_render.NrcQueryGpu.new(pos, pe_math.Vec3.unit_y(), wo, 0.85f32, pe_math.vec3(0.82f32, 0.82f32, 0.82f32)))
+            probes.push(pe_ray_tracing.NrcQueryGpu.new(pos, pe_math.Vec3.unit_y(), wo, 0.85f32, pe_math.vec3(0.82f32, 0.82f32, 0.82f32)))
         }
         for i in 0u32..32u32 {
             let fx = -0.9f32 + (i % 8u32).to_f32() * 0.25f32
             let fy = 0.8f32 + (i / 8u32).to_f32() * 0.45f32
             let pos = pe_math.vec3(fx, fy, -1.98f32)
             let wo = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
-            probes.push(pe_render.NrcQueryGpu.new(pos, pe_math.vec3(0.0f32, 0.0f32, 1.0f32), wo, 0.85f32, pe_math.vec3(0.82f32, 0.78f32, 0.70f32)))
+            probes.push(pe_ray_tracing.NrcQueryGpu.new(pos, pe_math.vec3(0.0f32, 0.0f32, 1.0f32), wo, 0.85f32, pe_math.vec3(0.82f32, 0.78f32, 0.70f32)))
         }
-        let pq_bytes = n_probe.to_u64() * std.GpuLayout.gpu_size<pe_render.NrcQueryGpu>()
+        let pq_bytes = n_probe.to_u64() * std.GpuLayout.gpu_size<pe_ray_tracing.NrcQueryGpu>()
         let po_bytes = n_probe.to_u64() * 16u64
         let pq_buf = k.buffer(.Rest, "w13b4 probe q", pq_bytes, gpu.BUF_STORAGE)?
         let po_buf = k.buffer(.Rest, "w13b4 probe out", po_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
         let ps_buf = k.buffer(.Rest, "w13b4 probe stg", po_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
-        let pqb = std.pod.slice_to_bytes<pe_render.NrcQueryGpu>(probes.view_of())
+        let pqb = std.pod.slice_to_bytes<pe_ray_tracing.NrcQueryGpu>(probes.view_of())
         k.dev.queue_write_buffer(pq_buf, 0u32, pqb.view_of())?
 
-        if std.mem.replace(mut bridge.nrc, Option<pe_render.NeuralRadianceCacheStage>.None) is .Some(st_in) {
+        if std.mem.replace(mut bridge.nrc, Option<pe_ray_tracing.NeuralRadianceCacheStage>.None) is .Some(st_in) {
             let st = move st_in
             let enc_pr = pe_gpu_abi.CommandEncoder.new()
             let ir = try st.record_infer_batch(mut k, mut enc_pr, pq_buf, po_buf, n_probe)
@@ -1170,7 +1170,7 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         bridge.reset_nrc(mut k)?
         for fi in 0u32..14u32 {
             let slot = fi & 1u32
-            let p = pe_render.gipt_make_params(
+            let p = pe_ray_tracing.gipt_make_params(
                 w, h, bvh_sky.tris.len().to_u32(), bvh_sky.nodes.len().to_u32(), bvh_sky.materials.len().to_u32(),
                 eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
             )
@@ -1197,16 +1197,16 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
         // ===================================================================
         bridge.clear_nrc_sky_color()
         bridge.reset_nrc(mut k)?
-        let pt_pipes = pe_render.RestirPtPipelines.new(mut k.dev)?
-        let pt_res = pe_render.RestirPtGpuResources.new(
+        let pt_pipes = pe_ray_tracing.RestirPtPipelines.new(mut k.dev)?
+        let pt_res = pe_ray_tracing.RestirPtGpuResources.new(
             mut k, pt_pipes, w, h,
             bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
         )?
         pt_res.upload_scene(mut k.dev, bvh_100)?
 
         // 1. 64-SPP 6-bounce ground-truth reference (`restir_pt_reference`)
-        let pt_gt_cfg = pe_render.RestirGiPtConfig { max_bounces: 6u32, ..pe_render.RestirGiPtConfig {} }
-        let p_gt = pe_render.gipt_make_params(
+        let pt_gt_cfg = pe_ray_tracing.RestirGiPtConfig { max_bounces: 6u32, ..pe_ray_tracing.RestirGiPtConfig {} }
+        let p_gt = pe_ray_tracing.gipt_make_params(
             w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
             eye, sun, 0.0f32, pt_gt_cfg, 0u32, true, 64u32, 0u32,
         )
@@ -1224,11 +1224,11 @@ test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/se
 
         // 2. 16 frames of ReSTIR PT (`max_bounces = 3`) + NRC (`encode_nrc_pt_step`)
         // Read back BOTH 3-bounce `pt_res.radiance_buf` AND combined `bridge.nrc_radiance_buffer()`!
-        let pt_3b_cfg = pe_render.RestirGiPtConfig { max_bounces: 3u32, ..pe_render.RestirGiPtConfig {} }
+        let pt_3b_cfg = pe_ray_tracing.RestirGiPtConfig { max_bounces: 3u32, ..pe_ray_tracing.RestirGiPtConfig {} }
         let stg_pt_base = k.buffer(.Rest, "w13b4 stg pt base", rad_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
         for fi in 0u32..16u32 {
             let slot = fi & 1u32
-            let p_pt = pe_render.gipt_make_params(
+            let p_pt = pe_ray_tracing.gipt_make_params(
                 w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
                 eye, sun, 0.0f32, pt_3b_cfg, fi, fi == 0u32, 1u32, 0u32,
             )

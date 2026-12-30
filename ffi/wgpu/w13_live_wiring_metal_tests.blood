@@ -342,14 +342,21 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         let t = pe_render.Painter.new(mut k, p, opts)?
         let atmo = pe_atmosphere.AtmospherePresentation {}
         let photo = pe_photoreal.PhotorealRenderState.dormant()
-        let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
+        let ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_plugin.NoUpscaler {}
+            shadow: pe_plugin.NoShadowProvider {}
+            bloom: pe_photoreal.PhotorealBloomExt.from_toggles(t.render_toggles())
+            subsurface: pe_photoreal.PhotorealSubsurfaceExt.from_toggles(t.render_toggles())
+            lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
+        }
         assert !t.has_w13_resources()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
         w13w_send_checked(ctx, mut k.dev, "w13w_default_open")
 
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let ff = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
@@ -364,12 +371,12 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         assert k.dev.complete_fence(ff)
 
         // Strictly ZERO W13 GPU stages allocated or run when all toggles are default false!
-        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert t.ext_mask == pe_plugin.EXT_NONE
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
         assert !photo.uses_rvt() && !atmo.uses_weather_surface() && !ext.subsurface.uses_sss_profiles()
-        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !t.uses_nanite_tessellation() && !t.uses_neural_radiance_cache()
+        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !t.uses_nanite_tessellation() && !ext.lighting.uses_neural_radiance_cache()
 
         photo.retire(mut k.dev)
         pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
@@ -868,37 +875,46 @@ test "W13-WIRE-1-METAL-5: game.json restirGiPt:true + neuralRadianceCache:true t
         let baseline = k.dev.leases.live_count()
         let p = w13w_build_scene(w, h, 0.0f32, pe_math.vec3(6.0f32, 4.0f32, 2.0f32), 0u32)?
         let t = pe_render.Painter.new(mut k, p, opts)?
+        let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
         w13w_send_checked(ctx, mut k.dev, "w13w_nrc_open")
 
         // 2 frames in ReSTIR GI + NRC mode
         for fi in 0u32..2u32 {
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false })?
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false }, mut rt_ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_nrc_gi_${fi}")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
         }
-        assert t.uses_restir_gi_pt() && t.nrc_enabled() && t.uses_neural_radiance_cache()
-        let .Some(st_gi) = t.nrc_stats() else { assert false; return }
+        assert t.uses_ext_lighting() && rt_ext.lighting.uses_restir_gi_pt() && rt_ext.lighting.has_neural_radiance_cache() && rt_ext.lighting.uses_neural_radiance_cache()
+        let .Some(st_gi) = rt_ext.lighting.nrc_stats() else { assert false; return }
         assert st_gi.enabled && st_gi.frame_index == 2u32 && st_gi.adam_steps >= 4u32
 
         // Switch to ReSTIR PT + NRC mode and verify PT NRC path executes cleanly too!
-        t.set_restir_pt_mode(mut k, true)
-        let f_pt = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+        rt_ext.lighting.set_restir_pt_mode(mut k.dev, true)
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let f_pt = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false }, mut rt_ext)?
         w13w_send_checked(ctx, mut k.dev, "w13w_nrc_pt")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f_pt)
-        assert t.nrc_enabled() && t.uses_neural_radiance_cache()
-        let .Some(st_pt) = t.nrc_stats() else { assert false; return }
+        assert rt_ext.lighting.has_neural_radiance_cache() && rt_ext.lighting.uses_neural_radiance_cache()
+        let .Some(st_pt) = rt_ext.lighting.nrc_stats() else { assert false; return }
         assert st_pt.enabled && st_pt.frame_index >= 1u32 && st_pt.adam_steps >= 2u32
 
         w13w_append_report("W13W_5_NRC_RESTIR | gi_frames=${st_gi.frame_index} gi_adam=${st_gi.adam_steps} pt_frames=${st_pt.frame_index} pt_adam=${st_pt.adam_steps} params=${st_pt.total_params} leaks=0")
 
-        // Dynamically disable NRC while keeping ReSTIR active -> nrc_enabled drops to false cleanly!
+        // Dynamically disable NRC while keeping ReSTIR active -> has_neural_radiance_cache drops to false cleanly!
         let tog_no_nrc = t.render_toggles()
         tog_no_nrc.neural_radiance_cache = false
         t.set_render_toggles(mut k, tog_no_nrc)?
-        assert !t.nrc_enabled()
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let f_no_nrc = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false }, mut rt_ext)?
+        w13w_send_checked(ctx, mut k.dev, "w13w_nrc_off")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        assert k.dev.complete_fence(f_no_nrc)
+        assert !rt_ext.lighting.has_neural_radiance_cache() && !rt_ext.lighting.uses_neural_radiance_cache()
 
+        pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_nrc")
     }
 }
@@ -922,13 +938,16 @@ test "W13-WIRE-1-METAL-6: game.json megaLights:true with EmissiveMeshCdf + analy
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_DARK)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
             w13w_send_checked(ctx, mut k.dev, "w13w_ml_dark_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut rt_ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_ml_dark_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert t.uses_mega_lights() && !t.mega_lights_emissive_cdf_active()
+            assert t.uses_ext_lighting() && rt_ext.lighting.uses_mega_lights() && !rt_ext.lighting.mega_lights_emissive_cdf_active()
             px_dark = w13w_read_picture_rgba(ctx, w, h)
+            pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_ml_dark")
         }
 
@@ -947,34 +966,37 @@ test "W13-WIRE-1-METAL-6: game.json megaLights:true with EmissiveMeshCdf + analy
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.vec3(16.0f32, 8.0f32, 3.0f32), W13W_SCENE_DARK)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
             // Register all 4 analytical area light shapes: Sphere, Quad (Rect), Disk, Tube!
-            t.push_area_light(pe_render.RestirLight.sphere(
+            rt_ext.lighting.push_area_light(pe_ray_tracing.RestirLight.sphere(
                 pe_math.vec3(-1.5f32, 2.5f32, -1.5f32), 0.35f32, 18.0f32, pe_math.vec3(45.0f32, 32.0f32, 18.0f32), true,
             ))
-            t.push_area_light(pe_render.RestirLight.rect(
+            rt_ext.lighting.push_area_light(pe_ray_tracing.RestirLight.rect(
                 pe_math.vec3(1.8f32, 3.0f32, -2.5f32), pe_math.vec3(0.8f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 0.6f32),
                 20.0f32, pe_math.vec3(24.0f32, 30.0f32, 42.0f32), true, true,
             ))
-            t.push_area_light(pe_render.RestirLight.disk(
+            rt_ext.lighting.push_area_light(pe_ray_tracing.RestirLight.disk(
                 pe_math.vec3(0.0f32, 3.5f32, -2.0f32), pe_math.vec3(0.0f32, -1.0f32, 0.0f32), 0.5f32,
-                16.0f32, pe_math.vec3(36.0f32, 28.0f32, 22.0f32), pe_render.AREA_FLAG_CASTS_SHADOW,
+                16.0f32, pe_math.vec3(36.0f32, 28.0f32, 22.0f32), pe_ray_tracing.AREA_FLAG_CASTS_SHADOW,
             ))
-            t.push_area_light(pe_render.RestirLight.tube(
+            rt_ext.lighting.push_area_light(pe_ray_tracing.RestirLight.tube(
                 pe_math.vec3(2.5f32, 2.2f32, -1.2f32), pe_math.vec3(0.0f32, 0.6f32, 0.0f32), 0.12f32,
                 16.0f32, pe_math.vec3(18.0f32, 38.0f32, 28.0f32), true, true,
             ))
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
             w13w_send_checked(ctx, mut k.dev, "w13w_ml_lit_open")
 
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut rt_ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_ml_lit_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert t.uses_mega_lights()
-            assert t.mega_lights_emissive_cdf_active()
-            em_tris = t.emissive_cdf_triangle_count()
-            area_cnt = t.area_light_count()
+            assert t.uses_ext_lighting() && rt_ext.lighting.uses_mega_lights()
+            assert rt_ext.lighting.mega_lights_emissive_cdf_active()
+            em_tris = rt_ext.lighting.emissive_cdf_triangle_count()
+            area_cnt = rt_ext.lighting.area_light_count()
             assert em_tris >= 12u64 && area_cnt == 4u64
             px_lit = w13w_read_picture_rgba(ctx, w, h)
+            pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_ml_lit")
         }
 
@@ -1005,7 +1027,13 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         let t = pe_render.Painter.new(mut k, p, opts)?
         let atmo = pe_atmosphere.AtmospherePresentation {}
         let photo = pe_photoreal.PhotorealRenderState.dormant()
-        let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
+        let ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_plugin.NoUpscaler {}
+            shadow: pe_plugin.NoShadowProvider {}
+            bloom: pe_photoreal.PhotorealBloomExt.from_toggles(t.render_toggles())
+            subsurface: pe_photoreal.PhotorealSubsurfaceExt.from_toggles(t.render_toggles())
+            lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
+        }
         photo.set_rvt_config(mut k.dev, pe_photoreal.RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
         atmo.set_weather_surface_config(mut k, pe_atmosphere.WeatherSurfaceConfig { grid_res: 128u32, world_extent_m: 16.0f32 })
         photo.push_eye_instance(
@@ -1068,9 +1096,10 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         t.upload_nanite_skinned_mesh(mut k, sk_bounds, sk_verts.view_of(), sk_idxs.view_of(), [dq_id, dq_id])?
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_open")
 
-        // Frame 1: ALL 7 W13 GPU stages execute simultaneously through `pe_photoreal` + `pe_atmosphere`!
+        // Frame 1: ALL 7 W13 GPU stages execute simultaneously through `pe_photoreal` + `pe_atmosphere` + `pe_ray_tracing`!
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let f1 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
@@ -1090,7 +1119,7 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         assert ext.bloom.has_gpu() && ext.bloom.uses_fft_bloom()
         assert photo.has_eye_photoreal() && photo.uses_eye_photoreal() && photo.eye_photoreal_draws() == 1u64
         assert photo.eye_photoreal_target_image() is .Some(_)
-        assert t.nrc_enabled() && t.uses_neural_radiance_cache()
+        assert t.uses_ext_lighting() && ext.lighting.has_neural_radiance_cache() && ext.lighting.uses_neural_radiance_cache()
         assert t.has_nanite_tessellation() && t.uses_nanite_tessellation()
         assert t.extras.w13.last_nanite_tess_used && t.extras.w13.last_nanite_asm_used && t.extras.w13.last_nanite_skinned_used
 
@@ -1100,6 +1129,7 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         t.resize_targets(mut k, [160u32, 96u32], [160u32, 96u32])?
         assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
         assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
         let f2 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
             { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
                 atmo.encode(st, sctx, mut enc, mut d)
@@ -1121,9 +1151,10 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         photo.sync_render_toggles(mut k.dev, t.render_toggles())
         ext.bloom.sync_enabled(mut k.dev, false)
         ext.subsurface.sync_enabled(mut k.dev, false)
-        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+        ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu() && !ext.lighting.has_any_gpu()
         assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
-        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !ext.lighting.has_neural_radiance_cache()
 
         // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
         atmo.retire_with_keeper(mut k)
