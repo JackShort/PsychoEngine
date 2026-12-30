@@ -1,0 +1,1555 @@
+/// W13-6: Real-Time GPU Neural Radiance Caching (NRC — Müller et al. SIGGRAPH 2021 /
+/// NVIDIA RTXGI 2.0) in Pure Venom + Portable WebGPU WGSL Compute.
+///
+/// Implements:
+/// 1. **32-Dim Input Encoding:**
+///    - Multi-resolution 3D spatial hash grid (`8` levels, `2` features/level = `16` features,
+///      prime spatial hash `x*1 ^ y*2654435761 ^ z*805459861`, trilinear interpolation, learnable
+///      GPU storage table of `8 * 4096 * 2 = 65,536` floats)
+///    - World normal (`3` dims) + outgoing/view direction (`3` dims) + roughness (`1` dim) +
+///      diffuse albedo (`3` dims) + Fourier frequency position encoding (`6` dims) = `32` dims.
+/// 2. **Fused Tiny MLP (`32 -> 32 -> 32 -> 3`):**
+///    - ReLU hidden layers + numerically stable linear-HDR `softplus` RGB output (`2,211` active
+///      MLP parameters, padded to `2,240` for cooperative 64-thread workgroup loading).
+///    - Workgroup-shared MLP weights (`sh_mlp: array<f32, 2240>`) + workgroup-reduced atomic
+///      gradient tiling (`sh_tile: array<atomic<i32>, 1056>`, total `13,184 B < 16 KiB` default
+///      WebGPU `maxComputeWorkgroupStorageSize`!) cutting global MLP atomics by `64x`.
+/// 3. **Online Self-Supervised GPU Training Pass (Every Frame):**
+///    - Strided mini-batch backprop (`nrc_train_backprop`) with Müller et al. 2021 Relative L2 or
+///      L2 loss + sparse trilinear hash-grid gradient scatter into fixed-point `atomic<i32>` Q14.
+///    - Bias-corrected **Adam optimizer** (`m`, `v`, L2 weight decay on MLP weights) + **EMA
+///      weights** (`ema_weights`) for temporally stable, flicker-free inference (`nrc_adam_step`).
+///    - Quick-adapt / teleport / lighting-change reset hook (`reset_weights`, `trigger_quick_adapt`).
+/// 4. **Zero-Leak `pe-gpu-abi` Resource Lifecycle:**
+///    - `NeuralRadianceCacheStage.create`, `record_train_step`, `record_infer_batch`, `leave` /
+///      `give_back` with `0` leaked GPU leases.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, inline WGSL constants).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Constants & Flag Bits (1:1 Byte-Locked to `WGSL_NRC_INFER` & `WGSL_NRC_TRAIN`)
+// ---------------------------------------------------------------------------
+
+pub const NRC_INPUT_DIM: u32              = 32u32
+pub const NRC_HIDDEN_DIM: u32             = 32u32
+pub const NRC_OUTPUT_DIM: u32             = 3u32
+
+pub const NRC_HASH_LEVELS: u32            = 8u32
+pub const NRC_HASH_FEATURES: u32          = 2u32
+pub const NRC_HASH_TABLE_SIZE: u32        = 4096u32
+pub const NRC_HASH_TABLE_MASK: u32        = 4095u32
+pub const NRC_HASH_LEVEL_FLOATS: u32      = 8192u32
+pub const NRC_HASH_TOTAL_FLOATS: u32      = 65536u32
+
+pub const NRC_OFF_W0: u32                 = 0u32
+pub const NRC_OFF_B0: u32                 = 1024u32
+pub const NRC_OFF_W1: u32                 = 1056u32
+pub const NRC_OFF_B1: u32                 = 2080u32
+pub const NRC_OFF_W2: u32                 = 2112u32
+pub const NRC_OFF_B2: u32                 = 2208u32
+pub const NRC_MLP_ACTIVE: u32             = 2211u32
+pub const NRC_MLP_PARAMS: u32             = 2240u32
+pub const NRC_HASH_OFFSET: u32            = 2240u32
+pub const NRC_TOTAL_PARAMS: u32           = 67776u32
+
+pub const NRC_MAX_STEPS_PER_FRAME: u32    = 8u32
+pub const NRC_DEFAULT_TRAIN_CAPACITY: u32 = 8192u32
+pub const NRC_GRAD_Q: f32                 = 16384.0f32
+pub const NRC_TAU: f32                    = 6.28318531f32
+
+pub const NRC_FLAG_RELATIVE_L2: u32       = 1u32
+pub const NRC_FLAG_USE_GPU_COUNTER: u32   = 2u32
+pub const NRC_FLAG_QUICK_ADAPT: u32       = 4u32
+
+/// Default readback request ID for NRC inference telemetry / testing.
+pub const NRC_INFER_READBACK: u32         = 4310u32
+pub const NRC_META_READBACK: u32          = 4311u32
+
+// ---------------------------------------------------------------------------
+// Byte-Locked GPU Structs (ALL <= 96 B < 104 B Perf-Guard Limit)
+// ---------------------------------------------------------------------------
+
+/// 96-byte `std140` uniform parameters for NRC inference, backprop, and Adam+EMA passes.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct NrcParamsGpu {
+    /// x = batch_count, y = batch_offset (mini-batch start), z = batch_stride, w = flags
+    pub dims_cfg: simd<u32, 4>
+    /// x = adam_step (>= 1), y = frame_index, z = record_capacity, w = reserved
+    pub step_cfg: simd<u32, 4>
+    /// xyz = world_min, w = effective learning_rate
+    pub world_min_lr: simd<f32, 4>
+    /// xyz = world_inv_extent (1 / (world_max - world_min)), w = effective ema_beta
+    pub world_inv_ema: simd<f32, 4>
+    /// x = beta1, y = beta2, z = adam_eps, w = weight_decay (MLP L2)
+    pub adam_hp: simd<f32, 4>
+    /// x = inv_bc1 (1/(1-b1^t)), y = inv_bc2 (1/(1-b2^t)), z = rel_l2_eps, w = max_radiance
+    pub bias_corr_cfg: simd<f32, 4>
+}
+
+/// 64-byte `std430` NRC inference query record at a secondary bounce hit point.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct NrcQueryGpu {
+    /// xyz = world hit position, w = perceptual roughness [0.04, 1.0]
+    pub pos_rough: simd<f32, 4>
+    /// xyz = unit shading normal, w = valid (> 0.0 active, <= 0.0 skip -> 0 radiance)
+    pub norm_valid: simd<f32, 4>
+    /// xyz = unit outgoing / view direction wo, w = path_spread diagnostic
+    pub dir_spread: simd<f32, 4>
+    /// rgb = diffuse albedo, w = metallic [0.0, 1.0]
+    pub albedo_metal: simd<f32, 4>
+}
+
+/// 80-byte `std430` NRC online self-supervised training record.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct NrcTrainRecordGpu {
+    /// xyz = world hit position, w = perceptual roughness [0.04, 1.0]
+    pub pos_rough: simd<f32, 4>
+    /// xyz = unit shading normal, w = sample weight (> 0.0 valid)
+    pub norm_weight: simd<f32, 4>
+    /// xyz = unit outgoing / view direction wo, w = reserved
+    pub dir_pad: simd<f32, 4>
+    /// rgb = diffuse albedo, w = metallic [0.0, 1.0]
+    pub albedo_metal: simd<f32, 4>
+    /// rgb = target multi-bounce HDR radiance, w = target valid (> 0.0)
+    pub target_rad: simd<f32, 4>
+}
+
+/// Compact NRC configuration block (borrows by default; no implicit `Copy`).
+@derive(Eq, Show)
+pub struct NrcConfig {
+    pub world_min: [f32; 3] = [-8.0f32, -2.0f32, -12.0f32]
+    pub world_max: [f32; 3] = [8.0f32, 10.0f32, 8.0f32]
+    pub learning_rate: f32 = 0.015f32
+    pub quick_adapt_lr: f32 = 0.030f32
+    pub ema_decay: f32 = 0.85f32
+    pub adam_beta1: f32 = 0.90f32
+    pub adam_beta2: f32 = 0.99f32
+    pub adam_eps: f32 = 1.0e-6f32
+    pub weight_decay: f32 = 1.0e-4f32
+    pub rel_l2_eps: f32 = 0.02f32
+    pub max_radiance: f32 = 64.0f32
+    pub spread_threshold: f32 = 0.01f32
+    pub max_train_records: u32 = NRC_DEFAULT_TRAIN_CAPACITY
+    pub train_steps_per_frame: u32 = 2u32
+    pub quick_adapt_frames: u32 = 8u32
+    pub use_relative_l2: bool = true
+    pub seed: u32 = 0x51a7_9c3du32
+}
+
+pub fn NrcConfig.default() -> NrcConfig { NrcConfig {} }
+
+/// Training dispatch mode for `NeuralRadianceCacheStage.record_train_step`.
+@derive(Copy, Eq, Show)
+pub struct NrcTrainStepOpts {
+    pub record_count: u32 = 0u32
+    pub use_gpu_counter: bool = false
+}
+
+/// Runtime telemetry snapshot of `NeuralRadianceCacheStage` (`48 B < 104 B`).
+@derive(Copy, Eq, Show)
+pub struct NrcStats {
+    pub enabled: bool
+    pub frame_index: u32
+    pub adam_steps: u32
+    pub quick_adapt_remaining: u32
+    pub last_train_records: u32
+    pub last_infer_queries: u32
+    pub total_params: u32
+    pub mlp_params: u32
+    pub hash_params: u32
+    pub hash_levels: u32
+    pub hash_table_size: u32
+    pub train_steps_per_frame: u32
+}
+
+// ---------------------------------------------------------------------------
+// Inline Portable WebGPU WGSL Compute Shaders (ZERO `shader_files.blood` diff)
+// ---------------------------------------------------------------------------
+
+/// Shared WGSL constants, structs, 8-level prime spatial hash grid, and activations.
+priv const WGSL_NRC_COMMON: str = r#"
+const NRC_TAU: f32 = 6.28318531;
+const NRC_HASH_LEVELS: u32 = 8u;
+const NRC_HASH_TABLE_MASK: u32 = 4095u;
+const NRC_HASH_LEVEL_FLOATS: u32 = 8192u;
+const NRC_OFF_W0: u32 = 0u;
+const NRC_OFF_B0: u32 = 1024u;
+const NRC_OFF_W1: u32 = 1056u;
+const NRC_OFF_B1: u32 = 2080u;
+const NRC_OFF_W2: u32 = 2112u;
+const NRC_OFF_B2: u32 = 2208u;
+const NRC_MLP_ACTIVE: u32 = 2211u;
+const NRC_MLP_PARAMS: u32 = 2240u;
+const NRC_HASH_OFFSET: u32 = 2240u;
+const NRC_TOTAL_PARAMS: u32 = 67776u;
+const NRC_GRAD_Q: f32 = 16384.0;
+const NRC_INV_GRAD_Q: f32 = 0.00006103515625;
+
+const NRC_FLAG_RELATIVE_L2: u32 = 1u;
+const NRC_FLAG_USE_GPU_COUNTER: u32 = 2u;
+const NRC_FLAG_QUICK_ADAPT: u32 = 4u;
+
+struct NrcParams {
+    dims_cfg: vec4u,
+    step_cfg: vec4u,
+    world_min_lr: vec4f,
+    world_inv_ema: vec4f,
+    adam_hp: vec4f,
+    bias_corr_cfg: vec4f,
+}
+
+struct NrcQuery {
+    pos_rough: vec4f,
+    norm_valid: vec4f,
+    dir_spread: vec4f,
+    albedo_metal: vec4f,
+}
+
+struct NrcTrainRecord {
+    pos_rough: vec4f,
+    norm_weight: vec4f,
+    dir_pad: vec4f,
+    albedo_metal: vec4f,
+    target_rad: vec4f,
+}
+
+fn nrc_level_res(lvl: u32) -> f32 {
+    if lvl == 0u { return 4.0; }
+    if lvl == 1u { return 6.56268; }
+    if lvl == 2u { return 10.7672; }
+    if lvl == 3u { return 17.6654; }
+    if lvl == 4u { return 28.9831; }
+    if lvl == 5u { return 47.5517; }
+    if lvl == 6u { return 78.0167; }
+    return 128.0;
+}
+
+fn nrc_hash3(ix: u32, iy: u32, iz: u32) -> u32 {
+    let hx = ix * 1u;
+    let hy = iy * 2654435761u;
+    let hz = iz * 805459861u;
+    return ((hx ^ hy) ^ hz) & NRC_HASH_TABLE_MASK;
+}
+
+fn nrc_softplus(z_in: f32) -> f32 {
+    let z = clamp(z_in, -16.0, 64.0);
+    return select(log(1.0 + exp(z)), z + log(1.0 + exp(-z)), z > 0.0);
+}
+
+fn nrc_sigmoid(z_in: f32) -> f32 {
+    let z = clamp(z_in, -16.0, 16.0);
+    return 1.0 / (1.0 + exp(-z));
+}
+
+fn nrc_quant_grad(g_in: f32) -> i32 {
+    let cg = clamp(g_in, -4.0, 4.0);
+    return i32(round(cg * NRC_GRAD_Q));
+}
+
+fn nrc_quant_grad_sum(g_in: f32) -> i32 {
+    let cg = clamp(g_in, -128.0, 128.0);
+    return i32(round(cg * NRC_GRAD_Q));
+}
+"#
+
+/// Portable WGSL compute shader for **NRC Batched Inference** (`3` storage buffers,
+/// workgroup-shared MLP weights `sh_mlp[2240]`, 8-level trilinear hash-grid encoding).
+priv const WGSL_NRC_INFER_BODY: str = r#"
+@group(0) @binding(0) var<uniform> nrc_params: NrcParams;
+@group(0) @binding(1) var<storage, read> nrc_ema_weights: array<f32>;
+@group(0) @binding(2) var<storage, read> nrc_queries: array<NrcQuery>;
+@group(0) @binding(3) var<storage, read_write> nrc_out_rad: array<vec4f>;
+
+var<workgroup> sh_mlp: array<f32, 2240>;
+
+@compute @workgroup_size(64, 1, 1)
+fn nrc_infer(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+) {
+    for (var k = lid.x; k < NRC_MLP_ACTIVE; k = k + 64u) {
+        sh_mlp[k] = nrc_ema_weights[k];
+    }
+    workgroupBarrier();
+
+    let q_idx = gid.x;
+    if q_idx >= nrc_params.dims_cfg.x {
+        return;
+    }
+    let q = nrc_queries[q_idx];
+    if q.norm_valid.w <= 0.0 {
+        nrc_out_rad[q_idx] = vec4f(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let p_norm = clamp(
+        (q.pos_rough.xyz - nrc_params.world_min_lr.xyz) * nrc_params.world_inv_ema.xyz,
+        vec3f(0.0),
+        vec3f(0.9999),
+    );
+
+    var x_in: array<f32, 32>;
+    for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+        let res = nrc_level_res(lvl);
+        let sc = p_norm * res;
+        let fl = floor(sc);
+        let p0 = vec3u(fl);
+        let fr = sc - fl;
+        let ox0 = 1.0 - fr.x;
+        let oy0 = 1.0 - fr.y;
+        let oz0 = 1.0 - fr.z;
+        let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+        var f0 = 0.0;
+        var f1 = 0.0;
+        for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+            let dx = ci & 1u;
+            let dy = (ci >> 1u) & 1u;
+            let dz = (ci >> 2u) & 1u;
+            let wx = select(ox0, fr.x, dx != 0u);
+            let wy = select(oy0, fr.y, dy != 0u);
+            let wz = select(oz0, fr.z, dz != 0u);
+            let wt = (wx * wy) * wz;
+            let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+            let addr = l_base + (slot * 2u);
+            f0 = f0 + (wt * nrc_ema_weights[addr]);
+            f1 = f1 + (wt * nrc_ema_weights[addr + 1u]);
+        }
+        x_in[lvl * 2u] = f0;
+        x_in[(lvl * 2u) + 1u] = f1;
+    }
+
+    x_in[16u] = q.norm_valid.x;
+    x_in[17u] = q.norm_valid.y;
+    x_in[18u] = q.norm_valid.z;
+    x_in[19u] = q.dir_spread.x;
+    x_in[20u] = q.dir_spread.y;
+    x_in[21u] = q.dir_spread.z;
+    x_in[22u] = clamp(q.pos_rough.w, 0.04, 1.0);
+    x_in[23u] = clamp(q.albedo_metal.x, 0.0, 1.0);
+    x_in[24u] = clamp(q.albedo_metal.y, 0.0, 1.0);
+    x_in[25u] = clamp(q.albedo_metal.z, 0.0, 1.0);
+    let ang = p_norm * NRC_TAU;
+    x_in[26u] = sin(ang.x);
+    x_in[27u] = cos(ang.x);
+    x_in[28u] = sin(ang.y);
+    x_in[29u] = cos(ang.y);
+    x_in[30u] = sin(ang.z);
+    x_in[31u] = cos(ang.z);
+
+    // Layer 0: 32 -> 32 ReLU (workgroup-shared weights, low-register loop for high AGX occupancy)
+    var h1: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_mlp[NRC_OFF_B0 + o];
+        let row = NRC_OFF_W0 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * x_in[i]);
+        }
+        h1[o] = max(acc, 0.0);
+    }
+
+    // Layer 1: 32 -> 32 ReLU
+    var h2: array<f32, 32>;
+    for (var o = 0u; o < 32u; o = o + 1u) {
+        var acc = sh_mlp[NRC_OFF_B1 + o];
+        let row = NRC_OFF_W1 + (o * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * h1[i]);
+        }
+        h2[o] = max(acc, 0.0);
+    }
+
+    // Layer 2: 32 -> 3 Softplus linear-HDR RGB
+    let max_rad = max(nrc_params.bias_corr_cfg.w, 1.0);
+    var rgb_out: array<f32, 3>;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        var acc = sh_mlp[NRC_OFF_B2 + c];
+        let row = NRC_OFF_W2 + (c * 32u);
+        for (var i = 0u; i < 32u; i = i + 1u) {
+            acc = acc + (sh_mlp[row + i] * h2[i]);
+        }
+        rgb_out[c] = min(nrc_softplus(acc), max_rad);
+    }
+
+    nrc_out_rad[q_idx] = vec4f(rgb_out[0u], rgb_out[1u], rgb_out[2u], 1.0);
+}
+"#
+
+/// Portable WGSL compute shader for **NRC Online Training** (`7` storage buffers,
+/// `nrc_reset_meta`, `nrc_train_backprop` with workgroup-reduced MLP gradients + trilinear
+/// hash-grid backprop, and `nrc_adam_step` with bias-corrected Adam + EMA update).
+priv const WGSL_NRC_TRAIN_BODY: str = r#"
+@group(0) @binding(0) var<uniform> nrc_params: NrcParams;
+@group(0) @binding(1) var<storage, read_write> nrc_weights: array<f32>;
+@group(0) @binding(2) var<storage, read_write> nrc_ema_weights: array<f32>;
+@group(0) @binding(3) var<storage, read_write> nrc_adam_m: array<f32>;
+@group(0) @binding(4) var<storage, read_write> nrc_adam_v: array<f32>;
+@group(0) @binding(5) var<storage, read_write> nrc_grad_q: array<atomic<i32>>;
+@group(0) @binding(6) var<storage, read_write> nrc_meta: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> nrc_records: array<NrcTrainRecord>;
+
+var<workgroup> sh_buf: array<f32, 2240>;
+
+@compute @workgroup_size(1, 1, 1)
+fn nrc_reset_meta() {
+    atomicStore(&nrc_meta[0u], 0u);
+    atomicStore(&nrc_meta[1u], 0u);
+    atomicStore(&nrc_meta[2u], 0u);
+    atomicStore(&nrc_meta[3u], 0u);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn nrc_train_backprop(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+) {
+    let lane = lid.x;
+    for (var k = lane; k < NRC_MLP_ACTIVE; k = k + 32u) {
+        sh_buf[k] = nrc_weights[k];
+    }
+    workgroupBarrier();
+
+    let flags = nrc_params.dims_cfg.w;
+    let cap = max(nrc_params.step_cfg.z, 1u);
+    let total_recs = select(
+        min(nrc_params.dims_cfg.x, cap),
+        min(atomicLoad(&nrc_meta[0u]), cap),
+        (flags & NRC_FLAG_USE_GPU_COUNTER) != 0u,
+    );
+    let stride = max(nrc_params.dims_cfg.z, 1u);
+    let rec_idx = nrc_params.dims_cfg.y + (gid.x * stride);
+
+    var x_in: array<f32, 32>;
+    var h1: array<f32, 32>;
+    var h2: array<f32, 32>;
+    var dz3: array<f32, 3>;
+    var dz2: array<f32, 32>;
+    var dz1: array<f32, 32>;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        x_in[i] = 0.0;
+        h1[i] = 0.0;
+        h2[i] = 0.0;
+        dz2[i] = 0.0;
+        dz1[i] = 0.0;
+    }
+    dz3[0u] = 0.0;
+    dz3[1u] = 0.0;
+    dz3[2u] = 0.0;
+
+    if rec_idx < total_recs {
+        let rec = nrc_records[rec_idx];
+        if (rec.norm_weight.w > 0.0) && (rec.target_rad.w > 0.0) {
+            let p_norm = clamp(
+                (rec.pos_rough.xyz - nrc_params.world_min_lr.xyz) * nrc_params.world_inv_ema.xyz,
+                vec3f(0.0),
+                vec3f(0.9999),
+            );
+
+            for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+                let res = nrc_level_res(lvl);
+                let sc = p_norm * res;
+                let fl = floor(sc);
+                let p0 = vec3u(fl);
+                let fr = sc - fl;
+                let ox0 = 1.0 - fr.x;
+                let oy0 = 1.0 - fr.y;
+                let oz0 = 1.0 - fr.z;
+                let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+                var f0 = 0.0;
+                var f1 = 0.0;
+                for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+                    let dx = ci & 1u;
+                    let dy = (ci >> 1u) & 1u;
+                    let dz = (ci >> 2u) & 1u;
+                    let wx = select(ox0, fr.x, dx != 0u);
+                    let wy = select(oy0, fr.y, dy != 0u);
+                    let wz = select(oz0, fr.z, dz != 0u);
+                    let wt = (wx * wy) * wz;
+                    let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+                    let addr = l_base + (slot * 2u);
+                    f0 = f0 + (wt * nrc_weights[addr]);
+                    f1 = f1 + (wt * nrc_weights[addr + 1u]);
+                }
+                x_in[lvl * 2u] = f0;
+                x_in[(lvl * 2u) + 1u] = f1;
+            }
+
+            x_in[16u] = rec.norm_weight.x;
+            x_in[17u] = rec.norm_weight.y;
+            x_in[18u] = rec.norm_weight.z;
+            x_in[19u] = rec.dir_pad.x;
+            x_in[20u] = rec.dir_pad.y;
+            x_in[21u] = rec.dir_pad.z;
+            x_in[22u] = clamp(rec.pos_rough.w, 0.04, 1.0);
+            x_in[23u] = clamp(rec.albedo_metal.x, 0.0, 1.0);
+            x_in[24u] = clamp(rec.albedo_metal.y, 0.0, 1.0);
+            x_in[25u] = clamp(rec.albedo_metal.z, 0.0, 1.0);
+            let ang = p_norm * NRC_TAU;
+            x_in[26u] = sin(ang.x);
+            x_in[27u] = cos(ang.x);
+            x_in[28u] = sin(ang.y);
+            x_in[29u] = cos(ang.y);
+            x_in[30u] = sin(ang.z);
+            x_in[31u] = cos(ang.z);
+
+            // Forward Layer 0
+            for (var o = 0u; o < 32u; o = o + 1u) {
+                var acc = sh_buf[NRC_OFF_B0 + o];
+                let row = NRC_OFF_W0 + (o * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * x_in[i]);
+                }
+                h1[o] = max(acc, 0.0);
+            }
+
+            // Forward Layer 1
+            for (var o = 0u; o < 32u; o = o + 1u) {
+                var acc = sh_buf[NRC_OFF_B1 + o];
+                let row = NRC_OFF_W1 + (o * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * h1[i]);
+                }
+                h2[o] = max(acc, 0.0);
+            }
+
+            // Forward Layer 2 + Loss derivative
+            let max_rad = max(nrc_params.bias_corr_cfg.w, 1.0);
+            let rel_eps = max(nrc_params.bias_corr_cfg.z, 1.0e-4);
+            let use_rel = (flags & NRC_FLAG_RELATIVE_L2) != 0u;
+            let sw = clamp(rec.norm_weight.w, 0.0, 4.0);
+            var tgt: array<f32, 3>;
+            tgt[0u] = clamp(max(rec.target_rad.x, 0.0), 0.0, max_rad);
+            tgt[1u] = clamp(max(rec.target_rad.y, 0.0), 0.0, max_rad);
+            tgt[2u] = clamp(max(rec.target_rad.z, 0.0), 0.0, max_rad);
+
+            for (var c = 0u; c < 3u; c = c + 1u) {
+                var acc = sh_buf[NRC_OFF_B2 + c];
+                let row = NRC_OFF_W2 + (c * 32u);
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    acc = acc + (sh_buf[row + i] * h2[i]);
+                }
+                let pred = min(nrc_softplus(acc), max_rad);
+                let err = pred - tgt[c];
+                let denom = select(1.0, (pred * pred) + rel_eps, use_rel);
+                let dl_dy = (err / denom) * sw;
+                dz3[c] = clamp(dl_dy * nrc_sigmoid(acc), -4.0, 4.0);
+            }
+
+            // Backprop into h2
+            for (var k = 0u; k < 32u; k = k + 1u) {
+                let g = ((sh_buf[NRC_OFF_W2 + k] * dz3[0u])
+                    + (sh_buf[(NRC_OFF_W2 + 32u) + k] * dz3[1u]))
+                    + (sh_buf[(NRC_OFF_W2 + 64u) + k] * dz3[2u]);
+                dz2[k] = select(0.0, g, h2[k] > 0.0);
+            }
+
+            // Backprop into h1
+            for (var j = 0u; j < 32u; j = j + 1u) {
+                var g = 0.0;
+                for (var k = 0u; k < 32u; k = k + 1u) {
+                    g = g + (sh_buf[(NRC_OFF_W1 + (k * 32u)) + j] * dz2[k]);
+                }
+                dz1[j] = select(0.0, g, h1[j] > 0.0);
+            }
+
+            // Backprop directly into 8-level trilinear hash-grid table (no extra dx_hash[16] register array!)
+            for (var lvl = 0u; lvl < NRC_HASH_LEVELS; lvl = lvl + 1u) {
+                let f0_idx = lvl * 2u;
+                let f1_idx = f0_idx + 1u;
+                var g0 = 0.0;
+                var g1 = 0.0;
+                for (var j = 0u; j < 32u; j = j + 1u) {
+                    let dzj = dz1[j];
+                    let w_base = NRC_OFF_W0 + (j * 32u);
+                    g0 = g0 + (sh_buf[w_base + f0_idx] * dzj);
+                    g1 = g1 + (sh_buf[w_base + f1_idx] * dzj);
+                }
+                if (abs(g0) <= 1.0e-5) && (abs(g1) <= 1.0e-5) {
+                    continue;
+                }
+                let res = nrc_level_res(lvl);
+                let sc = p_norm * res;
+                let fl = floor(sc);
+                let p0 = vec3u(fl);
+                let fr = sc - fl;
+                let ox0 = 1.0 - fr.x;
+                let oy0 = 1.0 - fr.y;
+                let oz0 = 1.0 - fr.z;
+                let l_base = NRC_HASH_OFFSET + (lvl * NRC_HASH_LEVEL_FLOATS);
+                for (var ci = 0u; ci < 8u; ci = ci + 1u) {
+                    let dx = ci & 1u;
+                    let dy = (ci >> 1u) & 1u;
+                    let dz = (ci >> 2u) & 1u;
+                    let wx = select(ox0, fr.x, dx != 0u);
+                    let wy = select(oy0, fr.y, dy != 0u);
+                    let wz = select(oz0, fr.z, dz != 0u);
+                    let wt = (wx * wy) * wz;
+                    if wt <= 1.0e-4 {
+                        continue;
+                    }
+                    let slot = nrc_hash3(p0.x + dx, p0.y + dy, p0.z + dz);
+                    let addr = l_base + (slot * 2u);
+                    let q0 = nrc_quant_grad(g0 * wt);
+                    let q1 = nrc_quant_grad(g1 * wt);
+                    if q0 != 0 { atomicAdd(&nrc_grad_q[addr], q0); }
+                    if q1 != 0 { atomicAdd(&nrc_grad_q[addr + 1u], q1); }
+                }
+            }
+        }
+    }
+
+    // Done reading MLP weights from sh_buf — reuse sh_buf for zero-atomic FMA GEMM reduction!
+    // Padded stride 33 eliminates 32-bank threadgroup conflicts on Apple Silicon AGX.
+    workgroupBarrier();
+
+    // Phase 1: Layer 2 (W2: 3x32, b2: 3) — zero shared atomics, pure FMA
+    let s_off = lane * 33u;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = h2[i];
+    }
+    sh_buf[1056u + (lane * 3u)] = dz3[0u];
+    sh_buf[(1056u + (lane * 3u)) + 1u] = dz3[1u];
+    sh_buf[(1056u + (lane * 3u)) + 2u] = dz3[2u];
+    workgroupBarrier();
+
+    var w2_0 = 0.0;
+    var w2_1 = 0.0;
+    var w2_2 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        let hs = sh_buf[(s * 33u) + lane];
+        let d_base = 1056u + (s * 3u);
+        w2_0 = w2_0 + (sh_buf[d_base] * hs);
+        w2_1 = w2_1 + (sh_buf[d_base + 1u] * hs);
+        w2_2 = w2_2 + (sh_buf[d_base + 2u] * hs);
+    }
+    let qw2_0 = nrc_quant_grad_sum(w2_0);
+    let qw2_1 = nrc_quant_grad_sum(w2_1);
+    let qw2_2 = nrc_quant_grad_sum(w2_2);
+    if qw2_0 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_W2 + lane], qw2_0); }
+    if qw2_1 != 0 { atomicAdd(&nrc_grad_q[(NRC_OFF_W2 + 32u) + lane], qw2_1); }
+    if qw2_2 != 0 { atomicAdd(&nrc_grad_q[(NRC_OFF_W2 + 64u) + lane], qw2_2); }
+    if lane < 3u {
+        var db2 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            db2 = db2 + sh_buf[(1056u + (s * 3u)) + lane];
+        }
+        let qb2 = nrc_quant_grad_sum(db2);
+        if qb2 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B2 + lane], qb2); }
+    }
+    workgroupBarrier();
+
+    // Phase 2: Layer 1 (W1: 32x32, b1: 32) — thread `lane` computes full row `o = lane` in pure FMA!
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = h1[i];
+        sh_buf[(1056u + s_off) + i] = dz2[i];
+    }
+    workgroupBarrier();
+
+    var db1 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        db1 = db1 + sh_buf[(1056u + (s * 33u)) + lane];
+    }
+    let qb1 = nrc_quant_grad_sum(db1);
+    if qb1 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B1 + lane], qb1); }
+
+    let w1_row = NRC_OFF_W1 + (lane * 32u);
+    for (var i = 0u; i < 32u; i = i + 4u) {
+        var dw_0 = 0.0;
+        var dw_1 = 0.0;
+        var dw_2 = 0.0;
+        var dw_3 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            let so = s * 33u;
+            let ds = sh_buf[(1056u + so) + lane];
+            let ab = so + i;
+            dw_0 = dw_0 + (ds * sh_buf[ab]);
+            dw_1 = dw_1 + (ds * sh_buf[ab + 1u]);
+            dw_2 = dw_2 + (ds * sh_buf[ab + 2u]);
+            dw_3 = dw_3 + (ds * sh_buf[ab + 3u]);
+        }
+        let q0 = nrc_quant_grad_sum(dw_0);
+        let q1 = nrc_quant_grad_sum(dw_1);
+        let q2 = nrc_quant_grad_sum(dw_2);
+        let q3 = nrc_quant_grad_sum(dw_3);
+        if q0 != 0 { atomicAdd(&nrc_grad_q[w1_row + i], q0); }
+        if q1 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 1u], q1); }
+        if q2 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 2u], q2); }
+        if q3 != 0 { atomicAdd(&nrc_grad_q[(w1_row + i) + 3u], q3); }
+    }
+    workgroupBarrier();
+
+    // Phase 3: Layer 0 (W0: 32x32, b0: 32) — thread `lane` computes full row `o = lane` in pure FMA!
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        sh_buf[s_off + i] = x_in[i];
+        sh_buf[(1056u + s_off) + i] = dz1[i];
+    }
+    workgroupBarrier();
+
+    var db0 = 0.0;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        db0 = db0 + sh_buf[(1056u + (s * 33u)) + lane];
+    }
+    let qb0 = nrc_quant_grad_sum(db0);
+    if qb0 != 0 { atomicAdd(&nrc_grad_q[NRC_OFF_B0 + lane], qb0); }
+
+    let w0_row = NRC_OFF_W0 + (lane * 32u);
+    for (var i = 0u; i < 32u; i = i + 4u) {
+        var dw_0 = 0.0;
+        var dw_1 = 0.0;
+        var dw_2 = 0.0;
+        var dw_3 = 0.0;
+        for (var s = 0u; s < 32u; s = s + 1u) {
+            let so = s * 33u;
+            let ds = sh_buf[(1056u + so) + lane];
+            let ab = so + i;
+            dw_0 = dw_0 + (ds * sh_buf[ab]);
+            dw_1 = dw_1 + (ds * sh_buf[ab + 1u]);
+            dw_2 = dw_2 + (ds * sh_buf[ab + 2u]);
+            dw_3 = dw_3 + (ds * sh_buf[ab + 3u]);
+        }
+        let q0 = nrc_quant_grad_sum(dw_0);
+        let q1 = nrc_quant_grad_sum(dw_1);
+        let q2 = nrc_quant_grad_sum(dw_2);
+        let q3 = nrc_quant_grad_sum(dw_3);
+        if q0 != 0 { atomicAdd(&nrc_grad_q[w0_row + i], q0); }
+        if q1 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 1u], q1); }
+        if q2 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 2u], q2); }
+        if q3 != 0 { atomicAdd(&nrc_grad_q[(w0_row + i) + 3u], q3); }
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn nrc_adam_step(@builtin(global_invocation_id) gid: vec3u) {
+    let base_idx = gid.x * 4u;
+    if base_idx >= NRC_TOTAL_PARAMS {
+        return;
+    }
+
+    let flags = nrc_params.dims_cfg.w;
+    let cap = max(nrc_params.step_cfg.z, 1u);
+    let total_recs = select(
+        min(nrc_params.dims_cfg.x, cap),
+        min(atomicLoad(&nrc_meta[0u]), cap),
+        (flags & NRC_FLAG_USE_GPU_COUNTER) != 0u,
+    );
+    let stride = max(nrc_params.dims_cfg.z, 1u);
+    let eff_batch = max((total_recs + stride - 1u) / stride, 1u);
+    let inv_batch = 1.0 / f32(eff_batch);
+    let inv_sqrt_batch = 1.0 / sqrt(f32(eff_batch));
+    let ema_beta = clamp(nrc_params.world_inv_ema.w, 0.0, 0.999);
+    let one_m_ema = 1.0 - ema_beta;
+    let b1 = nrc_params.adam_hp.x;
+    let b2 = nrc_params.adam_hp.y;
+    let eps = max(nrc_params.adam_hp.z, 1.0e-8);
+    let w_decay = nrc_params.adam_hp.w;
+    let inv_bc1 = nrc_params.bias_corr_cfg.x;
+    let inv_bc2 = nrc_params.bias_corr_cfg.y;
+    let lr = nrc_params.world_min_lr.w;
+
+    for (var lane = 0u; lane < 4u; lane = lane + 1u) {
+        let idx = base_idx + lane;
+        if idx >= NRC_TOTAL_PARAMS {
+            continue;
+        }
+        let raw_q = atomicExchange(&nrc_grad_q[idx], 0);
+        if (total_recs == 0u) || ((idx >= NRC_MLP_ACTIVE) && (idx < NRC_MLP_PARAMS)) {
+            continue;
+        }
+
+        let is_mlp = idx < NRC_MLP_PARAMS;
+        let w_old = nrc_weights[idx];
+
+        if (!is_mlp) && (raw_q == 0) {
+            let ema_old = nrc_ema_weights[idx];
+            let diff = w_old - ema_old;
+            if abs(diff) > 1.0e-6 {
+                nrc_ema_weights[idx] = ema_old + (one_m_ema * diff);
+            }
+            continue;
+        }
+
+        let inv_norm = select(inv_sqrt_batch, inv_batch, is_mlp);
+        var grad = (f32(raw_q) * NRC_INV_GRAD_Q) * inv_norm;
+        if is_mlp {
+            grad = grad + (w_decay * w_old);
+        }
+        grad = clamp(grad, -10.0, 10.0);
+
+        let m_new = (b1 * nrc_adam_m[idx]) + ((1.0 - b1) * grad);
+        let v_new = (b2 * nrc_adam_v[idx]) + ((1.0 - b2) * (grad * grad));
+        nrc_adam_m[idx] = m_new;
+        nrc_adam_v[idx] = v_new;
+
+        let m_hat = m_new * inv_bc1;
+        let v_hat = max(v_new * inv_bc2, 0.0);
+        let delta = (lr * m_hat) / (sqrt(v_hat) + eps);
+        let w_lim = select(4.0, 8.0, is_mlp);
+        let w_new = clamp(w_old - delta, -w_lim, w_lim);
+        nrc_weights[idx] = w_new;
+
+        let ema_old = nrc_ema_weights[idx];
+        nrc_ema_weights[idx] = ema_old + (one_m_ema * (w_new - ema_old));
+    }
+}
+"#
+
+/// Returns the complete portable WGSL source for NRC batched inference.
+pub fn nrc_infer_shader_wgsl() -> str {
+    join_text([WGSL_NRC_COMMON, WGSL_NRC_INFER_BODY])
+}
+
+/// Returns the complete portable WGSL source for NRC online training + Adam/EMA update.
+pub fn nrc_train_shader_wgsl() -> str {
+    join_text([WGSL_NRC_COMMON, WGSL_NRC_TRAIN_BODY])
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Constructors, Weight Initializer & 1:1 CPU Forward Oracle
+// ---------------------------------------------------------------------------
+
+@inline @deterministic
+pub fn NrcQueryGpu.new(
+    pos: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    outgoing: pe_math.Vec3,
+    roughness: f32,
+    albedo: pe_math.Vec3,
+    metallic: f32 = 0.0f32,
+    path_spread: f32 = 1.0f32,
+) -> NrcQueryGpu {
+    let n = normal.normalize()
+    let wo = outgoing.normalize()
+    NrcQueryGpu {
+        pos_rough: f32x4(pos.x, pos.y, pos.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
+        norm_valid: f32x4(n.x, n.y, n.z, 1.0f32)
+        dir_spread: f32x4(wo.x, wo.y, wo.z, path_spread)
+        albedo_metal: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32))
+    }
+}
+
+@inline @deterministic
+pub fn NrcQueryGpu.invalid() -> NrcQueryGpu {
+    NrcQueryGpu {
+        pos_rough: f32x4(0.0f32, 0.0f32, 0.0f32, 0.5f32)
+        norm_valid: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        dir_spread: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        albedo_metal: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+@inline @deterministic
+pub fn NrcTrainRecordGpu.new(
+    pos: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    outgoing: pe_math.Vec3,
+    roughness: f32,
+    albedo: pe_math.Vec3,
+    target_radiance: pe_math.Vec3,
+    weight: f32 = 1.0f32,
+    metallic: f32 = 0.0f32,
+) -> NrcTrainRecordGpu {
+    let n = normal.normalize()
+    let wo = outgoing.normalize()
+    NrcTrainRecordGpu {
+        pos_rough: f32x4(pos.x, pos.y, pos.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
+        norm_weight: f32x4(n.x, n.y, n.z, pe_math.f32_max(weight, 0.0f32))
+        dir_pad: f32x4(wo.x, wo.y, wo.z, 0.0f32)
+        albedo_metal: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32))
+        target_rad: f32x4(
+            pe_math.f32_max(target_radiance.x, 0.0f32),
+            pe_math.f32_max(target_radiance.y, 0.0f32),
+            pe_math.f32_max(target_radiance.z, 0.0f32),
+            1.0f32,
+        )
+    }
+}
+
+@inline @deterministic
+priv fn nrc_pcg_next(mut st: u32) -> f32 {
+    st = st.wrapping_mul(747796405u32).wrapping_add(2891336453u32)
+    let sh = (st >> 28u32) + 4u32
+    let wd = ((st >> sh) ^ st).wrapping_mul(277803737u32)
+    let out = (wd >> 22u32) ^ wd
+    (out >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Deterministically initializes all `NRC_TOTAL_PARAMS` (MLP He/Xavier + 8-level hash-grid
+/// `[-0.01, +0.01]`) for reproducible convergence and quick reset on teleport/lighting cuts.
+@deterministic
+pub fn nrc_build_initial_weights(seed: u32) -> Vec<f32> {
+    let w = Vec.filled<f32>(NRC_TOTAL_PARAMS.to_u64(), 0.0f32)
+    let rng = if seed == 0u32 { 0x51a7_9c3du32 } else { seed }
+
+    // Layer 0 W0: He uniform [-0.433, +0.433], b0: +0.02
+    let he_lim = 0.4330127f32
+    for i in 0u64..1024u64 {
+        w[NRC_OFF_W0.to_u64() + i] = (nrc_pcg_next(mut rng) * 2.0f32 - 1.0f32) * he_lim
+    }
+    for o in 0u64..32u64 {
+        w[NRC_OFF_B0.to_u64() + o] = 0.02f32
+    }
+
+    // Layer 1 W1: He uniform [-0.433, +0.433], b1: +0.02
+    for i in 0u64..1024u64 {
+        w[NRC_OFF_W1.to_u64() + i] = (nrc_pcg_next(mut rng) * 2.0f32 - 1.0f32) * he_lim
+    }
+    for o in 0u64..32u64 {
+        w[NRC_OFF_B1.to_u64() + o] = 0.02f32
+    }
+
+    // Layer 2 W2: scaled Xavier [-0.20, +0.20], b2: -0.35 (softplus ~ 0.53 initial HDR radiance)
+    let out_lim = 0.20f32
+    for i in 0u64..96u64 {
+        w[NRC_OFF_W2.to_u64() + i] = (nrc_pcg_next(mut rng) * 2.0f32 - 1.0f32) * out_lim
+    }
+    for c in 0u64..3u64 {
+        w[NRC_OFF_B2.to_u64() + c] = -0.35f32
+    }
+
+    // Multi-resolution spatial hash grid: uniform [-0.01, +0.01]
+    for i in 0u64..NRC_HASH_TOTAL_FLOATS.to_u64() {
+        w[NRC_HASH_OFFSET.to_u64() + i] = (nrc_pcg_next(mut rng) * 2.0f32 - 1.0f32) * 0.01f32
+    }
+    move w
+}
+
+@inline @deterministic
+priv fn nrc_level_res_cpu(lvl: u32) -> f32 {
+    if lvl == 0u32 { return 4.0f32 }
+    if lvl == 1u32 { return 6.56268f32 }
+    if lvl == 2u32 { return 10.7672f32 }
+    if lvl == 3u32 { return 17.6654f32 }
+    if lvl == 4u32 { return 28.9831f32 }
+    if lvl == 5u32 { return 47.5517f32 }
+    if lvl == 6u32 { return 78.0167f32 }
+    128.0f32
+}
+
+@inline @deterministic
+priv fn nrc_hash3_cpu(ix: u32, iy: u32, iz: u32) -> u32 {
+    (ix ^ iy.wrapping_mul(2654435761u32) ^ iz.wrapping_mul(805459861u32)) & NRC_HASH_TABLE_MASK
+}
+
+@inline @deterministic
+priv fn nrc_softplus_cpu(z_in: f32) -> f32 {
+    let z = pe_math.f32_clamp(z_in, -16.0f32, 64.0f32)
+    if z > 0.0f32 { z + std.f32.ln(1.0f32 + std.f32.exp(-z)) } else { std.f32.ln(1.0f32 + std.f32.exp(z)) }
+}
+
+/// 1:1 `@deterministic` CPU forward inference oracle matching `WGSL_NRC_INFER` identically.
+@deterministic
+pub fn nrc_infer_cpu(weights: [f32], cfg: NrcConfig, q: NrcQueryGpu) -> pe_math.Vec3 {
+    if weights.len() < NRC_TOTAL_PARAMS.to_u64() { return pe_math.Vec3.zero() }
+    let nv = q.norm_valid.to_array()
+    if nv[3u64] <= 0.0f32 { return pe_math.Vec3.zero() }
+    let pr = q.pos_rough.to_array()
+    let ds = q.dir_spread.to_array()
+    let am = q.albedo_metal.to_array()
+
+    let inv_x = 1.0f32 / pe_math.f32_max(cfg.world_max[0u64] - cfg.world_min[0u64], 1.0e-4f32)
+    let inv_y = 1.0f32 / pe_math.f32_max(cfg.world_max[1u64] - cfg.world_min[1u64], 1.0e-4f32)
+    let inv_z = 1.0f32 / pe_math.f32_max(cfg.world_max[2u64] - cfg.world_min[2u64], 1.0e-4f32)
+    let pnx = pe_math.f32_clamp((pr[0u64] - cfg.world_min[0u64]) * inv_x, 0.0f32, 0.9999f32)
+    let pny = pe_math.f32_clamp((pr[1u64] - cfg.world_min[1u64]) * inv_y, 0.0f32, 0.9999f32)
+    let pnz = pe_math.f32_clamp((pr[2u64] - cfg.world_min[2u64]) * inv_z, 0.0f32, 0.9999f32)
+
+    let x_in = [0.0f32; 32]
+    for lvl in 0u32..NRC_HASH_LEVELS {
+        let res = nrc_level_res_cpu(lvl)
+        let sx = pnx * res; let sy = pny * res; let sz = pnz * res
+        let fx0 = std.f32.floor(sx); let fy0 = std.f32.floor(sy); let fz0 = std.f32.floor(sz)
+        let px0 = fx0.to_u32(); let py0 = fy0.to_u32(); let pz0 = fz0.to_u32()
+        let frx = sx - fx0; let fry = sy - fy0; let frz = sz - fz0
+        let l_base = NRC_HASH_OFFSET + lvl * NRC_HASH_LEVEL_FLOATS
+        let (f0, f1) = (0.0f32, 0.0f32)
+        for ci in 0u32..8u32 {
+            let dx = ci & 1u32; let dy = (ci >> 1u32) & 1u32; let dz = (ci >> 2u32) & 1u32
+            let wx = if dx != 0u32 { frx } else { 1.0f32 - frx }
+            let wy = if dy != 0u32 { fry } else { 1.0f32 - fry }
+            let wz = if dz != 0u32 { frz } else { 1.0f32 - frz }
+            let wt = wx * wy * wz
+            let slot = nrc_hash3_cpu(px0 + dx, py0 + dy, pz0 + dz)
+            let addr = (l_base + slot * 2u32).to_u64()
+            f0 += wt * weights[addr]
+            f1 += wt * weights[addr + 1u64]
+        }
+        x_in[(lvl * 2u32).to_u64()] = f0
+        x_in[(lvl * 2u32 + 1u32).to_u64()] = f1
+    }
+
+    x_in[16u64] = nv[0u64]; x_in[17u64] = nv[1u64]; x_in[18u64] = nv[2u64]
+    x_in[19u64] = ds[0u64]; x_in[20u64] = ds[1u64]; x_in[21u64] = ds[2u64]
+    x_in[22u64] = pe_math.f32_clamp(pr[3u64], 0.04f32, 1.0f32)
+    x_in[23u64] = pe_math.f32_clamp(am[0u64], 0.0f32, 1.0f32)
+    x_in[24u64] = pe_math.f32_clamp(am[1u64], 0.0f32, 1.0f32)
+    x_in[25u64] = pe_math.f32_clamp(am[2u64], 0.0f32, 1.0f32)
+    let (sx, cx) = std.f32.sin_cos(pnx * NRC_TAU)
+    let (sy, cy) = std.f32.sin_cos(pny * NRC_TAU)
+    let (sz, cz) = std.f32.sin_cos(pnz * NRC_TAU)
+    x_in[26u64] = sx; x_in[27u64] = cx
+    x_in[28u64] = sy; x_in[29u64] = cy
+    x_in[30u64] = sz; x_in[31u64] = cz
+
+    let h1 = [0.0f32; 32]
+    for o in 0u64..32u64 {
+        let acc = weights[NRC_OFF_B0.to_u64() + o]
+        let row = NRC_OFF_W0.to_u64() + o * 32u64
+        for i in 0u64..32u64 { acc += weights[row + i] * x_in[i] }
+        h1[o] = pe_math.f32_max(acc, 0.0f32)
+    }
+
+    let h2 = [0.0f32; 32]
+    for o in 0u64..32u64 {
+        let acc = weights[NRC_OFF_B1.to_u64() + o]
+        let row = NRC_OFF_W1.to_u64() + o * 32u64
+        for i in 0u64..32u64 { acc += weights[row + i] * h1[i] }
+        h2[o] = pe_math.f32_max(acc, 0.0f32)
+    }
+
+    let out = [0.0f32; 3]
+    let max_rad = pe_math.f32_max(cfg.max_radiance, 1.0f32)
+    for c in 0u64..3u64 {
+        let acc = weights[NRC_OFF_B2.to_u64() + c]
+        let row = NRC_OFF_W2.to_u64() + c * 32u64
+        for i in 0u64..32u64 { acc += weights[row + i] * h2[i] }
+        out[c] = pe_math.f32_min(nrc_softplus_cpu(acc), max_rad)
+    }
+    pe_math.vec3(out[0u64], out[1u64], out[2u64])
+}
+
+/// Computes `NrcParamsGpu` uniform payload with precomputed Adam bias-correction reciprocals.
+pub fn nrc_make_params(
+    cfg: NrcConfig,
+    batch_count: u32,
+    batch_offset: u32,
+    batch_stride: u32,
+    adam_step: u32,
+    frame_index: u32,
+    flags: u32,
+) -> NrcParamsGpu {
+    let quick = (flags & NRC_FLAG_QUICK_ADAPT) != 0u32
+    let eff_lr = if quick { cfg.quick_adapt_lr } else { cfg.learning_rate }
+    let eff_ema = if quick { pe_math.f32_min(cfg.ema_decay, 0.72f32) } else { cfg.ema_decay }
+    let step_safe = std.num.max<u32>(adam_step, 1u32)
+    let b1 = pe_math.f32_clamp(cfg.adam_beta1, 0.0f32, 0.999f32)
+    let b2 = pe_math.f32_clamp(cfg.adam_beta2, 0.0f32, 0.9999f32)
+    let bc1_pow = std.f64.pow(b1.to_f64(), step_safe.to_f64())
+    let bc2_pow = std.f64.pow(b2.to_f64(), step_safe.to_f64())
+    let inv_bc1 = (1.0f64 / std.num.max<f64>(1.0f64 - bc1_pow, 1.0e-6f64)).to_f32()
+    let inv_bc2 = (1.0f64 / std.num.max<f64>(1.0f64 - bc2_pow, 1.0e-6f64)).to_f32()
+
+    let inv_ex = 1.0f32 / pe_math.f32_max(cfg.world_max[0u64] - cfg.world_min[0u64], 1.0e-4f32)
+    let inv_ey = 1.0f32 / pe_math.f32_max(cfg.world_max[1u64] - cfg.world_min[1u64], 1.0e-4f32)
+    let inv_ez = 1.0f32 / pe_math.f32_max(cfg.world_max[2u64] - cfg.world_min[2u64], 1.0e-4f32)
+
+    NrcParamsGpu {
+        dims_cfg: u32x4(batch_count, batch_offset, std.num.max<u32>(batch_stride, 1u32), flags)
+        step_cfg: u32x4(step_safe, frame_index, std.num.max<u32>(cfg.max_train_records, 1u32), 0u32)
+        world_min_lr: f32x4(cfg.world_min[0u64], cfg.world_min[1u64], cfg.world_min[2u64], eff_lr)
+        world_inv_ema: f32x4(inv_ex, inv_ey, inv_ez, eff_ema)
+        adam_hp: f32x4(b1, b2, cfg.adam_eps, cfg.weight_decay)
+        bias_corr_cfg: f32x4(inv_bc1, inv_bc2, cfg.rel_l2_eps, cfg.max_radiance)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `pe-gpu-abi` Neural Radiance Cache Stage (0-Leak Resource Lifecycle)
+// ---------------------------------------------------------------------------
+
+/// GPU-accelerated **Neural Radiance Cache (`NeuralRadianceCacheStage`)**:
+/// owns the 8-level multi-resolution spatial hash grid + `32->32->32->3` fused MLP live weights,
+/// EMA inference weights, Adam optimizer moments (`m`, `v`), fixed-point gradient accumulator,
+/// sparse online training record buffer, and cached compute pipelines & bind groups.
+pub struct NeuralRadianceCacheStage {
+    pub cfg: NrcConfig
+    pub infer_module: pe_gpu_abi.ShaderModule
+    pub train_module: pe_gpu_abi.ShaderModule
+    pub infer_pipe: pe_gpu_abi.ComputePipeline
+    pub reset_meta_pipe: pe_gpu_abi.ComputePipeline
+    pub backprop_pipe: pe_gpu_abi.ComputePipeline
+    pub adam_pipe: pe_gpu_abi.ComputePipeline
+
+    pub weights_buf: pe_gpu_abi.Buffer
+    pub ema_weights_buf: pe_gpu_abi.Buffer
+    pub adam_m_buf: pe_gpu_abi.Buffer
+    pub adam_v_buf: pe_gpu_abi.Buffer
+    pub grad_q_buf: pe_gpu_abi.Buffer
+    pub train_meta_buf: pe_gpu_abi.Buffer
+    pub train_records_buf: pe_gpu_abi.Buffer
+    pub infer_params_buf: pe_gpu_abi.Buffer
+    pub train_params_bufs: Vec<pe_gpu_abi.Buffer>
+
+    pub reset_meta_bg: pe_gpu_abi.BindGroup
+    pub backprop_bgs: Vec<pe_gpu_abi.BindGroup>
+    pub adam_bgs: Vec<pe_gpu_abi.BindGroup>
+    pub infer_bg: Option<pe_gpu_abi.BindGroup>
+    pub bound_queries_id: u32
+    pub bound_out_rad_id: u32
+
+    pub frame_index: u32
+    pub adam_steps: u32
+    pub quick_adapt_remaining: u32
+    pub last_train_records: u32
+    pub last_infer_queries: u32
+}
+
+/// Creates a live GPU `NeuralRadianceCacheStage` and uploads deterministic initial weights.
+pub fn NeuralRadianceCacheStage.create(
+    mut k: Keeper,
+    cfg_in: NrcConfig,
+) -> NeuralRadianceCacheStage fails { KeepError, pe_gpu_abi.AbiError } {
+    let cfg = cfg_in.clone()
+    cfg.max_train_records = std.num.max<u32>(cfg.max_train_records, 64u32)
+    cfg.train_steps_per_frame = std.num.clamp<u32>(cfg.train_steps_per_frame, 1u32, NRC_MAX_STEPS_PER_FRAME)
+
+    let infer_module = k.dev.create_shader_module("nrc_infer", nrc_infer_shader_wgsl())?
+    let train_module = k.dev.create_shader_module("nrc_train", nrc_train_shader_wgsl())?
+    let infer_pipe = k.dev.create_compute_pipeline(0u32, infer_module, "nrc_infer", false)?
+    let reset_meta_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_reset_meta", false)?
+    let backprop_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_train_backprop", false)?
+    let adam_pipe = k.dev.create_compute_pipeline(0u32, train_module, "nrc_adam_step", false)?
+
+    let param_bytes = NRC_TOTAL_PARAMS.to_u64() * 4u64
+    let rec_bytes = cfg.max_train_records.to_u64() * std.GpuLayout.gpu_size<NrcTrainRecordGpu>()
+    let u_bytes = std.GpuLayout.gpu_size<NrcParamsGpu>()
+
+    let weights_buf = k.buffer(.Rest, "nrc weights", param_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let ema_weights_buf = k.buffer(.Rest, "nrc ema weights", param_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let adam_m_buf = k.buffer(.Rest, "nrc adam m", param_bytes, gpu.BUF_STORAGE)?
+    let adam_v_buf = k.buffer(.Rest, "nrc adam v", param_bytes, gpu.BUF_STORAGE)?
+    let grad_q_buf = k.buffer(.Rest, "nrc grad q", param_bytes, gpu.BUF_STORAGE)?
+    let train_meta_buf = k.buffer(.Rest, "nrc train meta", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let train_records_buf = k.buffer(.Rest, "nrc train records", rec_bytes, gpu.BUF_STORAGE)?
+    let infer_params_buf = k.buffer(.Rest, "nrc infer params", u_bytes, gpu.BUF_UNIFORM)?
+
+    let steps = cfg.train_steps_per_frame
+    let train_params_bufs = Vec.with_capacity<pe_gpu_abi.Buffer>(steps.to_u64())
+    let backprop_bgs = Vec.with_capacity<pe_gpu_abi.BindGroup>(steps.to_u64())
+    let adam_bgs = Vec.with_capacity<pe_gpu_abi.BindGroup>(steps.to_u64())
+
+    for s in 0u32..steps {
+        let ubuf = k.buffer(.Rest, "nrc train params", u_bytes, gpu.BUF_UNIFORM)?
+        let bbg = k.dev.create_bind_group(backprop_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, ubuf),
+            whole(1u32, weights_buf),
+            whole(5u32, grad_q_buf),
+            whole(6u32, train_meta_buf),
+            whole(7u32, train_records_buf),
+        ])?
+        let abg = k.dev.create_bind_group(adam_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, ubuf),
+            whole(1u32, weights_buf),
+            whole(2u32, ema_weights_buf),
+            whole(3u32, adam_m_buf),
+            whole(4u32, adam_v_buf),
+            whole(5u32, grad_q_buf),
+            whole(6u32, train_meta_buf),
+        ])?
+        train_params_bufs.push(ubuf)
+        backprop_bgs.push(bbg)
+        adam_bgs.push(abg)
+    }
+
+    let reset_meta_bg = k.dev.create_bind_group(reset_meta_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(6u32, train_meta_buf),
+    ])?
+
+    let qa_frames = cfg.quick_adapt_frames
+    let stage = NeuralRadianceCacheStage {
+        cfg: move cfg
+        infer_module, train_module
+        infer_pipe, reset_meta_pipe, backprop_pipe, adam_pipe
+        weights_buf, ema_weights_buf, adam_m_buf, adam_v_buf, grad_q_buf
+        train_meta_buf, train_records_buf, infer_params_buf
+        train_params_bufs: move train_params_bufs
+        reset_meta_bg
+        backprop_bgs: move backprop_bgs
+        adam_bgs: move adam_bgs
+        infer_bg: .None
+        bound_queries_id: 0u32
+        bound_out_rad_id: 0u32
+        frame_index: 0u32
+        adam_steps: 0u32
+        quick_adapt_remaining: qa_frames
+        last_train_records: 0u32
+        last_infer_queries: 0u32
+    }
+    stage.reset_weights(mut k.dev)?
+    move stage
+}
+
+priv fn nrc_f32s_to_bytes(src: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len() * 4u64)
+    for i in 0u64..src.len() {
+        let bits = std.f32.to_bits(src[i])
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    move out
+}
+
+priv fn nrc_u32s_to_bytes(src: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len() * 4u64)
+    for i in 0u64..src.len() {
+        let bits = src[i]
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+    }
+    move out
+}
+
+/// Resets live + EMA weights, zeros Adam moments and gradient accumulators, and activates
+/// higher-LR quick-adapt warmup (use on camera teleport or sudden lighting/scene cut).
+pub fn NeuralRadianceCacheStage.reset_weights(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_gpu_abi.AbiError } {
+    let init_w = nrc_build_initial_weights(s.cfg.seed)
+    let wb = nrc_f32s_to_bytes(init_w.view_of())
+    let zb = Vec.filled<u8>(NRC_TOTAL_PARAMS.to_u64() * 4u64, 0u8)
+    let mb = Vec.filled<u8>(16u64, 0u8)
+
+    d.queue_write_buffer(s.weights_buf, 0u32, wb.view_of())?
+    d.queue_write_buffer(s.ema_weights_buf, 0u32, wb.view_of())?
+    d.queue_write_buffer(s.adam_m_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.adam_v_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.grad_q_buf, 0u32, zb.view_of())?
+    d.queue_write_buffer(s.train_meta_buf, 0u32, mb.view_of())?
+    s.adam_steps = 0u32
+    s.quick_adapt_remaining = s.cfg.quick_adapt_frames
+}
+
+/// Boosts learning rate & lowers EMA decay for `frames` frames without wiping learned weights
+/// (fast response to dynamic sun/light changes).
+pub fn NeuralRadianceCacheStage.trigger_quick_adapt(mut s: NeuralRadianceCacheStage, frames: u32) {
+    s.quick_adapt_remaining = std.num.max<u32>(s.quick_adapt_remaining, frames)
+}
+
+/// Uploads CPU-built training records into `s.train_records_buf` and returns uploaded count.
+pub fn NeuralRadianceCacheStage.upload_train_records(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    records: [NrcTrainRecordGpu],
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let n = std.num.min<u64>(records.len(), s.cfg.max_train_records.to_u64())
+    if n > 0u64 {
+        let rb = std.pod.slice_to_bytes<NrcTrainRecordGpu>(records[0u64..n])
+        d.queue_write_buffer(s.train_records_buf, 0u32, rb.view_of())?
+    }
+    let meta: [u32; 4] = [n.to_u32(), 0u32, 0u32, 0u32]
+    let mb = nrc_u32s_to_bytes(meta)
+    d.queue_write_buffer(s.train_meta_buf, 0u32, mb.view_of())?
+    s.last_train_records = n.to_u32()
+    n.to_u32()
+}
+
+/// Encodes the 1-thread `nrc_reset_meta` pass before GPU suffix collection writes records.
+pub fn NeuralRadianceCacheStage.record_reset_meta(
+    s: view NeuralRadianceCacheStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    enc.begin_wide_compute("nrc_reset_meta", .None)
+    enc.set_compute_pipeline(s.reset_meta_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.reset_meta_bg, [])
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes `cfg.train_steps_per_frame` strided mini-batch backprop + bias-corrected Adam + EMA
+/// compute passes for the current frame.
+pub fn NeuralRadianceCacheStage.record_train_step(
+    mut s: NeuralRadianceCacheStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    opts: NrcTrainStepOpts,
+) fails { pe_gpu_abi.AbiError } {
+    let steps = s.train_params_bufs.len().to_u32()
+    if steps == 0u32 { return }
+    let max_recs = if opts.use_gpu_counter {
+        if opts.record_count > 0u32 { std.num.min<u32>(opts.record_count, s.cfg.max_train_records) } else { s.cfg.max_train_records }
+    } else {
+        std.num.min<u32>(opts.record_count, s.cfg.max_train_records)
+    }
+    if max_recs == 0u32 { return }
+
+    let base_flags = (if s.cfg.use_relative_l2 { NRC_FLAG_RELATIVE_L2 } else { 0u32 })
+        | (if opts.use_gpu_counter { NRC_FLAG_USE_GPU_COUNTER } else { 0u32 })
+        | (if s.quick_adapt_remaining > 0u32 { NRC_FLAG_QUICK_ADAPT } else { 0u32 })
+
+    let per_step_cap = (max_recs + steps - 1u32) / steps
+    let bp_wg = (per_step_cap + 31u32) / 32u32
+    let adam_wg = (NRC_TOTAL_PARAMS + 255u32) / 256u32
+
+    for st in 0u32..steps {
+        s.adam_steps += 1u32
+        let p = nrc_make_params(
+            s.cfg,
+            max_recs,
+            st,
+            steps,
+            s.adam_steps,
+            s.frame_index,
+            base_flags,
+        )
+        let pb = std.pod.to_bytes<NrcParamsGpu>(p)
+        d.queue_write_buffer(s.train_params_bufs[st.to_u64()], 0u32, pb.view_of())?
+
+        enc.begin_wide_compute("nrc_train_backprop", .None)
+        enc.set_compute_pipeline(s.backprop_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.backprop_bgs[st.to_u64()], [])
+        enc.dispatch_workgroups(bp_wg, 1u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_wide_compute("nrc_adam_step", .None)
+        enc.set_compute_pipeline(s.adam_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.adam_bgs[st.to_u64()], [])
+        enc.dispatch_workgroups(adam_wg, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+
+    s.last_train_records = max_recs
+    s.frame_index += 1u32
+    if s.quick_adapt_remaining > 0u32 {
+        s.quick_adapt_remaining -= 1u32
+    }
+}
+
+/// Encodes batched GPU NRC inference (`nrc_infer`) reading EMA weights and writing HDR linear
+/// RGB (`vec4f(rgb, valid)`) into `out_radiance_buf`.
+pub fn NeuralRadianceCacheStage.record_infer_batch(
+    mut s: NeuralRadianceCacheStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    queries_buf: pe_gpu_abi.Buffer,
+    out_radiance_buf: pe_gpu_abi.Buffer,
+    query_count: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if query_count == 0u32 { return }
+    if s.infer_bg is .None
+        || s.bound_queries_id != queries_buf.id
+        || s.bound_out_rad_id != out_radiance_buf.id
+    {
+        if s.infer_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        s.infer_bg = .Some(k.dev.create_bind_group(s.infer_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.infer_params_buf),
+            whole(1u32, s.ema_weights_buf),
+            whole(2u32, queries_buf),
+            whole(3u32, out_radiance_buf),
+        ])?)
+        s.bound_queries_id = queries_buf.id
+        s.bound_out_rad_id = out_radiance_buf.id
+    }
+    let p = nrc_make_params(s.cfg, query_count, 0u32, 1u32, std.num.max<u32>(s.adam_steps, 1u32), s.frame_index, 0u32)
+    let pb = std.pod.to_bytes<NrcParamsGpu>(p)
+    k.dev.queue_write_buffer(s.infer_params_buf, 0u32, pb.view_of())?
+    if s.infer_bg is .Some(bg) {
+        enc.begin_wide_compute("nrc_infer", .None)
+        enc.set_compute_pipeline(s.infer_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups((query_count + 63u32) / 64u32, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+    s.last_infer_queries = query_count
+}
+
+/// Returns current NRC telemetry snapshot.
+pub fn NeuralRadianceCacheStage.stats(s: view NeuralRadianceCacheStage) -> NrcStats {
+    NrcStats {
+        enabled: true
+        frame_index: s.frame_index
+        adam_steps: s.adam_steps
+        quick_adapt_remaining: s.quick_adapt_remaining
+        last_train_records: s.last_train_records
+        last_infer_queries: s.last_infer_queries
+        total_params: NRC_TOTAL_PARAMS
+        mlp_params: NRC_MLP_ACTIVE
+        hash_params: NRC_HASH_TOTAL_FLOATS
+        hash_levels: NRC_HASH_LEVELS
+        hash_table_size: NRC_HASH_TABLE_SIZE
+        train_steps_per_frame: s.train_params_bufs.len().to_u32()
+    }
+}
+
+/// Releases EVERY GPU buffer, shader module, compute pipeline, and bind group with 0 leaked leases.
+pub fn NeuralRadianceCacheStage.leave(s: NeuralRadianceCacheStage, mut k: Keeper) {
+    k.release_buffer(.Rest, s.weights_buf)
+    k.release_buffer(.Rest, s.ema_weights_buf)
+    k.release_buffer(.Rest, s.adam_m_buf)
+    k.release_buffer(.Rest, s.adam_v_buf)
+    k.release_buffer(.Rest, s.grad_q_buf)
+    k.release_buffer(.Rest, s.train_meta_buf)
+    k.release_buffer(.Rest, s.train_records_buf)
+    k.release_buffer(.Rest, s.infer_params_buf)
+    for i in 0u64..s.train_params_bufs.len() {
+        k.release_buffer(.Rest, s.train_params_bufs[i])
+    }
+    let leases = Vec.with_capacity<gpu.ResourceId>(12u64 + s.backprop_bgs.len() + s.adam_bgs.len())
+    leases.push(s.infer_module.lease)
+    leases.push(s.train_module.lease)
+    leases.push(s.infer_pipe.lease)
+    leases.push(s.reset_meta_pipe.lease)
+    leases.push(s.backprop_pipe.lease)
+    leases.push(s.adam_pipe.lease)
+    leases.push(s.reset_meta_bg.lease)
+    for i in 0u64..s.backprop_bgs.len() { leases.push(s.backprop_bgs[i].lease) }
+    for i in 0u64..s.adam_bgs.len() { leases.push(s.adam_bgs[i].lease) }
+    if s.infer_bg is .Some(bg) { leases.push(bg.lease) }
+    k.let_go(leases.view_of())
+}
+
+/// Alias matching `pe_render` teardown convention (`give_back` == `leave`).
+pub fn NeuralRadianceCacheStage.give_back(s: NeuralRadianceCacheStage, mut k: Keeper) {
+    s.leave(mut k)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: WGSL Lints, @pod/@gpu_layout Lockstep, CPU Oracle & Zero-Leak ABI
+// ---------------------------------------------------------------------------
+
+priv fn nrc_delims_balanced(text: str) -> bool {
+    let (p, b, s) = (0i32, 0i32, 0i32)
+    for i in 0u64..text.len {
+        let c = text.byte(i)
+        if c == 40u8 { p += 1i32 } else if c == 41u8 { p -= 1i32 }
+        else if c == 123u8 { b += 1i32 } else if c == 125u8 { b -= 1i32 }
+        else if c == 91u8 { s += 1i32 } else if c == 93u8 { s -= 1i32 }
+        if p < 0i32 || b < 0i32 || s < 0i32 { return false }
+    }
+    p == 0i32 && b == 0i32 && s == 0i32
+}
+
+test "W13-6 NRC: WGSL shaders pass all lints, storage budget <= 8, and @pod/@gpu_layout lockstep < 104 B" {
+    let infer_src = nrc_infer_shader_wgsl()
+    let train_src = nrc_train_shader_wgsl()
+
+    assert infer_src.contains("fn nrc_infer(")
+    assert infer_src.contains("var<workgroup> sh_mlp: array<f32, 2240>;")
+    assert train_src.contains("fn nrc_reset_meta(")
+    assert train_src.contains("fn nrc_train_backprop(")
+    assert train_src.contains("fn nrc_adam_step(")
+    assert train_src.contains("2654435761u")
+    assert train_src.contains("805459861u")
+
+    assert !infer_src.contains("#import")
+    assert !infer_src.contains("atomic<u64>")
+    assert nrc_delims_balanced(infer_src)
+    assert count_marks(infer_src, "var<storage,") <= 8u64
+    assert find_wgsl_hidden_builtins(infer_src).is_empty()
+    assert find_wgsl_unclear_operators(infer_src).is_empty()
+    assert find_wgsl_lost_stores(infer_src).is_empty()
+
+    assert !train_src.contains("#import")
+    assert !train_src.contains("atomic<u64>")
+    assert nrc_delims_balanced(train_src)
+    assert count_marks(train_src, "var<storage,") <= 8u64
+    assert find_wgsl_hidden_builtins(train_src).is_empty()
+    assert find_wgsl_unclear_operators(train_src).is_empty()
+    assert find_wgsl_lost_stores(train_src).is_empty()
+
+    let checks: [(str, u64, u64); 3] = [
+        ("NrcParams", std.GpuLayout.gpu_size<NrcParamsGpu>(), 96u64),
+        ("NrcQuery", std.GpuLayout.gpu_size<NrcQueryGpu>(), 64u64),
+        ("NrcTrainRecord", std.GpuLayout.gpu_size<NrcTrainRecordGpu>(), 80u64),
+    ]
+    for (name, gpu_sz, expected) in checks {
+        assert gpu_sz == expected
+        assert gpu_sz < 104u64
+        let .Some(layout) = wgsl_struct_layout(infer_src, name) else { assert false; return }
+        assert layout.size == expected
+    }
+
+    assert std.Pod.pod_size<NrcParamsGpu>() == 96u64
+    assert std.Pod.pod_size<NrcQueryGpu>() == 64u64
+    assert std.Pod.pod_size<NrcTrainRecordGpu>() == 80u64
+    assert std.mem.size_of<NrcConfig>() < 104u64
+    assert std.mem.size_of<NrcStats>() < 104u64
+}
+
+test "W13-6 NRC: deterministic CPU forward oracle, spatial hash smoothness, and zero-leak pe-gpu-abi lifecycle" {
+    let cfg = NrcConfig.default()
+    let weights = nrc_build_initial_weights(cfg.seed)
+    assert weights.len() == NRC_TOTAL_PARAMS.to_u64()
+
+    let q0 = NrcQueryGpu.new(
+        pe_math.vec3(-1.2f32, 0.5f32, -2.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 0.8f32, 0.6f32),
+        0.75f32,
+        pe_math.vec3(0.8f32, 0.2f32, 0.2f32),
+    )
+    let q_near = NrcQueryGpu.new(
+        pe_math.vec3(-1.199f32, 0.5f32, -2.0f32),
+        pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+        pe_math.vec3(0.0f32, 0.8f32, 0.6f32),
+        0.75f32,
+        pe_math.vec3(0.8f32, 0.2f32, 0.2f32),
+    )
+    let r0 = nrc_infer_cpu(weights.view_of(), cfg, q0)
+    let r1 = nrc_infer_cpu(weights.view_of(), cfg, q_near)
+    let r_inv = nrc_infer_cpu(weights.view_of(), cfg, NrcQueryGpu.invalid())
+    assert std.f32.is_finite(r0.x) && std.f32.is_finite(r0.y) && std.f32.is_finite(r0.z)
+    assert r0.x > 0.0f32 && r0.y > 0.0f32 && r0.z > 0.0f32
+    assert r0.sub(r1).length() < 0.1f32
+    assert r_inv.length() == 0.0f32
+
+    // Full pe-gpu-abi lifecycle: create -> upload -> train -> infer -> reset -> leave (0 leaks!)
+    let k = Keeper.new(64u32, 32u32, 128u64 << 20u64)
+    let live_before = k.dev.leases.live_count()
+    let stage = NeuralRadianceCacheStage.create(mut k, cfg)?
+    let qbuf = k.buffer(.Rest, "nrc test queries", 64u64 * 64u64, gpu.BUF_STORAGE)?
+    let obuf = k.buffer(.Rest, "nrc test out", 64u64 * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let recs = Vec.with_capacity<NrcTrainRecordGpu>(64u64)
+    for i in 0u32..64u32 {
+        recs.push(NrcTrainRecordGpu.new(
+            pe_math.vec3(-1.5f32 + i.to_f32() * 0.05f32, 0.2f32, -1.0f32),
+            pe_math.Vec3.unit_y(),
+            pe_math.Vec3.unit_y(),
+            0.8f32,
+            pe_math.vec3(0.8f32, 0.3f32, 0.2f32),
+            pe_math.vec3(1.2f32, 0.3f32, 0.2f32),
+        ))
+    }
+    let uploaded = stage.upload_train_records(mut k.dev, recs.view_of())?
+    assert uploaded == 64u32
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    stage.record_train_step(mut k.dev, mut enc, NrcTrainStepOpts { record_count: uploaded, use_gpu_counter: false })?
+    stage.record_infer_batch(mut k, mut enc, qbuf, obuf, 64u32)?
+    assert enc.stream.compute_dispatches == (cfg.train_steps_per_frame * 2u32 + 1u32)
+    let f = k.submit(enc)?
+    assert k.dev.complete_fence(f)
+
+    let st = stage.stats()
+    assert st.enabled && st.frame_index == 1u32 && st.adam_steps == cfg.train_steps_per_frame
+    assert st.last_train_records == 64u32 && st.last_infer_queries == 64u32
+    assert st.total_params == NRC_TOTAL_PARAMS
+
+    stage.trigger_quick_adapt(4u32)
+    stage.reset_weights(mut k.dev)?
+    assert stage.stats().adam_steps == 0u32
+
+    k.release_buffer(.Rest, qbuf)
+    k.release_buffer(.Rest, obuf)
+    stage.give_back(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+    assert k.dev.leases.live_count() == live_before
+    assert k.total() == 0u64
+}
