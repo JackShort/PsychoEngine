@@ -1,0 +1,473 @@
+/// `pe-deformer`: Engine-owned `SKIN_REPLACED` compute deformer plugin host.
+///
+/// Manages ONLY explicitly opted-in hero figures (`actors: Vec<DeformedActor>` — 0 entries,
+/// 0 GPU buffers, 0 shader compiles, and O(1) CPU for unopted LBS crowds of 1,000+ units!).
+///
+/// Each opted-in figure runs ONE compute pass per picture during `RenderStage.VertexDeform`,
+/// writing model-local deformed `(pos, normal, tangent)` (48 B / vertex) into its dedicated
+/// `SKIN_REPLACED` bank in `LivingModels.motion_buffer()`, which is then read directly by:
+///   - Main forward view (`main.wgsl`, skipping LBS in `deform()`)
+///   - Depth prepass (`visual_depth`, exact `CMP_EQUAL` parity)
+///   - Sun & lamp shadows (`caster_point` / `model_shadow`)
+///   - Motion vectors (`o.old` via alternating previous bank + root `old` affine)
+///   - Deferred VisBuffer (`deferred_light.wgsl::deferred_vis_models_vs`)
+///   - Hardware RT BLAS refit (`HwrtSkinnedCharacter.external_deformed_vb`, skipping `skin_to_blas_verts`)
+namespace pe_deformer
+
+/// Bitflags selecting which deformer stages run on an opted-in figure.
+pub const DEFORMER_STAGE_DQ: u32 = 1u32
+/// Reserved for Phase B pose-driven corrective shapes (shoulder/elbow).
+pub const DEFORMER_STAGE_CORRECTIVE: u32 = 2u32
+/// Reserved for Phase B Neural ML Deformer.
+pub const DEFORMER_STAGE_ML: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub struct DeformerStageFlags {
+    pub bits: u32 = DEFORMER_STAGE_DQ
+}
+
+pub fn DeformerStageFlags.dq() -> DeformerStageFlags { DeformerStageFlags { bits: DEFORMER_STAGE_DQ } }
+
+pub fn DeformerStageFlags.has(f: DeformerStageFlags, bit: u32) -> bool { (f.bits & bit) != 0u32 }
+
+/// Opt-in registration descriptor for a single actor piece (strictly < 64 B, no large copy).
+pub struct DeformerOptInDesc {
+    pub entity_id: str
+    pub actor: u64
+    pub part: u64
+    pub piece: u64
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub actor_tag: u32 = 0u32
+    pub joint_count: u32 = 1u32
+    pub travel: f32 = 4.0f32
+    pub stages: DeformerStageFlags = DeformerStageFlags { bits: DEFORMER_STAGE_DQ }
+}
+
+/// Per-opted-in-figure GPU deformation state. Allocated ONLY for figures that explicitly opt in.
+pub struct DeformedActor {
+    pub entity_id: str
+    pub actor: u64
+    pub part: u64
+    pub piece: u64
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub actor_tag: u32
+    pub joint_count: u32
+    pub stream_index: u64
+    pub stages: DeformerStageFlags
+    pub active: bool = true
+    pub use_external_dq: bool = false
+    pub ever_dispatched: bool = false
+    pub pending_dispatch: bool = false
+    pub dst_word: u32 = 0u32
+    pub dq_capacity: u32
+    pub rest_vb: pe_gpu_abi.Buffer
+    pub dq_buf: pe_gpu_abi.Buffer
+    pub params_buf: pe_gpu_abi.Buffer
+    bg: Option<pe_gpu_abi.BindGroup> = .None
+    bound_table_id: u32 = 0u32
+    bound_joints_id: u32 = 0u32
+    bound_dq_id: u32 = 0u32
+}
+
+priv fn DeformedActor.retire_all(move a: DeformedActor, mut dev: pe_gpu_abi.GpuDevice) {
+    if a.bg is .Some(bg) { let _ = dev.retire_resource(bg.lease) }
+    let _ = dev.retire_resource(a.rest_vb.lease)
+    let _ = dev.retire_resource(a.dq_buf.lease)
+    let _ = dev.retire_resource(a.params_buf.lease)
+}
+
+/// Host orchestrator managing opted-in mesh deformers (`pe-deformer`) across frames.
+/// Zero GPU allocations, zero heap allocations, and O(1) no-op when `actors.is_empty()`.
+pub struct DeformerHost {
+    programs: Option<DqDeformerPrograms> = .None
+    pub actors: Vec<DeformedActor> = []
+    pub correctives: CorrectiveShapeChain = CorrectiveShapeChain {}
+    pub frame_epoch: u32 = 0u32
+    pub dispatch_count: u64 = 0u64
+    pub fault: Option<str> = .None
+}
+
+pub fn DeformerHost.new() -> DeformerHost {
+    DeformerHost {}
+}
+
+/// True when zero figures have opted in and zero GPU shaders/buffers have been allocated.
+pub fn DeformerHost.is_dormant(h: view DeformerHost) -> bool {
+    h.actors.is_empty() && h.programs is .None
+}
+
+/// Number of `SKIN_REPLACED` `VertexMotion` banks allocated by this host (0 for LBS crowds).
+pub fn DeformerHost.allocated_bank_count(h: view DeformerHost) -> u64 {
+    h.actors.len()
+}
+
+/// Number of per-actor GPU buffers owned by this host (`3 * actors.len()`, 0 when dormant).
+pub fn DeformerHost.gpu_buffer_count(h: view DeformerHost) -> u64 {
+    h.actors.len() * 3u64
+}
+
+/// Number of currently active opted-in figures.
+pub fn DeformerHost.active_figure_count(h: view DeformerHost) -> u64 {
+    let n = 0u64
+    for i in 0u64..h.actors.len() {
+        if h.actors[i].active { n += 1u64 }
+    }
+    n
+}
+
+/// Finds an already-opted-in actor slot by `(actor, part, piece)`.
+pub fn DeformerHost.find_slot(h: view DeformerHost, actor: u64, part: u64, piece: u64) -> Option<u64> {
+    for i in 0u64..h.actors.len() {
+        if h.actors[i].actor == actor && h.actors[i].part == part && h.actors[i].piece == piece {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the first opted-in actor slot matching `entity_id`.
+pub fn DeformerHost.find_by_entity(h: view DeformerHost, entity_id: str) -> Option<u64> {
+    for i in 0u64..h.actors.len() {
+        if h.actors[i].entity_id == entity_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn DeformerHost.ensure_programs(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice) -> Result<(), str> {
+    if h.programs is .Some(_) { return .Ok(()) }
+    let made = DqDeformerPrograms.create(mut dev) catch {
+        err => return .Err("pe-deformer shader/pipeline compile failed: ${err}")
+    }
+    h.programs = .Some(move made)
+    .Ok(())
+}
+
+/// Opts one skinned actor piece into single-pass GPU Dual-Quaternion skinning using `art.ModelVertex`
+/// rest geometry. Lazily compiles the DQ compute shader and allocates ONLY this figure's
+/// `SKIN_REPLACED` `VertexMotion` bank and GPU buffers (0 cost for all other actors).
+pub fn DeformerHost.opt_in_actor(
+    mut h: DeformerHost,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+    desc: DeformerOptInDesc,
+    rest_verts: [art.ModelVertex],
+) -> Result<u64, str> {
+    if h.find_slot(desc.actor, desc.part, desc.piece) is .Some(existing) {
+        h.actors[existing].active = true
+        return .Ok(existing)
+    }
+    let packed = Vec.with_capacity<DeformerRestVertexGpu>(rest_verts.len())
+    for i in 0u64..rest_verts.len() {
+        packed.push(DeformerRestVertexGpu.from_model_vertex(rest_verts[i]))
+    }
+    h.opt_in_actor_gpu_verts(mut k, mut painter, desc, packed.view_of())
+}
+
+/// Opts one skinned actor piece into single-pass GPU Dual-Quaternion skinning from pre-packed
+/// 64-byte `DeformerRestVertexGpu` vertices.
+pub fn DeformerHost.opt_in_actor_gpu_verts(
+    mut h: DeformerHost,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+    desc: DeformerOptInDesc,
+    rest_verts: [DeformerRestVertexGpu],
+) -> Result<u64, str> {
+    if h.find_slot(desc.actor, desc.part, desc.piece) is .Some(existing) {
+        h.actors[existing].active = true
+        return .Ok(existing)
+    }
+    if desc.vertex_count == 0u32 || rest_verts.len() < desc.vertex_count.to_u64() {
+        return .Err("pe-deformer opt-in requires rest vertices covering vertex_count")
+    }
+    h.ensure_programs(mut k.dev)?
+
+    let key = pe_render.VertexMotion {
+        actor: desc.actor
+        part: desc.part
+        piece: desc.piece
+        first: desc.first_vertex
+        count: desc.vertex_count
+        travel: desc.travel
+        replace_skin: true
+    }
+    let stream_index = painter.allocate_motion_stream(mut k, key)?
+
+    let vcount = desc.vertex_count.to_u64()
+    let rest_bytes = std.pod.slice_to_bytes<DeformerRestVertexGpu>(rest_verts[0u64..vcount])
+    let rest_vb = k.dev.create_buffer("pe_deformer_rest_vb", gpu.BufferDesc {
+        size: std.num.max(rest_bytes.len(), DEFORMER_REST_VERTEX_BYTES)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("pe-deformer failed to allocate rest vertex buffer") }
+    k.dev.queue_write_buffer(rest_vb, 0u32, rest_bytes) catch {
+        _ => {
+            let _ = k.dev.retire_resource(rest_vb.lease)
+            return .Err("pe-deformer failed to upload rest vertices")
+        }
+    }
+
+    let jcap = std.num.max(desc.joint_count, 1u32)
+    let init_dqs = Vec.filled<pe_render.DualQuatGpu>(jcap.to_u64(), pe_render.DualQuatGpu.identity())
+    let dq_bytes = std.pod.vec_as_bytes<pe_render.DualQuatGpu>(init_dqs)
+    let dq_buf = k.dev.create_buffer("pe_deformer_dq_palette", gpu.BufferDesc {
+        size: dq_bytes.len()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = k.dev.retire_resource(rest_vb.lease)
+            return .Err("pe-deformer failed to allocate DQ palette buffer")
+        }
+    }
+    k.dev.queue_write_buffer(dq_buf, 0u32, dq_bytes) catch {
+        _ => {
+            let _ = k.dev.retire_resource(rest_vb.lease)
+            let _ = k.dev.retire_resource(dq_buf.lease)
+            return .Err("pe-deformer failed to initialize DQ palette buffer")
+        }
+    }
+
+    let params_buf = k.dev.create_buffer("pe_deformer_params", gpu.BufferDesc {
+        size: DQ_DEFORM_PARAMS_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = k.dev.retire_resource(rest_vb.lease)
+            let _ = k.dev.retire_resource(dq_buf.lease)
+            return .Err("pe-deformer failed to allocate params buffer")
+        }
+    }
+
+    let slot = h.actors.len()
+    h.actors.push(DeformedActor {
+        entity_id: desc.entity_id.clone()
+        actor: desc.actor
+        part: desc.part
+        piece: desc.piece
+        first_vertex: desc.first_vertex
+        vertex_count: desc.vertex_count
+        actor_tag: desc.actor_tag
+        joint_count: jcap
+        stream_index
+        stages: desc.stages
+        dq_capacity: jcap
+        rest_vb, dq_buf, params_buf
+    })
+    .Ok(slot)
+}
+
+/// Uploads a compact 32 B/joint `DualQuatGpu` palette for opted-in figure `slot` (Mode 0).
+pub fn DeformerHost.set_actor_dq_palette(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    dqs: [pe_render.DualQuatGpu],
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if dqs.is_empty() { return .Ok(()) }
+    let need = dqs.len().to_u32()
+    if need > h.actors[slot].dq_capacity {
+        let next_cap = std.num.max(need, h.actors[slot].dq_capacity * 2u32)
+        let next_buf = dev.create_buffer("pe_deformer_dq_palette", gpu.BufferDesc {
+            size: next_cap.to_u64() * 32u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        }) catch { _ => return .Err("pe-deformer failed to grow DQ palette buffer") }
+        let old = h.actors[slot].dq_buf
+        h.actors[slot].dq_buf = next_buf
+        h.actors[slot].dq_capacity = next_cap
+        let _ = dev.retire_resource(old.lease)
+    }
+    let raw = std.pod.slice_to_bytes<pe_render.DualQuatGpu>(dqs)
+    dev.queue_write_buffer(h.actors[slot].dq_buf, 0u32, raw) catch {
+        _ => return .Err("pe-deformer failed to upload DQ palette")
+    }
+    h.actors[slot].joint_count = need
+    h.actors[slot].use_external_dq = true
+    h.actors[slot].active = true
+    .Ok(())
+}
+
+/// Uploads raw packed `[rx, ry, rz, rw, dx, dy, dz, dw]` dual quaternions (e.g. from `pe_stage.StageDqPalette`)
+/// with normalization and optional blend weight `blend` against identity.
+pub fn DeformerHost.set_actor_dq_raw(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    raw_dqs: [[f32; 8]],
+    blend: f32 = 1.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if raw_dqs.is_empty() { return .Ok(()) }
+    let packed = Vec.with_capacity<pe_render.DualQuatGpu>(raw_dqs.len())
+    for i in 0u64..raw_dqs.len() {
+        let target = normalize_dq_raw(raw_dqs[i])
+        packed.push(blend_dq(pe_render.DualQuatGpu.identity(), target, blend))
+    }
+    h.set_actor_dq_palette(mut dev, slot, packed.view_of())
+}
+
+/// Switches opted-in figure `slot` to Mode 1 (reading posed 4x4 `LivingModels.joints_buffer()`
+/// directly on GPU and converting to DQ inside `dq_skin_deform`, with 0 CPU joint copy).
+pub fn DeformerHost.use_living_joints(mut h: DeformerHost, slot: u64) {
+    if slot >= h.actors.len() { return }
+    h.actors[slot].use_external_dq = false
+    h.actors[slot].active = true
+}
+
+/// Retires one opted-in figure's `SKIN_REPLACED` stream (reverts that figure to LBS cleanly).
+pub fn DeformerHost.retire_actor(mut h: DeformerHost, mut living: pe_render.LivingModels, slot: u64) {
+    if slot >= h.actors.len() { return }
+    h.actors[slot].active = false
+    h.actors[slot].pending_dispatch = false
+    living.retire_motion(h.actors[slot].stream_index)
+}
+
+/// Publishes alternating `SKIN_REPLACED` destination banks BEFORE `Painter.draw_deformed` so
+/// `ObjectRow.refs[3]` carries `MOTION_STREAM` on Frame 0 and every subsequent frame.
+/// Strictly O(1) instant return when no figures are opted in!
+pub fn DeformerHost.prepare_frame(
+    mut h: DeformerHost,
+    mut k: pe_render.Keeper,
+    mut living: pe_render.LivingModels,
+    cut: bool,
+) -> Result<u64, str> {
+    if h.actors.is_empty() { return .Ok(0u64) }
+    if h.frame_epoch == 0xffff_ffffu32 { h.frame_epoch = 1u32 } else { h.frame_epoch += 1u32 }
+    let active_count = 0u64
+    for i in 0u64..h.actors.len() {
+        if !h.actors[i].active {
+            living.retire_motion(h.actors[i].stream_index)
+            h.actors[i].pending_dispatch = false
+            continue
+        }
+        let is_cut = cut || !h.actors[i].ever_dispatched
+        let dst_word = living.gpu_motion(
+            mut k,
+            h.actors[i].stream_index,
+            h.frame_epoch,
+            h.actors[i].first_vertex,
+            h.actors[i].vertex_count,
+            is_cut,
+        )?
+        h.actors[i].dst_word = dst_word
+        h.actors[i].pending_dispatch = true
+        active_count += 1u64
+    }
+    .Ok(active_count)
+}
+
+/// Enqueues compute `VertexJob`s on `LivingModels` during `RenderStage.VertexDeform`.
+/// Runs ONCE per picture per opted-in figure, feeding main view, depth, shadows, motion vectors,
+/// deferred VisBuffer, AND HWRT BLAS refit from the exact same deformed bank.
+/// Strictly O(1) instant return when dormant!
+pub fn DeformerHost.enqueue_vertex_jobs(
+    mut h: DeformerHost,
+    mut living: pe_render.LivingModels,
+    mut k: pe_render.Keeper,
+) -> bool {
+    if h.actors.is_empty() { return true }
+    let .Some(prog) = h.programs else { return true }
+    let table_buf = living.motion_buffer()
+    let joints_buf = living.joints_buffer()
+    let ok = true
+    for i in 0u64..h.actors.len() {
+        if !h.actors[i].active || !h.actors[i].pending_dispatch { continue }
+        let mode: u32 = if h.actors[i].use_external_dq { DQ_MODE_COMPACT_PALETTE } else { DQ_MODE_LIVING_MATS }
+        let jbase = 0u32
+        let jcount = h.actors[i].joint_count
+        if mode == DQ_MODE_LIVING_MATS {
+            if living.motion_gpu_joint_slice(h.actors[i].stream_index) is .Some((jb, jc)) {
+                jbase = jb
+                jcount = jc
+            }
+        }
+        let params = DqDeformParamsGpu {
+            counts: std.simd.u32x4.from_array([h.actors[i].vertex_count, h.actors[i].dst_word, jbase, std.num.max(jcount, 1u32)])
+            mode_flags: std.simd.u32x4.from_array([mode, h.actors[i].stages.bits, 0u32, 0u32])
+        }
+        if (try k.dev.queue_write_buffer(h.actors[i].params_buf, 0u32, std.pod.to_bytes<DqDeformParamsGpu>(params))) is .Err(_) {
+            h.fault = .Some("pe-deformer failed to write params uniform")
+            ok = false
+            continue
+        }
+        let need_bg = h.actors[i].bg is .None
+            || h.actors[i].bound_table_id != table_buf.id
+            || h.actors[i].bound_joints_id != joints_buf.id
+            || h.actors[i].bound_dq_id != h.actors[i].dq_buf.id
+        if need_bg {
+            if std.mem.replace(mut h.actors[i].bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+                let _ = k.dev.retire_resource(old_bg.lease)
+            }
+            let made_bg = try k.dev.create_bind_group(prog.bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].params_buf.id, offset: 0u32, size: DQ_DEFORM_PARAMS_BYTES.to_u32() },
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].rest_vb.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].dq_buf.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: joints_buf.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: table_buf.id, offset: 0u32, size: 0u32 },
+            ])
+            match made_bg {
+                .Ok(bg) => {
+                    h.actors[i].bg = .Some(bg)
+                    h.actors[i].bound_table_id = table_buf.id
+                    h.actors[i].bound_joints_id = joints_buf.id
+                    h.actors[i].bound_dq_id = h.actors[i].dq_buf.id
+                }
+                .Err(_) => {
+                    h.fault = .Some("pe-deformer failed to create compute bind group")
+                    ok = false
+                    continue
+                }
+            }
+        }
+        if h.actors[i].bg is .Some(bg) {
+            let groups = (h.actors[i].vertex_count + 63u32) / 64u32
+            living.register_vertex_job(pe_render.VertexJob {
+                pipe: prog.pipe
+                data: bg
+                pose: .None
+                groups
+            })
+            h.actors[i].ever_dispatched = true
+            h.actors[i].pending_dispatch = false
+            h.dispatch_count += 1u64
+        }
+    }
+    ok
+}
+
+/// Binds each active opted-in figure's shared `SKIN_REPLACED` deformed vertex bank onto matching
+/// `HwrtSkinnedCharacter` entries so HWRT refits directly from the same GPU buffer (0 second skin pass!).
+pub fn DeformerHost.bind_hwrt_shared_views(
+    h: view DeformerHost,
+    living: view pe_render.LivingModels,
+    mut mgr: pe_render.HwrtTlasManager,
+) -> u32 {
+    if h.actors.is_empty() { return 0u32 }
+    let bound = 0u32
+    for i in 0u64..h.actors.len() {
+        if !h.actors[i].active || h.actors[i].actor_tag == 0u32 { continue }
+        if living.motion_current_bank_view(h.actors[i].stream_index) is .Some((buf, first_v, stride)) {
+            if mgr.bind_external_deformed_vb_by_custom_id(h.actors[i].actor_tag, buf, first_v, stride) {
+                bound += 1u32
+            }
+        }
+    }
+    bound
+}
+
+/// Releases every GPU buffer, bind group, shader, layout, and pipeline owned by `DeformerHost`
+/// with zero leaked GPU leases.
+pub fn DeformerHost.retire_all(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice) {
+    let old_actors = std.mem.replace(mut h.actors, Vec.new<DeformedActor>())
+    for item in move old_actors {
+        let a = move item
+        a.retire_all(mut dev)
+    }
+    if std.mem.replace(mut h.programs, Option<DqDeformerPrograms>.None) is .Some(p_in) {
+        let p = move p_in
+        p.retire_all(mut dev)
+    }
+    h.correctives.clear()
+    h.frame_epoch = 0u32
+    h.fault = .None
+}

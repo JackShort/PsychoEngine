@@ -1,0 +1,63 @@
+/// Stage-2 corrective deformation seam for `pe-deformer` (Phase B extension point).
+///
+/// Designed so pose-driven shoulder/elbow corrective shapes (`PoseSpaceShape`) and neural
+/// ML Deformer layers (`MlDeformer`) execute directly in-place on the exact same
+/// `SKIN_REPLACED` model-local `(pos, normal, tangent)` stream immediately after Stage-1
+/// DQ skinning — with 0 core shader changes and 0 runtime cost while empty.
+namespace pe_deformer
+
+/// Kind of Stage-2 corrective deformation layer chained after Stage-1 skinning.
+@derive(Copy, Eq, Show)
+pub enum CorrectiveLayerKind {
+    /// Pose-space radial basis / linear corrective delta shapes (shoulder, elbow, knee).
+    PoseSpaceShape
+    /// Neural ML Deformer per-vertex corrective delta network.
+    MlDeformer
+}
+
+/// Compact descriptor for one registered Stage-2 corrective layer (strictly < 48 B).
+@derive(Copy)
+pub struct CorrectiveLayerDesc {
+    pub actor_slot: u32
+    pub kind: CorrectiveLayerKind
+    pub weight: f32 = 1.0f32
+    pub enabled: bool = true
+}
+
+/// Interface for Phase B Stage-2 corrective compute layers operating on a `SKIN_REPLACED` stream.
+pub trait CorrectiveShapeLayer {
+    fn layer_kind(layer: view Self) -> CorrectiveLayerKind
+    fn is_active(layer: view Self) -> bool
+    fn enqueue_corrective_job(
+        mut layer: Self,
+        mut living: pe_render.LivingModels,
+        mut k: pe_render.Keeper,
+        dst_word_offset: u32,
+        vertex_count: u32,
+    ) -> bool
+}
+
+/// Zero-cost Stage-2 corrective chain placeholder owned by `DeformerHost`.
+/// Allocates 0 GPU buffers and executes in O(1) (`layers.is_empty()`) until Phase B layers attach.
+pub struct CorrectiveShapeChain {
+    pub layers: Vec<CorrectiveLayerDesc> = []
+    pub dispatch_count: u64 = 0u64
+}
+
+pub fn CorrectiveShapeChain.new() -> CorrectiveShapeChain {
+    CorrectiveShapeChain {}
+}
+
+pub fn CorrectiveShapeChain.is_empty(c: view CorrectiveShapeChain) -> bool {
+    c.layers.is_empty()
+}
+
+pub fn CorrectiveShapeChain.register(mut c: CorrectiveShapeChain, desc: CorrectiveLayerDesc) -> u64 {
+    let idx = c.layers.len()
+    c.layers.push(desc)
+    idx
+}
+
+pub fn CorrectiveShapeChain.clear(mut c: CorrectiveShapeChain) {
+    c.layers.clear()
+}

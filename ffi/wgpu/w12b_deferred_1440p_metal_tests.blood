@@ -806,7 +806,7 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_hdr10")
         }
 
-        // --- 2G. LivingModels.set_skin_mode(.DualQuaternion) DQ Palette & ROW_SKIN_DQ_COMPACT Wiring ---
+        // --- 2G. Engine-Owned SKIN_REPLACED Swap Point + pe-deformer DQ Skinning Wiring ---
         {
             WgpuRaw.clear_resources(ctx)
             let p = w12b_e2e_scene()?
@@ -816,8 +816,8 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             let baseline = k.dev.leases.live_count()
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
 
-            // Build a real 1-joint skinned `art.Model` + `SceneCast` + `LivingModels` so `t.draw()`
-            // executes real skeletal posing -> `send_dq_palette` -> `geometry_for_mode` -> `ROW_SKIN_DQ_COMPACT`!
+            // Build a real 1-joint skinned `art.Model` + `SceneCast` + `LivingModels` and opt it
+            // into `pe_deformer.DeformerHost` via the engine-owned `SKIN_REPLACED` swap point!
             let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
             let stream = art.VisualStream.new()
             for vi in 0u64..box_mesh.vertices.len() {
@@ -870,9 +870,12 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             let (living, actors) = pe_render.LivingModels.of(
                 mut k, move cast, move shown_vec, [move pose_m], [move bounce_m], world.RigTracks {}, [], 0u64,
             )?
-            let vb = k.filled(.Geometry, "w12b_dq_vb", gpu.BUF_STORAGE, std.pod.vec_as_bytes<art.ModelVertex>(stream.vertices))?
+            let (card_words, card_indices) = art.pack_card(stream.vertices.view_of(), stream.indices.view_of())
+            let vb_bytes = std.bytes.Bytes.new()
+            for wi in 0u64..card_words.len() { vb_bytes.push_u32_le(card_words[wi]) }
+            let vb = k.filled(.Geometry, "w12b_dq_vb", gpu.BUF_STORAGE, vb_bytes.view_of())?
             let ib_bytes = std.bytes.Bytes.new()
-            for ii in 0u64..stream.indices.len() { ib_bytes.push_u32_le(stream.indices[ii]) }
+            for ii in 0u64..card_indices.len() { ib_bytes.push_u32_le(card_indices[ii]) }
             let ib = k.filled(.Geometry, "w12b_dq_ib", gpu.BUF_INDEX | gpu.BUF_STORAGE, ib_bytes.view_of())?
             let geom = living.geometry(vb, ib)
             t.follow_models(mut k, pe_render.InstanceLists.new([move draw_m], move actors), geom, 16u64)?
@@ -884,27 +887,39 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             living.step(poses, 1.0f32, 0.0f32, true)
             t.live(move living)
 
-            assert t.skin_mode() == .Lbs
-            t.set_skin_mode(mut k, .DualQuaternion)
-            assert t.skin_mode() == .DualQuaternion
-            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            // Default LBS scene allocates 0 deformer streams
+            assert t.scene[0u64].living[0u64].motion_count() == 0u64
+            let deformer = pe_deformer.DeformerHost.new()
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "dq_hero", actor: 0u64, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: stream.vertices.len().to_u32(), joint_count: 1u32,
+                },
+                stream.vertices.view_of(),
+            ) else { assert false; return }
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [pe_render.DualQuatGpu.identity()]) else { assert false; return }
+            let .Ok(active_n) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            assert active_n == 1u64
+            let .Ok(_) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
             w12b_send_checked(ctx, mut k.dev, "e2e_dq_skin_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
-            assert t.skin_mode() == .DualQuaternion
-            if t.scene[0u64].living[0u64].dq_joint_buffer() is .Some(dq_buf) {
-                assert t.scene[0u64].geometry.joints.id == dq_buf.id
-            } else {
-                assert false
-            }
-            let saw_dq_row = false
+            assert t.scene[0u64].living[0u64].has_replaced_skin_streams()
+            assert deformer.dispatch_count == 1u64
+            let saw_stream_row = false
             for ri in 0u64..t.scene[0u64].lists.instances.len() {
-                if (t.scene[0u64].lists.instances[ri].custom[2u64] & pe_render.ROW_SKIN_DQ_COMPACT) != 0u32 {
-                    saw_dq_row = true
+                if (t.scene[0u64].lists.instances[ri].refs[3u64] & 0x8000_0000u32) != 0u32 {
+                    saw_stream_row = true
                 }
             }
-            assert saw_dq_row
-            w12b_append_report("E2E_DQ_SKIN_WIRING | mode=DualQuaternion dq_buf_bound=true row_skin_dq_compact=true")
+            assert saw_stream_row
+            w12b_append_report("E2E_DQ_SKIN_WIRING | mode=pe-deformer SKIN_REPLACED=true dispatches=1")
+            deformer.retire_all(mut k.dev)
             k.release_buffer(.Geometry, vb)
             k.release_buffer(.Geometry, ib)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_dq_skin")

@@ -1072,11 +1072,7 @@ fn Painter.draw_deformed(
         t.look_out(mut k)?
     }
     if moves {
-        t.sync_living_skin_mode(mut k)
         t.scene[0u64].send(mut k, t.light, state)?
-        if !t.scene[0u64].living.is_empty() && t.scene[0u64].living[0u64].skin_mode != .Lbs {
-            t.sync_living_skin_mode(mut k)
-        }
         if t.scene[0u64].needs_bind(t.surfaces.absent) {
             let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
             t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, fwd_reads.view_of())?
@@ -1119,11 +1115,10 @@ fn Painter.draw_deformed(
         ]
     }
 
-    // Stage 0 / SpineSlot.PreCompute: plugin compute + W10-G1 HWRT TLAS + W10-G3 Hair XPBD/DSM + storm clouds
+    // Stage 0 / SpineSlot.PreCompute: plugin compute + W10-G3 Hair XPBD/DSM + weather + nanite tessellation + storm clouds
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
     on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !secondary && !how.unseen && !p.tiles_only {
-        t.record_w10_hwrt_tlas(mut k, mut e, p)?
         t.record_w10_hair_precompute(mut k, mut e, p)?
         t.record_w13_weather_surface(mut k, mut e, p, fresh)?
         t.record_w13_nanite_tessellation(mut k, mut e, p)?
@@ -1139,13 +1134,18 @@ fn Painter.draw_deformed(
             }
         }
     }
-    // Stage 1: VertexDeform (cloth/hair/morph compute plugins)
+    // Stage 1: VertexDeform (cloth/hair/deformer compute plugins — writes SKIN_REPLACED banks once per picture)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
     if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() {
         if !on_deform(mut t.scene[0u64].living[0u64],mut k) { fail pe_gpu_abi.AbiError.InvalidLayout }
         t.scene[0u64].living[0u64].deform(mut e)
     }
     on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
+    // W10-G1 HWRT TLAS & Skinned BLAS Refit runs immediately after VertexDeform so opted-in
+    // SKIN_REPLACED characters refit directly from the shared deformed vertex buffer with 0 extra skinning pass!
+    if !secondary && !how.unseen && !p.tiles_only {
+        t.record_w10_hwrt_tlas(mut k, mut e, p)?
+    }
 
     if !secondary {
         if toggles.clouds {

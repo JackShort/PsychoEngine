@@ -3,6 +3,16 @@
 /// and normals for a range of the model's original vertices.
 namespace pe_render
 
+/// Stream descriptor flag bits in `model_deltas[h + 4u]`.
+pub const MOTION_FLAG_ADDITIVE: u32 = 1u32
+pub const MOTION_FLAG_DUAL_BANK: u32 = 2u32
+pub const MOTION_FLAG_ANCHORED: u32 = 4u32
+/// Compute-deformed model-local `(pos, normal, tangent)` stream (48 B / vertex / bank)
+/// that replaces default vertex-shader LBS skinning (`deform()` returns actor affine `m`).
+pub const MOTION_FLAG_SKIN_REPLACED: u32 = 8u32
+pub const MOTION_SKIN_REPLACED_WORDS: u32 = 12u32
+pub const MOTION_SKIN_REPLACED_STRIDE: u32 = 48u32
+
 @derive(Copy)
 pub struct VertexMotion {
     pub actor: u64
@@ -16,9 +26,12 @@ pub struct VertexMotion {
     /// Apply a rotation and translation about the unskinned part origin after
     /// morphs and joints. Each vertex supplies [T.xyz,valid], then Q.xyzw.
     pub anchored: bool = false
+    /// Replace default vertex-shader LBS with pre-deformed model-local `(pos, normal, tangent)`
+    /// written once per picture (stride 48 B/vert = 12 u32 words, aligned to 48 B for direct
+    /// HWRT BLAS refit sharing).
+    pub replace_skin: bool = false
 }
 
-@derive(Copy)
 struct MotionRow {
     binding: VertexMotion
     piece: u64
@@ -27,9 +40,24 @@ struct MotionRow {
     descriptor: u32
     start: u32
     bank: u32
+    actor_tag: u32 = 0u32
     submitted: u32 = 0u32
     sent: bool = false
     parity: u32 = 0u32
+}
+
+@inline
+priv fn align_up_16(n: u64) -> u64 { (n + 15u64) & ~15u64 }
+
+@inline
+priv fn align_up_48(n: u64) -> u64 { ((n + 47u64) / 48u64) * 48u64 }
+
+@inline
+priv fn align_up_4(n: u64) -> u64 { (n + 3u64) & ~3u64 }
+
+@inline
+priv fn motion_bank_stride(key: VertexMotion) -> u32 {
+    if key.replace_skin { MOTION_SKIN_REPLACED_STRIDE } else { 32u32 }
 }
 
 @pod
@@ -90,7 +118,7 @@ fn stream_actors(c: SceneCast, keys: [VertexMotion]) -> Vec<Option<u64>> {
     move actors
 }
 
-fn stream_rows(c: SceneCast, posed: PiecePoses, roots: [Option<u64>], keys: [VertexMotion], headers: u64, start: u64) -> Vec<MotionRow> {
+fn stream_rows(c: SceneCast, posed: PiecePoses, roots: [Option<u64>], keys: [VertexMotion], headers: u64, start: u64) -> (Vec<MotionRow>, u64) {
     let rows = Vec.with_capacity<MotionRow>(keys.len())
     let next = start
     let direct = headers
@@ -100,23 +128,31 @@ fn stream_rows(c: SceneCast, posed: PiecePoses, roots: [Option<u64>], keys: [Ver
         let actor: view SceneActor = c.actors[key.actor]
         let piece = posed.parts[(roots[key.actor] ?? 0u64)+key.part].first.to_u64() + key.piece
         let slab = actor.parts[key.part].paints[key.piece].slab
-        let bank = key.count * 32u32
+        let stride = motion_bank_stride(key)
+        if key.replace_skin { next = align_up_48(next) }
+        let bank = key.count * stride
         let descriptor = if key.anchored { anchored } else { direct }
         if key.anchored { anchored += 2u64 } else { direct += 2u64 }
         rows.push(MotionRow {
             binding: key, piece, sections: actor.parts[key.part].sections, slab, descriptor: descriptor.to_u32()
-            start: next.to_u32(), bank
+            start: next.to_u32(), bank, actor_tag: actor.tag
         })
         next += 2u64*bank.to_u64()
     }
-    move rows
+    (move rows, next)
 }
 
 /// Size of the two alternating banks and the descriptor table, excluding
 /// the existing rows of layered paint, shapes and displacements.
 pub fn motion_bytes(keys: [VertexMotion]) -> u64 {
     let total = 0u64
-    for key in keys { total += 32u64 + key.count.to_u64()*64u64 }
+    for key in keys {
+        if key.replace_skin {
+            total += 32u64 + 48u64 + key.count.to_u64()*96u64
+        } else {
+            total += 32u64 + key.count.to_u64()*64u64
+        }
+    }
     total
 }
 
@@ -172,6 +208,162 @@ pub fn LivingModels.motion_attachment(l: LivingModels, root: u64, part: u64, ski
 
 pub fn LivingModels.motion_count(l: LivingModels) -> u64 { l.motion.len() }
 
+pub fn LivingModels.motion_binding(l: view LivingModels, index: u64) -> Option<VertexMotion> {
+    if index >= l.motion.len() { return .None }
+    .Some(l.motion[index].binding)
+}
+
+pub fn LivingModels.motion_is_active(l: view LivingModels, index: u64) -> bool {
+    index < l.motion.len() && l.motion[index].sent
+}
+
+pub fn LivingModels.motion_piece_index(l: view LivingModels, index: u64) -> Option<u64> {
+    if index >= l.motion.len() { return .None }
+    .Some(l.motion[index].piece)
+}
+
+pub fn LivingModels.motion_actor_tag(l: view LivingModels, index: u64) -> Option<u32> {
+    if index >= l.motion.len() { return .None }
+    .Some(l.motion[index].actor_tag)
+}
+
+/// Returns `(gpu_joint_base_0, joint_count)` in `LivingModels.joints_buffer()` for a motion stream
+/// after `LivingModels.prepare` / `LivingModels.send` has populated the frame joint palette.
+pub fn LivingModels.motion_gpu_joint_slice(l: view LivingModels, index: u64) -> Option<(u32, u32)> {
+    if index >= l.motion.len() { return .None }
+    let piece_idx = l.motion[index].piece
+    if piece_idx >= l.posed.pieces.len() { return .None }
+    let one: view PosedPiece = l.posed.pieces[piece_idx]
+    if one.part == 0u32 || one.joints == 0u32 { return .None }
+    let part_idx = one.part.to_u64() - 1u64
+    if part_idx >= l.posed.parts.len() { return .None }
+    let part: view PosedPart = l.posed.parts[part_idx]
+    let skin_offset = one.joints - 1u32
+    let base: u32 = if part.rubble is .Some(k) {
+        l.posed.rubbles[k.to_u64()].home ?? 0u32
+    } else {
+        let .Some(sample) = part.sample else { return .None }
+        let before = part.before ?? sample
+        match l.posed.palettes.lookup((sample, before)) {
+            .Some(at) => at
+            .None => match l.posed.palettes.lookup((sample, sample)) {
+                .Some(at) => at
+                .None => return .None
+            }
+        }
+    }
+    let jcount = 0u32
+    if l.posed.pose_of(part_idx) is .Some(pose) {
+        let start = skin_offset.to_u64()
+        let end = pose.joints.len()
+        for s in 0u64..pose.starts.len() {
+            if pose.starts[s] == start && s + 1u64 < pose.starts.len() {
+                end = pose.starts[s + 1u64]
+                break
+            }
+        }
+        if end > start { jcount = (end - start).to_u32() }
+    }
+    if jcount == 0u32 { return .None }
+    .Some((base + skin_offset, jcount))
+}
+
+/// Returns `(buffer, first_vertex, byte_stride)` pointing at the active current deformed vertex
+/// bank of a `replace_skin` stream for zero-copy HWRT BLAS refit sharing.
+pub fn LivingModels.motion_current_bank_view(l: view LivingModels, index: u64) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
+    if index >= l.motion.len() { return .None }
+    let row: view MotionRow = l.motion[index]
+    if !row.sent || !row.binding.replace_skin { return .None }
+    let now = row.start + row.bank * row.parity
+    .Some((l.table.buffer, now / MOTION_SKIN_REPLACED_STRIDE, MOTION_SKIN_REPLACED_STRIDE))
+}
+
+/// Strictly O(1) check indicating whether any `SKIN_REPLACED` deformer stream exists.
+pub fn LivingModels.has_replaced_skin_streams(l: view LivingModels) -> bool {
+    l.replaced_skin_streams > 0u32
+}
+
+/// Number of allocated `SKIN_REPLACED` deformer streams (0 for unopted LBS scenes).
+pub fn LivingModels.replaced_skin_stream_count(l: view LivingModels) -> u32 {
+    l.replaced_skin_streams
+}
+
+/// Looks up the active `SKIN_REPLACED` deformed vertex bank for `actor_tag` (`HwrtSkinnedCharacter.custom_id`).
+/// Returns `.None` in O(1) when no `SKIN_REPLACED` streams exist; otherwise scans only opted-in streams.
+pub fn LivingModels.replaced_skin_bank_for_tag(l: view LivingModels, actor_tag: u32) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
+    if l.replaced_skin_streams == 0u32 || actor_tag == 0u32 { return .None }
+    for i in 0u64..l.motion.len() {
+        let row: view MotionRow = l.motion[i]
+        if row.sent && row.binding.replace_skin && row.actor_tag == actor_tag {
+            let now = row.start + row.bank * row.parity
+            return .Some((l.table.buffer, now / MOTION_SKIN_REPLACED_STRIDE, MOTION_SKIN_REPLACED_STRIDE))
+        }
+    }
+    .None
+}
+
+/// Dynamically allocates a `VertexMotion` stream at the tail of `l.table.buffer` for a single
+/// opted-in actor/piece without touching any other actor in the scene. Grows `l.table.buffer`
+/// on demand with GPU `copy_buffer_to_buffer` to preserve existing slab/morph/stream data.
+pub fn LivingModels.allocate_motion_stream_raw(
+    mut l: LivingModels,
+    mut k: Keeper,
+    key: VertexMotion,
+    piece: u64,
+    sections: u32,
+    slab: u32,
+    actor_tag: u32,
+) -> Result<u64, str> {
+    if key.count == 0u32 { return .Err("vertex motion stream requires non-zero vertex count") }
+    if key.anchored { return .Err("dynamic allocation does not support anchored streams") }
+    if piece >= l.posed.pieces.len() { return .Err("posed piece index out of range") }
+    let desc_byte = align_up_16(l.table_tail)
+    let desc_row = desc_byte / TABLE_ROW
+    if desc_row + 1u64 > 0x7fffffu64 {
+        return .Err("model deformation descriptor table limit exceeded")
+    }
+    let stride = motion_bank_stride(key).to_u64()
+    let bank = key.count.to_u64() * stride
+    let bank_start = if key.replace_skin { align_up_48(desc_byte + 32u64) } else { desc_byte + 32u64 }
+    let new_tail = bank_start + 2u64 * bank
+    if new_tail > l.table_limit {
+        return .Err("model deformation stream exceeds storage buffer binding limit")
+    }
+    if new_tail > l.table.buffer.size {
+        let wanted = std.num.min(l.table_limit, std.num.max(new_tail, power_of_two(new_tail)))
+        let usage = motion_table_usage(k)
+        let next_buf = k.buffer(.Geometry, "shapes and layered shading", wanted, usage) catch {
+            _ => return .Err("failed to grow model deformation buffer")
+        }
+        let old_buf = l.table.buffer
+        let copy_len = align_up_4(std.num.min(l.table_tail, old_buf.size))
+        if copy_len > 0u64 {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.copy_buffer_to_buffer(old_buf, 0u32, next_buf, 0u32, copy_len.to_u32())
+            let sent = k.dev.submit_hidden(e) catch {
+                _ => {
+                    k.release_buffer(.Geometry, next_buf)
+                    return .Err("failed to copy model deformation buffer")
+                }
+            }
+            let _ = k.dev.complete_fence(sent)
+        }
+        k.release_buffer(.Geometry, old_buf)
+        l.table = SentRows.over(next_buf, l.posed.room * TABLE_ROW, .Geometry, usage)
+    }
+    l.table_tail = align_up_16(new_tail)
+    if l.motion_header.is_empty() {
+        l.motion_header.push(MotionHeader { words: [0u32; 8] })
+    }
+    let idx = l.motion.len()
+    l.motion.push(MotionRow {
+        binding: key, piece, sections, slab, descriptor: desc_row.to_u32()
+        start: bank_start.to_u32(), bank: bank.to_u32(), actor_tag
+    })
+    if key.replace_skin { l.replaced_skin_streams += 1u32 }
+    .Ok(idx)
+}
+
 pub fn LivingModels.retire_motion(mut l: LivingModels, index: u64) {
     if index >= l.motion.len() { return }
     let piece = l.motion[index].piece
@@ -215,15 +407,20 @@ priv fn write_bank(mut l: LivingModels, mut k: Keeper, offset: u32, samples: [[f
 pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
     first: u32, samples: [[f32; 4]], cut: bool, previous: [[f32;4]] = []) -> Result<(),str> {
     if index >= l.motion.len() { return .Err("unknown vertex motion stream") }
-    let row = l.motion[index]
+    let bank = l.motion[index].bank
+    let start = l.motion[index].start
+    let sent = l.motion[index].sent
+    let anchored = l.motion[index].binding.anchored
+    let replace_skin = l.motion[index].binding.replace_skin
+    let per_vert = if replace_skin { 3u64 } else { 2u64 }
     let size = samples.len()*16u64
-    if samples.is_empty() || samples.len()%2u64 != 0u64 || size > row.bank.to_u64() {
+    if samples.is_empty() || samples.len()%per_vert != 0u64 || size > bank.to_u64() {
         return .Err("deformed surface exceeds its reserved range")
     }
     let current = epoch & 1u32
-    let now = row.start + row.bank*current
-    let prior = row.start + row.bank*(1u32-current)
-    let old = if cut || (!row.sent && (row.binding.anchored || previous.is_empty())) { now } else { prior }
+    let now = start + bank*current
+    let prior = start + bank*(1u32-current)
+    let old = if cut || (!sent && (anchored || previous.is_empty())) { now } else { prior }
     if !previous.is_empty() && old != now {
         if previous.len() != samples.len() { return .Err("unequal vertex motion banks") }
         write_bank(mut l,mut k,old,previous) catch {
@@ -233,7 +430,7 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     write_bank(mut l,mut k,now,samples) catch {
         _ => return .Err("failed to upload current surface")
     }
-    l.publish_motion(mut k, index, epoch, first, (samples.len()/2u64).to_u32(), now, old)
+    l.publish_motion(mut k, index, epoch, first, (samples.len()/per_vert).to_u32(), now, old)
 }
 
 /// Storage used by a compute pass to write the same displacement banks
@@ -241,48 +438,65 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
 pub fn LivingModels.motion_buffer(l: LivingModels) -> pe_gpu_abi.Buffer { l.table.buffer }
 
 /// Publish the destination for a full GPU update in 32-bit words.
-/// The caller writes two vec4 values per vertex before the next draw.
+/// The caller writes two vec4 values per vertex (or three vec4 values = 48 B when `replace_skin`)
+/// before the next draw.
 pub fn LivingModels.gpu_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
     first: u32, count: u32, cut: bool) -> Result<u32,str> {
     if index >= l.motion.len() { return .Err("unknown vertex motion stream") }
-    let row = l.motion[index]
-    if count == 0u32 || count > row.binding.count || count.to_u64() * 32u64 > row.bank.to_u64() {
+    let max_count = l.motion[index].binding.count
+    let bank = l.motion[index].bank
+    let start = l.motion[index].start
+    let sent = l.motion[index].sent
+    let stride = motion_bank_stride(l.motion[index].binding).to_u64()
+    if count == 0u32 || count > max_count || count.to_u64() * stride > bank.to_u64() {
         return .Err("deformed surface exceeds its reserved range")
     }
     let current = epoch & 1u32
-    let now = row.start + row.bank*current
-    let old = if cut || !row.sent { now } else { row.start + row.bank*(1u32-current) }
+    let now = start + bank*current
+    let old = if cut || !sent { now } else { start + bank*(1u32-current) }
     l.publish_motion(mut k, index, epoch, first, count, now, old)?
     .Ok(now/4u32)
 }
 
 priv fn LivingModels.publish_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
     first: u32, count: u32, now: u32, old: u32) -> Result<(),str> {
-    let row = l.motion[index]
-    let key = MOTION_STREAM | ((row.descriptor+1u32)<<8u32)
-    let travel = std.f32.to_bits(row.binding.travel)
-    if row.binding.anchored {
-        let at = (row.descriptor.to_u64()-l.posed.anchor_start())/2u64
+    let binding = l.motion[index].binding
+    let piece = l.motion[index].piece
+    let slab = l.motion[index].slab
+    let descriptor = l.motion[index].descriptor
+    let submitted = l.motion[index].submitted
+    let sent = l.motion[index].sent
+    let key = MOTION_STREAM | ((descriptor+1u32)<<8u32)
+    let travel = std.f32.to_bits(binding.travel)
+    if binding.replace_skin {
+        if l.motion_header.is_empty() { l.motion_header.push(MotionHeader { words: [0u32; 8] }) }
+        l.motion_header[0u64].words = [first,now/4u32,old/4u32,slab,MOTION_FLAG_SKIN_REPLACED,count,0u32,travel]
+        k.dev.queue_write_buffer(l.table.buffer,descriptor*16u32,std.pod.vec_as_bytes<MotionHeader>(l.motion_header)) catch {
+            _ => return .Err("failed to upload skin-replaced surface descriptor")
+        }
+    } else if binding.anchored {
+        let at = (descriptor.to_u64()-l.posed.anchor_start())/2u64
         let last = l.posed.anchors[at].words
         let prior = old/4u32
         // A moved page or missing exposure invalidates the correspondence.
-        if epoch.wrapping_sub(row.submitted) > 1u32 || last[0u64] != first || last[5u64] != count {
+        if epoch.wrapping_sub(submitted) > 1u32 || last[0u64] != first || last[5u64] != count {
             prior = now/4u32
-        } else if row.sent && epoch == row.submitted && old != now {
+        } else if sent && epoch == submitted && old != now {
             prior = last[6u64]
         }
         // Words 5 and 6 are interpolation weights only for dual samples.
         // A single anchored sample records its visual range and old bank.
-        l.posed.anchors[at].words = [first,now/4u32,prior,0u32,4u32,count,prior,travel]
+        l.posed.anchors[at].words = [first,now/4u32,prior,0u32,MOTION_FLAG_ANCHORED,count,prior,travel]
         key |= MOTION_ANCHORED
         if prior == now/4u32 { key |= MOTION_FRESH }
     } else {
-        l.motion_header[0u64].words = [first,now/4u32,old/4u32,row.slab,1u32,0x3f800000u32,0x3f800000u32,travel]
-        k.dev.queue_write_buffer(l.table.buffer,row.descriptor*16u32,std.pod.vec_as_bytes<MotionHeader>(l.motion_header)) catch {
+        if l.motion_header.is_empty() { l.motion_header.push(MotionHeader { words: [0u32; 8] }) }
+        l.motion_header[0u64].words = [first,now/4u32,old/4u32,slab,MOTION_FLAG_ADDITIVE,0x3f800000u32,0x3f800000u32,travel]
+        k.dev.queue_write_buffer(l.table.buffer,descriptor*16u32,std.pod.vec_as_bytes<MotionHeader>(l.motion_header)) catch {
             _ => return .Err("failed to upload surface descriptor")
         }
     }
-    l.posed.pieces[row.piece].put_stream(row.binding.fine, key, row.binding.travel, epoch)
+    l.posed.pieces[piece].put_stream(binding.fine, key, binding.travel, epoch)
     l.motion[index].sent = true
     l.motion[index].parity = epoch & 1u32
     l.motion[index].submitted = epoch

@@ -265,3 +265,31 @@ fn check(plugins: Linked) {
     assert !kept_some.contains("plugins.slots[0u64].vfx")
     assert !kept_some.contains("pe_pcg.") && !kept_some.contains("pe_terrain.") && !kept_some.contains("pe_deformer.")
 }
+
+test "Phase A Test 5: unlinked compile-time stripping removes 100% of pe-deformer symbols from real player sources" {
+    provide { std.sys.SystemFs } {
+        let files: [str; 4] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-web/src/web_effects.blood",
+            "targets/player-web/src/scene_render.blood",
+            "targets/player-web/src/submitted_picture.blood",
+        ]
+        let linked_deformer: [str; 1] = ["pe-deformer"]
+        for i in 0u64..files.len() {
+            let src = std.sys.Fs.read_text(files[i])?
+            assert src.contains("// #if pe-deformer") && src.contains("// #endif pe-deformer")
+            // Unlinked game: 0 bytes of pe-deformer code/symbols remain!
+            let .Ok(stripped) = strip_optional_runtime_effects(src, [], false, false) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_deformer")
+            assert !stripped.contains("pe-deformer")
+            assert !stripped.contains("prepare_deformers")
+            // Linked game with `pe-deformer`: blocks preserved cleanly!
+            let .Ok(kept) = strip_optional_runtime_effects(src, linked_deformer, false, false) else {
+                assert false; return
+            }
+            assert kept.contains("prepare_deformers")
+        }
+    }
+}

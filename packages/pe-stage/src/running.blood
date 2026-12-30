@@ -258,6 +258,35 @@ pub fn RunningScene.draw_with_stages(
     s.drawn(mut k, a, alpha, false, !chosen, lens, on_stage, reduced_motion, chosen, draws_overlay)
 }
 
+/// Draw the same interpolated game frame with BOTH render stages AND an external mesh deformer
+/// callback (`on_deform`) invoked inside `RenderStage.VertexDeform` right before `LivingModels.deform`.
+pub fn RunningScene.draw_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    lens: Option<world.Lens> = .None, chosen: bool = false, reduced_motion: bool = false,
+    draws_overlay: bool = true,
+) -> Result<gpu.Fence, str> {
+    let frame = s.resolve_camera(a, alpha, false, !chosen, lens, reduced_motion, chosen, draws_overlay, .None)?
+    let result = s.resolve_with_stages_deformed(mut k, a, frame.alpha, frame.cut, frame.how, frame.views.view_of(), s.options.shown, on_stage, on_deform)
+    if frame.previous is .Some(previous) { s.picture.now = previous }
+    result
+}
+
+/// Render a host-owned camera with BOTH render stages AND an external mesh deformer callback.
+pub fn RunningScene.draw_single_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, settle: bool,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    draws_overlay: bool = true,
+    camera_seconds: Option<f32> = .None,
+) -> Result<gpu.Fence, str> {
+    let frame = s.resolve_camera(a, if settle { 1.0f32 } else { alpha }, settle, false, .None, false, false, draws_overlay, camera_seconds)?
+    let result = s.resolve_with_stages_deformed(mut k, a, frame.alpha, frame.cut, frame.how, frame.views.view_of(), s.options.shown, on_stage, on_deform)
+    if frame.previous is .Some(previous) { s.picture.now = previous }
+    result
+}
+
 /// Render a host-owned camera or warm its lighting, retaining plugin stages
 /// even when the host supplies its own stereo views.
 pub fn RunningScene.draw_single_with_stages(
@@ -397,6 +426,15 @@ pub fn RunningScene.resolve_with_stages(
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
+    s.resolve_with_stages_deformed(mut k, a, t, cut, how, views, display, on_stage, { mut _l: pe_render.LivingModels, mut _k: pe_render.Keeper => true })
+}
+
+pub fn RunningScene.resolve_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
     let (target, pivot, hands) = s.prepare_hands(!views.is_empty(), how)?
     let result = if s.directives.actors is .Some(layers) {
         // The game and the next sample retain the original pose. The
@@ -405,12 +443,12 @@ pub fn RunningScene.resolve_with_stages(
             .Err(e) => .Err(e)
             .Ok(sample) => {
                 s.refresh_layer(sample.view_of()[0u64])
-                let shown = s.draw_presented(mut k, sample.view_of()[0u64], t, cut, how, views, display, pivot, hands, on_stage)
+                let shown = s.draw_presented(mut k, sample.view_of()[0u64], t, cut, how, views, display, pivot, hands, on_stage, on_deform)
                 s.refresh_layer(a)
                 move shown
             }
         }
-    } else { s.draw_presented(mut k, a, t, cut, how, views, display, pivot, hands, on_stage) }
+    } else { s.draw_presented(mut k, a, t, cut, how, views, display, pivot, hands, on_stage, on_deform) }
     s.picture.lens.target = target
     result
 }
@@ -420,9 +458,10 @@ priv fn RunningScene.draw_presented(
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
 ) -> Result<gpu.Fence, str> {
     s.sample_presented(mut k, a, t, cut, pivot, hands)?
-    s.encode_presented(mut k, cut, how, views, display, on_stage)
+    s.encode_presented(mut k, cut, how, views, display, on_stage, on_deform)
 }
 
 /// A split host samples one visible frame before dispatching the next
@@ -486,7 +525,15 @@ pub fn RunningScene.encode_sample(
     mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
-    let result = s.encode_presented(mut k, plan.cut, plan.how, views, plan.display, on_stage)
+    s.encode_sample_deformed(mut k, plan, views, on_stage, { mut _l: pe_render.LivingModels, mut _k: pe_render.Keeper => true })
+}
+
+pub fn RunningScene.encode_sample_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
+    let result = s.encode_presented(mut k, plan.cut, plan.how, views, plan.display, on_stage, on_deform)
     s.picture.lens.target = plan.target
     if plan.previous is .Some(previous) { s.picture.now = previous }
     result
@@ -557,12 +604,10 @@ priv fn RunningScene.encode_presented(
     mut s: RunningScene, mut k: pe_render.Keeper, cut: bool, how: pe_render.Onset,
     views: [pe_render.SeatLens], display: [u32; 2],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
 ) -> Result<gpu.Fence, str> {
     let motion = std.mem.replace(mut s.motion,StageMotion {})
     defer { s.motion = move motion }
-    motion.sync_painter_dq_mode(mut s.painter, mut k)
-    motion.refresh_dq_joint_hints(s.painter)
-    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, true)
     s.ensure_authored_micro_disp(mut k)
     // A camera looking away from an actor must not starve a second camera
     // or a render texture of its cloth. Advance once for all such views.
@@ -574,9 +619,9 @@ priv fn RunningScene.encode_presented(
         }
     }
     let sent = s.painter.next_views_deformed(mut k, mut s.picture, how, views, display, on_stage,
-        { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper => motion.deform(mut l,mut keeper,projected) })?
-    motion.refresh_dq_joint_hints(s.painter)
-    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, false)
+        { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper =>
+            motion.deform(mut l, mut keeper, projected) && on_deform(mut l, mut keeper)
+        })?
     if !how.unseen {
         s.last_shown = .Some(s.ticks)
         if cut { s.jumped = .Some(s.ticks) }
@@ -647,19 +692,35 @@ pub fn apply_conditions(mut picture: pe_render.Picture, w: world.Weather, water_
 }
 
 
-/// Supplies live `pe_animation` dual-quaternion joint palettes to `RunningScene` and activates
-/// true single-pass GPU Dual-Quaternion skinning on `LivingModels` (zero double-skinning).
+/// Stages live `pe_animation` dual-quaternion joint palettes on `RunningScene` for consumption
+/// by opt-in mesh deformer plugins (e.g. `plugins/deformer` behind `// #if pe-deformer`).
 pub fn RunningScene.set_dq_palettes(mut s: RunningScene, move palettes: Vec<StageDqPalette>) {
-    let has_any = !palettes.is_empty()
-    let was_managed = s.motion.dq_managed_mode
     s.motion.set_dq_palettes(move palettes)
-    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
-        if has_any {
-            s.painter.scene[0u64].living[0u64].set_skin_mode(.DualQuaternion)
-        } else if was_managed {
-            s.painter.scene[0u64].living[0u64].set_skin_mode(.Lbs)
-        }
-    }
+}
+
+/// Discovered scene-load mesh deformer opt-ins (empty for unopted LBS crowds).
+pub fn RunningScene.deformer_opt_ins(s: view RunningScene) -> [StageDeformerOptIn] from { s } {
+    s.motion.deformer_opt_ins.view_of()
+}
+
+/// Currently staged dual-quaternion joint palettes (empty when inactive).
+pub fn RunningScene.staged_dq_palettes(s: view RunningScene) -> [StageDqPalette] from { s } {
+    s.motion.dq_palettes.view_of()
+}
+
+/// Strictly O(1) check whether any scene-load deformer opt-in or staged DQ palette is present.
+pub fn RunningScene.has_deformer_work(s: view RunningScene) -> bool {
+    !s.motion.deformer_opt_ins.is_empty() || !s.motion.dq_palettes.is_empty()
+}
+
+/// Whether the most recent frame sample requested a cut (no temporal bone velocity blend).
+pub fn RunningScene.dq_cut_pending(s: view RunningScene) -> bool {
+    s.motion.dq_cut_pending
+}
+
+/// Records completed GPU deformer dispatches for presentation diagnostics.
+pub fn RunningScene.note_dq_deform_updates(mut s: RunningScene, count: u64) {
+    s.motion.dq_updates += count
 }
 
 /// Populates the live Dawn `AdapterInfo` (`vendor_id`, `backend`, `features`) onto `Painter`'s

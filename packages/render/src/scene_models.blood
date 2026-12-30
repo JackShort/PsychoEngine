@@ -154,6 +154,50 @@ pub fn Painter.hear(mut t: Painter, request: u32, answer: [u8]) {
     }
 }
 
+/// Dynamically allocates a `VertexMotion` stream for one opted-in actor/piece without touching
+/// any other actor in the scene. Updates `m.geometry.deltas` and unbinds stale groups if grown.
+pub fn SceneModels.allocate_motion_stream(mut m: SceneModels, mut k: Keeper, key: VertexMotion) -> Result<u64, str> {
+    if m.living.is_empty() { return .Err("scene has no living models") }
+    let gi = key.actor / ACTORS_PER_GROUP
+    let ai = key.actor % ACTORS_PER_GROUP
+    if gi >= m.lists.groups.len() || ai >= m.lists.groups[gi].actors.len() {
+        return .Err("actor index out of range")
+    }
+    let actor: view SceneActor = m.lists.groups[gi].actors[ai]
+    let .Some(actor_posed) = actor.posed else { return .Err("actor has no posed pieces") }
+    if key.part >= actor.parts.len() { return .Err("actor part index out of range") }
+    let model_slot = actor.parts[key.part].model.to_u64()
+    if model_slot >= m.lists.models.len() || key.piece >= m.lists.models[model_slot].pieces.len() {
+        return .Err("actor piece index out of range")
+    }
+    let piece = actor_posed.to_u64()
+    for pi in 0u64..key.part {
+        let s = actor.parts[pi].model.to_u64()
+        piece += m.lists.models[s].pieces.len()
+    }
+    piece += key.piece
+    let sections = actor.parts[key.part].sections
+    let slab = actor.parts[key.part].paints[key.piece].slab
+    let actor_tag = actor.tag
+    let idx = m.living[0u64].allocate_motion_stream_raw(mut k, key, piece, sections, slab, actor_tag)?
+    if m.geometry.deltas.id != m.living[0u64].table.buffer.id {
+        m.geometry.deltas = m.living[0u64].table.buffer
+        m.unbind(mut k)
+    }
+    .Ok(idx)
+}
+
+/// Lazily enables `presentation_sim` and allocates a `VertexMotion` stream for one opted-in
+/// actor/piece (`SKIN_REPLACED` or displacement) with zero cost for unopted crowd actors.
+pub fn Painter.allocate_motion_stream(mut t: Painter, mut k: Keeper, key: VertexMotion) -> Result<u64, str> {
+    if t.scene.is_empty() { return .Err("painter has no active scene") }
+    t.enable_presentation_sim(mut k) catch {
+        ShaderError.Mark { mark, found } => return .Err("presentation stream shader mark ${mark} found ${found} times")
+        _ => return .Err("failed to enable presentation stream shaders")
+    }
+    t.scene[0u64].allocate_motion_stream(mut k, key)
+}
+
 /// Tells the painter where the corners, joints and shapes of the models are now.
 pub fn Painter.find_models(mut t: Painter, mut k: Keeper, geometry: ModelGeometry) {
     if t.scene.is_empty() { return }
@@ -326,10 +370,16 @@ fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight,
     m.lists.frame.turn = lamps.detail.turn
     if m.living.is_empty() { m.lists.prepare(m.states, m.posed) } else {
         m.living[0u64].prepare(mut m.lists)
+        let unbound = false
         if m.living[0u64].send(mut k)? {
             m.geometry.joints = m.living[0u64].joints.buffer
-            m.unbind(mut k)
+            unbound = true
         }
+        if m.geometry.deltas.id != m.living[0u64].table.buffer.id {
+            m.geometry.deltas = m.living[0u64].table.buffer
+            unbound = true
+        }
+        if unbound { m.unbind(mut k) }
     }
     if !m.cuts.is_empty() {
         let err = p.cluster_error ?? -1.0f32

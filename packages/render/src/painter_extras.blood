@@ -3317,63 +3317,6 @@ fn Painter.record_video_overlay(
     }
 }
 
-/// Switches live skeletal skinning mode (`.Lbs`, `.DualQuaternion`, `.HybridDqLbs`) on `LivingModels`
-/// and schedules automatic DQ joint palette rebinding + instance row flag updates on the next frame.
-pub fn Painter.set_skin_mode(mut t: Painter, mut k: Keeper, mode: SkinMode) {
-    if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return }
-    t.scene[0u64].living[0u64].set_skin_mode(mode)
-    t.scene[0u64].unbind(mut k)
-}
-
-/// Active skeletal skinning mode on `LivingModels` (`.Lbs` when no living cast is attached).
-pub fn Painter.skin_mode(t: Painter) -> SkinMode {
-    if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return .Lbs }
-    t.scene[0u64].living[0u64].skin_mode
-}
-
-/// Synchronizes `SceneModels.geometry.joints` and `ROW_SKIN_DQ` / `ROW_SKIN_DQ_COMPACT` instance bits
-/// with `LivingModels.skin_mode` right before `SceneModels.send(...)`.
-/// Strictly O(1) with 0 instance scans when `skin_mode == .Lbs` and no DQ bits were ever applied.
-fn Painter.sync_living_skin_mode(mut t: Painter, mut k: Keeper) {
-    if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return }
-    let mode = t.scene[0u64].living[0u64].skin_mode
-    let prev_flag = t.scene[0u64].living[0u64].last_applied_skin_flag
-    let desired = t.scene[0u64].living[0u64].geometry_for_mode(
-        t.scene[0u64].geometry.vertices,
-        t.scene[0u64].geometry.indices,
-    )
-    let geom_changed = desired.joints.id != t.scene[0u64].geometry.joints.id
-    if mode == .Lbs && prev_flag == 0u32 && !geom_changed {
-        return
-    }
-    if geom_changed {
-        t.scene[0u64].geometry = desired
-        t.scene[0u64].unbind(mut k)
-    }
-    let has_compact_buf = !(t.scene[0u64].living[0u64].dq_joint_buffer() is .None)
-    let want_flag: u32 = match mode {
-        .Lbs => 0u32
-        .DualQuaternion => if has_compact_buf { ROW_SKIN_DQ_COMPACT } else { ROW_SKIN_DQ }
-        .HybridDqLbs => ROW_SKIN_DQ
-    }
-    let skin_mask = ROW_SKIN_DQ | ROW_SKIN_DQ_COMPACT
-    let changed = false
-    for i in 0u64..t.scene[0u64].lists.instances.len() {
-        let row: view ObjectRow = t.scene[0u64].lists.instances[i]
-        if (row.refs[1u64] & ROW_JOINT_MASK) == 0u32 { continue }
-        let cur_z = row.custom[2u64]
-        let next_z = (cur_z & ~skin_mask) | want_flag
-        if next_z != cur_z {
-            t.scene[0u64].lists.instances[i].custom[2u64] = next_z
-            changed = true
-        }
-    }
-    t.scene[0u64].living[0u64].last_applied_skin_flag = want_flag
-    if changed {
-        t.scene[0u64].lists.pool_full_dirty = true
-    }
-}
-
 /// Configures HDR10 PQ Rec.2020 / macOS XDR EDR / scRGB / HLG output parameters for `W10-G6`.
 pub fn Painter.set_hdr10_config(mut t: Painter, mut k: Keeper, cfg: Hdr10DisplayConfig) fails { pe_gpu_abi.AbiError } {
     let cl = cfg.clamped()
@@ -4066,23 +4009,46 @@ fn Painter.record_w10_hwrt_tlas(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi
 
     if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(mgr_in) {
         let mgr = move mgr_in
-        // Live skinned BLAS joint-pose refresh from `LivingModels` when active (`OP_REFIT_BLAS`)!
+        // Live skinned BLAS pose refresh from `LivingModels`: characters with an active `SKIN_REPLACED`
+        // deformer stream bind their shared deformed vertex buffer directly (0 extra skinning pass!).
         if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() && !mgr.skinned_characters.is_empty() {
             let liv: view LivingModels = t.scene[0u64].living[0u64]
-            let jrows: view Vec<JointRow> = liv.posed.joints
-            if !jrows.is_empty() {
-                let mats = Vec.with_capacity<pe_math.Mat4>(std.num.min(jrows.len(), 128u64))
-                for ji in 0u64..std.num.min(jrows.len(), 128u64) {
-                    let c = jrows[ji].current
-                    mats.push(pe_math.Mat4.from_cols(
-                        pe_math.vec4(c[0u64], c[1u64], c[2u64], c[3u64]),
-                        pe_math.vec4(c[4u64], c[5u64], c[6u64], c[7u64]),
-                        pe_math.vec4(c[8u64], c[9u64], c[10u64], c[11u64]),
-                        pe_math.vec4(c[12u64], c[13u64], c[14u64], c[15u64]),
-                    ))
+            let table_id = liv.table.buffer.id
+            let has_replaced = liv.has_replaced_skin_streams()
+            let need_lbs = false
+            for ci in 0u64..mgr.skinned_characters.len() {
+                if has_replaced {
+                    let cid = mgr.skinned_characters[ci].custom_id
+                    if liv.replaced_skin_bank_for_tag(cid) is .Some((buf, first_v, stride)) {
+                        mgr.skinned_characters[ci].bind_external_deformed_vb(buf, first_v, stride)
+                        continue
+                    }
                 }
-                for ci in 0u64..mgr.skinned_characters.len() {
-                    let _ = try mgr.skinned_characters[ci].upload_pose_mats(mut k.dev, mats.view_of())
+                if mgr.skinned_characters[ci].external_deformed_vb is .Some((ext_buf, _, _)) && ext_buf.id == table_id {
+                    mgr.skinned_characters[ci].clear_external_deformed_vb()
+                }
+                if mgr.skinned_characters[ci].external_deformed_vb is .None {
+                    need_lbs = true
+                }
+            }
+            if need_lbs {
+                let jrows: view Vec<JointRow> = liv.posed.joints
+                if !jrows.is_empty() {
+                    let mats = Vec.with_capacity<pe_math.Mat4>(std.num.min(jrows.len(), 128u64))
+                    for ji in 0u64..std.num.min(jrows.len(), 128u64) {
+                        let c = jrows[ji].current
+                        mats.push(pe_math.Mat4.from_cols(
+                            pe_math.vec4(c[0u64], c[1u64], c[2u64], c[3u64]),
+                            pe_math.vec4(c[4u64], c[5u64], c[6u64], c[7u64]),
+                            pe_math.vec4(c[8u64], c[9u64], c[10u64], c[11u64]),
+                            pe_math.vec4(c[12u64], c[13u64], c[14u64], c[15u64]),
+                        ))
+                    }
+                    for ci in 0u64..mgr.skinned_characters.len() {
+                        if mgr.skinned_characters[ci].external_deformed_vb is .None {
+                            let _ = try mgr.skinned_characters[ci].upload_pose_mats(mut k.dev, mats.view_of())
+                        }
+                    }
                 }
             }
         }

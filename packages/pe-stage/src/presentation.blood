@@ -3,11 +3,12 @@
 ///
 /// Unites cloth/hair (`#if pe-cloth`), live tetrahedral FEM `world.Arcade` softbodies
 /// (`softbody_vertices` + `softbody_tets` with recalculated smooth outward normals), and
-/// true single-pass GPU Dual-Quaternion skinning (`StageDqPalette` -> `LivingModels` compact
-/// 64 B `SkinDqJointGpu` palette + `HwrtSkinnedCharacter.upload_pose_dual_quats`).
+/// opt-in mesh deformer discovery/palette staging for external deformer plugins
+/// (`plugins/deformer` behind `#if pe-deformer`, using `SKIN_REPLACED` single-pass compute).
 namespace pe_stage
 
 /// Packed dual-quaternion joint palette supplied by `pe_animation` (`dq_palettes`) for one actor.
+/// Consumed by opt-in deformer plugins (e.g. `plugins/deformer`) behind `// #if pe-deformer`.
 /// Each joint entry holds `[real.x, real.y, real.z, real.w, dual.x, dual.y, dual.z, dual.w]`.
 pub struct StageDqPalette {
     pub entity_id: str
@@ -89,25 +90,21 @@ priv struct SoftBodyMotion {
     active: bool = false
 }
 
-/// Skinned actor entry tracked for true single-pass GPU Dual-Quaternion skinning.
-/// Never registers an additive `VertexMotion` stream (eliminating CPU-DQ + GPU-LBS double-skinning).
-priv struct DqActorBinding {
-    entity_id: str
-    actor_tag: u32
-    joint_count: u32
-    joint_base_hint: u32 = 0u32
-    has_joint_base_hint: bool = false
-    prev_dqs: Vec<pe_render.DualQuatGpu> = []
-    active: bool = false
-}
-
-/// Deferred `HwrtSkinParamsGpu` patch restoring `skin_mode = 1u32` (`.DualQuaternion`) on active
-/// `HwrtSkinnedCharacter.params_buf` before GPU command buffer submission.
-priv struct HwrtDqParamsPatch {
-    params_buf: pe_gpu_abi.Buffer
-    vertex_count: u32
-    joint_count: u32
-    scale: pe_math.Vec3
+/// Opt-in skinned piece discovered at scene load for an external mesh deformer plugin
+/// (e.g. `plugins/deformer` DQ skinning). Populated ONLY for entities/assets explicitly
+/// opting in (`"deformer": "dq"` / `"skinning": "dq"` / `"skinDeformer"` / `"dqSkinning"`),
+/// keeping 0 entries and 0 rest-vertex allocations for unopted LBS crowds.
+pub struct StageDeformerOptIn {
+    pub entity_id: str
+    pub actor: u64
+    pub part: u64
+    pub piece: u64
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub actor_tag: u32
+    pub joint_count: u32
+    pub kind: str = "dq"
+    pub rest_vertices: Vec<art.ModelVertex> = []
 }
 
 pub struct StageMotion {
@@ -116,12 +113,9 @@ pub struct StageMotion {
     // #endif pe-cloth
     bindings: Vec<pe_render.VertexMotion> = []
     softbodies: Vec<SoftBodyMotion> = []
-    dq_actors: Vec<DqActorBinding> = []
+    deformer_opt_ins: Vec<StageDeformerOptIn> = []
     dq_palettes: Vec<StageDqPalette> = []
-    dq_managed_mode: bool = false
-    dq_mode_sync_needed: bool = false
     dq_cut_pending: bool = true
-    dq_hwrt_patches: Vec<HwrtDqParamsPatch> = []
     facial_rigs: Vec<StageFacialRigState> = []
     ml_deformers: Vec<MlDeformerMotion> = []
     ml_deltas: Vec<StageMlDeformerDeltas> = []
@@ -369,48 +363,34 @@ priv fn SoftBodyMotion.evaluate(
     sb.pending_cut = cut
 }
 
-/// Normalizes a packed `[rx, ry, rz, rw, dx, dy, dz, dw]` dual quaternion into an exact
-/// unit `pe_render.DualQuatGpu` with orthogonal dual component (`dot(real, dual) == 0`).
-priv fn stage_normalize_dq(raw: [f32; 8]) -> pe_render.DualQuatGpu {
-    let rx = raw[0u64]; let ry = raw[1u64]; let rz = raw[2u64]; let rw = raw[3u64]
-    let dx = raw[4u64]; let dy = raw[5u64]; let dz = raw[6u64]; let dw = raw[7u64]
-    let len2 = rx * rx + ry * ry + rz * rz + rw * rw
-    if len2 < 1.0e-12f32 { return pe_render.DualQuatGpu.identity() }
-    let inv = 1.0f32 / std.f32.sqrt(len2)
-    let nr_x = rx * inv; let nr_y = ry * inv; let nr_z = rz * inv; let nr_w = rw * inv
-    let dot_rd = (rx * dx + ry * dy + rz * dz + rw * dw) * inv * inv
-    let nd_x = (dx - nr_x * dot_rd) * inv
-    let nd_y = (dy - nr_y * dot_rd) * inv
-    let nd_z = (dz - nr_z * dot_rd) * inv
-    let nd_w = (dw - nr_w * dot_rd) * inv
-    pe_render.DualQuatGpu {
-        real: std.simd.f32x4.from_array([nr_x, nr_y, nr_z, nr_w])
-        dual: std.simd.f32x4.from_array([nd_x, nd_y, nd_z, nd_w])
+priv fn stage_deformer_kind_str(s: str) -> Option<str> {
+    if s == "dq" || s == "DQ" || s == "dual_quaternion" || s == "dualQuaternion" || s == "dual-quaternion" {
+        return .Some("dq")
     }
+    .None
 }
 
-/// Blends two unit dual quaternions with antipodal hemisphere alignment and re-orthonormalization.
-priv fn stage_blend_dq(base: pe_render.DualQuatGpu, target: pe_render.DualQuatGpu, blend_in: f32) -> pe_render.DualQuatGpu {
-    let t = pe_math.f32_clamp(blend_in, 0.0f32, 1.0f32)
-    if t >= 0.9999f32 { return target }
-    if t <= 1.0e-6f32 { return base }
-    let br = std.simd.f32x4.to_array(base.real)
-    let bd = std.simd.f32x4.to_array(base.dual)
-    let tr = std.simd.f32x4.to_array(target.real)
-    let td = std.simd.f32x4.to_array(target.dual)
-    let dot0 = br[0u64] * tr[0u64] + br[1u64] * tr[1u64] + br[2u64] * tr[2u64] + br[3u64] * tr[3u64]
-    let s = if dot0 < 0.0f32 { -t } else { t }
-    let w0 = 1.0f32 - t
-    stage_normalize_dq([
-        br[0u64] * w0 + tr[0u64] * s,
-        br[1u64] * w0 + tr[1u64] * s,
-        br[2u64] * w0 + tr[2u64] * s,
-        br[3u64] * w0 + tr[3u64] * s,
-        bd[0u64] * w0 + td[0u64] * s,
-        bd[1u64] * w0 + td[1u64] * s,
-        bd[2u64] * w0 + td[2u64] * s,
-        bd[3u64] * w0 + td[3u64] * s,
-    ])
+priv fn stage_deformer_value_kind(v: view std.json.Value) -> Option<str> {
+    if v.as_bool() == .Some(true) { return .Some("dq") }
+    if v.as_str() is .Some(s) { return stage_deformer_kind_str(s) }
+    if v.is_object() {
+        if v.get_view("enabled") is .Some(ev) && ev.as_bool() == .Some(false) { return .None }
+        for k in ["kind", "mode", "skinning", "deformer"] {
+            if v.get_view(k) is .Some(kv) && kv.as_str() is .Some(s) {
+                if stage_deformer_kind_str(s) is .Some(dk) { return .Some(dk) }
+            }
+        }
+        if v.get_view("dq") is .Some(dv) && dv.as_bool() == .Some(true) { return .Some("dq") }
+    }
+    .None
+}
+
+priv fn stage_deformer_raw_kind(raw: str) -> Option<str> {
+    if stage_deformer_kind_str(raw) is .Some(dk) { return .Some(dk) }
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => stage_deformer_value_kind(v)
+        .Err(_) => .None
+    }
 }
 
 priv fn stage_ml_value_enabled(v: view std.json.Value) -> bool {
@@ -459,23 +439,39 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
 
     if cat.models.is_empty() || cast.actors.is_empty() { return }
     let used_bytes = pe_render.motion_bytes(m.bindings.view_of())
+    // Pre-index opt-in assets once in O(M_assets) — NEVER parse JSON inside the entity/actor loop!
     let ml_assets = std.Map.new<str, bool>()
+    let deformer_assets = std.Map.new<str, str>()
     for ai in 0u64..p.assets.len() {
         let .Some(aid) = p.assets.key_at(ai) else { continue }
         if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
-            if asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer") {
+            let has_ml_hint = asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer")
+            let has_def_hint = asset.settings.contains("deformer") || asset.settings.contains("skinning")
+                || asset.settings.contains("skinDeformer") || asset.settings.contains("dqSkinning")
+            if has_ml_hint || has_def_hint {
                 if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
-                    let asset_ml = false
-                    for key in ["mlDeformer", "ml_deformer"] {
-                        if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { asset_ml = true }
+                    if has_ml_hint {
+                        let asset_ml = false
+                        for key in ["mlDeformer", "ml_deformer"] {
+                            if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { asset_ml = true }
+                        }
+                        if asset_ml { let _ = ml_assets.insert(aid.to_owned(), true) }
                     }
-                    if asset_ml { let _ = ml_assets.insert(aid.to_owned(), true) }
+                    if has_def_hint {
+                        for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+                            if v.get_view(key) is .Some(sub) && stage_deformer_value_kind(sub) is .Some(dk) {
+                                let _ = deformer_assets.insert(aid.to_owned(), dk)
+                                break
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     let sb_ids = std.Map.new<str, bool>()
     let ml_ids = std.Map.new<str, bool>()
+    let deformer_ids = std.Map.new<str, str>()
     for ei in 0u64..p.scene.entities.len() {
         let e: view world.Entity = p.scene.entities[ei]
         if !(e.soft_body is .None) {
@@ -498,24 +494,41 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
         if has_ml {
             let _ = ml_ids.insert(e.id.clone(), true)
         }
+        let def_kind: Option<str> = .None
+        for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+            if e.custom_json.get_view(key) is .Some(raw) {
+                if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+            }
+            if e.plugin_data.get_view(key) is .Some(raw) {
+                if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+            }
+        }
+        if def_kind is .None && !deformer_assets.is_empty() && e.visual is .Some(vis) {
+            if visual_first_asset(vis) is .Some(aid) {
+                if deformer_assets.lookup(aid) is .Some(dk) { def_kind = .Some(dk) }
+            }
+        }
+        if def_kind is .Some(dk) {
+            let _ = deformer_ids.insert(e.id.clone(), dk)
+        }
     }
-    let need_deform_maps = !sb_ids.is_empty() || !ml_ids.is_empty()
+    // Zero-cost dormancy for unopted LBS crowds: exit O(1) when no entity opts into softbody, ML, or deformer!
+    if sb_ids.is_empty() && ml_ids.is_empty() && deformer_ids.is_empty() { return }
     let clusters = std.Map.new<(u64, u64), bool>()
     let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
-    if need_deform_maps {
-        for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
-        for bi in 0u64..m.bindings.len() {
-            let k = m.bindings[bi]
-            let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
-        }
+    for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
+    for bi in 0u64..m.bindings.len() {
+        let k = m.bindings[bi]
+        let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
     }
 
     for actor in 0u64..cast.actors.len() {
         let entity_id = cast.shown[actor].id
         let is_sb = sb_ids.lookup(entity_id) ?? false
         let is_ml = ml_ids.lookup(entity_id) ?? false
+        let def_kind = deformer_ids.lookup(entity_id)
+        if !is_sb && !is_ml && def_kind is .None { continue }
         let root: view pe_render.SceneActor = cast.actors[actor]
-        let actor_skin_joints = 0u32
         for part in 0u64..root.parts.len() {
             let shown: view pe_render.ActorPart = root.parts[part]
             if shown.held { continue }
@@ -523,11 +536,8 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
             if slot >= cat.models.len() { continue }
             let model: view art.Model = cat.models[slot]
             let rest_world = root.fallback.mul_mat4(shown.local)
-            let part_has_skin = false
             for piece in 0u64..model.pieces.len() {
                 let pc: view art.Piece = model.pieces[piece]
-                if !(pc.skin is .None) { part_has_skin = true }
-                if !is_sb && !is_ml { continue }
                 if clusters.lookup((slot, piece)) is .Some(_) { continue }
                 if bound_pieces.lookup((actor, part, piece)) is .Some(_) { continue }
                 let at = pc.first.to_u64()
@@ -543,9 +553,9 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                 if min_v > max_v || max_v.to_u64() >= stream.vertices.len() { continue }
                 let vcount = max_v - min_v + 1u32
                 let need = 32u64 + vcount.to_u64() * 64u64
-                if used_bytes + need > budget { continue }
 
                 if is_sb {
+                    if used_bytes + need > budget { continue }
                     let lpos = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
                     let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
                     let max_r = 1.0f32
@@ -573,6 +583,7 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                         local_normals: move lnrm
                     })
                 } else if is_ml {
+                    if used_bytes + need > budget { continue }
                     let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
                     for vi in min_v..=max_v {
                         let mv = stream.vertices[vi.to_u64()]
@@ -593,21 +604,24 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                         rest_world
                         local_normals: move lnrm
                     })
+                } else if def_kind is .Some(dk) && pc.skin is .Some(skin_idx) {
+                    let jcount = if skin_idx < model.rig.skins.len() { model.rig.skins[skin_idx].joints.len().to_u32() } else { 0u32 }
+                    let rest = Vec.with_capacity<art.ModelVertex>(vcount.to_u64())
+                    for vi in min_v..=max_v {
+                        rest.push(stream.vertices[vi.to_u64()])
+                    }
+                    m.deformer_opt_ins.push(StageDeformerOptIn {
+                        entity_id: entity_id.clone()
+                        actor, part, piece
+                        first_vertex: min_v
+                        vertex_count: vcount
+                        actor_tag: root.tag
+                        joint_count: jcount
+                        kind: dk.clone()
+                        rest_vertices: move rest
+                    })
                 }
             }
-            if part_has_skin {
-                for si in 0u64..model.rig.skins.len() {
-                    actor_skin_joints += model.rig.skins[si].joints.len().to_u32()
-                }
-            }
-        }
-        // Track skinned actors for true single-pass GPU DQ skinning (NEVER an additive VertexMotion!).
-        if actor_skin_joints > 0u32 {
-            m.dq_actors.push(DqActorBinding {
-                entity_id: entity_id.clone()
-                actor_tag: root.tag
-                joint_count: actor_skin_joints
-            })
         }
     }
 }
@@ -852,125 +866,14 @@ pub fn StageMotion.set_ml_deformer_deltas(mut m: StageMotion, move deltas: Vec<S
 
 pub fn StageMotion.ml_deformer_count(m: StageMotion) -> u64 { m.ml_deformers.len() }
 
-/// Supplies live `pe_animation` dual-quaternion joint palettes to `StageMotion` for true single-pass
-/// GPU Dual-Quaternion skinning (`LivingModels` compact 64 B `SkinDqJointGpu` + HWRT DQ).
+/// Stages live `pe_animation` dual-quaternion joint palettes on `StageMotion` for consumption
+/// by opt-in deformer plugins (e.g. `plugins/deformer` behind `// #if pe-deformer`).
 pub fn StageMotion.set_dq_palettes(mut m: StageMotion, move palettes: Vec<StageDqPalette>) {
-    let has_any = !palettes.is_empty()
     m.dq_palettes = move palettes
-    if has_any {
-        if !m.dq_managed_mode {
-            m.dq_managed_mode = true
-            m.dq_mode_sync_needed = true
-        }
-    } else if m.dq_managed_mode {
-        m.dq_managed_mode = false
-        m.dq_mode_sync_needed = true
-        for i in 0u64..m.dq_actors.len() {
-            m.dq_actors[i].active = false
-            m.dq_actors[i].prev_dqs.clear()
-        }
-    }
-}
-
-/// Synchronizes `Painter.set_skin_mode` with live `dq_palettes` state (`.DualQuaternion` when active).
-fn StageMotion.sync_painter_dq_mode(mut m: StageMotion, mut painter: pe_render.Painter, mut k: pe_render.Keeper) {
-    if !m.dq_mode_sync_needed { return }
-    let target = if m.dq_managed_mode { pe_render.SkinMode.DualQuaternion } else { pe_render.SkinMode.Lbs }
-    painter.set_skin_mode(mut k, target)
-    m.dq_mode_sync_needed = false
-}
-
-/// Caches exact 0-based joint palette start offsets per active DQ actor from live `InstanceLists`.
-/// Strictly O(1) when no DQ palettes are active; single pass with zero `ObjectRow` copies otherwise.
-fn StageMotion.refresh_dq_joint_hints(mut m: StageMotion, painter: pe_render.Painter) {
-    if m.dq_palettes.is_empty() || m.dq_actors.is_empty() || painter.scene.is_empty() { return }
-    let tag_to_actor = std.Map.new<u32, u64>()
-    for ai in 0u64..m.dq_actors.len() {
-        if m.find_dq_palette(m.dq_actors[ai].entity_id) is .Some(_) {
-            let _ = tag_to_actor.insert(m.dq_actors[ai].actor_tag, ai)
-        }
-    }
-    if tag_to_actor.is_empty() { return }
-    let remaining = tag_to_actor.len()
-    let found = std.Map.new<u32, bool>()
-    let insts: view Vec<pe_render.ObjectRow> = painter.scene[0u64].lists.instances
-    for ri in 0u64..insts.len() {
-        let row: view pe_render.ObjectRow = insts[ri]
-        let jbase = row.refs[1u64] & pe_render.ROW_JOINT_MASK
-        if jbase == 0u32 { continue }
-        let tag = row.refs[0u64] & pe_render.ROW_TAG_MASK
-        if tag_to_actor.lookup(tag) is .Some(ai) {
-            if !(found.lookup(tag) ?? false) {
-                m.dq_actors[ai].joint_base_hint = jbase - 1u32
-                m.dq_actors[ai].has_joint_base_hint = true
-                let _ = found.insert(tag, true)
-                remaining -= 1u64
-                if remaining == 0u64 { break }
-            }
-        }
-    }
-}
-
-/// Finds the `StageDqPalette` matching `entity_id` (returning its index in `m.dq_palettes`).
-priv fn StageMotion.find_dq_palette(m: StageMotion, entity_id: str) -> Option<u64> {
-    for pi in 0u64..m.dq_palettes.len() {
-        if m.dq_palettes[pi].entity_id == entity_id && !m.dq_palettes[pi].dual_quats.is_empty() {
-            return .Some(pi)
-        }
-    }
-    .None
-}
-
-/// Forwards live `dq_palettes` directly to active `HwrtSkinnedCharacter.upload_pose_dual_quats`
-/// when HWRT TLAS is active on `painter`.
-fn StageMotion.sync_hwrt_dq_palettes(
-    mut m: StageMotion,
-    mut painter: pe_render.Painter,
-    mut k: pe_render.Keeper,
-    record_patches: bool,
-) {
-    m.dq_hwrt_patches.clear()
-    if m.dq_palettes.is_empty() || painter.extras.w10.hwrt_tlas is .None { return }
-    if std.mem.replace(mut painter.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(mgr_in) {
-        let mgr = move mgr_in
-        for ci in 0u64..mgr.skinned_characters.len() {
-            let cid = mgr.skinned_characters[ci].custom_id
-            let pal_idx: Option<u64> = .None
-            for ai in 0u64..m.dq_actors.len() {
-                if m.dq_actors[ai].actor_tag == cid {
-                    pal_idx = m.find_dq_palette(m.dq_actors[ai].entity_id)
-                    break
-                }
-            }
-            if pal_idx is .None && !m.dq_palettes.is_empty() && !m.dq_palettes[0u64].dual_quats.is_empty() {
-                pal_idx = .Some(0u64)
-            }
-            let .Some(pi) = pal_idx else { continue }
-            let pal: view StageDqPalette = m.dq_palettes[pi]
-            let n = pal.dual_quats.len()
-            let hwrt_dqs = Vec.with_capacity<pe_render.HwrtDualQuatGpu>(n)
-            for ji in 0u64..n {
-                let target = stage_normalize_dq(pal.dual_quats[ji])
-                let dq = stage_blend_dq(pe_render.DualQuatGpu.identity(), target, pal.blend)
-                hwrt_dqs.push(pe_render.HwrtDualQuatGpu { real: dq.real, dual: dq.dual })
-            }
-            if !hwrt_dqs.is_empty() {
-                if (try mgr.skinned_characters[ci].upload_pose_dual_quats(mut k.dev, hwrt_dqs.view_of())) is .Ok(()) && record_patches {
-                    m.dq_hwrt_patches.push(HwrtDqParamsPatch {
-                        params_buf: mgr.skinned_characters[ci].params_buf
-                        vertex_count: mgr.skinned_characters[ci].vertex_count
-                        joint_count: mgr.skinned_characters[ci].joint_count
-                        scale: mgr.skinned_characters[ci].scale
-                    })
-                }
-            }
-        }
-        painter.extras.w10.hwrt_tlas = .Some(move mgr)
-    }
 }
 
 /// Evaluates live `Arcade.softbody_vertices`/`softbody_tets` into softbody deformation banks
-/// and records cut state for true single-pass GPU Dual-Quaternion joint palette uploads.
+/// and records cut state for opt-in deformer plugins.
 pub fn StageMotion.sample_deformations(
     mut m: StageMotion,
     living: pe_render.LivingModels,
@@ -1100,80 +1003,6 @@ fn StageMotion.deform(mut m: StageMotion, mut living: pe_render.LivingModels, mu
             living.retire_motion(m.ml_deformers[i].motion_index)
         }
     }
-    // True single-pass GPU Dual-Quaternion skinning: write compact 64 B `SkinDqJointGpu` palette
-    // directly into `LivingModels.dq_joint_buffer()` (NEVER via additive `send_motion`!).
-    if !m.dq_palettes.is_empty() && living.skin_mode == .DualQuaternion {
-        if living.dq_joint_buffer() is .Some(dq_buf) {
-            let seq_offset = 0u64
-            let posed_n = living.posed.joints.len()
-            let homes = living.posed.homes
-            for ai in 0u64..m.dq_actors.len() {
-                let actor_joints = m.dq_actors[ai].joint_count.to_u64()
-                let pal_opt = m.find_dq_palette(m.dq_actors[ai].entity_id)
-                if pal_opt is .Some(pi) {
-                    let pal: view StageDqPalette = m.dq_palettes[pi]
-                    let slot_start: u64 = if m.dq_actors[ai].has_joint_base_hint {
-                        m.dq_actors[ai].joint_base_hint.to_u64()
-                    } else {
-                        homes + seq_offset
-                    }
-                    let max_slots = dq_buf.size / pe_render.DQ_JOINT_BYTES
-                    if slot_start < max_slots {
-                        let avail = max_slots - slot_start
-                        let count = std.num.min(pal.dual_quats.len(), avail)
-                        if actor_joints > 0u64 { count = std.num.min(count, actor_joints) }
-                        if count > 0u64 {
-                            let packed = Vec.with_capacity<pe_render.SkinDqJointGpu>(count)
-                            let next_prev = Vec.with_capacity<pe_render.DualQuatGpu>(count)
-                            let cut_now = m.dq_cut_pending || m.dq_actors[ai].prev_dqs.len() != count
-                            for ji in 0u64..count {
-                                let target = stage_normalize_dq(pal.dual_quats[ji])
-                                let base_dq = if pal.blend < 0.9999f32 && slot_start >= homes && (slot_start - homes + ji) < posed_n {
-                                    let jr = living.posed.joints[slot_start - homes + ji]
-                                    pe_render.DualQuatGpu.from_mat4(pe_math.Mat4.from_cols_array(jr.current))
-                                } else {
-                                    pe_render.DualQuatGpu.identity()
-                                }
-                                let cur = stage_blend_dq(base_dq, target, pal.blend)
-                                let old = if cut_now { cur } else { m.dq_actors[ai].prev_dqs[ji] }
-                                next_prev.push(cur)
-                                packed.push(pe_render.SkinDqJointGpu {
-                                    cur_real: cur.real
-                                    cur_dual: cur.dual
-                                    old_real: old.real
-                                    old_dual: old.dual
-                                })
-                            }
-                            let byte_off = (slot_start * pe_render.DQ_JOINT_BYTES).to_u32()
-                            let raw = std.pod.vec_as_bytes<pe_render.SkinDqJointGpu>(packed)
-                            if (try k.dev.queue_write_buffer(dq_buf, byte_off, raw)) is .Ok(()) {
-                                m.dq_actors[ai].prev_dqs = move next_prev
-                                m.dq_actors[ai].active = true
-                                m.dq_updates += 1u64
-                            } else {
-                                ok = false
-                            }
-                        }
-                    }
-                } else {
-                    m.dq_actors[ai].active = false
-                }
-                seq_offset += actor_joints
-            }
-        }
-    }
-    // Re-assert `skin_mode = 1u32` (`.DualQuaternion`) on active HWRT skinned characters before GPU submit.
-    for hi in 0u64..m.dq_hwrt_patches.len() {
-        let hp = m.dq_hwrt_patches[hi]
-        let params = pe_render.HwrtSkinParamsGpu {
-            counts: std.simd.u32x4.from_array([hp.vertex_count, 0u32, hp.joint_count, 1u32])
-            scale_time: std.simd.f32x4.from_array([hp.scale.x, hp.scale.y, hp.scale.z, 0.0f32])
-        }
-        if (try k.dev.queue_write_buffer(hp.params_buf, 0u32, std.pod.to_bytes<pe_render.HwrtSkinParamsGpu>(params))) is .Err(_) {
-            ok = false
-        }
-    }
-    m.dq_hwrt_patches.clear()
     m.dq_cut_pending = false
     ok
 }
@@ -1188,7 +1017,7 @@ pub fn StageMotion.active(m: StageMotion) -> bool { !m.bindings.is_empty() }
 
 pub fn StageMotion.softbody_count(m: StageMotion) -> u64 { m.softbodies.len() }
 
-pub fn StageMotion.dq_skin_count(m: StageMotion) -> u64 { m.dq_actors.len() }
+pub fn StageMotion.dq_skin_count(m: StageMotion) -> u64 { m.deformer_opt_ins.len() }
 
 pub fn StageMotion.counts(m: StageMotion) -> (u64,u64) {
     // #if pe-cloth
@@ -1199,7 +1028,7 @@ pub fn StageMotion.counts(m: StageMotion) -> (u64,u64) {
 
 pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
     // #if pe-cloth
-    if !m.live.is_empty() && m.softbodies.is_empty() && m.dq_actors.is_empty() && m.ml_deformers.is_empty() && m.facial_rigs.is_empty() {
+    if !m.live.is_empty() && m.softbodies.is_empty() && m.deformer_opt_ins.is_empty() && m.dq_palettes.is_empty() && m.ml_deformers.is_empty() && m.facial_rigs.is_empty() {
         m.live[0u64].write_report(mut w)
         return
     }
@@ -1207,8 +1036,7 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
     let (active_cloth, active_grooms) = m.counts()
     let active_sb = 0u64
     for i in 0u64..m.softbodies.len() { if m.softbodies[i].active { active_sb += 1u64 } }
-    let active_dq = 0u64
-    for i in 0u64..m.dq_actors.len() { if m.dq_actors[i].active { active_dq += 1u64 } }
+    let active_dq = m.dq_palettes.len()
     let active_ml = 0u64
     for i in 0u64..m.ml_deformers.len() { if m.ml_deformers[i].active { active_ml += 1u64 } }
     w.begin_object()
@@ -1218,9 +1046,9 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
     w.field_u64("softbodyCount", m.softbodies.len())
     w.field_u64("softbodyUpdates", m.softbody_updates)
     w.field_u64("activeDqSkins", active_dq)
-    w.field_u64("dqSkinCount", m.dq_actors.len())
+    w.field_u64("dqSkinCount", m.deformer_opt_ins.len())
     w.field_u64("dqUpdates", m.dq_updates)
-    w.field_bool("dqGpuMode", m.dq_managed_mode)
+    w.field_bool("dqGpuMode", !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty())
     w.field_u64("activeFacialRigs", m.facial_rigs.len())
     w.field_u64("facialRigUpdates", m.facial_updates)
     w.field_u64("activeMlDeformers", active_ml)
@@ -1272,7 +1100,6 @@ pub fn StageMotion.present(mut m: StageMotion, mut painter: pe_render.Painter, m
             m.live[0u64].present(mut painter.scene[0u64].living[0u64],mut k,a,clock)?
         }
         // #endif pe-cloth
-        m.sync_painter_dq_mode(mut painter, mut k)
         if !advance && (!m.softbodies.is_empty() || !m.dq_palettes.is_empty() || !m.ml_deformers.is_empty()) {
             m.sample_deformations(painter.scene[0u64].living[0u64], a, cut)
         }
@@ -1509,15 +1336,25 @@ priv fn w12c4_pack_dq(q: pe_math.Quat, t: pe_math.Vec3) -> [f32; 8] {
     [r[0u64], r[1u64], r[2u64], r[3u64], d[0u64], d[1u64], d[2u64], d[3u64]]
 }
 
-test "W12C-4: live dq_palettes uses single-pass compact GPU DQ skinning (zero double-skinning) and updates HWRT DQ" {
+test "W12C-4: unopted LBS crowds allocate 0 deformer opt-ins while opted-in hero discovers cleanly" {
     let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero", "Hero")
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("hero")
-    e.visual = .Some(move v)
-    e.transform.translation = [0.0f32, 1.0f32, -4.0f32]
-    scene.entities.push(move e)
+    let e_crowd = world.Entity.new("crowd_0", "Crowd")
+    let vc = world.VisualSpec.default()
+    vc.kind = "model"
+    vc.asset = .Some("hero")
+    e_crowd.visual = .Some(move vc)
+    e_crowd.transform.translation = [2.0f32, 1.0f32, -4.0f32]
+    scene.entities.push(move e_crowd)
+
+    let e_hero = world.Entity.new("hero", "Hero")
+    let vh = world.VisualSpec.default()
+    vh.kind = "model"
+    vh.asset = .Some("hero")
+    e_hero.visual = .Some(move vh)
+    e_hero.transform.translation = [0.0f32, 1.0f32, -4.0f32]
+    let _ = e_hero.custom_json.insert("deformer", "\"dq\"")
+    scene.entities.push(move e_hero)
+
     let p = world.Project.new(world.Game.default("dq_test", "DQ Test"), move scene)
     let raw = w12c4_make_skinned_model()
     let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw.view_of(), ""))
@@ -1535,124 +1372,34 @@ test "W12C-4: live dq_palettes uses single-pass compact GPU DQ skinning (zero do
         let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
         let stage = boxed.view_of_mut()
 
-        // 1. ZERO additive VertexMotion stream is ever created for skinned DQ characters!
+        // 1. ONLY the opted-in hero is discovered; unopted crowd_0 costs 0 entries and 0 VertexMotion banks!
         assert stage[0u64].motion.dq_skin_count() == 1u64
+        assert stage[0u64].deformer_opt_ins().len() == 1u64
+        assert stage[0u64].deformer_opt_ins()[0u64].entity_id == "hero"
+        assert stage[0u64].deformer_opt_ins()[0u64].vertex_count == 3u32
+        assert stage[0u64].deformer_opt_ins()[0u64].rest_vertices.len() == 3u64
         assert !stage[0u64].motion.active()
         assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 0u64
 
-        // 2. Supply a non-trivial 2-bone DQ pose (90 deg Z + translation, 45 deg Y + translation)
+        // 2. Staging dq_palettes stores the palette for opt-in deformer plugins without mutating LBS!
         let q0 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), pe_math.PI_F32 * 0.5f32)
         let t0 = pe_math.Vec3.new(1.5f32, 0.5f32, -0.25f32)
         let q1 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), pe_math.PI_F32 * 0.25f32)
         let t1 = pe_math.Vec3.new(-0.75f32, 1.25f32, 0.5f32)
-        let dq0_ref = pe_render.DualQuatGpu.from_quat_translation(q0, t0)
-        let dq1_ref = pe_render.DualQuatGpu.from_quat_translation(q1, t1)
         let pal = StageDqPalette {
             entity_id: "hero"
             dual_quats: [w12c4_pack_dq(q0, t0), w12c4_pack_dq(q1, t1)]
             blend: 1.0f32
         }
         stage[0u64].set_dq_palettes([move pal])
-        assert stage[0u64].painter.skin_mode() == .DualQuaternion
-
+        assert stage[0u64].staged_dq_palettes().len() == 1u64
+        assert stage[0u64].has_deformer_work()
         let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-
-        // 3. Verify true GPU compact DQ skinning is active with ZERO additive VertexMotion!
-        assert stage[0u64].painter.skin_mode() == .DualQuaternion
         assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 0u64
-        let .Some(dq_buf) = stage[0u64].painter.scene[0u64].living[0u64].dq_joint_buffer() else { assert false; return }
-        assert stage[0u64].painter.scene[0u64].geometry.joints.id == dq_buf.id
 
-        let found_skinned_row = false
-        let jbase_0 = 0u64
-        let row_world = pe_math.Mat4.identity()
-        let actor_tag = 0u32
-        for ri in 0u64..stage[0u64].painter.scene[0u64].lists.instances.len() {
-            let row = stage[0u64].painter.scene[0u64].lists.instances[ri]
-            let jb = row.refs[1u64] & pe_render.ROW_JOINT_MASK
-            if jb == 0u32 { continue }
-            found_skinned_row = true
-            jbase_0 = (jb - 1u32).to_u64()
-            row_world = pe_render.rows_place(row.current)
-            actor_tag = row.refs[0u64] & pe_render.ROW_TAG_MASK
-            // Compact 64 B GPU DQ flag MUST be set and additive MOTION_STREAM MUST be 0!
-            assert (row.custom[2u64] & pe_render.ROW_SKIN_DQ_COMPACT) != 0u32
-            assert (row.refs[3u64] & pe_render.MOTION_STREAM) == 0u32
-        }
-        assert found_skinned_row
-
-        // 4. Replay ACTUAL OP_WRITE_BUFFER GPU bytes written to dq_buf and verify single-pass DQ
-        //    matches single-pass reference within 1e-4 and is NOT double-transformed!
-        let (gpu_dq_mem, dq_writes) = w12c4_replay_buffer_writes(k.dev, dq_buf.id, dq_buf.size)
-        assert dq_writes >= 1u32
-        let uploaded_dqs = Vec.with_capacity<pe_render.DualQuatGpu>(2u64)
-        for ji in 0u64..2u64 {
-            let base = (jbase_0 + ji) * pe_render.DQ_JOINT_BYTES
-            let r = std.simd.f32x4.from_array([
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 0u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 4u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 8u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 12u64),
-            ])
-            let d = std.simd.f32x4.from_array([
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 16u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 20u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 24u64),
-                w12c4_read_f32_le(gpu_dq_mem.view_of(), base + 28u64),
-            ])
-            uploaded_dqs.push(pe_render.DualQuatGpu { real: r, dual: d })
-        }
-        let ref_dqs: [pe_render.DualQuatGpu; 2] = [dq0_ref, dq1_ref]
-        let test_verts: [(pe_math.Vec3, [u32; 4], [f32; 4]); 2] = [
-            (pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
-            (pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), [0u32, 1u32, 0u32, 0u32], [128.0f32 / 255.0f32, 127.0f32 / 255.0f32, 0.0f32, 0.0f32]),
-        ]
-        for ti in 0u64..2u64 {
-            let (vp, ids, wts) = test_verts[ti]
-            let gpu_skin_m = pe_render.dq_skin_blend_cpu(uploaded_dqs.view_of(), ids, wts)
-            let ref_skin_m = pe_render.dq_skin_blend_cpu(ref_dqs, ids, wts)
-            // Exact single-pass shader position: `row_world * gpu_skin_m * vp` (0 additive offset!)
-            let gpu_world_p = row_world.mul_mat4(gpu_skin_m).transform_point3(vp)
-            let ref_world_p = row_world.mul_mat4(ref_skin_m).transform_point3(vp)
-            assert gpu_world_p.distance(ref_world_p) < 1.0e-4f32
-            // Double-skinned position (what the old buggy additive CPU DQ + GPU skin produced) differs wildly!
-            let double_world_p = row_world.mul_mat4(ref_skin_m).mul_mat4(ref_skin_m).transform_point3(vp)
-            assert gpu_world_p.distance(double_world_p) > 0.5f32
-        }
-
-        // 5. Verify HWRT forwarding calls `HwrtSkinnedCharacter.upload_pose_dual_quats` when HWRT is active!
-        let mgr = pe_render.HwrtTlasManager.create(mut k, 8u32)?
-        let rest_v = [
-            pe_render.HwrtRestVertexGpu.new(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), [0.0f32, 0.0f32], [0u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
-            pe_render.HwrtRestVertexGpu.new(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), [1.0f32, 0.0f32], [0u32, 1u32, 0u32, 0u32], [0.5f32, 0.5f32, 0.0f32, 0.0f32]),
-            pe_render.HwrtRestVertexGpu.new(pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pe_math.Vec3.unit_z(), [0.5f32, 1.0f32], [1u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
-        ]
-        let ch_idx = mgr.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
-            label: "hero_hwrt", custom_id: actor_tag, joint_count: 2u32, skin_mode: .LinearBlend
-        }, rest_v, [0u32, 1u32, 2u32])?
-        let hwrt_dq_buf_id = mgr.skinned_characters[ch_idx.to_u64()].joints_dq_buf.id
-        let hwrt_params_buf_id = mgr.skinned_characters[ch_idx.to_u64()].params_buf.id
-        stage[0u64].painter.extras.w10.hwrt_tlas = .Some(move mgr)
-
-        stage[0u64].tick(a)
-        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        let hwrt_mode_ok = false
-        if std.mem.replace(mut stage[0u64].painter.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(m_after_in) {
-            let m_after = move m_after_in
-            hwrt_mode_ok = m_after.skinned_characters[0u64].skin_mode == .DualQuaternion
-            stage[0u64].painter.extras.w10.hwrt_tlas = .Some(move m_after)
-        }
-        assert hwrt_mode_ok
-        let (hwrt_params_mem, hp_writes) = w12c4_replay_buffer_writes(k.dev, hwrt_params_buf_id, 32u64)
-        assert hp_writes >= 1u32
-        // Word 3 of HwrtSkinParamsGpu.counts is `skin_mode` (1u32 == DualQuaternion)!
-        assert w12c4_read_u32_le(hwrt_params_mem.view_of(), 12u64) == 1u32
-        let (_, hdq_writes) = w12c4_replay_buffer_writes(k.dev, hwrt_dq_buf_id, 64u64)
-        assert hdq_writes >= 1u32
-
-        // 6. Clearing dq_palettes reverts cleanly back to LBS
+        // 3. Clearing dq_palettes clears staged palettes cleanly
         stage[0u64].set_dq_palettes([])
-        assert stage[0u64].painter.skin_mode() == .Lbs
+        assert stage[0u64].staged_dq_palettes().is_empty()
     }
 }
 
@@ -2041,7 +1788,7 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
             wrinkle_material_id: "hero_skin"
             dq_palette: .Some(move facial_pal)
         })
-        assert stage[0u64].painter.skin_mode() == .DualQuaternion
+        assert stage[0u64].staged_dq_palettes().len() == 1u64
         assert stage[0u64].facial_morph_count("hero") == 1u64
         assert stage[0u64].facial_wrinkle_weights("hero") == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
 
@@ -2112,7 +1859,7 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
         stage[0u64].set_ml_deformer_deltas([])
         stage[0u64].set_dq_palettes([])
         assert stage[0u64].facial_wrinkle_weights("hero") is .None
-        assert stage[0u64].painter.skin_mode() == .Lbs
+        assert stage[0u64].staged_dq_palettes().is_empty()
     }
 }
 

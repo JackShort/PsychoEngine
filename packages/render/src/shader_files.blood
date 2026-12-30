@@ -1353,6 +1353,7 @@ const JOINT_MASK=0x000fffffu;
 fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    /*OE_STREAM_SKIN_BYPASS*/
     let joint_base=instance.refs.y&JOINT_MASK;
     if joint_base==0u{return m;}
     let joint=v.joints+vec4u(joint_base-1u);
@@ -1582,13 +1583,16 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
-    let shape=morph_vertex(v,instance.refs.w,index);
+    var shape=morph_vertex(v,instance.refs.w,index);
+    var tangent=v.tangent;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_VERTEX*/
     let slab=slab_for(instance.refs.w);
     var disp_n:vec3f;
     var old_disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
-        disp_n=transform_normal(m,v.norm.xyz);
-        old_disp_n=transform_normal(old,v.norm.xyz);
+        disp_n=transform_normal(m,disp_base_n);
+        old_disp_n=transform_normal(old,disp_base_n);
     }
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
@@ -1600,7 +1604,6 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
         o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
     }
-    let tangent=v.tangent;
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     let family=(instance.refs.z>>8u)&7u;
@@ -1643,9 +1646,11 @@ struct DepthPoint{
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_DEPTH*/
@@ -1668,7 +1673,9 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
 
 
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
@@ -1678,7 +1685,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_SHADOW_ANCHOR*/
@@ -2401,8 +2408,7 @@ const DF_MODEL_LAYER_END: u32       = 64u + DF_MATERIAL_COUNT;
 const DF_JOINT_MASK: u32            = 0x000fffffu;
 const DF_SLAB_FLAG: u32             = 0x80000000u;
 const DF_SLAB_IRID_FLAG: u32        = 0x80000000u;
-const DF_SKIN_DQ_FLAG: u32          = 0x20000000u;
-const DF_SKIN_DQ_COMPACT_FLAG: u32  = 0x80000000u;
+const DF_STREAM_SKIN_REPLACED: u32  = 8u;
 const DF_VIS_GLASS_BIT: u32         = 0x80000000u;
 const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
 const DF_SHADE_VIEWMODEL: u32       = 2u;
@@ -2893,108 +2899,61 @@ fn df_model_joint(index: u32, previous: bool) -> mat4x4f {
     return df_model_joints[index].current;
 }
 
-struct DfSkinDq { qr: vec4f, qd: vec4f, sc: vec3f }
+fn df_stream_head(refs: u32) -> u32 {
+    return (((refs >> 8u) & 0x7fffffu) - 1u) * 4u;
+}
 
-fn df_skin_mat3_to_quat(x: vec3f, y: vec3f, z: vec3f) -> vec4f {
-    if (z.z <= 0.0) {
-        let most = 1.0 - z.z; let rest = y.y - x.x;
-        if (rest <= 0.0) {
-            let four = max(most - rest, 1e-12); let k = 0.5 * inverseSqrt(four);
-            return vec4f(four * k, (x.y + y.x) * k, (x.z + z.x) * k, (y.z - z.y) * k);
-        }
-        let four = max(most + rest, 1e-12); let k = 0.5 * inverseSqrt(four);
-        return vec4f((x.y + y.x) * k, four * k, (y.z + z.y) * k, (z.x - x.z) * k);
+fn df_stream_replaces_skin(refs: u32) -> bool {
+    if ((refs & 0x80000000u) == 0u) { return false; }
+    let h = df_stream_head(refs);
+    if ((h + 4u) >= arrayLength(&df_model_deltas)) { return false; }
+    return (df_model_deltas[h + 4u] & DF_STREAM_SKIN_REPLACED) != 0u;
+}
+
+fn df_stream_load(i: u32) -> vec4f {
+    return bitcast<vec4f>(vec4u(df_model_deltas[i], df_model_deltas[i + 1u], df_model_deltas[i + 2u], df_model_deltas[i + 3u]));
+}
+
+fn df_stream_address(h: u32, index: u32, prior: bool) -> u32 {
+    let flags = df_model_deltas[h + 4u];
+    let stride = select(select(8u, 16u, (flags & 2u) != 0u), 12u, (flags & DF_STREAM_SKIN_REPLACED) != 0u);
+    return df_model_deltas[h + 1u + u32(prior)] + (index - df_model_deltas[h]) * stride;
+}
+
+fn df_stream_replaced_pos(h: u32, index: u32, base: vec3f, prior: bool) -> vec3f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let p = df_stream_load(df_stream_address(h, index, prior));
+    if ((p.w > 0.0) && all(abs(p) <= vec4f(200000.0))) { return p.xyz; }
+    if (prior) {
+        let cur = df_stream_load(df_stream_address(h, index, false));
+        if ((cur.w > 0.0) && all(abs(cur) <= vec4f(200000.0))) { return cur.xyz; }
     }
-    let most = 1.0 + z.z; let rest = y.y + x.x;
-    if (rest <= 0.0) {
-        let four = max(most - rest, 1e-12); let k = 0.5 * inverseSqrt(four);
-        return vec4f((x.z + z.x) * k, (y.z + z.y) * k, four * k, (x.y - y.x) * k);
-    }
-    let four = max(most + rest, 1e-12); let k = 0.5 * inverseSqrt(four);
-    return vec4f((y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, four * k);
+    return base;
 }
 
-fn df_skin_quat_trans_to_dq(qr: vec4f, t: vec3f) -> vec4f {
-    return vec4f(
-        0.5 * (t.x * qr.w + t.y * qr.z - t.z * qr.y),
-        0.5 * (-t.x * qr.z + t.y * qr.w + t.z * qr.x),
-        0.5 * (t.x * qr.y - t.y * qr.x + t.z * qr.w),
-        0.5 * (-t.x * qr.x - t.y * qr.y - t.z * qr.z),
-    );
+fn df_stream_replaced_normal(h: u32, index: u32, base: vec3f) -> vec3f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let n = df_stream_load(df_stream_address(h, index, false) + 4u);
+    if (!((n.w > 0.0) && all(abs(n) <= vec4f(200000.0)) && (dot(n.xyz, n.xyz) > 1e-12))) { return base; }
+    return normalize(n.xyz);
 }
 
-fn df_skin_mat4_to_dq(m: mat4x4f) -> DfSkinDq {
-    let sx = length(m[0].xyz); let sy = length(m[1].xyz); let sz = length(m[2].xyz);
-    if ((sx + sy + sz) < 1e-6) { return DfSkinDq(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0), vec3f(0.0)); }
-    let rx = m[0].xyz / max(sx, 1e-6);
-    let ry = m[1].xyz / max(sy, 1e-6);
-    let rz = m[2].xyz / max(sz, 1e-6);
-    let det_sign = select(1.0, -1.0, dot(rx, cross(ry, rz)) < 0.0);
-    let qr = normalize(df_skin_mat3_to_quat(rx, ry, rz * det_sign));
-    let qd = df_skin_quat_trans_to_dq(qr, m[3].xyz);
-    return DfSkinDq(qr, qd, vec3f(sx, sy, sz * det_sign));
-}
-
-fn df_skin_load_dq(index: u32, previous: bool, compact: bool) -> DfSkinDq {
-    if (compact) {
-        let pair = df_model_joints[index >> 1u];
-        var raw = pair.current;
-        if ((index & 1u) != 0u) { raw = pair.old; }
-        let qr = select(raw[0], raw[2], previous);
-        let qd = select(raw[1], raw[3], previous);
-        return DfSkinDq(qr, qd, vec3f(1.0));
-    }
-    return df_skin_mat4_to_dq(df_model_joint(index, previous));
-}
-
-fn df_skin_dq_to_mat4(qr_in: vec4f, qd_in: vec4f, sc: vec3f) -> mat4x4f {
-    let len2 = dot(qr_in, qr_in);
-    if (len2 < 1e-12) { return mat4x4f(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0, 0.0, 0.0, 1.0)); }
-    let inv_len = inverseSqrt(len2);
-    let nr = qr_in * inv_len;
-    let nd = (qd_in - nr * (dot(qr_in, qd_in) * inv_len * inv_len)) * inv_len;
-    let x2 = nr.x + nr.x; let y2 = nr.y + nr.y; let z2 = nr.z + nr.z;
-    let xx = nr.x * x2; let xy = nr.x * y2; let xz = nr.x * z2;
-    let yy = nr.y * y2; let yz = nr.y * z2; let zz = nr.z * z2;
-    let wx = nr.w * x2; let wy = nr.w * y2; let wz = nr.w * z2;
-    let c0 = vec4f((1.0 - (yy + zz)) * sc.x, (xy + wz) * sc.x, (xz - wy) * sc.x, 0.0);
-    let c1 = vec4f((xy - wz) * sc.y, (1.0 - (xx + zz)) * sc.y, (yz + wx) * sc.y, 0.0);
-    let c2 = vec4f((xz + wy) * sc.z, (yz - wx) * sc.z, (1.0 - (xx + yy)) * sc.z, 0.0);
-    let tx = 2.0 * (-nd.w * nr.x + nd.x * nr.w - nd.y * nr.z + nd.z * nr.y);
-    let ty = 2.0 * (-nd.w * nr.y + nd.y * nr.w - nd.z * nr.x + nd.x * nr.z);
-    let tz = 2.0 * (-nd.w * nr.z + nd.z * nr.w - nd.x * nr.y + nd.y * nr.x);
-    return mat4x4f(c0, c1, c2, vec4f(tx, ty, tz, 1.0));
+fn df_stream_replaced_tangent(h: u32, index: u32, base: vec4f) -> vec4f {
+    let first = df_model_deltas[h];
+    if ((index < first) || ((index - first) >= df_model_deltas[h + 5u])) { return base; }
+    let t = df_stream_load(df_stream_address(h, index, false) + 8u);
+    if (!((abs(t.w) > 0.5) && all(abs(t) <= vec4f(200000.0)) && (dot(t.xyz, t.xyz) > 1e-12))) { return base; }
+    return vec4f(normalize(t.xyz), sign(t.w));
 }
 
 fn df_deform(v: ModelVertex, instance: DfModelInstance, previous: bool) -> mat4x4f {
     var m = df_affine(instance.mx, instance.my, instance.mz);
     if (previous) { m = df_affine(instance.lx, instance.ly, instance.lz); }
+    if (df_stream_replaces_skin(instance.refs.w)) { return m; }
     let joint_base = instance.refs.y & DF_JOINT_MASK;
     if (joint_base == 0u) { return m; }
-    let skin_flags = instance.custom_mat.z;
-    if ((skin_flags & (DF_SKIN_DQ_FLAG | DF_SKIN_DQ_COMPACT_FLAG)) != 0u) {
-        let compact = (skin_flags & DF_SKIN_DQ_COMPACT_FLAG) != 0u;
-        let joint = v.joints + vec4u(joint_base - 1u);
-        let w = v.weights;
-        let d0 = df_skin_load_dq(joint.x, previous, compact);
-        var br = d0.qr * w.x; var bd = d0.qd * w.x; var sc = d0.sc * w.x;
-        if (w.y > 0.0) {
-            let d1 = df_skin_load_dq(joint.y, previous, compact);
-            let s1 = select(1.0, -1.0, dot(d0.qr, d1.qr) < 0.0);
-            br += d1.qr * (w.y * s1); bd += d1.qd * (w.y * s1); sc += d1.sc * w.y;
-        }
-        if (w.z > 0.0) {
-            let d2 = df_skin_load_dq(joint.z, previous, compact);
-            let s2 = select(1.0, -1.0, dot(d0.qr, d2.qr) < 0.0);
-            br += d2.qr * (w.z * s2); bd += d2.qd * (w.z * s2); sc += d2.sc * w.z;
-        }
-        if (w.w > 0.0) {
-            let d3 = df_skin_load_dq(joint.w, previous, compact);
-            let s3 = select(1.0, -1.0, dot(d0.qr, d3.qr) < 0.0);
-            br += d3.qr * (w.w * s3); bd += d3.qd * (w.w * s3); sc += d3.sc * w.w;
-        }
-        return m * df_skin_dq_to_mat4(br, bd, sc);
-    }
     let joint = v.joints + vec4u(joint_base - 1u);
     let weights = v.weights;
     var skin = df_model_joint(joint.x, previous) * weights.x;
@@ -3029,7 +2988,12 @@ struct DfShapeSample { point: vec3f, normal: vec3f, previous: vec3f }
 
 fn df_morph_vertex(v: ModelVertex, refs: u32, index: u32) -> DfShapeSample {
     var result = DfShapeSample(v.pos, v.norm.xyz, v.pos);
-    let row = refs >> 8u;
+    var row = refs >> 8u;
+    if ((refs & 0x80000000u) != 0u) {
+        let sh = df_stream_head(refs);
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return result; }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
     if (row == 0u) { return result; }
     let head = (row - 1u) * 4u;
     let vertex = index - df_model_deltas[head];
@@ -3054,7 +3018,12 @@ fn df_morph_vertex(v: ModelVertex, refs: u32, index: u32) -> DfShapeSample {
 }
 
 fn df_slab_for(refs: u32) -> vec4u {
-    let row = refs >> 8u;
+    var row = refs >> 8u;
+    if ((refs & 0x80000000u) != 0u) {
+        let sh = df_stream_head(refs);
+        if ((sh + 3u) >= arrayLength(&df_model_deltas)) { return vec4u(0u); }
+        row = df_model_deltas[sh + 3u] >> 8u;
+    }
     if (row == 0u) { return vec4u(0u); }
     let head = (row - 1u) * 4u;
     let tag = df_model_deltas[head + 2u];
@@ -3185,13 +3154,23 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
     let index = model_effect_index(corner, instance.refs, instance.custom_mat.z);
     let m = df_deform(v, instance, false);
     let old_m = df_deform(v, instance, true);
-    let shape = df_morph_vertex(v, instance.refs.w, index);
+    var shape = df_morph_vertex(v, instance.refs.w, index);
+    var tangent = v.tangent;
+    var disp_base_n = v.norm.xyz;
+    if (df_stream_replaces_skin(instance.refs.w)) {
+        let h = df_stream_head(instance.refs.w);
+        shape.point = df_stream_replaced_pos(h, index, shape.point, false);
+        shape.previous = df_stream_replaced_pos(h, index, shape.previous, true);
+        shape.normal = df_stream_replaced_normal(h, index, shape.normal);
+        tangent = df_stream_replaced_tangent(h, index, tangent);
+        disp_base_n = shape.normal;
+    }
     let slab = df_slab_for(instance.refs.w);
     var disp_n = vec3f(0.0);
     var old_disp_n = vec3f(0.0);
     if (((slab.w & 2047u) != 0u) || ((instance.custom_mat.z & 16u) != 0u)) {
-        disp_n = df_transform_normal(m, v.norm.xyz);
-        old_disp_n = df_transform_normal(old_m, v.norm.xyz);
+        disp_n = df_transform_normal(m, disp_base_n);
+        old_disp_n = df_transform_normal(old_m, disp_base_n);
     }
     let rest_p = (m * vec4f(shape.point, 1.0)).xyz + df_slab_displacement(shape.point, disp_n, slab);
     let rest_old = (old_m * vec4f(shape.previous, 1.0)).xyz + df_slab_displacement(shape.previous, old_disp_n, slab);
@@ -3205,7 +3184,7 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
         o.n = df_plant_normal(o.n, p - rest_p, rest_p.y - m[3].y);
     }
     let mirrored = dot(m[0].xyz, cross(m[1].xyz, m[2].xyz)) < 0.0;
-    o.tangent = vec4f((m * vec4f(v.tangent.xyz, 0.0)).xyz, select(v.tangent.w, -v.tangent.w, mirrored));
+    o.tangent = vec4f((m * vec4f(tangent.xyz, 0.0)).xyz, select(tangent.w, -tangent.w, mirrored));
     o.uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
     let fam = (instance.refs.z >> 8u) & 7u;
     let is_glass = fam == 2u;
@@ -5255,15 +5234,48 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
 
 pub const WGSL_DEFORMATION: str = r#"
 
+const OE_STREAM_SKIN_REPLACED:u32=8u;
 fn oe_stream_head(refs:u32)->u32{
     return (((refs>>8u)&0x7fffffu)-1u)*4u;
+}
+fn oe_stream_replaces_skin(refs:u32)->bool{
+    if (refs&0x80000000u)==0u{return false;}
+    return (model_deltas[oe_stream_head(refs)+4u]&OE_STREAM_SKIN_REPLACED)!=0u;
 }
 fn oe_stream_load(i:u32)->vec4f{
     return bitcast<vec4f>(vec4u(model_deltas[i],model_deltas[i+1u],model_deltas[i+2u],model_deltas[i+3u]));
 }
 fn oe_stream_address(h:u32,index:u32,prior:bool)->u32{
-    let stride=select(8u,16u,(model_deltas[h+4u]&2u)!=0u);
+    let flags=model_deltas[h+4u];
+    let stride=select(select(8u,16u,(flags&2u)!=0u),12u,(flags&OE_STREAM_SKIN_REPLACED)!=0u);
     return model_deltas[h+1u+u32(prior)]+(index-model_deltas[h])*stride;
+}
+
+
+fn oe_stream_replaced_pos(h:u32,index:u32,base:vec3f,prior:bool)->vec3f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let p=oe_stream_load(oe_stream_address(h,index,prior));
+    if p.w>0.&&all(abs(p)<=vec4f(200000.)){return p.xyz;}
+    if prior{
+        let cur=oe_stream_load(oe_stream_address(h,index,false));
+        if cur.w>0.&&all(abs(cur)<=vec4f(200000.)){return cur.xyz;}
+    }
+    return base;
+}
+fn oe_stream_replaced_normal(h:u32,index:u32,base:vec3f)->vec3f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let n=oe_stream_load(oe_stream_address(h,index,false)+4u);
+    if !(n.w>0.&&all(abs(n)<=vec4f(200000.))&&dot(n.xyz,n.xyz)>1.e-12){return base;}
+    return normalize(n.xyz);
+}
+fn oe_stream_replaced_tangent(h:u32,index:u32,base:vec4f)->vec4f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let t=oe_stream_load(oe_stream_address(h,index,false)+8u);
+    if !(abs(t.w)>.5&&all(abs(t)<=vec4f(200000.))&&dot(t.xyz,t.xyz)>1.e-12){return base;}
+    return vec4f(normalize(t.xyz),sign(t.w));
 }
 fn oe_stream_pos_one(h:u32,base:vec3f,p:vec4f)->vec3f{
     if !(p.w>0. && all(abs(p)<=vec4f(200000.))){return base;}
@@ -10437,111 +10449,12 @@ fn model_joint(index:u32,previous:bool)->mat4x4f{
     return model_joints[index].current;
 }
 const JOINT_MASK=0x000fffffu;
-
-
-const SKIN_DQ_FLAG:u32=0x20000000u;
-const SKIN_DQ_COMPACT_FLAG:u32=0x80000000u;
-struct SkinDq{qr:vec4f,qd:vec4f,sc:vec3f}
-fn skin_mat3_to_quat(x:vec3f,y:vec3f,z:vec3f)->vec4f{
-    if z.z<=0.{
-        let most=1.-z.z;let rest=y.y-x.x;
-        if rest<=0.{
-            let four=max(most-rest,1e-12);let k=.5*inverseSqrt(four);
-            return vec4f(four*k,(x.y+y.x)*k,(x.z+z.x)*k,(y.z-z.y)*k);
-        }
-        let four=max(most+rest,1e-12);let k=.5*inverseSqrt(four);
-        return vec4f((x.y+y.x)*k,four*k,(y.z+z.y)*k,(z.x-x.z)*k);
-    }
-    let most=1.+z.z;let rest=y.y+x.x;
-    if rest<=0.{
-        let four=max(most-rest,1e-12);let k=.5*inverseSqrt(four);
-        return vec4f((x.z+z.x)*k,(y.z+z.y)*k,four*k,(x.y-y.x)*k);
-    }
-    let four=max(most+rest,1e-12);let k=.5*inverseSqrt(four);
-    return vec4f((y.z-z.y)*k,(z.x-x.z)*k,(x.y-y.x)*k,four*k);
-}
-fn skin_quat_trans_to_dq(qr:vec4f,t:vec3f)->vec4f{
-    return vec4f(
-        .5*(t.x*qr.w+t.y*qr.z-t.z*qr.y),
-        .5*(-t.x*qr.z+t.y*qr.w+t.z*qr.x),
-        .5*(t.x*qr.y-t.y*qr.x+t.z*qr.w),
-        .5*(-t.x*qr.x-t.y*qr.y-t.z*qr.z),
-    );
-}
-fn skin_mat4_to_dq(m:mat4x4f)->SkinDq{
-    let sx=length(m[0].xyz);let sy=length(m[1].xyz);let sz=length(m[2].xyz);
-    if (sx+sy+sz)<1e-6{return SkinDq(vec4f(0.,0.,0.,1.),vec4f(0.),vec3f(0.));}
-    let rx=m[0].xyz/max(sx,1e-6);
-    let ry=m[1].xyz/max(sy,1e-6);
-    let rz=m[2].xyz/max(sz,1e-6);
-    let det_sign=select(1.,-1.,dot(rx,cross(ry,rz))<0.);
-    let qr=normalize(skin_mat3_to_quat(rx,ry,rz*det_sign));
-    let qd=skin_quat_trans_to_dq(qr,m[3].xyz);
-    return SkinDq(qr,qd,vec3f(sx,sy,sz*det_sign));
-}
-fn skin_read_compact_dq(index:u32,previous:bool)->SkinDq{
-    let pair=model_joints[index>>1u];
-    var raw=pair.current;
-    if (index&1u)!=0u{raw=pair.old;}
-    let qr=select(raw[0],raw[2],previous);
-    let qd=select(raw[1],raw[3],previous);
-    return SkinDq(qr,qd,vec3f(1.));
-}
-fn skin_load_dq(index:u32,previous:bool,compact:bool)->SkinDq{
-    if compact{return skin_read_compact_dq(index,previous);}
-    return skin_mat4_to_dq(model_joint(index,previous));
-}
-fn skin_dq_to_mat4(qr_in:vec4f,qd_in:vec4f,sc:vec3f)->mat4x4f{
-    let len2=dot(qr_in,qr_in);
-    if len2<1e-12{return mat4x4f(vec4f(0.),vec4f(0.),vec4f(0.),vec4f(0.,0.,0.,1.));}
-    let inv_len=inverseSqrt(len2);
-    let nr=qr_in*inv_len;
-    let nd=(qd_in-nr*(dot(qr_in,qd_in)*inv_len*inv_len))*inv_len;
-    let x2=nr.x+nr.x;let y2=nr.y+nr.y;let z2=nr.z+nr.z;
-    let xx=nr.x*x2;let xy=nr.x*y2;let xz=nr.x*z2;
-    let yy=nr.y*y2;let yz=nr.y*z2;let zz=nr.z*z2;
-    let wx=nr.w*x2;let wy=nr.w*y2;let wz=nr.w*z2;
-    let c0=vec4f((1.-(yy+zz))*sc.x,(xy+wz)*sc.x,(xz-wy)*sc.x,0.);
-    let c1=vec4f((xy-wz)*sc.y,(1.-(xx+zz))*sc.y,(yz+wx)*sc.y,0.);
-    let c2=vec4f((xz+wy)*sc.z,(yz-wx)*sc.z,(1.-(xx+yy))*sc.z,0.);
-    let tx=2.*(-nd.w*nr.x+nd.x*nr.w-nd.y*nr.z+nd.z*nr.y);
-    let ty=2.*(-nd.w*nr.y+nd.y*nr.w-nd.z*nr.x+nd.x*nr.z);
-    let tz=2.*(-nd.w*nr.z+nd.z*nr.w-nd.x*nr.y+nd.y*nr.x);
-    return mat4x4f(c0,c1,c2,vec4f(tx,ty,tz,1.));
-}
-fn skin_deform_dq(v:ModelVertex,joint_base:u32,previous:bool,compact:bool)->mat4x4f{
-    let joint=v.joints+vec4u(joint_base-1u);
-    let w=v.weights;
-    let d0=skin_load_dq(joint.x,previous,compact);
-    var br=d0.qr*w.x;
-    var bd=d0.qd*w.x;
-    var sc=d0.sc*w.x;
-    if w.y>0.{
-        let d1=skin_load_dq(joint.y,previous,compact);
-        let s1=select(1.,-1.,dot(d0.qr,d1.qr)<0.);
-        br+=d1.qr*(w.y*s1);bd+=d1.qd*(w.y*s1);sc+=d1.sc*w.y;
-    }
-    if w.z>0.{
-        let d2=skin_load_dq(joint.z,previous,compact);
-        let s2=select(1.,-1.,dot(d0.qr,d2.qr)<0.);
-        br+=d2.qr*(w.z*s2);bd+=d2.qd*(w.z*s2);sc+=d2.sc*w.z;
-    }
-    if w.w>0.{
-        let d3=skin_load_dq(joint.w,previous,compact);
-        let s3=select(1.,-1.,dot(d0.qr,d3.qr)<0.);
-        br+=d3.qr*(w.w*s3);bd+=d3.qd*(w.w*s3);sc+=d3.sc*w.w;
-    }
-    return skin_dq_to_mat4(br,bd,sc);
-}
 fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    /*OE_STREAM_SKIN_BYPASS*/
     let joint_base=instance.refs.y&JOINT_MASK;
     if joint_base==0u{return m;}
-    let skin_flags=instance.custom_mat.z;
-    if (skin_flags&(SKIN_DQ_FLAG|SKIN_DQ_COMPACT_FLAG))!=0u{
-        return m*skin_deform_dq(v,joint_base,previous,(skin_flags&SKIN_DQ_COMPACT_FLAG)!=0u);
-    }
     let joint=v.joints+vec4u(joint_base-1u);
     let weights=v.weights;
     var skin=model_joint(joint.x,previous)*weights.x;
@@ -10775,13 +10688,16 @@ fn metal_and_glow(y:f32)->u32{
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
-    let shape=morph_vertex(v,instance.refs.w,index);
+    var shape=morph_vertex(v,instance.refs.w,index);
+    var tangent=v.tangent;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_VERTEX*/
     let slab=slab_for(instance.refs.w);
     var disp_n:vec3f;
     var old_disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
-        disp_n=transform_normal(m,v.norm.xyz);
-        old_disp_n=transform_normal(old,v.norm.xyz);
+        disp_n=transform_normal(m,disp_base_n);
+        old_disp_n=transform_normal(old,disp_base_n);
     }
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
@@ -10796,7 +10712,6 @@ fn metal_and_glow(y:f32)->u32{
 
 
 
-    let tangent=v.tangent;
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
 
@@ -10861,9 +10776,11 @@ struct DepthPoint{
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_DEPTH*/
@@ -10886,9 +10803,11 @@ struct CasterPoint{projected:vec4f,swayed:vec3f}
 fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_SHADOW_ANCHOR*/
@@ -27466,138 +27385,9 @@ fn model_joint(index: u32, previous: bool) -> mat4x4f {
     return model_joints[index].current;
 }
 
-const SKIN_DQ_FLAG: u32 = 0x20000000u;
-const SKIN_DQ_COMPACT_FLAG: u32 = 0x80000000u;
-
-struct VisSkinDq {
-    qr: vec4f,
-    qd: vec4f,
-    sc: vec3f,
-}
-
-fn vis_skin_mat3_to_quat(x: vec3f, y: vec3f, z: vec3f) -> vec4f {
-    if z.z <= 0. {
-        let most = 1. - z.z;
-        let rest = y.y - x.x;
-        if rest <= 0. {
-            let four = max(most - rest, 1e-12);
-            let k = 0.5 * inverseSqrt(four);
-            return vec4f(four * k, (x.y + y.x) * k, (x.z + z.x) * k, (y.z - z.y) * k);
-        }
-        let four = max(most + rest, 1e-12);
-        let k = 0.5 * inverseSqrt(four);
-        return vec4f((x.y + y.x) * k, four * k, (y.z + z.y) * k, (z.x - x.z) * k);
-    }
-    let most = 1. + z.z;
-    let rest = y.y + x.x;
-    if rest <= 0. {
-        let four = max(most - rest, 1e-12);
-        let k = 0.5 * inverseSqrt(four);
-        return vec4f((x.z + z.x) * k, (y.z + z.y) * k, four * k, (x.y - y.x) * k);
-    }
-    let four = max(most + rest, 1e-12);
-    let k = 0.5 * inverseSqrt(four);
-    return vec4f((y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, four * k);
-}
-
-fn vis_skin_quat_trans_to_dq(qr: vec4f, t: vec3f) -> vec4f {
-    return vec4f(
-        0.5 * ((t.x * qr.w) + (t.y * qr.z) - (t.z * qr.y)),
-        0.5 * ((-t.x * qr.z) + (t.y * qr.w) + (t.z * qr.x)),
-        0.5 * ((t.x * qr.y) - (t.y * qr.x) + (t.z * qr.w)),
-        0.5 * ((-t.x * qr.x) - (t.y * qr.y) - (t.z * qr.z)),
-    );
-}
-
-fn vis_skin_mat4_to_dq(m: mat4x4f) -> VisSkinDq {
-    let sx = length(m[0].xyz);
-    let sy = length(m[1].xyz);
-    let sz = length(m[2].xyz);
-    if ((sx + sy) + sz) < 1e-6 {
-        return VisSkinDq(vec4f(0., 0., 0., 1.), vec4f(0.), vec3f(0.));
-    }
-    let rx = m[0].xyz / max(sx, 1e-6);
-    let ry = m[1].xyz / max(sy, 1e-6);
-    let rz = m[2].xyz / max(sz, 1e-6);
-    let det_sign = select(1., -1., dot(rx, cross(ry, rz)) < 0.);
-    let qr = normalize(vis_skin_mat3_to_quat(rx, ry, rz * det_sign));
-    let qd = vis_skin_quat_trans_to_dq(qr, m[3].xyz);
-    return VisSkinDq(qr, qd, vec3f(sx, sy, sz * det_sign));
-}
-
-fn vis_skin_read_compact_dq(index: u32, previous: bool) -> VisSkinDq {
-    let pair = model_joints[index >> 1u];
-    var raw = pair.current;
-    if (index & 1u) != 0u { raw = pair.old; }
-    let qr = select(raw[0], raw[2], previous);
-    let qd = select(raw[1], raw[3], previous);
-    return VisSkinDq(qr, qd, vec3f(1.));
-}
-
-fn vis_skin_load_dq(index: u32, previous: bool, compact: bool) -> VisSkinDq {
-    if compact { return vis_skin_read_compact_dq(index, previous); }
-    return vis_skin_mat4_to_dq(model_joint(index, previous));
-}
-
-fn vis_skin_dq_to_mat4(qr_in: vec4f, qd_in: vec4f, sc: vec3f) -> mat4x4f {
-    let len2 = dot(qr_in, qr_in);
-    if len2 < 1e-12 {
-        return mat4x4f(vec4f(0.), vec4f(0.), vec4f(0.), vec4f(0., 0., 0., 1.));
-    }
-    let inv_len = inverseSqrt(len2);
-    let nr = qr_in * inv_len;
-    let nd = (qd_in - (nr * ((dot(qr_in, qd_in) * inv_len) * inv_len))) * inv_len;
-    let x2 = nr.x + nr.x;
-    let y2 = nr.y + nr.y;
-    let z2 = nr.z + nr.z;
-    let xx = nr.x * x2; let xy = nr.x * y2; let xz = nr.x * z2;
-    let yy = nr.y * y2; let yz = nr.y * z2; let zz = nr.z * z2;
-    let wx = nr.w * x2; let wy = nr.w * y2; let wz = nr.w * z2;
-    let c0 = vec4f((1. - (yy + zz)) * sc.x, (xy + wz) * sc.x, (xz - wy) * sc.x, 0.);
-    let c1 = vec4f((xy - wz) * sc.y, (1. - (xx + zz)) * sc.y, (yz + wx) * sc.y, 0.);
-    let c2 = vec4f((xz + wy) * sc.z, (yz - wx) * sc.z, (1. - (xx + yy)) * sc.z, 0.);
-    let tx = 2. * (((-nd.w * nr.x) + (nd.x * nr.w)) - (nd.y * nr.z) + (nd.z * nr.y));
-    let ty = 2. * (((-nd.w * nr.y) + (nd.y * nr.w)) - (nd.z * nr.x) + (nd.x * nr.z));
-    let tz = 2. * (((-nd.w * nr.z) + (nd.z * nr.w)) - (nd.x * nr.y) + (nd.y * nr.x));
-    return mat4x4f(c0, c1, c2, vec4f(tx, ty, tz, 1.));
-}
-
-fn vis_skin_deform_dq(v: ModelVertex, joint_base: u32, previous: bool, compact: bool) -> mat4x4f {
-    let joint = v.joints + vec4u(joint_base - 1u);
-    let w = v.weights;
-    let d0 = vis_skin_load_dq(joint.x, previous, compact);
-    var br = d0.qr * w.x;
-    var bd = d0.qd * w.x;
-    var sc = d0.sc * w.x;
-    if w.y > 0. {
-        let d1 = vis_skin_load_dq(joint.y, previous, compact);
-        let s1 = select(1., -1., dot(d0.qr, d1.qr) < 0.);
-        br += d1.qr * (w.y * s1);
-        bd += d1.qd * (w.y * s1);
-        sc += d1.sc * w.y;
-    }
-    if w.z > 0. {
-        let d2 = vis_skin_load_dq(joint.z, previous, compact);
-        let s2 = select(1., -1., dot(d0.qr, d2.qr) < 0.);
-        br += d2.qr * (w.z * s2);
-        bd += d2.qd * (w.z * s2);
-        sc += d2.sc * w.z;
-    }
-    if w.w > 0. {
-        let d3 = vis_skin_load_dq(joint.w, previous, compact);
-        let s3 = select(1., -1., dot(d0.qr, d3.qr) < 0.);
-        br += d3.qr * (w.w * s3);
-        bd += d3.qd * (w.w * s3);
-        sc += d3.sc * w.w;
-    }
-    return vis_skin_dq_to_mat4(br, bd, sc);
-}
-
 fn deform_mat_fast(v: ModelVertex, base_m: mat4x4f, joint_base: u32, skin_flags: u32, previous: bool) -> mat4x4f {
     if joint_base == 0u { return base_m; }
-    if (skin_flags & (SKIN_DQ_FLAG | SKIN_DQ_COMPACT_FLAG)) != 0u {
-        return base_m * vis_skin_deform_dq(v, joint_base, previous, (skin_flags & SKIN_DQ_COMPACT_FLAG) != 0u);
-    }
+    let _unused_flags = skin_flags;
     let joint = v.joints + vec4u(joint_base - 1u);
     let w = v.weights;
     var skin = model_joint(joint.x, previous) * w.x;
@@ -30099,20 +29889,13 @@ fn pose_node(i: u32) {
     if info.x == 0u { return; }
     let span = cluster_bone_ranges[i];
     let base = info.x - 1u;
-    let compact_dq = (info.w & SKIN_DQ_COMPACT_FLAG) != 0u;
     var lo = vec3f(1e30);
     var hi = vec3f(-1e30);
     var scale = 0.;
     for (var k = 0u; k < span.y; k++) {
         let bone = cluster_node_bones[span.x + k];
         let j = bitcast<u32>(bone.min_joint.w);
-        var m: mat4x4f;
-        if compact_dq {
-            let dq = vis_skin_read_compact_dq(base + j, false);
-            m = vis_skin_dq_to_mat4(dq.qr, dq.qd, dq.sc);
-        } else {
-            m = model_joints[base + j].current;
-        }
+        let m = model_joints[base + j].current;
 
         let stretch = matrix_stretch(m);
         if stretch == 0. { continue; }

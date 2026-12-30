@@ -43,9 +43,23 @@ priv fn WebEffects.encode_sample(
     mut effects: WebEffects, mut rs: pe_stage.RunningScene, mut keeper: pe_render.Keeper,
     stage: pe_stage.StageSubmission, views: [pe_render.SeatLens], cut: bool,
 ) -> Result<(), str> {
-    let _ = rs.encode_sample(mut keeper, stage, views,
+    // #if pe-deformer
+    effects.prepare_deformers(mut keeper, mut rs)?
+    let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
+    defer { effects.deformer = move def_host }
+    // #endif pe-deformer
+    let _ = rs.encode_sample_deformed(mut keeper, stage, views,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             effects.encode(point, ctx, mut e, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         })?
     effects.check()?
     rs.painter.refresh_streamed_morphs(cut)

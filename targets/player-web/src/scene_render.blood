@@ -2854,12 +2854,26 @@ priv fn running_draw_custom_cam(
     display: [u32; 2],
 ) -> Result<(), str> {
     apply_live_lens(mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
-    let _ = rs.resolve_with_stages(
+    // #if pe-deformer
+    effects.prepare_deformers(mut keeper, mut rs)?
+    let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
+    defer { effects.deformer = move def_host }
+    // #endif pe-deformer
+    let _ = rs.resolve_with_stages_deformed(
         mut keeper, arcade, alpha, is_cut,
         pe_render.Onset { cut: is_cut, relight: clear_gi, jitter: want_jitter, read: false, unseen },
         views, display,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             effects.encode(point, ctx, mut e, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         },
     )?
     effects.check()?

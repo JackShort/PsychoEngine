@@ -30,6 +30,9 @@ struct DesktopEffects {
     // #if pe-vfx
     vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
     // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
+    // #endif pe-deformer
 }
 
 // #if pe-pcg
@@ -129,6 +132,9 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-vfx
     e.vfx.retire_all(mut d)
     // #endif pe-vfx
+    // #if pe-deformer
+    e.deformer.retire_all(mut d)
+    // #endif pe-deformer
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -352,8 +358,62 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-vfx
     if e.vfx.active { e.vfx.check()? }
     // #endif pe-vfx
+    // #if pe-deformer
+    if e.deformer.fault is .Some(why) { return .Err(why.clone()) }
+    // #endif pe-deformer
     .Ok(())
 }
+
+// #if pe-deformer
+fn DesktopEffects.prepare_deformers(
+    mut e: DesktopEffects,
+    mut k: pe_render.Keeper,
+    mut stage: pe_stage.RunningScene,
+) -> Result<(), str> {
+    if !stage.has_deformer_work() && e.deformer.is_dormant() { return .Ok(()) }
+    if stage.painter.scene.is_empty() || stage.painter.scene[0u64].living.is_empty() { return .Ok(()) }
+    let missing = Vec.new<u64>()
+    {
+        let opt_ins = stage.deformer_opt_ins()
+        for oi in 0u64..opt_ins.len() {
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            if e.deformer.find_slot(opt.actor, opt.part, opt.piece) is .None { missing.push(oi) }
+        }
+    }
+    for mi in 0u64..missing.len() {
+        let oi = missing[mi]
+        let (desc, verts) = {
+            let opt_ins = stage.deformer_opt_ins()
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            (pe_deformer.DeformerOptInDesc {
+                entity_id: opt.entity_id.clone()
+                actor: opt.actor, part: opt.part, piece: opt.piece
+                first_vertex: opt.first_vertex
+                vertex_count: opt.vertex_count
+                actor_tag: opt.actor_tag
+                joint_count: opt.joint_count
+            }, opt.rest_vertices.clone())
+        }
+        let _ = e.deformer.opt_in_actor(mut k, mut stage.painter, desc, verts.view_of())?
+    }
+    {
+        let palettes = stage.staged_dq_palettes()
+        for pi in 0u64..palettes.len() {
+            let pal: view pe_stage.StageDqPalette = palettes[pi]
+            if e.deformer.find_by_entity(pal.entity_id) is .Some(slot) {
+                e.deformer.set_actor_dq_raw(mut k.dev, slot, pal.dual_quats.view_of(), pal.blend)?
+            }
+        }
+    }
+    let cut = stage.dq_cut_pending()
+    let active = e.deformer.prepare_frame(mut k, mut stage.painter.scene[0u64].living[0u64], cut)?
+    if active > 0u64 {
+        e.active = true
+        stage.note_dq_deform_updates(active)
+    }
+    .Ok(())
+}
+// #endif pe-deformer
 
 fn DesktopEffects.draw_stage(
     mut e: DesktopEffects, mut stage: pe_stage.RunningScene, mut k: pe_render.Keeper,
@@ -362,10 +422,26 @@ fn DesktopEffects.draw_stage(
     project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
     e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
+    // #if pe-deformer
+    e.prepare_deformers(mut k, mut stage)?
+    // #endif pe-deformer
     if !e.active { return stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced) }
-    let sent = stage.draw_with_stages(mut k, a, alpha,
+    // #if pe-deformer
+    let def_host = std.mem.replace(mut e.deformer, pe_deformer.DeformerHost.new())
+    defer { e.deformer = move def_host }
+    // #endif pe-deformer
+    let sent = stage.draw_with_stages_deformed(mut k, a, alpha,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             e.encode(point, ctx, mut enc, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         }, .Some(camera), chosen, reduced, false)?
     e.check()?
     .Ok(sent)
