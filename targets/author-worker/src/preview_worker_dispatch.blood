@@ -3051,20 +3051,55 @@ priv fn pwe_draw_with_effects(
     .Ok(sent)
 }
 
-priv fn pwe_render_stage_views_once(
-    mut b: NativeGpuBackend,
-    mut lead: PweFluidLead,
-    prep: PwePreparedScene,
-    views: [PweViewLens],
-    still: StillOptions,
-    passes: [str],
-    warm_key: Option<str>,
-    mut warm_out: Vec<PweWarmStage>,
-    mut held: Option<PweSceneCook>,
-) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
-    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
-    if views.is_empty() { return .Err("capture requires at least one view") }
-    let proj = prep.proj_stage.clone_project()
+/// One camera's resident stage. Unlike a still, the next picture supplies
+/// a fresh arcade, camera, skinned edits and piece set. No run, tape,
+/// file handle or caller-supplied key is retained by this stage.
+struct PweClipDraw {
+    keeper: pe_render.Keeper
+    rs: pe_stage.RunningScene
+    skin: StillSkin
+    // #if pe-sdf
+    sculpts: pe_sdf.SculptSurfaces
+    // #endif pe-sdf
+    pack_prefix: str
+}
+
+struct PweClip {
+    more: bool = false
+    ctx: u64 = 0u64
+    source: str = ""
+    files: Option<PweSceneCook> = .None
+    resident: Vec<PweClipDraw> = []
+}
+
+fn PweClip.clear(mut clip: PweClip, ctx: u64) needs { pe.ffi.wgpu.WgpuRaw } {
+    if !clip.resident.is_empty() && clip.ctx == ctx && ctx != 0u64 {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+    clip.resident.clear()
+    clip.files = .None
+    clip.source = ""
+    clip.ctx = 0u64
+}
+
+/// Build the first picture, or advance the already resident stage with
+/// the new frame's poses. The pack and its linear readers are local to
+/// each frame. Pending work always drains before a residency handoff.
+priv fn pwe_stage_for_picture(
+    b: NativeGpuBackend, mut lead: PweFluidLead, prep: PwePreparedScene,
+    mut proj: world.Project, size: [u32; 2], first_cam: world.Lens, still: StillOptions,
+    mut held: Option<PweSceneCook>, mut clip: PweClip, retain: bool,
+) -> Result<(PweClipDraw, art.PackManifest, world.Arcade, pe_fluids.FluidsPresentation), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if (try clip.resident.pop()) is .Ok(draw) {
+        let .Some(files) = clip.files else { return .Err("Missing capture scene files") }
+        let .Some(st) = prep.sim_state_opt else { return .Err("Missing capture frame") }
+        let a = st.clone().play
+        a.camera = first_cam
+        a.previous_camera = first_cam
+        let manifest = art.PackManifest.of_files(files.files.clone_map())
+        return .Ok((move draw, move manifest, move a, pe_fluids.FluidsPresentation {}))
+    }
     let candidate_path: Option<str> = .None
     if prep.candidate is .Some((path,settings)) {
         art.select_baked_light(mut proj,.None,"")
@@ -3096,6 +3131,7 @@ priv fn pwe_render_stage_views_once(
             if !m.has("scenery.json") || !m.has("world.json") { return .Err("Missing scene catalogue or world data") }
             move m
         }
+        .None if retain => pwe_cook_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path, prep.raw_texts.cook_key, mut clip.files, true)?
         .None => pwe_cook_manifest(prep.project_root, proj, prep.stream_root, lib, candidate_path, prep.raw_texts.cook_key, mut held)?
     }
     let read = world.Reading { project: proj.clone_project(), issues: Vec.new<world.Issue>(), library: move lib }
@@ -3109,30 +3145,15 @@ priv fn pwe_render_stage_views_once(
         }
     }
     let pack_prefix = pack.prefix.clone()
-    let pack_files = art.PackFiles.new(move manifest)
-    defer { art.PackFiles.close(move pack_files) }
-    let keep_warm_gpu = false
-
     let a: world.Arcade = match prep.sim_state_opt {
         .Some(st) => st.clone().play
         .None => world.Arcade.at_rest(pack.project)?
     }
-    let first_v = views[0u64]
-    let first_cam = world.Lens.opening(first_v.eye, first_v.target, first_v.fov)
-    first_cam.roll = first_v.roll_radians
-    first_cam.reference_aspect = first_v.reference_aspect
-    first_cam.cut = false
     a.camera = first_cam
     a.previous_camera = first_cam
-
-    let size: [u32; 2] = [prep.picture.lens.width, prep.picture.lens.height]
     let keeper = pe_render.Keeper.within(size[0u64], size[1u64], prep.limits)
-    let ctx = b.wgpu_ctx
     let detailed = if prep.fluids is .Some(sim) { sim.has_detail_active } else { false }
-    let fluids = lead.start_picture(ctx, mut keeper, detailed)
-    let water = pe_ocean.OceanPresentation {}
-    let debris = pe_destruction.DestructionPresentation {}
-    defer { if !keep_warm_gpu && lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
+    let fluids = lead.start_picture(b.wgpu_ctx, mut keeper, detailed)
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
     // #if pe-sdf
@@ -3160,11 +3181,68 @@ priv fn pwe_render_stage_views_once(
         jitter: still.jitter
     })?
     rs.options.pages = .None
+    let draw = PweClipDraw {
+        keeper: move keeper, rs: move rs, skin: move skin, pack_prefix: move pack_prefix,
+        // #if pe-sdf
+        sculpts: pe_sdf.SculptSurfaces {}
+        // #endif pe-sdf
+    }
+    .Ok((move draw, move manifest, move a, move fluids))
+}
+
+priv fn pwe_render_stage_views_once(
+    mut b: NativeGpuBackend,
+    mut lead: PweFluidLead,
+    prep: PwePreparedScene,
+    views: [PweViewLens],
+    still: StillOptions,
+    passes: [str],
+    warm_key: Option<str>,
+    mut warm_out: Vec<PweWarmStage>,
+    mut clip: PweClip,
+    mut held: Option<PweSceneCook>,
+) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
+    if views.is_empty() { return .Err("capture requires at least one view") }
+    let proj = prep.proj_stage.clone_project()
+    let ctx = b.wgpu_ctx
+    let size: [u32; 2] = [prep.picture.lens.width, prep.picture.lens.height]
+    let first_v = views[0u64]
+    let first_cam = world.Lens.opening(first_v.eye, first_v.target, first_v.fov)
+    first_cam.roll = first_v.roll_radians
+    first_cam.reference_aspect = first_v.reference_aspect
+    first_cam.cut = false
+    // Only successive pictures in this request, inside one view. The
+    // reader clears cook_key for level changes and dynamic shot lighting.
+    let eligible = (clip.more || !clip.resident.is_empty()) && !prep.raw_texts.cook_key.is_empty()
+        && prep.sim_state_opt is .Some(_) && prep.candidate is .None && prep.scenery_root is .None
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
+        && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
+        && !prep.motion && prep.film is .None && views.len() == 1u64
+    if !clip.resident.is_empty() && (!eligible || clip.ctx != ctx || clip.source != prep.raw_texts.cook_key) {
+        clip.clear(ctx)
+    }
+    let continuing = !clip.resident.is_empty()
+    let retain = eligible && clip.more
+    let keep_warm_gpu = false
+    defer { if !keep_warm_gpu && lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
+    let (draw, manifest, a, fluids) = pwe_stage_for_picture(
+        b, mut lead, prep, mut proj, size, first_cam, still, mut held, mut clip, retain,
+    )?
+    let PweClipDraw {
+        rs, keeper, skin, pack_prefix,
+        // #if pe-sdf
+        sculpts,
+        // #endif pe-sdf
+    } = move draw
+    let water = pe_ocean.OceanPresentation {}
+    let debris = pe_destruction.DestructionPresentation {}
+    let pack_files = art.PackFiles.new(move manifest)
+    defer { art.PackFiles.close(move pack_files) }
     // #if pe-sdf
-    let sculpts = pe_sdf.SculptSurfaces {}
     sculpts.present(mut rs.painter, mut keeper, a.poses)?
     // #endif pe-sdf
-    rs.sync_tick(a, prep.tick, true)
+    rs.sync_tick(a, prep.tick, !continuing)
     rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
     rs.picture.lens.near = first_v.near ?? prep.picture.lens.near
     rs.picture.lens.far = first_v.far ?? prep.picture.lens.far
@@ -3190,7 +3268,9 @@ priv fn pwe_render_stage_views_once(
 
     let (maps_reader, tiles_reader, pages_reader) = (pack_files.reader(.Maps), pack_files.reader(.Tiles), pack_files.page_reader())
     defer { maps_reader.close(); tiles_reader.close(); pages_reader.close() }
-    pwe_upload_mesh_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader, mut maps_reader, pack_prefix)?
+    if !continuing {
+        pwe_upload_mesh_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader, mut maps_reader, pack_prefix)?
+    }
 
     let (init_res, init_total) = pwe_resident_page_count(rs)
     let paged = init_total > 0u64 && init_res < init_total
@@ -3444,7 +3524,18 @@ priv fn pwe_render_stage_views_once(
     let can_cache_warm = !paged && !rs.is_loading(pack_files) && !rs.painter.wear.has_tiles() && !separate && !prep.motion && prep.film is .None
         && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
         && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
-    if can_cache_warm && warm_key is .Some(wkey) {
+    if retain && clip.files is .Some(_) && !paged && !rs.is_loading(pack_files)
+        && pack_files.waiting(.Maps) == 0u64 && pack_files.waiting(.Tiles) == 0u64 {
+        keep_warm_gpu = true
+        clip.ctx = ctx
+        clip.source = prep.raw_texts.cook_key.clone()
+        clip.resident.push(PweClipDraw {
+            keeper: move keeper, rs: move rs, skin: move skin, pack_prefix: move pack_prefix,
+            // #if pe-sdf
+            sculpts: move sculpts
+            // #endif pe-sdf
+        })
+    } else if can_cache_warm && warm_key is .Some(wkey) {
         keep_warm_gpu = true
         warm_out.push(PweWarmStage {
             cache_key: wkey.clone()
@@ -3496,11 +3587,12 @@ priv fn pwe_render_stage_views_with_retry(
     for _attempt in 0u32..BROKEN_OFF_TRIES {
         if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
             s.clear_warm_stage()
+            s.clip.clear(s.backend.wgpu_ctx)
             s.backend.close()
             s.backend = NativeGpuBackend.open_headless(prep.picture.lens.width, prep.picture.lens.height, pretend)
         }
         let warm_slot = Vec.new<PweWarmStage>()
-        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot, mut s.held_cook)
+        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot, mut s.clip, mut s.held_cook)
         let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
         if wr.completed_whole(losses_now, false) {
             if !warm_slot.is_empty() {
@@ -5153,7 +5245,12 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         let last_draws = 1u32
         let none = Vec.new<str>()
         defer { s.fluid_lead.finish_clip(s.backend.wgpu_ctx) }
+        if !has_pt { s.held_cook = .None }
         for vi in 0u64..views.len() {
+            defer {
+                s.clip.clear(s.backend.wgpu_ctx)
+                s.clip.more = false
+            }
             for fi in 0u32..frames {
                 if gpu_pt_is_cancelled(cancel_opt) { return pwe_err_json("Capture cancelled") }
                 let at = tick.to_u64() + ((fi.to_u64() * 60u64 + (fps.to_u64() / 2u64)) / fps.to_u64())
@@ -5198,6 +5295,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                     if streamed { clip_cells.push(missing) }
                     move pixels
                 } else {
+                    s.clip.more = fi + 1u32 < frames
                     let seen = match pwe_render_stage_views_with_retry(mut s, prep, [lens], still, none.view_of()) {
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
@@ -5642,7 +5740,8 @@ fn bake_game_views(
     let lead = PweFluidLead {}
     let unused_warm = Vec.new<PweWarmStage>()
     let unused_cook: Option<PweSceneCook> = .None
-    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [], .None, mut unused_warm, mut unused_cook)?
+    let unused_clip = PweClip {}
+    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [], .None, mut unused_warm, mut unused_clip, mut unused_cook)?
     while !unused_warm.is_empty() {
         if (try unused_warm.pop()) is .Ok(st) { st.release(card.wgpu_ctx) } else { break }
     }
