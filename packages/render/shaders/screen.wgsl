@@ -213,13 +213,13 @@ fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
    let view=(f.eye.xyz-p)/d;
    let reach=min(radius*f.lens.x/d,f.occlusion_range.z);
    if reach<2.{return 1.;}
-   // Realtime uses 2 orthogonal slices rotated over the 3x3 Latin-square tile (18
-   // distinct angles per 5x5 contact_filter tent + 8-frame TAA); offline film keeps
-   // the full configured slice count. Avoiding hoisted ray vectors cuts live VGPRs
-   // by 18 floats, doubling Apple Silicon occupancy in both contact_half & compose_lit.
+   // Honor the configured quality-tier slice count directly (Standard=3, Low=2,
+   // offline film=configured). Avoiding hoisted ray vectors keeps live VGPRs low
+   // for high Apple Silicon occupancy in both contact_half & compose_lit.
    let film_ao=f.aux.x<0.;
-   let slices=select(min(u32(f.occlusion.z),2u),u32(f.occlusion.z),film_ao);
+   let slices=u32(f.occlusion.z);
    let steps=u32(f.occlusion.w);
+   if slices==0u||steps==0u{return 1.;}
    let px=1./f.screen.xy;
    let tile=vec2u(px_pos)%OCCLUSION_TILE;
    let third=vec2u(tile.x+tile.y,tile.x+2u*tile.y)%OCCLUSION_TILE;
@@ -331,10 +331,13 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
    let dist_fade=1.-smoothstep(34.,48.,d);
    return 1.-occ*share*.78*dist_fade;
 }
+// Max finite FP16 sentinel written to `contact_map` for sky (`z <= 0`) so
+// half-res depth-aware filters and `shafts` recognize sky at any `camera_far()`.
+const CONTACT_SKY_DEPTH:f32=65504.;
 // One half-resolution texel: 8-bit ambient visibility, 8-bit sun contact
 // visibility and the FP16 eye distance used by the depth-aware filters.
 fn pack_contact(ao:f32,sun:f32,d:f32)->vec4u{
-   let depth=pack2x16float(vec2f(min(d,65000.),0.))&0xffffu;
+   let depth=pack2x16float(vec2f(min(d,CONTACT_SKY_DEPTH),0.))&0xffffu;
    return vec4u(u32(round(sat(ao)*255.))|(u32(round(sat(sun)*255.))<<8u)|(depth<<16u),0u,0u,0u);
 }
 fn unpack_contact(bits:u32)->vec3f{
@@ -353,7 +356,7 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let uv=(vec2f(px_i)+.5)/f.screen.xy;
    let z=textureLoad(depth_map,px_i,0);
    if z<=0.{
-      textureStore(contact_out,vec2i(gid.xy),pack_contact(1.,1.,camera_far()));
+      textureStore(contact_out,vec2i(gid.xy),pack_contact(1.,1.,CONTACT_SKY_DEPTH));
       return;
    }
    let cam_ray=camera_ray(uv);
@@ -366,7 +369,7 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
       let gn=depth_normal_fast(px_i,cam_ray,axial);
       terms=vec2f(ambient_occlusion(uv,p,gn,d,z,vec2f(gid.xy)),sun_contact_shadow(uv,p,gn,d,vec2f(gid.xy)));
    }
-   textureStore(contact_out,vec2i(gid.xy),pack_contact(terms.x,terms.y,d));
+   textureStore(contact_out,vec2i(gid.xy),pack_contact(terms.x,terms.y,min(d,65000.)));
 }
 // Slope-aware 5x5 tent over the traced texels. Its weights 1 2 3 2 1 cancel a
 // pattern that repeats every OCCLUSION_TILE texels. Zero-stack, zero-barrier
@@ -573,15 +576,24 @@ fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
          let gap=u.w-sz_ax;
          let thick=clamp(.14+off*.24,.14,1.4);
          if gap>=.015&&gap<thick{
-            // Fast 2-tap forward-difference backface check prevents thin-wall leaks
-            // with half the depth_map loads of a 4-tap bilateral normal.
+            // Discontinuity-safe 4-neighbor (min-diff) backface check prevents
+            // thin-wall leaks on all four silhouette edges (including right/bottom).
             let z_r=textureLoad(depth_map,vec2i(min(sipx.x+1,fdim.x-1),sipx.y),0);
+            let z_l=textureLoad(depth_map,vec2i(max(sipx.x-1,0),sipx.y),0);
             let z_u=textureLoad(depth_map,vec2i(sipx.x,min(sipx.y+1,fdim.y-1)),0);
-            let cr_h=camera_ray(suv);let pr_h=cr_h*sz_ax;
-            let dr_h=(cr_h+f.inv_clip[0].xyz*(2./f.screen.x))*(nf/max(1e-7,near_z+z_r*fmn))-pr_h;
-            let du_h=(cr_h+f.inv_clip[1].xyz*(-2./f.screen.y))*(nf/max(1e-7,near_z+z_u*fmn))-pr_h;
-            let rn_h=cross(du_h,dr_h);let nn_h=dot(rn_h,rn_h);
-            let hit_n=select(vec3f(0.),rn_h*inverseSqrt(max(nn_h,1e-12)),nn_h>1e-8*dot(dr_h,dr_h)*dot(du_h,du_h));
+            let z_d=textureLoad(depth_map,vec2i(sipx.x,max(sipx.y-1,0)),0);
+            let use_r=(sipx.x<fdim.x-1)&&(sipx.x==0||abs(z_r-sz)<abs(sz-z_l));
+            let use_u=(sipx.y<fdim.y-1)&&(sipx.y==0||abs(z_u-sz)<abs(sz-z_d));
+            let sx=select(-1.,1.,use_r);
+            let sy=select(-1.,1.,use_u);
+            let z_x=select(z_l,z_r,use_r);
+            let z_y=select(z_d,z_u,use_u);
+            let hit_uv=(vec2f(sipx)+.5)/f.screen.xy;
+            let cr_h=camera_ray(hit_uv);let pr_h=cr_h*sz_ax;
+            let dx_h=((cr_h+f.inv_clip[0].xyz*(sx*(2./f.screen.x)))*(nf/max(1e-7,near_z+z_x*fmn))-pr_h)*sx;
+            let dy_h=((cr_h+f.inv_clip[1].xyz*(sy*(-2./f.screen.y)))*(nf/max(1e-7,near_z+z_y*fmn))-pr_h)*sy;
+            let rn_h=cross(dy_h,dx_h);let nn_h=dot(rn_h,rn_h);
+            let hit_n=select(vec3f(0.),rn_h*inverseSqrt(max(nn_h,1e-12)),nn_h>1e-8*dot(dx_h,dx_h)*dot(dy_h,dy_h));
             if dot(hit_n,hit_n)>.5&&dot(hit_n,wi)>.35{continue;}
             let edge_fade=sat((.5-max(abs(suv.x-.5),abs(suv.y-.5)))*10.);
             let thick_fade=1.-smoothstep(thick*.5,thick,gap);
@@ -789,23 +801,28 @@ fn shafts(uv:vec2f,haze:f32,eye_cs:f32)->vec3f{
    let q=uv_for(sun_ndc);
    let atten=exp(-distance(q,uv)*1.63);
    if atten<.008{return vec3f(0.);}
-   let samples=select(4,24,f.aux.x<0.);
+   let samples=select(6,24,f.aux.x<0.);
    let inv_samples=1./f32(samples);
    let step_dir=(q-uv)*(.186*inv_samples);
    var at=uv+step_dir*hash2(uv*f.screen.xy);
    var ray=.0;
    // Preserve the same sky visibility distance when clip planes animate.
    let reference=.07*490./(.07+(1.-.99984)*(490.-.07));
+   let far=camera_far();
    let cdim=textureDimensions(contact_map);
    if f.aux.x>=0.&&cdim.x>1u{
       let cf=vec2f(cdim);let cmax=cf-1.;
-      let ref_h=pack2x16float(vec2f(min(reference,65000.),0.))&0xffffu;
+      // Sky stores CONTACT_SKY_DEPTH (65504.0) while solid clamps <= 65000.0.
+      // When far <= reference, only sky passes (matching depth_map skyDepth=0);
+      // when far > reference, sky and distant geometry beyond reference pass.
+      let ref_d=select(CONTACT_SKY_DEPTH,reference,far>reference);
+      let ref_h=pack2x16float(vec2f(ref_d,0.))&0xffffu;
       for(var i=0;i<samples;i++){
          let bits=textureLoad(contact_map,vec2i(clamp(at*cf,vec2f(0.),cmax)),0).x;
          ray+=select(0.,1.,(bits>>16u)>=ref_h);at+=step_dir;
       }
    }else{
-      let n=camera_near();let far=camera_far();
+      let n=camera_near();
       let skyDepth=select(0.,max(0.,(n*(far-reference))/(reference*(far-n))),far>reference);
       let fmax=f.screen.xy-1.;
       for(var i=0;i<samples;i++){
@@ -1332,6 +1349,12 @@ fn own_motion_from(at:vec2f,d_abs:f32,vel:vec2f)->f32{
     let still=at-uv_for(f.previous*vec4f(p,1.));
     return length((vel-still)*f.screen.xy);
 }
+// How far a still surface at distance `d` on ray `at` slipped past `old` in input pixels.
+fn slip(at:vec2f,d:f32,old:vec2f)->f32{
+    let ray=camera_ray(at);
+    let p=f.eye.xyz+ray*(d*inverseSqrt(max(1e-12,dot(ray,ray))));
+    return length((uv_for(f.previous*vec4f(p,1.))-old)*f.screen.xy);
+}
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
 // Whether `temporal` makes a finer picture or one as fine as its input, and whether
@@ -1362,6 +1385,7 @@ override holding:bool=true;
     var min_d=1e30;var max_d=-1e30;
     var best_uv=uv;var far_uv=uv;
     var d_slope=vec2f(0.);
+    var depth_bend=false;
     var tm_min=vec3f(1e9);var tm_max=vec3f(-1e9);
     var nb_luma_sum=0.;var nb_luma_cnt=0.;
     var has_vm=false;var vm_has_both=false;var cur_vm=false;
@@ -1401,6 +1425,8 @@ override holding:bool=true;
         let s_ex=abs(sr.w)-cur_d_abs0;let s_wx=cur_d_abs0-abs(sl.w);
         let s_sy=abs(sd.w)-cur_d_abs0;let s_ny=cur_d_abs0-abs(su.w);
         d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
+        let inner=vec2f((cur_px>vec2i(0))&(cur_px<img_max));
+        depth_bend=max(abs(s_ex-s_wx)*inner.x,abs(s_sy-s_ny)*inner.y)>max(.015,cur_d_abs0*.005);
         {let y=rgb_to_ycocg(taa_tonemap_g(sl.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if sl.w<min_d{min_d=sl.w;best_uv=uv_l;}if sl.w>max_d{max_d=sl.w;far_uv=uv_l;}}
         {let y=rgb_to_ycocg(taa_tonemap_g(sr.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if sr.w<min_d{min_d=sr.w;best_uv=uv_r;}if sr.w>max_d{max_d=sr.w;far_uv=uv_r;}}
         {let y=rgb_to_ycocg(taa_tonemap_g(su.rgb,gain));m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);if su.w<min_d{min_d=su.w;best_uv=uv_u;}if su.w>max_d{max_d=su.w;far_uv=uv_u;}}
@@ -1483,7 +1509,11 @@ override holding:bool=true;
             }
         }
         let cd0=abs(out_w);
-        d_slope=vec2f(select(cd0-d_w,d_e-cd0,abs(d_e-cd0)<abs(cd0-d_w)),select(cd0-d_n,d_s-cd0,abs(d_s-cd0)<abs(cd0-d_n)));
+        let s_ex=d_e-cd0;let s_wx=cd0-d_w;
+        let s_sy=d_s-cd0;let s_ny=cd0-d_n;
+        d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
+        let inner=vec2f((cur_px>vec2i(0))&(cur_px<img_max));
+        depth_bend=max(abs(s_ex-s_wx)*inner.x,abs(s_sy-s_ny)*inner.y)>max(.015,cd0*.005);
         c_y=rgb_to_ycocg(taa_tonemap_g(max(vec3f(0.),exact_center.rgb),gain));
         if has_vm{best_uv=select(near_uv,held_uv,vm_has_both);}
     }
@@ -1497,6 +1527,7 @@ override holding:bool=true;
     let reactive=sat(max(movement_center.z,movement_near.z*.5));
     let own_d=select(abs(min_d),select(vm_min_d,held_d,vm_has_both),has_vm);
     let own=own_motion_from(best_uv,own_d,velocity);
+    let moves=own>.05;
     if upscaling{
         let c_tm=taa_tonemap_g(max(vec3f(0.),textureLoad(image,cur_px,0).rgb),gain);
         let bh_tm=select(c_tm,bh.rgb/max(1e-4,bh.w),bh.w>1e-4);
@@ -1531,10 +1562,11 @@ override holding:bool=true;
     let cur_d_abs=abs(out_w);
     let sub_off_in=in_pos-(vec2f(cur_px)+.5);
     let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
-    let tolerance=select(max(.32,cur_d_abs*.046),max(.05,cur_d_abs*.05),cur_vm);
+    let slope=abs(d_slope.x)+abs(d_slope.y);
+    let tolerance=select(max(.06,cur_d_abs*.046),max(.05,cur_d_abs*.05),cur_vm);
     let world_hd=center_h.w;
     var stale=min(abs(cur_d_abs-world_hd),abs(plane_d-world_hd))>tolerance;
-    var edge=max_d-min_d>tolerance;
+    var edge=max_d-min_d>tolerance+slope*1.5;
     let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
     var support=world_hd>=min_d-margin&&world_hd<=max_d+margin;
     var hard_disocc=false;
@@ -1555,13 +1587,19 @@ override holding:bool=true;
             if vm_has_both{stale=false;edge=true;support=true;hard_disocc=false;}
         }
     }
-    if !vm_case&&world_hd<min_d-tolerance{return vec4f(cur_rgb,out_w);}
+    let bg_reveal=!vm_case&&world_hd<min_d-tolerance;
+    if bg_reveal{
+        stale=true;
+        support=false;
+    }
 
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
     if ((edge&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
         let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
+    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
+    if bg_reveal&&!(parked&&edge){return vec4f(cur_rgb,out_w);}
     let vel_div_reject=smoothstep(.45,1.35,mismatch);
     let adjacent=select(0.,(1.-smoothstep(.25,1.45,screen_motion))*(1.-vel_div_reject*select(0.,.85,stale)),edge&&support&&jittered&&!hard_disocc);
     let base_cap=mix(.89,.938,upscale_t);
@@ -1577,14 +1615,94 @@ override holding:bool=true;
     let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
     var k=mix(normal_weight,pan_target,pan);
 
-    let r=center_h.rgb*(w12.x*w12.y)
-        +textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.).rgb*(w12.x*w0.y)
-        +textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.).rgb*(w0.x*w12.y)
-        +textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.).rgb*(w3.x*w12.y)
-        +textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.).rgb*(w12.x*w3.y);
+    // 5-tap streamed Catmull-Rom keeps live VGPRs low while gathering neighbor
+    // depth/luma bounds for stationary thin-edge guard, moving-shadow rejection,
+    // and TSR (a=0.66) anti-ringing clamp.
+    let tn=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
+    var r=center_h.rgb*(w12.x*w12.y)+tn.rgb*(w12.x*w0.y);
+    var old_near=tn.w;var old_far=tn.w;
+    let yn=rgb_to_ycocg(taa_tonemap_g(tn.rgb,gain));
+    var prev_y_sum=yn.x;var prev_lo=yn;var prev_hi=yn;
+    var seen_lo=min(center_h.rgb,tn.rgb);var seen_hi=max(center_h.rgb,tn.rgb);
+    {
+        let tw=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
+        r+=tw.rgb*(w0.x*w12.y);
+        old_near=min(old_near,tw.w);old_far=max(old_far,tw.w);
+        let yw=rgb_to_ycocg(taa_tonemap_g(tw.rgb,gain));
+        prev_y_sum+=yw.x;prev_lo=min(prev_lo,yw);prev_hi=max(prev_hi,yw);
+        if upscaling{seen_lo=min(seen_lo,tw.rgb);seen_hi=max(seen_hi,tw.rgb);}
+    }
+    {
+        let te=textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.);
+        r+=te.rgb*(w3.x*w12.y);
+        old_near=min(old_near,te.w);old_far=max(old_far,te.w);
+        let ye=rgb_to_ycocg(taa_tonemap_g(te.rgb,gain));
+        prev_y_sum+=ye.x;prev_lo=min(prev_lo,ye);prev_hi=max(prev_hi,ye);
+        if upscaling{seen_lo=min(seen_lo,te.rgb);seen_hi=max(seen_hi,te.rgb);}
+    }
+    {
+        let ts=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.);
+        r+=ts.rgb*(w12.x*w3.y);
+        old_near=min(old_near,ts.w);old_far=max(old_far,ts.w);
+        let ys=rgb_to_ycocg(taa_tonemap_g(ts.rgb,gain));
+        prev_y_sum+=ys.x;prev_lo=min(prev_lo,ys);prev_hi=max(prev_hi,ys);
+        if upscaling{seen_lo=min(seen_lo,ts.rgb);seen_hi=max(seen_hi,ts.rgb);}
+    }
     let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
-    let hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
+    var hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
+    if upscaling{
+        // Sharpen no further than this frame confirms: prevents Catmull-Rom (a=0.66)
+        // ringing halos beside thin edges during TSR upscaling.
+        let clamp_lo=min(seen_lo,taa_untonemap_g(tm_min,inv_gain));
+        let clamp_hi=max(seen_hi,taa_untonemap_g(tm_max,inv_gain));
+        hist_rgb=clamp(clamp(hist_rgb,clamp_lo,clamp_hi),vec3f(0.),vec3f(65504.));
+    }
     let hist_y=rgb_to_ycocg(taa_tonemap_g(hist_rgb,gain));
+    // Stationary thin silhouette edge guard (`!(parked && shared_edge)`) +
+    // fine-depth disocclusion so near-wall movers never ghost and stationary
+    // silhouettes never shimmer.
+    let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
+        &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
+    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
+    let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
+    if !vm_case&&world_hd<min_d-near_gap{
+        let flat_reveal=old_far<min_d-near_gap&&(!parked||upscaling||max_d-min_d<near_gap);
+        let passed=!jittered||moves||slip(v.uv,world_hd,uv-velocity)>.75;
+        if (screen_motion>.5&&passed)||flat_reveal{
+            let missing=max(lo_y-hist_y,hist_y-hi_y);
+            if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,out_w);}
+        }
+    }
+    let usual=.2*(hist_y.x+prev_y_sum);
+    let previous_luma=.125*(4.*hist_y.x+prev_y_sum);
+    let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
+    let spread=max(disjoint.x,max(disjoint.y,disjoint.z));
+    let replaced=spread/shown_scale(max(hi_y.x,prev_hi.x))>.04;
+    let shifted=parked&&!depth_bend&&abs(mean.x-usual)>.01+max(1.25*sigma.x,.625*(prev_hi.x-prev_lo.x));
+    if parked&&shared_edge&&!replaced{
+        k=max(k,mix(base,stable_target,stable));
+    }
+    let var_ratio=abs(hist_y.x-mean.x)/max(sigma.x+.01,.015);
+    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&!parked);
+    k*=1.-var_disocc*.85;
+    // Moving-shadow / dynamic-light luminance-conflict rejection on stationary
+    // surfaces where motion vectors follow the surface rather than moving light.
+    if !vm_case{
+        let step_seen=shown_scale(max(hist_y.x,hi_y.x));
+        let delta=mean.x-previous_luma;
+        let observed=(c_y.x-hist_y.x)*sign(delta);
+        let signal=min(abs(delta)-.46*sigma.x,observed);
+        let lighting=select(smoothstep(.016,.065,signal/step_seen),0.,edge||depth_bend||moves);
+        let off=max(lo_y-hist_y,hist_y-hi_y)/step_seen;
+        let outside=max(off.x,max(off.y,off.z));
+        let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!depth_bend&&(replaced||shifted)));
+        let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
+        let conflict=smoothstep(.014,.085,length(hist_y-c_y)/step_seen);
+        let reject=max(changed_light,.84*separates*conflict);
+        k=min(k,mix(1.,.115,reject));
+    }
+    k=min(k,1.-f.motion_ctrl.w);
+    if k<=0.{return vec4f(cur_rgb,out_w);}
     let moving=smoothstep(.05,1.7,screen_motion);
     let confidence=max(still,pan);
     let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
@@ -1592,14 +1710,6 @@ override holding:bool=true;
     let footprint=pan*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
     let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
     let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
-    let var_ratio=abs(hist_y.x-mean.x)/max(sigma.x+.01,.015);
-    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&screen_motion>=.20);
-    let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
-    let conflict=smoothstep(.014,.085,length(hist_y-c_y)/shown_scale(max(hist_y.x,hi_y.x)));
-    let reject=select(.84*separates*conflict,0.,vm_case);
-    k=min(k*(1.-var_disocc*.85),mix(1.,.115,reject));
-    k=min(k,1.-f.motion_ctrl.w);
-    if k<=0.{return vec4f(cur_rgb,out_w);}
     let clipped_y=clip_aabb(box_lo,box_hi,hist_y);
     var fresh=mix(corr_rgb,cur_rgb,stable*.94*(1.-k));
     if upscaling&&reactive<.5{

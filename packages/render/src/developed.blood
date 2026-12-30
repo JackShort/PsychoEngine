@@ -308,7 +308,7 @@ fn LensWork.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs
     let sources: [pe_gpu_abi.ImageView; 3] = [of.pictures[0u64], of.pictures[1u64], blurred]
     let (tops, trails, measures) = (Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>(), Vec.new<pe_gpu_abi.BindGroup>())
     for i in 0u64..3u64 {
-        measures.push(seeing(mut k.dev, measure, [frame, view(1u32, sources[i]), between])?)
+        measures.push(seeing(mut k.dev, measure, [frame, view(1u32, sources[i])])?)
         if i == 2u64 { break }
         tops.push(computing(mut k.dev, fastest, [frame, view(1u32, sources[i]), view(2u32, of.motion), view(35u32, coarse)])?)
         trails.push(seeing(mut k.dev, streaks, [frame, view(1u32, sources[i]), view(2u32, of.motion), between, view(18u32, wide)])?)
@@ -691,4 +691,134 @@ pub fn Finish.transfer(t: Finish, mut e: pe_gpu_abi.CommandEncoder, shown: pe_gp
 fn QualityTier.without_lens(_t: QualityTier, mut f: FrameBlock) {
     f.row(OFF_FRAME_OPTICS, pe_math.Vec4.zero())
     f.row(OFF_FRAME_MOTION_CTRL, pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, f.row_at(OFF_FRAME_MOTION_CTRL).w))
+}
+
+/// Exact IEEE-754 binary32 -> binary16 bit packing for non-negative finite depths (`0..65504`),
+/// matching WGSL `pack2x16float(vec2f(min(d, 65504.), 0.)) & 0xffffu`.
+priv fn w13b1_pack_f16_pos(v: f32) -> u32 {
+    let clamped = pe_math.f32_clamp(v, 0.0f32, 65504.0f32)
+    let bits = std.f32.to_bits(clamped)
+    let exp = ((bits >> 23u32) & 0xffu32).to_i32() - 127i32
+    let mant = bits & 0x7fffffu32
+    if exp < -24i32 { return 0u32 }
+    if exp < -14i32 {
+        let shift = (-14i32 - exp).to_u32()
+        let sub = (0x800000u32 | mant) >> (shift + 13u32)
+        return sub & 0x3ffu32
+    }
+    let h_exp = (exp + 15i32).to_u32()
+    if h_exp >= 31u32 { return 0x7bffu32 }
+    let round_bit = (mant >> 12u32) & 1u32
+    let h_mant = (mant >> 13u32) + round_bit
+    if h_mant >= 0x400u32 {
+        let next_exp = h_exp + 1u32
+        if next_exp >= 31u32 { return 0x7bffu32 }
+        return next_exp << 10u32
+    }
+    (h_exp << 10u32) | h_mant
+}
+
+/// Mirrors `screen.wgsl::contact_half -> contact_filter -> shafts` for a uniform tap depth.
+priv fn w13b1_eval_shafts_sample(far_z: f32, z_depth: f32, solid_dist: f32) -> f32 {
+    let contact_sky = 65504.0f32
+    let contact_reach = 112.0f32
+    let stored_d = if z_depth <= 0.0f32 { contact_sky } else { pe_math.f32_min(solid_dist, 65000.0f32) }
+    let bits_hi = w13b1_pack_f16_pos(stored_d)
+    // `contact_filter` early-outs and preserves sky / distant texels (`mid.z > CONTACT_REACH * 1.1`).
+    let filtered_hi = if stored_d > contact_reach * 1.1f32 { bits_hi } else { w13b1_pack_f16_pos(stored_d) }
+    let reference = 0.07f32 * 490.0f32 / (0.07f32 + (1.0f32 - 0.99984f32) * (490.0f32 - 0.07f32))
+    let ref_d = if far_z > reference { reference } else { contact_sky }
+    let ref_h = w13b1_pack_f16_pos(ref_d)
+    let samples = 6u32
+    let ray = 0.0f32
+    for _ in 0u32..samples {
+        if filtered_hi >= ref_h { ray += 1.0f32 }
+    }
+    if ray <= 0.0f32 { return 0.0f32 }
+    // Unit sunlight, clear eye_cs=1, haze=0.5, sun-aligned atten=1.0
+    (0.032f32 / samples.to_f32()) * ray * 0.5f32
+}
+
+test "W13B-1: shafts sky sentinel works at camera_far = 50m/100m/500m/2000m and screen.wgsl restores fidelity guards" {
+    // 1. FP16 sky sentinel (65504.0 -> 0x7bff) stays strictly above clamped solid max (65000.0)
+    assert w13b1_pack_f16_pos(65504.0f32) == 0x7bffu32
+    assert w13b1_pack_f16_pos(65000.0f32) < 0x7bffu32
+
+    // 2. Real-time sun shafts produce identical non-zero radiance on sky (`z == 0`) at ANY camera_far,
+    //    specifically including `camera_far() = 100.0` (< 231.15m) where the old bug dropped shafts to 0!
+    let sky_100 = w13b1_eval_shafts_sample(100.0f32, 0.0f32, 100.0f32)
+    let sky_50 = w13b1_eval_shafts_sample(50.0f32, 0.0f32, 50.0f32)
+    let sky_231 = w13b1_eval_shafts_sample(231.0f32, 0.0f32, 231.0f32)
+    let sky_500 = w13b1_eval_shafts_sample(500.0f32, 0.0f32, 500.0f32)
+    let sky_2000 = w13b1_eval_shafts_sample(2000.0f32, 0.0f32, 2000.0f32)
+    assert sky_100 > 0.01f32
+    assert std.f32.abs(sky_100 - sky_50) < 1e-6f32
+    assert std.f32.abs(sky_100 - sky_231) < 1e-6f32
+    assert std.f32.abs(sky_100 - sky_500) < 1e-6f32
+    assert std.f32.abs(sky_100 - sky_2000) < 1e-6f32
+
+    // Solid occluders inside camera_far = 100.0 (even right near far plane at 99.5m) still occlude shafts
+    assert w13b1_eval_shafts_sample(100.0f32, 0.01f32, 40.0f32) == 0.0f32
+    assert w13b1_eval_shafts_sample(100.0f32, 0.0005f32, 99.5f32) == 0.0f32
+    assert w13b1_eval_shafts_sample(500.0f32, 0.01f32, 120.0f32) == 0.0f32
+    // Distant solid beyond 231.15m with far=500m still passes, matching depth_map skyDepth
+    assert std.f32.abs(w13b1_eval_shafts_sample(500.0f32, 0.0001f32, 300.0f32) - sky_500) < 1e-6f32
+
+    // Verify FrameBlock encodes camera_far = 100.0 faithfully into clip_planes.y
+    let sky_l = SkyLight {
+        sun: pe_math.Vec4.new(0.0f32, 0.35f32, -0.936f32, 1.0f32)
+        direct: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        solar: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        lunar: pe_math.Vec4.zero()
+        aerial: pe_math.Vec4.new(0.002f32, 0.0f32, 0.0f32, 0.002f32)
+        ambient_gain: 1.0f32
+        exposure_gain: 1.0f32
+        ambient: pe_math.Vec3.new(0.2f32, 0.25f32, 0.3f32)
+        diffuse: [pe_math.Vec4.zero(); 9]
+        table: Vec.new<u8>()
+        table_size: [1u32, 1u32]
+    }
+    let cond = Conditions {
+        exposure: 1.0f32, graded: true, display: world.Grade.default().compile().params
+        weather: pe_math.Vec4.zero(), fog: 0.0f32
+        land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+    }
+    let fb100 = still_frame(Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.new(0.0f32, 2.0f32, -5.0f32)
+        near: 0.1f32, far: 100.0f32, width: 128u32, height: 128u32
+    }, sky_l, cond)
+    assert fb100.row_at(OFF_FRAME_CLIP_PLANES).y == 100.0f32
+
+    // Verify `focuses` matches `screen.wgsl::present_focused_hdr` DoF activation threshold
+    assert !focuses(fb100)
+    fb100.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(5.0f32, 0.0f32, 4.0f32, 0.0f32))
+    assert !focuses(fb100)
+    fb100.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(5.0f32, 20.0f32, 0.20f32, 0.0f32))
+    assert !focuses(fb100)
+    fb100.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(5.0f32, 20.0f32, 1.50f32, 0.0f32))
+    assert focuses(fb100)
+
+    // 3. Verify linked screen.wgsl (both f32 and f16) carries all W13B-1 P0/P1 fixes
+    //    and passes all WebGPU browser WGSL static lints.
+    let src = linked_text(screen_text(), TextOptions {})?
+    let src_f16 = post_process_shader_wgsl(true)?
+    assert find_wgsl_hidden_builtins(src).is_empty()
+    assert find_wgsl_unclear_operators(src).is_empty()
+    assert find_wgsl_lost_stores(src).is_empty()
+    assert find_wgsl_hidden_builtins(src_f16).is_empty()
+    assert find_wgsl_unclear_operators(src_f16).is_empty()
+    assert find_wgsl_lost_stores(src_f16).is_empty()
+    assert src_f16.contains("enable f16;")
+    assert src.contains("const CONTACT_SKY_DEPTH:f32=65504.;")
+    assert src.contains("pack_contact(1.,1.,CONTACT_SKY_DEPTH)")
+    assert src.contains("let samples=select(6,24,f.aux.x<0.);")
+    assert src.contains("let ref_d=select(CONTACT_SKY_DEPTH,reference,far>reference);")
+    assert src.contains("let slices=u32(f.occlusion.z);")
+    assert !src.contains("min(u32(f.occlusion.z),2u)")
+    assert src.contains("abs(z_r-sz)<abs(sz-z_l)")
+    assert src.contains("abs(z_u-sz)<abs(sz-z_d)")
+    assert src.contains("if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}")
+    assert src.contains("let near_gap=")
+    assert src.contains("let changed_light=")
+    assert src.contains("let clamp_lo=min(seen_lo,taa_untonemap_g(tm_min,inv_gain));")
 }

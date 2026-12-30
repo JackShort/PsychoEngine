@@ -61,6 +61,7 @@ function parseArgs(argv) {
     strictAssert: true,
     useAsyncPipelines: false,
     compactJson: false,
+    selfTest: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -88,6 +89,7 @@ function parseArgs(argv) {
       case '--async-pipelines': opts.useAsyncPipelines = true; break
       case '--compact': opts.compactJson = true; break
       case '--no-assert': opts.strictAssert = false; break
+      case '--self-test': opts.selfTest = true; break
       case '-h':
       case '--help':
         console.log(
@@ -116,6 +118,108 @@ function parseArgs(argv) {
     opts.scenes = ['exported-web']
   }
   return opts
+}
+
+// Exact overlap-conserving completion-order sweep-line attribution: partitions
+// every active elementary interval [t_k, t_{k+1}] in the union to the earliest-
+// completing active pass (tie-broken by earliest beginMs, then pass index).
+// Guarantees sum(deltas) === exact union even for nested intervals (e.g. A=[0,5], B=[1,4]).
+function attributeCompletionOrderSweep(passes) {
+  const n = passes.length
+  const deltas = new Array(n).fill(0)
+  if (n === 0) return { deltas, unionMs: 0, sumMs: 0 }
+  const ptsSet = new Set()
+  const valid = []
+  for (let i = 0; i < n; i++) {
+    const p = passes[i]
+    const b = p.beginMs
+    const e = p.endMs
+    if (!Number.isFinite(b) || !Number.isFinite(e) || e <= b) continue
+    valid.push({ idx: i, beginMs: b, endMs: e })
+    ptsSet.add(b)
+    ptsSet.add(e)
+  }
+  if (valid.length === 0) return { deltas, unionMs: 0, sumMs: 0 }
+  const pts = Array.from(ptsSet).sort((x, y) => x - y)
+  let unionMs = 0
+  for (let k = 0; k + 1 < pts.length; k++) {
+    const t0 = pts[k]
+    const t1 = pts[k + 1]
+    const dt = t1 - t0
+    if (dt <= 0) continue
+    let winner = null
+    for (let j = 0; j < valid.length; j++) {
+      const iv = valid[j]
+      if (iv.beginMs <= t0 && iv.endMs >= t1) {
+        if (
+          winner === null ||
+          iv.endMs < winner.endMs ||
+          (iv.endMs === winner.endMs && (iv.beginMs < winner.beginMs || (iv.beginMs === winner.beginMs && iv.idx < winner.idx)))
+        ) {
+          winner = iv
+        }
+      }
+    }
+    if (winner === null) continue
+    unionMs += dt
+    deltas[winner.idx] += dt
+  }
+  let sumMs = 0
+  for (let i = 0; i < n; i++) sumMs += deltas[i]
+  assert.ok(
+    Math.abs(sumMs - unionMs) < 1e-6,
+    `Completion-order sweep conservation violated: sum=${sumMs} union=${unionMs}`
+  )
+  return { deltas, unionMs, sumMs }
+}
+
+function runIntervalMathSelfTest() {
+  // Nested intervals A=[0,5], B=[1,4]: must conserve [0,1] (A=2, B=3, sum=union=5)
+  const nested = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 5 },
+    { label: 'B', beginMs: 1, endMs: 4 },
+  ])
+  assert.ok(Math.abs(nested.unionMs - 5) < 1e-6)
+  assert.ok(Math.abs(nested.sumMs - nested.unionMs) < 1e-6)
+  assert.ok(Math.abs(nested.deltas[0] - 2) < 1e-6)
+  assert.ok(Math.abs(nested.deltas[1] - 3) < 1e-6)
+
+  // Staggered overlap A=[0,3], B=[1,5]: A gets [0,3]=3, B gets tail [3,5]=2
+  const staggered = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 3 },
+    { label: 'B', beginMs: 1, endMs: 5 },
+  ])
+  assert.ok(Math.abs(staggered.unionMs - 5) < 1e-6)
+  assert.ok(Math.abs(staggered.deltas[0] - 3) < 1e-6)
+  assert.ok(Math.abs(staggered.deltas[1] - 2) < 1e-6)
+
+  // Deeply nested + disjoint gap: [0,10] containing [1,8],[2,5],[3,4] + disjoint [12,15]
+  const deep = attributeCompletionOrderSweep([
+    { label: 'A', beginMs: 0, endMs: 10 },
+    { label: 'B', beginMs: 1, endMs: 8 },
+    { label: 'C', beginMs: 2, endMs: 5 },
+    { label: 'D', beginMs: 3, endMs: 4 },
+    { label: 'E', beginMs: 12, endMs: 15 },
+  ])
+  assert.ok(Math.abs(deep.unionMs - 13) < 1e-6)
+  assert.ok(Math.abs(deep.sumMs - 13) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[0] - 3) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[1] - 4) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[2] - 2) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[3] - 1) < 1e-6)
+  assert.ok(Math.abs(deep.deltas[4] - 3) < 1e-6)
+
+  // Identical intervals and empty/degenerate inputs
+  const tied = attributeCompletionOrderSweep([
+    { label: 'X', beginMs: 2.5, endMs: 6.5 },
+    { label: 'Y', beginMs: 2.5, endMs: 6.5 },
+    { label: 'Z', beginMs: 4.0, endMs: 4.0 },
+  ])
+  assert.ok(Math.abs(tied.unionMs - 4) < 1e-6)
+  assert.ok(Math.abs(tied.sumMs - 4) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[0] - 4) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[1] - 0) < 1e-6)
+  assert.ok(Math.abs(tied.deltas[2] - 0) < 1e-6)
 }
 
 function discoverClientDir(explicitDir) {
@@ -1122,23 +1226,32 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         unionMsArr.push(s.unionMs)
         const frameSum = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
         const frameEndDelta = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
-        const byEnd = [...s.passes].sort((a, b) => (a.endMs - b.endMs) || (a.beginMs - b.beginMs))
-        let prevEnd = 0
-        for (const p of byEnd) {
+        const endSweep = attributeCompletionOrderSweep(s.passes)
+        let attrSum = 0
+        for (let i = 0; i < s.passes.length; i++) {
+          const p = s.passes[i]
           const b = classifyPassBucket(p.label)
-          const delta = Math.max(0, p.endMs - Math.max(prevEnd, p.beginMs))
-          prevEnd = Math.max(prevEnd, p.endMs)
-          frameEndDelta[b] += delta
-          pushMap(byLabelEndDelta, p.label, delta)
-        }
-        for (const p of s.passes) {
-          const b = classifyPassBucket(p.label)
+          const endDelta = endSweep.deltas[i]
           frameSum[b] += p.attributedMs
+          attrSum += p.attributedMs
+          frameEndDelta[b] += endDelta
           pushMap(byLabelAttr, p.label, p.attributedMs)
+          pushMap(byLabelEndDelta, p.label, endDelta)
           pushMap(byLabelRaw, p.label, p.rawMs)
           pushMap(byLabelBegin, p.label, p.beginMs)
           pushMap(byLabelEnd, p.label, p.endMs)
           pushMap(byLabelExcl, p.label, p.exclusiveMs)
+        }
+        const bucketEndSum = Object.values(frameEndDelta).reduce((acc, v) => acc + v, 0)
+        assert.ok(
+          Math.abs(bucketEndSum - endSweep.unionMs) < 1e-6,
+          `Bucket end-delta sum violated union conservation: sum=${bucketEndSum} union=${endSweep.unionMs}`
+        )
+        if (Number.isFinite(s.unionMs)) {
+          assert.ok(
+            Math.abs(attrSum - s.unionMs) < 1e-4,
+            `Attributed sweep sum violated union conservation: sum=${attrSum} union=${s.unionMs}`
+          )
         }
         for (const k of Object.keys(frameSum)) {
           byBucket[k].push(frameSum[k])
@@ -1154,7 +1267,7 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         begin_p50_ms: summarizeStats(byLabelBegin.get(label) || []).p50,
         end_p50_ms: summarizeStats(byLabelEnd.get(label) || []).p50,
         raw_p50_ms: summarizeStats(byLabelRaw.get(label)).p50,
-      })).sort((a, b) => (b.end_delta_p50_ms ?? 0) - (a.end_delta_p50_ms ?? 0))
+      })).sort((a, b) => (b.attributed_p50_ms ?? 0) - (a.attributed_p50_ms ?? 0))
       sweepSummary = {
         samples: raw.sweepSamples.length,
         union_gpu_p50_ms: summarizeStats(unionMsArr).p50,
@@ -1169,8 +1282,7 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
       }
     }
 
-    const cloudStageMs = sweepSummary?.buckets_end_delta_p50_ms?.clouds
-      ?? sweepSummary?.buckets_attributed_p50_ms?.clouds
+    const cloudStageMs = sweepSummary?.buckets_attributed_p50_ms?.clouds
       ?? raw.rawStages['volumetric cloud shadows and sky dome']
       ?? raw.rawStages['volumetric inject']
       ?? volInjectStats.p50
@@ -1242,14 +1354,14 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         total_gpu_ms: totalGpuStats.p50,
         total_gpu_p95_ms: totalGpuStats.p95,
         total_gpu_p99_ms: totalGpuStats.p99,
-        depth: sweepSummary?.buckets_end_delta_p50_ms?.depth ?? depthStats.p50,
-        forward: sweepSummary?.buckets_end_delta_p50_ms?.forward ?? forwardStats.p50,
+        depth: sweepSummary?.buckets_attributed_p50_ms?.depth ?? depthStats.p50,
+        forward: sweepSummary?.buckets_attributed_p50_ms?.forward ?? forwardStats.p50,
         clouds: cloudStageMs != null ? Math.round(cloudStageMs * 1000) / 1000 : null,
-        compose: sweepSummary?.buckets_end_delta_p50_ms?.compose ?? reconstructStats.p50 ?? atmosphereStats.p50,
-        post: sweepSummary?.buckets_end_delta_p50_ms?.post ?? postStats.p50,
-        shadows: sweepSummary?.buckets_end_delta_p50_ms?.shadows ?? shadowNearStats.p50,
-        gi: sweepSummary?.buckets_end_delta_p50_ms?.gi ?? giStats.p50,
-        attribution_mode: sweepSummary ? 'sweep-line-end-delta' : 'raw-pass-interval',
+        compose: sweepSummary?.buckets_attributed_p50_ms?.compose ?? reconstructStats.p50 ?? atmosphereStats.p50,
+        post: sweepSummary?.buckets_attributed_p50_ms?.post ?? postStats.p50,
+        shadows: sweepSummary?.buckets_attributed_p50_ms?.shadows ?? shadowNearStats.p50,
+        gi: sweepSummary?.buckets_attributed_p50_ms?.gi ?? giStats.p50,
+        attribution_mode: sweepSummary ? 'sweep-line-tbdr' : 'raw-pass-interval',
         ...(sweepSummary ? { sweep_line: sweepSummary } : {}),
         breakdown: {
           culling: cullingStats,
@@ -1281,6 +1393,11 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
+  if (opts.selfTest) {
+    runIntervalMathSelfTest()
+    console.log(JSON.stringify({ self_test: 'pass', nested_interval_conservation: true }))
+    return
+  }
   const clientDir = discoverClientDir(opts.clientDir)
   const executablePath = discoverChromeExecutable()
   const pw = await importPlaywright()
