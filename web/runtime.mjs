@@ -1811,7 +1811,7 @@ async function render(data) {
   const camera=frameClock.camera(data,lens,missed,mustRefresh,sample,stereo,views)
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
-     ...camera,clearGi:data.rebuild||rebuildLevel,live:true}
+     ...camera,live:true}
   if(hold)opts.tilesOnly=true
   // Light comes to rest behind the curtain, with all the rays the card can take.
   if(data.curtain)opts.hurry=true
