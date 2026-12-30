@@ -658,7 +658,7 @@ fn metal_and_glow(y:f32)->u32{
     let glow_slot=instance_glow_slot(instance);
     o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
     if glass_pane(instance.response.w){
         // Where on the pane this is, from -1 to 1. The rim is plain glass.
         let axis=u32(instance.response.z);
@@ -1306,6 +1306,8 @@ fn coverage_test(v:Varying){
            // A strand: its cover is the share of the pixel it fills.
            if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
        } else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+       // One grain for all of its layers, so that nothing shows its inside.
+       if (v.custom_mat.z&SOLID_FADE)!=0u&&v.data.w<=strand_dither(v.pos.xy,0.)*.9999{discard;}
        /*OE_CUSTOM_MATERIAL_MASK*/
    }
    if kind>=29u&&kind<64u{
@@ -1388,6 +1390,9 @@ fn local_environment(p:vec3f,reflected:vec3f,r:f32)->vec4f{
 }
 // Set in custom_mat.z of a piece no decal may paint. Match visual.rs.
 const NO_DECALS=16777216u;
+// Set in custom_mat.z of a solid piece that thins out in a grain. data.w is the
+// share of its pixels that stay. Match instance_rows.
+const SOLID_FADE=536870912u;
 const STRAIGHT_GLASS=268435456u;
 // The air does not tint this material (`noFog`).
 const NO_FOG=128u;

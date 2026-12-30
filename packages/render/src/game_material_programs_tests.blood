@@ -241,8 +241,7 @@ test "driven actor fades use the opening batch and leave static masters alone" {
     assert other[1u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND_PLAIN)
 }
 
-/// A solid vehicle that fades needs no code for skin, hair, relief or eyes. Its program with all of
-/// them took the graphics card several milliseconds for a few hundred pixels.
+/// A painted hull that fades needs no code for skin, hair, relief or eyes.
 test "what fades takes the small see-through program unless its surface is of a special kind" {
     let plain = SurfaceProgram.Plain.index().to_u32()
     assert MaterialPass.blend_of(plain, false) == .BlendPlain
@@ -260,6 +259,34 @@ test "what fades takes the small see-through program unless its surface is of a 
     let plan = planned(materials_of(none, masters, pe_codec.SortedMap.new<str>()))?
     assert plan[0u64].shader.id == "hide" && (plan[0u64].need & (NEED_BLEND | NEED_BLEND_PLAIN)) == NEED_BLEND
     assert plan[1u64].shader.id == "mist" && (plan[1u64].need & (NEED_BLEND | NEED_BLEND_PLAIN)) == NEED_BLEND_PLAIN
+}
+
+test "a master that fades as a solid has its programs with holes from the start, and none for glass" {
+    let none = pe_codec.SortedMap.new<str>()
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("hull", "{\"surface\": \"var o = oe_surface(p); return o;\", \"solidFade\": true}")
+    let _ = masters.insert("sail", "{\"vertex\": \"return vec3f(0.0);\", \"maxDisplacementMeters\": 0.1, \"solidFade\": true}")
+    let l = materials_of(none, masters, pe_codec.SortedMap.new<str>())
+    let plans = planned(l)?
+    assert plans[0u64].need == (NEED_MODEL | NEED_NOTES | NEED_HOLES)
+    assert plans[1u64].need & (NEED_HOLES | NEED_SHADOW_HOLES) == (NEED_HOLES | NEED_SHADOW_HOLES)
+    let before: Vec<u32> = [p.need for p in plans]
+    let actor = world.Entity.new("truck", "Truck")
+    actor.driver = .Some(world.Driver {})
+    let look = world.VisualSpec.default()
+    look.clip = .Some("drive")
+    let _ = look.materials.insert("0", "hull")
+    let _ = look.materials.insert("1", "sail")
+    actor.visual = .Some(move look)
+    plan_actor_fades(mut plans, l, [move actor])
+    assert [p.need for p in plans] == before
+    // Half gone it is a range with holes, and asks for nothing that is not there.
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, move plans)?
+    let needs = Vec.filled<u32>(2u64, 0u32)
+    p.want_range(mut needs, MaterialRange { master: 1u32, masked: true }, MaterialWish { noting: true })
+    p.want_range(mut needs, MaterialRange { master: 2u32, masked: true }, MaterialWish { noting: true })
+    assert !p.ensure(mut k, needs.view_of())?
 }
 
 test "translucent shadow casters reuse the prepared haze program" {

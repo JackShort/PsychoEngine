@@ -236,6 +236,9 @@ struct Coating { family:u32, weight:f32, rough:f32, reflectance:f32 }
 // Set in custom_mat.z of a skinned piece when one joint alone carries each of
 // its triangles, as with the parts of a building that breaks. Match visual.rs.
 const ONE_JOINT=134217728u;
+// Set in custom_mat.z of a solid piece that thins out in a grain. data.w is the
+// share of its pixels that stay. Match instance_rows.
+const SOLID_FADE=536870912u;
 // Nothing streams or morphs it, neither joints, wind nor its material bend its
 // triangles, it has no slab and no strands, and its surface is the ordinary one.
 fn plain_model(instance:ModelInstance)->bool{
@@ -432,7 +435,7 @@ fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
     let glow_slot=instance_glow_slot(instance);
     (*o).props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+    (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
 }
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
     return visual_point(inst,corner);
@@ -621,6 +624,8 @@ fn coverage_test(v:Varying){
         if v.dye.w<0.{
             if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
         }else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+        // One grain for all of its layers, so that nothing shows its inside.
+        if (v.custom_mat.z&SOLID_FADE)!=0u&&v.data.w<=strand_dither(v.pos.xy,0.)*.9999{discard;}
         /*OE_CUSTOM_MATERIAL_MASK*/
     }
 }
