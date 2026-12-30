@@ -41,9 +41,10 @@ priv struct WebFramePlan {
     pulse: bool
 }
 
-priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64) -> WebFramePlan {
+/// `seconds` of the elapsed time count for the game.
+priv fn WebFrameInput.plan(r: WebFrameInput, seconds: f64, mut carry: f64) -> WebFramePlan {
     let rate = if r.hold && !r.timeline && !r.menu && !r.stereo { 0.0 } else { frame_bound(r.speed, 0.0, 16.0) }
-    let elapsed = frame_bound(r.elapsed, 0.0, 0.24)
+    let elapsed = frame_bound(seconds, 0.0, 0.24)
     // A timeline owns its clock. A level load or explicit stop tick must
     // complete synchronously. Predicted jobs never cross these boundaries.
     let predict = r.worker && !r.levels && rate > 0.0 && !r.timeline && !r.menu && !r.stereo && !r.stopping
@@ -105,6 +106,14 @@ priv fn TickReserve.saw(mut r: TickReserve, due: u32, paid: u32, spare: u32) {
     }
 }
 
+/// The first pictures of a game make a lot ready and take several times as long as the others. If its
+/// time ran beside them, it would start with a jump. So it begins when a picture came in time and these
+/// ticks are finished ahead of it, or after so many pictures.
+priv const SETTLE_TICKS: u32 = 2u32
+priv const SETTLE_PICTURES: u32 = 12u32
+/// Seconds. Longer than a picture on a display with 30 of them a second
+priv const SETTLE_CALM: f64 = 0.04
+
 @derive(Copy)
 priv struct WebLookDelta {
     tick: u32
@@ -138,6 +147,10 @@ priv struct WebFrameClock {
     ended: bool
     pipelined: bool = false
     reserve: TickReserve = TickReserve {}
+    /// Pictures that the game's time still waits for at most
+    settling: u32 = SETTLE_PICTURES
+    /// Finished ticks beyond the last picture
+    spare: u32 = 0u32
     depth: u32
     alpha: f64
     fov_scale: f64
@@ -158,6 +171,17 @@ priv fn WebFrameClock.new() -> WebFrameClock {
     }
 }
 
+/// How much of the time since the last picture counts.
+priv fn WebFrameClock.settle(mut c: WebFrameClock, r: WebFrameInput) -> f64 {
+    if c.settling == 0u32 { return r.elapsed }
+    // Only a simulation beside the pictures can get ahead of them.
+    if !(r.worker && r.publish && r.asynchronous && r.play && r.input && r.speed == 1.0) || r.ended { return r.elapsed }
+    if r.stopping || r.hold || r.levels || r.timeline || r.menu || r.stereo { return r.elapsed }
+    c.settling -= 1u32
+    if c.spare >= SETTLE_TICKS && r.elapsed <= SETTLE_CALM { c.settling = 0u32 }
+    if c.settling == 0u32 { r.elapsed } else { 0.0 }
+}
+
 priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     // Debit a submitted batch only once its accepted tick is known. A skipped
     // surface, cancelled handoff or partial advance must leave the rest due.
@@ -175,7 +199,8 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     c.available = !request.stopping && !request.menu && !request.levels && !request.timeline &&
         !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
         !request.ended && request.play && request.speed == 1.0
-    c.plan = request.plan(mut c.carry)
+    let seconds = c.settle(request)
+    c.plan = request.plan(seconds, mut c.carry)
     c.levels = request.levels
     c.timeline = request.timeline
     c.menu = request.menu
@@ -190,6 +215,7 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
     c.tick = tick
     c.ended = ended
     c.depth = 0u32
+    c.spare = spare
     let paid = if tick > c.before { tick - c.before } else { 0u32 }
     if !c.plan.predict || ended || !c.asynchronous { c.pipelined = false }
     // The first picture of a pipeline has nothing to take yet.
@@ -215,6 +241,7 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
         }
     } else if !c.overlap && c.plan.pipeline && !ended && !c.pipelined && !c.plan.pulse {
         c.depth = frame_bound(std.f64.ceil(c.carry) + 1.0, 1.0, 4.0).to_u32()
+        if c.settling > 0u32 { c.depth = std.num.max<u32>(c.depth, SETTLE_TICKS) }
         c.pipelined = true
     }
     if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
@@ -685,6 +712,7 @@ priv fn piped(mut c: WebFrameClock, mut tick: u32, pictures: u32, spare: u32, la
 
 test "a tick that comes late gives the pictures a reserve, and a long calm ends it" {
     let c = WebFrameClock.new()
+    c.settling = 0u32
     c.carry = 0.5
     let tick = 5u32
     piped(mut c, mut tick, 1u32, 0u32, true)
@@ -716,4 +744,65 @@ test "a tick that comes late gives the pictures a reserve, and a long calm ends 
     assert c.reserve.ticks == 2u32
     piped(mut c, mut tick, 1u32, 0u32, false)
     assert c.depth <= 4u32
+}
+
+test "the time of a game starts once its pictures come in time and ticks are finished ahead" {
+    let r = WebFrameInput {
+        tick: 0u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: false, timeline: false, menu: false, stereo: false
+        ended: false, worker: true, publish: true, asynchronous: true
+        play: true, input: true, pulse: false, live: true
+    }
+    let c = WebFrameClock.new()
+    c.begin(r)
+    c.commit(0u32, false, 0u32, false, 0u32)
+    assert c.depth == 2u32
+    // The ticks are there, but the pictures before took too long. Then pictures come in time without ticks.
+    let late: [f64] = [0.057, 0.048, 0.05, 0.017, 0.017]
+    let spares: [u32] = [1u32, 2u32, 0u32, 1u32, 2u32]
+    for i in 0u64..late.len() {
+        let spare = spares[i]
+        r.elapsed = late[i]
+        c.begin(r)
+        assert c.plan.steps == 0u32 && c.carry == 0.0
+        c.commit(0u32, false, 0u32, false, spare)
+        assert c.depth == 0u32
+    }
+    r.elapsed = 1.0 / 60.0
+    c.begin(r)
+    assert c.plan.steps == 1u32 && c.settling == 0u32
+    c.commit(1u32, false, 0u32, false, 1u32)
+    assert c.reserve.ticks == 0u32 && c.depth >= 1u32
+    // From now on all time counts.
+    r.tick = 1u32
+    r.elapsed = 0.05
+    c.begin(r)
+    assert c.plan.steps == 3u32
+
+    // Where nothing ever gets ahead, or every picture is slow, it starts all the same.
+    for spare in [0u32, 2u32] {
+        let slow = WebFrameClock.new()
+        r.tick = 0u32
+        r.elapsed = 0.1
+        let still = 0u32
+        while still < 100u32 {
+            slow.begin(r)
+            if slow.plan.steps > 0u32 { break }
+            slow.commit(0u32, false, 0u32, false, spare)
+            still += 1u32
+        }
+        assert still == SETTLE_PICTURES - 1u32
+    }
+    // A level load, a stop at a tick or a simulation without a thread of its own starts at once.
+    for way in 0u32..3u32 {
+        let now = WebFrameClock.new()
+        let q = WebFrameInput {
+            tick: 0u32, elapsed: 0.05, speed: 1.0, stopping: way == 1u32, stop_tick: 9u32
+            hold: false, levels: way == 0u32, timeline: false, menu: false, stereo: false
+            ended: false, worker: way != 2u32, publish: true, asynchronous: true
+            play: true, input: true, pulse: false, live: true
+        }
+        now.begin(q)
+        assert now.plan.steps == 3u32
+    }
 }
