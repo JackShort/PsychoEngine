@@ -1346,8 +1346,10 @@ async function start(data) {
   const mapping=interfacePack?resolveControls({},true):undefined
   send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
+  const retire=startSimulationWarmup(manifest,levels,gameWasmModule,module,world,code,walkTiles)
   try { await connect() }
   catch(e) { if(!await recover(e,data))return }
+  finally { retire?.() }
   const ready = now()
   const report = JSON.parse(renderer.report())
   send('ready',{embed:1,build:manifest.build,device:report.device,profile:quality,roster:manifest.counts,
@@ -2151,12 +2153,62 @@ async function openPageStore(){
   const {openKept}=await import('./keep.mjs')
   return openKept(true,import.meta.url)
 }
-let readerURL=null,readWorker=false,gpuWorkerMode=false
+// Warm engine code only during a slow first graphics connection. The worker
+// receives the compiled module, never its instance, memory, queues or ports.
+// No playback, save, user input or user progress is offered to its session.
+function warmModule(module) {
+  if(!(module instanceof WebAssembly.Module))return false
+  const imports=WebAssembly.Module.imports(module)
+  return imports.length===1&&imports[0].kind==='memory'&&
+    imports[0].module==='env'&&imports[0].name==='memory'
+}
+function warmBytes(bytes) {
+  return bytes instanceof Uint8Array||bytes instanceof ArrayBuffer
+}
+function startSimulationWarmup(manifest,levels,external,module,world,orders,tiles) {
+  if(manifest.presentation?.startup?.prewarmSimulation!==true||
+     manifest.typedScripts!==true||!levels?.index||levels.index.stream||external||
+     typeof Worker!=='function'||!warmModule(module)||
+     navigator.hardwareConcurrency<4||navigator.deviceMemory<4||
+     !warmBytes(world)||!warmBytes(orders)||(tiles&&!warmBytes(tiles))||
+     world.byteLength+orders.byteLength+(tiles?.byteLength??0)>32*1024*1024)return
+  let worker
+  const stop=()=>{worker?.terminate();worker=null}
+  const timer=setTimeout(()=>{
+    try{
+      worker=new Worker(new URL('./runtime.mjs?simulation-prewarm',import.meta.url),
+        {type:'module',name:'PsychoEngine simulation warmup'})
+      worker.onerror=e=>{e.preventDefault();stop()}
+      // Even when an input is a view into a larger allocation, send only
+      // that range. Transfer newly allocated buffers, never the originals.
+      const copy=x=>new Uint8Array(x instanceof ArrayBuffer?new Uint8Array(x):x)
+      const data={module,world:copy(world),orders:copy(orders),tiles:tiles?copy(tiles):null}
+      worker.postMessage(data,[data.world.buffer,data.orders.buffer,...(data.tiles?[data.tiles.buffer]:[])])
+    }catch{stop()}
+  },2400)
+  return ()=>{clearTimeout(timer);stop()}
+}
+async function warmSimulation({module,world,orders,tiles},bindings) {
+  // A module with any callable import could publish work outside this
+  // instance. Recheck the contract here before loading any bindings.
+  const owned=x=>x instanceof Uint8Array&&x.buffer instanceof ArrayBuffer&&
+    x.byteOffset===0&&x.byteLength===x.buffer.byteLength
+  if(!warmModule(module)||!owned(world)||!owned(orders)||(tiles&&!owned(tiles)))return
+  const {initSync,Game}=await bindings()
+  initSync({module})
+  const source=new TextDecoder().decode(world)
+  const game=tiles?Game.with_navigation(source,orders,tiles):new Game(source,orders)
+  try{
+    if(game.tick()===0&&game.levelFlags()===0)game.advanceLevelsProfiled(4)
+  }finally{game.free()}
+}
+let readerURL=null,readWorker=false,gpuWorkerMode=false,warmWorker=false
 try{
   readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
   const search=new URL(import.meta.url).search
   readWorker=search===readerURL.search
   gpuWorkerMode=search==='?gpu'
+  warmWorker=search==='?simulation-prewarm'
 }catch{}
 // The worker that owns WebGPU, if one does, and whether another one is worth a
 // try after it failed.
@@ -2286,6 +2338,11 @@ async function runTicks({module,memory,op,thread}){
   }
 }
 self.onmessage=e=>{
+  if(warmWorker){
+    self.onmessage=null
+    warmSimulation(e.data,()=>import('./player.js')).catch(()=>{}).finally(()=>self.close())
+    return
+  }
   if(readWorker){
     fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
     return

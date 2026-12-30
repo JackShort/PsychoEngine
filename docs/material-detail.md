@@ -88,6 +88,33 @@ The marked layers go on loading while nobody can see the window or the browser t
 
 Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
+### Warm the browser simulation during a long graphics start
+
+If a linked browser game spends a long time on its first simulation ticks, set
+`presentation.startup.prewarmSimulation` to `true` in the portable interface
+configuration (`ui.set`). The default is `false`.
+
+~~~json
+{
+  "presentation": {
+    "startup": { "prewarmSimulation": true }
+  }
+}
+~~~
+
+After 2.4 seconds of graphics setup, a separate worker can run up to four
+neutral ticks of the opening level. It receives private copies of the authored
+inputs, creates its own WebAssembly memory and discards all state. It receives
+no saves, player input or progress. Graphics readiness cancels any remaining
+work. There is no extra loading gate.
+
+This opt-in trades temporary memory and CPU time for an opportunity to reuse
+compiled code. It applies only to threaded linked games with discrete levels,
+no separate game module and no host imports other than linear memory. The
+worker is skipped for source inputs above 32 MiB and for browsers reporting
+fewer than four hardware threads or less than 4 GB of device memory. Compare
+first-frame timing and peak memory on the intended device.
+
 ## Sharper scattering and cavity on skin
 
 Skin's `scattering` and `cavity` maps share a relief map beside its colour map, and `textureEdge` does not raise it: it stops at 512 however sharp the colour is. Set `skinMapEdge` to 1024 or 2048 to add one more packet to that relief map. The default is 512, which cooks exactly the bytes it did before. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.
