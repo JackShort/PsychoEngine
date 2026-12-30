@@ -52,6 +52,7 @@ priv struct MlDeformerMotion {
     motion_index: u64
     first_vertex: u32
     vertex_count: u32
+    rest_world: pe_math.Mat4
     local_normals: Vec<pe_math.Vec3>
     samples: Vec<[f32; 4]> = []
     pending_upload: bool = false
@@ -412,6 +413,38 @@ priv fn stage_blend_dq(base: pe_render.DualQuatGpu, target: pe_render.DualQuatGp
     ])
 }
 
+priv fn stage_ml_value_enabled(v: view std.json.Value) -> bool {
+    if v.as_bool() is .Some(b) { return b }
+    if v.is_object() {
+        if v.get_view("enabled") is .Some(ev) && ev.as_bool() == .Some(false) { return false }
+        return true
+    }
+    false
+}
+
+priv fn stage_ml_raw_enabled(raw: str) -> bool {
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => stage_ml_value_enabled(v)
+        .Err(_) => false
+    }
+}
+
+priv fn stage_ml_transform_normal(world_mat: pe_math.Mat4, local_n: pe_math.Vec3) -> pe_math.Vec3 {
+    let c0 = world_mat.x_axis.truncate()
+    let c1 = world_mat.y_axis.truncate()
+    let c2 = world_mat.z_axis.truncate()
+    let n0 = c1.cross(c2)
+    let n1 = c2.cross(c0)
+    let n2 = c0.cross(c1)
+    let det = c0.dot(n0)
+    if std.f32.abs(det) < 1.0e-10f32 {
+        return world_mat.transform_vector3(local_n).normalize_or_zero()
+    }
+    let sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let wn = n0.scale(local_n.x * sign).add(n1.scale(local_n.y * sign)).add(n2.scale(local_n.z * sign))
+    wn.normalize_or_zero()
+}
+
 @inline(never)
 fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
     stream: art.VisualStream, poses: [pe_render.PoseModel], deltas: u64, binding: u64) {
@@ -434,12 +467,12 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
             let _ = sb_ids.insert(e.id.clone(), true)
         }
         let has_ml = false
-        for key in ["mlDeformer", "ml_deformer"] {
+        for key in ["mlDeformer", "ml_deformer", "character-animation.MlDeformer", "character-animation.mlDeformer", "MlDeformer"] {
             if e.custom_json.get_view(key) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(v) && v.as_bool() != .Some(false) { has_ml = true }
+                if stage_ml_raw_enabled(raw) { has_ml = true }
             }
             if e.plugin_data.get_view(key) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(v) && v.as_bool() != .Some(false) { has_ml = true }
+                if stage_ml_raw_enabled(raw) { has_ml = true }
             }
         }
         if !has_ml && e.visual is .Some(vis) {
@@ -447,7 +480,7 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                 if p.assets.get_view(aid) is .Some(asset) && !asset.settings.is_empty() {
                     if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
                         for key in ["mlDeformer", "ml_deformer"] {
-                            if v.get_view(key) is .Some(sub) && sub.as_bool() != .Some(false) { has_ml = true }
+                            if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { has_ml = true }
                         }
                     }
                 }
@@ -535,7 +568,7 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                     }
                     let m_idx = m.bindings.len()
                     m.bindings.push(pe_render.VertexMotion {
-                        actor, part, piece, first: min_v, count: vcount, travel: 0.5f32
+                        actor, part, piece, first: min_v, count: vcount, travel: 2.0f32
                     })
                     used_bytes += need
                     let _ = bound_pieces.insert((actor, part, piece), true)
@@ -545,6 +578,7 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                         motion_index: m_idx
                         first_vertex: min_v
                         vertex_count: vcount
+                        rest_world
                         local_normals: move lnrm
                     })
                 }
@@ -812,8 +846,10 @@ pub fn StageMotion.set_dq_palettes(mut m: StageMotion, move palettes: Vec<StageD
     let has_any = !palettes.is_empty()
     m.dq_palettes = move palettes
     if has_any {
-        m.dq_managed_mode = true
-        m.dq_mode_sync_needed = true
+        if !m.dq_managed_mode {
+            m.dq_managed_mode = true
+            m.dq_mode_sync_needed = true
+        }
     } else if m.dq_managed_mode {
         m.dq_managed_mode = false
         m.dq_mode_sync_needed = true
@@ -945,22 +981,41 @@ pub fn StageMotion.sample_deformations(
             let src: view StageMlDeformerDeltas = m.ml_deltas[di]
             let vcount = m.ml_deformers[i].vertex_count.to_u64()
             let strength = pe_math.f32_clamp(src.strength, 0.0f32, 4.0f32)
+            // Transform local-space ML Deformer deltas & normals into world space using the actor's
+            // live world rotation & scale (`VertexMotion` offsets are applied in world space by the shader!).
+            let world_mat: pe_math.Mat4 = match living.motion_root(m.ml_deformers[i].motion_index) {
+                .Some(wm) => wm
+                .None => match a.poses.get_view(eid) {
+                    .Some(pose) => {
+                        let rot = pose.at.rotation
+                        let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+                        pe_math.Mat4.from_scale_rotation_translation(
+                            pe_math.Vec3.from_array(pose.at.scale),
+                            q,
+                            pe_math.Vec3.from_array(pose.at.translation),
+                        )
+                    }
+                    .None => m.ml_deformers[i].rest_world
+                }
+            }
             m.ml_deformers[i].samples.clear()
             for vi in 0u64..vcount {
                 let d = if vi < src.deltas.len() { src.deltas[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
-                let dx = if std.f32.is_finite(d[0u64]) { d[0u64] * strength } else { 0.0f32 }
-                let dy = if std.f32.is_finite(d[1u64]) { d[1u64] * strength } else { 0.0f32 }
-                let dz = if std.f32.is_finite(d[2u64]) { d[2u64] * strength } else { 0.0f32 }
-                let n = if vi < src.normals.len() {
+                let lx = if std.f32.is_finite(d[0u64]) { d[0u64] * strength } else { 0.0f32 }
+                let ly = if std.f32.is_finite(d[1u64]) { d[1u64] * strength } else { 0.0f32 }
+                let lz = if std.f32.is_finite(d[2u64]) { d[2u64] * strength } else { 0.0f32 }
+                let wd = world_mat.transform_vector3(pe_math.Vec3.new(lx, ly, lz))
+                let ln = if vi < src.normals.len() {
                     pe_math.Vec3.from_array(src.normals[vi]).normalize_or_zero()
                 } else if vi < m.ml_deformers[i].local_normals.len() {
                     m.ml_deformers[i].local_normals[vi]
                 } else {
                     pe_math.Vec3.unit_y()
                 }
-                let nw = if vi < src.normals.len() && n.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
-                m.ml_deformers[i].samples.push([dx, dy, dz, 1.0f32])
-                m.ml_deformers[i].samples.push([n.x, n.y, n.z, nw])
+                let wn = stage_ml_transform_normal(world_mat, ln)
+                let nw = if vi < src.normals.len() && wn.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
+                m.ml_deformers[i].samples.push([wd.x, wd.y, wd.z, 1.0f32])
+                m.ml_deformers[i].samples.push([wn.x, wn.y, wn.z, nw])
             }
             m.ml_deformers[i].active = true
             m.ml_deformers[i].pending_upload = true
@@ -2034,5 +2089,117 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
         stage[0u64].set_dq_palettes([])
         assert stage[0u64].facial_wrinkle_weights("hero") is .None
         assert stage[0u64].painter.skin_mode() == .Lbs
+    }
+}
+
+test "W13B-7: ML Deformer local-to-world space rotation & scale transforms (+1,0,0) local to (0,0,-1) world at 90 deg Y" {
+    let half_pi = 1.5707963267948966f32
+    let q_90y = pe_math.Quat.from_rotation_y(half_pi)
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero", "Hero")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    e.visual = .Some(move v)
+    e.driver = .Some(world.Driver {})
+    e.transform.translation = [0.0f32, 1.0f32, -4.0f32]
+    e.transform.rotation = [q_90y.x, q_90y.y, q_90y.z, q_90y.w]
+    let _ = e.plugin_data.insert("character-animation.MlDeformer", r##"{"preset":"demo_muscle_cloth","vertexCount":3,"strength":1.0}"##)
+    scene.entities.push(move e)
+
+    let p = world.Project.new(world.Game.default("ml_world_rot", "ML World Rot"), move scene)
+    let raw = w13w2_make_morph_skinned_model()
+    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_face.model", raw.view_of(), ""))
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw))
+    let cooked = art.cook_scene(p, inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
+        let stage = boxed.view_of_mut()
+        assert stage[0u64].ml_deformer_count() == 1u64
+
+        // Local-space delta (+1, 0, 0) & normal (+1, 0, 0) on an actor rotated +90 deg around Y -> world (0, 0, -1)!
+        stage[0u64].set_ml_deformer_deltas([StageMlDeformerDeltas {
+            entity_id: "hero"
+            deltas: [
+                [1.0f32, 0.0f32, 0.0f32],
+                [0.0f32, 1.0f32, 0.0f32],
+                [0.0f32, 0.0f32, 1.0f32],
+            ]
+            normals: [
+                [1.0f32, 0.0f32, 0.0f32],
+                [0.0f32, 1.0f32, 0.0f32],
+                [0.0f32, 0.0f32, 1.0f32],
+            ]
+            strength: 1.0f32
+            piece: 0u64
+        }])
+
+        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        assert stage[0u64].ml_deformer_updates() == 1u64
+        let mot_buf = stage[0u64].painter.scene[0u64].living[0u64].motion_buffer()
+        let (mot_mem, mot_writes) = w12c4_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
+        assert mot_writes >= 1u32
+
+        // Scan GPU VertexMotion buffer for the exact world-rotated (+1,0,0) -> (0,0,-1) pair (pos + normal)!
+        let found_90y = false
+        let scan_words = if mot_mem.len() >= 32u64 { (mot_mem.len() - 28u64) / 4u64 } else { 0u64 }
+        for wi in 0u64..scan_words {
+            let off = wi * 4u64
+            let px = w12c4_read_f32_le(mot_mem.view_of(), off)
+            let py = w12c4_read_f32_le(mot_mem.view_of(), off + 4u64)
+            let pz = w12c4_read_f32_le(mot_mem.view_of(), off + 8u64)
+            let pw = w12c4_read_f32_le(mot_mem.view_of(), off + 12u64)
+            let nx = w12c4_read_f32_le(mot_mem.view_of(), off + 16u64)
+            let ny = w12c4_read_f32_le(mot_mem.view_of(), off + 20u64)
+            let nz = w12c4_read_f32_le(mot_mem.view_of(), off + 24u64)
+            let nw = w12c4_read_f32_le(mot_mem.view_of(), off + 28u64)
+            if std.f32.abs(px) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
+                && std.f32.abs(pz + 1.0f32) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
+                && std.f32.abs(nx) < 1.0e-5f32 && std.f32.abs(ny) < 1.0e-5f32
+                && std.f32.abs(nz + 1.0f32) < 1.0e-5f32 && std.f32.abs(nw - 1.0f32) < 1.0e-5f32
+            {
+                found_90y = true
+                break
+            }
+        }
+        assert found_90y
+
+        // Now rotate live actor to 180 deg around Y with scale [2, 1, 2] -> local (+1,0,0) becomes world (-2, 0, 0)!
+        let q_180y = pe_math.Quat.from_rotation_y(3.141592653589793f32)
+        if a.poses.ref_of("hero") is .Some(who) {
+            let _ = a.poses.edit(who, { mut pose: world.ActorPose =>
+                pose.at.rotation = [q_180y.x, q_180y.y, q_180y.z, q_180y.w]
+                pose.at.scale = [2.0f32, 1.0f32, 2.0f32]
+            })
+        }
+        stage[0u64].sync_tick(a, 1u32, true)
+        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        assert stage[0u64].ml_deformer_updates() == 2u64
+        let (mot_mem2, _) = w12c4_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
+        let found_180y_scaled = false
+        let scan_words2 = if mot_mem2.len() >= 16u64 { (mot_mem2.len() - 12u64) / 4u64 } else { 0u64 }
+        for wi in 0u64..scan_words2 {
+            let off = wi * 4u64
+            let px = w12c4_read_f32_le(mot_mem2.view_of(), off)
+            let py = w12c4_read_f32_le(mot_mem2.view_of(), off + 4u64)
+            let pz = w12c4_read_f32_le(mot_mem2.view_of(), off + 8u64)
+            let pw = w12c4_read_f32_le(mot_mem2.view_of(), off + 12u64)
+            if std.f32.abs(px + 2.0f32) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
+                && std.f32.abs(pz) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
+            {
+                found_180y_scaled = true
+                break
+            }
+        }
+        assert found_180y_scaled
     }
 }
