@@ -178,12 +178,16 @@ test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail
         assert journal.keep_run(run, 1u64, "{}", .None, t0 + 2_000_000_000u64, false)
         assert journal.ring.len() == 1u64 && journal.tick == 20u32
 
-        // Inject input, advance 25 more ticks -> stretch #2 + periodic sidecar `.state` after 65 seconds
+        // Snapshot work can extend the interval beyond one minute. Use
+        // the scheduled instant so a busy host also saves tick 45.
+        let checkpoint_ns = journal.state_due_ns
+        assert checkpoint_ns >= t0 + 2_000_000_000u64 + JOURNAL_STATE_NS
         assert run.issue(world.Command.input("move-1", 21u32, 0u8, "{\"move_x\":0.5}")) is .Ok(21u32)
         assert run.step_n(25u32) is .Ok(45u32)
         let crash_digest = run.digest()
-        assert journal.keep_run(run, 2u64, "{\"eye\":[0,4,7]}", .None, t0 + 65_000_000_000u64, false)
+        assert journal.keep_run(run, 2u64, "{\"eye\":[0,4,7]}", .None, checkpoint_ns, false)
         assert journal.ring.len() == 2u64 && journal.tick == 45u32
+        assert journal.states_written == 2u64 && journal.last_state_tick == 45u32
 
         // Simulate abrupt crash mid-write by appending a truncated JSON line to the journal file!
         let existing = std.sys.Fs.read_text(saves.journal_path()) catch { _ => "" }
@@ -193,7 +197,7 @@ test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail
 
         // Restart with a fresh `Saves` & `CrashJournal` -> `take` recovers tick 45 + moves sidecar!
         let saves2 = Saves.new("first-game", "build-j", run.simulation, SaveFolder.new(data))
-        let journal2 = CrashJournal.new(saves2.journal_path(), "build-j", t0 + 70_000_000_000u64)
+        let journal2 = CrashJournal.new(saves2.journal_path(), "build-j", checkpoint_ns + 5_000_000_000u64)
         assert journal2.take(mut saves2)
         let .Some(rec) = saves2.recovery() else { assert false; return }
         assert rec.item.played.tick == 45u64
@@ -208,8 +212,8 @@ test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail
         assert loaded.sidecar_verified
 
         // Clean `end` removes journal files cleanly
-        let _ = journal2.keep_run(run2, 3u64, "{}", .None, t0 + 75_000_000_000u64, true)
-        journal2.end(.None, t0 + 76_000_000_000u64)
+        let _ = journal2.keep_run(run2, 3u64, "{}", .None, checkpoint_ns + 10_000_000_000u64, true)
+        journal2.end(.None, checkpoint_ns + 11_000_000_000u64)
         assert !(std.sys.Fs.exists(saves2.journal_path()) catch { _ => false })
         let _ = try std.sys.Fs.remove_tree(data)
     }

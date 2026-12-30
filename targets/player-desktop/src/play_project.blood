@@ -3633,35 +3633,39 @@ pub fn PlaySession.load_recovery(
 /// `GameLibrary`) from tick 0 cleanly.
 pub fn PlaySession.restart_run(mut s: PlaySession, initial: world.Project, now_ns: u64) needs { std.sys.Fs } {
     let seed = initial.game.seed
-    if s.run is .Some(r) && r.template() is .Some(project) { seed = project.game.seed }
+    if s.run is .Some(r) && r.template is .Some(project) { seed = project.game.seed }
     if s.restart_with(initial,seed,0u8,now_ns) is .Err(why) { s.ui.notice=why }
 }
 
+/// The live template includes editor changes since opening this window.
+/// Renderers can borrow it. Run.template() would clone the entire project.
+fn PlaySession.launch_template(s: PlaySession, initial: world.Project) -> view world.Project {
+    if s.run is .Some(live) && live.template is .Some(latest) { return latest }
+    initial
+}
+
 fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u32, seat: u8, now_ns: u64, level: str = "") -> Result<(),str> needs { std.sys.Fs } {
-    // The window was created with the opening project. An editor may have
-    // installed different rules, behaviors or authored places since then.
-    let project = match s.run {
-        .Some(live) => match live.template() {
-            .Some(latest) => latest.clone_project()
-            .None => initial.clone_project()
-        }
-        .None => initial.clone_project()
-    }
+    // One private copy keeps the old run intact until the launch succeeds.
+    let project = s.launch_template(initial).clone_project()
     if !level.is_empty() { project.select_opening_level(level)? }
     let script_src = session_load_script_source(s.root, s.build, project)
     let mod_new = world.VenomScriptModule.for_script(script_src, project.game.rules)
-    let fresh = match move world.Run.start_with(project.clone_project(),script_src,move mod_new,pe_stock.DesktopPluginSet.new(),seed) {
+    let fresh = match move world.Run.start_with_owned(move project,script_src,move mod_new,pe_stock.DesktopPluginSet.new(),seed) {
         .Ok(r) => move r
         .Err(issues) => return .Err(std.text.join(issue_lines(issues),"; "))
     }
-    let tiles = desktop_navigation(s.root, project)?
+    let tiles = match fresh.template {
+        .Some(current) => desktop_navigation(s.root, current)?
+        .None => return .Err("The new run has no project")
+    }
     if !tiles.is_empty() { let _ = fresh.install_navigation(tiles.view_of()) }
     fresh.state.player = seat
     fresh.initial.player = seat
     if !s.compiled.is_empty() {
+        let .Some(current) = fresh.template else { return .Err("The new run has no project") }
         let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(fresh.plugins)
         let program = s.compiled[0u64].module.run.program.worker_program()?
-        let module = world.CompiledProgramModule.start<DesktopProgram>(project,move program,move methods,seed)?
+        let module = world.CompiledProgramModule.start<DesktopProgram>(current,move program,move methods,seed)?
         if pe_linked.publish_opening(mut fresh,module) is .Err(why) { module.close(); return .Err(why) }
         let save = module.saved_state()
         fresh.simulation = s.compiled[0u64].simulation.clone()
@@ -4103,7 +4107,7 @@ priv fn LiveWindowPicture.select_resident(
     let .Some(card) = g.pools.card else { return false }
     if card.kind != .Discrete || card.available_bytes() is .None { return false }
     let .Some(r) = s.run else { return false }
-    let .Some(project) = r.template() else { return false }
+    let .Some(project) = r.template else { return false }
     let .Some(play) = project.game.play else { return false }
     let .Some(plan) = play.levels else { return false }
     if plan.streamed || plan.scenes.len() != 2u64 || !project.game.videos.is_empty() { return false }
@@ -4503,13 +4507,7 @@ priv fn LiveWindowPicture.reload_live(
             LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted,plugins_opt)?
         }
         .None => {
-            let proj = match session.run {
-                .Some(r) => match r.template() {
-                    .Some(tp) => tp.clone_project()
-                    .None => project.clone_project()
-                }
-                .None => project.clone_project()
-            }
+            let proj = session.launch_template(project)
             LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted,session.ui.surface.package.config.plane is .Some(_),plugins_opt)?
         }
     }
@@ -5444,10 +5442,7 @@ needs {
                 let saved_pretend = shown.pools.pretend_mib
                 let saved_limit = shown.pools.frame_limit_hz
                 let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
-                let active_proj_op = match session.run {
-                    .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
-                    .None => project.clone_project()
-                }
+                let active_proj_op = session.launch_template(project)
                 let plugins_op: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
                 match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op) {
                     .Ok(rebuilt) => {
@@ -5602,10 +5597,7 @@ needs {
                 let saved_pretend = shown.pools.pretend_mib
                 let saved_limit = shown.pools.frame_limit_hz
                 let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
-                let active_proj_lvl = match session.run {
-                    .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
-                    .None => project.clone_project()
-                }
+                let active_proj_lvl = session.launch_template(project)
                 let plugins_lvl: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
                 match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_lvl) {
                     .Ok(rebuilt) => {
