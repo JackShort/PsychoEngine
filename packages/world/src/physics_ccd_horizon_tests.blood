@@ -1,0 +1,103 @@
+namespace world
+
+priv fn ccd_line_box(speed: f32) -> Body {
+    let box = Body.default()
+    box.kind = .Dynamic
+    box.ccd = true
+    box.lock_rotation = true
+    box.shape = .Box { half_extents: [0.1f32, 0.1f32, 0.1f32] }
+    box.restitution = 1.0f32
+    box.velocity = [speed, 0.0f32, 0.0f32]
+    box
+}
+
+priv fn ccd_line_post() -> Body {
+    let post = Body.default()
+    post.kind = .Static
+    post.restitution = 1.0f32
+    post.shape = .Cylinder {
+        radius: 0.2f32, half_height: 0.75f32, center: [0.0f32, 0.0f32, 0.0f32], axis: UPWARD_AXIS
+    }
+    post
+}
+
+test "CCD bounds a delayed cylinder cast by its own island, independent of earlier hits elsewhere" {
+    let checked = std.sync.SimPool.with_threads<u64>(1u64, || -> u64 {
+        let terrain = Terrain.default()
+        terrain.form = .Void
+        let w = Physics.default()
+        w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let post = ccd_line_post()
+        let first = ccd_line_box(240.0f32)
+        first.shape = .Sphere { radius: 0.1f32 }
+        assert w.insert("lead", first, [0.0f32, 0.0f32, -3.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert w.insert("near", post, [0.4f32, 0.0f32, -3.0f32], IDENTITY_QUAT) is .Ok(_)
+
+        // Dense enough to use the scalar scheduling path, with no links
+        // between lanes. Every box must hit its own obstacle much later.
+        let box = ccd_line_box(240.0f32)
+        let z = 0.0f32
+        for i in 0u64..20u64 {
+            assert w.insert("box_$i", box, [0.0f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("post_$i", post, [0.9f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            z += 3.0f32
+        }
+        assert w.step(terrain, 0.0f32) is .Ok(_)
+        let hits = 0u64
+        for i in 0u64..20u64 {
+            let .Some(after) = w.pose("box_$i") else { return hits }
+            assert after.velocity[0u64] < -230.0f32
+            assert after.translation[0u64] < -2.7f32
+            hits += 1u64
+        }
+        hits
+    })
+    assert checked == 20u64
+}
+
+test "CCD lets a nearer kinematic cylinder win and preserves sensor occlusion" {
+    let checked = std.sync.SimPool.with_threads<u64>(1u64, || -> u64 {
+        let terrain = Terrain.default()
+        terrain.form = .Void
+        let w = Physics.default()
+        w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let box = ccd_line_box(240.0f32)
+        let post = ccd_line_post()
+        post.kind = .Kinematic
+        let flat = Body.default()
+        flat.kind = .Static
+        flat.shape = .Box { half_extents: [0.02f32, 0.5f32, 0.5f32] }
+        flat.restitution = 1.0f32
+        let sensor = Body.default()
+        sensor.kind = .Static
+        sensor.sensor = true
+        sensor.shape = .Box { half_extents: [0.01f32, 0.5f32, 0.5f32] }
+        let z = 0.0f32
+        for i in 0u64..18u64 {
+            assert w.insert("box_$i", box, [0.0f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("post_$i", post, [0.7f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("flat_$i", flat, [1.1f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("early_$i", sensor, [0.22f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            assert w.insert("late_$i", sensor, [0.95f32, 0.0f32, z], IDENTITY_QUAT) is .Ok(_)
+            z += 3.0f32
+        }
+        assert w.step(terrain, 0.0f32) is .Ok(_)
+        let hits = 0u64
+        for i in 0u64..18u64 {
+            let .Some(after) = w.pose("box_$i") else { return hits }
+            assert after.velocity[0u64] < -230.0f32
+            assert after.translation[0u64] < -3.1f32
+            let passed = false
+            for hit in w.events {
+                if hit.a == "box_$i" || hit.b == "box_$i" {
+                    if hit.a == "early_$i" || hit.b == "early_$i" { passed = true }
+                    assert hit.a != "late_$i" && hit.b != "late_$i"
+                }
+            }
+            assert passed
+            hits += 1u64
+        }
+        hits
+    })
+    assert checked == 18u64
+}

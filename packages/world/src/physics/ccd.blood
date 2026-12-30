@@ -867,7 +867,8 @@ pub fn needs_bullet_toi(
 
 @derive(Copy)
 priv struct InitialHit {
-    pair: BodyPair
+    // Index the immutable broad-phase list for both identity and tie order.
+    ordinal: u64
     cast: CastHit
     sensor: bool
     passthrough: bool
@@ -877,6 +878,7 @@ priv struct CcdIsland {
     members: Vec<u64>
     links: Vec<u64>
     init_fraction: f64
+    init_ordinal: u64
     init_witness: Option<(BodyPair, Feature)>
     init_passthroughs: Vec<(BodyPair, CastHit, bool)>
     any_ccd: bool
@@ -993,6 +995,65 @@ priv fn ccd_lookup(
     } else {
         cache.get(base_bodies, idx)
     }
+}
+
+/// A solid cast from a dynamic box into a fixed or kinematic hull cannot
+/// connect two dynamic islands. Delay these costly casts until other solids
+/// establish a time bound. Keep all sensor and inter-island pairs in order.
+@deterministic
+priv fn ccd_late_solid(entries: [std.Cow<BodyEntry>], bodies: [Rigid], pair: BodyPair) -> bool {
+    if pair.b + 1u64 == bodies.len() || bodies[pair.a].sensor || bodies[pair.b].sensor {
+        return false
+    }
+    let moving_a = bodies[pair.a].is_dynamic()
+    if moving_a == bodies[pair.b].is_dynamic() { return false }
+    let moving = if moving_a { pair.a } else { pair.b }
+    let obstacle = if moving_a { pair.b } else { pair.a }
+    let body_entry: view BodyEntry = entries[bodies[moving].entry_idx.to_u64()].view()
+    let body: view Body = body_entry.body.view()
+    if !(body.shape is .Box { .. }) { return false }
+    let other: view BodyEntry = entries[bodies[obstacle].entry_idx.to_u64()].view()
+    let built: view Built = other.built.view()
+    built is .Hulls { .. }
+}
+
+/// Return original ordinals in execution order. An empty vector means
+/// identity. Keep the source list intact for exact-time witness selection.
+@deterministic
+priv fn ccd_schedule(
+    entries: [std.Cow<BodyEntry>], bodies: [Rigid], pairs: [BodyPair],
+) -> (Vec<u64>, u64) {
+    let count = pairs.len()
+    if count < CCD_CAST_PARALLEL_THRESHOLD { return (Vec.new<u64>(), count) }
+    // Leave ordinary broad phases on the original span. Allocate the
+    // permutation only when an eligible cast actually needs deferring.
+    let front = 0u64
+    while front < count && !ccd_late_solid(entries, bodies, pairs[front]) { front += 1u64 }
+    if front == count { return (Vec.new<u64>(), count) }
+    let order = Vec.filled<u64>(count, 0u64)
+    for k in 0u64..front { order[k] = k }
+    let back = count - 1u64
+    order[back] = front
+    let rest = front + 1u64
+    for k in rest..count {
+        if ccd_late_solid(entries, bodies, pairs[k]) {
+            back -= 1u64
+            order[back] = k
+        } else {
+            order[front] = k
+            front += 1u64
+        }
+    }
+    (move order, front)
+}
+
+/// Keep the first hit at a strictly smaller fraction. Use the
+/// original candidate ordinal only on exact equality. The initial ordinal
+/// is zero so a hit at the untouched 1.0 limit still supplies no witness.
+@deterministic
+@inline
+priv fn ccd_precedes(fraction: f64, ordinal: u64, best: f64, first: u64) -> bool {
+    fraction < best || (fraction == best && ordinal < first)
 }
 
 @deterministic
@@ -1508,12 +1569,17 @@ priv fn advance_island(
                     if body_island[pair.a] != island_id { cache.ensure(entries, base_bodies, pair.a)? }
                     if pair.b != terrain_idx && body_island[pair.b] != island_id { cache.ensure(entries, base_bodies, pair.b)? }
                 }
+                let (order, _) = if config.plane is .None {
+                    ccd_schedule(entries, base_bodies, local_cands.view_of())
+                } else { (Vec.new<u64>(), local_cands.len()) }
+                let first_ordinal = 0u64
                 let local_pt = Vec.new<(BodyPair, CastHit, bool)>()
                 let has_out = false
                 let best_out_frac = 2.0
                 let best_out_pair = BodyPair { a: 0u64, b: 0u64 }
                 for k in 0u64..local_cands.len() {
-                    let pair = local_cands[k]
+                    let ordinal = if order.is_empty() { k } else { order[k] }
+                    let pair = local_cands[ordinal]
                     let is_terrain = pair.b == terrain_idx
                     let a = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache)
                     let b = if is_terrain { base_bodies[terrain_idx].clone_rigid() } else { ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members.view_of(), base_bodies, cache) }
@@ -1558,8 +1624,9 @@ priv fn advance_island(
                                 best_out_frac = hit.fraction
                                 best_out_pair = pair
                             }
-                        } else if hit.fraction < local_fraction {
+                        } else if ccd_precedes(hit.fraction, ordinal, local_fraction, first_ordinal) {
                             local_fraction = hit.fraction
+                            first_ordinal = ordinal
                             winner = .Some((pair, hit.feature))
                         }
                     }
@@ -1637,6 +1704,37 @@ priv fn ccd_unite_dyn(mut parent: [u64], i: u64, j: u64) {
     let a = uf_root(mut parent, i)
     let b = uf_root(mut parent, j)
     if a < b { parent[b] = a } else { parent[a] = b }
+}
+
+/// Dynamic connectivity is independent of solid hits against immovable
+/// obstacles. Compute it once, either before the deferred casts or in phase B.
+priv fn ccd_hit_roots(base_bodies: [Rigid], links: [LinkItem], candidates: [BodyPair], solid_hits: [InitialHit]) -> Vec<u64> {
+    let n = base_bodies.len()
+    let parent = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { parent.push(i) }
+
+    for li in 0u64..links.len() {
+        let lk = links[li]
+        if base_bodies[lk.a].enabled && base_bodies[lk.b].enabled && base_bodies[lk.a].is_dynamic() && base_bodies[lk.b].is_dynamic() {
+            ccd_unite_dyn(mut parent.slice_mut(0u64, n), lk.a, lk.b)
+        }
+    }
+    for i in 0u64..n {
+        if base_bodies[i].enabled && base_bodies[i].is_dynamic() {
+            if base_bodies[i].frame is .Some(fi) {
+                if base_bodies[fi].enabled && base_bodies[fi].is_dynamic() {
+                    ccd_unite_dyn(mut parent.slice_mut(0u64, n), i, fi)
+                }
+            }
+        }
+    }
+    for k in 0u64..solid_hits.len() {
+        let p = candidates[solid_hits[k].ordinal]
+        let di = base_bodies[p.a].is_dynamic()
+        let dj = base_bodies[p.b].is_dynamic()
+        if di && dj { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
+    }
+    parent
 }
 
 /// Advance all bodies across substep `rules.h` with Box3D-style per-island bullet TOI.
@@ -1729,6 +1827,7 @@ pub fn travel_islands(
 
     let solid_hits = Vec.new<InitialHit>()
     let passthrough_hits = Vec.new<InitialHit>()
+    let parent = Vec.new<u64>()
     let nc = candidates.len()
     let threads = std.sync.SimPool.configured_threads()
     let pl = w.config.plane
@@ -1749,7 +1848,7 @@ pub fn travel_islands(
                     if h.fraction > 1.0e-10 {
                         let sensor = a.sensor || b.sensor
                         let pt = sensor || (!a.is_dynamic() && !b.is_dynamic())
-                        chunk[k] = .Some(InitialHit { pair, cast: h, sensor, passthrough: pt })
+                        chunk[k] = .Some(InitialHit { ordinal: ci * share + k, cast: h, sensor, passthrough: pt })
                     }
                 }
             }
@@ -1760,16 +1859,40 @@ pub fn travel_islands(
             }
         }
     } else {
+        let (order, split) = if pl is .None {
+            ccd_schedule(ev, bodies, candidates.view_of())
+        } else { (Vec.new<u64>(), nc) }
+        let earliest = Vec.new<f64>()
         for k in 0u64..nc {
-            let pair = candidates[k]
+            let ordinal = if order.is_empty() { k } else { order[k] }
+            let pair = candidates[ordinal]
             let a = bodies[pair.a]
             let b = bodies[pair.b]
             if dvec3_eq(a.v, b.v) && dvec3_is_zero(a.w) && dvec3_is_zero(b.w) { continue }
-            if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl) is .Some(h) {
+            // Every hit joining two dynamic bodies has already run at full
+            // extent. A later one-dynamic solid only matters through this
+            // component's earliest impact, even after a subsequent merge.
+            if k >= split && parent.is_empty() && !solid_hits.is_empty() {
+                parent = ccd_hit_roots(bodies, links, candidates.view_of(), solid_hits.view_of())
+                for _ in 0u64..n { earliest.push(1.0) }
+                for h in 0u64..solid_hits.len() {
+                    let p = candidates[solid_hits[h].ordinal]
+                    let m = if bodies[p.a].is_dynamic() { p.a } else { p.b }
+                    let root = uf_root(mut parent.slice_mut(0u64, n), m)
+                    earliest[root] = pe_math.f64_min(earliest[root], solid_hits[h].cast.fraction)
+                }
+            }
+            let root = if k >= split && !parent.is_empty() {
+                let m = if a.is_dynamic() { pair.a } else { pair.b }
+                uf_root(mut parent.slice_mut(0u64, n), m)
+            } else { n }
+            let limit = if root < n { pe_math.f64_min(1.0, earliest[root] + 1.0e-10) } else { 1.0 }
+            if ccd_cast_pair(ev, a, b, pair.b == end, terrain, dt, pl, .None, limit) is .Some(h) {
                 if h.fraction > 1.0e-10 {
+                    if root < n { earliest[root] = pe_math.f64_min(earliest[root], h.fraction) }
                     let sensor = a.sensor || b.sensor
                     let pt = sensor || (!a.is_dynamic() && !b.is_dynamic())
-                    let ih = InitialHit { pair, cast: h, sensor, passthrough: pt }
+                    let ih = InitialHit { ordinal, cast: h, sensor, passthrough: pt }
                     if pt { passthrough_hits.push(ih) } else { solid_hits.push(ih) }
                 }
             }
@@ -1779,9 +1902,10 @@ pub fn travel_islands(
     if solid_hits.is_empty() {
         for k in 0u64..passthrough_hits.len() {
             let h = passthrough_hits[k]
-            let (vn, vt) = relative_speeds(bodies[h.pair.a], bodies[h.pair.b], h.cast.contact)
+            let pair = candidates[h.ordinal]
+            let (vn, vt) = relative_speeds(bodies[pair.a], bodies[pair.b], h.cast.contact)
             substep_unseen.push(ObsRec {
-                pair: h.pair, contact: h.cast.contact, feature: h.cast.feature, sensor: h.sensor,
+                pair, contact: h.cast.contact, feature: h.cast.feature, sensor: h.sensor,
                 impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
             })
         }
@@ -1792,36 +1916,17 @@ pub fn travel_islands(
     // Phase B: dynamic-only Union-Find sub-island partitioning
     let base_bodies = Vec.with_capacity<Rigid>(n)
     for i in 0u64..n { base_bodies.push(bodies[i].clone_rigid()) }
-    let parent = Vec.with_capacity<u64>(n)
+    if parent.is_empty() { parent = ccd_hit_roots(base_bodies.view_of(), links, candidates.view_of(), solid_hits.view_of()) }
     let in_ccd = Vec.with_capacity<bool>(n)
-    for i in 0u64..n { parent.push(i); in_ccd.push(false) }
-
-    for li in 0u64..links.len() {
-        let lk = links[li]
-        if base_bodies[lk.a].enabled && base_bodies[lk.b].enabled && base_bodies[lk.a].is_dynamic() && base_bodies[lk.b].is_dynamic() {
-            ccd_unite_dyn(mut parent.slice_mut(0u64, n), lk.a, lk.b)
-        }
-    }
-    for i in 0u64..n {
-        if base_bodies[i].enabled && base_bodies[i].is_dynamic() {
-            if base_bodies[i].frame is .Some(fi) {
-                if base_bodies[fi].enabled && base_bodies[fi].is_dynamic() {
-                    ccd_unite_dyn(mut parent.slice_mut(0u64, n), i, fi)
-                }
-            }
-        }
-    }
+    for _ in 0u64..n { in_ccd.push(false) }
     for k in 0u64..solid_hits.len() {
-        let p = solid_hits[k].pair
-        let di = base_bodies[p.a].is_dynamic()
-        let dj = base_bodies[p.b].is_dynamic()
-        if di { in_ccd[p.a] = true }
-        if dj { in_ccd[p.b] = true }
-        if di && dj { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
+        let p = candidates[solid_hits[k].ordinal]
+        if base_bodies[p.a].is_dynamic() { in_ccd[p.a] = true }
+        if base_bodies[p.b].is_dynamic() { in_ccd[p.b] = true }
     }
     ccd_propagate(base_bodies.view_of(), mut parent.slice_mut(0u64, n), mut in_ccd.slice_mut(0u64, n))
     for k in 0u64..passthrough_hits.len() {
-        let p = passthrough_hits[k].pair
+        let p = candidates[passthrough_hits[k].ordinal]
         if in_ccd[p.a] && in_ccd[p.b] { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
     }
 
@@ -1843,7 +1948,7 @@ pub fn travel_islands(
                 root_to_island[r] = nid
                 islands.push(CcdIsland {
                     members: Vec.new<u64>(), links: Vec.new<u64>(),
-                    init_fraction: 1.0, init_witness: .None, init_passthroughs: Vec.new<(BodyPair, CastHit, bool)>(), any_ccd: false,
+                    init_fraction: 1.0, init_ordinal: 0u64, init_witness: .None, init_passthroughs: Vec.new<(BodyPair, CastHit, bool)>(), any_ccd: false,
                 })
                 nid
             } else {
@@ -1861,16 +1966,21 @@ pub fn travel_islands(
         }
         for k in 0u64..solid_hits.len() {
             let h = solid_hits[k]
-            let id = if body_island[h.pair.a] != NONE_U32 { body_island[h.pair.a] } else { body_island[h.pair.b] }
-            if id != NONE_U32 && h.cast.fraction < islands[id.to_u64()].init_fraction {
+            let pair = candidates[h.ordinal]
+            let id = if body_island[pair.a] != NONE_U32 { body_island[pair.a] } else { body_island[pair.b] }
+            if id != NONE_U32 && ccd_precedes(
+                h.cast.fraction, h.ordinal, islands[id.to_u64()].init_fraction, islands[id.to_u64()].init_ordinal,
+            ) {
                 islands[id.to_u64()].init_fraction = h.cast.fraction
-                islands[id.to_u64()].init_witness = .Some((h.pair, h.cast.feature))
+                islands[id.to_u64()].init_ordinal = h.ordinal
+                islands[id.to_u64()].init_witness = .Some((pair, h.cast.feature))
             }
         }
         for k in 0u64..passthrough_hits.len() {
             let h = passthrough_hits[k]
-            let id = if body_island[h.pair.a] != NONE_U32 { body_island[h.pair.a] } else { body_island[h.pair.b] }
-            if id != NONE_U32 { islands[id.to_u64()].init_passthroughs.push((h.pair, h.cast, h.sensor)) }
+            let pair = candidates[h.ordinal]
+            let id = if body_island[pair.a] != NONE_U32 { body_island[pair.a] } else { body_island[pair.b] }
+            if id != NONE_U32 { islands[id.to_u64()].init_passthroughs.push((pair, h.cast, h.sensor)) }
         }
 
         let allow_escalate = round < MAX_ESCALATION_ROUNDS
@@ -1956,7 +2066,7 @@ pub fn travel_islands(
         }
         ccd_propagate(base_bodies.view_of(), mut parent.slice_mut(0u64, n), mut in_ccd.slice_mut(0u64, n))
         for k in 0u64..passthrough_hits.len() {
-            let p = passthrough_hits[k].pair
+            let p = candidates[passthrough_hits[k].ordinal]
             if in_ccd[p.a] && in_ccd[p.b] { ccd_unite_dyn(mut parent.slice_mut(0u64, n), p.a, p.b) }
         }
     }
@@ -1980,10 +2090,11 @@ pub fn travel_islands(
 
     for k in 0u64..passthrough_hits.len() {
         let h = passthrough_hits[k]
-        if final_body_island[h.pair.a] == NONE_U32 && final_body_island[h.pair.b] == NONE_U32 {
-            let (vn, vt) = relative_speeds(bodies[h.pair.a], bodies[h.pair.b], h.cast.contact)
+        let pair = candidates[h.ordinal]
+        if final_body_island[pair.a] == NONE_U32 && final_body_island[pair.b] == NONE_U32 {
+            let (vn, vt) = relative_speeds(bodies[pair.a], bodies[pair.b], h.cast.contact)
             substep_unseen.push(ObsRec {
-                pair: h.pair, contact: h.cast.contact, feature: h.cast.feature, sensor: h.sensor,
+                pair, contact: h.cast.contact, feature: h.cast.feature, sensor: h.sensor,
                 impulse: 0.0, tangent_impulse: 0.0, closing_speed: vn, tangent_speed: vt,
             })
         }
@@ -2035,4 +2146,18 @@ pub fn travel_islands(
         }
     }
     .Ok(true)
+}
+
+test "CCD keeps the original swept witness at exact ties and never rounds near ties together" {
+    let t = 0.5f64
+    let earlier = std.f64.from_bits(std.f64.to_bits(t) - 1u64)
+    let later = std.f64.from_bits(std.f64.to_bits(t) + 1u64)
+    assert !ccd_precedes(1.0, 1u64, 1.0, 0u64)
+    assert !ccd_precedes(1.0, 0u64, 1.0, 0u64)
+    assert ccd_precedes(t, 7u64, 1.0, 0u64)
+    assert ccd_precedes(t, 2u64, t, 7u64)
+    assert !ccd_precedes(t, 7u64, t, 2u64)
+    assert !ccd_precedes(t, 7u64, t, 7u64)
+    assert ccd_precedes(earlier, 7u64, t, 2u64)
+    assert !ccd_precedes(later, 2u64, t, 7u64)
 }
