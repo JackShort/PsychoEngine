@@ -662,46 +662,45 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    let inv=1./max(.0001,along_n.w);
    return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
 }
-// Light past the wide grid, about two directions: that of the probes at its
-// edge, which stand in the open or on the ground. They stand too far away to
-// test what they see from there. Where they are all inside a mountain, the
-// probes one step towards the camera answer, as the air there is open.
+// How much each side of the wide grid, +x, -x, +z and -z, lends to a place past
+// it. From where the grid begins to fade only the sides that the place lies
+// towards count, and over its middle all four alike.
+fn far_sides(at:vec2f)->vec4f{
+   let u=at/max(1.,length(at));
+   let q=u*u;
+   let ahead=select(vec2f(0.),q,u>vec2f(0.));
+   return vec4f(ahead.x,q.x-ahead.x,ahead.y,q.y-ahead.y)+max(0.,.9999-q.x-q.y)*.25;
+}
+// Light past the wide grid, about two directions: the mean of the probes along
+// its sides, which `far_light` in probes.wgsl keeps behind the last probe. The
+// nearest probe alone would hand the light of one flash or of one dark yard to
+// all the ground beyond it. Match far_fill in far_field.wgsl.
 struct LightEdge{n:vec3f,r:vec3f}
 fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
    let v=grid_view(2u);
+   var along_n=vec4f(0.);
+   var along_r=vec3f(0.);
    if v.ready{
-      let half=(.5*(vec3f(v.dims.xyz)-1.)-vec3f(1.,.75,1.))*v.spacing;
-      let centre=f.grid_reach[2].xyz;
-      let out=p-centre;
-      let fit=half/max(abs(out),vec3f(.001));
-      let step=min(1.,min(fit.x,min(fit.y,fit.z)))-v.spacing.x/max(.001,length(out));
+      let reach=f.grid_reach[2];
+      let half=(.5*(vec2f(v.dims.xz)-1.)-1.-reach.w)*v.spacing.xz;
+      let sides=far_sides((p.xz-reach.xz)/half);
       let bal_n=balance_share(n);
       let bal_r=balance_share(r);
-      let first=v.first;let dx=v.dims.x;let dz=v.dims.z;
-      for(var i=0u;i<2u;i++){
-         let c=grid_corners(centre+select(clamp(out,-half,half),out*max(0.,step),i>0u),v);
-         var along_n=vec4f(0.);
-         var along_r=vec3f(0.);
-         for(var j=0u;j<8u;j++){
-            let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
-            let t=select(1.-c.w,c.w,k);
-            let sp=t.x*t.y*t.z;
-            if sp<=0.{continue;}
-            let slot=select(c.lo,c.hi,k);
-            let idx=first+slot.x+dx*(slot.z+slot.y*dz);
-            let pos_w=field[idx].pos.w;
-            if (pos_w&1u)==0u{continue;}
-            let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
-            along_n+=vec4f(gp.n*sp,sp);
-            along_r+=gp.r*sp;
-         }
-         if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
+      for(var i=0u;i<4u;i++){
+         if sides[i]<=0.{continue;}
+         let idx=v.first+v.dims.w+i;
+         let pos_w=field[idx].pos.w;
+         if (pos_w&1u)==0u{continue;}
+         let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
+         along_n+=vec4f(gp.n*sides[i],sides[i]);
+         along_r+=gp.r*sides[i];
       }
    }
+   if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
    return LightEdge(environment_diffuse(n),environment_diffuse(r));
 }
 // Fine, coarse and wide probes in turn, each as far as it reaches, then the
-// edge of the wide ones. Most points read one level. A point whose fine probes are
+// mean along the edge of the wide ones. Most points read one level. A point whose fine probes are
 // all buried or hidden takes the next level, which keeps its confidence. The
 // wide probes stand so far apart that a cellar can lie between them, all of
 // them outside. There the coarse probes that see the point answer, even at

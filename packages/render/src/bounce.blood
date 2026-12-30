@@ -9,6 +9,9 @@ namespace pe_render
 pub const PROBE_LANES: u32 = 16u32
 /// Of one record, see `Probe` in light.wgsl
 pub const PROBE_BYTES: u64 = 64u64
+/// Records behind the last probe, with the light past each side of the wide grid. `probes.wgsl` has
+/// the same number.
+pub const FAR_SIDES: u32 = 4u32
 
 pub struct Bounce {
     /// What the frame reads
@@ -35,6 +38,9 @@ pub struct Bounce {
     classifier: Option<pe_gpu_abi.ComputePipeline> = .None
     classifier_group: Option<pe_gpu_abi.BindGroup> = .None
     update: pe_gpu_abi.ComputePipeline
+    /// Takes the means that light everything past the wide grid
+    far: pe_gpu_abi.ComputePipeline
+    far_group: Option<pe_gpu_abi.BindGroup> = .None
     carry: pe_gpu_abi.ComputePipeline
     carry_group: pe_gpu_abi.BindGroup
     moved: pe_gpu_abi.Buffer
@@ -43,7 +49,7 @@ pub struct Bounce {
 /// `count` probes, `side` and `layers` of the cube maps, and the rows of traced triangles in words.
 pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8]) -> Bounce fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let kept = gpu.BUF_STORAGE | gpu.BUF_COPY_DST
-    let size = count.to_u64() * PROBE_BYTES
+    let size = (count + FAR_SIDES).to_u64() * PROBE_BYTES
     let probes = k.buffer(.Rest, "irradiance", size, kept | gpu.BUF_COPY_SRC)?
     let next = k.buffer(.Rest, "updated irradiance", size, kept | gpu.BUF_COPY_SRC)?
     let rows = k.buffer(.Rest, "occluder hierarchy and traced geometry", BOX_ROWS * 48u64 + traced.len(), kept)?
@@ -67,6 +73,7 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
         list: k.buffer(.Rest, "probes to update", (count.to_u64() + extra) * 4u64, kept)?
         volumes_out: k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
         update: k.dev.create_compute_pipeline(0u32, code, "update_probes", false)?
+        far: k.dev.create_compute_pipeline(0u32, code, "far_light", false)?
         carry_group: k.dev.create_bind_group(carry.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, probes), whole(1u32, next), whole(2u32, moved)])?
     }
 }
@@ -74,7 +81,7 @@ pub fn Bounce.new(mut k: Keeper, count: u32, side: u32, layers: u32, traced: [u8
 /// `scene` holds what the rays are lit with: the frame, lamps and shadow maps.
 pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     // The frame and box buffers stay in place across changes to the lighting bindings.
-    if (b.classifier_group is .None && b.classifier is .Some(_)) || b.rc_resolve_group is .None {
+    if (b.classifier_group is .None && b.classifier is .Some(_)) || b.rc_resolve_group is .None || b.far_group is .None {
         for entry in scene {
             if entry.binding == 0u32 {
                 if b.classifier_group is .None && b.classifier is .Some(classifier) {
@@ -82,6 +89,9 @@ pub fn Bounce.group(mut b: Bounce, mut d: pe_gpu_abi.GpuDevice, scene: [pe_gpu_a
                 }
                 if b.rc_resolve_group is .None {
                     b.rc_resolve_group = .Some(d.create_bind_group(b.rc_resolve.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(BIND_RADIANCE_CACHE, b.radiance_cache)])?)
+                }
+                if b.far_group is .None {
+                    b.far_group = .Some(d.create_bind_group(b.far.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [entry, whole(6u32, b.probes), whole(7u32, b.next)])?)
                 }
                 break
             }
@@ -122,5 +132,7 @@ pub fn Bounce.record(b: Bounce, mut e: pe_gpu_abi.CommandEncoder, group: pe_gpu_
     if (probes > 0u32 || texels > 0u32) && b.rc_resolve_group is .Some(rc_grp) {
         run_over(mut e, "radiance cache resolve", b.rc_resolve, rc_grp, (b.rc_cells + 63u32) / 64u32, 1u32)
     }
-    if probes > 0u32 { e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, b.count * PROBE_BYTES.to_u32()) }
+    if probes == 0u32 { return }
+    if b.far_group is .Some(reads) { run_over(mut e, "light past the probes", b.far, reads, FAR_SIDES, 1u32) }
+    e.copy_buffer_to_buffer(b.next, 0u32, b.probes, 0u32, (b.count + FAR_SIDES) * PROBE_BYTES.to_u32())
 }

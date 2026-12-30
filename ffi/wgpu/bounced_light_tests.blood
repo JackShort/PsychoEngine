@@ -1,22 +1,28 @@
 /// Bounced light in a whole picture, on the real card.
 namespace pe.ffi.wgpu
 
-/// How much redder than green the picture is where `at` lies in it.
-priv fn redness(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> f32 {
+/// The mean colour of a few pixels around where `at` lies in the picture, since each is dithered.
+priv fn colour_at(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> pe_math.Vec3 {
     let c = lens.sight().clip.mul_vec4(at.extend(1.0f32))
     let x = ((c.x / c.w * 0.5f32 + 0.5f32) * lens.width.to_f32()).to_u64()
     let y = ((0.5f32 - c.y / c.w * 0.5f32) * lens.height.to_f32()).to_u64()
-    let (red, green) = (0u32, 0u32)
-    // A few pixels around it, since each is dithered.
+    let sum = pe_math.Vec3.zero()
     for j in 0u64..5u64 {
         for i in 0u64..5u64 {
             let p = pixels[(y + j - 2u64) * lens.width.to_u64() + x + i - 2u64]
-            red += p & 255u32
-            green += p >> 8u32 & 255u32
+            sum = sum.add(pe_math.vec3((p & 255u32).to_f32(), (p >> 8u32 & 255u32).to_f32(), (p >> 16u32 & 255u32).to_f32()))
         }
     }
-    red.to_f32() / std.num.max(green, 1u32).to_f32()
+    sum.scale(0.04f32)
 }
+
+/// How much redder than green the picture is there.
+priv fn redness(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> f32 {
+    let c = colour_at(pixels, lens, at)
+    c.x / pe_math.f32_max(c.y, 0.04f32)
+}
+
+priv fn brightness(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> f32 { colour_at(pixels, lens, at).y }
 
 test "a red wall in the sun colours the floor beside it" {
     provide { WgpuRaw } {
@@ -55,6 +61,50 @@ test "a red wall in the sun colours the floor beside it" {
             p.bounce = 3u32
             let plain = drawn(ctx, mut k, mut painter, p, 24u32, false)
             assert redness(plain, lens, beside) < open * 1.03f32
+            WgpuRaw.clear_resources(ctx)
+        }
+    }
+}
+
+test "a flash at the edge of the grids does not light the country beyond" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (ground, scenery) = (art.Mesh.new(), art.Geometry.new())
+        ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(1600.0f32, 1.0f32, 1600.0f32), art.surface_mat(0x9a9a9au32, art.MAT_ROCK))
+        scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+        let lens = pe_render.Lens { eye: pe_math.Vec3.new(200.0f32, 420.0f32, 300.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 2000.0f32, width: 512u32, height: 256u32 }
+        let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let p = pe_render.Picture {
+            lens, sky: plain_sky(pe_math.Vec3.new(0.6f32, 0.8f32, 0.0f32)), scenery: move scenery, models: pe_render.Models.none(), absent: pe_render.FWD_ABSENT_ALL,
+            now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -9.0f32), fog: 0.0f32, land: gray, trail: gray, lake: gray },
+        }
+        let (inside, beyond) = (pe_math.Vec3.new(90.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(330.0f32, 0.0f32, 0.0f32))
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            p.tier = tier
+            p.lamps = []
+            let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            // Even ground looks alike inside the grids and past them, and nothing shows where they end.
+            let calm = drawn(ctx, mut k, mut painter, p, 60u32, false)
+            assert std.f32.abs(redness(calm, lens, beyond) - redness(calm, lens, inside)) < 0.02f32
+            let (near, far) = (brightness(calm, lens, pe_math.Vec3.new(240.0f32, 0.0f32, 0.0f32)), brightness(calm, lens, pe_math.Vec3.new(280.0f32, 0.0f32, 0.0f32)))
+            assert std.f32.abs(far - near) < near * 0.015f32
+            WgpuRaw.clear_resources(ctx)
+        }
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            p.tier = tier
+            // It reaches four probes of the wide grid, and shines on nothing past 260 m.
+            p.lamps = [pe_render.Lamp { id: "flash", light: art.RadianceLight {
+                pos_radius: [205.0f32, 6.0f32, 0.0f32, 55.0f32], color_watts: [1.0f32, 0.02f32, 0.02f32, 90000.0f32]
+                direction: [0.0f32; 4], cone: [0.0f32; 4]
+            }, shadow: .None }]
+            let k = pe_render.Keeper.new(lens.width, lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            let lit = drawn(ctx, mut k, mut painter, p, 40u32, false)
+            assert redness(lit, lens, pe_math.Vec3.new(205.0f32, 0.0f32, 12.0f32)) > 1.5f32
+            // Neither its color nor the lack of it shows out there.
+            assert std.f32.abs(redness(lit, lens, beyond) - 1.0f32) < 0.04f32
             WgpuRaw.clear_resources(ctx)
         }
     }

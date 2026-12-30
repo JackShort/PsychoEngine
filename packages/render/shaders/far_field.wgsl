@@ -314,56 +314,50 @@ fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
 // Instances carry centre + surface mode, quaternion, half extents + 24-bit
 // sRGB colour, and PBR material attributes (roughness, metallic, emission,
 // signed cross-fade/opacity).
-// The light that a live surface past the probe grids gets: that of the probes at
-// the edge of the wide one. Match grid_edge in light.wgsl.
+// The light that a live surface past the probe grids gets: the mean of the probes
+// along the sides of the wide one. Match far_sides and grid_edge in light.wgsl.
 fn far_fill(p: vec3f) -> Fill {
     var o: Fill;
     if u.grid_slot.w == 0u {
         return o;
     }
     let size = u.grid_size.xyz;
-    let step = vec3f(u.grid.w, u.grid_mid.w, u.grid.w);
-    let half = (.5 * (vec3f(size) - 1.) - vec3f(1., .75, 1.)) * step;
-    let out = p - u.grid_mid.xyz;
-    let fit = half / max(abs(out), vec3f(.001));
-    let back = min(1., min(fit.x, min(fit.y, fit.z))) - step.x / max(.001, length(out));
-    for (var i = 0u; i < 2u; i++) {
-        let at = u.grid_mid.xyz + select(clamp(out, -half, half), out * max(0., back), i > 0u);
-        let b = clamp((at - u.grid.xyz) / step, vec3f(0.), vec3f(size) - 1.001);
-        let low = vec3u(floor(b));
-        let share = fract(b);
-        var sum = 0.;
-        var bright = 0.;
-        for (var j = 0u; j < 8u; j++) {
-            let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
-            let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
-            let slot = select(c, c - size, c >= size);
-            let probe = far_probes[u.grid_size.w + slot.x + size.x * (slot.z + slot.y * size.z)];
-            if (probe[0].w & 1u) == 0u {
-                continue;
-            }
-            let t = select(1. - share, share, k);
-            let w = t.x * t.y * t.z;
-            let m0 = unpack2x16float(probe[1].x);
-            let m1 = unpack2x16float(probe[1].y);
-            let x0 = unpack2x16float(probe[1].z);
-            let x1 = unpack2x16float(probe[1].w);
-            let y0 = unpack2x16float(probe[2].x);
-            let y1 = unpack2x16float(probe[2].y);
-            o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
-            o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
-            o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
-            let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
-            o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
-            bright += y;
-            sum += w;
+    let half = (.5 * (vec2f(size.xz) - 1.) - 3.) * u.grid.w; // 1 cell and the 2 of its fade
+    let at = (p.xz - u.grid_mid.xz) / half;
+    let toward = at / max(1., length(at));
+    let q = toward * toward;
+    let ahead = select(vec2f(0.), q, toward > vec2f(0.));
+    let sides = vec4f(ahead.x, q.x - ahead.x, ahead.y, q.y - ahead.y) + max(0., .9999 - q.x - q.y) * .25;
+    let first = u.grid_size.w + size.x * size.y * size.z;
+    var sum = 0.;
+    var bright = 0.;
+    for (var i = 0u; i < 4u; i++) {
+        let w = sides[i];
+        if w <= 0. {
+            continue;
         }
-        if sum > .001 {
-            return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
+        let probe = far_probes[first + i];
+        if (probe[0].w & 1u) == 0u {
+            continue;
         }
-        o = Fill();
+        let m0 = unpack2x16float(probe[1].x);
+        let m1 = unpack2x16float(probe[1].y);
+        let x0 = unpack2x16float(probe[1].z);
+        let x1 = unpack2x16float(probe[1].w);
+        let y0 = unpack2x16float(probe[2].x);
+        let y1 = unpack2x16float(probe[2].y);
+        o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
+        o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
+        o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
+        let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
+        o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
+        bright += y;
+        sum += w;
     }
-    return o;
+    if sum <= .001 {
+        return Fill();
+    }
+    return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
 }
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
     // As in grid_dir (light.wgsl).

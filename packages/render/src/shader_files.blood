@@ -3440,48 +3440,42 @@ fn far_fill(p: vec3f) -> Fill {
         return o;
     }
     let size = u.grid_size.xyz;
-    let step = vec3f(u.grid.w, u.grid_mid.w, u.grid.w);
-    let half = (.5 * (vec3f(size) - 1.) - vec3f(1., .75, 1.)) * step;
-    let out = p - u.grid_mid.xyz;
-    let fit = half / max(abs(out), vec3f(.001));
-    let back = min(1., min(fit.x, min(fit.y, fit.z))) - step.x / max(.001, length(out));
-    for (var i = 0u; i < 2u; i++) {
-        let at = u.grid_mid.xyz + select(clamp(out, -half, half), out * max(0., back), i > 0u);
-        let b = clamp((at - u.grid.xyz) / step, vec3f(0.), vec3f(size) - 1.001);
-        let low = vec3u(floor(b));
-        let share = fract(b);
-        var sum = 0.;
-        var bright = 0.;
-        for (var j = 0u; j < 8u; j++) {
-            let k = (vec3u(j) & vec3u(1u, 2u, 4u)) != vec3u(0u);
-            let c = low + select(vec3u(0u), vec3u(1u), k) + u.grid_slot.xyz;
-            let slot = select(c, c - size, c >= size);
-            let probe = far_probes[u.grid_size.w + slot.x + size.x * (slot.z + slot.y * size.z)];
-            if (probe[0].w & 1u) == 0u {
-                continue;
-            }
-            let t = select(1. - share, share, k);
-            let w = t.x * t.y * t.z;
-            let m0 = unpack2x16float(probe[1].x);
-            let m1 = unpack2x16float(probe[1].y);
-            let x0 = unpack2x16float(probe[1].z);
-            let x1 = unpack2x16float(probe[1].w);
-            let y0 = unpack2x16float(probe[2].x);
-            let y1 = unpack2x16float(probe[2].y);
-            o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
-            o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
-            o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
-            let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
-            o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
-            bright += y;
-            sum += w;
+    let half = (.5 * (vec2f(size.xz) - 1.) - 3.) * u.grid.w;
+    let at = (p.xz - u.grid_mid.xz) / half;
+    let toward = at / max(1., length(at));
+    let q = toward * toward;
+    let ahead = select(vec2f(0.), q, toward > vec2f(0.));
+    let sides = vec4f(ahead.x, q.x - ahead.x, ahead.y, q.y - ahead.y) + max(0., .9999 - q.x - q.y) * .25;
+    let first = u.grid_size.w + size.x * size.y * size.z;
+    var sum = 0.;
+    var bright = 0.;
+    for (var i = 0u; i < 4u; i++) {
+        let w = sides[i];
+        if w <= 0. {
+            continue;
         }
-        if sum > .001 {
-            return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
+        let probe = far_probes[first + i];
+        if (probe[0].w & 1u) == 0u {
+            continue;
         }
-        o = Fill();
+        let m0 = unpack2x16float(probe[1].x);
+        let m1 = unpack2x16float(probe[1].y);
+        let x0 = unpack2x16float(probe[1].z);
+        let x1 = unpack2x16float(probe[1].w);
+        let y0 = unpack2x16float(probe[2].x);
+        let y1 = unpack2x16float(probe[2].y);
+        o.red += vec4f(m0.x, x0.x, y0.x, m1.y) * w;
+        o.green += vec4f(m0.y, x0.y, y0.y, x1.y) * w;
+        o.blue += vec4f(m1.x, x1.x, y1.x, y1.y) * w;
+        let y = dot(vec3f(m0, m1.x), vec3f(.2126, .7152, .0722)) * w;
+        o.balance += f32(bitcast<i32>(probe[0].w) >> 20u) * (1. / 2047.) * y;
+        bright += y;
+        sum += w;
     }
-    return o;
+    if sum <= .001 {
+        return Fill();
+    }
+    return Fill(o.red / sum, o.green / sum, o.blue / sum, o.balance / max(bright, 1e-6));
 }
 fn fill_light(f: Fill, n: vec3f) -> vec3f {
 
@@ -6876,39 +6870,38 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
 
 
 
+fn far_sides(at:vec2f)->vec4f{
+   let u=at/max(1.,length(at));
+   let q=u*u;
+   let ahead=select(vec2f(0.),q,u>vec2f(0.));
+   return vec4f(ahead.x,q.x-ahead.x,ahead.y,q.y-ahead.y)+max(0.,.9999-q.x-q.y)*.25;
+}
+
+
+
 
 struct LightEdge{n:vec3f,r:vec3f}
 fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
    let v=grid_view(2u);
+   var along_n=vec4f(0.);
+   var along_r=vec3f(0.);
    if v.ready{
-      let half=(.5*(vec3f(v.dims.xyz)-1.)-vec3f(1.,.75,1.))*v.spacing;
-      let centre=f.grid_reach[2].xyz;
-      let out=p-centre;
-      let fit=half/max(abs(out),vec3f(.001));
-      let step=min(1.,min(fit.x,min(fit.y,fit.z)))-v.spacing.x/max(.001,length(out));
+      let reach=f.grid_reach[2];
+      let half=(.5*(vec2f(v.dims.xz)-1.)-1.-reach.w)*v.spacing.xz;
+      let sides=far_sides((p.xz-reach.xz)/half);
       let bal_n=balance_share(n);
       let bal_r=balance_share(r);
-      let first=v.first;let dx=v.dims.x;let dz=v.dims.z;
-      for(var i=0u;i<2u;i++){
-         let c=grid_corners(centre+select(clamp(out,-half,half),out*max(0.,step),i>0u),v);
-         var along_n=vec4f(0.);
-         var along_r=vec3f(0.);
-         for(var j=0u;j<8u;j++){
-            let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
-            let t=select(1.-c.w,c.w,k);
-            let sp=t.x*t.y*t.z;
-            if sp<=0.{continue;}
-            let slot=select(c.lo,c.hi,k);
-            let idx=first+slot.x+dx*(slot.z+slot.y*dz);
-            let pos_w=field[idx].pos.w;
-            if (pos_w&1u)==0u{continue;}
-            let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
-            along_n+=vec4f(gp.n*sp,sp);
-            along_r+=gp.r*sp;
-         }
-         if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
+      for(var i=0u;i<4u;i++){
+         if sides[i]<=0.{continue;}
+         let idx=v.first+v.dims.w+i;
+         let pos_w=field[idx].pos.w;
+         if (pos_w&1u)==0u{continue;}
+         let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
+         along_n+=vec4f(gp.n*sides[i],sides[i]);
+         along_r+=gp.r*sides[i];
       }
    }
+   if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
    return LightEdge(environment_diffuse(n),environment_diffuse(r));
 }
 
@@ -15218,6 +15211,104 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
         ramp2(prev.vis.z,vec2f(plus2_n.z,minus2_n.x),depth_alpha),ramp2(prev.vis.w,minus2_n.yz,depth_alpha),
     );
     next_field[id]=probe;
+}
+
+
+
+
+const FAR_SIDES:u32=4u;
+
+const FAR_DEEP:u32=4u;
+
+const FAR_MOST:f32=4.;
+
+const FAR_FOLLOW:f32=.03;
+
+
+const LIVE_RAYS:u32=12u;
+struct FarSum{red:vec4f,green:vec4f,blue:vec4f,high:f32,count:f32}
+var<workgroup> far_logs:array<vec2f,64>;
+var<workgroup> far_sums:array<FarSum,64>;
+var<workgroup> far_most:f32;
+fn far_record(i:u32,side:u32)->u32{
+    let dims=grid_dims(2u);
+    let deep=i%FAR_DEEP;
+    let row=i/FAR_DEEP;
+    let along=row%dims.x;
+    let across=select(deep,dims.x-1u-deep,(side&1u)==0u);
+    let cell=select(vec3u(along,row/dims.x,across),vec3u(across,row/dims.x,along),side<2u);
+    let slot=grid_wrap(cell,f.grid_shift[2].xyz&vec3u(0xffffu),dims);
+    return grid_first(2u)+slot.x+dims.x*(slot.z+slot.y*dims.z);
+}
+@compute @workgroup_size(64) fn far_light(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+    let dims=grid_dims(2u);
+    let total=FAR_DEEP*dims.x*dims.y;
+    var logs=vec2f(0.);
+    for(var i=lane;i<total;i+=64u){
+        let id=far_record(i,group.x);
+        if (next_field[id].pos.w&1u)==0u{continue;}
+        let sh0=next_field[id].sh0;
+        logs+=vec2f(log2(max(1e-6,luma(vec3f(unpack2x16float(sh0.x),unpack2x16float(sh0.y).x)))),1.);
+    }
+    far_logs[lane]=logs;
+    workgroupBarrier();
+    if lane==0u{
+        var all=vec2f(0.);
+        for(var k=0u;k<64u;k++){all+=far_logs[k];}
+        far_most=FAR_MOST*exp2(all.x/max(1.,all.y));
+    }
+    workgroupBarrier();
+    let most=far_most;
+    var sum:FarSum;
+    for(var i=lane;i<total;i+=64u){
+        let id=far_record(i,group.x);
+        let pos_w=next_field[id].pos.w;
+        if (pos_w&1u)==0u{continue;}
+        let sh0=next_field[id].sh0;let sh1=next_field[id].sh1.xy;
+        let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+        let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+        let y0=unpack2x16float(sh1.x);let y1=unpack2x16float(sh1.y);
+        let bright=luma(vec3f(r0,r1.x));
+        let share=min(1.,most/max(1e-6,bright));
+        sum.red+=vec4f(r0.x,x0.x,y0.x,r1.y)*share;
+        sum.green+=vec4f(r0.y,x0.y,y0.y,x1.y)*share;
+        sum.blue+=vec4f(r1.x,x1.x,y1.x,y1.y)*share;
+        sum.high+=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.)*bright*share;
+        sum.count+=1.;
+    }
+    far_sums[lane]=sum;
+    workgroupBarrier();
+    if lane!=0u{return;}
+    var all:FarSum;
+    for(var k=0u;k<64u;k++){
+        let s=far_sums[k];
+        all.red+=s.red;all.green+=s.green;all.blue+=s.blue;all.high+=s.high;all.count+=s.count;
+    }
+    let id=grid_first(2u)+dims.w+group.x;
+    let old=field[id];
+    let known=f.trace.y<=LIVE_RAYS&&f.counts.w>0u&&f.grid_old[2].w>0.&&(old.pos.w&1u)!=0u;
+
+    if all.count<1.{
+        if !known{next_field[id].pos=vec4u(0u);}
+        return;
+    }
+
+    let turns=min(select(0u,old.vis.x,known),select(1000u,16u,f.trace.w!=0u));
+    let share=max(FAR_FOLLOW,2./f32(turns+2u));
+    let inv=1./all.count;
+    let red=all.red*inv;let green=all.green*inv;let blue=all.blue*inv;
+    let before=luma(vec3f(unpack2x16float(old.sh0.x),unpack2x16float(old.sh0.y).x));
+    let high=mix(before*probe_balance(old),all.high*inv,share);
+    let bright=mix(before,luma(vec3f(red.x,green.x,blue.x)),share);
+    var mean:Probe;
+    mean.pos=probe_pack_pos(vec3f(0.),1.,0.,f.counts.w,high/max(1e-6,bright));
+    mean.sh0=vec4u(
+        ramp2(old.sh0.x,vec2f(red.x,green.x),share),ramp2(old.sh0.y,vec2f(blue.x,red.w),share),
+        ramp2(old.sh0.z,vec2f(red.y,green.y),share),ramp2(old.sh0.w,vec2f(blue.y,green.w),share),
+    );
+    mean.sh1=vec4u(ramp2(old.sh1.x,vec2f(red.z,green.z),share),ramp2(old.sh1.y,vec2f(blue.z,blue.w),share),0u,0u);
+    mean.vis=vec4u(turns+1u,0u,0u,0u);
+    next_field[id]=mean;
 }
 "#
 

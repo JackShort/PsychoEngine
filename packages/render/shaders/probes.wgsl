@@ -795,3 +795,101 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     );
     next_field[id]=probe;
 }
+// The light past the wide grid: a record for each of its sides, +x, -x, +z and
+// -z, behind the last probe, with the mean of the probes along that side. Ground
+// a kilometre away looks at it, so it holds still. A flash or a lamp counts for
+// no more than a few times the usual probe, and the mean follows over a second.
+const FAR_SIDES:u32=4u;
+// Cells from the edge inwards that count.
+const FAR_DEEP:u32=4u;
+// The most light of one probe, in terms of the geometric mean of its side.
+const FAR_MOST:f32=4.;
+// The share that a new mean gets once some thirty have come together.
+const FAR_FOLLOW:f32=.03;
+// The most rays of a probe in a live picture. With more it belongs to a film,
+// whose pictures don't depend on the ones before.
+const LIVE_RAYS:u32=12u;
+struct FarSum{red:vec4f,green:vec4f,blue:vec4f,high:f32,count:f32}
+var<workgroup> far_logs:array<vec2f,64>;
+var<workgroup> far_sums:array<FarSum,64>;
+var<workgroup> far_most:f32;
+fn far_record(i:u32,side:u32)->u32{
+    let dims=grid_dims(2u);
+    let deep=i%FAR_DEEP;
+    let row=i/FAR_DEEP;
+    let along=row%dims.x;
+    let across=select(deep,dims.x-1u-deep,(side&1u)==0u);
+    let cell=select(vec3u(along,row/dims.x,across),vec3u(across,row/dims.x,along),side<2u);
+    let slot=grid_wrap(cell,f.grid_shift[2].xyz&vec3u(0xffffu),dims);
+    return grid_first(2u)+slot.x+dims.x*(slot.z+slot.y*dims.z);
+}
+@compute @workgroup_size(64) fn far_light(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+    let dims=grid_dims(2u);
+    let total=FAR_DEEP*dims.x*dims.y;
+    var logs=vec2f(0.);
+    for(var i=lane;i<total;i+=64u){
+        let id=far_record(i,group.x);
+        if (next_field[id].pos.w&1u)==0u{continue;}
+        let sh0=next_field[id].sh0;
+        logs+=vec2f(log2(max(1e-6,luma(vec3f(unpack2x16float(sh0.x),unpack2x16float(sh0.y).x)))),1.);
+    }
+    far_logs[lane]=logs;
+    workgroupBarrier();
+    if lane==0u{
+        var all=vec2f(0.);
+        for(var k=0u;k<64u;k++){all+=far_logs[k];}
+        far_most=FAR_MOST*exp2(all.x/max(1.,all.y));
+    }
+    workgroupBarrier();
+    let most=far_most;
+    var sum:FarSum;
+    for(var i=lane;i<total;i+=64u){
+        let id=far_record(i,group.x);
+        let pos_w=next_field[id].pos.w;
+        if (pos_w&1u)==0u{continue;}
+        let sh0=next_field[id].sh0;let sh1=next_field[id].sh1.xy;
+        let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+        let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+        let y0=unpack2x16float(sh1.x);let y1=unpack2x16float(sh1.y);
+        let bright=luma(vec3f(r0,r1.x));
+        let share=min(1.,most/max(1e-6,bright));
+        sum.red+=vec4f(r0.x,x0.x,y0.x,r1.y)*share;
+        sum.green+=vec4f(r0.y,x0.y,y0.y,x1.y)*share;
+        sum.blue+=vec4f(r1.x,x1.x,y1.x,y1.y)*share;
+        sum.high+=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.)*bright*share;
+        sum.count+=1.;
+    }
+    far_sums[lane]=sum;
+    workgroupBarrier();
+    if lane!=0u{return;}
+    var all:FarSum;
+    for(var k=0u;k<64u;k++){
+        let s=far_sums[k];
+        all.red+=s.red;all.green+=s.green;all.blue+=s.blue;all.high+=s.high;all.count+=s.count;
+    }
+    let id=grid_first(2u)+dims.w+group.x;
+    let old=field[id];
+    let known=f.trace.y<=LIVE_RAYS&&f.counts.w>0u&&f.grid_old[2].w>0.&&(old.pos.w&1u)!=0u;
+    // A side without any light yet, or inside a mountain, says nothing.
+    if all.count<1.{
+        if !known{next_field[id].pos=vec4u(0u);}
+        return;
+    }
+    // Another scene shows soon, and in the first pictures light is still on its way.
+    let turns=min(select(0u,old.vis.x,known),select(1000u,16u,f.trace.w!=0u));
+    let share=max(FAR_FOLLOW,2./f32(turns+2u));
+    let inv=1./all.count;
+    let red=all.red*inv;let green=all.green*inv;let blue=all.blue*inv;
+    let before=luma(vec3f(unpack2x16float(old.sh0.x),unpack2x16float(old.sh0.y).x));
+    let high=mix(before*probe_balance(old),all.high*inv,share);
+    let bright=mix(before,luma(vec3f(red.x,green.x,blue.x)),share);
+    var mean:Probe;
+    mean.pos=probe_pack_pos(vec3f(0.),1.,0.,f.counts.w,high/max(1e-6,bright));
+    mean.sh0=vec4u(
+        ramp2(old.sh0.x,vec2f(red.x,green.x),share),ramp2(old.sh0.y,vec2f(blue.x,red.w),share),
+        ramp2(old.sh0.z,vec2f(red.y,green.y),share),ramp2(old.sh0.w,vec2f(blue.y,green.w),share),
+    );
+    mean.sh1=vec4u(ramp2(old.sh1.x,vec2f(red.z,green.z),share),ramp2(old.sh1.y,vec2f(blue.z,blue.w),share),0u,0u);
+    mean.vis=vec4u(turns+1u,0u,0u,0u);
+    next_field[id]=mean;
+}
