@@ -2002,6 +2002,8 @@ pub struct PlaySession {
     camera_cut: bool = true
     /// A new run may reuse the stage at the same level and tick.
     stage_replaced: bool = false
+    /// The requested destination while the current menu is still live.
+    loading_level: str = ""
     /// Most recently presented listener. Simulation and saves retain the authored camera.
     arm_listener: Option<world.Lens> = .None
     pub root: str
@@ -3658,7 +3660,28 @@ fn PlaySession.launch_template(s: PlaySession, initial: world.Project) -> view w
     initial
 }
 
-fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u32, seat: u8, now_ns: u64, level: str = "") -> Result<(),str> needs { std.sys.Fs } {
+/// Reuse only the original rollback snapshot of an unchanged discrete level.
+/// The active rider, input stream, scripts, plugins and progress exchange
+/// never become the opening of the next attempt.
+fn PlaySession.same_opening(s: PlaySession, seed: u32, seat: u8, level: str) -> bool {
+    if level.is_empty() || s.mode=="replay" || s.replay_until!=0u32 || s.resumed_from is .Some(_) ||
+       !s.opening.is_empty() || !s.old_guests.is_empty() || s.scene_reload_needed || !s.fault.is_empty() { return false }
+    let .Some(r) = s.run else { return false }
+    if r.initial.seed!=seed || r.initial.player!=seat || !r.interventions.is_empty() ||
+       !r.program_epochs.is_empty() || r.paused_error is .Some(_) { return false }
+    let .Some(project) = r.template else { return false }
+    let .Some(play) = project.game.play else { return false }
+    let .Some(plan) = play.levels else { return false }
+    if plan.streamed || plan.initial != level { return false }
+    r.initial.play.runtime.levels is .Some(opening) && opening.active_level==level &&
+        r.state.play.runtime.levels is .Some(active) && active.active_level==level
+}
+
+fn PlaySession.prepare_launch(s: PlaySession, initial: world.Project, seed: u32, seat: u8, level: str)
+    -> Result<world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,str> needs { std.sys.Fs } {
+    if s.same_opening(seed,seat,level) && s.run is .Some(existing) {
+        if existing.fork_empty() is .Ok(clean) { return .Ok(move clean) }
+    }
     // One private copy keeps the old run intact until the launch succeeds.
     let project = s.launch_template(initial).clone_project()
     if !level.is_empty() { project.select_opening_level(level)? }
@@ -3675,6 +3698,11 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     if !tiles.is_empty() { let _ = fresh.install_navigation(tiles.view_of()) }
     fresh.state.player = seat
     fresh.initial.player = seat
+    .Ok(move fresh)
+}
+
+fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u32, seat: u8, now_ns: u64, level: str = "") -> Result<(),str> needs { std.sys.Fs } {
+    let fresh = s.prepare_launch(initial,seed,seat,level)?
     if !s.compiled.is_empty() {
         let .Some(current) = fresh.template else { return .Err("The new run has no project") }
         let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(fresh.plugins)
@@ -4057,10 +4085,16 @@ priv fn ResidentLevel.current(
 priv fn room_for_resident(k: pe_render.Keeper, budget_mib: u32, opening: bool) -> bool {
     let cap = std.num.min(k.limits.card, std.num.min(k.limits.sum, budget_mib.to_u64() * 1048576u64))
     let reserve = std.num.max(134217728u64, cap / 8u64)
-    let factor = if opening { 2u64 } else { 1u64 }
-    if cap <= reserve || k.on_card() > (cap - reserve) / factor { return false }
+    let used = k.on_card()
+    if cap <= reserve || used > cap - reserve { return false }
+    let left = cap - reserve - used
+    // park_shadow_copies queues the outgoing copies for the next submit.
+    // Budget them once as in-flight resources and only duplicate live maps.
+    let incoming = if opening { k.retained_bytes() } else { [0u64; 4] }
     for i in 0u64..4u64 {
-        if k.bytes[i] > k.limits.own[i] / factor { return false }
+        let limit = k.limits.own[i]
+        if k.bytes[i] > limit || incoming[i] > limit - k.bytes[i] || incoming[i] > left { return false }
+        left -= incoming[i]
     }
     true
 }
@@ -4112,9 +4146,9 @@ priv fn LiveWindowPicture.add_resident(
 /// Only the pair of freshly launched discrete levels in one unchanged game
 /// may share a window. Loads, edits, streams and low-memory devices continue
 /// to use the ordinary full replacement path.
-priv fn LiveWindowPicture.select_resident(
-    mut g: LiveWindowPicture, mut b: NativeGpuBackend, s: PlaySession, level: str, size: [u32; 2],
-) -> bool needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+priv fn LiveWindowPicture.can_keep_pair(
+    g: LiveWindowPicture, b: NativeGpuBackend, s: PlaySession, size: [u32; 2],
+) -> bool {
     if s.scene_reload_needed || !g.scene.is_staged() || g.scene.planar || g.size.made != size ||
        g.pools.live.tier.is_compact() || b.ray_choice.probes() || g.scene.ray_scene is .Some(_) ||
        !g.scene.video_tracks.is_empty() || g.pools.force_poll || g.pools.pretend_mib is .Some(_) { return false }
@@ -4124,10 +4158,46 @@ priv fn LiveWindowPicture.select_resident(
     let .Some(project) = r.template else { return false }
     let .Some(play) = project.game.play else { return false }
     let .Some(plan) = play.levels else { return false }
-    if plan.streamed || plan.scenes.len() != 2u64 || !project.game.videos.is_empty() { return false }
+    !plan.streamed && plan.scenes.len() == 2u64 && project.game.videos.is_empty()
+}
+
+priv fn LiveWindowPicture.prepare_menu(
+    g: LiveWindowPicture, mut warm: MenuPreload, b: NativeGpuBackend, mut s: PlaySession, size: [u32; 2],
+    scripted: bool,
+) needs { std.sys.Fs, std.sys.Threads } {
+    if s.mode != "menu" && !s.paused && warm.pending.is_empty() { return }
+    // A scripted route through one scene must not prefetch another one.
+    if scripted && warm.pending.is_empty() && warm.work is .None {
+        if s.ops.len()!=1u64 { return }
+        let .Reset { level, .. } = s.ops[0u64] else { return }
+        if level.is_empty() || level==g.shown_level { return }
+    }
+    warm.poll(s.live_current)
+    let enabled = !s.live_current.sealed && g.parked is .None && g.can_keep_pair(b, s, size)
+    if enabled && warm.level.is_empty() && warm.work is .None &&
+        room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false) &&
+        s.run is .Some(r) && r.template is .Some(project) && project.game.play is .Some(play) &&
+        play.levels is .Some(plan) {
+        for i in 0u64..plan.scenes.len() {
+            if plan.scenes[i].id != g.shown_level {
+                warm.start(s.root, s.live_current, plan.scenes[i].id, b.texture_format())
+                break
+            }
+        }
+    }
+    warm.route(mut s, enabled)
+}
+
+priv fn LiveWindowPicture.select_resident(
+    mut g: LiveWindowPicture, mut b: NativeGpuBackend, s: PlaySession, level: str, size: [u32; 2],
+    mut warm: MenuPreload,
+) -> bool needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
+    if !g.can_keep_pair(b, s, size) { return false }
+    let .Some(r) = s.run else { return false }
+    let .Some(project) = r.template else { return false }
     g.scene.stage[0u64].painter.park_shadow_copies(mut g.keeper)
     if g.parked is .Some(held) {
-        if !held.current(level, s.live_current.build, size, g.pools.live, s.scene_reload_needed) ||
+        if !held.current(level, s.live_current.picture_key(), size, g.pools.live, s.scene_reload_needed) ||
             !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false) { return false }
         if move g.parked.take() is .Some(saved) {
             g.swap_resident(move saved, r.state.play, r.state.tick)
@@ -4136,7 +4206,11 @@ priv fn LiveWindowPicture.select_resident(
         return false
     }
     if !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, true) { return false }
-    let incoming = if s.live_current.sealed {
+    let incoming = if !s.live_current.sealed && warm.key == s.live_current.picture_key() &&
+        warm.take_level(level) is .Some(prepared) {
+        let LiveSealedScene { manifest, pack, .. } = move prepared
+        (move pack, art.PackFiles.new(move manifest))
+    } else if s.live_current.sealed {
         match move prepare_live_sealed_scene(s.root, project, .Some(r.state.play), b.texture_format()) {
             .Ok(prepared) => {
                 let LiveSealedScene { manifest, pack, .. } = move prepared
@@ -4158,7 +4232,7 @@ priv fn LiveWindowPicture.select_resident(
         .Ok((stage, copy)) => {
             let saved = ResidentLevel {
                 id: level.clone(), scene: move stage, copy: move copy, files: .Some(LiveStageFiles.open(move files)),
-                size, build: s.live_current.build.clone(), budgets: g.pools.live,
+                size, build: s.live_current.picture_key(), budgets: g.pools.live,
             }
             g.swap_resident(move saved, r.state.play, r.state.tick)
             true
@@ -4527,6 +4601,7 @@ priv fn LiveWindowPicture.open_sealed(
     pretend_mib: Option<u32>,
     scripted: bool,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+    source_root: str = "",
 ) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let LiveSealedScene { manifest, pack, level } = move prepared
     let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
@@ -4536,7 +4611,11 @@ priv fn LiveWindowPicture.open_sealed(
     let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
     let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
     let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
-    let hair_assets = pe_stage.stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+    let hair_assets = if source_root.is_empty() {
+        pe_stage.stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+    } else {
+        desktop_load_project_hair_assets(source_root, pack.project)
+    }
     let opts = pe_stage.SceneOptions {
         gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
         pages: .Some(rp.live.geometry_budget),
@@ -5319,6 +5398,8 @@ needs {
     let screen = DisplayScreen.new(last)
     let sleep_watch = SleepWatch.new()
     let scripted = script_opt is .Some(_)
+    let warm = MenuPreload {}
+    defer { MenuPreload.close(move warm) }
     hold.simulated = scripted
     let drawn = true
     let turns: u32 = 0u32
@@ -5396,6 +5477,7 @@ needs {
             }
             screen.used(now, false)
             if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST {
+                let _ = window.modes.shortcut(ev)
                 session.lose_focus(window.id,mut devices,mut hold)
                 if session.ui.script_rt.active {
                     let after = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
@@ -5505,6 +5587,7 @@ needs {
         }
 
         // 6. Flush queued platform ops (Start/Save/Load/Menu) before ticking & UI evaluation.
+        shown.prepare_menu(mut warm, backend, mut session, picture_size(window.seen), scripted)
         if !session.ops.is_empty() && tick_worker is .Some(worker) {
             session.settle_ticks(worker, mut speaker)
         }
@@ -5518,7 +5601,7 @@ needs {
             session.sync_replacement(mut shown.scene, cur_level_op == shown.shown_level)
             if launched && cur_level_op != shown.shown_level {
                 shown.measure_transfer(mut session)
-                if shown.select_resident(mut backend, session, cur_level_op, picture_size(window.seen)) {
+                if shown.select_resident(mut backend, session, cur_level_op, picture_size(window.seen), mut warm) {
                     session.level_id = cur_level_op.clone()
                     session.live_transfer = session.live_transfer.next_generation()
                     shown.begin_transfer(session.live_transfer)
@@ -5533,7 +5616,16 @@ needs {
                 let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(backend.wgpu_ctx, 0u64, 50u32)
                 let active_proj_op = session.launch_template(project)
                 let plugins_op: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
-                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op) {
+                // A healthy CPU pack remains usable if the two stages
+                // cannot coexist. Keep the normal one-stage GPU budget.
+                let rebuilt_op = if !session.live_current.sealed && session.ui.surface.package.config.plane is .None &&
+                    warm.key == session.live_current.picture_key() && a_view_op is .Some(a) &&
+                    warm.take_level(cur_level_op) is .Some(prepared) {
+                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.settings.profile(), saved_pretend, scripted, plugins_op, session.root)
+                } else {
+                    LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
+                }
+                match move rebuilt_op {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: op_lacks } = move rebuilt
                         for li in 0u64..op_lacks.len() {
@@ -5932,7 +6024,7 @@ needs {
 
         // 13. Advance `--script` steps after frame presentation.
         let step_now = std.perf.now_ns()
-        if script_opt.take() is .Some(sc) {
+        if warm.pending.is_empty() && script_opt.take() is .Some(sc) {
             if drawn { clock.mark(CPU_AFTER, step_now) }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
             shown.scene.screen_timings(backend)
@@ -6074,6 +6166,26 @@ test "resident level pair accounts for both stages and keeps headroom" {
     assert room_for_resident(k, 6144u32, false)
     k.limits.card = 860u64 * 1048576u64
     assert !room_for_resident(k, 6144u32, false)
+}
+
+test "resident level pair counts parked shadow copies once until submit" {
+    let k = pe_render.Keeper.new(640u32, 360u32, 6144u64 * 1048576u64)
+    k.bytes = [111849760u64, 0u64, 336108612u64, 320549908u64]
+    k.limits.own[2] = 1207959552u64
+    let copies = k.buffer(.Shadows, "transient depth copies", 335544320u64, gpu.BUF_COPY_SRC)?
+    assert k.bytes[2]==671652932u64 && !room_for_resident(k, 6144u32, true)
+    let billed = k.on_card()
+    k.release_buffer(.Shadows, copies)
+    k.release_buffer(.Shadows, copies)
+    assert k.on_card()==billed && k.bytes[2]==671652932u64
+    assert k.retained_bytes()[2]==336108612u64 && room_for_resident(k, 6144u32, true)
+    k.limits.own[2] = 1007761543u64
+    assert !room_for_resident(k, 6144u32, true)
+    k.limits.own[2] = 1207959552u64
+    assert !room_for_resident(k, 1536u32, true)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.on_card()==billed && k.retained_bytes()==k.bytes && k.bytes[2]==336108612u64
+    assert room_for_resident(k, 6144u32, true)
 }
 
 test "resident level pair rejects stale builds, reloads, other levels, resize and budget changes" {

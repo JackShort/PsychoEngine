@@ -1,0 +1,158 @@
+/// Build at most one inactive source scene while the desktop menu is
+/// displayed. The worker has no device, gameplay, audio or save access.
+namespace pe_player_desktop
+
+/// These are the compatibility checks of apply_loaded_live_target. A
+/// change to interface.pui alone leaves both pictures and their maps valid.
+fn LiveBuildSnapshot.picture_key(s: LiveBuildSnapshot) -> str {
+    "${s.game_id}:${s.scene_id}:${s.renderer}:${s.sealed}:${s.graph_sha}:${s.plugins_sha}:${s.world_sha}:${s.scenery_sha}:${s.materials_sha}:${s.models_sha}:${s.virtual_sha}:${s.script_sha}"
+}
+
+struct MenuCookResult {
+    // A scene pack is large. Pass a single owned allocation through the
+    // mailbox so the channel and inactive windows stay small.
+    packed: Vec<LiveSealedScene> = []
+    error: str = ""
+}
+
+linear struct MenuCookJob {
+    root: str
+    level: str
+    format: art.BlockFormat
+    done: std.sync.Sink<MenuCookResult>
+}
+
+linear struct MenuCook {
+    thread: std.sys.Thread<()>
+    done: std.sync.Channel<MenuCookResult>
+}
+
+linear struct MenuPreload {
+    build: str = ""
+    key: str = ""
+    level: str = ""
+    work: Option<MenuCook> = .None
+    ready: MenuCookResult = MenuCookResult {}
+    pending: Vec<PlatformOp> = []
+}
+
+fn cook_menu_level(root: str, level: str, format: art.BlockFormat) -> Result<LiveSealedScene, str> needs { std.sys.Fs } {
+    let read = read_folder(root)
+    let .Some(play) = read.project.game.play else { return .Err("Missing game while preparing the level") }
+    let .Some(plan) = play.levels else { return .Err("Missing level list") }
+    if plan.streamed { return .Err("Streamed levels load their own cells") }
+    let _ = read.project.level_entities(plan, level)?
+    let raw = text_or("${root}/game.json", "")
+    desktop_scope_project_for_level(mut read.project, .None, raw, level, true)
+    let (pack, manifest, _) = cooked_manifest(root, move read, format)?
+    .Ok(LiveSealedScene { pack: move pack, manifest: move manifest, level: level.clone() })
+}
+
+priv fn run_menu_cook(move job: MenuCookJob) needs { std.sys.Fs } {
+    let MenuCookJob { root, level, format, done } = move job
+    let result = MenuCookResult {}
+    match move cook_menu_level(root, level, format) {
+        .Ok(scene) => result.packed.push(move scene)
+        .Err(reason) => result.error = move reason
+    }
+    let _ = done.try_send(move result)
+    std.sync.Sink.release(move done)
+}
+
+fn MenuPreload.start(
+    mut p: MenuPreload, root: str, snap: LiveBuildSnapshot, level: str, format: art.BlockFormat,
+) needs { std.sys.Fs, std.sys.Threads } {
+    if p.work is .Some(_) || !p.level.is_empty() { return }
+    p.level = level.clone()
+    p.key = snap.picture_key()
+    p.build = snap.build.clone()
+    let done = std.sync.Channel.new<MenuCookResult>(1u64)
+    let job = MenuCookJob { root:root.clone(), level:level.clone(), format, done:done.sink() }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {name:.Some("menu scene")}, run_menu_cook) {
+        .Ok(thread) => {
+            let old = std.mem.replace(mut p.work,.Some(MenuCook { thread: move thread, done: move done }))
+            if move old is .Some(previous) { MenuCook.close(move previous) }
+        }
+        .Err(failed) => {
+            // Thread creation is optional. Leave the normal cold path available.
+            let std.sys.Thread.SpawnError { arg, .. } = move failed
+            let MenuCookJob { done: tx, .. } = move arg
+            std.sync.Sink.release(move tx)
+            std.sync.Channel.release(move done)
+        }
+    }
+}
+
+priv fn MenuCook.close(move job: MenuCook) {
+    let MenuCook { thread, done } = move job
+    std.sync.Channel.close(done)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move done)
+}
+
+/// A resize or a live edit can replace the whole picture. The worker is
+/// window-owned so replacing the old picture never waits on a source read.
+fn MenuPreload.poll(mut p: MenuPreload, current: LiveBuildSnapshot) {
+    if !p.level.is_empty() && p.build != current.build {
+        if p.key != current.picture_key() {
+            p.level = ""
+            p.ready = MenuCookResult {}
+        }
+        p.build = current.build.clone()
+    }
+    let .Some(job) = p.work else { return }
+    let .Ok(result) = job.done.try_recv() else { return }
+    if move p.work.take() is .Some(completed) { MenuCook.close(move completed) }
+    if !p.level.is_empty() { p.ready = move result }
+}
+
+/// Keep the previous live preview interactive. Only the requested, cold
+/// destination waits. A new action takes precedence over a pending preview.
+fn MenuPreload.route(mut p: MenuPreload, mut s: PlaySession, enabled: bool) {
+    if p.pending.is_empty() && s.ops.is_empty() { return }
+    let incoming = !s.ops.is_empty()
+    if incoming {
+        for i in 0u64..s.ops.len() {
+            match s.ops[i] {
+                .Save { .. } | .Export { .. } => {}
+                _ => { p.pending.clear(); s.loading_level = ""; break }
+            }
+        }
+    }
+    if s.mode != "menu" && !s.paused {
+        p.pending.clear()
+        s.loading_level = ""
+        return
+    }
+    if !incoming && !p.pending.is_empty() {
+        if enabled && p.work is .Some(_) { return }
+        std.mem.swap(mut p.pending, mut s.ops)
+        s.loading_level = ""
+    }
+    if !enabled || s.ops.len() != 1u64 || p.level.is_empty() { return }
+    if s.ops[0u64] is .Reset { level, .. } && level == p.level {
+        if p.work is .Some(_) {
+            std.mem.swap(mut p.pending, mut s.ops)
+            s.loading_level = p.level.clone()
+        } else if !p.ready.error.is_empty() {
+            // A failed speculative read cannot tear down the displayed run.
+            // Report it on demand. A later click may retry a repaired source.
+            s.ui.notice = p.ready.error.clone()
+            s.ops.clear()
+            p.ready = MenuCookResult {}
+            p.level = ""
+        }
+    }
+}
+
+fn MenuPreload.take_level(mut p: MenuPreload, level: str) -> Option<LiveSealedScene> {
+    if p.level != level || p.ready.packed.is_empty() { return .None }
+    let .Ok(scene) = try p.ready.packed.pop() else { return .None }
+    p.level = ""
+    .Some(move scene)
+}
+
+fn MenuPreload.close(move p: MenuPreload) {
+    let MenuPreload { work, .. } = move p
+    if move work is .Some(job) { MenuCook.close(move job) }
+}

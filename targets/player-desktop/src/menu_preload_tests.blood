@@ -1,0 +1,122 @@
+namespace pe_player_desktop
+
+priv fn write_menu_pair(root:str) -> bool needs { std.sys.Fs } {
+    if !write_live_fixture(root,"menu-pair","1","dark") { return false }
+    let game = r#"{"schema":1,"id":"menu-pair","name":"Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"fog":0.25},"play":{"levels":{"version":1,"initial":"a","scenes":{"a":{"camera":"cam_a"},"b":{"roots":["cam_b"],"camera":"cam_b","environment":{"fog":1.75,"exposure":0.5}}}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"cam_a","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":48}}},
+        {"id":"cam_b","name":"Camera","components":{"Transform":{"translation":[4,6,2]},"Camera":{"target":[0,0,0],"fov":66}}}
+    ]}"#
+    (try std.sys.Fs.write("${root}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok() &&
+        (try std.sys.Fs.write("${root}/game.json",std.bytes.of_str(game))).is_ok()
+}
+
+test "menu preload keeps a live preview and routes Enter to the requested level" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = fresh_saves("menu-preload-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_pair(dir)
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let s = PlaySession.open(dir,read_folder(dir),"${dir}/data","build",1000u64)
+        assert s.has_started()
+        let speaker = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        s.mode = "menu"
+        let p = MenuPreload {}
+        defer { MenuPreload.close(move p) }
+        p.start(dir,s.live_current,"b",.Rgba8)
+        assert p.work is .Some(_) && s.loading_level.is_empty()
+        s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        p.route(mut s,true)
+        assert s.ops.is_empty() && s.loading_level=="b" && p.pending.len()==1u64
+        s.queue_launch("start",script_step_options(r#"{"level":"a"}"#))
+        p.route(mut s,true)
+        assert s.ops.is_empty() && p.pending.len()==1u64 && s.loading_level=="b"
+        assert s.mode=="menu" && desktop_active_level_id(s.launch_template(project),.None)=="a" && s.tick()==0u32
+        // Join only in the test. A live window polls the one-shot mailbox.
+        let .Some(job) = move p.work.take() else { assert false; return }
+        let MenuCook { thread, done } = move job
+        std.sys.Thread.join(move thread)
+        let message = done.try_recv()
+        std.sync.Channel.release(move done)
+        let .Ok(result) = move message else { assert false; return }
+        assert result.error.is_empty()
+        assert result.packed.len()==1u64
+        p.ready = move result
+        let ui_only = s.live_current.clone_snap()
+        ui_only.build = "new-interface"
+        ui_only.ui_sha = "new-art"
+        p.poll(ui_only)
+        assert p.ready.packed.len()==1u64
+        p.route(mut s,true)
+        assert s.ops.len()==1u64 && s.loading_level.is_empty()
+        flush_desktop_ops(mut s,project,mut devices,mut speaker,2000u64,false)
+        assert s.mode=="playing" && s.tick()==0u32 && desktop_active_level_id(s.launch_template(project),.None)=="b"
+        assert s.run is .Some(opened) && opened.state.play.camera.fov==66.0f32
+        assert p.take_level("a") is .None
+        let .Some(ready) = p.take_level("b") else { assert false; return }
+        assert ready.level=="b" && ready.pack.project.scene.scene=="b"
+        assert p.take_level("b") is .None
+    }
+}
+
+test "menu preload cancels promptly, rejects stale scenery and leaves failed switches intact" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live } {
+        let dir = fresh_saves("menu-cancel-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_pair(dir)
+        let s = PlaySession.open(dir,read_folder(dir),"${dir}/data","build",1000u64)
+        s.mode = "menu"
+        let p = MenuPreload {}
+        defer { MenuPreload.close(move p) }
+        p.start(dir,s.live_current,"b",.Rgba8)
+        s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        p.route(mut s,true)
+        s.queue_launch("menu",script_step_options(r#"{"level":"a"}"#))
+        p.route(mut s,true)
+        assert s.ops.len()==1u64 && p.pending.is_empty() && s.loading_level.is_empty()
+        s.ops.clear()
+        s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        s.queue_launch("start",script_step_options(r#"{"level":"a"}"#))
+        assert s.ops.len()==1u64 && s.ops[0u64] is .Reset { menu,level,.. } && !menu && level=="b"
+        s.ops.clear()
+        let changed = s.live_current.clone_snap()
+        changed.build = "second-build"
+        changed.models_sha = "changed"
+        p.poll(changed)
+        assert p.level.is_empty() && p.ready.packed.is_empty()
+        let failed = MenuPreload { level:"b", ready:MenuCookResult { error:"unavailable" } }
+        defer { MenuPreload.close(move failed) }
+        s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        failed.route(mut s,true)
+        assert s.ui.notice=="unavailable" && s.ops.is_empty() && s.loading_level.is_empty()
+        assert s.run is .Some(active) && active.state.tick==0u32 &&
+            active.state.play.runtime.levels is .Some(live) && live.active_level=="a"
+    }
+}
+
+test "menu preload same-course launch restores the original physics and empty tape" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let dir = fresh_saves("menu-fork-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_pair(dir)
+        let project = read_folder(dir).project
+        let s = PlaySession.open(dir,read_folder(dir),"${dir}/data","build",1000u64)
+        let .Some(prior) = s.run.take() else { assert false; return }
+        assert prior.issue(world.Command.input("move",1u32,0u8,"{}")) is .Ok(_)
+        assert prior.step_n(3u32) is .Ok(3u32)
+        s.run = .Some(move prior)
+        assert s.same_opening(1u32,0u8,"a")
+        assert !s.same_opening(1u32,0u8,"b") && !s.same_opening(42u32,0u8,"a")
+        assert !s.same_opening(1u32,1u8,"a")
+        let .Ok(clean) = s.prepare_launch(project,1u32,0u8,"a") else { assert false; return }
+        assert clean.state.tick==0u32 && clean.inputs.commands.is_empty() && s.tick()==3u32
+        s.scene_reload_needed = true
+        assert !s.same_opening(1u32,0u8,"a")
+        let .Ok(cold) = s.prepare_launch(project,1u32,0u8,"a") else { assert false; return }
+        assert clean.digest()==cold.digest()
+        assert clean.step_n(3u32) is .Ok(3u32) && cold.step_n(3u32) is .Ok(3u32)
+        assert clean.digest()==cold.digest()
+    }
+}
