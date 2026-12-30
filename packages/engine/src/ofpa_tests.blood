@@ -789,3 +789,315 @@ test "w16_2_ofpa_security_path_traversal_symlink_and_malformed_manifest_rejectio
         }
     }
 }
+
+test "w16_2_ofpa_audit_grid_cell_size_no_false_modify_delete_and_exact_i64_json_eq" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 1. Direct exact JSON equality (`ofpa_json_eq`): lossless >2^53 integers & duplicate-key objects
+        let .Ok(i_a) = try std.json.Value.parse("9007199254740992") else { assert false; return }
+        let .Ok(i_b) = try std.json.Value.parse("9007199254740993") else { assert false; return }
+        let .Ok(i_a2) = try std.json.Value.parse("9007199254740992") else { assert false; return }
+        assert !ofpa_json_eq(i_a, i_b)
+        assert ofpa_json_eq(i_a, i_a2)
+
+        let .Ok(neg_a) = try std.json.Value.parse("-9007199254740992") else { assert false; return }
+        let .Ok(neg_b) = try std.json.Value.parse("-9007199254740993") else { assert false; return }
+        assert !ofpa_json_eq(neg_a, neg_b)
+
+        let .Ok(u_a) = try std.json.Value.parse("18446744073709551614") else { assert false; return }
+        let .Ok(u_b) = try std.json.Value.parse("18446744073709551615") else { assert false; return }
+        assert !ofpa_json_eq(u_a, u_b)
+
+        let .Ok(int_one) = try std.json.Value.parse("1") else { assert false; return }
+        let .Ok(flt_one) = try std.json.Value.parse("1.0") else { assert false; return }
+        assert !ofpa_json_eq(int_one, flt_one)
+
+        let .Ok(dup_obj) = try std.json.Value.parse("{\"x\":1,\"x\":1}") else { assert false; return }
+        let .Ok(xy_obj) = try std.json.Value.parse("{\"x\":1,\"y\":2}") else { assert false; return }
+        let .Ok(dup_last) = try std.json.Value.parse("{\"x\":1,\"x\":2}") else { assert false; return }
+        let .Ok(x2_obj) = try std.json.Value.parse("{\"x\":2}") else { assert false; return }
+        assert !ofpa_json_eq(dup_obj, xy_obj)
+        assert !ofpa_json_eq(xy_obj, dup_obj)
+        assert ofpa_json_eq(dup_last, x2_obj)
+
+        let root = host_temp_dir("pe-w16-2-ofpa-audit1-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 2. `ours` changes ONLY `grid_cell_size` (128 -> 64) while `theirs` deletes an untouched actor
+        //    and edits another actor at x=80 (whose envelope `"cell"` changes from [0,0] to [1,0]!).
+        let base_a = Vec.new<str>()
+        base_a.push(ofpa_make_actor_json("to_delete", "Delete Me", 80.0, 0.0, 80.0, 2.0, 2.0, 2.0, "#111111", []))
+        base_a.push(ofpa_make_actor_json("theirs_edited", "Edited", 80.0, 0.0, 10.0, 2.0, 2.0, 2.0, "#333333", []))
+        base_a.push(ofpa_make_actor_json("untouched", "Untouched", 96.0, 0.0, 96.0, 2.0, 2.0, 2.0, "#555555", []))
+
+        let theirs_a = Vec.new<str>()
+        // `to_delete` deleted in theirs; `theirs_edited` modified; `untouched` unchanged
+        theirs_a.push(ofpa_make_actor_json("theirs_edited", "Edited", 80.0, 0.0, 10.0, 2.0, 2.0, 2.0, "#ff4400", []))
+        theirs_a.push(ofpa_make_actor_json("untouched", "Untouched", 96.0, 0.0, 96.0, 2.0, 2.0, 2.0, "#555555", []))
+
+        let dir_b = "${root}/cell_base"
+        let dir_o = "${root}/cell_ours"
+        let dir_t = "${root}/cell_theirs"
+        let .Ok(_) = explode_scene_to_ofpa(dir_b, "cell_lvl", ofpa_wrap_scene_json("main", base_a.view_of(), ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        // `ours` has IDENTICAL actors to `base`, ONLY `grid_cell_size` changed to 64.0!
+        let .Ok(_) = explode_scene_to_ofpa(dir_o, "cell_lvl", ofpa_wrap_scene_json("main", base_a.view_of(), ""), 64.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(dir_t, "cell_lvl", ofpa_wrap_scene_json("main", theirs_a.view_of(), ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+
+        let .Ok(m_res) = three_way_merge_ofpa(dir_b, dir_o, dir_t) else { assert false; return }
+        assert m_res.clean
+        std.test.assert_eq("0 false conflicts on grid_cell_size + delete", m_res.conflicts.len(), 0u64)
+        std.test.assert_eq("merged grid_cell_size adopted 64.0", m_res.merged_manifest.grid_cell_size, 64.0)
+        std.test.assert_eq("2 remaining actors after clean delete", m_res.merged_manifest.actors.len(), 2u64)
+        assert m_res.merged_manifest.find_actor_index("to_delete") is .None
+        assert m_res.removed_actors.contains("to_delete")
+        std.test.assert_eq("0 false auto_merged entries", m_res.auto_merged_actors.len(), 0u64)
+        let .Some(ed_json) = m_res.merged_actors.get_view("theirs_edited") else { assert false; return }
+        assert ed_json.contains("#ff4400")
+        let .Some(ed_idx) = m_res.merged_manifest.find_actor_index("theirs_edited") else { assert false; return }
+        std.test.assert_eq("recomputed cell_x under 64.0 grid", m_res.merged_manifest.actors[ed_idx].cell_x, 1i32)
+
+        // Symmetric: `theirs` changes grid_cell_size only while `ours` deletes `to_delete` -> clean!
+        let .Ok(m_sym) = three_way_merge_ofpa(dir_b, dir_t, dir_o) else { assert false; return }
+        assert m_sym.clean
+        std.test.assert_eq("0 false conflicts symmetric grid_cell_size + delete", m_sym.conflicts.len(), 0u64)
+        assert m_sym.merged_manifest.find_actor_index("to_delete") is .None
+        assert m_sym.removed_actors.contains("to_delete")
+        std.test.assert_eq("0 false auto_merged symmetric", m_sym.auto_merged_actors.len(), 0u64)
+
+        // 3. 64-bit integer field `9007199254740992 -> 9007199254740993` in diff AND 3-way merge/conflict!
+        let seed_base = ["{\"id\":\"seed_actor\",\"name\":\"Seed\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"world.Rng\":{\"seed\":9007199254740992,\"label\":\"alpha\"}}}}"]
+        let seed_ours = ["{\"id\":\"seed_actor\",\"name\":\"Seed\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"world.Rng\":{\"seed\":9007199254740993,\"label\":\"alpha\"}}}}"]
+        let seed_theirs_ok = ["{\"id\":\"seed_actor\",\"name\":\"Seed\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"world.Rng\":{\"seed\":9007199254740992,\"label\":\"beta\"}}}}"]
+        let seed_theirs_bad = ["{\"id\":\"seed_actor\",\"name\":\"Seed\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"PluginData\":{\"world.Rng\":{\"seed\":9007199254740994,\"label\":\"alpha\"}}}}"]
+
+        let sb_dir = "${root}/seed_base"
+        let so_dir = "${root}/seed_ours"
+        let st_ok_dir = "${root}/seed_theirs_ok"
+        let st_bad_dir = "${root}/seed_theirs_bad"
+        let .Ok(_) = explode_scene_to_ofpa(sb_dir, "seed_lvl", ofpa_wrap_scene_json("main", seed_base, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(so_dir, "seed_lvl", ofpa_wrap_scene_json("main", seed_ours, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(st_ok_dir, "seed_lvl", ofpa_wrap_scene_json("main", seed_theirs_ok, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa(st_bad_dir, "seed_lvl", ofpa_wrap_scene_json("main", seed_theirs_bad, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+
+        // Diff MUST detect 9007199254740992 -> 9007199254740993!
+        let .Ok(sdiff) = diff_ofpa_trees(sb_dir, so_dir) else { assert false; return }
+        let saw_seed_diff = false
+        for i in 0u64..sdiff.changes.len() {
+            if sdiff.changes[i] is .Modified { actor_id, field_diffs, .. } && actor_id == "seed_actor" {
+                for j in 0u64..field_diffs.len() {
+                    let fd = field_diffs[j]
+                    if fd.component == "PluginData" && fd.field_path == "world.Rng.seed" && fd.kind == .Modified {
+                        std.test.assert_eq("i64 diff before", fd.before_json, .Some("9007199254740992"))
+                        std.test.assert_eq("i64 diff after", fd.after_json, .Some("9007199254740993"))
+                        saw_seed_diff = true
+                    }
+                }
+            }
+        }
+        assert saw_seed_diff
+
+        // Disjoint merge MUST preserve 9007199254740993 (not lose it to base!) AND merge label="beta"
+        let .Ok(sm_ok) = three_way_merge_ofpa(sb_dir, so_dir, st_ok_dir) else { assert false; return }
+        assert sm_ok.clean
+        let .Some(sm_json) = sm_ok.merged_actors.get_view("seed_actor") else { assert false; return }
+        assert sm_json.contains("\"seed\":9007199254740993")
+        assert sm_json.contains("\"label\":\"beta\"")
+
+        // Conflicting edit (9007199254740993 vs 9007199254740994) MUST emit FieldConflict!
+        let .Ok(sm_bad) = three_way_merge_ofpa(sb_dir, so_dir, st_bad_dir) else { assert false; return }
+        assert !sm_bad.clean
+        std.test.assert_eq("1 i64 field conflict", sm_bad.conflicts.len(), 1u64)
+        std.test.assert_eq("conflict kind", sm_bad.conflicts[0u64].kind, ActorConflictKind.FieldConflict)
+        std.test.assert_eq("conflict field_path", sm_bad.conflicts[0u64].field_path, "world.Rng.seed")
+        std.test.assert_eq("conflict base", sm_bad.conflicts[0u64].base_json, .Some("9007199254740992"))
+        std.test.assert_eq("conflict ours", sm_bad.conflicts[0u64].ours_json, .Some("9007199254740993"))
+        std.test.assert_eq("conflict theirs", sm_bad.conflicts[0u64].theirs_json, .Some("9007199254740994"))
+    }
+}
+
+test "w16_2_ofpa_audit_external_actors_symlink_windows_slugs_and_f32_finite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 1. Windows reserved device names rejected case-insensitively in `validate_level_slug`
+        let win_reserved = [
+            "CON", "con", "Con",
+            "PRN", "prn", "Prn",
+            "AUX", "aux", "AuX",
+            "NUL", "nul", "Nul",
+            "COM1", "com1", "COM5", "com9", "Com9",
+            "LPT1", "lpt1", "LPT4", "lpt9", "LpT9",
+        ]
+        for i in 0u64..win_reserved.len() {
+            match validate_level_slug(win_reserved[i]) {
+                .Err(f) => std.test.assert_eq("win reserved slug rejected", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+        // Safe look-alike slugs remain valid
+        let safe_slugs = ["console", "com0", "com10", "lpt0", "lpt10", "null_island", "aux_room"]
+        for i in 0u64..safe_slugs.len() {
+            assert validate_level_slug(safe_slugs[i]).is_ok()
+        }
+
+        // 2. `f32.is_finite` rejects 1e40 overflowing to +Inf in `OfpaManifest.from_json` AND AABB bounds arithmetic
+        let inf_bounds_manifest = "{\"format\":\"pe.ofpa.v1\",\"schema\":1,\"levelSlug\":\"lvl\",\"sceneName\":\"main\",\"sceneSchema\":1,\"gridCellSize\":128.0,\"dataLayers\":[],\"sceneMeta\":{},\"actors\":[{\"actorId\":\"hero\",\"fileRelPath\":\"__external_actors__/lvl/00/00/0000000000000000000000000000000000000000000000000000000000000000.actor.json\",\"cellX\":0,\"cellZ\":0,\"boundsMin\":[0,0,0],\"boundsMax\":[1e40,1,1],\"dataLayers\":[],\"contentDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}"
+        assert OfpaManifest.from_json(inf_bounds_manifest).is_err()
+
+        let root = host_temp_dir("pe-w16-2-ofpa-audit2-${std.sys.Process.pid()}")
+        let outside = "${root}_outside"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.remove_tree(outside)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(outside)
+        }
+
+        // Overflowing f64->f32 translation, Light.radius=1e40, tx+half > f32::MAX, and scale*halfExtents > f32::MAX
+        let huge_actors = Vec.new<str>()
+        huge_actors.push("{\"id\":\"tx_overflow\",\"name\":\"Tx\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[1e40,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}")
+        huge_actors.push("{\"id\":\"light_overflow\",\"name\":\"Lt\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Light\":{\"radius\":1e40}}}")
+        huge_actors.push("{\"id\":\"sum_overflow\",\"name\":\"Sum\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[3.0e38,0.0,-3.0e38],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"Visual\":{\"size\":[3.0e38,2.0,3.0e38]}}}")
+        huge_actors.push("{\"id\":\"mul_overflow\",\"name\":\"Mul\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[1.0,0.0,1.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0e20,1.0,1.0]},\"Body\":{\"shape\":{\"halfExtents\":[1.0e25,1.0,1.0]}}}}")
+        let f32_dir = "${root}/f32_finite"
+        let .Ok(ws_f32) = explode_scene_to_ofpa(f32_dir, "f32_lvl", ofpa_wrap_scene_json("main", huge_actors.view_of(), ""), 128.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        std.test.assert_eq("4 huge-float actors safely exploded", ws_f32.manifest.actors.len(), 4u64)
+        for i in 0u64..ws_f32.manifest.actors.len() {
+            let a = ws_f32.manifest.actors[i]
+            for k in 0u64..3u64 {
+                assert std.f32.is_finite(a.bounds_min[k])
+                assert std.f32.is_finite(a.bounds_max[k])
+                assert a.bounds_min[k] <= a.bounds_max[k]
+            }
+        }
+        assert reassemble_scene_from_ofpa(f32_dir).is_ok()
+
+        // 3. Replacing `__external_actors__` directory itself with a symlink to an external directory
+        //    MUST be rejected cleanly by `reassemble_scene_from_ofpa_disk_scan`!
+        let sym_root = "${root}/sym_root"
+        let valid_actors = [ofpa_make_actor_json("a1", "A1", 1.0, 0.0, 1.0, 2.0, 2.0, 2.0, "#123456", [])]
+        let .Ok(_) = explode_scene_to_ofpa(sym_root, "sym_lvl", ofpa_wrap_scene_json("main", valid_actors, ""), 128.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
+        let moved_actors_dir = "${outside}/${OFPA_ACTORS_DIR}"
+        let orig_actors_dir = "${sym_root}/${OFPA_ACTORS_DIR}"
+        assert (try std.sys.Fs.rename(orig_actors_dir, moved_actors_dir)).is_ok()
+        if (try std.sys.Fs.symlink(moved_actors_dir, orig_actors_dir)).is_ok() {
+            match reassemble_scene_from_ofpa_disk_scan(sym_root) {
+                .Err(f) => std.test.assert_eq("symlinked __external_actors__ rejected by disk scan", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+
+        // Even with 0 actors in manifest, symlinked `__external_actors__` must still be rejected!
+        let empty_root = "${root}/empty_sym_root"
+        let no_actors: [str; 0] = []
+        let .Ok(_) = explode_scene_to_ofpa(empty_root, "empty_lvl", ofpa_wrap_scene_json("main", no_actors, ""), 128.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        let empty_outside = "${outside}/empty_target"
+        assert (try std.sys.Fs.make_dir_all(empty_outside)).is_ok()
+        if (try std.sys.Fs.symlink(empty_outside, "${empty_root}/${OFPA_ACTORS_DIR}")).is_ok() {
+            match reassemble_scene_from_ofpa_disk_scan(empty_root) {
+                .Err(f) => std.test.assert_eq("empty manifest symlinked __external_actors__ rejected", f.code, "ofpa_path_traversal")
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "w16_2_ofpa_audit_datalayer_cycle_missing_parent_and_component_datalayers_set_merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16-2-ofpa-audit3-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let empty_scene = ofpa_wrap_scene_json("main", [], "")
+
+        // 1. Cross-branch DataLayer cycle (`layer_a -> layer_b` in ours vs `layer_b -> layer_a` in theirs)
+        //    MUST emit structured `DataLayerDefConflict` (NOT hard `Err`)!
+        let cyc_b = Vec.new<DataLayerDef>()
+        cyc_b.push(DataLayerDef.new("layer_a", .Activated, true, .None))
+        cyc_b.push(DataLayerDef.new("layer_b", .Activated, true, .None))
+
+        let cyc_o = Vec.new<DataLayerDef>()
+        cyc_o.push(DataLayerDef.new("layer_a", .Activated, true, .Some("layer_b")))
+        cyc_o.push(DataLayerDef.new("layer_b", .Activated, true, .None))
+
+        let cyc_t = Vec.new<DataLayerDef>()
+        cyc_t.push(DataLayerDef.new("layer_a", .Activated, true, .None))
+        cyc_t.push(DataLayerDef.new("layer_b", .Activated, true, .Some("layer_a")))
+
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cyc_b", "dl_lvl", empty_scene, 128.0, move cyc_b) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cyc_o", "dl_lvl", empty_scene, 128.0, move cyc_o) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cyc_t", "dl_lvl", empty_scene, 128.0, move cyc_t) else { assert false; return }
+
+        let .Ok(cyc_res) = three_way_merge_ofpa("${root}/cyc_b", "${root}/cyc_o", "${root}/cyc_t") else {
+            assert false; return
+        }
+        assert !cyc_res.clean
+        std.test.assert_eq("cross-branch cycle emits 1 DataLayerDefConflict", cyc_res.conflicts.len(), 1u64)
+        std.test.assert_eq("cycle conflict kind", cyc_res.conflicts[0u64].kind, ActorConflictKind.DataLayerDefConflict)
+        std.test.assert_eq("cycle conflict component", cyc_res.conflicts[0u64].component, "dataLayers")
+
+        // 2. Cross-branch missing parent (`ours` deletes `parent_dl`, `theirs` parents `child_dl -> parent_dl`)
+        //    MUST emit structured `DataLayerDefConflict` (NOT hard `Err`)!
+        let mp_b = Vec.new<DataLayerDef>()
+        mp_b.push(DataLayerDef.new("parent_dl", .Activated, true, .None))
+        mp_b.push(DataLayerDef.new("child_dl", .Activated, true, .None))
+
+        let mp_o = Vec.new<DataLayerDef>()
+        mp_o.push(DataLayerDef.new("child_dl", .Activated, true, .None))
+
+        let mp_t = Vec.new<DataLayerDef>()
+        mp_t.push(DataLayerDef.new("parent_dl", .Activated, true, .None))
+        mp_t.push(DataLayerDef.new("child_dl", .Activated, true, .Some("parent_dl")))
+
+        let .Ok(_) = explode_scene_to_ofpa("${root}/mp_b", "dl_lvl", empty_scene, 128.0, move mp_b) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/mp_o", "dl_lvl", empty_scene, 128.0, move mp_o) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/mp_t", "dl_lvl", empty_scene, 128.0, move mp_t) else { assert false; return }
+
+        let .Ok(mp_res) = three_way_merge_ofpa("${root}/mp_b", "${root}/mp_o", "${root}/mp_t") else {
+            assert false; return
+        }
+        assert !mp_res.clean
+        std.test.assert_eq("missing parent emits 1 DataLayerDefConflict", mp_res.conflicts.len(), 1u64)
+        std.test.assert_eq("missing parent conflict kind", mp_res.conflicts[0u64].kind, ActorConflictKind.DataLayerDefConflict)
+        std.test.assert_eq("missing parent field_path", mp_res.conflicts[0u64].field_path, "child_dl.parentLayer")
+
+        // 3. `components.DataLayers.layers` clean 3-way set-merge (both existing AND newly added)
+        let cdl_b = [
+            "{\"id\":\"actor_existing\",\"name\":\"Ex\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"DataLayers\":{\"layers\":[\"base\",\"old_layer\"]}}}",
+            "{\"id\":\"actor_added\",\"name\":\"Add\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[5.0,0.0,5.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]}}}",
+        ]
+        let cdl_o = [
+            "{\"id\":\"actor_existing\",\"name\":\"Ex\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"DataLayers\":{\"layers\":[\"base\",\"quest_a\"]}}}",
+            "{\"id\":\"actor_added\",\"name\":\"Add\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[5.0,0.0,5.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"DataLayers\":{\"layers\":[\"quest_a\"]}}}",
+        ]
+        let cdl_t = [
+            "{\"id\":\"actor_existing\",\"name\":\"Ex\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"DataLayers\":{\"layers\":[\"base\",\"old_layer\",\"audio_zone\"]}}}",
+            "{\"id\":\"actor_added\",\"name\":\"Add\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[5.0,0.0,5.0],\"rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0]},\"DataLayers\":{\"layers\":[\"audio_zone\"]}}}",
+        ]
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cdl_b", "cdl_lvl", ofpa_wrap_scene_json("main", cdl_b, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cdl_o", "cdl_lvl", ofpa_wrap_scene_json("main", cdl_o, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+        let .Ok(_) = explode_scene_to_ofpa("${root}/cdl_t", "cdl_lvl", ofpa_wrap_scene_json("main", cdl_t, ""), 128.0, Vec.new<DataLayerDef>()) else { assert false; return }
+
+        let .Ok(cdl_res) = three_way_merge_ofpa("${root}/cdl_b", "${root}/cdl_o", "${root}/cdl_t") else {
+            assert false; return
+        }
+        assert cdl_res.clean
+        std.test.assert_eq("0 conflicts on components.DataLayers.layers set-merge", cdl_res.conflicts.len(), 0u64)
+
+        let .Some(ex_idx) = cdl_res.merged_manifest.find_actor_index("actor_existing") else { assert false; return }
+        std.test.assert_eq("actor_existing merged 3 layers", cdl_res.merged_manifest.actors[ex_idx].data_layers.len(), 3u64)
+        std.test.assert_eq("ex[0]", cdl_res.merged_manifest.actors[ex_idx].data_layers[0u64], "audio_zone")
+        std.test.assert_eq("ex[1]", cdl_res.merged_manifest.actors[ex_idx].data_layers[1u64], "base")
+        std.test.assert_eq("ex[2]", cdl_res.merged_manifest.actors[ex_idx].data_layers[2u64], "quest_a")
+
+        let .Some(add_idx) = cdl_res.merged_manifest.find_actor_index("actor_added") else { assert false; return }
+        std.test.assert_eq("actor_added merged 2 layers", cdl_res.merged_manifest.actors[add_idx].data_layers.len(), 2u64)
+        std.test.assert_eq("add[0]", cdl_res.merged_manifest.actors[add_idx].data_layers[0u64], "audio_zone")
+        std.test.assert_eq("add[1]", cdl_res.merged_manifest.actors[add_idx].data_layers[1u64], "quest_a")
+    }
+}

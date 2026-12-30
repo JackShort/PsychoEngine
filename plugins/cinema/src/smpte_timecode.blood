@@ -21,6 +21,21 @@ namespace pe_cinema
 pub const GENLOCK_SNAP_MAGIC: [u8; 4] = [71u8, 76u8, 75u8, 49u8] // "GLK1"
 pub const GENLOCK_SNAP_VERSION: u8 = 1u8
 priv const GENLOCK_MAX_NODES: u64 = 4096u64
+priv const GENLOCK_MAX_NODE_ID_BYTES: u64 = 1024u64
+priv const GENLOCK_U32_MAX: u32 = 4294967295u32
+priv const GENLOCK_U64_MAX: u64 = 18446744073709551615u64
+
+@deterministic
+@inline
+priv fn glk_sat_add_u32(a: u32, b: u32) -> u32 {
+    if a <= GENLOCK_U32_MAX - b { a + b } else { GENLOCK_U32_MAX }
+}
+
+@deterministic
+@inline
+priv fn glk_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a <= GENLOCK_U64_MAX - b { a + b } else { GENLOCK_U64_MAX }
+}
 
 // ============================================================================
 // 1. SMPTE ST 12-1 Frame Rates & Timecode
@@ -652,16 +667,20 @@ pub fn GenlockCluster.is_dormant(c: GenlockCluster) -> bool {
 @inline
 pub fn GenlockCluster.shift_frame(mut _c: GenlockCluster, _delta: pe_math.Vec3) {}
 
-/// Current SMPTE timecode of the cluster (`start_timecode + master_frame`).
+/// Current SMPTE timecode of the cluster (`start_timecode + (master_frame % frames_per_24h)`).
 @deterministic
 pub fn GenlockCluster.current_timecode(c: GenlockCluster) -> SmpteTimecode {
-    c.start_timecode.add_frames(c.master_frame.to_i64())
+    let day = c.rate.frames_per_24h()
+    let offset = (c.master_frame % day).to_i64()
+    c.start_timecode.add_frames(offset)
 }
 
 /// Registers (or updates role/online status of) a render node in the genlock cluster.
+/// Enforces `node_id` byte length in `1..=1024` and unique `node_id`s.
 @deterministic
 pub fn GenlockCluster.register_node(mut c: GenlockCluster, node_id: str, role: GenlockRole) -> bool {
-    if node_id.is_empty() { return false }
+    let id_bs: [u8] = node_id
+    if id_bs.is_empty() || id_bs.len() > GENLOCK_MAX_NODE_ID_BYTES { return false }
     for i in 0u64..c.nodes.len() {
         if c.nodes[i].node_id == node_id {
             c.nodes[i].role = role
@@ -819,19 +838,19 @@ pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarri
         }
 
         if !c.nodes[i].ready_for_barrier {
-            c.nodes[i].missed_barriers += 1u32
+            c.nodes[i].missed_barriers = glk_sat_add_u32(c.nodes[i].missed_barriers, 1u32)
             match c.pll.policy {
                 .SnapImmediate => {
-                    c.nodes[i].dropped_frames += 1u64
+                    c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
                     c.nodes[i].reported_frame = c.master_frame
-                    c.nodes[i].resync_count += 1u64
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                     resynced += 1u32
                 }
                 .SlewPll => {
                     if c.nodes[i].missed_barriers >= c.pll.max_barrier_wait_steps || frame_gap >= thresh {
-                        c.nodes[i].dropped_frames += 1u64
+                        c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
                         c.nodes[i].reported_frame = c.master_frame
-                        c.nodes[i].resync_count += 1u64
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                         resynced += 1u32
                     } else {
                         blocking_pending += 1u32
@@ -840,9 +859,9 @@ pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarri
                 .HoldBarrier => {
                     if c.barrier_wait_steps >= c.pll.max_barrier_wait_steps {
                         // Break deadlock after timeout via deterministic recovery resync.
-                        c.nodes[i].dropped_frames += 1u64
+                        c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
                         c.nodes[i].reported_frame = c.master_frame
-                        c.nodes[i].resync_count += 1u64
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                         resynced += 1u32
                     } else {
                         blocking_pending += 1u32
@@ -851,23 +870,23 @@ pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarri
             }
         } else if frame_gap >= thresh {
             // Node checked in, but its frame index slipped beyond tolerance.
-            c.nodes[i].dropped_frames += frame_gap
+            c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, frame_gap)
             match c.pll.policy {
                 .SnapImmediate => {
                     c.nodes[i].reported_frame = c.master_frame
-                    c.nodes[i].resync_count += 1u64
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                     resynced += 1u32
                 }
                 .SlewPll => {
                     // Snap coarse frame gap while preserving PLL frequency lock.
                     c.nodes[i].reported_frame = c.master_frame
-                    c.nodes[i].resync_count += 1u64
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                     resynced += 1u32
                 }
                 .HoldBarrier => {
                     if c.barrier_wait_steps >= c.pll.max_barrier_wait_steps {
                         c.nodes[i].reported_frame = c.master_frame
-                        c.nodes[i].resync_count += 1u64
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
                         resynced += 1u32
                     } else {
                         blocking_pending += 1u32
@@ -878,7 +897,7 @@ pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarri
     }
 
     if blocking_pending > 0u32 {
-        c.barrier_wait_steps += 1u32
+        c.barrier_wait_steps = glk_sat_add_u32(c.barrier_wait_steps, 1u32)
         return GenlockBarrierResult {
             locked: false
             master_frame: c.master_frame
@@ -890,8 +909,8 @@ pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarri
         }
     }
 
-    // Barrier locked: advance strictly monotonic master frame & reset ready latches.
-    c.master_frame += 1u64
+    // Barrier locked: advance saturating monotonic master frame & reset ready latches.
+    c.master_frame = glk_sat_add_u64(c.master_frame, 1u64)
     c.master_time_sec = c.master_frame.to_f64() * c.rate.frame_duration_sec()
     c.barrier_wait_steps = 0u32
     for i in 0u64..c.nodes.len() {
@@ -919,7 +938,7 @@ pub fn GenlockCluster.force_resync_all(mut c: GenlockCluster) {
         c.nodes[i].phase_error_sec = 0.0
         c.nodes[i].smoothed_phase_sec = 0.0
         c.nodes[i].missed_barriers = 0u32
-        c.nodes[i].resync_count += 1u64
+        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
     }
     c.barrier_wait_steps = 0u32
 }
@@ -990,7 +1009,9 @@ priv fn glk_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
 priv fn glk_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
     let len = glk_get_u32(bs, mut off)?.to_u64()
     let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
-    if len > 1024u64 || len > rem { fail cin_err("GLK1 truncated or oversized string") }
+    if len == 0u64 || len > GENLOCK_MAX_NODE_ID_BYTES || len > rem {
+        fail cin_err("GLK1 node_id length must be 1..=1024 and fit in remaining bytes")
+    }
     let s = std.text.from_utf8_lossy(bs[off..(off + len)])
     off += len
     s
@@ -1066,15 +1087,17 @@ pub fn GenlockCluster.decode_snapshot(bs: [u8], mut off: u64) -> GenlockCluster 
     let max_barrier_wait_steps = glk_get_u32(bs, mut off)?
     let policy = GenlockResyncPolicy.from_u8(glk_get_u8(bs, mut off)?)?
 
-    // Minimum bytes per node: 4 (id len) + 1 (role) + 8 + 1 + 7*8 + 2*8 + 4 = 90 bytes
+    // Minimum bytes per node: 4 (id len) + 1 (min 1B id) + 1 (role) + 8 + 1 + 7*8 + 2*8 + 4 = 91 bytes
     let node_count = glk_get_u32(bs, mut off)?.to_u64()
     let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
-    if node_count > GENLOCK_MAX_NODES || node_count > rem / 90u64 {
+    if node_count > GENLOCK_MAX_NODES || node_count > rem / 91u64 {
         fail cin_err("GLK1 node_count exceeds limit or remaining payload bytes")
     }
+    let seen_ids = Vec.with_capacity<str>(node_count)
     let nodes = Vec.with_capacity<GenlockNodeState>(node_count)
     for _ in 0u64..node_count {
         let node_id = glk_get_str(bs, mut off)?
+        seen_ids.push(node_id.clone())
         let role = GenlockRole.from_u8(glk_get_u8(bs, mut off)?)?
         let reported_frame = glk_get_u64(bs, mut off)?
         let flags = glk_get_u8(bs, mut off)?
@@ -1106,6 +1129,14 @@ pub fn GenlockCluster.decode_snapshot(bs: [u8], mut off: u64) -> GenlockCluster 
             online: (flags & 4u8) != 0u8
             missed_barriers
         })
+    }
+    if seen_ids.len() > 1u64 {
+        pe_codec.sort_strings(mut seen_ids)
+        for si in 1u64..seen_ids.len() {
+            if seen_ids[si] == seen_ids[si - 1u64] {
+                fail cin_err("GLK1 duplicate node_id")
+            }
+        }
     }
 
     GenlockCluster {

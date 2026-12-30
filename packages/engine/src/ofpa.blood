@@ -361,7 +361,35 @@ priv fn has_nul_or_control(s: str) -> bool {
     false
 }
 
-/// Validates a level slug for safe directory naming (`[A-Za-z0-9_-]{1,128}`).
+priv fn ascii_upper(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+priv fn is_windows_reserved_device_name(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 3u64 {
+        let c0 = ascii_upper(b[0u64])
+        let c1 = ascii_upper(b[1u64])
+        let c2 = ascii_upper(b[2u64])
+        if c0 == 67u8 && c1 == 79u8 && c2 == 78u8 { return true } // CON
+        if c0 == 80u8 && c1 == 82u8 && c2 == 78u8 { return true } // PRN
+        if c0 == 65u8 && c1 == 85u8 && c2 == 88u8 { return true } // AUX
+        if c0 == 78u8 && c1 == 85u8 && c2 == 76u8 { return true } // NUL
+    } else if n == 4u64 {
+        let c0 = ascii_upper(b[0u64])
+        let c1 = ascii_upper(b[1u64])
+        let c2 = ascii_upper(b[2u64])
+        let c3 = b[3u64]
+        if c3 >= 49u8 && c3 <= 57u8 { // '1'..'9'
+            if c0 == 67u8 && c1 == 79u8 && c2 == 77u8 { return true } // COM1..9
+            if c0 == 76u8 && c1 == 80u8 && c2 == 84u8 { return true } // LPT1..9
+        }
+    }
+    false
+}
+
+/// Validates a level slug for safe directory naming (`[A-Za-z0-9_-]{1,128}`),
+/// rejecting Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
 pub fn validate_level_slug(slug: str) -> Result<(), EngineFault> {
     let b: [u8] = slug
     if b.is_empty() || b.len() > OFPA_MAX_SLUG_LEN {
@@ -371,6 +399,9 @@ pub fn validate_level_slug(slug: str) -> Result<(), EngineFault> {
         if !is_slug_byte(b[i]) {
             return .Err(EngineFault.new("ofpa_path_traversal", "invalid character in OFPA level slug '${slug}'"))
         }
+    }
+    if is_windows_reserved_device_name(b) {
+        return .Err(EngineFault.new("ofpa_path_traversal", "OFPA level slug '${slug}' is a Windows reserved device name"))
     }
     .Ok(())
 }
@@ -749,6 +780,87 @@ priv fn push_value_pretty(mut out: std.bytes.Bytes, v: std.json.Value, depth: u6
     }
 }
 
+priv fn is_json_int_text(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { // '.', 'e', 'E'
+            return false
+        }
+    }
+    true
+}
+
+priv fn ofpa_json_number_eq(a_text: str, b_text: str) -> bool {
+    if a_text == b_text { return true }
+    let a_int = is_json_int_text(a_text)
+    let b_int = is_json_int_text(b_text)
+    if a_int && b_int {
+        let ia_opt: Option<i64> = try std.num.parse_i64(a_text)
+        let ib_opt: Option<i64> = try std.num.parse_i64(b_text)
+        if ia_opt is .Some(ia) && ib_opt is .Some(ib) {
+            return ia == ib
+        }
+        let ua_opt: Option<u64> = try std.num.parse_u64(a_text)
+        let ub_opt: Option<u64> = try std.num.parse_u64(b_text)
+        if ua_opt is .Some(ua) && ub_opt is .Some(ub) {
+            return ua == ub
+        }
+        return false
+    }
+    if a_int != b_int {
+        return false
+    }
+    let fa = std.num.parse_f64(a_text) catch { _ => return false }
+    let fb = std.num.parse_f64(b_text) catch { _ => return false }
+    std.f64.is_finite(fa) && std.f64.is_finite(fb) && fa == fb
+}
+
+/// Strict exact JSON value equality:
+/// - Compares integer tokens (`i64` / `u64`) losslessly (never rounds integers > 2^53 via `f64`).
+/// - Compares finite floats (`f64`) strictly without aliasing `Int` to `Float`.
+/// - Compares objects after deduplicating (last-key-wins) and sorting keys so duplicate-key
+///   objects such as `{"x":1,"x":1}` and `{"x":1,"y":2}` are never falsely equal.
+pub fn ofpa_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => {
+            let .Bool { value: bv } = b else { return false }
+            av == bv
+        }
+        .Number { value: av } => {
+            let .Number { value: bv } = b else { return false }
+            ofpa_json_number_eq(av.text, bv.text)
+        }
+        .Str { value: av } => {
+            let .Str { value: bv } = b else { return false }
+            av == bv
+        }
+        .List { items: ai } => {
+            let .List { items: bi } = b else { return false }
+            if ai.len() != bi.len() { return false }
+            for i in 0u64..ai.len() {
+                if !ofpa_json_eq(ai[i], bi[i]) { return false }
+            }
+            true
+        }
+        .Object { keys: ak, values: av } => {
+            let .Object { keys: bk, values: bv } = b else { return false }
+            let a_ord = sorted_unique_key_indices(ak.view_of())
+            let b_ord = sorted_unique_key_indices(bk.view_of())
+            if a_ord.len() != b_ord.len() { return false }
+            for i in 0u64..a_ord.len() {
+                let ai = a_ord[i]
+                let bi = b_ord[i]
+                if ak[ai] != bk[bi] { return false }
+                if !ofpa_json_eq(av[ai], bv[bi]) { return false }
+            }
+            true
+        }
+    }
+}
+
 priv fn encode_value_compact(v: std.json.Value) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64)
     push_value_compact(mut out, v)
@@ -809,7 +921,9 @@ priv fn extract_finite_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
         let .Number { value } = items[i] else { return .None }
         let x = std.num.parse_f64(value.text) catch { _ => return .None }
         if !std.f64.is_finite(x) { return .None }
-        out[i] = x.to_f32()
+        let xf = x.to_f32()
+        if !std.f32.is_finite(xf) { return .None }
+        out[i] = xf
     }
     .Some(out)
 }
@@ -906,13 +1020,23 @@ priv fn extract_actor_bounds_and_cell(
             if body.get_view("shape") is .Some(shape) {
                 if shape.get_view("halfExtents") is .Some(hev) {
                     if extract_finite_f32_3(hev) is .Some(he) {
-                        half = [std.f32.abs(he[0u64]) * sx, std.f32.abs(he[1u64]) * sy, std.f32.abs(he[2u64]) * sz]
-                        found_ext = true
+                        let hx = std.f32.abs(he[0u64]) * sx
+                        let hy = std.f32.abs(he[1u64]) * sy
+                        let hz = std.f32.abs(he[2u64]) * sz
+                        if std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                            half = [hx, hy, hz]
+                            found_ext = true
+                        }
                     }
                 } else if extract_finite_f64_opt(shape, "radius") is .Some(r) {
                     let rf = std.f32.abs(r.to_f32())
-                    half = [rf * sx, rf * sy, rf * sz]
-                    found_ext = true
+                    let hx = rf * sx
+                    let hy = rf * sy
+                    let hz = rf * sz
+                    if std.f32.is_finite(rf) && std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                        half = [hx, hy, hz]
+                        found_ext = true
+                    }
                 }
             }
         }
@@ -920,8 +1044,13 @@ priv fn extract_actor_bounds_and_cell(
             if comps.get_view("Visual") is .Some(vis) {
                 if vis.get_view("size") is .Some(szv) {
                     if extract_finite_f32_3(szv) is .Some(vs) {
-                        half = [0.5f32 * std.f32.abs(vs[0u64]) * sx, 0.5f32 * std.f32.abs(vs[1u64]) * sy, 0.5f32 * std.f32.abs(vs[2u64]) * sz]
-                        found_ext = true
+                        let hx = 0.5f32 * std.f32.abs(vs[0u64]) * sx
+                        let hy = 0.5f32 * std.f32.abs(vs[1u64]) * sy
+                        let hz = 0.5f32 * std.f32.abs(vs[2u64]) * sz
+                        if std.f32.is_finite(hx) && std.f32.is_finite(hy) && std.f32.is_finite(hz) {
+                            half = [hx, hy, hz]
+                            found_ext = true
+                        }
                     }
                 }
             }
@@ -930,14 +1059,27 @@ priv fn extract_actor_bounds_and_cell(
             if comps.get_view("Light") is .Some(lt) {
                 if extract_finite_f64_opt(lt, "radius") is .Some(r) {
                     let rf = std.f32.abs(r.to_f32())
-                    half = [rf, rf, rf]
+                    if std.f32.is_finite(rf) {
+                        half = [rf, rf, rf]
+                    }
                 }
             }
         }
     }
 
-    let bmin: [f32; 3] = [tx[0u64] - half[0u64], tx[1u64] - half[1u64], tx[2u64] - half[2u64]]
-    let bmax: [f32; 3] = [tx[0u64] + half[0u64], tx[1u64] + half[1u64], tx[2u64] + half[2u64]]
+    let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..3u64 {
+        let lo = tx[k] - half[k]
+        let hi = tx[k] + half[k]
+        if std.f32.is_finite(lo) && std.f32.is_finite(hi) && lo <= hi {
+            bmin[k] = lo
+            bmax[k] = hi
+        } else {
+            bmin[k] = tx[k]
+            bmax[k] = tx[k]
+        }
+    }
     let cell = world_to_cell_coord(tx[0u64].to_f64(), tx[2u64].to_f64(), grid_cell_size)
     (cell, bmin, bmax)
 }
@@ -1730,10 +1872,20 @@ pub fn reassemble_scene_from_ofpa(ofpa_root: str) -> Result<str, EngineFault> ne
 /// the exact bit-identical `scene.json`.
 pub fn reassemble_scene_from_ofpa_disk_scan(ofpa_root: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
     let manifest = read_ofpa_manifest(ofpa_root)?
+    let actors_dir_full = "${ofpa_root}/${OFPA_ACTORS_DIR}"
+    let actors_dir_exists = match try std.sys.Fs.lstat(actors_dir_full) {
+        .Ok(ast) => {
+            if ast.kind is .Symlink || !(ast.kind is .Dir) {
+                return .Err(EngineFault.new("ofpa_path_traversal", "OFPA '__external_actors__' directory is a symlink or non-directory"))
+            }
+            true
+        }
+        .Err(_) => false
+    }
     let base_rel = "${OFPA_ACTORS_DIR}/${manifest.level_slug}"
     let actors_by_id = pe_codec.SortedMap.new<std.json.Value>()
     let base_full = "${ofpa_root}/${base_rel}"
-    if (try std.sys.Fs.lstat(base_full)) is .Ok(bst) {
+    if actors_dir_exists && (try std.sys.Fs.lstat(base_full)) is .Ok(bst) {
         if bst.kind is .Symlink || !(bst.kind is .Dir) {
             return .Err(EngineFault.new("ofpa_path_traversal", "OFPA actors directory is a symlink or non-directory"))
         }
@@ -2084,7 +2236,7 @@ priv fn diff_json_fields(
     prefix: str,
     mut out: Vec<ActorFieldDiff>,
 ) {
-    if same_json(a, b) { return }
+    if ofpa_json_eq(a, b) { return }
     if a is .Object { keys: ak, values: av } && b is .Object { keys: bk, values: bv } {
         let a_map = pe_codec.SortedMap.with_capacity<u64>(ak.len())
         let b_map = pe_codec.SortedMap.with_capacity<u64>(bk.len())
@@ -2480,10 +2632,10 @@ priv fn merge_json_value_3way(
     conflict_kind: ActorConflictKind,
     mut conflicts: Vec<ActorMergeConflict>,
 ) -> std.json.Value {
-    if same_json(ours, theirs) || same_json(base, theirs) {
+    if ofpa_json_eq(ours, theirs) || ofpa_json_eq(base, theirs) {
         return ours.clone()
     }
-    if same_json(base, ours) {
+    if ofpa_json_eq(base, ours) {
         return theirs.clone()
     }
     if base is .Object { keys: bk, values: bv }
@@ -2558,7 +2710,7 @@ priv fn merge_json_slot_3way(
     }
     match (base, ours, theirs) {
         (.None, .Some(o), .Some(t)) => {
-            if same_json(o, t) {
+            if ofpa_json_eq(o, t) {
                 .Some(o.clone())
             } else if o.is_object() && t.is_object() {
                 // Both branches added the same nested object (e.g. `PluginData`):
@@ -2581,7 +2733,7 @@ priv fn merge_json_slot_3way(
         (.None, .None, .Some(t)) => .Some(t.clone())
         (.None, .None, .None) => .None
         (.Some(b), .Some(o), .None) => {
-            if same_json(b, o) {
+            if ofpa_json_eq(b, o) {
                 .None
             } else {
                 conflicts.push(ActorMergeConflict {
@@ -2597,7 +2749,7 @@ priv fn merge_json_slot_3way(
             }
         }
         (.Some(b), .None, .Some(t)) => {
-            if same_json(b, t) {
+            if ofpa_json_eq(b, t) {
                 .None
             } else {
                 conflicts.push(ActorMergeConflict {
@@ -2617,6 +2769,98 @@ priv fn merge_json_slot_3way(
     }
 }
 
+/// Merges `components.DataLayers`, cleanly set-merging `layers` alongside any other fields.
+priv fn merge_data_layers_component_3way(
+    base: Option<std.json.Value>,
+    ours: Option<std.json.Value>,
+    theirs: Option<std.json.Value>,
+    actor_id: str,
+    mut conflicts: Vec<ActorMergeConflict>,
+) -> Option<std.json.Value> {
+    if ours is .Some(.Object { keys: ok, values: ov }) && theirs is .Some(.Object { keys: tk, values: tv }) {
+        let base_is_obj = match base {
+            .Some(b) => b.is_object()
+            .None => true
+        }
+        if base_is_obj {
+            let base_present = base is .Some(_)
+            let b_map = pe_codec.SortedMap.new<u64>()
+            let o_map = pe_codec.SortedMap.with_capacity<u64>(ok.len())
+            let t_map = pe_codec.SortedMap.with_capacity<u64>(tk.len())
+            let all = pe_codec.SortedMap.with_capacity<bool>(ok.len() + tk.len() + 2u64)
+
+            if base is .Some(.Object { keys: bk, .. }) {
+                for i in 0u64..bk.len() {
+                    let _ = b_map.insert(bk[i].clone(), i)
+                    let _ = all.insert(bk[i].clone(), true)
+                }
+            }
+            for i in 0u64..ok.len() {
+                let _ = o_map.insert(ok[i].clone(), i)
+                let _ = all.insert(ok[i].clone(), true)
+            }
+            for i in 0u64..tk.len() {
+                let _ = t_map.insert(tk[i].clone(), i)
+                let _ = all.insert(tk[i].clone(), true)
+            }
+
+            let out = empty_object()
+            let conflict_kind = if base_present { ActorConflictKind.FieldConflict } else { ActorConflictKind.AddAddConflict }
+            for i in 0u64..all.len() {
+                let .Some(fk_view) = all.key_at(i) else { continue }
+                let fk = fk_view.to_owned()
+                let bv_opt: Option<std.json.Value> = match (base, b_map.get_cloned(fk)) {
+                    (.Some(.Object { values: bv, .. }), .Some(idx)) => .Some(bv[idx].clone())
+                    _ => .None
+                }
+                let ov_opt: Option<std.json.Value> = match o_map.get_cloned(fk) {
+                    .Some(idx) => .Some(ov[idx].clone())
+                    .None => .None
+                }
+                let tv_opt: Option<std.json.Value> = match t_map.get_cloned(fk) {
+                    .Some(idx) => .Some(tv[idx].clone())
+                    .None => .None
+                }
+                if fk == "layers" {
+                    if ov_opt is .Some(o_l) && tv_opt is .Some(t_l) {
+                        let b_list = match bv_opt {
+                            .Some(b_l) => b_l.clone()
+                            .None => list_value(Vec.new<std.json.Value>())
+                        }
+                        if merge_string_set_3way(b_list, o_l, t_l) is .Some(merged_list) {
+                            add_member(mut out, "layers", move merged_list)
+                            continue
+                        }
+                    }
+                }
+                if merge_json_slot_3way(
+                    bv_opt,
+                    ov_opt,
+                    tv_opt,
+                    actor_id,
+                    "DataLayers",
+                    fk,
+                    conflict_kind,
+                    mut conflicts,
+                ) is .Some(val) {
+                    add_member(mut out, fk, move val)
+                }
+            }
+            return .Some(move out)
+        }
+    }
+    merge_json_slot_3way(
+        base,
+        ours,
+        theirs,
+        actor_id,
+        "DataLayers",
+        "",
+        .FieldConflict,
+        mut conflicts,
+    )
+}
+
 /// Performs component-level & field-level 3-way merge of a single actor object (`base`, `ours`, `theirs`).
 priv fn merge_actor_object_3way(
     actor_id: str,
@@ -2625,10 +2869,10 @@ priv fn merge_actor_object_3way(
     theirs: std.json.Value,
     mut conflicts: Vec<ActorMergeConflict>,
 ) -> std.json.Value {
-    if same_json(ours, theirs) || same_json(base, theirs) {
+    if ofpa_json_eq(ours, theirs) || ofpa_json_eq(base, theirs) {
         return ours.clone()
     }
-    if same_json(base, ours) {
+    if ofpa_json_eq(base, ours) {
         return theirs.clone()
     }
     let .Object { keys: bk, values: bv } = base else {
@@ -2694,16 +2938,21 @@ priv fn merge_actor_object_3way(
                     let c_b: Option<std.json.Value> = match cb_map.get_cloned(cname) { .Some(idx) => .Some(cbv[idx].clone()), .None => .None }
                     let c_o: Option<std.json.Value> = match co_map.get_cloned(cname) { .Some(idx) => .Some(cov[idx].clone()), .None => .None }
                     let c_t: Option<std.json.Value> = match ct_map.get_cloned(cname) { .Some(idx) => .Some(ctv[idx].clone()), .None => .None }
-                    if merge_json_slot_3way(
-                        c_b,
-                        c_o,
-                        c_t,
-                        actor_id,
-                        cname,
-                        "",
-                        .FieldConflict,
-                        mut conflicts,
-                    ) is .Some(cval) {
+                    let merged_c = if cname == "DataLayers" {
+                        merge_data_layers_component_3way(c_b, c_o, c_t, actor_id, mut conflicts)
+                    } else {
+                        merge_json_slot_3way(
+                            c_b,
+                            c_o,
+                            c_t,
+                            actor_id,
+                            cname,
+                            "",
+                            .FieldConflict,
+                            mut conflicts,
+                        )
+                    }
+                    if merged_c is .Some(cval) {
                         add_member(mut merged_comps, cname, move cval)
                     }
                 }
@@ -2737,6 +2986,46 @@ priv fn merge_actor_object_3way(
         }
     }
     move out
+}
+
+priv fn opt_layer_parent_json(defs: [DataLayerDef], idx_opt: Option<u64>) -> Option<str> {
+    match idx_opt {
+        .Some(idx) => match defs[idx].parent_layer {
+            .Some(p) => .Some(std.json.encode<str>(p))
+            .None => .Some("null")
+        }
+        .None => .None
+    }
+}
+
+priv fn push_data_layer_hierarchy_conflict(
+    lname: str,
+    base: [DataLayerDef],
+    ours: [DataLayerDef],
+    theirs: [DataLayerDef],
+    b_map: pe_codec.SortedMap<u64>,
+    o_map: pe_codec.SortedMap<u64>,
+    t_map: pe_codec.SortedMap<u64>,
+    mut conflicts: Vec<ActorMergeConflict>,
+) {
+    let fpath = "${lname}.parentLayer"
+    for ci in 0u64..conflicts.len() {
+        if conflicts[ci].kind == .DataLayerDefConflict
+            && conflicts[ci].component == "dataLayers"
+            && conflicts[ci].field_path == fpath
+        {
+            return
+        }
+    }
+    conflicts.push(ActorMergeConflict {
+        actor_id: ""
+        component: "dataLayers"
+        field_path: move fpath
+        kind: .DataLayerDefConflict
+        base_json: opt_layer_parent_json(base, b_map.get_cloned(lname))
+        ours_json: opt_layer_parent_json(ours, o_map.get_cloned(lname))
+        theirs_json: opt_layer_parent_json(theirs, t_map.get_cloned(lname))
+    })
 }
 
 priv fn merge_data_layer_defs_3way(
@@ -2878,8 +3167,80 @@ priv fn merge_data_layer_defs_3way(
         }
     }
     sort_data_layer_defs(mut out)
-    if conflicts.is_empty() {
-        validate_data_layer_defs(out.view_of())?
+    // Check cross-branch missing parent & parent cycles, emitting structured DataLayerDefConflict
+    // rather than failing the 3-way merge with a hard Err.
+    let out_names = pe_codec.SortedMap.with_capacity<u64>(out.len())
+    for i in 0u64..out.len() {
+        let _ = out_names.insert(out[i].name.clone(), i)
+    }
+    for i in 0u64..out.len() {
+        if out[i].parent_layer is .Some(p) {
+            if p == out[i].name || !out_names.contains(p) {
+                push_data_layer_hierarchy_conflict(
+                    out[i].name,
+                    base,
+                    ours,
+                    theirs,
+                    b_map,
+                    o_map,
+                    t_map,
+                    mut conflicts,
+                )
+            }
+        }
+    }
+    // 3-color cycle detection (0=unvisited, 1=visiting, 2=done) across functional parent chains
+    let visit = Vec.with_capacity<u8>(out.len())
+    for _ in 0u64..out.len() { visit.push(0u8) }
+    for start_i in 0u64..out.len() {
+        if visit[start_i] != 0u8 { continue }
+        let cur = start_i
+        let hit_cycle = false
+        let cycle_idx = start_i
+        while true {
+            if visit[cur] == 1u8 {
+                hit_cycle = true
+                cycle_idx = cur
+                break
+            }
+            if visit[cur] == 2u8 { break }
+            visit[cur] = 1u8
+            let next_opt: Option<u64> = match out[cur].parent_layer {
+                .Some(pname) => out_names.get_cloned(pname)
+                .None => .None
+            }
+            match next_opt {
+                .Some(nxt) => {
+                    if nxt == cur { break } // self-parent already reported above
+                    cur = nxt
+                }
+                .None => break
+            }
+        }
+        let mark = start_i
+        while visit[mark] == 1u8 {
+            visit[mark] = 2u8
+            let next_opt: Option<u64> = match out[mark].parent_layer {
+                .Some(pname) => out_names.get_cloned(pname)
+                .None => .None
+            }
+            match next_opt {
+                .Some(nxt) => { mark = nxt }
+                .None => break
+            }
+        }
+        if hit_cycle {
+            push_data_layer_hierarchy_conflict(
+                out[cycle_idx].name,
+                base,
+                ours,
+                theirs,
+                b_map,
+                o_map,
+                t_map,
+                mut conflicts,
+            )
+        }
     }
     .Ok(move out)
 }
@@ -3009,13 +3370,16 @@ pub fn three_way_merge_ofpa(
                 removed.push(aid.clone())
             }
         } else {
-            // Both `ours` and `theirs` diverged from `base` and from each other
+            // Envelope digests diverged (could be genuine payload edits OR envelope-only changes
+            // such as `cell` recalculation from a `grid_cell_size` change). Always compare exact
+            // actor JSON payloads before emitting conflicts or counting `auto_merged`!
             match (bi_opt, oi_opt, ti_opt) {
                 (.None, .Some(oi), .Some(ti)) => {
                     let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
                     let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
-                    if same_json(o_val, t_val) {
+                    if ofpa_json_eq(o_val, t_val) {
                         chosen_val = .Some(move o_val)
+                        added_ours.push(aid.clone())
                     } else {
                         conflicts.push(ActorMergeConflict {
                             actor_id: aid.clone()
@@ -3032,40 +3396,57 @@ pub fn three_way_merge_ofpa(
                 (.Some(bi), .Some(oi), .None) => {
                     let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
                     let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
-                    conflicts.push(ActorMergeConflict {
-                        actor_id: aid.clone()
-                        component: ""
-                        field_path: ""
-                        kind: .ModifyDeleteConflict
-                        base_json: .Some(encode_value_compact(b_val))
-                        ours_json: .Some(encode_value_compact(o_val))
-                        theirs_json: .None
-                    })
-                    chosen_val = .Some(move o_val)
+                    if ofpa_json_eq(b_val, o_val) {
+                        // Only envelope metadata (e.g. `cell` from `grid_cell_size`) differed;
+                        // `ours` left the actor payload untouched while `theirs` deleted it.
+                        removed.push(aid.clone())
+                    } else {
+                        conflicts.push(ActorMergeConflict {
+                            actor_id: aid.clone()
+                            component: ""
+                            field_path: ""
+                            kind: .ModifyDeleteConflict
+                            base_json: .Some(encode_value_compact(b_val))
+                            ours_json: .Some(encode_value_compact(o_val))
+                            theirs_json: .None
+                        })
+                        chosen_val = .Some(move o_val)
+                    }
                 }
                 (.Some(bi), .None, .Some(ti)) => {
                     let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
                     let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
-                    conflicts.push(ActorMergeConflict {
-                        actor_id: aid.clone()
-                        component: ""
-                        field_path: ""
-                        kind: .ModifyDeleteConflict
-                        base_json: .Some(encode_value_compact(b_val))
-                        ours_json: .None
-                        theirs_json: .Some(encode_value_compact(t_val))
-                    })
+                    if ofpa_json_eq(b_val, t_val) {
+                        // Only envelope metadata differed; `theirs` left the actor untouched while `ours` deleted it.
+                        removed.push(aid.clone())
+                    } else {
+                        conflicts.push(ActorMergeConflict {
+                            actor_id: aid.clone()
+                            component: ""
+                            field_path: ""
+                            kind: .ModifyDeleteConflict
+                            base_json: .Some(encode_value_compact(b_val))
+                            ours_json: .None
+                            theirs_json: .Some(encode_value_compact(t_val))
+                        })
+                    }
                 }
                 (.Some(bi), .Some(oi), .Some(ti)) => {
                     let b_val = read_verified_actor_from_disk(base_root, level_slug, base_m.actors[bi])?
                     let o_val = read_verified_actor_from_disk(ours_root, level_slug, ours_m.actors[oi])?
                     let t_val = read_verified_actor_from_disk(theirs_root, level_slug, theirs_m.actors[ti])?
-                    let conflicts_before = conflicts.len()
-                    let merged_val = merge_actor_object_3way(aid, b_val, o_val, t_val, mut conflicts)
-                    if conflicts.len() == conflicts_before {
-                        auto_merged.push(aid.clone())
+                    if ofpa_json_eq(o_val, t_val) || ofpa_json_eq(b_val, t_val) {
+                        chosen_val = .Some(move o_val)
+                    } else if ofpa_json_eq(b_val, o_val) {
+                        chosen_val = .Some(move t_val)
+                    } else {
+                        let conflicts_before = conflicts.len()
+                        let merged_val = merge_actor_object_3way(aid, b_val, o_val, t_val, mut conflicts)
+                        if conflicts.len() == conflicts_before {
+                            auto_merged.push(aid.clone())
+                        }
+                        chosen_val = .Some(move merged_val)
                     }
-                    chosen_val = .Some(move merged_val)
                 }
                 _ => {}
             }

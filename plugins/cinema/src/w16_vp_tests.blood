@@ -917,3 +917,321 @@ test "w16_vp_session_independent_cow_rollback_dormancy_and_zero_regression_invar
     }
     std.test.assert_eq("deterministic replay from Cow checkpoint matches live digest bit-for-bit", ckpt.digest(), mutated_digest)
 }
+
+// ============================================================================
+// 9. Wave W16B Audit Adversarial Regressions (MTC, DMX, OSC, Genlock, LiveLink)
+// ============================================================================
+
+test "w16_audit_mtc_contiguous_monotonic_midstream_join_rollover_and_reverse" {
+    // Build 3 consecutive 30fps MTC quarter-frame cycles crossing a minute rollover:
+    //   Cycle A: 00:00:59:28
+    //   Cycle B: 00:01:00:00
+    //   Cycle C: 00:01:00:02
+    let tc_a = SmpteTimecode.parse("00:00:59:28", .Fps30)?
+    let tc_b = SmpteTimecode.parse("00:01:00:00", .Fps30)?
+    let tc_c = SmpteTimecode.parse("00:01:00:02", .Fps30)?
+    let raw_a = encode_mtc_quarter_frames(tc_a)?
+    let raw_b = encode_mtc_quarter_frames(tc_b)?
+    let raw_c = encode_mtc_quarter_frames(tc_c)?
+    // Each encoded cycle has 16 bytes: [0xF1, data0, 0xF1, data1, ..., 0xF1, data7]
+
+    // 1. Mid-stream join at piece 1 across `00:00:59:28 -> 00:01:00:00 -> 00:01:00:02`
+    let dec1 = MtcQuarterFrameDecoder.new(true)
+    for p in 1u64..8u64 {
+        let out = dec1.feed_byte(raw_a[p * 2u64 + 1u64])?
+        assert out is .None // MUST NOT emit partial/bogus frame!
+    }
+    // Feed cycle B pieces 0..6: piece 0 MUST reset tentative state without stitching torn nibbles!
+    for p in 0u64..7u64 {
+        let out = dec1.feed_byte(raw_b[p * 2u64 + 1u64])?
+        assert out is .None
+    }
+    // Piece 7 of cycle B locks cleanly with accurate +2 forward compensation (`00:01:00:02`)!
+    let .Some(lock_b1) = dec1.feed_byte(raw_b[7u64 * 2u64 + 1u64])? else { assert false; return }
+    std.test.assert_eq("mid-stream join at piece 1 locks cleanly with +2f", lock_b1.format(), "00:01:00:02")
+
+    // Feed cycle C pieces 0..7: proves decoder is NOT locked permanently to reverse!
+    let lock_c1: Option<SmpteTimecode> = .None
+    for p in 0u64..8u64 {
+        if dec1.feed_byte(raw_c[p * 2u64 + 1u64])? is .Some(tc_out) {
+            lock_c1 = .Some(tc_out)
+        }
+    }
+    let .Some(got_c1) = lock_c1 else { assert false; return }
+    std.test.assert_eq("subsequent forward cycle retains +2f compensation", got_c1.format(), "00:01:00:04")
+
+    // 2. Mid-stream join at piece 4 across `00:00:59:28 -> 00:01:00:00 -> 00:01:00:02`
+    let dec4 = MtcQuarterFrameDecoder.new(true)
+    for p in 4u64..8u64 {
+        assert dec4.feed_byte(raw_a[p * 2u64 + 1u64])? is .None
+    }
+    for p in 0u64..7u64 {
+        assert dec4.feed_byte(raw_b[p * 2u64 + 1u64])? is .None
+    }
+    let .Some(lock_b4) = dec4.feed_byte(raw_b[7u64 * 2u64 + 1u64])? else { assert false; return }
+    std.test.assert_eq("mid-stream join at piece 4 locks cleanly with +2f", lock_b4.format(), "00:01:00:02")
+
+    // 3. Mid-stream join at piece 1 across 29.97 DF drop rollover (`00:00:59;28 -> 00:01:00;02`)
+    let df_a = encode_mtc_quarter_frames(SmpteTimecode.parse("00:00:59;28", .Fps2997Df)?)?
+    let df_b = encode_mtc_quarter_frames(SmpteTimecode.parse("00:01:00;02", .Fps2997Df)?)?
+    let dec_df = MtcQuarterFrameDecoder.new(true)
+    for p in 1u64..8u64 { assert dec_df.feed_byte(df_a[p * 2u64 + 1u64])? is .None }
+    for p in 0u64..7u64 { assert dec_df.feed_byte(df_b[p * 2u64 + 1u64])? is .None }
+    let .Some(lock_df) = dec_df.feed_byte(df_b[7u64 * 2u64 + 1u64])? else { assert false; return }
+    std.test.assert_eq("29.97 DF mid-stream join locks cleanly with +2f", lock_df.format(), "00:01:00;04")
+
+    // 4. Genuine reverse sequence (`7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1 -> 0`) emits raw TC (no +2f)
+    let dec_rev = MtcQuarterFrameDecoder.new(true)
+    let tc_rev = SmpteTimecode.parse("00:01:00:10", .Fps30)?
+    let raw_rev = encode_mtc_quarter_frames(tc_rev)?
+    let rev_out: Option<SmpteTimecode> = .None
+    for step in 0u64..8u64 {
+        let p = 7u64 - step
+        let res = dec_rev.feed_byte(raw_rev[p * 2u64 + 1u64])?
+        if step < 7u64 { assert res is .None } else { rev_out = res }
+    }
+    let .Some(got_rev) = rev_out else { assert false; return }
+    std.test.assert_eq("contiguous reverse 7..0 emits uncompensated timecode", got_rev.format(), "00:01:00:10")
+
+    // 5. Dropped piece 3 mid-cycle resets accumulator cleanly and recovers on next full cycle
+    let dec_drop = MtcQuarterFrameDecoder.new(true)
+    for p in 0u64..8u64 {
+        if p == 3u64 { continue }
+        assert dec_drop.feed_byte(raw_a[p * 2u64 + 1u64])? is .None
+    }
+    for p in 0u64..7u64 { assert dec_drop.feed_byte(raw_b[p * 2u64 + 1u64])? is .None }
+    let .Some(recovered_tc) = dec_drop.feed_byte(raw_b[7u64 * 2u64 + 1u64])? else { assert false; return }
+    std.test.assert_eq("recovers cleanly after dropped quarter-frame", recovered_tc.format(), "00:01:00:02")
+}
+
+test "w16_audit_dmx_read_from_u16_overflow_and_osc_arg_count_cap" {
+    // 1. DMX `read_from` guards against `start_channel == 0`, OOB boundary, and `65535u16` overflow!
+    let uni = DmxUniverse.new(0u8, 0u8, 0u8)
+    for ch in 1u16..=512u16 {
+        let _ = uni.set_channel(ch, 0xaau8)
+    }
+    // Max valid boundaries MUST still read cleanly
+    let rgb_ok = RgbFixture { start_channel: 510u16, r: 11u8, g: 22u8, b: 33u8 }
+    assert rgb_ok.patch_into(mut uni)
+    assert RgbFixture.read_from(510u16, uni) == rgb_ok
+
+    let rgbw_ok = RgbwFixture { start_channel: 509u16, r: 44u8, g: 55u8, b: 66u8, w: 77u8 }
+    assert rgbw_ok.patch_into(mut uni)
+    assert RgbwFixture.read_from(509u16, uni) == rgbw_ok
+
+    let mh_ok = MovingHeadFixture.new(502u16)
+    mh_ok.r = 99u8; mh_ok.strobe = 88u8
+    assert mh_ok.patch_into(mut uni)
+    let mh_read_ok = MovingHeadFixture.read_from(502u16, uni, 540.0, 270.0, 2700.0, 6500.0)
+    std.test.assert_eq("MovingHeadFixture max valid ch 502 r", mh_read_ok.r, 99u8)
+    std.test.assert_eq("MovingHeadFixture max valid ch 502 strobe", mh_read_ok.strobe, 88u8)
+
+    // Out-of-bounds & u16::MAX (`65535u16`) MUST NOT panic and MUST return zeroed fixtures!
+    let bad_rgb_chs: [u16; 4] = [0u16, 511u16, 65534u16, 65535u16]
+    for i in 0u64..4u64 {
+        let f = RgbFixture.read_from(bad_rgb_chs[i], uni)
+        assert f.r == 0u8 && f.g == 0u8 && f.b == 0u8
+    }
+    let bad_rgbw_chs: [u16; 4] = [0u16, 510u16, 65534u16, 65535u16]
+    for i in 0u64..4u64 {
+        let f = RgbwFixture.read_from(bad_rgbw_chs[i], uni)
+        assert f.r == 0u8 && f.g == 0u8 && f.b == 0u8 && f.w == 0u8
+    }
+    let bad_mh_chs: [u16; 4] = [0u16, 503u16, 65530u16, 65535u16]
+    for i in 0u64..4u64 {
+        let f = MovingHeadFixture.read_from(bad_mh_chs[i], uni, 540.0, 270.0, 2700.0, 6500.0)
+        assert f.r == 0u8 && f.g == 0u8 && f.b == 0u8 && f.w == 0u8 && f.strobe == 0u8
+        assert f.pan_deg == 0.0 && f.tilt_deg == 0.0 && f.dimmer == 0.0
+    }
+
+    // 2. OSC `arg_count <= 4096` cap blocks `,TTT...` 32x memory amplification DoS!
+    // Build crafted OSC packet with 4097 'T' type tags (4097 > 4096 -> rejected!)
+    let dos_osc = Vec.with_capacity<u8>(4108u64)
+    dos_osc.push(47u8); dos_osc.push(97u8); dos_osc.push(0u8); dos_osc.push(0u8) // "/a\0\0"
+    dos_osc.push(44u8) // ','
+    for _ in 0u64..4097u64 { dos_osc.push(84u8) } // 'T' x 4097
+    dos_osc.push(0u8) // NUL -> total tag bytes = 4099, pad 1 more to 4100 (4-byte aligned)
+    dos_osc.push(0u8)
+    assert dos_osc.len() % 4u64 == 0u64
+    let rej_dos = try { let _ = decode_osc_message(dos_osc.view_of())?; false } catch { _ => true }
+    assert rej_dos
+
+    // Exactly 4096 'T' type tags MUST succeed!
+    let ok_osc = Vec.with_capacity<u8>(4104u64)
+    ok_osc.push(47u8); ok_osc.push(97u8); ok_osc.push(0u8); ok_osc.push(0u8)
+    ok_osc.push(44u8)
+    for _ in 0u64..4096u64 { ok_osc.push(84u8) }
+    ok_osc.push(0u8); ok_osc.push(0u8); ok_osc.push(0u8) // 1 + 4096 + 3 = 4100 (4-byte aligned)
+    assert ok_osc.len() % 4u64 == 0u64
+    let dec_4096 = decode_osc_message(ok_osc.view_of())?
+    std.test.assert_eq("4096 OSC Bool args decoded cleanly", dec_4096.args.len(), 4096u64)
+
+    // Encoding > 4096 args is also rejected cleanly
+    dec_4096.push_arg(.Bool { value: true })
+    let rej_enc_4097 = try { let _ = encode_osc_message(dec_4096)?; false } catch { _ => true }
+    assert rej_enc_4097
+}
+
+test "w16_audit_genlock_u64_max_timecode_counter_saturation_and_node_id_invariants" {
+    // 1. `current_timecode` uses `% day` in `u64` (no negative wrap at `master_frame > i64::MAX`)
+    let pll = GenlockPllConfig.default()
+    pll.policy = .SnapImmediate
+    let c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), pll)
+    assert c.register_node("leader", .Leader)
+    assert c.register_node("follower", .Follower)
+
+    let day30 = SmpteFrameRate.Fps30.frames_per_24h()
+    let hi_bit: u64 = 0x8000_0000_0000_0000u64
+    c.master_frame = hi_bit
+    assert c.current_timecode() == SmpteTimecode.from_frame_number(hi_bit % day30, .Fps30)
+
+    // 2. Counter & `master_frame` saturation at `u64::MAX` / `u32::MAX` (zero overflow panic!)
+    let u64_max: u64 = 18446744073709551615u64
+    let u32_max: u32 = 4294967295u32
+    c.master_frame = u64_max
+    c.barrier_wait_steps = u32_max
+    c.nodes[1u64].dropped_frames = u64_max
+    c.nodes[1u64].resync_count = u64_max
+    c.nodes[1u64].missed_barriers = u32_max
+    assert c.current_timecode() == SmpteTimecode.from_frame_number(u64_max % day30, .Fps30)
+
+    // Leader ready, follower missing under SnapImmediate -> increments missed_barriers, dropped_frames,
+    // resync_count, AND master_frame — ALL must saturate safely with 0 panics!
+    assert c.report_node_ready("leader", u64_max, 0.0)
+    let res_sat = c.try_advance_barrier()
+    assert res_sat.locked
+    std.test.assert_eq("master_frame saturated at u64::MAX", c.master_frame, u64_max)
+    std.test.assert_eq("dropped_frames saturated at u64::MAX", c.nodes[1u64].dropped_frames, u64_max)
+    std.test.assert_eq("resync_count saturated at u64::MAX", c.nodes[1u64].resync_count, u64_max)
+    std.test.assert_eq("missed_barriers saturated at u32::MAX", c.nodes[1u64].missed_barriers, u32_max)
+    c.force_resync_all()
+    std.test.assert_eq("force_resync_all resync_count saturated", c.nodes[1u64].resync_count, u64_max)
+
+    // Also test HoldBarrier `barrier_wait_steps` saturation at `u32::MAX`
+    c.pll.policy = .HoldBarrier
+    c.pll.max_barrier_wait_steps = u32_max
+    c.barrier_wait_steps = u32_max - 1u32
+    assert c.report_node_ready("leader", u64_max, 0.0)
+    let wait_res = c.try_advance_barrier()
+    assert !wait_res.locked
+    std.test.assert_eq("barrier_wait_steps reached u32::MAX", c.barrier_wait_steps, u32_max)
+
+    // 3. `1..=1024` node_id length enforcement in `register_node`
+    let b1024 = std.bytes.Bytes.with_capacity(1024u64)
+    for _ in 0u64..1024u64 { b1024.push_byte(97u8) }
+    let id_1024 = std.text.from_utf8_lossy(b1024.view_of())
+    let b1025 = std.bytes.Bytes.with_capacity(1025u64)
+    for _ in 0u64..1025u64 { b1025.push_byte(98u8) }
+    let id_1025 = std.text.from_utf8_lossy(b1025.view_of())
+
+    let id_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), GenlockPllConfig.default())
+    assert !id_c.register_node("", .Follower)
+    assert !id_c.register_node(id_1025, .Follower)
+    assert id_c.register_node(id_1024, .Follower)
+    let snap_1024 = Vec.new<u8>()
+    id_c.encode_snapshot(mut snap_1024)
+    let off_1024: u64 = 0u64
+    let dec_1024 = GenlockCluster.decode_snapshot(snap_1024.view_of(), mut off_1024)?
+    std.test.assert_eq("1024-byte node_id round-tripped cleanly", dec_1024.nodes[0u64].node_id, id_1024)
+
+    // 4. `decode_snapshot` rejects empty `node_id`, 1025-byte `node_id`, AND duplicate `node_id`s!
+    // 4a. Empty node_id in crafted GLK1 snapshot
+    let empty_id_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), GenlockPllConfig.default())
+    empty_id_c.nodes.push(GenlockNodeState.new("", .Leader, 0u64))
+    let empty_id_snap = Vec.new<u8>()
+    empty_id_c.encode_snapshot(mut empty_id_snap)
+    let off_empty: u64 = 0u64
+    let rej_empty_id = try { let _ = GenlockCluster.decode_snapshot(empty_id_snap.view_of(), mut off_empty)?; false } catch { _ => true }
+    assert rej_empty_id
+
+    // 4b. Oversized 1025-byte node_id in crafted GLK1 snapshot
+    let over_id_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), GenlockPllConfig.default())
+    over_id_c.nodes.push(GenlockNodeState.new(id_1025, .Leader, 0u64))
+    let over_id_snap = Vec.new<u8>()
+    over_id_c.encode_snapshot(mut over_id_snap)
+    let off_over: u64 = 0u64
+    let rej_over_id = try { let _ = GenlockCluster.decode_snapshot(over_id_snap.view_of(), mut off_over)?; false } catch { _ => true }
+    assert rej_over_id
+
+    // 4c. Duplicate node_id in crafted GLK1 snapshot
+    let dup_id_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), GenlockPllConfig.default())
+    dup_id_c.nodes.push(GenlockNodeState.new("wall_dup", .Leader, 0u64))
+    dup_id_c.nodes.push(GenlockNodeState.new("wall_dup", .Follower, 0u64))
+    let dup_id_snap = Vec.new<u8>()
+    dup_id_c.encode_snapshot(mut dup_id_snap)
+    let off_dup: u64 = 0u64
+    let rej_dup_id = try { let _ = GenlockCluster.decode_snapshot(dup_id_snap.view_of(), mut off_dup)?; false } catch { _ => true }
+    assert rej_dup_id
+}
+
+test "w16_audit_livelink_role_mismatch_preserves_subject_metadata" {
+    let tc = SmpteTimecode.parse("00:01:02:03", .Fps30)?
+    let hub = LiveLinkHub.new()
+
+    // 1. Ingest AnimationRole subject `"shared_hero"` with skeleton metadata
+    let bnames = Vec.with_capacity<str>(2u64)
+    bnames.push("root"); bnames.push("spine")
+    let bparents = Vec.with_capacity<i32>(2u64)
+    bparents.push(-1i32); bparents.push(0i32)
+    let bones = Vec.with_capacity<AnimBoneTransform>(2u64)
+    bones.push(AnimBoneTransform.identity()); bones.push(AnimBoneTransform.identity())
+    let anim_pkt = LiveLinkPacket {
+        subject_name: "shared_hero"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 1.0, .Animation { data: LiveLinkAnimationData { bones: move bones } })
+        skeleton_meta: .Some(LiveLinkSkeletonMeta { bone_names: move bnames, bone_parents: move bparents })
+        blendshape_names: .None
+    }
+    let anim_wire = encode_livelink_packet(anim_pkt)?
+    assert hub.ingest_packet_bytes(anim_wire.view_of(), 1.0)?
+    std.test.assert_eq("initial skeleton meta len == 2", hub.subjects[0u64].skeleton_meta.bone_names.len(), 2u64)
+    std.test.assert_eq("initial blendshape_names empty", hub.subjects[0u64].blendshape_names.len(), 0u64)
+
+    // Send mismatched BasicBlendShapeRole packet with SAME subject_name carrying blendshape_names!
+    let rogue_bs_names = Vec.with_capacity<str>(2u64)
+    rogue_bs_names.push("jawOpen"); rogue_bs_names.push("eyeBlinkLeft")
+    let rogue_bs_weights = Vec.with_capacity<f64>(2u64)
+    rogue_bs_weights.push(0.5); rogue_bs_weights.push(0.25)
+    let rogue_bs_pkt = LiveLinkPacket {
+        subject_name: "shared_hero"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 2.0, .BlendShape { data: LiveLinkBlendShapeData { weights: move rogue_bs_weights } })
+        skeleton_meta: .None
+        blendshape_names: .Some(move rogue_bs_names)
+    }
+    let rogue_bs_wire = encode_livelink_packet(rogue_bs_pkt)?
+    assert !hub.ingest_packet_bytes(rogue_bs_wire.view_of(), 2.0)?
+    // Metadata MUST remain completely untouched!
+    std.test.assert_eq("mismatched BlendShape packet did NOT overwrite blendshape_names", hub.subjects[0u64].blendshape_names.len(), 0u64)
+    std.test.assert_eq("original skeleton_meta preserved", hub.subjects[0u64].skeleton_meta.bone_names.len(), 2u64)
+
+    // 2. Symmetric: BasicBlendShapeRole subject receives mismatched AnimationRole packet carrying skeleton_meta!
+    let ok_bs_names = Vec.with_capacity<str>(1u64)
+    ok_bs_names.push("jawOpen")
+    let ok_bs_weights = Vec.with_capacity<f64>(1u64)
+    ok_bs_weights.push(0.75)
+    let face_pkt = LiveLinkPacket {
+        subject_name: "shared_face"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 1.0, .BlendShape { data: LiveLinkBlendShapeData { weights: move ok_bs_weights } })
+        skeleton_meta: .None
+        blendshape_names: .Some(move ok_bs_names)
+    }
+    let face_wire = encode_livelink_packet(face_pkt)?
+    assert hub.ingest_packet_bytes(face_wire.view_of(), 1.0)?
+
+    let rogue_bnames = Vec.with_capacity<str>(1u64)
+    rogue_bnames.push("evil_bone")
+    let rogue_bparents = Vec.with_capacity<i32>(1u64)
+    rogue_bparents.push(-1i32)
+    let rogue_bones = Vec.with_capacity<AnimBoneTransform>(1u64)
+    rogue_bones.push(AnimBoneTransform.identity())
+    let rogue_anim_pkt = LiveLinkPacket {
+        subject_name: "shared_face"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 2.0, .Animation { data: LiveLinkAnimationData { bones: move rogue_bones } })
+        skeleton_meta: .Some(LiveLinkSkeletonMeta { bone_names: move rogue_bnames, bone_parents: move rogue_bparents })
+        blendshape_names: .None
+    }
+    let rogue_anim_wire = encode_livelink_packet(rogue_anim_pkt)?
+    assert !hub.ingest_packet_bytes(rogue_anim_wire.view_of(), 2.0)?
+    std.test.assert_eq("mismatched Animation packet did NOT overwrite skeleton_meta", hub.subjects[1u64].skeleton_meta.bone_names.len(), 0u64)
+    std.test.assert_eq("original blendshape_names preserved", hub.subjects[1u64].blendshape_names.len(), 1u64)
+    std.test.assert_eq("original blendshape_names[0]", hub.subjects[1u64].blendshape_names[0u64], "jawOpen")
+}

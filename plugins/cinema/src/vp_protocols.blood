@@ -28,6 +28,7 @@ namespace pe_cinema
 
 priv const OSC_MAX_BUNDLE_DEPTH: u32 = 16u32
 priv const OSC_MAX_PACKET_BYTES: u64 = 1_048_576u64
+priv const OSC_MAX_ARGS: u64 = 4096u64
 priv const OSC_MAX_MATCH_STEPS: u32 = 4096u32
 priv const OSC_BUNDLE_HEADER: [u8; 8] = [35u8, 98u8, 117u8, 110u8, 100u8, 108u8, 101u8, 0u8] // "#bundle\0"
 
@@ -263,6 +264,9 @@ pub fn encode_osc_message(msg: OscMessage) -> Vec<u8> fails { CinemaError } {
     if ab.is_empty() || ab[0u64] != 47u8 {
         fail cin_err("OSC address must start with '/'")
     }
+    if msg.args.len() > OSC_MAX_ARGS {
+        fail cin_err("OSC message argument count exceeds cap (4096)")
+    }
     let out = Vec.with_capacity<u8>(64u64)
     osc_put_padded_str(mut out, msg.address)?
 
@@ -323,6 +327,9 @@ pub fn decode_osc_message(bytes: [u8]) -> OscMessage fails { CinemaError } {
         fail cin_err("OSC type tag string must begin with ','")
     }
     let arg_count = tb.len() - 1u64
+    if arg_count > OSC_MAX_ARGS {
+        fail cin_err("OSC message argument count exceeds cap (4096)")
+    }
     // Pre-validate every type tag and minimum payload bytes BEFORE allocating `args`.
     let min_payload_bytes: u64 = 0u64
     for ti in 1u64..tb.len() {
@@ -736,7 +743,7 @@ pub fn RgbFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64) ->
 
 @deterministic
 pub fn RgbFixture.patch_into(f: RgbFixture, mut u: DmxUniverse) -> bool {
-    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 2u64) > u.channels.len() { return false }
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 2u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 2u64) > u.channels.len() { return false }
     let _ = u.set_channel(f.start_channel, f.r)
     let _ = u.set_channel(f.start_channel + 1u16, f.g)
     let _ = u.set_channel(f.start_channel + 2u16, f.b)
@@ -745,6 +752,9 @@ pub fn RgbFixture.patch_into(f: RgbFixture, mut u: DmxUniverse) -> bool {
 
 @deterministic
 pub fn RgbFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbFixture {
+    if start_channel == 0u16 || (start_channel.to_u64() + 2u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 2u64) > u.channels.len() {
+        return RgbFixture { start_channel, r: 0u8, g: 0u8, b: 0u8 }
+    }
     RgbFixture {
         start_channel
         r: u.get_channel(start_channel)
@@ -776,7 +786,7 @@ pub fn RgbwFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64, w
 
 @deterministic
 pub fn RgbwFixture.patch_into(f: RgbwFixture, mut u: DmxUniverse) -> bool {
-    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 3u64) > u.channels.len() { return false }
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 3u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 3u64) > u.channels.len() { return false }
     let _ = u.set_channel(f.start_channel, f.r)
     let _ = u.set_channel(f.start_channel + 1u16, f.g)
     let _ = u.set_channel(f.start_channel + 2u16, f.b)
@@ -786,6 +796,9 @@ pub fn RgbwFixture.patch_into(f: RgbwFixture, mut u: DmxUniverse) -> bool {
 
 @deterministic
 pub fn RgbwFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbwFixture {
+    if start_channel == 0u16 || (start_channel.to_u64() + 3u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 3u64) > u.channels.len() {
+        return RgbwFixture { start_channel, r: 0u8, g: 0u8, b: 0u8, w: 0u8 }
+    }
     RgbwFixture {
         start_channel
         r: u.get_channel(start_channel)
@@ -864,7 +877,7 @@ pub fn MovingHeadFixture.clone_fixture(f: MovingHeadFixture) -> MovingHeadFixtur
 /// into `u`. Returns `false` if `start_channel + 10 > 512`.
 @deterministic
 pub fn MovingHeadFixture.patch_into(f: MovingHeadFixture, mut u: DmxUniverse) -> bool {
-    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 10u64) > u.channels.len() {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 10u64) > DMX_CHANNEL_COUNT || (f.start_channel.to_u64() + 10u64) > u.channels.len() {
         return false
     }
     let pan_max = pe_math.f64_max(f.pan_range_deg, 1.0)
@@ -903,6 +916,25 @@ pub fn MovingHeadFixture.read_from(
     let tilt_max = pe_math.f64_max(tilt_range_deg, 1.0)
     let k_lo = min_kelvin
     let k_hi = pe_math.f64_max(max_kelvin, k_lo + 1.0)
+
+    if start_channel == 0u16 || (start_channel.to_u64() + 10u64) > DMX_CHANNEL_COUNT || (start_channel.to_u64() + 10u64) > u.channels.len() {
+        return MovingHeadFixture {
+            start_channel
+            pan_deg: 0.0
+            tilt_deg: 0.0
+            dimmer: 0.0
+            r: 0u8
+            g: 0u8
+            b: 0u8
+            w: 0u8
+            color_temp_kelvin: k_lo
+            strobe: 0u8
+            pan_range_deg: pan_max
+            tilt_range_deg: tilt_max
+            min_kelvin: k_lo
+            max_kelvin: k_hi
+        }
+    }
 
     let pan_u16 = u.get_u16_be(start_channel)
     let tilt_u16 = u.get_u16_be(start_channel + 2u16)
@@ -1535,6 +1567,8 @@ pub struct MtcQuarterFrameDecoder {
     pub received_mask: u8
     pub last_piece: u8
     pub has_last_piece: bool
+    /// Contiguous sequence direction: `0` = idle, `1` = forward (`0..7`), `-1` = reverse (`7..0`).
+    pub direction: i8
     /// When `true` (MTC spec default), forward assembly adds `+2` frames to compensate for the
     /// 8 quarter-frame transmission duration (2 full frames elapsed between piece 0 and piece 7).
     pub compensate_two_frame_delay: bool
@@ -1555,14 +1589,26 @@ pub fn MtcQuarterFrameDecoder.new(compensate_two_frame_delay: bool) -> MtcQuarte
         received_mask: 0u8
         last_piece: 0u8
         has_last_piece: false
+        direction: 0i8
         compensate_two_frame_delay
     }
 }
 
 @deterministic
 pub fn MtcQuarterFrameDecoder.reset(mut d: MtcQuarterFrameDecoder) {
+    d.frames_lo = 0u8
+    d.frames_hi = 0u8
+    d.seconds_lo = 0u8
+    d.seconds_hi = 0u8
+    d.minutes_lo = 0u8
+    d.minutes_hi = 0u8
+    d.hours_lo = 0u8
+    d.hours_hi = 0u8
+    d.rate_code = 0u8
     d.received_mask = 0u8
+    d.last_piece = 0u8
     d.has_last_piece = false
+    d.direction = 0i8
 }
 
 @deterministic
@@ -1609,18 +1655,8 @@ pub fn encode_mtc_quarter_frames(tc: SmpteTimecode) -> Vec<u8> fails { CinemaErr
     out
 }
 
-/// Feeds one MTC Quarter-Frame data byte (`0..=127`). When all 8 nibbles (`0..7`) have been
-/// assembled, validates and emits `.Some(SmpteTimecode)` (clearing the mask for the next cycle).
 @deterministic
-pub fn MtcQuarterFrameDecoder.feed_byte(
-    mut d: MtcQuarterFrameDecoder,
-    data_byte: u8,
-) -> Option<SmpteTimecode> fails { CinemaError } {
-    if data_byte >= 0x80u8 { fail cin_err("MTC quarter-frame data byte must be < 0x80") }
-    let piece = (data_byte >> 4u8) & 0x07u8
-    let nibble = data_byte & 0x0fu8
-    let forward = !d.has_last_piece || piece >= d.last_piece
-
+priv fn mtc_store_piece(mut d: MtcQuarterFrameDecoder, piece: u8, nibble: u8) {
     match piece {
         0u8 => { d.frames_lo = nibble }
         1u8 => { d.frames_hi = nibble & 0x01u8 }
@@ -1634,25 +1670,62 @@ pub fn MtcQuarterFrameDecoder.feed_byte(
             d.rate_code = (nibble >> 1u8) & 0x03u8
         }
     }
+}
 
-    d.received_mask = d.received_mask | (1u8 << piece)
-    d.last_piece = piece
-    d.has_last_piece = true
+/// Feeds one MTC Quarter-Frame data byte (`0..=127`). Requires a strictly contiguous 8-piece
+/// monotonic sequence (`0 -> 1 -> ... -> 7` forward with `+2` frame compensation;
+/// `7 -> 6 -> ... -> 0` reverse), resetting accumulator state on any out-of-sequence piece
+/// so mid-stream joins never stitch torn nibbles or lock permanently to reverse.
+@deterministic
+pub fn MtcQuarterFrameDecoder.feed_byte(
+    mut d: MtcQuarterFrameDecoder,
+    data_byte: u8,
+) -> Option<SmpteTimecode> fails { CinemaError } {
+    if data_byte >= 0x80u8 { fail cin_err("MTC quarter-frame data byte must be < 0x80") }
+    let piece = (data_byte >> 4u8) & 0x07u8
+    let nibble = data_byte & 0x0fu8
 
-    if d.received_mask == 0xffu8 {
-        d.received_mask = 0u8
-        let ff = (d.frames_hi << 4u8) | d.frames_lo
-        let ss = (d.seconds_hi << 4u8) | d.seconds_lo
-        let mm = (d.minutes_hi << 4u8) | d.minutes_lo
-        let hh = (d.hours_hi << 4u8) | d.hours_lo
-        let rate = mtc_rate_from_code(d.rate_code)
-        let raw_tc = SmpteTimecode.new(hh, mm, ss, ff, rate)?
-        let out_tc = if d.compensate_two_frame_delay && forward {
-            raw_tc.add_frames(2i64)
-        } else {
-            raw_tc
+    if d.has_last_piece {
+        let contiguous_fwd = d.direction == 1i8 && d.last_piece < 7u8 && piece == d.last_piece + 1u8
+        let contiguous_rev = d.direction == -1i8 && d.last_piece > 0u8 && piece + 1u8 == d.last_piece
+        if contiguous_fwd || contiguous_rev {
+            let is_forward = contiguous_fwd
+            mtc_store_piece(mut d, piece, nibble)
+            d.received_mask = d.received_mask | (1u8 << piece)
+            d.last_piece = piece
+            if d.received_mask == 0xffu8 {
+                let ff = (d.frames_hi << 4u8) | d.frames_lo
+                let ss = (d.seconds_hi << 4u8) | d.seconds_lo
+                let mm = (d.minutes_hi << 4u8) | d.minutes_lo
+                let hh = (d.hours_hi << 4u8) | d.hours_lo
+                let rate = mtc_rate_from_code(d.rate_code)
+                d.reset()
+                let raw_tc = SmpteTimecode.new(hh, mm, ss, ff, rate)?
+                let out_tc = if d.compensate_two_frame_delay && is_forward {
+                    raw_tc.add_frames(2i64)
+                } else {
+                    raw_tc
+                }
+                return .Some(out_tc)
+            }
+            return .None
         }
-        return .Some(out_tc)
+        // Out-of-sequence piece: discard partial state cleanly before checking for a new start.
+        d.reset()
+    }
+
+    if piece == 0u8 {
+        mtc_store_piece(mut d, 0u8, nibble)
+        d.received_mask = 1u8
+        d.last_piece = 0u8
+        d.has_last_piece = true
+        d.direction = 1i8
+    } else if piece == 7u8 {
+        mtc_store_piece(mut d, 7u8, nibble)
+        d.received_mask = 0x80u8
+        d.last_piece = 7u8
+        d.has_last_piece = true
+        d.direction = -1i8
     }
     .None
 }
