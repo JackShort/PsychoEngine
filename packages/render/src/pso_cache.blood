@@ -302,6 +302,9 @@ pub struct PsoCachedEntry {
     pub compile_us: u64
     pub hits: u64
     pub from_manifest: bool
+    /// True when `PsoPrewarmCache` owns the GPU pipeline lease and must retire it in `give_back`.
+    /// False when the entry adopts an already-owned live pipeline (e.g. `Painter.compose`) to avoid double-retire.
+    pub owned: bool = true
 }
 
 /// PSO cache telemetry snapshot.
@@ -600,6 +603,191 @@ pub fn PsoPrewarmCache.get_or_compile_wide_render(
     c.index_by_key.insert(cid.clone(), idx)
     c.record_manifest_entry(recipe.key, cid, recipe.label)
 
+    match phase {
+        .Prewarm => {
+            c.prewarm_compiled += 1u64
+            c.prewarm_ms += dt_ms
+        }
+        .FirstFrame => {
+            c.cache_misses += 1u64
+            c.on_demand_compile_ms += dt_ms
+            c.first_frame_hitch_ms += dt_ms
+        }
+        .SteadyFrame => {
+            c.cache_misses += 1u64
+            c.on_demand_compile_ms += dt_ms
+        }
+    }
+    pipe
+}
+
+/// Registers (or updates) an already-compiled live `RenderPipeline` under `key` with `owned = false`
+/// so live `Painter` render passes hit `PsoPrewarmCache` in O(1) without duplicating compilation or
+/// double-retiring leases owned by `Painter` / `Finish`.
+pub fn PsoPrewarmCache.adopt_render_pipeline(
+    mut c: PsoPrewarmCache,
+    key: PsoKey,
+    label: str,
+    pipe: pe_gpu_abi.RenderPipeline,
+) {
+    let cid = key.canonical_id()
+    if c.index_by_key.lookup(cid) is .Some(idx) {
+        if !c.entries[idx].owned {
+            c.entries[idx].render_pipe = .Some(pipe)
+        }
+        return
+    }
+    let from_manifest = c.manifest_index.lookup(cid) is .Some(_)
+    let idx = c.entries.len()
+    c.entries.push(PsoCachedEntry {
+        key
+        canonical_id: cid.clone()
+        label: label.clone()
+        render_pipe: .Some(pipe)
+        compute_pipe: .None
+        compile_us: 0u64
+        hits: 0u64
+        from_manifest
+        owned: false
+    })
+    c.index_by_key.insert(cid.clone(), idx)
+    c.record_manifest_entry(key, cid, label)
+}
+
+/// Looks up a cached `RenderPipeline` by deterministic `PsoKey`, recording a live cache hit when found.
+pub fn PsoPrewarmCache.lookup_render(
+    mut c: PsoPrewarmCache,
+    key: PsoKey,
+    phase: PsoLookupPhase,
+) -> Option<pe_gpu_abi.RenderPipeline> {
+    let cid = key.canonical_id()
+    if c.index_by_key.lookup(cid) is .Some(idx) {
+        if c.entries[idx].render_pipe is .Some(pipe) {
+            if phase != .Prewarm {
+                c.cache_hits += 1u64
+                c.entries[idx].hits += 1u64
+            }
+            return .Some(pipe)
+        }
+    }
+    .None
+}
+
+/// Looks up or compiles a `ComputePipeline` backed by an existing `ShaderModule` (e.g. `Painter.screen`)
+/// without duplicating shader module compilation. Owned by `PsoPrewarmCache` (`owned = true`).
+pub fn PsoPrewarmCache.get_or_compile_compute_with_module(
+    mut c: PsoPrewarmCache,
+    mut k: Keeper,
+    key: PsoKey,
+    label: str,
+    module: pe_gpu_abi.ShaderModule,
+    entry: str,
+    layout_id: u32,
+    phase: PsoLookupPhase,
+) -> pe_gpu_abi.ComputePipeline fails { pe_gpu_abi.AbiError } {
+    let cid = key.canonical_id()
+    if c.index_by_key.lookup(cid) is .Some(idx) {
+        if c.entries[idx].compute_pipe is .Some(pipe) {
+            if phase != .Prewarm {
+                c.cache_hits += 1u64
+                c.entries[idx].hits += 1u64
+            }
+            return pipe
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let pipe = k.dev.create_compute_pipeline(layout_id, module, entry, true)?
+    let dt_ns = std.perf.now_ns() - t0
+    let dt_ms = dt_ns.to_f64() * 1.0e-6f64
+    let from_manifest = c.manifest_index.lookup(cid) is .Some(_)
+    let idx = c.entries.len()
+    c.entries.push(PsoCachedEntry {
+        key
+        canonical_id: cid.clone()
+        label: label.clone()
+        render_pipe: .None
+        compute_pipe: .Some(pipe)
+        compile_us: dt_ns / 1000u64
+        hits: 0u64
+        from_manifest
+        owned: true
+    })
+    c.index_by_key.insert(cid.clone(), idx)
+    c.record_manifest_entry(key, cid, label)
+    match phase {
+        .Prewarm => {
+            c.prewarm_compiled += 1u64
+            c.prewarm_ms += dt_ms
+        }
+        .FirstFrame => {
+            c.cache_misses += 1u64
+            c.on_demand_compile_ms += dt_ms
+            c.first_frame_hitch_ms += dt_ms
+        }
+        .SteadyFrame => {
+            c.cache_misses += 1u64
+            c.on_demand_compile_ms += dt_ms
+        }
+    }
+    pipe
+}
+
+/// Looks up or compiles a wide fullscreen `RenderPipeline` backed by an existing `ShaderModule`
+/// (e.g. `Painter.screen` for `compose_lit_w12`) without duplicating shader compilation.
+pub fn PsoPrewarmCache.get_or_compile_wide_render_with_module(
+    mut c: PsoPrewarmCache,
+    mut k: Keeper,
+    key: PsoKey,
+    label: str,
+    module: pe_gpu_abi.ShaderModule,
+    vs_entry: str,
+    fs_entry: str,
+    targets: [pe_gpu_abi.Target],
+    phase: PsoLookupPhase,
+) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let cid = key.canonical_id()
+    if c.index_by_key.lookup(cid) is .Some(idx) {
+        if c.entries[idx].render_pipe is .Some(pipe) {
+            if phase != .Prewarm {
+                c.cache_hits += 1u64
+                c.entries[idx].hits += 1u64
+            }
+            return pipe
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let tgts = Vec.with_capacity<pe_gpu_abi.Target>(targets.len())
+    for i in 0u64..targets.len() { tgts.push(targets[i]) }
+    let pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone()
+        layout: 0u32
+        vertex: module
+        vertex_entry: vs_entry.clone()
+        fragment: .Some(module)
+        fragment_entry: fs_entry.clone()
+        targets: move tgts
+        depth: .None
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+        samples: 1u32
+    })?
+    let dt_ns = std.perf.now_ns() - t0
+    let dt_ms = dt_ns.to_f64() * 1.0e-6f64
+    let from_manifest = c.manifest_index.lookup(cid) is .Some(_)
+    let idx = c.entries.len()
+    c.entries.push(PsoCachedEntry {
+        key
+        canonical_id: cid.clone()
+        label: label.clone()
+        render_pipe: .Some(pipe)
+        compute_pipe: .None
+        compile_us: dt_ns / 1000u64
+        hits: 0u64
+        from_manifest
+        owned: true
+    })
+    c.index_by_key.insert(cid.clone(), idx)
+    c.record_manifest_entry(key, cid, label)
     match phase {
         .Prewarm => {
             c.prewarm_compiled += 1u64
@@ -1009,6 +1197,7 @@ pub fn PsoPrewarmCache.give_back(mut c: PsoPrewarmCache, mut k: Keeper) {
     c.released = true
     let leases = Vec.with_capacity<gpu.ResourceId>(c.entries.len() + c.owned_shaders.len())
     for i in 0u64..c.entries.len() {
+        if !c.entries[i].owned { continue }
         if c.entries[i].render_pipe is .Some(rp) { leases.push(rp.lease) }
         if c.entries[i].compute_pipe is .Some(cp) { leases.push(cp.lease) }
     }
@@ -1106,21 +1295,69 @@ pub fn Painter.pso_cache_stats(t: Painter) -> PsoCacheStats {
     }
 }
 
+priv fn painter_screen_tag(name: str, half_floats: bool) -> u64 {
+    let hf = if half_floats { "f16" } else { "f32" }
+    pso_fnv1a64("painter_screen_${name}_${hf}")
+}
+
+priv fn painter_compose_lit_key(signals: Signals, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: HDR, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    PsoKey.from_state(.Render, PSO_STAGE_POST_TONEMAP, signals, RenderToggles.default(), tgt, painter_screen_tag("compose_lit", half_floats))
+}
+
+priv fn painter_compose_lit_w12_key(signals: Signals, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: HDR, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    PsoKey.from_state(.Render, PSO_STAGE_MEGALIGHTS_DI, signals, RenderToggles.default(), tgt, painter_screen_tag("compose_lit_w12", half_floats))
+}
+
+priv fn painter_mega_fog_key(signals: Signals, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: pe_gpu_abi.FMT_NONE, depth_format: pe_gpu_abi.FMT_NONE, target_count: 0u32 }
+    PsoKey.from_state(.Compute, PSO_STAGE_FROXEL_CLUSTER, signals, RenderToggles.default(), tgt, painter_screen_tag("integrate_medium_megalights", half_floats))
+}
+
+priv fn painter_spatial_resolve_key(signals: Signals, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: HDR, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    PsoKey.from_state(.Render, PSO_STAGE_UPSCALE, signals, RenderToggles.default(), tgt, painter_screen_tag("spatial_resolve", half_floats))
+}
+
+priv fn painter_temporal_resolve_key(signals: Signals, half_floats: bool, upscaling: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: HDR, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    let tag = if upscaling { "temporal_upscale" } else { "temporal_native" }
+    PsoKey.from_state(.Render, PSO_STAGE_UPSCALE, signals, RenderToggles.default(), tgt, painter_screen_tag(tag, half_floats))
+}
+
+priv fn painter_present_key(signals: Signals, format: u32, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: format, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    PsoKey.from_state(.Render, PSO_STAGE_POST_TONEMAP, signals, RenderToggles.default(), tgt, painter_screen_tag("present", half_floats))
+}
+
 /// Lazily initializes `Painter`'s `PsoPrewarmCache`, seeds the canonical `LiveFrameSpine`
-/// manifest for the active `(Signals, RenderToggles)` permutation, and pre-warms live Painter
-/// compute & render pipelines upfront before Frame 1. Idempotent across repeated calls.
+/// manifest for the active `(Signals, RenderToggles)` permutation, registers live `Painter`
+/// steady-state pipelines (`compose_lit`, `spatial_resolve`, `temporal`, `present`) under their
+/// exact canonical `PsoKey`s, and pre-compiles lazy live `Painter` passes (`compose_lit_w12`,
+/// `integrate_medium_megalights`, `hdr_region_readback`, `upscaler_motion`, and HDR10 passes)
+/// upfront before Frame 1 so `Painter.draw_deformed` serves real cached GPU handles with 0 hitches.
 pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fails { pe_gpu_abi.AbiError } {
     if t.pso_cache is .None {
         t.pso_cache = .Some(PsoPrewarmCache.new())
     }
     let toggles = t.extras.toggles
     let sig = t.signals
+    let hf = t.half_floats
     let tgt = painter_pso_target_key(t, k)
     let hdr_fmt = if t.present_to_swapchain && t.finish.present_format != pe_gpu_abi.FMT_NONE {
         t.finish.present_format
     } else {
         t.extras.w10.hdr10_config.output_encoding.recommended_format()
     }
+    let screen_mod = t.screen
+    let compose_pipe = t.compose.0
+    let alone_pipe = t.alone.0
+    let temp_native = t.temporal_variants[0u64]
+    let temp_up = t.temporal_variants[1u64]
+    let present_pipe = t.finish.present
+    let present_fmt = t.finish.present_format
+
     let compute_batch: Vec<PsoComputeRecipe> = [painter_hdr_readback_recipe()]
     let wide_batch: Vec<PsoWideRenderRecipe> = [painter_upscaler_motion_recipe()]
     if toggles.hdr10_display || t.finish.hdr10_direct {
@@ -1131,7 +1368,27 @@ pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fail
     let .Some(cache_in) = taken else { return t.pso_cache_stats() }
     let cache = move cache_in
     let _ = cache.seed_spine_manifest(sig, toggles, tgt)
+
+    // Register live steady-state Painter pipelines (owned by Painter/Finish; owned=false) so
+    // `Painter.draw_deformed` hits `t.pso_cache` on compose, resolve, and present every frame!
+    cache.adopt_render_pipeline(painter_compose_lit_key(sig, hf), "painter_compose_lit", compose_pipe)
+    cache.adopt_render_pipeline(painter_spatial_resolve_key(sig, hf), "painter_spatial_resolve", alone_pipe)
+    cache.adopt_render_pipeline(painter_temporal_resolve_key(sig, hf, false), "painter_temporal_native", temp_native)
+    cache.adopt_render_pipeline(painter_temporal_resolve_key(sig, hf, true), "painter_temporal_upscale", temp_up)
+    cache.adopt_render_pipeline(painter_present_key(sig, present_fmt, hf), "painter_present", present_pipe)
+
     let res: Result<PsoCacheStats, pe_gpu_abi.AbiError> = try {
+        // Pre-compile lazy live Painter passes directly on `t.screen` + standalone shaders so
+        // first activation of MegaLights compose/fog, MetalFX motion, HDR readback, and HDR10
+        // compiles ZERO pipelines mid-frame!
+        let _ = cache.get_or_compile_wide_render_with_module(
+            mut k, painter_compose_lit_w12_key(sig, hf), "painter_compose_lit_w12",
+            screen_mod, "fullscreen", "compose_lit_w12", [pe_gpu_abi.Target { format: HDR }], .Prewarm,
+        )?
+        let _ = cache.get_or_compile_compute_with_module(
+            mut k, painter_mega_fog_key(sig, hf), "painter_integrate_medium_megalights",
+            screen_mod, "integrate_medium_megalights", 0u32, .Prewarm,
+        )?
         let _ = cache.prewarm_compute_batch(mut k, compute_batch.view_of())?
         let _ = cache.prewarm_wide_render_batch(mut k, wide_batch.view_of())?
         cache.stats()
@@ -1139,6 +1396,135 @@ pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fail
     t.pso_cache = .Some(move cache)
     match res {
         .Ok(st) => move st
+        .Err(err) => fail err
+    }
+}
+
+/// Synchronizes `t.finish.present` into `t.pso_cache` after `use_swapchain_present` retargets format.
+fn Painter.sync_present_pso_cache(mut t: Painter) {
+    if t.pso_cache is .None { return }
+    let sig = t.signals
+    let hf = t.half_floats
+    let fmt = t.finish.present_format
+    let pipe = t.finish.present
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return }
+    let cache = move cache_in
+    cache.adopt_render_pipeline(painter_present_key(sig, fmt, hf), "painter_present", pipe)
+    t.pso_cache = .Some(move cache)
+}
+
+/// Live `Painter.draw_deformed` PSO cache lookup for `compose_lit` (0 overhead when cache dormant).
+fn Painter.lookup_live_compose_pso(mut t: Painter, fallback: pe_gpu_abi.RenderPipeline) -> pe_gpu_abi.RenderPipeline {
+    if t.pso_cache is .None { return fallback }
+    let key = painter_compose_lit_key(t.signals, t.half_floats)
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return fallback }
+    let cache = move cache_in
+    let out = cache.lookup_render(key, phase) ?? fallback
+    t.pso_cache = .Some(move cache)
+    out
+}
+
+/// Resolve pipeline variant queried by `Painter.draw_deformed` from `PsoPrewarmCache`.
+@derive(Copy, Eq, Show)
+pub enum ResolvePsoKind {
+    Spatial
+    TemporalNative
+    TemporalUpscale
+}
+
+/// Live `Painter.draw_deformed` PSO cache lookup for `spatial_resolve` or `temporal` resolve.
+fn Painter.lookup_live_resolve_pso(
+    mut t: Painter, kind: ResolvePsoKind, fallback: pe_gpu_abi.RenderPipeline,
+) -> pe_gpu_abi.RenderPipeline {
+    if t.pso_cache is .None { return fallback }
+    let key = match kind {
+        .Spatial => painter_spatial_resolve_key(t.signals, t.half_floats)
+        .TemporalNative => painter_temporal_resolve_key(t.signals, t.half_floats, false)
+        .TemporalUpscale => painter_temporal_resolve_key(t.signals, t.half_floats, true)
+    }
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return fallback }
+    let cache = move cache_in
+    let out = cache.lookup_render(key, phase) ?? fallback
+    t.pso_cache = .Some(move cache)
+    out
+}
+
+/// Live `Painter.draw_deformed` PSO cache lookup for `Finish.present` (0 overhead when cache dormant).
+fn Painter.lookup_live_present_pso(mut t: Painter, fallback: pe_gpu_abi.RenderPipeline) -> pe_gpu_abi.RenderPipeline {
+    if t.pso_cache is .None { return fallback }
+    let key = painter_present_key(t.signals, t.finish.present_format, t.half_floats)
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return fallback }
+    let cache = move cache_in
+    let out = cache.lookup_render(key, phase) ?? fallback
+    t.pso_cache = .Some(move cache)
+    out
+}
+
+/// Fetches (or compiles on miss) `compose_lit_w12` through `t.pso_cache` when active.
+/// Returns `Some(pipe)` owned by `t.pso_cache` (caller MUST NOT release `pipe.lease`), or `.None` when dormant.
+fn Painter.lookup_or_compile_w12_compose_pso(
+    mut t: Painter, mut k: Keeper,
+) -> Option<pe_gpu_abi.RenderPipeline> fails { pe_gpu_abi.AbiError } {
+    if t.pso_cache is .None { return .None }
+    let key = painter_compose_lit_w12_key(t.signals, t.half_floats)
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let screen_mod = t.screen
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return .None }
+    let cache = move cache_in
+    let res = try cache.get_or_compile_wide_render_with_module(
+        mut k, key, "painter_compose_lit_w12", screen_mod, "fullscreen", "compose_lit_w12",
+        [pe_gpu_abi.Target { format: HDR }], phase,
+    )
+    t.pso_cache = .Some(move cache)
+    match res {
+        .Ok(p) => .Some(p)
+        .Err(err) => fail err
+    }
+}
+
+/// Fetches (or compiles on miss) `integrate_medium_megalights` through `t.pso_cache` when active.
+fn Painter.lookup_or_compile_mega_fog_pso(
+    mut t: Painter, mut k: Keeper,
+) -> Option<pe_gpu_abi.ComputePipeline> fails { pe_gpu_abi.AbiError } {
+    if t.pso_cache is .None { return .None }
+    let key = painter_mega_fog_key(t.signals, t.half_floats)
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let screen_mod = t.screen
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return .None }
+    let cache = move cache_in
+    let res = try cache.get_or_compile_compute_with_module(
+        mut k, key, "painter_integrate_medium_megalights", screen_mod, "integrate_medium_megalights", 0u32, phase,
+    )
+    t.pso_cache = .Some(move cache)
+    match res {
+        .Ok(p) => .Some(p)
+        .Err(err) => fail err
+    }
+}
+
+/// Fetches (or compiles on miss) `painter_metalfx_motion_convert` through `t.pso_cache` when active.
+fn Painter.lookup_or_compile_upscaler_motion_pso(
+    mut t: Painter, mut k: Keeper,
+) -> Option<pe_gpu_abi.RenderPipeline> fails { pe_gpu_abi.AbiError } {
+    if t.pso_cache is .None { return .None }
+    let recipe = painter_upscaler_motion_recipe()
+    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
+    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
+    let .Some(cache_in) = taken else { return .None }
+    let cache = move cache_in
+    let res = try cache.get_or_compile_wide_render(mut k, recipe, phase)
+    t.pso_cache = .Some(move cache)
+    match res {
+        .Ok(p) => .Some(p)
         .Err(err) => fail err
     }
 }

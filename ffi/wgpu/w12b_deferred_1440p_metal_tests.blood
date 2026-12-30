@@ -516,7 +516,10 @@ test "W12B-BENCH-1440P: apples-to-apples 2560x1440 Monolithic Forward vs Full-Fi
             let line_ml = "3_NIGHT_16_LAMPS_MEGALIGHTS | DEF_ML_total=${w12b_fmt2(r_ml.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_ml.whole_ms)}ms union=${w12b_fmt2(r_ml.union_busy_ms)}ms max_pass=${w12b_fmt2(r_ml.max_pass_ms)}ms bvh_uploads=${r_ml.mega_bvh_uploads} (vis_geom=${w12b_fmt2(r_ml.vis_geom_ms)} vis_classify=${w12b_fmt2(r_ml.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_ml.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_ml.sun_ms)} mega=${w12b_fmt2(r_ml.mega_ms)} refl=${w12b_fmt2(r_ml.refl_ms)} gi_ibl=${w12b_fmt2(r_ml.gi_ibl_ms)} sky=${w12b_fmt2(r_ml.sky_ms)}) | PSNR=${w12b_fmt2(diff_ml.psnr_db)}dB mean_abs=${w12b_fmt2(diff_ml.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff_ml.mean_luma_a)} luma_ml=${w12b_fmt2(diff_ml.mean_luma_b)}"
             w12b_append_report(line_ml)
             assert diff_ml.mean_luma_b > 2.0f64
-            assert diff_ml.psnr_db > 0.0f64
+            assert diff_ml.psnr_db >= 18.0f64
+            assert diff_ml.mean_abs_rgb <= 14.0f64
+            assert diff_ml.mean_luma_b >= diff_ml.mean_luma_a * 0.70f64
+            assert diff_ml.mean_luma_b <= diff_ml.mean_luma_a * 1.30f64
         }
     }
 }
@@ -929,10 +932,15 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             assert t.has_pso_cache() && pso_st.prewarm_compiled >= 4u64
             let saved_manifest = t.save_pso_manifest()
             assert t.load_pso_manifest(saved_manifest)? >= 4u64
+            let vram_before_rdg = k.total()
             assert t.enable_rdg_aliasing(mut k, true)?
             assert t.has_rdg_pool()
+            let vram_after_rdg = k.total()
             let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
             assert rdg_m.hazard_count == 0u32 && rdg_m.savings_pct >= 40.0f64
+            assert vram_after_rdg < vram_before_rdg
+            assert vram_before_rdg - vram_after_rdg == rdg_m.saved_bytes()
+            assert t.rdg_live_aliased_count() == 4u32
             w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_open")
 
             // 4 consecutive resizes + HDR readbacks draining ONLY k.dev.complete_fence(frame_fence) on real Metal!
@@ -950,6 +958,9 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
                 assert k.dev.leases.retired_count() == 0u64
             }
             assert t.uses_vis_binned() && t.uses_hdr10_display() && t.has_rdg_pool()
+            // Live `Painter.draw_deformed` hits `t.pso_cache` BEFORE `encode_hdr_region_readback`!
+            let pso_hits_draw = t.pso_cache_stats().cache_hits
+            assert pso_hits_draw >= 8u64 && t.pso_cache_stats().cache_misses == 0u64
 
             // Verify live PsoPrewarmCache cache-hit on HDR region readback + zero-leak release on real Metal!
             let rb_len = match t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 8u32, 8u32) {
@@ -970,7 +981,212 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             assert k.dev.leases.in_flight() == 0u64
             assert k.dev.leases.retired_count() == 0u64
             assert k.dev.leases.live_count() == baseline
-            w12b_append_report("E2E_W12C1_LIVE_PSO_RDG_RESIZE | pso_compiled=${pso_st.prewarm_compiled} pso_hits=${pso_hits} rdg_saved=${w12b_fmt2(rdg_m.savings_pct)}% resizes=4 in_flight=0 leaked=0")
+            w12b_append_report("E2E_W12C1_LIVE_PSO_RDG_RESIZE | pso_compiled=${pso_st.prewarm_compiled} pso_hits_draw=${pso_hits_draw} pso_hits=${pso_hits} vram_before=${vram_before_rdg} vram_after=${vram_after_rdg} rdg_saved=${w12b_fmt2(rdg_m.savings_pct)}% resizes=4 in_flight=0 leaked=0")
+        }
+    }
+}
+
+priv fn w12d5_make_glass_scene() -> pe_render.Picture fails { art.ArtError } {
+    let glass_sh = world.Shading { family: .Glass, weight: 1.0f32, roughness: 0.04f32, ior: 1.52f32 }.packed() << 8u32
+    let p = w12b_e2e_scene()?
+    p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+    let pane_mesh = art.build_primitive(art.VisualSpec.new("box", [6.0f32, 4.0f32, 0.4f32]))?
+    let mesh_idx = p.models.meshes.len().to_u32()
+    p.models.meshes.push(move pane_mesh)
+    let mid = p.lens.eye.lerp(p.lens.target, 0.45f32)
+    p.models.placed.push(pe_render.Placed {
+        mesh: mesh_idx, tag: 9200u32
+        look: pe_render.Look {
+            color: pe_math.vec3(0.08f32, 0.10f32, 0.12f32)
+            roughness: 0.04f32
+            metallic: 0.0f32
+            shading: glass_sh
+        }
+        place: pe_math.Mat4.from_translation(mid)
+    })
+    move p
+}
+
+/// TEST 3 (`W12D-5-METAL`): Real Apple M2 Max Metal verification of:
+///   (A) `RtTranslucency` Glass Bit (`RT_EXTRACT_GBUF_GLASS` via `deferred_vis_models_fs` `DF_VIS_GLASS_BIT`):
+///       - Dry opaque scene (`weather.w = -10.0`, no glass) -> `changed_px == 0` under `RtTranslucency`,
+///       - Dry scene with an actual `family == 2u` glass surface -> triggers `RT_EXTRACT_GBUF_GLASS`
+///         directly from `vis_gbuf0.x` bit 31 and produces non-zero refraction/reflection pixel delta!
+///   (B) Live `PsoPrewarmCache` + `RdgAliasedPool` on real Metal:
+///       - `prewarm_psos` -> single normal `Painter.draw` records `cache_hits >= 2` (`0` misses),
+///       - `enable_rdg_aliasing(mut k, true)` genuinely reduces allocated VRAM (`vram_with_rdg < vram_without_rdg`)
+///         while producing bit-identical pixels (`changed_px == 0`, `PSNR = 99.0 dB`), `0` validation errors, `0` leaks!
+test "W12D-5-METAL: RtTranslucency dry opaque=0 & glass family==2 pixel delta + live PsoPrewarmCache hits + real RdgAliasedPool VRAM drop" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w12b_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        // --- 3A. Dry Opaque Scene (`weather.w = -10.0`, `vis_binned = true`): RtTranslucency ON vs OFF => changed_px == 0! ---
+        {
+            let dry_off_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = false
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_off_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_off_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                dry_off_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_dry_off")
+            }
+
+            let dry_on_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = true
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                dry_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_dry_on")
+            }
+
+            let diff_dry = w12b_pixel_diff(dry_off_px.view_of(), dry_on_px.view_of())
+            w12b_append_report("W12D5_RT_DRY_OPAQUE | changed_px=${diff_dry.changed_px} max_abs=${diff_dry.max_abs_rgb} psnr=${w12b_fmt2(diff_dry.psnr_db)}dB")
+            assert diff_dry.changed_px == 0u64
+        }
+
+        // --- 3B. Dry Scene WITH Glass (`family == 2u`) Surface: triggers RT_EXTRACT_GBUF_GLASS -> non-zero pixel delta! ---
+        {
+            let glass_off_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12d5_make_glass_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = false
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_off_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_off_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                glass_off_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_glass_off")
+            }
+
+            let glass_on_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12d5_make_glass_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = true
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                glass_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_glass_on")
+            }
+
+            let diff_glass = w12b_pixel_diff(glass_off_px.view_of(), glass_on_px.view_of())
+            w12b_append_report("W12D5_RT_GBUF_GLASS | changed_px=${diff_glass.changed_px} (${w12b_fmt2(diff_glass.changed_pct)}%) mean_abs=${w12b_fmt2(diff_glass.mean_abs_rgb)} max_abs=${diff_glass.max_abs_rgb}")
+            assert diff_glass.changed_px > 100u64
+            assert diff_glass.max_abs_rgb > 10u32
+        }
+
+        // --- 3C. Real Metal: Live PsoPrewarmCache hits on normal draw_deformed + Live RdgAliasedPool VRAM drop & bit-exact render! ---
+        {
+            let px_unaliased = Vec.new<u32>()
+            let vram_unaliased = 0u64
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+                vram_unaliased = k.total()
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_base_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_base_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                px_unaliased = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_rdg_base")
+            }
+
+            let px_aliased = Vec.new<u32>()
+            let vram_aliased = 0u64
+            let live_pso_hits = 0u64
+            let rdg_saved_b = 0u64
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+                let vram_pre = k.total()
+                assert vram_pre == vram_unaliased
+                let pso_st = t.prewarm_psos(mut k)?
+                assert pso_st.prewarm_compiled >= 4u64 && pso_st.cache_hits == 0u64
+                assert t.enable_rdg_aliasing(mut k, true)?
+                vram_aliased = k.total()
+                let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+                rdg_saved_b = rdg_m.saved_bytes()
+                assert vram_aliased < vram_unaliased
+                assert vram_unaliased - vram_aliased == rdg_saved_b
+                assert t.rdg_live_aliased_count() == 4u32
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_pso_open")
+
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_pso_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert k.dev.leases.in_flight() == 0u64
+                assert k.dev.leases.retired_count() == 0u64
+                px_aliased = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                live_pso_hits = t.pso_cache_stats().cache_hits
+                assert live_pso_hits >= 2u64
+                assert t.pso_cache_stats().cache_misses == 0u64
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_rdg_pso")
+            }
+
+            let diff_rdg = w12b_pixel_diff(px_unaliased.view_of(), px_aliased.view_of())
+            w12b_append_report("W12D5_LIVE_PSO_RDG_METAL | pso_hits=${live_pso_hits} vram_unaliased=${vram_unaliased}B vram_aliased=${vram_aliased}B saved=${rdg_saved_b}B | pixel_diff_changed=${diff_rdg.changed_px} psnr=${w12b_fmt2(diff_rdg.psnr_db)}dB | leaks=0")
+            assert diff_rdg.changed_px == 0u64
         }
     }
 }

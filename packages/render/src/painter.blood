@@ -258,11 +258,18 @@ pub struct Painter {
     last_color_lut: Option<world.ColorLutConfig> = .None
     /// Opt-in live PSO pre-warming & manifest cache (lazy init: `.None` = 0 overhead/0 GPU leases).
     pso_cache: Option<PsoPrewarmCache> = .None
+    half_floats: bool = false
+    w12_compose_pipe_from_cache: bool = false
+    mega_fog_pipe_from_cache: bool = false
     /// Opt-in live RDG transient heap aliasing plan & physical GPU backing pool (`.None` = 0 VRAM).
     rdg_plan: Option<RdgAliasPlan> = .None
     rdg_pool: Option<RdgAliasedPool> = .None
     rdg_handles: Option<W12SpineRdgHandles> = .None
     rdg_enabled: bool = false
+    rdg_aliased_composed: bool = false
+    rdg_aliased_scatter_idx: Option<u64> = .None
+    rdg_aliased_glossy_hits: bool = false
+    rdg_aliased_ssgi_trace: bool = false
 }
 
 /// Readback request ID for `Painter.encode_hdr_region_readback` (`resolvedPixels` / `linearPixels`).
@@ -277,6 +284,7 @@ const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture
 
 struct UpscalerMotionPass {
     pipeline: pe_gpu_abi.RenderPipeline
+    pipeline_from_cache: bool = false
     bg: pe_gpu_abi.BindGroup
     motion_view_id: u32
     image: pe_gpu_abi.Image
@@ -284,22 +292,34 @@ struct UpscalerMotionPass {
     size: [u32; 2]
 }
 
-fn UpscalerMotionPass.new(mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
-    let sh = k.dev.create_shader_module("metalfx motion convert", WGSL_UPSCALER_MOTION)?
-    let pipeline = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-        label: "metalfx_motion_convert"
-        vertex: sh
-        vertex_entry: "vs_motion"
-        fragment: .Some(sh)
-        fragment_entry: "fs_motion"
-        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
-    })?
-    k.let_go([sh.lease])
+fn UpscalerMotionPass.new_with_pso(
+    mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView, cached_pipe: Option<pe_gpu_abi.RenderPipeline>,
+) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
+    let (pipeline, pipeline_from_cache) = match cached_pipe {
+        .Some(p) => (p, true)
+        .None => {
+            let sh = k.dev.create_shader_module("metalfx motion convert", WGSL_UPSCALER_MOTION)?
+            let p = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "metalfx_motion_convert"
+                vertex: sh
+                vertex_entry: "vs_motion"
+                fragment: .Some(sh)
+                fragment_entry: "fs_motion"
+                targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
+            })?
+            k.let_go([sh.lease])
+            (p, false)
+        }
+    }
     let bg = drawing(mut k.dev, pipeline, 0u32, [view(0u32, motion_view)])?
     let (image, seen) = k.seen(.Rest, "metalfx motion rg16f", pe_gpu_abi.ImageDesc {
         width, height, format: pe_gpu_abi.FMT_RG16FLOAT, usage: DRAWN | gpu.TEX_COPY_SRC
     }, pe_gpu_abi.VIEW_2D)?
-    UpscalerMotionPass { pipeline, bg, motion_view_id: motion_view.id, image, view: seen, size: [width, height] }
+    UpscalerMotionPass { pipeline, pipeline_from_cache, bg, motion_view_id: motion_view.id, image, view: seen, size: [width, height] }
+}
+
+fn UpscalerMotionPass.new(mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
+    UpscalerMotionPass.new_with_pso(mut k, width, height, motion_view, .None)?
 }
 
 fn UpscalerMotionPass.sync_motion_view(mut u: UpscalerMotionPass, mut k: Keeper, motion_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
@@ -315,7 +335,11 @@ fn UpscalerMotionPass.encode(u: UpscalerMotionPass, mut e: pe_gpu_abi.CommandEnc
 
 fn UpscalerMotionPass.give_back(u: UpscalerMotionPass, mut k: Keeper) {
     k.release(.Rest, u.image)
-    k.let_go([u.view.lease, u.bg.lease, u.pipeline.lease])
+    if u.pipeline_from_cache {
+        k.let_go([u.view.lease, u.bg.lease])
+    } else {
+        k.let_go([u.view.lease, u.bg.lease, u.pipeline.lease])
+    }
 }
 
 fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
@@ -711,6 +735,7 @@ pub fn Painter.over(
         mega_lights_enabled: eff_mega_lights
         upscaler_mode: options.upscaler
         upscaler: LiveUpscaler.new(options.upscaler)
+        half_floats: options.half_floats
     }
     // Only lists know the order in which see-through pieces draw, and who wears a material with a program.
     let own = !p.own.is_empty()
@@ -1131,7 +1156,7 @@ fn Painter.draw_deformed(
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     let skip_csm_sun = !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm
-    let skip_lamp_shadows = !secondary && !ids && !how.unseen && t.mega_lights_enabled
+    let skip_lamp_shadows = !secondary && !ids && !how.unseen && should_skip_mapped_lamp_shadows(t, p)
     if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e, skip_csm_sun, skip_lamp_shadows) }
     if !follower { t.journal.shadows(t.light) }
     if !follower && !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm {
@@ -1272,6 +1297,7 @@ fn Painter.draw_deformed(
     }
     let (compose, joined, joined_more) = t.compose
     t.journal.add(.Compose)
+    let compose_live = if use_w12_compose { compose } else { t.lookup_live_compose_pso(compose) }
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
     if use_w12_compose {
         if t.w12_compose_pipe is .Some(w12_pipe) && t.w12_compose_g0 is .Some(w12_g0) && t.w12_compose_g1 is .Some(w12_g1) {
@@ -1280,13 +1306,13 @@ fn Painter.draw_deformed(
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, w12_g1, [])
             e.draw(3u32, 1u32, 0u32, 0u32)
         } else {
-            e.set_render_pipeline(compose)
+            e.set_render_pipeline(compose_live)
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
             e.draw(3u32, 1u32, 0u32, 0u32)
         }
     } else {
-        e.set_render_pipeline(compose)
+        e.set_render_pipeline(compose_live)
         e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
         e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
         e.draw(3u32, 1u32, 0u32, 0u32)
@@ -1374,14 +1400,18 @@ fn Painter.draw_deformed(
         t.extras.spine.record_executed(.Upscale, "metalfx_upscale", "game.json", "upscaler", true, 0i64, 1u32, 0u32)
     } else if apart {
         let (together, history) = t.together
+        let is_upscaling = (t.drawn[0u64].to_f32() / t.shown[0u64].to_f32()) < 0.99f32
+        let rkind = if is_upscaling { ResolvePsoKind.TemporalUpscale } else { ResolvePsoKind.TemporalNative }
+        let together_live = t.lookup_live_resolve_pso(rkind, together)
         t.journal.add(.Temporal)
-        cover(mut e, "motion reprojection and upscale", together, [history[turn]], t.canvas.history[turn])
+        cover(mut e, "motion reprojection and upscale", together_live, [history[turn]], t.canvas.history[turn])
         t.extras.spine.record_skipped(.Upscale, "cross_vendor_upscale", if toggles.cross_vendor_upscale { "fallback_tsr" } else { "toggle_off" }, "toggle", "cross_vendor_upscale", toggles.cross_vendor_upscale)
         t.extras.spine.record_executed(.Upscale, "tsr_resolve", "default", "temporal", true, 0i64, 0u32, 1u32)
     } else {
         let (alone, group) = t.alone
+        let alone_live = t.lookup_live_resolve_pso(.Spatial, alone)
         t.journal.add(.Spatial)
-        cover(mut e, "spatial resolve", alone, [group], t.canvas.history[turn])
+        cover(mut e, "spatial resolve", alone_live, [group], t.canvas.history[turn])
         t.extras.spine.record_skipped(.Upscale, "cross_vendor_upscale", if toggles.cross_vendor_upscale { "fallback_spatial" } else { "toggle_off" }, "toggle", "cross_vendor_upscale", toggles.cross_vendor_upscale)
         t.extras.spine.record_executed(.Upscale, "spatial_resolve", "default", "spatial", true, 0i64, 0u32, 1u32)
     }
@@ -1443,6 +1473,7 @@ fn Painter.draw_deformed(
         t.journal.add(.PresentAloft)
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present_aloft", "default", "present", true, 0i64, 0u32, 1u32)
     } else if display && !skip_sdr_swapchain {
+        let _ = t.lookup_live_present_pso(t.finish.present)
         t.journal.add(.Present)
         let target_view = if t.present_to_swapchain {
             pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
@@ -1493,6 +1524,22 @@ priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBloc
 
 /// Whether bounced light would still change with another unseen picture after the last one.
 pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
+
+/// Whether local mapped lamp shadow-atlas draws can be safely skipped when MegaLights is active.
+/// Returns `false` whenever any consumer still samples clustered mapped lamp shadows under
+/// `SHADE_MEGA_LIGHTS` (`LAMP_ALLOW_MEGA` / `on_glass`): water surfaces (`p.now.weather.w > -5.0`
+/// or `p.now.lake.w > 0.5`), transparent/glass/see-through draws (`shows_clear()` or `any_clear()`),
+/// or active storm/gas/particle volumetric & translucent passes.
+pub fn should_skip_mapped_lamp_shadows(t: Painter, p: Picture) -> bool {
+    if !t.mega_lights_enabled { return false }
+    let has_water = p.now.weather.w > -5.0f32 || p.now.lake.w > 0.5f32
+    let has_see_through = (!t.scene.is_empty() && t.scene[0u64].shows_clear())
+        || any_clear(p.models.placed.view_of())
+    let has_vol_or_plugin = t.extras.storm.active
+        || !t.gas.is_empty()
+        || !t.particles.is_empty()
+    !has_water && !has_see_through && !has_vol_or_plugin
+}
 
 priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder, skip_sun: bool = false, skip_lamps: bool = false) {
     if !skip_sun {
@@ -1772,13 +1819,17 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         t.mega_bvh_uploaded = false
         t.release_mega_fog(mut k)
         t.release_w12_compose(mut k)
-        if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
-            let old_rp = move old_rp_in
-            old_rp.give_back(mut k)
-        }
-        t.rdg_plan = .None
-        t.rdg_handles = .None
     }
+    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+        let old_rp = move old_rp_in
+        old_rp.give_back(mut k)
+    }
+    t.rdg_plan = .None
+    t.rdg_handles = .None
+    t.rdg_aliased_composed = false
+    t.rdg_aliased_scatter_idx = .None
+    t.rdg_aliased_glossy_hits = false
+    t.rdg_aliased_ssgi_trace = false
     t.upscaler.retire_keeper(mut k)
     if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
         old_um.give_back(mut k)
@@ -1939,6 +1990,9 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     }
 
     old_canvas.leave(mut k)
+    if t.rdg_enabled {
+        let _ = t.ensure_rdg_pool_no_submit(mut k)?
+    }
     let _ = t.drain_internal_fences(mut k)
     let resize_fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
     t.internal_fences.push(resize_fence)
@@ -2001,6 +2055,7 @@ pub fn Painter.use_swapchain_present(mut t: Painter, mut k: Keeper, format: u32,
     }
     t.present_to_swapchain = true
     t.surface_white = surface_white
+    t.sync_present_pso_cache()
     .Ok(())
 }
 
@@ -2368,7 +2423,16 @@ priv fn Painter.record_mega_lights_fog_integrate(
     froxel_buf: pe_gpu_abi.Buffer, froxel_dims: [u32; 3], cfg: RestirDiConfig,
 ) fails { KeepError, pe_gpu_abi.AbiError } {
     if t.mega_fog_pipe is .None {
-        t.mega_fog_pipe = .Some(k.dev.create_compute_pipeline(0u32, t.screen, "integrate_medium_megalights", false)?)
+        match t.lookup_or_compile_mega_fog_pso(mut k)? {
+            .Some(cached_p) => {
+                t.mega_fog_pipe = .Some(cached_p)
+                t.mega_fog_pipe_from_cache = true
+            }
+            .None => {
+                t.mega_fog_pipe = .Some(k.dev.create_compute_pipeline(0u32, t.screen, "integrate_medium_megalights", false)?)
+                t.mega_fog_pipe_from_cache = false
+            }
+        }
     }
     if t.mega_fog_dims_buf is .None {
         t.mega_fog_dims_buf = .Some(k.buffer(.Rest, "megalights fog dims", 16u64, gpu.BUF_UNIFORM)?)
@@ -2429,7 +2493,16 @@ priv fn Painter.record_mega_lights_fog_integrate(
 /// radiance + ReSTIR GI/PT indirect bounce + MegaLights volumetric fog into `canvas.composed`.
 priv fn Painter.prepare_w12_compose(mut t: Painter, mut k: Keeper, ddgi_on: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     if t.w12_compose_pipe is .None {
-        t.w12_compose_pipe = .Some(covering(mut k.dev, t.screen, "compose_lit_w12", HDR)?)
+        match t.lookup_or_compile_w12_compose_pso(mut k)? {
+            .Some(cached_p) => {
+                t.w12_compose_pipe = .Some(cached_p)
+                t.w12_compose_pipe_from_cache = true
+            }
+            .None => {
+                t.w12_compose_pipe = .Some(covering(mut k.dev, t.screen, "compose_lit_w12", HDR)?)
+                t.w12_compose_pipe_from_cache = false
+            }
+        }
     }
     if t.w12_compose_u is .None {
         t.w12_compose_u = .Some(k.buffer(.Rest, "w12 compose params", 16u64, gpu.BUF_UNIFORM)?)
@@ -2482,8 +2555,9 @@ fn Painter.release_w12_compose(mut t: Painter, mut k: Keeper) {
         k.let_go([g1.lease])
     }
     if std.mem.replace(mut t.w12_compose_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
-        k.let_go([p.lease])
+        if !t.w12_compose_pipe_from_cache { k.let_go([p.lease]) }
     }
+    t.w12_compose_pipe_from_cache = false
     if std.mem.replace(mut t.w12_compose_u, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
         k.release_buffer(.Rest, b)
     }
@@ -2498,8 +2572,9 @@ fn Painter.release_mega_fog(mut t: Painter, mut k: Keeper) {
         k.let_go([g1.lease])
     }
     if std.mem.replace(mut t.mega_fog_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
-        k.let_go([p.lease])
+        if !t.mega_fog_pipe_from_cache { k.let_go([p.lease]) }
     }
+    t.mega_fog_pipe_from_cache = false
     if std.mem.replace(mut t.mega_fog_dims_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
         k.release_buffer(.Rest, b)
     }
@@ -2547,7 +2622,8 @@ priv fn Painter.try_record_live_upscaler(
             if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
                 old_um.give_back(mut k)
             }
-            t.upscaler_motion = .Some(UpscalerMotionPass.new(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion)?)
+            let cached_um = t.lookup_or_compile_upscaler_motion_pso(mut k)?
+            t.upscaler_motion = .Some(UpscalerMotionPass.new_with_pso(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion, cached_um)?)
         }
         if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um_in) {
             let um = move um_in
@@ -2779,6 +2855,10 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     t.rdg_plan = .None
     t.rdg_handles = .None
     t.rdg_enabled = false
+    t.rdg_aliased_composed = false
+    t.rdg_aliased_scatter_idx = .None
+    t.rdg_aliased_glossy_hits = false
+    t.rdg_aliased_ssgi_trace = false
     t.release_w12_compose(mut k)
     t.release_mega_fog(mut k)
     t.release_video_registry(mut k)
@@ -3320,7 +3400,7 @@ priv fn w12c1_test_picture(w: u32, h: u32, with_mapped_lamp: bool) -> Picture fa
     g.bloom = 0.25f32
     let cond = Conditions {
         exposure: 1.0f32, graded: true, display: g.compile().params
-        weather: pe_math.Vec4.zero(), fog: 0.0f32
+        weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32), fog: 0.0f32
         land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
     }
     Picture {
@@ -3467,15 +3547,21 @@ test "W12C-1: HDR10 single-present on swapchain view 0 + Bloom/DoF/lensOptics + 
     assert manifest_json.contains(PSO_MANIFEST_SCHEMA)
     assert t.load_pso_manifest(manifest_json)? >= 4u64
 
+    let vram_before_rdg = k.total()
     assert t.enable_rdg_aliasing(mut k, true)?
     assert t.has_rdg_pool()
+    let vram_after_rdg = k.total()
     let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
-    assert rdg_m.hazard_count == 0u32 && rdg_m.aliased_tex_bytes < rdg_m.unaliased_tex_bytes && rdg_m.savings_pct > 5.0f64
+    assert rdg_m.hazard_count == 0u32 && rdg_m.aliased_tex_bytes < rdg_m.unaliased_tex_bytes && rdg_m.savings_pct >= 40.0f64
+    assert vram_after_rdg < vram_before_rdg
+    assert vram_before_rdg - vram_after_rdg == rdg_m.saved_bytes()
+    assert t.rdg_live_aliased_count() == 4u32
     let rdg_1440p = build_w12_spine_rdg(2560u32, 1440u32, tog).0.compile()
     assert rdg_1440p.metrics.hazard_count == 0u32 && rdg_1440p.metrics.savings_pct >= 50.0f64
     if t.rdg_handles_opt() is .Some(h) {
-        assert t.rdg_transient_view(h.hdr_scene_color) is .Some(_)
-        assert t.rdg_transient_buffer(h.froxel_grid_buf) is .Some(_)
+        assert t.rdg_transient_view(h.hdr_scene_color) is .Some(cv) && cv.id == t.canvas.composed.id
+        assert t.rdg_transient_view(h.post_tonemapped) is .Some(sv) && sv.id == t.canvas.composed.id
+        assert t.rdg_transient_view(h.gbuf_albedo_rough) is .Some(_)
     } else {
         assert false
     }
@@ -3526,6 +3612,135 @@ test "W12C-1: HDR10 single-present on swapchain view 0 + Bloom/DoF/lensOptics + 
     t.give_back(mut k)
     let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and preserves them for water, transparent/glass, and storm" {
+    let tog = RenderToggles { mega_lights: true }
+
+    // 1. Pure-opaque dry scene (`weather.w = -10.0`, `lake.w = 0.0`, no transparents): skipped!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        assert should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") == 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 2. Water active (`weather.w = 0.5 > -5.0`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.5f32)
+        p.now.lake = pe_math.vec4(0.1f32, 0.25f32, 0.3f32, 1.0f32)
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 3. Glass / transparent surface present (`Look.clear() == true`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        p.models.placed.push(Placed {
+            mesh: 0u32, tag: 99u32
+            look: Look {
+                color: pe_math.vec3(0.85f32, 0.95f32, 1.0f32)
+                opacity: 0.45f32
+                roughness: 0.05f32
+                blend: true
+                transmission: 0.85f32
+                shading: world.Shading { family: .Glass, weight: 1.0f32, roughness: 0.05f32, ior: 1.52f32 }.packed() << 8u32
+                glass: true
+            }
+            place: pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 1.0f32, -1.5f32))
+        })
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        k.dev.begin_frame()
+        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
+        assert k.dev.complete_fence(f)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+
+    // 4. Storm plugin active (`t.extras.storm.active == true`): preserved!
+    {
+        let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let p = w12c1_test_picture(64u32, 32u32, true)?
+        let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        t.extras.storm.active = true
+        assert !should_skip_mapped_lamp_shadows(t, p)
+        t.leave(mut k)
+        let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
+    }
+}
+
+test "W12D-5: Live PsoPrewarmCache hits on Painter.draw_deformed and RdgAliasedPool lowers live Keeper VRAM + roundtrips disable" {
+    let k = Keeper.new(128u32, 64u32, 1u64 << 30u64)
+    let p = w12c1_test_picture(128u32, 64u32, true)?
+    let tog = RenderToggles { mega_lights: true, fog: true }
+    let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+
+    // 1. Prewarm PSOs upfront, then verify normal `t.draw` records genuine live hits (`compose_lit_w12`, `spatial_resolve`, `present`)
+    //    AND compiles ZERO new pipelines for `compose_lit_w12` / `integrate_medium_megalights` mid-frame!
+    let st0 = t.prewarm_psos(mut k)?
+    assert st0.prewarm_compiled >= 4u64 && st0.cache_hits == 0u64
+    let f1 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    let st1 = t.pso_cache_stats()
+    assert st1.cache_hits >= 3u64 && st1.cache_misses == 0u64
+    assert t.w12_compose_pipe_from_cache
+    assert k.dev.complete_fence(f1)
+
+    // 2. Enable live RDG aliasing -> Keeper VRAM strictly drops by exact aliased savings (`10 * W * H`),
+    //    live `Canvas.composed` & `scatter` share one physical view, `Glossy.hits` & `NearLight.first` share one physical view!
+    let vram_unaliased = k.total()
+    assert t.enable_rdg_aliasing(mut k, true)?
+    let vram_aliased = k.total()
+    let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+    assert rdg_m.hazard_count == 0u32 && rdg_m.savings_pct >= 45.0f64
+    assert vram_aliased < vram_unaliased
+    assert vram_unaliased - vram_aliased == rdg_m.saved_bytes()
+    assert t.rdg_live_aliased_count() == 4u32
+
+    // Draw with live RDG aliasing enabled + resize + disable + redraw + zero-leak teardown!
+    let f2 = t.draw(mut k, p, Onset { cut: false, jitter: false })?
+    assert k.dev.complete_fence(f2)
+    assert t.pso_cache_stats().cache_hits > st1.cache_hits
+
+    p.lens.width = 96u32
+    p.lens.height = 48u32
+    t.resize_targets(mut k, [96u32, 48u32], [96u32, 48u32])?
+    assert t.has_rdg_pool() && t.rdg_live_aliased_count() == 4u32
+    let f3 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    assert k.dev.complete_fence(f3)
+
+    // Disabling RDG aliasing cleanly restores dedicated targets and frees pool without dangling handles!
+    assert !t.enable_rdg_aliasing(mut k, false)?
+    assert !t.has_rdg_pool() && t.rdg_live_aliased_count() == 0u32
+    let f4 = t.draw(mut k, p, Onset { cut: false, jitter: false })?
+    assert k.dev.complete_fence(f4)
+
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd)
     assert k.dev.leases.in_flight() == 0u64
     assert k.dev.leases.live_count() == 0u64
     assert k.dev.leases.retired_count() == 0u64

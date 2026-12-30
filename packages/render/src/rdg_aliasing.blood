@@ -1711,57 +1711,444 @@ pub fn encode_async_compute_wave(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Live `Painter` Transient RDG Pool Integration (Opt-In, 0 VRAM Dormant, 0 Leaks)
+// 9. Live `Painter` Transient RDG Pool Integration (Real Backing, Real VRAM Drop, 0 Leaks)
 // ---------------------------------------------------------------------------
+
+priv const RDG_SENTINEL_ID: u32 = 0xffff_ffffu32
+
+/// Selects which live `Painter` transient target pairs participate in `RdgAliasedPool` backing.
+@derive(Copy, Eq, Show)
+pub struct PainterLiveRdgMask {
+    pub alias_full_scatter_composed: bool
+    pub alias_half_glossy_ssgi: bool
+}
+
+/// Builds the live transient RDG graph for `Painter`'s actual per-frame render targets whose
+/// lifetimes are strictly disjoint across the `LiveFrameSpine` slots:
+///   - Full-res `[W, H] RGBA16F`: `scatter` (`[DirectLight..Translucency/Skin]`) aliased with
+///     `composed` (`[PostToneMap/Compose..Upscale/Resolve]`) -> 2 virtual -> 1 physical (`-8*W*H B`).
+///   - Half-res `[W/2, H/2] RGBA16F`: `glossy_hits` (`[Reflections]`) aliased with
+///     `ssgi_trace` (`[Translucency]`) -> 2 virtual -> 1 physical (`-2*W*H B`).
+pub fn build_painter_live_rdg(
+    width: u32,
+    height: u32,
+    mask: PainterLiveRdgMask,
+) -> (RdgGraph, W12SpineRdgHandles) {
+    let g = RdgGraph.new(width, height)
+    let v_composed = RDG_SENTINEL_ID
+    let v_scatter = RDG_SENTINEL_ID
+    let v_glossy_hits = RDG_SENTINEL_ID
+    let v_ssgi_trace = RDG_SENTINEL_ID
+
+    if mask.alias_full_scatter_composed {
+        let full_spec = RdgTextureSpec {
+            width, height
+            format: HDR
+            usage: DRAWN | gpu.TEX_COPY_SRC
+        }
+        v_scatter = g.declare_transient_texture("painter_live_scatter", .Rest, full_spec)
+        v_composed = g.declare_transient_texture("painter_live_composed", .Rest, full_spec)
+    }
+
+    if mask.alias_half_glossy_ssgi {
+        let hw = std.num.max<u32>((width + 1u32) / 2u32, 1u32)
+        let hh = std.num.max<u32>((height + 1u32) / 2u32, 1u32)
+        let half_spec = RdgTextureSpec {
+            width: hw, height: hh
+            format: HDR
+            usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+        }
+        v_glossy_hits = g.declare_transient_texture("painter_live_glossy_hits", .Rest, half_spec)
+        v_ssgi_trace = g.declare_transient_texture("painter_live_ssgi_trace", .Rest, half_spec)
+    }
+
+    // Add graphics passes strictly in ascending SpineSlot order so FIFO graphics-queue waves
+    // keep exact slot intervals with zero false overlap:
+    //   Slot 2 (DirectLight):  p_fwd writes v_scatter
+    //   Slot 4 (Reflections):  p_glossy reads/writes v_glossy_hits
+    //   Slot 6 (Translucency): p_skin reads v_scatter; p_ssgi reads/writes v_ssgi_trace
+    //   Slot 7 (PostToneMap):  p_comp writes v_composed
+    //   Slot 8 (Upscale):      p_res reads v_composed
+    if mask.alias_full_scatter_composed {
+        let p_fwd = g.add_pass("painter_forward_scatter", .DirectLight, .Graphics, 900u32)
+        g.use_resource(p_fwd, v_scatter, .Write)
+    }
+    if mask.alias_half_glossy_ssgi {
+        let p_glossy = g.add_pass("painter_glossy_trace_filter", .Reflections, .Graphics, 500u32)
+        g.use_resource(p_glossy, v_glossy_hits, .ReadWrite)
+    }
+    if mask.alias_full_scatter_composed {
+        let p_skin = g.add_pass("painter_skin_diffuse", .Translucency, .Graphics, 300u32)
+        g.use_resource(p_skin, v_scatter, .Read)
+    }
+    if mask.alias_half_glossy_ssgi {
+        let p_ssgi = g.add_pass("painter_ssgi_half_filter", .Translucency, .Graphics, 400u32)
+        g.use_resource(p_ssgi, v_ssgi_trace, .ReadWrite)
+    }
+    if mask.alias_full_scatter_composed {
+        let p_comp = g.add_pass("painter_compose_lit", .PostToneMap, .Graphics, 450u32)
+        g.use_resource(p_comp, v_composed, .Write)
+        let p_res = g.add_pass("painter_resolve_upscale", .Upscale, .Graphics, 350u32)
+        g.use_resource(p_res, v_composed, .Read)
+    }
+
+    let handles = W12SpineRdgHandles {
+        scene_depth: RDG_SENTINEL_ID
+        vis_id_buf: RDG_SENTINEL_ID
+        gbuf_albedo_rough: v_glossy_hits
+        gbuf_normal_metal: v_ssgi_trace
+        motion_vec: RDG_SENTINEL_ID
+        hdr_scene_color: v_composed
+        post_tonemapped: v_scatter
+        upscaled_hdr: RDG_SENTINEL_ID
+        display_pq_out: RDG_SENTINEL_ID
+        hair_xpbd_buf: RDG_SENTINEL_ID
+        hwrt_tlas_scratch: RDG_SENTINEL_ID
+        pcg_scatter_buf: RDG_SENTINEL_ID
+        froxel_grid_buf: RDG_SENTINEL_ID
+        hillaire_lut_tex: RDG_SENTINEL_ID
+    }
+    (move g, handles)
+}
+
+priv fn scatter_idx_in_canvas(s: Signals) -> Option<u64> {
+    if !s.scatter { return .None }
+    let idx = 0u64
+    if s.normals { idx += 1u64 }
+    if s.ids { idx += 1u64 }
+    if s.material_ids { idx += 1u64 }
+    if s.feedback { idx += 1u64 }
+    .Some(idx)
+}
+
+priv fn rebind_painter_composed_for_rdg(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.screen.programs is .None && t.particles.is_empty() {
+        t.rebind_resolve_source(mut k)?
+        return
+    }
+    t.rebind_composed_consumers(mut k) catch {
+        KeepError.Full { label, wanted, left } => fail KeepError.Full { label, wanted, left }
+        KeepError.Format { label, format } => fail KeepError.Format { label, format }
+        ShaderError.Mark { .. } => fail pe_gpu_abi.AbiError.InvalidLayout
+        e => fail e
+    }
+}
+
+priv fn rebind_painter_glossy_for_rdg(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let taken = std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None)
+    let .Some((gp, g_in)) = taken else { return }
+    let g = move g_in
+    let sv = signal_views(t.signals, t.canvas, t.blank)
+    let kept = t.signals.kept() ?? Kept.Apart
+    let glossy_sep = if kept == .LightInSkin { sv.skin ?? t.blank.flat } else { sv.indirect }
+    let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let rs = pe_gpu_abi.BG_LAYOUT_RENDER_AUTO
+    let res: Result<(), pe_gpu_abi.AbiError> = try {
+        let next_trace = k.dev.create_bind_group(gp.trace.id, cs, 1u32, [
+            view(0u32, t.canvas.depth), view(1u32, t.canvas.color), view(2u32, sv.glossy_notes),
+            view(3u32, g.views[0u64]), view(4u32, g.views[1u64]), view(7u32, glossy_sep),
+            whole(BIND_GLOSSY_RADIANCE_CACHE, g.rc_buf),
+        ])?
+        let next_share1 = k.dev.create_bind_group(gp.share.id, cs, 1u32, [
+            view(0u32, t.canvas.depth), view(2u32, sv.glossy_notes),
+            view(3u32, g.views[2u64]), view(5u32, g.views[0u64]), view(6u32, g.views[1u64]),
+        ])?
+        let s0 = k.dev.create_bind_group(gp.settle.id, cs, 1u32, [
+            view(0u32, t.canvas.depth), view(2u32, sv.glossy_notes), view(3u32, g.views[3u64]),
+            view(5u32, g.views[2u64]), view(6u32, g.views[1u64]),
+            view(8u32, t.canvas.motion), view(9u32, g.views[4u64]), sampler(10u32, t.samplers.smooth),
+        ])?
+        let s1 = k.dev.create_bind_group(gp.settle.id, cs, 1u32, [
+            view(0u32, t.canvas.depth), view(2u32, sv.glossy_notes), view(3u32, g.views[4u64]),
+            view(5u32, g.views[2u64]), view(6u32, g.views[1u64]),
+            view(8u32, t.canvas.motion), view(9u32, g.views[3u64]), sampler(10u32, t.samplers.smooth),
+        ])?
+        let a0 = k.dev.create_bind_group(gp.apply.id, rs, 1u32, [
+            view(0u32, t.canvas.depth), view(2u32, sv.glossy_notes), view(5u32, g.views[3u64]), view(7u32, glossy_sep),
+        ])?
+        let a1 = k.dev.create_bind_group(gp.apply.id, rs, 1u32, [
+            view(0u32, t.canvas.depth), view(2u32, sv.glossy_notes), view(5u32, g.views[4u64]), view(7u32, glossy_sep),
+        ])?
+        k.let_go([
+            g.trace.lease, g.share[1u64].lease,
+            g.settle[1u64].lease, g.settle[2u64].lease,
+            g.apply[1u64].lease, g.apply[2u64].lease,
+        ])
+        g.trace = next_trace
+        g.share[1u64] = next_share1
+        g.settle[1u64] = s0
+        g.settle[2u64] = s1
+        g.apply[1u64] = a0
+        g.apply[2u64] = a1
+        ()
+    }
+    t.glossy = .Some((gp, move g))
+    if res is .Err(err) { fail err }
+}
+
+priv fn rebind_painter_near_for_rdg(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let taken = std.mem.replace(mut t.near, Option<NearLight>.None)
+    let .Some(n_in) = taken else { return }
+    let n = move n_in
+    let sv = signal_views(t.signals, t.canvas, t.blank)
+    let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let res: Result<(), pe_gpu_abi.AbiError> = try {
+        let tg0 = k.dev.create_bind_group(n.trace.id, cs, 0u32, [
+            whole(0u32, t.frame), view(1u32, t.canvas.color), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth),
+            sampler(4u32, t.samplers.smooth), view(5u32, t.canvas.history[1u64]), view(50u32, n.seen),
+            view(51u32, n.first), view(52u32, sv.indirect),
+        ])?
+        let tg1 = k.dev.create_bind_group(n.trace.id, cs, 0u32, [
+            whole(0u32, t.frame), view(1u32, t.canvas.color), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth),
+            sampler(4u32, t.samplers.smooth), view(5u32, t.canvas.history[0u64]), view(50u32, n.seen),
+            view(51u32, n.first), view(52u32, sv.indirect),
+        ])?
+        let sg = k.dev.create_bind_group(n.smooth.id, cs, 0u32, [
+            whole(0u32, t.frame), view(3u32, t.canvas.depth), view(50u32, n.first), view(51u32, n.seen),
+        ])?
+        k.let_go([n.trace_groups[0u64].lease, n.trace_groups[1u64].lease, n.smooth_group.lease])
+        n.trace_groups = [tg0, tg1]
+        n.smooth_group = sg
+        ()
+    }
+    t.near = .Some(move n)
+    if res is .Err(err) { fail err }
+}
+
+priv fn Painter.unalias_live_targets_from_rdg(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(t.drawn[0u64], 1u32)
+    let h = std.num.max<u32>(t.drawn[1u64], 1u32)
+    let full_changed = false
+    if t.rdg_aliased_composed {
+        let (comp_img, comp_view) = k.seen(.Rest, "water and particles", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: HDR, usage: DRAWN | gpu.TEX_COPY_SRC
+        }, pe_gpu_abi.VIEW_2D)?
+        let had_storm_comp = t.extras.storm.composed_img is .Some(_)
+        t.canvas.composed_image = comp_img
+        t.canvas.composed_own = comp_view
+        if !had_storm_comp { t.canvas.composed = comp_view }
+        if 2u64 < t.canvas.images.len() { t.canvas.images[2u64] = comp_img }
+        if t.rdg_aliased_scatter_idx is .Some(sidx) {
+            let (scat_img, scat_view) = k.seen(.Rest, "signal", pe_gpu_abi.ImageDesc {
+                width: w, height: h, format: HDR, usage: DRAWN
+            }, pe_gpu_abi.VIEW_2D)?
+            if sidx < t.canvas.more.len() { t.canvas.more[sidx] = scat_view }
+            let img_idx = 5u64 + sidx
+            if img_idx < t.canvas.images.len() { t.canvas.images[img_idx] = scat_img }
+            t.extras.skin.scatter_view = .Some(scat_view)
+            if t.extras.skin.pass is .Some((sl, old_bg)) {
+                k.let_go([old_bg.lease])
+                t.extras.skin.pass = .Some((sl, sl.bind(mut k.dev, t.frame, scat_view, t.canvas.depth)?))
+            }
+        }
+        rebind_painter_composed_for_rdg(mut t, mut k)?
+        t.rdg_aliased_composed = false
+        t.rdg_aliased_scatter_idx = .None
+        full_changed = true
+    }
+    let half_changed = false
+    if t.rdg_aliased_glossy_hits {
+        let hw = std.num.max<u32>((w + 1u32) / 2u32, 1u32)
+        let hh = std.num.max<u32>((h + 1u32) / 2u32, 1u32)
+        let (hits_img, hits_view) = k.seen(.Rest, "glossy hits", pe_gpu_abi.ImageDesc {
+            width: hw, height: hh, format: HDR, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+        }, pe_gpu_abi.VIEW_2D)?
+        if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((gp, g_in)) {
+            let g = move g_in
+            g.images[0u64] = hits_img
+            g.views[0u64] = hits_view
+            t.glossy = .Some((gp, move g))
+        }
+        t.rdg_aliased_glossy_hits = false
+        half_changed = true
+    }
+    if t.rdg_aliased_ssgi_trace {
+        let hw = std.num.max<u32>((w + 1u32) / 2u32, 1u32)
+        let hh = std.num.max<u32>((h + 1u32) / 2u32, 1u32)
+        let (first_img, first_view) = k.seen(.Rest, "ssgi trace", pe_gpu_abi.ImageDesc {
+            width: hw, height: hh, format: HDR, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+        }, pe_gpu_abi.VIEW_2D)?
+        if std.mem.replace(mut t.near, Option<NearLight>.None) is .Some(n_in) {
+            let n = move n_in
+            n.images[0u64] = first_img
+            n.first = first_view
+            t.near = .Some(move n)
+        }
+        t.rdg_aliased_ssgi_trace = false
+        half_changed = true
+    }
+    if (full_changed || half_changed) && t.glossy is .Some(_) {
+        rebind_painter_glossy_for_rdg(mut t, mut k)?
+    }
+    if half_changed && t.near is .Some(_) {
+        rebind_painter_near_for_rdg(mut t, mut k)?
+    }
+}
 
 /// Whether `Painter`'s opt-in `RdgAliasedPool` currently holds live aliased physical GPU targets.
 pub fn Painter.has_rdg_pool(t: Painter) -> bool {
     t.rdg_pool is .Some(_)
 }
 
+/// Number of live `Painter` transient render targets currently backed by `t.rdg_pool`.
+pub fn Painter.rdg_live_aliased_count(t: Painter) -> u32 {
+    let n = 0u32
+    if t.rdg_aliased_composed { n += 1u32 }
+    if t.rdg_aliased_scatter_idx is .Some(_) { n += 1u32 }
+    if t.rdg_aliased_glossy_hits { n += 1u32 }
+    if t.rdg_aliased_ssgi_trace { n += 1u32 }
+    n
+}
+
 /// Enables or disables `Painter`'s live RDG transient heap aliasing pool (`RdgAliasedPool`).
-/// - When `enabled == true`: compiles the canonical 10-slot `LiveFrameSpine` RDG for `t.drawn`
-///   and `t.extras.toggles` and allocates ONLY the aliased physical GPU backing textures & buffers.
-/// - When `enabled == false`: releases every physical backing GPU texture, view, and buffer
-///   immediately via `RdgAliasedPool.give_back` (0 retained VRAM, 0 leaked leases!).
+/// - When `enabled == true`: compiles the live `Painter` transient RDG (`scatter`+`composed` &
+///   `glossy_hits`+`ssgi_trace`), allocates ONLY the aliased physical GPU textures, rebinds live
+///   passes onto those aliased views, and retires the superseded duplicate transient textures so
+///   real allocated GPU VRAM strictly drops (`vram_with_rdg < vram_without_rdg`)!
+/// - When `enabled == false`: restores dedicated unaliased targets cleanly and releases every
+///   physical backing GPU texture/view via `RdgAliasedPool.give_back` (0 leaks!).
 pub fn Painter.enable_rdg_aliasing(
     mut t: Painter, mut k: Keeper, enabled: bool,
 ) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
     t.rdg_enabled = enabled
     if !enabled {
+        t.unalias_live_targets_from_rdg(mut k)?
         if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
             let old_rp = move old_rp_in
             old_rp.give_back(mut k)
         }
         t.rdg_plan = .None
         t.rdg_handles = .None
+        let _ = t.drain_internal_fences(mut k)
+        let f_off = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        t.internal_fences.push(f_off)
         return false
     }
     t.ensure_rdg_pool(mut k)?
     t.rdg_pool is .Some(_)
 }
 
-/// Synchronizes `Painter`'s live `RdgAliasedPool` with the current render resolution (`t.drawn`)
-/// and active `RenderToggles`. No-op when `t.rdg_enabled == false` or dimensions already match.
-pub fn Painter.ensure_rdg_pool(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
-    if !t.rdg_enabled { return }
+/// Internal builder used by both `ensure_rdg_pool` and `resize_targets` to compile, allocate, and
+/// live-wire `RdgAliasedPool` onto `Painter`'s active `Canvas`/`Glossy`/`NearLight` targets
+/// without emitting a redundant `k.submit` when the caller already submits a resize fence.
+fn Painter.ensure_rdg_pool_no_submit(mut t: Painter, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.rdg_enabled { return false }
     let w = std.num.max<u32>(t.drawn[0u64], 1u32)
     let h = std.num.max<u32>(t.drawn[1u64], 1u32)
     let need_build = match t.rdg_plan {
         .Some(pl) => pl.width != w || pl.height != h || t.rdg_pool is .None
         .None => true
     }
-    if !need_build { return }
-    if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
-        let old_rp = move old_rp_in
-        old_rp.give_back(mut k)
+    if !need_build { return false }
+    if t.rdg_pool is .Some(_) {
+        t.unalias_live_targets_from_rdg(mut k)?
+        if std.mem.replace(mut t.rdg_pool, Option<RdgAliasedPool>.None) is .Some(old_rp_in) {
+            let old_rp = move old_rp_in
+            old_rp.give_back(mut k)
+        }
     }
-    let (graph, handles) = build_w12_spine_rdg(w, h, t.extras.toggles)
+
+    let scat_opt = scatter_idx_in_canvas(t.signals)
+    let can_alias_full = match scat_opt {
+        .Some(sidx) => t.extras.storm.composed_img is .None
+            && t.canvas.composed_own.id != t.canvas.history[0u64].id
+            && sidx < t.canvas.more.len()
+            && (5u64 + sidx) < t.canvas.images.len()
+        .None => false
+    }
+    let can_alias_half = t.glossy is .Some(_) && t.near is .Some(_)
+
+    let mask = PainterLiveRdgMask {
+        alias_full_scatter_composed: can_alias_full
+        alias_half_glossy_ssgi: can_alias_half
+    }
+    let (graph, handles) = build_painter_live_rdg(w, h, mask)
     let plan = graph.compile()
     let pool = RdgAliasedPool.allocate(mut k, plan)?
+
+    if can_alias_full {
+        if scat_opt is .Some(sidx) {
+            if pool.image_for(handles.hdr_scene_color) is .Some(p_img)
+                && pool.view_for(handles.hdr_scene_color) is .Some(p_view)
+            {
+                let old_comp_img = t.canvas.composed_image
+                let old_comp_view = t.canvas.composed_own
+                let scat_img_idx = 5u64 + sidx
+                let old_scat_img = t.canvas.images[scat_img_idx]
+                let old_scat_view = t.canvas.more[sidx]
+
+                t.canvas.composed_image = p_img
+                t.canvas.composed_own = p_view
+                t.canvas.composed = p_view
+                t.canvas.images[2u64] = p_img
+                t.canvas.more[sidx] = p_view
+                t.canvas.images[scat_img_idx] = p_img
+
+                t.extras.skin.scatter_view = .Some(p_view)
+                if t.extras.skin.pass is .Some((sl, old_bg)) {
+                    k.let_go([old_bg.lease])
+                    t.extras.skin.pass = .Some((sl, sl.bind(mut k.dev, t.frame, p_view, t.canvas.depth)?))
+                }
+                rebind_painter_composed_for_rdg(mut t, mut k)?
+                k.release(.Rest, old_comp_img)
+                k.release(.Rest, old_scat_img)
+                k.let_go([old_comp_view.lease, old_scat_view.lease])
+                t.rdg_aliased_composed = true
+                t.rdg_aliased_scatter_idx = .Some(sidx)
+            }
+        }
+    }
+
+    if can_alias_half {
+        if pool.image_for(handles.gbuf_albedo_rough) is .Some(h_img)
+            && pool.view_for(handles.gbuf_albedo_rough) is .Some(h_view)
+        {
+            if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((gp, g_in)) {
+                let g = move g_in
+                let old_hits_img = g.images[0u64]
+                let old_hits_view = g.views[0u64]
+                g.images[0u64] = h_img
+                g.views[0u64] = h_view
+                t.glossy = .Some((gp, move g))
+                k.release(.Rest, old_hits_img)
+                k.let_go([old_hits_view.lease])
+                t.rdg_aliased_glossy_hits = true
+            }
+            if std.mem.replace(mut t.near, Option<NearLight>.None) is .Some(n_in) {
+                let n = move n_in
+                let old_first_img = n.images[0u64]
+                let old_first_view = n.first
+                n.images[0u64] = h_img
+                n.first = h_view
+                t.near = .Some(move n)
+                k.release(.Rest, old_first_img)
+                k.let_go([old_first_view.lease])
+                t.rdg_aliased_ssgi_trace = true
+            }
+        }
+    }
+
+    if (can_alias_full || can_alias_half) && t.glossy is .Some(_) {
+        rebind_painter_glossy_for_rdg(mut t, mut k)?
+    }
+    if can_alias_half && t.near is .Some(_) {
+        rebind_painter_near_for_rdg(mut t, mut k)?
+    }
+
     t.rdg_plan = .Some(move plan)
     t.rdg_pool = .Some(move pool)
     t.rdg_handles = .Some(handles)
+    true
+}
+
+/// Synchronizes `Painter`'s live `RdgAliasedPool` with the current render resolution (`t.drawn`)
+/// and flushes superseded transient texture releases so `k.total()` reflects the VRAM savings immediately.
+pub fn Painter.ensure_rdg_pool(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.ensure_rdg_pool_no_submit(mut k)? {
+        let _ = t.drain_internal_fences(mut k)
+        let rdg_fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        t.internal_fences.push(rdg_fence)
+    }
 }
 
 /// Returns live RDG transient heap aliasing metrics (`virtual/physical` counts, `hazard_count`,

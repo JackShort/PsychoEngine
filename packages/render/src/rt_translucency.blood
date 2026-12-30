@@ -1954,7 +1954,8 @@ fn rt_translucency_extract_surfaces(@builtin(global_invocation_id) gid: vec3u) {
                     if (abs(gp_h.w) > 1e-5) {
                         let wp = gp_h.xyz / gp_h.w;
                         let g1 = textureLoad(vis_gbuf1, g_px, 0);
-                        let gn = ext_oct_decode(unpack2x16snorm(g1.x));
+                        let gn_raw = ext_oct_decode(unpack2x16snorm(g1.x));
+                        let gn = select(gn_raw, -gn_raw, dot(gn_raw, ray_d) > 0.0);
                         let dist_g = length(wp - cam_p);
                         surf = RtTranslucencySurface(
                             vec4f(wp, dist_g),
@@ -3456,6 +3457,12 @@ test "W12C-3: RtTranslucencyStage dry_scene disables water plane, glass bit excl
     let ext = rt_translucency_extract_wgsl()
     assert !(place(ext, "(g0.x & 0x80000000u) != 0u") is .None)
     assert place(ext, "if (g0.x != 0u)") is .None
+    // W12D-5: VisBuffer writer (`deferred_vis_models_vs/fs`) sets DF_VIS_GLASS_BIT (`0x80000000u`)
+    // on `g0.x` ONLY for glass (`fam == 2u`) pixels so `RT_EXTRACT_GBUF_GLASS` fires on real glass
+    // while opaque pixels keep bit 31 == 0!
+    assert !(place(WGSL_DEFERRED_LIGHT, "const DF_VIS_GLASS_BIT: u32") is .None)
+    assert !(place(WGSL_DEFERRED_LIGHT, "let is_glass = fam == 2u;") is .None)
+    assert !(place(WGSL_DEFERRED_LIGHT, "bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass)") is .None)
     assert find_wgsl_hidden_builtins(ext).is_empty()
     assert find_wgsl_unclear_operators(ext).is_empty()
     assert find_wgsl_lost_stores(ext).is_empty()

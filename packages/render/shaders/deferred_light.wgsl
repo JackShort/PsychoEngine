@@ -73,6 +73,7 @@ const DF_SLAB_FLAG: u32             = 0x80000000u;
 const DF_SLAB_IRID_FLAG: u32        = 0x80000000u;
 const DF_SKIN_DQ_FLAG: u32          = 0x20000000u;
 const DF_SKIN_DQ_COMPACT_FLAG: u32  = 0x80000000u;
+const DF_VIS_GLASS_BIT: u32         = 0x80000000u;
 const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
 const DF_SHADE_VIEWMODEL: u32       = 2u;
 const DF_PLAIN_BOUNCE: vec3f        = vec3f(0.296, 0.321, 0.351);
@@ -876,6 +877,7 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
     o.tangent = vec4f((m * vec4f(v.tangent.xyz, 0.0)).xyz, select(v.tangent.w, -v.tangent.w, mirrored));
     o.uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
     let fam = (instance.refs.z >> 8u) & 7u;
+    let is_glass = fam == 2u;
     var vc = v.color;
     if (fam == 3u) {
         // Carry world-scaled skin thickness in opaque vertex alpha byte for Burley SSS transmission.
@@ -885,7 +887,7 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
         vc.a = sat(v.norm.w * 0.5 + 0.5);
     }
     o.vcol = vc;
-    o.inst = inst;
+    o.inst = (inst & 0x7fffffu) | select(0u, DF_VIS_GLASS_BIT, is_glass);
     let rtt_tag = instance.refs.x & 0x00ffffffu;
     if ((f.rtt.x != 0u) && (rtt_tag != 0u) && ((rtt_tag == f.rtt.z) || (rtt_tag == f.rtt.w))) {
         o.pos = vec4f(0.0, 0.0, 2.0, 1.0);
@@ -917,9 +919,11 @@ fn deferred_vis_models_fs(v: DfVisModelVarying) -> DfVisModelOut {
         g1_w = df_pack_s4x8(vec4f(du.x * inv_sp, du.y * inv_sp, dv.x * inv_sp, dv.y * inv_sp));
     }
     let vel = (v.pos.xy / max(f.screen.xy, vec2f(1.0))) - uv_for(v.old);
+    let inst_id = v.inst & 0x7fffffu;
+    let is_glass = (v.inst & DF_VIS_GLASS_BIT) != 0u;
     let g0 = vec4u(
-        bitcast<u32>(v.pos.z),
-        (v.inst & 0x7fffffu) | (span_u8 << 23u) | select(0u, 0x80000000u, has_tan_bit),
+        bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass),
+        inst_id | (span_u8 << 23u) | select(0u, 0x80000000u, has_tan_bit),
         bitcast<u32>(v.uv.x),
         bitcast<u32>(v.uv.y),
     );
