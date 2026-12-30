@@ -13,11 +13,12 @@ namespace pe_network
 // 1. Friends & Rich Presence (`SocialService`)
 // ============================================================================
 
-pub const SOCIAL_MAX_FRIENDS: u64        = 512u64
-pub const SOCIAL_MAX_BLOCKS: u64         = 1024u64
-pub const SOCIAL_MAX_INVITES: u64        = 256u64
-pub const SOCIAL_MAX_ACTIVITY_BYTES: u64 = 128u64
-pub const SOCIAL_MAX_META_KEYS: u64      = 16u64
+pub const SOCIAL_MAX_FRIENDS: u64            = 512u64
+pub const SOCIAL_MAX_BLOCKS: u64             = 1024u64
+pub const SOCIAL_MAX_INVITES_PER_SENDER: u64 = 32u64
+pub const SOCIAL_MAX_INVITES: u64            = 4096u64
+pub const SOCIAL_MAX_ACTIVITY_BYTES: u64     = 128u64
+pub const SOCIAL_MAX_META_KEYS: u64          = 16u64
 
 @derive(Copy, Eq, Show)
 pub enum PresenceStatus {
@@ -135,6 +136,15 @@ priv fn map_vec_contains(m: pe_codec.SortedMap<Vec<str>>, key: str, value: str) 
 }
 
 @deterministic
+priv fn map_vec_can_insert(m: pe_codec.SortedMap<Vec<str>>, key: str, value: str, cap: u64) -> bool {
+    let .Some(lv) = m.get_view(key) else { return cap > 0u64 }
+    for i in 0u64..lv.len() {
+        if lv[i] == value { return true }
+    }
+    lv.len() < cap
+}
+
+@deterministic
 priv fn map_vec_insert_sorted(mut m: pe_codec.SortedMap<Vec<str>>, key: str, value: str, cap: u64) fails { NetworkError } {
     if m.index_of(key) is .Some(idx) {
         if m.val_at_view(idx) is .Some(lv) {
@@ -245,8 +255,9 @@ pub fn SocialService.send_friend_invite(
     if s.are_friends(from_puid, to_puid) {
         fail net_fault("already_friends", "users are already friends")
     }
-    // Check duplicate or reciprocal pending invite.
+    // Check duplicate, reciprocal pending invite, and per-sender invite cap.
     let reciprocal_found = false
+    let sender_pending: u64 = 0u64
     for i in 0u64..s.pending_invites.len() {
         let inv = s.pending_invites[i]
         if inv.from_puid == from_puid && inv.to_puid == to_puid {
@@ -255,10 +266,16 @@ pub fn SocialService.send_friend_invite(
         if inv.from_puid == to_puid && inv.to_puid == from_puid {
             reciprocal_found = true
         }
+        if inv.from_puid == from_puid {
+            sender_pending += 1u64
+        }
     }
     if reciprocal_found {
         s.accept_friend_invite(from_puid, to_puid)?
         return true // Auto-accepted into friendship!
+    }
+    if sender_pending >= SOCIAL_MAX_INVITES_PER_SENDER {
+        fail net_fault("sender_invite_limit", "per-sender pending friend invite cap reached")
     }
     if s.pending_invites.len() >= SOCIAL_MAX_INVITES {
         fail net_fault("invite_limit", "pending friend invite cap reached")
@@ -293,6 +310,12 @@ pub fn SocialService.accept_friend_invite(
     }
     if !found {
         fail net_fault("invite_not_found", "no pending friend invite from '${from_puid}'")
+    }
+    // Pre-check capacity for BOTH users BEFORE mutating `s.friends` (atomic bidirectional invariant).
+    if !map_vec_can_insert(s.friends, acceptor_puid, from_puid, SOCIAL_MAX_FRIENDS)
+        || !map_vec_can_insert(s.friends, from_puid, acceptor_puid, SOCIAL_MAX_FRIENDS)
+    {
+        fail net_fault("capacity_reached", "social relation list at capacity")
     }
     map_vec_insert_sorted(mut s.friends, acceptor_puid, from_puid, SOCIAL_MAX_FRIENDS)?
     map_vec_insert_sorted(mut s.friends, from_puid, acceptor_puid, SOCIAL_MAX_FRIENDS)?
@@ -669,8 +692,21 @@ pub const CLSV_MAX_ID_BYTES: u64         = 128u64
 pub const CLSV_MAX_PAYLOAD_BYTES: u64    = 4u64 * 1024u64 * 1024u64
 /// Minimum wire bytes for a single valid `CLSV` slot entry:
 /// 1 (slot_name varint) + 1 (min char) + 8 (rev) + 8 (base_rev) + 8 (ts) + 8 (progress)
-/// + 1 (device varint) + 1 (min char) + 1 (sha varint) + 64 (sha hex) + 1 (payload varint) = 102 B.
-pub const CLSV_MIN_SLOT_WIRE_BYTES: u64  = 102u64
+/// + 1 (device varint) + 1 (min char) + 1 (base_sha varint, 0 when root)
+/// + 1 (content_sha varint) + 64 (sha hex) + 1 (payload varint) = 103 B.
+pub const CLSV_MIN_SLOT_WIRE_BYTES: u64  = 103u64
+
+@deterministic
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
 
 @derive(Copy, Eq, Show)
 pub enum ConflictKind {
@@ -693,6 +729,7 @@ pub struct CloudSaveSlot {
     pub slot_name: str
     pub revision: u64
     pub base_revision: u64
+    pub base_content_sha256: Option<str>
     pub content_sha256: str
     pub device_id: str
     pub timestamp_ms: u64
@@ -705,6 +742,7 @@ pub fn CloudSaveSlot.new(
     slot_name: str,
     revision: u64,
     base_revision: u64,
+    base_content_sha256: Option<str>,
     device_id: str,
     timestamp_ms: u64,
     progress_score: u64,
@@ -722,11 +760,21 @@ pub fn CloudSaveSlot.new(
     if base_revision > revision {
         fail net_fault("invalid_revision", "base_revision cannot exceed revision")
     }
+    let clean_base_sha: Option<str> = match base_content_sha256 {
+        .Some(bsha) => {
+            if !is_valid_sha256_hex(bsha) {
+                fail net_fault("invalid_slot", "base_content_sha256 must be 64 lowercase hex characters")
+            }
+            .Some(bsha.clone())
+        }
+        .None => .None
+    }
     let sha = pe_codec.sha256(payload.view_of())
     CloudSaveSlot {
         slot_name: slot_name.clone()
         revision
         base_revision
+        base_content_sha256: move clean_base_sha
         content_sha256: move sha
         device_id: device_id.clone()
         timestamp_ms
@@ -743,6 +791,10 @@ pub fn CloudSaveSlot.duplicate(s: CloudSaveSlot) -> CloudSaveSlot {
         slot_name: s.slot_name.clone()
         revision: s.revision
         base_revision: s.base_revision
+        base_content_sha256: match s.base_content_sha256 {
+            .Some(bsha) => .Some(bsha.clone())
+            .None => .None
+        }
         content_sha256: s.content_sha256.clone()
         device_id: s.device_id.clone()
         timestamp_ms: s.timestamp_ms
@@ -759,17 +811,26 @@ pub struct CloudSyncOutcome {
 }
 
 /// Deterministic 3-way conflict classifier comparing a local save slot and a remote save slot.
+/// Classifies `.FastForward` ONLY when content ancestry is cryptographically verified via
+/// `base_content_sha256 == other.content_sha256`; divergent offline forks ALWAYS classify `.Conflict`.
 @deterministic
 pub fn detect_cloud_conflict(local: view CloudSaveSlot, remote: view CloudSaveSlot) -> ConflictKind {
     if local.content_sha256 == remote.content_sha256 {
         return .Clean
     }
-    // Linear fast-forward: one side's ancestor base_revision equals or exceeds the other's revision.
     if remote.base_revision >= local.revision && remote.revision > local.revision {
-        return .FastForward
+        if remote.base_content_sha256 is .Some(r_base) {
+            if r_base == local.content_sha256 {
+                return .FastForward
+            }
+        }
     }
     if local.base_revision >= remote.revision && local.revision > remote.revision {
-        return .FastForward
+        if local.base_content_sha256 is .Some(l_base) {
+            if l_base == remote.content_sha256 {
+                return .FastForward
+            }
+        }
     }
     .Conflict
 }
@@ -872,8 +933,13 @@ pub fn resolve_cloud_sync(
         }
     }
 
+    let next_base_sha: Option<str> = if remote.revision >= local.revision {
+        .Some(remote.content_sha256.clone())
+    } else {
+        .Some(local.content_sha256.clone())
+    }
     let resolved = CloudSaveSlot.new(
-        local.slot_name, next_rev, next_base, chosen_device,
+        local.slot_name, next_rev, next_base, next_base_sha, chosen_device,
         chosen_ts, chosen_progress, move chosen_payload,
     )?
     CloudSyncOutcome {
@@ -889,7 +955,7 @@ pub fn encode_clsv_bundle(slots: [CloudSaveSlot]) -> Vec<u8> fails { NetworkErro
     if slots.len() > CLSV_MAX_SLOTS {
         fail net_fault("slot_limit", "CLSV bundle exceeds maximum slot count")
     }
-    let out = Vec.with_capacity<u8>(16u64 + slots.len() * 128u64)
+    let out = Vec.with_capacity<u8>(16u64 + slots.len() * 192u64)
     push_bytes(mut out, CLSV_MAGIC)
     out.push(CLSV_VERSION)
     push_u32_le(mut out, slots.len().to_u32())
@@ -897,10 +963,15 @@ pub fn encode_clsv_bundle(slots: [CloudSaveSlot]) -> Vec<u8> fails { NetworkErro
         let s = slots[i]
         if s.slot_name.is_empty() || s.slot_name.len() > CLSV_MAX_ID_BYTES
             || s.device_id.is_empty() || s.device_id.len() > CLSV_MAX_ID_BYTES
-            || s.content_sha256.len() != 64u64
+            || !is_valid_sha256_hex(s.content_sha256)
             || s.payload.len() > CLSV_MAX_PAYLOAD_BYTES
         {
             fail net_fault("invalid_slot", "CLSV slot fails encode invariants")
+        }
+        if s.base_content_sha256 is .Some(bsha) {
+            if !is_valid_sha256_hex(bsha) {
+                fail net_fault("invalid_slot", "CLSV base_content_sha256 fails encode invariants")
+            }
         }
         let sn: [u8] = s.slot_name
         write_len_bytes(mut out, sn)
@@ -910,6 +981,15 @@ pub fn encode_clsv_bundle(slots: [CloudSaveSlot]) -> Vec<u8> fails { NetworkErro
         push_u64_le(mut out, s.progress_score)
         let dev: [u8] = s.device_id
         write_len_bytes(mut out, dev)
+        match s.base_content_sha256 {
+            .Some(bsha) => {
+                let bb: [u8] = bsha
+                write_len_bytes(mut out, bb)
+            }
+            .None => {
+                write_len_bytes(mut out, b"")
+            }
+        }
         let sha: [u8] = s.content_sha256
         write_len_bytes(mut out, sha)
         write_len_bytes(mut out, s.payload.view_of())
@@ -958,9 +1038,18 @@ pub fn decode_clsv_bundle(raw: [u8]) -> Vec<CloudSaveSlot> fails { NetworkError 
         if device_id.is_empty() {
             fail net_fault("invalid_clsv", "empty device_id in CLSV stream")
         }
+        let base_sha_raw = read_len_str(raw, mut pos, 64u64)?
+        let base_content_sha256: Option<str> = if base_sha_raw.is_empty() {
+            .None
+        } else {
+            if !is_valid_sha256_hex(base_sha_raw) {
+                fail net_fault("invalid_clsv", "CLSV base_content_sha256 must be empty or 64 lowercase hex characters")
+            }
+            .Some(move base_sha_raw)
+        }
         let claimed_sha = read_len_str(raw, mut pos, 64u64)?
-        if claimed_sha.len() != 64u64 {
-            fail net_fault("invalid_clsv", "CLSV content_sha256 must be 64 hex characters")
+        if !is_valid_sha256_hex(claimed_sha) {
+            fail net_fault("invalid_clsv", "CLSV content_sha256 must be 64 lowercase hex characters")
         }
         let payload = read_len_bytes(raw, mut pos, CLSV_MAX_PAYLOAD_BYTES)?
         let actual_sha = pe_codec.sha256(payload.view_of())
@@ -971,6 +1060,7 @@ pub fn decode_clsv_bundle(raw: [u8]) -> Vec<CloudSaveSlot> fails { NetworkError 
             slot_name: move slot_name
             revision
             base_revision
+            base_content_sha256: move base_content_sha256
             content_sha256: move claimed_sha
             device_id: move device_id
             timestamp_ms
@@ -1136,6 +1226,8 @@ pub struct PlayerAntiCheatState {
     pub has_pos: bool
     pub last_pos: [f64; 3]
     pub last_move_ms: u64
+    pub horiz_slack_used_m: f64
+    pub vert_slack_used_m: f64
     pub authorized_teleport_pos: Option<[f64; 3]>
     pub last_action_ms: pe_codec.SortedMap<u64>
     pub action_window_start_ms: pe_codec.SortedMap<u64>
@@ -1151,6 +1243,8 @@ priv fn PlayerAntiCheatState.new() -> PlayerAntiCheatState {
         has_pos: false
         last_pos: [0.0, 0.0, 0.0]
         last_move_ms: 0u64
+        horiz_slack_used_m: 0.0
+        vert_slack_used_m: 0.0
         authorized_teleport_pos: .None
         last_action_ms: pe_codec.SortedMap.new<u64>()
         action_window_start_ms: pe_codec.SortedMap.new<u64>()
@@ -1241,12 +1335,14 @@ pub fn AntiCheatValidator.authorize_teleport(mut ac: AntiCheatValidator, puid: s
         ps.has_pos = true
         ps.last_pos = dest_pos
         ps.last_move_ms = now_ms
+        ps.horiz_slack_used_m = 0.0
+        ps.vert_slack_used_m = 0.0
         ps.authorized_teleport_pos = .Some(dest_pos)
     })
 }
 
 /// Validates a player's reported world position against speed-hack and teleport bounds
-/// with lag-compensation tolerance (`rtt_ms` clamped to `lag_comp_tolerance_ms`).
+/// using a leaky-bucket lag-slack displacement budget (zero `dt == 0` slack, overflow-safe).
 @deterministic
 pub fn AntiCheatValidator.validate_kinematic(
     mut ac: AntiCheatValidator,
@@ -1268,6 +1364,8 @@ pub fn AntiCheatValidator.validate_kinematic(
             ps.has_pos = true
             ps.last_pos = pos
             ps.last_move_ms = now_ms
+            ps.horiz_slack_used_m = 0.0
+            ps.vert_slack_used_m = 0.0
         })
         return .None
     }
@@ -1286,44 +1384,78 @@ pub fn AntiCheatValidator.validate_kinematic(
     let vert_dist = std.f64.abs(dy)
     let dist_3d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
     let dt_ms = now_ms - ps_v.last_move_ms
+
+    // Zero-dt packets NEVER receive lag bonus or flat 0.25 m slack and NEVER advance `last_pos` on violation.
+    if dt_ms == 0u64 {
+        if !std.f64.is_finite(dist_3d) || dist_3d > 1.0e-4 {
+            let is_huge = !std.f64.is_finite(dist_3d) || dist_3d > ac.config.teleport_threshold_m
+            let sev = if is_huge { AntiCheatSeverity.Critical } else { AntiCheatSeverity.High }
+            let weight = if is_huge { 40.0f32 } else { 25.0f32 }
+            return .Some(ac.record_flag(
+                idx, puid, .Teleport, sev, weight, now_ms,
+                dist_3d, 1.0e-4,
+                "unauthorized zero-dt instantaneous displacement",
+            ))
+        }
+        return .None
+    }
+
     let dt_s = dt_ms.to_f64() / 1000.0
     let lag_bonus_ms = u64_min(rtt_ms.to_u64() / 2u64, ac.config.lag_comp_tolerance_ms)
-    let eff_dt_s = (dt_ms + lag_bonus_ms).to_f64() / 1000.0
+    let eff_dt_ms = std.u64.saturating_add(dt_ms, lag_bonus_ms)
+    let eff_dt_s = eff_dt_ms.to_f64() / 1000.0
 
-    let max_horiz = ac.config.max_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.25
-    let max_vert = ac.config.max_vertical_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.50
-    let teleport_limit = pe_math.f64_max(ac.config.teleport_threshold_m, pe_math.f64_max(max_horiz, max_vert) * 2.5)
+    // Single-step ceilings (using saturating lag-compensated dt)
+    let step_max_horiz = ac.config.max_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.25
+    let step_max_vert = ac.config.max_vertical_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.50
+    let teleport_limit = pe_math.f64_max(
+        ac.config.teleport_threshold_m,
+        pe_math.f64_max(step_max_horiz, step_max_vert) * 2.5,
+    )
 
-    // Update authoritative tracked position on clean step (reject snap-forwarding on teleport!).
-    if dist_3d > teleport_limit {
+    // Leaky-bucket lag-slack displacement budget: drains over real elapsed `dt_s`,
+    // capped at a single `max_speed * max_lag_sec + 0.25 m` burst so packet flooding at
+    // tiny `dt` can NEVER accumulate more than 1 burst of slack!
+    let max_lag_s = ac.config.lag_comp_tolerance_ms.to_f64() / 1000.0
+    let base_horiz = ac.config.max_speed_mps * dt_s * ac.config.speed_slack_ratio
+    let base_vert = ac.config.max_vertical_speed_mps * dt_s * ac.config.speed_slack_ratio
+    let horiz_slack_cap = ac.config.max_speed_mps * max_lag_s + 0.25
+    let vert_slack_cap = ac.config.max_vertical_speed_mps * max_lag_s + 0.50
+    let next_horiz_slack = pe_math.f64_max(0.0, ps_v.horiz_slack_used_m + (horiz_dist - base_horiz))
+    let next_vert_slack = pe_math.f64_max(0.0, ps_v.vert_slack_used_m + (vert_dist - base_vert))
+
+    // Reject snap-forwarding `last_pos` on any flagged violation!
+    if !std.f64.is_finite(dist_3d) || dist_3d > teleport_limit {
         return .Some(ac.record_flag(
             idx, puid, .Teleport, .Critical, 40.0f32, now_ms,
             dist_3d, teleport_limit,
             "unauthorized instantaneous teleport displacement",
         ))
     }
-    if horiz_dist > max_horiz {
-        let meas_speed = if dt_s > 1.0e-4 { horiz_dist / dt_s } else { horiz_dist * 1000.0 }
+    if !std.f64.is_finite(next_horiz_slack) || horiz_dist > step_max_horiz || next_horiz_slack > horiz_slack_cap {
+        let meas_speed = horiz_dist / dt_s
         return .Some(ac.record_flag(
             idx, puid, .SpeedHack, .High, 25.0f32, now_ms,
             meas_speed, ac.config.max_speed_mps,
-            "horizontal movement displacement exceeded lag-compensated speed bound",
+            "horizontal movement displacement exceeded lag-compensated leaky-bucket speed bound",
         ))
     }
-    if vert_dist > max_vert {
-        let meas_vspeed = if dt_s > 1.0e-4 { vert_dist / dt_s } else { vert_dist * 1000.0 }
+    if !std.f64.is_finite(next_vert_slack) || vert_dist > step_max_vert || next_vert_slack > vert_slack_cap {
+        let meas_vspeed = vert_dist / dt_s
         return .Some(ac.record_flag(
             idx, puid, .SpeedHack, .Medium, 15.0f32, now_ms,
             meas_vspeed, ac.config.max_vertical_speed_mps,
-            "vertical movement displacement exceeded speed bound",
+            "vertical movement displacement exceeded leaky-bucket speed bound",
         ))
     }
 
-    // Clean movement: commit position and apply small trust recovery.
-    let rec_add = (dt_s * ac.config.trust_recovery_per_sec.to_f64()).to_f32()
+    // Clean movement: commit position, leaky-bucket state, and bounded trust recovery.
+    let rec_add = (pe_math.f64_min(dt_s, 1000.0) * ac.config.trust_recovery_per_sec.to_f64()).to_f32()
     ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
         ps.last_pos = pos
         ps.last_move_ms = now_ms
+        ps.horiz_slack_used_m = next_horiz_slack
+        ps.vert_slack_used_m = next_vert_slack
         ps.authorized_teleport_pos = .None
         ps.trust_score = pe_math.f32_min(100.0f32, ps.trust_score + rec_add)
     })
@@ -1412,7 +1544,7 @@ pub fn AntiCheatValidator.validate_cooldown(
     let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
     if ps_v.cooldown_ready_ms.get_view(ability_id) is .Some(ready_ms) {
         let grace = u64_min(ac.config.fire_jitter_grace_ms, cooldown_ms / 4u64)
-        let eff_now = if now_ms > 18446744073709551615u64 - grace { 18446744073709551615u64 } else { now_ms + grace }
+        let eff_now = std.u64.saturating_add(now_ms, grace)
         if eff_now < ready_ms {
             let remaining = (ready_ms - now_ms).to_f64()
             return .Some(ac.record_flag(
@@ -1423,7 +1555,7 @@ pub fn AntiCheatValidator.validate_cooldown(
         }
     }
     let ab_copy = ability_id.clone()
-    let next_ready = if now_ms > 18446744073709551615u64 - cooldown_ms { 18446744073709551615u64 } else { now_ms + cooldown_ms }
+    let next_ready = std.u64.saturating_add(now_ms, cooldown_ms)
     ac.players.with_val_mut_arg(idx, move ab_copy, |mut ps: PlayerAntiCheatState, move ab: str| {
         let _ = ps.cooldown_ready_ms.insert(move ab, next_ready)
     })
@@ -1574,6 +1706,13 @@ priv fn ledger_genesis_digest() -> str {
     pe_codec.digest_str("pe:entitlement-ledger:v1:genesis")
 }
 
+@inline
+@deterministic
+priv fn svc_hash_len_str(mut h: pe_codec.Blake3Hasher, s: str) {
+    h.update_u64_le(s.len())
+    h.update_str(s)
+}
+
 @deterministic
 priv fn chain_entry_digest(
     prev_digest: str,
@@ -1587,15 +1726,12 @@ priv fn chain_entry_digest(
     timestamp_ms: u64,
 ) -> str {
     let h = pe_codec.Blake3Hasher.new()
-    h.update_str("pe:ledger-entry:v1:")
-    h.update_str(prev_digest)
+    h.update_str("pe:ledger-entry:v2:")
+    svc_hash_len_str(mut h, prev_digest)
     h.update_u64_le(seq)
-    h.update_str("|")
-    h.update_str(tx_id)
-    h.update_str("|")
-    h.update_str(puid)
-    h.update_str("|")
-    h.update_str(item_id)
+    svc_hash_len_str(mut h, tx_id)
+    svc_hash_len_str(mut h, puid)
+    svc_hash_len_str(mut h, item_id)
     h.update_u32_le(kind.to_u8().to_u32())
     h.update_u32_le(op.to_u8().to_u32())
     h.update_u64_le(quantity)
@@ -1869,22 +2005,249 @@ pub fn OnlineSubsystemState.new(
     }
 }
 
-/// Computes a canonical 64-char hex BLAKE3 state digest across all online subsystem domains.
+@deterministic
+priv fn refresh_state_u32(rs: RefreshState) -> u32 {
+    match rs { .Active => 1u32, .CoolingDown => 2u32, .Revoked => 3u32 }
+}
+
+@deterministic
+priv fn ac_flag_kind_u32(k: AntiCheatFlagKind) -> u32 {
+    match k {
+        .SpeedHack => 1u32
+        .Teleport => 2u32
+        .FireRateAnomaly => 3u32
+        .CooldownViolation => 4u32
+        .EconomyOverflow => 5u32
+        .TimestampTamper => 6u32
+    }
+}
+
+@deterministic
+priv fn ac_severity_u32(s: AntiCheatSeverity) -> u32 {
+    match s { .Low => 1u32, .Medium => 2u32, .High => 3u32, .Critical => 4u32 }
+}
+
+/// Computes a canonical 64-char hex BLAKE3 state digest covering substantive state across
+/// all online subsystem domains (length-prefixed, deterministic, zero delimiter ambiguity).
 @deterministic
 pub fn OnlineSubsystemState.canonical_digest(st: OnlineSubsystemState) -> str {
     let h = pe_codec.Blake3Hasher.new()
-    h.update_str("pe:eos-online:v1:")
-    h.update_str(st.identity.canonical_digest())
+    h.update_str("pe:eos-online:v2:")
+
+    // 1. Identity graph
+    svc_hash_len_str(mut h, st.identity.canonical_digest())
+
+    // 2. Token validator state (issuer, audience, key digests, revocations, nonces)
+    svc_hash_len_str(mut h, st.tokens.expected_issuer)
+    svc_hash_len_str(mut h, st.tokens.expected_audience)
+    h.update_u64_le(st.tokens.clock_skew_ms)
+    h.update_u64_le(st.tokens.max_nonce_cache)
+    h.update_u64_le(st.tokens.keys.len())
+    for i in 0u64..st.tokens.keys.len() {
+        if st.tokens.keys.key_at(i) is .Some(k) && st.tokens.keys.val_at_view(i) is .Some(sec) {
+            svc_hash_len_str(mut h, k.to_owned())
+            svc_hash_len_str(mut h, pe_codec.sha256_str(sec.to_owned()))
+        }
+    }
+    h.update_u64_le(st.tokens.revoked_before_ms.len())
+    for i in 0u64..st.tokens.revoked_before_ms.len() {
+        if st.tokens.revoked_before_ms.key_at(i) is .Some(k) && st.tokens.revoked_before_ms.val_at_view(i) is .Some(t) {
+            svc_hash_len_str(mut h, k.to_owned())
+            h.update_u64_le(t)
+        }
+    }
     h.update_u64_le(st.tokens.seen_nonces.len())
+    for i in 0u64..st.tokens.seen_nonces.len() {
+        if st.tokens.seen_nonces.key_at(i) is .Some(k) && st.tokens.seen_nonces.val_at_view(i) is .Some(exp) {
+            svc_hash_len_str(mut h, k.to_owned())
+            h.update_u64_le(exp)
+        }
+    }
+
+    // 3. Refresh token machine sessions
     h.update_u64_le(st.refresh.sessions.len())
-    h.update_u64_le(st.matchmaking.tickets.len())
+    for i in 0u64..st.refresh.sessions.len() {
+        if st.refresh.sessions.val_at_view(i) is .Some(sess) {
+            svc_hash_len_str(mut h, sess.puid)
+            h.update_u32_le(refresh_state_u32(sess.state))
+            h.update_u32_le(sess.generation)
+            h.update_u32_le(sess.scopes)
+            svc_hash_len_str(mut h, sess.refresh_secret_sha256)
+            h.update_u64_le(sess.window_start_ms)
+            h.update_u32_le(sess.attempts_in_window)
+            h.update_u64_le(sess.last_refresh_ms)
+            h.update_u64_le(sess.cooldown_until_ms)
+            h.update_u64_le(sess.prior_secrets.len())
+            for j in 0u64..sess.prior_secrets.len() {
+                h.update_u32_le(sess.prior_secrets[j].generation)
+                svc_hash_len_str(mut h, sess.prior_secrets[j].secret_sha256)
+            }
+        }
+    }
+
+    // 4. Matchmaking queue substantive state
     h.update_u64_le(st.matchmaking.next_match_seq)
+    h.update_u64_le(st.matchmaking.tickets.len())
+    for i in 0u64..st.matchmaking.tickets.len() {
+        let tk = st.matchmaking.tickets[i]
+        svc_hash_len_str(mut h, tk.ticket_id)
+        h.update_u64_le(tk.enqueued_ms)
+        h.update_f64_le(tk.effective_rating)
+        h.update_u32_le(if tk.allow_backfill { 1u32 } else { 0u32 })
+        h.update_u64_le(tk.members.len())
+        for m in 0u64..tk.members.len() {
+            svc_hash_len_str(mut h, tk.members[m].puid)
+            h.update_f64_le(tk.members[m].rating.rating)
+        }
+    }
+    h.update_u64_le(st.matchmaking.blocked_by.len())
+    for i in 0u64..st.matchmaking.blocked_by.len() {
+        if st.matchmaking.blocked_by.key_at(i) is .Some(bk) && st.matchmaking.blocked_by.val_at_view(i) is .Some(bl) {
+            svc_hash_len_str(mut h, bk.to_owned())
+            h.update_u64_le(bl.len())
+            for j in 0u64..bl.len() { svc_hash_len_str(mut h, bl[j]) }
+        }
+    }
+
+    // 5. Social graph (friends, invites, blocks, rich presences)
     h.update_u64_le(st.social.friends.len())
+    for i in 0u64..st.social.friends.len() {
+        if st.social.friends.key_at(i) is .Some(fk) && st.social.friends.val_at_view(i) is .Some(fl) {
+            svc_hash_len_str(mut h, fk.to_owned())
+            h.update_u64_le(fl.len())
+            for j in 0u64..fl.len() { svc_hash_len_str(mut h, fl[j]) }
+        }
+    }
+    h.update_u64_le(st.social.pending_invites.len())
+    for i in 0u64..st.social.pending_invites.len() {
+        let inv = st.social.pending_invites[i]
+        svc_hash_len_str(mut h, inv.from_puid)
+        svc_hash_len_str(mut h, inv.to_puid)
+        h.update_u64_le(inv.sent_at_ms)
+    }
     h.update_u64_le(st.social.blocks.len())
+    for i in 0u64..st.social.blocks.len() {
+        if st.social.blocks.key_at(i) is .Some(bk) && st.social.blocks.val_at_view(i) is .Some(bl) {
+            svc_hash_len_str(mut h, bk.to_owned())
+            h.update_u64_le(bl.len())
+            for j in 0u64..bl.len() { svc_hash_len_str(mut h, bl[j]) }
+        }
+    }
+    h.update_u64_le(st.social.presences.len())
+    for i in 0u64..st.social.presences.len() {
+        if st.social.presences.val_at_view(i) is .Some(pr) {
+            svc_hash_len_str(mut h, pr.puid)
+            svc_hash_len_str(mut h, pr.status.as_str())
+            svc_hash_len_str(mut h, pr.activity)
+            match pr.lobby_id {
+                .Some(lid) => { h.update_u32_le(1u32); svc_hash_len_str(mut h, lid) }
+                .None => { h.update_u32_le(0u32) }
+            }
+            h.update_u32_le(if pr.joinable { 1u32 } else { 0u32 })
+            h.update_u32_le(if pr.friends_only { 1u32 } else { 0u32 })
+            h.update_u32_le(pr.party_size)
+            h.update_u32_le(pr.party_max)
+            h.update_u64_le(pr.updated_at_ms)
+            h.update_u64_le(pr.metadata.len())
+            for j in 0u64..pr.metadata.len() {
+                if pr.metadata.key_at(j) is .Some(mk) && pr.metadata.val_at_view(j) is .Some(mv) {
+                    svc_hash_len_str(mut h, mk.to_owned())
+                    svc_hash_len_str(mut h, mv.to_owned())
+                }
+            }
+        }
+    }
+
+    // 6. Stats & Achievements
+    h.update_u64_le(st.stats.stat_defs.len())
+    for i in 0u64..st.stats.stat_defs.len() {
+        if st.stats.stat_defs.key_at(i) is .Some(sdk) { svc_hash_len_str(mut h, sdk.to_owned()) }
+    }
+    h.update_u64_le(st.stats.achievement_defs.len())
+    for i in 0u64..st.stats.achievement_defs.len() {
+        if st.stats.achievement_defs.key_at(i) is .Some(adk) { svc_hash_len_str(mut h, adk.to_owned()) }
+    }
     h.update_u64_le(st.stats.players.len())
+    for i in 0u64..st.stats.players.len() {
+        if st.stats.players.key_at(i) is .Some(pk) && st.stats.players.val_at_view(i) is .Some(rec) {
+            svc_hash_len_str(mut h, pk.to_owned())
+            h.update_u64_le(rec.values.len())
+            for j in 0u64..rec.values.len() {
+                if rec.values.key_at(j) is .Some(sk) && rec.values.val_at_view(j) is .Some(sv) {
+                    svc_hash_len_str(mut h, sk.to_owned())
+                    h.update_u64_le(sv.to_u64())
+                }
+            }
+            h.update_u64_le(rec.achievements.len())
+            for j in 0u64..rec.achievements.len() {
+                if rec.achievements.val_at_view(j) is .Some(ap) {
+                    svc_hash_len_str(mut h, ap.achievement_id)
+                    h.update_u32_le(if ap.unlocked { 1u32 } else { 0u32 })
+                    match ap.unlocked_at_ms {
+                        .Some(ts) => { h.update_u32_le(1u32); h.update_u64_le(ts) }
+                        .None => { h.update_u32_le(0u32) }
+                    }
+                    h.update_f32_le(ap.progress_pct)
+                }
+            }
+        }
+    }
+
+    // 7. Cloud Saves (revisions, ancestry, and content SHA-256 digests)
     h.update_u64_le(st.cloud_saves.player_slots.len())
+    for i in 0u64..st.cloud_saves.player_slots.len() {
+        if st.cloud_saves.player_slots.key_at(i) is .Some(pk) && st.cloud_saves.player_slots.val_at_view(i) is .Some(smap) {
+            svc_hash_len_str(mut h, pk.to_owned())
+            h.update_u64_le(smap.len())
+            for j in 0u64..smap.len() {
+                if smap.val_at_view(j) is .Some(sl) {
+                    svc_hash_len_str(mut h, sl.slot_name)
+                    h.update_u64_le(sl.revision)
+                    h.update_u64_le(sl.base_revision)
+                    match sl.base_content_sha256 {
+                        .Some(bsha) => { h.update_u32_le(1u32); svc_hash_len_str(mut h, bsha) }
+                        .None => { h.update_u32_le(0u32) }
+                    }
+                    svc_hash_len_str(mut h, sl.content_sha256)
+                    svc_hash_len_str(mut h, sl.device_id)
+                    h.update_u64_le(sl.timestamp_ms)
+                    h.update_u64_le(sl.progress_score)
+                }
+            }
+        }
+    }
+
+    // 8. Anti-Cheat player trust scores, positions & audit events
+    h.update_u64_le(st.anti_cheat.players.len())
+    for i in 0u64..st.anti_cheat.players.len() {
+        if st.anti_cheat.players.key_at(i) is .Some(pk) && st.anti_cheat.players.val_at_view(i) is .Some(ps) {
+            svc_hash_len_str(mut h, pk.to_owned())
+            h.update_u32_le(if ps.has_pos { 1u32 } else { 0u32 })
+            h.update_f64_le(ps.last_pos[0u64])
+            h.update_f64_le(ps.last_pos[1u64])
+            h.update_f64_le(ps.last_pos[2u64])
+            h.update_u64_le(ps.last_move_ms)
+            h.update_f64_le(ps.horiz_slack_used_m)
+            h.update_f64_le(ps.vert_slack_used_m)
+            h.update_f32_le(ps.trust_score)
+            h.update_u32_le(ps.flag_count)
+        }
+    }
     h.update_u64_le(st.anti_cheat.events.len())
-    h.update_str(st.entitlements.ledger_digest)
+    for i in 0u64..st.anti_cheat.events.len() {
+        let ev = st.anti_cheat.events[i]
+        svc_hash_len_str(mut h, ev.puid)
+        h.update_u32_le(ac_flag_kind_u32(ev.kind))
+        h.update_u32_le(ac_severity_u32(ev.severity))
+        h.update_u64_le(ev.timestamp_ms)
+        h.update_f64_le(ev.measured)
+        h.update_f64_le(ev.limit)
+        svc_hash_len_str(mut h, ev.detail)
+    }
+
+    // 9. Chained Entitlements Ledger
+    h.update_u64_le(st.entitlements.entries.len())
+    svc_hash_len_str(mut h, st.entitlements.ledger_digest)
     h.finish_hex()
 }
 

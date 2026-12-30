@@ -12,6 +12,8 @@ namespace pe_network
 pub const GLICKO2_SCALE: f64              = 173.7178
 pub const GLICKO2_PI: f64                 = 3.14159265358979323846
 pub const GLICKO2_DEFAULT_RATING: f64     = 1500.0
+pub const GLICKO2_MIN_RATING: f64         = -10_000.0
+pub const GLICKO2_MAX_RATING: f64         = 10_000.0
 pub const GLICKO2_DEFAULT_RD: f64         = 350.0
 pub const GLICKO2_DEFAULT_VOLATILITY: f64 = 0.06
 pub const GLICKO2_DEFAULT_TAU: f64        = 0.5
@@ -60,7 +62,7 @@ pub fn Glicko2Rating.new(rating: f64, rd: f64, volatility: f64) -> Glicko2Rating
 
 @deterministic
 pub fn Glicko2Rating.validate(r: Glicko2Rating) fails { NetworkError } {
-    if !std.f64.is_finite(r.rating) || r.rating < -10_000.0 || r.rating > 10_000.0 {
+    if !std.f64.is_finite(r.rating) || r.rating < GLICKO2_MIN_RATING || r.rating > GLICKO2_MAX_RATING {
         fail net_fault("invalid_rating", "Glicko-2 rating must be finite and within [-10000, 10000]")
     }
     if !std.f64.is_finite(r.rd) || r.rd <= 0.0 || r.rd > 2000.0 {
@@ -74,7 +76,7 @@ pub fn Glicko2Rating.validate(r: Glicko2Rating) fails { NetworkError } {
 @inline
 @deterministic
 priv fn safe_exp_f64(x: f64) -> f64 {
-    let clamped = pe_math.f64_clamp(x, -60.0, 60.0)
+    let clamped = pe_math.f64_clamp(x, -300.0, 300.0)
     std.f64.exp(clamped)
 }
 
@@ -122,8 +124,8 @@ pub fn Glicko2Rating.apply_inactivity(
     if !std.f64.is_finite(periods) || periods < 0.0 || periods > 100_000.0 {
         fail net_fault("invalid_inactivity", "inactivity periods must be finite and in [0, 100000]")
     }
-    if !std.f64.is_finite(max_rd) || max_rd <= 0.0 {
-        fail net_fault("invalid_inactivity", "max_rd must be finite and > 0")
+    if !std.f64.is_finite(max_rd) || max_rd <= 0.0 || max_rd > 2000.0 {
+        fail net_fault("invalid_inactivity", "max_rd must be finite and in (0, 2000]")
     }
     if periods == 0.0 {
         return r
@@ -140,10 +142,12 @@ pub fn Glicko2Rating.apply_inactivity(
     }
 }
 
+/// Glicko-2 Illinois volatility objective `f(x)` with finite `[-300, 300]` exponent clamp
+/// (`2 * exp(300)^2 < f64::MAX`, preserving exact root bracketing even on extreme upsets).
 @inline
 @deterministic
-priv fn glicko2_vol_f(x: f64, delta_sq: f64, phi_sq: f64, v: f64, a: f64, tau_sq: f64) -> f64 {
-    let ex = safe_exp_f64(x)
+pub fn glicko2_vol_f(x: f64, delta_sq: f64, phi_sq: f64, v: f64, a: f64, tau_sq: f64) -> f64 {
+    let ex = std.f64.exp(pe_math.f64_clamp(x, -300.0, 300.0))
     let denom_base = phi_sq + v + ex
     let term1 = (ex * (delta_sq - phi_sq - v - ex)) / (2.0 * denom_base * denom_base)
     let term2 = (x - a) / tau_sq
@@ -179,6 +183,7 @@ pub fn Glicko2Rating.update(
     for i in 0u64..outcomes.len() {
         let o = outcomes[i]
         if !std.f64.is_finite(o.opponent_rating)
+            || o.opponent_rating < GLICKO2_MIN_RATING || o.opponent_rating > GLICKO2_MAX_RATING
             || !std.f64.is_finite(o.opponent_rd) || o.opponent_rd <= 0.0 || o.opponent_rd > 2000.0
             || !std.f64.is_finite(o.score) || o.score < 0.0 || o.score > 1.0
         {
@@ -259,12 +264,13 @@ pub fn Glicko2Rating.update(
     let phi_prime = 1.0 / std.f64.sqrt((1.0 / (phi_star * phi_star)) + (1.0 / v))
     let mu_prime = mu + phi_prime * phi_prime * perf_sum
 
-    // Step 8: Convert back to original Glicko scale
-    let next_rating = GLICKO2_SCALE * mu_prime + GLICKO2_DEFAULT_RATING
-    let next_rd = pe_math.f64_clamp(GLICKO2_SCALE * phi_prime, GLICKO2_MIN_RD, GLICKO2_MAX_RD)
-    if !std.f64.is_finite(next_rating) || !std.f64.is_finite(next_rd) {
+    // Step 8: Convert back to original Glicko scale (clamped consistently to [-10000, 10000])
+    let raw_next_rating = GLICKO2_SCALE * mu_prime + GLICKO2_DEFAULT_RATING
+    if !std.f64.is_finite(raw_next_rating) || !std.f64.is_finite(phi_prime) {
         fail net_fault("numeric_error", "Glicko-2 update produced non-finite rating")
     }
+    let next_rating = pe_math.f64_clamp(raw_next_rating, GLICKO2_MIN_RATING, GLICKO2_MAX_RATING)
+    let next_rd = pe_math.f64_clamp(GLICKO2_SCALE * phi_prime, GLICKO2_MIN_RD, GLICKO2_MAX_RD)
     let next_played = if r.matches_played.to_u64() + outcomes.len() > 0xFFFF_FFFFu64 {
         0xFFFF_FFFFu32
     } else {
@@ -1213,8 +1219,8 @@ pub fn MatchmakingQueue.step(mut q: MatchmakingQueue, now_ms: u64) -> Vec<MatchA
                             }
                             for mi in 0u64..q.tickets[ti].members.len() {
                                 t_puids.push(q.tickets[ti].members[mi].puid.clone())
-                                r_sum += q.tickets[ti].members[mi].rating.rating
                             }
+                            r_sum += q.tickets[ti].effective_rating * q.tickets[ti].members.len().to_f64()
                         }
                     }
                     let mean_r = if t_puids.is_empty() { 0.0 } else { r_sum / t_puids.len().to_f64() }
@@ -1286,6 +1292,14 @@ pub fn MatchmakingQueue.try_backfill(
     if k_teams == 0u64 || req.team_rating_sums.len() != k_teams || req.team_member_counts.len() != k_teams {
         return .None
     }
+    if !std.f64.is_finite(req.target_rating) {
+        return .None
+    }
+    for i in 0u64..k_teams {
+        if !std.f64.is_finite(req.team_rating_sums[i]) {
+            return .None
+        }
+    }
     let req_wait = if now_ms >= req.created_ms { now_ms - req.created_ms } else { 0u64 }
     let req_win = q.config.skill_window_at(req_wait)
 
@@ -1347,6 +1361,7 @@ pub fn MatchmakingQueue.try_backfill(
                 }
             }
             let spread = if max_m >= min_m { max_m - min_m } else { 0.0 }
+            if !std.f64.is_finite(spread) { continue }
             let better = match best_ti {
                 .None => true
                 .Some(prev_ti) => {
@@ -1369,10 +1384,9 @@ pub fn MatchmakingQueue.try_backfill(
     let .Some(chosen_ti) = best_ti else { return .None }
     let tid = q.tickets[chosen_ti].ticket_id.clone()
     let puids = Vec.with_capacity<str>(q.tickets[chosen_ti].members.len())
-    let added_sum: f64 = 0.0
+    let added_sum = q.tickets[chosen_ti].effective_rating * q.tickets[chosen_ti].members.len().to_f64()
     for mi in 0u64..q.tickets[chosen_ti].members.len() {
         let p = q.tickets[chosen_ti].members[mi].puid.clone()
-        added_sum += q.tickets[chosen_ti].members[mi].rating.rating
         req.existing_puids.push(p.clone())
         for bi in 0u64..q.tickets[chosen_ti].members[mi].blocked_puids.len() {
             req.existing_blocked.push(q.tickets[chosen_ti].members[mi].blocked_puids[bi].clone())
