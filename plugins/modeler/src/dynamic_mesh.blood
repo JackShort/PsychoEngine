@@ -1382,14 +1382,36 @@ pub fn DynamicMesh.bevel_edges(mut m: DynamicMesh, edge_selection: [[u32; 2]], w
             let in1_raw = d1.cross(face_n[f_last]).normalize_or_zero()
             let in1 = if in1_raw.dot(w1) < 0.0 { in1_raw.neg() } else { in1_raw }
 
-            let denom = pe_math.f64_max(1.0 + in0.dot(in1), 0.35)
-            let off = in0.add(in1).scale(width / denom)
-            let off_len = off.length()
-            let off_clamped = if off_len > max_off && off_len > 1.0e-12 {
-                off.scale(max_off / off_len)
-            } else {
-                off
+            // Compute angle-weighted interior direction across all fan triangles in this sector
+            // so reflex (> 180 deg) and non-coplanar corners never collapse or invert `in0 + in1`.
+            let sec_mid = pe_math.DVec3.zero()
+            for k in s_start..s_end {
+                let hk = topo.half_edges[fan[k].to_u64()]
+                let r0 = m.positions[hk.dest.to_u64()].sub(p_v).normalize_or_zero()
+                let r1 = m.positions[topo.half_edges[hk.next.to_u64()].dest.to_u64()].sub(p_v).normalize_or_zero()
+                let ang_k = std.f64.acos(pe_math.f64_clamp(r0.dot(r1), -1.0, 1.0))
+                let mid_k = r0.add(r1).normalize_or_zero()
+                sec_mid = sec_mid.add(mid_k.scale(ang_k))
             }
+            let sec_mid_dir = sec_mid.normalize_or_zero()
+
+            let sum_in = in0.add(in1)
+            let sum_len = sum_in.length()
+            let dot_in = pe_math.f64_clamp(in0.dot(in1), -1.0, 1.0)
+            let sin_half = pe_math.f64_max(std.f64.sqrt(pe_math.f64_max((1.0 + dot_in) * 0.5, 0.0)), 0.25)
+            let bis_dir = if sum_len > 1.0e-5 {
+                let cand = sum_in.scale(1.0 / sum_len)
+                if sec_mid_dir.length_squared() > 1.0e-12 && cand.dot(sec_mid_dir) < -0.15 {
+                    sec_mid_dir
+                } else {
+                    cand
+                }
+            } else if sec_mid_dir.length_squared() > 1.0e-12 {
+                sec_mid_dir
+            } else {
+                in0
+            }
+            let off_clamped = bis_dir.scale(pe_math.f64_min(width / sin_half, max_off))
 
             let sv_id = new_pos.len().to_u32()
             new_pos.push(p_v.add(off_clamped))
@@ -1452,26 +1474,118 @@ pub fn DynamicMesh.bevel_edges(mut m: DynamicMesh, edge_selection: [[u32; 2]], w
         }
     }
 
-    // 3. Emit outward vertex corner cap polygons for >= 3-sector vertices
-    // Note: in `sec_verts`, sector k+1 sits CCW around v after sector k.
-    // The bevel quad on the edge between sector k (Right) and sector k+1 (Left) has edge
-    // `u_L -> u_R` = `sec[k+1] -> sec[k]`, so the corner cap traverses `sec[k] -> sec[k+1]` (CCW outward)!
+    // 3. Emit outward vertex corner cap polygons for >= 3-sector vertices.
+    // In `sec_verts`, sector k+1 sits CCW around v after sector k.
+    // The bevel quad on the edge between sector k (Right) and sector k+1 (Left) emits edge
+    // `u_L -> u_R` = `sec[k+1] -> sec[k]`, so every corner cap boundary MUST traverse
+    // `sec[k] -> sec[k+1]` consistently (NEVER flip individual fan triangles!).
+    let empty_holes = Vec.new<u64>()
     for ci in 0u64..corner_caps.len() {
         let cap = corner_caps[ci]
         let k = cap.len()
         if k < 3u64 { continue }
-        let v0 = cap[0u64]
-        for s in 1u64..(k - 1u64) {
-            let a = v0
-            let b = cap[s]
-            let c = cap[s + 1u64]
-            if a == b || b == c || c == a { continue }
-            // Verify orientation matches vertex outward normal
-            let cr = new_pos[b.to_u64()].sub(new_pos[a.to_u64()]).cross(new_pos[c.to_u64()].sub(new_pos[a.to_u64()]))
-            if cr.dot(corner_cap_normals[ci]) < 0.0 {
-                new_tris.push([a, c, b]); new_grps.push(201u32)
-            } else {
+        if k == 3u64 {
+            let a = cap[0u64]
+            let b = cap[1u64]
+            let c = cap[2u64]
+            if a != b && b != c && c != a {
                 new_tris.push([a, b, c]); new_grps.push(201u32)
+            }
+            continue
+        }
+
+        // For valence >= 4 (including concave / reflex / saddle corner polygons), project onto
+        // the polygon's Newell plane and earcut-triangulate while strictly preserving global
+        // cyclic boundary orientation `cap[s] -> cap[(s + 1) % k]`.
+        let newell = pe_math.DVec3.zero()
+        let center = pe_math.DVec3.zero()
+        for s in 0u64..k {
+            let p = new_pos[cap[s].to_u64()]
+            let q = new_pos[cap[(s + 1u64) % k].to_u64()]
+            center = center.add(p)
+            newell = newell.add(pe_math.DVec3.new(
+                (p.y - q.y) * (p.z + q.z),
+                (p.z - q.z) * (p.x + q.x),
+                (p.x - q.x) * (p.y + q.y),
+            ))
+        }
+        center = center.scale(1.0 / k.to_f64())
+        let proj_n = if newell.length_squared() > 1.0e-18 {
+            newell.normalize()
+        } else if corner_cap_normals[ci].length_squared() > 1.0e-18 {
+            corner_cap_normals[ci].normalize()
+        } else {
+            pe_math.DVec3.unit_y()
+        }
+        let (u_ax, v_ax, _) = dm_orthonormal_basis(proj_n)
+        let pts = Vec.with_capacity<[f64; 2]>(k)
+        for s in 0u64..k {
+            let rel = new_pos[cap[s].to_u64()].sub(center)
+            pts.push([rel.dot(u_ax), rel.dot(v_ax)])
+        }
+        let area2d = dm_signed_area_2d(pts.view_of())
+        let flat = Vec.with_capacity<f64>(k * 2u64)
+        for s in 0u64..k {
+            flat.push(pts[s][0u64])
+            flat.push(if area2d < 0.0 { -pts[s][1u64] } else { pts[s][1u64] })
+        }
+
+        let used_earcut = false
+        let ear_res = try pe_math.triangulate_2d(flat.view_of(), empty_holes.view_of())
+        if ear_res is .Ok(tris) && tris.len() == (k - 2u64) * 3u64 {
+            let fwd_hits: u64 = 0u64
+            let bwd_hits: u64 = 0u64
+            let valid_tri = true
+            let nt_ear = k - 2u64
+            for ti in 0u64..nt_ear {
+                let ia = tris[ti * 3u64]
+                let ib = tris[ti * 3u64 + 1u64]
+                let ic = tris[ti * 3u64 + 2u64]
+                if ia >= k || ib >= k || ic >= k || ia == ib || ib == ic || ic == ia {
+                    valid_tri = false
+                    break
+                }
+                let pa = new_pos[cap[ia].to_u64()]
+                let pb = new_pos[cap[ib].to_u64()]
+                let pc = new_pos[cap[ic].to_u64()]
+                if pb.sub(pa).cross(pc.sub(pa)).length() < 1.0e-12 {
+                    valid_tri = false
+                    break
+                }
+                let pairs: [[u64; 2]; 3] = [[ia, ib], [ib, ic], [ic, ia]]
+                for pi in 0u64..3u64 {
+                    let u = pairs[pi][0u64]
+                    let v = pairs[pi][1u64]
+                    if v == (u + 1u64) % k { fwd_hits += 1u64 }
+                    else if u == (v + 1u64) % k { bwd_hits += 1u64 }
+                }
+            }
+            if valid_tri && ((fwd_hits == k && bwd_hits == 0u64) || (bwd_hits == k && fwd_hits == 0u64)) {
+                let flip_all = bwd_hits == k
+                for ti in 0u64..nt_ear {
+                    let a = cap[tris[ti * 3u64]]
+                    let b = cap[tris[ti * 3u64 + 1u64]]
+                    let c = cap[tris[ti * 3u64 + 2u64]]
+                    if flip_all {
+                        new_tris.push([a, c, b]); new_grps.push(201u32)
+                    } else {
+                        new_tris.push([a, b, c]); new_grps.push(201u32)
+                    }
+                }
+                used_earcut = true
+            }
+        }
+        if !used_earcut {
+            // Guaranteed manifold fallback for warped 3D saddle polygons: centroid star fan
+            // traversing `cap[s] -> cap[(s + 1) % k]` around every boundary edge.
+            let cid = new_pos.len().to_u32()
+            new_pos.push(center)
+            for s in 0u64..k {
+                let a = cap[s]
+                let b = cap[(s + 1u64) % k]
+                if a != b {
+                    new_tris.push([cid, a, b]); new_grps.push(201u32)
+                }
             }
         }
     }
@@ -1691,7 +1805,7 @@ pub fn DynamicMesh.plane_cut(
 ) {
     let n = plane_normal.normalize_or_zero()
     if n.length_squared() < 1.0e-18 || m.triangles.is_empty() { return }
-    let eps = 1.0e-9
+    let eps = 1.0e-7
     let nt = m.triangles.len()
 
     let out_pos = Vec.with_capacity<pe_math.DVec3>(m.positions.len())
@@ -1706,20 +1820,40 @@ pub fn DynamicMesh.plane_cut(
         let d0 = p0.sub(plane_point).dot(n)
         let d1 = p1.sub(plane_point).dot(n)
         let d2 = p2.sub(plane_point).dot(n)
-        let k0 = d0 <= eps
-        let k1 = d1 <= eps
-        let k2 = d2 <= eps
+        let min_d = pe_math.f64_min(d0, pe_math.f64_min(d1, d2))
+        let max_d = pe_math.f64_max(d0, pe_math.f64_max(d1, d2))
         let grp = if f < m.poly_groups.len() { m.poly_groups[f] } else { 0u32 }
 
-        let kept_cnt: u32 = (if k0 { 1u32 } else { 0u32 }) + (if k1 { 1u32 } else { 0u32 }) + (if k2 { 1u32 } else { 0u32 })
-        if kept_cnt == 0u32 { continue }
-        if kept_cnt == 3u32 {
-            // Skip triangles lying entirely on the cut plane with opposing/duplicate normal
+        // 1. Strictly in discarded half-space or touching cut plane only from discarded side
+        if min_d >= -eps && max_d > eps { continue }
+
+        // 2. Coplanar on the cut plane (all 3 vertices satisfy |d| <= eps):
+        //    Drop triangles whose normal opposes `n` (facing into kept half-space, e.g., a
+        //    coplanar step shelf on the discarded side) so the cut boundary forms a clean
+        //    closed loop without dangling sheets or non-manifold edges. Keep coplanar faces
+        //    aligned with `+n` (bounding the kept side).
+        if min_d >= -eps && max_d <= eps {
+            let cr = p1.sub(p0).cross(p2.sub(p0))
+            if cr.length_squared() < 1.0e-22 || cr.dot(n) <= 0.0 { continue }
             let b = out_pos.len().to_u32()
             out_pos.push(p0); out_pos.push(p1); out_pos.push(p2)
             out_tris.push([b, b + 1u32, b + 2u32]); out_grps.push(grp)
             continue
         }
+
+        // 3. Entirely in kept half-space (with at least one vertex strictly inside d < -eps)
+        if max_d <= eps {
+            let b = out_pos.len().to_u32()
+            out_pos.push(p0); out_pos.push(p1); out_pos.push(p2)
+            out_tris.push([b, b + 1u32, b + 2u32]); out_grps.push(grp)
+            continue
+        }
+
+        // 4. Genuinely straddles the cut plane (min_d < -eps && max_d > eps)
+        let k0 = d0 <= eps
+        let k1 = d1 <= eps
+        let k2 = d2 <= eps
+        let kept_cnt: u32 = (if k0 { 1u32 } else { 0u32 }) + (if k1 { 1u32 } else { 0u32 }) + (if k2 { 1u32 } else { 0u32 })
 
         // Rotate vertices cyclically so kept vertices come first, preserving exact CCW winding
         let vp: [pe_math.DVec3; 3] = [p0, p1, p2]
@@ -1744,7 +1878,7 @@ pub fn DynamicMesh.plane_cut(
             out_pos.push(a); out_pos.push(ab); out_pos.push(ac)
             out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
         } else {
-            // kept_cnt == 2: find the 1 discarded vertex
+            // kept_cnt == 2: find the 1 discarded vertex (dc > eps)
             let drop = if !vk[0u64] { 0u64 } else if !vk[1u64] { 1u64 } else { 2u64 }
             let ia = (drop + 1u64) % 3u64
             let ib = (drop + 2u64) % 3u64
@@ -1754,14 +1888,30 @@ pub fn DynamicMesh.plane_cut(
             let da = vd[ia]
             let db = vd[ib]
             let dc = vd[drop]
-            let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
-            let t_bc = pe_math.f64_clamp(db / (db - dc), 0.0, 1.0)
-            let ac = a.lerp(c_pt, t_ac)
-            let bc = b_pt.lerp(c_pt, t_bc)
-            let base = out_pos.len().to_u32()
-            out_pos.push(a); out_pos.push(b_pt); out_pos.push(bc); out_pos.push(ac)
-            out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
-            out_tris.push([base, base + 2u32, base + 3u32]); out_grps.push(grp)
+            let a_on_plane = std.f64.abs(da) <= eps
+            let b_on_plane = std.f64.abs(db) <= eps
+            if a_on_plane {
+                let t_bc = pe_math.f64_clamp(db / (db - dc), 0.0, 1.0)
+                let bc = b_pt.lerp(c_pt, t_bc)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(bc)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+            } else if b_on_plane {
+                let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
+                let ac = a.lerp(c_pt, t_ac)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(ac)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+            } else {
+                let t_ac = pe_math.f64_clamp(da / (da - dc), 0.0, 1.0)
+                let t_bc = pe_math.f64_clamp(db / (db - dc), 0.0, 1.0)
+                let ac = a.lerp(c_pt, t_ac)
+                let bc = b_pt.lerp(c_pt, t_bc)
+                let base = out_pos.len().to_u32()
+                out_pos.push(a); out_pos.push(b_pt); out_pos.push(bc); out_pos.push(ac)
+                out_tris.push([base, base + 1u32, base + 2u32]); out_grps.push(grp)
+                out_tris.push([base, base + 2u32, base + 3u32]); out_grps.push(grp)
+            }
         }
     }
 
@@ -1929,24 +2079,26 @@ pub fn DynamicMesh.plane_cut(
 // Topological Operation 5: Watertight BSP CSG Booleans + T-Junction Resolution
 // ============================================================================
 
-priv const BSP_EPS: f64 = 1.0e-7
+priv const BSP_EPS: f64 = 1.0e-8
+priv const BSP_MAX_DEPTH: u32 = 512u32
 
 priv struct BspPoly {
     verts: Vec<pe_math.DVec3>
     normal: pe_math.DVec3
     w: f64
+    poly_group: u32
 }
 
 @deterministic
-priv fn BspPoly.from_verts(move verts: Vec<pe_math.DVec3>, normal: pe_math.DVec3, w: f64) -> BspPoly {
-    BspPoly { verts: move verts, normal, w }
+priv fn BspPoly.from_verts(move verts: Vec<pe_math.DVec3>, normal: pe_math.DVec3, w: f64, poly_group: u32) -> BspPoly {
+    BspPoly { verts: move verts, normal, w, poly_group }
 }
 
 @deterministic
 priv fn BspPoly.clone_poly(p: BspPoly) -> BspPoly {
     let vs = Vec.with_capacity<pe_math.DVec3>(p.verts.len())
     for i in 0u64..p.verts.len() { vs.push(p.verts[i]) }
-    BspPoly { verts: move vs, normal: p.normal, w: p.w }
+    BspPoly { verts: move vs, normal: p.normal, w: p.w, poly_group: p.poly_group }
 }
 
 @deterministic
@@ -1993,6 +2145,14 @@ priv fn BspTree.alloc_node(mut t: BspTree) -> u32 {
         polygons: Vec.new<BspPoly>(), front: DM_NONE, back: DM_NONE,
     })
     id
+}
+
+@deterministic
+priv fn bsp_push_unique_vert(mut verts: Vec<pe_math.DVec3>, pt: pe_math.DVec3) {
+    if !verts.is_empty() && verts[verts.len() - 1u64].sub(pt).length_squared() <= 1.0e-22 {
+        return
+    }
+    verts.push(pt)
 }
 
 /// Split `poly` against plane `(pn, pw)` into 4 deterministic buckets:
@@ -2044,8 +2204,8 @@ priv fn bsp_split_poly(
         let tj = v_types[j]
         let vi = poly.verts[i]
         let vj = poly.verts[j]
-        if ti != 2u8 { f_verts.push(vi) }
-        if ti != 1u8 { b_verts.push(vi) }
+        if ti != 2u8 { bsp_push_unique_vert(mut f_verts, vi) }
+        if ti != 1u8 { bsp_push_unique_vert(mut b_verts, vi) }
         if (ti | tj) == 3u8 {
             let denom = pn.dot(vj.sub(vi))
             let t = if std.f64.abs(denom) > 1.0e-18 {
@@ -2054,78 +2214,164 @@ priv fn bsp_split_poly(
                 0.5
             }
             let mid = vi.lerp(vj, t)
-            f_verts.push(mid)
-            b_verts.push(mid)
+            bsp_push_unique_vert(mut f_verts, mid)
+            bsp_push_unique_vert(mut b_verts, mid)
         }
     }
+    if f_verts.len() > 1u64 && f_verts[f_verts.len() - 1u64].sub(f_verts[0u64]).length_squared() <= 1.0e-22 {
+        f_verts.truncate(f_verts.len() - 1u64)
+    }
+    if b_verts.len() > 1u64 && b_verts[b_verts.len() - 1u64].sub(b_verts[0u64]).length_squared() <= 1.0e-22 {
+        b_verts.truncate(b_verts.len() - 1u64)
+    }
     if f_verts.len() >= 3u64 {
-        front.push(BspPoly.from_verts(move f_verts, poly.normal, poly.w))
+        front.push(BspPoly.from_verts(move f_verts, poly.normal, poly.w, poly.poly_group))
     }
     if b_verts.len() >= 3u64 {
-        back.push(BspPoly.from_verts(move b_verts, poly.normal, poly.w))
+        back.push(BspPoly.from_verts(move b_verts, poly.normal, poly.w, poly.poly_group))
     }
+}
+
+@deterministic
+priv fn bsp_eval_plane_score(
+    polys: [BspPoly],
+    cn: pe_math.DVec3,
+    cw: f64,
+    check_step: u64,
+) -> (i64, i64, i64) {
+    let cf: i64 = 0i64
+    let cb: i64 = 0i64
+    let cs: i64 = 0i64
+    let pi: u64 = 0u64
+    while pi < polys.len() {
+        let mask: u8 = 0u8
+        let pv = polys[pi].verts
+        for vi in 0u64..pv.len() {
+            let d = cn.dot(pv[vi]) - cw
+            if d > BSP_EPS { mask = mask | 1u8 }
+            else if d < -BSP_EPS { mask = mask | 2u8 }
+        }
+        if mask == 1u8 { cf += 1i64 }
+        else if mask == 2u8 { cb += 1i64 }
+        else if mask == 3u8 { cs += 1i64 }
+        pi += check_step
+    }
+    (cf, cb, cs)
 }
 
 @deterministic
 priv fn BspTree.build_node(mut t: BspTree, node_id: u32, polys: Vec<BspPoly>, depth: u32) {
     if polys.is_empty() { return }
     let ni = node_id.to_u64()
-    if !t.nodes[ni].has_plane {
-        // Choose a balanced deterministic splitter among up to 8 sampled polygons
-        let best_idx: u64 = 0u64
-        if polys.len() > 4u64 && depth < 48u32 {
-            let samples = if polys.len() < 8u64 { polys.len() } else { 8u64 }
-            let stride = polys.len() / samples
-            let best_score: i64 = 1_000_000_000i64
-            for si in 0u64..samples {
-                let cand = si * stride
-                let cn = polys[cand].normal
-                let cw = polys[cand].w
-                let cf: i64 = 0i64
-                let cb: i64 = 0i64
-                let cs: i64 = 0i64
-                let check_step = if polys.len() > 32u64 { polys.len() / 32u64 } else { 1u64 }
-                let pi: u64 = 0u64
-                while pi < polys.len() {
-                    let mask: u8 = 0u8
-                    let pv = polys[pi].verts
-                    for vi in 0u64..pv.len() {
-                        let d = cn.dot(pv[vi]) - cw
-                        if d > BSP_EPS { mask = mask | 1u8 }
-                        else if d < -BSP_EPS { mask = mask | 2u8 }
-                    }
-                    if mask == 1u8 { cf += 1i64 }
-                    else if mask == 2u8 { cb += 1i64 }
-                    else if mask == 3u8 { cs += 1i64 }
-                    pi += check_step
-                }
-                let diff = if cf > cb { cf - cb } else { cb - cf }
-                let score = cs * 3i64 + diff
-                if score < best_score {
-                    best_score = score
-                    best_idx = cand
-                }
-            }
-        }
-        t.nodes[ni].has_plane = true
-        t.nodes[ni].normal = polys[best_idx].normal
-        t.nodes[ni].w = polys[best_idx].w
-    }
+    let np = polys.len()
 
-    let pn = t.nodes[ni].normal
-    let pw = t.nodes[ni].w
     let front_list = Vec.new<BspPoly>()
     let back_list = Vec.new<BspPoly>()
     let co_front = Vec.new<BspPoly>()
     let co_back = Vec.new<BspPoly>()
 
-    for i in 0u64..polys.len() {
-        bsp_split_poly(pn, pw, polys[i], mut co_front, mut co_back, mut front_list, mut back_list)
+    if !t.nodes[ni].has_plane {
+        // Choose a balanced deterministic splitter minimizing `abs(front - back) + 2 * splits`.
+        // Sample up to 16 candidate polygon planes across `polys`; for larger sets (especially
+        // convex curved surfaces where every polygon plane has front == 0), also evaluate
+        // axis-aligned centroid-median planes so a 500-face sphere splits in depth ~10 instead
+        // of degrading into an O(N) linear chain.
+        let best_poly_idx: u64 = 0u64
+        let best_score: i64 = 1_000_000_000i64
+        let check_step = if np > 64u64 { np / 64u64 } else { 1u64 }
+
+        if np > 4u64 {
+            let samples = if np < 16u64 { np } else { 16u64 }
+            let stride = np / samples
+            for si in 0u64..samples {
+                let cand = si * stride
+                let (cf, cb, cs) = bsp_eval_plane_score(polys.view_of(), polys[cand].normal, polys[cand].w, check_step)
+                let diff = if cf > cb { cf - cb } else { cb - cf }
+                let score = diff + cs * 2i64
+                if score < best_score {
+                    best_score = score
+                    best_poly_idx = cand
+                }
+            }
+        }
+
+        let chosen_n = polys[best_poly_idx].normal
+        let chosen_w = polys[best_poly_idx].w
+        let is_artificial = false
+
+        if np > 8u64 {
+            let c_sum = pe_math.DVec3.zero()
+            let c_cnt: u64 = 0u64
+            let pi: u64 = 0u64
+            while pi < np {
+                let pv = polys[pi].verts
+                if !pv.is_empty() {
+                    let psum = pe_math.DVec3.zero()
+                    for vi in 0u64..pv.len() { psum = psum.add(pv[vi]) }
+                    c_sum = c_sum.add(psum.scale(1.0 / pv.len().to_f64()))
+                    c_cnt += 1u64
+                }
+                pi += check_step
+            }
+            if c_cnt > 0u64 {
+                let mid = c_sum.scale(1.0 / c_cnt.to_f64())
+                let axes: [pe_math.DVec3; 3] = [
+                    pe_math.DVec3.unit_x(),
+                    pe_math.DVec3.unit_y(),
+                    pe_math.DVec3.unit_z(),
+                ]
+                for ax in 0u64..3u64 {
+                    let cn = axes[ax]
+                    let cw = cn.dot(mid)
+                    let (cf, cb, cs) = bsp_eval_plane_score(polys.view_of(), cn, cw, check_step)
+                    if cf > 0i64 && cb > 0i64 {
+                        let diff = if cf > cb { cf - cb } else { cb - cf }
+                        let score = diff + cs * 2i64
+                        if score < best_score {
+                            best_score = score
+                            chosen_n = cn
+                            chosen_w = cw
+                            is_artificial = true
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0u64..np {
+            bsp_split_poly(chosen_n, chosen_w, polys[i], mut co_front, mut co_back, mut front_list, mut back_list)
+        }
+        // Implicit-leaf invariant: an artificial partitioning plane is valid iff BOTH
+        // child half-spaces are non-empty and strictly smaller than `polys`.
+        if is_artificial && (front_list.is_empty() || back_list.is_empty()
+            || front_list.len() >= np || back_list.len() >= np)
+        {
+            chosen_n = polys[best_poly_idx].normal
+            chosen_w = polys[best_poly_idx].w
+            front_list.clear()
+            back_list.clear()
+            co_front.clear()
+            co_back.clear()
+            for i in 0u64..np {
+                bsp_split_poly(chosen_n, chosen_w, polys[i], mut co_front, mut co_back, mut front_list, mut back_list)
+            }
+        }
+
+        t.nodes[ni].has_plane = true
+        t.nodes[ni].normal = chosen_n
+        t.nodes[ni].w = chosen_w
+    } else {
+        let pn = t.nodes[ni].normal
+        let pw = t.nodes[ni].w
+        for i in 0u64..np {
+            bsp_split_poly(pn, pw, polys[i], mut co_front, mut co_back, mut front_list, mut back_list)
+        }
     }
+
     for i in 0u64..co_front.len() { t.nodes[ni].polygons.push(co_front[i].clone_poly()) }
     for i in 0u64..co_back.len() { t.nodes[ni].polygons.push(co_back[i].clone_poly()) }
 
-    if depth >= 64u32 {
+    if depth >= BSP_MAX_DEPTH {
         for i in 0u64..front_list.len() { t.nodes[ni].polygons.push(front_list[i].clone_poly()) }
         for i in 0u64..back_list.len() { t.nodes[ni].polygons.push(back_list[i].clone_poly()) }
         return
@@ -2234,20 +2480,72 @@ priv fn bsp_from_mesh(m: DynamicMesh) -> BspTree {
         let n = cr.scale(1.0 / len)
         let verts = Vec.with_capacity<pe_math.DVec3>(3u64)
         verts.push(a); verts.push(b); verts.push(c)
-        polys.push(BspPoly.from_verts(move verts, n, n.dot(a)))
+        let grp = if i < m.poly_groups.len() { m.poly_groups[i] } else { 0u32 }
+        polys.push(BspPoly.from_verts(move verts, n, n.dot(a), grp))
     }
     let tree = BspTree.new()
     tree.build_node(tree.root, polys, 0u32)
     tree
 }
 
-/// Resolve all T-junctions on an indexed triangle mesh by splitting any triangle edge `(a, b)`
-/// that passes strictly through an existing vertex `p` into `(a, p, c)` and `(p, b, c)`.
+/// Remove zero-area / degenerate triangles (`|cross| < 1e-12`) while preserving `poly_groups`.
+@deterministic
+priv fn drop_degenerate_triangles(mut m: DynamicMesh) {
+    let nt = m.triangles.len()
+    let kept_tris = Vec.with_capacity<[u32; 3]>(nt)
+    let kept_grps = Vec.with_capacity<u32>(nt)
+    for f in 0u64..nt {
+        let t = m.triangles[f]
+        let a = t[0u64]
+        let b = t[1u64]
+        let c = t[2u64]
+        if a == b || b == c || c == a { continue }
+        let pa = m.positions[a.to_u64()]
+        let pb = m.positions[b.to_u64()]
+        let pc = m.positions[c.to_u64()]
+        if pb.sub(pa).cross(pc.sub(pa)).length() < 1.0e-12 { continue }
+        kept_tris.push(t)
+        kept_grps.push(if f < m.poly_groups.len() { m.poly_groups[f] } else { 0u32 })
+    }
+    if kept_tris.len() != nt {
+        m.triangles = move kept_tris
+        m.poly_groups = move kept_grps
+    }
+}
+
+/// Resolve all T-junctions on an indexed triangle mesh by splitting every triangle edge `(a, b)`
+/// that passes strictly through existing vertices `p` (ordered along the edge in a single shot),
+/// accelerated with a 3D spatial hash grid and consistent geometric distance tolerance `tol`.
 @deterministic
 priv fn resolve_t_junctions(mut m: DynamicMesh, tol: f64) {
+    let nv = m.positions.len()
+    if nv < 3u64 || m.triangles.is_empty() || tol <= 0.0 { return }
     let tol2 = tol * tol
-    for _ in 0u32..8u32 {
-        let nv = m.positions.len()
+
+    // Build 3D spatial grid over `m.positions` once (positions are immutable during T-junction splitting)
+    let (mesh_lo, mesh_hi) = m.bounds()
+    let span = mesh_hi.sub(mesh_lo)
+    let max_span = pe_math.f64_max(span.x, pe_math.f64_max(span.y, span.z))
+    let cell_size = pe_math.f64_max(max_span / 16.0, tol * 16.0)
+    if cell_size <= 1.0e-12 { return }
+    let inv_cell = 1.0 / cell_size
+
+    let cell_head = DmU64Map.with_capacity(nv)
+    let next_in_cell = Vec.with_capacity<u32>(nv)
+    for v in 0u64..nv {
+        let p = m.positions[v]
+        let cx = std.f64.floor((p.x - mesh_lo.x) * inv_cell).to_i64()
+        let cy = std.f64.floor((p.y - mesh_lo.y) * inv_cell).to_i64()
+        let cz = std.f64.floor((p.z - mesh_lo.z) * inv_cell).to_i64()
+        let key = dm_pack_cell(cx, cy, cz)
+        let prev = cell_head.get(key) ?? DM_NONE
+        next_in_cell.push(prev)
+        cell_head.insert(key, v.to_u32())
+    }
+
+    let hit_u = Vec.new<f64>()
+    let hit_v = Vec.new<u32>()
+    for _ in 0u32..64u32 {
         let nt = m.triangles.len()
         let next_tris = Vec.with_capacity<[u32; 3]>(nt)
         let next_grps = Vec.with_capacity<u32>(nt)
@@ -2259,52 +2557,92 @@ priv fn resolve_t_junctions(mut m: DynamicMesh, tol: f64) {
             let a = t[0u64]
             let b = t[1u64]
             let c = t[2u64]
-            let pa = m.positions[a.to_u64()]
-            let pb = m.positions[b.to_u64()]
-            let pc = m.positions[c.to_u64()]
-            let lo = pa.min(pb).min(pc).sub(pe_math.DVec3.splat(tol))
-            let hi = pa.max(pb).max(pc).add(pe_math.DVec3.splat(tol))
+            let edge_verts: [[u32; 3]; 3] = [
+                [a, b, c],
+                [b, c, a],
+                [c, a, b],
+            ]
 
-            // Find first vertex lying strictly inside one of the 3 open edges
-            let split_edge: u8 = 255u8
-            let split_v: u32 = DM_NONE
-            let edges_pts: [[pe_math.DVec3; 2]; 3] = [[pa, pb], [pb, pc], [pc, pa]]
-            for v in 0u64..nv {
-                let vid = v.to_u32()
-                if vid == a || vid == b || vid == c { continue }
-                let p = m.positions[v]
-                if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z { continue }
-                for ek in 0u8..3u8 {
-                    let e0 = edges_pts[ek.to_u64()][0u64]
-                    let e1 = edges_pts[ek.to_u64()][1u64]
-                    let seg = e1.sub(e0)
-                    let len2 = seg.length_squared()
-                    if len2 <= 1.0e-18 { continue }
-                    let u = p.sub(e0).dot(seg) / len2
-                    if u <= 1.0e-5 || u >= 1.0 - 1.0e-5 { continue }
-                    let proj = e0.add(seg.scale(u))
-                    if p.sub(proj).length_squared() <= tol2 {
-                        split_edge = ek
-                        split_v = vid
-                        break
+            let did_split = for ek in 0u64..3u64 {
+                let u_id = edge_verts[ek][0u64]
+                let v_id = edge_verts[ek][1u64]
+                let opp_id = edge_verts[ek][2u64]
+                let e0 = m.positions[u_id.to_u64()]
+                let e1 = m.positions[v_id.to_u64()]
+                let seg = e1.sub(e0)
+                let len2 = seg.length_squared()
+                if len2 <= tol2 * 4.0 { continue }
+                let len = std.f64.sqrt(len2)
+
+                let elo = e0.min(e1).sub(pe_math.DVec3.splat(tol))
+                let ehi = e0.max(e1).add(pe_math.DVec3.splat(tol))
+                let cx0 = std.f64.floor((elo.x - mesh_lo.x) * inv_cell).to_i64()
+                let cy0 = std.f64.floor((elo.y - mesh_lo.y) * inv_cell).to_i64()
+                let cz0 = std.f64.floor((elo.z - mesh_lo.z) * inv_cell).to_i64()
+                let cx1 = std.f64.floor((ehi.x - mesh_lo.x) * inv_cell).to_i64()
+                let cy1 = std.f64.floor((ehi.y - mesh_lo.y) * inv_cell).to_i64()
+                let cz1 = std.f64.floor((ehi.z - mesh_lo.z) * inv_cell).to_i64()
+
+                hit_u.clear()
+                hit_v.clear()
+                for cz in cz0..(cz1 + 1i64) {
+                    for cy in cy0..(cy1 + 1i64) {
+                        for cx in cx0..(cx1 + 1i64) {
+                            let key = dm_pack_cell(cx, cy, cz)
+                            if cell_head.get(key) is .Some(head) {
+                                let cur = head
+                                while cur != DM_NONE {
+                                    if cur != a && cur != b && cur != c {
+                                        let p = m.positions[cur.to_u64()]
+                                        if p.x >= elo.x && p.x <= ehi.x
+                                            && p.y >= elo.y && p.y <= ehi.y
+                                            && p.z >= elo.z && p.z <= ehi.z
+                                        {
+                                            let proj_t = p.sub(e0).dot(seg) / len2
+                                            let u_dist = proj_t * len
+                                            if u_dist > tol && u_dist < len - tol {
+                                                let proj = e0.add(seg.scale(proj_t))
+                                                if p.sub(proj).length_squared() <= tol2 {
+                                                    hit_u.push(u_dist)
+                                                    hit_v.push(cur)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cur = next_in_cell[cur.to_u64()]
+                                }
+                            }
+                        }
                     }
                 }
-                if split_edge != 255u8 { break }
-            }
 
-            if split_edge == 0u8 {
-                next_tris.push([a, split_v, c]); next_grps.push(grp)
-                next_tris.push([split_v, b, c]); next_grps.push(grp)
-                splits += 1u64
-            } else if split_edge == 1u8 {
-                next_tris.push([a, b, split_v]); next_grps.push(grp)
-                next_tris.push([a, split_v, c]); next_grps.push(grp)
-                splits += 1u64
-            } else if split_edge == 2u8 {
-                next_tris.push([a, b, split_v]); next_grps.push(grp)
-                next_tris.push([split_v, b, c]); next_grps.push(grp)
-                splits += 1u64
-            } else {
+                if !hit_v.is_empty() {
+                    // Sort all T-junctions on this edge ascending by distance from `e0`
+                    let nh = hit_v.len()
+                    let si: u64 = 1u64
+                    while si < nh {
+                        let sj = si
+                        while sj > 0u64 && hit_u[sj] < hit_u[sj - 1u64] {
+                            hit_u.swap(sj - 1u64, sj)
+                            hit_v.swap(sj - 1u64, sj)
+                            sj -= 1u64
+                        }
+                        si += 1u64
+                    }
+                    // Emit CCW fan across all interior vertices along edge `(u_id -> v_id)`
+                    let prev_v = u_id
+                    for hi in 0u64..nh {
+                        let mid_v = hit_v[hi]
+                        next_tris.push([prev_v, mid_v, opp_id]); next_grps.push(grp)
+                        prev_v = mid_v
+                    }
+                    next_tris.push([prev_v, v_id, opp_id]); next_grps.push(grp)
+                    splits += nh
+                    break true
+                }
+            } else { false }
+
+            if !did_split {
                 next_tris.push(t); next_grps.push(grp)
             }
         }
@@ -2315,7 +2653,8 @@ priv fn resolve_t_junctions(mut m: DynamicMesh, tol: f64) {
 }
 
 /// Exact BSP plane-split CSG Boolean (`Union`, `Subtract`, `Intersect`) with AABB early-out,
-/// spatial vertex welding, and exact T-junction resolution producing watertight manifold output.
+/// balanced splitting, spatial vertex welding, `poly_groups` preservation, and exact T-junction
+/// resolution producing watertight manifold output.
 @deterministic
 pub fn mesh_boolean(a: DynamicMesh, b: DynamicMesh, op: BooleanOp) -> DynamicMesh {
     // O(1) dormant / empty operand fast paths
@@ -2355,7 +2694,6 @@ pub fn mesh_boolean(a: DynamicMesh, b: DynamicMesh, op: BooleanOp) -> DynamicMes
             tb.invert()
             tb.clip_to(ta)
             tb.invert()
-            ta.build_node(ta.root, tb.all_polygons(), 0u32)
         }
         .Subtract => {
             ta.invert()
@@ -2363,8 +2701,8 @@ pub fn mesh_boolean(a: DynamicMesh, b: DynamicMesh, op: BooleanOp) -> DynamicMes
             tb.clip_to(ta)
             tb.invert()
             tb.clip_to(ta)
-            tb.invert()
-            ta.build_node(ta.root, tb.all_polygons(), 0u32)
+            // After clipping: `ta` is inverted (needs invert back to outward);
+            // `tb` is inverted (already oriented inward to seal the subtracted cavity!).
             ta.invert()
         }
         .Intersect => {
@@ -2373,12 +2711,16 @@ pub fn mesh_boolean(a: DynamicMesh, b: DynamicMesh, op: BooleanOp) -> DynamicMes
             tb.invert()
             ta.clip_to(tb)
             tb.clip_to(ta)
-            ta.build_node(ta.root, tb.all_polygons(), 0u32)
+            // Both `ta` and `tb` are inverted -> invert both back to outward!
             ta.invert()
+            tb.invert()
         }
     }
 
     let polys = ta.all_polygons()
+    let b_polys = tb.all_polygons()
+    for i in 0u64..b_polys.len() { polys.push(b_polys[i].clone_poly()) }
+
     let out = DynamicMesh.new()
     for pi in 0u64..polys.len() {
         let p = polys[pi]
@@ -2391,13 +2733,16 @@ pub fn mesh_boolean(a: DynamicMesh, b: DynamicMesh, op: BooleanOp) -> DynamicMes
             let pb = p.verts[s]
             let pc = p.verts[s + 1u64]
             if pb.sub(pa).cross(pc.sub(pa)).length() >= 1.0e-11 {
-                let _ = out.add_triangle(base, base + s.to_u32(), base + (s + 1u64).to_u32(), 0u32)
+                let _ = out.add_triangle(base, base + s.to_u32(), base + (s + 1u64).to_u32(), p.poly_group)
             }
         }
     }
 
     out.weld_vertices(1.0e-6)
+    drop_degenerate_triangles(mut out)
     resolve_t_junctions(mut out, 1.0e-6)
+    drop_degenerate_triangles(mut out)
+    out.compact_unused_vertices()
     out.compute_normals(180.0)
     out.compute_box_uvs(1.0)
     out

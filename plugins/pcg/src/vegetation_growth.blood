@@ -663,44 +663,77 @@ pub fn VegetationMesh.check_branch_watertight(m: VegetationMesh) -> BranchWatert
             non_manifold_edges: 0u64, signed_volume: 0.0, is_watertight: false,
         }
     }
-    // Quantize positions at 1e-4m to weld UV seam rings cleanly
-    let welded_pos = Vec.new<[f64; 3]>()
-    let v_remap = Vec.filled<u32>(m.positions.len(), 0u32)
-    let bucket_keys = Vec.new<u64>()
-    let bucket_vals = Vec.new<u32>()
-    for vi in 0u64..m.positions.len() {
+    // O(V) hash-indexed quantization at 1e-4m to weld UV seam rings cleanly
+    let nv = m.positions.len()
+    let welded_pos = Vec.with_capacity<[f64; 3]>(nv)
+    let v_remap = Vec.filled<u32>(nv, 0u32)
+    let hcap: u64 = 16u64
+    while hcap < nv * 2u64 + 8u64 { hcap = hcap * 2u64 }
+    let hmask = hcap - 1u64
+    let h_keys = Vec.filled<u64>(hcap, 0xffff_ffff_ffff_ffffu64)
+    let h_head = Vec.filled<u32>(hcap, VEG_NO_PARENT)
+    let next_in_bucket = Vec.with_capacity<u32>(nv)
+
+    for vi in 0u64..nv {
         let p = m.positions[vi]
-        let qx = std.f64.floor(p[0u64].to_f64() * 10_000.0 + 0.5).to_i64()
-        let qy = std.f64.floor(p[1u64].to_f64() * 10_000.0 + 0.5).to_i64()
-        let qz = std.f64.floor(p[2u64].to_f64() * 10_000.0 + 0.5).to_i64()
-        let key = ((qx.to_u64() & 0x1fffffu64) << 42u64) | ((qy.to_u64() & 0x1fffffu64) << 21u64) | (qz.to_u64() & 0x1fffffu64)
-        let found = for bi in 0u64..bucket_keys.len() {
-            if bucket_keys[bi] == key {
-                let wid = bucket_vals[bi]
-                let wp = welded_pos[wid.to_u64()]
-                let dx = p[0u64].to_f64() - wp[0u64]
-                let dy = p[1u64].to_f64() - wp[1u64]
-                let dz = p[2u64].to_f64() - wp[2u64]
-                if dx * dx + dy * dy + dz * dz < 1.0e-6 {
-                    v_remap[vi] = wid
-                    break true
+        let px = p[0u64].to_f64()
+        let py = p[1u64].to_f64()
+        let pz = p[2u64].to_f64()
+        let qx = std.f64.floor(px * 10_000.0 + 0.5).to_i64()
+        let qy = std.f64.floor(py * 10_000.0 + 0.5).to_i64()
+        let qz = std.f64.floor(pz * 10_000.0 + 0.5).to_i64()
+        let raw_key = ((qx.to_u64() & 0x1fffffu64) << 42u64)
+            | ((qy.to_u64() & 0x1fffffu64) << 21u64)
+            | (qz.to_u64() & 0x1fffffu64)
+        let key = if raw_key == 0xffff_ffff_ffff_ffffu64 { 0x1234_5678_9abc_def0u64 } else { raw_key }
+
+        let slot = veg_hash_u64(key) & hmask
+        let found_wid = VEG_NO_PARENT
+        while true {
+            let k = h_keys[slot]
+            if k == 0xffff_ffff_ffff_ffffu64 { break }
+            if k == key {
+                let cur = h_head[slot]
+                while cur != VEG_NO_PARENT {
+                    let wp = welded_pos[cur.to_u64()]
+                    let dx = px - wp[0u64]
+                    let dy = py - wp[1u64]
+                    let dz = pz - wp[2u64]
+                    if dx * dx + dy * dy + dz * dz < 1.0e-6 {
+                        found_wid = cur
+                        break
+                    }
+                    cur = next_in_bucket[cur.to_u64()]
                 }
+                break
             }
-        } else { false }
-        if !found {
+            slot = (slot + 1u64) & hmask
+        }
+
+        if found_wid != VEG_NO_PARENT {
+            v_remap[vi] = found_wid
+        } else {
             let wid = welded_pos.len().to_u32()
-            welded_pos.push([p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()])
-            bucket_keys.push(key)
-            bucket_vals.push(wid)
+            welded_pos.push([px, py, pz])
+            if h_keys[slot] == 0xffff_ffff_ffff_ffffu64 {
+                h_keys[slot] = key
+                next_in_bucket.push(VEG_NO_PARENT)
+                h_head[slot] = wid
+            } else {
+                next_in_bucket.push(h_head[slot])
+                h_head[slot] = wid
+            }
             v_remap[vi] = wid
         }
     }
 
-    // Open-addressing edge count table over undirected edge key (min_v << 32 | max_v)
+    // Open-addressing edge count tables: undirected (manifoldness/boundary) & directed (consistent winding)
     let cap: u64 = 16u64
     while cap < n_tris * 6u64 { cap = cap * 2u64 }
     let e_keys = Vec.filled<u64>(cap, 0xffff_ffff_ffff_ffffu64)
     let e_cnts = Vec.filled<u32>(cap, 0u32)
+    let d_keys = Vec.filled<u64>(cap, 0xffff_ffff_ffff_ffffu64)
+    let d_cnts = Vec.filled<u32>(cap, 0u32)
     let mask = cap - 1u64
     let signed_vol = 0.0
 
@@ -734,15 +767,33 @@ pub fn VegetationMesh.check_branch_watertight(m: VegetationMesh) -> BranchWatert
                 }
                 slot = (slot + 1u64) & mask
             }
+            let dk = (u.to_u64() << 32u64) | v.to_u64()
+            let dslot = veg_hash_u64(dk) & mask
+            while true {
+                if d_keys[dslot] == 0xffff_ffff_ffff_ffffu64 {
+                    d_keys[dslot] = dk
+                    d_cnts[dslot] = 1u32
+                    break
+                }
+                if d_keys[dslot] == dk {
+                    d_cnts[dslot] = d_cnts[dslot] + 1u32
+                    break
+                }
+                dslot = (dslot + 1u64) & mask
+            }
         }
     }
 
     let boundary: u64 = 0u64
     let non_manifold: u64 = 0u64
     for s in 0u64..cap {
-        if e_keys[s] == 0xffff_ffff_ffff_ffffu64 { continue }
-        if e_cnts[s] == 1u32 { boundary += 1u64 }
-        else if e_cnts[s] > 2u32 { non_manifold += 1u64 }
+        if e_keys[s] != 0xffff_ffff_ffff_ffffu64 {
+            if e_cnts[s] == 1u32 { boundary += 1u64 }
+            else if e_cnts[s] > 2u32 { non_manifold += 1u64 }
+        }
+        if d_keys[s] != 0xffff_ffff_ffff_ffffu64 && d_cnts[s] > 1u32 {
+            non_manifold += 1u64
+        }
     }
     BranchWatertightReport {
         welded_vertices: welded_pos.len()
@@ -1142,21 +1193,24 @@ pub fn build_vegetation_lods(
             w2.push([st, 0.0f32, 0.0f32, 1.0f32])
         }
     }
+    // Ring vertices `(cos ang, y, sin ang)` advance CW when viewed from `+Y`,
+    // so outward CCW faces wind `(a0, b0, a1)` / `(a1, b0, b1)` on sides,
+    // `(bot_c, a0, a1)` on bottom cap (`-Y`), and `(top_c, b1, b0)` on top cap (`+Y`).
     for s in 0u32..4u32 {
         let a0 = trunk_base_v + s
         let a1 = trunk_base_v + s + 1u32
         let b0 = trunk_base_v + 5u32 + s
         let b1 = trunk_base_v + 5u32 + s + 1u32
-        bi2.push(a0); bi2.push(a1); bi2.push(b0)
-        bi2.push(a1); bi2.push(b1); bi2.push(b0)
+        bi2.push(a0); bi2.push(b0); bi2.push(a1)
+        bi2.push(a1); bi2.push(b0); bi2.push(b1)
     }
     let bot_c = p2.len().to_u32()
     p2.push([cx, lo[1u64], cz]); n2.push([0.0f32, -1.0f32, 0.0f32]); u2.push([0.5f32, 0.0f32]); w2.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
     let top_c = p2.len().to_u32()
     p2.push([cx, trunk_top_y, cz]); n2.push([0.0f32, 1.0f32, 0.0f32]); u2.push([0.5f32, 1.0f32]); w2.push([0.45f32, 0.0f32, 0.0f32, 1.0f32])
     for s in 0u32..4u32 {
-        bi2.push(bot_c); bi2.push(trunk_base_v + s + 1u32); bi2.push(trunk_base_v + s)
-        bi2.push(top_c); bi2.push(trunk_base_v + 5u32 + s); bi2.push(trunk_base_v + 5u32 + s + 1u32)
+        bi2.push(bot_c); bi2.push(trunk_base_v + s); bi2.push(trunk_base_v + s + 1u32)
+        bi2.push(top_c); bi2.push(trunk_base_v + 5u32 + s + 1u32); bi2.push(trunk_base_v + 5u32 + s)
     }
 
     // 3 crossed billboard canopy cards (6 triangles) spanning the crown silhouette

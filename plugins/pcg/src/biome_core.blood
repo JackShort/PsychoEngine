@@ -1202,19 +1202,26 @@ pub fn BiomeEvaluator.evaluate_tile(e: BiomeEvaluator, cell_x: i32, cell_z: i32)
     }
 
     // Precompute exact backward dependency-cone halo required by lower-priority species
-    // so inter-species exclusions across tile boundaries remain 100% tile-order invariant.
+    // so inter-species exclusions across tile boundaries remain 100% tile-order invariant
+    // even when an intermediate species has `exclusion_radius_m == 0`.
     let rounds = cfg.mis_rounds
-    let downstream_halo = Vec.filled<f32>(nt, 0.0f32)
+    let out_halos = Vec.filled<f32>(nt, 0.0f32)
     if nt > 1u64 {
+        let downstream_cone: f32 = 0.0f32
         let k = nt - 1u64
         while k > 0u64 {
             let low_task = tasks[k]
             let low_rule = cfg.biomes[low_task.biome_index].species[low_task.rule_index]
-            let low_cone = 2.0f32 * rounds.to_f32() * low_rule.min_spacing_m + downstream_halo[k]
+            let low_mis = 2.0f32 * rounds.to_f32() * low_rule.min_spacing_m
+            let low_eval = low_mis + out_halos[k]
+            downstream_cone = pe_math.f32_max(downstream_cone, low_eval)
             let hi_task = tasks[k - 1u64]
             let hi_rule = cfg.biomes[hi_task.biome_index].species[hi_task.rule_index]
-            let needed = if hi_rule.exclusion_radius_m > 0.0f32 { low_cone + hi_rule.exclusion_radius_m } else { 0.0f32 }
-            downstream_halo[k - 1u64] = pe_math.f32_max(downstream_halo[k], needed)
+            out_halos[k - 1u64] = if hi_rule.exclusion_radius_m > 0.0f32 {
+                downstream_cone + hi_rule.exclusion_radius_m
+            } else {
+                0.0f32
+            }
             k -= 1u64
         }
     }
@@ -1235,7 +1242,7 @@ pub fn BiomeEvaluator.evaluate_tile(e: BiomeEvaluator, cell_x: i32, cell_z: i32)
 
         // Exact finite cone for this species: own MIS cone + downstream exclusion halo
         let mis_halo = 2.0f32 * rounds.to_f32() * r_min
-        let out_halo = downstream_halo[idx]
+        let out_halo = out_halos[idx]
         let eval_halo = mis_halo + out_halo
 
         let gx_min = std.f32.floor((tile_x0 - eval_halo) * inv_step).to_i32()
@@ -1372,18 +1379,19 @@ pub fn BiomeEvaluator.evaluate_tile(e: BiomeEvaluator, cell_x: i32, cell_z: i32)
         }
 
         // Emit accepted instances strictly owned by [tile_x0, tile_x1) x [tile_z0, tile_z1)
-        // and stamp exclusions within tile + downstream halo for lower-priority species.
-        let excl_x0 = tile_x0 - out_halo - rule.exclusion_radius_m
-        let excl_x1 = tile_x1 + out_halo + rule.exclusion_radius_m
-        let excl_z0 = tile_z0 - out_halo - rule.exclusion_radius_m
-        let excl_z1 = tile_z1 + out_halo + rule.exclusion_radius_m
+        // and stamp exclusions strictly from points inside `tile ± out_halo` (the exact MIS
+        // interior, never reaching into the unpadded `mis_halo` border).
+        let excl_x0 = tile_x0 - out_halo
+        let excl_x1 = tile_x1 + out_halo
+        let excl_z0 = tile_z0 - out_halo
+        let excl_z1 = tile_z1 + out_halo
         let excl_r_sq = rule.exclusion_radius_m * rule.exclusion_radius_m
 
         for ci in 0u64..(nx * nz) {
             if grid[ci].state != 2u8 { continue }
             let wx = grid[ci].x
             let wz = grid[ci].z
-            if rule.exclusion_radius_m > 0.0f32
+            if rule.exclusion_radius_m > 0.0f32 && out_halo > 0.0f32
                 && wx >= excl_x0 && wx <= excl_x1 && wz >= excl_z0 && wz <= excl_z1
             {
                 exclusions.push(ExclusionStamp {
