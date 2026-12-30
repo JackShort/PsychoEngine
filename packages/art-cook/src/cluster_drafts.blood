@@ -1,0 +1,233 @@
+/// Pieces can be simplified independently. The order of placement, the
+/// foundation, page numbers and all shared budgets belong to a later pass.
+namespace art_cook
+
+fn cluster_piece_recipe(model: art.Model, i: u64, settings: ClusterSettings) -> (u64, [u32; 2], ClusterSettings) {
+    let piece = model.pieces[i]
+    let range = match model.detail {
+        .Some(d) => d.ranges[i]
+        .None => [piece.first, piece.count]
+    }
+    let coarse = if model.detail is .Some(_) { piece.count.to_u64() / 3u64 }
+        else { art.min_u64(range[1u64].to_u64() / 30u64, CLUSTER_COARSE_TRIANGLES) }
+    let controls = settings
+    controls.skinned = piece.skin is .Some(_)
+    controls.cutout = piece.material.cutoff > 0.0f32
+    (coarse, range, controls)
+}
+
+struct DraftModel {
+    name: str
+    index: u64
+    settings: ClusterSettings
+    pieces: u64
+    vertices: u64
+}
+
+struct ClusterDraftBatch {
+    wanted: Vec<DraftModel> = []
+    ready: pe_codec.SortedMap<Vec<Option<ClusterDraft>>> = pe_codec.SortedMap.new<Vec<Option<ClusterDraft>>>()
+}
+
+/// Form the work list without hashing any source data. In-memory cooks
+/// have no storage and never need the serialized representation.
+fn cluster_batch(
+    models: pe_codec.SortedMap<Result<SceneModel, str>>,
+    uses: pe_codec.SortedMap<ClusterUse>, dense: u64,
+) -> ClusterDraftBatch {
+    let plan = ClusterDraftBatch {}
+    for i in 0u64..models.len() {
+        let key = models.key_at(i) ?? ""
+        let .Some(u) = uses.get_view(key) else { continue }
+        if !u.candidate { continue }
+        let .Some(.Ok(m)) = models.val_at_view(i) else { continue }
+        let input = parse_settings_json(m.settings)
+        if cluster_below(input, m.model, m.stream, dense) { continue }
+        let .Ok(.Some(settings)) = try ClusterSettings.resolve(input) else { continue }
+        let vertices = if m.model.detail is .Some(_) { m.detail.vertices.len() } else { m.stream.vertices.len() }
+        plan.wanted.push(DraftModel { name: key.to_owned(), index: i, settings, pieces: m.model.pieces.len(), vertices })
+    }
+    plan
+}
+
+priv fn draft_model_key(data: SceneModel, cfg: ClusterSettings) -> str {
+    // Version the part independently of the pack. Include all controls
+    // influencing topology, especially the cutout and skinned exceptions.
+    let recipe = "venom-forest-1 ${cfg.leaf_triangles} ${std.f32.to_bits(cfg.pixel_error)} ${cfg.page_kib}"
+    recipe.push(" ${cfg.contour_support} ${cfg.near_support_kib} ${cfg.canopy_support_kib}")
+    for i in 0u64..data.model.pieces.len() {
+        let (coarse, range, c) = cluster_piece_recipe(data.model, i, cfg)
+        recipe.push("\n${coarse} ${range[0u64]} ${range[1u64]} ${c.skinned} ${c.cutout}")
+    }
+    if data.model.detail is .Some(_) {
+        return cluster_draft_key(data.detail.vertices.view_of(), data.detail.indices.view_of(), recipe)
+    }
+    cluster_draft_key(data.stream.vertices.view_of(), data.stream.indices.view_of(), recipe)
+}
+
+fn ClusterDraftBatch.keys(
+    b: ClusterDraftBatch, models: pe_codec.SortedMap<Result<SceneModel, str>>,
+) -> Vec<str> {
+    let n = b.wanted.len()
+    let keys = Vec.new<str>()
+    for _ in 0u64..n { keys.push("") }
+    if n != 0u64 {
+        std.sync.SimPool.par_chunks_mut<str>(mut keys.items.slice_mut(0u64, n), 1u64,
+            |i: u64, mut slot: [str]| {
+                let job = b.wanted[i]
+                if models.val_at_view(job.index) is .Some(.Ok(m)) { slot[0u64] = draft_model_key(m, job.settings) }
+            })
+    }
+    keys
+}
+
+fn ClusterDraftBatch.restore(mut b: ClusterDraftBatch, i: u64, bytes: [u8]) -> bool {
+    if i >= b.wanted.len() { return false }
+    let job = b.wanted[i]
+    let .Some(parts) = cluster_draft_read(bytes, job.pieces, job.vertices) else { return false }
+    for j in 0u64..parts.len() {
+        if parts[j] is .Some(d) {
+            if d.group.slot != 0u32 || d.group.piece.to_u64() != j || d.group.pixels != job.settings.pixel_error { return false }
+        }
+    }
+    let _ = b.ready.insert(job.name.clone(), move parts)
+    true
+}
+
+@derive(Copy)
+priv struct DraftPiece {
+    model: u64
+    piece: u64
+    count: u64
+    settings: ClusterSettings
+}
+
+priv fn build_piece_on(data: SceneModel, job: DraftPiece, threads: u64) -> Option<ClusterDraft> {
+    let (coarse, range, settings) = cluster_piece_recipe(data.model, job.piece, job.settings)
+    let start = range[0u64].to_u64()
+    let end = start + range[1u64].to_u64()
+    if data.model.detail is .Some(_) {
+        return build_cluster_draft_on(threads, data.detail.vertices.view_of(), data.detail.indices.view_of()[start..end],
+            coarse, settings, 0u32, job.piece.to_u32())
+    }
+    build_cluster_draft_on(threads, data.stream.vertices.view_of(), data.stream.indices.view_of()[start..end],
+        coarse, settings, 0u32, job.piece.to_u32())
+}
+
+/// Return just the indices of the newly made parts, so a warm cook
+/// doesn't re-encode or rewrite a cache hit.
+///
+/// Distributes the `SimPool` worker budget cleanly without nested dispatch:
+/// - When enough balanced pieces exist to saturate all workers (`n >= total_threads` and no
+///   single piece dominates the critical path), fans out pieces largest-first across the outer
+///   `SimPool` with `1` thread per piece.
+/// - Otherwise (e.g. `MOD0` single-model edits, small model counts on wide CPUs, or a few large
+///   hero pieces alongside small props), runs small pieces together and executes each large piece
+///   at top level with the full `SimPool` budget so intra-piece `partition`, `apex`, and `outer`
+///   parallelism saturate all available cores.
+fn ClusterDraftBatch.build(
+    mut b: ClusterDraftBatch, models: pe_codec.SortedMap<Result<SceneModel, str>>,
+) -> Vec<u64> {
+    let missing: Vec<u64> = []
+    let jobs: Vec<DraftPiece> = []
+    let results: Vec<Option<ClusterDraft>> = []
+    let total_inds: u64 = 0u64
+    let max_inds: u64 = 0u64
+    for i in 0u64..b.wanted.len() {
+        let job = b.wanted[i]
+        if b.ready.contains(job.name) { continue }
+        missing.push(i)
+        for piece in 0u64..job.pieces {
+            let cnt: u64 = 0u64
+            if models.val_at_view(job.index) is .Some(.Ok(data)) {
+                let (_, range, _) = cluster_piece_recipe(data.model, piece, job.settings)
+                cnt = range[1u64].to_u64()
+            }
+            total_inds += cnt
+            if cnt > max_inds { max_inds = cnt }
+            jobs.push(DraftPiece { model: job.index, piece, count: cnt, settings: job.settings })
+            results.push(.None)
+        }
+    }
+    let n = jobs.len()
+    let total_threads = std.sync.SimPool.configured_threads()
+    if n > 0u64 {
+        if total_threads <= 1u64 {
+            for i in 0u64..n {
+                if models.val_at_view(jobs[i].model) is .Some(.Ok(data)) {
+                    results[i] = build_piece_on(data, jobs[i], 1u64)
+                }
+            }
+        } else if n >= total_threads && total_inds >= max_inds * art.max_u64(total_threads / 2u64, 2u64) {
+            // Sort piece order largest-first (LPT) so long pieces launch at t = 0.
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            order.sort_unstable_by({ x: u64, y: u64 =>
+                if jobs[y].count != jobs[x].count { jobs[y].count.cmp(jobs[x].count) } else { x.cmp(y) }
+            })
+            let order_v = order.view_of()
+            let ordered_res: Vec<Option<ClusterDraft>> = []
+            for _ in 0u64..n { ordered_res.push(.None) }
+            std.sync.SimPool.par_chunks_mut<Option<ClusterDraft>>(mut ordered_res.items.slice_mut(0u64, n), 1u64,
+                |oi: u64, mut slot: [Option<ClusterDraft>]| {
+                    let ji = order_v[oi]
+                    if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                        slot[0u64] = build_piece_on(data, jobs[ji], 1u64)
+                    }
+                })
+            for oi in 0u64..n {
+                results[order[oi]] = std.mem.take(mut ordered_res[oi])
+            }
+        } else {
+            let small_idx = Vec.new<u64>()
+            let big_idx = Vec.new<u64>()
+            for i in 0u64..n {
+                if jobs[i].count < 12_000u64 { small_idx.push(i) } else { big_idx.push(i) }
+            }
+            if small_idx.len() >= 2u64 {
+                let ns = small_idx.len()
+                let small_v = small_idx.view_of()
+                let small_res: Vec<Option<ClusterDraft>> = []
+                for _ in 0u64..ns { small_res.push(.None) }
+                std.sync.SimPool.par_chunks_mut<Option<ClusterDraft>>(mut small_res.items.slice_mut(0u64, ns), 1u64,
+                    |si: u64, mut slot: [Option<ClusterDraft>]| {
+                        let ji = small_v[si]
+                        if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                            slot[0u64] = build_piece_on(data, jobs[ji], 1u64)
+                        }
+                    })
+                for si in 0u64..ns {
+                    results[small_idx[si]] = std.mem.take(mut small_res[si])
+                }
+            } else if small_idx.len() == 1u64 {
+                let ji = small_idx[0u64]
+                if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                    results[ji] = build_piece_on(data, jobs[ji], total_threads)
+                }
+            }
+            for bi in 0u64..big_idx.len() {
+                let ji = big_idx[bi]
+                if models.val_at_view(jobs[ji].model) is .Some(.Ok(data)) {
+                    results[ji] = build_piece_on(data, jobs[ji], total_threads)
+                }
+            }
+        }
+    }
+    let next = 0u64
+    for i in missing {
+        let job = b.wanted[i]
+        let parts = Vec.with_capacity<Option<ClusterDraft>>(job.pieces)
+        for _ in 0u64..job.pieces {
+            parts.push(std.mem.take(mut results[next]))
+            next += 1u64
+        }
+        let _ = b.ready.insert(job.name.clone(), move parts)
+    }
+    missing
+}
+
+fn ClusterDraftBatch.encode(b: ClusterDraftBatch, i: u64) -> Option<Vec<u8>> {
+    if i >= b.wanted.len() { return .None }
+    let parts = b.ready.get_view(b.wanted[i].name)?
+    .Some(cluster_draft_write(parts.view_of()))
+}

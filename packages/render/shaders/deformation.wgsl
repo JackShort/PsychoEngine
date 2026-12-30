@@ -1,14 +1,47 @@
 // Vertex streams v1. Only the engine writes descriptor rows. The checked
 // offsets and strides never depend on data from a third-party GPU program.
+const OE_STREAM_SKIN_REPLACED:u32=8u;
 fn oe_stream_head(refs:u32)->u32{
     return (((refs>>8u)&0x7fffffu)-1u)*4u;
+}
+fn oe_stream_replaces_skin(refs:u32)->bool{
+    if (refs&0x80000000u)==0u{return false;}
+    return (model_deltas[oe_stream_head(refs)+4u]&OE_STREAM_SKIN_REPLACED)!=0u;
 }
 fn oe_stream_load(i:u32)->vec4f{
     return bitcast<vec4f>(vec4u(model_deltas[i],model_deltas[i+1u],model_deltas[i+2u],model_deltas[i+3u]));
 }
 fn oe_stream_address(h:u32,index:u32,prior:bool)->u32{
-    let stride=select(8u,16u,(model_deltas[h+4u]&2u)!=0u);
+    let flags=model_deltas[h+4u];
+    let stride=select(select(8u,16u,(flags&2u)!=0u),12u,(flags&OE_STREAM_SKIN_REPLACED)!=0u);
     return model_deltas[h+1u+u32(prior)]+(index-model_deltas[h])*stride;
+}
+// Model-local deformed vertex stream written once per picture by a mesh deformer
+// plugin (stride 12 u32 = 48 B/vert: pos.xyzw, normal.xyzw, tangent.xyzw).
+fn oe_stream_replaced_pos(h:u32,index:u32,base:vec3f,prior:bool)->vec3f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let p=oe_stream_load(oe_stream_address(h,index,prior));
+    if p.w>0.&&all(abs(p)<=vec4f(200000.)){return p.xyz;}
+    if prior{
+        let cur=oe_stream_load(oe_stream_address(h,index,false));
+        if cur.w>0.&&all(abs(cur)<=vec4f(200000.)){return cur.xyz;}
+    }
+    return base;
+}
+fn oe_stream_replaced_normal(h:u32,index:u32,base:vec3f)->vec3f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let n=oe_stream_load(oe_stream_address(h,index,false)+4u);
+    if !(n.w>0.&&all(abs(n)<=vec4f(200000.))&&dot(n.xyz,n.xyz)>1.e-12){return base;}
+    return normalize(n.xyz);
+}
+fn oe_stream_replaced_tangent(h:u32,index:u32,base:vec4f)->vec4f{
+    let first=model_deltas[h];
+    if index<first||index-first>=model_deltas[h+5u]{return base;}
+    let t=oe_stream_load(oe_stream_address(h,index,false)+8u);
+    if !(abs(t.w)>.5&&all(abs(t)<=vec4f(200000.))&&dot(t.xyz,t.xyz)>1.e-12){return base;}
+    return vec4f(normalize(t.xyz),sign(t.w));
 }
 fn oe_stream_pos_one(h:u32,base:vec3f,p:vec4f)->vec3f{
     if !(p.w>0. && all(abs(p)<=vec4f(200000.))){return base;}

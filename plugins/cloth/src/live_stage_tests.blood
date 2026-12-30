@@ -1,0 +1,239 @@
+/// End-to-end `pe_stage.RunningScene` + `pe_cloth.LiveClothHost` test moved from
+/// `packages/pe-stage/src/presentation_tests.blood` after breaking `pe-stage -> pe-cloth`:
+/// proves static authored Visual cloth still receives live displacement streams, film lead
+/// snapshots/restores, GPU compute dispatches, and presentation reports with 0 `pe-cloth`
+/// dependency in `packages/pe-stage`.
+namespace pe_cloth
+
+priv struct TestClothSurface {
+    host: LiveClothHost
+}
+
+impl pe_stage.StageSurfaceHost for TestClothSurface {
+    fn present_surface(
+        mut s: TestClothSurface, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+        a: world.Arcade, picture: pe_render.Picture, ctx: pe_stage.StagePresentContext,
+    ) -> Result<(), str> {
+        s.host.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)
+    }
+
+    fn surface_needs_projection(s: TestClothSurface) -> bool {
+        s.host.needs_projection()
+    }
+
+    fn encode_surface_deform(
+        mut s: TestClothSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
+    ) -> bool {
+        s.host.encode_gpu(mut living, mut k, projected)
+    }
+
+    fn hold_surface_film(mut s: TestClothSurface) -> u64 {
+        s.host.hold_film_staged()
+    }
+
+    fn commit_surface_film(mut s: TestClothSurface, token: u64, lead: view pe_stage.StageLead) {
+        s.host.commit_film_staged(token, { tok: u64 => lead.has_token(tok) })
+    }
+
+    fn resume_surface_film(mut s: TestClothSurface, token: u64) -> Result<(), str> {
+        s.host.resume_film(token)
+    }
+}
+
+priv fn lsc_make_dense_model() -> Vec<u8> {
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    let nx: u32 = 24u32
+    let ny: u32 = 16u32
+    let cols = nx + 1u32
+    for y in 0u32..(ny + 1u32) {
+        for x in 0u32..cols {
+            let fx = x.to_f32() / nx.to_f32()
+            let fy = y.to_f32() / ny.to_f32()
+            let px = (fx - 0.5f32) * 8.0f32
+            let py = (fy - 0.5f32) * 6.0f32
+            let pz = 0.25f32 * std.f32.sin(fx * pe_math.TAU_F32) * std.f32.cos(fy * pe_math.PI_F32)
+            verts.push(art.ModelVertex.new(pe_math.Vec3.new(px, py, pz), pe_math.Vec3.unit_z(), pe_math.Vec2.new(fx, fy)))
+        }
+    }
+    for y in 0u32..ny {
+        for x in 0u32..nx {
+            let a = y * cols + x
+            let b = a + 1u32
+            let c = a + cols
+            let d = c + 1u32
+            inds.push(a); inds.push(b); inds.push(d)
+            inds.push(a); inds.push(d); inds.push(c)
+        }
+    }
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = move inds
+    let model = art.Model.none()
+    model.source = "hero.model"
+    model.pieces.push(art.Piece {
+        first: 0u32, count: stream.indices.len().to_u32()
+        min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32]
+    })
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
+}
+
+priv fn lsc_asset(format: str, source: str, bytes: [u8], settings: str) -> world.Asset {
+    world.Asset {
+        digest: pe_codec.digest(bytes), format: format.clone(), source: source.clone()
+        license: "", author: "", distribute: true, bytes: bytes.len(), settings: settings.clone(), surface: .None
+    }
+}
+
+priv fn lsc_sync_report(h: view LiveClothHost, mut stage: pe_stage.RunningScene) {
+    let s = h.summary()
+    stage.motion.set_external_surface(pe_stage.StageExternalSurfaceReport {
+        present: s.present, active_cloth: s.active_cloth, active_grooms: s.active_grooms
+        cloth_count: s.cloth_count, groom_count: s.groom_count, vertices: s.vertices
+        fine_vertices: s.fine_vertices, limbs: s.limbs, tears: s.tears, limit: s.limit
+        bank_bytes: s.bank_bytes, gpu_bytes: s.gpu_bytes, gpu_cloth: s.gpu_cloth
+        gpu_attachments: s.gpu_attachments, gpu_dispatches: s.gpu_dispatches
+        gpu_fallback: s.gpu_fallback, skipped: s.skipped, has_anchored: s.has_anchored
+        anchored_patterns: s.anchored_patterns, active_anchored: s.active_anchored
+        active_controls: s.active_controls, active_body_replacements: s.active_body_replacements
+        anchor_issues: move s.anchor_issues
+    })
+}
+
+test "a placed flag writes a real displacement stream and leaves the simulation untouched" {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero", "Flag")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    e.visual = .Some(move v)
+    e.transform.translation = [0.0f32, 4.0f32, 0.0f32]
+    scene.entities.push(move e)
+    let p = world.Project.new(world.Game.default("flag", "Flag"), move scene)
+    let raw = lsc_make_dense_model()
+    let _ = p.assets.insert("hero", lsc_asset("model", "hero.model", raw.view_of(), r#"{"liveCloth":{"wind":[1,0,-1.5]}}"#))
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw))
+    let cooked = art_cook.cook_scene(p, inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = pe_stage.ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let options = pe_stage.SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let surface = TestClothSurface { host: LiveClothHost.new() }
+        let .Ok(boxed) = pe_stage.RunningScene.open_boxed_surfaces(
+            mut k, move pack, a, move options,
+            { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
+                surface.host.discover_into(proj, cast, cat, stream, budget)
+            },
+        ) else { assert false; return }
+        let stage = boxed.view_of_mut()
+        lsc_sync_report(surface.host, mut stage[0u64])
+        assert stage[0u64].motion.active()
+        assert surface.host.is_active()
+        let absent = pe_stage.presentation_report([])
+        let .Some(gpu) = absent.get_view("gpuDispatches") else { assert false; return }
+        assert gpu.as_u64() == .Some(0u64)
+        let before = pe_stage.presentation_report(stage)
+        let .Some(total) = before.get_view("clothCount") else { assert false; return }
+        let .Some(active) = before.get_view("activeCloth") else { assert false; return }
+        assert total.as_u64() == .Some(1u64)
+        assert active.as_u64() == .Some(0u64)
+        assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 1u64
+        for tick in 0u32..11u32 {
+            if tick != 0u32 { stage[0u64].tick(a) }
+            let .Ok(_) = stage[0u64].draw_with_stages_presented(
+                mut k, a, 1.0f32, mut surface,
+                { _st: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _enc: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut _liv: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+            ) else { assert false; return }
+            lsc_sync_report(surface.host, mut stage[0u64])
+            assert stage[0u64].motion.counts() == (1u64, 0u64)
+            let .Some(samples) = surface.host.live[0u64].samples(0u64) else { assert false; return }
+            assert samples.len() == 2u64 * 25u64 * 17u64
+            let delta = 0.0f32
+            for i in 0u64..samples.len() / 2u64 {
+                let pos = samples[2u64 * i]
+                delta += std.f32.abs(pos[0u64]) + std.f32.abs(pos[1u64]) + std.f32.abs(pos[2u64])
+            }
+            if tick == 0u32 { assert delta < 0.01f32 }
+            if tick == 10u32 { assert delta > 0.1f32 }
+        }
+        let path = pe_stage.FilmPath { shot: 2u32, first: 0u32 }
+        stage[0u64].lead.open(mut k, path, true)
+        surface.host.prune_film({ tok: u64 => stage[0u64].lead.has_token(tok) })
+        assert stage[0u64].lead.start(9u32) == -1i32
+        let first = Vec.new<[f32; 4]>()
+        for i in 0u32..20u32 {
+            stage[0u64].ticks = i
+            stage[0u64].picture.lens.seconds = i.to_f32() / world.HZ.to_f32()
+            let .Ok(_) = stage[0u64].advance_film_with(mut k, a, path, i == 9u32 || i == 19u32, true, mut surface) else { assert false; return }
+            if i == 9u32 {
+                stage[0u64].ticks = 10u32
+                let .Ok(_) = stage[0u64].from_lead_with(mut k, a, path, false, mut surface) else { assert false; return }
+                let .Ok(_) = stage[0u64].draw_with_stages_presented(
+                    mut k, a, 0.5f32, mut surface,
+                    { _st: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _enc: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                    { mut _liv: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+                ) else { assert false; return }
+                let .Some(x) = surface.host.live[0u64].samples(0u64) else { assert false; return }
+                for v in x { first.push(v) }
+            }
+        }
+        assert stage[0u64].lead.start(10u32) == 9i32
+        assert stage[0u64].lead.start(20u32) == 19i32
+        for tick in [20u32, 10u32, 10u32] {
+            stage[0u64].ticks = tick
+            let .Ok(_) = stage[0u64].from_lead_with(mut k, a, path, false, mut surface) else { assert false; return }
+            let .Ok(_) = stage[0u64].draw_with_stages_presented(
+                mut k, a, 0.5f32, mut surface,
+                { _st: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _enc: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut _liv: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+            ) else { assert false; return }
+            let .Some(x) = surface.host.live[0u64].samples(0u64) else { assert false; return }
+            assert x.len() == first.len()
+            let changed = false
+            for i in 0u64..x.len() {
+                if x[i] != first[i] { changed = true; break }
+            }
+            assert changed == (tick == 20u32)
+        }
+        stage[0u64].ticks = 12u32
+        assert stage[0u64].from_lead_with(mut k, a, path, false, mut surface) is .Err(_)
+        stage[0u64].lead.open(mut k, path, true)
+        surface.host.prune_film({ tok: u64 => stage[0u64].lead.has_token(tok) })
+        assert stage[0u64].lead.start(20u32) == -1i32
+        // The live path follows the same mesh after an offline capture.
+        // The first step snaps to the pose. Multiple views consume the
+        // resulting job list once, then the next frame advances the solver.
+        let stamp = stage[0u64].picture.lens.seconds
+        surface.host.attach_gpu(mut stage[0u64].painter.scene[0u64].living[0u64], mut k)
+        for step in 0u32..2u32 {
+            let clock = PresentationTime {
+                tick: step, seconds: stamp + step.to_f32() / 60.0f32, wind: 1.0f32,
+                cut: false, origin: pe_math.Vec3.zero()
+            }
+            assert surface.host.live[0u64].present(mut stage[0u64].painter.scene[0u64].living[0u64], mut k, a, clock) is .Ok(())
+            assert surface.host.needs_projection()
+            assert surface.host.live[0u64].samples(0u64) is .None
+            for _ in 0u64..3u64 {
+                assert surface.host.encode_gpu(mut stage[0u64].painter.scene[0u64].living[0u64], mut k, false)
+                assert !surface.host.needs_projection()
+                assert stage[0u64].painter.scene[0u64].living[0u64].vertex_jobs.len() == 3u64 + step.to_u64()
+            }
+        }
+        lsc_sync_report(surface.host, mut stage[0u64])
+        let after = pe_stage.presentation_report(stage)
+        let .Some(jobs) = after.get_view("gpuDispatches") else { assert false; return }
+        let .Some(allocated) = after.get_view("bytes") else { assert false; return }
+        let .Some(bank) = after.get_view("bankBytes") else { assert false; return }
+        let .Some(device) = after.get_view("gpuBytes") else { assert false; return }
+        assert jobs.as_u64() == .Some(7u64)
+        assert (device.as_u64() ?? 0u64) > 0u64
+        assert allocated.as_u64() == .Some((bank.as_u64() ?? 0u64) + (device.as_u64() ?? 0u64))
+        assert p.scene.entities[0u64].transform.translation == [0.0f32, 4.0f32, 0.0f32]
+    }
+}

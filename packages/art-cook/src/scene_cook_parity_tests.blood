@@ -1,0 +1,556 @@
+/// Comprehensive parity tests for `packages/art/src/scene_cook.blood`:
+/// - Valley landscape (terrain, highlands/mountains, meadow, forest, outcrops, spruce, river ribbon)
+/// - Live streamed cell terrain (`cells.terrain` + `cook_scene_with_cells`)
+/// - Procedural props (`house`, `arch`, `tower`, `torch` + emissive light, `windmill`, `bridge`,
+///   `cart`, `mesh` prop, bare `has_prop`) and bounce-light `BoxProxy` volumes (`lacks == []`)
+/// - Model cluster cooking (`cook_model_clusters` with `PureQemMeshopt {}` -> `catalogue.groups`)
+/// - Scenery prototype cluster cooking (`cook_prototype_clusters` -> `catalogue.scenery_groups`)
+/// - Animation clip bit-packing (`ModelFile.pack_clips`)
+/// - Baked light (`PELIGHT1` `KeptLight` -> `LBP1` `scenery/baked-light.mesh` + `catalogue.light`)
+namespace art_cook
+
+priv fn sc_make_grid_model(nx: u32, ny: u32) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    let cols = nx + 1u32
+    for y in 0u32..(ny + 1u32) {
+        for x in 0u32..cols {
+            let fx = x.to_f32() / nx.to_f32()
+            let fy = y.to_f32() / ny.to_f32()
+            let px = (fx - 0.5f32) * 8.0f32
+            let py = (fy - 0.5f32) * 6.0f32
+            let pz = 0.25f32 * std.f32.sin(fx * pe_math.TAU_F32) * std.f32.cos(fy * pe_math.PI_F32)
+            verts.push(art.ModelVertex.new(pe_math.Vec3.new(px, py, pz), pe_math.Vec3.unit_z(), pe_math.Vec2.new(fx, fy)))
+        }
+    }
+    for y in 0u32..ny {
+        for x in 0u32..nx {
+            let a = y * cols + x
+            let b = a + 1u32
+            let c = a + cols
+            let d = c + 1u32
+            inds.push(a); inds.push(b); inds.push(d)
+            inds.push(a); inds.push(d); inds.push(c)
+        }
+    }
+    (move verts, move inds)
+}
+
+priv fn sc_make_dense_model_bytes() -> Vec<u8> {
+    let (verts, inds) = sc_make_grid_model(24u32, 16u32)
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = move inds
+    let model = art.Model.none()
+    model.source = "statue.model"
+    model.pieces.push(art.Piece {
+        first: 0u32, count: stream.indices.len().to_u32()
+        min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32]
+    })
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
+}
+
+priv fn sc_make_animated_model_bytes() -> Vec<u8> {
+    let mf = art.ModelFile { model: art.Model.none(), stream: art.VisualStream.new(), detail: art.VisualStream.new(), maps: [] }
+    mf.model.source = "arm.model"
+    let v0 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+    let v1 = art.ModelVertex.new(pe_math.Vec3.new(0.8f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_x())
+    let v2 = art.ModelVertex.new(pe_math.Vec3.new(0.4f32, 0.8f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_y())
+    mf.stream.vertices.push(v0); mf.stream.vertices.push(v1); mf.stream.vertices.push(v2)
+    mf.stream.indices.push(0u32); mf.stream.indices.push(1u32); mf.stream.indices.push(2u32)
+    mf.model.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [0.8f32, 0.8f32, 0.0f32], node: .Some(1u64) })
+    mf.model.rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    mf.model.rig.nodes.push(world.RigNode { name: "tip", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    let n_keys: u64 = 61u64
+    let ch0_first = mf.stream.keys.len()
+    for k in 0u64..n_keys {
+        let t = k.to_f32() / 60.0f32
+        let q = pe_math.Quat.from_rotation_y(std.f32.sin(t * pe_math.TAU_F32) * 0.7f32)
+        mf.stream.keys.push(world.RigKey { time: t, value: q.to_array() })
+    }
+    let ch1_first = mf.stream.keys.len()
+    for k in 0u64..n_keys {
+        let t = k.to_f32() / 60.0f32
+        let y = 0.25f32 * std.f32.cos(t * pe_math.TAU_F32)
+        mf.stream.keys.push(world.RigKey { time: t, value: [0.0f32, y, 0.0f32, 0.0f32] })
+    }
+    mf.model.rig.clips.push(world.RigClip {
+        name: "wave", length: 1.0f32
+        channels: [
+            world.RigChannel { node: 0u64, path: .Rotation, curve: .Linear, first: ch0_first, count: n_keys },
+            world.RigChannel { node: 1u64, path: .Translation, curve: .Linear, first: ch1_first, count: n_keys },
+        ]
+    })
+    mf.write()
+}
+
+priv fn sc_make_grid_scenery_art1(nx: u32, ny: u32) -> Vec<u8> {
+    let m = art.Mesh.new()
+    let cols = nx + 1u32
+    for y in 0u32..(ny + 1u32) {
+        for x in 0u32..cols {
+            let fx = x.to_f32() / nx.to_f32()
+            let fy = y.to_f32() / ny.to_f32()
+            let pz = 0.2f32 * std.f32.sin(fx * pe_math.TAU_F32) * std.f32.cos(fy * pe_math.PI_F32)
+            let _ = m.vert(
+                pe_math.Vec3.new((fx - 0.5f32) * 8.0f32, (fy - 0.5f32) * 6.0f32, pz),
+                pe_math.Vec3.unit_z(),
+                art.surface_mat(0x889966u32, art.MAT_ROCK),
+                pe_math.Vec2.new(fx, fy),
+            )
+        }
+    }
+    for y in 0u32..ny {
+        for x in 0u32..nx {
+            let a = y * cols + x
+            m.face(a, a + 1u32, a + cols + 1u32, a + cols)
+        }
+    }
+    let g = art.Geometry.new()
+    g.add(m, 1u32, 0u32, art.SCENE_CAST, 0u32)
+    let (_, bytes) = g.encode(0u32, "proto", 0u32)
+    bytes
+}
+
+priv fn sc_make_cuboid_art1() -> Vec<u8> {
+    let m = art.Mesh.new()
+    m.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.splat(2.0f32), art.surface_mat(0x889966u32, art.MAT_ROCK))
+    let g = art.Geometry.new()
+    g.add(m, 1u32, 0u32, art.SCENE_CAST, 0u32)
+    let (_, bytes) = g.encode(0u32, "low", 0u32)
+    bytes
+}
+
+priv fn sc_make_asset(format: str, source: str, bytes: [u8], settings: str) -> world.Asset {
+    world.Asset {
+        digest: pe_codec.digest(bytes), format: format.clone(), source: source.clone()
+        license: "", author: "", distribute: true, bytes: bytes.len(), settings: settings.clone(), surface: .None
+    }
+}
+
+priv fn sc_has_tag(g: art.Geometry, tag: u32) -> bool {
+    for i in 0u64..g.clusters.len() {
+        if g.clusters[i].coarse[2u64] == tag { return true }
+    }
+    false
+}
+
+test "scene_cook emits valley mountains, outcrops, forest, river ribbon, and deterministic scenery" {
+    let g_cfg = world.Game.default("val", "Valley")
+    g_cfg.terrain = .Some(world.Terrain.valley())
+    let sc = world.SceneData.new("main")
+    let p = world.Project.new(move g_cfg, move sc)
+
+    // Register spruce surface markers + a wild outcrop rock prototype
+    let rock_bytes = sc_make_cuboid_art1()
+    let _ = p.assets.insert("spruce-tip", sc_make_asset("note", "spruce-tip", rock_bytes.view_of(), ""))
+    let _ = p.assets.insert("pine-spray", sc_make_asset("note", "pine-spray", rock_bytes.view_of(), ""))
+    let _ = p.assets.insert("beech-bark", sc_make_asset("note", "beech-bark", rock_bytes.view_of(), ""))
+    let _ = p.assets.insert("boulder", sc_make_asset("prototype", "boulder.mesh", rock_bytes.view_of(), "{\"role\":\"rock\",\"wild\":true}"))
+
+    let wanted = scene_assets(p)
+    assert wanted == ["boulder"]
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("boulder", .Ok(move rock_bytes))
+
+    let cooked1 = cook_scene(p, sources)?
+    let cooked2 = cook_scene(p, sources)?
+    assert cooked1.faults.is_empty() && cooked1.lacks.is_empty()
+    assert cooked1.files.get_view("scenery.json") == cooked2.files.get_view("scenery.json")
+    assert cooked1.files.get_view("scenery/foundation.mesh") == cooked2.files.get_view("scenery/foundation.mesh")
+
+    let m = art.PackManifest.of_files(move cooked1.files)
+    provide { std.sys.MemFs } {
+        let c = art.Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let foundation = art.Geometry.decode_for_owned(c.scene.pages[0u64], m.load_foundation(c.scene, "")?, true)?
+        // Valley terrain (1000), mountains (1001), meadow (1002), forest (1003), river ribbon (1004)
+        assert sc_has_tag(foundation, 1000u32)
+        assert sc_has_tag(foundation, 1001u32)
+        assert sc_has_tag(foundation, 1002u32)
+        assert sc_has_tag(foundation, 1003u32)
+        assert sc_has_tag(foundation, 1004u32)
+        assert c.label(1000u32) == .Some("terrain")
+        assert c.label(1001u32) == .Some("highlands")
+        assert c.label(1004u32) == .Some("river")
+        // Spruce & boulder prototypes scattered by landscape_forest + landscape_outcrops
+        assert c.scene.prototypes.len() == 2u64
+        let saw_spruce = false
+        let saw_boulder = false
+        for i in 0u64..c.scene.prototypes.len() {
+            let pr = c.scene.prototypes[i]
+            if pr.name == "spruce" && !pr.instances.is_empty() { saw_spruce = true }
+            if pr.name == "boulder" && !pr.instances.is_empty() { saw_boulder = true }
+        }
+        assert saw_spruce && saw_boulder
+        // Scenery detail pages canopy (7) and outcrops (8) decode cleanly
+        assert c.scene.page_at(7u32) is .Some(_) && c.scene.page_at(8u32) is .Some(_)
+    }
+}
+
+test "scene_cook emits live streamed cell terrain without valley river or mountains" {
+    let game_json = "{\"schema\":1,\"id\":\"cells\",\"name\":\"Cells\",\"scene\":\"yard\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"seed\":42},\"play\":{\"levels\":{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{}},\"cells\":{\"size\":32,\"origins\":{\"yard\":[0,0,0],\"east\":[1,0,0]},\"terrain\":{\"segments\":16,\"seed\":83,\"relief\":1.5,\"ridges\":0.5,\"maxSeam\":0.2}}}}}"
+    let none = pe_codec.SortedMap.new<str>()
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("yard", "{\"schema\":1,\"scene\":\"yard\",\"entities\":[]}")
+    let p = world.read_project(world.ProjectTexts {
+        scripts: none.clone(), material_functions: none.clone(), materials: none.clone(), material_instances: move none
+        ui: "", game: game_json, scenes: move texts, assets: pe_codec.SortedMap.new<str>()
+    }).project
+
+    let .Some(patch) = art.scene_cell_patch(p) else { assert false; return }
+    assert patch.segments == 16u32 && patch.size == 32u32
+
+    let cooked = cook_scene(p, pe_codec.SortedMap.new<Result<Vec<u8>, str>>())?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let m = art.PackManifest.of_files(move cooked.files)
+    provide { std.sys.MemFs } {
+        let c = art.Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let g = art.Geometry.decode_for_owned(c.scene.pages[0u64], m.load_foundation(c.scene, "")?, true)?
+        assert sc_has_tag(g, 1000u32)
+        assert !sc_has_tag(g, 1001u32)
+        assert !sc_has_tag(g, 1004u32)
+        assert g.mesh.verts.len() > 0u64
+        // Verify cell mesh vertices lie directly on `patch.height(x, z)`
+        let sample_v = g.mesh.verts[0u64].pos
+        let expected_y = patch.height(sample_v[0u64], sample_v[2u64])
+        assert std.f32.abs(sample_v[1u64] - expected_y) < 1e-4f32
+    }
+}
+
+test "scene_cook cooks procedural props, emissive torches, bare has_prop, and bounce proxies with zero lacks" {
+    let g_cfg = world.Game.default("props", "Props")
+    let flat = world.Terrain.default()
+    flat.form = .Void
+    g_cfg.terrain = .Some(move flat)
+    let sc = world.SceneData.new("main")
+
+    let e_house = world.Entity.new("cottage", "Cottage")
+    e_house.has_prop = true
+    let _ = e_house.custom_json.insert("Prop", "{\"kind\":\"house\",\"size\":[1,1,1],\"variant\":1,\"tint\":\"#ffffff\"}")
+    sc.entities.push(move e_house)
+
+    let e_arch = world.Entity.new("gate", "Gate")
+    e_arch.transform.translation = [12.0f32, 0.0f32, 0.0f32]
+    e_arch.has_prop = true
+    let _ = e_arch.custom_json.insert("Prop", "{\"kind\":\"arch\",\"size\":[1,1,1]}")
+    sc.entities.push(move e_arch)
+
+    let e_torch = world.Entity.new("sconce", "Sconce")
+    e_torch.transform.translation = [3.0f32, 2.0f32, 0.0f32]
+    e_torch.has_prop = true
+    e_torch.has_torch = true
+    let _ = e_torch.custom_json.insert("Prop", "{\"kind\":\"torch\",\"size\":[1,1,1]}")
+    sc.entities.push(move e_torch)
+
+    let e_lamp = world.Entity.new("sconce_light", "Sconce Light")
+    e_lamp.transform.translation = [3.0f32, 2.5f32, 0.0f32]
+    let lp = world.LightSpec.default()
+    lp.emissive = .Some("sconce")
+    e_lamp.light = .Some(move lp)
+    sc.entities.push(move e_lamp)
+
+    // Bare `has_prop == true` without raw `Prop` JSON (as parsed from `world.read_project`)
+    let e_bare = world.Entity.new("crate", "Crate")
+    e_bare.transform.translation = [-5.0f32, 0.0f32, 2.0f32]
+    e_bare.has_prop = true
+    sc.entities.push(move e_bare)
+
+    let p = world.Project.new(move g_cfg, move sc)
+    let cooked = cook_scene(p, pe_codec.SortedMap.new<Result<Vec<u8>, str>>())?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+
+    let m = art.PackManifest.of_files(move cooked.files)
+    provide { std.sys.MemFs } {
+        let c = art.Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let g = art.Geometry.decode_for_owned(c.scene.pages[0u64], m.load_foundation(c.scene, "")?, true)?
+        // House (2000), arch (2001), torch (2002), bare crate (2004) all present in foundation
+        assert sc_has_tag(g, art.SCENE_FIRST_ENTITY + 0u32)
+        assert sc_has_tag(g, art.SCENE_FIRST_ENTITY + 1u32)
+        assert sc_has_tag(g, art.SCENE_FIRST_ENTITY + 2u32)
+        assert sc_has_tag(g, art.SCENE_FIRST_ENTITY + 4u32)
+        // Bounce-light proxies emitted for house (2), arch (7), bare box (1) -> >= 10 proxies
+        assert c.scene.proxies.len() >= 10u64
+        // Emissive-linked torch light present
+        assert c.scene.lights.len() == 1u64
+        // Fine prop detail pages (arcade = 1, village = 2) generated and valid
+        assert c.scene.page_at(1u32) is .Some(_) && c.scene.page_at(2u32) is .Some(_)
+        for pi in 1u64..c.scene.pages.len() {
+            let sp = c.scene.pages[pi]
+            let decoded = art.Geometry.decode_for_owned(sp, m.load("scenery/${sp.name}.mesh")?, true)?
+            assert decoded.mesh.indices.len() > 0u64
+        }
+    }
+}
+
+test "scene_cook cooks clustered models, clustered prototypes, packed clips, and PELIGHT1 baked light" {
+    let g_cfg = world.Game.default("full", "Full")
+    let void_t = world.Terrain.default()
+    void_t.form = .Void
+    g_cfg.terrain = .Some(move void_t)
+    let sc = world.SceneData.new("main")
+
+    let statue_bytes = sc_make_dense_model_bytes()
+    let arm_bytes = sc_make_animated_model_bytes()
+    let proto_hi = sc_make_grid_scenery_art1(32u32, 24u32)
+    let proto_lo = sc_make_cuboid_art1()
+
+    // Build a `PELIGHT1` kept light bake with texels, air probes, and a mirror cubemap
+    let kept = art.KeptLight.new(2u32, [0.0f32, 1.0f32, 0.0f32, 3.0f32])
+    let part_word = art.light_pack_rgb9e5([0.75f32, 0.5f32, 0.25f32])
+    let words = [part_word, art.light_pack_rgb9e5([0.125f32, 1.75f32, 0.75f32])]
+    let air = art.LightAirGrid { dims: [2u32, 2u32, 2u32], origin: [-2.0f32, 0.0f32, -2.0f32], step: [2.0f32, 2.0f32, 2.0f32] }
+    kept.air = .Some(air)
+    kept.probes = Vec.filled<u32>(air.count() * art.LIGHT_PROBE_WORDS, 0x12345678u32)
+    let mir = art.LightMirrorSpec { side: 8u32, levels: 2u32, captures: [[0.0f32, 2.0f32, 0.0f32]] }
+    let mir_texels = mir.total_texels()
+    kept.mirror = .Some(move mir)
+    kept.cubes = Vec.filled<u32>(mir_texels, art.light_pack_rgb9e5([0.2f32, 0.4f32, 0.8f32]))
+
+    // The clustered model and animated rig cannot be baked. Two static
+    // instances share one unwrap and occupy different atlas rectangles.
+    let e_statue = world.Entity.new("statue", "Statue")
+    let v_statue = world.VisualSpec.default()
+    v_statue.kind = "model"
+    v_statue.asset = .Some("statue")
+    e_statue.visual = .Some(move v_statue)
+    sc.entities.push(move e_statue)
+
+    let e_arm = world.Entity.new("arm", "Arm")
+    e_arm.transform.translation = [6.0f32, 0.0f32, 0.0f32]
+    let v_arm = world.VisualSpec.default()
+    v_arm.kind = "model"
+    v_arm.asset = .Some("arm")
+    v_arm.clip = .Some("wave")
+    e_arm.visual = .Some(move v_arm)
+    sc.entities.push(move e_arm)
+    let names = ["shelf", "plinth"]
+    for i in 0u64..2u64 {
+        let e = world.Entity.new(names[i], names[i])
+        let v = world.VisualSpec.default()
+        v.kind = "box"
+        e.visual = .Some(move v)
+        e.transform.translation = [2.0f32, 0.0f32, i.to_f32() * 3.0f32]
+        sc.entities.push(move e)
+    }
+
+    let p = world.Project.new(move g_cfg, move sc)
+    let parts = art.collect_placed_parts(p)
+    let book = LightLayout {}
+    let ask = LightRequest.default()
+    for i in 2u64..4u64 {
+        book.offer(i, parts[i], world.MaterialLibrary {}, ask, false, art.Model.none(), art.VisualStream.new(), art.VisualStream.new())
+    }
+    assert book.entries.len() == 2u64 && book.meshes.len() == 1u64
+    let .Ok((_, blocks)) = arrange_atlas(book.entries.view_of(), book.meshes.view_of(), parts.len(), ask) else { assert false; return }
+    assert blocks[0u64].digest != blocks[1u64].digest
+    for i in 0u64..2u64 {
+        let sz = blocks[i].size
+        let tex = Vec.filled<u32>(sz[0u64].to_u64() * sz[1u64].to_u64() * 2u64, words[i])
+        assert kept.push(blocks[i].digest, sz, tex.view_of()) is .Ok(_)
+    }
+    let kept_bytes = kept.write()
+    let _ = p.assets.insert("statue", sc_make_asset("model", "statue.model", statue_bytes.view_of(), "{\"clustered\":true}"))
+    let _ = p.assets.insert("arm", sc_make_asset("model", "arm.model", arm_bytes.view_of(), "{\"clipPrecision\":0.0005}"))
+    let _ = p.assets.insert("monolith", sc_make_asset("prototype", "monolith.mesh", proto_hi.view_of(), "{\"clustered\":true,\"role\":\"monolith\"}"))
+    let _ = p.assets.insert("monolith~base", sc_make_asset("mesh", "monolith_base.mesh", proto_lo.view_of(), ""))
+    let _ = p.assets.insert("level-light", sc_make_asset("light", "level.pelight", kept_bytes.view_of(), ""))
+
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("statue", .Ok(move statue_bytes))
+    let _ = sources.insert("arm", .Ok(move arm_bytes))
+    let _ = sources.insert("monolith", .Ok(move proto_hi))
+    let _ = sources.insert("monolith~base", .Ok(move proto_lo))
+    let _ = sources.insert("level-light", .Ok(move kept_bytes))
+
+    let cooked = cook_scene(p, sources)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    assert cooked.files.contains("scenery/baked-light.mesh")
+
+    let m = art.PackManifest.of_files(move cooked.files)
+    provide { std.sys.MemFs } {
+        let c = art.Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let g = art.Geometry.decode_for_owned(c.scene.pages[0u64], m.load_foundation(c.scene, "")?, true)?
+        c.check_models(g.visuals, true)?
+
+        // 1. Model clustering emitted real ClusterGroup + streamed cluster page(s) >= 32
+        assert c.groups.len() == 1u64
+        let .Some(bl) = c.light else { assert false; return }
+        let non_light = Vec.new<art.ScenePage>()
+        for i in 0u64..c.scene.pages.len() {
+            if c.scene.pages[i].id != bl.page { non_light.push(c.scene.pages[i].clone_page()) }
+        }
+        art.check_model_clusters(c.groups, c.cluster_models(), non_light.view_of(), g.visuals)?
+        let contents = art.ClusterContents.new(c.groups.view_of())
+        contents.verify(c.groups.view_of(), 0u32, g.visuals.vertices.view_of(), g.visuals.indices.view_of())?
+
+        // Every streamed cluster page must be `pack_page()`-encoded (`triangles.len() == indices / 3`),
+        // match `ScenePage.room(true)` exactly, and produce non-zero `CardPage.triangles()` covering all spans.
+        let checked_cluster_pages = 0u64
+        for pi in 0u64..non_light.len() {
+            let sp = non_light[pi]
+            if sp.id < art.CLUSTER_FIRST_PAGE { continue }
+            let spans: Vec<art.PageSpan> = []
+            contents.spans(c.groups.view_of(), sp.id, mut spans)
+            assert !spans.is_empty()
+            let raw = m.load("scenery/${sp.name}.mesh")?
+            let decoded = art.Geometry.decode_for_owned(sp.clone_page(), raw.clone(), true)?
+            assert !decoded.visuals.groups.is_empty()
+            assert decoded.visuals.triangles.len() == sp.visual_indices.to_u64() / 3u64
+            assert decoded.visuals.triangles.len() > 0u64
+            let level = contents.holds_level(c.groups.view_of(), sp.id)
+            let body = art.page_body(sp.clone_page(), move raw, art.PageWish { kind: .Clusters, native: true, spans: spans.clone(), level })?
+            match move body {
+                .Clusters(card) => {
+                    let expected_tris = sp.visual_indices / 3u32
+                    assert card.triangles() == expected_tris && expected_tris > 0u32
+                    let room = sp.room(true)
+                    assert card.size() == [room[0u64].to_u64(), room[1u64].to_u64()]
+                    let extent = card.triangles() * 3u32
+                    for si in 0u64..spans.len() {
+                        assert spans[si].first.to_u64() + spans[si].count.to_u64() <= extent.to_u64()
+                    }
+                }
+                _ => assert false
+            }
+            checked_cluster_pages += 1u64
+        }
+        assert checked_cluster_pages > 0u64
+
+        // 2. Scenery prototype clustering emitted real ClusterGroup into `scenery_groups` + page 6 (`imports`)
+        assert c.scenery_groups.len() == 1u64
+        art.check_scenery_clusters(c.scenery_groups, c.scene, g)?
+        let .Some(p6_idx) = c.scene.page_at(6u32) else { assert false; return }
+        let p6 = art.Geometry.decode_for_owned(c.scene.pages[p6_idx], m.load("scenery/${c.scene.pages[p6_idx].name}.mesh")?, true)?
+        art.check_scenery_page(c.scenery_groups, 6u32, p6)?
+
+        // 3. Animation clips were bit-packed (`ModelFile.pack_clips`) on `arm`
+        assert c.models.len() == 3u64
+        assert c.slots[2u64] == c.slots[3u64]
+        assert !c.models[1u64].rig.packed.is_empty() && !g.visuals.packed.is_empty()
+        assert c.models[1u64].rig.fault(g.visuals.keys.view_of(), g.visuals.packed.view_of()) is .None
+
+        // 4. `PELIGHT1` baked light decoded cleanly from `scenery/baked-light.mesh` (`LBP1`)
+        bl.check(c.slots.len())?
+        let .Some(l_idx) = c.scene.page_at(bl.page) else { assert false; return }
+        let l_bytes = m.load("scenery/${c.scene.pages[l_idx].name}.mesh")?
+        let .Ok(sheet) = bl.read(l_bytes.view_of()) else { assert false; return }
+        assert sheet.texels.len() == bl.texels()
+        assert bl.first > 0u32 && bl.count == c.models[2u64].vertex_count && bl.count > 0u32
+        assert bl.places[0u64] == 0u32 && bl.places[1u64] == 0u32
+        assert bl.places[2u64] != bl.places[3u64]
+        for i in 0u64..2u64 {
+            let place = bl.places[2u64 + i]
+            assert place != 0u32 && place == blocks[i].place
+            let (page, at) = art.light_corner(place)
+            let width = bl.size[0u64].to_u64()
+            let height = bl.size[1u64].to_u64()
+            for layer in 0u64..2u64 {
+                let start = ((page.to_u64() * 2u64 + layer) * height + at[1u64].to_u64()) * width + at[0u64].to_u64()
+                let last = start + (blocks[i].size[1u64].to_u64() - 1u64) * width + blocks[i].size[0u64].to_u64() - 1u64
+                assert sheet.texels[start] == words[i] && sheet.texels[last] == words[i]
+            }
+        }
+        assert sheet.air.len() == air.count() * art.LIGHT_PROBE_WORDS && sheet.air[0u64] == 0x12345678u32
+        assert sheet.mirror.len() == mir_texels && sheet.mirror[0u64] == art.light_pack_rgb9e5([0.2f32, 0.4f32, 0.8f32])
+        assert c.write() == m.load("scenery.json")?
+    }
+}
+
+test "prop_spec_of_entity and clearings_of_project read world.Prop and world.Clearing from world.read_project" {
+    let game_json = "{\"schema\":1,\"id\":\"prop-clear\",\"name\":\"PropClear\",\"scene\":\"main\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"seed\":1}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"pillar\",\"name\":\"Pillar\",\"components\":{\"Transform\":{\"translation\":[1,2,3]},\"Prop\":{\"kind\":\"box\",\"size\":[2,4,6],\"tint\":\"#cc4422\",\"roughness\":0.35,\"metallic\":0.25,\"castsShadow\":false}}},{\"id\":\"glade\",\"name\":\"Glade\",\"components\":{\"Transform\":{\"translation\":[5,0,-3]},\"Clearing\":{\"areas\":[{\"center\":[0,0],\"size\":[6,8],\"soft\":1}]}}}]}"
+    let none = pe_codec.SortedMap.new<str>()
+    let texts = pe_codec.SortedMap.new<str>()
+    let _ = texts.insert("main", scene_json)
+    let p = world.read_project(world.ProjectTexts {
+        scripts: none.clone(), material_functions: none.clone(), materials: none.clone(), material_instances: move none
+        ui: "", game: game_json, scenes: move texts, assets: pe_codec.SortedMap.new<str>()
+    }).project
+
+    let .Some(pi) = p.find_entity("pillar") else { assert false; return }
+    let .Some(spec) = prop_spec_of_entity(p.scene.entities[pi]) else { assert false; return }
+    assert spec.kind == "box" && spec.size == [2.0f32, 4.0f32, 6.0f32] && spec.tint == "#cc4422"
+    assert !spec.casts_shadow && std.f32.abs(spec.roughness - 0.35f32) < 1e-5f32 && std.f32.abs(spec.metallic - 0.25f32) < 1e-5f32
+
+    let clearings = art.clearings_of_project(p)
+    assert clearings.len() == 1u64
+    assert std.f32.abs(clearings[0u64].at.x - 5.0f32) < 1e-4f32
+    assert std.f32.abs(clearings[0u64].at.z - (-3.0f32)) < 1e-4f32
+    assert std.f32.abs(clearings[0u64].half.x - 3.0f32) < 1e-4f32
+    assert std.f32.abs(clearings[0u64].half.y - 4.0f32) < 1e-4f32
+}
+
+test "baked light validates the whole vertex while reading early sidecars" {
+    let vertex = art.ModelVertex.new(pe_math.Vec3.one(), pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+    let uv = [0x32101234u32]
+    let tris = [0u32;3]
+    let before = light_mesh_digest(uv,[vertex],tris,false)
+    let old = light_mesh_digest(uv,[vertex],tris,true)
+    assert before != old
+    vertex.uv[0u64] = 0.25f32
+    assert before != light_mesh_digest(uv,[vertex],tris,false)
+    assert old == light_mesh_digest(uv,[vertex],tris,true)
+    vertex.uv[0u64] = 0.0f32
+    vertex.normal[1u64] = -127i8
+    assert before != light_mesh_digest(uv,[vertex],tris,false)
+    vertex.normal[1u64] = 127i8
+    assert before == light_mesh_digest(uv,[vertex],tris,false)
+}
+
+test "baked light selection discards switched levels and stale fingerprints only" {
+    let p = world.Project.new(world.Game.default("room", "Room"), world.SceneData.new("main"))
+    let _ = p.assets.insert("main", sc_make_asset("light", "main.pelight", [], "{\"around\":\"sky\"}"))
+    let _ = p.assets.insert("west", sc_make_asset("light", "west.pelight", [], "{\"level\":\"west\",\"around\":\"sky\"}"))
+    let _ = p.assets.insert("previous", sc_make_asset("light", "stale.pelight", [], "{\"level\":\"west\",\"around\":\"old\"}"))
+    let _ = p.assets.insert("lamp", sc_make_asset("model", "lamp.model", [], ""))
+    art.select_baked_light(mut p,.Some("west"),"sky")
+    assert p.assets.len() == 2u64 && p.assets.contains("west") && p.assets.contains("lamp")
+    art.select_baked_light(mut p,.Some("west"),"new-sky")
+    assert !art.has_light_record(p) && p.assets.contains("lamp")
+}
+
+test "scene_cook: two emitters share one checked resident volume through a full scene cook" {
+    let info = world.GasInfo {
+        edge: 8u32, frames: 4u32, origin: [-1.0f32, 0.0f32, -1.0f32],
+        extent: 2.0f32, seconds: 2.0f32, ease: 1.0f32, looped: false,
+        extinction: 5.0f32, emission: 1.0f32, smoke: [0.2f32; 3],
+    }
+    let clip = world.GasClip { info, voxels: Vec.filled<u8>(8192u64, 23u8) }
+    let .Ok(data) = clip.encode() else { assert false; return }
+    let p = world.Project.new(world.Game.default("gas", "Smoke"), world.SceneData.new("main"))
+    let _ = p.assets.insert("mist", sc_make_asset("volume", "mist.volume", data.view_of(), ""))
+    for i in 0u64..2u64 {
+        let e = world.Entity.new("emitter${i}", "gas")
+        e.gas = .Some(world.Gas { asset: "mist", offset: i.to_f32() })
+        p.scene.entities.push(move e)
+    }
+    assert scene_assets(p) == ["mist"]
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>,str>>()
+    assert (try cook_scene(p, sources)).is_err()
+    let _ = sources.insert("mist", .Ok(data.clone()))
+    let cooked = cook_scene(p, sources)?
+    let m = art.PackManifest.of_files(move cooked.files)
+    provide { std.sys.MemFs } {
+        let c = art.Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let manifest = c.scene.pages[0u64]
+        assert manifest.gas.len() == 1u64 && manifest.gas.val(0u64).bytes.to_u64() == data.len()
+        let g = art.Geometry.decode_for_owned(manifest, m.load_foundation(c.scene, "")?, true)?
+        assert g.gas.len() == 1u64 && g.gas.get_view("mist") is .Some(payload) && payload.view_of().eq(data.view_of())
+    }
+    // A second actor still needs valid playback settings even when the clip
+    // was already gathered for the first one.
+    p.scene.entities[1u64].gas = .Some(world.Gas { asset: "mist", actor_clock: true })
+    assert (try cook_scene(p, sources)).is_err()
+    p.scene.entities[1u64].gas = .Some(world.Gas { asset: "mist", turbulence: 1.25f32 })
+    assert (try cook_scene(p, sources)).is_err()
+    p.scene.entities[1u64].gas = .Some(world.Gas { asset: "mist" })
+    data[0u64] = 0u8
+    let _ = p.assets.insert("mist", sc_make_asset("volume", "mist.volume", data.view_of(), ""))
+    let _ = sources.insert("mist", .Ok(move data))
+    assert (try cook_scene(p, sources)).is_err()
+}

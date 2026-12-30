@@ -148,7 +148,7 @@ pub struct Conductor {
     frame: u64
     soon: u64
     pub orders: Orders
-    /// Sideband spatialization, 3D listener basis, RayAcoustics, and VOIP updates for `Mixer`/`Booth`.
+    /// Sideband spatialization, 3D listener basis, RayAcoustics, and external stereo voice updates for `Mixer`/`Booth`.
     pub spatial_sync: SpatialSync = SpatialSync.new()
     pub voices: Vec<Playing>
     next_id: u64
@@ -355,40 +355,17 @@ pub fn Conductor.set_spatial_mode(mut c: Conductor, mode: SpatialMode) {
     c.spatial_sync.spatial_mode = .Some(mode)
 }
 
-/// Queues a live `pe_audio.RayAcousticsResult` for `Mixer` -> `AmbisonicEarlyReflectionRenderer`.
-pub fn Conductor.set_ray_acoustics(mut c: Conductor, move res: pe_audio.RayAcousticsResult) {
+/// Queues a live `pe_plugin.RayAcousticsResult` for `Mixer` -> `AmbisonicEarlyReflectionRenderer`.
+pub fn Conductor.set_ray_acoustics(mut c: Conductor, move res: pe_plugin.RayAcousticsResult) {
     c.spatial_sync.ray_acoustics = .Some(move res)
 }
 
-/// Converts a live simulated `pe_audio.RayAcousticsProbeState` into a `RayAcousticsResult` and
-/// queues it for `Mixer` -> `AmbisonicEarlyReflectionRenderer`.
-pub fn Conductor.set_ray_acoustics_probe(mut c: Conductor, probe: pe_audio.RayAcousticsProbeState) {
-    c.spatial_sync.ray_acoustics = .Some(ray_acoustics_result_from_probe(probe))
+/// Queues a pre-mixed external stereo voice block for delivery into `Mixer` / `Booth`.
+pub fn Conductor.submit_external_stereo_block(mut c: Conductor, left: [f32], right: [f32]) {
+    c.spatial_sync.external_voice_blocks.push(pe_plugin.ExternalVoiceBlock.new(left, right))
 }
 
-/// Enables the mounted `VoipSpatialMixer` inside `Mixer` / `Booth`.
-pub fn Conductor.enable_voip(mut c: Conductor, order: AmbisonicOrder, max_seats: u64) {
-    c.spatial_sync.voip_enable = .Some((order, max_seats))
-}
-
-/// Queues a remote VOIP seat 3D world pose, gain, and mute update.
-pub fn Conductor.set_voip_seat_pose(mut c: Conductor, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) {
-    c.spatial_sync.voip_poses.push(VoipSeatPoseUpdate { seat_id, muted, _pad0: 0u8, gain, world_pos })
-}
-
-/// Queues a per-seat `RayAcousticsResult` update for `VoipSpatialMixer`.
-pub fn Conductor.set_voip_seat_ray_acoustics(mut c: Conductor, seat_id: u16, move res: pe_audio.RayAcousticsResult) {
-    c.spatial_sync.voip_acoustics.push(VoipSeatAcousticsUpdate { seat_id, result: move res })
-}
-
-/// Queues a decoded 48 kHz mono voice PCM frame for `seat_id` into `Mixer` / `Booth`.
-pub fn Conductor.submit_voip_pcm(mut c: Conductor, seat_id: u16, pcm: [f32]) {
-    let copy = Vec.with_capacity<f32>(pcm.len())
-    for i in 0u64..pcm.len() { copy.push(pcm[i]) }
-    c.spatial_sync.voip_frames.push(VoipSeatPcmFrame { seat_id, pcm: move copy })
-}
-
-/// Takes and resets pending sideband spatial / RayAcoustics / VOIP updates for delivery to `Mixer`/`Booth`.
+/// Takes and resets pending sideband spatial / RayAcoustics / external voice updates for `Mixer`/`Booth`.
 pub fn Conductor.take_spatial_sync(mut c: Conductor) -> SpatialSync {
     std.mem.replace(mut c.spatial_sync, SpatialSync.new())
 }

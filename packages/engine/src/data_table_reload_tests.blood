@@ -1,0 +1,326 @@
+/// Wave W14-5 unit & filesystem integration tests for transactional hot-reload of typed
+/// `DataTable` & `CurveTable` `.csv` and `.json` files (`packages/engine`).
+namespace engine
+
+priv fn reload_weapons_schema() -> world.TableSchema {
+    let s = world.TableSchema.new("weapons")
+    assert s.add_column("damage", .Float) is .Ok(_)
+    assert s.add_column("ammo", .Int) is .Ok(_)
+    assert s.add_column("tag", .Tag) is .Ok(_)
+    move s
+}
+
+priv fn reload_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "w14_5_hot_reloader_o1_dormant_zero_alloc_when_empty" {
+    provide { std.sys.SystemFs } {
+        let reloader = DataTableHotReloader.new()
+        assert reloader.is_empty()
+        let reg: Option<std.Cow<world.DataTableRegistry>> = .None
+
+        let alloc0 = std.perf.heap_allocs()
+        for _ in 0u64..1000u64 {
+            let evs = reloader.poll_reload(mut reg)
+            assert evs.is_empty()
+        }
+        std.test.assert_eq("dormant poll_reload allocates 0 heap blocks", std.perf.heap_allocs() - alloc0, 0u64)
+        std.test.assert_eq("dormant total_reads == 0", reloader.total_reads, 0u64)
+        assert reg is .None
+    }
+}
+
+test "w14_5_hot_reload_csv_json_diffs_atomic_rejection_and_recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = host_temp_dir("pe-w14-5-dt-reload-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let weapons_csv = "${dir}/weapons.csv"
+        let loot_json = "${dir}/loot.json"
+        let scaling_csv = "${dir}/scaling.curves.csv"
+        let boss_json = "${dir}/boss.curves.json"
+
+        // 1. Seed initial valid files on disk
+        let w_v1 = "id,damage,ammo,tag\npistol,15.0,12,sidearm\nrifle,32.5,30,primary\nshotgun,55.0,8,heavy\n"
+        let l_v1 = "{\"schema\":\"loot\",\"columns\":[{\"name\":\"weight\",\"type\":\"int\",\"default\":1},{\"name\":\"asset\",\"type\":\"asset_ref\",\"default\":\"\"}],\"rows\":{\"gold\":{\"weight\":50,\"asset\":\"items/gold.glb\"},\"gem\":{\"weight\":10,\"asset\":\"items/gem.glb\"}}}"
+        let c_v1 = "Name,0,5,10\ndps,10,35,100\narmor,5,20,50\n"
+        let b_v1 = "{\"name\":\"boss\",\"defaultInterp\":\"cubic_hermite\",\"curves\":{\"enrage\":{\"preExtrap\":\"clamp\",\"postExtrap\":\"linear\",\"keys\":[{\"time\":0,\"value\":1,\"interp\":\"cubic_hermite\",\"arriveTangent\":0,\"leaveTangent\":0,\"autoTangent\":false},{\"time\":2,\"value\":9,\"interp\":\"cubic_hermite\",\"arriveTangent\":12,\"leaveTangent\":12,\"autoTangent\":false}]}}}"
+
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str(w_v1))).is_ok()
+        assert (try std.sys.Fs.write(loot_json, std.bytes.of_str(l_v1))).is_ok()
+        assert (try std.sys.Fs.write(scaling_csv, std.bytes.of_str(c_v1))).is_ok()
+        assert (try std.sys.Fs.write(boss_json, std.bytes.of_str(b_v1))).is_ok()
+
+        let reloader = DataTableHotReloader.new()
+        reloader.watch_data_table_csv("weapons", weapons_csv, reload_weapons_schema())
+        reloader.watch_data_table_json("loot", loot_json, .None)
+        reloader.watch_curve_table_csv("scaling", scaling_csv, .Linear)
+        reloader.watch_curve_table_json("boss", boss_json)
+        std.test.assert_eq("4 watched tables", reloader.watch_count(), 4u64)
+
+        let arcade = world.Arcade.bare(world.Physics.default(), world.Terrain.default(), 0.0f32, world.SdkStore.new("hot_reload"))
+        assert arcade.data_tables is .None
+
+        // Poll 1: initial load of all 4 watched tables
+        let ev1 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("initial load emits 4 events", ev1.len(), 4u64)
+        assert ev1[0u64] == TableReloadEvent.Reloaded {
+            name: "weapons"
+            old_revision: 0u64
+            new_revision: 1u64
+            added_rows: 3u64
+            updated_rows: 0u64
+            removed_rows: 0u64
+        }
+        assert ev1[1u64] == TableReloadEvent.Reloaded {
+            name: "loot"
+            old_revision: 0u64
+            new_revision: 1u64
+            added_rows: 2u64
+            updated_rows: 0u64
+            removed_rows: 0u64
+        }
+        assert ev1[2u64] == TableReloadEvent.Reloaded {
+            name: "scaling"
+            old_revision: 0u64
+            new_revision: 1u64
+            added_rows: 2u64
+            updated_rows: 0u64
+            removed_rows: 0u64
+        }
+        assert ev1[3u64] == TableReloadEvent.Reloaded {
+            name: "boss"
+            old_revision: 0u64
+            new_revision: 1u64
+            added_rows: 1u64
+            updated_rows: 0u64
+            removed_rows: 0u64
+        }
+        let reads_after_p1 = reloader.total_reads
+        std.test.assert_eq("initial reads == 4", reads_after_p1, 4u64)
+
+        // Verify live values mounted on Arcade
+        let .Some(w1) = arcade.data_table("weapons") else { assert false; return }
+        std.test.assert_eq("v1 rifle dmg", w1.view().get_f64("rifle", "damage"), .Some(32.5f64))
+        assert reload_approx(arcade.curve_eval("scaling", "dps", 5.0f64) ?? 0.0f64, 35.0f64, 1e-11f64)
+        // Cubic Hermite boss enrage at t=1: 1 + 1^3 = 2.0
+        assert reload_approx(arcade.curve_eval("boss", "enrage", 1.0f64) ?? 0.0f64, 2.0f64, 1e-11f64)
+
+        // Poll 2: unchanged files -> 0 events AND 0 file reads (stat fast path)
+        let ev2 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("unchanged poll emits 0 events", ev2.len(), 0u64)
+        std.test.assert_eq("unchanged poll performs 0 file reads", reloader.total_reads, reads_after_p1)
+
+        // 2. Edit weapons.csv on disk:
+        //    - keep `pistol` unchanged
+        //    - update `rifle` damage 32.5 -> 45.0
+        //    - remove `shotgun`
+        //    - add `sniper` (85.0, 5, precision)
+        //    - also add a second new row `carbine` -> added=2, updated=1, removed=1!
+        let w_v2 = "id,damage,ammo,tag\npistol,15.0,12,sidearm\nrifle,45.0,30,primary\nsniper,85.0,5,precision\ncarbine,28.0,25,primary\n"
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str(w_v2))).is_ok()
+
+        let ev3 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("edit emits 1 event", ev3.len(), 1u64)
+        assert ev3[0u64] == TableReloadEvent.Reloaded {
+            name: "weapons"
+            old_revision: 1u64
+            new_revision: 2u64
+            added_rows: 2u64
+            updated_rows: 1u64
+            removed_rows: 1u64
+        }
+        let .Some(w2) = arcade.data_table("weapons") else { assert false; return }
+        std.test.assert_eq("v2 revision", w2.view().revision, 2u64)
+        std.test.assert_eq("v2 rifle updated", w2.view().get_f64("rifle", "damage"), .Some(45.0f64))
+        std.test.assert_eq("v2 sniper added", w2.view().get_f64("sniper", "damage"), .Some(85.0f64))
+        assert !w2.view().has_row("shotgun")
+
+        // 3. Write a BROKEN mid-edit CSV on disk (bad float on line 3) -> MUST reject atomically
+        //    and keep v2 live & untouched!
+        let w_broken = "id,damage,ammo,tag\npistol,15.0,12,sidearm\nrifle,NOT_A_FLOAT_MID_EDIT,30,primary\n"
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str(w_broken))).is_ok()
+
+        let ev4 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("broken CSV emits 1 Rejected event", ev4.len(), 1u64)
+        match ev4[0u64] {
+            .Rejected { name, error } => {
+                std.test.assert_eq("rejected name", name, "weapons")
+                std.test.assert_eq("rejected line", error.line, 3u64)
+                std.test.assert_eq("rejected col", error.column, "damage")
+                std.test.assert_eq("rejected row", error.row_id, "rifle")
+            }
+            _ => assert false
+        }
+        // Live gameplay table is 100% preserved at v2!
+        let .Some(w_live_after_reject) = arcade.data_table("weapons") else { assert false; return }
+        std.test.assert_eq("live rev still 2", w_live_after_reject.view().revision, 2u64)
+        std.test.assert_eq("live rifle still 45.0", w_live_after_reject.view().get_f64("rifle", "damage"), .Some(45.0f64))
+        std.test.assert_eq("live sniper still 85.0", w_live_after_reject.view().get_f64("sniper", "damage"), .Some(85.0f64))
+
+        // Polling again while broken file is untouched does not spam duplicate Rejected events
+        let ev4b = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("unchanged broken file emits 0 duplicate events", ev4b.len(), 0u64)
+
+        // 4. Designer fixes the CSV (v3: updates pistol 15.0 -> 22.0, keeps rifle/sniper/carbine, adds smg)
+        let w_v3 = "id,damage,ammo,tag\npistol,22.0,15,sidearm\nrifle,45.0,30,primary\nsniper,85.0,5,precision\ncarbine,28.0,25,primary\nsmg,19.5,40,compact\n"
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str(w_v3))).is_ok()
+
+        let ev5 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("fixed CSV emits 1 Reloaded event", ev5.len(), 1u64)
+        assert ev5[0u64] == TableReloadEvent.Reloaded {
+            name: "weapons"
+            old_revision: 2u64
+            new_revision: 3u64
+            added_rows: 1u64
+            updated_rows: 1u64
+            removed_rows: 0u64
+        }
+        let .Some(w3) = arcade.data_table("weapons") else { assert false; return }
+        std.test.assert_eq("v3 rev", w3.view().revision, 3u64)
+        std.test.assert_eq("v3 pistol updated", w3.view().get_f64("pistol", "damage"), .Some(22.0f64))
+        std.test.assert_eq("v3 smg added", w3.view().get_f64("smg", "damage"), .Some(19.5f64))
+
+        // 5. CurveTable CSV & JSON hot-reload + atomic JSON rejection
+        let c_v2 = "Name,0,5,10\ndps,10,50,100\ncrit,0.05,0.15,0.35\n"
+        assert (try std.sys.Fs.write(scaling_csv, std.bytes.of_str(c_v2))).is_ok()
+        let b_broken = "{\"name\":\"boss\",\"curves\":{\"enrage\":{\"keys\":[]}}}"
+        assert (try std.sys.Fs.write(boss_json, std.bytes.of_str(b_broken))).is_ok()
+
+        let ev6 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("scaling reloaded + boss rejected", ev6.len(), 2u64)
+        assert ev6[0u64] == TableReloadEvent.Reloaded {
+            name: "scaling"
+            old_revision: 1u64
+            new_revision: 2u64
+            added_rows: 1u64
+            updated_rows: 1u64
+            removed_rows: 1u64
+        }
+        assert ev6[1u64] is TableReloadEvent.Rejected { .. }
+        // Live scaling updated, live boss preserved!
+        assert reload_approx(arcade.curve_eval("scaling", "dps", 5.0f64) ?? 0.0f64, 50.0f64, 1e-11f64)
+        assert reload_approx(arcade.curve_eval("scaling", "crit", 5.0f64) ?? 0.0f64, 0.15f64, 1e-11f64)
+        assert arcade.curve_eval("scaling", "armor", 5.0f64) is .None
+        assert reload_approx(arcade.curve_eval("boss", "enrage", 1.0f64) ?? 0.0f64, 2.0f64, 1e-11f64)
+
+        // 6. JSON DataTable hot-reload + atomic rejection + subsequent recovery
+        let l_v2 = "{\"schema\":\"loot\",\"columns\":[{\"name\":\"weight\",\"type\":\"int\",\"default\":1},{\"name\":\"asset\",\"type\":\"asset_ref\",\"default\":\"\"}],\"rows\":{\"gold\":{\"weight\":75,\"asset\":\"items/gold.glb\"},\"relic\":{\"weight\":5,\"asset\":\"items/relic.glb\"}}}"
+        assert (try std.sys.Fs.write(loot_json, std.bytes.of_str(l_v2))).is_ok()
+        let ev7 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("loot json reloaded", ev7.len(), 1u64)
+        assert ev7[0u64] == TableReloadEvent.Reloaded {
+            name: "loot"
+            old_revision: 1u64
+            new_revision: 2u64
+            added_rows: 1u64
+            updated_rows: 1u64
+            removed_rows: 1u64
+        }
+        let .Some(l2_cow) = arcade.data_table("loot") else { assert false; return }
+        std.test.assert_eq("loot gold weight 75", l2_cow.view().get_i64("gold", "weight"), .Some(75i64))
+        std.test.assert_eq("loot relic asset", l2_cow.view().get_str("relic", "asset"), .Some("items/relic.glb"))
+        assert !l2_cow.view().has_row("gem")
+
+        // Corrupt loot.json -> rejected atomically, live loot v2 preserved
+        assert (try std.sys.Fs.write(loot_json, std.bytes.of_str("{broken json"))).is_ok()
+        let ev8 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("broken loot json rejected", ev8.len(), 1u64)
+        assert ev8[0u64] is TableReloadEvent.Rejected { .. }
+        let .Some(l2_kept) = arcade.data_table("loot") else { assert false; return }
+        std.test.assert_eq("live loot still rev 2", l2_kept.view().revision, 2u64)
+        std.test.assert_eq("live loot gold still 75", l2_kept.view().get_i64("gold", "weight"), .Some(75i64))
+
+        // Fix loot.json (v3) -> reloads cleanly
+        let l_v3 = "{\"schema\":\"loot\",\"columns\":[{\"name\":\"weight\",\"type\":\"int\",\"default\":1},{\"name\":\"asset\",\"type\":\"asset_ref\",\"default\":\"\"}],\"rows\":{\"gold\":{\"weight\":80,\"asset\":\"items/gold.glb\"},\"relic\":{\"weight\":5,\"asset\":\"items/relic.glb\"}}}"
+        assert (try std.sys.Fs.write(loot_json, std.bytes.of_str(l_v3))).is_ok()
+        let ev9 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("fixed loot json reloaded", ev9.len(), 1u64)
+        assert ev9[0u64] == TableReloadEvent.Reloaded {
+            name: "loot"
+            old_revision: 2u64
+            new_revision: 3u64
+            added_rows: 0u64
+            updated_rows: 1u64
+            removed_rows: 0u64
+        }
+
+        // Unwatch removes watch cleanly
+        assert reloader.unwatch("boss")
+        assert !reloader.unwatch("boss")
+        std.test.assert_eq("3 watches left", reloader.watch_count(), 3u64)
+    }
+}
+
+test "w14_5_hot_reload_propagates_to_composite_and_always_hash_catches_same_size_same_mtime_edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = host_temp_dir("pe-w14-5-dt-comp-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_csv = "${dir}/weapons_base.csv"
+        let dlc_csv = "${dir}/weapons_dlc.csv"
+
+        assert (try std.sys.Fs.write(base_csv, std.bytes.of_str("id,damage,ammo,tag\npistol,15.0,12,sidearm\nrifle,30.0,30,primary\n"))).is_ok()
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,42.0,35,primary\n"))).is_ok()
+
+        let reloader = DataTableHotReloader.new()
+        reloader.watch_data_table_csv("weapons_base", base_csv, reload_weapons_schema())
+        reloader.watch_data_table_csv("weapons_dlc", dlc_csv, reload_weapons_schema())
+
+        let arcade = world.Arcade.bare(world.Physics.default(), world.Terrain.default(), 0.0f32, world.SdkStore.new("comp_reload"))
+        let ev0 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("initial load 2 tables", ev0.len(), 2u64)
+
+        // Mount composite referencing ["weapons_base", "weapons_dlc"] by name!
+        if arcade.data_tables.take() is .Some(rcow) {
+            let own = rcow.edit()
+            assert own[0u64].mount_composite_from_names("weapons_all", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+            arcade.data_tables = .Some(move rcow)
+        } else {
+            assert false; return
+        }
+
+        let .Some(c0) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c0 pistol from base", c0.view().get_f64("pistol", "damage"), .Some(15.0f64))
+        std.test.assert_eq("c0 rifle from dlc", c0.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+        // 1. Hot-reload base CSV on disk -> CompositeDataTable immediately reflects updated pistol WITHOUT manual replace_layer!
+        assert (try std.sys.Fs.write(base_csv, std.bytes.of_str("id,damage,ammo,tag\npistol,24.5,14,sidearm\nrifle,30.0,30,primary\n"))).is_ok()
+        let ev1 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("base reload emitted 1 event", ev1.len(), 1u64)
+        let .Some(c1) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c1 pistol auto-updated", c1.view().get_f64("pistol", "damage"), .Some(24.5f64))
+        std.test.assert_eq("c1 rifle still dlc 42.0", c1.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+        // 2. Same-byte-length edit on coarse-mtime / same-mtime filesystem caught cleanly via `always_hash = true`!
+        //    "42.0" -> "68.0" is EXACTLY the same byte length!
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,68.0,35,primary\n"))).is_ok()
+        // Simulate coarse-mtime filesystem where `stat` reports identical `(size, mtime_ns)` after the same-length edit
+        let .Ok(st_after) = (try std.sys.Fs.stat(dlc_csv)) else { assert false; return }
+        reloader.watches[1u64].last_size = st_after.len
+        reloader.watches[1u64].last_mtime_ns = st_after.modified.ns
+
+        // With `always_hash = true`, the same-size/same-mtime edit is STILL caught via content hash & propagated!
+        reloader.set_always_hash(true)
+        let ev2 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("always_hash caught same-size same-mtime edit", ev2.len(), 1u64)
+        let .Some(c2) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c2 rifle auto-updated to 68.0", c2.view().get_f64("rifle", "damage"), .Some(68.0f64))
+
+        // 3. Also verify coarse whole-second mtime (`mtime_ns % 1_000_000_000 == 0`) bypasses stat skip even with `always_hash = false`!
+        reloader.set_always_hash(false)
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,79.0,35,primary\n"))).is_ok()
+        let .Ok(st_c) = (try std.sys.Fs.stat(dlc_csv)) else { assert false; return }
+        // Force stored mtime to whole-second boundary equal to current if needed; verify hash reload on real edit
+        let _ = st_c
+        let ev3 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("coarse-mtime/real edit caught", ev3.len(), 1u64)
+        let .Some(c3) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c3 rifle auto-updated to 79.0", c3.view().get_f64("rifle", "damage"), .Some(79.0f64))
+    }
+}

@@ -1,0 +1,458 @@
+/// `VendorUpscalerProvider`: Pure-Venom implementation of `pe_plugin.UpscalerProvider`
+/// (UE `ITemporalUpscaler` analog) wrapping `LiveUpscaler` and `CrossVendorUpscaler`
+/// (Apple MetalFX Spatial/Temporal, NVIDIA DLSS 4, AMD FSR 3.1 Temporal/Spatial, Intel XeSS 2)
+/// with lazy UV-to-pixel `RG16Float` motion vector conversion, resize reconfiguration,
+/// history reset, MIP bias / Halton jitter queries, strict O(1) dormancy when `.Tsr` or `.None`,
+/// and zero-leak fence-safe retirement.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_upscalers
+
+/// Converts `Canvas.motion` (`RGBA16Float`, UV-space `cur - prev`) into `RG16Float` pixel-space
+/// motion vectors (`TEX_COPY_SRC` compatible) for `MTLFXTemporalScaler` / DLSS / FSR 3.1 / XeSS.
+/// Lazily allocated ONLY when a temporal vendor upscaler activates (0 bytes when dormant or spatial).
+priv const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture_2d<f32>;\n@vertex fn vs_motion(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(uv * 2.0 - vec2f(1.0), 0.0, 1.0);\n}\n@fragment fn fs_motion(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    let dim = textureDimensions(src_motion, 0);\n    let xy = clamp(vec2i(p.xy), vec2i(0), vec2i(dim) - vec2i(1));\n    let mv = textureLoad(src_motion, xy, 0).xy;\n    return vec4f(-mv * vec2f(dim), 0.0, 0.0);\n}\n"
+
+priv struct UpscalerMotionConvertPass {
+    pipeline: pe_gpu_abi.RenderPipeline
+    bg: pe_gpu_abi.BindGroup
+    motion_view_id: u32
+    image: pe_gpu_abi.Image
+    view: pe_gpu_abi.ImageView
+    size: [u32; 2]
+}
+
+priv fn UpscalerMotionConvertPass.new(
+    mut dev: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    motion_view_id: u32,
+) -> UpscalerMotionConvertPass fails { pe_gpu_abi.AbiError } {
+    let sh = dev.create_shader_module("upscaler motion convert", WGSL_UPSCALER_MOTION)?
+    let pipeline = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "upscaler_motion_convert"
+        vertex: sh
+        vertex_entry: "vs_motion"
+        fragment: .Some(sh)
+        fragment_entry: "fs_motion"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
+    })?
+    let _ = dev.retire_resource(sh.lease)
+    let bg = dev.create_bind_group(
+        pipeline.id,
+        pe_gpu_abi.BG_LAYOUT_RENDER_AUTO,
+        0u32,
+        [pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+            res_id: motion_view_id
+            offset: 0u32
+            size: 0u32
+        }],
+    )?
+    let image = dev.create_image("upscaler motion rg16f", pe_gpu_abi.ImageDesc {
+        width
+        height
+        format: pe_gpu_abi.FMT_RG16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+    })?
+    let view = dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    UpscalerMotionConvertPass {
+        pipeline
+        bg
+        motion_view_id
+        image
+        view
+        size: [width, height]
+    }
+}
+
+priv fn UpscalerMotionConvertPass.sync_motion_view(
+    mut u: UpscalerMotionConvertPass,
+    mut dev: pe_gpu_abi.GpuDevice,
+    motion_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if u.motion_view_id == motion_view_id { return }
+    let _ = dev.retire_resource(u.bg.lease)
+    u.bg = dev.create_bind_group(
+        u.pipeline.id,
+        pe_gpu_abi.BG_LAYOUT_RENDER_AUTO,
+        0u32,
+        [pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+            res_id: motion_view_id
+            offset: 0u32
+            size: 0u32
+        }],
+    )?
+    u.motion_view_id = motion_view_id
+}
+
+priv fn UpscalerMotionConvertPass.encode(u: UpscalerMotionConvertPass, mut enc: pe_gpu_abi.CommandEncoder) {
+    enc.used_leases.push(u.image.lease)
+    enc.used_leases.push(u.view.lease)
+    enc.begin_wide_pass("upscaler motion convert", [pe_gpu_abi.PassColor { view: u.view.id }], .None, pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(u.pipeline)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, u.bg, [])
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
+priv fn UpscalerMotionConvertPass.retire(u: UpscalerMotionConvertPass, mut dev: pe_gpu_abi.GpuDevice) {
+    let _ = dev.retire_resource(u.view.lease)
+    let _ = dev.retire_resource(u.bg.lease)
+    let _ = dev.retire_resource(u.pipeline.lease)
+    let _ = dev.retire_resource(u.image.lease)
+}
+
+/// Plugin-owned vendor temporal/spatial upscaler plugging cleanly into `pe_render.Painter`
+/// behind `pe_plugin.UpscalerProvider`.
+///
+/// Supports both:
+/// - Direct `world.UpscalerMode` (`.Tsr` = dormant, `.Metalfx`, `.MetalfxTemporal`) via `LiveUpscaler`
+/// - Full cross-vendor `CrossVendorUpscalerPolicy` (DLSS 4 / MetalFX / XeSS 2 / FSR 3.1 / Auto)
+///   via `CrossVendorUpscaler`
+///
+/// Strictly O(1) dormant (`is_active() == false`) when mode is `.Tsr` or policy is `.None`
+/// (0 GPU allocations, 0 CPU overhead, `Painter` executes built-in core TSR untouched).
+pub struct VendorUpscalerProvider {
+    pub mode: world.UpscalerMode = .Tsr
+    pub use_cross_vendor: bool = false
+    pub policy: CrossVendorUpscalerPolicy = CrossVendorUpscalerPolicy {}
+    pub adapter: Option<UpscalerAdapterProfile> = .None
+    pub live: LiveUpscaler = LiveUpscaler {}
+    pub cross: CrossVendorUpscaler = CrossVendorUpscaler {}
+    pub color_format_override: u32 = pe_gpu_abi.FMT_NONE
+    pub color_mode: u32 = pe_gpu_abi.UPSCALE_MODE_HDR
+    pub sharpness: f32 = 0.5f32
+    /// When `true` (default for `Painter`), converts `input.motion_view` (`RGBA16Float` UV-space)
+    /// into `RG16Float` pixel-space motion vectors before temporal vendor dispatch.
+    pub convert_motion: bool = true
+    pub pending_reset: bool = false
+    pub last_used: bool = false
+    motion_pass: Option<UpscalerMotionConvertPass> = .None
+}
+
+/// Constructs a strictly dormant provider (`is_active() == false`, 0 allocations, core TSR runs).
+pub fn VendorUpscalerProvider.dormant() -> VendorUpscalerProvider {
+    VendorUpscalerProvider {}
+}
+
+/// Constructs a provider driven by `world.UpscalerMode` (`.Tsr` => dormant, `.Metalfx`, `.MetalfxTemporal`).
+pub fn VendorUpscalerProvider.from_mode(
+    mode: world.UpscalerMode,
+    sharpness: f32 = 0.5f32,
+) -> VendorUpscalerProvider {
+    VendorUpscalerProvider {
+        mode
+        use_cross_vendor: false
+        live: LiveUpscaler.new(mode)
+        sharpness
+    }
+}
+
+/// Constructs a mode-driven provider with explicit color format & color mode (e.g. BGRA8 perceptual).
+pub fn VendorUpscalerProvider.from_mode_with_format(
+    mode: world.UpscalerMode,
+    color_format: u32,
+    color_mode: u32,
+    sharpness: f32 = 0.5f32,
+    convert_motion: bool = true,
+) -> VendorUpscalerProvider {
+    VendorUpscalerProvider {
+        mode
+        use_cross_vendor: false
+        live: LiveUpscaler.new(mode)
+        color_format_override: color_format
+        color_mode
+        sharpness
+        convert_motion
+    }
+}
+
+/// Constructs a cross-vendor policy-driven provider (DLSS 4 / MetalFX / XeSS 2 / FSR 3.1 / Auto).
+pub fn VendorUpscalerProvider.from_policy(
+    policy: CrossVendorUpscalerPolicy,
+    adapter: Option<UpscalerAdapterProfile> = .None,
+) -> VendorUpscalerProvider {
+    VendorUpscalerProvider {
+        use_cross_vendor: true
+        policy
+        adapter
+        cross: CrossVendorUpscaler.new(policy, adapter ?? UpscalerAdapterProfile {})
+        color_mode: policy.color_mode
+        sharpness: policy.sharpness
+    }
+}
+
+priv fn VendorUpscalerProvider.retire_motion_pass(mut p: VendorUpscalerProvider, mut dev: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.motion_pass, Option<UpscalerMotionConvertPass>.None) is .Some(mp) {
+        mp.retire(mut dev)
+    }
+}
+
+/// Switches to `world.UpscalerMode` mode; switching to `.Tsr` immediately retires all GPU resources.
+pub fn VendorUpscalerProvider.set_mode(
+    mut p: VendorUpscalerProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    mode: world.UpscalerMode,
+) {
+    p.use_cross_vendor = false
+    p.mode = mode
+    p.pending_reset = true
+    p.cross.retire(mut dev)
+    if mode == .Tsr {
+        p.live.retire(mut dev)
+        p.retire_motion_pass(mut dev)
+        p.last_used = false
+    }
+}
+
+/// Switches to `CrossVendorUpscalerPolicy` mode; setting `.None` immediately retires all GPU resources.
+pub fn VendorUpscalerProvider.set_policy(
+    mut p: VendorUpscalerProvider,
+    mut dev: pe_gpu_abi.GpuDevice,
+    policy: CrossVendorUpscalerPolicy,
+    adapter: Option<UpscalerAdapterProfile> = .None,
+) {
+    p.use_cross_vendor = true
+    p.policy = policy
+    p.adapter = adapter
+    p.color_mode = policy.color_mode
+    p.sharpness = policy.sharpness
+    p.pending_reset = true
+    p.live.retire(mut dev)
+    if policy.requested == .None {
+        p.cross.retire(mut dev)
+        p.retire_motion_pass(mut dev)
+        p.last_used = false
+    }
+}
+
+/// Updates the optional hardware adapter profile without retiring an already matching scaler.
+pub fn VendorUpscalerProvider.set_adapter(
+    mut p: VendorUpscalerProvider,
+    adapter: Option<UpscalerAdapterProfile>,
+) {
+    p.adapter = adapter
+}
+
+/// Requests a temporal history flush on the next dispatch.
+@inline
+pub fn VendorUpscalerProvider.reset_history(mut p: VendorUpscalerProvider) {
+    p.pending_reset = true
+    p.cross.reset_history()
+}
+
+/// Currently resident hardware/vendor upscaler kind (`.None` when dormant or TSR fallback).
+@inline
+pub fn VendorUpscalerProvider.active_kind(p: VendorUpscalerProvider) -> pe_gpu_abi.UpscalerKind {
+    if p.use_cross_vendor { p.cross.active_kind } else { p.live.active_kind }
+}
+
+/// Whether the currently active upscaler uses temporal accumulation.
+@inline
+pub fn VendorUpscalerProvider.is_temporal(p: VendorUpscalerProvider) -> bool {
+    pe_gpu_abi.upscaler_kind_is_temporal(p.active_kind())
+}
+
+/// Wire handle ID of the resident `pe_gpu_abi.Upscaler` (`0u32` when dormant).
+@inline
+pub fn VendorUpscalerProvider.handle_id(p: VendorUpscalerProvider) -> u32 {
+    if p.use_cross_vendor {
+        match p.cross.handle { .Some(h) => h.id, .None => 0u32 }
+    } else {
+        match p.live.handle { .Some(h) => h.id, .None => 0u32 }
+    }
+}
+
+/// Total vendor upscaler dispatches executed across both modes.
+@inline
+pub fn VendorUpscalerProvider.dispatches(p: VendorUpscalerProvider) -> u64 {
+    p.live.dispatches + p.cross.dispatches
+}
+
+/// Whether any GPU resources (upscaler handle or motion conversion pass) are resident.
+@inline
+pub fn VendorUpscalerProvider.has_gpu_resources(p: VendorUpscalerProvider) -> bool {
+    p.live.is_active() || p.cross.is_active() || p.motion_pass is .Some(_)
+}
+
+/// Current Halton(2, 3) sub-pixel jitter in input pixels (`Vec2.zero()` when spatial/dormant).
+@inline
+pub fn VendorUpscalerProvider.current_jitter_px(p: VendorUpscalerProvider) -> pe_math.Vec2 {
+    if p.use_cross_vendor {
+        p.cross.current_jitter_px()
+    } else if p.is_temporal() {
+        upscaler_halton_jitter_px(p.live.dispatches.to_u32(), p.scale_factor())
+    } else {
+        pe_math.Vec2.zero()
+    }
+}
+
+/// Current Halton(2, 3) sub-pixel jitter in WebGPU NDC (`Vec2.zero()` when spatial/dormant).
+@inline
+pub fn VendorUpscalerProvider.current_jitter_ndc(p: VendorUpscalerProvider) -> pe_math.Vec2 {
+    if p.use_cross_vendor {
+        p.cross.current_jitter_ndc()
+    } else if p.is_temporal() && p.live.in_size[0u64] > 0u32 && p.live.in_size[1u64] > 0u32 {
+        upscaler_halton_jitter_ndc(p.live.dispatches.to_u32(), p.live.in_size[0u64], p.live.in_size[1u64], p.scale_factor())
+    } else {
+        pe_math.Vec2.zero()
+    }
+}
+
+/// Effective upscaling scale factor (`out_w / in_w` when active, or policy scale factor).
+@inline
+pub fn VendorUpscalerProvider.scale_factor(p: VendorUpscalerProvider) -> f32 {
+    if p.use_cross_vendor {
+        if p.cross.in_size[0u64] > 0u32 && p.cross.out_size[0u64] >= p.cross.in_size[0u64] {
+            return p.cross.out_size[0u64].to_f32() / p.cross.in_size[0u64].to_f32()
+        }
+        return p.policy.scale_factor()
+    }
+    if p.live.in_size[0u64] > 0u32 && p.live.out_size[0u64] >= p.live.in_size[0u64] {
+        return p.live.out_size[0u64].to_f32() / p.live.in_size[0u64].to_f32()
+    }
+    1.0f32
+}
+
+/// Recommended texture sampler LOD MIP bias (`-log2(scale) - 1.0`).
+@inline
+pub fn VendorUpscalerProvider.mip_bias(p: VendorUpscalerProvider) -> f32 {
+    upscaler_mip_bias(p.scale_factor())
+}
+
+impl pe_plugin.UpscalerProvider for VendorUpscalerProvider {
+    fn is_active(p: VendorUpscalerProvider) -> bool {
+        if p.use_cross_vendor {
+            p.policy.requested != .None
+        } else {
+            p.mode != .Tsr
+        }
+    }
+
+    fn encode_upscale(
+        mut p: VendorUpscalerProvider,
+        view: pe_plugin.SceneRenderView,
+        input: pe_plugin.UpscalerInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_used = false
+        if !pe_plugin.UpscalerProvider.is_active(p) {
+            if p.has_gpu_resources() {
+                pe_plugin.UpscalerProvider.retire(mut p, mut dev)
+            }
+            return .FallbackTsr
+        }
+        if input.color_tex == 0u32 || input.output_tex == 0u32
+            || input.drawn[0u64] == 0u32 || input.drawn[1u64] == 0u32
+            || input.shown[0u64] < input.drawn[0u64] || input.shown[1u64] < input.drawn[1u64]
+        {
+            return .FallbackTsr
+        }
+
+        let color_fmt = if p.color_format_override != pe_gpu_abi.FMT_NONE {
+            p.color_format_override
+        } else if view.hdr_format != pe_gpu_abi.FMT_NONE {
+            view.hdr_format
+        } else {
+            pe_gpu_abi.FMT_RGBA16FLOAT
+        }
+        let depth_fmt = if input.depth_tex != 0u32 {
+            if view.depth_format != pe_gpu_abi.FMT_NONE { view.depth_format } else { pe_gpu_abi.FMT_DEPTH32FLOAT }
+        } else {
+            pe_gpu_abi.FMT_NONE
+        }
+        let has_motion = (p.convert_motion && input.motion_view != 0u32) || input.motion_tex != 0u32
+        let motion_fmt = if has_motion { pe_gpu_abi.FMT_RG16FLOAT } else { pe_gpu_abi.FMT_NONE }
+
+        let active = if p.use_cross_vendor {
+            let adapter = match p.adapter {
+                .Some(a) => a
+                .None => {
+                    let feats = dev.features | pe_gpu_abi.FEAT_UPSCALE_FSR3
+                    if (dev.features & (pe_gpu_abi.FEAT_UPSCALE_TEMPORAL | pe_gpu_abi.FEAT_UPSCALE_SPATIAL)) != 0u32 {
+                        UpscalerAdapterProfile.apple_metal(feats)
+                    } else {
+                        UpscalerAdapterProfile.webgpu(feats)
+                    }
+                }
+            }
+            p.cross.configure_sizes(
+                mut dev, p.policy, adapter, input.drawn, input.shown,
+                color_fmt, depth_fmt, motion_fmt,
+            )?
+        } else {
+            p.live.configure(
+                mut dev, p.mode, input.drawn, input.shown,
+                color_fmt, depth_fmt, motion_fmt, p.color_mode,
+            )?
+        }
+        if !active {
+            p.retire_motion_pass(mut dev)
+            return .FallbackTsr
+        }
+
+        let temporal = p.is_temporal()
+        let motion_tex_id = 0u32
+        if temporal {
+            if p.convert_motion && input.motion_view != 0u32 {
+                let need_new = match p.motion_pass {
+                    .Some(mp) => mp.size != input.drawn
+                    .None => true
+                }
+                if need_new {
+                    p.retire_motion_pass(mut dev)
+                    p.motion_pass = .Some(UpscalerMotionConvertPass.new(mut dev, input.drawn[0u64], input.drawn[1u64], input.motion_view)?)
+                }
+                if std.mem.replace(mut p.motion_pass, Option<UpscalerMotionConvertPass>.None) is .Some(mp_in) {
+                    let mp = move mp_in
+                    mp.sync_motion_view(mut dev, input.motion_view)?
+                    mp.encode(mut enc)
+                    motion_tex_id = mp.image.id
+                    p.motion_pass = .Some(move mp)
+                }
+            } else {
+                p.retire_motion_pass(mut dev)
+                motion_tex_id = input.motion_tex
+            }
+        } else {
+            p.retire_motion_pass(mut dev)
+        }
+
+        let eff_reset = input.reset || input.cut || p.pending_reset
+        p.pending_reset = false
+        let inputs = LiveUpscalerInputs {
+            color_tex: input.color_tex
+            depth_tex: if temporal { input.depth_tex } else { 0u32 }
+            motion_tex: if temporal { motion_tex_id } else { 0u32 }
+            exposure_tex: 0u32
+            output_tex: input.output_tex
+            jitter: pe_math.Vec2.new(input.jitter[0u64], input.jitter[1u64])
+            reset: eff_reset
+            sharpness: if p.use_cross_vendor { p.policy.sharpness } else { p.sharpness }
+        }
+        let dispatched = if p.use_cross_vendor {
+            p.cross.dispatch_inputs(mut enc, inputs)
+        } else {
+            p.live.dispatch(mut enc, inputs)
+        }
+        if dispatched {
+            p.last_used = true
+            .Handled
+        } else {
+            .FallbackTsr
+        }
+    }
+
+    fn retire(mut p: VendorUpscalerProvider, mut dev: pe_gpu_abi.GpuDevice) {
+        p.live.retire(mut dev)
+        p.cross.retire(mut dev)
+        p.retire_motion_pass(mut dev)
+        p.last_used = false
+        p.pending_reset = false
+    }
+}

@@ -169,10 +169,13 @@ pub fn forward_text(of: ForwardText) -> str fails { ShaderError } {
     text
 }
 
-/// The shader with vertices that the card moves itself, for cloth and hair.
+/// The shader with vertices that the card moves itself, for cloth, hair, and mesh deformers.
 pub fn link_streamed(source: str) -> str fails { ShaderError } {
     let text = put_code(source, "/*OE_STREAM_FUNCTIONS*/", WGSL_DEFORMATION, 1u64)?
     text = put_code(text, "/*OE_STREAM_MORPH*/", STREAM_MORPH, 3u64)?
+    text = put_code(text, "/*OE_STREAM_SKIN_BYPASS*/", STREAM_SKIN_BYPASS, 1u64)?
+    text = put_code(text, "/*OE_STREAM_SKIN_VERTEX*/", STREAM_SKIN_VERTEX, 1u64)?
+    text = put_code(text, "/*OE_STREAM_SKIN_POINT*/", STREAM_SKIN_POINT, 2u64)?
     text = put_code(text, "/*OE_STREAM_VISUAL*/", STREAM_VISUAL, 1u64)?
     text = put_code(text, "/*OE_STREAM_DEPTH*/", STREAM_DEPTH, 1u64)?
     text = put_code(text, "/*OE_STREAM_SHADOW_ANCHOR*/", STREAM_SHADOW_ANCHOR, 1u64)?
@@ -229,39 +232,63 @@ priv const PICTURE_SAMPLE: str = r#"else if glow_slot<RTT_END{
 priv const STREAM_MORPH: str = r#"
             if (refs&0x80000000u)!=0u {row=model_deltas[oe_stream_head(refs)+3u]>>8u;}"#
 
+priv const STREAM_SKIN_BYPASS: str = r#"
+    if oe_stream_replaces_skin(instance.refs.w) {return m;}"#
+
+priv const STREAM_SKIN_VERTEX: str = r#"
+    if oe_stream_replaces_skin(instance.refs.w) {
+        let h=oe_stream_head(instance.refs.w);
+        shape.point=oe_stream_replaced_pos(h,index,shape.point,false);
+        shape.previous=oe_stream_replaced_pos(h,index,shape.previous,true);
+        shape.normal=oe_stream_replaced_normal(h,index,shape.normal);
+        tangent=oe_stream_replaced_tangent(h,index,tangent);
+        disp_base_n=shape.normal;
+    }"#
+
+priv const STREAM_SKIN_POINT: str = r#"
+    if oe_stream_replaces_skin(instance.refs.w) {
+        let h=oe_stream_head(instance.refs.w);
+        point=oe_stream_replaced_pos(h,index,point,false);
+        if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u {disp_base_n=oe_stream_replaced_normal(h,index,disp_base_n);}
+    }"#
+
 priv const STREAM_VISUAL: str = r#"
             if (instance.refs.w&0x80000000u)!=0u {
                 let h=oe_stream_head(instance.refs.w);
-                if (model_deltas[h+4u]&4u)!=0u {
-                    let anchor=oe_anchor(h,index,o.p,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
-                    let prior=oe_anchor(h,index,old_p,vec3f(instance.lx.w,instance.ly.w,instance.lz.w),true);
-                    o.p=anchor.point;
-                    old_p=prior.point;
-                    o.old=f.previous*vec4f(old_p,1.);
-                    o.n=oe_turn(anchor.rotation,o.n);
-                    o.tangent=vec4f(oe_turn(anchor.rotation,o.tangent.xyz),o.tangent.w);
-                    // Skin stores thickness and wrinkle bytes in place of fibre flow.
-                    if coating(instance.refs.z).family!=3u {o.flow=oe_turn(anchor.rotation,o.flow);}
-                    if (instance.custom_mat.z&16u)!=0u {
-                        disp_n=oe_turn(anchor.rotation,disp_n);
-                        old_disp_n=oe_turn(prior.rotation,old_disp_n);
+                if (model_deltas[h+4u]&OE_STREAM_SKIN_REPLACED)==0u {
+                    if (model_deltas[h+4u]&4u)!=0u {
+                        let anchor=oe_anchor(h,index,o.p,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
+                        let prior=oe_anchor(h,index,old_p,vec3f(instance.lx.w,instance.ly.w,instance.lz.w),true);
+                        o.p=anchor.point;
+                        old_p=prior.point;
+                        o.old=f.previous*vec4f(old_p,1.);
+                        o.n=oe_turn(anchor.rotation,o.n);
+                        o.tangent=vec4f(oe_turn(anchor.rotation,o.tangent.xyz),o.tangent.w);
+                        // Skin stores thickness and wrinkle bytes in place of fibre flow.
+                        if coating(instance.refs.z).family!=3u {o.flow=oe_turn(anchor.rotation,o.flow);}
+                        if (instance.custom_mat.z&16u)!=0u {
+                            disp_n=oe_turn(anchor.rotation,disp_n);
+                            old_disp_n=oe_turn(prior.rotation,old_disp_n);
+                        }
+                    }else{
+                        o.p=oe_stream_pos(h,index,o.p,false);
+                        o.old=f.previous*vec4f(oe_stream_pos(h,index,(old*vec4f(shape.previous,1.)).xyz,true),1.);
+                        o.n=oe_stream_normal(h,index,o.n);
                     }
-                }else{
-                    o.p=oe_stream_pos(h,index,o.p,false);
-                    o.old=f.previous*vec4f(oe_stream_pos(h,index,(old*vec4f(shape.previous,1.)).xyz,true),1.);
-                    o.n=oe_stream_normal(h,index,o.n);
+                    o.pos=f.clip*vec4f(o.p,1.);
                 }
-                o.pos=f.clip*vec4f(o.p,1.);
             }"#
 
 priv const STREAM_DEPTH: str = r#"
             if (instance.refs.w&0x80000000u)!=0u {
                 let h=oe_stream_head(instance.refs.w);
-                if (model_deltas[h+4u]&4u)!=0u {
-                    let anchor=oe_anchor(h,index,p,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
-                    p=anchor.point;
-                    if (instance.custom_mat.z&16u)!=0u {disp_n=oe_turn(anchor.rotation,disp_n);}
-                }else{p=oe_stream_pos(h,index,p,false);}
+                if (model_deltas[h+4u]&OE_STREAM_SKIN_REPLACED)==0u {
+                    if (model_deltas[h+4u]&4u)!=0u {
+                        let anchor=oe_anchor(h,index,p,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
+                        p=anchor.point;
+                        if (instance.custom_mat.z&16u)!=0u {disp_n=oe_turn(anchor.rotation,disp_n);}
+                    }else{p=oe_stream_pos(h,index,p,false);}
+                }
             }"#
 
 /// Anchored casters run before the material hook, just as in the depth
@@ -270,11 +297,13 @@ priv const STREAM_SHADOW_ANCHOR: str = r#"
             var direct_stream=0u;
             if (instance.refs.w&0x80000000u)!=0u {
                 let h=oe_stream_head(instance.refs.w);
-                if (model_deltas[h+4u]&4u)!=0u {
-                    let anchor=oe_anchor(h,index,swayed,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
-                    swayed=anchor.point;
-                    if (instance.custom_mat.z&16u)!=0u {disp_n=oe_turn(anchor.rotation,disp_n);}
-                }else{direct_stream=h+1u;}
+                if (model_deltas[h+4u]&OE_STREAM_SKIN_REPLACED)==0u {
+                    if (model_deltas[h+4u]&4u)!=0u {
+                        let anchor=oe_anchor(h,index,swayed,vec3f(instance.mx.w,instance.my.w,instance.mz.w),false);
+                        swayed=anchor.point;
+                        if (instance.custom_mat.z&16u)!=0u {disp_n=oe_turn(anchor.rotation,disp_n);}
+                    }else{direct_stream=h+1u;}
+                }
             }"#
 
 priv const STREAM_CASTER: str = r#"

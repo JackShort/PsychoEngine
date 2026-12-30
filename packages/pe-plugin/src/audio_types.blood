@@ -1,0 +1,327 @@
+/// Shared pure-Venom audio DSP & ray-acoustics POD types and plugin DSP library hook
+/// (`FilterKind`, `EqKind`, `Biquad`, `EarlyReflectionTap`, `Rt60Estimate`,
+/// `RayAcousticsResult`, `DspLibraryProvider`).
+///
+/// Lives in `pe-plugin` so `packages/sound` and `packages/engine` share exact types and
+/// optional DSP library lookup with `plugins/audio` without any core-to-plugin dependency.
+/// Zero capabilities (`caps: []`), `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_plugin
+
+/// Reference sample rate (48 kHz) used by `Biquad.filter` and `Biquad.equalizer`.
+pub const AUDIO_DSP_FS: f64 = 48_000.0
+
+/// Biquad filter mode (1 byte, Copy-safe).
+@derive(Copy, Eq, Show)
+pub enum FilterKind {
+    Lowpass
+    Highpass
+    Bandpass
+    Notch
+}
+
+pub fn FilterKind.as_str(k: FilterKind) -> str {
+    match k {
+        .Lowpass => "lowpass"
+        .Highpass => "highpass"
+        .Bandpass => "bandpass"
+        .Notch => "notch"
+    }
+}
+
+pub fn FilterKind.from_str(s: str) -> Option<FilterKind> {
+    if s == "lowpass" { return .Some(.Lowpass) }
+    if s == "highpass" { return .Some(.Highpass) }
+    if s == "bandpass" { return .Some(.Bandpass) }
+    if s == "notch" { return .Some(.Notch) }
+    .None
+}
+
+/// Parametric equalizer band mode (1 byte, Copy-safe).
+@derive(Copy, Eq, Show)
+pub enum EqKind {
+    Peak
+    LowShelf
+    HighShelf
+}
+
+pub fn EqKind.as_str(k: EqKind) -> str {
+    match k {
+        .Peak => "peak"
+        .LowShelf => "lowShelf"
+        .HighShelf => "highShelf"
+    }
+}
+
+pub fn EqKind.from_str(s: str) -> Option<EqKind> {
+    if s == "peak" { return .Some(.Peak) }
+    if s == "lowShelf" { return .Some(.LowShelf) }
+    if s == "highShelf" { return .Some(.HighShelf) }
+    .None
+}
+
+/// Direct Form II Transposed stereo biquad filter with `f64` history (`a0 = 1`).
+@derive(Eq, Show)
+pub struct Biquad {
+    pub b: [f64; 3]
+    pub a: [f64; 2]
+    pub z0: [f64; 2]
+    pub z1: [f64; 2]
+}
+
+@deterministic
+pub fn Biquad.new(b: [f64; 3], a: [f64; 2]) -> Biquad {
+    Biquad { b, a, z0: [0.0, 0.0], z1: [0.0, 0.0] }
+}
+
+@deterministic
+priv fn Biquad.normalized(b: [f64; 3], a: [f64; 3]) -> Biquad {
+    Biquad.new(
+        [b[0u64] / a[0u64], b[1u64] / a[0u64], b[2u64] / a[0u64]],
+        [a[1u64] / a[0u64], a[2u64] / a[0u64]],
+    )
+}
+
+@deterministic
+priv fn audio_biquad_shape(hz: f32, q: f32) -> (f64, f64) {
+    let (s, c) = pe_math.libm_sin_cos(pe_math.TAU_F64 * hz.to_f64() / AUDIO_DSP_FS)
+    (s / (2.0 * q.to_f64()), c)
+}
+
+@deterministic
+pub fn Biquad.filter(kind: FilterKind, hz: f32, q: f32) -> Biquad {
+    let (a, c) = audio_biquad_shape(hz, q)
+    let b: [f64; 3] = match kind {
+        .Lowpass => [(1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5]
+        .Highpass => [(1.0 + c) * 0.5, -1.0 - c, (1.0 + c) * 0.5]
+        .Bandpass => [a, 0.0, -a]
+        .Notch => [1.0, -2.0 * c, 1.0]
+    }
+    Biquad.normalized(b, [1.0 + a, -2.0 * c, 1.0 - a])
+}
+
+@deterministic
+pub fn Biquad.equalizer(kind: EqKind, hz: f32, q: f32, db: f32) -> Biquad {
+    let (a, c) = audio_biquad_shape(hz, q)
+    let g = pe_math.libm_pow(10.0, db.to_f64() / 40.0)
+    let h = g + 1.0
+    let l = g - 1.0
+    let d = 2.0 * std.f64.sqrt(g) * a
+    match kind {
+        .Peak => Biquad.normalized(
+            [1.0 + a * g, -2.0 * c, 1.0 - a * g],
+            [1.0 + a / g, -2.0 * c, 1.0 - a / g],
+        )
+        .LowShelf => Biquad.normalized(
+            [g * (h - l * c + d), 2.0 * g * (l - h * c), g * (h - l * c - d)],
+            [h + l * c + d, -2.0 * (l + h * c), h + l * c - d],
+        )
+        .HighShelf => Biquad.normalized(
+            [g * (h + l * c + d), -2.0 * g * (l + h * c), g * (h + l * c - d)],
+            [h - l * c + d, 2.0 * (l - h * c), h - l * c - d],
+        )
+    }
+}
+
+@deterministic @inline
+pub fn Biquad.tick(mut bq: Biquad, frame: [f64; 2]) -> [f64; 2] {
+    let x0 = frame[0u64]
+    let y0 = bq.b[0u64] * x0 + bq.z0[0u64]
+    bq.z0[0u64] = bq.b[1u64] * x0 - bq.a[0u64] * y0 + bq.z1[0u64]
+    bq.z1[0u64] = bq.b[2u64] * x0 - bq.a[1u64] * y0
+
+    let x1 = frame[1u64]
+    let y1 = bq.b[0u64] * x1 + bq.z0[1u64]
+    bq.z0[1u64] = bq.b[1u64] * x1 - bq.a[0u64] * y1 + bq.z1[1u64]
+    bq.z1[1u64] = bq.b[2u64] * x1 - bq.a[1u64] * y1
+    [y0, y1]
+}
+
+@deterministic @overflow(wrap)
+pub fn Biquad.apply(mut bq: Biquad, mut data: [[f32; 2]]) {
+    let b0 = bq.b[0u64]; let b1 = bq.b[1u64]; let b2 = bq.b[2u64]
+    let a0 = bq.a[0u64]; let a1 = bq.a[1u64]
+    let z00 = bq.z0[0u64]; let z01 = bq.z0[1u64]
+    let z10 = bq.z1[0u64]; let z11 = bq.z1[1u64]
+    let n = data.len()
+    for i in 0u64..n {
+        let cur = data[i]
+        let x0 = cur[0u64].to_f64()
+        let y0 = b0 * x0 + z00
+        z00 = b1 * x0 - a0 * y0 + z10
+        z10 = b2 * x0 - a1 * y0
+
+        let x1 = cur[1u64].to_f64()
+        let y1 = b0 * x1 + z01
+        z01 = b1 * x1 - a0 * y1 + z11
+        z11 = b2 * x1 - a1 * y1
+
+        data[i] = [y0.to_f32(), y1.to_f32()]
+    }
+    bq.z0 = [z00, z01]
+    bq.z1 = [z10, z11]
+}
+
+/// Single distinct directional Early Reflection tap (40 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct EarlyReflectionTap {
+    pub delay_s: f32
+    pub distance: f32
+    pub dir: [f32; 3]
+    pub gain_low: f32
+    pub gain_mid: f32
+    pub gain_high: f32
+    pub order: u32
+    pub group_id: u32
+}
+
+/// Automatic 3-band RT60 & reverb parameter estimate derived from raytraced EDC (28 bytes).
+@derive(Copy, Eq, Show)
+pub struct Rt60Estimate {
+    pub low: f32
+    pub mid: f32
+    pub high: f32
+    pub early_to_late_ratio: f32
+    pub wet_gain: f32
+    pub mean_free_path: f32
+    pub escape_fraction: f32
+}
+
+/// Complete multi-bounce acoustic probe result (non-Copy).
+pub struct RayAcousticsResult {
+    pub direct_visible: bool
+    pub direct_distance: f32
+    pub direct_delay_s: f32
+    pub direct_dir: [f32; 3]
+    pub direct_gain: [f32; 3]
+    pub early_taps: Vec<EarlyReflectionTap>
+    pub rt60: Rt60Estimate
+    pub edc_bin_s: f32
+    pub edc_low: Vec<f32>
+    pub edc_mid: Vec<f32>
+    pub edc_high: Vec<f32>
+    pub rays_traced: u32
+    pub total_bounces: u64
+}
+
+/// Duplicates a `RayAcousticsResult` (taps + direct path + RT60) cleanly for audio delivery.
+pub fn RayAcousticsResult.clone_result(res: RayAcousticsResult) -> RayAcousticsResult {
+    let taps = Vec.with_capacity<EarlyReflectionTap>(res.early_taps.len())
+    for i in 0u64..res.early_taps.len() {
+        taps.push(res.early_taps[i])
+    }
+    RayAcousticsResult {
+        direct_visible: res.direct_visible
+        direct_distance: res.direct_distance
+        direct_delay_s: res.direct_delay_s
+        direct_dir: res.direct_dir
+        direct_gain: res.direct_gain
+        early_taps: move taps
+        rt60: res.rt60
+        edc_bin_s: res.edc_bin_s
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: res.rays_traced
+        total_bounces: res.total_bounces
+    }
+}
+
+/// Optional host-provided plugin DSP node library lookup (e.g. `"audio"` -> `pe_audio.dsp_library()`).
+/// Mirrors `ModelReader` / `TerrainReader`: zero heap allocations when dormant, zero core-to-plugin
+/// dependency (`packages/sound` & `packages/engine` remain 100% plugin-free).
+@derive(Copy)
+pub struct DspLibraryProvider {
+    pub lookup: fn(str) -> Option<std.json.Value>
+}
+
+/// Narrow, domain-agnostic post-mix stereo PCM tap seam (e.g. `pe_audio.SynesthesiaAnalyzer`).
+///
+/// Core `packages/sound` depends ONLY on this narrow trait (never on `plugins/audio`).
+/// Implementations MUST return `false` in O(1) from `is_active` when dormant and perform
+/// ZERO heap allocations inside `on_mixed_stereo`.
+pub trait AudioPcmTap {
+    /// Returns true only when this tap wants mixed stereo PCM blocks (O(1) when dormant).
+    fn is_active(t: Self) -> bool
+
+    /// Receives one mixed post-master stereo block (`left.len() == right.len()`) at `sample_rate_hz`.
+    /// Must perform ZERO heap allocations in steady state.
+    fn on_mixed_stereo(mut t: Self, left: [f32], right: [f32], sample_rate_hz: u32)
+}
+
+/// Zero-sized dormant `AudioPcmTap` (`0 B`, 0 heap allocations, O(1) compile-time no-op).
+@derive(Copy, Eq, Show)
+pub struct NoAudioTap {}
+
+impl AudioPcmTap for NoAudioTap {
+    fn is_active(_t: NoAudioTap) -> bool { false }
+
+    fn on_mixed_stereo(mut _t: NoAudioTap, _left: [f32], _right: [f32], _sample_rate_hz: u32) {}
+}
+
+/// Narrow, domain-agnostic per-voice binaural HRTF spatializer seam (e.g. `pe_audio.SofaHrtfConvolver`).
+///
+/// Uses AES69 SOFA listener-relative spherical coordinates:
+/// - `azimuth_deg`: `0°` = front, `+90°` = left, `-90°` = right, `±180°` = rear
+/// - `elevation_deg`: `0°` = horizon, `+90°` = directly above, `-90°` = directly below
+/// - `distance_m`: positive source distance in metres
+///
+/// Implementations MUST return `false` in O(1) from `is_active` when dormant and perform
+/// ZERO heap allocations inside `render_spatial_voice`. Returns `true` when `left_out`/`right_out`
+/// were rendered by the spatializer, or `false` to fall back to the mixer's built-in panner.
+pub trait HrtfSpatializer {
+    /// Returns true only when this spatializer is enabled and ready to render voices (O(1)).
+    fn is_active(s: Self) -> bool
+
+    /// Spatializes `mono_in` into stereo binaural output slices `left_out` and `right_out`
+    /// with ZERO heap allocations. Returns `true` if handled.
+    fn render_spatial_voice(
+        mut s: Self,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        mono_in: [f32],
+        mut left_out: [f32],
+        mut right_out: [f32],
+    ) -> bool
+}
+
+/// Zero-sized dormant `HrtfSpatializer` (`0 B`, 0 heap allocations, O(1) compile-time no-op).
+@derive(Copy, Eq, Show)
+pub struct NoHrtfSpatializer {}
+
+impl HrtfSpatializer for NoHrtfSpatializer {
+    fn is_active(_s: NoHrtfSpatializer) -> bool { false }
+
+    fn render_spatial_voice(
+        mut _s: NoHrtfSpatializer,
+        _azimuth_deg: f32,
+        _elevation_deg: f32,
+        _distance_m: f32,
+        _mono_in: [f32],
+        mut _left_out: [f32],
+        mut _right_out: [f32],
+    ) -> bool {
+        false
+    }
+}
+
+test "audio_types_dormant_tap_and_hrtf_spatializer_are_o1_zero_alloc" {
+    let tap = NoAudioTap {}
+    let spatial = NoHrtfSpatializer {}
+    let mono: [f32; 4] = [0.5f32, -0.25f32, 0.125f32, 0.0f32]
+    let left: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    let alloc0 = std.perf.heap_allocs()
+    assert !AudioPcmTap.is_active(tap)
+    AudioPcmTap.on_mixed_stereo(mut tap, left, right, 48000u32)
+    assert !HrtfSpatializer.is_active(spatial)
+    let handled = HrtfSpatializer.render_spatial_voice(
+        mut spatial, 90.0f32, 0.0f32, 1.5f32, mono, mut left, mut right,
+    )
+    let alloc1 = std.perf.heap_allocs()
+
+    assert !handled
+    assert alloc1 == alloc0
+    assert left[0u64] == 0.0f32 && right[0u64] == 0.0f32
+}

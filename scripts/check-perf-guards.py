@@ -43,6 +43,30 @@ Guards:
          across hot packages `{packages/interface, packages/world, packages/render, plugins}`
        - Enforces hard ceiling 0 on `packages/interface` and every unlisted file, with a frozen
          per-file ratchet for pre-existing legacy sites (`--strict-temp-view` enforces 0 everywhere)
+  7. Core-to-Plugin Dependency Hygiene (`AGENTS.md` Hard Invariant 1):
+       - Parses every `packages/*/package.blood` (excluding `pe-stock` and `pe-verify`)
+       - Forbids any `Dep` pointing to a package under `plugins/*`, with an explicit frozen
+         3-item Wave B1 legacy ratchet (`pe-stage -> pe-atmosphere`, `pe-stage -> pe-cloth`,
+         `sound -> pe-audio`) that tightens toward 0/0
+  8. Shipped Player Manifest Purity (`AGENTS.md` Hard Invariant 3):
+       - Parses `targets/player-desktop/package.blood`, `targets/player-web/package.blood`, and
+         `PLAYER_NEEDS` / `WEB_PLAYER_NEEDS` in `targets/pe/src/custom_player*.blood`
+       - Hard-fails if `pe.ffi.codecs` ever re-enters any shipped player manifest or const list
+       - Enforces a frozen Wave B2 ratchet against author/test plugins (`pe-terrain`, `pe-pcg`,
+         `pe-importers`, `pe-cinema`, `pe-modeler`, `pe-fluid-studio`, `pe-light-baker`,
+         `pe-path-tracer`, `test-plugin`) so zero new author/test plugins can ever leak
+  9. Custom Player `// #if pe-*` Completeness & Balance (`AGENTS.md` Hard Invariant 4):
+       - Scans every `*.blood` under `packages/` and `targets/` for balanced, properly matched
+         `// #if pe-<name>` / `// #endif pe-<name>` blocks (comment-only, ignoring strings)
+       - Verifies every `// #if pe-<name>` tag used in `targets/player-desktop/` or
+         `targets/player-web/` is handled in `targets/pe/src/custom_runtime.blood` (and any tag
+         in `packages/` is handled in `custom_runtime.blood` or `custom_player.blood`)
+ 10. Zero-Cost Dormant Hot-Scan Guard (`AGENTS.md` Section 3):
+       - Scans non-test code in `packages/pe-stage/src/` and `packages/render/src/`
+       - Fails on `std.json.Value.parse(` called on `.settings` inside entity/actor/instance
+         loops without an asset pre-index map built beforehand
+       - Fails on new by-value `ObjectRow` copies (`let <id> = ...lists.instances[...]` without
+         `: view`) inside loops (with a frozen 3-site legacy ratchet for pre-existing render sites)
 """
 
 from __future__ import annotations
@@ -205,6 +229,81 @@ TEMP_VIEW_INDEX_PROJ_RE = re.compile(
 )
 
 LARGE_COPY_BYTES_RE = re.compile(r"\bis\s+(\d+)\s+bytes\b")
+
+# ---------------------------------------------------------------------------
+# Guard 7 baselines: Core-to-Plugin Dependency Hygiene (Wave B1 complete: 0/0!)
+# ---------------------------------------------------------------------------
+CORE_PLUGIN_HYGIENE_EXCLUDED = frozenset({"pe-stock", "pe-verify"})
+
+LEGACY_CORE_TO_PLUGIN_DEPS: frozenset[tuple[str, str]] = frozenset()
+
+# ---------------------------------------------------------------------------
+# Guard 8 baselines: Shipped Player Manifest Purity (Wave B2 ratchet -> 0/0)
+# ---------------------------------------------------------------------------
+FORBIDDEN_PLAYER_CODECS = "pe.ffi.codecs"
+
+AUTHOR_ONLY_PLUGINS = frozenset({
+    "pe-terrain",
+    "pe-pcg",
+    "pe-importers",
+    "pe-cinema",
+    "pe-modeler",
+    "pe-fluid-studio",
+    "pe-light-baker",
+    "pe-path-tracer",
+    "test-plugin",
+})
+
+# Frozen Wave B2 baseline of pre-existing author/test deps in stock player manifests.
+# `PLAYER_NEEDS` and `WEB_PLAYER_NEEDS` have a hard ceiling of 0.
+LEGACY_PLAYER_AUTHOR_DEPS: frozenset[tuple[str, str]] = frozenset({
+    ("player-desktop", "test-plugin"),
+    ("player-desktop", "pe-terrain"),
+    ("player-desktop", "pe-pcg"),
+    ("player-desktop", "pe-fluid-studio"),
+    ("player-desktop", "pe-light-baker"),
+    ("player-desktop", "pe-path-tracer"),
+    ("player-web", "test-plugin"),
+    ("player-web", "pe-cinema"),
+    ("player-web", "pe-terrain"),
+    ("player-web", "pe-pcg"),
+})
+
+# ---------------------------------------------------------------------------
+# Guard 10 baselines: Dormant Hot-Scan & ObjectRow Value-Copy Guard
+# ---------------------------------------------------------------------------
+DORMANT_HOT_SCAN_ROOTS: tuple[str, ...] = (
+    "packages/pe-stage/src",
+    "packages/render/src",
+)
+
+# Frozen baseline of pre-existing by-value `ObjectRow` copies (`let row = ...lists.instances[...]`)
+# inside loops in `packages/render/src/`. Any NEW site anywhere in `packages/pe-stage/src/` or
+# `packages/render/src/` fails immediately; fixing a legacy site tightens the ratchet toward 0/0.
+LEGACY_OBJECT_ROW_LOOP_COPIES: dict[tuple[str, str], int] = {
+    ("packages/render/src/diagnostics_gpu.blood", "Painter.extract_diag_pose_and_visuals"): 1,
+    ("packages/render/src/painter_extras.blood", "w12_scene_geometry_digest"): 1,
+    ("packages/render/src/painter_extras.blood", "Painter.ensure_vis_deferred_materials"): 1,
+}
+
+OBJECT_ROW_LOOP_COPY_RE = re.compile(
+    r"\blet[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*"
+    r"(?::[ \t]*([^=\n]+?))?[ \t]*=[ \t]*"
+    r"([^;=\n]*?\blists\.instances[ \t]*\[[^\]\n]+\])"
+    r"(?=[ \t]*(?:$|;|\}|\n))"
+)
+
+VALUE_PARSE_SETTINGS_RE = re.compile(
+    r"\b(?:std\.json\.)?Value\.parse[ \t]*\([ \t]*([^)\n]*?\.settings\b[^)\n]*)\)"
+)
+
+ENTITY_LOOP_HEADER_RE = re.compile(
+    r"\b(?:entities|actors|instances|placed|entity_count|actor_count|instance_count)\b"
+)
+
+ASSET_LOOP_HEADER_RE = re.compile(
+    r"\b(?:assets|akeys|asset_keys|asset_ids)\b"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1486,6 +1585,931 @@ def guard_temp_view_index_projection(
 
 
 # ---------------------------------------------------------------------------
+# Manifest & Comment Parsing Helpers (Guards 7, 8, 9, 10)
+# ---------------------------------------------------------------------------
+
+def _strip_blood_comments_keep_strings(text: str) -> str:
+    """Replace `//` and nested `/* ... */` comments with spaces while preserving string literals."""
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    in_str = False
+    depth = 0
+    str_stack: list[int] = []
+
+    while pos < n:
+        if in_str:
+            m = _STR_TOK_RE.search(text, pos)
+            if not m:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:m.start()])
+            tok = m.group(0)
+            out.append(tok)
+            if tok == '"':
+                in_str = False
+            elif tok == "${":
+                str_stack.append(depth)
+                depth += 1
+                in_str = False
+            pos = m.end()
+            continue
+
+        m = _OUTER_TOK_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        if m.start() > pos:
+            out.append(text[pos:m.start()])
+        tok = m.group(0)
+        start = m.start()
+        if tok == "//":
+            nl = text.find("\n", m.end())
+            if nl == -1:
+                out.append(" " * (n - start))
+                break
+            out.append(" " * (nl - start))
+            pos = nl
+        elif tok == "/*":
+            cdepth = 1
+            i = m.end()
+            while i < n and cdepth > 0:
+                nxt_open = text.find("/*", i)
+                nxt_close = text.find("*/", i)
+                if nxt_close == -1:
+                    i = n
+                    break
+                if nxt_open != -1 and nxt_open < nxt_close:
+                    cdepth += 1
+                    i = nxt_open + 2
+                else:
+                    cdepth -= 1
+                    i = nxt_close + 2
+            out.append(_spaces_keep_newlines(text[start:i]))
+            pos = i
+        elif tok == 'r#"':
+            if start > 0 and _is_ident_char(text[start - 1]):
+                out.append('r#"')
+                in_str = True
+                pos = m.end()
+                continue
+            end_raw = text.find('"#', m.end())
+            if end_raw == -1:
+                out.append(text[start:])
+                break
+            end_pos = end_raw + 2
+            out.append(text[start:end_pos])
+            pos = end_pos
+        elif tok == 'b"':
+            if start > 0 and _is_ident_char(text[start - 1]):
+                out.append('b"')
+                in_str = True
+                pos = m.end()
+                continue
+            i = m.end()
+            while i < n:
+                ch = text[i]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append(text[start:i])
+            pos = i
+        elif tok == '"':
+            out.append('"')
+            in_str = True
+            pos = m.end()
+        elif tok == "{":
+            depth += 1
+            out.append("{")
+            pos = m.end()
+        else:
+            if depth > 0:
+                depth -= 1
+            if str_stack and str_stack[-1] == depth:
+                str_stack.pop()
+                in_str = True
+            out.append("}")
+            pos = m.end()
+
+    return "".join(out)
+
+
+def _parse_package_manifest(text: str) -> tuple[str, list[tuple[str, int]]]:
+    """Parse `(package_name, [(dep_name, line_no), ...])` from a Venom `package.blood`."""
+    clean = _strip_blood_comments_keep_strings(text)
+    pkg_name = ""
+    pkg_m = re.search(r"\bPackage\s*\{", clean)
+    if pkg_m:
+        nm_m = re.search(r'\bname\s*:\s*"([^"]+)"', clean[pkg_m.end():])
+        if nm_m:
+            pkg_name = nm_m.group(1)
+
+    deps: list[tuple[str, int]] = []
+    for dm in re.finditer(r"\bDep\s*\{", clean):
+        open_brace = dm.end() - 1
+        end = find_matching_brace(clean, open_brace)
+        block = clean[open_brace:end]
+        nm_m = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+        if nm_m:
+            line_no = text.count("\n", 0, open_brace + nm_m.start()) + 1
+            deps.append((nm_m.group(1), line_no))
+    return pkg_name, deps
+
+
+def _extract_const_str_array(text: str, const_name: str) -> list[tuple[str, int]] | None:
+    """Extract `[(item, line_no), ...]` from `const <const_name>: [...] = [ ... ]`."""
+    clean = _strip_blood_comments_keep_strings(text)
+    m = re.search(
+        rf"\bconst\s+{re.escape(const_name)}\b[^=]*=\s*\[",
+        clean,
+    )
+    if not m:
+        return None
+    open_br = m.end() - 1
+    depth = 0
+    i = open_br
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth <= 0:
+                break
+        i += 1
+    body = clean[open_br + 1:i]
+    items: list[tuple[str, int]] = []
+    for sm in re.finditer(r'"([^"]+)"', body):
+        line_no = text.count("\n", 0, open_br + 1 + sm.start()) + 1
+        items.append((sm.group(1), line_no))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Guard 7: Core-to-Plugin Dependency Hygiene (`AGENTS.md` Hard Invariant 1)
+# ---------------------------------------------------------------------------
+
+def guard_core_plugin_dependency_hygiene(root: Path) -> dict[str, Any]:
+    """Ensure core `packages/*` (excl. `pe-stock`, `pe-verify`) never add deps on `plugins/*`."""
+    violations: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    plugin_names: dict[str, str] = {}
+    plugins_dir = root / "plugins"
+    if plugins_dir.is_dir():
+        for mp in sorted(plugins_dir.glob("*/package.blood")):
+            pkg_name, _ = _parse_package_manifest(mp.read_text(encoding="utf-8", errors="replace"))
+            if pkg_name:
+                plugin_names[pkg_name] = mp.parent.name
+
+    scanned_pkgs: set[str] = set()
+    legacy_seen: set[tuple[str, str]] = set()
+    packages_dir = root / "packages"
+    if packages_dir.is_dir():
+        for mp in sorted(packages_dir.glob("*/package.blood")):
+            rel = mp.relative_to(root).as_posix()
+            text = mp.read_text(encoding="utf-8", errors="replace")
+            pkg_name, deps = _parse_package_manifest(text)
+            if not pkg_name:
+                pkg_name = mp.parent.name
+            if pkg_name in CORE_PLUGIN_HYGIENE_EXCLUDED or mp.parent.name in CORE_PLUGIN_HYGIENE_EXCLUDED:
+                continue
+            scanned_pkgs.add(pkg_name)
+            for dep_name, line_no in deps:
+                if dep_name not in plugin_names:
+                    continue
+                pair = (pkg_name, dep_name)
+                if pair in LEGACY_CORE_TO_PLUGIN_DEPS:
+                    legacy_seen.add(pair)
+                    continue
+                violations.append({
+                    "rule": "core_depends_on_plugin",
+                    "file": rel,
+                    "line": line_no,
+                    "package": pkg_name,
+                    "plugin": dep_name,
+                    "message": (
+                        f"core package `{pkg_name}` must not depend on plugin `{dep_name}` "
+                        f"(plugins/{plugin_names[dep_name]}); see AGENTS.md Hard Invariant 1 "
+                        f"('Core never imports plugins' — communicate via `pe-plugin` traits/services)"
+                    ),
+                })
+
+    # Emit tighten notes whenever a legacy Wave B1 core->plugin dep has been eliminated.
+    for core_pkg, dep_name in sorted(LEGACY_CORE_TO_PLUGIN_DEPS):
+        if core_pkg in scanned_pkgs and (core_pkg, dep_name) not in legacy_seen:
+            notes.append(
+                f"legacy core->plugin dep eliminated: ({core_pkg} -> {dep_name}) "
+                f"(tighten LEGACY_CORE_TO_PLUGIN_DEPS in scripts/check-perf-guards.py)"
+            )
+
+    return {
+        "guard": "7_core_plugin_dependency_hygiene",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": notes,
+        "stats": {
+            "packages_scanned": len(scanned_pkgs),
+            "plugin_packages_known": len(plugin_names),
+            "legacy_present": len(legacy_seen),
+            "legacy_cap": len(LEGACY_CORE_TO_PLUGIN_DEPS),
+            "violations": len(violations),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guard 8: Shipped Player Manifest Purity (`AGENTS.md` Hard Invariant 3)
+# ---------------------------------------------------------------------------
+
+def guard_player_manifest_purity(root: Path) -> dict[str, Any]:
+    """Forbid `pe.ffi.codecs` and new author/test plugins in shipped player manifests & NEEDS lists."""
+    violations: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    checked_targets: set[str] = set()
+    legacy_seen: set[tuple[str, str]] = set()
+    codecs_hits = 0
+
+    def _audit_dep_list(target_id: str, rel: str, items: list[tuple[str, int]]) -> None:
+        nonlocal codecs_hits
+        checked_targets.add(target_id)
+        for dep_name, line_no in items:
+            if dep_name == FORBIDDEN_PLAYER_CODECS:
+                codecs_hits += 1
+                violations.append({
+                    "rule": "forbidden_player_codecs",
+                    "file": rel,
+                    "line": line_no,
+                    "target": target_id,
+                    "dep": dep_name,
+                    "message": (
+                        f"author-only `{FORBIDDEN_PLAYER_CODECS}` must NEVER enter shipped player "
+                        f"`{target_id}` (see AGENTS.md Hard Invariant 3)"
+                    ),
+                })
+                continue
+            if dep_name == "pe.ffi.net-tls" and target_id in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
+                violations.append({
+                    "rule": "unconditional_player_net_tls",
+                    "file": rel,
+                    "line": line_no,
+                    "target": target_id,
+                    "dep": dep_name,
+                    "message": (
+                        f"`pe.ffi.net-tls` must NEVER appear in unconditional `{target_id}` "
+                        f"(gate it strictly on `pe-network` per AGENTS.md Hard Invariant 3)"
+                    ),
+                })
+                continue
+            if dep_name in AUTHOR_ONLY_PLUGINS:
+                pair = (target_id, dep_name)
+                if pair in LEGACY_PLAYER_AUTHOR_DEPS:
+                    legacy_seen.add(pair)
+                    continue
+                violations.append({
+                    "rule": "player_author_plugin_leak",
+                    "file": rel,
+                    "line": line_no,
+                    "target": target_id,
+                    "dep": dep_name,
+                    "message": (
+                        f"author/test plugin `{dep_name}` leaked into shipped player `{target_id}` "
+                        f"(see AGENTS.md Hard Invariant 3 — zero author leakage into shipped players)"
+                    ),
+                })
+
+    for target_id, rel in (
+        ("player-desktop", "targets/player-desktop/package.blood"),
+        ("player-web", "targets/player-web/package.blood"),
+    ):
+        mp = root / rel
+        if not mp.is_file():
+            violations.append({
+                "rule": "player_manifest_missing",
+                "file": rel,
+                "message": f"shipped player manifest `{rel}` not found",
+            })
+            continue
+        _, deps = _parse_package_manifest(mp.read_text(encoding="utf-8", errors="replace"))
+        _audit_dep_list(target_id, rel, deps)
+
+    # Parse `PLAYER_NEEDS` and `WEB_PLAYER_NEEDS` across `targets/pe/src/custom_player*.blood`.
+    pe_src_dir = root / "targets/pe/src"
+    found_consts: set[str] = set()
+    if pe_src_dir.is_dir():
+        for cp in sorted(pe_src_dir.glob("custom_player*.blood")):
+            if cp.name.endswith("_tests.blood"):
+                continue
+            rel = cp.relative_to(root).as_posix()
+            text = cp.read_text(encoding="utf-8", errors="replace")
+            for const_name in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
+                if const_name not in text:
+                    continue
+                arr = _extract_const_str_array(text, const_name)
+                if arr is not None:
+                    found_consts.add(const_name)
+                    _audit_dep_list(const_name, rel, arr)
+
+    for required_const in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
+        if required_const not in found_consts:
+            violations.append({
+                "rule": "player_needs_const_missing",
+                "file": "targets/pe/src/custom_player.blood",
+                "message": f"could not locate `{required_const}` in `targets/pe/src/custom_player*.blood`",
+            })
+
+    for target_id, dep_name in sorted(LEGACY_PLAYER_AUTHOR_DEPS):
+        if target_id in checked_targets and (target_id, dep_name) not in legacy_seen:
+            notes.append(
+                f"legacy player author dep eliminated: ({target_id} -> {dep_name}) "
+                f"(tighten LEGACY_PLAYER_AUTHOR_DEPS in scripts/check-perf-guards.py)"
+            )
+
+    return {
+        "guard": "8_player_manifest_purity",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": notes,
+        "stats": {
+            "manifests_checked": len(checked_targets),
+            "codecs_hits": codecs_hits,
+            "legacy_author_present": len(legacy_seen),
+            "legacy_author_cap": len(LEGACY_PLAYER_AUTHOR_DEPS),
+            "violations": len(violations),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guard 9: Custom Player `// #if pe-*` Completeness & Balance
+# ---------------------------------------------------------------------------
+
+IFDEF_COMMENT_RE = re.compile(r"^//[ \t]*#(if|endif)[ \t]+(pe-[A-Za-z0-9_-]+)[ \t]*$")
+IFDEF_MALFORMED_RE = re.compile(r"^//[ \t]*#(if|endif)\b.*pe-")
+
+
+def _extract_ifdef_markers(text: str) -> list[tuple[str, str, int, str]]:
+    """Return `[(kind, tag, line_no, raw_comment), ...]` for real `// #if/#endif pe-*` comments.
+
+    Ignores string literals (`"..."`, `b"..."`, `r#"..."#`) and block comments (`/* ... */`) so
+    unit-test fixtures inside string constants are never mistaken for active source markers.
+    """
+    n = len(text)
+    pos = 0
+    in_str = False
+    depth = 0
+    str_stack: list[int] = []
+    markers: list[tuple[str, str, int, str]] = []
+
+    while pos < n:
+        if in_str:
+            m = _STR_TOK_RE.search(text, pos)
+            if not m:
+                break
+            tok = m.group(0)
+            if tok == '"':
+                in_str = False
+            elif tok == "${":
+                str_stack.append(depth)
+                depth += 1
+                in_str = False
+            pos = m.end()
+            continue
+
+        m = _OUTER_TOK_RE.search(text, pos)
+        if not m:
+            break
+        tok = m.group(0)
+        start = m.start()
+        if tok == "//":
+            nl = text.find("\n", m.end())
+            end_pos = n if nl == -1 else nl
+            comment = text[start:end_pos].strip()
+            cm = IFDEF_COMMENT_RE.match(comment)
+            if cm:
+                line_no = text.count("\n", 0, start) + 1
+                markers.append((cm.group(1), cm.group(2), line_no, comment))
+            elif IFDEF_MALFORMED_RE.match(comment):
+                # Ignore documentation/prose comments that mention `#if pe-*` inside backticks/text.
+                if re.match(r"^//[ \t]*#(if|endif)[ \t]+pe-", comment):
+                    line_no = text.count("\n", 0, start) + 1
+                    markers.append(("malformed", comment, line_no, comment))
+            pos = end_pos
+        elif tok == "/*":
+            cdepth = 1
+            i = m.end()
+            while i < n and cdepth > 0:
+                nxt_open = text.find("/*", i)
+                nxt_close = text.find("*/", i)
+                if nxt_close == -1:
+                    i = n
+                    break
+                if nxt_open != -1 and nxt_open < nxt_close:
+                    cdepth += 1
+                    i = nxt_open + 2
+                else:
+                    cdepth -= 1
+                    i = nxt_close + 2
+            pos = i
+        elif tok == 'r#"':
+            if start > 0 and _is_ident_char(text[start - 1]):
+                in_str = True
+                pos = m.end()
+                continue
+            end_raw = text.find('"#', m.end())
+            pos = n if end_raw == -1 else end_raw + 2
+        elif tok == 'b"':
+            if start > 0 and _is_ident_char(text[start - 1]):
+                in_str = True
+                pos = m.end()
+                continue
+            i = m.end()
+            while i < n:
+                ch = text[i]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    break
+                i += 1
+            pos = i
+        elif tok == '"':
+            in_str = True
+            pos = m.end()
+        elif tok == "{":
+            depth += 1
+            pos = m.end()
+        else:
+            if depth > 0:
+                depth -= 1
+            if str_stack and str_stack[-1] == depth:
+                str_stack.pop()
+                in_str = True
+            pos = m.end()
+
+    return markers
+
+
+def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict[str, Any]]]:
+    """Return `(runtime_tags, extra_custom_player_tags, errors)` from `custom_runtime`/`custom_player`."""
+    errors: list[dict[str, Any]] = []
+    runtime_tags: set[str] = set()
+    player_tags: set[str] = set()
+
+    cr_path = root / "targets/pe/src/custom_runtime.blood"
+    if not cr_path.is_file():
+        errors.append({
+            "rule": "custom_runtime_missing",
+            "file": "targets/pe/src/custom_runtime.blood",
+            "message": "targets/pe/src/custom_runtime.blood not found",
+        })
+    else:
+        cr_text = cr_path.read_text(encoding="utf-8", errors="replace")
+        effects = _extract_const_str_array(cr_text, "OPTIONAL_RUNTIME_EFFECTS")
+        if effects is None and re.search(r"\bfn runtime_for_plugins\b", cr_text):
+            # The markers of any plugin are followed, so a name is right when such a plugin exists.
+            for manifest in sorted((root / "plugins").glob("*/package.blood")):
+                named = re.search(r'name:\s*"(pe-[A-Za-z0-9_-]+)"', manifest.read_text(encoding="utf-8", errors="replace"))
+                if named:
+                    runtime_tags.add(named.group(1))
+        elif effects is None:
+            errors.append({
+                "rule": "optional_runtime_effects_missing",
+                "file": "targets/pe/src/custom_runtime.blood",
+                "message": "could not parse `OPTIONAL_RUNTIME_EFFECTS` array in custom_runtime.blood",
+            })
+        else:
+            for eff, _ in effects:
+                runtime_tags.add(eff if eff.startswith("pe-") else f"pe-{eff}")
+        cr_clean = _strip_blood_comments_keep_strings(cr_text)
+        for m in re.finditer(r'runtime_without_effect\s*\([^,\n]+,\s*"(pe-[A-Za-z0-9_-]+)"\s*\)', cr_clean):
+            runtime_tags.add(m.group(1))
+
+    cp_path = root / "targets/pe/src/custom_player.blood"
+    if cp_path.is_file():
+        cp_clean = _strip_blood_comments_keep_strings(cp_path.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r'runtime_without_effect\s*\([^,\n]+,\s*"(pe-[A-Za-z0-9_-]+)"\s*\)', cp_clean):
+            player_tags.add(m.group(1))
+        for m in re.finditer(r'"//\s*#if\s+(pe-[A-Za-z0-9_-]+)"', cp_clean):
+            player_tags.add(m.group(1))
+
+    return runtime_tags, player_tags, errors
+
+
+def guard_custom_player_ifdef_completeness(root: Path) -> dict[str, Any]:
+    """Verify every `// #if pe-*` block in `packages/` & `targets/` is balanced and handled."""
+    violations: list[dict[str, Any]] = []
+    runtime_tags, custom_player_tags, parse_errors = _parse_handled_ifdef_tags(root)
+    violations.extend(parse_errors)
+    all_handled_tags = runtime_tags | custom_player_tags
+
+    scanned_files = 0
+    total_blocks = 0
+    tags_used: set[str] = set()
+
+    for top in ("packages", "targets"):
+        base = root / top
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.blood")):
+            scanned_files += 1
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "#if" not in text and "#endif" not in text:
+                continue
+            rel = path.relative_to(root).as_posix()
+            markers = _extract_ifdef_markers(text)
+            if not markers:
+                continue
+
+            is_player_target = (
+                rel.startswith("targets/player-desktop/")
+                or rel.startswith("targets/player-web/")
+            )
+            stack: list[tuple[str, int]] = []
+            for kind, tag, line_no, raw in markers:
+                if kind == "malformed":
+                    violations.append({
+                        "rule": "malformed_ifdef_marker",
+                        "file": rel,
+                        "line": line_no,
+                        "snippet": raw,
+                        "message": f"malformed `// #if`/`// #endif` marker `{raw}` (expected exact `// #if pe-<name>` or `// #endif pe-<name>`)",
+                    })
+                    continue
+                if kind == "if":
+                    stack.append((tag, line_no))
+                    tags_used.add(tag)
+                    total_blocks += 1
+                    if is_player_target and runtime_tags and tag not in runtime_tags:
+                        violations.append({
+                            "rule": "unhandled_player_ifdef",
+                            "file": rel,
+                            "line": line_no,
+                            "tag": tag,
+                            "snippet": raw,
+                            "message": (
+                                f"`// #if {tag}` in `{rel}` names no plugin that `targets/pe/src/custom_runtime.blood` "
+                                f"handles (custom builds will fail to prune it)"
+                            ),
+                        })
+                    elif not is_player_target and all_handled_tags and tag not in all_handled_tags:
+                        violations.append({
+                            "rule": "unhandled_package_ifdef",
+                            "file": rel,
+                            "line": line_no,
+                            "tag": tag,
+                            "snippet": raw,
+                            "message": (
+                                f"`// #if {tag}` in `{rel}` is not handled by `custom_runtime.blood` or "
+                                f"`custom_player.blood`"
+                            ),
+                        })
+                else:  # endif
+                    if not stack:
+                        violations.append({
+                            "rule": "unmatched_endif",
+                            "file": rel,
+                            "line": line_no,
+                            "tag": tag,
+                            "snippet": raw,
+                            "message": f"stray `// #endif {tag}` without matching opening `// #if {tag}`",
+                        })
+                    elif stack[-1][0] != tag:
+                        open_tag, open_line = stack[-1]
+                        violations.append({
+                            "rule": "mismatched_endif",
+                            "file": rel,
+                            "line": line_no,
+                            "tag": tag,
+                            "expected_tag": open_tag,
+                            "snippet": raw,
+                            "message": (
+                                f"mismatched `// #endif {tag}`: expected `// #endif {open_tag}` "
+                                f"(opened at line {open_line})"
+                            ),
+                        })
+                        stack.pop()
+                    else:
+                        stack.pop()
+
+            for open_tag, open_line in stack:
+                violations.append({
+                    "rule": "unclosed_ifdef",
+                    "file": rel,
+                    "line": open_line,
+                    "tag": open_tag,
+                    "message": f"unclosed `// #if {open_tag}` opened at line {open_line} (missing `// #endif {open_tag}`)",
+                })
+
+    return {
+        "guard": "9_custom_player_ifdef_completeness",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": [],
+        "stats": {
+            "scanned_files": scanned_files,
+            "blocks_checked": total_blocks,
+            "tags_used": sorted(tags_used),
+            "runtime_handled_tags": len(runtime_tags),
+            "violations": len(violations),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Guard 10: Zero-Cost Dormant Hot-Scan & ObjectRow Value-Copy Guard
+# ---------------------------------------------------------------------------
+
+def _mask_inline_test_blocks(masked: str) -> str:
+    """Replace inline `test "..." { ... }` blocks in masked source with spaces (keeping newlines)."""
+    out = list(masked)
+    for m in re.finditer(r'(?:^|\n)[ \t]*test[ \t]+"[^"\n]*"[ \t]*\{', masked):
+        open_brace = m.end() - 1
+        end = find_matching_brace(masked, open_brace)
+        for i in range(m.start(), end):
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out)
+
+
+def _find_loop_spans(body_masked: str) -> list[dict[str, Any]]:
+    """Find every `for ... { ... }`, `while ... { ... }`, and `loop { ... }` span in a masked body."""
+    loops: list[dict[str, Any]] = []
+    n = len(body_masked)
+    for m in re.finditer(r"\b(for|while|loop)\b", body_masked):
+        kw = m.group(1)
+        start = m.start()
+        i = m.end()
+        # Locate the opening `{` of the loop header (skipping nested parens/brackets).
+        pdepth = 0
+        bdepth = 0
+        open_brace = -1
+        while i < n:
+            ch = body_masked[i]
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth = max(0, pdepth - 1)
+            elif ch == "[":
+                bdepth += 1
+            elif ch == "]":
+                bdepth = max(0, bdepth - 1)
+            elif ch == "{" and pdepth == 0 and bdepth == 0:
+                open_brace = i
+                break
+            elif ch == ";" and pdepth == 0 and bdepth == 0:
+                break
+            i += 1
+        if open_brace == -1:
+            continue
+        end = find_matching_brace(body_masked, open_brace)
+        loops.append({
+            "kind": kw,
+            "start": start,
+            "header": body_masked[start:open_brace],
+            "body_open": open_brace,
+            "end": end,
+            "body": body_masked[open_brace:end],
+        })
+    return loops
+
+
+def _has_preindexed_asset_map(fn_body_masked: str, loop_start: int, loop_prefix: str) -> bool:
+    """True when `fn_body_masked[:loop_start]` pre-indexes `.assets` into a Map used in `loop_prefix`."""
+    prefix = fn_body_masked[:loop_start]
+    if ".assets" not in prefix:
+        return False
+    # Verify an asset-preindexing loop ran before this entity loop.
+    pre_loops = _find_loop_spans(prefix)
+    has_asset_loop = any(
+        ASSET_LOOP_HEADER_RE.search(lp["header"]) or ".assets." in lp["body"]
+        for lp in pre_loops
+    )
+    if not has_asset_loop:
+        return False
+    # Collect Map/SortedMap variables created in `prefix` that receive `.insert(...)` during pre-indexing.
+    map_vars: set[str] = set()
+    for mm in re.finditer(
+        r"\blet[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^=\n]+)?=[ \t]*"
+        r"(?:std\.Map|pe_codec\.SortedMap|SortedMap)\.new\b",
+        prefix,
+    ):
+        var = mm.group(1)
+        if re.search(rf"\b{re.escape(var)}\.insert\s*\(", prefix):
+            map_vars.add(var)
+    if not map_vars:
+        return False
+    # Confirm the entity loop actually consults one of those pre-indexed asset maps before parsing!
+    return any(re.search(rf"\b{re.escape(var)}\b", loop_prefix) for var in map_vars)
+
+
+def guard_no_dormant_hot_scans(
+    root: Path,
+    strict_hot_scans: bool = False,
+) -> dict[str, Any]:
+    """Catch un-pre-indexed `.settings` JSON parses in entity loops and `ObjectRow` loop value copies."""
+    violations: list[dict[str, Any]] = []
+    notes: list[str] = []
+    scanned_files = 0
+    json_parse_violations = 0
+    obj_row_hits_by_key: Counter[tuple[str, str]] = Counter()
+    obj_row_sites: list[dict[str, Any]] = []
+
+    blood_files: list[Path] = []
+    for sub in DORMANT_HOT_SCAN_ROOTS:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.blood")):
+            if p.name.endswith("_tests.blood"):
+                continue
+            blood_files.append(p)
+
+    for path in blood_files:
+        scanned_files += 1
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        has_parse = "Value.parse" in text and ".settings" in text
+        has_inst = "lists.instances[" in text or "lists.instances [" in text
+        if not has_parse and not has_inst:
+            continue
+
+        masked = _mask_inline_test_blocks(strip_blood_comments_and_strings(text))
+        lines = text.splitlines()
+        fns = extract_named_functions(text, masked, r"[A-Za-z_][A-Za-z0-9_]*")
+
+        seen_parse_lines: set[int] = set()
+        seen_row_lines: set[int] = set()
+
+        for fn in fns:
+            body_m = fn["body_masked"]
+            fn_has_parse = "Value.parse" in body_m and ".settings" in body_m
+            fn_has_inst = "lists.instances" in body_m
+            if not fn_has_parse and not fn_has_inst:
+                continue
+            loops = _find_loop_spans(body_m)
+            if not loops:
+                continue
+
+            # 10(a): `Value.parse(...settings)` inside entity/actor/instance loop without pre-indexing
+            if fn_has_parse:
+                for lp in loops:
+                    if lp["kind"] == "loop":
+                        continue
+                    hdr = lp["header"]
+                    if not ENTITY_LOOP_HEADER_RE.search(hdr) or ASSET_LOOP_HEADER_RE.search(hdr):
+                        continue
+                    # Direct `Value.parse(<expr>.settings)`
+                    for pm in VALUE_PARSE_SETTINGS_RE.finditer(lp["body"]):
+                        abs_pos = fn["body_open"] + lp["body_open"] + pm.start()
+                        line_no = text.count("\n", 0, abs_pos) + 1
+                        if line_no in seen_parse_lines:
+                            continue
+                        loop_prefix = lp["body"][:pm.start()]
+                        if _has_preindexed_asset_map(body_m, lp["start"], loop_prefix):
+                            continue
+                        seen_parse_lines.add(line_no)
+                        json_parse_violations += 1
+                        raw_line = lines[line_no - 1].strip() if line_no <= len(lines) else ""
+                        violations.append({
+                            "rule": "dormant_entity_loop_json_parse",
+                            "file": rel,
+                            "line": line_no,
+                            "fn": fn["name"],
+                            "snippet": raw_line,
+                            "message": (
+                                f"`Value.parse({pm.group(1).strip()})` called inside entity/actor/instance "
+                                f"loop in `{fn['name']}` without pre-indexing `project.assets` in O(M_assets) "
+                                f"first (see AGENTS.md Section 3 Rule 2)"
+                            ),
+                        })
+                    # Indirect `let s = <expr>.settings` then `Value.parse(s)` inside the same loop
+                    for sm in re.finditer(
+                        r"\blet[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^=\n]+)?="
+                        r"[ \t]*[^;=\n]*\.settings\b",
+                        lp["body"],
+                    ):
+                        svar = sm.group(1)
+                        tail = lp["body"][sm.end():]
+                        for pm in re.finditer(
+                            rf"\b(?:std\.json\.)?Value\.parse[ \t]*\([ \t]*{re.escape(svar)}[ \t]*\)",
+                            tail,
+                        ):
+                            abs_pos = fn["body_open"] + lp["body_open"] + sm.end() + pm.start()
+                            line_no = text.count("\n", 0, abs_pos) + 1
+                            if line_no in seen_parse_lines:
+                                continue
+                            loop_prefix = lp["body"][:sm.end() + pm.start()]
+                            if _has_preindexed_asset_map(body_m, lp["start"], loop_prefix):
+                                continue
+                            seen_parse_lines.add(line_no)
+                            json_parse_violations += 1
+                            raw_line = lines[line_no - 1].strip() if line_no <= len(lines) else ""
+                            violations.append({
+                                "rule": "dormant_entity_loop_json_parse",
+                                "file": rel,
+                                "line": line_no,
+                                "fn": fn["name"],
+                                "snippet": raw_line,
+                                "message": (
+                                    f"`Value.parse({svar})` parses `.settings` inside entity/actor/instance "
+                                    f"loop in `{fn['name']}` without pre-indexing `project.assets` in O(M_assets) "
+                                    f"first (see AGENTS.md Section 3 Rule 2)"
+                                ),
+                            })
+
+            # 10(b): By-value `ObjectRow` copy (`let <id> = ...lists.instances[...]` without `: view`) in loops
+            if fn_has_inst:
+                for lp in loops:
+                    for rm in OBJECT_ROW_LOOP_COPY_RE.finditer(lp["body"]):
+                        lhs = rm.group(1)
+                        annot = (rm.group(2) or "").strip()
+                        rhs = rm.group(3).strip()
+                        if annot.startswith("view "):
+                            continue
+                        if ".." in rhs:
+                            continue
+                        abs_pos = fn["body_open"] + lp["body_open"] + rm.start()
+                        line_no = text.count("\n", 0, abs_pos) + 1
+                        if line_no in seen_row_lines:
+                            continue
+                        seen_row_lines.add(line_no)
+                        raw_line = lines[line_no - 1].strip() if line_no <= len(lines) else ""
+                        key = (rel, fn["name"])
+                        obj_row_hits_by_key[key] += 1
+                        obj_row_sites.append({
+                            "file": rel,
+                            "line": line_no,
+                            "fn": fn["name"],
+                            "lhs": lhs,
+                            "rhs": rhs,
+                            "snippet": raw_line,
+                        })
+
+    if strict_hot_scans:
+        for s in obj_row_sites:
+            violations.append({
+                "rule": "object_row_loop_value_copy",
+                "file": s["file"],
+                "line": s["line"],
+                "fn": s["fn"],
+                "snippet": s["snippet"],
+                "message": (
+                    f"by-value 192 B `ObjectRow` copy `let {s['lhs']} = {s['rhs']}` inside loop in "
+                    f"`{s['fn']}`; borrow with `let {s['lhs']}: view ObjectRow = {s['rhs']}` "
+                    f"(AGENTS.md Section 3 Rule 4)"
+                ),
+            })
+    else:
+        seen_per_key: Counter[tuple[str, str]] = Counter()
+        for s in obj_row_sites:
+            key = (s["file"], s["fn"])
+            seen_per_key[key] += 1
+            cap = LEGACY_OBJECT_ROW_LOOP_COPIES.get(key, 0)
+            if seen_per_key[key] > cap:
+                violations.append({
+                    "rule": "object_row_loop_value_copy",
+                    "file": s["file"],
+                    "line": s["line"],
+                    "fn": s["fn"],
+                    "snippet": s["snippet"],
+                    "message": (
+                        f"NEW by-value 192 B `ObjectRow` copy `let {s['lhs']} = {s['rhs']}` inside loop "
+                        f"in `{s['fn']}` (baseline={cap}, got={obj_row_hits_by_key[key]}); borrow with "
+                        f"`let {s['lhs']}: view ObjectRow = {s['rhs']}` (AGENTS.md Section 3 Rule 4)"
+                    ),
+                })
+        legacy_cap = sum(LEGACY_OBJECT_ROW_LOOP_COPIES.values())
+        real_repo_has_legacy_files = all((root / f).is_file() for f, _ in LEGACY_OBJECT_ROW_LOOP_COPIES)
+        if real_repo_has_legacy_files and len(obj_row_sites) < legacy_cap and not violations:
+            notes.append(
+                f"object_row_loop_copy improved: {len(obj_row_sites)}/{legacy_cap} "
+                f"(tighten LEGACY_OBJECT_ROW_LOOP_COPIES in scripts/check-perf-guards.py)"
+            )
+
+    return {
+        "guard": "10_no_dormant_hot_scans",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": notes,
+        "stats": {
+            "scanned_files": scanned_files,
+            "json_parse_violations": json_parse_violations,
+            "object_row_loop_copies": len(obj_row_sites),
+            "object_row_loop_copies_cap": 0 if strict_hot_scans else sum(LEGACY_OBJECT_ROW_LOOP_COPIES.values()),
+            "violations": len(violations),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fail-First Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
@@ -1497,25 +2521,73 @@ def _write_tree(base: Path, files: dict[str, str]) -> None:
 
 
 def _clean_synthetic_repo() -> dict[str, str]:
-    """Minimal clean synthetic workspace where all 5 guards pass 100%."""
+    """Minimal clean synthetic workspace where all 10 guards pass 100%."""
     return {
         "blood-lint.json": json.dumps({"allow": ["silent_catch", "clone_in_loop"]}, indent=2),
+        "plugins/destruction/package.blood": """
+Package {
+    name: "pe-destruction"
+    caps: []
+    deps: [Dep { name: "world", caps: [] }]
+}
+""",
         "plugins/destruction/src/world_plugin.blood": """
 namespace pe_destruction
 pub struct SimState { pub n: u64 }
 priv fn fmt_msg(x: str) -> str { "label=${x.replace("a", "b")}" }
 impl world.PluginServices for SimState {}
 """,
+        "plugins/audio/package.blood": """
+Package {
+    name: "pe-audio"
+    caps: []
+    deps: [Dep { name: "world", caps: [] }]
+}
+""",
         "plugins/audio/src/world_plugin.blood": """
 namespace pe_audio
 pub struct SimState { pub n: u64 }
 pub fn SimState.duplicate(s: SimState) -> SimState { SimState { n: s.n } }
+""",
+        "packages/world/package.blood": """
+Package {
+    name: "world"
+    caps: []
+    deps: [Dep { name: "pe-math", caps: [] }]
+}
+""",
+        "packages/pe-stock/package.blood": """
+Package {
+    name: "pe-stock"
+    caps: []
+    deps: [Dep { name: "pe-audio", caps: [] }]
+}
 """,
         "packages/pe-stock/src/plugins.blood": """
 namespace pe_stock
 pub struct DesktopPluginSlots {
     pub destruction: Option<std.Cow<pe_destruction.SimState>>
     pub audio: Option<std.Cow<pe_audio.SimState>>
+}
+""",
+        "targets/player-desktop/package.blood": """
+Package {
+    name: "player-desktop"
+    caps: []
+    deps: [
+        Dep { name: "world", caps: [] }
+        Dep { name: "render", caps: [] }
+    ]
+}
+""",
+        "targets/player-web/package.blood": """
+Package {
+    name: "player-web"
+    caps: []
+    deps: [
+        Dep { name: "world", caps: [] }
+        Dep { name: "render", caps: [] }
+    ]
 }
 """,
         "targets/player-web/src/web_plugins.blood": """
@@ -1532,6 +2604,22 @@ pub struct PeWorldPluginSlots {
     pub audio: Option<std.Cow<pe_audio.SimState>>
 }
 """,
+        "targets/pe/src/custom_player.blood": """
+namespace pe
+priv const PLAYER_NEEDS: [str; 2] = ["pe.ffi.sdl3", "pe.ffi.wgpu"]
+priv fn strip_stage(source: str) -> str {
+    if source.contains("// #if pe-cloth") { return runtime_without_effect(source, "pe-cloth") }
+    source
+}
+""",
+        "targets/pe/src/custom_player_web.blood": """
+namespace pe
+priv const WEB_PLAYER_NEEDS: [str; 2] = ["world", "render"]
+""",
+        "targets/pe/src/custom_runtime.blood": """
+namespace pe
+priv const OPTIONAL_RUNTIME_EFFECTS: [str; 3] = ["vfx", "cloth", "cinema"]
+""",
         "targets/pe/src/custom_player_text.blood": """
 namespace pe
 fn linked_set_for(ns: str) -> str { "    p@I: Option<std.Cow<@N.SimState>>\\n" }
@@ -1539,6 +2627,9 @@ fn linked_set_for(ns: str) -> str { "    p@I: Option<std.Cow<@N.SimState>>\\n" }
         "targets/player-desktop/src/preview_worker.blood": """
 namespace pe_player_desktop
 priv fn render_motion(prior: Option<std.Box<PweFilmPrevious>>) {
+    // #if pe-vfx
+    let _v = 1u32
+    // #endif pe-vfx
     if prior is .Some(boxed) {
         // Safe two-step view idiom from 96e448fee:
         let held = boxed.view_of()
@@ -1551,7 +2642,7 @@ priv fn render_motion(prior: Option<std.Box<PweFilmPrevious>>) {
 
 
 def run_self_tests(as_json: bool = False) -> int:
-    """Run synthetic fail-first tests proving all 5 guards catch injected faults."""
+    """Run synthetic fail-first tests proving all 10 guards catch injected faults."""
     cases: list[dict[str, Any]] = []
 
     def check(name: str, condition: bool, detail: str = "") -> None:
@@ -1560,7 +2651,7 @@ def run_self_tests(as_json: bool = False) -> int:
     with tempfile.TemporaryDirectory(prefix="pe-perf-guards-selftest-") as tmp:
         tmp_root = Path(tmp)
 
-        # 0. Clean baseline passes Guards 2, 3, 4, 5 + clean Lint JSON passes Guard 1
+        # 0. Clean baseline passes Guards 1-10
         clean_dir = tmp_root / "clean"
         _write_tree(clean_dir, _clean_synthetic_repo())
         clean_lint = {
@@ -1578,12 +2669,20 @@ def run_self_tests(as_json: bool = False) -> int:
         r4_ok = guard_shared_plugin_states(clean_dir)
         r5_ok = guard_blood_lint_config(clean_dir)
         r6_ok = guard_temp_view_index_projection(clean_dir)
+        r7_ok = guard_core_plugin_dependency_hygiene(clean_dir)
+        r8_ok = guard_player_manifest_purity(clean_dir)
+        r9_ok = guard_custom_player_ifdef_completeness(clean_dir)
+        r10_ok = guard_no_dormant_hot_scans(clean_dir)
         check("baseline_clean_g1_allows_96B_in_targets", r1_ok["ok"], str(r1_ok["violations"]))
         check("baseline_clean_g2_allows_two_step_view", r2_ok["ok"], str(r2_ok["violations"]))
         check("baseline_clean_g3_allows_direct_copy", r3_ok["ok"], str(r3_ok["violations"]))
         check("baseline_clean_g4_allows_wired_pluginsets", r4_ok["ok"], str(r4_ok["violations"]))
         check("baseline_clean_g5_allows_clean_lint_cfg", r5_ok["ok"], str(r5_ok["violations"]))
         check("baseline_clean_g6_allows_bound_view", r6_ok["ok"], str(r6_ok["violations"]))
+        check("baseline_clean_g7_allows_clean_core_deps", r7_ok["ok"], str(r7_ok["violations"]))
+        check("baseline_clean_g8_allows_clean_player_manifests", r8_ok["ok"], str(r8_ok["violations"]))
+        check("baseline_clean_g9_allows_balanced_handled_ifdefs", r9_ok["ok"], str(r9_ok["violations"]))
+        check("baseline_clean_g10_allows_clean_hot_scans", r10_ok["ok"], str(r10_ok["violations"]))
 
         # 1d. Guard 1 catches temp_view_clone findings emitted by venom-v14+
         lint_tvc = {
@@ -1877,6 +2976,250 @@ priv fn shape(f: Fonts, fi: u64) -> u64 {
         r6_clean = guard_temp_view_index_projection(g6_ok)
         check("g6_ignores_bound_view_scalar_methods_and_comments", r6_clean["ok"], str(r6_clean["violations"]))
 
+        # 7a. Guard 7 catches a new core->plugin dependency in packages/*
+        g7_bad = tmp_root / "g7_bad"
+        files = _clean_synthetic_repo()
+        files["packages/render/package.blood"] = """
+Package {
+    name: "render"
+    caps: []
+    deps: [
+        Dep { name: "world", caps: [] }
+        Dep { name: "pe-destruction", caps: [] }
+    ]
+}
+"""
+        _write_tree(g7_bad, files)
+        r7_bad = guard_core_plugin_dependency_hygiene(g7_bad)
+        check(
+            "g7_catches_new_core_to_plugin_dep",
+            not r7_bad["ok"] and any(v["rule"] == "core_depends_on_plugin" and v["plugin"] == "pe-destruction" for v in r7_bad["violations"]),
+            str(r7_bad["violations"]),
+        )
+
+        # 7b. Guard 7 allows the 3 frozen Wave B1 legacy deps and emits tighten notes when removed
+        # 7b. Guard 7 rejects re-introduced sound -> pe-audio (Wave B1 tightened ratchet to 0/0)
+        g7_leg = tmp_root / "g7_legacy"
+        files = _clean_synthetic_repo()
+        files["packages/sound/package.blood"] = """
+Package {
+    name: "sound"
+    caps: []
+    deps: [
+        // Dep { name: "pe-destruction", caps: [] }
+        Dep { name: "pe-audio", caps: [] }
+    ]
+}
+"""
+        _write_tree(g7_leg, files)
+        r7_leg = guard_core_plugin_dependency_hygiene(g7_leg)
+        check("g7_rejects_reintroduced_sound_audio_and_ignores_comments", (not r7_leg["ok"]) and len(r7_leg["violations"]) == 1, str(r7_leg))
+
+        # 7c. Guard 7 passes clean sound -> pe-plugin with 0/0 legacy cap
+        g7_tight = tmp_root / "g7_tighten"
+        files = _clean_synthetic_repo()
+        files["packages/sound/package.blood"] = """
+Package {
+    name: "sound"
+    caps: []
+    deps: [
+        // Dep { name: "pe-destruction", caps: [] }
+        Dep { name: "pe-plugin", caps: [] }
+    ]
+}
+"""
+        _write_tree(g7_tight, files)
+        r7_tight = guard_core_plugin_dependency_hygiene(g7_tight)
+        check(
+            "g7_passes_clean_core_with_zero_legacy_cap",
+            r7_tight["ok"] and r7_tight["stats"]["legacy_present"] == 0 and r7_tight["stats"]["legacy_cap"] == 0,
+            str(r7_tight),
+        )
+
+        # 8a. Guard 8 catches `pe.ffi.codecs` re-entering player-desktop OR PLAYER_NEEDS
+        g8_codecs = tmp_root / "g8_codecs"
+        files = _clean_synthetic_repo()
+        files["targets/player-desktop/package.blood"] = """
+Package {
+    name: "player-desktop"
+    deps: [Dep { name: "pe.ffi.codecs", allow_ffi: true }]
+}
+"""
+        files["targets/pe/src/custom_player.blood"] = """
+namespace pe
+priv const PLAYER_NEEDS: [str; 2] = ["pe.ffi.sdl3", "pe.ffi.codecs"]
+"""
+        _write_tree(g8_codecs, files)
+        r8_codecs = guard_player_manifest_purity(g8_codecs)
+        check(
+            "g8_catches_pe_ffi_codecs_in_desktop_and_needs",
+            not r8_codecs["ok"] and r8_codecs["stats"]["codecs_hits"] == 2,
+            str(r8_codecs["violations"]),
+        )
+
+        # 8b. Guard 8 catches new author-only plugin leak in player-web and WEB_PLAYER_NEEDS
+        g8_author = tmp_root / "g8_author"
+        files = _clean_synthetic_repo()
+        files["targets/player-web/package.blood"] = """
+Package {
+    name: "player-web"
+    deps: [Dep { name: "pe-importers", caps: [] }]
+}
+"""
+        files["targets/pe/src/custom_player_web.blood"] = """
+namespace pe
+priv const WEB_PLAYER_NEEDS: [str; 2] = ["world", "pe-modeler"]
+"""
+        _write_tree(g8_author, files)
+        r8_author = guard_player_manifest_purity(g8_author)
+        leaked = {v.get("dep") for v in r8_author["violations"] if v["rule"] == "player_author_plugin_leak"}
+        check("g8_catches_author_plugin_leaks", not r8_author["ok"] and leaked == {"pe-importers", "pe-modeler"}, str(r8_author["violations"]))
+
+        # 9a. Guard 9 catches unclosed, mismatched, and stray `// #if pe-*` markers
+        g9_unbal = tmp_root / "g9_unbalanced"
+        files = _clean_synthetic_repo()
+        files["targets/player-web/src/web_effects.blood"] = """
+namespace pe_player_web
+fn f() {
+    // #endif pe-vfx
+    // #if pe-vfx
+    let a = 1u32
+    // #endif pe-cinema
+    // #if pe-vfx
+    let b = 2u32
+}
+"""
+        _write_tree(g9_unbal, files)
+        r9_unbal = guard_custom_player_ifdef_completeness(g9_unbal)
+        r9_rules = {v["rule"] for v in r9_unbal["violations"]}
+        check(
+            "g9_catches_stray_mismatched_and_unclosed_ifdef",
+            not r9_unbal["ok"] and {"unmatched_endif", "mismatched_endif", "unclosed_ifdef"}.issubset(r9_rules),
+            str(r9_unbal["violations"]),
+        )
+
+        # 9b. Guard 9 catches `// #if pe-<unknown>` in player-desktop/player-web not in OPTIONAL_RUNTIME_EFFECTS
+        g9_unhandled = tmp_root / "g9_unhandled"
+        files = _clean_synthetic_repo()
+        files["targets/player-desktop/src/desktop_effects.blood"] = """
+namespace pe_player_desktop
+fn f() {
+    // #if pe-mystery
+    let x = 1u32
+    // #endif pe-mystery
+}
+"""
+        _write_tree(g9_unhandled, files)
+        r9_unh = guard_custom_player_ifdef_completeness(g9_unhandled)
+        check(
+            "g9_catches_unhandled_player_ifdef",
+            not r9_unh["ok"] and any(v["rule"] == "unhandled_player_ifdef" and v.get("tag") == "pe-mystery" for v in r9_unh["violations"]),
+            str(r9_unh["violations"]),
+        )
+
+        # Without a list the plugins themselves say which names there are
+        g9_general = tmp_root / "g9_general"
+        files["targets/pe/src/custom_runtime.blood"] = "namespace pe\nfn runtime_for_plugins(source: str) -> str { source }\n"
+        files["plugins/vfx/package.blood"] = 'Package { name: "pe-vfx" }\n'
+        _write_tree(g9_general, files)
+        r9_gen = guard_custom_player_ifdef_completeness(g9_general)
+        check(
+            "g9_follows_the_plugins_without_a_list",
+            [v.get("tag") for v in r9_gen["violations"]] == ["pe-mystery"],
+            str(r9_gen["violations"]),
+        )
+
+        # 9c. Guard 9 ignores `// #if pe-*` inside raw string literals (test fixtures)
+        g9_str = tmp_root / "g9_string_fixture"
+        files = _clean_synthetic_repo()
+        files["targets/pe/src/custom_runtime.blood"] += '\npriv const SAMPLE: str = r#"// #if pe-unclosed-in-string"#\n'
+        _write_tree(g9_str, files)
+        r9_str = guard_custom_player_ifdef_completeness(g9_str)
+        check("g9_ignores_ifdef_inside_raw_strings", r9_str["ok"], str(r9_str["violations"]))
+
+        # 10a. Guard 10 catches direct & indirect un-pre-indexed `std.json.Value.parse(.settings)` in entity loops
+        g10_json = tmp_root / "g10_json"
+        files = _clean_synthetic_repo()
+        files["packages/pe-stage/src/bad_open.blood"] = """
+namespace pe_stage
+priv fn scan_entities(project: world.Project) {
+    for ei in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[ei]
+        if project.assets.get_view("m") is .Some(asset) {
+            if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                let _ = v
+            }
+            let raw = asset.settings
+            let _ = try std.json.Value.parse(raw)
+        }
+    }
+}
+"""
+        _write_tree(g10_json, files)
+        r10_json = guard_no_dormant_hot_scans(g10_json)
+        check(
+            "g10_catches_unindexed_settings_json_parse_in_entity_loop",
+            not r10_json["ok"] and r10_json["stats"]["json_parse_violations"] == 2,
+            str(r10_json["violations"]),
+        )
+
+        # 10b. Guard 10 allows pre-indexed asset map before entity loop (like discover_authored_hair_groom)
+        g10_pre = tmp_root / "g10_preindexed"
+        files = _clean_synthetic_repo()
+        files["packages/pe-stage/src/good_open.blood"] = """
+namespace pe_stage
+priv fn scan_entities(project: world.Project) {
+    let hair_assets = std.Map.new<str, u64>()
+    let akeys = project.assets.keys_view()
+    for ai in 0u64..akeys.len() {
+        if project.assets.val_at_view(ai) is .Some(asset) {
+            if (try std.json.Value.parse(asset.settings)) is .Ok(_) {
+                let _ = hair_assets.insert(akeys[ai].clone(), ai)
+            }
+        }
+    }
+    for ei in 0u64..project.scene.entities.len() {
+        if hair_assets.lookup("m") is .Some(ai) {
+            if project.assets.val_at_view(ai) is .Some(asset) {
+                let _ = try std.json.Value.parse(asset.settings)
+            }
+        }
+    }
+}
+"""
+        _write_tree(g10_pre, files)
+        r10_pre = guard_no_dormant_hot_scans(g10_pre)
+        check("g10_allows_preindexed_asset_settings_parse", r10_pre["ok"], str(r10_pre["violations"]))
+
+        # 10c. Guard 10 catches by-value `ObjectRow` copy in loops, allows `: view ObjectRow` and inline tests
+        g10_row = tmp_root / "g10_row"
+        files = _clean_synthetic_repo()
+        files["packages/render/src/bad_rows.blood"] = """
+namespace pe_render
+priv fn hot_pass(t: Painter) {
+    for i in 0u64..t.scene[0u64].lists.instances.len() {
+        let row = t.scene[0u64].lists.instances[i]
+        let ok: view ObjectRow = t.scene[0u64].lists.instances[i]
+        let _ = (row, ok)
+    }
+}
+test "inline test ignored" {
+    for i in 0u64..t.scene[0u64].lists.instances.len() {
+        let row = t.scene[0u64].lists.instances[i]
+        let _ = row
+    }
+}
+"""
+        _write_tree(g10_row, files)
+        r10_row = guard_no_dormant_hot_scans(g10_row)
+        check(
+            "g10_catches_object_row_copy_in_loop_and_ignores_view_and_tests",
+            not r10_row["ok"]
+            and len(r10_row["violations"]) == 1
+            and r10_row["violations"][0]["rule"] == "object_row_loop_value_copy",
+            str(r10_row["violations"]),
+        )
+
     passed = sum(1 for c in cases if c["ok"])
     failed = len(cases) - passed
     if as_json:
@@ -1934,6 +3277,34 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
                 f"sites={stats.get('total_sites', 0)}/{stats.get('cap', 0)}, "
                 f"violations={stats.get('violations', 0)}"
             )
+        elif guard == "7_core_plugin_dependency_hygiene":
+            summary = (
+                f"packages={stats.get('packages_scanned', 0)}, "
+                f"plugins={stats.get('plugin_packages_known', 0)}, "
+                f"legacy={stats.get('legacy_present', 0)}/{stats.get('legacy_cap', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
+        elif guard == "8_player_manifest_purity":
+            summary = (
+                f"checked={stats.get('manifests_checked', 0)}, "
+                f"codecs={stats.get('codecs_hits', 0)}/0, "
+                f"legacy_author={stats.get('legacy_author_present', 0)}/{stats.get('legacy_author_cap', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
+        elif guard == "9_custom_player_ifdef_completeness":
+            summary = (
+                f"scanned={stats.get('scanned_files', 0)} files, "
+                f"blocks={stats.get('blocks_checked', 0)}, "
+                f"tags={len(stats.get('tags_used', []))}/{stats.get('runtime_handled_tags', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
+        elif guard == "10_no_dormant_hot_scans":
+            summary = (
+                f"scanned={stats.get('scanned_files', 0)} files, "
+                f"json_in_loop={stats.get('json_parse_violations', 0)}/0, "
+                f"object_row_copies={stats.get('object_row_loop_copies', 0)}/{stats.get('object_row_loop_copies_cap', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
         else:
             summary = str(stats)
         print(f"[{status}] {guard}: {summary}")
@@ -1981,7 +3352,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run fail-first synthetic fault-injection tests for all 5 guards and exit",
+        help="Run fail-first synthetic fault-injection tests for all 10 guards and exit",
     )
     args = parser.parse_args(argv)
 
@@ -2015,6 +3386,15 @@ def main(argv: list[str] | None = None) -> int:
         guard_temp_view_index_projection(
             root,
             strict_temp_view=args.strict_temp_view or args.strict_workspace_lint,
+        )
+    )
+    results.append(guard_core_plugin_dependency_hygiene(root))
+    results.append(guard_player_manifest_purity(root))
+    results.append(guard_custom_player_ifdef_completeness(root))
+    results.append(
+        guard_no_dormant_hot_scans(
+            root,
+            strict_hot_scans=args.strict_workspace_lint,
         )
     )
 

@@ -100,6 +100,10 @@ pub struct AnimationState {
     pub ue6: Option<std.Cow<Ue6CharacterRuntime>> = .None
     pub ue6_meta: Option<std.Cow<Ue6CharMeta>> = .None
 
+    // Wave W14-1 runtime (Motion Warping, Pose Warping & Control Rig / Multi-Effector FBIK).
+    // Defaults to `.None` -> strictly 0 bytes, 0 heap allocs, and O(1) CPU when dormant!
+    pub w14: Option<std.Cow<W14AnimationRuntime>> = .None
+
     // Compiler-checked `@world_coord` floating-origin anchor
     pub anchor: AnimWorldAnchor
 }
@@ -154,6 +158,7 @@ pub fn AnimationState.default() -> AnimationState {
         dq_palettes: pe_codec.SortedMap.new<std.Cow<ActorDqPalette>>(),
         ue6: .None,
         ue6_meta: .None,
+        w14: .None,
         anchor: AnimWorldAnchor.zero(),
     }
 }
@@ -345,6 +350,27 @@ pub fn AnimationState.component_members(s: AnimationState, component: str) -> Ve
         }
         return Vec.new<str>()
     }
+    if short == "MotionWarp" || short == "motionWarp" {
+        if s.w14 is .Some(wc) {
+            let rt: view W14AnimationRuntime = wc.view()
+            return rt.motion_warps.keys_cloned()
+        }
+        return Vec.new<str>()
+    }
+    if short == "PoseWarp" || short == "poseWarp" {
+        if s.w14 is .Some(wc) {
+            let rt: view W14AnimationRuntime = wc.view()
+            return rt.pose_warps.keys_cloned()
+        }
+        return Vec.new<str>()
+    }
+    if short == "ControlRig" || short == "controlRig" {
+        if s.w14 is .Some(wc) {
+            let rt: view W14AnimationRuntime = wc.view()
+            return rt.control_rigs.keys_cloned()
+        }
+        return Vec.new<str>()
+    }
     fail anim_err("unknown character-animation component ${component}")
 }
 
@@ -494,6 +520,10 @@ pub fn AnimationState.shift(mut s: AnimationState, delta: [f32; 3]) {
     }
     // UE6 world-space DQ palettes, retarget pins & outputs (zero-cost no-op when empty)
     ue6_shift_frame(mut s.dq_palettes, mut s.retarget_bindings, mut s.retarget_outputs, delta)
+    // Wave W14-1 world-space motion warp targets (strictly O(1) no-op when dormant)
+    if s.w14 is .Some(_) {
+        s.shift_w14_runtime(delta)
+    }
 }
 
 // ============================================================================
@@ -586,6 +616,9 @@ pub fn AnimationState.animation_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
         tick, s.retargeters, s.retarget_bindings, s.postures, physics, poses,
         mut s.pose_cache, mut s.retarget_outputs,
     )
+    if s.w14 is .Some(_) {
+        s.step_w14_runtime_api<T, P, S>(tick, dt, physics, terrain, poses)
+    }
     if !s.attention_plans.is_empty() || !s.attentions.is_empty() || !s.attention_members.is_empty() {
         attention_update_api<T, P, S>(
             tick, seed, false, mut s.attention_plans, mut s.attentions,
@@ -611,6 +644,9 @@ pub fn AnimationState.animation_world(
     mut poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
     s.animation_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(tick, dt, seed, physics, terrain, poses)?
+    if s.w14 is .Some(_) {
+        w14_sync_motion_warp_presentation(s.w14, mut poses)
+    }
     s.step_ue6_runtime(tick)
     if s.config.write_presentation {
         bindings_sync_presentation(s.rigs, s.postures, s.dialogues, mut poses)
@@ -1193,6 +1229,237 @@ pub fn AnimationState.set_ml_deformer_bone_rotations(
         let _ = own[0u64].ml_local_rots.insert(actor.clone(), move rots)
         s.ue6_meta = .Some(move mc)
     }
+}
+
+// ============================================================================
+// Live Mounted Wave W14-1 Runtime (Motion Warping, Pose Warping & Control Rig)
+// Strictly 0 bytes, 0 heap allocs & O(1) CPU when dormant (`s.w14 is .None`)!
+// ============================================================================
+
+priv fn AnimationState.ensure_w14_runtime(mut s: AnimationState) {
+    if s.w14 is .None {
+        s.w14 = .Some(std.Cow.new(W14AnimationRuntime.new()))
+    }
+}
+
+priv fn AnimationState.prune_empty_w14(mut s: AnimationState) {
+    let drop_w14 = match s.w14 {
+        .Some(wc) => wc.view().is_empty()
+        .None => false
+    }
+    if drop_w14 { s.w14 = .None }
+}
+
+/// Strictly O(1) dormancy check for Wave W14-1 Motion Warping / Pose Warping / Control Rig.
+@deterministic
+pub fn AnimationState.has_live_w14_runtime(s: AnimationState) -> bool {
+    match s.w14 {
+        .Some(wc) => !wc.view().is_empty()
+        .None => false
+    }
+}
+
+/// Steps all opted-in W14 actors deterministically. Strictly 0 allocs & O(1) when dormant!
+@deterministic
+pub fn AnimationState.step_w14_runtime_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut s: AnimationState,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+) {
+    if s.w14 is .None { return }
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().has_enabled_work() {
+            let own = wc.edit()
+            own[0u64].step_chained_api<T, P, S>(tick, dt, s.postures, physics, terrain, poses, mut s.pose_cache)
+        }
+        s.w14 = .Some(move wc)
+    }
+}
+
+@deterministic
+pub fn AnimationState.shift_w14_runtime(mut s: AnimationState, delta: [f32; 3]) {
+    if s.w14 is .None { return }
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if !wc.view().motion_warps.is_empty() {
+            let own = wc.edit()
+            own[0u64].shift_frame(delta)
+        }
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Mounts or replaces a `MotionWarpTrack` on `actor`.
+pub fn AnimationState.attach_motion_warp(mut s: AnimationState, actor: str, move track: MotionWarpTrack) {
+    s.ensure_w14_runtime()
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].motion_warps.insert(actor.clone(), move track)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Adds or updates a named sync point (`WarpTarget`) on `actor`'s `MotionWarpTrack`.
+pub fn AnimationState.set_motion_warp_target(mut s: AnimationState, actor: str, move target: WarpTarget) -> bool {
+    if s.w14 is .None { return false }
+    let ok = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().motion_warps.index_of(actor) is .Some(idx) {
+            let own = wc.edit()
+            own[0u64].motion_warps.with_val_mut_arg(idx, move target, |mut tr: MotionWarpTrack, move tg: WarpTarget| {
+                tr.add_or_update_target(move tg)
+            })
+            ok = true
+        }
+        s.w14 = .Some(move wc)
+    }
+    ok
+}
+
+/// Detaches `actor`'s `MotionWarpTrack` (pruning `s.w14` back to `.None` when empty).
+pub fn AnimationState.detach_motion_warp(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().motion_warps.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].motion_warps.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Reads a view of `actor`'s last `MotionWarpOutput` (if attached).
+@deterministic
+pub fn AnimationState.actor_motion_warp_output(s: AnimationState, actor: str) -> Option<MotionWarpOutput> {
+    let .Some(wc) = s.w14 else { return .None }
+    let rt: view W14AnimationRuntime = wc.view()
+    let .Some(tr) = rt.motion_warps.get_view(actor) else { return .None }
+    .Some(tr.last_output.clone_out())
+}
+
+/// Mounts or replaces a `PoseWarpActorState` (Orientation + Stride + Slope Warping) on `actor`.
+pub fn AnimationState.attach_pose_warp(mut s: AnimationState, actor: str, move pw: PoseWarpActorState) {
+    s.ensure_w14_runtime()
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].pose_warps.insert(actor.clone(), move pw)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Updates live locomotion parameters on `actor`'s `PoseWarpActorState`.
+@deterministic
+pub fn AnimationState.set_pose_warp_inputs(
+    mut s: AnimationState,
+    actor: str,
+    locomotion_angle_rad: f32,
+    actual_speed: f32,
+    authored_clip_speed: f32,
+    stride_dir: [f32; 3],
+) -> bool {
+    if s.w14 is .None { return false }
+    let ok = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().pose_warps.index_of(actor) is .Some(idx) {
+            let own = wc.edit()
+            own[0u64].pose_warps.with_val_mut(idx, |mut pw: PoseWarpActorState| {
+                pw.locomotion_angle_rad = locomotion_angle_rad
+                pw.actual_speed = actual_speed
+                pw.authored_clip_speed = authored_clip_speed
+                pw.stride_dir = stride_dir
+            })
+            ok = true
+        }
+        s.w14 = .Some(move wc)
+    }
+    ok
+}
+
+/// Detaches `actor`'s `PoseWarpActorState`.
+pub fn AnimationState.detach_pose_warp(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().pose_warps.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].pose_warps.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Mounts or replaces a declarative `ControlRigGraph` on `actor`.
+pub fn AnimationState.attach_control_rig(
+    mut s: AnimationState,
+    actor: str,
+    move graph: ControlRigGraph,
+    apply_to_pose_cache: bool,
+) {
+    s.ensure_w14_runtime()
+    let st = ActorControlRigState.new(move graph, apply_to_pose_cache)
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        let _ = own[0u64].control_rigs.insert(actor.clone(), move st)
+        s.w14 = .Some(move wc)
+    }
+}
+
+/// Detaches `actor`'s `ControlRigGraph`.
+pub fn AnimationState.detach_control_rig(mut s: AnimationState, actor: str) -> bool {
+    if s.w14 is .None { return false }
+    let removed = false
+    if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if wc.view().control_rigs.index_of(actor).is_some() {
+            let own = wc.edit()
+            removed = own[0u64].control_rigs.remove(actor).is_some()
+        }
+        s.w14 = .Some(move wc)
+    }
+    s.prune_empty_w14()
+    removed
+}
+
+/// Reads a cloned copy of `actor`'s latest Control Rig solved `RigPose` (if attached).
+@deterministic
+pub fn AnimationState.actor_control_rig_pose(s: AnimationState, actor: str) -> Option<RigPose> {
+    let .Some(wc) = s.w14 else { return .None }
+    let rt: view W14AnimationRuntime = wc.view()
+    let .Some(cr) = rt.control_rigs.get_view(actor) else { return .None }
+    .Some(cr.state.solved_pose.clone_pose())
+}
+
+priv fn has_w14_runtime(s: AnimationState) -> bool {
+    match s.w14 {
+        .Some(wc) => !wc.view().is_empty()
+        .None => false
+    }
+}
+
+priv fn encode_w14_trailer(s: AnimationState, mut w: BinWriter) {
+    let .Some(wc) = s.w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    if rt.is_empty() { return }
+    let payload = rt.encode_snapshot()
+    w.bytes(payload.view_of())
+    w.u32(payload.len().to_u32())
+    w.u32(W14_FOOTER_MAGIC)
 }
 
 // ============================================================================
@@ -2157,6 +2424,33 @@ pub fn AnimationState.script_query_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>
             }
             return "null"
         }
+        if short_c == "MotionWarp" || short_c == "motionWarp" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.motion_warps.get_view(entity) is .Some(tr) {
+                    return tr.to_json_str()
+                }
+            }
+            return "null"
+        }
+        if short_c == "PoseWarp" || short_c == "poseWarp" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.pose_warps.get_view(entity) is .Some(pw) {
+                    return pw.to_json_str()
+                }
+            }
+            return "null"
+        }
+        if short_c == "ControlRig" || short_c == "controlRig" {
+            if s.w14 is .Some(wc) {
+                let rt: view W14AnimationRuntime = wc.view()
+                if rt.control_rigs.get_view(entity) is .Some(cr) {
+                    return cr.to_json_str()
+                }
+            }
+            return "null"
+        }
         return match s.read_component_json(entity, comp)? {
             .Some(j) => move j
             .None => "null"
@@ -2382,6 +2676,82 @@ pub fn AnimationState.script_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesAp
             }
             return "{\"accepted\":true}"
         }
+        if short_c == "MotionWarp" || short_c == "motionWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "MotionWarp.detach")? {
+                let _ = s.detach_motion_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<MotionWarpTrack> = match s.w14 {
+                .Some(wc) => match wc.view().motion_warps.get_view(entity) {
+                    .Some(tr) => .Some(tr.clone_track())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let tr = match move existing {
+                .Some(t) => move t
+                .None => {
+                    let ap = match actor_pose_api<T, P, S>(entity, physics, poses) {
+                        .Some(p) => p
+                        .None => ActorPose.identity()
+                    }
+                    MotionWarpTrack.new(ap.translation.to_array(), ap.rotation.to_array(), 1.0f32)
+                }
+            }
+            tr.apply_json_patch(patch)?
+            s.attach_motion_warp(entity, move tr)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "PoseWarp" || short_c == "poseWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "PoseWarp.detach")? {
+                let _ = s.detach_pose_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<PoseWarpActorState> = match s.w14 {
+                .Some(wc) => match wc.view().pose_warps.get_view(entity) {
+                    .Some(pw) => .Some(pw.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let pw = match move existing {
+                .Some(p) => move p
+                .None => {
+                    let p = PoseWarpActorState.humanoid_22()
+                    p.apply_to_pose_cache = true
+                    move p
+                }
+            }
+            pw.apply_json_patch(patch)?
+            s.attach_pose_warp(entity, move pw)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "ControlRig" || short_c == "controlRig" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "ControlRig.detach")? {
+                let _ = s.detach_control_rig(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<ActorControlRigState> = match s.w14 {
+                .Some(wc) => match wc.view().control_rigs.get_view(entity) {
+                    .Some(cr) => .Some(cr.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let cr = match move existing {
+                .Some(c) => move c
+                .None => ActorControlRigState.new(ControlRigGraph.new("control_rig", RigHierarchy.humanoid_22()), true)
+            }
+            cr.apply_json_patch(patch)?
+            s.ensure_w14_runtime()
+            if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+                let wc = move wc_in
+                let own = wc.edit()
+                let _ = own[0u64].control_rigs.insert(entity.clone(), move cr)
+                s.w14 = .Some(move wc)
+            }
+            return "{\"accepted\":true}"
+        }
         s.patch_component_json(entity, comp, patch)?
         return "{\"accepted\":true}"
     }
@@ -2521,6 +2891,9 @@ impl pe_plugin.PluginState for AnimationState {
         if has_ue6_char_runtime(s) {
             encode_ue6_char_trailer(s, mut w)
         }
+        if has_w14_runtime(s) {
+            encode_w14_trailer(s, mut w)
+        }
         w.into_vec()
     }
 
@@ -2534,17 +2907,34 @@ impl pe_plugin.PluginState for AnimationState {
 }
 
 priv fn AnimationState.restore_inner(mut s: AnimationState, raw_bytes: [u8]) fails { AnimError } {
+    let decoded_w14: Option<std.Cow<W14AnimationRuntime>> = .None
     let decoded_ue6: Option<std.Cow<Ue6CharacterRuntime>> = .None
     let decoded_meta: Option<std.Cow<Ue6CharMeta>> = .None
     let main_len = raw_bytes.len()
-    if raw_bytes.len() >= 16u64 {
-        let fmagic = peek_u32_le(raw_bytes, raw_bytes.len() - 4u64)
+    if main_len >= 16u64 {
+        let w14_magic = peek_u32_le(raw_bytes, main_len - 4u64)
+        if w14_magic == W14_FOOTER_MAGIC {
+            let plen = peek_u32_le(raw_bytes, main_len - 8u64).to_u64()
+            if plen >= 12u64 && plen + 8u64 <= main_len {
+                let pstart = main_len - 8u64 - plen
+                if peek_u32_le(raw_bytes, pstart) == W14_RUNTIME_MAGIC {
+                    let w14_rt = W14AnimationRuntime.decode_snapshot(raw_bytes[pstart..(main_len - 8u64)])?
+                    if !w14_rt.is_empty() {
+                        decoded_w14 = .Some(std.Cow.new(move w14_rt))
+                    }
+                    main_len = pstart
+                }
+            }
+        }
+    }
+    if main_len >= 16u64 {
+        let fmagic = peek_u32_le(raw_bytes, main_len - 4u64)
         if fmagic == UE6_CHAR_FOOTER_MAGIC {
-            let plen = peek_u32_le(raw_bytes, raw_bytes.len() - 8u64).to_u64()
-            if plen >= 8u64 && plen + 8u64 <= raw_bytes.len() {
-                let pstart = raw_bytes.len() - 8u64 - plen
+            let plen = peek_u32_le(raw_bytes, main_len - 8u64).to_u64()
+            if plen >= 8u64 && plen + 8u64 <= main_len {
+                let pstart = main_len - 8u64 - plen
                 if peek_u32_le(raw_bytes, pstart) == UE6_CHAR_RUNTIME_MAGIC {
-                    let (u_opt, m_opt) = decode_ue6_char_trailer(raw_bytes[pstart..(raw_bytes.len() - 8u64)])?
+                    let (u_opt, m_opt) = decode_ue6_char_trailer(raw_bytes[pstart..(main_len - 8u64)])?
                     decoded_ue6 = move u_opt
                     decoded_meta = move m_opt
                     main_len = pstart
@@ -2739,6 +3129,7 @@ priv fn AnimationState.restore_inner(mut s: AnimationState, raw_bytes: [u8]) fai
     s.pose_cache = move pose_cache
     s.ue6 = move decoded_ue6
     s.ue6_meta = move decoded_meta
+    s.w14 = move decoded_w14
     s.refresh_restored_ml_deformers()
     sync_library_kd_trees(s.config.pose_search_mode, s.libraries, s.motion_pages, mut s.kd_trees)
     sync_bank_kd_trees(s.config.pose_search_mode, s.motion_banks, mut s.kd_trees)
@@ -2949,6 +3340,25 @@ impl pe_plugin.SimPlugin<AnimationState> for AnimationSimPlugin {
                 }
                 if pm.ml_local_rots.get_view(id) is .Some(lr) {
                     next.set_ml_deformer_bone_rotations(id, clone_vec_v4(lr.view_of()))
+                }
+            }
+            // Carry Wave W14-1 Motion Warping, Pose Warping & Control Rig entries
+            if prev.w14 is .Some(pwc) {
+                let prt: view W14AnimationRuntime = pwc.view()
+                if prt.motion_warps.get_view(id) is .Some(tr) {
+                    next.attach_motion_warp(id, tr.clone_track())
+                }
+                if prt.pose_warps.get_view(id) is .Some(pw) {
+                    next.attach_pose_warp(id, pw.clone_actor())
+                }
+                if prt.control_rigs.get_view(id) is .Some(cr) {
+                    next.ensure_w14_runtime()
+                    if std.mem.replace(mut next.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(nwc_in) {
+                        let nwc = move nwc_in
+                        let own = nwc.edit()
+                        let _ = own[0u64].control_rigs.insert(id.clone(), cr.clone_actor())
+                        next.w14 = .Some(move nwc)
+                    }
                 }
             }
         }

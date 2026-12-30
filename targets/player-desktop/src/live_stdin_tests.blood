@@ -762,11 +762,7 @@ test "live_stdin: UI handlers retain local and global data and use returned stat
 
 test "live_stdin: authored controls receive touch, wheel, modifier and field input at display scale" {
     provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
-        let dir = "/tmp/pe-test-live-input-sdl"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        assert write_live_fixture(dir,"ui-input","1","dark")
-        let read = read_folder(dir)
+        let read = read_folder(fixture_root("first-game"))
         let ui = PlayerUi.new(read.project)
         let seen = pe.ffi.sdl3.PeSdlWindowState {
             flags: pe.ffi.sdl3.SEEN_FOCUSED, pixel_w: 960u32, pixel_h: 540u32, logical_w: 960u32, logical_h: 540u32,
@@ -779,7 +775,8 @@ test "live_stdin: authored controls receive touch, wheel, modifier and field inp
         let (ate,wheel) = ui.script_input(ev,seen,false,false)
         let .Some(w) = wheel else { assert false; return }
         assert ate && interface.j_get_str(w,"type")==.Some("wheel")
-        assert interface.j_get_f64(w,"x")==.Some(140.0) && interface.j_get_f64(w,"delta")==.Some(-125.0)
+        assert interface.j_get_f64(w,"x")==.Some(210.0) && interface.j_get_f64(w,"y")==.Some(45.0)
+        assert interface.j_get_f64(w,"delta")==.Some(-125.0)
         assert interface.j_get_flag(w,"control")
         ev.kind = pe.ffi.sdl3.EV_FINGER_DOWN
         ev.x = 0.5
@@ -788,14 +785,17 @@ test "live_stdin: authored controls receive touch, wheel, modifier and field inp
         let (_,pointer) = ui.script_input(ev,seen,false,false)
         let .Some(touch) = pointer else { assert false; return }
         assert interface.j_get_str(touch,"device")==.Some("touch")
-        assert interface.j_get_f64(touch,"x")==.Some(320.0) && interface.j_get_f64(touch,"y")==.Some(90.0)
+        assert interface.j_get_f64(touch,"x")==.Some(480.0) && interface.j_get_f64(touch,"y")==.Some(135.0)
         assert interface.j_get_u64(touch,"id")==.Some(19u64)
         ev.kind = pe.ffi.sdl3.EV_MOUSE_DOWN
         ev.id_b = 0i64
         ev.extra = 3u32
+        ev.x = 851.25
+        ev.y = 114.5
         let (_,mouse) = ui.script_input(ev,seen,false,false)
         let .Some(click) = mouse else { assert false; return }
         assert interface.j_get_u64(click,"clicks")==.Some(3u64)
+        assert interface.j_get_f64(click,"x")==.Some(ev.x) && interface.j_get_f64(click,"y")==.Some(ev.y)
         let (_,captured) = ui.script_input(ev,seen,false,true)
         assert captured is .None
         let _ = ui.text_entry.move_to("notes")
@@ -906,6 +906,22 @@ test "level selection on menu, start and retry keeps the current run on a bad ta
         session.queue_launch("restart",script_step_options("{}"))
         flush_desktop_ops(mut session,project,mut devices,mut audio,4500u64,false)
         assert session.run is .Some(v) && v.state.player==2u8 && desktop_active_level_id(project,.Some(v.state.play))=="b"
+        // The editor publishes a new program from the same source slot,
+        // whose authored initial level is still 'a'. Keep this run on 'b'.
+        let updated = "${dir}/updated"
+        assert write_live_fixture(updated,"ui-levels","1","dark")
+        assert (try std.sys.Fs.write("${updated}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok()
+        assert (try std.sys.Fs.write("${updated}/game.json",std.bytes.of_str(game))).is_ok()
+        let original = text_or("${dir}/scripts/game.venom","")
+        assert (try std.sys.Fs.write("${updated}/scripts/game.venom",std.bytes.of_str("${original}\n// updated program"))).is_ok()
+        let before = session.live_current.script_sha.clone()
+        assert session.live_swap(updated) is .Ok(_)
+        assert session.live_current.script_sha != before
+        assert desktop_active_level_id(session.launch_template(project),.None)=="b"
+        session.queue_launch("restart",script_step_options("{}"))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,4800u64,false)
+        assert session.run is .Some(swapped) && swapped.state.player==2u32 &&
+            desktop_active_level_id(project,.Some(swapped.state.play))=="b" && swapped.state.play.camera.fov==66.0f32
     }
 }
 

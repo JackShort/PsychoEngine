@@ -13,6 +13,11 @@ pub struct SceneOptions {
     /// Headless and diagnostic consumers retain access to CPU samples.
     pub gpu_cloth: bool = false
     pub half_floats: bool = false
+    /// Keep the forward shader's air-volume loop available across discrete scene changes.
+    /// This leaves the current scene's volume count and weather untouched.
+    pub shared_air_cells: bool = false
+    /// Optional forward features shared by authored discrete levels.
+    pub shared_forward: u32 = 0u32
     /// Desktop live pictures retain only what a future gameplay arm may need.
     pub retain_arm: bool = false
     pub max_texture_side: u32 = 16384u32
@@ -157,24 +162,47 @@ pub fn RunningScene.stream(mut s: RunningScene, mut k: pe_render.Keeper, mut fil
     .Ok(())
 }
 
+/// Streams geometry and textures while forwarding newly installed detail pages to a host-owned
+/// surface plugin callback (`on_detail`).
+pub fn RunningScene.stream_with(
+    mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles,
+    on_detail: |pe_render.ModelNews, art.Model| -> (),
+) -> Result<(), str> {
+    if s.clearing { s.clearing = s.painter.refine_sky(mut k)? }
+    stream_files_with(mut s, mut k, mut files, on_detail) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        pe_render.ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(())
+}
+
 /// Stream geometry through the same detail bindings in packaged and live scenes.
 pub fn RunningScene.stream_models(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles,
     budget: Option<u64>) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
-    // #if pe-cloth
-    if !s.motion.live.is_empty() {
-        let live = std.mem.take(mut s.motion.live)
-        defer { s.motion.live = move live }
-        s.painter.stream_live_models(mut k, mut files, s.picture, budget, |n: pe_render.ModelNews, model: art.Model| {
-            live[0u64].on_detail_installed(n, model)
-        })?
-        return
-    }
-    // #endif pe-cloth
     s.painter.stream_models(mut k, mut files, s.picture, budget)?
+}
+
+/// Stream geometry with a host-owned detail-installation callback (e.g. cloth fine-surface wrapping).
+pub fn RunningScene.stream_models_with(
+    mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles,
+    budget: Option<u64>,
+    on_detail: |pe_render.ModelNews, art.Model| -> (),
+) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    s.painter.stream_live_models(mut k, mut files, s.picture, budget, on_detail)?
 }
 
 priv fn stream_files(mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
     s.stream_models(mut k, mut files, s.options.pages)?
+    s.painter.load_textures(mut k, mut s.feed, mut files, files.pages_waiting())?
+}
+
+priv fn stream_files_with(
+    mut s: RunningScene, mut k: pe_render.Keeper, mut files: art.PackFiles,
+    on_detail: |pe_render.ModelNews, art.Model| -> (),
+) fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    s.stream_models_with(mut k, mut files, s.options.pages, on_detail)?
     s.painter.load_textures(mut k, mut s.feed, mut files, files.pages_waiting())?
 }
 
@@ -258,6 +286,62 @@ pub fn RunningScene.draw_with_stages(
     s.drawn(mut k, a, alpha, false, !chosen, lens, on_stage, reduced_motion, chosen, draws_overlay)
 }
 
+/// Draw the same interpolated game frame with BOTH render stages AND an external mesh deformer
+/// callback (`on_deform`) invoked inside `RenderStage.VertexDeform` right before `LivingModels.deform`.
+pub fn RunningScene.draw_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    lens: Option<world.Lens> = .None, chosen: bool = false, reduced_motion: bool = false,
+    draws_overlay: bool = true,
+) -> Result<gpu.Fence, str> {
+    let none = NoStageSurface {}
+    s.draw_with_stages_presented(mut k, a, alpha, mut none, on_stage, on_deform, lens, chosen, reduced_motion, draws_overlay)
+}
+
+/// Draw the interpolated game frame with render stages, a host-mounted `StageSurfaceHost`
+/// (cloth/hair presentation & projection-gated GPU deformation), and an external mesh deformer.
+pub fn RunningScene.draw_with_stages_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    mut surface: H,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    lens: Option<world.Lens> = .None, chosen: bool = false, reduced_motion: bool = false,
+    draws_overlay: bool = true,
+) -> Result<gpu.Fence, str> {
+    let frame = s.resolve_camera(a, alpha, false, !chosen, lens, reduced_motion, chosen, draws_overlay, .None)?
+    let result = s.resolve_with_stages_presented(mut k, a, frame.alpha, frame.cut, frame.how, frame.views.view_of(), s.options.shown, mut surface, on_stage, on_deform)
+    if frame.previous is .Some(previous) { s.picture.now = previous }
+    result
+}
+
+/// Render a host-owned camera with BOTH render stages AND an external mesh deformer callback.
+pub fn RunningScene.draw_single_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, settle: bool,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    draws_overlay: bool = true,
+    camera_seconds: Option<f32> = .None,
+) -> Result<gpu.Fence, str> {
+    let none = NoStageSurface {}
+    s.draw_single_with_stages_presented(mut k, a, alpha, settle, mut none, on_stage, on_deform, draws_overlay, camera_seconds)
+}
+
+/// Render a host-owned camera with render stages, a host-mounted `StageSurfaceHost`, and compute deformation.
+pub fn RunningScene.draw_single_with_stages_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, settle: bool,
+    mut surface: H,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+    draws_overlay: bool = true,
+    camera_seconds: Option<f32> = .None,
+) -> Result<gpu.Fence, str> {
+    let frame = s.resolve_camera(a, if settle { 1.0f32 } else { alpha }, settle, false, .None, false, false, draws_overlay, camera_seconds)?
+    let result = s.resolve_with_stages_presented(mut k, a, frame.alpha, frame.cut, frame.how, frame.views.view_of(), s.options.shown, mut surface, on_stage, on_deform)
+    if frame.previous is .Some(previous) { s.picture.now = previous }
+    result
+}
+
 /// Render a host-owned camera or warm its lighting, retaining plugin stages
 /// even when the host supplies its own stereo views.
 pub fn RunningScene.draw_single_with_stages(
@@ -305,7 +389,12 @@ priv fn RunningScene.resolve_camera(
     }
     s.picture.lens.seconds = camera_seconds ?? seconds
     if s.picture.lens.film is .Some(observation) { observation.apply(mut s.picture.lens)? }
-    s.resolve_weather(a.weather.current(), a.water_y, s.picture.lens.eye.sub(pe_render.scene_origin(a).truncate()), s.picture.lens.seconds)
+    if s.sky.external_for_frame {
+        s.sky.external_for_frame = false
+        apply_conditions(mut s.picture, a.weather.current(), a.water_y)
+    } else {
+        s.resolve_weather(a.weather.current(), a.water_y, s.picture.lens.eye.sub(pe_render.scene_origin(a).truncate()), s.picture.lens.seconds)
+    }
     // A jump is one for the first picture after its tick, and not for others that follow before the next.
     let shown = s.last_shown ?? 0u32
     let missed = !unseen && a.runtime.missed_camera_cut(shown, s.ticks)
@@ -397,6 +486,26 @@ pub fn RunningScene.resolve_with_stages(
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
+    s.resolve_with_stages_deformed(mut k, a, t, cut, how, views, display, on_stage, { mut _l: pe_render.LivingModels, mut _k: pe_render.Keeper => true })
+}
+
+pub fn RunningScene.resolve_with_stages_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
+    let none = NoStageSurface {}
+    s.resolve_with_stages_presented(mut k, a, t, cut, how, views, display, mut none, on_stage, on_deform)
+}
+
+pub fn RunningScene.resolve_with_stages_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+    mut surface: H,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
     let (target, pivot, hands) = s.prepare_hands(!views.is_empty(), how)?
     let result = if s.directives.actors is .Some(layers) {
         // The game and the next sample retain the original pose. The
@@ -405,24 +514,26 @@ pub fn RunningScene.resolve_with_stages(
             .Err(e) => .Err(e)
             .Ok(sample) => {
                 s.refresh_layer(sample.view_of()[0u64])
-                let shown = s.draw_presented(mut k, sample.view_of()[0u64], t, cut, how, views, display, pivot, hands, on_stage)
+                let shown = s.draw_presented(mut k, sample.view_of()[0u64], t, cut, how, views, display, pivot, hands, mut surface, on_stage, on_deform)
                 s.refresh_layer(a)
                 move shown
             }
         }
-    } else { s.draw_presented(mut k, a, t, cut, how, views, display, pivot, hands, on_stage) }
+    } else { s.draw_presented(mut k, a, t, cut, how, views, display, pivot, hands, mut surface, on_stage, on_deform) }
     s.picture.lens.target = target
     result
 }
 
-priv fn RunningScene.draw_presented(
+priv fn RunningScene.draw_presented<H: StageSurfaceHost>(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
     pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
+    mut surface: H,
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
 ) -> Result<gpu.Fence, str> {
-    s.sample_presented(mut k, a, t, cut, pivot, hands)?
-    s.encode_presented(mut k, cut, how, views, display, on_stage)
+    s.sample_presented(mut k, a, t, cut, pivot, hands, mut surface)?
+    s.encode_presented(mut k, cut, how, views, display, mut surface, on_stage, on_deform)
 }
 
 /// A split host samples one visible frame before dispatching the next
@@ -457,8 +568,17 @@ pub fn RunningScene.sample_camera(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
     camera_seconds: f32,
 ) -> Result<StageSubmission, str> {
+    let none = NoStageSurface {}
+    s.sample_camera_presented(mut k, a, alpha, camera_seconds, mut none)
+}
+
+/// Resolve the single game camera while running a host-mounted `StageSurfaceHost`.
+pub fn RunningScene.sample_camera_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    camera_seconds: f32, mut surface: H,
+) -> Result<StageSubmission, str> {
     let camera = s.resolve_camera(a, alpha, false, false, .None, false, false, false, .Some(camera_seconds))?
-    match s.sample_resolved(mut k, a, camera.alpha, camera.cut, camera.how, false, s.options.shown) {
+    match s.sample_resolved_presented(mut k, a, camera.alpha, camera.cut, camera.how, false, s.options.shown, mut surface) {
         .Ok(plan) => { plan.previous = camera.previous; .Ok(move plan) }
         .Err(why) => {
             if camera.previous is .Some(previous) { s.picture.now = previous }
@@ -473,9 +593,19 @@ pub fn RunningScene.sample_resolved(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, how: pe_render.Onset, has_views: bool, display: [u32; 2],
 ) -> Result<StageSubmission, str> {
+    let none = NoStageSurface {}
+    s.sample_resolved_presented(mut k, a, t, cut, how, has_views, display, mut none)
+}
+
+/// Sample game-owned values into retained scene buffers with a host-mounted `StageSurfaceHost`.
+pub fn RunningScene.sample_resolved_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, has_views: bool, display: [u32; 2],
+    mut surface: H,
+) -> Result<StageSubmission, str> {
     if s.directives.actors is .Some(_) { return .Err("a layered exposure must restore its actor poses") }
     let (target, pivot, hands) = s.prepare_hands(has_views, how)?
-    if s.sample_presented(mut k, a, t, cut, pivot, hands) is .Err(why) {
+    if s.sample_presented(mut k, a, t, cut, pivot, hands, mut surface) is .Err(why) {
         s.picture.lens.target = target
         return .Err(why)
     }
@@ -486,15 +616,34 @@ pub fn RunningScene.encode_sample(
     mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
 ) -> Result<gpu.Fence, str> {
-    let result = s.encode_presented(mut k, plan.cut, plan.how, views, plan.display, on_stage)
+    s.encode_sample_deformed(mut k, plan, views, on_stage, { mut _l: pe_render.LivingModels, mut _k: pe_render.Keeper => true })
+}
+
+pub fn RunningScene.encode_sample_deformed(
+    mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
+    let none = NoStageSurface {}
+    s.encode_sample_presented(mut k, plan, views, mut none, on_stage, on_deform)
+}
+
+pub fn RunningScene.encode_sample_presented<H: StageSurfaceHost>(
+    mut s: RunningScene, mut k: pe_render.Keeper, plan: StageSubmission, views: [pe_render.SeatLens],
+    mut surface: H,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
+) -> Result<gpu.Fence, str> {
+    let result = s.encode_presented(mut k, plan.cut, plan.how, views, plan.display, mut surface, on_stage, on_deform)
     s.picture.lens.target = plan.target
     if plan.previous is .Some(previous) { s.picture.now = previous }
     result
 }
 
-priv fn RunningScene.sample_presented(
+priv fn RunningScene.sample_presented<H: StageSurfaceHost>(
     mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
     cut: bool, pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
+    mut surface: H,
 ) -> Result<(), str> {
     let seconds = s.picture.lens.seconds
     let ticks = s.ticks
@@ -503,29 +652,41 @@ priv fn RunningScene.sample_presented(
     s.picture.origin = pe_render.scene_origin(a)
     let at = pe_render.LampMoment { tick: ticks, alpha: t, whole: !s.picture.live }
     let now = s.airborne(a, t, s.motion.begin)
+    let begin = s.motion.begin
     let motion = std.mem.replace(mut s.motion, StageMotion {})
     // Idle workers do the lamps, the decals and the particles meanwhile.
     let moved = s.painter.sample_beside<Result<(), str>>(mut s.picture, mut s.decals, mut s.particle_rows, a, s.book, s.tops, at, now, hands, |mut painter: pe_render.Painter, picture: pe_render.Picture| -> Result<(), str> {
-        if motion.facial_rigs.is_empty() {
+        if motion.morph_overlays.is_empty() && motion.material_overrides.is_empty() {
             painter.sample_materials(a.runtime, t, if cut { .None } else { .Some(ticks) })
             if !painter.scene.is_empty() { painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
         } else {
-            // Active RigLogic facial state: forward 4-region wrinkle weights to material params
-            // and facial morph weights into CoW `world.Poses` (0 overhead when `facial_rigs` is empty!).
-            let eff_rt = a.runtime.clone()
-            let wrinkles_applied = motion.apply_facial_wrinkles_to_runtime(mut eff_rt)
-            painter.sample_materials(eff_rt, t, if cut || wrinkles_applied { .None } else { .Some(ticks) })
-            motion.apply_facial_wrinkles_to_screen_graph(mut painter, cut)
-            let eff_poses = a.poses.clone()
-            let morphs_applied = motion.apply_facial_to_poses(mut eff_poses)
-            if !painter.scene.is_empty() {
-                if morphs_applied > 0u64 && !painter.scene[0u64].living.is_empty() {
-                    painter.scene[0u64].living[0u64].tick(eff_poses, true)
-                }
-                painter.scene[0u64].step_living(eff_poses, t, seconds, cut, pivot, hands)
+            // Generic per-entity morph/expression overlays & material parameter overrides
+            // (0 clones and 0 overhead when both vectors are empty!).
+            if motion.material_overrides.is_empty() {
+                painter.sample_materials(a.runtime, t, if cut { .None } else { .Some(ticks) })
+            } else {
+                let eff_rt = a.runtime.clone()
+                let params_applied = motion.apply_material_overrides_to_runtime(mut eff_rt)
+                painter.sample_materials(eff_rt, t, if cut || params_applied { .None } else { .Some(ticks) })
+                motion.apply_material_overrides_to_screen_graph(mut painter, cut)
+                motion.material_override_updates += 1u64
             }
-            motion.facial_updates += 1u64
+            if motion.morph_overlays.is_empty() {
+                if !painter.scene.is_empty() { painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
+            } else {
+                let eff_poses = a.poses.clone()
+                let morphs_applied = motion.apply_morph_overlays_to_poses(mut eff_poses)
+                if !painter.scene.is_empty() {
+                    if morphs_applied > 0u64 && !painter.scene[0u64].living.is_empty() {
+                        painter.scene[0u64].living[0u64].tick(eff_poses, true)
+                    }
+                    painter.scene[0u64].step_living(eff_poses, t, seconds, cut, pivot, hands)
+                }
+                motion.morph_overlay_updates += 1u64
+            }
         }
+        let pctx = StagePresentContext { tick: ticks, cut, alpha: t, advance: false, begin }
+        StageSurfaceHost.present_surface(mut surface, mut painter, mut k, a, picture, pctx)?
         motion.present(mut painter, mut k, a, picture, ticks, cut, t)
     })
     s.motion = move motion
@@ -553,30 +714,36 @@ priv fn RunningScene.airborne(s: RunningScene, a: world.Arcade, t: f32, reset: O
     }
 }
 
-priv fn RunningScene.encode_presented(
+priv fn RunningScene.encode_presented<H: StageSurfaceHost>(
     mut s: RunningScene, mut k: pe_render.Keeper, cut: bool, how: pe_render.Onset,
     views: [pe_render.SeatLens], display: [u32; 2],
+    mut surface: H,
     on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    on_deform: |mut pe_render.LivingModels, mut pe_render.Keeper| -> bool,
 ) -> Result<gpu.Fence, str> {
     let motion = std.mem.replace(mut s.motion,StageMotion {})
     defer { s.motion = move motion }
-    motion.sync_painter_dq_mode(mut s.painter, mut k)
-    motion.refresh_dq_joint_hints(s.painter)
-    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, true)
     s.ensure_authored_micro_disp(mut k)
     // A camera looking away from an actor must not starve a second camera
     // or a render texture of its cloth. Advance once for all such views.
     let projected = views.len() <= 1u64 && s.picture.targets.is_empty()
+    let needs_proj = StageSurfaceHost.surface_needs_projection(surface)
     if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
-        motion.visibility(mut s.painter.scene[0u64].living[0u64],projected)
-        if !projected && !motion.deform(mut s.painter.scene[0u64].living[0u64],mut k,false) {
-            return .Err("failed to prepare vertex deformation")
+        s.painter.scene[0u64].living[0u64].gate_motion(projected && needs_proj)
+        if !projected {
+            if !motion.deform(mut s.painter.scene[0u64].living[0u64], mut k, false)
+                || !StageSurfaceHost.encode_surface_deform(mut surface, mut s.painter.scene[0u64].living[0u64], mut k, false)
+            {
+                return .Err("failed to prepare vertex deformation")
+            }
         }
     }
     let sent = s.painter.next_views_deformed(mut k, mut s.picture, how, views, display, on_stage,
-        { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper => motion.deform(mut l,mut keeper,projected) })?
-    motion.refresh_dq_joint_hints(s.painter)
-    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, false)
+        { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper =>
+            motion.deform(mut l, mut keeper, projected)
+                && StageSurfaceHost.encode_surface_deform(mut surface, mut l, mut keeper, projected)
+                && on_deform(mut l, mut keeper)
+        })?
     if !how.unseen {
         s.last_shown = .Some(s.ticks)
         if cut { s.jumped = .Some(s.ticks) }
@@ -627,6 +794,36 @@ pub fn RunningScene.resize_pools(mut s: RunningScene, mut k: pe_render.Keeper, n
     s.painter.resize_pools(mut k, s.feed.layers_view(), next, card)
 }
 
+/// Computes the exact frame time in seconds used by `resolve_camera` so external `SkyProvider`
+/// hosts evaluate the identical solar/lunar ephemeris timestamp.
+pub fn RunningScene.resolved_sky_seconds(s: view RunningScene, alpha: f32, camera_seconds: Option<f32> = .None) -> f32 {
+    if s.picture.lens.film is .Some(f) && f.seconds is .Some(now) { return now }
+    if camera_seconds is .Some(cs) { return cs }
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let whole = std.u32.saturating_sub(s.ticks, 1u32)
+    if t >= 1.0f32 { s.ticks.to_f32() / world.HZ.to_f32() } else { ((whole.to_f64() + t.to_f64()) / world.HZ.to_f64()).to_f32() }
+}
+
+/// Applies an externally computed `pe_plugin.SkyFrameOutput` directly onto `RunningScene`.
+/// When `consume_next_resolve` is true, the next `resolve_camera` call preserves this sky output
+/// rather than overwriting it with the built-in analytical fallback.
+pub fn RunningScene.apply_sky_frame(mut s: RunningScene, move frame: pe_plugin.SkyFrameOutput, consume_next_resolve: bool = false) {
+    s.sky.apply_frame(move frame, mut s.picture.sky, mut s.picture.air)
+    s.sky.external_for_frame = consume_next_resolve
+}
+
+/// Resolves weather & sky lighting using a host-supplied `pe_plugin.SkyProvider` implementation.
+pub fn RunningScene.resolve_weather_with<P: pe_plugin.SkyProvider>(
+    mut s: RunningScene, mut provider: P, w: world.Weather, water_y: f32,
+    eye: pe_math.Vec3, seconds: f32, consume_next_resolve: bool = false,
+) {
+    s.sky.weather = w
+    let sample = sky_sample_from_weather(w, eye, seconds, s.picture.lens.film is .Some(_))
+    let out = pe_plugin.SkyProvider.evaluate_sky(mut provider, sample, s.picture.sky.table.is_empty())
+    s.apply_sky_frame(move out, consume_next_resolve)
+    apply_conditions(mut s.picture, w, water_y)
+}
+
 /// The same sky solver serves the game camera, custom views and GI warmup.
 /// In particular a script edit must change the clouds and surface as well as the
 /// frame uniforms, and clearing a camera override must restore the live weather.
@@ -643,23 +840,49 @@ pub fn apply_conditions(mut picture: pe_render.Picture, w: world.Weather, water_
     picture.now.exposure = w.exposure
     picture.now.fog = w.fog
     picture.air.weather = pe_render.FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }
-    picture.air.ambient_gain = pe_atmosphere.ambient_gain(w)
+    picture.air.ambient_gain = world.sky_ambient_gain(w)
 }
 
 
-/// Supplies live `pe_animation` dual-quaternion joint palettes to `RunningScene` and activates
-/// true single-pass GPU Dual-Quaternion skinning on `LivingModels` (zero double-skinning).
+/// Stages live dual-quaternion joint palettes on `RunningScene` for consumption
+/// by opt-in mesh deformer plugins (e.g. `plugins/deformer` behind `// #if pe-deformer`).
 pub fn RunningScene.set_dq_palettes(mut s: RunningScene, move palettes: Vec<StageDqPalette>) {
-    let has_any = !palettes.is_empty()
-    let was_managed = s.motion.dq_managed_mode
     s.motion.set_dq_palettes(move palettes)
-    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
-        if has_any {
-            s.painter.scene[0u64].living[0u64].set_skin_mode(.DualQuaternion)
-        } else if was_managed {
-            s.painter.scene[0u64].living[0u64].set_skin_mode(.Lbs)
-        }
-    }
+}
+
+/// Inserts or updates a single actor's staged dual-quaternion joint palette without clobbering others.
+pub fn RunningScene.upsert_dq_palette(mut s: RunningScene, move pal: StageDqPalette) {
+    s.motion.upsert_dq_palette(move pal)
+}
+
+/// Number of generic `VertexMotion` deformation streams registered on this scene.
+pub fn RunningScene.vertex_motion_count(s: view RunningScene) -> u64 {
+    s.motion.vertex_motion_count()
+}
+
+/// Discovered scene-load mesh deformer opt-ins (empty for unopted LBS crowds).
+pub fn RunningScene.deformer_opt_ins(s: view RunningScene) -> [StageDeformerOptIn] from { s } {
+    s.motion.deformer_opt_ins.view_of()
+}
+
+/// Currently staged dual-quaternion joint palettes (empty when inactive).
+pub fn RunningScene.staged_dq_palettes(s: view RunningScene) -> [StageDqPalette] from { s } {
+    s.motion.dq_palettes.view_of()
+}
+
+/// Strictly O(1) check whether any scene-load deformer opt-in or staged DQ palette is present.
+pub fn RunningScene.has_deformer_work(s: view RunningScene) -> bool {
+    !s.motion.deformer_opt_ins.is_empty() || !s.motion.dq_palettes.is_empty()
+}
+
+/// Whether the most recent frame sample requested a cut (no temporal bone velocity blend).
+pub fn RunningScene.dq_cut_pending(s: view RunningScene) -> bool {
+    s.motion.dq_cut_pending
+}
+
+/// Records completed GPU deformer dispatches for presentation diagnostics.
+pub fn RunningScene.note_dq_deform_updates(mut s: RunningScene, count: u64) {
+    s.motion.dq_updates += count
 }
 
 /// Populates the live Dawn `AdapterInfo` (`vendor_id`, `backend`, `features`) onto `Painter`'s
@@ -728,93 +951,87 @@ pub fn RunningScene.install_hair_groom_hgrm(
     .Ok(())
 }
 
-/// Installs or updates a full live `Ue6CharacterRuntime` RigLogic facial rig state for one actor:
-/// forwards optional facial DQ joint palette deltas -> `set_dq_palettes`, morph weights -> `world.Poses`
-/// & GPU morph targets, and 4-region `wrinkle_weights` -> material custom params (0 overhead when unused!).
-pub fn RunningScene.set_facial_rig_state(mut s: RunningScene, move state: StageFacialRigState) {
-    let pal_opt = state.dq_palette.take()
-    s.motion.upsert_facial_rig_state(move state)
-    if pal_opt is .Some(pal) {
-        let merged = std.mem.take(mut s.motion.dq_palettes)
-        let target_idx: Option<u64> = .None
-        for i in 0u64..merged.len() {
-            if merged[i].entity_id == pal.entity_id {
-                target_idx = .Some(i)
-                break
-            }
-        }
-        match target_idx {
-            .Some(idx) => { merged[idx] = move pal }
-            .None => { merged.push(move pal) }
-        }
-        s.set_dq_palettes(move merged)
-    }
-}
-
-/// Forwards live RigLogic facial blendshape / morph-target weights for `entity_id` (0 cost when unused).
-pub fn RunningScene.set_facial_morph_weights(
+/// Sets or updates generic morph-target weights & named expressions for `entity_id`
+/// forwarded into core GPU morph targets (`world.Poses`). Zero overhead when unused.
+pub fn RunningScene.set_entity_morph_weights(
     mut s: RunningScene,
     entity_id: str,
     move weights: Vec<StageMorphWeight>,
+    move expressions: Vec<StageNamedWeight> = [],
 ) {
-    s.motion.set_facial_morph_weights(entity_id, move weights)
+    s.motion.set_entity_morph_weights(entity_id, move weights, move expressions)
 }
 
-/// Forwards live RigLogic 4-region dynamic wrinkle-map weights `[Forehead, Nasolabial, Crow's-Feet, Chin]`
-/// into material custom params (`ArcadeRuntime.actor_materials` + `ScreenGraph` `f.material_params`).
-pub fn RunningScene.set_facial_wrinkle_weights(
+/// Clears staged morph overlays for `entity_id` (or all entities when `entity_id` is empty),
+/// restoring zero-overhead dormancy.
+pub fn RunningScene.clear_entity_morph_weights(mut s: RunningScene, entity_id: str = "") {
+    s.motion.clear_entity_morph_weights(entity_id)
+}
+
+/// Number of staged morph target weights for `entity_id`.
+pub fn RunningScene.entity_morph_count(s: view RunningScene, entity_id: str) -> u64 {
+    s.motion.entity_morph_count(entity_id)
+}
+
+/// Zero-allocation O(1) check whether any generic morph overlays are staged on `RunningScene`.
+pub fn RunningScene.has_morph_overlays(s: view RunningScene) -> bool {
+    !s.motion.morph_overlays.is_empty()
+}
+
+/// Number of entities with staged generic morph overlays on `RunningScene`.
+pub fn RunningScene.morph_overlay_count(s: view RunningScene) -> u64 {
+    s.motion.morph_overlays.len()
+}
+
+/// Number of live frames where generic morph overlays were applied on `RunningScene`.
+pub fn RunningScene.morph_overlay_updates(s: view RunningScene) -> u64 {
+    s.motion.morph_overlay_updates
+}
+
+/// Applies all staged generic morph & expression overlays directly into a live `world.Poses` table.
+/// Strictly 0 heap allocations and 0 work when no morph overlays are staged.
+pub fn RunningScene.apply_morph_overlays_to_poses(s: view RunningScene, mut poses: world.Poses) -> u64 {
+    s.motion.apply_morph_overlays_to_poses(mut poses)
+}
+
+/// Sets or updates generic material scalar/vec4 parameter overrides for `entity_id`
+/// (`ArcadeRuntime.actor_materials` + optional `ScreenGraph` `f.material_params` vec4).
+/// Strictly zero overhead when unused.
+pub fn RunningScene.set_material_scalar_overrides(
     mut s: RunningScene,
     entity_id: str,
-    weights: [f32; 4],
-    material_id: str = "",
+    material_id: str,
+    move scalars: Vec<(str, f32)>,
+    move vec4_params: Vec<(str, [f32; 4])> = [],
+    screen_vec4: Option<[f32; 4]> = .None,
 ) {
-    s.motion.set_facial_wrinkle_weights(entity_id, weights, material_id)
+    s.motion.set_material_scalar_overrides(entity_id, material_id, move scalars, move vec4_params, screen_vec4)
 }
 
-/// Clears live facial rig state for `entity_id` (or all actors when `entity_id` is empty), restoring 0-overhead dormancy.
-pub fn RunningScene.clear_facial_rig_state(mut s: RunningScene, entity_id: str = "") {
-    s.motion.clear_facial_rig_state(entity_id)
+/// Clears staged material parameter overrides for `entity_id` (or all entities when `entity_id` is empty).
+pub fn RunningScene.clear_material_scalar_overrides(mut s: RunningScene, entity_id: str = "") {
+    s.motion.clear_material_scalar_overrides(entity_id)
 }
 
-/// Reads the currently staged 4-region RigLogic wrinkle weights for `entity_id`, if any.
-pub fn RunningScene.facial_wrinkle_weights(s: RunningScene, entity_id: str) -> Option<[f32; 4]> {
-    s.motion.facial_wrinkle_weights(entity_id)
+/// Reads the staged `ScreenGraph` vec4 material parameter override for `entity_id`, if any.
+pub fn RunningScene.material_screen_vec4(s: view RunningScene, entity_id: str) -> Option<[f32; 4]> {
+    s.motion.material_screen_vec4(entity_id)
 }
 
-/// Number of staged RigLogic facial morph weights for `entity_id`.
-pub fn RunningScene.facial_morph_count(s: RunningScene, entity_id: str) -> u64 {
-    s.motion.facial_morph_count(entity_id)
+/// Zero-allocation O(1) check whether any generic material parameter overrides are staged.
+pub fn RunningScene.has_material_param_overrides(s: view RunningScene) -> bool {
+    !s.motion.material_overrides.is_empty()
 }
 
-/// Number of live RigLogic facial presentation updates dispatched on `RunningScene`.
-pub fn RunningScene.facial_rig_updates(s: RunningScene) -> u64 { s.motion.facial_updates }
-
-/// Zero-allocation check whether any RigLogic facial rig states are currently staged on `RunningScene`.
-pub fn RunningScene.has_staged_facial_rigs(s: RunningScene) -> bool { !s.motion.facial_rigs.is_empty() }
-
-/// Number of RigLogic facial rig states currently staged on `RunningScene`.
-pub fn RunningScene.facial_rig_count(s: RunningScene) -> u64 { s.motion.facial_rigs.len() }
-
-/// Zero-allocation check whether any ML Deformer delta streams are currently staged on `RunningScene`.
-pub fn RunningScene.has_staged_ml_deformers(s: RunningScene) -> bool { !s.motion.ml_deltas.is_empty() }
-
-/// Applies all staged RigLogic facial morph & wrinkle weights directly into a live `world.Poses` table.
-/// Strictly 0 heap allocations and 0 work when no facial rigs are installed.
-pub fn RunningScene.apply_facial_to_poses(s: RunningScene, mut poses: world.Poses) -> u64 {
-    s.motion.apply_facial_to_poses(mut poses)
+/// Number of staged generic material parameter override entries.
+pub fn RunningScene.material_override_count(s: view RunningScene) -> u64 {
+    s.motion.material_overrides.len()
 }
 
-/// Forwards live `Ue6CharacterRuntime` Neural ML Deformer per-vertex corrective deltas for GPU upload
-/// via `LivingModels.send_motion` (`VertexMotion` buffer). Passing an empty slice retires ML streams cleanly.
-pub fn RunningScene.set_ml_deformer_deltas(mut s: RunningScene, move deltas: Vec<StageMlDeformerDeltas>) {
-    s.motion.set_ml_deformer_deltas(move deltas)
+/// Number of live frames where generic material parameter overrides were applied on `RunningScene`.
+pub fn RunningScene.material_param_updates(s: view RunningScene) -> u64 {
+    s.motion.material_override_updates
 }
-
-/// Number of live Neural ML Deformer GPU `VertexMotion` buffer uploads completed.
-pub fn RunningScene.ml_deformer_updates(s: RunningScene) -> u64 { s.motion.ml_deformer_updates }
-
-/// Number of discovered ML Deformer `VertexMotion` GPU streams bound on this scene.
-pub fn RunningScene.ml_deformer_count(s: RunningScene) -> u64 { s.motion.ml_deformer_count() }
 
 /// Number of live skeleton-driven hair groom updates dispatched via `Painter.update_hair_from_skeleton`.
 pub fn RunningScene.hair_skeleton_updates(s: RunningScene) -> u64 {

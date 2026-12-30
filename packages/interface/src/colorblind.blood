@@ -1,0 +1,698 @@
+/// Scientifically Accurate Colorblind Vision Simulation & Daltonization Filters
+/// (Machado 2009 linear-RGB 3x3 matrices + Brettel 1997 two-half-plane LMS dichromacy),
+/// sRGB <-> Linear transfer, WCAG 2.1 Relative Luminance & Contrast Ratio Calculator,
+/// and Subtitle/Caption Accessibility Presets.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace interface
+
+// ============================================================================
+// Color Vision Deficiency Types & 3x3 Linear-RGB Matrix
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ColorVisionDeficiency {
+    None
+    Protanopia
+    Deuteranopia
+    Tritanopia
+    Achromatopsia
+}
+
+@deterministic
+pub fn ColorVisionDeficiency.as_str(k: ColorVisionDeficiency) -> str {
+    match k {
+        .None => "none"
+        .Protanopia => "protanopia"
+        .Deuteranopia => "deuteranopia"
+        .Tritanopia => "tritanopia"
+        .Achromatopsia => "achromatopsia"
+    }
+}
+
+/// Row-major 3x3 linear-RGB color transform matrix (36 bytes).
+@derive(Copy, Eq, Show)
+pub struct ColorMatrix3 {
+    pub m: [f32; 9]
+}
+
+@deterministic
+pub fn ColorMatrix3.identity() -> ColorMatrix3 {
+    ColorMatrix3 {
+        m: [
+            1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+}
+
+@deterministic
+pub fn ColorMatrix3.apply(mat: ColorMatrix3, rgb: [f32; 3]) -> [f32; 3] {
+    let m = mat.m
+    [
+        m[0u64] * rgb[0u64] + m[1u64] * rgb[1u64] + m[2u64] * rgb[2u64],
+        m[3u64] * rgb[0u64] + m[4u64] * rgb[1u64] + m[5u64] * rgb[2u64],
+        m[6u64] * rgb[0u64] + m[7u64] * rgb[1u64] + m[8u64] * rgb[2u64],
+    ]
+}
+
+@deterministic
+pub fn ColorMatrix3.mul(a: ColorMatrix3, b: ColorMatrix3) -> ColorMatrix3 {
+    let out: [f32; 9] = [0.0f32; 9]
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            out[r * 3u64 + c] =
+                a.m[r * 3u64 + 0u64] * b.m[0u64 * 3u64 + c]
+                + a.m[r * 3u64 + 1u64] * b.m[1u64 * 3u64 + c]
+                + a.m[r * 3u64 + 2u64] * b.m[2u64 * 3u64 + c]
+        }
+    }
+    ColorMatrix3 { m: out }
+}
+
+@deterministic
+pub fn ColorMatrix3.lerp(a: ColorMatrix3, b: ColorMatrix3, t: f32) -> ColorMatrix3 {
+    let u = f32_clamp(t, 0.0f32, 1.0f32)
+    let inv = 1.0f32 - u
+    let out: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        out[i] = a.m[i] * inv + b.m[i] * u
+    }
+    ColorMatrix3 { m: out }
+}
+
+// ============================================================================
+// IEC 61966-2-1 sRGB <-> Linear RGB Conversion
+// ============================================================================
+
+@deterministic
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let v = f32_clamp(c, 0.0f32, 1.0f32)
+    if v <= 0.04045f32 {
+        v / 12.92f32
+    } else {
+        std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+@deterministic
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let v = f32_clamp(c, 0.0f32, 1.0f32)
+    if v <= 0.0031308f32 {
+        v * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@deterministic
+pub fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [srgb_to_linear(rgb[0u64]), srgb_to_linear(rgb[1u64]), srgb_to_linear(rgb[2u64])]
+}
+
+@deterministic
+pub fn linear_to_srgb_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [linear_to_srgb(rgb[0u64]), linear_to_srgb(rgb[1u64]), linear_to_srgb(rgb[2u64])]
+}
+
+// ============================================================================
+// Machado 2009 Continuous Severity Linear-RGB 3x3 Simulation Matrices
+// ============================================================================
+// Published precomputed linear-sRGB matrices from:
+// G. M. Machado, M. M. Oliveira, and L. A. F. Fernandes,
+// "A Physiologically-based Model for Simulation of Color Vision Deficiency",
+// IEEE TVCG 15(6), 2009, pp. 1291-1298.
+// Sampled at severities 0.0, 0.2, 0.4, 0.6, 0.8, 1.0 and piecewise-linearly interpolated.
+
+priv fn machado_protan_key(idx: u64) -> ColorMatrix3 {
+    if idx == 0u64 { return ColorMatrix3.identity() }
+    if idx == 1u64 {
+        return ColorMatrix3 { m: [
+            0.856167f32, 0.182038f32, -0.038205f32,
+            0.029342f32, 0.951155f32,  0.019503f32,
+           -0.002880f32, -0.000612f32, 1.003492f32,
+        ] }
+    }
+    if idx == 2u64 {
+        return ColorMatrix3 { m: [
+            0.734765f32, 0.334872f32, -0.069637f32,
+            0.051840f32, 0.919198f32,  0.028963f32,
+           -0.004928f32, -0.004209f32, 1.009137f32,
+        ] }
+    }
+    if idx == 3u64 {
+        return ColorMatrix3 { m: [
+            0.629086f32, 0.464893f32, -0.093979f32,
+            0.068443f32, 0.896591f32,  0.034966f32,
+           -0.006370f32, -0.010324f32, 1.016694f32,
+        ] }
+    }
+    if idx == 4u64 {
+        return ColorMatrix3 { m: [
+            0.409003f32, 0.727938f32, -0.136941f32,
+            0.091326f32, 0.848292f32,  0.060382f32,
+           -0.006138f32, -0.024604f32, 1.030742f32,
+        ] }
+    }
+    // severity == 1.0 (full Protanopia)
+    ColorMatrix3 { m: [
+        0.152286f32,  1.052583f32, -0.204868f32,
+        0.114503f32,  0.786281f32,  0.099216f32,
+       -0.003882f32, -0.048116f32,  1.051998f32,
+    ] }
+}
+
+priv fn machado_deutan_key(idx: u64) -> ColorMatrix3 {
+    if idx == 0u64 { return ColorMatrix3.identity() }
+    if idx == 1u64 {
+        return ColorMatrix3 { m: [
+            0.866435f32, 0.177704f32, -0.044139f32,
+            0.049567f32, 0.939063f32,  0.011370f32,
+           -0.003453f32, 0.007233f32,  0.996220f32,
+        ] }
+    }
+    if idx == 2u64 {
+        return ColorMatrix3 { m: [
+            0.751011f32, 0.331667f32, -0.082678f32,
+            0.093499f32, 0.885850f32,  0.020651f32,
+           -0.006403f32, 0.014518f32,  0.991885f32,
+        ] }
+    }
+    if idx == 3u64 {
+        return ColorMatrix3 { m: [
+            0.651203f32, 0.466527f32, -0.117730f32,
+            0.132506f32, 0.838820f32,  0.028674f32,
+           -0.008777f32, 0.021862f32,  0.986915f32,
+        ] }
+    }
+    if idx == 4u64 {
+        return ColorMatrix3 { m: [
+            0.521501f32, 0.646166f32, -0.167667f32,
+            0.197255f32, 0.764681f32,  0.038064f32,
+           -0.010828f32, 0.032009f32,  0.978819f32,
+        ] }
+    }
+    // severity == 1.0 (full Deuteranopia)
+    ColorMatrix3 { m: [
+        0.367322f32,  0.860646f32, -0.227968f32,
+        0.280085f32,  0.672501f32,  0.047413f32,
+       -0.011820f32,  0.042940f32,  0.968881f32,
+    ] }
+}
+
+priv fn machado_tritan_key(idx: u64) -> ColorMatrix3 {
+    if idx == 0u64 { return ColorMatrix3.identity() }
+    if idx == 1u64 {
+        return ColorMatrix3 { m: [
+            0.926670f32,  0.092514f32, -0.019184f32,
+            0.021191f32,  0.964503f32,  0.014306f32,
+            0.008437f32,  0.054813f32,  0.936750f32,
+        ] }
+    }
+    if idx == 2u64 {
+        return ColorMatrix3 { m: [
+            0.901758f32,  0.127709f32, -0.029467f32,
+            0.029775f32,  0.941068f32,  0.029157f32,
+            0.011022f32,  0.140423f32,  0.848555f32,
+        ] }
+    }
+    if idx == 3u64 {
+        return ColorMatrix3 { m: [
+            0.966794f32,  0.088479f32, -0.055273f32,
+           -0.002967f32,  0.933997f32,  0.068970f32,
+            0.009859f32,  0.292116f32,  0.698025f32,
+        ] }
+    }
+    if idx == 4u64 {
+        return ColorMatrix3 { m: [
+            1.104996f32, -0.004663f32, -0.100333f32,
+           -0.044577f32,  0.932420f32,  0.112157f32,
+            0.007200f32,  0.486538f32,  0.506262f32,
+        ] }
+    }
+    // severity == 1.0 (full Tritanopia)
+    ColorMatrix3 { m: [
+        1.255528f32, -0.076749f32, -0.178779f32,
+       -0.078411f32,  0.930809f32,  0.147602f32,
+        0.004733f32,  0.691367f32,  0.303900f32,
+    ] }
+}
+
+/// Returns the Machado 2009 linear-RGB 3x3 simulation matrix for `kind` at continuous `severity` in `0.0..=1.0`.
+@deterministic
+pub fn machado_simulation_matrix(kind: ColorVisionDeficiency, severity: f32) -> ColorMatrix3 {
+    let s = f32_clamp(severity, 0.0f32, 1.0f32)
+    if s <= 0.0f32 || kind == .None {
+        return ColorMatrix3.identity()
+    }
+    if kind == .Achromatopsia {
+        let gray = ColorMatrix3 { m: [
+            0.2126f32, 0.7152f32, 0.0722f32,
+            0.2126f32, 0.7152f32, 0.0722f32,
+            0.2126f32, 0.7152f32, 0.0722f32,
+        ] }
+        return ColorMatrix3.lerp(ColorMatrix3.identity(), gray, s)
+    }
+    let scaled = s * 5.0f32
+    let idx = std.f32.floor(scaled).to_u64()
+    if idx >= 5u64 {
+        return match kind {
+            .Protanopia => machado_protan_key(5u64)
+            .Deuteranopia => machado_deutan_key(5u64)
+            .Tritanopia => machado_tritan_key(5u64)
+            _ => ColorMatrix3.identity()
+        }
+    }
+    let frac = scaled - idx.to_f32()
+    let a = match kind {
+        .Protanopia => machado_protan_key(idx)
+        .Deuteranopia => machado_deutan_key(idx)
+        .Tritanopia => machado_tritan_key(idx)
+        _ => ColorMatrix3.identity()
+    }
+    let b = match kind {
+        .Protanopia => machado_protan_key(idx + 1u64)
+        .Deuteranopia => machado_deutan_key(idx + 1u64)
+        .Tritanopia => machado_tritan_key(idx + 1u64)
+        _ => ColorMatrix3.identity()
+    }
+    ColorMatrix3.lerp(a, b, frac)
+}
+
+// ============================================================================
+// Brettel 1997 Two-Half-Plane LMS Dichromacy Simulation
+// ============================================================================
+// H. Brettel, F. Viénot, and J. D. Mollon,
+// "Computerized simulation of color appearance for dichromats",
+// JOSA A 14(10), 1997, pp. 2647-2655.
+// Uses two confusion half-planes separated by the neutral equal-energy white plane.
+
+/// Linear-sRGB to LMS (Brettel / Smith-Pokorny D65-normalized so white [1,1,1] -> [1,1,1]).
+priv fn linear_rgb_to_lms_d65(rgb: [f32; 3]) -> [f32; 3] {
+    let m = ColorMatrix3 { m: [
+        0.31399022f32, 0.63951294f32, 0.04649755f32,
+        0.15537241f32, 0.75789446f32, 0.08670142f32,
+        0.01775239f32, 0.10944209f32, 0.87256922f32,
+    ] }
+    m.apply(rgb)
+}
+
+/// Inverse D65-normalized LMS to linear-sRGB.
+priv fn lms_d65_to_linear_rgb(lms: [f32; 3]) -> [f32; 3] {
+    let m = ColorMatrix3 { m: [
+        5.47221206f32, -4.64196010f32,  0.16963708f32,
+       -1.12524190f32,  2.29317094f32, -0.16789520f32,
+        0.02980165f32, -0.19318073f32,  1.16364789f32,
+    ] }
+    m.apply(lms)
+}
+
+/// Simulates dichromacy using Brettel 1997 two-half-plane LMS projection on linear RGB.
+@deterministic
+pub fn simulate_brettel_linear(rgb: [f32; 3], kind: ColorVisionDeficiency, severity: f32) -> [f32; 3] {
+    let s = f32_clamp(severity, 0.0f32, 1.0f32)
+    if s <= 0.0f32 || kind == .None { return rgb }
+    if kind == .Achromatopsia {
+        let y = 0.2126f32 * rgb[0u64] + 0.7152f32 * rgb[1u64] + 0.0722f32 * rgb[2u64]
+        let inv = 1.0f32 - s
+        return [
+            rgb[0u64] * inv + y * s,
+            rgb[1u64] * inv + y * s,
+            rgb[2u64] * inv + y * s,
+        ]
+    }
+    let lms = linear_rgb_to_lms_d65(rgb)
+    let l = lms[0u64]
+    let m = lms[1u64]
+    let sc = lms[2u64]
+    let sim_lms: [f32; 3] = match kind {
+        .Protanopia => {
+            // Half-plane split at S/M = 1 (equal-energy white D65 normalized)
+            let nl = if sc < m {
+                1.05118294f32 * m - 0.05116099f32 * sc
+            } else {
+                0.96095192f32 * m + 0.03904808f32 * sc
+            }
+            [nl, m, sc]
+        }
+        .Deuteranopia => {
+            // Half-plane split at S/L = 1
+            let nm = if sc < l {
+                0.95130920f32 * l + 0.04866992f32 * sc
+            } else {
+                1.04070260f32 * l - 0.04070260f32 * sc
+            }
+            [l, nm, sc]
+        }
+        .Tritanopia => {
+            // Brettel 1997 two-half-plane split at M/L = 1 (cyan vs red-yellow anchors)
+            let ns = if m < l {
+                -0.86744736f32 * l + 1.86727089f32 * m
+            } else {
+                0.34467500f32 * l + 0.65532500f32 * m
+            }
+            [l, m, ns]
+        }
+        _ => lms
+    }
+    let sim_rgb = lms_d65_to_linear_rgb(sim_lms)
+    let inv = 1.0f32 - s
+    [
+        f32_clamp(rgb[0u64] * inv + sim_rgb[0u64] * s, 0.0f32, 1.0f32),
+        f32_clamp(rgb[1u64] * inv + sim_rgb[1u64] * s, 0.0f32, 1.0f32),
+        f32_clamp(rgb[2u64] * inv + sim_rgb[2u64] * s, 0.0f32, 1.0f32),
+    ]
+}
+
+// ============================================================================
+// Daltonization Error-Redistribution Correction Matrix
+// ============================================================================
+
+/// Builds a linear-RGB 3x3 Daltonization correction matrix:
+/// `M_dalton = I + strength * E_corr * (I - M_sim)`
+/// Guarantees exact preservation of neutral grays (`[w, w, w] -> [w, w, w]`) while shifting
+/// lost dichromatic color differences into visible perceptual channels.
+@deterministic
+pub fn daltonization_matrix(kind: ColorVisionDeficiency, severity: f32, strength: f32) -> ColorMatrix3 {
+    let sev = f32_clamp(severity, 0.0f32, 1.0f32)
+    let strn = f32_clamp(strength, 0.0f32, 1.0f32)
+    if sev <= 0.0f32 || strn <= 0.0f32 || kind == .None {
+        return ColorMatrix3.identity()
+    }
+    let sim = machado_simulation_matrix(kind, sev)
+    let id = ColorMatrix3.identity()
+    // err_mat = I - M_sim
+    let err_m: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        err_m[i] = id.m[i] - sim.m[i]
+    }
+    let err_mat = ColorMatrix3 { m: err_m }
+
+    let e_corr = match kind {
+        .Protanopia => ColorMatrix3 { m: [
+            0.0f32, 0.0f32, 0.0f32,
+            0.7f32, 1.0f32, 0.0f32,
+            0.7f32, 0.0f32, 1.0f32,
+        ] }
+        .Deuteranopia => ColorMatrix3 { m: [
+            1.0f32, 0.7f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.7f32, 1.0f32,
+        ] }
+        .Tritanopia => ColorMatrix3 { m: [
+            1.0f32, 0.0f32, 0.7f32,
+            0.0f32, 1.0f32, 0.7f32,
+            0.0f32, 0.0f32, 0.0f32,
+        ] }
+        .Achromatopsia => ColorMatrix3 { m: [
+            0.35f32, -0.25f32, -0.10f32,
+           -0.15f32,  0.35f32, -0.20f32,
+           -0.10f32, -0.25f32,  0.35f32,
+        ] }
+        .None => ColorMatrix3 { m: [0.0f32; 9] }
+    }
+
+    let shift = e_corr.mul(err_mat)
+    let out: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        out[i] = id.m[i] + strn * shift.m[i]
+    }
+    ColorMatrix3 { m: out }
+}
+
+/// Applies Machado 2009 colorblind simulation to an sRGB RGBA color `[r, g, b, a]`.
+@deterministic
+pub fn simulate_colorblind_srgb(rgba: [f32; 4], kind: ColorVisionDeficiency, severity: f32) -> [f32; 4] {
+    if kind == .None || severity <= 0.0f32 { return rgba }
+    let lin = srgb_to_linear_rgb([rgba[0u64], rgba[1u64], rgba[2u64]])
+    let mat = machado_simulation_matrix(kind, severity)
+    let sim = mat.apply(lin)
+    let srgb = linear_to_srgb_rgb([
+        f32_clamp(sim[0u64], 0.0f32, 1.0f32),
+        f32_clamp(sim[1u64], 0.0f32, 1.0f32),
+        f32_clamp(sim[2u64], 0.0f32, 1.0f32),
+    ])
+    [srgb[0u64], srgb[1u64], srgb[2u64], rgba[3u64]]
+}
+
+/// Applies Daltonization color correction to an sRGB RGBA color `[r, g, b, a]`.
+@deterministic
+pub fn daltonize_srgb(rgba: [f32; 4], kind: ColorVisionDeficiency, severity: f32, strength: f32) -> [f32; 4] {
+    if kind == .None || severity <= 0.0f32 || strength <= 0.0f32 { return rgba }
+    let lin = srgb_to_linear_rgb([rgba[0u64], rgba[1u64], rgba[2u64]])
+    let mat = daltonization_matrix(kind, severity, strength)
+    let cor = mat.apply(lin)
+    let srgb = linear_to_srgb_rgb([
+        f32_clamp(cor[0u64], 0.0f32, 1.0f32),
+        f32_clamp(cor[1u64], 0.0f32, 1.0f32),
+        f32_clamp(cor[2u64], 0.0f32, 1.0f32),
+    ])
+    [srgb[0u64], srgb[1u64], srgb[2u64], rgba[3u64]]
+}
+
+// ============================================================================
+// WCAG 2.1 Relative Luminance & Contrast Ratio Calculator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WcagLevel {
+    Fail
+    AaLarge
+    Aa
+    Aaa
+}
+
+/// WCAG 2.1 relative luminance for an sRGB `[r, g, b]` color (`0.0..=1.0`).
+@deterministic
+pub fn wcag_relative_luminance(rgb: [f32; 3]) -> f32 {
+    let r = srgb_to_linear(rgb[0u64])
+    let g = srgb_to_linear(rgb[1u64])
+    let b = srgb_to_linear(rgb[2u64])
+    0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+}
+
+/// Alpha-composites foreground `fg` over opaque background `bg` in sRGB space when `fg.a < 1.0`.
+@deterministic
+priv fn composite_over_bg(fg: [f32; 4], bg: [f32; 4]) -> [f32; 3] {
+    let a = f32_clamp(fg[3u64], 0.0f32, 1.0f32)
+    if a >= 0.9999f32 {
+        return [fg[0u64], fg[1u64], fg[2u64]]
+    }
+    let inv = 1.0f32 - a
+    [
+        fg[0u64] * a + bg[0u64] * inv,
+        fg[1u64] * a + bg[1u64] * inv,
+        fg[2u64] * a + bg[2u64] * inv,
+    ]
+}
+
+/// WCAG 2.1 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` in range `[1.0, 21.0]`.
+@deterministic
+pub fn contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let fg_eff = composite_over_bg(fg, bg)
+    let bg_rgb: [f32; 3] = [bg[0u64], bg[1u64], bg[2u64]]
+    let l1 = wcag_relative_luminance(fg_eff)
+    let l2 = wcag_relative_luminance(bg_rgb)
+    let hi = f32_max(l1, l2)
+    let lo = f32_min(l1, l2)
+    (hi + 0.05f32) / (lo + 0.05f32)
+}
+
+/// WCAG 2.1 contrast ratio as perceived under a color vision deficiency.
+@deterministic
+pub fn contrast_ratio_under_cvd(
+    fg: [f32; 4],
+    bg: [f32; 4],
+    kind: ColorVisionDeficiency,
+    severity: f32,
+) -> f32 {
+    let s_fg = simulate_colorblind_srgb(fg, kind, severity)
+    let s_bg = simulate_colorblind_srgb(bg, kind, severity)
+    contrast_ratio(s_fg, s_bg)
+}
+
+@deterministic
+pub fn wcag_meets_aa(fg: [f32; 4], bg: [f32; 4]) -> bool {
+    contrast_ratio(fg, bg) >= 4.5f32
+}
+
+@deterministic
+pub fn wcag_meets_aa_large(fg: [f32; 4], bg: [f32; 4]) -> bool {
+    contrast_ratio(fg, bg) >= 3.0f32
+}
+
+@deterministic
+pub fn wcag_meets_aaa(fg: [f32; 4], bg: [f32; 4]) -> bool {
+    contrast_ratio(fg, bg) >= 7.0f32
+}
+
+@deterministic
+pub fn wcag_meets_aaa_large(fg: [f32; 4], bg: [f32; 4]) -> bool {
+    contrast_ratio(fg, bg) >= 4.5f32
+}
+
+@deterministic
+pub fn wcag_evaluate(fg: [f32; 4], bg: [f32; 4], large_text: bool) -> WcagLevel {
+    let cr = contrast_ratio(fg, bg)
+    if large_text {
+        if cr >= 4.5f32 { .Aaa }
+        else if cr >= 3.0f32 { .AaLarge }
+        else { .Fail }
+    } else {
+        if cr >= 7.0f32 { .Aaa }
+        else if cr >= 4.5f32 { .Aa }
+        else if cr >= 3.0f32 { .AaLarge }
+        else { .Fail }
+    }
+}
+
+// ============================================================================
+// Subtitle / Caption Accessibility Presets
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CaptionFontScale {
+    Small
+    Medium
+    Large
+    ExtraLarge
+}
+
+@deterministic
+pub fn CaptionFontScale.factor(s: CaptionFontScale) -> f32 {
+    match s {
+        .Small => 0.85f32
+        .Medium => 1.0f32
+        .Large => 1.25f32
+        .ExtraLarge => 1.5f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionEdgeStyle {
+    None
+    DropShadow
+    Outline
+    Raised
+    Depressed
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionPosition {
+    Bottom
+    Top
+    BottomSafe
+}
+
+@derive(Eq, Show)
+pub struct CaptionAccessibilityPreset {
+    pub name: str
+    pub text_color: [f32; 4]
+    pub background_color: [f32; 4]
+    pub window_color: [f32; 4]
+    pub font_scale: CaptionFontScale
+    pub edge_style: CaptionEdgeStyle
+    pub position: CaptionPosition
+    pub show_speaker_names: bool
+    pub show_sound_cues: bool
+    pub max_lines: u32
+    pub letter_spacing_px: f32
+    pub line_height_multiplier: f32
+}
+
+pub fn CaptionAccessibilityPreset.default_standard() -> CaptionAccessibilityPreset {
+    CaptionAccessibilityPreset {
+        name: "standard"
+        text_color: [0.96f32, 0.96f32, 0.96f32, 1.0f32]
+        background_color: [0.06f32, 0.07f32, 0.09f32, 0.85f32]
+        window_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        font_scale: .Medium
+        edge_style: .DropShadow
+        position: .BottomSafe
+        show_speaker_names: true
+        show_sound_cues: true
+        max_lines: 3u32
+        letter_spacing_px: 0.25f32
+        line_height_multiplier: 1.35f32
+    }
+}
+
+pub fn CaptionAccessibilityPreset.high_contrast_yellow() -> CaptionAccessibilityPreset {
+    CaptionAccessibilityPreset {
+        name: "high_contrast_yellow"
+        text_color: [1.0f32, 0.92f32, 0.12f32, 1.0f32]
+        background_color: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        window_color: [0.0f32, 0.0f32, 0.0f32, 0.85f32]
+        font_scale: .Large
+        edge_style: .Outline
+        position: .BottomSafe
+        show_speaker_names: true
+        show_sound_cues: true
+        max_lines: 3u32
+        letter_spacing_px: 0.5f32
+        line_height_multiplier: 1.45f32
+    }
+}
+
+pub fn CaptionAccessibilityPreset.high_contrast_white() -> CaptionAccessibilityPreset {
+    CaptionAccessibilityPreset {
+        name: "high_contrast_white"
+        text_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        background_color: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        window_color: [0.0f32, 0.0f32, 0.0f32, 0.9f32]
+        font_scale: .ExtraLarge
+        edge_style: .Outline
+        position: .BottomSafe
+        show_speaker_names: true
+        show_sound_cues: true
+        max_lines: 2u32
+        letter_spacing_px: 0.5f32
+        line_height_multiplier: 1.5f32
+    }
+}
+
+@deterministic
+pub fn CaptionAccessibilityPreset.contrast(p: CaptionAccessibilityPreset) -> f32 {
+    let solid_bg: [f32; 4] = [p.background_color[0u64], p.background_color[1u64], p.background_color[2u64], 1.0f32]
+    contrast_ratio(p.text_color, solid_bg)
+}
+
+@deterministic
+pub fn CaptionAccessibilityPreset.meets_wcag_aa(p: CaptionAccessibilityPreset) -> bool {
+    p.contrast() >= 4.5f32
+}
+
+@deterministic
+pub fn CaptionAccessibilityPreset.meets_wcag_aaa(p: CaptionAccessibilityPreset) -> bool {
+    p.contrast() >= 7.0f32
+}
+
+pub fn CaptionAccessibilityPreset.to_json(p: CaptionAccessibilityPreset) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", j_str(p.name))
+    o.push("textColor", j_f32_arr4(p.text_color))
+    o.push("backgroundColor", j_f32_arr4(p.background_color))
+    o.push("windowColor", j_f32_arr4(p.window_color))
+    o.push("fontScale", j_f32(p.font_scale.factor()))
+    let edge = match p.edge_style {
+        .None => "none"
+        .DropShadow => "dropShadow"
+        .Outline => "outline"
+        .Raised => "raised"
+        .Depressed => "depressed"
+    }
+    o.push("edgeStyle", j_str(edge))
+    let pos = match p.position {
+        .Bottom => "bottom"
+        .Top => "top"
+        .BottomSafe => "bottomSafe"
+    }
+    o.push("position", j_str(pos))
+    o.push("showSpeakerNames", j_bool(p.show_speaker_names))
+    o.push("showSoundCues", j_bool(p.show_sound_cues))
+    o.push("maxLines", j_u64(p.max_lines.to_u64()))
+    o.push("letterSpacingPx", j_f32(p.letter_spacing_px))
+    o.push("lineHeightMultiplier", j_f32(p.line_height_multiplier))
+    o.push("contrastRatio", j_f32(p.contrast()))
+    o.finish()
+}

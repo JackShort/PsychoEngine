@@ -18,7 +18,7 @@ const reader=(name,start,end,result)=>{
 }
 const readers={
   'player.mjs':reader('player.mjs','let _decoder =','const getEncoder','decodePlayerText'),
-  'runtime.mjs':reader('runtime.mjs','const text = data','const message =','text'),
+  'runtime.mjs':reader('runtime.mjs','const utf8Reader =','const message =','text'),
 }
 
 for(const [name,read] of Object.entries(readers))test(`${name} reads text out of shared and of its own memory`,()=>{

@@ -340,23 +340,39 @@ test "W13-WIRE-1-METAL-1: Default Painter allocates 0 W13 GPU stages and retires
         let baseline = k.dev.leases.live_count()
         let p = w13w_build_scene(192u32, 128u32, 0.0f32, pe_math.Vec3.zero(), 0u32)?
         let t = pe_render.Painter.new(mut k, p, opts)?
+        let atmo = pe_atmosphere.AtmospherePresentation {}
+        let photo = pe_photoreal.PhotorealRenderState.dormant()
+        let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
         assert !t.has_w13_resources()
-        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
-        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
         w13w_send_checked(ctx, mut k.dev, "w13w_default_open")
 
-        let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+        assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
+        assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        let ff = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+            { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                atmo.encode(st, sctx, mut enc, mut d)
+                photo.encode_stage(st, sctx, mut enc, mut d)
+            },
+            { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+            mut ext,
+        )?
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_default_draw")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(ff)
 
         // Strictly ZERO W13 GPU stages allocated or run when all toggles are default false!
-        assert !t.has_w13_resources()
-        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
-        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
-        assert !t.uses_rvt() && !t.uses_weather_surface() && !t.uses_sss_profiles()
-        assert !t.uses_fft_bloom() && !t.uses_eye_photoreal() && !t.uses_nanite_tessellation() && !t.uses_neural_radiance_cache()
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+        assert t.ext_mask == pe_plugin.EXT_NONE
+        assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        assert !photo.uses_rvt() && !atmo.uses_weather_surface() && !ext.subsurface.uses_sss_profiles()
+        assert !ext.bloom.uses_fft_bloom() && !photo.uses_eye_photoreal() && !t.uses_nanite_tessellation() && !t.uses_neural_radiance_cache()
 
+        photo.retire(mut k.dev)
+        pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_default")
         w13w_append_report("W13W_1_DORMANT | w13_allocs=0 leaks=0 val_errors=0")
     }
@@ -383,23 +399,25 @@ test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT 
             let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_open")
 
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert !t.has_fft_bloom() && !t.uses_fft_bloom()
+            assert !ext.bloom.has_gpu() && !ext.bloom.uses_fft_bloom()
             sdr_off = w13w_read_picture_rgba(ctx, w, h)
 
             let .Ok(rb_len) = t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, w, h) else { assert false; return }
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_off_hdr")
             hdr_off = w13w_read_hdr_f32(ctx, rb_len)
             t.release_hdr_region_readback(mut k)
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_off")
         }
 
-        // Run B: fftBloom = true via real game.json
+        // Run B: fftBloom = true via real game.json + `pe_photoreal.PhotorealBloomExt` (`pe_plugin.BloomExtension`)
         let hdr_on = Vec.new<f32>()
         let sdr_on = Vec.new<u32>()
         let fft_disp = 0u64
@@ -415,14 +433,15 @@ test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT 
             let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_open")
 
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert t.has_fft_bloom() && t.uses_fft_bloom()
-            fft_disp = t.fft_bloom_dispatches()
+            assert ext.bloom.has_gpu() && ext.bloom.uses_fft_bloom()
+            fft_disp = ext.bloom.dispatches()
             assert fft_disp == 1u64
             sdr_on = w13w_read_picture_rgba(ctx, w, h)
 
@@ -430,6 +449,7 @@ test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT 
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_on_hdr")
             hdr_on = w13w_read_hdr_f32(ctx, rb_len)
             t.release_hdr_region_readback(mut k)
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_on")
         }
 
@@ -491,22 +511,24 @@ test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT 
             let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_open")
             for fi in 0u32..3u32 {
                 p.lens.seconds = fi.to_f32() * 0.016f32
                 let read_now = fi == 0u32 || fi == 2u32
-                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now })?
+                let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now }, mut ext)?
                 w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_f${fi}")
                 let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
                 assert k.dev.complete_fence(ff)
-                assert t.has_fft_bloom() && t.uses_fft_bloom()
+                assert ext.bloom.has_gpu() && ext.bloom.uses_fft_bloom()
                 if t.has_frame_pass(.Bloom) || t.has_frame_pass(.Glow) {
                     legacy_bloom_passes += 1u32
                 }
                 if fi == 0u32 { taa_on_f1 = w13w_read_picture_rgba(ctx, w, h) }
                 if fi == 2u32 { taa_on_f3 = w13w_read_picture_rgba(ctx, w, h) }
             }
-            assert t.fft_bloom_dispatches() == 3u64
+            assert ext.bloom.dispatches() == 3u64
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_taa_on")
         }
 
@@ -540,12 +562,14 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert !t.has_sss_profiles() && !t.uses_sss_profiles() && t.sss_profile_dispatches() == 0u64
+            assert !ext.subsurface.has_gpu() && !ext.subsurface.uses_sss_profiles() && ext.subsurface.dispatches() == 0u64
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_skip")
         }
 
@@ -570,17 +594,19 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_off_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_off_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert !t.has_sss_profiles() && !t.uses_sss_profiles()
+            assert !ext.subsurface.has_gpu() && !ext.subsurface.uses_sss_profiles()
             px_off = w13w_read_picture_rgba(ctx, w, h)
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_off")
         }
 
-        // Run B: sssProfiles = true via real game.json (WITHOUT force_foreground -> exact non-SSS isolation!)
+        // Run B: sssProfiles = true via real game.json + `pe_photoreal.PhotorealSubsurfaceExt` (WITHOUT force_foreground -> exact non-SSS isolation!)
         let px_on = Vec.new<u32>()
         let sss_disp = 0u64
         {
@@ -603,15 +629,17 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert t.has_sss_profiles() && t.uses_sss_profiles()
-            sss_disp = t.sss_profile_dispatches()
+            assert ext.subsurface.has_gpu() && ext.subsurface.uses_sss_profiles()
+            sss_disp = ext.subsurface.dispatches()
             assert sss_disp == 1u64
             px_on = w13w_read_picture_rgba(ctx, w, h)
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_on")
         }
 
@@ -660,18 +688,20 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_open_${mode}")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let ff = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext)?
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_draw_${mode}")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
             if mode == 0u32 {
-                assert !t.uses_sss_profiles()
+                assert !ext.subsurface.uses_sss_profiles()
                 df_off = w13w_read_picture_rgba(ctx, w, h)
             } else {
-                assert t.has_sss_profiles() && t.uses_sss_profiles() && t.sss_profile_dispatches() == 1u64
+                assert ext.subsurface.has_gpu() && ext.subsurface.uses_sss_profiles() && ext.subsurface.dispatches() == 1u64
                 df_on = w13w_read_picture_rgba(ctx, w, h)
             }
+            pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_df_${mode}")
         }
         let df_border_changed = 0u64
@@ -714,29 +744,36 @@ test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live 
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
-            t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 4096u32, phys_pages_x: 8u32, phys_pages_y: 8u32, max_bakes_per_frame: 24u32 })
+            let photo = pe_photoreal.PhotorealRenderState.dormant()
+            photo.set_rvt_config(mut k.dev, pe_photoreal.RvtConfig { virtual_res: 4096u32, phys_pages_x: 8u32, phys_pages_y: 8u32, max_bakes_per_frame: 24u32 })
             if mode == 1u32 {
                 // Bright yellow-crimson VT decal stamped right on the visible foreground ground!
-                t.push_rvt_decal(pe_render.RvtDecalStampGpu.rect(
+                photo.push_rvt_decal(pe_photoreal.RvtDecalStampGpu.rect(
                     0.0f32, -0.5f32, 3.5f32, 3.5f32, 0.0f32,
                     pe_math.vec3(0.98f32, 0.14f32, 0.04f32), 0.35f32, 0.98f32, 0.0f32,
                 ))
             }
             w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+            let ff = t.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+                { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    photo.encode_stage(st, sctx, mut enc, mut d)
+                })?
+            assert photo.check() is .Ok(())
             w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
-            assert t.has_rvt() && t.uses_rvt()
+            assert photo.has_rvt() && photo.uses_rvt()
             if mode == 0u32 {
                 px_rvt_no_decal = w13w_read_picture_rgba(ctx, w, h)
             } else {
-                let .Some(rst) = t.rvt_stats() else { assert false; return }
+                let .Some(rst) = photo.rvt_stats() else { assert false; return }
                 rvt_res_cnt = rst.resident_count
                 rvt_bakes = rst.total_bakes
                 rvt_decals = rst.decal_count
                 px_rvt_with_decal = w13w_read_picture_rgba(ctx, w, h)
             }
+            photo.retire(mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_rvt_m${mode}")
         }
         let rvt_diff = w13w_pixel_diff(px_rvt_no_decal.view_of(), px_rvt_with_decal.view_of())
@@ -766,27 +803,33 @@ test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live 
             let p = w13w_build_scene(w, h, env.rain, pe_math.Vec3.zero(), 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let atmo = pe_atmosphere.AtmospherePresentation {}
             if mode == 1u32 {
-                t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 256u32, world_extent_m: 24.0f32 })
+                atmo.set_weather_surface_config(mut k, pe_atmosphere.WeatherSurfaceConfig { grid_res: 256u32, world_extent_m: 24.0f32 })
                 // Queue splash impulse & boot footprint BEFORE first `draw()` -> must NEVER be silently dropped!
-                t.push_weather_impulse(pe_render.WeatherImpulseGpu.splash(0.0f32, -0.5f32, 0.55f32, 1.0f32))
-                t.push_weather_footprint(pe_render.FootprintStampGpu.boot(-0.35f32, -0.4f32, 0.35f32, -0.8f32, 0.30f32, 0.14f32))
+                atmo.push_weather_impulse(pe_atmosphere.WeatherImpulseGpu.splash(0.0f32, -0.5f32, 0.55f32, 1.0f32))
+                atmo.push_weather_footprint(pe_atmosphere.FootprintStampGpu.boot(-0.35f32, -0.4f32, 0.35f32, -0.8f32, 0.30f32, 0.14f32))
             }
             w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_open")
             for fi in 0u32..3u32 {
                 p.lens.seconds = fi.to_f32() * 0.05f32
                 p.models.placed[0u64].place = pe_math.Mat4.from_translation(pe_math.vec3(fi.to_f32() * 0.35f32, 1.0f32, -2.5f32))
-                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: fi == 2u32 })?
+                assert atmo.prepare_weather_surface(mut k, t, p, fi == 0u32) is .Ok(())
+                let ff = t.draw_with_stages(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: fi == 2u32 },
+                    { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                        atmo.encode(st, sctx, mut enc, mut d)
+                    })?
+                assert atmo.check() is .Ok(())
                 w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_f${fi}")
                 let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
                 assert k.dev.complete_fence(ff)
             }
             if mode == 0u32 {
-                assert !t.has_weather_surface() && !t.uses_weather_surface()
+                assert !atmo.has_weather_surface() && !atmo.uses_weather_surface() && !atmo.has_gpu()
                 px_wx_off = w13w_read_picture_rgba(ctx, w, h)
             } else {
-                assert t.has_weather_surface() && t.uses_weather_surface()
-                let .Some(wst) = t.weather_surface_stats() else { assert false; return }
+                assert atmo.has_weather_surface() && atmo.uses_weather_surface()
+                let .Some(wst) = atmo.weather_surface_stats() else { assert false; return }
                 wx_frames = wst.frame_index
                 wx_wet = wst.wetness_level
                 wx_puddle = wst.puddle_fill
@@ -794,6 +837,7 @@ test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live 
                 wx_imp = wst.total_impulses
                 px_wx_on = w13w_read_picture_rgba(ctx, w, h)
             }
+            atmo.retire_with_keeper(mut k)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_wx_m${mode}")
         }
         let wx_diff = w13w_pixel_diff(px_wx_off.view_of(), px_wx_on.view_of())
@@ -959,9 +1003,12 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         let baseline = k.dev.leases.live_count()
         let p = w13w_build_scene(w, h, env.rain, pe_math.vec3(10.0f32, 6.0f32, 4.0f32), W13W_SCENE_SKIN)?
         let t = pe_render.Painter.new(mut k, p, opts)?
-        t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
-        t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 128u32, world_extent_m: 16.0f32 })
-        t.push_eye_instance(
+        let atmo = pe_atmosphere.AtmospherePresentation {}
+        let photo = pe_photoreal.PhotorealRenderState.dormant()
+        let ext = pe_photoreal.photoreal_extensions_from_toggles(t.render_toggles())
+        photo.set_rvt_config(mut k.dev, pe_photoreal.RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
+        atmo.set_weather_surface_config(mut k, pe_atmosphere.WeatherSurfaceConfig { grid_res: 128u32, world_extent_m: 16.0f32 })
+        photo.push_eye_instance(
             pe_math.vec3(-0.9f32, 1.35f32, -0.5f32), 0.28f32,
             pe_math.vec3(0.15f32, 0.05f32, 1.0f32).normalize(), .OceanBlue,
         )
@@ -1021,18 +1068,28 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         t.upload_nanite_skinned_mesh(mut k, sk_bounds, sk_verts.view_of(), sk_idxs.view_of(), [dq_id, dq_id])?
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_open")
 
-        // Frame 1: ALL 7 W13 GPU stages execute simultaneously!
-        let f1 = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+        // Frame 1: ALL 7 W13 GPU stages execute simultaneously through `pe_photoreal` + `pe_atmosphere`!
+        assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
+        assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        let f1 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+            { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                atmo.encode(st, sctx, mut enc, mut d)
+                photo.encode_stage(st, sctx, mut enc, mut d)
+            },
+            { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+            mut ext,
+        )?
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw1")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f1)
 
-        assert t.has_rvt() && t.uses_rvt()
-        assert t.has_weather_surface() && t.uses_weather_surface()
-        assert t.has_sss_profiles() && t.uses_sss_profiles()
-        assert t.has_fft_bloom() && t.uses_fft_bloom()
-        assert t.has_eye_photoreal() && t.uses_eye_photoreal() && t.eye_photoreal_draws() == 1u64
-        assert t.eye_photoreal_target_image() is .Some(_)
+        assert photo.has_rvt() && photo.uses_rvt()
+        assert atmo.has_weather_surface() && atmo.uses_weather_surface()
+        assert ext.subsurface.has_gpu() && ext.subsurface.uses_sss_profiles()
+        assert ext.bloom.has_gpu() && ext.bloom.uses_fft_bloom()
+        assert photo.has_eye_photoreal() && photo.uses_eye_photoreal() && photo.eye_photoreal_draws() == 1u64
+        assert photo.eye_photoreal_target_image() is .Some(_)
         assert t.nrc_enabled() && t.uses_neural_radiance_cache()
         assert t.has_nanite_tessellation() && t.uses_nanite_tessellation()
         assert t.extras.w13.last_nanite_tess_used && t.extras.w13.last_nanite_asm_used && t.extras.w13.last_nanite_skinned_used
@@ -1041,19 +1098,37 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         p.lens.width = 160u32
         p.lens.height = 96u32
         t.resize_targets(mut k, [160u32, 96u32], [160u32, 96u32])?
-        let f2 = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+        assert atmo.prepare_weather_surface(mut k, t, p, true) is .Ok(())
+        assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+        let f2 = t.draw_with_stages_and_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+            { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                atmo.encode(st, sctx, mut enc, mut d)
+                photo.encode_stage(st, sctx, mut enc, mut d)
+            },
+            { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+            mut ext,
+        )?
+        assert atmo.check() is .Ok(()) && photo.check() is .Ok(())
         w13w_send_checked(ctx, mut k.dev, "w13w_all7_draw2_resized")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         assert k.dev.complete_fence(f2)
-        assert t.eye_photoreal_draws() == 2u64 && t.fft_bloom_dispatches() == 1u64 && t.sss_profile_dispatches() == 1u64
+        assert photo.eye_photoreal_draws() == 2u64 && ext.bloom.dispatches() == 1u64 && ext.subsurface.dispatches() == 1u64
 
         // Toggle ALL 7 W13 stages OFF -> strictly 0 W13 resources retained!
-        t.set_render_toggles(mut k, pe_render.RenderToggles.default())?
-        assert !t.has_w13_resources()
-        assert !t.has_rvt() && !t.has_weather_surface() && !t.has_sss_profiles()
-        assert !t.has_fft_bloom() && !t.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
+        let off_toggles = pe_render.RenderToggles.default()
+        t.set_render_toggles(mut k, off_toggles)?
+        atmo.sync_render_toggles(mut k, t.render_toggles())
+        photo.sync_render_toggles(mut k.dev, t.render_toggles())
+        ext.bloom.sync_enabled(mut k.dev, false)
+        ext.subsurface.sync_enabled(mut k.dev, false)
+        assert !t.has_w13_resources() && !atmo.has_gpu() && !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+        assert !photo.has_rvt() && !atmo.has_weather_surface() && !ext.subsurface.has_gpu()
+        assert !ext.bloom.has_gpu() && !photo.has_eye_photoreal() && !t.has_nanite_tessellation() && !t.nrc_enabled()
 
         // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
+        atmo.retire_with_keeper(mut k)
+        photo.retire(mut k.dev)
+        pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_all7")
         w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=tess+asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
     }
@@ -1083,32 +1158,39 @@ test "W13-WIRE-1-METAL-8: game.json eyePhotoreal:true projects live 5-phenomenon
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
+            let photo = pe_photoreal.PhotorealRenderState.dormant()
             if mode == 1u32 {
                 // Foreground eye in full view + occluded eye behind opaque hero box (Reverse-Z depth tested!)
-                t.push_eye_instance(
+                photo.push_eye_instance(
                     pe_math.vec3(0.0f32, 1.35f32, -0.55f32), 0.36f32,
                     pe_math.vec3(0.0f32, 0.08f32, 1.0f32).normalize(), .OceanBlue,
                 )
-                t.push_eye_instance(
+                photo.push_eye_instance(
                     pe_math.vec3(0.0f32, 1.0f32, -4.5f32), 0.30f32,
                     pe_math.vec3(0.0f32, 0.0f32, 1.0f32), .HazelGreen,
                 )
-                assert t.eye_instance_count() == 2u64
+                assert photo.eye_instance_count() == 2u64
             }
             w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_open")
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+            let ff = t.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+                { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    photo.encode_stage(st, sctx, mut enc, mut d)
+                })?
+            assert photo.check() is .Ok(())
             w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
             if mode == 0u32 {
-                assert !t.has_eye_photoreal() && !t.uses_eye_photoreal()
+                assert !photo.has_eye_photoreal() && !photo.uses_eye_photoreal()
                 px_off = w13w_read_picture_rgba(ctx, w, h)
             } else {
-                assert t.has_eye_photoreal() && t.uses_eye_photoreal()
-                eye_draws = t.eye_photoreal_draws()
+                assert photo.has_eye_photoreal() && photo.uses_eye_photoreal()
+                eye_draws = photo.eye_photoreal_draws()
                 assert eye_draws == 1u64
                 px_on = w13w_read_picture_rgba(ctx, w, h)
             }
+            photo.retire(mut k.dev)
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_eye_m${mode}")
         }
 

@@ -1,0 +1,496 @@
+/// Wave W14-4 Test Suite for `plugins/ui`:
+/// - CommonUI auto input-device prompt switching with stick-drift deadzone rejection & debounce
+/// - ActionPromptRegistry per-device glyph, chord badge & hold-progress resolution
+/// - ActivatableLayerStack priority layers (Game/GameMenu/Menu/Modal), focus save/restore & handle_back() chain
+/// - Lossless `PEUI` v1 + opt-in `CU01` snapshot/restore/carry rollback fidelity
+/// - Strictly O(1) zero-allocation dormancy proof across 60 ticks on CoW-mounted `UiPluginState`.
+/// (Live Insights profiler now lives strictly in diagnostic plugin `plugins/insights` -> 0 bytes in players!)
+namespace pe_ui
+
+priv fn w14_ui_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. CommonUI Input Device Auto-Switching with Deadzone & Debounce
+// ============================================================================
+
+test "w14_common_ui_device_auto_switch_with_stick_drift_rejection_and_debounce" {
+    let tr = InputDeviceTracker.new(.KeyboardMouse, 0.25f32, 3u32)
+    std.test.assert_eq("initial kbm", tr.active, InputDeviceKind.KeyboardMouse)
+
+    // 30 ticks of analog stick drift strictly below 0.25 deadzone -> zero switches, zero pending!
+    for t in 1u32..=30u32 {
+        let mag = if (t % 3u32) == 0u32 { -0.24f32 } else if (t % 2u32) == 0u32 { 0.18f32 } else { 0.06f32 }
+        assert !tr.observe(InputSignal.analog(.XboxGamepad, mag, t))
+    }
+    std.test.assert_eq("still kbm after drift", tr.active, InputDeviceKind.KeyboardMouse)
+    std.test.assert_eq("zero switches", tr.switch_count, 0u64)
+    std.test.assert_eq("30 jitter ignored", tr.ignored_jitter_count, 30u64)
+    std.test.assert_eq("no pending", tr.pending, Option<InputDeviceKind>.None)
+
+    // Single stray strong touch followed by normal keyboard input -> cancels pending, never flickers!
+    assert !tr.observe(InputSignal.digital(.Touch, 31u32))
+    std.test.assert_eq("pending touch", tr.pending, .Some(InputDeviceKind.Touch))
+    assert !tr.observe(InputSignal.digital(.KeyboardMouse, 32u32))
+    std.test.assert_eq("pending cleared", tr.pending, Option<InputDeviceKind>.None)
+    std.test.assert_eq("still kbm", tr.active, InputDeviceKind.KeyboardMouse)
+
+    // Stale single bump expires cleanly after idle ticks
+    assert !tr.observe(InputSignal.digital(.SwitchGamepad, 33u32))
+    assert tr.pending == .Some(.SwitchGamepad)
+    tr.step_tick(50u32)
+    std.test.assert_eq("stale pending expired", tr.pending, Option<InputDeviceKind>.None)
+
+    // Real sustained Xbox stick deflection (>= 0.25) across 3 distinct ticks -> clean switch on tick 3!
+    assert !tr.observe(InputSignal.analog(.XboxGamepad, 0.72f32, 60u32))
+    assert !tr.observe(InputSignal.analog(.XboxGamepad, 0.80f32, 61u32))
+    assert tr.observe(InputSignal.analog(.XboxGamepad, 0.85f32, 62u32))
+    std.test.assert_eq("switched to xbox", tr.active, InputDeviceKind.XboxGamepad)
+    std.test.assert_eq("switch count 1", tr.switch_count, 1u64)
+
+    // Multiple events within the same tick do not bypass debounce
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    std.test.assert_eq("still xbox same tick", tr.active, InputDeviceKind.XboxGamepad)
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 71u32))
+    assert tr.observe(InputSignal.digital(.DualSenseGamepad, 72u32))
+    std.test.assert_eq("switched to dualsense", tr.active, InputDeviceKind.DualSenseGamepad)
+    std.test.assert_eq("switch count 2", tr.switch_count, 2u64)
+
+    // Locking overrides switching until unlocked
+    tr.lock_device(.Some(.SwitchGamepad))
+    std.test.assert_eq("locked switch", tr.active, InputDeviceKind.SwitchGamepad)
+    assert !tr.observe(InputSignal.digital(.Touch, 80u32))
+    assert !tr.observe(InputSignal.digital(.Touch, 81u32))
+    assert !tr.observe(InputSignal.digital(.Touch, 82u32))
+    std.test.assert_eq("remains locked", tr.active, InputDeviceKind.SwitchGamepad)
+}
+
+// ============================================================================
+// 2. ActionPromptRegistry Per-Device Prompts, Chords & Hold Progress
+// ============================================================================
+
+test "w14_common_ui_action_prompt_registry_per_device_chords_and_hold" {
+    let reg = ActionPromptRegistry.with_standard_defaults()
+    reg.set_hold_progress("heavy_attack", 0.65f32)
+
+    let .Some(p_kbm) = reg.resolve("interact", .KeyboardMouse) else { assert false; return }
+    std.test.assert_eq("kbm interact glyph", p_kbm.glyph, "E")
+    std.test.assert_eq("kbm icon", p_kbm.icon_id, "key_e")
+    assert !p_kbm.is_chord && !p_kbm.is_hold
+
+    let .Some(p_xbox) = reg.resolve("interact", .XboxGamepad) else { assert false; return }
+    std.test.assert_eq("xbox interact", p_xbox.glyph, "X")
+
+    let .Some(p_ps) = reg.resolve("interact", .DualSenseGamepad) else { assert false; return }
+    std.test.assert_eq("dualsense interact", p_ps.glyph, "Square")
+
+    let .Some(p_sw) = reg.resolve("interact", .SwitchGamepad) else { assert false; return }
+    std.test.assert_eq("switch interact", p_sw.glyph, "Y")
+
+    let .Some(p_touch) = reg.resolve("interact", .Touch) else { assert false; return }
+    std.test.assert_eq("touch interact", p_touch.glyph, "Tap")
+
+    // Chord + Hold indicator on heavy_attack
+    let .Some(h_ps) = reg.resolve("heavy_attack", .DualSenseGamepad) else { assert false; return }
+    std.test.assert_eq("ps heavy glyph", h_ps.glyph, "R2")
+    assert h_ps.is_chord && h_ps.modifiers.len() == 1u64 && h_ps.modifiers[0u64] == "L1"
+    assert h_ps.is_hold && h_ps.hold_duration_ms == 600u32
+    assert w14_ui_approx(h_ps.hold_progress, 0.65f32, 1.0e-4f32)
+    assert interface.str_contains(h_ps.to_json().encode(), "\"L1\"")
+
+    // Gamepad fallback: custom action with only KBM + Xbox resolves Xbox glyph for SwitchGamepad
+    reg.bind_device_glyph("dodge", "Dodge", DeviceGlyph.simple(.KeyboardMouse, "Ctrl", "key_ctrl"))
+    reg.bind_device_glyph("dodge", "Dodge", DeviceGlyph.simple(.XboxGamepad, "B", "xbox_b"))
+    let .Some(dodge_sw) = reg.resolve("dodge", .SwitchGamepad) else { assert false; return }
+    std.test.assert_eq("switch fallback to xbox", dodge_sw.glyph, "B")
+
+    std.test.assert_eq("resolve_all count", reg.resolve_all(.XboxGamepad).len(), 6u64)
+}
+
+// ============================================================================
+// 3. ActivatableLayerStack Priority Layers, Focus Save/Restore & Back Chain
+// ============================================================================
+
+test "w14_common_ui_activatable_layer_stack_focus_restore_and_back_chain" {
+    let stack = ActivatableLayerStack.new()
+    std.test.assert_eq("empty routing", stack.effective_routing(), InputRoutingMode.GameOnly)
+
+    // Layer 0: Game HUD
+    let _ = stack.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    std.test.assert_eq("hud routing", stack.effective_routing(), InputRoutingMode.GameOnly)
+
+    // Layer 1: GameMenu (Inventory)
+    let f1 = stack.push(ActivatableWidget.new("inventory", .GameMenu, .GameAndUi, "slot_0"))
+    std.test.assert_eq("inv focus", f1, "slot_0")
+    std.test.assert_eq("inv routing", stack.effective_routing(), InputRoutingMode.GameAndUi)
+    stack.set_focus("slot_14")
+
+    // Layer 2: Menu (Settings)
+    let f2 = stack.push(ActivatableWidget.new("settings", .Menu, .UiOnly, "tab_video"))
+    std.test.assert_eq("settings focus", f2, "tab_video")
+    std.test.assert_eq("settings routing", stack.effective_routing(), InputRoutingMode.UiOnly)
+    stack.set_focus("btn_apply")
+
+    // Layer 3: Modal (Confirm dialog)
+    let f3 = stack.push(ActivatableWidget.new("confirm_quit", .Modal, .UiOnly, "btn_cancel"))
+    std.test.assert_eq("modal focus", f3, "btn_cancel")
+    assert stack.has_modal()
+
+    // Pushing a lower-priority GameMenu widget while Modal is open MUST insert underneath Modal!
+    let _ = stack.push(ActivatableWidget.new("map_overlay", .GameMenu, .GameAndUi, "map_pin"))
+    std.test.assert_eq("modal stays top", stack.top_widget_id(), .Some("confirm_quit"))
+    std.test.assert_eq("focus stays modal", stack.active_focus_id, "btn_cancel")
+
+    // Back #1: intercepts on Modal, closes Modal, AUTOMATICALLY restores focus to "btn_apply"!
+    let b1 = stack.handle_back()
+    assert b1.handled && b1.popped
+    std.test.assert_eq("b1 widget", b1.widget_id, "confirm_quit")
+    std.test.assert_eq("b1 action", b1.action, "close_modal")
+    std.test.assert_eq("b1 restored focus", b1.restored_focus_id, "btn_apply")
+    std.test.assert_eq("stack focus restored", stack.active_focus_id, "btn_apply")
+    assert !stack.has_modal()
+
+    // Test uncancelable modal barrier (`handles_back = false`) -> blocks back from closing Settings!
+    let saving_modal = ActivatableWidget.new("saving_spinner", .Modal, .UiOnly, "spinner")
+    saving_modal.handles_back = false
+    saving_modal.close_on_back = false
+    let _ = stack.push(move saving_modal)
+    let b_block = stack.handle_back()
+    assert b_block.handled && !b_block.popped && b_block.action == "modal_blocked"
+    std.test.assert_eq("spinner still top", stack.top_widget_id(), .Some("saving_spinner"))
+
+    // Pop spinner explicitly -> restores "btn_apply" again!
+    assert stack.pop_by_id("saving_spinner") is .Some(_)
+    std.test.assert_eq("restored after spinner", stack.active_focus_id, "btn_apply")
+
+    // Back #2: closes Settings -> restores focus to "slot_14" (via GameMenu layer below)!
+    let b2 = stack.handle_back()
+    assert b2.handled && b2.popped && b2.widget_id == "settings"
+    std.test.assert_eq("restored to slot_14", stack.active_focus_id, "slot_14")
+    std.test.assert_eq("routing back to GameAndUi", stack.effective_routing(), InputRoutingMode.GameAndUi)
+
+    // Pop GameMenu layer completely -> returns cleanly to GameOnly HUD
+    std.test.assert_eq("popped 2 game_menu widgets", stack.pop_layer(.GameMenu), 2u64)
+    std.test.assert_eq("hud only left", stack.len(), 1u64)
+    std.test.assert_eq("back to GameOnly", stack.effective_routing(), InputRoutingMode.GameOnly)
+    let b_hud = stack.handle_back()
+    assert !b_hud.handled
+}
+
+// ============================================================================
+// 4. CommonUI Rollback Purity (`snapshot` / `restore` / `carry` & Baseline PEUI)
+// ============================================================================
+
+test "w14_common_ui_snapshot_restore_carry_and_baseline_peui_byte_identity" {
+    let sim = UiSimPlugin {}
+
+    // 1. Dormant `UiPluginState` (`common_ui == .None`) emits exact baseline `PEUI` v1 bytes (NO `CU01` trailer!)
+    let baseline = UiPluginState.default()
+    baseline.tick = 12u32
+    baseline.seed = 99u32
+    baseline.revision = 4u64
+    baseline.has_ui = true
+    baseline.active_screen = "menu"
+    baseline.update_count = 12u64
+    let base_bytes = pe_plugin.PluginState.snapshot(baseline)
+    // Verify no CU01 trailer bytes at tail
+    assert base_bytes.len() >= 4u64
+    assert !(base_bytes[base_bytes.len() - 4u64] == 67u8
+        && base_bytes[base_bytes.len() - 3u64] == 85u8
+        && base_bytes[base_bytes.len() - 2u64] == 48u8
+        && base_bytes[base_bytes.len() - 1u64] == 49u8)
+
+    // 2. Mount rich CommonUI state (tracker switches/pending/lock, hold progress, custom prompt, priority layers)
+    let active = baseline.clone()
+    let rt = CommonUiRuntime.with_standard_prompts()
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.10f32, 1u32)) // jitter count = 1
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 2u32))
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 3u32))
+    assert rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 4u32)) // active = XboxGamepad
+    assert !rt.observe_input(InputSignal.digital(.DualSenseGamepad, 5u32))  // pending = DualSense
+    rt.prompts.set_hold_progress("heavy_attack", 0.42f32)
+    rt.prompts.bind_device_glyph("parry", "Parry", DeviceGlyph.chord(.XboxGamepad, "LB", "xbox_lb", ["RT"], 250u32))
+    let _ = rt.layers.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    let _ = rt.layers.push(ActivatableWidget.new("inv", .GameMenu, .GameAndUi, "slot_2"))
+    rt.layers.set_focus("slot_9")
+    let _ = rt.layers.push(ActivatableWidget.new("confirm", .Modal, .UiOnly, "btn_no"))
+    active.mount_common_ui(move rt)
+
+    let active_bytes = pe_plugin.PluginState.snapshot(active)
+    assert active_bytes.len() > base_bytes.len()
+    assert pe_plugin.PluginState.digest(active) != pe_plugin.PluginState.digest(baseline)
+
+    // 3. Lossless restore onto a fresh default state matches bit-for-bit!
+    let restored = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut restored, active_bytes.view_of())?
+    assert restored == active
+    assert pe_plugin.PluginState.snapshot(restored) == active_bytes
+    match restored.common_ui {
+        .Some(rcow) => {
+            let rv = rcow.view()
+            std.test.assert_eq("restored device", rv.tracker.active, InputDeviceKind.XboxGamepad)
+            std.test.assert_eq("restored pending", rv.tracker.pending, .Some(InputDeviceKind.DualSenseGamepad))
+            std.test.assert_eq("restored jitter", rv.tracker.ignored_jitter_count, 1u64)
+            std.test.assert_eq("restored top modal", rv.layers.top_widget_id(), .Some("confirm"))
+            std.test.assert_eq("restored focus", rv.layers.active_focus_id, "btn_no")
+            let .Some(hp) = rv.resolve_prompt("heavy_attack") else { assert false; return }
+            assert w14_ui_approx(hp.hold_progress, 0.42f32, 1.0e-5f32)
+            let .Some(pp) = rv.resolve_prompt("parry") else { assert false; return }
+            std.test.assert_eq("restored custom prompt", pp.glyph, "LB")
+        }
+        .None => assert false
+    }
+
+    // 4. Restoring a baseline snapshot (NO `CU01` trailer) onto an active state resets `common_ui` to `.None`!
+    pe_plugin.PluginState.restore(mut restored, base_bytes.view_of())?
+    assert restored.common_ui is .None
+    assert !restored.has_common_ui()
+    assert pe_plugin.PluginState.snapshot(restored) == base_bytes
+
+    // 5. Corrupt trailing bytes fail atomically without modifying live state!
+    let bad = base_bytes.clone()
+    bad.push(1u8); bad.push(2u8); bad.push(3u8); bad.push(4u8)
+    assert (try pe_plugin.PluginState.restore(mut active, bad.view_of())).is_err()
+    assert active.has_common_ui()
+
+    // 6. `UiSimPlugin.carry` propagates `common_ui` with zero-copy CoW sharing!
+    let carried = UiPluginState.default()
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, active, mut carried, info)?
+    assert carried.has_common_ui()
+    match (active.common_ui, carried.common_ui) {
+        (.Some(a_cow), .Some(c_cow)) => assert a_cow.shares(c_cow)
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 5. Zero-Cost O(1) Dormancy & CoW Sharing Proof Across 60 Ticks
+// ============================================================================
+
+test "w14_dormant_o1_zero_alloc_proof_across_60_ticks_and_cow_sharing" {
+    // 1. Default `UiPluginState` has `common_ui == .None` -> strictly O(1) dormant!
+    let dormant = UiPluginState.default()
+    assert !dormant.has_common_ui()
+    assert dormant.common_ui is .None
+
+    // Baseline `PEUI` v1 snapshot & digest before running dormant ticks
+    let sim = UiSimPlugin {}
+    let ref_state = UiPluginState.default()
+    let alloc0 = std.perf.heap_allocs()
+    for tick in 1u32..=60u32 {
+        let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx)?
+        pe_plugin.SimPlugin.post_physics(sim, mut ref_state, ctx)?
+    }
+    std.test.assert_eq("0 allocs on 60 dormant UI ticks", std.perf.heap_allocs() - alloc0, 0u64)
+    assert dormant.common_ui is .None
+    std.test.assert_eq("60 ticks run", dormant.update_count, 60u64)
+    std.test.assert_eq("exact PEUI digest preserved", pe_plugin.PluginState.digest(dormant), pe_plugin.PluginState.digest(ref_state))
+
+    // 2. CoW sharing proof when CommonUI IS mounted: cloning `UiPluginState` across 60 idle ticks
+    //    never triggers a deep copy of `CommonUiRuntime`!
+    let active = UiPluginState.default()
+    active.mount_common_ui(CommonUiRuntime.with_standard_prompts())
+    assert active.has_common_ui()
+    let copy_before = active.clone()
+    for tick in 1u32..=60u32 {
+        let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut active, ctx)?
+    }
+    // `active.common_ui` and `copy_before.common_ui` still point to the exact same shared Cow allocation!
+    match (active.common_ui, copy_before.common_ui) {
+        (.Some(a_cow), .Some(b_cow)) => assert a_cow.shares(b_cow)
+        _ => assert false
+    }
+
+    active.unmount_common_ui()
+    assert !active.has_common_ui()
+}
+
+// ============================================================================
+// 6. Wave W14B-WIRING-2: Live CommonUI Input Routing & Localization Hooks
+// ============================================================================
+
+test "w14b_live_common_ui_feed_input_event_device_switch_prompts_focus_and_back_routing" {
+    let sim_state = UiPluginState.default()
+
+    // 1. Strictly O(1) 0-allocation dormancy when `common_ui is .None`!
+    let empty_args = interface.MessageArgs.new()
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=20u32 {
+        let r = sim_state.feed_input_event(CommonUiInputEvent.keyboard("Escape", t))
+        assert !r.active && !r.device_switched && !r.consumed_by_ui && r.back_handled is .None
+        assert sim_state.resolve_common_ui_prompt("interact") is .None
+        assert sim_state.common_ui_active_device() is .None
+        assert sim_state.common_ui_routing() == .GameOnly
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // 2. Mount CommonUI with standard prompts and priority layer stack (HUD -> Inventory -> Settings -> Modal)
+    let rt = CommonUiRuntime.with_standard_prompts()
+    let _ = rt.layers.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    let _ = rt.layers.push(ActivatableWidget.new("inventory", .GameMenu, .GameAndUi, "slot_0"))
+    let _ = rt.layers.push(ActivatableWidget.new("settings", .Menu, .UiOnly, "tab_audio"))
+    let _ = rt.layers.push(ActivatableWidget.new("confirm_exit", .Modal, .UiOnly, "btn_no"))
+    sim_state.mount_common_ui(move rt)
+
+    // Initial state: KeyboardMouse active, focus = "btn_no", routing = UiOnly
+    std.test.assert_eq("initial kbm", sim_state.common_ui_active_device(), .Some(InputDeviceKind.KeyboardMouse))
+    std.test.assert_eq("initial focus", sim_state.common_ui_active_focus(), "btn_no")
+    std.test.assert_eq("initial routing", sim_state.common_ui_routing(), InputRoutingMode.UiOnly)
+    let .Some(p_kbm) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("kbm prompt E", p_kbm.glyph, "E")
+
+    // Analog stick drift below deadzone (0.25) -> ignored, NO switch!
+    let r_drift = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.12f32, 1u32))
+    assert r_drift.active && !r_drift.device_switched && r_drift.active_device == .KeyboardMouse
+
+    // Move focus inside modal via live mouse/keyboard event
+    let r_focus = sim_state.feed_input_event(CommonUiInputEvent.mouse("hover", 2u32).with_focus("btn_yes"))
+    assert r_focus.consumed_by_ui
+    std.test.assert_eq("modal focus moved", r_focus.active_focus_id, "btn_yes")
+
+    // 3 distinct ticks of XboxGamepad input -> debounced auto-switch on tick 5!
+    let r_x1 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.82f32, 3u32))
+    let r_x2 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.86f32, 4u32))
+    let r_x3 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_button(.XboxGamepad, "interact", 5u32))
+    assert !r_x1.device_switched && !r_x2.device_switched && r_x3.device_switched
+    std.test.assert_eq("active xbox", r_x3.active_device, InputDeviceKind.XboxGamepad)
+    let .Some(p_x) = r_x3.resolved_prompt else { assert false; return }
+    std.test.assert_eq("xbox interact glyph X", p_x.glyph, "X")
+
+    // Gamepad "B" back action -> intercepts Modal ("confirm_exit"), pops it, restores focus to "tab_audio"!
+    let r_back1 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_button(.XboxGamepad, "B", 6u32))
+    assert r_back1.consumed_by_ui
+    let .Some(bh1) = r_back1.back_handled else { assert false; return }
+    assert bh1.handled && bh1.popped && bh1.widget_id == "confirm_exit" && bh1.action == "close_modal"
+    std.test.assert_eq("focus restored to settings tab", bh1.restored_focus_id, "tab_audio")
+    let .Some(p_cancel_x) = r_back1.resolved_prompt else { assert false; return }
+    std.test.assert_eq("xbox cancel glyph B", p_cancel_x.glyph, "B")
+
+    // Live JSON DualSense event stream -> debounced switch to DualSenseGamepad + Circle back closes Settings -> Inventory!
+    let ev_ps1 = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"interact\"}") catch { _ => { assert false; return } }
+    let ev_ps2 = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"interact\"}") catch { _ => { assert false; return } }
+    let ev_ps_back = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"Circle\"}") catch { _ => { assert false; return } }
+    let _ = sim_state.feed_input_json(ev_ps1, 7u32)
+    let _ = sim_state.feed_input_json(ev_ps2, 8u32)
+    let r_ps3 = sim_state.feed_input_json(ev_ps_back, 9u32)
+    assert r_ps3.device_switched && r_ps3.active_device == .DualSenseGamepad
+    let .Some(bh2) = r_ps3.back_handled else { assert false; return }
+    assert bh2.handled && bh2.popped && bh2.widget_id == "settings"
+    std.test.assert_eq("restored to inventory slot_0", bh2.restored_focus_id, "slot_0")
+    std.test.assert_eq("routing back to GameAndUi", r_ps3.routing, InputRoutingMode.GameAndUi)
+    let .Some(p_ps_int) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("dualsense interact glyph Square", p_ps_int.glyph, "Square")
+
+    // Touch events -> debounced switch to Touch + Back closes Inventory -> HUD (GameOnly)!
+    let _ = sim_state.feed_input_event(CommonUiInputEvent.touch("interact", 10u32))
+    let _ = sim_state.feed_input_event(CommonUiInputEvent.touch("interact", 11u32))
+    let r_t3 = sim_state.feed_input_event(CommonUiInputEvent.touch("Back", 12u32))
+    assert r_t3.device_switched && r_t3.active_device == .Touch
+    let .Some(bh3) = r_t3.back_handled else { assert false; return }
+    assert bh3.handled && bh3.popped && bh3.widget_id == "inventory"
+    std.test.assert_eq("back to GameOnly", r_t3.routing, InputRoutingMode.GameOnly)
+    let .Some(p_touch) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("touch interact Tap", p_touch.glyph, "Tap")
+
+    // Unused variable guard
+    let _ = empty_args
+}
+
+test "w14b_localization_catalog_icu_fallback_dormancy_and_rollback_peui_byte_identity" {
+    let sim = UiSimPlugin {}
+
+    // 1. Baseline dormant `UiPluginState` (`common_ui == .None`, `localization == .None`, `active_locale == ""`)
+    //    emits 100% byte-identical baseline `PEUI` v1 bytes (NO `CU01` or `LC01` trailer!)
+    let baseline = UiPluginState.default()
+    baseline.tick = 10u32
+    baseline.seed = 77u32
+    baseline.revision = 2u64
+    baseline.has_ui = true
+    baseline.active_screen = "title"
+    baseline.update_count = 10u64
+    let base_bytes = pe_plugin.PluginState.snapshot(baseline)
+
+    // Dormant `resolve_localized_text` returns key in O(1) with ZERO catalog/ICU overhead!
+    assert !baseline.has_localization()
+    let empty_args = interface.MessageArgs.new()
+    std.test.assert_eq("dormant key passthrough", baseline.resolve_localized_text("menu.play", empty_args), "menu.play")
+
+    // 2. Mount multi-locale `LocalizationCatalog` with BCP-47 fallback (`fr-CA` -> `fr` -> `en`),
+    //    ICU MessageFormat plurals, and gettext context disambiguation (`msgctxt`)!
+    let cat = interface.LocalizationCatalog.new("en")
+    cat.insert_string("en", "menu.play", "Play Game")
+    cat.insert_string("en", "hud.items", "{count, plural, =0 {No items} one {# item} other {# items}}")
+    cat.insert_context_string("en", .Some("combat"), "action.open", "Draw")
+    cat.insert_context_string("en", .Some("door"), "action.open", "Open")
+    cat.insert_string("fr", "menu.play", "Jouer")
+    cat.insert_string("fr", "hud.items", "{count, plural, =0 {Aucun objet} one {# objet} other {# objets}}")
+    cat.insert_string("fr-CA", "menu.greeting", "Bonjour {name}!")
+
+    let active = baseline.clone()
+    active.mount_localization(move cat)
+    assert active.has_localization()
+    std.test.assert_eq("en play", active.resolve_localized_text("menu.play", empty_args), "Play Game")
+    std.test.assert_eq("ctx combat", active.resolve_localized_text_ctx("combat", "action.open", empty_args), "Draw")
+    std.test.assert_eq("ctx door", active.resolve_localized_text_ctx("door", "action.open", empty_args), "Open")
+
+    // Switch to `fr-CA`: exact hit for `menu.greeting`, fallback to `fr` for `menu.play` & `hud.items`,
+    // fallback to `en` for `door/action.open`!
+    active.set_active_locale("fr_ca")
+    std.test.assert_eq("normalized locale", active.active_locale, "fr-CA")
+    let greet_args = interface.MessageArgs.new()
+    greet_args.set_str("name", "Alex")
+    std.test.assert_eq("fr-CA greeting", active.resolve_localized_text("menu.greeting", greet_args), "Bonjour Alex!")
+    std.test.assert_eq("fr fallback play", active.resolve_localized_text("menu.play", empty_args), "Jouer")
+    let c0 = interface.MessageArgs.new(); c0.set_int("count", 0i64)
+    let c1 = interface.MessageArgs.new(); c1.set_int("count", 1i64)
+    let c5 = interface.MessageArgs.new(); c5.set_int("count", 5i64)
+    std.test.assert_eq("fr plural 0", active.resolve_localized_text("hud.items", c0), "Aucun objet")
+    std.test.assert_eq("fr plural 1", active.resolve_localized_text("hud.items", c1), "1 objet")
+    std.test.assert_eq("fr plural 5", active.resolve_localized_text("hud.items", c5), "5 objets")
+    std.test.assert_eq("en fallback ctx", active.resolve_localized_text_ctx("door", "action.open", empty_args), "Open")
+
+    // Mount CommonUI alongside Localization -> BOTH `CU01` and `LC01` trailers round-trip bit-identically!
+    active.mount_common_ui(CommonUiRuntime.with_standard_prompts())
+    let both_bytes = pe_plugin.PluginState.snapshot(active)
+    assert both_bytes.len() > base_bytes.len()
+
+    let restored = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut restored, both_bytes.view_of())?
+    assert restored == active
+    assert pe_plugin.PluginState.snapshot(restored) == both_bytes
+    std.test.assert_eq("restored fr-CA greeting", restored.resolve_localized_text("menu.greeting", greet_args), "Bonjour Alex!")
+    std.test.assert_eq("restored fr plural 5", restored.resolve_localized_text("hud.items", c5), "5 objets")
+
+    // CoW `carry` shares BOTH `common_ui` and `localization` with zero deep copy!
+    let carried = UiPluginState.default()
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, active, mut carried, info)?
+    assert carried.has_localization() && carried.active_locale == "fr-CA"
+    match (active.localization, carried.localization) {
+        (.Some(ac), .Some(cc)) => assert ac.shares(cc)
+        _ => assert false
+    }
+
+    // Restoring baseline snapshot resets BOTH `common_ui` and `localization` cleanly back to `.None` / `""`!
+    pe_plugin.PluginState.restore(mut restored, base_bytes.view_of())?
+    assert !restored.has_common_ui() && !restored.has_localization() && restored.active_locale.len() == 0u64
+    assert pe_plugin.PluginState.snapshot(restored) == base_bytes
+
+    // Unmounting restores byte-identical baseline `PEUI` v1 bytes!
+    active.unmount_common_ui()
+    active.unmount_localization()
+    active.revision = baseline.revision
+    assert pe_plugin.PluginState.snapshot(active) == base_bytes
+
+    // Corrupt trailer fails atomically without mutating live state!
+    let bad = both_bytes.clone()
+    bad.push(99u8)
+    assert (try pe_plugin.PluginState.restore(mut restored, bad.view_of())).is_err()
+    assert !restored.has_localization()
+}

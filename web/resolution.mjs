@@ -97,10 +97,19 @@ export function deviceProfile(choice,mobile,w,cores){
   if(!Policy)return choice
   return planGrid(w,48,1,MAX_CANVAS_DIMENSION,choice,mobile,cores,'auto',false,0).profile
 }
-export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed=1,preferences},descriptor){
+// Only take a project default on the first ordinary desktop visit. A stored
+// Auto is an explicit preference. Phones and compact devices keep their grid.
+export function startupPreferences({preferences,w,mobile,cores},startup){
+  const quality=startup?.desktopWebQuality
+  if(!quality||preferences.quality!=null||deviceProfile('auto',mobile,w,cores)!=='standard')
+    return displayPreferences(preferences)
+  return displayPreferences({...preferences,quality})
+}
+export function bootDisplay(bindings,inputs,descriptor,startup){
+  const {w,h,dpr,choice,mobile,cores,mode,fixed=1,preferences}=inputs
   connectDisplay(bindings,descriptor)
   if(preferences){
-    const saved=displayPreferences(preferences)
+    const saved=startupPreferences(inputs,startup)
     const grid=planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,saved.quality,mobile,cores,saved.outputResolution,false,saved.resolution==='auto'?0:saved.resolution)
     return {...grid,antiAliasing:saved.antiAliasing}
   }

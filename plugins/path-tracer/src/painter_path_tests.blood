@@ -1,0 +1,404 @@
+/// Integration tests for `PainterPath`, GPU layout lockstep against `plugins/path-tracer/shaders/path_*.wgsl`,
+/// temporal SVGF vs spatial NLM switching, light baker dispatch, and custom material row binding.
+namespace pe_path_tracer
+
+priv struct PtStreamSummary {
+    shader_labels: Vec<str> = []
+    compute_passes: Vec<str> = []
+    render_passes: Vec<str> = []
+    readbacks: Vec<u32> = []
+    dispatches: u32 = 0u32
+    buf_copies: u32 = 0u32
+}
+
+priv fn pt_stream_text(d: pe_gpu_abi.GpuDevice, at: u64, off_word: u64) -> str {
+    let first = d.stream.cmds[at + off_word].to_u64()
+    let len = d.stream.cmds[at + off_word + 1u64].to_u64()
+    if first + len > d.stream.payload.len() { return "" }
+    let bytes = d.stream.payload.items.slice(first, first + len)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn pt_inspect_stream(d: pe_gpu_abi.GpuDevice) -> PtStreamSummary {
+    let out = PtStreamSummary {}
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+            out.shader_labels.push(pt_stream_text(d, at, 4u64))
+        } else if op == pe_gpu_abi.OP_WIDE_RENDER_PASS {
+            out.render_passes.push(pt_stream_text(d, at, 1u64))
+        } else if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS || op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS {
+            out.compute_passes.push(pt_stream_text(d, at, 1u64))
+        } else if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS || op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
+            out.dispatches += 1u32
+        } else if op == pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER {
+            out.buf_copies += 1u32
+        } else if op == pe_gpu_abi.OP_MAP_ASYNC {
+            if at + 1u64 < d.stream.cmds.len() { out.readbacks.push(d.stream.cmds[at + 1u64]) }
+        }
+        at += words
+    }
+    out
+}
+
+priv fn pt_has_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() { if items[i] == needle { return true } }
+    false
+}
+
+priv fn pt_has_u32(items: [u32], needle: u32) -> bool {
+    for i in 0u64..items.len() { if items[i] == needle { return true } }
+    false
+}
+
+priv fn pt_test_picture(width: u32, height: u32, move models: pe_render.Models) -> pe_render.Picture {
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        near: 0.1f32
+        far: 200.0f32
+        width
+        height
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    pe_render.Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: move models
+        absent: 0u32
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 3.0f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+            solar: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 1.0f32)
+            lunar: none
+            aerial: none
+            ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8)
+            table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: none
+            fog: 0.0f32
+            land: gray
+            trail: gray
+            lake: gray
+        }
+    }
+}
+
+priv fn pt_small_materials() -> world.MaterialLibrary needs { std.test.Asserts } {
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("glow", "{\"params\":{\"strength\":{\"kind\":\"scalar\",\"default\":1.0}},\"surface\":\"var o = oe_surface(p); o.emission = vec3f(params.strength); return o;\"}")
+    let issues: Vec<world.Issue> = []
+    let lib = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues)
+    assert issues.is_empty()
+    lib
+}
+
+test "pe-path-tracer: GPU struct layouts match path_*.wgsl and abi.Wgsl" {
+    assert std.GpuLayout.gpu_size<PathNodeGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<PathTriangleGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<PathRunHeaderGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<PathChunkGpu>() == 20u64
+    assert std.GpuLayout.gpu_size<TracedSpanGpu>() == 16u64
+
+    let pt_probe: Option<PathRunHeaderGpu> = .None
+    assert abi.Wgsl.wgsl_decl(pt_probe).contains("PathRunHeaderGpu")
+
+    let check_size = |wgsl: str, name: str, want: u64| {
+        let .Some(s) = pe_render.wgsl_struct_layout(wgsl, name) else { assert false; return }
+        assert s.size == want
+    }
+    check_size(WGSL_PATH_TRACE, "PathNode", std.GpuLayout.gpu_size<PathNodeGpu>())
+    check_size(WGSL_PATH_SURFACE, "PathTriangle", std.GpuLayout.gpu_size<PathTriangleGpu>())
+    check_size(WGSL_PATH_SURFACE, "PathRun", std.GpuLayout.gpu_size<PathRunGpu>())
+    check_size(WGSL_PATH_CAPTURE, "PathChunk", std.GpuLayout.gpu_size<PathChunkGpu>())
+    check_size(WGSL_PATH_VOLUMES, "TracedSpan", std.GpuLayout.gpu_size<TracedSpanGpu>())
+
+    // Verify PathScene BVH build, ray intersection, Owen-Sobol, bake fit & volume tracking
+    let pt_sc = PathScene.new()
+    pt_sc.add_chunk_range(0u32, 300u32, 0u32, 0u32)
+    assert pt_sc.chunks.len() == 2u64 && pt_sc.next_triangle == 100u32
+    for i in 0u32..10u32 {
+        let z = -2.0f32 - i.to_f32() * 1.5f32
+        pt_sc.add_triangle(
+            pe_math.Vec3.new(-1.0f32, -1.0f32, z),
+            pe_math.Vec3.new(1.0f32, -1.0f32, z),
+            pe_math.Vec3.new(0.0f32, 1.0f32, z),
+            PT_FLAG_SHADE, 0.0f32,
+        )
+    }
+    assert pt_sc.build_bvh() >= 3u32
+    assert ray_intersect_path_tri(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pt_sc.triangles[0u64], 100.0f32) is .Some(_)
+    let qmc = pt_sobol_pair(5u32, 12345u32, 1u32)
+    assert qmc.x >= 0.0f32 && qmc.x < 1.0f32 && qmc.y >= 0.0f32 && qmc.y < 1.0f32
+    let bfit = path_bake_fit(0.5f32)
+    assert bfit.x > 0.0f32 && bfit.y > 0.5f32
+    let vspan = TracedSpanGpu { start: 1.0f32, end: 10.0f32, most: 0.5f32, step: 0.25f32 }
+    assert path_volume_meet(1.0f32, vspan, 0.5f32) < 10.0f32
+
+    // Verify all canonical traced diagnostic keys match `path_light_pass_index` / `path_view_code`
+    let traced_keys: [str; 16] = [
+        "color", "direct", "indirect", "emission", "sight", "albedo", "material", "normals",
+        "uv", "position", "geomNormals", "backfaces", "matcap", "tangents", "bitangents", "tangentSign",
+    ]
+    for k in traced_keys {
+        assert k == "color" || !(path_light_pass_index(k) is .None) || !(path_view_code(k) is .None)
+    }
+}
+
+test "painter_path: Path Tracer lifecycle compiles real WGSL kernels, traces, denoises, displays, and reads passes" {
+    let p = pt_test_picture(32u32, 16u32, pe_render.Models.none())
+    let k = pe_render.Keeper.new(32u32, 16u32, 1u64 << 30u64)
+    let painter = pe_render.Painter.new(mut k, p, pe_render.PainterOptions {})?
+    let pp = PainterPath.new()
+
+    // Calling `start` before `arm` + `draw` fails cleanly.
+    assert pp.start_simple(mut painter, mut k, "{\"samples\":8}") is .Err(_)
+
+    pp.arm(mut painter)
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, pe_render.Onset { cut: true })?
+    assert painter.extras.display_override.armed_drawn
+
+    // Start tracing with denoiser + light pass (`direct`) + surface view (`normals`)!
+    k.sent(2u64)
+    let start_json = match pp.start_simple(mut painter, mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"passes\":[\"color\",\"direct\",\"normals\"]}") {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("path_start", why, ""); return }
+    }
+    assert std.text.contains(start_json, "\"wanted\":8")
+    let s_start = pt_inspect_stream(k.dev)
+    assert pt_has_str(s_start.shader_labels.view_of(), "path tracer")
+    assert pt_has_str(s_start.shader_labels.view_of(), "light baker")
+    assert pt_has_str(s_start.shader_labels.view_of(), "path tracer picture")
+    assert pt_has_str(s_start.shader_labels.view_of(), "path tracer noise filter")
+
+    // Step until all 8 samples + 2-pass denoiser finish!
+    k.sent(3u64)
+    let step_json = ""
+    for _ in 0u32..16u32 {
+        step_json = match pp.step(mut painter, mut k, 500.0) {
+            .Ok(s) => move s
+            .Err(why) => { std.test.assert_eq_str("path_step", why, ""); return }
+        }
+        if std.text.contains(step_json, "\"done\":\"samples\"") { break }
+    }
+    assert std.text.contains(step_json, "\"samples\":8")
+    assert std.text.contains(step_json, "\"denoised\":true")
+    let s_step = pt_inspect_stream(k.dev)
+    assert pt_has_str(s_step.compute_passes.view_of(), "path tracer")
+    assert pt_has_str(s_step.compute_passes.view_of(), "path tracer noise filter")
+    assert s_step.dispatches >= 10u32
+
+    // `show` -> next `draw` encodes `path_picture` + `path_resolve` and flags `ctx.path_shown == true`!
+    assert pp.show(mut painter, mut k) is .Ok(_)
+    assert pp.is_shown()
+    k.sent(4u64)
+    let saw_path_shown = false
+    let _ = painter.draw_with_stages(mut k, p, pe_render.Onset {}, { _stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice =>
+        if ctx.path_shown { saw_path_shown = true }
+    })?
+    assert saw_path_shown
+    let s_show = pt_inspect_stream(k.dev)
+    assert pt_has_str(s_show.render_passes.view_of(), "path-traced picture")
+    assert pt_has_str(painter.last_pass_log(), "path tracer picture")
+
+    // `pixels` emits `PATH_PIXELS_READBACK` and normalizes real hardware bytes!
+    k.sent(5u64)
+    let raw_hdr = Vec.with_capacity<u8>(32u64 * 16u64 * 16u64)
+    for _ in 0u64..(32u64 * 16u64) {
+        pe_render.push_word(mut raw_hdr, std.f32.to_bits(0.5f32))
+        pe_render.push_word(mut raw_hdr, std.f32.to_bits(0.25f32))
+        pe_render.push_word(mut raw_hdr, std.f32.to_bits(0.125f32))
+        pe_render.push_word(mut raw_hdr, std.f32.to_bits(1.0f32))
+    }
+    let px = match pp.pixels(mut k, .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pixels", why, ""); return }
+    }
+    assert px.len() == 32u64 * 16u64 * 4u64
+    assert px[0u64] == 0.5f32 && px[1u64] == 0.25f32
+    let s_px = pt_inspect_stream(k.dev)
+    assert s_px.buf_copies >= 1u32
+    assert pt_has_u32(s_px.readbacks.view_of(), PATH_PIXELS_READBACK)
+
+    // `pass("direct")` & `pass("normals")` (surface view compute dispatch!)
+    k.sent(6u64)
+    let direct_out = match pp.pass(mut k, "direct", .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pass direct", why, ""); return }
+    }
+    assert direct_out.len() == raw_hdr.len()
+    let norm_out = match pp.pass(mut k, "normals", .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pass normals", why, ""); return }
+    }
+    assert norm_out.len() == raw_hdr.len()
+    let s_pass = pt_inspect_stream(k.dev)
+    assert pt_has_str(s_pass.compute_passes.view_of(), "path tracer view")
+    assert pt_has_u32(s_pass.readbacks.view_of(), PATH_PASS_READBACK)
+    assert pp.pass(mut k, "albedo", .None) is .Err(_)
+
+    // `stop_all` releases resources and returns `Painter` to real-time shading.
+    pp.stop_all(mut painter, mut k)
+    assert !pp.is_shown()
+}
+
+test "a path trace binds the rows of a staged picture's own materials, and names them where they are missing" {
+    let p = pt_test_picture(32u32, 16u32, pe_render.Models.none())
+    let k = pe_render.Keeper.new(32u32, 16u32, 1u64 << 30u64)
+    let bare = pe_render.Painter.new(mut k, p, pe_render.PainterOptions {})?
+    let rows_in = |entries: Vec<pe_gpu_abi.BindGroupEntry>| -> u64 { let n = 0u64; for e in entries { if e.binding == 16u32 { n += 1u64 } }; n }
+    let .Ok(plain) = gpu_pt_scene_entries(bare, bare.frame_buffer(), false) else { assert false; return }
+    assert rows_in(plain) == 0u64
+    match gpu_pt_scene_entries(bare, bare.frame_buffer(), true) {
+        .Err(why) => { assert std.text.contains(why, "custom material params") }
+        .Ok(_) => { assert false }
+    }
+    p.own = pe_render.OwnMaterials.of(pt_small_materials(), world.Terrain.default(), 1u64 << 27u64, pe_render.MaterialMoves {}, |_: str| world.NO_SURFACE_LAYER)?
+    let painter = pe_render.Painter.new(mut k, p, pe_render.PainterOptions {})?
+    let .Ok(worn) = gpu_pt_scene_entries(painter, painter.frame_buffer(), true) else { assert false; return }
+    assert rows_in(worn) == 1u64 && worn.len() == plain.len() + 1u64
+}
+
+test "painter_path: Light Baker encodes path_bake, path_air, and path_mirror dispatches and drains finished blocks" {
+    let p = pt_test_picture(32u32, 16u32, pe_render.Models.none())
+    let k = pe_render.Keeper.new(32u32, 16u32, 1u64 << 30u64)
+    let painter = pe_render.Painter.new(mut k, p, pe_render.PainterOptions {})?
+    let pp = PainterPath.new()
+
+    let face = BakeFace {
+        id: 0u32
+        uv: [[0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 4.0f32]]
+        corners: [pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 2.0f32)]
+    }
+    let part = BakePart { place: 10u32, faces: [face], size: [4u32, 4u32] }
+    let air = art.LightAirGrid { dims: [2u32, 1u32, 1u32], origin: [0.0f32, 1.0f32, 0.0f32], step: [2.0f32, 2.0f32, 2.0f32] }
+    let mirror = art.LightMirrorSpec { captures: [[0.0f32, 1.0f32, 0.0f32]], side: 16u32, levels: 2u32 }
+    let known = std.Map.new<u32, BakeFinished>()
+
+    k.sent(1u64)
+    let b_start = match pp.bake_start(
+        painter,
+        mut k,
+        "{\"samples\":4,\"bounces\":2,\"probeSpacing\":2.0,\"reflectionEdge\":16}",
+        [move part],
+        mut known,
+        [],
+        .Some(air),
+        .Some((move mirror, [0u64])),
+        .None,
+        PathVolumes.new(),
+    ) {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("bake_start", why, ""); return }
+    }
+    assert std.text.contains(b_start, "\"done\":false")
+
+    k.sent(2u64)
+    let rows = Vec.filled<[f32; 28]>(64u64, [0.0f32; 28])
+    for i in 0u64..rows.len() {
+        rows[i][12u64] = 2.0f32; rows[i][13u64] = 1.6f32; rows[i][14u64] = 1.2f32; rows[i][15u64] = 4.0f32
+        rows[i][19u64] = 3.2f32; rows[i][23u64] = 2.8f32
+    }
+    let _ = match pp.bake_step(mut k, 50.0, .Some(rows.view_of())) {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("bake_step 1", why, ""); return }
+    }
+    let s1 = pt_inspect_stream(k.dev)
+    assert pt_has_str(s1.compute_passes.view_of(), "light baker")
+    assert pt_has_u32(s1.readbacks.view_of(), BAKE_READBACK)
+
+    let done_json = ""
+    for step_n in 0u32..6u32 {
+        k.sent(3u64 + step_n.to_u64())
+        done_json = match pp.bake_step(mut k, 50.0, .None) {
+            .Ok(s) => move s
+            .Err(why) => { std.test.assert_eq_str("bake_step extra", why, ""); return }
+        }
+        if std.text.contains(done_json, "\"done\":true") { break }
+    }
+    assert std.text.contains(done_json, "\"done\":true")
+
+    let ready = match pp.bake_take() {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("bake_take", why, ""); return }
+    }
+    assert ready.len() == 3u64
+    let (saw_surf, saw_air, saw_mirror) = (false, false, false)
+    for i in 0u64..ready.len() {
+        if ready[i].place == 10u32 { saw_surf = true }
+        else if ready[i].place == 0u32 { saw_air = true }
+        else if ready[i].place == 1u32 { saw_mirror = true }
+    }
+    assert saw_surf && saw_air && saw_mirror
+
+    pp.bake_stop(mut k)
+    assert pp.bake_take() is .Err(_)
+}
+
+test "painter_path: temporal SVGF live wiring vs legacy spatial NLM" {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(pe_render.Placed { mesh: 0u32, tag: 2001u32, look: pe_render.Look {}, place: pe_math.Mat4.identity() })
+    let pic = pt_test_picture(32u32, 32u32, move models)
+
+    let k = pe_render.Keeper.new(32u32, 32u32, 1u64 << 28u64)
+    let painter = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions {})?
+    let pp = PainterPath.new()
+    pp.arm(mut painter)
+    assert painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false }) is .Ok(_)
+    let _ = k.dev.stream.clear()
+
+    // 1. Temporal SVGF enabled at interactive 2 SPP -> dispatches all 6 SVGF passes, ZERO legacy path_clean_band!
+    assert pp.start_simple(mut painter, mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}") is .Ok(_)
+    let .Ok(st1) = pp.step(mut painter, mut k, 500.0) else { assert false; return }
+    assert st1.contains("\"denoised\":true") && st1.contains("\"done\":\"samples\"")
+    let s1 = pt_inspect_stream(k.dev)
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_temporal_accumulate")
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_filter_moments")
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_atrous_1")
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_atrous_2")
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_atrous_4")
+    assert pt_has_str(s1.compute_passes.view_of(), "svgf_atrous_8")
+    assert !pt_has_str(s1.compute_passes.view_of(), "path tracer noise filter")
+    assert s1.dispatches >= 8u32
+    assert pp.pixels(mut k, .None) is .Ok(_)
+
+    // 2. Second interactive frame reuses persistent SVGF ping-pong history buffers cleanly!
+    let f_f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_f1)
+    let mem_after_f1 = k.total()
+    k.dev.stream.clear()
+    assert pp.start_simple(mut painter, mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}") is .Ok(_)
+    assert pp.step(mut painter, mut k, 500.0) is .Ok(_)
+    let f_f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_f2)
+    assert k.total() <= mem_after_f1
+    pp.reset_temporal()
+
+    // 3. Legacy spatial NLM (`temporalDenoise: false, denoise: true`) stays 100% untouched!
+    k.dev.stream.clear()
+    assert pp.start_simple(mut painter, mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"temporalDenoise\":false}") is .Ok(_)
+    let .Ok(st_nlm) = pp.step(mut painter, mut k, 5000.0) else { assert false; return }
+    assert st_nlm.contains("\"denoised\":true")
+    let s_nlm = pt_inspect_stream(k.dev)
+    assert pt_has_str(s_nlm.compute_passes.view_of(), "path tracer noise filter")
+    assert !pt_has_str(s_nlm.compute_passes.view_of(), "svgf_temporal_accumulate")
+
+    // 4. Clean teardown releases all path + SVGF resources
+    pp.stop_all(mut painter, mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+}

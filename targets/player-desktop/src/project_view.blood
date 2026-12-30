@@ -160,7 +160,7 @@ priv fn read_sky(root: str, p: world.Project, mut issues: Vec<world.Issue>) -> a
         .Ok(b) => move b
         .Err(why) => { issues.push(lacks(why)); return art.SkyPackage {} }
     }
-    art.package_sky(bytes.view_of(), sky.filter is .Some(.Box)) catch {
+    art_cook.package_sky(bytes.view_of(), sky.filter is .Some(.Box)) catch {
         why => { issues.push(lacks("'${a.source}' is no sky that this version reads: ${why}")); art.SkyPackage {} }
     }
 }
@@ -171,10 +171,26 @@ pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32,
     let pe_render.Staged { lens, now, scenery, terrain, models, lamps, tiles, own, issues } = pe_render.Staged.of(p, library, width, height, supplied, selected, compact, materials, sample, alpha, seconds, pieces, binding, finest)
     let env = p.game.environment
     let weather = env.weather()
-    let (sky, _gain) = sky_light(pe_atmosphere.SkyEnvironment.of(env), weather, lens.eye, 0.0f32)
     now.exposure = weather.exposure
     let air = pe_render.PictureAir.of(env)
+    let sky = pe_render.SkyLight {
+        sun: pe_math.Vec4.zero(), direct: pe_math.Vec4.zero(), solar: pe_math.Vec4.zero()
+        lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32, ambient: pe_math.Vec3.zero(), diffuse: [pe_math.Vec4.zero(); 9]
+        table: [], table_size: [0u32, 0u32]
+    }
+    let resolved_atmo = false
+    // #if pe-atmosphere
+    let (atmo_sky, _gain) = sky_light(pe_atmosphere.SkyEnvironment.of(env), weather, lens.eye, 0.0f32)
+    sky = move atmo_sky
     air.clouds = .Some(planet_clouds(pe_atmosphere.ResolvedClouds.resolve(pe_atmosphere.SkyEnvironment.of(env), weather)))
+    resolved_atmo = true
+    // #endif pe-atmosphere
+    if !resolved_atmo {
+        let fallback_sky = pe_stage.SceneSky.of(env, compact)
+        sky.exposure_gain = fallback_sky.shine(lens.eye, 0.0f32, mut sky)
+        air.clouds = .Some(fallback_sky.clouds())
+    }
     let picture = pe_render.Picture {
         lens
         sky: move sky
@@ -210,7 +226,7 @@ priv fn read_fixed_scenery(root: str, p: world.Project, mut picture: pe_render.P
         if e.gas is .Some(gas) && !sources.contains(gas.asset) && p.assets.get_view(gas.asset) is .Some(a) {
             let _ = sources.insert(gas.asset.clone(), asset_bytes(root,a))
         }
-        if e.has_prop && art.prop_spec_of_entity(e) is .Some(spec) && spec.asset is .Some(key) && p.assets.get_view(key) is .Some(a) {
+        if e.has_prop && art_cook.prop_spec_of_entity(e) is .Some(spec) && spec.asset is .Some(key) && p.assets.get_view(key) is .Some(a) {
             if !sources.contains(key) { let _ = sources.insert(key.clone(), asset_bytes(root, a)) }
         }
     }
@@ -222,7 +238,7 @@ priv fn read_fixed_scenery(root: str, p: world.Project, mut picture: pe_render.P
         let low = "${name}~base"
         if p.assets.get_view(low) is .Some(detail) { let _ = sources.insert(low.clone(), asset_bytes(root, detail)) }
     }
-    let fixed = art.fixed_in_water(p, sources, true, pe_stock.DesktopPluginSet.static_water(p), .Some(picture.tier.is_compact())) catch { why => return .Err("scenery cook failed: ${why}") }
+    let fixed = art_cook.fixed_in_water(p, sources, true, pe_stock.DesktopPluginSet.static_water(p), .Some(picture.tier.is_compact())) catch { why => return .Err("scenery cook failed: ${why}") }
     picture.take_scenery(move fixed, binding)
 }
 

@@ -307,17 +307,10 @@ test "Wave 3A: all 26 GPU structs locked byte-for-byte against crates/render/src
     assert std.GpuLayout.gpu_size<DebugMarkGpu>() == 64u64
     assert std.GpuLayout.gpu_size<interface.UiDraw>() == 128u64
     assert std.GpuLayout.gpu_size<interface.UiDisplayUniform>() == 32u64
-    assert std.GpuLayout.gpu_size<PathNodeGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<PathTriangleGpu>() == 48u64
-    assert std.GpuLayout.gpu_size<PathRunHeaderGpu>() == 80u64
-    assert std.GpuLayout.gpu_size<PathChunkGpu>() == 20u64
-    assert std.GpuLayout.gpu_size<TracedSpanGpu>() == 16u64
 
     // Verify abi.Wgsl declaration generation on newly added structs
     let p_probe: Option<ProbeGpu> = .None
     assert abi.Wgsl.wgsl_decl(p_probe).contains("ProbeGpu")
-    let pt_probe: Option<PathRunHeaderGpu> = .None
-    assert abi.Wgsl.wgsl_decl(pt_probe).contains("PathRunHeaderGpu")
     let lv_probe: Option<LampViewGpu> = .None
     assert abi.C.c_decl(lv_probe).contains("LampViewGpu")
 }
@@ -641,30 +634,6 @@ test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer,
         50.0f32, 16.0f32 / 9.0f32, 0.07f32, 490.0f32, 0.0, true, CameraArmConfig.default(), wall, subj,
     )
     assert arm_res.obstructed && arm_res.distance < 2.5f32 && arm_res.framing.fit
-
-    // 7. PathTracer scene pack, BVH build, ray intersection, Owen-Sobol & volume tracking
-    let pt_sc = PathScene.new()
-    pt_sc.add_chunk_range(0u32, 300u32, 0u32, 0u32)
-    assert pt_sc.chunks.len() == 2u64 && pt_sc.next_triangle == 100u32
-    for i in 0u32..10u32 {
-        let z = -2.0f32 - i.to_f32() * 1.5f32
-        pt_sc.add_triangle(
-            pe_math.Vec3.new(-1.0f32, -1.0f32, z),
-            pe_math.Vec3.new(1.0f32, -1.0f32, z),
-            pe_math.Vec3.new(0.0f32, 1.0f32, z),
-            PT_FLAG_SHADE, 0.0f32,
-        )
-    }
-    let bvh_n = pt_sc.build_bvh()
-    assert bvh_n >= 3u32
-    let hit0 = ray_intersect_path_tri(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pt_sc.triangles[0u64], 100.0f32)
-    assert hit0 is .Some(_)
-    let qmc = pt_sobol_pair(5u32, 12345u32, 1u32)
-    assert qmc.x >= 0.0f32 && qmc.x < 1.0f32 && qmc.y >= 0.0f32 && qmc.y < 1.0f32
-    let bfit = path_bake_fit(0.5f32)
-    assert bfit.x > 0.0f32 && bfit.y > 0.5f32
-    let vspan = TracedSpanGpu { start: 1.0f32, end: 10.0f32, most: 0.5f32, step: 0.25f32 }
-    assert path_volume_meet(1.0f32, vspan, 0.5f32) < 10.0f32
 
     // 8. Diagnostics, VisualDiff, QualityTier, Pools & DeviceLoss
     assert diagnostic_channel_code("lampIrradiance") == .Some(21u32)
@@ -1689,11 +1658,6 @@ test "Real WGSL linking, entry points, @group/@binding integrity, @pod/@gpu_layo
         assert_wgsl_struct_size(WGSL_UI, "Display", std.GpuLayout.gpu_size<interface.UiDisplayUniform>())
         assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Scene", std.GpuLayout.gpu_size<DebugSceneGpu>())
         assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Mark", std.GpuLayout.gpu_size<DebugMarkGpu>())
-        assert_wgsl_struct_size(WGSL_PATH_TRACE, "PathNode", std.GpuLayout.gpu_size<PathNodeGpu>())
-        assert_wgsl_struct_size(WGSL_PATH_SURFACE, "PathTriangle", std.GpuLayout.gpu_size<PathTriangleGpu>())
-        assert_wgsl_struct_size(WGSL_PATH_SURFACE, "PathRun", std.GpuLayout.gpu_size<PathRunGpu>())
-        assert_wgsl_struct_size(WGSL_PATH_CAPTURE, "PathChunk", std.GpuLayout.gpu_size<PathChunkGpu>())
-        assert_wgsl_struct_size(WGSL_PATH_VOLUMES, "TracedSpan", std.GpuLayout.gpu_size<TracedSpanGpu>())
 
         // Verify restored world illumination shaders (`585ebc808`) exist and are non-empty
         let loc_wgsl = std.sys.Fs.read_text("${world_shaders}/illumination/local.wgsl") catch { _ => { assert false; return } }

@@ -523,6 +523,231 @@ pub fn Tree.has_active_motion(t: Tree, next_time: f32) -> bool {
     false
 }
 
+priv fn transform_offsets(tr: Transform, size: pe_math.Vec2, pos: pe_math.Vec2) -> (pe_math.Vec2, pe_math.Vec2) {
+    let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
+    let translate = pe_math.Vec2.new(
+        pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
+        pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
+    )
+    (pivot, translate)
+}
+
+priv fn node_matrix(parent: Affine2, tr: Transform, pivot: pe_math.Vec2, translate: pe_math.Vec2, px_scale: f32) -> Affine2 {
+    let m = parent
+        .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
+        .mul(Affine2.from_translation(pivot.neg()))
+    if m.is_identity_linear() {
+        m.translation = pe_math.Vec2.new(
+            std.f32.round(m.translation.x * px_scale) / px_scale,
+            std.f32.round(m.translation.y * px_scale) / px_scale,
+        )
+    }
+    m
+}
+
+priv struct LeafMotion {
+    index: u64
+    motion: Motion
+    style: Fields
+    transform: Transform
+    opacity: f32
+    color: [f32;4]
+    matrix: Affine2
+    bounds: Box2
+    alpha: f32
+    visible: bool
+}
+
+// Called only after the retained key matches. Sample the real timelines and
+// compare both style maps, including properties added or removed at keyframes.
+// Commit nothing until every active node is an independent decorative leaf.
+fn Tree.advance_leaf_motion(mut t: Tree, pkg: Package, now: f32) -> bool {
+    if t.has_spatial() || t.viewport.reduced_motion || t.dirty || t.prior_package != pkg.digest { return false }
+    let pending = Vec.new<LeafMotion>()
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.style.contains("animation") && !n.style.contains("transition") { continue }
+        let .Some(previous) = t.motions.get_view(n.id) else { return false }
+        if !previous.is_active(n.style,t.time,now,false) { continue }
+        let .Some(pi) = n.parent else { return false }
+        let label = n.tag == "text" && n.rich.is_empty() && n.field is .None
+        if (!label && n.tag != "image" && n.tag != "panel") || n.picking || n.action() ||
+            n.flag("modal") || n.follows || (!label && n.paragraph is .Some(_)) || opening_owns(n.id) ||
+            !t.prior_layout.nodes[n.layout_handle].children.is_empty() { return false }
+        let motion = previous.clone_m()
+        let base = previous.previous.clone_map()
+        let style = motion.sample(pkg.sheet.view(),base,now,false) catch { _ => return false }
+        let old = n.style.clone_map()
+        let next = style.clone_map()
+        let _ = old.remove("transform")
+        let _ = old.remove("opacity")
+        let _ = next.remove("transform")
+        let _ = next.remove("opacity")
+        if label {
+            let _ = old.remove("color")
+            let _ = next.remove("color")
+        }
+        if !fields_eq(old,next) { return false }
+        let (_, paint) = compute_style(style,t.viewport,n.tag) catch { _ => return false }
+        let p = t.nodes[pi]
+        let parent = p.matrix.mul(Affine2.from_translation(pe_math.Vec2.new(0.0f32,-p.scroll)))
+        let (pivot,translate) = transform_offsets(paint.transform,n.local.size(),n.layout_pos)
+        let m = node_matrix(parent,paint.transform,pivot,translate,t.viewport.pixel_ratio * t.viewport.scale)
+        let bounds = n.local.transformed(m)
+        let bc = bounds.coords()
+        for ci in 0u64..4u64 {
+            if !std.f32.is_finite(bc[ci]) || std.f32.abs(bc[ci]) > 1.0e10f32 { return false }
+        }
+        let alpha = p.alpha * paint.alpha
+        let visible = n.paint.visible && alpha > 0.001f32 && p.visible && bounds.intersect(n.clip).area() > 0.0f32
+        pending.push(LeafMotion {
+            index: i, motion: move motion, style: move style, transform: paint.transform, opacity: paint.alpha,
+            color: paint.color, matrix: m, bounds, alpha, visible
+        })
+    }
+    if pending.is_empty() { return false }
+    while !pending.is_empty() {
+        let sample = pending.pop() catch { _ => return false }
+        let i = sample.index
+        let _ = t.motions.insert(move t.nodes[i].id.clone(),move sample.motion)
+        t.nodes[i].style = move sample.style
+        t.nodes[i].paint.transform = sample.transform
+        t.nodes[i].paint.alpha = sample.opacity
+        t.nodes[i].paint.color = sample.color
+        t.nodes[i].matrix = sample.matrix
+        t.nodes[i].bounds = sample.bounds
+        t.nodes[i].alpha = sample.alpha
+        t.nodes[i].visible = sample.visible
+    }
+    t.updated = 0u64
+    t.time = now
+    t.version += 1u64
+    true
+}
+
+// Noneditable, unbroken text never wraps inside a unit, even at min-content
+// width. Exclude trailing whitespace, which Fonts.paragraph can trim at a
+// narrower constraint. A nowrap paragraph ignores width entirely.
+priv fn fixed_label_measure(text: str, style: TextStyle) -> bool {
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES || style.editable { return false }
+    if !style.wrap { return true }
+    let bytes: [u8] = text
+    !text.contains("\n") && !std.text.is_ascii_space(bytes[bytes.len()-1u64]) &&
+        unicode_linebreaks(text).len() == 1u64
+}
+
+priv struct PanelFade {
+    index: u64
+    props: std.json.Value
+    style: Fields
+    motion: Motion
+    opacity: f32
+}
+
+// Resolve the real cascade, including inherited values, selectors and var().
+// Only opacity can differ. Descendants inherit it through the paint tree,
+// not through cascade entries, so no child style needs to change.
+priv fn Tree.panel_fade(
+    t: Tree, pkg: Package, i: u64, props: std.json.Value, input: Interaction, now: f32,
+) -> Option<PanelFade> {
+    let n = t.nodes[i]
+    if n.tag!="panel" || n.picking || opening_owns(n.id) { return .None }
+    let .Some(previous) = t.motions.get_view(n.id) else { return .None }
+    if previous.previous.contains("animation") || previous.previous.contains("transition") { return .None }
+    let chain = t.ancestors(n.id)
+    let entries = Vec.with_capacity<CascadeEntry>(chain.len())
+    while chain.len()>1u64 {
+        let j = chain.pop() catch { _ => return .None }
+        let p = t.nodes[j]
+        let target = style_target(p.tag,p.id,p.props,p.disabled,input)
+        entries.push(CascadeEntry.from_style(target,p.style))
+    }
+    let target = style_target(n.tag,n.id,props,n.disabled,input)
+    let inline = parse_inline_style(props) catch { _ => return .None }
+    let base = pkg.sheet.view().resolve(target,entries.view_of(),inline,t.viewport) catch { _ => return .None }
+    apply_tag_defaults(n.tag,mut base)
+    let old = previous.previous.clone_map()
+    let next = base.clone_map()
+    let _ = old.remove("opacity")
+    let _ = next.remove("opacity")
+    if !fields_eq(old,next) { return .None }
+    let motion = previous.clone_m()
+    let style = motion.sample(pkg.sheet.view(),base,now,t.viewport.reduced_motion) catch { _ => return .None }
+    let (_,paint) = compute_style(style,t.viewport,n.tag) catch { _ => return .None }
+    .Some(PanelFade { index:i, props:props.clone(), style:move style, motion:move motion, opacity:paint.alpha })
+}
+
+priv fn Tree.inherit_opacity(mut t: Tree, i: u64, projected: bool) {
+    let parent = t.nodes[i].parent
+    let alpha = match parent { .Some(pi) => t.nodes[pi].alpha, .None => 1.0f32 }
+    let visible = match parent { .Some(pi) => t.nodes[pi].visible, .None => true }
+    t.nodes[i].alpha = alpha * t.nodes[i].paint.alpha
+    t.nodes[i].visible = projected && t.nodes[i].paint.visible && t.nodes[i].alpha > 0.001f32
+        && visible && t.nodes[i].bounds.intersect(t.nodes[i].clip).area() > 0.0f32
+}
+
+// Layout sees Paragraph.size, never the glyph ids. When both old and new
+// measurements are width-independent and equal, every measure callback has
+// exactly the same answer. Still commit fresh glyphs, accessible names and
+// measured inputs for subsequent full layouts.
+fn Tree.refresh_content(
+    mut t: Tree, mut pkg: Package, labels: [(u64,str)], panels: [(u64,std.json.Value)], input: Interaction, now: f32,
+) -> bool {
+    if (labels.is_empty() && panels.is_empty()) || t.dirty || t.has_spatial() || t.prior_package!=pkg.digest { return false }
+    let fades = Vec.with_capacity<PanelFade>(panels.len())
+    if !panels.is_empty() {
+        for i in 0u64..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.action() || n.follows || n.flag("modal") || n.tag=="dialog" || n.field is .Some(_) { return false }
+        }
+        for j in 0u64..panels.len() {
+            let (i,props) = panels[j]
+            let .Some(fade) = t.panel_fade(pkg,i,props,input,now) else { return false }
+            fades.push(move fade)
+        }
+    }
+    let pending = Vec.with_capacity<(u64,Paragraph)>(labels.len())
+    for j in 0u64..labels.len() {
+        let (i,text) = labels[j]
+        let n = t.nodes[i]
+        if n.tag!="text" || n.action() || !n.rich.is_empty() || n.style.contains("text-transform") ||
+            !fixed_label_measure(n.text,n.paint.text) || !fixed_label_measure(text,n.paint.text) { return false }
+        let .Some(before) = n.paragraph else { return false }
+        let .Text(old,style) = t.prior_measures[n.layout_handle] else { return false }
+        if old!=n.text || !style.eq_ts(n.paint.text) { return false }
+        let para = pkg.fonts.paragraph(text,n.paint.text,n.content.width)
+        if para.size[0u64]!=before.size[0u64] || para.size[1u64]!=before.size[1u64] { return false }
+        pending.push((j,move para))
+    }
+    if now!=t.time && t.has_active_motion(now) {
+        if !t.advance_leaf_motion(pkg,now) { return false }
+    } else {
+        t.time = now
+        t.version += 1u64
+    }
+    while !pending.is_empty() {
+        let (j,para) = pending.pop() catch { _ => return false }
+        let (i,text) = labels[j]
+        let h = t.nodes[i].layout_handle
+        t.prior_measures[h] = .Text(text.clone(),t.nodes[i].paint.text.clone_ts())
+        t.nodes[i].text = text.clone()
+        t.nodes[i].paragraph = .Some(move para)
+    }
+    while !fades.is_empty() {
+        let fade = fades.pop() catch { _ => return false }
+        let i = fade.index
+        let _ = t.motions.insert(move t.nodes[i].id.clone(),move fade.motion)
+        t.nodes[i].style = move fade.style
+        t.nodes[i].props = move fade.props
+        t.nodes[i].paint.alpha = fade.opacity
+    }
+    if !panels.is_empty() {
+        for i in 0u64..t.nodes.len() { t.inherit_opacity(i,true) }
+    }
+    t.updated = labels.len()
+    true
+}
+
 priv fn default_role_for_tag(tag: str) -> str {
     if tag == "button" { "button" }
     else if tag == "screen" { "region" }
@@ -613,6 +838,21 @@ priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablis
     }
 }
 
+priv fn style_target(tag: str, id: str, props: std.json.Value, disabled: bool, input: Interaction) -> Target {
+    Target {
+        tag: tag.clone()
+        id: id.clone()
+        class_name: match j_get_str(props, "class") { .Some(s) => s, .None => "" }
+        focus: input.focus == id || j_get_flag(props, "active")
+        hover: input.hover == id
+        active: input.active == id || input.has_contact_target(id)
+        disabled
+        selected: j_get_flag(props, "selected")
+        dragging: input.carry == id || input.has_dragging_target(id)
+        dragover: input.over == id
+    }
+}
+
 priv fn mount_piece_rec(
     mut tree: Tree,
     mut layout: LayoutTree,
@@ -666,18 +906,7 @@ priv fn mount_piece_rec(
         || (match j_get_str(props, "aria-hidden") { .Some(s) => s == "true", .None => false })
         || parent_sem_hidden
 
-    let target = Target {
-        tag: tag.clone()
-        id: id.clone()
-        class_name: match j_get_str(props, "class") { .Some(s) => s, .None => "" }
-        focus: input.focus == id || j_get_flag(props, "active")
-        hover: input.hover == id
-        active: input.active == id || input.has_contact_target(id)
-        disabled
-        selected: j_get_flag(props, "selected")
-        dragging: input.carry == id || input.has_dragging_target(id)
-        dragover: input.over == id
-    }
+    let target = style_target(tag,id,props,disabled,input)
 
     let plain_sheet = Sheet.empty()
     let use_plain = opening_owns(id)
@@ -1044,8 +1273,6 @@ pub fn Tree.resolve(
             .Some(pi) => tree.nodes[pi].matrix.mul(Affine2.from_translation(pe_math.Vec2.new(0.0f32, -tree.nodes[pi].scroll)))
             .None => root_mat
         }
-        let parent_alpha = match parent_opt { .Some(pi) => tree.nodes[pi].alpha, .None => 1.0f32 }
-        tree.nodes[i].alpha = parent_alpha * tree.nodes[i].paint.alpha
         let parent_picking = match parent_opt { .Some(pi) => tree.nodes[pi].picking, .None => true }
         tree.nodes[i].picking = tree.nodes[i].paint.interactive && parent_picking
 
@@ -1059,11 +1286,7 @@ pub fn Tree.resolve(
         }
 
         let tr = tree.nodes[i].paint.transform
-        let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
-        let translate = pe_math.Vec2.new(
-            pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
-            pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
-        )
+        let (pivot, translate) = transform_offsets(tr, size, pos)
         let projected = true
         tree.nodes[i].depth = match parent_opt { .Some(pi) => tree.nodes[pi].depth, .None => .None }
 
@@ -1166,16 +1389,7 @@ pub fn Tree.resolve(
             }
         }
 
-        let m = parent_mat
-            .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
-            .mul(Affine2.from_translation(pivot.neg()))
-        if m.is_identity_linear() {
-            let px_scale = tree.viewport.pixel_ratio * tree.viewport.scale
-            m.translation = pe_math.Vec2.new(
-                std.f32.round(m.translation.x * px_scale) / px_scale,
-                std.f32.round(m.translation.y * px_scale) / px_scale,
-            )
-        }
+        let m = node_matrix(parent_mat, tr, pivot, translate, tree.viewport.pixel_ratio * tree.viewport.scale)
         tree.nodes[i].matrix = m
 
         tree.nodes[i].bounds = match tree.nodes[i].panel_idx {
@@ -1225,9 +1439,7 @@ pub fn Tree.resolve(
                 fail UiError.Invalid("invalid transform for ${tree.nodes[i].id}")
             }
         }
-        let parent_vis = match parent_opt { .Some(pi) => tree.nodes[pi].visible, .None => true }
-        tree.nodes[i].visible = projected && tree.nodes[i].paint.visible && tree.nodes[i].alpha > 0.001f32
-            && parent_vis && tree.nodes[i].bounds.intersect(tree.nodes[i].clip).area() > 0.0f32
+        tree.inherit_opacity(i,projected)
 
         let cl = b.padding.left + b.border.left
         let ct = b.padding.top + b.border.top

@@ -7,9 +7,10 @@
 /// 2. `pe_render.Finish` (`developed.blood`) executes ACES 2.0, AgX, AgX Punchy, Physical Lens
 ///    Optics (CA + radial distortion), and 32^3 3D Color Grading LUT (`present_lut`) on real
 ///    Metal GPU with 0 validation errors and visibly distinct pixel output vs legacy Film curve!
-/// 3. `pe_render.LiveUpscaler` (`upscaler_live.blood`) executes real Apple Silicon MetalFX
-///    Spatial (`provider == 1`) & MetalFX Temporal (`provider == 2`) 640x360 -> 1280x720 on
-///    real Metal with crisp readback pixels, 0 NaN/Inf, and 0 validation errors!
+/// 3. `pe_upscalers.LiveUpscaler` & `pe_upscalers.VendorUpscalerProvider` (implementing
+///    `pe_plugin.UpscalerProvider` via `Painter.next_with_extensions`) execute real Apple Silicon
+///    MetalFX Spatial (`provider == 1`) & MetalFX Temporal (`provider == 2`) 640x360 -> 1280x720
+///    on real Metal with crisp readback pixels, 0 NaN/Inf, 0 validation errors, and 0 GPU leaks!
 namespace pe_player_desktop
 
 priv fn w9_take_readback(ctx: u64, req_id: u32, byte_len: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
@@ -409,7 +410,7 @@ test "W9-R1 Metal GPU: LiveUpscaler runs real Apple MetalFX Spatial & Temporal 6
         }
         k.dev.write_image(in_sp, 0u32, [0u32, 0u32, 0u32], [in_w, in_h, 1u32], in_w * 4u32, in_h, src_px.view_of())?
 
-        let up = pe_render.LiveUpscaler.new(.Metalfx)
+        let up = pe_upscalers.LiveUpscaler.new(.Metalfx)
         assert up.configure_keeper(
             mut k, .Metalfx, [in_w, in_h], [out_w, out_h],
             pe_gpu_abi.FMT_BGRA8UNORM, pe_gpu_abi.FMT_NONE, pe_gpu_abi.FMT_NONE, pe_gpu_abi.UPSCALE_MODE_PERCEPTUAL,
@@ -422,7 +423,7 @@ test "W9-R1 Metal GPU: LiveUpscaler runs real Apple MetalFX Spatial & Temporal 6
         let rb = k.buffer(.Rest, "sp_rb", rb_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
 
         let enc_sp = pe_gpu_abi.CommandEncoder.new()
-        assert up.dispatch(mut enc_sp, pe_render.LiveUpscalerInputs {
+        assert up.dispatch(mut enc_sp, pe_upscalers.LiveUpscalerInputs {
             color_tex: in_sp.id, output_tex: out_sp.id, sharpness: 0.5f32,
         })
         enc_sp.copy_image(
@@ -539,7 +540,7 @@ struct FOut { @location(0) col: vec4f, @location(1) mot: vec4f }
 
         for frame_i in 0u32..2u32 {
             let jit = pe_render.halton_jitter_px(frame_i, 0.5f32)
-            assert up.dispatch(mut enc_tp, pe_render.LiveUpscalerInputs {
+            assert up.dispatch(mut enc_tp, pe_upscalers.LiveUpscalerInputs {
                 color_tex: hdr_col.id, depth_tex: hdr_dep.id, motion_tex: hdr_mot.id, output_tex: hdr_out.id,
                 jitter: jit, reset: frame_i == 0u32, sharpness: 0.5f32,
             })
@@ -577,5 +578,129 @@ struct FOut { @location(0) col: vec4f, @location(1) mot: vec4f }
         // 3. Switching back to .Tsr retires the MetalFX handle cleanly
         assert !up.configure_keeper(mut k, .Tsr, [in_w, in_h], [out_w, out_h])?
         assert !up.is_active()
+    }
+}
+
+test "Wave B4-UPSCALERS Metal GPU: VendorUpscalerProvider executes Apple MetalFX Temporal & Spatial 640x360->1280x720 via Painter.draw_deformed_ext with 0 validation errors and 0 leaks" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (in_w, in_h) = (640u32, 360u32)
+        let (out_w, out_h) = (1280u32, 720u32)
+        let b = NativeGpuBackend.open_headless(out_w, out_h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let is_metal = b.gpu_backend == "wgpu-metal"
+        let k = b.open_keeper(out_w, out_h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.has_upscale_spatial()
+        if is_metal { assert k.dev.has_upscale_temporal() }
+
+        let game = world.Game.default("b4_upscalers", "Wave B4 Upscalers Metal Proof")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.sun = [0.32f32, 0.86f32, 0.39f32]
+        game.environment.sun_strength = 3.5f32
+        let scene = world.SceneData.new("main")
+        let hero = world.Entity.new("hero_cube", "Hero Cube")
+        hero.transform.translation = [0.0f32, 1.0f32, 0.0f32]
+        let v_hero = world.VisualSpec.default()
+        v_hero.kind = "box"
+        v_hero.size = [1.5f32, 1.5f32, 1.5f32]
+        v_hero.color = "#c06b3d"
+        v_hero.roughness = 0.35f32
+        hero.visual = .Some(move v_hero)
+        scene.entities.push(move hero)
+        let proj = world.Project.new(move game, move scene)
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), in_w, in_h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.2f32, 5.4f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions { shown: .Some([out_w, out_h]) }) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("Painter.open", why, ""); return }
+        }
+
+        // 1. Dormant VendorUpscalerProvider (.Tsr) -> 0 upscaler allocations, built-in core TSR runs!
+        let ext = pe_plugin.render_extensions_upscaler(pe_upscalers.VendorUpscalerProvider.dormant())
+        assert pe_plugin.RenderExtensions.slot_mask(ext) == pe_plugin.EXT_NONE
+        if painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true, read: false }, mut ext) is .Err(why) {
+            std.test.assert_eq("dormant TSR draw", why, ""); return
+        }
+        let (st_tsr, rep_tsr) = send_stream(b.wgpu_ctx, mut k)
+        assert st_tsr == 0i32 && rep_tsr.validation_errors == 0u32
+        assert !painter.uses_ext_upscaler() && !ext.upscaler.has_gpu_resources() && ext.upscaler.dispatches() == 0u64
+
+        // 2. Real Apple MetalFX Temporal (`640x360 -> 1280x720`, `provider == 2`) via `Painter.draw_deformed_ext`!
+        ext.upscaler.set_mode(mut k.dev, .MetalfxTemporal)
+        for fi in 0u32..2u32 {
+            let onset = pe_render.Onset { cut: fi == 0u32, jitter: true, read: fi == 1u32 }
+            if painter.next_with_extensions(mut k, pic, onset, mut ext) is .Err(why) {
+                std.test.assert_eq("MetalFX Temporal frame ${fi}", why, ""); return
+            }
+            let (st_tp, rep_tp) = send_stream(b.wgpu_ctx, mut k)
+            assert st_tp == 0i32 && rep_tp.validation_errors == 0u32
+        }
+        assert painter.uses_ext_upscaler()
+        let want_tp_kind = if is_metal { pe_gpu_abi.UpscalerKind.MetalFxTemporal } else { pe_gpu_abi.UpscalerKind.MetalFxSpatial }
+        assert ext.upscaler.active_kind() == want_tp_kind && ext.upscaler.dispatches() == 2u64
+        let tp_id = ext.upscaler.handle_id()
+        assert tp_id > 0u32
+        let (tp_provider, tp_gpu_ns, tp_dispatches) = (0u32, 0u64, 0u32)
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, tp_id, mut tp_provider, mut tp_gpu_ns, mut tp_dispatches) == 0i32
+        assert tp_provider == (if is_metal { 2u32 } else { 3u32 }) && tp_dispatches == 2u32
+        let rgba_tp = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("MetalFX Temporal readback", why, ""); return }
+        }
+        assert rgba_tp.len() == (out_w * out_h * 4u32).to_u64()
+        let non_zero_tp = 0u64
+        for i in 0u64..(out_w * out_h).to_u64() {
+            let o = i * 4u64
+            if rgba_tp[o] > 0u8 || rgba_tp[o + 1u64] > 0u8 || rgba_tp[o + 2u64] > 0u8 { non_zero_tp += 1u64 }
+        }
+        assert non_zero_tp > (out_w * out_h / 2u32).to_u64()
+
+        // 3. Real Apple MetalFX Spatial (`640x360 -> 1280x720`, `provider == 1`) via `Painter.draw_deformed_ext`!
+        ext.upscaler.set_mode(mut k.dev, .Metalfx)
+        if painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, mut ext) is .Err(why) {
+            std.test.assert_eq("MetalFX Spatial draw", why, ""); return
+        }
+        let (st_sp, rep_sp) = send_stream(b.wgpu_ctx, mut k)
+        assert st_sp == 0i32 && rep_sp.validation_errors == 0u32
+        assert painter.uses_ext_upscaler() && ext.upscaler.active_kind() == .MetalFxSpatial && ext.upscaler.dispatches() == 3u64
+        let sp_id = ext.upscaler.handle_id()
+        assert sp_id > 0u32
+        let (sp_provider, sp_gpu_ns, sp_dispatches) = (0u32, 0u64, 0u32)
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, sp_id, mut sp_provider, mut sp_gpu_ns, mut sp_dispatches) == 0i32
+        assert sp_provider == (if is_metal { 1u32 } else { 3u32 }) && sp_dispatches == 1u32
+        let rgba_sp = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("MetalFX Spatial readback", why, ""); return }
+        }
+        assert rgba_sp.len() == (out_w * out_h * 4u32).to_u64()
+
+        // 4. Clean zero-leak retirement of both `VendorUpscalerProvider` and `Painter`!
+        pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        let (st_end, rep_end) = send_stream(b.wgpu_ctx, mut k)
+        assert st_end == 0i32 && rep_end.validation_errors == 0u32
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            let (st_flush, rep_flush) = send_stream(b.wgpu_ctx, mut k)
+            assert st_flush == 0i32 && rep_flush.validation_errors == 0u32
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
     }
 }

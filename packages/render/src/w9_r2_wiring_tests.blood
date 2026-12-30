@@ -240,65 +240,6 @@ test "w9_r2 GI-1.0 shared radiance cache: Glossy.new_with_cache & Painter.share_
     rc.leave(mut k2)
 }
 
-test "w9_r2 temporal SVGF live wiring in Painter.path_start / path_step / path_pixels vs legacy spatial NLM" {
-    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
-    let models = Models.none()
-    models.meshes.push(move box_mesh)
-    models.placed.push(Placed { mesh: 0u32, tag: 2001u32, look: Look {}, place: pe_math.Mat4.identity() })
-    let pic = w9_r2_basic_picture(32u32, 32u32, move models, Textures.none())
-
-    let k = Keeper.new(32u32, 32u32, 1u64 << 28u64)
-    let painter = Painter.new(mut k, pic, PainterOptions {})?
-    painter.path_arm()
-    assert painter.next(mut k, pic, Onset { cut: true, jitter: false }) is .Ok(_)
-    let _ = k.dev.stream.clear()
-
-    // 1. Temporal SVGF enabled at interactive 2 SPP -> dispatches all 6 SVGF passes, ZERO legacy path_clean_band!
-    let r_start1 = painter.path_start_simple(mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}")
-    assert r_start1 is .Ok(_)
-    let r_step1 = painter.path_step(mut k, 500.0)
-    let .Ok(st1) = r_step1 else { assert false; return }
-    assert st1.contains("\"denoised\":true") && st1.contains("\"done\":\"samples\"")
-    let (passes1, _, _, dispatches1) = w9_r2_stream_ops(k.dev)
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_temporal_accumulate")
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_filter_moments")
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_1")
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_2")
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_4")
-    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_8")
-    assert !w9_r2_has_pass(passes1.view_of(), "path tracer noise filter")
-    assert dispatches1 >= 8u32
-    assert painter.path_pixels(mut k, .None) is .Ok(_)
-
-    // 2. Second interactive frame reuses persistent SVGF ping-pong history buffers cleanly!
-    let f_f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
-    assert k.dev.complete_fence(f_f1)
-    let mem_after_f1 = k.total()
-    k.dev.stream.clear()
-    assert painter.path_start_simple(mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}") is .Ok(_)
-    assert painter.path_step(mut k, 500.0) is .Ok(_)
-    let f_f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
-    assert k.dev.complete_fence(f_f2)
-    // Zero history buffer growth on steady resolution!
-    assert k.total() <= mem_after_f1
-    painter.path_reset_temporal()
-
-    // 3. Legacy spatial NLM (`temporalDenoise: false, denoise: true`) stays 100% untouched!
-    k.dev.stream.clear()
-    assert painter.path_start_simple(mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"temporalDenoise\":false}") is .Ok(_)
-    let r_step_nlm = painter.path_step(mut k, 5000.0)
-    let .Ok(st_nlm) = r_step_nlm else { assert false; return }
-    assert st_nlm.contains("\"denoised\":true")
-    let (passes_nlm, _, _, _) = w9_r2_stream_ops(k.dev)
-    assert w9_r2_has_pass(passes_nlm.view_of(), "path tracer noise filter")
-    assert !w9_r2_has_pass(passes_nlm.view_of(), "svgf_temporal_accumulate")
-
-    // 4. Clean teardown releases all path + SVGF resources
-    painter.path_stop(mut k)
-    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
-    assert k.dev.complete_fence(f_end)
-}
-
 test "w9_r2 Nanite 2.0 1-transform cached SW raster, micro-voxel foliage upload, and native MDI" {
     let lo = [-1.0f32; 3]
     let hi = [1.0f32; 3]

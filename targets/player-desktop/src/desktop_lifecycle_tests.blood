@@ -145,6 +145,34 @@ test "desktop_lifecycle: WindowPlace round-trips, clamps oversized windows, and 
     assert initial_window_mode(.None, .None, .Some(.Fullscreen), false) == .Borderless
 }
 
+test "desktop window choices expose available modes, pending transitions and errors to portable menus" {
+    for exclusive in [false, true] {
+        let modes = ModeSwitch.new(.Windowed, exclusive)
+        let display = std.json.object()
+        desktop_window_fields(mut display, modes, "")
+        let data = display.finish()
+        assert interface.j_get_bool(data, "desktopWindow") == .Some(true)
+        assert interface.j_get_str(data, "windowMode") == .Some("windowed")
+        assert interface.j_get_bool(data, "windowPending") == .Some(false)
+        let .Some(.List { items }) = data.get_view("windowModes") else { assert false; return }
+        assert items.len() == (if exclusive { 3u64 } else { 2u64 })
+        assert items[0u64] is .Str { value: first } && first == "windowed"
+        assert items[1u64] is .Str { value: second } && second == "borderless"
+        if exclusive { assert items[2u64] is .Str { value: last } && last == "fullscreen" }
+
+        let _ = modes.request(.Borderless, 1u64)
+        let transitioning = std.json.object()
+        desktop_window_fields(mut transitioning, modes, "")
+        let waiting = transitioning.finish()
+        assert interface.j_get_bool(waiting, "windowPending") == .Some(true)
+        assert interface.j_get_str(waiting, "windowMode") == .Some("windowed")
+        modes.refused("unavailable")
+        let failed = std.json.object()
+        desktop_window_fields(mut failed, modes, "")
+        assert interface.j_get_str(failed.finish(), "windowError") == .Some("unavailable")
+    }
+}
+
 test "desktop_lifecycle: WindowModeKeeper does not save authored mode, only player choices" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir = fresh_saves("dl-mode-keeper")

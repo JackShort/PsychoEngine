@@ -13,6 +13,8 @@ pub const FEAT_UPSCALE_TEMPORAL: u32    = 2048u32
 pub const FEAT_UPSCALE_DLSS: u32        = 4096u32
 pub const FEAT_UPSCALE_FSR3: u32        = 8192u32
 pub const FEAT_UPSCALE_XESS: u32        = 16384u32
+/// Nonzero firstInstance in indexed indirect arguments requires a granted device feature.
+pub const FEAT_INDIRECT_FIRST_INSTANCE: u32 = 32768u32
 
 /// Normal rendering samples the zero-based submission at the start of
 /// each group of five. Detailed captures can opt into every picture.
@@ -445,6 +447,7 @@ priv struct SlotEntry {
     pub id: u32
     pub kind: u32
     pub lease: gpu.ResourceId
+    pub group: u32
 }
 
 priv const SLOT_NONE: u32 = 0xffff_ffffu32
@@ -511,6 +514,7 @@ pub struct GpuDevice {
     /// Whether the card gets every shader text as it is, for tests that read them and to compare.
     /// It counts for texts that come after.
     pub whole_programs: bool = false
+    priv allocation_group: u32 = 0u32
     priv slot_kinds: Vec<SlotEntry>
     priv slot_pos: Vec<u32>
     priv slot_scratch: str
@@ -580,7 +584,7 @@ fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fa
         }
     }
     let pos = d.slot_kinds.len().to_u32()
-    d.slot_kinds.push(SlotEntry { id, kind, lease })
+    d.slot_kinds.push(SlotEntry { id, kind, lease, group: d.allocation_group })
     let sid = id.to_u64()
     while d.slot_pos.len() <= sid { d.slot_pos.push(SLOT_NONE) }
     d.slot_pos[sid] = pos
@@ -903,6 +907,29 @@ priv fn ResourceSet.contains(set: ResourceSet, wire: u32, id: gpu.ResourceId) ->
 
 pub fn ResourceSet.retain_layout(mut set: ResourceSet, layout: BindGroupLayout) {
     set.add(layout.id, layout.lease)
+}
+
+/// Tag future allocations without changing the wire protocol. Group zero
+/// belongs to the window. Resource ids carry their original generations.
+pub fn GpuDevice.set_allocation_group(mut d: GpuDevice, group: u32) -> u32 {
+    let prior = d.allocation_group
+    d.allocation_group = group
+    prior
+}
+
+pub fn GpuDevice.current_group(d: GpuDevice) -> u32 { d.allocation_group }
+
+/// Enumerate only non-displayed, non-shared resources for fence retirement.
+/// A wire slot recycled into a different group is never selected.
+pub fn GpuDevice.inactive_resources(d: GpuDevice, group: u32) -> Vec<(u32, gpu.ResourceId)> {
+    let ids = Vec.new<(u32, gpu.ResourceId)>()
+    if group==0u32 || group==d.allocation_group { return move ids }
+    for entry in d.slot_kinds {
+        if entry.group==group && d.leases.is_live(entry.lease) {
+            ids.push((entry.id,entry.lease))
+        }
+    }
+    move ids
 }
 
 /// Snapshot before a plugin prepares its resources.

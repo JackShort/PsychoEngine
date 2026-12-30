@@ -56,6 +56,8 @@ pub struct DesktopCli {
     pub live: bool
     /// Read JSON commands on stdin during interactive play (`--live-stdin`, ER-112)
     pub live_stdin: bool = false
+    /// Populate the desktop game's shared developer DLL cache without opening a player.
+    pub prepare_live: Option<str> = .None
     /// Optional explicit override manifest or directory (`--dev-game <path>` / `PE_DEV_GAME`); projects auto-discover without it.
     pub dev_game: Option<str> = .None
     pub data_dir: Option<str> = .None
@@ -171,6 +173,14 @@ pub fn parse_cli(args: [str]) -> DesktopCli {
             cli.live = true
         } else if a == "--live-stdin" {
             cli.live_stdin = true
+        } else if a == "--prepare-live" {
+            if cli.prepare_live is .Some(_) || i + 1u64 >= n ||
+                args[i + 1u64].trim().is_empty() || args[i + 1u64].starts_with("-") {
+                cli.mistake = .Some("--prepare-live needs one source project folder")
+            } else {
+                cli.prepare_live = .Some(args[i + 1u64].clone())
+                i += 1u64
+            }
         } else if a == "--dev-game" {
             if i + 1u64 < n && !args[i + 1u64].trim().is_empty() {
                 cli.dev_game = .Some(args[i + 1u64].clone())
@@ -301,6 +311,10 @@ pub fn parse_cli(args: [str]) -> DesktopCli {
     }
     if cli.live_stdin && (cli.keeps_results() || cli.headless || cli.self_test || cli.live || (cli.project is .Some(_))) {
         cli.mistake = .Some("--live-stdin requires interactive play and cannot run with a script, route, worker or tool")
+    }
+    if cli.prepare_live is .Some(_) && (cli.live_stdin || cli.live || cli.self_test || cli.keeps_results() ||
+        cli.play is .Some(_) || cli.project is .Some(_) || cli.crash_test is .Some(_) || cli.screenshot_path is .Some(_)) {
+        cli.mistake = .Some("--prepare-live cannot run with another desktop command")
     }
     cli
 }
@@ -1253,10 +1267,10 @@ priv fn pwe_load_stage_assets(
     root: str,
     proj: world.Project,
     asset_texts: pe_codec.SortedMap<str>,
-) -> (pe_codec.SortedMap<art.ModelFile>, pe_codec.SortedMap<pe_stage.StageNormalMap>, pe_codec.SortedMap<pe_stage.StageColorMap>, Option<[pe_math.Vec4; 9]>) needs { std.sys.Fs } {
+) -> (pe_codec.SortedMap<art.ModelFile>, pe_codec.SortedMap<pe_path_tracer.StageNormalMap>, pe_codec.SortedMap<pe_path_tracer.StageColorMap>, Option<[pe_math.Vec4; 9]>) needs { std.sys.Fs } {
     let models = pe_codec.SortedMap.new<art.ModelFile>()
-    let normals = pe_codec.SortedMap.new<pe_stage.StageNormalMap>()
-    let colors = pe_codec.SortedMap.new<pe_stage.StageColorMap>()
+    let normals = pe_codec.SortedMap.new<pe_path_tracer.StageNormalMap>()
+    let colors = pe_codec.SortedMap.new<pe_path_tracer.StageColorMap>()
     let sky_sh: Option<[pe_math.Vec4; 9]> = .None
 
     for i in 0u64..proj.assets.len() {
@@ -1266,16 +1280,16 @@ priv fn pwe_load_stage_assets(
             if asset_bytes(root, a) is .Ok(bytes) {
                 if (try art.ModelFile.read(bytes.view_of())) is .Ok(mf) {
                     // 1. Check embedded MAT1 response & color tiles
-                    let found_nm: Option<pe_stage.StageNormalMap> = .None
-                    let found_cm: Option<pe_stage.StageColorMap> = .None
+                    let found_nm: Option<pe_path_tracer.StageNormalMap> = .None
+                    let found_cm: Option<pe_path_tracer.StageColorMap> = .None
                     for mi in 0u64..mf.maps.len() {
                         if found_nm is .None {
-                            if pe_stage.decode_normal_map_from_mat1(mf.maps[mi].view_of()) is .Some(nm) {
+                            if pe_path_tracer.decode_normal_map_from_mat1(mf.maps[mi].view_of()) is .Some(nm) {
                                 found_nm = .Some(move nm)
                             }
                         }
                         if found_cm is .None {
-                            if pe_stage.decode_color_map_from_mat1(mf.maps[mi].view_of()) is .Some(cm) {
+                            if pe_path_tracer.decode_color_map_from_mat1(mf.maps[mi].view_of()) is .Some(cm) {
                                 found_cm = .Some(move cm)
                             }
                         }
@@ -1287,8 +1301,8 @@ priv fn pwe_load_stage_assets(
                                 if pwe_j_get(av, "settings") is .Some(sv) {
                                     if pwe_j_str(sv, "sourceDigest") is .Some(sdig) && !sdig.is_empty() {
                                         if (try std.sys.Fs.read("${root}/.engine/blobs/${sdig}")) is .Ok(gb) {
-                                            if found_nm is .None { found_nm = pe_stage.decode_normal_map_from_glb(gb.view_of()) }
-                                            if found_cm is .None { found_cm = pe_stage.decode_color_map_from_glb(gb.view_of()) }
+                                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
                                         }
                                     }
                                 }
@@ -1298,8 +1312,8 @@ priv fn pwe_load_stage_assets(
                     // 3. Fallback to staged source file `assets/<id>.glb`
                     if found_nm is .None || found_cm is .None {
                         if (try std.sys.Fs.read("${root}/assets/${aid}.glb")) is .Ok(gb) {
-                            if found_nm is .None { found_nm = pe_stage.decode_normal_map_from_glb(gb.view_of()) }
-                            if found_cm is .None { found_cm = pe_stage.decode_color_map_from_glb(gb.view_of()) }
+                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
                         }
                     }
                     if found_nm is .Some(nm) {
@@ -3862,7 +3876,7 @@ priv fn pwe_cook_manifest(
     let input = pe_codec.Blake3Hasher.new()
     input.update_str(source_key)
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    for name in art.scene_assets(proj) {
+    for name in art_cook.scene_assets(proj) {
         if proj.assets.get_view(name) is .Some(a) {
             if candidate is .Some(file) && a.format == "light" {
                 let bytes = std.sys.Fs.read(file) catch { _ => return .Err("cannot read candidate lighting") }
@@ -3888,7 +3902,7 @@ priv fn pwe_cook_manifest(
     }
     held = .None
     let patch = art.scene_cell_patch(proj)
-    let art.CookedScene { files, faults, .. } = art.cook_player_scene(proj, sources, pe_stock.DesktopPluginSet.static_water(proj), patch, .None, library) catch {
+    let art_cook.CookedScene { files, faults, .. } = art_cook.cook_player_scene(proj, sources, pe_stock.DesktopPluginSet.static_water(proj), patch, .None, library) catch {
         why => return .Err("scene cook failed: ${why}")
     }
     if !faults.is_empty() { return .Err("scene cook failed at ${faults[0u64].path}: ${faults[0u64].message}") }
@@ -4481,7 +4495,7 @@ priv fn pwe_light_pass(sums: [[f32; 4]], samples: u32, count: u64) -> Result<Vec
 
 priv fn pwe_is_surface(view: str) -> bool {
     let key = pwe_buffer_key(view)
-    key == "wireframe" || !(pe_render.path_view_code(key) is .None)
+    key == "wireframe" || !(pe_path_tracer.path_view_code(key) is .None)
 }
 
 priv fn pwe_write_buffer(out_dir: str, file: str, raw: [u8]) -> Result<str, str> needs { std.sys.Fs } {
@@ -5324,8 +5338,9 @@ priv fn pwe_render_clip_audio(
 
     // Initialize BOTH `sound.OfflineMixer` (ambient beds/tension, music, presets, WAV cues, non-spatial graphs, named sounds)
     // AND `sound.GraphBank` + `sound.BankStream` (continuous graphs, `graphMix.spatial` HRTF/pan, moving rooms, wall occlusion)!
-    let om = sound.OfflineMixer.new(audio_json, 48000.0f64)?
-    let bank = match move sound.GraphBank.compile(audio_json) {
+    let dsp_provider = desktop_dsp_library_provider()
+    let om = sound.OfflineMixer.new_with_provider(audio_json, 48000.0f64, dsp_provider)?
+    let bank = match move sound.GraphBank.compile_with_provider(audio_json, dsp_provider) {
         .Ok(b) => move b
         .Err(_) => sound.GraphBank.empty()
     }
@@ -5852,7 +5867,7 @@ priv fn pwe_render_clip_audio(
 priv fn pwe_trace_picture(
     mut s: PreviewWorkerSession, req: std.json.Value, proj_root: str, out_dir: str,
     move prep: PwePreparedScene, width: u32, height: u32, passes: Vec<str>,
-    pt_req: pe_render.PathTraceRequest, cancel_opt: Option<str>, still: StillOptions,
+    pt_req: pe_path_tracer.PathTraceRequest, cancel_opt: Option<str>, still: StillOptions,
 ) -> Result<(Vec<u8>, str, u64), str>
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let mat_opt: Option<world.MaterialLibrary> = if !prep.library.masters.is_empty() { .Some(prep.library) } else { .None }
@@ -5887,14 +5902,14 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
         .Ok(r) => move r
         .Err(e) => return .Err(e)
     }
-    let gaps = pe_render.path_collect_gaps(pe_render.PathGapInputs {
+    let gaps = pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {
         clouds_active: tr.clouds_active
         particles_airborne: prep.has_emitters
         level_materials: tr.level_materials.clone()
         unshown_plugins: move tr.unshown_plugins
         volume_left_out: move tr.volume_left_out
         broken_triangles: tr.broken_tris
-        ..pe_render.PathGapInputs {}
+        ..pe_path_tracer.PathGapInputs {}
     })
     let rgba = move tr.rgba
     if !passes.is_empty() {
@@ -5909,10 +5924,10 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
             .Err(e) => return .Err(e)
         }
     }
-    let pts = pe_render.sample_path_points(
+    let pts = pe_path_tracer.sample_path_points(
         tr.sums.view_of(), [width, height], std.num.max(tr.samples, 1u32), pt_req.points.view_of(),
     )
-    let pt_base = pe_render.format_path_status_json(
+    let pt_base = pe_path_tracer.format_path_status_json(
         [width, height], tr.samples, pt_req, height, tr.denoised, tr.noise, tr.trace_ms, .Some(tr.done), gaps.view_of(), pts.view_of(),
     )
     let head = pt_base[0u64..(pt_base.len() - 1u64)]
@@ -5958,7 +5973,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         s.clear_warm_stage()
         if frames == 0u32 { return pwe_err_json("A capture needs at least one frame") }
         let cancel_opt = pwe_j_str(req, "cancelFile")
-        let pt: Option<pe_render.PathTraceRequest> = if has_pt {
+        let pt: Option<pe_path_tracer.PathTraceRequest> = if has_pt {
             let pt_str = match pwe_j_get(req, "pathTrace") {
                 .Some(.Bool { value: true }) => "{}"
                 .Some(.Object { keys, values }) => {
@@ -5979,7 +5994,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                 .Some(v) => v.encode()
                 .None => "{}"
             }
-            let options = match pe_render.PathTraceRequest.from_json(pt_str) {
+            let options = match pe_path_tracer.PathTraceRequest.from_json(pt_str) {
                 .Ok(r) => move r
                 .Err(e) => return pwe_err_json(e)
             }
@@ -7401,12 +7416,12 @@ test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
         write_game(64u32)
         let read0 = read_folder(dir)
         let srcs0 = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-        for name in art.scene_assets(read0.project) {
+        for name in art_cook.scene_assets(read0.project) {
             if read0.project.assets.get_view(name) is .Some(a) {
                 let _ = srcs0.insert(name.clone(), asset_bytes(dir, a))
             }
         }
-        let cooked0 = art.cook_scene(read0.project, srcs0) catch { _ => { assert false; return } }
+        let cooked0 = art_cook.cook_scene(read0.project, srcs0) catch { _ => { assert false; return } }
         let .Some(sc0) = cooked0.files.get_view("scenery.json") else { assert false; return }
         let cat0 = art.Catalogue.read(sc0.view_of()) catch { _ => { assert false; return } }
         let cluster_pages = 0u64

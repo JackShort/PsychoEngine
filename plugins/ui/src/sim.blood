@@ -7,10 +7,17 @@ namespace pe_ui
 
 pub const UI_PLUGIN_ID: str = "ui"
 pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 85u8, 73u8] // "PEUI"
+pub const SNAPSHOT_COMMON_UI_MAGIC: [u8; 4] = [67u8, 85u8, 48u8, 49u8] // "CU01"
+pub const SNAPSHOT_LOCALIZATION_MAGIC: [u8; 4] = [76u8, 67u8, 48u8, 49u8] // "LC01"
 pub const SNAPSHOT_VERSION: u32 = 1u32
 pub const MAX_SCREEN_LEN: u64 = 2048u64
 pub const MAX_DIGEST_LEN: u64 = 256u64
 pub const MAX_REPLAY_INPUTS: u64 = 4096u64
+pub const MAX_COMMON_UI_ACTIONS: u64 = 1024u64
+pub const MAX_COMMON_UI_WIDGETS: u64 = 512u64
+pub const MAX_LOCALE_TABLES: u64 = 256u64
+pub const MAX_LOCALE_ENTRIES: u64 = 65536u64
+pub const MAX_LOCALE_TEXT_LEN: u64 = 16384u64
 
 // ---------------------------------------------------------------------------
 // Project View & Zero-Overhead Dormancy Check
@@ -100,7 +107,6 @@ pub fn canonical_json_fingerprint(raw: str) -> str {
 // ---------------------------------------------------------------------------
 
 /// Deterministic per-world runtime state for `pe-ui` matching `plugins/ui/src/sim.rs::UiPluginState` 1:1.
-@derive(Eq, Show)
 pub struct UiPluginState {
     pub tick: u32
     pub seed: u32
@@ -109,6 +115,73 @@ pub struct UiPluginState {
     pub active_screen: str
     pub source_digest: str
     pub update_count: u64
+    /// Opt-in CommonUI input-device prompt tracker & activatable focus layer stack.
+    /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocations when unused.
+    pub common_ui: Option<std.Cow<CommonUiRuntime>> = .None
+    /// Opt-in active BCP-47 locale tag (`""` when dormant -> 0 extra snapshot bytes).
+    pub active_locale: str = ""
+    /// Opt-in ICU / gettext localization catalog (`None` -> strictly O(1) dormant, 0 allocs).
+    pub localization: Option<std.Cow<interface.LocalizationCatalog>> = .None
+}
+
+priv fn localization_catalog_eq(a: view interface.LocalizationCatalog, b: view interface.LocalizationCatalog) -> bool {
+    if a.default_locale != b.default_locale || a.active_locale != b.active_locale { return false }
+    if a.tables.len() != b.tables.len() { return false }
+    for i in 0u64..a.tables.len() {
+        let .Some(ak) = a.tables.key_at(i) else { return false }
+        let .Some(bk) = b.tables.key_at(i) else { return false }
+        if ak != bk { return false }
+        let .Some(atbl) = a.tables.val_at_view(i) else { return false }
+        let .Some(btbl) = b.tables.val_at_view(i) else { return false }
+        if atbl.locale != btbl.locale || atbl.header != btbl.header { return false }
+        if atbl.entries.len() != btbl.entries.len() { return false }
+        for j in 0u64..atbl.entries.len() {
+            let .Some(aek) = atbl.entries.key_at(j) else { return false }
+            let .Some(bek) = btbl.entries.key_at(j) else { return false }
+            if aek != bek { return false }
+            let .Some(ae) = atbl.entries.val_at_view(j) else { return false }
+            let .Some(be) = btbl.entries.val_at_view(j) else { return false }
+            if ae != be { return false }
+        }
+    }
+    true
+}
+
+impl std.Eq for UiPluginState {
+    fn eq(a: UiPluginState, b: UiPluginState) -> bool {
+        if a.tick != b.tick
+            || a.seed != b.seed
+            || a.revision != b.revision
+            || a.has_ui != b.has_ui
+            || a.active_screen != b.active_screen
+            || a.source_digest != b.source_digest
+            || a.update_count != b.update_count
+            || a.active_locale != b.active_locale
+        {
+            return false
+        }
+        let cu_eq = match (a.common_ui, b.common_ui) {
+            (.None, .None) => true
+            (.Some(ac), .Some(bc)) => ac.view() == bc.view()
+            _ => false
+        }
+        if !cu_eq { return false }
+        match (a.localization, b.localization) {
+            (.None, .None) => true
+            (.Some(ac), .Some(bc)) => localization_catalog_eq(ac.view(), bc.view())
+            _ => false
+        }
+    }
+}
+
+impl std.Show for UiPluginState {
+    fn show(v: UiPluginState, mut s: str) {
+        let loc_tables: u64 = match v.localization {
+            .Some(lc) => lc.view().tables.len()
+            .None => 0u64
+        }
+        s.push("UiPluginState { tick: ${v.tick}, seed: ${v.seed}, revision: ${v.revision}, has_ui: ${v.has_ui}, active_screen: ${v.active_screen}, active_locale: ${v.active_locale}, common_ui: ${v.common_ui is .Some(_)}, loc_tables: ${loc_tables} }")
+    }
 }
 
 pub fn UiPluginState.default() -> UiPluginState {
@@ -120,6 +193,9 @@ pub fn UiPluginState.default() -> UiPluginState {
         active_screen: ""
         source_digest: ""
         update_count: 0u64
+        common_ui: .None
+        active_locale: ""
+        localization: .None
     }
 }
 
@@ -155,6 +231,186 @@ pub fn UiPluginState.from_init(project: UiProjectView, config_json: str, seed: u
         active_screen: move active_screen
         source_digest: move source_digest
         update_count: 0u64
+        common_ui: .None
+        active_locale: ""
+        localization: .None
+    }
+}
+
+/// Returns `true` when optional CommonUI runtime is mounted on `UiPluginState` (O(1)).
+@deterministic
+pub fn UiPluginState.has_common_ui(s: UiPluginState) -> bool {
+    s.common_ui is .Some(_)
+}
+
+/// Mounts an opt-in `CommonUiRuntime` via Copy-on-Write (`std.Cow`).
+@deterministic
+pub fn UiPluginState.mount_common_ui(mut s: UiPluginState, move rt: CommonUiRuntime) {
+    s.common_ui = .Some(std.Cow.new(move rt))
+}
+
+/// Unmounts `CommonUiRuntime`, returning to O(1) zero-allocation dormancy.
+@deterministic
+pub fn UiPluginState.unmount_common_ui(mut s: UiPluginState) {
+    s.common_ui = .None
+}
+
+/// Routes a live input event into mounted `CommonUiRuntime` (debounced device auto-switch,
+/// prompt glyph resolution, and activatable layer focus / back-action handling).
+/// Strictly O(1) and 0 heap allocations when `s.common_ui is .None`!
+@deterministic
+pub fn UiPluginState.feed_input_event(mut s: UiPluginState, ev: CommonUiInputEvent) -> CommonUiRouteResult {
+    if s.common_ui is .None {
+        return CommonUiRouteResult.dormant()
+    }
+    let res = CommonUiRouteResult.dormant()
+    if std.mem.replace(mut s.common_ui, Option<std.Cow<CommonUiRuntime>>.None) is .Some(cow_rt) {
+        let own = move cow_rt
+        let ed = own.edit()
+        res = ed[0u64].feed_input_event(ev)
+        s.common_ui = .Some(move own)
+    }
+    let back_hit = match res.back_handled {
+        .Some(b) => b.handled
+        .None => false
+    }
+    if res.device_switched || back_hit {
+        s.bump_revision()
+    }
+    res
+}
+
+/// Parses and routes a live JSON UI event into mounted `CommonUiRuntime`.
+/// Strictly O(1) and 0 heap allocations when `s.common_ui is .None`!
+@deterministic
+pub fn UiPluginState.feed_input_json(mut s: UiPluginState, event: std.json.Value, tick: u32) -> CommonUiRouteResult {
+    if s.common_ui is .None {
+        return CommonUiRouteResult.dormant()
+    }
+    let .Some(ev) = CommonUiInputEvent.from_json(event, tick) else {
+        return CommonUiRouteResult.dormant()
+    }
+    s.feed_input_event(ev)
+}
+
+/// Resolves the prompt glyph for `action_id` using the active CommonUI input device (read-only CoW, O(1) when dormant).
+@deterministic
+pub fn UiPluginState.resolve_common_ui_prompt(s: UiPluginState, action_id: str) -> Option<ResolvedPrompt> {
+    let .Some(cow_rt) = s.common_ui else { return .None }
+    let rv: view CommonUiRuntime = cow_rt.view()
+    rv.resolve_prompt(action_id)
+}
+
+/// Returns the active CommonUI input device (`None` in O(1) when dormant).
+@deterministic
+pub fn UiPluginState.common_ui_active_device(s: UiPluginState) -> Option<InputDeviceKind> {
+    let .Some(cow_rt) = s.common_ui else { return .None }
+    let rv: view CommonUiRuntime = cow_rt.view()
+    .Some(rv.tracker.active)
+}
+
+/// Returns the effective CommonUI input routing mode (`.GameOnly` in O(1) when dormant).
+@deterministic
+pub fn UiPluginState.common_ui_routing(s: UiPluginState) -> InputRoutingMode {
+    let .Some(cow_rt) = s.common_ui else { return .GameOnly }
+    let rv: view CommonUiRuntime = cow_rt.view()
+    rv.layers.effective_routing()
+}
+
+/// Returns the active CommonUI focus ID (`""` in O(1) when dormant).
+@deterministic
+pub fn UiPluginState.common_ui_active_focus(s: UiPluginState) -> str {
+    let .Some(cow_rt) = s.common_ui else { return "" }
+    let rv: view CommonUiRuntime = cow_rt.view()
+    rv.layers.active_focus_id.clone()
+}
+
+/// Returns `true` when an optional `interface.LocalizationCatalog` is mounted on `UiPluginState` (O(1)).
+@deterministic
+pub fn UiPluginState.has_localization(s: UiPluginState) -> bool {
+    s.localization is .Some(_)
+}
+
+/// Mounts an opt-in `interface.LocalizationCatalog` via Copy-on-Write (`std.Cow`).
+@deterministic
+pub fn UiPluginState.mount_localization(mut s: UiPluginState, move catalog: interface.LocalizationCatalog) {
+    if s.active_locale.len() > 0u64 {
+        catalog.set_active_locale(s.active_locale)
+    } else {
+        s.active_locale = catalog.active_locale.clone()
+    }
+    s.localization = .Some(std.Cow.new(move catalog))
+    s.bump_revision()
+}
+
+/// Unmounts `LocalizationCatalog` and clears `active_locale`, returning to O(1) zero-trailer dormancy.
+@deterministic
+pub fn UiPluginState.unmount_localization(mut s: UiPluginState) {
+    s.localization = .None
+    s.active_locale = ""
+}
+
+/// Sets the active BCP-47 locale on `UiPluginState` (syncing mounted `LocalizationCatalog` via CoW).
+@deterministic
+pub fn UiPluginState.set_active_locale(mut s: UiPluginState, locale: str) {
+    let norm = interface.normalize_locale(locale)
+    if s.active_locale != norm {
+        s.active_locale = norm.clone()
+        s.bump_revision()
+    }
+    if std.mem.replace(mut s.localization, Option<std.Cow<interface.LocalizationCatalog>>.None) is .Some(cow_cat) {
+        let own = move cow_cat
+        if own.view().active_locale != norm {
+            let ed = own.edit()
+            ed[0u64].set_active_locale(norm)
+        }
+        s.localization = .Some(move own)
+    }
+}
+
+/// Resolves localized text for `key` with optional ICU MessageFormat `args` and BCP-47 fallback chain.
+/// Strictly O(1) dormant (returns `key` without touching any catalog or CoW allocation) when `localization is .None`!
+@deterministic
+pub fn UiPluginState.resolve_localized_text(
+    s: UiPluginState,
+    key: str,
+    args: interface.MessageArgs,
+) -> str {
+    let .Some(cow_cat) = s.localization else { return key.clone() }
+    let cat: view interface.LocalizationCatalog = cow_cat.view()
+    let eff_loc = if s.active_locale.len() > 0u64 { s.active_locale } else { cat.active_locale }
+    let (resolved_loc, pattern) = match cat.lookup_entry_in(eff_loc, .None, key) {
+        .Some((loc, ent)) => (loc, ent.translation)
+        .None => return key.clone()
+    }
+    if args.map.is_empty() && !interface.str_contains(pattern, "{") {
+        return pattern
+    }
+    interface.format_icu(pattern, resolved_loc, args) catch {
+        _ => pattern
+    }
+}
+
+/// Context-disambiguated localized text resolution (`msgctxt`). Strictly O(1) when dormant!
+@deterministic
+pub fn UiPluginState.resolve_localized_text_ctx(
+    s: UiPluginState,
+    context: str,
+    key: str,
+    args: interface.MessageArgs,
+) -> str {
+    let .Some(cow_cat) = s.localization else { return key.clone() }
+    let cat: view interface.LocalizationCatalog = cow_cat.view()
+    let eff_loc = if s.active_locale.len() > 0u64 { s.active_locale } else { cat.active_locale }
+    let (resolved_loc, pattern) = match cat.lookup_entry_in(eff_loc, .Some(context.clone()), key) {
+        .Some((loc, ent)) => (loc, ent.translation)
+        .None => return key.clone()
+    }
+    if args.map.is_empty() && !interface.str_contains(pattern, "{") {
+        return pattern
+    }
+    interface.format_icu(pattern, resolved_loc, args) catch {
+        _ => pattern
     }
 }
 
@@ -200,6 +456,138 @@ priv fn write_str_le(mut out: Vec<u8>, s: str) {
     let b: [u8] = s
     write_u32_le(mut out, b.len().to_u32())
     for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+priv fn write_f32_le(mut out: Vec<u8>, v: f32) {
+    let clean = if v == 0.0f32 { 0.0f32 } else { v }
+    write_u32_le(mut out, std.f32.to_bits(clean))
+}
+
+priv fn device_kind_to_u8(d: InputDeviceKind) -> u8 {
+    match d {
+        .KeyboardMouse => 0u8
+        .XboxGamepad => 1u8
+        .DualSenseGamepad => 2u8
+        .SwitchGamepad => 3u8
+        .Touch => 4u8
+    }
+}
+
+priv fn device_kind_from_u8(tag: u8) -> InputDeviceKind fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .KeyboardMouse
+        1u8 => .XboxGamepad
+        2u8 => .DualSenseGamepad
+        3u8 => .SwitchGamepad
+        4u8 => .Touch
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid InputDeviceKind tag in ui snapshot" }
+    }
+}
+
+priv fn write_opt_device_kind(mut out: Vec<u8>, d: Option<InputDeviceKind>) {
+    match d {
+        .None => out.push(0u8)
+        .Some(k) => {
+            out.push(1u8)
+            out.push(device_kind_to_u8(k))
+        }
+    }
+}
+
+priv fn layer_kind_to_u8(l: UiLayerKind) -> u8 {
+    match l {
+        .Game => 0u8
+        .GameMenu => 1u8
+        .Menu => 2u8
+        .Modal => 3u8
+    }
+}
+
+priv fn layer_kind_from_u8(tag: u8) -> UiLayerKind fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .Game
+        1u8 => .GameMenu
+        2u8 => .Menu
+        3u8 => .Modal
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid UiLayerKind tag in ui snapshot" }
+    }
+}
+
+priv fn routing_mode_to_u8(m: InputRoutingMode) -> u8 {
+    match m {
+        .GameOnly => 0u8
+        .UiOnly => 1u8
+        .GameAndUi => 2u8
+    }
+}
+
+priv fn routing_mode_from_u8(tag: u8) -> InputRoutingMode fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .GameOnly
+        1u8 => .UiOnly
+        2u8 => .GameAndUi
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid InputRoutingMode tag in ui snapshot" }
+    }
+}
+
+priv fn write_common_ui_trailer(mut out: Vec<u8>, rt: view CommonUiRuntime) {
+    for i in 0u64..4u64 { out.push(SNAPSHOT_COMMON_UI_MAGIC[i]) }
+    // 1. InputDeviceTracker
+    let tr = rt.tracker
+    out.push(device_kind_to_u8(tr.active))
+    write_opt_device_kind(mut out, tr.pending)
+    write_u32_le(mut out, tr.pending_ticks)
+    write_u32_le(mut out, tr.pending_last_tick)
+    write_u32_le(mut out, tr.last_switch_tick)
+    write_f32_le(mut out, tr.deadzone)
+    write_u32_le(mut out, tr.debounce_ticks)
+    write_u64_le(mut out, tr.switch_count)
+    write_u64_le(mut out, tr.ignored_jitter_count)
+    write_opt_device_kind(mut out, tr.locked)
+    // 2. ActionPromptRegistry
+    write_u32_le(mut out, rt.prompts.actions.len().to_u32())
+    for ai in 0u64..rt.prompts.actions.len() {
+        let def: view ActionPromptDef = rt.prompts.actions[ai]
+        write_str_le(mut out, def.action_id)
+        write_str_le(mut out, def.label)
+        write_u32_le(mut out, def.glyphs.len().to_u32())
+        for gi in 0u64..def.glyphs.len() {
+            let g: view DeviceGlyph = def.glyphs[gi]
+            out.push(device_kind_to_u8(g.device))
+            write_str_le(mut out, g.glyph)
+            write_str_le(mut out, g.icon_id)
+            write_u32_le(mut out, g.modifiers.len().to_u32())
+            for mi in 0u64..g.modifiers.len() {
+                write_str_le(mut out, g.modifiers[mi])
+            }
+            write_u32_le(mut out, g.hold_duration_ms)
+        }
+    }
+    write_u32_le(mut out, rt.prompts.hold_states.len().to_u32())
+    for hi in 0u64..rt.prompts.hold_states.len() {
+        write_str_le(mut out, rt.prompts.hold_states[hi].action_id)
+        write_f32_le(mut out, rt.prompts.hold_states[hi].progress)
+    }
+    // 3. ActivatableLayerStack
+    write_u32_le(mut out, rt.layers.widgets.len().to_u32())
+    for wi in 0u64..rt.layers.widgets.len() {
+        let w: view ActivatableWidget = rt.layers.widgets[wi]
+        write_str_le(mut out, w.widget_id)
+        out.push(layer_kind_to_u8(w.layer))
+        out.push(routing_mode_to_u8(w.routing))
+        write_str_le(mut out, w.desired_focus_id)
+        write_str_le(mut out, w.current_focus_id)
+        write_str_le(mut out, w.saved_prev_focus_id)
+        out.push(if w.handles_back { 1u8 } else { 0u8 })
+        out.push(if w.close_on_back { 1u8 } else { 0u8 })
+        write_str_le(mut out, w.back_action)
+        write_u64_le(mut out, w.order_seq)
+    }
+    write_str_le(mut out, rt.layers.active_focus_id)
+    out.push(routing_mode_to_u8(rt.layers.base_routing))
+    write_u64_le(mut out, rt.layers.next_seq)
+    // 4. Runtime tick
+    write_u32_le(mut out, rt.tick)
 }
 
 @derive(Copy)
@@ -267,6 +655,243 @@ priv fn SnapReader.take_str(mut r: SnapReader, data: [u8], max_len: u64) -> str 
     parsed
 }
 
+priv fn SnapReader.take_f32(mut r: SnapReader, data: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let bits = r.take_u32(data)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite f32 in ui snapshot" }
+    }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn SnapReader.take_opt_device_kind(mut r: SnapReader, data: [u8]) -> Option<InputDeviceKind> fails { pe_plugin.PluginError } {
+    if r.take_bool(data)? {
+        .Some(device_kind_from_u8(r.take_u8(data)?)?)
+    } else {
+        .None
+    }
+}
+
+priv fn read_common_ui_trailer(mut r: SnapReader, bytes: [u8]) -> CommonUiRuntime fails { pe_plugin.PluginError } {
+    // 1. InputDeviceTracker
+    let active = device_kind_from_u8(r.take_u8(bytes)?)?
+    let pending = r.take_opt_device_kind(bytes)?
+    let pending_ticks = r.take_u32(bytes)?
+    let pending_last_tick = r.take_u32(bytes)?
+    let last_switch_tick = r.take_u32(bytes)?
+    let deadzone = r.take_f32(bytes)?
+    let debounce_ticks = r.take_u32(bytes)?
+    let switch_count = r.take_u64(bytes)?
+    let ignored_jitter_count = r.take_u64(bytes)?
+    let locked = r.take_opt_device_kind(bytes)?
+    let tracker = InputDeviceTracker {
+        active, pending, pending_ticks, pending_last_tick, last_switch_tick,
+        deadzone, debounce_ticks, switch_count, ignored_jitter_count, locked,
+    }
+
+    // 2. ActionPromptRegistry
+    let action_count = r.take_u32(bytes)?.to_u64()
+    if action_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui action count exceeds limit" }
+    }
+    let actions = Vec.with_capacity<ActionPromptDef>(action_count)
+    for _ in 0u64..action_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let label = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let g_count = r.take_u32(bytes)?.to_u64()
+        if g_count > 32u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui glyph count exceeds limit" }
+        }
+        let glyphs = Vec.with_capacity<DeviceGlyph>(g_count)
+        for _ in 0u64..g_count {
+            let device = device_kind_from_u8(r.take_u8(bytes)?)?
+            let glyph = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let icon_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let m_count = r.take_u32(bytes)?.to_u64()
+            if m_count > 16u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui modifier count exceeds limit" }
+            }
+            let modifiers = Vec.with_capacity<str>(m_count)
+            for _ in 0u64..m_count {
+                modifiers.push(r.take_str(bytes, MAX_SCREEN_LEN)?)
+            }
+            let hold_duration_ms = r.take_u32(bytes)?
+            glyphs.push(DeviceGlyph {
+                device, glyph: move glyph, icon_id: move icon_id,
+                modifiers: move modifiers, hold_duration_ms,
+            })
+        }
+        actions.push(ActionPromptDef {
+            action_id: move action_id, label: move label, glyphs: move glyphs,
+        })
+    }
+    let hold_count = r.take_u32(bytes)?.to_u64()
+    if hold_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui hold_states count exceeds limit" }
+    }
+    let hold_states = Vec.with_capacity<ActionHoldState>(hold_count)
+    for _ in 0u64..hold_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let progress = r.take_f32(bytes)?
+        hold_states.push(ActionHoldState { action_id: move action_id, progress })
+    }
+    let prompts = ActionPromptRegistry { actions: move actions, hold_states: move hold_states }
+
+    // 3. ActivatableLayerStack
+    let w_count = r.take_u32(bytes)?.to_u64()
+    if w_count > MAX_COMMON_UI_WIDGETS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui widget count exceeds limit" }
+    }
+    let widgets = Vec.with_capacity<ActivatableWidget>(w_count)
+    for _ in 0u64..w_count {
+        let widget_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let layer = layer_kind_from_u8(r.take_u8(bytes)?)?
+        let routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+        let desired_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let current_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let saved_prev_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let handles_back = r.take_bool(bytes)?
+        let close_on_back = r.take_bool(bytes)?
+        let back_action = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let order_seq = r.take_u64(bytes)?
+        widgets.push(ActivatableWidget {
+            widget_id: move widget_id, layer, routing,
+            desired_focus_id: move desired_focus_id,
+            current_focus_id: move current_focus_id,
+            saved_prev_focus_id: move saved_prev_focus_id,
+            handles_back, close_on_back, back_action: move back_action, order_seq,
+        })
+    }
+    let active_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+    let base_routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+    let next_seq = r.take_u64(bytes)?
+    let layers = ActivatableLayerStack {
+        widgets: move widgets, active_focus_id: move active_focus_id,
+        base_routing, next_seq,
+    }
+    let tick = r.take_u32(bytes)?
+    CommonUiRuntime { tracker, prompts: move prompts, layers: move layers, tick }
+}
+
+priv fn write_opt_str_le(mut out: Vec<u8>, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            out.push(1u8)
+            write_str_le(mut out, v)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+priv fn SnapReader.take_opt_str(mut r: SnapReader, data: [u8], max_len: u64) -> Option<str> fails { pe_plugin.PluginError } {
+    if r.take_bool(data)? {
+        .Some(r.take_str(data, max_len)?)
+    } else {
+        .None
+    }
+}
+
+priv fn write_localization_trailer(
+    mut out: Vec<u8>,
+    active_locale: str,
+    localization: Option<std.Cow<interface.LocalizationCatalog>>,
+) {
+    for i in 0u64..4u64 { out.push(SNAPSHOT_LOCALIZATION_MAGIC[i]) }
+    write_str_le(mut out, active_locale)
+    match localization {
+        .None => out.push(0u8)
+        .Some(cow_cat) => {
+            out.push(1u8)
+            let cat: view interface.LocalizationCatalog = cow_cat.view()
+            write_str_le(mut out, cat.default_locale)
+            write_str_le(mut out, cat.active_locale)
+            write_u32_le(mut out, cat.tables.len().to_u32())
+            for ti in 0u64..cat.tables.len() {
+                if cat.tables.val_at_view(ti) is .Some(tbl) {
+                    write_str_le(mut out, tbl.locale)
+                    write_opt_str_le(mut out, tbl.header)
+                    write_u32_le(mut out, tbl.entries.len().to_u32())
+                    for ei in 0u64..tbl.entries.len() {
+                        if tbl.entries.val_at_view(ei) is .Some(ent) {
+                            write_opt_str_le(mut out, ent.context)
+                            write_str_le(mut out, ent.id)
+                            write_opt_str_le(mut out, ent.plural_id)
+                            write_str_le(mut out, ent.translation)
+                            write_u32_le(mut out, ent.plurals.len().to_u32())
+                            for pi in 0u64..ent.plurals.len() {
+                                write_str_le(mut out, ent.plurals[pi])
+                            }
+                            write_opt_str_le(mut out, ent.note)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_localization_trailer(
+    mut r: SnapReader,
+    bytes: [u8],
+) -> (str, Option<std.Cow<interface.LocalizationCatalog>>) fails { pe_plugin.PluginError } {
+    let active_locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let has_cat = r.take_bool(bytes)?
+    if !has_cat {
+        return (move active_locale, .None)
+    }
+    let default_locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let cat_active = r.take_str(bytes, MAX_DIGEST_LEN)?
+    let cat = interface.LocalizationCatalog.new(default_locale)
+    cat.set_active_locale(cat_active)
+    let t_count = r.take_u32(bytes)?.to_u64()
+    if t_count > MAX_LOCALE_TABLES {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "localization table count exceeds limit" }
+    }
+    for _ in 0u64..t_count {
+        let locale = r.take_str(bytes, MAX_DIGEST_LEN)?
+        let header = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+        let tbl = interface.LocaleTable.new(locale)
+        tbl.header = move header
+        let e_count = r.take_u32(bytes)?.to_u64()
+        if e_count > MAX_LOCALE_ENTRIES {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "localization entry count exceeds limit" }
+        }
+        for _ in 0u64..e_count {
+            let context = r.take_opt_str(bytes, MAX_SCREEN_LEN)?
+            let id = r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let plural_id = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let translation = r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            let p_count = r.take_u32(bytes)?.to_u64()
+            if p_count > 16u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "localization plural count exceeds limit" }
+            }
+            let plurals = Vec.with_capacity<str>(p_count)
+            for _ in 0u64..p_count {
+                plurals.push(r.take_str(bytes, MAX_LOCALE_TEXT_LEN)?)
+            }
+            let note = r.take_opt_str(bytes, MAX_LOCALE_TEXT_LEN)?
+            tbl.insert(interface.LocalizationEntry {
+                context: move context
+                id: move id
+                plural_id: move plural_id
+                translation: move translation
+                plurals: move plurals
+                note: move note
+            })
+        }
+        cat.insert_table(move tbl)
+    }
+    (move active_locale, .Some(std.Cow.new(move cat)))
+}
+
+priv fn match_magic4(bytes: [u8], pos: u64, magic: [u8; 4]) -> bool {
+    bytes.len() >= pos + 4u64
+        && bytes[pos] == magic[0u64]
+        && bytes[pos + 1u64] == magic[1u64]
+        && bytes[pos + 2u64] == magic[2u64]
+        && bytes[pos + 3u64] == magic[3u64]
+}
+
 impl pe_plugin.PluginState for UiPluginState {
     fn snapshot(s: Self) -> Vec<u8> {
         let out = Vec.with_capacity<u8>(128u64)
@@ -279,17 +904,20 @@ impl pe_plugin.PluginState for UiPluginState {
         write_str_le(mut out, s.active_screen)
         write_str_le(mut out, s.source_digest)
         write_u64_le(mut out, s.update_count)
+        // Opt-in CU01 & LC01 trailers omitted completely when dormant (`.None` / `""`)
+        // so baseline `PEUI` v1 snapshots remain 100% byte-identical!
+        if s.common_ui is .Some(cow_rt) {
+            write_common_ui_trailer(mut out, cow_rt.view())
+        }
+        if s.localization is .Some(_) || s.active_locale.len() > 0u64 {
+            write_localization_trailer(mut out, s.active_locale, s.localization)
+        }
         out
     }
 
     fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
         let r = SnapReader { pos: 0u64 }
-        if bytes.len() < 4u64
-            || bytes[0u64] != SNAPSHOT_MAGIC[0u64]
-            || bytes[1u64] != SNAPSHOT_MAGIC[1u64]
-            || bytes[2u64] != SNAPSHOT_MAGIC[2u64]
-            || bytes[3u64] != SNAPSHOT_MAGIC[3u64]
-        {
+        if !match_magic4(bytes, 0u64, SNAPSHOT_MAGIC) {
             fail pe_plugin.PluginError.RestoreFailed { reason: "invalid ui snapshot magic" }
         }
         r.pos = 4u64
@@ -304,10 +932,33 @@ impl pe_plugin.PluginState for UiPluginState {
         let active_screen = r.take_str(bytes, MAX_SCREEN_LEN)?
         let source_digest = r.take_str(bytes, MAX_DIGEST_LEN)?
         let update_count = r.take_u64(bytes)?
+
+        let common_ui: Option<std.Cow<CommonUiRuntime>> = .None
+        let active_locale = ""
+        let localization: Option<std.Cow<interface.LocalizationCatalog>> = .None
+        let saw_cu = false
+        let saw_lc = false
+
+        while r.pos < bytes.len() {
+            if !saw_cu && match_magic4(bytes, r.pos, SNAPSHOT_COMMON_UI_MAGIC) {
+                r.pos += 4u64
+                let rt = read_common_ui_trailer(mut r, bytes)?
+                common_ui = .Some(std.Cow.new(move rt))
+                saw_cu = true
+            } else if !saw_lc && match_magic4(bytes, r.pos, SNAPSHOT_LOCALIZATION_MAGIC) {
+                r.pos += 4u64
+                let (loc_str, loc_cat) = read_localization_trailer(mut r, bytes)?
+                active_locale = move loc_str
+                localization = move loc_cat
+                saw_lc = true
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
+            }
+        }
         if r.pos != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
         }
-        // Atomic commit only after full validation succeeds.
+        // Atomic commit only after full validation succeeds (resets absent opt-ins cleanly to `.None` / `""`).
         s.tick = tick
         s.seed = seed
         s.revision = revision
@@ -315,6 +966,9 @@ impl pe_plugin.PluginState for UiPluginState {
         s.active_screen = move active_screen
         s.source_digest = move source_digest
         s.update_count = update_count
+        s.common_ui = move common_ui
+        s.active_locale = move active_locale
+        s.localization = move localization
     }
 }
 
@@ -356,6 +1010,15 @@ impl pe_plugin.SimPlugin<UiPluginState> for UiSimPlugin {
     fn carry(_p: Self, prev: UiPluginState, mut next: UiPluginState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
         next.active_screen = prev.active_screen.clone()
         next.revision = prev.revision
+        next.common_ui = match prev.common_ui {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.active_locale = prev.active_locale.clone()
+        next.localization = match prev.localization {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
     }
 }
 
@@ -364,6 +1027,16 @@ pub fn ui_sim_post_physics(mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) 
     state.tick = ctx.tick
     if state.update_count < std.u64.MAX {
         state.update_count += 1u64
+    }
+    // Strictly O(1) dormant check: zero allocations and zero CoW copies when unused or idle.
+    if std.mem.replace(mut state.common_ui, Option<std.Cow<CommonUiRuntime>>.None) is .Some(cow_rt) {
+        let own = move cow_rt
+        let rv: view CommonUiRuntime = own.view()
+        if rv.needs_tick_step(ctx.tick) {
+            let ed = own.edit()
+            ed[0u64].step_tick(ctx.tick)
+        }
+        state.common_ui = .Some(move own)
     }
 }
 
@@ -568,6 +1241,11 @@ pub fn UiReplaySession.dispatch_event(mut s: UiReplaySession, event: std.json.Va
         let hot = s.pkg.view().config.hot_keys.clone_map()
         consumed = s.router.route(s.tree.view(), event, hot) catch {
             e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+        }
+        // Strictly O(1) dormant: routes live events into CommonUI only when mounted!
+        if s.sim.common_ui is .Some(_) {
+            let cu_res = s.sim.feed_input_json(event, s.sim.tick)
+            if cu_res.consumed_by_ui { consumed = true }
         }
     }
 

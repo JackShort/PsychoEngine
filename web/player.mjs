@@ -851,6 +851,7 @@ const GPU_CAP_FEATURE_KEYS = [
   'texture-compression-etc2',
   'timestamp-query',
   'primitive-index',
+  'indirect-first-instance',
 ]
 
 function gpuMasterOffset(label) {
@@ -3839,6 +3840,10 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         }
         return
       }
+      case 'discardSurface': {
+        sessions.get(msg.sessionId)?.stagedSurfaces.delete(msg.surfaceToken)
+        return
+      }
       case 'admitSurface': {
         const session = sessions.get(msg.sessionId)
         if (!session || session.closed || session.lostReason) return
@@ -4850,6 +4855,10 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       checkAlive()
       host.post({ type: 'admitSurface', sessionId, surfaceToken: commands.surfaceToken })
     },
+    discardSurface(commands) {
+      if (!commands?.surfaceToken || closed || lostError) return
+      host.post({ type: 'discardSurface', sessionId, surfaceToken: commands.surfaceToken })
+    },
     executeSessionFrame,
     resizeCanvas(w, h) {
       if (!closed && !lostError) host.post({ type: 'resizeCanvas', sessionId, width: w, height: h })
@@ -5028,6 +5037,7 @@ function describeWebGpuDevice(adapter, device, surface, format) {
     headless: !surface,
     softwareFallback: Boolean(info.isFallbackAdapter ?? adapter?.isFallbackAdapter),
     timestampsAvailable: available('timestamp-query'),
+    indirectFirstInstanceEnabled: enabled('indirect-first-instance'),
     f16Available: available('shader-f16'),
     f16Enabled: enabled('shader-f16'),
     bcAvailable: available('texture-compression-bc'),
@@ -5333,6 +5343,7 @@ export class Renderer {
     this._surveyActive = false
     this._warmJobs = new Map()
     this._stagedSurface = null
+    this.surfaceGeneration = 0
     this._warmNextToken = 1
     this.cellGeneration = 0
     this._presentedArmed = false
@@ -5537,6 +5548,7 @@ export class Renderer {
       submitWorkerUrl: undefined,
       shaderF16: deviceReport.f16Enabled,
       drawsOnce: plan.drawsOnce,
+      indirectFirstInstance: deviceReport.indirectFirstInstanceEnabled,
       tier: plan.tier,
       scale,
       output: plan.requested,
@@ -6469,7 +6481,7 @@ export class Renderer {
     this._detailPacket = undefined
     this._driver.resetGpuTimings()
     this._scenery = safeJsonParse(mText, this._scenery)
-    this._stagedSurface = null
+    this._replaceSurfaceOwner()
     this.cellGeneration++
     return callOutString(e, 'pe_gpu_read_out', 'pe_gpu_read_out', null, this._handle, [], 1024, false)
   }
@@ -6509,7 +6521,8 @@ export class Renderer {
       )
     )
     this._scenery = safeJsonParse(mText, this._scenery)
-    this._stagedSurface = null
+    // replace_models also delegates to the full scene replacement.
+    this._replaceSurfaceOwner()
     this.cellGeneration++
     return callOutString(e, 'pe_gpu_read_out', 'pe_gpu_read_out', null, this._handle, [], 1024, false)
   }
@@ -7164,6 +7177,14 @@ export class Renderer {
     const kind = guardWasmCall(() => e.pe_gpu_later_pipeline(this._handle)) >>> 0
     return kind === 0xffffffff ? undefined : kind
   }
+  _replaceSurfaceOwner() {
+    // A new painter can ask for the same kind with different shader
+    // constants. Retire the old submit worker token along with its lease.
+    const old = this._stagedSurface
+    this._stagedSurface = null
+    this.surfaceGeneration++
+    if (old) this._driver?.discardSurface?.(old.commands)
+  }
   _prepareSurface(kind, compile) {
     if (this._stagedSurface || this.laterPipeline() !== kind) return
     const { exports: e } = requireWasm()
@@ -7244,7 +7265,7 @@ export class Renderer {
           throw new Error('failed to relocate streamed level')
         }
         this._driver.resetGpuTimings()
-        this._stagedSurface = null
+        // A streamed relocation retains the same painter.
         return true
       }
       const mText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText ?? {})
@@ -7267,7 +7288,7 @@ export class Renderer {
       this._driver.resetGpuTimings()
       this._scenery = safeJsonParse(mText, this._scenery)
       this._streamKey = game._streamKey
-      this._stagedSurface = null
+      this._replaceSurfaceOwner()
       this.cellGeneration++
       return false
     }
@@ -8176,11 +8197,28 @@ export class Game {
     throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Game copy failed'))
   }
 
-  reset(seed, seat) {
+  // An explicit level reset builds a complete new run before replacing the
+  // old one. A guest, navigation payload or edit can still fail after that
+  // point, so those callers must retain their ordinary staged copies.
+  resetResident(seed, seat, level) {
+    if (typeof level !== 'string' || !level || this._gameWasm || this._navTiles?.byteLength ||
+        this._programs.length || this._edition || this._instrumented) return false
+    if (JSON.parse(this.levelStatus()).id !== level) return false
+    this.reset(seed, seat, level)
+    this._durations.length = 0
+    this._detailTicks.length = 0
+    this._lastTiming = null
+    return true
+  }
+
+  reset(seed, seat, level) {
     const e = this._wasm()
     const hasSeed = Number.isInteger(seed) ? 1 : 0
     const hasSeat = Number.isInteger(seat) ? 1 : 0
-    const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat >>> 0) : 0)))
+    if (level !== undefined && (typeof level !== 'string' || !level)) throw new Error('Expected a level id')
+    const ok = level === undefined
+      ? Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat >>> 0) : 0)))
+      : withU8(e, level, (ptr, len) => Number(guardWasmCall(() => e.pe_game_reset_level(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat >>> 0) : 0, ptr, len))))
     if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
     this._saveHint = 8192
     this._installNavigation()
@@ -9173,6 +9211,7 @@ export class ProgressBook extends JournalBridge {
   begin() { return this.call('begin') }
   store(write) { return this.call('store', '', write) }
   status() { return this.call('status') }
+  presentation() { return this.call('presentation') }
   offered() { return Number(this.call('offered')) }
 }
 

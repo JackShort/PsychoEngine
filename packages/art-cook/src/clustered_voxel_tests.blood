@@ -1,0 +1,193 @@
+/// Unit & area-preservation tests for UE 5.7/UE6-style Nanite 2.0 micro-voxel foliage baking
+/// (`FoliageVoxelBrick` in `packages/art/src/clustered.blood`).
+namespace art_cook
+
+@overflow(wrap)
+priv fn vx_rand01(mut seed: u32) -> f32 {
+    seed = seed * 1664525u32 + 1013904223u32
+    ((seed >> 8u32) & 0x00ff_ffffu32).to_f32() / 16777216.0f32
+}
+
+/// Builds a realistic dense 512-triangle foliage leaf cluster (256 two-triangle leaf cards
+/// distributed through a 1m canopy volume with varied orientations, leaf greens, and alpha).
+priv fn make_dense_foliage_cluster_512(seed0: u32, leaf_alpha: u8) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let seed = seed0
+    let verts = Vec.with_capacity<art.ModelVertex>(1024u64)
+    let inds = Vec.with_capacity<u32>(1536u64)
+    // 256 leaf quads × 2 tris = 512 triangles inside [-0.5, 0.5]^3
+    for q in 0u32..256u32 {
+        let cx = vx_rand01(mut seed) - 0.5f32
+        let cy = vx_rand01(mut seed) - 0.5f32
+        let cz = vx_rand01(mut seed) - 0.5f32
+        let nx = vx_rand01(mut seed) * 2.0f32 - 1.0f32
+        let ny = vx_rand01(mut seed) * 1.4f32 + 0.15f32 // slightly skyward canopy normal bias
+        let nz = vx_rand01(mut seed) * 2.0f32 - 1.0f32
+        let n = pe_math.Vec3.new(nx, ny, nz).normalize()
+        let up = if std.f32.abs(n.y) < 0.85f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+        let t = up.cross(n).normalize()
+        let b = n.cross(t).normalize()
+        let hw = 0.055f32 + vx_rand01(mut seed) * 0.035f32
+        let hh = 0.045f32 + vx_rand01(mut seed) * 0.030f32
+        let c = pe_math.Vec3.new(cx, cy, cz)
+        let p0 = c.sub(t.scale(hw)).sub(b.scale(hh))
+        let p1 = c.add(t.scale(hw)).sub(b.scale(hh))
+        let p2 = c.add(t.scale(hw)).add(b.scale(hh))
+        let p3 = c.sub(t.scale(hw)).add(b.scale(hh))
+        let base = verts.len().to_u32()
+        let g_col = (130u32 + (q * 19u32) % 90u32).to_u8()
+        let r_col = (55u32 + (q * 7u32) % 45u32).to_u8()
+        let b_col = (35u32 + (q * 11u32) % 30u32).to_u8()
+        let pts = [p0, p1, p2, p3]
+        let uvs = [pe_math.vec2(0.0f32, 0.0f32), pe_math.vec2(1.0f32, 0.0f32), pe_math.vec2(1.0f32, 1.0f32), pe_math.vec2(0.0f32, 1.0f32)]
+        for k in 0u64..4u64 {
+            let v = art.ModelVertex.new(pts[k], n, uvs[k])
+            v.color = [r_col, g_col, b_col, leaf_alpha]
+            verts.push(v)
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
+    (move verts, move inds)
+}
+
+test "voxel foliage: 512-tri dense leaf cluster bakes compact 4x4x4 brick preserving area within +-15% across 8 views and >4x work cut" {
+    let (verts, inds) = make_dense_foliage_cluster_512(42u32, 230u8)
+    assert inds.len() == 512u64 * 3u64
+
+    let .Some(brick) = bake_foliage_voxel_brick(verts.view_of(), inds.view_of(), 0u32) else {
+        assert false
+        return
+    }
+    let occ_count = brick.occupied_count()
+    assert occ_count >= 16u32 && occ_count <= 64u32
+    assert brick.source_tris == 512u32
+    // 512 triangles -> <= 64 voxel cells: >= 8.0x reduction in primitive count (well above >4x target!)
+    assert brick.work_reduction_ratio() >= 8.0f32
+
+    // Verify normal cone & decoded albedo/alpha are physically sensible
+    let n = brick.decode_normal()
+    assert std.f32.abs(n.length() - 1.0f32) < 0.01f32 && n.y > 0.2f32
+    assert brick.normal_cone_cos >= -1.0f32 && brick.normal_cone_cos <= 1.0f32
+    let col = brick.decode_albedo_alpha()
+    assert col[1u64] > col[0u64] && col[1u64] > col[2u64] // green canopy dominant
+    assert std.f32.abs(col[3u64] - (230.0f32 / 255.0f32)) < 0.03f32
+
+    // Verify area preservation across ALL 8 viewing directions (the 8 octants + cardinal check)
+    // against a high-resolution 64x64 orthographic reference rasterization of all 512 triangles!
+    let dirs8: [pe_math.Vec3; 8] = [
+        pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        pe_math.Vec3.new(-1.0f32, -1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+        pe_math.Vec3.new(-1.0f32, 1.0f32, -1.0f32),
+        pe_math.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+        pe_math.Vec3.new(-1.0f32, -1.0f32, -1.0f32),
+    ]
+    let max_rel_err = 0.0f32
+    for i in 0u64..8u64 {
+        let ref_area = measure_cluster_projected_coverage(verts.view_of(), inds.view_of(), brick.min, brick.max, dirs8[i], 64u32)
+        let vox_area = measure_voxel_brick_projected_coverage(brick, dirs8[i], 64u32)
+        assert ref_area > 0.05f32 && vox_area > 0.05f32
+        let rel_err = std.f32.abs(vox_area - ref_area) / ref_area
+        if rel_err > max_rel_err { max_rel_err = rel_err }
+        std.test.assert_eq("view[${i}] ref=${ref_area} vox=${vox_area} rel_err=${rel_err} <= 0.15", rel_err <= 0.15f32, true)
+    }
+
+    // Also verify cardinal axes (+X, +Y, +Z) stay tightly within +-15%
+    let cardinal: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+    for i in 0u64..3u64 {
+        let ref_area = measure_cluster_projected_coverage(verts.view_of(), inds.view_of(), brick.min, brick.max, cardinal[i], 64u32)
+        let vox_area = measure_voxel_brick_projected_coverage(brick, cardinal[i], 64u32)
+        let rel_err = std.f32.abs(vox_area - ref_area) / ref_area
+        std.test.assert_eq("cardinal[${i}] ref=${ref_area} vox=${vox_area} rel_err=${rel_err} <= 0.15", rel_err <= 0.15f32, true)
+    }
+}
+
+test "voxel foliage: zero extra memory for non-foliage meshes and JSON roundtrip omits empty bricks" {
+    // Non-foliage dense grid (cutout = false): must produce ZERO foliage voxel bricks
+    let verts = Vec.new<art.ModelVertex>()
+    let inds = Vec.new<u32>()
+    for y in 0u32..25u32 {
+        for x in 0u32..25u32 {
+            let fx = x.to_f32() / 24.0f32
+            let fy = y.to_f32() / 24.0f32
+            let z = 0.15f32 * std.f32.sin(fx * 6.283185f32) * std.f32.cos(fy * 6.283185f32)
+            verts.push(art.ModelVertex.new(pe_math.vec3((fx - 0.5f32) * 4.0f32, (fy - 0.5f32) * 4.0f32, z), pe_math.Vec3.unit_z(), pe_math.vec2(fx, fy)))
+        }
+    }
+    for y in 0u32..24u32 {
+        for x in 0u32..24u32 {
+            let a = y * 25u32 + x
+            inds.push(a); inds.push(a + 1u32); inds.push(a + 26u32)
+            inds.push(a); inds.push(a + 26u32); inds.push(a + 25u32)
+        }
+    }
+    let s_solid = ClusterSettings { cutout: false }
+    let .Some(solid_draft) = build_cluster_draft(verts.view_of(), inds.view_of(), 120u64, s_solid, 0u32, 0u32) else {
+        assert false
+        return
+    }
+    assert solid_draft.group.foliage_voxels.is_empty()
+    let solid_groups: Vec<art.ClusterGroup> = [solid_draft.group.copied()]
+    let solid_json = std.json.encode(solid_groups)
+    assert !solid_json.contains("foliageVoxels")
+
+    // Foliage/cutout draft (`cutout = true`): automatically bakes compact bricks and roundtrips cleanly
+    let s_foliage = ClusterSettings { cutout: true }
+    let .Some(fol_draft) = build_cluster_draft(verts.view_of(), inds.view_of(), 120u64, s_foliage, 0u32, 0u32) else {
+        assert false
+        return
+    }
+    assert !fol_draft.group.foliage_voxels.is_empty()
+    let fol_groups: Vec<art.ClusterGroup> = [fol_draft.group.copied()]
+    let fol_json = std.json.encode(fol_groups)
+    assert fol_json.contains("foliageVoxels")
+    let decoded = art.cluster_groups(fol_json) catch { _ => { assert false; return } }
+    assert decoded.len() == 1u64
+    assert decoded[0u64].foliage_voxels == fol_draft.group.foliage_voxels
+    // Explicit bake_draft_foliage_voxels(false) clears back to zero memory
+    assert bake_draft_foliage_voxels(verts.view_of(), mut fol_draft, false) == 0u64
+    assert fol_draft.group.foliage_voxels.is_empty()
+}
+
+test "voxel foliage: anisotropic flat canopy preserves directional area across orthogonal views" {
+    // Thin horizontal leaf canopy (wide in XZ, thin in Y): top view has large area, side view thin!
+    let seed = 1337u32
+    let verts = Vec.with_capacity<art.ModelVertex>(1024u64)
+    let inds = Vec.with_capacity<u32>(1536u64)
+    for _ in 0u32..256u32 {
+        let cx = vx_rand01(mut seed) - 0.5f32
+        let cy = (vx_rand01(mut seed) - 0.5f32) * 0.25f32
+        let cz = vx_rand01(mut seed) - 0.5f32
+        let hw = 0.06f32
+        let hh = 0.06f32
+        let tilt = (vx_rand01(mut seed) - 0.5f32) * 0.02f32
+        let base = verts.len().to_u32()
+        let n = pe_math.Vec3.unit_y()
+        let pts = [
+            pe_math.Vec3.new(cx - hw, cy - tilt, cz - hh),
+            pe_math.Vec3.new(cx + hw, cy + tilt, cz - hh),
+            pe_math.Vec3.new(cx + hw, cy + tilt, cz + hh),
+            pe_math.Vec3.new(cx - hw, cy - tilt, cz + hh),
+        ]
+        for k in 0u64..4u64 {
+            let v = art.ModelVertex.new(pts[k], n, pe_math.vec2(0.5f32, 0.5f32))
+            v.color = [70u8, 175u8, 50u8, 255u8]
+            verts.push(v)
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
+    let .Some(brick) = bake_foliage_voxel_brick(verts.view_of(), inds.view_of(), 3u32) else {
+        assert false
+        return
+    }
+    let top_ref = measure_cluster_projected_coverage(verts.view_of(), inds.view_of(), brick.min, brick.max, pe_math.Vec3.unit_y(), 64u32)
+    let top_vox = measure_voxel_brick_projected_coverage(brick, pe_math.Vec3.unit_y(), 64u32)
+    let side_ref = measure_cluster_projected_coverage(verts.view_of(), inds.view_of(), brick.min, brick.max, pe_math.Vec3.unit_x(), 64u32)
+    let side_vox = measure_voxel_brick_projected_coverage(brick, pe_math.Vec3.unit_x(), 64u32)
+    assert top_ref > side_ref * 2.0f32
+    assert std.f32.abs(top_vox - top_ref) / top_ref <= 0.15f32
+    assert std.f32.abs(side_vox - side_ref) / side_ref <= 0.15f32
+}

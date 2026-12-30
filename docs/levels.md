@@ -94,6 +94,14 @@ Portable interfaces can display `v.game.level.id`, `v.game.level.pending` and `v
 - The browser player's `inspect().metrics.levels` holds recent loading phases, destination ID, attempt number, activation tick, wait time and GPU preparation time. Timings are observations only. Bound external tests by a wall-clock timeout.
 - For a custom Wasm host, read `Game.levelStatus()` and `Game.levelHeader()`. Use `Game.prepareLevel()` during prefetch. Stage the destination with `Renderer.prepareLevel` before the activation tick. Commit with `Renderer.commitLevel` after the active serial changes. It returns true if everything loaded stays, as in [another region of a streamed world](#streamed-worlds). Material requests then go on, and the coarse materials and the sky need no upload. See `web/levels.mjs` for disposal, cancellation, held frames and restore handling. Finish active offline film capture before swapping level resources.
 
+### Desktop level previews
+
+In a desktop source project, send a platform command named `menu` with the destination ID in `data.level` to preview a discrete level. Send `start` to play it. A preview opens the level at tick zero without advancing its simulation.
+
+While the player prepares a requested preview in the background, `game.level.id` still names the visible level. Show the selection using `game.loadingLevel ?? game.level.id`. The optional `loadingLevel` field names only an explicit request. A newer preview replaces that request. Pressing Start during the wait launches the requested level when ready.
+
+With enough graphics memory, a compatible discrete GPU can keep the current stage and one previous stage. A two-level menu can prepare its only other choice before a click. Larger menus prepare a destination on demand. After choosing three different levels, returning to the first may require another load. Each launch starts a fresh simulation and restores [saved progress](progress.md).
+
 ## Streamed worlds
 
 A cell grid with `cells.stream` turns the catalogue into one continuous world. Cells near the focus load and release by distance in a single runtime, and travel needs no transition. `f.level.id` stays the cell the region opened at. `f.level.stream` reports the frame origin, the focus cell, live, pending and released cells with reasons, parked actors and counts of rebases. `level:{to}` accepts any named or implicit cell (`c{x}_{y}_{z}`) and opens a fresh region there. References to cell-owned actors read `loaded` while their actor is present. `cells.stream.stamps` accepts both flat and nested [Scene Graph prefabs](scene-graph.md) and composes static child colliders automatically into per-cell streamed navmesh tiles. See [streamed worlds](streaming.md).

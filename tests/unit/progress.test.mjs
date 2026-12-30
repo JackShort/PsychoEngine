@@ -59,12 +59,16 @@ const write=n=>({read:0,sections:{a:{version:1,data:{n}}}})
   check.deepEqual(sent.pop(),{format:1,serial:2,sections:write(3).sections,resumed:true})
   keeper.take(write(4),9000);keeper.begun()
   check.equal(sent.pop().sections.a.data.n,4)
+  check.deepEqual(keeper.model().sections,write(4).sections)
+  check.equal(keeper.model(true).sections,undefined)
   keeper.start(true,true);keeper.take({...write(5),read:3},20000);keeper.begun();keeper.take(write(6),30000);keeper.flush()
   check.deepEqual([sent.length,store.offer().sections.a.data.n],[0,5])
+  check.equal(keeper.model().sections,undefined)
   // A recording that does not open leaves the run as it was.
   keeper.start();keeper.begun();sent.length=0
   keeper.start(true,true);keeper.failed();keeper.take({...write(8),read:4},60000);keeper.flush()
   check.equal(store.offer().sections.a.data.n,8)
+  check.deepEqual(keeper.model().sections,write(8).sections)
 }
 // An existing browser document has a hash over UTF-16 code units in authored
 // key order. Preserve it before changing builds and leave newer sections alone.

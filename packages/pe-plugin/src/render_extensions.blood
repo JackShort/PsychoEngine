@@ -1,0 +1,935 @@
+/// Engine-owned Unreal Engine 5/6-style render extension & swap seams (`SceneRenderView`,
+/// `ExtensionSlotMask`, `UpscalerProvider`, `ShadowProvider`, `BloomExtension`,
+/// `SubsurfaceExtension`, `LightingExtension`, and `RenderExtensions` / `RenderExtensionBundle`).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, strictly O(1) dormant).
+/// Plugins implement these narrow swap traits without reaching into private `pe_render.Painter`
+/// internals, and core `packages/render` checks `ExtensionSlotMask` in a single integer compare.
+namespace pe_plugin
+
+// ---------------------------------------------------------------------------
+// 1. ExtensionSlotMask — O(1) dormant single-integer fast-path bitmask
+// ---------------------------------------------------------------------------
+
+pub const EXT_NONE: u32       = 0u32
+pub const EXT_UPSCALER: u32   = 1u32
+pub const EXT_SHADOW: u32     = 2u32
+pub const EXT_BLOOM: u32      = 4u32
+pub const EXT_SUBSURFACE: u32 = 8u32
+pub const EXT_LIGHTING: u32   = 16u32
+pub const EXT_HAIR: u32       = 32u32
+pub const EXT_OVERLAY: u32    = 64u32
+
+/// Compact 32-bit bitmask of active render extension slots so `Painter` checks
+/// `if mask == 0u32` in one integer compare (0 heap allocations, 0 GPU calls when dormant).
+@derive(Copy, Eq, Show)
+pub struct ExtensionSlotMask {
+    pub bits: u32 = EXT_NONE
+}
+
+@inline
+pub fn ExtensionSlotMask.empty() -> ExtensionSlotMask {
+    ExtensionSlotMask { bits: EXT_NONE }
+}
+
+@inline
+pub fn ExtensionSlotMask.from_bits(bits: u32) -> ExtensionSlotMask {
+    ExtensionSlotMask { bits }
+}
+
+@inline
+pub fn ExtensionSlotMask.is_empty(m: ExtensionSlotMask) -> bool {
+    m.bits == EXT_NONE
+}
+
+@inline
+pub fn ExtensionSlotMask.has(m: ExtensionSlotMask, flag: u32) -> bool {
+    (m.bits & flag) != 0u32
+}
+
+@inline
+pub fn ExtensionSlotMask.with(m: ExtensionSlotMask, flag: u32) -> ExtensionSlotMask {
+    ExtensionSlotMask { bits: m.bits | flag }
+}
+
+@inline
+pub fn ExtensionSlotMask.without(m: ExtensionSlotMask, flag: u32) -> ExtensionSlotMask {
+    ExtensionSlotMask { bits: m.bits & ~flag }
+}
+
+@inline
+pub fn ExtensionSlotMask.union(a: ExtensionSlotMask, b: ExtensionSlotMask) -> ExtensionSlotMask {
+    ExtensionSlotMask { bits: a.bits | b.bits }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SceneRenderView — read-only POD view passed to external render plugins
+// ---------------------------------------------------------------------------
+
+/// Read-only per-frame descriptor assembled by `pe_render.Painter.build_scene_render_view`
+/// with ZERO cloning of GPU resources, ZERO `Vec`s, and ZERO heap allocations.
+/// All GPU resource fields carry `pe_gpu_abi` wire handle IDs (`0u32` = absent).
+/// Deliberately non-`Copy` so Venom passes it by zero-copy `view` borrow with 0 `large_copy_struct` overhead.
+@derive(Eq, Show)
+pub struct SceneRenderView {
+    // Dimensions & frame counters
+    pub drawn: [u32; 2] = [0u32, 0u32]
+    pub shown: [u32; 2] = [0u32, 0u32]
+    pub frame_index: u64 = 0u64
+    pub seconds: f32 = 0.0f32
+    pub dt: f32 = 0.0f32
+    pub cut: bool = false
+    pub secondary: bool = false
+    pub ids_pass: bool = false
+
+    // Read-only GPU resource handles (`pe_gpu_abi` IDs, `0u32` = absent)
+    pub frame_buf: u32 = 0u32
+    pub frame_bgl: u32 = 0u32
+    pub frame_bg: u32 = 0u32
+    pub color_view: u32 = 0u32
+    pub depth_view: u32 = 0u32
+    pub motion_view: u32 = 0u32
+    pub history_color_view: u32 = 0u32
+    pub gbuf_albedo_view: u32 = 0u32
+    pub gbuf_normal_view: u32 = 0u32
+    pub gbuf_extra_view: u32 = 0u32
+    pub output_view: u32 = 0u32
+    pub output_format: u32 = 0u32
+    pub hdr_format: u32 = 0u32
+    pub depth_format: u32 = 0u32
+
+    // Camera & lighting metadata
+    pub eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub target: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    pub fov_deg: f32 = 60.0f32
+    pub near_m: f32 = 0.1f32
+    pub far_m: f32 = 200.0f32
+    pub tier_ordinal: u32 = 2u32
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub sun_dir: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub sun_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub rain: f32 = 0.0f32
+    pub snow: f32 = 0.0f32
+    pub wetness: f32 = 0.0f32
+    pub wind_x: f32 = 0.0f32
+    pub wind_z: f32 = 0.0f32
+    pub lamp_count: u32 = 0u32
+    pub grade_bloom: f32 = 0.0f32
+
+    // Optional living-skeleton / visibility buffer handles (`0u32` = absent)
+    pub has_living: bool = false
+    pub living_joints_buf: u32 = 0u32
+    pub living_joint_count: u32 = 0u32
+    pub vis_depth_buf: u32 = 0u32
+    pub vis_payload_buf: u32 = 0u32
+}
+
+/// Returns a zero-initialized dormant `SceneRenderView` (`0` heap allocations).
+pub fn SceneRenderView.empty() -> SceneRenderView {
+    SceneRenderView {}
+}
+
+// ---------------------------------------------------------------------------
+// 3. Swap Seam 1 — UpscalerProvider (UE `ITemporalUpscaler` analog)
+// ---------------------------------------------------------------------------
+
+/// Per-frame temporal/spatial upscaler inputs passed to `UpscalerProvider.encode_upscale`.
+/// View handles (`*_view`) serve compute/fragment upscalers; texture handles (`*_tex`) serve
+/// native hardware upscaler opcodes (`MetalFX`, `DLSS`, `FSR`, `XeSS`).
+@derive(Copy, Eq, Show)
+pub struct UpscalerInput {
+    pub drawn: [u32; 2] = [0u32, 0u32]
+    pub shown: [u32; 2] = [0u32, 0u32]
+    pub color_view: u32 = 0u32
+    pub depth_view: u32 = 0u32
+    pub motion_view: u32 = 0u32
+    pub output_view: u32 = 0u32
+    pub color_tex: u32 = 0u32
+    pub depth_tex: u32 = 0u32
+    pub motion_tex: u32 = 0u32
+    pub output_tex: u32 = 0u32
+    pub jitter: [f32; 2] = [0.0f32, 0.0f32]
+    pub exposure: f32 = 1.0f32
+    pub reset: bool = false
+    pub cut: bool = false
+}
+
+/// Outcome returned by `UpscalerProvider.encode_upscale`.
+@derive(Copy, Eq, Show)
+pub enum UpscalerOutcome {
+    /// Extension produced the upscaled output image; core TSR/spatial resolve is bypassed.
+    Handled
+    /// Extension declined this frame; core falls back to built-in TSR / spatial resolve.
+    FallbackTsr
+}
+
+/// Narrow vendor temporal/spatial upscaler swap trait (UE `ITemporalUpscaler` analog).
+pub trait UpscalerProvider {
+    fn is_active(p: Self) -> bool
+
+    fn encode_upscale(
+        mut p: Self,
+        view: SceneRenderView,
+        input: UpscalerInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> UpscalerOutcome fails { pe_gpu_abi.AbiError }
+
+    fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
+}
+
+/// Zero-sized dormant `UpscalerProvider` always falling back to core TSR.
+@derive(Copy, Eq, Show)
+pub struct NoUpscaler {}
+
+impl UpscalerProvider for NoUpscaler {
+    fn is_active(_p: NoUpscaler) -> bool { false }
+
+    fn encode_upscale(
+        mut _p: NoUpscaler,
+        _view: SceneRenderView,
+        _input: UpscalerInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackTsr
+    }
+
+    fn retire(mut _p: NoUpscaler, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+// ---------------------------------------------------------------------------
+// 4. Swap Seam 2 — ShadowProvider (VSM replacing core CSM)
+// ---------------------------------------------------------------------------
+
+/// Per-frame shadow pass inputs passed to `ShadowProvider.encode_shadows` (`56 B <= 64 B`).
+@derive(Copy, Eq, Show)
+pub struct ShadowPassInput {
+    pub frame_buf: u32 = 0u32
+    pub frame_bg: u32 = 0u32
+    pub depth_view: u32 = 0u32
+    pub sun_dir: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub sun_strength: f32 = 0.0f32
+    pub lamp_count: u32 = 0u32
+    pub drawn: [u32; 2] = [0u32, 0u32]
+    pub frame_index: u64 = 0u64
+    pub cut: bool = false
+}
+
+/// Optional 5-binding external shadow-map resource bundle (`@group(0) @binding(64..68)`)
+/// returned by an active `ShadowProvider` so core forward/deferred shaders sample external
+/// shadow maps cleanly without hardcoding any plugin types in core `packages/render` (`20 B`).
+/// All resource fields are `pe_gpu_abi` wire IDs (`0u32` = absent).
+@derive(Copy, Eq, Show)
+pub struct ShadowForwardBindings {
+    /// `@binding(64)` uniform buffer (shadow parameters).
+    pub params_buf: u32 = 0u32
+    /// `@binding(65)` read-only storage buffer (shadow view/level descriptors).
+    pub views_buf: u32 = 0u32
+    /// `@binding(66)` read-only storage buffer (page / indirection table).
+    pub page_table_buf: u32 = 0u32
+    /// `@binding(67)` `texture_depth_2d_array` view (physical shadow depth pool).
+    pub depth_pool_view: u32 = 0u32
+    /// `@binding(68)` `sampler_comparison` (hardware PCF comparison sampler).
+    pub compare_sampler: u32 = 0u32
+}
+
+@inline
+pub fn ShadowForwardBindings.is_complete(b: ShadowForwardBindings) -> bool {
+    b.params_buf != 0u32
+        && b.views_buf != 0u32
+        && b.page_table_buf != 0u32
+        && b.depth_pool_view != 0u32
+        && b.compare_sampler != 0u32
+}
+
+/// Outcome returned by `ShadowProvider.encode_shadows`.
+@derive(Copy, Eq, Show)
+pub enum ShadowOutcome {
+    /// Extension rendered primary sun shadows (e.g. VSM); core CSM sun cascades are skipped.
+    Handled
+    /// Extension declined this frame; core CSM shadow cascades execute normally.
+    FallbackCsm
+}
+
+/// Narrow shadow-map provider swap trait (e.g. 16k² VSM replacing core CSM).
+pub trait ShadowProvider {
+    fn is_active(p: Self) -> bool
+
+    /// Returns the optional 5-binding `@group(0) @binding(64..68)` forward/deferred shadow
+    /// sampling bundle before opaque/deferred bind-group assembly. Returns `.None` when inactive
+    /// so core uses standard CSM with zero overhead.
+    fn forward_bindings(
+        mut _p: Self,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        .None
+    }
+
+    fn encode_shadows(
+        mut p: Self,
+        view: SceneRenderView,
+        input: ShadowPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError }
+
+    fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
+}
+
+/// Zero-sized dormant `ShadowProvider` always falling back to core CSM.
+@derive(Copy, Eq, Show)
+pub struct NoShadowProvider {}
+
+impl ShadowProvider for NoShadowProvider {
+    fn is_active(_p: NoShadowProvider) -> bool { false }
+
+    fn encode_shadows(
+        mut _p: NoShadowProvider,
+        _view: SceneRenderView,
+        _input: ShadowPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCsm
+    }
+
+    fn retire(mut _p: NoShadowProvider, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Swap Seam 3 — BloomExtension (FFT bloom replacing pyramid bloom)
+// ---------------------------------------------------------------------------
+
+/// Per-frame bloom pass inputs passed to `BloomExtension.encode_bloom`.
+@derive(Copy, Eq, Show)
+pub struct BloomPassInput {
+    /// Resolved linear HDR image view (`Canvas.history[from]` or DoF blurred view).
+    pub input_view: u32 = 0u32
+    /// Suggested target view (`0u32` when the extension owns its own TAA-safe output view).
+    pub output_view: u32 = 0u32
+    pub frame_buf: u32 = 0u32
+    pub shown: [u32; 2] = [0u32, 0u32]
+    /// Captured authored `f.display[3].z` bloom intensity before legacy suppression.
+    pub grade_bloom: f32 = 0.0f32
+    pub exposure: f32 = 1.0f32
+    pub hdr_format: u32 = 0u32
+    pub frame_index: u64 = 0u64
+}
+
+/// Outcome returned by `BloomExtension.encode_bloom`.
+@derive(Copy, Eq, Show)
+pub enum BloomOutcome {
+    /// Extension produced a bloomed HDR view (protecting TAA history from bloom contamination)
+    /// and suppresses legacy pyramid bloom (`f.display[3].z == 0`).
+    Handled { output_view: u32 }
+    /// Extension declined this frame; core falls back to built-in pyramid bloom.
+    FallbackPyramid
+}
+
+/// Narrow post-linear bloom swap trait (e.g. GPU 2D FFT convolution bloom replacing pyramid bloom).
+pub trait BloomExtension {
+    fn is_active(p: Self) -> bool
+
+    fn encode_bloom(
+        mut p: Self,
+        view: SceneRenderView,
+        input: BloomPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> BloomOutcome fails { pe_gpu_abi.AbiError }
+
+    fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
+}
+
+/// Zero-sized dormant `BloomExtension` always falling back to core pyramid bloom.
+@derive(Copy, Eq, Show)
+pub struct NoBloomExtension {}
+
+impl BloomExtension for NoBloomExtension {
+    fn is_active(_p: NoBloomExtension) -> bool { false }
+
+    fn encode_bloom(
+        mut _p: NoBloomExtension,
+        _view: SceneRenderView,
+        _input: BloomPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> BloomOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackPyramid
+    }
+
+    fn retire(mut _p: NoBloomExtension, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+// ---------------------------------------------------------------------------
+// 6. Swap Seam 4 — SubsurfaceExtension (Burley SSS replacing core skin_light)
+// ---------------------------------------------------------------------------
+
+/// Normal texture encoding passed to `SubsurfaceExtension.encode_subsurface`.
+pub const SUBSURFACE_NORMALS_NONE: u32      = 0u32
+pub const SUBSURFACE_NORMALS_OCT_RG: u32    = 1u32
+pub const SUBSURFACE_NORMALS_WORLD_RGB: u32 = 2u32
+
+/// Per-frame subsurface scattering inputs passed to `SubsurfaceExtension.encode_subsurface`.
+@derive(Copy, Eq, Show)
+pub struct SubsurfacePassInput {
+    pub color_view: u32 = 0u32
+    pub scatter_view: u32 = 0u32
+    pub depth_view: u32 = 0u32
+    pub normal_view: u32 = 0u32
+    pub gbuf_albedo_view: u32 = 0u32
+    pub gbuf_extra_view: u32 = 0u32
+    pub gbuf_ext_buf: u32 = 0u32
+    pub frame_buf: u32 = 0u32
+    pub drawn: [u32; 2] = [0u32, 0u32]
+    pub flesh_reach: f32 = 0.0f32
+    pub fov_y_rad: f32 = 0.78539816f32
+    pub near_m: f32 = 0.1f32
+    pub far_m: f32 = 150.0f32
+    pub normal_encoding: u32 = SUBSURFACE_NORMALS_NONE
+    pub spread_skin: bool = false
+    pub is_deferred: bool = false
+    pub has_deferred_subsurface: bool = false
+}
+
+/// Outcome returned by `SubsurfaceExtension.encode_subsurface`.
+@derive(Copy, Eq, Show)
+pub enum SubsurfaceOutcome {
+    /// Extension handled subsurface scattering; core `skin_light` is bypassed.
+    Handled
+    /// Extension declined this frame; core subsurface pass runs normally.
+    FallbackCore
+}
+
+/// Narrow subsurface scattering swap trait (e.g. per-material Burley SSS replacing core `skin_light`).
+pub trait SubsurfaceExtension {
+    fn is_active(p: Self) -> bool
+
+    fn encode_subsurface(
+        mut p: Self,
+        view: SceneRenderView,
+        input: SubsurfacePassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> SubsurfaceOutcome fails { pe_gpu_abi.AbiError }
+
+    fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
+}
+
+/// Zero-sized dormant `SubsurfaceExtension` always falling back to core `skin_light`.
+@derive(Copy, Eq, Show)
+pub struct NoSubsurfaceExtension {}
+
+impl SubsurfaceExtension for NoSubsurfaceExtension {
+    fn is_active(_p: NoSubsurfaceExtension) -> bool { false }
+
+    fn encode_subsurface(
+        mut _p: NoSubsurfaceExtension,
+        _view: SceneRenderView,
+        _input: SubsurfacePassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> SubsurfaceOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCore
+    }
+
+    fn retire(mut _p: NoSubsurfaceExtension, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+// ---------------------------------------------------------------------------
+// 7. Swap Seam 5 — LightingExtension (ReSTIR DI/GI/PT, MegaLights, NRC, HWRT)
+// ---------------------------------------------------------------------------
+
+/// Per-frame lighting extension inputs passed to `LightingExtension.encode_lighting`.
+@derive(Copy, Eq, Show)
+pub struct LightingPassInput {
+    pub frame_buf: u32 = 0u32
+    pub frame_bg: u32 = 0u32
+    pub color_view: u32 = 0u32
+    pub depth_view: u32 = 0u32
+    pub motion_view: u32 = 0u32
+    pub gbuf_albedo_view: u32 = 0u32
+    pub gbuf_normal_view: u32 = 0u32
+    pub gbuf_extra_view: u32 = 0u32
+    pub drawn: [u32; 2] = [0u32, 0u32]
+    pub lamp_count: u32 = 0u32
+    pub cut: bool = false
+    pub ddgi_enabled: bool = true
+}
+
+/// Outcome returned by `LightingExtension.encode_lighting`.
+@derive(Copy, Eq, Show)
+pub enum LightingOutcome {
+    /// Extension produced resolved direct, indirect, and/or specular lighting views (`0u32` = unchanged).
+    Handled {
+        direct_view: u32
+        indirect_view: u32
+        spec_view: u32
+    }
+    /// Extension declined this frame; core lighting passes run normally.
+    FallbackCore
+}
+
+/// Narrow lighting extension swap trait (ReSTIR DI/GI/PT, MegaLights, NRC, HWRT).
+pub trait LightingExtension {
+    fn is_active(p: Self) -> bool
+
+    fn encode_lighting(
+        mut p: Self,
+        view: SceneRenderView,
+        input: LightingPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> LightingOutcome fails { pe_gpu_abi.AbiError }
+
+    fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
+}
+
+/// Zero-sized dormant `LightingExtension` always falling back to core lighting.
+@derive(Copy, Eq, Show)
+pub struct NoLightingExtension {}
+
+impl LightingExtension for NoLightingExtension {
+    fn is_active(_p: NoLightingExtension) -> bool { false }
+
+    fn encode_lighting(
+        mut _p: NoLightingExtension,
+        _view: SceneRenderView,
+        _input: LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> LightingOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCore
+    }
+
+    fn retire(mut _p: NoLightingExtension, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+// ---------------------------------------------------------------------------
+// 8. Composite `RenderExtensions` Trait, `NoRenderExtensions`, and
+//    Zero-Cost 5-Slot `RenderExtensionBundle<U, S, B, SS, L>`
+// ---------------------------------------------------------------------------
+
+/// Unified static-dispatch render extension set passed into `pe_render.Painter.draw_with_extensions`.
+/// Core checks `slot_mask(e)` once per frame; returning `EXT_NONE` (`0u32`) guarantees strictly O(1)
+/// dormancy with 0 heap allocations and 0 GPU work across every swap seam.
+pub trait RenderExtensions {
+    fn slot_mask(_e: Self) -> u32 { EXT_NONE }
+
+    fn shadow_forward_bindings(
+        mut _e: Self,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        .None
+    }
+
+    fn encode_shadows(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: ShadowPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCsm
+    }
+
+    fn encode_lighting(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> LightingOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCore
+    }
+
+    fn encode_subsurface(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: SubsurfacePassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> SubsurfaceOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackCore
+    }
+
+    fn encode_upscale(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: UpscalerInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackTsr
+    }
+
+    fn encode_bloom(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: BloomPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> BloomOutcome fails { pe_gpu_abi.AbiError } {
+        .FallbackPyramid
+    }
+
+    fn retire(mut _e: Self, mut _dev: pe_gpu_abi.GpuDevice) {}
+}
+
+/// Zero-sized dormant extension set (`slot_mask() == 0u32`, 0 allocations, 0 GPU calls).
+@derive(Copy, Eq, Show)
+pub struct NoRenderExtensions {}
+
+impl RenderExtensions for NoRenderExtensions {}
+
+/// Generic zero-overhead composer combining any 5 narrow swap-trait providers into one
+/// `RenderExtensions` bundle (unused slots default to `No*` zero-sized no-ops).
+pub struct RenderExtensionBundle<
+    U: UpscalerProvider,
+    S: ShadowProvider,
+    B: BloomExtension,
+    SS: SubsurfaceExtension,
+    L: LightingExtension,
+> {
+    pub upscaler: U
+    pub shadow: S
+    pub bloom: B
+    pub subsurface: SS
+    pub lighting: L
+}
+
+pub fn render_extensions_empty() -> RenderExtensionBundle<
+    NoUpscaler, NoShadowProvider, NoBloomExtension, NoSubsurfaceExtension, NoLightingExtension,
+> {
+    RenderExtensionBundle {
+        upscaler: NoUpscaler {}
+        shadow: NoShadowProvider {}
+        bloom: NoBloomExtension {}
+        subsurface: NoSubsurfaceExtension {}
+        lighting: NoLightingExtension {}
+    }
+}
+
+pub fn render_extensions_upscaler<U: UpscalerProvider>(move upscaler: U) -> RenderExtensionBundle<
+    U, NoShadowProvider, NoBloomExtension, NoSubsurfaceExtension, NoLightingExtension,
+> {
+    RenderExtensionBundle {
+        upscaler: move upscaler
+        shadow: NoShadowProvider {}
+        bloom: NoBloomExtension {}
+        subsurface: NoSubsurfaceExtension {}
+        lighting: NoLightingExtension {}
+    }
+}
+
+pub fn render_extensions_shadow<S: ShadowProvider>(move shadow: S) -> RenderExtensionBundle<
+    NoUpscaler, S, NoBloomExtension, NoSubsurfaceExtension, NoLightingExtension,
+> {
+    RenderExtensionBundle {
+        upscaler: NoUpscaler {}
+        shadow: move shadow
+        bloom: NoBloomExtension {}
+        subsurface: NoSubsurfaceExtension {}
+        lighting: NoLightingExtension {}
+    }
+}
+
+pub fn render_extensions_bloom<B: BloomExtension>(move bloom: B) -> RenderExtensionBundle<
+    NoUpscaler, NoShadowProvider, B, NoSubsurfaceExtension, NoLightingExtension,
+> {
+    RenderExtensionBundle {
+        upscaler: NoUpscaler {}
+        shadow: NoShadowProvider {}
+        bloom: move bloom
+        subsurface: NoSubsurfaceExtension {}
+        lighting: NoLightingExtension {}
+    }
+}
+
+pub fn render_extensions_subsurface<SS: SubsurfaceExtension>(move subsurface: SS) -> RenderExtensionBundle<
+    NoUpscaler, NoShadowProvider, NoBloomExtension, SS, NoLightingExtension,
+> {
+    RenderExtensionBundle {
+        upscaler: NoUpscaler {}
+        shadow: NoShadowProvider {}
+        bloom: NoBloomExtension {}
+        subsurface: move subsurface
+        lighting: NoLightingExtension {}
+    }
+}
+
+pub fn render_extensions_lighting<L: LightingExtension>(move lighting: L) -> RenderExtensionBundle<
+    NoUpscaler, NoShadowProvider, NoBloomExtension, NoSubsurfaceExtension, L,
+> {
+    RenderExtensionBundle {
+        upscaler: NoUpscaler {}
+        shadow: NoShadowProvider {}
+        bloom: NoBloomExtension {}
+        subsurface: NoSubsurfaceExtension {}
+        lighting: move lighting
+    }
+}
+
+impl<
+    U: UpscalerProvider,
+    S: ShadowProvider,
+    B: BloomExtension,
+    SS: SubsurfaceExtension,
+    L: LightingExtension,
+> RenderExtensions for RenderExtensionBundle<U, S, B, SS, L> {
+    fn slot_mask(e: RenderExtensionBundle<U, S, B, SS, L>) -> u32 {
+        let mask = EXT_NONE
+        if UpscalerProvider.is_active(e.upscaler) { mask |= EXT_UPSCALER }
+        if ShadowProvider.is_active(e.shadow) { mask |= EXT_SHADOW }
+        if BloomExtension.is_active(e.bloom) { mask |= EXT_BLOOM }
+        if SubsurfaceExtension.is_active(e.subsurface) { mask |= EXT_SUBSURFACE }
+        if LightingExtension.is_active(e.lighting) { mask |= EXT_LIGHTING }
+        mask
+    }
+
+    fn shadow_forward_bindings(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        if !ShadowProvider.is_active(e.shadow) { return .None }
+        ShadowProvider.forward_bindings(mut e.shadow, view, mut dev)?
+    }
+
+    fn encode_shadows(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: ShadowPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        if !ShadowProvider.is_active(e.shadow) { return .FallbackCsm }
+        ShadowProvider.encode_shadows(mut e.shadow, view, input, mut enc, mut dev)?
+    }
+
+    fn encode_lighting(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: LightingPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> LightingOutcome fails { pe_gpu_abi.AbiError } {
+        if !LightingExtension.is_active(e.lighting) { return .FallbackCore }
+        LightingExtension.encode_lighting(mut e.lighting, view, input, mut enc, mut dev)?
+    }
+
+    fn encode_subsurface(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: SubsurfacePassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> SubsurfaceOutcome fails { pe_gpu_abi.AbiError } {
+        if !SubsurfaceExtension.is_active(e.subsurface) { return .FallbackCore }
+        SubsurfaceExtension.encode_subsurface(mut e.subsurface, view, input, mut enc, mut dev)?
+    }
+
+    fn encode_upscale(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: UpscalerInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        if !UpscalerProvider.is_active(e.upscaler) { return .FallbackTsr }
+        UpscalerProvider.encode_upscale(mut e.upscaler, view, input, mut enc, mut dev)?
+    }
+
+    fn encode_bloom(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: BloomPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> BloomOutcome fails { pe_gpu_abi.AbiError } {
+        if !BloomExtension.is_active(e.bloom) { return .FallbackPyramid }
+        BloomExtension.encode_bloom(mut e.bloom, view, input, mut enc, mut dev)?
+    }
+
+    fn retire(mut e: RenderExtensionBundle<U, S, B, SS, L>, mut dev: pe_gpu_abi.GpuDevice) {
+        UpscalerProvider.retire(mut e.upscaler, mut dev)
+        ShadowProvider.retire(mut e.shadow, mut dev)
+        BloomExtension.retire(mut e.bloom, mut dev)
+        SubsurfaceExtension.retire(mut e.subsurface, mut dev)
+        LightingExtension.retire(mut e.lighting, mut dev)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Unit Tests (`pe_plugin` swap contracts & zero-alloc dormancy)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TestMockUpscaler {
+    active: bool
+    calls: u32 = 0u32
+    retired: bool = false
+}
+
+impl UpscalerProvider for TestMockUpscaler {
+    fn is_active(p: TestMockUpscaler) -> bool { p.active }
+    fn encode_upscale(
+        mut p: TestMockUpscaler,
+        _view: SceneRenderView,
+        _input: UpscalerInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        p.calls += 1u32
+        if p.active { .Handled } else { .FallbackTsr }
+    }
+    fn retire(mut p: TestMockUpscaler, mut _dev: pe_gpu_abi.GpuDevice) { p.retired = true }
+}
+
+@derive(Copy)
+priv struct TestMockBloom {
+    active: bool
+    out_id: u32
+    last_grade_bloom: f32 = 0.0f32
+    retired: bool = false
+}
+
+impl BloomExtension for TestMockBloom {
+    fn is_active(p: TestMockBloom) -> bool { p.active }
+    fn encode_bloom(
+        mut p: TestMockBloom,
+        _view: SceneRenderView,
+        input: BloomPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> BloomOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_grade_bloom = input.grade_bloom
+        if p.active { .Handled { output_view: p.out_id } } else { .FallbackPyramid }
+    }
+    fn retire(mut p: TestMockBloom, mut _dev: pe_gpu_abi.GpuDevice) { p.retired = true }
+}
+
+test "extension_slot_mask_bits_and_operations" {
+    assert EXT_NONE == 0u32
+    assert EXT_UPSCALER == 1u32
+    assert EXT_SHADOW == 2u32
+    assert EXT_BLOOM == 4u32
+    assert EXT_SUBSURFACE == 8u32
+    assert EXT_LIGHTING == 16u32
+    assert EXT_HAIR == 32u32
+    assert EXT_OVERLAY == 64u32
+
+    let m = ExtensionSlotMask.empty()
+    assert m.is_empty() && m.bits == 0u32
+    let m2 = m.with(EXT_UPSCALER).with(EXT_BLOOM)
+    assert !m2.is_empty() && m2.has(EXT_UPSCALER) && m2.has(EXT_BLOOM) && !m2.has(EXT_SHADOW)
+    let m3 = m2.union(ExtensionSlotMask.from_bits(EXT_LIGHTING | EXT_HAIR | EXT_OVERLAY))
+    assert m3.has(EXT_LIGHTING) && m3.has(EXT_HAIR) && m3.has(EXT_OVERLAY)
+    let m4 = m3.without(EXT_BLOOM)
+    assert !m4.has(EXT_BLOOM) && m4.has(EXT_UPSCALER)
+}
+
+test "no_render_extensions_is_strictly_zero_alloc_and_dormant" {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let no_ext = NoRenderExtensions {}
+    let bundle = render_extensions_empty()
+
+    let alloc0 = std.perf.heap_allocs()
+    let srv = SceneRenderView.empty()
+    assert RenderExtensions.slot_mask(no_ext) == EXT_NONE
+    assert RenderExtensions.slot_mask(bundle) == EXT_NONE
+    assert RenderExtensions.shadow_forward_bindings(mut no_ext, srv, mut dev)? is .None
+    assert RenderExtensions.shadow_forward_bindings(mut bundle, srv, mut dev)? is .None
+    assert RenderExtensions.encode_upscale(mut no_ext, srv, UpscalerInput {}, mut enc, mut dev)? == .FallbackTsr
+    assert RenderExtensions.encode_shadows(mut no_ext, srv, ShadowPassInput {}, mut enc, mut dev)? == .FallbackCsm
+    assert RenderExtensions.encode_bloom(mut no_ext, srv, BloomPassInput {}, mut enc, mut dev)? == .FallbackPyramid
+    assert RenderExtensions.encode_subsurface(mut no_ext, srv, SubsurfacePassInput {}, mut enc, mut dev)? == .FallbackCore
+    assert RenderExtensions.encode_lighting(mut no_ext, srv, LightingPassInput {}, mut enc, mut dev)? == .FallbackCore
+    assert RenderExtensions.encode_upscale(mut bundle, srv, UpscalerInput {}, mut enc, mut dev)? == .FallbackTsr
+    assert RenderExtensions.encode_bloom(mut bundle, srv, BloomPassInput {}, mut enc, mut dev)? == .FallbackPyramid
+    RenderExtensions.retire(mut no_ext, mut dev)
+    RenderExtensions.retire(mut bundle, mut dev)
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert dev.stream.cmds.is_empty() && enc.stream.cmds.is_empty()
+}
+
+test "render_extension_bundle_computes_exact_slot_mask_and_dispatches" {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let bundle = RenderExtensionBundle {
+        upscaler: TestMockUpscaler { active: true }
+        shadow: NoShadowProvider {}
+        bloom: TestMockBloom { active: true, out_id: 777u32 }
+        subsurface: NoSubsurfaceExtension {}
+        lighting: NoLightingExtension {}
+    }
+    let mask = RenderExtensions.slot_mask(bundle)
+    assert mask == (EXT_UPSCALER | EXT_BLOOM)
+
+    let srv = SceneRenderView { drawn: [128u32, 64u32], shown: [256u32, 128u32], frame_index: 5u64, grade_bloom: 0.4f32 }
+    let u_out = RenderExtensions.encode_upscale(mut bundle, srv, UpscalerInput { drawn: [128u32, 64u32], shown: [256u32, 128u32] }, mut enc, mut dev)?
+    assert u_out == .Handled && bundle.upscaler.calls == 1u32
+    let b_out = RenderExtensions.encode_bloom(mut bundle, srv, BloomPassInput { grade_bloom: 0.4f32 }, mut enc, mut dev)?
+    assert b_out == .Handled { output_view: 777u32 } && bundle.bloom.last_grade_bloom == 0.4f32
+    assert RenderExtensions.encode_shadows(mut bundle, srv, ShadowPassInput {}, mut enc, mut dev)? == .FallbackCsm
+    RenderExtensions.retire(mut bundle, mut dev)
+    assert bundle.upscaler.retired && bundle.bloom.retired
+}
+
+@derive(Copy)
+priv struct TestMockShadowWithBindings {
+    active: bool
+    bindings: ShadowForwardBindings
+    calls: u32 = 0u32
+    retired: bool = false
+}
+
+impl ShadowProvider for TestMockShadowWithBindings {
+    fn is_active(p: TestMockShadowWithBindings) -> bool { p.active }
+    fn forward_bindings(
+        mut p: TestMockShadowWithBindings,
+        _view: SceneRenderView,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> Option<ShadowForwardBindings> fails { pe_gpu_abi.AbiError } {
+        if p.active { .Some(p.bindings) } else { .None }
+    }
+    fn encode_shadows(
+        mut p: TestMockShadowWithBindings,
+        _view: SceneRenderView,
+        _input: ShadowPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        p.calls += 1u32
+        if p.active { .Handled } else { .FallbackCsm }
+    }
+    fn retire(mut p: TestMockShadowWithBindings, mut _dev: pe_gpu_abi.GpuDevice) { p.retired = true }
+}
+
+test "shadow_forward_bindings_pod_sizes_and_bundle_forwarding" {
+    assert std.mem.size_of<ShadowPassInput>() < 104u64
+    assert std.mem.size_of<ShadowForwardBindings>() < 104u64
+    let empty_b = ShadowForwardBindings {}
+    assert !empty_b.is_complete()
+    let full_b = ShadowForwardBindings {
+        params_buf: 10u32, views_buf: 11u32, page_table_buf: 12u32
+        depth_pool_view: 13u32, compare_sampler: 14u32
+    }
+    assert full_b.is_complete()
+
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let srv = SceneRenderView.empty()
+    let bundle = render_extensions_shadow(TestMockShadowWithBindings { active: true, bindings: full_b })
+    assert RenderExtensions.slot_mask(bundle) == EXT_SHADOW
+    assert RenderExtensions.shadow_forward_bindings(mut bundle, srv, mut dev)? == .Some(full_b)
+    assert RenderExtensions.encode_shadows(mut bundle, srv, ShadowPassInput {}, mut enc, mut dev)? == .Handled
+    assert bundle.shadow.calls == 1u32
+    RenderExtensions.retire(mut bundle, mut dev)
+    assert bundle.shadow.retired
+}

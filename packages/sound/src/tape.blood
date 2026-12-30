@@ -22,6 +22,12 @@ pub fn Tape.new(now: u64) -> Tape { Tape { samples: Vec.new<f32>(), made: 0u64, 
 /// Mixes what is due at `now` and says how many frames that were. A computer that stalled owes no more than a
 /// second.
 pub fn Tape.advance(mut t: Tape, mut m: Mixer, now: u64) -> u64 {
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    t.advance_with_voice(mut m, now, mut no_voice)
+}
+
+/// Mixes what is due at `now` together with an active `pe_plugin.ExternalVoiceBus`.
+pub fn Tape.advance_with_voice<V: pe_plugin.ExternalVoiceBus>(mut t: Tape, mut m: Mixer, now: u64, mut voice: V) -> u64 {
     if t.stepped {
         // The first wall sample after a fixed sequence establishes a new
         // origin. Never charge time spent reading pixels or writing files.
@@ -40,20 +46,26 @@ pub fn Tape.advance(mut t: Tape, mut m: Mixer, now: u64) -> u64 {
     if frames == 0u64 { return 0u64 }
     // What a stall skipped is not owed later.
     t.made = due
-    t.write_part(mut m, frames)
+    t.write_part_with_voice(mut m, frames, mut voice)
 }
 
 /// Record a block of stereo frames on a film timeline. As with advance,
 /// each call is bounded to one second. The next wall call reanchors time.
 pub fn Tape.step(mut t: Tape, mut m: Mixer, frames: u64) -> u64 {
-    t.stepped = true
-    if frames == 0u64 || t.rests is .Some(_) { return 0u64 }
-    t.write_part(mut m, std.num.min(frames, m.rate.to_u64()))
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    t.step_with_voice(mut m, frames, mut no_voice)
 }
 
-priv fn Tape.write_part(mut t: Tape, mut m: Mixer, frames: u64) -> u64 {
+/// Record a block of stereo frames on a film timeline together with an active `pe_plugin.ExternalVoiceBus`.
+pub fn Tape.step_with_voice<V: pe_plugin.ExternalVoiceBus>(mut t: Tape, mut m: Mixer, frames: u64, mut voice: V) -> u64 {
+    t.stepped = true
+    if frames == 0u64 || t.rests is .Some(_) { return 0u64 }
+    t.write_part_with_voice(mut m, std.num.min(frames, m.rate.to_u64()), mut voice)
+}
+
+priv fn Tape.write_part_with_voice<V: pe_plugin.ExternalVoiceBus>(mut t: Tape, mut m: Mixer, frames: u64, mut voice: V) -> u64 {
     let part = Vec.filled<f32>(frames * 2u64, 0.0f32)
-    m.render(mut part, 2u64)
+    m.render_with_voice(mut part, 2u64, mut voice)
     if t.samples.len() < TAPE_FRAMES * 2u64 { t.samples.append_move(move part) }
     frames
 }

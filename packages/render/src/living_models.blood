@@ -41,12 +41,10 @@ pub struct LivingModels {
     piece_rows: Vec<u64>
     pieces: Vec<world.ShownPieces>
     joints: SentRows
-    /// Optional compact 64-byte Dual-Quaternion joint palette (50% VRAM vs 128 B LBS `joints`).
-    dq_joints: Option<SentRows> = .None
-    dq_scratch: Vec<SkinDqJointGpu> = []
-    pub skin_mode: SkinMode = .Lbs
-    pub last_applied_skin_flag: u32 = 0u32
     table: SentRows
+    table_tail: u64 = 0u64
+    table_limit: u64 = 134217728u64
+    replaced_skin_streams: u32 = 0u32
     rows: Vec<TableRow>
     sent_slab_gen: u64 = 0u64
     sent_table_init: bool = false
@@ -68,6 +66,13 @@ priv fn breakable_ones(c: SceneCast) -> Vec<str> {
     rows.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
     rows.dedup()
     [c.controllers[k.to_u64()].clone() for k in rows]
+}
+
+priv const DEV_FEAT_RAY_QUERY: u32 = 32u32
+
+fn motion_table_usage(k: view Keeper) -> u32 {
+    let base = gpu.BUF_STORAGE | gpu.BUF_COPY_SRC
+    if (k.dev.features & DEV_FEAT_RAY_QUERY) != 0u32 { base | gpu.BUF_BLAS_INPUT } else { base }
 }
 
 /// `deltas` are the displacements of the meshes that are always there, and there is room for so many in all,
@@ -93,17 +98,23 @@ pub fn LivingModels.of(
     }
     let motion_roots = stream_actors(cast,streams)
     let anchors = 0u64
-    for key in streams { if key.anchored { anchors += 1u64 } }
+    let replaced_skin_streams = 0u32
+    for key in streams {
+        if key.anchored { anchors += 1u64 }
+        if key.replace_skin { replaced_skin_streams += 1u32 }
+    }
     if anchors != 0u64 { posed.anchors = Vec.filled<MotionHeader>(anchors, MotionHeader { words: [0u32; 8] }) }
-    let motion = stream_rows(cast,posed,motion_roots,streams,descriptors,base_size+32u64*streams.len())
+    let (motion, end_bytes) = stream_rows(cast,posed,motion_roots,streams,descriptors,base_size+32u64*streams.len())
     let front = posed.room * TABLE_ROW
-    let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(total,TABLE_ROW), gpu.BUF_STORAGE)?
+    let table_tail = align_up_16(std.num.max(end_bytes, std.num.max(total, TABLE_ROW)))
+    let usage = motion_table_usage(k)
+    let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(table_tail, TABLE_ROW), usage)?
     if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
     let SceneCast { actors, shown, slabs, .. } = move cast
     let l = LivingModels {
         names: ActorNameIndex.new(), shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light, breaks: move breaks
         piece_rows: move piece_rows, pieces: move pieces, motion_roots: move motion_roots, motion: move motion
-        joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
+        joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, usage), table_tail, table_limit: binding, replaced_skin_streams, rows: []
     }
     if streams.len() > anchors { l.motion_header.push(MotionHeader { words: [0u32; 8] }) }
     (move l, move actors)
@@ -113,19 +124,28 @@ pub fn LivingModels.give_back(l: LivingModels, mut k: Keeper) {
     k.let_go(l.vertex_leases)
     for b in l.vertex_buffers { k.release_buffer(.Geometry,b) }
     k.release_buffer(.Geometry, l.joints.buffer)
-    if l.dq_joints is .Some(dq) { k.release_buffer(.Geometry, dq.buffer) }
     k.release_buffer(.Geometry, l.table.buffer)
 }
 
-/// Enables LBS, compact 64-byte Dual-Quaternion, or Hybrid DQ+LBS skinning on `LivingModels`.
-pub fn LivingModels.set_skin_mode(mut l: LivingModels, mode: SkinMode) {
-    l.skin_mode = mode
+/// Read-only GPU buffer holding posed 4x4 `ModelJoint` current/previous matrices for deformer compute plugins.
+pub fn LivingModels.joints_buffer(l: view LivingModels) -> pe_gpu_abi.Buffer { l.joints.buffer }
+
+/// Enqueues a GPU compute deformation job to execute once per picture during `RenderStage.VertexDeform`.
+pub fn LivingModels.register_vertex_job(mut l: LivingModels, move job: VertexJob) { l.vertex_jobs.push(move job) }
+
+/// Number of actors in this living cast.
+pub fn LivingModels.actor_count(l: view LivingModels) -> u64 { l.shown.len() }
+
+/// Entity identifier of actor `actor`, if in bounds.
+pub fn LivingModels.actor_entity_id(l: view LivingModels, actor: u64) -> Option<str> {
+    if actor >= l.shown.len() { return .None }
+    .Some(l.shown[actor].id.clone())
 }
 
-/// Returns the compact 64-byte GPU Dual-Quaternion joint buffer when DQ skinning has been uploaded.
-pub fn LivingModels.dq_joint_buffer(l: view LivingModels) -> Option<pe_gpu_abi.Buffer> {
-    match l.dq_joints {
-        .Some(dq) => .Some(dq.buffer)
+/// Lazy O(1) lookup from entity identifier to actor index in this cast.
+pub fn LivingModels.actor_by_entity_id(mut l: LivingModels, id: str) -> Option<u64> {
+    match l.names.lookup_roots([], l.shown.view_of(), id) {
+        .Some(idx) => .Some(idx.to_u64())
         .None => .None
     }
 }
@@ -133,20 +153,6 @@ pub fn LivingModels.dq_joint_buffer(l: view LivingModels) -> Option<pe_gpu_abi.B
 /// Where the shaders find joints and shapes, with corners and indices that somebody else keeps.
 pub fn LivingModels.geometry(l: LivingModels, vertices: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer) -> ModelGeometry {
     ModelGeometry { vertices, indices, joints: l.joints.buffer, deltas: l.table.buffer }
-}
-
-/// Returns `ModelGeometry` pointing at the compact 64-byte DQ joint buffer when `skin_mode == .DualQuaternion`
-/// is active and uploaded, otherwise falling back cleanly to the 4x4 LBS joint buffer.
-pub fn LivingModels.geometry_for_mode(l: view LivingModels, vertices: pe_gpu_abi.Buffer, indices: pe_gpu_abi.Buffer) -> ModelGeometry {
-    let jb = if l.skin_mode == .DualQuaternion {
-        match l.dq_joints {
-            .Some(dq) => dq.buffer
-            .None => l.joints.buffer
-        }
-    } else {
-        l.joints.buffer
-    }
-    ModelGeometry { vertices, indices, joints: jb, deltas: l.table.buffer }
 }
 
 /// The world has taken a step. Call this after each, also if no picture lies between two of them.
@@ -282,10 +288,6 @@ fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepErr
     }
     if l.posed.homes == 0u64 && l.posed.joints.is_empty() { return false }
     let grown = l.joints.send_behind(mut k, l.posed.homes * JOINT_BYTES, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?
-    if l.skin_mode != .Lbs && !l.posed.joints.is_empty() {
-        let dq_grown = l.send_dq_palette(mut k)?
-        if dq_grown { grown = true }
-    }
     if grown {
         for i in 0u64..l.posed.rubbles.len() { l.put_rubble(mut k, i, art.RowRange { from: 0u64, to: l.posed.rubbles[i].rows.len() })? }
     } else {
@@ -293,32 +295,6 @@ fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepErr
     }
     l.posed.handed()
     grown
-}
-
-/// Converts posed `JointRow` transforms in-place into compact 64-byte `SkinDqJointGpu` entries
-/// (zero steady-state heap allocations) and uploads them to the compact DQ GPU buffer.
-priv fn LivingModels.send_dq_palette(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    if l.dq_joints is .None {
-        l.dq_joints = .Some(SentRows.new(mut k, .Geometry, "model dq joints", gpu.BUF_STORAGE, 64u64 * DQ_JOINT_BYTES)?)
-    }
-    l.dq_scratch.clear()
-    let n = l.posed.joints.len()
-    let padded = if (n & 1u64) != 0u64 { n + 1u64 } else { n }
-    l.dq_scratch.reserve(padded)
-    for i in 0u64..n {
-        l.dq_scratch.push(SkinDqJointGpu.from_joint_row(l.posed.joints[i]))
-    }
-    if padded > n {
-        l.dq_scratch.push(SkinDqJointGpu.identity())
-    }
-    let dq_grown = false
-    if std.mem.replace(mut l.dq_joints, Option<SentRows>.None) is .Some(dq_in) {
-        let dq = move dq_in
-        let g_opt: Option<bool> = try dq.send_behind(mut k, l.posed.homes * DQ_JOINT_BYTES, std.pod.vec_as_bytes<SkinDqJointGpu>(l.dq_scratch))
-        l.dq_joints = .Some(move dq)
-        if g_opt is .Some(g) { dq_grown = g }
-    }
-    dq_grown
 }
 
 /// Sends some joints of a broken model, from the first to the end.

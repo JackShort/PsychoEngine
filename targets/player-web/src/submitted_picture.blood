@@ -28,11 +28,11 @@ priv fn WebScenePainter.sample_picture(
             let rs = sp.running.view_of_mut()
             let stage = if view.standard {
                 rs[0].ticks = view.tick
-                rs[0].sample_camera(mut sp.keeper, play, view.alpha, view.seconds)?
+                sp.effects.sample_camera(mut rs[0], mut sp.keeper, play, view.alpha, view.seconds)?
             } else {
-                apply_live_lens(mut rs[0], play, view.weather, view.eye, view.target, view.fov, view.roll, view.seconds)?
+                apply_live_lens(mut sp.effects, mut rs[0], play, view.weather, view.eye, view.target, view.fov, view.roll, view.seconds)?
                 let how = pe_render.Onset { cut, relight: view.clear_gi, jitter: view.jitter }
-                rs[0].sample_resolved(mut sp.keeper, play, view.alpha, cut, how, !view.views.cameras.is_empty(), view.display)?
+                sp.effects.sample_resolved(mut rs[0], mut sp.keeper, play, view.alpha, cut, how, !view.views.cameras.is_empty(), view.display)?
             }
             .Ok(.Ready { painter: handle, stage: move stage, view: move view, cut })
         }
@@ -43,10 +43,29 @@ priv fn WebEffects.encode_sample(
     mut effects: WebEffects, mut rs: pe_stage.RunningScene, mut keeper: pe_render.Keeper,
     stage: pe_stage.StageSubmission, views: [pe_render.SeatLens], cut: bool,
 ) -> Result<(), str> {
-    let _ = rs.encode_sample(mut keeper, stage, views,
+    // #if pe-deformer
+    effects.prepare_deformers(mut keeper, mut rs)?
+    let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
+    defer { effects.deformer = move def_host }
+    // #endif pe-deformer
+    let surf = std.mem.replace(mut effects.surface, WebStageSurface {})
+    defer { effects.surface = move surf }
+    let _ = rs.encode_sample_presented(mut keeper, stage, views, mut surf,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             effects.encode(point, ctx, mut e, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         })?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
     effects.check()?
     rs.painter.refresh_streamed_morphs(cut)
     .Ok(())

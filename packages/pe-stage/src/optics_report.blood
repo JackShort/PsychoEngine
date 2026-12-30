@@ -9,51 +9,46 @@ priv fn report_sky_values(mut w: std.json.Writer, key: str, values: [f32]) {
     w.end_array()
 }
 
-priv fn SceneSky.write_lookup(s: SceneSky, mut w: std.json.Writer) {
-    let .Some(cached) = s.solver.cached_source else { w.null(); return }
-    let .Some(map) = s.solver.lookup else { w.null(); return }
-    let up = map.sample(pe_math.Vec3.unit_y(), cached.primary)
-    let sun = cached.primary
-    let horizontal = world.sky_normalize_or(pe_math.vec3(sun.x, 0.0f32, sun.z), pe_math.Vec3.unit_x())
-    let horizon = map.sample(horizontal, cached.primary)
+priv fn write_sky_lookup_report(lk: pe_plugin.SkyLookupReport, mut w: std.json.Writer) {
     w.begin_object()
     w.key("size")
     w.begin_array()
-    for n in map.size { w.u64(n.to_u64()) }
+    for n in lk.size { w.u64(n.to_u64()) }
     w.end_array()
-    w.field_u64("bytes", map.pixels.len() * 8u64)
+    w.field_u64("bytes", lk.bytes)
     w.field_str("format", "rgba16float")
-    w.field_u64("orders", map.orders.to_u64())
-    w.field_f64("altitudeM", cached.altitude.to_f64())
-    report_sky_values(mut w, "zenith", up.to_array())
-    report_sky_values(mut w, "horizon", horizon.to_array())
-    report_sky_values(mut w, "hemisphere", map.ambient.to_array())
-    report_sky_values(mut w, "multiple", map.indirect.to_array())
-    report_sky_values(mut w, "opticalDepth", map.optical_depth.to_array())
-    w.field_u64("updates", s.solver.updates.to_u64())
-    w.field_u64("lastUploadBytes", s.uploaded)
-    w.field_f64("lastBuildMs", s.build_ms)
+    w.field_u64("orders", lk.orders.to_u64())
+    w.field_f64("altitudeM", lk.altitude_m.to_f64())
+    report_sky_values(mut w, "zenith", lk.zenith)
+    report_sky_values(mut w, "horizon", lk.horizon)
+    report_sky_values(mut w, "hemisphere", lk.hemisphere)
+    report_sky_values(mut w, "multiple", lk.multiple)
+    report_sky_values(mut w, "opticalDepth", lk.optical_depth)
+    w.field_u64("updates", lk.updates.to_u64())
+    w.field_u64("lastUploadBytes", lk.last_upload_bytes)
+    w.field_f64("lastBuildMs", lk.last_build_ms)
     w.end_object()
 }
 
 priv fn SceneSky.write_optics(s: SceneSky, f: pe_render.FrameBlock, panorama: bool, mut w: std.json.Writer) {
-    let .Some(src) = s.source else { w.null(); return }
+    let .Some(rep) = s.report else { w.null(); return }
     let mode = if panorama { "panorama" } else if f.read_float(pe_render.OFF_FRAME_SKY) > 0.5f32 { "constant" } else { "integrated" }
     let aerial = f.read_row(pe_render.OFF_FRAME_AERIAL)
     let eye = f.read_row(pe_render.OFF_FRAME_EYE).truncate()
     let focus = f.read_row(pe_render.OFF_FRAME_VIEW).truncate()
-    let tau = pe_atmosphere.optical_depth(eye, focus, aerial)
+    let tau = world.sky_optical_depth(eye, focus, aerial)
+    let solar_tau = pe_math.Vec3.from_array(rep.solar_tau)
     w.begin_object()
     w.field_str("source", mode)
-    report_sky_values(mut w, "wavelengthsNm", pe_atmosphere.WAVELENGTHS_NM)
-    w.field_f64("altitudeM", src.altitude.to_f64())
-    w.field_str("primary", if src.is_moon { "moon" } else { "sun" })
+    report_sky_values(mut w, "wavelengthsNm", world.SKY_WAVELENGTHS_NM)
+    w.field_f64("altitudeM", rep.altitude_m.to_f64())
+    w.field_str("primary", if rep.is_moon { "moon" } else { "sun" })
     report_sky_values(mut w, "solar", f.read_row(pe_render.OFF_FRAME_SOLAR).to_array())
     report_sky_values(mut w, "lunar", f.read_row(pe_render.OFF_FRAME_LUNAR).to_array())
-    w.field_f64("moonVisibility", src.lunar_visibility.to_f64())
+    w.field_f64("moonVisibility", rep.lunar_visibility.to_f64())
     report_sky_values(mut w, "direct", f.read_row(pe_render.OFF_FRAME_DIRECT).to_array())
-    report_sky_values(mut w, "solarDepth", src.solar_tau.to_array())
-    report_sky_values(mut w, "solarTransmission", world.sky_exp(src.solar_tau.neg()).scale(src.solar_visibility).to_array())
+    report_sky_values(mut w, "solarDepth", rep.solar_tau)
+    report_sky_values(mut w, "solarTransmission", world.sky_exp(solar_tau.neg()).scale(rep.solar_visibility).to_array())
     report_sky_values(mut w, "aerial", aerial.to_array())
     w.field_f64("focusOpticalDepth", tau.to_f64())
     w.field_f64("focusTransmittance", std.f32.exp(-tau).to_f64())
@@ -65,9 +60,16 @@ priv fn SceneSky.write_optics(s: SceneSky, f: pe_render.FrameBlock, panorama: bo
     }
     w.end_array()
     w.key("lookup")
-    if s.env.has_authored_sky { w.null() } else { s.write_lookup(mut w) }
-    w.field_str("cache", if s.env.has_authored_sky { mode } else { s.solver.cache_reason })
-    w.field_f64("weatherAndSkyCpuMs", s.sky_ms)
+    if rep.has_authored_sky {
+        w.null()
+    } else {
+        match rep.lookup {
+            .Some(lk) => write_sky_lookup_report(lk, mut w)
+            .None => w.null()
+        }
+    }
+    w.field_str("cache", if rep.has_authored_sky { mode } else { rep.cache_reason })
+    w.field_f64("weatherAndSkyCpuMs", rep.sky_ms)
     w.field_bool("temporalReset", f.read_word(pe_render.OFF_FRAME_SETTINGS + 4u64) != 0u32)
     w.field_bool("probeRefresh", f.read_word(pe_render.OFF_FRAME_TRACE + 12u64) != 0u32)
     report_sky_values(mut w, "shadowDirection", f.read_row(pe_render.OFF_FRAME_SUN).truncate().to_array())

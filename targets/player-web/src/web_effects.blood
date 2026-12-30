@@ -1,10 +1,92 @@
 namespace pe_player_web
 
+/// Host-mounted surface deformation & film history adapter for `pe_stage.RunningScene`
+/// (cloth, hair strands, softbodies, ML deformer).
+struct WebStageSurface {
+    // #if pe-cloth
+    cloth: pe_cloth.LiveClothHost = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+    // #if pe-deformer
+    softbodies: pe_deformer.SoftBodyBridge = pe_deformer.SoftBodyBridge.new()
+    ml_deformer: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
+}
+
+impl pe_stage.StageSurfaceHost for WebStageSurface {
+    fn present_surface(
+        mut s: WebStageSurface, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+        a: world.Arcade, picture: pe_render.Picture, ctx: pe_stage.StagePresentContext,
+    ) -> Result<(), str> {
+        // #if pe-cloth
+        if !s.cloth.is_empty() {
+            s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)?
+        }
+        // #endif pe-cloth
+        // #if pe-deformer
+        if !ctx.advance {
+            if !s.softbodies.is_empty() { s.softbodies.sample_stage(painter, a, ctx.cut) }
+            if !s.ml_deformer.is_empty() { s.ml_deformer.sample_stage(painter, a, ctx.cut) }
+        }
+        // #endif pe-deformer
+        let _ = s; let _ = painter; let _ = k; let _ = a; let _ = picture; let _ = ctx
+        .Ok(())
+    }
+
+    fn surface_needs_projection(s: WebStageSurface) -> bool {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.needs_projection() }
+        // #endif pe-cloth
+        let _ = s
+        false
+    }
+
+    fn encode_surface_deform(
+        mut s: WebStageSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
+    ) -> bool {
+        let ok = true
+        // #if pe-cloth
+        if !s.cloth.is_empty() && !s.cloth.encode_gpu(mut living, mut k, projected) { ok = false }
+        // #endif pe-cloth
+        // #if pe-deformer
+        if !s.softbodies.is_empty() && !s.softbodies.flush_gpu(mut living, mut k) { ok = false }
+        if !s.ml_deformer.is_empty() && !s.ml_deformer.flush_gpu(mut living, mut k) { ok = false }
+        // #endif pe-deformer
+        let _ = s; let _ = living; let _ = k; let _ = projected
+        ok
+    }
+
+    fn hold_surface_film(mut s: WebStageSurface) -> u64 {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.hold_film_staged() }
+        // #endif pe-cloth
+        let _ = s
+        0u64
+    }
+
+    fn commit_surface_film(mut s: WebStageSurface, token: u64, lead: view pe_stage.StageLead) {
+        // #if pe-cloth
+        if !s.cloth.is_empty() {
+            s.cloth.commit_film_staged(token, |tok: u64| -> bool { lead.has_token(tok) })
+        }
+        // #endif pe-cloth
+        let _ = s; let _ = token; let _ = lead
+    }
+
+    fn resume_surface_film(mut s: WebStageSurface, token: u64) -> Result<(), str> {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.resume_film(token) }
+        // #endif pe-cloth
+        let _ = s; let _ = token
+        .Ok(())
+    }
+}
+
 /// GPU state belongs to the current scene. The game can advance, seek and
 /// restore independently, without putting GPU resources into its snapshots.
 struct WebEffects {
     // #if pe-atmosphere
     atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    sky_provider: Option<pe_atmosphere.PhysicalSkyProvider> = .None
     // #endif pe-atmosphere
     // #if pe-ocean
     ocean: pe_ocean.OceanPresentation = pe_ocean.OceanPresentation {}
@@ -28,6 +110,13 @@ struct WebEffects {
     // #if pe-vfx
     vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
     // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
+    // #endif pe-deformer
+    // #if pe-animation
+    facial: pe_animation.FacialRigBridge = pe_animation.FacialRigBridge.new()
+    // #endif pe-animation
+    surface: WebStageSurface = WebStageSurface {}
     ready: bool = false
 }
 
@@ -125,6 +214,34 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #if pe-vfx
     fx.vfx.retire_all(mut d)
     // #endif pe-vfx
+    // #if pe-deformer
+    fx.deformer.retire_all(mut d)
+    fx.surface.softbodies.clear()
+    fx.surface.ml_deformer.clear()
+    // #endif pe-deformer
+    // #if pe-animation
+    fx.facial.clear()
+    // #endif pe-animation
+    // #if pe-cloth
+    fx.surface.cloth.clear()
+    // #endif pe-cloth
+}
+
+fn WebEffects.reset_scene_surfaces(mut fx: WebEffects) {
+    // #if pe-cloth
+    fx.surface.cloth.clear()
+    // #endif pe-cloth
+    // #if pe-deformer
+    fx.surface.softbodies.clear()
+    fx.surface.ml_deformer.clear()
+    // #endif pe-deformer
+    // #if pe-animation
+    fx.facial.clear()
+    // #endif pe-animation
+    // #if pe-atmosphere
+    fx.sky_provider = .None
+    // #endif pe-atmosphere
+    let _ = fx
 }
 
 fn WebEffects.precompile(
@@ -132,6 +249,14 @@ fn WebEffects.precompile(
     project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
     let _ = project
+    // #if pe-atmosphere
+    if !plugins.slots.is_empty() && plugins.slots[0u64].atmosphere is .Some(slot) {
+        let state: view pe_atmosphere.SimState = slot.view()
+        if state.atmosphere.has_storm() {
+            fx.atmosphere.precompile_storm(mut k, painter)?
+        }
+    }
+    // #endif pe-atmosphere
     // #if pe-destruction
     if !plugins.slots.is_empty() && plugins.slots[0u64].destruction is .Some(_) {
         fx.debris.precompile(mut k.dev, painter.plugin_frame_layout())?
@@ -162,12 +287,17 @@ fn WebEffects.prepare(
     let _ = project
     // #if pe-atmosphere
     let restart_atmo = !fx.atmosphere.active
-    fx.atmosphere.active = false
+    fx.atmosphere.clear_frame_flags()
     if !plugins.slots.is_empty() && plugins.slots[0u64].atmosphere is .Some(slot) {
         let state: view pe_atmosphere.SimState = slot.view()
         if state.atmosphere.has_picture() {
             fx.atmosphere.prepare(mut k, rs.painter, rs.picture, state.atmosphere, alpha, restart_atmo)?
         }
+    }
+    if rs.painter.render_toggles().weather_surface {
+        fx.atmosphere.prepare_weather_surface(mut k, rs.painter, rs.picture, restart_atmo)?
+    } else if fx.atmosphere.has_weather_surface() {
+        fx.atmosphere.release_weather_surface(mut k)
     }
     // #endif pe-atmosphere
     // #if pe-ocean
@@ -292,17 +422,211 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
     // #if pe-vfx
     if fx.vfx.active { fx.vfx.check()? }
     // #endif pe-vfx
+    // #if pe-deformer
+    if fx.deformer.fault is .Some(why) { return .Err(why.clone()) }
+    // #endif pe-deformer
     .Ok(())
+}
+
+// #if pe-deformer
+fn WebEffects.prepare_deformers(
+    mut fx: WebEffects,
+    mut k: pe_render.Keeper,
+    mut rs: pe_stage.RunningScene,
+) -> Result<(), str> {
+    if !rs.has_deformer_work() && fx.deformer.is_dormant() { return .Ok(()) }
+    if rs.painter.scene.is_empty() || rs.painter.scene[0u64].living.is_empty() { return .Ok(()) }
+    let missing = Vec.new<u64>()
+    {
+        let opt_ins = rs.deformer_opt_ins()
+        for oi in 0u64..opt_ins.len() {
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            if fx.deformer.find_slot(opt.actor, opt.part, opt.piece) is .None { missing.push(oi) }
+        }
+    }
+    for mi in 0u64..missing.len() {
+        let oi = missing[mi]
+        let (desc, verts) = {
+            let opt_ins = rs.deformer_opt_ins()
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            (pe_deformer.DeformerOptInDesc {
+                entity_id: opt.entity_id.clone()
+                actor: opt.actor, part: opt.part, piece: opt.piece
+                first_vertex: opt.first_vertex
+                vertex_count: opt.vertex_count
+                actor_tag: opt.actor_tag
+                joint_count: opt.joint_count
+            }, opt.rest_vertices.clone())
+        }
+        let _ = fx.deformer.opt_in_actor(mut k, mut rs.painter, desc, verts.view_of())?
+    }
+    {
+        let palettes = rs.staged_dq_palettes()
+        for pi in 0u64..palettes.len() {
+            let pal: view pe_stage.StageDqPalette = palettes[pi]
+            if fx.deformer.find_by_entity(pal.entity_id) is .Some(slot) {
+                fx.deformer.set_actor_dq_raw(mut k.dev, slot, pal.dual_quats.view_of(), pal.blend)?
+            }
+        }
+    }
+    if !fx.deformer.is_dormant() && fx.surface.ml_deformer.has_staged_deltas() {
+        let _ = fx.surface.ml_deformer.forward_to_gpu_deformer(mut fx.deformer, mut k.dev)?
+    }
+    let cut = rs.dq_cut_pending()
+    let active = fx.deformer.prepare_frame(mut k, mut rs.painter.scene[0u64].living[0u64], cut)?
+    if active > 0u64 { rs.note_dq_deform_updates(active) }
+    .Ok(())
+}
+// #endif pe-deformer
+
+// #if pe-atmosphere
+fn WebEffects.init_sky(mut fx: WebEffects, env: world.Environment, compact: bool) {
+    fx.sky_provider = .Some(pe_atmosphere.PhysicalSkyProvider.of(env, compact))
+}
+
+fn WebEffects.resolve_sky_for_stage(
+    mut fx: WebEffects,
+    mut rs: pe_stage.RunningScene,
+    w: world.Weather,
+    water_y: f32,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    consume_next: bool,
+) {
+    if std.mem.replace(mut fx.sky_provider, Option<pe_atmosphere.PhysicalSkyProvider>.None) is .Some(prov_in) {
+        let prov = move prov_in
+        rs.resolve_weather_with(mut prov, w, water_y, eye, seconds, consume_next)
+        fx.sky_provider = .Some(move prov)
+    }
+}
+// #endif pe-atmosphere
+
+// #if pe-cloth
+fn web_sync_cloth_report(h: view pe_cloth.LiveClothHost, mut rs: pe_stage.RunningScene) {
+    if h.is_empty() { return }
+    let s = h.summary()
+    rs.motion.set_external_surface(pe_stage.StageExternalSurfaceReport {
+        present: s.present, active_cloth: s.active_cloth, active_grooms: s.active_grooms
+        cloth_count: s.cloth_count, groom_count: s.groom_count, vertices: s.vertices
+        fine_vertices: s.fine_vertices, limbs: s.limbs, tears: s.tears, limit: s.limit
+        bank_bytes: s.bank_bytes, gpu_bytes: s.gpu_bytes, gpu_cloth: s.gpu_cloth
+        gpu_attachments: s.gpu_attachments, gpu_dispatches: s.gpu_dispatches
+        gpu_fallback: s.gpu_fallback, skipped: s.skipped, has_anchored: s.has_anchored
+        anchored_patterns: s.anchored_patterns, active_anchored: s.active_anchored
+        active_controls: s.active_controls, active_body_replacements: s.active_body_replacements
+        anchor_issues: move s.anchor_issues
+    })
+}
+// #endif pe-cloth
+
+fn WebEffects.write_presentation_report(fx: WebEffects, m: pe_stage.StageMotion, mut w: std.json.Writer) {
+    // #if pe-cloth
+    if !fx.surface.cloth.is_empty() && !m.has_non_cloth_presentation() {
+        fx.surface.cloth.write_report(mut w)
+        return
+    }
+    // #endif pe-cloth
+    let _ = fx
+    m.write_report(mut w)
+}
+
+fn WebEffects.advance_film(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, path: pe_stage.FilmPath, keep: bool,
+) -> Result<(), str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.advance_film_with(mut k, a, path, keep, true, mut surf)?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    .Ok(())
+}
+
+fn WebEffects.from_lead(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, path: pe_stage.FilmPath, advance: bool,
+) -> Result<(), str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    rs.from_lead_with(mut k, a, path, advance, mut surf)?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    .Ok(())
+}
+
+fn WebEffects.sample_camera(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, alpha: f32, camera_seconds: f32,
+) -> Result<pe_stage.StageSubmission, str> {
+    // #if pe-atmosphere
+    let sky_t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let sky_seen = a.camera.interpolated(a.previous_camera, sky_t)
+    let sky_eye = pe_math.Vec3.from_array(sky_seen.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = rs.resolved_sky_seconds(sky_t, .Some(camera_seconds))
+    fx.resolve_sky_for_stage(mut rs, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    // #endif pe-atmosphere
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    let sub = rs.sample_camera_presented(mut k, a, alpha, camera_seconds, mut surf)?
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
+    .Ok(move sub)
+}
+
+fn WebEffects.sample_resolved(
+    mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, t: f32, cut: bool, how: pe_render.Onset, has_views: bool, display: [u32; 2],
+) -> Result<pe_stage.StageSubmission, str> {
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    let sub = rs.sample_resolved_presented(mut k, a, t, cut, how, has_views, display, mut surf)?
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
+    .Ok(move sub)
 }
 
 fn WebEffects.camera(
     mut fx: WebEffects, mut rs: pe_stage.RunningScene, mut k: pe_render.Keeper,
     a: world.Arcade, alpha: f32, settle: bool, seconds: f32,
 ) -> Result<(), str> {
-    let _ = rs.draw_single_with_stages(mut k, a, alpha, settle,
+    // #if pe-atmosphere
+    let sky_t = pe_math.f32_clamp(if settle { 1.0f32 } else { alpha }, 0.0f32, 1.0f32)
+    let sky_seen = a.camera.interpolated(a.previous_camera, sky_t)
+    let sky_eye = pe_math.Vec3.from_array(sky_seen.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = rs.resolved_sky_seconds(sky_t, .Some(seconds))
+    fx.resolve_sky_for_stage(mut rs, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    rs.painter.set_plugin_needs_mapped_lamp_shadows(fx.atmosphere.uses_storm())
+    // #endif pe-atmosphere
+    // #if pe-deformer
+    fx.prepare_deformers(mut k, mut rs)?
+    let def_host = std.mem.replace(mut fx.deformer, pe_deformer.DeformerHost.new())
+    defer { fx.deformer = move def_host }
+    // #endif pe-deformer
+    let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
+    defer { fx.surface = move surf }
+    let _ = rs.draw_single_with_stages_presented(mut k, a, alpha, settle, mut surf,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             fx.encode(point, ctx, mut e, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         }, false, .Some(seconds))?
+    // #if pe-cloth
+    web_sync_cloth_report(surf.cloth, mut rs)
+    // #endif pe-cloth
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
     fx.check()
 }
 
@@ -751,6 +1075,8 @@ test "B0-2 P1-5a: WebEffects.sync_project_pcg performs 0 heap allocations on ste
 }
 // #endif pe-pcg
 
+// #if pe-pcg
+// #if pe-terrain
 test "w12c5 WebEffects mounts TerrainPresentation live crater sync and PCG auto-queue with 0 leaked leases" {
     let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
     let fx = WebEffects {}
@@ -810,7 +1136,10 @@ test "w12c5 WebEffects mounts TerrainPresentation live crater sync and PCG auto-
     let _ = dev.complete_fence(f2)
     assert dev.leases.live_count() == 0u64
 }
+// #endif pe-terrain
+// #endif pe-pcg
 
+// #if pe-pcg
 test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 leaked GPU leases" {
     let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
     let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
@@ -853,6 +1182,7 @@ test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 le
     let _ = dev.complete_fence(f3)
     assert dev.leases.live_count() == 0u64
 }
+// #endif pe-pcg
 
 // #if pe-vfx
 test "w13b5 WebEffects mounts live VfxPresentation for authored gpuSim vfx.Source with depth_view, multi-emitter .Opaque/.Translucent, and 0 leaked GPU leases" {

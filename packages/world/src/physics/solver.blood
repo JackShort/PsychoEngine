@@ -2550,6 +2550,15 @@ priv fn step_in<W: pe_plugin.WaterField>(
 ) -> Result<(), str> {
     w.prepare_impulses()
     if w.held_pieces.is_empty() {
+        if w.fields is .Some(_) {
+            let field_state = w.apply_fields_pre_step()?
+            if w.softbodies is .Some(_) {
+                w.step_softbodies(terrain)?
+            }
+            let step_res = solve_step(mut w, terrain, water_y, water_tick, field)
+            w.finish_fields_post_step(move field_state, step_res is .Ok(_))
+            return step_res
+        }
         if w.softbodies is .Some(_) {
             w.step_softbodies(terrain)?
         }
@@ -2565,10 +2574,19 @@ priv fn step_in<W: pe_plugin.WaterField>(
         keep.push(i)
         scratch.hold_body(i)
     }
+    let held_field_state: Option<FieldStepState> = if scratch.fields is .Some(_) {
+        .Some(scratch.apply_fields_pre_step()?)
+    } else {
+        .None
+    }
     if scratch.softbodies is .Some(_) {
         scratch.step_softbodies(terrain)?
     }
-    solve_step(mut scratch, terrain, water_y, water_tick, field)?
+    let held_step_res = solve_step(mut scratch, terrain, water_y, water_tick, field)
+    if move held_field_state is .Some(st) {
+        scratch.finish_fields_post_step(move st, held_step_res is .Ok(_))
+    }
+    held_step_res?
     for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
 
     // Static pairs disappear from the solver. Retain their old warm starts

@@ -76,14 +76,26 @@ pub fn LampLight.assign(mut l: LampLight, mut k: Keeper, lamps: [art.RadianceLig
     let n = std.num.min(lamps.len(), CLUSTER_MAX_LAMPS)
     let y_slices = l.layout.height_slices()
     let same = l.assigned && n == l.filled && l.submitted.view_of() == lamps[0u64..n]
-    if same && l.lists.fits(l.layout, focus, y_slices) { return }
+    let fits = l.assigned && n == l.filled && l.lists.fits(l.layout, focus, y_slices)
+    if same && fits { return }
+    // Cell membership depends only on each numbered sphere. Power is
+    // consulted only by keep_brightest when the cell or shared pool
+    // overflows. Flicker still updates all radiance rows and active bits.
+    let keep_lists = fits && l.lists.overflow == 0u32
+    if keep_lists {
+        for i in 0u64..n {
+            if l.submitted[i].pos_radius != lamps[i].pos_radius { keep_lists = false; break }
+        }
+    }
 
     // Keep the cache invalid if recording either upload fails.
     l.assigned = false
-    let reach = [FroxelLight.of(lamps[i]) for i in 0u64..n]
-    l.lists.build(l.layout, focus, y_slices, reach.view_of())
-    if !l.lists.words.is_empty() {
-        k.dev.queue_write_words_late(l.cells, 0u32, l.lists.words.view_of())?
+    if !keep_lists {
+        let reach = [FroxelLight.of(lamps[i]) for i in 0u64..n]
+        l.lists.build(l.layout, focus, y_slices, reach.view_of())
+        if !l.lists.words.is_empty() {
+            k.dev.queue_write_words_late(l.cells, 0u32, l.lists.words.view_of())?
+        }
     }
     if !same {
         l.submitted.clear()

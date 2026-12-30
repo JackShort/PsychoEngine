@@ -438,7 +438,14 @@ priv fn build_mono_pcm16_wav(rate: u32, frames: u64, hz: f64) -> Vec<u8> {
 
 test "dsp_plugin_library_chime_equals_plain_and_rejects_unknown_or_cycle" {
     let cfg = "{\"graphs\":{\"chime\":{\"duration\":0.4,\"nodes\":[{\"id\":\"body\",\"type\":\"plugin\",\"plugin\":\"audio\",\"node\":\"glass\",\"controls\":{\"hz\":660}},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]},\"chimePlain\":{\"duration\":0.4,\"nodes\":[{\"id\":\"mod\",\"type\":\"oscillator\",\"hz\":1256},{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":660,\"modulator\":\"mod\",\"depth\":330},{\"id\":\"body\",\"type\":\"gain\",\"input\":\"tone\",\"gain\":0.24},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]}}}"
-    let bank = match move GraphBank.compile(cfg) {
+    // Without a registered plugin library, `GraphBank.compile` cleanly rejects plugin nodes.
+    assert GraphBank.compile(cfg) is .Err(_)
+
+    // With an explicit plugin DSP library supplied, expanded `chime` matches `chimePlain` bit-for-bit.
+    let glass_lib = std.json.Value.parse(r#"{"version":1,"nodes":{"glass":{"inputs":[],"controls":{"hz":{"default":440,"min":20,"max":12000},"modHz":{"default":1256,"min":20,"max":12000},"depth":{"default":330,"min":0,"max":4000},"level":{"default":0.24,"min":0,"max":1}},"nodes":[{"id":"mod","type":"oscillator","hz":{"control":"modHz"}},{"id":"tone","type":"oscillator","hz":{"control":"hz"},"modulator":"mod","depth":{"control":"depth"}},{"id":"out","type":"gain","input":"tone","gain":{"control":"level"}}],"output":"out"}}}"#) catch { _ => { assert false; return } }
+    let libs = pe_codec.SortedMap.new<std.json.Value>()
+    let _ = libs.insert("audio", move glass_lib)
+    let bank = match move GraphBank.compile_with_libs(cfg, libs) {
         .Ok(b) => move b
         .Err(e) => { std.test.assert_eq("compile chime", e, ""); return }
     }
@@ -447,7 +454,7 @@ test "dsp_plugin_library_chime_equals_plain_and_rejects_unknown_or_cycle" {
     std.test.assert_eq("chime == chimePlain digest", bank.cache[ci_a].digest, bank.cache[ci_b].digest)
 
     let strange = "{\"graphs\":{\"s\":{\"duration\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"plugin\",\"plugin\":\"nobody\",\"node\":\"glass\"}]}}}"
-    match GraphBank.compile(strange) {
+    match GraphBank.compile_with_libs(strange, libs) {
         .Err(e) => std.test.assert_eq("strange err mentions plugin nobody", std.text.contains(e, "plugin nobody"), true)
         .Ok(_) => std.test.assert_eq("expected strange error", true, false)
     }

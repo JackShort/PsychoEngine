@@ -122,7 +122,7 @@ pub struct DrawnBearer {
 
 /// Centre and half extents across the ground of a box, for one that shows.
 @derive(Copy)
-priv struct Footprint { at: pe_math.Vec4, shown: bool }
+priv struct Footprint { at: pe_math.Vec4, shown: bool, fine: bool = false, target: u32 = 0u32 }
 
 priv fn footprint(m: pe_math.Mat4) -> pe_math.Vec4 {
     pe_math.vec4(
@@ -205,6 +205,8 @@ pub struct PaintColumns {
     pub grids: [pe_math.Vec4; 2]
     /// Heads of the columns, then the lists end to end
     pub words: Vec<CellWord>
+    /// Optional upload with a third grid in the same fixed buffer.
+    finer: Vec<CellWord> = Vec.new<CellWord>()
     pub largest: u64
     /// Entries left out because a column or the pool was full
     pub overflow: u64
@@ -290,6 +292,155 @@ priv fn PaintColumns.build(mut c: PaintColumns, focus: [f32; 2], prints: Vec<Foo
             }
         })
     }
+}
+
+/// Bit 31 of a fine header redirects to [target mask, world header, full
+/// header]. The ordinary headers still point to sorted decal indices. A
+/// possible target match, including a hash collision, uses the full list.
+priv const FILTERED_COLUMN: u32 = 0x8000_0000u32
+
+/// Fold adjacent groups of 32 actor tags. Match all four decal shaders.
+priv fn recipient_bit(tag: u32) -> u32 { 1u32 << ((tag + (tag >> 5u32)) & 31u32) }
+
+/// An optional level of half-metre columns for small world-space marks.
+/// The two ordinary grids decide visibility and order first. Every fine
+/// list is a subsequence of its original four-metre column. Marks attached
+/// to actors can move with the skin, so keep those in all its children.
+priv fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
+    c.finer.clear()
+    if c.largest < 24u64 || c.overflow != 0u64 || c.words.len() + COLUMNS >= COLUMN_WORDS { return }
+    let g = c.grids[0u64]
+    let moved = COLUMNS.to_u32() << LENGTH_BITS
+    let spans = Vec.new<[u64; 4]>()
+    let cut = false
+    // The near grid is aligned with the middle eight by eight parent cells.
+    for z in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let head = c.words[(28u64 + z) * ACROSS + 28u64 + x].of
+            let count = (head & LIST_LIMIT).to_u64()
+            if count < 24u64 { continue }
+            let first = (head >> LENGTH_BITS).to_u64()
+            let ox = g.x - 16.0f32 + x.to_f32() * 4.0f32
+            let oz = g.y - 16.0f32 + z.to_f32() * 4.0f32
+            spans.clear()
+            let used = 0u64
+            let small = 0u64
+            let tags = 0u32
+            let attached = 0u64
+            let compact = 0u64
+            for k in first..first + count {
+                let p = prints[c.words[k].of.to_u64()]
+                if p.at.z <= 1.0f32 && p.at.w <= 1.0f32 { compact += 1u64 }
+                let span = [0u64, 7u64, 0u64, 7u64]
+                if p.target != 0u32 {
+                    tags |= recipient_bit(p.target)
+                    attached += 1u64
+                } else if p.fine {
+                    // Include both sides of a seam and room for f32 projection error.
+                    let a = p.at
+                    span = [
+                        subcolumn(a.x - a.z - 0.02f32, ox), subcolumn(a.x + a.z + 0.02f32, ox)
+                        subcolumn(a.y - a.w - 0.02f32, oz), subcolumn(a.y + a.w + 0.02f32, oz)
+                    ]
+                    small += 1u64
+                }
+                used += (1u64 + span[1] - span[0]) * (1u64 + span[3] - span[2])
+                spans.push(span)
+            }
+            // Keep every existing priority and overflow decision. If space
+            // runs out this parent continues to use its original list.
+            let need = if cut { c.finer.len() } else { c.words.len() + COLUMNS }
+            let room = COLUMN_WORDS - need
+            let divide = small >= 16u64 && used < count * 60u64 && used <= room
+            // Every attached row above spans all 64 children. When subdivision
+            // is of little use, the children can share one mask and world list.
+            let alternate = if divide { used - 64u64 * attached + 192u64 } else { count - attached + 3u64 }
+            let primary = if divide { used } else { 0u64 }
+            // Broad projected surfaces recur in many parent lists. Avoid
+            // spending a third grid and its lookup on those alone.
+            let filter = attached >= 8u64 && (divide || compact >= 16u64) && primary + alternate <= room
+            if !divide && !filter { continue }
+            if !cut {
+                c.finer.reserve(need)
+                for j in 0u64..ACROSS {
+                    for i in 0u64..ACROSS {
+                        let parent = (28u64 + j / 8u64) * ACROSS + 28u64 + i / 8u64
+                        c.finer.push(CellWord { of: c.words[parent].of + moved })
+                    }
+                }
+                for j in 0u64..ALL_COLUMNS { c.finer.push(CellWord { of: c.words[j].of + moved }) }
+                for j in ALL_COLUMNS..c.words.len() { c.finer.push(c.words[j]) }
+                cut = true
+            }
+            if !divide {
+                let start = c.finer.len().to_u32()
+                let shared = FILTERED_COLUMN | (start << LENGTH_BITS) | count.to_u32()
+                c.finer.push(CellWord { of: tags })
+                c.finer.push(CellWord { of: ((start + 3u32) << LENGTH_BITS) | (count - attached).to_u32() })
+                c.finer.push(CellWord { of: head + moved })
+                for k in first..first + count {
+                    let index = c.words[k].of
+                    if prints[index.to_u64()].target == 0u32 { c.finer.push(CellWord { of: index }) }
+                }
+                for j in 0u64..8u64 {
+                    for i in 0u64..8u64 { c.finer[(z * 8u64 + j) * ACROSS + x * 8u64 + i].of = shared }
+                }
+                continue
+            }
+            let sizes = [0u32; 64]
+            for span in spans {
+                for j in span[2]..span[3] + 1u64 {
+                    for i in span[0]..span[1] + 1u64 { sizes[j * 8u64 + i] += 1u32 }
+                }
+            }
+            let next = [0u64; 64]
+            let world = [0u64; 64]
+            let start = c.finer.len()
+            let extra = if filter { alternate } else { 0u64 }
+            c.finer.reserve(used + extra)
+            for _ in 0u64..used + extra { c.finer.push(CellWord { of: 0u32 }) }
+            for j in 0u64..8u64 {
+                for i in 0u64..8u64 {
+                    let at = (z * 8u64 + j) * ACROSS + x * 8u64 + i
+                    let slot = j * 8u64 + i
+                    c.finer[at].of = (start.to_u32() << LENGTH_BITS) | sizes[slot]
+                    if filter {
+                        let n = sizes[slot].to_u64()
+                        let free = n - attached
+                        next[slot] = start + 3u64
+                        world[slot] = next[slot] + n
+                        c.finer[at].of |= FILTERED_COLUMN
+                        c.finer[start].of = tags
+                        c.finer[start + 1u64].of = (world[slot].to_u32() << LENGTH_BITS) | free.to_u32()
+                        c.finer[start + 2u64].of = (next[slot].to_u32() << LENGTH_BITS) | sizes[slot]
+                        start = world[slot] + free
+                    } else {
+                        next[slot] = start
+                        start += sizes[slot].to_u64()
+                    }
+                }
+            }
+            for k in 0u64..count {
+                let span = spans[k]
+                let unrestricted = filter && prints[c.words[first + k].of.to_u64()].target == 0u32
+                for j in span[2]..span[3] + 1u64 {
+                    for i in span[0]..span[1] + 1u64 {
+                        let slot = j * 8u64 + i
+                        c.finer[next[slot]] = c.words[first + k]
+                        next[slot] += 1u64
+                        if unrestricted {
+                            c.finer[world[slot]] = c.words[first + k]
+                            world[slot] += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn subcolumn(place: f32, origin: f32) -> u64 {
+    pe_math.f32_clamp(std.f32.floor((place - origin) * 2.0f32), 0.0f32, 7.0f32).to_u64()
 }
 
 /// The inverse of a matrix, step by step as the matrices of the Rust renderer work it out.
@@ -513,7 +664,8 @@ priv fn GroundDecals.pack(mut g: GroundDecals, paint: DecalPaint, at: Projected,
     let m = at.found
     let radius = std.f32.sqrt(m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared())
     g.new_spheres.push(m.w_axis.truncate().extend(if shown { radius } else { 0.0f32 }))
-    g.new_prints.push(Footprint { at: footprint(m), shown })
+    let target = if (shape & DECAL_PACKED_FLAG) != 0u32 { (shape >> 2u32) & 0x00ff_ffffu32 } else { 0u32 }
+    g.new_prints.push(Footprint { at: footprint(m), shown, target })
     if shown {
         g.active += 1u64
         if texture > 0.0f32 { g.textured += 1u64 }
@@ -540,7 +692,7 @@ priv fn alike_rows(a: Vec<pe_math.Vec4>, b: Vec<pe_math.Vec4>) -> bool {
 priv fn alike_prints(a: Vec<Footprint>, b: Vec<Footprint>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0u64..a.len() {
-        if a[i].shown != b[i].shown { return false }
+        if a[i].shown != b[i].shown || a[i].fine != b[i].fine || a[i].target != b[i].target { return false }
         let (p, q) = (a[i].at, b[i].at)
         if a[i].shown && (p.x != q.x || p.y != q.y || p.z != q.z || p.w != q.w) { return false }
     }
@@ -608,13 +760,33 @@ pub fn GroundDecals.update(
         let shown = enabled && b.opacity > 0.0f32 && all_finite(inverse) && all_finite(b.found)
         let shape = pack_decal_shape_word(d.paint.disc, d.local_space, b.tag, d.paint.one_sided, d.paint.pooled)
         g.pack(d.paint, b, shown, shape, inverse, maps)
+        // Only compact rigid world projectors use their footprint to reject
+        // a fragment. Leave attached, extreme and ill-conditioned marks alone.
+        if shown && d.bearer is .None && !d.local_space && d.translation.abs().max_element() <= 2048.0f32 {
+            let size = d.size.abs()
+            let lo = pe_math.f32_min(size.x, pe_math.f32_min(size.y, size.z))
+            let hi = size.max_element()
+            let small = lo >= 0.004f32 && hi <= 2.0f32 && hi <= lo * 32.0f32
+            // A broad pool can straddle four parent columns. It needs only
+            // the children its box reaches. Require thicker, less elongated
+            // boxes close to the origin for the same 2 cm rounding margin.
+            let broad = hi > 2.0f32 && hi <= 4.0f32 && lo >= 0.125f32 && hi <= lo * 24.0f32
+                && d.translation.abs().max_element() <= 128.0f32
+            if small || broad {
+                let at = g.new_prints.len() - 1u64
+                g.new_prints[at].fine = true
+            }
+        }
     }
     let grids = column_grids(focus)
     let settled = alike_grids(grids, g.columns.grids)
     if g.built && enabled == g.enabled && settled && std.slice.eq<u8>(std.pod.vec_as_bytes(g.new_rows), std.pod.vec_as_bytes(g.rows)) && alike_rows(g.new_spheres, g.spheres) {
         return false
     }
-    if !settled || fixed != g.fixed || !alike_prints(g.new_prints, g.prints) { g.columns.build(focus, g.new_prints, fixed, g.limit) }
+    if !settled || fixed != g.fixed || !alike_prints(g.new_prints, g.prints) {
+        g.columns.build(focus, g.new_prints, fixed, g.limit)
+        g.columns.refine(g.new_prints.view_of())
+    }
     std.mem.swap(mut g.rows, mut g.new_rows)
     std.mem.swap(mut g.spheres, mut g.new_spheres)
     std.mem.swap(mut g.prints, mut g.new_prints)
@@ -638,13 +810,22 @@ pub fn GroundDecals.sticks(g: GroundDecals) -> bool {
 /// Tells the shaders where the columns and the rows are.
 pub fn GroundDecals.enter(g: GroundDecals, mut f: FrameBlock) {
     let rows = if g.enabled && g.active > 0u64 { g.spheres.len() } else { 0u64 }
+    if !g.columns.finer.is_empty() {
+        let base = g.columns.grids[0u64]
+        f.words(OFF_FRAME_DECAL, [3u32, DECALS_AT.to_u32(), DECAL_ROWS_AT.to_u32(), rows.to_u32()])
+        f.row(OFF_FRAME_DECAL_GRID, pe_math.vec4(base.x, base.y, 0.5f32, 16.0f32))
+        f.row(OFF_FRAME_DECAL_GRID + 16u64, base)
+        f.row(OFF_FRAME_DECAL_GRID + 32u64, g.columns.grids[1u64])
+        return
+    }
     f.words(OFF_FRAME_DECAL, [2u32, DECALS_AT.to_u32(), DECAL_ROWS_AT.to_u32(), rows.to_u32()])
     for i in 0u64..3u64 { f.row(OFF_FRAME_DECAL_GRID + i * 16u64, g.columns.grids[std.num.min(i, 1u64)]) }
 }
 
 /// Writes the columns and rows in use behind the light clusters.
 pub fn GroundDecals.write(g: GroundDecals, mut k: Keeper, cells: pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError } {
-    k.dev.queue_write_late(cells, (DECALS_AT * 4u64).to_u32(), std.pod.vec_as_bytes(g.columns.words))?
+    let words = if g.columns.finer.is_empty() { std.pod.vec_as_bytes(g.columns.words) } else { std.pod.vec_as_bytes(g.columns.finer) }
+    k.dev.queue_write_late(cells, (DECALS_AT * 4u64).to_u32(), words)?
     if !g.rows.is_empty() { k.dev.queue_write_late(cells, (DECAL_ROWS_AT * 4u64).to_u32(), std.pod.vec_as_bytes(g.rows))? }
 }
 
@@ -693,6 +874,28 @@ pub fn GroundDecals.report_json(g: GroundDecals, enabled: bool) -> str {
     w.field_u64("largestCell", g.columns.largest)
     let assigns = if g.columns.words.len() > ALL_COLUMNS { g.columns.words.len() - ALL_COLUMNS } else { 0u64 }
     w.field_u64("assignments", assigns)
+    if !g.columns.finer.is_empty() {
+        let largest = 0u32
+        let listed = 0u64
+        let world_max = 0u32
+        let world_total = 0u64
+        for i in 0u64..COLUMNS {
+            let header = g.columns.finer[i].of
+            let count = header & LIST_LIMIT
+            largest = std.num.max(largest, count)
+            listed += count.to_u64()
+            let free = if (header & FILTERED_COLUMN) != 0u32 {
+                g.columns.finer[((header & 0x7fff_ffffu32) >> LENGTH_BITS).to_u64() + 1u64].of & LIST_LIMIT
+            } else { count }
+            world_max = std.num.max(world_max, free)
+            world_total += free.to_u64()
+        }
+        w.field_f64("fineCellSizeM", 0.5f64)
+        w.field_u64("fineLargestCell", largest.to_u64())
+        w.field_u64("fineAssignments", listed)
+        w.field_u64("worldLargestCell", world_max.to_u64())
+        w.field_u64("worldAssignments", world_total)
+    }
     w.field_u64("poolLimit", LIST_POOL)
     w.field_u64("overflow", g.columns.overflow)
     w.field_u64("bytes", (COLUMN_WORDS + DECAL_ROWS * ROW + LINK_WORDS) * 4u64)

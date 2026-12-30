@@ -273,6 +273,11 @@ pub struct AudioState {
 
     // Opt-in multi-bounce geometric ray-acoustics auto-RT60 probe state (CoW-clean O(1) clone)
     pub ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
+
+    // Opt-in real-time Audio Synesthesia FFT/spectral/beat analysis & SOFA custom HRTF catalog
+    // (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant)
+    pub synesthesia: Option<std.Cow<SynesthesiaState>> = .None
+    pub sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -300,6 +305,8 @@ pub fn AudioState.default() -> AudioState {
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: .None,
+        synesthesia: .None,
+        sofa_hrtf: .None,
     }
 }
 
@@ -517,6 +524,8 @@ pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfi
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: .None,
+        synesthesia: .None,
+        sofa_hrtf: .None,
     }
     state.rebuild_derived()
     state.sync_anchor()
@@ -919,7 +928,7 @@ priv fn AudioState.apply_ray_acoustics_result(
     active_triangles: u64,
     source_id: str,
     source_at: [f32; 3],
-    move res: RayAcousticsResult,
+    move res: pe_plugin.RayAcousticsResult,
     mut bus: CommandBus,
 ) {
     let next_count = match s.ray_acoustics {
@@ -2109,6 +2118,20 @@ impl pe_plugin.PluginState for AudioState {
                 w.push_u32_le(t.group_id)
             }
         }
+
+        // Optional Synesthesia analyzer extension ("SYNA" = 83, 89, 78, 65).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.synesthesia is .Some(syn_cow) {
+            w.push_u8(83u8); w.push_u8(89u8); w.push_u8(78u8); w.push_u8(65u8)
+            SynesthesiaState.encode_bin(syn_cow.view(), mut w)
+        }
+
+        // Optional SOFA HRTF catalog extension ("SOFA" = 83, 79, 70, 65).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.sofa_hrtf is .Some(sofa_cow) {
+            w.push_u8(83u8); w.push_u8(79u8); w.push_u8(70u8); w.push_u8(65u8)
+            SofaHrtfCatalog.encode_bin(sofa_cow.view(), mut w)
+        }
         move w.data
     }
 
@@ -2367,60 +2390,73 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
     }
 
     let ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
-    if r.pos < bytes.len() {
-        if r.pos + 4u64 > bytes.len()
-            || bytes[r.pos] != 82u8
-            || bytes[r.pos + 1u64] != 65u8
-            || bytes[r.pos + 2u64] != 89u8
-            || bytes[r.pos + 3u64] != 65u8
-        {
+    let synesthesia: Option<std.Cow<SynesthesiaState>> = .None
+    let sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
+    while r.pos < bytes.len() {
+        if r.pos + 4u64 > bytes.len() {
             fail audio_err("trailing bytes in pe-audio snapshot")
         }
-        r.pos += 4u64
-        let last_probe_tick = r.u32_le(bytes)?
-        let probe_count = r.u64_le(bytes)?
-        let geom_hash = r.u64_le(bytes)?
-        let active_triangles = r.u64_le(bytes)?
-        let source_id = r.string(bytes, 128u64)?
-        let source_at = r.f32x3_le(bytes)?
-        let listener_at = r.f32x3_le(bytes)?
-        let direct_visible = r.bool(bytes)?
-        let direct_distance = r.f32_le(bytes)?
-        let direct_delay_s = r.f32_le(bytes)?
-        let direct_dir = r.f32x3_le(bytes)?
-        let direct_gain = r.f32x3_le(bytes)?
-        let rt60 = Rt60Estimate {
-            low: r.f32_le(bytes)?,
-            mid: r.f32_le(bytes)?,
-            high: r.f32_le(bytes)?,
-            early_to_late_ratio: r.f32_le(bytes)?,
-            wet_gain: r.f32_le(bytes)?,
-            mean_free_path: r.f32_le(bytes)?,
-            escape_fraction: r.f32_le(bytes)?,
+        let b0 = bytes[r.pos]
+        let b1 = bytes[r.pos + 1u64]
+        let b2 = bytes[r.pos + 2u64]
+        let b3 = bytes[r.pos + 3u64]
+        if b0 == 82u8 && b1 == 65u8 && b2 == 89u8 && b3 == 65u8 && ray_acoustics is .None {
+            r.pos += 4u64
+            let last_probe_tick = r.u32_le(bytes)?
+            let probe_count = r.u64_le(bytes)?
+            let geom_hash = r.u64_le(bytes)?
+            let active_triangles = r.u64_le(bytes)?
+            let source_id = r.string(bytes, 128u64)?
+            let source_at = r.f32x3_le(bytes)?
+            let listener_at = r.f32x3_le(bytes)?
+            let direct_visible = r.bool(bytes)?
+            let direct_distance = r.f32_le(bytes)?
+            let direct_delay_s = r.f32_le(bytes)?
+            let direct_dir = r.f32x3_le(bytes)?
+            let direct_gain = r.f32x3_le(bytes)?
+            let rt60 = pe_plugin.Rt60Estimate {
+                low: r.f32_le(bytes)?,
+                mid: r.f32_le(bytes)?,
+                high: r.f32_le(bytes)?,
+                early_to_late_ratio: r.f32_le(bytes)?,
+                wet_gain: r.f32_le(bytes)?,
+                mean_free_path: r.f32_le(bytes)?,
+                escape_fraction: r.f32_le(bytes)?,
+            }
+            let rays_traced = r.u32_le(bytes)?
+            let total_bounces = r.u64_le(bytes)?
+            let tap_len = r.u32_le(bytes)?.to_u64()
+            if tap_len > 256u64 { fail audio_err("ray acoustics early taps exceed limit") }
+            let early_taps = Vec.with_capacity<pe_plugin.EarlyReflectionTap>(tap_len)
+            for _ in 0u64..tap_len {
+                early_taps.push(pe_plugin.EarlyReflectionTap {
+                    delay_s: r.f32_le(bytes)?,
+                    distance: r.f32_le(bytes)?,
+                    dir: r.f32x3_le(bytes)?,
+                    gain_low: r.f32_le(bytes)?,
+                    gain_mid: r.f32_le(bytes)?,
+                    gain_high: r.f32_le(bytes)?,
+                    order: r.u32_le(bytes)?,
+                    group_id: r.u32_le(bytes)?,
+                })
+            }
+            ray_acoustics = .Some(std.Cow.new(RayAcousticsProbeState {
+                last_probe_tick, probe_count, geom_hash, active_triangles,
+                source_id: move source_id, source_at, listener_at,
+                direct_visible, direct_distance, direct_delay_s, direct_dir, direct_gain,
+                rt60, early_taps: move early_taps, rays_traced, total_bounces,
+            }))
+        } else if b0 == 83u8 && b1 == 89u8 && b2 == 78u8 && b3 == 65u8 && synesthesia is .None {
+            r.pos += 4u64
+            let syn = SynesthesiaState.decode_bin(mut r, bytes)?
+            synesthesia = .Some(std.Cow.new(move syn))
+        } else if b0 == 83u8 && b1 == 79u8 && b2 == 70u8 && b3 == 65u8 && sofa_hrtf is .None {
+            r.pos += 4u64
+            let cat = SofaHrtfCatalog.decode_bin(mut r, bytes)?
+            sofa_hrtf = .Some(std.Cow.new(move cat))
+        } else {
+            fail audio_err("trailing bytes in pe-audio snapshot")
         }
-        let rays_traced = r.u32_le(bytes)?
-        let total_bounces = r.u64_le(bytes)?
-        let tap_len = r.u32_le(bytes)?.to_u64()
-        if tap_len > 256u64 { fail audio_err("ray acoustics early taps exceed limit") }
-        let early_taps = Vec.with_capacity<EarlyReflectionTap>(tap_len)
-        for _ in 0u64..tap_len {
-            early_taps.push(EarlyReflectionTap {
-                delay_s: r.f32_le(bytes)?,
-                distance: r.f32_le(bytes)?,
-                dir: r.f32x3_le(bytes)?,
-                gain_low: r.f32_le(bytes)?,
-                gain_mid: r.f32_le(bytes)?,
-                gain_high: r.f32_le(bytes)?,
-                order: r.u32_le(bytes)?,
-                group_id: r.u32_le(bytes)?,
-            })
-        }
-        ray_acoustics = .Some(std.Cow.new(RayAcousticsProbeState {
-            last_probe_tick, probe_count, geom_hash, active_triangles,
-            source_id: move source_id, source_at, listener_at,
-            direct_visible, direct_distance, direct_delay_s, direct_dir, direct_gain,
-            rt60, early_taps: move early_taps, rays_traced, total_bounces,
-        }))
     }
     if r.pos != bytes.len() { fail audio_err("trailing bytes in pe-audio snapshot") }
 
@@ -2437,6 +2473,8 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         ir_presets: std.Cow.new(Vec.new<str>()), has_algo: true,
         anchor: AudioWorldAnchor.zero(),
         ray_acoustics: move ray_acoustics,
+        synesthesia: move synesthesia,
+        sofa_hrtf: move sofa_hrtf,
     }
     s.rebuild_derived()
     s.sync_anchor()
@@ -2487,10 +2525,48 @@ pub fn AudioState.carry_with_extensions(
             }
         }
     }
+    if next.synesthesia is .None && prev.synesthesia is .Some(sc) {
+        next.synesthesia = .Some(sc.clone())
+    }
+    if next.sofa_hrtf is .None && prev.sofa_hrtf is .Some(hc) {
+        next.sofa_hrtf = .Some(hc.clone())
+    }
     next.last_commands.clear()
     next.tick_queries = 0u32
     next.rebuild_derived()
     next.sync_anchor()
+}
+
+@deterministic
+priv fn AudioState.is_sim_dormant(s: AudioState) -> bool {
+    let cfg = s.config.view()
+    s.emitters.is_empty()
+        && s.zones.view().is_empty()
+        && s.rooms.is_empty()
+        && s.score is .None
+        && cfg.music is .None
+        && cfg.soundscapes.is_empty()
+        && cfg.ray_acoustics is .None
+        && s.environment.soundscape_gains.is_empty()
+        && s.last_zone_eval.sends.is_empty()
+        && s.last_zone_eval.active_zone is .None
+        && s.last_zone_eval.active_soundscape is .None
+        && s.last_zone_eval.lowpass_hz is .None
+        && s.last_zone_eval.peak_send == 0.0f32
+        && !s.environment.submerged
+        && s.environment.wind_speed == 0.0f32
+        && s.environment.wind_norm == 0.0f32
+        && s.environment.rain == 0.0f32
+        && s.environment.snow == 0.0f32
+        && s.environment.wetness == 0.0f32
+        && s.environment.fog == 0.0f32
+        && s.environment.submersion_depth == 0.0f32
+        && s.environment.water_proximity == 0.0f32
+        && s.environment.water_speed == 0.0f32
+        && s.environment.water_foam == 0.0f32
+        && s.environment.waterfall_proximity == 0.0f32
+        && s.environment.underwater_cutoff_hz == 20_000.0f32
+        && s.environment.underwater_gain == 1.0f32
 }
 
 @derive(Copy, Eq, Show)
@@ -2533,6 +2609,11 @@ impl pe_plugin.SimPlugin<AudioState> for AudioSimPlugin {
     }
 
     fn post_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if state.is_sim_dormant() {
+            state.tick = ctx.tick
+            state.listener.cut = false
+            return
+        }
         state.post_physics_tick(ctx.tick, AudioScene.empty(), .None, .None, .None, .None) catch {
             AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
         }

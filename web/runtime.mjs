@@ -854,9 +854,11 @@ let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, l
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
-// Browsers refuse to read text out of memory that threads share, so that is copied first.
-const text = data => new TextDecoder().decode(
-  typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer ? data.slice() : data)
+// Browser decoders reject views of shared Wasm memory. Copy only the
+// requested slice for worker strings, leaving ordinary asset bytes in place.
+const utf8Reader = new TextDecoder()
+const text = data => utf8Reader.decode(typeof SharedArrayBuffer !== 'undefined' &&
+  data.buffer instanceof SharedArrayBuffer ? data.slice() : data)
 const message = e => String(e?.message || e)
 const progress = (amount, caption) => send('load', {amount, caption})
 const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
@@ -1029,9 +1031,10 @@ function publishLevel(bundle,game,kept=false){
   }
   mustRefresh=true;rebuildLevel=true;levelHeld=false;frameClock.reset(true);shownTick=-1;controlKey=null
 }
-async function navigate(mutate,beforeCommit){
-  if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
-  else if(beforeCommit){
+async function navigate(mutate,beforeCommit,restart){
+  if(levels){
+    if(!restart||!levels.resetResident(g,restart))g=await levels.navigate(g,renderer,mutate,beforeCommit)
+  }else if(beforeCommit){
      const next=g.navigationCopy()
      try{mutate(next);beforeCommit()}catch(e){next.free();throw e}
      g.free();g=next
@@ -1814,6 +1817,9 @@ async function render(data) {
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
      ...camera,live:true}
+  // A stationary level preview should not cycle subpixel coverage on
+  // narrow lights. Keep the normal sampling policy for play, XR and film.
+  if(data.menu&&!sample&&!stereo)opts.jitter=false
   if(hold)opts.tilesOnly=true
   // Light comes to rest behind the curtain, with all the rays the card can take.
   if(data.curtain)opts.hurry=true
@@ -2025,9 +2031,9 @@ async function handle(data) {
       if(typeof lastAcousticsJson!=='undefined')lastAcousticsJson=''
       saveOpening.leave() // Or its run would take the place of the new one.
       try{
-        await navigate(next=>next.reset(data.seed,data.seat))
+        await navigate(next=>next.reset(data.seed,data.seat,data.level),undefined,data)
         if(!ticks?.has_live?.(g))ticks?.stop()
-        initEnhancedInput()
+        if(typeof initEnhancedInput==='function')initEnhancedInput()
         return send('reset',{id})
       }catch(e){ticks?.stop();return send('invalid',{id,reason:message(e)})}
     case 'progress':

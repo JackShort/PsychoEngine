@@ -7,11 +7,85 @@
 ///      - Shared GI-1.0 Radiance Cache + GI-1.0 Rich Textured Hits
 ///      - Hillaire 2020 4-LUT Multi-Scattering Sky (`sky_image` + 9-band SH, ground & 80 km orbit)
 ///      - ACES 2.0 / AgX Punchy + Physical Lens Optics + 32^3 3D Color Grading LUT (`present_lut`)
-///      - 16k² Virtual Shadow Maps (`VsmLiveStage`, clipmaps + local spots + resize rebind)
+///      - External `pe_plugin.ShadowProvider` swap seam (bypassing & falling back to core CSM)
 ///      - MegaLights ReSTIR DI/GRIS (`MegaLightsLiveStage`, Light BVH + occluders + resize rebuild)
-///      - Live Apple MetalFX (`LiveUpscaler` Spatial & Temporal + motion-convert pass + TSR fallback)
+///      - External `pe_plugin.UpscalerProvider` swap seam (bypassing & falling back to core TSR)
 ///      - Dynamic toggling off releases optional GPU stages cleanly; `Painter.give_back` leaves 0 leaked leases!
 namespace pe_render
+
+@derive(Copy)
+priv struct W9MockShadowProvider {
+    active: bool
+    handle: bool
+    calls: u64 = 0u64
+    depth_rebinds: u32 = 0u32
+    last_depth_id: u32 = 0u32
+    last_drawn: [u32; 2] = [0u32, 0u32]
+    last_lamp_count: u32 = 0u32
+}
+
+impl pe_plugin.ShadowProvider for W9MockShadowProvider {
+    fn is_active(p: W9MockShadowProvider) -> bool { p.active }
+
+    fn encode_shadows(
+        mut p: W9MockShadowProvider,
+        _view: pe_plugin.SceneRenderView,
+        input: pe_plugin.ShadowPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.ShadowOutcome fails { pe_gpu_abi.AbiError } {
+        if p.last_depth_id != 0u32 && p.last_depth_id != input.depth_view {
+            p.depth_rebinds += 1u32
+        }
+        p.last_depth_id = input.depth_view
+        p.last_drawn = input.drawn
+        p.last_lamp_count = input.lamp_count
+        if p.handle {
+            p.calls += 1u64
+            .Handled
+        } else {
+            .FallbackCsm
+        }
+    }
+
+    fn retire(mut p: W9MockShadowProvider, mut _dev: pe_gpu_abi.GpuDevice) {
+        p.active = false
+    }
+}
+
+@derive(Copy)
+priv struct W9MockUpscaler {
+    active: bool
+    handle: bool
+    dispatches: u64 = 0u64
+    last_drawn: [u32; 2] = [0u32, 0u32]
+    last_shown: [u32; 2] = [0u32, 0u32]
+}
+
+impl pe_plugin.UpscalerProvider for W9MockUpscaler {
+    fn is_active(p: W9MockUpscaler) -> bool { p.active }
+
+    fn encode_upscale(
+        mut p: W9MockUpscaler,
+        _view: pe_plugin.SceneRenderView,
+        input: pe_plugin.UpscalerInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.UpscalerOutcome fails { pe_gpu_abi.AbiError } {
+        p.last_drawn = input.drawn
+        p.last_shown = input.shown
+        if p.handle {
+            p.dispatches += 1u64
+            .Handled
+        } else {
+            .FallbackTsr
+        }
+    }
+
+    fn retire(mut p: W9MockUpscaler, mut _dev: pe_gpu_abi.GpuDevice) {
+        p.active = false
+    }
+}
 
 priv fn w9_b1_count_op(d: pe_gpu_abi.GpuDevice, wanted_op: u32) -> u32 {
     let n = 0u32
@@ -209,9 +283,9 @@ test "w9_b1_default_painter_zero_extra_alloc_shared_radiance_cache_and_zero_leak
 
     // 2. All opt-in realism stages stay strictly dormant with ZERO GPU allocations!
     assert !painter.uses_hillaire_sky() && painter.hillaire_sky_updates() == 0u32
-    assert !painter.uses_vsm() && !painter.has_vsm_resources() && painter.vsm_stats() is .None
+    assert !painter.uses_ext_shadow() && !painter.has_ext_shadow_bindings()
     assert !painter.uses_mega_lights() && !painter.has_mega_lights_resources() && painter.mega_lights_stats() is .None
-    assert !painter.uses_metalfx() && !painter.has_upscaler_resources() && painter.upscaler_dispatches() == 0u64
+    assert !painter.uses_ext_upscaler()
     assert !painter.uses_color_lut() && !painter.has_color_lut_resources()
 
     // 3. Draw two default frames and verify zero optional allocations & steady lease count.
@@ -221,10 +295,10 @@ test "w9_b1_default_painter_zero_extra_alloc_shared_radiance_cache_and_zero_leak
     let f2 = painter.draw(mut k, pic, Onset { cut: false, jitter: false })?
     assert k.dev.complete_fence(f2)
     assert k.dev.leases.live_count() == steady_leases
-    assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources()
-    assert !painter.has_color_lut_resources() && !painter.has_upscaler_resources()
-    assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
-    assert !painter.uses_metalfx() && !painter.uses_color_lut()
+    assert !painter.has_ext_shadow_bindings() && !painter.has_mega_lights_resources()
+    assert !painter.has_color_lut_resources()
+    assert !painter.uses_hillaire_sky() && !painter.uses_ext_shadow() && !painter.uses_mega_lights()
+    assert !painter.uses_ext_upscaler() && !painter.uses_color_lut()
     assert w9_b1_count_op(k.dev, pe_gpu_abi.OP_DISPATCH_UPSCALER) == 0u32
 
     // 4. Resize preserves unified shared GI-1.0 radiance cache buffer identity!
@@ -264,72 +338,72 @@ test "w9_b1_all_six_realism_opt_ins_simultaneously_resize_toggle_and_zero_leaks"
 
     let opts = PainterOptions.with_environment(PainterOptions { shown: .Some([128u32, 64u32]) }, env)
     let painter = Painter.over(mut k, pic, opts, move traced)?
-    // Compact test VSM pool keeps test fast while still running all 16k² clipmap + dual static/dynamic passes.
-    painter.set_vsm_config(mut k, .Some(VsmQualityConfig {
-        pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
-        base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
-    }))
     // Opening absent mask cleared FWD_ABSENT_SKY_IMAGE upfront for Hillaire sky!
     assert (painter.surfaces.absent & FWD_ABSENT_SKY_IMAGE) == 0u32
 
-    // Frame 1 (cold): ALL 6 opt-ins run simultaneously!
-    let f1 = painter.draw(mut k, pic, Onset { cut: true, jitter: true })?
+    let ext = pe_plugin.RenderExtensionBundle {
+        upscaler: W9MockUpscaler { active: true, handle: true }
+        shadow: W9MockShadowProvider { active: true, handle: true }
+        bloom: pe_plugin.NoBloomExtension {}
+        subsurface: pe_plugin.NoSubsurfaceExtension {}
+        lighting: pe_plugin.NoLightingExtension {}
+    }
+
+    // Frame 1 (cold): ALL 6 opt-ins run simultaneously (shadow + upscaler plugged behind `pe_plugin` seams)!
+    let f1 = painter.draw_with_extensions(mut k, pic, Onset { cut: true, jitter: true }, mut ext)?
     assert k.dev.complete_fence(f1)
     assert painter.shares_radiance_cache()
     assert painter.uses_hillaire_sky() && painter.hillaire_sky_updates() == 1u32
-    assert painter.uses_vsm() && painter.has_vsm_resources()
+    assert painter.uses_ext_shadow() && ext.shadow.calls == 1u64
     assert painter.uses_mega_lights() && painter.has_mega_lights_resources()
-    assert painter.uses_metalfx() && painter.has_upscaler_resources()
+    assert painter.uses_ext_upscaler()
     assert painter.uses_color_lut() && painter.has_color_lut_resources()
-    assert painter.upscaler_kind() == .MetalFxTemporal
-    assert painter.upscaler_handle_id() > 0u32
-    assert painter.upscaler_dispatches() == 1u64
-    assert w9_b1_count_op(k.dev, pe_gpu_abi.OP_DISPATCH_UPSCALER) == 1u32
+    assert ext.upscaler.dispatches == 1u64
+    assert ext.upscaler.last_drawn == [64u32, 32u32] && ext.upscaler.last_shown == [128u32, 64u32]
+    assert ext.shadow.last_drawn == [64u32, 32u32] && ext.shadow.last_lamp_count >= 1u32
 
-    let .Some(vs1) = painter.vsm_stats() else { assert false; return }
-    assert vs1.subgroups_enabled && vs1.active_casters >= 2u32 && vs1.active_locals >= 1u32 && vs1.allocated_pages > 0u32
     let .Some(ms1) = painter.mega_lights_stats() else { assert false; return }
     assert ms1.subgroups_enabled && ms1.light_count == 3u32 && ms1.bvh_rebuilds == 1u32 && ms1.occluder_count >= 1u32
 
-    // Frame 2 (steady): Hillaire sky dirty-check skips re-bake, MegaLights skips BVH rebuild, MetalFX dispatches again!
-    let f2 = painter.draw(mut k, pic, Onset { cut: false, jitter: true })?
+    // Frame 2 (steady): Hillaire sky dirty-check skips re-bake, MegaLights skips BVH rebuild, ShadowProvider & UpscalerProvider dispatch again!
+    let f2 = painter.draw_with_extensions(mut k, pic, Onset { cut: false, jitter: true }, mut ext)?
     assert k.dev.complete_fence(f2)
     assert painter.hillaire_sky_updates() == 1u32
-    assert painter.upscaler_dispatches() == 2u64
+    assert ext.upscaler.dispatches == 2u64
+    assert ext.shadow.calls == 2u64
     let .Some(ms2) = painter.mega_lights_stats() else { assert false; return }
     assert ms2.bvh_rebuilds == 1u32
-    let .Some(vs2) = painter.vsm_stats() else { assert false; return }
-    assert vs2.frame == 2u64
 
     // Frame 3 (80 km orbital eye): Hillaire sky re-bakes live for orbital altitude!
     pic.lens.eye = pe_math.vec3(0.0f32, 80_000.0f32, 6.0f32)
-    let f3 = painter.draw(mut k, pic, Onset { cut: true, jitter: true })?
+    let f3 = painter.draw_with_extensions(mut k, pic, Onset { cut: true, jitter: true }, mut ext)?
     assert k.dev.complete_fence(f3)
     assert painter.hillaire_sky_updates() == 2u32
 
-    // Frame 4 (resize 64x32->80x40 shown 160x80): VSM rebinds depth, MegaLights & MetalFX rebuild cleanly!
+    // Frame 4 (resize 64x32->80x40 shown 160x80): ShadowProvider sees new depth view, MegaLights & UpscalerProvider see new sizes!
     pic.lens.eye = pe_math.vec3(0.0f32, 2.2f32, 6.0f32)
     pic.lens.width = 80u32
     pic.lens.height = 40u32
     painter.resize_targets(mut k, [80u32, 40u32], [160u32, 80u32])?
-    let f4 = painter.draw(mut k, pic, Onset { cut: true, jitter: true })?
+    let f4 = painter.draw_with_extensions(mut k, pic, Onset { cut: true, jitter: true }, mut ext)?
     assert k.dev.complete_fence(f4)
     assert painter.shares_radiance_cache()
-    assert painter.uses_vsm() && painter.uses_mega_lights() && painter.uses_metalfx() && painter.uses_color_lut()
-    let .Some(vs4) = painter.vsm_stats() else { assert false; return }
-    assert vs4.depth_rebinds == 1u32
+    assert painter.uses_ext_shadow() && painter.uses_mega_lights() && painter.uses_ext_upscaler() && painter.uses_color_lut()
+    assert ext.upscaler.last_drawn == [80u32, 40u32] && ext.upscaler.last_shown == [160u32, 80u32]
+    assert ext.shadow.depth_rebinds == 1u32 && ext.shadow.last_drawn == [80u32, 40u32]
     let .Some(ms4) = painter.mega_lights_stats() else { assert false; return }
     assert ms4.width == 80u32 && ms4.height == 40u32
 
-    // Frame 5 (toggle all opt-ins OFF dynamically): releases VSM, MegaLights, MetalFX, Hillaire sky cleanly!
+    // Frame 5 (toggle all opt-ins OFF dynamically): releases MegaLights, Hillaire sky, retires ShadowProvider & UpscalerProvider!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
     painter.apply_environment(mut k, world.Environment.default())
     pic.now.lens_optics = LensOpticsParams.zero()
     pic.now.color_lut = .None
-    assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources() && !painter.has_upscaler_resources()
-    let f5 = painter.draw(mut k, pic, Onset { cut: true, jitter: false })?
+    assert !painter.has_ext_shadow_bindings() && !painter.has_mega_lights_resources()
+    let f5 = painter.draw_with_extensions(mut k, pic, Onset { cut: true, jitter: false }, mut ext)?
     assert k.dev.complete_fence(f5)
-    assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
-    assert !painter.uses_metalfx() && !painter.uses_color_lut()
+    assert !painter.uses_hillaire_sky() && !painter.uses_ext_shadow() && !painter.uses_mega_lights()
+    assert !painter.uses_ext_upscaler() && !painter.uses_color_lut()
     assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
 
     // Full teardown -> 0 leaked GPU leases!
@@ -340,28 +414,53 @@ test "w9_b1_all_six_realism_opt_ins_simultaneously_resize_toggle_and_zero_leaks"
     assert k.dev.leases.retired_count() == 0u64
 }
 
-test "w9_b1_upscaler_falls_back_to_tsr_when_unsupported_and_degrades_temporal_to_spatial" {
-    // 1. Plain device (no upscaler capability): .MetalfxTemporal falls back seamlessly to native TSR!
+test "w9_b1_shadow_seam_falls_back_to_csm_when_provider_declines_or_dormant" {
+    // 1. NoShadowProvider runs built-in core CSM even if shadow_mode == .Vsm!
+    let k1 = Keeper.new(64u32, 32u32, 512u64 << 20u64)
+    let pic1 = w9_b1_test_picture(64u32, 32u32, false)?
+    let p1 = Painter.new(mut k1, pic1, PainterOptions { shadow_mode: .Vsm })?
+    let f1 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: false })?
+    assert k1.dev.complete_fence(f1)
+    assert !p1.uses_ext_shadow() && !p1.has_ext_shadow_bindings()
+    p1.give_back(mut k1)
+    let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
+
+    // 2. Active ShadowProvider returning .FallbackCsm gracefully falls back to built-in CSM!
+    let k2 = Keeper.new(64u32, 32u32, 512u64 << 20u64)
+    let pic2 = w9_b1_test_picture(64u32, 32u32, false)?
+    let p2 = Painter.new(mut k2, pic2, PainterOptions { shadow_mode: .Vsm })?
+    let fb_ext = pe_plugin.render_extensions_shadow(W9MockShadowProvider { active: true, handle: false })
+    let f2 = p2.draw_with_extensions(mut k2, pic2, Onset { cut: true, jitter: false }, mut fb_ext)?
+    assert k2.dev.complete_fence(f2)
+    assert !p2.uses_ext_shadow() && fb_ext.shadow.calls == 0u64
+    p2.give_back(mut k2)
+    let f2d = k2.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k2.dev.complete_fence(f2d) && k2.dev.leases.live_count() == 0u64
+}
+
+test "w9_b1_upscaler_seam_falls_back_to_tsr_when_provider_declines_or_dormant" {
+    // 1. NoUpscaler / dormant provider executes built-in core TSR cleanly!
     let k1 = Keeper.new(128u32, 64u32, 512u64 << 20u64)
     let pic1 = w9_b1_test_picture(64u32, 32u32, false)?
     let p1 = Painter.new(mut k1, pic1, PainterOptions { shown: .Some([128u32, 64u32]), upscaler: .MetalfxTemporal })?
     let f1 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: true })?
     assert k1.dev.complete_fence(f1)
-    assert !p1.uses_metalfx() && !p1.has_upscaler_resources() && p1.upscaler_dispatches() == 0u64
+    assert !p1.uses_ext_upscaler()
     assert p1.journal.has(.Temporal)
     p1.give_back(mut k1)
     let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
 
-    // 2. Spatial-only device: .MetalfxTemporal degrades gracefully to .MetalFxSpatial (zero motion-convert alloc!)
+    // 2. Active UpscalerProvider returning .FallbackTsr falls back seamlessly to built-in core TSR!
     let k2 = Keeper.new(128u32, 64u32, 512u64 << 20u64)
-    k2.dev.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL)
     let pic2 = w9_b1_test_picture(64u32, 32u32, false)?
-    let p2 = Painter.new(mut k2, pic2, PainterOptions { shown: .Some([128u32, 64u32]), upscaler: .MetalfxTemporal })?
-    let f2 = p2.draw(mut k2, pic2, Onset { cut: true, jitter: true })?
+    let p2 = Painter.new(mut k2, pic2, PainterOptions { shown: .Some([128u32, 64u32]) })?
+    let fb_ext = pe_plugin.render_extensions_upscaler(W9MockUpscaler { active: true, handle: false })
+    let f2 = p2.draw_with_extensions(mut k2, pic2, Onset { cut: true, jitter: true }, mut fb_ext)?
     assert k2.dev.complete_fence(f2)
-    assert p2.uses_metalfx() && p2.upscaler_kind() == .MetalFxSpatial && p2.upscaler_dispatches() == 1u64
-    assert p2.journal.has(.Spatial)
+    assert !p2.uses_ext_upscaler() && fb_ext.upscaler.dispatches == 0u64
+    assert p2.journal.has(.Temporal)
     p2.give_back(mut k2)
     let f2d = k2.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k2.dev.complete_fence(f2d) && k2.dev.leases.live_count() == 0u64

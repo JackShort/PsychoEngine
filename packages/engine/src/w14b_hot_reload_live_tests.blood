@@ -1,0 +1,205 @@
+/// Wave W14B Live Engine DataTable Hot-Reload + `pe.Frame` End-to-End Tests:
+/// Proves:
+/// 1. Strictly O(1) dormant fast path (`0` heap allocs, `0` syscalls, `total_reads == 0`) on
+///    `LiveSessionHost.poll_data_tables` and `EngineService.poll_live_data_tables` when unwatched.
+/// 2. Live temp-dir CSV edit on disk -> `LiveSessionHost.poll_data_tables_into_run` -> running
+///    `pe.Frame` (`world.Run.start_compiled`) immediately reads the updated damage value and
+///    spawns a proportionally stronger radial explosion `PhysicsField` on disk hot-reload!
+/// 3. Malformed CSV edit is rejected atomically without disturbing the live `pe.Frame` run.
+/// 4. `EngineService.poll_live_data_tables` syncs shared CoW tables across active `svc.runner.runs`.
+namespace engine
+
+@derive(Copy, std.Json)
+priv struct W14bHotScriptState {
+    last_damage: f64 = 0.0f64
+    last_mult: f64 = 0.0f64
+    last_impulse_mag: f32 = 0.0f32
+    ticks_seen: u32 = 0u32
+}
+
+priv struct W14bHotScriptGame {
+    root: pe.World<W14bHotScriptState>
+}
+
+priv fn w14b_hot_hooks() -> pe.WorldHooks<W14bHotScriptState> {
+    pe.WorldHooks.of<W14bHotScriptState>(
+        { => W14bHotScriptState {} },
+        { mut s: W14bHotScriptState, mut f: pe.Frame =>
+            s.ticks_seen += 1u32
+            let dmg = world.frame_data_table_f64(mut f, "weapons", "rocket", "damage") ?? 0.0f64
+            let mult = world.frame_curve_eval(mut f, "scaling", "blast", 2.0f64) ?? 1.0f64
+            s.last_damage = dmg
+            s.last_mult = mult
+            let mag = (dmg * mult).to_f32()
+            s.last_impulse_mag = mag
+            // Upsert radial explosion field on every tick with current hot-reloaded power!
+            if mag > 0.0f32 {
+                world.frame_upsert_physics_field(mut f, world.PhysicsField {
+                    id: 50u32
+                    enabled: true
+                    lifetime_ticks: .None
+                    layer_mask: 4294967295u32
+                    shape: .Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32 }
+                    falloff: .Constant
+                    op: .RadialImpulse { magnitude: mag }
+                })
+            }
+        },
+    )
+}
+
+impl pe.Game for W14bHotScriptGame {
+    fn enter(mut g: W14bHotScriptGame, move l: pe.Lent) -> i64 {
+        if l.call.mode == pe.MODE_ABOUT {
+            return pe.tell_about(l, Vec.new<str>())
+        }
+        if l.call.module == 0u32 {
+            return g.root.enter(move l, w14b_hot_hooks())
+        }
+        -1i64
+    }
+}
+
+impl world.GameFork for W14bHotScriptGame {
+    fn fork_game(g: W14bHotScriptGame) -> W14bHotScriptGame { g.clone() }
+}
+
+priv fn w14b_live_world_project() -> world.Project needs { std.test.Asserts } {
+    let game = r##"{
+        "schema":1,"id":"w14b-hot-live","name":"W14b Hot Live","scene":"main","seed":19,"tickLimit":300,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"physics":{"gravity":[0,0,0]}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main",
+        "entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,12]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"crate","name":"Crate","components":{
+                "Transform":{"translation":[2,1,0]},
+                "Body":{"kind":"dynamic","mass":2.0,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"terrain":false}
+            }}
+        ]
+    }"##
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("world project issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv fn w14b_hot_schema() -> world.TableSchema needs { std.test.Asserts } {
+    let s = world.TableSchema.new("weapons")
+    assert s.add_column("damage", .Float) is .Ok(())
+    assert s.add_column("tag", .Tag) is .Ok(())
+    move s
+}
+
+test "w14b_engine_live_session_and_service_data_table_poll_o1_dormant" {
+    provide { std.sys.SystemFs } {
+        let proj = Project.blank("w14b-dormant", "W14b Dormant")
+        let svc = EngineService.local("/tmp/w14b-dormant", proj)
+        assert svc.live.data_table_reloader.is_empty()
+        assert svc.live.data_tables is .None
+
+        let alloc0 = std.perf.heap_allocs()
+        for _ in 0u64..1000u64 {
+            let evs = svc.poll_live_data_tables()
+            assert evs.is_empty()
+        }
+        std.test.assert_eq("dormant EngineService.poll_live_data_tables allocates 0", std.perf.heap_allocs() - alloc0, 0u64)
+        std.test.assert_eq("dormant total_reads == 0", svc.live.data_table_reloader.total_reads, 0u64)
+        assert svc.live.data_tables is .None
+    }
+}
+
+test "w14b_engine_live_csv_hot_reload_drives_live_frame_script_and_service_runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = host_temp_dir("pe-w14b-live-hot-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let weapons_csv = "${dir}/weapons.csv"
+        let scaling_csv = "${dir}/scaling.csv"
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str("id,damage,tag\nrocket,10.0,mk1\n"))).is_ok()
+        assert (try std.sys.Fs.write(scaling_csv, std.bytes.of_str("Name,0,2,4\nblast,1.0,2.0,3.0\n"))).is_ok()
+
+        // 1. Live `pe.Frame` compiled run wired to `LiveSessionHost` hot-reloader
+        let host = LiveSessionHost.new()
+        host.data_table_reloader.set_always_hash(true)
+        host.watch_data_table_csv("weapons", weapons_csv, w14b_hot_schema())
+        host.watch_curve_table_csv("scaling", scaling_csv, .Linear)
+
+        let prog = pe.BuiltIn.new<W14bHotScriptGame>(W14bHotScriptGame {
+            root: pe.World.new<W14bHotScriptState>()
+        })
+        let .Ok(run) = world.Run.start_compiled<pe.BuiltIn<W14bHotScriptGame>>(
+            w14b_live_world_project(), "", move prog, 19u32,
+        ) else { assert false; return }
+
+        // Initial poll loads v1 (damage = 10, mult = 2 -> mag = 20)
+        let ev1 = host.poll_data_tables_into_run(mut run)
+        std.test.assert_eq("initial live reload events", ev1.len(), 2u64)
+        assert run.step_n(1u32) is .Ok(_)
+        let s1 = run.eval_physics_field([2.0f32, 1.0f32, 0.0f32])
+        assert s1.impulse[0u64] > 19.5f32 && s1.impulse[0u64] < 20.5f32
+
+        // Edit CSV on disk: damage 10.0 -> 40.0! Live poll updates the running `pe.Frame` script!
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str("id,damage,tag\nrocket,40.0,mk2\n"))).is_ok()
+        let ev2 = host.poll_data_tables_into_run(mut run)
+        std.test.assert_eq("hot-reload emits 1 updated table event", ev2.len(), 1u64)
+        assert ev2[0u64] == TableReloadEvent.Reloaded {
+            name: "weapons"
+            old_revision: 1u64
+            new_revision: 2u64
+            added_rows: 0u64
+            updated_rows: 1u64
+            removed_rows: 0u64
+        }
+        assert run.step_n(1u32) is .Ok(_)
+        // Field impulse immediately jumps from 20 -> 80 (40 * 2)!
+        let s2 = run.eval_physics_field([2.0f32, 1.0f32, 0.0f32])
+        assert s2.impulse[0u64] > 79.5f32 && s2.impulse[0u64] < 80.5f32
+        let .Ok(st_json) = run.module.saved_world_state() else { assert false; return }
+        assert st_json.contains("\"last_damage\":40")
+
+        // Malformed CSV edit is rejected atomically while previous valid v2 remains live!
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str("id,damage,tag\nrocket,not_a_float,bad\n"))).is_ok()
+        let ev3 = host.poll_data_tables_into_run(mut run)
+        std.test.assert_eq("bad CSV emits 1 rejected event", ev3.len(), 1u64)
+        assert ev3[0u64] is .Rejected { .. }
+        assert run.step_n(1u32) is .Ok(_)
+        let s3 = run.eval_physics_field([2.0f32, 1.0f32, 0.0f32])
+        assert s3.impulse[0u64] > 79.5f32 && s3.impulse[0u64] < 80.5f32
+
+        // 2. `EngineService.poll_live_data_tables` syncs shared CoW tables into active managed runs!
+        assert (try std.sys.Fs.write(weapons_csv, std.bytes.of_str("id,damage,tag\nrocket,65.0,mk3\n"))).is_ok()
+        let svc = EngineService.local(dir, Project.blank("w14b-svc", "W14b Svc"))
+        svc.live.data_table_reloader.set_always_hash(true)
+        svc.watch_data_table_csv("weapons", weapons_csv, w14b_hot_schema())
+
+        let .Ok(open_out) = svc.call("session.open", "{\"branch\":\"main\",\"grants\":[\"read\",\"edit\",\"execute\"]}") else {
+            assert false; return
+        }
+        let .Ok(open_v) = try std.json.Value.parse(open_out) else { assert false; return }
+        let sid = j_opt_str(open_v, "session") ?? ""
+        assert !sid.is_empty()
+        let .Ok(_) = svc.call("run.start", "{\"session\":\"${sid}\",\"requestKey\":\"w14b-rs1\"}") else {
+            assert false; return
+        }
+        let sev1 = svc.poll_live_data_tables()
+        std.test.assert_eq("EngineService reload count", sev1.len(), 1u64)
+        assert svc.runner.runs.vals.len() == 1u64
+        std.test.assert_eq(
+            "active managed run sees hot-reloaded CSV damage",
+            svc.runner.runs.vals[0u64].run.data_table_f64("weapons", "rocket", "damage"),
+            .Some(65.0f64),
+        )
+        std.test.assert_eq(
+            "active managed run sees hot-reloaded CSV tag",
+            svc.runner.runs.vals[0u64].run.data_table_str("weapons", "rocket", "tag"),
+            .Some("mk3"),
+        )
+    }
+}

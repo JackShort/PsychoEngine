@@ -1,0 +1,31 @@
+namespace pe_player_desktop
+
+test "prepare live command consumes a source path and never selects play" {
+    let cli = parse_cli(["--prepare-live","release A","--dev-game","source/link.json"])
+    assert cli.mistake is .None && cli.play is .None && !cli.live && !cli.live_stdin
+    assert cli.prepare_live==.Some("release A") && cli.dev_game==.Some("source/link.json")
+    assert parse_cli(["--prepare-live"]).mistake is .Some(_)
+    assert parse_cli(["--prepare-live"," "]).mistake is .Some(_)
+    assert parse_cli(["--prepare-live","--headless"]).mistake is .Some(_)
+    assert parse_cli(["--prepare-live","a","--prepare-live","b"]).mistake is .Some(_)
+    assert parse_cli(["--live-stdin","--prepare-live","a"]).mistake is .Some(_)
+    assert parse_cli(["--prepare-live","a","other-game"]).mistake is .Some(_)
+    assert parse_cli(["--prepare-live","a","--script","auto.json"]).mistake is .Some(_)
+    assert parse_cli(["demo","--live-stdin"]).prepare_live is .None
+}
+
+test "prepare live validates source content before accepting the slot" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let dir = fresh_saves("prepare-live-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert prepare_live_source(dir,.None) is .Err(_)
+        assert write_live_fixture(dir,"preview","1","dark")
+        let .Ok(summary) = prepare_live_source(dir,.None) else { assert false; return }
+        assert summary.starts_with("prepared_live=") && summary.contains("menu=false")
+        assert (try std.sys.Fs.write("${dir}/interface.pui",std.bytes.of_str("bad interface"))).is_ok()
+        assert prepare_live_source(dir,.None) is .Err(_)
+        assert (try std.sys.Fs.write("${dir}/manifest.json",std.bytes.of_str("{}"))).is_ok()
+        let .Err(reason) = prepare_live_source(dir,.None) else { assert false; return }
+        assert reason.contains("source project")
+    }
+}

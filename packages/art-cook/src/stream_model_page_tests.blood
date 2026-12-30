@@ -1,0 +1,155 @@
+/// Tests for streamed-cell model catalog (`visuals.cells`, `Catalogue.bind_cells`) and per-model
+/// `.mesh` paging (`Model.page`, `scenery/{digest32}.mesh`, `page_body`, `Model.check_page`).
+namespace art_cook
+
+priv fn make_stream_shell_project() -> world.Project {
+    let p = world.read_project_playable(world.ProjectTexts.new("{\"schema\":1,\"id\":\"stream\",\"scene\":\"start\"}")).project
+    let cam = world.Entity.new("camera", "Camera")
+    cam.transform.translation = [-9.0f32, 7.0f32, 11.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 55.0f32, near_meters: .None, far_meters: .None })
+    let hero = world.Entity.new("hero", "Hero")
+    hero.transform.translation = [0.0f32, 0.9f32, 0.0f32]
+    let hv = world.VisualSpec.default()
+    hv.kind = "capsule"
+    hv.size = [0.6f32, 1.8f32, 0.6f32]
+    hv.color = "#E04A2F"
+    hero.visual = .Some(move hv)
+    p.scene.entities.push(move cam)
+    p.scene.entities.push(move hero)
+    let terr = world.Terrain.default()
+    terr.form = .Void
+    terr.water = .Dry
+    p.game.terrain = .Some(move terr)
+    p
+}
+
+priv fn make_levels_stream_looks() -> StreamCellLooks {
+    let visuals = Vec.new<world.VisualSpec>()
+    let places = pe_codec.SortedMap.new<u32>()
+
+    let box_v = world.VisualSpec.default()
+    box_v.kind = "box"
+    box_v.size = [1.2f32, 1.2f32, 1.2f32]
+    box_v.color = "#A0703C"
+    let _ = places.insert(art.scene_mesh_key(box_v), 125u32)
+    visuals.push(move box_v)
+
+    let cyl_v = world.VisualSpec.default()
+    cyl_v.kind = "cylinder"
+    cyl_v.size = [2.0f32, 1.0f32, 2.0f32]
+    cyl_v.color = "#7A7F88"
+    let _ = places.insert(art.scene_mesh_key(cyl_v), 1u32)
+    visuals.push(move cyl_v)
+
+    // Fine sphere (segments: 64) >= 16 KiB -> receives its own pooled `.mesh` page!
+    let sph_v = world.VisualSpec.default()
+    sph_v.kind = "sphere"
+    sph_v.size = [1.5f32, 1.5f32, 1.5f32]
+    sph_v.segments = 64u32
+    sph_v.color = "#D8D2C4"
+    let _ = places.insert(art.scene_mesh_key(sph_v), 25u32)
+    visuals.push(move sph_v)
+
+    StreamCellLooks { visuals: move visuals, places: move places }
+}
+
+test "streamed shell cooks pillar sphere to own content-addressed mesh page and binds visuals.cells" {
+    let shell = make_stream_shell_project()
+    let looks = make_levels_stream_looks()
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let cooked = match (try cook_scene_streamed(shell, sources, move looks)) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("cook_scene_streamed failed", "${e}", ""); return }
+    }
+    assert cooked.faults.is_empty()
+
+    let .Some(scenery_bytes) = cooked.files.get_view("scenery.json") else {
+        assert false
+        return
+    }
+    let cat = match (try art.Catalogue.read(scenery_bytes.view_of())) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("Catalogue.read failed", "${e}", ""); return }
+    }
+
+    // Only shared `hero` is in `slots`; `camera` + `hero` in `labels` (no synthetic `cell~look~*`!).
+    assert cat.slots.len() == 1u64
+    for i in 0u64..cat.labels.len() {
+        assert !cat.labels[i].1.starts_with("cell~look~")
+    }
+    assert cat.cells.len() == 3u64
+
+    // Exactly one model (`sphere/64`) gets `page = Some(32)`.
+    let own_pages = Vec.new<(u64, u32)>()
+    for i in 0u64..cat.models.len() {
+        if cat.models[i].page is .Some(pg) {
+            own_pages.push((i, pg))
+        }
+    }
+    assert own_pages.len() == 1u64
+    let (paged_slot, paged_id) = own_pages[0u64]
+    assert paged_id == art.CLUSTER_FIRST_PAGE
+
+    // Page metadata & content-addressed file `scenery/{digest32}.mesh` (not foundation).
+    assert (try cat.scene.check_pages(false)).is_ok()
+    let .Some(pg_idx) = cat.scene.page_at(paged_id) else { assert false; return }
+    let fine = cat.scene.pages[pg_idx]
+    assert fine.name.len() == 32u64
+    assert !fine.name.starts_with("foundation")
+    assert fine.visual_vertices > 0u32 && fine.visual_indices > 0u32 && fine.visual_blocks > 0u32
+    let page_file = "scenery/${fine.name}.mesh"
+    let .Some(page_bytes) = cooked.files.get_view(page_file) else { assert false; return }
+    assert page_bytes.len() == fine.bytes
+
+    // Foundation decodes and passes `Catalogue.check_models`!
+    let .Some(found_bytes) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let base_geo = match (try art.Geometry.decode_for(cat.scene.pages[0u64], found_bytes.view_of(), false)) {
+        .Ok(g) => move g
+        .Err(e) => { std.test.assert_eq("foundation decode failed", "${e}", ""); return }
+    }
+    assert (try cat.check_models(base_geo.visuals, false)).is_ok()
+
+    // Per-model `.mesh` page decodes cleanly via `page_body` and passes `Model.check_page`!
+    let raw_copy = Vec.with_capacity<u8>(page_bytes.len())
+    raw_copy.push_bytes(page_bytes.view_of())
+    let body = match (try art.page_body(fine, move raw_copy, art.PageWish { kind: .Model, native: false })) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("page_body failed", "${e}", ""); return }
+    }
+    match move body {
+        .Model(card) => {
+            assert (try cat.models[paged_slot].check_page(card.stream, false)).is_ok()
+            assert card.stream.vertices.len() == cat.models[paged_slot].vertex_count.to_u64()
+        }
+        _ => assert false
+    }
+}
+
+test "Catalogue.bind_cells binds sorted cell models and halves posed places under joint limit" {
+    let c = art.Catalogue.new()
+    let m0 = art.Model.none()
+    m0.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [1.0f32; 3] })
+    // Give m0 a rig with 1000 joints so 2000 places exceeds CHECK_MAX_PALETTE (1,048,575)
+    let skin = world.RigSkin { joints: Vec.filled<u64>(1000u64, 0u64), inverse: Vec.filled<pe_math.Mat4>(1000u64, pe_math.Mat4.identity()) }
+    m0.rig.skins.push(move skin)
+    let m1 = art.Model.none()
+    m1.pieces.push(art.Piece { first: 3u32, count: 3u32, min: [0.0f32; 3], max: [1.0f32; 3] })
+    c.models.push(move m0)
+    c.models.push(move m1)
+    // Shared slot 1 + two trailing look slots [0, 1]
+    c.slots = [1u32, 0u32, 1u32]
+
+    let places = pe_codec.SortedMap.new<u32>()
+    let _ = places.insert("rigged", 2000u32)
+    let _ = places.insert("static_box", 0u32)
+    assert (try c.bind_cells(["rigged", "static_box"], places, false)).is_ok()
+    assert c.slots == [1u32]
+    assert c.cells.len() == 2u64
+    // Sorted lexicographically: "rigged" < "static_box"
+    assert c.cells[0u64].0 == "rigged"
+    assert c.cells[0u64].1.slot == 0u32
+    assert c.cells[0u64].1.places == 1000u32
+    assert c.cells[1u64].0 == "static_box"
+    assert c.cells[1u64].1.slot == 1u32
+    assert c.cells[1u64].1.places == 1u32
+}

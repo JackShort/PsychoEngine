@@ -162,6 +162,34 @@ test "invalid reuse restarts dense packing and clears tentative tags" {
     assert art.same_row(side.rows[0], other) && art.same_row(side.rows[1], a_plane())
 }
 
+test "sparse rotated planes retain all unmodified slots across separated updates and size changes" {
+    let side = PlaneRows.new()
+    let input = Vec.filled<art.BoxProxy>(2048u64, blank_box())
+    let source = [PlaneRow { index: k, row: a_plane() } for k in 0u64..2048u64]
+    let _ = side.prepare_with_prior(0u64, mut input.slice_mut(0u64, input.len()), 0u64, source.view_of(), .None)
+    let mirror = side.rows.clone()
+    source[10u64].row.min[3u64] = 9.0f32
+    source[2010u64].row.max[3u64] = 7.0f32
+    let _ = side.prepare_with_prior(0u64, mut input.slice_mut(0u64, input.len()), 0u64, source.view_of(), .None)
+    let news = [art.RowRange { from: 0u64, to: 20u64 }, art.RowRange { from: 2000u64, to: 2048u64 }]
+    side.compare(input.view_of(), .Some(news[..]))
+    assert side.renewed
+    let sent = 0u64
+    for r in side.changes {
+        if r.to <= r.from { continue }
+        assert r.to <= side.rows.len()
+        for i in r.from..r.to { mirror[i] = side.rows[i]; sent += 1u64 }
+    }
+    assert sent == 2u64
+    assert std.pod.vec_as_bytes<art.BoxProxy>(mirror) == std.pod.vec_as_bytes<art.BoxProxy>(side.rows)
+    let _ = side.prepare_with_prior(0u64, mut input.slice_mut(0u64, input.len()), 0u64, source.view_of(), .None)
+    side.compare(input.view_of(), .Some(news[..]))
+    assert !side.renewed && side.changes.is_empty()
+    let _ = side.prepare_with_prior(0u64, mut input.slice_mut(0u64, input.len()), 0u64, source.view_of()[0u64..2047u64], .None)
+    side.compare(input.view_of(), .None)
+    assert side.renewed && side.changes.is_empty()
+}
+
 test "upload comparison checks every word even when only its sign differs" {
     let side = PlaneRows.new()
     let input = [blank_box(); 64]

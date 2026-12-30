@@ -244,12 +244,18 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     c.sent = false
     c.overlap = false
     c.fraction = frame_bound(c.carry, 0.0, 1.0)
-    c.available = !request.stopping && !request.menu && !request.levels && !request.timeline &&
-        !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
-        !request.ended && request.play && request.speed == 1.0
     let live = c.live_elapsed(request)
     let seconds = c.settle(request, live)
     c.plan = request.plan(mut c.carry, seconds)
+    // A resident level may hand off due steps, never speculative ones.
+    // A full-speed replay already owns its recorded inputs. A frame that
+    // reaches the stop tick stays synchronous so it presents that exact tick.
+    let replay = request.levels && request.stopping && !request.input && request.stop_tick > request.tick &&
+        request.stop_tick - request.tick > c.plan.steps
+    let regular = !request.stopping && (!request.levels || request.input)
+    c.available = (regular || replay) && !request.menu && !request.timeline &&
+        !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
+        !request.ended && request.play && request.speed == 1.0
     c.levels = request.levels
     c.timeline = request.timeline
     c.menu = request.menu
@@ -699,6 +705,77 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     assert !c.available
     r.pulse = false
     r.stopping = true
+    c.begin(r)
+    assert !c.available
+}
+
+test "Recorded level steps can overlap a draw strictly before the replay stop" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 44u32, elapsed: 4.25 / 60.0, speed: 1.0, stopping: true, stop_tick: 49u32
+        hold: false, levels: true, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: false, pulse: false, live: false
+    }
+    c.begin(r)
+    assert c.available && c.reserve_batch() == 4u32
+    assert !c.plan.controls && !c.plan.predict && !c.plan.pipeline
+    c.commit(44u32, false, 0u32, false, 0u32)
+    c.sent = true
+    // Two ticks were accepted. Keep the remaining two and one new tick
+    // synchronous because this callback reaches the authored stop.
+    r.tick = 46u32
+    r.elapsed = 1.0 / 60.0
+    c.begin(r)
+    assert !c.available && c.plan.steps == 3u32 && c.carry == 3.25
+    assert c.input_tick(49u32, 0u32) == 0u32
+    c.commit(49u32, false, 3u32, false, 0u32)
+    assert c.carry == 0.25
+    r.tick = 49u32
+    c.begin(r)
+    assert !c.available && c.plan.steps == 0u32
+    r.stop_tick = 2u32
+    c.begin(r)
+    assert !c.available && c.plan.steps == 0u32
+    r.stop_tick = 90u32
+    r.speed = 0.5
+    c.begin(r)
+    assert !c.available
+    r.speed = 1.0
+    r.input = true
+    c.begin(r)
+    assert !c.available
+    r.input = false
+    r.levels = false
+    c.begin(r)
+    assert !c.available
+}
+
+test "A level handoff charges only its accepted prefix and never predicts through a transition" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 44u32, elapsed: 4.25 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: true, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: false, live: false
+    }
+    c.begin(r)
+    assert !c.plan.predict && c.available && c.reserve_batch() == 4u32
+    c.commit(44u32, false, 0u32, false, 0u32)
+    c.sent = true
+    // Two steps ran before the loader received a new request. The owner
+    // handles activation and explicitly discards the held interval.
+    r.tick = 46u32
+    r.elapsed = 0.0
+    c.begin(r)
+    assert c.carry == 2.25 && c.plan.steps == 2u32
+    c.commit(46u32, false, 0u32, true, 0u32)
+    assert c.carry == 0.0
+    r.input = false
+    c.begin(r)
+    assert !c.available
+    r.input = true
+    r.pulse = true
     c.begin(r)
     assert !c.available
 }

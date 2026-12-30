@@ -251,7 +251,7 @@ priv fn GjkSimplex.keep(mut s: GjkSimplex, weights: [f64; 4]) -> GjkVertex {
 }
 
 @deterministic
-priv fn GjkSimplex.nearest(mut s: GjkSimplex) -> Option<GjkVertex> {
+priv fn GjkSimplex.nearest(mut s: GjkSimplex, previous: GjkVertex) -> Option<GjkVertex> {
     let p: [pe_math.DVec3; 4] = [s.v[0u64].w, s.v[1u64].w, s.v[2u64].w, s.v[3u64].w]
     let weights: [f64; 4] = if s.n == 1u64 {
         [1.0, 0.0, 0.0, 0.0]
@@ -293,7 +293,17 @@ priv fn GjkSimplex.nearest(mut s: GjkSimplex) -> Option<GjkVertex> {
             let side = p[i].neg().dot(n)
             if std.f64.abs(apex) <= 1.0e-10 * size * n.length() || side * apex <= 0.0 {
                 enclosed = false
+                break
             }
+        }
+        if enclosed { return .None }
+        // A retained three-point simplex was already reduced to its
+        // nearest point in this order. That same triangle is face 3
+        // after the push. Test the other faces first, preserving ties.
+        for skip in 0u64..3u64 {
+            let i = faces[skip][0u64]
+            let j = faces[skip][1u64]
+            let k = faces[skip][2u64]
             let bary = nearest_on_triangle(p[i], p[j], p[k])
             let point = p[i].scale(bary[0u64]).add(p[j].scale(bary[1u64])).add(p[k].scale(bary[2u64]))
             let d2 = point.length_squared()
@@ -306,14 +316,19 @@ priv fn GjkSimplex.nearest(mut s: GjkSimplex) -> Option<GjkVertex> {
                 best_d2 = d2
             }
         }
-        if enclosed { return .None }
+        if previous.w.length_squared() < best_d2 { return .Some(previous) }
         best_w
     }
     .Some(s.keep(weights))
 }
 
+/// Only the first CCD sample supplies a nonnegative cast reach. In
+/// that mode either certified overlap or separation beyond reach can
+/// discard this cast. All manifold and shifted queries run unchanged.
 @deterministic
-priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3) -> Option<(GjkVertex, f64, pe_math.DVec3)> {
+priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3, cast_reach: f64 = -1.0) -> Option<(GjkVertex, f64, pe_math.DVec3)> {
+    let radii = a.radius + b.radius
+    let touch = radii + 0.5 * CAST_EPS
     let guess = a.center().add(shift).sub(b.center())
     if guess.length_squared() < 1.0e-24 { guess = pe_math.DVec3.unit_x() }
     let simplex = GjkSimplex.empty()
@@ -325,12 +340,17 @@ priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3) -> Option<(GjkVe
     for _ in 0u64..SUP_GJK_STEPS {
         let vv = near.w.length_squared()
         if vv <= 1.0e-28 * (1.0 + scale * scale) { return .None }
+        // A simplex point is a witness in the difference of the two
+        // cores. Its length bounds the true core distance from above.
+        if cast_reach >= 0.0 && vv <= touch * touch { return .None }
         let len = std.f64.sqrt(vv)
         let next = gjk_vertex(a, b, near.w.neg(), shift)
         scale = pe_math.f64_max(scale, next.w.length())
         let vw = near.w.dot(next.w)
         if vw / len > lower {
             lower = vw / len
+            // Projection on the support plane bounds it from below.
+            if cast_reach >= 0.0 && lower > radii + cast_reach + 2.0 * CAST_EPS { return .None }
             normal = dvec3_over(near.w, len)
         }
         let dup = false
@@ -341,7 +361,7 @@ priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3) -> Option<(GjkVe
             break
         }
         simplex.push(next)
-        let .Some(point) = simplex.nearest() else { return .None }
+        let .Some(point) = simplex.nearest(near) else { return .None }
         if point.w.length_squared() >= vv { break }
         near = point
     }
@@ -456,8 +476,12 @@ priv fn sup_climb(a: SupSolid, b: SupSolid, radii: f64, start: SupAxis) -> SupAx
 
 @deterministic
 priv fn sup_solve(a: SupSolid, b: SupSolid) -> SupAxis {
+    sup_after_gjk(a, b, gjk_run(a, b, pe_math.DVec3.zero()))
+}
+
+@deterministic
+priv fn sup_after_gjk(a: SupSolid, b: SupSolid, apart: Option<(GjkVertex, f64, pe_math.DVec3)>) -> SupAxis {
     let radii = a.radius + b.radius
-    let apart = gjk_run(a, b, pe_math.DVec3.zero())
     let use_apart = false
     let apart_near = GjkVertex.zero()
     let apart_n = pe_math.DVec3.zero()
@@ -773,6 +797,49 @@ priv fn sup_patch(a: SupSolid, b: SupSolid, axis: SupAxis, margin: f64, mut out:
     if out.len() == before && axis.gap <= margin {
         out.push(Contact { p: axis.pa.add(axis.pb).scale(0.5), n: n, gap: axis.gap })
     }
+}
+
+@deterministic
+priv fn cast_curve_origin(built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat) -> Option<pe_math.DVec3> {
+    if built is .Hulls { set } && set.hulls[piece].curve is .Some(f) {
+        return .Some(f.placed(q, p).c)
+    }
+    .None
+}
+
+@deterministic
+priv fn cast_solid(
+    shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, origin: pe_math.DVec3,
+) -> SupSolid {
+    match built {
+        .Hulls { set } => SupSolid.from_hull(set.hulls[piece], p, q, origin)
+        _ => SupSolid.from_prim(shape_primitive(shape, p, q), origin)
+    }
+}
+
+/// Only for the first sample of a moving, non-mesh convex cast. A cast
+/// starting in contact is ignored by cast_moving_one. The island still
+/// builds its usual contact manifold, and casts the other pieces.
+@deterministic
+fn first_piece_separation(
+    sa: Shape, ba: Built, ia: u64, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    sb: Shape, bb: Built, ib: u64, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    reach: f64,
+) -> Option<Contact> {
+    let origin = match cast_curve_origin(ba, ia, pa, qa) {
+        .Some(o) => o
+        .None => match cast_curve_origin(bb, ib, pb, qb) {
+            .Some(o) => o
+            .None => return .Some(piece_separation(sa, ba, ia, pa, qa, sb, bb, ib, pb, qb))
+        }
+    }
+    let a = cast_solid(sa, ba, ia, pa, qa, origin)
+    let b = cast_solid(sb, bb, ib, pb, qb, origin)
+    let apart = gjk_run(a, b, pe_math.DVec3.zero(), reach)
+    if apart is .None { return .None }
+    let axis = sup_after_gjk(a, b, apart)
+    if axis.gap <= CAST_EPS { return .None }
+    .Some(Contact { p: axis.pa.add(axis.pb).scale(0.5).add(origin), n: axis.n, gap: axis.gap })
 }
 
 @deterministic

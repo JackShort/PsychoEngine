@@ -28,17 +28,17 @@ test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
         }
     }
 
-    assert summary.total_plugins == 22u64
+    assert summary.total_plugins == 24u64
     assert summary.collisions == 0u64
     assert summary.total_commands == host.commands.len()
     assert summary.total_schemas == host.schemas.len()
     // Every single registered plugin command MUST be indexed in host.owners for MCP discovery!
     assert host.commands_names().len() == summary.total_commands
-    assert summary.total_commands == 267u64 // 257 + 10 pe-modeler commands (incl. scene.lint)
-    assert summary.total_schemas == 114u64
+    assert summary.total_commands == 271u64 // 267 stock + 2 pe-physics-debugger + 2 pe-insights
+    assert summary.total_schemas == 118u64 // 116 stock with audio.Zone and audio.Barrier + 2 diagnostic plugin default config schemas
 
-    // Spot-check commands across all 22 compiled plugins
-    let sample_cmds: [str; 22] = [
+    // Spot-check commands across all 24 compiled plugins (22 stock + 2 diagnostic CLI-only)
+    let sample_cmds: [str; 24] = [
         "ocean.describe",
         "atmosphere.describe",
         "vfx.describe",
@@ -61,16 +61,20 @@ test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
         "fluid.build",
         "scene.bake",
         "terrain.plan",
+        "physics.cvd.summary",
+        "insights.trace.summary",
     ]
-    for i in 0u64..22u64 {
+    for i in 0u64..24u64 {
         assert host.commands.contains(sample_cmds[i])
     }
     assert host.commands.contains("model.inspect")
     assert host.commands.contains("scene.lint")
+    assert host.commands.contains("physics.cvd.diff")
+    assert host.commands.contains("insights.trace.panel")
 
-    // Verify plugin summary JSON serializes cleanly and reports all 22 plugins
+    // Verify plugin summary JSON serializes cleanly and reports all 24 plugins
     let json = summary.to_json(false)
-    assert json.contains("\"totalPlugins\":22")
+    assert json.contains("\"totalPlugins\":24")
     assert json.contains("\"collisions\":0")
     assert json.contains("\"reservedSlots\":[]")
 }
@@ -222,14 +226,14 @@ test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
         }
         let bundle = StockPluginBundle.new(filter)
 
-        // Run full MCP self-test (initialize + tools/list verifying ALL 22 plugins / 267 cmds + live dispatches + Grant check)
+        // Run full MCP self-test (initialize + tools/list verifying ALL 24 plugins / 271 cmds + live dispatches + Grant check)
         let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
             .Ok(r) => r
             .Err(_) => { assert false; return }
         }
         assert report.contains("\"ok\":true")
-        assert report.contains("\"pluginsRegistered\":22")
-        assert report.contains("\"pluginCommandsRegistered\":267")
+        assert report.contains("\"pluginsRegistered\":24")
+        assert report.contains("\"pluginCommandsRegistered\":271")
         assert report.contains("\"allPluginCommandsExposed\":true")
         assert report.contains("\"missingCommands\":0")
         assert report.contains("\"model.inspect\"")
@@ -1426,4 +1430,389 @@ test "launch_with_signals_only_watches_signal_polling_subcommands" {
     assert !cli_uses_stop_signal_fd(["serve", "--http", "0"])
     assert !cli_uses_stop_signal_fd(["scene.patch", "{}"])
     assert !cli_uses_stop_signal_fd(["--version"])
+}
+
+// ---------------------------------------------------------------------------
+// Wave W14B: CLI Author-Only Registration of `pe-physics-debugger` & `pe-insights`
+// + Single `world.PhysicsFieldStore` Driving Destruction, Cloth, Fluids & VFX
+// ---------------------------------------------------------------------------
+
+test "w14b_physics_debugger_and_insights_cli_author_plugins_live_dispatch" {
+    provide { engine.Errands.Folderless } {
+        // 1. Target pruning & zero-leak guard: allowed ONLY on `.Pe`, rejected on `.Desktop` and `.Web`!
+        let diag_f = match PluginFilter.parse_csv("physics-debugger,insights", .Pe, true) {
+            .Ok(f) => f
+            .Err(_) => { assert false; return }
+        }
+        assert diag_f.count() == 2u64
+        assert diag_f.has(IDX_PHYSICS_DEBUGGER)
+        assert diag_f.has(IDX_INSIGHTS)
+        assert !diag_f.has(IDX_OCEAN)
+        assert PluginFilter.parse_csv("physics-debugger", .Desktop, false) is .Err(engine.EngineFault { code: "unsupported_plugin_target", .. })
+        assert PluginFilter.parse_csv("physics-debugger", .Web, false) is .Err(engine.EngineFault { code: "unsupported_plugin_target", .. })
+        assert PluginFilter.parse_csv("insights", .Desktop, false) is .Err(engine.EngineFault { code: "unsupported_plugin_target", .. })
+        assert PluginFilter.parse_csv("insights", .Web, false) is .Err(engine.EngineFault { code: "unsupported_plugin_target", .. })
+
+        let svc = engine.EngineService.local("/projects/pe-w14b-diag", engine.Project.blank("w14b-diag", "W14B Diag"))
+        let summary = match register_stock_plugins(mut svc.plugins, diag_f) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        assert summary.total_plugins == 2u64
+        assert summary.total_commands == 4u64
+        assert summary.collisions == 0u64
+
+        let bundle = StockPluginBundle.new(diag_f)
+        let .Ok(open_out) = svc.call("session.open", "{\"branch\":\"main\",\"grants\":[\"read\"]}") else {
+            assert false; return
+        }
+        let .Ok(open_v) = try std.json.Value.parse(open_out) else { assert false; return }
+        let sid = engine.j_opt_str(open_v, "session") ?? ""
+        assert !sid.is_empty()
+
+        // 2. Record two live `world.Physics` runs into `pe_physics_debugger.CvdRecorder` & dispatch CLI commands!
+        let terrain = world.Terrain.flat(0.0f32)
+        let phys_a = world.Physics.default()
+        let phys_b = world.Physics.default()
+        let body = world.Body.default()
+        body.kind = .Dynamic
+        body.shape = world.Shape.Sphere { radius: 0.5f32 }
+        assert phys_a.insert("ball", body, [2.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+        assert phys_b.insert("ball", body, [2.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+        assert phys_b.add_field(world.PhysicsField {
+            id: 1u32
+            enabled: true
+            lifetime_ticks: .None
+            layer_mask: 4294967295u32
+            shape: .Sphere { center: [0.0f32, 3.0f32, 0.0f32], radius: 10.0f32 }
+            falloff: .Constant
+            op: .RadialImpulse { magnitude: 15.0f32 }
+        }) is .Ok(())
+
+        let rec_a = pe_physics_debugger.CvdRecorder.new(30u32)
+        let rec_b = pe_physics_debugger.CvdRecorder.new(30u32)
+        for t in 1u32..=4u32 {
+            assert phys_a.step_at(terrain, -10.0f32, t) is .Ok(())
+            assert phys_b.step_at(terrain, -10.0f32, t) is .Ok(())
+            rec_a.record_frame(phys_a, t.to_u64(), [])
+            rec_b.record_frame(phys_b, t.to_u64(), [])
+        }
+        let b64_a = pe_codec.base64_encode(rec_a.encode().view_of())
+        let b64_b = pe_codec.base64_encode(rec_b.encode().view_of())
+
+        let sum_args = "{\"session\":\"${sid}\",\"stream_base64\":\"${b64_b}\"}"
+        let .Ok(sum_res) = svc.call_plugin<StockPluginBundle>(bundle, "physics.cvd.summary", sum_args) else {
+            assert false; return
+        }
+        assert sum_res.contains("\"frameCount\":4")
+        assert sum_res.contains("\"maxActiveFields\":1")
+
+        let diff_args = "{\"session\":\"${sid}\",\"a_base64\":\"${b64_a}\",\"b_base64\":\"${b64_b}\"}"
+        let .Ok(diff_res) = svc.call_plugin<StockPluginBundle>(bundle, "physics.cvd.diff", diff_args) else {
+            assert false; return
+        }
+        assert diff_res.contains("\"diverged\":true")
+        assert diff_res.contains("\"ball\"")
+
+        // 3. Export Chrome Trace JSON from `pe_insights.InsightsProfiler` & dispatch `insights.trace.*` commands!
+        let prof = pe_insights.InsightsProfiler.with_config(true, 16u64, 16.666666f32)
+        let f1 = pe_insights.InsightsFrame.new(1u64, 4.0f32, 3.0f32, 5.0f32, 120u32, 4u32, 1024u64)
+        f1.spans.push(pe_insights.FlameSpan.with_allocs("physics.step", "sim", 0u16, 0u64, 4000u64, 2u32, 512u64))
+        let _ = prof.record_frame(move f1)
+        let f2 = pe_insights.InsightsFrame.new(2u64, 14.0f32, 8.0f32, 9.0f32, 180u32, 12u32, 8192u64)
+        f2.spans.push(pe_insights.FlameSpan.with_allocs("vfx.advect", "vfx", 0u16, 1000u64, 12000u64, 10u32, 7168u64))
+        let _ = prof.record_frame(move f2)
+        let trace_str = pe_insights.export_trace_json(prof)
+
+        let ins_args = "{\"session\":\"${sid}\",\"trace_json\":${std.json.encode(trace_str)},\"top_hotspots\":4}"
+        let .Ok(ins_sum) = svc.call_plugin<StockPluginBundle>(bundle, "insights.trace.summary", ins_args) else {
+            assert false; return
+        }
+        assert ins_sum.contains("\"samples\":2")
+        assert ins_sum.contains("\"hitches\":1")
+
+        let .Ok(ins_panel) = svc.call_plugin<StockPluginBundle>(bundle, "insights.trace.panel", ins_args) else {
+            assert false; return
+        }
+        assert ins_panel.contains("\"flamegraph\"")
+        assert ins_panel.contains("\"hotspots\"")
+        assert ins_panel.contains("\"vfx.advect\"")
+    }
+}
+
+priv fn w14b_build_four_domain_project() -> world.Project needs { std.test.Asserts } {
+    // Prepare a real cloth cape record from ClothAuthorPlugin
+    let cap = pe_cloth.ClothAuthorPlugin {}
+    let cctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r0")
+    let .Ok(cr_str) = try pe_plugin.AuthorPlugin.execute_command(cap, mut cctx, "cloth.create", "{\"preset\":\"cape\"}") else {
+        assert false
+        return world.Project.new(world.Game.default("err", "Err"), world.SceneData.new("main"))
+    }
+    let .Ok(cr) = try std.json.Value.parse(cr_str) else {
+        assert false
+        return world.Project.new(world.Game.default("err", "Err"), world.SceneData.new("main"))
+    }
+
+    // Build a 4-domain project: Destruction + Cloth + Fluids (Shallow Water) + VFX (Sparks)!
+    let emitters = "[{\"id\":\"sparks\",\"capacity\":8,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[2.0,1.0,0.0]},\"init\":{\"life\":5.0,\"width\":0.1},\"update\":[],\"render\":[{\"type\":\"sprite\"}]}]"
+    let vfx_cfg = "{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"pf_sparks\",\"seed\":7,\"emitters\":${emitters}},\"instances\":[{}]}"
+
+    let game = world.Game.default("w14b_4dom", "W14B 4-Domain Fields")
+    let flat = world.Terrain.flat(0.0f32)
+    flat.water = .Dry
+    game.terrain = .Some(move flat)
+    game.play = .Some(world.Play.default())
+    let _ = game.plugin_configs.insert("destruction", "{\"looseBodies\":0}")
+    let _ = game.plugin_configs.insert("cloth", "{}")
+    let _ = game.plugin_configs.insert("vfx", move vfx_cfg)
+
+    let scene = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "Camera")
+    cam.transform.translation = [0.0f32, 8.0f32, 18.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.5f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    scene.entities.push(move cam)
+
+    // 1. Destruction breakable tower centered near [0, 0, 0]
+    let pieces = world.VisualSpec.default()
+    pieces.kind = "model"
+    pieces.asset = .Some("tower.broken")
+    let vis = world.VisualSpec.default()
+    vis.kind = "model"
+    vis.asset = .Some("tower")
+    vis.parts.push(move pieces)
+    let tower = world.Entity.new("tower0", "Tower0")
+    tower.transform.translation = [0.0f32, 0.0f32, 0.0f32]
+    tower.visual = .Some(move vis)
+    let _ = tower.plugin_data.insert("destruction.Breakable", "{\"model\":\"tower.broken\",\"collapse\":0.35}")
+    scene.entities.push(move tower)
+
+    // 2. Cloth cape at [0, 3, 0]
+    let cape = world.Entity.new("c_cape", "Cape")
+    cape.transform.translation = [0.0f32, 3.0f32, 0.0f32]
+    if cr.get_view("records") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let _ = cape.plugin_data.insert("cloth.${keys[i]}", std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    scene.entities.push(move cape)
+
+    // 3. Fluids shallow-water basin at [0, 0, 0]
+    let pool = world.Entity.new("pool", "Pool")
+    pool.transform.translation = [0.0f32, 0.0f32, 0.0f32]
+    let _ = pool.plugin_data.insert("fluids.Domain", "{\"region\":1,\"solver\":3,\"size\":[8,2,8],\"resolution\":[12,1,12],\"initialVolume\":12,\"terrain\":false}")
+    scene.entities.push(move pool)
+
+    let proj = world.Project.new(move game, move scene)
+    // Author a valid 2x3x2 breakable block tower using `pe_destruction.wreck_hull_around`!
+    let jb_parts = engine.JsonOut.with_capacity(512u64)
+    let jb_shells = engine.JsonOut.with_capacity(1024u64)
+    let jb_joins = engine.JsonOut.with_capacity(512u64)
+    jb_parts.push_byte(91u8)
+    jb_shells.push_byte(91u8)
+    jb_joins.push_byte(91u8)
+    let part_n: u64 = 0u64
+    let join_n: u64 = 0u64
+    let nx = 2i32; let ny = 3i32; let nz = 2i32
+    for k in 0i32..nz {
+        for j in 0i32..ny {
+            for i in 0i32..nx {
+                let at = i + nx * (j + ny * k)
+                let c = [(i.to_f32() - 0.5f32) * 1.2f32, 0.6f32 + j.to_f32() * 1.2f32, (k.to_f32() - 0.5f32) * 1.2f32]
+                let h = [0.6f32, 0.6f32, 0.6f32]
+                if part_n > 0u64 {
+                    jb_parts.push_byte(44u8)
+                    jb_shells.push_byte(44u8)
+                }
+                part_n += 1u64
+                jb_parts.push_byte(91u8)
+                for a in 0u64..3u64 { jb_parts.push_f64(c[a].to_f64()); jb_parts.push_byte(44u8) }
+                for a in 0u64..3u64 { jb_parts.push_f64(h[a].to_f64()); jb_parts.push_byte(44u8) }
+                jb_parts.push_f64(0.8f64); jb_parts.push_byte(44u8)
+                jb_parts.push_u64(if j == 0i32 { 1u64 } else { 0u64 })
+                jb_parts.push_byte(93u8)
+
+                let corners = Vec.with_capacity<[f32; 3]>(8u64)
+                for b in 0u64..8u64 {
+                    let sx = if (b & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sy = if ((b >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let sz = if ((b >> 2u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+                    corners.push([c[0u64] + h[0u64] * sx, c[1u64] + h[1u64] * sy, c[2u64] + h[2u64] * sz])
+                }
+                let sh = pe_destruction.wreck_hull_around(corners.view_of())
+                jb_shells.push_raw("[[")
+                for pi in 0u64..sh.points.len() {
+                    if pi > 0u64 { jb_shells.push_byte(44u8) }
+                    jb_shells.push_i64(sh.points[pi].to_i64())
+                }
+                jb_shells.push_raw("],[")
+                for ti in 0u64..sh.triangles.len() {
+                    if ti > 0u64 { jb_shells.push_byte(44u8) }
+                    jb_shells.push_u64(sh.triangles[ti].to_u64())
+                }
+                jb_shells.push_raw("]]")
+
+                if i + 1i32 < nx {
+                    if join_n > 0u64 { jb_joins.push_byte(44u8) }
+                    join_n += 1u64
+                    jb_joins.push_raw("[${at},${at + 1i32},2.5]")
+                }
+                if j + 1i32 < ny {
+                    if join_n > 0u64 { jb_joins.push_byte(44u8) }
+                    join_n += 1u64
+                    jb_joins.push_raw("[${at},${at + nx},2.5]")
+                }
+                if k + 1i32 < nz {
+                    if join_n > 0u64 { jb_joins.push_byte(44u8) }
+                    join_n += 1u64
+                    jb_joins.push_raw("[${at},${at + nx * ny},2.5]")
+                }
+            }
+        }
+    }
+    jb_parts.push_byte(93u8)
+    jb_shells.push_byte(93u8)
+    jb_joins.push_byte(93u8)
+    let blocks_json = "{\"breakable\":{\"version\":1,\"material\":\"concrete\",\"matter\":[2320,0.75,0.12,0.64],\"fit\":null,\"parts\":${jb_parts.into_str()},\"shells\":${jb_shells.into_str()},\"joins\":${jb_joins.into_str()},\"mounds\":[],\"rubble\":0.5}}"
+    let _ = proj.assets.insert("tower.broken", world.Asset {
+        digest: "0", format: "model", source: "assets/t", license: "own", author: "own",
+        distribute: false, bytes: 1u64, settings: move blocks_json, surface: .None,
+    })
+    let _ = proj.assets.insert("tower", world.Asset {
+        digest: "0", format: "model", source: "assets/t", license: "own", author: "own",
+        distribute: false, bytes: 1u64, settings: "", surface: .None,
+    })
+    proj
+}
+
+test "w14b_single_physics_field_store_drives_destruction_cloth_fluids_and_vfx_deterministically" {
+    let filter = match PluginFilter.parse_csv("destruction,cloth,fluids,vfx", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    let proj_base = w14b_build_four_domain_project()
+    let proj_dorm = proj_base.clone_project()
+    let proj_f1 = proj_base.clone_project()
+    let proj_f2 = proj_base.clone_project()
+
+    let .Ok(run_base) = world.Run.start_with(proj_base, "", world.StillModule.new(), PeWorldPluginSet.with_filter(filter), 31u32) else {
+        assert false; return
+    }
+    let .Ok(run_dorm) = world.Run.start_with(proj_dorm, "", world.StillModule.new(), PeWorldPluginSet.with_filter(filter), 31u32) else {
+        assert false; return
+    }
+    let .Ok(run_f1) = world.Run.start_with(proj_f1, "", world.StillModule.new(), PeWorldPluginSet.with_filter(filter), 31u32) else {
+        assert false; return
+    }
+    let .Ok(run_f2) = world.Run.start_with(proj_f2, "", world.StillModule.new(), PeWorldPluginSet.with_filter(filter), 31u32) else {
+        assert false; return
+    }
+
+    // Dormant run with disabled field must match baseline BIT-EXACT across all 4 domains!
+    assert run_dorm.state.play.physics.add_field(world.PhysicsField {
+        id: 1u32, enabled: false, lifetime_ticks: .None, layer_mask: 4294967295u32
+        shape: .Global, falloff: .Constant, op: .Strain { amount: 999.0f32 }
+    }) is .Ok(())
+    assert !run_dorm.state.play.physics.has_active_fields()
+
+    // Single shared `world.PhysicsFieldStore` driving ALL 4 domains simultaneously!
+    let shared_store = world.PhysicsFieldStore.empty()
+    assert shared_store.add(world.PhysicsField {
+        id: 10u32, enabled: true, lifetime_ticks: .None, layer_mask: 4294967295u32
+        shape: .Sphere { center: [0.0f32, 1.5f32, 0.0f32], radius: 8.0f32 }
+        falloff: .Linear, op: .Strain { amount: 95.0f32 }
+    }) is .Ok(())
+    assert shared_store.add(world.PhysicsField {
+        id: 11u32, enabled: true, lifetime_ticks: .None, layer_mask: 4294967295u32
+        shape: .Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Constant, op: .Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 24.0f32, centripetal_accel: 3.0f32 }
+    }) is .Ok(())
+    assert shared_store.add(world.PhysicsField {
+        id: 12u32, enabled: true, lifetime_ticks: .None, layer_mask: 4294967295u32
+        shape: .Global, falloff: .Constant
+        op: .DirectionalForce { force: [0.0f32, 0.0f32, 20.0f32] }
+    }) is .Ok(())
+
+    let shared_cow = std.Cow.new(move shared_store)
+    run_f1.state.play.physics.fields = .Some(shared_cow.clone())
+    run_f2.state.play.physics.fields = .Some(move shared_cow)
+
+    assert run_base.step_n(15u32) is .Ok(_)
+    assert run_dorm.step_n(15u32) is .Ok(_)
+    assert run_f1.step_n(15u32) is .Ok(_)
+    assert run_f2.step_n(15u32) is .Ok(_)
+
+    // 1. O(1) Dormancy: disabled field produces BIT-EXACT identical state in all 4 plugins
+    //    AND removing it restores bit-exact `run.digest()` parity with `run_base`!
+    assert !run_base.plugins.slots.is_empty() && !run_dorm.plugins.slots.is_empty() && !run_f1.plugins.slots.is_empty()
+    let sb = run_base.plugins.slots[0u64]
+    let sd = run_dorm.plugins.slots[0u64]
+    let sf = run_f1.plugins.slots[0u64]
+    if sb.destruction is .Some(d0) && sd.destruction is .Some(d1) {
+        std.test.assert_eq("dormant destruction == baseline", pe_plugin.PluginState.digest(d1.view()), pe_plugin.PluginState.digest(d0.view()))
+    } else { assert false }
+    if sb.cloth is .Some(c0) && sd.cloth is .Some(c1) {
+        std.test.assert_eq("dormant cloth == baseline", pe_plugin.PluginState.digest(c1.view()), pe_plugin.PluginState.digest(c0.view()))
+    } else { assert false }
+    if sb.fluids is .Some(fl0) && sd.fluids is .Some(fl1) {
+        std.test.assert_eq("dormant fluids == baseline", pe_plugin.PluginState.digest(fl1.view()), pe_plugin.PluginState.digest(fl0.view()))
+    } else { assert false }
+    if sb.vfx is .Some(v0) && sd.vfx is .Some(v1) {
+        std.test.assert_eq("dormant vfx == baseline", pe_plugin.PluginState.digest(v1.view()), pe_plugin.PluginState.digest(v0.view()))
+    } else { assert false }
+    assert run_dorm.remove_physics_field(1u32)
+    assert run_dorm.state.play.physics.fields is .None
+    std.test.assert_eq("4-domain dormant digest == baseline after remove", run_dorm.digest(), run_base.digest())
+    // 2. Determinism: two independent runs sharing the same PhysicsFieldStore match bit-exact!
+    std.test.assert_eq("4-domain active determinism", run_f1.digest(), run_f2.digest())
+    assert run_f1.digest() != run_base.digest()
+
+    // 3. Verify EVERY SINGLE ONE of the 4 domains actually responded to the shared PhysicsFieldStore!
+
+    // 3a. Destruction fractured `tower0`
+    let .Some(db) = sb.destruction else { assert false; return }
+    let .Some(df) = sf.destruction else { assert false; return }
+    let db_v = db.view()
+    let df_v = df.view()
+    assert pe_plugin.PluginState.digest(df_v) != pe_plugin.PluginState.digest(db_v)
+    assert df_v.game.wrecks.live.ids().len() > 0u64
+
+    // 3b. Cloth cape billowed in +Z
+    let .Some(cb) = sb.cloth else { assert false; return }
+    let .Some(cf) = sf.cloth else { assert false; return }
+    let cb_v = cb.view()
+    let cf_v = cf.view()
+    let .Some(sh_b) = cb_v.state.sheets.get_view("c_cape") else { assert false; return }
+    let .Some(sh_f) = cf_v.state.sheets.get_view("c_cape") else { assert false; return }
+    let zb: f32 = 0.0f32
+    let zf: f32 = 0.0f32
+    for i in 0u64..sh_b.x.len() {
+        zb += sh_b.x[i].z
+        zf += sh_f.x[i].z
+    }
+    assert zf > zb + 0.5f32
+
+    // 3c. Fluids shallow-water basin swirled with higher kinetic energy
+    let .Some(fb) = sb.fluids else { assert false; return }
+    let .Some(ff) = sf.fluids else { assert false; return }
+    let fb_v = fb.view()
+    let ff_v = ff.view()
+    assert pe_plugin.PluginState.digest(ff_v) != pe_plugin.PluginState.digest(fb_v)
+    let ke_b: f32 = 0.0f32
+    let ke_f: f32 = 0.0f32
+    let reg_b = fb_v.fluids.regions[0u64]
+    let reg_f = ff_v.fluids.regions[0u64]
+    for i in 0u64..reg_b.cells.len() {
+        let vb = reg_b.cells[i].v
+        let vf = reg_f.cells[i].v
+        ke_b += std.f32.sqrt(vb[0u64] * vb[0u64] + vb[1u64] * vb[1u64] + vb[2u64] * vb[2u64])
+        ke_f += std.f32.sqrt(vf[0u64] * vf[0u64] + vf[1u64] * vf[1u64] + vf[2u64] * vf[2u64])
+    }
+    assert ke_f > ke_b + 5.0f32
+
+    // 3d. VFX sparks advected by the vortex + directional force
+    let .Some(vb) = sb.vfx else { assert false; return }
+    let .Some(vf) = sf.vfx else { assert false; return }
+    let vb_v = vb.view()
+    let vf_v = vf.view()
+    assert pe_plugin.PluginState.digest(vf_v) != pe_plugin.PluginState.digest(vb_v)
 }

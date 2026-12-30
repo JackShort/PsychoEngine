@@ -1,0 +1,945 @@
+/// Comprehensive Wave W14-1 verification suite for `plugins/character-animation`:
+/// 1. Motion Warping: millimeter-exact landing on static & dynamic moving targets,
+///    curve velocity preservation, multi-window vault chain (Approach -> VaultPeak -> VaultLand),
+///    all 4 WarpModes, speed/stretch bounds, `ignore_y_axis`, and `shift_frame` invariance.
+/// 2. Pose Warping: Orientation Warping (cardinal spine/pelvis distribution + anti-crossing IK),
+///    Stride Warping (0.5x slow walk & 1.5x sprint with cosine-law hip sag & zero leg over-extension),
+///    Slope Warping (30 deg uphill/downhill foot height + ankle normal alignment + spring damping).
+/// 3. Control Rig Graph & Multi-Effector Full-Body PBIK: all 7 nodes (`TwoBoneIk`, `AimConstraint`,
+///    `LookAt`, `ParentSpaceConstraint`, `SpringBone`, `TwistDistribution`, `FullBodyPbik` reaching
+///    overhead while pinning BOTH feet within `< 1 mm` with spine pull-through & zero bone stretch).
+/// 4. Bit-exact `PluginState` snapshot/rollback roundtrip, CoW isolation, `SimPlugin.carry`,
+///    52-method count lock, and strictly **0 dormant heap allocations across 60 ticks on 1,000 unopted actors**.
+namespace pe_animation
+
+@derive(Copy)
+priv struct W14NoServices {}
+impl world.PluginServices for W14NoServices {}
+
+/// Builds a smooth bell-shaped lunge root-motion curve (`u in [0, 1]`, distance `dist` along `+Z`).
+priv fn w14_make_bell_lunge_curve(dist: f32, steps: u64) -> RootMotionCurve {
+    let samples = Vec.with_capacity<RootMotionSample>(steps + 1u64)
+    for i in 0u64..=steps {
+        let u = i.to_f32() / steps.to_f32()
+        // Smoothstep S-curve -> bell-shaped derivative `6u(1-u)` (0 at start/end, peak at u=0.5)
+        let s = u * u * (3.0f32 - 2.0f32 * u)
+        samples.push(RootMotionSample {
+            time_norm: u
+            pos: [0.0f32, 0.0f32, dist * s]
+            rot: IDENTITY
+        })
+    }
+    RootMotionCurve.new(move samples)
+}
+
+/// Builds a 3-phase vault root-motion curve:
+/// - `[0.00, 0.35]` approach to `(0, 0, 1.0)`
+/// - `[0.35, 0.65]` vault climb to peak `(0, 1.0, 2.0)`
+/// - `[0.65, 1.00]` landing descent to `(0, 0, 3.0)`
+priv fn w14_make_vault_curve() -> RootMotionCurve {
+    let samples = Vec.with_capacity<RootMotionSample>(61u64)
+    for i in 0u64..=60u64 {
+        let u = i.to_f32() / 60.0f32
+        let pos: [f32; 3] = if u <= 0.35f32 {
+            let a = u / 0.35f32
+            [0.0f32, 0.0f32, 1.0f32 * a]
+        } else if u <= 0.65f32 {
+            let a = (u - 0.35f32) / 0.30f32
+            [0.0f32, 1.0f32 * pe_math.libm_sin_f32(a * FRAC_PI_2_F32), 1.0f32 + 1.0f32 * a]
+        } else {
+            let a = (u - 0.65f32) / 0.35f32
+            [0.0f32, 1.0f32 * pe_math.libm_cos_f32(a * FRAC_PI_2_F32), 2.0f32 + 1.0f32 * a]
+        }
+        samples.push(RootMotionSample { time_norm: u, pos, rot: IDENTITY })
+    }
+    RootMotionCurve.new(move samples)
+}
+
+/// Builds a humanoid mid-stride locomotion pose (`l_foot` forward `+half_stride`, `r_foot` back `-half_stride`).
+priv fn w14_make_stride_pose(h: view RigHierarchy, half_stride: f32) -> RigPose {
+    let pose = RigPose.from_rest(h)
+    let parents = h.parents.view_of()
+    // Slight natural knee flexion & symmetric stride separation along +Z/-Z
+    let l_target: [f32; 3] = [-0.10f32, 0.05f32, half_stride]
+    let r_target: [f32; 3] = [0.10f32, 0.05f32, -half_stride]
+    // Slightly lower pelvis so stride pose starts within comfortable natural flexion
+    pose.local_pos[0u64][1u64] = 0.89f32
+    pose.recompute_fk(parents)
+    let _ = solve_two_bone_ik_on_pose(parents, mut pose, 16u64, 17u64, 18u64, l_target, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+    let _ = solve_two_bone_ik_on_pose(parents, mut pose, 19u64, 20u64, 21u64, r_target, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+    pose
+}
+
+// ============================================================================
+// TEST 1: Motion Warping (Static, Moving Entity, Multi-Window Vault & Modes)
+// ============================================================================
+
+test "W14-1: Motion Warping millimeter-exact static, moving entity & multi-window vault chain" {
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+
+    // 1A. Static target (`SkewTranslationAndRotation`) with bell-shaped lunge curve
+    let tr_static = MotionWarpTrack.new(ZERO_V3, IDENTITY, 1.0f32)
+    tr_static.curve = .Some(w14_make_bell_lunge_curve(2.0f32, 60u64))
+    let target_pos: [f32; 3] = [2.45f32, 0.0f32, 3.80f32]
+    let target_rot = axis_angle_quat(UP, FRAC_PI_2_F32)
+    tr_static.add_or_update_target(WarpTarget.new(
+        "StrikePoint", target_pos, target_rot, 0.0f32, 1.0f32, .SkewTranslationAndRotation,
+    ))
+
+    let step_speeds = Vec.with_capacity<f32>(60u64)
+    for t in 1u32..=60u32 {
+        let out = tr_static.step_curve_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, poses,
+        )
+        assert out.active && out.active_target == "StrikePoint"
+        step_speeds.push(length3(out.warped_delta_pos))
+    }
+    // Millimeter-exact landing (< 0.5 mm) & exact rotation alignment (< 0.001 rad)!
+    let pos_err = length3(sub3(tr_static.current_pos, target_pos))
+    let rot_err = quat_angle(qmul(target_rot, qinv(tr_static.current_rot)))
+    assert pos_err < 0.0005f32
+    assert rot_err < 0.001f32
+    // Verify bell-shaped velocity curve preserved (mid-clip speed >> start/end speed!)
+    assert step_speeds[30u64] > step_speeds[2u64] * 3.0f32
+    assert step_speeds[30u64] > step_speeds[57u64] * 3.0f32
+
+    // 1B. Dynamic moving target (`follow_entity` + local `socket_offset`)
+    let tr_move = MotionWarpTrack.new(ZERO_V3, IDENTITY, 0.75f32) // 45 ticks @ 60 Hz
+    tr_move.curve = .Some(w14_make_bell_lunge_curve(1.8f32, 45u64))
+    let sock_off: [f32; 3] = [0.0f32, 0.0f32, -0.65f32] // land 0.65 m in front of moving enemy
+    let follow_tgt = WarpTarget.following(
+        "EnemyFinisher", "enemy_boss", sock_off, IDENTITY, 0.0f32, 1.0f32, .SkewTranslationAndRotation,
+    )
+    tr_move.add_or_update_target(move follow_tgt)
+
+    let enemy_rot = axis_angle_quat(UP, 0.35f32)
+    let final_expected_pos = ZERO_V3
+    let max_step_jump = 0.0f32
+    for t in 1u32..=45u32 {
+        // Enemy runs smoothly across arena during the attack!
+        let epos: [f32; 3] = [1.5f32 + 0.025f32 * t.to_f32(), 0.0f32, 2.5f32 + 0.015f32 * t.to_f32()]
+        let epres = AnimPresentation.at(epos)
+        epres.rotation = enemy_rot
+        let _ = poses.insert("enemy_boss", move epres)
+        let e_actor = ActorPose.from_arrays(epos, enemy_rot, [1.0f32, 1.0f32, 1.0f32])
+        final_expected_pos = e_actor.world_point(sock_off)
+
+        let out = tr_move.step_curve_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, poses,
+        )
+        let jump = length3(out.warped_delta_pos)
+        if jump > max_step_jump { max_step_jump = jump }
+    }
+    let moving_err = length3(sub3(tr_move.current_pos, final_expected_pos))
+    let moving_rot_err = quat_angle(qmul(enemy_rot, qinv(tr_move.current_rot)))
+    assert moving_err < 0.0005f32
+    assert moving_rot_err < 0.001f32
+    assert max_step_jump < 0.25f32 // smooth tracking, no teleport snap!
+
+    // 1C. Multi-window vault chain (Approach -> VaultPeak -> VaultLand in ONE clip!)
+    let tr_vault = MotionWarpTrack.new(ZERO_V3, IDENTITY, 1.0f32)
+    tr_vault.curve = .Some(w14_make_vault_curve())
+    let p_approach: [f32; 3] = [0.20f32, 0.0f32, 1.25f32]
+    let p_peak: [f32; 3] = [0.55f32, 1.35f32, 2.40f32]
+    let p_land: [f32; 3] = [0.90f32, 0.0f32, 3.85f32]
+    let r_land = axis_angle_quat(UP, 0.7853982f32) // 45 deg
+    tr_vault.add_or_update_target(WarpTarget.new("Approach", p_approach, IDENTITY, 0.0f32, 0.35f32, .SkewTranslation))
+    tr_vault.add_or_update_target(WarpTarget.new("VaultPeak", p_peak, IDENTITY, 0.35f32, 0.65f32, .SkewTranslation))
+    tr_vault.add_or_update_target(WarpTarget.new("VaultLand", p_land, r_land, 0.65f32, 1.0f32, .SkewTranslationAndRotation))
+
+    let err_at_approach = 999.0f32
+    let err_at_peak = 999.0f32
+    for t in 1u32..=60u32 {
+        let _ = tr_vault.step_curve_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, poses,
+        )
+        let d_app = length3(sub3(tr_vault.current_pos, p_approach))
+        if d_app < err_at_approach { err_at_approach = d_app }
+        let d_pk = length3(sub3(tr_vault.current_pos, p_peak))
+        if d_pk < err_at_peak { err_at_peak = d_pk }
+    }
+    assert err_at_approach < 0.001f32
+    assert err_at_peak < 0.001f32
+    assert length3(sub3(tr_vault.current_pos, p_land)) < 0.0005f32
+    assert quat_angle(qmul(r_land, qinv(tr_vault.current_rot))) < 0.001f32
+
+    // 1D. ScaleRootMotion, FixedWindow, speed clamp, ignore_y_axis & floating-origin shift_frame
+    let tr_scale = MotionWarpTrack.new(ZERO_V3, IDENTITY, 0.5f32)
+    tr_scale.curve = .Some(w14_make_bell_lunge_curve(1.0f32, 30u64))
+    let t_sc = WarpTarget.new("ScaleGoal", [1.2f32, 0.4f32, 2.6f32], IDENTITY, 0.0f32, 1.0f32, .ScaleRootMotion)
+    t_sc.ignore_y_axis = true
+    tr_scale.add_or_update_target(move t_sc)
+    for t in 1u32..=30u32 {
+        let _ = tr_scale.step_curve_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, poses,
+        )
+    }
+    assert std.f32.abs(tr_scale.current_pos[0u64] - 1.2f32) < 0.001f32
+    assert std.f32.abs(tr_scale.current_pos[1u64] - 0.0f32) < 1.0e-5f32 // ignore_y_axis kept Y == 0!
+    assert std.f32.abs(tr_scale.current_pos[2u64] - 2.6f32) < 0.001f32
+
+    // FixedWindow works with NO root-motion curve + clamped max_speed triggers cleanly
+    let clamp_out = solve_motion_warp(MotionWarpInput {
+        cur_pos: ZERO_V3, cur_rot: IDENTITY,
+        raw_delta_pos: ZERO_V3, raw_delta_rot: IDENTITY,
+        remaining_anim_pos: ZERO_V3, remaining_anim_rot: IDENTITY,
+        target_pos: [0.0f32, 0.0f32, 5.0f32], target_rot: IDENTITY,
+        window_progress: 0.9f32, window_next_progress: 1.0f32, dt: DT_60HZ,
+        mode: .FixedWindow, rotation_type: .Facing,
+        warp_translation: true, warp_rotation: true, ignore_y_axis: false,
+        min_stretch: 0.0f32, max_stretch: 0.0f32, max_speed: 6.0f32, max_angular_speed: 0.0f32,
+    })
+    assert clamp_out.clamped_speed
+    assert std.f32.abs(length3(clamp_out.warped_delta_pos) - 6.0f32 * DT_60HZ) < 1.0e-4f32
+
+    // Floating-origin shift_frame rebases world positions identically
+    let before_p = tr_vault.current_pos
+    let delta_shift: [f32; 3] = [500.0f32, -12.0f32, -300.0f32]
+    tr_vault.shift_frame(delta_shift)
+    assert length3(sub3(tr_vault.current_pos, add3(before_p, delta_shift))) < 1.0e-4f32
+}
+
+// ============================================================================
+// TEST 2: Pose Warping (Orientation, Stride 0.5x/1.5x Hip Sag, 30-deg Slope)
+// ============================================================================
+
+test "W14-1: Pose Warping Orientation, Stride (0.5x & 1.5x hip sag) & 30-deg Slope Warping" {
+    let h = RigHierarchy.humanoid_22()
+    let parents = h.parents.view_of()
+
+    // 2A. Orientation Warping: cardinal selection + spine/pelvis counter-distribution + anti-crossing
+    let (c_fwd, r_fwd) = select_cardinal_direction(0.5235988f32, false) // +30 deg
+    assert c_fwd is .Forward && std.f32.abs(r_fwd - 0.5235988f32) < 1.0e-4f32
+    let (c_right, r_right) = select_cardinal_direction(1.7453293f32, false) // +100 deg -> Right +10 deg
+    assert c_right is .Right && std.f32.abs(r_right - 0.1745329f32) < 1.0e-3f32
+    let (c_fr8, r_fr8) = select_cardinal_direction(0.8726646f32, true) // +50 deg -> 8-way ForwardRight +5 deg
+    assert c_fr8 is .ForwardRight && std.f32.abs(r_fr8 - 0.0872665f32) < 1.0e-3f32
+
+    let o_cfg = OrientationWarpConfig.humanoid_22()
+    let o_st = OrientationWarpState.default()
+    let o_pose = w14_make_stride_pose(h, 0.28f32)
+    let angle_35 = 35.0f32 * PI_F32 / 180.0f32
+    let o_out = solve_orientation_warping(parents, o_cfg, mut o_st, mut o_pose, angle_35, true, 0.0f32)
+    assert std.f32.abs(o_out.applied_pelvis_yaw_rad - angle_35) < 1.0e-4f32
+    assert std.f32.abs(o_out.applied_spine_counter_yaw_rad + angle_35) < 1.0e-4f32
+    // Top spine (chest) stays facing aim direction (0 deg) while pelvis rotated +35 deg!
+    assert std.f32.abs(o_out.top_spine_world_yaw_rad) < 1.0e-3f32
+    assert std.f32.abs(yaw_from_quat(o_pose.global_rot[0u64]) - angle_35) < 1.0e-3f32
+    // Each of the 3 spine bones took 1/3 of counter-rotation
+    assert std.f32.abs(yaw_from_quat(o_pose.local_rot[1u64]) + angle_35 / 3.0f32) < 1.0e-3f32
+    assert std.f32.abs(yaw_from_quat(o_pose.local_rot[2u64]) + angle_35 / 3.0f32) < 1.0e-3f32
+    assert std.f32.abs(yaw_from_quat(o_pose.local_rot[3u64]) + angle_35 / 3.0f32) < 1.0e-3f32
+    // Feet stay separated (never crossed-legged)
+    assert o_out.foot_separation >= o_cfg.min_foot_separation - 1.0e-3f32
+
+    // 2B. Stride Warping: 0.5x slow walk & 1.5x sprint with cosine-law hip sag & zero over-extension
+    let s_cfg = StrideWarpConfig.humanoid_22()
+
+    // 0.5x slow walk
+    let s_st_slow = StrideWarpState.default()
+    let pose_slow = w14_make_stride_pose(h, 0.30f32)
+    let out_slow = solve_stride_warping(parents, s_cfg, mut s_st_slow, mut pose_slow, 0.75f32, 1.50f32, FORWARD, 0.0f32)
+    assert std.f32.abs(out_slow.applied_stride_scale - 0.50f32) < 1.0e-4f32
+    assert out_slow.stride_span_after < out_slow.stride_span_before * 0.72f32
+    assert out_slow.max_leg_extension_ratio <= 0.996f32
+
+    // 1.5x sprint (must expand stride AND drop pelvis via cosine law `sqrt(L^2 - (s/2)^2)` with zero over-extension!)
+    let s_st_fast = StrideWarpState.default()
+    let pose_fast = w14_make_stride_pose(h, 0.32f32)
+    let pelvis_y_before = pose_fast.global_pos[0u64][1u64]
+    let out_fast = solve_stride_warping(parents, s_cfg, mut s_st_fast, mut pose_fast, 2.25f32, 1.50f32, FORWARD, 0.0f32)
+    assert std.f32.abs(out_fast.applied_stride_scale - 1.50f32) < 1.0e-4f32
+    assert out_fast.stride_span_after > out_fast.stride_span_before * 1.35f32
+    assert out_fast.pelvis_drop > 0.03f32
+    assert pose_fast.global_pos[0u64][1u64] < pelvis_y_before - 0.03f32
+    assert out_fast.max_leg_extension_ratio <= 0.996f32
+
+    // Extreme speed clamping ([0.35, 1.85]) still guarantees zero leg over-extension!
+    let s_st_ext = StrideWarpState.default()
+    let pose_ext = w14_make_stride_pose(h, 0.35f32)
+    let out_ext = solve_stride_warping(parents, s_cfg, mut s_st_ext, mut pose_ext, 10.0f32, 1.5f32, FORWARD, 0.0f32)
+    assert std.f32.abs(out_ext.applied_stride_scale - 1.85f32) < 1.0e-4f32
+    assert out_ext.max_leg_extension_ratio <= 0.996f32
+
+    // 2C. Slope Warping: 30 deg uphill & downhill foot height + ankle normal alignment + damped spring
+    let sl_cfg = SlopeWarpConfig.humanoid_22()
+    let sl_st = SlopeWarpState.default()
+    let pose_up = w14_make_stride_pose(h, 0.30f32)
+    let l_y0 = pose_up.global_pos[18u64][1u64]
+    let r_y0 = pose_up.global_pos[21u64][1u64]
+    // 30-deg uphill slope along +Z: height(z) = z * tan(30 deg) = z * 0.57735, normal = (0, cos30, -sin30)
+    let slope_rad = 30.0f32 * PI_F32 / 180.0f32
+    let (s30, c30) = pe_math.libm_sin_cos_f32(slope_rad)
+    let slope_n: [f32; 3] = [0.0f32, c30, -s30]
+    let dy_front = 0.30f32 * (s30 / c30) // +0.1732 m
+    let dy_back = -0.30f32 * (s30 / c30) // -0.1732 m
+    let samples_up: [FootGroundSample; 2] = [
+        FootGroundSample { hit: true, ground_y: dy_front, normal: slope_n, stance_weight: 1.0f32 },
+        FootGroundSample { hit: true, ground_y: dy_back, normal: slope_n, stance_weight: 1.0f32 },
+    ]
+    let sl_out = solve_slope_warping(parents, sl_cfg, mut sl_st, mut pose_up, 0.0f32, slope_n, samples_up, 0.0f32)
+    // Pelvis drops to lowest (downhill) foot so rear leg never floats!
+    assert sl_out.pelvis_offset_y < -0.15f32
+    // Front (uphill) foot lifted by +dy_front, rear (downhill) foot lowered by dy_back!
+    assert std.f32.abs((pose_up.global_pos[18u64][1u64] - l_y0) - dy_front) < 0.005f32
+    assert std.f32.abs((pose_up.global_pos[21u64][1u64] - r_y0) - dy_back) < 0.005f32
+    // Both ankles' up-vectors match the 30-degree slope normal!
+    assert dot3(sl_out.foot_aligned_up[0u64], slope_n) > 0.999f32
+    assert dot3(sl_out.foot_aligned_up[1u64], slope_n) > 0.999f32
+    // Pelvis tilted cleanly into the slope
+    assert quat_angle(sl_out.pelvis_tilt) > 0.20f32
+
+    // Verify critically-damped spring transition from flat -> 30-deg downhill over 30 ticks @ 60 Hz
+    let sl_st_spring = SlopeWarpState.default()
+    let flat_samps: [FootGroundSample; 2] = [FootGroundSample.flat(0.0f32), FootGroundSample.flat(0.0f32)]
+    let p_init = w14_make_stride_pose(h, 0.30f32)
+    let _ = solve_slope_warping(parents, sl_cfg, mut sl_st_spring, mut p_init, 0.0f32, UP, flat_samps, DT_60HZ)
+    let down_n: [f32; 3] = [0.0f32, c30, s30]
+    let samples_dn: [FootGroundSample; 2] = [
+        FootGroundSample { hit: true, ground_y: dy_back, normal: down_n, stance_weight: 1.0f32 },
+        FootGroundSample { hit: true, ground_y: dy_front, normal: down_n, stance_weight: 1.0f32 },
+    ]
+    let last_dn_dot = 0.0f32
+    for _ in 0u32..36u32 {
+        let p_step = w14_make_stride_pose(h, 0.30f32)
+        let o_step = solve_slope_warping(parents, sl_cfg, mut sl_st_spring, mut p_step, 0.0f32, down_n, samples_dn, DT_60HZ)
+        last_dn_dot = dot3(o_step.foot_aligned_up[0u64], down_n)
+    }
+    assert last_dn_dot > 0.995f32
+}
+
+// ============================================================================
+// TEST 3: Control Rig Graph (All 7 Nodes + Multi-Effector Full-Body PBIK)
+// ============================================================================
+
+test "W14-1: Control Rig Graph (TwoBoneIk, Aim, LookAt, ParentSpace, SpringBone, Twist, Multi-Effector FullBodyPbik)" {
+    let h = RigHierarchy.humanoid_22()
+    let h_stack = h.clone_hierarchy()
+    let pony_base = h_stack.add_bone("ponytail_base", 5i32, [0.0f32, 0.0f32, -0.10f32], IDENTITY)
+    let pony_tip = h_stack.add_bone("ponytail_tip", pony_base.to_i32(), [0.0f32, -0.22f32, -0.05f32], IDENTITY)
+    let parents_s = h_stack.parents.view_of()
+
+    // 3A. Composed Control Rig stack: TwoBoneIk + AimConstraint + LookAt + TwistDistribution + SpringBone
+    let g_stack = ControlRigGraph.new("hero_rig_stack", h_stack.clone_hierarchy())
+
+    // Left arm 2-bone IK reaching target
+    let l_hand_goal: [f32; 3] = [-0.42f32, 1.52f32, 0.36f32]
+    g_stack.add_node(.TwoBoneIk {
+        node: TwoBoneIkNode {
+            root_bone: 7u32, mid_bone: 8u32, end_bone: 9u32,
+            target_pos: l_hand_goal, target_rot: IDENTITY,
+            pole_vector: [0.0f32, -0.3f32, -1.0f32], use_pole_world_pos: false,
+            weight: 1.0f32, rot_weight: 0.0f32, allow_stretch: false, max_stretch: 1.0f32,
+        }
+    })
+    // AimConstraint on neck (bone 4) aiming +Z toward (1.2, 1.9, 2.0)
+    let aim_target: [f32; 3] = [1.2f32, 1.9f32, 2.0f32]
+    g_stack.add_node(.AimConstraint {
+        node: AimConstraintNode {
+            bone: 4u32, aim_axis: FORWARD, up_axis: UP,
+            target_pos: aim_target, world_up: UP, weight: 1.0f32, max_angle_rad: PI_F32,
+        }
+    })
+    // LookAt on head clamped to 50 deg yaw even when target is directly behind head!
+    g_stack.add_node(.LookAt {
+        node: LookAtNode {
+            bone: 5u32, forward_axis: FORWARD, up_axis: UP,
+            target_pos: [0.0f32, 1.72f32, -4.0f32], weight: 1.0f32,
+            max_yaw_rad: 50.0f32 * PI_F32 / 180.0f32, max_pitch_rad: 35.0f32 * PI_F32 / 180.0f32,
+            clamp_cone_rad: 55.0f32 * PI_F32 / 180.0f32,
+        }
+    })
+    // TwistDistribution on right forearm twist bone (50% of r_hand X-axis twist)
+    g_stack.add_node(.TwistDistribution {
+        node: TwistDistributionNode {
+            source_bone: 14u32, reference_bone: 13u32,
+            twist_axis: [1.0f32, 0.0f32, 0.0f32],
+            twist_bones: [15u32], twist_weights: [0.5f32],
+        }
+    })
+    // SpringBone secondary motion on ponytail_tip (slot 0) under gravity + wind
+    g_stack.add_node(.SpringBone {
+        node: SpringBoneNode {
+            bone: pony_tip, stiffness: 120.0f32, damping: 8.0f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32], wind: [0.0f32, 0.0f32, 6.0f32],
+            max_displacement: 0.25f32, limit_cone_rad: 0.6f32, weight: 1.0f32, state_slot: 0u32,
+        }
+    })
+
+    let st_stack = ControlRigRuntimeState.for_graph(g_stack)
+    let pose_s = RigPose.from_rest(h_stack)
+    // Pre-twist right hand by 120 degrees around +X
+    let twist_120 = 120.0f32 * PI_F32 / 180.0f32
+    pose_s.local_rot[14u64] = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], twist_120)
+    pose_s.recompute_fk(parents_s)
+
+    for _ in 0u32..20u32 {
+        let p_run = pose_s.clone_pose()
+        g_stack.evaluate(mut st_stack, mut p_run, DT_60HZ)
+        st_stack.solved_pose = move p_run
+    }
+
+    // Verify TwoBoneIk accuracy on left hand (< 0.5 mm)
+    assert length3(sub3(st_stack.solved_pose.global_pos[9u64], l_hand_goal)) < 0.0005f32
+    // Verify AimConstraint on neck (bone 4) points directly at aim_target!
+    let neck_fwd = rot3(st_stack.solved_pose.global_rot[4u64], FORWARD)
+    let dir_to_aim = normalized3(sub3(aim_target, st_stack.solved_pose.global_pos[4u64]), FORWARD)
+    assert dot3(neck_fwd, dir_to_aim) > 0.999f32
+    // Verify LookAt clamped behind-the-back target (head local angle stays <= 56 deg!)
+    assert quat_angle(st_stack.solved_pose.local_rot[5u64]) <= (56.0f32 * PI_F32 / 180.0f32)
+    // Verify TwistDistribution distributed exactly 50% (60 deg) onto `r_forearm_twist` (bone 15)!
+    let (_, _, tw_ang) = decompose_swing_twist(st_stack.solved_pose.local_rot[15u64], [1.0f32, 0.0f32, 0.0f32])
+    assert std.f32.abs(tw_ang - 0.5f32 * twist_120) < 0.005f32
+    // Verify SpringBone initialized & displaced cleanly under gravity+wind while preserving segment length!
+    assert st_stack.spring_initialized[0u64]
+    let pony_base_pos = st_stack.solved_pose.global_pos[pony_base.to_u64()]
+    let pony_tip_pos = st_stack.solved_pose.global_pos[pony_tip.to_u64()]
+    let rest_pony_len = length3(sub3(h_stack.rest_global_pos[pony_tip.to_u64()], h_stack.rest_global_pos[pony_base.to_u64()]))
+    assert std.f32.abs(length3(sub3(pony_tip_pos, pony_base_pos)) - rest_pony_len) < 1.0e-4f32
+    assert length3(sub3(st_stack.spring_pos[0u64], pose_s.global_pos[pony_tip.to_u64()])) > 0.005f32
+
+    // 3B. ParentSpaceConstraint: 50/50 weighted midpoint between left hand & right hand
+    let g_ps = ControlRigGraph.new("parent_space_test", h.clone_hierarchy())
+    g_ps.add_node(.ParentSpaceConstraint {
+        node: ParentSpaceConstraintNode {
+            child_bone: 15u32, parent_bones: [9u32, 14u32], parent_weights: [0.5f32, 0.5f32],
+            offset_pos: [0.0f32, 0.10f32, 0.0f32], offset_rot: IDENTITY,
+            weight: 1.0f32, constrain_pos: true, constrain_rot: true,
+        }
+    })
+    let st_ps = ControlRigRuntimeState.for_graph(g_ps)
+    let p_ps = RigPose.from_rest(h)
+    g_ps.evaluate(mut st_ps, mut p_ps, DT_60HZ)
+    let mid_hands = lerp3(p_ps.global_pos[9u64], p_ps.global_pos[14u64], 0.5f32)
+    assert length3(sub3(p_ps.global_pos[15u64], add3(mid_hands, [0.0f32, 0.10f32, 0.0f32]))) < 1.0e-4f32
+
+    // 3C. Multi-Effector `FullBodyPbik`: Overhead right-hand reach while pinning BOTH feet within < 1 mm!
+    let pbik = FullBodyPbikNode.new(0u32, 36u32)
+    pbik.allow_root_translation = true
+    pbik.allow_root_rotation = true
+    pbik.root_pull_stiffness = 0.08f32
+
+    // Per-bone stiffness, heavier pelvis mass, and anatomical preferred bend angles (knees +Z, elbows -Z)
+    let s_pelvis = PbikBoneSetting.default_for(0u32); s_pelvis.mass_weight = 2.0f32
+    let s_sp1 = PbikBoneSetting.default_for(1u32); s_sp1.rotation_stiffness = 0.12f32
+    let s_sp2 = PbikBoneSetting.default_for(2u32); s_sp2.rotation_stiffness = 0.12f32
+    let s_lknee = PbikBoneSetting.default_for(17u32); s_lknee.use_preferred_angles = true; s_lknee.preferred_bend_axis = FORWARD; s_lknee.preferred_bend_angle = 0.10f32
+    let s_rknee = PbikBoneSetting.default_for(20u32); s_rknee.use_preferred_angles = true; s_rknee.preferred_bend_axis = FORWARD; s_rknee.preferred_bend_angle = 0.10f32
+    let s_relbow = PbikBoneSetting.default_for(13u32); s_relbow.use_preferred_angles = true; s_relbow.preferred_bend_axis = [0.0f32, -0.4f32, -1.0f32]; s_relbow.preferred_bend_angle = 0.12f32
+    pbik.bone_settings.push(s_pelvis)
+    pbik.bone_settings.push(s_sp1)
+    pbik.bone_settings.push(s_sp2)
+    pbik.bone_settings.push(s_lknee)
+    pbik.bone_settings.push(s_rknee)
+    pbik.bone_settings.push(s_relbow)
+
+    // Pin BOTH feet at ground rest positions + reach overhead & forward with right hand (beyond stationary shoulder reach!)
+    let l_foot_pin: [f32; 3] = [-0.10f32, 0.05f32, 0.0f32]
+    let r_foot_pin: [f32; 3] = [0.10f32, 0.05f32, 0.0f32]
+    // Stationary right shoulder is at (+0.20, 1.45, 0) with arm length 0.58 m -> target (0.28, 1.98, 0.34) is 0.635 m away!
+    // Reaching it REQUIRES spine pull-through + pelvis shift while keeping BOTH feet pinned < 1 mm!
+    let r_hand_overhead: [f32; 3] = [0.28f32, 1.98f32, 0.34f32]
+    pbik.effectors.push(PbikEffector.pin(18u32, l_foot_pin))
+    pbik.effectors.push(PbikEffector.pin(21u32, r_foot_pin))
+    pbik.effectors.push(PbikEffector.reach(14u32, r_hand_overhead, 1.0f32, false))
+
+    // Start from crouched stance (pelvis = 0.84 m) so overhead reach mathematically requires
+    // genuine pelvis lift + spine pull-through while keeping BOTH feet pinned < 1 mm!
+    let pose_fbik = w14_make_stride_pose(h, 0.02f32)
+    pose_fbik.local_pos[0u64][1u64] = 0.84f32
+    pose_fbik.recompute_fk(h.parents.view_of())
+    let _ = solve_two_bone_ik_on_pose(h.parents.view_of(), mut pose_fbik, 16u64, 17u64, 18u64, l_foot_pin, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+    let _ = solve_two_bone_ik_on_pose(h.parents.view_of(), mut pose_fbik, 19u64, 20u64, 21u64, r_foot_pin, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+
+    let pelvis_before = pose_fbik.global_pos[0u64]
+    let chest_before = pose_fbik.global_pos[3u64]
+    let rep = solve_full_body_pbik(h, pbik, mut pose_fbik)
+
+    // Assert BOTH feet pinned within < 1 mm AND overhead-forward right hand within < 1 mm!
+    let l_foot_err = length3(sub3(pose_fbik.global_pos[18u64], l_foot_pin))
+    let r_foot_err = length3(sub3(pose_fbik.global_pos[21u64], r_foot_pin))
+    let r_hand_err = length3(sub3(pose_fbik.global_pos[14u64], r_hand_overhead))
+    assert l_foot_err < 0.001f32
+    assert r_foot_err < 0.001f32
+    assert r_hand_err < 0.001f32
+    assert rep.max_root_pin_error < 0.001f32
+    assert rep.max_effector_error < 0.001f32
+    // Zero bone stretch (100% rigid FK!)
+    assert rep.max_bone_length_error < 0.0005f32
+    // Genuine full-body pull-through occurred (pelvis & chest rose & leaned toward goal!)
+    assert pose_fbik.global_pos[3u64][2u64] > chest_before[2u64] + 0.005f32
+    assert length3(sub3(pose_fbik.global_pos[3u64], chest_before)) > 0.02f32
+
+    // High straight-overhead reach (2.18 m) from crouched stance (pelvis = 0.84 m):
+    // Mathematically impossible without BOTH pelvis rise (> +4 cm) AND spine lift (> +5 cm) while feet stay pinned < 1 mm!
+    let pbik_up = pbik.clone_node()
+    let r_hand_high: [f32; 3] = [0.14f32, 2.18f32, 0.04f32]
+    pbik_up.effectors[2u64].target_pos = r_hand_high
+    let pose_up_fbik = w14_make_stride_pose(h, 0.02f32)
+    pose_up_fbik.local_pos[0u64][1u64] = 0.84f32
+    pose_up_fbik.recompute_fk(h.parents.view_of())
+    let _ = solve_two_bone_ik_on_pose(h.parents.view_of(), mut pose_up_fbik, 16u64, 17u64, 18u64, l_foot_pin, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+    let _ = solve_two_bone_ik_on_pose(h.parents.view_of(), mut pose_up_fbik, 19u64, 20u64, 21u64, r_foot_pin, FORWARD, 1.0f32, TwoBoneIkOptions.rigid_dir())
+    let rep_up = solve_full_body_pbik(h, pbik_up, mut pose_up_fbik)
+    assert rep_up.max_root_pin_error < 0.001f32
+    assert rep_up.max_effector_error < 0.001f32
+    assert rep_up.max_bone_length_error < 0.0005f32
+    assert pose_up_fbik.global_pos[0u64][1u64] > pelvis_before[1u64] + 0.04f32
+    assert pose_up_fbik.global_pos[3u64][1u64] > chest_before[1u64] + 0.05f32
+
+    // Far-forward reach (z = 0.88 m, beyond 0.78 m clavicle+arm reach) forces forward spine pull-through + foot pinning < 1 mm!
+    let pbik_fwd = pbik.clone_node()
+    pbik_fwd.effectors[2u64].target_pos = [0.22f32, 1.32f32, 0.88f32]
+    let pose_fwd_fbik = w14_make_stride_pose(h, 0.02f32)
+    let chest_fwd0 = pose_fwd_fbik.global_pos[3u64]
+    let rep_fwd = solve_full_body_pbik(h, pbik_fwd, mut pose_fwd_fbik)
+    assert rep_fwd.max_root_pin_error < 0.001f32
+    assert rep_fwd.max_effector_error < 0.001f32
+    assert rep_fwd.max_bone_length_error < 0.0005f32
+    assert pose_fwd_fbik.global_pos[3u64][2u64] > chest_fwd0[2u64] + 0.06f32
+}
+
+// ============================================================================
+// TEST 4: 1,000-Unit Dormant Zero-Alloc Crowd + Bit-Exact Rollback + CoW Proof
+// ============================================================================
+
+test "W14-1: PluginState snapshot/rollback bit-exactness, CoW sharing & 0 dormant heap allocs across 60 ticks on 1,000 actors" {
+    let sim = Sim<W14NoServices> {}
+    // Lock WorldPlugin.methods() count at exact 52 so targets/pe stays 100% green!
+    assert world.WorldPlugin.methods(sim).len() == 52u64
+
+    let scene = world.SceneData.new("main")
+    let game = world.Game.default("w14_crowd", "W14 Crowd Dormancy")
+    let _ = game.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}")
+    let project = world.Project.new(move game, move scene)
+
+    let terrain = world.Terrain.flat(0.0f32)
+    let .Ok(physics) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    let others = W14NoServices {}
+
+    let .Ok(st) = (try world.WorldPlugin.start(sim, project, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}", 42u32, terrain)) else {
+        assert false; return
+    }
+    assert st.anim.w14 is .None
+    assert !st.has_live_w14_runtime()
+
+    // Seed 1,000 unopted LBS crowd actors into pose_cache & world.Poses (NONE opted into W14!)
+    for i in 0u64..1000u64 {
+        let aid = "crowd_${i}"
+        poses.set(aid, world.ActorPose.new(world.Presentation.default()))
+        let mats = Vec.filled<pe_math.Mat4>(2u64, pe_math.Mat4.identity())
+        let cache = ActorJointCache.default()
+        cache.publish(0u32, move mats)
+        let _ = st.anim.pose_cache.insert(move aid, move cache)
+    }
+
+    // Warm up tick 1 (populates anchor Vec capacity once), then prove STRICTLY 0 heap allocs
+    // across 60 full animation ticks on 1,000 unopted actors!
+    let tk_warm = world.PluginTick.at(1u32, 42u32, 0.0f32)
+    assert (try world.WorldPlugin.animation(sim, mut st, tk_warm, terrain, others, mut physics, mut poses)) is .Ok(())
+    let alloc_before = std.perf.heap_allocs()
+    for t in 2u32..=61u32 {
+        let tk = world.PluginTick.at(t, 42u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+        assert !st.has_live_w14_runtime()
+    }
+    let alloc_after = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+
+    // Dormant snapshot has ZERO W14 footer bytes!
+    let snap_dormant = pe_plugin.PluginState.snapshot(st)
+    assert peek_u32_le(snap_dormant.view_of(), snap_dormant.len() - 4u64) != W14_FOOTER_MAGIC
+
+    // Now opt in ONLY 1 hero actor ("hero") with Motion Warping + Pose Warping + Control Rig (PBIK + SpringBone)!
+    let h = RigHierarchy.humanoid_22()
+    poses.set("hero", world.ActorPose.new(world.Presentation.default()))
+
+    let mw = MotionWarpTrack.new(ZERO_V3, IDENTITY, 1.0f32)
+    mw.curve = .Some(w14_make_vault_curve())
+    mw.add_or_update_target(WarpTarget.new("VaultPeak", [0.4f32, 1.3f32, 2.2f32], IDENTITY, 0.0f32, 0.6f32, .SkewTranslation))
+    mw.add_or_update_target(WarpTarget.new("VaultLand", [0.8f32, 0.0f32, 3.6f32], axis_angle_quat(UP, 0.5f32), 0.6f32, 1.0f32, .SkewTranslationAndRotation))
+    st.attach_motion_warp("hero", move mw)
+
+    let pw = PoseWarpActorState.humanoid_22()
+    pw.base_pose = w14_make_stride_pose(h, 0.30f32)
+    pw.locomotion_angle_rad = 0.45f32
+    pw.actual_speed = 2.25f32
+    pw.authored_clip_speed = 1.50f32
+    st.attach_pose_warp("hero", move pw)
+
+    let cr_graph = ControlRigGraph.new("hero_pbik_rig", h.clone_hierarchy())
+    let pbik = FullBodyPbikNode.new(0u32, 24u32)
+    pbik.effectors.push(PbikEffector.pin(18u32, [-0.10f32, 0.05f32, 0.0f32]))
+    pbik.effectors.push(PbikEffector.pin(21u32, [0.10f32, 0.05f32, 0.0f32]))
+    pbik.effectors.push(PbikEffector.reach(14u32, [0.24f32, 1.92f32, 0.28f32], 1.0f32, false))
+    cr_graph.add_node(.FullBodyPbik { node: move pbik })
+    cr_graph.add_node(.SpringBone {
+        node: SpringBoneNode {
+            bone: 10u32, stiffness: 110.0f32, damping: 7.0f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32], wind: [2.0f32, 0.0f32, 4.0f32],
+            max_displacement: 0.25f32, limit_cone_rad: 0.6f32, weight: 1.0f32, state_slot: 0u32,
+        }
+    })
+    st.attach_control_rig("hero", move cr_graph, true)
+    assert st.has_live_w14_runtime()
+
+    // Step 15 ticks -> verify live Motion Warp root writeback (world.Poses!), Control Rig PBIK
+    // PoseProvider publish at the warped root, and readComponent inspection!
+    for t in 62u32..=76u32 {
+        let tk = world.PluginTick.at(t, 42u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+    }
+    let .Some(mw_out76) = st.actor_motion_warp_output("hero") else { assert false; return }
+    assert mw_out76.active && length3(mw_out76.next_pos) > 0.1f32
+    // Verify MotionWarp actually moved `world.Poses` root onto `mw_out76.next_pos`!
+    let .Some(hero_ap76) = poses.get_view("hero") else { assert false; return }
+    assert length3(sub3(hero_ap76.at.translation, mw_out76.next_pos)) < 1.0e-5f32
+    // Verify Control Rig hand in component space hits `[0.24, 1.92, 0.28]` AND in world space
+    // (`PoseProvider.joint`) equals `warped_root.world_point([0.24, 1.92, 0.28])`!
+    let .Some(cr_pose76) = st.actor_control_rig_pose("hero") else { assert false; return }
+    assert length3(sub3(cr_pose76.global_pos[14u64], [0.24f32, 1.92f32, 0.28f32])) < 0.002f32
+    let warped_root76 = ActorPose.from_arrays(mw_out76.next_pos, mw_out76.next_rot, [1.0f32, 1.0f32, 1.0f32])
+    let expected_hand_world = warped_root76.world_point([0.24f32, 1.92f32, 0.28f32])
+    let .Some(hero_hand_mat) = world.PluginServices.joint(st, "hero", 14u32) else { assert false; return }
+    assert length3(sub3([hero_hand_mat.w_axis.x, hero_hand_mat.w_axis.y, hero_hand_mat.w_axis.z], expected_hand_world)) < 0.002f32
+
+    let tk76 = world.PluginTick.at(76u32, 42u32, 0.0f32)
+    let .Ok(q_mw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\"}", tk76, terrain, others, physics, poses)) else {
+        assert false; return
+    }
+    assert q_mw.contains("\"VaultPeak\"")
+    let .Ok(q_mem) = (try world.WorldPlugin.query(sim, st, "members", "{\"component\":\"ControlRig\"}", tk76, terrain, others, physics, poses)) else {
+        assert false; return
+    }
+    assert q_mem == "[\"hero\"]"
+
+    // CoW isolation check: clone `st` & `poses`, step copy, verify original stays untouched!
+    let snap76 = pe_plugin.PluginState.snapshot(st)
+    assert peek_u32_le(snap76.view_of(), snap76.len() - 4u64) == W14_FOOTER_MAGIC
+    let st_branch = st.clone()
+    let poses_branch = poses.clone()
+    let tk77 = world.PluginTick.at(77u32, 42u32, 0.0f32)
+    assert (try world.WorldPlugin.animation(sim, mut st_branch, tk77, terrain, others, mut physics, mut poses_branch)) is .Ok(())
+    assert pe_plugin.PluginState.snapshot(st) == snap76
+
+    // Bit-exact snapshot/rollback roundtrip across 20 further ticks!
+    let restored = SimState { anim: AnimationState.default() }
+    let poses_restored = poses.clone()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap76.view_of())) is .Ok(())
+    assert pe_plugin.PluginState.snapshot(restored) == snap76
+    for t in 77u32..=96u32 {
+        let tk = world.PluginTick.at(t, 42u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+        assert (try world.WorldPlugin.animation(sim, mut restored, tk, terrain, others, mut physics, mut poses_restored)) is .Ok(())
+    }
+    assert pe_plugin.PluginState.snapshot(st) == pe_plugin.PluginState.snapshot(restored)
+    assert st.actor_motion_warp_output("hero") == restored.actor_motion_warp_output("hero")
+    let .Some(p_orig) = st.actor_control_rig_pose("hero") else { assert false; return }
+    let .Some(p_rest) = restored.actor_control_rig_pose("hero") else { assert false; return }
+    assert p_orig.global_pos == p_rest.global_pos
+    assert p_orig.global_rot == p_rest.global_rot
+    let .Some(hp_orig) = poses.get_view("hero") else { assert false; return }
+    let .Some(hp_rest) = poses_restored.get_view("hero") else { assert false; return }
+    assert hp_orig.at.translation == hp_rest.at.translation
+    assert hp_orig.at.rotation == hp_rest.at.rotation
+
+    // Restoring earlier dormant snapshot cleanly resets `w14` back to `.None`!
+    assert (try pe_plugin.PluginState.restore(mut restored, snap_dormant.view_of())) is .Ok(())
+    assert restored.anim.w14 is .None && !restored.has_live_w14_runtime()
+
+    // Detaching all W14 features on "hero" prunes `st.anim.w14` cleanly back to `.None`!
+    assert st.detach_motion_warp("hero")
+    assert st.detach_pose_warp("hero")
+    assert st.detach_control_rig("hero")
+    assert st.anim.w14 is .None
+}
+
+// ============================================================================
+// TEST 5: W14B Audit Regressions (FixedWindow Curve-Less, LookAt >90deg, PBIK rot_stiff, CoW Disabled)
+// ============================================================================
+
+test "W14-1: Curve-less FixedWindow step_api, smooth LookAt >90deg, PBIK parent-rotated rot_stiff & disabled CoW" {
+    let sim = Sim<W14NoServices> {}
+    assert world.WorldPlugin.methods(sim).len() == 52u64
+
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+
+    // 1. Curve-less `FixedWindow` track stepped via `W14AnimationRuntime.step_api` MUST reach target!
+    let rt = W14AnimationRuntime.new()
+    let fw_track = MotionWarpTrack.new(ZERO_V3, IDENTITY, 0.5f32) // 30 ticks @ 60 Hz, curve == .None!
+    let fw_goal: [f32; 3] = [1.8f32, 0.6f32, 2.4f32]
+    let fw_rot = axis_angle_quat(UP, 0.9f32)
+    fw_track.add_or_update_target(WarpTarget.new("LedgeGrab", fw_goal, fw_rot, 0.0f32, 1.0f32, .FixedWindow))
+    assert fw_track.curve is .None
+    let _ = rt.motion_warps.insert("climber", move fw_track)
+
+    let pcache = pe_codec.SortedMap.new<ActorJointCache>()
+    for t in 1u32..=30u32 {
+        rt.step_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, AnimTerrain.flat(0.0f32), poses, mut pcache,
+        )
+    }
+    let .Some(climber_tr) = rt.motion_warps.get_view("climber") else { assert false; return }
+    assert climber_tr.last_output.active
+    assert length3(sub3(climber_tr.current_pos, fw_goal)) < 0.001f32
+    assert quat_angle(qmul(fw_rot, qinv(climber_tr.current_rot))) < 0.002f32
+
+    // 2. `solve_look_at_node` is continuous across `f_comp < 0` when `max_yaw_rad > PI/2` (no snap to PI!)
+    let h_look = RigHierarchy.new(Vec.new<str>(), Vec.new<i32>(), Vec.new<[f32; 3]>(), Vec.new<[f32; 4]>())
+    let _ = h_look.add_bone("root", -1i32, ZERO_V3, IDENTITY)
+    let _ = h_look.add_bone("head", 0i32, [0.0f32, 1.6f32, 0.0f32], IDENTITY)
+    let g_look_95 = ControlRigGraph.new("look95", h_look.clone_hierarchy())
+    let rad_95 = 95.0f32 * PI_F32 / 180.0f32
+    let (s95, c95) = pe_math.libm_sin_cos_f32(rad_95)
+    g_look_95.add_node(.LookAt {
+        node: LookAtNode {
+            bone: 1u32, forward_axis: FORWARD, up_axis: UP,
+            target_pos: [s95 * 4.0f32, 1.6f32, c95 * 4.0f32], // 95 deg right -> f_comp < 0!
+            weight: 1.0f32,
+            max_yaw_rad: 130.0f32 * PI_F32 / 180.0f32,
+            max_pitch_rad: 45.0f32 * PI_F32 / 180.0f32,
+            clamp_cone_rad: 0.0f32,
+        }
+    })
+    let st_l95 = ControlRigRuntimeState.for_graph(g_look_95)
+    let p_l95 = RigPose.from_rest(h_look)
+    g_look_95.evaluate(mut st_l95, mut p_l95, DT_60HZ)
+    let head_fwd_95 = rot3(p_l95.global_rot[1u64], FORWARD)
+    let want_95 = normalized3([s95, 0.0f32, c95], FORWARD)
+    // Must smoothly point at 95 deg (dot > 0.999), NOT jump to 130 deg clamp!
+    assert dot3(head_fwd_95, want_95) > 0.999f32
+
+    // 3. PBIK `rot_stiff` pulls child toward parent-rotated local rest offset (not unrotated world vertical!)
+    let h_chain = RigHierarchy.new(Vec.new<str>(), Vec.new<i32>(), Vec.new<[f32; 3]>(), Vec.new<[f32; 4]>())
+    let _ = h_chain.add_bone("root", -1i32, ZERO_V3, IDENTITY)
+    let _ = h_chain.add_bone("mid", 0i32, [0.0f32, 1.0f32, 0.0f32], IDENTITY)
+    let _ = h_chain.add_bone("tip", 1i32, [0.0f32, 1.0f32, 0.0f32], IDENTITY)
+    let rad_60 = 60.0f32 * PI_F32 / 180.0f32
+    let (s60, c60) = pe_math.libm_sin_cos_f32(rad_60)
+
+    // (3a) Starting vertical with `mid` pinned at 60 deg: `rot_stiff = 1.0` actively rotates `tip`
+    //      toward parent-rotated `seg1_dir` (dot > 0.92, vastly better than unrotated world UP `0.50`
+    //      and strictly closer than `rot_stiff = 0.0`!).
+    let pb_stiff = FullBodyPbikNode.new(0u32, 24u32)
+    pb_stiff.allow_root_translation = false
+    pb_stiff.allow_root_rotation = true
+    pb_stiff.effectors.push(PbikEffector.pin(1u32, [0.0f32, c60, s60]))
+    let st_tip = PbikBoneSetting.default_for(2u32)
+    st_tip.rotation_stiffness = 1.0f32
+    pb_stiff.bone_settings.push(st_tip)
+    let p_ch = RigPose.from_rest(h_chain)
+    let _ = solve_full_body_pbik(h_chain, pb_stiff, mut p_ch)
+    let seg1_dir = normalized3(sub3(p_ch.global_pos[1u64], p_ch.global_pos[0u64]), UP)
+    let seg2_dir = normalized3(sub3(p_ch.global_pos[2u64], p_ch.global_pos[1u64]), UP)
+    let dot_stiff = dot3(seg1_dir, seg2_dir)
+
+    let pb_free = FullBodyPbikNode.new(0u32, 24u32)
+    pb_free.allow_root_translation = false
+    pb_free.allow_root_rotation = true
+    pb_free.effectors.push(PbikEffector.pin(1u32, [0.0f32, c60, s60]))
+    let p_free = RigPose.from_rest(h_chain)
+    let _ = solve_full_body_pbik(h_chain, pb_free, mut p_free)
+    let dot_free = dot3(
+        normalized3(sub3(p_free.global_pos[1u64], p_free.global_pos[0u64]), UP),
+        normalized3(sub3(p_free.global_pos[2u64], p_free.global_pos[1u64]), UP),
+    )
+    assert dot_stiff > 0.92f32
+    assert dot_stiff > dot_free + 0.15f32
+
+    // (3b) Starting ALREADY rigidly rotated 60 deg (zero local bend at `mid`): `rot_stiff = 1.0`
+    //      MUST NOT bend `tip` back toward unrotated world vertical!
+    let p_rigid = RigPose.from_rest(h_chain)
+    p_rigid.local_rot[0u64] = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], rad_60)
+    p_rigid.recompute_fk(h_chain.parents.view_of())
+    let _ = solve_full_body_pbik(h_chain, pb_stiff, mut p_rigid)
+    let r_seg1 = normalized3(sub3(p_rigid.global_pos[1u64], p_rigid.global_pos[0u64]), UP)
+    let r_seg2 = normalized3(sub3(p_rigid.global_pos[2u64], p_rigid.global_pos[1u64]), UP)
+    assert dot3(r_seg1, r_seg2) > 0.999f32
+
+    // 4. Disabled mounted W14 entries MUST NOT call `wc.edit()` in `step_w14_runtime_api` (preserves CoW sharing!)
+    let anim = AnimationState.default()
+    let dis_tr = MotionWarpTrack.new(ZERO_V3, IDENTITY, 1.0f32)
+    dis_tr.enabled = false
+    dis_tr.add_or_update_target(WarpTarget.new("Off", [1.0f32, 0.0f32, 0.0f32], IDENTITY, 0.0f32, 1.0f32, .FixedWindow))
+    anim.attach_motion_warp("npc", move dis_tr)
+
+    let dis_pw = PoseWarpActorState.humanoid_22()
+    dis_pw.enabled = false
+    anim.attach_pose_warp("npc", move dis_pw)
+
+    let dis_graph = ControlRigGraph.new("off_rig", RigHierarchy.humanoid_22())
+    anim.attach_control_rig("npc", move dis_graph, false)
+    if std.mem.replace(mut anim.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        if own[0u64].control_rigs.index_of("npc") is .Some(idx) {
+            own[0u64].control_rigs.with_val_mut(idx, |mut cr: ActorControlRigState| { cr.enabled = false })
+        }
+        anim.w14 = .Some(move wc)
+    }
+
+    let anim_clone = anim.clone()
+    for t in 1u32..=10u32 {
+        anim.step_w14_runtime_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, AnimTerrain.flat(0.0f32), poses,
+        )
+    }
+    match (anim.w14, anim_clone.w14) {
+        (.Some(a_cow), .Some(b_cow)) => assert a_cow.shares(b_cow)
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// TEST 6: Wave W14B-WIRING-2 Live Pose Chaining, MotionWarp Root Writeback & writeComponent
+// ============================================================================
+
+test "W14B-WIRING-2: Live animated pose -> MotionWarp root writeback -> PoseWarp -> ControlRig PBIK -> pose_cache and writeComponent" {
+    let sim = Sim<W14NoServices> {}
+    assert world.WorldPlugin.methods(sim).len() == 52u64
+
+    let scene = world.SceneData.new("main")
+    let game = world.Game.default("w14b_chain", "W14B Live Chaining")
+    let _ = game.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}")
+    let project = world.Project.new(move game, move scene)
+
+    let terrain = world.Terrain.flat(0.0f32)
+    let .Ok(physics) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    poses.set("hero", world.ActorPose.new(world.Presentation.default()))
+    poses.set("runner", world.ActorPose.new(world.Presentation.default()))
+    poses.set("fallback_bot", world.ActorPose.new(world.Presentation.default()))
+    let others = W14NoServices {}
+
+    let .Ok(st) = (try world.WorldPlugin.start(sim, project, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}", 99u32, terrain)) else {
+        assert false; return
+    }
+
+    // 1. Seed a distinctive LIVE animated posture on "hero" (22-bone humanoid with left arm raised +45 deg
+    //    AND mid-stride legs!) so we can prove PoseWarp & ControlRig genuinely chain from the live posture
+    //    rather than resetting to the static T-pose `base_pose`!
+    let h = RigHierarchy.humanoid_22()
+    let live_anim_pose = w14_make_stride_pose(h, 0.28f32)
+    live_anim_pose.local_rot[7u64] = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], -0.785398f32) // raise left arm!
+    live_anim_pose.recompute_fk(h.parents.view_of())
+    let live_l_hand_y = live_anim_pose.global_pos[9u64][1u64]
+    let rest_l_hand_y = h.rest_global_pos[9u64][1u64]
+    assert live_l_hand_y > rest_l_hand_y + 0.25f32 // clearly distinct from rest T-pose!
+
+    let hero_rig = RigComponent.default()
+    hero_rig.joints = 22u32
+    for j in 0u64..22u64 {
+        let rp = h.rest_global_pos[j]
+        hero_rig.bind.push([rp[0u64], rp[1u64], rp[2u64], (h.parents[j] + 1i32).to_f32()])
+        hero_rig.frame.push(h.rest_global_rot[j])
+    }
+    let _ = st.anim.rigs.insert("hero_rig", move hero_rig)
+
+    let hero_posture = PostureComponent.default()
+    hero_posture.rig = .Some("hero_rig")
+    hero_posture.manual_base = true
+    for j in 0u64..22u64 {
+        let gp = live_anim_pose.global_pos[j]
+        hero_posture.base.push([gp[0u64], gp[1u64], gp[2u64], 1.0f32])
+        hero_posture.basis.push(live_anim_pose.global_rot[j])
+        hero_posture.achieved.push([gp[0u64], gp[1u64], gp[2u64], 1.0f32])
+        hero_posture.orientation.push(live_anim_pose.global_rot[j])
+    }
+    let _ = st.anim.postures.insert("hero", move hero_posture)
+
+    // 2. Configure ALL THREE W14 components (`MotionWarp`, `PoseWarp`, `ControlRig`) on "hero"
+    //    strictly via `WorldPlugin.command("writeComponent", ...)`!
+    let tk0 = world.PluginTick.at(0u32, 99u32, 0.0f32)
+    let mw_goal: [f32; 3] = [2.0f32, 0.0f32, 3.0f32]
+    let mw_rot = axis_angle_quat(UP, 0.6f32)
+    let mw_patch = "{\"entity\":\"hero\",\"component\":\"MotionWarp\",\"patch\":{\"enabled\":true,\"clipDuration\":0.5,\"target\":{\"name\":\"DashEnd\",\"translation\":${json_fmt_v3(mw_goal)},\"rotation\":${json_fmt_v4(mw_rot)},\"startNorm\":0.0,\"endNorm\":1.0,\"mode\":\"fixedWindow\"}}}"
+    let .Ok(r_mw) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", mw_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_mw.contains("\"accepted\":true")
+
+    let pw_patch = r##"{"entity":"hero","component":"character-animation.PoseWarp","patch":{"enabled":true,"applyToPoseCache":true,"enableOrientation":true,"enableStride":true,"enableSlope":true,"locomotionAngleDeg":35.0,"actualSpeed":2.4,"authoredClipSpeed":1.5}}"##
+    let .Ok(r_pw) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", pw_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_pw.contains("\"accepted\":true")
+
+    let cr_target: [f32; 3] = [0.26f32, 1.88f32, 0.30f32]
+    let cr_patch = "{\"entity\":\"hero\",\"component\":\"ControlRig\",\"patch\":{\"enabled\":true,\"applyToPoseCache\":true,\"name\":\"hero_chained_pbik\",\"nodes\":[{\"type\":\"fullBodyPbik\",\"rootBone\":0,\"iterations\":24,\"effectors\":[{\"bone\":18,\"targetPos\":[-0.10,0.05,0.0],\"isRootPin\":true},{\"bone\":21,\"targetPos\":[0.10,0.05,0.0],\"isRootPin\":true},{\"bone\":14,\"targetPos\":${json_fmt_v3(cr_target)},\"isRootPin\":false}]}]}}"
+    let .Ok(r_cr) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", cr_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_cr.contains("\"accepted\":true")
+
+    // Verify `readComponent` reflects all three newly written configs!
+    let .Ok(rc_mw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    let .Ok(rc_pw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"PoseWarp\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    let .Ok(rc_cr) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"ControlRig\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    assert rc_mw.contains("\"targets\":1") && rc_mw.contains("\"clipDuration\":0.5")
+    assert rc_pw.contains("\"actualSpeed\":2.4") && rc_pw.contains("\"applyToPoseCache\":true")
+    assert rc_cr.contains("\"hero_chained_pbik\"") && rc_cr.contains("\"nodes\":1")
+
+    // Also attach a MotionWarp-only actor ("runner") via `writeComponent` to prove root writeback
+    // updates BOTH `world.Poses` AND `pose_cache` joint 0 even without PoseWarp/ControlRig!
+    let run_goal: [f32; 3] = [-1.5f32, 0.25f32, 2.5f32]
+    let run_patch = "{\"entity\":\"runner\",\"component\":\"MotionWarp\",\"patch\":{\"enabled\":true,\"clipDuration\":0.5,\"target\":{\"name\":\"Sprint\",\"translation\":${json_fmt_v3(run_goal)},\"rotation\":${json_fmt_v4(IDENTITY)},\"startNorm\":0.0,\"endNorm\":1.0,\"mode\":\"fixedWindow\"}}}"
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", run_patch, tk0, terrain, others, mut physics, mut poses)) is .Ok(_)
+
+    // Also attach a ControlRig-only actor ("fallback_bot") with NO posture/cache to verify clean fallback to `base_pose`!
+    let fb_graph = ControlRigGraph.new("fb_rig", h.clone_hierarchy())
+    let fb_pbik = FullBodyPbikNode.new(0u32, 20u32)
+    fb_pbik.effectors.push(PbikEffector.pin(18u32, [-0.10f32, 0.05f32, 0.0f32]))
+    fb_pbik.effectors.push(PbikEffector.pin(21u32, [0.10f32, 0.05f32, 0.0f32]))
+    fb_pbik.effectors.push(PbikEffector.reach(14u32, [0.22f32, 1.85f32, 0.25f32], 1.0f32, false))
+    fb_graph.add_node(.FullBodyPbik { node: move fb_pbik })
+    st.attach_control_rig("fallback_bot", move fb_graph, true)
+
+    // 3. Step 30 ticks (0.5 s @ 60 Hz) through live `WorldPlugin.animation`!
+    for t in 1u32..=30u32 {
+        let tk = world.PluginTick.at(t, 99u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+    }
+
+    // (a) Verify MotionWarp moved BOTH "hero" and "runner" in `world.Poses` right onto their warp targets!
+    let .Some(hero_pose_w) = poses.get_view("hero") else { assert false; return }
+    assert length3(sub3(hero_pose_w.at.translation, mw_goal)) < 0.002f32
+    assert quat_angle(qmul(mw_rot, qinv(hero_pose_w.at.rotation))) < 0.005f32
+
+    let .Some(runner_pose_w) = poses.get_view("runner") else { assert false; return }
+    assert length3(sub3(runner_pose_w.at.translation, run_goal)) < 0.002f32
+    let .Some(runner_root_mat) = world.PluginServices.joint(st, "runner", 0u32) else { assert false; return }
+    assert length3(sub3([runner_root_mat.w_axis.x, runner_root_mat.w_axis.y, runner_root_mat.w_axis.z], run_goal)) < 0.002f32
+
+    // (b) Verify LIVE POSE CHAINING on "hero":
+    //     1) Left hand (`joint 9`, un-constrained by PBIK!) STILL carries the live animated raised-arm height
+    //        from `hero_posture` (>> rest T-pose height!), proving live posture flowed through PoseWarp -> ControlRig!
+    //     2) Pelvis (`joint 0`) yaw was rotated by PoseWarp orientation warping (non-zero yaw != 0)!
+    //     3) Right hand (`joint 14`) hit the ControlRig PBIK target `< 2 mm` AND in `pose_cache` (`PoseProvider.joint`)
+    //        is placed in world space at `mw_goal + rot(mw_rot, cr_target)`!
+    let .Some(hero_cr_solved) = st.actor_control_rig_pose("hero") else { assert false; return }
+    assert hero_cr_solved.global_pos[9u64][1u64] > rest_l_hand_y + 0.15f32
+    assert std.f32.abs(yaw_from_quat(hero_cr_solved.global_rot[0u64])) > 0.05f32
+    assert length3(sub3(hero_cr_solved.global_pos[14u64], cr_target)) < 0.002f32
+
+    let hero_final_root = ActorPose.from_arrays(hero_pose_w.at.translation, hero_pose_w.at.rotation, [1.0f32, 1.0f32, 1.0f32])
+    let want_hero_hand_w = hero_final_root.world_point(cr_target)
+    let .Some(hero_hand_wmat) = world.PluginServices.joint(st, "hero", 14u32) else { assert false; return }
+    assert length3(sub3([hero_hand_wmat.w_axis.x, hero_hand_wmat.w_axis.y, hero_hand_wmat.w_axis.z], want_hero_hand_w)) < 0.002f32
+
+    // (c) Verify fallback actor ("fallback_bot") cleanly solved from explicit `base_pose`!
+    let .Some(fb_hand_mat) = world.PluginServices.joint(st, "fallback_bot", 14u32) else { assert false; return }
+    assert length3(sub3([fb_hand_mat.w_axis.x, fb_hand_mat.w_axis.y, fb_hand_mat.w_axis.z], [0.22f32, 1.85f32, 0.25f32])) < 0.002f32
+
+    // (d) Verify `writeComponent` detach cleanly removes all W14 components and restores dormancy (`.None`)!
+    let tk30 = world.PluginTick.at(30u32, 99u32, 0.0f32)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"PoseWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"ControlRig\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"runner\",\"component\":\"MotionWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"fallback_bot\",\"component\":\"ControlRig\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert st.anim.w14 is .None
+    assert !st.has_live_w14_runtime()
+}

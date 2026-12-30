@@ -1,0 +1,715 @@
+/// Wave W14-4 Test Suite for `packages/interface`:
+/// - CLDR cardinal & ordinal plural rules across en, fr, de/nl/it/es/pt, ru/uk/sr/hr, pl, cs/sk, ar, he, ja/zh/ko/vi/tr, cy
+/// - ICU MessageFormat nested interpolation, plural/offset/#, selectordinal, select, quoting & error checks
+/// - LocalizationCatalog BCP-47 fallback chain ("fr-CA" -> "fr" -> "en"), msgctxt, gettext `.po` & XLIFF 1.2/2.0 roundtrips
+/// - Windows UIA & Linux AT-SPI2 accessibility trees + zero-alloc unchanged live-region diff announcements
+/// - Machado 2009 & Brettel 1997 colorblind simulation, Daltonization correction, WCAG 2.1 contrast & caption presets
+namespace interface
+
+priv fn w14_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. CLDR Cardinal & Ordinal Plural Rules
+// ============================================================================
+
+test "w14_cldr_cardinal_and_ordinal_plurals_across_major_locale_families" {
+    // English / German / Dutch / Italian / Spanish / Portuguese
+    std.test.assert_eq("en 0", cldr_cardinal("en", 0i64), PluralCategory.Other)
+    std.test.assert_eq("en 1", cldr_cardinal("en-US", 1i64), PluralCategory.One)
+    std.test.assert_eq("en 2", cldr_cardinal("en", 2i64), PluralCategory.Other)
+    std.test.assert_eq("en 1.0 fractional v=1", cldr_cardinal_operands("en", PluralOperands.from_str("1.0") ?? PluralOperands.from_int(0i64)), PluralCategory.Other)
+    std.test.assert_eq("de 1", cldr_cardinal("de-DE", 1i64), PluralCategory.One)
+    std.test.assert_eq("nl 0", cldr_cardinal("nl", 0i64), PluralCategory.Other)
+    std.test.assert_eq("it 1", cldr_cardinal("it", 1i64), PluralCategory.One)
+    std.test.assert_eq("it 1M", cldr_cardinal("it", 1_000_000i64), PluralCategory.Many)
+    std.test.assert_eq("es 1", cldr_cardinal("es-MX", 1i64), PluralCategory.One)
+    std.test.assert_eq("es 2M", cldr_cardinal("es", 2_000_000i64), PluralCategory.Many)
+    std.test.assert_eq("pt-BR 0", cldr_cardinal("pt-BR", 0i64), PluralCategory.One)
+    std.test.assert_eq("pt-PT 0", cldr_cardinal("pt-PT", 0i64), PluralCategory.Other)
+
+    // French (0 and 1 are One, 2+ Other, exact millions Many)
+    std.test.assert_eq("fr 0", cldr_cardinal("fr-CA", 0i64), PluralCategory.One)
+    std.test.assert_eq("fr 1", cldr_cardinal("fr", 1i64), PluralCategory.One)
+    std.test.assert_eq("fr 2", cldr_cardinal("fr", 2i64), PluralCategory.Other)
+    std.test.assert_eq("fr 1M", cldr_cardinal("fr", 1_000_000i64), PluralCategory.Many)
+
+    // Russian & Ukrainian (East Slavic: One / Few / Many / Other)
+    std.test.assert_eq("ru 0", cldr_cardinal("ru", 0i64), PluralCategory.Many)
+    std.test.assert_eq("ru 1", cldr_cardinal("ru", 1i64), PluralCategory.One)
+    std.test.assert_eq("ru 2", cldr_cardinal("ru", 2i64), PluralCategory.Few)
+    std.test.assert_eq("ru 4", cldr_cardinal("ru", 4i64), PluralCategory.Few)
+    std.test.assert_eq("ru 5", cldr_cardinal("ru", 5i64), PluralCategory.Many)
+    std.test.assert_eq("ru 11", cldr_cardinal("ru", 11i64), PluralCategory.Many)
+    std.test.assert_eq("ru 12", cldr_cardinal("ru", 12i64), PluralCategory.Many)
+    std.test.assert_eq("ru 21", cldr_cardinal("ru", 21i64), PluralCategory.One)
+    std.test.assert_eq("ru 22", cldr_cardinal("ru", 22i64), PluralCategory.Few)
+    std.test.assert_eq("ru 25", cldr_cardinal("ru", 25i64), PluralCategory.Many)
+    std.test.assert_eq("ru 1.5", cldr_cardinal_f64("ru", 1.5), PluralCategory.Other)
+    std.test.assert_eq("uk 23", cldr_cardinal("uk", 23i64), PluralCategory.Few)
+
+    // Serbian & Croatian (South Slavic: One / Few / Other)
+    std.test.assert_eq("sr 1", cldr_cardinal("sr", 1i64), PluralCategory.One)
+    std.test.assert_eq("sr 3", cldr_cardinal("sr", 3i64), PluralCategory.Few)
+    std.test.assert_eq("hr 5", cldr_cardinal("hr", 5i64), PluralCategory.Other)
+    std.test.assert_eq("hr 11", cldr_cardinal("hr", 11i64), PluralCategory.Other)
+
+    // Polish (1=One, 2..4=Few, 0/5..21=Many, 22..24=Few, 25..31=Many, 1.5=Other)
+    std.test.assert_eq("pl 0", cldr_cardinal("pl", 0i64), PluralCategory.Many)
+    std.test.assert_eq("pl 1", cldr_cardinal("pl", 1i64), PluralCategory.One)
+    std.test.assert_eq("pl 2", cldr_cardinal("pl", 2i64), PluralCategory.Few)
+    std.test.assert_eq("pl 5", cldr_cardinal("pl", 5i64), PluralCategory.Many)
+    std.test.assert_eq("pl 12", cldr_cardinal("pl", 12i64), PluralCategory.Many)
+    std.test.assert_eq("pl 21", cldr_cardinal("pl", 21i64), PluralCategory.Many)
+    std.test.assert_eq("pl 22", cldr_cardinal("pl", 22i64), PluralCategory.Few)
+    std.test.assert_eq("pl 1.5", cldr_cardinal_f64("pl", 1.5), PluralCategory.Other)
+
+    // Czech & Slovak
+    std.test.assert_eq("cs 1", cldr_cardinal("cs", 1i64), PluralCategory.One)
+    std.test.assert_eq("cs 3", cldr_cardinal("cs", 3i64), PluralCategory.Few)
+    std.test.assert_eq("cs 5", cldr_cardinal("cs", 5i64), PluralCategory.Other)
+    std.test.assert_eq("sk 1.5", cldr_cardinal_f64("sk", 1.5), PluralCategory.Many)
+
+    // Arabic (ALL 6 CLDR plural categories!)
+    std.test.assert_eq("ar 0", cldr_cardinal("ar", 0i64), PluralCategory.Zero)
+    std.test.assert_eq("ar 1", cldr_cardinal("ar", 1i64), PluralCategory.One)
+    std.test.assert_eq("ar 2", cldr_cardinal("ar", 2i64), PluralCategory.Two)
+    std.test.assert_eq("ar 3", cldr_cardinal("ar", 3i64), PluralCategory.Few)
+    std.test.assert_eq("ar 10", cldr_cardinal("ar", 10i64), PluralCategory.Few)
+    std.test.assert_eq("ar 11", cldr_cardinal("ar", 11i64), PluralCategory.Many)
+    std.test.assert_eq("ar 99", cldr_cardinal("ar", 99i64), PluralCategory.Many)
+    std.test.assert_eq("ar 100", cldr_cardinal("ar", 100i64), PluralCategory.Other)
+    std.test.assert_eq("ar 102", cldr_cardinal("ar", 102i64), PluralCategory.Other)
+    std.test.assert_eq("ar 103", cldr_cardinal("ar", 103i64), PluralCategory.Few)
+    std.test.assert_eq("ar 111", cldr_cardinal("ar", 111i64), PluralCategory.Many)
+
+    // Hebrew
+    std.test.assert_eq("he 1", cldr_cardinal("he", 1i64), PluralCategory.One)
+    std.test.assert_eq("he 2", cldr_cardinal("he", 2i64), PluralCategory.Two)
+    std.test.assert_eq("he 5", cldr_cardinal("he", 5i64), PluralCategory.Other)
+
+    // Always-Other family: ja, zh, ko, vi, tr
+    for loc in ["ja", "zh-Hans", "ko", "vi", "tr"] {
+        std.test.assert_eq("${loc} 0", cldr_cardinal(loc, 0i64), PluralCategory.Other)
+        std.test.assert_eq("${loc} 1", cldr_cardinal(loc, 1i64), PluralCategory.Other)
+        std.test.assert_eq("${loc} 5", cldr_cardinal(loc, 5i64), PluralCategory.Other)
+    }
+
+    // Welsh (ALL 6 CLDR cardinal categories!)
+    std.test.assert_eq("cy 0", cldr_cardinal("cy", 0i64), PluralCategory.Zero)
+    std.test.assert_eq("cy 1", cldr_cardinal("cy", 1i64), PluralCategory.One)
+    std.test.assert_eq("cy 2", cldr_cardinal("cy", 2i64), PluralCategory.Two)
+    std.test.assert_eq("cy 3", cldr_cardinal("cy", 3i64), PluralCategory.Few)
+    std.test.assert_eq("cy 6", cldr_cardinal("cy", 6i64), PluralCategory.Many)
+    std.test.assert_eq("cy 4", cldr_cardinal("cy", 4i64), PluralCategory.Other)
+
+    // Ordinals (en, fr, it, cy, uk)
+    std.test.assert_eq("en ord 1", cldr_ordinal("en", 1i64), PluralCategory.One)
+    std.test.assert_eq("en ord 2", cldr_ordinal("en", 2i64), PluralCategory.Two)
+    std.test.assert_eq("en ord 3", cldr_ordinal("en", 3i64), PluralCategory.Few)
+    std.test.assert_eq("en ord 4", cldr_ordinal("en", 4i64), PluralCategory.Other)
+    std.test.assert_eq("en ord 11", cldr_ordinal("en", 11i64), PluralCategory.Other)
+    std.test.assert_eq("en ord 12", cldr_ordinal("en", 12i64), PluralCategory.Other)
+    std.test.assert_eq("en ord 13", cldr_ordinal("en", 13i64), PluralCategory.Other)
+    std.test.assert_eq("en ord 21", cldr_ordinal("en", 21i64), PluralCategory.One)
+    std.test.assert_eq("en ord 22", cldr_ordinal("en", 22i64), PluralCategory.Two)
+    std.test.assert_eq("en ord 23", cldr_ordinal("en", 23i64), PluralCategory.Few)
+    std.test.assert_eq("fr ord 1", cldr_ordinal("fr", 1i64), PluralCategory.One)
+    std.test.assert_eq("fr ord 2", cldr_ordinal("fr", 2i64), PluralCategory.Other)
+    std.test.assert_eq("it ord 11", cldr_ordinal("it", 11i64), PluralCategory.Many)
+    std.test.assert_eq("it ord 12", cldr_ordinal("it", 12i64), PluralCategory.Other)
+    std.test.assert_eq("cy ord 8", cldr_ordinal("cy", 8i64), PluralCategory.Zero)
+    std.test.assert_eq("cy ord 5", cldr_ordinal("cy", 5i64), PluralCategory.Many)
+}
+
+// ============================================================================
+// 2. ICU MessageFormat Evaluation (Nested select + plural + selectordinal + offset)
+// ============================================================================
+
+test "w14_icu_message_format_nested_plural_selectordinal_select_and_escapes" {
+    // Nested select + plural with `#` substitution and exact `=0` override
+    let pat = "{gender, select, female{{count, plural, =0{{name} has no quests} one{{name} has # quest} other{{name} has # quests}}} male{{count, plural, =0{{name} cleared all quests} one{{name} holds # quest} other{{name} holds # quests}}} other{{name}: # items ({count})}}"
+    let a0 = MessageArgs.new()
+    a0.set_str("gender", "female")
+    a0.set_str("name", "Aloy")
+    a0.set_int("count", 0i64)
+    std.test.assert_eq("nested =0", format_icu(pat, "en", a0)?, "Aloy has no quests")
+
+    a0.set_int("count", 1i64)
+    std.test.assert_eq("nested one", format_icu(pat, "en", a0)?, "Aloy has 1 quest")
+
+    a0.set_int("count", 5i64)
+    std.test.assert_eq("nested other", format_icu(pat, "en", a0)?, "Aloy has 5 quests")
+
+    // Plural with `offset:1`
+    let party_pat = "{n, plural, offset:1 =0{No one joined} =1{{host} is waiting} one{{host} and # other player} other{{host} and # other players}}"
+    let ap = MessageArgs.new()
+    ap.set_str("host", "V")
+    ap.set_int("n", 0i64)
+    std.test.assert_eq("offset =0", format_icu(party_pat, "en", ap)?, "No one joined")
+    ap.set_int("n", 1i64)
+    std.test.assert_eq("offset =1", format_icu(party_pat, "en", ap)?, "V is waiting")
+    ap.set_int("n", 2i64)
+    std.test.assert_eq("offset one", format_icu(party_pat, "en", ap)?, "V and 1 other player")
+    ap.set_int("n", 5i64)
+    std.test.assert_eq("offset other", format_icu(party_pat, "en", ap)?, "V and 4 other players")
+
+    // Russian plural via ICU
+    let ru_pat = "{n, plural, one{# файл} few{# файла} many{# файлов} other{# файла}}"
+    let ar = MessageArgs.new()
+    ar.set_int("n", 1i64)
+    std.test.assert_eq("ru 1", format_icu(ru_pat, "ru", ar)?, "1 файл")
+    ar.set_int("n", 3i64)
+    std.test.assert_eq("ru 3", format_icu(ru_pat, "ru", ar)?, "3 файла")
+    ar.set_int("n", 11i64)
+    std.test.assert_eq("ru 11", format_icu(ru_pat, "ru", ar)?, "11 файлов")
+
+    // `selectordinal`
+    let ord_pat = "Finished {rank, selectordinal, one{#st} two{#nd} few{#rd} other{#th}}!"
+    let ao = MessageArgs.new()
+    ao.set_int("rank", 1i64)
+    std.test.assert_eq("ord 1", format_icu(ord_pat, "en", ao)?, "Finished 1st!")
+    ao.set_int("rank", 2i64)
+    std.test.assert_eq("ord 2", format_icu(ord_pat, "en", ao)?, "Finished 2nd!")
+    ao.set_int("rank", 3i64)
+    std.test.assert_eq("ord 3", format_icu(ord_pat, "en", ao)?, "Finished 3rd!")
+    ao.set_int("rank", 11i64)
+    std.test.assert_eq("ord 11", format_icu(ord_pat, "en", ao)?, "Finished 11th!")
+    ao.set_int("rank", 22i64)
+    std.test.assert_eq("ord 22", format_icu(ord_pat, "en", ao)?, "Finished 22nd!")
+
+    // Escaped quotes & braces
+    let esc_pat = "It''s '{not_a_var}' for {who}"
+    let ae = MessageArgs.new()
+    ae.set_str("who", "Hero")
+    std.test.assert_eq("escapes", format_icu(esc_pat, "en", ae)?, "It's {not_a_var} for Hero")
+
+    // Malformed ICU fails cleanly
+    assert (try format_icu("{unclosed", "en", ae)).is_err()
+    assert (try format_icu("extra}", "en", ae)).is_err()
+}
+
+// ============================================================================
+// 3. LocalizationCatalog Fallback Chain, GNU Gettext `.po` & XLIFF 1.2/2.0 Roundtrips
+// ============================================================================
+
+test "w14_catalog_fallback_chain_po_and_xliff_roundtrips" {
+    let chain = locale_fallback_chain("fr_CA", "en")
+    std.test.assert_eq("chain len", chain.len(), 3u64)
+    std.test.assert_eq("chain 0", chain[0u64], "fr-CA")
+    std.test.assert_eq("chain 1", chain[1u64], "fr")
+    std.test.assert_eq("chain 2", chain[2u64], "en")
+
+    let cat = LocalizationCatalog.new("en")
+    cat.insert_string("en", "greeting", "Hello {name}")
+    cat.insert_string("en", "color", "Color")
+    cat.insert_string("en", "weekend", "Weekend")
+    cat.insert_string("fr", "color", "Couleur")
+    cat.insert_string("fr", "weekend", "Week-end")
+    cat.insert_string("fr-CA", "weekend", "Fin de semaine")
+    cat.insert_context_string("en", .Some("menu"), "Open", "Open File")
+    cat.insert_context_string("en", .Some("door"), "Open", "Open Door")
+
+    cat.set_active_locale("fr-CA")
+    std.test.assert_eq("fr-CA override", cat.translate("weekend"), "Fin de semaine")
+    std.test.assert_eq("fr base fallback", cat.translate("color"), "Couleur")
+    let args = MessageArgs.new()
+    args.set_str("name", "Jean")
+    std.test.assert_eq("en default fallback + ICU", cat.format("greeting", args)?, "Hello Jean")
+    std.test.assert_eq("msgctxt menu", cat.translate_ctx("menu", "Open"), "Open File")
+    std.test.assert_eq("msgctxt door", cat.translate_ctx("door", "Open"), "Open Door")
+
+    // GNU gettext `.po` parse -> emit -> re-parse roundtrip with msgctxt, plurals, multiline & escapes
+    let po_src = "msgid \"\"\nmsgstr \"Language: ru\\nContent-Type: text/plain; charset=UTF-8\\n\"\n\n#. HUD ammo counter\nmsgctxt \"hud\"\nmsgid \"Line 1\\n\"\n\"Line 2 \\\"quoted\\\"\"\nmsgstr \"Строка 1\\n\"\n\"Строка 2 \\\"цитата\\\"\"\n\nmsgid \"%d item\"\nmsgid_plural \"%d items\"\nmsgstr[0] \"%d предмет\"\nmsgstr[1] \"%d предмета\"\nmsgstr[2] \"%d предметов\"\n"
+    let po_tbl = parse_po("ru", po_src)?
+    std.test.assert_eq("po entries", po_tbl.len(), 2u64)
+    assert po_tbl.header is .Some(_)
+
+    let emitted_po = emit_po(po_tbl)
+    let po_rt = parse_po("ru", emitted_po)?
+    std.test.assert_eq("po roundtrip len", po_rt.len(), 2u64)
+
+    let .Some(e_ml) = po_rt.get_entry(.Some("hud"), "Line 1\nLine 2 \"quoted\"") else { assert false; return }
+    std.test.assert_eq("po multiline + escapes", e_ml.translation, "Строка 1\nСтрока 2 \"цитата\"")
+    std.test.assert_eq("po extracted comment", e_ml.note, .Some("HUD ammo counter"))
+
+    let .Some(e_pl) = po_rt.get_entry(.None, "%d item") else { assert false; return }
+    std.test.assert_eq("po plural forms", e_pl.plurals.len(), 3u64)
+    std.test.assert_eq("po plural[1]", e_pl.plurals[1u64], "%d предмета")
+
+    // Mount parsed Russian table into catalog and verify gettext plural lookup
+    cat.insert_table(move po_rt)
+    cat.set_active_locale("ru")
+    std.test.assert_eq("ru plural 1", cat.translate_plural(.None, "%d item", "%d items", 1i64), "%d предмет")
+    std.test.assert_eq("ru plural 3", cat.translate_plural(.None, "%d item", "%d items", 3i64), "%d предмета")
+    std.test.assert_eq("ru plural 11", cat.translate_plural(.None, "%d item", "%d items", 11i64), "%d предметов")
+
+    // XLIFF 1.2 & XLIFF 2.0 roundtrips with XML entity escaping & numeric char refs
+    let x_tbl = LocaleTable.new("fr-FR")
+    let xe1 = LocalizationEntry.with_context("dialog", "save_prompt", "Enregistrer <tout> & \"quitter\"?")
+    xe1.note = .Some("Shown on exit")
+    x_tbl.insert(move xe1)
+    x_tbl.insert(LocalizationEntry.simple("ok_btn", "D'accord"))
+
+    let xliff12 = emit_xliff(x_tbl, "en-US", .V12)
+    assert str_contains(xliff12, "<trans-unit") && str_contains(xliff12, "&lt;tout&gt;")
+    let parsed12 = parse_xliff(xliff12)?
+    std.test.assert_eq("xliff 1.2 locale", parsed12.locale, "fr-FR")
+    std.test.assert_eq("xliff 1.2 len", parsed12.len(), 2u64)
+    let .Some(rt12) = parsed12.get_entry(.Some("dialog"), "save_prompt") else { assert false; return }
+    std.test.assert_eq("xliff 1.2 unescape", rt12.translation, "Enregistrer <tout> & \"quitter\"?")
+    std.test.assert_eq("xliff 1.2 note", rt12.note, .Some("Shown on exit"))
+
+    let xliff20 = emit_xliff(x_tbl, "en-US", .V20)
+    assert str_contains(xliff20, "version=\"2.0\"") && str_contains(xliff20, "<unit id=")
+    let parsed20 = parse_xliff(xliff20)?
+    std.test.assert_eq("xliff 2.0 locale", parsed20.locale, "fr-FR")
+    let .Some(rt20) = parsed20.get_entry(.Some("dialog"), "save_prompt") else { assert false; return }
+    std.test.assert_eq("xliff 2.0 unescape", rt20.translation, "Enregistrer <tout> & \"quitter\"?")
+
+    // Numeric entity decoding check (`&#65;` -> 'A', `&#x21;` -> '!')
+    let num_xliff = "<xliff version=\"2.0\" srcLang=\"en\" trgLang=\"de\"><file id=\"f\"><unit id=\"hi\"><segment><source>Hi</source><target>&#65;chtung&#x21;</target></segment></unit></file></xliff>"
+    let parsed_num = parse_xliff(num_xliff)?
+    let .Some(en_num) = parsed_num.get_entry(.None, "hi") else { assert false; return }
+    std.test.assert_eq("xliff numeric entities", en_num.translation, "Achtung!")
+}
+
+// ============================================================================
+// 4. Cross-Platform Screen Reader Bridge (UIA + AT-SPI2 + Zero-Alloc Diff Live Regions)
+// ============================================================================
+
+priv fn make_test_a11y_elements(status_text: str, alert_text: str) -> Vec<Element> {
+    let dlg_about = About.default()
+    dlg_about.id = "settings_dlg"
+    dlg_about.role = "dialog"
+    dlg_about.name = "Settings"
+    dlg_about.modal = true
+
+    let btn_about = About.default()
+    btn_about.id = "apply_btn"
+    btn_about.role = "button"
+    btn_about.name = "Apply"
+    btn_about.description = .Some("Save audio settings")
+    btn_about.interactive = true
+    btn_about.focusable = .Some(true)
+    btn_about.parent = .Some("settings_dlg")
+
+    let chk_about = About.default()
+    chk_about.id = "mute_chk"
+    chk_about.role = "checkbox"
+    chk_about.name = "Mute Audio"
+    chk_about.interactive = true
+    chk_about.checked = .Some(true)
+    chk_about.parent = .Some("settings_dlg")
+
+    let sld_about = About.default()
+    sld_about.id = "vol_slider"
+    sld_about.role = "slider"
+    sld_about.name = "Master Volume"
+    sld_about.interactive = true
+    sld_about.min = .Some(Datum.number(0.0))
+    sld_about.max = .Some(Datum.number(100.0))
+    sld_about.step = .Some(Datum.number(5.0))
+    sld_about.value = .Some(Datum.number(75.0))
+    sld_about.orientation = .Some("horizontal")
+    sld_about.parent = .Some("settings_dlg")
+
+    let inp_about = About.default()
+    inp_about.id = "player_name"
+    inp_about.role = "textbox"
+    inp_about.name = "Player Name"
+    inp_about.interactive = true
+    inp_about.value = .Some(.Text("Commander"))
+    inp_about.selection = .Some(Chosen { anchor: 0u64, caret: 9u64, length: 9u64, utf16: Units { anchor: 0u64, caret: 9u64 }, composing: false })
+    inp_about.parent = .Some("settings_dlg")
+
+    let tab_about = About.default()
+    tab_about.id = "tab_audio"
+    tab_about.role = "tab"
+    tab_about.name = "Audio"
+    tab_about.selected = true
+    tab_about.controls = .Some(.Some("panel_audio"))
+    tab_about.parent = .Some("settings_dlg")
+
+    let st_about = About.default()
+    st_about.id = "toast_status"
+    st_about.role = "status"
+    st_about.name = status_text.clone()
+    st_about.live = .Some("polite")
+
+    let al_about = About.default()
+    al_about.id = "warn_alert"
+    al_about.role = "alert"
+    al_about.name = alert_text.clone()
+    al_about.live = .Some("assertive")
+
+    let list = Vec.with_capacity<Element>(8u64)
+    list.push(Element { about: move dlg_about, bounds: [100.0f32, 80.0f32, 480.0f32, 360.0f32], outside: false, scroll: .Some([12.0f32, 200.0f32]), lines: .None })
+    list.push(Element { about: move btn_about, bounds: [120.0f32, 380.0f32, 120.0f32, 40.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move chk_about, bounds: [120.0f32, 140.0f32, 200.0f32, 28.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move sld_about, bounds: [120.0f32, 200.0f32, 300.0f32, 24.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move inp_about, bounds: [120.0f32, 250.0f32, 260.0f32, 34.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move tab_about, bounds: [120.0f32, 100.0f32, 100.0f32, 30.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move st_about, bounds: [16.0f32, 660.0f32, 300.0f32, 32.0f32], outside: false, scroll: .None, lines: .None })
+    list.push(Element { about: move al_about, bounds: [16.0f32, 16.0f32, 400.0f32, 40.0f32], outside: false, scroll: .None, lines: .None })
+    list
+}
+
+test "w14_screen_reader_uia_and_at_spi_trees_with_diff_live_announcements" {
+    let els = make_test_a11y_elements("Saved profile", "Low battery")
+
+    // 1. Windows UI Automation tree & patterns
+    let uia_roots = build_uia_tree(els.view_of(), "apply_btn")
+    std.test.assert_eq("3 top-level roots (dlg + status + alert)", uia_roots.len(), 3u64)
+    let dlg = uia_roots[0u64]
+    std.test.assert_eq("dlg type", dlg.control_type, UiaControlType.Window)
+    assert dlg.is_modal && dlg.has_pattern(.Window) && dlg.has_pattern(.Scroll)
+    std.test.assert_eq("dlg has 5 nested children", dlg.children.len(), 5u64)
+
+    let btn = dlg.children[0u64]
+    std.test.assert_eq("btn type", btn.control_type, UiaControlType.Button)
+    assert btn.has_pattern(.Invoke) && btn.has_keyboard_focus && btn.help_text == "Save audio settings"
+
+    let chk = dlg.children[1u64]
+    std.test.assert_eq("chk type", chk.control_type, UiaControlType.CheckBox)
+    assert chk.has_pattern(.Toggle) && chk.toggle_state == .Some(.On)
+
+    let sld = dlg.children[2u64]
+    std.test.assert_eq("sld type", sld.control_type, UiaControlType.Slider)
+    assert sld.has_pattern(.RangeValue)
+    assert sld.range_value is .Some(rv) && rv[0u64] == 75.0 && rv[2u64] == 100.0
+
+    let inp = dlg.children[3u64]
+    std.test.assert_eq("inp type", inp.control_type, UiaControlType.Edit)
+    assert inp.has_pattern(.Value) && inp.has_pattern(.Text)
+    assert inp.value_text == .Some("Commander")
+    assert inp.selection is .Some(ch) && ch.caret == 9u64
+
+    let tab = dlg.children[4u64]
+    std.test.assert_eq("tab type", tab.control_type, UiaControlType.TabItem)
+    assert tab.has_pattern(.SelectionItem) && tab.is_selected
+
+    std.test.assert_eq("status polite", uia_roots[1u64].live_setting, UiaLiveSetting.Polite)
+    std.test.assert_eq("alert assertive", uia_roots[2u64].live_setting, UiaLiveSetting.Assertive)
+    assert str_contains(dlg.to_json().encode(), "\"controlType\":\"Window\"")
+
+    // 2. Linux AT-SPI2 tree & relations
+    let spi_roots = build_at_spi_tree(els.view_of(), "apply_btn")
+    std.test.assert_eq("at-spi roots", spi_roots.len(), 3u64)
+    let s_dlg = spi_roots[0u64]
+    std.test.assert_eq("at-spi dlg role", s_dlg.role, AtSpiRole.Dialog)
+    assert s_dlg.has_state(.Modal)
+    let s_btn = s_dlg.children[0u64]
+    assert s_btn.role == .PushButton && s_btn.has_state(.Focused) && s_btn.has_action(.Click)
+    let s_sld = s_dlg.children[2u64]
+    assert s_sld.role == .Slider && s_sld.has_state(.Horizontal) && s_sld.value is .Some(v) && v.current == 75.0
+    let s_tab = s_dlg.children[4u64]
+    assert s_tab.role == .PageTab && s_tab.has_state(.Selected)
+    std.test.assert_eq("at-spi ControllerFor relation", s_tab.relations.len(), 1u64)
+    std.test.assert_eq("rel kind", s_tab.relations[0u64].kind, AtSpiRelationKind.ControllerFor)
+    assert str_contains(s_dlg.to_json().encode(), "\"role\":\"dialog\"")
+
+    // 3. Diff-based LiveRegionTracker: emits ONLY on change, 0 work/allocs when unchanged!
+    let tracker = LiveRegionTracker.new()
+    std.test.assert_eq("initial frame emits 2 live regions", tracker.diff_elements(els.view_of()), 2u64)
+    let first_batch = tracker.drain_announcements()
+    std.test.assert_eq("drained 2", first_batch.len(), 2u64)
+    std.test.assert_eq("seq 1", first_batch[0u64].sequence, 1u64)
+    std.test.assert_eq("seq 2", first_batch[1u64].sequence, 2u64)
+    std.test.assert_eq("pol 2", first_batch[1u64].politeness, UiaLiveSetting.Assertive)
+
+    // Repeat identical frame 20 times -> 0 announcements emitted!
+    for _ in 0u32..20u32 {
+        std.test.assert_eq("unchanged emits 0", tracker.diff_elements(els.view_of()), 0u64)
+    }
+    std.test.assert_eq("queue still empty", tracker.pending_count(), 0u64)
+
+    // Mutate only status text -> emits exactly 1 announcement with sequence 3!
+    let els2 = make_test_a11y_elements("Checkpoint reached", "Low battery")
+    std.test.assert_eq("single change emits 1", tracker.diff_elements(els2.view_of()), 1u64)
+    let second_batch = tracker.drain_announcements()
+    std.test.assert_eq("only status emitted", second_batch.len(), 1u64)
+    std.test.assert_eq("id", second_batch[0u64].id, "toast_status")
+    std.test.assert_eq("text", second_batch[0u64].text, "Checkpoint reached")
+    std.test.assert_eq("seq 3", second_batch[0u64].sequence, 3u64)
+}
+
+// ============================================================================
+// 5. Machado 2009 / Brettel 1997 Colorblind Filters, Daltonization, WCAG 2.1 & Captions
+// ============================================================================
+
+priv fn color_dist(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dr = a[0u64] - b[0u64]
+    let dg = a[1u64] - b[1u64]
+    let db = a[2u64] - b[2u64]
+    std.f32.sqrt(dr * dr + dg * dg + db * db)
+}
+
+test "w14_colorblind_machado_brettel_daltonization_wcag_and_caption_presets" {
+    // 1. sRGB <-> Linear exact roundtrip across toe and gamma segments
+    for v in [0.0f32, 0.01f32, 0.04045f32, 0.18f32, 0.5f32, 0.85f32, 1.0f32] {
+        let rt = linear_to_srgb(srgb_to_linear(v))
+        assert w14_approx(rt, v, 1.0e-5f32)
+    }
+
+    // 2. Neutral gray & white preservation across all deficiencies & continuous severities
+    let neutral: [f32; 4] = [0.6f32, 0.6f32, 0.6f32, 1.0f32]
+    for kind in [ColorVisionDeficiency.Protanopia, .Deuteranopia, .Tritanopia, .Achromatopsia] {
+        for sev in [0.0f32, 0.35f32, 0.7f32, 1.0f32] {
+            let sim = simulate_colorblind_srgb(neutral, kind, sev)
+            assert w14_approx(sim[0u64], 0.6f32, 1.0e-3f32)
+            assert w14_approx(sim[1u64], 0.6f32, 1.0e-3f32)
+            assert w14_approx(sim[2u64], 0.6f32, 1.0e-3f32)
+
+            let dalt = daltonize_srgb(neutral, kind, sev, 1.0f32)
+            assert w14_approx(dalt[0u64], 0.6f32, 1.0e-3f32)
+            assert w14_approx(dalt[1u64], 0.6f32, 1.0e-3f32)
+            assert w14_approx(dalt[2u64], 0.6f32, 1.0e-3f32)
+
+            let b_lin = simulate_brettel_linear([0.5f32, 0.5f32, 0.5f32], kind, sev)
+            assert w14_approx(b_lin[0u64], 0.5f32, 2.0e-3f32)
+            assert w14_approx(b_lin[1u64], 0.5f32, 2.0e-3f32)
+            assert w14_approx(b_lin[2u64], 0.5f32, 2.0e-3f32)
+        }
+    }
+
+    // 3. Achromatopsia collapses any saturated color to exact Rec.709 grayscale
+    let vivid_red: [f32; 4] = [0.9f32, 0.1f32, 0.1f32, 1.0f32]
+    let ach = simulate_colorblind_srgb(vivid_red, .Achromatopsia, 1.0f32)
+    assert w14_approx(ach[0u64], ach[1u64], 1.0e-5f32) && w14_approx(ach[1u64], ach[2u64], 1.0e-5f32)
+
+    // 4. Daltonization improves red-vs-green separability under Protanopia & Deuteranopia,
+    //    and blue-vs-yellow separability under Tritanopia!
+    let red: [f32; 4] = [0.85f32, 0.12f32, 0.12f32, 1.0f32]
+    let green: [f32; 4] = [0.12f32, 0.68f32, 0.12f32, 1.0f32]
+    for kind in [ColorVisionDeficiency.Protanopia, .Deuteranopia] {
+        let sim_r = simulate_colorblind_srgb(red, kind, 1.0f32)
+        let sim_g = simulate_colorblind_srgb(green, kind, 1.0f32)
+        let raw_dist = color_dist(sim_r, sim_g)
+
+        let dalt_r = simulate_colorblind_srgb(daltonize_srgb(red, kind, 1.0f32, 1.0f32), kind, 1.0f32)
+        let dalt_g = simulate_colorblind_srgb(daltonize_srgb(green, kind, 1.0f32, 1.0f32), kind, 1.0f32)
+        let fixed_dist = color_dist(dalt_r, dalt_g)
+        assert fixed_dist > raw_dist + 0.05f32
+    }
+
+    let blue: [f32; 4] = [0.15f32, 0.35f32, 0.90f32, 1.0f32]
+    let teal: [f32; 4] = [0.15f32, 0.60f32, 0.40f32, 1.0f32]
+    let tr_raw = color_dist(simulate_colorblind_srgb(blue, .Tritanopia, 1.0f32), simulate_colorblind_srgb(teal, .Tritanopia, 1.0f32))
+    let tr_fix = color_dist(
+        simulate_colorblind_srgb(daltonize_srgb(blue, .Tritanopia, 1.0f32, 1.0f32), .Tritanopia, 1.0f32),
+        simulate_colorblind_srgb(daltonize_srgb(teal, .Tritanopia, 1.0f32, 1.0f32), .Tritanopia, 1.0f32),
+    )
+    assert tr_fix > tr_raw + 0.03f32
+
+    // 5. WCAG 2.1 Relative Luminance & Contrast Ratios
+    let white: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let black: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert w14_approx(contrast_ratio(white, black), 21.0f32, 1.0e-4f32)
+    assert w14_approx(contrast_ratio(white, white), 1.0f32, 1.0e-5f32)
+    assert wcag_meets_aa(white, black) && wcag_meets_aaa(white, black)
+    std.test.assert_eq("black/white AAA", wcag_evaluate(black, white, false), WcagLevel.Aaa)
+
+    // Mid-gray (#767676 = 118/255) on white passes AA (>= 4.5) but fails AAA (< 7.0)
+    let g_aa = 118.0f32 / 255.0f32
+    let mid_aa: [f32; 4] = [g_aa, g_aa, g_aa, 1.0f32]
+    assert wcag_meets_aa(mid_aa, white) && !wcag_meets_aaa(mid_aa, white)
+    std.test.assert_eq("mid gray AA", wcag_evaluate(mid_aa, white, false), WcagLevel.Aa)
+
+    // Lighter gray (#949494 = 148/255) passes AA Large (>= 3.0) but fails AA normal
+    let g_lg = 148.0f32 / 255.0f32
+    let light_g: [f32; 4] = [g_lg, g_lg, g_lg, 1.0f32]
+    assert wcag_meets_aa_large(light_g, white) && !wcag_meets_aa(light_g, white)
+    std.test.assert_eq("light gray AaLarge", wcag_evaluate(light_g, white, false), WcagLevel.AaLarge)
+
+    // CVD-aware contrast ratio helper
+    assert contrast_ratio_under_cvd(white, black, .Deuteranopia, 1.0f32) >= 20.5f32
+
+    // 6. Caption Accessibility Presets all meet WCAG AAA
+    let std_cap = CaptionAccessibilityPreset.default_standard()
+    let yel_cap = CaptionAccessibilityPreset.high_contrast_yellow()
+    let wht_cap = CaptionAccessibilityPreset.high_contrast_white()
+    assert std_cap.meets_wcag_aa() && std_cap.meets_wcag_aaa()
+    assert yel_cap.meets_wcag_aa() && yel_cap.meets_wcag_aaa()
+    assert wht_cap.meets_wcag_aa() && wht_cap.meets_wcag_aaa()
+    assert str_contains(yel_cap.to_json().encode(), "\"high_contrast_yellow\"")
+}
+
+// ============================================================================
+// 6. End-to-End Live `interface.Tree` -> UIA & AT-SPI2 Screen Reader Snapshot
+// ============================================================================
+
+test "w14_live_interface_tree_to_uia_and_at_spi_payload" {
+    let sheet = Sheet.parse("screen { display: flex; flex-direction: column; width: 400px; height: 240px; } button { width: 180px; height: 40px; }")?
+    let pkg = Package.empty()
+    pkg.sheet = std.Cow.new(move sheet)
+
+    let p_btn = std.json.object()
+    p_btn.push("id", j_str("play_btn"))
+    p_btn.push("onPress", j_str("start"))
+    let btn = Piece.element("button", p_btn.finish(), "Start Game", Vec.new<Piece>())
+
+    let p_st = std.json.object()
+    p_st.push("id", j_str("live_msg"))
+    p_st.push("role", j_str("status"))
+    let st = Piece.element("text", p_st.finish(), "Ready", Vec.new<Piece>())
+
+    let kids = Vec.with_capacity<Piece>(2u64)
+    kids.push(move btn)
+    kids.push(move st)
+
+    let p_scr = std.json.object()
+    p_scr.push("id", j_str("main_screen"))
+    let root = Piece.element("screen", p_scr.finish(), "", move kids)
+    let roots = Vec.with_capacity<Piece>(1u64)
+    roots.push(move root)
+
+    let vp = Viewport.default()
+    vp.size = [400.0f32, 240.0f32]
+    vp.screen_reader = true
+    let tree = Tree.empty()
+    let router = Router.default()
+    router.input.focus = "play_btn"
+    tree.resolve(mut pkg, roots.view_of(), router.input, Fields.new(), vp, 0.0f32, .None, .None)?
+
+    let uia = tree.to_uia_tree("play_btn")
+    assert !uia.is_empty()
+    let found_play = false
+    for i in 0u64..uia.len() {
+        if uia[i].automation_id == "play_btn" && uia[i].has_keyboard_focus && uia[i].has_pattern(.Invoke) {
+            found_play = true
+        }
+        for j in 0u64..uia[i].children.len() {
+            let ch = uia[i].children[j]
+            if ch.automation_id == "play_btn" && ch.has_keyboard_focus && ch.has_pattern(.Invoke) {
+                found_play = true
+            }
+        }
+    }
+    assert found_play
+
+    let tracker = LiveRegionTracker.new()
+    let payload1 = tree.to_at_spi_payload("play_btn", mut tracker)
+    assert !payload1.roots.is_empty()
+    std.test.assert_eq("initial live announcement", payload1.announcements.len(), 1u64)
+    std.test.assert_eq("live text", payload1.announcements[0u64].text, "Ready")
+
+    let payload2 = tree.to_at_spi_payload("play_btn", mut tracker)
+    std.test.assert_eq("unchanged live emits 0", payload2.announcements.len(), 0u64)
+}
+
+// ============================================================================
+// 7. W14B Audit Regressions: ICU pound_text/quote, Hardened XLIFF, O(N) Cycle-Safe Trees
+// ============================================================================
+
+test "w14_icu_select_inside_plural_forwards_pound_and_non_plural_apostrophe_hash" {
+    // 1. `plural` -> nested `select` MUST forward `pound_text` (`#`)!
+    let pat_pf = "{n, plural, one{{g, select, f{# girl} other{# person}}} other{{g, select, f{# girls} other{# people}}}}"
+    let args = MessageArgs.new()
+    args.set_int("n", 1i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural->select 1 girl", format_icu(pat_pf, "en", args)?, "1 girl")
+    args.set_str("g", "m")
+    std.test.assert_eq("plural->select 1 person", format_icu(pat_pf, "en", args)?, "1 person")
+    args.set_int("n", 4i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural->select 4 girls", format_icu(pat_pf, "en", args)?, "4 girls")
+
+    // With `offset:1`, nested `select` receives the offset-adjusted `#` value!
+    let pat_off = "{n, plural, offset:1 =1{Only {g, select, f{her} other{them}}} one{{g, select, f{# other girl} other{# other person}}} other{{g, select, f{# other girls} other{# other people}}}}"
+    args.set_int("n", 2i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural offset->select", format_icu(pat_off, "en", args)?, "1 other girl")
+
+    // 2. Outside `plural`/`selectordinal`, `'#` MUST NOT enter quote mode!
+    let pat_sel_hash = "{g, select, other{item '#1 {name}}}"
+    let a2 = MessageArgs.new()
+    a2.set_str("g", "x")
+    a2.set_str("name", "Excalibur")
+    std.test.assert_eq("select '#1 literal + var", format_icu(pat_sel_hash, "en", a2)?, "item '#1 Excalibur")
+
+    // Inside `plural`, `'#` DOES quote `#` cleanly when closed with `'`, while still interpolating `{name}`!
+    let pat_pl_quote = "{n, plural, one{item '#1' has # {name}} other{items '#1' have # {name}}}"
+    let a3 = MessageArgs.new()
+    a3.set_int("n", 1i64)
+    a3.set_str("name", "slot")
+    std.test.assert_eq("plural quoted '#1' + live #", format_icu(pat_pl_quote, "en", a3)?, "item #1 has 1 slot")
+}
+
+test "w14_xliff_hardened_comments_cdata_quoted_gt_inline_tags_and_multi_segment" {
+    // 1. XLIFF 1.2 with XML comments (including commented-out trans-unit), `>` in quoted attrs,
+    //    inline `<g>`, `<x/>`, `<ph>` tags, and `<![CDATA[...]]>`!
+    let xliff12 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- <trans-unit id=\"commented_out\"><source>NO</source><target>NO</target></trans-unit> -->\n<xliff version=\"1.2\"><file source-language=\"en\" target-language=\"fr\"><body>\n  <trans-unit id=\"a>b\" resname=\"ctx > 0\">\n    <!-- inline comment inside unit -->\n    <source>Press <x id=\"1\" equiv-text=\"a>b\"/> to <g id=\"2\">open</g> <ph id=\"3\">{item}</ph></source>\n    <target>Appuyez <!-- mid -->sur <x id=\"1\"/> pour <g id=\"2\" ctype=\"x-bold\">ouvrir</g> <ph id=\"3\">{item}</ph></target>\n    <note><![CDATA[Literal <tag> & &lt;not_unescaped&gt; > ok]]></note>\n  </trans-unit>\n  <trans-unit id=\"cdata_val\">\n    <source>Formula</source>\n    <target><![CDATA[x < y && y > z </target>]]></target>\n  </trans-unit>\n</body></file></xliff>"
+
+    let t12 = parse_xliff(xliff12)?
+    std.test.assert_eq("commented unit skipped -> 2 entries", t12.len(), 2u64)
+    assert t12.get_entry(.None, "commented_out") is .None
+    let .Some(e1) = t12.get_entry(.Some("ctx > 0"), "a>b") else { assert false; return }
+    std.test.assert_eq("inline tags stripped cleanly", e1.translation, "Appuyez sur  pour ouvrir {item}")
+    std.test.assert_eq("CDATA note preserved verbatim", e1.note, .Some("Literal <tag> & &lt;not_unescaped&gt; > ok"))
+    let .Some(e2) = t12.get_entry(.None, "cdata_val") else { assert false; return }
+    std.test.assert_eq("CDATA target with </target> verbatim", e2.translation, "x < y && y > z </target>")
+
+    // 2. XLIFF 2.0 multi-segment `<unit>` (including `<ignorable>`, partial missing `<target>`, inline `<g>` & `<ph>`)
+    let xliff20 = "<xliff version=\"2.0\" srcLang=\"en\" trgLang=\"de\"><file id=\"f1\">\n  <unit id=\"multi_seg\" resname=\"story\">\n    <notes><note>Multi-sentence dialogue</note></notes>\n    <segment id=\"s1\"><source>Hello <g id=\"1\">world</g>.</source><target>Hallo <g id=\"1\">Welt</g>.</target></segment>\n    <ignorable><source> </source></ignorable>\n    <segment id=\"s2\"><source>Welcome <ph id=\"2\">{hero}</ph>!</source><target>Willkommen <ph id=\"2\">{hero}</ph>!</target></segment>\n    <ignorable><source> </source></ignorable>\n    <segment id=\"s3\"><source>Ready?</source></segment>\n  </unit>\n</file></xliff>"
+
+    let t20 = parse_xliff(xliff20)?
+    std.test.assert_eq("xliff 2.0 locale", t20.locale, "de")
+    std.test.assert_eq("xliff 2.0 unit count", t20.len(), 1u64)
+    let .Some(em) = t20.get_entry(.Some("story"), "multi_seg") else { assert false; return }
+    std.test.assert_eq("all 3 segments joined with ignorable spaces & fallback", em.translation, "Hallo Welt. Willkommen {hero}! Ready?")
+    std.test.assert_eq("unit note preserved", em.note, .Some("Multi-sentence dialogue"))
+}
+
+priv fn count_uia_nodes(nodes: [UiaNode]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..nodes.len() {
+        total += 1u64 + count_uia_nodes(nodes[i].children.view_of())
+    }
+    total
+}
+
+priv fn count_at_spi_nodes(nodes: [AtSpiNode]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..nodes.len() {
+        total += 1u64 + count_at_spi_nodes(nodes[i].children.view_of())
+    }
+    total
+}
+
+test "w14_screen_reader_on_children_index_and_multi_node_cycle_guard" {
+    // Construct a 2-node parent cycle (`a` <-> `b`) with child `c` under `b`, plus a 3-node cycle
+    // (`x` -> `y` -> `z` -> `x`) and a normal root `r` with child `r_child`.
+    let make_el = |id: str, parent: Option<str>| -> Element {
+        let ab = About.default()
+        ab.id = id.clone()
+        ab.role = "panel"
+        ab.name = id.clone()
+        ab.parent = match parent {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+        Element { about: move ab, bounds: [0.0f32, 0.0f32, 10.0f32, 10.0f32], outside: false, scroll: .None, lines: .None }
+    }
+
+    let els = Vec.new<Element>()
+    els.push(make_el("r", .None))
+    els.push(make_el("r_child", .Some("r")))
+    els.push(make_el("a", .Some("b")))
+    els.push(make_el("b", .Some("a")))
+    els.push(make_el("c", .Some("b")))
+    els.push(make_el("x", .Some("z")))
+    els.push(make_el("y", .Some("x")))
+    els.push(make_el("z", .Some("y")))
+
+    let uia_roots = build_uia_tree(els.view_of(), "r_child")
+    let spi_roots = build_at_spi_tree(els.view_of(), "r_child")
+
+    // Zero infinite recursion AND zero silently dropped nodes (all 8 elements accounted for exactly once)!
+    std.test.assert_eq("all 8 UIA nodes preserved without cycles/drops", count_uia_nodes(uia_roots.view_of()), 8u64)
+    std.test.assert_eq("all 8 AT-SPI nodes preserved without cycles/drops", count_at_spi_nodes(spi_roots.view_of()), 8u64)
+    std.test.assert_eq("normal root first", uia_roots[0u64].automation_id, "r")
+    std.test.assert_eq("normal root child attached", uia_roots[0u64].children.len(), 1u64)
+    std.test.assert_eq("at-spi normal root first", spi_roots[0u64].id, "r")
+}

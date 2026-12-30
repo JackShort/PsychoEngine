@@ -1,0 +1,1713 @@
+/// UE5/6-parity Pose Warping (`OrientationWarping`, `StrideWarping`, `SlopeWarping`) and
+/// shared hierarchical `RigHierarchy` / `RigPose` / exact 2-bone IK primitives for
+/// `pe-animation` (`plugins/character-animation`).
+///
+/// 1. **Orientation Warping (`solve_orientation_warping`)**:
+///    - Smoothly distributes locomotion heading offset (`[-180°, +180°]` cardinal-angle delta)
+///      across the pelvis and spine chain while counter-rotating legs / IK feet with minimum
+///      foot-separation guard so 4-way/8-way strafing never looks stiff or crossed-legged.
+/// 2. **Stride Warping (`solve_stride_warping`)**:
+///    - Scales hip/pelvis stride displacement and leg IK foot targets proportionally to
+///      `actual_speed / authored_clip_speed` (clamped `[0.35, 1.85]`) with automatic cosine-law
+///      pelvis drop compensation (`sqrt(L² - (s/2)²)`) and hard reachability clamping so
+///      characters never ice-skate or hyper-extend legs.
+/// 3. **Slope Warping (`solve_slope_warping`)**:
+///    - Tilts pelvis, lowers pelvis to lowest foot, and adjusts uphill/downhill foot IK targets
+///      + ankle pitch/roll to match live floor/terrain normals and heights smoothly via
+///      unconditionally stable critically-damped springs.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+// ============================================================================
+// Shared Hierarchical Skeleton (`RigHierarchy`) & Evaluatable Pose (`RigPose`)
+// ============================================================================
+
+/// Topological skeleton hierarchy (`parent[i] < i`, `-1` for root) shared by Pose Warping
+/// and Control Rig / Multi-Effector Full-Body PBIK.
+pub struct RigHierarchy {
+    pub names: Vec<str>
+    pub parents: Vec<i32>
+    pub rest_local_pos: Vec<[f32; 3]>
+    pub rest_local_rot: Vec<[f32; 4]>
+    pub rest_global_pos: Vec<[f32; 3]>
+    pub rest_global_rot: Vec<[f32; 4]>
+    pub bone_lengths: Vec<f32>
+}
+
+@deterministic
+pub fn RigHierarchy.new(
+    move names: Vec<str>,
+    move parents: Vec<i32>,
+    move rest_local_pos: Vec<[f32; 3]>,
+    move rest_local_rot: Vec<[f32; 4]>,
+) -> RigHierarchy {
+    let n = parents.len()
+    let (gpos, grot) = compute_skeleton_fk(parents.view_of(), rest_local_pos.view_of(), rest_local_rot.view_of())
+    let lengths = Vec.filled<f32>(n, 0.0f32)
+    for i in 0u64..n {
+        let p = parents[i]
+        if p >= 0i32 && p.to_u64() < i {
+            lengths[i] = length3(sub3(gpos[i], gpos[p.to_u64()]))
+        }
+    }
+    RigHierarchy {
+        names: move names
+        parents: move parents
+        rest_local_pos: move rest_local_pos
+        rest_local_rot: move rest_local_rot
+        rest_global_pos: move gpos
+        rest_global_rot: move grot
+        bone_lengths: move lengths
+    }
+}
+
+pub fn RigHierarchy.clone_hierarchy(h: RigHierarchy) -> RigHierarchy {
+    let names = Vec.with_capacity<str>(h.names.len())
+    for i in 0u64..h.names.len() { names.push(h.names[i].clone()) }
+    let parents = Vec.with_capacity<i32>(h.parents.len())
+    for i in 0u64..h.parents.len() { parents.push(h.parents[i]) }
+    RigHierarchy {
+        names: move names
+        parents: move parents
+        rest_local_pos: clone_vec_v3(h.rest_local_pos.view_of())
+        rest_local_rot: clone_vec_v4(h.rest_local_rot.view_of())
+        rest_global_pos: clone_vec_v3(h.rest_global_pos.view_of())
+        rest_global_rot: clone_vec_v4(h.rest_global_rot.view_of())
+        bone_lengths: clone_vec_f32(h.bone_lengths.view_of())
+    }
+}
+
+pub fn RigHierarchy.find_bone(h: RigHierarchy, name: str) -> Option<u32> {
+    for i in 0u64..h.names.len() {
+        if h.names[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Appends a child bone (e.g., ponytail, cape, weapon socket) to a `RigHierarchy` and returns its bone index.
+@deterministic
+pub fn RigHierarchy.add_bone(
+    mut h: RigHierarchy,
+    name: str,
+    parent: i32,
+    local_pos: [f32; 3],
+    local_rot: [f32; 4],
+) -> u32 {
+    let idx = h.parents.len()
+    let lr = qnorm(local_rot)
+    let (gp, gr, blen) = if parent >= 0i32 && parent.to_u64() < idx {
+        let pu = parent.to_u64()
+        let p = add3(h.rest_global_pos[pu], rot3(h.rest_global_rot[pu], local_pos))
+        let r = qnorm(qmul(h.rest_global_rot[pu], lr))
+        (p, r, length3(sub3(p, h.rest_global_pos[pu])))
+    } else {
+        (local_pos, lr, 0.0f32)
+    }
+    h.names.push(name.clone())
+    h.parents.push(parent)
+    h.rest_local_pos.push(local_pos)
+    h.rest_local_rot.push(lr)
+    h.rest_global_pos.push(gp)
+    h.rest_global_rot.push(gr)
+    h.bone_lengths.push(blen)
+    idx.to_u32()
+}
+
+/// Canonical 22-bone humanoid rig (pelvis, 3 spine + neck/head, L/R arms with forearm twist,
+/// L/R legs, and ponytail spring chain) for tests, presets, and Control Rig authoring.
+///
+/// Indices:
+/// `0: pelvis`, `1: spine_01`, `2: spine_02`, `3: chest`, `4: neck`, `5: head`,
+/// `6: l_clavicle`, `7: l_upper_arm`, `8: l_forearm`, `9: l_hand`, `10: l_forearm_twist`,
+/// `11: r_clavicle`, `12: r_upper_arm`, `13: r_forearm`, `14: r_hand`, `15: r_forearm_twist`,
+/// `16: l_thigh`, `17: l_shin`, `18: l_foot`,
+/// `19: r_thigh`, `20: r_shin`, `21: r_foot`
+@deterministic
+pub fn RigHierarchy.humanoid_22() -> RigHierarchy {
+    let names: Vec<str> = [
+        "pelvis", "spine_01", "spine_02", "chest", "neck", "head",
+        "l_clavicle", "l_upper_arm", "l_forearm", "l_hand", "l_forearm_twist",
+        "r_clavicle", "r_upper_arm", "r_forearm", "r_hand", "r_forearm_twist",
+        "l_thigh", "l_shin", "l_foot",
+        "r_thigh", "r_shin", "r_foot",
+    ]
+    let parents: Vec<i32> = [
+        -1i32, 0i32, 1i32, 2i32, 3i32, 4i32,
+        3i32, 6i32, 7i32, 8i32, 8i32,
+        3i32, 11i32, 12i32, 13i32, 13i32,
+        0i32, 16i32, 17i32,
+        0i32, 19i32, 20i32,
+    ]
+    let rest_local_pos: Vec<[f32; 3]> = [
+        [0.0f32, 0.95f32, 0.0f32],    // 0 pelvis
+        [0.0f32, 0.16f32, 0.0f32],    // 1 spine_01 (y=1.11)
+        [0.0f32, 0.17f32, 0.0f32],    // 2 spine_02 (y=1.28)
+        [0.0f32, 0.17f32, 0.0f32],    // 3 chest    (y=1.45)
+        [0.0f32, 0.14f32, 0.0f32],    // 4 neck     (y=1.59)
+        [0.0f32, 0.13f32, 0.0f32],    // 5 head     (y=1.72)
+        [-0.08f32, 0.02f32, 0.0f32],  // 6 l_clavicle
+        [-0.12f32, -0.02f32, 0.0f32], // 7 l_upper_arm (-0.20, 1.45, 0)
+        [-0.30f32, 0.0f32, 0.0f32],   // 8 l_forearm   (-0.50, 1.45, 0)
+        [-0.28f32, 0.0f32, 0.0f32],   // 9 l_hand      (-0.78, 1.45, 0)
+        [-0.14f32, 0.0f32, 0.0f32],   // 10 l_forearm_twist
+        [0.08f32, 0.02f32, 0.0f32],   // 11 r_clavicle
+        [0.12f32, -0.02f32, 0.0f32],  // 12 r_upper_arm (+0.20, 1.45, 0)
+        [0.30f32, 0.0f32, 0.0f32],    // 13 r_forearm   (+0.50, 1.45, 0)
+        [0.28f32, 0.0f32, 0.0f32],    // 14 r_hand      (+0.78, 1.45, 0)
+        [0.14f32, 0.0f32, 0.0f32],    // 15 r_forearm_twist
+        [-0.10f32, -0.03f32, 0.0f32], // 16 l_thigh (-0.10, 0.92, 0)
+        [0.0f32, -0.44f32, 0.0f32],   // 17 l_shin  (-0.10, 0.48, 0)
+        [0.0f32, -0.43f32, 0.0f32],   // 18 l_foot  (-0.10, 0.05, 0)
+        [0.10f32, -0.03f32, 0.0f32],  // 19 r_thigh (+0.10, 0.92, 0)
+        [0.0f32, -0.44f32, 0.0f32],   // 20 r_shin  (+0.10, 0.48, 0)
+        [0.0f32, -0.43f32, 0.0f32],   // 21 r_foot  (+0.10, 0.05, 0)
+    ]
+    let rest_local_rot = Vec.filled<[f32; 4]>(22u64, IDENTITY)
+    RigHierarchy.new(move names, move parents, move rest_local_pos, move rest_local_rot)
+}
+
+pub fn RigHierarchy.encode(h: RigHierarchy, mut w: BinWriter) {
+    w.u32(h.names.len().to_u32())
+    for i in 0u64..h.names.len() { w.str(h.names[i]) }
+    w.u32(h.parents.len().to_u32())
+    for i in 0u64..h.parents.len() { w.u32(h.parents[i].to_u32()) }
+    w.vec_v3(h.rest_local_pos.view_of())
+    w.vec_v4(h.rest_local_rot.view_of())
+}
+
+pub fn RigHierarchy.decode(mut r: BinReader, data: [u8]) -> RigHierarchy fails { AnimError } {
+    let nn = r.seq_len(data, 4u64)?
+    let names = Vec.with_capacity<str>(nn)
+    for _ in 0u64..nn { names.push(r.string(data, MAX_STRING_LEN)?) }
+    let np = r.seq_len(data, 4u64)?
+    let parents = Vec.with_capacity<i32>(np)
+    for _ in 0u64..np { parents.push(r.u32(data)?.to_i32()) }
+    let rlp = r.vec_v3(data)?
+    let rlr = r.vec_v4(data)?
+    if names.len() != parents.len() || rlp.len() != parents.len() || rlr.len() != parents.len() {
+        fail anim_err("RigHierarchy decode: mismatched bone arrays")
+    }
+    RigHierarchy.new(move names, move parents, move rlp, move rlr)
+}
+
+/// Evaluatable hierarchical bone pose (both local and component-space global transforms).
+pub struct RigPose {
+    pub local_pos: Vec<[f32; 3]>
+    pub local_rot: Vec<[f32; 4]>
+    pub global_pos: Vec<[f32; 3]>
+    pub global_rot: Vec<[f32; 4]>
+}
+
+@deterministic
+pub fn RigPose.from_rest(h: view RigHierarchy) -> RigPose {
+    RigPose {
+        local_pos: clone_vec_v3(h.rest_local_pos.view_of())
+        local_rot: clone_vec_v4(h.rest_local_rot.view_of())
+        global_pos: clone_vec_v3(h.rest_global_pos.view_of())
+        global_rot: clone_vec_v4(h.rest_global_rot.view_of())
+    }
+}
+
+pub fn RigPose.empty() -> RigPose {
+    RigPose {
+        local_pos: Vec.new<[f32; 3]>()
+        local_rot: Vec.new<[f32; 4]>()
+        global_pos: Vec.new<[f32; 3]>()
+        global_rot: Vec.new<[f32; 4]>()
+    }
+}
+
+pub fn RigPose.clone_pose(p: RigPose) -> RigPose {
+    RigPose {
+        local_pos: clone_vec_v3(p.local_pos.view_of())
+        local_rot: clone_vec_v4(p.local_rot.view_of())
+        global_pos: clone_vec_v3(p.global_pos.view_of())
+        global_rot: clone_vec_v4(p.global_rot.view_of())
+    }
+}
+
+/// Zero-allocation in-place forward kinematics updating `global_pos` and `global_rot`.
+@deterministic
+pub fn RigPose.recompute_fk(mut p: RigPose, parents: [i32]) {
+    let n = parents.len()
+    for i in 0u64..n {
+        let lp = if i < p.local_pos.len() { p.local_pos[i] } else { ZERO_V3 }
+        let lr = if i < p.local_rot.len() { qnorm(p.local_rot[i]) } else { IDENTITY }
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            p.global_pos[i] = lp
+            p.global_rot[i] = lr
+        } else {
+            let pu = par.to_u64()
+            p.global_pos[i] = add3(p.global_pos[pu], rot3(p.global_rot[pu], lp))
+            p.global_rot[i] = qnorm(qmul(p.global_rot[pu], lr))
+        }
+    }
+}
+
+/// Synchronizes `local_rot` (and root `local_pos`) from modified `global_rot` / `global_pos`.
+@deterministic
+pub fn RigPose.sync_local_rot_from_global(mut p: RigPose, parents: [i32]) {
+    let n = parents.len()
+    for i in 0u64..n {
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            p.local_pos[i] = p.global_pos[i]
+            p.local_rot[i] = qnorm(p.global_rot[i])
+        } else {
+            let pu = par.to_u64()
+            p.local_rot[i] = qnorm(qmul(qinv(p.global_rot[pu]), p.global_rot[i]))
+        }
+    }
+}
+
+/// Converts solved component-space pose into world-space 4x4 joint matrices for `pose_cache`.
+@deterministic
+pub fn RigPose.to_world_matrices(p: RigPose, root: ActorPose) -> Vec<pe_math.Mat4> {
+    let n = p.global_pos.len()
+    let out = Vec.with_capacity<pe_math.Mat4>(n)
+    for i in 0u64..n {
+        out.push(root.joint_world_matrix(p.global_pos[i], p.global_rot[i]))
+    }
+    out
+}
+
+/// Reconstructs an exact hierarchical `RigPose` (local + global transforms) from component-space
+/// global joint positions and rotations (e.g., live `PostureComponent` or `pose_cache` animation).
+@deterministic
+pub fn RigPose.from_global_transforms(
+    parents: [i32],
+    gpos: [[f32; 3]],
+    grot: [[f32; 4]],
+) -> RigPose {
+    let n = parents.len()
+    let local_pos = Vec.with_capacity<[f32; 3]>(n)
+    let local_rot = Vec.with_capacity<[f32; 4]>(n)
+    let global_pos = Vec.with_capacity<[f32; 3]>(n)
+    let global_rot = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let gp = if i < gpos.len() { gpos[i] } else { ZERO_V3 }
+        let gr = if i < grot.len() { qnorm(grot[i]) } else { IDENTITY }
+        global_pos.push(gp)
+        global_rot.push(gr)
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            local_pos.push(gp)
+            local_rot.push(gr)
+        } else {
+            let pu = par.to_u64()
+            let inv_p = qinv(global_rot[pu])
+            local_pos.push(rot3(inv_p, sub3(gp, global_pos[pu])))
+            local_rot.push(qnorm(qmul(inv_p, gr)))
+        }
+    }
+    let pose = RigPose {
+        local_pos: move local_pos
+        local_rot: move local_rot
+        global_pos: move global_pos
+        global_rot: move global_rot
+    }
+    pose.recompute_fk(parents)
+    pose
+}
+
+pub fn RigPose.encode(p: RigPose, mut w: BinWriter) {
+    w.vec_v3(p.local_pos.view_of())
+    w.vec_v4(p.local_rot.view_of())
+    w.vec_v3(p.global_pos.view_of())
+    w.vec_v4(p.global_rot.view_of())
+}
+
+pub fn RigPose.decode(mut r: BinReader, data: [u8]) -> RigPose fails { AnimError } {
+    RigPose {
+        local_pos: r.vec_v3(data)?
+        local_rot: r.vec_v4(data)?
+        global_pos: r.vec_v3(data)?
+        global_rot: r.vec_v4(data)?
+    }
+}
+
+// ============================================================================
+// Exact Analytical 2-Bone IK Helper on `RigPose`
+// ============================================================================
+
+/// 40-byte leg/arm 2-bone IK chain descriptor.
+@derive(Copy, Eq, Show)
+pub struct LegIkChain {
+    pub thigh: u32
+    pub shin: u32
+    pub foot: u32
+    pub pole_dir: [f32; 3]
+    pub sole_height: f32
+    pub is_left: bool
+}
+
+/// 12-byte options struct for `solve_two_bone_ik_on_pose`.
+@derive(Copy, Eq, Show)
+pub struct TwoBoneIkOptions {
+    pub pole_is_world_pos: bool
+    pub allow_stretch: bool
+    pub max_stretch: f32
+}
+
+pub fn TwoBoneIkOptions.rigid_dir() -> TwoBoneIkOptions {
+    TwoBoneIkOptions { pole_is_world_pos: false, allow_stretch: false, max_stretch: 1.0f32 }
+}
+
+/// Solves exact analytical law-of-cosines 2-bone IK on `(root_idx -> mid_idx -> end_idx)`
+/// inside `pose`, updating `local_rot` and recomputing FK cleanly.
+/// Returns the achieved end-effector position in component space.
+@deterministic
+pub fn solve_two_bone_ik_on_pose(
+    parents: [i32],
+    mut pose: RigPose,
+    root_idx: u64,
+    mid_idx: u64,
+    end_idx: u64,
+    target_pos: [f32; 3],
+    pole_hint: [f32; 3],
+    weight: f32,
+    opts: TwoBoneIkOptions,
+) -> [f32; 3] {
+    let n = parents.len()
+    if root_idx >= n || mid_idx >= n || end_idx >= n || weight <= 1.0e-5f32 {
+        return if end_idx < n { pose.global_pos[end_idx] } else { ZERO_V3 }
+    }
+    let w = saturate(weight)
+    let p_a = pose.global_pos[root_idx]
+    let p_b = pose.global_pos[mid_idx]
+    let p_c = pose.global_pos[end_idx]
+
+    let ab = sub3(p_b, p_a)
+    let bc = sub3(p_c, p_b)
+    let l1 = length3(ab)
+    let l2 = length3(bc)
+    if l1 < 1.0e-5f32 || l2 < 1.0e-5f32 {
+        return p_c
+    }
+
+    let goal = lerp3(p_c, target_pos, w)
+    let to_goal = sub3(goal, p_a)
+    let dist_raw = length3(to_goal)
+    let min_d = std.f32.abs(l1 - l2) + 1.0e-4f32
+    let max_d = (l1 + l2) - 1.0e-4f32
+
+    let eff_l1 = l1
+    let eff_l2 = l2
+    if opts.allow_stretch && opts.max_stretch > 1.0f32 && dist_raw > max_d {
+        let stretch = pe_math.f32_min(dist_raw / (l1 + l2), opts.max_stretch)
+        eff_l1 = l1 * stretch
+        eff_l2 = l2 * stretch
+        max_d = (eff_l1 + eff_l2) - 1.0e-4f32
+    }
+
+    let d = pe_math.f32_clamp(dist_raw, min_d, max_d)
+    let dir = normalized3(to_goal, normalized3(ab, [0.0f32, -1.0f32, 0.0f32]))
+
+    // Law of cosines for exact knee/elbow triangle height `h` and radius `r`
+    let h = (eff_l1 * eff_l1 - eff_l2 * eff_l2 + d * d) / (2.0f32 * d)
+    let r = sqrt_f32(pe_math.f32_max(eff_l1 * eff_l1 - h * h, 0.0f32))
+
+    let pole_vec = if opts.pole_is_world_pos { sub3(pole_hint, p_a) } else { pole_hint }
+    let proj_pole = sub3(pole_vec, scale3(dir, dot3(pole_vec, dir)))
+    let proj_cur = sub3(ab, scale3(dir, dot3(ab, dir)))
+    let bend_dir = if len_sq3(proj_pole) > 1.0e-6f32 {
+        normalized3(proj_pole, orthogonal(dir))
+    } else if len_sq3(proj_cur) > 1.0e-6f32 {
+        normalized3(proj_cur, orthogonal(dir))
+    } else {
+        orthogonal(dir)
+    }
+
+    let new_b = add3(p_a, add3(scale3(dir, h), scale3(bend_dir, r)))
+    let new_c = add3(p_a, scale3(dir, d))
+
+    // Rotate root bone so `ab` aligns with `new_b - p_a`
+    let q_delta_a = turn(ab, sub3(new_b, p_a))
+    let new_rot_a = qnorm(qmul(q_delta_a, pose.global_rot[root_idx]))
+    let par_a = parents[root_idx]
+    pose.local_rot[root_idx] = if par_a >= 0i32 && par_a.to_u64() < root_idx {
+        qnorm(qmul(qinv(pose.global_rot[par_a.to_u64()]), new_rot_a))
+    } else {
+        new_rot_a
+    }
+
+    // Rotate mid bone (starting from its rotated-by-root orientation) so `bc'` aligns with `new_c - new_b`
+    let bc_after_a = rot3(q_delta_a, bc)
+    let mid_rot_after_a = qnorm(qmul(q_delta_a, pose.global_rot[mid_idx]))
+    let q_delta_b = turn(bc_after_a, sub3(new_c, new_b))
+    let new_rot_b = qnorm(qmul(q_delta_b, mid_rot_after_a))
+    pose.local_rot[mid_idx] = qnorm(qmul(qinv(new_rot_a), new_rot_b))
+
+    if opts.allow_stretch && opts.max_stretch > 1.0f32 && dist_raw > (l1 + l2) {
+        let stretch = pe_math.f32_min(dist_raw / (l1 + l2), opts.max_stretch)
+        pose.local_pos[mid_idx] = scale3(pose.local_pos[mid_idx], stretch)
+        pose.local_pos[end_idx] = scale3(pose.local_pos[end_idx], stretch)
+    }
+
+    pose.recompute_fk(parents)
+    pose.global_pos[end_idx]
+}
+
+// ============================================================================
+// Critically-Damped Deterministic Springs (`SpringF32`, `SpringV3`)
+// ============================================================================
+
+/// 8-byte unconditionally stable implicit critically-damped scalar spring.
+@derive(Copy, Eq, Show)
+pub struct SpringF32 {
+    pub value: f32
+    pub velocity: f32
+}
+
+pub fn SpringF32.at(v: f32) -> SpringF32 {
+    SpringF32 { value: v, velocity: 0.0f32 }
+}
+
+@deterministic
+pub fn SpringF32.step(mut s: SpringF32, target: f32, omega: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 || omega <= 0.0f32 {
+        s.value = target
+        s.velocity = 0.0f32
+        return target
+    }
+    let f = 1.0f32 + 2.0f32 * dt * omega
+    let oo = omega * omega
+    let hoo = dt * oo
+    let hhoo = dt * hoo
+    let det_inv = 1.0f32 / (f + hhoo)
+    let x = f * s.value + dt * s.velocity + hhoo * target
+    let v = s.velocity + hoo * (target - s.value)
+    s.value = x * det_inv
+    s.velocity = v * det_inv
+    s.value
+}
+
+/// 24-byte unconditionally stable implicit critically-damped 3D vector spring.
+@derive(Copy, Eq, Show)
+pub struct SpringV3 {
+    pub value: [f32; 3]
+    pub velocity: [f32; 3]
+}
+
+pub fn SpringV3.at(v: [f32; 3]) -> SpringV3 {
+    SpringV3 { value: v, velocity: ZERO_V3 }
+}
+
+@deterministic
+pub fn SpringV3.step(mut s: SpringV3, target: [f32; 3], omega: f32, dt: f32) -> [f32; 3] {
+    if dt <= 0.0f32 || omega <= 0.0f32 {
+        s.value = target
+        s.velocity = ZERO_V3
+        return target
+    }
+    let f = 1.0f32 + 2.0f32 * dt * omega
+    let oo = omega * omega
+    let hoo = dt * oo
+    let hhoo = dt * hoo
+    let det_inv = 1.0f32 / (f + hhoo)
+    for k in 0u64..3u64 {
+        let x = f * s.value[k] + dt * s.velocity[k] + hhoo * target[k]
+        let v = s.velocity[k] + hoo * (target[k] - s.value[k])
+        s.value[k] = x * det_inv
+        s.velocity[k] = v * det_inv
+    }
+    s.value
+}
+
+// ============================================================================
+// PART 1: Orientation Warping (UE `FAnimNode_OrientationWarping`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CardinalDirection {
+    Forward
+    Right
+    Left
+    Backward
+    ForwardRight
+    ForwardLeft
+    BackwardRight
+    BackwardLeft
+}
+
+/// Selects the nearest 4-way or 8-way cardinal animation direction for a locomotion heading
+/// offset `heading_rad` in `[-PI, +PI]` and returns `(cardinal, residual_warp_rad)`.
+@deterministic
+pub fn select_cardinal_direction(heading_rad: f32, eight_way: bool) -> (CardinalDirection, f32) {
+    let a = wrap_angle_pi(heading_rad)
+    let abs_a = std.f32.abs(a)
+    if !eight_way {
+        if abs_a <= FRAC_PI_2_F32 * 0.5f32 {
+            return (.Forward, a)
+        }
+        if abs_a >= FRAC_PI_2_F32 * 1.5f32 {
+            return (.Backward, wrap_angle_pi(a - PI_F32))
+        }
+        if a > 0.0f32 {
+            return (.Right, wrap_angle_pi(a - FRAC_PI_2_F32))
+        }
+        return (.Left, wrap_angle_pi(a + FRAC_PI_2_F32))
+    }
+    let step = PI_F32 * 0.25f32
+    let half = step * 0.5f32
+    if abs_a <= half { return (.Forward, a) }
+    if a > half && a <= step + half { return (.ForwardRight, wrap_angle_pi(a - step)) }
+    if a > step + half && a <= 2.0f32 * step + half { return (.Right, wrap_angle_pi(a - 2.0f32 * step)) }
+    if a > 2.0f32 * step + half && a <= 3.0f32 * step + half { return (.BackwardRight, wrap_angle_pi(a - 3.0f32 * step)) }
+    if a < -half && a >= -(step + half) { return (.ForwardLeft, wrap_angle_pi(a + step)) }
+    if a < -(step + half) && a >= -(2.0f32 * step + half) { return (.Left, wrap_angle_pi(a + 2.0f32 * step)) }
+    if a < -(2.0f32 * step + half) && a >= -(3.0f32 * step + half) { return (.BackwardLeft, wrap_angle_pi(a + 3.0f32 * step)) }
+    (.Backward, wrap_angle_pi(a - PI_F32))
+}
+
+/// Configuration for UE-parity `OrientationWarping`.
+pub struct OrientationWarpConfig {
+    pub pelvis_bone: u32
+    pub spine_bones: Vec<u32>
+    pub spine_weights: Vec<f32>
+    pub legs: Vec<LegIkChain>
+    pub upper_body_counter_weight: f32
+    pub max_warp_angle_rad: f32
+    pub interp_speed: f32
+    pub min_foot_separation: f32
+    pub stabilize_ik_feet: bool
+    pub eight_way: bool
+}
+
+pub fn OrientationWarpConfig.humanoid_22() -> OrientationWarpConfig {
+    let legs: Vec<LegIkChain> = [
+        LegIkChain { thigh: 16u32, shin: 17u32, foot: 18u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: true },
+        LegIkChain { thigh: 19u32, shin: 20u32, foot: 21u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: false },
+    ]
+    OrientationWarpConfig {
+        pelvis_bone: 0u32
+        spine_bones: [1u32, 2u32, 3u32]
+        spine_weights: [0.33333334f32, 0.33333334f32, 0.33333334f32]
+        legs: move legs
+        upper_body_counter_weight: 1.0f32
+        max_warp_angle_rad: 1.0471976f32 // 60 deg
+        interp_speed: 14.0f32
+        min_foot_separation: 0.14f32
+        stabilize_ik_feet: true
+        eight_way: false
+    }
+}
+
+pub fn OrientationWarpConfig.clone_cfg(c: OrientationWarpConfig) -> OrientationWarpConfig {
+    let legs = Vec.with_capacity<LegIkChain>(c.legs.len())
+    for i in 0u64..c.legs.len() { legs.push(c.legs[i]) }
+    OrientationWarpConfig {
+        pelvis_bone: c.pelvis_bone
+        spine_bones: clone_vec_u32(c.spine_bones.view_of())
+        spine_weights: clone_vec_f32(c.spine_weights.view_of())
+        legs: move legs
+        upper_body_counter_weight: c.upper_body_counter_weight
+        max_warp_angle_rad: c.max_warp_angle_rad
+        interp_speed: c.interp_speed
+        min_foot_separation: c.min_foot_separation
+        stabilize_ik_feet: c.stabilize_ik_feet
+        eight_way: c.eight_way
+    }
+}
+
+pub fn OrientationWarpConfig.encode(c: OrientationWarpConfig, mut w: BinWriter) {
+    w.u32(c.pelvis_bone)
+    w.vec_u32(c.spine_bones.view_of())
+    w.vec_f32(c.spine_weights.view_of())
+    w.u32(c.legs.len().to_u32())
+    for i in 0u64..c.legs.len() {
+        let l = c.legs[i]
+        w.u32(l.thigh); w.u32(l.shin); w.u32(l.foot); w.v3(l.pole_dir); w.f32(l.sole_height); w.bool(l.is_left)
+    }
+    w.f32(c.upper_body_counter_weight); w.f32(c.max_warp_angle_rad)
+    w.f32(c.interp_speed); w.f32(c.min_foot_separation)
+    w.bool(c.stabilize_ik_feet); w.bool(c.eight_way)
+}
+
+pub fn OrientationWarpConfig.decode(mut r: BinReader, data: [u8]) -> OrientationWarpConfig fails { AnimError } {
+    let pelvis_bone = r.u32(data)?
+    let spine_bones = r.vec_u32(data)?
+    let spine_weights = r.vec_f32(data)?
+    let nl = r.seq_len(data, 29u64)?
+    let legs = Vec.with_capacity<LegIkChain>(nl)
+    for _ in 0u64..nl {
+        legs.push(LegIkChain {
+            thigh: r.u32(data)?, shin: r.u32(data)?, foot: r.u32(data)?,
+            pole_dir: r.v3(data)?, sole_height: r.f32(data)?, is_left: r.bool(data)?,
+        })
+    }
+    OrientationWarpConfig {
+        pelvis_bone, spine_bones: move spine_bones, spine_weights: move spine_weights, legs: move legs,
+        upper_body_counter_weight: r.f32(data)?, max_warp_angle_rad: r.f32(data)?,
+        interp_speed: r.f32(data)?, min_foot_separation: r.f32(data)?,
+        stabilize_ik_feet: r.bool(data)?, eight_way: r.bool(data)?,
+    }
+}
+
+/// 12-byte persistent temporal smoothing state for `OrientationWarping`.
+@derive(Copy, Eq, Show)
+pub struct OrientationWarpState {
+    pub current_yaw_rad: f32
+    pub yaw_velocity: f32
+    pub initialized: bool
+}
+
+pub fn OrientationWarpState.default() -> OrientationWarpState {
+    OrientationWarpState { current_yaw_rad: 0.0f32, yaw_velocity: 0.0f32, initialized: false }
+}
+
+/// 32-byte telemetry result from `solve_orientation_warping`.
+@derive(Copy, Eq, Show)
+pub struct OrientationWarpOutput {
+    pub cardinal: CardinalDirection
+    pub target_yaw_rad: f32
+    pub applied_pelvis_yaw_rad: f32
+    pub applied_spine_counter_yaw_rad: f32
+    pub top_spine_world_yaw_rad: f32
+    pub foot_separation: f32
+}
+
+/// Applies UE5/6 Orientation Warping to `pose`:
+/// - Computes cardinal residual yaw (or uses explicit signed `locomotion_angle_rad` when
+///   `use_cardinal_decomp` is false) clamped to `[-max_warp_angle_rad, +max_warp_angle_rad]`.
+/// - Smoothly rotates pelvis toward movement heading while counter-rotating `spine_bones`
+///   according to `spine_weights` so upper torso/aim stays aligned.
+/// - Optionally re-solves leg IK with foot-crossing prevention (`min_foot_separation`).
+@deterministic
+pub fn solve_orientation_warping(
+    parents: [i32],
+    cfg: OrientationWarpConfig,
+    mut st: OrientationWarpState,
+    mut pose: RigPose,
+    locomotion_angle_rad: f32,
+    use_cardinal_decomp: bool,
+    dt: f32,
+) -> OrientationWarpOutput {
+    let n = parents.len()
+    let (cardinal, raw_delta) = if use_cardinal_decomp {
+        select_cardinal_direction(locomotion_angle_rad, cfg.eight_way)
+    } else {
+        (CardinalDirection.Forward, wrap_angle_pi(locomotion_angle_rad))
+    }
+    let lim = pe_math.f32_clamp(cfg.max_warp_angle_rad, 0.0f32, PI_F32)
+    let target_yaw = pe_math.f32_clamp(raw_delta, -lim, lim)
+
+    if !st.initialized || dt <= 0.0f32 || cfg.interp_speed <= 0.0f32 {
+        st.current_yaw_rad = target_yaw
+        st.yaw_velocity = 0.0f32
+        st.initialized = true
+    } else {
+        // Wrap-safe critically-damped angular spring
+        let delta = shortest_angle_delta(st.current_yaw_rad, target_yaw)
+        let sp = SpringF32 { value: 0.0f32, velocity: st.yaw_velocity }
+        let step_val = sp.step(delta, cfg.interp_speed, dt)
+        st.current_yaw_rad = wrap_angle_pi(st.current_yaw_rad + step_val)
+        st.yaw_velocity = sp.velocity
+    }
+
+    let applied_yaw = st.current_yaw_rad
+    let pelvis_idx = cfg.pelvis_bone.to_u64()
+    if pelvis_idx >= n {
+        return OrientationWarpOutput {
+            cardinal, target_yaw_rad: target_yaw, applied_pelvis_yaw_rad: 0.0f32,
+            applied_spine_counter_yaw_rad: 0.0f32, top_spine_world_yaw_rad: 0.0f32, foot_separation: 0.0f32,
+        }
+    }
+
+    // 1. Rotate pelvis (lower body + stride) by +applied_yaw around +Y
+    let q_pelvis_yaw = axis_angle_quat(UP, applied_yaw)
+    pose.local_rot[pelvis_idx] = qnorm(qmul(q_pelvis_yaw, pose.local_rot[pelvis_idx]))
+
+    // 2. Distribute counter-rotation across spine chain so upper torso stays facing aim direction
+    let total_counter = -applied_yaw * saturate(cfg.upper_body_counter_weight)
+    let ns = cfg.spine_bones.len()
+    let w_sum = 0.0f32
+    for i in 0u64..ns {
+        let wi = if i < cfg.spine_weights.len() && cfg.spine_weights[i] > 0.0f32 {
+            cfg.spine_weights[i]
+        } else {
+            1.0f32
+        }
+        w_sum += wi
+    }
+    if ns > 0u64 && w_sum > 1.0e-6f32 {
+        for i in 0u64..ns {
+            let b = cfg.spine_bones[i].to_u64()
+            if b >= n { continue }
+            let wi = if i < cfg.spine_weights.len() && cfg.spine_weights[i] > 0.0f32 {
+                cfg.spine_weights[i]
+            } else {
+                1.0f32
+            }
+            let bone_yaw = total_counter * (wi / w_sum)
+            let q_sp = axis_angle_quat(UP, bone_yaw)
+            pose.local_rot[b] = qnorm(qmul(q_sp, pose.local_rot[b]))
+        }
+    }
+    pose.recompute_fk(parents)
+
+    // 3. Optional leg IK stabilization + minimum lateral separation (prevents crossed legs!)
+    let foot_sep = 0.0f32
+    if cfg.stabilize_ik_feet && cfg.legs.len() >= 2u64 {
+        let l0 = cfg.legs[0u64]
+        let l1 = cfg.legs[1u64]
+        let f0_idx = l0.foot.to_u64()
+        let f1_idx = l1.foot.to_u64()
+        if f0_idx < n && f1_idx < n {
+            let p0 = pose.global_pos[f0_idx]
+            let p1 = pose.global_pos[f1_idx]
+            let right_axis = rot3(q_pelvis_yaw, [1.0f32, 0.0f32, 0.0f32])
+            let diff = sub3(p1, p0)
+            let lat = dot3(diff, right_axis)
+            foot_sep = std.f32.abs(lat)
+            if lat < cfg.min_foot_separation {
+                let push = 0.5f32 * (cfg.min_foot_separation - lat)
+                let t0 = sub3(p0, scale3(right_axis, push))
+                let t1 = add3(p1, scale3(right_axis, push))
+                let pole0 = rot3(q_pelvis_yaw, l0.pole_dir)
+                let pole1 = rot3(q_pelvis_yaw, l1.pole_dir)
+                let _ = solve_two_bone_ik_on_pose(
+                    parents, mut pose, l0.thigh.to_u64(), l0.shin.to_u64(), f0_idx,
+                    t0, pole0, 1.0f32, TwoBoneIkOptions.rigid_dir(),
+                )
+                let _ = solve_two_bone_ik_on_pose(
+                    parents, mut pose, l1.thigh.to_u64(), l1.shin.to_u64(), f1_idx,
+                    t1, pole1, 1.0f32, TwoBoneIkOptions.rigid_dir(),
+                )
+                foot_sep = std.f32.abs(dot3(sub3(pose.global_pos[f1_idx], pose.global_pos[f0_idx]), right_axis))
+            }
+        }
+    } else if cfg.legs.len() >= 2u64 {
+        let f0 = cfg.legs[0u64].foot.to_u64()
+        let f1 = cfg.legs[1u64].foot.to_u64()
+        if f0 < n && f1 < n {
+            foot_sep = length3(sub3(pose.global_pos[f1], pose.global_pos[f0]))
+        }
+    }
+
+    let top_spine_yaw = if ns > 0u64 {
+        let tb = cfg.spine_bones[ns - 1u64].to_u64()
+        if tb < n { yaw_from_quat(pose.global_rot[tb]) } else { 0.0f32 }
+    } else {
+        yaw_from_quat(pose.global_rot[pelvis_idx])
+    }
+
+    OrientationWarpOutput {
+        cardinal
+        target_yaw_rad: target_yaw
+        applied_pelvis_yaw_rad: applied_yaw
+        applied_spine_counter_yaw_rad: total_counter
+        top_spine_world_yaw_rad: top_spine_yaw
+        foot_separation: foot_sep
+    }
+}
+
+// ============================================================================
+// PART 2: Stride Warping (UE `FAnimNode_StrideWarping` + Cosine-Law Hip Sag)
+// ============================================================================
+
+/// Configuration for UE-parity `StrideWarping`.
+pub struct StrideWarpConfig {
+    pub pelvis_bone: u32
+    pub legs: Vec<LegIkChain>
+    pub min_stride_scale: f32
+    pub max_stride_scale: f32
+    pub pelvis_drop_weight: f32
+    pub max_pelvis_drop: f32
+    pub max_leg_extension_ratio: f32
+    pub interp_speed: f32
+}
+
+pub fn StrideWarpConfig.humanoid_22() -> StrideWarpConfig {
+    let legs: Vec<LegIkChain> = [
+        LegIkChain { thigh: 16u32, shin: 17u32, foot: 18u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: true },
+        LegIkChain { thigh: 19u32, shin: 20u32, foot: 21u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: false },
+    ]
+    StrideWarpConfig {
+        pelvis_bone: 0u32
+        legs: move legs
+        min_stride_scale: 0.35f32
+        max_stride_scale: 1.85f32
+        pelvis_drop_weight: 1.0f32
+        max_pelvis_drop: 0.35f32
+        max_leg_extension_ratio: 0.995f32
+        interp_speed: 16.0f32
+    }
+}
+
+pub fn StrideWarpConfig.clone_cfg(c: StrideWarpConfig) -> StrideWarpConfig {
+    let legs = Vec.with_capacity<LegIkChain>(c.legs.len())
+    for i in 0u64..c.legs.len() { legs.push(c.legs[i]) }
+    StrideWarpConfig {
+        pelvis_bone: c.pelvis_bone, legs: move legs,
+        min_stride_scale: c.min_stride_scale, max_stride_scale: c.max_stride_scale,
+        pelvis_drop_weight: c.pelvis_drop_weight, max_pelvis_drop: c.max_pelvis_drop,
+        max_leg_extension_ratio: c.max_leg_extension_ratio, interp_speed: c.interp_speed,
+    }
+}
+
+pub fn StrideWarpConfig.encode(c: StrideWarpConfig, mut w: BinWriter) {
+    w.u32(c.pelvis_bone)
+    w.u32(c.legs.len().to_u32())
+    for i in 0u64..c.legs.len() {
+        let l = c.legs[i]
+        w.u32(l.thigh); w.u32(l.shin); w.u32(l.foot); w.v3(l.pole_dir); w.f32(l.sole_height); w.bool(l.is_left)
+    }
+    w.f32(c.min_stride_scale); w.f32(c.max_stride_scale)
+    w.f32(c.pelvis_drop_weight); w.f32(c.max_pelvis_drop)
+    w.f32(c.max_leg_extension_ratio); w.f32(c.interp_speed)
+}
+
+pub fn StrideWarpConfig.decode(mut r: BinReader, data: [u8]) -> StrideWarpConfig fails { AnimError } {
+    let pelvis_bone = r.u32(data)?
+    let nl = r.seq_len(data, 29u64)?
+    let legs = Vec.with_capacity<LegIkChain>(nl)
+    for _ in 0u64..nl {
+        legs.push(LegIkChain {
+            thigh: r.u32(data)?, shin: r.u32(data)?, foot: r.u32(data)?,
+            pole_dir: r.v3(data)?, sole_height: r.f32(data)?, is_left: r.bool(data)?,
+        })
+    }
+    StrideWarpConfig {
+        pelvis_bone, legs: move legs,
+        min_stride_scale: r.f32(data)?, max_stride_scale: r.f32(data)?,
+        pelvis_drop_weight: r.f32(data)?, max_pelvis_drop: r.f32(data)?,
+        max_leg_extension_ratio: r.f32(data)?, interp_speed: r.f32(data)?,
+    }
+}
+
+/// 20-byte persistent smoothing state for `StrideWarping`.
+@derive(Copy, Eq, Show)
+pub struct StrideWarpState {
+    pub scale_spring: SpringF32
+    pub pelvis_drop_spring: SpringF32
+    pub initialized: bool
+}
+
+pub fn StrideWarpState.default() -> StrideWarpState {
+    StrideWarpState {
+        scale_spring: SpringF32.at(1.0f32)
+        pelvis_drop_spring: SpringF32.at(0.0f32)
+        initialized: false
+    }
+}
+
+/// Result telemetry from `solve_stride_warping`.
+pub struct StrideWarpOutput {
+    pub applied_stride_scale: f32
+    pub pelvis_drop: f32
+    pub stride_span_before: f32
+    pub stride_span_after: f32
+    pub max_leg_extension_ratio: f32
+    pub foot_targets: Vec<[f32; 3]>
+}
+
+/// Applies UE5/6 Stride Warping to `pose`:
+/// - Computes `stride_scale = clamp(actual_speed / authored_clip_speed, min_scale, max_scale)`.
+/// - Scales each foot's displacement along `stride_dir` from the pelvis vertical projection,
+///   preserving lateral stance width.
+/// - Computes automatic cosine-law pelvis drop compensation `sqrt(L² - (s/2)²)` so legs can
+///   reach wide sprint strides naturally without hyper-extension.
+/// - Hard-clamps any remaining foot goal inside `L * max_leg_extension_ratio` and solves exact
+///   analytical 2-bone IK for every leg.
+@deterministic
+pub fn solve_stride_warping(
+    parents: [i32],
+    cfg: StrideWarpConfig,
+    mut st: StrideWarpState,
+    mut pose: RigPose,
+    actual_speed: f32,
+    authored_clip_speed: f32,
+    stride_dir_in: [f32; 3],
+    dt: f32,
+) -> StrideWarpOutput {
+    let n = parents.len()
+    let pelvis_idx = cfg.pelvis_bone.to_u64()
+    if pelvis_idx >= n || cfg.legs.is_empty() {
+        return StrideWarpOutput {
+            applied_stride_scale: 1.0f32, pelvis_drop: 0.0f32,
+            stride_span_before: 0.0f32, stride_span_after: 0.0f32,
+            max_leg_extension_ratio: 0.0f32, foot_targets: Vec.new<[f32; 3]>(),
+        }
+    }
+
+    let raw_ratio = if authored_clip_speed > 1.0e-4f32 {
+        actual_speed / authored_clip_speed
+    } else {
+        1.0f32
+    }
+    let target_scale = pe_math.f32_clamp(raw_ratio, cfg.min_stride_scale, cfg.max_stride_scale)
+    let stride_scale = if !st.initialized || dt <= 0.0f32 || cfg.interp_speed <= 0.0f32 {
+        st.scale_spring = SpringF32.at(target_scale)
+        target_scale
+    } else {
+        st.scale_spring.step(target_scale, cfg.interp_speed, dt)
+    }
+
+    let dir = normalized3([stride_dir_in[0u64], 0.0f32, stride_dir_in[2u64]], FORWARD)
+    let pelvis_pos = pose.global_pos[pelvis_idx]
+    let n_legs = cfg.legs.len()
+    let orig_feet = Vec.with_capacity<[f32; 3]>(n_legs)
+    let warped_feet = Vec.with_capacity<[f32; 3]>(n_legs)
+    let leg_lens = Vec.with_capacity<f32>(n_legs)
+    let orig_hips = Vec.with_capacity<[f32; 3]>(n_legs)
+
+    for i in 0u64..n_legs {
+        let l = cfg.legs[i]
+        let ti = l.thigh.to_u64(); let si = l.shin.to_u64(); let fi = l.foot.to_u64()
+        let hip_p = pose.global_pos[ti]
+        let knee_p = pose.global_pos[si]
+        let foot_p = pose.global_pos[fi]
+        let total_l = length3(sub3(knee_p, hip_p)) + length3(sub3(foot_p, knee_p))
+        orig_hips.push(hip_p)
+        orig_feet.push(foot_p)
+        leg_lens.push(total_l)
+
+        let origin: [f32; 3] = [pelvis_pos[0u64], foot_p[1u64], pelvis_pos[2u64]]
+        let rel = sub3(foot_p, origin)
+        let along = dot3(rel, dir)
+        let perp = sub3(rel, scale3(dir, along))
+        let wf = add3(origin, add3(perp, scale3(dir, along * stride_scale)))
+        warped_feet.push(wf)
+    }
+
+    let span_before = if n_legs >= 2u64 {
+        let d0 = sub3(orig_feet[1u64], orig_feet[0u64])
+        hypot_f32(d0[0u64], d0[2u64])
+    } else { 0.0f32 }
+
+    // Automatic cosine-law pelvis drop compensation:
+    // For leg reach L_safe and half-stride r = s / 2 (or horizontal hip-to-foot distance),
+    // vertical reach capacity is sqrt(L_safe^2 - r^2).
+    let req_drop = 0.0f32
+    let ext_cap = pe_math.f32_clamp(cfg.max_leg_extension_ratio, 0.80f32, 0.999f32)
+    for i in 0u64..n_legs {
+        let l_safe = leg_lens[i] * ext_cap
+        if l_safe <= 1.0e-4f32 { continue }
+        let hip_p = orig_hips[i]
+        let of = orig_feet[i]
+        let wf = warped_feet[i]
+        let r0 = hypot_f32(of[0u64] - hip_p[0u64], of[2u64] - hip_p[2u64])
+        let r1 = hypot_f32(wf[0u64] - hip_p[0u64], wf[2u64] - hip_p[2u64])
+        let r0_c = pe_math.f32_min(r0, l_safe * 0.99f32)
+        let r1_c = pe_math.f32_min(r1, l_safe * 0.99f32)
+        let h0 = sqrt_f32(pe_math.f32_max(l_safe * l_safe - r0_c * r0_c, 0.0f32))
+        let h1 = sqrt_f32(pe_math.f32_max(l_safe * l_safe - r1_c * r1_c, 0.0f32))
+        let sag_delta = pe_math.f32_max(h0 - h1, 0.0f32)
+        let cur_v = hip_p[1u64] - wf[1u64]
+        let reach_drop = pe_math.f32_max(cur_v - h1, 0.0f32)
+        let need_i = pe_math.f32_max(sag_delta, reach_drop)
+        if need_i > req_drop { req_drop = need_i }
+    }
+    // Also check double-support full stride span cosine-law `sqrt(L^2 - (s/2)^2)`
+    if n_legs >= 2u64 {
+        let half_s0 = 0.5f32 * span_before
+        let d_after = sub3(warped_feet[1u64], warped_feet[0u64])
+        let half_s1 = 0.5f32 * hypot_f32(d_after[0u64], d_after[2u64])
+        let l_min = pe_math.f32_min(leg_lens[0u64], leg_lens[1u64]) * ext_cap
+        if l_min > 1.0e-4f32 && half_s1 > half_s0 {
+            let h_s0 = sqrt_f32(pe_math.f32_max(l_min * l_min - pe_math.f32_min(half_s0, l_min * 0.99f32) * pe_math.f32_min(half_s0, l_min * 0.99f32), 0.0f32))
+            let h_s1 = sqrt_f32(pe_math.f32_max(l_min * l_min - pe_math.f32_min(half_s1, l_min * 0.99f32) * pe_math.f32_min(half_s1, l_min * 0.99f32), 0.0f32))
+            let span_drop = pe_math.f32_max(h_s0 - h_s1, 0.0f32)
+            if span_drop > req_drop { req_drop = span_drop }
+        }
+    }
+
+    let target_drop = pe_math.f32_clamp(req_drop * saturate(cfg.pelvis_drop_weight), 0.0f32, cfg.max_pelvis_drop)
+    let pelvis_drop = if !st.initialized || dt <= 0.0f32 || cfg.interp_speed <= 0.0f32 {
+        st.pelvis_drop_spring = SpringF32.at(target_drop)
+        st.initialized = true
+        target_drop
+    } else {
+        st.pelvis_drop_spring.step(target_drop, cfg.interp_speed, dt)
+    }
+
+    // Apply pelvis drop and recompute FK so hips move down before leg IK!
+    pose.local_pos[pelvis_idx][1u64] = pose.local_pos[pelvis_idx][1u64] - pelvis_drop
+    pose.recompute_fk(parents)
+
+    // Hard-clamp foot goals strictly inside L_safe and solve 2-bone leg IK
+    let worst_ext = 0.0f32
+    let pelvis_rot = pose.global_rot[pelvis_idx]
+    for i in 0u64..n_legs {
+        let l = cfg.legs[i]
+        let ti = l.thigh.to_u64(); let si = l.shin.to_u64(); let fi = l.foot.to_u64()
+        let hip_now = pose.global_pos[ti]
+        let l_total = leg_lens[i]
+        let l_safe = l_total * ext_cap
+        let wf = warped_feet[i]
+        let to_f = sub3(wf, hip_now)
+        let dist = length3(to_f)
+        if dist > l_safe && dist > 1.0e-6f32 {
+            // Pull horizontally toward hip while keeping foot height on floor when possible
+            let dy = wf[1u64] - hip_now[1u64]
+            if std.f32.abs(dy) < l_safe {
+                let max_rh = sqrt_f32(pe_math.f32_max(l_safe * l_safe - dy * dy, 0.0f32))
+                let cur_rh = hypot_f32(to_f[0u64], to_f[2u64])
+                if cur_rh > 1.0e-6f32 {
+                    let s_h = max_rh / cur_rh
+                    wf = [hip_now[0u64] + to_f[0u64] * s_h, wf[1u64], hip_now[2u64] + to_f[2u64] * s_h]
+                }
+            } else {
+                wf = add3(hip_now, scale3(to_f, l_safe / dist))
+            }
+            warped_feet[i] = wf
+        }
+        let pole_world = rot3(pelvis_rot, l.pole_dir)
+        let achieved = solve_two_bone_ik_on_pose(
+            parents, mut pose, ti, si, fi, wf, pole_world, 1.0f32, TwoBoneIkOptions.rigid_dir(),
+        )
+        if l_total > 1.0e-5f32 {
+            let ext = length3(sub3(achieved, pose.global_pos[ti])) / l_total
+            if ext > worst_ext { worst_ext = ext }
+        }
+    }
+
+    let span_after = if n_legs >= 2u64 {
+        let d1 = sub3(pose.global_pos[cfg.legs[1u64].foot.to_u64()], pose.global_pos[cfg.legs[0u64].foot.to_u64()])
+        hypot_f32(d1[0u64], d1[2u64])
+    } else { 0.0f32 }
+
+    StrideWarpOutput {
+        applied_stride_scale: stride_scale
+        pelvis_drop
+        stride_span_before: span_before
+        stride_span_after: span_after
+        max_leg_extension_ratio: worst_ext
+        foot_targets: move warped_feet
+    }
+}
+
+// ============================================================================
+// PART 3: Slope Warping (UE `FAnimNode_SlopeWarping` + Damped Spring Alignment)
+// ============================================================================
+
+/// 24-byte ground sample beneath one foot (height + surface normal + stance weight).
+@derive(Copy, Eq, Show)
+pub struct FootGroundSample {
+    pub hit: bool
+    pub ground_y: f32
+    pub normal: [f32; 3]
+    pub stance_weight: f32
+}
+
+pub fn FootGroundSample.flat(ground_y: f32) -> FootGroundSample {
+    FootGroundSample { hit: true, ground_y, normal: UP, stance_weight: 1.0f32 }
+}
+
+/// Configuration for UE-parity `SlopeWarping`.
+pub struct SlopeWarpConfig {
+    pub pelvis_bone: u32
+    pub spine_bones: Vec<u32>
+    pub legs: Vec<LegIkChain>
+    pub max_slope_angle_rad: f32
+    pub pelvis_tilt_weight: f32
+    pub spine_counter_tilt_weight: f32
+    pub max_pelvis_offset: f32
+    pub normal_spring_omega: f32
+    pub height_spring_omega: f32
+    pub foot_normal_align_weight: f32
+}
+
+pub fn SlopeWarpConfig.humanoid_22() -> SlopeWarpConfig {
+    let legs: Vec<LegIkChain> = [
+        LegIkChain { thigh: 16u32, shin: 17u32, foot: 18u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: true },
+        LegIkChain { thigh: 19u32, shin: 20u32, foot: 21u32, pole_dir: [0.0f32, 0.0f32, 1.0f32], sole_height: 0.05f32, is_left: false },
+    ]
+    SlopeWarpConfig {
+        pelvis_bone: 0u32
+        spine_bones: [1u32, 2u32, 3u32]
+        legs: move legs
+        max_slope_angle_rad: 0.87266463f32 // 50 deg
+        pelvis_tilt_weight: 0.55f32
+        spine_counter_tilt_weight: 0.55f32
+        max_pelvis_offset: 0.45f32
+        normal_spring_omega: 14.0f32
+        height_spring_omega: 18.0f32
+        foot_normal_align_weight: 1.0f32
+    }
+}
+
+pub fn SlopeWarpConfig.clone_cfg(c: SlopeWarpConfig) -> SlopeWarpConfig {
+    let legs = Vec.with_capacity<LegIkChain>(c.legs.len())
+    for i in 0u64..c.legs.len() { legs.push(c.legs[i]) }
+    SlopeWarpConfig {
+        pelvis_bone: c.pelvis_bone
+        spine_bones: clone_vec_u32(c.spine_bones.view_of())
+        legs: move legs
+        max_slope_angle_rad: c.max_slope_angle_rad
+        pelvis_tilt_weight: c.pelvis_tilt_weight
+        spine_counter_tilt_weight: c.spine_counter_tilt_weight
+        max_pelvis_offset: c.max_pelvis_offset
+        normal_spring_omega: c.normal_spring_omega
+        height_spring_omega: c.height_spring_omega
+        foot_normal_align_weight: c.foot_normal_align_weight
+    }
+}
+
+pub fn SlopeWarpConfig.encode(c: SlopeWarpConfig, mut w: BinWriter) {
+    w.u32(c.pelvis_bone)
+    w.vec_u32(c.spine_bones.view_of())
+    w.u32(c.legs.len().to_u32())
+    for i in 0u64..c.legs.len() {
+        let l = c.legs[i]
+        w.u32(l.thigh); w.u32(l.shin); w.u32(l.foot); w.v3(l.pole_dir); w.f32(l.sole_height); w.bool(l.is_left)
+    }
+    w.f32(c.max_slope_angle_rad); w.f32(c.pelvis_tilt_weight)
+    w.f32(c.spine_counter_tilt_weight); w.f32(c.max_pelvis_offset)
+    w.f32(c.normal_spring_omega); w.f32(c.height_spring_omega)
+    w.f32(c.foot_normal_align_weight)
+}
+
+pub fn SlopeWarpConfig.decode(mut r: BinReader, data: [u8]) -> SlopeWarpConfig fails { AnimError } {
+    let pelvis_bone = r.u32(data)?
+    let spine_bones = r.vec_u32(data)?
+    let nl = r.seq_len(data, 29u64)?
+    let legs = Vec.with_capacity<LegIkChain>(nl)
+    for _ in 0u64..nl {
+        legs.push(LegIkChain {
+            thigh: r.u32(data)?, shin: r.u32(data)?, foot: r.u32(data)?,
+            pole_dir: r.v3(data)?, sole_height: r.f32(data)?, is_left: r.bool(data)?,
+        })
+    }
+    SlopeWarpConfig {
+        pelvis_bone, spine_bones: move spine_bones, legs: move legs,
+        max_slope_angle_rad: r.f32(data)?, pelvis_tilt_weight: r.f32(data)?,
+        spine_counter_tilt_weight: r.f32(data)?, max_pelvis_offset: r.f32(data)?,
+        normal_spring_omega: r.f32(data)?, height_spring_omega: r.f32(data)?,
+        foot_normal_align_weight: r.f32(data)?,
+    }
+}
+
+/// Persistent damped-spring state for `SlopeWarping`.
+pub struct SlopeWarpState {
+    pub floor_normal_spring: SpringV3
+    pub pelvis_offset_spring: SpringF32
+    pub foot_y_springs: Vec<SpringF32>
+    pub foot_normal_springs: Vec<SpringV3>
+    pub initialized: bool
+}
+
+pub fn SlopeWarpState.default() -> SlopeWarpState {
+    SlopeWarpState {
+        floor_normal_spring: SpringV3.at(UP)
+        pelvis_offset_spring: SpringF32.at(0.0f32)
+        foot_y_springs: Vec.new<SpringF32>()
+        foot_normal_springs: Vec.new<SpringV3>()
+        initialized: false
+    }
+}
+
+pub fn SlopeWarpState.clone_state(s: SlopeWarpState) -> SlopeWarpState {
+    let fy = Vec.with_capacity<SpringF32>(s.foot_y_springs.len())
+    for i in 0u64..s.foot_y_springs.len() { fy.push(s.foot_y_springs[i]) }
+    let fnv = Vec.with_capacity<SpringV3>(s.foot_normal_springs.len())
+    for i in 0u64..s.foot_normal_springs.len() { fnv.push(s.foot_normal_springs[i]) }
+    SlopeWarpState {
+        floor_normal_spring: s.floor_normal_spring
+        pelvis_offset_spring: s.pelvis_offset_spring
+        foot_y_springs: move fy
+        foot_normal_springs: move fnv
+        initialized: s.initialized
+    }
+}
+
+pub fn SlopeWarpState.encode(s: SlopeWarpState, mut w: BinWriter) {
+    w.v3(s.floor_normal_spring.value); w.v3(s.floor_normal_spring.velocity)
+    w.f32(s.pelvis_offset_spring.value); w.f32(s.pelvis_offset_spring.velocity)
+    w.u32(s.foot_y_springs.len().to_u32())
+    for i in 0u64..s.foot_y_springs.len() { w.f32(s.foot_y_springs[i].value); w.f32(s.foot_y_springs[i].velocity) }
+    w.u32(s.foot_normal_springs.len().to_u32())
+    for i in 0u64..s.foot_normal_springs.len() { w.v3(s.foot_normal_springs[i].value); w.v3(s.foot_normal_springs[i].velocity) }
+    w.bool(s.initialized)
+}
+
+pub fn SlopeWarpState.decode(mut r: BinReader, data: [u8]) -> SlopeWarpState fails { AnimError } {
+    let floor_normal_spring = SpringV3 { value: r.v3(data)?, velocity: r.v3(data)? }
+    let pelvis_offset_spring = SpringF32 { value: r.f32(data)?, velocity: r.f32(data)? }
+    let ny = r.seq_len(data, 8u64)?
+    let foot_y_springs = Vec.with_capacity<SpringF32>(ny)
+    for _ in 0u64..ny { foot_y_springs.push(SpringF32 { value: r.f32(data)?, velocity: r.f32(data)? }) }
+    let nn = r.seq_len(data, 24u64)?
+    let foot_normal_springs = Vec.with_capacity<SpringV3>(nn)
+    for _ in 0u64..nn { foot_normal_springs.push(SpringV3 { value: r.v3(data)?, velocity: r.v3(data)? }) }
+    let initialized = r.bool(data)?
+    SlopeWarpState {
+        floor_normal_spring, pelvis_offset_spring,
+        foot_y_springs: move foot_y_springs, foot_normal_springs: move foot_normal_springs,
+        initialized,
+    }
+}
+
+/// Output telemetry from `solve_slope_warping`.
+pub struct SlopeWarpOutput {
+    pub pelvis_offset_y: f32
+    pub pelvis_tilt: [f32; 4]
+    pub smoothed_floor_normal: [f32; 3]
+    pub foot_world_y_offsets: Vec<f32>
+    pub foot_aligned_up: Vec<[f32; 3]>
+}
+
+/// Applies UE5/6 Slope Warping to `pose`:
+/// - Smooths floor normal, pelvis vertical drop, and per-foot ground height/normal with
+///   critically-damped springs.
+/// - Drops pelvis to the lowest sampled foot so downhill legs never float or hyper-extend.
+/// - Tilts pelvis into the slope (`pelvis_tilt_weight`) and counter-tilts spine so upper
+///   body remains balanced.
+/// - Shifts each foot vertically to match slope height (zero clipping / zero floating),
+///   solves 2-bone leg IK, and aligns each ankle's up-vector to the sampled surface normal!
+@deterministic
+pub fn solve_slope_warping(
+    parents: [i32],
+    cfg: SlopeWarpConfig,
+    mut st: SlopeWarpState,
+    mut pose: RigPose,
+    base_ground_y: f32,
+    floor_normal_in: [f32; 3],
+    foot_samples: [FootGroundSample],
+    dt: f32,
+) -> SlopeWarpOutput {
+    let n = parents.len()
+    let pelvis_idx = cfg.pelvis_bone.to_u64()
+    let n_legs = cfg.legs.len()
+    if pelvis_idx >= n || n_legs == 0u64 {
+        return SlopeWarpOutput {
+            pelvis_offset_y: 0.0f32, pelvis_tilt: IDENTITY, smoothed_floor_normal: UP,
+            foot_world_y_offsets: Vec.new<f32>(), foot_aligned_up: Vec.new<[f32; 3]>(),
+        }
+    }
+
+    let cos_max = pe_math.libm_cos_f32(pe_math.f32_clamp(cfg.max_slope_angle_rad, 0.0f32, 1.3962634f32))
+    let clamped_floor_n = limit_cone(UP, normalized3(floor_normal_in, UP), cos_max)
+
+    while st.foot_y_springs.len() < n_legs { st.foot_y_springs.push(SpringF32.at(0.0f32)) }
+    while st.foot_normal_springs.len() < n_legs { st.foot_normal_springs.push(SpringV3.at(UP)) }
+
+    // 1. Compute raw per-foot height offsets & lowest-foot pelvis drop
+    let raw_foot_dy = Vec.with_capacity<f32>(n_legs)
+    let raw_foot_n = Vec.with_capacity<[f32; 3]>(n_legs)
+    let raw_stance = Vec.with_capacity<f32>(n_legs)
+    let min_dy = 0.0f32
+
+    for i in 0u64..n_legs {
+        let samp = if i < foot_samples.len() { foot_samples[i] } else { FootGroundSample.flat(base_ground_y) }
+        if samp.hit {
+            let sw = saturate(samp.stance_weight)
+            let dy = (samp.ground_y - base_ground_y) * sw
+            let fn_clamped = limit_cone(UP, normalized3(samp.normal, clamped_floor_n), cos_max)
+            raw_foot_dy.push(dy)
+            raw_foot_n.push(fn_clamped)
+            raw_stance.push(sw)
+            if dy < min_dy { min_dy = dy }
+        } else {
+            raw_foot_dy.push(0.0f32)
+            raw_foot_n.push(UP)
+            raw_stance.push(0.0f32)
+        }
+    }
+
+    let target_pelvis_dy = pe_math.f32_clamp(min_dy, -cfg.max_pelvis_offset, cfg.max_pelvis_offset)
+
+    // 2. Advance critically-damped springs (snap on first evaluation or dt <= 0)
+    let snap = !st.initialized || dt <= 0.0f32
+    let smooth_floor_n = if snap {
+        st.floor_normal_spring = SpringV3.at(clamped_floor_n)
+        clamped_floor_n
+    } else {
+        normalized3(st.floor_normal_spring.step(clamped_floor_n, cfg.normal_spring_omega, dt), UP)
+    }
+    let pelvis_dy = if snap {
+        st.pelvis_offset_spring = SpringF32.at(target_pelvis_dy)
+        target_pelvis_dy
+    } else {
+        st.pelvis_offset_spring.step(target_pelvis_dy, cfg.height_spring_omega, dt)
+    }
+
+    let smooth_foot_dy = Vec.with_capacity<f32>(n_legs)
+    let smooth_foot_n = Vec.with_capacity<[f32; 3]>(n_legs)
+    for i in 0u64..n_legs {
+        if snap {
+            st.foot_y_springs[i] = SpringF32.at(raw_foot_dy[i])
+            st.foot_normal_springs[i] = SpringV3.at(raw_foot_n[i])
+            smooth_foot_dy.push(raw_foot_dy[i])
+            smooth_foot_n.push(raw_foot_n[i])
+        } else {
+            smooth_foot_dy.push(st.foot_y_springs[i].step(raw_foot_dy[i], cfg.height_spring_omega, dt))
+            smooth_foot_n.push(normalized3(st.foot_normal_springs[i].step(raw_foot_n[i], cfg.normal_spring_omega, dt), UP))
+        }
+    }
+    st.initialized = true
+
+    // Capture original foot positions/rotations BEFORE pelvis drop & tilt
+    let orig_foot_pos = Vec.with_capacity<[f32; 3]>(n_legs)
+    let orig_foot_rot = Vec.with_capacity<[f32; 4]>(n_legs)
+    for i in 0u64..n_legs {
+        let fi = cfg.legs[i].foot.to_u64()
+        orig_foot_pos.push(pose.global_pos[fi])
+        orig_foot_rot.push(pose.global_rot[fi])
+    }
+
+    // 3. Apply pelvis height drop & slope tilt + optional spine counter-tilt
+    let full_tilt = turn(UP, smooth_floor_n)
+    let pelvis_tilt = qslerp(IDENTITY, full_tilt, saturate(cfg.pelvis_tilt_weight))
+    pose.local_pos[pelvis_idx][1u64] = pose.local_pos[pelvis_idx][1u64] + pelvis_dy
+    pose.local_rot[pelvis_idx] = qnorm(qmul(pelvis_tilt, pose.local_rot[pelvis_idx]))
+
+    let ns = cfg.spine_bones.len()
+    if ns > 0u64 && cfg.spine_counter_tilt_weight > 0.0f32 {
+        let inv_tilt = qinv(pelvis_tilt)
+        let frac = saturate(cfg.spine_counter_tilt_weight) / ns.to_f32()
+        let q_step = qslerp(IDENTITY, inv_tilt, frac)
+        for i in 0u64..ns {
+            let sb = cfg.spine_bones[i].to_u64()
+            if sb < n {
+                pose.local_rot[sb] = qnorm(qmul(q_step, pose.local_rot[sb]))
+            }
+        }
+    }
+    pose.recompute_fk(parents)
+
+    // 4. Solve 2-bone leg IK onto terrain-adjusted foot heights and align ankle pitch/roll to surface normal!
+    let foot_ups = Vec.with_capacity<[f32; 3]>(n_legs)
+    let pelvis_rot = pose.global_rot[pelvis_idx]
+    for i in 0u64..n_legs {
+        let l = cfg.legs[i]
+        let ti = l.thigh.to_u64(); let si = l.shin.to_u64(); let fi = l.foot.to_u64()
+        let target_p: [f32; 3] = [
+            orig_foot_pos[i][0u64],
+            orig_foot_pos[i][1u64] + smooth_foot_dy[i],
+            orig_foot_pos[i][2u64],
+        ]
+        let pole_world = rot3(pelvis_rot, l.pole_dir)
+        let _ = solve_two_bone_ik_on_pose(
+            parents, mut pose, ti, si, fi, target_p, pole_world, 1.0f32, TwoBoneIkOptions.rigid_dir(),
+        )
+        // Align foot up-vector to sampled slope normal (blended by stance_weight * foot_normal_align_weight)
+        let align_w = saturate(raw_stance[i] * cfg.foot_normal_align_weight)
+        let base_rot = orig_foot_rot[i]
+        let cur_up = rot3(base_rot, UP)
+        let align_q = turn(cur_up, smooth_foot_n[i])
+        let desired_foot_rot = qnorm(qmul(qslerp(IDENTITY, align_q, align_w), base_rot))
+        pose.local_rot[fi] = qnorm(qmul(qinv(pose.global_rot[si]), desired_foot_rot))
+        pose.recompute_fk(parents)
+        foot_ups.push(rot3(pose.global_rot[fi], UP))
+    }
+
+    SlopeWarpOutput {
+        pelvis_offset_y: pelvis_dy
+        pelvis_tilt
+        smoothed_floor_normal: smooth_floor_n
+        foot_world_y_offsets: move smooth_foot_dy
+        foot_aligned_up: move foot_ups
+    }
+}
+
+// ============================================================================
+// Composable Per-Actor Pose-Warping Controller (`PoseWarpActorState`)
+// ============================================================================
+
+/// Live per-actor Pose Warping state combining Orientation + Stride + Slope Warping
+/// with deterministic spring states, terrain/physics foot raycasting, and CoW snapshot support.
+pub struct PoseWarpActorState {
+    pub hierarchy: std.Cow<RigHierarchy>
+    pub orientation_cfg: OrientationWarpConfig
+    pub orientation_state: OrientationWarpState
+    pub enable_orientation: bool
+    pub stride_cfg: StrideWarpConfig
+    pub stride_state: StrideWarpState
+    pub enable_stride: bool
+    pub slope_cfg: SlopeWarpConfig
+    pub slope_state: SlopeWarpState
+    pub enable_slope: bool
+    // Live locomotion inputs
+    pub locomotion_angle_rad: f32
+    pub use_cardinal_decomp: bool
+    pub actual_speed: f32
+    pub authored_clip_speed: f32
+    pub stride_dir: [f32; 3]
+    pub ground_mask: u32
+    pub base_pose: RigPose
+    pub solved_pose: RigPose
+    pub apply_to_pose_cache: bool
+    pub enabled: bool
+    pub last_tick: u32
+}
+
+pub fn PoseWarpActorState.humanoid_22() -> PoseWarpActorState {
+    let h = RigHierarchy.humanoid_22()
+    let rest = RigPose.from_rest(h)
+    let solved = rest.clone_pose()
+    PoseWarpActorState {
+        hierarchy: std.Cow.new(move h)
+        orientation_cfg: OrientationWarpConfig.humanoid_22()
+        orientation_state: OrientationWarpState.default()
+        enable_orientation: true
+        stride_cfg: StrideWarpConfig.humanoid_22()
+        stride_state: StrideWarpState.default()
+        enable_stride: true
+        slope_cfg: SlopeWarpConfig.humanoid_22()
+        slope_state: SlopeWarpState.default()
+        enable_slope: true
+        locomotion_angle_rad: 0.0f32
+        use_cardinal_decomp: true
+        actual_speed: 1.5f32
+        authored_clip_speed: 1.5f32
+        stride_dir: FORWARD
+        ground_mask: 0xffff_ffffu32
+        base_pose: move rest
+        solved_pose: move solved
+        apply_to_pose_cache: false
+        enabled: true
+        last_tick: 0u32
+    }
+}
+
+pub fn PoseWarpActorState.clone_actor(a: PoseWarpActorState) -> PoseWarpActorState {
+    PoseWarpActorState {
+        hierarchy: a.hierarchy.clone()
+        orientation_cfg: a.orientation_cfg.clone_cfg()
+        orientation_state: a.orientation_state
+        enable_orientation: a.enable_orientation
+        stride_cfg: a.stride_cfg.clone_cfg()
+        stride_state: a.stride_state
+        enable_stride: a.enable_stride
+        slope_cfg: a.slope_cfg.clone_cfg()
+        slope_state: a.slope_state.clone_state()
+        enable_slope: a.enable_slope
+        locomotion_angle_rad: a.locomotion_angle_rad
+        use_cardinal_decomp: a.use_cardinal_decomp
+        actual_speed: a.actual_speed
+        authored_clip_speed: a.authored_clip_speed
+        stride_dir: a.stride_dir
+        ground_mask: a.ground_mask
+        base_pose: a.base_pose.clone_pose()
+        solved_pose: a.solved_pose.clone_pose()
+        apply_to_pose_cache: a.apply_to_pose_cache
+        enabled: a.enabled
+        last_tick: a.last_tick
+    }
+}
+
+/// Evaluates the full `OrientationWarping -> StrideWarping -> SlopeWarping` stack on an explicit
+/// `input_pose` (e.g., live animated posture) and authoritative `root` (e.g., MotionWarp-updated root)
+/// using live terrain/physics raycasts through `AnimPhysicsApi`.
+@deterministic
+pub fn PoseWarpActorState.step_with_pose_and_root_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut a: PoseWarpActorState,
+    actor_id: str,
+    tick: u32,
+    dt: f32,
+    move input_pose: RigPose,
+    root: ActorPose,
+    physics: P,
+    terrain: T,
+    _poses: S,
+) {
+    if !a.enabled { return }
+    let h: view RigHierarchy = a.hierarchy.view()
+    let parents = h.parents.view_of()
+    let work = move input_pose
+    work.recompute_fk(parents)
+
+    let eff_dir = a.stride_dir
+    if a.enable_orientation {
+        let o_out = solve_orientation_warping(
+            parents, a.orientation_cfg, mut a.orientation_state, mut work,
+            a.locomotion_angle_rad, a.use_cardinal_decomp, dt,
+        )
+        eff_dir = rot3(axis_angle_quat(UP, o_out.applied_pelvis_yaw_rad), a.stride_dir)
+    }
+
+    if a.enable_stride {
+        let _ = solve_stride_warping(
+            parents, a.stride_cfg, mut a.stride_state, mut work,
+            a.actual_speed, a.authored_clip_speed, eff_dir, dt,
+        )
+    }
+
+    if a.enable_slope {
+        let base_y = root.translation.y
+        let floor_n = UP
+        let inv_root_q = qinv(root.rotation.to_array())
+        let root_hit = physics.phys_query_ray(
+            terrain,
+            add3(root.translation.to_array(), [0.0f32, 0.8f32, 0.0f32]),
+            [0.0f32, -1.0f32, 0.0f32],
+            2.0f32,
+            a.ground_mask,
+            .Some(actor_id.clone()),
+            true,
+        )
+        if root_hit is .Some(rh) {
+            base_y = rh.point[1u64]
+            floor_n = normalized3(rot3(inv_root_q, rh.normal), UP)
+        }
+        let n_legs = a.slope_cfg.legs.len()
+        let samples = Vec.with_capacity<FootGroundSample>(n_legs)
+        for i in 0u64..n_legs {
+            let fi = a.slope_cfg.legs[i].foot.to_u64()
+            let foot_world = root.world_point(work.global_pos[fi])
+            let fhit = physics.phys_query_ray(
+                terrain,
+                add3(foot_world, [0.0f32, 0.7f32, 0.0f32]),
+                [0.0f32, -1.0f32, 0.0f32],
+                1.8f32,
+                a.ground_mask,
+                .Some(actor_id.clone()),
+                true,
+            )
+            if fhit is .Some(fh) {
+                samples.push(FootGroundSample {
+                    hit: true
+                    ground_y: fh.point[1u64]
+                    normal: normalized3(rot3(inv_root_q, fh.normal), floor_n)
+                    stance_weight: 1.0f32
+                })
+            } else {
+                samples.push(FootGroundSample { hit: false, ground_y: base_y, normal: UP, stance_weight: 0.0f32 })
+            }
+        }
+        let _ = solve_slope_warping(
+            parents, a.slope_cfg, mut a.slope_state, mut work,
+            base_y, floor_n, samples.view_of(), dt,
+        )
+    }
+
+    a.solved_pose = move work
+    a.last_tick = tick
+}
+
+/// Evaluates the full `OrientationWarping -> StrideWarping -> SlopeWarping` stack for an actor
+/// using `a.base_pose` and live terrain/physics raycasts through `AnimPhysicsApi`.
+@deterministic
+pub fn PoseWarpActorState.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut a: PoseWarpActorState,
+    actor_id: str,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+) {
+    if !a.enabled { return }
+    let root = match actor_pose_api<T, P, S>(actor_id, physics, poses) {
+        .Some(ap) => ap
+        .None => ActorPose.identity()
+    }
+    let work = a.base_pose.clone_pose()
+    a.step_with_pose_and_root_api<T, P, S>(actor_id, tick, dt, move work, root, physics, terrain, poses)
+}
+
+pub fn PoseWarpActorState.encode(a: PoseWarpActorState, mut w: BinWriter) {
+    a.hierarchy.view().encode(mut w)
+    a.orientation_cfg.encode(mut w)
+    w.f32(a.orientation_state.current_yaw_rad); w.f32(a.orientation_state.yaw_velocity); w.bool(a.orientation_state.initialized)
+    w.bool(a.enable_orientation)
+    a.stride_cfg.encode(mut w)
+    w.f32(a.stride_state.scale_spring.value); w.f32(a.stride_state.scale_spring.velocity)
+    w.f32(a.stride_state.pelvis_drop_spring.value); w.f32(a.stride_state.pelvis_drop_spring.velocity)
+    w.bool(a.stride_state.initialized)
+    w.bool(a.enable_stride)
+    a.slope_cfg.encode(mut w)
+    a.slope_state.encode(mut w)
+    w.bool(a.enable_slope)
+    w.f32(a.locomotion_angle_rad); w.bool(a.use_cardinal_decomp)
+    w.f32(a.actual_speed); w.f32(a.authored_clip_speed); w.v3(a.stride_dir)
+    w.u32(a.ground_mask)
+    a.base_pose.encode(mut w)
+    a.solved_pose.encode(mut w)
+    w.bool(a.apply_to_pose_cache); w.bool(a.enabled); w.u32(a.last_tick)
+}
+
+pub fn PoseWarpActorState.decode(mut r: BinReader, data: [u8]) -> PoseWarpActorState fails { AnimError } {
+    let h = RigHierarchy.decode(mut r, data)?
+    let orientation_cfg = OrientationWarpConfig.decode(mut r, data)?
+    let orientation_state = OrientationWarpState {
+        current_yaw_rad: r.f32(data)?, yaw_velocity: r.f32(data)?, initialized: r.bool(data)?,
+    }
+    let enable_orientation = r.bool(data)?
+    let stride_cfg = StrideWarpConfig.decode(mut r, data)?
+    let stride_state = StrideWarpState {
+        scale_spring: SpringF32 { value: r.f32(data)?, velocity: r.f32(data)? },
+        pelvis_drop_spring: SpringF32 { value: r.f32(data)?, velocity: r.f32(data)? },
+        initialized: r.bool(data)?,
+    }
+    let enable_stride = r.bool(data)?
+    let slope_cfg = SlopeWarpConfig.decode(mut r, data)?
+    let slope_state = SlopeWarpState.decode(mut r, data)?
+    let enable_slope = r.bool(data)?
+    let locomotion_angle_rad = r.f32(data)?
+    let use_cardinal_decomp = r.bool(data)?
+    let actual_speed = r.f32(data)?
+    let authored_clip_speed = r.f32(data)?
+    let stride_dir = r.v3(data)?
+    let ground_mask = r.u32(data)?
+    let base_pose = RigPose.decode(mut r, data)?
+    let solved_pose = RigPose.decode(mut r, data)?
+    let apply_to_pose_cache = r.bool(data)?
+    let enabled = r.bool(data)?
+    let last_tick = r.u32(data)?
+    PoseWarpActorState {
+        hierarchy: std.Cow.new(move h),
+        orientation_cfg: move orientation_cfg, orientation_state, enable_orientation,
+        stride_cfg: move stride_cfg, stride_state, enable_stride,
+        slope_cfg: move slope_cfg, slope_state: move slope_state, enable_slope,
+        locomotion_angle_rad, use_cardinal_decomp, actual_speed, authored_clip_speed,
+        stride_dir, ground_mask, base_pose: move base_pose, solved_pose: move solved_pose,
+        apply_to_pose_cache, enabled, last_tick,
+    }
+}
+
+pub fn PoseWarpActorState.to_json_str(a: PoseWarpActorState) -> str {
+    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"orientation\":${if a.enable_orientation { "true" } else { "false" }},\"stride\":${if a.enable_stride { "true" } else { "false" }},\"slope\":${if a.enable_slope { "true" } else { "false" }},\"applyToPoseCache\":${if a.apply_to_pose_cache { "true" } else { "false" }},\"locomotionAngleRad\":${json_fmt_f32(a.locomotion_angle_rad)},\"actualSpeed\":${json_fmt_f32(a.actual_speed)},\"authoredClipSpeed\":${json_fmt_f32(a.authored_clip_speed)},\"appliedYawRad\":${json_fmt_f32(a.orientation_state.current_yaw_rad)},\"appliedStrideScale\":${json_fmt_f32(a.stride_state.scale_spring.value)},\"pelvisDrop\":${json_fmt_f32(a.stride_state.pelvis_drop_spring.value)},\"slopePelvisOffset\":${json_fmt_f32(a.slope_state.pelvis_offset_spring.value)},\"lastTick\":${a.last_tick}}"
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into a `PoseWarpActorState`.
+pub fn PoseWarpActorState.apply_json_patch(mut a: PoseWarpActorState, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("PoseWarp patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        a.enabled = json_parse_bool(v, "PoseWarp.enabled")?
+    }
+    if json_get_some(patch, "applyToPoseCache") is .Some(v) {
+        a.apply_to_pose_cache = json_parse_bool(v, "PoseWarp.applyToPoseCache")?
+    }
+    if json_get_some(patch, "enableOrientation") is .Some(v) {
+        a.enable_orientation = json_parse_bool(v, "PoseWarp.enableOrientation")?
+    } else if json_get_some(patch, "orientation") is .Some(v) {
+        a.enable_orientation = json_parse_bool(v, "PoseWarp.orientation")?
+    }
+    if json_get_some(patch, "enableStride") is .Some(v) {
+        a.enable_stride = json_parse_bool(v, "PoseWarp.enableStride")?
+    } else if json_get_some(patch, "stride") is .Some(v) {
+        a.enable_stride = json_parse_bool(v, "PoseWarp.stride")?
+    }
+    if json_get_some(patch, "enableSlope") is .Some(v) {
+        a.enable_slope = json_parse_bool(v, "PoseWarp.enableSlope")?
+    } else if json_get_some(patch, "slope") is .Some(v) {
+        a.enable_slope = json_parse_bool(v, "PoseWarp.slope")?
+    }
+    if json_get_some(patch, "locomotionAngleRad") is .Some(v) {
+        a.locomotion_angle_rad = json_parse_f32(v, "PoseWarp.locomotionAngleRad")?
+    } else if json_get_some(patch, "locomotionAngleDeg") is .Some(v) {
+        a.locomotion_angle_rad = json_parse_f32(v, "PoseWarp.locomotionAngleDeg")? * PI_F32 / 180.0f32
+    }
+    if json_get_some(patch, "useCardinalDecomp") is .Some(v) {
+        a.use_cardinal_decomp = json_parse_bool(v, "PoseWarp.useCardinalDecomp")?
+    }
+    if json_get_some(patch, "actualSpeed") is .Some(v) {
+        a.actual_speed = pe_math.f32_max(json_parse_f32(v, "PoseWarp.actualSpeed")?, 0.0f32)
+    }
+    if json_get_some(patch, "authoredClipSpeed") is .Some(v) {
+        a.authored_clip_speed = pe_math.f32_max(json_parse_f32(v, "PoseWarp.authoredClipSpeed")?, 1.0e-4f32)
+    }
+    if json_get_some(patch, "strideDir") is .Some(v) {
+        a.stride_dir = normalized3(json_parse_v3(v, "PoseWarp.strideDir")?, FORWARD)
+    }
+    if json_get_some(patch, "groundMask") is .Some(v) {
+        a.ground_mask = json_parse_u32(v, "PoseWarp.groundMask")?
+    }
+}

@@ -215,6 +215,7 @@ const JOINT_MASK=0x000fffffu;
 fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
+    /*OE_STREAM_SKIN_BYPASS*/
     let joint_base=instance.refs.y&JOINT_MASK;
     if joint_base==0u{return m;}
     let joint=v.joints+vec4u(joint_base-1u);
@@ -447,13 +448,16 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
-    let shape=morph_vertex(v,instance.refs.w,index);
+    var shape=morph_vertex(v,instance.refs.w,index);
+    var tangent=v.tangent;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_VERTEX*/
     let slab=slab_for(instance.refs.w);
     var disp_n:vec3f;
     var old_disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
-        disp_n=transform_normal(m,v.norm.xyz);
-        old_disp_n=transform_normal(old,v.norm.xyz);
+        disp_n=transform_normal(m,disp_base_n);
+        old_disp_n=transform_normal(old,disp_base_n);
     }
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
@@ -465,7 +469,6 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
         o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
     }
-    let tangent=v.tangent;
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     let family=(instance.refs.z>>8u)&7u;
@@ -508,9 +511,11 @@ struct DepthPoint{
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_DEPTH*/
@@ -533,7 +538,9 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    let point=morph_point(v,instance.refs.w,index);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
     // The planner has put the share of light that glass blocks into its
     // opacity. The sign tells visual_cutout that it is glass.
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
@@ -543,7 +550,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
     let separate=mask||solid;
     var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_SHADOW_ANCHOR*/
@@ -698,7 +705,12 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     }
     let g=f.decal_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
-    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    if (cell&0x80000000u)!=0u{
+        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
+        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+        cell=clusters[paint_start+select(1u,2u,possible)];
+    }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
         let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;

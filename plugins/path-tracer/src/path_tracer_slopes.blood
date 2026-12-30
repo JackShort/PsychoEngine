@@ -1,0 +1,648 @@
+/// Screen derivatives (`dpdx`, `dpdy`, `fwidth` and `Fine`/`Coarse` variants) for a project's
+/// custom WGSL materials inside a compute shader that has no 2x2 raster quad.
+///
+/// Rewrites every derivative reachable from `oe_custom_surface_*`, `oe_custom_mask_*`, and
+/// `custom_surface_*` to record/diff through a 3-point finite-difference tape (`pt_slope`) and
+/// wraps each material hook in a 3-iteration `pt_run_<hook>` evaluator stepping along
+/// `pt_step_x`, `pt_step_y`, and `pt_step_uv`.
+///
+/// 1:1 port of `origin/main:crates/render/src/path_tracer/slopes.rs`.
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_path_tracer
+
+priv const PT_SLOPE_ASKS: [str; 9] = [
+    "dpdx", "dpdy", "fwidth",
+    "dpdxFine", "dpdyFine", "fwidthFine",
+    "dpdxCoarse", "dpdyCoarse", "fwidthCoarse",
+]
+
+/// The hooks that the material system calls, each once for its material.
+priv const PT_SLOPE_HOOKS: [str; 3] = ["oe_custom_surface_", "oe_custom_mask_", "custom_surface_"]
+
+priv const PT_SLOPE_TAPE: str = "\nvar<private> pt_axis:u32;     // 0 the hit itself, 1 and 2 one pixel beside it\nvar<private> pt_asked:vec2u;  // derivatives so far, along x and along y\nvar<private> pt_tape:array<vec4f,64>;\nfn pt_slope(k:u32,v:vec4f)->vec4f{\n    if pt_axis!=0u&&pt_axis!=k+1u{return vec4f(0.);}\n    let i=pt_asked[k];\n    if k==0u{pt_asked.x=i+1u;}else{pt_asked.y=i+1u;}\n    if i>=32u{return vec4f(0.);}\n    if pt_axis==0u{return pt_tape[k*32u+i]-v;}\n    pt_tape[k*32u+i]=v;\n    return vec4f(0.);\n}\n"
+
+@inline
+priv fn pt_is_word(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+@inline
+priv fn pt_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+@inline
+priv fn pt_is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+priv fn pt_find_sub(text: str, pat: str, from: u64) -> Option<u64> {
+    if from > text.len { return .None }
+    match place(text[from..text.len], pat) {
+        .Some(off) => .Some(from + off)
+        .None => .None
+    }
+}
+
+/// Where `name(` starts as a whole word at or after `from`.
+priv fn pt_find_call(code: str, name: str, from0: u64) -> Option<u64> {
+    let from = from0
+    while pt_find_sub(code, name, from) is .Some(at) {
+        let end = at + name.len
+        let before_ok = at == 0u64 || !pt_is_word(code.byte(at - 1u64))
+        let after_ok = end < code.len && code.byte(end) == 40u8 // '('
+        if before_ok && after_ok { return .Some(at) }
+        from = end
+    }
+    .None
+}
+
+/// The position after the bracket that closes the one at `open`.
+priv fn pt_find_close(code: str, open: u64) -> Option<u64> {
+    let depth = 0i32
+    for i in open..code.len {
+        let c = code.byte(i)
+        if c == 40u8 || c == 123u8 || c == 91u8 {
+            depth += 1i32
+        } else if c == 41u8 || c == 125u8 || c == 93u8 {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(i + 1u64) }
+        }
+    }
+    .None
+}
+
+/// Code with its comments turned to spaces, preserving byte offsets.
+priv fn pt_plain_comments(code: str) -> str {
+    let out = Vec.with_capacity<u8>(code.len)
+    for i in 0u64..code.len { out.push(code.byte(i)) }
+    let n = out.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        let a = out[i]
+        let b = out[i + 1u64]
+        if a == 47u8 && b == 47u8 { // "//"
+            let end = i + 2u64
+            while end < n && out[end] != 10u8 { end += 1u64 }
+            for k in i..end {
+                if out[k] != 10u8 { out[k] = 32u8 }
+            }
+            i = end
+        } else if a == 47u8 && b == 42u8 { // "/*"
+            let end = match pt_find_sub(code, "*/", i + 2u64) {
+                .Some(p) => p + 2u64
+                .None => n
+            }
+            for k in i..end {
+                if out[k] != 10u8 { out[k] = 32u8 }
+            }
+            i = end
+        } else {
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pt_split_top(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0i32
+    let from = 0u64
+    for i in 0u64..list.len {
+        let c = list.byte(i)
+        if c == 40u8 || c == 91u8 || c == 123u8 || c == 60u8 {
+            depth += 1i32
+        } else if c == 41u8 || c == 93u8 || c == 125u8 || c == 62u8 {
+            depth -= 1i32
+        } else if c == 44u8 && depth == 0i32 {
+            let s = std.text.trim(list[from..i])
+            if s.len > 0u64 { out.push(s.clone()) }
+            from = i + 1u64
+        }
+    }
+    let tail = std.text.trim(list[from..list.len])
+    if tail.len > 0u64 { out.push(tail.clone()) }
+    out
+}
+
+/// One spelling for each float vector type (`vecN<f32>` -> `vecNf`).
+priv fn pt_norm_kind(ty: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(ty.len)
+    for i in 0u64..ty.len {
+        let c = ty.byte(i)
+        if !pt_is_space(c) { b.push_byte(c) }
+    }
+    let clean = b.into_str_lossy()
+    if clean.starts_with("vec") && clean.ends_with("<f32>") && clean.len > 8u64 {
+        let mid = clean[3u64..clean.len - 5u64]
+        return "vec${mid}f"
+    }
+    clean
+}
+
+priv fn pt_last_ident_part(s: str) -> str {
+    let start = s.len
+    while start > 0u64 {
+        let c = s.byte(start - 1u64)
+        if c == 32u8 || c == 41u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+        start -= 1u64
+    }
+    std.text.trim(s[start..s.len]).clone()
+}
+
+/// `name: Type` pairs of a parameter list or a struct, without attributes.
+priv fn pt_parse_fields(list: str) -> (pe_codec.SortedMap<str>, Vec<str>) {
+    let map = pe_codec.SortedMap.new<str>()
+    let names: Vec<str> = []
+    let items = pt_split_top(list)
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if pt_find_sub(item, ":", 0u64) is .Some(colon) {
+            let lhs = std.text.trim(item[0u64..colon])
+            let rhs = item[colon + 1u64..item.len]
+            let nm = pt_last_ident_part(lhs)
+            if nm.len > 0u64 {
+                let _ = map.insert(nm.clone(), pt_norm_kind(rhs))
+                names.push(move nm)
+            }
+        }
+    }
+    (move map, move names)
+}
+
+priv struct PtSlopeFn {
+    all_start: u64
+    all_end: u64
+    body_start: u64
+    body_end: u64
+    takes: pe_codec.SortedMap<str>
+    names: Vec<str>
+    gives: str
+}
+
+priv struct PtSlopeProgram {
+    code: str
+    functions: pe_codec.SortedMap<PtSlopeFn>
+    structs: pe_codec.SortedMap<pe_codec.SortedMap<str>>
+}
+
+priv fn pt_parse_function(code: str, at: u64) -> Option<(str, PtSlopeFn)> {
+    let open = pt_find_sub(code, "(", at)?
+    let shut = pt_find_close(code, open)?
+    let brace = pt_find_sub(code, "{", shut)?
+    let end = pt_find_close(code, brace)?
+    let list = code[open + 1u64..shut - 1u64]
+    let (takes, names) = pt_parse_fields(list)
+    let ret_part = code[shut..brace]
+    let gives = match pt_find_sub(ret_part, "->", 0u64) {
+        .Some(arrow) => pt_norm_kind(ret_part[arrow + 2u64..ret_part.len])
+        .None => ""
+    }
+    let fn_name = std.text.trim(code[at + 3u64..open]).clone()
+    .Some((move fn_name, PtSlopeFn {
+        all_start: at, all_end: end, body_start: brace + 1u64, body_end: end - 1u64
+        takes: move takes, names: move names, gives: move gives
+    }))
+}
+
+priv fn PtSlopeProgram.read(code: str) -> PtSlopeProgram {
+    let functions = pe_codec.SortedMap.new<PtSlopeFn>()
+    let structs = pe_codec.SortedMap.new<pe_codec.SortedMap<str>>()
+    let at = 0u64
+    while at < code.len {
+        let starts = at == 0u64 || !pt_is_word(code.byte(at - 1u64))
+        if starts && code[at..code.len].starts_with("fn ") {
+            if pt_parse_function(code, at) is .Some((name, f)) {
+                at = f.all_end
+                let _ = functions.insert(move name, move f)
+                continue
+            }
+        } else if starts && code[at..code.len].starts_with("struct ") {
+            if pt_find_sub(code, "{", at) is .Some(open) {
+                if pt_find_close(code, open) is .Some(end) {
+                    let sname = std.text.trim(code[at + 7u64..open]).clone()
+                    let (fmap, _) = pt_parse_fields(code[open + 1u64..end - 1u64])
+                    let _ = structs.insert(move sname, move fmap)
+                    at = end
+                    continue
+                }
+            }
+        }
+        at += 1u64
+    }
+    PtSlopeProgram { code: code.clone(), functions: move functions, structs: move structs }
+}
+
+priv fn PtSlopeProgram.calls(p: PtSlopeProgram, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = p.functions.get_view(name) else { return out }
+    let body = p.code[f.body_start..f.body_end]
+    let keys = p.functions.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if pt_find_call(body, k, 0u64) is .Some(_) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn PtSlopeProgram.typed(p: PtSlopeProgram, fn_name: str, at: u64, text: str, deep: u32) -> Option<str> {
+    if deep > 24u32 { return .None }
+    let pos = 0u64
+    let ty = pt_read_sum(p, fn_name, at, text, mut pos, deep)?
+    while pos < text.len && pt_is_space(text.byte(pos)) { pos += 1u64 }
+    if pos == text.len { .Some(move ty) } else { .None }
+}
+
+priv fn PtSlopeProgram.named(p: PtSlopeProgram, fn_name: str, at: u64, name: str, deep: u32) -> Option<str> {
+    let .Some(f) = p.functions.get_view(fn_name) else { return .None }
+    if at < f.body_start { return f.takes.get_cloned(name) }
+    let before = p.code[f.body_start..at]
+    let found = false
+    let found_pos = 0u64
+    let found_tail_start = 0u64
+    let keywords: [str; 2] = ["let", "var"]
+    for ki in 0u64..2u64 {
+        let kw = keywords[ki]
+        let from = 0u64
+        while pt_find_sub(before, kw, from) is .Some(i) {
+            from = i + 3u64
+            if i > 0u64 && pt_is_word(before.byte(i - 1u64)) { continue }
+            if from < before.len && pt_is_word(before.byte(from)) { continue }
+            let rest_start = from
+            while rest_start < before.len && pt_is_space(before.byte(rest_start)) { rest_start += 1u64 }
+            if before[rest_start..before.len].starts_with(name) {
+                let after = rest_start + name.len
+                if after == before.len || !pt_is_word(before.byte(after)) {
+                    if !found || found_pos < i {
+                        found = true
+                        found_pos = i
+                        found_tail_start = after
+                    }
+                }
+            }
+        }
+    }
+    if !found { return f.takes.get_cloned(name) }
+    let tail = before[found_tail_start..before.len]
+    let end = pt_find_sub(tail, ";", 0u64)?
+    let stmt = tail[0u64..end].clone()
+    let eq_opt = pt_find_sub(stmt, "=", 0u64)
+    let left_s = match eq_opt {
+        .Some(eq) => stmt[0u64..eq].clone()
+        .None => stmt.clone()
+    }
+    let right_s = match eq_opt {
+        .Some(eq) => stmt[eq + 1u64..stmt.len].clone()
+        .None => ""
+    }
+    let lt = std.text.trim(left_s)
+    if lt.starts_with(":") {
+        return .Some(pt_norm_kind(lt[1u64..lt.len]))
+    }
+    p.typed(fn_name, f.body_start + found_pos, std.text.trim(right_s), deep + 1u32)
+}
+
+priv fn pt_skip_space(text: str, mut i: u64) {
+    while i < text.len && pt_is_space(text.byte(i)) { i += 1u64 }
+}
+
+priv fn pt_is_vec_ty(ty: str) -> bool { ty.starts_with("vec") }
+
+priv fn pt_is_ask_name(name: str) -> bool {
+    for i in 0u64..9u64 {
+        if PT_SLOPE_ASKS[i] == name { return true }
+    }
+    false
+}
+
+priv fn pt_is_passthrough_builtin(name: str) -> bool {
+    name == "abs" || name == "acos" || name == "asin" || name == "atan" || name == "atan2"
+        || name == "ceil" || name == "clamp" || name == "cos" || name == "exp" || name == "exp2"
+        || name == "floor" || name == "fma" || name == "fract" || name == "inverseSqrt"
+        || name == "log" || name == "log2" || name == "max" || name == "min" || name == "mix"
+        || name == "normalize" || name == "pow" || name == "reflect" || name == "round"
+        || name == "saturate" || name == "select" || name == "sign" || name == "sin"
+        || name == "smoothstep" || name == "sqrt" || name == "step" || name == "tan"
+        || name == "tanh" || name == "trunc" || name == "sat"
+}
+
+priv fn pt_read_called(p: PtSlopeProgram, fn_name: str, at: u64, name: str, args: [str], deep: u32) -> Option<str> {
+    if p.functions.get_view(name) is .Some(f) {
+        return .Some(f.gives.clone())
+    }
+    if name == "f32" || name == "length" || name == "distance" || name == "dot" { return .Some("f32") }
+    if name == "vec2f" || name == "vec3f" || name == "vec4f" { return .Some(name.clone()) }
+    if name == "cross" { return .Some("vec3f") }
+    if pt_is_passthrough_builtin(name) || pt_is_ask_name(name) {
+        if args.len() == 0u64 { return .None }
+        return p.typed(fn_name, at, args[0u64], deep + 1u32)
+    }
+    .None
+}
+
+priv fn pt_read_sum(p: PtSlopeProgram, fn_name: str, at: u64, text: str, mut i: u64, deep: u32) -> Option<str> {
+    let ty = pt_read_one(p, fn_name, at, text, mut i, deep)?
+    while true {
+        pt_skip_space(text, mut i)
+        if i >= text.len { break }
+        let c = text.byte(i)
+        if !(c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8) { break }
+        i += 1u64
+        let other = pt_read_one(p, fn_name, at, text, mut i, deep)?
+        if ty != other {
+            if ty == "f32" && pt_is_vec_ty(other) {
+                ty = move other
+            } else if pt_is_vec_ty(ty) && other == "f32" {
+                // keep ty
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(move ty)
+}
+
+priv fn pt_read_one(p: PtSlopeProgram, fn_name: str, at: u64, text: str, mut i: u64, deep: u32) -> Option<str> {
+    pt_skip_space(text, mut i)
+    if i >= text.len { return .None }
+    let c = text.byte(i)
+    if c == 45u8 { // '-'
+        i += 1u64
+        return pt_read_one(p, fn_name, at, text, mut i, deep)
+    }
+    let start = i
+    let ty = ""
+    if c == 40u8 { // '('
+        let shut = pt_find_close(text, start)?
+        i = shut
+        ty = p.typed(fn_name, at, text[start + 1u64..shut - 1u64], deep + 1u32)?
+    } else if pt_is_digit(c) || c == 46u8 {
+        while i < text.len {
+            let ch = text.byte(i)
+            let is_sign = i > start && (ch == 43u8 || ch == 45u8) && (text.byte(i - 1u64) == 101u8 || text.byte(i - 1u64) == 69u8)
+            if !(pt_is_word(ch) || ch == 46u8 || is_sign) { break }
+            i += 1u64
+        }
+        ty = "f32"
+    } else {
+        while i < text.len && pt_is_word(text.byte(i)) { i += 1u64 }
+        let name = text[start..i].clone()
+        if name.len == 0u64 { return .None }
+        if text[i..text.len].starts_with("<f32>") {
+            name = pt_norm_kind("${name}<f32>")
+            i += 5u64
+        }
+        pt_skip_space(text, mut i)
+        if i < text.len && text.byte(i) == 40u8 {
+            let open = i
+            let shut = pt_find_close(text, open)?
+            i = shut
+            let args = pt_split_top(text[open + 1u64..shut - 1u64])
+            ty = pt_read_called(p, fn_name, at, name, args.view_of(), deep)?
+        } else {
+            ty = p.named(fn_name, at, name, deep)?
+        }
+    }
+
+    while i < text.len {
+        let ch = text.byte(i)
+        if ch == 91u8 { // '['
+            let shut = pt_find_close(text, i)?
+            i = shut
+            if !pt_is_vec_ty(ty) { return .None }
+            ty = "f32"
+        } else if ch == 46u8 { // '.'
+            let fstart = i + 1u64
+            i = fstart
+            while i < text.len && pt_is_word(text.byte(i)) { i += 1u64 }
+            let fname = text[fstart..i]
+            if pt_is_vec_ty(ty) {
+                ty = if fname.len == 1u64 { "f32" } else { "vec${fname.len}f" }
+            } else {
+                let .Some(sfields) = p.structs.get_view(ty) else { return .None }
+                let .Some(fty) = sfields.get_cloned(fname) else { return .None }
+                ty = move fty
+            }
+        } else {
+            break
+        }
+    }
+    .Some(move ty)
+}
+
+priv fn pt_slope_rewrite(program: PtSlopeProgram, fn_name: str, range_start: u64, range_end: u64, mut sure: bool) -> str {
+    let out = std.text.with_capacity(range_end - range_start + 64u64)
+    let at = range_start
+    while at < range_end {
+        let text = program.code[0u64..range_end]
+        let best_found = false
+        let best_start = 0u64
+        let best_idx = 0u64
+        for ai in 0u64..9u64 {
+            let nm = PT_SLOPE_ASKS[ai].clone()
+            if pt_find_call(text, nm, at) is .Some(pos) {
+                if !best_found || pos < best_start {
+                    best_found = true
+                    best_start = pos
+                    best_idx = ai
+                }
+            }
+        }
+        if !best_found { break }
+        let best_name = PT_SLOPE_ASKS[best_idx].clone()
+        let open = best_start + best_name.len
+        let .Some(end) = pt_find_close(text, open) else { break }
+        let ty = program.typed(fn_name, best_start, program.code[open + 1u64..end - 1u64], 0u32)
+        let inner = pt_slope_rewrite(program, fn_name, open + 1u64, end - 1u64, mut sure)
+        out.push(program.code[at..best_start])
+        let shape: Option<(str, str)> = match ty {
+            .Some(t) => if t == "f32" { .Some((",0.,0.,0.", "x")) }
+                else if t == "vec2f" { .Some((",0.,0.", "xy")) }
+                else if t == "vec3f" { .Some((",0.", "xyz")) }
+                else if t == "vec4f" { .Some(("", "xyzw")) }
+                else { .None }
+            .None => .None
+        }
+        match shape {
+            .Some((rest, lanes)) => {
+                let head4 = best_name[0u64..4u64]
+                if head4 == "dpdx" {
+                    out.push("pt_slope(0u,vec4f(${inner}${rest})).${lanes}")
+                } else if head4 == "dpdy" {
+                    out.push("pt_slope(1u,vec4f(${inner}${rest})).${lanes}")
+                } else {
+                    out.push("(abs(pt_slope(0u,vec4f(${inner}${rest})).${lanes})+abs(pt_slope(1u,vec4f(${inner}${rest})).${lanes}))")
+                }
+            }
+            .None => {
+                sure = false
+                out.push("((${inner})*0.)")
+            }
+        }
+        at = end
+    }
+    out.push(program.code[at..range_end])
+    out
+}
+
+priv fn pt_is_hook_name(name: str) -> bool {
+    for i in 0u64..3u64 {
+        let h = PT_SLOPE_HOOKS[i]
+        if name.starts_with(h) && name.len > h.len {
+            let all_digits = true
+            for k in h.len..name.len {
+                if !pt_is_digit(name.byte(k)) { all_digits = false; break }
+            }
+            if all_digits { return true }
+        }
+    }
+    false
+}
+
+priv struct PtRewrittenFn {
+    start: u64
+    end: u64
+    text: str
+    known: bool
+}
+
+/// Gives a project's custom WGSL materials in `code` their screen derivatives (`slopes.rs::give`).
+/// Returns `(rewritten_wgsl, hooks_with_unknown_derivative_type)`.
+pub fn path_slopes_give(code: str) -> (str, Vec<str>) {
+    let bare = pt_plain_comments(code)
+    let program = PtSlopeProgram.read(bare)
+    let hooks: Vec<str> = []
+    let fkeys = program.functions.keys_view()
+    for i in 0u64..fkeys.len() {
+        if pt_is_hook_name(fkeys[i]) { hooks.push(fkeys[i].clone()) }
+    }
+    let asks = |name: str| -> bool {
+        let .Some(f) = program.functions.get_view(name) else { return false }
+        let body = bare[f.body_start..f.body_end]
+        for ai in 0u64..9u64 {
+            if pt_find_call(body, PT_SLOPE_ASKS[ai], 0u64) is .Some(_) { return true }
+        }
+        false
+    }
+
+    let texts = pe_codec.SortedMap.new<PtRewrittenFn>()
+    let unsure: Vec<str> = []
+    let runs = std.text.with_capacity(512u64)
+    let wrapped: Vec<str> = []
+
+    for hi in 0u64..hooks.len() {
+        let hook = hooks[hi]
+        let reached = pe_codec.SortedMap.new<bool>()
+        let _ = reached.insert(hook.clone(), true)
+        let open: Vec<str> = [hook.clone()]
+        while !open.is_empty() {
+            let name = open.pop() catch { _ => break }
+            let callees = program.calls(name)
+            for ci in 0u64..callees.len() {
+                let cn = callees[ci]
+                if reached.get_view(cn) is .None {
+                    let _ = reached.insert(cn.clone(), true)
+                    open.push(cn.clone())
+                }
+            }
+        }
+        let sure = true
+        let any = false
+        let rkeys = reached.keys_view()
+        for ri in 0u64..rkeys.len() {
+            let name = rkeys[ri]
+            if !asks(name) { continue }
+            any = true
+            let known = match texts.get_view(name) {
+                .Some(prev) => prev.known
+                .None => {
+                    let .Some(f) = program.functions.get_view(name) else { continue }
+                    let k_ok = true
+                    let rw = pt_slope_rewrite(program, name, f.all_start, f.all_end, mut k_ok)
+                    let _ = texts.insert(name.clone(), PtRewrittenFn { start: f.all_start, end: f.all_end, text: move rw, known: k_ok })
+                    k_ok
+                }
+            }
+            sure = sure && known
+        }
+        if !any { continue }
+        if !sure { unsure.push(hook.clone()) }
+        let .Some(f) = program.functions.get_view(hook) else { continue }
+        if f.names.is_empty() { continue }
+        let first = f.names[0u64]
+        let first_ty = f.takes.get_cloned(first) ?? ""
+        let list_s = std.text.with_capacity(128u64)
+        for ni in 0u64..f.names.len() {
+            if ni > 0u64 { list_s.push(",") }
+            let nm = f.names[ni]
+            let ty = f.takes.get_cloned(nm) ?? ""
+            list_s.push("${nm}:${ty}")
+        }
+        let rest_s = std.text.with_capacity(64u64)
+        for ni in 1u64..f.names.len() {
+            rest_s.push(",${f.names[ni]}")
+        }
+        let has_pos = match program.structs.get_view(first_ty) {
+            .Some(sm) => sm.get_view("position") is .Some(_)
+            .None => false
+        }
+        let has_uv = match program.structs.get_view(first_ty) {
+            .Some(sm) => sm.get_view("uv") is .Some(_)
+            .None => false
+        }
+        let b0 = "${if has_pos { "q.position+=pt_step_x.xyz;" } else { "" }}${if has_uv { "q.uv+=pt_step_uv.xy;" } else { "" }}"
+        let b1 = "${if has_pos { "q.position+=pt_step_y.xyz;" } else { "" }}${if has_uv { "q.uv+=pt_step_uv.zw;" } else { "" }}"
+        runs.push("fn pt_run_${hook}(${list_s})->${f.gives}{\nvar out:${f.gives};\nfor(var k=1u;k<4u;k++){\nvar q=${first};\nif k==1u{${b0}}else if k==2u{${b1}}\npt_axis=k%3u;pt_asked=vec2u(0u);out=${hook}(q${rest_s});\n}\nreturn out;\n}\n")
+        wrapped.push(hook.clone())
+    }
+
+    if texts.len() == 0u64 {
+        return (code.clone(), move unsure)
+    }
+
+    // Collect rewritten spans sorted by start byte offset
+    let parts: Vec<PtRewrittenFn> = []
+    for i in 0u64..texts.len() {
+        if texts.val_at_view(i) is .Some(v) {
+            parts.push(PtRewrittenFn { start: v.start, end: v.end, text: v.text.clone(), known: v.known })
+        }
+    }
+    // Insertion sort by start
+    for i in 1u64..parts.len() {
+        let j = i
+        while j > 0u64 && parts[j - 1u64].start > parts[j].start {
+            parts.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+
+    let out = std.text.with_capacity(code.len + PT_SLOPE_TAPE.len + runs.len + 256u64)
+    let at = 0u64
+    for i in 0u64..parts.len() {
+        out.push(code[at..parts[i].start])
+        out.push(parts[i].text)
+        at = parts[i].end
+    }
+    out.push(code[at..code.len])
+
+    // Rewrite every call site of wrapped hooks (skipping their own `fn <hook>(` definition)
+    for wi in 0u64..wrapped.len() {
+        let hook = wrapped[wi]
+        let replaced = std.text.with_capacity(out.len + 64u64)
+        let cursor = 0u64
+        let search = 0u64
+        while pt_find_call(out, hook, search) is .Some(pos) {
+            let is_def = pos >= 3u64 && out[pos - 3u64..pos] == "fn "
+            if !is_def {
+                replaced.push(out[cursor..pos])
+                replaced.push("pt_run_")
+                cursor = pos
+            }
+            search = pos + hook.len
+        }
+        replaced.push(out[cursor..out.len])
+        out = move replaced
+    }
+
+    out.push(PT_SLOPE_TAPE)
+    out.push(runs)
+    (move out, move unsure)
+}

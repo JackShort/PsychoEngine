@@ -89,6 +89,10 @@ pub struct LiveSessionHost {
     pub instances: pe_codec.SortedMap<LiveInstance>
     pub drafts: DraftStore
     pub next_id: u64
+    /// Opt-in live `DataTable` / `CurveTable` file hot-reloader (strictly O(1) dormant when empty).
+    pub data_table_reloader: DataTableHotReloader
+    /// Shared CoW registry updated atomically by `poll_data_tables` (`.None` when dormant).
+    pub data_tables: Option<std.Cow<world.DataTableRegistry>> = .None
 }
 
 pub fn LiveSessionHost.new() -> LiveSessionHost {
@@ -97,7 +101,94 @@ pub fn LiveSessionHost.new() -> LiveSessionHost {
         instances: pe_codec.SortedMap.new<LiveInstance>()
         drafts: DraftStore.new()
         next_id: 1u64
+        data_table_reloader: DataTableHotReloader.new()
+        data_tables: .None
     }
+}
+
+/// Registers a watched RFC-4180 CSV `DataTable` file on this live session host.
+pub fn LiveSessionHost.watch_data_table_csv(
+    mut host: LiveSessionHost,
+    name: str,
+    path: str,
+    move schema: world.TableSchema,
+) {
+    host.data_table_reloader.watch_data_table_csv(name, path, move schema)
+}
+
+/// Registers a watched JSON `DataTable` file on this live session host.
+pub fn LiveSessionHost.watch_data_table_json(
+    mut host: LiveSessionHost,
+    name: str,
+    path: str,
+    move schema: Option<world.TableSchema>,
+) {
+    host.data_table_reloader.watch_data_table_json(name, path, move schema)
+}
+
+/// Registers a watched UE-compatible CSV `CurveTable` file on this live session host.
+pub fn LiveSessionHost.watch_curve_table_csv(
+    mut host: LiveSessionHost,
+    name: str,
+    path: str,
+    default_interp: world.CurveInterpMode = .Linear,
+) {
+    host.data_table_reloader.watch_curve_table_csv(name, path, default_interp)
+}
+
+/// Registers a watched JSON `CurveTable` file on this live session host.
+pub fn LiveSessionHost.watch_curve_table_json(
+    mut host: LiveSessionHost,
+    name: str,
+    path: str,
+) {
+    host.data_table_reloader.watch_curve_table_json(name, path)
+}
+
+/// Stops watching table `name`. Returns `true` if removed.
+pub fn LiveSessionHost.unwatch_data_table(mut host: LiveSessionHost, name: str) -> bool {
+    host.data_table_reloader.unwatch(name)
+}
+
+/// Polls watched `DataTable` / `CurveTable` files into `host.data_tables`.
+/// Strictly O(1) instant return (0 syscalls, 0 heap allocs) when no tables are watched.
+pub fn LiveSessionHost.poll_data_tables(mut host: LiveSessionHost) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if host.data_table_reloader.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    host.data_table_reloader.poll_reload(mut host.data_tables)
+}
+
+/// Polls watched tables and shares the updated `std.Cow<world.DataTableRegistry>` directly into
+/// `arcade.data_tables` via an O(1) refcount bump (strictly O(1) no-op when dormant).
+pub fn LiveSessionHost.poll_data_tables_into_arcade(
+    mut host: LiveSessionHost,
+    mut arcade: world.Arcade,
+) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if host.data_table_reloader.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    let events = host.data_table_reloader.poll_reload(mut host.data_tables)
+    if host.data_tables is .Some(reg_cow) {
+        arcade.data_tables = .Some(reg_cow.clone())
+    }
+    move events
+}
+
+/// Polls watched tables and shares the updated `std.Cow<world.DataTableRegistry>` directly into
+/// a live `world.Run<M, P>` (including compiled `pe.Frame` runs!) via an O(1) refcount bump.
+pub fn LiveSessionHost.poll_data_tables_into_run<M, P>(
+    mut host: LiveSessionHost,
+    mut run: world.Run<M, P>,
+) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if host.data_table_reloader.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    let events = host.data_table_reloader.poll_reload(mut host.data_tables)
+    if host.data_tables is .Some(reg_cow) {
+        run.state.play.data_tables = .Some(reg_cow.clone())
+    }
+    move events
 }
 
 pub fn LiveSessionHost.open_instance(

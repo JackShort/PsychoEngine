@@ -98,13 +98,15 @@ def material_library():
 
 if __name__ == "__main__":
     files = [(OUT, written()), material_library()]
-    for plugin in ("destruction", "ocean"):
+    for plugin in ("destruction", "ocean", "path-tracer", "vsm"):
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
-                      written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin}")))
+                      written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin.replace('-', '_')}")))
     for out, text in files:
         if "--check" in sys.argv[1:]:
-            if not out.exists() or out.read_text(encoding="utf-8") != text:
+            # Universal-newline reads hide CRLF inside raw shader strings. The
+            # player specializes these strings using exact multiline marks.
+            if not out.exists() or out.read_bytes() != text.encode("utf-8"):
                 sys.exit(f"{out.relative_to(ROOT)} is old: run python3 scripts/shader_texts.py")
         else:
             out.write_bytes(text.encode("utf-8"))

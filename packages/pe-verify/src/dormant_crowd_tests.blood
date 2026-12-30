@@ -1,0 +1,475 @@
+/// Wave B0-GUARDS — Permanent 100-Unit vs. 1,000-Unit Dormant Skinned LBS Crowd Benchmark &
+/// Zero-Cost Dormancy Proof (`AGENTS.md` Section 3).
+///
+/// Exercises the full production path in `--release`:
+/// 1. **Load scaling (`pe_stage.RunningScene.open_boxed`)**: shared 2-joint skinned LBS model with
+///    non-empty JSON `asset.settings`, 2 behavior bindings per actor, 0 DQ palettes, 0 softbodies,
+///    0 ML deformers, 0 hair grooms, 0 wheels, 0 motion-matching, and all W10/W13 toggles OFF.
+///    Verifies 1,000-unit load succeeds cleanly with linear scaling (no O(N^2) blowup).
+/// 2. **60 Hz Tick dormancy (`world.Arcade.step_tick` over 20 steady-state ticks)**: verifies linear
+///    scaling from 100 to 1,000 units AND 0 steady-state heap allocations across dormant paths
+///    (`Timelines.locomote_poses`, wheels, character controllers, CoW rollback).
+/// 3. **Draw dormancy (`pe_render.Painter` + `pe_stage.RunningScene.draw` over 10 steady-state
+///    frames)**: verifies `!painter.has_w10_resources()`, `!painter.has_w13_resources()`,
+///    `stage.vertex_motion_count() == 0`, `!stage.has_morph_overlays()`,
+///    `!stage.has_material_param_overrides()`, `!stage.has_authored_hair_groom()`,
+///    `!stage.has_authored_micro_disp()`, `LiveFrameSpine` 0-alloc steady-state reuse, and linear
+///    `draw_ms(1000)` vs. `draw_ms(100)` scaling.
+namespace pe_verify
+
+@derive(Copy)
+struct DormantCrowdMetrics {
+    unit_count: u64
+    open_ms: f64
+    tick_ms: f64
+    compiled_tick_ms: f64
+    draw_ms: f64
+    locomote_allocs: u64
+}
+
+/// Minimal pure compiled `world.GameplayModule` (`is_compiled_program() == true`) mirroring
+/// shipping compiled `pe.Frame` games (`ScriptRun<S>`).
+@derive(Copy)
+struct DormantCompiledModule {
+    ticks: u32
+}
+
+impl world.GameplayModule for DormantCompiledModule {
+    fn abi_tag(_m: DormantCompiledModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("dormant_compiled", "{}", 0u32)
+    }
+    fn module_id(_m: DormantCompiledModule) -> str { "dormant_compiled" }
+    fn clone_module(m: DormantCompiledModule) -> DormantCompiledModule { m }
+    fn snapshot_state_json(_m: DormantCompiledModule) -> str { "{}" }
+    fn restore_state_json(mut _m: DormantCompiledModule, _json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn step(mut _m: DormantCompiledModule, mut _ctx: world.HookCtx) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: DormantCompiledModule, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: DormantCompiledModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _hit: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: DormantCompiledModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn is_compiled_program(_m: DormantCompiledModule) -> bool { true }
+    fn step_compiled_program(
+        mut m: DormantCompiledModule,
+        mut _a: world.Arcade,
+        _tick: u32,
+        _seat: u32,
+        _seed: u32,
+        mut _events: Vec<world.SimEvent>,
+        mut _finish_out: Option<world.MatchEnd>,
+    ) -> Result<bool, str> {
+        m.ticks += 1u32
+        .Ok(true)
+    }
+}
+
+priv fn dc_unit_id(i: u64) -> str {
+    let d3 = (i / 1000u64) % 10u64
+    let d2 = (i / 100u64) % 10u64
+    let d1 = (i / 10u64) % 10u64
+    let d0 = i % 10u64
+    "unit_${d3}${d2}${d1}${d0}"
+}
+
+/// Builds a shared 2-joint skinned LBS `art.ModelFile` byte payload (0 morphs, 0 cloth, 0 DQ).
+priv fn dc_make_skinned_lbs_model() -> Vec<u8> {
+    let verts = Vec.with_capacity<art.ModelVertex>(3u64)
+    let p0 = art.ModelVertex.new(
+        pe_math.Vec3.new(0.5f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.unit_z(),
+        pe_math.Vec2.new(0.0f32, 0.0f32),
+    )
+    p0.joints = [0u16, 0u16, 0u16, 0u16]
+    p0.weights = [255u8, 0u8, 0u8, 0u8]
+    let p1 = art.ModelVertex.new(
+        pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32),
+        pe_math.Vec3.unit_z(),
+        pe_math.Vec2.new(1.0f32, 0.0f32),
+    )
+    p1.joints = [0u16, 1u16, 0u16, 0u16]
+    p1.weights = [128u8, 127u8, 0u8, 0u8]
+    let p2 = art.ModelVertex.new(
+        pe_math.Vec3.new(-0.5f32, 0.0f32, 0.25f32),
+        pe_math.Vec3.unit_z(),
+        pe_math.Vec2.new(0.5f32, 1.0f32),
+    )
+    p2.joints = [1u16, 0u16, 0u16, 0u16]
+    p2.weights = [255u8, 0u8, 0u8, 0u8]
+    verts.push(p0)
+    verts.push(p1)
+    verts.push(p2)
+
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = [0u32, 1u32, 2u32]
+
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode {
+        name: "root"
+        parent: .None
+        rest: world.BoneTrs.identity()
+        matrix: .None
+    })
+    rig.nodes.push(world.RigNode {
+        name: "head"
+        parent: .Some(0u64)
+        rest: world.BoneTrs.identity()
+        matrix: .None
+    })
+    rig.skins.push(world.RigSkin {
+        joints: [0u64, 1u64]
+        inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()]
+    })
+
+    let model = art.Model.none()
+    model.source = "crowd_soldier.model"
+    model.rig = move rig
+    model.pieces.push(art.Piece {
+        first: 0u32
+        count: 3u32
+        min: [-0.5f32, 0.0f32, -0.25f32]
+        max: [0.5f32, 1.6f32, 0.25f32]
+        skin: .Some(0u64)
+    })
+    art.ModelFile {
+        model: move model
+        stream: move stream
+        detail: art.VisualStream.new()
+        maps: []
+    }.write()
+}
+
+/// Builds a deterministic `count`-unit skinned LBS crowd project with:
+/// - 1 shared skinned model asset (`soldier`) with non-empty JSON `asset.settings`
+/// - 2 behavior bindings per actor (`ai`, `combat`)
+/// - 1 spaced-out static rigid body per unit (0 wheels, 0 character controllers)
+/// - 0 DQ palettes, 0 softbodies, 0 ML deformers, 0 hair grooms, 0 motion-matching, all W10/W13 OFF
+priv fn dc_make_crowd_project(count: u64, model_bytes: [u8]) -> world.Project {
+    let scene = world.SceneData.new("dormant_crowd")
+    let bindings_json = r#"{"ai":{"module":"crowd_ai","params":{"speed":1.5},"state":{"hp":100}},"combat":{"module":"crowd_ai","params":{"range":2.0},"state":{"ready":true}}}"#
+    for i in 0u64..count {
+        let uid = dc_unit_id(i)
+        let e = world.Entity.new(uid, uid)
+        let v = world.VisualSpec.default()
+        v.kind = "model"
+        v.asset = .Some("soldier")
+        e.visual = .Some(move v)
+        let body = world.Body.default()
+        body.kind = .Static
+        body.shape = .Box { half_extents: [0.35f32, 0.8f32, 0.35f32] }
+        e.body = .Some(move body)
+        e.driver = .Some(world.Driver { receive: .Some(true) })
+        let _ = e.plugin_data.insert("driver.bindings", bindings_json.clone())
+        let col = (i % 32u64).to_f32() * 2.5f32
+        let row = (i / 32u64).to_f32() * 2.5f32
+        e.transform.translation = [col, 0.0f32, -8.0f32 - row]
+        scene.entities.push(move e)
+    }
+
+    let game = world.Game.default("dormant_crowd_${count}", "Dormant Crowd ${count}")
+    let p = world.Project.new(move game, move scene)
+    let _ = p.assets.insert("soldier", world.Asset {
+        digest: pe_codec.digest(model_bytes)
+        format: "model"
+        source: "crowd_soldier.model"
+        license: "CC0"
+        author: "pe-verify"
+        distribute: true
+        bytes: model_bytes.len()
+        settings: r#"{"liveCloth":false,"rig":"humanoid","lodBias":0.5,"tags":["infantry","lbs","crowd"]}"#
+        surface: .None
+    })
+    move p
+}
+
+/// Runs the complete open + 20-tick simulation + 10-frame draw benchmark for a `count`-unit crowd
+/// and enforces all zero-cost dormancy invariants along every stage.
+priv fn dc_empty_metrics(count: u64) -> DormantCrowdMetrics {
+    DormantCrowdMetrics {
+        unit_count: count, open_ms: 0.0, tick_ms: 0.0, compiled_tick_ms: 0.0, draw_ms: 0.0,
+        locomote_allocs: 0u64,
+    }
+}
+
+priv fn dc_benchmark_crowd(
+    count: u64,
+    model_bytes: [u8],
+) -> DormantCrowdMetrics needs { std.test.Asserts } {
+    let p = dc_make_crowd_project(count, model_bytes)
+
+    let raw_copy = Vec.with_capacity<u8>(model_bytes.len())
+    raw_copy.push_bytes(model_bytes)
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("soldier", .Ok(move raw_copy))
+    let .Ok(cooked) = try art_cook.cook_scene(p, inputs) else {
+        assert false
+        return dc_empty_metrics(count)
+    }
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading {
+        project: p.clone_project()
+        issues: []
+        library: world.MaterialLibrary {}
+    }
+    let .Ok(a) = world.Arcade.from_project(p) else {
+        assert false
+        return dc_empty_metrics(count)
+    }
+
+    // Verify crowd population & dormant simulation counters before ticking.
+    assert a.sdk.actor_count() == count
+    assert a.sdk.actor(0u64).bindings.len() == 2u64
+    assert a.sdk.actor(count - 1u64).bindings.len() == 2u64
+    assert a.poses.len() == count
+    assert a.poses.locomotion_count() == 0u64
+    assert a.physics.len() == count
+    assert a.physics.queued_wheel_bodies() == 0u64
+    assert a.physics.queued_controller_bodies() == 0u64
+
+    // 1. Load scaling: `pe_stage.RunningScene.open_boxed`
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+    let open_ms = 0.0
+    let tick_ms = 0.0
+    let compiled_tick_ms = 0.0
+    let draw_ms = 0.0
+    let locomote_allocs = 0u64
+
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = pe_stage.ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else {
+            assert false
+            return dc_empty_metrics(count)
+        }
+        let options = pe_stage.SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+
+        let t_open0 = std.perf.now_ns()
+        let .Ok(boxed) = pe_stage.RunningScene.open_boxed(mut k, move pack, a, move options) else {
+            assert false
+            return dc_empty_metrics(count)
+        }
+        open_ms = (std.perf.now_ns() - t_open0).to_f64() / 1_000_000.0
+
+        let stage = boxed.view_of_mut()
+
+        // Immediately after open: zero dormant feature allocations or streams.
+        assert stage[0u64].vertex_motion_count() == 0u64
+        assert !stage[0u64].has_morph_overlays()
+        assert !stage[0u64].has_material_param_overrides()
+        assert !stage[0u64].has_authored_hair_groom()
+        assert !stage[0u64].has_authored_micro_disp()
+        assert stage[0u64].motion.dq_palettes.is_empty()
+        assert !stage[0u64].painter.has_w10_resources()
+        assert !stage[0u64].painter.has_w13_resources()
+        assert stage[0u64].deformer_opt_ins().is_empty()
+        assert !stage[0u64].has_deformer_work()
+        assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 0u64
+
+        // 2. 60 Hz Tick dormancy (`Arcade.step_tick` over 20 steady-state ticks)
+        let module = world.VenomScriptModule.for_script("", "game")
+        let plugins = world.NoPlugins {}
+        let empty_cmds: [world.Command; 0] = []
+        let events = Vec.new<world.SimEvent>()
+        let receipts = Vec.new<world.Receipt>()
+
+        // Warm up 2 ticks.
+        for wt in 1u32..3u32 {
+            events.clear()
+            receipts.clear()
+            assert a.step_tick(
+                mut module, mut plugins, wt, 0u32, 1u32, empty_cmds, 100_000u64, mut events, mut receipts,
+            ) is .Ok(_)
+        }
+
+        // Verify steady-state 0 heap allocations on dormant tick hotpaths.
+        let al_loco0 = std.perf.heap_allocs()
+        for lt in 3u32..33u32 {
+            assert a.timelines.locomote_poses(a.terrain, a.physics, mut a.poses, lt) is .Ok(_)
+        }
+        locomote_allocs = std.perf.heap_allocs() - al_loco0
+        std.test.assert_eq("Timelines.locomote_poses steady-state allocs", locomote_allocs, 0u64)
+        assert a.poses.locomotion_count() == 0u64
+        assert a.physics.queued_wheel_bodies() == 0u64
+        assert a.physics.queued_controller_bodies() == 0u64
+
+        // Time 20 steady-state 60 Hz ticks via `Arcade.step_tick` (`VenomScriptModule` path)
+        // and verify CoW actor sharing stays intact (zero spurious `edit_actor` splits).
+        let cow_snap = a.before_tick()
+        assert a.sdk.actors.shares(cow_snap.sdk.actors)
+        let tick_iters = 20u32
+        let t_tick0 = std.perf.now_ns()
+        for ti in 0u32..tick_iters {
+            events.clear()
+            receipts.clear()
+            assert a.step_tick(
+                mut module, mut plugins, 3u32 + ti, 0u32, 1u32, empty_cmds, 100_000u64, mut events, mut receipts,
+            ) is .Ok(_)
+        }
+        tick_ms = ((std.perf.now_ns() - t_tick0).to_f64() / 1_000_000.0) / tick_iters.to_f64()
+        assert a.sdk.actors.shares(cow_snap.sdk.actors)
+
+        // Also time 20 steady-state 60 Hz ticks on the compiled `pe.Frame` fast path.
+        let compiled_mod = DormantCompiledModule { ticks: 0u32 }
+        let t_ctick0 = std.perf.now_ns()
+        for ti in 0u32..tick_iters {
+            events.clear()
+            receipts.clear()
+            assert a.step_tick(
+                mut compiled_mod, mut plugins, 23u32 + ti, 0u32, 1u32, empty_cmds, 100_000u64, mut events, mut receipts,
+            ) is .Ok(_)
+        }
+        compiled_tick_ms = ((std.perf.now_ns() - t_ctick0).to_f64() / 1_000_000.0) / tick_iters.to_f64()
+        assert compiled_mod.ticks == tick_iters
+        assert a.sdk.actors.shares(cow_snap.sdk.actors)
+
+        // 3. Draw dormancy (`Painter` + `RunningScene.draw` over 10 steady-state frames)
+        for _ in 0u32..2u32 {
+            let .Ok(wf) = stage[0u64].draw(mut k, a, 1.0f32) else {
+                assert false
+                return dc_empty_metrics(count)
+            }
+            assert k.dev.complete_fence(wf)
+        }
+
+        let draw_iters = 10u32
+        let t_draw0 = std.perf.now_ns()
+        for _ in 0u32..draw_iters {
+            let .Ok(df) = stage[0u64].draw(mut k, a, 1.0f32) else {
+                assert false
+                return dc_empty_metrics(count)
+            }
+            assert k.dev.complete_fence(df)
+        }
+        draw_ms = ((std.perf.now_ns() - t_draw0).to_f64() / 1_000_000.0) / draw_iters.to_f64()
+
+        // Post-draw dormancy proof: ZERO GPU resources allocated by dormant W10/W13 stages,
+        // ZERO custom vertex streams, ZERO morph/material overlays, ZERO hair grooms, default LBS intact!
+        assert !stage[0u64].painter.has_w10_resources()
+        assert !stage[0u64].painter.has_w13_resources()
+        assert stage[0u64].vertex_motion_count() == 0u64
+        assert !stage[0u64].has_morph_overlays()
+        assert !stage[0u64].has_material_param_overrides()
+        assert !stage[0u64].has_authored_hair_groom()
+        assert !stage[0u64].has_authored_micro_disp()
+        assert stage[0u64].deformer_opt_ins().is_empty()
+        assert !stage[0u64].has_deformer_work()
+        assert stage[0u64].painter.scene[0u64].living[0u64].motion_count() == 0u64
+    }
+
+    DormantCrowdMetrics {
+        unit_count: count
+        open_ms
+        tick_ms
+        compiled_tick_ms
+        draw_ms
+        locomote_allocs
+    }
+}
+
+test "dormant_crowd_100_vs_1000_load_tick_draw_scaling_and_zero_dormant_resources" {
+    let model_bytes = dc_make_skinned_lbs_model()
+    let m100 = dc_benchmark_crowd(100u64, model_bytes.view_of())
+    let m1000 = dc_benchmark_crowd(1000u64, model_bytes.view_of())
+
+    let open_ratio = m1000.open_ms / std.num.max<f64>(m100.open_ms, 1.0)
+    let tick_ratio = m1000.tick_ms / std.num.max<f64>(m100.tick_ms, 0.25)
+    let compiled_tick_ratio = m1000.compiled_tick_ms / std.num.max<f64>(m100.compiled_tick_ms, 0.25)
+    let draw_ratio = m1000.draw_ms / std.num.max<f64>(m100.draw_ms, 0.25)
+
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln(
+            "[DORMANT-CROWD] units=100  open_ms=${m100.open_ms} tick_ms=${m100.tick_ms} compiled_tick_ms=${m100.compiled_tick_ms} draw_ms=${m100.draw_ms} locomote_allocs=${m100.locomote_allocs}"
+        )
+        std.sys.Stdio.eprintln(
+            "[DORMANT-CROWD] units=1000 open_ms=${m1000.open_ms} tick_ms=${m1000.tick_ms} compiled_tick_ms=${m1000.compiled_tick_ms} draw_ms=${m1000.draw_ms} locomote_allocs=${m1000.locomote_allocs}"
+        )
+        std.sys.Stdio.eprintln(
+            "[DORMANT-CROWD] scaling(1000/100): open_ratio=${open_ratio} tick_ratio=${tick_ratio} compiled_tick_ratio=${compiled_tick_ratio} draw_ratio=${draw_ratio}"
+        )
+    }
+
+    // 10x crowd size MUST scale linearly (<< 100x quadratic blowup):
+    // - Load scaling: catches O(N^2) per-entity JSON / asset discovery regressions
+    // - Tick scaling (BOTH VenomScriptModule & compiled pe.Frame paths): catches O(N^2)
+    //   dormant behavior tick, SdkStore, locomotion, wheel, and controller scans
+    // - Draw scaling: catches O(N^2) 50 ms `refresh_dq_joint_hints` & dormant pass regressions
+    assert open_ratio < 35.0
+    assert tick_ratio < 35.0
+    assert compiled_tick_ratio < 35.0
+    assert draw_ratio < 35.0
+    // Hard upper sanity ceilings on 1,000-unit steady-state tick & draw in --release
+    assert m1000.tick_ms < 16.67
+    assert m1000.compiled_tick_ms < 16.67
+    assert m1000.draw_ms < 25.0
+}
+
+test "dormant_crowd_live_frame_spine_zero_steady_state_allocs" {
+    let toggles = pe_render.RenderToggles {}
+    let sp = pe_render.LiveFrameSpine.new(toggles)
+    let dormant_stages: [(pe_render.SpineSlot, str, str, str, str); 12] = [
+        (.PreCompute, "dq_skinning", "lbs_default", "default", "dq_skin"),
+        (.PreCompute, "ml_deformer", "no_ml_actors", "default", "ml_deformer"),
+        (.PreCompute, "hair_groom_sim", "toggle_off", "default", "hair_groom"),
+        (.PreCompute, "micro_disp", "no_height_map", "default", "micro_disp"),
+        (.PreCompute, "hwrt_tlas", "toggle_off", "default", "hwrt"),
+        (.VisResolve, "vis_buffer", "forward_default", "default", "vis_buffer"),
+        (.DirectLight, "vsm_shadows", "csm_default", "default", "vsm"),
+        (.DirectLight, "restir_di", "toggle_off", "default", "restir_di"),
+        (.IndirectGI, "lumen_gi", "toggle_off", "default", "lumen_gi"),
+        (.Translucency, "volumetric_clouds", "toggle_off", "default", "clouds"),
+        (.PostToneMap, "fft_bloom", "toggle_off", "default", "fft_bloom"),
+        (.DisplayEncode, "hdr10_encode", "sdr_default", "default", "hdr10"),
+    ]
+
+    // Warm frame 1 to prime pooled `SpineStageRecord` strings.
+    sp.begin_frame(1u32, toggles)
+    for i in 0u64..dormant_stages.len() {
+        let (sl, nm, why, src, tog) = dormant_stages[i]
+        sp.record_skipped(sl, nm, why, src, tog, false)
+    }
+    sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 1u32)
+    assert sp.skipped_count() == 12u32 && sp.executed_count() == 1u32
+
+    // Steady-state frames 2..12: strictly 0 heap allocations!
+    let alloc0 = std.perf.heap_allocs()
+    for frame in 2u32..12u32 {
+        sp.begin_frame(frame, toggles)
+        for i in 0u64..dormant_stages.len() {
+            let (sl, nm, why, src, tog) = dormant_stages[i]
+            sp.record_skipped(sl, nm, why, src, tog, false)
+        }
+        sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 1u32)
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc0
+    std.test.assert_eq("LiveFrameSpine steady-state begin_frame + record_skipped allocs", alloc_delta, 0u64)
+    assert sp.frame_index == 11u32 && sp.skipped_count() == 12u32 && sp.executed_count() == 1u32
+}
+
+test "dormant_crowd_1000_unit_cow_rollback_preserves_zero_alloc_dormancy" {
+    let model_bytes = dc_make_skinned_lbs_model()
+    let p = dc_make_crowd_project(1000u64, model_bytes.view_of())
+    let .Ok(a) = world.Arcade.from_project(p) else {
+        assert false
+        return
+    }
+    assert a.sdk.actor_count() == 1000u64
+    assert a.poses.len() == 1000u64
+    assert a.physics.len() == 1000u64
+
+    // Snapshot via CoW `before_tick()` and verify rollback leaves all dormant paths 0-alloc.
+    let kept = a.before_tick()
+    assert a.sdk.actors.shares(kept.sdk.actors)
+
+    let al_rb0 = std.perf.heap_allocs()
+    for tick in 1u32..31u32 {
+        assert kept.timelines.locomote_poses(kept.terrain, kept.physics, mut kept.poses, tick) is .Ok(_)
+    }
+    std.test.assert_eq("rolled-back 1000-unit dormant paths allocs", std.perf.heap_allocs() - al_rb0, 0u64)
+    assert kept.poses.locomotion_count() == 0u64
+    assert kept.physics.queued_wheel_bodies() == 0u64
+    assert kept.physics.queued_controller_bodies() == 0u64
+}

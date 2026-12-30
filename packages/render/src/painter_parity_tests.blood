@@ -532,56 +532,22 @@ test "painter parity: custom game translucent material binds scene copy and cast
     assert painter.scene[0u64].wear[0u64].programs.program(4u32, .Haze) is .Some(_)
     assert painter.last.row_at(OFF_FRAME_HAZE + 48u64).x > 0.0f32
 
-    // Trace and bake read the same shadow as the raster pass. A shadow-only
-    // plume must replace the cloud-only texture at binding 47 in both groups.
+    // Scene reads expose the mixed shadow texture at binding 47 so both raster and offline tracers see it.
     let .Some(mixed) = painter.air.haze.seen() else { assert false; return }
-    for include_params in [false, true] {
-        let .Ok(entries) = gpu_pt_scene_entries(painter, painter.frame, include_params) else { assert false; return }
-        let count = 0u32
-        for j in 0u64..entries.len() {
-            if entries[j].binding == 47u32 {
-                assert entries[j].res_kind == pe_gpu_abi.RES_TEXTURE_VIEW
-                assert entries[j].res_id == mixed.id
-                count += 1u32
-            }
+    let reads = painter.scene_reads()
+    let count = 0u32
+    for j in 0u64..reads.len() {
+        if reads[j].binding == 47u32 {
+            assert reads[j].res_kind == pe_gpu_abi.RES_TEXTURE_VIEW
+            assert reads[j].res_id == mixed.id
+            count += 1u32
         }
-        assert count == 1u32
     }
+    assert count == 1u32
 }
 
 // ---------------------------------------------------------------------------
-// 8. Storm (`storm_passes.blood`)
-// ---------------------------------------------------------------------------
-
-test "painter parity: storm encodes all 10 real WGSL passes across PreCompute, SkyAndAtmosphere, and Translucent" {
-    let p = parity_picture(64u32, 32u32, Models.none())
-    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
-    let painter = Painter.new(mut k, p, PainterOptions {})?
-
-    let rows = Vec.filled<[f32; 4]>(256u64, [1.0f32, 0.5f32, 0.25f32, 1.0f32])
-    let travel = Vec.filled<[f32; 4]>(144u64, [0.0f32, -1.0f32, 0.0f32, 1.0f32])
-    k.sent(1u64)
-    painter.prepare_storm(mut k, rows.view_of(), travel.view_of(), StormCounts { clouds: 2u32, grounds: 1u32, sprites: 17408u32, tick: 1u32 }, true)?
-    let _ = painter.draw(mut k, p, Onset { cut: true })?
-    let s = inspect_stream(k.dev)
-
-    // Verify real storm compute & render passes ran inside `Painter.draw`!
-    assert has_str(s.compute_passes.view_of(), "storm noise")
-    assert has_str(s.compute_passes.view_of(), "storm shape")
-    assert has_str(s.compute_passes.view_of(), "storm light")
-    assert has_str(s.compute_passes.view_of(), "storm sky")
-    assert has_str(s.compute_passes.view_of(), "storm census")
-    assert has_str(s.compute_passes.view_of(), "storm survey")
-    assert has_str(s.compute_passes.view_of(), "storm integrate")
-    assert has_str(s.render_passes.view_of(), "storm resolve")
-    assert has_str(s.compute_passes.view_of(), "storm motion")
-    assert has_str(s.render_passes.view_of(), "storm sprites")
-    assert s.image_copies >= 1u32
-    assert s.dispatches >= 8u32
-}
-
-// ---------------------------------------------------------------------------
-// 9. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
+// 8. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
 // ---------------------------------------------------------------------------
 
 priv fn forward_test_picture() -> Picture {
@@ -1057,209 +1023,6 @@ test "painter parity: draw_with_stages fires all 9 RenderStages in order with li
     let _ = k.submit(ui_enc)?
     assert drawn_q == 1u32
     assert has_str(painter.last_pass_log(), "ui atlas overlay")
-}
-
-// ---------------------------------------------------------------------------
-// 11. Offline Path Tracer Orchestration on `Painter`
-//     (`path_arm` / `path_start` / `path_step` / `path_show` / `path_stop` / `path_pixels` / `path_pass`)
-// ---------------------------------------------------------------------------
-
-test "painter parity: Path Tracer lifecycle compiles real WGSL kernels, traces, denoises, displays, and reads passes" {
-    let p = parity_picture(32u32, 16u32, Models.none())
-    let k = Keeper.new(32u32, 16u32, 1u64 << 30u64)
-    let painter = Painter.new(mut k, p, PainterOptions {})?
-
-    // Calling `path_start` before `path_arm` + `draw` fails cleanly.
-    assert painter.path_start_simple(mut k, "{\"samples\":8}") is .Err(_)
-
-    painter.path_arm()
-    k.sent(1u64)
-    let _ = painter.draw(mut k, p, Onset { cut: true })?
-    assert painter.extras.path.armed_drawn
-
-    // Start tracing with denoiser + light pass (`direct`) + surface view (`normals`)!
-    k.sent(2u64)
-    let start_json = match painter.path_start_simple(mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"passes\":[\"color\",\"direct\",\"normals\"]}") {
-        .Ok(s) => move s
-        .Err(why) => { std.test.assert_eq_str("path_start", why, ""); return }
-    }
-    assert std.text.contains(start_json, "\"wanted\":8")
-    let s_start = inspect_stream(k.dev)
-    assert has_str(s_start.shader_labels.view_of(), "path tracer")
-    assert has_str(s_start.shader_labels.view_of(), "light baker")
-    assert has_str(s_start.shader_labels.view_of(), "path tracer picture")
-    assert has_str(s_start.shader_labels.view_of(), "path tracer noise filter")
-
-    // Step until all 8 samples + 2-pass denoiser finish!
-    k.sent(3u64)
-    let step_json = ""
-    for _ in 0u32..16u32 {
-        step_json = match painter.path_step(mut k, 500.0) {
-            .Ok(s) => move s
-            .Err(why) => { std.test.assert_eq_str("path_step", why, ""); return }
-        }
-        if std.text.contains(step_json, "\"done\":\"samples\"") { break }
-    }
-    assert std.text.contains(step_json, "\"samples\":8")
-    assert std.text.contains(step_json, "\"denoised\":true")
-    let s_step = inspect_stream(k.dev)
-    assert has_str(s_step.compute_passes.view_of(), "path tracer")
-    assert has_str(s_step.compute_passes.view_of(), "path tracer noise filter")
-    assert s_step.dispatches >= 10u32
-
-    // `path_show` -> next `draw` encodes `path_picture` + `path_resolve` and flags `ctx.path_shown == true`!
-    assert painter.path_show(mut k) is .Ok(_)
-    assert painter.path_is_shown()
-    k.sent(4u64)
-    let saw_path_shown = false
-    let _ = painter.draw_with_stages(mut k, p, Onset {}, { _stage: pe_plugin.RenderStage, ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice =>
-        if ctx.path_shown { saw_path_shown = true }
-    })?
-    assert saw_path_shown
-    let s_show = inspect_stream(k.dev)
-    assert has_str(s_show.render_passes.view_of(), "path-traced picture")
-    assert has_str(painter.last_pass_log(), "path tracer picture")
-
-    // `path_pixels` emits `PATH_PIXELS_READBACK` and normalizes real hardware bytes!
-    k.sent(5u64)
-    let raw_hdr = Vec.with_capacity<u8>(32u64 * 16u64 * 16u64)
-    for _ in 0u64..(32u64 * 16u64) {
-        push_word(mut raw_hdr, std.f32.to_bits(0.5f32))
-        push_word(mut raw_hdr, std.f32.to_bits(0.25f32))
-        push_word(mut raw_hdr, std.f32.to_bits(0.125f32))
-        push_word(mut raw_hdr, std.f32.to_bits(1.0f32))
-    }
-    let px = match painter.path_pixels(mut k, .Some(raw_hdr.view_of())) {
-        .Ok(v) => move v
-        .Err(why) => { std.test.assert_eq_str("path_pixels", why, ""); return }
-    }
-    assert px.len() == 32u64 * 16u64 * 4u64
-    assert px[0u64] == 0.5f32 && px[1u64] == 0.25f32
-    let s_px = inspect_stream(k.dev)
-    assert s_px.buf_copies >= 1u32
-    assert has_u32(s_px.readbacks.view_of(), PATH_PIXELS_READBACK)
-
-    // `path_pass("direct")` & `path_pass("normals")` (surface view compute dispatch!)
-    k.sent(6u64)
-    let direct_out = match painter.path_pass(mut k, "direct", .Some(raw_hdr.view_of())) {
-        .Ok(v) => move v
-        .Err(why) => { std.test.assert_eq_str("path_pass direct", why, ""); return }
-    }
-    assert direct_out.len() == raw_hdr.len()
-    let norm_out = match painter.path_pass(mut k, "normals", .Some(raw_hdr.view_of())) {
-        .Ok(v) => move v
-        .Err(why) => { std.test.assert_eq_str("path_pass normals", why, ""); return }
-    }
-    assert norm_out.len() == raw_hdr.len()
-    let s_pass = inspect_stream(k.dev)
-    assert has_str(s_pass.compute_passes.view_of(), "path tracer view")
-    assert has_u32(s_pass.readbacks.view_of(), PATH_PASS_READBACK)
-    // Unrequested pass fails cleanly.
-    assert painter.path_pass(mut k, "albedo", .None) is .Err(_)
-
-    // `path_stop` releases resources and returns `Painter` to real-time shading.
-    painter.path_stop(mut k)
-    assert !painter.path_is_shown()
-}
-
-test "a path trace binds the rows of a staged picture's own materials, and names them where they are missing" {
-    let p = parity_picture(32u32, 16u32, Models.none())
-    let k = Keeper.new(32u32, 16u32, 1u64 << 30u64)
-    let bare = Painter.new(mut k, p, PainterOptions {})?
-    let rows_in = |entries: Vec<pe_gpu_abi.BindGroupEntry>| -> u64 { let n = 0u64; for e in entries { if e.binding == 16u32 { n += 1u64 } }; n }
-    // Without materials of its own nothing is asked for.
-    let .Ok(plain) = gpu_pt_scene_entries(bare, bare.frame, false) else { assert false; return }
-    assert rows_in(plain) == 0u64
-    match gpu_pt_scene_entries(bare, bare.frame, true) {
-        .Err(why) => { assert std.text.contains(why, "custom material params") }
-        .Ok(_) => { assert false }
-    }
-    p.own = OwnMaterials.of(small_materials(), world.Terrain.default(), 1u64 << 27u64, MaterialMoves {}, |_: str| world.NO_SURFACE_LAYER)?
-    let painter = Painter.new(mut k, p, PainterOptions {})?
-    let .Ok(worn) = gpu_pt_scene_entries(painter, painter.frame, true) else { assert false; return }
-    assert rows_in(worn) == 1u64 && worn.len() == plain.len() + 1u64
-}
-
-// ---------------------------------------------------------------------------
-// 12. Light Baker Orchestration on `Painter`
-//     (`bake_start` / `bake_step` / `bake_take` / `bake_stop`)
-// ---------------------------------------------------------------------------
-
-test "painter parity: Light Baker encodes path_bake, path_air, and path_mirror dispatches and drains finished blocks" {
-    let p = parity_picture(32u32, 16u32, Models.none())
-    let k = Keeper.new(32u32, 16u32, 1u64 << 30u64)
-    let painter = Painter.new(mut k, p, PainterOptions {})?
-
-    let face = BakeFace {
-        id: 0u32
-        uv: [[0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 4.0f32]]
-        corners: [pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 2.0f32)]
-    }
-    let part = BakePart { place: 10u32, faces: [face], size: [4u32, 4u32] }
-    let air = art.LightAirGrid { dims: [2u32, 1u32, 1u32], origin: [0.0f32, 1.0f32, 0.0f32], step: [2.0f32, 2.0f32, 2.0f32] }
-    let mirror = art.LightMirrorSpec { captures: [[0.0f32, 1.0f32, 0.0f32]], side: 16u32, levels: 2u32 }
-    let known = std.Map.new<u32, BakeFinished>()
-
-    k.sent(1u64)
-    let b_start = match painter.bake_start(
-        mut k,
-        "{\"samples\":4,\"bounces\":2,\"probeSpacing\":2.0,\"reflectionEdge\":16}",
-        [move part],
-        mut known,
-        [],
-        .Some(air),
-        .Some((move mirror, [0u64])),
-        .None,
-        PathVolumes.new(),
-    ) {
-        .Ok(s) => move s
-        .Err(why) => { std.test.assert_eq_str("bake_start", why, ""); return }
-    }
-    assert std.text.contains(b_start, "\"done\":false")
-
-    // Step 1: surface lightmap batch (`path_bake`) + absorb real rows
-    k.sent(2u64)
-    let rows = Vec.filled<[f32; 28]>(64u64, [0.0f32; 28])
-    for i in 0u64..rows.len() {
-        rows[i][12u64] = 2.0f32; rows[i][13u64] = 1.6f32; rows[i][14u64] = 1.2f32; rows[i][15u64] = 4.0f32
-        rows[i][19u64] = 3.2f32; rows[i][23u64] = 2.8f32
-    }
-    let _ = match painter.bake_step(mut k, 50.0, .Some(rows.view_of())) {
-        .Ok(s) => move s
-        .Err(why) => { std.test.assert_eq_str("bake_step 1", why, ""); return }
-    }
-    let s1 = inspect_stream(k.dev)
-    assert has_str(s1.compute_passes.view_of(), "light baker")
-    assert has_u32(s1.readbacks.view_of(), BAKE_READBACK)
-
-    // Step 2..5: advance air look + air light (`path_air`) + reflection cube (`path_mirror`) -> done!
-    let done_json = ""
-    for step_n in 0u32..6u32 {
-        k.sent(3u64 + step_n.to_u64())
-        done_json = match painter.bake_step(mut k, 50.0, .None) {
-            .Ok(s) => move s
-            .Err(why) => { std.test.assert_eq_str("bake_step extra", why, ""); return }
-        }
-        if std.text.contains(done_json, "\"done\":true") { break }
-    }
-    assert std.text.contains(done_json, "\"done\":true")
-
-    let ready = match painter.bake_take() {
-        .Ok(v) => move v
-        .Err(why) => { std.test.assert_eq_str("bake_take", why, ""); return }
-    }
-    // Should contain: surface block (place 10), air probes (place 0), AND reflection cube (place 1)!
-    assert ready.len() == 3u64
-    let (saw_surf, saw_air, saw_mirror) = (false, false, false)
-    for i in 0u64..ready.len() {
-        if ready[i].place == 10u32 { saw_surf = true }
-        else if ready[i].place == 0u32 { saw_air = true }
-        else if ready[i].place == 1u32 { saw_mirror = true }
-    }
-    assert saw_surf && saw_air && saw_mirror
-
-    painter.bake_stop(mut k)
-    assert painter.bake_take() is .Err(_)
 }
 
 // ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@ namespace pe_player_desktop
 /// on the same queue as the subsequent capture and light transport passes.
 fn gather_gpu_fluids(
     backend: NativeGpuBackend, mut lead: PweFluidLead, painter: pe_render.Painter, mut k: pe_render.Keeper,
-    picture: pe_render.Picture, sim: pe_fluids.FluidsState, mut volumes: pe_render.PathVolumes,
+    picture: pe_render.Picture, sim: pe_fluids.FluidsState, mut volumes: pe_path_tracer.PathVolumes,
     mut fluids: pe_fluids.FluidsPresentation,
 ) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw, std.sys.Fs } {
     let before = lead.before(k)
@@ -14,9 +14,9 @@ fn gather_gpu_fluids(
     fluids.advance(mut k, picture)?
     let traced = fluids.active[0u64].trace(mut k.dev) catch { why => return .Err("trace fluids: ${why}") }
     if traced is .Some(given) {
-        let plugin = pe_render.PathTracedPlugin {}
+        let plugin = pe_path_tracer.PathTracedPlugin {}
         if given.volumes is .Some(smoke) {
-            let inputs = Vec.with_capacity<pe_render.PathTracedInput>(smoke.inputs.len())
+            let inputs = Vec.with_capacity<pe_path_tracer.PathTracedInput>(smoke.inputs.len())
             for input in smoke.inputs {
                 match input {
                     .View { view: v } => inputs.push(.View(pe_gpu_abi.ImageView { id: v.id, lease: v.lease }))
@@ -24,10 +24,10 @@ fn gather_gpu_fluids(
                     .Sampler { sampler } => inputs.push(.Sampler(sampler))
                 }
             }
-            plugin.volumes = .Some(pe_render.PathTracedVolumes { code: smoke.code.clone(), inputs: move inputs })
+            plugin.volumes = .Some(pe_path_tracer.PathTracedVolumes { code: smoke.code.clone(), inputs: move inputs })
         }
         for mesh in given.meshes {
-            plugin.meshes.push(pe_render.PathTracedMesh { corners: mesh.corners, count: mesh.count, most: mesh.most })
+            plugin.meshes.push(pe_path_tracer.PathTracedMesh { corners: mesh.corners, count: mesh.count, most: mesh.most })
         }
         for stream in given.command_streams {
             let _ = k.submit(stream) catch { why => return .Err("extract liquid surface: ${why}") }
@@ -42,9 +42,9 @@ fn gather_gpu_fluids(
 
 /// Gather atomic counts in one queue copy. Reject out-of-room surfaces before
 /// allocating chunks, reading vertices, or constructing the global hierarchy.
-fn read_plugin_surfaces(ctx: u64, mut k: pe_render.Keeper, volumes: pe_render.PathVolumes) -> Result<Vec<pe_render.GivenSurface>, str>
+fn read_plugin_surfaces(ctx: u64, mut k: pe_render.Keeper, volumes: pe_path_tracer.PathVolumes) -> Result<Vec<pe_path_tracer.GivenSurface>, str>
 needs { pe.ffi.wgpu.WgpuRaw } {
-    let surfaces = Vec.with_capacity<pe_render.GivenSurface>(volumes.meshes.len())
+    let surfaces = Vec.with_capacity<pe_path_tracer.GivenSurface>(volumes.meshes.len())
     if volumes.meshes.is_empty() { return .Ok(move surfaces) }
     let request = 4105u32
     let bytes = std.num.max(16u64, volumes.meshes.len() * 4u64)
@@ -67,7 +67,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         if count > mesh.most {
             return .Err("the surface of the plugin ${id} has ${count} triangles and room for ${mesh.most}")
         }
-        if count > 0u32 { surfaces.push(pe_render.GivenSurface { corners: mesh.corners, count }) }
+        if count > 0u32 { surfaces.push(pe_path_tracer.GivenSurface { corners: mesh.corners, count }) }
     }
     .Ok(move surfaces)
 }

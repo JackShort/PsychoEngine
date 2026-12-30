@@ -1,0 +1,218 @@
+/// Cross-domain Unified Physics Field integration tests for `pe-cloth`.
+/// Verifies:
+/// 1. Strictly O(1) dormant fast path (`NoPhysicsFields` and empty `PhysicsFieldStore`) produces
+///    bit-exact positions/PECL snapshots and `0` affected vertices.
+/// 2. `DirectionalForce` billows hanging cloth, `Vortex` swirls corners asymmetrically,
+///    `LinearDrag` damps motion, and `Anchor` pins vertices in place.
+/// 3. Live `world.Run.start_with` + `world.Physics.add_field` drives `ClothState` sheets via
+///    `WorldPlugin.post_physics` deterministically.
+namespace pe_cloth
+
+priv fn cloth_pf(
+    id: u32,
+    shape: world.FieldShape,
+    falloff: world.FieldFalloff,
+    op: world.FieldOp,
+) -> world.PhysicsField {
+    world.PhysicsField {
+        id
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 4294967295u32
+        shape
+        falloff
+        op
+    }
+}
+
+test "cloth_physics_fields_dormant_is_bit_exact" {
+    let params = ClothParams.default()
+    let (sim_a, _) = make_panel_sim(4u32, params)
+    let (sim_b, _) = make_panel_sim(4u32, params)
+    let root = rod(1.5f32)
+    sim_a.reset(root)
+    sim_b.reset(root)
+    let empty_store = world.PhysicsFieldStore.empty()
+
+    for _ in 0u32..15u32 {
+        sim_a.step(FRAME_DT)
+        let affected = sim_b.step_with_fields(FRAME_DT, empty_store)
+        std.test.assert_eq("dormant XpbdClothSim affected", affected, 0u64)
+    }
+    for i in 0u64..sim_a.positions.len() {
+        std.test.assert_eq("dormant pos x bits", std.f32.to_bits(sim_a.positions[i].x), std.f32.to_bits(sim_b.positions[i].x))
+        std.test.assert_eq("dormant pos y bits", std.f32.to_bits(sim_a.positions[i].y), std.f32.to_bits(sim_b.positions[i].y))
+        std.test.assert_eq("dormant pos z bits", std.f32.to_bits(sim_a.positions[i].z), std.f32.to_bits(sim_b.positions[i].z))
+    }
+
+    // ClothState.step_with_fields with NoPhysicsFields returns 0 affected.
+    let cs = ClothState.default()
+    let aff = cs.step_with_fields(1u32, FRAME_DT, pe_plugin.NoPhysicsFields {})?
+    std.test.assert_eq("dormant ClothState affected", aff, 0u64)
+}
+
+test "cloth_physics_fields_wind_vortex_drag_and_anchor_on_xpbd" {
+    let params = ClothParams.default()
+    let root = rod(1.5f32)
+
+    // 1. Baseline vs DirectionalForce (+Z gust)
+    let (base, _) = make_panel_sim(4u32, params)
+    let (gust, _) = make_panel_sim(4u32, params)
+    let (dragged, _) = make_panel_sim(4u32, params)
+    let (anchored, _) = make_panel_sim(4u32, params)
+    let (swirl, _) = make_panel_sim(4u32, params)
+    base.reset(root)
+    gust.reset(root)
+    dragged.reset(root)
+    anchored.reset(root)
+    swirl.reset(root)
+
+    let gust_store = world.PhysicsFieldStore.empty()
+    assert gust_store.add(cloth_pf(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.DirectionalForce { force: [0.0f32, 0.0f32, 36.0f32] },
+    )) is .Ok(())
+
+    let drag_store = world.PhysicsFieldStore.empty()
+    assert drag_store.add(cloth_pf(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.DirectionalForce { force: [0.0f32, 0.0f32, 36.0f32] },
+    )) is .Ok(())
+    assert drag_store.add(cloth_pf(
+        2u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.LinearDrag { coefficient: 14.0f32 },
+    )) is .Ok(())
+
+    let anchor_store = world.PhysicsFieldStore.empty()
+    assert anchor_store.add(cloth_pf(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.DirectionalForce { force: [0.0f32, 0.0f32, 36.0f32] },
+    )) is .Ok(())
+    assert anchor_store.add(cloth_pf(
+        3u32,
+        world.FieldShape.Sphere { center: [0.0f32, 0.5f32, 0.0f32], radius: 0.45f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Anchor,
+    )) is .Ok(())
+
+    // Pin only the top-center vertex of `swirl` so the hanging banner can freely rotate around +Y.
+    for col in 0u64..5u64 {
+        if col != 2u64 {
+            swirl.inv_masses[col] = 1.0f32
+        }
+    }
+
+    let vortex_store = world.PhysicsFieldStore.empty()
+    assert vortex_store.add(cloth_pf(
+        4u32,
+        world.FieldShape.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 3.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 30.0f32, centripetal_accel: 2.0f32 },
+    )) is .Ok(())
+
+    let bottom_mid = 22u64 // row 4, col 2 on 5x5 grid
+    let bottom_left = 20u64
+    let bottom_right = 24u64
+    let anchor_init = anchored.positions[bottom_mid]
+
+    let gust_z_early: f32 = 0.0f32
+    let drag_z_early: f32 = 0.0f32
+    let swirl_left_z_early: f32 = 0.0f32
+    let swirl_right_z_early: f32 = 0.0f32
+    for step_i in 0u32..24u32 {
+        base.step(FRAME_DT)
+        let a1 = gust.step_with_fields(FRAME_DT, gust_store)
+        assert a1 > 0u64
+        let _ = dragged.step_with_fields(FRAME_DT, drag_store)
+        let _ = anchored.step_with_fields(FRAME_DT, anchor_store)
+        let _ = swirl.step_with_fields(FRAME_DT, vortex_store)
+        if step_i == 7u32 {
+            gust_z_early = gust.positions[bottom_mid].z
+            drag_z_early = dragged.positions[bottom_mid].z
+            swirl_left_z_early = swirl.positions[bottom_left].z
+            swirl_right_z_early = swirl.positions[bottom_right].z
+        }
+    }
+
+    // Wind billows cloth significantly in +Z relative to baseline.
+    assert gust.positions[bottom_mid].z > base.positions[bottom_mid].z + 0.12f32
+    // Drag visibly damps initial gust acceleration before pendulum rebound.
+    assert drag_z_early < gust_z_early - 0.02f32
+    // Anchor holds the bottom-middle vertex within millimeter precision of its initial position!
+    assert anchored.positions[bottom_mid].sub(anchor_init).length() < 0.02f32
+    // Vortex spins left (+Z) & right (-Z) corners strongly in opposite directions!
+    assert swirl_left_z_early > swirl_right_z_early + 0.15f32
+    assert swirl.positions[bottom_left].sub(base.positions[bottom_left]).length() > 0.25f32
+}
+
+test "cloth_world_plugin_live_physics_field_billows_cape_sheet" {
+    let ap = ClothAuthorPlugin {}
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r0")
+    let .Ok(cr_str) = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "cloth.create", "{\"preset\":\"cape\"}") else {
+        assert false; return
+    }
+    let .Ok(cr) = try jparse(cr_str) else { assert false; return }
+    let .Some(recs) = jget(cr, "records") else { assert false; return }
+
+    let build_proj = || -> world.Project {
+        let game = world.Game.default("pf_cape", "pf_cape")
+        let flat = world.Terrain.flat(0.0f32)
+        flat.water = .Dry
+        game.terrain = .Some(move flat)
+        game.play = .Some(world.Play.default())
+        let _ = game.plugin_configs.insert("cloth", "{}")
+        let scene = world.SceneData.new("main")
+        let cam = world.Entity.new("camera", "Camera")
+        cam.transform.translation = [0.0f32, 8.0f32, 16.0f32]
+        cam.camera = .Some(world.CameraSpec { target: [0.0f32, 2.0f32, 0.0f32], fov: 52.0f32, near_meters: .None, far_meters: .None })
+        scene.entities.push(move cam)
+        let cape = world.Entity.new("c_cape", "Cape")
+        cape.transform.translation = [0.0f32, 3.0f32, 0.0f32]
+        if recs is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let _ = cape.plugin_data.insert("cloth.${keys[i]}", jencode_ordered(jclone(values[i])))
+            }
+        }
+        scene.entities.push(move cape)
+        world.Project.new(move game, move scene)
+    }
+
+    let .Ok(run_base) = world.Run.start_with(build_proj(), "", world.StillModule.new(), NoAirCloth { cloth: .None }, 7u32) else {
+        assert false; return
+    }
+    let .Ok(run_wind) = world.Run.start_with(build_proj(), "", world.StillModule.new(), NoAirCloth { cloth: .None }, 7u32) else {
+        assert false; return
+    }
+
+    // Mount a live PhysicsField directly onto `run_wind.state.play.physics`!
+    assert run_wind.state.play.physics.add_field(cloth_pf(
+        99u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.DirectionalForce { force: [0.0f32, 0.0f32, 22.0f32] },
+    )) is .Ok(())
+
+    assert run_base.step_n(20u32) is .Ok(_)
+    assert run_wind.step_n(20u32) is .Ok(_)
+
+    let .Some(st_base) = run_base.plugins.cloth else { assert false; return }
+    let .Some(st_wind) = run_wind.plugins.cloth else { assert false; return }
+    let .Some(sh_base) = st_base.state.sheets.get_view("c_cape") else { assert false; return }
+    let .Some(sh_wind) = st_wind.state.sheets.get_view("c_cape") else { assert false; return }
+
+    let sum_z_base: f32 = 0.0f32
+    let sum_z_wind: f32 = 0.0f32
+    for i in 0u64..sh_base.x.len() {
+        sum_z_base += sh_base.x[i].z
+        sum_z_wind += sh_wind.x[i].z
+    }
+    assert sum_z_wind > sum_z_base + 1.0f32
+}

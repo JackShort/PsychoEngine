@@ -101,7 +101,7 @@ class DawnBuildMetadata(unittest.TestCase):
             for name in (
                 "device.cpp", "commands.cpp", "objects.cpp", "pipelines.cpp",
                 "submission.cpp", "timestamps.cpp", "wgsl.cpp",
-                "surface_apple.mm", "surface_win32.cpp", "surface_linux.cpp",
+                *dawn_build.SURFACE_SHIM.values(), *dawn_build.RT_SHIM.values(), *dawn_build.VIDEO_SHIM.values(),
             ):
                 (src / name).write_text("// stub\n", encoding="utf-8")
 
@@ -109,14 +109,11 @@ class DawnBuildMetadata(unittest.TestCase):
                 "commands.cpp", "device.cpp", "objects.cpp", "pipelines.cpp",
                 "submission.cpp", "timestamps.cpp", "wgsl.cpp",
             ]
-            for target, shim in (
-                ("macos-arm64", "surface_apple.mm"),
-                ("macos-x64", "surface_apple.mm"),
-                ("windows-x64", "surface_win32.cpp"),
-                ("linux-x64", "surface_linux.cpp"),
-            ):
+            for target in ("macos-arm64", "macos-x64", "windows-x64", "linux-x64"):
+                family = dawn_build.platform_family(target)
+                shims = [names[family] for names in (dawn_build.SURFACE_SHIM, dawn_build.RT_SHIM, dawn_build.VIDEO_SHIM)]
                 picked = [p.name for p in dawn_build.sources_for(target, source=src)]
-                self.assertEqual(picked, [*expected_shared, shim], target)
+                self.assertEqual(picked, [*expected_shared, *shims], target)
 
     def test_platform_headers_verified_and_tamper_rejected(self):
         with tempfile.TemporaryDirectory() as td:
@@ -172,16 +169,16 @@ class DawnBuildLocalPathScrubbing(unittest.TestCase):
                 self.source / "include/dawn/platform" / name,
             )
         family = dawn_build.platform_family(self.target)
-        shim = dawn_build.SURFACE_SHIM[family]
         (self.source / "device.cpp").write_text(
             '#include "webgpu/webgpu_cpp.h"\n'
             'extern "C" const char* pe_test_place() { return __FILE__; }\n',
             encoding="utf-8",
         )
-        (self.source / shim).write_text(
-            'extern "C" int pe_test_surface() { return 1; }\n',
-            encoding="utf-8",
-        )
+        for part, names in (("surface", dawn_build.SURFACE_SHIM), ("rt", dawn_build.RT_SHIM), ("video", dawn_build.VIDEO_SHIM)):
+            (self.source / names[family]).write_text(
+                f'extern "C" int pe_test_{part}() {{ return 1; }}\n',
+                encoding="utf-8",
+            )
         archive_work = self.base / "archive-build"
         archive_work.mkdir()
         self.archive = self.base / "dawn-synthetic.tar.gz"

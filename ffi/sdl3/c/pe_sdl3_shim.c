@@ -99,6 +99,7 @@ static _Atomic uint32_t g_system_ending   = 0u;
  * come back, and never will. */
 void pe_sdl_system_ends(void);
 void pe_sdl_win_watch_session(SDL_Window *win);
+bool pe_sdl_win_set_draggable(SDL_Window *win, bool enabled);
 bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg);
 #endif
 
@@ -114,6 +115,9 @@ static struct {
     PeSdlEvent head;
 } g_rest;
 
+/* The system's own cursors, made when first used and kept until SDL ends. */
+static SDL_Cursor *g_pointers[PE_SDL_POINTER_NONE];
+
 static bool SDLCALL pe_event_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
     if (ev && ev->type == SDL_EVENT_TERMINATING) {
@@ -122,6 +126,7 @@ static bool SDLCALL pe_event_watch(void *userdata, SDL_Event *ev) {
     return true;
 }
 
+#if !defined(_WIN32)
 static SDL_HitTestResult SDLCALL pe_hit_test(SDL_Window *win, const SDL_Point *area, void *data) {
     (void)win;
     (void)area;
@@ -134,6 +139,7 @@ static SDL_HitTestResult SDLCALL pe_hit_test(SDL_Window *win, const SDL_Point *a
     }
     return SDL_HITTEST_NORMAL;
 }
+#endif
 
 static char *dup_cstr(const uint8_t *bytes, size_t len) {
     char *s = (char *)malloc(len + 1u);
@@ -368,9 +374,10 @@ uint64_t pe_sdl_window_create(uint32_t w, uint32_t h, const uint8_t *title, size
     g_wins[idx].mode       = (flags & PE_SDL_WIN_FULLSCREEN) ? PE_SDL_MODE_FULLSCREEN : PE_SDL_MODE_WINDOWED;
     g_wins[idx].draggable  = false;
     g_wins[idx].in_use     = true;
-    SDL_SetWindowHitTest(win, pe_hit_test, &g_wins[idx]);
 #if defined(_WIN32)
     pe_sdl_win_watch_session(win);
+#else
+    SDL_SetWindowHitTest(win, pe_hit_test, &g_wins[idx]);
 #endif
     return (uint64_t)idx + 1u;
 }
@@ -593,9 +600,6 @@ int32_t pe_sdl_window_set_cursor_mode(uint64_t win_id, uint32_t mode) {
     return -1;
 }
 
-/* The system's own cursors, made when first used and kept until SDL ends. */
-static SDL_Cursor *g_pointers[PE_SDL_POINTER_NONE];
-
 int32_t pe_sdl_window_set_pointer(uint64_t win_id, uint32_t shape) {
     static const SDL_SystemCursor own[PE_SDL_POINTER_NONE] = {
         SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_POINTER, SDL_SYSTEM_CURSOR_TEXT,
@@ -620,6 +624,9 @@ int32_t pe_sdl_window_set_ime(uint64_t win_id, uint32_t enabled) {
 int32_t pe_sdl_window_set_draggable(uint64_t win_id, uint32_t enabled) {
     PeWinSlot *s = win_slot(win_id);
     if (!s) return -1;
+#if defined(_WIN32)
+    if (!pe_sdl_win_set_draggable(s->win, enabled != 0u)) return -2;
+#endif
     s->draggable = enabled != 0u;
     return 0;
 }

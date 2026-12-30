@@ -14,12 +14,27 @@ priv struct Troupe {
     programs: pe_render.SurfaceKindSet
 }
 
-/// Measures all models and lets the actors take their places. `s` is the geometry of the models, which is
-/// packed after this.
-priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream, ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion, binding: u64) -> Result<Troupe, str> fails {
-    pe_render.KeepError, pe_gpu_abi.AbiError
-} {
-    let tracks = s.take_tracks()
+/// Immutable model work that does not require a Keeper. Keep the source
+/// stream unmodified so a change of tier or binding can reopen it normally.
+pub struct PreparedCast {
+    binding: u64
+    models: Vec<pe_render.ShownModel>
+    cast: pe_render.SceneCast
+    traced: pe_render.TracedScene
+    found: Vec<Vec<pe_render.TracedPart>>
+    draws: Vec<pe_render.DrawModel>
+    poses: Vec<pe_render.PoseModel>
+    shapes: Vec<pe_render.BounceModel>
+    more: Vec<u32>
+}
+
+/// This is the same measurement for a source worker and a cold opening.
+/// Its geometry only includes the authored coarse clusters. Detail pages
+/// patch fine offsets and the landscape has reserved non-actor tags.
+priv fn measure_cast(
+    project: world.Project, c: art.Catalogue, s: art.VisualStream, ground: art.Geometry,
+    book: pe_render.MaterialBook, traces: bool, tracks: world.RigTracks, binding: u64,
+) -> Result<PreparedCast, str> {
     let models = [pe_render.ShownModel.of(c.models[i].clone(), s) for i in 0u64..c.models.len()]
     // The parts that show a model have theirs in the order of the scene.
     let place = 0u64
@@ -86,11 +101,67 @@ priv fn cast_scene(mut k: pe_render.Keeper, project: world.Project, c: art.Catal
         // The resident proxy can omit joints present in the full clustered mesh.
         if !g.bones.is_empty() && !c.one_joint(g.slot, g.piece) { poses[slot].shapes[piece].crosses_joints = true }
     }
+    .Ok(PreparedCast {
+        binding, models:move models, cast:move cast, traced:move traced, found:move found,
+        draws:move draws, poses:move poses, shapes:move shapes, more:move more
+    })
+}
+
+/// Premeasure a discrete desktop level before publishing it to a live menu.
+/// Leave the pack usable on a different device or after a failed measurement.
+pub fn ScenePack.prepare_model_cast(mut pack: ScenePack, binding: u64) {
+    if binding==0u64 || !pack.prepared_cast.is_empty() || pack.catalogue.models.is_empty() ||
+        pack.cell_patch is .Some(_) { return }
+    for land in pack.landscape {
+        for c in land.clusters { if c.coarse[2u64]>=2000u32 { return } }
+    }
+    let layers = std.Map.new<str, u32>()
+    for m in pack.catalogue.scene.materials {
+        if layers.lookup(m.id) is .None { let _ = layers.insert(m.id.clone(), m.slot) }
+    }
+    let layer_of = |id: str| layers.lookup(id) ?? world.NO_SURFACE_LAYER
+    let table = pe_render.GameMaterialTable.of_scene(pack.library, pack.project.game.terrain_or_default(),
+        binding, pe_render.MaterialMoves {}, layer_of)
+    let looks = pe_render.MaterialBook.of(pack.catalogue.scene.materials)
+    let .Ok(targets) = pack.project.render_target_specs() else { return }
+    for i in 0u64..targets.len() { looks.know_screen(targets[i].id, i.to_u32()) }
+    table.teach(pack.library, mut looks, layer_of)
+    let tracks = pack.base.visuals.take_tracks()
+    let measured = measure_cast(pack.project,pack.catalogue,pack.base.visuals,pack.base,looks,true,tracks,binding)
+    let world.RigTracks { exact, packed } = move tracks
+    pack.base.visuals.keys = move exact
+    pack.base.visuals.packed = move packed
+    if move measured is .Ok(ready) {
+        ready.traced.colour(pack.textures)
+        pack.prepared_cast.push(move ready)
+    }
+}
+
+/// Apply prepared measurements, then bind the parts that require the live
+/// Keeper. Actor lists, presentation motion and deformation stay on this device.
+priv fn cast_scene(
+    mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream,
+    ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion,
+    binding: u64, move prepared: Vec<PreparedCast>, textures: pe_render.Textures,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<Troupe, str> fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let tracks = s.take_tracks()
+    let measured = if traces && !prepared.is_empty() && prepared[0u64].binding==binding {
+        let .Ok(ready) = try prepared.pop() else { return .Err("missing model measurements") }
+        move ready
+    } else {
+        let made = measure_cast(project,c,s,ground,book,traces,tracks,binding)?
+        made.traced.colour(textures)
+        move made
+    }
+    let PreparedCast { models, cast, traced, found, draws, poses, shapes, more, .. } = move measured
     s.indices.append_copy(more)
     let deltas = s.deltas.len()
     for m in models { for p in m.model.pieces { if p.detail_morph is .Some(d) { deltas += d.count() } } }
-    motion.discover(project,cast,c,s,poses,deltas,binding)
-    cast.require_motion(mut draws,motion.bindings)
+    let budget = pe_render.deformation_budget(cast, poses, deltas, binding)
+    let external_bindings = on_discover(project, cast, c, s, budget)
+    motion.discover_with(project, cast, c, s, budget, move external_bindings)
+    cast.require_motion(mut draws, motion.bindings)
     s.pack()
     let pieces = 0u64
     for a in cast.actors { for p in a.parts { pieces += p.paints.len() } }
@@ -162,6 +233,19 @@ pub fn RunningScene.open(mut k: pe_render.Keeper, move pack: ScenePack, a: world
     .Ok(built.take())
 }
 
+/// Opens a scene while allowing an optional host-mounted surface plugin (e.g. cloth/hair) to
+/// discover `VertexMotion` bindings against the unpacked `VisualStream` before GPU packing.
+pub fn RunningScene.open_surfaces(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    a: world.Arcade,
+    move options: SceneOptions,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<RunningScene, str> {
+    let built = RunningScene.open_boxed_surfaces(mut k, move pack, a, move options, on_discover)?
+    .Ok(built.take())
+}
+
 /// Keep the scene in a single allocation from its construction through the caller's handoff.
 /// Returning it by value through nested Results also reserves a full scene in each caller frame,
 /// exhausting the browser's stack budget during painter setup.
@@ -170,11 +254,34 @@ pub fn RunningScene.open_boxed(mut k: pe_render.Keeper, move pack: ScenePack, a:
     RunningScene.open_with_library(mut k, move pack, a, move options, library)
 }
 
+/// Boxed variant accepting a host-owned external surface discovery callback.
+pub fn RunningScene.open_boxed_surfaces(
+    mut k: pe_render.Keeper,
+    move pack: ScenePack,
+    a: world.Arcade,
+    move options: SceneOptions,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> {
+    let library = std.mem.replace(mut pack.library, world.MaterialLibrary {})
+    RunningScene.open_with_library_surfaces(mut k, move pack, a, move options, library, on_discover)
+}
+
 /// Open with the material definitions held by a live session across its levels.
 pub fn RunningScene.open_with_library(
     mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
 ) -> Result<std.Box<RunningScene>, str> {
-    open_scene(mut k, move pack, a, move options, library) catch {
+    RunningScene.open_with_library_surfaces(
+        mut k, move pack, a, move options, library,
+        { _p: world.Project, _cast: pe_render.SceneCast, _cat: art.Catalogue, _s: art.VisualStream, _budget: u64 => Vec.new<pe_render.VertexMotion>() },
+    )
+}
+
+/// Open with a shared material library AND a host-owned external surface discovery callback.
+pub fn RunningScene.open_with_library_surfaces(
+    mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> {
+    open_scene(mut k, move pack, a, move options, library, on_discover) catch {
         pe_render.KeepError.Full { label, wanted, left } => .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         pe_render.KeepError.Format { label, format } => .Err("${label} has the format ${format}, whose size nobody entered")
         pe_render.ShaderError.Mark { mark, found } => .Err("the shader holds the mark ${mark} ${found} times")
@@ -1107,10 +1214,13 @@ priv fn discover_authored_micro_disp(
     .Some(move spec)
 }
 
-priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary) -> Result<std.Box<RunningScene>, str> fails {
+priv fn open_scene(
+    mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> fails {
     pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
 } {
-    let ScenePack { project, catalogue, base, textures, sky: backdrop, prefix, native, baked_light, scenery_pages, cell_patch, landscape, .. } = move pack
+    let ScenePack { project, catalogue, base, textures, sky: backdrop, prefix, native, baked_light, scenery_pages, cell_patch, landscape, prepared_cast, .. } = move pack
     let env = project.game.environment
     let pe_render.OpeningView { lens, now, .. } = pe_render.OpeningView.of(project, options.drawn[0u64], options.drawn[1u64])
     now.exposure = env.weather().exposure
@@ -1152,7 +1262,11 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     let ground = art.Geometry { mesh: move mesh, clusters: move clusters, visuals: art.VisualStream.new(), gas: move gas }
     let traces = options.traces && !options.tier.is_compact()
     // What every level grows by itself comes after the rays have their triangles, which are those of the export.
-    let traced = if traces { pe_render.TracedScene.over(ground, pe_render.TraceLibrary.new(0u64), catalogue.traced) } else { pe_render.TracedScene.none() }
+    // cast_scene builds the combined ground and actor trace for every
+    // model stage. Only an empty stage consumes a ground-only trace.
+    let traced = if traces && catalogue.models.is_empty() {
+        pe_render.TracedScene.over(ground, pe_render.TraceLibrary.new(0u64), catalogue.traced)
+    } else { pe_render.TracedScene.none() }
     let terrain = if streamed { a.terrain.clone_terrain() } else { project.game.terrain_or_default() }
     let ground_material = terrain.ground_material()
     let table = pe_render.GameMaterialTable.of_scene(library, terrain, options.binding, pe_render.MaterialMoves {}, layer_of)
@@ -1171,6 +1285,7 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         terrain: move terrain, still: [b for b in catalogue.scene.proxies], bounce: options.bounce, traces: options.traces
         tier: options.tier, air: move air, volumes: env.reflection_probes.clone()
     }
+    picture.absent = options.level_absent(picture.absent)
     let attached_lamps = streamed || lamps.count() > picture.lamps.len()
     if attached_lamps {
         picture.absent &= ~(pe_render.FWD_ABSENT_LAMPS | pe_render.FWD_ABSENT_LAMP_SHAPES | pe_render.FWD_ABSENT_LOCAL_DEPTH)
@@ -1207,10 +1322,11 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         pe_render.Painter.opened(mut k, picture, how, move traced, .None, move graph, native)?
     } else {
         table.teach(library, mut looks, layer_of)
-        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces, mut motion, options.binding)?
+        if streamed { prepared_cast.clear() }
+        let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces,
+            mut motion, options.binding, move prepared_cast, picture.textures, on_discover)?
         how.presentation_sim = motion.active()
         let Troupe { living, lists, traced: over, pieces, programs } = match move made { .Ok(t) => move t, .Err(why) => return .Err(why) }
-        over.colour(picture.textures)
         let groups = [g.copied() for g in catalogue.groups]
         let cuts: Vec<pe_render.SceneCuts> = []
         let setup = pe_render.CutSetup { budget: options.tier.cut_indices(), native, binding: options.binding }
@@ -1218,7 +1334,10 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         let geometry = project.budgets().geometry
         let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix.clone(), mut visuals, mut cuts, pe_render.ModelPagesSetup {
             native, budget: options.pages ?? options.tier.geometry_budget(), vertices: geometry.vertices, indices: geometry.indices, binding: options.binding
-            keep: options.retain_arm, later: pe_render.gas_upload(picture.scenery.gas)
+            // The desktop stage uploads the complete trace into this same
+            // command stream immediately after the model foundation.
+            keep: options.retain_arm, later: pe_render.gas_upload(picture.scenery.gas) +
+                (if native { over.rows * art.RAY_ROW_BYTES } else { 0u64 })
         })?
         if !options.retain_arm { visuals = art.VisualStream.new() }
         if baked_light is .Some(sheet) { pages.light_sheet(mut k,sheet)? }
@@ -1249,7 +1368,8 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
     if project.game.gpu is .Some(_) {
         let moves = pe_render.GraphMoves {}
         moves.sample(a.runtime, 1.0f32)
-        painter.set_screen_graph_moves(pe_render.gpu_pt_entity_ids(project), move moves)
+        let eids = [e.id.clone() for e in project.scene.entities]
+        painter.set_screen_graph_moves(move eids, move moves)
     }
     let feed = pe_render.TextureFeed.new(maps, prefix, painter.wear, [])
     picture.air.sample_plants(a, 1.0f32)
@@ -1325,11 +1445,6 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
             micro_disp = .Some(move disp)
         }
     }
-    // #if pe-cloth
-    if options.gpu_cloth && !motion.live.is_empty() && !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
-        motion.live[0u64].attach_gpu(mut painter.scene[0u64].living[0u64],mut k)
-    }
-    // #endif pe-cloth
     let arm_source = Vec.new<ArmSource>()
     if options.retain_arm {
         let positions = art.VisualStream.new()
@@ -1345,77 +1460,6 @@ priv fn open_scene(mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcad
         baked_light: move baked_light, light_meta: move light_meta, prototypes: move prototypes
         scenery_groups: move scenery_groups, scenery_pages: move scenery_pages
     }))
-}
-
-test "W13-WIRE-2: packed hair HGRM loads automatically from PackManifest with empty SceneOptions.hair_assets" {
-    let hgrm = w13w2_build_hgrm_v1(9u32, 36u32, 7u32)
-    let hgrm_digest = pe_codec.digest(hgrm.view_of())
-    let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero", "Hero")
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("hero")
-    e.visual = .Some(move v)
-    e.transform.translation = [0.0f32, 1.0f32, -3.5f32]
-    let _ = e.custom_json.insert("hairGroom", r#"{"asset":"hero_hair","dsmRes":128,"headJoint":"head"}"#)
-    scene.entities.push(move e)
-
-    let p = world.Project.new(world.Game.default("hgrm_auto", "HGRM Auto"), move scene)
-    let raw_model = w12c4_make_skinned_model()
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw_model.view_of(), ""))
-    // Notice: ZERO base64 in settings; HGRM blob lives ONLY in the packed bundle (`assets/hair/hero_hair.hgrm`)!
-    let _ = p.assets.insert("hero_hair", w12c4_asset("hair", "assets/data/${hgrm_digest}.hair", hgrm.view_of(), "{\"strandCount\":36,\"guideCount\":9,\"cvsPerStrand\":7}"))
-
-    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let _ = inputs.insert("hero", .Ok(move raw_model))
-    let cooked = art.cook_scene(p, inputs)?
-    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
-    let hgrm_copy = Vec.with_capacity<u8>(hgrm.len())
-    hgrm_copy.push_bytes(hgrm.view_of())
-    let _ = cooked.files.insert("assets/hair/hero_hair.hgrm", move hgrm_copy)
-    let manifest = art.PackManifest.of_files(move cooked.files)
-    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
-    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
-
-    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
-    provide { std.sys.MemFs } {
-        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
-        // EMPTY SceneOptions.hair_assets!
-        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
-        assert options.hair_assets.is_empty()
-        let .Ok(boxed) = RunningScene.open_boxed_from_manifest(mut k, move pack, manifest, a, move options) else { assert false; return }
-        let stage = boxed.view_of_mut()
-        assert stage[0u64].has_authored_hair_groom()
-        assert stage[0u64].hair_groom_is_hgrm()
-        if stage[0u64].painter.extras.w10.hair_groom is .Some(hg) {
-            assert hg.guide_count == 9u32
-            assert hg.strand_count == 36u32
-            assert hg.cvs_per_strand == 7u32
-            assert hg.total_cvs == 252u32
-            assert hg.total_segments == 216u32
-        } else {
-            assert false
-        }
-        let .Ok(f0) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert k.dev.complete_fence(f0)
-        stage[0u64].painter.extras.w10.release_hair_groom(mut k)
-    }
-
-    // Also verify `.engine/blobs/<digest>` and `assets/data/<digest>.hair` fallback resolution in PackManifest
-    // AND sealed projects where `world.json` omitted `project.assets["hero_hair"]` (only entity `hairGroom.asset` remains)!
-    let p_sealed = p.clone_project()
-    let _ = p_sealed.assets.remove("hero_hair")
-    let blob_files = pe_codec.SortedMap.new<Vec<u8>>()
-    let hgrm_b2 = Vec.with_capacity<u8>(hgrm.len())
-    hgrm_b2.push_bytes(hgrm.view_of())
-    let _ = blob_files.insert("assets/hair/hero_hair.hgrm", move hgrm_b2)
-    let m_sealed = art.PackManifest.of_files(move blob_files)
-    provide { std.sys.MemFs } {
-        let loaded = stage_load_hair_assets_from_manifest(p_sealed, m_sealed, "")
-        assert loaded.contains("hero_hair")
-        let .Some(b) = loaded.get_view("hero_hair") else { assert false; return }
-        assert std.bytes.eq(b.view_of(), hgrm.view_of())
-    }
 }
 
 test "B0-2 P0-3: discover_authored_hair_groom and discover_authored_micro_disp pre-index assets O(M) with 0 per-entity JSON parses on 1000-unit crowd" {

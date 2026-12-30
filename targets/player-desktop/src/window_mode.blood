@@ -75,6 +75,8 @@ pub struct ModeSwitch {
     pub error: str
     /// Whether this screen can be had for a game alone
     pub has_fullscreen: bool
+    /// A real Alt press seen in this window before Enter.
+    alt_chord: bool = false
 }
 
 pub fn ModeSwitch.new(mode: WindowMode, has_fullscreen: bool) -> ModeSwitch {
@@ -150,4 +152,26 @@ pub fn ModeSwitch.look(mut s: ModeSwitch, seen: WindowMode, now: u64, slow: bool
 pub fn is_mode_shortcut(code: str, mods: u32) -> bool {
     let alt = mods == pe.ffi.sdl3.MOD_ALT
     (code == "F11" && mods == 0u32) || (code == "Enter" && alt)
+}
+
+/// Some hosts retain a modifier flag across Alt+Tab or a missed release.
+/// Keep menu confirmation usable even when the next Enter has that flag.
+fn ModeSwitch.shortcut(mut s: ModeSwitch, ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST || ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_GAINED {
+        s.alt_chord = false
+        return false
+    }
+    let down = ev.kind == pe.ffi.sdl3.EV_KEY_DOWN
+    if !down && ev.kind != pe.ffi.sdl3.EV_KEY_UP { return false }
+    if !down && !s.alt_chord { return false }
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return false }
+    if code == "AltLeft" || code == "AltRight" {
+        if !down || ev.id_b == 0i64 { s.alt_chord = down }
+        return false
+    }
+    if !down { return false }
+    // Navigation or another shortcut ends the chord. Standalone F11
+    // and a deliberate Alt+Enter keep their usual behavior.
+    if code != "Enter" { s.alt_chord = false }
+    is_mode_shortcut(code, ev.mods) && (code != "Enter" || s.alt_chord)
 }

@@ -1,0 +1,2002 @@
+/// Pure-Blood offline visual cookers: clip keyframe decimation & bit-packing (`pack_model_clips`),
+/// UV flow encoding, skin thickness/8-bone packing, groom/sole/mesh validation, lightmap atlas
+/// packing, and glass depth/pane/multi-body splitting.
+namespace art_cook
+
+// ---------------------------------------------------------------------------
+// Identity & Addressing (`visual/identity.rs`, `visual/address.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualAddress {
+    pub mesh_id: str
+    pub page: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub vertex_base: u32
+}
+
+/// Deterministic content-addressed mesh identity over vertices & indices (`identity.rs`).
+@deterministic
+pub fn compute_visual_mesh_id(vertices: [art.ModelVertex], indices: [u32]) -> str {
+    let buf = Vec.with_capacity<u8>(vertices.len() * art.MODEL_VERTEX_BYTES + indices.len() * 4u64 + 8u64)
+    art.push_u32_le(mut buf, art.VIZ6_MAGIC)
+    art.push_u32_le(mut buf, vertices.len().to_u32())
+    for i in 0u64..vertices.len() { art.push_model_vertex_le(mut buf, vertices[i]) }
+    for i in 0u64..indices.len() { art.push_u32_le(mut buf, indices[i]) }
+    pe_codec.digest(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Animation Clip Cooking & Keyframe Precision (`visual/clips.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CLIP_DEFAULT_ERROR: f32 = 1e-4f32
+pub const CLIP_WEIGHT_ERROR: f32 = 0.002f32
+pub const CLIP_STD_RATES: [f32; 9] = [24.0f32, 25.0f32, 30.0f32, 48.0f32, 50.0f32, 60.0f32, 90.0f32, 100.0f32, 120.0f32]
+
+@derive(Copy, Eq, Show)
+pub struct ClipPrecision {
+    pub pos_error_m: f32
+    pub rot_error_rad: f32
+    pub scale_error: f32
+    pub morph_error: f32
+    pub sample_rate: f32
+}
+
+pub fn ClipPrecision.default() -> ClipPrecision {
+    ClipPrecision {
+        pos_error_m: CLIP_DEFAULT_ERROR
+        rot_error_rad: 5e-4f32
+        scale_error: CLIP_DEFAULT_ERROR
+        morph_error: CLIP_WEIGHT_ERROR
+        sample_rate: 60.0f32
+    }
+}
+
+/// Decimates redundant linear keyframes within `error_tol` while preserving endpoints (`clips.rs`).
+@deterministic
+pub fn decimate_scalar_keyframes(times: [f32], values: [f32], error_tol: f32) -> (Vec<f32>, Vec<f32>) {
+    let n = art.min_u64(times.len(), values.len())
+    let out_t = Vec.new<f32>()
+    let out_v = Vec.new<f32>()
+    if n == 0u64 { return (move out_t, move out_v) }
+    out_t.push(times[0u64]); out_v.push(values[0u64])
+    if n == 1u64 { return (move out_t, move out_v) }
+    let anchor: u64 = 0u64
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let t0 = times[anchor]; let v0 = values[anchor]
+        let t2 = times[i + 1u64]; let v2 = values[i + 1u64]
+        let span = pe_math.f32_max(t2 - t0, 1e-6f32)
+        let alpha = (times[i] - t0) / span
+        let interp = v0 + (v2 - v0) * alpha
+        if std.f32.abs(values[i] - interp) > error_tol {
+            out_t.push(times[i]); out_v.push(values[i])
+            anchor = i
+        }
+        i += 1u64
+    }
+    out_t.push(times[n - 1u64]); out_v.push(values[n - 1u64])
+    (move out_t, move out_v)
+}
+
+// ---------------------------------------------------------------------------
+// Fibre Flow Direction Encoding (`crates/art/src/visual/flow.rs`)
+// ---------------------------------------------------------------------------
+
+priv const FLOW_STEPS: f32 = 127.0f32
+
+@deterministic
+priv fn flow_unit(normal: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(normal[0u64].to_f32() / FLOW_STEPS, normal[1u64].to_f32() / FLOW_STEPS, normal[2u64].to_f32() / FLOW_STEPS)
+}
+
+@deterministic
+priv fn flow_frame(normal: [i8; 4], n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let ny_abs: i32 = art.abs_i32(normal[1u64].to_i32())
+    let axis = if ny_abs > 114i32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+    let side = art.vec3_normalize_or(n.cross(axis), pe_math.Vec3.unit_x())
+    (side, n.cross(side))
+}
+
+/// Encodes fibre root-to-tip direction into one signed byte around vertex normal (`visual/flow.rs::encode`).
+@deterministic
+pub fn flow_encode(normal: [i8; 4], direction: pe_math.Vec3) -> i8 {
+    let n0 = flow_unit(normal)
+    let len = n0.length()
+    if !(len > 0.0f32) || !direction.is_finite() { return 0i8 }
+    let n = n0.scale(1.0f32 / len)
+    let flat = direction.sub(n.scale(n.dot(direction)))
+    if flat.length_squared() <= 1e-10f32 * pe_math.f32_max(direction.length_squared(), 1e-30f32) {
+        return 0i8
+    }
+    let (side, up) = flow_frame(normal, n)
+    let turn = std.f32.atan2(flat.dot(up), flat.dot(side)) * FLOW_STEPS / pe_math.PI_F32
+    let step = pe_math.f32_clamp(std.f32.round(std.f32.abs(turn) + 0.5f32), 1.0f32, FLOW_STEPS)
+    let signed = if turn < 0.0f32 { -step } else { step }
+    signed.to_i8()
+}
+
+/// Decodes fibre direction tangent vector from `normal[3]` (`visual/flow.rs::decode`).
+@deterministic
+pub fn flow_decode(normal: [i8; 4]) -> Option<pe_math.Vec3> {
+    let byte = normal[3u64]
+    if byte == 0i8 { return .None }
+    let n0 = flow_unit(normal)
+    let len = n0.length()
+    if !(len > 1e-6f32) { return .None }
+    let n = n0.scale(1.0f32 / len)
+    let (side, up) = flow_frame(normal, n)
+    let sign: f32 = if byte < 0i8 { -1.0f32 } else { 1.0f32 }
+    let angle = (byte.to_f32() - 0.5f32 * sign) * pe_math.PI_F32 / FLOW_STEPS
+    let (s, c) = std.f32.sin_cos(angle)
+    .Some(side.scale(c).add(up.scale(s)))
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowSummary {
+    pub kept: u64
+    pub assigned: u64
+    pub open: u64
+    pub collapsed: u64
+    pub mirrored: u64
+}
+
+/// Computes world-space direction of increasing V across one triangle (`visual/flow.rs::along_v`).
+@deterministic
+pub fn flow_along_v(p: [pe_math.Vec3; 3], uv: [pe_math.Vec2; 3]) -> Option<(pe_math.Vec3, bool)> {
+    let e1 = p[1u64].sub(p[0u64]); let e2 = p[2u64].sub(p[0u64])
+    let d1 = uv[1u64].sub(uv[0u64]); let d2 = uv[2u64].sub(uv[0u64])
+    let det = d1.x * d2.y - d1.y * d2.x
+    let span = d1.length_squared() * d2.length_squared()
+    if !(det * det > 1e-6f32 * span) || !std.f32.is_finite(det) { return .None }
+    let dir = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(1.0f32 / det)
+    if dir.is_finite() { .Some((dir, det < 0.0f32)) } else { .None }
+}
+
+/// Fills missing flow bytes (`normal[3] == 0`) from UV V-gradient (`visual/flow.rs::from_uv`).
+@deterministic
+pub fn flow_from_uv(mut vertices: Vec<art.ModelVertex>, indices: [u32]) -> FlowSummary {
+    let nv = vertices.len()
+    let sum = Vec.filled<pe_math.Vec3>(nv, pe_math.Vec3.zero())
+    let collapsed: u64 = 0u64
+    let mirrored: u64 = 0u64
+    let tris = indices.len() / 3u64
+    for t in 0u64..tris {
+        let i0 = indices[t * 3u64].to_u64(); let i1 = indices[t * 3u64 + 1u64].to_u64(); let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p: [pe_math.Vec3; 3] = [
+            pe_math.Vec3.from_array(vertices[i0].pos),
+            pe_math.Vec3.from_array(vertices[i1].pos),
+            pe_math.Vec3.from_array(vertices[i2].pos),
+        ]
+        let uv: [pe_math.Vec2; 3] = [
+            pe_math.Vec2.from_array(vertices[i0].uv),
+            pe_math.Vec2.from_array(vertices[i1].uv),
+            pe_math.Vec2.from_array(vertices[i2].uv),
+        ]
+        match flow_along_v(p, uv) {
+            .Some((dir, mir)) => {
+                if mir { mirrored += 1u64 }
+                sum[i0] = sum[i0].add(dir); sum[i1] = sum[i1].add(dir); sum[i2] = sum[i2].add(dir)
+            }
+            .None => collapsed += 1u64
+        }
+    }
+    let kept: u64 = 0u64; let assigned: u64 = 0u64; let open: u64 = 0u64
+    for i in 0u64..nv {
+        if vertices[i].normal[3u64] != 0i8 {
+            kept += 1u64
+        } else {
+            let code = flow_encode(vertices[i].normal, sum[i])
+            if code != 0i8 {
+                vertices[i].normal[3u64] = code
+                assigned += 1u64
+            } else {
+                open += 1u64
+            }
+        }
+    }
+    FlowSummary { kept, assigned, open, collapsed, mirrored }
+}
+
+
+priv const SKIN_STEPS: f32 = 18.0f32
+
+@deterministic
+pub fn skin_encode_thickness(metres: f32) -> i8 {
+    if !(metres > 0.0f32) { return 0i8 }
+    let ratio = pe_math.f32_max(metres / art.SKIN_THIN, 1.0f32)
+    let lg2 = std.f32.ln(ratio) / 0.69314718f32
+    pe_math.f32_min(std.f32.round(1.0f32 + SKIN_STEPS * lg2), 127.0f32).to_i8()
+}
+
+@deterministic
+pub fn skin_decode_thickness(byte: i8) -> Option<f32> {
+    if byte <= 0i8 { return .None }
+    .Some(art.SKIN_THIN * std.f32.pow(2.0f32, (byte.to_f32() - 1.0f32) / SKIN_STEPS))
+}
+
+/// High-fidelity 8-influence skin vertex with deterministic top-4 renormalized fallback.
+@derive(Copy, Eq, Show)
+pub struct Skin8Vertex {
+    pub joints: [u16; 8]
+    pub weights: [f32; 8]
+}
+
+@deterministic
+pub fn Skin8Vertex.to_top4_packed(s: Skin8Vertex) -> ([u16; 4], [u8; 4]) {
+    let idx: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    for i in 1u64..8u64 {
+        let k = idx[i]
+        let kw = s.weights[k]
+        let j = i
+        while j > 0u64 {
+            let p = idx[j - 1u64]
+            if kw > s.weights[p] || (kw == s.weights[p] && s.joints[k] < s.joints[p]) {
+                idx[j] = p; j -= 1u64
+            } else { break }
+        }
+        idx[j] = k
+    }
+    let j4: [u16; 4] = [s.joints[idx[0u64]], s.joints[idx[1u64]], s.joints[idx[2u64]], s.joints[idx[3u64]]]
+    let wsum = pe_math.f32_max(s.weights[idx[0u64]], 0.0f32) + pe_math.f32_max(s.weights[idx[1u64]], 0.0f32)
+        + pe_math.f32_max(s.weights[idx[2u64]], 0.0f32) + pe_math.f32_max(s.weights[idx[3u64]], 0.0f32)
+    if wsum <= 1e-8f32 { return (j4, [255u8, 0u8, 0u8, 0u8]) }
+    let w4: [u8; 4] = [0u8; 4]
+    let total: u32 = 0u32
+    for k in 0u64..4u64 {
+        let q = std.f32.round(pe_math.f32_max(s.weights[idx[k]], 0.0f32) / wsum * 255.0f32).to_u32()
+        w4[k] = art.min_u32(q, 255u32).to_u8()
+        total += w4[k].to_u32()
+    }
+    // Enforce exact sum == 255 on dominant weight
+    if total < 255u32 {
+        w4[0u64] = (w4[0u64].to_u32() + (255u32 - total)).to_u8()
+    } else if total > 255u32 && w4[0u64].to_u32() >= total - 255u32 {
+        w4[0u64] = (w4[0u64].to_u32() - (total - 255u32)).to_u8()
+    }
+    (j4, w4)
+}
+
+
+// ---------------------------------------------------------------------------
+// Groom, Light/Kept/Room, Soles, Proxy & Validation
+// (`groom.rs`, `light.rs`, `kept.rs`, `room.rs`, `soles.rs`, `validation.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct GroomSpec {
+    pub density_strands: u32
+    pub segments_per_strand: u32
+    pub length_m: f32
+    pub root_radius_m: f32
+    pub tip_radius_m: f32
+}
+
+@deterministic
+pub fn GroomSpec.validate(g: GroomSpec) -> Result<(), art.ArtError> {
+    if g.density_strands.to_f32() < art.GROOM_MIN_DENSITY_STRANDS || g.density_strands > art.GROOM_MAX_DENSITY_STRANDS
+        || g.segments_per_strand < 2u32 || g.segments_per_strand > art.GROOM_MAX_STRAND_SEGMENTS
+        || g.length_m <= 0.0f32 || g.root_radius_m <= 0.0f32 || g.tip_radius_m < 0.0f32
+    {
+        return .Err(.InvalidFormat("groom parameters out of range"))
+    }
+    .Ok(())
+}
+
+
+
+/// Packs lightmap room rectangles into a near-square atlas using our pure-Blood `unwrap.squarish` (`visual/room.rs`).
+@deterministic
+pub fn pack_lightmap_room_atlas(part_sizes: [[u32; 2]], max_edge: u32) -> Option<([u32; 2], Vec<[u32; 2]>)> {
+    unwrap.squarish(part_sizes, art.LIGHT_STEPS, max_edge)
+}
+
+/// Foot sole plane extraction from lowest vertex support strip (`visual/soles.rs`).
+@derive(Copy, Eq, Show)
+pub struct SoleSurface {
+    pub sole_y: f32
+    pub center_xz: [f32; 2]
+    pub width_x: f32
+    pub length_z: f32
+    pub contact_vertices: u32
+}
+
+@deterministic
+pub fn measure_sole_surface(vertices: [art.ModelVertex], band_m: f32) -> Option<SoleSurface> {
+    if vertices.len() == 0u64 { return .None }
+    let min_y: f32 = std.f32.MAX
+    for i in 0u64..vertices.len() {
+        if vertices[i].pos[1u64] < min_y { min_y = vertices[i].pos[1u64] }
+    }
+    let lim = min_y + pe_math.f32_max(band_m, 0.005f32)
+    let x0: f32 = std.f32.MAX; let x1: f32 = -std.f32.MAX
+    let z0: f32 = std.f32.MAX; let z1: f32 = -std.f32.MAX
+    let cnt: u32 = 0u32
+    for i in 0u64..vertices.len() {
+        let p = vertices[i].pos
+        if p[1u64] <= lim {
+            if p[0u64] < x0 { x0 = p[0u64] }; if p[0u64] > x1 { x1 = p[0u64] }
+            if p[2u64] < z0 { z0 = p[2u64] }; if p[2u64] > z1 { z1 = p[2u64] }
+            cnt += 1u32
+        }
+    }
+    if cnt == 0u32 { return .None }
+    .Some(SoleSurface {
+        sole_y: min_y
+        center_xz: [(x0 + x1) * 0.5f32, (z0 + z1) * 0.5f32]
+        width_x: x1 - x0
+        length_z: z1 - z0
+        contact_vertices: cnt
+    })
+}
+
+/// Strict visual mesh validation (`visual/validation.rs`).
+@deterministic
+pub fn validate_visual_mesh(vertices: [art.ModelVertex], indices: [u32]) -> Result<(), art.ArtError> {
+    if (indices.len() % 3u64) != 0u64 {
+        return .Err(.InvalidFormat("index count must be a multiple of 3"))
+    }
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        if !std.f32.is_finite(v.pos[0u64]) || !std.f32.is_finite(v.pos[1u64]) || !std.f32.is_finite(v.pos[2u64])
+            || !std.f32.is_finite(v.uv[0u64]) || !std.f32.is_finite(v.uv[1u64])
+        {
+            return .Err(.InvalidData("non-finite vertex position or uv"))
+        }
+    }
+    let nv = vertices.len().to_u32()
+    for i in 0u64..indices.len() {
+        if indices[i] >= nv {
+            return .Err(.InvalidData("index out of vertex bounds"))
+        }
+    }
+    .Ok(())
+}
+
+
+// ---------------------------------------------------------------------------
+// Glass Depth, Thin Panes & Multi-Body Splitting (`visual/{glass,pane,bodies}.rs`)
+// ---------------------------------------------------------------------------
+
+priv const GLASS_DEPTH_RAYS: u64 = 15u64
+priv const GLASS_PANE_DEEPEST: f32 = 0.05f32
+priv const GLASS_PANE_WIDER: f32 = 12.0f32
+priv const GLASS_PANE_RIM: f32 = 0.12f32
+priv const GLASS_PANE_MOST: u64 = 20_000u64
+priv const GLASS_PANE_SIDE: f32 = 0.9f32
+priv const GLASS_BODY_MOST: u64 = 32u64
+priv const GLASS_BODY_TRIANGLES: u64 = 20_000u64
+
+@inline @deterministic
+priv fn f32_total_ord(a: f32, b: f32) -> std.Ordering {
+    let ba = a.to_bits().to_i32()
+    let bb = b.to_bits().to_i32()
+    let ka = ba ^ (((ba >> 31i32) & 0x7fff_ffffi32))
+    let kb = bb ^ (((bb >> 31i32) & 0x7fff_ffffi32))
+    ka.cmp(kb)
+}
+
+@inline @deterministic
+priv fn vec3_get(v: pe_math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+@inline @deterministic
+priv fn vec3_set(v: pe_math.Vec3, axis: u64, val: f32) -> pe_math.Vec3 {
+    if axis == 0u64 { pe_math.Vec3.new(val, v.y, v.z) }
+    else if axis == 1u64 { pe_math.Vec3.new(v.x, val, v.z) }
+    else { pe_math.Vec3.new(v.x, v.y, val) }
+}
+
+@inline @deterministic
+priv fn ivec3_cmp(a: [i32; 3], b: [i32; 3]) -> std.Ordering {
+    if a[0u64] != b[0u64] { return a[0u64].cmp(b[0u64]) }
+    if a[1u64] != b[1u64] { return a[1u64].cmp(b[1u64]) }
+    a[2u64].cmp(b[2u64])
+}
+
+@derive(Copy, Eq)
+priv struct GlassEdgeRec {
+    a: [i32; 3]
+    b: [i32; 3]
+    sign: i32
+}
+
+/// Returns `true` iff every edge after position welding (`1e-6 * max_extent`) joins exactly two
+/// triangles crossing it in opposite directions (`crates/art/src/trace.rs::closed`).
+@deterministic
+pub fn glass_mesh_is_closed(faces: [[pe_math.Vec3; 3]]) -> bool {
+    if faces.len() < 4u64 { return false }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..faces.len() {
+        for k in 0u64..3u64 {
+            lo = lo.min(faces[i][k]); hi = hi.max(faces[i][k])
+        }
+    }
+    let ext = hi.sub(lo)
+    let max_e = pe_math.f32_max(ext.x, pe_math.f32_max(ext.y, ext.z))
+    let cell = pe_math.f32_max(max_e * 1e-6f32, 1e-9f32)
+    let inv_cell = 1.0f32 / cell
+    let edges = Vec.with_capacity<GlassEdgeRec>(faces.len() * 3u64)
+    for i in 0u64..faces.len() {
+        let t = faces[i]
+        let ks: [[i32; 3]; 3] = [[0i32; 3]; 3]
+        for q in 0u64..3u64 {
+            let d = t[q].sub(lo).scale(inv_cell)
+            ks[q] = [std.f32.round(d.x).to_i32(), std.f32.round(d.y).to_i32(), std.f32.round(d.z).to_i32()]
+        }
+        if ks[0u64] == ks[1u64] || ks[1u64] == ks[2u64] || ks[2u64] == ks[0u64] { continue }
+        let pairs: [(u64, u64); 3] = [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)]
+        for pi in 0u64..3u64 {
+            let a = ks[pairs[pi].0]
+            let c = ks[pairs[pi].1]
+            if ivec3_cmp(a, c) == .Less {
+                edges.push(GlassEdgeRec { a, b: c, sign: 1i32 })
+            } else {
+                edges.push(GlassEdgeRec { a: c, b: a, sign: -1i32 })
+            }
+        }
+    }
+    if edges.is_empty() { return false }
+    edges.sort_unstable_by({ x: GlassEdgeRec, y: GlassEdgeRec =>
+        let c1 = ivec3_cmp(x.a, y.a)
+        if c1 != .Equal { c1 } else { ivec3_cmp(x.b, y.b) }
+    })
+    let i: u64 = 0u64
+    let n = edges.len()
+    while i < n {
+        let j = i + 1u64
+        let sum: i32 = edges[i].sign + 16i32
+        while j < n && edges[j].a == edges[i].a && edges[j].b == edges[i].b {
+            sum += edges[j].sign + 16i32
+            j += 1u64
+        }
+        if sum != 32i32 { return false }
+        i = j
+    }
+    true
+}
+
+@derive(Copy)
+priv struct GlassTriNode {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    first: u32
+    count: u32
+}
+
+priv struct GlassTriTree {
+    nodes: Vec<GlassTriNode>
+    tris: Vec<[pe_math.Vec3; 3]>
+}
+
+@deterministic
+priv fn glass_tree_split(mut nodes: Vec<GlassTriNode>, mut tris: Vec<[pe_math.Vec3; 3]>, first: u64, count: u64) {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in first..(first + count) {
+        for k in 0u64..3u64 { lo = lo.min(tris[i][k]); hi = hi.max(tris[i][k]) }
+    }
+    let at = nodes.len()
+    nodes.push(GlassTriNode { lo, hi, first: first.to_u32(), count: count.to_u32() })
+    if count <= 4u64 { return }
+    let sz = hi.sub(lo)
+    let axis: u64 = if sz.x >= sz.y && sz.x >= sz.z { 0u64 } else if sz.y >= sz.z { 1u64 } else { 2u64 }
+    let half = count / 2u64
+    // Sort subslice deterministically by centroid sum along axis.
+    let sub = Vec.with_capacity<[pe_math.Vec3; 3]>(count)
+    for i in first..(first + count) { sub.push(tris[i]) }
+    sub.sort_unstable_by({ a: [pe_math.Vec3; 3], b: [pe_math.Vec3; 3] =>
+        let ca = vec3_get(a[0u64], axis) + vec3_get(a[1u64], axis) + vec3_get(a[2u64], axis)
+        let cb = vec3_get(b[0u64], axis) + vec3_get(b[1u64], axis) + vec3_get(b[2u64], axis)
+        f32_total_ord(ca, cb)
+    })
+    for i in 0u64..count { tris[first + i] = sub[i] }
+    glass_tree_split(mut nodes, mut tris, first, half)
+    let right = nodes.len()
+    glass_tree_split(mut nodes, mut tris, first + half, count - half)
+    nodes[at].first = right.to_u32()
+    nodes[at].count = 0u32
+}
+
+@deterministic
+priv fn GlassTriTree.build(move tris: Vec<[pe_math.Vec3; 3]>) -> GlassTriTree {
+    let nodes = Vec.with_capacity<GlassTriNode>(tris.len() / 2u64 + 1u64)
+    let n = tris.len()
+    if n > 0u64 { glass_tree_split(mut nodes, mut tris, 0u64, n) }
+    GlassTriTree { nodes: move nodes, tris: move tris }
+}
+
+@deterministic
+priv fn GlassTriTree.nearest(tree: GlassTriTree, origin: pe_math.Vec3, dir: pe_math.Vec3, near: f32, far_in: f32) -> f32 {
+    if tree.nodes.is_empty() { return far_in }
+    let far = far_in
+    let inv = pe_math.Vec3.new(1.0f32 / dir.x, 1.0f32 / dir.y, 1.0f32 / dir.z)
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let idx = stack[top].to_u64()
+        let nd = tree.nodes[idx]
+        let a = nd.lo.sub(origin).mul(inv)
+        let b = nd.hi.sub(origin).mul(inv)
+        // NaN-safe slab check matching Rust glam `min`/`max`: if a ray component is 0 inside the slab, 0*inf = NaN, which keeps the node.
+        let lo_v = a.min(b)
+        let hi_v = a.max(b)
+        let enter = pe_math.f32_max(pe_math.f32_max(lo_v.x, pe_math.f32_max(lo_v.y, lo_v.z)), near)
+        let exit = pe_math.f32_min(pe_math.f32_min(hi_v.x, pe_math.f32_min(hi_v.y, hi_v.z)), far)
+        if enter > exit { continue }
+        if nd.count == 0u32 {
+            if top + 2u64 <= 64u64 {
+                stack[top] = nd.first
+                stack[top + 1u64] = idx.to_u32() + 1u32
+                top += 2u64
+            }
+            continue
+        }
+        let f0 = nd.first.to_u64()
+        let f1 = f0 + nd.count.to_u64()
+        for ti in f0..f1 {
+            let t = tree.tris[ti]
+            let e1 = t[1u64].sub(t[0u64])
+            let e2 = t[2u64].sub(t[0u64])
+            let p = dir.cross(e2)
+            let det = e1.dot(p)
+            if std.f32.abs(det) < 1e-20f32 { continue }
+            let s = origin.sub(t[0u64])
+            let u = s.dot(p) / det
+            if u < 0.0f32 || u > 1.0f32 { continue }
+            let q = s.cross(e1)
+            let v = dir.dot(q) / det
+            if v < 0.0f32 || u + v > 1.0f32 { continue }
+            let dist = e2.dot(q) / det
+            if dist >= near && dist < far { far = dist }
+        }
+    }
+    far
+}
+
+@derive(Copy)
+priv struct GlassFaceSample {
+    from: pe_math.Vec3
+    normal: pe_math.Vec3
+    area: f32
+}
+
+/// For faces looking along X, Y, Z: median depth behind them and total area (`visual/glass.rs::Depth`).
+@derive(Copy, Eq, Show)
+pub struct GlassDepth {
+    pub axes: [[f32; 2]; 3]
+}
+
+@deterministic
+pub fn GlassDepth.measure(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassDepth> {
+    let nv = vertices.len()
+    let faces0 = Vec.new<GlassFaceSample>()
+    let faces1 = Vec.new<GlassFaceSample>()
+    let faces2 = Vec.new<GlassFaceSample>()
+    let tris = Vec.new<[pe_math.Vec3; 3]>()
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    let n_tri = indices.len() / 3u64
+    for t in 0u64..n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return .None }
+        let v0 = vertices[i0]; let v1 = vertices[i1]; let v2 = vertices[i2]
+        let p0 = pe_math.Vec3.from_array(v0.pos)
+        let p1 = pe_math.Vec3.from_array(v1.pos)
+        let p2 = pe_math.Vec3.from_array(v2.pos)
+        let across = p1.sub(p0).cross(p2.sub(p0))
+        let area = across.length() * 0.5f32
+        if !(area > 0.0f32 && std.f32.is_finite(area)) { continue }
+        let outward = pe_math.Vec3.new(
+            v0.normal[0u64].to_f32() + v1.normal[0u64].to_f32() + v2.normal[0u64].to_f32(),
+            v0.normal[1u64].to_f32() + v1.normal[1u64].to_f32() + v2.normal[1u64].to_f32(),
+            v0.normal[2u64].to_f32() + v1.normal[2u64].to_f32() + v2.normal[2u64].to_f32(),
+        )
+        let sign: f32 = if across.dot(outward) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let normal = across.normalize().scale(sign)
+        let sz = normal.abs()
+        let sample = GlassFaceSample { from: p0.add(p1).add(p2).scale(1.0f32 / 3.0f32), normal, area }
+        if sz.x >= sz.y && sz.x >= sz.z { faces0.push(sample) }
+        else if sz.y >= sz.z { faces1.push(sample) }
+        else { faces2.push(sample) }
+        lo = lo.min(p0).min(p1).min(p2)
+        hi = hi.max(p0).max(p1).max(p2)
+        tris.push([p0, p1, p2])
+    }
+    if tris.is_empty() { return .None }
+    let tree = GlassTriTree.build(move tris)
+    let far = hi.sub(lo).length() * 1.01f32
+    let axes: [[f32; 2]; 3] = [[0.0f32; 2]; 3]
+    for ax in 0u64..3u64 {
+        let list: view Vec<GlassFaceSample> = if ax == 0u64 { faces0 } else if ax == 1u64 { faces1 } else { faces2 }
+        let area: f32 = 0.0f32
+        for i in 0u64..list.len() { area += list[i].area }
+        let depths = Vec.with_capacity<f32>(GLASS_DEPTH_RAYS)
+        let passed: f32 = 0.0f32
+        let next: u64 = 0u64
+        for i in 0u64..list.len() {
+            let f = list[i]
+            passed += f.area
+            while next < GLASS_DEPTH_RAYS && (next.to_f32() + 0.5f32) / GLASS_DEPTH_RAYS.to_f32() * area <= passed {
+                let d = tree.nearest(f.from, f.normal.neg(), far * 1e-5f32, far)
+                depths.push(if d < far { d } else { 0.0f32 })
+                next += 1u64
+            }
+        }
+        depths.sort_unstable_by({ a: f32, b: f32 => f32_total_ord(a, b) })
+        let med = if depths.is_empty() { 0.0f32 } else { depths[depths.len() / 2u64] }
+        axes[ax] = [med, area]
+    }
+    .Some(GlassDepth { axes })
+}
+
+/// Depth behind the largest faces of a piece drawn at `scale` (`visual/glass.rs::Depth::at`).
+@deterministic
+pub fn GlassDepth.at(d: GlassDepth, scale: pe_math.Vec3) -> f32 {
+    let s0 = d.axes[0u64][1u64] * scale.y * scale.z
+    let s1 = d.axes[1u64][1u64] * scale.z * scale.x
+    let s2 = d.axes[2u64][1u64] * scale.x * scale.y
+    let axis: u64 = if s0 >= s1 && s0 >= s2 { 0u64 } else if s1 >= s2 { 1u64 } else { 2u64 }
+    d.axes[axis][0u64] * vec3_get(scale, axis)
+}
+
+@derive(Copy, Eq, Show)
+priv struct GlassPaneSides {
+    middle: pe_math.Vec3
+    half: pe_math.Vec2
+    depth: f32
+    rim: pe_math.Vec3
+}
+
+/// A thin glass pane where it stands (`visual/pane.rs::Pane`).
+@derive(Copy, Eq, Show)
+pub struct GlassPane {
+    pub axis: u64
+    pub middle: pe_math.Vec3
+    pub half: pe_math.Vec2
+    pub depth: f32
+}
+
+/// Broad rectangular sides of a closed mesh across X, Y, Z (`visual/pane.rs::Panes`).
+@derive(Eq, Show)
+pub struct GlassPanes {
+    sides: [Option<GlassPaneSides>; 3]
+}
+
+@deterministic
+priv fn glass_find_sides(faces: [[pe_math.Vec3; 3]], normals: [pe_math.Vec3], axis: u64) -> Option<GlassPaneSides> {
+    let a = (axis + 1u64) % 3u64
+    let b = (axis + 2u64) % 3u64
+    let lo: f32 = std.f32.MAX
+    let hi: f32 = -std.f32.MAX
+    for i in 0u64..faces.len() {
+        for k in 0u64..3u64 {
+            let v = vec3_get(faces[i][k], axis)
+            if v < lo { lo = v }; if v > hi { hi = v }
+        }
+    }
+    let depth = hi - lo
+    let from0 = pe_math.Vec2.splat(std.f32.MAX); let to0 = pe_math.Vec2.splat(-std.f32.MAX); let sum0: f32 = 0.0f32
+    let from1 = pe_math.Vec2.splat(std.f32.MAX); let to1 = pe_math.Vec2.splat(-std.f32.MAX); let sum1: f32 = 0.0f32
+    let rim = pe_math.Vec3.zero()
+    for fi in 0u64..faces.len() {
+        let p = faces[fi]
+        let n0 = normals[fi * 3u64]; let n1 = normals[fi * 3u64 + 1u64]; let n2 = normals[fi * 3u64 + 2u64]
+        let area = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64])).scale(0.5f32)
+        let tol = depth * 1e-3f32
+        let is_lo = std.f32.abs(vec3_get(p[0u64], axis) - lo) <= tol
+            && std.f32.abs(vec3_get(p[1u64], axis) - lo) <= tol
+            && std.f32.abs(vec3_get(p[2u64], axis) - lo) <= tol
+            && -vec3_get(n0, axis) > 0.995f32 && -vec3_get(n1, axis) > 0.995f32 && -vec3_get(n2, axis) > 0.995f32
+        let is_hi = std.f32.abs(vec3_get(p[0u64], axis) - hi) <= tol
+            && std.f32.abs(vec3_get(p[1u64], axis) - hi) <= tol
+            && std.f32.abs(vec3_get(p[2u64], axis) - hi) <= tol
+            && vec3_get(n0, axis) > 0.995f32 && vec3_get(n1, axis) > 0.995f32 && vec3_get(n2, axis) > 0.995f32
+        if is_lo {
+            for k in 0u64..3u64 {
+                let q = pe_math.Vec2.new(vec3_get(p[k], a), vec3_get(p[k], b))
+                from0 = from0.min(q); to0 = to0.max(q)
+            }
+            sum0 += std.f32.abs(vec3_get(area, axis))
+        } else if is_hi {
+            for k in 0u64..3u64 {
+                let q = pe_math.Vec2.new(vec3_get(p[k], a), vec3_get(p[k], b))
+                from1 = from1.min(q); to1 = to1.max(q)
+            }
+            sum1 += std.f32.abs(vec3_get(area, axis))
+        } else if std.f32.abs(vec3_get(n0, axis)) >= GLASS_PANE_SIDE - 0.05f32
+            || std.f32.abs(vec3_get(n1, axis)) >= GLASS_PANE_SIDE - 0.05f32
+            || std.f32.abs(vec3_get(n2, axis)) >= GLASS_PANE_SIDE - 0.05f32
+        {
+            return .None
+        } else {
+            rim = rim.add(area.abs())
+        }
+    }
+    let sz = to0.sub(from0)
+    let whole = sz.x * sz.y
+    let df = from0.sub(from1).abs().max(to0.sub(to1).abs())
+    let max_diff = pe_math.f32_max(df.x, df.y)
+    let max_sz = pe_math.f32_max(sz.x, sz.y)
+    let same = max_diff <= max_sz * 1e-3f32
+    let mid2 = from0.add(to0).scale(0.5f32)
+    let middle = pe_math.Vec3.splat((lo + hi) * 0.5f32)
+    middle = vec3_set(middle, a, mid2.x)
+    middle = vec3_set(middle, b, mid2.y)
+    let full0 = std.f32.abs(sum0 / whole - 1.0f32) < 2e-3f32
+    let full1 = std.f32.abs(sum1 / whole - 1.0f32) < 2e-3f32
+    if depth > 0.0f32 && whole > 0.0f32 && same && full0 && full1 {
+        .Some(GlassPaneSides { middle, half: sz.scale(0.5f32), depth, rim })
+    } else {
+        .None
+    }
+}
+
+@deterministic
+pub fn GlassPanes.find(vertices: [art.ModelVertex], indices: [u32]) -> Option<GlassPanes> {
+    let n_tri = indices.len() / 3u64
+    if indices.is_empty() || n_tri > GLASS_PANE_MOST { return .None }
+    let nv = vertices.len()
+    let i_first = indices[0u64].to_u64()
+    if i_first >= nv { return .None }
+    let base_color = vertices[i_first].color
+    let faces = Vec.with_capacity<[pe_math.Vec3; 3]>(n_tri)
+    let normals = Vec.with_capacity<pe_math.Vec3>(n_tri * 3u64)
+    for t in 0u64..n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return .None }
+        let v0 = vertices[i0]; let v1 = vertices[i1]; let v2 = vertices[i2]
+        if v0.color != base_color || v1.color != base_color || v2.color != base_color { return .None }
+        faces.push([pe_math.Vec3.from_array(v0.pos), pe_math.Vec3.from_array(v1.pos), pe_math.Vec3.from_array(v2.pos)])
+        normals.push(pe_math.Vec3.new(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero())
+        normals.push(pe_math.Vec3.new(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero())
+        normals.push(pe_math.Vec3.new(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero())
+    }
+    if !glass_mesh_is_closed(faces.view_of()) { return .None }
+    let s0 = glass_find_sides(faces.view_of(), normals.view_of(), 0u64)
+    let s1 = glass_find_sides(faces.view_of(), normals.view_of(), 1u64)
+    let s2 = glass_find_sides(faces.view_of(), normals.view_of(), 2u64)
+    if s0 is .None && s1 is .None && s2 is .None { return .None }
+    .Some(GlassPanes { sides: [s0, s1, s2] })
+}
+
+@deterministic
+pub fn GlassPanes.at(p: GlassPanes, place: pe_math.Mat4) -> Option<GlassPane> {
+    let ax = place.x_axis.truncate()
+    let ay = place.y_axis.truncate()
+    let az = place.z_axis.truncate()
+    let scale = pe_math.Vec3.new(ax.length(), ay.length(), az.length())
+    let min_s = pe_math.f32_min(scale.x, pe_math.f32_min(scale.y, scale.z))
+    if !(min_s > 0.0f32 && scale.is_finite()) { return .None }
+    let x = ax.scale(1.0f32 / scale.x)
+    let y = ay.scale(1.0f32 / scale.y)
+    let z = az.scale(1.0f32 / scale.z)
+    let skew = pe_math.f32_max(std.f32.abs(x.dot(y)), pe_math.f32_max(std.f32.abs(y.dot(z)), std.f32.abs(z.dot(x))))
+    if skew > 1e-3f32 { return .None }
+    for axis in 0u64..3u64 {
+        if p.sides[axis] is .Some(s) {
+            let across = pe_math.Vec2.new(vec3_get(scale, (axis + 1u64) % 3u64), vec3_get(scale, (axis + 2u64) % 3u64))
+            let size = s.half.scale(2.0f32).mul(across)
+            let depth = s.depth * vec3_get(scale, axis)
+            let rim = s.rim.x * scale.y * scale.z + s.rim.y * scale.z * scale.x + s.rim.z * scale.x * scale.y
+            let min_side = pe_math.f32_min(size.x, size.y)
+            if depth <= GLASS_PANE_DEEPEST && min_side >= depth * GLASS_PANE_WIDER && rim <= GLASS_PANE_RIM * (rim + 2.0f32 * size.x * size.y) {
+                return .Some(GlassPane { axis, middle: s.middle, half: s.half, depth })
+            }
+        }
+    }
+    .None
+}
+
+/// Scale and offset mapping a point along the pane's two broad axes to `[-1, 1]` (`visual/pane.rs::Pane::frame`).
+@deterministic
+pub fn GlassPane.frame(p: GlassPane) -> [f32; 4] {
+    let mx = vec3_get(p.middle, (p.axis + 1u64) % 3u64)
+    let my = vec3_get(p.middle, (p.axis + 2u64) % 3u64)
+    [1.0f32 / p.half.x, 1.0f32 / p.half.y, -mx / p.half.x, -my / p.half.y]
+}
+
+@deterministic
+priv fn mat4_inv_point3(m: pe_math.Mat4, pt: pe_math.Vec3) -> pe_math.Vec3 {
+    let c0 = m.x_axis.truncate()
+    let c1 = m.y_axis.truncate()
+    let c2 = m.z_axis.truncate()
+    let d = pt.sub(m.w_axis.truncate())
+    let r0 = c1.cross(c2)
+    let r1 = c2.cross(c0)
+    let r2 = c0.cross(c1)
+    let det = c0.dot(r0)
+    if std.f32.abs(det) < 1e-20f32 { return pe_math.Vec3.zero() }
+    let inv = 1.0f32 / det
+    pe_math.Vec3.new(r0.dot(d) * inv, r1.dot(d) * inv, r2.dot(d) * inv)
+}
+
+/// Metres from `from` to the nearest side of this pane standing at `place` (`visual/pane.rs::Pane::distance`).
+@deterministic
+pub fn GlassPane.distance(p: GlassPane, place: pe_math.Mat4, from: pe_math.Vec3) -> f32 {
+    let scale = pe_math.Vec3.new(place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    let away = mat4_inv_point3(place, from).sub(p.middle).abs().mul(scale)
+    let a = (p.axis + 1u64) % 3u64
+    let b = (p.axis + 2u64) % 3u64
+    let out = pe_math.Vec3.new(
+        vec3_get(away, p.axis) - p.depth * 0.5f32,
+        vec3_get(away, a) - p.half.x * vec3_get(scale, a),
+        vec3_get(away, b) - p.half.y * vec3_get(scale, b),
+    )
+    out.max(pe_math.Vec3.zero()).length()
+}
+
+/// One connected body of a piece of glass (`visual/bodies.rs::Body`).
+pub struct GlassBody {
+    pub middle: pe_math.Vec3
+    pub first: u32
+    pub count: u32
+    pub depth: Option<GlassDepth>
+    pub panes: Option<GlassPanes>
+}
+
+@derive(Copy, Eq)
+priv struct GlassCornerKey {
+    cell: [i32; 3]
+    tri: u32
+}
+
+priv struct GlassBodyGroup {
+    bounds: TraceBounds
+    tris: Vec<u32>
+}
+
+@deterministic
+priv fn glass_dsu_root(mut up: Vec<u32>, i_in: u32) -> u32 {
+    let i = i_in
+    while up[i.to_u64()] != i {
+        let p = up[i.to_u64()]
+        up[i.to_u64()] = up[p.to_u64()]
+        i = up[i.to_u64()]
+    }
+    i
+}
+
+/// Splits a glass mesh into connected bodies, merging nested inner shells into their enclosing body
+/// (`visual/bodies.rs::split`). Returns an empty index vector when bodies already occupy contiguous runs.
+@deterministic
+pub fn glass_bodies_split(vertices: [art.ModelVertex], indices: [u32]) -> Option<(Vec<GlassBody>, Vec<u32>)> {
+    let n_tri = indices.len() / 3u64
+    if indices.is_empty() || n_tri > GLASS_BODY_TRIANGLES { return .None }
+    let nv = vertices.len()
+    let corners = Vec.with_capacity<pe_math.Vec3>(n_tri * 3u64)
+    let all = TraceBounds.empty()
+    for i in 0u64..(n_tri * 3u64) {
+        let vi = indices[i].to_u64()
+        if vi >= nv { return .None }
+        let p = pe_math.Vec3.from_array(vertices[vi].pos)
+        all = all.with(p)
+        corners.push(p)
+    }
+    let ext = all.hi.sub(all.lo)
+    let cell = pe_math.f32_max(pe_math.f32_max(ext.x, pe_math.f32_max(ext.y, ext.z)) * 1e-6f32, 1e-9f32)
+    let inv_cell = 1.0f32 / cell
+    let keys = Vec.with_capacity<GlassCornerKey>(corners.len())
+    for i in 0u64..corners.len() {
+        let d = corners[i].sub(all.lo).scale(inv_cell)
+        keys.push(GlassCornerKey {
+            cell: [std.f32.round(d.x).to_i32(), std.f32.round(d.y).to_i32(), std.f32.round(d.z).to_i32()]
+            tri: (i / 3u64).to_u32()
+        })
+    }
+    keys.sort_unstable_by({ a: GlassCornerKey, b: GlassCornerKey =>
+        let c = ivec3_cmp(a.cell, b.cell)
+        if c != .Equal { c } else { a.tri.cmp(b.tri) }
+    })
+    let up = Vec.with_capacity<u32>(n_tri)
+    for t in 0u64..n_tri { up.push(t.to_u32()) }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let first_tri = keys[ki].tri
+        let kj = ki + 1u64
+        while kj < keys.len() && keys[kj].cell == keys[ki].cell {
+            let a = glass_dsu_root(mut up, first_tri)
+            let b = glass_dsu_root(mut up, keys[kj].tri)
+            if a < b { up[b.to_u64()] = a } else { up[a.to_u64()] = b }
+            kj += 1u64
+        }
+        ki = kj
+    }
+    // Group by root ID in ascending order of first triangle.
+    let root_to_group = Vec.filled<u32>(n_tri, 0xffff_ffffu32)
+    let found = Vec.new<GlassBodyGroup>()
+    for t in 0u64..n_tri {
+        let r = glass_dsu_root(mut up, t.to_u32()).to_u64()
+        let g_idx = root_to_group[r]
+        if g_idx == 0xffff_ffffu32 {
+            if found.len() >= GLASS_BODY_MOST * 2u64 { return .None }
+            g_idx = found.len().to_u32()
+            root_to_group[r] = g_idx
+            found.push(GlassBodyGroup { bounds: TraceBounds.empty(), tris: [] })
+        }
+        let gi = g_idx.to_u64()
+        found[gi].bounds = found[gi].bounds.with(corners[t * 3u64]).with(corners[t * 3u64 + 1u64]).with(corners[t * 3u64 + 2u64])
+        found[gi].tris.push(t.to_u32())
+    }
+    // Sort widest first so outer shells precede enclosed inner shells.
+    let ord = Vec.with_capacity<u64>(found.len())
+    for i in 0u64..found.len() { ord.push(i) }
+    ord.sort_by({ a: u64, b: u64 =>
+        let sa = found[a].bounds.hi.sub(found[a].bounds.lo).length_squared()
+        let sb = found[b].bounds.hi.sub(found[b].bounds.lo).length_squared()
+        f32_total_ord(sb, sa)
+    })
+    let whole = Vec.new<GlassBodyGroup>()
+    for oi in 0u64..ord.len() {
+        let g = found[ord[oi]]
+        let merged = false
+        for wi in 0u64..whole.len() {
+            let b = whole[wi].bounds
+            if b.lo.x <= g.bounds.lo.x && b.lo.y <= g.bounds.lo.y && b.lo.z <= g.bounds.lo.z
+                && b.hi.x >= g.bounds.hi.x && b.hi.y >= g.bounds.hi.y && b.hi.z >= g.bounds.hi.z
+            {
+                for ti in 0u64..g.tris.len() { whole[wi].tris.push(g.tris[ti]) }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            let tris_copy = Vec.with_capacity<u32>(g.tris.len())
+            for ti in 0u64..g.tris.len() { tris_copy.push(g.tris[ti]) }
+            whole.push(GlassBodyGroup { bounds: g.bounds, tris: move tris_copy })
+        }
+    }
+    if whole.len() > GLASS_BODY_MOST { return .None }
+    let placed = true
+    for wi in 0u64..whole.len() {
+        let list = whole[wi].tris.view_of()
+        if list.is_empty() { placed = false; break }
+        let mn = list[0u64]; let mx = list[0u64]
+        for i in 1u64..list.len() {
+            if list[i] < mn { mn = list[i] }
+            if list[i] > mx { mx = list[i] }
+        }
+        if (mx - mn + 1u32).to_u64() != list.len() { placed = false; break }
+    }
+    let order = Vec.with_capacity<u32>(if placed { 0u64 } else { indices.len() })
+    let bodies = Vec.with_capacity<GlassBody>(whole.len())
+    for wi in 0u64..whole.len() {
+        if placed {
+            whole[wi].tris.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+        }
+        let own = Vec.with_capacity<u32>(whole[wi].tris.len() * 3u64)
+        for ti in 0u64..whole[wi].tris.len() {
+            let base = whole[wi].tris[ti].to_u64() * 3u64
+            own.push(indices[base]); own.push(indices[base + 1u64]); own.push(indices[base + 2u64])
+        }
+        let first_idx = if placed { whole[wi].tris[0u64] * 3u32 } else { order.len().to_u32() }
+        let body = GlassBody {
+            middle: whole[wi].bounds.center()
+            first: first_idx
+            count: own.len().to_u32()
+            depth: GlassDepth.measure(vertices, own.view_of())
+            panes: GlassPanes.find(vertices, own.view_of())
+        }
+        if !placed {
+            for k in 0u64..own.len() { order.push(own[k]) }
+        }
+        bodies.push(move body)
+    }
+    .Some((move bodies, move order))
+}
+
+/// Reorders `indices` in-place so each glass body occupies one contiguous run (`visual/bodies.rs::arrange`).
+@deterministic
+pub fn glass_bodies_arrange(vertices: [art.ModelVertex], mut indices: Vec<u32>) {
+    if glass_bodies_split(vertices, indices.view_of()) is .Some((_, order)) {
+        if !order.is_empty() {
+            for i in 0u64..order.len() { indices[i] = order[i] }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed Animation Clip Solver (`crates/art/src/visual/clips.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CLIP_PRECISION_SETTING: str = "clipPrecision"
+pub const CLIP_PACK_VERSION: u32 = 1u32
+priv const CLIP_BARE_M: f32 = 0.1f32
+priv const CLIP_SKINNED_M: f32 = 0.02f32
+priv const CLIP_SOCKET_M: f32 = 0.5f32
+priv const CLIP_SHAPES_SHARE: f32 = 0.3f32
+priv const MORPH_SPARSE_GROUP: u64 = 64u64
+
+/// Author setting `settings.clipPrecision` (`visual/clips.rs::Precision`).
+@derive(Eq)
+pub struct ClipPrecisionSpec {
+    pub error: f32
+    pub exact: Vec<str>
+}
+
+pub fn ClipPrecisionSpec.default() -> ClipPrecisionSpec {
+    ClipPrecisionSpec { error: CLIP_DEFAULT_ERROR, exact: [] }
+}
+
+/// Parses `"exact"`, a distance in `[1e-5, 0.1]` metres, or `{error, exact: [clip names]}` (`visual/clips.rs::Precision::read`).
+pub fn ClipPrecisionSpec.read(settings: std.json.Value) -> Result<ClipPrecisionSpec, art.ArtError> {
+    let expected = "clipPrecision expects \"exact\", metres from 0.00001 to 0.1, or {error, exact:[clip names]}"
+    let found: Option<view std.json.Value> = match settings.get_view(CLIP_PRECISION_SETTING) {
+        .Some(v) => .Some(v)
+        .None => match settings.get_view("recipe") {
+            .Some(r) => r.get_view(CLIP_PRECISION_SETTING)
+            .None => .None
+        }
+    }
+    let .Some(val) = found else { return .Ok(ClipPrecisionSpec.default()) }
+    if val.is_null() { return .Ok(ClipPrecisionSpec.default()) }
+    let out = ClipPrecisionSpec.default()
+    if val.as_str() is .Some(s) {
+        if s == "exact" { out.error = 0.0f32; return .Ok(move out) }
+        return .Err(.InvalidData(expected))
+    } else if val.as_f64() is .Some(num) {
+        let m = num.to_f32()
+        if !(m >= 1e-5f32 && m <= 0.1f32) { return .Err(.InvalidData(expected)) }
+        out.error = m
+        return .Ok(move out)
+    } else if val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "error" {
+                let .Some(nf) = values[i].as_f64() else { return .Err(.InvalidData(expected)) }
+                let m = nf.to_f32()
+                if !(m >= 1e-5f32 && m <= 0.1f32) { return .Err(.InvalidData(expected)) }
+                out.error = m
+            } else if keys[i] == "exact" {
+                if values[i] is .List { items } {
+                    out.exact.clear()
+                    for j in 0u64..items.len() {
+                        let .Some(cn) = items[j].as_str() else { return .Err(.InvalidData(expected)) }
+                        out.exact.push(cn.clone())
+                    }
+                } else { return .Err(.InvalidData(expected)) }
+            } else {
+                return .Err(.InvalidData(expected))
+            }
+        }
+        return .Ok(move out)
+    }
+    .Err(.InvalidData(expected))
+}
+
+/// Refuses the name of any clip in `exact` that the rig does not have (`visual/clips.rs::Precision::check`).
+pub fn ClipPrecisionSpec.check(p: ClipPrecisionSpec, rig: world.Rig) -> Result<(), art.ArtError> {
+    for i in 0u64..p.exact.len() {
+        let name = p.exact[i]
+        let has = false
+        for j in 0u64..rig.clips.len() { if rig.clips[j].name == name { has = true; break } }
+        if !has {
+            let names = std.bytes.Bytes.with_capacity(64u64)
+            for j in 0u64..rig.clips.len() {
+                if j > 0u64 { names.push_str(", ") }
+                names.push_str(rig.clips[j].name)
+            }
+            return .Err(.InvalidData("${CLIP_PRECISION_SETTING}.exact names no clip ${name}. This model has ${std.text.from_utf8_lossy(names.view_of())}"))
+        }
+    }
+    .Ok(())
+}
+
+/// Summary report of clip packing on a `ModelFile` (`visual/clips.rs::Report`).
+@derive(Copy, Eq, Show)
+pub struct ClipPackReport {
+    pub clips: u64
+    pub packed_clips: u64
+    pub bytes_before: u64
+    pub bytes: u64
+    pub error: f32
+}
+
+
+@deterministic
+priv fn clip_mat4_scale(m: pe_math.Mat4) -> f32 {
+    pe_math.f32_max(m.x_axis.truncate().length(), pe_math.f32_max(m.y_axis.truncate().length(), m.z_axis.truncate().length()))
+}
+
+@deterministic
+priv fn clip_mat4_diff_corner(a: pe_math.Mat4, b: pe_math.Mat4, c: pe_math.Vec3) -> f32 {
+    let pa = a.transform_point3(c)
+    let pb = b.transform_point3(c)
+    pa.sub(pb).length_squared()
+}
+
+@deterministic
+priv fn clip_chain(nodes: [world.RigNode], local: [world.BoneTrs], base: pe_math.Mat4, mut out: Vec<pe_math.Mat4>) {
+    out.clear()
+    for i in 0u64..nodes.len() {
+        let m = nodes[i].matrix ?? local[i].to_mat4()
+        let p = match nodes[i].parent { .Some(up) => out[up], .None => base }
+        out.push(p.mul_mat4(m))
+    }
+}
+
+@deterministic
+priv fn clip_put_local(mut local: Vec<world.BoneTrs>, node: u64, path: world.RigPath, v: [f32; 4]) {
+    match path {
+        .Translation => { local[node].translation = [v[0u64], v[1u64], v[2u64]] }
+        .Rotation => { local[node].rotation = v }
+        .Scale => { local[node].scale = [v[0u64], v[1u64], v[2u64]] }
+        .Weights { .. } => {}
+    }
+}
+
+@deterministic
+priv fn clip_rest_val(rig: world.Rig, node: u64, path: world.RigPath) -> [f32; 4] {
+    let r = rig.nodes[node].rest
+    match path {
+        .Translation => [r.translation[0u64], r.translation[1u64], r.translation[2u64], 0.0f32]
+        .Rotation => r.rotation
+        .Scale => [r.scale[0u64], r.scale[1u64], r.scale[2u64], 0.0f32]
+        .Weights { first } => {
+            let out: [f32; 4] = [0.0f32; 4]
+            for mi in 0u64..rig.morphs.len() {
+                if rig.morphs[mi].node == node {
+                    for k in 0u64..4u64 {
+                        let idx = first.to_u64() + k
+                        if idx < rig.morphs[mi].targets.len() { out[k] = rig.morphs[mi].targets[idx].weight }
+                    }
+                    break
+                }
+            }
+            out
+        }
+    }
+}
+
+@inline @deterministic
+priv fn clip_grid(k: u64, steps: u64, length: f32) -> f32 {
+    k.to_f32() / steps.to_f32() * length
+}
+
+@inline @deterministic
+priv fn clip_est_bytes(steps: u64) -> u64 {
+    8u64 + steps * 4u64 + ((steps + world.PACKED_SEGMENT - 1u64) / world.PACKED_SEGMENT) * 10u64
+}
+
+@inline @deterministic
+priv fn clip_channel_records(c: world.RigChannel) -> u64 {
+    c.count * (if c.curve == .Cubic { 3u64 } else { 1u64 })
+}
+
+priv struct ClipBody {
+    base: pe_math.Mat4
+    corners: Vec<[pe_math.Vec3; 8]>
+    below: Vec<Vec<u64>>
+}
+
+@deterministic
+priv fn ClipBody.build(m: art.ModelFile) -> ClipBody {
+    let rig = m.model.rig
+    let base = m.model.correction ?? pe_math.Mat4.identity()
+    let rest_locals = Vec.with_capacity<world.BoneTrs>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() { rest_locals.push(rig.nodes[i].rest) }
+    let world_m = Vec.with_capacity<pe_math.Mat4>(rig.nodes.len())
+    clip_chain(rig.nodes.view_of(), rest_locals.view_of(), base, mut world_m)
+    let lo_b = Vec.filled<pe_math.Vec3>(rig.nodes.len(), pe_math.Vec3.splat(std.f32.MAX))
+    let hi_b = Vec.filled<pe_math.Vec3>(rig.nodes.len(), pe_math.Vec3.splat(-std.f32.MAX))
+    // Coarse pieces
+    for pi in 0u64..m.model.pieces.len() {
+        let p = m.model.pieces[pi]
+        let grow: f32 = 0.0f32
+        if p.morph is .Some(ms) {
+            for si in 0u64..ms.scales.len() { grow = pe_math.f32_max(grow, ms.scales[si]) }
+            grow = grow * 2.0f32
+        }
+        let f0 = p.first.to_u64()
+        let f1 = f0 + p.count.to_u64()
+        if p.skin is .Some(si) {
+            let sk = rig.skins[si]
+            for ii in f0..f1 {
+                let v = m.stream.vertices[m.stream.indices[ii].to_u64()]
+                let pos = pe_math.Vec3.from_array(v.pos)
+                for k in 0u64..4u64 {
+                    if v.weights[k] > 0u8 {
+                        let j = v.joints[k].to_u64()
+                        let nd = sk.joints[j]
+                        let q = sk.inverse[j].transform_point3(pos)
+                        let g = pe_math.Vec3.splat(clip_mat4_scale(sk.inverse[j]) * grow)
+                        lo_b[nd] = lo_b[nd].min(q.sub(g)); hi_b[nd] = hi_b[nd].max(q.add(g))
+                    }
+                }
+            }
+        } else if p.node is .Some(nd) {
+            let g = pe_math.Vec3.splat(grow)
+            for ii in f0..f1 {
+                let pos = pe_math.Vec3.from_array(m.stream.vertices[m.stream.indices[ii].to_u64()].pos)
+                lo_b[nd] = lo_b[nd].min(pos.sub(g)); hi_b[nd] = hi_b[nd].max(pos.add(g))
+            }
+        }
+    }
+    // Fine detail pieces
+    if m.model.detail is .Some(det) {
+        for pi in 0u64..m.model.pieces.len() {
+            let p = m.model.pieces[pi]
+            let grow: f32 = 0.0f32
+            if p.detail_morph is .Some(ms) {
+                for si in 0u64..ms.scales.len() { grow = pe_math.f32_max(grow, ms.scales[si]) }
+                grow = grow * 2.0f32
+            }
+            let f0 = det.ranges[pi][0u64].to_u64()
+            let f1 = f0 + det.ranges[pi][1u64].to_u64()
+            if p.skin is .Some(si) {
+                let sk = rig.skins[si]
+                for ii in f0..f1 {
+                    let v = m.detail.vertices[m.detail.indices[ii].to_u64()]
+                    let pos = pe_math.Vec3.from_array(v.pos)
+                    for k in 0u64..4u64 {
+                        if v.weights[k] > 0u8 {
+                            let j = v.joints[k].to_u64()
+                            let nd = sk.joints[j]
+                            let q = sk.inverse[j].transform_point3(pos)
+                            let g = pe_math.Vec3.splat(clip_mat4_scale(sk.inverse[j]) * grow)
+                            lo_b[nd] = lo_b[nd].min(q.sub(g)); hi_b[nd] = hi_b[nd].max(q.add(g))
+                        }
+                    }
+                }
+            } else if p.node is .Some(nd) {
+                let g = pe_math.Vec3.splat(grow)
+                for ii in f0..f1 {
+                    let pos = pe_math.Vec3.from_array(m.detail.vertices[m.detail.indices[ii].to_u64()].pos)
+                    lo_b[nd] = lo_b[nd].min(pos.sub(g)); hi_b[nd] = hi_b[nd].max(pos.add(g))
+                }
+            }
+        }
+    }
+    let corners = Vec.with_capacity<[pe_math.Vec3; 8]>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() {
+        let reach = if rig.nodes[i].name.starts_with("socket.") {
+            CLIP_SOCKET_M
+        } else if lo_b[i].x <= hi_b[i].x {
+            CLIP_SKINNED_M
+        } else {
+            CLIP_BARE_M
+        }
+        let r = pe_math.Vec3.splat(reach / pe_math.f32_max(clip_mat4_scale(world_m[i]), 1e-6f32))
+        let lo = lo_b[i].min(r.neg())
+        let hi = hi_b[i].max(r)
+        let cs: [pe_math.Vec3; 8] = [pe_math.Vec3.zero(); 8]
+        for k in 0u64..8u64 {
+            cs[k] = pe_math.Vec3.new(
+                if (k & 1u64) != 0u64 { hi.x } else { lo.x },
+                if ((k >> 1u64) & 1u64) != 0u64 { hi.y } else { lo.y },
+                if ((k >> 2u64) & 1u64) != 0u64 { hi.z } else { lo.z },
+            )
+        }
+        corners.push(cs)
+    }
+    let below = Vec.with_capacity<Vec<u64>>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() { below.push([i]) }
+    let bi = rig.nodes.len()
+    while bi > 0u64 {
+        bi -= 1u64
+        if rig.nodes[bi].parent is .Some(p) {
+            let n_sub = below[bi].len()
+            for j in 0u64..n_sub { let v = below[bi][j]; below[p].push(v) }
+        }
+    }
+    for i in 0u64..below.len() {
+        below[i].sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    }
+    ClipBody { base, corners: move corners, below: move below }
+}
+
+@deterministic
+priv fn ClipBody.off(b: ClipBody, node: u64, a: pe_math.Mat4, bm: pe_math.Mat4) -> f32 {
+    let best: f32 = 0.0f32
+    let cs = b.corners[node]
+    for k in 0u64..8u64 {
+        let d2 = clip_mat4_diff_corner(a, bm, cs[k])
+        if d2 > best { best = d2 }
+    }
+    std.f32.sqrt(best)
+}
+
+@deterministic
+priv fn clip_channel_fits(c: world.RigChannel, tracks: world.RigTracks, steps: u64, length: f32, lever: f32, limit: f32) -> bool {
+    let f0 = c.first
+    let f1 = f0 + c.count
+    for i in f0..f1 {
+        let k = tracks.exact[i]
+        let at = k.time / length * steps.to_f32()
+        if std.f32.abs(at - std.f32.round(at)) < 0.02f32 { continue }
+        let a = art.min_u64(pe_math.f32_max(std.f32.floor(at), 0.0f32).to_u64(), steps - 1u64)
+        let x = pe_math.Vec4.from_array(c.sample(tracks, clip_grid(a, steps, length)))
+        let y0 = pe_math.Vec4.from_array(c.sample(tracks, clip_grid(a + 1u64, steps, length)))
+        let y = if x.dot(y0) < 0.0f32 && c.path == .Rotation { y0.neg() } else { y0 }
+        let v0 = pe_math.Vec4.from_array(k.value)
+        let v = if x.dot(v0) < 0.0f32 && c.path == .Rotation { v0.neg() } else { v0 }
+        let frac = at - a.to_f32()
+        if x.lerp(y, frac).sub(v).length() * lever > limit * 0.25f32 { return false }
+    }
+    true
+}
+
+priv struct ClipPlan {
+    draft: world.PackedDraft
+    exact: Vec<u64>
+    lever: Vec<f32>
+    limit: f32
+    fixed: Vec<u32>
+}
+
+@deterministic
+priv fn clip_plan_keep_still(mut draft: world.PackedDraft, rig: world.Rig, node: u64, path: world.RigPath, val: [f32; 4]) {
+    let r = clip_rest_val(rig, node, path)
+    if val[0u64] == r[0u64] && val[1u64] == r[1u64] && val[2u64] == r[2u64] && val[3u64] == r[3u64] {
+        draft.rest.push((node, path))
+    } else {
+        draft.still.push((node, path, val))
+    }
+}
+
+@deterministic
+priv fn clip_shape_errors(body: ClipBody, m: art.ModelFile, node: u64, moving: [u64], limit: f32) -> Vec<(u64, f32)> {
+    let rig = m.model.rig
+    let out = Vec.with_capacity<(u64, f32)>(moving.len())
+    for i in 0u64..moving.len() { out.push((moving[i], CLIP_WEIGHT_ERROR)) }
+    let rest_locals = Vec.with_capacity<world.BoneTrs>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() { rest_locals.push(rig.nodes[i].rest) }
+    let world_m = Vec.new<pe_math.Mat4>()
+    for pass in 0u64..2u64 {
+        if pass == 1u64 && m.model.detail is .None { break }
+        for pi in 0u64..m.model.pieces.len() {
+            let p = m.model.pieces[pi]
+            if p.node != .Some(node) { continue }
+            let span_opt = if pass == 0u64 { p.morph } else { p.detail_morph }
+            let .Some(span) = span_opt else { continue }
+            let stream = if pass == 0u64 { m.stream } else { m.detail }
+            let size: f32 = match p.skin {
+                .None => clip_mat4_scale(body.base)
+                .Some(si) => {
+                    if world_m.is_empty() { clip_chain(rig.nodes.view_of(), rest_locals.view_of(), body.base, mut world_m) }
+                    let sk = rig.skins[si]
+                    let mx: f32 = 0.0f32
+                    for j in 0u64..sk.joints.len() {
+                        mx = pe_math.f32_max(mx, clip_mat4_scale(world_m[sk.joints[j]].mul_mat4(sk.inverse[j])))
+                    }
+                    mx
+                }
+            }
+            let n_verts = span.vertices.to_u64()
+            let sum = Vec.filled<f32>(n_verts, 0.0f32)
+            let most = Vec.with_capacity<f32>(moving.len())
+            for mi in 0u64..moving.len() {
+                let t = moving[mi]
+                let lens = Vec.with_capacity<f32>(n_verts)
+                let mx: f32 = 0.0f32
+                for v in 0u64..n_verts {
+                    let dl = span.delta_at(stream, t, span.vertex + v.to_u32()).displacement(span.scales[t]).length() * size
+                    lens.push(dl)
+                    if dl > mx { mx = dl }
+                }
+                if mx > 0.0f32 {
+                    for v in 0u64..n_verts { sum[v] += lens[v] / mx }
+                }
+                most.push(mx)
+            }
+            let together: f32 = 1.0f32
+            for v in 0u64..n_verts { if sum[v] > together { together = sum[v] } }
+            for mi in 0u64..moving.len() {
+                if most[mi] > 0.0f32 {
+                    let lim = limit / together / most[mi]
+                    if lim < out[mi].1 { out[mi].1 = lim }
+                }
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn clip_plan_build(body: ClipBody, m: art.ModelFile, tracks: world.RigTracks, clip_idx: u64, error: f32) -> Option<ClipPlan> {
+    let rig = m.model.rig
+    let clip = rig.clips[clip_idx]
+    let lever = Vec.filled<f32>(rig.nodes.len(), 0.0f32)
+    let local = Vec.with_capacity<world.BoneTrs>(rig.nodes.len())
+    let world_m = Vec.with_capacity<pe_math.Mat4>(rig.nodes.len())
+    for k in 0u64..13u64 {
+        local.clear()
+        for ni in 0u64..rig.nodes.len() { local.push(rig.nodes[ni].rest) }
+        let t = clip.length * k.to_f32() / 12.0f32
+        for ci in 0u64..clip.channels.len() {
+            let c = clip.channels[ci]
+            if !(c.path is .Weights { .. }) {
+                clip_put_local(mut local, c.node, c.path, c.sample(tracks, t))
+            }
+        }
+        clip_chain(rig.nodes.view_of(), local.view_of(), body.base, mut world_m)
+        for ni in 0u64..rig.nodes.len() {
+            let from = world_m[ni].w_axis.truncate()
+            for bi in 0u64..body.below[ni].len() {
+                let n = body.below[ni][bi]
+                let cs = body.corners[n]
+                for ci in 0u64..8u64 {
+                    let dist = world_m[n].transform_point3(cs[ci]).sub(from).length()
+                    if dist > lever[ni] { lever[ni] = dist }
+                }
+            }
+        }
+    }
+    let weigh = |node: u64, path: world.RigPath| -> f32 {
+        match path {
+            .Rotation => 2.0f32 * lever[node]
+            .Scale => {
+                let sc = rig.nodes[node].rest.scale
+                let mn = pe_math.f32_min(std.f32.abs(sc[0u64]), pe_math.f32_min(std.f32.abs(sc[1u64]), std.f32.abs(sc[2u64])))
+                lever[node] / pe_math.f32_max(mn, 1e-3f32)
+            }
+            .Translation => match rig.nodes[node].parent { .Some(p) => clip_mat4_scale(world_m[p]), .None => clip_mat4_scale(body.base) }
+            .Weights { .. } => 1.0f32
+        }
+    }
+    let draft = world.PackedDraft.new(0u64)
+    let exact = Vec.new<u64>()
+    let moving = Vec.new<u64>()
+    for ci in 0u64..clip.channels.len() {
+        let c = clip.channels[ci]
+        let is_still = true
+        if c.curve != .Cubic {
+            let v0 = tracks.exact[c.first].value
+            for ki in 1u64..c.count {
+                if tracks.exact[c.first + ki].value != v0 { is_still = false; break }
+            }
+        } else if c.count > 1u64 {
+            let v0 = tracks.exact[c.first + 1u64].value
+            let z4: [f32; 4] = [0.0f32; 4]
+            for ki in 0u64..c.count {
+                let k0 = tracks.exact[c.first + ki * 3u64].value
+                let k1 = tracks.exact[c.first + ki * 3u64 + 1u64].value
+                let k2 = tracks.exact[c.first + ki * 3u64 + 2u64].value
+                if k1 != v0 || k0 != z4 || k2 != z4 { is_still = false; break }
+            }
+        }
+        if is_still {
+            clip_plan_keep_still(mut draft, rig, c.node, c.path, c.sample(tracks, 0.0f32))
+        } else if c.curve == .Linear && clip.length > 0.0f32 {
+            moving.push(ci)
+        } else {
+            exact.push(ci)
+        }
+    }
+    let choices = Vec.new<u64>()
+    for ri in 0u64..9u64 {
+        let n = CLIP_STD_RATES[ri] * clip.length
+        if std.f32.abs(n - std.f32.round(n)) < 0.02f32 && n > 0.5f32 && n < 8000000.0f32 {
+            choices.push(std.f32.round(n).to_u64())
+        }
+    }
+    // Count top 4 channel sample counts among moving channels.
+    let raw_counts = Vec.with_capacity<u64>(moving.len())
+    for mi in 0u64..moving.len() {
+        let cnt = clip.channels[moving[mi]].count
+        if cnt > 1u64 { raw_counts.push(cnt - 1u64) }
+    }
+    raw_counts.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    let freq = Vec.new<(u64, u64)>()
+    let fi: u64 = 0u64
+    while fi < raw_counts.len() {
+        let fj = fi + 1u64
+        while fj < raw_counts.len() && raw_counts[fj] == raw_counts[fi] { fj += 1u64 }
+        freq.push((fj - fi, raw_counts[fi]))
+        fi = fj
+    }
+    freq.sort_unstable_by({ a: (u64, u64), b: (u64, u64) =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) }
+    })
+    let take_f = art.min_u64(freq.len(), 4u64)
+    for i in 0u64..take_f { choices.push(freq[i].1) }
+    choices.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    let uniq_choices = Vec.new<u64>()
+    for i in 0u64..choices.len() {
+        if i == 0u64 || choices[i] != choices[i - 1u64] { uniq_choices.push(choices[i]) }
+    }
+    let best_total: u64 = std.u64.MAX
+    let best_steps: u64 = 0u64
+    let best_suits = Vec.filled<bool>(moving.len(), false)
+    for ci in 0u64..uniq_choices.len() {
+        let steps = uniq_choices[ci]
+        if steps == 0u64 { continue }
+        let total: u64 = 0u64
+        let suits = Vec.with_capacity<bool>(moving.len())
+        for mi in 0u64..moving.len() {
+            let c = clip.channels[moving[mi]]
+            let raw = c.count * art.VISUAL_KEY_BYTES
+            let lv = weigh(c.node, c.path)
+            let eb = clip_est_bytes(steps)
+            let fit = eb < raw && clip_channel_fits(c, tracks, steps, clip.length, lv, error)
+            total += if fit { eb } else { raw }
+            suits.push(fit)
+        }
+        if total < best_total {
+            best_total = total
+            best_steps = steps
+            best_suits = move suits
+        }
+    }
+    draft.steps = best_steps
+    for mi in 0u64..moving.len() {
+        let ci = moving[mi]
+        let c = clip.channels[ci]
+        if !best_suits[mi] {
+            exact.push(ci)
+            continue
+        }
+        let samples = Vec.with_capacity<[f32; 4]>(best_steps + 1u64)
+        for k in 0u64..(best_steps + 1u64) {
+            samples.push(c.sample(tracks, clip_grid(k, best_steps, clip.length)))
+        }
+        if !(c.path is .Weights { .. }) {
+            let mid = samples[best_steps / 2u64]
+            let mid_v = pe_math.Vec4.from_array(mid)
+            let max_d: f32 = 0.0f32
+            for k in 0u64..samples.len() {
+                let d = pe_math.Vec4.from_array(samples[k]).sub(mid_v).length()
+                if d > max_d { max_d = d }
+            }
+            if max_d * weigh(c.node, c.path) <= error * 0.1f32 {
+                clip_plan_keep_still(mut draft, rig, c.node, c.path, mid)
+                continue
+            }
+        }
+        draft.moving.push(world.MovingTrack.new(c.node, c.path, move samples))
+    }
+    exact.sort_unstable_by({ a: u64, b: u64 => a.cmp(b) })
+    draft.sort()
+    // Settle blend-shape tracks directly
+    let limit = error
+    let shape_nodes = Vec.new<u64>()
+    for i in 0u64..draft.moving.len() {
+        if draft.moving[i].path is .Weights { .. } {
+            let nd = draft.moving[i].node
+            let has = false
+            for j in 0u64..shape_nodes.len() { if shape_nodes[j] == nd { has = true; break } }
+            if !has { shape_nodes.push(nd) }
+        }
+    }
+    let fixed = Vec.filled<u32>(draft.moving.len(), 0u32)
+    if !shape_nodes.is_empty() {
+        limit = error * (1.0f32 - CLIP_SHAPES_SHARE)
+        for sni in 0u64..shape_nodes.len() {
+            let nd = shape_nodes[sni]
+            let n_targets: u64 = 0u64
+            for mi in 0u64..rig.morphs.len() { if rig.morphs[mi].node == nd { n_targets = rig.morphs[mi].targets.len(); break } }
+            let target_ids = Vec.new<u64>()
+            for i in 0u64..draft.moving.len() {
+                if draft.moving[i].node == nd {
+                    if draft.moving[i].path is .Weights { first } {
+                        for k in 0u64..4u64 {
+                            let tid = first.to_u64() + k
+                            if tid < n_targets { target_ids.push(tid) }
+                        }
+                    }
+                }
+            }
+            let errs = clip_shape_errors(body, m, nd, target_ids.view_of(), error * CLIP_SHAPES_SHARE)
+            for i in 0u64..draft.moving.len() {
+                if draft.moving[i].node != nd { continue }
+                if draft.moving[i].path is .Weights { first } {
+                    let bits: u32 = 0u32
+                    for k in 0u64..4u64 {
+                        let tid = first.to_u64() + k
+                        let tol: Option<f32> = .None
+                        for ei in 0u64..errs.len() { if errs[ei].0 == tid { tol = .Some(errs[ei].1); break } }
+                        if tol is .Some(e) {
+                            let lo: f32 = std.f32.MAX; let hi: f32 = -std.f32.MAX
+                            for si in 0u64..draft.moving[i].samples.len() {
+                                let sv = draft.moving[i].samples[si][k]
+                                if sv < lo { lo = sv }; if sv > hi { hi = sv }
+                            }
+                            let steps_need = (hi - lo) / (2.0f32 * e) + 1.0f32
+                            let b = std.f32.ceil(std.f32.ln(pe_math.f32_max(steps_need, 1.0f32)) / 0.69314718f32).to_u32()
+                            if b > bits { bits = b }
+                        }
+                    }
+                    fixed[i] = art.min_u32(bits, world.PACKED_MOST_BITS)
+                }
+            }
+        }
+    }
+    let fits = draft.rest.len() < 65536u64 && draft.still.len() < 65536u64 && draft.moving.len() < 65536u64
+    if !fits || exact.len() >= clip.channels.len() { return .None }
+    .Some(ClipPlan { draft: move draft, exact: move exact, lever: move lever, limit, fixed: move fixed })
+}
+
+@deterministic
+priv fn clip_plan_solve_segment(plan: ClipPlan, body: ClipBody, rig: world.Rig, tracks: world.RigTracks, seg: u64, limit: f32) -> Vec<u32> {
+    let clip: view world.RigClip = rig.clips[0u64]
+    let (r_from, r_end) = plan.draft.range(seg)
+    let n_frames = r_end - r_from
+    let n_nodes = rig.nodes.len()
+    let n_mov = plan.draft.moving.len()
+    let exact_world = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+    let local = Vec.with_capacity<Vec<world.BoneTrs>>(n_frames)
+    for k in r_from..r_end {
+        let pose = Vec.with_capacity<world.BoneTrs>(n_nodes)
+        for ni in 0u64..n_nodes { pose.push(rig.nodes[ni].rest) }
+        let t = clip_grid(k, plan.draft.steps, clip.length)
+        for ci in 0u64..clip.channels.len() {
+            let c = clip.channels[ci]
+            if !(c.path is .Weights { .. }) {
+                clip_put_local(mut pose, c.node, c.path, c.sample(tracks, t))
+            }
+        }
+        let wm = Vec.with_capacity<pe_math.Mat4>(n_nodes)
+        clip_chain(rig.nodes.view_of(), pose.view_of(), body.base, mut wm)
+        exact_world.push(move wm)
+        for si in 0u64..plan.draft.still.len() {
+            let st = plan.draft.still[si]
+            clip_put_local(mut pose, st.0, st.1, st.2)
+        }
+        local.push(move pose)
+    }
+    let joints = Vec.new<u64>()
+    for t in 0u64..n_mov {
+        if !(plan.draft.moving[t].path is .Weights { .. }) { joints.push(t) }
+    }
+    let counts = Vec.with_capacity<u32>(n_mov)
+    for t in 0u64..n_mov { counts.push(plan.fixed[t]) }
+    if joints.is_empty() { return counts }
+    let span = Vec.with_capacity<f32>(n_mov)
+    for t in 0u64..n_mov {
+        let max_s: f32 = 0.0f32
+        for c in 0u64..3u64 {
+            let lo: f32 = std.f32.MAX; let hi: f32 = -std.f32.MAX
+            for k in r_from..r_end {
+                let v = plan.draft.moving[t].samples[k][c]
+                if v < lo { lo = v }; if v > hi { hi = v }
+            }
+            if hi - lo > max_s { max_s = hi - lo }
+        }
+        span.push(max_s)
+    }
+    let world_cur = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+    for _ in 0u64..n_frames { world_cur.push(Vec.with_capacity<pe_math.Mat4>(n_nodes)) }
+    let share = Vec.filled<f32>(n_mov, limit * 0.5f32)
+    let has_best = false
+    let best_sum: u32 = std.u32.MAX
+    let best_counts = Vec.filled<u32>(n_mov, 0u32)
+    for round in 0u64..14u64 {
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let reach = match plan.draft.moving[t].path {
+                .Rotation => 2.0f32 * plan.lever[plan.draft.moving[t].node]
+                .Scale => plan.lever[plan.draft.moving[t].node]
+                _ => 1.0f32
+            }
+            let steps_n = span[t] * pe_math.f32_max(reach, 1e-4f32) / share[t]
+            counts[t] = if steps_n <= 1.0f32 {
+                0u32
+            } else {
+                art.min_u32(std.f32.ceil(std.f32.ln(steps_n + 1.0f32) / 0.69314718f32).to_u32(), world.PACKED_MOST_BITS)
+            }
+        }
+        // Evaluate counts
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t])
+            for f in 0u64..n_frames {
+                clip_put_local(mut local[f], plan.draft.moving[t].node, plan.draft.moving[t].path, q.values[f])
+            }
+        }
+        let worst = Vec.filled<f32>(n_nodes, 0.0f32)
+        let all_ok = true
+        for f in 0u64..n_frames {
+            clip_chain(rig.nodes.view_of(), local[f].view_of(), body.base, mut world_cur[f])
+            for ni in 0u64..n_nodes {
+                let d = body.off(ni, world_cur[f][ni], exact_world[f][ni])
+                if d > worst[ni] { worst[ni] = d }
+                if d > limit { all_ok = false }
+            }
+        }
+        let sum: u32 = 0u32
+        for ji in 0u64..joints.len() { sum += counts[joints[ji]] }
+        if all_ok && (!has_best || sum < best_sum) {
+            has_best = true
+            best_sum = sum
+            for i in 0u64..n_mov { best_counts[i] = counts[i] }
+        }
+        if round >= 8u64 && has_best { break }
+        for ji in 0u64..joints.len() {
+            let t = joints[ji]
+            let nd = plan.draft.moving[t].node
+            let most: f32 = 1e-9f32
+            for bi in 0u64..body.below[nd].len() {
+                let w = worst[body.below[nd][bi]]
+                if w > most { most = w }
+            }
+            share[t] = share[t] * pe_math.f32_clamp(limit * 0.9f32 / most, 0.5f32, 1.4f32)
+        }
+    }
+    if !has_best {
+        for ji in 0u64..joints.len() { counts[joints[ji]] = world.PACKED_MOST_BITS }
+        return counts
+    }
+    for i in 0u64..n_mov { counts[i] = best_counts[i] }
+    // Re-evaluate best counts into `local` and `world_cur`, then trim single bits leaf-first.
+    for ji in 0u64..joints.len() {
+        let t = joints[ji]
+        let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t])
+        for f in 0u64..n_frames {
+            clip_put_local(mut local[f], plan.draft.moving[t].node, plan.draft.moving[t].path, q.values[f])
+        }
+    }
+    for f in 0u64..n_frames {
+        clip_chain(rig.nodes.view_of(), local[f].view_of(), body.base, mut world_cur[f])
+    }
+    joints.sort_by({ a: u64, b: u64 =>
+        body.below[plan.draft.moving[a].node].len().cmp(body.below[plan.draft.moving[b].node].len())
+    })
+    for ji in 0u64..joints.len() {
+        let t = joints[ji]
+        let nd = plan.draft.moving[t].node
+        let path = plan.draft.moving[t].path
+        let below = body.below[nd].view_of()
+        while counts[t] > 0u32 {
+            let q = plan.draft.moving[t].quantize(r_from, r_end, counts[t] - 1u32)
+            let before = Vec.with_capacity<world.BoneTrs>(n_frames)
+            let kept = Vec.with_capacity<Vec<pe_math.Mat4>>(n_frames)
+            for f in 0u64..n_frames {
+                before.push(local[f][nd])
+                let row = Vec.with_capacity<pe_math.Mat4>(below.len())
+                for bi in 0u64..below.len() { row.push(world_cur[f][below[bi]]) }
+                kept.push(move row)
+            }
+            let holds = true
+            for f in 0u64..n_frames {
+                clip_put_local(mut local[f], nd, path, q.values[f])
+                for bi in 0u64..below.len() {
+                    let n = below[bi]
+                    let own = rig.nodes[n].matrix ?? local[f][n].to_mat4()
+                    let pm = match rig.nodes[n].parent { .Some(p) => world_cur[f][p], .None => body.base }
+                    world_cur[f][n] = pm.mul_mat4(own)
+                    if body.off(n, world_cur[f][n], exact_world[f][n]) > limit {
+                        holds = false
+                        break
+                    }
+                }
+                if !holds { break }
+            }
+            if holds {
+                counts[t] -= 1u32
+            } else {
+                for f in 0u64..n_frames {
+                    local[f][nd] = before[f]
+                    for bi in 0u64..below.len() { world_cur[f][below[bi]] = kept[f][bi] }
+                }
+                break
+            }
+        }
+    }
+    counts
+}
+
+/// A rig that knows one clip only, with these curves. Names do not matter here, and neither do skins.
+@deterministic
+priv fn clip_alone(rig: world.Rig, clip_idx: u64, move channels: Vec<world.RigChannel>, words_len: u64) -> world.Rig {
+    let nodes = Vec.with_capacity<world.RigNode>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() {
+        let n: view world.RigNode = rig.nodes[i]
+        nodes.push(world.RigNode { name: "", parent: n.parent, rest: n.rest, matrix: n.matrix })
+    }
+    let morphs = Vec.with_capacity<world.MorphRow>(rig.morphs.len())
+    for i in 0u64..rig.morphs.len() {
+        let row: view world.MorphRow = rig.morphs[i]
+        let ts = Vec.with_capacity<world.MorphTarget>(row.targets.len())
+        for j in 0u64..row.targets.len() {
+            let tg: view world.MorphTarget = row.targets[j]
+            ts.push(world.MorphTarget { name: "", weight: tg.weight, wrinkle: tg.wrinkle })
+        }
+        morphs.push(world.MorphRow { node: row.node, targets: move ts })
+    }
+    world.Rig {
+        nodes: move nodes
+        skins: []
+        clips: [world.RigClip { name: "", length: rig.clips[clip_idx].length, channels: move channels }]
+        packed: if words_len == 0u64 { [] } else { [[0u32, words_len.to_u32()]] }
+        morphs: move morphs
+    }
+}
+
+/// The keys of one clip in a table of their own, and its curves with their places in there. All that
+/// is measured on the clip reads these, so that a model with many clips costs no more per clip.
+priv fn clip_own_keys(clip: world.RigClip, tracks: world.RigTracks) -> (Vec<world.RigChannel>, world.RigTracks) {
+    let channels = Vec.with_capacity<world.RigChannel>(clip.channels.len())
+    let exact = Vec.new<world.RigKey>()
+    for i in 0u64..clip.channels.len() {
+        let c = clip.channels[i]
+        let n = clip_channel_records(c)
+        let first = exact.len()
+        for k in c.first..c.first + n { exact.push(tracks.exact[k]) }
+        c.first = first
+        channels.push(c)
+    }
+    (move channels, world.RigTracks { exact: move exact, packed: [] })
+}
+
+/// The largest error of a segment. `own` is the clip as it was, `trial` as it would be. Both read
+/// `tracks`: the exact curves its keys, the others its packed words, and `own` has none of those.
+@deterministic
+priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTracks, plan: ClipPlan, trial: world.Rig, seg: u64) -> f32 {
+    let clip: view world.RigClip = own.clips[0u64]
+    let times = Vec.new<f32>()
+    if plan.draft.segments() == 0u64 {
+        for k in 0u64..13u64 { times.push(clip.length * k.to_f32() / 12.0f32) }
+    } else {
+        let (r_from, r_end) = plan.draft.range(seg)
+        let half = 0.5f32 / plan.draft.steps.to_f32() * clip.length
+        for k in r_from..r_end {
+            let t0 = clip_grid(k, plan.draft.steps, clip.length)
+            times.push(t0)
+            if k + 1u64 < r_end { times.push(t0 + half) }
+        }
+        let from_t = times[0u64]
+        let to_t = times[times.len() - 1u64]
+        for ci in 0u64..clip.channels.len() {
+            let c = clip.channels[ci]
+            if c.curve != .Linear { continue }
+            for ki in 0u64..c.count {
+                let kt = tracks.exact[c.first + ki].time
+                if kt >= from_t && kt <= to_t { times.push(kt) }
+            }
+        }
+        times.sort_unstable_by({ a: f32, b: f32 => f32_total_ord(a, b) })
+        let dedup = Vec.with_capacity<f32>(times.len())
+        for i in 0u64..times.len() {
+            if dedup.is_empty() || times[i] - dedup[dedup.len() - 1u64] >= half * 0.04f32 {
+                dedup.push(times[i])
+            }
+        }
+        times = move dedup
+    }
+    let pose_a = world.RigPose.none()
+    let pose_b = world.RigPose.none()
+    let worst: f32 = 0.0f32
+    for ti in 0u64..times.len() {
+        let t = times[ti]
+        pose_a.turn_to(own, tracks, .Some(0u64), t, false)
+        pose_b.turn_to(trial, tracks, .Some(0u64), t, false)
+        for ni in 0u64..pose_a.nodes.len() {
+            let d = body.off(ni, body.base.mul_mat4(pose_a.nodes[ni]), body.base.mul_mat4(pose_b.nodes[ni]))
+            if d > worst { worst = d }
+        }
+        for mi in 0u64..pose_a.weights.len() {
+            for wi in 0u64..pose_a.weights[mi].len() {
+                if std.f32.abs(pose_a.weights[mi][wi] - pose_b.weights[mi][wi]) > CLIP_WEIGHT_ERROR * 1.5f32 {
+                    return std.f32.MAX
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// A clip that got smaller: the curves that stay exact, the packed words of the others, and the largest
+/// error at the skin.
+priv struct PackedClip {
+    exact: Vec<u64>
+    words: Vec<u32>
+    error: f32
+}
+
+/// Packs one clip, or leaves it when that saves nothing or strays too far.
+priv fn clip_packed(m: art.ModelFile, body: ClipBody, all: world.RigTracks, prec: ClipPrecisionSpec, ci: u64) -> Option<PackedClip> {
+    let rig: view world.Rig = m.model.rig
+    let clip: view world.RigClip = rig.clips[ci]
+    for ei in 0u64..prec.exact.len() { if prec.exact[ei] == clip.name { return .None } }
+    let .Some(plan) = clip_plan_build(body, m, all, ci, prec.error) else { return .None }
+    let (channels, tracks) = clip_own_keys(clip, all)
+    let kept = [channels[i] for i in plan.exact]
+    let own = clip_alone(rig, ci, move channels, 0u64)
+    let n_seg = plan.draft.segments()
+    let n_mov = plan.draft.moving.len()
+    let counts = Vec.filled<u32>(n_seg * n_mov, 0u32)
+    let checks = art.max_u64(n_seg, 1u64)
+    let shares = Vec.filled<f32>(checks, 0.97f32)
+    let dirty = Vec.filled<bool>(checks, true)
+    for _ in 0u64..5u64 {
+        for s in 0u64..n_seg {
+            if !dirty[s] { continue }
+            let bits = clip_plan_solve_segment(plan, body, own, tracks, s, plan.limit * shares[s])
+            for k in 0u64..n_mov { counts[s * n_mov + k] = bits[k] }
+        }
+        tracks.packed = plan.draft.write(counts.view_of())
+        let trial = clip_alone(rig, ci, kept.clone(), tracks.packed.len())
+        let over = false
+        let most: f32 = 0.0f32
+        for s in 0u64..checks {
+            let w = clip_measure_segment(body, own, tracks, plan, trial, s)
+            dirty[s] = w > plan.limit
+            if w > most { most = w }
+            if dirty[s] {
+                over = true
+                shares[s] = shares[s] * pe_math.f32_clamp(plan.limit / w, 0.5f32, 0.97f32)
+            }
+        }
+        if !over {
+            let before: u64 = 0u64
+            for k in 0u64..clip.channels.len() { before += clip_channel_records(clip.channels[k]) }
+            let left: u64 = 0u64
+            for c in kept { left += clip_channel_records(c) }
+            if tracks.packed.len() * 4u64 + left * art.VISUAL_KEY_BYTES >= before * art.VISUAL_KEY_BYTES { return .None }
+            return .Some(PackedClip { exact: plan.exact.clone(), words: std.mem.take(mut tracks.packed), error: most })
+        }
+        if n_seg == 0u64 { break }
+    }
+    .None
+}
+
+/// Replaces exact animation clip keys with bit-packed `world.PackedDraft` blocks wherever smaller
+/// and strictly within `prec.error` metres at the skin (`visual/clips.rs::Imported::pack_clips`).
+pub fn pack_model_clips(mut m: art.ModelFile, prec: ClipPrecisionSpec) -> Result<ClipPackReport, art.ArtError> {
+    let before = m.stream.keys.len() * art.VISUAL_KEY_BYTES + m.stream.packed.len() * 4u64
+    let report = ClipPackReport {
+        clips: m.model.rig.clips.len()
+        packed_clips: 0u64
+        bytes_before: before
+        bytes: before
+        error: 0.0f32
+    }
+    if !(prec.error > 0.0f32) || m.stream.keys.is_empty() || !m.model.rig.packed.is_empty() {
+        return .Ok(report)
+    }
+    prec.check(m.model.rig)?
+    let tracks = world.RigTracks { exact: m.stream.keys.clone(), packed: [] }
+    let body = ClipBody.build(m)
+    let n_clips = m.model.rig.clips.len()
+    let done_clips = Vec.with_capacity<Option<PackedClip>>(n_clips)
+    for _ in 0u64..n_clips { done_clips.push(.None) }
+    if n_clips > 0u64 {
+        // Every clip stands alone. Within the work of another part they follow one after the other.
+        let file: view art.ModelFile = m
+        std.sync.SimPool.par_chunks_mut<Option<PackedClip>>(mut done_clips.items.slice_mut(0u64, n_clips), 1u64, |ci: u64, mut slot: [Option<PackedClip>]| {
+            slot[0u64] = clip_packed(file, body, tracks, prec, ci)
+        })
+    }
+    let worst_err: f32 = 0.0f32
+    for ci in 0u64..n_clips { if done_clips[ci] is .Some(c) && c.error > worst_err { worst_err = c.error } }
+    let any_packed = false
+    for ci in 0u64..n_clips { if done_clips[ci] is .Some(_) { any_packed = true; break } }
+    if !any_packed { return .Ok(report) }
+    let old_keys = std.mem.take(mut m.stream.keys)
+    for ci in 0u64..n_clips {
+        let span: [u32; 2] = [0u32, 0u32]
+        let done: view Option<PackedClip> = done_clips[ci]
+        if done is .Some(packed) {
+            let kept: view Vec<u64> = packed.exact
+            let words: view Vec<u32> = packed.words
+            let new_chs = Vec.with_capacity<world.RigChannel>(kept.len())
+            for k in 0u64..kept.len() { new_chs.push(m.model.rig.clips[ci].channels[kept[k]]) }
+            m.model.rig.clips[ci].channels = move new_chs
+            span = [m.stream.packed.len().to_u32(), words.len().to_u32()]
+            for k in 0u64..words.len() { m.stream.packed.push(words[k]) }
+            report.packed_clips += 1u64
+        }
+        m.model.rig.packed.push(span)
+        for k in 0u64..m.model.rig.clips[ci].channels.len() {
+            let c = m.model.rig.clips[ci].channels[k]
+            let n_rec = clip_channel_records(c)
+            let old_first = c.first
+            m.model.rig.clips[ci].channels[k].first = m.stream.keys.len()
+            for r in 0u64..n_rec { m.stream.keys.push(old_keys[old_first + r]) }
+        }
+    }
+    if m.model.rig.fault(m.stream.keys.view_of(), m.stream.packed.view_of()) is .Some(why) {
+        return .Err(.InvalidData(why))
+    }
+    report.bytes = m.stream.keys.len() * art.VISUAL_KEY_BYTES + m.stream.packed.len() * 4u64
+    report.error = worst_err
+    .Ok(report)
+}

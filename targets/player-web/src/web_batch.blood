@@ -14,8 +14,7 @@ struct WebTickBatch {
 }
 
 fn WebGameSession.batchable(g: WebGameSession) -> bool {
-    !g.linked.is_empty() && !g.wasm_bridge.attached && g.run.state.result is .None &&
-        g.run.state.play.runtime.levels is .None && g.run.interventions.is_empty() &&
+    !g.linked.is_empty() && !g.wasm_bridge.attached && g.level_flags() == 0u32 && g.run.interventions.is_empty() &&
         g.run.applied_programs == g.run.program_epochs.len() && !g.run.profile.enabled
 }
 
@@ -26,7 +25,14 @@ pub fn pe_batch_run(mail: u64) -> u32 {
     if batch.started || batch.game.is_empty() { return 0 }
     batch.started = true
     let gl = batch.game[0].view_of_mut()
-    batch.accepted = gl[0].advance(batch.count) is .Ok(_)
+    // A control can request a level change inside this batch. Stop on the
+    // request and let the owner load and activate the next level. The clock
+    // only debits the steps that actually advanced this session.
+    batch.accepted = if gl[0].run.state.play.runtime.levels is .Some(_) {
+        gl[0].advance_levels_profiled(batch.count) is .Ok(_)
+    } else {
+        gl[0].advance(batch.count) is .Ok(_)
+    }
     batch.finished = true
     gl[0].run.state.tick - batch.first
 }

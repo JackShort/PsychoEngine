@@ -167,6 +167,23 @@ pub struct Playback {
 }
 
 pub fn Playback.open(text:str) -> Result<Playback,str> {
+    Playback.open_with_provider(text, .None)
+}
+
+pub fn Playback.open_with_libs(text:str, raw_libs: pe_codec.SortedMap<std.json.Value>) -> Result<Playback,str> {
+    playback_open_impl(text, raw_libs, .None, true)
+}
+
+pub fn Playback.open_with_provider(text:str, provider: Option<pe_plugin.DspLibraryProvider>) -> Result<Playback,str> {
+    playback_open_impl(text, pe_codec.SortedMap.new<std.json.Value>(), provider, false)
+}
+
+priv fn playback_open_impl(
+    text:str,
+    raw_libs: pe_codec.SortedMap<std.json.Value>,
+    provider: Option<pe_plugin.DspLibraryProvider>,
+    use_libs: bool,
+) -> Result<Playback,str> {
     let options=std.json.Value.parse(text) catch {std.json.Bad {..} => return .Err("Invalid sound player options")}
     let rate=io_cap(options,"rate",48000u64)
     if rate<8000u64 || rate>192000u64 {return .Err("Invalid device sample rate")}
@@ -197,7 +214,11 @@ pub fn Playback.open(text:str) -> Result<Playback,str> {
             if !is_sound_name(name) {return .Err("Invalid audio asset identity")}
         }
     }
-    let plan=SoundPlan.read(encoded)?
+    let plan = if use_libs {
+        SoundPlan.read_with_libs(encoded, raw_libs)?
+    } else {
+        SoundPlan.read_with_provider(encoded, provider)?
+    }
     let film:Option<FilmTrack> = .None
     if !(take is .Null) {
         film=.Some(FilmTrack.read(take,plan,rate)?)
@@ -218,7 +239,11 @@ pub fn Playback.open(text:str) -> Result<Playback,str> {
     }
     let graph:Option<GraphBank> = .None
     if !plan.graph_plans.is_empty() {
-        let bank=GraphBank.compile(encoded)?
+        let bank = if use_libs {
+            GraphBank.compile_with_libs(encoded, raw_libs)?
+        } else {
+            GraphBank.compile_with_provider(encoded, provider)?
+        }
         let budgets=sound_part(options,"budgets")
         if !(budgets is .Null) {bank.limit_samples(budgets.encode())?}
         let b=bank.limits
@@ -383,15 +408,27 @@ pub fn Playback.packet_size(mut s:Playback,queued:u32,missed:u32) -> u32 {
 }
 
 pub fn Playback.render(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
-    s.device_packet(frames,mut output,false)
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    s.device_packet_with_voice(frames,mut output,false,mut no_voice)
+}
+
+/// Renders stereo audio together with an active `pe_plugin.ExternalVoiceBus` (zero allocs!).
+pub fn Playback.render_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],mut voice:V) -> Result<(),str> {
+    s.device_packet_with_voice(frames,mut output,false,mut voice)
 }
 
 /// The master output and one post-fader dry stereo pair per game bus.
 pub fn Playback.render_tap(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
-    s.device_packet(frames,mut output,true)
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    s.device_packet_with_voice(frames,mut output,true,mut no_voice)
 }
 
-priv fn Playback.device_packet(mut s:Playback,frames:u32,mut output:[f32],taps:bool) -> Result<(),str> {
+/// The master output and dry bus taps together with an active `pe_plugin.ExternalVoiceBus`.
+pub fn Playback.render_tap_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],mut voice:V) -> Result<(),str> {
+    s.device_packet_with_voice(frames,mut output,true,mut voice)
+}
+
+priv fn Playback.device_packet_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],taps:bool,mut voice:V) -> Result<(),str> {
     if !s.started {return .Err("Sound player is not ready")}
     if s.clip is .Some(_) {return .Err("Game capture requires a replay tick")}
     let channels=if taps {12u64} else {2u64}
@@ -406,7 +443,7 @@ priv fn Playback.device_packet(mut s:Playback,frames:u32,mut output:[f32],taps:b
         } else if s.paused is .Some(_) {
             for i in 0u64..output.len() {output[i]=0.0f32}
         } else {
-            s.mixer.packet(mut output,channels,taps,mut s.guest.view_of_mut())
+            s.mixer.packet_with_voice(mut output,channels,taps,mut s.guest.view_of_mut(),mut voice)
         }
         s.delivered+=frames.to_u64()
     }

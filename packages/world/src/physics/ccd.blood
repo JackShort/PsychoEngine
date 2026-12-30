@@ -285,11 +285,58 @@ priv fn shape_is_curved(shape: Shape) -> bool {
 }
 
 @deterministic
+priv fn cast_piece_curved(built: Built, piece: u64) -> bool {
+    match built {
+        .Hulls { set } => set.hulls[piece].curve is .Some(_)
+        _ => false
+    }
+}
+
+/// Certify a miss without changing any advancement sample on a hit.
+/// Hold the separating normal fixed until the current earliest impact.
+/// Each projected point is bounded by its endpoint chord plus
+/// |n x spin| * |spin| * radius * dt^2 * u(1-u)/2, for u in [0, 1].
+/// Taking the maximum over the points preserves this upper bound, even
+/// when a box corner or cylinder rim changes support during the turn.
+@deterministic
+priv fn swept_plane_clear(
+    sa: Shape, ba: Built, ia: u64, a: BodyMotion, qa: pe_math.DQuat,
+    sb: Shape, bb: Built, ib: u64, b: BodyMotion, qb: pe_math.DQuat,
+    t: f64, limit: f64, c: Contact,
+) -> bool {
+    if c.gap <= 2.0 * CAST_EPS { return false }
+    let span = limit - t
+    let close = c.n.dot(b.travel.sub(a.travel)) * span
+    let curvature = 0.0
+    if !dvec3_is_zero(a.spin) {
+        let (_, qa1) = a.at(limit)
+        let d = c.n.neg()
+        close += motion_extent(sa, ba, ia, a, qa1, d) - motion_extent(sa, ba, ia, a, qa, d)
+        curvature += a.spin.cross(d).length() * a.spin.length() * motion_radius(sa, ba, ia, a)
+    }
+    if !dvec3_is_zero(b.spin) {
+        let (_, qb1) = b.at(limit)
+        close += motion_extent(sb, bb, ib, b, qb1, c.n) - motion_extent(sb, bb, ib, b, qb, c.n)
+        curvature += b.spin.cross(c.n).length() * b.spin.length() * motion_radius(sb, bb, ib, b)
+    }
+    let bow = 0.5 * curvature * span * span
+    let peak = if close <= -bow {
+        0.0
+    } else if close >= bow {
+        close
+    } else {
+        let slope = close + bow
+        slope * slope / (4.0 * bow)
+    }
+    peak < c.gap - 2.0 * CAST_EPS
+}
+
+@deterministic
 priv fn cast_moving_convex(
     sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
     tri: Option<[pe_math.DVec3; 3]>,
-    solved: bool = false,
+    solved: bool = false, limit: f64 = 1.0,
 ) -> Option<CastHit> {
     let relative = a.travel.sub(b.travel)
     let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
@@ -301,12 +348,30 @@ priv fn cast_moving_convex(
         && !shape_is_curved(sa) && !shape_is_curved(sb)
     let iterations = if rotating_solid { 128u64 } else { 48u64 }
     for iter in 0u64..iterations {
+        if fraction > limit { return .None }
         let (pat, qat) = a.at(fraction)
         let c = match tri {
             .Some(verts) => piece_vs_tri_separation(sa, ba, pa_idx, pat, qat, verts)
             .None => {
                 let (pbt, qbt) = b.at(fraction)
-                piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt)
+                let candidate = if iter == 0u64 && (ba is .Hulls { .. } || bb is .Hulls { .. }) {
+                    // Any one support plane closes by at most this much.
+                    let reach = (relative.length() + spin_a + spin_b) * limit
+                    let .Some(start) = first_piece_separation(
+                        sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt, reach,
+                    ) else { return .None }
+                    start
+                } else {
+                    piece_separation(sa, ba, pa_idx, pat, qat, sb, bb, pb_idx, pbt, qbt)
+                }
+                // Restrict the extra test to rotating curved pieces.
+                // For grazing sweeps the normal may improve as we advance.
+                if (spin_a > 0.0 || spin_b > 0.0) && (iter == 0u64 || iter % 8u64 == 3u64)
+                    && (cast_piece_curved(ba, pa_idx) || cast_piece_curved(bb, pb_idx))
+                    && swept_plane_clear(sa, ba, pa_idx, a, qat, sb, bb, pb_idx, b, qbt, fraction, limit, candidate) {
+                    return .None
+                }
+                candidate
             }
         }
         // After a grazing impact the free rotation of an asymmetric body
@@ -510,7 +575,7 @@ priv fn cast_moving_mesh(
 priv fn cast_moving_one(
     sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
-    solved: bool,
+    solved: bool, limit: f64,
 ) -> Option<CastHit> {
     if sa is .Mesh { vertices, triangles } {
         if sb is .Mesh { .. } { return .None }
@@ -525,7 +590,7 @@ priv fn cast_moving_one(
         }
         return .None
     }
-    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved) {
+    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit) {
         .Some(h) => if h.fraction > 1.0e-10 { .Some(h) } else { .None }
         .None => .None
     }
@@ -536,7 +601,7 @@ priv fn cast_moving_in(
     sa: Shape, ba: Built, a: BodyMotion,
     sb: Shape, bb: Built, b: BodyMotion,
     plane: Option<Plane>,
-    solved: Option<Feature>,
+    solved: Option<Feature>, limit: f64,
 ) -> Option<CastHit> {
     if plane is .Some(pl) {
         return match planar_cast(sa, a.p, a.q, a.travel, a.spin, a.center, sb, b.p, b.q, b.travel, b.spin, b.center, pl) {
@@ -547,7 +612,7 @@ priv fn cast_moving_in(
     let parts_a = ba.has_parts()
     let parts_b = bb.has_parts()
     if !parts_a && !parts_b {
-        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_))
+        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit)
     }
     let na = ba.pieces()
     let nb = bb.pieces()
@@ -559,7 +624,7 @@ priv fn cast_moving_in(
         for j in 0u64..nb {
             if !ab.intersects(b_boxes[j]) { continue }
             let same = solved is .Some(f) && (!parts_a || f.part_a == i.to_u32()) && (!parts_b || f.part == j.to_u32())
-            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same) is .Some(h) {
+            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, limit) is .Some(h) {
                 let hit = h
                 if parts_b { hit.feature.part = j.to_u32() }
                 if parts_a { hit.feature.part_a = i.to_u32() }
@@ -914,7 +979,7 @@ priv fn ccd_lookup(
 }
 
 @deterministic
-priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, dt: f64, plane: Option<Plane>, solved: Option<Feature> = .None) -> Option<CastHit> {
+priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, dt: f64, plane: Option<Plane>, solved: Option<Feature> = .None, limit: f64 = 1.0) -> Option<CastHit> {
     let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
     let ab: view Body = ae.body.view()
     let abt: view Built = ae.built.view()
@@ -924,7 +989,7 @@ priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terr
     let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
     let bb: view Body = be.body.view()
     let bbt: view Built = be.built.view()
-    cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved)
+    cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved, limit)
 }
 
 @deterministic
@@ -1404,7 +1469,10 @@ priv fn advance_island(
                             break
                         }
                     }
-                    let .Some(hit) = ccd_cast_pair(entries, a, b, is_terrain, terrain, left, config.plane, solved) else { continue }
+                    // Later hits cannot affect the island. Include the same
+                    // tie interval used for sensors and escalation below.
+                    let limit = pe_math.f64_min(1.0, local_fraction + 1.0e-10)
+                    let .Some(hit) = ccd_cast_pair(entries, a, b, is_terrain, terrain, left, config.plane, solved, limit) else { continue }
                     if hit.fraction <= 1.0e-10 { continue }
                     let sensor = a.sensor || b.sensor
                     let passthrough = sensor || (!a.is_dynamic() && !b.is_dynamic())

@@ -1,0 +1,223 @@
+/// Determinism and multi-core worker-budget regression tests for intra-piece `SimPool` cluster
+/// construction (`build_cluster_draft_on`, `cluster_outer_arrange`, and `ClusterDraftBatch.build`).
+/// Verifies that 1-thread serial output is 100% byte-identical to 2T, 4T, 8T, and full-core output
+/// across closed meshes, open-rim sheets, alpha-cutouts, skinned solid parts, single-root meshes,
+/// and multi-model incremental `COLD` / `MOD0` cooks.
+namespace art_cook
+
+/// Closed displaced 3D torus of `nu * nv * 2` triangles (`has_rim == false`, full outer visibility culling).
+priv fn cp_make_torus(nu: u32, nv: u32, amp: f32, freq: f32) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let cols = nu.to_u64() + 1u64
+    let rows = nv.to_u64() + 1u64
+    let verts = Vec.with_capacity<art.ModelVertex>(cols * rows)
+    for j in 0u64..rows {
+        let v = j.to_f32() / nv.to_f32()
+        let phi = v * pe_math.TAU_F32
+        let (sp, cp) = std.f32.sin_cos(phi)
+        for i in 0u64..cols {
+            let u = i.to_f32() / nu.to_f32()
+            let theta = u * pe_math.TAU_F32
+            let (st, ct) = std.f32.sin_cos(theta)
+            let bump = amp * std.f32.sin(theta * freq) * std.f32.cos(phi * (freq + 1.0f32))
+            let ring = 4.0f32 + (1.2f32 + bump) * cp
+            let pos = pe_math.Vec3.new(ring * ct, (1.2f32 + bump) * sp, ring * st)
+            let norm = pe_math.Vec3.new(cp * ct, sp, cp * st).normalize()
+            verts.push(art.ModelVertex.new(pos, norm, pe_math.Vec2.new(u * 4.0f32, v * 2.0f32)))
+        }
+    }
+    let inds = Vec.with_capacity<u32>(nu.to_u64() * nv.to_u64() * 6u64)
+    for j in 0u64..nv.to_u64() {
+        for i in 0u64..nu.to_u64() {
+            let a = (j * cols + i).to_u32()
+            let b = (j * cols + i + 1u64).to_u32()
+            let c = ((j + 1u64) * cols + i + 1u64).to_u32()
+            let d = ((j + 1u64) * cols + i).to_u32()
+            inds.push(a); inds.push(b); inds.push(c)
+            inds.push(a); inds.push(c); inds.push(d)
+        }
+    }
+    (move verts, move inds)
+}
+
+/// Open wavy UV-mapped sheet of `nx * ny * 2` triangles (`has_rim == true`).
+priv fn cp_make_sheet(nx: u32, ny: u32, scale_z: f32) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let cols = nx.to_u64() + 1u64
+    let rows = ny.to_u64() + 1u64
+    let verts = Vec.with_capacity<art.ModelVertex>(cols * rows)
+    for j in 0u64..rows {
+        let v = j.to_f32() / ny.to_f32()
+        for i in 0u64..cols {
+            let u = i.to_f32() / nx.to_f32()
+            let x = (u - 0.5f32) * 8.0f32
+            let y = (v - 0.5f32) * 6.0f32
+            let z = scale_z * (0.4f32 * std.f32.sin(x * 1.1f32) * std.f32.cos(y * 1.3f32) + 0.15f32 * std.f32.cos(x * 2.3f32 + y))
+            let pos = pe_math.Vec3.new(x, y, z)
+            let norm = pe_math.Vec3.new(-0.2f32 * std.f32.cos(x), 0.2f32 * std.f32.sin(y), 1.0f32).normalize()
+            verts.push(art.ModelVertex.new(pos, norm, pe_math.Vec2.new(u, v)))
+        }
+    }
+    let inds = Vec.with_capacity<u32>(nx.to_u64() * ny.to_u64() * 6u64)
+    for j in 0u64..ny.to_u64() {
+        for i in 0u64..nx.to_u64() {
+            let a = (j * cols + i).to_u32()
+            let b = (j * cols + i + 1u64).to_u32()
+            let c = ((j + 1u64) * cols + i + 1u64).to_u32()
+            let d = ((j + 1u64) * cols + i).to_u32()
+            inds.push(a); inds.push(b); inds.push(c)
+            inds.push(a); inds.push(c); inds.push(d)
+        }
+    }
+    (move verts, move inds)
+}
+
+priv fn cp_draft_bytes(
+    threads: u64,
+    verts: [art.ModelVertex],
+    inds: [u32],
+    coarse: u64,
+    settings: ClusterSettings,
+) -> Vec<u8> {
+    let draft = build_cluster_draft_on(threads, verts, inds, coarse, settings, 0u32, 0u32)
+    cluster_draft_write([move draft])
+}
+
+test "intra-piece cluster build produces byte-identical drafts across 1T, 2T, 4T, 8T, and auto threads" {
+    // 1. Closed 3D torus (multi-root, 8192 tris, has_rim=false, outer visibility culling active)
+    let (t_verts, t_inds) = cp_make_torus(64u32, 64u32, 0.25f32, 3.0f32)
+    let s_std = ClusterSettings {}
+    let t_ref = cp_draft_bytes(1u64, t_verts.view_of(), t_inds.view_of(), 500u64, s_std)
+    assert t_ref.len() > 64u64
+    let t_ref_dig = pe_codec.digest(t_ref.view_of())
+    for tc in [2u64, 4u64, 8u64, 0u64] {
+        let got = cp_draft_bytes(tc, t_verts.view_of(), t_inds.view_of(), 500u64, s_std)
+        assert got == t_ref
+        assert pe_codec.digest(got.view_of()) == t_ref_dig
+    }
+
+    // 2. Open-rim wavy sheet (has_rim=true, multi-root, 8192 tris)
+    let (sh_verts, sh_inds) = cp_make_sheet(64u32, 64u32, 1.5f32)
+    let sh_ref = cp_draft_bytes(1u64, sh_verts.view_of(), sh_inds.view_of(), 500u64, s_std)
+    assert sh_ref.len() > 64u64
+    for tc in [2u64, 4u64, 8u64, 0u64] {
+        assert cp_draft_bytes(tc, sh_verts.view_of(), sh_inds.view_of(), 500u64, s_std) == sh_ref
+    }
+
+    // 3. Single-root mesh (`roots == 1`, child-level parallel fan-out)
+    let (sr_verts, sr_inds) = cp_make_torus(32u32, 32u32, 0.2f32, 2.0f32)
+    let sr_ref = cp_draft_bytes(1u64, sr_verts.view_of(), sr_inds.view_of(), 100u64, s_std)
+    assert sr_ref.len() > 64u64
+    for tc in [2u64, 4u64, 0u64] {
+        assert cp_draft_bytes(tc, sr_verts.view_of(), sr_inds.view_of(), 100u64, s_std) == sr_ref
+    }
+
+    // 4. Cutout surface (`cutout == true`, chunked apex evaluation & area coverage)
+    let s_cut = ClusterSettings { cutout: true }
+    let cut_ref = cp_draft_bytes(1u64, sh_verts.view_of(), sh_inds.view_of(), 400u64, s_cut)
+    assert cut_ref.len() > 64u64
+    for tc in [2u64, 4u64, 0u64] {
+        assert cp_draft_bytes(tc, sh_verts.view_of(), sh_inds.view_of(), 400u64, s_cut) == cut_ref
+    }
+
+    // 5. Skinned solid-part mesh (`skinned == true`, `solid == true`, per-part collapse + bone boxes)
+    let (sk_verts, sk_inds) = cp_make_torus(32u32, 32u32, 0.2f32, 3.0f32)
+    for i in 0u64..sk_verts.len() {
+        let j: u16 = if sk_verts[i].pos[0u64] >= 0.0f32 { 1u16 } else { 0u16 }
+        sk_verts[i].joints = [j, 0u16, 0u16, 0u16]
+        sk_verts[i].weights = [255u8, 0u8, 0u8, 0u8]
+    }
+    let s_skin = ClusterSettings { skinned: true }
+    let sk_ref = cp_draft_bytes(1u64, sk_verts.view_of(), sk_inds.view_of(), 400u64, s_skin)
+    assert sk_ref.len() > 64u64
+    for tc in [2u64, 4u64, 0u64] {
+        assert cp_draft_bytes(tc, sk_verts.view_of(), sk_inds.view_of(), 400u64, s_skin) == sk_ref
+    }
+}
+
+test "cluster_outer_arrange is bit-identical across 1T, 2T, 4T, 8T, and auto threads" {
+    let (verts, inds) = cp_make_torus(40u32, 40u32, 0.25f32, 3.0f32)
+    let (ref_ids, ref_closed) = cluster_outer_arrange(art.PureQemMeshopt {}, verts.view_of(), inds.view_of(), 0.05f32, true, 1u64)
+    assert !ref_ids.is_empty()
+    for tc in [2u64, 4u64, 8u64, 0u64] {
+        let (got_ids, got_closed) = cluster_outer_arrange(art.PureQemMeshopt {}, verts.view_of(), inds.view_of(), 0.05f32, true, tc)
+        assert got_closed == ref_closed
+        assert got_ids == ref_ids
+    }
+}
+
+priv fn cp_scene_cook_4(amps: [f32; 4], mut shelf: pe_codec.SortedMap<Vec<u8>>) -> (str, u64, u64) fails { art.ArtError } {
+    let game = world.Game.default("cp4", "CP4")
+    let t = world.Terrain.default()
+    t.form = .Void
+    game.terrain = .Some(move t)
+    let p = world.Project.new(move game, world.SceneData.new("main"))
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let names: [str; 4] = ["a0", "a1", "a2", "a3"]
+    let freqs: [f32; 4] = [2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    for i in 0u64..4u64 {
+        let (vertices, indices) = cp_make_torus(32u32, 32u32, amps[i], freqs[i])
+        let m = art.Model.none()
+        m.source = names[i].clone()
+        m.pieces.push(art.Piece { first: 0u32, count: indices.len().to_u32(), min: [-6.0f32; 3], max: [6.0f32; 3] })
+        let stream = art.VisualStream.new()
+        stream.vertices = move vertices
+        stream.indices = move indices
+        let mf = art.ModelFile { model: move m, stream: move stream, detail: art.VisualStream.new(), maps: [] }
+        let bytes = mf.write()
+        let _ = p.assets.insert(names[i].clone(), world.Asset {
+            digest: pe_codec.digest(bytes.view_of()), format: "model", source: "${names[i]}.model"
+            license: "CC0-1.0", author: "", distribute: true, bytes: bytes.len(), settings: "{\"clustered\":true}", surface: .None
+        })
+        let _ = sources.insert(names[i].clone(), .Ok(move bytes))
+        let e = world.Entity.new(names[i], names[i])
+        let v = world.VisualSpec.default()
+        v.kind = "model"
+        v.asset = .Some(names[i].clone())
+        e.visual = .Some(move v)
+        p.scene.entities.push(move e)
+    }
+    let lib = world.MaterialLibrary {}
+    let scene = prepare_scene(p, sources, .None, lib)?
+    let keys = scene.draft_keys()
+    let hits = 0u64
+    for i in 0u64..keys.len() {
+        if shelf.get_view(keys[i]) is .Some(bytes) && scene.restore_draft(i, bytes.view_of()) { hits += 1u64 }
+    }
+    let todo = scene.make_drafts()
+    for i in todo {
+        let .Some(data) = scene.encode_draft(i) else { fail .InvalidData("draft missing") }
+        let _ = shelf.insert(keys[i].clone(), move data)
+    }
+    let cooked = finish_scene(p, sources, .None, lib, art.TerrainWater { water_y: p.game.environment.water_y }, false, move scene)?
+    let fp = pe_codec.Blake3Hasher.new()
+    for i in 0u64..cooked.files.len() {
+        let .Some(bytes) = cooked.files.val_at_view(i) else { fail .InvalidData("file missing") }
+        fp.update_str(cooked.files.key_at(i) ?? "")
+        fp.update_u64_le(bytes.len())
+        fp.update(bytes.view_of())
+    }
+    (fp.finish_hex(), todo.len(), hits)
+}
+
+test "multi-model COLD and MOD0 cluster cooks are bit-identical across 1T, 2T, 4T, and 8T SimPool budgets" {
+    let shelf1 = pe_codec.SortedMap.new<Vec<u8>>()
+    let (cold1, c_todo1, c_hits1) = std.sync.SimPool.with_threads<(str, u64, u64)>(1u64, || -> (str, u64, u64) {
+        try { cp_scene_cook_4([0.2f32, 0.2f32, 0.2f32, 0.2f32], mut shelf1)? } catch { _ => ("err", 0u64, 0u64) }
+    })
+    assert cold1 != "err" && c_todo1 == 4u64 && c_hits1 == 0u64
+    let (mod1, m_todo1, m_hits1) = std.sync.SimPool.with_threads<(str, u64, u64)>(1u64, || -> (str, u64, u64) {
+        try { cp_scene_cook_4([0.32f32, 0.2f32, 0.2f32, 0.2f32], mut shelf1)? } catch { _ => ("err", 0u64, 0u64) }
+    })
+    assert mod1 != "err" && mod1 != cold1 && m_todo1 == 1u64 && m_hits1 == 3u64
+
+    for tc in [2u64, 4u64, 8u64] {
+        let shelf = pe_codec.SortedMap.new<Vec<u8>>()
+        let (cold_n, ct, ch) = std.sync.SimPool.with_threads<(str, u64, u64)>(tc, || -> (str, u64, u64) {
+            try { cp_scene_cook_4([0.2f32, 0.2f32, 0.2f32, 0.2f32], mut shelf)? } catch { _ => ("err", 0u64, 0u64) }
+        })
+        assert cold_n == cold1 && ct == 4u64 && ch == 0u64
+        let (mod_n, mt, mh) = std.sync.SimPool.with_threads<(str, u64, u64)>(tc, || -> (str, u64, u64) {
+            try { cp_scene_cook_4([0.32f32, 0.2f32, 0.2f32, 0.2f32], mut shelf)? } catch { _ => ("err", 0u64, 0u64) }
+        })
+        assert mod_n == mod1 && mt == 1u64 && mh == 3u64
+    }
+}

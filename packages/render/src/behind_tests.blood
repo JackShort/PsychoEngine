@@ -134,6 +134,68 @@ test "Behind.prepare uploads only dirty blocks, resets draw buffers on zero-inst
     }
 }
 
+test "piece occlusion keeps row offsets and draw counts for each indirect share" {
+    for enabled in ([false, true]) {
+        let k = Keeper.new(640u32, 360u32, 1u64 << 28u64)
+        if enabled { k.dev.set_features(pe_gpu_abi.FEAT_INDIRECT_FIRST_INSTANCE) }
+        let b = Behind.new(mut k)?
+        b.pays.on = true
+        let draws: Vec<ListDraw> = []
+        let pieces: Vec<PieceDraw> = []
+        let boxes: Vec<PieceBounds> = []
+        let packed: Vec<PieceBox> = []
+        let next = 37u32
+        for n in ([2u32, 5u32, 1u32, 3u32]) {
+            draws.push(ListDraw {
+                first: 0u32, count: 300000u32, from: next, to: next + n
+                masked: false, master: 0u32, unlit: false, frosted: false, glass: false, program: 0u32
+            })
+            pieces.push(PieceDraw { first_index: 0u32, indices: 300000u32, first_instance: next, instances: n })
+            for _ in 0u32..n {
+                let p = pe_math.Vec3.one()
+                boxes.push(PieceBounds { lo: p, hi: p })
+                packed.push(PieceBox.new(p, p))
+            }
+            next += n
+        }
+        for solid in ([false, true]) {
+            if solid { b.prepare_solid(mut k, draws.view_of(), boxes.view_of(), .None, true)? }
+            else { b.prepare(mut k, pieces.view_of(), packed.view_of(), true)? }
+            assert b.culls()
+            let starts = [0u32, 2u32, 7u32, 8u32]
+            for i in 0u64..4u64 {
+                let base = if enabled { 0u32 } else { b.starts[i] }
+                assert base + b.args[i].first_instance * 4u32 == starts[i] * 4u32
+            }
+            for share in ([PieceShare.First, PieceShare.Late, PieceShare.Seen]) {
+                let e = pe_gpu_abi.CommandEncoder.new()
+                b.draw(mut e, 1u64, 1u64, share)
+                assert e.stream.cmds.is_empty()
+                b.draw(mut e, 1u64, 4u64, share)
+                assert e.stream.draw_calls == 3u32
+                let words = e.stream.cmds.view_of()
+                let .Some((args, rows)) = b.listed(share) else { assert false; return }
+                if enabled {
+                    assert words.len() == 10u64
+                    assert (words[0u64] & 65535u32) == pe_gpu_abi.OP_SET_VERTEX_BUFFER
+                    assert words[2u64] == rows.id && words[3u64] == 0u32
+                    assert (words[5u64] & 65535u32) == pe_gpu_abi.OP_MULTI_DRAW_INDIRECT
+                    assert words[6u64] == 1u32 && words[7u64] == args.id
+                    assert words[8u64] == 20u32 && words[9u64] == 3u32
+                } else {
+                    assert words.len() == 27u64
+                    for j in 0u64..3u64 {
+                        let i = j * 9u64
+                        assert words[i + 2u64] == rows.id && words[i + 3u64] == starts[j + 1u64] * 4u32
+                        assert (words[i + 5u64] & 65535u32) == pe_gpu_abi.OP_DRAW_INDIRECT
+                        assert words[i + 7u64] == args.id && words[i + 8u64] == (j.to_u32() + 1u32) * 20u32
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "Behind.prepare_solid encodes indirect source_rows mode and rebinds when draw_ids grows" {
     let k = Keeper.new(640u32, 360u32, 1u64 << 28u64)
     let b = Behind.new(mut k)?

@@ -262,9 +262,13 @@ priv fn validate_ui_startup_options(v: std.json.Value) -> Result<(), EngineFault
             for i in 0u64..keys.len() {
                 let k = keys[i]
                 let val = values[i]
-                if k == "waitForEarlyMaterials" {
+                if k == "waitForEarlyMaterials" || k == "prewarmSimulation" {
                     if !(val is .Bool { .. }) {
-                        return .Err(EngineFault.new("validation_failed", "presentation.startup.waitForEarlyMaterials must be a boolean"))
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.${k} must be a boolean"))
+                    }
+                } else if k == "desktopWebQuality" {
+                    if pe_render.QualityTier.parse(val.as_str() ?? "") is .None {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.desktopWebQuality needs a rendering tier"))
                     }
                 } else if k == "timeoutMs" {
                     let ok = match val.as_u64() {
@@ -283,7 +287,7 @@ priv fn validate_ui_startup_options(v: std.json.Value) -> Result<(), EngineFault
                         return .Err(EngineFault.new("validation_failed", "presentation.startup.viewTimeoutMs must be an integer from 0 to 60000"))
                     }
                 } else {
-                    return .Err(EngineFault.new("validation_failed", "presentation.startup accepts waitForEarlyMaterials, timeoutMs and viewTimeoutMs"))
+                    return .Err(EngineFault.new("validation_failed", "presentation.startup accepts waitForEarlyMaterials, prewarmSimulation, desktopWebQuality, timeoutMs and viewTimeoutMs"))
                 }
             }
             .Ok(())
@@ -318,6 +322,28 @@ pub fn opening_display(p: Project) -> str {
     let .Some(look) = ui.get_view("presentation") else { return "{}" }
     let .Some(display) = look.get_view("display") else { return "{}" }
     if display is .Object { .. } { std.json.encode<std.json.Value>(display) } else { "{}" }
+}
+
+test "Portable startup accepts a desktop Web quality tier only by name" {
+    let .Ok(yes) = parse_json_obj(r#"{"desktopWebQuality":"high","prewarmSimulation":true}"#) else { assert false; return }
+    let .Ok(no) = parse_json_obj(r#"{"desktopWebQuality":"max"}"#) else { assert false; return }
+    let .Ok(number) = parse_json_obj(r#"{"desktopWebQuality":4}"#) else { assert false; return }
+    assert validate_ui_startup_options(yes) is .Ok(_)
+    assert validate_ui_startup_options(no) is .Err(_)
+    assert validate_ui_startup_options(number) is .Err(_)
+}
+
+test "Portable startup opts in to isolated simulation warmup only with a boolean" {
+    let .Ok(yes) = parse_json_obj(r#"{"prewarmSimulation":true,"waitForEarlyMaterials":false,"timeoutMs":2000}"#) else { assert false; return }
+    let .Ok(no) = parse_json_obj(r#"{"prewarmSimulation":false}"#) else { assert false; return }
+    let .Ok(number) = parse_json_obj(r#"{"prewarmSimulation":1}"#) else { assert false; return }
+    let .Ok(text) = parse_json_obj(r#"{"prewarmSimulation":"true"}"#) else { assert false; return }
+    let .Ok(other) = parse_json_obj(r#"{"prewarmSimulation":true,"fast":true}"#) else { assert false; return }
+    assert validate_ui_startup_options(yes) is .Ok(_)
+    assert validate_ui_startup_options(no) is .Ok(_)
+    assert validate_ui_startup_options(number) is .Err(_)
+    assert validate_ui_startup_options(text) is .Err(_)
+    assert validate_ui_startup_options(other) is .Err(_)
 }
 
 priv fn validate_ui_window_options(v: std.json.Value) -> Result<(), EngineFault> {
@@ -841,7 +867,7 @@ priv fn pack_hair_assets_disk(
 
 priv fn finalize_cooked_scenery(
     world_proj: world.Project,
-    move cooked: art.CookedScene,
+    move cooked: art_cook.CookedScene,
     fail_on_faults: bool,
 ) -> Result<CookedSceneryResult, EngineFault> {
     let faults = Vec.new<str>()
@@ -1154,7 +1180,7 @@ priv fn build_levels_catalog_json(
 priv fn accumulate_cooked_level_files(
     level_name: str,
     prefix: str,
-    move cooked: art.CookedScene,
+    move cooked: art_cook.CookedScene,
     fail_on_faults: bool,
     mut all_files: pe_codec.SortedMap<Vec<u8>>,
     mut total_models: u64,
@@ -1233,7 +1259,7 @@ priv fn cook_project_levels_scenery_mem(
         let reading = pe_project.game_project_playable(scoped.files)
         let world_proj = move reading.project
         scoped.select_bake(mut world_proj,.Some(level_name.clone()))
-        let wanted = art.scene_assets(world_proj)
+        let wanted = art_cook.scene_assets(world_proj)
         let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
         for i in 0u64..wanted.len() {
             let aid = wanted[i]
@@ -1247,7 +1273,7 @@ priv fn cook_project_levels_scenery_mem(
                 }
             }
         }
-        let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), cell_patch, .None, reading.library) catch {
+        let cooked = art_cook.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), cell_patch, .None, reading.library) catch {
             e => return .Err(EngineFault.new("cook_failed", "cook level '${level_name}': art.cook_scene failed: ${e}"))
         }
         accumulate_cooked_level_files(
@@ -1315,7 +1341,7 @@ priv fn cook_project_levels_scenery_disk(
         let reading = pe_project.game_project_playable(scoped.files)
         let world_proj = move reading.project
         scoped.select_bake(mut world_proj,.Some(level_name.clone()))
-        let wanted = art.scene_assets(world_proj)
+        let wanted = art_cook.scene_assets(world_proj)
         let to_load = Vec.new<str>()
         for i in 0u64..wanted.len() {
             if !disk_cache.contains(wanted[i]) { to_load.push(wanted[i].clone()) }
@@ -2998,10 +3024,10 @@ fn streamed_texture_assets(p: Project, map: LevelMap, project: world.Project) ->
     let sw = parse_stream_export_world(p, map, project)?
     let shell = stream_build_shell(map, project)?
     let looks = stream_build_looks(sw)
-    .Ok(art.scene_assets_with_visuals(shell, looks.visuals.view_of()))
+    .Ok(art_cook.scene_assets_with_visuals(shell, looks.visuals.view_of()))
 }
 
-priv fn stream_build_looks(sw: StreamExportWorld) -> art.StreamCellLooks {
+priv fn stream_build_looks(sw: StreamExportWorld) -> art_cook.StreamCellLooks {
     let limit = stream_live_cell_limit(sw)
     let seen = pe_codec.SortedMap.new<world.VisualSpec>()
     let most = pe_codec.SortedMap.new<u64>()
@@ -3086,7 +3112,7 @@ priv fn stream_build_looks(sw: StreamExportWorld) -> art.StreamCellLooks {
             let _ = out_places.insert(move ks, clamped)
         }
     }
-    art.StreamCellLooks { visuals: move visuals, places: move out_places }
+    art_cook.StreamCellLooks { visuals: move visuals, places: move out_places }
 }
 
 /// Builds the streamed shell scene (shared roots only, opening camera at index 0, void terrain)
@@ -3363,7 +3389,7 @@ pub fn cook_project_streamed_scenery_mem_with_threshold(
     let looks = stream_build_looks(sw)
     let stream_files = cook_streamed_level_files_from_world(p, map, sw, threshold)?
     art.select_baked_light(mut shell,.None,"")
-    let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
+    let wanted = art_cook.scene_assets_with_visuals(shell, looks.visuals.view_of())
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     for i in 0u64..wanted.len() {
         let aid = wanted[i]
@@ -3377,7 +3403,7 @@ pub fn cook_project_streamed_scenery_mem_with_threshold(
             }
         }
     }
-    let cooked = art.cook_player_scene(shell, sources, pe_stock.DesktopPluginSet.static_water(shell), .None, .Some(move looks), reading.library) catch {
+    let cooked = art_cook.cook_player_scene(shell, sources, pe_stock.DesktopPluginSet.static_water(shell), .None, .Some(move looks), reading.library) catch {
         e => return .Err(EngineFault.new("cook_failed", "art.cook_scene_streamed failed: ${e}"))
     }
     let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
@@ -3542,7 +3568,7 @@ priv fn cook_project_streamed_scenery_disk(
     let shell = stream_build_shell(map, world_proj)?
     let looks = stream_build_looks(sw)
     art.select_baked_light(mut shell,.None,"")
-    let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
+    let wanted = art_cook.scene_assets_with_visuals(shell, looks.visuals.view_of())
     let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
     let cache_key = cook_scenery_cache_key_with_digests("stream", "", p, p, source_digests, fail_on_faults)
     if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_in) {
@@ -3579,7 +3605,7 @@ pub fn cook_project_scenery_mem(
     let reading = pe_project.game_project_playable(p.files)
     let world_proj = move reading.project
     p.select_bake(mut world_proj,.None)
-    let wanted = art.scene_assets(world_proj)
+    let wanted = art_cook.scene_assets(world_proj)
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     for i in 0u64..wanted.len() {
         let aid = wanted[i]
@@ -3593,7 +3619,7 @@ pub fn cook_project_scenery_mem(
             }
         }
     }
-    let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), art.scene_cell_patch(world_proj), .None, reading.library) catch {
+    let cooked = art_cook.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), art.scene_cell_patch(world_proj), .None, reading.library) catch {
         e => return .Err(EngineFault.new("cook_failed", "art.cook_scene failed: ${e}"))
     }
     let res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
@@ -3619,7 +3645,7 @@ pub fn cook_project_scenery_disk(
     let reading = pe_project.game_project_playable(p.files)
     let world_proj = move reading.project
     p.select_bake(mut world_proj,.None)
-    let wanted = art.scene_assets(world_proj)
+    let wanted = art_cook.scene_assets(world_proj)
     let (sources, source_digests) = load_renderer_assets_parallel(project_dir, p, wanted.view_of(), reader)
     let cache_key = cook_scenery_cache_key_with_digests("scene", "", p, p, source_digests, fail_on_faults)
     if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_in) {
@@ -4450,7 +4476,7 @@ pub fn clusters_warning_json(
                 let source = cat.models[slot.to_u64()].source
                 if source.is_empty() { continue }
                 let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
-                if art.clusters_were_refused(settings_val, why) {
+                if art_cook.clusters_were_refused(settings_val, why) {
                     cluster_warning_record(mut rows, source, why, level)
                 }
             }
@@ -4490,7 +4516,7 @@ pub fn clusters_warning_json(
                         _ => continue
                     }
                     let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
-                    if art.clusters_were_refused(settings_val, why) {
+                    if art_cook.clusters_were_refused(settings_val, why) {
                         cluster_warning_record(mut rows, source, why, level)
                     }
                 }

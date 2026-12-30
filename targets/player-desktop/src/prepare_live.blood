@@ -1,0 +1,50 @@
+/// A live publisher can prepare a source slot before making it visible to a
+/// running player. Reuse its ordinary content-addressed game and menu caches.
+/// Do not create a window, start a simulation, connect audio or load saves.
+namespace pe_player_desktop
+
+priv fn prepare_live_source(root: str, dev_game: Option<str>) -> Result<str,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if root.trim().is_empty() || !(std.sys.Fs.exists("${root}/game.json") ?? false) ||
+        (std.sys.Fs.exists("${root}/manifest.json") ?? false) {
+        return .Err("--prepare-live needs a source project folder containing game.json")
+    }
+    if pe_script.linked_native_game()? is .Some(_) {
+        return .Err("--prepare-live needs a developer player")
+    }
+    let effective_dev = desktop_dev_game_path(dev_game)
+    let target = read_live_target(root, std.sys.Env.var("ENGINE_HOME"), effective_dev)?
+    let project = target.reading.project
+    let game = false
+    let menu = false
+    // Use the same resolution, validation, ABI check, cache key and compiler
+    // options as stage_desktop_swap. Never execute a guest's game loop.
+    if desktop_uses_dev_game(root,project,effective_dev)? is .Some(_) || desktop_project_uses_compiled_pe_frame(project) {
+        let lib = desktop_library(project,effective_dev,root)?
+        game = !lib.is_built_in()
+        lib.close()
+    }
+    if target.ui_bytes is .Some(bytes) {
+        let libs = desktop_load_dev_menu(root,project,bytes.view_of(),effective_dev)?
+        menu = !libs.is_empty()
+        for i in 0u64..libs.len() { libs[i].close() }
+        if !menu {
+            let pkg = interface.Package.open_pui(bytes.view_of()) catch {
+                e => return .Err("Invalid interface.pui: ${e.message()}")
+            }
+            if pkg.config.entry.starts_with("venom:") && !pe_menu.has_static_entry(pkg.config.entry) {
+                return .Err("No developer menu matches '${pkg.config.entry}'")
+            }
+        }
+    }
+    .Ok("prepared_live=${target.snap.build} game=${game} menu=${menu}")
+}
+
+priv fn run_prepare_live(root: str, dev_game: Option<str>) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, pe_script.GameDlRaw, std.Unsafe }
+fails { std.sys.IoError } {
+    match prepare_live_source(root,dev_game) {
+        .Ok(summary) => { std.sys.Stdio.write_out("${summary}\n")?; 0u8 }
+        .Err(why) => { std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}"); 1u8 }
+    }
+}

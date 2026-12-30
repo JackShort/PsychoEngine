@@ -23,19 +23,30 @@ fn player_workspace(members: [str]) -> str {
     out
 }
 
-/// `linked` are the names of the packages with a `WorldPlugin`. They get zero OS capabilities.
+priv fn has_name(names: [str], wanted: str) -> bool {
+    for i in 0u64..names.len() { if names[i] == wanted { return true } }
+    false
+}
+
+/// `linked` are the names of the linked runtime packages. `pe.ffi.net-tls` (OpenSSL + QUIC)
+/// is added strictly when `pe-network` is present.
 fn player_manifest(linked: [str]) -> str {
+    let has_network = has_name(linked, "pe-network")
     let out = "/// Written by `pe build --custom`.\nPackage {\n    name: \"${PLAYER_PACKAGE}\"\n"
     out.push("    entry: \"${namespace_of(PLAYER_PACKAGE)}.main\"\n    caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Scheduler, .Process, .Random]\n    ffi: Ffi {}\n    deps: [\n")
     for name in WEB_PLAYER_NEEDS { out.push("        Dep { name: \"${name}\", caps: [] }\n") }
+    out.push("        Dep { name: \"art-cook\", caps: [] }\n")
     out.push("        Dep { name: \"pe-project\", caps: [.Clock, .Fs] }\n")
     out.push("        Dep { name: \"pe-script\", caps: [.Env, .Fs, .Process], allow_ffi: true }\n")
     for name in PLAYER_NEEDS {
         if name=="pe-project" || name=="pe-script" { continue }
         out.push("        Dep { name: \"${name}\", allow_ffi: true }\n")
     }
+    if has_network {
+        out.push("        Dep { name: \"pe.ffi.net-tls\", allow_ffi: true }\n")
+    }
     for i in 0u64..linked.len() {
-        if linked[i]!="pe-atmosphere" { out.push("        Dep { name: \"${linked[i]}\", caps: [] }\n") }
+        out.push("        Dep { name: \"${linked[i]}\", caps: [] }\n")
     }
     out.push("    ]\n}\n")
     out
@@ -54,12 +65,15 @@ fn json_string_items(items: [str]) -> str {
 /// `--headless <PROJECT> [--ticks N] [--seed S]`, `--route <PROJECT> <ROUTE_JSON>`, and
 /// interactive SDL3 windowed playback (`<PROJECT> [--max-frames N] [--size WxH] [--seed S]`),
 /// actually ticking `world.Run.start_with` with ONLY the linked `world.PluginSet`.
-fn player_program(linked: [str]) -> str {
+fn player_program(linked: [str], with_network: bool = false) -> str {
+    let has_network = with_network || has_name(linked, "pe-network")
+    let net_tls_provide = if has_network { " pe.ffi.net_tls.NetTlsRaw," } else { "" }
     let names = json_string_items(linked)
     PROGRAM_TEXT
         .replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
         .replace("@PACKAGE", PLAYER_PACKAGE)
         .replace("@LINKED", names)
+        .replace("@NET_TLS_PROVIDE", net_tls_provide)
 }
 
 priv const PROGRAM_TEXT: str = r#"/// Written by `pe build --custom`: custom desktop player with ONLY its chosen plugins.
@@ -72,7 +86,7 @@ pub fn main() -> u8 {
         std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Threads.Live,
         pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
         objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
-        pe.ffi.crash.CrashRaw, pe.ffi.net_tls.NetTlsRaw,
+        pe.ffi.crash.CrashRaw,@NET_TLS_PROVIDE
         pe_script.GameDlRaw, std.Unsafe,
     } {
         let args = collect_args()

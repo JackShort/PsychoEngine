@@ -79,7 +79,7 @@ test "gpu_path_tracer prototype rows match raster and cluster visibility" {
         let view = std.json.Value.parse("{\"eye\":[0,1.5,7.4],\"target\":[0,1.5,0],\"fov\":32}")?
         let .Ok(camera) = pwe_camera_override(p, .Some(move view), .None) else { assert false; return }
         assert p.scene.entities.len() == 2u64
-        let fixed = art.fixed_scenery(p, sources, true)?
+        let fixed = art_cook.fixed_scenery(p, sources, true)?
         assert fixed.groups.len() == 1u64 && fixed.prototypes[0u64].instances.len() == 2u64
         let (pic, _) = project_picture(p, pe_render.Library.none(), w, h, true, camera)
         pic.tier = .Standard
@@ -129,7 +129,7 @@ test "gpu_path_tracer prototype rows match raster and cluster visibility" {
         assert wires[0u64] > 200u64 && wires[1u64] > 200u64
         batch.release(mut k)
         assert raster[0u64] > 1000u64 && raster[1u64] > 1000u64
-        let req = pe_render.PathTraceRequest { core: pe_render.PathTraceOptions { samples: 1u32, ..pe_render.PathTraceOptions {} }, ..pe_render.PathTraceRequest {} }
+        let req = pe_path_tracer.PathTraceRequest { core: pe_path_tracer.PathTraceOptions { samples: 1u32, ..pe_path_tracer.PathTraceOptions {} }, ..pe_path_tracer.PathTraceRequest {} }
         let second = pe_render.FirstAir.of(p, b.largest_binding(), false)
         let result = match gpu_path_trace_scene(mut b, pic, p, .None, limits, move second, req, ["sight"], .None) {
             .Ok(out) => move out
@@ -160,17 +160,17 @@ test "configured shores exclude flooded vegetation from standalone pictures and 
     game.environment.vegetation = 0.7f32
     let p = world.Project.new(move game, world.SceneData.new("main"))
     let source = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let dry = art.fixed_in_water(p, source, true, pe_stock.DesktopPluginSet.static_water(p))?
+    let dry = art_cook.fixed_in_water(p, source, true, pe_stock.DesktopPluginSet.static_water(p))?
     assert cover_triangles(dry.base) > 0u64
     let _ = p.game.plugin_configs.insert("ocean", "{\"bodies\":[{\"kind\":\"lake\",\"id\":\"lake\",\"center\":[0,0],\"radius\":[145,145],\"height\":2}]}")
     let field = pe_stock.DesktopPluginSet.static_water(p)
     assert world.PluginServices.has_water(field)
     assert world.PluginServices.water_bank(field, 0.0f32, 0.0f32) < -0.14f32
     assert world.PluginServices.water_bank(field, 180.0f32, 0.0f32) > 0.0f32
-    let wet = art.fixed_in_water(p, source, true, move field)?
+    let wet = art_cook.fixed_in_water(p, source, true, move field)?
     assert cover_triangles(wet.base) == 0u64
     assert wet.base.mesh.indices.len() > 0u64 && wet.base.mesh.indices.len() < dry.base.mesh.indices.len()
-    let cooked = art.cook_in_water(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
+    let cooked = art_cook.cook_in_water(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
     assert cooked.faults.is_empty()
     let manifest = art.PackManifest.of_files(move cooked.files)
     let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
@@ -208,9 +208,9 @@ test "a settled cell replaces a waiting proxy at tick zero without a second came
     let key = art.scene_mesh_key(v)
     let places = pe_codec.SortedMap.new<u32>()
     let _ = places.insert(key.clone(), 1u32)
-    let looks = art.StreamCellLooks { visuals: [move v], places: move places }
+    let looks = art_cook.StreamCellLooks { visuals: [move v], places: move places }
     let source = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let cooked = art.cook_scene_streamed(p, source, move looks)?
+    let cooked = art_cook.cook_scene_streamed(p, source, move looks)?
     assert cooked.faults.is_empty()
     let manifest = art.PackManifest.of_files(move cooked.files)
     let read = world.Reading { project: move p, issues: [], library: world.MaterialLibrary {} }
@@ -285,7 +285,7 @@ test "player packs generate finite terrain at each quality and preserve precompu
     provide { std.sys.MemFs } {
         let prior = 0u64
         for compact in [false, true] {
-            let cooked = art.cook_player_scene(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
+            let cooked = art_cook.cook_player_scene(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
             assert cooked.faults.is_empty()
             let manifest = art.PackManifest.of_files(move cooked.files)
             let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
@@ -299,12 +299,12 @@ test "player packs generate finite terrain at each quality and preserve precompu
             assert !g.mesh.indices.is_empty()
             if compact { assert g.mesh.indices.len() < prior }
             prior = g.mesh.indices.len()
-            let fixed = art.fixed_in_water(p, source, true, pe_stock.DesktopPluginSet.static_water(p), .Some(compact))?
+            let fixed = art_cook.fixed_in_water(p, source, true, pe_stock.DesktopPluginSet.static_water(p), .Some(compact))?
             let (_, staged) = g.encode(0u32, "ground", 0u32)
             let (_, expected) = fixed.base.encode(0u32, "ground", 0u32)
             assert pe_codec.digest(staged) == pe_codec.digest(expected)
         }
-        let legacy = art.cook_in_water(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
+        let legacy = art_cook.cook_in_water(p, source, pe_stock.DesktopPluginSet.static_water(p), .None, .None)?
         let manifest = art.PackManifest.of_files(move legacy.files)
         let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
         let .Ok(old) = pe_stage.ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }

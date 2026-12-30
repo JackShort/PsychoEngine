@@ -1,0 +1,737 @@
+/// Zero-allocation 48 kHz Spatial VOIP Mixer piping decoded per-seat mono voice PCM
+/// through `packages/sound`'s shared spatial audio DSP primitives:
+/// - FOA/SOA ACN/SN3D Ambisonics encoder + exact O(1) Wigner-D 3D head rotation +
+///   virtual-loudspeaker binaural HRTF decoder (`sound.AmbisonicsBus`)
+/// - Ray-traced room acoustics (`pe_plugin.RayAcousticsResult` + `sound.BankFilter`/
+///   `sound.BankBinaural`/`sound.BankDistance`): OpenAL distance attenuation, air absorption
+///   + occlusion TPT SVF lowpass filter, 3D directional early reflection taps via circular
+///   delay lines, and RT60 wet room reverb
+/// - Master bus lookahead `sound.Limiter`
+///
+/// CRITICAL INVARIANT:
+///   Lives 100% in the presentation/host audio layer OUTSIDE `world.SimState`.
+///   Steady-state 960-sample (20 ms @ 48 kHz) and 128-sample callback mixing perform ZERO
+///   heap allocations (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` verified in
+///   `voip_tests.blood`).
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_voip
+
+pub const VOIP_MIX_RATE: f32        = 48000.0f32
+pub const VOIP_MIX_FRAME: u64       = 960u64 // 20 ms @ 48 kHz (exact Opus frame)
+pub const VOIP_MIX_SUBBLOCK: u64    = 240u64 // 4 x 240 = 960; keeps HRIR work buffer <= 608 (0 allocs!)
+pub const VOIP_MIX_MAX_TAPS: u64    = 8u64
+pub const VOIP_MIX_ER_DELAY: u64    = 16384u64 // ~341 ms @ 48 kHz
+pub const VOIP_MIX_RING_CAP: u64    = 4096u64  // ~85 ms per-seat streaming ring (power of 2)
+pub const VOIP_MIX_DEFAULT_MAX_SEATS: u64 = 16u64
+
+/// Compact per-seat ray-acoustics snapshot (`48 B < 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipAcousticParams {
+    pub direct_visible: bool
+    pub _pad0: [u8; 3]
+    pub occlusion_gain: f32
+    pub occlusion_lpf_hz: f32
+    pub direct_gain: f32
+    pub wet_send: f32
+    pub rt60_mid: f32
+    pub air_scale: f32
+    pub range_m: f32
+    pub early_tap_count: u32
+}
+
+pub fn VoipAcousticParams.clear_line_of_sight() -> VoipAcousticParams {
+    VoipAcousticParams {
+        direct_visible: true
+        _pad0: [0u8; 3]
+        occlusion_gain: 1.0f32
+        occlusion_lpf_hz: sound.BANK_OPEN_HZ
+        direct_gain: 1.0f32
+        wet_send: 0.12f32
+        rt60_mid: 0.65f32
+        air_scale: 1.0f32
+        range_m: 24.0f32
+        early_tap_count: 0u32
+    }
+}
+
+/// Derives acoustic conditioning parameters from a ray-traced `pe_plugin.RayAcousticsResult`.
+@deterministic
+pub fn voip_acoustics_from_ray_result(res: pe_plugin.RayAcousticsResult) -> VoipAcousticParams {
+    let avg_direct = (res.direct_gain[0u64] + res.direct_gain[1u64] + res.direct_gain[2u64]) * (1.0f32 / 3.0f32)
+    let occ_gain = if res.direct_visible {
+        std.f32.clamp(avg_direct, 0.25f32, 1.0f32)
+    } else {
+        // Occluded behind geometry: apply realistic wall transmission attenuation + muffled LPF
+        std.f32.clamp(avg_direct * 0.28f32 + 0.08f32, 0.05f32, 0.35f32)
+    }
+    let occ_hz = if res.direct_visible {
+        // High-frequency ratio gently shapes air/material brilliance
+        let hf_ratio = if res.direct_gain[0u64] > 1.0e-4f32 {
+            std.f32.clamp(res.direct_gain[2u64] / res.direct_gain[0u64], 0.25f32, 1.0f32)
+        } else {
+            1.0f32
+        }
+        std.f32.clamp(4500.0f32 + 15500.0f32 * hf_ratio, 4500.0f32, sound.BANK_OPEN_HZ)
+    } else {
+        // Wall occlusion low-pass cutoff matching `BANK_ZONE_WALL_HZ` (700 Hz)
+        sound.BANK_ZONE_WALL_HZ
+    }
+    let tap_n = if res.early_taps.len() > VOIP_MIX_MAX_TAPS {
+        VOIP_MIX_MAX_TAPS.to_u32()
+    } else {
+        res.early_taps.len().to_u32()
+    }
+    VoipAcousticParams {
+        direct_visible: res.direct_visible
+        _pad0: [0u8; 3]
+        occlusion_gain: occ_gain
+        occlusion_lpf_hz: occ_hz
+        direct_gain: 1.0f32
+        wet_send: std.f32.clamp(res.rt60.wet_gain, 0.0f32, 1.0f32)
+        rt60_mid: std.f32.clamp(res.rt60.mid, 0.15f32, 6.0f32)
+        air_scale: 1.0f32
+        range_m: 24.0f32
+        early_tap_count: tap_n
+    }
+}
+
+priv fn zero_early_tap() -> pe_plugin.EarlyReflectionTap {
+    pe_plugin.EarlyReflectionTap {
+        delay_s: 0.0f32, distance: 0.0f32, dir: [1.0f32, 0.0f32, 0.0f32],
+        gain_low: 0.0f32, gain_mid: 0.0f32, gain_high: 0.0f32, order: 0u32, group_id: 0u32,
+    }
+}
+
+/// Pre-allocated zero-allocation stereo Schroeder/FDN late room reverb tuned by ray-traced RT60.
+priv struct VoipWetReverb {
+    comb_l: [Vec<f32>; 4]
+    comb_r: [Vec<f32>; 4]
+    comb_idx_l: [u64; 4]
+    comb_idx_r: [u64; 4]
+    damp_l: [f32; 4]
+    damp_r: [f32; 4]
+    ap_l: [Vec<f32>; 2]
+    ap_r: [Vec<f32>; 2]
+    ap_idx_l: [u64; 2]
+    ap_idx_r: [u64; 2]
+    rt60_s: f32
+    feedback: [f32; 4]
+    damping: f32
+}
+
+priv fn VoipWetReverb.new(rt60_s: f32) -> VoipWetReverb {
+    let cl: [Vec<f32>; 4] = [
+        Vec.filled<f32>(1687u64, 0.0f32),
+        Vec.filled<f32>(1601u64, 0.0f32),
+        Vec.filled<f32>(2053u64, 0.0f32),
+        Vec.filled<f32>(2251u64, 0.0f32),
+    ]
+    let cr: [Vec<f32>; 4] = [
+        Vec.filled<f32>(1723u64, 0.0f32),
+        Vec.filled<f32>(1637u64, 0.0f32),
+        Vec.filled<f32>(2089u64, 0.0f32),
+        Vec.filled<f32>(2287u64, 0.0f32),
+    ]
+    let apl: [Vec<f32>; 2] = [Vec.filled<f32>(241u64, 0.0f32), Vec.filled<f32>(557u64, 0.0f32)]
+    let apr: [Vec<f32>; 2] = [Vec.filled<f32>(263u64, 0.0f32), Vec.filled<f32>(577u64, 0.0f32)]
+    let rv = VoipWetReverb {
+        comb_l: move cl, comb_r: move cr
+        comb_idx_l: [0u64; 4], comb_idx_r: [0u64; 4]
+        damp_l: [0.0f32; 4], damp_r: [0.0f32; 4]
+        ap_l: move apl, ap_r: move apr
+        ap_idx_l: [0u64; 2], ap_idx_r: [0u64; 2]
+        rt60_s: 0.0f32, feedback: [0.75f32; 4], damping: 0.35f32
+    }
+    rv.set_rt60(rt60_s)
+    rv
+}
+
+priv fn VoipWetReverb.set_rt60(mut rv: VoipWetReverb, rt60_in: f32) {
+    let rt = std.f32.clamp(rt60_in, 0.15f32, 6.0f32)
+    if std.f32.abs(rt - rv.rt60_s) < 0.02f32 { return }
+    rv.rt60_s = rt
+    // Exact RT60 comb feedback gain: g = 10^(-3 * delay_s / rt60) = exp(-6.907755 * delay_s / rt60)
+    let lens: [f32; 4] = [1687.0f32, 1601.0f32, 2053.0f32, 2251.0f32]
+    for c in 0u64..4u64 {
+        let delay_s = lens[c] / VOIP_MIX_RATE
+        rv.feedback[c] = std.f32.clamp(sound.bank_exp_f32(-6.907755f32 * delay_s / rt), 0.10f32, 0.96f32)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn VoipWetReverb.process_sample(mut rv: VoipWetReverb, in_l: f32, in_r: f32) -> (f32, f32) {
+    let sum_l = 0.0f32
+    let sum_r = 0.0f32
+    let d1 = rv.damping
+    let d0 = 1.0f32 - d1
+    for c in 0u64..4u64 {
+        let il = rv.comb_idx_l[c]
+        let yl = rv.comb_l[c][il]
+        rv.damp_l[c] = yl * d0 + rv.damp_l[c] * d1
+        rv.comb_l[c][il] = in_l + rv.damp_l[c] * rv.feedback[c]
+        let nl = il + 1u64
+        rv.comb_idx_l[c] = if nl >= rv.comb_l[c].len() { 0u64 } else { nl }
+        sum_l += yl
+
+        let ir = rv.comb_idx_r[c]
+        let yr = rv.comb_r[c][ir]
+        rv.damp_r[c] = yr * d0 + rv.damp_r[c] * d1
+        rv.comb_r[c][ir] = in_r + rv.damp_r[c] * rv.feedback[c]
+        let nr = ir + 1u64
+        rv.comb_idx_r[c] = if nr >= rv.comb_r[c].len() { 0u64 } else { nr }
+        sum_r += yr
+    }
+    let out_l = sum_l * 0.25f32
+    let out_r = sum_r * 0.25f32
+    for a in 0u64..2u64 {
+        let il = rv.ap_idx_l[a]
+        let bl = rv.ap_l[a][il]
+        let vl = out_l + bl * 0.5f32
+        rv.ap_l[a][il] = vl
+        out_l = bl - vl * 0.5f32
+        let nl = il + 1u64
+        rv.ap_idx_l[a] = if nl >= rv.ap_l[a].len() { 0u64 } else { nl }
+
+        let ir = rv.ap_idx_r[a]
+        let br = rv.ap_r[a][ir]
+        let vr = out_r + br * 0.5f32
+        rv.ap_r[a][ir] = vr
+        out_r = br - vr * 0.5f32
+        let nr = ir + 1u64
+        rv.ap_idx_r[a] = if nr >= rv.ap_r[a].len() { 0u64 } else { nr }
+    }
+    (out_l, out_r)
+}
+
+/// Pre-allocated per-seat voice channel (non-Copy; zero heap allocations during mixing).
+pub struct VoipMixerSeat {
+    pub seat_id: u16
+    pub active: bool
+    pub muted: bool
+    pub gain: f32
+    pub world_pos: [f32; 3]
+    pub acoustics: VoipAcousticParams
+    early_taps: [pe_plugin.EarlyReflectionTap; 8]
+    lpf: sound.BankFilter
+    binaural: sound.BankBinaural
+    er_delay: Vec<f32>
+    er_cursor: u64
+    pub pcm_960: Vec<f32>
+    pub has_frame: bool
+    pub smoothed_gain: f32
+    pcm_ring: Vec<f32>
+    ring_read: u64
+    ring_write: u64
+    ring_len: u64
+}
+
+priv fn VoipMixerSeat.new(seat_id: u16) -> VoipMixerSeat {
+    VoipMixerSeat {
+        seat_id
+        active: false
+        muted: false
+        gain: 1.0f32
+        world_pos: [0.0f32, 0.0f32, -1.0f32]
+        acoustics: VoipAcousticParams.clear_line_of_sight()
+        early_taps: [zero_early_tap(); 8]
+        lpf: sound.BankFilter.new(.Lowpass, 0.70710678f32)
+        binaural: sound.BankBinaural.new()
+        er_delay: Vec.filled<f32>(VOIP_MIX_ER_DELAY, 0.0f32)
+        er_cursor: 0u64
+        pcm_960: Vec.filled<f32>(VOIP_MIX_FRAME, 0.0f32)
+        has_frame: false
+        smoothed_gain: 1.0f32
+        pcm_ring: Vec.filled<f32>(VOIP_MIX_RING_CAP, 0.0f32)
+        ring_read: 0u64
+        ring_write: 0u64
+        ring_len: 0u64
+    }
+}
+
+/// Spatial VOIP 48 kHz Mixer: FOA/SOA Ambisonics + Wigner-D head rotation + Brown & Duda
+/// HRTF binaural lateral cue + ray-traced occlusion LPF + early reflections + RT60 wet room
+/// reverb + master `sound.Limiter`. Zero heap allocations in `mix_frame_960` / `mix_add_block`.
+pub struct VoipSpatialMixer {
+    pub order: sound.AmbisonicOrder
+    pub mode: sound.AmbisonicDecodeMode
+    pub master_gain: f32
+    pub enable_limiter: bool
+    pub distance_model: sound.BankDistance
+    pub shadow: sound.BankShadow
+    pub listener_pos: [f32; 3]
+    pub listener_forward: [f32; 3]
+    pub listener_right: [f32; 3]
+    pub listener_up: [f32; 3]
+    pub peak: f32
+    pub frames_mixed: u64
+    ambi_bus: sound.AmbisonicsBus
+    sin_tbl: sound.BankSinTable
+    wet_reverb: VoipWetReverb
+    limiter: sound.Limiter
+    seats: Vec<VoipMixerSeat>
+    scratch_mono: Vec<f32>
+    scratch_er: Vec<f32>
+    scratch_wet_l: Vec<f32>
+    scratch_wet_r: Vec<f32>
+    scratch_sub_l: Vec<f32>
+    scratch_sub_r: Vec<f32>
+    scratch_hrtf_l: Vec<f32>
+    scratch_hrtf_r: Vec<f32>
+}
+
+@deterministic
+pub fn VoipSpatialMixer.new(order: sound.AmbisonicOrder, max_seats: u64) -> VoipSpatialMixer {
+    let cap = if max_seats == 0u64 { VOIP_MIX_DEFAULT_MAX_SEATS } else { max_seats }
+    let seats = Vec.with_capacity<VoipMixerSeat>(cap)
+    for i in 0u64..cap {
+        seats.push(VoipMixerSeat.new(i.to_u16()))
+    }
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    let rgt: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let ambi = sound.AmbisonicsBus.with_mode(order, .DualBand, VOIP_MIX_SUBBLOCK)
+    ambi.set_listener_basis(fwd, rgt, up)
+    VoipSpatialMixer {
+        order
+        mode: .DualBand
+        master_gain: 1.0f32
+        enable_limiter: true
+        distance_model: sound.BankDistance.default()
+        shadow: sound.BankShadow.new(0.0875f32, 343.0f32)
+        listener_pos: [0.0f32, 0.0f32, 0.0f32]
+        listener_forward: fwd
+        listener_right: rgt
+        listener_up: up
+        peak: 0.0f32
+        frames_mixed: 0u64
+        ambi_bus: move ambi
+        sin_tbl: sound.BankSinTable.new()
+        wet_reverb: VoipWetReverb.new(0.65f32)
+        limiter: sound.Limiter.new(VOIP_MIX_RATE)
+        seats: move seats
+        scratch_mono: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_er: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_wet_l: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_wet_r: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_sub_l: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_sub_r: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_hrtf_l: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+        scratch_hrtf_r: Vec.filled<f32>(VOIP_MIX_SUBBLOCK, 0.0f32)
+    }
+}
+
+pub fn VoipSpatialMixer.set_listener(
+    mut m: VoipSpatialMixer,
+    pos: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) {
+    m.listener_pos = pos
+    m.listener_forward = forward
+    m.listener_right = right
+    m.listener_up = up
+    m.ambi_bus.set_listener_basis(forward, right, up)
+}
+
+priv fn VoipSpatialMixer.find_seat_slot(m: VoipSpatialMixer, seat_id: u16) -> Option<u64> {
+    let idx = seat_id.to_u64()
+    if idx < m.seats.len() && m.seats[idx].seat_id == seat_id {
+        return .Some(idx)
+    }
+    for i in 0u64..m.seats.len() {
+        if m.seats[i].seat_id == seat_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn VoipSpatialMixer.set_seat_pose(
+    mut m: VoipSpatialMixer,
+    seat_id: u16,
+    world_pos: [f32; 3],
+    gain: f32,
+    muted: bool,
+) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    m.seats[idx].active = true
+    m.seats[idx].world_pos = world_pos
+    m.seats[idx].gain = std.f32.clamp(gain, 0.0f32, 2.0f32)
+    m.seats[idx].muted = muted
+}
+
+/// Applies direct ray-traced room acoustics (`pe_plugin.RayAcousticsResult`) to a VOIP seat
+/// (occlusion gain, occlusion LPF cutoff, directional early reflection taps, and RT60 wet send)
+/// with ZERO heap allocations!
+pub fn VoipSpatialMixer.set_seat_ray_acoustics(
+    mut m: VoipSpatialMixer,
+    seat_id: u16,
+    res: pe_plugin.RayAcousticsResult,
+) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    let params = voip_acoustics_from_ray_result(res)
+    m.seats[idx].active = true
+    m.seats[idx].acoustics = params
+    let n_taps = params.early_tap_count.to_u64()
+    for t in 0u64..VOIP_MIX_MAX_TAPS {
+        m.seats[idx].early_taps[t] = if t < n_taps { res.early_taps[t] } else { zero_early_tap() }
+    }
+    m.wet_reverb.set_rt60(params.rt60_mid)
+}
+
+/// Sets manual occlusion / acoustics parameters on a seat (e.g. from fast collider raycast).
+pub fn VoipSpatialMixer.set_seat_acoustics(
+    mut m: VoipSpatialMixer,
+    seat_id: u16,
+    params: VoipAcousticParams,
+) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    m.seats[idx].active = true
+    m.seats[idx].acoustics = params
+    m.wet_reverb.set_rt60(params.rt60_mid)
+}
+
+/// Copies a decoded 960-sample 48 kHz mono voice frame into the seat's pre-allocated slot (0 allocs!).
+pub fn VoipSpatialMixer.submit_seat_pcm_960(mut m: VoipSpatialMixer, seat_id: u16, pcm: [f32]) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    m.seats[idx].active = true
+    let n = if pcm.len() < VOIP_MIX_FRAME { pcm.len() } else { VOIP_MIX_FRAME }
+    for i in 0u64..n { m.seats[idx].pcm_960[i] = pcm[i] }
+    for i in n..VOIP_MIX_FRAME { m.seats[idx].pcm_960[i] = 0.0f32 }
+    m.seats[idx].has_frame = true
+}
+
+/// Pushes decoded 48 kHz mono PCM (e.g. a 960-sample 20 ms Opus/ADPCM frame) into the seat's
+/// pre-allocated circular ring buffer for 128-frame `sound.Mixer` / `sound.Booth` audio callbacks (0 allocs!).
+pub fn VoipSpatialMixer.enqueue_seat_pcm(mut m: VoipSpatialMixer, seat_id: u16, pcm: [f32]) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    m.seats[idx].active = true
+    let mask = VOIP_MIX_RING_CAP - 1u64
+    let w = m.seats[idx].ring_write
+    let r = m.seats[idx].ring_read
+    let len = m.seats[idx].ring_len
+    for i in 0u64..pcm.len() {
+        m.seats[idx].pcm_ring[w] = pcm[i]
+        w = (w + 1u64) & mask
+        if len < VOIP_MIX_RING_CAP {
+            len += 1u64
+        } else {
+            r = (r + 1u64) & mask
+        }
+    }
+    m.seats[idx].ring_write = w
+    m.seats[idx].ring_read = r
+    m.seats[idx].ring_len = len
+}
+
+/// Returns whether any seat has queued audio samples in its ring buffer.
+pub fn VoipSpatialMixer.has_queued_audio(m: VoipSpatialMixer) -> bool {
+    for i in 0u64..m.seats.len() {
+        if m.seats[i].active && m.seats[i].ring_len > 0u64 { return true }
+    }
+    false
+}
+
+/// Zero-allocation incremental subblock mixer for `sound.Mixer` / `sound.Booth` (`frames <= 240`,
+/// e.g. `PART = 128`): pulls samples from each active seat's pre-allocated ring, spatializes
+/// through distance attenuation + occlusion LPF + 3D early reflections + FOA/SOA Ambisonics
+/// Wigner-D + Brown & Duda HRTF + RT60 late room reverb, and ADDS stereo output into
+/// `out_left[0..frames]` / `out_right[0..frames]`.
+@deterministic
+pub fn VoipSpatialMixer.mix_add_block(
+    mut m: VoipSpatialMixer,
+    frames: u64,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) -> bool {
+    let n0 = if frames < VOIP_MIX_SUBBLOCK { frames } else { VOIP_MIX_SUBBLOCK }
+    let n1 = if n0 < out_left.len() { n0 } else { out_left.len() }
+    let sub_n = if n1 < out_right.len() { n1 } else { out_right.len() }
+    if sub_n == 0u64 { return false }
+
+    let any_active = for si in 0u64..m.seats.len() {
+        if m.seats[si].active && (m.seats[si].ring_len > 0u64 || m.seats[si].smoothed_gain > 1.0e-5f32) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_active { return false }
+
+    let lpos = sound.bv3_arr(m.listener_pos)
+    let lfwd = sound.bv3_arr(m.listener_forward).try_norm() ?? sound.bv3(0.0f32, 0.0f32, -1.0f32)
+    let lrgt = sound.bv3_arr(m.listener_right).try_norm() ?? sound.bv3(1.0f32, 0.0f32, 0.0f32)
+    let lup  = sound.bv3_arr(m.listener_up).try_norm() ?? sound.bv3(0.0f32, 1.0f32, 0.0f32)
+
+    m.ambi_bus.clear()
+    for i in 0u64..sub_n {
+        m.scratch_wet_l[i] = 0.0f32
+        m.scratch_wet_r[i] = 0.0f32
+        m.scratch_hrtf_l[i] = 0.0f32
+        m.scratch_hrtf_r[i] = 0.0f32
+    }
+
+    let mask = VOIP_MIX_RING_CAP - 1u64
+    let n_seats = m.seats.len()
+    for si in 0u64..n_seats {
+        if !m.seats[si].active { continue }
+        let has_in = m.seats[si].ring_len > 0u64 && !m.seats[si].muted
+        let ac = m.seats[si].acoustics
+        let spos = sound.bv3_arr(m.seats[si].world_pos)
+        let delta = spos.sub(lpos)
+        let dist = delta.length()
+        let wdir = if dist > 1.0e-4f32 { delta.div_s(dist) } else { lfwd }
+
+        let dist_gain = m.distance_model.gain(dist, ac.range_m)
+        let target_gain = if has_in {
+            m.seats[si].gain * dist_gain * ac.occlusion_gain * ac.direct_gain
+        } else {
+            0.0f32
+        }
+        let air_hz = sound.bank_air_cutoff(dist, ac.air_scale)
+        let lpf_hz = sound.bank_air_series(air_hz, ac.occlusion_lpf_hz)
+
+        let g_cur = m.seats[si].smoothed_gain
+        let g_step = (target_gain - g_cur) / sub_n.to_f32()
+        let seat_energy = 0.0f32
+        let er_cap = m.seats[si].er_delay.len()
+        let er_start = m.seats[si].er_cursor
+        let r_idx = m.seats[si].ring_read
+        let r_len = m.seats[si].ring_len
+        for i in 0u64..sub_n {
+            g_cur += g_step
+            let raw = 0.0f32
+            if r_len > 0u64 {
+                raw = if m.seats[si].muted { 0.0f32 } else { m.seats[si].pcm_ring[r_idx] }
+                r_idx = (r_idx + 1u64) & mask
+                r_len -= 1u64
+            }
+            let filt = m.seats[si].lpf.process_lowpass([raw, raw], lpf_hz, m.sin_tbl)[0u64]
+            let conditioned = filt * g_cur
+            m.scratch_mono[i] = conditioned
+            m.seats[si].er_delay[(er_start + i) % er_cap] = raw * dist_gain * m.seats[si].gain
+            seat_energy += conditioned * conditioned
+        }
+        m.seats[si].ring_read = r_idx
+        m.seats[si].ring_len = r_len
+        m.seats[si].smoothed_gain = target_gain
+        m.seats[si].er_cursor = (er_start + sub_n) % er_cap
+
+        if seat_energy <= 1.0e-12f32 && ac.early_tap_count == 0u32 { continue }
+
+        let wdir_arr = wdir.to_arr()
+        m.ambi_bus.encode_block_world(m.scratch_mono.view_of()[0u64..sub_n], wdir_arr, 0.35f32)
+
+        let lx = wdir.dot(lrgt)
+        let ly = wdir.dot(lup)
+        let lz = wdir.dot(lfwd)
+        let ears = sound.bank_head_ears(lx, ly, lz, 0.0875f32, 343.0f32)
+        let lat_l = std.f32.clamp(1.0f32 - 0.65f32 * lx, 0.20f32, 1.65f32)
+        let lat_r = std.f32.clamp(1.0f32 + 0.65f32 * lx, 0.20f32, 1.65f32)
+        for i in 0u64..sub_n {
+            let b = m.seats[si].binaural.process(m.scratch_mono[i], ears, m.shadow)
+            m.scratch_hrtf_l[i] += b[0u64] * lat_l * 0.72f32
+            m.scratch_hrtf_r[i] += b[1u64] * lat_r * 0.72f32
+        }
+
+        let ntaps = ac.early_tap_count.to_u64()
+        for t in 0u64..ntaps {
+            let tap = m.seats[si].early_taps[t]
+            let delay_samp = (pe_math.f32_max(tap.delay_s, 0.0f32) * VOIP_MIX_RATE).to_u64()
+            if delay_samp >= er_cap { continue }
+            let tap_gain = (tap.gain_low + tap.gain_mid + tap.gain_high) * (1.0f32 / 3.0f32)
+            if tap_gain <= 1.0e-5f32 { continue }
+            for i in 0u64..sub_n {
+                let rd = (er_start + i + er_cap - delay_samp) % er_cap
+                m.scratch_er[i] = m.seats[si].er_delay[rd]
+            }
+            m.ambi_bus.encode_block_world(m.scratch_er.view_of()[0u64..sub_n], tap.dir, tap_gain)
+        }
+
+        let wet_g = ac.wet_send * 0.45f32
+        if wet_g > 1.0e-4f32 {
+            let wl = wet_g * (0.5f32 + 0.25f32 * (-lx))
+            let wr = wet_g * (0.5f32 + 0.25f32 * lx)
+            for i in 0u64..sub_n {
+                let s = m.scratch_mono[i]
+                m.scratch_wet_l[i] += s * wl
+                m.scratch_wet_r[i] += s * wr
+            }
+        }
+    }
+
+    m.ambi_bus.rotate_and_decode_binaural(
+        sub_n,
+        mut m.scratch_sub_l.items.slice_mut(0u64, sub_n),
+        mut m.scratch_sub_r.items.slice_mut(0u64, sub_n),
+    )
+
+    let mg = m.master_gain
+    let block_peak = 0.0f32
+    for i in 0u64..sub_n {
+        let (rev_l, rev_r) = m.wet_reverb.process_sample(m.scratch_wet_l[i], m.scratch_wet_r[i])
+        let l = (m.scratch_sub_l[i] + m.scratch_hrtf_l[i] + rev_l) * mg
+        let r = (m.scratch_sub_r[i] + m.scratch_hrtf_r[i] + rev_r) * mg
+        let p = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+        if p > block_peak { block_peak = p }
+        out_left[i] = out_left[i] + l
+        out_right[i] = out_right[i] + r
+    }
+    if block_peak > m.peak { m.peak = block_peak }
+    m.frames_mixed += sub_n
+    block_peak > 1.0e-7f32
+}
+
+/// Mixes one full 20 ms (960-sample @ 48 kHz) stereo frame (`out_left[0..960]`, `out_right[0..960]`)
+/// through per-seat ray acoustics (distance attenuation + occlusion LPF + 3D early reflections),
+/// FOA/SOA Ambisonics encoding + Wigner-D 3D head-tracking rotation + binaural HRTF decode,
+/// RT60 wet room reverb, and master bus `sound.Limiter` — performing ZERO heap allocations!
+@deterministic
+pub fn VoipSpatialMixer.mix_frame_960(
+    mut m: VoipSpatialMixer,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let n_total0 = if out_left.len() < VOIP_MIX_FRAME { out_left.len() } else { VOIP_MIX_FRAME }
+    let n_total = if out_right.len() < n_total0 { out_right.len() } else { n_total0 }
+    if n_total == 0u64 { return }
+
+    let lpos = sound.bv3_arr(m.listener_pos)
+    let lfwd = sound.bv3_arr(m.listener_forward).try_norm() ?? sound.bv3(0.0f32, 0.0f32, -1.0f32)
+    let lrgt = sound.bv3_arr(m.listener_right).try_norm() ?? sound.bv3(1.0f32, 0.0f32, 0.0f32)
+    let lup  = sound.bv3_arr(m.listener_up).try_norm() ?? sound.bv3(0.0f32, 1.0f32, 0.0f32)
+
+    m.peak = 0.0f32
+    let block_off: u64 = 0u64
+    while block_off < n_total {
+        let rem = n_total - block_off
+        let sub_n = if rem < VOIP_MIX_SUBBLOCK { rem } else { VOIP_MIX_SUBBLOCK }
+
+        m.ambi_bus.clear()
+        for i in 0u64..sub_n {
+            m.scratch_wet_l[i] = 0.0f32
+            m.scratch_wet_r[i] = 0.0f32
+            m.scratch_hrtf_l[i] = 0.0f32
+            m.scratch_hrtf_r[i] = 0.0f32
+        }
+
+        let n_seats = m.seats.len()
+        for si in 0u64..n_seats {
+            if !m.seats[si].active { continue }
+            let muted = m.seats[si].muted
+            let has_in = m.seats[si].has_frame && !muted
+            let ac = m.seats[si].acoustics
+            let spos = sound.bv3_arr(m.seats[si].world_pos)
+            let delta = spos.sub(lpos)
+            let dist = delta.length()
+            let wdir = if dist > 1.0e-4f32 { delta.div_s(dist) } else { lfwd }
+
+            // Distance attenuation + ray-traced occlusion gain + air/occlusion LPF cutoff
+            let dist_gain = m.distance_model.gain(dist, ac.range_m)
+            let target_gain = if has_in {
+                m.seats[si].gain * dist_gain * ac.occlusion_gain * ac.direct_gain
+            } else {
+                0.0f32
+            }
+            let air_hz = sound.bank_air_cutoff(dist, ac.air_scale)
+            let lpf_hz = sound.bank_air_series(air_hz, ac.occlusion_lpf_hz)
+
+            // Smooth gain ramp across subblock & condition mono signal through TPT SVF occlusion LPF
+            let g_cur = m.seats[si].smoothed_gain
+            let g_step = (target_gain - g_cur) / sub_n.to_f32()
+            let seat_energy = 0.0f32
+            let er_cap = m.seats[si].er_delay.len()
+            let er_start = m.seats[si].er_cursor
+            for i in 0u64..sub_n {
+                g_cur += g_step
+                let raw = if has_in { m.seats[si].pcm_960[block_off + i] } else { 0.0f32 }
+                let filt = m.seats[si].lpf.process_lowpass([raw, raw], lpf_hz, m.sin_tbl)[0u64]
+                let conditioned = filt * g_cur
+                m.scratch_mono[i] = conditioned
+                m.seats[si].er_delay[(er_start + i) % er_cap] = raw * dist_gain * m.seats[si].gain
+                seat_energy += conditioned * conditioned
+            }
+            m.seats[si].smoothed_gain = target_gain
+            m.seats[si].er_cursor = (er_start + sub_n) % er_cap
+
+            if seat_energy <= 1.0e-12f32 && ac.early_tap_count == 0u32 { continue }
+
+            // 1. Direct path encoded into FOA/SOA AmbisonicsBus (rotated by Wigner-D below)
+            let wdir_arr = wdir.to_arr()
+            m.ambi_bus.encode_block_world(m.scratch_mono.view_of()[0u64..sub_n], wdir_arr, 0.35f32)
+
+            // 2. Direct path Brown & Duda structural HRTF + near-field lateral acoustic parallax
+            let lx = wdir.dot(lrgt)
+            let ly = wdir.dot(lup)
+            let lz = wdir.dot(lfwd)
+            let ears = sound.bank_head_ears(lx, ly, lz, 0.0875f32, 343.0f32)
+            let lat_l = std.f32.clamp(1.0f32 - 0.65f32 * lx, 0.20f32, 1.65f32)
+            let lat_r = std.f32.clamp(1.0f32 + 0.65f32 * lx, 0.20f32, 1.65f32)
+            for i in 0u64..sub_n {
+                let b = m.seats[si].binaural.process(m.scratch_mono[i], ears, m.shadow)
+                m.scratch_hrtf_l[i] += b[0u64] * lat_l * 0.72f32
+                m.scratch_hrtf_r[i] += b[1u64] * lat_r * 0.72f32
+            }
+
+            // 3. Ray-traced 3D Early Reflection taps encoded into the SAME FOA/SOA AmbisonicsBus!
+            let ntaps = ac.early_tap_count.to_u64()
+            for t in 0u64..ntaps {
+                let tap = m.seats[si].early_taps[t]
+                let delay_samp = (pe_math.f32_max(tap.delay_s, 0.0f32) * VOIP_MIX_RATE).to_u64()
+                if delay_samp >= er_cap { continue }
+                let tap_gain = (tap.gain_low + tap.gain_mid + tap.gain_high) * (1.0f32 / 3.0f32)
+                if tap_gain <= 1.0e-5f32 { continue }
+                for i in 0u64..sub_n {
+                    let rd = (er_start + i + er_cap - delay_samp) % er_cap
+                    m.scratch_er[i] = m.seats[si].er_delay[rd]
+                }
+                m.ambi_bus.encode_block_world(m.scratch_er.view_of()[0u64..sub_n], tap.dir, tap_gain)
+            }
+
+            // 4. Wet late RT60 reverb send (modulated by distance + ray-traced wet_gain)
+            let wet_g = ac.wet_send * 0.45f32
+            if wet_g > 1.0e-4f32 {
+                let wl = wet_g * (0.5f32 + 0.25f32 * (-lx))
+                let wr = wet_g * (0.5f32 + 0.25f32 * lx)
+                for i in 0u64..sub_n {
+                    let s = m.scratch_mono[i]
+                    m.scratch_wet_l[i] += s * wl
+                    m.scratch_wet_r[i] += s * wr
+                }
+            }
+        }
+
+        // Rotate entire FOA/SOA Ambisonic soundfield (direct + early reflections) via Wigner-D
+        // and decode binaurally into scratch_sub_l / scratch_sub_r (ZERO heap allocations!)
+        m.ambi_bus.rotate_and_decode_binaural(
+            sub_n,
+            mut m.scratch_sub_l.items.slice_mut(0u64, sub_n),
+            mut m.scratch_sub_r.items.slice_mut(0u64, sub_n),
+        )
+
+        // Sum Ambisonics soundfield + direct HRTF + RT60 late reverb -> Master Gain -> Limiter
+        let mg = m.master_gain
+        for i in 0u64..sub_n {
+            let (rev_l, rev_r) = m.wet_reverb.process_sample(m.scratch_wet_l[i], m.scratch_wet_r[i])
+            let l = (m.scratch_sub_l[i] + m.scratch_hrtf_l[i] + rev_l) * mg
+            let r = (m.scratch_sub_r[i] + m.scratch_hrtf_r[i] + rev_r) * mg
+            if m.enable_limiter {
+                let (ll, rr) = m.limiter.run(l, r)
+                l = ll
+                r = rr
+            }
+            let p = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+            if p > m.peak { m.peak = p }
+            out_left[block_off + i] = l
+            out_right[block_off + i] = r
+        }
+
+        block_off += sub_n
+    }
+
+    for si in 0u64..m.seats.len() {
+        m.seats[si].has_frame = false
+    }
+    m.frames_mixed += n_total
+}

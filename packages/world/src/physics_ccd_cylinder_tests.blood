@@ -1,0 +1,117 @@
+namespace world
+
+priv fn ccd_twin_post_shape(x: f32) -> Shape {
+    .Cylinder { radius: 0.2f32, half_height: 0.75f32, center: [x, 0.0f32, 0.0f32], axis: UPWARD_AXIS }
+}
+
+test "CCD casting from an overlapping cylinder still sees the next compound part" {
+    for shape in 0u64..4u64 {
+        let terrain = Terrain.default()
+        terrain.form = .Void
+        let world = Physics.default()
+        world.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let posts = Body.default()
+        posts.kind = .Static
+        let parts = Vec.new<Shape>()
+        parts.push(ccd_twin_post_shape(-0.24f32))
+        parts.push(ccd_twin_post_shape(2.65f32))
+        posts.shape = .Compound { parts: move parts }
+        posts.restitution = 0.5f32
+        assert world.insert("posts", posts, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        let bullet = Body.default()
+        bullet.kind = .Dynamic
+        bullet.ccd = true
+        bullet.lock_rotation = true
+        bullet.velocity = [200.0f32, 0.0f32, 0.0f32]
+        bullet.restitution = 0.5f32
+        bullet.shape = match shape {
+            0u64 => .Sphere { radius: 0.1f32 }
+            1u64 => .Capsule { radius: 0.1f32, half_height: 0.15f32 }
+            2u64 => .Box { half_extents: [0.1f32, 0.1f32, 0.1f32] }
+            _ => .Cylinder {
+                radius: 0.1f32, half_height: 0.15f32, center: [0.0f32, 0.0f32, 0.0f32], axis: UPWARD_AXIS
+            }
+        }
+        assert world.insert("bullet", bullet, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert world.step(terrain, 0.0f32) is .Ok(_)
+        let .Some(after) = world.pose("bullet") else { assert false; return }
+        assert after.translation[0u64] > 1.0f32 && after.translation[0u64] < 2.36f32
+        assert after.velocity[0u64] < 0.0f32
+    }
+}
+
+test "CCD does not mistake a ball outside a flat cylinder rim for a starting overlap" {
+    let terrain = Terrain.default()
+    terrain.form = .Void
+    let world = Physics.default()
+    world.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let post = Body.default()
+    post.kind = .Static
+    post.shape = ccd_twin_post_shape(0.0f32)
+    post.restitution = 0.5f32
+    assert world.insert("post", post, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let sphere = Body.default()
+    sphere.kind = .Dynamic
+    sphere.ccd = true
+    sphere.velocity = [-150.0f32, -150.0f32, 0.0f32]
+    sphere.shape = .Sphere { radius: 0.1f32 }
+    sphere.restitution = 0.5f32
+    // The centre lies 8 cm beyond each face. Its distance from the rim
+    // is 11.31 cm, despite its overlapping each face's projection.
+    assert world.insert("sphere", sphere, [0.28f32, 0.83f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert world.step(terrain, 0.0f32) is .Ok(_)
+    let .Some(after) = world.pose("sphere") else { assert false; return }
+    assert after.velocity[0u64] > 0.0f32 && after.velocity[1u64] > 0.0f32
+}
+
+test "CCD keeps angular travel when a rotating cylinder crosses a stationary ball" {
+    let t = Terrain.default()
+    t.form = .Void
+    let w = Physics.default()
+    w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let arm = Body.default()
+    arm.kind = .Kinematic
+    arm.shape = .Cylinder {
+        radius: 0.06f32, half_height: 0.85f32, center: [0.0f32, 0.0f32, 0.0f32], axis: UPWARD_AXIS
+    }
+    // A quarter turn in one step. The ball is clear at both endpoints.
+    arm.angular_velocity = [0.0f32, 0.0f32, -94.24778f32]
+    assert w.insert("arm", arm, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let ball = Body.default()
+    ball.kind = .Dynamic
+    ball.shape = .Sphere { radius: 0.08f32 }
+    ball.ccd = true
+    assert w.insert("ball", ball, [0.42f32, 0.42f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.step(t, 0.0f32) is .Ok(_)
+    let .Some(after) = w.pose("ball") else { assert false; return }
+    assert after.velocity[0u64] > 1.0f32
+}
+
+test "CCD limits island recasts to earlier impacts without hiding the next rebound" {
+    let t = Terrain.default()
+    t.form = .Void
+    for reversed in 0u64..2u64 {
+        let w = Physics.default()
+        w.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let post = Body.default()
+        post.kind = .Static
+        post.shape = ccd_twin_post_shape(0.0f32)
+        post.restitution = 1.0f32
+        let sign = if reversed == 0u64 { 1.0f32 } else { -1.0f32 }
+        assert w.insert("a", post, [sign * 1.05f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert w.insert("b", post, [sign * 2.05f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert w.insert("c", post, [-sign * 1.05f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        let ball = Body.default()
+        ball.kind = .Dynamic
+        ball.shape = .Sphere { radius: 0.1f32 }
+        ball.ccd = true
+        ball.restitution = 1.0f32
+        ball.velocity = [240.0f32, 0.0f32, 0.0f32]
+        assert w.insert("ball", ball, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        assert w.step(t, 0.0f32) is .Ok(_)
+        let .Some(after) = w.pose("ball") else { assert false; return }
+        // Three impacts after 0.75, 2.25 and 3.75 m of travel.
+        assert after.translation[0u64] > 0.48f32 && after.translation[0u64] < 0.52f32
+        assert after.velocity[0u64] < -239.0f32
+    }
+}

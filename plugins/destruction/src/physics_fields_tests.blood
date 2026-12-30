@@ -1,0 +1,153 @@
+/// Cross-domain Unified Physics Field integration tests for `pe-destruction`.
+/// Verifies:
+/// 1. Strictly O(1) dormant fast path (`NoPhysicsFields` and empty `PhysicsFieldStore`) produces
+///    bit-exact identical digests and `0` affected work.
+/// 2. Live `world.PhysicsField` `Strain` + `RadialImpulse` + `Vortex` mounted on `world.Physics`
+///    fractures breakable structures through `WorldPlugin.pre_physics` and launches/swirls debris.
+/// 3. `Anchor` field pins chunks and blocks fracture inside its volume.
+namespace pe_destruction
+
+priv fn pf_make_field(
+    id: u32,
+    shape: world.FieldShape,
+    falloff: world.FieldFalloff,
+    op: world.FieldOp,
+) -> world.PhysicsField {
+    world.PhysicsField {
+        id
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 4294967295u32
+        shape
+        falloff
+        op
+    }
+}
+
+test "destruction_physics_fields_dormant_is_bit_exact" {
+    let r_base = Ruin.of(one_ruin(), DRY)?
+    let r_empty_store = Ruin.of(one_ruin(), DRY)?
+    // Mount an empty field store (enabled: false field -> has_active_fields == false)
+    let off = pf_make_field(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.Strain { amount: 500.0f32 },
+    )
+    off.enabled = false
+    assert r_empty_store.physics.add_field(move off) is .Ok(())
+    assert !r_empty_store.physics.has_active_fields()
+
+    for tick in 1u32..=20u32 {
+        r_base.poses.begin_tick()
+        r_empty_store.poses.begin_tick()
+        if tick == 10u32 {
+            let blow = "{\"id\":\"house0\",\"point\":[97.3,0.4,51.9],\"radius\":2.2,\"strength\":50000}"
+            let _ = r_base.tell(tick, "strike", blow)?
+            let _ = r_empty_store.tell(tick, "strike", blow)?
+        }
+        r_base.pass(tick)?
+        r_empty_store.pass(tick)?
+    }
+    std.test.assert_eq(
+        "dormant PhysicsFieldStore matches baseline digest bit-exact",
+        pe_plugin.PluginState.digest(r_empty_store.state),
+        pe_plugin.PluginState.digest(r_base.state),
+    )
+
+    // Direct standalone `apply_physics_fields` with `NoPhysicsFields` returns 0 affected.
+    let aff_res = r_base.state.game.wrecks.apply_physics_fields(
+        r_base.state.game.models,
+        mut r_base.physics,
+        r_base.poses,
+        r_base.ground,
+        21u32,
+        1.0f32 / 60.0f32,
+        pe_plugin.NoPhysicsFields {},
+    )
+    assert aff_res == .Ok(0u32)
+}
+
+test "destruction_physics_fields_strain_impulse_vortex_and_anchor" {
+    // 1. Strain + RadialImpulse field mounted on `world.Physics` fractures `house0` without any manual strike command!
+    let r = Ruin.of(one_ruin(), DRY)?
+    let hit_pt: [f32; 3] = [104.1f32, 7.7f32, 56.3f32]
+    let blast_strain = pf_make_field(
+        10u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 5.5f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.Strain { amount: 90.0f32 },
+    )
+    let blast_imp = pf_make_field(
+        11u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 7.0f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.RadialImpulse { magnitude: 22.0f32 },
+    )
+    assert r.physics.add_field(move blast_strain) is .Ok(())
+    assert r.physics.add_field(move blast_imp) is .Ok(())
+
+    let digest_before = pe_plugin.PluginState.digest(r.state)
+    for tick in 1u32..=15u32 {
+        r.poses.begin_tick()
+        r.pass(tick)?
+    }
+    let digest_after = pe_plugin.PluginState.digest(r.state)
+    assert digest_before != digest_after
+    // Live wreck fractured and produced active flying/settled groups.
+    let cond_json = r.ask("condition", r#"{"target":"house0"}"#)?
+    assert cond_json.contains("\"broken\":true")
+    assert r.state.game.wrecks.live.ids().len() > 0u64
+
+    // 2. Adding a Vortex field on a second identical run diverges debris velocity/state deterministically.
+    let r_vortex = Ruin.of(one_ruin(), DRY)?
+    let s2 = pf_make_field(
+        10u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 5.5f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.Strain { amount: 90.0f32 },
+    )
+    let i2 = pf_make_field(
+        11u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 7.0f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.RadialImpulse { magnitude: 22.0f32 },
+    )
+    let v2 = pf_make_field(
+        12u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 18.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 32.0f32, centripetal_accel: 6.0f32 },
+    )
+    assert r_vortex.physics.add_field(move s2) is .Ok(())
+    assert r_vortex.physics.add_field(move i2) is .Ok(())
+    assert r_vortex.physics.add_field(move v2) is .Ok(())
+    for tick in 1u32..=15u32 {
+        r_vortex.poses.begin_tick()
+        r_vortex.pass(tick)?
+    }
+    assert pe_plugin.PluginState.digest(r_vortex.state) != digest_after
+
+    // 3. Anchor field shields the tower from the identical strain & impulse blast!
+    let r_anchor = Ruin.of(one_ruin(), DRY)?
+    let s3 = pf_make_field(
+        10u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 5.5f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.Strain { amount: 90.0f32 },
+    )
+    let anc = pf_make_field(
+        13u32,
+        world.FieldShape.Sphere { center: hit_pt, radius: 18.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Anchor,
+    )
+    assert r_anchor.physics.add_field(move s3) is .Ok(())
+    assert r_anchor.physics.add_field(move anc) is .Ok(())
+    for tick in 1u32..=10u32 {
+        r_anchor.poses.begin_tick()
+        r_anchor.pass(tick)?
+    }
+    let anchor_json = r_anchor.ask("condition", r#"{"target":"house0"}"#)?
+    assert anchor_json.contains("\"broken\":false")
+}

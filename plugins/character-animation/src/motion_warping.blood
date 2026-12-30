@@ -1,0 +1,1333 @@
+/// UE5/6-parity Motion Warping (`UMotionWarpingComponent` / Root-Motion Skew Warping)
+/// for `pe-animation` (`plugins/character-animation`).
+///
+/// Supports:
+/// - Multi-target named sync points (`WarpTarget`) with static world poses or live
+///   `follow_entity` + local `socket_offset`/`socket_rotation` tracking.
+/// - Normalized `[start_norm, end_norm]` AND tick-range `[start_tick, end_tick]` windows.
+/// - All 4 UE warp modes: `SkewTranslation`, `SkewTranslationAndRotation`,
+///   `ScaleRootMotion`, and `FixedWindow`.
+/// - Closed-loop telescoping root-motion warping (`solve_motion_warp`) that lands
+///   millimeter-exact on both static and dynamically moving targets while preserving the
+///   authored animation velocity curve shape, clamped max speed/stretch/angular bounds,
+///   and smooth SLERP facing alignment.
+/// - Multi-window chaining (e.g., approach -> vault peak -> landing) with exact boundary
+///   sub-stepping across arbitrary `dt`.
+/// - `@deterministic`, `caps: []`, zero `std.Unsafe`, zero FFI, floating-origin `shift_frame`,
+///   and canonical binary snapshot codec.
+namespace pe_animation
+
+// ============================================================================
+// Deterministic Quaternion & Angle Helpers for Motion/Pose/Control-Rig Warping
+// ============================================================================
+
+/// Wraps an angle in radians deterministically into `(-PI, PI]`.
+@deterministic
+@inline
+pub fn wrap_angle_pi(rad: f32) -> f32 {
+    let a = rad
+    let turns = std.f32.floor((a + PI_F32) / TAU_F32)
+    a - turns * TAU_F32
+}
+
+/// Shortest signed angular difference `wrap_angle_pi(to - from)` in `(-PI, PI]`.
+@deterministic
+@inline
+pub fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    wrap_angle_pi(to - from)
+}
+
+/// Extracts signed yaw angle (radians around `+Y`, zero along `+Z`) from quaternion `q`.
+@deterministic
+@inline
+pub fn yaw_from_quat(q: [f32; 4]) -> f32 {
+    let fwd = rot3(qnorm(q), FORWARD)
+    if fwd[0u64] * fwd[0u64] + fwd[2u64] * fwd[2u64] < 1.0e-8f32 {
+        0.0f32
+    } else {
+        pe_math.libm_atan2_f32(fwd[0u64], fwd[2u64])
+    }
+}
+
+/// Deterministic shortest-arc spherical linear interpolation (SLERP) between unit quaternions.
+@deterministic
+pub fn qslerp(a_in: [f32; 4], b_in: [f32; 4], t_in: f32) -> [f32; 4] {
+    let t = saturate(t_in)
+    let a = qnorm(a_in)
+    let b = qnorm(b_in)
+    let d = a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    if d < 0.0f32 {
+        d = -d
+        b = [-b[0u64], -b[1u64], -b[2u64], -b[3u64]]
+    }
+    if d > 0.9995f32 {
+        return qnorm([
+            a[0u64] + (b[0u64] - a[0u64]) * t,
+            a[1u64] + (b[1u64] - a[1u64]) * t,
+            a[2u64] + (b[2u64] - a[2u64]) * t,
+            a[3u64] + (b[3u64] - a[3u64]) * t,
+        ])
+    }
+    let theta = pe_math.libm_acos_f32(pe_math.f32_clamp(d, -1.0f32, 1.0f32))
+    let sin_t = pe_math.libm_sin_f32(theta)
+    if std.f32.abs(sin_t) < 1.0e-6f32 {
+        return a
+    }
+    let w0 = pe_math.libm_sin_f32((1.0f32 - t) * theta) / sin_t
+    let w1 = pe_math.libm_sin_f32(t * theta) / sin_t
+    qnorm([
+        a[0u64] * w0 + b[0u64] * w1,
+        a[1u64] * w0 + b[1u64] * w1,
+        a[2u64] * w0 + b[2u64] * w1,
+        a[3u64] * w0 + b[3u64] * w1,
+    ])
+}
+
+/// Shortest rotation angle in radians `[0, PI]` represented by quaternion `q`.
+@deterministic
+@inline
+pub fn quat_angle(q_in: [f32; 4]) -> f32 {
+    let q = qnorm(q_in)
+    let w = pe_math.f32_clamp(std.f32.abs(q[3u64]), 0.0f32, 1.0f32)
+    2.0f32 * pe_math.libm_acos_f32(w)
+}
+
+/// Clamps the rotation magnitude of quaternion `q` to at most `max_rad` radians.
+@deterministic
+pub fn clamp_quat_angle(q_in: [f32; 4], max_rad: f32) -> [f32; 4] {
+    if max_rad <= 0.0f32 { return IDENTITY }
+    let q = qnorm(q_in)
+    if q[3u64] < 0.0f32 {
+        q = [-q[0u64], -q[1u64], -q[2u64], -q[3u64]]
+    }
+    let ang = 2.0f32 * pe_math.libm_acos_f32(pe_math.f32_clamp(q[3u64], 0.0f32, 1.0f32))
+    if ang <= max_rad || ang < 1.0e-6f32 { return q }
+    let axis = normalized3(xyz(q), UP)
+    axis_angle_quat(axis, max_rad)
+}
+
+/// Converts a local-space root delta rotation into a world-space delta rotation (`q_next = q_delta_world * q_cur`).
+@deterministic
+@inline
+pub fn local_delta_rot_to_world(cur_rot: [f32; 4], local_delta_rot: [f32; 4]) -> [f32; 4] {
+    let r = qnorm(cur_rot)
+    qnorm(qmul(r, qmul(qnorm(local_delta_rot), qinv(r))))
+}
+
+// ============================================================================
+// Warp Target & Mode Definitions
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WarpMode {
+    SkewTranslation
+    SkewTranslationAndRotation
+    ScaleRootMotion
+    FixedWindow
+}
+
+@derive(Copy, Eq, Show)
+pub enum WarpWindowKind {
+    Normalized
+    TickRange
+}
+
+@derive(Copy, Eq, Show)
+pub enum WarpRotationType {
+    Default
+    Facing
+}
+
+priv fn warp_mode_to_u8(m: WarpMode) -> u8 {
+    match m {
+        .SkewTranslation => 0u8
+        .SkewTranslationAndRotation => 1u8
+        .ScaleRootMotion => 2u8
+        .FixedWindow => 3u8
+    }
+}
+
+priv fn warp_mode_from_u8(b: u8) -> WarpMode fails { AnimError } {
+    if b == 0u8 { return .SkewTranslation }
+    if b == 1u8 { return .SkewTranslationAndRotation }
+    if b == 2u8 { return .ScaleRootMotion }
+    if b == 3u8 { return .FixedWindow }
+    fail anim_err("invalid WarpMode byte ${b}")
+}
+
+priv fn warp_window_kind_to_u8(k: WarpWindowKind) -> u8 {
+    match k { .Normalized => 0u8, .TickRange => 1u8 }
+}
+
+priv fn warp_window_kind_from_u8(b: u8) -> WarpWindowKind fails { AnimError } {
+    if b == 0u8 { return .Normalized }
+    if b == 1u8 { return .TickRange }
+    fail anim_err("invalid WarpWindowKind byte ${b}")
+}
+
+priv fn warp_rot_type_to_u8(k: WarpRotationType) -> u8 {
+    match k { .Default => 0u8, .Facing => 1u8 }
+}
+
+priv fn warp_rot_type_from_u8(b: u8) -> WarpRotationType fails { AnimError } {
+    if b == 0u8 { return .Default }
+    if b == 1u8 { return .Facing }
+    fail anim_err("invalid WarpRotationType byte ${b}")
+}
+
+/// Named motion-warping sync point (UE `FMotionWarpingTarget` + window modifier config).
+@derive(Eq)
+pub struct WarpTarget {
+    pub name: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub follow_entity: Option<str>
+    pub socket_offset: [f32; 3]
+    pub socket_rotation: [f32; 4]
+    pub window_kind: WarpWindowKind
+    pub start_norm: f32
+    pub end_norm: f32
+    pub start_tick: u32
+    pub end_tick: u32
+    pub mode: WarpMode
+    pub rotation_type: WarpRotationType
+    pub warp_translation: bool
+    pub warp_rotation: bool
+    pub ignore_y_axis: bool
+    pub min_stretch: f32
+    pub max_stretch: f32
+    pub max_speed: f32
+    pub max_angular_speed: f32
+    pub priority: u32
+}
+
+pub fn WarpTarget.new(
+    name: str,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    start_norm: f32,
+    end_norm: f32,
+    mode: WarpMode,
+) -> WarpTarget {
+    let do_rot = match mode {
+        .SkewTranslation => false
+        .SkewTranslationAndRotation => true
+        .ScaleRootMotion => false
+        .FixedWindow => true
+    }
+    WarpTarget {
+        name: name.clone()
+        translation
+        rotation: qnorm(rotation)
+        follow_entity: .None
+        socket_offset: ZERO_V3
+        socket_rotation: IDENTITY
+        window_kind: .Normalized
+        start_norm: saturate(start_norm)
+        end_norm: saturate(end_norm)
+        start_tick: 0u32
+        end_tick: 0u32
+        mode
+        rotation_type: .Default
+        warp_translation: true
+        warp_rotation: do_rot
+        ignore_y_axis: false
+        min_stretch: 0.0f32
+        max_stretch: 0.0f32
+        max_speed: 0.0f32
+        max_angular_speed: 0.0f32
+        priority: 0u32
+    }
+}
+
+pub fn WarpTarget.tick_range(
+    name: str,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    start_tick: u32,
+    end_tick: u32,
+    mode: WarpMode,
+) -> WarpTarget {
+    let t = WarpTarget.new(name, translation, rotation, 0.0f32, 1.0f32, mode)
+    t.window_kind = .TickRange
+    t.start_tick = start_tick
+    t.end_tick = end_tick
+    t
+}
+
+pub fn WarpTarget.following(
+    name: str,
+    entity_id: str,
+    socket_offset: [f32; 3],
+    socket_rotation: [f32; 4],
+    start_norm: f32,
+    end_norm: f32,
+    mode: WarpMode,
+) -> WarpTarget {
+    let t = WarpTarget.new(name, ZERO_V3, IDENTITY, start_norm, end_norm, mode)
+    t.follow_entity = .Some(entity_id.clone())
+    t.socket_offset = socket_offset
+    t.socket_rotation = qnorm(socket_rotation)
+    t
+}
+
+pub fn WarpTarget.clone_target(t: WarpTarget) -> WarpTarget {
+    WarpTarget {
+        name: t.name.clone()
+        translation: t.translation
+        rotation: t.rotation
+        follow_entity: clone_opt_str(t.follow_entity)
+        socket_offset: t.socket_offset
+        socket_rotation: t.socket_rotation
+        window_kind: t.window_kind
+        start_norm: t.start_norm
+        end_norm: t.end_norm
+        start_tick: t.start_tick
+        end_tick: t.end_tick
+        mode: t.mode
+        rotation_type: t.rotation_type
+        warp_translation: t.warp_translation
+        warp_rotation: t.warp_rotation
+        ignore_y_axis: t.ignore_y_axis
+        min_stretch: t.min_stretch
+        max_stretch: t.max_stretch
+        max_speed: t.max_speed
+        max_angular_speed: t.max_angular_speed
+        priority: t.priority
+    }
+}
+
+/// Resolves live world `(translation, rotation)` for `target`, applying `socket_offset` and
+/// `socket_rotation` in `follow_pose`'s frame when following a dynamic entity.
+@deterministic
+pub fn WarpTarget.resolve_world_pose(t: WarpTarget, follow_pose: Option<ActorPose>) -> ([f32; 3], [f32; 4]) {
+    if t.follow_entity is .Some(_) {
+        if follow_pose is .Some(ap) {
+            let wp = ap.world_point(t.socket_offset)
+            let wr = qnorm(qmul(ap.rotation.to_array(), t.socket_rotation))
+            return (wp, wr)
+        }
+    }
+    let wp = add3(t.translation, rot3(t.rotation, t.socket_offset))
+    let wr = qnorm(qmul(t.rotation, t.socket_rotation))
+    (wp, wr)
+}
+
+@deterministic
+pub fn WarpTarget.is_active_at(t: WarpTarget, norm_t: f32, tick: u32) -> bool {
+    match t.window_kind {
+        .Normalized => t.end_norm > t.start_norm && norm_t >= t.start_norm - 1.0e-6f32 && norm_t < t.end_norm - 1.0e-6f32
+        .TickRange => t.end_tick > t.start_tick && tick >= t.start_tick && tick < t.end_tick
+    }
+}
+
+pub fn WarpTarget.encode(t: WarpTarget, mut w: BinWriter) {
+    w.str(t.name)
+    w.v3(t.translation); w.v4(t.rotation)
+    w.opt_str(t.follow_entity)
+    w.v3(t.socket_offset); w.v4(t.socket_rotation)
+    w.u8(warp_window_kind_to_u8(t.window_kind))
+    w.f32(t.start_norm); w.f32(t.end_norm)
+    w.u32(t.start_tick); w.u32(t.end_tick)
+    w.u8(warp_mode_to_u8(t.mode))
+    w.u8(warp_rot_type_to_u8(t.rotation_type))
+    w.bool(t.warp_translation); w.bool(t.warp_rotation); w.bool(t.ignore_y_axis)
+    w.f32(t.min_stretch); w.f32(t.max_stretch)
+    w.f32(t.max_speed); w.f32(t.max_angular_speed)
+    w.u32(t.priority)
+}
+
+pub fn WarpTarget.decode(mut r: BinReader, data: [u8]) -> WarpTarget fails { AnimError } {
+    WarpTarget {
+        name: r.string(data, MAX_STRING_LEN)?
+        translation: r.v3(data)?
+        rotation: r.v4(data)?
+        follow_entity: r.opt_str(data)?
+        socket_offset: r.v3(data)?
+        socket_rotation: r.v4(data)?
+        window_kind: warp_window_kind_from_u8(r.u8(data)?)?
+        start_norm: r.f32(data)?
+        end_norm: r.f32(data)?
+        start_tick: r.u32(data)?
+        end_tick: r.u32(data)?
+        mode: warp_mode_from_u8(r.u8(data)?)?
+        rotation_type: warp_rot_type_from_u8(r.u8(data)?)?
+        warp_translation: r.bool(data)?
+        warp_rotation: r.bool(data)?
+        ignore_y_axis: r.bool(data)?
+        min_stretch: r.f32(data)?
+        max_stretch: r.f32(data)?
+        max_speed: r.f32(data)?
+        max_angular_speed: r.f32(data)?
+        priority: r.u32(data)?
+    }
+}
+
+// ============================================================================
+// Sampled Root-Motion Curve (`RootMotionCurve`)
+// ============================================================================
+
+/// 32-byte sampled keyframe of authored clip-space root motion (`time_norm` in `[0, 1]`).
+@derive(Copy, Eq, Show)
+pub struct RootMotionSample {
+    pub time_norm: f32
+    pub pos: [f32; 3]
+    pub rot: [f32; 4]
+}
+
+/// Authored root-motion trajectory for a clip (piecewise linear translation + SLERP rotation).
+@derive(Eq)
+pub struct RootMotionCurve {
+    pub samples: Vec<RootMotionSample>
+}
+
+pub fn RootMotionCurve.new(move samples: Vec<RootMotionSample>) -> RootMotionCurve {
+    RootMotionCurve { samples: move samples }
+}
+
+pub fn RootMotionCurve.clone_curve(c: RootMotionCurve) -> RootMotionCurve {
+    let out = Vec.with_capacity<RootMotionSample>(c.samples.len())
+    for i in 0u64..c.samples.len() { out.push(c.samples[i]) }
+    RootMotionCurve { samples: move out }
+}
+
+/// Evaluates clip-space `(pos, rot)` at normalized clip time `u in [0, 1]`.
+@deterministic
+pub fn RootMotionCurve.sample_at(c: RootMotionCurve, u_in: f32) -> ([f32; 3], [f32; 4]) {
+    let n = c.samples.len()
+    if n == 0u64 { return (ZERO_V3, IDENTITY) }
+    let u = saturate(u_in)
+    if n == 1u64 || u <= c.samples[0u64].time_norm {
+        return (c.samples[0u64].pos, qnorm(c.samples[0u64].rot))
+    }
+    if u >= c.samples[n - 1u64].time_norm {
+        return (c.samples[n - 1u64].pos, qnorm(c.samples[n - 1u64].rot))
+    }
+    let lo = 0u64
+    let hi = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if c.samples[mid].time_norm <= u { lo = mid } else { hi = mid }
+    }
+    let s0 = c.samples[lo]
+    let s1 = c.samples[hi]
+    let span = s1.time_norm - s0.time_norm
+    let a = if span > 1.0e-7f32 { saturate((u - s0.time_norm) / span) } else { 0.0f32 }
+    (lerp3(s0.pos, s1.pos, a), qslerp(s0.rot, s1.rot, a))
+}
+
+/// Computes world-space root-motion delta `(delta_pos, delta_rot)` over `[u0, u1]` given
+/// clip-start world orientation `clip_start_rot`.
+@deterministic
+pub fn RootMotionCurve.world_delta(
+    c: RootMotionCurve,
+    u0: f32,
+    u1: f32,
+    clip_start_rot: [f32; 4],
+) -> ([f32; 3], [f32; 4]) {
+    let (p0, r0) = c.sample_at(u0)
+    let (p1, r1) = c.sample_at(u1)
+    let sr = qnorm(clip_start_rot)
+    let dp_world = rot3(sr, sub3(p1, p0))
+    let rw0 = qnorm(qmul(sr, r0))
+    let rw1 = qnorm(qmul(sr, r1))
+    let dr_world = qnorm(qmul(rw1, qinv(rw0)))
+    (dp_world, dr_world)
+}
+
+pub fn RootMotionCurve.encode(c: RootMotionCurve, mut w: BinWriter) {
+    w.u32(c.samples.len().to_u32())
+    for i in 0u64..c.samples.len() {
+        let s = c.samples[i]
+        w.f32(s.time_norm); w.v3(s.pos); w.v4(s.rot)
+    }
+}
+
+pub fn RootMotionCurve.decode(mut r: BinReader, data: [u8]) -> RootMotionCurve fails { AnimError } {
+    let n = r.seq_len(data, 32u64)?
+    let out = Vec.with_capacity<RootMotionSample>(n)
+    for _ in 0u64..n {
+        out.push(RootMotionSample {
+            time_norm: r.f32(data)?
+            pos: r.v3(data)?
+            rot: r.v4(data)?
+        })
+    }
+    RootMotionCurve { samples: move out }
+}
+
+// ============================================================================
+// Stateless Exact Root-Motion Delta Warper (`solve_motion_warp`)
+// ============================================================================
+
+/// Complete input frame for one deterministic `solve_motion_warp` step.
+pub struct MotionWarpInput {
+    pub cur_pos: [f32; 3]
+    pub cur_rot: [f32; 4]
+    pub raw_delta_pos: [f32; 3]
+    pub raw_delta_rot: [f32; 4]
+    pub remaining_anim_pos: [f32; 3]
+    pub remaining_anim_rot: [f32; 4]
+    pub target_pos: [f32; 3]
+    pub target_rot: [f32; 4]
+    pub window_progress: f32
+    pub window_next_progress: f32
+    pub dt: f32
+    pub mode: WarpMode
+    pub rotation_type: WarpRotationType
+    pub warp_translation: bool
+    pub warp_rotation: bool
+    pub ignore_y_axis: bool
+    pub min_stretch: f32
+    pub max_stretch: f32
+    pub max_speed: f32
+    pub max_angular_speed: f32
+}
+
+/// Result of one deterministic `solve_motion_warp` step.
+@derive(Eq)
+pub struct MotionWarpOutput {
+    pub active: bool
+    pub active_target: str
+    pub warped_delta_pos: [f32; 3]
+    pub warped_delta_rot: [f32; 4]
+    pub next_pos: [f32; 3]
+    pub next_rot: [f32; 4]
+    pub remaining_distance: f32
+    pub remaining_angle_rad: f32
+    pub applied_stretch: f32
+    pub clamped_speed: bool
+    pub window_alpha: f32
+}
+
+pub fn MotionWarpOutput.idle(cur_pos: [f32; 3], cur_rot: [f32; 4]) -> MotionWarpOutput {
+    MotionWarpOutput {
+        active: false
+        active_target: ""
+        warped_delta_pos: ZERO_V3
+        warped_delta_rot: IDENTITY
+        next_pos: cur_pos
+        next_rot: qnorm(cur_rot)
+        remaining_distance: 0.0f32
+        remaining_angle_rad: 0.0f32
+        applied_stretch: 1.0f32
+        clamped_speed: false
+        window_alpha: 0.0f32
+    }
+}
+
+pub fn MotionWarpOutput.clone_out(o: MotionWarpOutput) -> MotionWarpOutput {
+    MotionWarpOutput {
+        active: o.active
+        active_target: o.active_target.clone()
+        warped_delta_pos: o.warped_delta_pos
+        warped_delta_rot: o.warped_delta_rot
+        next_pos: o.next_pos
+        next_rot: o.next_rot
+        remaining_distance: o.remaining_distance
+        remaining_angle_rad: o.remaining_angle_rad
+        applied_stretch: o.applied_stretch
+        clamped_speed: o.clamped_speed
+        window_alpha: o.window_alpha
+    }
+}
+
+pub fn MotionWarpOutput.encode(o: MotionWarpOutput, mut w: BinWriter) {
+    w.bool(o.active); w.str(o.active_target)
+    w.v3(o.warped_delta_pos); w.v4(o.warped_delta_rot)
+    w.v3(o.next_pos); w.v4(o.next_rot)
+    w.f32(o.remaining_distance); w.f32(o.remaining_angle_rad)
+    w.f32(o.applied_stretch); w.bool(o.clamped_speed); w.f32(o.window_alpha)
+}
+
+pub fn MotionWarpOutput.decode(mut r: BinReader, data: [u8]) -> MotionWarpOutput fails { AnimError } {
+    MotionWarpOutput {
+        active: r.bool(data)?
+        active_target: r.string(data, MAX_STRING_LEN)?
+        warped_delta_pos: r.v3(data)?
+        warped_delta_rot: r.v4(data)?
+        next_pos: r.v3(data)?
+        next_rot: r.v4(data)?
+        remaining_distance: r.f32(data)?
+        remaining_angle_rad: r.f32(data)?
+        applied_stretch: r.f32(data)?
+        clamped_speed: r.bool(data)?
+        window_alpha: r.f32(data)?
+    }
+}
+
+/// Core exact root-motion delta warping solver (`UMotionWarpingComponent` / `SkewWarp`).
+///
+/// Closed-loop telescoping formulation:
+/// - In `SkewTranslation` / `SkewTranslationAndRotation`, the positional residual
+///   `E = (target_pos - cur_pos) - remaining_anim_pos` is injected proportionally to
+///   `alpha = |raw_delta_pos| / |remaining_anim_pos|` (falling back to `step_frac` when the
+///   authored clip has zero remaining translation, and `1.0` on the final window tick).
+///   For any monotonic root-motion curve (bell-shaped lunge, ease-in/ease-out jump, etc.),
+///   this telescopes identically to preserve the curve's velocity profile while landing
+///   millimeter-exact on both static and moving targets.
+/// - In `ScaleRootMotion`, aligns the authored root-motion chord to the target direction and
+///   scales proportionally by `|total_needed| / |remaining_anim_pos|` (clamped by stretch bounds).
+/// - In `FixedWindow`, distributes remaining translation and rotation uniformly across the
+///   remaining window fraction (`step_frac`).
+@deterministic
+pub fn solve_motion_warp(inp: MotionWarpInput) -> MotionWarpOutput {
+    let cur_rot = qnorm(inp.cur_rot)
+    let raw_rot = qnorm(inp.raw_delta_rot)
+    let rem_rot = qnorm(inp.remaining_anim_rot)
+    let p0 = saturate(inp.window_progress)
+    let p1 = pe_math.f32_clamp(inp.window_next_progress, p0, 1.0f32)
+    let rem_prog = 1.0f32 - p0
+    let step_frac = if rem_prog <= 1.0e-6f32 || p1 >= 0.99995f32 {
+        1.0f32
+    } else {
+        saturate((p1 - p0) / rem_prog)
+    }
+
+    let raw_step = inp.raw_delta_pos
+    let raw_rem = inp.remaining_anim_pos
+    let total_needed = sub3(inp.target_pos, inp.cur_pos)
+    if inp.ignore_y_axis {
+        raw_step[1u64] = 0.0f32
+        raw_rem[1u64] = 0.0f32
+        total_needed[1u64] = 0.0f32
+    }
+
+    let warped_dp = raw_step
+    let applied_stretch = 1.0f32
+    let clamped_speed = false
+
+    if inp.warp_translation {
+        let step_len = length3(raw_step)
+        let rem_len = length3(raw_rem)
+        match inp.mode {
+            .SkewTranslation | .SkewTranslationAndRotation => {
+                let err = sub3(total_needed, raw_rem)
+                let alpha = if step_frac >= 0.9999f32 {
+                    1.0f32
+                } else if rem_len > 1.0e-5f32 {
+                    saturate(step_len / rem_len)
+                } else {
+                    step_frac
+                }
+                warped_dp = add3(raw_step, scale3(err, alpha))
+                let wlen = length3(warped_dp)
+                if step_len > 1.0e-5f32 {
+                    applied_stretch = wlen / step_len
+                    let lo_s = if inp.min_stretch > 0.0f32 { inp.min_stretch } else { 0.0f32 }
+                    let hi_s = if inp.max_stretch > 0.0f32 { inp.max_stretch } else { F32_MAX }
+                    if hi_s >= lo_s && (applied_stretch < lo_s || applied_stretch > hi_s) {
+                        let clamped_s = pe_math.f32_clamp(applied_stretch, lo_s, hi_s)
+                        if wlen > 1.0e-6f32 {
+                            warped_dp = scale3(warped_dp, (step_len * clamped_s) / wlen)
+                        }
+                        applied_stretch = clamped_s
+                    }
+                }
+            }
+            .ScaleRootMotion => {
+                let need_len = length3(total_needed)
+                if rem_len > 1.0e-5f32 {
+                    let s = need_len / rem_len
+                    let lo_s = if inp.min_stretch > 0.0f32 { inp.min_stretch } else { 0.0f32 }
+                    let hi_s = if inp.max_stretch > 0.0f32 { inp.max_stretch } else { F32_MAX }
+                    if hi_s >= lo_s {
+                        s = pe_math.f32_clamp(s, lo_s, hi_s)
+                    }
+                    applied_stretch = s
+                    if need_len > 1.0e-6f32 {
+                        let q_align = turn(normalized3(raw_rem, FORWARD), normalized3(total_needed, FORWARD))
+                        warped_dp = scale3(rot3(q_align, raw_step), s)
+                    } else {
+                        warped_dp = ZERO_V3
+                    }
+                } else {
+                    warped_dp = scale3(total_needed, step_frac)
+                    applied_stretch = 1.0f32
+                }
+            }
+            .FixedWindow => {
+                warped_dp = scale3(total_needed, step_frac)
+                if step_len > 1.0e-5f32 {
+                    applied_stretch = length3(warped_dp) / step_len
+                }
+            }
+        }
+
+        if inp.max_speed > 0.0f32 && inp.dt > 1.0e-6f32 {
+            let max_step = inp.max_speed * inp.dt
+            let cur_len = length3(warped_dp)
+            if cur_len > max_step && cur_len > 1.0e-6f32 {
+                warped_dp = scale3(warped_dp, max_step / cur_len)
+                clamped_speed = true
+            }
+        }
+    }
+
+    if inp.ignore_y_axis {
+        warped_dp[1u64] = inp.raw_delta_pos[1u64]
+    }
+
+    // Rotation warping (smooth shortest-arc SLERP alignment + optional angular speed clamp)
+    let warped_dr = raw_rot
+    let do_rot = inp.warp_rotation || (inp.mode is .SkewTranslationAndRotation)
+    let goal_rot = qnorm(inp.target_rot)
+    if inp.rotation_type is .Facing {
+        let to_xz: [f32; 3] = [inp.target_pos[0u64] - inp.cur_pos[0u64], 0.0f32, inp.target_pos[2u64] - inp.cur_pos[2u64]]
+        if len_sq3(to_xz) > 1.0e-6f32 {
+            let yaw = pe_math.libm_atan2_f32(to_xz[0u64], to_xz[2u64])
+            goal_rot = axis_angle_quat(UP, yaw)
+        } else {
+            goal_rot = axis_angle_quat(UP, yaw_from_quat(inp.target_rot))
+        }
+    }
+
+    if do_rot {
+        let predicted_end_rot = qnorm(qmul(rem_rot, cur_rot))
+        let rot_err = qnorm(qmul(goal_rot, qinv(predicted_end_rot)))
+        if rot_err[3u64] < 0.0f32 {
+            rot_err = [-rot_err[0u64], -rot_err[1u64], -rot_err[2u64], -rot_err[3u64]]
+        }
+        let extra = qslerp(IDENTITY, rot_err, step_frac)
+        if inp.max_angular_speed > 0.0f32 && inp.dt > 1.0e-6f32 {
+            extra = clamp_quat_angle(extra, inp.max_angular_speed * inp.dt)
+        }
+        warped_dr = qnorm(qmul(extra, raw_rot))
+    }
+
+    let next_pos = add3(inp.cur_pos, warped_dp)
+    let next_rot = qnorm(qmul(warped_dr, cur_rot))
+    let rem_vec = sub3(inp.target_pos, next_pos)
+    if inp.ignore_y_axis { rem_vec[1u64] = 0.0f32 }
+    let rem_dist = length3(rem_vec)
+    let rem_ang = quat_angle(qmul(goal_rot, qinv(next_rot)))
+
+    MotionWarpOutput {
+        active: true
+        active_target: ""
+        warped_delta_pos: warped_dp
+        warped_delta_rot: warped_dr
+        next_pos
+        next_rot
+        remaining_distance: rem_dist
+        remaining_angle_rad: rem_ang
+        applied_stretch
+        clamped_speed
+        window_alpha: p1
+    }
+}
+
+// ============================================================================
+// Multi-Window Actor Track (`MotionWarpTrack`)
+// ============================================================================
+
+/// Per-actor motion-warping controller managing multiple named sync targets,
+/// optional `RootMotionCurve`, live world pose state, and multi-window chaining.
+pub struct MotionWarpTrack {
+    pub targets: Vec<WarpTarget>
+    pub curve: Option<RootMotionCurve>
+    pub clip_duration: f32
+    pub clip_time: f32
+    pub clip_start_rot: [f32; 4]
+    pub current_pos: [f32; 3]
+    pub current_rot: [f32; 4]
+    pub last_output: MotionWarpOutput
+    pub enabled: bool
+    pub last_tick: u32
+}
+
+pub fn MotionWarpTrack.new(
+    start_pos: [f32; 3],
+    start_rot: [f32; 4],
+    clip_duration: f32,
+) -> MotionWarpTrack {
+    let sr = qnorm(start_rot)
+    MotionWarpTrack {
+        targets: Vec.new<WarpTarget>()
+        curve: .None
+        clip_duration: pe_math.f32_max(clip_duration, 1.0e-4f32)
+        clip_time: 0.0f32
+        clip_start_rot: sr
+        current_pos: start_pos
+        current_rot: sr
+        last_output: MotionWarpOutput.idle(start_pos, sr)
+        enabled: true
+        last_tick: 0u32
+    }
+}
+
+pub fn MotionWarpTrack.clone_track(tr: MotionWarpTrack) -> MotionWarpTrack {
+    let targets = Vec.with_capacity<WarpTarget>(tr.targets.len())
+    for i in 0u64..tr.targets.len() { targets.push(tr.targets[i].clone_target()) }
+    let curve: Option<RootMotionCurve> = match tr.curve {
+        .Some(c) => .Some(c.clone_curve())
+        .None => .None
+    }
+    MotionWarpTrack {
+        targets: move targets
+        curve: move curve
+        clip_duration: tr.clip_duration
+        clip_time: tr.clip_time
+        clip_start_rot: tr.clip_start_rot
+        current_pos: tr.current_pos
+        current_rot: tr.current_rot
+        last_output: tr.last_output.clone_out()
+        enabled: tr.enabled
+        last_tick: tr.last_tick
+    }
+}
+
+/// Inserts or replaces a named `WarpTarget` sync point on this actor's track.
+pub fn MotionWarpTrack.add_or_update_target(mut tr: MotionWarpTrack, move target: WarpTarget) {
+    for i in 0u64..tr.targets.len() {
+        if tr.targets[i].name == target.name {
+            tr.targets[i] = move target
+            return
+        }
+    }
+    tr.targets.push(move target)
+}
+
+/// Updates world pose of an existing named sync point (e.g., moving enemy or door handle).
+@deterministic
+pub fn MotionWarpTrack.update_target_pose(
+    mut tr: MotionWarpTrack,
+    name: str,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> bool {
+    for i in 0u64..tr.targets.len() {
+        if tr.targets[i].name == name {
+            tr.targets[i].translation = translation
+            tr.targets[i].rotation = qnorm(rotation)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes a named `WarpTarget` sync point.
+pub fn MotionWarpTrack.remove_target(mut tr: MotionWarpTrack, name: str) -> bool {
+    let idx_opt: Option<u64> = .None
+    for i in 0u64..tr.targets.len() {
+        if tr.targets[i].name == name {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    if idx_opt is .Some(idx) {
+        let last = tr.targets.len() - 1u64
+        if idx != last {
+            tr.targets[idx] = tr.targets[last].clone_target()
+        }
+        let _ = tr.targets.pop() catch { std.NotFound => return true }
+        return true
+    }
+    false
+}
+
+/// Returns `true` if any target on `tr` uses `WarpMode.FixedWindow` (which does not require a `RootMotionCurve`).
+@deterministic
+pub fn MotionWarpTrack.has_fixed_window_target(tr: MotionWarpTrack) -> bool {
+    for i in 0u64..tr.targets.len() {
+        if tr.targets[i].mode is .FixedWindow { return true }
+    }
+    false
+}
+
+/// Selects the highest-priority active sync point index at `(norm_t, tick)`.
+@deterministic
+pub fn MotionWarpTrack.select_active_target(tr: MotionWarpTrack, norm_t: f32, tick: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_prio: u32 = 0u32
+    let best_end: f32 = F32_MAX
+    for i in 0u64..tr.targets.len() {
+        let t = tr.targets[i]
+        if !t.is_active_at(norm_t, tick) { continue }
+        let end_key = match t.window_kind {
+            .Normalized => t.end_norm
+            .TickRange => t.end_tick.to_f32()
+        }
+        let better = match best {
+            .None => true
+            .Some(_) => t.priority > best_prio || (t.priority == best_prio && end_key < best_end)
+        }
+        if better {
+            best = .Some(i)
+            best_prio = t.priority
+            best_end = end_key
+        }
+    }
+    best
+}
+
+/// Steps the track with explicit authored deltas `(raw_delta_pos, raw_delta_rot, remaining_anim_pos, remaining_anim_rot)`.
+@deterministic
+pub fn MotionWarpTrack.step_with_deltas(
+    mut tr: MotionWarpTrack,
+    tick: u32,
+    dt: f32,
+    raw_delta_pos: [f32; 3],
+    raw_delta_rot: [f32; 4],
+    remaining_anim_pos: [f32; 3],
+    remaining_anim_rot: [f32; 4],
+    follow_pose: Option<ActorPose>,
+) -> MotionWarpOutput {
+    let norm0 = saturate(tr.clip_time / tr.clip_duration)
+    let next_time = pe_math.f32_min(tr.clip_time + dt, tr.clip_duration)
+    let norm1 = saturate(next_time / tr.clip_duration)
+    tr.clip_time = next_time
+    tr.last_tick = tick
+
+    if !tr.enabled {
+        let next_pos = add3(tr.current_pos, raw_delta_pos)
+        let next_rot = qnorm(qmul(qnorm(raw_delta_rot), tr.current_rot))
+        tr.current_pos = next_pos
+        tr.current_rot = next_rot
+        let out = MotionWarpOutput {
+            active: false, active_target: "", warped_delta_pos: raw_delta_pos,
+            warped_delta_rot: qnorm(raw_delta_rot), next_pos, next_rot,
+            remaining_distance: 0.0f32, remaining_angle_rad: 0.0f32,
+            applied_stretch: 1.0f32, clamped_speed: false, window_alpha: 0.0f32,
+        }
+        tr.last_output = out.clone_out()
+        return move out
+    }
+
+    let .Some(tidx) = tr.select_active_target(norm0, tick) else {
+        let next_pos = add3(tr.current_pos, raw_delta_pos)
+        let next_rot = qnorm(qmul(qnorm(raw_delta_rot), tr.current_rot))
+        tr.current_pos = next_pos
+        tr.current_rot = next_rot
+        let out = MotionWarpOutput {
+            active: false, active_target: "", warped_delta_pos: raw_delta_pos,
+            warped_delta_rot: qnorm(raw_delta_rot), next_pos, next_rot,
+            remaining_distance: 0.0f32, remaining_angle_rad: 0.0f32,
+            applied_stretch: 1.0f32, clamped_speed: false, window_alpha: 0.0f32,
+        }
+        tr.last_output = out.clone_out()
+        return move out
+    }
+
+    let tgt = tr.targets[tidx]
+    let (wp0, wp1) = match tgt.window_kind {
+        .Normalized => {
+            let span = pe_math.f32_max(tgt.end_norm - tgt.start_norm, 1.0e-6f32)
+            (saturate((norm0 - tgt.start_norm) / span), saturate((norm1 - tgt.start_norm) / span))
+        }
+        .TickRange => {
+            let span = pe_math.f32_max((tgt.end_tick - tgt.start_tick).to_f32(), 1.0f32)
+            let p0 = saturate(sat_sub_u32(tick, tgt.start_tick).to_f32() / span)
+            let p1 = saturate(sat_sub_u32(sat_add_u32(tick, 1u32), tgt.start_tick).to_f32() / span)
+            (p0, p1)
+        }
+    }
+    let (tpos, trot) = tgt.resolve_world_pose(follow_pose)
+    let out = solve_motion_warp(MotionWarpInput {
+        cur_pos: tr.current_pos
+        cur_rot: tr.current_rot
+        raw_delta_pos
+        raw_delta_rot
+        remaining_anim_pos
+        remaining_anim_rot
+        target_pos: tpos
+        target_rot: trot
+        window_progress: wp0
+        window_next_progress: wp1
+        dt
+        mode: tgt.mode
+        rotation_type: tgt.rotation_type
+        warp_translation: tgt.warp_translation
+        warp_rotation: tgt.warp_rotation
+        ignore_y_axis: tgt.ignore_y_axis
+        min_stretch: tgt.min_stretch
+        max_stretch: tgt.max_stretch
+        max_speed: tgt.max_speed
+        max_angular_speed: tgt.max_angular_speed
+    })
+    out.active_target = tgt.name.clone()
+    tr.current_pos = out.next_pos
+    tr.current_rot = out.next_rot
+    tr.last_output = out.clone_out()
+    out
+}
+
+/// Steps a curve-driven multi-window `MotionWarpTrack` across `dt`, automatically sub-stepping
+/// across window boundaries (e.g., Approach -> VaultPeak -> VaultLand) and resolving live
+/// `follow_entity` poses through `AnimPhysicsApi` / `AnimPosesApi`.
+@deterministic
+pub fn MotionWarpTrack.step_curve_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut tr: MotionWarpTrack,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    poses: S,
+) -> MotionWarpOutput {
+    if !tr.enabled || dt <= 0.0f32 {
+        tr.last_tick = tick
+        return tr.last_output.clone_out()
+    }
+    let start_pos = tr.current_pos
+    let start_rot = tr.current_rot
+    let target_time = pe_math.f32_min(tr.clip_time + dt, tr.clip_duration)
+    let sub_steps = 0u32
+    let last_active_name = ""
+    let any_active = false
+    let final_rem_dist = 0.0f32
+    let final_rem_ang = 0.0f32
+    let final_stretch = 1.0f32
+    let final_clamped = false
+    let final_alpha = 0.0f32
+
+    while tr.clip_time < target_time - 1.0e-7f32 && sub_steps < 8u32 {
+        sub_steps += 1u32
+        let u0 = saturate(tr.clip_time / tr.clip_duration)
+        let u_goal = saturate(target_time / tr.clip_duration)
+        let active_opt = tr.select_active_target(u0, tick)
+
+        // Sub-step to exact window start or end boundary so multi-window chains hit every sync point!
+        let u_step_end = u_goal
+        if active_opt is .Some(tidx) {
+            let tgt = tr.targets[tidx]
+            if tgt.window_kind is .Normalized && tgt.end_norm < u_step_end && tgt.end_norm > u0 + 1.0e-7f32 {
+                u_step_end = tgt.end_norm
+            }
+        } else {
+            for ti in 0u64..tr.targets.len() {
+                let t = tr.targets[ti]
+                if t.window_kind is .Normalized && t.start_norm > u0 + 1.0e-7f32 && t.start_norm < u_step_end {
+                    u_step_end = t.start_norm
+                }
+            }
+        }
+
+        let seg_dt = (u_step_end - u0) * tr.clip_duration
+        if seg_dt <= 1.0e-7f32 {
+            tr.clip_time = target_time
+            break
+        }
+
+        if active_opt is .Some(tidx) {
+            let tgt = tr.targets[tidx]
+            let u_win_end = match tgt.window_kind {
+                .Normalized => tgt.end_norm
+                .TickRange => {
+                    let rem_ticks = sat_sub_u32(tgt.end_tick, tick).to_f32()
+                    saturate(u0 + (rem_ticks * DT_60HZ) / tr.clip_duration)
+                }
+            }
+            let (raw_dp, raw_dr) = match tr.curve {
+                .Some(c) => c.world_delta(u0, u_step_end, tr.clip_start_rot)
+                .None => (ZERO_V3, IDENTITY)
+            }
+            let (rem_dp, rem_dr) = match tr.curve {
+                .Some(c) => c.world_delta(u0, pe_math.f32_max(u_win_end, u_step_end), tr.clip_start_rot)
+                .None => (ZERO_V3, IDENTITY)
+            }
+            let follow_pose: Option<ActorPose> = match tgt.follow_entity {
+                .Some(eid) => actor_pose_api<T, P, S>(eid, physics, poses)
+                .None => .None
+            }
+            let (wp0, wp1) = match tgt.window_kind {
+                .Normalized => {
+                    let span = pe_math.f32_max(tgt.end_norm - tgt.start_norm, 1.0e-6f32)
+                    (saturate((u0 - tgt.start_norm) / span), saturate((u_step_end - tgt.start_norm) / span))
+                }
+                .TickRange => {
+                    let span = pe_math.f32_max((tgt.end_tick - tgt.start_tick).to_f32(), 1.0f32)
+                    (
+                        saturate(sat_sub_u32(tick, tgt.start_tick).to_f32() / span),
+                        saturate(sat_sub_u32(sat_add_u32(tick, 1u32), tgt.start_tick).to_f32() / span),
+                    )
+                }
+            }
+            let (tpos, trot) = tgt.resolve_world_pose(follow_pose)
+            let sub_out = solve_motion_warp(MotionWarpInput {
+                cur_pos: tr.current_pos
+                cur_rot: tr.current_rot
+                raw_delta_pos: raw_dp
+                raw_delta_rot: raw_dr
+                remaining_anim_pos: rem_dp
+                remaining_anim_rot: rem_dr
+                target_pos: tpos
+                target_rot: trot
+                window_progress: wp0
+                window_next_progress: wp1
+                dt: seg_dt
+                mode: tgt.mode
+                rotation_type: tgt.rotation_type
+                warp_translation: tgt.warp_translation
+                warp_rotation: tgt.warp_rotation
+                ignore_y_axis: tgt.ignore_y_axis
+                min_stretch: tgt.min_stretch
+                max_stretch: tgt.max_stretch
+                max_speed: tgt.max_speed
+                max_angular_speed: tgt.max_angular_speed
+            })
+            tr.current_pos = sub_out.next_pos
+            tr.current_rot = sub_out.next_rot
+            any_active = true
+            last_active_name = tgt.name.clone()
+            final_rem_dist = sub_out.remaining_distance
+            final_rem_ang = sub_out.remaining_angle_rad
+            final_stretch = sub_out.applied_stretch
+            final_clamped = final_clamped || sub_out.clamped_speed
+            final_alpha = sub_out.window_alpha
+        } else {
+            let (raw_dp, raw_dr) = match tr.curve {
+                .Some(c) => c.world_delta(u0, u_step_end, tr.clip_start_rot)
+                .None => (ZERO_V3, IDENTITY)
+            }
+            tr.current_pos = add3(tr.current_pos, raw_dp)
+            tr.current_rot = qnorm(qmul(raw_dr, tr.current_rot))
+        }
+        tr.clip_time = pe_math.f32_min(u_step_end * tr.clip_duration, target_time)
+    }
+
+    tr.last_tick = tick
+    let total_dp = sub3(tr.current_pos, start_pos)
+    let total_dr = qnorm(qmul(tr.current_rot, qinv(start_rot)))
+    let out = MotionWarpOutput {
+        active: any_active
+        active_target: move last_active_name
+        warped_delta_pos: total_dp
+        warped_delta_rot: total_dr
+        next_pos: tr.current_pos
+        next_rot: tr.current_rot
+        remaining_distance: final_rem_dist
+        remaining_angle_rad: final_rem_ang
+        applied_stretch: final_stretch
+        clamped_speed: final_clamped
+        window_alpha: final_alpha
+    }
+    tr.last_output = out.clone_out()
+    out
+}
+
+/// Floating-origin rebasing for all world-space coordinates in a `MotionWarpTrack`.
+@deterministic
+pub fn MotionWarpTrack.shift_frame(mut tr: MotionWarpTrack, delta: [f32; 3]) {
+    tr.current_pos = add3(tr.current_pos, delta)
+    tr.last_output.next_pos = add3(tr.last_output.next_pos, delta)
+    for i in 0u64..tr.targets.len() {
+        if tr.targets[i].follow_entity is .None {
+            tr.targets[i].translation = add3(tr.targets[i].translation, delta)
+        }
+    }
+}
+
+pub fn MotionWarpTrack.encode(tr: MotionWarpTrack, mut w: BinWriter) {
+    w.u32(tr.targets.len().to_u32())
+    for i in 0u64..tr.targets.len() { tr.targets[i].encode(mut w) }
+    match tr.curve {
+        .Some(c) => { w.bool(true); c.encode(mut w) }
+        .None => w.bool(false)
+    }
+    w.f32(tr.clip_duration); w.f32(tr.clip_time)
+    w.v4(tr.clip_start_rot)
+    w.v3(tr.current_pos); w.v4(tr.current_rot)
+    tr.last_output.encode(mut w)
+    w.bool(tr.enabled); w.u32(tr.last_tick)
+}
+
+pub fn MotionWarpTrack.decode(mut r: BinReader, data: [u8]) -> MotionWarpTrack fails { AnimError } {
+    let nt = r.seq_len(data, 16u64)?
+    let targets = Vec.with_capacity<WarpTarget>(nt)
+    for _ in 0u64..nt { targets.push(WarpTarget.decode(mut r, data)?) }
+    let curve: Option<RootMotionCurve> = if r.bool(data)? {
+        .Some(RootMotionCurve.decode(mut r, data)?)
+    } else {
+        .None
+    }
+    let clip_duration = r.f32(data)?
+    let clip_time = r.f32(data)?
+    let clip_start_rot = r.v4(data)?
+    let current_pos = r.v3(data)?
+    let current_rot = r.v4(data)?
+    let last_output = MotionWarpOutput.decode(mut r, data)?
+    let enabled = r.bool(data)?
+    let last_tick = r.u32(data)?
+    MotionWarpTrack {
+        targets: move targets, curve: move curve, clip_duration, clip_time,
+        clip_start_rot, current_pos, current_rot, last_output: move last_output,
+        enabled, last_tick,
+    }
+}
+
+pub fn MotionWarpTrack.to_json_str(tr: MotionWarpTrack) -> str {
+    "{\"enabled\":${if tr.enabled { "true" } else { "false" }},\"targets\":${tr.targets.len()},\"clipTime\":${json_fmt_f32(tr.clip_time)},\"clipDuration\":${json_fmt_f32(tr.clip_duration)},\"currentPos\":${json_fmt_v3(tr.current_pos)},\"currentRot\":${json_fmt_v4(tr.current_rot)},\"active\":${if tr.last_output.active { "true" } else { "false" }},\"activeTarget\":${json_esc(tr.last_output.active_target)},\"remainingDistance\":${json_fmt_f32(tr.last_output.remaining_distance)},\"lastTick\":${tr.last_tick}}"
+}
+
+priv fn parse_warp_mode_str(s: str) -> WarpMode fails { AnimError } {
+    if s == "skewTranslation" || s == "SkewTranslation" { return .SkewTranslation }
+    if s == "skewTranslationAndRotation" || s == "SkewTranslationAndRotation" { return .SkewTranslationAndRotation }
+    if s == "scaleRootMotion" || s == "ScaleRootMotion" { return .ScaleRootMotion }
+    if s == "fixedWindow" || s == "FixedWindow" { return .FixedWindow }
+    fail anim_err("unknown MotionWarp mode '${s}'")
+}
+
+priv fn parse_warp_target_json(v: std.json.Value) -> WarpTarget fails { AnimError } {
+    let name = match json_get_some(v, "name") {
+        .Some(nv) => json_parse_str(nv, "MotionWarp.target.name")?
+        .None => "Target"
+    }
+    let pos = match json_get_some(v, "translation") {
+        .Some(pv) => json_parse_v3(pv, "MotionWarp.target.translation")?
+        .None => match json_get_some(v, "pos") {
+            .Some(pv) => json_parse_v3(pv, "MotionWarp.target.pos")?
+            .None => ZERO_V3
+        }
+    }
+    let rot = match json_get_some(v, "rotation") {
+        .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.target.rotation")?)
+        .None => match json_get_some(v, "rot") {
+            .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.target.rot")?)
+            .None => IDENTITY
+        }
+    }
+    let mode: WarpMode = match json_get_some(v, "mode") {
+        .Some(mv) => parse_warp_mode_str(json_parse_str(mv, "MotionWarp.target.mode")?)?
+        .None => WarpMode.FixedWindow
+    }
+    let start_norm = match json_get_some(v, "startNorm") {
+        .Some(sv) => json_parse_f32(sv, "MotionWarp.target.startNorm")?
+        .None => 0.0f32
+    }
+    let end_norm = match json_get_some(v, "endNorm") {
+        .Some(ev) => json_parse_f32(ev, "MotionWarp.target.endNorm")?
+        .None => 1.0f32
+    }
+    let t = WarpTarget.new(name, pos, rot, start_norm, end_norm, mode)
+    if json_get_some(v, "startTick") is .Some(stv) && json_get_some(v, "endTick") is .Some(etv) {
+        t.window_kind = .TickRange
+        t.start_tick = json_parse_u32(stv, "MotionWarp.target.startTick")?
+        t.end_tick = json_parse_u32(etv, "MotionWarp.target.endTick")?
+    }
+    if json_get_some(v, "followEntity") is .Some(fv) {
+        t.follow_entity = json_parse_opt_str(fv, "MotionWarp.target.followEntity")?
+    }
+    if json_get_some(v, "socketOffset") is .Some(sov) {
+        t.socket_offset = json_parse_v3(sov, "MotionWarp.target.socketOffset")?
+    }
+    if json_get_some(v, "socketRotation") is .Some(srv) {
+        t.socket_rotation = qnorm(json_parse_v4(srv, "MotionWarp.target.socketRotation")?)
+    }
+    if json_get_some(v, "rotationType") is .Some(rtv) {
+        let rts = json_parse_str(rtv, "MotionWarp.target.rotationType")?
+        if rts == "facing" || rts == "Facing" { t.rotation_type = .Facing }
+        else if rts == "default" || rts == "Default" { t.rotation_type = .Default }
+        else { fail anim_err("unknown MotionWarp rotationType '${rts}'") }
+    }
+    if json_get_some(v, "warpTranslation") is .Some(wtv) {
+        t.warp_translation = json_parse_bool(wtv, "MotionWarp.target.warpTranslation")?
+    }
+    if json_get_some(v, "warpRotation") is .Some(wrv) {
+        t.warp_rotation = json_parse_bool(wrv, "MotionWarp.target.warpRotation")?
+    }
+    if json_get_some(v, "ignoreYAxis") is .Some(iyv) {
+        t.ignore_y_axis = json_parse_bool(iyv, "MotionWarp.target.ignoreYAxis")?
+    }
+    if json_get_some(v, "minStretch") is .Some(msv) {
+        t.min_stretch = json_parse_f32(msv, "MotionWarp.target.minStretch")?
+    }
+    if json_get_some(v, "maxStretch") is .Some(msv) {
+        t.max_stretch = json_parse_f32(msv, "MotionWarp.target.maxStretch")?
+    }
+    if json_get_some(v, "maxSpeed") is .Some(msv) {
+        t.max_speed = json_parse_f32(msv, "MotionWarp.target.maxSpeed")?
+    }
+    if json_get_some(v, "maxAngularSpeed") is .Some(mav) {
+        t.max_angular_speed = json_parse_f32(mav, "MotionWarp.target.maxAngularSpeed")?
+    }
+    if json_get_some(v, "priority") is .Some(pv) {
+        t.priority = json_parse_u32(pv, "MotionWarp.target.priority")?
+    }
+    t
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into a `MotionWarpTrack`.
+pub fn MotionWarpTrack.apply_json_patch(mut tr: MotionWarpTrack, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("MotionWarp patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        tr.enabled = json_parse_bool(v, "MotionWarp.enabled")?
+    }
+    if json_get_some(patch, "clipDuration") is .Some(v) {
+        let d = json_parse_f32(v, "MotionWarp.clipDuration")?
+        if d <= 0.0f32 { fail anim_err("MotionWarp.clipDuration must be > 0") }
+        tr.clip_duration = d
+    }
+    if json_get_some(patch, "clipTime") is .Some(v) {
+        tr.clip_time = pe_math.f32_clamp(json_parse_f32(v, "MotionWarp.clipTime")?, 0.0f32, tr.clip_duration)
+    }
+    if json_get_some(patch, "startPos") is .Some(v) {
+        let p = json_parse_v3(v, "MotionWarp.startPos")?
+        tr.current_pos = p
+        tr.last_output.next_pos = p
+    }
+    if json_get_some(patch, "currentPos") is .Some(v) {
+        let p = json_parse_v3(v, "MotionWarp.currentPos")?
+        tr.current_pos = p
+        tr.last_output.next_pos = p
+    }
+    if json_get_some(patch, "startRot") is .Some(v) {
+        let r = qnorm(json_parse_v4(v, "MotionWarp.startRot")?)
+        tr.clip_start_rot = r
+        tr.current_rot = r
+        tr.last_output.next_rot = r
+    }
+    if json_get_some(patch, "currentRot") is .Some(v) {
+        let r = qnorm(json_parse_v4(v, "MotionWarp.currentRot")?)
+        tr.current_rot = r
+        tr.last_output.next_rot = r
+    }
+    if json_get_some(patch, "clearTargets") is .Some(v) {
+        if json_parse_bool(v, "MotionWarp.clearTargets")? {
+            tr.targets.clear()
+        }
+    }
+    if json_get_some(patch, "target") is .Some(tv) {
+        let tgt = parse_warp_target_json(tv)?
+        tr.add_or_update_target(move tgt)
+    }
+    if json_get_some(patch, "targets") is .Some(tv) {
+        let .List { items } = tv else { fail anim_err("MotionWarp.targets must be a list") }
+        for i in 0u64..items.len() {
+            let tgt = parse_warp_target_json(items[i])?
+            tr.add_or_update_target(move tgt)
+        }
+    }
+    if json_get_some(patch, "curve") is .Some(cv) {
+        if cv is .Null {
+            tr.curve = .None
+        } else {
+            let samples_v = match json_get_some(cv, "samples") {
+                .Some(sv) => sv
+                .None => cv
+            }
+            let .List { items } = samples_v else { fail anim_err("MotionWarp.curve.samples must be a list") }
+            let samples = Vec.with_capacity<RootMotionSample>(items.len())
+            for i in 0u64..items.len() {
+                let sv = items[i]
+                let u = match json_get_some(sv, "timeNorm") {
+                    .Some(uv) => json_parse_f32(uv, "MotionWarp.curve.timeNorm")?
+                    .None => match json_get_some(sv, "u") {
+                        .Some(uv) => json_parse_f32(uv, "MotionWarp.curve.u")?
+                        .None => 0.0f32
+                    }
+                }
+                let pos = match json_get_some(sv, "pos") {
+                    .Some(pv) => json_parse_v3(pv, "MotionWarp.curve.pos")?
+                    .None => ZERO_V3
+                }
+                let rot = match json_get_some(sv, "rot") {
+                    .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.curve.rot")?)
+                    .None => IDENTITY
+                }
+                samples.push(RootMotionSample { time_norm: saturate(u), pos, rot })
+            }
+            tr.curve = .Some(RootMotionCurve.new(move samples))
+        }
+    }
+}

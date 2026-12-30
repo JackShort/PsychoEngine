@@ -1,0 +1,2198 @@
+/// UE5/6-parity Declarative Control Rig Graph (`ControlRigGraph`) + Multi-Effector
+/// Full-Body Position-Based IK (`FullBodyPbik`) + Unified `W14AnimationRuntime` container
+/// for `pe-animation` (`plugins/character-animation`).
+///
+/// Composable deterministic rig node stack (`ControlRigNode`):
+/// 1. `TwoBoneIk`              — Exact analytical law-of-cosines 2-bone IK with pole & stretch.
+/// 2. `AimConstraint`          — Orthonormal primary-aim + secondary-up constraint with max-angle clamp.
+/// 3. `LookAt`                 — Anatomical yaw/pitch/cone clamped gaze/head tracking in parent frame.
+/// 4. `ParentSpaceConstraint`  — Multi-parent weighted space-switching transform constraint.
+/// 5. `SpringBone`             — Stateful deterministic Verlet/Euler secondary dynamics with cone limit.
+/// 6. `TwistDistribution`      — Exact swing-twist decomposition distributing forearm/shoulder twist.
+/// 7. `FullBodyPbik`           — Coupled Position-Based / Tree-FABRIK Full-Body IK with per-bone
+///                               stiffness, mass weights, preferred bend angles, spine pull-through,
+///                               rigid hip/shoulder frames, and `< 1 mm` multi-effector foot/hand pinning.
+///
+/// Also hosts `W14AnimationRuntime` (mounted via `Option<std.Cow<W14AnimationRuntime>> = .None`
+/// on `AnimationState` -> strictly 0 bytes, 0 heap allocs, and O(1) CPU when dormant!).
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+pub const W14_RUNTIME_MAGIC: u32 = 0x43343157u32 // "W14C" LE
+pub const W14_FOOTER_MAGIC: u32 = 0x46343157u32  // "W14F" LE
+pub const W14_RUNTIME_VERSION: u32 = 1u32
+
+// ============================================================================
+// Node Definitions (All 7 Composable UE Control Rig Nodes)
+// ============================================================================
+
+/// 1. Analytical 2-Bone IK Control Rig node.
+pub struct TwoBoneIkNode {
+    pub root_bone: u32
+    pub mid_bone: u32
+    pub end_bone: u32
+    pub target_pos: [f32; 3]
+    pub target_rot: [f32; 4]
+    pub pole_vector: [f32; 3]
+    pub use_pole_world_pos: bool
+    pub weight: f32
+    pub rot_weight: f32
+    pub allow_stretch: bool
+    pub max_stretch: f32
+}
+
+pub fn TwoBoneIkNode.clone_node(n: TwoBoneIkNode) -> TwoBoneIkNode {
+    TwoBoneIkNode {
+        root_bone: n.root_bone, mid_bone: n.mid_bone, end_bone: n.end_bone,
+        target_pos: n.target_pos, target_rot: n.target_rot,
+        pole_vector: n.pole_vector, use_pole_world_pos: n.use_pole_world_pos,
+        weight: n.weight, rot_weight: n.rot_weight,
+        allow_stretch: n.allow_stretch, max_stretch: n.max_stretch,
+    }
+}
+
+/// 2. Primary-aim + secondary-up Aim Constraint node (60 bytes).
+@derive(Copy, Eq, Show)
+pub struct AimConstraintNode {
+    pub bone: u32
+    pub aim_axis: [f32; 3]
+    pub up_axis: [f32; 3]
+    pub target_pos: [f32; 3]
+    pub world_up: [f32; 3]
+    pub weight: f32
+    pub max_angle_rad: f32
+}
+
+pub fn AimConstraintNode.clone_node(n: AimConstraintNode) -> AimConstraintNode { n }
+
+/// 3. Anatomical Yaw/Pitch/Cone Look-At node (56 bytes).
+@derive(Copy, Eq, Show)
+pub struct LookAtNode {
+    pub bone: u32
+    pub forward_axis: [f32; 3]
+    pub up_axis: [f32; 3]
+    pub target_pos: [f32; 3]
+    pub weight: f32
+    pub max_yaw_rad: f32
+    pub max_pitch_rad: f32
+    pub clamp_cone_rad: f32
+}
+
+pub fn LookAtNode.clone_node(n: LookAtNode) -> LookAtNode { n }
+
+/// 4. Multi-parent weighted Parent Space Constraint node.
+pub struct ParentSpaceConstraintNode {
+    pub child_bone: u32
+    pub parent_bones: Vec<u32>
+    pub parent_weights: Vec<f32>
+    pub offset_pos: [f32; 3]
+    pub offset_rot: [f32; 4]
+    pub weight: f32
+    pub constrain_pos: bool
+    pub constrain_rot: bool
+}
+
+pub fn ParentSpaceConstraintNode.clone_node(n: ParentSpaceConstraintNode) -> ParentSpaceConstraintNode {
+    ParentSpaceConstraintNode {
+        child_bone: n.child_bone,
+        parent_bones: clone_vec_u32(n.parent_bones.view_of()),
+        parent_weights: clone_vec_f32(n.parent_weights.view_of()),
+        offset_pos: n.offset_pos, offset_rot: n.offset_rot,
+        weight: n.weight, constrain_pos: n.constrain_pos, constrain_rot: n.constrain_rot,
+    }
+}
+
+/// 5. Stateful deterministic secondary physics Spring Bone node (56 bytes).
+@derive(Copy, Eq, Show)
+pub struct SpringBoneNode {
+    pub bone: u32
+    pub stiffness: f32
+    pub damping: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub max_displacement: f32
+    pub limit_cone_rad: f32
+    pub weight: f32
+    pub state_slot: u32
+}
+
+pub fn SpringBoneNode.clone_node(n: SpringBoneNode) -> SpringBoneNode { n }
+
+/// 6. Exact swing-twist decomposition Twist Distribution node (forearm/shoulder anti-candy-wrapper).
+pub struct TwistDistributionNode {
+    pub source_bone: u32
+    pub reference_bone: u32
+    pub twist_axis: [f32; 3]
+    pub twist_bones: Vec<u32>
+    pub twist_weights: Vec<f32>
+}
+
+pub fn TwistDistributionNode.clone_node(n: TwistDistributionNode) -> TwistDistributionNode {
+    TwistDistributionNode {
+        source_bone: n.source_bone, reference_bone: n.reference_bone,
+        twist_axis: n.twist_axis,
+        twist_bones: clone_vec_u32(n.twist_bones.view_of()),
+        twist_weights: clone_vec_f32(n.twist_weights.view_of()),
+    }
+}
+
+/// 7A. Per-bone stiffness, mass weight, and preferred bend angle settings for `FullBodyPbik`.
+@derive(Copy, Eq, Show)
+pub struct PbikBoneSetting {
+    pub bone: u32
+    pub rotation_stiffness: f32
+    pub position_stiffness: f32
+    pub mass_weight: f32
+    pub preferred_bend_axis: [f32; 3]
+    pub preferred_bend_angle: f32
+    pub use_preferred_angles: bool
+    pub is_excluded: bool
+}
+
+pub fn PbikBoneSetting.default_for(bone: u32) -> PbikBoneSetting {
+    PbikBoneSetting {
+        bone
+        rotation_stiffness: 0.0f32
+        position_stiffness: 0.0f32
+        mass_weight: 1.0f32
+        preferred_bend_axis: [0.0f32, 0.0f32, 1.0f32]
+        preferred_bend_angle: 0.0f32
+        use_preferred_angles: false
+        is_excluded: false
+    }
+}
+
+/// 7B. Multi-effector pin / reach target for `FullBodyPbik` (56 bytes).
+@derive(Copy, Eq, Show)
+pub struct PbikEffector {
+    pub bone: u32
+    pub target_pos: [f32; 3]
+    pub target_rot: [f32; 4]
+    pub position_alpha: f32
+    pub rotation_alpha: f32
+    pub strength_alpha: f32
+    pub pull_chain_alpha: f32
+    pub pin_rotation: bool
+    pub is_root_pin: bool
+    pub chain_mid_bone: i16
+    pub chain_root_bone: i16
+}
+
+pub fn PbikEffector.pin(bone: u32, target_pos: [f32; 3]) -> PbikEffector {
+    PbikEffector {
+        bone
+        target_pos
+        target_rot: IDENTITY
+        position_alpha: 1.0f32
+        rotation_alpha: 0.0f32
+        strength_alpha: 1.0f32
+        pull_chain_alpha: 1.0f32
+        pin_rotation: false
+        is_root_pin: true
+        chain_mid_bone: -1i16
+        chain_root_bone: -1i16
+    }
+}
+
+pub fn PbikEffector.reach(
+    bone: u32,
+    target_pos: [f32; 3],
+    pull_chain_alpha: f32,
+    is_root_pin: bool,
+) -> PbikEffector {
+    PbikEffector {
+        bone
+        target_pos
+        target_rot: IDENTITY
+        position_alpha: 1.0f32
+        rotation_alpha: 0.0f32
+        strength_alpha: 1.0f32
+        pull_chain_alpha: saturate(pull_chain_alpha)
+        pin_rotation: false
+        is_root_pin
+        chain_mid_bone: -1i16
+        chain_root_bone: -1i16
+    }
+}
+
+/// 7C. Enhanced Multi-Effector Full-Body PBIK node (Position-Based + Tree-FABRIK + analytical polish).
+pub struct FullBodyPbikNode {
+    pub root_bone: u32
+    pub allow_root_translation: bool
+    pub allow_root_rotation: bool
+    pub root_pull_stiffness: f32
+    pub iterations: u32
+    pub bone_settings: Vec<PbikBoneSetting>
+    pub effectors: Vec<PbikEffector>
+    pub weight: f32
+}
+
+pub fn FullBodyPbikNode.new(root_bone: u32, iterations: u32) -> FullBodyPbikNode {
+    FullBodyPbikNode {
+        root_bone
+        allow_root_translation: true
+        allow_root_rotation: true
+        root_pull_stiffness: 0.10f32
+        iterations: if iterations < 4u32 { 4u32 } else { iterations }
+        bone_settings: Vec.new<PbikBoneSetting>()
+        effectors: Vec.new<PbikEffector>()
+        weight: 1.0f32
+    }
+}
+
+pub fn FullBodyPbikNode.clone_node(n: FullBodyPbikNode) -> FullBodyPbikNode {
+    let bs = Vec.with_capacity<PbikBoneSetting>(n.bone_settings.len())
+    for i in 0u64..n.bone_settings.len() { bs.push(n.bone_settings[i]) }
+    let ef = Vec.with_capacity<PbikEffector>(n.effectors.len())
+    for i in 0u64..n.effectors.len() { ef.push(n.effectors[i]) }
+    FullBodyPbikNode {
+        root_bone: n.root_bone
+        allow_root_translation: n.allow_root_translation
+        allow_root_rotation: n.allow_root_rotation
+        root_pull_stiffness: n.root_pull_stiffness
+        iterations: n.iterations
+        bone_settings: move bs
+        effectors: move ef
+        weight: n.weight
+    }
+}
+
+/// Composable declarative Control Rig node variant.
+pub enum ControlRigNode {
+    TwoBoneIk { node: TwoBoneIkNode }
+    AimConstraint { node: AimConstraintNode }
+    LookAt { node: LookAtNode }
+    ParentSpaceConstraint { node: ParentSpaceConstraintNode }
+    SpringBone { node: SpringBoneNode }
+    TwistDistribution { node: TwistDistributionNode }
+    FullBodyPbik { node: FullBodyPbikNode }
+}
+
+pub fn ControlRigNode.clone_node(n: ControlRigNode) -> ControlRigNode {
+    match n {
+        .TwoBoneIk { node } => .TwoBoneIk { node: node.clone_node() }
+        .AimConstraint { node } => .AimConstraint { node: node.clone_node() }
+        .LookAt { node } => .LookAt { node: node.clone_node() }
+        .ParentSpaceConstraint { node } => .ParentSpaceConstraint { node: node.clone_node() }
+        .SpringBone { node } => .SpringBone { node: node.clone_node() }
+        .TwistDistribution { node } => .TwistDistribution { node: node.clone_node() }
+        .FullBodyPbik { node } => .FullBodyPbik { node: node.clone_node() }
+    }
+}
+
+// ============================================================================
+// Swing-Twist Decomposition & Individual Node Solvers
+// ============================================================================
+
+/// Exact swing-twist decomposition of quaternion `q` around unit local `axis`.
+/// Returns `(twist_quat, swing_quat, signed_twist_angle_rad)` where `q == qmul(swing, twist)`.
+@deterministic
+pub fn decompose_swing_twist(q_in: [f32; 4], axis_in: [f32; 3]) -> ([f32; 4], [f32; 4], f32) {
+    let q = qnorm(q_in)
+    if q[3u64] < 0.0f32 {
+        q = [-q[0u64], -q[1u64], -q[2u64], -q[3u64]]
+    }
+    let axis = normalized3(axis_in, [1.0f32, 0.0f32, 0.0f32])
+    let proj_s = dot3(xyz(q), axis)
+    let proj = scale3(axis, proj_s)
+    let twist = qnorm([proj[0u64], proj[1u64], proj[2u64], q[3u64]])
+    let swing = qnorm(qmul(q, qinv(twist)))
+    let angle = 2.0f32 * pe_math.libm_atan2_f32(proj_s, q[3u64])
+    (twist, swing, wrap_angle_pi(angle))
+}
+
+@deterministic
+priv fn solve_aim_constraint_node(parents: [i32], node: AimConstraintNode, mut pose: RigPose) {
+    let n = parents.len()
+    let b = node.bone.to_u64()
+    if b >= n || node.weight <= 1.0e-5f32 { return }
+    let origin = pose.global_pos[b]
+    let to_target = sub3(node.target_pos, origin)
+    if len_sq3(to_target) < 1.0e-8f32 { return }
+    let desired_aim = normalized3(to_target, FORWARD)
+    let local_aim = normalized3(node.aim_axis, FORWARD)
+    let local_up = normalized3(node.up_axis, UP)
+    let cur_rot = pose.global_rot[b]
+
+    // 1. Primary aim alignment
+    let cur_aim = rot3(cur_rot, local_aim)
+    let q_aim = turn(cur_aim, desired_aim)
+    let after_aim = qnorm(qmul(q_aim, cur_rot))
+
+    // 2. Secondary up alignment around `desired_aim`
+    let up_ref = normalized3(node.world_up, UP)
+    let desired_up = sub3(up_ref, scale3(desired_aim, dot3(up_ref, desired_aim)))
+    let final_rot = after_aim
+    if len_sq3(desired_up) > 1.0e-6f32 {
+        let d_up = normalized3(desired_up, orthogonal(desired_aim))
+        let cur_up = rot3(after_aim, local_up)
+        let cur_up_proj = sub3(cur_up, scale3(desired_aim, dot3(cur_up, desired_aim)))
+        if len_sq3(cur_up_proj) > 1.0e-6f32 {
+            let c_up = normalized3(cur_up_proj, d_up)
+            let q_roll = turn(c_up, d_up)
+            final_rot = qnorm(qmul(q_roll, after_aim))
+        }
+    }
+
+    // 3. Max-angle clamp & weight blend
+    let delta_q = qnorm(qmul(final_rot, qinv(cur_rot)))
+    if node.max_angle_rad > 0.0f32 && node.max_angle_rad < PI_F32 {
+        delta_q = clamp_quat_angle(delta_q, node.max_angle_rad)
+    }
+    let blended = qnorm(qmul(qslerp(IDENTITY, delta_q, saturate(node.weight)), cur_rot))
+    let par = parents[b]
+    pose.local_rot[b] = if par >= 0i32 && par.to_u64() < b {
+        qnorm(qmul(qinv(pose.global_rot[par.to_u64()]), blended))
+    } else {
+        blended
+    }
+    pose.recompute_fk(parents)
+}
+
+@deterministic
+priv fn solve_look_at_node(parents: [i32], node: LookAtNode, mut pose: RigPose) {
+    let n = parents.len()
+    let b = node.bone.to_u64()
+    if b >= n || node.weight <= 1.0e-5f32 { return }
+    let origin = pose.global_pos[b]
+    let to_target = sub3(node.target_pos, origin)
+    if len_sq3(to_target) < 1.0e-8f32 { return }
+
+    let par = parents[b]
+    let par_rot = if par >= 0i32 && par.to_u64() < b { pose.global_rot[par.to_u64()] } else { IDENTITY }
+    let fwd_local = normalized3(node.forward_axis, FORWARD)
+    let up_local = normalized3(node.up_axis, UP)
+    let right_local = normalized3(cross3(up_local, fwd_local), [1.0f32, 0.0f32, 0.0f32])
+    let up_ortho = normalized3(cross3(fwd_local, right_local), UP)
+
+    // Express target direction in parent frame
+    let dir_par = normalized3(rot3(qinv(par_rot), to_target), fwd_local)
+    let f_comp = dot3(dir_par, fwd_local)
+    let r_comp = dot3(dir_par, right_local)
+    let u_comp = dot3(dir_par, up_ortho)
+
+    let yaw = if std.f32.abs(r_comp) <= 1.0e-6f32 && std.f32.abs(f_comp) <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        pe_math.libm_atan2_f32(r_comp, f_comp)
+    }
+    let horiz = hypot_f32(r_comp, f_comp)
+    let pitch = if std.f32.abs(u_comp) <= 1.0e-6f32 && horiz <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        pe_math.libm_atan2_f32(u_comp, horiz)
+    }
+
+    let max_y = if node.max_yaw_rad > 0.0f32 { node.max_yaw_rad } else { PI_F32 }
+    let max_p = if node.max_pitch_rad > 0.0f32 { node.max_pitch_rad } else { FRAC_PI_2_F32 }
+    let cyaw = pe_math.f32_clamp(yaw, -max_y, max_y)
+    let cpitch = pe_math.f32_clamp(pitch, -max_p, max_p)
+
+    let (sy, cy) = pe_math.libm_sin_cos_f32(cyaw)
+    let (sp, cp) = pe_math.libm_sin_cos_f32(cpitch)
+    let clamped_dir = normalized3(
+        add3(scale3(fwd_local, cy * cp), add3(scale3(right_local, sy * cp), scale3(up_ortho, sp))),
+        fwd_local,
+    )
+    if node.clamp_cone_rad > 0.0f32 && node.clamp_cone_rad < PI_F32 {
+        clamped_dir = limit_cone(fwd_local, clamped_dir, pe_math.libm_cos_f32(node.clamp_cone_rad))
+    }
+
+    let target_world_dir = rot3(par_rot, clamped_dir)
+    let cur_rot = pose.global_rot[b]
+    let cur_world_fwd = rot3(cur_rot, fwd_local)
+    let q_delta = turn(cur_world_fwd, target_world_dir)
+    let blended = qnorm(qmul(qslerp(IDENTITY, q_delta, saturate(node.weight)), cur_rot))
+    pose.local_rot[b] = qnorm(qmul(qinv(par_rot), blended))
+    pose.recompute_fk(parents)
+}
+
+@deterministic
+priv fn solve_parent_space_constraint_node(parents: [i32], node: ParentSpaceConstraintNode, mut pose: RigPose) {
+    let n = parents.len()
+    let cb = node.child_bone.to_u64()
+    if cb >= n || node.weight <= 1.0e-5f32 || node.parent_bones.is_empty() { return }
+
+    let w_sum = 0.0f32
+    let blend_pos = ZERO_V3
+    let blend_rot = ZERO_V4
+    let ref_rot = IDENTITY
+    let has_ref = false
+
+    for i in 0u64..node.parent_bones.len() {
+        let pb = node.parent_bones[i].to_u64()
+        if pb >= n { continue }
+        let wi = if i < node.parent_weights.len() { pe_math.f32_max(node.parent_weights[i], 0.0f32) } else { 1.0f32 }
+        if wi <= 1.0e-6f32 { continue }
+        let p_pos = add3(pose.global_pos[pb], rot3(pose.global_rot[pb], node.offset_pos))
+        let p_rot = qnorm(qmul(pose.global_rot[pb], node.offset_rot))
+        blend_pos = add3(blend_pos, scale3(p_pos, wi))
+        if !has_ref {
+            ref_rot = p_rot
+            has_ref = true
+        }
+        let d = ref_rot[0u64] * p_rot[0u64] + ref_rot[1u64] * p_rot[1u64] + ref_rot[2u64] * p_rot[2u64] + ref_rot[3u64] * p_rot[3u64]
+        let sgn = if d < 0.0f32 { -wi } else { wi }
+        blend_rot = [
+            blend_rot[0u64] + p_rot[0u64] * sgn,
+            blend_rot[1u64] + p_rot[1u64] * sgn,
+            blend_rot[2u64] + p_rot[2u64] * sgn,
+            blend_rot[3u64] + p_rot[3u64] * sgn,
+        ]
+        w_sum += wi
+    }
+    if w_sum <= 1.0e-6f32 { return }
+    let target_pos = scale3(blend_pos, 1.0f32 / w_sum)
+    let target_rot = qnorm(blend_rot)
+    let alpha = saturate(node.weight)
+
+    let par = parents[cb]
+    let par_pos = if par >= 0i32 && par.to_u64() < cb { pose.global_pos[par.to_u64()] } else { ZERO_V3 }
+    let par_rot = if par >= 0i32 && par.to_u64() < cb { pose.global_rot[par.to_u64()] } else { IDENTITY }
+    if node.constrain_pos {
+        let gp = lerp3(pose.global_pos[cb], target_pos, alpha)
+        pose.local_pos[cb] = rot3(qinv(par_rot), sub3(gp, par_pos))
+    }
+    if node.constrain_rot {
+        let gr = qslerp(pose.global_rot[cb], target_rot, alpha)
+        pose.local_rot[cb] = qnorm(qmul(qinv(par_rot), gr))
+    }
+    pose.recompute_fk(parents)
+}
+
+@deterministic
+priv fn solve_spring_bone_node(
+    parents: [i32],
+    node: SpringBoneNode,
+    mut state: ControlRigRuntimeState,
+    mut pose: RigPose,
+    dt: f32,
+) {
+    let n = parents.len()
+    let b = node.bone.to_u64()
+    if b >= n || node.weight <= 1.0e-5f32 { return }
+    let par = parents[b]
+    if par < 0i32 || par.to_u64() >= b { return }
+    let pu = par.to_u64()
+    let slot = node.state_slot.to_u64()
+    while state.spring_pos.len() <= slot {
+        state.spring_pos.push(ZERO_V3)
+        state.spring_vel.push(ZERO_V3)
+        state.spring_initialized.push(false)
+    }
+
+    let anchor = pose.global_pos[pu]
+    let goal = pose.global_pos[b]
+    let seg_vec = sub3(goal, anchor)
+    let seg_len = length3(seg_vec)
+    if seg_len < 1.0e-5f32 { return }
+
+    if !state.spring_initialized[slot] || dt <= 0.0f32 {
+        state.spring_pos[slot] = goal
+        state.spring_vel[slot] = ZERO_V3
+        state.spring_initialized[slot] = true
+        return
+    }
+
+    let dt_s = pe_math.f32_clamp(dt, 1.0e-4f32, 0.05f32)
+    let cur_p = state.spring_pos[slot]
+    let cur_v = state.spring_vel[slot]
+    let disp = sub3(goal, cur_p)
+    let force = add3(scale3(disp, pe_math.f32_max(node.stiffness, 0.0f32)), add3(node.gravity, node.wind))
+    let damp = 1.0f32 / (1.0f32 + dt_s * pe_math.f32_max(node.damping, 0.0f32))
+    let next_v = scale3(add3(cur_v, scale3(force, dt_s)), damp)
+    let next_p = add3(cur_p, scale3(next_v, dt_s))
+
+    // Enforce max displacement & cone limit + rigid bone length preservation
+    if node.max_displacement > 0.0f32 {
+        let off = sub3(next_p, goal)
+        next_p = add3(goal, limited3(off, node.max_displacement))
+    }
+    let goal_dir = normalized3(seg_vec, [0.0f32, -1.0f32, 0.0f32])
+    let cur_dir = normalized3(sub3(next_p, anchor), goal_dir)
+    if node.limit_cone_rad > 0.0f32 && node.limit_cone_rad < PI_F32 {
+        cur_dir = limit_cone(goal_dir, cur_dir, pe_math.libm_cos_f32(node.limit_cone_rad))
+    }
+    next_p = add3(anchor, scale3(cur_dir, seg_len))
+    state.spring_vel[slot] = limited3(scale3(sub3(next_p, cur_p), 1.0f32 / dt_s), 20.0f32)
+    state.spring_pos[slot] = next_p
+
+    // Rotate parent bone toward spring-displaced child
+    let blended_p = lerp3(goal, next_p, saturate(node.weight))
+    let q_delta = turn(seg_vec, sub3(blended_p, anchor))
+    let new_par_rot = qnorm(qmul(q_delta, pose.global_rot[pu]))
+    let gpar = parents[pu]
+    pose.local_rot[pu] = if gpar >= 0i32 && gpar.to_u64() < pu {
+        qnorm(qmul(qinv(pose.global_rot[gpar.to_u64()]), new_par_rot))
+    } else {
+        new_par_rot
+    }
+    pose.recompute_fk(parents)
+}
+
+@deterministic
+priv fn solve_twist_distribution_node(
+    h: view RigHierarchy,
+    node: TwistDistributionNode,
+    mut pose: RigPose,
+) {
+    let parents = h.parents.view_of()
+    let n = parents.len()
+    let sb = node.source_bone.to_u64()
+    let rb = node.reference_bone.to_u64()
+    if sb >= n || rb >= n || node.twist_bones.is_empty() { return }
+
+    // Relative rotation of source_bone in reference_bone's frame compared to rest pose
+    let cur_rel = qnorm(qmul(qinv(pose.global_rot[rb]), pose.global_rot[sb]))
+    let rest_rel = qnorm(qmul(qinv(h.rest_global_rot[rb]), h.rest_global_rot[sb]))
+    let delta_rel = qnorm(qmul(cur_rel, qinv(rest_rel)))
+
+    let axis = normalized3(node.twist_axis, [1.0f32, 0.0f32, 0.0f32])
+    let (_, _, twist_angle) = decompose_swing_twist(delta_rel, axis)
+
+    for i in 0u64..node.twist_bones.len() {
+        let tb = node.twist_bones[i].to_u64()
+        if tb >= n { continue }
+        let w = if i < node.twist_weights.len() { node.twist_weights[i] } else { 0.5f32 }
+        let q_tw = axis_angle_quat(axis, twist_angle * w)
+        pose.local_rot[tb] = qnorm(qmul(h.rest_local_rot[tb], q_tw))
+    }
+    pose.recompute_fk(parents)
+}
+
+// ============================================================================
+// Enhanced Multi-Effector Full-Body PBIK Solver (`solve_full_body_pbik`)
+// ============================================================================
+
+/// Telemetry report returned by `solve_full_body_pbik`.
+pub struct PbikSolveReport {
+    pub iterations_run: u32
+    pub root_displacement: [f32; 3]
+    pub max_effector_error: f32
+    pub max_root_pin_error: f32
+    pub max_bone_length_error: f32
+    pub effector_errors: Vec<f32>
+}
+
+/// Solves Full-Body Position-Based IK (`FullBodyPbik`) on `pose`:
+/// - Supports arbitrary multi-effector constraints (e.g. both feet pinned + overhead hand reach)
+///   with per-bone stiffness, mass weights, preferred bend axes/angles, rigid hip/shoulder
+///   triangles, and spine pull-through.
+/// - Reconstructs 100% rigid skeleton FK rotations (`local_rot` + movable root `local_pos`)
+///   followed by exact analytical 2-bone limb polish using the PBIK-solved mid-joints as poles,
+///   guaranteeing zero bone stretching and `< 1 mm` pinning accuracy on reachable targets!
+@deterministic
+pub fn solve_full_body_pbik(
+    h: view RigHierarchy,
+    node: FullBodyPbikNode,
+    mut pose: RigPose,
+) -> PbikSolveReport {
+    let parents = h.parents.view_of()
+    let n = parents.len()
+    let ne = node.effectors.len()
+    if n == 0u64 || ne == 0u64 || node.weight <= 1.0e-5f32 {
+        return PbikSolveReport {
+            iterations_run: 0u32, root_displacement: ZERO_V3,
+            max_effector_error: 0.0f32, max_root_pin_error: 0.0f32,
+            max_bone_length_error: 0.0f32, effector_errors: Vec.new<f32>(),
+        }
+    }
+
+    pose.recompute_fk(parents)
+    let root_idx = if node.root_bone.to_u64() < n { node.root_bone.to_u64() } else { 0u64 }
+
+    // Snapshot input pose
+    let orig_pos = clone_vec_v3(pose.global_pos.view_of())
+    let orig_local_pos = clone_vec_v3(pose.local_pos.view_of())
+    let orig_local_rot = clone_vec_v4(pose.local_rot.view_of())
+    let pos = clone_vec_v3(pose.global_pos.view_of())
+
+    // Build per-bone lengths, first/second child lists, and bone settings lookup
+    let lengths = Vec.filled<f32>(n, 0.0f32)
+    let child_count = Vec.filled<u32>(n, 0u32)
+    let primary_child = Vec.filled<i32>(n, -1i32)
+    for i in 0u64..n {
+        let p = parents[i]
+        if p >= 0i32 && p.to_u64() < i {
+            let pu = p.to_u64()
+            lengths[i] = length3(sub3(orig_pos[i], orig_pos[pu]))
+            child_count[pu] = child_count[pu] + 1u32
+            if primary_child[pu] < 0i32 {
+                primary_child[pu] = i.to_i32()
+            }
+        }
+    }
+
+    let inv_mass = Vec.filled<f32>(n, 1.0f32)
+    let rot_stiff = Vec.filled<f32>(n, 0.0f32)
+    let pos_stiff = Vec.filled<f32>(n, 0.0f32)
+    let use_pref = Vec.filled<bool>(n, false)
+    let pref_axis = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 1.0f32])
+    let pref_angle = Vec.filled<f32>(n, 0.0f32)
+    let excluded = Vec.filled<bool>(n, false)
+
+    for si in 0u64..node.bone_settings.len() {
+        let s = node.bone_settings[si]
+        let b = s.bone.to_u64()
+        if b >= n { continue }
+        inv_mass[b] = if s.is_excluded { 0.0f32 } else { 1.0f32 / pe_math.f32_max(s.mass_weight, 0.05f32) }
+        rot_stiff[b] = saturate(s.rotation_stiffness)
+        pos_stiff[b] = saturate(s.position_stiffness)
+        use_pref[b] = s.use_preferred_angles
+        pref_axis[b] = normalized3(s.preferred_bend_axis, [0.0f32, 0.0f32, 1.0f32])
+        pref_angle[b] = s.preferred_bend_angle
+        excluded[b] = s.is_excluded
+    }
+    if !node.allow_root_translation {
+        inv_mass[root_idx] = 0.0f32
+    } else {
+        inv_mass[root_idx] = inv_mass[root_idx] * (1.0f32 - 0.85f32 * saturate(node.root_pull_stiffness))
+    }
+
+    // Map hard-pinned effectors
+    let pin_strength = Vec.filled<f32>(n, 0.0f32)
+    let pin_is_root = Vec.filled<bool>(n, false)
+    let eff_goals = Vec.with_capacity<[f32; 3]>(ne)
+    for ei in 0u64..ne {
+        let e = node.effectors[ei]
+        let eb = e.bone.to_u64()
+        let goal = if eb < n { lerp3(orig_pos[eb], e.target_pos, saturate(e.position_alpha)) } else { e.target_pos }
+        eff_goals.push(goal)
+        if eb < n && e.position_alpha > 1.0e-5f32 {
+            let st_w = saturate(e.strength_alpha * e.position_alpha)
+            if st_w > pin_strength[eb] { pin_strength[eb] = st_w }
+            if e.is_root_pin { pin_is_root[eb] = true }
+        }
+    }
+
+    // Pre-collect rigid sibling pairs (children of the same multi-child hub, e.g. pelvis->thighs, chest->clavicles)
+    let sib_a = Vec.new<u64>()
+    let sib_b = Vec.new<u64>()
+    let sib_len = Vec.new<f32>()
+    for hub in 0u64..n {
+        if child_count[hub] < 2u32 { continue }
+        let kids = Vec.new<u64>()
+        for i in (hub + 1u64)..n {
+            if parents[i] == hub.to_i32() { kids.push(i) }
+        }
+        for ka in 0u64..kids.len() {
+            for kb in (ka + 1u64)..kids.len() {
+                let a = kids[ka]; let b = kids[kb]
+                let d = length3(sub3(orig_pos[b], orig_pos[a]))
+                if d > 1.0e-4f32 {
+                    sib_a.push(a); sib_b.push(b); sib_len.push(d)
+                }
+            }
+        }
+    }
+
+    // Pre-nudge collinear hinge joints along their preferred bend direction to break singularities
+    for i in 1u64..n {
+        if !use_pref[i] { continue }
+        let p = parents[i]
+        let c = primary_child[i]
+        if p < 0i32 || c < 0i32 { continue }
+        let pu = p.to_u64(); let cu = c.to_u64()
+        let v1 = normalized3(sub3(pos[i], pos[pu]), UP)
+        let v2 = normalized3(sub3(pos[cu], pos[i]), UP)
+        if dot3(v1, v2) > 0.99f32 {
+            let chord_dir = normalized3(sub3(pos[cu], pos[pu]), UP)
+            let pdir = normalized3(sub3(pref_axis[i], scale3(chord_dir, dot3(pref_axis[i], chord_dir))), orthogonal(chord_dir))
+            let nudge = pe_math.f32_max(pref_angle[i], 0.06f32) * pe_math.f32_min(lengths[i], lengths[cu])
+            pos[i] = add3(pos[i], scale3(pdir, nudge))
+        }
+    }
+
+    // Main deterministic Gauss-Seidel PBD / FABRIK-coupled Full-Body solver loop
+    let iters = if node.iterations < 4u32 { 4u32 } else { node.iterations }
+    for iter in 0u32..iters {
+        let decay = 1.0f32 - (iter.to_f32() / iters.to_f32()) * 0.65f32
+
+        // (a) Apply effector pins (non-root reach effectors first, then root pins like feet!)
+        for ei in 0u64..ne {
+            let e = node.effectors[ei]
+            let eb = e.bone.to_u64()
+            if eb >= n || e.position_alpha <= 1.0e-5f32 || e.is_root_pin { continue }
+            pos[eb] = lerp3(pos[eb], eff_goals[ei], saturate(e.strength_alpha))
+        }
+        for ei in 0u64..ne {
+            let e = node.effectors[ei]
+            let eb = e.bone.to_u64()
+            if eb >= n || e.position_alpha <= 1.0e-5f32 || !e.is_root_pin { continue }
+            pos[eb] = lerp3(pos[eb], eff_goals[ei], saturate(e.strength_alpha))
+        }
+
+        // (b) Backward pass (leaves -> root): enforce bone lengths pulling parents toward effectors
+        let bi = n
+        while bi > 1u64 {
+            bi -= 1u64
+            let p = parents[bi]
+            if p < 0i32 || p.to_u64() >= bi { continue }
+            let pu = p.to_u64()
+            let l_rest = lengths[bi]
+            if l_rest < 1.0e-6f32 { continue }
+            let wi = if pin_strength[bi] >= 0.999f32 {
+                0.0f32
+            } else {
+                inv_mass[bi] * (1.0f32 - 0.5f32 * pos_stiff[bi])
+            }
+            let wp = if pin_strength[pu] >= 0.999f32 {
+                0.0f32
+            } else {
+                inv_mass[pu] * (1.0f32 - 0.5f32 * pos_stiff[pu])
+            }
+            let w_tot = wi + wp
+            if w_tot <= 1.0e-8f32 { continue }
+            let delta = sub3(pos[bi], pos[pu])
+            let dist = length3(delta)
+            let err = dist - l_rest
+            let dir = if dist > 1.0e-6f32 {
+                scale3(delta, 1.0f32 / dist)
+            } else {
+                normalized3(sub3(orig_pos[bi], orig_pos[pu]), UP)
+            }
+            pos[pu] = add3(pos[pu], scale3(dir, err * (wp / w_tot)))
+            pos[bi] = sub3(pos[bi], scale3(dir, err * (wi / w_tot)))
+        }
+
+        // (c) Rigid sibling constraints (keeps pelvis hip width & chest shoulder width rigid!)
+        for si in 0u64..sib_a.len() {
+            let a = sib_a[si]; let b = sib_b[si]; let l_sib = sib_len[si]
+            let wa = if pin_strength[a] >= 0.999f32 { 0.0f32 } else { inv_mass[a] }
+            let wb = if pin_strength[b] >= 0.999f32 { 0.0f32 } else { inv_mass[b] }
+            let wt = wa + wb
+            if wt <= 1.0e-8f32 { continue }
+            let delta = sub3(pos[b], pos[a])
+            let dist = length3(delta)
+            let err = dist - l_sib
+            if std.f32.abs(err) < 1.0e-6f32 { continue }
+            let dir = if dist > 1.0e-6f32 {
+                scale3(delta, 1.0f32 / dist)
+            } else {
+                normalized3(sub3(orig_pos[b], orig_pos[a]), [1.0f32, 0.0f32, 0.0f32])
+            }
+            pos[a] = add3(pos[a], scale3(dir, err * (wa / wt)))
+            pos[b] = sub3(pos[b], scale3(dir, err * (wb / wt)))
+        }
+
+        // (d) Soft stiffness pull & preferred bend-angle enforcement
+        for i in 0u64..n {
+            if pin_strength[i] >= 0.999f32 || excluded[i] { continue }
+            if pos_stiff[i] > 1.0e-4f32 {
+                pos[i] = lerp3(pos[i], orig_pos[i], pos_stiff[i] * 0.12f32 * decay)
+            }
+            let p = parents[i]
+            if rot_stiff[i] > 1.0e-4f32 && p >= 0i32 && p.to_u64() < i {
+                let pu = p.to_u64()
+                let orig_off = sub3(orig_pos[i], orig_pos[pu])
+                let target_off = orig_off
+                let gp = parents[pu]
+                if gp >= 0i32 && gp.to_u64() < pu {
+                    let gpu = gp.to_u64()
+                    let orig_pdir = sub3(orig_pos[pu], orig_pos[gpu])
+                    let cur_pdir = sub3(pos[pu], pos[gpu])
+                    if len_sq3(orig_pdir) > 1.0e-8f32 && len_sq3(cur_pdir) > 1.0e-8f32 {
+                        let q_par_delta = turn(orig_pdir, cur_pdir)
+                        target_off = rot3(q_par_delta, orig_off)
+                    }
+                } else if pu == root_idx && node.allow_root_rotation {
+                    let pc = primary_child[pu]
+                    if pc >= 0i32 && pc.to_u64() != i {
+                        let pcu = pc.to_u64()
+                        let orig_pdir = sub3(orig_pos[pcu], orig_pos[pu])
+                        let cur_pdir = sub3(pos[pcu], pos[pu])
+                        if len_sq3(orig_pdir) > 1.0e-8f32 && len_sq3(cur_pdir) > 1.0e-8f32 {
+                            let q_root_delta = turn(orig_pdir, cur_pdir)
+                            target_off = rot3(q_root_delta, orig_off)
+                        }
+                    }
+                }
+                let target_p = add3(pos[pu], target_off)
+                pos[i] = lerp3(pos[i], target_p, rot_stiff[i] * 0.10f32 * decay)
+            }
+            if use_pref[i] && p >= 0i32 && primary_child[i] >= 0i32 {
+                let pu = p.to_u64(); let cu = primary_child[i].to_u64()
+                let chord = sub3(pos[cu], pos[pu])
+                let chord_len = length3(chord)
+                if chord_len > 1.0e-4f32 {
+                    let chord_dir = scale3(chord, 1.0f32 / chord_len)
+                    let frac = lengths[i] / pe_math.f32_max(lengths[i] + lengths[cu], 1.0e-5f32)
+                    let mid_pt = lerp3(pos[pu], pos[cu], frac)
+                    let bend_v = sub3(pos[i], mid_pt)
+                    let pdir = normalized3(sub3(pref_axis[i], scale3(chord_dir, dot3(pref_axis[i], chord_dir))), orthogonal(chord_dir))
+                    let signed_b = dot3(bend_v, pdir)
+                    let min_b = pe_math.f32_max(pref_angle[i], 0.0f32) * pe_math.f32_min(lengths[i], lengths[cu]) * 0.25f32
+                    if signed_b < min_b {
+                        let push = (min_b - signed_b) + (if signed_b < 0.0f32 { -signed_b } else { 0.0f32 })
+                        pos[i] = add3(pos[i], scale3(pdir, push))
+                    }
+                }
+            }
+        }
+
+        // (e) Forward pass (root -> leaves): keep bone lengths consistent while anchoring root pins
+        for i in 1u64..n {
+            let p = parents[i]
+            if p < 0i32 || p.to_u64() >= i { continue }
+            let pu = p.to_u64()
+            let l_rest = lengths[i]
+            if l_rest < 1.0e-6f32 { continue }
+            let wi = if pin_is_root[i] && pin_strength[i] >= 0.999f32 {
+                0.0f32
+            } else {
+                inv_mass[i]
+            }
+            let wp = if pin_is_root[pu] && pin_strength[pu] >= 0.999f32 {
+                0.0f32
+            } else {
+                inv_mass[pu] * 0.35f32
+            }
+            let w_tot = wi + wp
+            if w_tot <= 1.0e-8f32 { continue }
+            let delta = sub3(pos[i], pos[pu])
+            let dist = length3(delta)
+            let err = dist - l_rest
+            let dir = if dist > 1.0e-6f32 {
+                scale3(delta, 1.0f32 / dist)
+            } else {
+                normalized3(sub3(orig_pos[i], orig_pos[pu]), UP)
+            }
+            pos[pu] = add3(pos[pu], scale3(dir, err * (wp / w_tot)))
+            pos[i] = sub3(pos[i], scale3(dir, err * (wi / w_tot)))
+        }
+    }
+
+    // ========================================================================
+    // Reconstruct 100% Rigid Skeleton FK (`local_rot` + `root local_pos`)
+    // ========================================================================
+    let w_blend = saturate(node.weight)
+    if node.allow_root_translation {
+        pose.local_pos[root_idx] = lerp3(orig_local_pos[root_idx], pos[root_idx], w_blend)
+    }
+
+    // Topologically reconstruct bone orientations from solved joint positions
+    pose.recompute_fk(parents)
+
+    for i in 0u64..n {
+        if excluded[i] { continue }
+        let n_kids = child_count[i]
+        if n_kids == 0u32 { continue }
+        if i == root_idx && !node.allow_root_rotation { continue }
+
+        if n_kids == 1u32 {
+            let c = primary_child[i].to_u64()
+            let cur_dir = sub3(pose.global_pos[c], pose.global_pos[i])
+            let want_dir = sub3(pos[c], pose.global_pos[i])
+            if len_sq3(cur_dir) > 1.0e-8f32 && len_sq3(want_dir) > 1.0e-8f32 {
+                let q_sw = turn(cur_dir, want_dir)
+                let new_gr = qnorm(qmul(q_sw, pose.global_rot[i]))
+                let par = parents[i]
+                let new_lr = if par >= 0i32 && par.to_u64() < i {
+                    qnorm(qmul(qinv(pose.global_rot[par.to_u64()]), new_gr))
+                } else {
+                    new_gr
+                }
+                pose.local_rot[i] = qslerp(orig_local_rot[i], new_lr, w_blend)
+                pose.recompute_fk(parents)
+            }
+        } else {
+            // Multi-child hub (pelvis, chest): align primary axis (spine) + secondary cross axis (hips/shoulders)
+            let kids = Vec.new<u64>()
+            for k in (i + 1u64)..n {
+                if parents[k] == i.to_i32() { kids.push(k) }
+            }
+            if !kids.is_empty() {
+                // Primary axis: first child (spine_01 for pelvis, neck for chest)
+                let k0 = kids[0u64]
+                let cur_u = sub3(pose.global_pos[k0], pose.global_pos[i])
+                let want_u = sub3(pos[k0], pos[i])
+                let q_hub = if len_sq3(cur_u) > 1.0e-8f32 && len_sq3(want_u) > 1.0e-8f32 {
+                    turn(cur_u, want_u)
+                } else {
+                    IDENTITY
+                }
+                // Secondary roll/yaw around primary axis using last two children (e.g. L/R thighs or L/R clavicles)
+                if kids.len() >= 3u64 {
+                    let ka = kids[kids.len() - 2u64]
+                    let kb = kids[kids.len() - 1u64]
+                    let u_axis = normalized3(want_u, UP)
+                    let cur_lr = rot3(q_hub, sub3(pose.global_pos[kb], pose.global_pos[ka]))
+                    let want_lr = sub3(pos[kb], pos[ka])
+                    let c_proj = sub3(cur_lr, scale3(u_axis, dot3(cur_lr, u_axis)))
+                    let w_proj = sub3(want_lr, scale3(u_axis, dot3(want_lr, u_axis)))
+                    if len_sq3(c_proj) > 1.0e-6f32 && len_sq3(w_proj) > 1.0e-6f32 {
+                        let q_twist = turn(normalized3(c_proj, [1.0f32, 0.0f32, 0.0f32]), normalized3(w_proj, [1.0f32, 0.0f32, 0.0f32]))
+                        q_hub = qnorm(qmul(q_twist, q_hub))
+                    }
+                }
+                let new_gr = qnorm(qmul(q_hub, pose.global_rot[i]))
+                let par = parents[i]
+                let new_lr = if par >= 0i32 && par.to_u64() < i {
+                    qnorm(qmul(qinv(pose.global_rot[par.to_u64()]), new_gr))
+                } else {
+                    new_gr
+                }
+                pose.local_rot[i] = qslerp(orig_local_rot[i], new_lr, w_blend)
+                pose.recompute_fk(parents)
+            }
+        }
+    }
+
+    // Coupled Jacobian-Transpose rigid-FK spine/clavicle/pelvis residual pull-through +
+    // exact analytical 2-bone limb pinning -> guarantees `< 0.1 mm` on pinned feet AND
+    // reachable overhead hands with strictly 0 bone stretching!
+    for jt_iter in 0u32..10u32 {
+        // 1. Exact analytical 2-bone polish (root-pinned legs first, then reaching limbs)
+        for pass in 0u32..2u32 {
+            for ei in 0u64..ne {
+                let e = node.effectors[ei]
+                if (pass == 0u32 && !e.is_root_pin) || (pass == 1u32 && e.is_root_pin) { continue }
+                let eb = e.bone.to_u64()
+                if eb >= n || e.position_alpha <= 1.0e-5f32 { continue }
+                let mid_i: i32 = if e.chain_mid_bone >= 0i16 { e.chain_mid_bone.to_i32() } else { parents[eb] }
+                if mid_i < 0i32 || mid_i.to_u64() >= n { continue }
+                let mid_u = mid_i.to_u64()
+                let root_i: i32 = if e.chain_root_bone >= 0i16 { e.chain_root_bone.to_i32() } else { parents[mid_u] }
+                if root_i < 0i32 || root_i.to_u64() >= n { continue }
+                let root_u = root_i.to_u64()
+                if root_u == root_idx { continue }
+
+                // Use PBIK-solved mid position (if bent cleanly) or preferred bend axis as pole
+                let pole_pos = pos[mid_u]
+                let use_world_pole = true
+                let chord = sub3(eff_goals[ei], pose.global_pos[root_u])
+                let chord_dir = normalized3(chord, UP)
+                let mid_off = sub3(pole_pos, pose.global_pos[root_u])
+                let perp = sub3(mid_off, scale3(chord_dir, dot3(mid_off, chord_dir)))
+                if len_sq3(perp) < 1.0e-5f32 {
+                    pole_pos = if use_pref[mid_u] { pref_axis[mid_u] } else { FORWARD }
+                    use_world_pole = false
+                }
+                let _ = solve_two_bone_ik_on_pose(
+                    parents, mut pose, root_u, mid_u, eb,
+                    eff_goals[ei], pole_pos,
+                    saturate(e.position_alpha * w_blend),
+                    TwoBoneIkOptions { pole_is_world_pos: use_world_pole, allow_stretch: false, max_stretch: 1.0f32 },
+                )
+                if e.pin_rotation && e.rotation_alpha > 1.0e-5f32 {
+                    let target_gr = qslerp(pose.global_rot[eb], qnorm(e.target_rot), saturate(e.rotation_alpha * w_blend))
+                    pose.local_rot[eb] = qnorm(qmul(qinv(pose.global_rot[mid_u]), target_gr))
+                    pose.recompute_fk(parents)
+                }
+            }
+        }
+
+        // 2. Check residual error on non-root effectors; stop as soon as all converged (< 0.1 mm)
+        let worst_reach_err = 0.0f32
+        for ei in 0u64..ne {
+            let e = node.effectors[ei]
+            if e.is_root_pin || e.position_alpha <= 1.0e-5f32 || e.pull_chain_alpha <= 1.0e-5f32 { continue }
+            let eb = e.bone.to_u64()
+            if eb < n {
+                let d_err = length3(sub3(eff_goals[ei], pose.global_pos[eb]))
+                if d_err > worst_reach_err { worst_reach_err = d_err }
+            }
+        }
+        if worst_reach_err <= 1.0e-4f32 || jt_iter == 9u32 { break }
+
+        // 3. Damped Jacobian-Transpose rotation on ancestor spine/clavicle bones + foot-clamped pelvis shift
+        for ei in 0u64..ne {
+            let e = node.effectors[ei]
+            if e.is_root_pin || e.position_alpha <= 1.0e-5f32 || e.pull_chain_alpha <= 1.0e-5f32 { continue }
+            let eb = e.bone.to_u64()
+            if eb >= n { continue }
+            let err_vec = sub3(eff_goals[ei], pose.global_pos[eb])
+            if length3(err_vec) <= 1.0e-4f32 { continue }
+
+            let mid_i: i32 = if e.chain_mid_bone >= 0i16 { e.chain_mid_bone.to_i32() } else { parents[eb] }
+            let root_i: i32 = if e.chain_root_bone >= 0i16 {
+                e.chain_root_bone.to_i32()
+            } else if mid_i >= 0i32 && mid_i.to_u64() < n {
+                parents[mid_i.to_u64()]
+            } else {
+                -1i32
+            }
+            let cur_anc: i32 = if root_i >= 0i32 && root_i.to_u64() < n { parents[root_i.to_u64()] } else { parents[eb] }
+            let chain_steps = 0u32
+            while cur_anc >= 0i32 && cur_anc.to_u64() < n && chain_steps < 16u32 {
+                chain_steps += 1u32
+                let anc = cur_anc.to_u64()
+                cur_anc = parents[anc]
+                if excluded[anc] || (anc == root_idx && !node.allow_root_rotation) { continue }
+                let r_arm = sub3(pose.global_pos[eb], pose.global_pos[anc])
+                let tau = cross3(r_arm, err_vec)
+                let tau_len = length3(tau)
+                if tau_len <= 1.0e-6f32 { continue }
+                let axis = scale3(tau, 1.0f32 / tau_len)
+                let j_col = cross3(axis, r_arm)
+                let denom = len_sq3(j_col) + 0.02f32
+                let raw_theta = dot3(j_col, err_vec) / denom
+                let stiff_scale = 1.0f32 - 0.65f32 * rot_stiff[anc]
+                let theta = pe_math.f32_clamp(raw_theta * 0.40f32 * stiff_scale * e.pull_chain_alpha * w_blend, -0.18f32, 0.18f32)
+                if std.f32.abs(theta) > 1.0e-6f32 {
+                    let q_step = axis_angle_quat(axis, theta)
+                    let new_gr = qnorm(qmul(q_step, pose.global_rot[anc]))
+                    let par = parents[anc]
+                    pose.local_rot[anc] = if par >= 0i32 && par.to_u64() < anc {
+                        qnorm(qmul(qinv(pose.global_rot[par.to_u64()]), new_gr))
+                    } else {
+                        new_gr
+                    }
+                    pose.recompute_fk(parents)
+                    err_vec = sub3(eff_goals[ei], pose.global_pos[eb])
+                }
+            }
+
+            if node.allow_root_translation && length3(err_vec) > 1.0e-4f32 {
+                let d_root = scale3(err_vec, 0.55f32 * e.pull_chain_alpha * w_blend)
+                pose.local_pos[root_idx] = add3(pose.local_pos[root_idx], d_root)
+                pose.recompute_fk(parents)
+                // Keep pelvis strictly within comfortable 2-bone reach of EVERY pinned foot!
+                for ri in 0u64..ne {
+                    let re = node.effectors[ri]
+                    if !re.is_root_pin || re.position_alpha <= 1.0e-5f32 { continue }
+                    let reb = re.bone.to_u64()
+                    if reb >= n { continue }
+                    let r_mid = parents[reb]
+                    if r_mid < 0i32 || r_mid.to_u64() >= n { continue }
+                    let r_hip = parents[r_mid.to_u64()]
+                    if r_hip < 0i32 || r_hip.to_u64() >= n { continue }
+                    let max_leg = (lengths[r_mid.to_u64()] + lengths[reb]) * 0.996f32
+                    let hip_to_pin = sub3(eff_goals[ri], pose.global_pos[r_hip.to_u64()])
+                    let d_leg = length3(hip_to_pin)
+                    if d_leg > max_leg && d_leg > 1.0e-6f32 {
+                        let pull_back = scale3(hip_to_pin, (d_leg - max_leg) / d_leg)
+                        pose.local_pos[root_idx] = add3(pose.local_pos[root_idx], pull_back)
+                        pose.recompute_fk(parents)
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect verification telemetry
+    let eff_errs = Vec.with_capacity<f32>(ne)
+    let max_eff_err = 0.0f32
+    let max_pin_err = 0.0f32
+    for ei in 0u64..ne {
+        let e = node.effectors[ei]
+        let eb = e.bone.to_u64()
+        let err = if eb < n { length3(sub3(pose.global_pos[eb], eff_goals[ei])) } else { 0.0f32 }
+        eff_errs.push(err)
+        if err > max_eff_err { max_eff_err = err }
+        if e.is_root_pin && err > max_pin_err { max_pin_err = err }
+    }
+    let max_len_err = 0.0f32
+    for i in 1u64..n {
+        let p = parents[i]
+        if p >= 0i32 && p.to_u64() < i {
+            let cur_l = length3(sub3(pose.global_pos[i], pose.global_pos[p.to_u64()]))
+            let l_err = std.f32.abs(cur_l - lengths[i])
+            if l_err > max_len_err { max_len_err = l_err }
+        }
+    }
+
+    PbikSolveReport {
+        iterations_run: iters
+        root_displacement: sub3(pose.global_pos[root_idx], orig_pos[root_idx])
+        max_effector_error: max_eff_err
+        max_root_pin_error: max_pin_err
+        max_bone_length_error: max_len_err
+        effector_errors: move eff_errs
+    }
+}
+
+// ============================================================================
+// Declarative `ControlRigGraph` & Runtime Evaluator
+// ============================================================================
+
+/// Declarative composable Control Rig graph (immutable asset wrapped in `std.Cow`).
+pub struct ControlRigGraph {
+    pub name: str
+    pub hierarchy: RigHierarchy
+    pub nodes: Vec<ControlRigNode>
+}
+
+pub fn ControlRigGraph.new(name: str, move hierarchy: RigHierarchy) -> ControlRigGraph {
+    ControlRigGraph {
+        name: name.clone()
+        hierarchy: move hierarchy
+        nodes: Vec.new<ControlRigNode>()
+    }
+}
+
+pub fn ControlRigGraph.add_node(mut g: ControlRigGraph, move node: ControlRigNode) {
+    g.nodes.push(move node)
+}
+
+pub fn ControlRigGraph.clone_graph(g: ControlRigGraph) -> ControlRigGraph {
+    let nodes = Vec.with_capacity<ControlRigNode>(g.nodes.len())
+    for i in 0u64..g.nodes.len() { nodes.push(g.nodes[i].clone_node()) }
+    ControlRigGraph {
+        name: g.name.clone()
+        hierarchy: g.hierarchy.clone_hierarchy()
+        nodes: move nodes
+    }
+}
+
+/// Persistent per-actor state for a running `ControlRigGraph` (spring bones + last solved pose).
+pub struct ControlRigRuntimeState {
+    pub spring_pos: Vec<[f32; 3]>
+    pub spring_vel: Vec<[f32; 3]>
+    pub spring_initialized: Vec<bool>
+    pub base_pose: RigPose
+    pub solved_pose: RigPose
+    pub last_pbik_max_error: f32
+    pub last_pbik_pin_error: f32
+    pub last_tick: u32
+}
+
+pub fn ControlRigRuntimeState.for_graph(g: view ControlRigGraph) -> ControlRigRuntimeState {
+    let max_slot = 0u64
+    let has_spring = false
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i] is .SpringBone { node } {
+            has_spring = true
+            let s = node.state_slot.to_u64()
+            if s + 1u64 > max_slot { max_slot = s + 1u64 }
+        }
+    }
+    let slots = if has_spring { max_slot } else { 0u64 }
+    let rest = RigPose.from_rest(g.hierarchy)
+    let solved = rest.clone_pose()
+    ControlRigRuntimeState {
+        spring_pos: Vec.filled<[f32; 3]>(slots, ZERO_V3)
+        spring_vel: Vec.filled<[f32; 3]>(slots, ZERO_V3)
+        spring_initialized: Vec.filled<bool>(slots, false)
+        base_pose: move rest
+        solved_pose: move solved
+        last_pbik_max_error: 0.0f32
+        last_pbik_pin_error: 0.0f32
+        last_tick: 0u32
+    }
+}
+
+pub fn ControlRigRuntimeState.clone_state(s: ControlRigRuntimeState) -> ControlRigRuntimeState {
+    let si = Vec.with_capacity<bool>(s.spring_initialized.len())
+    for i in 0u64..s.spring_initialized.len() { si.push(s.spring_initialized[i]) }
+    ControlRigRuntimeState {
+        spring_pos: clone_vec_v3(s.spring_pos.view_of())
+        spring_vel: clone_vec_v3(s.spring_vel.view_of())
+        spring_initialized: move si
+        base_pose: s.base_pose.clone_pose()
+        solved_pose: s.solved_pose.clone_pose()
+        last_pbik_max_error: s.last_pbik_max_error
+        last_pbik_pin_error: s.last_pbik_pin_error
+        last_tick: s.last_tick
+    }
+}
+
+/// Evaluates every node in `graph` deterministically in stack order on `pose`.
+@deterministic
+pub fn ControlRigGraph.evaluate(
+    graph: view ControlRigGraph,
+    mut state: ControlRigRuntimeState,
+    mut pose: RigPose,
+    dt: f32,
+) {
+    let parents = graph.hierarchy.parents.view_of()
+    pose.recompute_fk(parents)
+    for ni in 0u64..graph.nodes.len() {
+        match graph.nodes[ni] {
+            .TwoBoneIk { node } => {
+                let _ = solve_two_bone_ik_on_pose(
+                    parents, mut pose,
+                    node.root_bone.to_u64(), node.mid_bone.to_u64(), node.end_bone.to_u64(),
+                    node.target_pos, node.pole_vector, node.weight,
+                    TwoBoneIkOptions {
+                        pole_is_world_pos: node.use_pole_world_pos
+                        allow_stretch: node.allow_stretch
+                        max_stretch: node.max_stretch
+                    },
+                )
+                let eb = node.end_bone.to_u64()
+                let mb = node.mid_bone.to_u64()
+                if node.rot_weight > 1.0e-5f32 && eb < parents.len() && mb < parents.len() {
+                    let gr = qslerp(pose.global_rot[eb], qnorm(node.target_rot), saturate(node.rot_weight * node.weight))
+                    pose.local_rot[eb] = qnorm(qmul(qinv(pose.global_rot[mb]), gr))
+                    pose.recompute_fk(parents)
+                }
+            }
+            .AimConstraint { node } => {
+                solve_aim_constraint_node(parents, node, mut pose)
+            }
+            .LookAt { node } => {
+                solve_look_at_node(parents, node, mut pose)
+            }
+            .ParentSpaceConstraint { node } => {
+                solve_parent_space_constraint_node(parents, node, mut pose)
+            }
+            .SpringBone { node } => {
+                solve_spring_bone_node(parents, node, mut state, mut pose, dt)
+            }
+            .TwistDistribution { node } => {
+                solve_twist_distribution_node(graph.hierarchy, node, mut pose)
+            }
+            .FullBodyPbik { node } => {
+                let rep = solve_full_body_pbik(graph.hierarchy, node, mut pose)
+                state.last_pbik_max_error = rep.max_effector_error
+                state.last_pbik_pin_error = rep.max_root_pin_error
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Binary Codec for `ControlRigGraph` & `ControlRigRuntimeState`
+// ============================================================================
+
+priv fn encode_rig_node(n: ControlRigNode, mut w: BinWriter) {
+    match n {
+        .TwoBoneIk { node } => {
+            w.u8(0u8)
+            w.u32(node.root_bone); w.u32(node.mid_bone); w.u32(node.end_bone)
+            w.v3(node.target_pos); w.v4(node.target_rot); w.v3(node.pole_vector)
+            w.bool(node.use_pole_world_pos); w.f32(node.weight); w.f32(node.rot_weight)
+            w.bool(node.allow_stretch); w.f32(node.max_stretch)
+        }
+        .AimConstraint { node } => {
+            w.u8(1u8)
+            w.u32(node.bone); w.v3(node.aim_axis); w.v3(node.up_axis)
+            w.v3(node.target_pos); w.v3(node.world_up)
+            w.f32(node.weight); w.f32(node.max_angle_rad)
+        }
+        .LookAt { node } => {
+            w.u8(2u8)
+            w.u32(node.bone); w.v3(node.forward_axis); w.v3(node.up_axis)
+            w.v3(node.target_pos); w.f32(node.weight)
+            w.f32(node.max_yaw_rad); w.f32(node.max_pitch_rad); w.f32(node.clamp_cone_rad)
+        }
+        .ParentSpaceConstraint { node } => {
+            w.u8(3u8)
+            w.u32(node.child_bone); w.vec_u32(node.parent_bones.view_of()); w.vec_f32(node.parent_weights.view_of())
+            w.v3(node.offset_pos); w.v4(node.offset_rot)
+            w.f32(node.weight); w.bool(node.constrain_pos); w.bool(node.constrain_rot)
+        }
+        .SpringBone { node } => {
+            w.u8(4u8)
+            w.u32(node.bone); w.f32(node.stiffness); w.f32(node.damping)
+            w.v3(node.gravity); w.v3(node.wind); w.f32(node.max_displacement)
+            w.f32(node.limit_cone_rad); w.f32(node.weight); w.u32(node.state_slot)
+        }
+        .TwistDistribution { node } => {
+            w.u8(5u8)
+            w.u32(node.source_bone); w.u32(node.reference_bone); w.v3(node.twist_axis)
+            w.vec_u32(node.twist_bones.view_of()); w.vec_f32(node.twist_weights.view_of())
+        }
+        .FullBodyPbik { node } => {
+            w.u8(6u8)
+            w.u32(node.root_bone); w.bool(node.allow_root_translation); w.bool(node.allow_root_rotation)
+            w.f32(node.root_pull_stiffness); w.u32(node.iterations)
+            w.u32(node.bone_settings.len().to_u32())
+            for i in 0u64..node.bone_settings.len() {
+                let s = node.bone_settings[i]
+                w.u32(s.bone); w.f32(s.rotation_stiffness); w.f32(s.position_stiffness)
+                w.f32(s.mass_weight); w.v3(s.preferred_bend_axis); w.f32(s.preferred_bend_angle)
+                w.bool(s.use_preferred_angles); w.bool(s.is_excluded)
+            }
+            w.u32(node.effectors.len().to_u32())
+            for i in 0u64..node.effectors.len() {
+                let e = node.effectors[i]
+                w.u32(e.bone); w.v3(e.target_pos); w.v4(e.target_rot)
+                w.f32(e.position_alpha); w.f32(e.rotation_alpha)
+                w.f32(e.strength_alpha); w.f32(e.pull_chain_alpha)
+                w.bool(e.pin_rotation); w.bool(e.is_root_pin)
+                w.u32(e.chain_mid_bone.to_i32().to_u32()); w.u32(e.chain_root_bone.to_i32().to_u32())
+            }
+            w.f32(node.weight)
+        }
+    }
+}
+
+priv fn decode_rig_node(mut r: BinReader, data: [u8]) -> ControlRigNode fails { AnimError } {
+    let tag = r.u8(data)?
+    if tag == 0u8 {
+        return .TwoBoneIk {
+            node: TwoBoneIkNode {
+                root_bone: r.u32(data)?, mid_bone: r.u32(data)?, end_bone: r.u32(data)?,
+                target_pos: r.v3(data)?, target_rot: r.v4(data)?, pole_vector: r.v3(data)?,
+                use_pole_world_pos: r.bool(data)?, weight: r.f32(data)?, rot_weight: r.f32(data)?,
+                allow_stretch: r.bool(data)?, max_stretch: r.f32(data)?,
+            }
+        }
+    }
+    if tag == 1u8 {
+        return .AimConstraint {
+            node: AimConstraintNode {
+                bone: r.u32(data)?, aim_axis: r.v3(data)?, up_axis: r.v3(data)?,
+                target_pos: r.v3(data)?, world_up: r.v3(data)?,
+                weight: r.f32(data)?, max_angle_rad: r.f32(data)?,
+            }
+        }
+    }
+    if tag == 2u8 {
+        return .LookAt {
+            node: LookAtNode {
+                bone: r.u32(data)?, forward_axis: r.v3(data)?, up_axis: r.v3(data)?,
+                target_pos: r.v3(data)?, weight: r.f32(data)?,
+                max_yaw_rad: r.f32(data)?, max_pitch_rad: r.f32(data)?, clamp_cone_rad: r.f32(data)?,
+            }
+        }
+    }
+    if tag == 3u8 {
+        return .ParentSpaceConstraint {
+            node: ParentSpaceConstraintNode {
+                child_bone: r.u32(data)?, parent_bones: r.vec_u32(data)?, parent_weights: r.vec_f32(data)?,
+                offset_pos: r.v3(data)?, offset_rot: r.v4(data)?,
+                weight: r.f32(data)?, constrain_pos: r.bool(data)?, constrain_rot: r.bool(data)?,
+            }
+        }
+    }
+    if tag == 4u8 {
+        return .SpringBone {
+            node: SpringBoneNode {
+                bone: r.u32(data)?, stiffness: r.f32(data)?, damping: r.f32(data)?,
+                gravity: r.v3(data)?, wind: r.v3(data)?, max_displacement: r.f32(data)?,
+                limit_cone_rad: r.f32(data)?, weight: r.f32(data)?, state_slot: r.u32(data)?,
+            }
+        }
+    }
+    if tag == 5u8 {
+        return .TwistDistribution {
+            node: TwistDistributionNode {
+                source_bone: r.u32(data)?, reference_bone: r.u32(data)?, twist_axis: r.v3(data)?,
+                twist_bones: r.vec_u32(data)?, twist_weights: r.vec_f32(data)?,
+            }
+        }
+    }
+    if tag == 6u8 {
+        let root_bone = r.u32(data)?
+        let allow_root_translation = r.bool(data)?
+        let allow_root_rotation = r.bool(data)?
+        let root_pull_stiffness = r.f32(data)?
+        let iterations = r.u32(data)?
+        let nbs = r.seq_len(data, 34u64)?
+        let bs = Vec.with_capacity<PbikBoneSetting>(nbs)
+        for _ in 0u64..nbs {
+            bs.push(PbikBoneSetting {
+                bone: r.u32(data)?, rotation_stiffness: r.f32(data)?, position_stiffness: r.f32(data)?,
+                mass_weight: r.f32(data)?, preferred_bend_axis: r.v3(data)?, preferred_bend_angle: r.f32(data)?,
+                use_preferred_angles: r.bool(data)?, is_excluded: r.bool(data)?,
+            })
+        }
+        let nef = r.seq_len(data, 50u64)?
+        let ef = Vec.with_capacity<PbikEffector>(nef)
+        for _ in 0u64..nef {
+            ef.push(PbikEffector {
+                bone: r.u32(data)?, target_pos: r.v3(data)?, target_rot: r.v4(data)?,
+                position_alpha: r.f32(data)?, rotation_alpha: r.f32(data)?,
+                strength_alpha: r.f32(data)?, pull_chain_alpha: r.f32(data)?,
+                pin_rotation: r.bool(data)?, is_root_pin: r.bool(data)?,
+                chain_mid_bone: r.u32(data)?.to_i32().to_i16(), chain_root_bone: r.u32(data)?.to_i32().to_i16(),
+            })
+        }
+        let weight = r.f32(data)?
+        return .FullBodyPbik {
+            node: FullBodyPbikNode {
+                root_bone, allow_root_translation, allow_root_rotation, root_pull_stiffness,
+                iterations, bone_settings: move bs, effectors: move ef, weight,
+            }
+        }
+    }
+    fail anim_err("invalid ControlRigNode tag ${tag}")
+}
+
+pub fn ControlRigGraph.encode(g: view ControlRigGraph, mut w: BinWriter) {
+    w.str(g.name)
+    g.hierarchy.encode(mut w)
+    w.u32(g.nodes.len().to_u32())
+    for i in 0u64..g.nodes.len() { encode_rig_node(g.nodes[i], mut w) }
+}
+
+pub fn ControlRigGraph.decode(mut r: BinReader, data: [u8]) -> ControlRigGraph fails { AnimError } {
+    let name = r.string(data, MAX_STRING_LEN)?
+    let hierarchy = RigHierarchy.decode(mut r, data)?
+    let nn = r.seq_len(data, 1u64)?
+    let nodes = Vec.with_capacity<ControlRigNode>(nn)
+    for _ in 0u64..nn { nodes.push(decode_rig_node(mut r, data)?) }
+    ControlRigGraph { name: move name, hierarchy: move hierarchy, nodes: move nodes }
+}
+
+pub fn ControlRigRuntimeState.encode(s: ControlRigRuntimeState, mut w: BinWriter) {
+    w.vec_v3(s.spring_pos.view_of())
+    w.vec_v3(s.spring_vel.view_of())
+    w.u32(s.spring_initialized.len().to_u32())
+    for i in 0u64..s.spring_initialized.len() { w.bool(s.spring_initialized[i]) }
+    s.base_pose.encode(mut w)
+    s.solved_pose.encode(mut w)
+    w.f32(s.last_pbik_max_error); w.f32(s.last_pbik_pin_error); w.u32(s.last_tick)
+}
+
+pub fn ControlRigRuntimeState.decode(mut r: BinReader, data: [u8]) -> ControlRigRuntimeState fails { AnimError } {
+    let spring_pos = r.vec_v3(data)?
+    let spring_vel = r.vec_v3(data)?
+    let ni = r.seq_len(data, 1u64)?
+    let spring_initialized = Vec.with_capacity<bool>(ni)
+    for _ in 0u64..ni { spring_initialized.push(r.bool(data)?) }
+    let base_pose = RigPose.decode(mut r, data)?
+    let solved_pose = RigPose.decode(mut r, data)?
+    let last_pbik_max_error = r.f32(data)?
+    let last_pbik_pin_error = r.f32(data)?
+    let last_tick = r.u32(data)?
+    ControlRigRuntimeState {
+        spring_pos: move spring_pos, spring_vel: move spring_vel,
+        spring_initialized: move spring_initialized,
+        base_pose: move base_pose, solved_pose: move solved_pose,
+        last_pbik_max_error, last_pbik_pin_error, last_tick,
+    }
+}
+
+/// Live per-actor Control Rig attachment.
+pub struct ActorControlRigState {
+    pub graph: std.Cow<ControlRigGraph>
+    pub state: ControlRigRuntimeState
+    pub enabled: bool
+    pub apply_to_pose_cache: bool
+}
+
+pub fn ActorControlRigState.new(move graph: ControlRigGraph, apply_to_pose_cache: bool) -> ActorControlRigState {
+    let st = ControlRigRuntimeState.for_graph(graph)
+    ActorControlRigState {
+        graph: std.Cow.new(move graph)
+        state: move st
+        enabled: true
+        apply_to_pose_cache
+    }
+}
+
+pub fn ActorControlRigState.clone_actor(a: ActorControlRigState) -> ActorControlRigState {
+    ActorControlRigState {
+        graph: a.graph.clone()
+        state: a.state.clone_state()
+        enabled: a.enabled
+        apply_to_pose_cache: a.apply_to_pose_cache
+    }
+}
+
+pub fn ActorControlRigState.to_json_str(a: ActorControlRigState) -> str {
+    let gv: view ControlRigGraph = a.graph.view()
+    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"applyToPoseCache\":${if a.apply_to_pose_cache { "true" } else { "false" }},\"graph\":${json_esc(gv.name)},\"nodes\":${gv.nodes.len()},\"bones\":${gv.hierarchy.parents.len()},\"lastPbikMaxError\":${json_fmt_f32(a.state.last_pbik_max_error)},\"lastPbikPinError\":${json_fmt_f32(a.state.last_pbik_pin_error)},\"lastTick\":${a.state.last_tick}}"
+}
+
+priv fn parse_pbik_effector_json(v: std.json.Value) -> PbikEffector fails { AnimError } {
+    let bone = match json_get_some(v, "bone") {
+        .Some(bv) => json_parse_u32(bv, "ControlRig.pbik.effector.bone")?
+        .None => fail anim_err("ControlRig PBIK effector requires bone index")
+    }
+    let pos = match json_get_some(v, "targetPos") {
+        .Some(pv) => json_parse_v3(pv, "ControlRig.pbik.effector.targetPos")?
+        .None => match json_get_some(v, "pos") {
+            .Some(pv) => json_parse_v3(pv, "ControlRig.pbik.effector.pos")?
+            .None => ZERO_V3
+        }
+    }
+    let is_root_pin = match json_get_some(v, "isRootPin") {
+        .Some(rv) => json_parse_bool(rv, "ControlRig.pbik.effector.isRootPin")?
+        .None => false
+    }
+    let ef = if is_root_pin {
+        PbikEffector.pin(bone, pos)
+    } else {
+        PbikEffector.reach(bone, pos, 1.0f32, false)
+    }
+    if json_get_some(v, "targetRot") is .Some(rv) {
+        ef.target_rot = qnorm(json_parse_v4(rv, "ControlRig.pbik.effector.targetRot")?)
+    }
+    if json_get_some(v, "positionAlpha") is .Some(pv) {
+        ef.position_alpha = saturate(json_parse_f32(pv, "ControlRig.pbik.effector.positionAlpha")?)
+    }
+    if json_get_some(v, "rotationAlpha") is .Some(rv) {
+        ef.rotation_alpha = saturate(json_parse_f32(rv, "ControlRig.pbik.effector.rotationAlpha")?)
+    }
+    if json_get_some(v, "strengthAlpha") is .Some(sv) {
+        ef.strength_alpha = saturate(json_parse_f32(sv, "ControlRig.pbik.effector.strengthAlpha")?)
+    }
+    if json_get_some(v, "pullChainAlpha") is .Some(pv) {
+        ef.pull_chain_alpha = saturate(json_parse_f32(pv, "ControlRig.pbik.effector.pullChainAlpha")?)
+    }
+    if json_get_some(v, "pinRotation") is .Some(pv) {
+        ef.pin_rotation = json_parse_bool(pv, "ControlRig.pbik.effector.pinRotation")?
+    }
+    ef
+}
+
+priv fn parse_control_rig_node_json(v: std.json.Value) -> ControlRigNode fails { AnimError } {
+    let kind = match json_get_some(v, "type") {
+        .Some(kv) => json_parse_str(kv, "ControlRig.node.type")?
+        .None => fail anim_err("ControlRig node requires 'type'")
+    }
+    if kind == "twoBoneIk" || kind == "TwoBoneIk" {
+        let root_bone = json_parse_u32(json_get_some(v, "rootBone") ?? fail anim_err("twoBoneIk requires rootBone"), "twoBoneIk.rootBone")?
+        let mid_bone = json_parse_u32(json_get_some(v, "midBone") ?? fail anim_err("twoBoneIk requires midBone"), "twoBoneIk.midBone")?
+        let end_bone = json_parse_u32(json_get_some(v, "endBone") ?? fail anim_err("twoBoneIk requires endBone"), "twoBoneIk.endBone")?
+        let target_pos = match json_get_some(v, "targetPos") {
+            .Some(pv) => json_parse_v3(pv, "twoBoneIk.targetPos")?
+            .None => ZERO_V3
+        }
+        let target_rot = match json_get_some(v, "targetRot") {
+            .Some(rv) => qnorm(json_parse_v4(rv, "twoBoneIk.targetRot")?)
+            .None => IDENTITY
+        }
+        let pole_vector = match json_get_some(v, "poleVector") {
+            .Some(pv) => json_parse_v3(pv, "twoBoneIk.poleVector")?
+            .None => FORWARD
+        }
+        let use_pole_world_pos = match json_get_some(v, "usePoleWorldPos") {
+            .Some(bv) => json_parse_bool(bv, "twoBoneIk.usePoleWorldPos")?
+            .None => false
+        }
+        let weight = match json_get_some(v, "weight") {
+            .Some(wv) => saturate(json_parse_f32(wv, "twoBoneIk.weight")?)
+            .None => 1.0f32
+        }
+        let rot_weight = match json_get_some(v, "rotWeight") {
+            .Some(wv) => saturate(json_parse_f32(wv, "twoBoneIk.rotWeight")?)
+            .None => 0.0f32
+        }
+        let allow_stretch = match json_get_some(v, "allowStretch") {
+            .Some(bv) => json_parse_bool(bv, "twoBoneIk.allowStretch")?
+            .None => false
+        }
+        let max_stretch = match json_get_some(v, "maxStretch") {
+            .Some(sv) => pe_math.f32_max(json_parse_f32(sv, "twoBoneIk.maxStretch")?, 1.0f32)
+            .None => 1.0f32
+        }
+        return .TwoBoneIk {
+            node: TwoBoneIkNode {
+                root_bone, mid_bone, end_bone, target_pos, target_rot, pole_vector,
+                use_pole_world_pos, weight, rot_weight, allow_stretch, max_stretch,
+            }
+        }
+    }
+    if kind == "aimConstraint" || kind == "AimConstraint" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("aimConstraint requires bone"), "aimConstraint.bone")?
+        let aim_axis = match json_get_some(v, "aimAxis") { .Some(av) => json_parse_v3(av, "aimConstraint.aimAxis")?, .None => FORWARD }
+        let up_axis = match json_get_some(v, "upAxis") { .Some(uv) => json_parse_v3(uv, "aimConstraint.upAxis")?, .None => UP }
+        let target_pos = match json_get_some(v, "targetPos") { .Some(pv) => json_parse_v3(pv, "aimConstraint.targetPos")?, .None => FORWARD }
+        let world_up = match json_get_some(v, "worldUp") { .Some(uv) => json_parse_v3(uv, "aimConstraint.worldUp")?, .None => UP }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "aimConstraint.weight")?), .None => 1.0f32 }
+        let max_angle_rad = match json_get_some(v, "maxAngleRad") { .Some(mv) => json_parse_f32(mv, "aimConstraint.maxAngleRad")?, .None => PI_F32 }
+        return .AimConstraint {
+            node: AimConstraintNode { bone, aim_axis, up_axis, target_pos, world_up, weight, max_angle_rad }
+        }
+    }
+    if kind == "lookAt" || kind == "LookAt" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("lookAt requires bone"), "lookAt.bone")?
+        let forward_axis = match json_get_some(v, "forwardAxis") { .Some(av) => json_parse_v3(av, "lookAt.forwardAxis")?, .None => FORWARD }
+        let up_axis = match json_get_some(v, "upAxis") { .Some(uv) => json_parse_v3(uv, "lookAt.upAxis")?, .None => UP }
+        let target_pos = match json_get_some(v, "targetPos") { .Some(pv) => json_parse_v3(pv, "lookAt.targetPos")?, .None => FORWARD }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "lookAt.weight")?), .None => 1.0f32 }
+        let max_yaw_rad = match json_get_some(v, "maxYawRad") { .Some(mv) => json_parse_f32(mv, "lookAt.maxYawRad")?, .None => 1.2f32 }
+        let max_pitch_rad = match json_get_some(v, "maxPitchRad") { .Some(mv) => json_parse_f32(mv, "lookAt.maxPitchRad")?, .None => 0.75f32 }
+        let clamp_cone_rad = match json_get_some(v, "clampConeRad") { .Some(mv) => json_parse_f32(mv, "lookAt.clampConeRad")?, .None => 0.0f32 }
+        return .LookAt {
+            node: LookAtNode { bone, forward_axis, up_axis, target_pos, weight, max_yaw_rad, max_pitch_rad, clamp_cone_rad }
+        }
+    }
+    if kind == "springBone" || kind == "SpringBone" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("springBone requires bone"), "springBone.bone")?
+        let stiffness = match json_get_some(v, "stiffness") { .Some(sv) => json_parse_f32(sv, "springBone.stiffness")?, .None => 120.0f32 }
+        let damping = match json_get_some(v, "damping") { .Some(dv) => json_parse_f32(dv, "springBone.damping")?, .None => 8.0f32 }
+        let gravity = match json_get_some(v, "gravity") { .Some(gv) => json_parse_v3(gv, "springBone.gravity")?, .None => [0.0f32, -9.81f32, 0.0f32] }
+        let wind = match json_get_some(v, "wind") { .Some(wv) => json_parse_v3(wv, "springBone.wind")?, .None => ZERO_V3 }
+        let max_displacement = match json_get_some(v, "maxDisplacement") { .Some(mv) => json_parse_f32(mv, "springBone.maxDisplacement")?, .None => 0.25f32 }
+        let limit_cone_rad = match json_get_some(v, "limitConeRad") { .Some(lv) => json_parse_f32(lv, "springBone.limitConeRad")?, .None => 0.7f32 }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "springBone.weight")?), .None => 1.0f32 }
+        let state_slot = match json_get_some(v, "stateSlot") { .Some(sv) => json_parse_u32(sv, "springBone.stateSlot")?, .None => 0u32 }
+        return .SpringBone {
+            node: SpringBoneNode { bone, stiffness, damping, gravity, wind, max_displacement, limit_cone_rad, weight, state_slot }
+        }
+    }
+    if kind == "fullBodyPbik" || kind == "FullBodyPbik" || kind == "pbik" {
+        let root_bone = match json_get_some(v, "rootBone") { .Some(rv) => json_parse_u32(rv, "pbik.rootBone")?, .None => 0u32 }
+        let iterations = match json_get_some(v, "iterations") { .Some(iv) => json_parse_u32(iv, "pbik.iterations")?, .None => 24u32 }
+        let pb = FullBodyPbikNode.new(root_bone, iterations)
+        if json_get_some(v, "allowRootTranslation") is .Some(av) { pb.allow_root_translation = json_parse_bool(av, "pbik.allowRootTranslation")? }
+        if json_get_some(v, "allowRootRotation") is .Some(av) { pb.allow_root_rotation = json_parse_bool(av, "pbik.allowRootRotation")? }
+        if json_get_some(v, "rootPullStiffness") is .Some(sv) { pb.root_pull_stiffness = saturate(json_parse_f32(sv, "pbik.rootPullStiffness")?) }
+        if json_get_some(v, "weight") is .Some(wv) { pb.weight = saturate(json_parse_f32(wv, "pbik.weight")?) }
+        if json_get_some(v, "effectors") is .Some(ev) {
+            let .List { items } = ev else { fail anim_err("pbik.effectors must be a list") }
+            for i in 0u64..items.len() {
+                pb.effectors.push(parse_pbik_effector_json(items[i])?)
+            }
+        }
+        return .FullBodyPbik { node: move pb }
+    }
+    fail anim_err("unknown ControlRig node type '${kind}'")
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into an `ActorControlRigState`.
+pub fn ActorControlRigState.apply_json_patch(mut cr: ActorControlRigState, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("ControlRig patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        cr.enabled = json_parse_bool(v, "ControlRig.enabled")?
+    }
+    if json_get_some(patch, "applyToPoseCache") is .Some(v) {
+        cr.apply_to_pose_cache = json_parse_bool(v, "ControlRig.applyToPoseCache")?
+    }
+    let has_graph_edits = json_get_some(patch, "name").is_some()
+        || json_get_some(patch, "graph").is_some()
+        || json_get_some(patch, "clearNodes").is_some()
+        || json_get_some(patch, "nodes").is_some()
+        || json_get_some(patch, "pbikEffectors").is_some()
+    if has_graph_edits {
+        let g_ed = cr.graph.edit()
+        if json_get_some(patch, "name") is .Some(nv) {
+            g_ed[0u64].name = json_parse_str(nv, "ControlRig.name")?
+        } else if json_get_some(patch, "graph") is .Some(nv) {
+            g_ed[0u64].name = json_parse_str(nv, "ControlRig.graph")?
+        }
+        if json_get_some(patch, "clearNodes") is .Some(cv) {
+            if json_parse_bool(cv, "ControlRig.clearNodes")? {
+                g_ed[0u64].nodes.clear()
+            }
+        }
+        if json_get_some(patch, "nodes") is .Some(nsv) {
+            let .List { items } = nsv else { fail anim_err("ControlRig.nodes must be a list") }
+            g_ed[0u64].nodes.clear()
+            for i in 0u64..items.len() {
+                g_ed[0u64].add_node(parse_control_rig_node_json(items[i])?)
+            }
+        }
+        if json_get_some(patch, "pbikEffectors") is .Some(ev) {
+            let .List { items } = ev else { fail anim_err("ControlRig.pbikEffectors must be a list") }
+            let effs = Vec.with_capacity<PbikEffector>(items.len())
+            for i in 0u64..items.len() {
+                effs.push(parse_pbik_effector_json(items[i])?)
+            }
+            let pbik_idx: Option<u64> = .None
+            for ni in 0u64..g_ed[0u64].nodes.len() {
+                if g_ed[0u64].nodes[ni] is .FullBodyPbik { .. } {
+                    pbik_idx = .Some(ni)
+                    break
+                }
+            }
+            match pbik_idx {
+                .Some(ni) => {
+                    if g_ed[0u64].nodes[ni] is .FullBodyPbik { node } {
+                        let nb = node.clone_node()
+                        nb.effectors = move effs
+                        g_ed[0u64].nodes[ni] = .FullBodyPbik { node: move nb }
+                    }
+                }
+                .None => {
+                    let pb = FullBodyPbikNode.new(0u32, 24u32)
+                    pb.effectors = move effs
+                    g_ed[0u64].add_node(.FullBodyPbik { node: move pb })
+                }
+            }
+        }
+        // Resize spring state slots if needed without resetting existing pose
+        let slots = 0u64
+        for ni in 0u64..g_ed[0u64].nodes.len() {
+            if g_ed[0u64].nodes[ni] is .SpringBone { node } {
+                let s = node.state_slot.to_u64() + 1u64
+                if s > slots { slots = s }
+            }
+        }
+        while cr.state.spring_pos.len() < slots {
+            cr.state.spring_pos.push(ZERO_V3)
+            cr.state.spring_vel.push(ZERO_V3)
+            cr.state.spring_initialized.push(false)
+        }
+    }
+}
+
+// ============================================================================
+// Unified CoW-Mounted Wave W14-1 Runtime (`W14AnimationRuntime`)
+// Strictly 0 bytes, 0 heap allocs & O(1) CPU when `AnimationState.w14 is .None`!
+// ============================================================================
+
+pub struct W14AnimationRuntime {
+    pub tick: u32
+    pub motion_warps: pe_codec.SortedMap<MotionWarpTrack>
+    pub pose_warps: pe_codec.SortedMap<PoseWarpActorState>
+    pub control_rigs: pe_codec.SortedMap<ActorControlRigState>
+}
+
+pub fn W14AnimationRuntime.new() -> W14AnimationRuntime {
+    W14AnimationRuntime {
+        tick: 0u32
+        motion_warps: pe_codec.SortedMap.new<MotionWarpTrack>()
+        pose_warps: pe_codec.SortedMap.new<PoseWarpActorState>()
+        control_rigs: pe_codec.SortedMap.new<ActorControlRigState>()
+    }
+}
+
+@deterministic
+pub fn W14AnimationRuntime.is_empty(rt: view W14AnimationRuntime) -> bool {
+    rt.motion_warps.is_empty() && rt.pose_warps.is_empty() && rt.control_rigs.is_empty()
+}
+
+/// Read-only CoW guard returning `true` iff at least one mounted W14 entry is enabled and runnable.
+@deterministic
+pub fn W14AnimationRuntime.has_enabled_work(rt: view W14AnimationRuntime) -> bool {
+    for i in 0u64..rt.motion_warps.len() {
+        if rt.motion_warps.val_at_view(i) is .Some(tr) {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
+                return true
+            }
+        }
+    }
+    for i in 0u64..rt.pose_warps.len() {
+        if rt.pose_warps.val_at_view(i) is .Some(pw) && pw.enabled {
+            return true
+        }
+    }
+    for i in 0u64..rt.control_rigs.len() {
+        if rt.control_rigs.val_at_view(i) is .Some(cr) && cr.enabled {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic floating-origin `shift_frame(delta)` across all world-space W14 coordinates.
+@deterministic
+pub fn W14AnimationRuntime.shift_frame(mut rt: W14AnimationRuntime, delta: [f32; 3]) {
+    for i in 0u64..rt.motion_warps.len() {
+        rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| {
+            tr.shift_frame(delta)
+        })
+    }
+}
+
+/// Extracts a live animated component-space `RigPose` for `aid` when the actor has an active
+/// `PostureComponent` in `postures` or a freshly published tick pose in `pose_cache`.
+/// Returns `.None` when no live animated pose exists so callers cleanly fall back to `base_pose`.
+@deterministic
+priv fn extract_live_rig_pose(
+    aid: str,
+    h: view RigHierarchy,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    extract_root: ActorPose,
+    tick: u32,
+    fallback_rot_source: view RigPose,
+) -> Option<RigPose> {
+    let n = h.parents.len()
+    if n == 0u64 { return .None }
+
+    // Priority 1: Live `PostureComponent` (directly in component space -> zero matrix conversion loss)
+    if postures.get_view(aid) is .Some(posture) {
+        if posture.achieved.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.achieved[j]))
+                let r = if j < posture.orientation.len() {
+                    qnorm(posture.orientation[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+        if posture.base.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.base[j]))
+                let r = if j < posture.basis.len() {
+                    qnorm(posture.basis[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    // Priority 2: Upstream live animated `pose_cache` published on THIS `tick` (e.g. retargeter or clip evaluator)
+    if pose_cache.get_view(aid) is .Some(cache) {
+        if cache.tick == tick && cache.current.len() >= n {
+            let inv_root_q = qinv(extract_root.rotation.to_array())
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                let m = cache.current[j]
+                let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+                let wr = quat_from_mat4(m)
+                gpos.push(extract_root.local_point(wp))
+                grot.push(qnorm(qmul(inv_root_q, wr)))
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    .None
+}
+
+/// Re-roots world-space joint matrices from `old_root` onto `new_root` (MotionWarp root writeback).
+@deterministic
+priv fn reroot_joint_matrices(
+    old_mats: [pe_math.Mat4],
+    old_root: ActorPose,
+    new_root: ActorPose,
+) -> Vec<pe_math.Mat4> {
+    let inv_old_q = qinv(old_root.rotation.to_array())
+    let out = Vec.with_capacity<pe_math.Mat4>(old_mats.len())
+    for j in 0u64..old_mats.len() {
+        let m = old_mats[j]
+        let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+        let wr = quat_from_mat4(m)
+        let cp = old_root.local_point(wp)
+        let cr = qnorm(qmul(inv_old_q, wr))
+        out.push(new_root.joint_world_matrix(cp, cr))
+    }
+    out
+}
+
+/// Deterministic per-tick chained step for opted-in W14 actors ONLY (O(N_opted), never touches unopted actors!):
+/// 1. `MotionWarpTrack`: computes warped root delta & writes back root transform into `warped_roots` & `pose_cache`.
+/// 2. `PoseWarp`: extracts live animated pose (`postures` / fresh `pose_cache`, fallback `base_pose`),
+///    warps using `warped_root`, and publishes `pose_cache` if no downstream `ControlRig` overrides it.
+/// 3. `ControlRig` / PBIK: chains directly from `PoseWarp.solved_pose` (or live animated pose, fallback `base_pose`),
+///    evaluates graph + PBIK + SpringBone, and writes final world joint matrices at `warped_root` into `pose_cache`.
+@deterministic
+pub fn W14AnimationRuntime.step_chained_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut rt: W14AnimationRuntime,
+    tick: u32,
+    dt: f32,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: P,
+    terrain: T,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    rt.tick = tick
+
+    let pre_warp_roots = pe_codec.SortedMap.new<ActorPose>()
+    let warped_roots = pe_codec.SortedMap.new<ActorPose>()
+
+    // 1. Motion Warping tracks -> root-motion writeback into `warped_roots` & `pose_cache`
+    let nmw = rt.motion_warps.len()
+    for i in 0u64..nmw {
+        let .Some(aid_v) = rt.motion_warps.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let stepped = rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| -> bool {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
+                let _ = tr.step_curve_api<T, P, S>(tick, dt, physics, poses)
+                return true
+            }
+            false
+        })
+        if stepped {
+            if rt.motion_warps.val_at_view(i) is .Some(tr_v) {
+                let old_root = match actor_pose_api<T, P, S>(aid, physics, poses) {
+                    .Some(ap) => ap
+                    .None => ActorPose.from_arrays(tr_v.current_pos, tr_v.current_rot, [1.0f32, 1.0f32, 1.0f32])
+                }
+                let new_root = ActorPose.from_arrays(
+                    tr_v.current_pos,
+                    tr_v.current_rot,
+                    old_root.scale.to_array(),
+                )
+                let _ = pre_warp_roots.insert(aid.clone(), old_root)
+                let _ = warped_roots.insert(aid.clone(), new_root)
+
+                // If neither PoseWarp nor ControlRig will overwrite `pose_cache` for `aid`,
+                // apply root-motion writeback directly onto `pose_cache` now!
+                let downstream_writes_cache = (match rt.pose_warps.get_view(aid) {
+                    .Some(pw) => pw.enabled && pw.apply_to_pose_cache
+                    .None => false
+                }) || (match rt.control_rigs.get_view(aid) {
+                    .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+                    .None => false
+                })
+                if !downstream_writes_cache {
+                    if pose_cache.index_of(aid) is .Some(cidx) {
+                        let rerooted = match pose_cache.val_at_view(cidx) {
+                            .Some(c) => if !c.current.is_empty() {
+                                reroot_joint_matrices(c.current.view_of(), old_root, new_root)
+                            } else {
+                                let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                                single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                                move single
+                            }
+                            .None => Vec.new<pe_math.Mat4>()
+                        }
+                        if !rerooted.is_empty() {
+                            pose_cache.with_val_mut_arg(cidx, move rerooted, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                                cache.publish(tick, move m)
+                            })
+                        }
+                    } else {
+                        let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                        single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                        let cache = ActorJointCache.default()
+                        cache.publish(tick, move single)
+                        let _ = pose_cache.insert(move aid, move cache)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pose Warping actors: `live animated pose -> PoseWarp` (fallback `base_pose`)
+    let npw = rt.pose_warps.len()
+    for i in 0u64..npw {
+        let .Some(aid_v) = rt.pose_warps.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
+        let write_cache = rt.pose_warps.with_val_mut(i, |mut pw: PoseWarpActorState| -> bool {
+            if !pw.enabled { return false }
+            let live_in = match extract_live_rig_pose(
+                aid, pw.hierarchy.view(), postures, pose_cache, extract_root, tick, pw.base_pose,
+            ) {
+                .Some(lp) => move lp
+                .None => pw.base_pose.clone_pose()
+            }
+            pw.step_with_pose_and_root_api<T, P, S>(
+                aid, tick, dt, move live_in, effective_root, physics, terrain, poses,
+            )
+            pw.apply_to_pose_cache
+        })
+        let cr_will_write = match rt.control_rigs.get_view(aid) {
+            .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+            .None => false
+        }
+        if write_cache && !cr_will_write {
+            if rt.pose_warps.val_at_view(i) is .Some(pw_v) {
+                let mats = pw_v.solved_pose.to_world_matrices(effective_root)
+                if pose_cache.index_of(aid) is .Some(cidx) {
+                    pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                        cache.publish(tick, move m)
+                    })
+                } else {
+                    let cache = ActorJointCache.default()
+                    cache.publish(tick, move mats)
+                    let _ = pose_cache.insert(move aid, move cache)
+                }
+            }
+        }
+    }
+
+    // 3. Control Rig / Multi-Effector Full-Body PBIK actors:
+    //    `PoseWarp.solved_pose -> ControlRig PBIK -> pose_cache` (or `live animated pose`, fallback `base_pose`)
+    let ncr = rt.control_rigs.len()
+    for i in 0u64..ncr {
+        let .Some(aid_v) = rt.control_rigs.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
+        // Priority 0: direct live handoff from `PoseWarp` solved on this tick!
+        let pw_chained: Option<RigPose> = match rt.pose_warps.get_view(aid) {
+            .Some(pw) => if pw.enabled && pw.last_tick == tick {
+                .Some(pw.solved_pose.clone_pose())
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        let write_cache = rt.control_rigs.with_val_mut_arg(i, move pw_chained, |mut cr: ActorControlRigState, move pw_opt: Option<RigPose>| -> bool {
+            if !cr.enabled { return false }
+            let g: view ControlRigGraph = cr.graph.view()
+            let n_bones = g.hierarchy.parents.len()
+            let work = match move pw_opt {
+                .Some(pwp) => if pwp.global_pos.len() == n_bones {
+                    move pwp
+                } else {
+                    match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                        .Some(lp) => move lp
+                        .None => cr.state.base_pose.clone_pose()
+                    }
+                }
+                .None => match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                    .Some(lp) => move lp
+                    .None => cr.state.base_pose.clone_pose()
+                }
+            }
+            g.evaluate(mut cr.state, mut work, dt)
+            cr.state.solved_pose = move work
+            cr.state.last_tick = tick
+            cr.apply_to_pose_cache
+        })
+        if write_cache {
+            if rt.control_rigs.val_at_view(i) is .Some(cr_v) {
+                let mats = cr_v.state.solved_pose.to_world_matrices(effective_root)
+                if pose_cache.index_of(aid) is .Some(cidx) {
+                    pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                        cache.publish(tick, move m)
+                    })
+                } else {
+                    let cache = ActorJointCache.default()
+                    cache.publish(tick, move mats)
+                    let _ = pose_cache.insert(move aid, move cache)
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic per-tick step for opted-in W14 actors without external `postures` map.
+@deterministic
+pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut rt: W14AnimationRuntime,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    let empty_postures = pe_codec.SortedMap.new<PostureComponent>()
+    rt.step_chained_api<T, P, S>(tick, dt, empty_postures, physics, terrain, poses, mut pose_cache)
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `world.Poses` (`O(1)` & 0 allocs when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_world(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: world.Poses,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        if poses.ref_of(aid) is .Some(who) {
+            let _ = poses.place(who, tr.current_pos, tr.current_rot)
+        }
+    }
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `SortedMap<AnimPresentation>` (`O(1)` when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_presentation(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        let next_pos = tr.current_pos
+        let next_rot = tr.current_rot
+        if poses.index_of(aid) is .Some(pidx) {
+            poses.with_val_mut(pidx, |mut pres: AnimPresentation| {
+                pres.translation = next_pos
+                pres.rotation = next_rot
+            })
+        }
+    }
+}
+
+/// Canonical binary encoder for `W14AnimationRuntime` (`W14C` v1 payload).
+pub fn W14AnimationRuntime.encode_snapshot(rt: view W14AnimationRuntime) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(W14_RUNTIME_MAGIC)
+    w.u32(W14_RUNTIME_VERSION)
+    w.u32(rt.tick)
+
+    w.u32(rt.motion_warps.len().to_u32())
+    for i in 0u64..rt.motion_warps.len() {
+        if rt.motion_warps.key_at(i) is .Some(k) && rt.motion_warps.val_at_view(i) is .Some(v) {
+            w.str(k); v.encode(mut w)
+        }
+    }
+
+    w.u32(rt.pose_warps.len().to_u32())
+    for i in 0u64..rt.pose_warps.len() {
+        if rt.pose_warps.key_at(i) is .Some(k) && rt.pose_warps.val_at_view(i) is .Some(v) {
+            w.str(k); v.encode(mut w)
+        }
+    }
+
+    w.u32(rt.control_rigs.len().to_u32())
+    for i in 0u64..rt.control_rigs.len() {
+        if rt.control_rigs.key_at(i) is .Some(k) && rt.control_rigs.val_at_view(i) is .Some(v) {
+            w.str(k)
+            v.graph.view().encode(mut w)
+            v.state.encode(mut w)
+            w.bool(v.enabled)
+            w.bool(v.apply_to_pose_cache)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn W14AnimationRuntime.decode_snapshot(bytes: [u8]) -> W14AnimationRuntime fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != W14_RUNTIME_MAGIC { fail anim_err("invalid W14C snapshot magic") }
+    if r.u32(bytes)? != W14_RUNTIME_VERSION { fail anim_err("unsupported W14C snapshot version") }
+    let tick = r.u32(bytes)?
+    let rt = W14AnimationRuntime.new()
+    rt.tick = tick
+
+    let nmw = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..nmw {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let v = MotionWarpTrack.decode(mut r, bytes)?
+        let _ = rt.motion_warps.insert(move k, move v)
+    }
+
+    let npw = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..npw {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let v = PoseWarpActorState.decode(mut r, bytes)?
+        let _ = rt.pose_warps.insert(move k, move v)
+    }
+
+    let ncr = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..ncr {
+        let k = r.string(bytes, MAX_STRING_LEN)?
+        let g = ControlRigGraph.decode(mut r, bytes)?
+        let st = ControlRigRuntimeState.decode(mut r, bytes)?
+        let enabled = r.bool(bytes)?
+        let apply_to_pose_cache = r.bool(bytes)?
+        let _ = rt.control_rigs.insert(move k, ActorControlRigState {
+            graph: std.Cow.new(move g)
+            state: move st
+            enabled
+            apply_to_pose_cache
+        })
+    }
+
+    if r.remaining(bytes) != 0u64 {
+        fail anim_err("trailing bytes in W14C snapshot")
+    }
+    rt
+}

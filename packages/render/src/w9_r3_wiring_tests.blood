@@ -1,7 +1,7 @@
 /// W9-R3 wiring & lifecycle tests covering:
 ///   1. `SkyPicture.update_hillaire` (ground to 80 km orbit, zero extra bindings, legacy default)
-///   2. `VsmLiveStage` (clipmaps, physical pool, HPB, caster culling, page raster, resize, 0 leaks)
-///   3. `MegaLightsLiveStage` (`[art.RadianceLight]` -> Light BVH, G-buffer pack, ReSTIR DI/GRIS, 0 leaks)
+///   2. `MegaLightsLiveStage` (`[art.RadianceLight]` -> Light BVH, G-buffer pack, ReSTIR DI/GRIS, 0 leaks)
+///   (VSM lifecycle tests live in `plugins/vsm/src/vsm_tests.blood`.)
 namespace pe_render
 
 priv fn w9_r3_test_lens(width: u32, height: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> Lens {
@@ -103,109 +103,7 @@ test "w9_r3_sky_picture_hillaire_ground_to_80km_orbit_and_legacy_default" {
 }
 
 // ============================================================================
-// 2. VsmLiveStage — Painter-Ready 16k^2 VSM Lifecycle & Zero Leaks
-// ============================================================================
-
-test "w9_r3_vsm_live_stage_end_to_end_lifecycle_and_zero_leaks" {
-    assert std.mem.size_of<VsmCasterBox>() < 104u64
-    assert std.mem.size_of<VsmLiveStats>() < 104u64
-    assert std.GpuLayout.gpu_size<VsmPageDrawGpu>() == 80u64
-
-    // Exercise BOTH portable (subgroups=false) and subgroup-ballot (subgroups=true) modes.
-    let modes: [bool; 2] = [false, true]
-    for mi in 0u64..2u64 {
-        let sg = modes[mi]
-        let k = Keeper.new(320u32, 180u32, 512u64 << 20u64)
-        let (depth_img, depth_view) = k.seen(.Rest, "depth0", pe_gpu_abi.ImageDesc {
-            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-        }, pe_gpu_abi.VIEW_2D)?
-        let live_before = k.dev.leases.live_count()
-
-        let cfg = VsmQualityConfig {
-            pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
-            base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
-        }
-        let stage = VsmLiveStage.create_with_config(mut k, cfg, depth_view, 256u32, 128u32, .Some(sg))?
-        assert stage.stats().subgroups_enabled == sg
-        assert stage.physical_pool_view().id > 0u32
-        assert stage.page_table_view().id > 0u32
-
-        let cam = w9_r3_test_lens(320u32, 180u32, pe_math.vec3(0.0f32, 6.0f32, 14.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
-        let sun = pe_math.vec3(0.4f32, 0.85f32, 0.33f32).normalize()
-        let static_box = art.BoxProxy {
-            min: [-2.0f32, 0.0f32, -2.0f32, 0.0f32], max: [2.0f32, 4.0f32, 2.0f32, 0.0f32]
-            albedo: [0.5f32, 0.5f32, 0.5f32, 1.0f32]
-        }
-        let casters_static = vsm_casters_from_boxes([static_box], [])
-        let lamps = [w9_r3_spot_lamp(pe_math.vec3(3.0f32, 5.0f32, 3.0f32), pe_math.vec3(-0.3f32, -0.9f32, -0.2f32), [1.0f32, 0.9f32, 0.8f32], 500.0f32, 20.0f32)]
-
-        // Frame 1: cold start allocates physical pages and rasterizes them into `pool_live_view`.
-        k.dev.begin_frame()
-        let st1 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
-        assert st1.frame == 1u64
-        assert st1.active_casters == 1u32 && st1.active_locals == 1u32
-        assert st1.allocated_pages > 0u32 && st1.dirty_page_draws > 0u32
-        let enc1 = pe_gpu_abi.CommandEncoder.new()
-        stage.encode_passes(mut k, mut enc1, depth_view, casters_static.view_of())?
-        stage.encode_eval_samples(mut enc1, 1u32)
-        let f1 = k.submit(enc1)?
-        assert k.dev.complete_fence(f1)
-        let fh1 = k.dev.finish_frame()
-        assert fh1.compute_dispatches >= 4u32 && fh1.draw_calls >= 1u32
-        assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
-
-        // Frame 2: static scene -> 100% static cache hits, 0 dirty page draws!
-        k.dev.begin_frame()
-        let st2 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
-        assert st2.static_cache_hits > 0u32 && st2.dirty_page_draws == 0u32
-        let enc2 = pe_gpu_abi.CommandEncoder.new()
-        stage.encode_passes(mut k, mut enc2, depth_view, casters_static.view_of())?
-        let f2 = k.submit(enc2)?
-        assert k.dev.complete_fence(f2)
-        let _ = k.dev.finish_frame()
-
-        // Frame 3: moving caster + resized depth attachment -> dynamic page dirty + depth rebind + custom callback!
-        let (depth2_img, depth2_view) = k.seen(.Rest, "depth1", pe_gpu_abi.ImageDesc {
-            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-        }, pe_gpu_abi.VIEW_2D)?
-        let moving_box = art.BoxProxy {
-            min: [0.5f32, 0.0f32, 0.5f32, 0.0f32], max: [1.5f32, 2.0f32, 1.5f32, 0.0f32]
-            albedo: [0.6f32, 0.4f32, 0.3f32, 1.0f32]
-        }
-        let casters_dyn = vsm_casters_from_boxes([static_box], [moving_box])
-        k.dev.begin_frame()
-        let st3 = stage.prepare_frame(mut k, cam, sun, casters_dyn.view_of(), lamps)?
-        assert st3.dynamic_pages_rendered > 0u32 && st3.dirty_page_draws > 0u32
-        let enc3 = pe_gpu_abi.CommandEncoder.new()
-        let cb_draws = 0u32
-        stage.encode_passes_with_draw(mut k, mut enc3, depth2_view, casters_dyn.view_of(), |_e, _pd| {
-            cb_draws += 1u32
-        })?
-        assert cb_draws == st3.dirty_page_draws
-        assert stage.stats().depth_rebinds == 1u32
-        let f3 = k.submit(enc3)?
-        assert k.dev.complete_fence(f3)
-        let _ = k.dev.finish_frame()
-
-        // Clean teardown -> zero GPU lease leaks!
-        k.release(.Rest, depth2_img)
-        k.let_go([depth2_view.lease])
-        stage.give_back(mut k)
-        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        assert k.dev.complete_fence(f_done)
-        assert k.dev.leases.live_count() == live_before
-        k.release(.Rest, depth_img)
-        k.let_go([depth_view.lease])
-        let f_done2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        assert k.dev.complete_fence(f_done2)
-        assert k.dev.leases.live_count() == 0u64
-    }
-}
-
-// ============================================================================
-// 3. MegaLightsLiveStage — Painter-Ready ReSTIR DI/GRIS Lifecycle & Zero Leaks
+// 2. MegaLightsLiveStage — Painter-Ready ReSTIR DI/GRIS Lifecycle & Zero Leaks
 // ============================================================================
 
 test "w9_r3_megalights_live_stage_end_to_end_lifecycle_and_zero_leaks" {

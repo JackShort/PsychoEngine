@@ -2,6 +2,40 @@
 /// same input.
 namespace art
 
+test "short box uploads preserve every changed row, bound extra writes and honor the static prefix" {
+    let prefix = 37u64
+    let cells = [0u32, 1u32, 2u32, 513u32, 514u32, 1443u32, 4057u32]
+    let runs = runs_of_sorted(cells, prefix, box_upload_gap(cells))
+    assert runs.len() == 4u64
+    for i in 0u64..4058u64 {
+        let found = false
+        for r in runs {
+            assert r.from >= prefix && r.from < r.to
+            if i + prefix >= r.from && i + prefix < r.to { found = true }
+        }
+        let expected = false
+        for at in cells { if at.to_u64() == i { expected = true } }
+        assert found == expected
+    }
+    for distance in ([1u32, 128u32, 129u32, 512u32, 513u32, 2048u32, 2049u32]) {
+        for count in ([2u64, 17u64, 18u64, 90u64]) {
+            let sequence = [i.to_u32() * distance for i in 0u64..count]
+            let old = runs_of_sorted(sequence.view_of(), prefix, (BOX_APART, 0u64))
+            let shorter = runs_of_sorted(sequence.view_of(), prefix, box_upload_gap(sequence.view_of()))
+            assert shorter.len() >= old.len() && shorter.len() <= old.len() + 16u64
+            if distance > 128u32 && distance <= 2048u32 {
+                assert shorter.len() == std.num.min(count, 17u64)
+            }
+            for row in sequence {
+                let covered = 0u64
+                let index = row.to_u64() + prefix
+                for r in shorter { if r.from <= index && index < r.to { covered += 1u64 } }
+                assert covered == 1u64
+            }
+        }
+    }
+}
+
 priv fn random_boxes(mut rng: pe_math.Dice, n: u64) -> Vec<BoxProxy> {
     let out: Vec<BoxProxy> = []
     for i in 0u64..n {

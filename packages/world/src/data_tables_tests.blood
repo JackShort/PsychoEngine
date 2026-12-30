@@ -1,0 +1,430 @@
+/// Wave W14-5 unit tests for `DataTable`, `CompositeDataTable`, `CurveTable`,
+/// `DataTableRegistry`, and zero-cost dormant `Arcade` integration (`packages/world`).
+namespace world
+
+priv fn dt_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn weapons_schema() -> TableSchema {
+    let s = TableSchema.new("weapons")
+    assert s.add_column("automatic", .Bool) is .Ok(_)
+    assert s.add_column("ammo", .Int) is .Ok(_)
+    assert s.add_column("damage", .Float) is .Ok(_)
+    assert s.add_column("label", .Text) is .Ok(_)
+    assert s.add_column("category", .Tag) is .Ok(_)
+    assert s.add_column("muzzle", .Vec3) is .Ok(_)
+    assert s.add_column("mesh", .AssetRef) is .Ok(_)
+    move s
+}
+
+test "w14_5_data_table_csv_rfc4180_and_json_roundtrip_all_types" {
+    let csv = "# Weapon balance table v1\r\n\r\nid,label,damage,automatic,ammo,category,muzzle,mesh\r\nrifle,\"Rifle, \"\"Mk II\"\"\",32.5,true,30,primary,0.0;0.15;0.85,meshes/rifle.glb\r\n\"#boss_blade\",\"Blade\nLine2, \"\"Quoted\"\"\",120.0,no,0,melee,\"1.5, -2.25, 3.75\",meshes/blade.glb\r\npistol,Sidearm,15,0,12,secondary,0;0.05;0.3,meshes/pistol.glb\r\n"
+
+    let .Ok(dt) = DataTable.from_csv(weapons_schema(), csv) else { assert false; return }
+    std.test.assert_eq("row count", dt.row_count(), 3u64)
+    assert dt.has_row("rifle")
+    assert dt.has_row("#boss_blade")
+    assert dt.has_row("pistol")
+    assert !dt.has_row("shotgun")
+
+    // Deterministic lexicographical UTF-8 byte order of row IDs ('#' = 35 < 'p' < 'r')
+    let ids = dt.row_ids()
+    std.test.assert_eq("id 0", ids[0u64], "#boss_blade")
+    std.test.assert_eq("id 1", ids[1u64], "pistol")
+    std.test.assert_eq("id 2", ids[2u64], "rifle")
+
+    // Typed accessors across all 7 ColumnTypes
+    std.test.assert_eq("rifle automatic", dt.get_bool("rifle", "automatic"), .Some(true))
+    std.test.assert_eq("rifle ammo", dt.get_i64("rifle", "ammo"), .Some(30i64))
+    std.test.assert_eq("rifle damage", dt.get_f64("rifle", "damage"), .Some(32.5f64))
+    std.test.assert_eq("rifle label", dt.get_str("rifle", "label"), .Some("Rifle, \"Mk II\""))
+    std.test.assert_eq("rifle tag", dt.get_str("rifle", "category"), .Some("primary"))
+    std.test.assert_eq("rifle asset", dt.get_str("rifle", "mesh"), .Some("meshes/rifle.glb"))
+    let .Some(rm) = dt.get_vec3("rifle", "muzzle") else { assert false; return }
+    assert dt_approx(rm[0u64], 0.0f64, 1e-12f64) && dt_approx(rm[1u64], 0.15f64, 1e-12f64) && dt_approx(rm[2u64], 0.85f64, 1e-12f64)
+
+    std.test.assert_eq("boss label newline+quotes", dt.get_str("#boss_blade", "label"), .Some("Blade\nLine2, \"Quoted\""))
+    std.test.assert_eq("boss automatic", dt.get_bool("#boss_blade", "automatic"), .Some(false))
+    let .Some(bm) = dt.get_vec3("#boss_blade", "muzzle") else { assert false; return }
+    assert dt_approx(bm[0u64], 1.5f64, 1e-12f64) && dt_approx(bm[1u64], -2.25f64, 1e-12f64) && dt_approx(bm[2u64], 3.75f64, 1e-12f64)
+
+    // Wrong accessor type returns .None cleanly
+    assert dt.get_i64("rifle", "damage") is .None
+    assert dt.get_bool("rifle", "label") is .None
+
+    let orig_digest = dt.digest_u64()
+
+    // Lossless RFC-4180 CSV roundtrip
+    let exported_csv = dt.to_csv()
+    let .Ok(dt_csv_rt) = DataTable.from_csv(weapons_schema(), exported_csv) else { assert false; return }
+    std.test.assert_eq("CSV roundtrip digest", dt_csv_rt.digest_u64(), orig_digest)
+    std.test.assert_eq("CSV roundtrip boss label", dt_csv_rt.get_str("#boss_blade", "label"), .Some("Blade\nLine2, \"Quoted\""))
+
+    // Lossless JSON roundtrip (both with explicit schema and self-describing)
+    let exported_json = dt.to_json()
+    let .Ok(dt_json_rt) = DataTable.from_json(weapons_schema(), exported_json) else { assert false; return }
+    std.test.assert_eq("JSON roundtrip digest", dt_json_rt.digest_u64(), orig_digest)
+    let .Ok(dt_json_self) = DataTable.from_json_with_schema(exported_json) else { assert false; return }
+    std.test.assert_eq("self-describing JSON digest", dt_json_self.digest_u64(), orig_digest)
+
+    // UE array-of-rows JSON format (`"rows": [{"id": ..., ...}]`)
+    let ue_rows_json = "{\"rows\":[{\"id\":\"dagger\",\"automatic\":false,\"ammo\":0,\"damage\":12.5,\"label\":\"Iron Dagger\",\"category\":\"melee\",\"muzzle\":[0,0.1,0.2],\"mesh\":\"meshes/dagger.glb\"}]}"
+    let .Ok(dt_arr) = DataTable.from_json(weapons_schema(), ue_rows_json) else { assert false; return }
+    std.test.assert_eq("array-rows damage", dt_arr.get_f64("dagger", "damage"), .Some(12.5f64))
+    std.test.assert_eq("array-rows mesh", dt_arr.get_str("dagger", "mesh"), .Some("meshes/dagger.glb"))
+
+    // Trailing empty cell in RFC-4180 CSV (`mesh` empty string)
+    let trailing_empty_csv = "id,automatic,ammo,damage,label,category,muzzle,mesh\nfist,false,0,5.0,Bare Hands,melee,0;0;0,\n"
+    let .Ok(dt_trail) = DataTable.from_csv(weapons_schema(), trailing_empty_csv) else { assert false; return }
+    std.test.assert_eq("trailing empty asset_ref", dt_trail.get_str("fist", "mesh"), .Some(""))
+
+    // Row mutation, upsert_partial_row, set_cell, remove_row, monotonic revision
+    let rev1 = dt.revision
+    assert dt.set_cell("rifle", "damage", .Float(42.0f64)) is .Ok(_)
+    assert dt.revision == rev1 + 1u64
+    std.test.assert_eq("updated rifle damage", dt.get_f64("rifle", "damage"), .Some(42.0f64))
+    assert dt.digest_u64() != orig_digest
+
+    // Type-checked mutation rejects wrong cell kind without bumping revision
+    let rev2 = dt.revision
+    assert dt.set_cell("rifle", "damage", .Int(99i64)) is .Err(_)
+    assert dt.revision == rev2
+
+    assert dt.upsert_partial_row("smg", [("automatic", .Bool(true)), ("ammo", .Int(40i64)), ("damage", .Float(18.5f64))]) is .Ok(_)
+    assert dt.has_row("smg")
+    std.test.assert_eq("smg ammo", dt.get_i64("smg", "ammo"), .Some(40i64))
+    assert dt.remove_row("pistol")
+    assert !dt.has_row("pistol")
+    assert !dt.remove_row("pistol")
+}
+
+test "w14_5_data_table_schema_validation_and_line_numbered_errors" {
+    // 1. Missing required column in CSV header (after 2 comment/blank lines -> header on line 3)
+    let missing_col_csv = "# header comment\n\nid,automatic,ammo\nr1,true,10\n"
+    let .Err(e1) = DataTable.from_csv(weapons_schema(), missing_col_csv) else { assert false; return }
+    std.test.assert_eq("missing col line", e1.line, 3u64)
+    std.test.assert_eq("missing col name", e1.column, "damage")
+
+    // 2. Type mismatch on exact line 5 (line 1 comment, line 2 header, line 3 ok, line 4 blank, line 5 bad int)
+    let bad_int_csv = "# comment\nid,automatic,ammo,damage,label,category,muzzle,mesh\nok_row,true,10,5.0,Ok,t,0;0;0,a\n\nbad_row,true,3.14,5.0,Bad,t,0;0;0,a\n"
+    let .Err(e2) = DataTable.from_csv(weapons_schema(), bad_int_csv) else { assert false; return }
+    std.test.assert_eq("bad int line", e2.line, 5u64)
+    std.test.assert_eq("bad int column", e2.column, "ammo")
+    std.test.assert_eq("bad int row", e2.row_id, "bad_row")
+
+    // 3. Invalid Vec3 (only 2 components) on line 3
+    let bad_vec_csv = "id,automatic,ammo,damage,label,category,muzzle,mesh\nr1,true,10,5.0,Ok,t,1;2;3,a\nr2,false,5,2.0,Bad,t,1;2,a\n"
+    let .Err(e3) = DataTable.from_csv(weapons_schema(), bad_vec_csv) else { assert false; return }
+    std.test.assert_eq("bad vec3 line", e3.line, 3u64)
+    std.test.assert_eq("bad vec3 col", e3.column, "muzzle")
+
+    // 4. Unterminated quoted field on line 2
+    let unterm_csv = "id,automatic,ammo,damage,label,category,muzzle,mesh\nr1,true,10,5.0,\"unterminated,t,0;0;0,a\n"
+    let .Err(e4) = DataTable.from_csv(weapons_schema(), unterm_csv) else { assert false; return }
+    std.test.assert_eq("unterminated quote line", e4.line, 2u64)
+
+    // 5. Duplicate row_id on line 3
+    let dup_csv = "id,automatic,ammo,damage,label,category,muzzle,mesh\nr1,true,10,5.0,A,t,0;0;0,a\nr1,false,20,8.0,B,t,0;0;0,b\n"
+    let .Err(e5) = DataTable.from_csv(weapons_schema(), dup_csv) else { assert false; return }
+    std.test.assert_eq("dup row line", e5.line, 3u64)
+    std.test.assert_eq("dup row id", e5.row_id, "r1")
+
+    // 6. Strict JSON type validation errors
+    let bad_json = "{\"rows\":{\"r1\":{\"automatic\":true,\"ammo\":10.5,\"damage\":5,\"label\":\"x\",\"category\":\"t\",\"muzzle\":[1,2,3],\"mesh\":\"a\"}}}"
+    assert DataTable.from_json(weapons_schema(), bad_json) is .Err(_)
+    let bad_vec_json = "{\"rows\":{\"r1\":{\"automatic\":true,\"ammo\":10,\"damage\":5,\"label\":\"x\",\"category\":\"t\",\"muzzle\":[1,2],\"mesh\":\"a\"}}}"
+    assert DataTable.from_json(weapons_schema(), bad_vec_json) is .Err(_)
+    let missing_json = "{\"rows\":{\"r1\":{\"automatic\":true,\"ammo\":10}}}"
+    assert DataTable.from_json(weapons_schema(), missing_json) is .Err(_)
+}
+
+test "w14_5_composite_data_table_multilayer_overrides_without_copying_base" {
+    // Base game table
+    let base_schema = TableSchema.new("items")
+    assert base_schema.add_column("damage", .Float) is .Ok(_)
+    assert base_schema.add_column("cost", .Int) is .Ok(_)
+    assert base_schema.add_column("rarity", .Tag) is .Ok(_)
+    let base_csv = "id,damage,cost,rarity\npistol,15.0,100,common\nrifle,30.0,350,rare\nshotgun,55.0,450,epic\n"
+    let .Ok(base_dt) = DataTable.from_csv(base_schema.clone(), base_csv) else { assert false; return }
+    let base_cow = std.Cow.new(move base_dt)
+    let base_observer = base_cow.clone()
+    assert base_cow.shares(base_observer)
+
+    // DLC layer (same full schema: adds railgun + rebalances shotgun completely)
+    let dlc_csv = "id,damage,cost,rarity\nrailgun,120.0,1200,legendary\nshotgun,60.0,500,epic\n"
+    let .Ok(dlc_dt) = DataTable.from_csv(base_schema.clone(), dlc_csv) else { assert false; return }
+    let dlc_cow = std.Cow.new(move dlc_dt)
+
+    // Hotfix balance patch layer (PARTIAL-COLUMN schema: ONLY overrides `damage`!)
+    let patch_schema = TableSchema.new("items_patch")
+    assert patch_schema.add_column("damage", .Float) is .Ok(_)
+    let patch_csv = "id,damage\nrifle,37.5\nrailgun,105.0\n"
+    let .Ok(patch_dt) = DataTable.from_csv(move patch_schema, patch_csv) else { assert false; return }
+    let patch_cow = std.Cow.new(move patch_dt)
+
+    let comp = CompositeDataTable.from_base("items", base_cow)
+    assert comp.push_layer(dlc_cow) is .Ok(_)
+    assert comp.push_layer(patch_cow) is .Ok(_)
+    std.test.assert_eq("layer count", comp.layer_count(), 3u64)
+
+    // Verify row- and column-level fallback resolution across all 3 layers!
+    std.test.assert_eq("pistol damage from base", comp.get_f64("pistol", "damage"), .Some(15.0f64))
+    std.test.assert_eq("pistol cost from base", comp.get_i64("pistol", "cost"), .Some(100i64))
+    std.test.assert_eq("rifle damage from patch", comp.get_f64("rifle", "damage"), .Some(37.5f64))
+    std.test.assert_eq("rifle cost falls through to base", comp.get_i64("rifle", "cost"), .Some(350i64))
+    std.test.assert_eq("rifle rarity falls through to base", comp.get_str("rifle", "rarity"), .Some("rare"))
+    std.test.assert_eq("shotgun damage from dlc", comp.get_f64("shotgun", "damage"), .Some(60.0f64))
+    std.test.assert_eq("shotgun cost from dlc", comp.get_i64("shotgun", "cost"), .Some(500i64))
+    std.test.assert_eq("railgun damage from patch", comp.get_f64("railgun", "damage"), .Some(105.0f64))
+    std.test.assert_eq("railgun cost falls through to dlc", comp.get_i64("railgun", "cost"), .Some(1200i64))
+
+    // Sorted union of all rows across layers
+    let all_ids = comp.row_ids()
+    std.test.assert_eq("union len", all_ids.len(), 4u64)
+    std.test.assert_eq("union 0", all_ids[0u64], "pistol")
+    std.test.assert_eq("union 1", all_ids[1u64], "railgun")
+    std.test.assert_eq("union 2", all_ids[2u64], "rifle")
+    std.test.assert_eq("union 3", all_ids[3u64], "shotgun")
+
+    // CRITICAL: Base `std.Cow<DataTable>` was NEVER copied or mutated!
+    let .Some(layer0) = comp.layer_at(0u64) else { assert false; return }
+    assert layer0.shares(base_observer)
+    assert base_cow.shares(base_observer)
+    std.test.assert_eq("base rifle untouched", base_observer.view().get_f64("rifle", "damage"), .Some(30.0f64))
+
+    // Conflicting column type in new layer is strictly rejected
+    let bad_schema = TableSchema.new("bad_mod")
+    assert bad_schema.add_column("damage", .Int) is .Ok(_)
+    let bad_mod = DataTable.new(move bad_schema)
+    assert comp.push_layer(std.Cow.new(move bad_mod)) is .Err(_)
+}
+
+test "w14_5_curve_table_interp_derivatives_extrapolation_and_roundtrips" {
+    // Keep CurveKey compact (< 104 B perf guard)
+    assert std.mem.size_of<CurveKey>() < 104u64
+
+    let ct = CurveTable.new("combat_curves", .Linear)
+
+    // 1. Constant (step) curve
+    let step_keys = Vec.new<CurveKey>()
+    step_keys.push(CurveKey.new(0.0f64, 10.0f64, .Constant))
+    step_keys.push(CurveKey.new(5.0f64, 25.0f64, .Constant))
+    step_keys.push(CurveKey.new(10.0f64, 50.0f64, .Constant))
+    let .Ok(step_row) = CurveRow.new(move step_keys, .Clamp, .Clamp) else { assert false; return }
+    assert ct.upsert_curve("tier_bonus", move step_row) is .Ok(_)
+    assert dt_approx(ct.eval("tier_bonus", 0.0f64) ?? -1.0f64, 10.0f64, 1e-12f64)
+    assert dt_approx(ct.eval("tier_bonus", 4.99f64) ?? -1.0f64, 10.0f64, 1e-12f64)
+    assert dt_approx(ct.eval("tier_bonus", 5.0f64) ?? -1.0f64, 25.0f64, 1e-12f64)
+    assert dt_approx(ct.eval("tier_bonus", 10.0f64) ?? -1.0f64, 50.0f64, 1e-12f64)
+    assert dt_approx(ct.eval_derivative("tier_bonus", 2.5f64) ?? -1.0f64, 0.0f64, 1e-12f64)
+
+    // 2. CubicHermite with explicit tangents reproducing exact cubic p(t) = t^3 on [0, 2]
+    let cubic_keys = Vec.new<CurveKey>()
+    cubic_keys.push(CurveKey.with_tangents(0.0f64, 0.0f64, 0.0f64, 0.0f64))
+    cubic_keys.push(CurveKey.with_tangents(2.0f64, 8.0f64, 12.0f64, 12.0f64))
+    let .Ok(cubic_row) = CurveRow.new(move cubic_keys, .Linear, .Linear) else { assert false; return }
+    assert ct.upsert_curve("exact_cube", move cubic_row) is .Ok(_)
+    let sample_ts = [0.0f64, 0.5f64, 1.0f64, 1.5f64, 2.0f64]
+    for i in 0u64..sample_ts.len() {
+        let t = sample_ts[i]
+        let v = ct.eval("exact_cube", t) ?? -999.0f64
+        let d = ct.eval_derivative("exact_cube", t) ?? -999.0f64
+        assert dt_approx(v, t * t * t, 1e-11f64)
+        assert dt_approx(d, 3.0f64 * t * t, 1e-11f64)
+    }
+    // Linear post-extrapolation with explicit leave_tangent = 12.0 at t=2 (v=8 -> at t=3, v=20)
+    assert dt_approx(ct.eval("exact_cube", 3.0f64) ?? -1.0f64, 20.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("exact_cube", 3.0f64) ?? -1.0f64, 12.0f64, 1e-11f64)
+
+    // 3. CubicHermite with Catmull-Rom auto-tangents + analytical vs numerical derivative check
+    let cr_keys = Vec.new<CurveKey>()
+    cr_keys.push(CurveKey.new(0.0f64, 0.0f64, .CubicHermite))
+    cr_keys.push(CurveKey.new(1.0f64, 4.0f64, .CubicHermite))
+    cr_keys.push(CurveKey.new(3.0f64, 2.0f64, .CubicHermite))
+    cr_keys.push(CurveKey.new(6.0f64, 11.0f64, .CubicHermite))
+    let .Ok(cr_row) = CurveRow.new(move cr_keys, .Clamp, .Clamp) else { assert false; return }
+    assert ct.upsert_curve("catmull", move cr_row) is .Ok(_)
+    let h = 1e-6f64
+    let probes = [0.35f64, 1.75f64, 2.6f64, 4.2f64, 5.5f64]
+    for i in 0u64..probes.len() {
+        let x = probes[i]
+        let analytic = ct.eval_derivative("catmull", x) ?? 0.0f64
+        let v_plus = ct.eval("catmull", x + h) ?? 0.0f64
+        let v_minus = ct.eval("catmull", x - h) ?? 0.0f64
+        let numeric = (v_plus - v_minus) / (2.0f64 * h)
+        assert dt_approx(analytic, numeric, 1e-5f64)
+    }
+
+    // 4. Extrapolation: Cycle, CycleWithOffset, Oscillate (both pre and post bounds)
+    let cyc_keys = Vec.new<CurveKey>()
+    cyc_keys.push(CurveKey.new(0.0f64, 1.0f64, .Linear))
+    cyc_keys.push(CurveKey.new(4.0f64, 5.0f64, .Linear))
+    let .Ok(cyc_row) = CurveRow.new(cyc_keys.clone(), .Cycle, .Cycle) else { assert false; return }
+    assert ct.upsert_curve("cyc", move cyc_row) is .Ok(_)
+    assert dt_approx(ct.eval("cyc", 5.0f64) ?? 0.0f64, 2.0f64, 1e-11f64)
+    assert dt_approx(ct.eval("cyc", -1.0f64) ?? 0.0f64, 4.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("cyc", 5.0f64) ?? 0.0f64, 1.0f64, 1e-11f64)
+
+    let cwo_keys = Vec.new<CurveKey>()
+    cwo_keys.push(CurveKey.new(0.0f64, 1.0f64, .Linear))
+    cwo_keys.push(CurveKey.new(2.0f64, 4.0f64, .Linear))
+    cwo_keys.push(CurveKey.new(4.0f64, 5.0f64, .Linear))
+    let .Ok(cwo_row) = CurveRow.new(move cwo_keys, .CycleWithOffset, .CycleWithOffset) else { assert false; return }
+    assert ct.upsert_curve("cwo", move cwo_row) is .Ok(_)
+    // dv = 5 - 1 = 4; at x=6 (1 cycle + 2): eval(2) + 4 = 4 + 4 = 8; at x=-2 (-1 cycle + 2): 4 - 4 = 0
+    assert dt_approx(ct.eval("cwo", 6.0f64) ?? 0.0f64, 8.0f64, 1e-11f64)
+    assert dt_approx(ct.eval("cwo", -2.0f64) ?? 0.0f64, 0.0f64, 1e-11f64)
+
+    let osc_keys = Vec.new<CurveKey>()
+    osc_keys.push(CurveKey.new(0.0f64, 0.0f64, .Linear))
+    osc_keys.push(CurveKey.new(10.0f64, 20.0f64, .Linear))
+    let .Ok(osc_row) = CurveRow.new(move osc_keys, .Oscillate, .Oscillate) else { assert false; return }
+    assert ct.upsert_curve("osc", move osc_row) is .Ok(_)
+    // x=12 -> odd cycle 1 -> mapped 10-2=8 -> value 16, deriv -2
+    assert dt_approx(ct.eval("osc", 12.0f64) ?? 0.0f64, 16.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("osc", 12.0f64) ?? 0.0f64, -2.0f64, 1e-11f64)
+    // x=23 -> even cycle 2 -> mapped 3 -> value 6, deriv +2
+    assert dt_approx(ct.eval("osc", 23.0f64) ?? 0.0f64, 6.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("osc", 23.0f64) ?? 0.0f64, 2.0f64, 1e-11f64)
+    // x=-3 -> odd cycle -1 -> mapped 10-7=3 -> value 6, deriv -2
+    assert dt_approx(ct.eval("osc", -3.0f64) ?? 0.0f64, 6.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("osc", -3.0f64) ?? 0.0f64, -2.0f64, 1e-11f64)
+
+    // 5. Full JSON roundtrip preserving per-key tangents, interp modes, and extrapolation
+    let ct_json = ct.to_json()
+    let .Ok(ct_rt) = CurveTable.from_json(ct_json) else { assert false; return }
+    std.test.assert_eq("CurveTable JSON roundtrip digest", ct_rt.digest_u64(), ct.digest_u64())
+    assert dt_approx(ct_rt.eval("exact_cube", 1.5f64) ?? 0.0f64, 3.375f64, 1e-11f64)
+    assert dt_approx(ct_rt.eval("osc", 12.0f64) ?? 0.0f64, 16.0f64, 1e-11f64)
+
+    // 6. UE-compatible CurveTable CSV import/export (including sparse cells)
+    let ue_csv = "# UE curve scaling\nName,0,1,5,10\ndps,10,15,45,100\narmor,5,,25,60\n"
+    let .Ok(ue_ct) = CurveTable.from_csv("scaling", ue_csv, .Linear) else { assert false; return }
+    assert dt_approx(ue_ct.eval("dps", 3.0f64) ?? 0.0f64, 30.0f64, 1e-11f64)
+    // Sparse `armor` omitted x=1 -> linear directly from (0,5) to (5,25): at x=2.5 -> 15.0
+    assert dt_approx(ue_ct.eval("armor", 2.5f64) ?? 0.0f64, 15.0f64, 1e-11f64)
+    let ue_csv_out = ue_ct.to_csv()
+    let .Ok(ue_ct_rt) = CurveTable.from_csv("scaling", ue_csv_out, .Linear) else { assert false; return }
+    std.test.assert_eq("UE CSV roundtrip digest", ue_ct_rt.digest_u64(), ue_ct.digest_u64())
+
+    // 7. CurveTable CSV validation errors (unsorted x-axis breakpoints, bad numeric value)
+    let .Err(ce1) = CurveTable.from_csv("bad", "Name,0,10,5\nc1,1,2,3\n", .Linear) else { assert false; return }
+    std.test.assert_eq("non-ascending breakpoint line", ce1.line, 1u64)
+    let .Err(ce2) = CurveTable.from_csv("bad", "Name,0,5\nc1,1,oops\n", .Linear) else { assert false; return }
+    std.test.assert_eq("bad curve value line", ce2.line, 2u64)
+
+    // 8. O(log K) binary search across 256-key curve
+    let dense_keys = Vec.with_capacity<CurveKey>(256u64)
+    for k in 0u64..256u64 {
+        let t = k.to_f64() * 0.5f64
+        dense_keys.push(CurveKey.new(t, t * 2.0f64 + 3.0f64, .Linear))
+    }
+    let .Ok(dense_row) = CurveRow.new(move dense_keys, .Clamp, .Clamp) else { assert false; return }
+    assert ct.upsert_curve("dense_256", move dense_row) is .Ok(_)
+    assert dt_approx(ct.eval("dense_256", 63.75f64) ?? 0.0f64, 63.75f64 * 2.0f64 + 3.0f64, 1e-11f64)
+    assert dt_approx(ct.eval_derivative("dense_256", 63.75f64) ?? 0.0f64, 2.0f64, 1e-11f64)
+}
+
+test "w14_5_arcade_dormant_zero_overhead_and_live_cow_rollback" {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), 0.0f32, SdkStore.new("dormancy"))
+    assert a.data_tables is .None
+    std.test.assert_eq("dormant rev 0", a.data_tables_revision(), 0u64)
+
+    // Dormant read queries incur ZERO heap allocations over 1,000 iterations
+    let alloc0 = std.perf.heap_allocs()
+    for _ in 0u64..1000u64 {
+        assert a.data_table("weapons") is .None
+        assert a.composite_data_table("items") is .None
+        assert a.curve_eval("scaling", "dps", 5.0f64) is .None
+        assert a.curve_eval_derivative("scaling", "dps", 5.0f64) is .None
+    }
+    std.test.assert_eq("dormant queries allocate 0 heap blocks", std.perf.heap_allocs() - alloc0, 0u64)
+
+    // Snapshot JSON when dormant does NOT emit "dataTables" (zero impact on legacy digests)
+    let jb0 = JsonBuf.with_capacity(512u64)
+    a.append_snapshot_json("{}", pe_plugin.PluginStateStore.new(), mut jb0)
+    let dormant_snap = jb0.into_str()
+    assert !dormant_snap.contains("\"dataTables\"")
+
+    // Mount live DataTable & CurveTable on Arcade
+    let s = TableSchema.new("balance")
+    assert s.add_column("hp", .Int) is .Ok(_)
+    let .Ok(dt1) = DataTable.from_csv(s.clone(), "id,hp\nhero,100\n") else { assert false; return }
+    let rev1 = a.mount_data_table("balance", move dt1)
+    std.test.assert_eq("mounted rev 1", rev1, 1u64)
+
+    let .Ok(ct1) = CurveTable.from_csv("xp", "Name,1,10\nlevel_xp,100,1000\n", .Linear) else { assert false; return }
+    let rev2 = a.mount_curve_table("xp", move ct1)
+    std.test.assert_eq("mounted rev 2", rev2, 2u64)
+
+    // Live queries succeed
+    let .Some(bal_cow) = a.data_table("balance") else { assert false; return }
+    std.test.assert_eq("live hero hp", bal_cow.view().get_i64("hero", "hp"), .Some(100i64))
+    assert dt_approx(a.curve_eval("xp", "level_xp", 5.5f64) ?? 0.0f64, 550.0f64, 1e-11f64)
+
+    // CoW rollback proof: `before_tick` shares registry storage until live Arcade mounts a new table
+    let saved = a.before_tick()
+    match (a.data_tables, saved.data_tables) {
+        (.Some(live_reg), .Some(saved_reg)) => assert live_reg.shares(saved_reg)
+        _ => assert false
+    }
+    let jb1 = JsonBuf.with_capacity(512u64)
+    a.append_snapshot_json("{}", pe_plugin.PluginStateStore.new(), mut jb1)
+    let live_snap_before = jb1.into_str()
+    assert live_snap_before.contains("\"dataTables\"")
+
+    // Mutate live Arcade with rev 2 balance table -> rollback snapshot stays completely untouched!
+    let .Ok(dt2) = DataTable.from_csv(move s, "id,hp\nhero,250\n") else { assert false; return }
+    let rev3 = a.mount_data_table("balance", move dt2)
+    std.test.assert_eq("mounted rev 3", rev3, 3u64)
+
+    let .Some(live_bal) = a.data_table("balance") else { assert false; return }
+    let .Some(saved_bal) = saved.data_table("balance") else { assert false; return }
+    std.test.assert_eq("live sees updated hp", live_bal.view().get_i64("hero", "hp"), .Some(250i64))
+    std.test.assert_eq("rollback snapshot preserves hp=100", saved_bal.view().get_i64("hero", "hp"), .Some(100i64))
+    std.test.assert_eq("rollback snapshot rev", saved.data_tables_revision(), 2u64)
+}
+
+test "w14_5_registry_content_digest_ignores_reload_count_and_composite_auto_propagation" {
+    let s = TableSchema.new("weapons")
+    assert s.add_column("damage", .Float) is .Ok(_)
+    let .Ok(base_v1) = DataTable.from_csv(s.clone(), "id,damage\npistol,15.0\nrifle,30.0\n") else { assert false; return }
+    let .Ok(base_v2) = DataTable.from_csv(s.clone(), "id,damage\npistol,22.0\nrifle,30.0\n") else { assert false; return }
+    let .Ok(dlc_v1) = DataTable.from_csv(s.clone(), "id,damage\nrifle,42.0\n") else { assert false; return }
+    let .Ok(dlc_v2) = DataTable.from_csv(s.clone(), "id,damage\nrifle,55.0\n") else { assert false; return }
+
+    // 1. Registry A mounts final tables directly (revision = 2 + 1 = 3).
+    //    Registry B mounts v1 tables first, then reloads both to v2 (revision = 5).
+    //    Identical final table contents MUST produce IDENTICAL `digest_u64()`!
+    let reg_a = DataTableRegistry.new()
+    let _ = reg_a.mount_data_table("weapons_base", base_v2.clone())
+    let _ = reg_a.mount_data_table("weapons_dlc", dlc_v2.clone())
+    assert reg_a.mount_composite_from_names("weapons", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+
+    let reg_b = DataTableRegistry.new()
+    let _ = reg_b.mount_data_table("weapons_base", move base_v1)
+    let _ = reg_b.mount_data_table("weapons_dlc", move dlc_v1)
+    assert reg_b.mount_composite_from_names("weapons", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+
+    // Before reload: composite sees base pistol=15.0 and dlc rifle=42.0
+    let .Some(cb0) = reg_b.composite("weapons") else { assert false; return }
+    std.test.assert_eq("b0 pistol", cb0.view().get_f64("pistol", "damage"), .Some(15.0f64))
+    std.test.assert_eq("b0 rifle", cb0.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+    // Reload base & dlc on `reg_b` WITHOUT manual `replace_layer`: composite updates automatically!
+    let _ = reg_b.mount_data_table("weapons_base", move base_v2)
+    let _ = reg_b.mount_data_table("weapons_dlc", move dlc_v2)
+    assert reg_b.revision != reg_a.revision
+
+    let .Some(cb1) = reg_b.composite("weapons") else { assert false; return }
+    std.test.assert_eq("b1 pistol auto-propagated", cb1.view().get_f64("pistol", "damage"), .Some(22.0f64))
+    std.test.assert_eq("b1 rifle auto-propagated", cb1.view().get_f64("rifle", "damage"), .Some(55.0f64))
+    // Verify O(1) CoW pointer sharing between registry DataTable and composite layer!
+    let .Some(live_dlc) = reg_b.data_table("weapons_dlc") else { assert false; return }
+    let .Some(layer_dlc) = cb1.view().layer_at(1u64) else { assert false; return }
+    assert live_dlc.shares(layer_dlc)
+
+    // Content-addressed digests match bit-for-bit despite different reload counts (`reg_a.revision != reg_b.revision`)!
+    std.test.assert_eq("identical contents -> identical registry digest", reg_a.digest_u64(), reg_b.digest_u64())
+}

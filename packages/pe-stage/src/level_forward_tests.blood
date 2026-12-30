@@ -1,0 +1,45 @@
+namespace pe_stage
+
+priv fn forward_levels(scenes: str, lamp: str) -> world.Project {
+    let game = "{\"schema\":1,\"id\":\"shared\",\"scene\":\"main\",\"rules\":\"game\",\"play\":{\"levels\":{\"version\":1,\"initial\":\"a\",\"scenes\":${scenes}}}}"
+    let texts = world.ProjectTexts.new(game)
+    let light = if lamp.is_empty() { "" } else { ",\"Light\":${lamp}" }
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"torch\",\"name\":\"source\",\"components\":{\"Transform\":{\"translation\":[0,1,0]}${light}}}]}"
+    let _ = texts.scenes.insert("main",move scene)
+    world.read_project_playable(texts).project
+}
+
+test "level forward features share only authored shader paths across three courses" {
+    let scenes = r#"{"a":{},"b":{"roots":["torch"],"environment":{"atmosphere":{"volumes":[{"id":"mist","kind":"mist"}]}}},"c":{}}"#
+    let lamp = r##"{"color":"#ff953e","lumens":1060,"radius":5.84,"source":{"kind":"sphere","radius":0.178},"shadow":"none"}"##
+    let p = forward_levels(scenes,lamp)
+    let shared = shared_level_forward(p)
+    assert shared == (pe_render.FWD_ABSENT_AIR_CELLS | pe_render.FWD_ABSENT_LAMPS | pe_render.FWD_ABSENT_LAMP_SHAPES)
+    let opts = SceneOptions { drawn:[128u32,128u32], shown:[128u32,128u32], shared_forward:shared }
+    // The three real opening masks differ only in the two local-light
+    // branches and the explicitly authored mist volumes.
+    for missing in [31u32,30u32,126u32] { assert opts.level_absent(missing)==30u32 }
+    assert opts.level_absent(0u32)==0u32
+    assert opts.level_absent(127u32 | pe_render.FWD_ABSENT_TRACED)==(30u32 | pe_render.FWD_ABSENT_TRACED)
+    assert pe_render.PictureAir.of(p.game.environment).volumes.is_empty()
+    assert p.scene.entities.len()==1u64 && p.scene.entities[0u64].light is .Some(s) && s.lumens==1060.0f32
+}
+
+test "level forward features preserve single, streamed, unlit and point-only specializations" {
+    let lamp = r##"{"color":"#ffffff","lumens":10,"radius":4}"##
+    let single = forward_levels(r#"{"a":{}}"#,lamp)
+    assert shared_level_forward(single)==0u32
+    let levels = r#"{"a":{},"b":{}}"#
+    let unlit = forward_levels(levels,"")
+    assert shared_level_forward(unlit)==0u32
+    let plain = forward_levels(levels,lamp)
+    assert shared_level_forward(plain)==pe_render.FWD_ABSENT_LAMPS
+    let .Some(play) = move plain.game.play.take() else { assert false; return }
+    let .Some(plan) = move play.levels.take() else { assert false; return }
+    plan.streamed=true
+    play.levels=.Some(move plan)
+    plain.game.play=.Some(move play)
+    assert shared_level_forward(plain)==0u32
+    let opts=SceneOptions { drawn:[64u32,64u32], shown:[64u32,64u32] }
+    assert opts.level_absent(127u32)==127u32
+}

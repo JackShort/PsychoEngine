@@ -115,6 +115,18 @@ pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[
 /// What the card holds, with what is about to go.
 pub fn Keeper.on_card(k: Keeper) -> u64 { k.total() + k.parting }
 
+/// Pool footprint to duplicate for another view. Queued releases still
+/// occupy their original pools through submit and the card until its fence.
+/// They do not belong to the next view.
+pub fn Keeper.retained_bytes(k: Keeper) -> [u64; 4] {
+    let retained = k.bytes
+    for i in 0u64..k.leaving.len() {
+        let out = k.leaving[i]
+        retained[out.slot] -= out.bytes
+    }
+    retained
+}
+
 /// What a pool can still give to things that a picture could do without.
 pub fn Keeper.left(k: Keeper, pool: Pool) -> u64 {
     let used = k.total()
@@ -233,6 +245,15 @@ pub fn Keeper.release(mut k: Keeper, _pool: Pool, image: pe_gpu_abi.Image) { k.l
 
 /// The same for a buffer.
 pub fn Keeper.release_buffer(mut k: Keeper, _pool: Pool, buffer: pe_gpu_abi.Buffer) { k.let_out(buffer.id, buffer.lease) }
+
+/// Retire a complete inactive view, including unbilled handles such as
+/// pipelines, bindings, samplers and texture views. Keep all charges and
+/// leases until the same fences used for individual releases.
+pub fn Keeper.release_group(mut k: Keeper, group: u32) -> u64 {
+    let outgoing = k.dev.inactive_resources(group)
+    for i in 0u64..outgoing.len() { k.let_out(outgoing[i].0, outgoing[i].1) }
+    outgoing.len()
+}
 
 /// Gives back views and groups, which take no memory of their own.
 pub fn Keeper.let_go(mut k: Keeper, leases: [gpu.ResourceId]) {

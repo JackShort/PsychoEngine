@@ -75,6 +75,13 @@ def configure_threads(root, stage, database):
     if not cc or not ld:
         raise SystemExit("WebAssembly threads require clang and wasm-ld")
     if windows:
+        # Venom sees the launcher as its compiler. Also isolate the object
+        # cache by the actual compiler the launcher will invoke.
+        compiler = shutil.which(cc)
+        if compiler:
+            with open(compiler, "rb") as file:
+                for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                    version.update(chunk)
         wrappers = [windows_build.adapter(stage, name, cc) for name in ("clang", "ld")]
     else:
         wrappers = [stage / "clang", stage / "ld.py"]

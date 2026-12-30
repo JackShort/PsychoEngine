@@ -1,10 +1,66 @@
 namespace pe_player_desktop
 
+/// Host-mounted surface deformation adapter for `pe_stage.RunningScene` (cloth, softbodies, ML deformer).
+struct DesktopStageSurface {
+    // #if pe-cloth
+    cloth: pe_cloth.LiveClothHost = pe_cloth.LiveClothHost.new()
+    // #endif pe-cloth
+    // #if pe-deformer
+    softbodies: pe_deformer.SoftBodyBridge = pe_deformer.SoftBodyBridge.new()
+    ml_deformer: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
+}
+
+impl pe_stage.StageSurfaceHost for DesktopStageSurface {
+    fn present_surface(
+        mut s: DesktopStageSurface, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+        a: world.Arcade, picture: pe_render.Picture, ctx: pe_stage.StagePresentContext,
+    ) -> Result<(), str> {
+        // #if pe-cloth
+        if !s.cloth.is_empty() {
+            s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)?
+        }
+        // #endif pe-cloth
+        // #if pe-deformer
+        if !ctx.advance {
+            if !s.softbodies.is_empty() { s.softbodies.sample_stage(painter, a, ctx.cut) }
+            if !s.ml_deformer.is_empty() { s.ml_deformer.sample_stage(painter, a, ctx.cut) }
+        }
+        // #endif pe-deformer
+        let _ = s; let _ = painter; let _ = k; let _ = a; let _ = picture; let _ = ctx
+        .Ok(())
+    }
+
+    fn surface_needs_projection(s: DesktopStageSurface) -> bool {
+        // #if pe-cloth
+        if !s.cloth.is_empty() { return s.cloth.needs_projection() }
+        // #endif pe-cloth
+        let _ = s
+        false
+    }
+
+    fn encode_surface_deform(
+        mut s: DesktopStageSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
+    ) -> bool {
+        let ok = true
+        // #if pe-cloth
+        if !s.cloth.is_empty() && !s.cloth.encode_gpu(mut living, mut k, projected) { ok = false }
+        // #endif pe-cloth
+        // #if pe-deformer
+        if !s.softbodies.is_empty() && !s.softbodies.flush_gpu(mut living, mut k) { ok = false }
+        if !s.ml_deformer.is_empty() && !s.ml_deformer.flush_gpu(mut living, mut k) { ok = false }
+        // #endif pe-deformer
+        let _ = s; let _ = living; let _ = k; let _ = projected
+        ok
+    }
+}
+
 /// Device-owned presentation persists across game ticks. The custom player
 /// builder removes each optional plugin block absent from its manifest.
 struct DesktopEffects {
     // #if pe-atmosphere
     atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    sky_provider: Option<pe_atmosphere.PhysicalSkyProvider> = .None
     // #endif pe-atmosphere
     // #if pe-ocean
     ocean: pe_ocean.OceanPresentation = pe_ocean.OceanPresentation {}
@@ -30,6 +86,21 @@ struct DesktopEffects {
     // #if pe-vfx
     vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
     // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
+    // #endif pe-deformer
+    // #if pe-animation
+    facial: pe_animation.FacialRigBridge = pe_animation.FacialRigBridge.new()
+    // #endif pe-animation
+    // #if pe-photoreal
+    photoreal: pe_photoreal.PhotorealRenderState = pe_photoreal.PhotorealRenderState {}
+    photoreal_bloom: pe_photoreal.PhotorealBloomExt = pe_photoreal.PhotorealBloomExt {}
+    photoreal_sss: pe_photoreal.PhotorealSubsurfaceExt = pe_photoreal.PhotorealSubsurfaceExt {}
+    // #endif pe-photoreal
+    // #if pe-vsm
+    vsm: pe_vsm.VsmShadowProvider = pe_vsm.VsmShadowProvider.dormant()
+    // #endif pe-vsm
+    surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
 // #if pe-pcg
@@ -129,6 +200,25 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-vfx
     e.vfx.retire_all(mut d)
     // #endif pe-vfx
+    // #if pe-deformer
+    e.deformer.retire_all(mut d)
+    e.surface.softbodies.clear()
+    e.surface.ml_deformer.clear()
+    // #endif pe-deformer
+    // #if pe-animation
+    e.facial.clear()
+    // #endif pe-animation
+    // #if pe-cloth
+    e.surface.cloth.clear()
+    // #endif pe-cloth
+    // #if pe-photoreal
+    e.photoreal.retire(mut d)
+    pe_plugin.BloomExtension.retire(mut e.photoreal_bloom, mut d)
+    pe_plugin.SubsurfaceExtension.retire(mut e.photoreal_sss, mut d)
+    // #endif pe-photoreal
+    // #if pe-vsm
+    pe_plugin.ShadowProvider.retire(mut e.vsm, mut d)
+    // #endif pe-vsm
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -167,7 +257,10 @@ fn DesktopEffects.precompile(
     // #if pe-atmosphere
     if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
         fx.atmosphere.prepare(mut k, painter, picture, sim, 0.0f32, true)?
-        fx.atmosphere.active = false
+        fx.atmosphere.clear_frame_flags()
+    }
+    if picture.air.prewarm_storm || picture.now.weather.z > 0.0f32 || picture.air.weather.snow > 0.0f32 || picture.air.weather.lightning > 0.0f32 {
+        fx.atmosphere.precompile_storm(mut k, painter)?
     }
     // #endif pe-atmosphere
     // #if pe-ocean
@@ -224,11 +317,16 @@ fn DesktopEffects.prepare(
     e.active = false
     // #if pe-atmosphere
     let restart_atmo = !e.atmosphere.active
-    e.atmosphere.active = false
+    e.atmosphere.clear_frame_flags()
     if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
         e.atmosphere.prepare(mut k, painter, picture, sim, alpha, restart_atmo)?
-        if e.atmosphere.active { e.active = true }
     }
+    if painter.render_toggles().weather_surface {
+        e.atmosphere.prepare_weather_surface(mut k, painter, picture, restart_atmo)?
+    } else if e.atmosphere.has_weather_surface() {
+        e.atmosphere.release_weather_surface(mut k)
+    }
+    if e.atmosphere.active { e.active = true }
     // #endif pe-atmosphere
     // #if pe-ocean
     let restart_water = !e.ocean.active
@@ -298,6 +396,18 @@ fn DesktopEffects.prepare(
         if e.vfx.active { e.active = true }
     }
     // #endif pe-vfx
+    // #if pe-photoreal
+    let pr_toggles = painter.render_toggles()
+    e.photoreal_bloom.sync_enabled(mut k.dev, pr_toggles.fft_bloom)
+    e.photoreal_sss.sync_enabled(mut k.dev, pr_toggles.sss_profiles)
+    if pr_toggles.rvt || pr_toggles.eye_photoreal {
+        e.photoreal.prepare_from_painter(mut k.dev, painter, picture)?
+        if e.photoreal.active { e.active = true }
+    } else if e.photoreal.has_gpu() {
+        e.photoreal.retire(mut k.dev)
+    }
+    if pr_toggles.fft_bloom || pr_toggles.sss_profiles { e.active = true }
+    // #endif pe-photoreal
     .Ok(())
 }
 
@@ -328,6 +438,9 @@ fn DesktopEffects.encode(
         e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
     }
     // #endif pe-vfx
+    // #if pe-photoreal
+    e.photoreal.encode_stage(stage, ctx, mut enc, mut d)
+    // #endif pe-photoreal
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -352,8 +465,108 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-vfx
     if e.vfx.active { e.vfx.check()? }
     // #endif pe-vfx
+    // #if pe-deformer
+    if e.deformer.fault is .Some(why) { return .Err(why.clone()) }
+    // #endif pe-deformer
+    // #if pe-photoreal
+    if e.photoreal.active { e.photoreal.check()? }
+    // #endif pe-photoreal
     .Ok(())
 }
+
+// #if pe-deformer
+fn DesktopEffects.prepare_deformers(
+    mut e: DesktopEffects,
+    mut k: pe_render.Keeper,
+    mut stage: pe_stage.RunningScene,
+) -> Result<(), str> {
+    if !stage.has_deformer_work() && e.deformer.is_dormant() { return .Ok(()) }
+    if stage.painter.scene.is_empty() || stage.painter.scene[0u64].living.is_empty() { return .Ok(()) }
+    let missing = Vec.new<u64>()
+    {
+        let opt_ins = stage.deformer_opt_ins()
+        for oi in 0u64..opt_ins.len() {
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            if e.deformer.find_slot(opt.actor, opt.part, opt.piece) is .None { missing.push(oi) }
+        }
+    }
+    for mi in 0u64..missing.len() {
+        let oi = missing[mi]
+        let (desc, verts) = {
+            let opt_ins = stage.deformer_opt_ins()
+            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
+            (pe_deformer.DeformerOptInDesc {
+                entity_id: opt.entity_id.clone()
+                actor: opt.actor, part: opt.part, piece: opt.piece
+                first_vertex: opt.first_vertex
+                vertex_count: opt.vertex_count
+                actor_tag: opt.actor_tag
+                joint_count: opt.joint_count
+            }, opt.rest_vertices.clone())
+        }
+        let _ = e.deformer.opt_in_actor(mut k, mut stage.painter, desc, verts.view_of())?
+    }
+    {
+        let palettes = stage.staged_dq_palettes()
+        for pi in 0u64..palettes.len() {
+            let pal: view pe_stage.StageDqPalette = palettes[pi]
+            if e.deformer.find_by_entity(pal.entity_id) is .Some(slot) {
+                e.deformer.set_actor_dq_raw(mut k.dev, slot, pal.dual_quats.view_of(), pal.blend)?
+            }
+        }
+    }
+    if !e.deformer.is_dormant() && e.surface.ml_deformer.has_staged_deltas() {
+        let _ = e.surface.ml_deformer.forward_to_gpu_deformer(mut e.deformer, mut k.dev)?
+    }
+    let cut = stage.dq_cut_pending()
+    let active = e.deformer.prepare_frame(mut k, mut stage.painter.scene[0u64].living[0u64], cut)?
+    if active > 0u64 {
+        e.active = true
+        stage.note_dq_deform_updates(active)
+    }
+    .Ok(())
+}
+// #endif pe-deformer
+
+// #if pe-atmosphere
+fn DesktopEffects.init_sky(mut e: DesktopEffects, env: world.Environment, compact: bool) {
+    e.sky_provider = .Some(pe_atmosphere.PhysicalSkyProvider.of(env, compact))
+}
+
+fn DesktopEffects.resolve_sky_for_stage(
+    mut e: DesktopEffects,
+    mut stage: pe_stage.RunningScene,
+    w: world.Weather,
+    water_y: f32,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    consume_next: bool,
+) {
+    if std.mem.replace(mut e.sky_provider, Option<pe_atmosphere.PhysicalSkyProvider>.None) is .Some(prov_in) {
+        let prov = move prov_in
+        stage.resolve_weather_with(mut prov, w, water_y, eye, seconds, consume_next)
+        e.sky_provider = .Some(move prov)
+    }
+}
+// #endif pe-atmosphere
+
+// #if pe-cloth
+fn desktop_sync_cloth_report(h: view pe_cloth.LiveClothHost, mut stage: pe_stage.RunningScene) {
+    if h.is_empty() { return }
+    let s = h.summary()
+    stage.motion.set_external_surface(pe_stage.StageExternalSurfaceReport {
+        present: s.present, active_cloth: s.active_cloth, active_grooms: s.active_grooms
+        cloth_count: s.cloth_count, groom_count: s.groom_count, vertices: s.vertices
+        fine_vertices: s.fine_vertices, limbs: s.limbs, tears: s.tears, limit: s.limit
+        bank_bytes: s.bank_bytes, gpu_bytes: s.gpu_bytes, gpu_cloth: s.gpu_cloth
+        gpu_attachments: s.gpu_attachments, gpu_dispatches: s.gpu_dispatches
+        gpu_fallback: s.gpu_fallback, skipped: s.skipped, has_anchored: s.has_anchored
+        anchored_patterns: s.anchored_patterns, active_anchored: s.active_anchored
+        active_controls: s.active_controls, active_body_replacements: s.active_body_replacements
+        anchor_issues: move s.anchor_issues
+    })
+}
+// #endif pe-cloth
 
 fn DesktopEffects.draw_stage(
     mut e: DesktopEffects, mut stage: pe_stage.RunningScene, mut k: pe_render.Keeper,
@@ -361,12 +574,54 @@ fn DesktopEffects.draw_stage(
     plugins: Option<view pe_stock.DesktopPluginSet>,
     project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
+    // #if pe-atmosphere
+    let sky_eye = pe_math.Vec3.from_array(camera.eye).sub(pe_render.scene_origin(a).truncate())
+    let sky_sec = stage.resolved_sky_seconds(alpha)
+    e.resolve_sky_for_stage(mut stage, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
+    // #endif pe-atmosphere
     e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
-    if !e.active { return stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced) }
-    let sent = stage.draw_with_stages(mut k, a, alpha,
+    // #if pe-atmosphere
+    stage.painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
+    // #if pe-deformer
+    e.prepare_deformers(mut k, mut stage)?
+    if !e.surface.softbodies.is_empty() || !e.surface.ml_deformer.is_empty() { e.active = true }
+    // #endif pe-deformer
+    // #if pe-cloth
+    if !e.surface.cloth.is_empty() { e.active = true }
+    // #endif pe-cloth
+    if !e.active {
+        let sent_fast = stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced)?
+        // #if pe-animation
+        e.facial.note_presented()
+        // #endif pe-animation
+        return .Ok(sent_fast)
+    }
+    // #if pe-deformer
+    let def_host = std.mem.replace(mut e.deformer, pe_deformer.DeformerHost.new())
+    defer { e.deformer = move def_host }
+    // #endif pe-deformer
+    let surf = std.mem.replace(mut e.surface, DesktopStageSurface {})
+    defer { e.surface = move surf }
+    let sent = stage.draw_with_stages_presented(mut k, a, alpha, mut surf,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             e.encode(point, ctx, mut enc, mut d)
+        },
+        { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+            let ok = true
+            // #if pe-deformer
+            if !def_host.is_dormant() { ok = def_host.enqueue_vertex_jobs(mut liv, mut kp) }
+            // #endif pe-deformer
+            let _ = liv
+            let _ = kp
+            ok
         }, .Some(camera), chosen, reduced, false)?
+    // #if pe-cloth
+    desktop_sync_cloth_report(surf.cloth, mut stage)
+    // #endif pe-cloth
+    // #if pe-animation
+    e.facial.note_presented()
+    // #endif pe-animation
     e.check()?
     .Ok(sent)
 }
@@ -377,7 +632,74 @@ fn DesktopEffects.draw_picture(
     project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
     e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64, project)?
+    // #if pe-vsm
+    e.vsm.prepare_from_painter(mut k.dev, mut painter, picture)
+    if e.vsm.enabled { e.active = true }
+    // #endif pe-vsm
+    // #if pe-atmosphere
+    painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
     if !e.active { return painter.next(mut k, picture, onset) }
+    // #if pe-vsm
+    if e.vsm.enabled {
+        // #if pe-photoreal
+        if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+            let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+            let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+            let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+            let ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: move vsm_ext
+                bloom: move bloom_ext
+                subsurface: move sss_ext
+                lighting: pe_plugin.NoLightingExtension {}
+            }
+            let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+                { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                    e.encode(point, ctx, mut enc, mut d)
+                },
+                mut ext,
+            )
+            e.vsm = move ext.shadow
+            e.photoreal_bloom = move ext.bloom
+            e.photoreal_sss = move ext.subsurface
+            let sent_ext = sent_res?
+            e.check()?
+            return .Ok(sent_ext)
+        }
+        // #endif pe-photoreal
+        let vsm_ext = std.mem.replace(mut e.vsm, pe_vsm.VsmShadowProvider.dormant())
+        let ext = pe_vsm.vsm_extensions(move vsm_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.vsm = move ext.shadow
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-vsm
+    // #if pe-photoreal
+    if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+        let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+        let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+        let ext = pe_photoreal.photoreal_extensions(move bloom_ext, move sss_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.photoreal_bloom = move ext.bloom
+        e.photoreal_sss = move ext.subsurface
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-photoreal
     let sent = painter.next_with_stages(mut k, picture, onset.with_overlay(false),
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             e.encode(point, ctx, mut enc, mut d)

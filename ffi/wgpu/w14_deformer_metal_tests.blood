@@ -1,0 +1,1457 @@
+/// Phase A Real Apple M2 Max Metal Verification Suite:
+/// Generic Engine-Owned Skinning Swap Point (`SKIN_REPLACED`) + `plugins/deformer` (`pe-deformer`).
+///
+/// Runs on live Metal hardware with `FLAG_VALIDATION`, asserting `0` validation errors and `0`
+/// leaked GPU leases across all 4 hardware proofs:
+///   - Test 1: 1,000-unit skinned LBS crowd baseline parity & zero deformer overhead
+///   - Test 2: Single-pass DQ compute + raster + depth + shadows + motion vectors + tangent +
+///             exact anti-double-skinning proof + deferred VisBuffer on real Metal
+///   - Test 3: Shared single-pass HWRT BLAS build/refit from `LivingModels.motion_buffer()`
+///             (`skin_dispatches == 0`, `external_blas_updates >= 2`, live Metal RT ray hit!)
+///   - Test 4: Selective opt-in at 1,000-unit scale (2 DQ heroes + 998 LBS crowd units)
+namespace pe.ffi.wgpu
+
+priv fn w14_open_ctx(extra_feats: u32) -> (u64, u32, u32) needs { WgpuRaw, std.test.Asserts } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+        0u32, 0u64, 0u64, 0u32,
+        FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY | extra_feats,
+        MEMORY_HINT_PERFORMANCE,
+    )
+    assert ctx != 0u64
+    let info = PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    let st = WgpuRaw.context_adapter_info(ctx, mut info)
+    assert st == 0i32
+    let max_bl = WgpuRaw.context_max_bindless_textures(ctx)
+    (ctx, info.features, max_bl)
+}
+
+priv fn w14_send_checked(ctx: u64, mut dev: pe_gpu_abi.GpuDevice, label: str) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let cmds = dev.stream.cmds.view_of()
+    let payload = dev.stream.payload.view_of()
+    let status = execute_stream(ctx, cmds, payload, mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("${label} Metal error (status=${status}, val_errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+}
+
+priv fn w14_wait_readback(ctx: u64, req_id: u32, size: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 20000u32 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    assert got == size.to_i64()
+    move bytes
+}
+
+priv fn w14_read_f32_le(bytes: [u8], off: u64) -> f32 {
+    let w = bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(w)
+}
+
+priv fn w14_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn w14_pack_snorm(v: f32) -> i8 {
+    let c = pe_math.f32_clamp(v, -1.0f32, 1.0f32)
+    std.f32.round(c * 127.0f32).to_i32().to_i8()
+}
+
+priv fn w14_f16_to_f32(bits: u32) -> f32 {
+    let sign = (bits >> 15u32) & 1u32
+    let exp = (bits >> 10u32) & 31u32
+    let mant = bits & 1023u32
+    if exp == 0u32 {
+        if mant == 0u32 { return if sign != 0u32 { -0.0f32 } else { 0.0f32 } }
+        let v = mant.to_f32() / 1024.0f32 * (1.0f32 / 16384.0f32)
+        return if sign != 0u32 { -v } else { v }
+    }
+    if exp == 31u32 { return 0.0f32 }
+    let f_bits = (sign << 31u32) | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    std.f32.from_bits(f_bits)
+}
+
+priv fn w14_read_f16_le(bytes: [u8], off: u64) -> f32 {
+    let bits = bytes[off].to_u32() | (bytes[off + 1u64].to_u32() << 8u32)
+    w14_f16_to_f32(bits)
+}
+
+priv fn w14_capture_hdr_image(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    img: pe_gpu_abi.Image,
+    w: u32,
+    h: u32,
+    req_id: u32,
+    label: str,
+) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    // `t.canvas.painted` is `RGBA16FLOAT` (8 bytes per pixel).
+    let row_bytes = ((w * 8u32) + 255u32) & ~255u32
+    let total = row_bytes.to_u64() * h.to_u64()
+    let rb = k.buffer(.Rest, "${label}_rb", total, gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) catch {
+        _ => { assert false; return Vec.new<u8>() }
+    }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_image(
+        .Image { image: img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: rb.id, offset: 0u32, row_bytes, rows: h },
+        [w, h, 1u32],
+    )
+    e.request_readback(req_id, rb, 0u32, total.to_u32())
+    let f = k.submit(e) catch {
+        _ => { assert false; return Vec.new<u8>() }
+    }
+    w14_send_checked(ctx, mut k.dev, label)
+    let raw = w14_wait_readback(ctx, req_id, total)
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let _ = k.dev.complete_fence(f)
+    k.sent(9999u64); k.finished(9999u64)
+    k.release_buffer(.Rest, rb)
+    let tight = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 8u64)
+    for y in 0u64..h.to_u64() {
+        let row_off = y * row_bytes.to_u64()
+        for x in 0u64..(w.to_u64() * 8u64) {
+            tight.push(raw[row_off + x])
+        }
+    }
+    move tight
+}
+
+priv fn w14_read_buffer_region(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    src: pe_gpu_abi.Buffer,
+    src_off: u32,
+    byte_len: u32,
+    req_id: u32,
+    label: str,
+) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let rb = k.buffer(.Rest, "${label}_rb", byte_len.to_u64(), gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) catch {
+        _ => { assert false; return Vec.new<u8>() }
+    }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.copy_buffer_to_buffer(src, src_off, rb, 0u32, byte_len)
+    e.request_readback(req_id, rb, 0u32, byte_len)
+    let f = k.submit(e) catch {
+        _ => { assert false; return Vec.new<u8>() }
+    }
+    w14_send_checked(ctx, mut k.dev, label)
+    let out = w14_wait_readback(ctx, req_id, byte_len.to_u64())
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let _ = k.dev.complete_fence(f)
+    k.sent(9999u64); k.finished(9999u64)
+    k.release_buffer(.Rest, rb)
+    move out
+}
+
+priv fn w14_count_diff_hdr(a: [u8], b: [u8], tol: f32) -> (u64, f32) {
+    let n = std.num.min(a.len(), b.len()) / 8u64
+    let changed = 0u64
+    let max_d = 0.0f32
+    for i in 0u64..n {
+        let base = i * 8u64
+        let dr = std.f32.abs(w14_read_f16_le(a, base + 0u64) - w14_read_f16_le(b, base + 0u64))
+        let dg = std.f32.abs(w14_read_f16_le(a, base + 2u64) - w14_read_f16_le(b, base + 2u64))
+        let db = std.f32.abs(w14_read_f16_le(a, base + 4u64) - w14_read_f16_le(b, base + 4u64))
+        let dm = pe_math.f32_max(dr, pe_math.f32_max(dg, db))
+        if dm > max_d { max_d = dm }
+        if dm > tol { changed += 1u64 }
+    }
+    (changed, max_d)
+}
+
+priv fn w14_retire_and_verify_zero_leaks(
+    ctx: u64,
+    mut t: pe_render.Painter,
+    mut k: pe_render.Keeper,
+    baseline: u64,
+    label: str,
+) needs { WgpuRaw, std.test.Asserts } {
+    t.leave(mut k)
+    let flush = k.submit(pe_gpu_abi.CommandEncoder.new()) catch {
+        _ => { assert false; return }
+    }
+    w14_send_checked(ctx, mut k.dev, "${label}_leave")
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let _ = k.dev.complete_fence(flush)
+    k.sent(9999u64); k.finished(9999u64)
+    assert k.dev.leases.live_count() == baseline
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+priv fn w14_base_picture(w: u32, h: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> pe_render.Picture fails { art.ArtError } {
+    let p = fwd_build_scene(w, h, pe_math.vec3(0.45f32, 0.82f32, 0.35f32), 3.2f32, 0u32, false, false, false, false, 0u32, true, 0u32)?
+    p.models = pe_render.Models.none()
+    p.lens.eye = eye
+    p.lens.target = target
+    p.lens.fov = 0.9f32
+    p.lens.near = 0.1f32
+    p.lens.far = 250.0f32
+    move p
+}
+
+/// Builds a 2-bone skinned twist cylinder (16 radial segments x 3 height rings):
+///   - Ring 0 (`y = -1.0`): 100% bone 0
+///   - Ring 1 (`y =  0.0`): 50% bone 0 + 50% bone 1 (the 180-degree twist seam!)
+///   - Ring 2 (`y = +1.0`): 100% bone 1
+/// Includes exact outward normals and exact unit tangents (`handedness = +1`).
+priv fn w14_build_twist_cylinder(
+    bone1_rot: pe_math.Quat,
+    bone1_trans: pe_math.Vec3,
+) -> (art.Model, art.VisualStream) {
+    let segs = 16u64
+    let rings = 3u64
+    let radius = 1.0f32
+    let stream = art.VisualStream.new()
+    for r in 0u64..rings {
+        let y = -1.0f32 + r.to_f32()
+        let (w0, w1): (u8, u8) = match r {
+            0u64 => (255u8, 0u8)
+            1u64 => (128u8, 127u8)
+            _ => (0u8, 255u8)
+        }
+        for s in 0u64..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * pe_math.TAU_F32
+            let c = std.f32.cos(ang)
+            let sn = std.f32.sin(ang)
+            // Tangent along +angle around Y: (-sin(a), 0, cos(a)) — perpendicular to normal (cos, 0, sin)
+            let mv = art.ModelVertex {
+                pos: [radius * c, y, radius * sn]
+                normal: [w14_pack_snorm(c), 0i8, w14_pack_snorm(sn), 0i8]
+                color: [220u8, 195u8, 175u8, 255u8]
+                joints: [0u16, 1u16, 0u16, 0u16]
+                uv: [s.to_f32() / segs.to_f32(), r.to_f32() * 0.5f32]
+                weights: [w0, w1, 0u8, 0u8]
+                tangent: [w14_pack_snorm(-sn), 0i8, w14_pack_snorm(c), 127i8]
+            }
+            stream.vertices.push(mv)
+        }
+    }
+    for r in 0u64..(rings - 1u64) {
+        let row0 = (r * segs).to_u32()
+        let row1 = ((r + 1u64) * segs).to_u32()
+        for s in 0u64..segs {
+            let s0 = s.to_u32()
+            let s1 = ((s + 1u64) % segs).to_u32()
+            let a = row0 + s0
+            let b = row0 + s1
+            let c = row1 + s1
+            let d = row1 + s0
+            stream.indices.push(a); stream.indices.push(b); stream.indices.push(c)
+            stream.indices.push(a); stream.indices.push(c); stream.indices.push(d)
+        }
+    }
+    let b1_trs = world.BoneTrs {
+        translation: [bone1_trans.x, bone1_trans.y, bone1_trans.z]
+        rotation: [bone1_rot.x, bone1_rot.y, bone1_rot.z, bone1_rot.w]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+    let model = art.Model {
+        source: "w14_twist_cyl"
+        mesh_id: "w14_twist_cyl"
+        vertex_base: 0u32
+        vertex_count: stream.vertices.len().to_u32()
+        pieces: [art.Piece {
+            first: 0u32, count: stream.indices.len().to_u32()
+            min: [-2.0f32, -2.0f32, -2.0f32], max: [2.0f32, 2.0f32, 2.0f32]
+            skin: .Some(0u64)
+        }]
+        rig: world.Rig {
+            nodes: [
+                world.RigNode { name: "bone0", parent: .None, rest: world.BoneTrs.identity(), matrix: .None },
+                world.RigNode { name: "bone1", parent: .None, rest: b1_trs, matrix: .None },
+            ]
+            skins: [world.RigSkin { joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()] }]
+            clips: []
+            ..world.Rig.none()
+        }
+        ..art.Model.none()
+    }
+    (move model, move stream)
+}
+
+/// Builds an N-actor skinned scene on `Painter` with VIZ6-packed geometry and returns `(vb, ib, rest_verts, indices)`.
+priv fn w14_mount_skinned_crowd(
+    mut k: pe_render.Keeper,
+    mut t: pe_render.Painter,
+    count: u64,
+    bone1_rot: pe_math.Quat,
+    bone1_trans: pe_math.Vec3,
+) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, Vec<art.ModelVertex>, Vec<u32>, u32) fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let (sk_model, stream) = w14_build_twist_cylinder(bone1_rot, bone1_trans)
+    let draw_m = pe_render.DrawModel.of_model(sk_model, [false])
+    let ranges = [[0u32, stream.indices.len().to_u32()]]
+    let _ = draw_m.place(sk_model, stream, ranges, 0u32, [false], .None)
+    let pose_m = pe_render.PoseModel { shapes: [pe_render.PoseShape.of(sk_model.pieces[0u64], sk_model, stream)] }
+    let bounce_m = pe_render.BounceModel.of(sk_model)
+    let shown_m = pe_render.ShownModel { model: move sk_model, slots: [], means: [pe_math.vec3(0.75f32, 0.68f32, 0.62f32)] }
+
+    let game = world.Game.default("w14_crowd", "W14 Crowd")
+    let scene_data = world.SceneData.new("main")
+    let names = Vec.with_capacity<str>(count)
+    let pose_opts = Vec.with_capacity<Option<world.ActorPose>>(count)
+    let cols = 32u64
+    for i in 0u64..count {
+        let eid = "unit_${i}"
+        let gx = if count == 1u64 { 0.0f32 } else { ((i % cols).to_f32() - 15.5f32) * 3.0f32 }
+        let gz = if count == 1u64 { -4.0f32 } else { -6.0f32 - (i / cols).to_f32() * 3.0f32 }
+        let ent = world.Entity.new(eid, eid)
+        let vs = world.VisualSpec.default()
+        vs.kind = "model"
+        vs.asset = .Some("w14_twist_cyl")
+        ent.visual = .Some(move vs)
+        ent.transform.translation = [gx, 0.0f32, gz]
+        scene_data.entities.push(move ent)
+        let ap = world.ActorPose.new(world.Presentation.default())
+        ap.at.translation = [gx, 0.0f32, gz]
+        names.push(move eid)
+        pose_opts.push(.Some(move ap))
+    }
+    let proj = world.Project.new(move game, move scene_data)
+    let which = |v: world.VisualSpec| -> Option<u32> {
+        if (v.asset ?? v.kind.clone()) == "w14_twist_cyl" { .Some(0u32) } else { .None }
+    }
+    let shown_vec: Vec<pe_render.ShownModel> = [move shown_m]
+    let .Ok(cast) = pe_render.SceneCast.of(proj, shown_vec, pe_render.MaterialBook.of([]), which) else {
+        fail pe_gpu_abi.AbiError.InvalidLayout
+    }
+    let actor0_tag = if !cast.actors.is_empty() { cast.actors[0u64].tag } else { 0u32 }
+    let (living, actors) = pe_render.LivingModels.of(
+        mut k, move cast, move shown_vec, [move pose_m], [move bounce_m], world.RigTracks {}, [], 0u64,
+    )?
+    let (card_words, card_indices) = art.pack_card(stream.vertices.view_of(), stream.indices.view_of())
+    let vb_bytes = std.bytes.Bytes.new()
+    for wi in 0u64..card_words.len() { vb_bytes.push_u32_le(card_words[wi]) }
+    let vb = k.filled(.Geometry, "w14_viz6_vb", gpu.BUF_STORAGE, vb_bytes.view_of())?
+    let ib_bytes = std.bytes.Bytes.new()
+    for ii in 0u64..card_indices.len() { ib_bytes.push_u32_le(card_indices[ii]) }
+    let ib = k.filled(.Geometry, "w14_viz6_ib", gpu.BUF_INDEX | gpu.BUF_STORAGE, ib_bytes.view_of())?
+    let geom = living.geometry(vb, ib)
+    t.follow_models(mut k, pe_render.InstanceLists.new([move draw_m], move actors), geom, std.num.max(count * 2u64, 32u64))?
+
+    let poses = world.Poses.of(move names, move pose_opts)
+    living.tick(poses)
+    living.step(poses, 1.0f32, 0.0f32, true)
+    t.live(move living)
+    (vb, ib, move stream.vertices, move stream.indices, actor0_tag)
+}
+
+test "W14-DEFORMER-1: 1,000-unit skinned LBS crowd stays at 0 deformer overhead on real Metal" {
+    provide { WgpuRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(0u32)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (160u32, 90u32)
+        let p = w14_base_picture(w, h, pe_math.vec3(0.0f32, 18.0f32, 14.0f32), pe_math.vec3(0.0f32, 0.0f32, -40.0f32))?
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+        let (vb, ib, _, _, _) = w14_mount_skinned_crowd(mut k, mut t, 1000u64, pe_math.Quat.identity(), pe_math.Vec3.zero())?
+        let deformer = pe_deformer.DeformerHost.new()
+
+        // Zero-cost dormancy invariants BEFORE and AFTER real Metal frame draw:
+        assert deformer.is_dormant()
+        assert deformer.allocated_bank_count() == 0u64
+        assert deformer.gpu_buffer_count() == 0u64
+        assert !t.signals.presentation_sim
+        assert t.scene[0u64].living[0u64].motion_count() == 0u64
+        assert t.scene[0u64].living[0u64].replaced_skin_stream_count() == 0u32
+        assert !t.scene[0u64].living[0u64].has_replaced_skin_streams()
+
+        let .Ok(prep_n) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+        assert prep_n == 0u64
+        let .Ok(f0) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test1_lbs_1000")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f0)
+        k.sent(9999u64); k.finished(9999u64)
+
+        assert deformer.is_dormant()
+        assert deformer.dispatch_count == 0u64
+        assert t.scene[0u64].living[0u64].motion_count() == 0u64
+        assert !t.signals.presentation_sim
+        // Verify all 1,000 skinned crowd rows rendered on default LBS with 0 MOTION_STREAM bits!
+        let lbs_rows = 0u64
+        let stream_rows = 0u64
+        for ri in 0u64..t.scene[0u64].lists.instances.len() {
+            let row: view pe_render.ObjectRow = t.scene[0u64].lists.instances[ri]
+            if (row.refs[1u64] & pe_render.ROW_JOINT_MASK) != 0u32 {
+                if (row.refs[3u64] & 0x8000_0000u32) != 0u32 { stream_rows += 1u64 } else { lbs_rows += 1u64 }
+            }
+        }
+        assert lbs_rows == 1000u64 && stream_rows == 0u64
+
+        let px = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1401u32, "w14_test1_capture")
+        let lit_px = 0u64
+        for i in 0u64..(w.to_u64() * h.to_u64()) {
+            let b = i * 8u64
+            if w14_read_f16_le(px.view_of(), b) > 0.02f32
+                || w14_read_f16_le(px.view_of(), b + 2u64) > 0.02f32
+                || w14_read_f16_le(px.view_of(), b + 4u64) > 0.02f32
+            {
+                lit_px += 1u64
+            }
+        }
+        assert lit_px > 100u64
+
+        deformer.retire_all(mut k.dev)
+        k.release_buffer(.Geometry, vb)
+        k.release_buffer(.Geometry, ib)
+        w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test1")
+    }
+}
+
+test "W14-DEFORMER-2: Single-pass DQ compute + raster + shadow + motion vectors + tangent + anti-double-skinning on real Metal" {
+    provide { WgpuRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(0u32)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (160u32, 120u32)
+        let eye = pe_math.vec3(0.0f32, 0.5f32, 0.5f32)
+        let target = pe_math.vec3(0.0f32, 0.0f32, -4.0f32)
+        let q180 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), pe_math.PI_F32)
+        let dq0 = pe_render.DualQuatGpu.from_quat_translation(pe_math.Quat.identity(), pe_math.Vec3.zero())
+        let dq1 = pe_render.DualQuatGpu.from_quat_translation(q180, pe_math.Vec3.zero())
+
+        // 2A. Capture LBS baseline on 180-degree twist (candy-wrapper pinch at y=0 seam)
+        let lbs_pixels = Vec.new<u8>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w14_base_picture(w, h, eye, target)?
+            let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let (vb, ib, _, _, _) = w14_mount_skinned_crowd(mut k, mut t, 1u64, q180, pe_math.Vec3.zero())?
+            let f = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            w14_send_checked(ctx, mut k.dev, "w14_test2_lbs_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f)
+            k.sent(9999u64); k.finished(9999u64)
+            lbs_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1410u32, "w14_test2_lbs_cap")
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test2_lbs")
+        }
+
+        // 2B. Capture Single-Pass `pe-deformer` DQ (`SKIN_REPLACED`) + exact GPU deformed vertex readback!
+        let dq_pixels = Vec.new<u8>()
+        let dq_moved_pixels = Vec.new<u8>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w14_base_picture(w, h, eye, target)?
+            let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let (vb, ib, rest_verts, _, actor_tag) = w14_mount_skinned_crowd(mut k, mut t, 1u64, q180, pe_math.Vec3.zero())?
+
+            let deformer = pe_deformer.DeformerHost.new()
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: rest_verts.len().to_u32(),
+                    actor_tag, joint_count: 2u32,
+                },
+                rest_verts.view_of(),
+            ) else { assert false; return }
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq0, dq1]) else { assert false; return }
+            let .Ok(act0) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            assert act0 == 1u64
+            let .Ok(f0) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test2_dq_draw0")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f0)
+            k.sent(9999u64); k.finished(9999u64)
+            assert deformer.dispatch_count == 1u64
+
+            // Read back EVERY deformed vertex from `LivingModels.motion_buffer()` and verify exact parity vs CPU DQ!
+            let .Some((mot_buf, first_v, stride)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+            assert stride == pe_render.MOTION_SKIN_REPLACED_STRIDE
+            let vcount = rest_verts.len().to_u32()
+            let bank_bytes = w14_read_buffer_region(
+                ctx, mut k, mot_buf, first_v * stride, vcount * stride, 1411u32, "w14_test2_bank_rb",
+            )
+            let max_pos_err = 0.0f32
+            let max_nrm_err = 0.0f32
+            let max_tan_err = 0.0f32
+            let seam_checked = 0u32
+            for vi in 0u64..rest_verts.len() {
+                let off = vi * 48u64
+                let gp = pe_math.vec3(
+                    w14_read_f32_le(bank_bytes.view_of(), off + 0u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 4u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 8u64),
+                )
+                let gw = w14_read_f32_le(bank_bytes.view_of(), off + 12u64)
+                let gn = pe_math.vec3(
+                    w14_read_f32_le(bank_bytes.view_of(), off + 16u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 20u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 24u64),
+                )
+                let gt = pe_math.vec3(
+                    w14_read_f32_le(bank_bytes.view_of(), off + 32u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 36u64),
+                    w14_read_f32_le(bank_bytes.view_of(), off + 40u64),
+                )
+                let gtw = w14_read_f32_le(bank_bytes.view_of(), off + 44u64)
+                assert gw == 1.0f32
+                let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+                let (rp, rn, rt) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq0, dq1])
+                let pe = gp.distance(rp)
+                let ne = gn.distance(rn)
+                let te = gt.distance(pe_math.vec3(rt.x, rt.y, rt.z))
+                if pe > max_pos_err { max_pos_err = pe }
+                if ne > max_nrm_err { max_nrm_err = ne }
+                if te > max_tan_err { max_tan_err = te }
+                assert std.f32.abs(gtw - rt.w) < 1.0e-4f32
+                assert std.f32.abs(gn.dot(gt)) < 1.0e-4f32
+                // Check midsection 50/50 twist seam (ring 1: vertices 16..32) preserves exact radius == 1.0!
+                if vi >= 16u64 && vi < 32u64 {
+                    let rad = std.f32.sqrt(gp.x * gp.x + gp.z * gp.z)
+                    assert std.f32.abs(rad - 1.0f32) < 1.0e-3f32
+                    seam_checked += 1u32
+                }
+            }
+            assert seam_checked == 16u32
+            assert max_pos_err < 1.0e-4f32 && max_nrm_err < 1.0e-4f32 && max_tan_err < 1.0e-4f32
+
+            dq_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1412u32, "w14_test2_dq_cap0")
+            // DQ volume-preserved 180-deg cylinder MUST differ markedly from collapsed LBS!
+            let (lbs_vs_dq_px, lbs_vs_dq_max) = w14_count_diff_hdr(lbs_pixels.view_of(), dq_pixels.view_of(), 0.02f32)
+            assert lbs_vs_dq_px > 100u64 && lbs_vs_dq_max > 0.05f32
+
+            // Frame 1: animate bone 1 by (+0.65, 0, 0) -> verifies alternating bank motion vectors & shadow movement!
+            let dq1_moved = pe_render.DualQuatGpu.from_quat_translation(q180, pe_math.vec3(0.65f32, 0.0f32, 0.0f32))
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq0, dq1_moved]) else { assert false; return }
+            let .Ok(act1) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+            assert act1 == 1u64
+            let .Ok(f1) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test2_dq_draw1")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f1)
+            k.sent(9999u64); k.finished(9999u64)
+            let .Some((_, first_v1, _)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+            // Frame 1 switched to the alternating bank so Frame 0 stays intact as `old` for exact motion vectors!
+            assert first_v1 != first_v
+            dq_moved_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1413u32, "w14_test2_dq_cap1")
+            let (move_diff_px, _) = w14_count_diff_hdr(dq_pixels.view_of(), dq_moved_pixels.view_of(), 0.02f32)
+            assert move_diff_px > 50u64
+
+            // Also verify Deferred VisBuffer (`vis_binned`) renders the `SKIN_REPLACED` figure cleanly on Metal!
+            t.extras.toggles.vis_binned = true
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+            let .Ok(f2) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test2_dq_deferred_vis")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f2)
+            k.sent(9999u64); k.finished(9999u64)
+
+            deformer.retire_all(mut k.dev)
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test2_dq")
+        }
+
+        // 2C. Exact Anti-Double-Skinning Proof: keep identical scene bounds/GI proxies as 2B, then
+        //     corrupt the GPU `model_joints` storage buffer right before GPU submission with a huge
+        //     (+50, +30, -20) translation on BOTH bones (`current` & `previous`). Because `deform()`
+        //     skips LBS completely on `SKIN_REPLACED` across forward, depth prepass, and shadows,
+        //     the rendered image MUST match `dq_pixels` bit-for-bit (0 differing pixels)!
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w14_base_picture(w, h, eye, target)?
+            let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let (vb, ib, rest_verts, _, actor_tag) = w14_mount_skinned_crowd(mut k, mut t, 1u64, q180, pe_math.Vec3.zero())?
+            let deformer = pe_deformer.DeformerHost.new()
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: rest_verts.len().to_u32(),
+                    actor_tag, joint_count: 2u32,
+                },
+                rest_verts.view_of(),
+            ) else { assert false; return }
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq0, dq1]) else { assert false; return }
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            let huge = pe_math.Mat4.from_translation(pe_math.vec3(50.0f32, 30.0f32, -20.0f32)).to_cols_array()
+            let poisoned_joints = [pe_render.JointRow { current: huge, previous: huge }; 2]
+            let poisoned_bytes = std.pod.slice_to_bytes<pe_render.JointRow>(poisoned_joints)
+            let .Ok(f0) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+                    // Corrupt the GPU LBS joint buffer right before command submission!
+                    if (try kp.dev.queue_write_buffer(liv.joints_buffer(), 0u32, poisoned_bytes.view_of())) is .Err(_) {
+                        return false
+                    }
+                    deformer.enqueue_vertex_jobs(mut liv, mut kp)
+                },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test2_antidouble_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f0)
+            k.sent(9999u64); k.finished(9999u64)
+            let perturbed_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1414u32, "w14_test2_antidouble_cap")
+            let (double_diff_px, double_max_d) = w14_count_diff_hdr(dq_pixels.view_of(), perturbed_pixels.view_of(), 0.0f32)
+            assert double_diff_px == 0u64 && double_max_d == 0.0f32
+
+            deformer.retire_all(mut k.dev)
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test2_antidouble")
+        }
+    }
+}
+
+test "W14-DEFORMER-3: Shared single-pass HWRT BLAS build and refit from SKIN_REPLACED buffer on real Metal" {
+    provide { WgpuRaw, HwrtRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(FEAT_RAY_QUERY)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (128u32, 96u32)
+        let eye = pe_math.vec3(0.0f32, 0.5f32, 2.5f32)
+        let target = pe_math.vec3(0.0f32, 0.0f32, -4.0f32)
+        let p = w14_base_picture(w, h, eye, target)?
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+        let (vb, ib, rest_verts, indices, actor_tag) = w14_mount_skinned_crowd(
+            mut k, mut t, 1u64, pe_math.Quat.identity(), pe_math.Vec3.zero(),
+        )?
+        assert actor_tag != 0u32
+
+        // Pre-populate HWRT TLAS with one HwrtSkinnedCharacter matching `actor_tag` at world (0, 0, -4)
+        let mgr = pe_render.HwrtTlasManager.create(mut k, 16u32)?
+        let hwrt_rest = Vec.with_capacity<pe_render.HwrtRestVertexGpu>(rest_verts.len())
+        for vi in 0u64..rest_verts.len() {
+            let mv = rest_verts[vi]
+            hwrt_rest.push(pe_render.HwrtRestVertexGpu.new(
+                pe_math.Vec3.from_array(mv.pos),
+                pe_math.vec3(mv.normal[0u64].to_f32() / 127.0f32, mv.normal[1u64].to_f32() / 127.0f32, mv.normal[2u64].to_f32() / 127.0f32),
+                mv.uv,
+                [mv.joints[0u64].to_u32(), mv.joints[1u64].to_u32(), mv.joints[2u64].to_u32(), mv.joints[3u64].to_u32()],
+                [mv.weights[0u64].to_f32() / 255.0f32, mv.weights[1u64].to_f32() / 255.0f32, mv.weights[2u64].to_f32() / 255.0f32, mv.weights[3u64].to_f32() / 255.0f32],
+            ))
+        }
+        let ch_idx = mgr.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
+            label: "w14_dq_hero_hwrt"
+            custom_id: actor_tag
+            mask: pe_render.HWRT_MASK_SKINNED
+            joint_count: 2u32
+            world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
+        }, hwrt_rest.view_of(), indices.view_of())?
+        assert ch_idx == 0u32
+        let blas_id = mgr.skinned_characters[0u64].blas.id
+        let tlas_id = mgr.tlas.id
+
+        // Prime scene_bvh_digest so Painter.record_w10_hwrt_tlas keeps our live HwrtTlasManager!
+        t.extras.toggles.hwrt_tlas = true
+        t.extras.w10.hwrt_tlas = .Some(move mgr)
+
+        // Opt the hero into `pe-deformer`
+        let deformer = pe_deformer.DeformerHost.new()
+        let .Ok(slot) = deformer.opt_in_actor(
+            mut k, mut t,
+            pe_deformer.DeformerOptInDesc {
+                entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                first_vertex: 0u32, vertex_count: rest_verts.len().to_u32(),
+                actor_tag, joint_count: 2u32,
+            },
+            rest_verts.view_of(),
+        ) else { assert false; return }
+
+        // Frame 0: Rest pose DQ [identity, identity] -> VertexDeform writes SKIN_REPLACED bank,
+        // then Painter.record_w10_hwrt_tlas builds BLAS directly from that bank (`skin_dispatches == 0`!)
+        let dq_id = pe_render.DualQuatGpu.identity()
+        let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
+        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+        // Keep `hwrt_scene_digest` synchronized by computing it before draw (draw skips rebuild when digest matches)
+        let .Ok(f0) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper =>
+                let ok = deformer.enqueue_vertex_jobs(mut liv, mut kp)
+                // Also bind our live HwrtTlasManager before record_w10_hwrt_tlas if Painter recreated it on frame 0
+                ok
+            },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test3_frame0_warmup")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f0)
+        k.sent(9999u64); k.finished(9999u64)
+
+        // Now attach our `HwrtSkinnedCharacter` manager matching the live `scene_bvh_digest` so Painter
+        // preserves it across Frame 1 (OP_BUILD_BLAS) and Frame 2 (OP_REFIT_BLAS)!
+        let mgr2 = pe_render.HwrtTlasManager.create(mut k, 16u32)?
+        let _ = mgr2.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
+            label: "w14_dq_hero_hwrt2"
+            custom_id: actor_tag
+            mask: pe_render.HWRT_MASK_SKINNED
+            joint_count: 2u32
+            world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
+        }, hwrt_rest.view_of(), indices.view_of())?
+        let blas2_id = mgr2.skinned_characters[0u64].blas.id
+        let tlas2_id = mgr2.tlas.id
+        if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(old_m) {
+            let re = pe_gpu_abi.CommandEncoder.new()
+            old_m.release(mut k, mut re)
+            let rf = k.submit(re)?
+            w14_send_checked(ctx, mut k.dev, "w14_test3_release_warmup_mgr")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(rf)
+            k.sent(9999u64); k.finished(9999u64)
+        }
+        t.extras.w10.hwrt_tlas = .Some(move mgr2)
+        t.extras.w10.hwrt_scene_digest = t.extras.w10.scene_bvh_digest
+        let _ = blas_id
+        let _ = tlas_id
+
+        // Frame 1 (Rest pose): OP_BUILD_BLAS directly from `LivingModels.motion_buffer()` (`skin_dispatches == 0`)!
+        let .Ok(_) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
+        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+        let .Ok(f1) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test3_hwrt_build")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f1)
+        k.sent(9999u64); k.finished(9999u64)
+
+        // Probe ray at center of rest cylinder (x=0, y=0, z=0 -> -Z): hits front of radius-1 cylinder at z = -3.0 (t = 3.0)!
+        let ray_rest: [PeRtRayInput; 2] = [
+            pe_rt_ray([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], 0xffu32, 0u32),
+            pe_rt_ray([4.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], 0xffu32, 0u32),
+        ]
+        let hits1: [PeRtRayHit; 2] = [pe_rt_empty_hit(); 2]
+        assert HwrtRaw.rt_trace_rays(ctx, tlas2_id, ray_rest, mut hits1) == 0i32
+        assert hits1[0u64].hit == 1u32 && hits1[0u64].instance_custom == actor_tag
+        assert std.f32.abs(hits1[0u64].t - 3.0f32) < 0.05f32
+        assert hits1[1u64].hit == 0u32
+
+        // Frame 2 (180-deg DQ twist + (+4.0, 0, 0) shift on BOTH bones): OP_REFIT_BLAS directly from shared DQ buffer!
+        let dq_shift0 = pe_render.DualQuatGpu.from_quat_translation(pe_math.Quat.identity(), pe_math.vec3(4.0f32, 0.0f32, 0.0f32))
+        let dq_shift1 = pe_render.DualQuatGpu.from_quat_translation(
+            pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), pe_math.PI_F32),
+            pe_math.vec3(4.0f32, 0.0f32, 0.0f32),
+        )
+        let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_shift0, dq_shift1]) else { assert false; return }
+        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+        let .Ok(f2) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test3_hwrt_refit")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f2)
+        k.sent(9999u64); k.finished(9999u64)
+
+        // Check HWRT counters: 0 skin_to_blas_verts dispatches, 2 external BLAS updates (1 build + 1 refit)!
+        let (skin_disp, ext_upd, b_builds, b_refits) = (999u64, 0u64, 0u64, 0u64)
+        if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(m_chk) {
+            skin_disp = m_chk.skinned_characters[0u64].skin_dispatches
+            ext_upd = m_chk.skinned_characters[0u64].external_blas_updates
+            b_builds = m_chk.skinned_characters[0u64].blas_builds
+            b_refits = m_chk.skinned_characters[0u64].blas_refits
+            t.extras.w10.hwrt_tlas = .Some(move m_chk)
+        }
+        assert skin_disp == 0u64
+        assert ext_upd == 2u64
+        assert b_builds == 1u64 && b_refits == 1u64
+
+        // Verify Dawn native RT stats confirm 1 BLAS build + 1 BLAS refit!
+        let (kb, bb, rb, ib_stat) = (0u32, 0u32, 0u32, 0u32)
+        assert WgpuRaw.dawn_rt_stats(ctx, blas2_id, mut kb, mut bb, mut rb, mut ib_stat) == 0i32
+        assert kb == pe_gpu_abi.RES_BLAS && bb == 1u32 && rb == 1u32
+
+        // Trace real Metal HWRT rays after refit:
+        // - Ray 0 at old x=0 now MISSES!
+        // - Ray 1 at new DQ-twisted seam (x=4.0, y=0.0, z=0 -> -Z) HITS the volume-preserved radius=1.0
+        //   cylinder at z = -3.0 (t = 3.0) — proves HWRT read the exact DQ deformed seam!
+        let hits2: [PeRtRayHit; 2] = [pe_rt_empty_hit(); 2]
+        assert HwrtRaw.rt_trace_rays(ctx, tlas2_id, ray_rest, mut hits2) == 0i32
+        assert hits2[0u64].hit == 0u32
+        assert hits2[1u64].hit == 1u32 && hits2[1u64].instance_custom == actor_tag
+        assert std.f32.abs(hits2[1u64].t - 3.0f32) < 0.05f32
+
+        deformer.retire_all(mut k.dev)
+        k.release_buffer(.Geometry, vb)
+        k.release_buffer(.Geometry, ib)
+        w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test3")
+    }
+}
+
+test "W14-DEFORMER-4: Selective opt-in at 1,000-unit scale — 2 DQ heroes + 998 LBS crowd units on real Metal" {
+    provide { WgpuRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(0u32)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (160u32, 90u32)
+        let p = w14_base_picture(w, h, pe_math.vec3(0.0f32, 18.0f32, 14.0f32), pe_math.vec3(0.0f32, 0.0f32, -40.0f32))?
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+        let (vb, ib, rest_verts, _, _) = w14_mount_skinned_crowd(mut k, mut t, 1000u64, pe_math.Quat.identity(), pe_math.Vec3.zero())?
+        let deformer = pe_deformer.DeformerHost.new()
+
+        // Opt ONLY actors 0 and 1 into DQ skinning — the other 998 crowd units stay untouched on LBS!
+        let q180 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), pe_math.PI_F32)
+        let dq0 = pe_render.DualQuatGpu.identity()
+        let dq1 = pe_render.DualQuatGpu.from_quat_translation(q180, pe_math.Vec3.zero())
+        for hero in 0u64..2u64 {
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "unit_${hero}", actor: hero, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: rest_verts.len().to_u32(), joint_count: 2u32,
+                },
+                rest_verts.view_of(),
+            ) else { assert false; return }
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq0, dq1]) else { assert false; return }
+        }
+
+        assert deformer.allocated_bank_count() == 2u64
+        assert deformer.gpu_buffer_count() == 6u64
+        assert t.scene[0u64].living[0u64].motion_count() == 2u64
+        assert t.scene[0u64].living[0u64].replaced_skin_stream_count() == 2u32
+
+        let .Ok(act_n) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+        assert act_n == 2u64
+        let .Ok(f0) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test4_selective_1000")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f0)
+        k.sent(9999u64); k.finished(9999u64)
+
+        assert deformer.dispatch_count == 2u64
+        let streamed_rows = 0u64
+        let lbs_rows = 0u64
+        for ri in 0u64..t.scene[0u64].lists.instances.len() {
+            let row: view pe_render.ObjectRow = t.scene[0u64].lists.instances[ri]
+            if (row.refs[1u64] & pe_render.ROW_JOINT_MASK) != 0u32 {
+                if (row.refs[3u64] & 0x8000_0000u32) != 0u32 { streamed_rows += 1u64 } else { lbs_rows += 1u64 }
+            }
+        }
+        assert streamed_rows == 2u64
+        assert lbs_rows == 998u64
+
+        deformer.retire_all(mut k.dev)
+        k.release_buffer(.Geometry, vb)
+        k.release_buffer(.Geometry, ib)
+        w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test4")
+    }
+}
+
+/// Builds a pose-driven RBF elbow/shoulder corrective target affecting ONLY Ring 1 seam vertices
+/// (`16..32` out of 48) with radial outward bulge `bulge_m` and normal tilt `norm_tilt_y`.
+priv fn w14_build_elbow_rbf_target(
+    vcount: u32,
+    bulge_m: f32,
+    norm_tilt_y: f32,
+) -> pe_deformer.CorrectiveShapeTarget {
+    let half_pi = pe_math.PI_F32 * 0.5f32
+    let driver = pe_deformer.CorrectivePoseDriver.from_axis_angle(
+        1u32, pe_math.Vec3.unit_z(), half_pi, half_pi, 1.0f32,
+    ).with_kernel(.Smoothstep)
+    let sparse = Vec.with_capacity<pe_deformer.CorrectiveSparseDelta>(16u64)
+    let segs = 16u64
+    for s in 0u64..segs {
+        let ang = (s.to_f32() / segs.to_f32()) * pe_math.TAU_F32
+        let c = std.f32.cos(ang)
+        let sn = std.f32.sin(ang)
+        sparse.push(pe_deformer.CorrectiveSparseDelta {
+            vertex_idx: (16u64 + s).to_u32()
+            delta_pos: [bulge_m * c, 0.0f32, bulge_m * sn]
+            delta_normal: [0.0f32, norm_tilt_y, 0.0f32]
+        })
+    }
+    pe_deformer.CorrectiveShapeTarget.from_sparse(
+        "w14_elbow_bulge", vcount, [driver], sparse.view_of(), .Multiply, 1.0f32, 1.0f32,
+    )
+}
+
+test "W14-DEFORMER-5: GPU Pose-Driven RBF Corrective Shape + HWRT Shared BLAS on real Metal" {
+    provide { WgpuRaw, HwrtRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(FEAT_RAY_QUERY)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (160u32, 120u32)
+        let eye = pe_math.vec3(0.0f32, 0.4f32, 1.0f32)
+        let target = pe_math.vec3(0.0f32, 0.0f32, -4.0f32)
+        let half_pi = pe_math.PI_F32 * 0.5f32
+        let q90 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), half_pi)
+        let dq_id = pe_render.DualQuatGpu.identity()
+        let dq_90 = pe_render.DualQuatGpu.from_quat_translation(q90, pe_math.Vec3.zero())
+
+        // 5A. Capture DQ-only 90-degree bent reference framebuffer (0 corrective buffers/dispatches!)
+        let dq_only_90_pixels = Vec.new<u8>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w14_base_picture(w, h, eye, target)?
+            let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let (vb, ib, rest_verts, _, actor_tag) = w14_mount_skinned_crowd(mut k, mut t, 1u64, q90, pe_math.Vec3.zero())?
+            let deformer = pe_deformer.DeformerHost.new()
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: rest_verts.len().to_u32(),
+                    actor_tag, joint_count: 2u32,
+                },
+                rest_verts.view_of(),
+            ) else { assert false; return }
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_90]) else { assert false; return }
+            assert !deformer.has_corrective_programs() && !deformer.has_ml_programs()
+            assert deformer.corrective_gpu_buffer_count() == 0u64 && deformer.ml_gpu_buffer_count() == 0u64
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            let .Ok(f0) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test5_dq_only_90")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f0)
+            k.sent(9999u64); k.finished(9999u64)
+            assert deformer.dq_dispatch_count == 1u64 && deformer.corrective_dispatch_count == 0u64
+            dq_only_90_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1450u32, "w14_test5_dq90_cap")
+            deformer.retire_all(mut k.dev)
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test5_dq_only")
+        }
+
+        // 5B. Full DQ + Stage-2A RBF Corrective Shape + Shared HWRT BLAS Build/Refit on real Metal!
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w14_base_picture(w, h, eye, target)?
+            let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let (vb, ib, rest_verts, indices, actor_tag) = w14_mount_skinned_crowd(mut k, mut t, 1u64, q90, pe_math.Vec3.zero())?
+            assert actor_tag != 0u32
+            let vcount = rest_verts.len().to_u32()
+
+            let hwrt_rest = Vec.with_capacity<pe_render.HwrtRestVertexGpu>(rest_verts.len())
+            for vi in 0u64..rest_verts.len() {
+                let mv = rest_verts[vi]
+                hwrt_rest.push(pe_render.HwrtRestVertexGpu.new(
+                    pe_math.Vec3.from_array(mv.pos),
+                    pe_math.vec3(mv.normal[0u64].to_f32() / 127.0f32, mv.normal[1u64].to_f32() / 127.0f32, mv.normal[2u64].to_f32() / 127.0f32),
+                    mv.uv,
+                    [mv.joints[0u64].to_u32(), mv.joints[1u64].to_u32(), mv.joints[2u64].to_u32(), mv.joints[3u64].to_u32()],
+                    [mv.weights[0u64].to_f32() / 255.0f32, mv.weights[1u64].to_f32() / 255.0f32, mv.weights[2u64].to_f32() / 255.0f32, mv.weights[3u64].to_f32() / 255.0f32],
+                ))
+            }
+
+            let deformer = pe_deformer.DeformerHost.new()
+            let .Ok(slot) = deformer.opt_in_actor(
+                mut k, mut t,
+                pe_deformer.DeformerOptInDesc {
+                    entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                    first_vertex: 0u32, vertex_count: vcount,
+                    actor_tag, joint_count: 2u32,
+                },
+                rest_verts.view_of(),
+            ) else { assert false; return }
+
+            let rbf_target = w14_build_elbow_rbf_target(vcount, 0.65f32, 0.35f32)
+            let .Ok(()) = deformer.set_actor_corrective_shapes(mut k.dev, slot, [rbf_target], 1.0f32, 4.0f32) else { assert false; return }
+            assert deformer.has_corrective_programs() && !deformer.has_ml_programs()
+            assert deformer.actor_corrective_buffer_count(slot) == 3u64
+            assert deformer.actor_ml_buffer_count(slot) == 0u64
+
+            // Warmup frame 0 to prime scene_bvh_digest before attaching persistent HwrtTlasManager
+            t.extras.toggles.hwrt_tlas = true
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+            let .Ok(fw) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test5_warmup")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(fw)
+            k.sent(9999u64); k.finished(9999u64)
+
+            let mgr = pe_render.HwrtTlasManager.create(mut k, 16u32)?
+            let _ = mgr.add_skinned_character(mut k, pe_render.HwrtSkinnedDesc {
+                label: "w14_rbf_hero_hwrt"
+                custom_id: actor_tag
+                mask: pe_render.HWRT_MASK_SKINNED
+                joint_count: 2u32
+                world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.0f32, -4.0f32))
+            }, hwrt_rest.view_of(), indices.view_of())?
+            let blas_id = mgr.skinned_characters[0u64].blas.id
+            let tlas_id = mgr.tlas.id
+            if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(old_m) {
+                let re = pe_gpu_abi.CommandEncoder.new()
+                old_m.release(mut k, mut re)
+                let rf = k.submit(re)?
+                w14_send_checked(ctx, mut k.dev, "w14_test5_release_warmup_mgr")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                let _ = k.dev.complete_fence(rf)
+                k.sent(9999u64); k.finished(9999u64)
+            }
+            t.extras.w10.hwrt_tlas = .Some(move mgr)
+            t.extras.w10.hwrt_scene_digest = t.extras.w10.scene_bvh_digest
+
+            // Frame 1 (Rest pose = 0 deg bend): RBF weight == 0.0, output matches pure DQ bit-for-bit!
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_id]) else { assert false; return }
+            let w_rest = deformer.actor_corrective_weights(slot)
+            assert w_rest.len() == 1u64 && w_rest[0u64] == 0.0f32
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+            let .Ok(f1) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test5_rest_pose")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f1)
+            k.sent(9999u64); k.finished(9999u64)
+            assert deformer.corrective_dispatch_count == 0u64
+
+            let .Some((mot_buf1, first_v1, stride1)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+            let rb1 = w14_read_buffer_region(ctx, mut k, mot_buf1, first_v1 * stride1, vcount * stride1, 1451u32, "w14_test5_rest_rb")
+            let max_rest_err = 0.0f32
+            for vi in 0u64..rest_verts.len() {
+                let off = vi * 48u64
+                let gp = pe_math.vec3(w14_read_f32_le(rb1.view_of(), off), w14_read_f32_le(rb1.view_of(), off + 4u64), w14_read_f32_le(rb1.view_of(), off + 8u64))
+                let gn = pe_math.vec3(w14_read_f32_le(rb1.view_of(), off + 16u64), w14_read_f32_le(rb1.view_of(), off + 20u64), w14_read_f32_le(rb1.view_of(), off + 24u64))
+                let gt = pe_math.vec3(w14_read_f32_le(rb1.view_of(), off + 32u64), w14_read_f32_le(rb1.view_of(), off + 36u64), w14_read_f32_le(rb1.view_of(), off + 40u64))
+                let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+                let (rp, rn, rt) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_id])
+                let err = pe_math.f32_max(gp.distance(rp), pe_math.f32_max(gn.distance(rn), gt.distance(pe_math.vec3(rt.x, rt.y, rt.z))))
+                if err > max_rest_err { max_rest_err = err }
+            }
+            assert max_rest_err < 1.0e-5f32
+
+            // HWRT ray at (0.01, -0.05, 0) -> -Z hits rest cylinder front face at z = -3.00 (t ≈ 3.00)
+            let bulge_ray: [PeRtRayInput; 1] = [
+                pe_rt_ray([0.01f32, -0.05f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], 0xffu32, 0u32),
+            ]
+            let hits_rest: [PeRtRayHit; 1] = [pe_rt_empty_hit(); 1]
+            assert HwrtRaw.rt_trace_rays(ctx, tlas_id, bulge_ray, mut hits_rest) == 0i32
+            assert hits_rest[0u64].hit == 1u32 && hits_rest[0u64].instance_custom == actor_tag
+            assert std.f32.abs(hits_rest[0u64].t - 3.0f32) < 0.05f32
+
+            // Frame 2 (90 deg bend): RBF activates (w > 0.9), DQ -> Corrective runs in-place,
+            // framebuffer shifts vs DQ-only, AND HWRT BLAS refit hits the bulged surface directly!
+            let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot, [dq_id, dq_90]) else { assert false; return }
+            let w_bent = deformer.actor_corrective_weights(slot)
+            assert w_bent.len() == 1u64 && w_bent[0u64] > 0.9f32
+            let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+            let .Ok(f2) = t.next_deformed(
+                mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+                { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+                { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+            ) else { assert false; return }
+            w14_send_checked(ctx, mut k.dev, "w14_test5_bent_90_rbf")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            let _ = k.dev.complete_fence(f2)
+            k.sent(9999u64); k.finished(9999u64)
+            assert deformer.corrective_dispatch_count == 1u64 && deformer.ml_dispatch_count == 0u64
+
+            // Readback GPU motion_buffer() and verify exact parity vs CPU `DQ + Corrective` reference!
+            let ref_targets = [w14_build_elbow_rbf_target(vcount, 0.65f32, 0.35f32)]
+            let ref_weights = pe_deformer.evaluate_corrective_weights_cpu(ref_targets, [pe_math.Quat.identity(), q90])
+            assert std.f32.abs(ref_weights[0u64] - w_bent[0u64]) < 1.0e-6f32
+            let .Some((mot_buf2, first_v2, stride2)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+            let rb2 = w14_read_buffer_region(ctx, mut k, mot_buf2, first_v2 * stride2, vcount * stride2, 1452u32, "w14_test5_bent_rb")
+            let max_pos_err = 0.0f32
+            let max_nrm_err = 0.0f32
+            let max_tan_err = 0.0f32
+            let max_ortho_err = 0.0f32
+            let max_bulge_delta = 0.0f32
+            for vi in 0u64..rest_verts.len() {
+                let off = vi * 48u64
+                let gp = pe_math.vec3(w14_read_f32_le(rb2.view_of(), off), w14_read_f32_le(rb2.view_of(), off + 4u64), w14_read_f32_le(rb2.view_of(), off + 8u64))
+                let gw = w14_read_f32_le(rb2.view_of(), off + 12u64)
+                let gn = pe_math.vec3(w14_read_f32_le(rb2.view_of(), off + 16u64), w14_read_f32_le(rb2.view_of(), off + 20u64), w14_read_f32_le(rb2.view_of(), off + 24u64))
+                let gt = pe_math.vec3(w14_read_f32_le(rb2.view_of(), off + 32u64), w14_read_f32_le(rb2.view_of(), off + 36u64), w14_read_f32_le(rb2.view_of(), off + 40u64))
+                let gtw = w14_read_f32_le(rb2.view_of(), off + 44u64)
+                assert gw == 1.0f32
+                let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+                let (dp1, dn1, dt1) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_90])
+                let (rp, rn, rt) = pe_deformer.apply_corrective_cpu(dp1, dn1, dt1, vi, ref_targets, ref_weights.view_of(), 1.0f32, 4.0f32)
+                let pe = gp.distance(rp)
+                let ne = gn.distance(rn)
+                let te = gt.distance(pe_math.vec3(rt.x, rt.y, rt.z))
+                let oe = std.f32.abs(gn.dot(gt))
+                if pe > max_pos_err { max_pos_err = pe }
+                if ne > max_nrm_err { max_nrm_err = ne }
+                if te > max_tan_err { max_tan_err = te }
+                if oe > max_ortho_err { max_ortho_err = oe }
+                assert std.f32.abs(gtw - rt.w) < 1.0e-4f32
+                let bd = gp.distance(dp1)
+                if bd > max_bulge_delta { max_bulge_delta = bd }
+            }
+            assert max_pos_err < 1.0e-4f32 && max_nrm_err < 1.0e-4f32 && max_tan_err < 1.0e-4f32 && max_ortho_err < 1.0e-4f32
+            assert max_bulge_delta > 0.60f32
+
+            // Rendered framebuffer differs cleanly from DQ-only 90-deg capture!
+            let dq_corr_90_pixels = w14_capture_hdr_image(ctx, mut k, t.canvas.painted, w, h, 1453u32, "w14_test5_corr90_cap")
+            let (changed_px, max_px_d) = w14_count_diff_hdr(dq_only_90_pixels.view_of(), dq_corr_90_pixels.view_of(), 0.02f32)
+            assert changed_px > 50u64 && max_px_d > 0.05f32
+
+            // Verify HWRT shared BLAS: 0 skin_to_blas_verts dispatches, 1 build + 1 refit!
+            let (skin_disp, ext_upd, b_builds, b_refits) = (999u64, 0u64, 0u64, 0u64)
+            if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<pe_render.HwrtTlasManager>.None) is .Some(m_chk) {
+                skin_disp = m_chk.skinned_characters[0u64].skin_dispatches
+                ext_upd = m_chk.skinned_characters[0u64].external_blas_updates
+                b_builds = m_chk.skinned_characters[0u64].blas_builds
+                b_refits = m_chk.skinned_characters[0u64].blas_refits
+                t.extras.w10.hwrt_tlas = .Some(move m_chk)
+            }
+            assert skin_disp == 0u64 && ext_upd == 2u64 && b_builds == 1u64 && b_refits == 1u64
+            let (kb, bb, rb_cnt, ib_stat) = (0u32, 0u32, 0u32, 0u32)
+            assert WgpuRaw.dawn_rt_stats(ctx, blas_id, mut kb, mut bb, mut rb_cnt, mut ib_stat) == 0i32
+            assert kb == pe_gpu_abi.RES_BLAS && bb == 1u32 && rb_cnt == 1u32
+
+            // Trace live Metal HWRT ray onto the corrected bulge surface: shifts from t≈3.00 to t≈2.385!
+            let hits_bent: [PeRtRayHit; 1] = [pe_rt_empty_hit(); 1]
+            assert HwrtRaw.rt_trace_rays(ctx, tlas_id, bulge_ray, mut hits_bent) == 0i32
+            assert hits_bent[0u64].hit == 1u32 && hits_bent[0u64].instance_custom == actor_tag
+            assert hits_bent[0u64].t < hits_rest[0u64].t - 0.55f32
+            assert std.f32.abs(hits_bent[0u64].t - 2.385f32) < 0.05f32
+
+            deformer.retire_all(mut k.dev)
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test5_rbf")
+        }
+    }
+}
+
+test "W14-DEFORMER-6: GPU 32-Mode Basis ML Deformer + DQ + Corrective 3-Stage Chain + 1,000-Unit Selective Opt-In on real Metal" {
+    provide { WgpuRaw } {
+        let (ctx, feats, max_bl) = w14_open_ctx(0u32)
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (160u32, 90u32)
+        let p = w14_base_picture(w, h, pe_math.vec3(0.0f32, 18.0f32, 14.0f32), pe_math.vec3(0.0f32, 0.0f32, -40.0f32))?
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+        k.dev.features = feats
+        k.dev.max_bindless_textures = max_bl
+        let baseline = k.dev.leases.live_count()
+        let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+        let (vb, ib, rest_verts, _, _) = w14_mount_skinned_crowd(mut k, mut t, 1000u64, pe_math.Quat.identity(), pe_math.Vec3.zero())?
+        let vcount = rest_verts.len().to_u32()
+        let vcount64 = rest_verts.len()
+        let deformer = pe_deformer.DeformerHost.new()
+
+        let half_pi = pe_math.PI_F32 * 0.5f32
+        let q90 = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), half_pi)
+        let dq_id = pe_render.DualQuatGpu.identity()
+        let dq_90 = pe_render.DualQuatGpu.from_quat_translation(q90, pe_math.Vec3.zero())
+
+        // Opt-in Hero 0 (full 3-stage DQ -> Corrective -> 32-Mode ML Basis) & Hero 1 (DQ-only sibling);
+        // the other 998 crowd units stay untouched on default LBS (0 deformer buffers!).
+        let .Ok(slot0) = deformer.opt_in_actor(
+            mut k, mut t,
+            pe_deformer.DeformerOptInDesc {
+                entity_id: "unit_0", actor: 0u64, part: 0u64, piece: 0u64,
+                first_vertex: 0u32, vertex_count: vcount, joint_count: 2u32,
+            },
+            rest_verts.view_of(),
+        ) else { assert false; return }
+        let .Ok(slot1) = deformer.opt_in_actor(
+            mut k, mut t,
+            pe_deformer.DeformerOptInDesc {
+                entity_id: "unit_1", actor: 1u64, part: 0u64, piece: 0u64,
+                first_vertex: 0u32, vertex_count: vcount, joint_count: 2u32,
+            },
+            rest_verts.view_of(),
+        ) else { assert false; return }
+
+        // Attach Stage 2A (RBF Corrective) ONLY to Hero 0
+        let corr_target = w14_build_elbow_rbf_target(vcount, 0.40f32, 0.25f32)
+        let .Ok(()) = deformer.set_actor_corrective_shapes(mut k.dev, slot0, [corr_target], 1.0f32, 4.0f32) else { assert false; return }
+
+        // Attach Stage 2B (32-Mode GPU Basis ML Deformer) ONLY to Hero 0
+        let mode_count = 32u32
+        let modes64 = mode_count.to_u64()
+        let mean_deltas = Vec.with_capacity<pe_deformer.MlVertexDeltaGpu>(vcount64)
+        for vi in 0u64..vcount64 {
+            let phase = vi.to_f32() * 0.25f32
+            mean_deltas.push(pe_deformer.MlVertexDeltaGpu.new(
+                pe_math.vec3(0.015f32 * std.f32.cos(phase), 0.01f32, 0.015f32 * std.f32.sin(phase)),
+                pe_math.vec3(0.0f32, 0.05f32, 0.0f32),
+            ))
+        }
+        let basis_modes = Vec.filled<pe_deformer.MlVertexDeltaGpu>(modes64 * vcount64, pe_deformer.MlVertexDeltaGpu.zero())
+        for mk in 0u64..modes64 {
+            let scale = 0.12f32 + (mk % 4u64).to_f32() * 0.03f32
+            for vi in 0u64..vcount64 {
+                let a = (vi.to_f32() * 0.35f32) + (mk.to_f32() * 0.5f32)
+                basis_modes[mk * vcount64 + vi] = pe_deformer.MlVertexDeltaGpu.new(
+                    pe_math.vec3(scale * std.f32.sin(a), scale * 0.5f32 * std.f32.cos(a), scale * std.f32.cos(a)),
+                    pe_math.vec3(0.06f32 * std.f32.cos(a), 0.08f32 * std.f32.sin(a), 0.05f32 * std.f32.cos(a)),
+                )
+            }
+        }
+        let ml_strength = 1.25f32
+        let .Ok(()) = deformer.set_actor_ml_basis_model(
+            mut k.dev, slot0, mean_deltas.view_of(), basis_modes.view_of(), mode_count, ml_strength, 4.0f32,
+        ) else { assert false; return }
+
+        // Drive all 32 basis modes on GPU with ONLY a 128-byte uniform upload (0 per-frame CPU vertex loops!)
+        let ml_weights0 = Vec.filled<f32>(modes64, 0.0f32)
+        ml_weights0[0u64] = 1.4f32
+        ml_weights0[3u64] = -0.8f32
+        ml_weights0[15u64] = 0.9f32
+        ml_weights0[31u64] = 1.1f32
+        let .Ok(()) = deformer.set_actor_ml_basis_weights(mut k.dev, slot0, ml_weights0.view_of(), ml_strength) else { assert false; return }
+        assert deformer.actor_ml_weights_upload_bytes(slot0) == pe_deformer.ML_WEIGHTS_BYTES
+
+        // Upload DQ poses for BOTH heroes (Hero 0 also auto-evaluates its RBF corrective weight!)
+        let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot0, [dq_id, dq_90]) else { assert false; return }
+        let .Ok(()) = deformer.set_actor_dq_palette(mut k.dev, slot1, [dq_id, dq_90]) else { assert false; return }
+
+        // Verify strict pay-for-play buffer allocation across Hero 0, Hero 1 (DQ-only), and 998 LBS crowd units!
+        assert deformer.allocated_bank_count() == 2u64
+        assert deformer.actor_corrective_buffer_count(slot0) == 3u64
+        assert deformer.actor_ml_buffer_count(slot0) == 3u64
+        assert deformer.actor_gpu_buffer_count(slot0) == 9u64
+        assert deformer.actor_corrective_buffer_count(slot1) == 0u64
+        assert deformer.actor_ml_buffer_count(slot1) == 0u64
+        assert deformer.actor_gpu_buffer_count(slot1) == 3u64
+        assert deformer.corrective_gpu_buffer_count() == 3u64
+        assert deformer.ml_gpu_buffer_count() == 3u64
+        assert deformer.gpu_buffer_count() == 12u64
+        assert t.scene[0u64].living[0u64].motion_count() == 2u64
+        assert t.scene[0u64].living[0u64].replaced_skin_stream_count() == 2u32
+
+        // Frame 0: Dispatch DQ -> Corrective -> ML on Hero 0, DQ-only on Hero 1, LBS on 998 crowd units!
+        let .Ok(act_n) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], true) else { assert false; return }
+        assert act_n == 2u64
+        let .Ok(f0) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: true, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test6_3stage_1000")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f0)
+        k.sent(9999u64); k.finished(9999u64)
+
+        assert deformer.dq_dispatch_count == 2u64
+        assert deformer.corrective_dispatch_count == 1u64
+        assert deformer.ml_dispatch_count == 1u64
+        assert deformer.dispatch_count == 4u64
+
+        let streamed_rows = 0u64
+        let lbs_rows = 0u64
+        for ri in 0u64..t.scene[0u64].lists.instances.len() {
+            let row: view pe_render.ObjectRow = t.scene[0u64].lists.instances[ri]
+            if (row.refs[1u64] & pe_render.ROW_JOINT_MASK) != 0u32 {
+                if (row.refs[3u64] & 0x8000_0000u32) != 0u32 { streamed_rows += 1u64 } else { lbs_rows += 1u64 }
+            }
+        }
+        assert streamed_rows == 2u64 && lbs_rows == 998u64
+
+        // Readback Hero 0 (3-stage) & compare against exact CPU reference `DQ -> Corrective -> ML Basis`!
+        let ref_corrs = [w14_build_elbow_rbf_target(vcount, 0.40f32, 0.25f32)]
+        let ref_cw = pe_deformer.evaluate_corrective_weights_cpu(ref_corrs, [pe_math.Quat.identity(), q90])
+        let .Some((mb0, fv0, st0)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+        let rb_h0 = w14_read_buffer_region(ctx, mut k, mb0, fv0 * st0, vcount * st0, 1460u32, "w14_test6_hero0_rb")
+        let max_h0_pos_err = 0.0f32
+        let max_h0_nrm_err = 0.0f32
+        let max_h0_tan_err = 0.0f32
+        let max_h0_ortho = 0.0f32
+        let max_ml_contrib = 0.0f32
+        for vi in 0u64..vcount64 {
+            let off = vi * 48u64
+            let gp = pe_math.vec3(w14_read_f32_le(rb_h0.view_of(), off), w14_read_f32_le(rb_h0.view_of(), off + 4u64), w14_read_f32_le(rb_h0.view_of(), off + 8u64))
+            let gn = pe_math.vec3(w14_read_f32_le(rb_h0.view_of(), off + 16u64), w14_read_f32_le(rb_h0.view_of(), off + 20u64), w14_read_f32_le(rb_h0.view_of(), off + 24u64))
+            let gt = pe_math.vec3(w14_read_f32_le(rb_h0.view_of(), off + 32u64), w14_read_f32_le(rb_h0.view_of(), off + 36u64), w14_read_f32_le(rb_h0.view_of(), off + 40u64))
+            let gtw = w14_read_f32_le(rb_h0.view_of(), off + 44u64)
+            let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+            let (p1, n1, t1) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_90])
+            let (p2, n2, t2) = pe_deformer.apply_corrective_cpu(p1, n1, t1, vi, ref_corrs, ref_cw.view_of(), 1.0f32, 4.0f32)
+            let (p3, n3, t3) = pe_deformer.apply_ml_basis_cpu(
+                p2, n2, t2, vi, vcount64, mean_deltas.view_of(), basis_modes.view_of(),
+                ml_weights0.view_of(), modes64, ml_strength, 4.0f32,
+            )
+            let pe = gp.distance(p3)
+            let ne = gn.distance(n3)
+            let te = gt.distance(pe_math.vec3(t3.x, t3.y, t3.z))
+            let oe = std.f32.abs(gn.dot(gt))
+            if pe > max_h0_pos_err { max_h0_pos_err = pe }
+            if ne > max_h0_nrm_err { max_h0_nrm_err = ne }
+            if te > max_h0_tan_err { max_h0_tan_err = te }
+            if oe > max_h0_ortho { max_h0_ortho = oe }
+            assert std.f32.abs(gtw - t3.w) < 1.0e-4f32
+            let ml_d = p3.distance(p2)
+            if ml_d > max_ml_contrib { max_ml_contrib = ml_d }
+        }
+        assert max_h0_pos_err < 1.0e-4f32 && max_h0_nrm_err < 1.0e-4f32 && max_h0_tan_err < 1.0e-4f32 && max_h0_ortho < 1.0e-4f32
+        assert max_ml_contrib > 0.08f32
+
+        // Readback Hero 1 (DQ-only sibling) & confirm bit-tight pure DQ parity (unaffected by Hero 0's Stage-2)!
+        let .Some((mb1, fv1, st1)) = t.scene[0u64].living[0u64].motion_current_bank_view(1u64) else { assert false; return }
+        let rb_h1 = w14_read_buffer_region(ctx, mut k, mb1, fv1 * st1, vcount * st1, 1461u32, "w14_test6_hero1_rb")
+        let max_h1_err = 0.0f32
+        for vi in 0u64..vcount64 {
+            let off = vi * 48u64
+            let gp = pe_math.vec3(w14_read_f32_le(rb_h1.view_of(), off), w14_read_f32_le(rb_h1.view_of(), off + 4u64), w14_read_f32_le(rb_h1.view_of(), off + 8u64))
+            let gn = pe_math.vec3(w14_read_f32_le(rb_h1.view_of(), off + 16u64), w14_read_f32_le(rb_h1.view_of(), off + 20u64), w14_read_f32_le(rb_h1.view_of(), off + 24u64))
+            let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+            let (rp, rn, _) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_90])
+            let err = pe_math.f32_max(gp.distance(rp), gn.distance(rn))
+            if err > max_h1_err { max_h1_err = err }
+        }
+        assert max_h1_err < 1.0e-4f32
+
+        // Frame 1: Update ONLY the 128-byte ML weights on Hero 0 (0 CPU vertex loops!) and verify updated bank!
+        let ml_weights1 = Vec.filled<f32>(modes64, 0.0f32)
+        ml_weights1[1u64] = -1.6f32
+        ml_weights1[7u64] = 1.2f32
+        ml_weights1[24u64] = 0.75f32
+        let .Ok(()) = deformer.set_actor_ml_basis_weights(mut k.dev, slot0, ml_weights1.view_of(), 0.9f32) else { assert false; return }
+        assert deformer.actor_ml_weights_upload_bytes(slot0) == pe_deformer.ML_WEIGHTS_BYTES * 2u64
+        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+        let .Ok(f1) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test6_frame1_128b_update")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f1)
+        k.sent(9999u64); k.finished(9999u64)
+
+        let .Some((mb0_f1, fv0_f1, st0_f1)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+        assert fv0_f1 != fv0
+        let rb_h0_f1 = w14_read_buffer_region(ctx, mut k, mb0_f1, fv0_f1 * st0_f1, vcount * st0_f1, 1462u32, "w14_test6_hero0_f1_rb")
+        let max_f1_err = 0.0f32
+        for vi in 0u64..vcount64 {
+            let off = vi * 48u64
+            let gp = pe_math.vec3(w14_read_f32_le(rb_h0_f1.view_of(), off), w14_read_f32_le(rb_h0_f1.view_of(), off + 4u64), w14_read_f32_le(rb_h0_f1.view_of(), off + 8u64))
+            let gn = pe_math.vec3(w14_read_f32_le(rb_h0_f1.view_of(), off + 16u64), w14_read_f32_le(rb_h0_f1.view_of(), off + 20u64), w14_read_f32_le(rb_h0_f1.view_of(), off + 24u64))
+            let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+            let (p1, n1, t1) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_90])
+            let (p2, n2, t2) = pe_deformer.apply_corrective_cpu(p1, n1, t1, vi, ref_corrs, ref_cw.view_of(), 1.0f32, 4.0f32)
+            let (p3, n3, _) = pe_deformer.apply_ml_basis_cpu(
+                p2, n2, t2, vi, vcount64, mean_deltas.view_of(), basis_modes.view_of(),
+                ml_weights1.view_of(), modes64, 0.9f32, 4.0f32,
+            )
+            let err = pe_math.f32_max(gp.distance(p3), gn.distance(n3))
+            if err > max_f1_err { max_f1_err = err }
+        }
+        assert max_f1_err < 1.0e-4f32
+
+        // Frame 2: Switch Hero 0 to Mode 0 (`set_actor_ml_deltas`) with pre-evaluated neural deltas
+        // and verify exact 3-stage CPU-vs-GPU parity + NaN/strength clamp safety!
+        let direct_deltas = Vec.with_capacity<pe_deformer.MlVertexDeltaGpu>(vcount64)
+        for vi in 0u64..vcount64 {
+            let a = vi.to_f32() * 0.4f32
+            direct_deltas.push(pe_deformer.MlVertexDeltaGpu.new(
+                pe_math.vec3(0.07f32 * std.f32.cos(a), 0.04f32 * std.f32.sin(a), 0.09f32 * std.f32.sin(a)),
+                pe_math.vec3(0.05f32, 0.12f32 * std.f32.cos(a), 0.05f32),
+            ))
+        }
+        // Strength 6.5 clamps cleanly to 4.0 on BOTH CPU and GPU!
+        let .Ok(()) = deformer.set_actor_ml_deltas(mut k.dev, slot0, direct_deltas.view_of(), 6.5f32, 4.0f32) else { assert false; return }
+        assert deformer.actor_ml_buffer_count(slot0) == 2u64
+        let .Ok(_) = deformer.prepare_frame(mut k, mut t.scene[0u64].living[0u64], false) else { assert false; return }
+        let .Ok(f2) = t.next_deformed(
+            mut k, p, pe_render.Onset { cut: false, jitter: false, read: false },
+            { _s: pe_plugin.RenderStage, _c: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut liv: pe_render.LivingModels, mut kp: pe_render.Keeper => deformer.enqueue_vertex_jobs(mut liv, mut kp) },
+        ) else { assert false; return }
+        w14_send_checked(ctx, mut k.dev, "w14_test6_frame2_direct_deltas")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let _ = k.dev.complete_fence(f2)
+        k.sent(9999u64); k.finished(9999u64)
+
+        let .Some((mb0_f2, fv0_f2, st0_f2)) = t.scene[0u64].living[0u64].motion_current_bank_view(0u64) else { assert false; return }
+        let rb_h0_f2 = w14_read_buffer_region(ctx, mut k, mb0_f2, fv0_f2 * st0_f2, vcount * st0_f2, 1463u32, "w14_test6_hero0_f2_rb")
+        let max_f2_err = 0.0f32
+        for vi in 0u64..vcount64 {
+            let off = vi * 48u64
+            let gp = pe_math.vec3(w14_read_f32_le(rb_h0_f2.view_of(), off), w14_read_f32_le(rb_h0_f2.view_of(), off + 4u64), w14_read_f32_le(rb_h0_f2.view_of(), off + 8u64))
+            let gn = pe_math.vec3(w14_read_f32_le(rb_h0_f2.view_of(), off + 16u64), w14_read_f32_le(rb_h0_f2.view_of(), off + 20u64), w14_read_f32_le(rb_h0_f2.view_of(), off + 24u64))
+            let gt = pe_math.vec3(w14_read_f32_le(rb_h0_f2.view_of(), off + 32u64), w14_read_f32_le(rb_h0_f2.view_of(), off + 36u64), w14_read_f32_le(rb_h0_f2.view_of(), off + 40u64))
+            let rest_gpu = pe_deformer.DeformerRestVertexGpu.from_model_vertex(rest_verts[vi])
+            let (p1, n1, t1) = pe_deformer.dq_deform_vertex_cpu(rest_gpu, [dq_id, dq_90])
+            let (p2, n2, t2) = pe_deformer.apply_corrective_cpu(p1, n1, t1, vi, ref_corrs, ref_cw.view_of(), 1.0f32, 4.0f32)
+            let (p3, n3, t3) = pe_deformer.apply_ml_direct_cpu(p2, n2, t2, direct_deltas[vi], 6.5f32, 4.0f32)
+            let err = pe_math.f32_max(gp.distance(p3), pe_math.f32_max(gn.distance(n3), gt.distance(pe_math.vec3(t3.x, t3.y, t3.z))))
+            if err > max_f2_err { max_f2_err = err }
+            assert std.f32.abs(gn.dot(gt)) < 1.0e-4f32
+        }
+        assert max_f2_err < 1.0e-4f32
+
+        deformer.retire_all(mut k.dev)
+        k.release_buffer(.Geometry, vb)
+        k.release_buffer(.Geometry, ib)
+        w14_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w14_test6")
+    }
+}

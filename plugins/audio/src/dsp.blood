@@ -10,23 +10,8 @@
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_audio
 
-pub const DSP_FS: f64 = 48_000.0
+pub const DSP_FS: f64 = pe_plugin.AUDIO_DSP_FS
 pub const INV_SQRT8: f32 = 0.70710678118654752440f32 * 0.5f32
-
-@derive(Copy, Eq, Show)
-pub enum FilterKind {
-    Lowpass
-    Highpass
-    Bandpass
-    Notch
-}
-
-@derive(Copy, Eq, Show)
-pub enum EqKind {
-    Peak
-    LowShelf
-    HighShelf
-}
 
 /// Linear amplitude gain from dB (`libm::exp2f(db / 6.0206)`, exact match to `dsp.rs::gain`).
 @deterministic @inline
@@ -99,107 +84,8 @@ pub fn dsp_normalize(mut data: [[f32; 2]], target: f32) {
     }
 }
 
-/// Direct Form II Transposed stereo biquad filter with `f64` history (`a0 = 1`).
-@derive(Eq, Show)
-pub struct Biquad {
-    pub b: [f64; 3]
-    pub a: [f64; 2]
-    pub z0: [f64; 2]
-    pub z1: [f64; 2]
-}
-
-@deterministic
-pub fn Biquad.new(b: [f64; 3], a: [f64; 2]) -> Biquad {
-    Biquad { b, a, z0: [0.0, 0.0], z1: [0.0, 0.0] }
-}
-
-@deterministic
-priv fn Biquad.normalized(b: [f64; 3], a: [f64; 3]) -> Biquad {
-    Biquad.new(
-        [b[0u64] / a[0u64], b[1u64] / a[0u64], b[2u64] / a[0u64]],
-        [a[1u64] / a[0u64], a[2u64] / a[0u64]],
-    )
-}
-
-@deterministic
-priv fn biquad_shape(hz: f32, q: f32) -> (f64, f64) {
-    let (s, c) = pe_math.libm_sin_cos(pe_math.TAU_F64 * hz.to_f64() / DSP_FS)
-    (s / (2.0 * q.to_f64()), c)
-}
-
-@deterministic
-pub fn Biquad.filter(kind: FilterKind, hz: f32, q: f32) -> Biquad {
-    let (a, c) = biquad_shape(hz, q)
-    let b: [f64; 3] = match kind {
-        .Lowpass => [(1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5]
-        .Highpass => [(1.0 + c) * 0.5, -1.0 - c, (1.0 + c) * 0.5]
-        .Bandpass => [a, 0.0, -a]
-        .Notch => [1.0, -2.0 * c, 1.0]
-    }
-    Biquad.normalized(b, [1.0 + a, -2.0 * c, 1.0 - a])
-}
-
-@deterministic
-pub fn Biquad.equalizer(kind: EqKind, hz: f32, q: f32, db: f32) -> Biquad {
-    let (a, c) = biquad_shape(hz, q)
-    let g = pe_math.libm_pow(10.0, db.to_f64() / 40.0)
-    let h = g + 1.0
-    let l = g - 1.0
-    let d = 2.0 * std.f64.sqrt(g) * a
-    match kind {
-        .Peak => Biquad.normalized(
-            [1.0 + a * g, -2.0 * c, 1.0 - a * g],
-            [1.0 + a / g, -2.0 * c, 1.0 - a / g],
-        )
-        .LowShelf => Biquad.normalized(
-            [g * (h - l * c + d), 2.0 * g * (l - h * c), g * (h - l * c - d)],
-            [h + l * c + d, -2.0 * (l + h * c), h + l * c - d],
-        )
-        .HighShelf => Biquad.normalized(
-            [g * (h + l * c + d), -2.0 * g * (l + h * c), g * (h + l * c - d)],
-            [h - l * c + d, 2.0 * (l - h * c), h - l * c - d],
-        )
-    }
-}
-
-@deterministic @inline
-pub fn Biquad.tick(mut bq: Biquad, frame: [f64; 2]) -> [f64; 2] {
-    let x0 = frame[0u64]
-    let y0 = bq.b[0u64] * x0 + bq.z0[0u64]
-    bq.z0[0u64] = bq.b[1u64] * x0 - bq.a[0u64] * y0 + bq.z1[0u64]
-    bq.z1[0u64] = bq.b[2u64] * x0 - bq.a[1u64] * y0
-
-    let x1 = frame[1u64]
-    let y1 = bq.b[0u64] * x1 + bq.z0[1u64]
-    bq.z0[1u64] = bq.b[1u64] * x1 - bq.a[0u64] * y1 + bq.z1[1u64]
-    bq.z1[1u64] = bq.b[2u64] * x1 - bq.a[1u64] * y1
-    [y0, y1]
-}
-
-@deterministic @overflow(wrap)
-pub fn Biquad.apply(mut bq: Biquad, mut data: [[f32; 2]]) {
-    let b0 = bq.b[0u64]; let b1 = bq.b[1u64]; let b2 = bq.b[2u64]
-    let a0 = bq.a[0u64]; let a1 = bq.a[1u64]
-    let z00 = bq.z0[0u64]; let z01 = bq.z0[1u64]
-    let z10 = bq.z1[0u64]; let z11 = bq.z1[1u64]
-    let n = data.len()
-    for i in 0u64..n {
-        let cur = data[i]
-        let x0 = cur[0u64].to_f64()
-        let y0 = b0 * x0 + z00
-        z00 = b1 * x0 - a0 * y0 + z10
-        z10 = b2 * x0 - a1 * y0
-
-        let x1 = cur[1u64].to_f64()
-        let y1 = b0 * x1 + z01
-        z01 = b1 * x1 - a0 * y1 + z11
-        z11 = b2 * x1 - a1 * y1
-
-        data[i] = [y0.to_f32(), y1.to_f32()]
-    }
-    bq.z0 = [z00, z01]
-    bq.z1 = [z10, z11]
-}
+// `FilterKind`, `EqKind`, and `Biquad` (including `new`, `filter`, `equalizer`, `tick`, `apply`)
+// live in `pe_plugin` (`packages/pe-plugin/src/audio_types.blood`) and are re-exported above.
 
 @deterministic
 priv fn compress_smooth(ms: f32) -> f32 {

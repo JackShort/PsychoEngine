@@ -11,6 +11,7 @@ import {
   QUALITY_MODES,
   ANTI_ALIASING_MODES,
   displayPreferences,
+  startupPreferences,
   deviceProfile,sceneSize,
   shadowCacheBudget,
 } from '../../web/resolution.mjs'
@@ -34,6 +35,7 @@ function makeHost(saved = new Map(), resizeAtConnection = null) {
     QUALITY_MODES,
     ANTI_ALIASING_MODES,
     displayPreferences,
+    startupPreferences,
     deviceProfile,sceneSize,
     shadowCacheBudget,
     phone: () => false,
@@ -55,6 +57,7 @@ function makeHost(saved = new Map(), resizeAtConnection = null) {
     settings: { scale: 1 },
     presented: [],
     getComputedStyle: () => ({}),
+    document: { querySelector: () => null },
     byId() {},
     sample: (items, msg) => items.push(msg),
     errors: [],

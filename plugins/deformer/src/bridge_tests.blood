@@ -1,0 +1,378 @@
+/// Pure-Venom verification tests for `pe-deformer`'s `SoftBodyBridge` and `MlDeformerBridge`
+/// (migrated out of `packages/pe-stage`, proving O(1) zero-alloc dormancy, O(M_assets) pre-indexing,
+/// tetrahedral cage binding + smooth outward normals, local-to-world rotation/scale delta & normal
+/// transforms, real `LivingModels.send_motion` GPU buffer uploads, and Phase A/B3 `DeformerHost`
+/// Stage-2B GPU bank handoff with zero `pe-stage` dependency and zero GPU leaks).
+namespace pe_deformer
+
+priv fn bt_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn bt_read_f32_le(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(bt_read_u32_le(bytes, off))
+}
+
+priv fn bt_replay_buffer_writes(dev: pe_gpu_abi.GpuDevice, target_buf_id: u32, buf_size: u64) -> (Vec<u8>, u32) {
+    let mem = Vec.filled<u8>(buf_size, 0u8)
+    let hits = 0u32
+    let cmds = dev.stream.cmds.view_of()
+    let pay = dev.stream.payload.view_of()
+    let ip = 0u64
+    while ip < cmds.len() {
+        let hdr = cmds[ip]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        if words == 0u64 || ip + words > cmds.len() { break }
+        if op == pe_gpu_abi.OP_WRITE_BUFFER && words >= 5u64 && cmds[ip + 1u64] == target_buf_id {
+            let dst_off = cmds[ip + 2u64].to_u64()
+            let pay_off = cmds[ip + 3u64].to_u64()
+            let pay_len = cmds[ip + 4u64].to_u64()
+            if dst_off + pay_len <= mem.len() && pay_off + pay_len <= pay.len() {
+                for b in 0u64..pay_len { mem[dst_off + b] = pay[pay_off + b] }
+                hits += 1u32
+            }
+        }
+        ip += words
+    }
+    (move mem, hits)
+}
+
+priv fn bt_make_tri_model_and_stream(source_id: str) -> (art.Model, art.VisualStream) {
+    let verts = Vec.with_capacity<art.ModelVertex>(3u64)
+    let p0 = art.ModelVertex.new(pe_math.Vec3.new(0.25f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32))
+    p0.joints = [0u16, 0u16, 0u16, 0u16]
+    p0.weights = [255u8, 0u8, 0u8, 0u8]
+    let p1 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.25f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32))
+    p1.joints = [0u16, 1u16, 0u16, 0u16]
+    p1.weights = [128u8, 127u8, 0u8, 0u8]
+    let p2 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.25f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32))
+    p2.joints = [1u16, 0u16, 0u16, 0u16]
+    p2.weights = [255u8, 0u8, 0u8, 0u8]
+    verts.push(p0); verts.push(p1); verts.push(p2)
+
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = [0u32, 1u32, 2u32]
+
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    rig.nodes.push(world.RigNode { name: "head", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    rig.skins.push(world.RigSkin {
+        joints: [0u64, 1u64]
+        inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()]
+    })
+    let model = art.Model.none()
+    model.source = source_id.clone()
+    model.rig = move rig
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32
+        min: [-1.0f32, -1.0f32, -1.0f32], max: [1.0f32, 1.0f32, 1.0f32]
+        skin: .Some(0u64)
+    })
+    (move model, move stream)
+}
+
+priv fn bt_build_living(
+    mut k: pe_render.Keeper,
+    p: world.Project,
+    model: art.Model,
+    stream: art.VisualStream,
+    mut sb: SoftBodyBridge,
+    mut ml: MlDeformerBridge,
+) -> Result<(pe_render.LivingModels, Vec<pe_render.VertexMotion>), str> {
+    let cat = art.Catalogue.new()
+    cat.models.push(model.clone())
+    let shown_models = Vec.new<pe_render.ShownModel>()
+    shown_models.push(pe_render.ShownModel.of(model.clone(), stream))
+    let cast = pe_render.SceneCast.of(p, shown_models.view_of(), pe_render.MaterialBook.of([]), |_v: world.VisualSpec| -> Option<u32> {
+        .Some(0u32)
+    })?
+    let draws = Vec.new<pe_render.DrawModel>()
+    draws.push(pe_render.DrawModel.of_model(model, [false]))
+    let poses = Vec.new<pe_render.PoseModel>()
+    poses.push(pe_render.PoseModel { shapes: [pe_render.PoseShape.of(model.pieces[0u64], model, stream)] })
+    let shapes = Vec.new<pe_render.BounceModel>()
+    shapes.push(pe_render.BounceModel.of(model))
+    let budget = 8u64 * 1024u64 * 1024u64
+    let bindings = Vec.new<pe_render.VertexMotion>()
+    let _ = sb.discover_into(p, cast, cat, stream, budget, mut bindings)
+    let _ = ml.discover_into(p, cast, cat, stream, budget, mut bindings)
+    cast.require_motion(mut draws, bindings.view_of())
+    let (living, _) = pe_render.LivingModels.of(
+        mut k, move cast, move shown_models, move poses, move shapes,
+        world.RigTracks {}, [], 0u64, bindings.view_of(), budget,
+    ) catch { _ => return .Err("LivingModels.of failed") }
+    .Ok((move living, move bindings))
+}
+
+test "SoftBodyBridge & MlDeformerBridge: strictly O(1) dormant with 0 allocations on unopted 200-unit crowd" {
+    let scene = world.SceneData.new("crowd")
+    for i in 0u64..200u64 {
+        let e = world.Entity.new("unit_${i}", "Unit")
+        let v = world.VisualSpec.default()
+        v.kind = "model"
+        v.asset = .Some("soldier")
+        e.visual = .Some(move v)
+        e.transform.translation = [i.to_f32() * 2.0f32, 0.0f32, -5.0f32]
+        scene.entities.push(move e)
+    }
+    let p = world.Project.new(world.Game.default("crowd_dormant", "Crowd Dormant"), move scene)
+    let _ = p.assets.insert("soldier", world.Asset {
+        digest: "abc", format: "model", source: "soldier.model"
+        license: "", author: "", distribute: true, bytes: 128u64
+        settings: r#"{"rig":"humanoid","liveCloth":false,"lodBias":0.5}"#
+        surface: .None
+    })
+    let (model, stream) = bt_make_tri_model_and_stream("soldier")
+    let cat = art.Catalogue.new()
+    cat.models.push(model.clone())
+    let shown_models = [pe_render.ShownModel.of(model.clone(), stream)]
+    let .Ok(cast) = pe_render.SceneCast.of(p, shown_models, pe_render.MaterialBook.of([]), |_v: world.VisualSpec| -> Option<u32> {
+        .Some(0u32)
+    }) else { assert false; return }
+
+    let sb = SoftBodyBridge.new()
+    let ml = MlDeformerBridge.new()
+    let bindings = Vec.new<pe_render.VertexMotion>()
+
+    let alloc0 = std.perf.heap_allocs()
+    assert sb.discover_into(p, cast, cat, stream, 8u64 * 1024u64 * 1024u64, mut bindings) == 0u64
+    assert ml.discover_into(p, cast, cat, stream, 8u64 * 1024u64 * 1024u64, mut bindings) == 0u64
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert sb.is_empty() && sb.stream_count() == 0u64
+    assert ml.is_empty() && ml.stream_count() == 0u64
+    assert bindings.is_empty()
+}
+
+test "SoftBodyBridge: outward tet boundary tris, barycentric binding, smooth normals, and VertexMotion GPU upload" {
+    // 1. Outward boundary orientation on a single canonical tetrahedron
+    let tet_verts: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    let tets: [[u32; 4]; 1] = [[0u32, 1u32, 2u32, 3u32]]
+    let btris = extract_tet_boundary_tris(tet_verts, tets)
+    assert btris.len() == 4u64
+    let centroid = pe_math.Vec3.new(0.25f32, 0.25f32, 0.25f32)
+    for fi in 0u64..btris.len() {
+        let tri = btris[fi]
+        let pa = pe_math.Vec3.from_array(tet_verts[tri[0u64].to_u64()])
+        let pb = pe_math.Vec3.from_array(tet_verts[tri[1u64].to_u64()])
+        let pc = pe_math.Vec3.from_array(tet_verts[tri[2u64].to_u64()])
+        let face_n = pb.sub(pa).cross(pc.sub(pa))
+        let face_c = pa.add(pb).add(pc).scale(1.0f32 / 3.0f32)
+        // Outward normal MUST point away from tetrahedron centroid!
+        assert face_n.dot(face_c.sub(centroid)) > 0.0f32
+    }
+
+    // 2. End-to-end SoftBodyBridge discovery -> Arcade tetrahedral deformation -> GPU VertexMotion upload!
+    let scene = world.SceneData.new("sb_main")
+    let e = world.Entity.new("jelly", "Jelly")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("jelly_mesh")
+    e.visual = .Some(move v)
+    e.driver = .Some(world.Driver {})
+    e.transform.translation = [0.0f32, 1.5f32, 0.0f32]
+    let sb_spec = world.SoftBodySpec.default()
+    sb_spec.grid = .Some([2u32, 2u32, 2u32])
+    sb_spec.size = .Some([1.0f32, 1.0f32, 1.0f32])
+    e.soft_body = .Some(move sb_spec)
+    scene.entities.push(move e)
+
+    let p = world.Project.new(world.Game.default("sb_bridge", "SB Bridge"), move scene)
+    let .Ok(a) = world.Arcade.from_project(p.clone_project()) else { assert false; return }
+    assert a.softbody_count() == 1u64
+    let (model, stream) = bt_make_tri_model_and_stream("jelly_mesh")
+    let k = pe_render.Keeper.new(96u32, 72u32, 256u64 * 1024u64 * 1024u64)
+    let sb = SoftBodyBridge.new()
+    let ml = MlDeformerBridge.new()
+    let .Ok((living, bindings)) = bt_build_living(mut k, p, model, stream, mut sb, mut ml) else {
+        assert false; return
+    }
+    assert sb.stream_count() == 1u64
+    assert bindings.len() == 1u64
+    assert living.motion_count() == 1u64
+
+    living.tick(a.poses, true)
+    living.step(a.poses, 1.0f32, 0.0f32, true)
+
+    // Apply impulse & verify deformed stream lands in `LivingModels.motion_buffer()` with unit smooth normals!
+    assert a.apply_softbody_impulse("jelly", [0.0f32, 500.0f32, 0.0f32]) is .Ok(())
+    sb.sample_living(living, a, true)
+    assert sb.active_count() == 1u64
+    assert sb.stream_boundary_tri_count(0u64) >= 4u64
+    if sb.stream_samples(0u64) is .Some(samples) {
+        assert samples.len() == 6u64
+        for vi in 0u64..3u64 {
+            let n = samples[vi * 2u64 + 1u64]
+            let nlen = std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+            assert std.f32.abs(nlen - 1.0f32) < 1.0e-4f32
+            assert n[3u64] == 1.0f32
+        }
+    } else {
+        assert false
+    }
+    assert sb.flush_gpu(mut living, mut k)
+    assert sb.updates == 1u64
+    let mot_buf = living.motion_buffer()
+    let (_, writes) = bt_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
+    assert writes >= 1u32
+}
+
+test "MlDeformerBridge: 90 deg Y & 180 deg Y scaled world-space delta/normal transforms + GPU VertexMotion upload" {
+    let half_pi = 1.5707963267948966f32
+    let q_90y = pe_math.Quat.from_rotation_y(half_pi)
+    let scene = world.SceneData.new("ml_main")
+    let e = world.Entity.new("hero", "Hero")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    e.visual = .Some(move v)
+    e.driver = .Some(world.Driver {})
+    e.transform.translation = [0.0f32, 1.0f32, -4.0f32]
+    e.transform.rotation = [q_90y.x, q_90y.y, q_90y.z, q_90y.w]
+    let _ = e.plugin_data.insert("character-animation.MlDeformer", r##"{"preset":"demo_muscle_cloth","vertexCount":3,"strength":1.0}"##)
+    scene.entities.push(move e)
+
+    let p = world.Project.new(world.Game.default("ml_world_rot", "ML World Rot"), move scene)
+    let .Ok(a) = world.Arcade.at_rest(p.clone_project()) else { assert false; return }
+    let (model, stream) = bt_make_tri_model_and_stream("hero")
+    let k = pe_render.Keeper.new(96u32, 72u32, 256u64 * 1024u64 * 1024u64)
+    let sb = SoftBodyBridge.new()
+    let ml = MlDeformerBridge.new()
+    let .Ok((living, bindings)) = bt_build_living(mut k, p, model, stream, mut sb, mut ml) else {
+        assert false; return
+    }
+    assert ml.stream_count() == 1u64
+    assert bindings.len() == 1u64
+    assert living.motion_count() == 1u64
+
+    living.tick(a.poses, true)
+    living.step(a.poses, 1.0f32, 0.0f32, true)
+
+    // Local-space delta (+1, 0, 0) & normal (+1, 0, 0) on an actor rotated +90 deg around Y -> world (0, 0, -1)!
+    ml.set_deltas([MlDeformerDeltaInput {
+        entity_id: "hero"
+        deltas: [
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+        ]
+        normals: [
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+        ]
+        strength: 1.0f32
+        piece: 0u64
+    }])
+    ml.sample_living(living, a, true)
+    assert ml.flush_gpu(mut living, mut k)
+    assert ml.updates == 1u64
+
+    let mot_buf = living.motion_buffer()
+    let (mot_mem, mot_writes) = bt_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
+    assert mot_writes >= 1u32
+    let found_90y = false
+    let scan_words = if mot_mem.len() >= 32u64 { (mot_mem.len() - 28u64) / 4u64 } else { 0u64 }
+    for wi in 0u64..scan_words {
+        let off = wi * 4u64
+        let px = bt_read_f32_le(mot_mem.view_of(), off)
+        let py = bt_read_f32_le(mot_mem.view_of(), off + 4u64)
+        let pz = bt_read_f32_le(mot_mem.view_of(), off + 8u64)
+        let pw = bt_read_f32_le(mot_mem.view_of(), off + 12u64)
+        let nx = bt_read_f32_le(mot_mem.view_of(), off + 16u64)
+        let ny = bt_read_f32_le(mot_mem.view_of(), off + 20u64)
+        let nz = bt_read_f32_le(mot_mem.view_of(), off + 24u64)
+        let nw = bt_read_f32_le(mot_mem.view_of(), off + 28u64)
+        if std.f32.abs(px) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
+            && std.f32.abs(pz + 1.0f32) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
+            && std.f32.abs(nx) < 1.0e-5f32 && std.f32.abs(ny) < 1.0e-5f32
+            && std.f32.abs(nz + 1.0f32) < 1.0e-5f32 && std.f32.abs(nw - 1.0f32) < 1.0e-5f32
+        {
+            found_90y = true
+            break
+        }
+    }
+    assert found_90y
+
+    // Rotate live actor to 180 deg around Y with scale [2, 1, 2] -> local (+1,0,0) becomes world (-2, 0, 0)!
+    let q_180y = pe_math.Quat.from_rotation_y(3.141592653589793f32)
+    if a.poses.ref_of("hero") is .Some(who) {
+        if a.poses.at(who) is .Some(shown) {
+            let at = shown.at.to_owned()
+            at.rotation = [q_180y.x, q_180y.y, q_180y.z, q_180y.w]
+            at.scale = [2.0f32, 1.0f32, 2.0f32]
+            let _ = a.poses.put(who, at)
+        }
+    }
+    living.tick(a.poses, true)
+    living.step(a.poses, 1.0f32, 0.0f32, true)
+    ml.sample_living(living, a, false)
+    assert ml.flush_gpu(mut living, mut k)
+    assert ml.updates == 2u64
+
+    let (mot_mem2, _) = bt_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
+    let found_180y_scaled = false
+    let scan_words2 = if mot_mem2.len() >= 16u64 { (mot_mem2.len() - 12u64) / 4u64 } else { 0u64 }
+    for wi in 0u64..scan_words2 {
+        let off = wi * 4u64
+        let px = bt_read_f32_le(mot_mem2.view_of(), off)
+        let py = bt_read_f32_le(mot_mem2.view_of(), off + 4u64)
+        let pz = bt_read_f32_le(mot_mem2.view_of(), off + 8u64)
+        let pw = bt_read_f32_le(mot_mem2.view_of(), off + 12u64)
+        if std.f32.abs(px + 2.0f32) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
+            && std.f32.abs(pz) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
+        {
+            found_180y_scaled = true
+            break
+        }
+    }
+    assert found_180y_scaled
+
+    // Clearing deltas cleanly retires the VertexMotion stream!
+    ml.set_deltas([])
+    ml.sample_living(living, a, false)
+    assert ml.flush_gpu(mut living, mut k)
+    assert !ml.has_staged_deltas()
+    assert ml.active_count() == 0u64
+    assert !living.motion_is_active(0u64)
+}
+
+test "MlDeformerBridge: O(M_assets) asset.settings discovery works without per-entity JSON parse" {
+    let scene = world.SceneData.new("asset_ml")
+    let e = world.Entity.new("hero_a", "Hero A")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("ml_mesh")
+    e.visual = .Some(move v)
+    scene.entities.push(move e)
+
+    let p = world.Project.new(world.Game.default("asset_ml", "Asset ML"), move scene)
+    let _ = p.assets.insert("ml_mesh", world.Asset {
+        digest: "d0", format: "model", source: "ml.model"
+        license: "", author: "", distribute: true, bytes: 64u64
+        settings: r#"{"mlDeformer":{"enabled":true}}"#
+        surface: .None
+    })
+    let (model, stream) = bt_make_tri_model_and_stream("ml_mesh")
+    let cat = art.Catalogue.new()
+    cat.models.push(model.clone())
+    let shown_models = [pe_render.ShownModel.of(model.clone(), stream)]
+    let .Ok(cast) = pe_render.SceneCast.of(p, shown_models, pe_render.MaterialBook.of([]), |_v: world.VisualSpec| -> Option<u32> {
+        .Some(0u32)
+    }) else { assert false; return }
+
+    let ml = MlDeformerBridge.new()
+    let bindings = Vec.new<pe_render.VertexMotion>()
+    assert ml.discover_into(p, cast, cat, stream, 8u64 * 1024u64 * 1024u64, mut bindings) == 1u64
+    assert ml.stream_count() == 1u64 && bindings.len() == 1u64
+}

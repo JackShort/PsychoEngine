@@ -302,3 +302,67 @@ pub fn PackPin.fault(p: PackPin, name: str, data: [u8]) -> Option<str> {
     if !p.sound || pe_codec.sha256_bytes(data) != p.sha256 { return .Some("Content has changed • ${name}") }
     .None
 }
+
+/// The file of a page, `prefix` being that of the level.
+pub fn SceneManifest.page_file(m: SceneManifest, prefix: str, id: u32) -> Option<str> {
+    let at = m.page_at(id)?
+    .Some("${prefix}scenery/${m.pages[at].name}.mesh")
+}
+
+/// Reads and checks a file of the list.
+pub fn PackManifest.load(m: PackManifest, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
+    let .Some(pin) = m.pin(name) else { fail .InvalidData("Missing file in this build • ${name}") }
+    match pack_file(name, m.source(name, pin), pin) { .Ok(b) => b, .Err(why) => fail .InvalidData(why) }
+}
+
+/// A file of the foundation in the bytes of all of them
+priv struct FoundationSpan { name: str, model: Option<str>, pin: PackPin, from: u64, to: u64 }
+
+/// The files of the geometry that is always there, one after the other as `Geometry.decode_for`
+/// takes them. Each large model has one of its own. All threads compare the digests, which takes
+/// much longer than to read the files.
+pub fn PackManifest.load_foundation(m: PackManifest, scene: SceneManifest, prefix: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
+    let none: Vec<FoundationPart> = []
+    let parts = if scene.pages.is_empty() { none.view_of() } else { scene.pages[0u64].parts.view_of() }
+    let out: Vec<u8> = []
+    let spans: Vec<FoundationSpan> = Vec.with_capacity<FoundationSpan>(parts.len() + 1u64)
+    // The first file that could not be read. What is wrong with an earlier one is told instead.
+    let missing: Option<str> = .None
+    let more = 0u64
+    for p in parts { more = std.u64.saturating_add(more, p.bytes) }
+    for i in 0u64..parts.len() + 1u64 {
+        let model: Option<str> = if i == 0u64 { .None } else if parts[i - 1u64].models.is_empty() { .Some("a model") } else { .Some(parts[i - 1u64].models[0u64].clone()) }
+        let name = if i == 0u64 { "${prefix}scenery/foundation.mesh" } else { "${prefix}scenery/${parts[i - 1u64].name}.mesh" }
+        let said: Option<str> = if m.pin(name) is .Some(pin) {
+            match pack_fetch(name, m.source(name, pin), pin) {
+                .Ok(file) => {
+                    let from = out.len()
+                    out.reserve(file.len() + (if i == 0u64 { std.num.min(more, 4294967296u64) } else { 0u64 }))
+                    push_slice(mut out, file.view_of())
+                    spans.push(FoundationSpan { name: name.clone(), model: model.clone(), pin, from, to: out.len() })
+                    .None
+                }
+                .Err(why) => .Some(why)
+            }
+        } else { .Some("Missing file in this build • ${name}") }
+        if said is .Some(why) {
+            missing = .Some(foundation_said(model, why))
+            break
+        }
+    }
+    let faults: Vec<Option<str>> = []
+    for _ in spans { faults.push(.None) }
+    let n = faults.len()
+    if n > 0u64 {
+        std.sync.SimPool.par_chunks_mut<Option<str>>(mut faults.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [Option<str>]| {
+            let s = spans[i]
+            slot[0u64] = s.pin.fault(s.name, out.view_of()[s.from..s.to])
+        })
+    }
+    for i in 0u64..n { if faults[i] is .Some(why) { fail .InvalidData(foundation_said(spans[i].model, why)) } }
+    if missing is .Some(why) { fail .InvalidData(why) }
+    out
+}
+
+priv fn foundation_said(model: Option<str>, why: str) -> str { if model is .Some(name) { "Geometry of ${name} • ${why}" } else { why.clone() } }
+

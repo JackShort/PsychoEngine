@@ -1,0 +1,1150 @@
+/// Cross-Platform Screen Reader Bridge:
+/// - Deterministic Windows UI Automation (UIA) payload tree (`UiaNode`)
+/// - Deterministic Linux AT-SPI2 payload tree & event queue (`AtSpiNode`, `AtSpiAnnouncement`)
+/// - Diff-based live-region announcement tracker (`LiveRegionTracker`) with 0 allocations when unchanged.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace interface
+
+// ============================================================================
+// Windows UI Automation (UIA) Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum UiaControlType {
+    Button
+    CheckBox
+    ComboBox
+    Edit
+    Hyperlink
+    Image
+    ListItem
+    List
+    Menu
+    MenuBar
+    MenuItem
+    ProgressBar
+    RadioButton
+    ScrollBar
+    Slider
+    Spinner
+    StatusBar
+    Tab
+    TabItem
+    Text
+    ToolBar
+    ToolTip
+    Tree
+    TreeItem
+    Custom
+    Group
+    Window
+    Pane
+    Header
+    Table
+    DataGrid
+    Document
+    Separator
+}
+
+@deterministic
+pub fn UiaControlType.id(ct: UiaControlType) -> u32 {
+    match ct {
+        .Button => 50000u32
+        .CheckBox => 50002u32
+        .ComboBox => 50003u32
+        .Edit => 50004u32
+        .Hyperlink => 50005u32
+        .Image => 50006u32
+        .ListItem => 50007u32
+        .List => 50008u32
+        .Menu => 50009u32
+        .MenuBar => 50010u32
+        .MenuItem => 50011u32
+        .ProgressBar => 50012u32
+        .RadioButton => 50013u32
+        .ScrollBar => 50014u32
+        .Slider => 50015u32
+        .Spinner => 50016u32
+        .StatusBar => 50017u32
+        .Tab => 50018u32
+        .TabItem => 50019u32
+        .Text => 50020u32
+        .ToolBar => 50021u32
+        .ToolTip => 50022u32
+        .Tree => 50023u32
+        .TreeItem => 50024u32
+        .Custom => 50025u32
+        .Group => 50026u32
+        .Window => 50032u32
+        .Pane => 50033u32
+        .Header => 50034u32
+        .Table => 50036u32
+        .DataGrid => 50028u32
+        .Document => 50030u32
+        .Separator => 50038u32
+    }
+}
+
+@deterministic
+pub fn UiaControlType.as_str(ct: UiaControlType) -> str {
+    match ct {
+        .Button => "Button"
+        .CheckBox => "CheckBox"
+        .ComboBox => "ComboBox"
+        .Edit => "Edit"
+        .Hyperlink => "Hyperlink"
+        .Image => "Image"
+        .ListItem => "ListItem"
+        .List => "List"
+        .Menu => "Menu"
+        .MenuBar => "MenuBar"
+        .MenuItem => "MenuItem"
+        .ProgressBar => "ProgressBar"
+        .RadioButton => "RadioButton"
+        .ScrollBar => "ScrollBar"
+        .Slider => "Slider"
+        .Spinner => "Spinner"
+        .StatusBar => "StatusBar"
+        .Tab => "Tab"
+        .TabItem => "TabItem"
+        .Text => "Text"
+        .ToolBar => "ToolBar"
+        .ToolTip => "ToolTip"
+        .Tree => "Tree"
+        .TreeItem => "TreeItem"
+        .Custom => "Custom"
+        .Group => "Group"
+        .Window => "Window"
+        .Pane => "Pane"
+        .Header => "Header"
+        .Table => "Table"
+        .DataGrid => "DataGrid"
+        .Document => "Document"
+        .Separator => "Separator"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiaPattern {
+    Invoke
+    Value
+    Toggle
+    SelectionItem
+    RangeValue
+    Scroll
+    ExpandCollapse
+    Text
+    Window
+}
+
+@deterministic
+pub fn UiaPattern.as_str(p: UiaPattern) -> str {
+    match p {
+        .Invoke => "Invoke"
+        .Value => "Value"
+        .Toggle => "Toggle"
+        .SelectionItem => "SelectionItem"
+        .RangeValue => "RangeValue"
+        .Scroll => "Scroll"
+        .ExpandCollapse => "ExpandCollapse"
+        .Text => "Text"
+        .Window => "Window"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiaLiveSetting {
+    Off
+    Polite
+    Assertive
+}
+
+@deterministic
+pub fn UiaLiveSetting.as_str(l: UiaLiveSetting) -> str {
+    match l {
+        .Off => "off"
+        .Polite => "polite"
+        .Assertive => "assertive"
+    }
+}
+
+@deterministic
+pub fn UiaLiveSetting.code(l: UiaLiveSetting) -> u32 {
+    match l {
+        .Off => 0u32
+        .Polite => 1u32
+        .Assertive => 2u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiaToggleState {
+    Off
+    On
+    Indeterminate
+}
+
+@derive(Eq, Show)
+pub struct UiaNode {
+    pub control_type: UiaControlType
+    pub automation_id: str
+    pub name: str
+    pub help_text: str
+    pub is_enabled: bool
+    pub is_offscreen: bool
+    pub is_keyboard_focusable: bool
+    pub has_keyboard_focus: bool
+    pub is_modal: bool
+    pub patterns: Vec<UiaPattern>
+    pub live_setting: UiaLiveSetting
+    pub bounds: [f32; 4]
+    pub value_text: Option<str>
+    pub toggle_state: Option<UiaToggleState>
+    pub is_selected: bool
+    pub range_value: Option<[f64; 4]>
+    pub scroll_state: Option<[f32; 2]>
+    pub selection: Option<Chosen>
+    pub children: Vec<UiaNode>
+}
+
+@deterministic
+pub fn UiaNode.has_pattern(n: UiaNode, pat: UiaPattern) -> bool {
+    for i in 0u64..n.patterns.len() {
+        if n.patterns[i] == pat { return true }
+    }
+    false
+}
+
+pub fn UiaNode.to_json(n: UiaNode) -> std.json.Value {
+    let o = std.json.object()
+    o.push("controlType", j_str(n.control_type.as_str()))
+    o.push("controlTypeId", j_u64(n.control_type.id().to_u64()))
+    o.push("automationId", j_str(n.automation_id))
+    o.push("name", j_str(n.name))
+    o.push("helpText", j_str(n.help_text))
+    o.push("isEnabled", j_bool(n.is_enabled))
+    o.push("isOffscreen", j_bool(n.is_offscreen))
+    o.push("isKeyboardFocusable", j_bool(n.is_keyboard_focusable))
+    o.push("hasKeyboardFocus", j_bool(n.has_keyboard_focus))
+    o.push("isModal", j_bool(n.is_modal))
+    o.push("liveSetting", j_str(n.live_setting.as_str()))
+    o.push("liveSettingCode", j_u64(n.live_setting.code().to_u64()))
+
+    let pats = Vec.with_capacity<std.json.Value>(n.patterns.len())
+    for i in 0u64..n.patterns.len() { pats.push(j_str(n.patterns[i].as_str())) }
+    o.push("patterns", j_list(pats))
+
+    let b = std.json.object()
+    b.push("x", j_f32(n.bounds[0u64]))
+    b.push("y", j_f32(n.bounds[1u64]))
+    b.push("width", j_f32(n.bounds[2u64]))
+    b.push("height", j_f32(n.bounds[3u64]))
+    o.push("bounds", b.finish())
+
+    if n.value_text is .Some(v) { o.push("value", j_str(v)) }
+    if n.toggle_state is .Some(ts) {
+        let ts_s = match ts { .Off => "off", .On => "on", .Indeterminate => "indeterminate" }
+        o.push("toggleState", j_str(ts_s))
+    }
+    if n.is_selected { o.push("isSelected", j_bool(true)) }
+    if n.range_value is .Some(rv) {
+        let ro = std.json.object()
+        ro.push("value", j_f64(rv[0u64]))
+        ro.push("min", j_f64(rv[1u64]))
+        ro.push("max", j_f64(rv[2u64]))
+        ro.push("step", j_f64(rv[3u64]))
+        o.push("rangeValue", ro.finish())
+    }
+    if n.scroll_state is .Some(sc) {
+        let so = std.json.object()
+        so.push("offset", j_f32(sc[0u64]))
+        so.push("limit", j_f32(sc[1u64]))
+        o.push("scroll", so.finish())
+    }
+    if n.selection is .Some(sel) {
+        o.push("selection", sel.to_json())
+    }
+    let kids = Vec.with_capacity<std.json.Value>(n.children.len())
+    for i in 0u64..n.children.len() { kids.push(n.children[i].to_json()) }
+    o.push("children", j_list(kids))
+    o.finish()
+}
+
+// ============================================================================
+// Linux AT-SPI2 Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AtSpiRole {
+    PushButton
+    CheckBox
+    ComboBox
+    Entry
+    Text
+    Link
+    Image
+    ListItem
+    List
+    Menu
+    MenuBar
+    MenuItem
+    ProgressBar
+    RadioButton
+    ScrollBar
+    Slider
+    SpinButton
+    StatusBar
+    PageTabList
+    PageTab
+    Label
+    Heading
+    Dialog
+    Panel
+    Alert
+    DocumentFrame
+    Table
+    Tree
+    TreeItem
+    Separator
+    Unknown
+}
+
+@deterministic
+pub fn AtSpiRole.as_str(r: AtSpiRole) -> str {
+    match r {
+        .PushButton => "push-button"
+        .CheckBox => "check-box"
+        .ComboBox => "combo-box"
+        .Entry => "entry"
+        .Text => "text"
+        .Link => "link"
+        .Image => "image"
+        .ListItem => "list-item"
+        .List => "list"
+        .Menu => "menu"
+        .MenuBar => "menu-bar"
+        .MenuItem => "menu-item"
+        .ProgressBar => "progress-bar"
+        .RadioButton => "radio-button"
+        .ScrollBar => "scroll-bar"
+        .Slider => "slider"
+        .SpinButton => "spin-button"
+        .StatusBar => "status-bar"
+        .PageTabList => "page-tab-list"
+        .PageTab => "page-tab"
+        .Label => "label"
+        .Heading => "heading"
+        .Dialog => "dialog"
+        .Panel => "panel"
+        .Alert => "alert"
+        .DocumentFrame => "document-frame"
+        .Table => "table"
+        .Tree => "tree"
+        .TreeItem => "tree-item"
+        .Separator => "separator"
+        .Unknown => "unknown"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtSpiState {
+    Enabled
+    Sensitive
+    Showing
+    Visible
+    Focusable
+    Focused
+    Selected
+    Selectable
+    Checked
+    Pressed
+    Expanded
+    Expandable
+    Editable
+    MultiLine
+    Modal
+    Horizontal
+    Vertical
+}
+
+@deterministic
+pub fn AtSpiState.as_str(s: AtSpiState) -> str {
+    match s {
+        .Enabled => "enabled"
+        .Sensitive => "sensitive"
+        .Showing => "showing"
+        .Visible => "visible"
+        .Focusable => "focusable"
+        .Focused => "focused"
+        .Selected => "selected"
+        .Selectable => "selectable"
+        .Checked => "checked"
+        .Pressed => "pressed"
+        .Expanded => "expanded"
+        .Expandable => "expandable"
+        .Editable => "editable"
+        .MultiLine => "multi-line"
+        .Modal => "modal"
+        .Horizontal => "horizontal"
+        .Vertical => "vertical"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtSpiAction {
+    Click
+    Press
+    Toggle
+    Select
+    Expand
+    Activate
+    Scroll
+}
+
+@deterministic
+pub fn AtSpiAction.as_str(a: AtSpiAction) -> str {
+    match a {
+        .Click => "click"
+        .Press => "press"
+        .Toggle => "toggle"
+        .Select => "select"
+        .Expand => "expand"
+        .Activate => "activate"
+        .Scroll => "scroll"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtSpiRelationKind {
+    ControlledBy
+    ControllerFor
+    LabelledBy
+    LabelFor
+    Owns
+    MemberOf
+}
+
+@deterministic
+pub fn AtSpiRelationKind.as_str(k: AtSpiRelationKind) -> str {
+    match k {
+        .ControlledBy => "controlled-by"
+        .ControllerFor => "controller-for"
+        .LabelledBy => "labelled-by"
+        .LabelFor => "label-for"
+        .Owns => "owns"
+        .MemberOf => "member-of"
+    }
+}
+
+@derive(Eq, Show)
+pub struct AtSpiRelation {
+    pub kind: AtSpiRelationKind
+    pub targets: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct AtSpiValue {
+    pub current: f64
+    pub minimum: f64
+    pub maximum: f64
+    pub step: f64
+    pub text: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct AtSpiAnnouncement {
+    pub id: str
+    pub politeness: UiaLiveSetting
+    pub text: str
+    pub sequence: u64
+}
+
+pub fn AtSpiAnnouncement.clone_ann(a: AtSpiAnnouncement) -> AtSpiAnnouncement {
+    AtSpiAnnouncement {
+        id: a.id.clone()
+        politeness: a.politeness
+        text: a.text.clone()
+        sequence: a.sequence
+    }
+}
+
+pub fn AtSpiAnnouncement.to_json(a: AtSpiAnnouncement) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", j_str(a.id))
+    o.push("politeness", j_str(a.politeness.as_str()))
+    o.push("text", j_str(a.text))
+    o.push("sequence", j_u64(a.sequence))
+    o.finish()
+}
+
+@derive(Eq, Show)
+pub struct AtSpiNode {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub role: AtSpiRole
+    pub states: Vec<AtSpiState>
+    pub actions: Vec<AtSpiAction>
+    pub value: Option<AtSpiValue>
+    pub relations: Vec<AtSpiRelation>
+    pub bounds: [f32; 4]
+    pub selection: Option<Chosen>
+    pub children: Vec<AtSpiNode>
+}
+
+@deterministic
+pub fn AtSpiNode.has_state(n: AtSpiNode, st: AtSpiState) -> bool {
+    for i in 0u64..n.states.len() {
+        if n.states[i] == st { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn AtSpiNode.has_action(n: AtSpiNode, act: AtSpiAction) -> bool {
+    for i in 0u64..n.actions.len() {
+        if n.actions[i] == act { return true }
+    }
+    false
+}
+
+pub fn AtSpiNode.to_json(n: AtSpiNode) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", j_str(n.id))
+    o.push("name", j_str(n.name))
+    o.push("description", j_str(n.description))
+    o.push("role", j_str(n.role.as_str()))
+
+    let sts = Vec.with_capacity<std.json.Value>(n.states.len())
+    for i in 0u64..n.states.len() { sts.push(j_str(n.states[i].as_str())) }
+    o.push("states", j_list(sts))
+
+    let acts = Vec.with_capacity<std.json.Value>(n.actions.len())
+    for i in 0u64..n.actions.len() { acts.push(j_str(n.actions[i].as_str())) }
+    o.push("actions", j_list(acts))
+
+    if n.value is .Some(v) {
+        let vo = std.json.object()
+        vo.push("current", j_f64(v.current))
+        vo.push("minimum", j_f64(v.minimum))
+        vo.push("maximum", j_f64(v.maximum))
+        vo.push("step", j_f64(v.step))
+        if v.text is .Some(t) { vo.push("text", j_str(t)) }
+        o.push("value", vo.finish())
+    }
+
+    let rels = Vec.with_capacity<std.json.Value>(n.relations.len())
+    for i in 0u64..n.relations.len() {
+        let r = n.relations[i]
+        let ro = std.json.object()
+        ro.push("kind", j_str(r.kind.as_str()))
+        let ts = Vec.with_capacity<std.json.Value>(r.targets.len())
+        for j in 0u64..r.targets.len() { ts.push(j_str(r.targets[j])) }
+        ro.push("targets", j_list(ts))
+        rels.push(ro.finish())
+    }
+    o.push("relations", j_list(rels))
+
+    let b = std.json.object()
+    b.push("x", j_f32(n.bounds[0u64]))
+    b.push("y", j_f32(n.bounds[1u64]))
+    b.push("width", j_f32(n.bounds[2u64]))
+    b.push("height", j_f32(n.bounds[3u64]))
+    o.push("bounds", b.finish())
+
+    if n.selection is .Some(sel) { o.push("selection", sel.to_json()) }
+
+    let kids = Vec.with_capacity<std.json.Value>(n.children.len())
+    for i in 0u64..n.children.len() { kids.push(n.children[i].to_json()) }
+    o.push("children", j_list(kids))
+    o.finish()
+}
+
+pub struct AtSpiPayload {
+    pub roots: Vec<AtSpiNode>
+    pub announcements: Vec<AtSpiAnnouncement>
+}
+
+pub fn AtSpiPayload.to_json(p: AtSpiPayload) -> std.json.Value {
+    let o = std.json.object()
+    let rs = Vec.with_capacity<std.json.Value>(p.roots.len())
+    for i in 0u64..p.roots.len() { rs.push(p.roots[i].to_json()) }
+    o.push("roots", j_list(rs))
+    let anns = Vec.with_capacity<std.json.Value>(p.announcements.len())
+    for i in 0u64..p.announcements.len() { anns.push(p.announcements[i].to_json()) }
+    o.push("announcements", j_list(anns))
+    o.finish()
+}
+
+// ============================================================================
+// Role & Property Mapping Helpers
+// ============================================================================
+
+@deterministic
+priv fn map_live_setting(about: About) -> UiaLiveSetting {
+    match about.live {
+        .Some(lv) => {
+            if lv == "assertive" { .Assertive }
+            else if lv == "polite" { .Polite }
+            else { .Off }
+        }
+        .None => {
+            if about.role == "alert" { .Assertive }
+            else if about.role == "status" { .Polite }
+            else { .Off }
+        }
+    }
+}
+
+@deterministic
+priv fn map_uia_control_type(about: About) -> UiaControlType {
+    let r = about.role
+    if r == "button" { .Button }
+    else if r == "checkbox" || r == "switch" { .CheckBox }
+    else if r == "combobox" || r == "select" { .ComboBox }
+    else if r == "textbox" || r == "searchbox" || r == "input" || r == "textarea" { .Edit }
+    else if r == "link" { .Hyperlink }
+    else if r == "img" || r == "image" || r == "icon" { .Image }
+    else if r == "listitem" || r == "option" { .ListItem }
+    else if r == "list" || r == "listbox" { .List }
+    else if r == "menu" { .Menu }
+    else if r == "menubar" { .MenuBar }
+    else if r == "menuitem" { .MenuItem }
+    else if r == "progressbar" || r == "meter" { .ProgressBar }
+    else if r == "radio" { .RadioButton }
+    else if r == "scrollbar" { .ScrollBar }
+    else if r == "slider" { .Slider }
+    else if r == "spinbutton" { .Spinner }
+    else if r == "status" || r == "alert" { .StatusBar }
+    else if r == "tablist" { .Tab }
+    else if r == "tab" { .TabItem }
+    else if r == "heading" { .Header }
+    else if r == "dialog" || about.modal { .Window }
+    else if r == "toolbar" { .ToolBar }
+    else if r == "tooltip" { .ToolTip }
+    else if r == "tree" { .Tree }
+    else if r == "treeitem" { .TreeItem }
+    else if r == "table" { .Table }
+    else if r == "grid" { .DataGrid }
+    else if r == "document" { .Document }
+    else if r == "separator" { .Separator }
+    else if r == "group" || r == "radiogroup" || r == "region" { .Group }
+    else if r == "panel" || r == "tabpanel" || r == "screen" { .Pane }
+    else if r == "text" || r == "label" || r == "paragraph" { .Text }
+    else { .Custom }
+}
+
+@deterministic
+priv fn map_at_spi_role(about: About) -> AtSpiRole {
+    let r = about.role
+    if r == "button" { .PushButton }
+    else if r == "checkbox" || r == "switch" { .CheckBox }
+    else if r == "combobox" || r == "select" { .ComboBox }
+    else if r == "textbox" || r == "searchbox" || r == "input" || r == "textarea" {
+        if about.multiline { .Text } else { .Entry }
+    }
+    else if r == "link" { .Link }
+    else if r == "img" || r == "image" || r == "icon" { .Image }
+    else if r == "listitem" || r == "option" { .ListItem }
+    else if r == "list" || r == "listbox" { .List }
+    else if r == "menu" { .Menu }
+    else if r == "menubar" { .MenuBar }
+    else if r == "menuitem" { .MenuItem }
+    else if r == "progressbar" || r == "meter" { .ProgressBar }
+    else if r == "radio" { .RadioButton }
+    else if r == "scrollbar" { .ScrollBar }
+    else if r == "slider" { .Slider }
+    else if r == "spinbutton" { .SpinButton }
+    else if r == "status" { .StatusBar }
+    else if r == "alert" { .Alert }
+    else if r == "tablist" { .PageTabList }
+    else if r == "tab" { .PageTab }
+    else if r == "heading" { .Heading }
+    else if r == "dialog" || about.modal { .Dialog }
+    else if r == "panel" || r == "tabpanel" || r == "group" || r == "region" || r == "screen" { .Panel }
+    else if r == "document" { .DocumentFrame }
+    else if r == "table" || r == "grid" { .Table }
+    else if r == "tree" { .Tree }
+    else if r == "treeitem" { .TreeItem }
+    else if r == "separator" { .Separator }
+    else if r == "text" || r == "label" || r == "paragraph" { .Label }
+    else { .Unknown }
+}
+
+priv fn push_uia_pat_unique(mut pats: Vec<UiaPattern>, pat: UiaPattern) {
+    for i in 0u64..pats.len() {
+        if pats[i] == pat { return }
+    }
+    pats.push(pat)
+}
+
+@deterministic
+priv fn datum_to_opt_str(d: Option<Datum>) -> Option<str> {
+    match d {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s)
+            .None => match v.as_f64() {
+                .Some(n) => .Some(pe_codec.fmt_f64_shortest(n))
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+@deterministic
+priv fn element_to_uia_leaf(el: Element, focused_id: str) -> UiaNode {
+    let a = el.about
+    let ct = map_uia_control_type(a)
+    let pats = Vec.new<UiaPattern>()
+
+    if ct == .Button || ct == .Hyperlink || ct == .MenuItem || (a.interactive && a.checked is .None && a.min is .None && a.selection is .None) {
+        push_uia_pat_unique(mut pats, .Invoke)
+    }
+    if a.checked is .Some(_) || a.pressed is .Some(_) || ct == .CheckBox {
+        push_uia_pat_unique(mut pats, .Toggle)
+    }
+    if a.selected || ct == .TabItem || ct == .ListItem || ct == .RadioButton {
+        push_uia_pat_unique(mut pats, .SelectionItem)
+    }
+    let range_val: Option<[f64; 4]> = if (a.min is .Some(_)) || (a.max is .Some(_)) || ct == .Slider || ct == .ProgressBar || ct == .Spinner {
+        let cur = match a.value { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let lo = match a.min { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let hi = match a.max { .Some(v) => v.as_f64() ?? 100.0, .None => 100.0 }
+        let st = match a.step { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+        push_uia_pat_unique(mut pats, .RangeValue)
+        .Some([cur, lo, hi, st])
+    } else {
+        .None
+    }
+    let val_txt: Option<str> = match datum_to_opt_str(a.value_text) {
+        .Some(s) => .Some(s)
+        .None => datum_to_opt_str(a.value)
+    }
+    if val_txt is .Some(_) || ct == .Edit || ct == .ComboBox {
+        push_uia_pat_unique(mut pats, .Value)
+    }
+    if a.selection is .Some(_) || ct == .Edit {
+        push_uia_pat_unique(mut pats, .Text)
+    }
+    if el.scroll is .Some(_) {
+        push_uia_pat_unique(mut pats, .Scroll)
+    }
+    if a.expanded is .Some(_) || a.popup || ct == .ComboBox {
+        push_uia_pat_unique(mut pats, .ExpandCollapse)
+    }
+    if a.modal || ct == .Window {
+        push_uia_pat_unique(mut pats, .Window)
+    }
+
+    let toggle_state: Option<UiaToggleState> = match a.checked {
+        .Some(b) => .Some(if b { .On } else { .Off })
+        .None => match a.pressed {
+            .Some(b) => .Some(if b { .On } else { .Off })
+            .None => .None
+        }
+    }
+
+    let focusable = match a.focusable {
+        .Some(f) => f
+        .None => a.interactive && !a.disabled
+    }
+    let has_focus = focused_id.len() > 0u64 && a.id == focused_id
+
+    UiaNode {
+        control_type: ct
+        automation_id: a.id.clone()
+        name: a.name.clone()
+        help_text: match a.description { .Some(d) => d.clone(), .None => "" }
+        is_enabled: !a.disabled
+        is_offscreen: el.outside
+        is_keyboard_focusable: focusable
+        has_keyboard_focus: has_focus
+        is_modal: a.modal
+        patterns: move pats
+        live_setting: map_live_setting(a)
+        bounds: el.bounds
+        value_text: move val_txt
+        toggle_state
+        is_selected: a.selected
+        range_value: range_val
+        scroll_state: el.scroll
+        selection: a.selection
+        children: Vec.new<UiaNode>()
+    }
+}
+
+@deterministic
+priv fn element_to_at_spi_leaf(el: Element, focused_id: str) -> AtSpiNode {
+    let a = el.about
+    let role = map_at_spi_role(a)
+    let states = Vec.new<AtSpiState>()
+    if !a.disabled {
+        states.push(.Enabled)
+        states.push(.Sensitive)
+    }
+    if !el.outside {
+        states.push(.Visible)
+        states.push(.Showing)
+    }
+    let focusable = match a.focusable {
+        .Some(f) => f
+        .None => a.interactive && !a.disabled
+    }
+    if focusable { states.push(.Focusable) }
+    if focused_id.len() > 0u64 && a.id == focused_id { states.push(.Focused) }
+    if role == .PageTab || role == .ListItem || role == .RadioButton || a.selected {
+        states.push(.Selectable)
+        if a.selected { states.push(.Selected) }
+    }
+    if a.checked is .Some(chk) && chk { states.push(.Checked) }
+    if a.pressed is .Some(pr) && pr { states.push(.Pressed) }
+    if a.expanded is .Some(exp) {
+        states.push(.Expandable)
+        if exp { states.push(.Expanded) }
+    }
+    if role == .Entry || role == .Text {
+        if !a.disabled { states.push(.Editable) }
+    }
+    if a.multiline { states.push(.MultiLine) }
+    if a.modal { states.push(.Modal) }
+    if a.orientation is .Some(ori) {
+        if ori == "vertical" { states.push(.Vertical) }
+        else if ori == "horizontal" { states.push(.Horizontal) }
+    }
+
+    let actions = Vec.new<AtSpiAction>()
+    if role == .PushButton || role == .Link || role == .MenuItem {
+        actions.push(.Click)
+        actions.push(.Press)
+    } else if a.interactive && a.checked is .None && a.min is .None {
+        actions.push(.Activate)
+    }
+    if a.checked is .Some(_) || a.pressed is .Some(_) { actions.push(.Toggle) }
+    if role == .PageTab || role == .ListItem || role == .RadioButton { actions.push(.Select) }
+    if a.expanded is .Some(_) || a.popup { actions.push(.Expand) }
+    if el.scroll is .Some(_) { actions.push(.Scroll) }
+
+    let value_opt: Option<AtSpiValue> = if (a.min is .Some(_)) || (a.max is .Some(_)) || role == .Slider || role == .ProgressBar || role == .SpinButton {
+        let cur = match a.value { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let lo = match a.min { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let hi = match a.max { .Some(v) => v.as_f64() ?? 100.0, .None => 100.0 }
+        let st = match a.step { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+        .Some(AtSpiValue {
+            current: cur
+            minimum: lo
+            maximum: hi
+            step: st
+            text: datum_to_opt_str(a.value_text)
+        })
+    } else {
+        .None
+    }
+
+    let relations = Vec.new<AtSpiRelation>()
+    if a.owns is .Some(owned_ids) && !owned_ids.is_empty() {
+        let ts = Vec.with_capacity<str>(owned_ids.len())
+        for i in 0u64..owned_ids.len() { ts.push(owned_ids[i].clone()) }
+        relations.push(AtSpiRelation { kind: .Owns, targets: move ts })
+    }
+    if a.controls is .Some(.Some(ctrl_id)) {
+        let ts = Vec.with_capacity<str>(1u64)
+        ts.push(ctrl_id.clone())
+        relations.push(AtSpiRelation { kind: .ControllerFor, targets: move ts })
+    }
+    if a.labelled_by is .Some(.Some(lbl_id)) {
+        let ts = Vec.with_capacity<str>(1u64)
+        ts.push(lbl_id.clone())
+        relations.push(AtSpiRelation { kind: .LabelledBy, targets: move ts })
+    }
+
+    AtSpiNode {
+        id: a.id.clone()
+        name: a.name.clone()
+        description: match a.description { .Some(d) => d.clone(), .None => "" }
+        role
+        states: move states
+        actions: move actions
+        value: move value_opt
+        relations: move relations
+        bounds: el.bounds
+        selection: a.selection
+        children: Vec.new<AtSpiNode>()
+    }
+}
+
+// ============================================================================
+// Hierarchical Tree Reconstruction (O(N) Children Index + Cycle Guard)
+// ============================================================================
+
+priv struct ChildrenIndex {
+    pub first_child: Vec<i64>
+    pub next_sibling: Vec<i64>
+}
+
+priv fn build_children_index(parents: [Option<u64>]) -> ChildrenIndex {
+    let n = parents.len()
+    let first_child = Vec.filled<i64>(n, -1i64)
+    let last_child = Vec.filled<i64>(n, -1i64)
+    let next_sibling = Vec.filled<i64>(n, -1i64)
+    for c in 0u64..n {
+        if parents[c] is .Some(p) && p < n {
+            let ci = c.to_i64()
+            if first_child[p] < 0i64 {
+                first_child[p] = ci
+                last_child[p] = ci
+            } else {
+                let prev_last = last_child[p].to_u64()
+                next_sibling[prev_last] = ci
+                last_child[p] = ci
+            }
+        }
+    }
+    ChildrenIndex { first_child: move first_child, next_sibling: move next_sibling }
+}
+
+priv fn attach_uia_children(
+    idx: u64,
+    elements: [Element],
+    children: ChildrenIndex,
+    focused_id: str,
+    mut visited: Vec<bool>,
+) -> UiaNode {
+    visited[idx] = true
+    let node = element_to_uia_leaf(elements[idx], focused_id)
+    let cur = children.first_child[idx]
+    while cur >= 0i64 {
+        let c = cur.to_u64()
+        cur = children.next_sibling[c]
+        if !visited[c] {
+            node.children.push(attach_uia_children(c, elements, children, focused_id, mut visited))
+        }
+    }
+    node
+}
+
+priv fn attach_at_spi_children(
+    idx: u64,
+    elements: [Element],
+    children: ChildrenIndex,
+    focused_id: str,
+    mut visited: Vec<bool>,
+) -> AtSpiNode {
+    visited[idx] = true
+    let node = element_to_at_spi_leaf(elements[idx], focused_id)
+    let cur = children.first_child[idx]
+    while cur >= 0i64 {
+        let c = cur.to_u64()
+        cur = children.next_sibling[c]
+        if !visited[c] {
+            node.children.push(attach_at_spi_children(c, elements, children, focused_id, mut visited))
+        }
+    }
+    node
+}
+
+priv fn compute_parent_indices(elements: [Element]) -> Vec<Option<u64>> {
+    let n = elements.len()
+    let id_to_idx = pe_codec.SortedMap.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if elements[i].about.id.len() > 0u64 {
+            let _ = id_to_idx.insert(elements[i].about.id.clone(), i)
+        }
+    }
+    let parents = Vec.with_capacity<Option<u64>>(n)
+    for i in 0u64..n {
+        let p_opt: Option<u64> = match elements[i].about.parent {
+            .Some(pid) => match id_to_idx.get_cloned(pid) {
+                .Some(pi) => if pi != i { .Some(pi) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        parents.push(p_opt)
+    }
+    parents
+}
+
+/// Builds a deterministic hierarchical Windows UI Automation tree from `interface.Element` snapshots
+/// in O(N) time with visited-node cycle protection so 2+-node parent cycles never loop or drop nodes.
+@deterministic
+pub fn build_uia_tree(elements: [Element], focused_id: str) -> Vec<UiaNode> {
+    let n = elements.len()
+    let parents = compute_parent_indices(elements)
+    let children = build_children_index(parents.view_of())
+    let visited = Vec.filled<bool>(n, false)
+    let roots = Vec.new<UiaNode>()
+    for i in 0u64..n {
+        if parents[i] is .None && !visited[i] {
+            roots.push(attach_uia_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    // Recover any nodes trapped inside 2+-node parent cycles cleanly without infinite recursion
+    for i in 0u64..n {
+        if !visited[i] {
+            roots.push(attach_uia_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    roots
+}
+
+/// Builds a deterministic hierarchical Linux AT-SPI2 tree from `interface.Element` snapshots
+/// in O(N) time with visited-node cycle protection so 2+-node parent cycles never loop or drop nodes.
+@deterministic
+pub fn build_at_spi_tree(elements: [Element], focused_id: str) -> Vec<AtSpiNode> {
+    let n = elements.len()
+    let parents = compute_parent_indices(elements)
+    let children = build_children_index(parents.view_of())
+    let visited = Vec.filled<bool>(n, false)
+    let roots = Vec.new<AtSpiNode>()
+    for i in 0u64..n {
+        if parents[i] is .None && !visited[i] {
+            roots.push(attach_at_spi_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    // Recover any nodes trapped inside 2+-node parent cycles cleanly without infinite recursion
+    for i in 0u64..n {
+        if !visited[i] {
+            roots.push(attach_at_spi_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    roots
+}
+
+// ============================================================================
+// Zero-Allocation Unchanged Live-Region Diff Tracker
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct LiveRegionEntry {
+    pub id: str
+    pub politeness: UiaLiveSetting
+    pub text: str
+}
+
+/// Tracks active ARIA live regions (`polite` / `assertive`) across frames and emits
+/// `AtSpiAnnouncement` events ONLY when live-region text or politeness changes.
+/// Performs **0 heap allocations** when live regions are unchanged!
+@derive(Eq, Show)
+pub struct LiveRegionTracker {
+    pub entries: Vec<LiveRegionEntry>
+    pub next_sequence: u64
+    pub queue: Vec<AtSpiAnnouncement>
+}
+
+pub fn LiveRegionTracker.new() -> LiveRegionTracker {
+    LiveRegionTracker {
+        entries: Vec.new<LiveRegionEntry>()
+        next_sequence: 1u64
+        queue: Vec.new<AtSpiAnnouncement>()
+    }
+}
+
+pub fn LiveRegionTracker.pending_count(t: LiveRegionTracker) -> u64 {
+    t.queue.len()
+}
+
+pub fn LiveRegionTracker.drain_announcements(mut t: LiveRegionTracker) -> Vec<AtSpiAnnouncement> {
+    std.mem.replace(mut t.queue, Vec.new<AtSpiAnnouncement>())
+}
+
+priv fn live_element_text_matches(el: Element, expected: str) -> bool {
+    if el.about.name.len() > 0u64 {
+        return el.about.name == expected
+    }
+    match el.about.value {
+        .Some(.Text(s)) => s == expected
+        _ => expected.len() == 0u64
+    }
+}
+
+priv fn live_element_text_owned(el: Element) -> str {
+    if el.about.name.len() > 0u64 {
+        return el.about.name.clone()
+    }
+    match datum_to_opt_str(el.about.value) {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+/// Diffs `elements` against tracked live regions and pushes announcements for newly
+/// appearing or modified live regions. Returns count of newly emitted announcements.
+/// **Strictly 0 heap allocations when no live region changed!**
+@deterministic
+pub fn LiveRegionTracker.diff_elements(mut t: LiveRegionTracker, elements: [Element]) -> u64 {
+    // Fast zero-allocation check: verify whether every live element already matches `t.entries`.
+    let live_count: u64 = 0u64
+    let changed = for i in 0u64..elements.len() {
+        let el = elements[i]
+        let pol = map_live_setting(el.about)
+        if pol == .Off { continue }
+        live_count += 1u64
+        let found_match = for j in 0u64..t.entries.len() {
+            let cur = t.entries[j]
+            if cur.id == el.about.id {
+                break cur.politeness == pol && live_element_text_matches(el, cur.text)
+            }
+        } else { false }
+        if !found_match { break true }
+    } else { false }
+    if !changed && live_count == t.entries.len() {
+        return 0u64
+    }
+
+    // Slow path (only runs when at least one live region was added, modified, or removed):
+    let emitted: u64 = 0u64
+    let next_entries = Vec.with_capacity<LiveRegionEntry>(live_count)
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let pol = map_live_setting(el.about)
+        if pol == .Off { continue }
+        let txt = live_element_text_owned(el)
+
+        let prev_matched = false
+        for j in 0u64..t.entries.len() {
+            let cur = t.entries[j]
+            if cur.id == el.about.id {
+                if cur.politeness == pol && cur.text == txt {
+                    prev_matched = true
+                }
+                break
+            }
+        }
+
+        if !prev_matched && txt.len() > 0u64 {
+            t.queue.push(AtSpiAnnouncement {
+                id: el.about.id.clone()
+                politeness: pol
+                text: txt.clone()
+                sequence: t.next_sequence
+            })
+            t.next_sequence += 1u64
+            emitted += 1u64
+        }
+        next_entries.push(LiveRegionEntry {
+            id: el.about.id.clone()
+            politeness: pol
+            text: move txt
+        })
+    }
+    t.entries = move next_entries
+    emitted
+}
+
+/// Convenience snapshot directly from a live `interface.Tree`.
+@deterministic
+pub fn Tree.to_uia_tree(t: Tree, focused_id: str) -> Vec<UiaNode> {
+    let els = t.elements()
+    build_uia_tree(els.view_of(), focused_id)
+}
+
+/// Convenience snapshot directly from a live `interface.Tree`.
+@deterministic
+pub fn Tree.to_at_spi_payload(t: Tree, focused_id: str, mut tracker: LiveRegionTracker) -> AtSpiPayload {
+    let els = t.elements()
+    let _ = tracker.diff_elements(els.view_of())
+    let roots = build_at_spi_tree(els.view_of(), focused_id)
+    let announcements = tracker.drain_announcements()
+    AtSpiPayload { roots: move roots, announcements: move announcements }
+}

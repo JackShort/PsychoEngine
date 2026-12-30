@@ -117,8 +117,60 @@ except KeyboardInterrupt:
                               encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
         self.assertEqual((done.returncode, done.stdout, done.stderr), (37, f"{words} the input\n", ""))
 
+    def test_launcher_is_reproducible_between_checkouts(self):
+        clang = shutil.which("clang")
+        if not clang:
+            self.skipTest("needs clang")
+        other = self.base / "next"
+        other.mkdir()
+        launcher = windows_build.adapter(self.base, "clang", clang).read_bytes()
+        pe = int.from_bytes(launcher[60:64], "little")
+        self.assertEqual(launcher[pe:pe + 4], b"PE\0\0")
+        self.assertEqual(launcher[pe + 8:pe + 12], bytes(4))
+        self.assertEqual(launcher, windows_build.adapter(other, "clang", clang).read_bytes())
+
+    def test_atomic_cache_distinguishes_underlying_compilers(self):
+        from unittest.mock import patch
+        import wasm_stage
+
+        compiler = self.base / "tool.exe"
+        def key(contents):
+            compiler.write_bytes(contents)
+            with patch.dict(os.environ, BLOOD_CC=str(compiler), BLOOD_WASM_LD="wasm-ld"), \
+                    patch.object(windows_build, "adapter", lambda stage, name, cc: stage / (name + ".exe")):
+                wasm_stage.configure_threads(SCRIPTS.parent, self.base, self.base / "cache")
+                return os.environ["BLOOD_CACHE_DIR"]
+
+        first = key(b"compiler A")
+        self.assertEqual(first, key(b"compiler A"))
+        self.assertNotEqual(first, key(b"compiler B"))
+
 
 class ThreadedCompiler(unittest.TestCase):
+    def test_linked_game_keeps_only_reusable_llvm_objects_outside_checkout(self):
+        from unittest.mock import patch
+        import wasm_threads
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache = root / "atomic"
+            backend = "1234567890abcdef"
+            original = "--thinlto-cache-dir=" + str(root / "workspace" / "thinlto" / backend)
+            policy = "--thinlto-cache-policy=cache_size_bytes=200M"
+            env = dict(PE_THREAD_LD="wasm-ld", BLOOD_CACHE_DIR=str(cache))
+            def options(game, flag):
+                with patch.dict(os.environ, **env, PE_LINK_GAME=game), patch.object(wasm_threads, "become") as run:
+                    wasm_threads.link(["--no-entry", flag, policy, "--thinlto-jobs=2"])
+                    return run.call_args.args[1][:4]
+            self.assertEqual(options("", original)[1], original)
+            unknown = "--thinlto-cache-dir=private"
+            self.assertEqual(options("game", unknown)[1], unknown)
+            self.assertFalse(cache.exists())
+            expected = cache / "linked-thinlto" / backend
+            self.assertEqual(options("game", original),
+                             ["--no-entry", "--thinlto-cache-dir=" + str(expected), policy, "--thinlto-jobs=2"])
+            self.assertTrue(expected.is_dir())
+
     @unittest.skipUnless(os.name == "nt", "Windows extended-length file names")
     def test_deep_compiler_shard_and_rewritten_sibling(self):
         from unittest.mock import patch

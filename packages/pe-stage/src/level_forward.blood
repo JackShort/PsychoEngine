@@ -1,0 +1,50 @@
+/// Forward shader specialization is keyed by a small set of feature bits.
+/// For a menu with discrete scenes, retain only the paths used by another
+/// authored course. All light and volume counts still belong to this scene.
+namespace pe_stage
+
+pub fn shared_level_air_cells(plan: world.LevelPlan, base: world.Environment) -> bool {
+    if plan.streamed || plan.scenes.len() < 2u64 { return false }
+    let inherited = base.atmosphere is .Some(air) && !air.volumes.is_empty()
+    for scene in plan.scenes {
+        if scene.environment_json is .None {
+            if inherited { return true }
+        } else if plan.scene_environment(scene.id) is .Ok(candidate) && candidate is .Some(env) {
+            if env.atmosphere is .Some(local) && !local.volumes.is_empty() { return true }
+        }
+    }
+    false
+}
+
+pub fn shared_level_lamps(p: world.Project) -> u32 {
+    let .Some(play) = p.game.play else { return 0u32 }
+    let .Some(plan) = play.levels else { return 0u32 }
+    if plan.streamed || plan.scenes.len() < 2u64 { return 0u32 }
+    let mask = 0u32
+    for i in 0u64..p.scene.entities.len() {
+        let .Some(lamp) = p.scene.entities[i].light else { continue }
+        mask |= pe_render.FWD_ABSENT_LAMPS
+        if lamp.source is .Some(shape) && !(shape is .Point) {
+            mask |= pe_render.FWD_ABSENT_LAMP_SHAPES
+            break
+        }
+    }
+    mask
+}
+
+/// Inspect the unscoped project before a desktop picture drops inactive
+/// roots and applies its own environment. No per-frame scan or allocations.
+pub fn shared_level_forward(p: world.Project) -> u32 {
+    let .Some(play) = p.game.play else { return 0u32 }
+    let .Some(plan) = play.levels else { return 0u32 }
+    let mask = shared_level_lamps(p)
+    if shared_level_air_cells(plan, p.game.environment) { mask |= pe_render.FWD_ABSENT_AIR_CELLS }
+    mask
+}
+
+fn SceneOptions.level_absent(s: SceneOptions, absent: u32) -> u32 {
+    let share = s.shared_forward & (pe_render.FWD_ABSENT_AIR_CELLS |
+        pe_render.FWD_ABSENT_LAMPS | pe_render.FWD_ABSENT_LAMP_SHAPES)
+    if s.shared_air_cells { share |= pe_render.FWD_ABSENT_AIR_CELLS }
+    absent & ~share
+}

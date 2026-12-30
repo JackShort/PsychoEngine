@@ -1,0 +1,240 @@
+/// `pe_plugin.SkyProvider` adapter exposing `pe-atmosphere`'s full physical sky solver
+/// (`SkySolver` legacy multi-scatter + optional Hillaire 2020 4-LUT), `ResolvedClouds`,
+/// 9-band SH diffuse irradiance, and exact `SkyOpticsReport` telemetry to `pe-stage` hosts
+/// without `pe-stage` ever importing `pe-atmosphere`.
+namespace pe_atmosphere
+
+/// Host-owned physical sky adapter wrapping `SkySolver` + `SkyEnvironment`.
+pub struct PhysicalSkyProvider {
+    pub solver: SkySolver
+    pub env: SkyEnvironment
+    pub build_ms: f64 = 0.0
+    pub sky_ms: f64 = 0.0
+    pub uploaded: u64 = 0u64
+}
+
+pub fn PhysicalSkyProvider.of(e: world.Environment, compact: bool = false) -> PhysicalSkyProvider {
+    PhysicalSkyProvider {
+        solver: SkySolver.new(if compact { .Compact } else { .Standard })
+        env: SkyEnvironment.of(e)
+    }
+}
+
+/// Constructs a `PhysicalSkyProvider` backed by Hillaire 2020 4-LUT multi-scattering.
+pub fn PhysicalSkyProvider.with_hillaire(e: world.Environment, compact: bool = false) -> PhysicalSkyProvider {
+    let solver = SkySolver.new(if compact { .Compact } else { .Standard })
+    solver.use_hillaire = true
+    PhysicalSkyProvider {
+        solver: move solver
+        env: SkyEnvironment.of(e)
+    }
+}
+
+/// Converts `ResolvedClouds` into the plugin-agnostic `pe_plugin.CloudLayerInfo` record.
+pub fn ResolvedClouds.to_layer_info(c: ResolvedClouds) -> pe_plugin.CloudLayerInfo {
+    pe_plugin.CloudLayerInfo {
+        active: c.active
+        shadow_active: c.shadow_active
+        cirrus_active: c.cirrus_active
+        sky_coupled: c.sky_coupled
+        sea_level: c.sea_level
+        planet_radius: c.planet_radius
+        base_altitude: c.base_altitude
+        thickness: c.thickness
+        coverage: c.coverage
+        cloud_type: c.cloud_type
+        density: c.density
+        detail: c.detail
+        erosion: c.erosion
+        curl: c.curl
+        anvil: c.anvil
+        cirrus: c.cirrus
+        cirrus_altitude: c.cirrus_altitude
+        multi_scatter: c.multi_scatter
+        silver_lining: c.silver_lining
+        wind: c.wind
+        evolution: c.evolution
+        seed: c.seed
+        shadow_strength: c.shadows.strength
+        shadow_reach: c.shadows.reach
+    }
+}
+
+priv fn weather_from_sky_sample(s: pe_plugin.SkySample) -> world.Weather {
+    let w = world.Weather.default()
+    w.sun = s.sun
+    w.sun_strength = s.sun_strength
+    w.fog = s.fog
+    w.clouds = s.clouds
+    w.rain = s.rain
+    w.snow = s.snow
+    w.cloud_type = s.cloud_type
+    w.cloud_density = s.cloud_density
+    w.cirrus = s.cirrus
+    w
+}
+
+priv fn PhysicalSkyProvider.build_lookup_report(p: PhysicalSkyProvider, light: SkyIllumination) -> Option<pe_plugin.SkyLookupReport> {
+    if p.env.has_authored_sky { return .None }
+    if p.solver.use_hillaire {
+        let size = p.solver.quality.size()
+        let bytes = size[0u64].to_u64() * size[1u64].to_u64() * 8u64
+        let optics = p.env.optics ?? world.AtmosphereOptics.default()
+        let spec = world.SkySpectrum.new(optics)
+        let od = spec.tau(world.sky_lengths(optics, light.source.altitude, 1.0f32, 40u32))
+        return .Some(pe_plugin.SkyLookupReport {
+            size
+            bytes
+            orders: 4u32
+            altitude_m: light.source.altitude
+            zenith: light.zenith.to_array()
+            horizon: light.horizon.to_array()
+            hemisphere: light.ambient_color.to_array()
+            multiple: pe_math.Vec3.zero().to_array()
+            optical_depth: od.to_array()
+            updates: p.solver.updates
+            last_upload_bytes: p.uploaded
+            last_build_ms: p.build_ms
+        })
+    }
+    let .Some(cached) = p.solver.cached_source else { return .None }
+    let .Some(map) = p.solver.lookup else { return .None }
+    let up = map.sample(pe_math.Vec3.unit_y(), cached.primary)
+    let sun = cached.primary
+    let horizontal = world.sky_normalize_or(pe_math.vec3(sun.x, 0.0f32, sun.z), pe_math.Vec3.unit_x())
+    let horizon = map.sample(horizontal, cached.primary)
+    .Some(pe_plugin.SkyLookupReport {
+        size: map.size
+        bytes: map.pixels.len() * 8u64
+        orders: map.orders
+        altitude_m: cached.altitude
+        zenith: up.to_array()
+        horizon: horizon.to_array()
+        hemisphere: map.ambient.to_array()
+        multiple: map.indirect.to_array()
+        optical_depth: map.optical_depth.to_array()
+        updates: p.solver.updates
+        last_upload_bytes: p.uploaded
+        last_build_ms: p.build_ms
+    })
+}
+
+/// Evaluates physical sky illumination, optional updated `rgba16float` LUT bytes, resolved clouds,
+/// and optics diagnostics for `(w, eye, seconds, offline)`.
+pub fn PhysicalSkyProvider.evaluate_weather(
+    mut p: PhysicalSkyProvider,
+    w: world.Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    offline: bool,
+    need_table: bool,
+) -> pe_plugin.SkyFrameOutput {
+    let started = std.perf.now_ns()
+    let known = p.solver.updates
+    let light = p.solver.illuminate(p.env, w, eye, seconds, offline)
+    p.uploaded = 0u64
+    let table_size: [u32; 2] = [0u32, 0u32]
+    let table = Vec.new<u8>()
+    if p.solver.updates != known || need_table {
+        if p.solver.use_hillaire {
+            if p.solver.encode_active_sky_lut_rgba16f() is .Some((sz, bytes)) {
+                table_size = sz
+                table = move bytes
+            } else {
+                table_size = p.solver.quality.size()
+            }
+        } else {
+            table_size = p.solver.quality.size()
+            table = match p.solver.lookup {
+                .Some(found) => found.encode_rgba16f_bytes()
+                .None => Vec.new<u8>()
+            }
+        }
+        p.uploaded = table.len()
+        p.build_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
+    }
+    p.sky_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
+    let clouds = ResolvedClouds.resolve(p.env, w).to_layer_info()
+    let lookup_rep = p.build_lookup_report(light)
+    let report = pe_plugin.SkyOpticsReport {
+        altitude_m: light.source.altitude
+        is_moon: light.source.is_moon
+        solar_visibility: light.source.solar_visibility
+        lunar_visibility: light.source.lunar_visibility
+        solar_tau: light.source.solar_tau.to_array()
+        has_authored_sky: p.env.has_authored_sky
+        cache_reason: p.solver.cache_reason.clone()
+        sky_ms: p.sky_ms
+        lookup: move lookup_rep
+    }
+    pe_plugin.SkyFrameOutput {
+        sun: light.sun
+        direct: light.direct
+        solar: light.solar
+        lunar: light.lunar
+        aerial: light.aerial
+        ambient_gain: light.ambient_gain
+        ambient: light.ambient_color
+        diffuse: light.sky_diffuse
+        exposure_gain: light.exposure_gain
+        table_size
+        table: move table
+        clouds: move clouds
+        report: move report
+    }
+}
+
+pub impl pe_plugin.SkyProvider for PhysicalSkyProvider {
+    fn evaluate_sky(mut p: PhysicalSkyProvider, sample: pe_plugin.SkySample, need_table: bool) -> pe_plugin.SkyFrameOutput {
+        let w = weather_from_sky_sample(sample)
+        p.evaluate_weather(w, sample.eye, sample.seconds, sample.offline, need_table)
+    }
+}
+
+test "PhysicalSkyProvider matches SkySolver and ResolvedClouds bit-for-bit" {
+    let env = world.Environment.default()
+    let w = env.weather()
+    let eye = pe_math.Vec3.new(0.0f32, 12.0f32, 0.0f32)
+
+    let ref_solver = SkySolver.new(.Standard)
+    let ref_env = SkyEnvironment.of(env)
+    let ref_light = ref_solver.illuminate(ref_env, w, eye, 4.5f32, false)
+    let ref_bytes = match ref_solver.lookup { .Some(lk) => lk.encode_rgba16f_bytes(), .None => [] }
+    let ref_clouds = ResolvedClouds.resolve(ref_env, w)
+
+    let prov = PhysicalSkyProvider.of(env, false)
+    let sample = pe_plugin.SkySample {
+        eye, seconds: 4.5f32, offline: false
+        sun: w.sun, sun_strength: w.sun_strength, fog: w.fog, clouds: w.clouds, rain: w.rain, snow: w.snow
+        cloud_type: w.cloud_type, cloud_density: w.cloud_density, cirrus: w.cirrus
+    }
+    let out = pe_plugin.SkyProvider.evaluate_sky(mut prov, sample, true)
+    assert out.sun == ref_light.sun
+    assert out.direct == ref_light.direct
+    assert out.solar == ref_light.solar
+    assert out.lunar == ref_light.lunar
+    assert out.aerial == ref_light.aerial
+    assert out.ambient == ref_light.ambient_color
+    assert out.ambient_gain == ref_light.ambient_gain
+    assert out.exposure_gain == ref_light.exposure_gain
+    assert out.diffuse == ref_light.sky_diffuse
+    assert out.table_size == SkyQuality.Standard.size()
+    assert std.bytes.eq(out.table.view_of(), ref_bytes.view_of())
+    assert out.clouds.active == ref_clouds.active
+    assert out.clouds.coverage == ref_clouds.coverage
+    assert out.clouds.shadow_strength == ref_clouds.shadows.strength
+    assert out.report.lookup is .Some(_)
+    if out.report.lookup is .Some(lk) {
+        assert lk.updates == 1u32
+        assert lk.last_upload_bytes == ref_bytes.len()
+    }
+    // Second identical query retains the LUT without re-encoding bytes!
+    let sample2 = pe_plugin.SkySample {
+        eye, seconds: 4.5f32, offline: false
+        sun: w.sun, sun_strength: w.sun_strength, fog: w.fog, clouds: w.clouds, rain: w.rain, snow: w.snow
+        cloud_type: w.cloud_type, cloud_density: w.cloud_density, cirrus: w.cirrus
+    }
+    let out2 = pe_plugin.SkyProvider.evaluate_sky(mut prov, sample2, false)
+    assert out2.table.is_empty()
+    assert out2.report.cache_reason == "retained"
+}

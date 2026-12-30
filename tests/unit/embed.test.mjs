@@ -231,7 +231,7 @@ test('threaded mouse samples follow started ticks and preview only pending look'
     return false
   })
   worker.attach({
-    can_predict:g=>g.tick()===tick,spare:()=>0,
+    can_predict:g=>g.tick()===tick,spare:()=>stalled?0:until-tick,
     start(g,depth){until=Math.max(until,tick+depth)},
     stop(){until=tick},
     queue_live(g,raw,after){const at=Math.max(until,after)+1;rows.push([at,JSON.parse(raw)]);return at},
@@ -247,19 +247,23 @@ test('threaded mouse samples follow started ticks and preview only pending look'
       width:320,height:180,scale:1,input:{pressed},pulse,lookPreview:{yawRad:.1}})
     return worker.messages.pop()
   }
+  // The clock of a run starts once its first ticks are finished, and no picture waits for them.
+  assert.equal((await frame(1,0)).tick,0)
+  assert.equal((await frame(1,0)).tick,0)
+  assert.deepEqual(rows.splice(0),[[1,{pressed:1}]])
   const first=await frame(1,2)
   assert.equal(first.tick,1)
-  assert.equal(first.inputTick,2)
+  assert.equal(first.inputTick,3)
   assert.equal(draws.at(-1).lookPreview.yaw,.2)
   stalled=true
-  assert.deepEqual(await frame(1,3),{type:'skip',sequence:2,tick:1})
+  assert.deepEqual(await frame(1,3),{type:'skip',sequence:4,tick:1})
   assert.equal(rows.length,1)
   assert.equal(draws.at(-1).lookPreview.yaw,.5)
   stalled=false
   // The pending sample gets sent once. The extra step receives held input.
-  assert.equal((await frame(0,3)).inputTick,3)
-  assert.equal((await frame(1,0,0)).inputTick,4)
-  assert.deepEqual(rows.map(([at,r])=>[at,r.lookDX,r.pressed]),[[2,2,1],[3,3,1],[4,undefined,0]])
+  assert.equal((await frame(0,3)).inputTick,4)
+  assert.equal((await frame(1,0,0)).inputTick,5)
+  assert.deepEqual(rows.map(([at,r])=>[at,r.lookDX,r.pressed]),[[3,2,1],[4,3,1],[5,undefined,0]])
   await frame(1,0,0)
   assert.equal(draws.at(-1).lookPreview,undefined)
   // Catch-up must never repeat the drag for every step.
@@ -274,12 +278,14 @@ test('threaded mouse samples follow started ticks and preview only pending look'
   // Saves and menu changes drop speculative work. A new input must land
   // after the controls already sent, even with a cold queue.
   until=tick
-  assert.equal((await frame(1,5)).inputTick,sampled.inputTick+1)
+  const last=rows.at(-1)[0]
+  assert.equal((await frame(1,5)).inputTick,last+1)
   await worker.handle({op:'save',id:'recovery'})
   const snapshot=worker.messages.pop()
+  const sent=Math.max(until,rows.at(-1)[0])
   const next=await frame(8,6)
   assert.equal(next.tick,snapshot.tick+8)
-  assert.equal(next.inputTick,sampled.inputTick+2)
+  assert.equal(next.inputTick,sent+1)
   assert.equal(rows.at(-2)[1].lookDX,6)
   assert.deepEqual(rows.at(-1),[next.inputTick+1,{pressed:1}])
 })

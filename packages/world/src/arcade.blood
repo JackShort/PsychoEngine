@@ -198,6 +198,8 @@ pub struct Arcade {
     pub mover_player_seats: Option<std.Cow<pe_codec.SortedMap<u32>>> = .None
     /// Optional per-scene rendering feature overrides (`game.environment.renderToggles`).
     pub render_toggles: Option<RenderToggles> = .None
+    /// Optional CoW-backed hot-reloaded DataTables & CurveTables registry (`W14-5`, `.None` when unused -> 0 overhead).
+    pub data_tables: Option<std.Cow<DataTableRegistry>> = .None
 }
 
 /// A world at its start, with nothing in it but what is given. Every place that builds an
@@ -1249,6 +1251,21 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
             append_arcade_movers_snapshot(mv, mut jb)
         }
     }
+    if a.data_tables is .Some(dt) {
+        let reg = dt.view()
+        if !reg.is_empty() {
+            append_arcade_data_tables_snapshot(reg, mut jb)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+@cold
+priv fn append_arcade_data_tables_snapshot(reg: DataTableRegistry, mut jb: JsonBuf) {
+    jb.push_raw(",\"dataTables\":{\"revision\":")
+    jb.push_u64(reg.revision)
+    jb.push_raw(",\"digest\":")
+    jb.push_u64(reg.digest_u64())
     jb.push_byte(125u8)
 }
 
@@ -2431,8 +2448,14 @@ priv fn arcade_run_behavior_tick<M: GameplayModule>(
         a.record_hook(mod_name,tick,"tick",1u64,label,hook_start,budget,ctx.budget)
     }
     budget = ctx.budget
-    let own = a.sdk.edit_actor(ai)
-    own[0u64].bindings[bi].state_json = st
+    let state_changed = {
+        let act = a.sdk.actor(ai)
+        act.bindings[bi].state_json != st
+    }
+    if state_changed {
+        let own = a.sdk.edit_actor(ai)
+        own[0u64].bindings[bi].state_json = st
+    }
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
 
@@ -2721,27 +2744,34 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         }
     }
 
-    // 4. Behavior `onTick` hooks on active non-batch actors.
-    let na = a.sdk.actor_count()
-    for ai in 0u64..na {
-        let (active, nb) = {
-            let act = a.sdk.actor(ai)
-            (act.active, act.bindings.len())
-        }
-        if !active { continue }
-        for bi in 0u64..nb {
-            let is_batch = {
+    // 4. Behavior `onTick` hooks on active non-batch actors (O(1) skip when no ticks apply).
+    if GameplayModule.has_any_behavior_ticks(module) {
+        let na = a.sdk.actor_count()
+        for ai in 0u64..na {
+            let (active, nb) = {
                 let act = a.sdk.actor(ai)
-                let mod_name: view str = act.bindings[bi].module
-                let b = false
-                for k in 0u64..a.sdk.behaviors.len() {
-                    if a.sdk.behaviors[k].name == mod_name && a.sdk.behaviors[k].batch { b = true; break }
-                }
-                b
+                (act.active, act.bindings.len())
             }
-            if !is_batch {
-                if arcade_run_behavior_tick(mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out) is .Err(e) {
-                    return .Err(e.message())
+            if !active { continue }
+            for bi in 0u64..nb {
+                let should_run = {
+                    let act = a.sdk.actor(ai)
+                    let mod_name: view str = act.bindings[bi].module
+                    if !GameplayModule.has_behavior_tick(module, mod_name, tick) {
+                        false
+                    } else {
+                        let is_batch = for k in 0u64..a.sdk.behaviors.len() {
+                            if a.sdk.behaviors[k].name == mod_name && a.sdk.behaviors[k].batch { break true }
+                        } else {
+                            false
+                        }
+                        !is_batch
+                    }
+                }
+                if should_run {
+                    if arcade_run_behavior_tick(mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out) is .Err(e) {
+                        return .Err(e.message())
+                    }
                 }
             }
         }
@@ -4221,7 +4251,9 @@ priv fn Arcade.consume_script_runtime_directives(mut a: Arcade, tick: u32, mut e
             .Ok(v) => move v
             .Err(why) => return .Err("${kind}: invalid JSON payload (${why})")
         }
-        if kind == "__pe.input.push" {
+        if kind.starts_with("__pe.physics_field.") {
+            let _ = a.consume_physics_field_directive(kind, parsed)?
+        } else if kind == "__pe.input.push" {
             let .Some(ctx_id) = arcade_json_str(parsed, "context") else { return .Err("__pe.input.push: missing context") }
             let seat = arcade_json_u32(parsed, "seat", 0u32)
             let prio: Option<i32> = match parsed.get_view("priority") {
@@ -4849,6 +4881,97 @@ pub fn Arcade.set_mover_player_control(mut a: Arcade, id: str, seat: Option<u32>
 pub fn Arcade.mover_player_control(a: Arcade, id: str) -> Option<u32> {
     let .Some(ps) = a.mover_player_seats else { return .None }
     ps.view().get_cloned(id)
+}
+
+// ---- Public Hot-Reloaded DataTables & CurveTables (`W14-5`) APIs ----
+
+/// Returns a CoW handle to the named `DataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.data_table(a: Arcade, name: str) -> Option<std.Cow<DataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().data_table(name)
+}
+
+/// Returns a CoW handle to the named `CompositeDataTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.composite_data_table(a: Arcade, name: str) -> Option<std.Cow<CompositeDataTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().composite(name)
+}
+
+/// Returns a CoW handle to the named `CurveTable`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn Arcade.curve_table(a: Arcade, name: str) -> Option<std.Cow<CurveTable>> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_table(name)
+}
+
+/// Evaluates `curve_name` in `table_name` at `x` with zero allocations (O(1) `.None` when dormant).
+@deterministic
+pub fn Arcade.curve_eval(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval(table_name, curve_name, x)
+}
+
+/// Evaluates the analytical derivative `dv/dx` of `curve_name` in `table_name` at `x`.
+@deterministic
+pub fn Arcade.curve_eval_derivative(a: Arcade, table_name: str, curve_name: str, x: f64) -> Option<f64> {
+    let .Some(dt) = a.data_tables else { return .None }
+    dt.view().curve_eval_derivative(table_name, curve_name, x)
+}
+
+/// Returns the global monotonic registry revision (0 when dormant).
+@deterministic
+pub fn Arcade.data_tables_revision(a: Arcade) -> u64 {
+    match a.data_tables {
+        .Some(dt) => dt.view().revision
+        .None => 0u64
+    }
+}
+
+/// Mounts (or replaces) a `DataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_data_table(mut a: Arcade, move name: str, move table: DataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_data_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CompositeDataTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_composite_data_table(mut a: Arcade, move name: str, move composite: CompositeDataTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_composite(move name, move composite)
+    }
+    a.data_tables = .Some(move reg)
+    rev
+}
+
+/// Mounts (or replaces) a `CurveTable` on `Arcade` via CoW, lazily allocating the registry on first use.
+@deterministic
+pub fn Arcade.mount_curve_table(mut a: Arcade, move name: str, move table: CurveTable) -> u64 {
+    let reg = match a.data_tables.take() {
+        .Some(existing) => move existing
+        .None => std.Cow.new(DataTableRegistry.new())
+    }
+    let rev = {
+        let own = reg.edit()
+        own[0u64].mount_curve_table(move name, move table)
+    }
+    a.data_tables = .Some(move reg)
+    rev
 }
 
 // ---- Public ArchetypeEcs Entity Auto-Sync Binding APIs ----

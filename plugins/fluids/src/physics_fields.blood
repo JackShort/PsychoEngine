@@ -1,0 +1,293 @@
+/// Cross-domain Unified Physics Field sampling for `pe-fluids` (Gas2D/Gas3D, Shallow Water,
+/// and FLIP2D/FLIP3D liquid regions) via `pe_plugin.PhysicsFieldSampler`.
+///
+/// Guarantees:
+/// - **Strictly O(1) dormant**: immediate return with 0 loops & 0 allocations whenever
+///   `!pe_plugin.PhysicsFieldSampler.has_active_fields(sampler)`.
+/// - **Full field coverage**: applies continuous force (directional, radial, vortex swirl),
+///   instantaneous explosion impulses, local gravity overrides, explicit velocity overrides,
+///   linear drag, and anchor pinning to active FLIP parcels and grid cells.
+/// - Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_fluids
+
+@deterministic @inline
+priv fn fluids_finite3(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64]) && std.f32.is_finite(a[2u64])
+}
+
+/// Applies active `sampler` fields to one `FluidRegion` (FLIP parcels or Gas/Shallow grid cells)
+/// in domain-local coordinates for substep `dt`.
+/// Strictly O(1) with 0 allocations when `!has_active_fields(sampler)`.
+@deterministic
+@overflow(wrap)
+pub fn FluidRegion.apply_physics_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut reg: FluidRegion,
+    dt: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        return 0u64
+    }
+    let a = reg.domain
+    let q_inv = inv_quat(a.q)
+    let planar = a.planar()
+    let affected: u64 = 0u64
+
+    if a.solver >= SOLVER_FLIP2D {
+        // FLIP liquid parcels: sample in world space, transform force/impulse/gravity into domain space.
+        for slot in 0u64..a.count {
+            let p = reg.parcels[slot]
+            if p.m <= 0.0f32 { continue }
+            let wp = a.world(p.x)
+            let wv = rot(a.q, p.v)
+            let sample = pe_plugin.PhysicsFieldSampler.eval_field(sampler, wp, wv, layer_mask)
+            if sample.is_empty() { continue }
+
+            let v = p.v
+            if sample.anchor {
+                v = ZERO
+            } else if sample.has_mask(pe_plugin.FIELD_MASK_VELOCITY_OVERRIDE) && fluids_finite3(sample.velocity_override) {
+                v = rot(q_inv, sample.velocity_override)
+            } else {
+                if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && fluids_finite3(sample.force) {
+                    let f_loc = rot(q_inv, sample.force)
+                    v = v_add(v, v_mul(f_loc, dt))
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && fluids_finite3(sample.impulse) {
+                    let imp_loc = rot(q_inv, sample.impulse)
+                    v = v_add(v, imp_loc)
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) && fluids_finite3(sample.gravity_override) {
+                    let g_loc = rot(q_inv, sample.gravity_override)
+                    v = v_add(v, v_mul(v_sub(g_loc, a.gravity), dt))
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_DRAG) && std.f32.is_finite(sample.drag) && sample.drag > 0.0f32 {
+                    v = v_mul(v, 1.0f32 / (1.0f32 + sample.drag * dt))
+                }
+            }
+            if planar { v[2u64] = 0.0f32 }
+            reg.parcels[slot].v = limit_vel(v, a, mut reg.stats)
+            affected += 1u64
+        }
+        return affected
+    }
+
+    // Gas2D / Gas3D and Shallow Water grid cells
+    let is_shallow = a.solver == SOLVER_SHALLOW
+    for i in 0u64..a.cells {
+        let c = reg.cells[i]
+        if c.solid != 0.0f32 { continue }
+        if is_shallow && c.d <= 1.0e-7f32 { continue }
+
+        let wp = a.world(a.point(i))
+        let wv = rot(a.q, c.v)
+        let sample = pe_plugin.PhysicsFieldSampler.eval_field(sampler, wp, wv, layer_mask)
+        if sample.is_empty() { continue }
+
+        let v = c.v
+        if sample.anchor {
+            v = ZERO
+        } else if sample.has_mask(pe_plugin.FIELD_MASK_VELOCITY_OVERRIDE) && fluids_finite3(sample.velocity_override) {
+            v = rot(q_inv, sample.velocity_override)
+        } else {
+            if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && fluids_finite3(sample.force) {
+                let f_loc = rot(q_inv, sample.force)
+                v = v_add(v, v_mul(f_loc, dt))
+            }
+            if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && fluids_finite3(sample.impulse) {
+                let imp_loc = rot(q_inv, sample.impulse)
+                v = v_add(v, imp_loc)
+            }
+            if sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) && fluids_finite3(sample.gravity_override) {
+                let g_loc = rot(q_inv, sample.gravity_override)
+                if is_shallow {
+                    v = v_add(v, v_mul(v_sub(g_loc, a.gravity), dt))
+                } else {
+                    v = v_add(v, v_mul(g_loc, dt))
+                }
+            }
+            if sample.has_mask(pe_plugin.FIELD_MASK_DRAG) && std.f32.is_finite(sample.drag) && sample.drag > 0.0f32 {
+                v = v_mul(v, 1.0f32 / (1.0f32 + sample.drag * dt))
+            }
+        }
+        if is_shallow { v[1u64] = 0.0f32 }
+        if planar { v[2u64] = 0.0f32 }
+        reg.cells[i].v = limit_vel(v, a, mut reg.stats)
+        affected += 1u64
+    }
+    affected
+}
+
+@deterministic @inline
+priv fn pf_shallow_boundary_world_point(r: FluidRegion) -> [f32; 3] {
+    let face = r.boundary.face
+    let sz = r.domain.size
+    let local: [f32; 3] = [0.5f32 * sz[0u64], 0.5f32 * sz[1u64], 0.5f32 * sz[2u64]]
+    if face == 0u32 { local[0u64] = 0.0f32 }
+    else if face == 1u32 { local[0u64] = sz[0u64] }
+    else if face == 4u32 { local[2u64] = 0.0f32 }
+    else if face == 5u32 { local[2u64] = sz[2u64] }
+    r.domain.world(local)
+}
+
+@deterministic
+@overflow(wrap)
+priv fn FluidsState.step_post_physics_core_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: FluidsState,
+    tick: u32,
+    world: Option<WorldAccess>,
+    sampler: F,
+    layer_mask: u32,
+) -> u64 {
+    s.tick = tick
+    let work = Work.default()
+    let total_affected: u64 = 0u64
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+            continue
+        }
+        if s.regions[ri].domain.moved != tick {
+            s.regions[ri].domain.frame = ZERO
+        }
+
+        if s.regions[ri].detail.on() {
+            for zi in 0u64..s.regions[ri].detail.nozzles.len() {
+                s.regions[ri].detail.nozzles[zi].geo.update(false, 0.0f32, world)
+            }
+        }
+
+        let start = s.regions[ri].domain.start
+        let interval = max_u32(s.regions[ri].domain.interval, 1u32)
+        let should_step = tick >= start && ((tick - start + 1u32) % interval) == 0u32
+        if should_step {
+            let substeps = s.regions[ri].domain.substeps
+            let dt = s.regions[ri].domain.interval.to_f32() / (SIM_HZ * substeps.to_f32())
+            let seq = s.seq
+            for step in 0u32..substeps {
+                s.regions[ri].prepare(mut work, tick, dt, world)
+                s.regions[ri].inject(tick, dt, world)
+                total_affected += s.regions[ri].apply_physics_fields(dt, sampler, layer_mask)
+                s.regions[ri].transport(mut work, tick, dt, step)
+                s.regions[ri].finish(tick, mut seq, world)
+            }
+            s.seq = seq
+            s.regions[ri].domain.time = tick
+            s.regions[ri].stats.steps = s.regions[ri].stats.steps + 1u32
+        }
+
+        if s.regions[ri].thermal.enabled {
+            let em = s.regions[ri].thermal.integrate(
+                s.regions[ri].domain,
+                s.regions[ri].cells.view_of(),
+                s.regions[ri].emission.light,
+                tick,
+            )
+            s.regions[ri].emission = em
+        } else {
+            s.regions[ri].emission.light = .None
+        }
+    }
+
+    s.refresh_gpu_caches(world)
+    s.sync_world_anchor()
+    total_affected
+}
+
+/// Advance all fluid regions during `post_physics` with live sibling Atmosphere/Ocean callbacks
+/// AND optional `pe_plugin.PhysicsFieldSampler` coupling.
+/// Strictly O(1) zero-overhead (delegates directly to `step_post_physics_with`) when dormant.
+@overflow(wrap)
+pub fn FluidsState.step_post_physics_with_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: FluidsState,
+    tick: u32,
+    world: Option<WorldAccess>,
+    air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    water: |pe_math.Vec3, f32| -> Option<pe_plugin.WaterSurfaceSample>,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 {
+    if !s.active { return 0u64 }
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 {
+        s.step_post_physics_with(tick, world, air, water)
+        return 0u64
+    }
+    let seconds = sat_sub_u32(tick, 1u32).to_f32() / SIM_HZ
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+            continue
+        }
+        let bp = s.regions[ri].boundary.provider
+        let bs = s.regions[ri].boundary.stamp
+        if bp == 0u32 || (bp == 2u32 && bs == 0u32) {
+            let sampled_wind: Option<[f32; 3]> = match air(pe_math.Vec3.from_array(s.regions[ri].domain.center), seconds) {
+                .Some(sample) => .Some(sample.wind.to_array())
+                .None => match world { .Some(w) => w.wind_override, .None => .None }
+            }
+            if sampled_wind is .Some(wind) && v_dot(wind, wind) > 1.0e-8f32 {
+                s.regions[ri].boundary.provider = 2u32
+                s.regions[ri].boundary.wind = wind
+                s.regions[ri].boundary.stamp = 0u32
+            }
+        }
+        if s.regions[ri].domain.solver == SOLVER_SHALLOW
+            && s.regions[ri].boundary.provider == 4u32
+            && s.regions[ri].boundary.stamp == 0u32
+        {
+            let wp = pf_shallow_boundary_world_point(s.regions[ri])
+            let sampled_water: Option<pe_plugin.WaterSurfaceSample> = match water(pe_math.Vec3.from_array(wp), seconds) {
+                .Some(ws) => .Some(ws)
+                .None => match world { .Some(w) => w.water_override, .None => .None }
+            }
+            if sampled_water is .Some(ws) {
+                s.regions[ri].boundary.height = ws.height
+                s.regions[ri].boundary.velocity = ws.velocity.to_array()
+            }
+        }
+    }
+    s.step_post_physics_core_fields(tick, world, sampler, layer_mask)
+}
+
+/// Standalone `FluidsState` post-physics step coupled to any `pe_plugin.PhysicsFieldSampler`.
+/// Strictly O(1) dormant (delegates directly to `step_post_physics`) when `!has_active_fields(sampler)`.
+@deterministic
+@overflow(wrap)
+pub fn FluidsState.step_with_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: FluidsState,
+    tick: u32,
+    world: Option<WorldAccess>,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 {
+    if !s.active { return 0u64 }
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 {
+        s.step_post_physics(tick, world)
+        return 0u64
+    }
+    if world is .Some(w) {
+        for ri in 0u64..s.regions.len() {
+            if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+                continue
+            }
+            let bp = s.regions[ri].boundary.provider
+            let bs = s.regions[ri].boundary.stamp
+            if bp == 0u32 || (bp == 2u32 && bs == 0u32) {
+                if w.wind_override is .Some(wind) && v_dot(wind, wind) > 1.0e-8f32 {
+                    s.regions[ri].boundary.provider = 2u32
+                    s.regions[ri].boundary.wind = wind
+                    s.regions[ri].boundary.stamp = 0u32
+                }
+            }
+            if s.regions[ri].domain.solver == SOLVER_SHALLOW
+                && s.regions[ri].boundary.provider == 4u32
+                && s.regions[ri].boundary.stamp == 0u32
+            {
+                if w.water_override is .Some(ws) {
+                    s.regions[ri].boundary.height = ws.height
+                    s.regions[ri].boundary.velocity = ws.velocity.to_array()
+                }
+            }
+        }
+    }
+    s.step_post_physics_core_fields(tick, world, sampler, layer_mask)
+}

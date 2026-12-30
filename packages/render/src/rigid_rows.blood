@@ -24,11 +24,75 @@ pub struct PlaneRows {
     previous: Vec<art.BoxProxy> = Vec.new<art.BoxProxy>()
     /// Whether the rows are other ones than those of the last frame.
     pub renewed: bool = false
+    /// Min and exclusive max touched slot in each populated interval.
+    /// Empty means the whole table must be written if renewed.
+    changes: Vec<art.RowRange> = []
     /// Boxes whose planes have found no room.
     pub fallbacks: u64 = 0u64
 }
 
 pub fn PlaneRows.new() -> PlaneRows { PlaneRows {} }
+
+/// The actor rows are ordered by leaf, even after a splice. The packed
+/// slots need not be, since a previous frame may have filled holes.
+priv fn first_plane_at(source: [PlaneRow], index: u64) -> u64 {
+    let lo = 0u64
+    let hi = source.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2u64
+        if source[m].index < index { lo = m + 1u64 } else { hi = m }
+    }
+    lo
+}
+
+/// Apply just the writes of one consecutive ActorLight frame. No caller
+/// may use this path after changing owners, clipping planes or reordering
+/// leaves. Stage edits in the spare buffers so a failed check never touches
+/// the last packed leaves or planes needed by the general path.
+fn PlaneRows.edit_packed(
+    mut p: PlaneRows, mut current: Vec<art.BoxProxy>, mut last: Vec<art.BoxProxy>,
+    raw: [art.BoxProxy], seen: [art.BoxProxy], source: [PlaneRow], ranges: [art.RowRange],
+) -> bool {
+    let count = raw.len()
+    if count < 512u64 || current.len() != count || last.len() != count || seen.len() != count
+        || source.len() != p.rows.len() || p.previous.len() != p.rows.len() || p.fallbacks != 0u64 { return false }
+    let end = 0u64
+    let edits = 0u64
+    for r in ranges {
+        if r.from < end || r.from > r.to || r.to > count { return false }
+        end = r.to
+        edits += r.to - r.from
+        if edits > count / 4u64 { return false }
+        let which = first_plane_at(source, r.from)
+        for i in r.from..r.to {
+            if seen[i].min[3] != raw[i].min[3] { return false }
+            let tag = last[i].min[3]
+            let tight = which < source.len() && source[which].index == i
+            if tight != (tag != 0.0f32) { return false }
+            current[i] = raw[i]
+            current[i].min[3] = tag
+            if tight {
+                if raw[i].albedo[3] < 0.0f32 { return false }
+                p.previous[plane_at(tag)] = source[which].row
+                which += 1u64
+            }
+        }
+    }
+    // The probe wake and plane comparison steps only ask for old values
+    // inside these ranges. The rest of the old buffer stays scratch.
+    std.mem.swap(mut current, mut last)
+    for r in ranges {
+        for i in r.from..r.to {
+            std.mem.swap(mut current[i], mut last[i])
+            let tag = current[i].min[3]
+            if tag != 0.0f32 {
+                let slot = plane_at(tag)
+                std.mem.swap(mut p.rows[slot], mut p.previous[slot])
+            }
+        }
+    }
+    true
+}
 
 /// Previous frame context for retaining packed plane slots across frames.
 pub struct PlanePrior {
@@ -176,10 +240,26 @@ priv fn PlaneRows.retain_slots(
 @inline
 priv fn plane_at(tag: f32) -> u64 { (-tag).to_u64() - 2u64 }
 
+// Bound the number of writes even if a previous repack spread the
+// changed leaves across the whole table. A range may include clean rows.
+priv const PLANE_BANDS: u64 = 16u64
+
+priv fn PlaneRows.note_change(mut p: PlaneRows, slot: u64) {
+    if p.changes.is_empty() {
+        p.changes.reserve(PLANE_BANDS)
+        for _ in 0u64..PLANE_BANDS { p.changes.push(art.RowRange { from: p.rows.len(), to: 0u64 }) }
+    }
+    let band = slot * PLANE_BANDS / p.rows.len()
+    let range = p.changes[band]
+    p.changes[band] = art.RowRange { from: std.num.min(range.from, slot), to: std.num.max(range.to, slot + 1u64) }
+    p.renewed = true
+}
+
 /// Find out after `prepare` whether these are other rows than those of the last frame. When it is
 /// known which leaves can differ and the others have the planes they had, only the rows of those
 /// are compared.
 pub fn PlaneRows.compare(mut p: PlaneRows, dynamic: [art.BoxProxy], fresh: Option<[art.RowRange]>) {
+    p.changes.clear()
     p.renewed = p.rows.len() != p.previous.len()
     if p.renewed { return }
     if fresh is .Some(ranges) {
@@ -187,8 +267,8 @@ pub fn PlaneRows.compare(mut p: PlaneRows, dynamic: [art.BoxProxy], fresh: Optio
             for at in r.from..r.to {
                 let tag = dynamic[at].min[3]
                 if tag != 0.0f32 && !art.same_row(p.rows[plane_at(tag)], p.previous[plane_at(tag)]) {
-                    p.renewed = true
-                    return
+                    if p.rows.len() < 512u64 { p.renewed = true; return }
+                    p.note_change(plane_at(tag))
                 }
             }
         }

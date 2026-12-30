@@ -12,7 +12,7 @@
 ///   `Instant` cleanse) + reactive trigger hooks + O(1) `std.Cow` clone/rollback proof
 /// - `W9` `ArchetypeEcs` (32 auto-stepped movers bound to scene actors) + `SoftBody` tetrahedral
 ///   XPBD physics + `pe_network.WorldRollbackPredictor<pe_stock.DesktopPluginSet>`
-/// - `W11-2` `sound.VoipSpatialMixer` (SOA) + `sound.Mixer` (`.AmbisonicsSoa` + mounted VOIP) +
+/// - `W11-2` `pe_voip.VoipSpatialMixer` (SOA) + `sound.Mixer` (`.AmbisonicsSoa` + `pe_voip.VoipVoiceBus`) +
 ///   `pe_audio.RayAcoustics` early reflections with strict ZERO-ALLOC hot-loop verification
 ///   (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` AND runtime `std.perf.heap_allocs() == 0`)
 /// - ALL 14 runtime `DesktopPluginSet` plugins active simultaneously (`ocean`, `destruction`,
@@ -475,10 +475,11 @@ priv fn W12bMoverModesRig.step(mut r: W12bMoverModesRig, tick: u32) {
     }
 }
 
-/// Strictly zero-allocation hot-loop wrapper for `sound.VoipSpatialMixer` + `sound.Mixer` SOA Ambisonics.
+/// Strictly zero-allocation hot-loop wrapper for `pe_voip.VoipSpatialMixer` + `sound.Mixer` SOA Ambisonics.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn w12b_audio_zero_alloc_step(
-    mut voip: sound.VoipSpatialMixer,
+    mut voip: pe_voip.VoipSpatialMixer,
+    mut voice_bus: pe_voip.VoipVoiceBus,
     mut mixer: sound.Mixer,
     pcm_clear: [f32],
     pcm_occ: [f32],
@@ -489,21 +490,21 @@ priv fn w12b_audio_zero_alloc_step(
     voip.submit_seat_pcm_960(0u16, pcm_clear)
     voip.submit_seat_pcm_960(1u16, pcm_occ)
     voip.mix_frame_960(mut voip_l, mut voip_r)
-    mixer.voip_submit_seat_pcm(0u16, pcm_clear)
-    mixer.render(mut mix_out, 2u64)
+    voice_bus.submit_seat_pcm(0u16, pcm_clear)
+    mixer.render_with_voice(mut mix_out, 2u64, mut voice_bus)
 }
 
 priv fn w12b_make_voice_pcm_960(seed_phase: u64) -> Vec<f32> {
-    let out = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
-    for i in 0u64..sound.VOIP_MIX_FRAME {
-        let t = (seed_phase + i).to_f32() / sound.VOIP_MIX_RATE
+    let out = Vec.filled<f32>(pe_voip.VOIP_MIX_FRAME, 0.0f32)
+    for i in 0u64..pe_voip.VOIP_MIX_FRAME {
+        let t = (seed_phase + i).to_f32() / pe_voip.VOIP_MIX_RATE
         out[i] = 0.28f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 440.0f32 * t)
             + 0.22f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 1320.0f32 * t)
     }
     move out
 }
 
-priv fn w12b_setup_audio_stack() -> (sound.VoipSpatialMixer, sound.Mixer, pe_audio.RayAcousticsResult, pe_audio.RayAcousticsResult) {
+priv fn w12b_setup_audio_stack() -> (pe_voip.VoipSpatialMixer, pe_voip.VoipVoiceBus, sound.Mixer, pe_plugin.RayAcousticsResult, pe_plugin.RayAcousticsResult) {
     // 1. Acoustic room + dividing concrete wall -> live BVH -> early reflections + occlusion
     let sc = pe_audio.AcousticScene.new()
     let m_conc = sc.material_index(.Concrete)
@@ -518,21 +519,22 @@ priv fn w12b_setup_audio_stack() -> (sound.VoipSpatialMixer, sound.Mixer, pe_aud
     let probe_occ = pe_audio.trace_acoustic_probe(bvh, pos_occ, listener, pe_audio.AcousticProbeConfig.default())
 
     // 2. Standalone SOA VoipSpatialMixer with ray-traced early reflections & occlusion LPF
-    let voip = sound.VoipSpatialMixer.new(.Second, 8u64)
+    let voip = pe_voip.VoipSpatialMixer.new(.Second, 8u64)
     voip.set_listener(listener, [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
     voip.set_seat_pose(0u16, pos_clear, 1.0f32, false)
     voip.set_seat_ray_acoustics(0u16, probe_clear)
     voip.set_seat_pose(1u16, pos_occ, 1.0f32, false)
     voip.set_seat_ray_acoustics(1u16, probe_occ)
 
-    // 3. Full `sound.Mixer` in SOA Ambisonics mode + RayAcoustics early reflections + mounted SOA VOIP
+    // 3. Full `sound.Mixer` in SOA Ambisonics mode + RayAcoustics early reflections + `pe_voip.VoipVoiceBus`
     let mixer = sound.Mixer.new(48000.0f64, 0.22f32)
     mixer.set_spatial_mode(.AmbisonicsSoa)
     mixer.set_listener_pose(listener, [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
     mixer.set_ray_acoustics(pe_audio.trace_acoustic_probe(bvh, pos_clear, listener, pe_audio.AcousticProbeConfig.default()))
-    mixer.enable_voip(.Second, 8u64)
-    mixer.voip_set_seat_pose(0u16, pos_clear, 0.85f32, false)
-    mixer.voip_set_seat_ray_acoustics(0u16, probe_clear)
+    let voice_bus = pe_voip.VoipVoiceBus.new()
+    voice_bus.enable(.Second, 8u64)
+    voice_bus.set_seat_pose(0u16, pos_clear, 0.85f32, false)
+    voice_bus.set_seat_ray_acoustics(0u16, probe_clear)
 
     // Bind a looping spatial ambience clip into `mixer.stream`
     let bank_res = sound.SoundBank.new(
@@ -554,7 +556,7 @@ priv fn w12b_setup_audio_stack() -> (sound.VoipSpatialMixer, sound.Mixer, pe_aud
         })
     }
 
-    (move voip, move mixer, move probe_clear, move probe_occ)
+    (move voip, move voice_bus, move mixer, move probe_clear, move probe_occ)
 }
 
 priv fn w12b_drive_sim_tick(
@@ -705,20 +707,20 @@ test "W12B-SOAK-1: 2000-tick Combined Kitchen-Sink Full-Stack CPU + Sim + Audio 
         // and W9 WorldRollbackPredictor<pe_stock.DesktopPluginSet>!
         let ab = w12b_make_ability_system()
         let mover_rig = W12bMoverModesRig.new()
-        let (voip, mixer, probe_clear, probe_occ) = w12b_setup_audio_stack()
+        let (voip, voice_bus, mixer, probe_clear, probe_occ) = w12b_setup_audio_stack()
         assert probe_clear.direct_visible && !probe_occ.direct_visible
         assert !probe_clear.early_taps.is_empty()
 
         let voice_clear = w12b_make_voice_pcm_960(0u64)
         let voice_occ = w12b_make_voice_pcm_960(480u64)
-        let voip_l = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
-        let voip_r = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let voip_l = Vec.filled<f32>(pe_voip.VOIP_MIX_FRAME, 0.0f32)
+        let voip_r = Vec.filled<f32>(pe_voip.VOIP_MIX_FRAME, 0.0f32)
         let mix_out = Vec.filled<f32>(256u64 * 2u64, 0.0f32)
 
         // Warm up audio pipeline (2 frames) so steady-state zero-alloc check measures pure hot-loop!
         for _ in 0u32..2u32 {
             w12b_audio_zero_alloc_step(
-                mut voip, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
+                mut voip, mut voice_bus, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
                 mut voip_l.view_of_mut(), mut voip_r.view_of_mut(), mut mix_out.view_of_mut(),
             )
         }
@@ -787,7 +789,7 @@ test "W12B-SOAK-1: 2000-tick Combined Kitchen-Sink Full-Stack CPU + Sim + Audio 
             let aa0 = std.perf.heap_allocs()
             let ac0 = std.perf.buffer_copies()
             w12b_audio_zero_alloc_step(
-                mut voip, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
+                mut voip, mut voice_bus, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
                 mut voip_l.view_of_mut(), mut voip_r.view_of_mut(), mut mix_out.view_of_mut(),
             )
             audio_total_allocs += std.perf.heap_allocs() - aa0

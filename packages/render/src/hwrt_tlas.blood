@@ -849,6 +849,13 @@ pub struct HwrtSkinnedCharacter {
     pub blas_built: bool = false
     pub blas_builds: u64 = 0u64
     pub blas_refits: u64 = 0u64
+    /// Count of internal `skin_to_blas_verts` compute dispatches (0 when sharing an external deformer buffer).
+    pub skin_dispatches: u64 = 0u64
+    /// Count of BLAS builds/refits fed directly from a shared external deformed vertex buffer.
+    pub external_blas_updates: u64 = 0u64
+    /// Optional shared deformed vertex view `(buffer, first_vertex, byte_stride)` written by a
+    /// `SKIN_REPLACED` compute deformer; skips `skin_to_blas_verts` completely when bound.
+    pub external_deformed_vb: Option<(pe_gpu_abi.Buffer, u32, u32)> = .None
     pub blas: pe_gpu_abi.Blas
     pub rest_vb: pe_gpu_abi.Buffer
     pub deformed_vb: pe_gpu_abi.Buffer
@@ -991,25 +998,53 @@ pub fn HwrtSkinnedCharacter.upload_pose_dual_quats(
     dev.queue_write_buffer(ch.params_buf, 0u32, std.pod.to_bytes<HwrtSkinParamsGpu>(params))?
 }
 
-/// Dispatches `skin_to_blas_verts` on GPU into `deformed_vb` and immediately records
-/// `OP_BUILD_BLAS` (initial frame) or `OP_REFIT_BLAS` (subsequent animated frames)!
+/// Binds an external shared deformed vertex buffer `(buf, first_vertex, byte_stride)` so
+/// `encode_skin_and_update_blas` skips `skin_to_blas_verts` and builds/refits the BLAS directly
+/// from the same model-local deformed positions read by raster, shadows, and VisBuffer.
+pub fn HwrtSkinnedCharacter.bind_external_deformed_vb(
+    mut ch: HwrtSkinnedCharacter,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) {
+    ch.external_deformed_vb = .Some((buf, first_vertex, byte_stride))
+}
+
+/// Clears any external deformed vertex view, reverting to internal `skin_to_blas_verts`.
+pub fn HwrtSkinnedCharacter.clear_external_deformed_vb(mut ch: HwrtSkinnedCharacter) {
+    ch.external_deformed_vb = .None
+}
+
+/// Dispatches `skin_to_blas_verts` on GPU into `deformed_vb` (skipped completely when
+/// `external_deformed_vb` is bound) and immediately records `OP_BUILD_BLAS` (initial frame)
+/// or `OP_REFIT_BLAS` (subsequent animated frames)!
 pub fn HwrtSkinnedCharacter.encode_skin_and_update_blas(
     mut ch: HwrtSkinnedCharacter,
     mut enc: pe_gpu_abi.CommandEncoder,
     skin_pipe: pe_gpu_abi.ComputePipeline,
 ) {
     if !ch.visible || ch.vertex_count == 0u32 { return }
-    let no_dyn: [u32; 0] = []
-    enc.begin_compute_pass("hwrt_skin_to_blas")
-    enc.set_compute_pipeline(skin_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ch.skin_bg, no_dyn)
-    enc.dispatch_workgroups((ch.vertex_count + 63u32) / 64u32, 1u32, 1u32)
-    enc.end_compute_pass()
+    let (vb, first_v, stride) = match ch.external_deformed_vb {
+        .Some((ext_buf, ext_first, ext_stride)) => {
+            ch.external_blas_updates += 1u64
+            (ext_buf, ext_first, ext_stride)
+        }
+        .None => {
+            let no_dyn: [u32; 0] = []
+            enc.begin_compute_pass("hwrt_skin_to_blas")
+            enc.set_compute_pipeline(skin_pipe)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ch.skin_bg, no_dyn)
+            enc.dispatch_workgroups((ch.vertex_count + 63u32) / 64u32, 1u32, 1u32)
+            enc.end_compute_pass()
+            ch.skin_dispatches += 1u64
+            (ch.deformed_vb, 0u32, HWRT_DEFORMED_VERTEX_STRIDE)
+        }
+    }
 
     let tri = [pe_gpu_abi.TreeTriangles {
-        vertices: ch.deformed_vb
-        first_vertex: 0u32
-        stride: HWRT_DEFORMED_VERTEX_STRIDE
+        vertices: vb
+        first_vertex: first_v
+        stride
         indices: ch.index_buf
         first_index: 0u32
     }]
@@ -1171,6 +1206,46 @@ pub fn HwrtTlasManager.set_character_transform(mut mgr: HwrtTlasManager, idx: u3
     let i = idx.to_u64()
     if i < mgr.skinned_characters.len() {
         mgr.skinned_characters[i].world = world
+    }
+}
+
+/// Binds an external shared deformed vertex buffer view on skinned character `idx`.
+pub fn HwrtTlasManager.bind_character_external_deformed_vb(
+    mut mgr: HwrtTlasManager,
+    idx: u32,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) {
+    let i = idx.to_u64()
+    if i < mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].bind_external_deformed_vb(buf, first_vertex, byte_stride)
+    }
+}
+
+/// Binds an external shared deformed vertex buffer view on any skinned character matching `custom_id`.
+pub fn HwrtTlasManager.bind_external_deformed_vb_by_custom_id(
+    mut mgr: HwrtTlasManager,
+    custom_id: u32,
+    buf: pe_gpu_abi.Buffer,
+    first_vertex: u32,
+    byte_stride: u32,
+) -> bool {
+    let matched = false
+    for i in 0u64..mgr.skinned_characters.len() {
+        if mgr.skinned_characters[i].custom_id == custom_id {
+            mgr.skinned_characters[i].bind_external_deformed_vb(buf, first_vertex, byte_stride)
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Clears any external deformed vertex buffer view on skinned character `idx`.
+pub fn HwrtTlasManager.clear_character_external_deformed_vb(mut mgr: HwrtTlasManager, idx: u32) {
+    let i = idx.to_u64()
+    if i < mgr.skinned_characters.len() {
+        mgr.skinned_characters[i].clear_external_deformed_vb()
     }
 }
 

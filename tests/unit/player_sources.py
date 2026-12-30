@@ -84,6 +84,17 @@ class PlayerSources(unittest.TestCase):
         self.write("packages/world/src/a.blood", "rules\r\n")
         self.assertEqual(sources.digest(self.root), start)
 
+    def test_a_converted_shader_table_cannot_share_a_player_mark(self):
+        name = "packages/world/src/game_material_texts.blood"
+        source = 'pub const MATERIAL_STDLIB: str = r#"let n=1;\nreturn n;"#\n'
+        self.write(name, source)
+        expected = sources.digest(self.root)
+        self.write(name, source.replace("\n", "\r\n"))
+        with self.assertRaisesRegex(ValueError, "game_material_texts.blood contains CRLF"):
+            sources.digest(self.root)
+        self.write(name, source)
+        self.assertEqual(sources.digest(self.root), expected)
+
     def test_a_missing_package_is_an_error(self):
         self.write("packages/world/package.blood", 'Package { name: "world", deps: [Dep { name: "gone" }] }\n')
         with self.assertRaisesRegex(ValueError, "No package 'gone'"):
@@ -190,9 +201,14 @@ class PlayerSources(unittest.TestCase):
             self.assertIn(used, folders)
         for unused in ("packages/engine", "targets/pe", "targets/player-web", "plugins/modeler"):
             self.assertNotIn(unused, folders)
-        self.assertIn("packages/render/shaders/path_trace.wgsl", sources.names())
+        names = sources.names()
+        self.assertIn("packages/render/shaders/main.wgsl", names)
+        # The offline tracer has its own package. It contributes to the
+        # desktop mark exactly when the player links that package.
+        self.assertEqual("plugins/path-tracer/shaders/path_trace.wgsl" in names, "plugins/path-tracer" in folders)
         folders = [p.relative_to(ROOT).as_posix() for p in sources.linked(package=sources.WEB_PLAYER)]
         self.assertIn("packages/render", folders)
+        self.assertNotIn("plugins/path-tracer", folders)
         self.assertNotIn("targets/player-desktop", folders)
         # The engine reads the same texts. Exactly one place for each is written by the build.
         text = (ROOT / "packages/world/src/player_sources.blood").read_bytes()

@@ -382,7 +382,7 @@ priv fn w12bs_w10_toggles_off() -> pe_render.RenderToggles {
         ddgi: true
         clouds: false
         fog: true
-        vsm: true
+        vsm: false
         mega_lights: true
         vis_binned: false
         hwrt_tlas: false
@@ -634,6 +634,16 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         let hair_draws: u64 = 0u64
         let rt_composites: u64 = 0u64
         let bindless_dispatches: u64 = 0u64
+        let up_ext = pe_plugin.RenderExtensionBundle {
+            upscaler: pe_upscalers.VendorUpscalerProvider.from_policy(
+                pe_upscalers.CrossVendorUpscalerPolicy { requested: .MetalFxTemporal },
+                .None,
+            )
+            shadow: pe_vsm.VsmShadowProvider.dormant()
+            bloom: pe_plugin.NoBloomExtension {}
+            subsurface: pe_plugin.NoSubsurfaceExtension {}
+            lighting: pe_plugin.NoLightingExtension {}
+        }
 
         for fi in 0u32..300u32 {
             // 1. Mid-soak viewport resizes: 640x360 -> 1280x720 -> 960x540 -> 640x360
@@ -663,7 +673,9 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             if fi == 60u32 || fi == 120u32 || fi == 180u32 || fi == 240u32 {
                 w10_enabled = false
                 painter.set_render_toggles(mut k, w12bs_w10_toggles_off())?
-                assert !painter.has_w10_resources()
+                up_ext.upscaler.set_policy(mut k.dev, pe_upscalers.CrossVendorUpscalerPolicy { requested: .None }, .None)
+                up_ext.shadow.sync_enabled(mut k.dev, false)
+                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu()
                 toggle_flips += 1u32
                 did_toggle = true
             } else if fi == 65u32 || fi == 125u32 || fi == 185u32 || fi == 245u32 {
@@ -671,10 +683,10 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 use_pt = !use_pt
                 use_fsr = !use_fsr
                 painter.set_restir_pt_mode(mut k, use_pt)
-                let up_pol = pe_render.CrossVendorUpscalerPolicy {
+                let up_pol = pe_upscalers.CrossVendorUpscalerPolicy {
                     requested: if use_fsr { .Fsr3Temporal } else { .MetalFxTemporal }
                 }
-                painter.set_upscaler_policy(up_pol, .None)
+                up_ext.upscaler.set_policy(mut k.dev, up_pol, .None)
                 painter.set_render_toggles(mut k, w12bs_all_toggles_on())?
                 toggle_flips += 1u32
                 did_toggle = true
@@ -715,8 +727,9 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             let last_depth_view: Option<pe_gpu_abi.ImageView> = .None
             let last_color_view: Option<pe_gpu_abi.ImageView> = .None
 
+            up_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
             let onset = pe_render.Onset { cut: fi == 0u32 || did_resize || did_toggle, jitter: true, read: false }
-            let sent = match painter.next_with_stages(
+            let sent = match painter.next_with_stages_and_extensions(
                 mut k, pic, onset,
                 { stage: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
                     // 1. Atmosphere (Hillaire 4-LUT + 32^3 Aerial Perspective on real depth)
@@ -744,6 +757,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                         }
                     }
                 },
+                mut up_ext,
             ) {
                 .Ok(f) => f
                 .Err(why) => { std.test.assert_eq("Painter.next_with_stages @f${fi}: ${why}", why, ""); return }
@@ -783,7 +797,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             }
 
             if w10_enabled {
-                if painter.uses_vsm() { saw_vsm = true }
+                if painter.uses_ext_shadow() && up_ext.shadow.uses_vsm() { saw_vsm = true }
                 if painter.uses_mega_lights() { saw_megalights = true }
                 if painter.uses_hwrt_tlas() { saw_hwrt = true }
                 if painter.uses_vis_binned() { saw_vis = true }
@@ -793,7 +807,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                     if use_pt { saw_restir_pt = true } else { saw_restir_gi = true }
                 }
                 if painter.uses_hdr10_display() { saw_hdr10 = true }
-                if painter.uses_cross_vendor_upscale() { saw_upscale = true }
+                if painter.uses_ext_upscaler() { saw_upscale = true }
             }
 
             // Sample real Apple Metal VRAM & live lease counts BEFORE Painter.leave at matching 640x360 frames!
@@ -819,6 +833,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         assert atmo_passes_total >= 600u64 && hetero_passes_total >= 300u64
 
         // Full teardown of ALL sidecars + plugins + Painter -> 0 Metal validation errors, 0 leaked GPU leases!
+        pe_plugin.RenderExtensions.retire(mut up_ext, mut k.dev)
         atmo.retire_all(mut k.dev)
         fluids.retire_all(mut k.dev)
         hair_sidecar.give_back(mut k)

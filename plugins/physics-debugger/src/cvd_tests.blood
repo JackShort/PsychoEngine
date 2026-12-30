@@ -1,0 +1,343 @@
+/// Wave W14-3: Chaos Visual Debugger (CVD) plugin verification suite.
+/// Records a real multi-tick colliding + jointed + field-driven + raycasted `world.Physics`
+/// simulation into `CVD1` binary bytes and verifies:
+/// - Delta compression beats raw all-keyframe encoding
+/// - 100% lossless `encode_stream` / `decode_stream` roundtrip + FNV-1a integrity verification
+/// - Corruption detection on tampered stream bytes
+/// - Scrubbable `CvdSession.seek(tick)`, `step_forward()`, `step_backward()` match every tick bit-for-bit
+/// - `query_body_trajectory`, `find_high_impulse_contacts`, `find_tunneling_candidates`, `diff_sessions`, `summary_json`
+/// - `PhysicsDebuggerPlugin` `AuthorPlugin` command registration.
+namespace pe_physics_debugger
+
+priv fn cvd_test_world() -> world.Physics {
+    let w = world.Physics.default()
+
+    // 20 static/sleeping background bodies so delta compression skips unchanged rows
+    for i in 0u64..20u64 {
+        let sb = world.Body.default()
+        sb.kind = .Static
+        sb.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        let id = if i < 10u64 { "bg_0${i}" } else { "bg_${i}" }
+        assert w.insert(id, sb, [20.0f32 + i.to_f32() * 2.0f32, 0.5f32, 10.0f32], world.IDENTITY_QUAT) is .Ok(_)
+    }
+
+    // Colliding falling box that drops onto flat terrain y=0 with strong impact impulse
+    let dropper = world.Body.default()
+    dropper.kind = .Dynamic
+    dropper.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    dropper.mass = 4.0f32
+    dropper.restitution = 0.25f32
+    assert w.insert("dropper", dropper, [0.0f32, 2.2f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+
+    // Jointed pendulum pair (anchor_static + bob_dyn connected by Ball joint)
+    let pivot = world.Body.default()
+    pivot.kind = .Static
+    pivot.shape = .Sphere { radius: 0.2f32 }
+    assert w.insert("pend_pivot", pivot, [-4.0f32, 4.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+
+    let bob = world.Body.default()
+    bob.kind = .Dynamic
+    bob.shape = .Sphere { radius: 0.35f32 }
+    bob.mass = 2.0f32
+    assert w.insert("pend_bob", bob, [-2.5f32, 4.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+
+    let j = world.Joint.default("pend_pivot", "pend_bob")
+    j.id = .Some("pendulum_joint")
+    j.anchor_a = [0.0f32, 0.0f32, 0.0f32]
+    j.anchor_b = [-1.5f32, 0.0f32, 0.0f32]
+    j.kind = .Ball
+    assert w.add_joint(move j) is .Ok(_)
+
+    // High-speed projectile for tunneling candidate detection
+    let bullet = world.Body.default()
+    bullet.kind = .Dynamic
+    bullet.shape = .Sphere { radius: 0.15f32 }
+    bullet.mass = 0.5f32
+    bullet.gravity_scale = 0.0f32
+    bullet.velocity = [90.0f32, 0.0f32, 0.0f32] // ~1.5 m per 60 Hz tick
+    assert w.insert("bullet", bullet, [0.0f32, 6.0f32, -5.0f32], world.IDENTITY_QUAT) is .Ok(_)
+
+    // Active physics fields: transient radial impulse + persistent drag/vortex
+    assert w.add_field(world.PhysicsField {
+        id: 1u32
+        enabled: true
+        lifetime_ticks: .Some(3u32)
+        layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [-4.0f32, 3.0f32, 0.0f32], radius: 5.0f32 }
+        falloff: .Linear
+        op: .RadialImpulse { magnitude: 6.0f32 }
+    }) is .Ok(_)
+    assert w.add_field(world.PhysicsField {
+        id: 2u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [0.0f32, 2.0f32, 0.0f32], radius: 8.0f32 }
+        falloff: .Constant
+        op: .LinearDrag { coefficient: 0.5f32 }
+    }) is .Ok(_)
+
+    w
+}
+
+priv fn run_recorded_sim(
+    mut w: world.Physics,
+    ticks: u64,
+    keyframe_interval: u32,
+) -> (Vec<world.PhysicsDebugFrame>, Vec<u8>) {
+    let terrain = world.Terrain.flat(0.0f32)
+    let recorder = CvdRecorder.new(keyframe_interval)
+    let raw_frames = Vec.with_capacity<world.PhysicsDebugFrame>(ticks)
+
+    for t in 1u64..(ticks + 1u64) {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+
+        // Perform real scene queries (raycast + overlap) and trace them
+        let ray_q = world.PhysicsQuery.Ray {
+            origin: [0.0f32, 10.0f32, 0.0f32]
+            direction: [0.0f32, -1.0f32, 0.0f32]
+            distance: 20.0f32
+            filter: world.QueryFilter.default()
+        }
+        let .Ok(ray_hits) = w.query(terrain, ray_q) else { assert false; break }
+        let ray_trace = world.PhysicsQueryTrace.from_query_hits(ray_q, ray_hits.view_of())
+
+        let ov_q = world.PhysicsQuery.Overlap {
+            shape: .Sphere { radius: 2.0f32 }
+            translation: [0.0f32, 1.0f32, 0.0f32]
+            rotation: world.IDENTITY_QUAT
+            filter: world.QueryFilter.default()
+        }
+        let .Ok(ov_hits) = w.query(terrain, ov_q) else { assert false; break }
+        let ov_trace = world.PhysicsQueryTrace.from_query_hits(ov_q, ov_hits.view_of())
+
+        let qs: Vec<world.PhysicsQueryTrace> = [move ray_trace, move ov_trace]
+        let captured = w.capture_debug_frame(t, qs.view_of())
+        raw_frames.push(captured.clone_frame())
+        recorder.record_debug_frame(move captured)
+    }
+
+    let bytes = recorder.encode()
+    (move raw_frames, move bytes)
+}
+
+test "w14_cvd_roundtrip_compression_seek_and_queries" {
+    let w = cvd_test_world()
+    let (originals, compressed_bytes) = run_recorded_sim(mut w, 45u64, 15u32)
+    assert originals.len() == 45u64
+
+    // 1. Magic header check
+    assert compressed_bytes.len() >= 16u64
+    assert compressed_bytes[0u64] == 67u8 // 'C'
+    assert compressed_bytes[1u64] == 86u8 // 'V'
+    assert compressed_bytes[2u64] == 68u8 // 'D'
+    assert compressed_bytes[3u64] == 49u8 // '1'
+
+    // 2. Delta compression strictly beats raw all-keyframe encoding (kfi=1)
+    let raw_all_kf_bytes = encode_stream(originals.view_of(), 1u32)
+    assert compressed_bytes.len() < raw_all_kf_bytes.len()
+    // With 20 static bodies skipped on 42 of 45 frames, savings should be substantial (> 40%)
+    assert compressed_bytes.len() * 10u64 < raw_all_kf_bytes.len() * 6u64
+
+    // 3. Lossless `decode_stream` roundtrip (bit-exact across all 45 ticks)
+    let .Ok(decoded) = decode_stream(compressed_bytes.view_of()) else { assert false; return }
+    assert decoded.len() == originals.len()
+    for i in 0u64..originals.len() {
+        assert decoded[i] == originals[i]
+        assert cvd_frame_digest(decoded[i]) == cvd_frame_digest(originals[i])
+    }
+
+    // 4. Corruption detection: flipping a bit in the payload fails FNV-1a verification
+    let tampered = compressed_bytes.clone()
+    let mid_byte = tampered.len() / 2u64
+    tampered[mid_byte] = tampered[mid_byte] ^ 0x55u8
+    assert decode_stream(tampered.view_of()) is .Err(_)
+
+    // 5. Scrubbable `CvdSession`: seek(tick) reconstructs exact state from nearest prior keyframe + deltas
+    let .Ok(session) = CvdSession.from_bytes(compressed_bytes.view_of()) else { assert false; return }
+    assert session.frame_count() == 45u64
+    assert session.keyframe_interval() == 15u32
+
+    // Random / reverse / forward seeks across all keyframe intervals (1..=45)
+    let probe_ticks: [u64; 9] = [45u64, 31u64, 15u64, 1u64, 29u64, 16u64, 44u64, 2u64, 30u64]
+    for pi in 0u64..9u64 {
+        let tk = probe_ticks[pi]
+        let .Ok(f) = session.seek(tk) else { assert false; return }
+        assert f == originals[tk - 1u64]
+    }
+    // Exhaustive check across all 45 ticks
+    for tk in 1u64..46u64 {
+        let .Ok(f) = session.seek(tk) else { assert false; return }
+        assert f == originals[tk - 1u64]
+    }
+
+    // step_forward and step_backward
+    let .Ok(f14) = session.seek(14u64) else { assert false; return }
+    assert f14 == originals[13u64]
+    let .Some(f15) = session.step_forward() else { assert false; return }
+    assert f15 == originals[14u64]
+    let .Some(f16) = session.step_forward() else { assert false; return }
+    assert f16 == originals[15u64]
+    let .Some(f15_back) = session.step_backward() else { assert false; return }
+    assert f15_back == originals[14u64]
+
+    // Verify contacts, joints, fields, and queries were all genuinely recorded
+    let any_joint_impulse = false
+    let any_ray_hit = false
+    for i in 0u64..originals.len() {
+        if !originals[i].joints.is_empty() {
+            let ji = originals[i].joints[0u64].linear_impulse
+            if std.f32.abs(ji[0u64]) + std.f32.abs(ji[1u64]) + std.f32.abs(ji[2u64]) > 1.0e-4f32 {
+                any_joint_impulse = true
+            }
+        }
+        if !originals[i].queries.is_empty() && originals[i].queries[0u64].hit {
+            any_ray_hit = true
+        }
+    }
+    assert any_joint_impulse
+    assert any_ray_hit
+    // Transient field #1 expired after tick 3 (2 fields on tick 1..2, 1 field from tick 3 onward)
+    assert originals[0u64].fields.len() == 2u64
+    assert originals[4u64].fields.len() == 1u64
+
+    // 6. Trajectory query
+    let traj = session.query_body_trajectory("dropper", 5u64, 40u64)
+    assert traj.len() == 36u64
+    assert traj[0u64].tick == 5u64
+    assert traj[35u64].tick == 40u64
+    assert traj[0u64].translation[1u64] > traj[35u64].translation[1u64]
+
+    // 7. High-impulse contact finder catches dropper's floor impact
+    let impacts = session.find_high_impulse_contacts(5.0f32)
+    assert !impacts.is_empty()
+    let found_dropper = false
+    for ii in 0u64..impacts.len() {
+        if impacts[ii].a == "dropper" || impacts[ii].b == "dropper" {
+            found_dropper = true
+            assert impacts[ii].normal_impulse >= 5.0f32
+        }
+    }
+    assert found_dropper
+
+    // 8. Tunneling candidate finder catches 90 m/s bullet (~1.5 m/tick > 1.0 m threshold) and ignores bg/dropper
+    let tunnels = session.find_tunneling_candidates(1.0f32)
+    assert !tunnels.is_empty()
+    for ti in 0u64..tunnels.len() {
+        assert tunnels[ti].body_id == "bullet"
+        assert tunnels[ti].step_displacement > 1.0f32
+    }
+
+    // 9. Summary JSON is valid RFC 8259 JSON with expected fields
+    let summary = session.summary_json()
+    assert summary.contains("\"format\":\"CVD1\"")
+    assert summary.contains("\"frameCount\":45")
+    assert summary.contains("\"keyframeCount\":3")
+    assert summary.contains("\"deltaFrameCount\":42")
+    assert (try std.json.Value.parse(summary)) is .Ok(_)
+}
+
+test "w14_cvd_diff_sessions_pinpoints_exact_divergence" {
+    let w1 = cvd_test_world()
+    let w2 = cvd_test_world()
+    let terrain = world.Terrain.flat(0.0f32)
+
+    let rec1 = CvdRecorder.new(15u32)
+    let rec2 = CvdRecorder.new(15u32)
+    let empty_q: [world.PhysicsQueryTrace; 0] = []
+
+    for tick in 1u64..36u64 {
+        // Inject a tiny deterministic perturbation on tick 22 in run 2 ONLY
+        if tick == 22u64 {
+            assert w2.apply("pend_bob", .Impulse { v: [0.0f32, 0.0f32, 0.25f32] }) is .Ok(_)
+        }
+        assert w1.step(terrain, -100.0f32) is .Ok(_)
+        assert w2.step(terrain, -100.0f32) is .Ok(_)
+        rec1.record_frame(w1, tick, empty_q)
+        rec2.record_frame(w2, tick, empty_q)
+    }
+
+    let .Ok(s1) = rec1.into_session() else { assert false; return }
+    let .Ok(s2) = rec2.into_session() else { assert false; return }
+
+    // Self-diff reports zero divergence
+    let .Ok(s1_copy) = CvdSession.from_bytes(s1.to_bytes().view_of()) else { assert false; return }
+    assert diff_sessions(s1, s1_copy) is .None
+
+    // Cross-run diff pinpoints exact tick 22 and body `"pend_bob"`
+    let .Some(div) = diff_sessions(s1, s2) else { assert false; return }
+    assert div.tick == 22u64
+    assert div.frame_index == 21u64
+    assert div.body_id == .Some("pend_bob")
+    assert div.digest_a != div.digest_b
+    assert div.vel_diff > 0.01f32
+}
+
+test "w14_cvd_author_plugin_registers_commands" {
+    let plugin = PhysicsDebuggerPlugin {}
+    assert pe_plugin.AuthorPlugin.id(plugin).as_str() == PHYSICS_DEBUGGER_PLUGIN_ID
+    let reg = pe_plugin.CommandRegistry.new()
+    let ok = true
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { ok = false } }
+    assert ok
+    assert reg.len() == 2u64
+    assert reg.contains("physics.cvd.summary")
+    assert reg.contains("physics.cvd.diff")
+
+    // Exercise live `AuthorPlugin.execute_command` via `dispatch_author_command`
+    let w = cvd_test_world()
+    let (_, bytes) = run_recorded_sim(mut w, 4u64, 2u32)
+    let b64 = pe_codec.base64_encode(bytes.view_of())
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let summary_out = ""
+    let exec_ok = true
+    summary_out = pe_plugin.dispatch_author_command(
+        plugin, reg, mut ctx, "physics.cvd.summary", "{\"stream_base64\":\"${b64}\"}"
+    ) catch { _ => { exec_ok = false; "" } }
+    assert exec_ok
+    assert summary_out.contains("\"format\":\"CVD1\"")
+    assert summary_out.contains("\"frameCount\":4")
+}
+
+test "w14_cvd_query_body_trajectory_jumps_directly_to_governing_keyframe" {
+    let w = cvd_test_world()
+    let (originals, compressed_bytes) = run_recorded_sim(mut w, 45u64, 15u32)
+    let .Ok(session) = CvdSession.from_bytes(compressed_bytes.view_of()) else { assert false; return }
+
+    // Reference trajectory for ticks 35..=42 (governed by keyframe at index 30, tick 31)
+    let ref_traj = session.query_body_trajectory("dropper", 35u64, 42u64)
+    assert ref_traj.len() == 8u64
+    for i in 0u64..8u64 {
+        let tk = 35u64 + i
+        assert ref_traj[i].tick == tk
+        let orig_f = originals[tk - 1u64]
+        let matched = false
+        for bi in 0u64..orig_f.bodies.len() {
+            if orig_f.bodies[bi].id == "dropper" {
+                assert ref_traj[i].translation == orig_f.bodies[bi].translation
+                assert ref_traj[i].velocity == orig_f.bodies[bi].velocity
+                matched = true
+                break
+            }
+        }
+        assert matched
+    }
+
+    // Corrupt ALL frames before governing keyframe index 30 (indices 0..30) by wiping
+    // keyframe bodies & digests. Because `query_body_trajectory` jumps directly to keyframe 30,
+    // querying ticks 35..=42 MUST still return the exact bit-identical trajectory!
+    for i in 0u64..30u64 {
+        session.archive.frames[i].keyframe_bodies.clear()
+        session.archive.frames[i].digest = 0xdead_beefu64
+    }
+    let jumped_traj = session.query_body_trajectory("dropper", 35u64, 42u64)
+    assert jumped_traj == ref_traj
+
+    // Exact keyframe start tick (31..=33) and empty out-of-range queries
+    let kf_start_traj = session.query_body_trajectory("dropper", 31u64, 33u64)
+    assert kf_start_traj.len() == 3u64
+    assert kf_start_traj[0u64].tick == 31u64
+    assert kf_start_traj[2u64].tick == 33u64
+    assert session.query_body_trajectory("dropper", 100u64, 120u64).is_empty()
+    assert session.query_body_trajectory("dropper", 40u64, 30u64).is_empty()
+}

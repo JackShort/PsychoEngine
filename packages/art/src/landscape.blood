@@ -1200,3 +1200,101 @@ pub fn landscape_thicket(mut m: Mesh, p: pe_math.Vec3, r: f32, mut d: pe_math.Di
         spray(mut m, base, tip, pe_math.Vec3.new(-sin, d.f(-0.46f32, 0.46f32), cos).scale(r * 0.426f32), n, uv, c)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Understory Cover & House Clearings (`cover.rs`, `origin/main` `clearing.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CoverSpeciesSpec {
+    pub seed: u32
+    pub density: f32
+    pub tint_rgb: u32
+    pub min_height: f32
+    pub max_height: f32
+    pub width: f32
+    pub max_slope_deg: f32
+}
+
+/// Candidate understory plants tried per 16 m tile (`crates/art/src/cover.rs::candidates`).
+@deterministic
+pub fn cover_candidates(density: f32, vegetation: f32, compact: bool) -> u64 {
+    let scale = if compact { 0.56f32 } else { 1.0f32 }
+    std.f32.round(pe_math.f32_max(256.0f32 * density * vegetation * scale, 0.0f32)).to_u64()
+}
+
+/// Rotated horizontal clearing rectangle (`origin/main:crates/art/src/clearing.rs::Area`).
+@derive(Copy, Eq, Show)
+pub struct ClearingArea {
+    pub at: pe_math.Vec3
+    pub turn: pe_math.Quat
+    pub center: pe_math.Vec2
+    pub half: pe_math.Vec2
+}
+
+@deterministic
+pub fn ClearingArea.contains(area: ClearingArea, p: pe_math.Vec3) -> bool {
+    let inv_q = area.turn.normalize().conjugate()
+    let local = inv_q.mul_vec3(p.sub(area.at))
+    std.f32.abs(local.x - area.center.x) <= area.half.x
+        && std.f32.abs(local.z - area.center.y) <= area.half.y
+}
+
+/// Removes every whole plant in `m` that has any corner inside any `ClearingArea` and
+/// compacts vertices & indices (`origin/main:crates/art/src/clearing.rs::Clearings::mow`).
+@deterministic
+pub fn mow_clearings(areas: [ClearingArea], mut m: Mesh) {
+    if areas.len() == 0u64 || m.verts.len() == 0u64 || m.indices.len() < 3u64 {
+        return
+    }
+    let kept = Vec.with_capacity<u32>(m.indices.len())
+    let from: u64 = 0u64
+    let has_last = false
+    let last_max: u32 = 0u32
+    let tri_count = m.indices.len() / 3u64
+
+    let flush_plant = |f0: u64, f1: u64| {
+        let hit = for k in f0..f1 {
+            let vp = pe_math.Vec3.from_array(m.verts[m.indices[k].to_u64()].pos)
+            let in_any = for ai in 0u64..areas.len() {
+                if areas[ai].contains(vp) { break true }
+            } else { false }
+            if in_any { break true }
+        } else { false }
+        if !hit {
+            for k in f0..f1 { kept.push(m.indices[k]) }
+        }
+    }
+
+    for tk in 0u64..tri_count {
+        let i0 = m.indices[tk * 3u64]
+        let i1 = m.indices[tk * 3u64 + 1u64]
+        let i2 = m.indices[tk * 3u64 + 2u64]
+        let least = min_u32(min_u32(i0, i1), i2)
+        let most = max_u32(max_u32(i0, i1), i2)
+        if has_last && least > last_max {
+            flush_plant(from, tk * 3u64)
+            from = tk * 3u64
+        }
+        if !has_last || most > last_max {
+            last_max = most
+            has_last = true
+        }
+    }
+    flush_plant(from, m.indices.len())
+
+    if kept.len() == m.indices.len() { return }
+    let remap = Vec.filled<u32>(m.verts.len(), 0xffff_ffffu32)
+    let new_verts = Vec.new<Vertex>()
+    for k in 0u64..kept.len() {
+        let old_v = kept[k].to_u64()
+        if remap[old_v] == 0xffff_ffffu32 {
+            remap[old_v] = new_verts.len().to_u32()
+            new_verts.push(m.verts[old_v])
+        }
+        kept[k] = remap[old_v]
+    }
+    m.verts = move new_verts
+    m.indices = move kept
+}
+

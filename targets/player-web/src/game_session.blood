@@ -417,11 +417,14 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
     WebGameSession.open_owned(world_text.clone(), code_bytes)
 }
 
-pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Result<WebGameSession, str> {
+pub fn WebGameSession.open_owned(
+    move world_text: str, code_bytes: [u8], level: Option<str> = .None,
+) -> Result<WebGameSession, str> {
     let reading = read_web_project(world_text)
     check_web_rules(reading)?
     let project = move reading.project
     let issues = move reading.issues
+    if level is .Some(id) { project.select_opening_level(id)? }
 
     let script_src = if !code_bytes.is_empty() {
         std.text.from_utf8_lossy(code_bytes)
@@ -436,15 +439,7 @@ pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Resu
     }
     let audio_limits = project.budgets().assets
     let (run, started_as_game) = build_run_for_project_owned(move project, script_src, seed)?
-    let tpl = std.mem.take(mut run.template)
-    let linked = match move tpl {
-        .Some(authored) => {
-            let res = linked_for_play(authored, script_src, started_as_game, mut run)
-            run.template = .Some(move authored)
-            res?
-        }
-        .None => Vec.new<world.CompiledProgramModule<pe_linked.Program>>()
-    }
+    let linked = link_opening(mut run, script_src, started_as_game)?
     let sound_limits = sound.AudioBudgets {
         max_file_bytes: audio_limits.max_file_bytes, max_audio_files: audio_limits.max_audio_files
         max_audio_decoded_bytes: audio_limits.max_audio_decoded_bytes, max_audio_file_bytes: audio_limits.max_audio_file_bytes
@@ -453,7 +448,7 @@ pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Resu
     // Only compile audio graphs eagerly when file-backed samples could exceed
     // maxAudioFiles; procedural/empty sessions initialize the mixer lazily.
     if audio_json.contains("\"file\"") || audio_json.contains("\"sample\"") || audio_json.contains("\"ir\"") {
-        if sound.GraphBank.compile(audio_json) is .Ok(gb) && gb.sample_ids().len() > audio_limits.max_audio_files {
+        if sound.GraphBank.compile_with_provider(audio_json, web_dsp_library_provider()) is .Ok(gb) && gb.sample_ids().len() > audio_limits.max_audio_files {
             return .Err("graph samples exceed game.budgets.assets.maxAudioFiles")
         }
     }
@@ -651,6 +646,12 @@ fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
         && g.run.program_epochs.is_empty() && g.run.interventions.is_empty()
 }
 
+/// Whether the run opens at `level`, or no level is asked for.
+fn WebGameSession.opens_at(g: WebGameSession, level: Option<str>) -> bool {
+    let .Some(id) = level else { return true }
+    g.run.template is .Some(p) && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.initial == id
+}
+
 /// Whether the run is the new game from `seed` already: it stands at its opening, and nobody has touched it.
 fn WebGameSession.stands_at_opening(g: WebGameSession, seed: u32) -> bool {
     let still = g.begins_as_opened(seed) && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u32
@@ -669,28 +670,49 @@ priv fn WebGameSession.restart_sound(mut g: WebGameSession) {
     }
 }
 
-/// A new game from the start. A run that stands there already stays as it is, with its epoch. So the ticks
-/// that the player computed ahead behind the menu still belong to it.
-pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u32>) -> Result<(), str> {
+/// Bind the same private project the run just opened. Keeping its template
+/// out of the mutable borrow also avoids another copy of a large scene.
+priv fn link_opening(
+    mut run: world.Run<WebGameplayModule, WebPluginSet>, source: str, started: bool,
+) -> Result<Vec<world.CompiledProgramModule<pe_linked.Program>>, str> {
+    let .Some(authored) = std.mem.take(mut run.template) else { return .Ok([]) }
+    let res = linked_for_play(authored, source, started, mut run)
+    run.template = .Some(move authored)
+    res
+}
+
+/// A new game from the start, at `level` where one is named. A run that stands there already stays as it
+/// is, with its epoch. So the ticks that the player computed ahead behind the menu still belong to it.
+pub fn WebGameSession.reset(
+    mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u32>, level: Option<str> = .None,
+) -> Result<(), str> {
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
     let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
     if seat != 0u32 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
     // PLAYER_NONE is accepted at the boundary. As in State::start, every
     // single-seat game records player zero in the initial and live state.
-    if g.stands_at_opening(seed) {
+    let same = g.opens_at(level)
+    if same && g.stands_at_opening(seed) {
         g.restart_sound()
         return .Ok(())
     }
-    if g.begins_as_opened(seed) {
+    if same && g.begins_as_opened(seed) {
         // The run kept its opening: collision trees, walk mesh and breakable
         // models with it. Building all of that again takes a second in a
         // large level, and room for a second world beside the first.
         g.relink(authored)?
         g.run.reset(seed, 0u32)?
     } else {
-        let (new_run, started) = build_run_for_project(authored, g.script_source, seed)?
-        let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
+        // A failed request never changes the running level or its template.
+        let (new_run, started) = if level is .Some(id) {
+            let selected = authored.clone_project()
+            selected.select_opening_level(id)?
+            build_run_for_project_owned(move selected, g.script_source, seed)?
+        } else {
+            build_run_for_project(authored, g.script_source, seed)?
+        }
+        let linked = link_opening(mut new_run, g.script_source, started)?
         g.linked = move linked
         g.run = move new_run
         g.started_as_game = started
@@ -1734,7 +1756,13 @@ pub fn WebGameSession.render_audio(mut g: WebGameSession, frames: u64) -> u64 {
 
 pub fn WebGameSession.clone_copy(g: WebGameSession) -> Result<WebGameSession, str> {
     let sb: [u8] = g.script_source
-    let copy = WebGameSession.open(g.world_text, sb)?
+    // The catalog still has its authored entry. A navigation copy must
+    // restore against the entry actually used to start this run.
+    let entry: Option<str> = .None
+    if g.run.template is .Some(p) && p.game.play is .Some(play) && play.levels is .Some(plan) {
+        entry = .Some(plan.initial.clone())
+    }
+    let copy = WebGameSession.open_owned(g.world_text.clone(), sb, entry)?
     if !g.linked.is_empty() || g.wasm_bridge.attached || !g.program_changes.is_empty() {
         if !g.linked.is_empty() { copy.linked = [g.linked[0].clone_module()] }
         copy.program_changes = [entry.duplicate() for entry in g.program_changes]

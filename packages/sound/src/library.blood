@@ -435,15 +435,38 @@ pub fn link_libraries(audio: std.json.Value, raw_libs: pe_codec.SortedMap<std.js
     .Ok(move out)
 }
 
-/// Links `type: "plugin"` DSP nodes against built-in plugin libraries (`pe_audio.dsp_library()`).
-pub fn linked_config(audio: std.json.Value) -> Result<std.json.Value, str> {
+/// Links `type: "plugin"` DSP nodes using an explicit `plugin_id -> library JSON` map.
+/// O(1) fast path when `audio.graphs` references no `type: "plugin"` nodes.
+pub fn linked_config_with(audio: std.json.Value, raw_libs: pe_codec.SortedMap<std.json.Value>) -> Result<std.json.Value, str> {
+    let used = dsp_plugins(audio)
+    if used.is_empty() { return .Ok(audio.clone()) }
+    link_libraries(audio, raw_libs)
+}
+
+/// Links `type: "plugin"` DSP nodes via an optional host-provided `pe_plugin.DspLibraryProvider`.
+/// Zero-cost O(1) fast path when `audio.graphs` uses no plugin nodes (provider is never invoked).
+pub fn linked_config_with_provider(
+    audio: std.json.Value,
+    provider: Option<pe_plugin.DspLibraryProvider>,
+) -> Result<std.json.Value, str> {
     let used = dsp_plugins(audio)
     if used.is_empty() { return .Ok(audio.clone()) }
     let libs = pe_codec.SortedMap.new<std.json.Value>()
-    for i in 0u64..used.len() {
-        if used[i] == "audio" {
-            let _ = libs.insert("audio", pe_audio.dsp_library())
+    if provider is .Some(p) {
+        let lookup = p.lookup
+        for i in 0u64..used.len() {
+            let pid = used[i]
+            if lookup(pid) is .Some(lib_json) {
+                let _ = libs.insert(pid.clone(), lib_json.clone())
+            }
         }
     }
     link_libraries(audio, libs)
+}
+
+/// Links `type: "plugin"` DSP nodes with no built-in plugin libraries registered (empty default).
+/// Hosts linking audio DSP plugins supply libraries via `linked_config_with` or
+/// `linked_config_with_provider`.
+pub fn linked_config(audio: std.json.Value) -> Result<std.json.Value, str> {
+    linked_config_with_provider(audio, .None)
 }

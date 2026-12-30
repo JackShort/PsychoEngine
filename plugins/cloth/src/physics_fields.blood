@@ -1,0 +1,245 @@
+/// Cross-domain Unified Physics Field sampling for `pe-cloth` (`XpbdClothSim`, 7×8 `Panel`s,
+/// and indexed triangle-mesh `Sheet`s) via `pe_plugin.PhysicsFieldSampler`.
+///
+/// Guarantees:
+/// - **Strictly O(1) dormant**: immediate return with 0 loops & 0 allocations whenever
+///   `!pe_plugin.PhysicsFieldSampler.has_active_fields(sampler)`.
+/// - **Full field coverage**: applies continuous wind/radial/directional/vortex forces,
+///   impulses, local gravity overrides, explicit velocity overrides, linear drag, and
+///   temporary anchor pinning to free cloth particles.
+/// - Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cloth
+
+@deterministic @inline
+priv fn cloth_finite3(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64]) && std.f32.is_finite(a[2u64])
+}
+
+@deterministic @inline
+priv fn apply_field_sample_to_vel(
+    vel: pe_math.Vec3,
+    gravity: pe_math.Vec3,
+    dt: f32,
+    sample: pe_plugin.FieldEvalSample,
+    max_speed: f32,
+) -> pe_math.Vec3 {
+    if sample.anchor {
+        return pe_math.Vec3.zero()
+    }
+    let v = vel
+    if sample.has_mask(pe_plugin.FIELD_MASK_VELOCITY_OVERRIDE) && cloth_finite3(sample.velocity_override) {
+        v = pe_math.Vec3.from_array(sample.velocity_override)
+    } else {
+        if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && cloth_finite3(sample.force) {
+            v = v.add(pe_math.Vec3.from_array(sample.force).scale(dt))
+        }
+        if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && cloth_finite3(sample.impulse) {
+            v = v.add(pe_math.Vec3.from_array(sample.impulse))
+        }
+        if sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) && cloth_finite3(sample.gravity_override) {
+            let g_ovr = pe_math.Vec3.from_array(sample.gravity_override)
+            v = v.add(g_ovr.sub(gravity).scale(dt))
+        }
+        if sample.has_mask(pe_plugin.FIELD_MASK_DRAG) && std.f32.is_finite(sample.drag) && sample.drag > 0.0f32 {
+            v = v.scale(1.0f32 / (1.0f32 + sample.drag * dt))
+        }
+    }
+    vec_limit(v, max_speed)
+}
+
+/// Advances a presentation `XpbdClothSim` by `dt` while sampling any `pe_plugin.PhysicsFieldSampler`.
+/// Strictly O(1) dormant (delegates straight to `sim.step(dt)` with 0 allocations) when empty.
+@deterministic
+pub fn XpbdClothSim.step_with_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut sim: XpbdClothSim,
+    dt: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 {
+        sim.step(dt)
+        return 0u64
+    }
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        return 0u64
+    }
+    let dt_clamped = pe_math.f32_min(dt, XPBD_MAX_SIM_DT)
+    let n = sim.positions.len()
+    let saved_inv = Vec.new<(u64, f32, pe_math.Vec3)>()
+    let affected: u64 = 0u64
+
+    for i in 0u64..n {
+        let w = sim.inv_masses[i]
+        if w <= 0.0f32 { continue }
+        let sample = pe_plugin.PhysicsFieldSampler.eval_field(
+            sampler,
+            sim.positions[i].to_array(),
+            sim.velocities[i].to_array(),
+            layer_mask,
+        )
+        if sample.is_empty() { continue }
+        affected += 1u64
+        if sample.anchor {
+            saved_inv.push((i, w, sim.pin_targets[i]))
+            sim.inv_masses[i] = 0.0f32
+            sim.pin_targets[i] = sim.positions[i]
+            sim.velocities[i] = pe_math.Vec3.zero()
+            sim.prev_positions[i] = sim.positions[i]
+            continue
+        }
+        sim.velocities[i] = apply_field_sample_to_vel(
+            sim.velocities[i],
+            sim.params.gravity,
+            dt_clamped,
+            sample,
+            40.0f32,
+        )
+    }
+
+    sim.step(dt)
+
+    for k in 0u64..saved_inv.len() {
+        let (idx, orig_w, orig_pin) = saved_inv[k]
+        sim.inv_masses[idx] = orig_w
+        sim.pin_targets[idx] = orig_pin
+    }
+    affected
+}
+
+/// Recorded temporary anchor pins from active physics fields during a `ClothState` step.
+pub struct ClothFieldPins {
+    pub panel_pins: Vec<(str, u64, pe_math.Vec3)>
+    pub sheet_pins: Vec<(str, u64, pe_math.Vec3)>
+    pub affected: u64
+}
+
+pub fn ClothFieldPins.empty() -> ClothFieldPins {
+    ClothFieldPins {
+        panel_pins: Vec.new<(str, u64, pe_math.Vec3)>()
+        sheet_pins: Vec.new<(str, u64, pe_math.Vec3)>()
+        affected: 0u64
+    }
+}
+
+/// Pre-step hook sampling `sampler` on every active `Panel` and indexed `Sheet` particle
+/// in `ClothState`. Strictly O(1) with 0 allocations when `!has_active_fields(sampler)`.
+@deterministic
+pub fn ClothState.apply_physics_fields_pre<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: ClothState,
+    dt: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> ClothFieldPins {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        return ClothFieldPins.empty()
+    }
+    let gravity = pe_math.Vec3.from_array(s.physics.gravity)
+    let out = ClothFieldPins.empty()
+
+    // 1. Procedural 7x8 split-leaf panels
+    let panel_ids = s.panels.keys_cloned()
+    for pi in 0u64..panel_ids.len() {
+        let id = panel_ids[pi]
+        let .Some(p) = s.panels.remove(id) else { continue }
+        if p.tick > 0u32 {
+            for i in 0u64..PAT_N {
+                if pattern_fixed(p.pins, i) { continue }
+                let sample = pe_plugin.PhysicsFieldSampler.eval_field(
+                    sampler,
+                    p.x[i].to_array(),
+                    p.v[i].to_array(),
+                    layer_mask,
+                )
+                if sample.is_empty() { continue }
+                out.affected += 1u64
+                if sample.anchor {
+                    out.panel_pins.push((id.clone(), i, p.x[i]))
+                    p.v[i] = pe_math.Vec3.zero()
+                } else {
+                    p.v[i] = apply_field_sample_to_vel(p.v[i], gravity, dt, sample, 32.0f32)
+                }
+            }
+        }
+        let _ = s.panels.insert(id.clone(), move p)
+    }
+
+    // 2. Indexed triangle-mesh sheets (world pos = sh.origin + sh.x[i])
+    let sheet_ids = s.sheets.keys_cloned()
+    for si in 0u64..sheet_ids.len() {
+        let id = sheet_ids[si]
+        let .Some(sh) = s.sheets.remove(id) else { continue }
+        if sh.active && sh.tick > 0u32 {
+            let n = sh.x.len()
+            for i in 0u64..n {
+                if i < sh.pinned.len() && sh.pinned[i] != 0u32 { continue }
+                let wp = sh.origin.add(sh.x[i])
+                let sample = pe_plugin.PhysicsFieldSampler.eval_field(
+                    sampler,
+                    wp.to_array(),
+                    sh.v[i].to_array(),
+                    layer_mask,
+                )
+                if sample.is_empty() { continue }
+                out.affected += 1u64
+                if sample.anchor {
+                    out.sheet_pins.push((id.clone(), i, sh.x[i]))
+                    sh.v[i] = pe_math.Vec3.zero()
+                } else {
+                    sh.v[i] = apply_field_sample_to_vel(sh.v[i], gravity, dt, sample, 32.0f32)
+                }
+            }
+        }
+        let _ = s.sheets.insert(id.clone(), move sh)
+    }
+
+    move out
+}
+
+/// Post-step hook enforcing temporary anchor pins collected during `apply_physics_fields_pre`.
+/// Strictly O(1) no-op when no vertices were anchored.
+@deterministic
+pub fn ClothState.enforce_physics_field_pins(mut s: ClothState, pins: ClothFieldPins) {
+    if pins.panel_pins.is_empty() && pins.sheet_pins.is_empty() {
+        return
+    }
+    for k in 0u64..pins.panel_pins.len() {
+        let (id, idx, pos) = pins.panel_pins[k]
+        if s.panels.remove(id) is .Some(p) {
+            if idx < PAT_N {
+                p.x[idx] = pos
+                p.v[idx] = pe_math.Vec3.zero()
+            }
+            let _ = s.panels.insert(id.clone(), move p)
+        }
+    }
+    for k in 0u64..pins.sheet_pins.len() {
+        let (id, idx, local_pos) = pins.sheet_pins[k]
+        if s.sheets.remove(id) is .Some(sh) {
+            if idx < sh.x.len() {
+                sh.x[idx] = local_pos
+                sh.v[idx] = pe_math.Vec3.zero()
+            }
+            let _ = s.sheets.insert(id.clone(), move sh)
+        }
+    }
+}
+
+/// Standalone `ClothState` post-physics step coupled to any `pe_plugin.PhysicsFieldSampler`.
+/// Strictly O(1) dormant (0 field work / 0 allocs) when `!has_active_fields(sampler)`.
+pub fn ClothState.step_with_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: ClothState,
+    tick: u32,
+    dt: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 fails { ClothError } {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 {
+        s.step_post_physics(tick, dt)?
+        return 0u64
+    }
+    let pins = s.apply_physics_fields_pre(dt, sampler, layer_mask)
+    let affected = pins.affected
+    s.step_post_physics(tick, dt)?
+    s.enforce_physics_field_pins(pins)
+    affected
+}

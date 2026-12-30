@@ -163,7 +163,7 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     assert !p0.has_w10_resources()
     assert !p0.uses_hwrt_tlas() && !p0.uses_vis_binned() && !p0.uses_hair_groom()
     assert !p0.uses_rt_translucency() && !p0.uses_restir_gi_pt() && !p0.uses_hdr10_display()
-    assert !p0.uses_cross_vendor_upscale()
+    assert !p0.uses_ext_upscaler()
     assert p0.spine_slot_executed(.DirectLight)
     assert p0.spine_slot_executed(.IndirectGI)
     assert p0.spine_slot_executed(.PostToneMap)
@@ -190,10 +190,11 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     let all_w10 = RenderToggles.all_w10_enabled()
     all_w10.serialize_passes = true
     let p1 = Painter.new(mut k1, pic1, PainterOptions { shown: .Some([128u32, 64u32]), toggles: all_w10 })?
-    let f1 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: true })?
+    let up_ext = pe_plugin.render_extensions_upscaler(MockUpscalerExt { active: true, handle: true })
+    let f1 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut up_ext)?
     assert k1.dev.complete_fence(f1)
 
-    // Every single W10 stage (W10-G1..G7) ran and every single one of the 10 SpineSlots executed!
+    // Every single W10 stage (W10-G1..G6) + external `UpscalerProvider` ran across all 10 SpineSlots!
     assert p1.has_w10_resources()
     assert p1.uses_hwrt_tlas()
     assert p1.uses_vis_binned()
@@ -201,7 +202,7 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     assert p1.uses_rt_translucency()
     assert p1.uses_restir_gi_pt()
     assert p1.uses_hdr10_display()
-    assert p1.uses_cross_vendor_upscale()
+    assert p1.uses_ext_upscaler()
     for sl in SpineSlot.all() {
         assert p1.spine_slot_executed(sl)
     }
@@ -212,22 +213,22 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     assert spine_json.contains("\"hair_groom_resolve\"")
     assert spine_json.contains("\"rt_translucency\"")
     assert spine_json.contains("\"restir_gi_pt\"")
-    assert spine_json.contains("\"cross_vendor_upscale\"")
+    assert spine_json.contains("\"ext_upscaler\"")
     assert spine_json.contains("\"hdr10_display\"")
 
-    // Steady frame 2 + ReSTIR PT switch + resize + toggle-off cleanly releases all 7 W10 stages!
+    // Steady frame 2 + ReSTIR PT switch + resize + toggle-off cleanly releases all W10 stages!
     p1.set_restir_pt_mode(mut k1, true)
-    let f2 = p1.draw(mut k1, pic1, Onset { cut: false, jitter: true })?
+    let f2 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: false, jitter: true }, mut up_ext)?
     assert k1.dev.complete_fence(f2)
     assert p1.uses_restir_gi_pt()
 
     pic1.lens.width = 80u32
     pic1.lens.height = 40u32
     p1.resize_targets(mut k1, [80u32, 40u32], [160u32, 80u32])?
-    let f3 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: true })?
+    let f3 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut up_ext)?
     assert k1.dev.complete_fence(f3)
     assert p1.uses_hwrt_tlas() && p1.uses_vis_binned() && p1.uses_hair_groom()
-    assert p1.uses_rt_translucency() && p1.uses_restir_gi_pt() && p1.uses_hdr10_display() && p1.uses_cross_vendor_upscale()
+    assert p1.uses_rt_translucency() && p1.uses_restir_gi_pt() && p1.uses_hdr10_display() && p1.uses_ext_upscaler()
 
     // Dynamically disable all 7 W10 stages AND specialize out lamps/traces/soft shadows!
     let bare = RenderToggles { lamps: false, traces: false, soft_shadows: false, ddgi: false, clouds: false, fog: false }

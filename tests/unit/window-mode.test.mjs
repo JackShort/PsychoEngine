@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
-import {Resolution,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,displayPreferences,deviceProfile,sceneSize} from '../../web/resolution.mjs'
+import {Resolution,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,displayPreferences,startupPreferences,deviceProfile,sceneSize} from '../../web/resolution.mjs'
 import {keyFlags,pointerFlags,systemKey} from '../../web/input.mjs'
 
 // Exercise the stock host's actual route → worker feedback → platform command
@@ -14,10 +14,10 @@ const settled=()=>new Promise(resolve=>setImmediate(resolve))
 
 // The browser host's saved settings, viewport, and platform command handler.
 function graphics(store){
-  const ctx={deviceProfile,sceneSize,displayPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,
+  const ctx={deviceProfile,sceneSize,displayPreferences,startupPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,
     phone:()=>false,navigator:{hardwareConcurrency:4},presented:[],
     localStorage:store,innerWidth:960,innerHeight:600,devicePixelRatio:2,currentFrame:()=>0,stereo:null,
-    settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
+    settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),document:{querySelector:()=>null},byId(){},
     sample:(items,msg)=>items.push(msg),errors:[]}
   const api=vm.runInNewContext([
     block('function preference(','export function setShadowCacheBudget('),'restoreDisplay()',
@@ -121,7 +121,7 @@ function player(){
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
   const ctx={ready:true,phase:'menu',startupGate:null,firstView:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
-    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:new InputRules(),now:()=>320,releasedAt:0,lastEditor:null,lastTickTimeMs:0,
+    composing:false,axes:[],bindingState:{},cursor:{arm:noop,point:noop},feedback:{},rules:new InputRules(),now:()=>320,releasedAt:0,lastEditor:null,lastTickTimeMs:0,
     input:null,inGame:()=>false,keyFlags,pointerFlags,systemKey,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}
@@ -239,8 +239,8 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
     const ctx={
       localStorage:{getItem:k=>k==='game.renderer.profile'?tier:null,setItem(){}},
       phone:()=>false,innerWidth:3840,innerHeight:2160,devicePixelRatio:1,navigator:{hardwareConcurrency:8},
-      deviceProfile,sceneSize,displayPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,currentFrame:()=>0,stereo:null,
-      settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
+      deviceProfile,sceneSize,displayPreferences,startupPreferences,ANTI_ALIASING_MODES,GRAPHICS_OPTIONS,QUALITY_MODES,GraphicsSettings,Cadence,Resolution,currentFrame:()=>0,stereo:null,
+      settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),document:{querySelector:()=>null},byId(){},
       rules:new InputRules(),sample:(items,msg)=>items.push(msg),errors:[],speed:1,camera:null,baseCamera:null,cameras:{},cut:false
     }
     const api=vm.runInNewContext([

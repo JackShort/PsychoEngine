@@ -320,6 +320,19 @@ def link(args):
     ld = os.environ["PE_THREAD_LD"]
     if "--no-entry" not in args:
         become(ld, args)
+    # A linked game has a private --db under the temporary checkout.
+    # Retain only LLVM's recomputable objects in the atomics object cache.
+    # Keep Venom's toolchain partition, pruning policy and worker limits.
+    cache = os.environ.get("BLOOD_CACHE_DIR")
+    prefix = "--thinlto-cache-dir="
+    if cache and os.environ.get("PE_LINK_GAME"):
+        for i, arg in enumerate(args):
+            if arg.startswith(prefix):
+                backend = Path(arg[len(prefix):]).name
+                if re.fullmatch("[0-9a-f]{16}", backend):
+                    target = Path(cache) / "linked-thinlto" / backend
+                    target.mkdir(parents=True, exist_ok=True)
+                    args[i] = prefix + str(target)
     args = [a + ",+atomics" if a.startswith("--mllvm=-mattr=") else a for a in args]
     become(ld, [*args, "--shared-memory", "--max-memory=4294967296",
                 "--import-memory", "--export=__stack_pointer",

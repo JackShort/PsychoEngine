@@ -34,7 +34,7 @@ if __name__ == "__main__":
     asked = sys.argv[1:]
     text = written(pathlib.Path(asked[asked.index("--from") + 1]) if "--from" in asked else shader_texts.ROOT / FOLDER)
     if "--check" in asked:
-        if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
+        if not OUT.exists() or OUT.read_bytes() != text.encode("utf-8"):
             sys.exit(f"{OUT.relative_to(shader_texts.ROOT)} is old: run python3 scripts/particle_shader_texts.py")
     else:
         OUT.write_bytes(text.encode("utf-8"))

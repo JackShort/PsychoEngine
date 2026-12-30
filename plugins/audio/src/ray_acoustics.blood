@@ -1045,47 +1045,9 @@ pub struct AcousticProbeRequest {
     pub config: AcousticProbeConfig
 }
 
-/// Single distinct directional Early Reflection tap (40 bytes, `< 104 B`).
-@derive(Copy, Eq, Show)
-pub struct EarlyReflectionTap {
-    pub delay_s: f32
-    pub distance: f32
-    pub dir: [f32; 3]
-    pub gain_low: f32
-    pub gain_mid: f32
-    pub gain_high: f32
-    pub order: u32
-    pub group_id: u32
-}
-
-/// Automatic 3-band RT60 & reverb parameter estimate derived from raytraced EDC (28 bytes).
-@derive(Copy, Eq, Show)
-pub struct Rt60Estimate {
-    pub low: f32
-    pub mid: f32
-    pub high: f32
-    pub early_to_late_ratio: f32
-    pub wet_gain: f32
-    pub mean_free_path: f32
-    pub escape_fraction: f32
-}
-
-/// Complete multi-bounce acoustic probe result (non-Copy).
-pub struct RayAcousticsResult {
-    pub direct_visible: bool
-    pub direct_distance: f32
-    pub direct_delay_s: f32
-    pub direct_dir: [f32; 3]
-    pub direct_gain: [f32; 3]
-    pub early_taps: Vec<EarlyReflectionTap>
-    pub rt60: Rt60Estimate
-    pub edc_bin_s: f32
-    pub edc_low: Vec<f32>
-    pub edc_mid: Vec<f32>
-    pub edc_high: Vec<f32>
-    pub rays_traced: u32
-    pub total_bounces: u64
-}
+// `EarlyReflectionTap`, `Rt60Estimate`, and `RayAcousticsResult` live in `pe_plugin`
+// (`packages/pe-plugin/src/audio_types.blood`) so `packages/sound` and `plugins/audio`
+// share exact POD types without any core-to-plugin dependency.
 
 /// Discovered planar reflector candidate for hybrid Image-Source early reflections (40 bytes).
 @derive(Copy, Eq)
@@ -1115,7 +1077,7 @@ priv struct RayChunkAcc {
     eir_mid: Vec<f32>
     eir_high: Vec<f32>
     planes: Vec<PlaneCandidate>
-    stochastic_taps: Vec<EarlyReflectionTap>
+    stochastic_taps: Vec<pe_plugin.EarlyReflectionTap>
 }
 
 priv fn RayChunkAcc.new() -> RayChunkAcc {
@@ -1135,7 +1097,7 @@ priv fn RayChunkAcc.new() -> RayChunkAcc {
         eir_mid: Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32),
         eir_high: Vec.filled<f32>(ACOUSTIC_EDC_BINS, 0.0f32),
         planes: Vec.new<PlaneCandidate>(),
-        stochastic_taps: Vec.new<EarlyReflectionTap>(),
+        stochastic_taps: Vec.new<pe_plugin.EarlyReflectionTap>(),
     }
 }
 
@@ -1276,7 +1238,7 @@ priv fn trace_ray_chunk(
                             let air2_h = fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * d_src)
                             let lobe = pe_math.f32_clamp((spec_align - spec_thresh) / (1.0f32 - spec_thresh), 0.1f32, 1.0f32)
                             let scale = inv_d * (0.35f32 + 0.65f32 * lobe)
-                            acc.stochastic_taps.push(EarlyReflectionTap {
+                            acc.stochastic_taps.push(pe_plugin.EarlyReflectionTap {
                                 delay_s,
                                 distance: path_d,
                                 dir: dir0.to_array(),
@@ -1339,7 +1301,7 @@ priv fn try_image_source_order1(
     listener: pe_math.Vec3,
     pl: PlaneCandidate,
     c_snd: f32,
-) -> Option<EarlyReflectionTap> {
+) -> Option<pe_plugin.EarlyReflectionTap> {
     let pp = pe_math.Vec3.from_array(pl.point)
     let n = pe_math.Vec3.from_array(pl.normal)
     let d_l = listener.sub(pp).dot(n)
@@ -1379,7 +1341,7 @@ priv fn try_image_source_order1(
     let gm = std.f32.sqrt(1.0f32 - mat.absorb_mid) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_MID * total_d) * inv_d * spec_w
     let gh = std.f32.sqrt(1.0f32 - mat.absorb_high) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * total_d) * inv_d * spec_w
 
-    .Some(EarlyReflectionTap {
+    .Some(pe_plugin.EarlyReflectionTap {
         delay_s: total_d / c_snd,
         distance: total_d,
         dir: u.to_array(),
@@ -1399,7 +1361,7 @@ priv fn try_image_source_order2(
     pl_a: PlaneCandidate,
     pl_b: PlaneCandidate,
     c_snd: f32,
-) -> Option<EarlyReflectionTap> {
+) -> Option<pe_plugin.EarlyReflectionTap> {
     let pa = pe_math.Vec3.from_array(pl_a.point)
     let na = pe_math.Vec3.from_array(pl_a.normal)
     let pb = pe_math.Vec3.from_array(pl_b.point)
@@ -1452,7 +1414,7 @@ priv fn try_image_source_order2(
     let gm = std.f32.sqrt((1.0f32 - ma.absorb_mid) * (1.0f32 - mb.absorb_mid)) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_MID * total_d) * inv_d * spec_w
     let gh = std.f32.sqrt((1.0f32 - ma.absorb_high) * (1.0f32 - mb.absorb_high)) * fast_exp_neg(0.5f32 * AIR_ATTEN_NP_HIGH * total_d) * inv_d * spec_w
 
-    .Some(EarlyReflectionTap {
+    .Some(pe_plugin.EarlyReflectionTap {
         delay_s: total_d / c_snd,
         distance: total_d,
         dir: u1.to_array(),
@@ -1464,7 +1426,7 @@ priv fn try_image_source_order2(
     })
 }
 
-priv fn merge_early_tap(mut taps: Vec<EarlyReflectionTap>, cand: EarlyReflectionTap) {
+priv fn merge_early_tap(mut taps: Vec<pe_plugin.EarlyReflectionTap>, cand: pe_plugin.EarlyReflectionTap) {
     let cd = pe_math.Vec3.from_array(cand.dir)
     for i in 0u64..taps.len() {
         let ex = taps[i]
@@ -1479,7 +1441,7 @@ priv fn merge_early_tap(mut taps: Vec<EarlyReflectionTap>, cand: EarlyReflection
     taps.push(cand)
 }
 
-priv fn sort_early_taps(mut taps: Vec<EarlyReflectionTap>) {
+priv fn sort_early_taps(mut taps: Vec<pe_plugin.EarlyReflectionTap>) {
     for i in 1u64..taps.len() {
         let key = taps[i]
         let j = i
@@ -1661,7 +1623,7 @@ priv fn trace_acoustic_probe_impl(
     listener_arr: [f32; 3],
     cfg: AcousticProbeConfig,
     allow_parallel: bool,
-) -> RayAcousticsResult {
+) -> pe_plugin.RayAcousticsResult {
     let source = pe_math.Vec3.from_array(source_arr)
     let listener = pe_math.Vec3.from_array(listener_arr)
     let c_snd = pe_math.f32_max(cfg.speed_of_sound, 50.0f32)
@@ -1735,7 +1697,7 @@ priv fn trace_acoustic_probe_impl(
     let eir_mid: [f64; 128] = [0.0; 128]
     let eir_high: [f64; 128] = [0.0; 128]
     let planes = Vec.new<PlaneCandidate>()
-    let taps = Vec.new<EarlyReflectionTap>()
+    let taps = Vec.new<pe_plugin.EarlyReflectionTap>()
 
     for ci in 0u64..num_chunks {
         let ch: view RayChunkAcc = chunks[ci]
@@ -1858,14 +1820,14 @@ priv fn trace_acoustic_probe_impl(
     let raw_wet = enclosure * (1.0 - pe_math.libm_exp(-rt60_mid.to_f64() * 0.65))
     let wet_gain = pe_math.f64_clamp(raw_wet, 0.0, 1.0).to_f32()
 
-    RayAcousticsResult {
+    pe_plugin.RayAcousticsResult {
         direct_visible,
         direct_distance: direct_dist,
         direct_delay_s: direct_dist / c_snd,
         direct_dir: direct_dir.to_array(),
         direct_gain,
         early_taps: move taps,
-        rt60: Rt60Estimate {
+        rt60: pe_plugin.Rt60Estimate {
             low: rt60_low,
             mid: rt60_mid,
             high: rt60_high,
@@ -1891,19 +1853,19 @@ pub fn trace_acoustic_probe(
     source_arr: [f32; 3],
     listener_arr: [f32; 3],
     cfg: AcousticProbeConfig,
-) -> RayAcousticsResult {
+) -> pe_plugin.RayAcousticsResult {
     trace_acoustic_probe_impl(bvh, source_arr, listener_arr, cfg, true)
 }
 
-priv fn empty_probe_result() -> RayAcousticsResult {
-    RayAcousticsResult {
+priv fn empty_probe_result() -> pe_plugin.RayAcousticsResult {
+    pe_plugin.RayAcousticsResult {
         direct_visible: false,
         direct_distance: 0.0f32,
         direct_delay_s: 0.0f32,
         direct_dir: [0.0f32, 0.0f32, -1.0f32],
         direct_gain: [0.0f32; 3],
-        early_taps: Vec.new<EarlyReflectionTap>(),
-        rt60: Rt60Estimate {
+        early_taps: Vec.new<pe_plugin.EarlyReflectionTap>(),
+        rt60: pe_plugin.Rt60Estimate {
             low: 0.05f32, mid: 0.05f32, high: 0.05f32,
             early_to_late_ratio: 0.0f32, wet_gain: 0.0f32,
             mean_free_path: 0.0f32, escape_fraction: 1.0f32,
@@ -1922,9 +1884,9 @@ priv fn empty_probe_result() -> RayAcousticsResult {
 pub fn trace_acoustic_probes_batch(
     bvh: AcousticBvh,
     requests: [AcousticProbeRequest],
-) -> Vec<RayAcousticsResult> {
+) -> Vec<pe_plugin.RayAcousticsResult> {
     let n = requests.len()
-    let results = Vec.with_capacity<RayAcousticsResult>(n)
+    let results = Vec.with_capacity<pe_plugin.RayAcousticsResult>(n)
     for _ in 0u64..n { results.push(empty_probe_result()) }
     if n == 0u64 { return move results }
     if n == 1u64 {
@@ -1933,7 +1895,7 @@ pub fn trace_acoustic_probes_batch(
         return move results
     }
     if std.sync.SimPool.configured_threads() > 1u64 {
-        std.sync.SimPool.par_chunks_mut<RayAcousticsResult>(mut results.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [RayAcousticsResult]| {
+        std.sync.SimPool.par_chunks_mut<pe_plugin.RayAcousticsResult>(mut results.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [pe_plugin.RayAcousticsResult]| {
             let req = requests[i]
             slot[0u64] = trace_acoustic_probe_impl(bvh, req.source, req.listener, req.config, false)
         })
@@ -1946,10 +1908,10 @@ pub fn trace_acoustic_probes_batch(
     move results
 }
 
-/// Computes a deterministic 64-bit FNV-1a digest of a `RayAcousticsResult`.
+/// Computes a deterministic 64-bit FNV-1a digest of a `pe_plugin.RayAcousticsResult`.
 @deterministic
 @overflow(wrap)
-pub fn ray_acoustics_digest(r: RayAcousticsResult) -> u64 {
+pub fn ray_acoustics_digest(r: pe_plugin.RayAcousticsResult) -> u64 {
     let h = 0xcbf29ce484222325u64
     let mix_u32 = |acc: u64, v: u32| -> u64 {
         let a = (acc ^ (v & 0xffu32).to_u64()) * 0x100000001b3u64
@@ -2303,7 +2265,7 @@ pub fn AcousticRayTracer.probe(
     listener_at: [f32; 3],
     seed: u32,
     speed_of_sound: f32,
-) -> RayAcousticsResult {
+) -> pe_plugin.RayAcousticsResult {
     let cfg = AcousticProbeConfig.default()
     cfg.ray_count = tracer.config.rays
     cfg.max_bounces = tracer.config.bounces
@@ -2328,8 +2290,8 @@ pub struct RayAcousticsProbeState {
     pub direct_delay_s: f32
     pub direct_dir: [f32; 3]
     pub direct_gain: [f32; 3]
-    pub rt60: Rt60Estimate
-    pub early_taps: Vec<EarlyReflectionTap>
+    pub rt60: pe_plugin.Rt60Estimate
+    pub early_taps: Vec<pe_plugin.EarlyReflectionTap>
     pub rays_traced: u32
     pub total_bounces: u64
 }
@@ -2342,7 +2304,7 @@ pub fn RayAcousticsProbeState.from_result(
     source_id: str,
     source_at: [f32; 3],
     listener_at: [f32; 3],
-    move res: RayAcousticsResult,
+    move res: pe_plugin.RayAcousticsResult,
 ) -> RayAcousticsProbeState {
     RayAcousticsProbeState {
         last_probe_tick: tick,
@@ -2365,7 +2327,7 @@ pub fn RayAcousticsProbeState.from_result(
 }
 
 pub fn RayAcousticsProbeState.clone_state(st: RayAcousticsProbeState) -> RayAcousticsProbeState {
-    let taps = Vec.with_capacity<EarlyReflectionTap>(st.early_taps.len())
+    let taps = Vec.with_capacity<pe_plugin.EarlyReflectionTap>(st.early_taps.len())
     for i in 0u64..st.early_taps.len() { taps.push(st.early_taps[i]) }
     RayAcousticsProbeState {
         last_probe_tick: st.last_probe_tick,
@@ -2385,6 +2347,35 @@ pub fn RayAcousticsProbeState.clone_state(st: RayAcousticsProbeState) -> RayAcou
         rays_traced: st.rays_traced,
         total_bounces: st.total_bounces,
     }
+}
+
+/// Converts a live simulated `RayAcousticsProbeState` (from `pe_audio.SimState.audio.ray_acoustics`)
+/// into a `pe_plugin.RayAcousticsResult` consumable by `sound.Conductor`, `sound.Mixer`,
+/// `sound.AmbisonicEarlyReflectionRenderer`, and `sound.VoipSpatialMixer`.
+pub fn ray_acoustics_result_from_probe(probe: RayAcousticsProbeState) -> pe_plugin.RayAcousticsResult {
+    let taps = Vec.with_capacity<pe_plugin.EarlyReflectionTap>(probe.early_taps.len())
+    for i in 0u64..probe.early_taps.len() {
+        taps.push(probe.early_taps[i])
+    }
+    pe_plugin.RayAcousticsResult {
+        direct_visible: probe.direct_visible
+        direct_distance: probe.direct_distance
+        direct_delay_s: probe.direct_delay_s
+        direct_dir: probe.direct_dir
+        direct_gain: probe.direct_gain
+        early_taps: move taps
+        rt60: probe.rt60
+        edc_bin_s: 0.01f32
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: probe.rays_traced
+        total_bounces: probe.total_bounces
+    }
+}
+
+pub fn RayAcousticsProbeState.to_result(probe: RayAcousticsProbeState) -> pe_plugin.RayAcousticsResult {
+    ray_acoustics_result_from_probe(probe)
 }
 
 pub fn RayAcousticsProbeState.to_json(st: RayAcousticsProbeState) -> std.json.Value {

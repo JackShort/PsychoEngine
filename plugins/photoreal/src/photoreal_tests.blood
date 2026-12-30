@@ -1,0 +1,248 @@
+/// Pure-Venom `plugins/photoreal` Integration & Dormancy Test Suite:
+///   1. Strictly O(1) zero-alloc dormancy for `PhotorealBloomExt`, `PhotorealSubsurfaceExt`, and
+///      `PhotorealRenderPlugin` / `PhotorealRenderState` (`0` GPU leases, `0` heap allocs).
+///   2. `PhotorealBloomExt` (`pe_plugin.BloomExtension`) via `Painter.draw_with_extensions`:
+///      - `.Handled` suppresses core pyramid bloom (`f.display[3].z == 0`, 0 `.Bloom`/`.Glow` passes)
+///        and protects TAA history (`history[turn]` written strictly once by resolve)
+///      - Resize recreates output target cleanly; toggle-off retires with 0 leaked GPU leases
+///   3. `PhotorealSubsurfaceExt` (`pe_plugin.SubsurfaceExtension`) via `Painter.draw_with_extensions`:
+///      - Pure opaque scene skips with 0 GPU allocations & 0 dispatches
+///      - Skin scene executes 2-pass bilateral Burley SSS bypassing core `skin_light`
+///      - Toggle-off & resize retire cleanly with 0 leaked GPU leases
+///   4. `PhotorealRenderPlugin` (`pe_plugin.RenderPlugin`) & `PhotorealRenderState` via
+///      `Painter.draw_with_stages_and_extensions`:
+///      - `.PreCompute` RVT page baking + `.Opaque` RVT depth feedback & world-surface composite
+///      - `.Translucent` Reverse-Z depth-tested cinematic eye overlay
+///      - Full idempotent teardown (`live_count == 0`, `in_flight == 0`, `retired_count == 0`)
+namespace pe_photoreal
+
+priv fn photoreal_test_picture(w: u32, h: u32, skin_hero: bool, grade_bloom: f32) -> pe_render.Picture fails { art.ArtError } {
+    let ground = art.Mesh.new()
+    ground.cuboid(pe_math.vec3(0.0f32, -0.5f32, 0.0f32), pe_math.vec3(20.0f32, 1.0f32, 20.0f32), art.surface_mat(0x888888u32, art.MAT_GROUND))
+    let scenery = art.Geometry.new()
+    scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [0.85f32, 0.85f32, 0.85f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move sphere_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32
+        tag: 4001u32
+        look: pe_render.Look {
+            color: if skin_hero { pe_math.vec3(0.84f32, 0.62f32, 0.50f32) } else { pe_math.vec3(0.68f32, 0.64f32, 0.60f32) }
+            roughness: 0.38f32
+            program: if skin_hero { pe_render.SurfaceProgram.Living } else { pe_render.SurfaceProgram.Plain }
+            shading: if skin_hero { world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32 } else { 0u32 }
+            weight: if skin_hero { 1.0f32 } else { 0.0f32 }
+            glow: if grade_bloom > 0.0f32 { pe_math.vec3(12.0f32, 8.0f32, 4.0f32) } else { pe_math.Vec3.zero() }
+        }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.0f32, -2.5f32))
+    })
+
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    let air = pe_render.PictureAir.of(env)
+    let grade = world.Grade.default()
+    grade.bloom = grade_bloom
+    let gray = pe_math.vec4(0.32f32, 0.32f32, 0.32f32, 0.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 1.5f32, 2.5f32)
+            target: pe_math.vec3(0.0f32, 1.0f32, -2.5f32)
+            near: 0.1f32, far: 120.0f32, width: w, height: h
+            seconds: 1.0f32
+        }
+        scenery: move scenery
+        models: move models
+        lamps: []
+        still: []
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.35f32, 0.85f32, 0.38f32, 3.5f32)
+            direct: pe_math.vec4(1.0f32, 0.96f32, 0.90f32, 1.0f32)
+            solar: pe_math.vec4(0.35f32, 0.85f32, 0.38f32, 1.0f32)
+            lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.vec3(0.20f32, 0.22f32, 0.25f32)
+            diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            graded: true
+            display: grade.compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32
+            land: gray, trail: gray, lake: gray
+        }
+        air: move air
+        tier: .Standard
+        traces: false
+    }
+}
+
+priv fn photoreal_count_pass_labels(d: pe_gpu_abi.GpuDevice, exact: str) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    let pay = d.stream.payload.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if (op == pe_gpu_abi.OP_WIDE_RENDER_PASS || op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS) && at + 2u64 < cmds.len() {
+            let off = cmds[at + 1u64].to_u64()
+            let sz = cmds[at + 2u64].to_u64()
+            if off + sz <= pay.len() {
+                let label = std.text.from_utf8_lossy(pay[off..off + sz])
+                if label == exact { n += 1u32 }
+            }
+        }
+        at += words
+    }
+    n
+}
+
+test "Wave B4-PHOTOREAL: O(1) strictly zero-alloc dormancy for all 3 photoreal providers" {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let plugin = PhotorealRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(plugin).raw == "photoreal"
+    let stages = pe_plugin.RenderPlugin.stages(plugin)
+    assert stages.len() == 3u64 && stages[0u64] == .PreCompute && stages[1u64] == .Opaque && stages[2u64] == .Translucent
+    assert !pe_plugin.RenderPlugin.draws_overlay(plugin)
+
+    let state = pe_plugin.RenderPlugin.create(plugin, mut dev)?
+    let ext = photoreal_extensions(PhotorealBloomExt.dormant(), PhotorealSubsurfaceExt.dormant())
+    let srv = pe_plugin.SceneRenderView.empty()
+    let frame = pe_plugin.FrameView.default()
+    let sim = PhotorealFrameInput {}
+    let ctx = pe_plugin.RenderPassCtx { color_view_id: 1u32, depth_view_id: 2u32, width: 64u32, height: 32u32, origin: pe_math.Vec3.zero() }
+
+    let alloc0 = std.perf.heap_allocs()
+    assert pe_plugin.RenderExtensions.slot_mask(ext) == pe_plugin.EXT_NONE
+    assert pe_plugin.RenderExtensions.encode_bloom(mut ext, srv, pe_plugin.BloomPassInput {}, mut enc, mut dev)? == .FallbackPyramid
+    assert pe_plugin.RenderExtensions.encode_subsurface(mut ext, srv, pe_plugin.SubsurfacePassInput {}, mut enc, mut dev)? == .FallbackCore
+    pe_plugin.RenderPlugin.prepare(plugin, mut state, mut dev, sim, frame)?
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .PreCompute, mut enc, ctx)?
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .Opaque, mut enc, ctx)?
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .Translucent, mut enc, ctx)?
+    pe_plugin.RenderExtensions.retire(mut ext, mut dev)
+    state.retire(mut dev)
+    let alloc1 = std.perf.heap_allocs()
+
+    assert alloc1 == alloc0
+    assert !state.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+    assert dev.leases.live_count() == 0u64
+    assert dev.stream.cmds.is_empty() && enc.stream.cmds.is_empty()
+}
+
+test "Wave B4-PHOTOREAL: PhotorealBloomExt + PhotorealSubsurfaceExt + PhotorealRenderState via Painter.draw_with_stages_and_extensions with 0 leaks" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = photoreal_test_picture(64u32, 32u32, true, 0.35f32)?
+    let toggles = pe_render.RenderToggles {
+        rvt: true
+        sss_profiles: true
+        fft_bloom: true
+        eye_photoreal: true
+        ..pe_render.RenderToggles.default()
+    }
+    let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Tsr, toggles })?
+    let photo = PhotorealRenderState.dormant()
+    photo.set_rvt_config(mut k.dev, RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
+    photo.push_rvt_decal(RvtDecalStampGpu.rect(
+        0.0f32, -0.5f32, 2.0f32, 2.0f32, 0.0f32,
+        pe_math.vec3(0.95f32, 0.2f32, 0.1f32), 0.35f32, 0.95f32, 0.0f32,
+    ))
+    photo.push_eye_instance(
+        pe_math.vec3(0.0f32, 1.3f32, -0.5f32), 0.25f32,
+        pe_math.vec3(0.0f32, 0.0f32, 1.0f32), .OceanBlue,
+    )
+    let ext = photoreal_extensions_from_toggles(t.render_toggles())
+    ext.bloom.set_grid(mut k.dev, .Grid64)
+
+    // Frame 1: ALL 4 photoreal subsystems execute end-to-end through engine seams!
+    k.dev.begin_frame()
+    assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+    let f1 = t.draw_with_stages_and_extensions(
+        mut k,
+        p,
+        pe_render.Onset { cut: true, jitter: true },
+        { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            photo.encode_stage(st, sctx, mut enc, mut d)
+        },
+        { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+        mut ext,
+    )?
+    assert photo.check() is .Ok(())
+    assert t.ext_mask == (pe_plugin.EXT_BLOOM | pe_plugin.EXT_SUBSURFACE)
+    assert photo.has_rvt() && photo.uses_rvt()
+    assert photo.has_eye_photoreal() && photo.uses_eye_photoreal() && photo.eye_photoreal_draws() == 1u64
+    assert ext.bloom.has_gpu() && ext.bloom.uses_fft_bloom() && ext.bloom.dispatches() == 1u64
+    assert ext.subsurface.has_gpu() && ext.subsurface.uses_sss_profiles() && ext.subsurface.dispatches() == 1u64
+    // Zero legacy bloom double-bloom!
+    assert !t.has_frame_pass(.Bloom) && !t.has_frame_pass(.Glow)
+    assert photoreal_count_pass_labels(k.dev, "rvt_bake_pages_3mrt") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "rvt_live_composite") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "eye_photoreal_live_overlay") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "sss_burley_horiz") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "sss_burley_vert") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "fft_pass5b_composite") == 1u32
+    assert photoreal_count_pass_labels(k.dev, "present_ext_bloom") == 1u32
+    assert k.dev.complete_fence(f1)
+
+    // Frame 2 after resize -> bloom + SSS recreate cleanly, eye draws increments to 2
+    p.lens.width = 96u32
+    p.lens.height = 48u32
+    t.resize_targets(mut k, [96u32, 48u32], [96u32, 48u32])?
+    k.dev.begin_frame()
+    assert photo.prepare_from_painter(mut k.dev, t, p) is .Ok(())
+    let f2 = t.draw_with_stages_and_extensions(
+        mut k,
+        p,
+        pe_render.Onset { cut: true, jitter: false },
+        { st: pe_plugin.RenderStage, sctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            photo.encode_stage(st, sctx, mut enc, mut d)
+        },
+        { mut _l: pe_render.LivingModels, mut _kp: pe_render.Keeper => true },
+        mut ext,
+    )?
+    assert photo.eye_photoreal_draws() == 2u64
+    assert ext.bloom.dispatches() == 1u64
+    assert ext.subsurface.dispatches() == 1u64
+    assert k.dev.complete_fence(f2)
+
+    // Toggle all OFF + idempotent retire -> 0 retained resources, 0 leaked GPU leases!
+    t.set_render_toggles(mut k, pe_render.RenderToggles.default())?
+    photo.sync_render_toggles(mut k.dev, t.render_toggles())
+    ext.bloom.sync_enabled(mut k.dev, false)
+    ext.subsurface.sync_enabled(mut k.dev, false)
+    assert !photo.has_gpu() && !ext.bloom.has_gpu() && !ext.subsurface.has_gpu()
+    // Double-retire is strictly idempotent!
+    photo.retire(mut k.dev)
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.in_flight() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "Wave B4-PHOTOREAL: PhotorealSubsurfaceExt skips pure opaque scenes with 0 GPU allocs" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let p = photoreal_test_picture(64u32, 32u32, false, 0.0f32)?
+    let toggles = pe_render.RenderToggles { sss_profiles: true, ..pe_render.RenderToggles.default() }
+    let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles })?
+    let ext = photoreal_extensions_from_toggles(t.render_toggles())
+
+    let f0 = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert !ext.subsurface.has_gpu() && !ext.subsurface.uses_sss_profiles() && ext.subsurface.dispatches() == 0u64
+    assert k.dev.complete_fence(f0)
+
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    t.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd)
+    assert k.dev.leases.live_count() == 0u64
+}

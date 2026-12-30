@@ -18,6 +18,10 @@ priv const LIT_PER_TASK: u64 = 32u64
 /// Asked for by a piece that is always one box
 priv const NEVER_SPLIT: u32 = std.u32.MAX
 
+/// Reserve slots once in cast order, never in worker or visibility order.
+/// Even a large crowd can add at most this many single-box placeholders.
+priv const STEADY_PROXIES: u64 = 256u64
+
 /// Where the boxes of a piece are.
 @derive(Copy)
 priv struct BoxRow {
@@ -31,6 +35,7 @@ priv struct BoxRow {
     /// The room that it asks for to stand as several, and whether it had that
     asks: u32 = NEVER_SPLIT
     split: bool = false
+    steady: bool = false
 }
 
 @derive(Copy)
@@ -161,6 +166,7 @@ pub fn ActorLight.new(c: SceneCast, models: [ShownModel]) -> ActorLight {
         changed: [], changes: Vec.filled<bool>(c.actors.len(), false), nudges: Vec.filled<bool>(c.actors.len(), false), waiting: [], tasks: []
     }
     let (states, shows): (Vec<(u32, u32)>, Vec<(u32, u32)>) = ([], [])
+    let reserved = 0u64
     for i in 0u64..c.actors.len() {
         let a: view SceneActor = c.actors[i]
         let actor = i.to_u32()
@@ -174,7 +180,10 @@ pub fn ActorLight.new(c: SceneCast, models: [ShownModel]) -> ActorLight {
             shows.push((a.parts[k].model, actor))
             let watch = a.parts[k].paints.len() > m.pieces.len()
             for n in 0u64..m.pieces.len() {
-                l.rows.push(BoxRow { part: number })
+                let steady = reserved < STEADY_PROXIES && c.shown[i].movable && c.shown[i].parts[k].gi
+                    && m.pieces[n].skin is .None && m.pieces[n].morph is .None && m.pieces[n].material.wind is .None
+                if steady { reserved += 1u64 }
+                l.rows.push(BoxRow { part: number, steady })
                 watch = watch || m.pieces[n].tress == .Some(.Strands)
                 if m.pieces[n].material.wind is .Some(w) { l.lean(w, actor) }
             }
@@ -405,7 +414,7 @@ priv fn LitTask.put(
             let worn = part.wears(i, count)
             let covered = l.covers(number.to_u64(), i)
             let room = if l.limit == 0u64 { shapes[m].pieces[i].probe_budget(world, 0u64, l.compact_room) } else { l.limit }
-            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room, movable: shown[actor].movable }
+            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room, movable: shown[actor].movable, steady: l.rows[row.to_u64()].steady }
             let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], st, l, own, i, poses[m].shapes[i], pose, posed, marks)
             asks = made.0
             split = made.1
@@ -426,6 +435,7 @@ priv fn ActorLight.covers(l: ActorLight, part: u64, piece: u64) -> bool {
 priv struct PieceStand {
     place: pe_math.Mat4
     movable: bool
+    steady: bool
     /// Where its part is
     world: pe_math.Mat4
     tag: u32
@@ -483,6 +493,22 @@ priv fn LitTask.shift(mut t: LitTask, from: u64, by: pe_math.Vec3) {
     }
 }
 
+/// A rotating box changes its world AABB even at constant scale. Its
+/// half diagonal is bounded above by the sum of the lengths of the
+/// three transformed half axes, including mirrored or sheared axes.
+/// A rigid turn preserves that sum. Preserve the actual box and planes.
+priv fn steady_probe_radius(b: BoxSpan, m: pe_math.Mat4) -> f32 {
+    let h = b.hi.sub(b.lo).abs().scale(0.5f32)
+    h.x * m.x_axis.truncate().length() + h.y * m.y_axis.truncate().length() + h.z * m.z_axis.truncate().length()
+}
+
+priv fn keep_covered_proxy(radius: f32, steady: bool, b: BoxSpan, m: pe_math.Mat4) -> bool {
+    if radius >= 0.16f32 { return true }
+    // The sum is at most sqrt(3) times the present AABB radius. Leave
+    // tiny effects alone. Allow a micron for rounding at the boundary.
+    steady && radius > 0.09f32 && steady_probe_radius(b, m) >= 0.159999f32
+}
+
 /// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that. With `marks`
 /// it stands as one box for each joint, as it did before, and only those of the joints that are marked are made.
 priv fn LitTask.piece(
@@ -524,7 +550,8 @@ priv fn LitTask.piece(
         let lean = swept_lean(w, l.wind)
         solid = BoxSpan { lo: solid.lo.min(solid.lo.add(lean)), hi: solid.hi.max(solid.hi.add(lean)) }
     }
-    if !(solid.radius() > 0.015f32) { return none }
+    let radius = solid.radius()
+    if !(radius > 0.015f32) { return none }
     let d = LeafDress {
         color: pe_math.Vec3.from_array(light.albedo).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power: light.power, tag: stand.tag, leafy: light.leafy, covered: stand.covered
         skinned: shape.skinned
@@ -537,12 +564,13 @@ priv fn LitTask.piece(
     // a second, enlarged lighting proxy. Its appearance would reorder
     // whole runs of the probe tree as particles enter and leave. Leave
     // geometric hits, camera visibility and direct shadows with the mesh.
-    if d.probe_mover && stand.covered && solid.radius() < 0.16f32 { return none }
+    let small = d.probe_mover && stand.covered && radius < 0.16f32
+    if small && !keep_covered_proxy(radius, stand.steady && offset is .None && !paint.bulges, shape.rest, place) { return none }
     let joints: [SkinBox] = if l.limit == 0u64 { shape.compact_joints.view_of() } else { shape.joints.view_of() }
     let parts = if shape.skinned { joints.len() } else { shape.solids.len() }
     // Only rays that read boxes need those that follow the ground. The size at rest stays over a clip:
     // a number of boxes that changes with every picture would wake all probes.
-    let divides = parts > (if shape.skinned { 1u64 } else { 0u64 }) && !(stand.covered && shape.ground) && shape.rest.moved(place).radius() > 0.4f32
+    let divides = !small && parts > (if shape.skinned { 1u64 } else { 0u64 }) && !(stand.covered && shape.ground) && shape.rest.moved(place).radius() > 0.4f32
     let from = t.boxes.len()
     let rigid = opacity >= 1.0f32 && light.coverage >= 1.0f32 && !paint.blend && !shape.skinned && offset is .None && shape.wind is .None && !paint.bulges
     let stance: Option<BoxStance> = if rigid { .Some(BoxStance.new(place, false)) } else { .None }
@@ -654,6 +682,7 @@ priv fn ActorLight.write(mut l: ActorLight, tasks: [LitTask], count: u64) {
         }
     }
     l.boxes.news = .Some(move news)
+    l.boxes.in_place = true
 }
 
 /// Adds boxes of the last picture behind those of this one.

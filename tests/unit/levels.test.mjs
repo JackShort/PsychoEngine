@@ -2,7 +2,67 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, finishCellFrame as finish} from '../../web/levels.mjs'
-import {policy} from '../runtime/level-player.mjs'
+import {Game, policy} from '../runtime/level-player.mjs'
+
+// The real worker stages navigation in a copy. This stack crosses multiple
+// session-open/restore frames that a mocked stream sink never exercises.
+{
+  const camera=(id,tags=[])=>({id,name:id,tags,components:{
+    Transform:{translation:[0,3,8]},Camera:{target:[0,0,0],fov:50}
+  }})
+  const game=new Game(JSON.stringify({
+    game:{schema:1,id:'navigation',name:'Navigation',scene:'main',seed:7,
+      tickLimit:600,rules:'game',environment:{},terrain:{},play:{
+        levels:{version:1,initial:'a',shared:['common'],
+          scenes:{a:{},b:{tags:['other'],camera:'b_cam'}}}}},
+    scene:{schema:1,scene:'main',entities:[camera('a_cam'),
+      {id:'common',name:'Common',components:{}},camera('b_cam',['other'])]},
+    scripts:{game:''},assets:{}
+  }))
+  try {
+    assert.throws(()=>game.reset(11,0,'missing'))
+    assert.equal(JSON.parse(game.levelStatus()).id,'a')
+    game.reset(11,0,'b')
+    game.reset()
+    const published=[]
+    const stream=new Stream({version:1,initial:'a',scenes:{a:'',b:'levels/0123456789abcdef0123/'}},{},{
+      policy,publish:(bundle,g,kept)=>published.push([bundle,g===game,kept]),
+      asset:()=>assert.fail('a resident retry requested a file')
+    })
+    game.advance(2)
+    assert.equal(stream.canOverlap(game),true)
+    assert.equal(stream.canOverlap({}),false)
+    for(const flags of [1,2,4])assert.equal(stream.canOverlap({levelFlags:()=>flags}),false)
+    stream.warm={}
+    assert.equal(stream.canOverlap(game),false)
+    stream.warm=null
+    stream.job={}
+    assert.equal(stream.canOverlap(game),false)
+    stream.job=null
+    stream.index.stream=true
+    assert.equal(stream.canOverlap(game),false)
+    delete stream.index.stream
+    assert.equal(stream.resetResident(game,{seed:11,seat:0,level:'a'}),false)
+    assert.equal(stream.resetResident(game,{seed:11,seat:0}),false)
+    assert.throws(()=>stream.resetResident(game,{seed:11,seat:1,level:'b'}),/invalid seat/)
+    assert.equal(game.tick(),2)
+    assert.equal(published.length,0)
+    assert.equal(stream.resetResident(game,{seed:11,seat:0,level:'b'}),true)
+    assert.equal(game.tick(),0)
+    assert.equal(JSON.parse(game.levelStatus()).id,'b')
+    assert.deepEqual(published,[[undefined,true,false]])
+    const copy=game.navigationCopy()
+    try {
+      copy.reset()
+      assert.equal(JSON.parse(copy.levelStatus()).id,'b')
+      assert.deepEqual(JSON.parse(copy.levelHeader()).ids,['b_cam','common'])
+      copy.reset(11,0,'a')
+      assert.equal(JSON.parse(copy.levelStatus()).id,'a')
+      assert.equal(JSON.parse(game.levelStatus()).id,'b')
+    } finally {copy.free()}
+  } finally {game.free()}
+  console.log('PASS compiled level navigation, independent restart and copy')
+}
 
 class LevelStream extends Stream {
   constructor(index,files,options){super(index,files,{...options,policy})}

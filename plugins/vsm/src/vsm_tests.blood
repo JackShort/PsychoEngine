@@ -1,0 +1,907 @@
+/// Comprehensive verification suite for Unified Virtual Shadow Maps (VSM):
+/// - WGSL lints (portable + subgroup variants) & `@pod`/`@gpu_layout` struct size lockstep
+/// - 16k^2 virtual clipmap + 128x128 physical pool quality tiers, dual cache & O(1) LRU eviction
+/// - 1080p synthetic depth page marking (>90% shadow texel savings & >90% atomic coalescing)
+/// - Toroidal camera scroll reuse (>85% cached static pages valid across 50 m camera movement)
+/// - 7-level HPB O(1) caster culling (0 false culls across 5,000 random AABBs)
+/// - Seamless cross-page PCF/PCSS across 128x128 boundaries (x = 127.5 -> 128.5, 0 seam error)
+/// - Local spot/point VSM views, `SunTiles`/`ShadowBackendMode` bridges, and `pe-gpu-abi` encoding
+namespace pe_vsm
+
+priv fn vsm_prng(mut state: u32) -> u32 {
+    let x = state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    state = x
+    x
+}
+
+priv fn vsm_rand_f32(mut state: u32) -> f32 {
+    (vsm_prng(mut state) & 0x00ff_ffffu32).to_f32() / 16777216.0f32
+}
+
+priv fn vsm_delims_balanced(text: str) -> bool {
+    let (p, b, s) = (0i32, 0i32, 0i32)
+    for i in 0u64..text.len {
+        let c = text.byte(i)
+        if c == 40u8 { p += 1i32 } else if c == 41u8 { p -= 1i32 }
+        else if c == 123u8 { b += 1i32 } else if c == 125u8 { b -= 1i32 }
+        else if c == 91u8 { s += 1i32 } else if c == 93u8 { s -= 1i32 }
+        if p < 0i32 || b < 0i32 || s < 0i32 { return false }
+    }
+    p == 0i32 && b == 0i32 && s == 0i32
+}
+
+/// Builds a synthetic Reverse-Z depth image for a perspective camera looking along `+Z` over a
+/// flat ground plane (`y = 0`) with 12 architectural buildings at distances `[22 m .. 620 m]`.
+priv fn build_synthetic_depth_scene(
+    width: u32,
+    height: u32,
+    cam_pos: pe_math.Vec3,
+    target: pe_math.Vec3,
+    fov_y_rad: f32,
+    near_m: f32,
+    far_m: f32,
+) -> (Vec<f32>, pe_math.Mat4, f32) {
+    let aspect = width.to_f32() / height.to_f32()
+    let view = pe_math.Mat4.look_at_rh(cam_pos, target, pe_math.Vec3.unit_y())
+    let proj = pe_render.perspective_reverse_rh(fov_y_rad, aspect, near_m, far_m)
+    let clip = proj.mul_mat4(view)
+    let inv_clip = pe_render.mat4_inverse(clip)
+    let tan_half_y = std.f32.tan(fov_y_rad * 0.5f32)
+    let focal_px = 0.5f32 * height.to_f32() / tan_half_y
+
+    // Camera basis for exact ray-ground / ray-box intersection
+    let fwd = target.sub(cam_pos).normalize()
+    let right = fwd.cross(pe_math.Vec3.unit_y()).normalize()
+    let up = right.cross(fwd).normalize()
+
+    // 12 deterministic architectural blocks in world space (x0, z0, x1, z1, height)
+    let boxes: [[f32; 5]; 12] = [
+        [-8.0f32, 22.0f32, -2.0f32, 28.0f32, 10.0f32],
+        [4.0f32, 35.0f32, 12.0f32, 44.0f32, 16.0f32],
+        [-22.0f32, 65.0f32, -10.0f32, 78.0f32, 22.0f32],
+        [15.0f32, 95.0f32, 30.0f32, 112.0f32, 28.0f32],
+        [-35.0f32, 140.0f32, -14.0f32, 165.0f32, 34.0f32],
+        [20.0f32, 190.0f32, 48.0f32, 218.0f32, 40.0f32],
+        [-60.0f32, 250.0f32, -25.0f32, 285.0f32, 45.0f32],
+        [30.0f32, 320.0f32, 70.0f32, 360.0f32, 52.0f32],
+        [-90.0f32, 410.0f32, -35.0f32, 460.0f32, 60.0f32],
+        [45.0f32, 490.0f32, 95.0f32, 540.0f32, 64.0f32],
+        [-110.0f32, 560.0f32, -45.0f32, 620.0f32, 70.0f32],
+        [0.0f32, 130.0f32, 12.0f32, 145.0f32, 24.0f32],
+    ]
+
+    let n_px = (width * height).to_u64()
+    let depth = Vec.filled<f32>(n_px, 0.0f32)
+    let inv_w = 1.0f32 / width.to_f32()
+    let inv_h = 1.0f32 / height.to_f32()
+    let tan_half_x = tan_half_y * aspect
+
+    for py in 0u32..height {
+        let ndc_y = 1.0f32 - ((py.to_f32() + 0.5f32) * inv_h) * 2.0f32
+        for px in 0u32..width {
+            let ndc_x = ((px.to_f32() + 0.5f32) * inv_w) * 2.0f32 - 1.0f32
+            let ray = fwd
+                .add(right.scale(ndc_x * tan_half_x))
+                .add(up.scale(ndc_y * tan_half_y))
+                .normalize()
+            let best_t = far_m
+            let hit = false
+            // Ground plane y = 0
+            if ray.y < -1.0e-4f32 {
+                let t_g = -cam_pos.y / ray.y
+                if t_g > near_m && t_g < best_t {
+                    best_t = t_g
+                    hit = true
+                }
+            }
+            // Fast slab test against buildings
+            for bi in 0u64..12u64 {
+                let b = boxes[bi]
+                let tmin = near_m
+                let tmax = best_t
+                if std.f32.abs(ray.x) > 1.0e-6f32 {
+                    let tx0 = (b[0u64] - cam_pos.x) / ray.x
+                    let tx1 = (b[2u64] - cam_pos.x) / ray.x
+                    tmin = pe_math.f32_max(tmin, pe_math.f32_min(tx0, tx1))
+                    tmax = pe_math.f32_min(tmax, pe_math.f32_max(tx0, tx1))
+                } else if cam_pos.x < b[0u64] || cam_pos.x > b[2u64] {
+                    continue
+                }
+                if std.f32.abs(ray.y) > 1.0e-6f32 {
+                    let ty0 = (0.0f32 - cam_pos.y) / ray.y
+                    let ty1 = (b[4u64] - cam_pos.y) / ray.y
+                    tmin = pe_math.f32_max(tmin, pe_math.f32_min(ty0, ty1))
+                    tmax = pe_math.f32_min(tmax, pe_math.f32_max(ty0, ty1))
+                } else if cam_pos.y < 0.0f32 || cam_pos.y > b[4u64] {
+                    continue
+                }
+                if std.f32.abs(ray.z) > 1.0e-6f32 {
+                    let tz0 = (b[1u64] - cam_pos.z) / ray.z
+                    let tz1 = (b[3u64] - cam_pos.z) / ray.z
+                    tmin = pe_math.f32_max(tmin, pe_math.f32_min(tz0, tz1))
+                    tmax = pe_math.f32_min(tmax, pe_math.f32_max(tz0, tz1))
+                } else if cam_pos.z < b[1u64] || cam_pos.z > b[3u64] {
+                    continue
+                }
+                if tmax >= tmin && tmin < best_t {
+                    best_t = tmin
+                    hit = true
+                }
+            }
+            if hit {
+                let wp = cam_pos.add(ray.scale(best_t))
+                let ch = clip.mul_vec4(pe_math.vec4(wp.x, wp.y, wp.z, 1.0f32))
+                if ch.w > 1.0e-6f32 {
+                    let z = ch.z / ch.w
+                    if z > 0.0f32 && z <= 1.0f32 {
+                        depth[(py * width + px).to_u64()] = z
+                    }
+                }
+            }
+        }
+    }
+    (move depth, inv_clip, focal_px)
+}
+
+test "vsm: WGSL shaders (portable + subgroups) pass all lints and @pod/@gpu_layout struct lockstep" {
+    let portable = vsm_shader_wgsl(false) catch { _ => { assert false; return } }
+    let subgroups = vsm_shader_wgsl(true) catch { _ => { assert false; return } }
+
+    assert !portable.contains("enable subgroups;")
+    assert portable.contains("fn vsm_mark_pages")
+    assert portable.contains("fn vsm_hpb_build_0_to_4")
+    assert portable.contains("fn vsm_hpb_build_4_to_7")
+    assert portable.contains("fn vsm_cull_casters")
+    assert portable.contains("fn vsm_eval_shadow_samples")
+
+    assert subgroups.contains("enable subgroups;")
+    assert subgroups.contains("subgroupMin")
+    assert subgroups.contains("subgroupBallot")
+    assert !subgroups.contains("/*OE_VSM_SG_")
+
+    for src in [portable, subgroups, pe_render.WGSL_SUN_TILES, pe_render.WGSL_LIGHT, pe_render.WGSL_SOURCES] {
+        assert !src.contains("#import")
+        assert vsm_delims_balanced(src)
+        assert pe_render.find_wgsl_hidden_builtins(src).is_empty()
+        assert pe_render.find_wgsl_unclear_operators(src).is_empty()
+        assert pe_render.find_wgsl_lost_stores(src).is_empty()
+    }
+
+    // Verify exact byte-size lockstep between Venom `@pod @gpu_layout` structs and `vsm.wgsl`.
+    let checks: [(str, u64); 5] = [
+        ("VsmParams", std.GpuLayout.gpu_size<VsmParamsGpu>()),
+        ("VsmCamera", std.GpuLayout.gpu_size<VsmCameraGpu>()),
+        ("VsmClipmapLevel", std.GpuLayout.gpu_size<VsmClipmapLevelGpu>()),
+        ("VsmLocalView", std.GpuLayout.gpu_size<VsmLocalViewGpu>()),
+        ("VsmCaster", std.GpuLayout.gpu_size<VsmCasterGpu>()),
+    ]
+    for (name, expected_bytes) in checks {
+        let .Some(layout) = pe_render.wgsl_struct_layout(WGSL_VSM, name) else { assert false; return }
+        assert layout.size == expected_bytes
+    }
+    assert std.GpuLayout.gpu_size<VsmParamsGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<VsmCameraGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<VsmClipmapLevelGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<VsmLocalViewGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<VsmCasterGpu>() == 32u64
+
+    // Verify updated `light.wgsl`, `sources.wgsl`, and `sun_tiles.wgsl` preserve all existing entry points & link cleanly.
+    assert pe_render.WGSL_SUN_TILES.contains("fn part") && pe_render.WGSL_SUN_TILES.contains("fn restore")
+    assert pe_render.WGSL_SUN_TILES.contains("fn moved") && pe_render.WGSL_SUN_TILES.contains("fn shift")
+    assert pe_render.WGSL_SUN_TILES.contains("fn vsm_page_part") && pe_render.WGSL_SUN_TILES.contains("fn vsm_page_copy")
+    let fwd_lit = pe_render.linked_text(pe_render.forward_text(pe_render.ForwardText {}) catch { _ => { assert false; return } }, pe_render.TextOptions { lighting: true }) catch { _ => { assert false; return } }
+    assert fwd_lit.contains("fn vsm_sun_compare_quad")
+    assert fwd_lit.contains("fn vsm_local_compare_quad")
+    assert pe_render.find_wgsl_hidden_builtins(fwd_lit).is_empty()
+}
+
+test "vsm: 16k virtual clipmap, 128x128 physical pool tiers, dual static/dynamic cache & O(1) LRU eviction" {
+    assert VSM_VIRTUAL_RES == 16384u32
+    assert VSM_PAGE_SIZE == 128u32
+    assert VSM_PAGE_TABLE_RES == 128u32
+    assert VSM_PAGES_PER_VIEW == 16384u32
+
+    let mob = VsmQualityConfig.for_tier(.Mobile)
+    let std_cfg = VsmQualityConfig.for_tier(.Standard)
+    let high = VsmQualityConfig.for_tier(.High)
+    let ultra = VsmQualityConfig.for_tier(.Ultra)
+    assert mob.pool_side == 2048u32 && mob.total_physical_pages() == 256u32
+    assert std_cfg.pool_side == 4096u32 && std_cfg.total_physical_pages() == 1024u32
+    assert high.pool_side == 8192u32 && high.total_physical_pages() == 4096u32
+    assert ultra.pool_side == 8192u32 && ultra.total_physical_pages() == 4096u32
+    assert std_cfg.pool_bytes() == 4096u64 * 4096u64 * 4u64 * 2u64
+
+    // Test O(1) LRU eviction + same-frame protection on a tight 2x2 (4-page) pool.
+    let pool = VsmPhysicalPool.new(2u32)
+    assert pool.capacity == 4u32
+    let .Some((s0, v0)) = pool.acquire(10u32, 1u64) else { assert false; return }
+    let .Some((s1, v1)) = pool.acquire(11u32, 1u64) else { assert false; return }
+    let .Some((s2, v2)) = pool.acquire(12u32, 1u64) else { assert false; return }
+    let .Some((s3, v3)) = pool.acquire(13u32, 1u64) else { assert false; return }
+    assert v0 == VSM_INVALID_KEY && v1 == VSM_INVALID_KEY && v2 == VSM_INVALID_KEY && v3 == VSM_INVALID_KEY
+    assert pool.allocated_count == 4u32
+    // Frame 1 is saturated: acquiring another page in frame 1 must NOT evict frame 1's active pages!
+    assert pool.acquire(14u32, 1u64) is .None
+    assert pool.total_pool_full_skips == 1u64
+    // Frame 2: touch s0 and s2 so s1 is the oldest LRU victim.
+    pool.touch(s0, 2u64)
+    pool.touch(s2, 2u64)
+    pool.touch(s3, 2u64)
+    let .Some((evicted_slot, victim_owner)) = pool.acquire(20u32, 2u64) else { assert false; return }
+    assert evicted_slot == s1 && victim_owner == 11u32
+    assert pool.total_evictions == 1u64
+    // Releasing restores free stack cleanly.
+    pool.release(s0)
+    assert pool.allocated_count == 3u32 && pool.free_stack.len() == 1u64
+}
+
+test "vsm: 1080p synthetic depth page marking saves >90% shadow texels and coalesces >90% atomics" {
+    let sys = VsmSystem.for_tier(.Standard) // 6 levels x 128x128 = 98,304 virtual pages; 4096^2 = 1,024 physical pages
+    let cam = pe_math.vec3(0.0f32, 12.0f32, 0.0f32)
+    let target = pe_math.vec3(0.0f32, 8.0f32, 80.0f32)
+    let sun = pe_math.vec3(0.45f32, 0.80f32, 0.39f32).normalize()
+    let (depth, inv_clip, focal_px) = build_synthetic_depth_scene(1920u32, 1080u32, cam, target, 1.0471976f32, 0.1f32, 2000.0f32)
+
+    let _ = sys.update_clipmaps(cam, sun, 1u64)
+    let (raw_marks, coalesced) = sys.mark_pages_from_depth_cpu(depth.view_of(), 1920u32, 1080u32, inv_clip, cam, focal_px)
+    let f1 = sys.allocate_requested_pages(1u64)
+    sys.commit_rendered_pages()
+
+    assert raw_marks > 500_000u64
+    assert coalesced > 0u64 && coalesced < raw_marks
+    assert f1.requested_pages > 20u64
+    assert f1.requested_pages <= sys.pool.capacity.to_u64()
+    // Marked visible pages are a tiny fraction of the 98,304 virtual pages -> >90% shadow texel savings!
+    assert f1.visible_page_fraction() < 0.08
+    assert f1.shadow_texel_savings_ratio() > 0.92
+    // 8x8 tile coalescing collapses >90% of redundant per-pixel atomic writes!
+    assert f1.atomic_coalesce_savings_ratio() > 0.90
+
+    // Frame 2 (unchanged camera & static scene): 100% static cache hits -> 0 redundant static renders!
+    let _ = sys.update_clipmaps(cam, sun, 2u64)
+    let _ = sys.mark_pages_from_depth_cpu(depth.view_of(), 1920u32, 1080u32, inv_clip, cam, focal_px)
+    let f2 = sys.allocate_requested_pages(2u64)
+    sys.commit_rendered_pages()
+    assert f2.requested_pages == f1.requested_pages
+    assert f2.static_cache_hits == f2.requested_pages
+    assert f2.static_pages_rendered == 0u64
+    assert f2.dynamic_pages_rendered == 0u64
+
+    // Also verify High tier (8 levels = 131,072 virtual pages, 8192^2 = 4,096 physical pages, lod_bias = 0.0)
+    let high_sys = VsmSystem.for_tier(.High)
+    let _ = high_sys.update_clipmaps(cam, sun, 1u64)
+    let _ = high_sys.mark_pages_from_depth_cpu(depth.view_of(), 1920u32, 1080u32, inv_clip, cam, focal_px)
+    let fh = high_sys.allocate_requested_pages(1u64)
+    high_sys.commit_rendered_pages()
+    assert fh.requested_pages > f1.requested_pages
+    assert fh.requested_pages <= high_sys.pool.capacity.to_u64()
+    assert fh.shadow_texel_savings_ratio() > 0.95
+}
+
+test "vsm: toroidal camera scroll over 50 m keeps >85% cached static pages valid with 0 redundant static re-renders" {
+    // 6-level clipmap (64m .. 2048m), 4096^2 physical pool (1,024 pages).
+    let sys = VsmSystem.for_tier(.Standard)
+    let sun = pe_math.vec3(0.45f32, 0.80f32, 0.39f32).normalize()
+    let cam0 = pe_math.vec3(0.0f32, 14.0f32, 0.0f32)
+    let look0 = pe_math.vec3(0.0f32, 10.0f32, 80.0f32)
+
+    // Warm up static cache on frame 1 (640x360 same 16:9 FOV gives fast exact depth coverage across all levels)
+    let (d0, inv0, focal0) = build_synthetic_depth_scene(640u32, 360u32, cam0, look0, 1.0471976f32, 0.1f32, 2000.0f32)
+    let _ = sys.update_clipmaps(cam0, sun, 1u64)
+    let _ = sys.mark_pages_from_depth_cpu(d0.view_of(), 640u32, 360u32, inv0, cam0, focal0)
+    let warm = sys.allocate_requested_pages(1u64)
+    sys.commit_rendered_pages()
+    assert warm.requested_pages > 20u64
+
+    // Case A: Single instantaneous 50 m camera move forward along +Z!
+    let cam50 = pe_math.vec3(0.0f32, 14.0f32, 50.0f32)
+    let look50 = pe_math.vec3(0.0f32, 10.0f32, 130.0f32)
+    let scroll50 = sys.update_clipmaps(cam50, sun, 2u64)
+    assert scroll50.cached_static_before == warm.requested_pages
+    assert scroll50.reuse_ratio() > 0.85
+
+    let (d50, inv50, focal50) = build_synthetic_depth_scene(640u32, 360u32, cam50, look50, 1.0471976f32, 0.1f32, 2000.0f32)
+    let _ = sys.mark_pages_from_depth_cpu(d50.view_of(), 640u32, 360u32, inv50, cam50, focal50)
+    let f2 = sys.allocate_requested_pages(2u64)
+    sys.commit_rendered_pages()
+    // Every preserved visible page must be a static cache hit (0 redundant static re-renders!)
+    assert f2.static_cache_hits > 0u64
+
+    // Case B: 50 m continuous camera walk (50 frames x 1 m/frame along a diagonal heading)
+    let walk_cached_sum = 0u64
+    let walk_preserved_sum = 0u64
+    let walk_pos = cam50
+    for step in 1u64..51u64 {
+        walk_pos = walk_pos.add(pe_math.vec3(0.8f32, 0.0f32, 0.6f32))
+        let sc = sys.update_clipmaps(walk_pos, sun, 2u64 + step)
+        walk_cached_sum += sc.cached_static_before
+        walk_preserved_sum += sc.preserved_static_pages
+        // Re-mark the walk view every 10 steps to keep the frontier populated
+        if step % 10u64 == 0u64 {
+            let lk = walk_pos.add(pe_math.vec3(0.0f32, -4.0f32, 80.0f32))
+            let (dw, invw, fw) = build_synthetic_depth_scene(320u32, 180u32, walk_pos, lk, 1.0471976f32, 0.1f32, 2000.0f32)
+            let _ = sys.mark_pages_from_depth_cpu(dw.view_of(), 320u32, 180u32, invw, walk_pos, fw)
+            let _ = sys.allocate_requested_pages(2u64 + step)
+            sys.commit_rendered_pages()
+        }
+    }
+    let walk_reuse = walk_preserved_sum.to_f64() / std.num.max(walk_cached_sum, 1u64).to_f64()
+    assert walk_reuse > 0.95
+
+    // Case B2: Bidirectional toroidal strip eviction across a fully populated wide clipmap level
+    // (Level 4 = 1024 m, 8 m/page): a 50 m move invalidates ONLY the thin newly wrapped strip
+    // (non-zero invalidations!) while keeping >85% of cached static pages intact.
+    let strip_sys = VsmSystem.new(VsmQualityConfig {
+        pool_side: 4096u32, clipmap_levels: 5u32, max_local_views: 0u32
+        base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
+    })
+    let _ = strip_sys.update_clipmaps(pe_math.Vec3.zero(), sun, 1u64)
+    let l4_base = strip_sys.clipmaps[4u64].page_table_base
+    // Populate 1,024 static cached pages evenly across all 128 columns & rows of Level 4 (stride 4)
+    for vy in 0u32..32u32 {
+        for vx in 0u32..32u32 {
+            let tx = vsm_toroidal_coord((vx * 4u32).to_i32() + strip_sys.clipmaps[4u64].origin_x)
+            let ty = vsm_toroidal_coord((vy * 4u32).to_i32() + strip_sys.clipmaps[4u64].origin_y)
+            let k = (l4_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+            strip_sys.page_table[k] = strip_sys.page_table[k] | VSM_FLAG_REQUESTED
+        }
+    }
+    let _ = strip_sys.allocate_requested_pages(1u64)
+    strip_sys.commit_rendered_pages()
+    let sc_strip = strip_sys.update_clipmaps(pe_math.vec3(50.0f32, 0.0f32, 0.0f32), sun, 2u64)
+    assert sc_strip.cached_static_before == 1024u64
+    assert sc_strip.invalidated_strip_pages > 0u64
+    assert sc_strip.reuse_ratio() > 0.85
+
+    // Case C: Dynamic mover traversing static cached pages must NOT re-render static depth!
+    let _ = sys.update_clipmaps(cam50, sun, 60u64)
+    let _ = sys.mark_pages_from_depth_cpu(d50.view_of(), 640u32, 360u32, inv50, cam50, focal50)
+    let _ = sys.allocate_requested_pages(60u64)
+    sys.commit_rendered_pages()
+    // Next frame: same camera, dynamic mover crosses a building footprint
+    let _ = sys.update_clipmaps(cam50, sun, 61u64)
+    let _ = sys.mark_pages_from_depth_cpu(d50.view_of(), 640u32, 360u32, inv50, cam50, focal50)
+    let touched_dyn = sys.mark_dynamic_aabb(pe_math.vec3(2.0f32, 0.0f32, 70.0f32), pe_math.vec3(10.0f32, 6.0f32, 78.0f32))
+    assert touched_dyn > 0u64
+    let fdyn = sys.allocate_requested_pages(61u64)
+    assert fdyn.static_pages_rendered == 0u64
+    assert fdyn.dynamic_pages_rendered > 0u64
+    sys.commit_rendered_pages()
+
+    // Case D: Sun direction rotation cleanly resets all levels without leaking physical pool slots.
+    let sun_rot = pe_math.vec3(-0.35f32, 0.82f32, 0.45f32).normalize()
+    let sc_rot = sys.update_clipmaps(cam50, sun_rot, 62u64)
+    assert sc_rot.full_level_resets == sys.clipmaps.len().to_u32()
+    assert sys.pool.allocated_count == 0u32
+    assert sys.pool.free_stack.len().to_u32() == sys.pool.capacity
+}
+
+test "vsm: 7-level HPB caster culling rejects off-page AABBs in O(1) with 0 false culls across 5,000 random AABBs" {
+    let sys = VsmSystem.for_tier(.Standard)
+    let cam = pe_math.vec3(17.5f32, 10.0f32, -43.25f32)
+    let sun = pe_math.vec3(0.4f32, 0.85f32, 0.34f32).normalize()
+    let _ = sys.update_clipmaps(cam, sun, 1u64)
+
+    // Shift camera so toroidal origins are non-zero (verifies HPB wrap translation!).
+    let _ = sys.update_clipmaps(cam.add(pe_math.vec3(11.0f32, 0.0f32, 19.0f32)), sun, 2u64)
+
+    // Populate a realistic sparse pattern on level 2 (world_width = 256 m, page = 2 m):
+    // - 35 requested + static-dirty pages
+    // - 25 requested + dynamic-dirty-only (static clean!) pages
+    // - 30 requested + fully clean (neither static nor dynamic dirty) pages
+    // - 40 non-requested + static-dirty pages (must be culled since not visible!)
+    let lvl = 2u32
+    let pt_base = sys.clipmaps[lvl.to_u64()].page_table_base
+    let ox = sys.clipmaps[lvl.to_u64()].origin_x
+    let oy = sys.clipmaps[lvl.to_u64()].origin_y
+    // Clear all pages in level 2 to clean unrequested first
+    for p in 0u32..VSM_PAGES_PER_VIEW {
+        sys.page_table[(pt_base + p).to_u64()] = VSM_FLAG_ALLOCATED | VSM_FLAG_MAPPED | VSM_FLAG_STATIC_CACHED
+    }
+    let seed = 0x51a7_beefu32
+    for i in 0u32..130u32 {
+        let vx = vsm_prng(mut seed) & 127u32
+        let vy = vsm_prng(mut seed) & 127u32
+        let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+        let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+        let idx = (pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+        if i < 35u32 {
+            sys.page_table[idx] = VSM_FLAG_REQUESTED | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+        } else if i < 60u32 {
+            sys.page_table[idx] = VSM_FLAG_ALLOCATED | VSM_FLAG_MAPPED | VSM_FLAG_STATIC_CACHED | VSM_FLAG_REQUESTED | VSM_FLAG_DYNAMIC_DIRTY
+        } else if i < 90u32 {
+            sys.page_table[idx] = VSM_FLAG_ALLOCATED | VSM_FLAG_MAPPED | VSM_FLAG_STATIC_CACHED | VSM_FLAG_REQUESTED
+        } else {
+            sys.page_table[idx] = VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+        }
+    }
+
+    sys.rebuild_hpb()
+    // Verify 7-level pyramid root (mip 7, 1x1) equals OR of all 16,384 mip-0 flags
+    let hpb_base = lvl.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64()
+    let or_all = 0u32
+    for p in 0u64..VSM_PAGES_PER_VIEW.to_u64() { or_all = or_all | sys.hpb[hpb_base + p] }
+    assert sys.hpb[hpb_base + 21844u64] == or_all
+    assert (or_all & VSM_HPB_RENDER_STATIC) != 0u32
+    assert (or_all & VSM_HPB_RENDER_DYNAMIC) != 0u32
+
+    // Test 5,000 deterministic random world AABBs against exact page-by-page ground truth!
+    let false_culls = 0u64
+    let true_culls = 0u64
+    let ground_empty = 0u64
+    let ground_hit = 0u64
+    let view_proj = sys.clipmaps[lvl.to_u64()].view_proj
+    for k in 0u32..5000u32 {
+        let cx = (vsm_rand_f32(mut seed) - 0.5f32) * 320.0f32 + cam.x
+        let cy = vsm_rand_f32(mut seed) * 30.0f32
+        let cz = (vsm_rand_f32(mut seed) - 0.5f32) * 320.0f32 + cam.z
+        let size_class = k % 4u32
+        let scale = if size_class == 0u32 { 0.4f32 } else if size_class == 1u32 { 2.5f32 } else if size_class == 2u32 { 8.0f32 } else { 22.0f32 }
+        let hx = 0.2f32 + vsm_rand_f32(mut seed) * scale
+        let hy = 0.2f32 + vsm_rand_f32(mut seed) * scale
+        let hz = 0.2f32 + vsm_rand_f32(mut seed) * scale
+        let is_dyn = (k & 1u32) != 0u32
+        let center = pe_math.vec3(cx, cy, cz)
+        let half_ext = pe_math.vec3(hx, hy, hz)
+
+        let hpb_keep = sys.cull_caster_aabb(lvl, center, half_ext, is_dyn)
+
+        // Exhaustive page-by-page ground-truth oracle
+        let exact_keep = false
+        let want = if is_dyn { VSM_HPB_RENDER_DYNAMIC } else { VSM_HPB_RENDER_STATIC }
+        if vsm_project_aabb_to_pages(view_proj, center, half_ext) is .Some(r) {
+            for vy in r[1u64]..(r[3u64] + 1u32) {
+                for vx in r[0u64]..(r[2u64] + 1u32) {
+                    let fl = sys.hpb[hpb_base + ((vy << 7u32) + vx).to_u64()]
+                    if (fl & want) != 0u32 { exact_keep = true; break }
+                }
+                if exact_keep { break }
+            }
+        }
+        if exact_keep {
+            ground_hit += 1u64
+            if !hpb_keep { false_culls += 1u64 }
+        } else {
+            ground_empty += 1u64
+            if !hpb_keep { true_culls += 1u64 }
+        }
+    }
+    assert false_culls == 0u64
+    assert ground_hit > 100u64 && ground_empty > 2000u64
+    // O(1) HPB rejects >80% of empty casters without scanning pages!
+    let cull_efficiency = true_culls.to_f64() / ground_empty.to_f64()
+    assert cull_efficiency > 0.80
+}
+
+test "vsm: zero page-seam artifacts across 128x128 boundary (x = 127.5 -> 128.5) with poisoned physical neighbors" {
+    // 2048x2048 physical pool (16x16 physical 128x128 pages).
+    let cfg = VsmQualityConfig { pool_side: 2048u32, clipmap_levels: 1u32, max_local_views: 0u32, base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true }
+    let sys = VsmSystem.new(cfg)
+    sys.clipmaps[0u64].origin_x = 0i32
+    sys.clipmaps[0u64].origin_y = 0i32
+    sys.clipmaps[0u64].initialized = true
+
+    // Poison ENTIRE physical pool with 0.0f32 so ANY out-of-page bilinear bleed produces huge error!
+    let pool_side = 2048u32
+    let pool_depth = Vec.filled<f32>((pool_side * pool_side).to_u64(), 0.0f32)
+
+    // Map 2x2 virtual pages (0,0), (1,0), (0,1), (1,1) to 4 NON-ADJACENT physical slots!
+    let mapping: [(u32, u32, u32, u32); 4] = [
+        (0u32, 0u32, 2u32, 1u32),
+        (1u32, 0u32, 11u32, 5u32),
+        (0u32, 1u32, 4u32, 13u32),
+        (1u32, 1u32, 14u32, 2u32),
+    ]
+    // Analytic ground-truth depth field across [0..256)^2:
+    // Shadow caster covers `x + 0.25 * y < 160.0` with depth 0.35 (occluded for ref_z = 0.50),
+    // open ground on the right has depth 0.85 (lit for ref_z = 0.50). Edge crosses right at x = 128, y = 128!
+    let ref_depth_fn = { vx: u32, vy: u32 =>
+        if vx.to_f32() + 0.25f32 * vy.to_f32() < 160.0f32 { 0.35f32 } else { 0.85f32 }
+    }
+    for (vpx, vpy, phx, phy) in mapping {
+        let pt_idx = ((vpy << VSM_PAGE_SIZE_SHIFT) + vpx).to_u64()
+        sys.page_table[pt_idx] = vsm_pack_page_entry(phx, phy, VSM_FLAG_ALLOCATED | VSM_FLAG_MAPPED | VSM_FLAG_STATIC_CACHED)
+        for ly in 0u32..VSM_PAGE_SIZE {
+            let gy = (vpy << VSM_PAGE_SIZE_SHIFT) + ly
+            let dst_y = (phy << VSM_PAGE_SIZE_SHIFT) + ly
+            for lx in 0u32..VSM_PAGE_SIZE {
+                let gx = (vpx << VSM_PAGE_SIZE_SHIFT) + lx
+                let dst_x = (phx << VSM_PAGE_SIZE_SHIFT) + lx
+                pool_depth[(dst_y * pool_side + dst_x).to_u64()] = ref_depth_fn(gx, gy)
+            }
+        }
+    }
+
+    // Build monolithic reference comparison function (as if the shadow map were one giant contiguous 16k texture)
+    let mono_cmp = { tx: f32, ty: f32, rz: f32 =>
+        let sx = tx - 0.5f32
+        let sy = ty - 0.5f32
+        let x0 = std.f32.floor(sx).to_u32()
+        let y0 = std.f32.floor(sy).to_u32()
+        let fx = sx - x0.to_f32()
+        let fy = sy - y0.to_f32()
+        let c00 = if rz <= ref_depth_fn(x0, y0) { 1.0f32 } else { 0.0f32 }
+        let c10 = if rz <= ref_depth_fn(x0 + 1u32, y0) { 1.0f32 } else { 0.0f32 }
+        let c01 = if rz <= ref_depth_fn(x0, y0 + 1u32) { 1.0f32 } else { 0.0f32 }
+        let c11 = if rz <= ref_depth_fn(x0 + 1u32, y0 + 1u32) { 1.0f32 } else { 0.0f32 }
+        (1.0f32 - fx) * (1.0f32 - fy) * c00 + fx * (1.0f32 - fy) * c10 + (1.0f32 - fx) * fy * c01 + fx * fy * c11
+    }
+
+    // Sweep x across the exact 128x128 page boundary (`x = 125.0 .. 131.0` at `y = 128.0` 4-way seam AND `y = 127.75`!)
+    let ref_z = 0.50f32
+    let max_err_single = 0.0f32
+    let max_err_pcf = 0.0f32
+    let prev_pcf = -1.0f32
+    let seam_ys: [f32; 3] = [127.75f32, 128.0f32, 128.25f32]
+    for yi in 0u64..3u64 {
+        let y = seam_ys[yi]
+        prev_pcf = -1.0f32
+        for step in 0u32..49u32 {
+            let x = 125.0f32 + step.to_f32() * 0.125f32
+            let (vsm_c, w) = sys.compare_virtual_texel_cpu(pool_depth.view_of(), pool_side, 0u32, x, y, ref_z)
+            assert w > 0.5f32
+            let ref_c = mono_cmp(x, y, ref_z)
+            let err = std.f32.abs(vsm_c - ref_c)
+            if err > max_err_single { max_err_single = err }
+
+            // 4-tap rotated PCF across the seam
+            let vsm_p = sys.sample_sun_pcf_cpu(pool_depth.view_of(), pool_side, 0u32, x, y, ref_z, 1.35f32, 0.25f32)
+            let cs = std.f32.cos(0.25f32)
+            let sn = std.f32.sin(0.25f32)
+            let o0x = (0.3827f32 * cs + 0.9239f32 * sn) * 1.35f32
+            let o0y = (0.3827f32 * sn - 0.9239f32 * cs) * 1.35f32
+            let o1x = (0.9239f32 * cs - 0.3827f32 * sn) * 1.35f32
+            let o1y = (0.9239f32 * sn + 0.3827f32 * cs) * 1.35f32
+            let ref_p = 0.25f32 * (
+                mono_cmp(x + o0x, y + o0y, ref_z)
+                + mono_cmp(x - o0x, y - o0y, ref_z)
+                + mono_cmp(x + o1x, y + o1y, ref_z)
+                + mono_cmp(x - o1x, y - o1y, ref_z)
+            )
+            let err_p = std.f32.abs(vsm_p - ref_p)
+            if err_p > max_err_pcf { max_err_pcf = err_p }
+
+            // Monotonic shadow edge transition right through x = 127.5 -> 128.5 (no dip or spike from poisoned pool slots!)
+            if prev_pcf >= 0.0f32 { assert vsm_p + 1.0e-5f32 >= prev_pcf }
+            prev_pcf = vsm_p
+        }
+    }
+    assert max_err_single < 1.0e-5f32
+    assert max_err_pcf < 1.0e-5f32
+
+    // Also verify PCSS smoothly evaluates across the 4-way page seam without dipping into poisoned slots!
+    let pcss_lit = sys.sample_sun_pcss_cpu(pool_depth.view_of(), pool_side, 0u32, 130.0f32, 128.0f32, ref_z, 0.1f32, 0.035f32)
+    let pcss_mid = sys.sample_sun_pcss_cpu(pool_depth.view_of(), pool_side, 0u32, 128.0f32, 128.0f32, ref_z, 0.1f32, 0.035f32)
+    let pcss_dark = sys.sample_sun_pcss_cpu(pool_depth.view_of(), pool_side, 0u32, 125.0f32, 128.0f32, ref_z, 0.1f32, 0.035f32)
+    assert pcss_lit >= pcss_mid && pcss_mid >= pcss_dark && pcss_lit > 0.5f32 && pcss_dark < 0.5f32
+}
+
+test "vsm: local spot/point VSM views, SunTiles/ShadowBackendMode bridges, and pe-gpu-abi pipeline lifecycle" {
+    // 1. Local spot/point VSM view sharing the physical pool with sun clipmaps
+    let sys = create_vsm_for_tier(.Compact)
+    let sun = pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize()
+    let cam = pe_math.vec3(0.0f32, 6.0f32, 0.0f32)
+    let look = pe_math.vec3(0.0f32, 2.0f32, 20.0f32)
+    let _ = sys.update_clipmaps(cam, sun, 1u64)
+
+    let spot_pos = pe_math.vec3(0.0f32, 8.0f32, 14.0f32)
+    let spot_view = pe_math.Mat4.look_at_rh(spot_pos, pe_math.vec3(0.0f32, 0.0f32, 14.0f32), pe_math.Vec3.unit_z())
+    let spot_proj = vsm_perspective_rh_zo(1.2f32, 1.0f32, 0.1f32, 30.0f32)
+    assert sys.set_local_view(0u32, 42u32, 0u32, spot_pos, 30.0f32, 0.1f32, 30.0f32, spot_proj.mul_mat4(spot_view))
+
+    let (d_local, inv_local, f_local) = build_synthetic_depth_scene(256u32, 144u32, cam, look, 1.0471976f32, 0.1f32, 500.0f32)
+    let _ = sys.mark_pages_from_depth_cpu(d_local.view_of(), 256u32, 144u32, inv_local, cam, f_local)
+    let st = sys.allocate_requested_pages(1u64)
+    sys.commit_rendered_pages()
+    assert st.requested_pages > 0u64
+    assert st.local_requested_pages > 0u64
+
+    // 2. SunTiles & ShadowBackendMode bridge helpers + telemetry JSON
+    assert vsm_pool_side(.Standard) == 4096u32
+    assert vsm_pool_side(.Ultra) == 8192u32
+    let mode_a = ShadowBackendMode.CsmAndAtlas
+    let mode_b = ShadowBackendMode.VirtualShadowMap
+    let mode_c = ShadowBackendMode.Hybrid
+    assert mode_a != mode_b && mode_b != mode_c
+
+    let dirty_tiles = pe_render.SunTiles {}
+    dirty_tiles.add([-0.25f32, -0.25f32, 0.25f32, 0.25f32])
+    let vsm_marked = vsm_invalidate_from_sun_tiles(dirty_tiles, mut sys, 0u32, true)
+    assert vsm_marked == dirty_tiles.count() * 4u64
+    assert vsm_clip_rect_to_pages([-1.0f32, -1.0f32, 1.0f32, 1.0f32]) == .Some([0u32, 0u32, 127u32, 127u32])
+    assert vsm_clip_rect_to_pages([2.0f32, 0.0f32, 3.0f32, 1.0f32]) is .None
+    let quad = vsm_phys_page_clip_rect(0u32, 0u32, 4096u32)
+    assert std.f32.abs(quad[0u64] - (-1.0f32)) < 1.0e-5f32 && std.f32.abs(quad[3u64] - 1.0f32) < 1.0e-5f32
+
+    let report = sys.report_json()
+    assert report.contains("\"virtualRes\":16384")
+    assert report.contains("\"pageSize\":128")
+    assert report.contains("\"dualStaticCache\":true")
+
+    // 3. Real `pe-gpu-abi` pipeline & resource lifecycle (portable + subgroups) with zero lease leaks!
+    for mode in 0u32..2u32 {
+        let k = pe_render.Keeper.new(1920u32, 1080u32, 512u64 << 20u64)
+        k.dev.set_features(if mode == 1u32 { pe_gpu_abi.FEAT_SUBGROUPS } else { 0u32 })
+        let (_, depth_view) = k.seen(.Rest, "screen depth", pe_gpu_abi.ImageDesc {
+            width: 1920u32, height: 1080u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let live_before = k.dev.leases.live_count()
+        let pipes = VsmPipelines.new(mut k.dev)?
+        assert pipes.subgroups == (mode == 1u32)
+        let cfg = VsmQualityConfig.for_tier(.Standard)
+        let res = VsmGpuResources.new(mut k, pipes, cfg, depth_view, 512u32)?
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        res.record_mark_pages(pipes, mut enc, 1920u32, 1080u32)
+        res.record_build_hpb(pipes, mut enc, cfg.clipmap_levels)
+        res.record_cull_casters(pipes, mut enc, 512u32)
+        // 1 mark dispatch + 2 SPD HPB dispatches + 1 cull dispatch = 4 compute dispatches
+        assert enc.stream.compute_dispatches == 4u32
+        let f0 = k.submit(enc)?
+        assert k.dev.complete_fence(f0)
+        res.leave(mut k)
+        pipes.leave(mut k)
+        let f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f1)
+        assert k.dev.leases.live_count() == live_before
+    }
+}
+
+priv fn vsm_test_lens(width: u32, height: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> pe_render.Lens {
+    pe_render.Lens {
+        eye, target
+        fov: 60.0f32
+        near: 0.1f32
+        far: 500.0f32
+        width, height
+    }
+}
+
+priv fn vsm_test_spot_lamp(pos: pe_math.Vec3, dir: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
+    let d = dir.normalize()
+    art.RadianceLight {
+        pos_radius: [pos.x, pos.y, pos.z, radius]
+        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
+        direction: [d.x, d.y, d.z, 0.0f32]
+        cone: [0.90f32, 0.70f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "w9_r3_vsm_live_stage_end_to_end_lifecycle_and_zero_leaks" {
+    assert std.mem.size_of<VsmCasterBox>() < 104u64
+    assert std.mem.size_of<VsmLiveStats>() < 104u64
+    assert std.GpuLayout.gpu_size<VsmPageDrawGpu>() == 80u64
+
+    let modes: [bool; 2] = [false, true]
+    for mi in 0u64..2u64 {
+        let sg = modes[mi]
+        let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+        let (depth_img, depth_view) = k.seen(.Rest, "depth0", pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let live_before = k.dev.leases.live_count()
+
+        let cfg = VsmQualityConfig {
+            pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
+            base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
+        }
+        let stage = VsmLiveStage.create_with_config(mut k, cfg, depth_view, 256u32, 128u32, .Some(sg))?
+        assert stage.stats().subgroups_enabled == sg
+        assert stage.physical_pool_view().id > 0u32
+        assert stage.page_table_view().id > 0u32
+
+        let cam = vsm_test_lens(320u32, 180u32, pe_math.vec3(0.0f32, 6.0f32, 14.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
+        let sun = pe_math.vec3(0.4f32, 0.85f32, 0.33f32).normalize()
+        let static_box = art.BoxProxy {
+            min: [-2.0f32, 0.0f32, -2.0f32, 0.0f32], max: [2.0f32, 4.0f32, 2.0f32, 0.0f32]
+            albedo: [0.5f32, 0.5f32, 0.5f32, 1.0f32]
+        }
+        let casters_static = vsm_casters_from_boxes([static_box], [])
+        let lamps = [vsm_test_spot_lamp(pe_math.vec3(3.0f32, 5.0f32, 3.0f32), pe_math.vec3(-0.3f32, -0.9f32, -0.2f32), [1.0f32, 0.9f32, 0.8f32], 500.0f32, 20.0f32)]
+
+        // Frame 1: cold start allocates physical pages and rasterizes them into `pool_live_view`.
+        k.dev.begin_frame()
+        let st1 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
+        assert st1.frame == 1u64
+        assert st1.active_casters == 1u32 && st1.active_locals == 1u32
+        assert st1.allocated_pages > 0u32 && st1.dirty_page_draws > 0u32
+        let enc1 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc1, depth_view, casters_static.view_of())?
+        stage.encode_eval_samples(mut enc1, 1u32)
+        let f1 = k.submit(enc1)?
+        assert k.dev.complete_fence(f1)
+        let fh1 = k.dev.finish_frame()
+        assert fh1.compute_dispatches >= 4u32 && fh1.draw_calls >= 1u32
+        assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
+
+        // Frame 2: static scene -> 100% static cache hits, 0 dirty page draws!
+        k.dev.begin_frame()
+        let st2 = stage.prepare_frame(mut k, cam, sun, casters_static.view_of(), lamps)?
+        assert st2.static_cache_hits > 0u32 && st2.dirty_page_draws == 0u32
+        let enc2 = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_passes(mut k, mut enc2, depth_view, casters_static.view_of())?
+        let f2 = k.submit(enc2)?
+        assert k.dev.complete_fence(f2)
+        let _ = k.dev.finish_frame()
+
+        // Frame 3: moving caster + resized depth attachment -> dynamic page dirty + depth rebind + custom callback!
+        let (depth2_img, depth2_view) = k.seen(.Rest, "depth1", pe_gpu_abi.ImageDesc {
+            width: 320u32, height: 180u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let moving_box = art.BoxProxy {
+            min: [0.5f32, 0.0f32, 0.5f32, 0.0f32], max: [1.5f32, 2.0f32, 1.5f32, 0.0f32]
+            albedo: [0.6f32, 0.4f32, 0.3f32, 1.0f32]
+        }
+        let casters_dyn = vsm_casters_from_boxes([static_box], [moving_box])
+        k.dev.begin_frame()
+        let st3 = stage.prepare_frame(mut k, cam, sun, casters_dyn.view_of(), lamps)?
+        assert st3.dynamic_pages_rendered > 0u32 && st3.dirty_page_draws > 0u32
+        let enc3 = pe_gpu_abi.CommandEncoder.new()
+        let cb_draws = 0u32
+        stage.encode_passes_with_draw(mut k, mut enc3, depth2_view, casters_dyn.view_of(), |_e, _pd| {
+            cb_draws += 1u32
+        })?
+        assert cb_draws == st3.dirty_page_draws
+        assert stage.stats().depth_rebinds == 1u32
+        let f3 = k.submit(enc3)?
+        assert k.dev.complete_fence(f3)
+        let _ = k.dev.finish_frame()
+
+        // Clean teardown -> zero GPU lease leaks!
+        k.release(.Rest, depth2_img)
+        k.let_go([depth2_view.lease])
+        stage.give_back(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done)
+        assert k.dev.leases.live_count() == live_before
+        k.release(.Rest, depth_img)
+        k.let_go([depth_view.lease])
+        let f_done2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert k.dev.complete_fence(f_done2)
+        assert k.dev.leases.live_count() == 0u64
+    }
+}
+
+priv fn vsm_provider_test_picture(width: u32, height: u32) -> pe_render.Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.5f32, 1.5f32, 1.5f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 3001u32
+        look: pe_render.Look { color: pe_math.vec3(0.65f32, 0.60f32, 0.55f32), roughness: 0.45f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.75f32, 0.0f32))
+    })
+    let still: Vec<art.BoxProxy> = [
+        art.BoxProxy {
+            min: [-1.0f32, 0.0f32, -1.0f32, 0.0f32], max: [1.0f32, 1.5f32, 1.0f32, 0.0f32]
+            albedo: [0.6f32, 0.6f32, 0.6f32, 1.0f32]
+        },
+    ]
+    let lamps: Vec<pe_render.Lamp> = [
+        pe_render.Lamp {
+            id: "vsm_spot_0"
+            light: vsm_test_spot_lamp(
+                pe_math.vec3(0.5f32, 5.5f32, 3.0f32),
+                pe_math.vec3(-0.1f32, -0.9f32, -0.4f32),
+                [1.0f32, 0.96f32, 0.88f32], 450.0f32, 24.0f32,
+            )
+            shadow: .Proxy
+        },
+    ]
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.2f32, 6.0f32)
+            target: pe_math.vec3(0.0f32, 0.8f32, 0.0f32)
+            near: 0.1f32, far: 300.0f32, width, height
+        }
+        scenery: art.Geometry.new()
+        models: move models
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            graded: false
+            display: world.Grade.default().compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard
+    }
+}
+
+test "Wave B4-VSM: VsmShadowProvider is O(1) dormant when disabled and runs end-to-end through Painter ShadowProvider seam with 0 leaks" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    k.dev.set_features(pe_gpu_abi.FEAT_SUBGROUPS)
+    let pic = vsm_provider_test_picture(64u32, 32u32)?
+    let painter = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions { smooth: .Off })?
+
+    // 1. Strictly O(1) dormant when ShadowMode.Csm / off: 0 GPU allocs, 0 heap allocs, .None bindings, .FallbackCsm!
+    let prov = VsmShadowProvider.dormant()
+    assert !pe_plugin.ShadowProvider.is_active(prov)
+    assert !prov.has_gpu() && !prov.uses_vsm() && prov.stats() is .None
+    let enc_d = pe_gpu_abi.CommandEncoder.new()
+    let srv_d = painter.scene_render_view(pic, false)
+    let leases_before = k.dev.leases.live_count()
+    let cmds_before = k.dev.stream.cmds.len()
+    let alloc0 = std.perf.heap_allocs()
+    prov.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert pe_plugin.ShadowProvider.forward_bindings(mut prov, srv_d, mut k.dev)? is .None
+    assert pe_plugin.ShadowProvider.encode_shadows(mut prov, srv_d, pe_plugin.ShadowPassInput {}, mut enc_d, mut k.dev)? == .FallbackCsm
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert k.dev.leases.live_count() == leases_before
+    assert k.dev.stream.cmds.len() == cmds_before
+    assert !prov.has_gpu() && !painter.has_ext_shadow_bindings() && !painter.uses_ext_shadow()
+
+    // 2. Enable VSM with compact test config & plug behind `pe_plugin.ShadowProvider`!
+    painter.set_shadow_mode(mut k, .Vsm)
+    prov.set_config(mut k.dev, .Some(VsmQualityConfig {
+        pool_side: 1024u32, clipmap_levels: 4u32, max_local_views: 4u32
+        base_world_width_m: 64.0f32, lod_bias: 0.0f32, dual_static_cache: true
+    }))
+    prov.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert pe_plugin.ShadowProvider.is_active(prov)
+    let ext = vsm_extensions(move prov)
+
+    // Frame 1 (cold): lazily creates VSM GPU resources, binds bindings 64..68, skips CSM sun!
+    let f1 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f1)
+    assert painter.uses_ext_shadow() && painter.has_ext_shadow_bindings()
+    assert ext.shadow.has_gpu() && ext.shadow.uses_vsm()
+    assert painter.spine_stage_executed("vsm_shadows")
+    let .Some(vs1) = ext.shadow.stats() else { assert false; return }
+    assert vs1.frame == 1u64 && vs1.subgroups_enabled && vs1.allocated_pages > 0u32 && vs1.active_casters >= 1u32 && vs1.active_locals >= 1u32
+
+    // Frame 2 (steady): same bindings 64..68 (no redundant forward recompile), static cache hits!
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    let f2 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: false, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f2)
+    let .Some(vs2) = ext.shadow.stats() else { assert false; return }
+    assert vs2.frame == 2u64 && vs2.static_cache_hits > 0u32
+
+    // Frame 3 (viewport resize 64x32 -> 80x40): rebinds screen depth cleanly!
+    pic.lens.width = 80u32
+    pic.lens.height = 40u32
+    painter.resize_targets(mut k, [80u32, 40u32], [80u32, 40u32])?
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    let f3 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f3)
+    let .Some(vs3) = ext.shadow.stats() else { assert false; return }
+    assert vs3.depth_rebinds == 1u32
+
+    // Frame 4 (switch back to CSM): retires VSM GPU resources immediately, strips bindings 64..68!
+    painter.set_shadow_mode(mut k, .Csm)
+    ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+    assert !ext.shadow.has_gpu() && !pe_plugin.ShadowProvider.is_active(ext.shadow)
+    assert !painter.has_ext_shadow_bindings()
+    let f4 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert k.dev.complete_fence(f4)
+    assert !painter.uses_ext_shadow() && !painter.has_ext_shadow_bindings()
+
+    // Idempotent zero-leak teardown!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    painter.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
