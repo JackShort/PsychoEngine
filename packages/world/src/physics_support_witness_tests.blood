@@ -1,0 +1,81 @@
+namespace world
+
+priv fn rolling_fixture(a: pe_math.DVec3, x: pe_math.DVec3, radius: f64, half: f64) -> Hull {
+    Hull.revolved(Frustum { c: pe_math.DVec3.zero(), a, x, h: half, r: radius, top: radius })
+}
+
+test "a cylinder pair with tied radial starts preserves the first normal and resolves small offsets" {
+    let x = pe_math.DVec3.unit_x()
+    let y = pe_math.DVec3.unit_y()
+    let z = pe_math.DVec3.unit_z()
+    let p = pe_math.DVec3.zero()
+    let q = pe_math.DQuat.identity()
+    let drum = rolling_fixture(y, x, 0.5, 2.0)
+    for shift in [-0.25f64, -0.0, 0.0, 0.25] {
+        let axial = pe_math.DVec3.new(-0.0, shift, -0.0)
+        let tied = support_hulls_separate(drum, p, q, drum, axial, q)
+        assert tied.gap == -1.0
+        assert tied.n.x == 1.0 && tied.n.y == 0.0 && tied.n.z == 0.0
+    }
+    for n in [x, z] {
+        let hit = support_hulls_separate(drum, p, q, drum, n.scale(1.0e-12), q)
+        assert hit.n.add(n).length() < 1.0e-10
+        assert std.f64.abs(hit.gap + (1.0 - 1.0e-12)) < 1.0e-14
+    }
+}
+
+test "crossed cylinders retain the contact and normal across shallow and deep support thresholds" {
+    let x = pe_math.DVec3.unit_x()
+    let y = pe_math.DVec3.unit_y()
+    let z = pe_math.DVec3.unit_z()
+    let wide = rolling_fixture(y, x, 0.5, 2.0)
+    let thin = rolling_fixture(x, y, 0.125, 0.72)
+    let p = pe_math.DVec3.new(128.25, -5.625, -40.0)
+    let q = dquat_from_axis_angle(pe_math.DVec3.new(1.0, 2.0, -0.3).normalize(), 0.78)
+    for rotation in [pe_math.DQuat.identity(), q] {
+        let n = rotation.mul_vec3(z)
+        for gap in [-0.014f64, -0.0100001, -0.0099999, -0.000001, 0.0, 0.0000001, 0.0004999, 0.0005001] {
+            let center = p.add(n.scale(0.625 + gap))
+            let a = support_hulls_separate(wide, p, rotation, thin, center, rotation)
+            let b = support_hulls_separate(thin, center, rotation, wide, p, rotation)
+            assert std.f64.abs(a.gap - gap) < 1.0e-8
+            assert std.f64.abs(b.gap - gap) < 1.0e-8
+            assert a.n.add(n).length() < 1.0e-6
+            assert b.n.sub(n).length() < 1.0e-6
+            let middle = p.add(n.scale(0.5 + 0.5 * gap))
+            // The separated shapes have complete supporting line segments.
+            // Only the normal component of their midpoint is unique until
+            // the contact patch resolves the intersection of those lines.
+            assert std.f64.abs(a.p.sub(middle).dot(n)) < 1.0e-7
+            assert std.f64.abs(b.p.sub(middle).dot(n)) < 1.0e-7
+            if gap <= 0.0 {
+                assert a.p.sub(middle).length() < 1.0e-5
+                assert b.p.sub(middle).length() < 1.0e-5
+            }
+        }
+    }
+}
+
+test "a box edge against a curved side retains both ends of its contact segment" {
+    let x = pe_math.DVec3.unit_x()
+    let y = pe_math.DVec3.unit_y()
+    let post = rolling_fixture(y, x, 0.5, 1.0)
+    let n = pe_math.DVec3.new(0.6, 0.0, 0.8)
+    let half = pe_math.DVec3.new(0.047, 0.12, 0.071)
+    let q = pe_math.DQuat.identity()
+    for gap in [-0.014f64, -0.00003, 0.0, 0.0002] {
+        let corner = n.scale(0.5 + gap)
+        let center = corner.add(pe_math.DVec3.new(half.x, 0.0, half.z))
+        let box: Prim = .Poly { p: .Box { obb: Obb.new(center, q, half) } }
+        let found = Vec.new<Contact>()
+        let _ = support_hull_prim_manifold(post, pe_math.DVec3.zero(), q, box, false, 0.001, mut found)
+        assert found.len() == 2u64
+        assert std.f64.abs(std.f64.abs(found[0u64].p.y - found[1u64].p.y) - 0.24) < 1.0e-6
+        for hit in found {
+            assert std.f64.abs(hit.gap - gap) < 1.0e-7
+            assert hit.n.sub(n).length() < 1.0e-5
+            let on_side = hit.p.sub(y.scale(hit.p.y))
+            assert on_side.sub(n.scale(0.5 + 0.5 * gap)).length() < 1.0e-6
+        }
+    }
+}

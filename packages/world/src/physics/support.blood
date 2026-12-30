@@ -112,6 +112,7 @@ priv fn furthest_pt(pts: [pe_math.DVec3], d: pe_math.DVec3) -> pe_math.DVec3 {
 }
 
 @deterministic
+@inline(always)
 priv fn SupSolid.support(s: SupSolid, d: pe_math.DVec3) -> pe_math.DVec3 {
     match s.core {
         .Segment { a, b } => if d.dot(b.sub(a)) > 0.0 { b } else { a }
@@ -171,41 +172,23 @@ priv fn GjkVertex.zero() -> GjkVertex {
 }
 
 @deterministic
-priv fn gjk_vertex(a: SupSolid, b: SupSolid, d: pe_math.DVec3, shift: pe_math.DVec3) -> GjkVertex {
-    let pa = a.support(d)
-    let pb = b.support(d.neg())
-    GjkVertex { w: pa.sub(pb).add(shift), a: pa, b: pb }
-}
-
-@derive(Copy)
-priv struct GjkSimplex {
-    v: [GjkVertex; 4]
-    n: u64
-}
-
-@deterministic
-priv fn GjkSimplex.empty() -> GjkSimplex {
-    let z = GjkVertex.zero()
-    GjkSimplex { v: [z, z, z, z], n: 0u64 }
-}
-
-@deterministic
+@inline(always)
 priv fn nearest_on_triangle(a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3) -> [f64; 3] {
     let ab = b.sub(a)
     let ac = c.sub(a)
     let d1 = -ab.dot(a)
     let d2 = -ac.dot(a)
-    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
     let d3 = -ab.dot(b)
     let d4 = -ac.dot(b)
+    let d5 = -ab.dot(c)
+    let d6 = -ac.dot(c)
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
     if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
     let vc = d1 * d4 - d3 * d2
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = if d1 - d3 > 0.0 { d1 / (d1 - d3) } else { 0.0 }
         return [1.0 - v, v, 0.0]
     }
-    let d5 = -ab.dot(c)
-    let d6 = -ac.dot(c)
     if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
     let vb = d5 * d2 - d1 * d6
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
@@ -223,149 +206,6 @@ priv fn nearest_on_triangle(a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3
     let v = vb / sum
     let w = vc / sum
     [1.0 - v - w, v, w]
-}
-
-@deterministic
-priv fn GjkSimplex.push(mut s: GjkSimplex, v: GjkVertex) {
-    s.v[s.n] = v
-    s.n += 1u64
-}
-
-@deterministic
-priv fn GjkSimplex.keep(mut s: GjkSimplex, weights: [f64; 4]) -> GjkVertex {
-    let out = GjkVertex.zero()
-    let count = 0u64
-    for i in 0u64..s.n {
-        let k = weights[i]
-        if k > 0.0 {
-            let p = s.v[i]
-            out.w = out.w.add(p.w.scale(k))
-            out.a = out.a.add(p.a.scale(k))
-            out.b = out.b.add(p.b.scale(k))
-            s.v[count] = p
-            count += 1u64
-        }
-    }
-    s.n = count
-    out
-}
-
-@deterministic
-priv fn GjkSimplex.nearest(mut s: GjkSimplex, previous: GjkVertex) -> Option<GjkVertex> {
-    let p: [pe_math.DVec3; 4] = [s.v[0u64].w, s.v[1u64].w, s.v[2u64].w, s.v[3u64].w]
-    let weights: [f64; 4] = if s.n == 1u64 {
-        [1.0, 0.0, 0.0, 0.0]
-    } else if s.n == 2u64 {
-        let d = p[1u64].sub(p[0u64])
-        let t = -p[0u64].dot(d)
-        let len = d.length_squared()
-        if t <= 0.0 || len <= 0.0 {
-            [1.0, 0.0, 0.0, 0.0]
-        } else if t >= len {
-            [0.0, 1.0, 0.0, 0.0]
-        } else {
-            [1.0 - t / len, t / len, 0.0, 0.0]
-        }
-    } else if s.n == 3u64 {
-        let b = nearest_on_triangle(p[0u64], p[1u64], p[2u64])
-        [b[0u64], b[1u64], b[2u64], 0.0]
-    } else {
-        let max_sq = pe_math.f64_max(
-            pe_math.f64_max(p[0u64].length_squared(), p[1u64].length_squared()),
-            pe_math.f64_max(p[2u64].length_squared(), p[3u64].length_squared()),
-        )
-        let size = std.f64.sqrt(max_sq)
-        let enclosed = true
-        let best_w: [f64; 4] = [0.0; 4]
-        let best_d2 = 1.0e308
-        let faces: [[u64; 3]; 4] = [
-            [1u64, 2u64, 3u64],
-            [0u64, 2u64, 3u64],
-            [0u64, 1u64, 3u64],
-            [0u64, 1u64, 2u64],
-        ]
-        for skip in 0u64..4u64 {
-            let i = faces[skip][0u64]
-            let j = faces[skip][1u64]
-            let k = faces[skip][2u64]
-            let n = p[j].sub(p[i]).cross(p[k].sub(p[i]))
-            let apex = p[skip].sub(p[i]).dot(n)
-            let side = p[i].neg().dot(n)
-            if std.f64.abs(apex) <= 1.0e-10 * size * n.length() || side * apex <= 0.0 {
-                enclosed = false
-                break
-            }
-        }
-        if enclosed { return .None }
-        // A retained three-point simplex was already reduced to its
-        // nearest point in this order. That same triangle is face 3
-        // after the push. Test the other faces first, preserving ties.
-        for skip in 0u64..3u64 {
-            let i = faces[skip][0u64]
-            let j = faces[skip][1u64]
-            let k = faces[skip][2u64]
-            let bary = nearest_on_triangle(p[i], p[j], p[k])
-            let point = p[i].scale(bary[0u64]).add(p[j].scale(bary[1u64])).add(p[k].scale(bary[2u64]))
-            let d2 = point.length_squared()
-            if d2 < best_d2 {
-                let w: [f64; 4] = [0.0; 4]
-                w[i] = bary[0u64]
-                w[j] = bary[1u64]
-                w[k] = bary[2u64]
-                best_w = w
-                best_d2 = d2
-            }
-        }
-        if previous.w.length_squared() < best_d2 { return .Some(previous) }
-        best_w
-    }
-    .Some(s.keep(weights))
-}
-
-/// Only the first CCD sample supplies a nonnegative cast reach. In
-/// that mode either certified overlap or separation beyond reach can
-/// discard this cast. All manifold and shifted queries run unchanged.
-@deterministic
-priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3, cast_reach: f64 = -1.0) -> Option<(GjkVertex, f64, pe_math.DVec3)> {
-    let radii = a.radius + b.radius
-    let touch = radii + 0.5 * CAST_EPS
-    let guess = a.center().add(shift).sub(b.center())
-    if guess.length_squared() < 1.0e-24 { guess = pe_math.DVec3.unit_x() }
-    let simplex = GjkSimplex.empty()
-    let near = gjk_vertex(a, b, guess, shift)
-    simplex.push(near)
-    let scale = near.w.length()
-    let lower = -1.0e308
-    let normal = pe_math.DVec3.zero()
-    for _ in 0u64..SUP_GJK_STEPS {
-        let vv = near.w.length_squared()
-        if vv <= 1.0e-28 * (1.0 + scale * scale) { return .None }
-        // A simplex point is a witness in the difference of the two
-        // cores. Its length bounds the true core distance from above.
-        if cast_reach >= 0.0 && vv <= touch * touch { return .None }
-        let len = std.f64.sqrt(vv)
-        let next = gjk_vertex(a, b, near.w.neg(), shift)
-        scale = pe_math.f64_max(scale, next.w.length())
-        let vw = near.w.dot(next.w)
-        if vw / len > lower {
-            lower = vw / len
-            // Projection on the support plane bounds it from below.
-            if cast_reach >= 0.0 && lower > radii + cast_reach + 2.0 * CAST_EPS { return .None }
-            normal = dvec3_over(near.w, len)
-        }
-        let dup = false
-        for si in 0u64..simplex.n {
-            if dvec3_eq(simplex.v[si].w, next.w) { dup = true; break }
-        }
-        if vv - vw <= 1.0e-14 * vv + 4.0e-16 * scale * len || dup || simplex.n == 4u64 {
-            break
-        }
-        simplex.push(next)
-        let .Some(point) = simplex.nearest(near) else { return .None }
-        if point.w.length_squared() >= vv { break }
-        near = point
-    }
-    .Some((near, lower, normal))
 }
 
 @derive(Copy)
@@ -447,18 +287,264 @@ priv fn sup_finish(a: SupSolid, b: SupSolid, near: GjkVertex, n: pe_math.DVec3, 
     }
 }
 
+@derive(Copy)
+priv struct GjkChoice {
+    w: pe_math.DVec3
+    weights: [f64; 4]
+}
+
+/// The search reads only difference points. Store the direction of each
+/// support so contact witnesses can be recovered after convergence.
+priv struct GjkSimplex {
+    p: [pe_math.DVec3; 4]
+    d: [pe_math.DVec3; 4]
+    weights: [f64; 4]
+    n: u64
+}
+
+priv struct GjkSolution {
+    w: pe_math.DVec3
+    lower: f64
+    n: pe_math.DVec3
+    d: [pe_math.DVec3; 4]
+    weights: [f64; 4]
+    count: u64
+    reduced: bool
+}
+
+@deterministic
+@inline(always)
+priv fn GjkSimplex.commit(mut s: GjkSimplex, weights: [f64; 4]) {
+    let count = 0u64
+    for i in 0u64..s.n {
+        if weights[i] > 0.0 {
+            if count != i {
+                s.p[count] = s.p[i]
+                s.d[count] = s.d[i]
+            }
+            s.weights[count] = weights[i]
+            count += 1u64
+        }
+    }
+    s.n = count
+}
+
+@deterministic
+priv fn GjkSolution.witnesses(r: GjkSolution, a: SupSolid, b: SupSolid) -> GjkVertex {
+    let pa = pe_math.DVec3.zero()
+    let pb = pe_math.DVec3.zero()
+    // An unreduced first support kept its original signs, including -0.
+    if !r.reduced {
+        pa = a.support(r.d[0u64])
+        pb = b.support(r.d[0u64].neg())
+    } else {
+        for i in 0u64..r.count {
+            pa = pa.add(a.support(r.d[i]).scale(r.weights[i]))
+            pb = pb.add(b.support(r.d[i].neg()).scale(r.weights[i]))
+        }
+    }
+    GjkVertex { w: r.w, a: pa, b: pb }
+}
+
+@deterministic
+@inline(always)
+priv fn gjk_enclosed(p: [pe_math.DVec3; 4]) -> bool {
+    // Test the four signs first so an outside face avoids all five
+    // square roots. Preserve the face order and scale test used by GJK.
+    let n0 = p[2u64].sub(p[1u64]).cross(p[3u64].sub(p[1u64]))
+    let apex0 = p[0u64].sub(p[1u64]).dot(n0)
+    if p[1u64].neg().dot(n0) * apex0 <= 0.0 { return false }
+    let n1 = p[2u64].sub(p[0u64]).cross(p[3u64].sub(p[0u64]))
+    let apex1 = p[1u64].sub(p[0u64]).dot(n1)
+    if p[0u64].neg().dot(n1) * apex1 <= 0.0 { return false }
+    let n2 = p[1u64].sub(p[0u64]).cross(p[3u64].sub(p[0u64]))
+    let apex2 = p[2u64].sub(p[0u64]).dot(n2)
+    if p[0u64].neg().dot(n2) * apex2 <= 0.0 { return false }
+    let n3 = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64]))
+    let apex3 = p[3u64].sub(p[0u64]).dot(n3)
+    if p[0u64].neg().dot(n3) * apex3 <= 0.0 { return false }
+    let max_sq = pe_math.f64_max(
+        pe_math.f64_max(p[0u64].length_squared(), p[1u64].length_squared()),
+        pe_math.f64_max(p[2u64].length_squared(), p[3u64].length_squared()),
+    )
+    let size = std.f64.sqrt(max_sq)
+    if std.f64.abs(apex0) <= 1.0e-10 * size * n0.length() { return false }
+    if std.f64.abs(apex1) <= 1.0e-10 * size * n1.length() { return false }
+    if std.f64.abs(apex2) <= 1.0e-10 * size * n2.length() { return false }
+    if std.f64.abs(apex3) <= 1.0e-10 * size * n3.length() { return false }
+    true
+}
+
+@deterministic
+priv fn GjkSimplex.choose(s: GjkSimplex, previous: pe_math.DVec3) -> Option<GjkChoice> {
+    let p = s.p
+    let weights: [f64; 4] = if s.n == 1u64 {
+        [1.0, 0.0, 0.0, 0.0]
+    } else if s.n == 2u64 {
+        let d = p[1u64].sub(p[0u64])
+        let t = -p[0u64].dot(d)
+        let len = d.length_squared()
+        if t <= 0.0 || len <= 0.0 {
+            [1.0, 0.0, 0.0, 0.0]
+        } else if t >= len {
+            [0.0, 1.0, 0.0, 0.0]
+        } else {
+            [1.0 - t / len, t / len, 0.0, 0.0]
+        }
+    } else if s.n == 3u64 {
+        let b = nearest_on_triangle(p[0u64], p[1u64], p[2u64])
+        [b[0u64], b[1u64], b[2u64], 0.0]
+    } else {
+        if gjk_enclosed(p) { return .None }
+        // Keep strict face ties in 123, 023, 013, 012 order. The retained
+        // triangle was already reduced to previous before this push.
+        let best_w: [f64; 4] = [0.0; 4]
+        let best_d2 = 1.0e308
+        let best_point = pe_math.DVec3.zero()
+        let bary0 = nearest_on_triangle(p[1u64], p[2u64], p[3u64])
+        let point0 = p[1u64].scale(bary0[0u64]).add(p[2u64].scale(bary0[1u64])).add(p[3u64].scale(bary0[2u64]))
+        let d0 = point0.length_squared()
+        if d0 < best_d2 {
+            best_w = [0.0, bary0[0u64], bary0[1u64], bary0[2u64]]
+            best_d2 = d0
+            best_point = point0
+        }
+
+        let bary1 = nearest_on_triangle(p[0u64], p[2u64], p[3u64])
+        let point1 = p[0u64].scale(bary1[0u64]).add(p[2u64].scale(bary1[1u64])).add(p[3u64].scale(bary1[2u64]))
+        let d1 = point1.length_squared()
+        if d1 < best_d2 {
+            best_w = [bary1[0u64], 0.0, bary1[1u64], bary1[2u64]]
+            best_d2 = d1
+            best_point = point1
+        }
+
+        let bary2 = nearest_on_triangle(p[0u64], p[1u64], p[3u64])
+        let point2 = p[0u64].scale(bary2[0u64]).add(p[1u64].scale(bary2[1u64])).add(p[3u64].scale(bary2[2u64]))
+        let d2 = point2.length_squared()
+        if d2 < best_d2 {
+            best_w = [bary2[0u64], bary2[1u64], 0.0, bary2[2u64]]
+            best_d2 = d2
+            best_point = point2
+        }
+        if previous.length_squared() < best_d2 {
+            return .Some(GjkChoice { w: previous, weights: [0.0; 4] })
+        }
+        // The score already formed the weighted point in vertex order.
+        // Adding zero reproduces the positive-zero accumulator. If a
+        // weight rounded negative, use the positive-only reduction below.
+        if best_w[0u64] >= 0.0 && best_w[1u64] >= 0.0
+            && best_w[2u64] >= 0.0 && best_w[3u64] >= 0.0 {
+            return .Some(GjkChoice { w: best_point.add(pe_math.DVec3.zero()), weights: best_w })
+        }
+        best_w
+    }
+    let w = pe_math.DVec3.zero()
+    for i in 0u64..s.n {
+        if weights[i] > 0.0 { w = w.add(s.p[i].scale(weights[i])) }
+    }
+    .Some(GjkChoice { w, weights })
+}
+
+/// Only the first CCD sample supplies a nonnegative cast reach. In
+/// that mode either certified overlap or separation beyond reach can
+/// discard this cast. All manifold and shifted queries run unchanged.
+@deterministic
+priv fn gjk_search(a: SupSolid, b: SupSolid, shift: pe_math.DVec3, cast_reach: f64 = -1.0) -> Option<GjkSolution> {
+    let radii = a.radius + b.radius
+    let touch = radii + 0.5 * CAST_EPS
+    let guess = a.center().add(shift).sub(b.center())
+    if guess.length_squared() < 1.0e-24 { guess = pe_math.DVec3.unit_x() }
+    let first = a.support(guess).sub(b.support(guess.neg())).add(shift)
+    let simplex = GjkSimplex { p: [first; 4], d: [guess; 4], weights: [0.0; 4], n: 1u64 }
+    let near = first
+    let reduced = false
+
+    let vv = near.length_squared()
+    let largest_sq = vv
+    let scale = std.f64.sqrt(vv)
+    let lower = -1.0e308
+    let normal = pe_math.DVec3.zero()
+    let normal_length = 1.0
+
+    for _ in 0u64..SUP_GJK_STEPS {
+        if vv <= 1.0e-28 * (1.0 + scale * scale) { return .None }
+        // A simplex point bounds core separation from above.
+        if cast_reach >= 0.0 && vv <= touch * touch { return .None }
+        let len = std.f64.sqrt(vv)
+        let d = near.neg()
+        let next = a.support(d).sub(b.support(d.neg())).add(shift)
+        let size_sq = next.length_squared()
+        if size_sq > largest_sq {
+            largest_sq = size_sq
+            scale = std.f64.sqrt(size_sq)
+        }
+        let vw = near.dot(next)
+        if vw / len > lower {
+            lower = vw / len
+            // The support plane bounds it from below.
+            if cast_reach >= 0.0 && lower > radii + cast_reach + 2.0 * CAST_EPS { return .None }
+            // The best support plane can precede the final simplex.
+            // Normalize this direction once, after the last iteration.
+            normal = near
+            normal_length = len
+        }
+        if vv - vw <= 1.0e-14 * vv + 4.0e-16 * scale * len || simplex.n == 4u64 { break }
+        let dup = false
+        for si in 0u64..simplex.n {
+            if dvec3_eq(simplex.p[si], next) { dup = true; break }
+        }
+        if dup { break }
+        simplex.p[simplex.n] = next
+        simplex.d[simplex.n] = d
+        simplex.n += 1u64
+        let .Some(point) = simplex.choose(near) else { return .None }
+        let next_sq = point.w.length_squared()
+        if next_sq >= vv {
+            // Discard the trial vertex. The previous weights are still valid.
+            simplex.n -= 1u64
+            break
+        }
+        simplex.commit(point.weights)
+        reduced = true
+        vv = next_sq
+        near = point.w
+    }
+    .Some(GjkSolution {
+        w: near
+        lower
+        n: dvec3_over(normal, normal_length)
+        d: simplex.d
+        weights: simplex.weights
+        count: simplex.n
+        reduced
+    })
+}
+
+/// Cast and distance queries consume both witnesses. Ascent only
+/// reconstructs this pair for the final winning candidate.
+@deterministic
+priv fn gjk_run(a: SupSolid, b: SupSolid, shift: pe_math.DVec3, cast_reach: f64 = -1.0) -> Option<(GjkVertex, f64, pe_math.DVec3)> {
+    let .Some(r) = gjk_search(a, b, shift, cast_reach) else { return .None }
+    .Some((r.witnesses(a, b), r.lower, r.n))
+}
+
 @deterministic
 priv fn sup_climb(a: SupSolid, b: SupSolid, radii: f64, start: SupAxis) -> SupAxis {
     let best = start
+    let winner: Option<GjkSolution> = .None
     let last: Option<pe_math.DVec3> = .None
     for _ in 0u64..SUP_ASCENT_STEPS {
         let shift = best.n.scale(SUP_NEAR - (best.gap + radii))
-        let .Some((near, _, n)) = gjk_run(a, b, shift) else { break }
+        let .Some(hit) = gjk_search(a, b, shift) else { break }
+        let n = hit.n
         let gap = sup_along(a, b, n).gap
         if gap <= best.gap { break }
         let step = n.sub(best.n)
         let gained = gap - best.gap
-        best = sup_finish(a, b, near, n, gap)
+        best.n = n
+        best.gap = gap
+        winner = .Some(move hit)
         if gained <= 1.0e-13 || step.length_squared() <= 1.0e-24 { break }
         let ratio = match last { .Some(old) => step.dot(old) / old.length_squared(), .None => 0.0 }
         last = .Some(step)
@@ -467,11 +553,13 @@ priv fn sup_climb(a: SupSolid, b: SupSolid, radii: f64, start: SupAxis) -> SupAx
             let trial = sup_along(a, b, ahead)
             if trial.gap > best.gap {
                 best = trial
+                // The extrapolated trial owns its own exact witnesses.
+                winner = .None
                 last = .None
             }
         }
     }
-    best
+    if winner is .Some(w) { sup_finish(a, b, w.witnesses(a, b), w.n, best.gap) } else { best }
 }
 
 @deterministic
