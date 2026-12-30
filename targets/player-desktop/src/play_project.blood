@@ -2370,6 +2370,25 @@ pub fn PlaySession.is_running(s: PlaySession) -> bool {
     s.fault.is_empty() && r.state.result is .None
 }
 
+fn PlaySession.can_retry_fault(s: PlaySession) -> bool {
+    !s.fault.is_empty() && (s.mode == "playing" || s.mode == "paused")
+        && s.run is .Some(_) && s.multiplayer is .None && s.replay_until == 0u32
+}
+
+/// A failed tick cannot dispatch a game's own restart action. Retry from
+/// the original seed and seat through the same reset path as the menu.
+fn PlaySession.retry_fault(mut s: PlaySession, ev: pe.ffi.sdl3.PeSdlEvent) -> bool {
+    if ev.kind != pe.ffi.sdl3.EV_KEY_DOWN || ev.id_b != 0i64 || !s.can_retry_fault() { return false }
+    if event_flags(ev).bits != 0u32 { return false }
+    if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) != .Some("KeyR") { return false }
+    for op in s.ops {
+        if op is .Reset { return true }
+    }
+    let .Some(r) = s.run else { return false }
+    s.ops.push(.Reset { seed: r.initial.seed, seat: r.initial.player, menu: false })
+    true
+}
+
 pub fn PlaySession.is_playing(s: PlaySession) -> bool {
     s.opening.is_empty() && s.is_running() && !s.paused && (s.mode == "playing" || s.mode == "replay")
 }
@@ -5137,6 +5156,7 @@ needs {
                 }
                 continue
             }
+            if session.retry_fault(ev) { continue }
             if session.ui.script_rt.active && session.ui.listen_key(mut devices,ev) {continue}
             if session.ui.script_rt.active && is_leave_key(ev) && session.escape_capture(window.id,mut devices,mut hold,now) { continue }
             let game_owns = session.game_input() && session.mode!="replay" && devices.is_bound(ev)
@@ -5356,7 +5376,7 @@ needs {
         let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
         let has_mouse = session.game_input() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
         if hold.sync(window.id, has_mouse) is .Some(why) { std.sys.Stdio.eprintln("player-desktop: ${why}") }
-        if !session.ui.script_rt.active && session.paused != pause_told {
+        if session.fault.is_empty() && !session.ui.script_rt.active && session.paused != pause_told {
             pause_told = session.paused
             let own = play_title(session.name, [])
             window.set_title(if session.paused { "${own} - paused" } else { own })
@@ -5442,11 +5462,17 @@ needs {
         }
         session.take_captions(mut speaker,now)
         last = now
+        if fault_told && session.fault.is_empty() {
+            fault_told = false
+            window.set_title(play_title(session.name, []))
+            shown.scene.reset_cut()
+        }
         if !fault_told && !session.fault.is_empty() {
             fault_told = true
             let why = "stopped at tick ${session.tick()}: ${session.fault}"
             std.sys.Stdio.eprintln("player-desktop: '${session.name}' ${why}")
-            window.set_title("${session.name} - ${why}")
+            let hint = if session.can_retry_fault() { "Press R to restart - " } else { "" }
+            window.set_title("${session.name} - ${hint}${why}")
         }
         clock.mark(CPU_UPDATE, std.perf.now_ns())
 

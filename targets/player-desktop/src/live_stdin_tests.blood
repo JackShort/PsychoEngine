@@ -886,6 +886,48 @@ test "live_stdin: start and restart honor seed, seat and speed and reset active 
     }
 }
 
+test "a stopped gameplay tick can restart from the keyboard without polling game input" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
+              std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "${test_temp_dir()}/pe-retry-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"retry","1","dark")
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("start",script_step_options(r#"{"seed":46,"seat":3}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,1000u64,false)
+        let key = key_event(pe.ffi.sdl3.EV_KEY_DOWN,21i64)
+        assert !session.retry_fault(key)
+        for _ in 0u64..2u64 {
+            assert session.step_turn(35_000_000u64,mut devices,false,mut audio,35_001_000u64)>0u32
+            session.fault = "gameplay tick stopped before commit"
+            assert !session.is_running()
+            assert !session.retry_fault(key_event(pe.ffi.sdl3.EV_KEY_UP,21i64))
+            assert !session.retry_fault(key_event(pe.ffi.sdl3.EV_KEY_DOWN,26i64))
+            key.id_b = 1i64
+            assert !session.retry_fault(key)
+            key.id_b = 0i64
+            key.mods = pe.ffi.sdl3.MOD_CTRL
+            assert !session.retry_fault(key)
+            key.mods = 0u32
+            session.mode = "replay"
+            assert !session.retry_fault(key)
+            session.mode = "playing"
+            assert session.retry_fault(key) && session.retry_fault(key)
+            assert session.ops.len()==1u64
+            flush_desktop_ops(mut session,project,mut devices,mut audio,35_001_000u64,false)
+            assert session.fault.is_empty() && session.is_running() && session.tick()==0u32
+            let .Some(r) = session.run else { assert false; return }
+            assert r.state.seed==46u32 && r.state.player==3u8
+        }
+        session.close(mut devices,36_001_000u64)
+    }
+}
+
 test "live_stdin: openings, cancellation, deferred actions, exported files and playback preserve the exact input tape" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
               std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
