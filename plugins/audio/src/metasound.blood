@@ -1,0 +1,2519 @@
+/// Wave W15-1: MetaSounds Procedural Trigger/Clock Audio Graph (`metasound.blood`).
+///
+/// Sample-accurate, 48 kHz block-based (`block_size = 128` default, configurable)
+/// `@deterministic` procedural audio DAG with typed ports (`Trigger`, `Audio`, `Float`,
+/// `Int`, `Bool`, `Time`), topological cycle-checked compiler (`MetaSoundGraph.compile`),
+/// flat zero-allocation steady-state execution (`render_block` = 0 heap allocs), live
+/// parameter updates (`set_float`, `set_bool`, `set_int`, `set_time`, `send_trigger`),
+/// and bit-exact state snapshots.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_audio
+
+pub const METASOUND_NO_WIRE: u32 = 0xffff_ffffu32
+pub const METASOUND_DEFAULT_BLOCK_SIZE: u64 = 128u64
+pub const METASOUND_MAX_BLOCK_SIZE: u64 = 4096u64
+pub const METASOUND_MAX_MIXER_INPUTS: u64 = 8u64
+pub const METASOUND_MAX_TRIG_DELAY_PENDING: u64 = 64u64
+pub const METASOUND_MAX_DELAY_SAMPLES: u64 = 192_000u64
+
+// ============================================================================
+// Typed Ports, Waveforms, Modes & Structured Errors
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PortType {
+    Trigger
+    Audio
+    Float
+    Int
+    Bool
+    Time
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetaSoundErrorKind {
+    EmptyGraph
+    InvalidConfig
+    DuplicateNode
+    DuplicateParam
+    UnknownNode
+    UnknownPort
+    UnknownParam
+    PortTypeMismatch
+    CycleDetected
+    MissingAudioOut
+    MultipleAudioOut
+    DuplicateInputConnection
+}
+
+@derive(Eq, Show)
+pub struct MetaSoundError {
+    pub kind: MetaSoundErrorKind
+    pub message: str
+}
+
+@deterministic
+pub fn metasound_err(kind: MetaSoundErrorKind, message: str) -> MetaSoundError {
+    MetaSoundError { kind, message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetaSoundWave {
+    Sine
+    Saw
+    Square
+    Triangle
+    PolyBlepSaw
+    PolyBlepSquare
+    PolyBlepTriangle
+    WhiteNoise
+    PinkNoise
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdsrCurve {
+    Linear
+    Exponential
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetaSoundAdsrStage {
+    Idle
+    Attack
+    Decay
+    Sustain
+    Release
+}
+
+@derive(Copy, Eq, Show)
+pub enum SvfMode {
+    LowPass
+    HighPass
+    BandPass
+    Notch
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaveShaperMode {
+    Tanh
+    SoftClip
+    CubicSoftClip
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetaSoundMathKind {
+    Add
+    Sub
+    Mul
+    Div
+    MapRange
+    Clamp
+}
+
+// ============================================================================
+// Graph Authoring Types (`MetaSoundNodeKind`, `MetaSoundGraph`)
+// ============================================================================
+
+pub enum MetaSoundNodeKind {
+    TriggerRepeat {
+        bpm: f32
+        subdivision: u32
+        beats_per_bar: u32
+        swing: f32
+        enabled: bool
+        fire_on_start: bool
+    }
+    TriggerCounter {
+        start_value: i32
+        step_size: i32
+        reset_count: i32
+    }
+    TriggerProbability {
+        probability: f32
+        seed: u32
+    }
+    TriggerDelay {
+        delay_s: f32
+    }
+    WaveOsc {
+        wave: MetaSoundWave
+        freq_hz: f32
+        pulse_width: f32
+        phase_offset: f32
+        gain: f32
+        seed: u32
+    }
+    AdsrEnvelope {
+        attack_s: f32
+        decay_s: f32
+        sustain: f32
+        release_s: f32
+        curve: AdsrCurve
+        auto_release_s: f32
+    }
+    StateVariableFilter {
+        mode: SvfMode
+        cutoff_hz: f32
+        q: f32
+        cutoff_mod_hz: f32
+    }
+    StereoDelay {
+        delay_left_s: f32
+        delay_right_s: f32
+        max_delay_s: f32
+        feedback: f32
+        damping_hz: f32
+        mix: f32
+        ping_pong: bool
+    }
+    Mixer {
+        input_count: u32
+        gains: [f32; 8]
+        pans: [f32; 8]
+        master_gain: f32
+    }
+    WaveShaper {
+        mode: WaveShaperMode
+        drive: f32
+        out_gain: f32
+        mix: f32
+    }
+    MathOp {
+        op: MetaSoundMathKind
+        a: f32
+        b: f32
+        in_min: f32
+        in_max: f32
+        out_min: f32
+        out_max: f32
+        clamp_output: bool
+    }
+    MidiToFreq {
+        midi_note: f32
+        tuning_a4_hz: f32
+    }
+    AudioOut {
+        gain: f32
+        soft_limit: bool
+    }
+}
+
+pub fn MetaSoundNodeKind.trigger_repeat(bpm: f32, subdivision: u32, beats_per_bar: u32, swing: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.TriggerRepeat {
+        bpm, subdivision, beats_per_bar, swing, enabled: true, fire_on_start: true,
+    }
+}
+
+pub fn MetaSoundNodeKind.trigger_counter(start_value: i32, step_size: i32, reset_count: i32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.TriggerCounter { start_value, step_size, reset_count }
+}
+
+pub fn MetaSoundNodeKind.trigger_probability(probability: f32, seed: u32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.TriggerProbability { probability, seed }
+}
+
+pub fn MetaSoundNodeKind.trigger_delay(delay_s: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.TriggerDelay { delay_s }
+}
+
+pub fn MetaSoundNodeKind.wave_osc(wave: MetaSoundWave, freq_hz: f32, gain: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.WaveOsc {
+        wave, freq_hz, pulse_width: 0.5f32, phase_offset: 0.0f32, gain, seed: 0x1357_9bdfu32,
+    }
+}
+
+pub fn MetaSoundNodeKind.adsr(attack_s: f32, decay_s: f32, sustain: f32, release_s: f32, curve: AdsrCurve, auto_release_s: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.AdsrEnvelope { attack_s, decay_s, sustain, release_s, curve, auto_release_s }
+}
+
+pub fn MetaSoundNodeKind.svf(mode: SvfMode, cutoff_hz: f32, q: f32, cutoff_mod_hz: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.StateVariableFilter { mode, cutoff_hz, q, cutoff_mod_hz }
+}
+
+pub fn MetaSoundNodeKind.stereo_delay(delay_left_s: f32, delay_right_s: f32, max_delay_s: f32, feedback: f32, damping_hz: f32, mix: f32, ping_pong: bool) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.StereoDelay { delay_left_s, delay_right_s, max_delay_s, feedback, damping_hz, mix, ping_pong }
+}
+
+pub fn MetaSoundNodeKind.mixer(input_count: u32, master_gain: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.Mixer {
+        input_count,
+        gains: [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        pans: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        master_gain,
+    }
+}
+
+pub fn MetaSoundNodeKind.wave_shaper(mode: WaveShaperMode, drive: f32, out_gain: f32, mix: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.WaveShaper { mode, drive, out_gain, mix }
+}
+
+pub fn MetaSoundNodeKind.math_op(op: MetaSoundMathKind, a: f32, b: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.MathOp {
+        op, a, b, in_min: 0.0f32, in_max: 1.0f32, out_min: 0.0f32, out_max: 1.0f32, clamp_output: false,
+    }
+}
+
+pub fn MetaSoundNodeKind.math_map_range(in_min: f32, in_max: f32, out_min: f32, out_max: f32, clamp_output: bool) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.MathOp {
+        op: .MapRange, a: 0.0f32, b: 0.0f32, in_min, in_max, out_min, out_max, clamp_output,
+    }
+}
+
+pub fn MetaSoundNodeKind.midi_to_freq(midi_note: f32, tuning_a4_hz: f32) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.MidiToFreq { midi_note, tuning_a4_hz }
+}
+
+pub fn MetaSoundNodeKind.audio_out(gain: f32, soft_limit: bool) -> MetaSoundNodeKind {
+    MetaSoundNodeKind.AudioOut { gain, soft_limit }
+}
+
+pub struct MetaSoundNodeSpec {
+    pub name: str
+    pub kind: MetaSoundNodeKind
+}
+
+pub struct PortRef {
+    pub node: str
+    pub port: str
+}
+
+@deterministic
+pub fn port_ref(node: str, port: str) -> PortRef {
+    PortRef { node: node.clone(), port: port.clone() }
+}
+
+pub struct MetaSoundEdge {
+    pub from_node: str
+    pub from_port: str
+    pub to_node: str
+    pub to_port: str
+}
+
+pub struct MetaSoundParamSpec {
+    pub name: str
+    pub port_type: PortType
+    pub float_default: f32
+    pub int_default: i32
+    pub bool_default: bool
+    pub time_default: f32
+}
+
+pub struct MetaSoundParamBinding {
+    pub param_name: str
+    pub to_node: str
+    pub to_port: str
+}
+
+/// Authoring-time procedural MetaSound DAG. Compiled via `compile()` into a flat
+/// zero-allocation `CompiledMetaSound`.
+pub struct MetaSoundGraph {
+    pub sample_rate: f64
+    pub block_size: u64
+    pub nodes: Vec<MetaSoundNodeSpec>
+    pub edges: Vec<MetaSoundEdge>
+    pub params: Vec<MetaSoundParamSpec>
+    pub param_bindings: Vec<MetaSoundParamBinding>
+}
+
+pub fn MetaSoundGraph.new(sample_rate: f64, block_size: u64) -> MetaSoundGraph {
+    MetaSoundGraph {
+        sample_rate,
+        block_size,
+        nodes: Vec.new<MetaSoundNodeSpec>(),
+        edges: Vec.new<MetaSoundEdge>(),
+        params: Vec.new<MetaSoundParamSpec>(),
+        param_bindings: Vec.new<MetaSoundParamBinding>(),
+    }
+}
+
+pub fn MetaSoundGraph.default_48k() -> MetaSoundGraph {
+    MetaSoundGraph.new(RATE_F64, METASOUND_DEFAULT_BLOCK_SIZE)
+}
+
+pub fn MetaSoundGraph.add_node(mut g: MetaSoundGraph, name: str, move kind: MetaSoundNodeKind) {
+    g.nodes.push(MetaSoundNodeSpec { name: name.clone(), kind: move kind })
+}
+
+pub fn MetaSoundGraph.connect(mut g: MetaSoundGraph, from: PortRef, to: PortRef) {
+    g.edges.push(MetaSoundEdge {
+        from_node: from.node.clone(),
+        from_port: from.port.clone(),
+        to_node: to.node.clone(),
+        to_port: to.port.clone(),
+    })
+}
+
+pub fn MetaSoundGraph.add_float_param(mut g: MetaSoundGraph, name: str, default_val: f32) {
+    g.params.push(MetaSoundParamSpec {
+        name: name.clone(), port_type: .Float, float_default: default_val, int_default: 0i32, bool_default: false, time_default: 0.0f32,
+    })
+}
+
+pub fn MetaSoundGraph.add_int_param(mut g: MetaSoundGraph, name: str, default_val: i32) {
+    g.params.push(MetaSoundParamSpec {
+        name: name.clone(), port_type: .Int, float_default: 0.0f32, int_default: default_val, bool_default: false, time_default: 0.0f32,
+    })
+}
+
+pub fn MetaSoundGraph.add_bool_param(mut g: MetaSoundGraph, name: str, default_val: bool) {
+    g.params.push(MetaSoundParamSpec {
+        name: name.clone(), port_type: .Bool, float_default: 0.0f32, int_default: 0i32, bool_default: default_val, time_default: 0.0f32,
+    })
+}
+
+pub fn MetaSoundGraph.add_time_param(mut g: MetaSoundGraph, name: str, default_s: f32) {
+    g.params.push(MetaSoundParamSpec {
+        name: name.clone(), port_type: .Time, float_default: 0.0f32, int_default: 0i32, bool_default: false, time_default: default_s,
+    })
+}
+
+pub fn MetaSoundGraph.add_trigger_param(mut g: MetaSoundGraph, name: str) {
+    g.params.push(MetaSoundParamSpec {
+        name: name.clone(), port_type: .Trigger, float_default: 0.0f32, int_default: 0i32, bool_default: false, time_default: 0.0f32,
+    })
+}
+
+pub fn MetaSoundGraph.bind_param(mut g: MetaSoundGraph, param_name: str, to_node: str, to_port: str) {
+    g.param_bindings.push(MetaSoundParamBinding {
+        param_name: param_name.clone(),
+        to_node: to_node.clone(),
+        to_port: to_port.clone(),
+    })
+}
+
+// ============================================================================
+// Port Type Introspection
+// ============================================================================
+
+priv fn mixer_port_index(port: str, prefix: str, max_count: u32) -> Option<u64> {
+    let pb: [u8] = prefix
+    let sb: [u8] = port
+    if sb.len() != pb.len() + 1u64 { return .None }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return .None }
+    }
+    let d = sb[pb.len()]
+    if d < 48u8 || d > 55u8 { return .None }
+    let idx = (d - 48u8).to_u64()
+    if idx < max_count.to_u64() && idx < METASOUND_MAX_MIXER_INPUTS { .Some(idx) } else { .None }
+}
+
+@deterministic
+pub fn metasound_input_port_type(kind: MetaSoundNodeKind, port: str) -> Option<PortType> {
+    match kind {
+        .TriggerRepeat { .. } => {
+            if port == "enable" { .Some(.Bool) }
+            else if port == "reset" { .Some(.Trigger) }
+            else if port == "bpm" { .Some(.Float) }
+            else { .None }
+        }
+        .TriggerCounter { .. } => {
+            if port == "in" || port == "reset" { .Some(.Trigger) } else { .None }
+        }
+        .TriggerProbability { .. } => {
+            if port == "in" { .Some(.Trigger) }
+            else if port == "probability" { .Some(.Float) }
+            else { .None }
+        }
+        .TriggerDelay { .. } => {
+            if port == "in" || port == "reset" { .Some(.Trigger) }
+            else if port == "delay" { .Some(.Time) }
+            else { .None }
+        }
+        .WaveOsc { .. } => {
+            if port == "freq" || port == "gain" || port == "pulse_width" { .Some(.Float) }
+            else if port == "fm" { .Some(.Audio) }
+            else if port == "sync" { .Some(.Trigger) }
+            else { .None }
+        }
+        .AdsrEnvelope { .. } => {
+            if port == "trigger" || port == "release" { .Some(.Trigger) }
+            else if port == "in" { .Some(.Audio) }
+            else if port == "gate" { .Some(.Bool) }
+            else if port == "attack" || port == "decay" || port == "release_time" { .Some(.Time) }
+            else if port == "sustain" { .Some(.Float) }
+            else { .None }
+        }
+        .StateVariableFilter { .. } => {
+            if port == "in" || port == "cutoff_mod" || port == "q_mod" { .Some(.Audio) }
+            else if port == "cutoff" || port == "q" { .Some(.Float) }
+            else { .None }
+        }
+        .StereoDelay { .. } => {
+            if port == "in_l" || port == "in_r" { .Some(.Audio) }
+            else if port == "delay_l" || port == "delay_r" { .Some(.Time) }
+            else if port == "feedback" || port == "mix" { .Some(.Float) }
+            else { .None }
+        }
+        .Mixer { input_count, .. } => {
+            if port == "master_gain" { return .Some(.Float) }
+            if mixer_port_index(port, "in", input_count) is .Some(_) { return .Some(.Audio) }
+            if mixer_port_index(port, "gain", input_count) is .Some(_) { return .Some(.Float) }
+            if mixer_port_index(port, "pan", input_count) is .Some(_) { return .Some(.Float) }
+            .None
+        }
+        .WaveShaper { .. } => {
+            if port == "in" { .Some(.Audio) }
+            else if port == "drive" || port == "mix" { .Some(.Float) }
+            else { .None }
+        }
+        .MathOp { .. } => {
+            if port == "a" || port == "b" { .Some(.Float) }
+            else if port == "a_audio" || port == "b_audio" { .Some(.Audio) }
+            else { .None }
+        }
+        .MidiToFreq { .. } => {
+            if port == "midi" { .Some(.Float) }
+            else if port == "midi_int" { .Some(.Int) }
+            else { .None }
+        }
+        .AudioOut { .. } => {
+            if port == "in_l" || port == "in_r" { .Some(.Audio) } else { .None }
+        }
+    }
+}
+
+@deterministic
+pub fn metasound_output_port_type(kind: MetaSoundNodeKind, port: str) -> Option<PortType> {
+    match kind {
+        .TriggerRepeat { .. } => {
+            if port == "out" { .Some(.Trigger) }
+            else if port == "beat" || port == "bar" || port == "step" { .Some(.Int) }
+            else if port == "phase" { .Some(.Float) }
+            else { .None }
+        }
+        .TriggerCounter { .. } => {
+            if port == "count" { .Some(.Int) }
+            else if port == "value" { .Some(.Float) }
+            else if port == "on_trigger" || port == "on_reset" { .Some(.Trigger) }
+            else { .None }
+        }
+        .TriggerProbability { .. } => {
+            if port == "out" || port == "heads" || port == "tails" { .Some(.Trigger) } else { .None }
+        }
+        .TriggerDelay { .. } => {
+            if port == "out" { .Some(.Trigger) } else { .None }
+        }
+        .WaveOsc { .. } => {
+            if port == "out" { .Some(.Audio) } else { .None }
+        }
+        .AdsrEnvelope { .. } => {
+            if port == "out" { .Some(.Audio) }
+            else if port == "env" { .Some(.Float) }
+            else if port == "on_done" { .Some(.Trigger) }
+            else { .None }
+        }
+        .StateVariableFilter { .. } => {
+            if port == "out" || port == "lp" || port == "hp" || port == "bp" || port == "notch" { .Some(.Audio) }
+            else { .None }
+        }
+        .StereoDelay { .. } => {
+            if port == "out_l" || port == "out_r" { .Some(.Audio) } else { .None }
+        }
+        .Mixer { .. } => {
+            if port == "out_l" || port == "out_r" || port == "out_mono" { .Some(.Audio) } else { .None }
+        }
+        .WaveShaper { .. } => {
+            if port == "out" { .Some(.Audio) } else { .None }
+        }
+        .MathOp { .. } => {
+            if port == "out" { .Some(.Float) }
+            else if port == "out_audio" { .Some(.Audio) }
+            else { .None }
+        }
+        .MidiToFreq { .. } => {
+            if port == "freq" { .Some(.Float) } else { .None }
+        }
+        .AudioOut { .. } => .None
+    }
+}
+
+// ============================================================================
+// Compiled Flat Execution Ops & Per-Node Runtime States (Zero-Alloc Execution)
+// ============================================================================
+
+priv struct CompiledParamSlot {
+    pub name: str
+    pub port_type: PortType
+    pub wire_slot: u32
+    pub float_val: f32
+    pub int_val: i32
+    pub bool_val: bool
+    pub time_val: f32
+    pub pending_trigger: bool
+    pub pending_trigger_offset: u32
+}
+
+priv fn CompiledParamSlot.clone_slot(s: CompiledParamSlot) -> CompiledParamSlot {
+    CompiledParamSlot {
+        name: s.name.clone(), port_type: s.port_type, wire_slot: s.wire_slot,
+        float_val: s.float_val, int_val: s.int_val, bool_val: s.bool_val, time_val: s.time_val,
+        pending_trigger: s.pending_trigger, pending_trigger_offset: s.pending_trigger_offset,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClockRt {
+    pub samples_until_next: f64
+    pub cur_step_len: f64
+    pub step_count: u64
+    pub started: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CounterRt {
+    pub value: i32
+    pub triggers_seen: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbRt {
+    pub rng_state: u32
+}
+
+pub struct TrigDelayRt {
+    pub due_samples: Vec<u64>
+    pub head: u64
+    pub count: u64
+}
+
+pub fn TrigDelayRt.new() -> TrigDelayRt {
+    TrigDelayRt {
+        due_samples: Vec.filled<u64>(METASOUND_MAX_TRIG_DELAY_PENDING, 0u64),
+        head: 0u64,
+        count: 0u64,
+    }
+}
+
+pub fn TrigDelayRt.clone_rt(t: TrigDelayRt) -> TrigDelayRt {
+    let ds = Vec.with_capacity<u64>(t.due_samples.len())
+    for i in 0u64..t.due_samples.len() { ds.push(t.due_samples[i]) }
+    TrigDelayRt { due_samples: move ds, head: t.head, count: t.count }
+}
+
+pub struct OscRt {
+    pub phase: f64
+    pub tri_state: f64
+    pub rng_state: u32
+    pub pink_b0: f64
+    pub pink_b1: f64
+    pub pink_b2: f64
+    pub pink_b3: f64
+    pub pink_b4: f64
+    pub pink_b5: f64
+    pub pink_b6: f64
+}
+
+pub fn OscRt.clone_rt(o: OscRt) -> OscRt {
+    OscRt {
+        phase: o.phase, tri_state: o.tri_state, rng_state: o.rng_state,
+        pink_b0: o.pink_b0, pink_b1: o.pink_b1, pink_b2: o.pink_b2,
+        pink_b3: o.pink_b3, pink_b4: o.pink_b4, pink_b5: o.pink_b5, pink_b6: o.pink_b6,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdsrRt {
+    pub stage: MetaSoundAdsrStage
+    pub level: f64
+    pub start_level: f64
+    pub stage_elapsed: u64
+    pub hold_remaining: u64
+    pub prev_gate: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct SvfRt {
+    pub ic1eq: f64
+    pub ic2eq: f64
+}
+
+pub struct DelayRt {
+    pub buf_l: Vec<f32>
+    pub buf_r: Vec<f32>
+    pub write_pos: u64
+    pub damp_l: f64
+    pub damp_r: f64
+}
+
+pub fn DelayRt.clone_rt(d: DelayRt) -> DelayRt {
+    let bl = Vec.with_capacity<f32>(d.buf_l.len())
+    for i in 0u64..d.buf_l.len() { bl.push(d.buf_l[i]) }
+    let br = Vec.with_capacity<f32>(d.buf_r.len())
+    for i in 0u64..d.buf_r.len() { br.push(d.buf_r[i]) }
+    DelayRt { buf_l: move bl, buf_r: move br, write_pos: d.write_pos, damp_l: d.damp_l, damp_r: d.damp_r }
+}
+
+priv enum CompiledOp {
+    TriggerRepeat {
+        rt_idx: u32
+        bpm: f32
+        subdivision: u32
+        beats_per_bar: u32
+        swing: f32
+        enabled: bool
+        fire_on_start: bool
+        in_enable: u32
+        in_reset: u32
+        in_bpm: u32
+        out_trig: u32
+        out_beat: u32
+        out_bar: u32
+        out_step: u32
+        out_phase: u32
+    }
+    TriggerCounter {
+        rt_idx: u32
+        start_value: i32
+        step_size: i32
+        reset_count: i32
+        in_trig: u32
+        in_reset: u32
+        out_count: u32
+        out_value: u32
+        out_on_trig: u32
+        out_on_reset: u32
+    }
+    TriggerProbability {
+        rt_idx: u32
+        probability: f32
+        in_trig: u32
+        in_prob: u32
+        out_heads: u32
+        out_tails: u32
+    }
+    TriggerDelay {
+        rt_idx: u32
+        delay_s: f32
+        in_trig: u32
+        in_delay: u32
+        in_reset: u32
+        out_trig: u32
+    }
+    WaveOsc {
+        rt_idx: u32
+        wave: MetaSoundWave
+        freq_hz: f32
+        pulse_width: f32
+        gain: f32
+        in_freq: u32
+        in_fm: u32
+        in_sync: u32
+        in_gain: u32
+        in_pw: u32
+        out_audio: u32
+    }
+    AdsrEnvelope {
+        rt_idx: u32
+        attack_s: f32
+        decay_s: f32
+        sustain: f32
+        release_s: f32
+        curve: AdsrCurve
+        auto_release_s: f32
+        in_trigger: u32
+        in_release: u32
+        in_audio: u32
+        in_gate: u32
+        in_attack: u32
+        in_decay: u32
+        in_sustain: u32
+        in_release_time: u32
+        out_audio: u32
+        out_env: u32
+        out_done: u32
+    }
+    StateVariableFilter {
+        rt_idx: u32
+        mode: SvfMode
+        cutoff_hz: f32
+        q: f32
+        cutoff_mod_hz: f32
+        in_audio: u32
+        in_cutoff: u32
+        in_cutoff_mod: u32
+        in_q: u32
+        in_q_mod: u32
+        out_main: u32
+        out_lp: u32
+        out_hp: u32
+        out_bp: u32
+        out_notch: u32
+    }
+    StereoDelay {
+        rt_idx: u32
+        delay_left_s: f32
+        delay_right_s: f32
+        feedback: f32
+        damping_hz: f32
+        mix: f32
+        ping_pong: bool
+        in_l: u32
+        in_r: u32
+        in_delay_l: u32
+        in_delay_r: u32
+        in_feedback: u32
+        in_mix: u32
+        out_l: u32
+        out_r: u32
+    }
+    Mixer {
+        input_count: u32
+        gains: [f32; 8]
+        pans: [f32; 8]
+        master_gain: f32
+        in_audio: [u32; 8]
+        in_gain: [u32; 8]
+        in_pan: [u32; 8]
+        in_master_gain: u32
+        out_l: u32
+        out_r: u32
+        out_mono: u32
+    }
+    WaveShaper {
+        mode: WaveShaperMode
+        drive: f32
+        out_gain: f32
+        mix: f32
+        in_audio: u32
+        in_drive: u32
+        in_mix: u32
+        out_audio: u32
+    }
+    MathOp {
+        op: MetaSoundMathKind
+        a: f32
+        b: f32
+        in_min: f32
+        in_max: f32
+        out_min: f32
+        out_max: f32
+        clamp_output: bool
+        in_a: u32
+        in_b: u32
+        in_a_audio: u32
+        in_b_audio: u32
+        out_float: u32
+        out_audio: u32
+    }
+    MidiToFreq {
+        midi_note: f32
+        tuning_a4_hz: f32
+        in_midi: u32
+        in_midi_int: u32
+        out_freq: u32
+    }
+    AudioOut {
+        gain: f32
+        soft_limit: bool
+        in_l: u32
+        in_r: u32
+    }
+}
+
+priv fn CompiledOp.clone_op(src: CompiledOp) -> CompiledOp {
+    match src {
+        .TriggerRepeat { rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start, in_enable, in_reset, in_bpm, out_trig, out_beat, out_bar, out_step, out_phase } =>
+            .TriggerRepeat { rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start, in_enable, in_reset, in_bpm, out_trig, out_beat, out_bar, out_step, out_phase }
+        .TriggerCounter { rt_idx, start_value, step_size, reset_count, in_trig, in_reset, out_count, out_value, out_on_trig, out_on_reset } =>
+            .TriggerCounter { rt_idx, start_value, step_size, reset_count, in_trig, in_reset, out_count, out_value, out_on_trig, out_on_reset }
+        .TriggerProbability { rt_idx, probability, in_trig, in_prob, out_heads, out_tails } =>
+            .TriggerProbability { rt_idx, probability, in_trig, in_prob, out_heads, out_tails }
+        .TriggerDelay { rt_idx, delay_s, in_trig, in_delay, in_reset, out_trig } =>
+            .TriggerDelay { rt_idx, delay_s, in_trig, in_delay, in_reset, out_trig }
+        .WaveOsc { rt_idx, wave, freq_hz, pulse_width, gain, in_freq, in_fm, in_sync, in_gain, in_pw, out_audio } =>
+            .WaveOsc { rt_idx, wave, freq_hz, pulse_width, gain, in_freq, in_fm, in_sync, in_gain, in_pw, out_audio }
+        .AdsrEnvelope { rt_idx, attack_s, decay_s, sustain, release_s, curve, auto_release_s, in_trigger, in_release, in_audio, in_gate, in_attack, in_decay, in_sustain, in_release_time, out_audio, out_env, out_done } =>
+            .AdsrEnvelope { rt_idx, attack_s, decay_s, sustain, release_s, curve, auto_release_s, in_trigger, in_release, in_audio, in_gate, in_attack, in_decay, in_sustain, in_release_time, out_audio, out_env, out_done }
+        .StateVariableFilter { rt_idx, mode, cutoff_hz, q, cutoff_mod_hz, in_audio, in_cutoff, in_cutoff_mod, in_q, in_q_mod, out_main, out_lp, out_hp, out_bp, out_notch } =>
+            .StateVariableFilter { rt_idx, mode, cutoff_hz, q, cutoff_mod_hz, in_audio, in_cutoff, in_cutoff_mod, in_q, in_q_mod, out_main, out_lp, out_hp, out_bp, out_notch }
+        .StereoDelay { rt_idx, delay_left_s, delay_right_s, feedback, damping_hz, mix, ping_pong, in_l, in_r, in_delay_l, in_delay_r, in_feedback, in_mix, out_l, out_r } =>
+            .StereoDelay { rt_idx, delay_left_s, delay_right_s, feedback, damping_hz, mix, ping_pong, in_l, in_r, in_delay_l, in_delay_r, in_feedback, in_mix, out_l, out_r }
+        .Mixer { input_count, gains, pans, master_gain, in_audio, in_gain, in_pan, in_master_gain, out_l, out_r, out_mono } =>
+            .Mixer { input_count, gains, pans, master_gain, in_audio, in_gain, in_pan, in_master_gain, out_l, out_r, out_mono }
+        .WaveShaper { mode, drive, out_gain, mix, in_audio, in_drive, in_mix, out_audio } =>
+            .WaveShaper { mode, drive, out_gain, mix, in_audio, in_drive, in_mix, out_audio }
+        .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output, in_a, in_b, in_a_audio, in_b_audio, out_float, out_audio } =>
+            .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output, in_a, in_b, in_a_audio, in_b_audio, out_float, out_audio }
+        .MidiToFreq { midi_note, tuning_a4_hz, in_midi, in_midi_int, out_freq } =>
+            .MidiToFreq { midi_note, tuning_a4_hz, in_midi, in_midi_int, out_freq }
+        .AudioOut { gain, soft_limit, in_l, in_r } =>
+            .AudioOut { gain, soft_limit, in_l, in_r }
+    }
+}
+
+/// Flat, topologically sorted, zero-allocation MetaSound runtime engine.
+pub struct CompiledMetaSound {
+    pub sample_rate: f64
+    pub block_size: u64
+    pub sample_clock: u64
+    pub blocks_rendered: u64
+    pub topo_names: Vec<str>
+    priv plan: Vec<CompiledOp>
+    priv params: Vec<CompiledParamSlot>
+
+    // Flat pre-allocated per-wire block buffers (zero allocations in `render_block`!)
+    priv num_audio_wires: u32
+    priv num_float_wires: u32
+    priv num_int_wires: u32
+    priv num_bool_wires: u32
+    priv num_time_wires: u32
+    priv num_trigger_wires: u32
+    priv audio_bufs: Vec<f32>
+    priv float_bufs: Vec<f32>
+    priv int_bufs: Vec<i32>
+    priv bool_bufs: Vec<u8>
+    priv time_bufs: Vec<f32>
+    priv trigger_bufs: Vec<u8>
+
+    // Flat per-node DSP states
+    priv clock_rts: Vec<ClockRt>
+    priv counter_rts: Vec<CounterRt>
+    priv prob_rts: Vec<ProbRt>
+    priv trig_delay_rts: Vec<TrigDelayRt>
+    priv osc_rts: Vec<OscRt>
+    priv adsr_rts: Vec<AdsrRt>
+    priv svf_rts: Vec<SvfRt>
+    priv delay_rts: Vec<DelayRt>
+
+    // AudioOut sink wires
+    priv out_l_wire: u32
+    priv out_r_wire: u32
+    priv out_gain: f32
+    priv out_soft_limit: bool
+}
+
+pub fn CompiledMetaSound.clone_compiled(m: CompiledMetaSound) -> CompiledMetaSound {
+    let topo_names = Vec.with_capacity<str>(m.topo_names.len())
+    for i in 0u64..m.topo_names.len() { topo_names.push(m.topo_names[i].clone()) }
+    let plan = Vec.with_capacity<CompiledOp>(m.plan.len())
+    for i in 0u64..m.plan.len() { plan.push(m.plan[i].clone_op()) }
+    let params = Vec.with_capacity<CompiledParamSlot>(m.params.len())
+    for i in 0u64..m.params.len() { params.push(m.params[i].clone_slot()) }
+
+    let audio_bufs = Vec.with_capacity<f32>(m.audio_bufs.len())
+    for i in 0u64..m.audio_bufs.len() { audio_bufs.push(m.audio_bufs[i]) }
+    let float_bufs = Vec.with_capacity<f32>(m.float_bufs.len())
+    for i in 0u64..m.float_bufs.len() { float_bufs.push(m.float_bufs[i]) }
+    let int_bufs = Vec.with_capacity<i32>(m.int_bufs.len())
+    for i in 0u64..m.int_bufs.len() { int_bufs.push(m.int_bufs[i]) }
+    let bool_bufs = Vec.with_capacity<u8>(m.bool_bufs.len())
+    for i in 0u64..m.bool_bufs.len() { bool_bufs.push(m.bool_bufs[i]) }
+    let time_bufs = Vec.with_capacity<f32>(m.time_bufs.len())
+    for i in 0u64..m.time_bufs.len() { time_bufs.push(m.time_bufs[i]) }
+    let trigger_bufs = Vec.with_capacity<u8>(m.trigger_bufs.len())
+    for i in 0u64..m.trigger_bufs.len() { trigger_bufs.push(m.trigger_bufs[i]) }
+
+    let clock_rts = Vec.with_capacity<ClockRt>(m.clock_rts.len())
+    for i in 0u64..m.clock_rts.len() { clock_rts.push(m.clock_rts[i]) }
+    let counter_rts = Vec.with_capacity<CounterRt>(m.counter_rts.len())
+    for i in 0u64..m.counter_rts.len() { counter_rts.push(m.counter_rts[i]) }
+    let prob_rts = Vec.with_capacity<ProbRt>(m.prob_rts.len())
+    for i in 0u64..m.prob_rts.len() { prob_rts.push(m.prob_rts[i]) }
+    let trig_delay_rts = Vec.with_capacity<TrigDelayRt>(m.trig_delay_rts.len())
+    for i in 0u64..m.trig_delay_rts.len() { trig_delay_rts.push(m.trig_delay_rts[i].clone_rt()) }
+    let osc_rts = Vec.with_capacity<OscRt>(m.osc_rts.len())
+    for i in 0u64..m.osc_rts.len() { osc_rts.push(m.osc_rts[i].clone_rt()) }
+    let adsr_rts = Vec.with_capacity<AdsrRt>(m.adsr_rts.len())
+    for i in 0u64..m.adsr_rts.len() { adsr_rts.push(m.adsr_rts[i]) }
+    let svf_rts = Vec.with_capacity<SvfRt>(m.svf_rts.len())
+    for i in 0u64..m.svf_rts.len() { svf_rts.push(m.svf_rts[i]) }
+    let delay_rts = Vec.with_capacity<DelayRt>(m.delay_rts.len())
+    for i in 0u64..m.delay_rts.len() { delay_rts.push(m.delay_rts[i].clone_rt()) }
+
+    CompiledMetaSound {
+        sample_rate: m.sample_rate, block_size: m.block_size,
+        sample_clock: m.sample_clock, blocks_rendered: m.blocks_rendered,
+        topo_names: move topo_names, plan: move plan, params: move params,
+        num_audio_wires: m.num_audio_wires, num_float_wires: m.num_float_wires,
+        num_int_wires: m.num_int_wires, num_bool_wires: m.num_bool_wires,
+        num_time_wires: m.num_time_wires, num_trigger_wires: m.num_trigger_wires,
+        audio_bufs: move audio_bufs, float_bufs: move float_bufs,
+        int_bufs: move int_bufs, bool_bufs: move bool_bufs,
+        time_bufs: move time_bufs, trigger_bufs: move trigger_bufs,
+        clock_rts: move clock_rts, counter_rts: move counter_rts,
+        prob_rts: move prob_rts, trig_delay_rts: move trig_delay_rts,
+        osc_rts: move osc_rts, adsr_rts: move adsr_rts,
+        svf_rts: move svf_rts, delay_rts: move delay_rts,
+        out_l_wire: m.out_l_wire, out_r_wire: m.out_r_wire,
+        out_gain: m.out_gain, out_soft_limit: m.out_soft_limit,
+    }
+}
+
+// ============================================================================
+// Topological Cycle-Checked Compiler (`MetaSoundGraph.compile`)
+// ============================================================================
+
+@derive(Copy)
+priv struct WireAllocCounts {
+    pub audio: u32
+    pub float_w: u32
+    pub int_w: u32
+    pub bool_w: u32
+    pub time_w: u32
+    pub trigger_w: u32
+}
+
+priv fn WireAllocCounts.alloc(mut c: WireAllocCounts, pt: PortType) -> u32 {
+    match pt {
+        .Audio => { let id = c.audio; c.audio += 1u32; id }
+        .Float => { let id = c.float_w; c.float_w += 1u32; id }
+        .Int => { let id = c.int_w; c.int_w += 1u32; id }
+        .Bool => { let id = c.bool_w; c.bool_w += 1u32; id }
+        .Time => { let id = c.time_w; c.time_w += 1u32; id }
+        .Trigger => { let id = c.trigger_w; c.trigger_w += 1u32; id }
+    }
+}
+
+priv fn find_node_index(nodes: [MetaSoundNodeSpec], name: str) -> Option<u64> {
+    for i in 0u64..nodes.len() {
+        if nodes[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_param_index(params: [MetaSoundParamSpec], name: str) -> Option<u64> {
+    for i in 0u64..params.len() {
+        if params[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn canon_output_port(kind: MetaSoundNodeKind, port: str) -> str {
+    if kind is .TriggerProbability { .. } && port == "out" { return "heads" }
+    port.clone()
+}
+
+priv struct CompiledEdgeInfo {
+    pub src_idx: u64
+    pub src_port: str
+    pub dst_idx: u64
+    pub dst_port: str
+    pub port_type: PortType
+}
+
+priv struct CompiledBindInfo {
+    pub param_idx: u64
+    pub dst_idx: u64
+    pub dst_port: str
+    pub port_type: PortType
+}
+
+/// Validates port types, rejects cycles via deterministic Kahn topological sort,
+/// and compiles the graph into a flat zero-allocation `CompiledMetaSound`.
+@deterministic
+pub fn MetaSoundGraph.compile(g: MetaSoundGraph) -> Result<CompiledMetaSound, MetaSoundError> {
+    if !std.f64.is_finite(g.sample_rate) || g.sample_rate < 8_000.0 || g.sample_rate > 384_000.0 {
+        return .Err(metasound_err(.InvalidConfig, "sample_rate must be finite within 8000..=384000 Hz"))
+    }
+    if g.block_size == 0u64 || g.block_size > METASOUND_MAX_BLOCK_SIZE {
+        return .Err(metasound_err(.InvalidConfig, "block_size must be within 1..=${METASOUND_MAX_BLOCK_SIZE}"))
+    }
+    let n = g.nodes.len()
+    if n == 0u64 {
+        return .Err(metasound_err(.EmptyGraph, "MetaSoundGraph has no nodes"))
+    }
+
+    // 1. Validate unique node names, validate per-node configs, and locate single AudioOut sink
+    let out_count: u64 = 0u64
+    for i in 0u64..n {
+        let name = g.nodes[i].name
+        if name.is_empty() {
+            return .Err(metasound_err(.InvalidConfig, "MetaSound node name cannot be empty"))
+        }
+        for j in 0u64..i {
+            if g.nodes[j].name == name {
+                return .Err(metasound_err(.DuplicateNode, "duplicate MetaSound node '${name}'"))
+            }
+        }
+        match g.nodes[i].kind {
+            .TriggerRepeat { bpm, subdivision, beats_per_bar, swing, .. } => {
+                if !std.f32.is_finite(bpm) || bpm < 10.0f32 || bpm > 600.0f32 {
+                    return .Err(metasound_err(.InvalidConfig, "TriggerRepeat '${name}' bpm must be within 10..=600"))
+                }
+                if subdivision == 0u32 || subdivision > 64u32 || beats_per_bar == 0u32 || beats_per_bar > 32u32 {
+                    return .Err(metasound_err(.InvalidConfig, "TriggerRepeat '${name}' invalid subdivision or beats_per_bar"))
+                }
+                if !std.f32.is_finite(swing) || swing < 0.0f32 || swing > 0.75f32 {
+                    return .Err(metasound_err(.InvalidConfig, "TriggerRepeat '${name}' swing must be within 0..=0.75"))
+                }
+            }
+            .Mixer { input_count, .. } => {
+                if input_count == 0u32 || input_count.to_u64() > METASOUND_MAX_MIXER_INPUTS {
+                    return .Err(metasound_err(.InvalidConfig, "Mixer '${name}' input_count must be within 1..=${METASOUND_MAX_MIXER_INPUTS}"))
+                }
+            }
+            .AudioOut { .. } => { out_count += 1u64 }
+            _ => {}
+        }
+    }
+    if out_count == 0u64 {
+        return .Err(metasound_err(.MissingAudioOut, "MetaSoundGraph requires an AudioOut node"))
+    }
+    if out_count > 1u64 {
+        return .Err(metasound_err(.MultipleAudioOut, "MetaSoundGraph supports at most one AudioOut node"))
+    }
+
+    // 2. Validate unique params
+    for i in 0u64..g.params.len() {
+        let pn = g.params[i].name
+        if pn.is_empty() {
+            return .Err(metasound_err(.InvalidConfig, "MetaSound parameter name cannot be empty"))
+        }
+        for j in 0u64..i {
+            if g.params[j].name == pn {
+                return .Err(metasound_err(.DuplicateParam, "duplicate MetaSound parameter '${pn}'"))
+            }
+        }
+    }
+
+    // 3. Validate all edges & type-check ports; ensure no duplicate writers to same (dst_node, dst_port)
+    let resolved_edges = Vec.with_capacity<CompiledEdgeInfo>(g.edges.len())
+    let bound_inputs = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        let .Some(si) = find_node_index(g.nodes.view_of(), e.from_node) else {
+            return .Err(metasound_err(.UnknownNode, "unknown source node '${e.from_node}'"))
+        }
+        let .Some(di) = find_node_index(g.nodes.view_of(), e.to_node) else {
+            return .Err(metasound_err(.UnknownNode, "unknown destination node '${e.to_node}'"))
+        }
+        let .Some(st) = metasound_output_port_type(g.nodes[si].kind, e.from_port) else {
+            return .Err(metasound_err(.UnknownPort, "unknown output port '${e.from_node}.${e.from_port}'"))
+        }
+        let .Some(dt) = metasound_input_port_type(g.nodes[di].kind, e.to_port) else {
+            return .Err(metasound_err(.UnknownPort, "unknown input port '${e.to_node}.${e.to_port}'"))
+        }
+        if st != dt {
+            return .Err(metasound_err(.PortTypeMismatch, "port type mismatch connecting '${e.from_node}.${e.from_port}' to '${e.to_node}.${e.to_port}'"))
+        }
+        let dst_key = "${e.to_node}\u{001f}${e.to_port}"
+        if bound_inputs.contains(dst_key) {
+            return .Err(metasound_err(.DuplicateInputConnection, "input port '${e.to_node}.${e.to_port}' already connected"))
+        }
+        let _ = bound_inputs.insert(move dst_key, true)
+        resolved_edges.push(CompiledEdgeInfo {
+            src_idx: si,
+            src_port: canon_output_port(g.nodes[si].kind, e.from_port),
+            dst_idx: di,
+            dst_port: e.to_port.clone(),
+            port_type: st,
+        })
+    }
+
+    // 4. Validate all parameter bindings
+    let resolved_binds = Vec.with_capacity<CompiledBindInfo>(g.param_bindings.len())
+    for i in 0u64..g.param_bindings.len() {
+        let b = g.param_bindings[i]
+        let .Some(pi) = find_param_index(g.params.view_of(), b.param_name) else {
+            return .Err(metasound_err(.UnknownParam, "unknown MetaSound parameter '${b.param_name}'"))
+        }
+        let .Some(di) = find_node_index(g.nodes.view_of(), b.to_node) else {
+            return .Err(metasound_err(.UnknownNode, "unknown destination node '${b.to_node}' for parameter '${b.param_name}'"))
+        }
+        let .Some(dt) = metasound_input_port_type(g.nodes[di].kind, b.to_port) else {
+            return .Err(metasound_err(.UnknownPort, "unknown input port '${b.to_node}.${b.to_port}' for parameter '${b.param_name}'"))
+        }
+        let pt = g.params[pi].port_type
+        if pt != dt {
+            return .Err(metasound_err(.PortTypeMismatch, "parameter '${b.param_name}' type mismatch on '${b.to_node}.${b.to_port}'"))
+        }
+        let dst_key = "${b.to_node}\u{001f}${b.to_port}"
+        if bound_inputs.contains(dst_key) {
+            return .Err(metasound_err(.DuplicateInputConnection, "input port '${b.to_node}.${b.to_port}' already connected"))
+        }
+        let _ = bound_inputs.insert(move dst_key, true)
+        resolved_binds.push(CompiledBindInfo {
+            param_idx: pi, dst_idx: di, dst_port: b.to_port.clone(), port_type: pt,
+        })
+    }
+
+    // 5. Deterministic Kahn Topological Sort (cycle detection, including self-loops)
+    let indeg = Vec.filled<u32>(n, 0u32)
+    let adj_flat = Vec.filled<u8>(n * n, 0u8)
+    for i in 0u64..resolved_edges.len() {
+        let e = resolved_edges[i]
+        if e.src_idx == e.dst_idx {
+            let nm = g.nodes[e.src_idx].name
+            return .Err(metasound_err(.CycleDetected, "self-loop cycle detected on node '${nm}'"))
+        }
+        let cell = e.src_idx * n + e.dst_idx
+        if adj_flat[cell] == 0u8 {
+            adj_flat[cell] = 1u8
+            indeg[e.dst_idx] += 1u32
+        }
+    }
+
+    let visited = Vec.filled<u8>(n, 0u8)
+    let topo = Vec.with_capacity<u64>(n)
+    while topo.len() < n {
+        let picked: i64 = -1i64
+        for i in 0u64..n {
+            if visited[i] == 0u8 && indeg[i] == 0u32 {
+                picked = i.to_i64()
+                break
+            }
+        }
+        if picked < 0i64 {
+            return .Err(metasound_err(.CycleDetected, "cycle detected in MetaSoundGraph DAG"))
+        }
+        let u = picked.to_u64()
+        visited[u] = 1u8
+        topo.push(u)
+        let row = u * n
+        for v in 0u64..n {
+            if adj_flat[row + v] != 0u8 {
+                indeg[v] -= 1u32
+            }
+        }
+    }
+
+    // 6. Allocate typed wire slots for every graph parameter and every referenced output port
+    let wires = WireAllocCounts { audio: 0u32, float_w: 0u32, int_w: 0u32, bool_w: 0u32, time_w: 0u32, trigger_w: 0u32 }
+    let param_slots = Vec.with_capacity<CompiledParamSlot>(g.params.len())
+    for i in 0u64..g.params.len() {
+        let p = g.params[i]
+        let slot = wires.alloc(p.port_type)
+        param_slots.push(CompiledParamSlot {
+            name: p.name.clone(), port_type: p.port_type, wire_slot: slot,
+            float_val: p.float_default, int_val: p.int_default, bool_val: p.bool_default, time_val: p.time_default,
+            pending_trigger: false, pending_trigger_offset: 0u32,
+        })
+    }
+
+    // Map "<node_idx>:<port>" -> wire slot for every output port that has >= 1 consumer
+    let out_wire_map = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..resolved_edges.len() {
+        let e = resolved_edges[i]
+        let okey = "${e.src_idx}:${e.src_port}"
+        if !out_wire_map.contains(okey) {
+            let slot = wires.alloc(e.port_type)
+            let _ = out_wire_map.insert(move okey, slot)
+        }
+    }
+
+    // Map "<node_idx>:<in_port>" -> wire slot for every connected input port
+    let in_wire_map = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..resolved_edges.len() {
+        let e = resolved_edges[i]
+        let okey = "${e.src_idx}:${e.src_port}"
+        let slot = match out_wire_map.get_view(okey) { .Some(s) => s, .None => METASOUND_NO_WIRE }
+        let ikey = "${e.dst_idx}:${e.dst_port}"
+        let _ = in_wire_map.insert(move ikey, slot)
+    }
+    for i in 0u64..resolved_binds.len() {
+        let b = resolved_binds[i]
+        let slot = param_slots[b.param_idx].wire_slot
+        let ikey = "${b.dst_idx}:${b.dst_port}"
+        let _ = in_wire_map.insert(move ikey, slot)
+    }
+
+    // 7. Build flat execution plan & allocate per-node runtime states ONCE
+    let plan = Vec.with_capacity<CompiledOp>(n)
+    let topo_names = Vec.with_capacity<str>(n)
+    let clock_rts = Vec.new<ClockRt>()
+    let counter_rts = Vec.new<CounterRt>()
+    let prob_rts = Vec.new<ProbRt>()
+    let trig_delay_rts = Vec.new<TrigDelayRt>()
+    let osc_rts = Vec.new<OscRt>()
+    let adsr_rts = Vec.new<AdsrRt>()
+    let svf_rts = Vec.new<SvfRt>()
+    let delay_rts = Vec.new<DelayRt>()
+    let out_l_wire: u32 = METASOUND_NO_WIRE
+    let out_r_wire: u32 = METASOUND_NO_WIRE
+    let out_gain: f32 = 1.0f32
+    let out_soft_limit: bool = false
+
+    let lookup_in = |idx: u64, port: str| -> u32 {
+        match in_wire_map.get_view("${idx}:${port}") { .Some(s) => s, .None => METASOUND_NO_WIRE }
+    }
+    let lookup_out = |idx: u64, port: str| -> u32 {
+        match out_wire_map.get_view("${idx}:${port}") { .Some(s) => s, .None => METASOUND_NO_WIRE }
+    }
+
+    for ti in 0u64..topo.len() {
+        let ni = topo[ti]
+        topo_names.push(g.nodes[ni].name.clone())
+        match g.nodes[ni].kind {
+            .TriggerRepeat { bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start } => {
+                let rt_idx = clock_rts.len().to_u32()
+                clock_rts.push(ClockRt { samples_until_next: 0.0, cur_step_len: 1.0, step_count: 0u64, started: false })
+                plan.push(.TriggerRepeat {
+                    rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start,
+                    in_enable: lookup_in(ni, "enable"),
+                    in_reset: lookup_in(ni, "reset"),
+                    in_bpm: lookup_in(ni, "bpm"),
+                    out_trig: lookup_out(ni, "out"),
+                    out_beat: lookup_out(ni, "beat"),
+                    out_bar: lookup_out(ni, "bar"),
+                    out_step: lookup_out(ni, "step"),
+                    out_phase: lookup_out(ni, "phase"),
+                })
+            }
+            .TriggerCounter { start_value, step_size, reset_count } => {
+                let rt_idx = counter_rts.len().to_u32()
+                counter_rts.push(CounterRt { value: start_value, triggers_seen: 0u64 })
+                plan.push(.TriggerCounter {
+                    rt_idx, start_value, step_size, reset_count,
+                    in_trig: lookup_in(ni, "in"),
+                    in_reset: lookup_in(ni, "reset"),
+                    out_count: lookup_out(ni, "count"),
+                    out_value: lookup_out(ni, "value"),
+                    out_on_trig: lookup_out(ni, "on_trigger"),
+                    out_on_reset: lookup_out(ni, "on_reset"),
+                })
+            }
+            .TriggerProbability { probability, seed } => {
+                let rt_idx = prob_rts.len().to_u32()
+                let init_rng = if seed == 0u32 { 0x6d2b_79f5u32 } else { seed }
+                prob_rts.push(ProbRt { rng_state: init_rng })
+                plan.push(.TriggerProbability {
+                    rt_idx,
+                    probability: pe_math.f32_clamp(probability, 0.0f32, 1.0f32),
+                    in_trig: lookup_in(ni, "in"),
+                    in_prob: lookup_in(ni, "probability"),
+                    out_heads: lookup_out(ni, "heads"),
+                    out_tails: lookup_out(ni, "tails"),
+                })
+            }
+            .TriggerDelay { delay_s } => {
+                let rt_idx = trig_delay_rts.len().to_u32()
+                trig_delay_rts.push(TrigDelayRt.new())
+                plan.push(.TriggerDelay {
+                    rt_idx,
+                    delay_s: pe_math.f32_max(delay_s, 0.0f32),
+                    in_trig: lookup_in(ni, "in"),
+                    in_delay: lookup_in(ni, "delay"),
+                    in_reset: lookup_in(ni, "reset"),
+                    out_trig: lookup_out(ni, "out"),
+                })
+            }
+            .WaveOsc { wave, freq_hz, pulse_width, phase_offset, gain, seed } => {
+                let rt_idx = osc_rts.len().to_u32()
+                let p0 = phase_offset.to_f64() - std.f64.floor(phase_offset.to_f64())
+                let init_rng = if seed == 0u32 { 0x27d4_eb2du32 } else { seed }
+                osc_rts.push(OscRt {
+                    phase: p0, tri_state: 0.0, rng_state: init_rng,
+                    pink_b0: 0.0, pink_b1: 0.0, pink_b2: 0.0, pink_b3: 0.0,
+                    pink_b4: 0.0, pink_b5: 0.0, pink_b6: 0.0,
+                })
+                plan.push(.WaveOsc {
+                    rt_idx, wave, freq_hz,
+                    pulse_width: pe_math.f32_clamp(pulse_width, 0.05f32, 0.95f32),
+                    gain,
+                    in_freq: lookup_in(ni, "freq"),
+                    in_fm: lookup_in(ni, "fm"),
+                    in_sync: lookup_in(ni, "sync"),
+                    in_gain: lookup_in(ni, "gain"),
+                    in_pw: lookup_in(ni, "pulse_width"),
+                    out_audio: lookup_out(ni, "out"),
+                })
+            }
+            .AdsrEnvelope { attack_s, decay_s, sustain, release_s, curve, auto_release_s } => {
+                let rt_idx = adsr_rts.len().to_u32()
+                adsr_rts.push(AdsrRt {
+                    stage: .Idle, level: 0.0, start_level: 0.0,
+                    stage_elapsed: 0u64, hold_remaining: 0u64, prev_gate: false,
+                })
+                plan.push(.AdsrEnvelope {
+                    rt_idx,
+                    attack_s: pe_math.f32_max(attack_s, 0.0f32),
+                    decay_s: pe_math.f32_max(decay_s, 0.0f32),
+                    sustain: pe_math.f32_clamp(sustain, 0.0f32, 1.0f32),
+                    release_s: pe_math.f32_max(release_s, 0.0f32),
+                    curve,
+                    auto_release_s: pe_math.f32_max(auto_release_s, 0.0f32),
+                    in_trigger: lookup_in(ni, "trigger"),
+                    in_release: lookup_in(ni, "release"),
+                    in_audio: lookup_in(ni, "in"),
+                    in_gate: lookup_in(ni, "gate"),
+                    in_attack: lookup_in(ni, "attack"),
+                    in_decay: lookup_in(ni, "decay"),
+                    in_sustain: lookup_in(ni, "sustain"),
+                    in_release_time: lookup_in(ni, "release_time"),
+                    out_audio: lookup_out(ni, "out"),
+                    out_env: lookup_out(ni, "env"),
+                    out_done: lookup_out(ni, "on_done"),
+                })
+            }
+            .StateVariableFilter { mode, cutoff_hz, q, cutoff_mod_hz } => {
+                let rt_idx = svf_rts.len().to_u32()
+                svf_rts.push(SvfRt { ic1eq: 0.0, ic2eq: 0.0 })
+                plan.push(.StateVariableFilter {
+                    rt_idx, mode,
+                    cutoff_hz: pe_math.f32_clamp(cutoff_hz, 20.0f32, 20_000.0f32),
+                    q: pe_math.f32_clamp(q, 0.5f32, 25.0f32),
+                    cutoff_mod_hz,
+                    in_audio: lookup_in(ni, "in"),
+                    in_cutoff: lookup_in(ni, "cutoff"),
+                    in_cutoff_mod: lookup_in(ni, "cutoff_mod"),
+                    in_q: lookup_in(ni, "q"),
+                    in_q_mod: lookup_in(ni, "q_mod"),
+                    out_main: lookup_out(ni, "out"),
+                    out_lp: lookup_out(ni, "lp"),
+                    out_hp: lookup_out(ni, "hp"),
+                    out_bp: lookup_out(ni, "bp"),
+                    out_notch: lookup_out(ni, "notch"),
+                })
+            }
+            .StereoDelay { delay_left_s, delay_right_s, max_delay_s, feedback, damping_hz, mix, ping_pong } => {
+                let rt_idx = delay_rts.len().to_u32()
+                let max_req = pe_math.f32_max(max_delay_s, pe_math.f32_max(delay_left_s, delay_right_s))
+                let clamped_s = pe_math.f32_clamp(max_req, 0.01f32, 4.0f32)
+                let buf_len_f = std.f64.ceil(clamped_s.to_f64() * g.sample_rate) + 4.0
+                let buf_len = pe_math.f64_min(buf_len_f, METASOUND_MAX_DELAY_SAMPLES.to_f64()).to_u64()
+                delay_rts.push(DelayRt {
+                    buf_l: Vec.filled<f32>(buf_len, 0.0f32),
+                    buf_r: Vec.filled<f32>(buf_len, 0.0f32),
+                    write_pos: 0u64,
+                    damp_l: 0.0,
+                    damp_r: 0.0,
+                })
+                plan.push(.StereoDelay {
+                    rt_idx,
+                    delay_left_s: pe_math.f32_max(delay_left_s, 0.0f32),
+                    delay_right_s: pe_math.f32_max(delay_right_s, 0.0f32),
+                    feedback: pe_math.f32_clamp(feedback, 0.0f32, 0.98f32),
+                    damping_hz: pe_math.f32_clamp(damping_hz, 200.0f32, 20_000.0f32),
+                    mix: pe_math.f32_clamp(mix, 0.0f32, 1.0f32),
+                    ping_pong,
+                    in_l: lookup_in(ni, "in_l"),
+                    in_r: lookup_in(ni, "in_r"),
+                    in_delay_l: lookup_in(ni, "delay_l"),
+                    in_delay_r: lookup_in(ni, "delay_r"),
+                    in_feedback: lookup_in(ni, "feedback"),
+                    in_mix: lookup_in(ni, "mix"),
+                    out_l: lookup_out(ni, "out_l"),
+                    out_r: lookup_out(ni, "out_r"),
+                })
+            }
+            .Mixer { input_count, gains, pans, master_gain } => {
+                let in_audio: [u32; 8] = [METASOUND_NO_WIRE; 8]
+                let in_gain: [u32; 8] = [METASOUND_NO_WIRE; 8]
+                let in_pan: [u32; 8] = [METASOUND_NO_WIRE; 8]
+                for ci in 0u64..input_count.to_u64() {
+                    in_audio[ci] = lookup_in(ni, "in${ci}")
+                    in_gain[ci] = lookup_in(ni, "gain${ci}")
+                    in_pan[ci] = lookup_in(ni, "pan${ci}")
+                }
+                plan.push(.Mixer {
+                    input_count, gains, pans, master_gain,
+                    in_audio, in_gain, in_pan,
+                    in_master_gain: lookup_in(ni, "master_gain"),
+                    out_l: lookup_out(ni, "out_l"),
+                    out_r: lookup_out(ni, "out_r"),
+                    out_mono: lookup_out(ni, "out_mono"),
+                })
+            }
+            .WaveShaper { mode, drive, out_gain, mix } => {
+                plan.push(.WaveShaper {
+                    mode,
+                    drive: pe_math.f32_clamp(drive, 0.1f32, 50.0f32),
+                    out_gain,
+                    mix: pe_math.f32_clamp(mix, 0.0f32, 1.0f32),
+                    in_audio: lookup_in(ni, "in"),
+                    in_drive: lookup_in(ni, "drive"),
+                    in_mix: lookup_in(ni, "mix"),
+                    out_audio: lookup_out(ni, "out"),
+                })
+            }
+            .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output } => {
+                plan.push(.MathOp {
+                    op, a, b, in_min, in_max, out_min, out_max, clamp_output,
+                    in_a: lookup_in(ni, "a"),
+                    in_b: lookup_in(ni, "b"),
+                    in_a_audio: lookup_in(ni, "a_audio"),
+                    in_b_audio: lookup_in(ni, "b_audio"),
+                    out_float: lookup_out(ni, "out"),
+                    out_audio: lookup_out(ni, "out_audio"),
+                })
+            }
+            .MidiToFreq { midi_note, tuning_a4_hz } => {
+                plan.push(.MidiToFreq {
+                    midi_note,
+                    tuning_a4_hz: pe_math.f32_clamp(tuning_a4_hz, 200.0f32, 880.0f32),
+                    in_midi: lookup_in(ni, "midi"),
+                    in_midi_int: lookup_in(ni, "midi_int"),
+                    out_freq: lookup_out(ni, "freq"),
+                })
+            }
+            .AudioOut { gain, soft_limit } => {
+                out_l_wire = lookup_in(ni, "in_l")
+                out_r_wire = lookup_in(ni, "in_r")
+                out_gain = gain
+                out_soft_limit = soft_limit
+                plan.push(.AudioOut { gain, soft_limit, in_l: out_l_wire, in_r: out_r_wire })
+            }
+        }
+    }
+
+    let bs = g.block_size
+    .Ok(CompiledMetaSound {
+        sample_rate: g.sample_rate,
+        block_size: bs,
+        sample_clock: 0u64,
+        blocks_rendered: 0u64,
+        topo_names: move topo_names,
+        plan: move plan,
+        params: move param_slots,
+        num_audio_wires: wires.audio,
+        num_float_wires: wires.float_w,
+        num_int_wires: wires.int_w,
+        num_bool_wires: wires.bool_w,
+        num_time_wires: wires.time_w,
+        num_trigger_wires: wires.trigger_w,
+        audio_bufs: Vec.filled<f32>(wires.audio.to_u64() * bs, 0.0f32),
+        float_bufs: Vec.filled<f32>(wires.float_w.to_u64() * bs, 0.0f32),
+        int_bufs: Vec.filled<i32>(wires.int_w.to_u64() * bs, 0i32),
+        bool_bufs: Vec.filled<u8>(wires.bool_w.to_u64() * bs, 0u8),
+        time_bufs: Vec.filled<f32>(wires.time_w.to_u64() * bs, 0.0f32),
+        trigger_bufs: Vec.filled<u8>(wires.trigger_w.to_u64() * bs, 0u8),
+        clock_rts: move clock_rts,
+        counter_rts: move counter_rts,
+        prob_rts: move prob_rts,
+        trig_delay_rts: move trig_delay_rts,
+        osc_rts: move osc_rts,
+        adsr_rts: move adsr_rts,
+        svf_rts: move svf_rts,
+        delay_rts: move delay_rts,
+        out_l_wire,
+        out_r_wire,
+        out_gain,
+        out_soft_limit,
+    })
+}
+
+// ============================================================================
+// Live Parameter Updates (Strictly Zero Heap Allocations)
+// ============================================================================
+
+@deterministic
+pub fn CompiledMetaSound.node_count(m: CompiledMetaSound) -> u64 { m.plan.len() }
+
+@deterministic
+pub fn CompiledMetaSound.param_count(m: CompiledMetaSound) -> u64 { m.params.len() }
+
+@deterministic
+pub fn CompiledMetaSound.clock_step_count(m: CompiledMetaSound, clock_idx: u64) -> u64 {
+    if clock_idx < m.clock_rts.len() { m.clock_rts[clock_idx].step_count } else { 0u64 }
+}
+
+@deterministic
+pub fn CompiledMetaSound.counter_value(m: CompiledMetaSound, counter_idx: u64) -> i32 {
+    if counter_idx < m.counter_rts.len() { m.counter_rts[counter_idx].value } else { 0i32 }
+}
+
+@deterministic
+pub fn CompiledMetaSound.counter_triggers_seen(m: CompiledMetaSound, counter_idx: u64) -> u64 {
+    if counter_idx < m.counter_rts.len() { m.counter_rts[counter_idx].triggers_seen } else { 0u64 }
+}
+
+@deterministic
+pub fn CompiledMetaSound.set_float(mut m: CompiledMetaSound, name: str, value: f32) -> bool {
+    if !std.f32.is_finite(value) { return false }
+    for i in 0u64..m.params.len() {
+        if m.params[i].name == name && m.params[i].port_type is .Float {
+            m.params[i].float_val = value
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn CompiledMetaSound.set_int(mut m: CompiledMetaSound, name: str, value: i32) -> bool {
+    for i in 0u64..m.params.len() {
+        if m.params[i].name == name && m.params[i].port_type is .Int {
+            m.params[i].int_val = value
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn CompiledMetaSound.set_bool(mut m: CompiledMetaSound, name: str, value: bool) -> bool {
+    for i in 0u64..m.params.len() {
+        if m.params[i].name == name && m.params[i].port_type is .Bool {
+            m.params[i].bool_val = value
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn CompiledMetaSound.set_time(mut m: CompiledMetaSound, name: str, seconds: f32) -> bool {
+    if !std.f32.is_finite(seconds) || seconds < 0.0f32 { return false }
+    for i in 0u64..m.params.len() {
+        if m.params[i].name == name && m.params[i].port_type is .Time {
+            m.params[i].time_val = seconds
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn CompiledMetaSound.send_trigger(mut m: CompiledMetaSound, name: str, sample_offset: u32) -> bool {
+    let clamped_off = if sample_offset.to_u64() >= m.block_size { (m.block_size - 1u64).to_u32() } else { sample_offset }
+    for i in 0u64..m.params.len() {
+        if m.params[i].name == name && m.params[i].port_type is .Trigger {
+            m.params[i].pending_trigger = true
+            m.params[i].pending_trigger_offset = clamped_off
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Pure Deterministic DSP Helpers (Zero Allocations)
+// ============================================================================
+
+@deterministic @overflow(wrap) @inline
+priv fn ms_rng_next_u32(mut state: u32) -> u32 {
+    let x = state
+    if x == 0u32 { x = 0x9e37_79b9u32 }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    state = x
+    x
+}
+
+@deterministic @inline
+priv fn ms_rng_unit_f32(mut state: u32) -> f32 {
+    let u = ms_rng_next_u32(mut state)
+    (u >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline
+priv fn ms_poly_blep(t: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return 0.0 }
+    if t < dt {
+        let x = t / dt
+        return x + x - x * x - 1.0
+    }
+    if t > 1.0 - dt {
+        let x = (t - 1.0) / dt
+        return x * x + x + x + 1.0
+    }
+    0.0
+}
+
+@deterministic @inline
+priv fn ms_fast_tanh(x: f64) -> f64 {
+    if x >= 10.0 { return 1.0 }
+    if x <= -10.0 { return -1.0 }
+    let e2 = pe_math.libm_exp(2.0 * x)
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
+@deterministic @inline
+priv fn ms_clock_step_len(sample_rate: f64, bpm: f32, subdivision: u32, swing: f32, step_idx: u64) -> f64 {
+    let cbpm = pe_math.f64_clamp(bpm.to_f64(), 10.0, 600.0)
+    let sub = if subdivision == 0u32 { 1.0 } else { subdivision.to_f64() }
+    let base = (sample_rate * 60.0) / (cbpm * sub)
+    let sw = pe_math.f64_clamp(swing.to_f64(), 0.0, 0.75)
+    let mult = if (step_idx & 1u64) == 0u64 { 1.0 + sw } else { 1.0 - sw }
+    pe_math.f64_max(1.0, base * mult)
+}
+
+@deterministic @inline
+priv fn ms_eval_math_scalar(op: MetaSoundMathKind, a: f32, b: f32, in_min: f32, in_max: f32, out_min: f32, out_max: f32, clamp_output: bool) -> f32 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => if std.f32.abs(b) > 1.0e-9f32 { a / b } else { 0.0f32 }
+        .MapRange => {
+            let span = in_max - in_min
+            let t = if std.f32.abs(span) > 1.0e-9f32 { (a - in_min) / span } else { 0.0f32 }
+            let y = out_min + (out_max - out_min) * t
+            if clamp_output {
+                let lo = if out_min < out_max { out_min } else { out_max }
+                let hi = if out_min > out_max { out_min } else { out_max }
+                pe_math.f32_clamp(y, lo, hi)
+            } else {
+                y
+            }
+        }
+        .Clamp => {
+            let lo = if in_min < in_max { in_min } else { in_max }
+            let hi = if in_min > in_max { in_min } else { in_max }
+            pe_math.f32_clamp(a, lo, hi)
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Allocation Block Execution (`render_block` / `render_interleaved`)
+// ============================================================================
+
+/// Internal zero-allocation DAG evaluator for `n` samples (`n <= m.block_size`).
+@deterministic
+priv fn CompiledMetaSound.execute_plan_n(mut m: CompiledMetaSound, n: u64) {
+    let bs = m.block_size
+    let sr = m.sample_rate
+    let block_start_sample = m.sample_clock
+
+    // 1. Materialize live graph parameters into their pre-allocated wire buffers
+    for pi in 0u64..m.params.len() {
+        let w = m.params[pi].wire_slot.to_u64()
+        let base = w * bs
+        match m.params[pi].port_type {
+            .Float => {
+                let v = m.params[pi].float_val
+                for s in 0u64..n { m.float_bufs[base + s] = v }
+            }
+            .Int => {
+                let v = m.params[pi].int_val
+                for s in 0u64..n { m.int_bufs[base + s] = v }
+            }
+            .Bool => {
+                let v: u8 = if m.params[pi].bool_val { 1u8 } else { 0u8 }
+                for s in 0u64..n { m.bool_bufs[base + s] = v }
+            }
+            .Time => {
+                let v = m.params[pi].time_val
+                for s in 0u64..n { m.time_bufs[base + s] = v }
+            }
+            .Trigger => {
+                for s in 0u64..n { m.trigger_bufs[base + s] = 0u8 }
+                if m.params[pi].pending_trigger {
+                    let off = m.params[pi].pending_trigger_offset.to_u64()
+                    if off < n { m.trigger_bufs[base + off] = 1u8 }
+                    m.params[pi].pending_trigger = false
+                }
+            }
+            .Audio => {}
+        }
+    }
+
+    // 2. Execute flat topological plan in order (0 heap allocations)
+    for op_i in 0u64..m.plan.len() {
+        match m.plan[op_i] {
+            .TriggerRepeat {
+                rt_idx, bpm, subdivision, beats_per_bar, swing, enabled, fire_on_start,
+                in_enable, in_reset, in_bpm, out_trig, out_beat, out_bar, out_step, out_phase,
+            } => {
+                let ri = rt_idx.to_u64()
+                let sub_u64 = if subdivision == 0u32 { 1u64 } else { subdivision.to_u64() }
+                let bpb_u64 = if beats_per_bar == 0u32 { 4u64 } else { beats_per_bar.to_u64() }
+                for s in 0u64..n {
+                    let en = if in_enable != METASOUND_NO_WIRE { m.bool_bufs[in_enable.to_u64() * bs + s] != 0u8 } else { enabled }
+                    let rst = if in_reset != METASOUND_NO_WIRE { m.trigger_bufs[in_reset.to_u64() * bs + s] != 0u8 } else { false }
+                    let cur_bpm = if in_bpm != METASOUND_NO_WIRE { m.float_bufs[in_bpm.to_u64() * bs + s] } else { bpm }
+                    if rst {
+                        m.clock_rts[ri].step_count = 0u64
+                        m.clock_rts[ri].samples_until_next = 0.0
+                        m.clock_rts[ri].cur_step_len = ms_clock_step_len(sr, cur_bpm, subdivision, swing, 0u64)
+                        m.clock_rts[ri].started = false
+                    }
+                    let fired: u8 = 0u8
+                    if en {
+                        if !m.clock_rts[ri].started {
+                            let slen = ms_clock_step_len(sr, cur_bpm, subdivision, swing, 0u64)
+                            m.clock_rts[ri].cur_step_len = slen
+                            m.clock_rts[ri].samples_until_next = slen
+                            m.clock_rts[ri].started = true
+                            if fire_on_start { fired = 1u8 }
+                        } else {
+                            m.clock_rts[ri].samples_until_next = m.clock_rts[ri].samples_until_next - 1.0
+                            if m.clock_rts[ri].samples_until_next <= 0.0 {
+                                fired = 1u8
+                                m.clock_rts[ri].step_count += 1u64
+                                let next_len = ms_clock_step_len(sr, cur_bpm, subdivision, swing, m.clock_rts[ri].step_count)
+                                m.clock_rts[ri].cur_step_len = next_len
+                                m.clock_rts[ri].samples_until_next = m.clock_rts[ri].samples_until_next + next_len
+                                if m.clock_rts[ri].samples_until_next < 0.0 {
+                                    m.clock_rts[ri].samples_until_next = 0.0
+                                }
+                            }
+                        }
+                    }
+                    let sc = m.clock_rts[ri].step_count
+                    let beat = sc / sub_u64
+                    let bar = beat / bpb_u64
+                    let ph = pe_math.f64_clamp(1.0 - (m.clock_rts[ri].samples_until_next / pe_math.f64_max(m.clock_rts[ri].cur_step_len, 1.0)), 0.0, 1.0).to_f32()
+                    if out_trig != METASOUND_NO_WIRE { m.trigger_bufs[out_trig.to_u64() * bs + s] = fired }
+                    if out_step != METASOUND_NO_WIRE { m.int_bufs[out_step.to_u64() * bs + s] = sc.to_i32() }
+                    if out_beat != METASOUND_NO_WIRE { m.int_bufs[out_beat.to_u64() * bs + s] = beat.to_i32() }
+                    if out_bar != METASOUND_NO_WIRE { m.int_bufs[out_bar.to_u64() * bs + s] = bar.to_i32() }
+                    if out_phase != METASOUND_NO_WIRE { m.float_bufs[out_phase.to_u64() * bs + s] = ph }
+                }
+            }
+
+            .TriggerCounter { rt_idx, start_value, step_size, reset_count, in_trig, in_reset, out_count, out_value, out_on_trig, out_on_reset } => {
+                let ri = rt_idx.to_u64()
+                for s in 0u64..n {
+                    let rst = if in_reset != METASOUND_NO_WIRE { m.trigger_bufs[in_reset.to_u64() * bs + s] != 0u8 } else { false }
+                    let tr = if in_trig != METASOUND_NO_WIRE { m.trigger_bufs[in_trig.to_u64() * bs + s] != 0u8 } else { false }
+                    let did_reset: u8 = 0u8
+                    let did_trig: u8 = 0u8
+                    if rst {
+                        m.counter_rts[ri].value = start_value
+                        m.counter_rts[ri].triggers_seen = 0u64
+                        did_reset = 1u8
+                    }
+                    if tr {
+                        did_trig = 1u8
+                        let idx_n = m.counter_rts[ri].triggers_seen
+                        if idx_n > 0u64 {
+                            if reset_count > 0i32 && ((idx_n % reset_count.to_u64()) == 0u64) {
+                                m.counter_rts[ri].value = start_value
+                                did_reset = 1u8
+                            } else {
+                                m.counter_rts[ri].value = m.counter_rts[ri].value + step_size
+                            }
+                        } else {
+                            m.counter_rts[ri].value = start_value
+                        }
+                        m.counter_rts[ri].triggers_seen = idx_n + 1u64
+                    }
+                    let cur_v = m.counter_rts[ri].value
+                    if out_count != METASOUND_NO_WIRE { m.int_bufs[out_count.to_u64() * bs + s] = cur_v }
+                    if out_value != METASOUND_NO_WIRE { m.float_bufs[out_value.to_u64() * bs + s] = cur_v.to_f32() }
+                    if out_on_trig != METASOUND_NO_WIRE { m.trigger_bufs[out_on_trig.to_u64() * bs + s] = did_trig }
+                    if out_on_reset != METASOUND_NO_WIRE { m.trigger_bufs[out_on_reset.to_u64() * bs + s] = did_reset }
+                }
+            }
+
+            .TriggerProbability { rt_idx, probability, in_trig, in_prob, out_heads, out_tails } => {
+                let ri = rt_idx.to_u64()
+                for s in 0u64..n {
+                    let tr = if in_trig != METASOUND_NO_WIRE { m.trigger_bufs[in_trig.to_u64() * bs + s] != 0u8 } else { false }
+                    let h: u8 = 0u8
+                    let t: u8 = 0u8
+                    if tr {
+                        let p = if in_prob != METASOUND_NO_WIRE { pe_math.f32_clamp(m.float_bufs[in_prob.to_u64() * bs + s], 0.0f32, 1.0f32) } else { probability }
+                        let st = m.prob_rts[ri].rng_state
+                        let r = ms_rng_unit_f32(mut st)
+                        m.prob_rts[ri].rng_state = st
+                        if r < p { h = 1u8 } else { t = 1u8 }
+                    }
+                    if out_heads != METASOUND_NO_WIRE { m.trigger_bufs[out_heads.to_u64() * bs + s] = h }
+                    if out_tails != METASOUND_NO_WIRE { m.trigger_bufs[out_tails.to_u64() * bs + s] = t }
+                }
+            }
+
+            .TriggerDelay { rt_idx, delay_s, in_trig, in_delay, in_reset, out_trig } => {
+                let ri = rt_idx.to_u64()
+                for s in 0u64..n {
+                    let now_s = block_start_sample + s
+                    let rst = if in_reset != METASOUND_NO_WIRE { m.trigger_bufs[in_reset.to_u64() * bs + s] != 0u8 } else { false }
+                    if rst {
+                        m.trig_delay_rts[ri].head = 0u64
+                        m.trig_delay_rts[ri].count = 0u64
+                    }
+                    let tr = if in_trig != METASOUND_NO_WIRE { m.trigger_bufs[in_trig.to_u64() * bs + s] != 0u8 } else { false }
+                    let fired: u8 = 0u8
+                    if tr {
+                        let ds = if in_delay != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_delay.to_u64() * bs + s], 0.0f32) } else { delay_s }
+                        let d_samples = std.f64.round(ds.to_f64() * sr).to_u64()
+                        if d_samples == 0u64 {
+                            fired = 1u8
+                        } else if m.trig_delay_rts[ri].count < METASOUND_MAX_TRIG_DELAY_PENDING {
+                            let tail = (m.trig_delay_rts[ri].head + m.trig_delay_rts[ri].count) % METASOUND_MAX_TRIG_DELAY_PENDING
+                            m.trig_delay_rts[ri].due_samples[tail] = now_s + d_samples
+                            m.trig_delay_rts[ri].count += 1u64
+                        }
+                    }
+                    // Pop all pending triggers due at or before `now_s`
+                    while m.trig_delay_rts[ri].count > 0u64 {
+                        let h = m.trig_delay_rts[ri].head
+                        if m.trig_delay_rts[ri].due_samples[h] <= now_s {
+                            fired = 1u8
+                            m.trig_delay_rts[ri].head = (h + 1u64) % METASOUND_MAX_TRIG_DELAY_PENDING
+                            m.trig_delay_rts[ri].count -= 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if out_trig != METASOUND_NO_WIRE { m.trigger_bufs[out_trig.to_u64() * bs + s] = fired }
+                }
+            }
+
+            .WaveOsc { rt_idx, wave, freq_hz, pulse_width, gain, in_freq, in_fm, in_sync, in_gain, in_pw, out_audio } => {
+                let ri = rt_idx.to_u64()
+                let inv_sr = 1.0 / sr
+                for s in 0u64..n {
+                    if in_sync != METASOUND_NO_WIRE && m.trigger_bufs[in_sync.to_u64() * bs + s] != 0u8 {
+                        m.osc_rts[ri].phase = 0.0
+                        m.osc_rts[ri].tri_state = 0.0
+                    }
+                    let f_base = if in_freq != METASOUND_NO_WIRE { m.float_bufs[in_freq.to_u64() * bs + s] } else { freq_hz }
+                    let fm = if in_fm != METASOUND_NO_WIRE { m.audio_bufs[in_fm.to_u64() * bs + s] } else { 0.0f32 }
+                    let f_eff = pe_math.f64_clamp((f_base + fm).to_f64(), 0.0, sr * 0.48)
+                    let dt = f_eff * inv_sr
+                    let g_eff = if in_gain != METASOUND_NO_WIRE { m.float_bufs[in_gain.to_u64() * bs + s] } else { gain }
+                    let pw = if in_pw != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_pw.to_u64() * bs + s].to_f64(), 0.05, 0.95) } else { pulse_width.to_f64() }
+
+                    let p = m.osc_rts[ri].phase
+                    let raw: f64 = match wave {
+                        .Sine => {
+                            let (sv, _) = pe_math.libm_sin_cos(pe_math.TAU_F64 * p)
+                            sv
+                        }
+                        .Saw => 2.0 * p - 1.0
+                        .Square => if p < pw { 1.0 } else { -1.0 }
+                        .Triangle => 1.0 - 4.0 * std.f64.abs(p - 0.5)
+                        .PolyBlepSaw => (2.0 * p - 1.0) - ms_poly_blep(p, dt)
+                        .PolyBlepSquare => {
+                            let sq = if p < pw { 1.0 } else { -1.0 }
+                            let p2 = p - pw
+                            let p2w = if p2 < 0.0 { p2 + 1.0 } else { p2 }
+                            sq + ms_poly_blep(p, dt) - ms_poly_blep(p2w, dt)
+                        }
+                        .PolyBlepTriangle => {
+                            let sq = if p < 0.5 { 1.0 } else { -1.0 }
+                            let p2 = p - 0.5
+                            let p2w = if p2 < 0.0 { p2 + 1.0 } else { p2 }
+                            let bl_sq = sq + ms_poly_blep(p, dt) - ms_poly_blep(p2w, dt)
+                            let leak = 1.0 - pe_math.f64_min(0.01, dt * 0.1)
+                            let ts = pe_math.f64_clamp(m.osc_rts[ri].tri_state * leak + 4.0 * dt * bl_sq, -1.2, 1.2)
+                            m.osc_rts[ri].tri_state = ts
+                            pe_math.f64_clamp(ts, -1.0, 1.0)
+                        }
+                        .WhiteNoise => {
+                            let st = m.osc_rts[ri].rng_state
+                            let u = ms_rng_unit_f32(mut st).to_f64() * 2.0 - 1.0
+                            m.osc_rts[ri].rng_state = st
+                            u
+                        }
+                        .PinkNoise => {
+                            let st = m.osc_rts[ri].rng_state
+                            let white = ms_rng_unit_f32(mut st).to_f64() * 2.0 - 1.0
+                            m.osc_rts[ri].rng_state = st
+                            let b0 = 0.99886 * m.osc_rts[ri].pink_b0 + white * 0.0555179
+                            let b1 = 0.99332 * m.osc_rts[ri].pink_b1 + white * 0.0750759
+                            let b2 = 0.96900 * m.osc_rts[ri].pink_b2 + white * 0.1538520
+                            let b3 = 0.86650 * m.osc_rts[ri].pink_b3 + white * 0.3104856
+                            let b4 = 0.55000 * m.osc_rts[ri].pink_b4 + white * 0.5329522
+                            let b5 = -0.7616 * m.osc_rts[ri].pink_b5 - white * 0.0168980
+                            let pink = (b0 + b1 + b2 + b3 + b4 + b5 + m.osc_rts[ri].pink_b6 + white * 0.5362) * 0.11
+                            let b6 = white * 0.115926
+                            m.osc_rts[ri].pink_b0 = b0
+                            m.osc_rts[ri].pink_b1 = b1
+                            m.osc_rts[ri].pink_b2 = b2
+                            m.osc_rts[ri].pink_b3 = b3
+                            m.osc_rts[ri].pink_b4 = b4
+                            m.osc_rts[ri].pink_b5 = b5
+                            m.osc_rts[ri].pink_b6 = b6
+                            pe_math.f64_clamp(pink, -1.0, 1.0)
+                        }
+                    }
+
+                    let np = p + dt
+                    m.osc_rts[ri].phase = np - std.f64.floor(np)
+                    if out_audio != METASOUND_NO_WIRE {
+                        m.audio_bufs[out_audio.to_u64() * bs + s] = (raw * g_eff.to_f64()).to_f32()
+                    }
+                }
+            }
+
+            .AdsrEnvelope {
+                rt_idx, attack_s, decay_s, sustain, release_s, curve, auto_release_s,
+                in_trigger, in_release, in_audio, in_gate, in_attack, in_decay, in_sustain, in_release_time,
+                out_audio, out_env, out_done,
+            } => {
+                let ri = rt_idx.to_u64()
+                for s in 0u64..n {
+                    let atk_s = if in_attack != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_attack.to_u64() * bs + s], 0.0f32) } else { attack_s }
+                    let dec_s = if in_decay != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_decay.to_u64() * bs + s], 0.0f32) } else { decay_s }
+                    let sus_l = if in_sustain != METASOUND_NO_WIRE { pe_math.f32_clamp(m.float_bufs[in_sustain.to_u64() * bs + s], 0.0f32, 1.0f32).to_f64() } else { sustain.to_f64() }
+                    let rel_s = if in_release_time != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_release_time.to_u64() * bs + s], 0.0f32) } else { release_s }
+
+                    let atk_n = std.f64.round(atk_s.to_f64() * sr).to_u64()
+                    let dec_n = std.f64.round(dec_s.to_f64() * sr).to_u64()
+                    let rel_n = std.f64.round(rel_s.to_f64() * sr).to_u64()
+
+                    let trig = if in_trigger != METASOUND_NO_WIRE { m.trigger_bufs[in_trigger.to_u64() * bs + s] != 0u8 } else { false }
+                    let rel_tr = if in_release != METASOUND_NO_WIRE { m.trigger_bufs[in_release.to_u64() * bs + s] != 0u8 } else { false }
+
+                    if in_gate != METASOUND_NO_WIRE {
+                        let g_now = m.bool_bufs[in_gate.to_u64() * bs + s] != 0u8
+                        if g_now && !m.adsr_rts[ri].prev_gate { trig = true }
+                        if !g_now && m.adsr_rts[ri].prev_gate { rel_tr = true }
+                        m.adsr_rts[ri].prev_gate = g_now
+                    }
+
+                    let done_pulse: u8 = 0u8
+                    if trig {
+                        m.adsr_rts[ri].start_level = m.adsr_rts[ri].level
+                        m.adsr_rts[ri].stage_elapsed = 0u64
+                        m.adsr_rts[ri].hold_remaining = if auto_release_s > 0.0f32 {
+                            std.f64.round(auto_release_s.to_f64() * sr).to_u64()
+                        } else {
+                            0u64
+                        }
+                        if atk_n == 0u64 {
+                            m.adsr_rts[ri].level = 1.0
+                            m.adsr_rts[ri].start_level = 1.0
+                            if dec_n > 0u64 { m.adsr_rts[ri].stage = .Decay } else { m.adsr_rts[ri].stage = .Sustain; m.adsr_rts[ri].level = sus_l }
+                        } else {
+                            m.adsr_rts[ri].stage = .Attack
+                        }
+                    } else if rel_tr && !(m.adsr_rts[ri].stage is .Idle) {
+                        m.adsr_rts[ri].start_level = m.adsr_rts[ri].level
+                        m.adsr_rts[ri].stage_elapsed = 0u64
+                        if rel_n == 0u64 {
+                            m.adsr_rts[ri].level = 0.0
+                            m.adsr_rts[ri].stage = .Idle
+                            done_pulse = 1u8
+                        } else {
+                            m.adsr_rts[ri].stage = .Release
+                        }
+                    }
+
+                    // Advance envelope by 1 sample
+                    match m.adsr_rts[ri].stage {
+                        .Idle => { m.adsr_rts[ri].level = 0.0 }
+                        .Attack => {
+                            m.adsr_rts[ri].stage_elapsed += 1u64
+                            if m.adsr_rts[ri].stage_elapsed >= atk_n {
+                                m.adsr_rts[ri].level = 1.0
+                                m.adsr_rts[ri].start_level = 1.0
+                                m.adsr_rts[ri].stage_elapsed = 0u64
+                                if dec_n > 0u64 { m.adsr_rts[ri].stage = .Decay } else { m.adsr_rts[ri].stage = .Sustain; m.adsr_rts[ri].level = sus_l }
+                            } else {
+                                let t = m.adsr_rts[ri].stage_elapsed.to_f64() / atk_n.to_f64()
+                                let shaped = match curve {
+                                    .Linear => t
+                                    .Exponential => (1.0 - pe_math.libm_exp(-4.5 * t)) / (1.0 - pe_math.libm_exp(-4.5))
+                                }
+                                m.adsr_rts[ri].level = m.adsr_rts[ri].start_level + (1.0 - m.adsr_rts[ri].start_level) * shaped
+                            }
+                        }
+                        .Decay => {
+                            m.adsr_rts[ri].stage_elapsed += 1u64
+                            if m.adsr_rts[ri].stage_elapsed >= dec_n {
+                                m.adsr_rts[ri].level = sus_l
+                                m.adsr_rts[ri].stage_elapsed = 0u64
+                                m.adsr_rts[ri].stage = .Sustain
+                            } else {
+                                let t = m.adsr_rts[ri].stage_elapsed.to_f64() / dec_n.to_f64()
+                                let shaped = match curve {
+                                    .Linear => t
+                                    .Exponential => (1.0 - pe_math.libm_exp(-5.0 * t)) / (1.0 - pe_math.libm_exp(-5.0))
+                                }
+                                m.adsr_rts[ri].level = 1.0 + (sus_l - 1.0) * shaped
+                            }
+                        }
+                        .Sustain => {
+                            m.adsr_rts[ri].level = sus_l
+                            if auto_release_s > 0.0f32 {
+                                if m.adsr_rts[ri].hold_remaining == 0u64 {
+                                    m.adsr_rts[ri].start_level = m.adsr_rts[ri].level
+                                    m.adsr_rts[ri].stage_elapsed = 0u64
+                                    if rel_n == 0u64 {
+                                        m.adsr_rts[ri].level = 0.0
+                                        m.adsr_rts[ri].stage = .Idle
+                                        done_pulse = 1u8
+                                    } else {
+                                        m.adsr_rts[ri].stage = .Release
+                                    }
+                                } else {
+                                    m.adsr_rts[ri].hold_remaining -= 1u64
+                                }
+                            }
+                        }
+                        .Release => {
+                            m.adsr_rts[ri].stage_elapsed += 1u64
+                            if m.adsr_rts[ri].stage_elapsed >= rel_n {
+                                m.adsr_rts[ri].level = 0.0
+                                m.adsr_rts[ri].stage = .Idle
+                                done_pulse = 1u8
+                            } else {
+                                let t = m.adsr_rts[ri].stage_elapsed.to_f64() / rel_n.to_f64()
+                                let shaped = match curve {
+                                    .Linear => 1.0 - t
+                                    .Exponential => {
+                                        let e5 = pe_math.libm_exp(-5.0)
+                                        (pe_math.libm_exp(-5.0 * t) - e5) / (1.0 - e5)
+                                    }
+                                }
+                                m.adsr_rts[ri].level = m.adsr_rts[ri].start_level * shaped
+                            }
+                        }
+                    }
+
+                    let env_f32 = pe_math.f64_clamp(m.adsr_rts[ri].level, 0.0, 1.0).to_f32()
+                    if out_env != METASOUND_NO_WIRE { m.float_bufs[out_env.to_u64() * bs + s] = env_f32 }
+                    if out_done != METASOUND_NO_WIRE { m.trigger_bufs[out_done.to_u64() * bs + s] = done_pulse }
+                    if out_audio != METASOUND_NO_WIRE {
+                        let sig = if in_audio != METASOUND_NO_WIRE { m.audio_bufs[in_audio.to_u64() * bs + s] * env_f32 } else { env_f32 }
+                        m.audio_bufs[out_audio.to_u64() * bs + s] = sig
+                    }
+                }
+            }
+
+            .StateVariableFilter {
+                rt_idx, mode, cutoff_hz, q, cutoff_mod_hz,
+                in_audio, in_cutoff, in_cutoff_mod, in_q, in_q_mod,
+                out_main, out_lp, out_hp, out_bp, out_notch,
+            } => {
+                let ri = rt_idx.to_u64()
+                let max_fc = sr * 0.45
+                for s in 0u64..n {
+                    let v0 = if in_audio != METASOUND_NO_WIRE { m.audio_bufs[in_audio.to_u64() * bs + s].to_f64() } else { 0.0 }
+                    let fc_base = if in_cutoff != METASOUND_NO_WIRE { m.float_bufs[in_cutoff.to_u64() * bs + s].to_f64() } else { cutoff_hz.to_f64() }
+                    let fc_mod = if in_cutoff_mod != METASOUND_NO_WIRE { m.audio_bufs[in_cutoff_mod.to_u64() * bs + s].to_f64() * cutoff_mod_hz.to_f64() } else { 0.0 }
+                    let fc = pe_math.f64_clamp(fc_base + fc_mod, 15.0, max_fc)
+                    let q_base = if in_q != METASOUND_NO_WIRE { m.float_bufs[in_q.to_u64() * bs + s].to_f64() } else { q.to_f64() }
+                    let q_mod = if in_q_mod != METASOUND_NO_WIRE { m.audio_bufs[in_q_mod.to_u64() * bs + s].to_f64() } else { 0.0 }
+                    let qv = pe_math.f64_clamp(q_base + q_mod, 0.5, 25.0)
+
+                    // Cytomic ZDF Topology-Preserving Transform SVF
+                    let g = pe_math.libm_tan(pe_math.PI_F64 * fc / sr)
+                    let k = 1.0 / qv
+                    let a1 = 1.0 / (1.0 + g * (g + k))
+                    let a2 = g * a1
+                    let a3 = g * a2
+                    let ic1 = m.svf_rts[ri].ic1eq
+                    let ic2 = m.svf_rts[ri].ic2eq
+                    let v3 = v0 - ic2
+                    let v1 = a1 * ic1 + a2 * v3
+                    let v2 = ic2 + a2 * ic1 + a3 * v3
+                    m.svf_rts[ri].ic1eq = 2.0 * v1 - ic1
+                    m.svf_rts[ri].ic2eq = 2.0 * v2 - ic2
+
+                    let lp = v2
+                    let bp = v1
+                    let hp = v0 - k * v1 - v2
+                    let notch = hp + lp
+                    let main = match mode {
+                        .LowPass => lp
+                        .HighPass => hp
+                        .BandPass => bp
+                        .Notch => notch
+                    }
+                    if out_main != METASOUND_NO_WIRE { m.audio_bufs[out_main.to_u64() * bs + s] = main.to_f32() }
+                    if out_lp != METASOUND_NO_WIRE { m.audio_bufs[out_lp.to_u64() * bs + s] = lp.to_f32() }
+                    if out_hp != METASOUND_NO_WIRE { m.audio_bufs[out_hp.to_u64() * bs + s] = hp.to_f32() }
+                    if out_bp != METASOUND_NO_WIRE { m.audio_bufs[out_bp.to_u64() * bs + s] = bp.to_f32() }
+                    if out_notch != METASOUND_NO_WIRE { m.audio_bufs[out_notch.to_u64() * bs + s] = notch.to_f32() }
+                }
+            }
+
+            .StereoDelay {
+                rt_idx, delay_left_s, delay_right_s, feedback, damping_hz, mix, ping_pong,
+                in_l, in_r, in_delay_l, in_delay_r, in_feedback, in_mix, out_l, out_r,
+            } => {
+                let ri = rt_idx.to_u64()
+                let buf_len = m.delay_rts[ri].buf_l.len()
+                let max_d = (buf_len - 2u64).to_f64()
+                let damp_a = 1.0 - pe_math.libm_exp(-pe_math.TAU_F64 * pe_math.f64_clamp(damping_hz.to_f64(), 200.0, sr * 0.45) / sr)
+                for s in 0u64..n {
+                    let dry_l = if in_l != METASOUND_NO_WIRE { m.audio_bufs[in_l.to_u64() * bs + s].to_f64() } else { 0.0 }
+                    let dry_r = if in_r != METASOUND_NO_WIRE { m.audio_bufs[in_r.to_u64() * bs + s].to_f64() } else { dry_l }
+                    let dl_s = if in_delay_l != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_delay_l.to_u64() * bs + s], 0.0f32).to_f64() } else { delay_left_s.to_f64() }
+                    let dr_s = if in_delay_r != METASOUND_NO_WIRE { pe_math.f32_max(m.time_bufs[in_delay_r.to_u64() * bs + s], 0.0f32).to_f64() } else { delay_right_s.to_f64() }
+                    let fb = if in_feedback != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_feedback.to_u64() * bs + s].to_f64(), 0.0, 0.98) } else { feedback.to_f64() }
+                    let mx = if in_mix != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_mix.to_u64() * bs + s].to_f64(), 0.0, 1.0) } else { mix.to_f64() }
+
+                    let dl_samp = pe_math.f64_clamp(dl_s * sr, 1.0, max_d)
+                    let dr_samp = pe_math.f64_clamp(dr_s * sr, 1.0, max_d)
+                    let wp = m.delay_rts[ri].write_pos
+
+                    // Linearly interpolated fractional delay tap L
+                    let il = std.f64.floor(dl_samp).to_u64()
+                    let fl = dl_samp - il.to_f64()
+                    let r0l = (wp + buf_len - (il % buf_len)) % buf_len
+                    let r1l = (wp + buf_len - ((il + 1u64) % buf_len)) % buf_len
+                    let tap_l = m.delay_rts[ri].buf_l[r0l].to_f64() * (1.0 - fl) + m.delay_rts[ri].buf_l[r1l].to_f64() * fl
+
+                    // Linearly interpolated fractional delay tap R
+                    let ir = std.f64.floor(dr_samp).to_u64()
+                    let fr = dr_samp - ir.to_f64()
+                    let r0r = (wp + buf_len - (ir % buf_len)) % buf_len
+                    let r1r = (wp + buf_len - ((ir + 1u64) % buf_len)) % buf_len
+                    let tap_r = m.delay_rts[ri].buf_r[r0r].to_f64() * (1.0 - fr) + m.delay_rts[ri].buf_r[r1r].to_f64() * fr
+
+                    // One-pole lowpass damping inside feedback loop
+                    let damp_l = m.delay_rts[ri].damp_l + damp_a * (tap_l - m.delay_rts[ri].damp_l)
+                    let damp_r = m.delay_rts[ri].damp_r + damp_a * (tap_r - m.delay_rts[ri].damp_r)
+                    m.delay_rts[ri].damp_l = damp_l
+                    m.delay_rts[ri].damp_r = damp_r
+
+                    let wr_l = if ping_pong { dry_l + damp_r * fb } else { dry_l + damp_l * fb }
+                    let wr_r = if ping_pong { dry_r + damp_l * fb } else { dry_r + damp_r * fb }
+                    m.delay_rts[ri].buf_l[wp] = wr_l.to_f32()
+                    m.delay_rts[ri].buf_r[wp] = wr_r.to_f32()
+                    m.delay_rts[ri].write_pos = (wp + 1u64) % buf_len
+
+                    let yl = dry_l * (1.0 - mx) + tap_l * mx
+                    let yr = dry_r * (1.0 - mx) + tap_r * mx
+                    if out_l != METASOUND_NO_WIRE { m.audio_bufs[out_l.to_u64() * bs + s] = yl.to_f32() }
+                    if out_r != METASOUND_NO_WIRE { m.audio_bufs[out_r.to_u64() * bs + s] = yr.to_f32() }
+                }
+            }
+
+            .Mixer { input_count, gains, pans, master_gain, in_audio, in_gain, in_pan, in_master_gain, out_l, out_r, out_mono } => {
+                let cnt = input_count.to_u64()
+                for s in 0u64..n {
+                    let sum_l: f64 = 0.0
+                    let sum_r: f64 = 0.0
+                    for ci in 0u64..cnt {
+                        let aw = in_audio[ci]
+                        if aw != METASOUND_NO_WIRE {
+                            let x = m.audio_bufs[aw.to_u64() * bs + s].to_f64()
+                            let g = if in_gain[ci] != METASOUND_NO_WIRE { m.float_bufs[in_gain[ci].to_u64() * bs + s].to_f64() } else { gains[ci].to_f64() }
+                            let p = if in_pan[ci] != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_pan[ci].to_u64() * bs + s].to_f64(), -1.0, 1.0) } else { pe_math.f64_clamp(pans[ci].to_f64(), -1.0, 1.0) }
+                            let angle = (p + 1.0) * (pe_math.PI_F64 * 0.25)
+                            let (sr_p, cl_p) = pe_math.libm_sin_cos(angle)
+                            let gx = x * g
+                            sum_l = sum_l + gx * cl_p
+                            sum_r = sum_r + gx * sr_p
+                        }
+                    }
+                    let mg = if in_master_gain != METASOUND_NO_WIRE { m.float_bufs[in_master_gain.to_u64() * bs + s].to_f64() } else { master_gain.to_f64() }
+                    let fl = (sum_l * mg).to_f32()
+                    let fr = (sum_r * mg).to_f32()
+                    if out_l != METASOUND_NO_WIRE { m.audio_bufs[out_l.to_u64() * bs + s] = fl }
+                    if out_r != METASOUND_NO_WIRE { m.audio_bufs[out_r.to_u64() * bs + s] = fr }
+                    if out_mono != METASOUND_NO_WIRE { m.audio_bufs[out_mono.to_u64() * bs + s] = (fl + fr) * 0.5f32 }
+                }
+            }
+
+            .WaveShaper { mode, drive, out_gain, mix, in_audio, in_drive, in_mix, out_audio } => {
+                if out_audio != METASOUND_NO_WIRE {
+                    let ob = out_audio.to_u64() * bs
+                    for s in 0u64..n {
+                        let dry = if in_audio != METASOUND_NO_WIRE { m.audio_bufs[in_audio.to_u64() * bs + s].to_f64() } else { 0.0 }
+                        let dr = if in_drive != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_drive.to_u64() * bs + s].to_f64(), 0.1, 50.0) } else { drive.to_f64() }
+                        let mx = if in_mix != METASOUND_NO_WIRE { pe_math.f64_clamp(m.float_bufs[in_mix.to_u64() * bs + s].to_f64(), 0.0, 1.0) } else { mix.to_f64() }
+                        let driven = dry * dr
+                        let wet = match mode {
+                            .Tanh => ms_fast_tanh(driven)
+                            .SoftClip => driven / (1.0 + std.f64.abs(driven))
+                            .CubicSoftClip => {
+                                let c = pe_math.f64_clamp(driven, -1.0, 1.0)
+                                1.5 * c - 0.5 * c * c * c
+                            }
+                        }
+                        let y = (dry * (1.0 - mx) + wet * mx) * out_gain.to_f64()
+                        m.audio_bufs[ob + s] = y.to_f32()
+                    }
+                }
+            }
+
+            .MathOp { op, a, b, in_min, in_max, out_min, out_max, clamp_output, in_a, in_b, in_a_audio, in_b_audio, out_float, out_audio } => {
+                for s in 0u64..n {
+                    if out_float != METASOUND_NO_WIRE {
+                        let va = if in_a != METASOUND_NO_WIRE { m.float_bufs[in_a.to_u64() * bs + s] } else { a }
+                        let vb = if in_b != METASOUND_NO_WIRE { m.float_bufs[in_b.to_u64() * bs + s] } else { b }
+                        m.float_bufs[out_float.to_u64() * bs + s] = ms_eval_math_scalar(op, va, vb, in_min, in_max, out_min, out_max, clamp_output)
+                    }
+                    if out_audio != METASOUND_NO_WIRE {
+                        let va = if in_a_audio != METASOUND_NO_WIRE { m.audio_bufs[in_a_audio.to_u64() * bs + s] }
+                            else if in_a != METASOUND_NO_WIRE { m.float_bufs[in_a.to_u64() * bs + s] }
+                            else { a }
+                        let vb = if in_b_audio != METASOUND_NO_WIRE { m.audio_bufs[in_b_audio.to_u64() * bs + s] }
+                            else if in_b != METASOUND_NO_WIRE { m.float_bufs[in_b.to_u64() * bs + s] }
+                            else { b }
+                        m.audio_bufs[out_audio.to_u64() * bs + s] = ms_eval_math_scalar(op, va, vb, in_min, in_max, out_min, out_max, clamp_output)
+                    }
+                }
+            }
+
+            .MidiToFreq { midi_note, tuning_a4_hz, in_midi, in_midi_int, out_freq } => {
+                if out_freq != METASOUND_NO_WIRE {
+                    let ob = out_freq.to_u64() * bs
+                    let a4 = tuning_a4_hz.to_f64()
+                    for s in 0u64..n {
+                        let note = if in_midi != METASOUND_NO_WIRE {
+                            m.float_bufs[in_midi.to_u64() * bs + s].to_f64()
+                        } else if in_midi_int != METASOUND_NO_WIRE {
+                            m.int_bufs[in_midi_int.to_u64() * bs + s].to_f64()
+                        } else {
+                            midi_note.to_f64()
+                        }
+                        let clamped_note = pe_math.f64_clamp(note, -24.0, 148.0)
+                        let hz = a4 * pe_math.libm_exp2((clamped_note - 69.0) / 12.0)
+                        m.float_bufs[ob + s] = hz.to_f32()
+                    }
+                }
+            }
+
+            .AudioOut { .. } => {}
+        }
+    }
+
+    m.sample_clock += n
+    m.blocks_rendered += 1u64
+}
+
+/// Renders up to `block_size` stereo samples into `out_left` and `out_right`.
+/// **Strictly 0 heap allocations in steady state.** Returns exact sample count written.
+@deterministic
+pub fn CompiledMetaSound.render_block(
+    mut m: CompiledMetaSound,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) -> u64 {
+    let cap_lr = if out_left.len() < out_right.len() { out_left.len() } else { out_right.len() }
+    let n = if cap_lr < m.block_size { cap_lr } else { m.block_size }
+    if n == 0u64 { return 0u64 }
+    m.execute_plan_n(n)
+    let bs = m.block_size
+    let g_out = m.out_gain.to_f64()
+    for s in 0u64..n {
+        let raw_l = if m.out_l_wire != METASOUND_NO_WIRE { m.audio_bufs[m.out_l_wire.to_u64() * bs + s].to_f64() } else { 0.0 }
+        let raw_r = if m.out_r_wire != METASOUND_NO_WIRE { m.audio_bufs[m.out_r_wire.to_u64() * bs + s].to_f64() } else { raw_l }
+        let sl = raw_l * g_out
+        let sr_v = raw_r * g_out
+        if m.out_soft_limit {
+            out_left[s] = ms_fast_tanh(sl).to_f32()
+            out_right[s] = ms_fast_tanh(sr_v).to_f32()
+        } else {
+            out_left[s] = sl.to_f32()
+            out_right[s] = sr_v.to_f32()
+        }
+    }
+    n
+}
+
+/// Renders one block into an interleaved stereo slice `[[f32; 2]]` with **0 heap allocations**
+/// at any `block_size`.
+@deterministic
+pub fn CompiledMetaSound.render_interleaved(mut m: CompiledMetaSound, mut out: [[f32; 2]]) -> u64 {
+    let n = if out.len() < m.block_size { out.len() } else { m.block_size }
+    if n == 0u64 { return 0u64 }
+    m.execute_plan_n(n)
+    let bs = m.block_size
+    let g_out = m.out_gain.to_f64()
+    for s in 0u64..n {
+        let raw_l = if m.out_l_wire != METASOUND_NO_WIRE { m.audio_bufs[m.out_l_wire.to_u64() * bs + s].to_f64() } else { 0.0 }
+        let raw_r = if m.out_r_wire != METASOUND_NO_WIRE { m.audio_bufs[m.out_r_wire.to_u64() * bs + s].to_f64() } else { raw_l }
+        let sl = raw_l * g_out
+        let sr_v = raw_r * g_out
+        if m.out_soft_limit {
+            out[s] = [ms_fast_tanh(sl).to_f32(), ms_fast_tanh(sr_v).to_f32()]
+        } else {
+            out[s] = [sl.to_f32(), sr_v.to_f32()]
+        }
+    }
+    n
+}
+
+// ============================================================================
+// Deterministic State Snapshots (`snapshot_state` / `restore_state`)
+// ============================================================================
+
+/// Lightweight binary snapshot of all mutable DSP state, clock counters, PRNGs,
+/// delay lines, and live parameter values of a `CompiledMetaSound` (for bit-exact
+/// rollback & deterministic replay).
+@deterministic
+pub fn CompiledMetaSound.snapshot_state(m: CompiledMetaSound) -> Vec<u8> {
+    let w = BinWriter.with_capacity(512u64)
+    // "MSS1" = 77, 83, 83, 49
+    w.push_u8(77u8); w.push_u8(83u8); w.push_u8(83u8); w.push_u8(49u8)
+    w.push_f64_le(m.sample_rate)
+    w.push_u64_le(m.block_size)
+    w.push_u64_le(m.sample_clock)
+    w.push_u64_le(m.blocks_rendered)
+
+    w.push_u32_le(m.params.len().to_u32())
+    for i in 0u64..m.params.len() {
+        let p = m.params[i]
+        w.push_f32_le(p.float_val)
+        w.push_u32_le(p.int_val.to_u32())
+        w.push_bool(p.bool_val)
+        w.push_f32_le(p.time_val)
+        w.push_bool(p.pending_trigger)
+        w.push_u32_le(p.pending_trigger_offset)
+    }
+
+    w.push_u32_le(m.clock_rts.len().to_u32())
+    for i in 0u64..m.clock_rts.len() {
+        let c = m.clock_rts[i]
+        w.push_f64_le(c.samples_until_next)
+        w.push_f64_le(c.cur_step_len)
+        w.push_u64_le(c.step_count)
+        w.push_bool(c.started)
+    }
+
+    w.push_u32_le(m.counter_rts.len().to_u32())
+    for i in 0u64..m.counter_rts.len() {
+        let c = m.counter_rts[i]
+        w.push_u32_le(c.value.to_u32())
+        w.push_u64_le(c.triggers_seen)
+    }
+
+    w.push_u32_le(m.prob_rts.len().to_u32())
+    for i in 0u64..m.prob_rts.len() {
+        w.push_u32_le(m.prob_rts[i].rng_state)
+    }
+
+    w.push_u32_le(m.trig_delay_rts.len().to_u32())
+    for i in 0u64..m.trig_delay_rts.len() {
+        let td = m.trig_delay_rts[i]
+        w.push_u64_le(td.head)
+        w.push_u64_le(td.count)
+        w.push_u32_le(td.due_samples.len().to_u32())
+        for k in 0u64..td.due_samples.len() { w.push_u64_le(td.due_samples[k]) }
+    }
+
+    w.push_u32_le(m.osc_rts.len().to_u32())
+    for i in 0u64..m.osc_rts.len() {
+        let o = m.osc_rts[i]
+        w.push_f64_le(o.phase); w.push_f64_le(o.tri_state); w.push_u32_le(o.rng_state)
+        w.push_f64_le(o.pink_b0); w.push_f64_le(o.pink_b1); w.push_f64_le(o.pink_b2)
+        w.push_f64_le(o.pink_b3); w.push_f64_le(o.pink_b4); w.push_f64_le(o.pink_b5)
+        w.push_f64_le(o.pink_b6)
+    }
+
+    w.push_u32_le(m.adsr_rts.len().to_u32())
+    for i in 0u64..m.adsr_rts.len() {
+        let a = m.adsr_rts[i]
+        let st_u8: u8 = match a.stage { .Idle => 0u8, .Attack => 1u8, .Decay => 2u8, .Sustain => 3u8, .Release => 4u8 }
+        w.push_u8(st_u8)
+        w.push_f64_le(a.level); w.push_f64_le(a.start_level)
+        w.push_u64_le(a.stage_elapsed); w.push_u64_le(a.hold_remaining); w.push_bool(a.prev_gate)
+    }
+
+    w.push_u32_le(m.svf_rts.len().to_u32())
+    for i in 0u64..m.svf_rts.len() {
+        w.push_f64_le(m.svf_rts[i].ic1eq); w.push_f64_le(m.svf_rts[i].ic2eq)
+    }
+
+    w.push_u32_le(m.delay_rts.len().to_u32())
+    for i in 0u64..m.delay_rts.len() {
+        let d = m.delay_rts[i]
+        w.push_u64_le(d.write_pos)
+        w.push_f64_le(d.damp_l); w.push_f64_le(d.damp_r)
+        w.push_u32_le(d.buf_l.len().to_u32())
+        for k in 0u64..d.buf_l.len() { w.push_f32_le(d.buf_l[k]) }
+        for k in 0u64..d.buf_r.len() { w.push_f32_le(d.buf_r[k]) }
+    }
+    move w.data
+}
+
+/// Restores mutable runtime state captured by `snapshot_state()` into a matching
+/// `CompiledMetaSound`, guaranteeing bit-exact PCM continuation.
+@deterministic
+pub fn CompiledMetaSound.restore_state(mut m: CompiledMetaSound, bytes: [u8]) fails { AudioError } {
+    let r = BinReader.new()
+    let magic = r.take_slice(bytes, 4u64)?
+    if !(magic[0u64] == 77u8 && magic[1u64] == 83u8 && magic[2u64] == 83u8 && magic[3u64] == 49u8) {
+        fail audio_err("invalid MetaSound state snapshot magic")
+    }
+    let sr = r.f64_le(bytes)?
+    let bs = r.u64_le(bytes)?
+    if sr != m.sample_rate || bs != m.block_size {
+        fail audio_err("MetaSound snapshot sample_rate or block_size mismatch")
+    }
+    let sc = r.u64_le(bytes)?
+    let br = r.u64_le(bytes)?
+
+    let pc = r.u32_le(bytes)?.to_u64()
+    if pc != m.params.len() { fail audio_err("MetaSound snapshot param count mismatch") }
+    for i in 0u64..pc {
+        m.params[i].float_val = r.f32_le(bytes)?
+        m.params[i].int_val = r.u32_le(bytes)?.to_i32()
+        m.params[i].bool_val = r.bool(bytes)?
+        m.params[i].time_val = r.f32_le(bytes)?
+        m.params[i].pending_trigger = r.bool(bytes)?
+        m.params[i].pending_trigger_offset = r.u32_le(bytes)?
+    }
+
+    let cc = r.u32_le(bytes)?.to_u64()
+    if cc != m.clock_rts.len() { fail audio_err("MetaSound snapshot clock count mismatch") }
+    for i in 0u64..cc {
+        m.clock_rts[i].samples_until_next = r.f64_le(bytes)?
+        m.clock_rts[i].cur_step_len = r.f64_le(bytes)?
+        m.clock_rts[i].step_count = r.u64_le(bytes)?
+        m.clock_rts[i].started = r.bool(bytes)?
+    }
+
+    let ctrc = r.u32_le(bytes)?.to_u64()
+    if ctrc != m.counter_rts.len() { fail audio_err("MetaSound snapshot counter count mismatch") }
+    for i in 0u64..ctrc {
+        m.counter_rts[i].value = r.u32_le(bytes)?.to_i32()
+        m.counter_rts[i].triggers_seen = r.u64_le(bytes)?
+    }
+
+    let prc = r.u32_le(bytes)?.to_u64()
+    if prc != m.prob_rts.len() { fail audio_err("MetaSound snapshot prob count mismatch") }
+    for i in 0u64..prc { m.prob_rts[i].rng_state = r.u32_le(bytes)? }
+
+    let tdc = r.u32_le(bytes)?.to_u64()
+    if tdc != m.trig_delay_rts.len() { fail audio_err("MetaSound snapshot trig_delay count mismatch") }
+    for i in 0u64..tdc {
+        let head = r.u64_le(bytes)?
+        let cnt = r.u64_le(bytes)?
+        let dlen = r.u32_le(bytes)?.to_u64()
+        if dlen != m.trig_delay_rts[i].due_samples.len() || head >= dlen || cnt > dlen {
+            fail audio_err("MetaSound snapshot trig_delay bounds mismatch")
+        }
+        m.trig_delay_rts[i].head = head
+        m.trig_delay_rts[i].count = cnt
+        for k in 0u64..dlen { m.trig_delay_rts[i].due_samples[k] = r.u64_le(bytes)? }
+    }
+
+    let oc = r.u32_le(bytes)?.to_u64()
+    if oc != m.osc_rts.len() { fail audio_err("MetaSound snapshot osc count mismatch") }
+    for i in 0u64..oc {
+        m.osc_rts[i].phase = r.f64_le(bytes)?
+        m.osc_rts[i].tri_state = r.f64_le(bytes)?
+        m.osc_rts[i].rng_state = r.u32_le(bytes)?
+        m.osc_rts[i].pink_b0 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b1 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b2 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b3 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b4 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b5 = r.f64_le(bytes)?
+        m.osc_rts[i].pink_b6 = r.f64_le(bytes)?
+    }
+
+    let ac = r.u32_le(bytes)?.to_u64()
+    if ac != m.adsr_rts.len() { fail audio_err("MetaSound snapshot adsr count mismatch") }
+    for i in 0u64..ac {
+        let st_u8 = r.u8(bytes)?
+        let st: MetaSoundAdsrStage = match st_u8 {
+            0u8 => .Idle
+            1u8 => .Attack
+            2u8 => .Decay
+            3u8 => .Sustain
+            4u8 => .Release
+            _ => fail audio_err("invalid ADSR stage in MetaSound snapshot")
+        }
+        m.adsr_rts[i].stage = st
+        m.adsr_rts[i].level = r.f64_le(bytes)?
+        m.adsr_rts[i].start_level = r.f64_le(bytes)?
+        m.adsr_rts[i].stage_elapsed = r.u64_le(bytes)?
+        m.adsr_rts[i].hold_remaining = r.u64_le(bytes)?
+        m.adsr_rts[i].prev_gate = r.bool(bytes)?
+    }
+
+    let scnt = r.u32_le(bytes)?.to_u64()
+    if scnt != m.svf_rts.len() { fail audio_err("MetaSound snapshot svf count mismatch") }
+    for i in 0u64..scnt {
+        m.svf_rts[i].ic1eq = r.f64_le(bytes)?
+        m.svf_rts[i].ic2eq = r.f64_le(bytes)?
+    }
+
+    let dc = r.u32_le(bytes)?.to_u64()
+    if dc != m.delay_rts.len() { fail audio_err("MetaSound snapshot delay count mismatch") }
+    for i in 0u64..dc {
+        let wp = r.u64_le(bytes)?
+        let dl = r.f64_le(bytes)?
+        let dr = r.f64_le(bytes)?
+        let blen = r.u32_le(bytes)?.to_u64()
+        if blen != m.delay_rts[i].buf_l.len() || wp >= blen {
+            fail audio_err("MetaSound snapshot delay buffer mismatch")
+        }
+        m.delay_rts[i].write_pos = wp
+        m.delay_rts[i].damp_l = dl
+        m.delay_rts[i].damp_r = dr
+        for k in 0u64..blen { m.delay_rts[i].buf_l[k] = r.f32_le(bytes)? }
+        for k in 0u64..blen { m.delay_rts[i].buf_r[k] = r.f32_le(bytes)? }
+    }
+
+    if r.pos != bytes.len() { fail audio_err("trailing bytes in MetaSound state snapshot") }
+    m.sample_clock = sc
+    m.blocks_rendered = br
+}

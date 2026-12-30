@@ -1,0 +1,915 @@
+/// Wave W15-1: Soundscape Procedural Biome/Weather/Time-of-Day Ambient Spawner (`soundscape.blood`).
+///
+/// UE5 Soundscape analog:
+/// - `SoundscapeColor`: layered procedural ambient voice definition (sound asset / MetaSound ID,
+///   min/max spawn interval, min/max 3D spawn ring distance around listener, elevation range,
+///   pitch/gain randomization, duration, fade-in/fade-out, density, per-color polyphony cap,
+///   and required/excluded world condition tags like `"biome.forest"`, `"weather.rain"`, `"time.night"`).
+/// - `SoundscapePalette`: named collection of colors activated by world state condition tags
+///   with palette-level polyphony cap and fade-in/fade-out transitions.
+/// - `SoundscapeRuntime`: deterministic tick evaluator given listener position + active world
+///   condition tags (`SortedMap<bool>`) + deterministic PRNG -> spawns/updates/expires positioned
+///   3D ambient `SoundscapeSpawnEvent`s smoothly with fade-in/fade-out and strict polyphony ceilings,
+///   strictly **O(1) dormant** when no palettes are active.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_audio
+
+// ============================================================================
+// Authoring Definitions (`SoundscapeColor`, `SoundscapePalette`)
+// ============================================================================
+
+/// Procedural ambient voice layer inside a `SoundscapePalette`.
+pub struct SoundscapeColor {
+    pub id: str
+    pub sound_id: str
+    pub bus: str
+    pub min_interval_s: f32
+    pub max_interval_s: f32
+    pub min_distance: f32
+    pub max_distance: f32
+    pub min_elevation: f32
+    pub max_elevation: f32
+    pub min_pitch: f32
+    pub max_pitch: f32
+    pub min_gain: f32
+    pub max_gain: f32
+    pub min_duration_s: f32
+    pub max_duration_s: f32
+    pub fade_in_s: f32
+    pub fade_out_s: f32
+    pub density: f32
+    pub max_voices: u32
+    pub required_tags: Vec<str>
+    pub excluded_tags: Vec<str>
+}
+
+@deterministic
+pub fn SoundscapeColor.new(id: str, sound_id: str) -> SoundscapeColor {
+    SoundscapeColor {
+        id: id.clone(),
+        sound_id: sound_id.clone(),
+        bus: "ambient",
+        min_interval_s: 1.0f32,
+        max_interval_s: 4.0f32,
+        min_distance: 4.0f32,
+        max_distance: 18.0f32,
+        min_elevation: 0.0f32,
+        max_elevation: 4.0f32,
+        min_pitch: 0.92f32,
+        max_pitch: 1.08f32,
+        min_gain: 0.4f32,
+        max_gain: 0.8f32,
+        min_duration_s: 2.0f32,
+        max_duration_s: 5.0f32,
+        fade_in_s: 0.25f32,
+        fade_out_s: 0.45f32,
+        density: 1.0f32,
+        max_voices: 4u32,
+        required_tags: Vec.new<str>(),
+        excluded_tags: Vec.new<str>(),
+    }
+}
+
+@deterministic
+pub fn SoundscapeColor.clone_color(c: SoundscapeColor) -> SoundscapeColor {
+    let req = Vec.with_capacity<str>(c.required_tags.len())
+    for i in 0u64..c.required_tags.len() { req.push(c.required_tags[i].clone()) }
+    let exc = Vec.with_capacity<str>(c.excluded_tags.len())
+    for i in 0u64..c.excluded_tags.len() { exc.push(c.excluded_tags[i].clone()) }
+    SoundscapeColor {
+        id: c.id.clone(), sound_id: c.sound_id.clone(), bus: c.bus.clone(),
+        min_interval_s: c.min_interval_s, max_interval_s: c.max_interval_s,
+        min_distance: c.min_distance, max_distance: c.max_distance,
+        min_elevation: c.min_elevation, max_elevation: c.max_elevation,
+        min_pitch: c.min_pitch, max_pitch: c.max_pitch,
+        min_gain: c.min_gain, max_gain: c.max_gain,
+        min_duration_s: c.min_duration_s, max_duration_s: c.max_duration_s,
+        fade_in_s: c.fade_in_s, fade_out_s: c.fade_out_s,
+        density: c.density, max_voices: c.max_voices,
+        required_tags: move req, excluded_tags: move exc,
+    }
+}
+
+/// Named collection of `SoundscapeColor` layers gated by world condition tags.
+pub struct SoundscapePalette {
+    pub id: str
+    pub required_tags: Vec<str>
+    pub excluded_tags: Vec<str>
+    pub max_voices: u32
+    pub fade_in_s: f32
+    pub fade_out_s: f32
+    pub colors: Vec<SoundscapeColor>
+}
+
+@deterministic
+pub fn SoundscapePalette.new(id: str, max_voices: u32, fade_in_s: f32, fade_out_s: f32) -> SoundscapePalette {
+    SoundscapePalette {
+        id: id.clone(),
+        required_tags: Vec.new<str>(),
+        excluded_tags: Vec.new<str>(),
+        max_voices,
+        fade_in_s: pe_math.f32_max(fade_in_s, 0.0f32),
+        fade_out_s: pe_math.f32_max(fade_out_s, 0.0f32),
+        colors: Vec.new<SoundscapeColor>(),
+    }
+}
+
+@deterministic
+pub fn SoundscapePalette.require_tag(mut p: SoundscapePalette, tag: str) {
+    p.required_tags.push(tag.clone())
+}
+
+@deterministic
+pub fn SoundscapePalette.exclude_tag(mut p: SoundscapePalette, tag: str) {
+    p.excluded_tags.push(tag.clone())
+}
+
+@deterministic
+pub fn SoundscapePalette.add_color(mut p: SoundscapePalette, move color: SoundscapeColor) {
+    p.colors.push(move color)
+}
+
+@deterministic
+pub fn SoundscapePalette.clone_palette(p: SoundscapePalette) -> SoundscapePalette {
+    let req = Vec.with_capacity<str>(p.required_tags.len())
+    for i in 0u64..p.required_tags.len() { req.push(p.required_tags[i].clone()) }
+    let exc = Vec.with_capacity<str>(p.excluded_tags.len())
+    for i in 0u64..p.excluded_tags.len() { exc.push(p.excluded_tags[i].clone()) }
+    let cols = Vec.with_capacity<SoundscapeColor>(p.colors.len())
+    for i in 0u64..p.colors.len() { cols.push(p.colors[i].clone_color()) }
+    SoundscapePalette {
+        id: p.id.clone(), required_tags: move req, excluded_tags: move exc,
+        max_voices: p.max_voices, fade_in_s: p.fade_in_s, fade_out_s: p.fade_out_s,
+        colors: move cols,
+    }
+}
+
+// ============================================================================
+// Runtime Voices, Spawn/Expiry Events & Deterministic Runtime
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SoundscapeEventKind {
+    Spawned
+    Expired
+}
+
+/// Positioned 3D ambient event emitted by `SoundscapeRuntime.tick`.
+pub struct SoundscapeSpawnEvent {
+    pub voice_id: u64
+    pub palette_id: str
+    pub color_id: str
+    pub sound_id: str
+    pub bus: str
+    pub kind: SoundscapeEventKind
+    pub position: [f32; 3]
+    pub gain: f32
+    pub base_gain: f32
+    pub pitch: f32
+    pub duration_s: f32
+    pub fade_in_s: f32
+    pub fade_out_s: f32
+    pub elapsed_s: f32
+}
+
+@deterministic
+pub fn SoundscapeSpawnEvent.clone_ev(e: SoundscapeSpawnEvent) -> SoundscapeSpawnEvent {
+    SoundscapeSpawnEvent {
+        voice_id: e.voice_id, palette_id: e.palette_id.clone(), color_id: e.color_id.clone(),
+        sound_id: e.sound_id.clone(), bus: e.bus.clone(), kind: e.kind,
+        position: e.position, gain: e.gain, base_gain: e.base_gain, pitch: e.pitch,
+        duration_s: e.duration_s, fade_in_s: e.fade_in_s, fade_out_s: e.fade_out_s, elapsed_s: e.elapsed_s,
+    }
+}
+
+/// Live 3D ambient voice managed by `SoundscapeRuntime`.
+pub struct ActiveSoundscapeVoice {
+    pub voice_id: u64
+    pub palette_idx: u32
+    pub color_idx: u32
+    pub palette_id: str
+    pub color_id: str
+    pub sound_id: str
+    pub bus: str
+    pub position: [f32; 3]
+    pub base_gain: f32
+    pub current_gain: f32
+    pub pitch: f32
+    pub elapsed_s: f32
+    pub duration_s: f32
+    pub fade_in_s: f32
+    pub fade_out_s: f32
+    pub releasing: bool
+    pub release_elapsed_s: f32
+    pub release_start_gain: f32
+}
+
+@deterministic
+pub fn ActiveSoundscapeVoice.clone_voice(v: ActiveSoundscapeVoice) -> ActiveSoundscapeVoice {
+    ActiveSoundscapeVoice {
+        voice_id: v.voice_id, palette_idx: v.palette_idx, color_idx: v.color_idx,
+        palette_id: v.palette_id.clone(), color_id: v.color_id.clone(),
+        sound_id: v.sound_id.clone(), bus: v.bus.clone(),
+        position: v.position, base_gain: v.base_gain, current_gain: v.current_gain,
+        pitch: v.pitch, elapsed_s: v.elapsed_s, duration_s: v.duration_s,
+        fade_in_s: v.fade_in_s, fade_out_s: v.fade_out_s,
+        releasing: v.releasing, release_elapsed_s: v.release_elapsed_s, release_start_gain: v.release_start_gain,
+    }
+}
+
+pub struct SoundscapePaletteRt {
+    pub active: bool
+    pub weight: f32
+    pub color_timers: Vec<f32>
+}
+
+@deterministic
+pub fn SoundscapePaletteRt.clone_rt(p: SoundscapePaletteRt) -> SoundscapePaletteRt {
+    let ct = Vec.with_capacity<f32>(p.color_timers.len())
+    for i in 0u64..p.color_timers.len() { ct.push(p.color_timers[i]) }
+    SoundscapePaletteRt { active: p.active, weight: p.weight, color_timers: move ct }
+}
+
+/// Deterministic procedural 3D ambient spawner driven by listener pose + world tags.
+pub struct SoundscapeRuntime {
+    pub seed: u32
+    pub rng_state: u32
+    pub global_max_voices: u32
+    pub next_voice_id: u64
+    pub sim_time_s: f64
+    pub emit_audio_commands: bool
+    pub tags: pe_codec.SortedMap<bool>
+    pub palettes: Vec<SoundscapePalette>
+    pub palette_states: Vec<SoundscapePaletteRt>
+    pub active_voices: Vec<ActiveSoundscapeVoice>
+    pub last_events: Vec<SoundscapeSpawnEvent>
+    pub total_spawned: u64
+    pub total_expired: u64
+    priv active_palette_count: u32
+    priv tags_dirty: bool
+}
+
+@deterministic
+pub fn SoundscapeRuntime.new(seed: u32, global_max_voices: u32) -> SoundscapeRuntime {
+    let s = if seed == 0u32 { 0x5c0a_9e15u32 } else { seed }
+    SoundscapeRuntime {
+        seed: s,
+        rng_state: s,
+        global_max_voices: if global_max_voices == 0u32 { 32u32 } else { global_max_voices },
+        next_voice_id: 1u64,
+        sim_time_s: 0.0,
+        emit_audio_commands: true,
+        tags: pe_codec.SortedMap.new<bool>(),
+        palettes: Vec.new<SoundscapePalette>(),
+        palette_states: Vec.new<SoundscapePaletteRt>(),
+        active_voices: Vec.new<ActiveSoundscapeVoice>(),
+        last_events: Vec.new<SoundscapeSpawnEvent>(),
+        total_spawned: 0u64,
+        total_expired: 0u64,
+        active_palette_count: 0u32,
+        tags_dirty: false,
+    }
+}
+
+@deterministic
+pub fn SoundscapeRuntime.clone_runtime(rt: SoundscapeRuntime) -> SoundscapeRuntime {
+    let tags = pe_codec.SortedMap.with_capacity<bool>(rt.tags.len())
+    for i in 0u64..rt.tags.len() {
+        if rt.tags.key_at(i) is .Some(k) && rt.tags.val_at_view(i) is .Some(v) {
+            let _ = tags.insert(k.to_owned(), v)
+        }
+    }
+    let palettes = Vec.with_capacity<SoundscapePalette>(rt.palettes.len())
+    for i in 0u64..rt.palettes.len() { palettes.push(rt.palettes[i].clone_palette()) }
+    let palette_states = Vec.with_capacity<SoundscapePaletteRt>(rt.palette_states.len())
+    for i in 0u64..rt.palette_states.len() { palette_states.push(rt.palette_states[i].clone_rt()) }
+    let active_voices = Vec.with_capacity<ActiveSoundscapeVoice>(rt.active_voices.len())
+    for i in 0u64..rt.active_voices.len() { active_voices.push(rt.active_voices[i].clone_voice()) }
+    let last_events = Vec.with_capacity<SoundscapeSpawnEvent>(rt.last_events.len())
+    for i in 0u64..rt.last_events.len() { last_events.push(rt.last_events[i].clone_ev()) }
+    SoundscapeRuntime {
+        seed: rt.seed, rng_state: rt.rng_state, global_max_voices: rt.global_max_voices,
+        next_voice_id: rt.next_voice_id, sim_time_s: rt.sim_time_s,
+        emit_audio_commands: rt.emit_audio_commands,
+        tags: move tags, palettes: move palettes, palette_states: move palette_states,
+        active_voices: move active_voices, last_events: move last_events,
+        total_spawned: rt.total_spawned, total_expired: rt.total_expired,
+        active_palette_count: rt.active_palette_count, tags_dirty: rt.tags_dirty,
+    }
+}
+
+/// Strictly O(1) dormancy check: `true` when no palettes exist OR when zero palettes are
+/// active/fading, zero voices are alive, and world condition tags have not changed.
+@deterministic @inline
+pub fn SoundscapeRuntime.is_dormant(rt: SoundscapeRuntime) -> bool {
+    rt.palettes.is_empty()
+        || (rt.active_palette_count == 0u32 && rt.active_voices.is_empty() && !rt.tags_dirty)
+}
+
+@deterministic @overflow(wrap) @inline
+priv fn sc_rng_unit(mut state: u32) -> f32 {
+    let x = state
+    if x == 0u32 { x = 0x5c0a_9e15u32 }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    state = x
+    (x >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline
+priv fn sc_rng_range(mut state: u32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return lo }
+    lo + (hi - lo) * sc_rng_unit(mut state)
+}
+
+@deterministic
+priv fn sc_tags_match(tags: pe_codec.SortedMap<bool>, req: [str], exc: [str]) -> bool {
+    for i in 0u64..req.len() {
+        let ok = match tags.get_view(req[i]) { .Some(v) => v, .None => false }
+        if !ok { return false }
+    }
+    for i in 0u64..exc.len() {
+        let bad = match tags.get_view(exc[i]) { .Some(v) => v, .None => false }
+        if bad { return false }
+    }
+    true
+}
+
+/// Registers a `SoundscapePalette` and initializes deterministic initial color spawn timers.
+@deterministic
+pub fn SoundscapeRuntime.add_palette(mut rt: SoundscapeRuntime, move palette: SoundscapePalette) {
+    let c_len = palette.colors.len()
+    let timers = Vec.with_capacity<f32>(c_len)
+    let st = rt.rng_state
+    for ci in 0u64..c_len {
+        let lo = pe_math.f32_max(palette.colors[ci].min_interval_s, 0.01f32)
+        let hi = pe_math.f32_max(palette.colors[ci].max_interval_s, lo)
+        // Initial stagger between 0 and max(lo, 0.5*hi) so active palettes begin spawning promptly
+        timers.push(sc_rng_range(mut st, 0.0f32, pe_math.f32_min(lo, hi * 0.5f32)))
+    }
+    rt.rng_state = st
+    rt.palettes.push(move palette)
+    rt.palette_states.push(SoundscapePaletteRt { active: false, weight: 0.0f32, color_timers: move timers })
+    rt.tags_dirty = true
+}
+
+/// Sets or clears a world condition tag (e.g. `"biome.forest"`, `"weather.rain"`, `"time.night"`).
+@deterministic
+pub fn SoundscapeRuntime.set_tag(mut rt: SoundscapeRuntime, tag: str, active: bool) {
+    let prev = match rt.tags.get_view(tag) { .Some(v) => v, .None => false }
+    if prev == active { return }
+    if active {
+        let _ = rt.tags.insert(tag.clone(), true)
+    } else {
+        let _ = rt.tags.remove(tag)
+    }
+    rt.tags_dirty = true
+}
+
+/// Replaces all active condition tags atomically with `active_tags`.
+@deterministic
+pub fn SoundscapeRuntime.set_tags(mut rt: SoundscapeRuntime, active_tags: [str]) {
+    rt.tags = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..active_tags.len() {
+        let _ = rt.tags.insert(active_tags[i].clone(), true)
+    }
+    rt.tags_dirty = true
+}
+
+@deterministic
+pub fn SoundscapeRuntime.has_tag(rt: SoundscapeRuntime, tag: str) -> bool {
+    match rt.tags.get_view(tag) { .Some(v) => v, .None => false }
+}
+
+@deterministic
+pub fn SoundscapeRuntime.is_palette_active(rt: SoundscapeRuntime, palette_id: str) -> bool {
+    for i in 0u64..rt.palettes.len() {
+        if rt.palettes[i].id == palette_id {
+            return rt.palette_states[i].active
+        }
+    }
+    false
+}
+
+/// Rebases all active 3D ambient voice positions and last emitted events on floating-origin shift.
+@deterministic
+pub fn SoundscapeRuntime.shift(mut rt: SoundscapeRuntime, delta: [f32; 3]) {
+    for i in 0u64..rt.active_voices.len() {
+        let p = rt.active_voices[i].position
+        rt.active_voices[i].position = [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
+    }
+    for i in 0u64..rt.last_events.len() {
+        let p = rt.last_events[i].position
+        rt.last_events[i].position = [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
+    }
+}
+
+priv fn sc_count_palette_voices(voices: [ActiveSoundscapeVoice], palette_idx: u32) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..voices.len() {
+        if voices[i].palette_idx == palette_idx { n += 1u32 }
+    }
+    n
+}
+
+priv fn sc_count_color_voices(voices: [ActiveSoundscapeVoice], palette_idx: u32, color_idx: u32) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..voices.len() {
+        if voices[i].palette_idx == palette_idx && voices[i].color_idx == color_idx { n += 1u32 }
+    }
+    n
+}
+
+/// Computes a deterministic 3D spawn position around `listener_pos` whose Euclidean distance
+/// lies strictly within `[min_distance, max_distance]` and whose vertical offset lies within
+/// `[min_elevation, max_elevation]`.
+@deterministic
+priv fn sc_sample_position(
+    mut rng: u32,
+    listener_pos: [f32; 3],
+    min_distance: f32,
+    max_distance: f32,
+    min_elevation: f32,
+    max_elevation: f32,
+) -> [f32; 3] {
+    let d_lo = pe_math.f32_max(min_distance, 0.0f32)
+    let d_hi = pe_math.f32_max(max_distance, d_lo)
+    let el_lo = if min_elevation < max_elevation { min_elevation } else { max_elevation }
+    let el_hi = if max_elevation > min_elevation { max_elevation } else { min_elevation }
+
+    let dy = sc_rng_range(mut rng, el_lo, el_hi)
+    // Bound vertical offset to [-d_hi, +d_hi] if possible so 3D distance stays strictly in [d_lo, d_hi]
+    let dy_clamped = if d_hi > 0.0f32 && std.f32.abs(dy) > d_hi {
+        pe_math.f32_clamp(dy, -d_hi, d_hi)
+    } else {
+        dy
+    }
+    let dy2 = dy_clamped.to_f64() * dy_clamped.to_f64()
+    let r_lo_sq = pe_math.f64_max(d_lo.to_f64() * d_lo.to_f64() - dy2, 0.0)
+    let r_hi_sq = pe_math.f64_max(d_hi.to_f64() * d_hi.to_f64() - dy2, r_lo_sq)
+    let u = sc_rng_unit(mut rng).to_f64()
+    let r = std.f64.sqrt(r_lo_sq + u * (r_hi_sq - r_lo_sq))
+    let theta = sc_rng_unit(mut rng).to_f64() * pe_math.TAU_F64
+    let (st, ct) = pe_math.libm_sin_cos(theta)
+    let dx = (r * ct).to_f32()
+    let dz = (r * st).to_f32()
+    [listener_pos[0u64] + dx, listener_pos[1u64] + dy_clamped, listener_pos[2u64] + dz]
+}
+
+/// Evaluates world condition tags, updates/fades/expires active 3D voices, and spawns new
+/// ambient `SoundscapeSpawnEvent`s obeying global/palette/color polyphony caps.
+/// Strictly **O(1) with 0 heap allocations** when dormant (no palettes active).
+@deterministic
+pub fn SoundscapeRuntime.tick(mut rt: SoundscapeRuntime, dt_s: f32, listener_pos: [f32; 3]) -> u64 {
+    if rt.is_dormant() {
+        if !rt.last_events.is_empty() { rt.last_events.clear() }
+        return 0u64
+    }
+    rt.last_events.clear()
+    let dt = pe_math.f32_max(if std.f32.is_finite(dt_s) { dt_s } else { 0.0f32 }, 0.0f32)
+    rt.sim_time_s = rt.sim_time_s + dt.to_f64()
+
+    // 1. Re-evaluate palette activation against current tags & step palette fade weights
+    let live_palettes: u32 = 0u32
+    for pi in 0u64..rt.palettes.len() {
+        let should_be_active = sc_tags_match(
+            rt.tags,
+            rt.palettes[pi].required_tags.view_of(),
+            rt.palettes[pi].excluded_tags.view_of(),
+        )
+        rt.palette_states[pi].active = should_be_active
+        if should_be_active {
+            let fi = rt.palettes[pi].fade_in_s
+            if fi <= 0.0f32 {
+                rt.palette_states[pi].weight = 1.0f32
+            } else {
+                rt.palette_states[pi].weight = pe_math.f32_clamp(rt.palette_states[pi].weight + dt / fi, 0.0f32, 1.0f32)
+            }
+            live_palettes += 1u32
+        } else if rt.palette_states[pi].weight > 0.0f32 {
+            let fo = rt.palettes[pi].fade_out_s
+            if fo <= 0.0f32 {
+                rt.palette_states[pi].weight = 0.0f32
+            } else {
+                rt.palette_states[pi].weight = pe_math.f32_clamp(rt.palette_states[pi].weight - dt / fo, 0.0f32, 1.0f32)
+            }
+            if rt.palette_states[pi].weight > 0.0f32 { live_palettes += 1u32 }
+        }
+    }
+    rt.active_palette_count = live_palettes
+    rt.tags_dirty = false
+
+    // 2. Advance existing voices, fade out deactivated palettes/colors smoothly, and compact expired voices in-place
+    let write_idx: u64 = 0u64
+    let v_len = rt.active_voices.len()
+    for vi in 0u64..v_len {
+        let pidx = rt.active_voices[vi].palette_idx.to_u64()
+        let cidx = rt.active_voices[vi].color_idx.to_u64()
+        let pal_active = pidx < rt.palette_states.len() && rt.palette_states[pidx].active
+        let col_active = pal_active
+            && pidx < rt.palettes.len()
+            && cidx < rt.palettes[pidx].colors.len()
+            && sc_tags_match(
+                rt.tags,
+                rt.palettes[pidx].colors[cidx].required_tags.view_of(),
+                rt.palettes[pidx].colors[cidx].excluded_tags.view_of(),
+            )
+        let pal_w = if pidx < rt.palette_states.len() { rt.palette_states[pidx].weight } else { 0.0f32 }
+
+        rt.active_voices[vi].elapsed_s = rt.active_voices[vi].elapsed_s + dt
+        if !col_active && !rt.active_voices[vi].releasing {
+            rt.active_voices[vi].releasing = true
+            rt.active_voices[vi].release_elapsed_s = 0.0f32
+            rt.active_voices[vi].release_start_gain = rt.active_voices[vi].current_gain
+        }
+
+        let expired = false
+        if rt.active_voices[vi].releasing {
+            rt.active_voices[vi].release_elapsed_s = rt.active_voices[vi].release_elapsed_s + dt
+            let fo = rt.active_voices[vi].fade_out_s
+            if fo <= 0.0f32 || rt.active_voices[vi].release_elapsed_s >= fo {
+                rt.active_voices[vi].current_gain = 0.0f32
+                expired = true
+            } else {
+                let rem = 1.0f32 - (rt.active_voices[vi].release_elapsed_s / fo)
+                rt.active_voices[vi].current_gain = rt.active_voices[vi].release_start_gain * pe_math.f32_clamp(rem, 0.0f32, 1.0f32)
+            }
+        } else if rt.active_voices[vi].elapsed_s >= rt.active_voices[vi].duration_s {
+            rt.active_voices[vi].current_gain = 0.0f32
+            expired = true
+        } else {
+            let el = rt.active_voices[vi].elapsed_s
+            let dur = rt.active_voices[vi].duration_s
+            let fi = rt.active_voices[vi].fade_in_s
+            let fo = rt.active_voices[vi].fade_out_s
+            let in_env = if fi > 0.0f32 && el < fi { pe_math.f32_clamp(el / fi, 0.0f32, 1.0f32) } else { 1.0f32 }
+            let rem_s = dur - el
+            let out_env = if fo > 0.0f32 && rem_s < fo { pe_math.f32_clamp(rem_s / fo, 0.0f32, 1.0f32) } else { 1.0f32 }
+            let v_env = if in_env < out_env { in_env } else { out_env }
+            rt.active_voices[vi].current_gain = rt.active_voices[vi].base_gain * v_env * pal_w
+        }
+
+        if expired {
+            rt.total_expired += 1u64
+            rt.last_events.push(SoundscapeSpawnEvent {
+                voice_id: rt.active_voices[vi].voice_id,
+                palette_id: rt.active_voices[vi].palette_id.clone(),
+                color_id: rt.active_voices[vi].color_id.clone(),
+                sound_id: rt.active_voices[vi].sound_id.clone(),
+                bus: rt.active_voices[vi].bus.clone(),
+                kind: .Expired,
+                position: rt.active_voices[vi].position,
+                gain: 0.0f32,
+                base_gain: rt.active_voices[vi].base_gain,
+                pitch: rt.active_voices[vi].pitch,
+                duration_s: rt.active_voices[vi].duration_s,
+                fade_in_s: rt.active_voices[vi].fade_in_s,
+                fade_out_s: rt.active_voices[vi].fade_out_s,
+                elapsed_s: rt.active_voices[vi].elapsed_s,
+            })
+        } else {
+            if write_idx != vi {
+                rt.active_voices.swap(write_idx, vi)
+            }
+            write_idx += 1u64
+        }
+    }
+    while rt.active_voices.len() > write_idx {
+        let _ = rt.active_voices.pop() catch { _ => break }
+    }
+
+    // 3. Tick color spawn timers for active palettes & spawn bounded 3D ambient voices
+    let rng = rt.rng_state
+    for pi in 0u64..rt.palettes.len() {
+        if !rt.palette_states[pi].active { continue }
+        let pal_cap = rt.palettes[pi].max_voices
+        let pal_w = rt.palette_states[pi].weight
+        let c_len = rt.palettes[pi].colors.len()
+        for ci in 0u64..c_len {
+            let color_ok = sc_tags_match(
+                rt.tags,
+                rt.palettes[pi].colors[ci].required_tags.view_of(),
+                rt.palettes[pi].colors[ci].excluded_tags.view_of(),
+            )
+            if !color_ok { continue }
+
+            let t_rem = rt.palette_states[pi].color_timers[ci] - dt
+            if t_rem > 0.0f32 {
+                rt.palette_states[pi].color_timers[ci] = t_rem
+                continue
+            }
+
+            // Schedule next spawn attempt interval deterministically
+            let iv_lo = pe_math.f32_max(rt.palettes[pi].colors[ci].min_interval_s, 0.01f32)
+            let iv_hi = pe_math.f32_max(rt.palettes[pi].colors[ci].max_interval_s, iv_lo)
+            rt.palette_states[pi].color_timers[ci] = sc_rng_range(mut rng, iv_lo, iv_hi)
+
+            // Density check
+            let density = pe_math.f32_clamp(rt.palettes[pi].colors[ci].density, 0.0f32, 1.0f32)
+            if density <= 0.0f32 { continue }
+            if density < 1.0f32 && sc_rng_unit(mut rng) >= density { continue }
+
+            // Strict 3-tier polyphony ceiling enforcement (global, palette, color)
+            if rt.active_voices.len().to_u32() >= rt.global_max_voices { continue }
+            if pal_cap > 0u32 && sc_count_palette_voices(rt.active_voices.view_of(), pi.to_u32()) >= pal_cap { continue }
+            let col_cap = rt.palettes[pi].colors[ci].max_voices
+            if col_cap > 0u32 && sc_count_color_voices(rt.active_voices.view_of(), pi.to_u32(), ci.to_u32()) >= col_cap { continue }
+
+            // Spawn new 3D positioned ambient voice
+            let pos = sc_sample_position(
+                mut rng, listener_pos,
+                rt.palettes[pi].colors[ci].min_distance,
+                rt.palettes[pi].colors[ci].max_distance,
+                rt.palettes[pi].colors[ci].min_elevation,
+                rt.palettes[pi].colors[ci].max_elevation,
+            )
+            let pitch = pe_math.f32_clamp(
+                sc_rng_range(mut rng, rt.palettes[pi].colors[ci].min_pitch, rt.palettes[pi].colors[ci].max_pitch),
+                0.0625f32, 4.0f32,
+            )
+            let base_gain = pe_math.f32_clamp(
+                sc_rng_range(mut rng, rt.palettes[pi].colors[ci].min_gain, rt.palettes[pi].colors[ci].max_gain),
+                0.0f32, 4.0f32,
+            )
+            let dur = pe_math.f32_max(
+                sc_rng_range(mut rng, rt.palettes[pi].colors[ci].min_duration_s, rt.palettes[pi].colors[ci].max_duration_s),
+                0.05f32,
+            )
+            let fi = pe_math.f32_max(rt.palettes[pi].colors[ci].fade_in_s, 0.0f32)
+            let fo = pe_math.f32_max(rt.palettes[pi].colors[ci].fade_out_s, 0.0f32)
+            let init_gain = if fi > 0.0f32 { 0.0f32 } else { base_gain * pal_w }
+            let vid = rt.next_voice_id
+            rt.next_voice_id += 1u64
+            rt.total_spawned += 1u64
+
+            let pal_id = rt.palettes[pi].id.clone()
+            let col_id = rt.palettes[pi].colors[ci].id.clone()
+            let snd_id = rt.palettes[pi].colors[ci].sound_id.clone()
+            let bus_nm = rt.palettes[pi].colors[ci].bus.clone()
+
+            rt.active_voices.push(ActiveSoundscapeVoice {
+                voice_id: vid, palette_idx: pi.to_u32(), color_idx: ci.to_u32(),
+                palette_id: pal_id.clone(), color_id: col_id.clone(),
+                sound_id: snd_id.clone(), bus: bus_nm.clone(),
+                position: pos, base_gain, current_gain: init_gain,
+                pitch, elapsed_s: 0.0f32, duration_s: dur, fade_in_s: fi, fade_out_s: fo,
+                releasing: false, release_elapsed_s: 0.0f32, release_start_gain: 0.0f32,
+            })
+            rt.last_events.push(SoundscapeSpawnEvent {
+                voice_id: vid, palette_id: move pal_id, color_id: move col_id,
+                sound_id: move snd_id, bus: move bus_nm, kind: .Spawned,
+                position: pos, gain: init_gain, base_gain, pitch,
+                duration_s: dur, fade_in_s: fi, fade_out_s: fo, elapsed_s: 0.0f32,
+            })
+        }
+    }
+    rt.rng_state = rng
+    rt.last_events.len()
+}
+
+// ============================================================================
+// Canonical Binary Codec (`"SDSC"` Trailer in `PEAU` Snapshots)
+// ============================================================================
+
+@deterministic
+pub fn SoundscapeRuntime.encode_bin(st: view SoundscapeRuntime, mut w: BinWriter) {
+    w.push_u32_le(st.seed)
+    w.push_u32_le(st.rng_state)
+    w.push_u32_le(st.global_max_voices)
+    w.push_u64_le(st.next_voice_id)
+    w.push_f64_le(st.sim_time_s)
+    w.push_bool(st.emit_audio_commands)
+    w.push_u64_le(st.total_spawned)
+    w.push_u64_le(st.total_expired)
+    w.push_u32_le(st.active_palette_count)
+    w.push_bool(st.tags_dirty)
+
+    w.push_u32_le(st.tags.len().to_u32())
+    for i in 0u64..st.tags.len() {
+        if st.tags.key_at(i) is .Some(k) && st.tags.val_at_view(i) is .Some(v) {
+            w.push_str(k.to_owned()); w.push_bool(v)
+        }
+    }
+
+    w.push_u32_le(st.palettes.len().to_u32())
+    for pi in 0u64..st.palettes.len() {
+        let p = st.palettes[pi]
+        w.push_str(p.id)
+        w.push_u32_le(p.max_voices); w.push_f32_le(p.fade_in_s); w.push_f32_le(p.fade_out_s)
+        w.push_u32_le(p.required_tags.len().to_u32())
+        for i in 0u64..p.required_tags.len() { w.push_str(p.required_tags[i]) }
+        w.push_u32_le(p.excluded_tags.len().to_u32())
+        for i in 0u64..p.excluded_tags.len() { w.push_str(p.excluded_tags[i]) }
+        w.push_u32_le(p.colors.len().to_u32())
+        for ci in 0u64..p.colors.len() {
+            let c = p.colors[ci]
+            w.push_str(c.id); w.push_str(c.sound_id); w.push_str(c.bus)
+            w.push_f32_le(c.min_interval_s); w.push_f32_le(c.max_interval_s)
+            w.push_f32_le(c.min_distance); w.push_f32_le(c.max_distance)
+            w.push_f32_le(c.min_elevation); w.push_f32_le(c.max_elevation)
+            w.push_f32_le(c.min_pitch); w.push_f32_le(c.max_pitch)
+            w.push_f32_le(c.min_gain); w.push_f32_le(c.max_gain)
+            w.push_f32_le(c.min_duration_s); w.push_f32_le(c.max_duration_s)
+            w.push_f32_le(c.fade_in_s); w.push_f32_le(c.fade_out_s)
+            w.push_f32_le(c.density); w.push_u32_le(c.max_voices)
+            w.push_u32_le(c.required_tags.len().to_u32())
+            for i in 0u64..c.required_tags.len() { w.push_str(c.required_tags[i]) }
+            w.push_u32_le(c.excluded_tags.len().to_u32())
+            for i in 0u64..c.excluded_tags.len() { w.push_str(c.excluded_tags[i]) }
+        }
+        let ps = st.palette_states[pi]
+        w.push_bool(ps.active); w.push_f32_le(ps.weight)
+        w.push_u32_le(ps.color_timers.len().to_u32())
+        for ti in 0u64..ps.color_timers.len() { w.push_f32_le(ps.color_timers[ti]) }
+    }
+
+    w.push_u32_le(st.active_voices.len().to_u32())
+    for vi in 0u64..st.active_voices.len() {
+        let v = st.active_voices[vi]
+        w.push_u64_le(v.voice_id); w.push_u32_le(v.palette_idx); w.push_u32_le(v.color_idx)
+        w.push_str(v.palette_id); w.push_str(v.color_id); w.push_str(v.sound_id); w.push_str(v.bus)
+        w.push_f32x3_le(v.position)
+        w.push_f32_le(v.base_gain); w.push_f32_le(v.current_gain); w.push_f32_le(v.pitch)
+        w.push_f32_le(v.elapsed_s); w.push_f32_le(v.duration_s)
+        w.push_f32_le(v.fade_in_s); w.push_f32_le(v.fade_out_s)
+        w.push_bool(v.releasing); w.push_f32_le(v.release_elapsed_s); w.push_f32_le(v.release_start_gain)
+    }
+
+    w.push_u32_le(st.last_events.len().to_u32())
+    for ei in 0u64..st.last_events.len() {
+        let e = st.last_events[ei]
+        w.push_u64_le(e.voice_id); w.push_str(e.palette_id); w.push_str(e.color_id)
+        w.push_str(e.sound_id); w.push_str(e.bus)
+        w.push_u8(match e.kind { .Spawned => 0u8, .Expired => 1u8 })
+        w.push_f32x3_le(e.position)
+        w.push_f32_le(e.gain); w.push_f32_le(e.base_gain); w.push_f32_le(e.pitch)
+        w.push_f32_le(e.duration_s); w.push_f32_le(e.fade_in_s); w.push_f32_le(e.fade_out_s)
+        w.push_f32_le(e.elapsed_s)
+    }
+}
+
+@deterministic
+pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> SoundscapeRuntime fails { AudioError } {
+    let seed = r.u32_le(bytes)?
+    let rng_state = r.u32_le(bytes)?
+    let global_max_voices = r.u32_le(bytes)?
+    let next_voice_id = r.u64_le(bytes)?
+    let sim_time_s = r.f64_le(bytes)?
+    let emit_audio_commands = r.bool(bytes)?
+    let total_spawned = r.u64_le(bytes)?
+    let total_expired = r.u64_le(bytes)?
+    let active_palette_count = r.u32_le(bytes)?
+    let tags_dirty = r.bool(bytes)?
+
+    let tag_len = r.u32_le(bytes)?.to_u64()
+    if tag_len > 4096u64 { fail audio_err("soundscape tags exceed limit") }
+    let tags = pe_codec.SortedMap.with_capacity<bool>(tag_len)
+    for _ in 0u64..tag_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.bool(bytes)?
+        let _ = tags.insert(move k, v)
+    }
+
+    let pal_len = r.u32_le(bytes)?.to_u64()
+    if pal_len > 512u64 { fail audio_err("soundscape palettes exceed limit") }
+    let palettes = Vec.with_capacity<SoundscapePalette>(pal_len)
+    let palette_states = Vec.with_capacity<SoundscapePaletteRt>(pal_len)
+    for _ in 0u64..pal_len {
+        let id = r.string(bytes, 128u64)?
+        let max_voices = r.u32_le(bytes)?
+        let fade_in_s = r.f32_le(bytes)?
+        let fade_out_s = r.f32_le(bytes)?
+        let req_len = r.u32_le(bytes)?.to_u64()
+        if req_len > 256u64 { fail audio_err("soundscape palette required_tags exceed limit") }
+        let required_tags = Vec.with_capacity<str>(req_len)
+        for _ in 0u64..req_len { required_tags.push(r.string(bytes, 128u64)?) }
+        let exc_len = r.u32_le(bytes)?.to_u64()
+        if exc_len > 256u64 { fail audio_err("soundscape palette excluded_tags exceed limit") }
+        let excluded_tags = Vec.with_capacity<str>(exc_len)
+        for _ in 0u64..exc_len { excluded_tags.push(r.string(bytes, 128u64)?) }
+        let col_len = r.u32_le(bytes)?.to_u64()
+        if col_len > 256u64 { fail audio_err("soundscape colors exceed limit") }
+        let colors = Vec.with_capacity<SoundscapeColor>(col_len)
+        for _ in 0u64..col_len {
+            let cid = r.string(bytes, 128u64)?
+            let sound_id = r.string(bytes, 128u64)?
+            let bus = r.string(bytes, 32u64)?
+            let min_interval_s = r.f32_le(bytes)?; let max_interval_s = r.f32_le(bytes)?
+            let min_distance = r.f32_le(bytes)?; let max_distance = r.f32_le(bytes)?
+            let min_elevation = r.f32_le(bytes)?; let max_elevation = r.f32_le(bytes)?
+            let min_pitch = r.f32_le(bytes)?; let max_pitch = r.f32_le(bytes)?
+            let min_gain = r.f32_le(bytes)?; let max_gain = r.f32_le(bytes)?
+            let min_duration_s = r.f32_le(bytes)?; let max_duration_s = r.f32_le(bytes)?
+            let c_fi = r.f32_le(bytes)?; let c_fo = r.f32_le(bytes)?
+            let density = r.f32_le(bytes)?; let c_max_v = r.u32_le(bytes)?
+            let creq_len = r.u32_le(bytes)?.to_u64()
+            if creq_len > 256u64 { fail audio_err("soundscape color required_tags exceed limit") }
+            let creq = Vec.with_capacity<str>(creq_len)
+            for _ in 0u64..creq_len { creq.push(r.string(bytes, 128u64)?) }
+            let cexc_len = r.u32_le(bytes)?.to_u64()
+            if cexc_len > 256u64 { fail audio_err("soundscape color excluded_tags exceed limit") }
+            let cexc = Vec.with_capacity<str>(cexc_len)
+            for _ in 0u64..cexc_len { cexc.push(r.string(bytes, 128u64)?) }
+            colors.push(SoundscapeColor {
+                id: move cid, sound_id: move sound_id, bus: move bus,
+                min_interval_s, max_interval_s, min_distance, max_distance,
+                min_elevation, max_elevation, min_pitch, max_pitch, min_gain, max_gain,
+                min_duration_s, max_duration_s, fade_in_s: c_fi, fade_out_s: c_fo,
+                density, max_voices: c_max_v, required_tags: move creq, excluded_tags: move cexc,
+            })
+        }
+        let ps_active = r.bool(bytes)?
+        let ps_weight = r.f32_le(bytes)?
+        let t_len = r.u32_le(bytes)?.to_u64()
+        if t_len != col_len { fail audio_err("soundscape color_timers length mismatch") }
+        let color_timers = Vec.with_capacity<f32>(t_len)
+        for _ in 0u64..t_len { color_timers.push(r.f32_le(bytes)?) }
+        palettes.push(SoundscapePalette {
+            id: move id, required_tags: move required_tags, excluded_tags: move excluded_tags,
+            max_voices, fade_in_s, fade_out_s, colors: move colors,
+        })
+        palette_states.push(SoundscapePaletteRt { active: ps_active, weight: ps_weight, color_timers: move color_timers })
+    }
+
+    let v_len = r.u32_le(bytes)?.to_u64()
+    if v_len > 4096u64 { fail audio_err("soundscape active_voices exceed limit") }
+    let active_voices = Vec.with_capacity<ActiveSoundscapeVoice>(v_len)
+    for _ in 0u64..v_len {
+        active_voices.push(ActiveSoundscapeVoice {
+            voice_id: r.u64_le(bytes)?, palette_idx: r.u32_le(bytes)?, color_idx: r.u32_le(bytes)?,
+            palette_id: r.string(bytes, 128u64)?, color_id: r.string(bytes, 128u64)?,
+            sound_id: r.string(bytes, 128u64)?, bus: r.string(bytes, 32u64)?,
+            position: r.f32x3_le(bytes)?,
+            base_gain: r.f32_le(bytes)?, current_gain: r.f32_le(bytes)?, pitch: r.f32_le(bytes)?,
+            elapsed_s: r.f32_le(bytes)?, duration_s: r.f32_le(bytes)?,
+            fade_in_s: r.f32_le(bytes)?, fade_out_s: r.f32_le(bytes)?,
+            releasing: r.bool(bytes)?, release_elapsed_s: r.f32_le(bytes)?, release_start_gain: r.f32_le(bytes)?,
+        })
+    }
+
+    let e_len = r.u32_le(bytes)?.to_u64()
+    if e_len > 4096u64 { fail audio_err("soundscape last_events exceed limit") }
+    let last_events = Vec.with_capacity<SoundscapeSpawnEvent>(e_len)
+    for _ in 0u64..e_len {
+        let voice_id = r.u64_le(bytes)?
+        let palette_id = r.string(bytes, 128u64)?
+        let color_id = r.string(bytes, 128u64)?
+        let sound_id = r.string(bytes, 128u64)?
+        let bus = r.string(bytes, 32u64)?
+        let kind: SoundscapeEventKind = match r.u8(bytes)? {
+            0u8 => .Spawned
+            1u8 => .Expired
+            _ => fail audio_err("invalid SoundscapeEventKind tag in snapshot")
+        }
+        last_events.push(SoundscapeSpawnEvent {
+            voice_id, palette_id: move palette_id, color_id: move color_id,
+            sound_id: move sound_id, bus: move bus, kind,
+            position: r.f32x3_le(bytes)?,
+            gain: r.f32_le(bytes)?, base_gain: r.f32_le(bytes)?, pitch: r.f32_le(bytes)?,
+            duration_s: r.f32_le(bytes)?, fade_in_s: r.f32_le(bytes)?, fade_out_s: r.f32_le(bytes)?,
+            elapsed_s: r.f32_le(bytes)?,
+        })
+    }
+
+    SoundscapeRuntime {
+        seed, rng_state, global_max_voices, next_voice_id, sim_time_s, emit_audio_commands,
+        tags: move tags, palettes: move palettes, palette_states: move palette_states,
+        active_voices: move active_voices, last_events: move last_events,
+        total_spawned, total_expired, active_palette_count, tags_dirty,
+    }
+}
+
+// ============================================================================
+// Opt-in CoW Mount Helpers on `AudioState` (O(1) Dormant When `.None`)
+// ============================================================================
+
+@deterministic
+pub fn AudioState.enable_soundscape(mut s: AudioState, move rt: SoundscapeRuntime) {
+    s.soundscape = .Some(std.Cow.new(move rt))
+}
+
+@deterministic
+pub fn AudioState.disable_soundscape(mut s: AudioState) {
+    s.soundscape = .None
+}
+
+@deterministic
+pub fn AudioState.set_soundscape_tag(mut s: AudioState, tag: str, active: bool) {
+    if s.soundscape is .None { return }
+    if std.mem.replace(mut s.soundscape, Option<std.Cow<SoundscapeRuntime>>.None) is .Some(sc) {
+        let cow = move sc
+        let own = cow.edit()
+        own[0u64].set_tag(tag, active)
+        s.soundscape = .Some(move cow)
+    }
+}
+
+@deterministic
+pub fn AudioState.soundscape_active_voice_count(s: AudioState) -> u64 {
+    if s.soundscape is .Some(sc) {
+        return sc.view().active_voices.len()
+    }
+    0u64
+}
