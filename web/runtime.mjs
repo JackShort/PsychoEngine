@@ -1802,6 +1802,9 @@ async function render(data) {
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
      ...camera,clearGi:data.rebuild||rebuildLevel,live:true}
+  // A stationary level preview should not cycle subpixel coverage on
+  // narrow lights. Keep the normal sampling policy for play, XR and film.
+  if(data.menu&&!sample&&!stereo)opts.jitter=false
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip

@@ -758,7 +758,15 @@ fn ShownScene.draw(
             desktop_forward_ue6_character_state(active, mut s.stage[0u64])
         }
         s.stage[0u64].picture.lens.look_preview=preview
-        let _ = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins, eff_project)?
+        // A menu repeatedly presents one simulation pose. Cycling the
+        // subpixel sample makes thin emissive edges blink through the UI.
+        // Leave temporal resolve enabled, and restore the play setting
+        // before propagating a presentation error or returning to the game.
+        let jitter = s.stage[0u64].options.jitter
+        if s.menu { s.stage[0u64].options.jitter = false }
+        let drawn = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins, eff_project)
+        s.stage[0u64].options.jitter = jitter
+        let _ = drawn?
         if s.hdr10_direct_active() {
             let _ = s.present_hdr10_to_swapchain(mut k, .None)?
         }
@@ -783,7 +791,7 @@ fn ShownScene.draw(
         s.picture[0u64].lens.seconds = seconds.to_f32()
         pe_stage.apply_conditions(mut s.picture[0u64], a.weather.current(), a.water_y)
         s.fresh = false
-        match s.effects.draw_picture(mut s.painter[0u64], mut k, s.picture[0u64], pe_render.Onset { cut }, t, plugins, eff_project) {
+        match s.effects.draw_picture(mut s.painter[0u64], mut k, s.picture[0u64], pe_render.Onset { cut, jitter: !s.menu }, t, plugins, eff_project) {
             .Ok(_) => {
                 if s.hdr10_direct_active() {
                     let _ = s.present_hdr10_to_swapchain(mut k, .None)?
@@ -802,7 +810,7 @@ fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), st
     if !s.stage.is_empty() {
         let cut = s.fresh
         let .Ok(rs) = try s.stage.pop() else { return .Err("no active scene painter") }
-        let res = rs.painter.next(mut k, rs.picture, pe_render.Onset { cut })
+        let res = rs.painter.next(mut k, rs.picture, pe_render.Onset { cut, jitter: !s.menu })
         s.stage.push(move rs)
         match res {
             .Ok(_) => {
@@ -813,7 +821,7 @@ fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), st
         }
     }
     if !s.picture.is_empty() && !s.painter.is_empty() {
-        match s.painter[0u64].next(mut k, s.picture[0u64], pe_render.Onset { cut: s.fresh }) {
+        match s.painter[0u64].next(mut k, s.picture[0u64], pe_render.Onset { cut: s.fresh, jitter: !s.menu }) {
             .Ok(_) => {
                 s.fresh = false
                 return .Ok(())
