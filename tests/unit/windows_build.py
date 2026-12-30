@@ -119,6 +119,30 @@ except KeyboardInterrupt:
 
 
 class ThreadedCompiler(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length file names")
+    def test_deep_compiler_shard_and_rewritten_sibling(self):
+        from unittest.mock import patch
+        import wasm_threads
+
+        with windows_build.temporary_directory() as folder:
+            parent = Path(folder) / ("a" * 110) / ("b" * 110)
+            source = parent / ("c" * 64 + ".ll")
+            extended = Path("\\\\?\\" + str(source))
+            extended.parent.mkdir(parents=True)
+            original = 'attributes #0 = { "target-features"="+simd128" }\n'
+            extended.write_text(original, encoding="utf-8")
+
+            def compile(command):
+                rewritten = Path(command[-1])
+                self.assertEqual(rewritten.parent, extended.parent)
+                self.assertIn("+atomics,+simd128", rewritten.read_text(encoding="utf-8"))
+                return 37
+
+            with patch.dict(os.environ, PE_THREAD_CC="clang"), patch.object(subprocess, "call", compile):
+                self.assertEqual(wasm_threads.compile_clang(["-c", "--", str(source)]), 37)
+            self.assertEqual(list(extended.parent.iterdir()), [extended])
+            self.assertEqual(extended.read_text(encoding="utf-8"), original)
+
     def test_clang_reads_the_changed_module_and_its_exit_code_comes_back(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
