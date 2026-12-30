@@ -12,7 +12,7 @@
 /// - Shadow-casting smoke / soft shadows (`haze_shadow.blood` + `MaterialPass.Haze` + `take_clouds`)
 /// - Custom whole-picture screen programs (`screen_programs.blood`: `with_graph_surfaces`,
 ///   `write_graph_targets`, `ScreenPrograms.record`)
-/// - Portable `interface.Atlas` UI overlay hook (`ui_pass.blood`: `encode_ui_atlas_overlay`)
+/// - Generic overlay camera view snapshots (`OverlayCameraView`, `Painter.overlay_camera_views`)
 /// - Generic display overlay & scene-capture read-only accessors for opt-in offline plugins
 ///   (e.g. `plugins/path-tracer`; strictly O(1) dormant, 0 GPU allocations, 0 path tracer code).
 ///
@@ -155,11 +155,6 @@ priv fn PainterScreen.new() -> PainterScreen {
     PainterScreen { moves: GraphMoves {} }
 }
 
-/// Optional portable `interface.Atlas` UI overlay attached to `Painter`.
-pub struct PainterUi {
-    pub pipelines: Option<UiOverlayPipelines> = .None
-}
-
 /// Generic display overlay & resolve override hooks used by opt-in offline render plugins
 /// (such as `pe-path-tracer`). Strictly O(1) dormant (`active == false`, 0 GPU leases).
 pub struct PainterDisplayOverride {
@@ -187,7 +182,6 @@ pub struct PainterExtras {
     /// mapped local lamp shadows under MegaLights (`false` by default; 0 allocs).
     pub plugin_needs_mapped_lamp_shadows: bool = false
     pub screen: PainterScreen
-    pub ui: PainterUi
     pub display_override: PainterDisplayOverride
     pub far_field: FarField
     pub toggles: RenderToggles
@@ -245,7 +239,6 @@ fn PainterExtras.new(
         clear: PainterClear {}
         haze: PainterHaze {}
         screen: PainterScreen.new()
-        ui: PainterUi {}
         display_override: PainterDisplayOverride {}
         far_field: FarField.new()
         toggles
@@ -1625,37 +1618,50 @@ fn Painter.rebind_composed_consumers(mut t: Painter, mut k: Keeper) fails { Keep
 }
 
 // ---------------------------------------------------------------------------
-// 13. Portable UI Overlay Hook (`ui_pass.blood`: `encode_ui_atlas_overlay`)
+// 13. Generic Overlay Camera View Snapshots (Consumed by Opt-In `plugins/ui`)
 // ---------------------------------------------------------------------------
 
-/// Lazily initializes `UiOverlayPipelines` (with R8 glyph pages AND RGBA8 bitmap color emoji array) on `Painter`.
-pub fn Painter.attach_ui(mut t: Painter, mut k: Keeper, atlas_w: u32, atlas_h: u32, glyph_pages: u32, initial_quads: u64) fails { pe_gpu_abi.AbiError } {
-    t.extras.ui.pipelines = .Some(UiOverlayPipelines.create(mut k.dev, atlas_w, atlas_h, glyph_pages, initial_quads)?)
+/// Generic projected camera view snapshot (unjittered VP matrix, viewport rect, depth view id,
+/// temporal depth sample offset) for opt-in overlay render plugins (`plugins/ui`).
+@derive(Eq, Show)
+pub struct OverlayCameraView {
+    pub vp: [f32; 16]
+    pub port: [u32; 4]
+    pub depth_view_id: u32
+    pub depth_offset: [f32; 2]
 }
 
-/// Encodes a portable `interface.Atlas` (including `ColorPatch` RGBA8 emoji + `COLR` glyphs + 3D diegetic panels)
-/// directly onto `Painter`'s `canvas.shown` target using `encode_ui_atlas_overlay`.
-pub fn Painter.draw_ui_atlas(
-    mut t: Painter,
-    mut k: Keeper,
-    mut e: pe_gpu_abi.CommandEncoder,
-    mut atlas: interface.Atlas,
-    planar: bool,
-) -> u32 fails { pe_gpu_abi.AbiError } {
-    if t.extras.ui.pipelines is .None {
-        let aw = if atlas.size[0u64] > 0u32 { atlas.size[0u64] } else { 256u32 }
-        let ah = if atlas.size[1u64] > 0u32 { atlas.size[1u64] } else { 256u32 }
-        t.attach_ui(mut k, aw, ah, 1u32, 256u64)?
+priv fn overlay_camera_from_frame(frame: FrameBlock, port: [u32; 4], depth: u32) -> OverlayCameraView {
+    // Reconstruct the stable camera from the exact frame that produced the
+    // depth image. Keep the sample offset when the scene uses temporal jitter.
+    let jitter = frame.row_at(OFF_FRAME_LENS)
+    let vp = [0.0f32; 16]
+    for i in 0u64..4u64 {
+        let col = frame.row_at(OFF_FRAME_CLIP + i * 16u64)
+        vp[i * 4u64] = col.x - jitter.y * col.w
+        vp[i * 4u64 + 1u64] = col.y - jitter.z * col.w
+        vp[i * 4u64 + 2u64] = col.z
+        vp[i * 4u64 + 3u64] = col.w
     }
-    let taken = std.mem.replace(mut t.extras.ui.pipelines, Option<UiOverlayPipelines>.None)
-    let .Some(ui) = taken else { return 0u32 }
-    let view = UiOverlayView.screen_default(t.shown[0u64], t.shown[1u64], t.canvas.depth.id)
-    let res = try encode_ui_atlas_overlay(mut ui, mut k.dev, mut e, t.canvas.shown.id, view, mut atlas, planar, false)
-    t.extras.ui.pipelines = .Some(move ui)
-    match res {
-        .Ok(n) => { t.extras.last_passes.push("ui atlas overlay"); n }
-        .Err(err) => fail err
+    OverlayCameraView {
+        vp, port, depth_view_id: depth
+        depth_offset: [jitter.y * 0.5f32, -jitter.z * 0.5f32]
     }
+}
+
+/// Returns per-screen unjittered camera view & depth binding snapshots for overlay plugins.
+pub fn Painter.overlay_camera_views(t: Painter, size: [u32; 2]) -> Vec<OverlayCameraView> {
+    let views = Vec.new<OverlayCameraView>()
+    if t.seats.screens.is_empty() {
+        views.push(overlay_camera_from_frame(t.last, [0u32, 0u32, size[0u64], size[1u64]], t.canvas.depth.id))
+    } else {
+        for i in 0u64..t.seats.screens.len() {
+            let screen = t.seats.screens[i]
+            let depth = match screen.ui_depth { .Some((_, v)) => v.id, .None => 0u32 }
+            views.push(overlay_camera_from_frame(screen.previous, screen.size.port, depth))
+        }
+    }
+    views
 }
 
 // ---------------------------------------------------------------------------

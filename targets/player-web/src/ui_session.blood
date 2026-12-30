@@ -4,7 +4,7 @@
 /// Supports loading `.pui` bundles (`Surface.load` / hot `Surface.replace`) AND raw CSS + Piece JSON trees,
 /// shared Venom menu programs and interactive event routing,
 /// live `semantics` emission, accessibility trees (`inspect`), snapshots/restores, and real
-/// `interface.UiDraw` quads/panels for `pe_render.encode_ui_overlay`.
+/// `interface.UiDraw` quads/panels for `pe_ui.encode_ui_overlay`.
 ///
 /// 100% Pure Venom (`caps: []`, zero FFI, zero host imports, Wasm32-clean).
 namespace pe_player_web
@@ -659,9 +659,9 @@ priv fn WebUiSession.sample_plane(
     let g=gb.view_of()
     let display=surf.resolve_viewport(u.viewport) catch { e => return .Err(e.message()) }
     let .Some(authored) = g[0u64].run.template else { return .Err("web session has no authored project") }
-    let batch=pe_render.sample_plane(surf.package,authored,g[0u64].run.state,alpha,display)?
+    let batch=pe_menu.sample_plane(surf.package,authored,g[0u64].run.state,alpha,display)?
     if batch is .Some(plan) {
-        pe_render.project_interface(mut surf,plan.clip,false)?
+        pe_menu.project_interface(mut surf,plan.clip,false)?
         u.plane=.Some(move plan)
     }
     .Ok(())
@@ -992,14 +992,14 @@ priv fn WebUiSession.send_event(
         return surf.event(event)?
     }
     let placed = match u.rig {
-        .Some(rig) => pe_render.place_xr_event(rig, event)
+        .Some(rig) => pe_menu.place_xr_event_at(rig.origin, rig.turn, event)
         .None => event.clone()
     }
     if u.attached_game != 0u64 {
         if std.hot.try_box_take<std.Box<WebGameSession>>(u.attached_game) is .Some(game) {
             defer { std.hot.box_put<std.Box<WebGameSession>>(u.attached_game, move game) }
             let g = game.view_of()
-            return pe_render.route_game_event(mut surf, placed, g[0u64].run.state.play)?
+            return pe_menu.route_game_event(mut surf, placed, g[0u64].run.state.play)?
         }
     }
     surf.event_in_scene(placed, interface.VoidTerrain {}, interface.NoPhysics {})?
@@ -1008,7 +1008,7 @@ priv fn WebUiSession.send_event(
 priv fn WebUiSession.panel(u: WebUiSession) -> Option<interface.Diegetic> {
     let .Some(spec) = u.diegetic else { return .None }
     if spec.space != "xr" { return .Some(spec.clone_d()) }
-    match u.rig { .Some(rig) => .Some(rig.place_diegetic(spec)), .None => .None }
+    match u.rig { .Some(rig) => .Some(pe_menu.place_diegetic_at(rig.origin, rig.turn, spec)), .None => .None }
 }
 
 fn WebUiSession.spatial(u: WebUiSession) -> bool {
@@ -1027,7 +1027,7 @@ fn WebUiSession.project(mut u: WebUiSession, vp: [f32; 16]) -> Result<(), str> {
     }
     if changed { surf.set_diegetic(desired) catch { e => return .Err(e.message()) } }
     let update = changed || (surf.tree.has_spatial() && surf.last_matrix != .Some(vp))
-    pe_render.project_interface(mut surf, vp, changed)?
+    pe_menu.project_interface(mut surf, vp, changed)?
     if !update { return .Ok(()) }
     let .Some(atlas) = u.atlas.take() else { return .Ok(()) }
     defer { u.atlas = .Some(move atlas) }

@@ -919,7 +919,9 @@ pub struct WebScenePainter {
     pub running: std.Box<pe_stage.RunningScene>
     pub present: Option<WebPresentBlit>
     pub live: WebLiveInspector
-    pub ui_pipes: Option<pe_render.UiOverlayPipelines>
+    // #if pe-ui
+    pub ui_pipes: Option<pe_ui.UiOverlayPipelines> = .None
+    // #endif pe-ui
     pub ui_apart: bool
     pub ui_layer_tex: Option<pe_gpu_abi.Image>
     pub ui_layer_view: Option<pe_gpu_abi.ImageView>
@@ -1842,7 +1844,6 @@ priv fn finish_web_scene_painter_boxed(
         effects: move effects
         present: move present_opt
         live: WebLiveInspector.new()
-        ui_pipes: .None
         ui_apart: false
         ui_layer_tex: .None
         ui_layer_view: .None
@@ -2178,8 +2179,13 @@ priv fn WebScenePainter.encode_layer(
     mut sp: WebScenePainter, mut ui: WebUiSession, mut enc: pe_gpu_abi.CommandEncoder, capture: bool,
 ) -> Result<u32, str> {
     let size = sp.interface_size()
-    let views = sp.running.view_of()[0u64].painter.interface_views(size)
-    if !views.is_empty() { ui.project(views[0u64].vp)? }
+    let cam_views = sp.running.view_of()[0u64].painter.overlay_camera_views(size)
+    if !cam_views.is_empty() { ui.project(cam_views[0u64].vp)? }
+    let n = 0u32
+    let _ = enc
+    let _ = capture
+    // #if pe-ui
+    let views = pe_ui.interface_views(sp.running.view_of()[0u64].painter, size)
     let headset = ui.rig is .Some(_)
     let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
     let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
@@ -2191,20 +2197,21 @@ priv fn WebScenePainter.encode_layer(
     if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() && video_rects.is_empty() { return .Ok(0u32) }
     sp.ensure_ui_layer(size[0u64], size[1u64])?
     let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
-    let n = pe_render.encode_interface_views(
+    n = pe_ui.encode_interface_views(
         mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, size, views.view_of(), headset, capture,
     )?
     if !video_rects.is_empty() {
         if std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
             let reg = move reg_in
-            let ov = pe_render.UiOverlayView.screen_default(size[0u64], size[1u64], 0u32)
-            let vc_res = try pe_render.encode_ui_video_panels(
+            let ov = pe_ui.UiOverlayView.screen_default(size[0u64], size[1u64], 0u32)
+            let vc_res = try pe_ui.encode_ui_video_panels(
                 mut reg, mut sp.keeper, mut enc, view.id, ov, video_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
             )
             sp.video_registry = .Some(move reg)
             if vc_res is .Ok(vc) { n += vc }
         }
     }
+    // #endif pe-ui
     .Ok(n)
 }
 
@@ -3158,7 +3165,7 @@ pub fn WebScenePainter.execute_ui_layer(
     if !ui.loaded { return .Err("no UI loaded") }
     sp.begin_stream()
     if !show {
-        let views = sp.running.view_of()[0u64].painter.interface_views(sp.interface_size())
+        let views = sp.running.view_of()[0u64].painter.overlay_camera_views(sp.interface_size())
         if !views.is_empty() { ui.project(views[0u64].vp)? }
         return .Ok(sp.keeper.dev.finish_frame())
     }
@@ -4875,12 +4882,20 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.end_object()
 
     jw.key("interface")
-    let primary=pe_render.UiOverlayView.screen_default(ui_size[0u64],ui_size[1u64],0u32)
+    let primary_vp = pe_math.Mat4.identity().to_cols_array()
+    let primary_depth_off: [f32; 2] = [0.0f32, 0.0f32]
     if ui.loaded {
-        let screens=rsl[0u64].painter.interface_views(ui_size)
-        if !screens.is_empty() { primary=screens[0u64] }
+        let screens = rsl[0u64].painter.overlay_camera_views(ui_size)
+        if !screens.is_empty() {
+            primary_vp = screens[0u64].vp
+            primary_depth_off = screens[0u64].depth_offset
+        }
     }
-    ui.write_graphics(mut jw,"interface",sp.ui_pipes,primary)
+    let ui_gpu_bytes = 0u64
+    // #if pe-ui
+    ui_gpu_bytes = match sp.ui_pipes { .Some(q) => q.memory_bytes, .None => 0u64 }
+    // #endif pe-ui
+    ui.write_graphics(mut jw, "interface", ui_gpu_bytes, primary_vp, primary_depth_off)
 
     jw.field_bool("inheritedMaterials", false)
     let vt = pool_rep.vt

@@ -637,3 +637,50 @@ test "Wave B4-NANITE-EXT: unlinked compile-time stripping removes 100% of pe-nan
         assert !web_off_fx.contains("pe_nanite_ext") && !web_off_fx.contains("pe-nanite-ext")
     }
 }
+
+test "Wave B2-UI-PASS: unlinked compile-time stripping removes 100% of pe-ui symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let ui_files: [str; 4] = [
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-desktop/src/play_project.blood",
+            "targets/player-web/src/scene_render.blood",
+            "targets/player-web/src/plane_renderer.blood",
+        ]
+        let linked_ui: [str; 1] = ["pe-ui"]
+        for i in 0u64..ui_files.len() {
+            let src = std.sys.Fs.read_text(ui_files[i])?
+            assert src.contains("// #if pe-ui") && src.contains("// #endif pe-ui")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_ui.")
+            assert !stripped.contains("pe-ui")
+            assert !stripped.contains("UiOverlayPipelines")
+            let .Ok(kept) = runtime_for_plugins(src, linked_ui, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_ui.")
+        }
+
+        // Offline custom desktop & web players without `pe-ui` carry 0 bytes of `plugins/ui`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_sc = text_of(off.files, "program/src/shown_scene.blood")
+        let off_pp = text_of(off.files, "program/src/play_project.blood")
+        assert !off_ws.contains("plugins/ui")
+        assert !off_pkg.contains("pe-ui")
+        assert !off_sc.contains("pe_ui.") && !off_sc.contains("pe-ui") && !off_sc.contains("UiOverlayPipelines")
+        assert !off_pp.contains("pe_ui.") && !off_pp.contains("pe-ui") && !off_pp.contains("UiOverlayPipelines")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_sr = text_of(web_off.files, "program/src/scene_render.blood")
+        let web_off_pr = text_of(web_off.files, "program/src/plane_renderer.blood")
+        assert !web_off_ws.contains("plugins/ui")
+        assert !web_off_pkg.contains("pe-ui")
+        assert !web_off_sr.contains("pe_ui.") && !web_off_sr.contains("pe-ui") && !web_off_sr.contains("UiOverlayPipelines")
+        assert !web_off_pr.contains("pe_ui.") && !web_off_pr.contains("pe-ui") && !web_off_pr.contains("UiOverlayPipelines")
+    }
+}
