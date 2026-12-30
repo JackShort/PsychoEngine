@@ -336,7 +336,7 @@ priv fn cast_moving_convex(
     sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
     tri: Option<[pe_math.DVec3; 3]>,
-    solved: bool = false, limit: f64 = 1.0,
+    solved: bool = false, limit: f64 = 1.0, protective: bool = false,
 ) -> Option<CastHit> {
     let relative = a.travel.sub(b.travel)
     let spin_a = motion_angular_bound(sa, ba, pa_idx, a)
@@ -380,8 +380,20 @@ priv fn cast_moving_convex(
         // sub-slop normal travel is still a continuous contact. Sweep to
         // the solver's penetration tolerance in this case, so rotation
         // into a deeper hit on the same piece still stops the island.
-        if iter == 0u64 && solved && c.gap > CAST_EPS && c.gap <= PHYS_SLOP {
-            allowance = PHYS_SLOP
+        if iter == 0u64 {
+            if protective && c.gap <= CAST_EPS {
+                // A regular substep or a previous impact already handled
+                // time zero. That does not rule out a second, deeper hit on
+                // the SAME piece during the remaining drift. Sweep one
+                // contact skin beyond this depth. Static support, a slide
+                // and a withdrawal do not cross that threshold.
+                allowance = PHYS_MARGIN - pe_math.f64_min(0.0, c.gap)
+            } else if solved && c.gap > CAST_EPS && c.gap <= PHYS_SLOP {
+                allowance = PHYS_SLOP
+            }
+        } else if allowance > 0.0 && c.gap > PHYS_MARGIN {
+            // The bodies parted. Any return is a fresh impact.
+            allowance = 0.0
         }
         let remaining = c.gap + allowance
         if remaining <= CAST_EPS {
@@ -402,7 +414,11 @@ priv fn cast_moving_convex(
         if approach < PHYS_EPS { return .None }
         let step = remaining / approach
         if rotating_solid && iter >= 2u64 && step < 1.0 - fraction {
-            step = solid_advance(sa, ba, pa_idx, a, sb, bb, pb_idx, b, fraction, c, step, spin_a, spin_b)
+            // The support bound is relative to the active threshold too.
+            // Keep the true witness gap for the response and reporting.
+            let bound = c
+            bound.gap = remaining
+            step = solid_advance(sa, ba, pa_idx, a, sb, bb, pb_idx, b, fraction, bound, step, spin_a, spin_b)
         }
         let next = fraction + step
         if next > 1.0 + PHYS_EPS { return .None }
@@ -575,7 +591,7 @@ priv fn cast_moving_mesh(
 priv fn cast_moving_one(
     sa: Shape, ba: Built, pa_idx: u64, a: BodyMotion,
     sb: Shape, bb: Built, pb_idx: u64, b: BodyMotion,
-    solved: bool, limit: f64,
+    solved: bool, limit: f64, protective: bool,
 ) -> Option<CastHit> {
     if sa is .Mesh { vertices, triangles } {
         if sb is .Mesh { .. } { return .None }
@@ -590,7 +606,7 @@ priv fn cast_moving_one(
         }
         return .None
     }
-    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit) {
+    match cast_moving_convex(sa, ba, pa_idx, a, sb, bb, pb_idx, b, .None, solved, limit, protective) {
         .Some(h) => if h.fraction > 1.0e-10 { .Some(h) } else { .None }
         .None => .None
     }
@@ -601,7 +617,7 @@ priv fn cast_moving_in(
     sa: Shape, ba: Built, a: BodyMotion,
     sb: Shape, bb: Built, b: BodyMotion,
     plane: Option<Plane>,
-    solved: Option<Feature>, limit: f64,
+    solved: Option<Feature>, limit: f64, protective: bool,
 ) -> Option<CastHit> {
     if plane is .Some(pl) {
         return match planar_cast(sa, a.p, a.q, a.travel, a.spin, a.center, sb, b.p, b.q, b.travel, b.spin, b.center, pl) {
@@ -612,7 +628,7 @@ priv fn cast_moving_in(
     let parts_a = ba.has_parts()
     let parts_b = bb.has_parts()
     if !parts_a && !parts_b {
-        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit)
+        return cast_moving_one(sa, ba, 0u64, a, sb, bb, 0u64, b, solved is .Some(_), limit, protective)
     }
     let na = ba.pieces()
     let nb = bb.pieces()
@@ -624,7 +640,7 @@ priv fn cast_moving_in(
         for j in 0u64..nb {
             if !ab.intersects(b_boxes[j]) { continue }
             let same = solved is .Some(f) && (!parts_a || f.part_a == i.to_u32()) && (!parts_b || f.part == j.to_u32())
-            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, limit) is .Some(h) {
+            if cast_moving_one(sa, ba, i, a, sb, bb, j, b, same, limit, protective) is .Some(h) {
                 let hit = h
                 if parts_b { hit.feature.part = j.to_u32() }
                 if parts_a { hit.feature.part_a = i.to_u32() }
@@ -861,6 +877,7 @@ priv struct CcdIsland {
     members: Vec<u64>
     links: Vec<u64>
     init_fraction: f64
+    init_witness: Option<(BodyPair, Feature)>
     init_passthroughs: Vec<(BodyPair, CastHit, bool)>
     any_ccd: bool
 }
@@ -989,11 +1006,12 @@ priv fn ccd_cast_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terr
     let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
     let bb: view Body = be.body.view()
     let bbt: view Built = be.built.view()
-    cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved, limit)
+    let protective = !a.sensor && !b.sensor && (a.is_dynamic() || b.is_dynamic())
+    cast_moving_in(ab.shape, abt, rigid_motion(a, dt), bb.shape, bbt, rigid_motion(b, dt), plane, solved, limit, protective)
 }
 
 @deterministic
-priv fn ccd_patch_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, margin: f64, plane: Option<Plane>) -> Patch {
+priv fn ccd_patch_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_terrain: bool, terrain: Terrain, margin: f64, plane: Option<Plane>, witness: Option<Feature>) -> Patch {
     let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
     let ab: view Body = ae.body.view()
     let abt: view Built = ae.built.view()
@@ -1003,6 +1021,10 @@ priv fn ccd_patch_pair(entries: [std.Cow<BodyEntry>], a: Rigid, b: Rigid, is_ter
     let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
     let bb: view Body = be.body.view()
     let bbt: view Built = be.built.view()
+    if witness is .Some(feat) && plane is .None && (abt.has_parts() || bbt.has_parts())
+        && feat.triangle_a == NONE_U32 && feat.triangle == NONE_U32 {
+        return hull_contacts(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, witness)
+    }
     pair_contacts_in(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, plane)
 }
 
@@ -1085,6 +1107,38 @@ priv fn dedup_body_pairs(mut xs: Vec<BodyPair>) {
     xs.truncate(w)
 }
 
+// Joint relaxation, friction or another point can bring a solved
+// contact back together. Project only the inward normal residual that
+// would carry it beyond slop over this drift. Do not undo restitution,
+// brake tangential travel or apply a second friction/restitution solve.
+@deterministic
+priv fn ccd_finish_normals(
+    mut contacts: [ContactConstraint], mut moving: [SolverBody], bodies: [Rigid], left: f64,
+) -> bool {
+    if left < 1.0e-12 { return false }
+    let changed = false
+    for ci in 0u64..contacts.len() {
+        let ga = contacts[ci].global_a
+        let gb = contacts[ci].global_b
+        if gb + 1u64 == bodies.len() || (!bodies[ga].ccd && !bodies[gb].ccd) { continue }
+        let ai = contacts[ci].pair.a.to_u64()
+        let bi = contacts[ci].pair.b.to_u64()
+        for pi in 0u64..contacts[ci].count {
+            let cp = contacts[ci].points[pi]
+            if !cp.touched || cp.normal_mass <= 0.0 { continue }
+            let vn = cp.normal_speed(moving[ai], moving[bi])
+            let space = pe_math.f64_max(cp.base_sep, 0.0)
+            if -vn * left <= space + PHYS_SLOP { continue }
+            let delta = cp.normal_mass * (-vn - space / left)
+            moving[ai].apply_axis_impulse(cp.n, cp.ia_n, delta, 1.0)
+            moving[bi].apply_axis_impulse(cp.n, cp.ib_n, delta, -1.0)
+            contacts[ci].points[pi].normal_impulse += delta
+            changed = true
+        }
+    }
+    changed
+}
+
 @deterministic
 priv fn solve_local_impact(
     config: PhysicsConfig,
@@ -1100,7 +1154,7 @@ priv fn solve_local_impact(
     island_id: u32,
     island: CcdIsland,
     mut local_members: [Rigid],
-    t_elapsed: f64,
+    t_elapsed: f64, left: f64, winner: Option<(BodyPair, Feature)>,
     allow_escalate: bool,
     mut local_obs: Vec<ObsRec>,
     mut local_supports: Vec<(u64, u64, f64)>,
@@ -1158,7 +1212,9 @@ priv fn solve_local_impact(
         let is_terrain = pair.b == terrain_idx
         let a = ccd_lookup(pair.a, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache)
         let b = if is_terrain { base_bodies[terrain_idx].clone_rigid() } else { ccd_lookup(pair.b, island_id, body_island, island.members.view_of(), local_members, base_bodies, cache) }
-        let patch = ccd_patch_pair(entries, a, b, is_terrain, terrain, PHYS_MARGIN, config.plane)
+        let witness: Option<Feature> = .None
+        if winner is .Some((cast_pair, feat)) && pair == cast_pair { witness = .Some(feat) }
+        let patch = ccd_patch_pair(entries, a, b, is_terrain, terrain, PHYS_MARGIN, config.plane, witness)
         let .Some((c, feat)) = patch.deepest_feature() else { continue }
         let sensor = a.sensor || b.sensor
         if sensor {
@@ -1268,11 +1324,24 @@ priv fn solve_local_impact(
     for ci in 0u64..contacts.len() {
         let pr = contacts[ci].pair
         contacts[ci].apply_restitution_at(mut moving.slice_mut(0u64, n_mv), pr.a.to_u64(), pr.b.to_u64())
-        contacts[ci].record_substep_impulse()
     }
     if !joint_ws.rows.is_empty() {
         joint_ws.relax(mut moving.slice_mut(0u64, n_mv), 0.0, rules.joint_passes, contacts.is_empty())
     }
+    if config.plane is .None {
+        // Couple any correction back into the existing joint rows, but
+        // never finish an impact with a joint-only pass into the surface.
+        let nc = contacts.len()
+        let nr = joint_ws.rows.len()
+        for pass in 0u64..iters {
+            if !ccd_finish_normals(mut contacts.slice_mut(0u64, nc), mut moving.slice_mut(0u64, n_mv), base_bodies, left) { break }
+            if nr > 0u64 && pass + 1u64 < iters {
+                let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, n_mv), 0.0, false, true, false)
+                let _ = solve_rows_dir(mut joint_ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, n_mv), 0.0, false, false, false)
+            }
+        }
+    }
+    for ci in 0u64..contacts.len() { contacts[ci].record_substep_impulse() }
 
     for s in 0u64..moving.len() {
         let sb = moving[s]
@@ -1378,8 +1447,10 @@ priv fn advance_island(
 
     for impact_iter in 0u64..(MAX_ISLAND_IMPACTS + 1u64) {
         let local_fraction = 1.0
+        let winner: Option<(BodyPair, Feature)> = .None
         if impact_iter == 0u64 {
             local_fraction = island.init_fraction
+            winner = island.init_witness
             for k in 0u64..island.init_passthroughs.len() {
                 let (pair, hit, sensor) = island.init_passthroughs[k]
                 if hit.fraction <= local_fraction + 1.0e-10 {
@@ -1489,6 +1560,7 @@ priv fn advance_island(
                             }
                         } else if hit.fraction < local_fraction {
                             local_fraction = hit.fraction
+                            winner = .Some((pair, hit.feature))
                         }
                     }
                 }
@@ -1527,7 +1599,7 @@ priv fn advance_island(
         if solve_local_impact(
             config, entries, terrain, rules, links, excluded, fixed_bounds, base_bodies, body_island,
             mobile_t0_bounds, island_id, island, mut local_members.slice_mut(0u64, nm),
-            t_elapsed, allow_escalate, mut local_obs, mut local_supports,
+            t_elapsed, left, winner, allow_escalate, mut local_obs, mut local_supports,
         )? is .Some(esc_pair) {
             return .Ok(.Escalate { pair: esc_pair })
         }
@@ -1771,7 +1843,7 @@ pub fn travel_islands(
                 root_to_island[r] = nid
                 islands.push(CcdIsland {
                     members: Vec.new<u64>(), links: Vec.new<u64>(),
-                    init_fraction: 1.0, init_passthroughs: Vec.new<(BodyPair, CastHit, bool)>(), any_ccd: false,
+                    init_fraction: 1.0, init_witness: .None, init_passthroughs: Vec.new<(BodyPair, CastHit, bool)>(), any_ccd: false,
                 })
                 nid
             } else {
@@ -1792,6 +1864,7 @@ pub fn travel_islands(
             let id = if body_island[h.pair.a] != NONE_U32 { body_island[h.pair.a] } else { body_island[h.pair.b] }
             if id != NONE_U32 && h.cast.fraction < islands[id.to_u64()].init_fraction {
                 islands[id.to_u64()].init_fraction = h.cast.fraction
+                islands[id.to_u64()].init_witness = .Some((h.pair, h.cast.feature))
             }
         }
         for k in 0u64..passthrough_hits.len() {

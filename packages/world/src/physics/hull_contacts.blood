@@ -600,6 +600,7 @@ fn piece_vs_tri_separation(
 fn hull_contacts(
     shape_a: Shape, built_a: Built, pa: pe_math.DVec3, qa: pe_math.DQuat,
     shape_b: Shape, built_b: Built, pb: pe_math.DVec3, qb: pe_math.DQuat, margin: f64,
+    impact: Option<Feature> = .None,
 ) -> Patch {
     let parts_a = built_a.has_parts()
     let parts_b = built_b.has_parts()
@@ -608,6 +609,7 @@ fn hull_contacts(
     let boxes = Vec.with_capacity<Bounds>(built_b.pieces())
     for j in 0u64..built_b.pieces() { boxes.push(piece_bounds(shape_b, built_b, j, pb, qb)) }
     let hidden: Option<(Contact, Feature)> = .None
+    let incident: Option<Contact> = .None
     for i in 0u64..built_a.pieces() {
         let space = piece_bounds(shape_a, built_a, i, pa, qa).grow(margin)
         for j in 0u64..boxes.len() {
@@ -620,12 +622,32 @@ fn hull_contacts(
                 if parts_a { feature.part_a = i.to_u32() }
                 if built_a.shows(i, pa, qa, c.flipped()) && built_b.shows(j, pb, qb, c) {
                     out.add_feature(c, feature)
+                    if impact is .Some(hit) && feature == hit {
+                        let deeper = match incident { .Some(old) => c.gap < old.gap, .None => true }
+                        if deeper { incident = .Some(c) }
+                    }
                 } else if c.gap <= PHYS_EPS {
                     let deeper = match hidden { .Some((old, _)) => c.gap < old.gap, .None => true }
                     if deeper { hidden = .Some((c, feature)) }
                 }
             }
         }
+    }
+    // Area reduction can discard an entire contact patch on a second
+    // part, including the feature which just stopped a CCD drift. Keep
+    // its actual post-drift witness, only if still exposed and in reach.
+    if out.count == 4u64 && incident is .Some(c) && impact is .Some(hit) {
+        let kept = false
+        let shallow = 0u64
+        for k in 0u64..out.count {
+            let old = out.data[k]
+            if out.features[k] == hit || (dvec3_dist_sq(old.p, c.p) < 1.0e-12 && old.n.dot(c.n) > 0.9999) {
+                kept = true
+                break
+            }
+            if old.gap > out.data[shallow].gap { shallow = k }
+        }
+        if !kept { out.data[shallow] = c; out.features[shallow] = hit }
     }
     // What is so deep inside that it touches only between parts still has to get out
     if out.count == 0u64 { if hidden is .Some((c, feature)) { out.add_feature(c, feature) } }

@@ -673,6 +673,45 @@ fn HullSet.turning(s: HullSet, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
     most
 }
 
+/// A concave fold exposes both faces at their shared divider. The far
+/// vertices of the other part can project past the witness even though
+/// the witness moves immediately into free space on BOTH sides. Require
+/// a real common plane plus a distinct incident surface which the other
+/// part crosses. Flat tiles, interior partitions and convex ridges do
+/// not satisfy both sides of this test.
+@deterministic
+priv fn leaves_fold(a: view Hull, b: view Hull, point: pe_math.DVec3, out: pe_math.DVec3, slack: f64) -> bool {
+    if a.curve is .Some(_) || b.curve is .Some(_) { return false }
+    let divider = false
+    let exposed = false
+    for i in 0u64..a.facets.faces.len() {
+        let n = a.corners.normals[i]
+        if std.f64.abs(n.dot(point.sub(a.on_face(i)))) > slack { continue }
+        let across = false
+        for j in 0u64..b.facets.faces.len() {
+            let m = b.corners.normals[j]
+            if m.dot(n) < -0.999999 && std.f64.abs(m.dot(point.sub(b.on_face(j)))) <= slack {
+                across = true
+                break
+            }
+        }
+        if across {
+            // The divider by itself is never a face to push against.
+            if std.f64.abs(n.dot(out)) > 0.999999 { return false }
+            divider = true
+        } else if !exposed && n.dot(out) > 1.0e-8 {
+            for k in 0u64..b.corners.points.len() {
+                if n.dot(b.corners.points[k].sub(point)) > 2.0 * slack {
+                    exposed = true
+                    break
+                }
+            }
+        }
+        if divider && exposed { return true }
+    }
+    false
+}
+
 /// Whether what touches a part at `point` can leave towards `out`, or whether another part is there.
 /// Both are in the axes of the body. A ball that rolls over a floor of many parts would trip over
 /// their edges otherwise.
@@ -680,7 +719,10 @@ fn HullSet.turning(s: HullSet, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
 fn HullSet.is_outside(s: HullSet, part: u64, point: pe_math.DVec3, out: pe_math.DVec3) -> bool {
     for k in 0u64..s.hulls[part].touching.len() {
         let near = s.hulls[part].touching[k]
-        if s.hulls[near.part.to_u64()].blocks(point, out, near.slack) { return false }
+        let j = near.part.to_u64()
+        if !s.hulls[j].blocks(point, out, near.slack) { continue }
+        if !leaves_fold(s.hulls[part], s.hulls[j], point, out, near.slack)
+            || !leaves_fold(s.hulls[j], s.hulls[part], point, out, near.slack) { return false }
     }
     true
 }
