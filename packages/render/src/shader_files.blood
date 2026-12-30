@@ -19094,7 +19094,10 @@ const RESTIR_PFLAG_TEMPORAL_RESET: u32 = 4u;
 const RESTIR_PFLAG_USE_SHADOW_RAYS: u32 = 8u;
 const RESTIR_PFLAG_FORCE_FINAL_VIS: u32 = 16u;
 const RESTIR_PFLAG_USE_SCENE_BVH: u32 = 32u;
+const RESTIR_PFLAG_USE_HWRT_TLAS: u32 = 64u;
 const RESTIR_BVH_LEAF_BIT: u32 = 0x80000000u;
+const RESTIR_HWRT_TLAS_MAGIC: u32 = 0x53414c54u;
+const RESTIR_HWRT_TBVH_MAGIC: u32 = 0x54425648u;
 
 
 struct RestirParams {
@@ -19702,6 +19705,117 @@ fn restir_trace_scene_bvh_any_hit(orig: vec3f, dir: vec3f, inv_dir: vec3f, t_min
     return false;
 }
 
+fn restir_tlas_f32(w: u32) -> f32 {
+    let el = restir_occluders[w >> 3u];
+    let lane = w & 7u;
+    if lane < 4u {
+        if lane == 0u { return el.bmin_pad.x; }
+        if lane == 1u { return el.bmin_pad.y; }
+        if lane == 2u { return el.bmin_pad.z; }
+        return el.bmin_pad.w;
+    }
+    if lane == 4u { return el.bmax_flags.x; }
+    if lane == 5u { return el.bmax_flags.y; }
+    if lane == 6u { return el.bmax_flags.z; }
+    return el.bmax_flags.w;
+}
+
+fn restir_tlas_u32(w: u32) -> u32 {
+    return bitcast<u32>(restir_tlas_f32(w));
+}
+
+fn restir_trace_hwrt_tlas_any_hit(orig: vec3f, dir: vec3f, inv_dir: vec3f, t_min: f32, t_max: f32) -> bool {
+    let n_words = arrayLength(&restir_occluders) * 8u;
+    if (n_words < 32u) || (restir_tlas_u32(0u) != RESTIR_HWRT_TLAS_MAGIC) {
+        return false;
+    }
+    let used = restir_tlas_u32(3u);
+    if used == 0u {
+        return false;
+    }
+    let payload_off = 16u + (used * 16u);
+    if ((payload_off + 16u) > n_words) || (restir_tlas_u32(payload_off) != RESTIR_HWRT_TBVH_MAGIC) {
+        return false;
+    }
+    let wmin = vec3f(restir_tlas_f32(8u), restir_tlas_f32(9u), restir_tlas_f32(10u));
+    let wmax = vec3f(restir_tlas_f32(12u), restir_tlas_f32(13u), restir_tlas_f32(14u));
+    if !restir_ray_hits_aabb(orig, inv_dir, t_min, t_max, wmin, wmax) {
+        return false;
+    }
+    let inst_accel_off = restir_tlas_u32(payload_off + 2u);
+    let max_inst = min(used, 256u);
+    for (var ii = 0u; ii < max_inst; ii = ii + 1u) {
+        let ib = inst_accel_off + (ii * 16u);
+        if (ib + 16u) > n_words {
+            break;
+        }
+        let n_off = restir_tlas_u32(ib + 12u);
+        let n_cnt = restir_tlas_u32(ib + 13u);
+        let t_off = restir_tlas_u32(ib + 14u);
+        let t_cnt = restir_tlas_u32(ib + 15u);
+        if (n_cnt == 0u) || (t_cnt == 0u) || ((n_off + (n_cnt * 8u)) > n_words) || ((t_off + (t_cnt * 12u)) > n_words) {
+            continue;
+        }
+        let r0 = vec4f(restir_tlas_f32(ib + 0u), restir_tlas_f32(ib + 1u), restir_tlas_f32(ib + 2u), restir_tlas_f32(ib + 3u));
+        let r1 = vec4f(restir_tlas_f32(ib + 4u), restir_tlas_f32(ib + 5u), restir_tlas_f32(ib + 6u), restir_tlas_f32(ib + 7u));
+        let r2 = vec4f(restir_tlas_f32(ib + 8u), restir_tlas_f32(ib + 9u), restir_tlas_f32(ib + 10u), restir_tlas_f32(ib + 11u));
+        let lo = vec3f(dot(r0, vec4f(orig, 1.0)), dot(r1, vec4f(orig, 1.0)), dot(r2, vec4f(orig, 1.0)));
+        let ld = vec3f(dot(r0.xyz, dir), dot(r1.xyz, dir), dot(r2.xyz, dir));
+        let sld = vec3f(
+            select(ld.x, select(-1e-8, 1e-8, ld.x >= 0.0), abs(ld.x) < 1e-8),
+            select(ld.y, select(-1e-8, 1e-8, ld.y >= 0.0), abs(ld.y) < 1e-8),
+            select(ld.z, select(-1e-8, 1e-8, ld.z >= 0.0), abs(ld.z) < 1e-8),
+        );
+        let linv = vec3f(1.0) / sld;
+        var stk: array<u32, 32>;
+        var sp = 0u;
+        stk[0u] = 0u;
+        sp = 1u;
+        for (var step = 0u; step < 256u; step = step + 1u) {
+            if sp == 0u {
+                break;
+            }
+            sp = sp - 1u;
+            let ni = stk[sp];
+            if ni >= n_cnt {
+                continue;
+            }
+            let nb = n_off + (ni * 8u);
+            let bmin = vec3f(restir_tlas_f32(nb + 0u), restir_tlas_f32(nb + 1u), restir_tlas_f32(nb + 2u));
+            let bmax = vec3f(restir_tlas_f32(nb + 4u), restir_tlas_f32(nb + 5u), restir_tlas_f32(nb + 6u));
+            if !restir_ray_hits_aabb(lo, linv, t_min, t_max, bmin, bmax) {
+                continue;
+            }
+            let left_first = restir_tlas_u32(nb + 3u);
+            let tri_cnt = restir_tlas_u32(nb + 7u);
+            if tri_cnt > 0u {
+                let end_t = min(left_first + tri_cnt, t_cnt);
+                for (var ti = left_first; ti < end_t; ti = ti + 1u) {
+                    let tb = t_off + (ti * 12u);
+                    let v0 = vec3f(restir_tlas_f32(tb + 0u), restir_tlas_f32(tb + 1u), restir_tlas_f32(tb + 2u));
+                    let e1 = vec3f(restir_tlas_f32(tb + 4u), restir_tlas_f32(tb + 5u), restir_tlas_f32(tb + 6u));
+                    let e2 = vec3f(restir_tlas_f32(tb + 8u), restir_tlas_f32(tb + 9u), restir_tlas_f32(tb + 10u));
+                    if restir_ray_hits_tri(lo, ld, t_min, t_max, v0, e1, e2) {
+                        return true;
+                    }
+                }
+            } else {
+                let lc = left_first;
+                let rc = left_first + 1u;
+                if (rc < n_cnt) && (sp < 31u) {
+                    stk[sp] = rc;
+                    sp = sp + 1u;
+                }
+                if (lc < n_cnt) && (sp < 31u) {
+                    stk[sp] = lc;
+                    sp = sp + 1u;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn restir_trace_visibility(
     p: vec3f,
     n: vec3f,
@@ -19712,9 +19826,10 @@ fn restir_trace_visibility(
     if (restir_pflags() & RESTIR_PFLAG_USE_SHADOW_RAYS) == 0u {
         return 1.0;
     }
+    let use_hwrt_tlas = (restir_pflags() & RESTIR_PFLAG_USE_HWRT_TLAS) != 0u;
     let use_scene_bvh = (restir_pflags() & RESTIR_PFLAG_USE_SCENE_BVH) != 0u;
     let occ_n = restir_occluder_count();
-    if !use_scene_bvh && (occ_n == 0u) {
+    if (!use_hwrt_tlas) && (!use_scene_bvh) && (occ_n == 0u) {
         return 1.0;
     }
     let n_lights = restir_params.screen_dims.z;
@@ -19730,7 +19845,7 @@ fn restir_trace_visibility(
     if ev.valid == 0u {
         return 0.0;
     }
-    let bias_n = select(1e-3, 5e-3, use_scene_bvh);
+    let bias_n = select(1e-3, 5e-3, use_scene_bvh || use_hwrt_tlas);
     let orig = select(p + (n * bias_n), p, is_vol);
     let seg = ev.pos - orig;
     let seg_len = length(seg);
@@ -19745,6 +19860,12 @@ fn restir_trace_visibility(
     );
     let inv_dir = vec3f(1.0) / safe_dir;
     let t_end = seg_len - bias_n;
+    if use_hwrt_tlas {
+        if restir_trace_hwrt_tlas_any_hit(orig, dir, inv_dir, 1e-3, t_end) {
+            return 0.0;
+        }
+        return 1.0;
+    }
     if use_scene_bvh {
         if restir_trace_scene_bvh_any_hit(orig, dir, inv_dir, 1e-3, t_end) {
             return 0.0;

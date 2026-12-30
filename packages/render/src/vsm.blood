@@ -2428,6 +2428,65 @@ fn vsm_fwd_quad(lvl_idx: u32, pool_texels: vec2f, vtex: vec2f, ref_z: f32) -> f3
    );
    return vsm_sun_compare_quad(vsm_fwd_phys_pool, vsm_fwd_shadow_cmp, pool_texels, vtex, ref_z, entries);
 }
+fn vsm_fwd_load_depth(lvl_idx: u32, t: vec2i) -> vec2f {
+   if (t.x < 0) || (t.y < 0) || (t.x >= 16384) || (t.y >= 16384) { return vec2f(1., 0.); }
+   let vp = vec2u(t) >> vec2u(7u);
+   let entry = vsm_fwd_entry(lvl_idx, vp);
+   if (entry & VSM_SUN_FLAG_MAPPED) == 0u { return vec2f(1., 0.); }
+   let phys_page = vec2u(entry & 63u, (entry >> 6u) & 63u);
+   let local_px = vec2u(t) & vec2u(127u);
+   let phys_px = vec2i((phys_page << vec2u(7u)) + local_px);
+   let d = textureLoad(vsm_fwd_phys_pool, phys_px, 0, 0);
+   return vec2f(d, 1.);
+}
+fn vsm_fwd_sample_sun_pcf(lvl_idx: u32, pool_texels: vec2f, vtex: vec2f, ref_z: f32, radius_texels: f32, spin: f32) -> f32 {
+   let cs = cos(spin); let sn = sin(spin);
+   let o0 = vec2f((.3827 * cs) + (.9239 * sn), (.3827 * sn) - (.9239 * cs)) * radius_texels;
+   let o1 = vec2f((.9239 * cs) - (.3827 * sn), (.9239 * sn) + (.3827 * cs)) * radius_texels;
+   return .25 * (
+      vsm_fwd_quad(lvl_idx, pool_texels, vtex + o0, ref_z) +
+      vsm_fwd_quad(lvl_idx, pool_texels, vtex - o0, ref_z) +
+      vsm_fwd_quad(lvl_idx, pool_texels, vtex + o1, ref_z) +
+      vsm_fwd_quad(lvl_idx, pool_texels, vtex - o1, ref_z)
+   );
+}
+fn vsm_sample_sun_pcss(lvl_idx: u32, pool_texels: vec2f, vtex: vec2f, ref_z: f32, spin: f32) -> f32 {
+   let lvl = vsm_fwd_clipmaps[lvl_idx];
+   let texel_m = max(lvl.metrics.y, 1e-5);
+   let span_m = max(lvl.metrics.z, 1.);
+   let search_texels = clamp(.45 / texel_m, 1.5, 16.);
+   let bias_z = ((.5 * texel_m) + .02) / span_m;
+   var blocker_sum = 0.;
+   var blocker_cnt = 0.;
+   let g_angle = 2.39996323;
+   for (var k = 0u; k < 8u; k = k + 1u) {
+      let r = sqrt((f32(k) + .5) * .125) * search_texels;
+      let ang = spin + (f32(k) * g_angle);
+      let tap = vtex + (vec2f(cos(ang), sin(ang)) * r);
+      let d = vsm_fwd_load_depth(lvl_idx, vec2i(floor(tap)));
+      if (d.y > .5) && (d.x < (ref_z - bias_z)) {
+         blocker_sum = blocker_sum + d.x;
+         blocker_cnt = blocker_cnt + 1.;
+      }
+   }
+   if blocker_cnt == 0. {
+      return vsm_fwd_sample_sun_pcf(lvl_idx, pool_texels, vtex, ref_z, 1.15, spin);
+   }
+   if blocker_cnt >= 8. {
+      return 0.;
+   }
+   let gap_m = max(0., ref_z - (blocker_sum / blocker_cnt)) * span_m;
+   let penumbra_m = clamp(gap_m * .035, 1.15 * texel_m, .45);
+   let disk_texels = clamp(penumbra_m / texel_m, 1.15, search_texels);
+   var lit_sum = 0.;
+   for (var k = 0u; k < 12u; k = k + 1u) {
+      let r = sqrt((f32(k) + .5) / 12.) * disk_texels;
+      let ang = spin + (f32(k) * g_angle);
+      let tap = vtex + (vec2f(cos(ang), sin(ang)) * r);
+      lit_sum = lit_sum + vsm_fwd_quad(lvl_idx, pool_texels, tap, ref_z);
+   }
+   return lit_sum * (1. / 12.);
+}
 fn vsm_fwd_sample_sun(p: vec3f, n: vec3f, plane: vec3f, px: vec2f) -> f32 {
    let level_count = vsm_fwd_params.screen_dims.z;
    if level_count == 0u || arrayLength(&vsm_fwd_clipmaps) == 0u { return 1.; }
@@ -2451,15 +2510,7 @@ fn vsm_fwd_sample_sun(p: vec3f, n: vec3f, plane: vec3f, px: vec2f) -> f32 {
       let vtex = uv * VSM_SUN_VIRTUAL_RES;
       let ref_z = clamp(proj.z - clamp((texel_m * 1.5 + .01) / span_m, 1e-5, .003), 0., 1.);
       let spin = fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))) * 6.2831853;
-      let cs = cos(spin); let sn = sin(spin);
-      let o0 = vec2f(.3827 * cs + .9239 * sn, .3827 * sn - .9239 * cs) * 1.25;
-      let o1 = vec2f(.9239 * cs - .3827 * sn, .9239 * sn + .3827 * cs) * 1.25;
-      return .25 * (
-         vsm_fwd_quad(li, pool_texels, vtex + o0, ref_z) +
-         vsm_fwd_quad(li, pool_texels, vtex - o0, ref_z) +
-         vsm_fwd_quad(li, pool_texels, vtex + o1, ref_z) +
-         vsm_fwd_quad(li, pool_texels, vtex - o1, ref_z)
-      );
+      return vsm_sample_sun_pcss(li, pool_texels, vtex, ref_z, spin);
    }
    return 1.;
 }
@@ -2481,4 +2532,20 @@ pub fn VsmLiveStage.give_back(s: VsmLiveStage, mut k: Keeper) {
     ])
     s.gpu.leave(mut k)
     s.pipes.leave(mut k)
+}
+
+test "W12C-3: specialize_forward_vsm upgrades to variable-penumbra PCSS (vsm_sample_sun_pcss) cleanly" {
+    let stub = "/*OE_VSM_BINDINGS*/\nfn umbra_on(p:vec3f,n:vec3f,plane:vec3f,px:vec2f)->f32{/*OE_VSM_UMBRA*/}"
+    let off = specialize_forward_vsm(stub, false)
+    assert off == stub
+    let on = specialize_forward_vsm(stub, true)
+    assert !(place(on, "fn vsm_sample_sun_pcss(") is .None)
+    assert !(place(on, "fn vsm_fwd_load_depth(") is .None)
+    assert !(place(on, "fn vsm_fwd_sample_sun_pcf(") is .None)
+    assert !(place(on, "2.39996323") is .None)
+    assert !(place(on, "for (var k = 0u; k < 12u;") is .None)
+    assert !(place(on, "return vsm_sample_sun_pcss(li, pool_texels, vtex, ref_z, spin);") is .None)
+    assert find_wgsl_hidden_builtins(on).is_empty()
+    assert find_wgsl_unclear_operators(on).is_empty()
+    assert find_wgsl_lost_stores(on).is_empty()
 }

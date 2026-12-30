@@ -311,7 +311,7 @@ DRIVER(group_entry, U binding, U type, U resource, U from, U size) {
         entry.sampler = c.get<Sampler>(resource);
     else if (type == 13) { // RES_TLAS
         auto *tlas = c.getRef<std::shared_ptr<TlasResource>>(resource);
-        if (!tlas || !*tlas || !(*tlas)->tlasBuffer)
+        if (!tlas || !*tlas || !(*tlas)->tlasBuffer || (*tlas)->tlasBuffer.GetSize() < 64u)
             return j.fail("TLAS resource is absent or uninitialized");
         entry.buffer = (*tlas)->tlasBuffer;
         entry.offset = 0;
