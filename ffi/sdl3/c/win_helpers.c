@@ -7,6 +7,7 @@
 #if defined(_WIN32)
 #include "pe_sdl3_shim.h"
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_video.h>
 #include <windows.h>
@@ -14,6 +15,7 @@
 /* In pe_sdl3_shim.c. */
 void pe_sdl_system_ends(void);
 void pe_sdl_win_watch_session(SDL_Window *win);
+bool pe_sdl_win_set_draggable(SDL_Window *win, bool enabled);
 bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg);
 
 /* When somebody signs out or shuts down, Windows sends WM_ENDSESSION straight to the window's
@@ -32,6 +34,18 @@ static void (*g_fetch)(void *);
 static void  *g_fetch_arg;
 
 static const wchar_t PE_SDL_PROC[] = L"PsychoEngine.SdlProc";
+static const wchar_t PE_ALT_DRAG[] = L"PsychoEngine.AltDrag";
+
+/* On Windows, SDL_HITTEST_NORMAL is HTCLIENT even over the standard
+ * decoration. Keep native hit testing and promote only client points
+ * to caption drags when an application explicitly enables Alt+drag. */
+bool pe_sdl_win_set_draggable(SDL_Window *win, bool enabled) {
+    HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!hwnd || !GetPropW(hwnd, PE_SDL_PROC)) return false;
+    if (enabled) return SetPropW(hwnd, PE_ALT_DRAG, (HANDLE)(uintptr_t)1) != 0;
+    RemovePropW(hwnd, PE_ALT_DRAG);
+    return true;
+}
 
 static LRESULT CALLBACK pe_win_proc(HWND hwnd, UINT msg, WPARAM wide, LPARAM lng) {
     WNDPROC sdl = (WNDPROC)GetPropW(hwnd, PE_SDL_PROC);
@@ -47,12 +61,18 @@ static LRESULT CALLBACK pe_win_proc(HWND hwnd, UINT msg, WPARAM wide, LPARAM lng
             }
             return 0;
         case WM_NCDESTROY:
+            RemovePropW(hwnd, PE_ALT_DRAG);
             RemovePropW(hwnd, PE_SDL_PROC);
             break;
         default:
             break;
     }
-    return sdl ? CallWindowProcW(sdl, hwnd, msg, wide, lng) : DefWindowProcW(hwnd, msg, wide, lng);
+    LRESULT result = sdl ? CallWindowProcW(sdl, hwnd, msg, wide, lng) : DefWindowProcW(hwnd, msg, wide, lng);
+    if (msg == WM_NCHITTEST && result == HTCLIENT && GetPropW(hwnd, PE_ALT_DRAG)) {
+        SDL_Keymod mod = SDL_GetModState();
+        if ((mod & SDL_KMOD_ALT) != 0 && (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) == 0) return HTCAPTION;
+    }
+    return result;
 }
 
 void pe_sdl_win_watch_session(SDL_Window *win) {

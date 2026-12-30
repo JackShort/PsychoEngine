@@ -5,6 +5,9 @@
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 static int wrong;
 #define EXPECT(ok, ...) do { if (!(ok)) { wrong++; printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -65,6 +68,36 @@ static void texts(void) {
 static uint64_t hidden(uint32_t w, uint32_t h, uint32_t flags) {
     return pe_sdl_window_create(w, h, (const uint8_t *)"window", 6, PE_SDL_WIN_HIDDEN | PE_SDL_WIN_RESIZABLE | flags);
 }
+
+#if defined(_WIN32)
+/* Query the hidden window without moving the system pointer or keyboard. */
+static int hit(HWND hwnd, int x, int y) {
+    return (int)SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(x,y));
+}
+
+static void frame_hits(uint64_t win) {
+    PeSdlSurfaceHandles handles = {0};
+    EXPECT(pe_sdl_window_surface_handles(win, &handles) == 0, "no native handle");
+    HWND hwnd = (HWND)(uintptr_t)handles.handle_a;
+    RECT r;
+    if (!hwnd || !GetWindowRect(hwnd, &r)) { EXPECT(false, "no window frame"); return; }
+    int x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+    SDL_Keymod saved = SDL_GetModState();
+    SDL_SetModState(SDL_KMOD_NONE);
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass) EXPECT(pe_sdl_window_set_draggable(win, pass == 1 ? 1u : 0u) == 0, "cannot change Alt+drag");
+        EXPECT(hit(hwnd,r.left+2,y) == HTLEFT && hit(hwnd,r.right-2,y) == HTRIGHT, "missing horizontal resize");
+        EXPECT(hit(hwnd,x,r.top+2) == HTTOP && hit(hwnd,x,r.bottom-2) == HTBOTTOM, "missing vertical resize");
+        EXPECT(hit(hwnd,r.right-2,r.bottom-2) == HTBOTTOMRIGHT, "missing corner");
+        EXPECT(hit(hwnd,x,y) == HTCLIENT, "game area is not interactive");
+        SDL_SetModState(SDL_KMOD_LALT);
+        EXPECT(hit(hwnd,x,y) == (pass == 1 ? HTCAPTION : HTCLIENT), "Alt+drag state %d", pass);
+        EXPECT(hit(hwnd,r.left+2,y) == HTLEFT, "Alt steals resize");
+        SDL_SetModState(SDL_KMOD_NONE);
+    }
+    SDL_SetModState(saved);
+}
+#endif
 
 /* The window has no keyboard here, so nothing is taken from anybody. SDL only notes what it is to do. */
 static void mouse_and_typing(uint64_t win) {
@@ -138,6 +171,9 @@ int main(void) {
     pe_sdl_window_destroy(large);
 
     EXPECT(at.mode == PE_SDL_MODE_WINDOWED, "it opens as mode %u", at.mode);
+#if defined(_WIN32)
+    frame_hits(win);
+#endif
     EXPECT(pe_sdl_window_set_mode(win, PE_SDL_MODE_BORDERLESS) == 0, "full screen without a frame is refused");
     pe_sdl_window_state(win, &at);
     EXPECT(at.mode == PE_SDL_MODE_BORDERLESS, "it fills the screen as mode %u", at.mode);
@@ -148,6 +184,9 @@ int main(void) {
     SDL_free(all);
     pe_sdl_window_state(win, &at);
     EXPECT(at.mode == PE_SDL_MODE_WINDOWED, "mode %u is only what was asked for", at.mode);
+#if defined(_WIN32)
+    frame_hits(win);
+#endif
     EXPECT(pe_sdl_window_set_mode(win, 9u) == -1, "there is no mode 9");
     EXPECT(pe_sdl_window_has_fullscreen(99u) == 0u, "there is no window 99");
     if (pe_sdl_window_has_fullscreen(win) == 0u) {
