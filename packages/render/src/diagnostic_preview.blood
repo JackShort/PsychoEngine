@@ -186,6 +186,50 @@ priv fn diag_tangent_sign_rgb(hand: f32, turn: f32, stored: f32) -> [u8; 3] {
     if hand < 0.0f32 { [240u8, 150u8, 48u8] } else { [70u8, 128u8, 214u8] }
 }
 
+// Surface and screen captures send many millions of binary16 samples through
+// the same display transform. Map the 65,536 possible bit patterns once per
+// large pass. Unlike a sampled curve this retains the scalar path's exact
+// rounding, including subnormals and the original exposure operation order.
+priv enum DiagCurve { Filmic, Albedo, Vector, Linear }
+
+priv fn diag_curve(key: str) -> Option<DiagCurve> {
+    match key {
+        "color" | "direct" | "indirect" | "specular" | "bounce" | "emission" | "fog"
+        | "localRadiance" | "reflection" | "lampIrradiance" | "reflectance" | "lobe" | "modelled"
+        | "linear" | "history" | "cloudHistory" => .Some(.Filmic)
+        "matcap" | "albedo" => .Some(.Albedo)
+        "normals" | "geomNormals" | "tangents" | "bitangents" => .Some(.Vector)
+        "material" | "shadow" | "airVisibility" | "skin" => .Some(.Linear)
+        _ => .None
+    }
+}
+
+priv fn diag_half_rgb(curve: DiagCurve, raw: [u8], exposure: f32, screen: bool) -> Vec<u8> {
+    let lookup = Vec.with_capacity<u8>(65536u64)
+    for bits in 0u64..65536u64 {
+        let f = pe_math.f16_to_f32(bits.to_u16())
+        lookup.push(match curve {
+            .Filmic => diag_srgb_byte(diag_filmic(f * exposure * 0.87f32))
+            .Albedo => diag_srgb_byte(f)
+            .Vector => diag_clamp_byte(0.5f32 + 0.5f32 * f)
+            .Linear => diag_clamp_byte(f)
+        })
+    }
+    let out = Vec.filled<u8>(raw.len() / 2u64, 0u8)
+    for i in 0u64..raw.len()/8u64 {
+        let off = i * 8u64
+        // Both signs of zero denote uncovered geometry. Screen alpha is
+        // metadata, so even a zero value there must retain its colour.
+        if !screen && (diag_u16_le(raw, off + 6u64) & 0x7fffu16) == 0u16 { continue }
+        let po = i * 4u64
+        out[po] = lookup[diag_u16_le(raw, off).to_u64()]
+        out[po + 1u64] = lookup[diag_u16_le(raw, off + 2u64).to_u64()]
+        out[po + 2u64] = lookup[diag_u16_le(raw, off + 4u64).to_u64()]
+        out[po + 3u64] = 255u8
+    }
+    move out
+}
+
 /// Convert lossless native GPU rows to an RGBA image. Sight and cost
 /// carry four words, surface and light passes four half or full floats,
 /// and line passes carry RGBA8 with straight alpha.
@@ -202,10 +246,13 @@ pub fn diag_render_preview_rgba(
     if width == 0u32 || (stride != 4u64 && stride != 8u64 && stride != 16u64) || raw.len() < stride || raw.len() % stride != 0u64 { return Vec.new<u8>() }
     if (key == "ids" || key == "materialIds" || key == "depth" || key == "deviceDepth" || key == "cost") && stride != 16u64 { return Vec.new<u8>() }
     let count = raw.len() / stride
-    let out = Vec.filled<u8>(count * 4u64, 0u8)
     // In the raw screen textures alpha is metadata (ambient share, depth
     // or transmittance), never a coverage mask.
     let screen_rgb = key == "history" || key == "linear" || key == "cloudHistory" || key == "cloudTransmittance"
+    if stride == 8u64 && count >= 65536u64 && diag_curve(key) is .Some(curve) {
+        return diag_half_rgb(curve, raw, exposure, screen_rgb)
+    }
+    let out = Vec.filled<u8>(count * 4u64, 0u8)
 
     // Precompute world position extent when rendering `position`
     let pos_lo: [f32; 3] = [std.f32.MAX; 3]
