@@ -2328,6 +2328,48 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     assert adv_json.contains("\"clustered\":false,\"asked\":false,\"reason\":\"disabled\",\"likelyPays\":false,\"advice\":")
 }
 
+test "web_shared_air_cells_leaves_scene_counts_and_weather_alone" {
+    let base = world.Environment.default()
+    let plan = world.LevelPlan {
+        version: 1i64, initial: "ridge", shared: [], streamed: false
+        scenes: [
+            world.LevelScene { id: "ridge", roots: [], tags: [], camera: .None },
+            world.LevelScene { id: "vale", roots: [], tags: [], camera: .None },
+        ]
+    }
+    assert !web_shared_air_cells(plan, base)
+    plan.scenes[1u64].environment_json = .Some("{\"fog\":0.1,\"atmosphere\":{\"volumes\":[]}}")
+    assert !web_shared_air_cells(plan, base)
+    plan.scenes[1u64].environment_json = .Some("{\"fog\":0.12,\"atmosphere\":{\"volumes\":[{\"id\":\"mist\",\"kind\":\"mist\"}]}}")
+    assert web_shared_air_cells(plan, base)
+    assert pe_render.PictureAir.of(base).volumes.is_empty()
+    let .Ok(entry) = plan.scene_environment("vale") else { assert false; return }
+    let .Some(local) = move entry else { assert false; return }
+    assert pe_render.PictureAir.of(local).volumes.len() == 1u64
+    assert local.fog == 0.12f32
+    // An empty override still shares with another scene that inherits local fog.
+    plan.scenes[1u64].environment_json = .Some("{}")
+    assert web_shared_air_cells(plan, local)
+    plan.scenes[0u64].environment_json = .Some("{}")
+    assert !web_shared_air_cells(plan, local)
+}
+
+test "web_shared_air_cells_skips_single_and_streamed_scenes" {
+    let base = world.Environment.default()
+    let plan = world.LevelPlan {
+        version: 1i64, initial: "one", shared: [], streamed: false
+        scenes: [world.LevelScene {
+            id: "one", roots: [], tags: [], camera: .None
+            environment_json: .Some("{\"atmosphere\":{\"volumes\":[{\"id\":\"mist\"}]}}")
+        }]
+    }
+    assert !web_shared_air_cells(plan, base)
+    plan.scenes.push(world.LevelScene { id: "two", roots: [], tags: [], camera: .None })
+    assert web_shared_air_cells(plan, base)
+    plan.streamed = true
+    assert !web_shared_air_cells(plan, base)
+}
+
 test "web_scoped_level_overrides_terrain_environment_and_header" {
     // Regression test for `film_audio.py::trip` Fix 1: `scoped_project_for_active_level`
     // and `level_header_json` must apply `levels.scenes[active].{terrain, environment}` overrides!

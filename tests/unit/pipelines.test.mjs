@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {pipelineBatch,compileLater} from '../../web/pipelines.mjs'
+import {Renderer} from '../../web/player.mjs'
 
 function device({fail=[]}={}){
   const made=[]
@@ -66,6 +67,40 @@ test('a pipeline that is ready waits until no other call holds the renderer',asy
   for(let i=0;i<4;i++)turn(prepareLevel)
   await later
   assert.deepEqual(taken,[3,5])
+})
+
+test('a new painter recompiles the same kind instead of admitting a stale surface',async t=>{
+  const {Device}=device()
+  globalThis.GPUDevice=Device
+  t.after(()=>{delete globalThis.GPUDevice})
+  let started,finish
+  const collecting=new Promise(resolve=>{started=resolve})
+  const outstanding=new Promise(resolve=>{finish=resolve})
+  const dropped=[],admitted=[]
+  const renderer=Object.assign(Object.create(Renderer.prototype),{
+    surfaceGeneration:0,
+    _driver:{discardSurface:command=>dropped.push(command.surfaceToken)},
+    laterPipeline:()=>admitted.length?undefined:3,
+    createPipeline(kind){
+      const token=this.surfaceGeneration+1
+      this._stagedSurface={kind,commands:{surfaceToken:token}}
+      if(token===1){started();return outstanding}
+    },
+    admitPipeline(){
+      assert.ok(this._stagedSurface,'stale completion would force synchronous GPU compilation')
+      admitted.push(this._stagedSurface.commands.surfaceToken)
+      this._stagedSurface=null
+    }
+  })
+  const first=compileLater(renderer,()=>true)
+  await collecting
+  renderer._replaceSurfaceOwner()
+  finish()
+  await first
+  assert.deepEqual(dropped,[1])
+  assert.deepEqual(admitted,[])
+  await compileLater(renderer,()=>true)
+  assert.deepEqual(admitted,[2])
 })
 
 test('without asynchronous pipelines the renderer still gets what it needs, one a call',async()=>{

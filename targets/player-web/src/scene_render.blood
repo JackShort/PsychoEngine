@@ -1558,6 +1558,23 @@ priv fn prepare_web_scene_pack_meta(
     ))
 }
 
+/// WebGPU caches forward pipelines by their specialization constants. A discrete
+/// level with local mist can reuse its predecessor's pipeline if the empty scene
+/// keeps the same loop and sets its volume count to zero. Only inspect the
+/// authored environments at scene open, before the scoped projection is drawn.
+fn web_shared_air_cells(plan: world.LevelPlan, base: world.Environment) -> bool {
+    if plan.streamed || plan.scenes.len() < 2u64 { return false }
+    let inherited = base.atmosphere is .Some(air) && !air.volumes.is_empty()
+    for scene in plan.scenes {
+        if scene.environment_json is .None {
+            if inherited { return true }
+        } else if plan.scene_environment(scene.id) is .Ok(candidate) && candidate is .Some(env) {
+            if env.atmosphere is .Some(local) && !local.volumes.is_empty() { return true }
+        }
+    }
+    false
+}
+
 /// Keep the unpacked scene pack off the caller's frame while the renderer builds its pipelines.
 @inline(never)
 priv fn open_running_scene_boxed(
@@ -1569,6 +1586,9 @@ priv fn open_running_scene_boxed(
 ) -> Result<std.Box<pe_stage.RunningScene>, str> {
     let gpu_cloth = opts.gpu_cloth
     let compact = opts.tier.is_compact()
+    if game.run.template is .Some(authored) && authored.game.play is .Some(play) && play.levels is .Some(plan) {
+        opts.shared_air_cells = web_shared_air_cells(plan, authored.game.environment)
+    }
     let open_env = pack_box.view_of()[0u64].project.game.environment.clone_env()
     let shore = WebPluginSet.static_water(pack_box.view_of()[0u64].project)
     let packs = pack_box.view_of_mut()

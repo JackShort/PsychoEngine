@@ -41,8 +41,11 @@ export function pipelineBatch(proto=globalThis.GPUDevice?.prototype){
 // edits hold it while they wait, and a step in between would throw.
 export async function compileLater(renderer,current,turn=step=>step()){
   let kind,batch,compiled
+  const generation=renderer.surfaceGeneration
   const step=()=>{
-    if(!current())return false
+    // The renderer survives scene swaps. Its new painter needs a fresh
+    // collection pass even if it requests the same surface kind.
+    if(!current()||renderer.surfaceGeneration!==generation)return false
     if(batch)try{batch.replay();renderer.admitPipeline(kind)}finally{batch.finish()}
     kind=renderer.laterPipeline();batch=pipelineBatch()
     if(kind===undefined)return false

@@ -3718,6 +3718,10 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         }
         return
       }
+      case 'discardSurface': {
+        sessions.get(msg.sessionId)?.stagedSurfaces.delete(msg.surfaceToken)
+        return
+      }
       case 'admitSurface': {
         const session = sessions.get(msg.sessionId)
         if (!session || session.closed || session.lostReason) return
@@ -4729,6 +4733,10 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       checkAlive()
       host.post({ type: 'admitSurface', sessionId, surfaceToken: commands.surfaceToken })
     },
+    discardSurface(commands) {
+      if (!commands?.surfaceToken || closed || lostError) return
+      host.post({ type: 'discardSurface', sessionId, surfaceToken: commands.surfaceToken })
+    },
     executeSessionFrame,
     resizeCanvas(w, h) {
       if (!closed && !lostError) host.post({ type: 'resizeCanvas', sessionId, width: w, height: h })
@@ -5203,6 +5211,7 @@ export class Renderer {
     this._surveyActive = false
     this._warmJobs = new Map()
     this._stagedSurface = null
+    this.surfaceGeneration = 0
     this._warmNextToken = 1
     this.cellGeneration = 0
     this._presentedArmed = false
@@ -6327,7 +6336,7 @@ export class Renderer {
     this._detailPacket = undefined
     this._driver.resetGpuTimings()
     this._scenery = safeJsonParse(mText, this._scenery)
-    this._stagedSurface = null
+    this._replaceSurfaceOwner()
     this.cellGeneration++
     return callOutString(e, 'pe_gpu_read_out', 'pe_gpu_read_out', null, this._handle, [], 1024, false)
   }
@@ -6367,7 +6376,8 @@ export class Renderer {
       )
     )
     this._scenery = safeJsonParse(mText, this._scenery)
-    this._stagedSurface = null
+    // replace_models also delegates to the full scene replacement.
+    this._replaceSurfaceOwner()
     this.cellGeneration++
     return callOutString(e, 'pe_gpu_read_out', 'pe_gpu_read_out', null, this._handle, [], 1024, false)
   }
@@ -7022,6 +7032,14 @@ export class Renderer {
     const kind = guardWasmCall(() => e.pe_gpu_later_pipeline(this._handle)) >>> 0
     return kind === 0xffffffff ? undefined : kind
   }
+  _replaceSurfaceOwner() {
+    // A new painter can ask for the same kind with different shader
+    // constants. Retire the old submit worker token along with its lease.
+    const old = this._stagedSurface
+    this._stagedSurface = null
+    this.surfaceGeneration++
+    if (old) this._driver?.discardSurface?.(old.commands)
+  }
   _prepareSurface(kind, compile) {
     if (this._stagedSurface || this.laterPipeline() !== kind) return
     const { exports: e } = requireWasm()
@@ -7102,7 +7120,7 @@ export class Renderer {
           throw new Error('failed to relocate streamed level')
         }
         this._driver.resetGpuTimings()
-        this._stagedSurface = null
+        // A streamed relocation retains the same painter.
         return true
       }
       const mText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText ?? {})
@@ -7125,7 +7143,7 @@ export class Renderer {
       this._driver.resetGpuTimings()
       this._scenery = safeJsonParse(mText, this._scenery)
       this._streamKey = game._streamKey
-      this._stagedSurface = null
+      this._replaceSurfaceOwner()
       this.cellGeneration++
       return false
     }
