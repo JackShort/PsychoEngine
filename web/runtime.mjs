@@ -1741,8 +1741,10 @@ async function render(data) {
   const plan=frameClock.begin(data,tickBeforeStep,g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
   if(steps)ticksRetired=false
+  // A display interval shorter than one tick still needs the same
+  // interpolation phase as its neighbors. A zero count starts no work.
   const batch=ticks&&renderer._scenePainter&&(!levels||
-    (steps&&!resume&&!levelHeld&&!enhancedInputHandle&&levels.canOverlap(g)))?frameClock.overlap(g):0
+    (!resume&&!levelHeld&&!enhancedInputHandle&&levels.canOverlap(g)))?frameClock.overlap(g):0
   let inputTick=0
   let sampled=false
   if(plan.cancelHold)hold=null

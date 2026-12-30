@@ -611,7 +611,7 @@ pub fn pe_frame_overlap(clock: u64, game: u64) -> u32 {
     let .Some(cb) = std.hot.try_box_take<std.Box<WebFrameClock>>(clock) else { return 0 }
     defer { std.hot.box_put<std.Box<WebFrameClock>>(clock, move cb) }
     let c = cb.view_of_mut()
-    if !c[0].available || c[0].plan.steps == 0 { return 0 }
+    if !c[0].available { return 0 }
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return 0 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(game, move gb) }
     if !gb.view_of()[0].batchable() { return 0 }
@@ -624,6 +624,9 @@ pub fn pe_frame_overlap(clock: u64, game: u64) -> u32 {
 /// sample's ticks and display the pre-stall picture for an extra frame.
 priv fn WebFrameClock.reserve_batch(mut c: WebFrameClock) -> u32 {
     if c.plan.steps > 6u32 { return 0u32 }
+    // The draw always samples the start of this display interval. When
+    // no whole tick is due, sampling its end instead would show the next
+    // draw's pose twice. The zero count leaves the session on its owner.
     c.overlap = true
     c.plan.steps
 }
@@ -707,6 +710,50 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     r.stopping = true
     c.begin(r)
     assert !c.available
+}
+
+test "Overlapped level draws keep advancing through short intervals without scheduling empty batches" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 10u32, elapsed: 0.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: true, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: false, live: false
+    }
+    let absent = std.f64.sqrt(-1.0)
+    // Jitter either side of a 60 Hz boundary, then three 240 Hz draws with
+    // no complete tick. Repeat on the same clock with recorded controls.
+    let intervals = [63.0f64,65.0,16.0,16.0,16.0,16.0]
+    let due = [0u32,2u32,0u32,0u32,0u32,1u32]
+    let expected = 9.0f64
+    for pass in 0u32..2u32 {
+        r.stopping = pass == 1u32
+        r.input = !r.stopping
+        r.stop_tick = 30u32
+        for i in 0u64..intervals.len() {
+            r.elapsed = intervals[i] / (64.0 * 60.0)
+            c.begin(r)
+            assert c.available
+            let count = c.reserve_batch()
+            assert count == due[i]
+            c.commit(r.tick, false, 0u32, false, 0u32)
+            let shown = c.present(false, 0.0, absent, absent, 1.0, false)
+            assert std.f64.abs(shown * 60.0 - expected) < 1e-9
+            expected += intervals[i] / 64.0
+            if count > 0u32 {
+                c.overlap = false
+                c.sent = true
+                r.tick += count
+            }
+        }
+    }
+    assert r.tick == 16u32 && expected == 15.0
+    // If the scene cannot overlap (a handoff, for example), the owner
+    // still presents current time, even for a short interval.
+    c.begin(r)
+    c.commit(r.tick, false, 0u32, false, 0u32)
+    let owner = c.present(false, 0.0, absent, absent, 1.0, false)
+    assert std.f64.abs(owner * 60.0 - 15.25) < 1e-9
 }
 
 test "Recorded level steps can overlap a draw strictly before the replay stop" {
