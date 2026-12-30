@@ -453,17 +453,49 @@ fn Painter.try_record_ext_subsurface<E: pe_plugin.RenderExtensions>(
         .Some(sv) => sv.id
         .None => 0u32
     }
+    let is_deferred = false
+    let normal_view = 0u32
+    let normal_encoding = pe_plugin.SUBSURFACE_NORMALS_NONE
+    let gbuf_albedo_view = 0u32
+    let gbuf_extra_view = 0u32
+    let gbuf_ext_buf = 0u32
+    if t.extras.w10.vis_deferred_stage_a_ready {
+        if t.extras.w10.vis_binned is .Some(vb) {
+            if vb.deferred is .Some(df) {
+                is_deferred = true
+                normal_view = df.gbuf_normal_view.id
+                normal_encoding = pe_plugin.SUBSURFACE_NORMALS_OCT_RG
+                gbuf_albedo_view = df.gbuf_albedo_view.id
+                gbuf_extra_view = df.gbuf_extra_view.id
+                gbuf_ext_buf = df.gbuf_ext_buf.id
+            }
+        }
+    } else if t.signals.normals && !t.canvas.more.is_empty() {
+        normal_view = t.canvas.more[0u64].id
+        normal_encoding = pe_plugin.SUBSURFACE_NORMALS_WORLD_RGB
+    }
+    let near_m = pe_math.f32_max(p.lens.near, 1.0e-3f32)
+    let far_m = pe_math.f32_max(p.lens.far, near_m + 1.0f32)
+    let fov_y_rad = p.lens.projected_fov() * (std.f32.PI / 180.0f32)
+    let has_deferred_subsurface = t.scene_has_deferred_sss(p)
     let input = pe_plugin.SubsurfacePassInput {
         color_view: t.canvas.color.id
         scatter_view
         depth_view: t.canvas.depth.id
-        normal_view: srv.gbuf_normal_view
-        gbuf_albedo_view: srv.gbuf_albedo_view
-        gbuf_extra_view: srv.gbuf_extra_view
+        normal_view
+        gbuf_albedo_view
+        gbuf_extra_view
+        gbuf_ext_buf
         frame_buf: t.frame.id
         drawn: t.drawn
         flesh_reach
+        fov_y_rad
+        near_m
+        far_m
+        normal_encoding
         spread_skin
+        is_deferred
+        has_deferred_subsurface
     }
     match pe_plugin.RenderExtensions.encode_subsurface(mut ext, srv, input, mut e, mut k.dev)? {
         .Handled => {

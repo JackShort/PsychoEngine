@@ -1,5 +1,5 @@
 /// W13-3 Real Apple M2 Max Metal GPU Verification Suite:
-///   1. Runtime Virtual Texturing (RVT) + Virtual Texture Decals (`packages/render/src/rvt.blood`):
+///   1. Runtime Virtual Texturing (RVT) + Virtual Texture Decals (`plugins/photoreal/src/rvt.blood`):
 ///      - Full `65536 x 65536` virtual world (`512 x 512` mip-0 pages, 10 mips, `128x128` + 4 px border).
 ///      - Real GPU screen-tile feedback demand (`cs_rvt_feedback`) -> O(1) LRU allocator (budget-capped)
 ///        -> single-pass 3-MRT GPU bake (`56` stacked terrain layers + `120+` OBB Virtual Texture Decals)
@@ -113,12 +113,12 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         assert k.dev.leases.live_count() == 0u64
 
         // Full 65536 x 65536 virtual world (512x512 mip-0 pages, 10 mips, 2048m x 2048m, 16x16 phys slots)
-        let cfg = pe_render.RvtConfig {
+        let cfg = pe_photoreal.RvtConfig {
             world_origin_x: -1024.0f32
             world_origin_z: -1024.0f32
             world_size_x: 2048.0f32
             world_size_z: 2048.0f32
-            virtual_res: pe_render.RVT_MAX_VIRTUAL_RES
+            virtual_res: pe_photoreal.RVT_MAX_VIRTUAL_RES
             phys_pages_x: 16u32
             phys_pages_y: 16u32
             max_bakes_per_frame: 8u32
@@ -127,13 +127,13 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
             max_terrain_layers: 64u32
             max_decals: 256u32
         }
-        let stage = pe_render.RvtStage.create(mut k, cfg)?
-        let wgsl_snippet = pe_render.RvtStage.sample_wgsl()
+        let stage = pe_photoreal.RvtStage.create(mut k, cfg)?
+        let wgsl_snippet = pe_photoreal.RvtStage.sample_wgsl()
         assert wgsl_snippet.contains("fn rvt_sample_o1_grad(")
         assert wgsl_snippet.contains("fn rvt_sample_blend(")
 
         // Upload 56 stacked terrain splat layers (50+ layers -> 1 O(1) RVT sample!)
-        let layers = pe_render.rvt_default_terrain_layers(56u32)
+        let layers = pe_photoreal.rvt_default_terrain_layers(56u32)
         assert layers.len() == 56u64
         stage.set_terrain_layers(mut k, layers.view_of())?
 
@@ -162,7 +162,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         // Frame 1: Bake pinned root fallback page + run GPU feedback demand pass from overhead camera
         let cam_pos = pe_math.Vec3.new(2.0f32, 32.0f32, 10.0f32)
         let inv_vp = w13_3_look_down_inv_vp(cam_pos, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32)
-        let fb_cam = pe_render.RvtFeedbackCameraGpu.from_camera(inv_vp, cam_pos, 0.0f32, 32u32, 32u32, 1u32)
+        let fb_cam = pe_photoreal.RvtFeedbackCameraGpu.from_camera(inv_vp, cam_pos, 0.0f32, 32u32, 32u32, 1u32)
 
         let enc0 = pe_gpu_abi.CommandEncoder.new()
         let baked0 = stage.bake_dirty_pages(mut k, mut enc0, .None)?
@@ -191,11 +191,11 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         // Frame 3: Request exact mip-0 pages covering world (0, 0) & neighboring border across x=0!
         // With world=[-1024, 1024], 512x512 mip-0 pages -> each mip-0 page is 4.0m x 4.0m!
         // Page (255, 256) covers x=[-4, 0], z=[0, 4]; Page (256, 256) covers x=[0, 4], z=[0, 4].
-        let target_reqs: [pe_render.RvtPageRequest; 4] = [
-            pe_render.RvtPageRequest { vpage_x: 255u32, vpage_y: 256u32, mip: 0u32 },
-            pe_render.RvtPageRequest { vpage_x: 256u32, vpage_y: 256u32, mip: 0u32 },
-            pe_render.RvtPageRequest { vpage_x: 255u32, vpage_y: 255u32, mip: 0u32 },
-            pe_render.RvtPageRequest { vpage_x: 256u32, vpage_y: 255u32, mip: 0u32 },
+        let target_reqs: [pe_photoreal.RvtPageRequest; 4] = [
+            pe_photoreal.RvtPageRequest { vpage_x: 255u32, vpage_y: 256u32, mip: 0u32 },
+            pe_photoreal.RvtPageRequest { vpage_x: 256u32, vpage_y: 256u32, mip: 0u32 },
+            pe_photoreal.RvtPageRequest { vpage_x: 255u32, vpage_y: 255u32, mip: 0u32 },
+            pe_photoreal.RvtPageRequest { vpage_x: 256u32, vpage_y: 255u32, mip: 0u32 },
         ]
         let dem_t = stage.update_demand(target_reqs, 3u64)
         assert dem_t.queued_bakes > 0u32
@@ -209,15 +209,15 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         //   5: prop right on ground at (-1.5, 1.5) (blend weight -> high)
         //   6: prop elevated +15m above terrain at (-1.5, 1.5) (blend weight -> 0)
         //   7: far away unrequested mip-0 page at (512.0, 512.0) (tests coarse-mip fallback!)
-        let probes: [pe_render.RvtProbePointGpu; 8] = [
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(0.9f32, 0.0f32, 1.5f32), 0u32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(1.7f32, 0.0f32, 1.6f32), 0u32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-2.2f32, 0.0f32, -2.2f32), 0u32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-0.02f32, 0.0f32, 2.0f32), 0u32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(0.02f32, 0.0f32, 2.0f32), 0u32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, -5.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, 50.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
-            pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(512.0f32, 0.0f32, 512.0f32), 0u32),
+        let probes: [pe_photoreal.RvtProbePointGpu; 8] = [
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(0.9f32, 0.0f32, 1.5f32), 0u32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(1.7f32, 0.0f32, 1.6f32), 0u32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(-2.2f32, 0.0f32, -2.2f32), 0u32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(-0.02f32, 0.0f32, 2.0f32), 0u32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(0.02f32, 0.0f32, 2.0f32), 0u32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, -5.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(-1.5f32, 50.0f32, 1.5f32), 0u32, pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32), 0.75f32),
+            pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(512.0f32, 0.0f32, 512.0f32), 0u32),
         ]
 
         let enc_base = pe_gpu_abi.CommandEncoder.new()
@@ -233,13 +233,13 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         // Set Probe 5's world_y to 5 cm above the EXACT GPU-baked RVT terrain height at (-1.5, 1.5),
         // and Probe 6's world_y to +5.0 m above terrain height to test `rvt_sample_blend` precisely!
         let p5_terrain_h = w13_3_read_f32_le(base_raw.view_of(), 320u64 + 32u64)
-        probes[5u64] = pe_render.RvtProbePointGpu.new(
+        probes[5u64] = pe_photoreal.RvtProbePointGpu.new(
             pe_math.Vec3.new(-1.5f32, p5_terrain_h + 0.05f32, 1.5f32),
             0u32,
             pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32),
             0.75f32,
         )
-        probes[6u64] = pe_render.RvtProbePointGpu.new(
+        probes[6u64] = pe_photoreal.RvtProbePointGpu.new(
             pe_math.Vec3.new(-1.5f32, p5_terrain_h + 5.0f32, 1.5f32),
             0u32,
             pe_math.Vec3.new(0.10f32, 0.10f32, 0.90f32),
@@ -248,15 +248,15 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
 
         // Frame 4: Stamp 128 Virtual Texture Decals (including crimson OBB rect at (1.5, 1.5) &
         // higher-priority golden ellipse at (1.7, 1.6), plus 126 scattered world decals!)
-        let decals = Vec.with_capacity<pe_render.RvtDecalStampGpu>(128u64)
+        let decals = Vec.with_capacity<pe_photoreal.RvtDecalStampGpu>(128u64)
         // Lower priority (priority = 1.0): bright crimson wet asphalt rect covering (1.5, 1.5)
-        decals.push(pe_render.RvtDecalStampGpu.rect(
+        decals.push(pe_photoreal.RvtDecalStampGpu.rect(
             1.5f32, 1.5f32, 1.2f32, 1.2f32, 0.15f32,
             pe_math.Vec3.new(0.92f32, 0.12f32, 0.10f32),
             0.96f32, 0.14f32, 0.92f32, 0.45f32, 1.0f32, 0.10f32, 101u32,
         ))
         // Higher priority (priority = 5.0): golden ellipse overlapping (1.7, 1.6)
-        decals.push(pe_render.RvtDecalStampGpu.ellipse(
+        decals.push(pe_photoreal.RvtDecalStampGpu.ellipse(
             1.7f32, 1.6f32, 0.45f32, 0.45f32, 0.0f32,
             pe_math.Vec3.new(0.95f32, 0.85f32, 0.10f32),
             0.98f32, 0.22f32, 0.25f32, 0.20f32, 5.0f32, 0.15f32, 102u32,
@@ -265,7 +265,7 @@ test "W13-3 Metal GPU [RVT]: 65536x65536 feedback demand, 56-layer terrain + VT 
         for di in 0u32..126u32 {
             let ang = di.to_f32() * 0.6180339f32 * 6.2831853f32
             let rad = 25.0f32 + di.to_f32() * 6.0f32
-            decals.push(pe_render.RvtDecalStampGpu.rect(
+            decals.push(pe_photoreal.RvtDecalStampGpu.rect(
                 std.f32.cos(ang) * rad, std.f32.sin(ang) * rad,
                 1.8f32, 1.0f32, ang,
                 pe_math.Vec3.new(0.35f32, 0.32f32, 0.28f32),
@@ -460,7 +460,7 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
         k.dev.set_features(info.features)
 
         // Small 4x4 = 16-slot physical pool (1 pinned root + 15 LRU slots) over 4096x4096 virtual world
-        let cfg = pe_render.RvtConfig {
+        let cfg = pe_photoreal.RvtConfig {
             world_origin_x: 0.0f32
             world_origin_z: 0.0f32
             world_size_x: 512.0f32
@@ -474,8 +474,8 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
             max_terrain_layers: 16u32
             max_decals: 32u32
         }
-        let stage = pe_render.RvtStage.create(mut k, cfg)?
-        let layers = pe_render.rvt_default_terrain_layers(12u32)
+        let stage = pe_photoreal.RvtStage.create(mut k, cfg)?
+        let layers = pe_photoreal.rvt_default_terrain_layers(12u32)
         stage.set_terrain_layers(mut k, layers.view_of())?
 
         let probe_out_buf = k.buffer(.Rest, "rvt_lru_probe_out", 128u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
@@ -492,10 +492,10 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
 
         // Stream 60 distinct mip-0 pages across 12 frames (5 pages/frame = 3.75x pool capacity!)
         for f in 0u32..12u32 {
-            let reqs = Vec.with_capacity<pe_render.RvtPageRequest>(5u64)
+            let reqs = Vec.with_capacity<pe_photoreal.RvtPageRequest>(5u64)
             for j in 0u32..5u32 {
                 let idx = f * 5u32 + j
-                reqs.push(pe_render.RvtPageRequest {
+                reqs.push(pe_photoreal.RvtPageRequest {
                     vpage_x: idx % 32u32
                     vpage_y: idx / 32u32
                     mip: 0u32
@@ -521,8 +521,8 @@ test "W13-3 Metal GPU [RVT LRU]: eviction recycles physical slots with 0 VRAM gr
         // Verify evicted cold page (0, 0) falls back seamlessly to pinned root mip,
         // while MRU page (27, 1) (idx=59) resolves at exact mip 0!
         // Each mip-0 page is 512 / 32 = 16 m wide.
-        let p_evicted = pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(8.0f32, 0.0f32, 8.0f32), 0u32)
-        let p_mru = pe_render.RvtProbePointGpu.new(pe_math.Vec3.new(27.5f32 * 16.0f32, 0.0f32, 1.5f32 * 16.0f32), 0u32)
+        let p_evicted = pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(8.0f32, 0.0f32, 8.0f32), 0u32)
+        let p_mru = pe_photoreal.RvtProbePointGpu.new(pe_math.Vec3.new(27.5f32 * 16.0f32, 0.0f32, 1.5f32 * 16.0f32), 0u32)
         let enc_p = pe_gpu_abi.CommandEncoder.new()
         stage.encode_lookup_probe(mut k, mut enc_p, [p_evicted, p_mru], probe_out_buf)?
         enc_p.copy_buffer_to_buffer(probe_out_buf, 0u32, probe_rb, 0u32, 128u32)
@@ -1055,7 +1055,7 @@ test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage c
         let k = pe_render.Keeper.new(1280u32, 720u32, 512u64 << 20u64)
         k.dev.set_features(info.features)
 
-        let rvt = pe_render.RvtStage.create(mut k, pe_render.RvtConfig {
+        let rvt = pe_photoreal.RvtStage.create(mut k, pe_photoreal.RvtConfig {
             virtual_res: 8192u32
             phys_pages_x: 8u32
             phys_pages_y: 8u32
@@ -1071,12 +1071,12 @@ test "W13-3 Metal GPU [Combined PainterExtras]: RvtStage + WeatherSurfaceStage c
         let wx_entries = weather.painter_entries(16u32)
         assert rvt_entries.len() == 6u64 && wx_entries.len() == 4u64
 
-        let layers = pe_render.rvt_default_terrain_layers(52u32)
+        let layers = pe_photoreal.rvt_default_terrain_layers(52u32)
         rvt.set_terrain_layers(mut k, layers.view_of())?
         let _ = rvt.set_decals(mut k, [
-            pe_render.RvtDecalStampGpu.rect(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, pe_math.Vec3.new(0.80f32, 0.25f32, 0.15f32), 0.9f32, 0.3f32, 0.8f32, 0.1f32),
+            pe_photoreal.RvtDecalStampGpu.rect(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, pe_math.Vec3.new(0.80f32, 0.25f32, 0.15f32), 0.9f32, 0.3f32, 0.8f32, 0.1f32),
         ])?
-        let _ = rvt.update_demand([pe_render.RvtPageRequest { vpage_x: 32u32, vpage_y: 32u32, mip: 0u32 }], 1u64)
+        let _ = rvt.update_demand([pe_photoreal.RvtPageRequest { vpage_x: 32u32, vpage_y: 32u32, mip: 0u32 }], 1u64)
 
         let wx_probe_out = k.buffer(.Rest, "comb_wx_out", 64u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
         let wx_rb0 = k.buffer(.Rest, "comb_wx_rb0", 64u64, gpu.BUF_MAP_READ)?

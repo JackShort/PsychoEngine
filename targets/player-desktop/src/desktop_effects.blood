@@ -92,6 +92,11 @@ struct DesktopEffects {
     // #if pe-animation
     facial: pe_animation.FacialRigBridge = pe_animation.FacialRigBridge.new()
     // #endif pe-animation
+    // #if pe-photoreal
+    photoreal: pe_photoreal.PhotorealRenderState = pe_photoreal.PhotorealRenderState {}
+    photoreal_bloom: pe_photoreal.PhotorealBloomExt = pe_photoreal.PhotorealBloomExt {}
+    photoreal_sss: pe_photoreal.PhotorealSubsurfaceExt = pe_photoreal.PhotorealSubsurfaceExt {}
+    // #endif pe-photoreal
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -203,6 +208,11 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-cloth
     e.surface.cloth.clear()
     // #endif pe-cloth
+    // #if pe-photoreal
+    e.photoreal.retire(mut d)
+    pe_plugin.BloomExtension.retire(mut e.photoreal_bloom, mut d)
+    pe_plugin.SubsurfaceExtension.retire(mut e.photoreal_sss, mut d)
+    // #endif pe-photoreal
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -380,6 +390,18 @@ fn DesktopEffects.prepare(
         if e.vfx.active { e.active = true }
     }
     // #endif pe-vfx
+    // #if pe-photoreal
+    let pr_toggles = painter.render_toggles()
+    e.photoreal_bloom.sync_enabled(mut k.dev, pr_toggles.fft_bloom)
+    e.photoreal_sss.sync_enabled(mut k.dev, pr_toggles.sss_profiles)
+    if pr_toggles.rvt || pr_toggles.eye_photoreal {
+        e.photoreal.prepare_from_painter(mut k.dev, painter, picture)?
+        if e.photoreal.active { e.active = true }
+    } else if e.photoreal.has_gpu() {
+        e.photoreal.retire(mut k.dev)
+    }
+    if pr_toggles.fft_bloom || pr_toggles.sss_profiles { e.active = true }
+    // #endif pe-photoreal
     .Ok(())
 }
 
@@ -410,6 +432,9 @@ fn DesktopEffects.encode(
         e.vfx.encode(stage, mut enc, ctx.frame_group, ctx.pass_ctx, mut d, ctx.path_shown)
     }
     // #endif pe-vfx
+    // #if pe-photoreal
+    e.photoreal.encode_stage(stage, ctx, mut enc, mut d)
+    // #endif pe-photoreal
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -437,6 +462,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-deformer
     if e.deformer.fault is .Some(why) { return .Err(why.clone()) }
     // #endif pe-deformer
+    // #if pe-photoreal
+    if e.photoreal.active { e.photoreal.check()? }
+    // #endif pe-photoreal
     .Ok(())
 }
 
@@ -602,6 +630,24 @@ fn DesktopEffects.draw_picture(
     painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
     // #endif pe-atmosphere
     if !e.active { return painter.next(mut k, picture, onset) }
+    // #if pe-photoreal
+    if e.photoreal_bloom.enabled || e.photoreal_sss.enabled {
+        let bloom_ext = std.mem.replace(mut e.photoreal_bloom, pe_photoreal.PhotorealBloomExt.dormant())
+        let sss_ext = std.mem.replace(mut e.photoreal_sss, pe_photoreal.PhotorealSubsurfaceExt.dormant())
+        let ext = pe_photoreal.photoreal_extensions(move bloom_ext, move sss_ext)
+        let sent_res = painter.next_with_stages_and_extensions(mut k, picture, onset.with_overlay(false),
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+                e.encode(point, ctx, mut enc, mut d)
+            },
+            mut ext,
+        )
+        e.photoreal_bloom = move ext.bloom
+        e.photoreal_sss = move ext.subsurface
+        let sent_ext = sent_res?
+        e.check()?
+        return .Ok(sent_ext)
+    }
+    // #endif pe-photoreal
     let sent = painter.next_with_stages(mut k, picture, onset.with_overlay(false),
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             e.encode(point, ctx, mut enc, mut d)

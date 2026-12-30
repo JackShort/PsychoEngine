@@ -284,6 +284,8 @@ pub struct Painter {
     ext_present_bg: Option<pe_gpu_abi.BindGroup> = .None
     ext_present_lut_bg: Option<pe_gpu_abi.BindGroup> = .None
     ext_present_key: [u32; 5] = [0u32; 5]
+    last_ext_bloom_view_id: u32 = 0u32
+    last_ext_bloom_size: [u32; 2] = [0u32, 0u32]
 }
 
 /// Readback request ID for `Painter.encode_hdr_region_readback` (`resolvedPixels` / `linearPixels`).
@@ -942,9 +944,10 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets
     let flesh = t.compute_flesh_reach(p)
     t.extras.skin.last_reach = flesh
+    let ext_wants_sss = !secondary && !ids && (active_ext_mask & pe_plugin.EXT_SUBSURFACE) != 0u32
     let spread_skin = if t.signals.scatter && q.has(SHADE_SUBSURFACE) && p.debug == 0u32 {
         let near_legacy = f.leave_skin(flesh)
-        if !near_legacy && toggles.sss_profiles && flesh > 0.0f32 {
+        if !near_legacy && ext_wants_sss && flesh > 0.0f32 {
             f.word(OFF_FRAME_SHADING + 4u64, 1u32)
             true
         } else {
@@ -955,8 +958,8 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         false
     }
     // Bit 2 (`4u`) of `f.shading.y` signals `deferred_light.wgsl` to populate diffuse-only scatter for
-    // per-material W13 Burley SSS profiles (Skin, Marble, Jade, Wax, Foliage) without touching viewmodel bit 1.
-    if !secondary && !ids && toggles.sss_profiles && p.debug == 0u32 {
+    // external `pe_plugin.SubsurfaceExtension` providers without touching viewmodel bit 1.
+    if ext_wants_sss && p.debug == 0u32 {
         let cur_sy = frame_word_at(f, OFF_FRAME_SHADING + 4u64)
         f.word(OFF_FRAME_SHADING + 4u64, cur_sy | 4u32)
     }
@@ -1041,13 +1044,13 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
             f.enter_target(t.common_light[0u64], plan, mask, t.settled)
         } else { f.words(OFF_FRAME_RTT, [0u32, mask, 0u32, 0u32]) }
     }
-    // W13-4 FFT Bloom / External BloomExtension Zero-Double-Bloom Invariant: capture `f.display[3].z` (`grade_bloom`) and zero
+    // External BloomExtension Zero-Double-Bloom Invariant: capture `f.display[3].z` (`grade_bloom`) and zero
     // legacy bloom intensity BEFORE uploading `t.frame` so `Finish.glow`, `Finish.develop` (`t.bloom.record`),
-    // `screen.wgsl::soft_bloom`, AND `Hdr10DisplayStage` run 0 legacy bloom passes when FFT or `EXT_BLOOM` handles bloom!
+    // `screen.wgsl::soft_bloom`, AND `Hdr10DisplayStage` run 0 legacy bloom passes when `EXT_BLOOM` handles bloom!
     let ext_wants_bloom = !secondary && !ids && (active_ext_mask & pe_plugin.EXT_BLOOM) != 0u32
     let fft_grade_bloom = f.row_at(OFF_FRAME_DISPLAY + 48u64).z
     let ext_ctx = ExtFrameContext { fresh, secondary, ids, grade_bloom: fft_grade_bloom }
-    if !secondary && !ids && (toggles.fft_bloom || ext_wants_bloom) {
+    if ext_wants_bloom {
         let d3 = f.row_at(OFF_FRAME_DISPLAY + 48u64)
         f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, 0.0f32, d3.w))
     }
@@ -1219,17 +1222,16 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     if !ext_lighting_handled && !secondary && !ids {
         t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
     }
-    // W13 Live World-Surface Shading Composites (RVT + VT decals and Nanite 2.0 Reverse-Z Resolve)
-    // run directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
+    // W13 Live World-Surface Shading Composite (Nanite 2.0 Reverse-Z Resolve)
+    // runs directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
     if !secondary && !ids && !how.unseen && !p.tiles_only {
-        t.record_w13_rvt(mut k, mut e, p)?
         t.record_w13_nanite_composite(mut k, mut e)?
     }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count
-    if !q.offline && !secondary && t.smooth.is_temporal() && !toggles.fft_bloom && !ext_wants_bloom { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
+    if !q.offline && !secondary && t.smooth.is_temporal() && !ext_wants_bloom { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
     if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
     // SpineSlot.Reflections: Glossy reflections + W10-G4 RT Reflections/Translucency
     let before_glossy = e.stream.cmd_count
@@ -1259,23 +1261,10 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     }
     if ext_sss_handled {
         t.extras.skin.last_active = true
-    } else if !secondary && !ids && toggles.sss_profiles {
-        t.record_w13_sss_profiles(mut k, mut e, p, spread_skin)?
-        t.extras.skin.last_active = spread_skin
     } else {
-        if !secondary {
-            t.extras.w13.last_sss_profiles_used = false
-            t.extras.spine.record_skipped(.Translucency, "sss_burley_profiles", if toggles.sss_profiles { "gated" } else { "toggle_off" }, "toggle", "sss_profiles", toggles.sss_profiles)
-        }
         t.record_skin_diffusion(mut k, mut e, spread_skin)?
     }
     if before_skin != e.stream.cmd_count || ext_sss_handled { t.journal.add(.Subsurface) }
-    if !secondary && !ids {
-        t.record_w13_eye_photoreal(mut k, mut e, p)?
-    } else if !secondary {
-        t.extras.w13.last_eye_photoreal_used = false
-        t.extras.spine.record_skipped(.Translucency, "eye_photoreal", if toggles.eye_photoreal { "gated" } else { "toggle_off" }, "toggle", "eye_photoreal", toggles.eye_photoreal)
-    }
     if ids { t.glass.rest(mut e) } else { t.draw_clear(mut k, mut e, t.surfaces.absent, q.has(SHADE_REFRACTION))? }
     t.contact.record(mut e)
     t.journal.add(.Occlusion)
@@ -1411,7 +1400,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     // combined HDR image. An offline sample never acquires a display.
     let display = !q.offline || how.read
     let aloft = laid && display && !q.offline && !how.draws_overlay && t.finish.is_done(f)
-        && !t.present_to_swapchain && !t.finish.hdr10_direct && !toggles.hdr10_display && !toggles.fft_bloom && !ext_wants_bloom && t.seats.active is .None
+        && !t.present_to_swapchain && !t.finish.hdr10_direct && !toggles.hdr10_display && !ext_wants_bloom && t.seats.active is .None
     let from = turn
     if laid && !aloft {
         from = t.aloft[0u64].lay(mut e, t.layers[0u64], turn)
@@ -1421,7 +1410,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     let resolved = from
     if display && !aloft {
         let before_dev = e.stream.draw_calls
-        if !toggles.fft_bloom && !ext_wants_bloom && f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        if !ext_wants_bloom && f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
         resolved = t.finish.develop(mut k, mut e, f, from)?
         t.extras.spine.record_executed(.PostToneMap, "aces2_agx_lut_optics", "default", "post_tonemap", true, 0i64, 0u32, std.u32.saturating_sub(e.stream.draw_calls, before_dev))
     } else {
@@ -1435,33 +1424,22 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         image = work.images[0u64]
         overlay_view = work.blurred
     }
-    // External BloomExtension (`EXT_BLOOM`) or W13-4 FFT Bloom runs AFTER Finish.develop into its own
-    // output view so `t.canvas.history_images[from]` stays 100% pure & bloom-free for next frame's TAA!
+    // External BloomExtension (`EXT_BLOOM`) runs AFTER Finish.develop into its own output view
+    // so `t.canvas.history_images[from]` stays 100% pure & bloom-free for next frame's TAA!
     let ext_bloom_view_id = 0u32
+    t.last_ext_bloom_view_id = 0u32
     if display && !aloft && !secondary && !ids && (active_ext_mask & pe_plugin.EXT_BLOOM) != 0u32 {
         ext_bloom_view_id = t.try_record_ext_bloom(mut k, mut e, p, overlay_view, ext_ctx, mut ext)?
         if ext_bloom_view_id != 0u32 {
+            t.last_ext_bloom_view_id = ext_bloom_view_id
+            t.last_ext_bloom_size = t.shown
             overlay_view = pe_gpu_abi.ImageView { id: ext_bloom_view_id, lease: overlay_view.lease }
-        } else if !toggles.fft_bloom && fft_grade_bloom > 0.0f32 {
+        } else if fft_grade_bloom > 0.0f32 {
             let d3 = f.row_at(OFF_FRAME_DISPLAY + 48u64)
             f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, fft_grade_bloom, d3.w))
             t.frame_mirror.send(mut k.dev, t.frame, f.bytes.view_of())?
             t.finish.bloom.record(mut e, resolved)
             t.journal.add(.Bloom)
-        }
-    }
-    if ext_bloom_view_id != 0u32 {
-        t.extras.w13.last_fft_bloom_used = false
-    } else if display && !aloft && !secondary && !ids {
-        t.record_w13_fft_bloom(mut k, mut e, overlay_view, fft_grade_bloom)?
-    } else if !secondary {
-        t.extras.w13.last_fft_bloom_used = false
-        t.extras.spine.record_skipped(.PostToneMap, "fft_convolution_bloom", if toggles.fft_bloom { "gated" } else { "toggle_off" }, "toggle", "fft_bloom", toggles.fft_bloom)
-    }
-    if t.extras.w13.last_fft_bloom_used {
-        if t.extras.fft_bloom is .Some(st) {
-            image = st.output_img
-            overlay_view = st.output_view
         }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
@@ -1505,8 +1483,6 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         let seat_keep = match t.seats.active { .Some(i) => i > 0u64, .None => false }
         if ext_bloom_view_id != 0u32 && ext_bloom_view_id != t.canvas.history[from].id {
             t.transfer_ext_bloom_present(mut k, mut e, overlay_view, target_view, seat_port, seat_keep)?
-        } else if t.extras.w13.last_fft_bloom_used {
-            t.transfer_fft_bloom_present(mut k, mut e, target_view, seat_port, seat_keep)?
         } else {
             t.finish.transfer(mut e, target_view, resolved, seat_port, seat_keep)
         }
@@ -2094,11 +2070,8 @@ pub fn Painter.encode_view_readback(
         let dims = if resolved { s.size.shown } else { s.size.drawn }
         (if resolved { s.history.1 } else { s.color.1 }, dims[0u64], dims[1u64])
     } else if resolved {
-        let res_view = if t.extras.w13.last_fft_bloom_used {
-            match t.extras.fft_bloom {
-                .Some(st) => if st.dst_width == t.shown[0u64] && st.dst_height == t.shown[1u64] { st.output_view } else { t.canvas.history[t.last_shown_turn] }
-                .None => t.canvas.history[t.last_shown_turn]
-            }
+        let res_view = if t.last_ext_bloom_view_id != 0u32 && t.last_ext_bloom_size == t.shown {
+            pe_gpu_abi.ImageView { id: t.last_ext_bloom_view_id, lease: t.canvas.history[t.last_shown_turn].lease }
         } else {
             t.canvas.history[t.last_shown_turn]
         }
@@ -3458,11 +3431,6 @@ test "W12C-1: environment.renderToggles plumbs all 16 W10+W13 fields through fro
     t.leave(mut k)
     let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
-
-    // Verify inline W13 SSS helper WGSL passes all browser WGSL lints cleanly.
-    assert find_wgsl_hidden_builtins(WGSL_W13_SSS_HELPERS).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_W13_SSS_HELPERS).is_empty()
-    assert find_wgsl_lost_stores(WGSL_W13_SSS_HELPERS).is_empty()
 
     // Explicit `false` overrides legacy shadow_mode / mega_lights cleanly too.
     let env_off = world.Environment.default()

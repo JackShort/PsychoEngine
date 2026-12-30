@@ -18,7 +18,7 @@
 ///     horizontal + vertical 13-tap depth/normal/profile-aware diffusion scaled by projected
 ///     world-space `fov` & pixel depth so scattering radius stays physically constant in millimeters
 ///     at any camera distance, with strict zero light bleeding across depth discontinuities!
-namespace pe_render
+namespace pe_photoreal
 
 // ---------------------------------------------------------------------------
 // 1. Constants & Compact Configurations (all `@derive(Copy)` structs <= 96 B)
@@ -743,6 +743,7 @@ pub struct SssProfileStage {
     bound_normal_id: u32 = 0u32
     bound_mask_id: u32 = 0u32
     pub dispatches: u64 = 0u64
+    released: bool = false
 }
 
 priv fn sss_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
@@ -755,12 +756,12 @@ priv fn sss_pass_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Optio
 /// Allocates the `256 x 32` `FMT_RGBA16FLOAT` profile LUT, intermediate/output HDR buffers,
 /// uniform block, and both horizontal + vertical separable Burley compute pipelines.
 pub fn SssProfileStage.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     width: u32,
     height: u32,
     catalog: view SssProfileCatalog,
     cfg: SssStageConfig,
-) -> SssProfileStage fails { KeepError, pe_gpu_abi.AbiError } {
+) -> SssProfileStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max(width, 1u32)
     let h = std.num.max(height, 1u32)
     let prof_cnt = std.num.max(catalog.count(), 1u32)
@@ -823,15 +824,83 @@ pub fn SssProfileStage.create(
     }
 }
 
-/// Re-bakes and uploads the `256 x 32` `FMT_RGBA16FLOAT` profile LUT when materials change.
-pub fn SssProfileStage.upload_catalog(
+/// Allocates the `256 x 32` `FMT_RGBA16FLOAT` profile LUT, intermediate/output HDR buffers,
+/// uniform block, and both separable Burley compute pipelines directly on `pe_gpu_abi.GpuDevice`.
+pub fn SssProfileStage.create_on_device(
+    mut d: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    catalog: view SssProfileCatalog,
+    cfg: SssStageConfig,
+) -> SssProfileStage fails { pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let prof_cnt = std.num.max(catalog.count(), 1u32)
+
+    let lut_img = d.create_image("sss_burley_lut_256x32", pe_gpu_abi.ImageDesc {
+        width: SSS_LUT_WIDTH
+        height: SSS_LUT_HEIGHT
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
+    })?
+    let lut_view = d.create_image_view(lut_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let lut_bytes = catalog.bake_lut_rgba16f()
+    d.write_image(
+        lut_img,
+        0u32,
+        [0u32, 0u32, 0u32],
+        [SSS_LUT_WIDTH, SSS_LUT_HEIGHT, 1u32],
+        SSS_LUT_WIDTH * 8u32,
+        SSS_LUT_HEIGHT,
+        lut_bytes.view_of(),
+    )?
+
+    let hdr_usage = gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let temp_img = d.create_image("sss_burley_temp_hdr", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: hdr_usage
+    })?
+    let temp_view = d.create_image_view(temp_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let output_img = d.create_image("sss_burley_output_hdr", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: hdr_usage
+    })?
+    let output_view = d.create_image_view(output_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let init_u = SssStageParamsGpu.from_config(w, h, prof_cnt, cfg)
+    let init_bytes = std.pod.to_bytes<SssStageParamsGpu>(init_u)
+    let params_buf = d.create_buffer("sss_burley_params", gpu.BufferDesc {
+        size: init_bytes.len()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    d.queue_write_buffer(params_buf, 0u32, init_bytes.view_of())?
+
+    let shader_mod = d.create_shader_module("sss_burley_separable", WGSL_SSS_BURLEY_SEPARABLE)?
+    let horiz_pipe = d.create_wide_compute("sss_burley_horiz", 0u32, shader_mod, "sss_burley_horiz", [])?
+    let vert_pipe = d.create_wide_compute("sss_burley_vert", 0u32, shader_mod, "sss_burley_vert", [])?
+
+    SssProfileStage {
+        width: w
+        height: h
+        active_profiles: prof_cnt
+        lut_img, lut_view
+        temp_img, temp_view
+        output_img, output_view
+        params_buf
+        shader_mod
+        horiz_pipe
+        vert_pipe
+    }
+}
+
+/// Re-bakes and uploads the `256 x 32` `FMT_RGBA16FLOAT` profile LUT directly on `pe_gpu_abi.GpuDevice`.
+pub fn SssProfileStage.upload_catalog_on_device(
     mut s: SssProfileStage,
-    mut k: Keeper,
+    mut d: pe_gpu_abi.GpuDevice,
     catalog: view SssProfileCatalog,
 ) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
     s.active_profiles = std.num.max(catalog.count(), 1u32)
     let lut_bytes = catalog.bake_lut_rgba16f()
-    k.dev.write_image(
+    d.write_image(
         s.lut_img,
         0u32,
         [0u32, 0u32, 0u32],
@@ -842,67 +911,95 @@ pub fn SssProfileStage.upload_catalog(
     )?
 }
 
+/// Re-bakes and uploads the `256 x 32` `FMT_RGBA16FLOAT` profile LUT when materials change.
+pub fn SssProfileStage.upload_catalog(
+    mut s: SssProfileStage,
+    mut k: pe_render.Keeper,
+    catalog: view SssProfileCatalog,
+) fails { pe_gpu_abi.AbiError } {
+    s.upload_catalog_on_device(mut k.dev, catalog)?
+}
+
+/// Updates bilateral projection parameters directly on `pe_gpu_abi.GpuDevice`.
+pub fn SssProfileStage.update_config_on_device(
+    s: view SssProfileStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    cfg: SssStageConfig,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    let u = SssStageParamsGpu.from_config(s.width, s.height, s.active_profiles, cfg)
+    let bytes = std.pod.to_bytes<SssStageParamsGpu>(u)
+    d.queue_write_buffer(s.params_buf, 0u32, bytes.view_of())?
+}
+
 /// Updates bilateral projection parameters without reallocating pipelines or textures.
 pub fn SssProfileStage.update_config(
     s: view SssProfileStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     cfg: SssStageConfig,
 ) fails { pe_gpu_abi.AbiError } {
-    let u = SssStageParamsGpu.from_config(s.width, s.height, s.active_profiles, cfg)
-    let bytes = std.pod.to_bytes<SssStageParamsGpu>(u)
-    k.dev.queue_write_buffer(s.params_buf, 0u32, bytes.view_of())?
+    s.update_config_on_device(mut k.dev, cfg)?
 }
 
-/// Encodes the 2-pass bilateral separable Burley SSS dispatch (Pass 1 horizontal -> `temp_img`,
-/// Pass 2 vertical -> `output_img`), with optional 4-slot hardware timestamp queries (`0..1`, `2..3`).
-pub fn SssProfileStage.encode_passes_timed(
+/// Encodes the 2-pass bilateral separable Burley SSS dispatch directly on `pe_gpu_abi.GpuDevice`.
+pub fn SssProfileStage.encode_passes_on_device(
     mut s: SssProfileStage,
-    mut k: Keeper,
+    mut d: pe_gpu_abi.GpuDevice,
     mut enc: pe_gpu_abi.CommandEncoder,
-    diffuse_view: pe_gpu_abi.ImageView,
-    depth_view: pe_gpu_abi.ImageView,
-    normal_view: pe_gpu_abi.ImageView,
-    profile_mask_view: pe_gpu_abi.ImageView,
-    query_set_id: Option<u32>,
+    diffuse_view_id: u32,
+    depth_view_id: u32,
+    normal_view_id: u32,
+    profile_mask_view_id: u32,
+    query_set_id: Option<u32> = .None,
 ) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
     let needs_rebind = s.horiz_bg is .None
-        || s.bound_diffuse_id != diffuse_view.id
-        || s.bound_depth_id != depth_view.id
-        || s.bound_normal_id != normal_view.id
-        || s.bound_mask_id != profile_mask_view.id
+        || s.bound_diffuse_id != diffuse_view_id
+        || s.bound_depth_id != depth_view_id
+        || s.bound_normal_id != normal_view_id
+        || s.bound_mask_id != profile_mask_view_id
 
     if needs_rebind {
         if std.mem.replace(mut s.horiz_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_h) {
-            k.let_go([old_h.lease])
+            let _ = d.retire_resource(old_h.lease)
         }
         if std.mem.replace(mut s.vert_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_v) {
-            k.let_go([old_v.lease])
+            let _ = d.retire_resource(old_v.lease)
         }
-        let hbg = k.dev.create_bind_group(s.horiz_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, s.params_buf),
-            view(1u32, s.lut_view),
-            view(2u32, diffuse_view),
-            view(3u32, depth_view),
-            view(4u32, normal_view),
-            view(5u32, profile_mask_view),
-            view(6u32, s.temp_view),
+        let mk_view = |binding: u32, res_id: u32| -> pe_gpu_abi.BindGroupEntry {
+            pe_gpu_abi.BindGroupEntry {
+                binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id, offset: 0u32, size: 0u32
+            }
+        }
+        let hbg = d.create_bind_group(s.horiz_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, s.params_buf),
+            pe_render.view(1u32, s.lut_view),
+            mk_view(2u32, diffuse_view_id),
+            mk_view(3u32, depth_view_id),
+            mk_view(4u32, normal_view_id),
+            mk_view(5u32, profile_mask_view_id),
+            pe_render.view(6u32, s.temp_view),
         ])?
-        let vbg = k.dev.create_bind_group(s.vert_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, s.params_buf),
-            view(1u32, s.lut_view),
-            view(2u32, s.temp_view),
-            view(3u32, depth_view),
-            view(4u32, normal_view),
-            view(5u32, profile_mask_view),
-            view(6u32, s.output_view),
+        let vbg = d.create_bind_group(s.vert_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_render.whole(0u32, s.params_buf),
+            pe_render.view(1u32, s.lut_view),
+            pe_render.view(2u32, s.temp_view),
+            mk_view(3u32, depth_view_id),
+            mk_view(4u32, normal_view_id),
+            mk_view(5u32, profile_mask_view_id),
+            pe_render.view(6u32, s.output_view),
         ])?
         s.horiz_bg = .Some(hbg)
         s.vert_bg = .Some(vbg)
-        s.bound_diffuse_id = diffuse_view.id
-        s.bound_depth_id = depth_view.id
-        s.bound_normal_id = normal_view.id
-        s.bound_mask_id = profile_mask_view.id
+        s.bound_diffuse_id = diffuse_view_id
+        s.bound_depth_id = depth_view_id
+        s.bound_normal_id = normal_view_id
+        s.bound_mask_id = profile_mask_view_id
     }
+
+    enc.track_lease(s.lut_img.lease)
+    enc.track_lease(s.temp_img.lease)
+    enc.track_lease(s.output_img.lease)
 
     let gx = (s.width + 7u32) / 8u32
     let gy = (s.height + 7u32) / 8u32
@@ -924,20 +1021,45 @@ pub fn SssProfileStage.encode_passes_timed(
     s.dispatches += 1u64
 }
 
+/// Encodes the 2-pass bilateral separable Burley SSS dispatch (Pass 1 horizontal -> `temp_img`,
+/// Pass 2 vertical -> `output_img`), with optional 4-slot hardware timestamp queries (`0..1`, `2..3`).
+pub fn SssProfileStage.encode_passes_timed(
+    mut s: SssProfileStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    diffuse_view: pe_gpu_abi.ImageView,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    profile_mask_view: pe_gpu_abi.ImageView,
+    query_set_id: Option<u32>,
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_passes_on_device(
+        mut k.dev, mut enc,
+        diffuse_view.id, depth_view.id, normal_view.id, profile_mask_view.id,
+        query_set_id,
+    )?
+}
+
 pub fn SssProfileStage.encode_passes(
     mut s: SssProfileStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     diffuse_view: pe_gpu_abi.ImageView,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     profile_mask_view: pe_gpu_abi.ImageView,
 ) fails { pe_gpu_abi.AbiError } {
-    s.encode_passes_timed(mut k, mut enc, diffuse_view, depth_view, normal_view, profile_mask_view, .None)?
+    s.encode_passes_on_device(
+        mut k.dev, mut enc,
+        diffuse_view.id, depth_view.id, normal_view.id, profile_mask_view.id,
+        .None,
+    )?
 }
 
-/// Releases ALL GPU textures, views, buffers, bind groups, pipelines, and shader module (0 leaked leases!).
-pub fn SssProfileStage.give_back(mut s: SssProfileStage, mut k: Keeper) {
+/// Releases ALL GPU textures, views, buffers, bind groups, pipelines, and shader module (0 leaked leases, idempotent!).
+pub fn SssProfileStage.give_back(mut s: SssProfileStage, mut k: pe_render.Keeper) {
+    if s.released { return }
+    s.released = true
     if std.mem.replace(mut s.horiz_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(hbg) {
         k.let_go([hbg.lease])
     }
@@ -956,6 +1078,31 @@ pub fn SssProfileStage.give_back(mut s: SssProfileStage, mut k: Keeper) {
         s.vert_pipe.lease,
         s.shader_mod.lease,
     ])
+}
+
+/// Retires ALL GPU resources directly on `pe_gpu_abi.GpuDevice` (0 leaked leases, idempotent!).
+pub fn SssProfileStage.retire(mut s: SssProfileStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    if std.mem.replace(mut s.horiz_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(hbg) {
+        let _ = d.retire_resource(hbg.lease)
+    }
+    if std.mem.replace(mut s.vert_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(vbg) {
+        let _ = d.retire_resource(vbg.lease)
+    }
+    let leases: [gpu.ResourceId; 10] = [
+        s.lut_view.lease,
+        s.lut_img.lease,
+        s.temp_view.lease,
+        s.temp_img.lease,
+        s.output_view.lease,
+        s.output_img.lease,
+        s.params_buf.lease,
+        s.horiz_pipe.lease,
+        s.vert_pipe.lease,
+        s.shader_mod.lease,
+    ]
+    for lease in leases { let _ = d.retire_resource(lease) }
 }
 
 // ---------------------------------------------------------------------------

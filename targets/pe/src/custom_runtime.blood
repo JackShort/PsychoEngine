@@ -18,10 +18,10 @@ priv fn runtime_span(text: str, from: str, until: str) -> Result<str, engine.Eng
 }
 
 /// All optional runtime/visual/network plugins guarded by `// #if pe-*` blocks in player sources.
-priv const OPTIONAL_RUNTIME_EFFECTS: [str; 22] = [
+priv const OPTIONAL_RUNTIME_EFFECTS: [str; 23] = [
     "fluids", "destruction", "ocean", "pcg", "terrain", "atmosphere", "vfx",
     "cloth", "animation", "cinema", "audio", "network", "voip", "crowds", "vehicles",
-    "navigation", "npc", "vegetation", "ui", "deformer", "hair", "upscalers",
+    "navigation", "npc", "vegetation", "ui", "deformer", "hair", "upscalers", "photoreal",
 ]
 
 fn runtime_without_effect(source: str, package_name: str) -> Result<str, engine.EngineFault> {
@@ -429,5 +429,43 @@ test "Wave B5-VOIP-NET-GATE: offline custom desktop strips pe.ffi.net-tls/pe-net
         assert web_voip_ws.contains("plugins/voip") && web_voip_pkg.contains("pe-voip")
         assert web_voip_ss.contains("pe_voip.VoipVoiceBus")
         assert web_voip_spk.contains("pe_speaker_voip_enable")
+    }
+}
+
+test "Wave B4-PHOTOREAL: unlinked compile-time stripping removes 100% of pe-photoreal symbols from desktop player" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("targets/player-desktop/src/desktop_effects.blood")?
+        assert src.contains("// #if pe-photoreal") && src.contains("// #endif pe-photoreal")
+        let .Ok(stripped) = strip_optional_runtime_effects(src, [], false, false) else {
+            assert false; return
+        }
+        assert !stripped.contains("pe_photoreal")
+        assert !stripped.contains("pe-photoreal")
+        assert !stripped.contains("PhotorealBloomExt")
+        assert !stripped.contains("PhotorealSubsurfaceExt")
+        let linked_photoreal: [str; 1] = ["pe-photoreal"]
+        let .Ok(kept) = strip_optional_runtime_effects(src, linked_photoreal, false, false) else {
+            assert false; return
+        }
+        assert kept.contains("pe_photoreal.PhotorealRenderState")
+        assert kept.contains("pe_photoreal.PhotorealBloomExt")
+        assert kept.contains("pe_photoreal.PhotorealSubsurfaceExt")
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-photoreal`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of(off.files, "program/src/desktop_effects.blood")
+        assert !off_ws.contains("plugins/photoreal")
+        assert !off_pkg.contains("pe-photoreal")
+        assert !off_fx.contains("pe_photoreal") && !off_fx.contains("pe-photoreal")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/photoreal")
+        assert !web_off_pkg.contains("pe-photoreal")
+        assert !web_off_fx.contains("pe_photoreal") && !web_off_fx.contains("pe-photoreal")
     }
 }

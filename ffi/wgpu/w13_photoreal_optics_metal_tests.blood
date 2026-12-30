@@ -157,8 +157,8 @@ test "W13-4-METAL-1: Burley SSS LUT — HumanSkin vs Jade vs Marble color bleed 
         assert k.dev.leases.live_count() == 0u64
 
         // 1. Build catalog with all 8 physically measured presets + custom profile
-        let catalog = pe_render.SssProfileCatalog.with_builtin_presets()
-        let custom_id = catalog.register(pe_render.SssProfileDesc {
+        let catalog = pe_photoreal.SssProfileCatalog.with_builtin_presets()
+        let custom_id = catalog.register(pe_photoreal.SssProfileDesc {
             mean_free_path_mm: [5.5f32, 1.8f32, 0.9f32]
             scatter_color: [0.98f32, 0.82f32, 0.70f32]
             dual_lobe_weight: 0.20f32
@@ -166,13 +166,13 @@ test "W13-4-METAL-1: Burley SSS LUT — HumanSkin vs Jade vs Marble color bleed 
         })
         assert custom_id is .Some(9u32)
 
-        let cfg = pe_render.SssStageConfig.default()
+        let cfg = pe_photoreal.SssStageConfig.default()
         cfg.fov_y_rad = 0.78539816f32 // 45 deg
-        cfg.depth_mode = pe_render.SSS_DEPTH_LINEAR_METERS
+        cfg.depth_mode = pe_photoreal.SSS_DEPTH_LINEAR_METERS
         cfg.depth_discontinuity_mm = 15.0f32
         cfg.depth_falloff_mm = 6.0f32
 
-        let stage = pe_render.SssProfileStage.create(mut k, w, h, catalog, cfg)?
+        let stage = pe_photoreal.SssProfileStage.create(mut k, w, h, catalog, cfg)?
 
         // 2. Synthesize 4 horizontal test bands on CPU -> upload to Metal textures:
         //    - Band 0 (y 8..60):   HumanSkinCaucasian (mask 1), continuous depth=0.35m, terminator at x=128
@@ -186,19 +186,19 @@ test "W13-4-METAL-1: Burley SSS LUT — HumanSkin vs Jade vs Marble color bleed 
         let norm_bytes = Vec.filled<u8>(px_total * 4u64, 0u8)
         let mask_bytes = Vec.filled<u8>(px_total * 4u64, 0u8)
 
-        let enc_n = pe_render.sss_oct_encode(pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        let enc_n = pe_photoreal.sss_oct_encode(pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
         let h_nx = pe_math.f16_from_f32(enc_n.x)
         let h_ny = pe_math.f16_from_f32(enc_n.y)
 
         for y in 0u64..h.to_u64() {
             let band_mask = if y >= 8u64 && y < 60u64 {
-                pe_render.SssProfilePreset.HumanSkinCaucasian.mask_id()
+                pe_photoreal.SssProfilePreset.HumanSkinCaucasian.mask_id()
             } else if y >= 72u64 && y < 124u64 {
-                pe_render.SssProfilePreset.Jade.mask_id()
+                pe_photoreal.SssProfilePreset.Jade.mask_id()
             } else if y >= 136u64 && y < 188u64 {
-                pe_render.SssProfilePreset.Marble.mask_id()
+                pe_photoreal.SssProfilePreset.Marble.mask_id()
             } else if y >= 200u64 && y < 252u64 {
-                pe_render.SssProfilePreset.HumanSkinCaucasian.mask_id()
+                pe_photoreal.SssProfilePreset.HumanSkinCaucasian.mask_id()
             } else {
                 0u32
             }
@@ -468,13 +468,13 @@ test "W13-4-METAL-2: Photoreal Eye — Iris caustics, pupil dilation (0.18->0.42
         assert k.dev.leases.live_count() == 0u64
 
         let light_dir = pe_math.Vec3.new(0.58f32, 0.48f32, 0.66f32).normalize()
-        let opt_base = pe_render.EyeOpticsParamsGpu.from_preset(.HazelGreen, 0.18f32, light_dir)
+        let opt_base = pe_photoreal.EyeOpticsParamsGpu.from_preset(.HazelGreen, 0.18f32, light_dir)
         let opt_no_caustic = opt_base.with_caustics(0.0f32)
         let opt_dilated = opt_base.with_pupil_radius(0.42f32)
         let opt_no_tear = opt_base.with_tear_meniscus(0.0f32, 0.0f32)
-        let view_u = pe_render.EyeViewParamsGpu.default_closeup(w, h)
+        let view_u = pe_photoreal.EyeViewParamsGpu.default_closeup(w, h)
 
-        let stage = pe_render.EyePhotorealStage.create(mut k, pe_gpu_abi.FMT_RGBA16FLOAT, opt_base, view_u)?
+        let stage = pe_photoreal.EyePhotorealStage.create(mut k, pe_gpu_abi.FMT_RGBA16FLOAT, opt_base, view_u)?
         let (target_img, target_view) = k.seen(.Rest, "w13_eye_rt", pe_gpu_abi.ImageDesc {
             width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
             usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
@@ -615,7 +615,7 @@ test "W13-4-METAL-2: Photoreal Eye — Iris caustics, pupil dilation (0.18->0.42
 priv fn w13_4_run_fft_bloom_bench(
     ctx: u64,
     has_ts: bool,
-    grid: pe_render.FftGridSize,
+    grid: pe_photoreal.FftGridSize,
     blade_count: u32,
     verify_full_parity: bool,
 ) needs { WgpuRaw, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
@@ -626,9 +626,9 @@ priv fn w13_4_run_fft_bloom_bench(
     let k = pe_render.Keeper.new(n, n, 512u64 << 20u64)
     assert k.dev.leases.live_count() == 0u64
 
-    let ap = pe_render.FftApertureDesc.impulse_6_blade()
+    let ap = pe_photoreal.FftApertureDesc.impulse_6_blade()
     ap.blade_count = blade_count
-    let stage = pe_render.FftBloomStage.create(mut k, grid, n, n, ap)?
+    let stage = pe_photoreal.FftBloomStage.create(mut k, grid, n, n, ap)?
 
     // Create HDR scene texture with a crisp point-light impulse at center `(cx, cy) = (N/2, N/2)`
     let cx = n_u64 / 2u64
@@ -883,7 +883,7 @@ priv fn w13_4_cpu_dft_2d(re_in: [f64], im_in: [f64], n: u64, inverse: bool) -> (
             row_re[x] = re_in[y * n + x]
             row_im[x] = im_in[y * n + x]
         }
-        let (fr, fi) = pe_render.cpu_stockham_fft_1d(row_re.view_of(), row_im.view_of(), inverse)
+        let (fr, fi) = pe_photoreal.cpu_stockham_fft_1d(row_re.view_of(), row_im.view_of(), inverse)
         for x in 0u64..n {
             tmp_re[y * n + x] = fr[x]
             tmp_im[y * n + x] = fi[x]
@@ -896,7 +896,7 @@ priv fn w13_4_cpu_dft_2d(re_in: [f64], im_in: [f64], n: u64, inverse: bool) -> (
             row_re[y] = tmp_re[y * n + x]
             row_im[y] = tmp_im[y * n + x]
         }
-        let (fr, fi) = pe_render.cpu_stockham_fft_1d(row_re.view_of(), row_im.view_of(), inverse)
+        let (fr, fi) = pe_photoreal.cpu_stockham_fft_1d(row_re.view_of(), row_im.view_of(), inverse)
         for y in 0u64..n {
             out_re[y * n + x] = fr[y]
             out_im[y * n + x] = fi[y]
@@ -925,7 +925,7 @@ test "W13-4-METAL-4: Multi-source 7-blade FFT Bloom vs CPU 2D DFT (PSNR>=45dB), 
         let img_bytes = row_bytes.to_u64() * nu
 
         let k = pe_render.Keeper.new(n, n, 256u64 << 20u64)
-        let ap = pe_render.FftApertureDesc {
+        let ap = pe_photoreal.FftApertureDesc {
             blade_count: 7u32
             aperture_radius: 0.12f32
             blade_curvature: 0.05f32
@@ -939,7 +939,7 @@ test "W13-4-METAL-4: Multi-source 7-blade FFT Bloom vs CPU 2D DFT (PSNR>=45dB), 
             bloom_intensity: 0.50f32
             zero_pad_margin: 0u32
         }
-        let stage = pe_render.FftBloomStage.create(mut k, .Grid64, n, n, ap)?
+        let stage = pe_photoreal.FftBloomStage.create(mut k, .Grid64, n, n, ap)?
 
         // Multi-source HDR scene: 4 distinct colored point lights + horizontal glowing strip
         let scene_bytes = Vec.filled<u8>(nu * nu * 8u64, 0u8)
