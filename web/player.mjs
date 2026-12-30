@@ -9194,6 +9194,12 @@ function callGpuVideoRegister(e, rendererOrHandle, trackId, width, height, targe
         guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot)) >>> 0
       )
     )
+  } else if (arity === 10) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, spec.targetId, (ip, il) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot, spec.letterbox ? 1 : 0)) >>> 0
+      )
+    )
   } else if (arity === 11 && driver?.headerPtr) {
     texId = withU8(e, spec.trackId, (tp, tl) =>
       withU8(e, spec.targetId, (ip, il) =>
