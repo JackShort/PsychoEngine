@@ -166,10 +166,16 @@ priv fn command_with_env(program: str, overrides: [(str, str)]) -> std.sys.Comma
 }
 
 /// Raise it when the wrapper or the flags of the compiler change, so that no older artifact is used.
-priv const WRAPPER_VERSION: u64 = 2u64
+priv const WRAPPER_VERSION: u64 = 3u64
+
+priv fn kits_files_digest() -> str {
+    let all = std.bytes.Bytes.new()
+    for f in KITS_FILES { all.push_str("${f.0}:${pe_codec.digest_str(f.1)}\n") }
+    pe_codec.digest(all.view_of())
+}
 
 /// Computes the deterministic 64-hex-char BLAKE3 artifact cache key:
-/// `BLAKE3(venom_version || wrapper_version || target || module_id || state_layout_hash || state_type || fuel_limit || source)`.
+/// `BLAKE3(venom_version || wrapper_version || target || module_id || state_layout_hash || state_type || fuel_limit || kits || source)`.
 pub fn compute_cache_key(opts: CompileOptions, script_source: str) -> str {
     let tag = world.ScriptAbiTag.new(
         opts.module_id,
@@ -178,7 +184,8 @@ pub fn compute_cache_key(opts: CompileOptions, script_source: str) -> str {
     )
     let st_name = match opts.state_type { .Some(s) => s.clone(), .None => "" }
     let library = match opts.library { .Some(l) => "${l.digest()}\n", .None => "" }
-    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${opts.effective_target()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n${library}---\n${script_source}"
+    let kits = kits_files_digest()
+    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${opts.effective_target()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\nkits:${kits}\n${library}---\n${script_source}"
     let b: [u8] = payload
     pe_codec.digest(b)
 }
@@ -382,18 +389,25 @@ priv fn CompilePlan.build(
     // Another program may have built it in the meantime.
     if plan.found()? is .Some(a) { return .Ok(a) }
     if opts.library is .Some(l) { write_library(build_root, l)? }
-    // The script starts as `caps: []`, without FFI and without other packages.
+    // Stage zero-dependency `pe-kits` (`caps: []`) alongside `pe-user-script` so standalone
+    // `pe run *.venom` scripts can use `pe_kits.AbilitySystem`, `GameplayTag`, `AttributeSet`, etc.
+    if (try std.sys.Fs.make_dir_all("${build_root}/packages/pe-kits/src")).is_err() {
+        return .Err(.Io { msg: "failed to create '${build_root}/packages/pe-kits/src'" })
+    }
+    for f in KITS_FILES {
+        if (try put_text("${build_root}/packages/pe-kits/${f.0}", f.1)).is_err() {
+            return .Err(.Io { msg: "failed to stage pe-kits file '${f.0}'" })
+        }
+    }
+    // The script runs as `caps: []`, without FFI and with only pure-Venom `pe-kits`.
     let pkg_src_dir = "${build_root}/script/src"
-    let ws_manifest = "Workspace {\n    members: [\"script\"]\n}\n"
-    let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
+    let ws_manifest = "Workspace {\n    members: [\"packages/pe-kits\", \"script\"]\n}\n"
+    let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-kits\", caps: [] }\n    ]\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
     let wrapper_src = generate_wrapper_source(opts, script_source, plan.entry_kind, plan.abi_tag)
 
-    let ws_b = std.bytes.of_str(ws_manifest)
-    let pkg_b = std.bytes.of_str(pkg_manifest)
-    let src_b = std.bytes.of_str(wrapper_src)
-    if (try std.sys.Fs.write("${build_root}/workspace.blood", ws_b)).is_err()
-        || (try std.sys.Fs.write("${build_root}/script/package.blood", pkg_b)).is_err()
-        || (try std.sys.Fs.write("${pkg_src_dir}/entry.blood", src_b)).is_err()
+    if (try put_text("${build_root}/workspace.blood", ws_manifest)).is_err()
+        || (try put_text("${build_root}/script/package.blood", pkg_manifest)).is_err()
+        || (try put_text("${pkg_src_dir}/entry.blood", wrapper_src)).is_err()
     {
         return .Err(.Io { msg: "failed to write confined script wrapper package" })
     }

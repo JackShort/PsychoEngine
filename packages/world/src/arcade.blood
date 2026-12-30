@@ -191,6 +191,9 @@ pub struct Arcade {
     pub mover_root_deltas: Option<pe_codec.SortedMap<RootMotionDelta>> = .None
     /// Authored default root-motion sync mode per Mover entity, shared via `std.Cow`.
     pub mover_sync_modes: Option<std.Cow<pe_codec.SortedMap<RootMotionSyncMode>>> = .None
+    /// Optional Mover entity ID -> player seat ID mapping for automatic default player control
+    /// fallback when no script overrides `mover_input` (`.None` when unused -> 0 overhead).
+    pub mover_player_seats: Option<std.Cow<pe_codec.SortedMap<u32>>> = .None
     /// Optional per-scene rendering feature overrides (`game.environment.renderToggles`).
     pub render_toggles: Option<RenderToggles> = .None
 }
@@ -1038,6 +1041,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     // Wire W11-4 Mover 2.0 character controllers from entity `Mover` components (0 allocations when absent).
     let movers_map = pe_codec.SortedMap.new<std.Cow<MoverState>>()
     let sync_map = pe_codec.SortedMap.new<RootMotionSyncMode>()
+    let player_seats_map = pe_codec.SortedMap.new<u32>()
     for k in 0u64..indices.len() {
         let idx = indices[k]
         let e = project.scene.entities[idx]
@@ -1058,14 +1062,25 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         }
         let _ = movers_map.insert(e.id.clone(), std.Cow.new(move mst))
         let _ = sync_map.insert(e.id.clone(), e.mover_sync)
+        if mover_entity_player_seat(e) is .Some(seat) {
+            let _ = player_seats_map.insert(e.id.clone(), seat)
+        }
     }
     if !movers_map.is_empty() {
         a.movers = .Some(move movers_map)
         a.mover_sync_modes = .Some(std.Cow.new(move sync_map))
+        if !player_seats_map.is_empty() {
+            a.mover_player_seats = .Some(std.Cow.new(move player_seats_map))
+        }
     }
     // Wire W9 ArchetypeEcs opt-in scene/game flag (`archetypeEcs: true`, 0 overhead when false).
+    // When `game.json` sets `"archetypeEcs": true`, automatically seed dynamic/non-static scene
+    // entities into `ArchetypeWorld` with `ecs_entity_bindings` so `ecs_count() > 0` on load.
     if project.game.archetype_ecs || project.scene.archetype_ecs {
         a.enable_archetype_ecs()?
+        if project.game.archetype_ecs {
+            let _ = a.seed_archetype_ecs_from_project(project, indices.view_of(), setup.roster)?
+        }
     }
     if project.opening_lens() is .Some(lens) {
         a.camera = lens
@@ -2934,13 +2949,15 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.carry_out_navigation(mut plugins, at)?
     a.metrics.cut("cpu.navigation")
     a.carry_out_actors(tick)?
+    // Step Mover 2.0 BEFORE animation state machines & pose search so `Locomotion.sync_from_mover`
+    // and animation graph parameters reflect this tick's movement with zero 1-tick lag.
+    if !physics_locked && a.movers is .Some(_) {
+        a.step_movers(physics_at.dt, tick)?
+    }
     if !animation_locked { a.runtime.step_animation_subsystems(mut a.poses) }
 
     a.metrics.cut("cpu.actorChanges")
     if !physics_locked {
-        if a.movers is .Some(_) {
-            a.step_movers(physics_at.dt, tick)?
-        }
         PluginSet.run(mut plugins, .PrePhysics, physics_at, a.terrain, mut a.physics, mut a.poses)?
         a.telemetry.bodies_at_edge.clear()
         a.metrics.stamp(3u64)
@@ -2999,6 +3016,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     if !animation_locked { PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)? }
     if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, physics_at, a.terrain, mut a.physics, mut a.poses)? }
     if !physics_locked && a.ecs_auto_step && a.archetype_ecs is .Some(_) {
+        a.ecs_mirror_unaccelerated_bodies()
         a.ecs_step_parallel(physics_at.dt)?
     }
     if !physics_locked && a.archetype_ecs is .Some(_) && a.ecs_entity_bindings is .Some(binds) {
@@ -3554,6 +3572,141 @@ pub fn Arcade.enable_archetype_ecs(mut a: Arcade) -> Result<(), str> {
     }
     a.ecs_auto_step = true
     .Ok(())
+}
+
+priv fn parse_custom_vec3(custom: pe_codec.SortedMap<str>, key: str) -> [f32; 3] {
+    let .Some(raw) = custom.get_view(key) else { return [0.0f32, 0.0f32, 0.0f32] }
+    let Ok(v) = json_parse(raw) else { return [0.0f32, 0.0f32, 0.0f32] }
+    if v is .List { items } && items.len() >= 3u64 {
+        let x = match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        let y = match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        let z = match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => 0.0f32 }
+        return [x, y, z]
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn entity_is_ecs_dynamic_candidate(e: Entity) -> bool {
+    if e.camera is .Some(_) { return false }
+    if e.mover is .Some(_) || e.soft_body is .Some(_) { return false }
+    if e.has_water || e.has_clearing || e.has_decal || e.has_bend_volume || e.has_render_target { return false }
+    if e.body is .Some(b) {
+        if b.kind is .Static { return false }
+        return true
+    }
+    if e.driver is .Some(_) || e.visual is .Some(_) { return true }
+    false
+}
+
+/// Automatically seeds active dynamic/non-static scene entities into `ArchetypeWorld` with
+/// `ecs_entity_bindings` when `game.json` sets `"archetypeEcs": true`.
+priv fn Arcade.seed_archetype_ecs_from_project(
+    mut a: Arcade,
+    project: Project,
+    indices: [u64],
+    roster: ActorRoster,
+) -> Result<u64, str> {
+    let ids = Vec.new<str>()
+    let positions = Vec.new<EcsVec4>()
+    let velocities = Vec.new<EcsVec4>()
+    let accels = Vec.new<EcsVec4>()
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        if !roster.includes(e) { continue }
+        if !entity_is_ecs_dynamic_candidate(e) { continue }
+        if a.actor_index(e.id) is .Some(ai) && !a.sdk.actor(ai).active { continue }
+        let wp = match a.poses.get_view(e.id) {
+            .Some(p) => p.at
+            .None => authored_world_pose(project, a.terrain, idx)
+        }
+        if a.poses.get_view(e.id) is .None {
+            a.poses.set(e.id.clone(), ActorPose.new(wp))
+        }
+        let vel = parse_custom_vec3(e.custom_json, "ecsVelocity")
+        let acc = parse_custom_vec3(e.custom_json, "ecsAccel")
+        ids.push(e.id.clone())
+        positions.push(EcsVec4.new(wp.translation[0u64], wp.translation[1u64], wp.translation[2u64], 1.0f32))
+        velocities.push(EcsVec4.new(vel[0u64], vel[1u64], vel[2u64], 0.0f32))
+        accels.push(EcsVec4.new(acc[0u64], acc[1u64], acc[2u64], 0.0f32))
+    }
+    if ids.is_empty() { return .Ok(0u64) }
+    let spawned = a.ecs_spawn_movers(positions.view_of(), velocities.view_of(), accels.view_of())?
+    let bindings = Vec.with_capacity<(EcsEntity, str)>(spawned.len())
+    for i in 0u64..spawned.len() {
+        bindings.push((spawned[i], ids[i].clone()))
+    }
+    a.ecs_bind_entities(move bindings)
+    .Ok(spawned.len())
+}
+
+/// Seeds active non-static actors currently registered in `a.poses` into `ArchetypeWorld` with
+/// `ecs_entity_bindings` (useful when enabling `archetype_ecs` programmatically).
+pub fn Arcade.seed_archetype_ecs_from_poses(mut a: Arcade) -> Result<u64, str> {
+    if a.archetype_ecs is .None {
+        a.enable_archetype_ecs()?
+    }
+    let ids = Vec.new<str>()
+    let positions = Vec.new<EcsVec4>()
+    let velocities = Vec.new<EcsVec4>()
+    let accels = Vec.new<EcsVec4>()
+    for ai in 0u64..a.sdk.actor_count() {
+        let act = a.sdk.actor(ai)
+        if !act.active { continue }
+        let id = act.id.clone()
+        if a.movers is .Some(mm) && mm.contains(id) { continue }
+        if a.physics.softbody_view(id) is .Some(_) { continue }
+        let (has_b, bi) = a.physics.find_body(id)
+        if has_b && a.physics.entries[bi].view().body.view().kind is .Static { continue }
+        let .Some(pose) = a.poses.get_view(id) else { continue }
+        ids.push(move id)
+        positions.push(EcsVec4.new(pose.at.translation[0u64], pose.at.translation[1u64], pose.at.translation[2u64], 1.0f32))
+        velocities.push(EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+        accels.push(EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    }
+    if ids.is_empty() { return .Ok(0u64) }
+    let spawned = a.ecs_spawn_movers(positions.view_of(), velocities.view_of(), accels.view_of())?
+    let bindings = Vec.with_capacity<(EcsEntity, str)>(spawned.len())
+    for i in 0u64..spawned.len() {
+        bindings.push((spawned[i], ids[i].clone()))
+    }
+    a.ecs_bind_entities(move bindings)
+    .Ok(spawned.len())
+}
+
+/// For auto-seeded dynamic rigid bodies whose ECS velocity and acceleration are both zero,
+/// mirrors the rigid body's post-physics position into `ECS_COMP_POSITION` before `ecs_step_parallel`
+/// so ECS bounds stay accurate and ECS sync never fights gravity on un-accelerated rigid bodies.
+priv fn Arcade.ecs_mirror_unaccelerated_bodies(mut a: Arcade) {
+    let .Some(binds_cow) = a.ecs_entity_bindings else { return }
+    let bview = binds_cow.view()
+    if bview.is_empty() { return }
+    let .Some(ecs) = a.archetype_ecs.take() else { return }
+    let wv = ecs.view()
+    let updates = Vec.new<(EcsEntity, EcsVec4)>()
+    for i in 0u64..bview.len() {
+        let ent = bview[i].0
+        let id = bview[i].1
+        let (has_b, bi) = a.physics.find_body(id)
+        if !has_b { continue }
+        let body = a.physics.entries[bi].view()
+        if body.body.view().kind is .Static || !body.pose.enabled { continue }
+        let vel = wv.get_vec4(ent, ECS_COMP_VELOCITY) ?? EcsVec4.zero()
+        let acc = wv.get_vec4(ent, ECS_COMP_ACCEL) ?? EcsVec4.zero()
+        if vel.x == 0.0f32 && vel.y == 0.0f32 && vel.z == 0.0f32
+            && acc.x == 0.0f32 && acc.y == 0.0f32 && acc.z == 0.0f32
+        {
+            let t = body.pose.translation
+            updates.push((ent, EcsVec4.new(t[0u64], t[1u64], t[2u64], 1.0f32)))
+        }
+    }
+    if !updates.is_empty() {
+        let own = ecs.edit()
+        for ui in 0u64..updates.len() {
+            let _ = own[0u64].set_vec4(updates[ui].0, ECS_COMP_POSITION, updates[ui].1)
+        }
+    }
+    a.archetype_ecs = .Some(move ecs)
 }
 
 /// Activates the CoW-backed `ArchetypeWorld` using a caller-constructed world and schedule.
@@ -4177,18 +4330,45 @@ priv fn Arcade.consume_script_runtime_directives(mut a: Arcade, tick: u32, mut e
                 let p = arcade_json_f32_3(parsed, "position", [0.0f32, 0.0f32, 0.0f32])
                 let v = arcade_json_f32_3(parsed, "velocity", [0.0f32, 0.0f32, 0.0f32])
                 let ac = arcade_json_f32_3(parsed, "accel", [0.0f32, 0.0f32, 0.0f32])
-                let pos_list = Vec.with_capacity<EcsVec4>(count)
-                let vel_list = Vec.with_capacity<EcsVec4>(count)
-                let acc_list = Vec.with_capacity<EcsVec4>(count)
-                for _ in 0u64..count {
-                    pos_list.push(EcsVec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
-                    vel_list.push(EcsVec4.new(v[0u64], v[1u64], v[2u64], 0.0f32))
-                    acc_list.push(EcsVec4.new(ac[0u64], ac[1u64], ac[2u64], 0.0f32))
-                }
-                let spawned = a.ecs_spawn_movers(pos_list.view_of(), vel_list.view_of(), acc_list.view_of())?
-                if count == 1u64 && !spawned.is_empty() {
+                let updated_existing = false
+                if count == 1u64 {
                     if arcade_json_str(parsed, "bind") is .Some(actor_id) && !actor_id.is_empty() {
-                        a.ecs_bind_entity(spawned[0u64], actor_id)
+                        if a.ecs_entity_bindings is .Some(bcow) {
+                            let existing_ent: Option<EcsEntity> = .None
+                            let bv = bcow.view()
+                            for bi in 0u64..bv.len() {
+                                if bv[bi].1 == actor_id { existing_ent = .Some(bv[bi].0); break }
+                            }
+                            if existing_ent is .Some(ent) {
+                                if a.archetype_ecs.take() is .Some(ecs) {
+                                    let own = ecs.edit()
+                                    if own[0u64].is_alive(ent) {
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_POSITION, EcsVec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_VELOCITY, EcsVec4.new(v[0u64], v[1u64], v[2u64], 0.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_ACCEL, EcsVec4.new(ac[0u64], ac[1u64], ac[2u64], 0.0f32))
+                                        let _ = own[0u64].set_vec4(ent, ECS_COMP_BOUNDS, EcsVec4.new(p[0u64], p[1u64], p[2u64], 0.5f32))
+                                        updated_existing = true
+                                    }
+                                    a.archetype_ecs = .Some(move ecs)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !updated_existing {
+                    let pos_list = Vec.with_capacity<EcsVec4>(count)
+                    let vel_list = Vec.with_capacity<EcsVec4>(count)
+                    let acc_list = Vec.with_capacity<EcsVec4>(count)
+                    for _ in 0u64..count {
+                        pos_list.push(EcsVec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+                        vel_list.push(EcsVec4.new(v[0u64], v[1u64], v[2u64], 0.0f32))
+                        acc_list.push(EcsVec4.new(ac[0u64], ac[1u64], ac[2u64], 0.0f32))
+                    }
+                    let spawned = a.ecs_spawn_movers(pos_list.view_of(), vel_list.view_of(), acc_list.view_of())?
+                    if count == 1u64 && !spawned.is_empty() {
+                        if arcade_json_str(parsed, "bind") is .Some(actor_id) && !actor_id.is_empty() {
+                            a.ecs_bind_entity(spawned[0u64], actor_id)
+                        }
                     }
                 }
             }
@@ -4197,8 +4377,141 @@ priv fn Arcade.consume_script_runtime_directives(mut a: Arcade, tick: u32, mut e
     .Ok(())
 }
 
+priv fn parse_player_seat_str(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s == "true" { return .Some(0u32) }
+    if s == "false" || s.is_empty() { return .None }
+    if (try std.num.parse_u32(s)).ok() is .Some(seat) && seat < 16u32 {
+        return .Some(seat)
+    }
+    .None
+}
+
+priv fn mover_entity_player_seat(e: Entity) -> Option<u32> {
+    if e.custom_json.get_view("playerControl") is .Some(raw) {
+        return parse_player_seat_str(raw)
+    }
+    if e.plugin_data.get_view("mover.playerControl") is .Some(raw) {
+        return parse_player_seat_str(raw)
+    }
+    for i in 0u64..e.tags.len() {
+        let t = e.tags[i]
+        if t == "player" || t == "playerControl" || t == "player_control" || t == "mover.player" {
+            return .Some(0u32)
+        }
+        if t.starts_with("seat:") && t.len() > 5u64 {
+            let b: [u8] = t
+            let tail = std.text.from_utf8_lossy(b[5u64..b.len()])
+            if (try std.num.parse_u32(tail)).ok() is .Some(seat) && seat < 16u32 {
+                return .Some(seat)
+            }
+        }
+        if t.starts_with("player") && t.len() > 6u64 {
+            let b: [u8] = t
+            let tail = std.text.from_utf8_lossy(b[6u64..b.len()])
+            if (try std.num.parse_u32(tail)).ok() is .Some(pnum) && pnum >= 1u32 && pnum <= 16u32 {
+                return .Some(pnum - 1u32)
+            }
+        }
+    }
+    .None
+}
+
+priv fn arcade_set_graph_param(mut list: Vec<NamedWeight>, name: str, value: f32) {
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            list[i].value = value
+            return
+        }
+    }
+    list.push(NamedWeight { name: name.clone(), value })
+    list.sort_by(|a: NamedWeight, b: NamedWeight| -> Ordering { pe_codec.cmp_str_bytes(a.name, b.name) })
+}
+
+priv fn Arcade.default_player_mover_input(
+    a: Arcade,
+    seat: u32,
+    cur_yaw: f32,
+    sync_mode: RootMotionSyncMode,
+) -> MoverInput {
+    let inp = MoverInput.default()
+    inp.sync_mode = sync_mode
+    inp.look_yaw = cur_yaw
+    if a.runtime.sequences.skip_isolation.held_input {
+        return inp
+    }
+    let mx: f32 = 0.0f32
+    let my: f32 = 0.0f32
+    let jump_pressed = false
+    let jump_held = false
+    let crouch_held = false
+    let sprint_held = false
+    let climb_grab = false
+    let climb_drop = false
+
+    // 1. Prefer Enhanced Input actions when active on `seat`.
+    if a.enhanced_input is .Some(ei_cow) {
+        if ei_cow.view().get(seat) is .Some(st) {
+            let mv = st.value("move").as_axis2d()
+            if std.f32.abs(mv.x) > 1.0e-5f32 || std.f32.abs(mv.y) > 1.0e-5f32 {
+                mx = mv.x
+                my = mv.y
+            }
+            let js = st.sample("jump")
+            if js.event == .Triggered { jump_pressed = true }
+            if js.actuated { jump_held = true }
+            if st.sample("crouch").actuated { crouch_held = true }
+            if st.sample("sprint").actuated { sprint_held = true }
+            if st.sample("climb").actuated || st.sample("climbGrab").actuated { climb_grab = true }
+            if st.sample("climbDrop").actuated { climb_drop = true }
+        }
+    }
+
+    // 2. Fallback to standard `ControlsState` axes/buttons for `seat`.
+    if std.f32.abs(mx) <= 1.0e-5f32 && std.f32.abs(my) <= 1.0e-5f32 {
+        mx = a.controls.seat_axis(seat, "moveX")
+        my = a.controls.seat_axis(seat, "moveY")
+    }
+    if seat == 0u32 && a.controls.seat_axes.is_empty() {
+        if a.controls.pressed("jump") { jump_pressed = true }
+        if a.controls.is_held("jump") { jump_held = true }
+        if a.controls.is_held("crouch") { crouch_held = true }
+        if a.controls.is_held("sprint") { sprint_held = true }
+        if a.controls.is_held("climb") || a.controls.is_held("climbGrab") { climb_grab = true }
+        if a.controls.is_held("climbDrop") { climb_drop = true }
+    } else {
+        let jv = a.controls.seat_axis(seat, "jump") > 0.5f32
+        if jv {
+            jump_held = true
+            let was_down = match a.controls.previous_seats.get(seat) {
+                .Some(prev) => (prev.get_cloned("jump") ?? 0i64) > 500i64
+                .None => false
+            }
+            if !was_down { jump_pressed = true }
+        }
+        if a.controls.seat_axis(seat, "crouch") > 0.5f32 { crouch_held = true }
+        if a.controls.seat_axis(seat, "sprint") > 0.5f32 { sprint_held = true }
+        if a.controls.seat_axis(seat, "climb") > 0.5f32 || a.controls.seat_axis(seat, "climbGrab") > 0.5f32 { climb_grab = true }
+        if a.controls.seat_axis(seat, "climbDrop") > 0.5f32 { climb_drop = true }
+    }
+
+    inp.move_dir = [mx, 0.0f32, my]
+    inp.stick_xy = [mx, my]
+    if mx * mx + my * my > 1.0e-6f32 {
+        inp.look_yaw = std.f32.atan2(mx, my)
+    }
+    inp.jump_pressed = jump_pressed
+    inp.jump_held = jump_held
+    inp.crouch_held = crouch_held
+    inp.sprint_held = sprint_held
+    inp.climb_grab = climb_grab
+    inp.climb_drop = climb_drop
+    inp
+}
+
 /// Steps all active Mover 2.0 character controllers (`W11-4`), updates non-body poses & SDK
-/// positions, and synchronizes `Locomotion.sync_from_mover` on motion-matched actors.
+/// positions, and synchronizes `Locomotion.sync_from_mover` + anim graph parameters BEFORE
+/// animation state machines & pose search evaluate on the same tick.
 priv fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str> {
     let .Some(movers_map) = a.movers.take() else { return .Ok(()) }
     let n = movers_map.len()
@@ -4211,23 +4524,29 @@ priv fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str>
         let id = ids[i].clone()
         if a.runtime.frozen_actor(id) { continue }
         if a.actor_index(id) is .Some(ai) && !a.sdk.actor(ai).active { continue }
-        let inp: MoverInput = match a.mover_inputs {
-            .Some(im) => match im.get_cloned(id) {
-                .Some(custom) => custom
-                .None => {
-                    let d = MoverInput.default()
-                    if a.mover_sync_modes is .Some(sm) {
-                        d.sync_mode = sm.view().get_cloned(id) ?? .PhysicsDriven
-                    }
-                    d
-                }
-            }
+        let default_sync: RootMotionSyncMode = match a.mover_sync_modes {
+            .Some(sm) => sm.view().get_cloned(id) ?? .PhysicsDriven
+            .None => .PhysicsDriven
+        }
+        let custom_inp: Option<MoverInput> = match a.mover_inputs {
+            .Some(im) => im.get_cloned(id)
+            .None => .None
+        }
+        let inp: MoverInput = match custom_inp {
+            .Some(custom) => custom
             .None => {
-                let d = MoverInput.default()
-                if a.mover_sync_modes is .Some(sm) {
-                    d.sync_mode = sm.view().get_cloned(id) ?? .PhysicsDriven
+                let player_seat: Option<u32> = match a.mover_player_seats {
+                    .Some(ps) => ps.view().get_cloned(id)
+                    .None => .None
                 }
-                d
+                match player_seat {
+                    .Some(seat) => a.default_player_mover_input(seat, vals[i].view().yaw, default_sync)
+                    .None => {
+                        let d = MoverInput.default()
+                        d.sync_mode = default_sync
+                        d
+                    }
+                }
             }
         }
         let rdelta: RootMotionDelta = match a.mover_root_deltas {
@@ -4262,8 +4581,8 @@ priv fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str>
                 act[0u64].rotation = yaw_q
             }
         }
-        // Sync `Locomotion.sync_from_mover` only when the actor has an indexed locomotion model
-        // OR already carries a live `Locomotion` component (avoiding `Timelines.locomote_unlocked` errors).
+        // Sync `Locomotion.sync_from_mover` (for motion-matched actors) and animation graph
+        // parameters (`speed`, `grounded`, `crouch`, `mode`) for anim-graph actors on the SAME tick!
         let has_loco_model = a.timelines.require_locomotion(id) is .Ok(_)
         let has_existing_loco = match a.poses.get_view(id) {
             .Some(p) => match p.animation {
@@ -4275,7 +4594,15 @@ priv fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str>
             }
             .None => false
         }
-        if has_loco_model || has_existing_loco {
+        let has_anim_graph = a.runtime.anim_graphs.contains(id)
+        if has_loco_model || has_existing_loco || has_anim_graph {
+            let hspeed = std.f32.sqrt(
+                out.desired_linear_vel[0u64] * out.desired_linear_vel[0u64]
+                + out.desired_linear_vel[2u64] * out.desired_linear_vel[2u64],
+            )
+            let grounded_f = if out.grounded { 1.0f32 } else { 0.0f32 }
+            let crouch_f = if out.mode == .Crouching { 1.0f32 } else { 0.0f32 }
+            let mode_f = out.mode.tag().to_f32()
             if a.poses.ref_of(id) is .Some(who) {
                 let _ = a.poses.edit(who, |mut pose: ActorPose| -> () {
                     let anim = match pose.animation.take() {
@@ -4283,12 +4610,20 @@ priv fn Arcade.step_movers(mut a: Arcade, dt: f32, tick: u32) -> Result<(), str>
                         .None => std.Cow.new(Animation {})
                     }
                     let aown = anim.edit()
-                    let loco = match aown[0u64].locomotion.take() {
-                        .Some(l) => move l
-                        .None => Locomotion.default()
+                    if has_loco_model || has_existing_loco {
+                        let loco = match aown[0u64].locomotion.take() {
+                            .Some(l) => move l
+                            .None => Locomotion.default()
+                        }
+                        loco.sync_from_mover(out)
+                        aown[0u64].locomotion = .Some(move loco)
                     }
-                    loco.sync_from_mover(out)
-                    aown[0u64].locomotion = .Some(move loco)
+                    if has_anim_graph {
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "speed", hspeed)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "grounded", grounded_f)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "crouch", crouch_f)
+                        arcade_set_graph_param(mut aown[0u64].graph_params, "mode", mode_f)
+                    }
                     pose.animation = .Some(move anim)
                 })
             }
@@ -4504,6 +4839,37 @@ pub fn Arcade.mover_count(a: Arcade) -> u64 {
     }
 }
 
+/// Enables (`.Some(seat)`) or disables (`.None`) default player-control fallback for Mover `id`
+/// when no script overrides `mover_input` on a given tick.
+pub fn Arcade.set_mover_player_control(mut a: Arcade, id: str, seat: Option<u32>) {
+    match seat {
+        .Some(s) => {
+            let ps = match a.mover_player_seats.take() {
+                .Some(existing) => move existing
+                .None => std.Cow.new(pe_codec.SortedMap.new<u32>())
+            }
+            let own = ps.edit()
+            let _ = own[0u64].insert(id.clone(), s)
+            a.mover_player_seats = .Some(move ps)
+        }
+        .None => {
+            if a.mover_player_seats.take() is .Some(existing) {
+                let own = existing.edit()
+                let _ = own[0u64].remove(id)
+                if !own[0u64].is_empty() {
+                    a.mover_player_seats = .Some(move existing)
+                }
+            }
+        }
+    }
+}
+
+/// Returns the bound player control seat for Mover `id`, if player-control fallback is enabled.
+pub fn Arcade.mover_player_control(a: Arcade, id: str) -> Option<u32> {
+    let .Some(ps) = a.mover_player_seats else { return .None }
+    ps.view().get_cloned(id)
+}
+
 // ---- Public ArchetypeEcs Entity Auto-Sync Binding APIs ----
 
 pub fn Arcade.ecs_bind_entity(mut a: Arcade, entity: EcsEntity, actor_id: str) {
@@ -4635,4 +5001,209 @@ test "a_picture_root_presentation_matches_full_presentation" {
             }
         }
     }
+}
+
+@derive(Copy)
+priv struct W12c8NoopModule {}
+impl GameplayModule for W12c8NoopModule {
+    fn abi_tag(_m: W12c8NoopModule) -> ScriptAbiTag { ScriptAbiTag.new("w12c8.noop", "1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: W12c8NoopModule) -> str { "w12c8.noop" }
+    fn clone_module(_m: W12c8NoopModule) -> W12c8NoopModule { W12c8NoopModule {} }
+    fn snapshot_state_json(_m: W12c8NoopModule) -> str { "{}" }
+    fn restore_state_json(mut _m: W12c8NoopModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut _m: W12c8NoopModule, mut _ctx: HookCtx) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: W12c8NoopModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: W12c8NoopModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: W12c8NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+test "w12c8_mover_steps_before_anim_graph_eliminating_1_tick_lag_and_supports_player_control_fallback" {
+    let game = r##"{
+        "schema": 1,
+        "id": "w12c8-mover-anim",
+        "name": "Mover Anim Same-Tick",
+        "scene": "main",
+        "seed": 7,
+        "tickLimit": 120,
+        "rules": "game",
+        "environment": {},
+        "terrain": { "form": "flat" },
+        "inputContexts": [
+            {
+                "id": "move_ctx",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "move", "valueKind": "axis2d" },
+                    { "name": "crouch", "valueKind": "digital", "triggers": ["down"] }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+                    { "action": "move", "source": "KeyD" },
+                    { "action": "crouch", "source": "ControlLeft" }
+                ]
+            }
+        ],
+        "play": { "physics": { "gravity": [0, -9.81, 0] } }
+    }"##
+    let scene = r##"{
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 3, 8] },
+                    "Camera": { "target": [0, 1, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "tags": ["player"],
+                "components": {
+                    "Transform": { "translation": [0, 0.9, 0] },
+                    "Visual": { "kind": "capsule" },
+                    "Body": {
+                        "kind": "kinematic",
+                        "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
+                        "terrain": false
+                    },
+                    "Mover": { "standingHeight": 1.8, "crouchHeight": 1.1, "walkSpeed": 5.0, "groundAccel": 300.0 }
+                }
+            }
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+    let .Ok(run) = Run.from_project(project, "", W12c8NoopModule {}) else { assert false; return }
+    assert run.state.play.mover_player_control("hero") == .Some(0u32)
+
+    // Attach a live AnimGraphMachine (`idle` -> `run` when `speed > 2.0`, `run` -> `crouch` when `crouch > 0.5`).
+    let gm = AnimGraphMachine.new("idle")
+    gm.states.push(AnimGraphState { name: "idle", clip: "idle", looping: true, speed: 1.0f32 })
+    gm.states.push(AnimGraphState { name: "run", clip: "run", looping: true, speed: 1.0f32 })
+    gm.states.push(AnimGraphState { name: "crouch", clip: "crouch", looping: true, speed: 1.0f32 })
+    gm.edges.push(AnimGraphEdge {
+        from_state: "idle", to_state: "run",
+        conditions: [AnimCondition { param: "speed", op: .Gt, rhs: .Float(2.0f32) }],
+        fade_duration: 0.15f32, priority: 1i32,
+    })
+    gm.edges.push(AnimGraphEdge {
+        from_state: "run", to_state: "crouch",
+        conditions: [AnimCondition { param: "crouch", op: .Gt, rhs: .Float(0.5f32) }],
+        fade_duration: 0.15f32, priority: 2i32,
+    })
+    let _ = run.state.play.runtime.anim_graphs.insert("hero", move gm)
+
+    // Tick 1: Send ONLY raw Enhanced Input KeyW (NO script calling `set_mover_input`!)
+    // Player-control fallback drives Mover 2.0 AND `step_movers` runs BEFORE `step_animation_subsystems`,
+    // transitioning the AnimGraph from "idle" -> "run" on TICK 1 (zero 1-tick lag!).
+    assert run.input(Command.input("w1", 1u32, 0u8, "{\"rawKeys\":{\"KeyW\":1}}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let .Some(pose1) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("same-tick anim graph transition on tick 1 (no 1-tick lag)", pose1.clip ?? "", "run")
+    let .Some(st1) = run.mover_state("hero") else { assert false; return }
+    assert st1.view().position[2u64] > 0.01f32
+
+    // Tick 2: Hold ControlLeft -> player-control fallback enters Crouching and AnimGraph switches to "crouch" SAME tick!
+    assert run.input(Command.input("c2", 2u32, 0u8, "{\"rawKeys\":{\"KeyW\":1,\"ControlLeft\":1}}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.mover_mode("hero") == .Some(.Crouching)
+    let .Some(pose2) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("same-tick crouch anim transition on tick 2", pose2.clip ?? "", "crouch")
+}
+
+test "w12c8_game_json_archetype_ecs_auto_seeds_dynamic_entities_with_zero_overhead_when_false" {
+    let game_on = r##"{
+        "schema": 1,
+        "id": "w12c8-ecs-seed",
+        "name": "ECS Auto-Seed",
+        "scene": "main",
+        "seed": 19,
+        "tickLimit": 120,
+        "rules": "",
+        "archetypeEcs": true,
+        "environment": {},
+        "terrain": { "form": "flat" }
+    }"##
+    let scene = r##"{
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 3, 8] },
+                    "Camera": { "target": [0, 0, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "floor",
+                "name": "Floor",
+                "components": {
+                    "Transform": { "translation": [0, -0.5, 0] },
+                    "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [10, 0.5, 10] } }
+                }
+            },
+            {
+                "id": "drone_a",
+                "name": "DroneA",
+                "components": {
+                    "Transform": { "translation": [-1, 2, 0] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {},
+                    "Custom": { "ecsVelocity": [6.0, 0.0, 0.0] }
+                }
+            },
+            {
+                "id": "drone_b",
+                "name": "DroneB",
+                "components": {
+                    "Transform": { "translation": [1, 2, 0] },
+                    "Visual": { "kind": "box" },
+                    "Custom": { "ecsVelocity": [0.0, 0.0, 3.0] }
+                }
+            }
+        ]
+    }"##
+    let texts = ProjectTexts.new(game_on)
+    let _ = texts.scenes.insert("main", scene.clone())
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+    let .Ok(run) = Run.from_project(project, "", W12c8NoopModule {}) else { assert false; return }
+
+    // Immediately on load (before any manual spawn!), dynamic entities are auto-seeded & bound!
+    std.test.assert_eq("auto-seeded ECS count excludes camera and static floor", run.ecs_count(), 2u64)
+    assert run.state.play.ecs_entity_bindings is .Some(b) && b.view().len() == 2u64
+
+    // Stepping runs `ecs_step_parallel` + `ecs_sync_to_entities` and drives live scene poses!
+    assert run.step_n(6u32) is .Ok(6u32)
+    let .Some(pa) = run.state.play.poses.get_view("drone_a") else { assert false; return }
+    let .Some(pb) = run.state.play.poses.get_view("drone_b") else { assert false; return }
+    assert pa.at.translation[0u64] > -0.5f32 // -1 + 6 * 0.1 = -0.4
+    assert pb.at.translation[2u64] > 0.25f32 // 0 + 3 * 0.1 = +0.3
+
+    // Default `archetypeEcs: false` has zero overhead (`.None` world & bindings, omitted from snapshot).
+    let game_off = game_on.replace("\"archetypeEcs\": true,", "")
+    let texts_off = ProjectTexts.new(game_off)
+    let _ = texts_off.scenes.insert("main", scene)
+    let Reading { project: poff, issues: ioff } = read_project_playable(texts_off)
+    assert ioff.is_empty()
+    let .Ok(run_off) = Run.from_project(poff, "", W12c8NoopModule {}) else { assert false; return }
+    assert run_off.ecs_count() == 0u64
+    assert run_off.state.play.archetype_ecs is .None
+    assert run_off.state.play.ecs_entity_bindings is .None
+    assert !run_off.snapshot_json().contains("\"archetypeEcs\"")
 }

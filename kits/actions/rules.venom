@@ -830,16 +830,21 @@ pub fn exercise(book: Book, mut s: ActionState, cmd: Command, ctx: Context) -> E
     ExerciseResult { reply: move reply, state: s.clone() }
 }
 
-/// Direct JSON-driven entrypoint executing real action/reservation/rank/dialogue operations.
+/// Direct JSON-driven entrypoint executing real action/reservation/rank/dialogue and `pe_kits`
+/// (`AbilitySystem`, `GameplayTag`, `AttributeSet`, `GameplayEffect`) operations.
 @deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
     let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let kind = match req.get_view("kind") { .Some(v) => v.as_str() ?? "dialogue", .None => "dialogue" }
+    if kind == "ability_demo" {
+        let tick = match req.get_view("tick") { .Some(v) => (v.as_u64() ?? 1u64).to_u32(), .None => 1u32 }
+        return .Ok(std.json.encode(ability_demo(tick)))
+    }
     let .Some(book_v) = req.get_view("book") else { return .Err("missing book") }
     let book = match try std.json.decode<Book>(std.json.encode(book_v.to_owned())) {
         .Ok(b) => move b
         .Err(e) => return .Err("invalid book: ${e.format()}")
     }
-    let kind = match req.get_view("kind") { .Some(v) => v.as_str() ?? "dialogue", .None => "dialogue" }
     if kind == "inspect" { return .Ok(std.json.encode(inspect(book))) }
     if kind == "initial" { return .Ok("{\"ok\":true,\"state\":${std.json.encode(initial(book))}}") }
     if kind == "schema" { return .Ok(std.json.encode(schema(book))) }
@@ -850,6 +855,11 @@ pub fn step(state: str, input: str) -> Result<str, str> {
             .Ok(x) => move x
             .Err(_) => initial(book)
         }
+    }
+    if kind == "ability_sync" {
+        let sys = ability_system_from_book(book, st)
+        let attrs = attribute_set_from_stock(book, st)
+        return .Ok("{\"ok\":true,\"digest\":${std.json.encode(sys.digest_hex())},\"abilitySystem\":${std.json.encode(sys)},\"attributeSet\":${std.json.encode(attrs)}}")
     }
     let ctx = match req.get_view("context") {
         .Some(cv) => (try std.json.decode<Context>(std.json.encode(cv.to_owned()))).ok() ?? Context {}
@@ -882,8 +892,163 @@ pub fn step(state: str, input: str) -> Result<str, str> {
 }
 
 // ===========================================================================
-// W11-5 Lean Ability & Hierarchical Dot-Tag Kit Integration (`pe_kits`)
+// W11-5 / W12C Lean Ability & Hierarchical Dot-Tag Kit Integration (`pe_kits`)
 // ===========================================================================
+
+@derive(std.Json)
+pub struct AbilityDemoResult {
+    pub ok: bool = false
+    pub tagValid: bool = false
+    pub tagMatchesPrefix: bool = false
+    pub tagBoundarySafe: bool = false
+    pub attrPowerAfterMod: f64 = 0.0
+    pub manaAfterCast: f64 = 0.0
+    pub powerDuringBuff: f64 = 0.0
+    pub hasBurningTag: bool = false
+    pub digest: str = ""
+}
+
+/// Constructs a validated `pe_kits.GameplayTag` from a canonical dot-separated path.
+@deterministic
+pub fn gameplay_tag(path: str) -> pe_kits.GameplayTag {
+    pe_kits.GameplayTag.new(path)
+}
+
+/// Builds a `pe_kits.AttributeSet` populated from `book.items` limits and `s.stock` quantities.
+@deterministic
+pub fn attribute_set_from_stock(book: Book, s: ActionState) -> pe_kits.AttributeSet {
+    let attrs = pe_kits.AttributeSet.new()
+    let ids = book.items.keys()
+    ids.sort()
+    for id in ids {
+        let lim = match (try book.items.get(id)).ok() { .Some(d) => d.limit.to_f64(), .None => 0.0 }
+        let cur = ((try s.stock.get(id)).ok() ?? 0u64).to_f64()
+        let max_id = "max_${id}"
+        attrs.define_simple(max_id, lim)
+        attrs.define_vital(id, cur, max_id)
+    }
+    move attrs
+}
+
+/// Applies one `pe_kits.AttributeModifier` to a cloned `pe_kits.AttributeSet` and recalculates values.
+@deterministic
+pub fn apply_attribute_modifier(attrs: pe_kits.AttributeSet, modifier: pe_kits.AttributeModifier) -> pe_kits.AttributeSet {
+    let next = attrs.clone()
+    let _ = next.recalculate([modifier.clone()])
+    move next
+}
+
+/// Hydrates a live `pe_kits.AbilitySystem` from `book` and `s`, registering item attributes,
+/// active `flag.<name>` `GameplayTag`s, and `AbilityDef`s with `GameplayEffect` modifiers/costs.
+@deterministic
+pub fn ability_system_from_book(book: Book, s: ActionState) -> pe_kits.AbilitySystem {
+    let sys = pe_kits.AbilitySystem.new()
+    let item_ids = book.items.keys()
+    item_ids.sort()
+    for id in item_ids {
+        let lim = match (try book.items.get(id)).ok() { .Some(d) => d.limit.to_f64(), .None => 0.0 }
+        let cur = ((try s.stock.get(id)).ok() ?? 0u64).to_f64()
+        let max_id = "max_${id}"
+        sys.define_simple_attribute(max_id, lim)
+        sys.define_vital_attribute(id, cur, max_id)
+    }
+    let flag_ids = s.flags.keys()
+    flag_ids.sort()
+    for fid in flag_ids {
+        if (try s.flags.get(fid)).ok() ?? false {
+            let tag = pe_kits.GameplayTag.new("flag.${fid}")
+            if tag.is_valid() {
+                let _ = sys.add_tag(tag.path, 0u32)
+            }
+        }
+    }
+    let act_ids = book.actions.keys()
+    act_ids.sort()
+    for aid in act_ids {
+        let .Some(adef) = (try book.actions.get(aid)).ok() else { continue }
+        let ab = pe_kits.AbilityDef.new(aid)
+        ab.cooldown_ticks = adef.cooldown.to_u32()
+        let cost_keys = adef.cost.keys()
+        cost_keys.sort()
+        if !cost_keys.is_empty() {
+            let ck = cost_keys[0u64]
+            ab.cost_attribute = .Some(ck.clone())
+            ab.cost_amount = ((try adef.cost.get(ck)).ok() ?? 0u64).to_f64()
+        }
+        if adef.when is .Some(pred) {
+            for req_f in pred.all {
+                let t = pe_kits.GameplayTag.new("flag.${req_f}")
+                if t.is_valid() { ab.activation_query.require(t.path) }
+            }
+            for no_f in pred.none {
+                let t = pe_kits.GameplayTag.new("flag.${no_f}")
+                if t.is_valid() { ab.activation_query.forbid(t.path) }
+            }
+        }
+        let give_keys = adef.give.keys()
+        give_keys.sort()
+        let set_keys = adef.set.keys()
+        set_keys.sort()
+        if !give_keys.is_empty() || !set_keys.is_empty() {
+            let eff = pe_kits.GameplayEffect.instant("effect.${aid}")
+            for gk in give_keys {
+                let qty = ((try adef.give.get(gk)).ok() ?? 0u64).to_f64()
+                eff = eff.with_modifier(pe_kits.AttributeModifier.add_flat(gk, qty))
+            }
+            for sk in set_keys {
+                if (try adef.set.get(sk)).ok() ?? false {
+                    let t = pe_kits.GameplayTag.new("flag.${sk}")
+                    if t.is_valid() { eff = eff.with_grant_tag(t.path) }
+                }
+            }
+            ab = ab.with_effect(move eff)
+        }
+        sys.register_ability(move ab)
+    }
+    move sys
+}
+
+/// Self-contained showcase exercising `pe_kits.GameplayTag`, `AttributeSet`, `GameplayEffect`,
+/// `AbilityDef`, and `AbilitySystem` deterministically at `tick`.
+@deterministic
+pub fn ability_demo(tick: u32) -> AbilityDemoResult {
+    let stunned = pe_kits.GameplayTag.new("state.debuff.stunned")
+    let debuff = pe_kits.GameplayTag.new("state.debuff")
+    let typo = pe_kits.GameplayTag.new("state.debuffed")
+
+    let attrs = pe_kits.AttributeSet.new()
+    attrs.define_simple("power", 10.0)
+    let boosted = apply_attribute_modifier(attrs, pe_kits.AttributeModifier.add_flat("power", 5.0))
+
+    let sys = pe_kits.AbilitySystem.new()
+    sys.define_simple_attribute("max_mana", 100.0)
+    sys.define_vital_attribute("mana", 50.0, "max_mana")
+    sys.define_simple_attribute("power", 10.0)
+
+    let ignite = pe_kits.GameplayEffect.timed("buff.ignite", 5u32, pe_kits.StackPolicy.RefreshDuration)
+        .with_modifier(pe_kits.AttributeModifier.add_flat("power", 7.5))
+        .with_grant_tag("status.burning")
+    let cast = pe_kits.AbilityDef.new("ignite_cast").with_effect(move ignite)
+    cast.cost_attribute = .Some("mana")
+    cast.cost_amount = 15.0
+    cast.cooldown_ticks = 3u32
+    cast.activation_query.forbid("state.debuff.stunned")
+    sys.register_ability(move cast)
+
+    let activated = sys.activate_ability("ignite_cast", tick) is .Ok(_)
+    let _ = sys.step_tick(tick)
+    AbilityDemoResult {
+        ok: activated
+        tagValid: stunned.is_valid()
+        tagMatchesPrefix: stunned.matches(debuff)
+        tagBoundarySafe: !typo.matches(debuff)
+        attrPowerAfterMod: boosted.get_current_or("power", 0.0)
+        manaAfterCast: sys.get_current_or("mana", 0.0)
+        powerDuringBuff: sys.get_current_or("power", 0.0)
+        hasBurningTag: sys.tags.has_tag("status.burning")
+        digest: sys.digest_hex()
+    }
+}
 
 /// Creates an empty `pe_kits.AbilitySystem` backed by O(1) `std.Cow` tables.
 @deterministic

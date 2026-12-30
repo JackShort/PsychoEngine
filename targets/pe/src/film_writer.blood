@@ -187,12 +187,24 @@ priv fn FilmFrame.write(
     let FilmPlane { name, pixels, report, overlay, interface_png, subframes, subframe_samples } = move plane
 
     // 1. Multi-subframe Halton(2,3) shutter-weighted HDR accumulation when subframes are submitted
+    let subframes_used: u64 = 0u64
     if !subframes.is_empty() {
         let n_subs = subframes.len()
         let (acc_px, weight_sum, halton_dig) = pe_cinema.mrg_accumulate_subframes(
             fmt.width, fmt.height, subframes.view_of(), subframe_samples.view_of(),
         ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
         pixels = move acc_px
+        subframes_used = n_subs
+        let max_t: u32 = 1u32
+        let max_s: u32 = 1u32
+        for si in 0u64..subframe_samples.len() {
+            let t_n = subframe_samples[si].temporal_index + 1u32
+            let s_n = subframe_samples[si].spatial_index + 1u32
+            if t_n > max_t { max_t = t_n }
+            if s_n > max_s { max_s = s_n }
+        }
+        if frame.mrg_temporal <= 1u32 && max_t > 1u32 { frame.mrg_temporal = max_t }
+        if frame.mrg_spatial <= 1u32 && max_s > 1u32 { frame.mrg_spatial = max_s }
         frame.mrg_halton_digest = halton_dig.clone()
         pe_cinema.jset(mut frame.row, "haltonDigest", pe_cinema.jstr(halton_dig))
         pe_cinema.jset(mut frame.row, "haltonSubframes", pe_cinema.ju64(n_subs))
@@ -210,7 +222,8 @@ priv fn FilmFrame.write(
             pe_cinema.jset(mut frame.row, "colorGradeApplied", pe_cinema.jbool(true))
         }
         let status = if report.trim().is_empty() {
-            pe_cinema.compute_linear_beauty_report(pixels.view_of(), fmt.width, fmt.height, frame.mrg_temporal * frame.mrg_spatial)
+            let sample_n = if subframes_used > 0u64 { subframes_used.to_u32() } else { frame.mrg_temporal * frame.mrg_spatial }
+            pe_cinema.compute_linear_beauty_report(pixels.view_of(), fmt.width, fmt.height, sample_n)
         } else {
             engine.parse_json_obj(report)?
         }
@@ -288,6 +301,9 @@ priv fn FilmFrame.write(
             let ml_image = result.image(fmt.root, "exr", move ml_exr, true)?
             pe_cinema.jset(mut frame.row, "multilayerExr", move ml_image)
             pe_cinema.jset(mut frame.row, "mrgLayers", pe_cinema.jstr_list(layer_names.view_of()))
+            if subframes_used > 0u64 {
+                pe_cinema.jset(mut frame.row, "haltonSubframes", pe_cinema.ju64(subframes_used))
+            }
             frame.mrg_aovs.clear()
         }
     }
@@ -601,4 +617,104 @@ fn execute_mrg_film_job(
         schedule_digest: sched.schedule_digest
         checkpoint_digest: ckpt.finish_hex()
     })
+}
+
+test "w12c8_cinema_native_gpu_subframes_wire_into_mrg_film_writer_and_multilayer_exr" {
+    provide { std.sys.Threads.Live, std.sys.SystemFs } {
+        let w = 16u32
+        let h = 12u32
+        let px = w.to_u64() * h.to_u64()
+        let fitem_json = r##"{
+            "frame": 3,
+            "tick": 7,
+            "burnIn": "shot_native | 00:00:00:03 | 16x12",
+            "haltonSubframes": [
+                { "sampleIndex": 0, "temporalIndex": 0, "spatialIndex": 0, "subframeTime": 2.75, "jitterX": -0.25, "jitterY": -0.1666667, "weight": 0.25, "pupilU": 0.2, "pupilV": 0.14 },
+                { "sampleIndex": 1, "temporalIndex": 0, "spatialIndex": 1, "subframeTime": 2.75, "jitterX": 0.25,  "jitterY": 0.1666667,  "weight": 0.25, "pupilU": 0.4, "pupilV": 0.28 },
+                { "sampleIndex": 2, "temporalIndex": 1, "spatialIndex": 0, "subframeTime": 3.25, "jitterX": -0.125,"jitterY": 0.3333333,  "weight": 0.25, "pupilU": 0.6, "pupilV": 0.42 },
+                { "sampleIndex": 3, "temporalIndex": 1, "spatialIndex": 1, "subframeTime": 3.25, "jitterX": 0.375, "jitterY": -0.3333333, "weight": 0.25, "pupilU": 0.8, "pupilV": 0.56 }
+            ],
+            "sample": {
+                "views": [{}],
+                "mrg": {
+                    "graph": "native_mrg_graph",
+                    "scheduleDigest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "multilayerExr": true,
+                    "temporalSamples": 2,
+                    "spatialSamples": 2,
+                    "shutterAngleDeg": 180.0
+                }
+            }
+        }"##
+        let .Ok(fitem) = engine.parse_json_obj(fitem_json) else { assert false; return }
+        let parsed_halton = cinema_parse_halton_subframes(fitem, 3u32)
+        std.test.assert_eq("parsed haltonSubframes count", parsed_halton.len(), 4u64)
+
+        let gpu_subframes = Vec.with_capacity<Vec<[f32; 4]>>(4u64)
+        let gpu_samples = Vec.with_capacity<pe_cinema.MrgSubframeSample>(4u64)
+        for si in 0u64..4u64 {
+            let sf = cinema_build_subframe_sample(3u32, si, 4u64, 7u32, 0.25, .None, parsed_halton.view_of(), 99u32)
+            let buf = Vec.with_capacity<[f32; 4]>(px)
+            let r = (0.2 + si.to_f64() * 0.2).to_f32() // average across 4 equal-weight subframes = 0.5
+            for _ in 0u64..px { buf.push([r, 0.4f32, 0.8f32, 1.0f32]) }
+            gpu_subframes.push(move buf)
+            gpu_samples.push(sf)
+        }
+
+        let fmt = FilmFormat {
+            root: "", width: w, height: h, fps: [24u32, 1u32],
+            png: true, exr: true, traced: false, multilayer_exr: false,
+        }
+        let .Ok(writer) = FilmWriter.start(fmt) else { assert false; return }
+        defer { writer.close() }
+        let job = FilmBatch {
+            player: "", folder: "", channel: "", width: w, height: h,
+            timeout: 5_000_000_000u64, frames: 1u64, completed: 0u64, frame: 3u32, restarts: 0u64,
+        }
+        let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let .Some(sample_v) = fitem.get_view("sample") else { assert false; return }
+        let frame_work = FilmFrame {
+            number: 3u32
+            sample: pe_cinema.jclone(sample_v)
+            burn_in: engine.j_opt_str(fitem, "burnIn") ?? ""
+        }
+        writer.begin(move frame_work)
+
+        let depth_px = Vec.filled<[f32; 4]>(px, [8.25f32, 0.0f32, 0.0f32, 1.0f32])
+        assert writer.submit(mut job, mut blobs, FilmPlane { name: "depth", pixels: move depth_px }, false) is .Ok(_)
+        let beauty_plane = FilmPlane {
+            name: "beauty"
+            pixels: Vec.new<[f32; 4]>()
+            report: "{\"samples\":4}"
+            subframes: move gpu_subframes
+            subframe_samples: move gpu_samples
+        }
+        assert writer.submit(mut job, mut blobs, move beauty_plane, true) is .Ok(_)
+        let .Ok(frames_json) = writer.finish(mut job, mut blobs) else { assert false; return }
+        let .Ok(frames_v) = engine.parse_json_obj(frames_json) else { assert false; return }
+        let .Some(f3) = frames_v.get_view("3") else { assert false; return }
+
+        // Genuine non-empty Halton digest & subframe count stamped on frame receipt JSON!
+        let .Some(hdig) = engine.j_opt_str(f3, "haltonDigest") else { assert false; return }
+        assert hdig.len() == 64u64
+        assert f3.get_view("haltonSubframes") is .Some(v) && v.as_f64() == .Some(4.0)
+        assert f3.get_view("burnInStamped") is .Some(.Bool { value: true })
+
+        // Decode multi-layer OpenEXR 2.0 and verify genuine haltonDigest + accumulated beauty + depth AOV!
+        let .Some(ml) = f3.get_view("multilayerExr") else { assert false; return }
+        let .Some(ml_dig) = engine.j_opt_str(ml, "digest") else { assert false; return }
+        let .Some(ml_bytes) = blobs.get_view(ml_dig) else { assert false; return }
+        let .Ok(dec) = try pe_cinema.decode_mrg_multilayer_exr(ml_bytes.view_of()) else { assert false; return }
+        std.test.assert_eq("EXR haltonDigest matches FilmWriter haltonDigest", dec.halton_digest, hdig)
+        std.test.assert_eq("EXR graph name", dec.graph_name, "native_mrg_graph")
+        std.test.assert_eq("EXR layers count (depth + beauty)", dec.layers.len(), 2u64)
+        let saw_beauty = false
+        for li in 0u64..dec.layers.len() {
+            if dec.layers[li].channel == .Beauty {
+                assert std.f32.abs(dec.layers[li].pixels[0u64][0u64] - 0.5f32) < 1e-2f32
+                saw_beauty = true
+            }
+        }
+        assert saw_beauty
+    }
 }
