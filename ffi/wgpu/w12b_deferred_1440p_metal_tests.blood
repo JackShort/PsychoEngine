@@ -320,6 +320,7 @@ priv fn w12b_run_bench_mode(
     toggles.mega_lights = mega_lights
     let opts = pe_render.PainterOptions { smooth: .Off, toggles }
     let t = pe_render.Painter.new(mut k, p, opts)?
+    let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
     w12b_send_checked(ctx, mut k.dev, "${name}_open")
 
     let _ = w12b_drain_timings(ctx)
@@ -327,7 +328,8 @@ priv fn w12b_run_bench_mode(
     // 2 warmup frames (builds shadow maps, settles DDGI, compiles Metal PSOs)
     for wi in 0u32..2u32 {
         p.lens.seconds = 1.0f32 + wi.to_f32() * 0.016f32
-        let _ = t.draw(mut k, p, pe_render.Onset { cut: wi == 0u32, jitter: false, read: false })?
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: wi == 0u32, jitter: false, read: false }, mut rt_ext)?
         w12b_send_checked(ctx, mut k.dev, "${name}_warm_${wi}")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         let seq = (wi + 1u32).to_u64()
@@ -358,7 +360,8 @@ priv fn w12b_run_bench_mode(
     for fi in 0u32..frames {
         p.lens.seconds = 2.0f32 + fi.to_f32() * 0.016f32
         let do_read = fi + 1u32 == frames
-        let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: do_read })?
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: false, jitter: false, read: do_read }, mut rt_ext)?
         w12b_send_checked(ctx, mut k.dev, "${name}_f_${fi}")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         let seq = (fi + 10u32).to_u64()
@@ -386,7 +389,8 @@ priv fn w12b_run_bench_mode(
     let _ = WgpuRaw.context_serialize_passes(ctx, 1u32)
     for si in 0u32..3u32 {
         p.lens.seconds = 3.0f32 + si.to_f32() * 0.016f32
-        let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
+        rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+        let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false }, mut rt_ext)?
         w12b_send_checked(ctx, mut k.dev, "${name}_ser_${si}")
         let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
         let seq = (si + 40u32).to_u64()
@@ -426,9 +430,10 @@ priv fn w12b_run_bench_mode(
     }
     let _ = WgpuRaw.context_serialize_passes(ctx, 0u32)
 
-    let mega_bvh_uploads = t.mega_lights_bvh_uploads()
+    let mega_bvh_uploads = rt_ext.lighting.mega_lights_bvh_uploads()
     if vis_binned { assert t.uses_vis_binned() } else { assert !t.uses_vis_binned() }
     if mega_lights { assert mega_bvh_uploads <= 1u32 }
+    pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
     w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, name)
 
     let med_whole = w12b_median(mut whole_list)
@@ -603,17 +608,19 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             tog.rt_translucency = true
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
             w12b_send_checked(ctx, mut k.dev, "e2e_rt_open")
-            t.set_rt_translucency_extract_config(.Some(pe_render.RtSurfaceExtractConfigGpu.water_plane(
+            let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+            rt_ext.lighting.set_rt_translucency_extract_config(.Some(pe_ray_tracing.RtSurfaceExtractConfigGpu.water_plane(
                 320u32, 180u32, 2.5f32, 0.04f32, pe_math.vec3(0.18f32, 0.06f32, 0.03f32),
             )))
-            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
+            let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut rt_ext)?
             w12b_send_checked(ctx, mut k.dev, "e2e_rt_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
             let rt_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-            assert t.uses_rt_translucency()
+            assert t.uses_ext_reflections_translucency() && rt_ext.lighting.uses_rt_translucency()
             assert t.spine_slot_executed(.Translucency)
-            if t.extras.w10.rt_translucency is .Some(rt_st) {
+            if rt_ext.lighting.rt_translucency is .Some(rt_st) {
                 assert rt_st.width == 320u32 && rt_st.height == 180u32
             } else {
                 assert false
@@ -621,6 +628,7 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             let diff = w12b_pixel_diff(base_px.view_of(), rt_px.view_of())
             w12b_append_report("E2E_RT_TRANSLUCENCY | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} max_abs=${diff.max_abs_rgb}")
             assert diff.changed_px > 100u64
+            pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_rt")
         }
 
@@ -638,14 +646,21 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             tog.mega_lights = true
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
             w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_open")
-            let vsm_ext = pe_vsm.vsm_extensions(pe_vsm.VsmShadowProvider.dormant())
+            let vsm_ext = pe_plugin.RenderExtensionBundle {
+                upscaler: pe_plugin.NoUpscaler {}
+                shadow: pe_vsm.VsmShadowProvider.dormant()
+                bloom: pe_plugin.NoBloomExtension {}
+                subsurface: pe_plugin.NoSubsurfaceExtension {}
+                lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
+            }
             vsm_ext.shadow.prepare_from_painter(mut k.dev, mut t, p)
+            vsm_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
             let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut vsm_ext)?
             w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
             let px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-            assert t.uses_vis_binned() && t.uses_ext_shadow() && t.has_ext_shadow_bindings() && vsm_ext.shadow.uses_vsm() && t.uses_mega_lights()
+            assert t.uses_vis_binned() && t.uses_ext_shadow() && t.has_ext_shadow_bindings() && vsm_ext.shadow.uses_vsm() && t.uses_ext_lighting() && vsm_ext.lighting.uses_mega_lights()
             let diff = w12b_pixel_diff(base_px.view_of(), px.view_of())
             w12b_append_report("E2E_DEFERRED_VSM_MEGALIGHTS | luma=${w12b_fmt2(diff.mean_luma_b)} changed_px=${diff.changed_px} psnr=${w12b_fmt2(diff.psnr_db)}dB")
             assert diff.mean_luma_b > 5.0f64
@@ -1080,13 +1095,16 @@ test "W12D-5-METAL: RtTranslucency dry opaque=0 & glass family==2 pixel delta + 
                 tog.rt_translucency = true
                 let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
                 t.set_radiance_cache_enabled(mut k, false)?
+                let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+                rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
                 w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_open")
-                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut rt_ext)?
                 w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_draw")
                 let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
                 k.sent(1u64); k.finished(1u64)
                 dry_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                assert t.uses_vis_binned() && t.uses_ext_reflections_translucency() && rt_ext.lighting.uses_rt_translucency()
+                pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
                 w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_dry_on")
             }
 
@@ -1130,13 +1148,16 @@ test "W12D-5-METAL: RtTranslucency dry opaque=0 & glass family==2 pixel delta + 
                 tog.vis_binned = true
                 tog.rt_translucency = true
                 let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                let rt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+                rt_ext.lighting.prepare_from_painter(mut k.dev, mut t, p)?
                 w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_open")
-                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                let _ = t.draw_with_extensions(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true }, mut rt_ext)?
                 w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_draw")
                 let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
                 k.sent(1u64); k.finished(1u64)
                 glass_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                assert t.uses_vis_binned() && t.uses_ext_reflections_translucency() && rt_ext.lighting.uses_rt_translucency()
+                pe_plugin.RenderExtensions.retire(mut rt_ext, mut k.dev)
                 w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_glass_on")
             }
 

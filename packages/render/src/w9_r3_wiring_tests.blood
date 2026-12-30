@@ -1,37 +1,8 @@
 /// W9-R3 wiring & lifecycle tests covering:
 ///   1. `SkyPicture.update_hillaire` (ground to 80 km orbit, zero extra bindings, legacy default)
-///   2. `MegaLightsLiveStage` (`[art.RadianceLight]` -> Light BVH, G-buffer pack, ReSTIR DI/GRIS, 0 leaks)
-///   (VSM lifecycle tests live in `plugins/vsm/src/vsm_tests.blood`.)
+///   (VSM lifecycle tests live in `plugins/vsm/src/vsm_tests.blood`; MegaLights ReSTIR DI lifecycle
+///    tests live in `plugins/ray-tracing/src/rt_tests.blood`.)
 namespace pe_render
-
-priv fn w9_r3_test_lens(width: u32, height: u32, eye: pe_math.Vec3, target: pe_math.Vec3) -> Lens {
-    Lens {
-        eye, target
-        fov: 60.0f32
-        near: 0.1f32
-        far: 500.0f32
-        width, height
-    }
-}
-
-priv fn w9_r3_point_lamp(pos: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
-    art.RadianceLight {
-        pos_radius: [pos.x, pos.y, pos.z, radius]
-        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
-        direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
-        cone: [-1.0f32, -1.0f32, 0.0f32, 0.0f32]
-    }
-}
-
-priv fn w9_r3_spot_lamp(pos: pe_math.Vec3, dir: pe_math.Vec3, rgb: [f32; 3], watts: f32, radius: f32) -> art.RadianceLight {
-    let d = dir.normalize()
-    art.RadianceLight {
-        pos_radius: [pos.x, pos.y, pos.z, radius]
-        color_watts: [rgb[0u64], rgb[1u64], rgb[2u64], watts]
-        direction: [d.x, d.y, d.z, 0.0f32]
-        cone: [0.90f32, 0.70f32, 0.0f32, 0.0f32]
-    }
-}
 
 // ============================================================================
 // 1. SkyPicture.update_hillaire — Ground to 80 km Orbit & Zero Extra Bindings
@@ -100,96 +71,4 @@ test "w9_r3_sky_picture_hillaire_ground_to_80km_orbit_and_legacy_default" {
     let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k.dev.complete_fence(f_done)
     assert k.dev.leases.live_count() == live_before
-}
-
-// ============================================================================
-// 2. MegaLightsLiveStage — Painter-Ready ReSTIR DI/GRIS Lifecycle & Zero Leaks
-// ============================================================================
-
-test "w9_r3_megalights_live_stage_end_to_end_lifecycle_and_zero_leaks" {
-    assert std.GpuLayout.gpu_size<MegaGbufInfoGpu>() == 96u64
-    assert std.GpuLayout.gpu_size<MegaPrevClipGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<MegaCopyDimsGpu>() == 16u64
-    assert std.mem.size_of<MegaLightsStats>() < 104u64
-
-    let modes: [bool; 2] = [false, true]
-    for mi in 0u64..2u64 {
-        let sg = modes[mi]
-        let k = Keeper.new(128u32, 72u32, 512u64 << 20u64)
-        let (d_img, d_view) = k.seen(.Rest, "mega depth", pe_gpu_abi.ImageDesc {
-            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-        }, pe_gpu_abi.VIEW_2D)?
-        let (n_img, n_view) = k.seen(.Rest, "mega norm", pe_gpu_abi.ImageDesc {
-            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-        }, pe_gpu_abi.VIEW_2D)?
-        let (a_img, a_view) = k.seen(.Rest, "mega alb", pe_gpu_abi.ImageDesc {
-            width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
-            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
-        }, pe_gpu_abi.VIEW_2D)?
-        let live_before = k.dev.leases.live_count()
-
-        let stage = MegaLightsLiveStage.create_with_subgroups(
-            mut k, 128u32, 72u32, sg, RestirDiConfig.default(), 512u32, 64u32, [16u32, 12u32, 8u32],
-        )?
-        assert stage.stats().subgroups_enabled == sg
-        assert stage.resolved_radiance_view().id > 0u32
-        assert stage.froxel_reservoirs_buf().id > 0u32
-
-        // Ingest Painter's exact `[art.RadianceLight]` rows + `LampCaster` occluders!
-        let rows: [art.RadianceLight; 4] = [
-            w9_r3_point_lamp(pe_math.vec3(-4.0f32, 3.0f32, 0.0f32), [1.0f32, 0.7f32, 0.4f32], 180.0f32, 16.0f32),
-            w9_r3_point_lamp(pe_math.vec3( 4.0f32, 3.5f32, 1.0f32), [0.4f32, 0.7f32, 1.0f32], 220.0f32, 18.0f32),
-            w9_r3_spot_lamp(pe_math.vec3(0.0f32, 6.0f32, 2.0f32), pe_math.vec3(0.0f32, -1.0f32, -0.2f32), [1.0f32, 1.0f32, 0.9f32], 400.0f32, 24.0f32),
-            w9_r3_point_lamp(pe_math.vec3(0.0f32, 2.0f32, -3.0f32), [0.9f32, 0.3f32, 0.8f32], 150.0f32, 12.0f32),
-        ]
-        let lamp_caster = LampCaster {
-            center: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), half: pe_math.vec3(0.8f32, 1.0f32, 0.8f32)
-            stamp: 1u64, sway: 0u64, cut: false, step: 0.0f32
-        }
-        let occ = restir_occluders_from_lamp_casters([lamp_caster], [])
-
-        // Frame 0: builds 2-level Light BVH and runs all 6 GPU compute passes!
-        k.dev.begin_frame()
-        assert stage.update_lamps(mut k, rows, 0u32)?
-        stage.update_occluders(mut k, occ.view_of())?
-        let st0 = stage.stats()
-        assert st0.light_count == 4u32 && st0.bvh_node_count >= 1u32 && st0.bvh_rebuilds == 1u32 && st0.occluder_count == 1u32
-
-        let cam0 = w9_r3_test_lens(128u32, 72u32, pe_math.vec3(0.0f32, 3.0f32, 9.0f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
-        let enc0 = pe_gpu_abi.CommandEncoder.new()
-        stage.encode_passes(mut k, mut enc0, d_view, n_view, a_view, cam0, cam0, false, true)?
-        let f0 = k.submit(enc0)?
-        assert k.dev.complete_fence(f0)
-        let fh0 = k.dev.finish_frame()
-        assert fh0.compute_dispatches == 6u32 // pack_gbuf + initial + temporal + spatial + radiance_copy + volumetric
-        assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
-        let frox0 = stage.froxel_reservoirs_buf().id
-
-        // Frame 1: unchanged lamps skip BVH rebuild (`false`), temporal ping-pong flips froxel buffer!
-        k.dev.begin_frame()
-        assert !stage.update_lamps(mut k, rows, 1u32)?
-        assert stage.stats().bvh_rebuilds == 1u32
-        let cam1 = w9_r3_test_lens(128u32, 72u32, pe_math.vec3(0.2f32, 3.0f32, 8.9f32), pe_math.vec3(0.0f32, 1.0f32, 0.0f32))
-        let enc1 = pe_gpu_abi.CommandEncoder.new()
-        stage.encode_passes(mut k, mut enc1, d_view, n_view, a_view, cam1, cam0, false, true)?
-        let f1 = k.submit(enc1)?
-        assert k.dev.complete_fence(f1)
-        let fh1 = k.dev.finish_frame()
-        assert fh1.compute_dispatches == 6u32
-        assert stage.froxel_reservoirs_buf().id != frox0
-        assert stage.stats().gbuf_rebinds == 1u32
-
-        // Clean teardown -> zero GPU lease leaks!
-        stage.give_back(mut k)
-        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        assert k.dev.complete_fence(f_done)
-        assert k.dev.leases.live_count() == live_before
-        k.release(.Rest, d_img); k.release(.Rest, n_img); k.release(.Rest, a_img)
-        k.let_go([d_view.lease, n_view.lease, a_view.lease])
-        let f_done2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
-        assert k.dev.complete_fence(f_done2)
-        assert k.dev.leases.live_count() == 0u64
-    }
 }

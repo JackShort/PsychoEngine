@@ -240,16 +240,16 @@ pub struct Painter {
     ext_shadow_bound: bool = false
     ext_shadow_bindings: Option<pe_plugin.ShadowForwardBindings> = .None
     last_ext_shadow_used: bool = false
-    /// W9-B1 opt-in MegaLights ReSTIR DI/GRIS (`UE6-T2-H`) — `.None` by default (0 extra GPU bytes).
+    /// Authored many-light ReSTIR preference (plugged via `pe_plugin.LightingExtension`; 0 GPU bytes in core).
     mega_lights_enabled: bool = false
-    mega_lights: Option<MegaLightsLiveStage> = .None
-    mega_bvh_digest: u64 = 0u64
-    mega_bvh_uploaded: bool = false
-    mega_bvh_uploads: u32 = 0u32
-    last_mega_lights_used: bool = false
+    last_ext_accel_used: bool = false
+    last_ext_lighting_used: bool = false
+    last_ext_refl_trans_used: bool = false
+    last_ext_replaces_direct_lamps: bool = false
+    last_ext_compose: pe_plugin.ComposeLightingTextures = pe_plugin.ComposeLightingTextures {}
     last_mega_fog_used: bool = false
     prev_lens: Option<Lens> = .None
-    /// W12-WIRE-1 opt-in live MegaLights + ReSTIR GI/PT compose & froxel fog integration (0 bytes when dormant).
+    /// Opt-in external lighting compose & froxel fog integration (allocated lazily only when an active `LightingExtension` returns compose textures).
     w12_compose_pipe: Option<pe_gpu_abi.RenderPipeline> = .None
     w12_compose_g0: Option<[pe_gpu_abi.BindGroup; 2]> = .None
     w12_compose_g1: Option<pe_gpu_abi.BindGroup> = .None
@@ -813,7 +813,11 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         let _ = t.drain_internal_fences(mut k)
         if t.rdg_enabled { t.ensure_rdg_pool(mut k)? }
         t.last_ext_shadow_used = false
-        t.last_mega_lights_used = false
+        t.last_ext_accel_used = false
+        t.last_ext_lighting_used = false
+        t.last_ext_refl_trans_used = false
+        t.last_ext_replaces_direct_lamps = false
+        t.last_ext_compose = pe_plugin.ComposeLightingTextures {}
         t.last_mega_fog_used = false
         t.last_upscaler_used = false
         if !ids && !how.unseen {
@@ -826,9 +830,13 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     t.follow_textures(mut k)?
     let glossy = !secondary && !(t.glossy is .None) && q.occlusion_range[3u64] > 0.0f32 && p.debug == 0u32
     t.enter_quality(mut f, q, glossy)
-    if !secondary && !ids && !how.unseen && toggles.lamps && t.mega_lights_enabled {
+    let ext_replaces_direct_lamps = !secondary && !ids && !how.unseen && toggles.lamps
+        && (active_ext_mask & pe_plugin.EXT_LIGHTING) != 0u32
+        && pe_plugin.RenderExtensions.replaces_direct_lamps(ext)
+    t.last_ext_replaces_direct_lamps = ext_replaces_direct_lamps
+    if ext_replaces_direct_lamps {
         // Gate legacy forward clustered direct lamps & legacy fog lamps (`SHADE_MEGA_LIGHTS = 1 << 28`)
-        // so MegaLights is the sole direct-lamp shade path (zero double-shading; DDGI probes stay lit).
+        // so the active `LightingExtension` is the sole opaque direct-lamp shade path (zero double-shading).
         f.word(OFF_FRAME_SHADING, frame_word_at(f, OFF_FRAME_SHADING) | (1u32 << 28u32))
     }
     if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
@@ -1078,10 +1086,10 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         t.scene[0u64].living[0u64].deform(mut e)
     }
     on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
-    // W10-G1 HWRT TLAS & Skinned BLAS Refit runs immediately after VertexDeform so opted-in
-    // SKIN_REPLACED characters refit directly from the shared deformed vertex buffer with 0 extra skinning pass!
+    // External LightingExtension acceleration-structure update runs immediately after VertexDeform
+    // so opted-in SKIN_REPLACED characters refit BLASes directly from shared deformed vertex buffers!
     if !secondary && !how.unseen && !p.tiles_only {
-        t.record_w10_hwrt_tlas(mut k, mut e, p)?
+        t.try_record_ext_accel(mut k, mut e, p, ext_ctx, toggles, active_ext_mask, mut ext)?
     }
 
     if !secondary {
@@ -1144,7 +1152,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         t.extras.spine.record_skipped(.DirectLight, "vsm_shadows", if t.shadow_mode == .Vsm { "gated" } else { "csm_default" }, "game.json", "shadow_mode", t.shadow_mode == .Vsm)
     }
     let skip_csm_sun = !secondary && !ids && !how.unseen && ext_shadow_handled
-    let skip_lamp_shadows = !secondary && !ids && !how.unseen && should_skip_mapped_lamp_shadows(t, p)
+    let skip_lamp_shadows = !secondary && !ids && !how.unseen && should_skip_mapped_lamp_shadows_for(t, p, ext_replaces_direct_lamps)
     if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e, skip_csm_sun, skip_lamp_shadows) }
     if !follower { t.journal.shadows(t.light) }
     if !ids {
@@ -1199,22 +1207,8 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     if !secondary {
         t.extras.spine.record_executed(.DirectLight, "forward_direct", "default", "lamps", toggles.lamps, 0i64, 0u32, std.u32.saturating_sub(e.stream.draw_calls, before_fwd_draws))
     }
-    let ext_lighting_handled = false
-    if !secondary && !ids && !how.unseen && (active_ext_mask & pe_plugin.EXT_LIGHTING) != 0u32 {
-        ext_lighting_handled = t.try_record_ext_lighting(mut k, mut e, p, ext_ctx, lamp_rows.len().to_u32(), toggles.ddgi, mut ext)?
-    }
-    if !ext_lighting_handled && !secondary && !ids && !how.unseen && toggles.lamps && t.mega_lights_enabled {
-        let ml_leases = k.dev.leases.live_count().to_i64()
-        let ml_disp = e.stream.compute_dispatches
-        t.record_mega_lights_stage(mut k, mut e, p, f, turn, lamp_rows.view_of(), fresh)?
-        t.extras.spine.record_executed(.DirectLight, "megalights_restir_di", "game.json", "mega_lights", true, k.dev.leases.live_count().to_i64() - ml_leases, std.u32.saturating_sub(e.stream.compute_dispatches, ml_disp), 0u32)
-    } else if !secondary {
-        t.extras.spine.record_skipped(.DirectLight, "megalights_restir_di", if !t.mega_lights_enabled { "toggle_off" } else if !toggles.lamps { "lamps_off" } else { "gated" }, "game.json", "mega_lights", t.mega_lights_enabled && toggles.lamps)
-    }
-    // W12-WIRE-1: Run ReSTIR GI/PT right AFTER forward shading so live `canvas.depth`,
-    // world normals, and `indirect_gbuf` (true unlit surface albedo) are fully populated!
-    if !ext_lighting_handled && !secondary && !ids {
-        t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
+    if !secondary && !ids && !how.unseen {
+        let _ = t.try_record_ext_lighting(mut k, mut e, p, f, turn, ext_ctx, lamp_rows.len().to_u32(), toggles, active_ext_mask, mut ext)?
     }
     // W13 Live World-Surface Shading Composite (Nanite 2.0 Reverse-Z Resolve)
     // runs directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
@@ -1244,9 +1238,9 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     if !secondary && !ids {
         t.record_w10_hair_resolve(mut k, mut e, p)?
     }
-    // SpineSlot.Reflections & SpineSlot.Translucency: W10-G4 RT Specular Reflections & Translucent Refraction
+    // SpineSlot.Reflections & SpineSlot.Translucency: External RT Specular Reflections & Translucent Refraction
     if !secondary && !ids {
-        t.record_w10_rt_translucency(mut k, mut e, p, fresh)?
+        let _ = t.try_record_ext_reflections_translucency(mut k, mut e, p, ext_ctx, lamp_rows.len().to_u32(), toggles, active_ext_mask, mut ext)?
     }
     let before_skin = e.stream.cmd_count
     let ext_sss_handled = false
@@ -1288,7 +1282,8 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         let reads = GasReads.of(t)
         t.gas[0u64].prepare(mut k, p, reads, apart)?
     }
-    let use_w12_compose = !secondary && !ids && (t.last_mega_lights_used || t.extras.w10.last_restir_used)
+    let use_w12_compose = !secondary && !ids
+        && (t.last_ext_compose.direct_view != 0u32 || t.last_ext_compose.indirect_view != 0u32 || t.last_mega_fog_used)
     if use_w12_compose {
         t.prepare_w12_compose(mut k, toggles.ddgi)?
     }
@@ -1523,13 +1518,14 @@ pub fn Painter.light_forming(t: Painter) -> bool { t.light.bounced.grids.forming
 /// Whether bounced light would still change with another unseen picture after the last one.
 pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
 
-/// Whether local mapped lamp shadow-atlas draws can be safely skipped when MegaLights is active.
+/// Whether local mapped lamp shadow-atlas draws can be safely skipped when an external
+/// direct-lamp replacement (`SHADE_MEGA_LIGHTS`) is active.
 /// Returns `false` whenever any consumer still samples clustered mapped lamp shadows under
 /// `SHADE_MEGA_LIGHTS` (`LAMP_ALLOW_MEGA` / `on_glass`): water surfaces (`p.now.weather.w > -5.0`
 /// or `p.now.lake.w > 0.5`), transparent/glass/see-through draws (`shows_clear()` or `any_clear()`),
 /// or active storm/gas/particle volumetric & translucent passes.
-pub fn should_skip_mapped_lamp_shadows(t: Painter, p: Picture) -> bool {
-    if !t.mega_lights_enabled { return false }
+pub fn should_skip_mapped_lamp_shadows_for(t: Painter, p: Picture, replaces_direct_lamps: bool) -> bool {
+    if !replaces_direct_lamps { return false }
     let has_water = p.now.weather.w > -5.0f32 || p.now.lake.w > 0.5f32
     let has_see_through = (!t.scene.is_empty() && t.scene[0u64].shows_clear())
         || any_clear(p.models.placed.view_of())
@@ -1537,6 +1533,10 @@ pub fn should_skip_mapped_lamp_shadows(t: Painter, p: Picture) -> bool {
         || !t.gas.is_empty()
         || !t.particles.is_empty()
     !has_water && !has_see_through && !has_vol_or_plugin
+}
+
+pub fn should_skip_mapped_lamp_shadows(t: Painter, p: Picture) -> bool {
+    should_skip_mapped_lamp_shadows_for(t, p, t.mega_lights_enabled)
 }
 
 priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder, skip_sun: bool = false, skip_lamps: bool = false) {
@@ -1811,11 +1811,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     let shown_changed = t.shown != shown
     if drawn_changed {
         t.release_visibility(mut k)
-        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
-            old_ml.give_back(mut k)
-        }
-        t.mega_bvh_digest = 0u64
-        t.mega_bvh_uploaded = false
         t.release_mega_fog(mut k)
         t.release_w12_compose(mut k)
     }
@@ -2194,160 +2189,14 @@ priv fn Painter.update_hillaire_sky(mut t: Painter, mut k: Keeper, mut f: FrameB
     f.show_sky(t.air.own[0u64], OwnSky.hillaire_neutral(), p.air.ambient_gain)
 }
 
-/// Collects live AABB shadow occluders from the active scene for `MegaLightsLiveStage`.
-priv fn Painter.collect_megalights_occluders(t: Painter, p: Picture) -> Vec<RestirOccluder> {
-    let out = if !t.scene.is_empty() {
-        restir_occluders_from_lamp_casters(t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())
-    } else {
-        Vec.new<RestirOccluder>()
-    }
-    let push_proxies = |src: [art.BoxProxy], mut dst: Vec<RestirOccluder>| {
-        for i in 0u64..src.len() {
-            if dst.len() >= 256u64 { break }
-            let b = src[i]
-            let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
-            let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
-            if hi.x > lo.x + 1.0e-4f32 && hi.y > lo.y + 1.0e-4f32 && hi.z > lo.z + 1.0e-4f32 {
-                dst.push(RestirOccluder.aabb(lo, hi))
-            }
-        }
-    }
-    push_proxies(p.still.view_of(), mut out)
-    push_proxies(t.light.boxes.boxes.view_of(), mut out)
-    push_proxies(p.extra_boxes.view_of(), mut out)
-    move out
-}
-
-/// Lazily initializes and encodes the MegaLights ReSTIR DI/GRIS live stage (`MegaLightsLiveStage`)
-/// with TRUE surface albedo (`indirect_gbuf`), emissive mesh + particle lights, real scene triangle
-/// BVH shadow occlusion, and froxel volumetric integration into `air.grid.seen` (`air.wgsl`).
-priv fn Painter.record_mega_lights_stage(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, f: FrameBlock, turn: u64, lamp_rows: [art.RadianceLight], fresh: bool,
-) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    t.ensure_real_scene_cache(p)
-    let recreate = match t.mega_lights {
-        .Some(ml) => ml.gpu.width != t.drawn[0u64] || ml.gpu.height != t.drawn[1u64]
-        .None => true
-    }
-    if recreate {
-        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
-            old_ml.give_back(mut k)
-        }
-        t.release_mega_fog(mut k)
-        t.mega_lights = .Some(MegaLightsLiveStage.create(mut k, t.drawn[0u64], t.drawn[1u64])?)
-        t.mega_bvh_digest = 0u64
-        t.mega_bvh_uploaded = false
-    }
-    let has_em_cdf = match t.extras.w13.emissive_cdf {
-        .Some(cdf) => !cdf.triangles.is_empty()
-        .None => false
-    }
-    let extra_lights = t.collect_megalights_extra_lights(!has_em_cdf)
-    let taken = std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None)
-    let .Some(stage_in) = taken else { return }
-    let stage = move stage_in
-    let normal_view = if t.signals.normals && !t.canvas.more.is_empty() { t.canvas.more[0u64] } else { t.blank.flat }
-    stage.normal_mode = if t.signals.normals && !t.canvas.more.is_empty() { 2u32 } else { 0u32 }
-    stage.use_albedo = true
-    stage.svgf_realtime = t.extras.toggles.svgf_realtime
-    let cur_lens = Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens }
-    let prev_cam = t.prev_lens ?? cur_lens
-    let run_vol = t.extras.toggles.fog
-    let indirect_gbuf_view = t.beside[0u64]
-    let k_err: Option<KeepError> = .None
-    let a_err: Option<pe_gpu_abi.AbiError> = .None
-    if has_em_cdf {
-        if t.extras.w13.emissive_cdf is .Some(em_cdf) {
-            let em_dig = 0xcbf2_9ce4_8422_2325u64
-            em_dig = (em_dig ^ t.extras.w10.scene_bvh_digest).wrapping_mul(0x100_0000_01b3u64)
-            em_dig = (em_dig ^ em_cdf.triangles.len()).wrapping_mul(0x100_0000_01b3u64)
-            em_dig = (em_dig ^ lamp_rows.len()).wrapping_mul(0x100_0000_01b3u64)
-            em_dig = (em_dig ^ extra_lights.len()).wrapping_mul(0x100_0000_01b3u64)
-            for li in 0u64..lamp_rows.len() {
-                let rl = lamp_rows[li]
-                for c in 0u64..4u64 {
-                    em_dig = (em_dig ^ std.f32.to_bits(rl.pos_radius[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
-                    em_dig = (em_dig ^ std.f32.to_bits(rl.color_watts[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
-                }
-            }
-            for ei in 0u64..extra_lights.len() {
-                let pr = extra_lights[ei].pos_range.to_array()
-                let cf = extra_lights[ei].color_flux.to_array()
-                for c in 0u64..4u64 {
-                    em_dig = (em_dig ^ std.f32.to_bits(pr[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
-                    em_dig = (em_dig ^ std.f32.to_bits(cf[c]).to_u64()).wrapping_mul(0x100_0000_01b3u64)
-                }
-            }
-            if !stage.emissive_cdf_active || t.extras.w13.mega_em_digest != em_dig {
-                let reg_lights = Vec.with_capacity<RestirLight>(lamp_rows.len() + extra_lights.len())
-                for li in 0u64..lamp_rows.len() {
-                    let rl = lamp_rows[li]
-                    if rl.color_watts[3u64] <= 0.0f32 || rl.pos_radius[3u64] <= 1.0e-4f32 { continue }
-                    reg_lights.push(RestirLight.from_radiance_light(rl))
-                }
-                for ei in 0u64..extra_lights.len() { reg_lights.push(extra_lights[ei]) }
-                stage.update_lights_and_emissive_cdf(mut k, reg_lights.view_of(), em_cdf, t.count) catch {
-                    err => { a_err = .Some(err) }
-                }
-                if a_err is .None { t.extras.w13.mega_em_digest = em_dig }
-            } else {
-                stage.frame_index = t.count
-                stage.last_stats.frame_index = t.count
-            }
-        }
-    } else {
-        let _ = stage.update_lamps_and_extras(mut k, lamp_rows, extra_lights.view_of(), t.count) catch {
-            err => { a_err = .Some(err); false }
-        }
-    }
-    if a_err is .None {
-        let scene_digest = t.extras.w10.scene_bvh_digest
-        if t.extras.w10.scene_bvh is .Some(bvh) && !bvh.tris.is_empty() {
-            if !t.mega_bvh_uploaded || t.mega_bvh_digest != scene_digest || !stage.gpu.use_scene_bvh {
-                stage.update_scene_bvh(mut k, bvh) catch {
-                    KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
-                    KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
-                    err => { a_err = .Some(err) }
-                }
-                if k_err is .None && a_err is .None {
-                    t.mega_bvh_digest = scene_digest
-                    t.mega_bvh_uploaded = true
-                    t.mega_bvh_uploads += 1u32
-                }
-            }
-        } else {
-            let occ = t.collect_megalights_occluders(p)
-            stage.update_occluders(mut k, occ.view_of()) catch {
-                err => { a_err = .Some(err) }
-            }
-        }
-    }
-    if k_err is .None && a_err is .None {
-        stage.encode_passes_indirect(mut k, mut e, t.canvas.depth, normal_view, indirect_gbuf_view, cur_lens, prev_cam, fresh, run_vol) catch {
-            err => { a_err = .Some(err) }
-        }
-    }
-    let froxel_buf = stage.froxel_scatter_buf()
-    let froxel_dims: [u32; 3] = [stage.gpu.froxel_x, stage.gpu.froxel_y, stage.gpu.froxel_z]
-    let froxel_cfg = stage.config
-    let vol_ran = stage.last_stats.volumetric_ran
-    t.mega_lights = .Some(move stage)
-    if k_err is .Some(err) { fail err }
-    if a_err is .Some(err) { fail err }
-    if run_vol && vol_ran {
-        t.record_mega_lights_fog_integrate(mut k, mut e, p, f, turn, froxel_buf, froxel_dims, froxel_cfg)?
-    }
-    t.last_mega_lights_used = true
-    t.extras.last_passes.push("megalights")
-}
-
-/// Integrates MegaLights volumetric froxel scattering (`froxel_scatter_buf`) into `air.grid.seen`
-/// (`air.wgsl::integrate_medium_megalights`) so MegaLights visibly illuminates volumetric fog!
-priv fn Painter.record_mega_lights_fog_integrate(
+/// Integrates an external `LightingExtension`'s volumetric froxel scattering buffer into
+/// `air.grid.seen` (`air.wgsl::integrate_medium_megalights`) so many-light scattering illuminates volumetric fog!
+fn Painter.record_ext_froxel_fog_integrate(
     mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
     p: Picture, f: FrameBlock, turn: u64,
-    froxel_buf: pe_gpu_abi.Buffer, froxel_dims: [u32; 3], cfg: RestirDiConfig,
+    ct: pe_plugin.ComposeLightingTextures,
 ) fails { KeepError, pe_gpu_abi.AbiError } {
+    if ct.froxel_scatter_buf == 0u32 { return }
     if t.mega_fog_pipe is .None {
         match t.lookup_or_compile_mega_fog_pso(mut k)? {
             .Some(cached_p) => {
@@ -2378,26 +2227,28 @@ priv fn Painter.record_mega_lights_fog_integrate(
         ])?
         t.mega_fog_g0 = .Some([g0, g1])
     }
-    if t.mega_fog_g1 is .None || t.mega_fog_bound_buf_id != froxel_buf.id {
+    if t.mega_fog_g1 is .None || t.mega_fog_bound_buf_id != ct.froxel_scatter_buf {
         if std.mem.replace(mut t.mega_fog_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
             k.let_go([old_g1.lease])
         }
         t.mega_fog_g1 = .Some(k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-            whole(1u32, froxel_buf), whole(2u32, dims_buf), whole(3u32, params_buf),
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: ct.froxel_scatter_buf, offset: 0u32, size: 0u32 },
+            whole(2u32, dims_buf),
+            whole(3u32, params_buf),
         ])?)
-        t.mega_fog_bound_buf_id = froxel_buf.id
+        t.mega_fog_bound_buf_id = ct.froxel_scatter_buf
     }
     let has_base = if f.has_air() { 1u32 } else { 0u32 }
     let d_bytes = Vec.with_capacity<u8>(16u64)
-    push_word(mut d_bytes, froxel_dims[0u64])
-    push_word(mut d_bytes, froxel_dims[1u64])
-    push_word(mut d_bytes, froxel_dims[2u64])
+    push_word(mut d_bytes, ct.froxel_dims[0u64])
+    push_word(mut d_bytes, ct.froxel_dims[1u64])
+    push_word(mut d_bytes, ct.froxel_dims[2u64])
     push_word(mut d_bytes, has_base)
     let fog_sigma = pe_math.f32_max(p.now.fog * 0.08f32, if f.has_air() { 0.015f32 } else { 0.0f32 })
     let gain = if fog_sigma > 1.0e-5f32 { 2.5f32 } else { 0.0f32 }
     let p_bytes = Vec.with_capacity<u8>(16u64)
-    push_word(mut p_bytes, std.f32.to_bits(cfg.froxel_near_m))
-    push_word(mut p_bytes, std.f32.to_bits(cfg.froxel_far_m))
+    push_word(mut p_bytes, std.f32.to_bits(ct.froxel_near_m))
+    push_word(mut p_bytes, std.f32.to_bits(ct.froxel_far_m))
     push_word(mut p_bytes, std.f32.to_bits(fog_sigma))
     push_word(mut p_bytes, std.f32.to_bits(gain))
     k.dev.queue_write_buffer(dims_buf, 0u32, d_bytes.view_of())?
@@ -2415,8 +2266,8 @@ priv fn Painter.record_mega_lights_fog_integrate(
     }
 }
 
-/// Lazily builds/updates `compose_lit_w12` pipeline & bind groups to composite MegaLights surface
-/// radiance + ReSTIR GI/PT indirect bounce + MegaLights volumetric fog into `canvas.composed`.
+/// Lazily builds/updates `compose_lit_w12` pipeline & bind groups to composite external
+/// `LightingExtension` direct + indirect radiance textures & volumetric fog into `canvas.composed`.
 priv fn Painter.prepare_w12_compose(mut t: Painter, mut k: Keeper, ddgi_on: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     if t.w12_compose_pipe is .None {
         match t.lookup_or_compile_w12_compose_pso(mut k)? {
@@ -2438,29 +2289,25 @@ priv fn Painter.prepare_w12_compose(mut t: Painter, mut k: Keeper, ddgi_on: bool
     if t.w12_compose_g0 is .None {
         t.w12_compose_g0 = .Some(composing(mut k.dev, pipe, t.compose_reads.view_of(), t.outlook)?)
     }
-    let mega_view = match t.mega_lights {
-        .Some(ml) => ml.resolved_radiance_view()
-        .None => t.blank.flat
-    }
-    let restir_view = match t.extras.w10.restir_bridge {
-        .Some(br) => br.resolved_view
-        .None => t.blank.flat
-    }
-    let cur_ids: [u32; 5] = [t.beside[0u64].id, t.beside[1u64].id, t.veil.id, mega_view.id, restir_view.id]
+    let direct_id = if t.last_ext_compose.direct_view != 0u32 { t.last_ext_compose.direct_view } else { t.blank.flat.id }
+    let indirect_id = if t.last_ext_compose.indirect_view != 0u32 { t.last_ext_compose.indirect_view } else { t.blank.flat.id }
+    let cur_ids: [u32; 5] = [t.beside[0u64].id, t.beside[1u64].id, t.veil.id, direct_id, indirect_id]
     if t.w12_compose_g1 is .None || t.w12_compose_bound_ids != cur_ids {
         if std.mem.replace(mut t.w12_compose_g1, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_g1) {
             k.let_go([old_g1.lease])
         }
         t.w12_compose_g1 = .Some(drawing(mut k.dev, pipe, 1u32, [
             view(0u32, t.beside[0u64]), view(1u32, t.beside[1u64]), view(2u32, t.veil),
-            view(3u32, mega_view), view(4u32, restir_view), whole(5u32, ubuf),
+            pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: direct_id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: indirect_id, offset: 0u32, size: 0u32 },
+            whole(5u32, ubuf),
         ])?)
         t.w12_compose_bound_ids = cur_ids
     }
-    let ml_gain = if t.last_mega_lights_used { 1.0f32 } else { 0.0f32 }
-    let gi_gain = if t.extras.w10.last_restir_used { 1.0f32 } else { 0.0f32 }
+    let ml_gain = if t.last_ext_compose.direct_view != 0u32 { 1.0f32 } else { 0.0f32 }
+    let gi_gain = if t.last_ext_compose.indirect_view != 0u32 { 1.0f32 } else { 0.0f32 }
     let fog_force = if t.last_mega_fog_used { 1.0f32 } else { 0.0f32 }
-    let ddgi_sub = if t.extras.w10.last_restir_used && ddgi_on { 0.5f32 } else { 0.0f32 }
+    let ddgi_sub = if t.last_ext_compose.indirect_view != 0u32 && ddgi_on { 0.5f32 } else { 0.0f32 }
     let u_bytes = Vec.with_capacity<u8>(16u64)
     push_word(mut u_bytes, std.f32.to_bits(ml_gain))
     push_word(mut u_bytes, std.f32.to_bits(gi_gain))
@@ -2548,8 +2395,8 @@ pub fn Painter.set_shadow_mode(mut t: Painter, mut k: Keeper, mode: world.Shadow
     }
 }
 
-/// Enables or disables MegaLights ReSTIR DI/GRIS many-light sampling.
-/// Disabling releases all MegaLights GPU buffers/pipelines immediately (0 retained bytes).
+/// Updates authored MegaLights preference (`plugins/ray-tracing` plugs in via `pe_plugin.LightingExtension`).
+/// Disabling immediately releases lazy compose/froxel-fog helper resources (0 retained bytes).
 pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
     if t.mega_lights_enabled == enabled { return }
     t.mega_lights_enabled = enabled
@@ -2557,17 +2404,9 @@ pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
     if !enabled {
         t.release_mega_fog(mut k)
         if !t.extras.toggles.restir_gi_pt { t.release_w12_compose(mut k) }
-        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
-            old_ml.give_back(mut k)
-        }
-        t.mega_bvh_digest = 0u64
-        t.mega_bvh_uploaded = false
-        t.last_mega_lights_used = false
+        t.last_ext_replaces_direct_lamps = false
     }
 }
-
-/// Number of times `record_mega_lights_stage` uploaded the scene triangle BVH to GPU.
-pub fn Painter.mega_lights_bvh_uploads(t: Painter) -> u32 { t.mega_bvh_uploads }
 
 /// Updates the authored upscaler preference mode (`.Tsr` core baseline or vendor hint).
 /// External vendor upscalers plug into `Painter.draw_with_extensions` via `pe_plugin.UpscalerProvider`.
@@ -2648,24 +2487,13 @@ pub fn Painter.hillaire_sky_updates(t: Painter) -> u32 {
     if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire { t.air.own[0u64].hillaire_updates } else { 0u32 }
 }
 
-/// Whether MegaLights ReSTIR DI/GRIS (`MegaLightsLiveStage`) ran on the last draw.
-pub fn Painter.uses_mega_lights(t: Painter) -> bool {
-    t.mega_lights_enabled && t.mega_lights is .Some(_) && t.last_mega_lights_used
-}
-
 /// Whether the 32^3 3D Color Grading LUT (`present_lut`) ran on the last draw.
 pub fn Painter.uses_color_lut(t: Painter) -> bool {
     t.finish.uses_lut() && t.finish.has_lut_pipeline()
 }
 
-/// Whether optional GPU resources are currently allocated for each opt-in realism subsystem.
-pub fn Painter.has_mega_lights_resources(t: Painter) -> bool { t.mega_lights is .Some(_) }
+/// Whether optional GPU resources are currently allocated for 3D Color LUT.
 pub fn Painter.has_color_lut_resources(t: Painter) -> bool { t.finish.has_lut_pipeline() }
-
-/// Latest per-frame MegaLights ReSTIR DI/GRIS telemetry snapshot when MegaLights is resident.
-pub fn Painter.mega_lights_stats(t: Painter) -> Option<MegaLightsStats> {
-    match t.mega_lights { .Some(m) => .Some(m.stats()), .None => .None }
-}
 
 /// Releases EVERY GPU resource, buffer, texture, view, pipeline, and optional realism
 /// stage owned by `Painter` with 0 leaked GPU leases on `k.dev.leases` (idempotent).
@@ -2673,8 +2501,7 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.given_back { return }
     t.given_back = true
 
-    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, W10-G1..G6,
-    //    W12 compose/fog, Video, PsoPrewarmCache, RdgAliasedPool)
+    // 1. Optional core realism stages (W10-G2/G3/G6, W12 compose/fog, Video, PsoPrewarmCache, RdgAliasedPool)
     if std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None) is .Some(pc_in) {
         let pc = move pc_in
         pc.give_back(mut k)
@@ -2695,16 +2522,15 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     t.release_ext_present(mut k)
     t.release_video_registry(mut k)
     t.extras.give_back(mut k)
-    if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(ml_stage) {
-        ml_stage.give_back(mut k)
-    }
-    t.mega_bvh_digest = 0u64
-    t.mega_bvh_uploaded = false
     t.hdr10_swapchain_frame = 0u32
     t.ext_shadow_bound = false
     t.ext_shadow_bindings = .None
     t.last_ext_shadow_used = false
-    t.last_mega_lights_used = false
+    t.last_ext_accel_used = false
+    t.last_ext_lighting_used = false
+    t.last_ext_refl_trans_used = false
+    t.last_ext_replaces_direct_lamps = false
+    t.last_ext_compose = pe_plugin.ComposeLightingTextures {}
     t.last_mega_fog_used = false
     t.last_upscaler_used = false
 
@@ -3348,8 +3174,41 @@ test "W12C-1: resize_targets and HDR readback retain and drain internal fences w
     assert k.dev.leases.retired_count() == 0u64
 }
 
-test "W12C-1: MegaLights skips local lamp shadow-atlas draws and dirty-gates static scene BVH uploads" {
-    // 1. MegaLights OFF: mapped local lamp casts into local shadow atlas.
+@derive(Copy)
+priv struct W12MockDirectLightExt {
+    active: bool
+    replaces_lamps: bool
+    direct_view_id: u32 = 0u32
+    calls: u32 = 0u32
+}
+
+impl pe_plugin.LightingExtension for W12MockDirectLightExt {
+    fn is_active(p: W12MockDirectLightExt) -> bool { p.active }
+    fn replaces_direct_lamps(p: W12MockDirectLightExt) -> bool { p.active && p.replaces_lamps }
+    fn encode_lighting(
+        mut p: W12MockDirectLightExt,
+        _view: pe_plugin.SceneRenderView,
+        _input: pe_plugin.LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.LightingOutcome fails { pe_gpu_abi.AbiError } {
+        p.calls += 1u32
+        if p.direct_view_id != 0u32 {
+            .HandledCompose {
+                textures: pe_plugin.ComposeLightingTextures {
+                    direct_view: p.direct_view_id
+                    replaces_direct_lamps: p.replaces_lamps
+                }
+            }
+        } else {
+            .Handled { direct_view: 0u32, indirect_view: 0u32, spec_view: 0u32 }
+        }
+    }
+    fn retire(mut p: W12MockDirectLightExt, mut _dev: pe_gpu_abi.GpuDevice) { p.active = false }
+}
+
+test "W12C-1: Active LightingExtension replacing direct lamps skips local lamp shadow-atlas draws cleanly" {
+    // 1. Default core lighting (NoLightingExtension): mapped local lamp casts into local shadow atlas.
     let k0 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
     let p0 = w12c1_test_picture(64u32, 32u32, true)?
     let t0 = Painter.new(mut k0, p0, PainterOptions { smooth: .Off })?
@@ -3361,19 +3220,20 @@ test "W12C-1: MegaLights skips local lamp shadow-atlas draws and dirty-gates sta
     let f0d = k0.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k0.dev.complete_fence(f0d) && k0.dev.leases.live_count() == 0u64
 
-    // 2. MegaLights ON: local lamp shadow-atlas draws are skipped AND static scene BVH uploads exactly once!
+    // 2. Active LightingExtension with `replaces_direct_lamps == true`: local lamp shadow-atlas draws are skipped!
     let k1 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
     let p1 = w12c1_test_picture(64u32, 32u32, true)?
     let tog = RenderToggles { mega_lights: true }
     let t1 = Painter.new(mut k1, p1, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t1.blank.flat.id })
     for fi in 0u32..4u32 {
         k1.dev.begin_frame()
-        let f = t1.draw(mut k1, p1, Onset { cut: fi == 0u32, jitter: false })?
+        let f = t1.draw_with_extensions(mut k1, p1, Onset { cut: fi == 0u32, jitter: false }, mut ext)?
         assert count_pass_labels_starting_with(k1.dev, "local shadow") == 0u32
         assert k1.dev.complete_fence(f)
     }
     assert local_draws_off > 0u32
-    assert t1.mega_lights_bvh_uploads() == 1u32
+    assert ext.lighting.calls == 4u32
     t1.leave(mut k1)
     let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
@@ -3470,7 +3330,7 @@ test "W12C-1: HDR10 single-present on swapchain view 0 + Bloom/DoF/lensOptics + 
     assert k.dev.leases.retired_count() == 0u64
 }
 
-test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and preserves them for water, transparent/glass, and storm" {
+test "W12D-5: LightingExtension replacing direct lamps skips mapped lamp shadows on dry opaque scenes and preserves them for water, transparent/glass, and storm" {
     let tog = RenderToggles { mega_lights: true }
 
     // 1. Pure-opaque dry scene (`weather.w = -10.0`, `lake.w = 0.0`, no transparents): skipped!
@@ -3478,9 +3338,10 @@ test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and pres
         let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
         let p = w12c1_test_picture(64u32, 32u32, true)?
         let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
         assert should_skip_mapped_lamp_shadows(t, p)
         k.dev.begin_frame()
-        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
         assert count_pass_labels_starting_with(k.dev, "local shadow") == 0u32
         assert k.dev.complete_fence(f)
         t.leave(mut k)
@@ -3495,9 +3356,10 @@ test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and pres
         p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 0.5f32)
         p.now.lake = pe_math.vec4(0.1f32, 0.25f32, 0.3f32, 1.0f32)
         let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
         assert !should_skip_mapped_lamp_shadows(t, p)
         k.dev.begin_frame()
-        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
         assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
         assert k.dev.complete_fence(f)
         t.leave(mut k)
@@ -3523,9 +3385,10 @@ test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and pres
             place: pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 1.0f32, -1.5f32))
         })
         let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+        let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
         assert !should_skip_mapped_lamp_shadows(t, p)
         k.dev.begin_frame()
-        let f = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+        let f = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
         assert count_pass_labels_starting_with(k.dev, "local shadow") > 0u32
         assert k.dev.complete_fence(f)
         t.leave(mut k)
@@ -3551,12 +3414,13 @@ test "W12D-5: Live PsoPrewarmCache hits on Painter.draw_deformed and RdgAliasedP
     let p = w12c1_test_picture(128u32, 64u32, true)?
     let tog = RenderToggles { mega_lights: true, fog: true }
     let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
+    let ext = pe_plugin.render_extensions_lighting(W12MockDirectLightExt { active: true, replaces_lamps: true, direct_view_id: t.blank.flat.id })
 
-    // 1. Prewarm PSOs upfront, then verify normal `t.draw` records genuine live hits (`compose_lit_w12`, `spatial_resolve`, `present`)
-    //    AND compiles ZERO new pipelines for `compose_lit_w12` / `integrate_medium_megalights` mid-frame!
+    // 1. Prewarm PSOs upfront, then verify normal `t.draw_with_extensions` records genuine live hits (`compose_lit_w12`, `spatial_resolve`, `present`)
+    //    AND compiles ZERO new pipelines for `compose_lit_w12` mid-frame!
     let st0 = t.prewarm_psos(mut k)?
     assert st0.prewarm_compiled >= 4u64 && st0.cache_hits == 0u64
-    let f1 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    let f1 = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
     let st1 = t.pso_cache_stats()
     assert st1.cache_hits >= 3u64 && st1.cache_misses == 0u64
     assert t.w12_compose_pipe_from_cache
@@ -3574,7 +3438,7 @@ test "W12D-5: Live PsoPrewarmCache hits on Painter.draw_deformed and RdgAliasedP
     assert t.rdg_live_aliased_count() == 4u32
 
     // Draw with live RDG aliasing enabled + resize + disable + redraw + zero-leak teardown!
-    let f2 = t.draw(mut k, p, Onset { cut: false, jitter: false })?
+    let f2 = t.draw_with_extensions(mut k, p, Onset { cut: false, jitter: false }, mut ext)?
     assert k.dev.complete_fence(f2)
     assert t.pso_cache_stats().cache_hits > st1.cache_hits
 
@@ -3582,13 +3446,13 @@ test "W12D-5: Live PsoPrewarmCache hits on Painter.draw_deformed and RdgAliasedP
     p.lens.height = 48u32
     t.resize_targets(mut k, [96u32, 48u32], [96u32, 48u32])?
     assert t.has_rdg_pool() && t.rdg_live_aliased_count() == 4u32
-    let f3 = t.draw(mut k, p, Onset { cut: true, jitter: false })?
+    let f3 = t.draw_with_extensions(mut k, p, Onset { cut: true, jitter: false }, mut ext)?
     assert k.dev.complete_fence(f3)
 
     // Disabling RDG aliasing cleanly restores dedicated targets and frees pool without dangling handles!
     assert !t.enable_rdg_aliasing(mut k, false)?
     assert !t.has_rdg_pool() && t.rdg_live_aliased_count() == 0u32
-    let f4 = t.draw(mut k, p, Onset { cut: false, jitter: false })?
+    let f4 = t.draw_with_extensions(mut k, p, Onset { cut: false, jitter: false }, mut ext)?
     assert k.dev.complete_fence(f4)
 
     t.give_back(mut k)

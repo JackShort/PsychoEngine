@@ -442,7 +442,49 @@ impl SubsurfaceExtension for NoSubsurfaceExtension {
 // 7. Swap Seam 5 — LightingExtension (ReSTIR DI/GI/PT, MegaLights, NRC, HWRT)
 // ---------------------------------------------------------------------------
 
-/// Per-frame lighting extension inputs passed to `LightingExtension.encode_lighting`.
+/// Domain-agnostic deformed vertex buffer view (`48 B`, `< 64 B`) exported by custom
+/// mesh-deformer plugins (`plugins/deformer`, `plugins/cloth`) and consumed directly by
+/// acceleration-structure builders (`plugins/ray-tracing`) for single-pass shared BLAS refit
+/// with 0 redundant skinning dispatches and 0 cross-plugin dependencies.
+@derive(Copy, Eq, Show)
+pub struct DeformedBlasView {
+    pub actor_tag: u32 = 0u32
+    pub buffer: pe_gpu_abi.Buffer
+    pub first_vertex: u32 = 0u32
+    pub vertex_count: u32 = 0u32
+    pub byte_stride: u32 = 0u32
+}
+
+/// Resolved per-frame lighting textures & optional volumetric froxel scatter buffer returned by
+/// `LightingExtension.encode_lighting` to core `Painter` compose (`44 B`, `< 64 B`).
+/// Any field of `0u32` is absent and falls back cleanly to core lighting/atmosphere.
+@derive(Copy, Eq, Show)
+pub struct ComposeLightingTextures {
+    /// Resolved direct many-light radiance texture view (`0u32` = absent).
+    pub direct_view: u32 = 0u32
+    /// Resolved indirect GI/PT bounce radiance texture view (`0u32` = absent).
+    pub indirect_view: u32 = 0u32
+    /// Optional resolved specular / RT translucency view (`0u32` = absent).
+    pub spec_view: u32 = 0u32
+    /// Optional stochastic area-light shadow mask view (`0u32` = absent).
+    pub area_shadow_view: u32 = 0u32
+    /// Optional 3D volumetric froxel scatter storage buffer ID (`0u32` = absent).
+    pub froxel_scatter_buf: u32 = 0u32
+    /// Dimensions `[fx, fy, fz]` of `froxel_scatter_buf` when active.
+    pub froxel_dims: [u32; 3] = [0u32, 0u32, 0u32]
+    /// Near/far depth range in metres of `froxel_scatter_buf`.
+    pub froxel_near_m: f32 = 0.25f32
+    pub froxel_far_m: f32 = 96.0f32
+    /// True when the extension already suppressed redundant core opaque direct-lamp shading.
+    pub replaces_direct_lamps: bool = false
+}
+
+@inline
+pub fn ComposeLightingTextures.has_compose_inputs(c: ComposeLightingTextures) -> bool {
+    c.direct_view != 0u32 || c.indirect_view != 0u32 || c.froxel_scatter_buf != 0u32
+}
+
+/// Per-frame lighting extension inputs passed to `LightingExtension.encode_lighting` (`64 B`).
 @derive(Copy, Eq, Show)
 pub struct LightingPassInput {
     pub frame_buf: u32 = 0u32
@@ -450,13 +492,20 @@ pub struct LightingPassInput {
     pub color_view: u32 = 0u32
     pub depth_view: u32 = 0u32
     pub motion_view: u32 = 0u32
+    pub indirect_gbuf_view: u32 = 0u32
     pub gbuf_albedo_view: u32 = 0u32
     pub gbuf_normal_view: u32 = 0u32
     pub gbuf_extra_view: u32 = 0u32
+    pub vis_gbuf0_view: u32 = 0u32
+    pub vis_gbuf1_view: u32 = 0u32
     pub drawn: [u32; 2] = [0u32, 0u32]
     pub lamp_count: u32 = 0u32
+    pub normal_encoding: u8 = 0u8
     pub cut: bool = false
     pub ddgi_enabled: bool = true
+    pub fog_enabled: bool = false
+    pub lamps_enabled: bool = true
+    pub svgf_realtime: bool = false
 }
 
 /// Outcome returned by `LightingExtension.encode_lighting`.
@@ -468,13 +517,45 @@ pub enum LightingOutcome {
         indirect_view: u32
         spec_view: u32
     }
+    /// Extension produced full compose lighting textures and optional volumetric froxel scatter buffer.
+    HandledCompose {
+        textures: ComposeLightingTextures
+    }
     /// Extension declined this frame; core lighting passes run normally.
     FallbackCore
 }
 
-/// Narrow lighting extension swap trait (ReSTIR DI/GI/PT, MegaLights, NRC, HWRT).
+@inline
+pub fn LightingOutcome.compose_textures(o: LightingOutcome) -> Option<ComposeLightingTextures> {
+    match o {
+        .Handled { direct_view, indirect_view, spec_view } => .Some(ComposeLightingTextures {
+            direct_view, indirect_view, spec_view
+        })
+        .HandledCompose { textures } => .Some(textures)
+        .FallbackCore => .None
+    }
+}
+
+/// Narrow lighting extension swap trait (ReSTIR DI/GI/PT, MegaLights, NRC, HWRT, RT Translucency).
 pub trait LightingExtension {
     fn is_active(p: Self) -> bool
+
+    /// Returns true when the extension handles primary opaque local-lamp direct shading (e.g.
+    /// MegaLights ReSTIR DI) so core skips redundant opaque clustered-lamp loops and dry-opaque
+    /// local shadow atlas draws. Defaults to `false` so core clustered lamps remain untouched.
+    fn replaces_direct_lamps(_p: Self) -> bool { false }
+
+    /// Optional pre-lighting acceleration-structure update hook invoked immediately after
+    /// `VertexDeform` so opted-in `SKIN_REPLACED` figures refit BLASes directly from shared
+    /// deformed vertex buffers (`DeformedBlasView`, 0 redundant skinning pass).
+    fn encode_accel_update(
+        mut _p: Self,
+        _view: SceneRenderView,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        false
+    }
 
     fn encode_lighting(
         mut p: Self,
@@ -483,6 +564,18 @@ pub trait LightingExtension {
         mut enc: pe_gpu_abi.CommandEncoder,
         mut dev: pe_gpu_abi.GpuDevice,
     ) -> LightingOutcome fails { pe_gpu_abi.AbiError }
+
+    /// Optional reflections & translucent refraction hook invoked after `Glossy`/`Hair` and before
+    /// `Subsurface`/`Glass`/`Compose` (e.g. ray-traced specular reflections & water/glass refraction).
+    fn encode_reflections_translucency(
+        mut _p: Self,
+        _view: SceneRenderView,
+        _input: LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        false
+    }
 
     fn retire(mut p: Self, mut dev: pe_gpu_abi.GpuDevice)
 }
@@ -536,6 +629,17 @@ pub trait RenderExtensions {
         .FallbackCsm
     }
 
+    fn replaces_direct_lamps(_e: Self) -> bool { false }
+
+    fn encode_accel_update(
+        mut _e: Self,
+        _view: SceneRenderView,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        false
+    }
+
     fn encode_lighting(
         mut _e: Self,
         _view: SceneRenderView,
@@ -544,6 +648,16 @@ pub trait RenderExtensions {
         mut _dev: pe_gpu_abi.GpuDevice,
     ) -> LightingOutcome fails { pe_gpu_abi.AbiError } {
         .FallbackCore
+    }
+
+    fn encode_reflections_translucency(
+        mut _e: Self,
+        _view: SceneRenderView,
+        _input: LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        false
     }
 
     fn encode_subsurface(
@@ -710,6 +824,21 @@ impl<
         ShadowProvider.encode_shadows(mut e.shadow, view, input, mut enc, mut dev)?
     }
 
+    fn replaces_direct_lamps(e: RenderExtensionBundle<U, S, B, SS, L>) -> bool {
+        if !LightingExtension.is_active(e.lighting) { return false }
+        LightingExtension.replaces_direct_lamps(e.lighting)
+    }
+
+    fn encode_accel_update(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        if !LightingExtension.is_active(e.lighting) { return false }
+        LightingExtension.encode_accel_update(mut e.lighting, view, mut enc, mut dev)?
+    }
+
     fn encode_lighting(
         mut e: RenderExtensionBundle<U, S, B, SS, L>,
         view: SceneRenderView,
@@ -719,6 +848,17 @@ impl<
     ) -> LightingOutcome fails { pe_gpu_abi.AbiError } {
         if !LightingExtension.is_active(e.lighting) { return .FallbackCore }
         LightingExtension.encode_lighting(mut e.lighting, view, input, mut enc, mut dev)?
+    }
+
+    fn encode_reflections_translucency(
+        mut e: RenderExtensionBundle<U, S, B, SS, L>,
+        view: SceneRenderView,
+        input: LightingPassInput,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        mut dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        if !LightingExtension.is_active(e.lighting) { return false }
+        LightingExtension.encode_reflections_translucency(mut e.lighting, view, input, mut enc, mut dev)?
     }
 
     fn encode_subsurface(
@@ -932,4 +1072,36 @@ test "shadow_forward_bindings_pod_sizes_and_bundle_forwarding" {
     assert bundle.shadow.calls == 1u32
     RenderExtensions.retire(mut bundle, mut dev)
     assert bundle.shadow.retired
+}
+
+test "lighting_extension_compose_textures_and_deformed_blas_view_pod_contracts" {
+    assert std.mem.size_of<DeformedBlasView>() <= 64u64
+    assert std.mem.size_of<ComposeLightingTextures>() <= 64u64
+    assert std.mem.size_of<LightingPassInput>() <= 64u64
+
+    let empty_tex = ComposeLightingTextures {}
+    assert !empty_tex.has_compose_inputs()
+    let active_tex = ComposeLightingTextures {
+        direct_view: 101u32
+        indirect_view: 102u32
+        spec_view: 103u32
+        area_shadow_view: 104u32
+        froxel_scatter_buf: 105u32
+        froxel_dims: [16u32, 8u32, 8u32]
+        froxel_near_m: 0.25f32
+        froxel_far_m: 96.0f32
+        replaces_direct_lamps: true
+    }
+    assert active_tex.has_compose_inputs()
+    let out_c = LightingOutcome.HandledCompose { textures: active_tex }
+    assert out_c.compose_textures() == .Some(active_tex)
+    assert LightingOutcome.FallbackCore.compose_textures() is .None
+
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 32u32, 1u64)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let srv = SceneRenderView.empty()
+    let no_ext = NoRenderExtensions {}
+    assert !RenderExtensions.replaces_direct_lamps(no_ext)
+    assert !RenderExtensions.encode_accel_update(mut no_ext, srv, mut enc, mut dev)?
+    assert !RenderExtensions.encode_reflections_translucency(mut no_ext, srv, LightingPassInput {}, mut enc, mut dev)?
 }

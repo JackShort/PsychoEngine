@@ -8,6 +8,11 @@ namespace pe_cinema
 
 pub const PECN_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 78u8] // "PECN"
 pub const PECN_VERSION: u32 = 1u32
+pub const W15C_TRAILER_MAGIC: [u8; 4] = [87u8, 49u8, 53u8, 67u8] // "W15C"
+pub const W15C_TRAILER_VERSION: u32 = 2u32
+priv const W15C_FLAG_CAMERAS: u8 = 0x01u8
+priv const W15C_FLAG_ANIM_MIXER: u8 = 0x02u8
+priv const W15C_FLAG_TAKE_RECORDER: u8 = 0x04u8
 
 /// Activation configuration for live runtime cinema playback.
 @derive(Copy, Eq, Show)
@@ -47,6 +52,12 @@ pub struct CinemaSimState {
     pub sequence: Option<Sequence>
     pub last_pose: FramePoseSummary
     pub fired_events: Vec<FiredCueEvent>
+    /// Opt-in Wave W15-2 Gameplay Cameras stack (independent CoW; `.None` = O(1) dormant, 0 bytes).
+    pub gameplay_cameras: Option<std.Cow<GameplayCameraStack>> = .None
+    /// Opt-in Wave W15-2 Sequencer multi-track Anim Mixer (independent CoW; `.None` = O(1) dormant, 0 bytes).
+    pub anim_mixer: Option<std.Cow<AnimMixerEvaluator>> = .None
+    /// Opt-in Wave W15-2 Live Deterministic Take Recorder (independent CoW; `.None` = O(1) dormant, 0 bytes).
+    pub take_recorder: Option<std.Cow<TakeRecorder>> = .None
 }
 
 pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
@@ -64,7 +75,150 @@ pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
         sequence: .None
         last_pose: FramePoseSummary.empty()
         fired_events: Vec.new<FiredCueEvent>()
+        gameplay_cameras: .None
+        anim_mixer: .None
+        take_recorder: .None
     }
+}
+
+/// Ensures the opt-in Gameplay Cameras stack CoW is mounted (no-op if already present).
+@deterministic
+pub fn CinemaSimState.ensure_gameplay_cameras(mut s: CinemaSimState) {
+    if s.gameplay_cameras is .None {
+        s.gameplay_cameras = .Some(std.Cow.new(GameplayCameraStack.new(s.seed)))
+    }
+}
+
+/// Ensures the opt-in Sequencer Anim Mixer CoW is mounted (no-op if already present).
+@deterministic
+pub fn CinemaSimState.ensure_anim_mixer(mut s: CinemaSimState, skeleton_bone_count: u64 = 0u64) {
+    if s.anim_mixer is .None {
+        s.anim_mixer = .Some(std.Cow.new(AnimMixerEvaluator.new(skeleton_bone_count)))
+    }
+}
+
+/// Ensures the opt-in Live Take Recorder CoW is mounted (no-op if already present).
+@deterministic
+pub fn CinemaSimState.ensure_take_recorder(mut s: CinemaSimState) {
+    if s.take_recorder is .None {
+        s.take_recorder = .Some(std.Cow.new(TakeRecorder.dormant(s.seed)))
+    }
+}
+
+/// Convenience helper mounting all 3 opt-in Wave W15-2 independent CoW subsystems.
+@deterministic
+pub fn CinemaSimState.ensure_w15_runtime(mut s: CinemaSimState, skeleton_bone_count: u64 = 0u64) {
+    s.ensure_gameplay_cameras()
+    s.ensure_anim_mixer(skeleton_bone_count)
+    s.ensure_take_recorder()
+}
+
+@deterministic
+@inline
+pub fn CinemaSimState.has_gameplay_cameras(s: CinemaSimState) -> bool {
+    s.gameplay_cameras is .Some(_)
+}
+
+@deterministic
+@inline
+pub fn CinemaSimState.has_anim_mixer(s: CinemaSimState) -> bool {
+    s.anim_mixer is .Some(_)
+}
+
+@deterministic
+@inline
+pub fn CinemaSimState.has_take_recorder(s: CinemaSimState) -> bool {
+    s.take_recorder is .Some(_)
+}
+
+/// Returns whether any opt-in Wave W15-2 subsystem is currently mounted.
+@deterministic
+@inline
+pub fn CinemaSimState.has_w15_runtime(s: CinemaSimState) -> bool {
+    s.gameplay_cameras is .Some(_) || s.anim_mixer is .Some(_) || s.take_recorder is .Some(_)
+}
+
+/// Detaches individual or all opt-in Wave W15-2 subsystems, returning to 0-alloc O(1) dormancy.
+@deterministic
+pub fn CinemaSimState.clear_gameplay_cameras(mut s: CinemaSimState) { s.gameplay_cameras = .None }
+
+@deterministic
+pub fn CinemaSimState.clear_anim_mixer(mut s: CinemaSimState) { s.anim_mixer = .None }
+
+@deterministic
+pub fn CinemaSimState.clear_take_recorder(mut s: CinemaSimState) { s.take_recorder = .None }
+
+@deterministic
+pub fn CinemaSimState.clear_w15_runtime(mut s: CinemaSimState) {
+    s.gameplay_cameras = .None
+    s.anim_mixer = .None
+    s.take_recorder = .None
+}
+
+/// Steps ONLY the mounted `gameplay_cameras` CoW with a collision probe (O(1) dormant when unmounted;
+/// NEVER touches or clones `anim_mixer` or `take_recorder`!).
+@deterministic
+pub fn CinemaSimState.step_w15_camera_with_probe<P: CameraCollisionProbe>(
+    mut s: CinemaSimState,
+    dt_sec: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    if s.gameplay_cameras is .None { return GameplayCameraPose.dormant() }
+    let out = GameplayCameraPose.dormant()
+    if std.mem.replace(mut s.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+        let gc = move gc_in
+        if !gc.view().is_dormant() {
+            let own = gc.edit()
+            out = own[0u64].step_with_probe<P>(dt_sec, inp, probe)
+        }
+        s.gameplay_cameras = .Some(move gc)
+    }
+    out
+}
+
+/// Pure read-only evaluation of the mounted `anim_mixer` CoW (O(1) dormant when unmounted; never clones).
+@deterministic
+pub fn CinemaSimState.evaluate_w15_anim_at(
+    s: CinemaSimState,
+    t: f64,
+    prev_t_opt: Option<f64> = .None,
+) -> Option<MixedSkeletonPose> {
+    match s.anim_mixer {
+        .Some(ac) => .Some(ac.view().evaluate_at_with_prev(t, prev_t_opt))
+        .None => .None
+    }
+}
+
+/// Records one live tick into ONLY the mounted `take_recorder` CoW (O(1) dormant when unmounted or
+/// not recording; NEVER touches or clones `gameplay_cameras` or `anim_mixer`!).
+@deterministic
+pub fn CinemaSimState.record_w15_take_tick(mut s: CinemaSimState, tick: u32, frame: TakeTickInput) {
+    if s.take_recorder is .None { return }
+    if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        if tc.view().is_recording() {
+            let own = tc.edit()
+            own[0u64].record_tick(tick, frame)
+        }
+        s.take_recorder = .Some(move tc)
+    }
+}
+
+/// Stops recording on the mounted `take_recorder` CoW and returns the finalized `RecordedTake`.
+@deterministic
+pub fn CinemaSimState.stop_w15_take(mut s: CinemaSimState) -> Option<RecordedTake> {
+    if s.take_recorder is .None { return .None }
+    let out: Option<RecordedTake> = .None
+    if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        if tc.view().is_recording() || tc.view().has_buffered_tracks() {
+            let own = tc.edit()
+            out = .Some(own[0u64].stop())
+        }
+        s.take_recorder = .Some(move tc)
+    }
+    out
 }
 
 /// Syncs `CinemaWorldAnchor` (`@world_coord`) from all current camera, keyframe, and light world positions.
@@ -326,6 +480,26 @@ pub fn CinemaSimState.shift_origin(mut s: CinemaSimState, delta: pe_math.Vec3) {
         }
         s.sequence = .Some(move seq)
     }
+    if s.gameplay_cameras is .Some(_) {
+        if std.mem.replace(mut s.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+            let gc = move gc_in
+            if !gc.view().is_dormant() || gc.view().last_pose.active {
+                let own = gc.edit()
+                own[0u64].shift_frame(d64)
+            }
+            s.gameplay_cameras = .Some(move gc)
+        }
+    }
+    if s.take_recorder is .Some(_) {
+        if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+            let tc = move tc_in
+            if tc.view().has_buffered_tracks() {
+                let own = tc.edit()
+                own[0u64].shift_frame(delta)
+            }
+            s.take_recorder = .Some(move tc)
+        }
+    }
     s.sync_anchor()
 }
 
@@ -383,10 +557,83 @@ priv fn take_f64(bs: [u8], mut off: u64) -> f64 fails { pe_plugin.PluginError } 
 
 priv fn take_str_bin(bs: [u8], mut off: u64) -> str fails { pe_plugin.PluginError } {
     let len = take_u32(bs, mut off)?.to_u64()
-    if off + len > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN str" } }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > 16_777_216u64 || len > rem { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN str" } }
     let s = std.text.from_utf8_lossy(bs[off..(off + len)])
     off += len
     s
+}
+
+priv fn match_w15c_magic(bytes: [u8], off: u64) -> bool {
+    bytes.len() >= off + 4u64
+        && bytes[off] == W15C_TRAILER_MAGIC[0u64]
+        && bytes[off + 1u64] == W15C_TRAILER_MAGIC[1u64]
+        && bytes[off + 2u64] == W15C_TRAILER_MAGIC[2u64]
+        && bytes[off + 3u64] == W15C_TRAILER_MAGIC[3u64]
+}
+
+priv fn push_w15_trailer(
+    mut out: Vec<u8>,
+    cameras: Option<std.Cow<GameplayCameraStack>>,
+    mixer: Option<std.Cow<AnimMixerEvaluator>>,
+    recorder: Option<std.Cow<TakeRecorder>>,
+) {
+    let flags: u8 = 0u8
+    if cameras is .Some(_) { flags = flags | W15C_FLAG_CAMERAS }
+    if mixer is .Some(_) { flags = flags | W15C_FLAG_ANIM_MIXER }
+    if recorder is .Some(_) { flags = flags | W15C_FLAG_TAKE_RECORDER }
+    if flags == 0u8 { return }
+    for i in 0u64..4u64 { out.push(W15C_TRAILER_MAGIC[i]) }
+    push_u32_le(mut out, W15C_TRAILER_VERSION)
+    out.push(flags)
+    if cameras is .Some(gc) {
+        gc.view().encode_snapshot(mut out)
+    }
+    if mixer is .Some(am) {
+        am.view().encode_snapshot(mut out)
+    }
+    if recorder is .Some(tr) {
+        tr.view().encode_snapshot(mut out)
+    }
+}
+
+priv fn take_w15_trailer(
+    bytes: [u8],
+    mut off: u64,
+) -> (Option<std.Cow<GameplayCameraStack>>, Option<std.Cow<AnimMixerEvaluator>>, Option<std.Cow<TakeRecorder>>) fails { pe_plugin.PluginError } {
+    let ver = take_u32(bytes, mut off)?
+    if ver != W15C_TRAILER_VERSION {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported W15C trailer version" }
+    }
+    let flags = take_u8(bytes, mut off)?
+    if flags == 0u8 || (flags & 0xF8u8) != 0u8 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid W15C trailer flags" }
+    }
+    let cam_opt: Option<std.Cow<GameplayCameraStack>> = if (flags & W15C_FLAG_CAMERAS) != 0u8 {
+        let cam = GameplayCameraStack.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move cam))
+    } else {
+        .None
+    }
+    let mix_opt: Option<std.Cow<AnimMixerEvaluator>> = if (flags & W15C_FLAG_ANIM_MIXER) != 0u8 {
+        let mix = AnimMixerEvaluator.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move mix))
+    } else {
+        .None
+    }
+    let rec_opt: Option<std.Cow<TakeRecorder>> = if (flags & W15C_FLAG_TAKE_RECORDER) != 0u8 {
+        let rec = TakeRecorder.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move rec))
+    } else {
+        .None
+    }
+    (move cam_opt, move mix_opt, move rec_opt)
 }
 
 impl pe_plugin.PluginState for CinemaSimState {
@@ -438,6 +685,11 @@ impl pe_plugin.PluginState for CinemaSimState {
             push_str_bin(mut out, s.fired_events[i].kind)
             push_u32_le(mut out, s.fired_events[i].frame)
             push_str_bin(mut out, s.fired_events[i].label)
+        }
+        // Opt-in W15C trailer omitted completely when all 3 independent CoWs are `.None`
+        // so baseline `PECN` v1 snapshots remain 100% byte-identical!
+        if s.has_w15_runtime() {
+            push_w15_trailer(mut out, s.gameplay_cameras, s.anim_mixer, s.take_recorder)
         }
         out
     }
@@ -495,12 +747,26 @@ impl pe_plugin.PluginState for CinemaSimState {
             .Some(move seq)
         } else { .None }
         let ev_count = take_u32(bytes, mut off)?.to_u64()
+        let ev_rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+        if ev_count > 1_000_000u64 || ev_count > ev_rem / 12u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "PECN fired_events count exceeds remaining bytes" }
+        }
         let events = Vec.with_capacity<FiredCueEvent>(ev_count)
         for _ in 0u64..ev_count {
             let k = take_str_bin(bytes, mut off)?
             let fr = take_u32(bytes, mut off)?
             let lb = take_str_bin(bytes, mut off)?
             events.push(FiredCueEvent { kind: k, frame: fr, label: lb })
+        }
+        let cam_opt: Option<std.Cow<GameplayCameraStack>> = .None
+        let mix_opt: Option<std.Cow<AnimMixerEvaluator>> = .None
+        let rec_opt: Option<std.Cow<TakeRecorder>> = .None
+        if off < bytes.len() && match_w15c_magic(bytes, off) {
+            off += 4u64
+            let (c_dec, m_dec, r_dec) = take_w15_trailer(bytes, mut off)?
+            cam_opt = move c_dec
+            mix_opt = move m_dec
+            rec_opt = move r_dec
         }
         if off != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECN snapshot" }
@@ -521,6 +787,9 @@ impl pe_plugin.PluginState for CinemaSimState {
         }
         s.sequence = move seq_opt
         s.fired_events = move events
+        s.gameplay_cameras = move cam_opt
+        s.anim_mixer = move mix_opt
+        s.take_recorder = move rec_opt
         s.sync_anchor()
     }
 }
@@ -584,6 +853,18 @@ impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
         next.last_fired_frame = prev.last_fired_frame
         if prev.sequence is .Some(seq) {
             next.sequence = .Some(seq.clone_seq())
+        }
+        next.gameplay_cameras = match prev.gameplay_cameras {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.anim_mixer = match prev.anim_mixer {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.take_recorder = match prev.take_recorder {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
         }
         next.sync_anchor()
     }

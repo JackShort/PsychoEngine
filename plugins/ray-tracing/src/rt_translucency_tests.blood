@@ -15,7 +15,7 @@
 ///    4 frames while preserving crisp 1-pixel mirror edges and exact virtual parallax motion.
 /// 6. Full `RtTranslucencyStage` `pe-gpu-abi` pipeline lifecycle (shared & owned GI-1.0
 ///    `RadianceCache`, both compute passes dispatched, command validation, `0` leaked GPU leases).
-namespace pe_render
+namespace pe_ray_tracing
 
 priv fn rt_test_delims_balanced(text: str) -> bool {
     let (p, b, s) = (0i32, 0i32, 0i32)
@@ -66,7 +66,7 @@ test "rt_translucency: @pod @gpu_layout(std430) struct lockstep (<104B) and WGSL
         ("RtTranslucencyHit", 64u64),
     ]
     for (name, want) in trace_checks {
-        let .Some(lay) = wgsl_struct_layout(trace_wgsl, name) else { assert false; return }
+        let .Some(lay) = pe_render.wgsl_struct_layout(trace_wgsl, name) else { assert false; return }
         assert lay.size == want
     }
     let denoise_checks: [(str, u64); 2] = [
@@ -74,7 +74,7 @@ test "rt_translucency: @pod @gpu_layout(std430) struct lockstep (<104B) and WGSL
         ("RtTranslucencyHistory", 64u64),
     ]
     for (name, want) in denoise_checks {
-        let .Some(lay) = wgsl_struct_layout(denoise_wgsl, name) else { assert false; return }
+        let .Some(lay) = pe_render.wgsl_struct_layout(denoise_wgsl, name) else { assert false; return }
         assert lay.size == want
     }
 
@@ -82,13 +82,13 @@ test "rt_translucency: @pod @gpu_layout(std430) struct lockstep (<104B) and WGSL
     assert trace_wgsl.contains("fn rt_water_translucency_trace(")
     assert denoise_wgsl.contains("fn rt_translucency_denoise(")
     assert rt_test_delims_balanced(trace_wgsl)
-    assert find_wgsl_hidden_builtins(trace_wgsl).is_empty()
-    assert find_wgsl_unclear_operators(trace_wgsl).is_empty()
-    assert find_wgsl_lost_stores(trace_wgsl).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(trace_wgsl).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(trace_wgsl).is_empty()
+    assert pe_render.find_wgsl_lost_stores(trace_wgsl).is_empty()
     assert rt_test_delims_balanced(denoise_wgsl)
-    assert find_wgsl_hidden_builtins(denoise_wgsl).is_empty()
-    assert find_wgsl_unclear_operators(denoise_wgsl).is_empty()
-    assert find_wgsl_lost_stores(denoise_wgsl).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(denoise_wgsl).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(denoise_wgsl).is_empty()
+    assert pe_render.find_wgsl_lost_stores(denoise_wgsl).is_empty()
 }
 
 test "rt_translucency: Fresnel grazing angle physics on water (near-normal ~5 deg vs grazing ~82-83 deg)" {
@@ -271,7 +271,7 @@ test "rt_translucency: virtual-parallax spatiotemporal denoiser cuts rough-water
     let up = pe_math.Vec3.unit_y()
 
     // Camera looking at grazing angle across water toward Red Pillar + bright blue sky!
-    let lens = Lens {
+    let lens = pe_render.Lens {
         eye: pe_math.vec3(0.0f32, 1.35f32, 6.5f32)
         target: pe_math.vec3(0.0f32, 0.0f32, -2.5f32)
         near: 0.1f32, far: 200.0f32, width: w, height: h, fov: 48.0f32
@@ -383,7 +383,7 @@ test "rt_translucency: virtual-parallax spatiotemporal denoiser cuts rough-water
 }
 
 test "rt_translucency: RtTranslucencyStage pe-gpu-abi lifecycle, shared RadianceCache, and 0 leaked GPU leases" {
-    let k = Keeper.new(64u32, 64u32, 256u64 << 20u64)
+    let k = pe_render.Keeper.new(64u32, 64u32, 256u64 << 20u64)
     assert k.dev.leases.live_count() == 0u64
 
     let mesh = rt_translucency_build_test_scene()
@@ -396,7 +396,7 @@ test "rt_translucency: RtTranslucencyStage pe-gpu-abi lifecycle, shared Radiance
     let surfs = Vec.filled<RtTranslucencySurfaceGpu>(256u64, RtTranslucencySurfaceGpu.empty())
     stage.upload_surfaces(mut k.dev, surfs.view_of())?
 
-    let lens = Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 100.0f32, width: 16u32, height: 16u32 }
+    let lens = pe_render.Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 100.0f32, width: 16u32, height: 16u32 }
     let cam = RtTranslucencyCameraGpu.from_lens(lens, 0.0f32, cfg.sun_dir)
     let reproj = RtTranslucencyReprojGpu.from_prev_lens(lens, cfg)
 
@@ -418,7 +418,7 @@ test "rt_translucency: RtTranslucencyStage pe-gpu-abi lifecycle, shared Radiance
     assert k.total() == 0u64
 
     // 2. Shared external GI-1.0 RadianceCache stage: zero duplicate RC allocation & 0 leaked leases!
-    let rc = RadianceCache.new(mut k, RadianceCacheConfig.compact())?
+    let rc = pe_render.RadianceCache.new(mut k, pe_render.RadianceCacheConfig.compact())?
     let rc_bytes_only = k.total()
     let stage_sh = RtTranslucencyStage.new(mut k, cfg, mesh.rows.len() + 16u64, .Some(rc.buffer))?
     assert !stage_sh.rc_owned

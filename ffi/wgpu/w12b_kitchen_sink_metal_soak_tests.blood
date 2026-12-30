@@ -592,9 +592,9 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         // Mount live `RtTranslucencyStage` (extract from real depth + BVH + encode_composite onto real color_view!)
         let rt_w: u32 = 192u32
         let rt_h: u32 = 108u32
-        let rt_cfg = pe_render.RtTranslucencyConfig { width: rt_w, height: rt_h }
-        let rt_mesh = pe_render.rt_translucency_build_test_scene()
-        let rt_sidecar = pe_render.RtTranslucencyStage.new(mut k, rt_cfg, rt_mesh.rows.len() + 32u64, .None)?
+        let rt_cfg = pe_ray_tracing.RtTranslucencyConfig { width: rt_w, height: rt_h }
+        let rt_mesh = pe_ray_tracing.rt_translucency_build_test_scene()
+        let rt_sidecar = pe_ray_tracing.RtTranslucencyStage.new(mut k, rt_cfg, rt_mesh.rows.len() + 32u64, .None)?
         rt_sidecar.upload_scene_rows(mut k.dev, rt_mesh.rows.view_of(), 0u32, rt_mesh.tree)?
 
         // Mount live bindless `MaterialBinnedVisResolve` sidecar (48 - 8 reserved Metal slots = 40)!
@@ -642,7 +642,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             shadow: pe_vsm.VsmShadowProvider.dormant()
             bloom: pe_plugin.NoBloomExtension {}
             subsurface: pe_plugin.NoSubsurfaceExtension {}
-            lighting: pe_plugin.NoLightingExtension {}
+            lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
         }
 
         for fi in 0u32..300u32 {
@@ -675,14 +675,15 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 painter.set_render_toggles(mut k, w12bs_w10_toggles_off())?
                 up_ext.upscaler.set_policy(mut k.dev, pe_upscalers.CrossVendorUpscalerPolicy { requested: .None }, .None)
                 up_ext.shadow.sync_enabled(mut k.dev, false)
-                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu()
+                pe_plugin.LightingExtension.retire(mut up_ext.lighting, mut k.dev)
+                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu() && !up_ext.lighting.has_any_gpu()
                 toggle_flips += 1u32
                 did_toggle = true
             } else if fi == 65u32 || fi == 125u32 || fi == 185u32 || fi == 245u32 {
                 w10_enabled = true
                 use_pt = !use_pt
                 use_fsr = !use_fsr
-                painter.set_restir_pt_mode(mut k, use_pt)
+                up_ext.lighting.set_restir_pt_mode(mut k.dev, use_pt)
                 let up_pol = pe_upscalers.CrossVendorUpscalerPolicy {
                     requested: if use_fsr { .Fsr3Temporal } else { .MetalFxTemporal }
                 }
@@ -720,14 +721,15 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
             }
 
             let cur_lens_rt = pe_render.Lens { width: rt_w, height: rt_h, ..pic.lens }
-            let rt_cam = pe_render.RtTranslucencyCameraGpu.from_lens(cur_lens_rt, pic.lens.seconds, rt_cfg.sun_dir)
-            let rt_reproj = pe_render.RtTranslucencyReprojGpu.from_prev_lens(cur_lens_rt, rt_cfg)
-            let rt_ext = pe_render.RtSurfaceExtractConfigGpu.water_plane(rt_w, rt_h, 0.0f32, 0.04f32, pe_math.vec3(0.45f32, 0.12f32, 0.05f32))
+            let rt_cam = pe_ray_tracing.RtTranslucencyCameraGpu.from_lens(cur_lens_rt, pic.lens.seconds, rt_cfg.sun_dir)
+            let rt_reproj = pe_ray_tracing.RtTranslucencyReprojGpu.from_prev_lens(cur_lens_rt, rt_cfg)
+            let rt_ext = pe_ray_tracing.RtSurfaceExtractConfigGpu.water_plane(rt_w, rt_h, 0.0f32, 0.04f32, pe_math.vec3(0.45f32, 0.12f32, 0.05f32))
 
             let last_depth_view: Option<pe_gpu_abi.ImageView> = .None
             let last_color_view: Option<pe_gpu_abi.ImageView> = .None
 
             up_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+            up_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
             let onset = pe_render.Onset { cut: fi == 0u32 || did_resize || did_toggle, jitter: true, read: false }
             let sent = match painter.next_with_stages_and_extensions(
                 mut k, pic, onset,
@@ -798,12 +800,12 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
 
             if w10_enabled {
                 if painter.uses_ext_shadow() && up_ext.shadow.uses_vsm() { saw_vsm = true }
-                if painter.uses_mega_lights() { saw_megalights = true }
-                if painter.uses_hwrt_tlas() { saw_hwrt = true }
+                if painter.uses_ext_lighting() && up_ext.lighting.uses_mega_lights() { saw_megalights = true }
+                if painter.uses_ext_accel() && up_ext.lighting.uses_hwrt_tlas() { saw_hwrt = true }
                 if painter.uses_vis_binned() { saw_vis = true }
                 if painter.uses_hair_groom() { saw_hair = true }
-                if painter.uses_rt_translucency() { saw_rt_trans = true }
-                if painter.uses_restir_gi_pt() {
+                if painter.uses_ext_reflections_translucency() && up_ext.lighting.uses_rt_translucency() { saw_rt_trans = true }
+                if painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt() {
                     if use_pt { saw_restir_pt = true } else { saw_restir_gi = true }
                 }
                 if painter.uses_hdr10_display() { saw_hdr10 = true }

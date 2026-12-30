@@ -488,3 +488,59 @@ test "Wave B4-VSM: unlinked compile-time stripping removes 100% of pe-vsm symbol
         assert !web_off_fx.contains("pe_vsm") && !web_off_fx.contains("pe-vsm")
     }
 }
+
+test "Wave B4-RAY-TRACING: unlinked compile-time stripping removes 100% of pe-ray-tracing symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("targets/player-desktop/src/desktop_effects.blood")?
+        assert src.contains("// #if pe-ray-tracing") && src.contains("// #endif pe-ray-tracing")
+        let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert !stripped.contains("pe_ray_tracing")
+        assert !stripped.contains("pe-ray-tracing")
+        assert !stripped.contains("RayTracingLightingExt")
+
+        let linked_rt: [str; 1] = ["pe-ray-tracing"]
+        let .Ok(kept_rt_only) = runtime_for_plugins(src, linked_rt, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_rt_only.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert !kept_rt_only.contains("pe_vsm") && !kept_rt_only.contains("pe-vsm")
+        assert !kept_rt_only.contains("pe_photoreal") && !kept_rt_only.contains("pe-photoreal")
+
+        let linked_rt_vsm: [str; 2] = ["pe-vsm", "pe-ray-tracing"]
+        let .Ok(kept_rt_vsm) = runtime_for_plugins(src, linked_rt_vsm, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_rt_vsm.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert kept_rt_vsm.contains("pe_vsm.VsmShadowProvider")
+        assert !kept_rt_vsm.contains("pe_photoreal")
+
+        let linked_all3: [str; 3] = ["pe-vsm", "pe-photoreal", "pe-ray-tracing"]
+        let .Ok(kept_all3) = runtime_for_plugins(src, linked_all3, RuntimeFeatures {}) else {
+            assert false; return
+        }
+        assert kept_all3.contains("pe_ray_tracing.RayTracingLightingExt")
+        assert kept_all3.contains("pe_vsm.VsmShadowProvider")
+        assert kept_all3.contains("pe_photoreal.PhotorealBloomExt")
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-ray-tracing`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of(off.files, "program/src/desktop_effects.blood")
+        assert !off_ws.contains("plugins/ray-tracing")
+        assert !off_pkg.contains("pe-ray-tracing")
+        assert !off_fx.contains("pe_ray_tracing") && !off_fx.contains("pe-ray-tracing")
+        assert !off_fx.contains("RayTracingLightingExt")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/ray-tracing")
+        assert !web_off_pkg.contains("pe-ray-tracing")
+        assert !web_off_fx.contains("pe_ray_tracing") && !web_off_fx.contains("pe-ray-tracing")
+        assert !web_off_fx.contains("RayTracingLightingExt")
+    }
+}

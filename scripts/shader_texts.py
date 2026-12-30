@@ -98,7 +98,7 @@ def material_library():
 
 if __name__ == "__main__":
     files = [(OUT, written()), material_library()]
-    for plugin in ("destruction", "ocean", "path-tracer", "vsm"):
+    for plugin in ("destruction", "ocean", "path-tracer", "ray-tracing", "vsm"):
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
                       written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin.replace('-', '_')}")))

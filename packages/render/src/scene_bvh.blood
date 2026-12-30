@@ -1,0 +1,178 @@
+/// Pure-CPU scene triangle BVH2 geometry cache (`GiPtTriangleGpu`, `GiPtMaterialGpu`,
+/// `GiPtBvhNodeGpu`, `GiPtBvh`) shared generically across opt-in plugins (`pe-vsm`,
+/// `pe-path-tracer`, `pe-ray-tracing`).
+///
+/// Strictly O(1) dormant (0 GPU allocations, 0 WGSL shaders, 0 RT/ReSTIR algorithms;
+/// dead-code-eliminated to 0 bytes in `player-web.wasm`).
+namespace pe_render
+
+pub const GIPT_BVH_LEAF_BIT: u32 = 0x8000_0000u32
+pub const GIPT_TRI_TWO_SIDED: u32 = 1u32
+
+/// 64-byte `std430` world-space triangle record (`v0`, `e1 = v1 - v0`, `e2 = v2 - v0`, unit `n`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtTriangleGpu {
+    /// xyz = v0, w = bitcast<f32>(mat_id)
+    pub v0_mat: simd<f32, 4>
+    /// xyz = e1 (v1 - v0), w = area
+    pub e1_area: simd<f32, 4>
+    /// xyz = e2 (v2 - v0), w = 0.0
+    pub e2_pad: simd<f32, 4>
+    /// xyz = unit geometric normal, w = bitcast<f32>(tri_flags)
+    pub n_flags: simd<f32, 4>
+}
+
+/// 32-byte `std430` PBR material record (albedo/roughness + HDR emission/metallic).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtMaterialGpu {
+    /// rgb = albedo, w = perceptual roughness [0.04, 1.0]
+    pub albedo_rough: simd<f32, 4>
+    /// rgb = emissive HDR radiance, w = metallic [0.0, 1.0]
+    pub emissive_metal: simd<f32, 4>
+}
+
+/// 32-byte `std430` binary triangle BVH node (`bmin_left.w` = left or first_tri, `bmax_right.w` = right or LEAF_BIT|count).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct GiPtBvhNodeGpu {
+    pub bmin_left: simd<f32, 4>
+    pub bmax_right: simd<f32, 4>
+}
+
+/// Built CPU/GPU-uploadable binary scene triangle BVH2 shared by opt-in render plugins.
+pub struct GiPtBvh {
+    pub tris: Vec<GiPtTriangleGpu>
+    pub nodes: Vec<GiPtBvhNodeGpu>
+    pub materials: Vec<GiPtMaterialGpu>
+}
+
+pub fn GiPtMaterialGpu.new(albedo: pe_math.Vec3, roughness: f32, emissive: pe_math.Vec3, metallic: f32) -> GiPtMaterialGpu {
+    GiPtMaterialGpu {
+        albedo_rough: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
+        emissive_metal: f32x4(emissive.x, emissive.y, emissive.z, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32))
+    }
+}
+
+pub fn GiPtTriangleGpu.new(v0: pe_math.Vec3, v1: pe_math.Vec3, v2: pe_math.Vec3, mat_id: u32, two_sided: bool) -> GiPtTriangleGpu {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let cr = e1.cross(e2)
+    let len = cr.length()
+    let n = if len > 1.0e-8f32 { cr.scale(1.0f32 / len) } else { pe_math.Vec3.unit_y() }
+    let flags = if two_sided { GIPT_TRI_TWO_SIDED } else { 0u32 }
+    GiPtTriangleGpu {
+        v0_mat: f32x4(v0.x, v0.y, v0.z, std.f32.from_bits(mat_id))
+        e1_area: f32x4(e1.x, e1.y, e1.z, 0.5f32 * len)
+        e2_pad: f32x4(e2.x, e2.y, e2.z, 0.0f32)
+        n_flags: f32x4(n.x, n.y, n.z, std.f32.from_bits(flags))
+    }
+}
+
+priv fn scene_bvh_tri_bounds(t: GiPtTriangleGpu) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
+    let v0a = std.simd.f32x4.to_array(t.v0_mat)
+    let e1a = std.simd.f32x4.to_array(t.e1_area)
+    let e2a = std.simd.f32x4.to_array(t.e2_pad)
+    let v0 = pe_math.vec3(v0a[0u64], v0a[1u64], v0a[2u64])
+    let v1 = v0.add(pe_math.vec3(e1a[0u64], e1a[1u64], e1a[2u64]))
+    let v2 = v0.add(pe_math.vec3(e2a[0u64], e2a[1u64], e2a[2u64]))
+    let bmin = pe_math.vec3(
+        pe_math.f32_min(v0.x, pe_math.f32_min(v1.x, v2.x)),
+        pe_math.f32_min(v0.y, pe_math.f32_min(v1.y, v2.y)),
+        pe_math.f32_min(v0.z, pe_math.f32_min(v1.z, v2.z)),
+    )
+    let bmax = pe_math.vec3(
+        pe_math.f32_max(v0.x, pe_math.f32_max(v1.x, v2.x)),
+        pe_math.f32_max(v0.y, pe_math.f32_max(v1.y, v2.y)),
+        pe_math.f32_max(v0.z, pe_math.f32_max(v1.z, v2.z)),
+    )
+    let cent = v0.add(v1).add(v2).scale(1.0f32 / 3.0f32)
+    (bmin, bmax, cent)
+}
+
+priv fn scene_bvh_build_rec(
+    mut tris: Vec<GiPtTriangleGpu>,
+    mut nodes: Vec<GiPtBvhNodeGpu>,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let my_idx = nodes.len().to_u32()
+    nodes.push(GiPtBvhNodeGpu {
+        bmin_left: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        bmax_right: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    })
+
+    let bmin = pe_math.vec3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+    let bmax = pe_math.vec3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+    let cmin = pe_math.vec3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+    let cmax = pe_math.vec3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+    for i in start..end {
+        let (mn, mx, ct) = scene_bvh_tri_bounds(tris[i])
+        bmin = pe_math.vec3(pe_math.f32_min(bmin.x, mn.x), pe_math.f32_min(bmin.y, mn.y), pe_math.f32_min(bmin.z, mn.z))
+        bmax = pe_math.vec3(pe_math.f32_max(bmax.x, mx.x), pe_math.f32_max(bmax.y, mx.y), pe_math.f32_max(bmax.z, mx.z))
+        cmin = pe_math.vec3(pe_math.f32_min(cmin.x, ct.x), pe_math.f32_min(cmin.y, ct.y), pe_math.f32_min(cmin.z, ct.z))
+        cmax = pe_math.vec3(pe_math.f32_max(cmax.x, ct.x), pe_math.f32_max(cmax.y, ct.y), pe_math.f32_max(cmax.z, ct.z))
+    }
+    let eps = pe_math.vec3(1.0e-4f32, 1.0e-4f32, 1.0e-4f32)
+    bmin = bmin.sub(eps)
+    bmax = bmax.add(eps)
+
+    let count = end - start
+    if count <= 2u64 {
+        nodes[my_idx.to_u64()] = GiPtBvhNodeGpu {
+            bmin_left: f32x4(bmin.x, bmin.y, bmin.z, std.f32.from_bits(start.to_u32()))
+            bmax_right: f32x4(bmax.x, bmax.y, bmax.z, std.f32.from_bits(GIPT_BVH_LEAF_BIT | count.to_u32()))
+        }
+        return my_idx
+    }
+
+    let ext = cmax.sub(cmin)
+    let axis = if ext.x >= ext.y && ext.x >= ext.z { 0u32 } else if ext.y >= ext.z { 1u32 } else { 2u32 }
+    let split = if axis == 0u32 { 0.5f32 * (cmin.x + cmax.x) } else if axis == 1u32 { 0.5f32 * (cmin.y + cmax.y) } else { 0.5f32 * (cmin.z + cmax.z) }
+
+    let mid = start
+    for i in start..end {
+        let (_, _, ct) = scene_bvh_tri_bounds(tris[i])
+        let coord = if axis == 0u32 { ct.x } else if axis == 1u32 { ct.y } else { ct.z }
+        if coord < split {
+            let tmp = tris[mid]
+            tris[mid] = tris[i]
+            tris[i] = tmp
+            mid += 1u64
+        }
+    }
+    if mid == start || mid == end {
+        mid = start + (count / 2u64)
+    }
+
+    let lc = scene_bvh_build_rec(mut tris, mut nodes, start, mid)
+    let rc = scene_bvh_build_rec(mut tris, mut nodes, mid, end)
+    nodes[my_idx.to_u64()] = GiPtBvhNodeGpu {
+        bmin_left: f32x4(bmin.x, bmin.y, bmin.z, std.f32.from_bits(lc))
+        bmax_right: f32x4(bmax.x, bmax.y, bmax.z, std.f32.from_bits(rc))
+    }
+    my_idx
+}
+
+/// Builds a compact deterministic binary triangle BVH2.
+pub fn GiPtBvh.build(tris_in: [GiPtTriangleGpu], materials_in: [GiPtMaterialGpu]) -> GiPtBvh {
+    let tris = Vec.with_capacity<GiPtTriangleGpu>(tris_in.len())
+    for i in 0u64..tris_in.len() { tris.push(tris_in[i]) }
+    let materials = Vec.with_capacity<GiPtMaterialGpu>(materials_in.len())
+    for i in 0u64..materials_in.len() { materials.push(materials_in[i]) }
+    let nodes = Vec.with_capacity<GiPtBvhNodeGpu>(std.num.max<u64>(tris.len() * 2u64, 2u64))
+    if !tris.is_empty() {
+        let _ = scene_bvh_build_rec(mut tris, mut nodes, 0u64, tris.len())
+    }
+    GiPtBvh { tris: move tris, nodes: move nodes, materials: move materials }
+}

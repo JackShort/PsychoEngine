@@ -278,6 +278,11 @@ pub struct AudioState {
     // (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant)
     pub synesthesia: Option<std.Cow<SynesthesiaState>> = .None
     pub sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
+
+    // Opt-in Wave W15-1 Audio Modulation control-bus matrix & Soundscape procedural ambient spawner
+    // (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant, byte-identical PEAU snapshots)
+    pub modulation: Option<std.Cow<ModulationMatrix>> = .None
+    pub soundscape: Option<std.Cow<SoundscapeRuntime>> = .None
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -307,6 +312,8 @@ pub fn AudioState.default() -> AudioState {
         ray_acoustics: .None,
         synesthesia: .None,
         sofa_hrtf: .None,
+        modulation: .None,
+        soundscape: .None,
     }
 }
 
@@ -526,6 +533,8 @@ pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfi
         ray_acoustics: .None,
         synesthesia: .None,
         sofa_hrtf: .None,
+        modulation: .None,
+        soundscape: .None,
     }
     state.rebuild_derived()
     state.sync_anchor()
@@ -676,6 +685,18 @@ pub fn AudioState.shift(mut s: AudioState, delta: [f32; 3]) {
             shifted.listener_at[2u64] + delta[2u64],
         ]
         s.ray_acoustics = .Some(std.Cow.new(move shifted))
+    }
+
+    if s.soundscape is .Some(sc) {
+        let need_shift = !sc.view().active_voices.is_empty() || !sc.view().last_events.is_empty()
+        if need_shift {
+            if std.mem.replace(mut s.soundscape, Option<std.Cow<SoundscapeRuntime>>.None) is .Some(s_in) {
+                let cow = move s_in
+                let own = cow.edit()
+                own[0u64].shift(delta)
+                s.soundscape = .Some(move cow)
+            }
+        }
     }
 }
 
@@ -1196,6 +1217,68 @@ pub fn AudioState.pre_physics_tick(mut s: AudioState, tick: u32) {
     s.stepped_this_tick = false
 }
 
+/// Steps opt-in W15 Audio Modulation & Soundscape subsystems ONLY when mounted and active (O(1) dormant).
+@deterministic
+priv fn AudioState.step_w15_subsystems(mut s: AudioState, dt_s: f32, mut bus: CommandBus) {
+    if s.modulation is .Some(mc) && !mc.view().is_dormant() {
+        if std.mem.replace(mut s.modulation, Option<std.Cow<ModulationMatrix>>.None) is .Some(m_in) {
+            let cow = move m_in
+            let own = cow.edit()
+            own[0u64].evaluate(dt_s)
+            s.modulation = .Some(move cow)
+        }
+    }
+    if s.soundscape is .Some(sc) && !sc.view().is_dormant() {
+        if std.mem.replace(mut s.soundscape, Option<std.Cow<SoundscapeRuntime>>.None) is .Some(s_in) {
+            let cow = move s_in
+            let ev_cnt = {
+                let own = cow.edit()
+                own[0u64].tick(dt_s, s.listener.at)
+            }
+            let emit_cmds = cow.view().emit_audio_commands
+            if emit_cmds {
+                if ev_cnt > 0u64 {
+                    let v = cow.view()
+                    for ei in 0u64..ev_cnt {
+                        let ev = v.last_events[ei]
+                        let inst = "ss_${ev.voice_id}"
+                        match ev.kind {
+                            .Spawned => {
+                                let _ = bus.emit_sound(
+                                    ev.sound_id,
+                                    inst,
+                                    ev.bus,
+                                    1u8,
+                                    0u32,
+                                    .Some(ev.position),
+                                    .Some(ev.gain),
+                                    .Some(ev.pitch),
+                                )
+                            }
+                            .Expired => {
+                                bus.emit_param("${inst}_gain", 0.0f32, 0u32)
+                                bus.emit_stop(inst, 0u32)
+                            }
+                        }
+                    }
+                }
+                let own = cow.edit()
+                let v_len = own[0u64].active_voices.len()
+                for vi in 0u64..v_len {
+                    let cur_g = own[0u64].active_voices[vi].current_gain
+                    let prev_g = own[0u64].active_voices[vi].last_emitted_gain
+                    if std.f32.abs(cur_g - prev_g) > 1.0e-5f32 {
+                        let vid = own[0u64].active_voices[vi].voice_id
+                        bus.emit_param("ss_${vid}_gain", cur_g, 0u32)
+                        own[0u64].active_voices[vi].last_emitted_gain = cur_g
+                    }
+                }
+            }
+            s.soundscape = .Some(move cow)
+        }
+    }
+}
+
 /// Zero-copy borrowed-world `post_physics` tick (assumes caller already ran `refresh_entity_poses_world`
 /// once before sampling sibling atmosphere/water env, eliminating double pose refresh!).
 pub fn AudioState.post_physics_world(
@@ -1215,6 +1298,7 @@ pub fn AudioState.post_physics_world(
     if !s.stepped_this_tick {
         s.execute_step_world(tick, terrain, physics, ScoreStepRequest.empty(), pe_codec.SortedMap.new<EmitterStepRequest>(), false, mut bus)?
     }
+    s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
     s.commit_bus(move bus)
     s.listener.cut = false
 }
@@ -1235,6 +1319,7 @@ pub fn AudioState.post_physics_tick(
     if !s.stepped_this_tick {
         s.execute_step(tick, scene, ScoreStepRequest.empty(), pe_codec.SortedMap.new<EmitterStepRequest>(), false, mut bus)?
     }
+    s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
     s.commit_bus(move bus)
     s.listener.cut = false
 }
@@ -2132,6 +2217,20 @@ impl pe_plugin.PluginState for AudioState {
             w.push_u8(83u8); w.push_u8(79u8); w.push_u8(70u8); w.push_u8(65u8)
             SofaHrtfCatalog.encode_bin(sofa_cow.view(), mut w)
         }
+
+        // Optional Audio Modulation Matrix extension ("MODM" = 77, 79, 68, 77).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.modulation is .Some(mod_cow) {
+            w.push_u8(77u8); w.push_u8(79u8); w.push_u8(68u8); w.push_u8(77u8)
+            ModulationMatrix.encode_bin(mod_cow.view(), mut w)
+        }
+
+        // Optional Soundscape Procedural Ambient Spawner extension ("SDSC" = 83, 68, 83, 67).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.soundscape is .Some(sc_cow) {
+            w.push_u8(83u8); w.push_u8(68u8); w.push_u8(83u8); w.push_u8(67u8)
+            SoundscapeRuntime.encode_bin(sc_cow.view(), mut w)
+        }
         move w.data
     }
 
@@ -2392,6 +2491,8 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
     let ray_acoustics: Option<std.Cow<RayAcousticsProbeState>> = .None
     let synesthesia: Option<std.Cow<SynesthesiaState>> = .None
     let sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
+    let modulation: Option<std.Cow<ModulationMatrix>> = .None
+    let soundscape: Option<std.Cow<SoundscapeRuntime>> = .None
     while r.pos < bytes.len() {
         if r.pos + 4u64 > bytes.len() {
             fail audio_err("trailing bytes in pe-audio snapshot")
@@ -2454,6 +2555,14 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
             r.pos += 4u64
             let cat = SofaHrtfCatalog.decode_bin(mut r, bytes)?
             sofa_hrtf = .Some(std.Cow.new(move cat))
+        } else if b0 == 77u8 && b1 == 79u8 && b2 == 68u8 && b3 == 77u8 && modulation is .None {
+            r.pos += 4u64
+            let mm = ModulationMatrix.decode_bin(mut r, bytes)?
+            modulation = .Some(std.Cow.new(move mm))
+        } else if b0 == 83u8 && b1 == 68u8 && b2 == 83u8 && b3 == 67u8 && soundscape is .None {
+            r.pos += 4u64
+            let sc = SoundscapeRuntime.decode_bin(mut r, bytes)?
+            soundscape = .Some(std.Cow.new(move sc))
         } else {
             fail audio_err("trailing bytes in pe-audio snapshot")
         }
@@ -2475,6 +2584,8 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         ray_acoustics: move ray_acoustics,
         synesthesia: move synesthesia,
         sofa_hrtf: move sofa_hrtf,
+        modulation: move modulation,
+        soundscape: move soundscape,
     }
     s.rebuild_derived()
     s.sync_anchor()
@@ -2531,6 +2642,12 @@ pub fn AudioState.carry_with_extensions(
     if next.sofa_hrtf is .None && prev.sofa_hrtf is .Some(hc) {
         next.sofa_hrtf = .Some(hc.clone())
     }
+    if next.modulation is .None && prev.modulation is .Some(mc) {
+        next.modulation = .Some(mc.clone())
+    }
+    if next.soundscape is .None && prev.soundscape is .Some(ssc) {
+        next.soundscape = .Some(ssc.clone())
+    }
     next.last_commands.clear()
     next.tick_queries = 0u32
     next.rebuild_derived()
@@ -2567,6 +2684,8 @@ priv fn AudioState.is_sim_dormant(s: AudioState) -> bool {
         && s.environment.waterfall_proximity == 0.0f32
         && s.environment.underwater_cutoff_hz == 20_000.0f32
         && s.environment.underwater_gain == 1.0f32
+        && match s.modulation { .None => true, .Some(mc) => mc.view().is_dormant() }
+        && match s.soundscape { .None => true, .Some(sc) => sc.view().is_dormant() }
 }
 
 @derive(Copy, Eq, Show)

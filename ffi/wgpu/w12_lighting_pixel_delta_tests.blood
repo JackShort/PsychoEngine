@@ -481,10 +481,17 @@ priv fn w12_render_capture(
     let _ = w12_drain_whole_ms(ctx)
     let last_ms = 0.0f64
     let pixels = Vec.new<u32>()
-    let vsm_ext = pe_vsm.vsm_extensions(pe_vsm.VsmShadowProvider.dormant())
+    let vsm_ext = pe_plugin.RenderExtensionBundle {
+        upscaler: pe_plugin.NoUpscaler {}
+        shadow: pe_vsm.VsmShadowProvider.dormant()
+        bloom: pe_plugin.NoBloomExtension {}
+        subsurface: pe_plugin.NoSubsurfaceExtension {}
+        lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
+    }
     let n_frames = std.num.max(frames, 1u32)
     for fi in 0u32..n_frames {
         vsm_ext.shadow.prepare_from_painter(mut k.dev, mut painter, pic)
+        let _ = try vsm_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)
         let read_it = fi + 1u32 == n_frames
         let sent = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: read_it }, mut vsm_ext) {
             .Ok(f) => f
@@ -502,12 +509,12 @@ priv fn w12_render_capture(
         }
     }
     let u_vsm = painter.uses_ext_shadow() && vsm_ext.shadow.uses_vsm()
-    let u_ml = painter.uses_mega_lights()
-    let u_hwrt = painter.uses_hwrt_tlas()
-    let u_gi = painter.uses_restir_gi_pt()
+    let u_ml = painter.uses_ext_lighting() && vsm_ext.lighting.uses_mega_lights()
+    let u_hwrt = painter.uses_ext_accel() && vsm_ext.lighting.uses_hwrt_tlas()
+    let u_gi = painter.uses_ext_lighting() && vsm_ext.lighting.uses_restir_gi_pt()
     let vsm_alloc = match vsm_ext.shadow.stats() { .Some(st) => st.allocated_pages, .None => 0u32 }
-    let ml_extra = match painter.mega_lights_stats() { .Some(st) => st.extra_light_count, .None => 0u32 }
-    let ml_total = match painter.mega_lights_stats() { .Some(st) => st.total_light_count, .None => 0u32 }
+    let ml_extra = match vsm_ext.lighting.mega_lights_stats() { .Some(st) => st.extra_light_count, .None => 0u32 }
+    let ml_total = match vsm_ext.lighting.mega_lights_stats() { .Some(st) => st.total_light_count, .None => 0u32 }
     let had_vsm_pass = false
     let passes = painter.last_pass_log()
     for pi in 0u64..passes.len() {
@@ -728,13 +735,15 @@ test "W12-METAL-C: Real-Scene HWRT TLAS (Static + Skinned BLAS) & Live ReSTIR GI
             .Ok(one) => move one
             .Err(why) => { std.test.assert_eq("restir_pt open: ${why}", why, ""); return }
         }
-        painter.set_restir_pt_mode(mut k, true)
+        let pt_ext = pe_ray_tracing.ray_tracing_extensions(pe_ray_tracing.RayTracingLightingExt.dormant())
+        pt_ext.lighting.set_restir_pt_mode(mut k.dev, true)
         let _ = w12_drain_whole_ms(ctx)
         let px_pt_on = Vec.new<u32>()
         let ms_pt = 0.0f64
         for fi in 0u32..2u32 {
+            pt_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
             let read_it = fi == 1u32
-            let sent = match painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: read_it }) {
+            let sent = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: read_it }, mut pt_ext) {
                 .Ok(f) => f
                 .Err(why) => { std.test.assert_eq("restir_pt draw f${fi}: ${why}", why, ""); return }
             }
@@ -744,8 +753,9 @@ test "W12-METAL-C: Real-Scene HWRT TLAS (Static + Skinned BLAS) & Live ReSTIR GI
             if m > 0.0f64 { ms_pt = m }
             if read_it { px_pt_on = answer(ctx, pe_render.PICTURE_READBACK, (w * h).to_u64()) }
         }
-        assert painter.uses_hwrt_tlas()
-        assert painter.uses_restir_gi_pt()
+        assert painter.uses_ext_accel() && pt_ext.lighting.uses_hwrt_tlas()
+        assert painter.uses_ext_lighting() && pt_ext.lighting.uses_restir_gi_pt()
+        pe_plugin.RenderExtensions.retire(mut pt_ext, mut k.dev)
         painter.leave(mut k)
         let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
         w12_send_checked(ctx, mut k.dev, "restir_pt_leave")

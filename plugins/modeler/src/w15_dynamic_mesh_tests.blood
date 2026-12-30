@@ -1,0 +1,528 @@
+/// Wave W15-3 Verification Tests for Runtime Geometry Script / `DynamicMesh` API:
+/// - All 7 primitive generators (`box`, `sphere`, `cylinder`, `cone`, `torus`, `capsule`, `grid`)
+///   with manifold Euler characteristic & analytical volume checks
+/// - Transforms & space deformations (`translate`, `rotate`, `scale`, `bend`, `twist`, `taper`,
+///   `displace_along_normals`)
+/// - Topological `extrude_faces` (positive volume increase + 0 open boundary edges)
+/// - Manifold `bevel_edges` (all sharp edges, loop edges, single edge -> 0 open boundary edges)
+/// - Charles Loop `subdivide_loop` (4x triangles per pass + smooth volume convergence)
+/// - Exact `plane_cut` with earcut planar cap fill (0 boundary edges + exact half-volume)
+/// - Watertight BSP CSG `mesh_boolean` (`Union`, `Subtract`, `Intersect`) on overlapping boxes,
+///   centered inner hollow box, and coplanar through-hole box (< 1% volume error, 0 boundary edges)
+/// - Crease-angle `compute_normals`, `compute_box_uvs`, `weld_vertices`, and `std.Cow` rollback
+namespace pe_modeler
+
+priv fn dm_near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn dm_rel_near(actual: f64, expected: f64, rel_tol: f64) -> bool {
+    let denom = pe_math.f64_max(std.f64.abs(expected), 1.0e-9)
+    std.f64.abs(actual - expected) / denom <= rel_tol
+}
+
+test "w15_dynamic_mesh_primitives_manifold_euler_and_volumes" {
+    // 1. Box (2 x 3 x 4 => vol = 24, V=8, E=18, F=12, Euler=2)
+    let box_m = DynamicMesh.new()
+    box_m.append_box(pe_math.DVec3.zero(), pe_math.DVec3.new(2.0, 3.0, 4.0))
+    let r_box = box_m.validate_manifold()
+    assert r_box.is_watertight
+    assert r_box.vertex_count == 8u64 && r_box.edge_count == 18u64 && r_box.triangle_count == 12u64
+    assert r_box.euler_characteristic == 2i64
+    assert r_box.boundary_edge_count == 0u64 && r_box.non_manifold_edge_count == 0u64
+    assert dm_near(r_box.signed_volume, 24.0, 1.0e-9)
+    assert dm_near(r_box.surface_area, 52.0, 1.0e-9)
+
+    // 2. Sphere (r=1.5 => vol = 4/3 * pi * 1.5^3)
+    let sph = DynamicMesh.new()
+    sph.append_sphere(pe_math.DVec3.new(1.0, 2.0, -1.0), 1.5, 16u32, 24u32)
+    let r_sph = sph.validate_manifold()
+    assert r_sph.is_watertight && r_sph.euler_characteristic == 2i64
+    assert dm_rel_near(r_sph.signed_volume, (4.0 / 3.0) * pe_math.PI_F64 * 3.375, 0.03)
+
+    // 3. Cylinder (r=1.0, h=2.5 => vol = pi * 1 * 2.5)
+    let cyl = DynamicMesh.new()
+    cyl.append_cylinder(pe_math.DVec3.zero(), 1.0, 2.5, 32u32)
+    let r_cyl = cyl.validate_manifold()
+    assert r_cyl.is_watertight && r_cyl.euler_characteristic == 2i64
+    assert dm_rel_near(r_cyl.signed_volume, pe_math.PI_F64 * 2.5, 0.015)
+
+    // 4. Cone (r=1.2, h=3.0 => vol = 1/3 * pi * 1.44 * 3.0)
+    let cone = DynamicMesh.new()
+    cone.append_cone(pe_math.DVec3.zero(), 1.2, 3.0, 32u32)
+    let r_cone = cone.validate_manifold()
+    assert r_cone.is_watertight && r_cone.euler_characteristic == 2i64
+    assert dm_rel_near(r_cone.signed_volume, pe_math.PI_F64 * 1.44, 0.015)
+
+    // 5. Torus (R=2.0, r=0.5 => genus 1 Euler=0, vol = 2 * pi^2 * R * r^2)
+    let tor = DynamicMesh.new()
+    tor.append_torus(pe_math.DVec3.zero(), 2.0, 0.5, 28u32, 18u32)
+    let r_tor = tor.validate_manifold()
+    assert r_tor.is_watertight && r_tor.euler_characteristic == 0i64
+    assert dm_rel_near(r_tor.signed_volume, 2.0 * pe_math.PI_F64 * pe_math.PI_F64 * 2.0 * 0.25, 0.03)
+
+    // 6. Capsule (r=0.5, cyl_h=2.0 => vol = pi*0.25*2 + 4/3*pi*0.125)
+    let cap = DynamicMesh.new()
+    cap.append_capsule(pe_math.DVec3.zero(), 0.5, 2.0, 8u32, 24u32)
+    let r_cap = cap.validate_manifold()
+    assert r_cap.is_watertight && r_cap.euler_characteristic == 2i64
+    let exp_cap_vol = pe_math.PI_F64 * 0.25 * 2.0 + (4.0 / 3.0) * pe_math.PI_F64 * 0.125
+    assert dm_rel_near(r_cap.signed_volume, exp_cap_vol, 0.03)
+
+    // 7. Grid (4 x 6, 4x6 segs => 48 tris, area = 24, open manifold)
+    let grd = DynamicMesh.new()
+    grd.append_grid(pe_math.DVec3.zero(), 4.0, 6.0, 4u32, 6u32)
+    let r_grd = grd.validate_manifold()
+    assert r_grd.is_manifold && !r_grd.is_watertight
+    assert r_grd.triangle_count == 48u64
+    assert dm_near(r_grd.surface_area, 24.0, 1.0e-9)
+}
+
+test "w15_dynamic_mesh_transforms_and_deformations" {
+    let m = DynamicMesh.new()
+    m.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    m.translate(pe_math.DVec3.new(3.0, -2.0, 5.0))
+    let (lo, hi) = m.bounds()
+    assert dm_near(lo.x, 2.5, 1.0e-9) && dm_near(hi.x, 3.5, 1.0e-9)
+    assert dm_near(lo.y, -2.5, 1.0e-9) && dm_near(hi.z, 5.5, 1.0e-9)
+
+    // Rotation preserves exact volume
+    m.rotate(pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(1.0, 2.0, 3.0).normalize(), 1.1))
+    assert dm_near(m.signed_volume(), 1.0, 1.0e-8)
+
+    // Negative mirror scale preserves positive outward signed volume & watertightness
+    m.scale(pe_math.DVec3.new(-2.0, 1.0, 1.5))
+    let rm = m.validate_manifold()
+    assert rm.is_watertight && dm_near(rm.signed_volume, 3.0, 1.0e-8)
+
+    // Bend, twist, taper on subdivided cylinder keep watertight topology
+    let bar = DynamicMesh.new()
+    bar.append_cylinder(pe_math.DVec3.new(0.0, 1.0, 0.0), 0.25, 2.0, 16u32)
+    bar.subdivide_loop()
+    bar.taper(0.5, 0.0, 2.0)
+    bar.twist(pe_math.FRAC_PI_2_F64, 0.0, 2.0)
+    bar.bend(0.4, 0.0, 2.0)
+    let rb = bar.validate_manifold()
+    assert rb.is_watertight && rb.signed_volume > 0.0
+
+    // Displace sphere outward along normals by +0.25 (r: 1.0 -> 1.25)
+    let s = DynamicMesh.new()
+    s.append_sphere(pe_math.DVec3.zero(), 1.0, 12u32, 16u32)
+    let v_before = s.signed_volume()
+    s.displace_along_normals(0.25)
+    let rs = s.validate_manifold()
+    assert rs.is_watertight
+    // Volume scales by ~1.25^3 = 1.953
+    assert dm_rel_near(rs.signed_volume / v_before, 1.953125, 0.04)
+}
+
+test "w15_dynamic_mesh_extrude_bevel_and_loop_subdivision" {
+    // 1. Face extrusion: extrude top +Y face (poly_group == 4) of unit cube by +0.75 (no inset)
+    let ext = DynamicMesh.new()
+    ext.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let top_faces = Vec.new<u32>()
+    for f in 0u64..ext.poly_groups.len() {
+        if ext.poly_groups[f] == 4u32 { top_faces.push(f.to_u32()) }
+    }
+    assert top_faces.len() == 2u64
+    ext.extrude_faces(top_faces.view_of(), 0.75, 0.0)
+    let re = ext.validate_manifold()
+    assert re.is_watertight
+    assert re.boundary_edge_count == 0u64
+    assert re.euler_characteristic == 2i64
+    assert dm_near(re.signed_volume, 1.75, 1.0e-8)
+
+    // Extrude with inset creates watertight frustum cap with positive volume increase
+    let ext_in = DynamicMesh.new()
+    ext_in.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    ext_in.extrude_faces(top_faces.view_of(), 0.6, 0.4)
+    let rei = ext_in.validate_manifold()
+    assert rei.is_watertight && rei.boundary_edge_count == 0u64
+    // Frustum volume on 1x1 base tapered to 0.6x0.6 over h=0.6: h/3 * (1 + 0.6 + 0.36) = 0.392 -> total 1.392
+    assert dm_near(rei.signed_volume, 1.392, 1.0e-6)
+
+    // 2. Manifold edge beveling on unit cube: all 12 sharp edges, top 4 loop edges, and 1 single edge
+    let bev_all = DynamicMesh.new()
+    bev_all.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let sharp = bev_all.select_sharp_edges(45.0)
+    assert sharp.len() == 12u64
+    bev_all.bevel_edges(sharp.view_of(), 0.1)
+    let rba = bev_all.validate_manifold()
+    assert rba.is_watertight && rba.boundary_edge_count == 0u64 && rba.euler_characteristic == 2i64
+    assert rba.signed_volume > 0.8 && rba.signed_volume < 0.99
+
+    // Bevel top 4 edges only (2-sector corners)
+    let bev_top = DynamicMesh.new()
+    bev_top.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let top_edges: [[u32; 2]; 4] = [[2u32, 3u32], [3u32, 7u32], [7u32, 6u32], [6u32, 2u32]]
+    bev_top.bevel_edges(top_edges, 0.12)
+    let rbt = bev_top.validate_manifold()
+    assert rbt.is_watertight && rbt.boundary_edge_count == 0u64 && rbt.euler_characteristic == 2i64
+    assert rbt.signed_volume < 1.0 && rbt.signed_volume > 0.9
+
+    // Bevel single edge (1-sector pinched ends)
+    let bev_one = DynamicMesh.new()
+    bev_one.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let one_edge: [[u32; 2]; 1] = [[6u32, 7u32]]
+    bev_one.bevel_edges(one_edge, 0.15)
+    let rbo = bev_one.validate_manifold()
+    assert rbo.is_watertight && rbo.boundary_edge_count == 0u64 && rbo.euler_characteristic == 2i64
+
+    // 3. Loop subdivision: exact 4x triangles each pass + watertight + smooth volume convergence
+    let sub = DynamicMesh.new()
+    sub.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let v0 = sub.signed_volume()
+    sub.subdivide_loop()
+    assert sub.triangle_count() == 48u64
+    let r1 = sub.validate_manifold()
+    assert r1.is_watertight && r1.euler_characteristic == 2i64
+    let v1 = r1.signed_volume
+
+    sub.subdivide_loop()
+    assert sub.triangle_count() == 192u64
+    let r2 = sub.validate_manifold()
+    assert r2.is_watertight && r2.euler_characteristic == 2i64
+    let v2 = r2.signed_volume
+
+    sub.subdivide_loop()
+    assert sub.triangle_count() == 768u64
+    let r3 = sub.validate_manifold()
+    assert r3.is_watertight && r3.euler_characteristic == 2i64
+    let v3 = r3.signed_volume
+
+    // Volume shrinks monotonically toward the smooth limit surface with shrinking deltas
+    let d01 = std.f64.abs(v0 - v1)
+    let d12 = std.f64.abs(v1 - v2)
+    let d23 = std.f64.abs(v2 - v3)
+    assert v3 > 0.35 && v3 < v2 && v2 < v1 && v1 < v0
+    assert d23 < d12 && d12 < d01
+}
+
+test "w15_dynamic_mesh_plane_cut_and_watertight_cap" {
+    // 1. Axis-aligned half cut of unit cube -> exact volume 0.5, 0 boundary edges
+    let c1 = DynamicMesh.new()
+    c1.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    c1.plane_cut(pe_math.DVec3.zero(), pe_math.DVec3.unit_y(), true)
+    let rc1 = c1.validate_manifold()
+    assert rc1.is_watertight
+    assert rc1.boundary_edge_count == 0u64
+    assert rc1.euler_characteristic == 2i64
+    assert dm_near(rc1.signed_volume, 0.5, 1.0e-7)
+
+    // 2. Diagonal 45-deg cut through origin of unit cube -> exact half volume 0.5, watertight!
+    let c2 = DynamicMesh.new()
+    c2.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    c2.plane_cut(pe_math.DVec3.zero(), pe_math.DVec3.new(1.0, 1.0, 0.0), true)
+    let rc2 = c2.validate_manifold()
+    assert rc2.is_watertight
+    assert rc2.boundary_edge_count == 0u64
+    assert rc2.euler_characteristic == 2i64
+    assert dm_near(rc2.signed_volume, 0.5, 1.0e-7)
+
+    // 3. Cut a torus through XZ midplane (produces concentric outer+inner ring cap with hole!)
+    let tor = DynamicMesh.new()
+    tor.append_torus(pe_math.DVec3.zero(), 2.0, 0.5, 24u32, 16u32)
+    let full_tor_vol = tor.signed_volume()
+    tor.plane_cut(pe_math.DVec3.zero(), pe_math.DVec3.unit_y(), true)
+    let rtor = tor.validate_manifold()
+    assert rtor.is_watertight && rtor.boundary_edge_count == 0u64
+    assert dm_rel_near(rtor.signed_volume, full_tor_vol * 0.5, 1.0e-4)
+}
+
+test "w15_dynamic_mesh_csg_booleans_volume_accuracy_and_manifold_integrity" {
+    // 1. Overlapping unit boxes: A = [0, 1]^3, B = [0.5, 1.5]^3 (overlap = [0.5, 1]^3 = 0.125)
+    let a = DynamicMesh.new()
+    a.append_box(pe_math.DVec3.new(0.5, 0.5, 0.5), pe_math.DVec3.one())
+    let b = DynamicMesh.new()
+    b.append_box(pe_math.DVec3.new(1.0, 1.0, 1.0), pe_math.DVec3.one())
+
+    let u = mesh_boolean(a, b, .Union)
+    let ru = u.validate_manifold()
+    assert ru.is_watertight && ru.boundary_edge_count == 0u64
+    assert dm_rel_near(ru.signed_volume, 1.875, 0.005)
+
+    let s = mesh_boolean(a, b, .Subtract)
+    let rs = s.validate_manifold()
+    assert rs.is_watertight && rs.boundary_edge_count == 0u64
+    assert dm_rel_near(rs.signed_volume, 0.875, 0.005)
+
+    let inter = mesh_boolean(a, b, .Intersect)
+    let ri = inter.validate_manifold()
+    assert ri.is_watertight && ri.boundary_edge_count == 0u64
+    assert dm_rel_near(ri.signed_volume, 0.125, 0.005)
+
+    // 2. Centered inner hollow box: outer [-1,1]^3 (vol 8.0) - inner [-0.5,0.5]^3 (vol 1.0) = 7.0!
+    let outer = DynamicMesh.new()
+    outer.append_box(pe_math.DVec3.zero(), pe_math.DVec3.splat(2.0))
+    let inner = DynamicMesh.new()
+    inner.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+
+    let hollow = mesh_boolean(outer, inner, .Subtract)
+    let rh = hollow.validate_manifold()
+    assert rh.is_watertight && rh.boundary_edge_count == 0u64
+    assert dm_rel_near(rh.signed_volume, 7.0, 0.005)
+
+    // 3. Coplanar through-hole box: outer [-1,1]^3 (vol 8.0) - pillar [-0.5,0.5]x[-1,1]x[-0.5,0.5] (vol 2.0) = 6.0!
+    let pillar = DynamicMesh.new()
+    pillar.append_box(pe_math.DVec3.zero(), pe_math.DVec3.new(1.0, 2.0, 1.0))
+    let ring = mesh_boolean(outer, pillar, .Subtract)
+    let rr = ring.validate_manifold()
+    assert rr.is_watertight && rr.boundary_edge_count == 0u64
+    assert rr.euler_characteristic == 0i64
+    assert dm_rel_near(rr.signed_volume, 6.0, 0.005)
+}
+
+test "w15_dynamic_mesh_crease_normals_box_uvs_weld_and_cow" {
+    let m = DynamicMesh.new()
+    m.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let cow_snap = m.clone_mesh().into_cow()
+
+    // Crisp crease normals at 45 deg split the 8 cube corners into 24 hard-edged vertices
+    m.compute_normals(45.0)
+    assert m.vertex_count() == 24u64
+    for i in 0u64..m.normals.len() {
+        let n = m.normals[i]
+        assert dm_near(n.length(), 1.0, 1.0e-6)
+        // Each cube normal aligns purely with one cardinal axis
+        let max_c = pe_math.f64_max(std.f64.abs(n.x), pe_math.f64_max(std.f64.abs(n.y), std.f64.abs(n.z)))
+        assert max_c > 0.999999
+    }
+
+    // Welding re-merges split crease vertices back into an 8-vertex watertight manifold
+    m.weld_vertices(1.0e-5)
+    let rw = m.validate_manifold()
+    assert rw.is_watertight && rw.vertex_count == 8u64 && rw.boundary_edge_count == 0u64
+
+    m.compute_box_uvs(2.0)
+    assert m.uvs.len() == m.positions.len()
+    for i in 0u64..m.uvs.len() {
+        assert std.f32.is_finite(m.uvs[i].x) && std.f32.is_finite(m.uvs[i].y)
+    }
+
+    // CoW snapshot remained untouched with 8 vertices
+    let orig: view DynamicMesh = cow_snap.view()
+    assert orig.positions.len() == 8u64
+}
+
+priv fn make_l_shaped_solid() -> DynamicMesh {
+    // Lower slab: [0, 2] x [0, 1] x [0, 1] (vol = 2.0)
+    // Upper tower: [0, 1] x [1, 2] x [0, 1] (vol = 1.0)
+    // Union: exact watertight L-shaped solid with coplanar horizontal step shelf at y = 1 (vol = 3.0)
+    let lower = DynamicMesh.new()
+    lower.append_box(pe_math.DVec3.new(1.0, 0.5, 0.5), pe_math.DVec3.new(2.0, 1.0, 1.0))
+    let upper = DynamicMesh.new()
+    upper.append_box(pe_math.DVec3.new(0.5, 1.5, 0.5), pe_math.DVec3.new(1.0, 1.0, 1.0))
+    mesh_boolean(lower, upper, .Union)
+}
+
+priv fn make_concave_dart_pyramid() -> DynamicMesh {
+    // Closed watertight non-convex 4-sided dart/arrowhead pyramid (5 verts, 6 tris, Euler = 2).
+    // Base in y=0 has a strictly reflex corner at P2 = (0.4, 0, 0.4), so the valence-4 apex
+    // at A = (0.5, 1.5, 0.5) has 4 sharp edges forming a strictly CONCAVE 4-gon bevel cap!
+    let m = DynamicMesh.new()
+    let p0 = m.add_vertex(pe_math.DVec3.new(0.0, 0.0, 0.0))
+    let p1 = m.add_vertex(pe_math.DVec3.new(2.0, 0.0, 0.0))
+    let p2 = m.add_vertex(pe_math.DVec3.new(0.4, 0.0, 0.4))
+    let p3 = m.add_vertex(pe_math.DVec3.new(0.0, 0.0, 2.0))
+    let apex = m.add_vertex(pe_math.DVec3.new(0.5, 1.5, 0.5))
+
+    // Bottom base (normal -Y) split along interior diagonal p0 <-> p2
+    let _ = m.add_triangle(p0, p1, p2, 0u32)
+    let _ = m.add_triangle(p0, p2, p3, 0u32)
+    // 4 outward side faces around apex
+    let _ = m.add_triangle(apex, p1, p0, 1u32)
+    let _ = m.add_triangle(apex, p2, p1, 2u32)
+    let _ = m.add_triangle(apex, p3, p2, 3u32)
+    let _ = m.add_triangle(apex, p0, p3, 4u32)
+    m.compute_normals(180.0)
+    m.compute_box_uvs(1.0)
+    m
+}
+
+test "w15_dynamic_mesh_csg_curved_primitives_watertight_and_poly_groups" {
+    // 1. Sphere (>64 planes: 16x24 = 720 tris, 384 distinct planes) - Box AND Sphere ∩ Box
+    let sph = DynamicMesh.new()
+    sph.append_sphere(pe_math.DVec3.zero(), 1.2, 16u32, 24u32)
+    for i in 0u64..sph.poly_groups.len() { sph.poly_groups[i] = 10u32 }
+    let v_sph = sph.signed_volume()
+    assert sph.triangle_count() == 720u64
+
+    let cut_box = DynamicMesh.new()
+    cut_box.append_box(pe_math.DVec3.new(0.7, 0.0, 0.0), pe_math.DVec3.new(1.4, 1.4, 1.4))
+    for i in 0u64..cut_box.poly_groups.len() { cut_box.poly_groups[i] = 20u32 }
+
+    let sph_sub = mesh_boolean(sph, cut_box, .Subtract)
+    let r_sub = sph_sub.validate_manifold()
+    assert r_sub.is_watertight
+    assert r_sub.boundary_edge_count == 0u64
+    assert r_sub.non_manifold_edge_count == 0u64
+    assert r_sub.degenerate_triangle_count == 0u64
+
+    let sph_int = mesh_boolean(sph, cut_box, .Intersect)
+    let r_int = sph_int.validate_manifold()
+    assert r_int.is_watertight
+    assert r_int.boundary_edge_count == 0u64
+    assert r_int.non_manifold_edge_count == 0u64
+    assert r_int.degenerate_triangle_count == 0u64
+
+    // Volume conservation: V(Sphere - Box) + V(Sphere ∩ Box) == V(Sphere)
+    assert r_sub.signed_volume > 0.5 && r_int.signed_volume > 0.5
+    assert dm_rel_near(r_sub.signed_volume + r_int.signed_volume, v_sph, 0.002)
+
+    // Source poly_groups preserved through mesh_boolean (both sphere=10 and box=20 present)
+    let has_sph_grp = false
+    let has_box_grp = false
+    for i in 0u64..sph_sub.poly_groups.len() {
+        if sph_sub.poly_groups[i] == 10u32 { has_sph_grp = true }
+        if sph_sub.poly_groups[i] == 20u32 { has_box_grp = true }
+    }
+    assert has_sph_grp && has_box_grp
+
+    // 2. Sphere ∩ Half-Box: exact half-sphere volume check (face coplanar with sphere center plane x=0!)
+    let half_box = DynamicMesh.new()
+    half_box.append_box(pe_math.DVec3.new(1.0, 0.0, 0.0), pe_math.DVec3.new(2.0, 3.0, 3.0))
+    let hemi = mesh_boolean(sph, half_box, .Intersect)
+    let r_hemi = hemi.validate_manifold()
+    assert r_hemi.is_watertight
+    assert r_hemi.boundary_edge_count == 0u64
+    assert r_hemi.non_manifold_edge_count == 0u64
+    assert r_hemi.degenerate_triangle_count == 0u64
+    assert dm_rel_near(r_hemi.signed_volume, v_sph * 0.5, 0.002)
+
+    // 3. Box - Cylinder (24-segment through-hole -> genus-1 Euler=0, exact volume V_box - V_cyl_slice)
+    let block = DynamicMesh.new()
+    block.append_box(pe_math.DVec3.zero(), pe_math.DVec3.new(2.4, 1.5, 2.4))
+    let v_block = block.signed_volume()
+    let cyl = DynamicMesh.new()
+    cyl.append_cylinder(pe_math.DVec3.zero(), 0.6, 2.0, 24u32)
+    for i in 0u64..cyl.poly_groups.len() { cyl.poly_groups[i] = 30u32 }
+    let v_cyl_full = cyl.signed_volume()
+
+    let drilled = mesh_boolean(block, cyl, .Subtract)
+    let r_dr = drilled.validate_manifold()
+    assert r_dr.is_watertight
+    assert r_dr.boundary_edge_count == 0u64
+    assert r_dr.non_manifold_edge_count == 0u64
+    assert r_dr.degenerate_triangle_count == 0u64
+    assert r_dr.euler_characteristic == 0i64
+    // Cylinder height 2.0 passes cleanly through block height 1.5 -> removes exact 1.5/2.0 = 0.75 of cylinder volume
+    assert dm_rel_near(r_dr.signed_volume, v_block - v_cyl_full * 0.75, 0.002)
+    let has_cyl_grp = false
+    for i in 0u64..drilled.poly_groups.len() {
+        if drilled.poly_groups[i] == 30u32 { has_cyl_grp = true }
+    }
+    assert has_cyl_grp
+
+    // 4. High-res sphere (>512 distinct planes: 20x28 = 1064 tris, 560 planes) - Box:
+    //    proves balanced O(log N) BSP splitting never truncates even beyond 512 planes!
+    let hi_sph = DynamicMesh.new()
+    hi_sph.append_sphere(pe_math.DVec3.zero(), 1.0, 20u32, 28u32)
+    let v_hi = hi_sph.signed_volume()
+    let hi_sub = mesh_boolean(hi_sph, half_box, .Subtract)
+    let r_hi = hi_sub.validate_manifold()
+    assert r_hi.is_watertight && r_hi.boundary_edge_count == 0u64 && r_hi.non_manifold_edge_count == 0u64
+    assert r_hi.degenerate_triangle_count == 0u64
+    assert dm_rel_near(r_hi.signed_volume, v_hi * 0.5, 0.002)
+}
+
+test "w15_dynamic_mesh_plane_cut_coplanar_l_shaped_step" {
+    let l_solid = make_l_shaped_solid()
+    let r_l = l_solid.validate_manifold()
+    assert r_l.is_watertight && r_l.boundary_edge_count == 0u64 && r_l.non_manifold_edge_count == 0u64
+    assert dm_near(r_l.signed_volume, 3.0, 1.0e-6)
+
+    // Cut 1: Cut along coplanar horizontal step plane y = 1 with normal -Y (keeps upper tower y >= 1).
+    // The right horizontal shelf at y = 1 has outward normal +Y opposing cut normal -Y and MUST be dropped!
+    let keep_upper = l_solid.clone_mesh()
+    keep_upper.plane_cut(pe_math.DVec3.new(0.0, 1.0, 0.0), pe_math.DVec3.new(0.0, -1.0, 0.0), true)
+    let r_up = keep_upper.validate_manifold()
+    assert r_up.is_watertight
+    assert r_up.boundary_edge_count == 0u64
+    assert r_up.non_manifold_edge_count == 0u64
+    assert r_up.degenerate_triangle_count == 0u64
+    assert r_up.euler_characteristic == 2i64
+    assert dm_near(r_up.signed_volume, 1.0, 1.0e-6)
+
+    // Cut 2: Cut along the same coplanar step plane y = 1 with normal +Y (keeps lower slab y <= 1).
+    // The right horizontal shelf at y = 1 faces +Y (same as cut normal) and stitches cleanly to the cap!
+    let keep_lower = l_solid.clone_mesh()
+    keep_lower.plane_cut(pe_math.DVec3.new(0.0, 1.0, 0.0), pe_math.DVec3.unit_y(), true)
+    let r_lo = keep_lower.validate_manifold()
+    assert r_lo.is_watertight
+    assert r_lo.boundary_edge_count == 0u64
+    assert r_lo.non_manifold_edge_count == 0u64
+    assert r_lo.degenerate_triangle_count == 0u64
+    assert r_lo.euler_characteristic == 2i64
+    assert dm_near(r_lo.signed_volume, 2.0, 1.0e-6)
+}
+
+test "w15_dynamic_mesh_bevel_non_convex_l_shape_and_valence_4_plus" {
+    // 1. Standard cube all 12 edges
+    let cube = DynamicMesh.new()
+    cube.append_box(pe_math.DVec3.zero(), pe_math.DVec3.one())
+    let sharp_c = cube.select_sharp_edges(45.0)
+    cube.bevel_edges(sharp_c.view_of(), 0.1)
+    let rc = cube.validate_manifold()
+    assert rc.is_watertight && rc.boundary_edge_count == 0u64 && rc.non_manifold_edge_count == 0u64
+    assert rc.degenerate_triangle_count == 0u64 && rc.euler_characteristic == 2i64
+
+    // 2. Non-convex L-shaped solid (270 deg reflex sectors + concave inner crease!)
+    let l_solid = make_l_shaped_solid()
+    let sharp_l = l_solid.select_sharp_edges(45.0)
+    assert sharp_l.len() >= 18u64
+    l_solid.bevel_edges(sharp_l.view_of(), 0.08)
+    let rl = l_solid.validate_manifold()
+    assert rl.is_watertight
+    assert rl.boundary_edge_count == 0u64
+    assert rl.non_manifold_edge_count == 0u64
+    assert rl.degenerate_triangle_count == 0u64
+    assert rl.euler_characteristic == 2i64
+    assert rl.signed_volume > 2.5 && rl.signed_volume < 3.0
+
+    // 3. 3D Notched cube ([0, 2]^3 - [1, 2]^3): 3-wall inner concave corner + three 270 deg reflex corners
+    let big = DynamicMesh.new()
+    big.append_box(pe_math.DVec3.new(1.0, 1.0, 1.0), pe_math.DVec3.splat(2.0))
+    let notch = DynamicMesh.new()
+    notch.append_box(pe_math.DVec3.new(1.5, 1.5, 1.5), pe_math.DVec3.one())
+    let notched = mesh_boolean(big, notch, .Subtract)
+    let sharp_n = notched.select_sharp_edges(45.0)
+    notched.bevel_edges(sharp_n.view_of(), 0.08)
+    let rn = notched.validate_manifold()
+    assert rn.is_watertight
+    assert rn.boundary_edge_count == 0u64
+    assert rn.non_manifold_edge_count == 0u64
+    assert rn.degenerate_triangle_count == 0u64
+    assert rn.euler_characteristic == 2i64
+    assert rn.signed_volume > 6.0 && rn.signed_volume < 7.0
+
+    // 4. Valence-4 and Valence-6 pyramids (4-sector & 6-sector apex corner caps)
+    let pyr4 = DynamicMesh.new()
+    pyr4.append_cone(pe_math.DVec3.zero(), 1.0, 1.8, 4u32)
+    let sharp_p4 = pyr4.select_sharp_edges(30.0)
+    pyr4.bevel_edges(sharp_p4.view_of(), 0.08)
+    let rp4 = pyr4.validate_manifold()
+    assert rp4.is_watertight && rp4.boundary_edge_count == 0u64 && rp4.non_manifold_edge_count == 0u64
+    assert rp4.degenerate_triangle_count == 0u64 && rp4.euler_characteristic == 2i64
+
+    let pyr6 = DynamicMesh.new()
+    pyr6.append_cone(pe_math.DVec3.zero(), 1.0, 1.8, 6u32)
+    let sharp_p6 = pyr6.select_sharp_edges(30.0)
+    pyr6.bevel_edges(sharp_p6.view_of(), 0.06)
+    let rp6 = pyr6.validate_manifold()
+    assert rp6.is_watertight && rp6.boundary_edge_count == 0u64 && rp6.non_manifold_edge_count == 0u64
+    assert rp6.degenerate_triangle_count == 0u64 && rp6.euler_characteristic == 2i64
+
+    // 5. Non-convex dart/arrowhead pyramid: strictly CONCAVE valence-4 apex corner cap!
+    let dart = make_concave_dart_pyramid()
+    let rd0 = dart.validate_manifold()
+    assert rd0.is_watertight && rd0.signed_volume > 0.0
+    let sharp_d = dart.select_sharp_edges(30.0)
+    dart.bevel_edges(sharp_d.view_of(), 0.06)
+    let rd = dart.validate_manifold()
+    assert rd.is_watertight
+    assert rd.boundary_edge_count == 0u64
+    assert rd.non_manifold_edge_count == 0u64
+    assert rd.degenerate_triangle_count == 0u64
+    assert rd.euler_characteristic == 2i64
+    assert rd.signed_volume > 0.0 && rd.signed_volume < rd0.signed_volume
+}

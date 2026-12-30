@@ -23,7 +23,7 @@
 ///    `RestirGiGpuResources`, `RestirPtPipelines`, `RestirPtGpuResources`) with zero-leak `leave()`.
 ///
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
-namespace pe_render
+namespace pe_ray_tracing
 
 // ---------------------------------------------------------------------------
 // Constants & Flag Bits (1:1 Byte-Locked to `WGSL_RESTIR_GI` & `WGSL_RESTIR_PT`)
@@ -65,9 +65,6 @@ pub const PT_RFLAG_USED_RECONNECTION: u32   = 2u32
 pub const PT_RFLAG_USED_RANDOM_REPLAY: u32  = 4u32
 pub const PT_RFLAG_JACOBIAN_CLAMPED: u32    = 8u32
 
-pub const GIPT_TRI_TWO_SIDED: u32           = 1u32
-pub const GIPT_BVH_LEAF_BIT: u32            = 0x8000_0000u32
-
 // ---------------------------------------------------------------------------
 // GPU Structs (ALL <= 96 B < 104 B, 100% Byte-Locked to WGSL)
 // ---------------------------------------------------------------------------
@@ -91,47 +88,6 @@ pub struct GiPtParamsGpu {
     pub sun_dir_intensity: simd<f32, 4>
     /// x = normal_dot_min, y = plane_dist_max, z = jacobian_max, w = d_min
     pub thresholds: simd<f32, 4>
-}
-
-/// 64-byte `std430` triangle record for BVH ray tracing (`v0`, `e1 = v1 - v0`, `e2 = v2 - v0`, unit `n`).
-@repr(C, nopad)
-@align(16)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct GiPtTriangleGpu {
-    /// xyz = v0, w = bitcast<f32>(mat_id)
-    pub v0_mat: simd<f32, 4>
-    /// xyz = e1 (v1 - v0), w = area
-    pub e1_area: simd<f32, 4>
-    /// xyz = e2 (v2 - v0), w = 0.0
-    pub e2_pad: simd<f32, 4>
-    /// xyz = unit geometric normal, w = bitcast<f32>(tri_flags)
-    pub n_flags: simd<f32, 4>
-}
-
-/// 32-byte `std430` material record (diffuse/specular + HDR emission).
-@repr(C, nopad)
-@align(16)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct GiPtMaterialGpu {
-    /// rgb = albedo, w = perceptual roughness [0.04, 1.0] (< 0.2 = specular/delta, >= 0.2 = rough)
-    pub albedo_rough: simd<f32, 4>
-    /// rgb = emissive HDR radiance, w = metallic [0.0, 1.0]
-    pub emissive_metal: simd<f32, 4>
-}
-
-/// 32-byte `std430` triangle BVH node (`bmin_left.w` = left or first_tri, `bmax_right.w` = right or LEAF_BIT|count).
-@repr(C, nopad)
-@align(16)
-@pod
-@gpu_layout(std430)
-@derive(abi.C, abi.Wgsl)
-pub struct GiPtBvhNodeGpu {
-    pub bmin_left: simd<f32, 4>
-    pub bmax_right: simd<f32, 4>
 }
 
 /// 64-byte `std430` G-buffer visible surface pixel record.
@@ -2581,28 +2537,6 @@ pub fn PtReservoirGpu.empty() -> PtReservoirGpu {
     }
 }
 
-pub fn GiPtMaterialGpu.new(albedo: pe_math.Vec3, roughness: f32, emissive: pe_math.Vec3, metallic: f32) -> GiPtMaterialGpu {
-    GiPtMaterialGpu {
-        albedo_rough: f32x4(albedo.x, albedo.y, albedo.z, pe_math.f32_clamp(roughness, 0.04f32, 1.0f32))
-        emissive_metal: f32x4(emissive.x, emissive.y, emissive.z, pe_math.f32_clamp(metallic, 0.0f32, 1.0f32))
-    }
-}
-
-pub fn GiPtTriangleGpu.new(v0: pe_math.Vec3, v1: pe_math.Vec3, v2: pe_math.Vec3, mat_id: u32, two_sided: bool) -> GiPtTriangleGpu {
-    let e1 = v1.sub(v0)
-    let e2 = v2.sub(v0)
-    let cr = e1.cross(e2)
-    let len = cr.length()
-    let n = if len > 1.0e-8f32 { cr.scale(1.0f32 / len) } else { pe_math.Vec3.unit_y() }
-    let flags = if two_sided { GIPT_TRI_TWO_SIDED } else { 0u32 }
-    GiPtTriangleGpu {
-        v0_mat: f32x4(v0.x, v0.y, v0.z, std.f32.from_bits(mat_id))
-        e1_area: f32x4(e1.x, e1.y, e1.z, 0.5f32 * len)
-        e2_pad: f32x4(e2.x, e2.y, e2.z, 0.0f32)
-        n_flags: f32x4(n.x, n.y, n.z, std.f32.from_bits(flags))
-    }
-}
-
 pub fn GiPtSurfaceGpu.new(
     pos: pe_math.Vec3,
     depth: f32,
@@ -2662,118 +2596,11 @@ pub fn gipt_make_params(
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Triangle BVH & Cornell-Box Indirect-Lighting Scene Builder
+// Cornell-Box Indirect-Lighting Scene Builder (`pe_render.GiPtBvh`)
 // ---------------------------------------------------------------------------
 
-/// Built triangle BVH ready for both GPU upload and 1:1 CPU reference tracing.
-pub struct GiPtBvh {
-    pub tris: Vec<GiPtTriangleGpu>
-    pub nodes: Vec<GiPtBvhNodeGpu>
-    pub materials: Vec<GiPtMaterialGpu>
-}
-
-priv fn gipt_tri_bounds(t: GiPtTriangleGpu) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec3) {
-    let v0a = gipt_f4(t.v0_mat)
-    let e1a = gipt_f4(t.e1_area)
-    let e2a = gipt_f4(t.e2_pad)
-    let v0 = pe_math.vec3(v0a[0u64], v0a[1u64], v0a[2u64])
-    let v1 = v0.add(pe_math.vec3(e1a[0u64], e1a[1u64], e1a[2u64]))
-    let v2 = v0.add(pe_math.vec3(e2a[0u64], e2a[1u64], e2a[2u64]))
-    let bmin = pe_math.vec3(
-        pe_math.f32_min(v0.x, pe_math.f32_min(v1.x, v2.x)),
-        pe_math.f32_min(v0.y, pe_math.f32_min(v1.y, v2.y)),
-        pe_math.f32_min(v0.z, pe_math.f32_min(v1.z, v2.z)),
-    )
-    let bmax = pe_math.vec3(
-        pe_math.f32_max(v0.x, pe_math.f32_max(v1.x, v2.x)),
-        pe_math.f32_max(v0.y, pe_math.f32_max(v1.y, v2.y)),
-        pe_math.f32_max(v0.z, pe_math.f32_max(v1.z, v2.z)),
-    )
-    let cent = v0.add(v1).add(v2).scale(1.0f32 / 3.0f32)
-    (bmin, bmax, cent)
-}
-
-priv fn gipt_bvh_build_rec(
-    mut tris: Vec<GiPtTriangleGpu>,
-    mut nodes: Vec<GiPtBvhNodeGpu>,
-    start: u64,
-    end: u64,
-) -> u32 {
-    let my_idx = nodes.len().to_u32()
-    nodes.push(GiPtBvhNodeGpu {
-        bmin_left: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-        bmax_right: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-    })
-
-    let bmin = pe_math.vec3(1.0e30f32, 1.0e30f32, 1.0e30f32)
-    let bmax = pe_math.vec3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
-    let cmin = pe_math.vec3(1.0e30f32, 1.0e30f32, 1.0e30f32)
-    let cmax = pe_math.vec3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
-    for i in start..end {
-        let (mn, mx, ct) = gipt_tri_bounds(tris[i])
-        bmin = pe_math.vec3(pe_math.f32_min(bmin.x, mn.x), pe_math.f32_min(bmin.y, mn.y), pe_math.f32_min(bmin.z, mn.z))
-        bmax = pe_math.vec3(pe_math.f32_max(bmax.x, mx.x), pe_math.f32_max(bmax.y, mx.y), pe_math.f32_max(bmax.z, mx.z))
-        cmin = pe_math.vec3(pe_math.f32_min(cmin.x, ct.x), pe_math.f32_min(cmin.y, ct.y), pe_math.f32_min(cmin.z, ct.z))
-        cmax = pe_math.vec3(pe_math.f32_max(cmax.x, ct.x), pe_math.f32_max(cmax.y, ct.y), pe_math.f32_max(cmax.z, ct.z))
-    }
-    // Slight epsilon pad on degenerate planar AABBs
-    let eps = pe_math.vec3(1.0e-4f32, 1.0e-4f32, 1.0e-4f32)
-    bmin = bmin.sub(eps)
-    bmax = bmax.add(eps)
-
-    let count = end - start
-    if count <= 2u64 {
-        nodes[my_idx.to_u64()] = GiPtBvhNodeGpu {
-            bmin_left: f32x4(bmin.x, bmin.y, bmin.z, std.f32.from_bits(start.to_u32()))
-            bmax_right: f32x4(bmax.x, bmax.y, bmax.z, std.f32.from_bits(GIPT_BVH_LEAF_BIT | count.to_u32()))
-        }
-        return my_idx
-    }
-
-    let ext = cmax.sub(cmin)
-    let axis = if ext.x >= ext.y && ext.x >= ext.z { 0u32 } else if ext.y >= ext.z { 1u32 } else { 2u32 }
-    let split = if axis == 0u32 { 0.5f32 * (cmin.x + cmax.x) } else if axis == 1u32 { 0.5f32 * (cmin.y + cmax.y) } else { 0.5f32 * (cmin.z + cmax.z) }
-
-    // In-place partition around centroid midpoint
-    let mid = start
-    for i in start..end {
-        let (_, _, ct) = gipt_tri_bounds(tris[i])
-        let coord = if axis == 0u32 { ct.x } else if axis == 1u32 { ct.y } else { ct.z }
-        if coord < split {
-            let tmp = tris[mid]
-            tris[mid] = tris[i]
-            tris[i] = tmp
-            mid += 1u64
-        }
-    }
-    if mid == start || mid == end {
-        mid = start + (count / 2u64)
-    }
-
-    let lc = gipt_bvh_build_rec(mut tris, mut nodes, start, mid)
-    let rc = gipt_bvh_build_rec(mut tris, mut nodes, mid, end)
-    nodes[my_idx.to_u64()] = GiPtBvhNodeGpu {
-        bmin_left: f32x4(bmin.x, bmin.y, bmin.z, std.f32.from_bits(lc))
-        bmax_right: f32x4(bmax.x, bmax.y, bmax.z, std.f32.from_bits(rc))
-    }
-    my_idx
-}
-
-/// Builds a compact deterministic binary triangle BVH.
-pub fn GiPtBvh.build(tris_in: [GiPtTriangleGpu], materials_in: [GiPtMaterialGpu]) -> GiPtBvh {
-    let tris = Vec.with_capacity<GiPtTriangleGpu>(tris_in.len())
-    for i in 0u64..tris_in.len() { tris.push(tris_in[i]) }
-    let materials = Vec.with_capacity<GiPtMaterialGpu>(materials_in.len())
-    for i in 0u64..materials_in.len() { materials.push(materials_in[i]) }
-    let nodes = Vec.with_capacity<GiPtBvhNodeGpu>(std.num.max<u64>(tris.len() * 2u64, 2u64))
-    if !tris.is_empty() {
-        let _ = gipt_bvh_build_rec(mut tris, mut nodes, 0u64, tris.len())
-    }
-    GiPtBvh { tris: move tris, nodes: move nodes, materials: move materials }
-}
-
 priv fn gipt_push_quad(
-    mut tris: Vec<GiPtTriangleGpu>,
+    mut tris: Vec<pe_render.GiPtTriangleGpu>,
     v0: pe_math.Vec3,
     v1: pe_math.Vec3,
     v2: pe_math.Vec3,
@@ -2781,14 +2608,14 @@ priv fn gipt_push_quad(
     mat_id: u32,
     two_sided: bool,
 ) {
-    tris.push(GiPtTriangleGpu.new(v0, v1, v2, mat_id, two_sided))
-    tris.push(GiPtTriangleGpu.new(v0, v2, v3, mat_id, two_sided))
+    tris.push(pe_render.GiPtTriangleGpu.new(v0, v1, v2, mat_id, two_sided))
+    tris.push(pe_render.GiPtTriangleGpu.new(v0, v2, v3, mat_id, two_sided))
 }
 
 /// Complete Cornell-box-style indirect-lighting test scene with occluding divider wall (`x = 0`),
 /// bright emissive ceiling + side bounce card in the left chamber (`x < 0`), and shadowed right chamber (`x > 0`).
 pub struct GiPtCornellScene {
-    pub bvh: GiPtBvh
+    pub bvh: pe_render.GiPtBvh
     pub gbuf: Vec<GiPtSurfaceGpu>
     pub width: u32
     pub height: u32
@@ -2810,22 +2637,22 @@ pub fn restir_gi_pt_build_cornell_scene(
     height: u32,
     include_specular_strip: bool = false,
 ) -> GiPtCornellScene {
-    let mats: [GiPtMaterialGpu; 6] = [
+    let mats: [pe_render.GiPtMaterialGpu; 6] = [
         // 0: Matte diffuse floor
-        GiPtMaterialGpu.new(pe_math.vec3(0.78f32, 0.76f32, 0.74f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.78f32, 0.76f32, 0.74f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
         // 1: Neutral matte wall / ceiling
-        GiPtMaterialGpu.new(pe_math.vec3(0.72f32, 0.72f32, 0.72f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.72f32, 0.72f32, 0.72f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
         // 2: Bright warm emissive side bounce card (high HDR indirect bounce)
-        GiPtMaterialGpu.new(pe_math.vec3(0.85f32, 0.55f32, 0.35f32), 0.85f32, pe_math.vec3(20.0f32, 14.0f32, 8.0f32), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.85f32, 0.55f32, 0.35f32), 0.85f32, pe_math.vec3(20.0f32, 14.0f32, 8.0f32), 0.0f32),
         // 3: Bright emissive ceiling bounce panel
-        GiPtMaterialGpu.new(pe_math.vec3(0.95f32, 0.92f32, 0.88f32), 0.85f32, pe_math.vec3(24.0f32, 20.0f32, 15.0f32), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.95f32, 0.92f32, 0.88f32), 0.85f32, pe_math.vec3(24.0f32, 20.0f32, 15.0f32), 0.0f32),
         // 4: Occluding divider wall at x = 0 (dark matte slate, zero emission)
-        GiPtMaterialGpu.new(pe_math.vec3(0.18f32, 0.20f32, 0.22f32), 0.90f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.18f32, 0.20f32, 0.22f32), 0.90f32, pe_math.Vec3.zero(), 0.0f32),
         // 5: Warm red Cornell back wall (multi-bounce color bleed!)
-        GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.24f32, 0.16f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.24f32, 0.16f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
     ]
 
-    let tris = Vec.with_capacity<GiPtTriangleGpu>(32u64)
+    let tris = Vec.with_capacity<pe_render.GiPtTriangleGpu>(32u64)
     // Outer room enclosure: x in [-2, 2], y in [0, 3], z in [-2, 2]
     // Floor (y = 0, normal +Y)
     gipt_push_quad(mut tris, pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(-2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 0.0f32, -2.0f32), 0u32, false)
@@ -2850,7 +2677,7 @@ pub fn restir_gi_pt_build_cornell_scene(
     // Bright emissive ceiling bounce panel in left chamber (y = 2.98, x in [-1.55, -0.45], z in [-0.55, 0.55], normal -Y)
     gipt_push_quad(mut tris, pe_math.vec3(-1.55f32, 2.98f32, -0.55f32), pe_math.vec3(-0.45f32, 2.98f32, -0.55f32), pe_math.vec3(-0.45f32, 2.98f32, 0.55f32), pe_math.vec3(-1.55f32, 2.98f32, 0.55f32), 3u32, false)
 
-    let bvh = GiPtBvh.build(tris.view_of(), mats)
+    let bvh = pe_render.GiPtBvh.build(tris.view_of(), mats)
 
     // G-buffer grid viewing the floor across BOTH chambers (left half x < 0 lit, right half x > 0 shadowed!)
     let eye = pe_math.vec3(0.0f32, 2.4f32, 1.85f32)
@@ -2928,7 +2755,7 @@ priv fn gipt_safe_inv_cpu(rd: pe_math.Vec3) -> pe_math.Vec3 {
 }
 
 @deterministic
-priv fn gipt_trace_closest_cpu(bvh: view GiPtBvh, ro: pe_math.Vec3, rd: pe_math.Vec3, t_min: f32, t_max_in: f32) -> GiPtCpuHit {
+priv fn gipt_trace_closest_cpu(bvh: view pe_render.GiPtBvh, ro: pe_math.Vec3, rd: pe_math.Vec3, t_min: f32, t_max_in: f32) -> GiPtCpuHit {
     let out = GiPtCpuHit { hit: false, t: t_max_in, pos: pe_math.Vec3.zero(), norm: pe_math.Vec3.unit_y(), mat_id: 0u32 }
     let node_cnt = bvh.nodes.len()
     if node_cnt == 0u64 { return out }
@@ -2945,7 +2772,7 @@ priv fn gipt_trace_closest_cpu(bvh: view GiPtBvh, ro: pe_math.Vec3, rd: pe_math.
         if gipt_ray_aabb_cpu(ro, inv_rd, pe_math.vec3(bma[0u64], bma[1u64], bma[2u64]), pe_math.vec3(bxa[0u64], bxa[1u64], bxa[2u64]), out.t) < 0.0f32 { continue }
         let left_w = std.f32.to_bits(bma[3u64])
         let right_w = std.f32.to_bits(bxa[3u64])
-        if (right_w & GIPT_BVH_LEAF_BIT) != 0u32 {
+        if (right_w & pe_render.GIPT_BVH_LEAF_BIT) != 0u32 {
             let cnt = (right_w & 0x7fff_ffffu32).to_u64()
             let first = left_w.to_u64()
             for ti in 0u64..cnt {
@@ -2971,7 +2798,7 @@ priv fn gipt_trace_closest_cpu(bvh: view GiPtBvh, ro: pe_math.Vec3, rd: pe_math.
                 if t_hit > t_min && t_hit < out.t {
                     let t_flags = std.f32.to_bits(na[3u64])
                     let n_hit = pe_math.vec3(na[0u64], na[1u64], na[2u64])
-                    if n_hit.dot(rd) > 0.0f32 && (t_flags & GIPT_TRI_TWO_SIDED) != 0u32 {
+                    if n_hit.dot(rd) > 0.0f32 && (t_flags & pe_render.GIPT_TRI_TWO_SIDED) != 0u32 {
                         n_hit = n_hit.scale(-1.0f32)
                     }
                     out.hit = true
@@ -2990,7 +2817,7 @@ priv fn gipt_trace_closest_cpu(bvh: view GiPtBvh, ro: pe_math.Vec3, rd: pe_math.
 }
 
 @deterministic
-priv fn gipt_trace_occluded_cpu(bvh: view GiPtBvh, p_from: pe_math.Vec3, n_from: pe_math.Vec3, p_to: pe_math.Vec3) -> bool {
+priv fn gipt_trace_occluded_cpu(bvh: view pe_render.GiPtBvh, p_from: pe_math.Vec3, n_from: pe_math.Vec3, p_to: pe_math.Vec3) -> bool {
     let seg = p_to.sub(p_from)
     let dist = seg.length()
     if dist <= 3.0e-3f32 { return false }
@@ -3012,7 +2839,7 @@ priv fn gipt_trace_occluded_cpu(bvh: view GiPtBvh, p_from: pe_math.Vec3, n_from:
         if gipt_ray_aabb_cpu(ro, inv_rd, pe_math.vec3(bma[0u64], bma[1u64], bma[2u64]), pe_math.vec3(bxa[0u64], bxa[1u64], bxa[2u64]), t_limit) < 0.0f32 { continue }
         let left_w = std.f32.to_bits(bma[3u64])
         let right_w = std.f32.to_bits(bxa[3u64])
-        if (right_w & GIPT_BVH_LEAF_BIT) != 0u32 {
+        if (right_w & pe_render.GIPT_BVH_LEAF_BIT) != 0u32 {
             let cnt = (right_w & 0x7fff_ffffu32).to_u64()
             let first = left_w.to_u64()
             for ti in 0u64..cnt {
@@ -3150,7 +2977,7 @@ priv fn gipt_sample_bsdf_cpu(
 }
 
 @deterministic
-priv fn gi_shade_hit_cpu(bvh: view GiPtBvh, hit: GiPtCpuHit, max_bounces: u32, sun_dir: pe_math.Vec3, sun_i: f32, mut rng: u32) -> pe_math.Vec3 {
+priv fn gi_shade_hit_cpu(bvh: view pe_render.GiPtBvh, hit: GiPtCpuHit, max_bounces: u32, sun_dir: pe_math.Vec3, sun_i: f32, mut rng: u32) -> pe_math.Vec3 {
     let mat_idx = std.num.min<u64>(hit.mat_id.to_u64(), bvh.materials.len() - 1u64)
     let mat = bvh.materials[mat_idx]
     let ma = gipt_f4(mat.albedo_rough)
@@ -3273,7 +3100,7 @@ pub fn RestirGiCpu.new(width: u32, height: u32, cfg: RestirGiPtConfig) -> Restir
 @deterministic
 pub fn RestirGiCpu.step_frame(
     mut s: RestirGiCpu,
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     gbuf: [GiPtSurfaceGpu],
     eye: pe_math.Vec3,
     sun_dir: pe_math.Vec3,
@@ -3567,7 +3394,7 @@ pub fn RestirGiCpu.step_frame(
 /// Multi-SPP unbiased Monte Carlo ground-truth reference for ReSTIR GI on CPU.
 @deterministic
 pub fn restir_gi_reference_cpu(
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     gbuf: [GiPtSurfaceGpu],
     width: u32,
     height: u32,
@@ -3627,7 +3454,7 @@ priv struct PtCpuShift {
 
 @deterministic
 priv fn pt_trace_canonical_cpu(
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     surf: GiPtSurfaceGpu,
     eye: pe_math.Vec3,
     sun_dir: pe_math.Vec3,
@@ -3738,7 +3565,7 @@ priv fn pt_trace_canonical_cpu(
 
 @deterministic
 priv fn pt_eval_own_radiance_cpu(
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     surf: GiPtSurfaceGpu,
     v: PtPathVertexGpu,
     eye: pe_math.Vec3,
@@ -3775,7 +3602,7 @@ priv fn pt_eval_own_radiance_cpu(
 /// Exact CPU mirror of WGSL `restir_pt_shift` (Hybrid Reconnection Shift + Random Replay Shift).
 @deterministic
 priv fn restir_pt_shift_cpu(
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     src_v: PtPathVertexGpu,
     dst_surf: GiPtSurfaceGpu,
     eye: pe_math.Vec3,
@@ -3923,7 +3750,7 @@ pub fn RestirPtCpu.new(width: u32, height: u32, cfg: RestirGiPtConfig) -> Restir
 @deterministic
 pub fn RestirPtCpu.step_frame(
     mut s: RestirPtCpu,
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     gbuf: [GiPtSurfaceGpu],
     eye: pe_math.Vec3,
     sun_dir: pe_math.Vec3,
@@ -4156,7 +3983,7 @@ pub fn RestirPtCpu.step_frame(
 /// Multi-SPP unbiased path-traced ground-truth reference for ReSTIR PT on CPU.
 @deterministic
 pub fn restir_pt_reference_cpu(
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
     gbuf: [GiPtSurfaceGpu],
     width: u32,
     height: u32,
@@ -4211,7 +4038,7 @@ pub fn RestirGiPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirGiPipelines f
     }
 }
 
-pub fn RestirGiPipelines.leave(p: RestirGiPipelines, mut k: Keeper) {
+pub fn RestirGiPipelines.leave(p: RestirGiPipelines, mut k: pe_render.Keeper) {
     k.let_go([p.module.lease, p.initial.lease, p.temporal.lease, p.spatial.lease, p.reference.lease])
 }
 
@@ -4245,14 +4072,14 @@ pub struct RestirGiGpuResources {
 }
 
 pub fn RestirGiGpuResources.new(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirGiPipelines,
     width: u32,
     height: u32,
     max_tris: u32,
     max_nodes: u32,
     max_mats: u32,
-) -> RestirGiGpuResources fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RestirGiGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let px = (w * h).to_u64()
@@ -4261,9 +4088,9 @@ pub fn RestirGiGpuResources.new(
     let m_cap = std.num.max<u32>(max_mats, 1u32)
 
     let params_buf = k.buffer(.Rest, "restir_gi params", std.GpuLayout.gpu_size<GiPtParamsGpu>(), gpu.BUF_UNIFORM)?
-    let tris_buf = k.buffer(.Rest, "restir_gi tris", t_cap.to_u64() * std.GpuLayout.gpu_size<GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
-    let bvh_buf = k.buffer(.Rest, "restir_gi bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
-    let mats_buf = k.buffer(.Rest, "restir_gi mats", m_cap.to_u64() * std.GpuLayout.gpu_size<GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
+    let tris_buf = k.buffer(.Rest, "restir_gi tris", t_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir_gi bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
+    let mats_buf = k.buffer(.Rest, "restir_gi mats", m_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
     let gbuf_a = k.buffer(.Rest, "restir_gi gbuf a", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
     let gbuf_b = k.buffer(.Rest, "restir_gi gbuf b", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
     let res_a = k.buffer(.Rest, "restir_gi res a", px * std.GpuLayout.gpu_size<GiReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
@@ -4321,7 +4148,7 @@ pub fn RestirGiGpuResources.new(
 /// for ReSTIR GI rays (falling back to software BVH2 `res.bvh_buf` when `.None`).
 pub fn RestirGiGpuResources.bind_hwrt_tlas(
     mut res: RestirGiGpuResources,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirGiPipelines,
     tlas: Option<pe_gpu_abi.Tlas>,
 ) fails { pe_gpu_abi.AbiError } {
@@ -4374,18 +4201,18 @@ pub fn RestirGiGpuResources.bind_hwrt_tlas(
 pub fn RestirGiGpuResources.upload_scene(
     res: view RestirGiGpuResources,
     mut d: pe_gpu_abi.GpuDevice,
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
 ) fails { pe_gpu_abi.AbiError } {
     if !bvh.tris.is_empty() {
-        let tb = std.pod.slice_to_bytes<GiPtTriangleGpu>(bvh.tris.view_of())
+        let tb = std.pod.slice_to_bytes<pe_render.GiPtTriangleGpu>(bvh.tris.view_of())
         d.queue_write_buffer(res.tris_buf, 0u32, tb.view_of())?
     }
     if !bvh.nodes.is_empty() {
-        let nb = std.pod.slice_to_bytes<GiPtBvhNodeGpu>(bvh.nodes.view_of())
+        let nb = std.pod.slice_to_bytes<pe_render.GiPtBvhNodeGpu>(bvh.nodes.view_of())
         d.queue_write_buffer(res.bvh_buf, 0u32, nb.view_of())?
     }
     if !bvh.materials.is_empty() {
-        let mb = std.pod.slice_to_bytes<GiPtMaterialGpu>(bvh.materials.view_of())
+        let mb = std.pod.slice_to_bytes<pe_render.GiPtMaterialGpu>(bvh.materials.view_of())
         d.queue_write_buffer(res.mats_buf, 0u32, mb.view_of())?
     }
 }
@@ -4471,7 +4298,7 @@ pub fn RestirGiGpuResources.record_reference(
 }
 
 /// Releases EVERY GPU buffer and bind group cleanly with 0 leaked leases.
-pub fn RestirGiGpuResources.leave(res: RestirGiGpuResources, mut k: Keeper) {
+pub fn RestirGiGpuResources.leave(res: RestirGiGpuResources, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, res.params_buf)
     k.release_buffer(.Rest, res.tris_buf)
     k.release_buffer(.Rest, res.bvh_buf)
@@ -4515,7 +4342,7 @@ pub fn RestirPtPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> RestirPtPipelines f
     }
 }
 
-pub fn RestirPtPipelines.leave(p: RestirPtPipelines, mut k: Keeper) {
+pub fn RestirPtPipelines.leave(p: RestirPtPipelines, mut k: pe_render.Keeper) {
     k.let_go([p.module.lease, p.initial.lease, p.temporal.lease, p.spatial.lease, p.reference.lease])
 }
 
@@ -4549,14 +4376,14 @@ pub struct RestirPtGpuResources {
 }
 
 pub fn RestirPtGpuResources.new(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirPtPipelines,
     width: u32,
     height: u32,
     max_tris: u32,
     max_nodes: u32,
     max_mats: u32,
-) -> RestirPtGpuResources fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RestirPtGpuResources fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let px = (w * h).to_u64()
@@ -4565,9 +4392,9 @@ pub fn RestirPtGpuResources.new(
     let m_cap = std.num.max<u32>(max_mats, 1u32)
 
     let params_buf = k.buffer(.Rest, "restir_pt params", std.GpuLayout.gpu_size<GiPtParamsGpu>(), gpu.BUF_UNIFORM)?
-    let tris_buf = k.buffer(.Rest, "restir_pt tris", t_cap.to_u64() * std.GpuLayout.gpu_size<GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
-    let bvh_buf = k.buffer(.Rest, "restir_pt bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
-    let mats_buf = k.buffer(.Rest, "restir_pt mats", m_cap.to_u64() * std.GpuLayout.gpu_size<GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
+    let tris_buf = k.buffer(.Rest, "restir_pt tris", t_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtTriangleGpu>(), gpu.BUF_STORAGE)?
+    let bvh_buf = k.buffer(.Rest, "restir_pt bvh", n_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtBvhNodeGpu>(), gpu.BUF_STORAGE)?
+    let mats_buf = k.buffer(.Rest, "restir_pt mats", m_cap.to_u64() * std.GpuLayout.gpu_size<pe_render.GiPtMaterialGpu>(), gpu.BUF_STORAGE)?
     let gbuf_a = k.buffer(.Rest, "restir_pt gbuf a", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
     let gbuf_b = k.buffer(.Rest, "restir_pt gbuf b", px * std.GpuLayout.gpu_size<GiPtSurfaceGpu>(), gpu.BUF_STORAGE)?
     let res_a = k.buffer(.Rest, "restir_pt res a", px * std.GpuLayout.gpu_size<PtReservoirGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
@@ -4627,7 +4454,7 @@ pub fn RestirPtGpuResources.new(
 /// for ReSTIR PT path tracing & reconnection rays (falling back to software BVH2 when `.None`).
 pub fn RestirPtGpuResources.bind_hwrt_tlas(
     mut res: RestirPtGpuResources,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     pipes: view RestirPtPipelines,
     tlas: Option<pe_gpu_abi.Tlas>,
 ) fails { pe_gpu_abi.AbiError } {
@@ -4689,18 +4516,18 @@ pub fn RestirPtGpuResources.bind_hwrt_tlas(
 pub fn RestirPtGpuResources.upload_scene(
     res: view RestirPtGpuResources,
     mut d: pe_gpu_abi.GpuDevice,
-    bvh: view GiPtBvh,
+    bvh: view pe_render.GiPtBvh,
 ) fails { pe_gpu_abi.AbiError } {
     if !bvh.tris.is_empty() {
-        let tb = std.pod.slice_to_bytes<GiPtTriangleGpu>(bvh.tris.view_of())
+        let tb = std.pod.slice_to_bytes<pe_render.GiPtTriangleGpu>(bvh.tris.view_of())
         d.queue_write_buffer(res.tris_buf, 0u32, tb.view_of())?
     }
     if !bvh.nodes.is_empty() {
-        let nb = std.pod.slice_to_bytes<GiPtBvhNodeGpu>(bvh.nodes.view_of())
+        let nb = std.pod.slice_to_bytes<pe_render.GiPtBvhNodeGpu>(bvh.nodes.view_of())
         d.queue_write_buffer(res.bvh_buf, 0u32, nb.view_of())?
     }
     if !bvh.materials.is_empty() {
-        let mb = std.pod.slice_to_bytes<GiPtMaterialGpu>(bvh.materials.view_of())
+        let mb = std.pod.slice_to_bytes<pe_render.GiPtMaterialGpu>(bvh.materials.view_of())
         d.queue_write_buffer(res.mats_buf, 0u32, mb.view_of())?
     }
 }
@@ -4769,7 +4596,7 @@ pub fn RestirPtGpuResources.record_reference(
 }
 
 /// Releases EVERY GPU buffer and bind group cleanly with 0 leaked leases.
-pub fn RestirPtGpuResources.leave(res: RestirPtGpuResources, mut k: Keeper) {
+pub fn RestirPtGpuResources.leave(res: RestirPtGpuResources, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, res.params_buf)
     k.release_buffer(.Rest, res.tris_buf)
     k.release_buffer(.Rest, res.bvh_buf)
@@ -4804,7 +4631,7 @@ pub fn RestirPtGpuResources.leave(res: RestirPtGpuResources, mut k: Keeper) {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct GiPtGbufInfoGpu {
-    pub inv_clip: Mat4Gpu
+    pub inv_clip: pe_render.Mat4Gpu
     pub dims_flags: simd<u32, 4> // x=w, y=h, z=normal_mode, w=use_indirect
     pub eye_near: simd<f32, 4>   // xyz=eye, w=near
 }
@@ -4815,7 +4642,7 @@ pub struct GiPtGbufInfoGpu {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct GiPtPrevClipGpu {
-    pub prev_clip: Mat4Gpu
+    pub prev_clip: pe_render.Mat4Gpu
 }
 
 @repr(C, nopad)
@@ -6273,17 +6100,17 @@ fn gipt_nrc_inject(@builtin(global_invocation_id) gid: vec3u) {
 
 /// Returns the inline WGSL source for the ReSTIR GI/PT -> NRC training suffix collector.
 pub fn gipt_nrc_collect_shader_wgsl() -> str {
-    join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_COLLECT_BODY])
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_COLLECT_BODY])
 }
 
 /// Returns the inline WGSL source for the ReSTIR GI -> NRC secondary-bounce query builder.
 pub fn gipt_nrc_query_gi_shader_wgsl() -> str {
-    join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_GI_BODY])
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_GI_BODY])
 }
 
 /// Returns the inline WGSL source for the ReSTIR PT -> NRC secondary-bounce query builder.
 pub fn gipt_nrc_query_pt_shader_wgsl() -> str {
-    join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_PT_BODY])
+    pe_render.join_text([WGSL_GIPT_NRC_COMMON, WGSL_GIPT_NRC_QUERY_PT_BODY])
 }
 
 /// Returns the inline WGSL source for the NRC multi-bounce radiance injector.
@@ -6332,10 +6159,10 @@ priv struct RestirNrcBridgeHook {
 }
 
 priv fn RestirNrcBridgeHook.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     width: u32,
     height: u32,
-) -> RestirNrcBridgeHook fails { KeepError, pe_gpu_abi.AbiError } {
+) -> RestirNrcBridgeHook fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let px = (w * h).to_u64()
@@ -6369,7 +6196,7 @@ priv fn RestirNrcBridgeHook.create(
     }
 }
 
-priv fn RestirNrcBridgeHook.leave(hk: RestirNrcBridgeHook, mut k: Keeper) {
+priv fn RestirNrcBridgeHook.leave(hk: RestirNrcBridgeHook, mut k: pe_render.Keeper) {
     k.release_buffer(.Rest, hk.bridge_u_buf)
     k.release_buffer(.Rest, hk.queries_buf)
     k.release_buffer(.Rest, hk.infer_out_buf)
@@ -6456,7 +6283,7 @@ pub struct RestirGiPtLiveBridge {
     nrc_light_count: u32
 }
 
-pub fn RestirGiPtLiveBridge.create(mut k: Keeper, width: u32, height: u32) -> RestirGiPtLiveBridge fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn RestirGiPtLiveBridge.create(mut k: pe_render.Keeper, width: u32, height: u32) -> RestirGiPtLiveBridge fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
     let px = (w * h).to_u64()
@@ -6522,9 +6349,9 @@ pub fn RestirGiPtLiveBridge.create(mut k: Keeper, width: u32, height: u32) -> Re
 /// inside `RestirGiPtLiveBridge` (0 GPU allocations when not enabled).
 pub fn RestirGiPtLiveBridge.enable_nrc(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     cfg: NrcConfig,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     b.disable_nrc(mut k)
     let stage = NeuralRadianceCacheStage.create(mut k, cfg)?
     let hk = RestirNrcBridgeHook.create(mut k, b.width, b.height)?
@@ -6534,7 +6361,7 @@ pub fn RestirGiPtLiveBridge.enable_nrc(
 }
 
 /// Disables the Neural Radiance Cache and releases all its GPU resources with 0 leaks.
-pub fn RestirGiPtLiveBridge.disable_nrc(mut b: RestirGiPtLiveBridge, mut k: Keeper) {
+pub fn RestirGiPtLiveBridge.disable_nrc(mut b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
     if std.mem.replace(mut b.nrc, Option<NeuralRadianceCacheStage>.None) is .Some(st) {
         st.leave(mut k)
     }
@@ -6560,7 +6387,7 @@ pub fn RestirGiPtLiveBridge.nrc_stats(b: view RestirGiPtLiveBridge) -> Option<Nr
 /// Resets NRC weights + Adam state and triggers quick-adapt warmup (camera teleport / lighting cut).
 pub fn RestirGiPtLiveBridge.reset_nrc(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
 ) fails { pe_gpu_abi.AbiError } {
     if std.mem.replace(mut b.nrc, Option<NeuralRadianceCacheStage>.None) is .Some(st_in) {
         let st = move st_in
@@ -6613,9 +6440,9 @@ pub fn RestirGiPtLiveBridge.bind_nrc_lights_buf(
 /// Uploads `[RestirLight]` analytical scene lamps for NRC suffix training (`nb_shade_direct`).
 pub fn RestirGiPtLiveBridge.update_nrc_lights(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     lights: [RestirLight],
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     b.nrc_ext_lights_buf = .None
     let n = std.num.min<u64>(lights.len(), 4096u64)
     b.nrc_light_count = n.to_u32()
@@ -6652,9 +6479,9 @@ pub fn RestirGiPtLiveBridge.update_nrc_lights(
 /// Converts & uploads `Picture.lamps` (`[art.RadianceLight]`) directly for NRC suffix training!
 pub fn RestirGiPtLiveBridge.update_nrc_lamps(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     rows: [art.RadianceLight],
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let converted = Vec.with_capacity<RestirLight>(rows.len())
     for i in 0u64..rows.len() {
         let rl = rows[i]
@@ -6666,7 +6493,7 @@ pub fn RestirGiPtLiveBridge.update_nrc_lamps(
 
 priv fn RestirGiPtLiveBridge.encode_nrc_step_common(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     params_buf: pe_gpu_abi.Buffer,
     tris_buf: pe_gpu_abi.Buffer,
@@ -6862,7 +6689,7 @@ priv fn RestirGiPtLiveBridge.encode_nrc_step_common(
 /// query & injection for `RestirGiGpuResources` cleanly before SVGF denoising.
 pub fn RestirGiPtLiveBridge.encode_nrc_gi_step(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     gi_res: view RestirGiGpuResources,
     slot: u32,
@@ -6879,7 +6706,7 @@ pub fn RestirGiPtLiveBridge.encode_nrc_gi_step(
 /// query & injection for `RestirPtGpuResources` cleanly before SVGF denoising.
 pub fn RestirGiPtLiveBridge.encode_nrc_pt_step(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     pt_res: view RestirPtGpuResources,
     slot: u32,
@@ -6894,7 +6721,7 @@ pub fn RestirGiPtLiveBridge.encode_nrc_pt_step(
 
 pub fn RestirGiPtLiveBridge.encode_pack_gbuf_full(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
@@ -6904,8 +6731,8 @@ pub fn RestirGiPtLiveBridge.encode_pack_gbuf_full(
     gbuf_a: pe_gpu_abi.Buffer,
     gbuf_b: pe_gpu_abi.Buffer,
     normal_mode: u32,
-    camera: Lens,
-    prev_camera: Lens,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
     slot: u32,
 ) fails { pe_gpu_abi.AbiError } {
     if b.pack_bg_0 is .None
@@ -6940,11 +6767,11 @@ pub fn RestirGiPtLiveBridge.encode_pack_gbuf_full(
     let sight = camera.sight()
     let prev_sight = prev_camera.sight()
     let info = GiPtGbufInfoGpu {
-        inv_clip: Mat4Gpu.from_mat4(sight.inverse)
+        inv_clip: pe_render.Mat4Gpu.from_mat4(sight.inverse)
         dims_flags: std.simd.u32x4.from_array([b.width, b.height, normal_mode, 1u32])
         eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
     }
-    let pclip = GiPtPrevClipGpu { prev_clip: Mat4Gpu.from_mat4(prev_sight.clip) }
+    let pclip = GiPtPrevClipGpu { prev_clip: pe_render.Mat4Gpu.from_mat4(prev_sight.clip) }
     let ib = std.pod.to_bytes<GiPtGbufInfoGpu>(info)
     let pb = std.pod.to_bytes<GiPtPrevClipGpu>(pclip)
     k.dev.queue_write_buffer(b.gbuf_info_buf, 0u32, ib.view_of())?
@@ -6961,7 +6788,7 @@ pub fn RestirGiPtLiveBridge.encode_pack_gbuf_full(
 
 pub fn RestirGiPtLiveBridge.encode_pack_gbuf(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
@@ -6969,8 +6796,8 @@ pub fn RestirGiPtLiveBridge.encode_pack_gbuf(
     gbuf_a: pe_gpu_abi.Buffer,
     gbuf_b: pe_gpu_abi.Buffer,
     normal_mode: u32,
-    camera: Lens,
-    prev_camera: Lens,
+    camera: pe_render.Lens,
+    prev_camera: pe_render.Lens,
     slot: u32,
 ) fails { pe_gpu_abi.AbiError } {
     b.encode_pack_gbuf_full(
@@ -6987,7 +6814,7 @@ pub struct GiPtResolveOpts {
 
 pub fn RestirGiPtLiveBridge.encode_resolve_tex_svgf(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     radiance_buf_in: pe_gpu_abi.Buffer,
     depth_view: pe_gpu_abi.ImageView,
@@ -7121,7 +6948,7 @@ pub fn RestirGiPtLiveBridge.encode_resolve_tex_svgf(
 
 pub fn RestirGiPtLiveBridge.encode_resolve_tex(
     mut b: RestirGiPtLiveBridge,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     radiance_buf: pe_gpu_abi.Buffer,
     use_svgf: bool,
@@ -7149,7 +6976,7 @@ pub fn RestirGiPtLiveBridge.encode_resolve_tex(
     }
 }
 
-pub fn RestirGiPtLiveBridge.leave(b: RestirGiPtLiveBridge, mut k: Keeper) {
+pub fn RestirGiPtLiveBridge.leave(b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
     if b.nrc is .Some(st) { st.leave(mut k) }
     if b.nrc_hook is .Some(hk) { hk.leave(mut k) }
     k.release(.Rest, b.resolved_tex)
@@ -7189,7 +7016,7 @@ pub fn RestirGiPtLiveBridge.leave(b: RestirGiPtLiveBridge, mut k: Keeper) {
 }
 
 /// Alias matching `pe_render` teardown convention (`give_back` == `leave`).
-pub fn RestirGiPtLiveBridge.give_back(b: RestirGiPtLiveBridge, mut k: Keeper) {
+pub fn RestirGiPtLiveBridge.give_back(b: RestirGiPtLiveBridge, mut k: pe_render.Keeper) {
     b.leave(mut k)
 }
 
@@ -7205,28 +7032,28 @@ test "W13-6: RestirGiPtLiveBridge NRC hook WGSL lints, 0 allocs when disabled, a
     assert qp_src.contains("fn gipt_nrc_build_queries_pt(")
     assert inj_src.contains("fn gipt_nrc_inject(")
 
-    assert count_marks(c_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(c_src).is_empty()
-    assert find_wgsl_unclear_operators(c_src).is_empty()
-    assert find_wgsl_lost_stores(c_src).is_empty()
+    assert pe_render.count_marks(c_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(c_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(c_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(c_src).is_empty()
 
-    assert count_marks(qg_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(qg_src).is_empty()
-    assert find_wgsl_unclear_operators(qg_src).is_empty()
-    assert find_wgsl_lost_stores(qg_src).is_empty()
+    assert pe_render.count_marks(qg_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(qg_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(qg_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(qg_src).is_empty()
 
-    assert count_marks(qp_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(qp_src).is_empty()
-    assert find_wgsl_unclear_operators(qp_src).is_empty()
-    assert find_wgsl_lost_stores(qp_src).is_empty()
+    assert pe_render.count_marks(qp_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(qp_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(qp_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(qp_src).is_empty()
 
-    assert count_marks(inj_src, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(inj_src).is_empty()
-    assert find_wgsl_unclear_operators(inj_src).is_empty()
-    assert find_wgsl_lost_stores(inj_src).is_empty()
+    assert pe_render.count_marks(inj_src, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(inj_src).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(inj_src).is_empty()
+    assert pe_render.find_wgsl_lost_stores(inj_src).is_empty()
 
     assert std.GpuLayout.gpu_size<GiPtNrcBridgeParamsGpu>() == 64u64
-    let .Some(br_l) = wgsl_struct_layout(c_src, "GiPtNrcBridgeParams") else { assert false; return }
+    let .Some(br_l) = pe_render.wgsl_struct_layout(c_src, "GiPtNrcBridgeParams") else { assert false; return }
     assert br_l.size == 64u64
     // W13B-4 audit: zero `max(tail_l, boot_l)` ratchet, zero dead `select(1.0, 1.0`, analytical lamps & sky-miss present!
     assert !c_src.contains("max(tail_l, boot_l)")
@@ -7239,7 +7066,7 @@ test "W13-6: RestirGiPtLiveBridge NRC hook WGSL lints, 0 allocs when disabled, a
     // Verify 0 NRC allocs when disabled, full enable -> step -> give_back with 0 leaked GPU leases!
     let (w, h) = (32u32, 16u32)
     let scene = restir_gi_pt_build_cornell_scene(w, h, false)
-    let k = Keeper.new(w, h, 256u64 << 20u64)
+    let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
     let live0 = k.dev.leases.live_count()
     let br = RestirGiPtLiveBridge.create(mut k, w, h)?
     assert !br.nrc_enabled()
@@ -7282,14 +7109,14 @@ test "W13-6: RestirGiPtLiveBridge NRC hook WGSL lints, 0 allocs when disabled, a
 test "W12C-3: ReSTIR GI/PT HWRT TLAS, Deferred G-Buffer specular roughness & Motion-Reprojected A-Trous SVGF audit" {
     assert !(place(WGSL_RESTIR_GI, "fn gi_trace_hwrt_tlas_closest(") is .None)
     assert !(place(WGSL_RESTIR_PT, "fn pt_trace_hwrt_tlas_closest(") is .None)
-    assert count_marks(WGSL_RESTIR_GI, "var<storage,") <= 8u64
-    assert count_marks(WGSL_RESTIR_PT, "var<storage,") <= 8u64
-    assert find_wgsl_hidden_builtins(WGSL_RESTIR_GI).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_RESTIR_GI).is_empty()
-    assert find_wgsl_lost_stores(WGSL_RESTIR_GI).is_empty()
-    assert find_wgsl_hidden_builtins(WGSL_RESTIR_PT).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_RESTIR_PT).is_empty()
-    assert find_wgsl_lost_stores(WGSL_RESTIR_PT).is_empty()
+    assert pe_render.count_marks(WGSL_RESTIR_GI, "var<storage,") <= 8u64
+    assert pe_render.count_marks(WGSL_RESTIR_PT, "var<storage,") <= 8u64
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_RESTIR_GI).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_RESTIR_PT).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_RESTIR_PT).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_RESTIR_PT).is_empty()
 
     assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_oct_decode(") is .None)
     assert !(place(WGSL_GIPT_LIVE_BRIDGE, "n_mode == 3u") is .None)
@@ -7298,7 +7125,7 @@ test "W12C-3: ReSTIR GI/PT HWRT TLAS, Deferred G-Buffer specular roughness & Mot
     assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_svgf_atrous(") is .None)
     assert !(place(WGSL_GIPT_LIVE_BRIDGE, "fn gipt_svgf_atrous_final(") is .None)
     assert !(place(WGSL_GIPT_LIVE_BRIDGE, "prev_uv = uv - mv;") is .None)
-    assert find_wgsl_hidden_builtins(WGSL_GIPT_LIVE_BRIDGE).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_GIPT_LIVE_BRIDGE).is_empty()
-    assert find_wgsl_lost_stores(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_GIPT_LIVE_BRIDGE).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_GIPT_LIVE_BRIDGE).is_empty()
 }

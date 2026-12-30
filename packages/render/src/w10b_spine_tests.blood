@@ -152,6 +152,56 @@ test "w10b_spine_signals_wgsl_specialization_strips_and_preserves_default_identi
     assert place(stripped_soft, "lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,lamp_clip_depth(view,d))") is .Some(_)
 }
 
+@derive(Copy)
+priv struct W10MockRtLightingExt {
+    active: bool
+    indirect_view_id: u32
+    accel_calls: u32 = 0u32
+    lighting_calls: u32 = 0u32
+    refl_calls: u32 = 0u32
+}
+
+impl pe_plugin.LightingExtension for W10MockRtLightingExt {
+    fn is_active(p: W10MockRtLightingExt) -> bool { p.active }
+    fn encode_accel_update(
+        mut p: W10MockRtLightingExt,
+        _view: pe_plugin.SceneRenderView,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        if !p.active { return false }
+        p.accel_calls += 1u32
+        true
+    }
+    fn encode_lighting(
+        mut p: W10MockRtLightingExt,
+        _view: pe_plugin.SceneRenderView,
+        _input: pe_plugin.LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> pe_plugin.LightingOutcome fails { pe_gpu_abi.AbiError } {
+        if !p.active { return .FallbackCore }
+        p.lighting_calls += 1u32
+        .HandledCompose {
+            textures: pe_plugin.ComposeLightingTextures {
+                indirect_view: p.indirect_view_id
+            }
+        }
+    }
+    fn encode_reflections_translucency(
+        mut p: W10MockRtLightingExt,
+        _view: pe_plugin.SceneRenderView,
+        _input: pe_plugin.LightingPassInput,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        mut _dev: pe_gpu_abi.GpuDevice,
+    ) -> bool fails { pe_gpu_abi.AbiError } {
+        if !p.active { return false }
+        p.refl_calls += 1u32
+        true
+    }
+    fn retire(mut p: W10MockRtLightingExt, mut _dev: pe_gpu_abi.GpuDevice) { p.active = false }
+}
+
 test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" {
     // Part A: Default Painter allocates ZERO Wave W10 GPU resources and leaves 0 leaked leases.
     let k0 = Keeper.new(64u32, 32u32, 512u64 << 20u64)
@@ -161,8 +211,8 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     let f0 = p0.draw(mut k0, pic0, Onset { cut: true, jitter: false })?
     assert k0.dev.complete_fence(f0)
     assert !p0.has_w10_resources()
-    assert !p0.uses_hwrt_tlas() && !p0.uses_vis_binned() && !p0.uses_hair_groom()
-    assert !p0.uses_rt_translucency() && !p0.uses_restir_gi_pt() && !p0.uses_hdr10_display()
+    assert !p0.uses_ext_accel() && !p0.uses_vis_binned() && !p0.uses_hair_groom()
+    assert !p0.uses_ext_reflections_translucency() && !p0.uses_ext_lighting() && !p0.uses_hdr10_display()
     assert !p0.uses_ext_upscaler()
     assert p0.spine_slot_executed(.DirectLight)
     assert p0.spine_slot_executed(.IndirectGI)
@@ -176,7 +226,8 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     let f0d = k0.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k0.dev.complete_fence(f0d) && k0.dev.leases.live_count() == 0u64
 
-    // Part B: ALL 7 Wave W10 GPU stages activated simultaneously across all 10 SpineSlots!
+    // Part B: ALL 7 Wave W10 GPU stages activated simultaneously across all 10 SpineSlots
+    //         (core VisResolve/Hair/HDR10 + plugged LightingExtension & UpscalerProvider)!
     let k1 = Keeper.new(128u32, 64u32, 1u64 << 30u64)
     k1.dev.set_features(
         pe_gpu_abi.FEAT_SUBGROUPS
@@ -190,17 +241,23 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     let all_w10 = RenderToggles.all_w10_enabled()
     all_w10.serialize_passes = true
     let p1 = Painter.new(mut k1, pic1, PainterOptions { shown: .Some([128u32, 64u32]), toggles: all_w10 })?
-    let up_ext = pe_plugin.render_extensions_upscaler(MockUpscalerExt { active: true, handle: true })
-    let f1 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut up_ext)?
+    let ext = pe_plugin.RenderExtensionBundle {
+        upscaler: MockUpscalerExt { active: true, handle: true }
+        shadow: pe_plugin.NoShadowProvider {}
+        bloom: pe_plugin.NoBloomExtension {}
+        subsurface: pe_plugin.NoSubsurfaceExtension {}
+        lighting: W10MockRtLightingExt { active: true, indirect_view_id: p1.blank_flat_view_id() }
+    }
+    let f1 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut ext)?
     assert k1.dev.complete_fence(f1)
 
-    // Every single W10 stage (W10-G1..G6) + external `UpscalerProvider` ran across all 10 SpineSlots!
+    // Every single W10 stage + external `LightingExtension` & `UpscalerProvider` ran across all 10 SpineSlots!
     assert p1.has_w10_resources()
-    assert p1.uses_hwrt_tlas()
+    assert p1.uses_ext_accel() && ext.lighting.accel_calls == 1u32
     assert p1.uses_vis_binned()
     assert p1.uses_hair_groom()
-    assert p1.uses_rt_translucency()
-    assert p1.uses_restir_gi_pt()
+    assert p1.uses_ext_reflections_translucency() && ext.lighting.refl_calls == 1u32
+    assert p1.uses_ext_lighting() && ext.lighting.lighting_calls == 1u32
     assert p1.uses_hdr10_display()
     assert p1.uses_ext_upscaler()
     for sl in SpineSlot.all() {
@@ -216,24 +273,24 @@ test "w10b_spine_painter_all_seven_w10_stages_dormant_vs_active_and_zero_leaks" 
     assert spine_json.contains("\"ext_upscaler\"")
     assert spine_json.contains("\"hdr10_display\"")
 
-    // Steady frame 2 + ReSTIR PT switch + resize + toggle-off cleanly releases all W10 stages!
-    p1.set_restir_pt_mode(mut k1, true)
-    let f2 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: false, jitter: true }, mut up_ext)?
+    // Steady frame 2 + resize + toggle-off cleanly releases all W10 stages!
+    let f2 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: false, jitter: true }, mut ext)?
     assert k1.dev.complete_fence(f2)
-    assert p1.uses_restir_gi_pt()
+    assert p1.uses_ext_lighting()
 
     pic1.lens.width = 80u32
     pic1.lens.height = 40u32
     p1.resize_targets(mut k1, [80u32, 40u32], [160u32, 80u32])?
-    let f3 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut up_ext)?
+    let f3 = p1.draw_with_extensions(mut k1, pic1, Onset { cut: true, jitter: true }, mut ext)?
     assert k1.dev.complete_fence(f3)
-    assert p1.uses_hwrt_tlas() && p1.uses_vis_binned() && p1.uses_hair_groom()
-    assert p1.uses_rt_translucency() && p1.uses_restir_gi_pt() && p1.uses_hdr10_display() && p1.uses_ext_upscaler()
+    assert p1.uses_ext_accel() && p1.uses_vis_binned() && p1.uses_hair_groom()
+    assert p1.uses_ext_reflections_translucency() && p1.uses_ext_lighting() && p1.uses_hdr10_display() && p1.uses_ext_upscaler()
 
     // Dynamically disable all 7 W10 stages AND specialize out lamps/traces/soft shadows!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k1.dev)
     let bare = RenderToggles { lamps: false, traces: false, soft_shadows: false, ddgi: false, clouds: false, fog: false }
     p1.set_render_toggles(mut k1, bare)?
-    assert !p1.has_w10_resources()
+    assert !p1.has_w10_resources() && !p1.has_ext_compose_resources()
     assert p1.signals.strip_lamps && p1.signals.strip_traces && p1.signals.strip_soft_shadows
     let f4 = p1.draw(mut k1, pic1, Onset { cut: true, jitter: false })?
     assert k1.dev.complete_fence(f4)

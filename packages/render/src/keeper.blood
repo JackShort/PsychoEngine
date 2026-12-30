@@ -319,3 +319,25 @@ pub fn Keeper.oldest_flight(k: Keeper) -> Option<u64> {
     if k.flights.is_empty() { return .None }
     k.flights[0u64].number
 }
+
+/// Swaps `k.dev` with `dev` in O(1) with zero heap allocations so external `pe_plugin`
+/// render extensions can execute `Keeper`-based stage APIs against a borrowed `GpuDevice`.
+pub fn Keeper.swap_device(mut k: Keeper, mut dev: pe_gpu_abi.GpuDevice) {
+    std.mem.swap(mut k.dev, mut dev)
+}
+
+/// Immediately retires queued `k.leaving` leases on `k.dev`, credits freed bytes back to
+/// `k.bytes`, and swaps `k.dev` back into `dev` in O(1) with zero heap allocations.
+pub fn Keeper.flush_and_restore_device(mut k: Keeper, mut dev: pe_gpu_abi.GpuDevice) {
+    for i in 0u64..k.leaving.len() {
+        let l = k.leaving[i]
+        let _ = k.dev.retire_resource(l.lease)
+        if k.bytes[l.slot] >= l.bytes {
+            k.bytes[l.slot] -= l.bytes
+        } else {
+            k.bytes[l.slot] = 0u64
+        }
+    }
+    k.leaving.clear()
+    std.mem.swap(mut k.dev, mut dev)
+}

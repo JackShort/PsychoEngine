@@ -1,0 +1,1328 @@
+/// Wave W15-2 Comprehensive Verification Suite for `pe-cinema`:
+/// 1. UE5.5+ Gameplay Cameras Priority-Blended Camera Stack (`gameplay_cameras.blood`)
+/// 2. UE5 Sequencer Multi-Track Anim Mixer (`anim_mixer.blood`)
+/// 3. UE5 Live Deterministic Take Recorder, `TAKE1` Binary Codec & Sequence Export (`take_recorder.blood`)
+/// 4. `CinemaSimState` Opt-In Independent CoWs, Full Rollback Parity & Floating-Origin (`sim.blood`)
+/// 5. Wave W15B Audit Regression Tests (OOM DoS, NaN seek, Priority Override, Loop Wrap, Wall Pull-In, Analytic Spring)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cinema
+
+priv fn w15_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. GameplayCameraStack: Full Transition Chain, Wall Pull-In, Shortest-Arc SLERP
+// ============================================================================
+
+test "w15_gameplay_cameras_priority_blend_chain_collision_pullin_and_shortest_arc_slerp" {
+    let stack = GameplayCameraStack.new(2026u32)
+
+    // Strictly O(1) dormant when empty
+    assert stack.is_dormant()
+    let dormant_inp = GameplayCameraInput.default()
+    let dormant_pose = stack.step(1.0 / 60.0, dormant_inp)
+    assert !dormant_pose.active
+    std.test.assert_eq("dormant mode count", dormant_pose.active_mode_count, 0u32)
+    std.test.assert_eq("dormant step count unchanged", stack.step_count, 0u64)
+
+    // 1. Push base ThirdPersonOrbit (priority 10)
+    let orbit_cfg = ThirdPersonOrbitConfig.default()
+    orbit_cfg.arm_length_m = 5.0
+    orbit_cfg.initial_yaw_rad = 0.0
+    orbit_cfg.initial_pitch_rad = -0.15
+    orbit_cfg.fov_deg = 64.0
+    stack.push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: move orbit_cfg }, 0.0, .Linear)
+    assert !stack.is_dormant()
+
+    let inp = GameplayCameraInput.default()
+    inp.player_pos = pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    inp.player_vel = pe_math.DVec3 { x: 3.0, y: 0.0, z: -2.0 }
+    inp.lock_target_pos = pe_math.DVec3 { x: 2.5, y: 1.5, z: -9.0 }
+    inp.has_lock_target = true
+
+    // Step unobstructed orbit to settle lead & spring arm
+    let p_open = GameplayCameraPose.dormant()
+    for _ in 0u32..20u32 {
+        p_open = stack.step(1.0 / 60.0, inp)
+    }
+    assert p_open.active
+    assert w15_approx(p_open.collision_pull_in, 1.0, 1e-6)
+    assert p_open.eye.z > 3.5
+
+    // 2. Deterministic wall collision pull-in probe: wall spans z in [1.4, 2.2] behind player!
+    let wall = ObstacleCollisionProbe.new()
+    wall.add_box(pe_math.DVec3 { x: -10.0, y: -2.0, z: 1.4 }, pe_math.DVec3 { x: 10.0, y: 8.0, z: 2.2 })
+    let p_wall = stack.step_with_probe<ObstacleCollisionProbe>(1.0 / 60.0, inp, wall)
+    assert p_wall.collision_pull_in < 0.5
+    // Camera must NOT clip into or behind the wall face (z = 1.4)!
+    assert p_wall.eye.z < 1.45
+
+    // Wall clears -> critically-damped recovery spring smoothly restores arm length monotonically
+    let prev_pull = p_wall.collision_pull_in
+    let p_rec = p_wall.clone_pose()
+    for _ in 0u32..45u32 {
+        p_rec = stack.step(1.0 / 60.0, inp)
+        assert p_rec.collision_pull_in >= prev_pull - 1e-9
+        prev_pull = p_rec.collision_pull_in
+    }
+    assert p_rec.collision_pull_in > 0.85
+
+    // 3. Transition: ThirdPersonOrbit (prio 10) -> TargetLockOn (prio 20, SmoothStep 0.3s)
+    let lock_cfg = TargetLockOnConfig.default()
+    lock_cfg.safe_box = [0.15, 0.15, 0.85, 0.85]
+    stack.push_mode("lock_on", 20i32, .TargetLockOn { cfg: move lock_cfg }, 0.3, .SmoothStep)
+    std.test.assert_eq("stack has 2 modes during blend", stack.active_count(), 2u64)
+
+    // Mid-blend check at 0.15s (9 ticks @ 60Hz): FOV and eye smoothly between orbit & lock_on
+    let p_lock_mid = GameplayCameraPose.dormant()
+    for _ in 0u32..9u32 {
+        p_lock_mid = stack.step(1.0 / 60.0, inp)
+    }
+    assert p_lock_mid.active_mode_count == 2u32
+
+    // Complete blend + settle lock-on framing -> BOTH player and locked target inside safe box!
+    let p_lock_done = GameplayCameraPose.dormant()
+    for _ in 0u32..40u32 {
+        p_lock_done = stack.step(1.0 / 60.0, inp)
+    }
+    let player_anchor = inp.player_pos.add(pe_math.DVec3 { x: 0.0, y: 1.45, z: 0.0 })
+    let target_anchor = inp.lock_target_pos.add(pe_math.DVec3 { x: 0.0, y: 1.45, z: 0.0 })
+    let .Some(p_uv) = p_lock_done.project_world_point(player_anchor, inp.aspect_ratio) else { assert false; return }
+    let .Some(t_uv) = p_lock_done.project_world_point(target_anchor, inp.aspect_ratio) else { assert false; return }
+    assert p_uv[0u64] >= 0.12 && p_uv[0u64] <= 0.88 && p_uv[1u64] >= 0.12 && p_uv[1u64] <= 0.88
+    assert t_uv[0u64] >= 0.12 && t_uv[0u64] <= 0.88 && t_uv[1u64] >= 0.12 && t_uv[1u64] <= 0.88
+
+    // 4. Transition: TargetLockOn -> AimDownSights (prio 30, CubicEaseInOut 0.25s) + Recoil & Breath Sway
+    let ads_cfg = AimDownSightsConfig.default()
+    ads_cfg.fov_deg = 34.0
+    ads_cfg.aperture = 1.8
+    stack.push_mode("ads", 30i32, .AimDownSights { cfg: move ads_cfg }, 0.25, .CubicEaseInOut)
+    for _ in 0u32..20u32 {
+        let _ = stack.step(1.0 / 60.0, inp)
+    }
+    let p_ads_pre = stack.step(1.0 / 60.0, inp)
+    assert w15_approx(p_ads_pre.fov_deg, 34.0, 0.2)
+    assert w15_approx(p_ads_pre.aperture, 1.8, 0.05)
+
+    // Inject recoil kick and verify upward pitch impulse + damped recovery
+    assert stack.add_ads_recoil("ads", 0.14, 0.03, 0.02, 0.08)
+    let p_ads_kick = stack.step(1.0 / 60.0, inp)
+    assert p_ads_kick.forward().y > p_ads_pre.forward().y + 0.05
+    let p_ads_rec = p_ads_kick.clone_pose()
+    for _ in 0u32..45u32 {
+        p_ads_rec = stack.step(1.0 / 60.0, inp)
+    }
+    assert std.f64.abs(p_ads_rec.forward().y - p_ads_pre.forward().y) < 0.02
+
+    // 5. Transition: AimDownSights -> CutsceneOverride (prio 100, ExpSpring 0.4s)
+    let cut_cfg = CutsceneOverrideConfig.new(
+        pe_math.DVec3 { x: -8.0, y: 3.5, z: -4.0 },
+        pe_math.DVec3 { x: 0.0, y: 1.5, z: -4.0 },
+        45.0, 8.2, 2.0, 0.05,
+    )
+    stack.push_mode("cutscene", 100i32, .CutsceneOverride { cfg: move cut_cfg }, 0.4, .ExpSpring)
+    let p_cut_mid = GameplayCameraPose.dormant()
+    for _ in 0u32..10u32 {
+        p_cut_mid = stack.step(1.0 / 60.0, inp)
+    }
+    assert p_cut_mid.fov_deg > 34.5 && p_cut_mid.fov_deg < 45.0
+
+    let p_cut_done = GameplayCameraPose.dormant()
+    for _ in 0u32..25u32 {
+        p_cut_done = stack.step(1.0 / 60.0, inp)
+    }
+    assert w15_approx(p_cut_done.eye.x, -8.0, 1e-4)
+    assert w15_approx(p_cut_done.fov_deg, 45.0, 1e-4)
+    assert w15_approx(p_cut_done.focus_distance_m, 8.2, 1e-4)
+
+    // Pop CutsceneOverride smoothly -> automatically pruned when blend-out finishes!
+    assert stack.pop_mode("cutscene", 0.2, .SmoothStep)
+    let pre_pruned = stack.pruned_count
+    for _ in 0u32..18u32 {
+        let _ = stack.step(1.0 / 60.0, inp)
+    }
+    assert stack.pruned_count == pre_pruned + 1u64
+    std.test.assert_eq("cutscene pruned cleanly back to 3 modes", stack.active_count(), 3u64)
+    assert w15_approx(stack.last_pose.fov_deg, 34.0, 0.25)
+
+    // 6. Shortest-arc quaternion SLERP verification across +-180 deg yaw boundary (opposite hemispheres: dot < 0!)
+    let q_pos170 = dquat_from_rotation_y(f64_to_radians(170.0))
+    let q_neg170 = dquat_from_rotation_y(f64_to_radians(-170.0))
+    assert q_pos170.dot(q_neg170) < 0.0
+    let short_stack = GameplayCameraStack.new(7u32)
+    let c_a = CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: 1.0 }, 50.0, 5.0, 4.0, 0.0)
+    c_a.explicit_rotation = .Some(q_pos170)
+    let c_b = CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: 1.0 }, 50.0, 5.0, 4.0, 0.0)
+    c_b.explicit_rotation = .Some(q_neg170)
+    short_stack.push_mode("a", 10i32, .CutsceneOverride { cfg: move c_a }, 0.0, .Linear)
+    short_stack.transition_to_mode("b", 20i32, .CutsceneOverride { cfg: move c_b }, 0.5, .Linear)
+
+    // Every single tick of the 20-deg blend must remain strictly <= 20.5 deg from both endpoints (zero 340-deg flip!)
+    let total_arc = gcam_quat_angle_rad(q_pos170, q_neg170)
+    assert w15_approx(f64_to_degrees(total_arc), 20.0, 1e-6)
+    for _ in 0u32..32u32 {
+        let p = short_stack.step(1.0 / 60.0, inp)
+        assert w15_approx(p.rotation.length(), 1.0, 1e-9)
+        let da = f64_to_degrees(gcam_quat_angle_rad(p.rotation, q_pos170))
+        let db = f64_to_degrees(gcam_quat_angle_rad(p.rotation, q_neg170))
+        assert da <= 20.5 && db <= 20.5
+        assert w15_approx(da + db, 20.0, 0.05)
+    }
+    // `transition_to_mode` auto-pruned transient mode "a" once "b" reached weight 1.0!
+    std.test.assert_eq("covered transient mode pruned", short_stack.active_count(), 1u64)
+}
+
+test "w15_gameplay_cameras_fixed_rail_spline_follow_trauma_shake_and_callback_probe" {
+    let pts: [pe_math.DVec3; 4] = [
+        pe_math.DVec3 { x: -6.0, y: 2.5, z: 6.0 },
+        pe_math.DVec3 { x: -2.0, y: 3.0, z: 4.0 },
+        pe_math.DVec3 { x: 2.0, y: 3.0, z: 4.0 },
+        pe_math.DVec3 { x: 6.0, y: 2.5, z: 6.0 },
+    ]
+    let rail_cfg = RailCameraConfig.from_waypoints(pts, true)
+    let stack = GameplayCameraStack.new(99u32)
+    stack.push_mode("rail", 10i32, .FixedRail { cfg: move rail_cfg }, 0.0, .Linear)
+
+    let inp = GameplayCameraInput.default()
+    inp.player_pos = pe_math.DVec3 { x: -5.0, y: 0.0, z: 0.0 }
+    let p0 = stack.step(1.0 / 60.0, inp)
+    assert p0.eye.x < -2.0
+
+    // Player walks right -> rail carriage tracks smoothly right along Catmull-Rom rail!
+    inp.player_pos = pe_math.DVec3 { x: 5.0, y: 0.0, z: 0.0 }
+    let p1 = p0.clone_pose()
+    for _ in 0u32..40u32 {
+        p1 = stack.step(1.0 / 60.0, inp)
+    }
+    assert p1.eye.x > 2.0
+
+    // SplineFollow auto-advancing mode (wait for 0.1s transition to complete, then measure carriage advance!)
+    let sf_cfg = RailCameraConfig.from_waypoints(pts, false)
+    sf_cfg.auto_advance_mps = 4.0
+    stack.transition_to_mode("spline_follow", 20i32, .SplineFollow { cfg: move sf_cfg }, 0.1, .SmoothStep)
+    let sf_start = GameplayCameraPose.dormant()
+    for _ in 0u32..8u32 {
+        sf_start = stack.step(1.0 / 60.0, inp)
+    }
+    std.test.assert_eq("rail auto-pruned after spline_follow blend", stack.active_count(), 1u64)
+    let sf_end = sf_start.clone_pose()
+    for _ in 0u32..60u32 {
+        sf_end = stack.step(1.0 / 60.0, inp)
+    }
+    assert sf_end.eye.x > sf_start.eye.x + 2.5
+
+    // Additive TraumaShake layer: non-zero impulse decays cleanly back to 0
+    stack.set_shake(TraumaShake.preset_explosion(99u32))
+    stack.add_trauma(0.9)
+    let p_sh = stack.step(1.0 / 60.0, inp)
+    assert p_sh.shake_intensity > 0.7
+    for _ in 0u32..120u32 {
+        let _ = stack.step(1.0 / 60.0, inp)
+    }
+    assert stack.last_pose.shake_intensity == 0.0
+
+    // Callback collision probe integration
+    let cb_stack = GameplayCameraStack.new(12u32)
+    cb_stack.push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+    let p_cb = cb_stack.step_with_callback(1.0 / 60.0, inp, |_piv: pe_math.DVec3, _eye: pe_math.DVec3, _r: f64| -> Option<f64> {
+        .Some(0.35)
+    })
+    assert p_cb.collision_pull_in < 0.45
+}
+
+// ============================================================================
+// 2. Sequencer Multi-Track Anim Mixer: Bone Masks, Additive, Scrub Determinism
+// ============================================================================
+
+priv fn w15_make_bone_pose(count: u64) -> Vec<AnimBoneTransform> {
+    let out = Vec.with_capacity<AnimBoneTransform>(count)
+    for _ in 0u64..count { out.push(AnimBoneTransform.identity()) }
+    out
+}
+
+test "w15_anim_mixer_masked_override_plus_additive_root_motion_and_scrub_determinism" {
+    // 8-bone humanoid hierarchy:
+    // 0: root, 1: pelvis, 2: leg_l, 3: leg_r, 4: spine, 5: chest, 6: arm_r, 7: head
+    let parents: [i32; 8] = [-1i32, 0i32, 1i32, 1i32, 1i32, 4i32, 5i32, 5i32]
+    let mixer = AnimMixerEvaluator.new(8u64)
+
+    // O(1) dormant check when no tracks exist
+    assert mixer.is_dormant()
+    let idle_p = mixer.evaluate_at(10.0)
+    std.test.assert_eq("dormant mixer active tracks", idle_p.active_track_count, 0u32)
+    std.test.assert_eq("dormant mixer returns bind bones", idle_p.bones.len(), 8u64)
+
+    // Clip 1: Lower-body walk loop (60 ticks), root translates +3.0m along +Z per cycle, legs swing!
+    let walk = AnimClip.new("walk_loop", 8u64, 60.0)
+    let w0 = w15_make_bone_pose(8u64)
+    w0[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.3), pe_math.DVec3.one())
+    w0[3u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(-0.3), pe_math.DVec3.one())
+    walk.push_keyframe(0.0, move w0)
+
+    let w30 = w15_make_bone_pose(8u64)
+    w30[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 1.5 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+    // Explicitly test antipodal quaternion hemisphere sign (-q) on leg_l to prove shortest-arc alignment!
+    w30[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_neg(dquat_from_rotation_y(-0.3)), pe_math.DVec3.one())
+    w30[3u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.3), pe_math.DVec3.one())
+    walk.push_keyframe(30.0, move w30)
+
+    let w60 = w15_make_bone_pose(8u64)
+    w60[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 3.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+    w60[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.3), pe_math.DVec3.one())
+    w60[3u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(-0.3), pe_math.DVec3.one())
+    walk.push_keyframe(60.0, move w60)
+    mixer.register_clip(move walk)
+
+    // Clip 2: Upper-body aim stance (spine=4, chest=5, arm_r=6, head=7)
+    let aim = AnimClip.new("upper_aim", 8u64, 60.0)
+    let a0 = w15_make_bone_pose(8u64)
+    a0[4u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.05, z: 0.0 }, dquat_from_rotation_y(0.4), pe_math.DVec3.one())
+    a0[6u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.1, y: 0.2, z: -0.3 }, dquat_from_rotation_y(0.5), pe_math.DVec3.one())
+    a0[7u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.2), pe_math.DVec3.one())
+    aim.push_keyframe(0.0, move a0)
+    let a60 = w15_make_bone_pose(8u64)
+    a60[4u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.05, z: 0.0 }, dquat_from_rotation_y(0.4), pe_math.DVec3.one())
+    a60[6u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.1, y: 0.2, z: -0.3 }, dquat_from_rotation_y(0.5), pe_math.DVec3.one())
+    a60[7u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.2), pe_math.DVec3.one())
+    aim.push_keyframe(60.0, move a60)
+    mixer.register_clip(move aim)
+
+    // Clip 3: Additive recoil pulse on chest (5) + arm_r (6) + head (7)
+    let recoil = AnimClip.new("recoil_add", 8u64, 30.0)
+    recoil.set_reference_pose(w15_make_bone_pose(8u64))
+    let r0 = w15_make_bone_pose(8u64)
+    recoil.push_keyframe(0.0, move r0)
+    let r15 = w15_make_bone_pose(8u64)
+    r15[6u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.08, z: 0.12 }, dquat_from_rotation_y(0.25), pe_math.DVec3.one())
+    r15[7u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(-0.1), pe_math.DVec3.one())
+    recoil.push_keyframe(15.0, move r15)
+    let r30 = w15_make_bone_pose(8u64)
+    recoil.push_keyframe(30.0, move r30)
+    mixer.register_clip(move recoil)
+
+    // Track 1: Lower-body override (`[0, 1, 2, 3]`) with root-motion extraction
+    let lower_mask = BoneMask.from_indices("lower_body", 8u64, [0u64, 1u64, 2u64, 3u64], 1.0)
+    let tr_walk = AnimMixerTrack.new("t_walk", "walk_loop", 0.0, 120.0, .Override)
+    tr_walk.loop_mode = .Loop
+    tr_walk.bone_mask = .Some(move lower_mask)
+    tr_walk.extract_root_motion = true
+    tr_walk.priority = 10i32
+    mixer.add_track(move tr_walk)
+
+    // Track 2: Upper-body override via hierarchical branch mask from spine (4 -> 4,5,6,7)
+    let upper_mask = BoneMask.from_branch("upper_body", parents, 4u64, 1.0)
+    std.test.assert_eq("branch mask excludes legs", upper_mask.weight_for(2u64), 0.0)
+    std.test.assert_eq("branch mask includes spine", upper_mask.weight_for(4u64), 1.0)
+    std.test.assert_eq("branch mask includes head", upper_mask.weight_for(7u64), 1.0)
+    let tr_aim = AnimMixerTrack.new("t_aim", "upper_aim", 10.0, 110.0, .Override)
+    tr_aim.ease_in_ticks = 10.0
+    tr_aim.ease_out_ticks = 10.0
+    tr_aim.ease_in_curve = .SmoothStep
+    tr_aim.ease_out_curve = .CubicInOut
+    tr_aim.bone_mask = .Some(move upper_mask)
+    tr_aim.priority = 20i32
+    mixer.add_track(move tr_aim)
+
+    // Track 3: Additive recoil layer masked to `[5, 6, 7]` over `[30, 60]`
+    let add_mask = BoneMask.from_indices("recoil_upper", 8u64, [5u64, 6u64, 7u64], 1.0)
+    let tr_rec = AnimMixerTrack.new("t_recoil", "recoil_add", 30.0, 60.0, .Additive)
+    tr_rec.loop_mode = .Once
+    tr_rec.weight = 1.0
+    tr_rec.bone_mask = .Some(move add_mask)
+    tr_rec.priority = 30i32
+    mixer.add_track(move tr_rec)
+
+    // Evaluate at peak recoil (tick 45.0):
+    // - Lower body bone 2 (leg_l) follows walk_loop ONLY (unaffected by upper_aim or recoil_add)
+    // - Arm bone 6 (arm_r) combines upper_aim (0.1, 0.2, -0.3) + additive recoil (0.0, 0.08, 0.12) = (0.1, 0.28, -0.18)!
+    // - Arm bone 6 rotation composes yaw 0.5 + yaw 0.25 = 0.75 rad!
+    let p45 = mixer.evaluate_at(45.0)
+    std.test.assert_eq("all 3 tracks active at tick 45", p45.active_track_count, 3u32)
+    assert w15_approx(p45.bones[6u64].translation.x, 0.1, 1e-9)
+    assert w15_approx(p45.bones[6u64].translation.y, 0.28, 1e-9)
+    assert w15_approx(p45.bones[6u64].translation.z, -0.18, 1e-9)
+    let expected_arm_q = dquat_from_rotation_y(0.75)
+    assert gcam_quat_angle_rad(p45.bones[6u64].rotation, expected_arm_q) < 1e-6
+    // Leg bone 2 must stay completely unaffected by upper_aim or recoil_add!
+    let expected_leg_q = pe_math.DQuat.identity() // halfway between -0.3 (t=30) and +0.3 (t=60)
+    assert gcam_quat_angle_rad(p45.bones[2u64].rotation, expected_leg_q) < 1e-6
+
+    // Root-motion extraction across loop boundary (tick 55 -> tick 65 = +0.5m along +Z, total at tick 75 = 3.75m)
+    let p_cross = mixer.evaluate_at_with_prev(65.0, .Some(55.0))
+    assert p_cross.root_motion.valid
+    assert w15_approx(p_cross.root_motion.delta_translation.z, 0.5, 1e-6)
+    assert w15_approx(p_cross.root_motion.total_translation.z, 3.25, 1e-6)
+    // Root bone translation in pose was zeroed to prevent double application!
+    assert w15_approx(p_cross.bones[0u64].translation.z, 0.0, 1e-12)
+
+    // Ease-in check at tick 15.0 (halfway through 10-tick SmoothStep ease-in -> weight 0.5 -> arm_r.y == 0.1)
+    let p15 = mixer.evaluate_at(15.0)
+    assert w15_approx(p15.bones[6u64].translation.y, 0.1, 1e-9)
+
+    // Arbitrary forward/backward scrub bit-exact determinism proof!
+    let probe_ticks: [f64; 6] = [0.0, 15.0, 37.25, 45.0, 65.5, 107.75]
+    let fwd_digests = Vec.with_capacity<str>(6u64)
+    for i in 0u64..6u64 {
+        fwd_digests.push(mixer.evaluate_at(probe_ticks[i]).digest())
+    }
+    // Scrub in scrambled backward/jump order and verify EVERY digest matches bit-for-bit!
+    let scrub_order: [u64; 8] = [5u64, 2u64, 0u64, 4u64, 1u64, 3u64, 2u64, 5u64]
+    for si in 0u64..8u64 {
+        let idx = scrub_order[si]
+        let dig = mixer.evaluate_at(probe_ticks[idx]).digest()
+        std.test.assert_eq("scrub bit-exact digest", dig, fwd_digests[idx])
+    }
+}
+
+// ============================================================================
+// 3. Live Take Recorder: 120-Tick Capture, Sparse Compression, TAKE1 Codec,
+//    TakePlayer Seek, Cinema Sequence Export & O(1) Dormancy
+// ============================================================================
+
+test "w15_take_recorder_120_tick_capture_compression_take1_roundtrip_playback_and_sequence_export" {
+    // 1. O(1) Dormancy check: 1,000 ticks submitted while `recording == false` -> 0 work, 0 allocs!
+    let dorm = TakeRecorder.dormant(77u32)
+    assert !dorm.is_recording()
+    for t in 0u32..1000u32 {
+        dorm.record_actor(t, "npc_0", pe_math.DVec3 { x: t.to_f64(), y: 0.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+        let empty_in = TakeTickInput.empty()
+        dorm.record_tick(t, empty_in)
+    }
+    std.test.assert_eq("dormant recorded ticks", dorm.recorded_ticks, 0u32)
+    std.test.assert_eq("dormant raw samples", dorm.raw_samples_submitted, 0u64)
+
+    // 2. Live 120-tick multi-actor + camera + sparse skeleton + event recording!
+    let rec = TakeRecorder.dormant(42u32)
+    rec.start("boss_arena_take_01", 100u32, [60u32, 1u32], TakeCompressionConfig.default())
+    assert rec.is_recording()
+
+    let shape_names: [str; 3] = ["blink", "smile", "jawOpen"]
+
+    for step in 0u32..120u32 {
+        let tick = 100u32 + step
+        let sf = step.to_f64()
+        let frame = TakeTickInput.empty()
+
+        // Actor 1: smoothly moving hero (every tick moves)
+        frame.actors.push(TakeActorSample {
+            actor_id: "hero"
+            position: pe_math.DVec3 { x: sf * 0.1, y: 0.0, z: -sf * 0.05 }
+            rotation: dquat_from_rotation_y(sf * 0.02)
+            scale: pe_math.DVec3.one()
+        })
+        // Actor 2: completely static prop (should compress 120 ticks -> 1 keyframe!)
+        frame.actors.push(TakeActorSample {
+            actor_id: "crate_static"
+            position: pe_math.DVec3 { x: 4.0, y: 0.5, z: -2.0 }
+            rotation: pe_math.DQuat.identity()
+            scale: pe_math.DVec3.one()
+        })
+        // Actor 3: piecewise static guard (holds 0..49, walks 50..79, holds 80..119 -> exact hold corner at 49!)
+        let guard_x = if step < 50u32 {
+            -3.0
+        } else if step < 80u32 {
+            -3.0 + (step - 50u32).to_f64() * 0.2
+        } else {
+            3.0
+        }
+        frame.actors.push(TakeActorSample {
+            actor_id: "guard"
+            position: pe_math.DVec3 { x: guard_x, y: 0.0, z: -5.0 }
+            rotation: pe_math.DQuat.identity()
+            scale: pe_math.DVec3.one()
+        })
+
+        // Camera: pans and zooms smoothly across ticks 0..59, then locks static 60..119
+        let cam_t = if step < 60u32 { sf / 60.0 } else { 1.0 }
+        frame.cameras.push(TakeCameraSample {
+            camera_id: "main_cam"
+            position: pe_math.DVec3 { x: -4.0 + cam_t * 8.0, y: 2.2, z: 7.0 }
+            rotation: dquat_from_rotation_y(-0.2 + cam_t * 0.4)
+            fov_deg: 55.0 - cam_t * 15.0
+            focus_distance_m: 6.0 + cam_t * 4.0
+            aperture: 2.8
+        })
+
+        // Sparse skeleton: 8 bones + 3 blendshapes; ONLY bone 6 moves (all ticks) & blendshape 0 ("blink") moves ticks 20..25!
+        let sk_bones = w15_make_bone_pose(8u64)
+        sk_bones[6u64] = AnimBoneTransform.from_trs(
+            pe_math.DVec3 { x: 0.0, y: 0.25 * std.f64.sin(sf * 0.1), z: 0.0 },
+            dquat_from_rotation_y(0.4 * std.f64.sin(sf * 0.1)),
+            pe_math.DVec3.one(),
+        )
+        let bnames = Vec.with_capacity<str>(3u64)
+        for ni in 0u64..3u64 { bnames.push(shape_names[ni].clone()) }
+        let bvals = Vec.with_capacity<f64>(3u64)
+        let blink = if step >= 20u32 && step <= 25u32 { (step - 20u32).to_f64() / 5.0 } else { 0.0 }
+        bvals.push(blink); bvals.push(0.0); bvals.push(0.0)
+        frame.skeletons.push(TakeSkeletonSample {
+            actor_id: "hero"
+            bones: move sk_bones
+            blendshape_names: move bnames
+            blendshapes: move bvals
+        })
+
+        // Named gameplay events: marker, dialogue cue, VFX burst
+        if step == 10u32 {
+            frame.events.push(RecordedTakeEvent { tick, category: "marker", name: "gate_opened", payload_json: "{}" })
+        }
+        if step == 45u32 {
+            frame.events.push(RecordedTakeEvent { tick, category: "dialogue", name: "vo_boss_intro", payload_json: "{\"line\":\"Stand back!\"}" })
+        }
+        if step == 90u32 {
+            frame.events.push(RecordedTakeEvent { tick, category: "vfx", name: "sparks_burst", payload_json: "{\"intensity\":0.9}" })
+        }
+
+        rec.record_tick(tick, frame)
+    }
+
+    let take = rec.stop()
+    assert !rec.is_recording()
+    std.test.assert_eq("recorded 120 ticks", take.total_recorded_ticks, 120u32)
+    std.test.assert_eq("start tick", take.start_tick, 100u32)
+    std.test.assert_eq("end tick", take.end_tick, 219u32)
+    std.test.assert_eq("3 actor tracks", take.actor_tracks.len(), 3u64)
+    std.test.assert_eq("1 camera track", take.camera_tracks.len(), 1u64)
+    std.test.assert_eq("3 events", take.events.len(), 3u64)
+    std.test.assert_eq("1 skeleton track", take.skeleton_tracks.len(), 1u64)
+
+    // Compression verification:
+    // - Static crate compressed from 120 samples -> 1 keyframe!
+    // - Guard compressed from 120 samples -> ~32 keyframes (1 initial + 1 hold-corner + 30 moving)!
+    // - Static-tail camera compressed from 120 -> ~61 keyframes!
+    // - Overall sparse compression ratio (including 8 bones + 3 blendshapes over 120 ticks) > 4.0x!
+    std.test.assert_eq("static actor compressed to 1 key", take.actor_tracks[1u64].keyframes.len(), 1u64)
+    assert take.actor_tracks[2u64].keyframes.len() <= 35u64
+    assert take.camera_tracks[0u64].keyframes.len() <= 65u64
+    let stats = take.compression_stats()
+    assert stats.compression_ratio > 4.0
+
+    // 3. Lossless `TAKE1` binary codec roundtrip + corruption rejection!
+    let bin1 = encode_take_binary(take)
+    assert bin1.len() > 100u64
+    assert bin1[0u64] == 84u8 && bin1[1u64] == 65u8 && bin1[2u64] == 75u8 && bin1[3u64] == 69u8 && bin1[4u64] == 49u8
+    let decoded = decode_take_binary(bin1.view_of())?
+    let bin2 = encode_take_binary(decoded)
+    std.test.assert_eq("TAKE1 roundtrip byte length exact", bin2.len(), bin1.len())
+    std.test.assert_eq("TAKE1 roundtrip BLAKE3 digest exact", pe_codec.digest(bin2.view_of()), pe_codec.digest(bin1.view_of()))
+
+    // Flip 1 bit in payload -> BLAKE3 integrity check rejects cleanly!
+    let corrupted = Vec.with_capacity<u8>(bin1.len())
+    for i in 0u64..bin1.len() { corrupted.push(bin1[i]) }
+    corrupted[20u64] = corrupted[20u64] ^ 0x01u8
+    assert (try decode_take_binary(corrupted.view_of())).is_err()
+
+    // 4. `TakePlayer.seek(tick)` accuracy (both Linear & Cubic + SLERP + sparse skeleton + events)
+    let player_lin = TakePlayer.new(decoded.clone_take(), .Linear)
+    let player_cub = TakePlayer.new(move decoded, .Cubic)
+
+    // Hold-corner verification: at tick 140 (step 40, before guard moves at step 50), guard MUST still be at x = -3.0!
+    let s140 = player_lin.seek(140.0)
+    assert w15_approx(s140.actors[2u64].position.x, -3.0, 1e-9)
+    // Static crate exact at tick 195.5
+    let s195 = player_cub.seek(195.5)
+    assert w15_approx(s195.actors[1u64].position.x, 4.0, 1e-9)
+    // Moving hero at fractional tick 130.5 (step 30.5): x = 3.05, yaw = 0.61 rad!
+    let s130_5 = player_cub.seek(130.5)
+    assert w15_approx(s130_5.actors[0u64].position.x, 3.05, 1e-4)
+    assert gcam_quat_angle_rad(s130_5.actors[0u64].rotation, dquat_from_rotation_y(0.61)) < 1e-4
+    // Camera at tick 130.0 (cam_t = 0.5): x = 0.0, fov = 47.5, focus = 8.0
+    let s130 = player_lin.seek(130.0)
+    assert w15_approx(s130.cameras[0u64].position.x, 0.0, 1e-6)
+    assert w15_approx(s130.cameras[0u64].fov_deg, 47.5, 1e-6)
+    assert w15_approx(s130.cameras[0u64].focus_distance_m, 8.0, 1e-6)
+    // Sparse skeleton & blendshape at tick 122.5 (step 22.5 -> blink == 0.5, bone 6 rotated, bone 2 static identity!)
+    let s122_5 = player_lin.seek(122.5)
+    assert w15_approx(s122_5.skeletons[0u64].blendshapes[0u64], 0.5, 1e-6)
+    assert w15_approx(s122_5.skeletons[0u64].blendshapes[1u64], 0.0, 1e-9)
+    assert gcam_quat_angle_rad(s122_5.skeletons[0u64].bones[2u64].rotation, pe_math.DQuat.identity()) < 1e-9
+    assert std.f64.abs(s122_5.skeletons[0u64].bones[6u64].translation.y) > 0.1
+    // Event range query catches all 3 events across [100, 219]
+    let all_ev = player_lin.events_in_range(99i64, 220i64)
+    std.test.assert_eq("events_in_range count", all_ev.len(), 3u64)
+
+    // 5. Direct Cinema Sequence JSON Export -> parse via `Sequence.from_json` & validate!
+    let seq_json = export_cinema_sequence_json(take)
+    let parsed_v = parse_json_str(seq_json)?
+    let seq = Sequence.from_json(parsed_v)?
+    std.test.assert_eq("exported sequence title", seq.title, "boss_arena_take_01")
+    std.test.assert_eq("exported sequence shot count", seq.shots.len(), 1u64)
+    std.test.assert_eq("exported sequence audio cues (dialogue)", seq.cues.len(), 1u64)
+    std.test.assert_eq("exported sequence markers (marker+vfx)", seq.markers.len(), 2u64)
+    assert seq.shots[0u64].tracks.contains("eye")
+    assert seq.shots[0u64].tracks.contains("rotation")
+    assert seq.shots[0u64].tracks.contains("focalMm")
+    assert seq.shots[0u64].actors.contains("hero")
+    assert seq.shots[0u64].actors.contains("crate_static")
+    assert seq.shots[0u64].actors.contains("guard")
+
+    // Validate exported sequence against a matching CinemaScene (both realtime & offline modes!)
+    let scene = CinemaScene.blank()
+    for aid in ["hero", "crate_static", "guard"] {
+        let e = SceneEntity.default_entity(aid)
+        e.has_driver = true
+        scene.entities.push(move e)
+    }
+    seq.validate(scene, false)?
+    seq.validate(scene, true)?
+}
+
+// ============================================================================
+// 4. CinemaSimState Opt-In Independent CoWs, Rollback & Floating-Origin
+// ============================================================================
+
+test "w15_sim_state_cow_mount_dormant_baseline_snapshot_and_floating_origin" {
+    // 1. Preserve WorldPlugin method count (7) and baseline dormant PECN bytes when all 3 CoWs are `.None`
+    let plugin = CinemaSimPlugin {}
+    let m_info = world.methods_of<SimState, world.NoPlugins, CinemaSimPlugin>(plugin)
+    std.test.assert_eq("WorldPlugin method count preserved", m_info.methods.len(), 7u64)
+
+    let dormant_a = CinemaSimState.dormant(11u32)
+    assert !dormant_a.has_w15_runtime()
+    let snap_dormant = pe_plugin.PluginState.snapshot(dormant_a)
+    // Verify no W15C trailer bytes present when dormant
+    let restored_dormant = CinemaSimState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut restored_dormant, snap_dormant.view_of()) catch { _ => { assert false; return } }
+    assert !restored_dormant.has_w15_runtime()
+    std.test.assert_eq("dormant snapshot digest exact", pe_plugin.PluginState.digest(restored_dormant), pe_plugin.PluginState.digest(dormant_a))
+
+    // 2. Mount all 3 opt-in independent CoWs, step camera stack, floating-origin shift, Cow carry & PECN+W15C roundtrip!
+    let active = CinemaSimState.dormant(11u32)
+    active.ensure_w15_runtime(8u64)
+    assert active.has_w15_runtime()
+    assert active.has_gameplay_cameras() && active.has_anim_mixer() && active.has_take_recorder()
+    if std.mem.replace(mut active.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+        let gc = move gc_in
+        let own = gc.edit()
+        own[0u64].push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+        active.gameplay_cameras = .Some(move gc)
+    }
+    if std.mem.replace(mut active.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        let own = tc.edit()
+        own[0u64].start("live_cap", 5u32, [60u32, 1u32], TakeCompressionConfig.default())
+        active.take_recorder = .Some(move tc)
+    }
+
+    let inp = GameplayCameraInput.default()
+    let p0 = active.step_w15_camera_with_probe<NoCollisionProbe>(1.0 / 60.0, inp, NoCollisionProbe {})
+    assert p0.active
+
+    // Floating-origin shift rebases camera_stack eye & target cleanly!
+    let delta = pe_math.Vec3.new(500.0f32, -10.0f32, 250.0f32)
+    active.shift_origin(delta)
+    if active.gameplay_cameras is .Some(gc) {
+        let v = gc.view()
+        assert w15_approx(v.last_pose.eye.x, p0.eye.x + 500.0, 1e-6)
+        assert w15_approx(v.last_pose.eye.y, p0.eye.y - 10.0, 1e-6)
+        assert w15_approx(v.last_pose.eye.z, p0.eye.z + 250.0, 1e-6)
+    } else {
+        assert false
+    }
+
+    // PECN + W15C trailer snapshot/restore roundtrip preserves W15 state & digest bit-for-bit!
+    let snap_w15 = pe_plugin.PluginState.snapshot(active)
+    assert snap_w15.len() > snap_dormant.len()
+    let restored_w15 = CinemaSimState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut restored_w15, snap_w15.view_of()) catch { _ => { assert false; return } }
+    assert restored_w15.has_gameplay_cameras() && restored_w15.has_anim_mixer() && restored_w15.has_take_recorder()
+    std.test.assert_eq("W15C snapshot roundtrip digest exact", pe_plugin.PluginState.digest(restored_w15), pe_plugin.PluginState.digest(active))
+
+    // Level `carry` clones all 3 independent `std.Cow` fields in O(1); stepping `gameplay_cameras`
+    // NEVER clones `anim_mixer` or `take_recorder`!
+    let carried = CinemaSimState.dormant(11u32)
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(plugin, active, mut carried, info) catch { _ => { assert false; return } }
+    assert carried.has_gameplay_cameras() && carried.has_anim_mixer() && carried.has_take_recorder()
+    if carried.gameplay_cameras is .Some(gc) { assert !gc.is_unique() } else { assert false }
+    if carried.anim_mixer is .Some(am) { assert !am.is_unique() } else { assert false }
+    if carried.take_recorder is .Some(tc) { assert !tc.is_unique() } else { assert false }
+
+    let prev_active_steps = match active.gameplay_cameras {
+        .Some(gc) => gc.view().step_count
+        .None => 0u64
+    }
+    let _ = carried.step_w15_camera_with_probe<NoCollisionProbe>(1.0 / 60.0, inp, NoCollisionProbe {})
+    // Only `gameplay_cameras` detached on write; `anim_mixer` and `take_recorder` remain shared with `active`!
+    if active.anim_mixer is .Some(am) { assert !am.is_unique() } else { assert false }
+    if active.take_recorder is .Some(tc) { assert !tc.is_unique() } else { assert false }
+    if carried.gameplay_cameras is .Some(gc) { assert gc.is_unique() } else { assert false }
+    if carried.anim_mixer is .Some(am) { assert !am.is_unique() } else { assert false }
+    if carried.take_recorder is .Some(tc) {
+        assert !tc.is_unique()
+        let v = tc.view()
+        assert v.recording && v.take_name == "live_cap"
+    } else {
+        assert false
+    }
+    // Keep `active` live past the CoW checks and verify stepping `carried` left `active` untouched!
+    if active.gameplay_cameras is .Some(gc) {
+        assert gc.is_unique()
+        std.test.assert_eq("active camera stack untouched by carried step", gc.view().step_count, prev_active_steps)
+    } else {
+        assert false
+    }
+    assert active.has_anim_mixer() && active.has_take_recorder()
+}
+
+// ============================================================================
+// 5. Audit Regression 1: Full Lossless PECN/W15C Step-After-Restore Rollback Parity
+// ============================================================================
+
+priv fn w15_assert_pose_bit_exact(a: GameplayCameraPose, b: GameplayCameraPose) {
+    assert a.active == b.active
+    assert a.active_mode_count == b.active_mode_count
+    assert std.f64.to_bits(a.eye.x) == std.f64.to_bits(b.eye.x)
+    assert std.f64.to_bits(a.eye.y) == std.f64.to_bits(b.eye.y)
+    assert std.f64.to_bits(a.eye.z) == std.f64.to_bits(b.eye.z)
+    assert std.f64.to_bits(a.target.x) == std.f64.to_bits(b.target.x)
+    assert std.f64.to_bits(a.target.y) == std.f64.to_bits(b.target.y)
+    assert std.f64.to_bits(a.target.z) == std.f64.to_bits(b.target.z)
+    assert std.f64.to_bits(a.rotation.x) == std.f64.to_bits(b.rotation.x)
+    assert std.f64.to_bits(a.rotation.y) == std.f64.to_bits(b.rotation.y)
+    assert std.f64.to_bits(a.rotation.z) == std.f64.to_bits(b.rotation.z)
+    assert std.f64.to_bits(a.rotation.w) == std.f64.to_bits(b.rotation.w)
+    assert std.f64.to_bits(a.fov_deg) == std.f64.to_bits(b.fov_deg)
+    assert std.f64.to_bits(a.focus_distance_m) == std.f64.to_bits(b.focus_distance_m)
+    assert std.f64.to_bits(a.aperture) == std.f64.to_bits(b.aperture)
+    assert std.f64.to_bits(a.dof_blur_scale) == std.f64.to_bits(b.dof_blur_scale)
+    assert std.f64.to_bits(a.roll_rad) == std.f64.to_bits(b.roll_rad)
+    assert std.f64.to_bits(a.collision_pull_in) == std.f64.to_bits(b.collision_pull_in)
+    assert std.f64.to_bits(a.shake_intensity) == std.f64.to_bits(b.shake_intensity)
+}
+
+priv fn w15_make_rollback_frame(step: u32) -> TakeTickInput {
+    let tick = 50u32 + step
+    let sf = step.to_f64()
+    let frame = TakeTickInput.empty()
+    frame.actors.push(TakeActorSample {
+        actor_id: "hero"
+        position: pe_math.DVec3 { x: sf * 0.15, y: 0.2 * std.f64.sin(sf * 0.2), z: -sf * 0.1 }
+        rotation: dquat_from_rotation_y(sf * 0.03)
+        scale: pe_math.DVec3.one()
+    })
+    // Holds static until step 22 -> has pending hold-corner at snapshot time (step 15), then moves!
+    let guard_x = if step < 22u32 { -4.0 } else { -4.0 + (step - 22u32).to_f64() * 0.25 }
+    frame.actors.push(TakeActorSample {
+        actor_id: "guard"
+        position: pe_math.DVec3 { x: guard_x, y: 0.0, z: -2.0 }
+        rotation: pe_math.DQuat.identity()
+        scale: pe_math.DVec3.one()
+    })
+    // Camera holds static ticks 10..24 -> pending camera hold-corner across restore!
+    let cam_x = if step < 10u32 { sf * 0.2 } else if step < 25u32 { 2.0 } else { 2.0 + (step - 25u32).to_f64() * 0.3 }
+    frame.cameras.push(TakeCameraSample {
+        camera_id: "main_cam"
+        position: pe_math.DVec3 { x: cam_x, y: 2.5, z: 6.0 }
+        rotation: dquat_from_rotation_y(cam_x * 0.05)
+        fov_deg: 55.0 - cam_x * 0.5
+        focus_distance_m: 8.0
+        aperture: 2.8
+    })
+    // Sparse skeleton: bone 2 moves continuously, bone 3 wakes up at step 25, blendshape wakes up at step 28!
+    let sk_bones = w15_make_bone_pose(4u64)
+    sk_bones[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.1 * sf, z: 0.0 }, dquat_from_rotation_y(0.05 * sf), pe_math.DVec3.one())
+    if step >= 25u32 {
+        sk_bones[3u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: (step - 25u32).to_f64() * 0.1, y: 0.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+    }
+    let bnames = Vec.with_capacity<str>(2u64)
+    bnames.push("blink"); bnames.push("smile")
+    let bvals = Vec.with_capacity<f64>(2u64)
+    bvals.push(if step >= 28u32 { (step - 28u32).to_f64() * 0.1 } else { 0.0 })
+    bvals.push(0.0)
+    frame.skeletons.push(TakeSkeletonSample {
+        actor_id: "hero", bones: move sk_bones, blendshape_names: move bnames, blendshapes: move bvals
+    })
+    if step == 12u32 || step == 30u32 {
+        frame.events.push(RecordedTakeEvent { tick, category: "marker", name: "hit_${step}", payload_json: "{}" })
+    }
+    frame
+}
+
+test "w15_audit_p0_full_lossless_pecn_w15c_rollback_parity_30_ticks_after_restore" {
+    let orig = CinemaSimState.dormant(777u32)
+    orig.ensure_w15_runtime(4u64)
+
+    // 1. Populate GameplayCameraStack with multi-mode active stack mid-blend + ADS recoil + rail + trauma shake!
+    if std.mem.replace(mut orig.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+        let gc = move gc_in
+        let own = gc.edit()
+        own[0u64].push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+        own[0u64].push_mode("lock", 20i32, .TargetLockOn { cfg: TargetLockOnConfig.default() }, 0.6, .SmoothStep)
+        own[0u64].push_mode("ads", 30i32, .AimDownSights { cfg: AimDownSightsConfig.default() }, 0.5, .CubicEaseInOut)
+        let pts: [pe_math.DVec3; 3] = [
+            pe_math.DVec3 { x: -4.0, y: 2.0, z: 4.0 },
+            pe_math.DVec3 { x: 0.0, y: 2.5, z: 3.0 },
+            pe_math.DVec3 { x: 4.0, y: 2.0, z: 4.0 },
+        ]
+        let sf_cfg = RailCameraConfig.from_waypoints(pts, true)
+        sf_cfg.auto_advance_mps = 2.5
+        own[0u64].push_mode("rail", 40i32, .SplineFollow { cfg: move sf_cfg }, 0.8, .ExpSpring)
+        let _ = own[0u64].add_ads_recoil("ads", 0.12, -0.04, 0.02, 0.06)
+        own[0u64].set_shake(TraumaShake.preset_explosion(777u32))
+        own[0u64].add_trauma(0.85)
+        orig.gameplay_cameras = .Some(move gc)
+    }
+
+    // 2. Populate AnimMixerEvaluator with custom bind pose, 2 clips, bone mask, override & additive tracks
+    if std.mem.replace(mut orig.anim_mixer, Option<std.Cow<AnimMixerEvaluator>>.None) is .Some(am_in) {
+        let am = move am_in
+        let own = am.edit()
+        let bp = w15_make_bone_pose(4u64)
+        bp[1u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+        own[0u64].set_bind_pose(move bp)
+
+        let c_walk = AnimClip.new("walk", 4u64, 40.0)
+        let k0 = w15_make_bone_pose(4u64)
+        let k40 = w15_make_bone_pose(4u64)
+        k40[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 2.0 }, dquat_from_rotation_y(0.6), pe_math.DVec3.one())
+        k40[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.2, y: 0.3, z: 0.0 }, dquat_from_rotation_y(0.9), pe_math.DVec3.one())
+        c_walk.push_keyframe(0.0, move k0)
+        c_walk.push_keyframe(40.0, move k40)
+        own[0u64].register_clip(move c_walk)
+
+        let c_add = AnimClip.new("add_nod", 4u64, 20.0)
+        c_add.set_reference_pose(w15_make_bone_pose(4u64))
+        let a0 = w15_make_bone_pose(4u64)
+        let a20 = w15_make_bone_pose(4u64)
+        a20[3u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.15, z: 0.0 }, dquat_from_rotation_y(-0.35), pe_math.DVec3.one())
+        c_add.push_keyframe(0.0, move a0)
+        c_add.push_keyframe(20.0, move a20)
+        own[0u64].register_clip(move c_add)
+
+        let tr1 = AnimMixerTrack.new("t_walk", "walk", 0.0, 120.0, .Override)
+        tr1.loop_mode = .Loop
+        tr1.extract_root_motion = true
+        tr1.priority = 10i32
+        own[0u64].add_track(move tr1)
+
+        let tr2 = AnimMixerTrack.new("t_nod", "add_nod", 5.0, 90.0, .Additive)
+        tr2.loop_mode = .PingPong
+        tr2.ease_in_ticks = 8.0
+        tr2.bone_mask = .Some(BoneMask.from_indices("head", 4u64, [3u64], 1.0))
+        tr2.priority = 20i32
+        own[0u64].add_track(move tr2)
+        orig.anim_mixer = .Some(move am)
+    }
+
+    // 3. Start TakeRecorder and run 16 ticks (mid-blend, mid-shake, mid-recording with pending hold-corners!)
+    if std.mem.replace(mut orig.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        let own = tc.edit()
+        own[0u64].start("rollback_take", 50u32, [60u32, 1u32], TakeCompressionConfig.default())
+        orig.take_recorder = .Some(move tc)
+    }
+
+    let inp = GameplayCameraInput.default()
+    inp.has_lock_target = true
+    inp.lock_target_pos = pe_math.DVec3 { x: 3.0, y: 1.5, z: -8.0 }
+
+    for step in 0u32..16u32 {
+        inp.player_pos = pe_math.DVec3 { x: step.to_f64() * 0.12, y: 0.0, z: -step.to_f64() * 0.08 }
+        inp.player_vel = pe_math.DVec3 { x: 2.0, y: 0.0, z: -1.5 }
+        inp.yaw_delta_rad = 0.02
+        let _ = orig.step_w15_camera_with_probe<NoCollisionProbe>(1.0 / 60.0, inp, NoCollisionProbe {})
+        orig.record_w15_take_tick(50u32 + step, w15_make_rollback_frame(step))
+    }
+
+    // Also start blending out "rail" right before snapshot to exercise `blending_out` serialization!
+    if std.mem.replace(mut orig.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+        let gc = move gc_in
+        let own = gc.edit()
+        assert own[0u64].pop_mode("rail", 0.35, .SmoothStep)
+        orig.gameplay_cameras = .Some(move gc)
+    }
+
+    // 4. Take snapshot mid-blend / mid-recording and restore into a completely blank CinemaSimState!
+    let snap = pe_plugin.PluginState.snapshot(orig)
+    let restored = CinemaSimState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut restored, snap.view_of()) catch { _ => { assert false; return } }
+    std.test.assert_eq("mid-run snapshot digest exact", pe_plugin.PluginState.digest(restored), pe_plugin.PluginState.digest(orig))
+
+    // 5. Step BOTH `orig` and `restored` 30 MORE ticks and verify BIT-IDENTICAL outputs on every single tick!
+    for step in 16u32..46u32 {
+        inp.player_pos = pe_math.DVec3 { x: step.to_f64() * 0.12, y: 0.0, z: -step.to_f64() * 0.08 }
+        inp.player_vel = pe_math.DVec3 { x: 2.0, y: 0.0, z: -1.5 }
+        inp.yaw_delta_rad = 0.015
+        let p_orig = orig.step_w15_camera_with_probe<NoCollisionProbe>(1.0 / 60.0, inp, NoCollisionProbe {})
+        let p_rest = restored.step_w15_camera_with_probe<NoCollisionProbe>(1.0 / 60.0, inp, NoCollisionProbe {})
+        w15_assert_pose_bit_exact(p_orig, p_rest)
+
+        let t_now = step.to_f64()
+        let t_prev = (step - 1u32).to_f64()
+        let .Some(a_orig) = orig.evaluate_w15_anim_at(t_now, .Some(t_prev)) else { assert false; return }
+        let .Some(a_rest) = restored.evaluate_w15_anim_at(t_now, .Some(t_prev)) else { assert false; return }
+        std.test.assert_eq("anim pose bit-exact after restore", a_rest.digest(), a_orig.digest())
+
+        orig.record_w15_take_tick(50u32 + step, w15_make_rollback_frame(step))
+        restored.record_w15_take_tick(50u32 + step, w15_make_rollback_frame(step))
+    }
+
+    // Finalize recorded takes from BOTH runs and verify bit-identical TAKE1 binary output!
+    let .Some(t_orig) = orig.stop_w15_take() else { assert false; return }
+    let .Some(t_rest) = restored.stop_w15_take() else { assert false; return }
+    let bin_orig = encode_take_binary(t_orig)
+    let bin_rest = encode_take_binary(t_rest)
+    std.test.assert_eq("TAKE1 len bit-identical after 30 post-restore ticks", bin_rest.len(), bin_orig.len())
+    std.test.assert_eq("TAKE1 digest bit-identical after 30 post-restore ticks", pe_codec.digest(bin_rest.view_of()), pe_codec.digest(bin_orig.view_of()))
+    std.test.assert_eq("final PECN digest bit-identical after 30 post-restore ticks", pe_plugin.PluginState.digest(restored), pe_plugin.PluginState.digest(orig))
+
+    // 6. Also verify partial subset trailer (ONLY `gameplay_cameras` mounted -> other 2 stay `.None`)
+    let cam_only = CinemaSimState.dormant(9u32)
+    cam_only.ensure_gameplay_cameras()
+    let snap_cam_only = pe_plugin.PluginState.snapshot(cam_only)
+    let rest_cam_only = CinemaSimState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut rest_cam_only, snap_cam_only.view_of()) catch { _ => { assert false; return } }
+    assert rest_cam_only.has_gameplay_cameras() && !rest_cam_only.has_anim_mixer() && !rest_cam_only.has_take_recorder()
+}
+
+// ============================================================================
+// 6. Audit Regression 2: TAKE1 OOM DoS, NaN/Inf Seek & Independent Skeleton Corners
+// ============================================================================
+
+priv fn w15_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn w15_seal_take1_payload(mut payload: Vec<u8>) {
+    let checksum = pe_codec.digest(payload.view_of())
+    let cb: [u8] = checksum
+    for i in 0u64..cb.len() { payload.push(cb[i]) }
+}
+
+test "w15_audit_p0_take1_oom_dos_and_nan_inf_seek_and_skeleton_corner_ticks" {
+    // 1. Adversarial crafted ~100-byte TAKE1 payload with valid BLAKE3 checksum and actor_count = 0x7FFF_FFFF!
+    let bad = Vec.with_capacity<u8>(112u64)
+    for i in 0u64..5u64 { bad.push(TAKE1_MAGIC[i]) }
+    bad.push(TAKE1_VERSION)
+    w15_push_u32_le(mut bad, 0u32) // empty take_name
+    w15_push_u32_le(mut bad, 60u32); w15_push_u32_le(mut bad, 1u32) // fps
+    w15_push_u32_le(mut bad, 0u32); w15_push_u32_le(mut bad, 10u32); w15_push_u32_le(mut bad, 10u32) // ticks
+    w15_push_u32_le(mut bad, 1u32) // seed
+    w15_push_u32_le(mut bad, 0u32); w15_push_u32_le(mut bad, 0u32) // raw_samples_submitted (u64)
+    w15_push_u32_le(mut bad, 0x7FFF_FFFFu32) // MALICIOUS actor_count = 2^31 - 1!
+    w15_seal_take1_payload(mut bad)
+    assert bad.len() <= 112u64
+    // Must reject cleanly with Err (zero OOM, zero panic)!
+    assert (try decode_take_binary(bad.view_of())).is_err()
+
+    // Also test crafted PECN W15C trailer with malicious count -> clean RestoreFailed Err!
+    let base_snap = pe_plugin.PluginState.snapshot(CinemaSimState.dormant(1u32))
+    let bad_pecn = Vec.with_capacity<u8>(base_snap.len() + 64u64)
+    for i in 0u64..base_snap.len() { bad_pecn.push(base_snap[i]) }
+    for i in 0u64..4u64 { bad_pecn.push(W15C_TRAILER_MAGIC[i]) }
+    w15_push_u32_le(mut bad_pecn, W15C_TRAILER_VERSION)
+    bad_pecn.push(0x04u8) // take_recorder flag only
+    bad_pecn.push(1u8) // recording = true
+    w15_push_u32_le(mut bad_pecn, 0x7FFF_FFFFu32) // malicious take_name string length
+    let bad_rest = CinemaSimState.dormant(0u32)
+    let pec_err = false
+    pe_plugin.PluginState.restore(mut bad_rest, bad_pecn.view_of()) catch { _ => { pec_err = true } }
+    assert pec_err
+
+    // 2. NaN / +Inf / -Inf seek regression on both Linear and Cubic TakePlayer!
+    let rec = TakeRecorder.dormant(19u32)
+    rec.start("nan_test", 10u32, [60u32, 1u32], TakeCompressionConfig.default())
+    for step in 0u32..5u32 {
+        let f = TakeTickInput.empty()
+        f.actors.push(TakeActorSample {
+            actor_id: "a", position: pe_math.DVec3 { x: step.to_f64() * 2.0, y: 0.0, z: 0.0 },
+            rotation: pe_math.DQuat.identity(), scale: pe_math.DVec3.one()
+        })
+        f.cameras.push(TakeCameraSample {
+            camera_id: "c", position: pe_math.DVec3 { x: 0.0, y: 2.0, z: step.to_f64() },
+            rotation: pe_math.DQuat.identity(), fov_deg: 50.0 + step.to_f64(), focus_distance_m: 5.0, aperture: 2.8
+        })
+        f.events.push(RecordedTakeEvent { tick: 10u32 + step, category: "marker", name: "m", payload_json: "{}" })
+        rec.record_tick(10u32 + step, f)
+    }
+    let tk = rec.stop()
+    let pl_lin = TakePlayer.new(tk.clone_take(), .Linear)
+    let pl_cub = TakePlayer.new(move tk, .Cubic)
+
+    let nan_v = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    let s_nan_l = pl_lin.seek(nan_v)
+    let s_nan_c = pl_cub.seek(nan_v)
+    let s_pinf_l = pl_lin.seek(pos_inf)
+    let s_pinf_c = pl_cub.seek(pos_inf)
+    let s_ninf_l = pl_lin.seek(neg_inf)
+    let s_ninf_c = pl_cub.seek(neg_inf)
+
+    assert std.f64.is_finite(s_nan_l.tick) && std.f64.is_finite(s_nan_l.actors[0u64].position.x) && std.f64.is_finite(s_nan_l.cameras[0u64].fov_deg)
+    assert std.f64.is_finite(s_nan_c.tick) && std.f64.is_finite(s_nan_c.actors[0u64].position.x) && std.f64.is_finite(s_nan_c.cameras[0u64].fov_deg)
+    assert w15_approx(s_ninf_l.actors[0u64].position.x, 0.0, 1e-9)
+    assert w15_approx(s_ninf_c.actors[0u64].position.x, 0.0, 1e-9)
+    assert w15_approx(s_pinf_l.actors[0u64].position.x, 8.0, 1e-9)
+    assert w15_approx(s_pinf_c.actors[0u64].position.x, 8.0, 1e-9)
+    assert s_nan_l.events_at_tick.is_empty() && s_pinf_l.events_at_tick.is_empty() && s_ninf_l.events_at_tick.is_empty()
+
+    // 3. Independent bone & blendshape corner ticks in `record_skeleton`!
+    let sk_rec = TakeRecorder.dormant(23u32)
+    sk_rec.start("skel_corners", 0u32, [60u32, 1u32], TakeCompressionConfig.default())
+    let names_arr: [str; 1] = ["blink"]
+    let empty_names: [str; 0] = []
+    let empty_shapes: [f64; 0] = []
+    let b_rest = w15_make_bone_pose(2u64)
+    let sh0: [f64; 1] = [0.0]
+    // Tick 0: initial baseline (bone 1 at 0.0, blink at 0.0)
+    sk_rec.record_skeleton(0u32, "hero", b_rest.view_of(), names_arr, sh0)
+    // Ticks 1..4: both bone & blendshape held at 0.0 (skipped -> last_seen_shape_tick = 4)
+    for t in 1u32..=4u32 {
+        sk_rec.record_skeleton(t, "hero", b_rest.view_of(), names_arr, sh0)
+    }
+    // Ticks 5..8: only bones sampled (empty blendshape slice) -> last_seen_bone_tick = 8 while last_seen_shape_tick stays 4!
+    for t in 5u32..=8u32 {
+        sk_rec.record_skeleton(t, "hero", b_rest.view_of(), empty_names, empty_shapes)
+    }
+    // Tick 9: BOTH bone 1 and blendshape 0 jump!
+    // Bone corner MUST be stamped at tick 8, blendshape corner MUST be stamped at tick 4 (distinct ticks!).
+    let b_moved = w15_make_bone_pose(2u64)
+    b_moved[1u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+    let sh1: [f64; 1] = [1.0]
+    sk_rec.record_skeleton(9u32, "hero", b_moved.view_of(), names_arr, sh1)
+
+    let sk_take = sk_rec.stop()
+    let kfs = sk_take.skeleton_tracks[0u64].keyframes
+    // Keyframes must be strictly sorted ascending: tick 0, tick 4 (shape corner), tick 8 (bone corner), tick 9 (jump)!
+    std.test.assert_eq("distinct bone & shape corner keyframes count", kfs.len(), 4u64)
+    std.test.assert_eq("kf0 tick", kfs[0u64].tick, 0u32)
+    std.test.assert_eq("kf1 shape corner tick", kfs[1u64].tick, 4u32)
+    std.test.assert_eq("kf2 bone corner tick", kfs[2u64].tick, 8u32)
+    std.test.assert_eq("kf3 moved tick", kfs[3u64].tick, 9u32)
+    std.test.assert_eq("kf1 has shape corner only", kfs[1u64].blendshape_deltas.len(), 1u64)
+    std.test.assert_eq("kf1 has no bone corner", kfs[1u64].bone_deltas.len(), 0u64)
+    std.test.assert_eq("kf2 has bone corner only", kfs[2u64].bone_deltas.len(), 1u64)
+    std.test.assert_eq("kf2 has no shape corner", kfs[2u64].blendshape_deltas.len(), 0u64)
+}
+
+// ============================================================================
+// 7. Audit Regression 3: Live TakeRecorder Continuous Across 5,000 m Origin Shift
+// ============================================================================
+
+test "w15_audit_p1_take_recorder_floating_origin_5000m_zero_discontinuity" {
+    let sim = CinemaSimState.dormant(31u32)
+    sim.ensure_take_recorder()
+    if std.mem.replace(mut sim.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        let own = tc.edit()
+        own[0u64].start("origin_shift_take", 0u32, [60u32, 1u32], TakeCompressionConfig.default())
+        sim.take_recorder = .Some(move tc)
+    }
+
+    // Record ticks 0..9 in original coordinate frame (around x = +5000 m)
+    for t in 0u32..10u32 {
+        let tf = t.to_f64()
+        let f = TakeTickInput.empty()
+        f.actors.push(TakeActorSample {
+            actor_id: "hero", position: pe_math.DVec3 { x: 4990.0 + tf, y: 0.0, z: 0.0 },
+            rotation: pe_math.DQuat.identity(), scale: pe_math.DVec3.one()
+        })
+        // Guard holds static at 4995.0 across the shift seam (exercises pending hold-corner shifting!)
+        f.actors.push(TakeActorSample {
+            actor_id: "guard", position: pe_math.DVec3 { x: 4995.0, y: 0.0, z: -2.0 },
+            rotation: pe_math.DQuat.identity(), scale: pe_math.DVec3.one()
+        })
+        f.cameras.push(TakeCameraSample {
+            camera_id: "cam", position: pe_math.DVec3 { x: 4980.0 + tf * 0.5, y: 2.0, z: 5.0 },
+            rotation: pe_math.DQuat.identity(), fov_deg: 60.0, focus_distance_m: 8.0, aperture: 2.8
+        })
+        f.cameras.push(TakeCameraSample {
+            camera_id: "cam_static", position: pe_math.DVec3 { x: 4970.0, y: 3.0, z: 5.0 },
+            rotation: pe_math.DQuat.identity(), fov_deg: 50.0, focus_distance_m: 8.0, aperture: 4.0
+        })
+        sim.record_w15_take_tick(t, f)
+    }
+
+    // Apply 5,000 m floating-origin shift (`delta = (-5000, 0, 0)`) mid-recording!
+    sim.shift_origin(pe_math.Vec3.new(-5000.0f32, 0.0f32, 0.0f32))
+
+    // Continue recording ticks 10..19 in the shifted coordinate frame!
+    for t in 10u32..20u32 {
+        let tf = t.to_f64()
+        let f = TakeTickInput.empty()
+        f.actors.push(TakeActorSample {
+            actor_id: "hero", position: pe_math.DVec3 { x: -10.0 + tf, y: 0.0, z: 0.0 },
+            rotation: pe_math.DQuat.identity(), scale: pe_math.DVec3.one()
+        })
+        // Guard holds at -5.0 until tick 14, then walks +0.5 m/tick from tick 15..19!
+        let gx = if t < 15u32 { -5.0 } else { -5.0 + (t - 14u32).to_f64() * 0.5 }
+        f.actors.push(TakeActorSample {
+            actor_id: "guard", position: pe_math.DVec3 { x: gx, y: 0.0, z: -2.0 },
+            rotation: pe_math.DQuat.identity(), scale: pe_math.DVec3.one()
+        })
+        f.cameras.push(TakeCameraSample {
+            camera_id: "cam", position: pe_math.DVec3 { x: -20.0 + tf * 0.5, y: 2.0, z: 5.0 },
+            rotation: pe_math.DQuat.identity(), fov_deg: 60.0, focus_distance_m: 8.0, aperture: 2.8
+        })
+        let csx = if t < 15u32 { -30.0 } else { -30.0 + (t - 14u32).to_f64() * 1.0 }
+        f.cameras.push(TakeCameraSample {
+            camera_id: "cam_static", position: pe_math.DVec3 { x: csx, y: 3.0, z: 5.0 },
+            rotation: pe_math.DQuat.identity(), fov_deg: 50.0, focus_distance_m: 8.0, aperture: 4.0
+        })
+        sim.record_w15_take_tick(t, f)
+    }
+
+    let .Some(take) = sim.stop_w15_take() else { assert false; return }
+    let pl = TakePlayer.new(move take, .Linear)
+
+    // Hero must advance smoothly +1.0 m/tick across EVERY tick including the 9 -> 10 origin-shift seam!
+    let prev_x = pl.seek(0.0).actors[0u64].position.x
+    assert w15_approx(prev_x, -10.0, 1e-6)
+    for t in 1u32..20u32 {
+        let cur = pl.seek(t.to_f64())
+        let hx = cur.actors[0u64].position.x
+        assert w15_approx(hx - prev_x, 1.0, 1e-6)
+        prev_x = hx
+    }
+    // Fractional check right on the seam (tick 9.5 -> hero x = -0.5, cam x = -15.25)
+    let seam = pl.seek(9.5)
+    assert w15_approx(seam.actors[0u64].position.x, -0.5, 1e-6)
+    assert w15_approx(seam.cameras[0u64].position.x, -15.25, 1e-6)
+    // Pending hold-corners on guard & cam_static shifted cleanly: zero 5,000 m spike at ticks 9, 10, 14!
+    assert w15_approx(pl.seek(9.0).actors[1u64].position.x, -5.0, 1e-6)
+    assert w15_approx(pl.seek(14.0).actors[1u64].position.x, -5.0, 1e-6)
+    assert w15_approx(pl.seek(16.0).actors[1u64].position.x, -4.0, 1e-6)
+    assert w15_approx(pl.seek(14.0).cameras[1u64].position.x, -30.0, 1e-6)
+    assert w15_approx(pl.seek(16.0).cameras[1u64].position.x, -28.0, 1e-6)
+}
+
+// ============================================================================
+// 8. Audit Regression 4: Wall Pull-In w/ Shoulder Offset, Lock-On Degeneracy,
+//    Analytic Damped Spring & `push_mode` Continuity
+// ============================================================================
+
+test "w15_audit_p1_gameplay_cameras_wall_pullin_lockon_degeneracy_analytic_spring_and_push_continuity" {
+    // 1. Wall collision pull-in with large shoulder offset = (1.5, 0.5, 0.0), arm_length = 2.0, wall at t = 0.5!
+    let stack = GameplayCameraStack.new(55u32)
+    let cfg = ThirdPersonOrbitConfig.default()
+    cfg.pivot_offset = pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }
+    cfg.shoulder_offset = pe_math.DVec3 { x: 1.5, y: 0.5, z: 0.0 }
+    cfg.arm_length_m = 2.0
+    cfg.initial_yaw_rad = 0.0
+    cfg.initial_pitch_rad = 0.0
+    cfg.wall_margin_m = 0.12
+    stack.push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: move cfg }, 0.0, .Linear)
+
+    let inp = GameplayCameraInput.default()
+    inp.player_pos = pe_math.DVec3.zero()
+    let anchor = pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }
+    // Unobstructed desired eye = anchor + (1.5, 0.5, 2.0), full_span = sqrt(1.5^2 + 0.5^2 + 2.0^2) = sqrt(6.5)
+    let desired_eye = pe_math.DVec3 { x: 1.5, y: 2.0, z: 2.0 }
+    let wall_hit_pt = anchor.lerp(desired_eye, 0.5)
+    let p_hit = stack.step_with_callback(1.0 / 60.0, inp, |_piv: pe_math.DVec3, _eye: pe_math.DVec3, _r: f64| -> Option<f64> {
+        .Some(0.5)
+    })
+    let eye_to_wall = wall_hit_pt.sub(p_hit.eye).length()
+    let eye_dist_from_anchor = p_hit.eye.sub(anchor).length()
+    let wall_dist_from_anchor = wall_hit_pt.sub(anchor).length()
+    // Eye MUST stay strictly before the wall hit point with clearance >= wall_margin (0.12 m)!
+    assert eye_dist_from_anchor < wall_dist_from_anchor
+    assert eye_to_wall >= 0.12 - 1e-9
+
+    // Also verify TargetLockOn wall pull-in with large shoulder offset never clips past wall at t = 0.5!
+    let lk_wall_stack = GameplayCameraStack.new(56u32)
+    let lkw_cfg = TargetLockOnConfig.default()
+    lkw_cfg.shoulder_offset = pe_math.DVec3 { x: 1.5, y: 0.5, z: 0.0 }
+    lkw_cfg.base_arm_length_m = 2.0
+    lkw_cfg.wall_margin_m = 0.12
+    lk_wall_stack.push_mode("lock", 10i32, .TargetLockOn { cfg: move lkw_cfg }, 0.0, .Linear)
+    inp.has_lock_target = true
+    inp.lock_target_pos = pe_math.DVec3 { x: 0.0, y: 1.45, z: -6.0 }
+    let p_lk_hit = lk_wall_stack.step_with_callback(1.0 / 60.0, inp, |_piv: pe_math.DVec3, _eye: pe_math.DVec3, _r: f64| -> Option<f64> {
+        .Some(0.5)
+    })
+    assert p_lk_hit.collision_pull_in < 0.5
+
+    // 2. TargetLockOn horizontal degeneracy (`horiz < 1e-4`): holds `rt.yaw_rad` with ZERO 180-deg whip-pan!
+    let lock_stack = GameplayCameraStack.new(57u32)
+    lock_stack.push_mode("lock", 10i32, .TargetLockOn { cfg: TargetLockOnConfig.default() }, 0.0, .Linear)
+    inp.player_pos = pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    inp.lock_target_pos = pe_math.DVec3 { x: -5.0, y: 1.45, z: -5.0 } // yaw ~ +pi/4
+    for _ in 0u32..30u32 { let _ = lock_stack.step(1.0 / 60.0, inp) }
+    let yaw_before = lock_stack.entries[0u64].runtime.yaw_rad
+    assert std.f64.abs(yaw_before) > 0.5
+
+    // Move target directly overhead (horiz_raw == 0.0 -> would have called atan2(-0.0, -0.0) = -PI!)
+    inp.lock_target_pos = pe_math.DVec3 { x: 0.0, y: 6.0, z: 0.0 }
+    for _ in 0u32..10u32 {
+        let p_deg = lock_stack.step(1.0 / 60.0, inp)
+        assert std.f64.is_finite(p_deg.eye.x) && std.f64.is_finite(p_deg.rotation.w)
+    }
+    let yaw_after = lock_stack.entries[0u64].runtime.yaw_rad
+    assert std.f64.abs(gcam_wrap_angle_rad(yaw_after - yaw_before)) < 1e-6
+
+    // 3. Analytic damped spring unconditional stability for large `dt = 1.0 s` across all 3 damping regimes!
+    let zetas: [f64; 3] = [0.4, 1.0, 2.5] // under-damped, critically damped, over-damped
+    for zi in 0u64..3u64 {
+        let ads_stack = GameplayCameraStack.new(58u32)
+        let ads_cfg = AimDownSightsConfig.default()
+        ads_cfg.recoil_recovery_omega = 18.0
+        ads_cfg.recoil_damping_ratio = zetas[zi]
+        ads_stack.push_mode("ads", 10i32, .AimDownSights { cfg: move ads_cfg }, 0.0, .Linear)
+        assert ads_stack.add_ads_recoil("ads", 0.25, 0.1, -0.08, 0.12)
+        let p_big_dt = ads_stack.step(1.0, inp)
+        assert std.f64.is_finite(p_big_dt.eye.x) && std.f64.is_finite(p_big_dt.rotation.w)
+        // Must have decayed cleanly (never exploded like 4-substep Euler!)
+        assert std.f64.abs(ads_stack.entries[0u64].runtime.recoil_pitch_rad) < 0.05
+        assert std.f64.abs(ads_stack.entries[0u64].runtime.recoil_kickback_m) < 0.05
+    }
+
+    // 4. `push_mode` updating an existing ID preserves `runtime` continuity (yaw, pitch, smoothed pivot, weight)!
+    let cont_stack = GameplayCameraStack.new(59u32)
+    cont_stack.push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+    let c_inp = GameplayCameraInput.default()
+    c_inp.player_pos = pe_math.DVec3 { x: 10.0, y: 0.0, z: -5.0 }
+    c_inp.yaw_delta_rad = 0.9
+    let _ = cont_stack.step(1.0 / 60.0, c_inp)
+    c_inp.yaw_delta_rad = 0.0
+    let saved_yaw = cont_stack.entries[0u64].runtime.yaw_rad
+    let saved_piv = cont_stack.entries[0u64].runtime.smoothed_pivot
+    assert w15_approx(saved_yaw, 0.9, 1e-6)
+
+    // Re-push "orbit" with updated FOV (75 deg) and non-zero blend duration -> runtime MUST NOT reset!
+    let updated_cfg = ThirdPersonOrbitConfig.default()
+    updated_cfg.fov_deg = 75.0
+    cont_stack.push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: move updated_cfg }, 0.25, .SmoothStep)
+    assert w15_approx(cont_stack.entries[0u64].runtime.yaw_rad, saved_yaw, 1e-9)
+    assert w15_approx(cont_stack.entries[0u64].runtime.smoothed_pivot.x, saved_piv.x, 1e-9)
+    assert w15_approx(cont_stack.entries[0u64].blend_weight, 1.0, 1e-9)
+    let p_cont = cont_stack.step(1.0 / 60.0, c_inp)
+    assert w15_approx(p_cont.fov_deg, 75.0, 1e-6)
+    assert w15_approx(cont_stack.entries[0u64].runtime.yaw_rad, saved_yaw, 1e-9)
+}
+
+// ============================================================================
+// 9. Audit Regression 5: AnimMixer Priority Override, Loop-Wrap Root Rotation,
+//    Root Rotation Zeroing & `Once` vs `HoldLast`
+// ============================================================================
+
+test "w15_audit_p1_anim_mixer_priority_override_loop_wrap_root_rotation_and_once_vs_holdlast" {
+    // 1. Overlapping-bone priority-layered alpha blending vs equal-priority proportional blending!
+    let mx = AnimMixerEvaluator.new(4u64)
+
+    let c_low = AnimClip.new("low", 4u64, 30.0)
+    let l0 = w15_make_bone_pose(4u64)
+    l0[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }, dquat_from_rotation_y(0.2), pe_math.DVec3.one())
+    c_low.push_keyframe(0.0, move l0)
+    let l30 = w15_make_bone_pose(4u64)
+    l30[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }, dquat_from_rotation_y(0.2), pe_math.DVec3.one())
+    c_low.push_keyframe(30.0, move l30)
+    mx.register_clip(move c_low)
+
+    let c_high = AnimClip.new("high", 4u64, 30.0)
+    let h0 = w15_make_bone_pose(4u64)
+    h0[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 9.0, y: 0.0, z: 0.0 }, dquat_from_rotation_y(1.2), pe_math.DVec3.one())
+    c_high.push_keyframe(0.0, move h0)
+    let h30 = w15_make_bone_pose(4u64)
+    h30[2u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 9.0, y: 0.0, z: 0.0 }, dquat_from_rotation_y(1.2), pe_math.DVec3.one())
+    c_high.push_keyframe(30.0, move h30)
+    mx.register_clip(move c_high)
+
+    let tr_low = AnimMixerTrack.new("t_low", "low", 0.0, 60.0, .Override)
+    tr_low.priority = 0i32
+    tr_low.weight = 1.0
+    mx.add_track(move tr_low)
+
+    let tr_high = AnimMixerTrack.new("t_high", "high", 0.0, 60.0, .Override)
+    tr_high.priority = 100i32
+    tr_high.weight = 1.0
+    mx.add_track(move tr_high)
+
+    // priority=100, weight=1.0 MUST get 100% over priority=0, weight=1.0 on overlapping bone 2!
+    let p_full = mx.evaluate_at(10.0)
+    assert w15_approx(p_full.bones[2u64].translation.x, 9.0, 1e-9)
+    assert gcam_quat_angle_rad(p_full.bones[2u64].rotation, dquat_from_rotation_y(1.2)) < 1e-6
+
+    // priority=100, weight=0.25 MUST alpha-blend 75% lower + 25% higher -> x = 1 + 0.25*(9-1) = 3.0, yaw = 0.45!
+    mx.tracks[1u64].weight = 0.25
+    let p_partial = mx.evaluate_at(10.0)
+    assert w15_approx(p_partial.bones[2u64].translation.x, 3.0, 1e-9)
+    assert gcam_quat_angle_rad(p_partial.bones[2u64].rotation, dquat_from_rotation_y(0.45)) < 1e-6
+
+    // Equal priority tracks (priority=0, weights 0.3 & 0.7) blend proportionally -> x = 0.3*1 + 0.7*9 = 6.6!
+    mx.tracks[0u64].weight = 0.3
+    mx.tracks[1u64].priority = 0i32
+    mx.tracks[1u64].weight = 0.7
+    let p_eq = mx.evaluate_at(10.0)
+    assert w15_approx(p_eq.bones[2u64].translation.x, 6.6, 1e-9)
+    assert gcam_quat_angle_rad(p_eq.bones[2u64].rotation, dquat_from_rotation_y(0.9)) < 1e-6
+
+    // 2. Root-motion `delta_rotation` across `Loop` wrap seam + zeroing BOTH translation AND rotation!
+    let rm_mx = AnimMixerEvaluator.new(2u64)
+    rm_mx.zero_extracted_root_in_pose = true
+    let turn_clip = AnimClip.new("turn_loop", 2u64, 60.0)
+    let tc0 = w15_make_bone_pose(2u64)
+    tc0[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3.zero(), dquat_from_rotation_y(0.0), pe_math.DVec3.one())
+    turn_clip.push_keyframe(0.0, move tc0)
+    let tc30 = w15_make_bone_pose(2u64)
+    tc30[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 1.5 }, dquat_from_rotation_y(f64_to_radians(45.0)), pe_math.DVec3.one())
+    turn_clip.push_keyframe(30.0, move tc30)
+    let tc60 = w15_make_bone_pose(2u64)
+    tc60[0u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 3.0 }, dquat_from_rotation_y(f64_to_radians(90.0)), pe_math.DVec3.one())
+    turn_clip.push_keyframe(60.0, move tc60)
+    rm_mx.register_clip(move turn_clip)
+
+    let tr_turn = AnimMixerTrack.new("t_turn", "turn_loop", 0.0, 200.0, .Override)
+    tr_turn.loop_mode = .Loop
+    tr_turn.extract_root_motion = true
+    rm_mx.add_track(move tr_turn)
+
+    // Step across loop seam 55 -> 65 (10 ticks @ 1.5 deg/tick = +15.0 deg, NOT -75.0 deg!)
+    let p_wrap = rm_mx.evaluate_at_with_prev(65.0, .Some(55.0))
+    assert p_wrap.root_motion.valid
+    assert gcam_quat_angle_rad(p_wrap.root_motion.delta_rotation, dquat_from_rotation_y(f64_to_radians(15.0))) < 1e-6
+    // Multi-cycle forward wrap 55 -> 125 (70 ticks @ 1.5 deg/tick = +105.0 deg!)
+    let p_multi = rm_mx.evaluate_at_with_prev(125.0, .Some(55.0))
+    assert gcam_quat_angle_rad(p_multi.root_motion.delta_rotation, dquat_from_rotation_y(f64_to_radians(105.0))) < 1e-6
+    // Reverse wrap 65 -> 55 (-15.0 deg!)
+    let p_rev = rm_mx.evaluate_at_with_prev(55.0, .Some(65.0))
+    assert gcam_quat_angle_rad(p_rev.root_motion.delta_rotation, dquat_from_rotation_y(f64_to_radians(-15.0))) < 1e-6
+    // BOTH root translation AND root rotation MUST be zeroed in output pose (preventing double rotation)!
+    assert w15_approx(p_wrap.bones[0u64].translation.z, 0.0, 1e-12)
+    assert gcam_quat_angle_rad(p_wrap.bones[0u64].rotation, pe_math.DQuat.identity()) < 1e-12
+
+    // 3. `Once` vs `HoldLast` distinction past `end_tick` AND past `clip_duration`!
+    let once_mx = AnimMixerEvaluator.new(2u64)
+    let hold_mx = AnimMixerEvaluator.new(2u64)
+    let slide = AnimClip.new("slide", 2u64, 30.0)
+    let s0 = w15_make_bone_pose(2u64)
+    let s30 = w15_make_bone_pose(2u64)
+    s30[1u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 5.0, y: 0.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one())
+    slide.push_keyframe(0.0, move s0)
+    slide.push_keyframe(30.0, move s30)
+    once_mx.register_clip(slide.clone_clip())
+    hold_mx.register_clip(move slide)
+
+    let tr_once = AnimMixerTrack.new("t_once", "slide", 0.0, 30.0, .Override)
+    tr_once.loop_mode = .Once
+    once_mx.add_track(move tr_once)
+
+    let tr_hold = AnimMixerTrack.new("t_hold", "slide", 0.0, 30.0, .Override)
+    tr_hold.loop_mode = .HoldLast
+    hold_mx.add_track(move tr_hold)
+
+    // Mid-clip (t = 15): both match at x = 2.5
+    assert w15_approx(once_mx.evaluate_at(15.0).bones[1u64].translation.x, 2.5, 1e-9)
+    assert w15_approx(hold_mx.evaluate_at(15.0).bones[1u64].translation.x, 2.5, 1e-9)
+    // Past `end_tick` (t = 40): `Once` returns zero weight (bind x = 0.0), `HoldLast` holds x = 5.0!
+    let p_once_past = once_mx.evaluate_at(40.0)
+    let p_hold_past = hold_mx.evaluate_at(40.0)
+    std.test.assert_eq("Once inactive past end_tick", p_once_past.active_track_count, 0u32)
+    assert w15_approx(p_once_past.bones[1u64].translation.x, 0.0, 1e-9)
+    std.test.assert_eq("HoldLast active past end_tick", p_hold_past.active_track_count, 1u32)
+    assert w15_approx(p_hold_past.bones[1u64].translation.x, 5.0, 1e-9)
+
+    // Also when track `end_tick` (80) > `clip_duration` (30): at t = 40, `Once` returns 0 while `HoldLast` holds 5.0!
+    once_mx.tracks[0u64].end_tick = 80.0
+    hold_mx.tracks[0u64].end_tick = 80.0
+    assert w15_approx(once_mx.evaluate_at(40.0).bones[1u64].translation.x, 0.0, 1e-9)
+    assert w15_approx(hold_mx.evaluate_at(40.0).bones[1u64].translation.x, 5.0, 1e-9)
+}

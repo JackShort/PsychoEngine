@@ -1,0 +1,2800 @@
+/// UE5.5+ Gameplay Cameras Priority-Blended Camera Stack (`GameplayCameraStack`)
+/// inside `pe-cinema` — pure `@deterministic` `f64`, `caps: []`, zero `std.Unsafe`, zero FFI.
+///
+/// Composable camera modes (`CameraModeKind`):
+/// - `ThirdPersonOrbit`: spring-arm lag, pitch clamp, shoulder offset, look-ahead velocity lead,
+///   deterministic sphere-cast collision pull-in probe + critically-damped recovery spring.
+/// - `TargetLockOn`: dual-subject screen-space safe-box framing (keeps both player and locked
+///   target inside configurable `[left, top, right, bottom]` safe rect), dynamic yaw/pitch
+///   tracking, and adaptive FOV / arm distance solver.
+/// - `AimDownSights`: tight shoulder / first-person zoom, damped recoil kick + spring recovery,
+///   and deterministic multi-harmonic breath sway.
+/// - `FixedRail` / `SplineFollow`: tracks target along a centripetal Catmull-Rom `DollyRail`.
+/// - `CutsceneOverride`: seamlessly blends gameplay cameras into & out of Cinema sequence shots.
+///
+/// Stack guarantees:
+/// - Priority-ordered active mode stack with `Linear`, `SmoothStep`, `CubicEaseInOut`, and
+///   `ExpSpring` blend curves.
+/// - Shortest-arc normalized quaternion SLERP orientation blending (zero 360-degree flips).
+/// - Smooth FOV, focus distance, aperture, DoF blur scale, roll, and clip-plane blending.
+/// - Additive `TraumaShake` layer evaluated in camera-local axes (O(1) skipped when dormant).
+/// - Automatic in-place expired-transition pruning (0 steady-state allocs, O(1) when empty).
+namespace pe_cinema
+
+// ============================================================================
+// 1. Core Enums, Collision Probes & Pose Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CameraModeKind {
+    ThirdPersonOrbit
+    TargetLockOn
+    AimDownSights
+    FixedRail
+    SplineFollow
+    CutsceneOverride
+}
+
+@deterministic
+pub fn CameraModeKind.name(k: CameraModeKind) -> str {
+    match k {
+        .ThirdPersonOrbit => "thirdPersonOrbit"
+        .TargetLockOn => "targetLockOn"
+        .AimDownSights => "aimDownSights"
+        .FixedRail => "fixedRail"
+        .SplineFollow => "splineFollow"
+        .CutsceneOverride => "cutsceneOverride"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraBlendCurve {
+    Linear
+    SmoothStep
+    CubicEaseInOut
+    ExpSpring
+}
+
+@deterministic
+pub fn CameraBlendCurve.eval(curve: CameraBlendCurve, u_in: f64) -> f64 {
+    let u = pe_math.f64_clamp(u_in, 0.0, 1.0)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    match curve {
+        .Linear => u
+        .SmoothStep => u * u * (3.0 - 2.0 * u)
+        .CubicEaseInOut => {
+            if u < 0.5 {
+                4.0 * u * u * u
+            } else {
+                let f = -2.0 * u + 2.0
+                1.0 - (f * f * f) * 0.5
+            }
+        }
+        .ExpSpring => {
+            // Normalized exponential approach (k = 6.0): exact 0.0 at u=0, exact 1.0 at u=1.
+            let k = 6.0
+            let denom = 1.0 - std.f64.exp(-k)
+            pe_math.f64_clamp((1.0 - std.f64.exp(-k * u)) / denom, 0.0, 1.0)
+        }
+    }
+}
+
+/// Deterministic camera collision sphere-cast probe interface.
+/// Returns `Some(t)` with `t in [0.0, 1.0]` as the earliest hit fraction along
+/// `pivot -> desired_eye` for a sphere of `radius` metres, or `.None` if unobstructed.
+pub trait CameraCollisionProbe {
+    fn sphere_cast(p: Self, pivot: pe_math.DVec3, desired_eye: pe_math.DVec3, radius: f64) -> Option<f64>
+}
+
+/// Zero-cost unobstructed collision probe (always returns `.None`).
+@derive(Copy, Eq, Show)
+pub struct NoCollisionProbe {}
+
+impl CameraCollisionProbe for NoCollisionProbe {
+    fn sphere_cast(_p: NoCollisionProbe, _pivot: pe_math.DVec3, _desired_eye: pe_math.DVec3, _radius: f64) -> Option<f64> {
+        .None
+    }
+}
+
+/// Axis-aligned wall/box obstacle for deterministic sphere-cast collision testing (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct CollisionAabb {
+    pub lo: pe_math.DVec3
+    pub hi: pe_math.DVec3
+}
+
+/// Spherical obstacle for deterministic sphere-cast collision testing (32 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct CollisionSphere {
+    pub center: pe_math.DVec3
+    pub radius: f64
+}
+
+/// Deterministic obstacle collection implementing `CameraCollisionProbe` (zero allocs on query).
+pub struct ObstacleCollisionProbe {
+    pub boxes: Vec<CollisionAabb>
+    pub spheres: Vec<CollisionSphere>
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.new() -> ObstacleCollisionProbe {
+    ObstacleCollisionProbe {
+        boxes: Vec.new<CollisionAabb>()
+        spheres: Vec.new<CollisionSphere>()
+    }
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.add_box(mut p: ObstacleCollisionProbe, lo: pe_math.DVec3, hi: pe_math.DVec3) {
+    p.boxes.push(CollisionAabb { lo: lo.min(hi), hi: lo.max(hi) })
+}
+
+@deterministic
+pub fn ObstacleCollisionProbe.add_sphere(mut p: ObstacleCollisionProbe, center: pe_math.DVec3, radius: f64) {
+    p.spheres.push(CollisionSphere { center, radius: pe_math.f64_max(radius, 0.0) })
+}
+
+/// Ray vs expanded-AABB slab test returning earliest hit fraction `t in [0.0, 1.0]`.
+@deterministic
+priv fn gcam_ray_aabb_hit(
+    origin: pe_math.DVec3,
+    delta: pe_math.DVec3,
+    lo_in: pe_math.DVec3,
+    hi_in: pe_math.DVec3,
+    radius: f64,
+) -> Option<f64> {
+    let r = pe_math.f64_max(radius, 0.0)
+    let lo = pe_math.DVec3 { x: lo_in.x - r, y: lo_in.y - r, z: lo_in.z - r }
+    let hi = pe_math.DVec3 { x: hi_in.x + r, y: hi_in.y + r, z: hi_in.z + r }
+    let tmin = 0.0
+    let tmax = 1.0
+
+    let o_arr: [f64; 3] = [origin.x, origin.y, origin.z]
+    let d_arr: [f64; 3] = [delta.x, delta.y, delta.z]
+    let lo_arr: [f64; 3] = [lo.x, lo.y, lo.z]
+    let hi_arr: [f64; 3] = [hi.x, hi.y, hi.z]
+
+    for axis in 0u64..3u64 {
+        let d = d_arr[axis]
+        let o = o_arr[axis]
+        if std.f64.abs(d) < 1e-12 {
+            if o < lo_arr[axis] || o > hi_arr[axis] {
+                return .None
+            }
+        } else {
+            let inv_d = 1.0 / d
+            let t0 = (lo_arr[axis] - o) * inv_d
+            let t1 = (hi_arr[axis] - o) * inv_d
+            let a = pe_math.f64_min(t0, t1)
+            let b = pe_math.f64_max(t0, t1)
+            tmin = pe_math.f64_max(tmin, a)
+            tmax = pe_math.f64_min(tmax, b)
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmax < 0.0 || tmin > 1.0 { return .None }
+    .Some(pe_math.f64_clamp(tmin, 0.0, 1.0))
+}
+
+/// Ray vs expanded-sphere intersection returning earliest hit fraction `t in [0.0, 1.0]`.
+@deterministic
+priv fn gcam_ray_sphere_hit(
+    origin: pe_math.DVec3,
+    delta: pe_math.DVec3,
+    center: pe_math.DVec3,
+    total_radius: f64,
+) -> Option<f64> {
+    let a = delta.dot(delta)
+    if a < 1e-12 { return .None }
+    let oc = origin.sub(center)
+    let b = 2.0 * oc.dot(delta)
+    let c = oc.dot(oc) - total_radius * total_radius
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return .None }
+    let sqrt_d = std.f64.sqrt(disc)
+    let t0 = (-b - sqrt_d) / (2.0 * a)
+    let t1 = (-b + sqrt_d) / (2.0 * a)
+    if t1 < 0.0 || t0 > 1.0 { return .None }
+    if t0 >= 0.0 && t0 <= 1.0 { return .Some(t0) }
+    .Some(0.0)
+}
+
+impl CameraCollisionProbe for ObstacleCollisionProbe {
+    fn sphere_cast(p: ObstacleCollisionProbe, pivot: pe_math.DVec3, desired_eye: pe_math.DVec3, radius: f64) -> Option<f64> {
+        let delta = desired_eye.sub(pivot)
+        let best: Option<f64> = .None
+        for i in 0u64..p.boxes.len() {
+            let b = p.boxes[i]
+            if gcam_ray_aabb_hit(pivot, delta, b.lo, b.hi, radius) is .Some(t) {
+                best = match best {
+                    .Some(prev) => .Some(pe_math.f64_min(prev, t))
+                    .None => .Some(t)
+                }
+            }
+        }
+        for i in 0u64..p.spheres.len() {
+            let sp = p.spheres[i]
+            if gcam_ray_sphere_hit(pivot, delta, sp.center, sp.radius + pe_math.f64_max(radius, 0.0)) is .Some(t) {
+                best = match best {
+                    .Some(prev) => .Some(pe_math.f64_min(prev, t))
+                    .None => .Some(t)
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Per-tick gameplay context fed into `GameplayCameraStack.step*` (non-Copy).
+pub struct GameplayCameraInput {
+    pub player_pos: pe_math.DVec3
+    pub player_vel: pe_math.DVec3
+    pub player_rot: pe_math.DQuat
+    pub lock_target_pos: pe_math.DVec3
+    pub has_lock_target: bool
+    /// Incremental yaw input (radians) applied this tick.
+    pub yaw_delta_rad: f64
+    /// Incremental pitch input (radians) applied this tick.
+    pub pitch_delta_rad: f64
+    /// Viewport width / height aspect ratio (default `16.0 / 9.0`).
+    pub aspect_ratio: f64
+    /// Breath stabilization factor in `[0.0, 1.0]` (`1.0` = holding breath, minimal sway).
+    pub hold_breath: f64
+}
+
+@deterministic
+pub fn GameplayCameraInput.default() -> GameplayCameraInput {
+    GameplayCameraInput {
+        player_pos: pe_math.DVec3.zero()
+        player_vel: pe_math.DVec3.zero()
+        player_rot: pe_math.DQuat.identity()
+        lock_target_pos: pe_math.DVec3 { x: 0.0, y: 1.5, z: -8.0 }
+        has_lock_target: false
+        yaw_delta_rad: 0.0
+        pitch_delta_rad: 0.0
+        aspect_ratio: 16.0 / 9.0
+        hold_breath: 0.0
+    }
+}
+
+@deterministic
+pub fn GameplayCameraInput.clone_input(inp: GameplayCameraInput) -> GameplayCameraInput {
+    GameplayCameraInput {
+        player_pos: inp.player_pos
+        player_vel: inp.player_vel
+        player_rot: inp.player_rot
+        lock_target_pos: inp.lock_target_pos
+        has_lock_target: inp.has_lock_target
+        yaw_delta_rad: inp.yaw_delta_rad
+        pitch_delta_rad: inp.pitch_delta_rad
+        aspect_ratio: inp.aspect_ratio
+        hold_breath: inp.hold_breath
+    }
+}
+
+/// Final blended camera pose evaluated by `GameplayCameraStack` (non-Copy).
+pub struct GameplayCameraPose {
+    pub active: bool
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+    pub roll_rad: f64
+    pub collision_pull_in: f64
+    pub shake_intensity: f64
+    pub active_mode_count: u32
+}
+
+@deterministic
+pub fn GameplayCameraPose.dormant() -> GameplayCameraPose {
+    GameplayCameraPose {
+        active: false
+        eye: pe_math.DVec3.zero()
+        target: pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+        rotation: pe_math.DQuat.identity()
+        fov_deg: 60.0
+        focus_distance_m: 10.0
+        aperture: 4.0
+        dof_blur_scale: 0.0
+        near_clip_m: 0.1
+        far_clip_m: 1000.0
+        roll_rad: 0.0
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 0u32
+    }
+}
+
+@deterministic
+pub fn GameplayCameraPose.clone_pose(p: GameplayCameraPose) -> GameplayCameraPose {
+    GameplayCameraPose {
+        active: p.active
+        eye: p.eye
+        target: p.target
+        rotation: p.rotation
+        fov_deg: p.fov_deg
+        focus_distance_m: p.focus_distance_m
+        aperture: p.aperture
+        dof_blur_scale: p.dof_blur_scale
+        near_clip_m: p.near_clip_m
+        far_clip_m: p.far_clip_m
+        roll_rad: p.roll_rad
+        collision_pull_in: p.collision_pull_in
+        shake_intensity: p.shake_intensity
+        active_mode_count: p.active_mode_count
+    }
+}
+
+/// Forward direction (`-Z` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.forward(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }).normalize()
+}
+
+/// Right direction (`+X` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.right(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3.unit_x()).normalize()
+}
+
+/// Up direction (`+Y` local) derived from camera orientation quaternion.
+@deterministic
+pub fn GameplayCameraPose.up(p: GameplayCameraPose) -> pe_math.DVec3 {
+    p.rotation.mul_vec3(pe_math.DVec3.unit_y()).normalize()
+}
+
+/// Projects a world-space point into normalized screen UV `[0, 1] x [0, 1]` using this camera pose.
+/// Returns `Some((u, v, depth))` when `depth > 0`, or `.None` if behind the camera.
+@deterministic
+pub fn GameplayCameraPose.project_world_point(p: GameplayCameraPose, world_pt: pe_math.DVec3, aspect_ratio: f64) -> Option<[f64; 3]> {
+    let rel = world_pt.sub(p.eye)
+    let r = p.right()
+    let u_ax = p.up()
+    let fwd = p.forward()
+    let z = rel.dot(fwd)
+    if z <= 1e-4 { return .None }
+    let x = rel.dot(r)
+    let y = -rel.dot(u_ax)
+    let tan_hy = std.f64.tan(f64_to_radians(pe_math.f64_clamp(p.fov_deg, 1.0, 175.0)) * 0.5)
+    let tan_hx = tan_hy * pe_math.f64_max(aspect_ratio, 0.1)
+    let su = 0.5 + (x / (z * tan_hx)) * 0.5
+    let sv = 0.5 + (y / (z * tan_hy)) * 0.5
+    .Some([su, sv, z])
+}
+
+// ============================================================================
+// 2. Deterministic Quaternion & Damping Math Helpers
+// ============================================================================
+
+@deterministic
+priv fn gcam_dquat_normalize_safe(q: pe_math.DQuat) -> pe_math.DQuat {
+    let len2 = q.dot(q)
+    if !std.f64.is_finite(len2) || len2 < 1e-24 {
+        return pe_math.DQuat.identity()
+    }
+    let inv = 1.0 / std.f64.sqrt(len2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Guaranteed shortest-arc normalized `DQuat` SLERP (zero 360-degree flips across hemisphere flips).
+@deterministic
+pub fn gcam_slerp_shortest(a_in: pe_math.DQuat, b_in: pe_math.DQuat, t_in: f64) -> pe_math.DQuat {
+    let t = pe_math.f64_clamp(t_in, 0.0, 1.0)
+    let a = gcam_dquat_normalize_safe(a_in)
+    let b0 = gcam_dquat_normalize_safe(b_in)
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b0 }
+    let dot_raw = a.dot(b0)
+    let b = if dot_raw < 0.0 { dquat_neg(b0) } else { b0 }
+    let dot = pe_math.f64_clamp(std.f64.abs(dot_raw), 0.0, 1.0)
+    if dot > 0.99995 {
+        return gcam_dquat_normalize_safe(pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        })
+    }
+    let theta = std.f64.acos(dot)
+    let sin_t = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    gcam_dquat_normalize_safe(pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    })
+}
+
+/// Angular distance (radians in `[0, pi]`) between two unit quaternions.
+@deterministic
+pub fn gcam_quat_angle_rad(a_in: pe_math.DQuat, b_in: pe_math.DQuat) -> f64 {
+    let a = gcam_dquat_normalize_safe(a_in)
+    let b = gcam_dquat_normalize_safe(b_in)
+    let dot = pe_math.f64_clamp(std.f64.abs(a.dot(b)), 0.0, 1.0)
+    2.0 * std.f64.acos(dot)
+}
+
+/// Right-handed camera quaternion from world `forward` direction and `roll_rad`.
+/// Matches `CameraView.rotation` (`DMat3.from_cols(right, up, -forward)`).
+@deterministic
+pub fn gcam_look_rotation(forward_in: pe_math.DVec3, roll_rad: f64) -> pe_math.DQuat {
+    let fwd = match dvec3_try_normalize(forward_in) {
+        .Some(f) => f
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let (right, up) = camera_basis(fwd, roll_rad)
+    let m = pe_math.DMat3.from_cols(right, up, fwd.neg())
+    gcam_dquat_normalize_safe(dquat_from_dmat3(m))
+}
+
+/// Camera forward unit vector from `(yaw_rad, pitch_rad)`: `yaw=0, pitch=0` looks along `-Z`.
+@deterministic
+priv fn gcam_forward_from_yaw_pitch(yaw_rad: f64, pitch_rad: f64) -> pe_math.DVec3 {
+    let (sy, cy) = std.f64.sin_cos(yaw_rad)
+    let (sp, cp) = std.f64.sin_cos(pitch_rad)
+    pe_math.DVec3 { x: -sy * cp, y: sp, z: -cy * cp }.normalize()
+}
+
+/// Wraps angle delta into `(-pi, pi]` for shortest-path angular tracking.
+@deterministic
+priv fn gcam_wrap_angle_rad(a_in: f64) -> f64 {
+    let a = a_in
+    let tau = pe_math.TAU_F64
+    if a > pe_math.PI_F64 || a <= -pe_math.PI_F64 {
+        a = a - tau * std.f64.floor((a + pe_math.PI_F64) / tau)
+    }
+    a
+}
+
+/// Deterministic exponential smoothing factor `1 - exp(-rate * dt)`.
+@deterministic
+priv fn gcam_exp_alpha(rate: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return 0.0 }
+    if rate <= 0.0 { return 1.0 }
+    pe_math.f64_clamp(1.0 - std.f64.exp(-rate * dt), 0.0, 1.0)
+}
+
+/// Critically-damped analytic 1D spring step `(pos, vel) -> (next_pos, next_vel)`.
+@deterministic
+priv fn gcam_spring_step(x: f64, v: f64, target: f64, omega: f64, dt: f64) -> [f64; 2] {
+    if dt <= 0.0 || omega <= 0.0 { return [x, v] }
+    let w = pe_math.f64_max(omega, 0.01)
+    let d = x - target
+    let e = std.f64.exp(-w * dt)
+    let c1 = d
+    let c2 = v + w * d
+    let next_x = target + (c1 + c2 * dt) * e
+    let next_v = (c2 - w * (c1 + c2 * dt)) * e
+    [next_x, next_v]
+}
+
+/// Unconditionally stable analytic damped harmonic 1D spring step with configurable damping ratio
+/// `zeta` (under-damped, critically damped, and over-damped closed forms — never diverges for any `dt`).
+@deterministic
+priv fn gcam_damped_spring_step(x: f64, v: f64, target: f64, omega: f64, zeta: f64, dt: f64) -> [f64; 2] {
+    if !std.f64.is_finite(dt) || dt <= 0.0 || omega <= 0.0 { return [x, v] }
+    let w = pe_math.f64_max(omega, 0.01)
+    let z = pe_math.f64_max(zeta, 0.0)
+    let d = x - target
+    if std.f64.abs(z - 1.0) <= 1e-6 {
+        // Critically damped
+        let e = std.f64.exp(-w * dt)
+        let c1 = d
+        let c2 = v + w * d
+        let next_d = (c1 + c2 * dt) * e
+        let next_v = (c2 - w * (c1 + c2 * dt)) * e
+        return [target + next_d, next_v]
+    }
+    if z < 1.0 {
+        // Under-damped
+        let wd = w * std.f64.sqrt(1.0 - z * z)
+        let e = std.f64.exp(-z * w * dt)
+        let c1 = d
+        let c2 = (v + z * w * d) / wd
+        let (s, c) = std.f64.sin_cos(wd * dt)
+        let next_d = e * (c1 * c + c2 * s)
+        let next_v = e * ((-z * w * c1 + wd * c2) * c + (-z * w * c2 - wd * c1) * s)
+        return [target + next_d, next_v]
+    }
+    // Over-damped (both roots strictly negative -> bounded exponentials in (0, 1])
+    let g = w * std.f64.sqrt(z * z - 1.0)
+    let r1 = -z * w + g
+    let r2 = -z * w - g
+    let inv_2g = 0.5 / g
+    let c1 = (v - r2 * d) * inv_2g
+    let c2 = (r1 * d - v) * inv_2g
+    let e1 = std.f64.exp(r1 * dt)
+    let e2 = std.f64.exp(r2 * dt)
+    let next_d = c1 * e1 + c2 * e2
+    let next_v = c1 * r1 * e1 + c2 * r2 * e2
+    [target + next_d, next_v]
+}
+
+/// Quaternion from local pitch (X), yaw (Y), roll (Z) offsets.
+@deterministic
+priv fn gcam_local_euler_quat(pitch_rad: f64, yaw_rad: f64, roll_rad: f64) -> pe_math.DQuat {
+    let (sp, cp) = std.f64.sin_cos(pitch_rad * 0.5)
+    let (sy, cy) = std.f64.sin_cos(yaw_rad * 0.5)
+    let (sr, cr) = std.f64.sin_cos(roll_rad * 0.5)
+    let qy = pe_math.DQuat { x: 0.0, y: sy, z: 0.0, w: cy }
+    let qx = pe_math.DQuat { x: sp, y: 0.0, z: 0.0, w: cp }
+    let qz = pe_math.DQuat { x: 0.0, y: 0.0, z: sr, w: cr }
+    gcam_dquat_normalize_safe(qy.mul_quat(qx).mul_quat(qz))
+}
+
+// ============================================================================
+// 3. Composable Camera Mode Configs & Per-Mode Runtime States
+// ============================================================================
+
+/// Configuration for `ThirdPersonOrbit` mode (non-Copy).
+pub struct ThirdPersonOrbitConfig {
+    pub pivot_offset: pe_math.DVec3
+    /// Camera-local `(right, up, forward)` shoulder offset in metres.
+    pub shoulder_offset: pe_math.DVec3
+    pub arm_length_m: f64
+    pub min_arm_length_m: f64
+    pub initial_yaw_rad: f64
+    pub initial_pitch_rad: f64
+    pub min_pitch_rad: f64
+    pub max_pitch_rad: f64
+    /// Exponential pivot follow rate (1/s; `0.0` = rigid lock).
+    pub position_lag_rate: f64
+    /// Look-ahead lead time (seconds) scaled by `player_vel`.
+    pub velocity_lead_sec: f64
+    pub max_lead_distance_m: f64
+    pub lead_lag_rate: f64
+    /// Collision sphere-cast probe radius & wall clearance margin (metres).
+    pub probe_radius_m: f64
+    pub wall_margin_m: f64
+    /// Recovery spring angular frequency (rad/s) when wall obstruction clears.
+    pub recovery_omega: f64
+    pub fov_deg: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+}
+
+@deterministic
+pub fn ThirdPersonOrbitConfig.default() -> ThirdPersonOrbitConfig {
+    ThirdPersonOrbitConfig {
+        pivot_offset: pe_math.DVec3 { x: 0.0, y: 1.6, z: 0.0 }
+        shoulder_offset: pe_math.DVec3 { x: 0.55, y: 0.2, z: 0.0 }
+        arm_length_m: 4.5
+        min_arm_length_m: 0.45
+        initial_yaw_rad: 0.0
+        initial_pitch_rad: -0.18
+        min_pitch_rad: -1.25
+        max_pitch_rad: 1.15
+        position_lag_rate: 12.0
+        velocity_lead_sec: 0.35
+        max_lead_distance_m: 1.8
+        lead_lag_rate: 6.0
+        probe_radius_m: 0.22
+        wall_margin_m: 0.12
+        recovery_omega: 8.5
+        fov_deg: 62.0
+        aperture: 4.0
+        dof_blur_scale: 0.15
+        near_clip_m: 0.1
+        far_clip_m: 1000.0
+    }
+}
+
+@deterministic
+pub fn ThirdPersonOrbitConfig.clone_cfg(c: ThirdPersonOrbitConfig) -> ThirdPersonOrbitConfig {
+    ThirdPersonOrbitConfig {
+        pivot_offset: c.pivot_offset
+        shoulder_offset: c.shoulder_offset
+        arm_length_m: c.arm_length_m
+        min_arm_length_m: c.min_arm_length_m
+        initial_yaw_rad: c.initial_yaw_rad
+        initial_pitch_rad: c.initial_pitch_rad
+        min_pitch_rad: c.min_pitch_rad
+        max_pitch_rad: c.max_pitch_rad
+        position_lag_rate: c.position_lag_rate
+        velocity_lead_sec: c.velocity_lead_sec
+        max_lead_distance_m: c.max_lead_distance_m
+        lead_lag_rate: c.lead_lag_rate
+        probe_radius_m: c.probe_radius_m
+        wall_margin_m: c.wall_margin_m
+        recovery_omega: c.recovery_omega
+        fov_deg: c.fov_deg
+        aperture: c.aperture
+        dof_blur_scale: c.dof_blur_scale
+        near_clip_m: c.near_clip_m
+        far_clip_m: c.far_clip_m
+    }
+}
+
+/// Configuration for `TargetLockOn` dual-subject framing mode (non-Copy).
+pub struct TargetLockOnConfig {
+    pub player_height_offset_m: f64
+    pub target_height_offset_m: f64
+    /// Normalized screen-space safe box `[left, top, right, bottom]` inside `[0, 1]^4`.
+    pub safe_box: [f64; 4]
+    /// Aim bias `0.0` = player, `1.0` = locked target (default `0.62`).
+    pub target_focus_bias: f64
+    pub shoulder_offset: pe_math.DVec3
+    pub base_arm_length_m: f64
+    pub max_arm_length_m: f64
+    pub min_arm_length_m: f64
+    pub pitch_offset_rad: f64
+    pub min_pitch_rad: f64
+    pub max_pitch_rad: f64
+    pub tracking_rate: f64
+    pub fov_adapt_rate: f64
+    pub min_fov_deg: f64
+    pub max_fov_deg: f64
+    pub base_fov_deg: f64
+    pub probe_radius_m: f64
+    pub wall_margin_m: f64
+    pub recovery_omega: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+}
+
+@deterministic
+pub fn TargetLockOnConfig.default() -> TargetLockOnConfig {
+    TargetLockOnConfig {
+        player_height_offset_m: 1.45
+        target_height_offset_m: 1.45
+        safe_box: [0.15, 0.15, 0.85, 0.85]
+        target_focus_bias: 0.62
+        shoulder_offset: pe_math.DVec3 { x: 0.85, y: 0.45, z: 0.0 }
+        base_arm_length_m: 4.8
+        max_arm_length_m: 10.5
+        min_arm_length_m: 0.6
+        pitch_offset_rad: -0.14
+        min_pitch_rad: -1.1
+        max_pitch_rad: 0.9
+        tracking_rate: 11.0
+        fov_adapt_rate: 9.0
+        min_fov_deg: 46.0
+        max_fov_deg: 88.0
+        base_fov_deg: 56.0
+        probe_radius_m: 0.22
+        wall_margin_m: 0.12
+        recovery_omega: 8.0
+        aperture: 2.8
+        dof_blur_scale: 0.3
+        near_clip_m: 0.1
+        far_clip_m: 1000.0
+    }
+}
+
+@deterministic
+pub fn TargetLockOnConfig.clone_cfg(c: TargetLockOnConfig) -> TargetLockOnConfig {
+    TargetLockOnConfig {
+        player_height_offset_m: c.player_height_offset_m
+        target_height_offset_m: c.target_height_offset_m
+        safe_box: c.safe_box
+        target_focus_bias: c.target_focus_bias
+        shoulder_offset: c.shoulder_offset
+        base_arm_length_m: c.base_arm_length_m
+        max_arm_length_m: c.max_arm_length_m
+        min_arm_length_m: c.min_arm_length_m
+        pitch_offset_rad: c.pitch_offset_rad
+        min_pitch_rad: c.min_pitch_rad
+        max_pitch_rad: c.max_pitch_rad
+        tracking_rate: c.tracking_rate
+        fov_adapt_rate: c.fov_adapt_rate
+        min_fov_deg: c.min_fov_deg
+        max_fov_deg: c.max_fov_deg
+        base_fov_deg: c.base_fov_deg
+        probe_radius_m: c.probe_radius_m
+        wall_margin_m: c.wall_margin_m
+        recovery_omega: c.recovery_omega
+        aperture: c.aperture
+        dof_blur_scale: c.dof_blur_scale
+        near_clip_m: c.near_clip_m
+        far_clip_m: c.far_clip_m
+    }
+}
+
+/// Configuration for `AimDownSights` mode (tight shoulder / FPS zoom + recoil + breath sway, non-Copy).
+pub struct AimDownSightsConfig {
+    pub eye_pivot_offset: pe_math.DVec3
+    /// Local `(right, up, forward)` offset from eye pivot (`0` = pure first-person).
+    pub shoulder_offset: pe_math.DVec3
+    pub arm_length_m: f64
+    pub initial_yaw_rad: f64
+    pub initial_pitch_rad: f64
+    pub min_pitch_rad: f64
+    pub max_pitch_rad: f64
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub recoil_recovery_omega: f64
+    pub recoil_damping_ratio: f64
+    pub breath_hz: f64
+    pub breath_pitch_amp_rad: f64
+    pub breath_yaw_amp_rad: f64
+    pub breath_roll_amp_rad: f64
+    pub breath_vertical_amp_m: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+}
+
+@deterministic
+pub fn AimDownSightsConfig.default() -> AimDownSightsConfig {
+    AimDownSightsConfig {
+        eye_pivot_offset: pe_math.DVec3 { x: 0.0, y: 1.65, z: 0.0 }
+        shoulder_offset: pe_math.DVec3 { x: 0.32, y: 0.06, z: 0.1 }
+        arm_length_m: 0.85
+        initial_yaw_rad: 0.0
+        initial_pitch_rad: 0.0
+        min_pitch_rad: -1.35
+        max_pitch_rad: 1.35
+        fov_deg: 36.0
+        focus_distance_m: 18.0
+        aperture: 2.0
+        dof_blur_scale: 0.45
+        recoil_recovery_omega: 18.0
+        recoil_damping_ratio: 0.85
+        breath_hz: 0.38
+        breath_pitch_amp_rad: 0.0045
+        breath_yaw_amp_rad: 0.0032
+        breath_roll_amp_rad: 0.0020
+        breath_vertical_amp_m: 0.006
+        near_clip_m: 0.05
+        far_clip_m: 1000.0
+    }
+}
+
+@deterministic
+pub fn AimDownSightsConfig.clone_cfg(c: AimDownSightsConfig) -> AimDownSightsConfig {
+    AimDownSightsConfig {
+        eye_pivot_offset: c.eye_pivot_offset
+        shoulder_offset: c.shoulder_offset
+        arm_length_m: c.arm_length_m
+        initial_yaw_rad: c.initial_yaw_rad
+        initial_pitch_rad: c.initial_pitch_rad
+        min_pitch_rad: c.min_pitch_rad
+        max_pitch_rad: c.max_pitch_rad
+        fov_deg: c.fov_deg
+        focus_distance_m: c.focus_distance_m
+        aperture: c.aperture
+        dof_blur_scale: c.dof_blur_scale
+        recoil_recovery_omega: c.recoil_recovery_omega
+        recoil_damping_ratio: c.recoil_damping_ratio
+        breath_hz: c.breath_hz
+        breath_pitch_amp_rad: c.breath_pitch_amp_rad
+        breath_yaw_amp_rad: c.breath_yaw_amp_rad
+        breath_roll_amp_rad: c.breath_roll_amp_rad
+        breath_vertical_amp_m: c.breath_vertical_amp_m
+        near_clip_m: c.near_clip_m
+        far_clip_m: c.far_clip_m
+    }
+}
+
+/// Configuration for `FixedRail` & `SplineFollow` Catmull-Rom rail camera modes (non-Copy).
+pub struct RailCameraConfig {
+    pub rail: DollyRail
+    pub look_at_player: bool
+    pub target_height_offset_m: f64
+    pub carriage_lag_rate: f64
+    pub look_ahead_m: f64
+    /// When `SplineFollow` advances automatically by speed (`> 0`), carriage moves at this speed.
+    pub auto_advance_mps: f64
+    pub use_rail_bank: bool
+    pub fov_deg: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+}
+
+@deterministic
+priv fn gcam_clone_dolly_rail(r: DollyRail) -> DollyRail {
+    let wps = Vec.with_capacity<RailWaypoint>(r.waypoints.len())
+    for i in 0u64..r.waypoints.len() { wps.push(r.waypoints[i]) }
+    let bi = Vec.with_capacity<pe_math.DVec3>(r.bezier_in.len())
+    for i in 0u64..r.bezier_in.len() { bi.push(r.bezier_in[i]) }
+    let bo = Vec.with_capacity<pe_math.DVec3>(r.bezier_out.len())
+    for i in 0u64..r.bezier_out.len() { bo.push(r.bezier_out[i]) }
+    let sk = Vec.with_capacity<RailSpeedKey>(r.speed_keys.len())
+    for i in 0u64..r.speed_keys.len() { sk.push(r.speed_keys[i]) }
+    let lu = Vec.with_capacity<f64>(r.arc_lut_u.len())
+    for i in 0u64..r.arc_lut_u.len() { lu.push(r.arc_lut_u[i]) }
+    let ls = Vec.with_capacity<f64>(r.arc_lut_s.len())
+    for i in 0u64..r.arc_lut_s.len() { ls.push(r.arc_lut_s[i]) }
+    DollyRail {
+        mode: r.mode
+        closed: r.closed
+        catmull_alpha: r.catmull_alpha
+        auto_bank_factor: r.auto_bank_factor
+        nominal_speed_mps: r.nominal_speed_mps
+        speed_curve: r.speed_curve
+        waypoints: move wps
+        bezier_in: move bi
+        bezier_out: move bo
+        speed_keys: move sk
+        arc_lut_u: move lu
+        arc_lut_s: move ls
+        total_length: r.total_length
+        lut_dirty: r.lut_dirty
+    }
+}
+
+@deterministic
+pub fn RailCameraConfig.from_waypoints(points: [pe_math.DVec3], look_at_player: bool) -> RailCameraConfig {
+    let rail = DollyRail.new(.CatmullRom)
+    for i in 0u64..points.len() {
+        rail.add_waypoint(points[i], 0.0, 1.0)
+    }
+    rail.rebuild_arc_lut(32u32)
+    RailCameraConfig {
+        rail: move rail
+        look_at_player
+        target_height_offset_m: 1.4
+        carriage_lag_rate: 8.0
+        look_ahead_m: 2.0
+        auto_advance_mps: 0.0
+        use_rail_bank: true
+        fov_deg: 50.0
+        aperture: 2.8
+        dof_blur_scale: 0.25
+        near_clip_m: 0.1
+        far_clip_m: 1000.0
+    }
+}
+
+@deterministic
+pub fn RailCameraConfig.clone_cfg(c: RailCameraConfig) -> RailCameraConfig {
+    RailCameraConfig {
+        rail: gcam_clone_dolly_rail(c.rail)
+        look_at_player: c.look_at_player
+        target_height_offset_m: c.target_height_offset_m
+        carriage_lag_rate: c.carriage_lag_rate
+        look_ahead_m: c.look_ahead_m
+        auto_advance_mps: c.auto_advance_mps
+        use_rail_bank: c.use_rail_bank
+        fov_deg: c.fov_deg
+        aperture: c.aperture
+        dof_blur_scale: c.dof_blur_scale
+        near_clip_m: c.near_clip_m
+        far_clip_m: c.far_clip_m
+    }
+}
+
+/// Configuration for `CutsceneOverride` mode seamlessly bridging Cinema shots (non-Copy).
+pub struct CutsceneOverrideConfig {
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub explicit_rotation: Option<pe_math.DQuat>
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+    pub dof_blur_scale: f64
+    pub roll_rad: f64
+    pub near_clip_m: f64
+    pub far_clip_m: f64
+}
+
+@deterministic
+pub fn CutsceneOverrideConfig.new(
+    eye: pe_math.DVec3,
+    target: pe_math.DVec3,
+    fov_deg: f64,
+    focus_distance_m: f64,
+    aperture: f64,
+    roll_rad: f64,
+) -> CutsceneOverrideConfig {
+    CutsceneOverrideConfig {
+        eye
+        target
+        explicit_rotation: .None
+        fov_deg
+        focus_distance_m: pe_math.f64_max(focus_distance_m, 0.1)
+        aperture: pe_math.f64_max(aperture, 0.7)
+        dof_blur_scale: 0.5
+        roll_rad
+        near_clip_m: 0.07
+        far_clip_m: 1000.0
+    }
+}
+
+/// Constructs a `CutsceneOverrideConfig` directly from a Cinema `FramePoseSummary`.
+@deterministic
+pub fn CutsceneOverrideConfig.from_pose_summary(pose: FramePoseSummary) -> CutsceneOverrideConfig {
+    CutsceneOverrideConfig {
+        eye: pose.eye
+        target: pose.target
+        explicit_rotation: .None
+        fov_deg: pe_math.f64_clamp(pose.fov, 5.0, 150.0)
+        focus_distance_m: pe_math.f64_max(pose.focus, 0.1)
+        aperture: pe_math.f64_max(pose.aperture, 0.7)
+        dof_blur_scale: 0.5
+        roll_rad: pose.roll
+        near_clip_m: 0.07
+        far_clip_m: 1000.0
+    }
+}
+
+/// Constructs a `CutsceneOverrideConfig` directly from a procedural `CameraRigSample`.
+@deterministic
+pub fn CutsceneOverrideConfig.from_rig_sample(sample: CameraRigSample, aperture_fstop: f64 = 2.8) -> CutsceneOverrideConfig {
+    CutsceneOverrideConfig {
+        eye: sample.eye
+        target: sample.target
+        explicit_rotation: .Some(gcam_dquat_normalize_safe(sample.rotation))
+        fov_deg: pe_math.f64_clamp(sample.optics.effective_fov_y_deg, 5.0, 150.0)
+        focus_distance_m: pe_math.f64_max(sample.optics.focus_distance_m, 0.1)
+        aperture: pe_math.f64_max(aperture_fstop, 0.7)
+        dof_blur_scale: 0.5
+        roll_rad: sample.bank_rad
+        near_clip_m: 0.07
+        far_clip_m: 1000.0
+    }
+}
+
+@deterministic
+pub fn CutsceneOverrideConfig.clone_cfg(c: CutsceneOverrideConfig) -> CutsceneOverrideConfig {
+    CutsceneOverrideConfig {
+        eye: c.eye
+        target: c.target
+        explicit_rotation: c.explicit_rotation
+        fov_deg: c.fov_deg
+        focus_distance_m: c.focus_distance_m
+        aperture: c.aperture
+        dof_blur_scale: c.dof_blur_scale
+        roll_rad: c.roll_rad
+        near_clip_m: c.near_clip_m
+        far_clip_m: c.far_clip_m
+    }
+}
+
+/// Tagged union of all composable gameplay camera mode configurations.
+pub enum CameraModeConfig {
+    ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig }
+    TargetLockOn { cfg: TargetLockOnConfig }
+    AimDownSights { cfg: AimDownSightsConfig }
+    FixedRail { cfg: RailCameraConfig }
+    SplineFollow { cfg: RailCameraConfig }
+    CutsceneOverride { cfg: CutsceneOverrideConfig }
+}
+
+@deterministic
+pub fn CameraModeConfig.kind(m: CameraModeConfig) -> CameraModeKind {
+    match m {
+        .ThirdPersonOrbit { .. } => .ThirdPersonOrbit
+        .TargetLockOn { .. } => .TargetLockOn
+        .AimDownSights { .. } => .AimDownSights
+        .FixedRail { .. } => .FixedRail
+        .SplineFollow { .. } => .SplineFollow
+        .CutsceneOverride { .. } => .CutsceneOverride
+    }
+}
+
+@deterministic
+pub fn CameraModeConfig.clone_mode(m: CameraModeConfig) -> CameraModeConfig {
+    match m {
+        .ThirdPersonOrbit { cfg } => .ThirdPersonOrbit { cfg: cfg.clone_cfg() }
+        .TargetLockOn { cfg } => .TargetLockOn { cfg: cfg.clone_cfg() }
+        .AimDownSights { cfg } => .AimDownSights { cfg: cfg.clone_cfg() }
+        .FixedRail { cfg } => .FixedRail { cfg: cfg.clone_cfg() }
+        .SplineFollow { cfg } => .SplineFollow { cfg: cfg.clone_cfg() }
+        .CutsceneOverride { cfg } => .CutsceneOverride { cfg: cfg.clone_cfg() }
+    }
+}
+
+/// Mutable per-entry deterministic runtime state mutated in-place (0 steady-state allocs).
+pub struct CameraModeRuntime {
+    pub initialized: bool
+    pub yaw_rad: f64
+    pub pitch_rad: f64
+    pub smoothed_pivot: pe_math.DVec3
+    pub smoothed_lead: pe_math.DVec3
+    pub current_arm_length_m: f64
+    pub arm_recovery_vel: f64
+    pub current_fov_deg: f64
+    pub recoil_pitch_rad: f64
+    pub recoil_yaw_rad: f64
+    pub recoil_roll_rad: f64
+    pub recoil_kickback_m: f64
+    pub recoil_pitch_vel: f64
+    pub recoil_yaw_vel: f64
+    pub recoil_roll_vel: f64
+    pub recoil_kickback_vel: f64
+    pub breath_time_sec: f64
+    pub rail_u: f64
+    pub rail_distance_m: f64
+    pub last_collision_fraction: f64
+}
+
+@deterministic
+pub fn CameraModeRuntime.from_mode(mode: CameraModeConfig) -> CameraModeRuntime {
+    let rt = CameraModeRuntime {
+        initialized: false
+        yaw_rad: 0.0
+        pitch_rad: 0.0
+        smoothed_pivot: pe_math.DVec3.zero()
+        smoothed_lead: pe_math.DVec3.zero()
+        current_arm_length_m: 4.0
+        arm_recovery_vel: 0.0
+        current_fov_deg: 60.0
+        recoil_pitch_rad: 0.0
+        recoil_yaw_rad: 0.0
+        recoil_roll_rad: 0.0
+        recoil_kickback_m: 0.0
+        recoil_pitch_vel: 0.0
+        recoil_yaw_vel: 0.0
+        recoil_roll_vel: 0.0
+        recoil_kickback_vel: 0.0
+        breath_time_sec: 0.0
+        rail_u: 0.0
+        rail_distance_m: 0.0
+        last_collision_fraction: 1.0
+    }
+    match mode {
+        .ThirdPersonOrbit { cfg } => {
+            rt.yaw_rad = cfg.initial_yaw_rad
+            rt.pitch_rad = pe_math.f64_clamp(cfg.initial_pitch_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+            rt.current_arm_length_m = cfg.arm_length_m
+            rt.current_fov_deg = cfg.fov_deg
+        }
+        .TargetLockOn { cfg } => {
+            rt.current_arm_length_m = cfg.base_arm_length_m
+            rt.current_fov_deg = cfg.base_fov_deg
+        }
+        .AimDownSights { cfg } => {
+            rt.yaw_rad = cfg.initial_yaw_rad
+            rt.pitch_rad = pe_math.f64_clamp(cfg.initial_pitch_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+            rt.current_arm_length_m = cfg.arm_length_m
+            rt.current_fov_deg = cfg.fov_deg
+        }
+        .FixedRail { cfg } | .SplineFollow { cfg } => {
+            rt.current_fov_deg = cfg.fov_deg
+        }
+        .CutsceneOverride { cfg } => {
+            rt.current_fov_deg = cfg.fov_deg
+        }
+    }
+    rt
+}
+
+@deterministic
+pub fn CameraModeRuntime.clone_rt(r: CameraModeRuntime) -> CameraModeRuntime {
+    CameraModeRuntime {
+        initialized: r.initialized
+        yaw_rad: r.yaw_rad
+        pitch_rad: r.pitch_rad
+        smoothed_pivot: r.smoothed_pivot
+        smoothed_lead: r.smoothed_lead
+        current_arm_length_m: r.current_arm_length_m
+        arm_recovery_vel: r.arm_recovery_vel
+        current_fov_deg: r.current_fov_deg
+        recoil_pitch_rad: r.recoil_pitch_rad
+        recoil_yaw_rad: r.recoil_yaw_rad
+        recoil_roll_rad: r.recoil_roll_rad
+        recoil_kickback_m: r.recoil_kickback_m
+        recoil_pitch_vel: r.recoil_pitch_vel
+        recoil_yaw_vel: r.recoil_yaw_vel
+        recoil_roll_vel: r.recoil_roll_vel
+        recoil_kickback_vel: r.recoil_kickback_vel
+        breath_time_sec: r.breath_time_sec
+        rail_u: r.rail_u
+        rail_distance_m: r.rail_distance_m
+        last_collision_fraction: r.last_collision_fraction
+    }
+}
+
+// ============================================================================
+// 4. Individual Mode Evaluators (0 Heap Allocations)
+// ============================================================================
+
+/// Closest parameter `u in [0, 1]` on a `DollyRail` to `query_pos` using coarse scan + golden refinement.
+@deterministic
+priv fn gcam_closest_rail_u(rail: DollyRail, query_pos: pe_math.DVec3) -> f64 {
+    if rail.waypoints.len() < 2u64 { return 0.0 }
+    let samples: u64 = 32u64
+    let best_u = 0.0
+    let best_d2 = f64_inf()
+    for i in 0u64..=samples {
+        let u = i.to_f64() / samples.to_f64()
+        let p = rail.eval_raw_position(u)
+        let d2 = p.sub(query_pos).length_squared()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_u = u
+        }
+    }
+    let step = 1.0 / samples.to_f64()
+    let lo = pe_math.f64_max(0.0, best_u - step)
+    let hi = pe_math.f64_min(1.0, best_u + step)
+    let phi = 0.6180339887498949
+    for _ in 0u32..12u32 {
+        let m1 = hi - phi * (hi - lo)
+        let m2 = lo + phi * (hi - lo)
+        let d1 = rail.eval_raw_position(m1).sub(query_pos).length_squared()
+        let d2 = rail.eval_raw_position(m2).sub(query_pos).length_squared()
+        if d1 < d2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    (lo + hi) * 0.5
+}
+
+@deterministic
+priv fn gcam_eval_orbit<P: CameraCollisionProbe>(
+    cfg: ThirdPersonOrbitConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + inp.yaw_delta_rad)
+    rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + inp.pitch_delta_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+
+    let raw_pivot = inp.player_pos.add(cfg.pivot_offset)
+    let raw_lead_unclamped = inp.player_vel.scale(cfg.velocity_lead_sec)
+    let lead_len = raw_lead_unclamped.length()
+    let raw_lead = if lead_len > cfg.max_lead_distance_m && lead_len > 1e-9 {
+        raw_lead_unclamped.scale(cfg.max_lead_distance_m / lead_len)
+    } else {
+        raw_lead_unclamped
+    }
+
+    if !rt.initialized {
+        rt.smoothed_pivot = raw_pivot
+        rt.smoothed_lead = raw_lead
+        rt.current_arm_length_m = cfg.arm_length_m
+        rt.arm_recovery_vel = 0.0
+        rt.initialized = true
+    } else {
+        let p_alpha = gcam_exp_alpha(cfg.position_lag_rate, dt)
+        rt.smoothed_pivot = rt.smoothed_pivot.lerp(raw_pivot, p_alpha)
+        let l_alpha = gcam_exp_alpha(cfg.lead_lag_rate, dt)
+        rt.smoothed_lead = rt.smoothed_lead.lerp(raw_lead, l_alpha)
+    }
+
+    let fwd = gcam_forward_from_yaw_pitch(rt.yaw_rad, rt.pitch_rad)
+    let (right, up) = camera_basis(fwd, 0.0)
+    let shoulder_world = right.scale(cfg.shoulder_offset.x)
+        .add(up.scale(cfg.shoulder_offset.y))
+        .add(fwd.scale(cfg.shoulder_offset.z))
+    let anchor = rt.smoothed_pivot.add(rt.smoothed_lead)
+    let arm_origin = anchor.add(shoulder_world)
+    let desired_eye = arm_origin.sub(fwd.scale(cfg.arm_length_m))
+
+    // Deterministic sphere-cast collision probe from anchor -> desired_eye
+    let full_span = desired_eye.sub(anchor).length()
+    let target_arm = cfg.arm_length_m
+    let hit_frac = 1.0
+    if full_span > 1e-6 {
+        if CameraCollisionProbe.sphere_cast(probe, anchor, desired_eye, cfg.probe_radius_m) is .Some(hit_t) {
+            let safe_t = pe_math.f64_clamp(hit_t, 0.0, 1.0)
+            let hit_dist = pe_math.f64_max(0.0, safe_t * full_span - cfg.wall_margin_m)
+            // Divide `hit_dist` by `full_span` (NOT `arm_length`) so non-zero shoulder offsets never clip past wall!
+            hit_frac = pe_math.f64_clamp(hit_dist / full_span, 0.0, 1.0)
+            target_arm = pe_math.f64_min(cfg.arm_length_m, hit_frac * cfg.arm_length_m)
+        }
+    }
+
+    // Immediate collision pull-in (never clips through walls) + critically-damped recovery spring!
+    if target_arm < rt.current_arm_length_m {
+        rt.current_arm_length_m = target_arm
+        rt.arm_recovery_vel = 0.0
+    } else if dt > 0.0 && rt.current_arm_length_m < target_arm {
+        let stepped = gcam_spring_step(rt.current_arm_length_m, rt.arm_recovery_vel, target_arm, cfg.recovery_omega, dt)
+        rt.current_arm_length_m = pe_math.f64_clamp(stepped[0u64], 0.0, target_arm)
+        rt.arm_recovery_vel = stepped[1u64]
+    }
+
+    let pull_frac = if cfg.arm_length_m > 1e-6 {
+        pe_math.f64_clamp(rt.current_arm_length_m / cfg.arm_length_m, 0.0, 1.0)
+    } else {
+        hit_frac
+    }
+    rt.last_collision_fraction = pull_frac
+
+    let eye = anchor.add(shoulder_world.scale(pull_frac)).sub(fwd.scale(rt.current_arm_length_m))
+    let target = anchor.add(fwd.scale(6.0))
+    let rot = gcam_look_rotation(fwd, 0.0)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: pe_math.f64_max(anchor.sub(eye).length(), 0.25)
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: 0.0
+        collision_pull_in: pull_frac
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_lock_on<P: CameraCollisionProbe>(
+    cfg: TargetLockOnConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    let p_anchor = inp.player_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.player_height_offset_m, z: 0.0 })
+    let t_anchor = if inp.has_lock_target {
+        inp.lock_target_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.target_height_offset_m, z: 0.0 })
+    } else {
+        p_anchor.add(gcam_forward_from_yaw_pitch(rt.yaw_rad, 0.0).scale(8.0))
+    }
+
+    let to_target = t_anchor.sub(p_anchor)
+    let horiz_raw = f64_hypot(to_target.x, to_target.z)
+    let horiz = pe_math.f64_max(horiz_raw, 1e-4)
+    // Hold `rt.yaw_rad` when horizontally degenerate (< 1e-4 m) instead of calling `atan2(-0.0, -0.0)`!
+    let desired_yaw = if horiz_raw < 1e-4 {
+        rt.yaw_rad
+    } else {
+        std.f64.atan2(-to_target.x, -to_target.z)
+    }
+    let raw_pitch = std.f64.atan2(to_target.y, horiz) + cfg.pitch_offset_rad
+    let desired_pitch = pe_math.f64_clamp(raw_pitch, cfg.min_pitch_rad, cfg.max_pitch_rad)
+
+    if !rt.initialized {
+        rt.yaw_rad = desired_yaw
+        rt.pitch_rad = desired_pitch
+        rt.smoothed_pivot = p_anchor
+        rt.current_arm_length_m = cfg.base_arm_length_m
+        rt.current_fov_deg = cfg.base_fov_deg
+        rt.initialized = true
+    } else {
+        let a = gcam_exp_alpha(cfg.tracking_rate, dt)
+        let dyaw = gcam_wrap_angle_rad(desired_yaw - rt.yaw_rad)
+        rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + dyaw * a)
+        rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + (desired_pitch - rt.pitch_rad) * a, cfg.min_pitch_rad, cfg.max_pitch_rad)
+        rt.smoothed_pivot = rt.smoothed_pivot.lerp(p_anchor, a)
+    }
+
+    let aim_point = rt.smoothed_pivot.lerp(t_anchor, pe_math.f64_clamp(cfg.target_focus_bias, 0.0, 1.0))
+    let base_fwd = gcam_forward_from_yaw_pitch(rt.yaw_rad, rt.pitch_rad)
+    let (base_right, base_up) = camera_basis(base_fwd, 0.0)
+    let shoulder = base_right.scale(cfg.shoulder_offset.x)
+        .add(base_up.scale(cfg.shoulder_offset.y))
+        .add(base_fwd.scale(cfg.shoulder_offset.z))
+
+    // Solve required vertical FOV & arm pullback so BOTH player & locked target remain inside `cfg.safe_box`.
+    let aspect = pe_math.f64_max(inp.aspect_ratio, 0.25)
+    let safe_l = pe_math.f64_clamp(cfg.safe_box[0u64], 0.02, 0.45)
+    let safe_t = pe_math.f64_clamp(cfg.safe_box[1u64], 0.02, 0.45)
+    let safe_r = pe_math.f64_clamp(cfg.safe_box[2u64], 0.55, 0.98)
+    let safe_b = pe_math.f64_clamp(cfg.safe_box[3u64], 0.55, 0.98)
+
+    let cand_arm = cfg.base_arm_length_m
+    let eye_cand = rt.smoothed_pivot.add(shoulder).sub(base_fwd.scale(cand_arm))
+    let look_fwd = match dvec3_try_normalize(aim_point.sub(eye_cand)) {
+        .Some(f) => f
+        .None => base_fwd
+    }
+    let (r_ax, u_ax) = camera_basis(look_fwd, 0.0)
+
+    let subjects: [pe_math.DVec3; 2] = [p_anchor, t_anchor]
+    let req_tan_y = std.f64.tan(f64_to_radians(cfg.base_fov_deg) * 0.5)
+    let max_tan_y = std.f64.tan(f64_to_radians(cfg.max_fov_deg) * 0.5)
+    let extra_pullback = 0.0
+
+    for si in 0u64..2u64 {
+        let rel = subjects[si].sub(eye_cand)
+        let z = pe_math.f64_max(rel.dot(look_fwd), 0.25)
+        let lx = rel.dot(r_ax)
+        let ly = -rel.dot(u_ax)
+
+        let req_x_tan = if lx > 0.0 {
+            lx / (2.0 * z * pe_math.f64_max(safe_r - 0.5, 0.05))
+        } else {
+            (-lx) / (2.0 * z * pe_math.f64_max(0.5 - safe_l, 0.05))
+        }
+        let req_y_tan = if ly > 0.0 {
+            ly / (2.0 * z * pe_math.f64_max(safe_b - 0.5, 0.05))
+        } else {
+            (-ly) / (2.0 * z * pe_math.f64_max(0.5 - safe_t, 0.05))
+        }
+        let needed_ty = pe_math.f64_max(req_x_tan / aspect, req_y_tan)
+        if needed_ty > req_tan_y {
+            req_tan_y = needed_ty
+        }
+        if needed_ty > max_tan_y && max_tan_y > 1e-4 {
+            // Pull back camera if angular separation exceeds `max_fov_deg`.
+            let needed_z = z * (needed_ty / max_tan_y)
+            extra_pullback = pe_math.f64_max(extra_pullback, needed_z - z)
+        }
+    }
+
+    let desired_fov = pe_math.f64_clamp(f64_to_degrees(2.0 * std.f64.atan(req_tan_y)), cfg.min_fov_deg, cfg.max_fov_deg)
+    let desired_arm = pe_math.f64_clamp(cfg.base_arm_length_m + extra_pullback, cfg.min_arm_length_m, cfg.max_arm_length_m)
+
+    // Collision probe clamp along lock-on arm as well
+    let desired_eye = rt.smoothed_pivot.add(shoulder).sub(base_fwd.scale(desired_arm))
+    let full_span = desired_eye.sub(rt.smoothed_pivot).length()
+    let clamped_arm = desired_arm
+    let hit_frac = 1.0
+    if full_span > 1e-6 {
+        if CameraCollisionProbe.sphere_cast(probe, rt.smoothed_pivot, desired_eye, cfg.probe_radius_m) is .Some(hit_t) {
+            let safe_t = pe_math.f64_clamp(hit_t, 0.0, 1.0)
+            let hit_dist = pe_math.f64_max(0.0, safe_t * full_span - cfg.wall_margin_m)
+            // Divide `hit_dist` by `full_span` (NOT `desired_arm`) so shoulder offsets never clip past wall!
+            hit_frac = pe_math.f64_clamp(hit_dist / full_span, 0.0, 1.0)
+            clamped_arm = pe_math.f64_min(desired_arm, hit_frac * desired_arm)
+        }
+    }
+
+    let fov_alpha = gcam_exp_alpha(cfg.fov_adapt_rate, dt)
+    rt.current_fov_deg = rt.current_fov_deg + (desired_fov - rt.current_fov_deg) * fov_alpha
+
+    if clamped_arm < rt.current_arm_length_m {
+        rt.current_arm_length_m = clamped_arm
+        rt.arm_recovery_vel = 0.0
+    } else if dt > 0.0 {
+        let stepped = gcam_spring_step(rt.current_arm_length_m, rt.arm_recovery_vel, clamped_arm, cfg.recovery_omega, dt)
+        rt.current_arm_length_m = pe_math.f64_clamp(stepped[0u64], 0.0, clamped_arm)
+        rt.arm_recovery_vel = stepped[1u64]
+    }
+
+    let pull_frac = if desired_arm > 1e-6 { pe_math.f64_clamp(rt.current_arm_length_m / desired_arm, 0.0, 1.0) } else { hit_frac }
+    rt.last_collision_fraction = pull_frac
+    let final_eye = rt.smoothed_pivot.add(shoulder.scale(pull_frac)).sub(base_fwd.scale(rt.current_arm_length_m))
+    let final_fwd = match dvec3_try_normalize(aim_point.sub(final_eye)) {
+        .Some(f) => f
+        .None => base_fwd
+    }
+    let rot = gcam_look_rotation(final_fwd, 0.0)
+    let focus_dist = pe_math.f64_max(t_anchor.sub(final_eye).length(), 0.25)
+
+    GameplayCameraPose {
+        active: true
+        eye: final_eye
+        target: aim_point
+        rotation: rot
+        fov_deg: rt.current_fov_deg
+        focus_distance_m: focus_dist
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: 0.0
+        collision_pull_in: pull_frac
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_ads(
+    cfg: AimDownSightsConfig,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+) -> GameplayCameraPose {
+    rt.yaw_rad = gcam_wrap_angle_rad(rt.yaw_rad + inp.yaw_delta_rad)
+    rt.pitch_rad = pe_math.f64_clamp(rt.pitch_rad + inp.pitch_delta_rad, cfg.min_pitch_rad, cfg.max_pitch_rad)
+    rt.breath_time_sec += pe_math.f64_max(dt, 0.0)
+    rt.initialized = true
+
+    // Damped recoil spring recovery back to 0.0
+    if dt > 0.0 {
+        let sp = gcam_damped_spring_step(rt.recoil_pitch_rad, rt.recoil_pitch_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_pitch_rad = sp[0u64]; rt.recoil_pitch_vel = sp[1u64]
+        let sy = gcam_damped_spring_step(rt.recoil_yaw_rad, rt.recoil_yaw_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_yaw_rad = sy[0u64]; rt.recoil_yaw_vel = sy[1u64]
+        let sr = gcam_damped_spring_step(rt.recoil_roll_rad, rt.recoil_roll_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_roll_rad = sr[0u64]; rt.recoil_roll_vel = sr[1u64]
+        let sk = gcam_damped_spring_step(rt.recoil_kickback_m, rt.recoil_kickback_vel, 0.0, cfg.recoil_recovery_omega, cfg.recoil_damping_ratio, dt)
+        rt.recoil_kickback_m = sk[0u64]; rt.recoil_kickback_vel = sk[1u64]
+    }
+
+    // Deterministic breath sway Lissajous modulated by `1 - hold_breath`
+    let breath_gain = 1.0 - pe_math.f64_clamp(inp.hold_breath, 0.0, 1.0)
+    let phase = pe_math.TAU_F64 * cfg.breath_hz * rt.breath_time_sec
+    let sway_pitch = breath_gain * cfg.breath_pitch_amp_rad * std.f64.sin(phase)
+    let sway_yaw = breath_gain * cfg.breath_yaw_amp_rad * std.f64.sin(phase * 0.5 + 0.45)
+    let sway_roll = breath_gain * cfg.breath_roll_amp_rad * std.f64.cos(phase * 0.5)
+    let sway_vert = breath_gain * cfg.breath_vertical_amp_m * std.f64.sin(phase)
+
+    let total_yaw = gcam_wrap_angle_rad(rt.yaw_rad + rt.recoil_yaw_rad + sway_yaw)
+    let total_pitch = pe_math.f64_clamp(rt.pitch_rad + rt.recoil_pitch_rad + sway_pitch, cfg.min_pitch_rad, cfg.max_pitch_rad)
+    let total_roll = rt.recoil_roll_rad + sway_roll
+
+    let fwd = gcam_forward_from_yaw_pitch(total_yaw, total_pitch)
+    let (right, up) = camera_basis(fwd, total_roll)
+    let pivot = inp.player_pos.add(cfg.eye_pivot_offset)
+    let eye = pivot
+        .add(right.scale(cfg.shoulder_offset.x))
+        .add(up.scale(cfg.shoulder_offset.y + sway_vert))
+        .add(fwd.scale(cfg.shoulder_offset.z - cfg.arm_length_m - rt.recoil_kickback_m))
+    let target = eye.add(fwd.scale(pe_math.f64_max(cfg.focus_distance_m, 1.0)))
+    let rot = gcam_look_rotation(fwd, total_roll)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: cfg.focus_distance_m
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: total_roll
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_rail(
+    mut cfg: RailCameraConfig,
+    is_spline_follow: bool,
+    mut rt: CameraModeRuntime,
+    dt: f64,
+    inp: GameplayCameraInput,
+) -> GameplayCameraPose {
+    if cfg.rail.lut_dirty {
+        cfg.rail.rebuild_arc_lut(32u32)
+    }
+    let player_aim = inp.player_pos.add(pe_math.DVec3 { x: 0.0, y: cfg.target_height_offset_m, z: 0.0 })
+    let desired_u = if is_spline_follow && cfg.auto_advance_mps > 0.0 && cfg.rail.total_length > 1e-6 {
+        rt.rail_distance_m += cfg.auto_advance_mps * pe_math.f64_max(dt, 0.0)
+        if cfg.rail.closed {
+            rt.rail_distance_m = rt.rail_distance_m - cfg.rail.total_length * std.f64.floor(rt.rail_distance_m / cfg.rail.total_length)
+        } else {
+            rt.rail_distance_m = pe_math.f64_clamp(rt.rail_distance_m, 0.0, cfg.rail.total_length)
+        }
+        pe_math.f64_clamp(rt.rail_distance_m / cfg.rail.total_length, 0.0, 1.0)
+    } else {
+        gcam_closest_rail_u(cfg.rail, player_aim)
+    }
+
+    if !rt.initialized {
+        rt.rail_u = desired_u
+        rt.initialized = true
+    } else if !(is_spline_follow && cfg.auto_advance_mps > 0.0) {
+        let a = gcam_exp_alpha(cfg.carriage_lag_rate, dt)
+        rt.rail_u = pe_math.f64_clamp(rt.rail_u + (desired_u - rt.rail_u) * a, 0.0, 1.0)
+    } else {
+        rt.rail_u = desired_u
+    }
+
+    let sample = cfg.rail.sample_at_distance(rt.rail_u * cfg.rail.total_length, 1.0)
+    let eye = sample.position
+    let target = if cfg.look_at_player {
+        player_aim
+    } else {
+        eye.add(sample.tangent.scale(pe_math.f64_max(cfg.look_ahead_m, 1.0)))
+    }
+    let fwd = match dvec3_try_normalize(target.sub(eye)) {
+        .Some(f) => f
+        .None => sample.tangent
+    }
+    let roll = if cfg.use_rail_bank { sample.bank_rad } else { 0.0 }
+    let rot = gcam_look_rotation(fwd, roll)
+    let focus_dist = pe_math.f64_max(target.sub(eye).length(), 0.25)
+
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: focus_dist
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: roll
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+@deterministic
+priv fn gcam_eval_cutscene(cfg: CutsceneOverrideConfig) -> GameplayCameraPose {
+    let fwd = match dvec3_try_normalize(cfg.target.sub(cfg.eye)) {
+        .Some(f) => f
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let rot = match cfg.explicit_rotation {
+        .Some(q) => gcam_dquat_normalize_safe(q)
+        .None => gcam_look_rotation(fwd, cfg.roll_rad)
+    }
+    GameplayCameraPose {
+        active: true
+        eye: cfg.eye
+        target: cfg.target
+        rotation: rot
+        fov_deg: cfg.fov_deg
+        focus_distance_m: cfg.focus_distance_m
+        aperture: cfg.aperture
+        dof_blur_scale: cfg.dof_blur_scale
+        near_clip_m: cfg.near_clip_m
+        far_clip_m: cfg.far_clip_m
+        roll_rad: cfg.roll_rad
+        collision_pull_in: 1.0
+        shake_intensity: 0.0
+        active_mode_count: 1u32
+    }
+}
+
+// ============================================================================
+// 5. Priority-Blended GameplayCameraStack
+// ============================================================================
+
+/// One entry in the priority-ordered `GameplayCameraStack` (non-Copy).
+pub struct CameraStackEntry {
+    pub id: str
+    pub priority: i32
+    pub push_order: u64
+    pub mode: CameraModeConfig
+    pub runtime: CameraModeRuntime
+    pub blend_curve: CameraBlendCurve
+    pub blend_duration_sec: f64
+    pub blend_elapsed_sec: f64
+    pub blend_weight: f64
+    pub blending_out: bool
+    pub out_curve: CameraBlendCurve
+    pub out_duration_sec: f64
+    pub out_elapsed_sec: f64
+    pub out_start_weight: f64
+    /// When `true`, entry is automatically pruned once a strictly higher-priority entry
+    /// reaches full `blend_weight >= 1.0` (used by `transition_to_mode`).
+    pub prune_when_covered: bool
+}
+
+@deterministic
+pub fn CameraStackEntry.clone_entry(e: CameraStackEntry) -> CameraStackEntry {
+    CameraStackEntry {
+        id: e.id.clone()
+        priority: e.priority
+        push_order: e.push_order
+        mode: e.mode.clone_mode()
+        runtime: e.runtime.clone_rt()
+        blend_curve: e.blend_curve
+        blend_duration_sec: e.blend_duration_sec
+        blend_elapsed_sec: e.blend_elapsed_sec
+        blend_weight: e.blend_weight
+        blending_out: e.blending_out
+        out_curve: e.out_curve
+        out_duration_sec: e.out_duration_sec
+        out_elapsed_sec: e.out_elapsed_sec
+        out_start_weight: e.out_start_weight
+        prune_when_covered: e.prune_when_covered
+    }
+}
+
+/// Priority-ordered, smoothly blended gameplay camera stack with additive `TraumaShake`.
+/// Strictly O(1) dormant when empty and 0 steady-state allocations once stack topology is stable.
+pub struct GameplayCameraStack {
+    pub entries: Vec<CameraStackEntry>
+    pub next_push_order: u64
+    pub shake: TraumaShake
+    pub last_pose: GameplayCameraPose
+    pub pruned_count: u64
+    pub step_count: u64
+}
+
+@deterministic
+pub fn GameplayCameraStack.new(seed: u32) -> GameplayCameraStack {
+    GameplayCameraStack {
+        entries: Vec.new<CameraStackEntry>()
+        next_push_order: 1u64
+        shake: TraumaShake.new(seed)
+        last_pose: GameplayCameraPose.dormant()
+        pruned_count: 0u64
+        step_count: 0u64
+    }
+}
+
+@deterministic
+pub fn GameplayCameraStack.clone_stack(s: GameplayCameraStack) -> GameplayCameraStack {
+    let es = Vec.with_capacity<CameraStackEntry>(s.entries.len())
+    for i in 0u64..s.entries.len() { es.push(s.entries[i].clone_entry()) }
+    let sh_layers = Vec.with_capacity<ShakeLayer>(s.shake.layers.len())
+    for i in 0u64..s.shake.layers.len() { sh_layers.push(s.shake.layers[i]) }
+    let sh = TraumaShake {
+        seed: s.shake.seed
+        time_sec: s.shake.time_sec
+        trauma: s.shake.trauma
+        decay_rate_per_sec: s.shake.decay_rate_per_sec
+        trauma_power: s.shake.trauma_power
+        max_pitch_rad: s.shake.max_pitch_rad
+        max_yaw_rad: s.shake.max_yaw_rad
+        max_roll_rad: s.shake.max_roll_rad
+        max_translation_m: s.shake.max_translation_m
+        perlin_frequency_hz: s.shake.perlin_frequency_hz
+        layers: move sh_layers
+    }
+    GameplayCameraStack {
+        entries: move es
+        next_push_order: s.next_push_order
+        shake: move sh
+        last_pose: s.last_pose.clone_pose()
+        pruned_count: s.pruned_count
+        step_count: s.step_count
+    }
+}
+
+/// Strictly O(1) check indicating whether the stack is dormant (zero active modes and zero trauma).
+@deterministic
+@inline
+pub fn GameplayCameraStack.is_dormant(s: GameplayCameraStack) -> bool {
+    s.entries.is_empty() && s.shake.trauma <= 0.0 && s.shake.layers.is_empty()
+}
+
+@deterministic
+pub fn GameplayCameraStack.active_count(s: GameplayCameraStack) -> u64 {
+    s.entries.len()
+}
+
+/// Insertion-sorts entries in-place by `(priority ASC, push_order ASC)` (0 heap allocations).
+@deterministic
+priv fn GameplayCameraStack.sort_entries_in_place(mut s: GameplayCameraStack) {
+    let n = s.entries.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a_p = s.entries[j - 1u64].priority
+            let b_p = s.entries[j].priority
+            let a_o = s.entries[j - 1u64].push_order
+            let b_o = s.entries[j].push_order
+            if a_p > b_p || (a_p == b_p && a_o > b_o) {
+                let tmp = std.mem.replace(mut s.entries[j - 1u64], CameraStackEntry {
+                    id: "", priority: 0i32, push_order: 0u64
+                    mode: .CutsceneOverride { cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0) }
+                    runtime: CameraModeRuntime.from_mode(.CutsceneOverride { cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0) })
+                    blend_curve: .Linear, blend_duration_sec: 0.0, blend_elapsed_sec: 0.0, blend_weight: 0.0
+                    blending_out: false, out_curve: .Linear, out_duration_sec: 0.0, out_elapsed_sec: 0.0, out_start_weight: 0.0
+                    prune_when_covered: false
+                })
+                let right_e = std.mem.replace(mut s.entries[j], move tmp)
+                s.entries[j - 1u64] = move right_e
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Pushes a camera mode onto the priority-ordered stack (or re-activates/updates an existing ID).
+@deterministic
+pub fn GameplayCameraStack.push_mode(
+    mut s: GameplayCameraStack,
+    id: str,
+    priority: i32,
+    move mode: CameraModeConfig,
+    blend_in_sec: f64,
+    curve: CameraBlendCurve,
+) {
+    let dur = pe_math.f64_max(blend_in_sec, 0.0)
+    let order = s.next_push_order
+    s.next_push_order += 1u64
+
+    // Update existing entry with matching ID in-place (preserving smooth runtime & weight continuity).
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].id == id {
+            let same_kind = s.entries[i].mode.kind() == mode.kind()
+            if same_kind {
+                // Keep runtime state (yaw, pitch, smoothed pivot/lead, arm spring, recoil, rail u) continuous.
+                match mode {
+                    .ThirdPersonOrbit { cfg } => {
+                        s.entries[i].runtime.pitch_rad = pe_math.f64_clamp(
+                            s.entries[i].runtime.pitch_rad, cfg.min_pitch_rad, cfg.max_pitch_rad
+                        )
+                    }
+                    .TargetLockOn { cfg } => {
+                        s.entries[i].runtime.pitch_rad = pe_math.f64_clamp(
+                            s.entries[i].runtime.pitch_rad, cfg.min_pitch_rad, cfg.max_pitch_rad
+                        )
+                    }
+                    .AimDownSights { cfg } => {
+                        s.entries[i].runtime.pitch_rad = pe_math.f64_clamp(
+                            s.entries[i].runtime.pitch_rad, cfg.min_pitch_rad, cfg.max_pitch_rad
+                        )
+                    }
+                    _ => {}
+                }
+            } else {
+                s.entries[i].runtime = CameraModeRuntime.from_mode(mode)
+            }
+            s.entries[i].priority = priority
+            s.entries[i].push_order = order
+            s.entries[i].mode = move mode
+            s.entries[i].blend_curve = curve
+            s.entries[i].blend_duration_sec = dur
+            if dur <= 1e-9 || s.entries.len() == 1u64 {
+                s.entries[i].blend_weight = 1.0
+                s.entries[i].blend_elapsed_sec = dur
+            } else {
+                s.entries[i].blend_elapsed_sec = dur * pe_math.f64_clamp(s.entries[i].blend_weight, 0.0, 1.0)
+            }
+            s.entries[i].blending_out = false
+            s.entries[i].prune_when_covered = false
+            s.sort_entries_in_place()
+            return
+        }
+    }
+
+    let is_first = s.entries.is_empty()
+    let init_weight: f64 = if is_first || dur <= 1e-9 { 1.0 } else { 0.0 }
+    let init_elapsed: f64 = if init_weight >= 1.0 { dur } else { 0.0 }
+    let rt = CameraModeRuntime.from_mode(mode)
+    s.entries.push(CameraStackEntry {
+        id: id.clone()
+        priority
+        push_order: order
+        mode: move mode
+        runtime: move rt
+        blend_curve: curve
+        blend_duration_sec: dur
+        blend_elapsed_sec: init_elapsed
+        blend_weight: init_weight
+        blending_out: false
+        out_curve: curve
+        out_duration_sec: 0.0
+        out_elapsed_sec: 0.0
+        out_start_weight: 1.0
+        prune_when_covered: false
+    })
+    s.sort_entries_in_place()
+}
+
+/// Pushes a new camera mode and marks existing lower-priority entries to auto-prune once
+/// this transition reaches full weight (`1.0`).
+@deterministic
+pub fn GameplayCameraStack.transition_to_mode(
+    mut s: GameplayCameraStack,
+    id: str,
+    priority: i32,
+    move mode: CameraModeConfig,
+    blend_in_sec: f64,
+    curve: CameraBlendCurve,
+) {
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].id != id && s.entries[i].priority <= priority {
+            s.entries[i].prune_when_covered = true
+        }
+    }
+    s.push_mode(id, priority, move mode, blend_in_sec, curve)
+}
+
+/// Begins smoothly blending out a camera mode by ID; once weight reaches `0.0`, it is automatically pruned.
+@deterministic
+pub fn GameplayCameraStack.pop_mode(
+    mut s: GameplayCameraStack,
+    id: str,
+    blend_out_sec: f64,
+    curve: CameraBlendCurve,
+) -> bool {
+    let dur = pe_math.f64_max(blend_out_sec, 0.0)
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].id == id {
+            s.entries[i].blending_out = true
+            s.entries[i].out_curve = curve
+            s.entries[i].out_duration_sec = dur
+            s.entries[i].out_elapsed_sec = 0.0
+            s.entries[i].out_start_weight = s.entries[i].blend_weight
+            if dur <= 1e-9 {
+                s.entries[i].blend_weight = 0.0
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Injects recoil kick into an active `AimDownSights` entry by ID (0 allocs).
+@deterministic
+pub fn GameplayCameraStack.add_ads_recoil(
+    mut s: GameplayCameraStack,
+    id: str,
+    pitch_kick_rad: f64,
+    yaw_kick_rad: f64,
+    roll_kick_rad: f64,
+    kickback_m: f64,
+) -> bool {
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].id == id {
+            s.entries[i].runtime.recoil_pitch_rad += pitch_kick_rad
+            s.entries[i].runtime.recoil_yaw_rad += yaw_kick_rad
+            s.entries[i].runtime.recoil_roll_rad += roll_kick_rad
+            s.entries[i].runtime.recoil_kickback_m += kickback_m
+            return true
+        }
+    }
+    false
+}
+
+/// Updates an existing `CutsceneOverride` entry's target shot pose in-place (0 allocs).
+@deterministic
+pub fn GameplayCameraStack.update_cutscene_override(
+    mut s: GameplayCameraStack,
+    id: str,
+    move next_cfg: CutsceneOverrideConfig,
+) -> bool {
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].id == id {
+            s.entries[i].mode = .CutsceneOverride { cfg: move next_cfg }
+            return true
+        }
+    }
+    false
+}
+
+/// Injects additive camera trauma into the stack's `TraumaShake` layer.
+@deterministic
+pub fn GameplayCameraStack.add_trauma(mut s: GameplayCameraStack, amount: f64) {
+    s.shake.add_trauma(amount)
+}
+
+/// Replaces the stack's additive `TraumaShake` configuration (e.g., explosion/footsteps preset).
+@deterministic
+pub fn GameplayCameraStack.set_shake(mut s: GameplayCameraStack, move shake: TraumaShake) {
+    s.shake = move shake
+}
+
+/// Rebases all world-space positions held inside the camera stack by `+delta` (floating-origin).
+@deterministic
+pub fn GameplayCameraStack.shift_frame(mut s: GameplayCameraStack, delta: pe_math.DVec3) {
+    if s.entries.is_empty() && !s.last_pose.active { return }
+    if s.last_pose.active {
+        s.last_pose.eye = s.last_pose.eye.add(delta)
+        s.last_pose.target = s.last_pose.target.add(delta)
+    }
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].runtime.initialized {
+            s.entries[i].runtime.smoothed_pivot = s.entries[i].runtime.smoothed_pivot.add(delta)
+        }
+        let dummy = CameraModeConfig.CutsceneOverride {
+            cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0)
+        }
+        let cur_mode = std.mem.replace(mut s.entries[i].mode, move dummy)
+        match move cur_mode {
+            .FixedRail { cfg } => {
+                cfg.rail.shift_frame(delta)
+                s.entries[i].mode = .FixedRail { cfg: move cfg }
+            }
+            .SplineFollow { cfg } => {
+                cfg.rail.shift_frame(delta)
+                s.entries[i].mode = .SplineFollow { cfg: move cfg }
+            }
+            .CutsceneOverride { cfg } => {
+                cfg.eye = cfg.eye.add(delta)
+                cfg.target = cfg.target.add(delta)
+                s.entries[i].mode = .CutsceneOverride { cfg: move cfg }
+            }
+            other => {
+                s.entries[i].mode = move other
+            }
+        }
+    }
+}
+
+/// In-place compaction removing expired blend-out entries and fully-covered transient entries.
+/// Uses an in-place write cursor + trailing `pop()` (zero `remove(0)`, zero heap allocations).
+@deterministic
+priv fn GameplayCameraStack.prune_expired_in_place(mut s: GameplayCameraStack) {
+    let n = s.entries.len()
+    if n == 0u64 { return }
+
+    // Highest index with full opaque weight >= 1.0 (not blending out).
+    let highest_full_idx: i64 = -1i64
+    for i in 0u64..n {
+        if !s.entries[i].blending_out && s.entries[i].blend_weight >= 1.0 - 1e-12 {
+            highest_full_idx = i.to_i64()
+        }
+    }
+
+    let write_idx: u64 = 0u64
+    let pruned: u64 = 0u64
+    for read_idx in 0u64..n {
+        let expired_out = s.entries[read_idx].blending_out && s.entries[read_idx].blend_weight <= 1e-12
+        let covered_transient = s.entries[read_idx].prune_when_covered
+            && highest_full_idx >= 0i64
+            && read_idx.to_i64() < highest_full_idx
+        if expired_out || covered_transient {
+            pruned += 1u64
+        } else {
+            if write_idx != read_idx {
+                let placeholder = CameraStackEntry {
+                    id: "", priority: 0i32, push_order: 0u64
+                    mode: .CutsceneOverride { cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0) }
+                    runtime: CameraModeRuntime.from_mode(.CutsceneOverride { cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0) })
+                    blend_curve: .Linear, blend_duration_sec: 0.0, blend_elapsed_sec: 0.0, blend_weight: 0.0
+                    blending_out: false, out_curve: .Linear, out_duration_sec: 0.0, out_elapsed_sec: 0.0, out_start_weight: 0.0
+                    prune_when_covered: false
+                }
+                let item = std.mem.replace(mut s.entries[read_idx], move placeholder)
+                s.entries[write_idx] = move item
+            }
+            write_idx += 1u64
+        }
+    }
+    while s.entries.len() > write_idx {
+        let _ = s.entries.pop() catch { std.NotFound { .. } => break }
+    }
+    s.pruned_count += pruned
+}
+
+@deterministic
+priv fn gcam_blend_poses(base: GameplayCameraPose, top: GameplayCameraPose, alpha_in: f64) -> GameplayCameraPose {
+    let a = pe_math.f64_clamp(alpha_in, 0.0, 1.0)
+    if a <= 0.0 { return base }
+    if a >= 1.0 { return top }
+    let eye = base.eye.lerp(top.eye, a)
+    let rot = gcam_slerp_shortest(base.rotation, top.rotation, a)
+    let base_dist = pe_math.f64_max(base.target.sub(base.eye).length(), 0.25)
+    let top_dist = pe_math.f64_max(top.target.sub(top.eye).length(), 0.25)
+    let dist = base_dist + (top_dist - base_dist) * a
+    let fwd = rot.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }).normalize()
+    let target = eye.add(fwd.scale(dist))
+    GameplayCameraPose {
+        active: true
+        eye
+        target
+        rotation: rot
+        fov_deg: base.fov_deg + (top.fov_deg - base.fov_deg) * a
+        focus_distance_m: base.focus_distance_m + (top.focus_distance_m - base.focus_distance_m) * a
+        aperture: base.aperture + (top.aperture - base.aperture) * a
+        dof_blur_scale: base.dof_blur_scale + (top.dof_blur_scale - base.dof_blur_scale) * a
+        near_clip_m: base.near_clip_m + (top.near_clip_m - base.near_clip_m) * a
+        far_clip_m: base.far_clip_m + (top.far_clip_m - base.far_clip_m) * a
+        roll_rad: base.roll_rad + (top.roll_rad - base.roll_rad) * a
+        collision_pull_in: base.collision_pull_in + (top.collision_pull_in - base.collision_pull_in) * a
+        shake_intensity: base.shake_intensity + (top.shake_intensity - base.shake_intensity) * a
+        active_mode_count: base.active_mode_count
+    }
+}
+
+/// Evaluates and advances the camera stack with a deterministic `CameraCollisionProbe`.
+/// Strictly O(1) dormant when empty; 0 steady-state heap allocations when topology is stable.
+@deterministic
+pub fn GameplayCameraStack.step_with_probe<P: CameraCollisionProbe>(
+    mut s: GameplayCameraStack,
+    dt_sec: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    // O(1) zero-cost dormancy check!
+    if s.entries.is_empty() {
+        s.last_pose.active = false
+        s.last_pose.active_mode_count = 0u32
+        return s.last_pose.clone_pose()
+    }
+
+    let dt = pe_math.f64_max(dt_sec, 0.0)
+    s.step_count += 1u64
+
+    // 1. Advance blend timers & weights in-place.
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].blending_out {
+            s.entries[i].out_elapsed_sec += dt
+            if s.entries[i].out_duration_sec <= 1e-9 || s.entries[i].out_elapsed_sec >= s.entries[i].out_duration_sec {
+                s.entries[i].blend_weight = 0.0
+            } else {
+                let u = s.entries[i].out_elapsed_sec / s.entries[i].out_duration_sec
+                let curved = s.entries[i].out_curve.eval(u)
+                s.entries[i].blend_weight = pe_math.f64_clamp(s.entries[i].out_start_weight * (1.0 - curved), 0.0, 1.0)
+            }
+        } else if s.entries[i].blend_weight < 1.0 {
+            s.entries[i].blend_elapsed_sec += dt
+            if s.entries[i].blend_duration_sec <= 1e-9 || s.entries[i].blend_elapsed_sec >= s.entries[i].blend_duration_sec {
+                s.entries[i].blend_weight = 1.0
+            } else {
+                let u = s.entries[i].blend_elapsed_sec / s.entries[i].blend_duration_sec
+                s.entries[i].blend_weight = s.entries[i].blend_curve.eval(u)
+            }
+        }
+    }
+
+    // 2. Prune expired transitions in-place (zero allocs).
+    s.prune_expired_in_place()
+    if s.entries.is_empty() {
+        s.last_pose.active = false
+        s.last_pose.active_mode_count = 0u32
+        return s.last_pose.clone_pose()
+    }
+
+    // 3. Evaluate entries bottom-to-top and blend by priority & blend weight.
+    let have_base = false
+    let acc = GameplayCameraPose.dormant()
+    let active_modes: u32 = 0u32
+
+    for i in 0u64..s.entries.len() {
+        let w = s.entries[i].blend_weight
+        if w <= 1e-12 && have_base { continue }
+
+        let dummy_mode = CameraModeConfig.CutsceneOverride {
+            cfg: CutsceneOverrideConfig.new(pe_math.DVec3.zero(), pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }, 60.0, 5.0, 4.0, 0.0)
+        }
+        let mode_owned = std.mem.replace(mut s.entries[i].mode, move dummy_mode)
+        let sample = match move mode_owned {
+            .ThirdPersonOrbit { cfg } => {
+                let res = gcam_eval_orbit<P>(cfg, mut s.entries[i].runtime, dt, inp, probe)
+                s.entries[i].mode = .ThirdPersonOrbit { cfg: move cfg }
+                res
+            }
+            .TargetLockOn { cfg } => {
+                let res = gcam_eval_lock_on<P>(cfg, mut s.entries[i].runtime, dt, inp, probe)
+                s.entries[i].mode = .TargetLockOn { cfg: move cfg }
+                res
+            }
+            .AimDownSights { cfg } => {
+                let res = gcam_eval_ads(cfg, mut s.entries[i].runtime, dt, inp)
+                s.entries[i].mode = .AimDownSights { cfg: move cfg }
+                res
+            }
+            .FixedRail { cfg } => {
+                let res = gcam_eval_rail(mut cfg, false, mut s.entries[i].runtime, dt, inp)
+                s.entries[i].mode = .FixedRail { cfg: move cfg }
+                res
+            }
+            .SplineFollow { cfg } => {
+                let res = gcam_eval_rail(mut cfg, true, mut s.entries[i].runtime, dt, inp)
+                s.entries[i].mode = .SplineFollow { cfg: move cfg }
+                res
+            }
+            .CutsceneOverride { cfg } => {
+                let res = gcam_eval_cutscene(cfg)
+                s.entries[i].mode = .CutsceneOverride { cfg: move cfg }
+                res
+            }
+        }
+
+        active_modes += 1u32
+        if !have_base {
+            acc = move sample
+            have_base = true
+        } else {
+            acc = gcam_blend_poses(acc, sample, w)
+        }
+    }
+
+    acc.active = have_base
+    acc.active_mode_count = active_modes
+
+    // 4. Additive `TraumaShake` layer (O(1) skipped when dormant).
+    if s.shake.trauma > 0.0 || !s.shake.layers.is_empty() {
+        let sh = s.shake.step(dt)
+        acc.shake_intensity = sh.intensity
+        let r_ax = acc.right()
+        let u_ax = acc.up()
+        let f_ax = acc.forward()
+        let world_off = r_ax.scale(sh.translation.x)
+            .add(u_ax.scale(sh.translation.y))
+            .add(f_ax.scale(sh.translation.z))
+        let q_sh = gcam_local_euler_quat(sh.pitch_rad, sh.yaw_rad, sh.roll_rad)
+        let target_dist = pe_math.f64_max(acc.target.sub(acc.eye).length(), 0.25)
+        acc.eye = acc.eye.add(world_off)
+        acc.rotation = gcam_dquat_normalize_safe(acc.rotation.mul_quat(q_sh))
+        acc.roll_rad += sh.roll_rad
+        let new_fwd = acc.forward()
+        acc.target = acc.eye.add(new_fwd.scale(target_dist))
+    }
+
+    s.last_pose = acc.clone_pose()
+    acc
+}
+
+/// Evaluates and advances the camera stack without collision geometry (zero-cost `NoCollisionProbe`).
+@deterministic
+pub fn GameplayCameraStack.step(
+    mut s: GameplayCameraStack,
+    dt_sec: f64,
+    inp: GameplayCameraInput,
+) -> GameplayCameraPose {
+    s.step_with_probe<NoCollisionProbe>(dt_sec, inp, NoCollisionProbe {})
+}
+
+/// Deterministic wrapper adapting a pure callback `fn(pivot, desired_eye, radius) -> Option<f64>`
+/// into a `CameraCollisionProbe`.
+@derive(Copy)
+pub struct CallbackCollisionProbe {
+    pub callback: fn(pe_math.DVec3, pe_math.DVec3, f64) -> Option<f64>
+}
+
+impl CameraCollisionProbe for CallbackCollisionProbe {
+    fn sphere_cast(p: CallbackCollisionProbe, pivot: pe_math.DVec3, desired_eye: pe_math.DVec3, radius: f64) -> Option<f64> {
+        let cb = p.callback
+        cb(pivot, desired_eye, radius)
+    }
+}
+
+/// Evaluates and advances the camera stack with a deterministic collision callback.
+@deterministic
+pub fn GameplayCameraStack.step_with_callback(
+    mut s: GameplayCameraStack,
+    dt_sec: f64,
+    inp: GameplayCameraInput,
+    callback: fn(pe_math.DVec3, pe_math.DVec3, f64) -> Option<f64>,
+) -> GameplayCameraPose {
+    s.step_with_probe<CallbackCollisionProbe>(dt_sec, inp, CallbackCollisionProbe { callback })
+}
+
+// ============================================================================
+// 6. Complete Lossless Binary Snapshot / Restore Codec (PECN / W15C Rollback)
+// ============================================================================
+
+priv fn gcam_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn gcam_put_u64(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn gcam_put_f64(mut out: Vec<u8>, v: f64) {
+    gcam_put_u64(mut out, std.f64.to_bits(v))
+}
+
+priv fn gcam_put_dvec3(mut out: Vec<u8>, v: pe_math.DVec3) {
+    gcam_put_f64(mut out, v.x); gcam_put_f64(mut out, v.y); gcam_put_f64(mut out, v.z)
+}
+
+priv fn gcam_put_dquat(mut out: Vec<u8>, q: pe_math.DQuat) {
+    gcam_put_f64(mut out, q.x); gcam_put_f64(mut out, q.y); gcam_put_f64(mut out, q.z); gcam_put_f64(mut out, q.w)
+}
+
+priv fn gcam_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    gcam_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn gcam_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("W15C camera stack truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn gcam_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("W15C camera stack truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn gcam_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = gcam_get_u32(bs, mut off)?.to_u64()
+    let hi = gcam_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn gcam_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    std.f64.from_bits(gcam_get_u64(bs, mut off)?)
+}
+
+priv fn gcam_get_dvec3(bs: [u8], mut off: u64) -> pe_math.DVec3 fails { CinemaError } {
+    let x = gcam_get_f64(bs, mut off)?
+    let y = gcam_get_f64(bs, mut off)?
+    let z = gcam_get_f64(bs, mut off)?
+    pe_math.DVec3 { x, y, z }
+}
+
+priv fn gcam_get_dquat(bs: [u8], mut off: u64) -> pe_math.DQuat fails { CinemaError } {
+    let x = gcam_get_f64(bs, mut off)?
+    let y = gcam_get_f64(bs, mut off)?
+    let z = gcam_get_f64(bs, mut off)?
+    let w = gcam_get_f64(bs, mut off)?
+    pe_math.DQuat { x, y, z, w }
+}
+
+priv fn gcam_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    let len = gcam_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > 1_048_576u64 || len > rem { fail cin_err("W15C camera stack truncated str") }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+priv fn gcam_checked_count(bs: [u8], mut off: u64, min_item_bytes: u64, max_count: u64, label: str) -> u64 fails { CinemaError } {
+    let count = gcam_get_u32(bs, mut off)?.to_u64()
+    if count > max_count {
+        fail cin_err("W15C camera stack count exceeds cap: ${label}")
+    }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    let min_b = if min_item_bytes > 0u64 { min_item_bytes } else { 1u64 }
+    if count > rem / min_b {
+        fail cin_err("W15C camera stack count exceeds remaining bytes: ${label}")
+    }
+    count
+}
+
+priv fn gcam_blend_curve_tag(c: CameraBlendCurve) -> u8 {
+    match c {
+        .Linear => 0u8
+        .SmoothStep => 1u8
+        .CubicEaseInOut => 2u8
+        .ExpSpring => 3u8
+    }
+}
+
+priv fn gcam_blend_curve_from_tag(t: u8) -> CameraBlendCurve fails { CinemaError } {
+    match t {
+        0u8 => .Linear
+        1u8 => .SmoothStep
+        2u8 => .CubicEaseInOut
+        3u8 => .ExpSpring
+        _ => fail cin_err("W15C invalid CameraBlendCurve tag")
+    }
+}
+
+priv fn gcam_put_rail_cfg(mut out: Vec<u8>, cfg: RailCameraConfig) {
+    out.push(match cfg.rail.mode { .CatmullRom => 0u8, .CubicBezier => 1u8 })
+    out.push(if cfg.rail.closed { 1u8 } else { 0u8 })
+    gcam_put_f64(mut out, cfg.rail.catmull_alpha)
+    gcam_put_f64(mut out, cfg.rail.auto_bank_factor)
+    gcam_put_f64(mut out, cfg.rail.nominal_speed_mps)
+    out.push(match cfg.rail.speed_curve {
+        .Linear => 0u8
+        .SmoothStep => 1u8
+        .SmootherStep => 2u8
+        .Keyframed => 3u8
+    })
+    gcam_put_u32(mut out, cfg.rail.waypoints.len().to_u32())
+    for i in 0u64..cfg.rail.waypoints.len() {
+        let wp = cfg.rail.waypoints[i]
+        gcam_put_dvec3(mut out, wp.position)
+        gcam_put_f64(mut out, wp.bank_rad)
+        gcam_put_f64(mut out, wp.speed_weight)
+    }
+    gcam_put_u32(mut out, cfg.rail.bezier_in.len().to_u32())
+    for i in 0u64..cfg.rail.bezier_in.len() { gcam_put_dvec3(mut out, cfg.rail.bezier_in[i]) }
+    gcam_put_u32(mut out, cfg.rail.bezier_out.len().to_u32())
+    for i in 0u64..cfg.rail.bezier_out.len() { gcam_put_dvec3(mut out, cfg.rail.bezier_out[i]) }
+    gcam_put_u32(mut out, cfg.rail.speed_keys.len().to_u32())
+    for i in 0u64..cfg.rail.speed_keys.len() {
+        gcam_put_f64(mut out, cfg.rail.speed_keys[i].t)
+        gcam_put_f64(mut out, cfg.rail.speed_keys[i].speed)
+    }
+    gcam_put_u32(mut out, cfg.rail.arc_lut_u.len().to_u32())
+    for i in 0u64..cfg.rail.arc_lut_u.len() { gcam_put_f64(mut out, cfg.rail.arc_lut_u[i]) }
+    gcam_put_u32(mut out, cfg.rail.arc_lut_s.len().to_u32())
+    for i in 0u64..cfg.rail.arc_lut_s.len() { gcam_put_f64(mut out, cfg.rail.arc_lut_s[i]) }
+    gcam_put_f64(mut out, cfg.rail.total_length)
+    out.push(if cfg.rail.lut_dirty { 1u8 } else { 0u8 })
+    out.push(if cfg.look_at_player { 1u8 } else { 0u8 })
+    gcam_put_f64(mut out, cfg.target_height_offset_m)
+    gcam_put_f64(mut out, cfg.carriage_lag_rate)
+    gcam_put_f64(mut out, cfg.look_ahead_m)
+    gcam_put_f64(mut out, cfg.auto_advance_mps)
+    out.push(if cfg.use_rail_bank { 1u8 } else { 0u8 })
+    gcam_put_f64(mut out, cfg.fov_deg)
+    gcam_put_f64(mut out, cfg.aperture)
+    gcam_put_f64(mut out, cfg.dof_blur_scale)
+    gcam_put_f64(mut out, cfg.near_clip_m)
+    gcam_put_f64(mut out, cfg.far_clip_m)
+}
+
+priv fn gcam_get_rail_cfg(bs: [u8], mut off: u64) -> RailCameraConfig fails { CinemaError } {
+    let mode_tag = gcam_get_u8(bs, mut off)?
+    let mode = match mode_tag {
+        0u8 => DollyRailMode.CatmullRom
+        1u8 => DollyRailMode.CubicBezier
+        _ => fail cin_err("W15C invalid DollyRailMode tag")
+    }
+    let closed = gcam_get_u8(bs, mut off)? != 0u8
+    let catmull_alpha = gcam_get_f64(bs, mut off)?
+    let auto_bank_factor = gcam_get_f64(bs, mut off)?
+    let nominal_speed_mps = gcam_get_f64(bs, mut off)?
+    let sc_tag = gcam_get_u8(bs, mut off)?
+    let speed_curve = match sc_tag {
+        0u8 => RailSpeedCurve.Linear
+        1u8 => RailSpeedCurve.SmoothStep
+        2u8 => RailSpeedCurve.SmootherStep
+        3u8 => RailSpeedCurve.Keyframed
+        _ => fail cin_err("W15C invalid RailSpeedCurve tag")
+    }
+    let wp_n = gcam_checked_count(bs, mut off, 40u64, 1_000_000u64, "rail.waypoints")?
+    let waypoints = Vec.with_capacity<RailWaypoint>(wp_n)
+    for _ in 0u64..wp_n {
+        let position = gcam_get_dvec3(bs, mut off)?
+        let bank_rad = gcam_get_f64(bs, mut off)?
+        let speed_weight = gcam_get_f64(bs, mut off)?
+        waypoints.push(RailWaypoint { position, bank_rad, speed_weight })
+    }
+    let bi_n = gcam_checked_count(bs, mut off, 24u64, 1_000_000u64, "rail.bezier_in")?
+    let bezier_in = Vec.with_capacity<pe_math.DVec3>(bi_n)
+    for _ in 0u64..bi_n { bezier_in.push(gcam_get_dvec3(bs, mut off)?) }
+    let bo_n = gcam_checked_count(bs, mut off, 24u64, 1_000_000u64, "rail.bezier_out")?
+    let bezier_out = Vec.with_capacity<pe_math.DVec3>(bo_n)
+    for _ in 0u64..bo_n { bezier_out.push(gcam_get_dvec3(bs, mut off)?) }
+    let sk_n = gcam_checked_count(bs, mut off, 16u64, 1_000_000u64, "rail.speed_keys")?
+    let speed_keys = Vec.with_capacity<RailSpeedKey>(sk_n)
+    for _ in 0u64..sk_n {
+        let t = gcam_get_f64(bs, mut off)?
+        let speed = gcam_get_f64(bs, mut off)?
+        speed_keys.push(RailSpeedKey { t, speed })
+    }
+    let lu_n = gcam_checked_count(bs, mut off, 8u64, 1_000_000u64, "rail.arc_lut_u")?
+    let arc_lut_u = Vec.with_capacity<f64>(lu_n)
+    for _ in 0u64..lu_n { arc_lut_u.push(gcam_get_f64(bs, mut off)?) }
+    let ls_n = gcam_checked_count(bs, mut off, 8u64, 1_000_000u64, "rail.arc_lut_s")?
+    let arc_lut_s = Vec.with_capacity<f64>(ls_n)
+    for _ in 0u64..ls_n { arc_lut_s.push(gcam_get_f64(bs, mut off)?) }
+    let total_length = gcam_get_f64(bs, mut off)?
+    let lut_dirty = gcam_get_u8(bs, mut off)? != 0u8
+    let look_at_player = gcam_get_u8(bs, mut off)? != 0u8
+    let target_height_offset_m = gcam_get_f64(bs, mut off)?
+    let carriage_lag_rate = gcam_get_f64(bs, mut off)?
+    let look_ahead_m = gcam_get_f64(bs, mut off)?
+    let auto_advance_mps = gcam_get_f64(bs, mut off)?
+    let use_rail_bank = gcam_get_u8(bs, mut off)? != 0u8
+    let fov_deg = gcam_get_f64(bs, mut off)?
+    let aperture = gcam_get_f64(bs, mut off)?
+    let dof_blur_scale = gcam_get_f64(bs, mut off)?
+    let near_clip_m = gcam_get_f64(bs, mut off)?
+    let far_clip_m = gcam_get_f64(bs, mut off)?
+    RailCameraConfig {
+        rail: DollyRail {
+            mode, closed, catmull_alpha, auto_bank_factor, nominal_speed_mps, speed_curve,
+            waypoints: move waypoints, bezier_in: move bezier_in, bezier_out: move bezier_out,
+            speed_keys: move speed_keys, arc_lut_u: move arc_lut_u, arc_lut_s: move arc_lut_s,
+            total_length, lut_dirty,
+        }
+        look_at_player, target_height_offset_m, carriage_lag_rate, look_ahead_m,
+        auto_advance_mps, use_rail_bank, fov_deg, aperture, dof_blur_scale,
+        near_clip_m, far_clip_m,
+    }
+}
+
+/// Serializes the full `GameplayCameraStack` losslessly (entries, modes, springs, transitions,
+/// runtime states, `TraumaShake` config & layers, `last_pose`, and counters).
+@deterministic
+pub fn GameplayCameraStack.encode_snapshot(s: GameplayCameraStack, mut out: Vec<u8>) {
+    gcam_put_u64(mut out, s.next_push_order)
+    gcam_put_u64(mut out, s.pruned_count)
+    gcam_put_u64(mut out, s.step_count)
+    // Full `last_pose`
+    let lp = s.last_pose
+    out.push(if lp.active { 1u8 } else { 0u8 })
+    gcam_put_dvec3(mut out, lp.eye)
+    gcam_put_dvec3(mut out, lp.target)
+    gcam_put_dquat(mut out, lp.rotation)
+    gcam_put_f64(mut out, lp.fov_deg)
+    gcam_put_f64(mut out, lp.focus_distance_m)
+    gcam_put_f64(mut out, lp.aperture)
+    gcam_put_f64(mut out, lp.dof_blur_scale)
+    gcam_put_f64(mut out, lp.near_clip_m)
+    gcam_put_f64(mut out, lp.far_clip_m)
+    gcam_put_f64(mut out, lp.roll_rad)
+    gcam_put_f64(mut out, lp.collision_pull_in)
+    gcam_put_f64(mut out, lp.shake_intensity)
+    gcam_put_u32(mut out, lp.active_mode_count)
+    // Full `TraumaShake` config & layers
+    gcam_put_u32(mut out, s.shake.seed)
+    gcam_put_f64(mut out, s.shake.time_sec)
+    gcam_put_f64(mut out, s.shake.trauma)
+    gcam_put_f64(mut out, s.shake.decay_rate_per_sec)
+    gcam_put_f64(mut out, s.shake.trauma_power)
+    gcam_put_f64(mut out, s.shake.max_pitch_rad)
+    gcam_put_f64(mut out, s.shake.max_yaw_rad)
+    gcam_put_f64(mut out, s.shake.max_roll_rad)
+    gcam_put_dvec3(mut out, s.shake.max_translation_m)
+    gcam_put_f64(mut out, s.shake.perlin_frequency_hz)
+    gcam_put_u32(mut out, s.shake.layers.len().to_u32())
+    for li in 0u64..s.shake.layers.len() {
+        let ly = s.shake.layers[li]
+        gcam_put_f64(mut out, ly.frequency_hz)
+        gcam_put_f64(mut out, ly.rot_amp_pitch_rad)
+        gcam_put_f64(mut out, ly.rot_amp_yaw_rad)
+        gcam_put_f64(mut out, ly.rot_amp_roll_rad)
+        gcam_put_f64(mut out, ly.trans_amp_x_m)
+        gcam_put_f64(mut out, ly.trans_amp_y_m)
+        gcam_put_f64(mut out, ly.trans_amp_z_m)
+        gcam_put_f64(mut out, ly.baseline_weight)
+        gcam_put_f64(mut out, ly.phase_offset)
+        gcam_put_u32(mut out, ly.seed_salt)
+        out.push(if ly.enabled { 1u8 } else { 0u8 })
+    }
+    // Full `entries`
+    gcam_put_u32(mut out, s.entries.len().to_u32())
+    for ei in 0u64..s.entries.len() {
+        let e = s.entries[ei]
+        gcam_put_str(mut out, e.id)
+        gcam_put_u32(mut out, e.priority.to_u32())
+        gcam_put_u64(mut out, e.push_order)
+        out.push(gcam_blend_curve_tag(e.blend_curve))
+        gcam_put_f64(mut out, e.blend_duration_sec)
+        gcam_put_f64(mut out, e.blend_elapsed_sec)
+        gcam_put_f64(mut out, e.blend_weight)
+        out.push(if e.blending_out { 1u8 } else { 0u8 })
+        out.push(gcam_blend_curve_tag(e.out_curve))
+        gcam_put_f64(mut out, e.out_duration_sec)
+        gcam_put_f64(mut out, e.out_elapsed_sec)
+        gcam_put_f64(mut out, e.out_start_weight)
+        out.push(if e.prune_when_covered { 1u8 } else { 0u8 })
+        // Runtime state
+        let rt = e.runtime
+        out.push(if rt.initialized { 1u8 } else { 0u8 })
+        gcam_put_f64(mut out, rt.yaw_rad)
+        gcam_put_f64(mut out, rt.pitch_rad)
+        gcam_put_dvec3(mut out, rt.smoothed_pivot)
+        gcam_put_dvec3(mut out, rt.smoothed_lead)
+        gcam_put_f64(mut out, rt.current_arm_length_m)
+        gcam_put_f64(mut out, rt.arm_recovery_vel)
+        gcam_put_f64(mut out, rt.current_fov_deg)
+        gcam_put_f64(mut out, rt.recoil_pitch_rad)
+        gcam_put_f64(mut out, rt.recoil_yaw_rad)
+        gcam_put_f64(mut out, rt.recoil_roll_rad)
+        gcam_put_f64(mut out, rt.recoil_kickback_m)
+        gcam_put_f64(mut out, rt.recoil_pitch_vel)
+        gcam_put_f64(mut out, rt.recoil_yaw_vel)
+        gcam_put_f64(mut out, rt.recoil_roll_vel)
+        gcam_put_f64(mut out, rt.recoil_kickback_vel)
+        gcam_put_f64(mut out, rt.breath_time_sec)
+        gcam_put_f64(mut out, rt.rail_u)
+        gcam_put_f64(mut out, rt.rail_distance_m)
+        gcam_put_f64(mut out, rt.last_collision_fraction)
+        // Mode config
+        match e.mode {
+            .ThirdPersonOrbit { cfg } => {
+                out.push(0u8)
+                gcam_put_dvec3(mut out, cfg.pivot_offset)
+                gcam_put_dvec3(mut out, cfg.shoulder_offset)
+                gcam_put_f64(mut out, cfg.arm_length_m)
+                gcam_put_f64(mut out, cfg.min_arm_length_m)
+                gcam_put_f64(mut out, cfg.initial_yaw_rad)
+                gcam_put_f64(mut out, cfg.initial_pitch_rad)
+                gcam_put_f64(mut out, cfg.min_pitch_rad)
+                gcam_put_f64(mut out, cfg.max_pitch_rad)
+                gcam_put_f64(mut out, cfg.position_lag_rate)
+                gcam_put_f64(mut out, cfg.velocity_lead_sec)
+                gcam_put_f64(mut out, cfg.max_lead_distance_m)
+                gcam_put_f64(mut out, cfg.lead_lag_rate)
+                gcam_put_f64(mut out, cfg.probe_radius_m)
+                gcam_put_f64(mut out, cfg.wall_margin_m)
+                gcam_put_f64(mut out, cfg.recovery_omega)
+                gcam_put_f64(mut out, cfg.fov_deg)
+                gcam_put_f64(mut out, cfg.aperture)
+                gcam_put_f64(mut out, cfg.dof_blur_scale)
+                gcam_put_f64(mut out, cfg.near_clip_m)
+                gcam_put_f64(mut out, cfg.far_clip_m)
+            }
+            .TargetLockOn { cfg } => {
+                out.push(1u8)
+                gcam_put_f64(mut out, cfg.player_height_offset_m)
+                gcam_put_f64(mut out, cfg.target_height_offset_m)
+                for k in 0u64..4u64 { gcam_put_f64(mut out, cfg.safe_box[k]) }
+                gcam_put_f64(mut out, cfg.target_focus_bias)
+                gcam_put_dvec3(mut out, cfg.shoulder_offset)
+                gcam_put_f64(mut out, cfg.base_arm_length_m)
+                gcam_put_f64(mut out, cfg.max_arm_length_m)
+                gcam_put_f64(mut out, cfg.min_arm_length_m)
+                gcam_put_f64(mut out, cfg.pitch_offset_rad)
+                gcam_put_f64(mut out, cfg.min_pitch_rad)
+                gcam_put_f64(mut out, cfg.max_pitch_rad)
+                gcam_put_f64(mut out, cfg.tracking_rate)
+                gcam_put_f64(mut out, cfg.fov_adapt_rate)
+                gcam_put_f64(mut out, cfg.min_fov_deg)
+                gcam_put_f64(mut out, cfg.max_fov_deg)
+                gcam_put_f64(mut out, cfg.base_fov_deg)
+                gcam_put_f64(mut out, cfg.probe_radius_m)
+                gcam_put_f64(mut out, cfg.wall_margin_m)
+                gcam_put_f64(mut out, cfg.recovery_omega)
+                gcam_put_f64(mut out, cfg.aperture)
+                gcam_put_f64(mut out, cfg.dof_blur_scale)
+                gcam_put_f64(mut out, cfg.near_clip_m)
+                gcam_put_f64(mut out, cfg.far_clip_m)
+            }
+            .AimDownSights { cfg } => {
+                out.push(2u8)
+                gcam_put_dvec3(mut out, cfg.eye_pivot_offset)
+                gcam_put_dvec3(mut out, cfg.shoulder_offset)
+                gcam_put_f64(mut out, cfg.arm_length_m)
+                gcam_put_f64(mut out, cfg.initial_yaw_rad)
+                gcam_put_f64(mut out, cfg.initial_pitch_rad)
+                gcam_put_f64(mut out, cfg.min_pitch_rad)
+                gcam_put_f64(mut out, cfg.max_pitch_rad)
+                gcam_put_f64(mut out, cfg.fov_deg)
+                gcam_put_f64(mut out, cfg.focus_distance_m)
+                gcam_put_f64(mut out, cfg.aperture)
+                gcam_put_f64(mut out, cfg.dof_blur_scale)
+                gcam_put_f64(mut out, cfg.recoil_recovery_omega)
+                gcam_put_f64(mut out, cfg.recoil_damping_ratio)
+                gcam_put_f64(mut out, cfg.breath_hz)
+                gcam_put_f64(mut out, cfg.breath_pitch_amp_rad)
+                gcam_put_f64(mut out, cfg.breath_yaw_amp_rad)
+                gcam_put_f64(mut out, cfg.breath_roll_amp_rad)
+                gcam_put_f64(mut out, cfg.breath_vertical_amp_m)
+                gcam_put_f64(mut out, cfg.near_clip_m)
+                gcam_put_f64(mut out, cfg.far_clip_m)
+            }
+            .FixedRail { cfg } => {
+                out.push(3u8)
+                gcam_put_rail_cfg(mut out, cfg)
+            }
+            .SplineFollow { cfg } => {
+                out.push(4u8)
+                gcam_put_rail_cfg(mut out, cfg)
+            }
+            .CutsceneOverride { cfg } => {
+                out.push(5u8)
+                gcam_put_dvec3(mut out, cfg.eye)
+                gcam_put_dvec3(mut out, cfg.target)
+                match cfg.explicit_rotation {
+                    .Some(q) => { out.push(1u8); gcam_put_dquat(mut out, q) }
+                    .None => { out.push(0u8) }
+                }
+                gcam_put_f64(mut out, cfg.fov_deg)
+                gcam_put_f64(mut out, cfg.focus_distance_m)
+                gcam_put_f64(mut out, cfg.aperture)
+                gcam_put_f64(mut out, cfg.dof_blur_scale)
+                gcam_put_f64(mut out, cfg.roll_rad)
+                gcam_put_f64(mut out, cfg.near_clip_m)
+                gcam_put_f64(mut out, cfg.far_clip_m)
+            }
+        }
+    }
+}
+
+/// Restores a complete `GameplayCameraStack` losslessly, validating all counts before allocating.
+@deterministic
+pub fn GameplayCameraStack.decode_snapshot(bs: [u8], mut off: u64) -> GameplayCameraStack fails { CinemaError } {
+    let next_push_order = gcam_get_u64(bs, mut off)?
+    let pruned_count = gcam_get_u64(bs, mut off)?
+    let step_count = gcam_get_u64(bs, mut off)?
+    // `last_pose`
+    let lp_active = gcam_get_u8(bs, mut off)? != 0u8
+    let lp_eye = gcam_get_dvec3(bs, mut off)?
+    let lp_target = gcam_get_dvec3(bs, mut off)?
+    let lp_rot = gcam_get_dquat(bs, mut off)?
+    let lp_fov = gcam_get_f64(bs, mut off)?
+    let lp_focus = gcam_get_f64(bs, mut off)?
+    let lp_aperture = gcam_get_f64(bs, mut off)?
+    let lp_dof = gcam_get_f64(bs, mut off)?
+    let lp_near = gcam_get_f64(bs, mut off)?
+    let lp_far = gcam_get_f64(bs, mut off)?
+    let lp_roll = gcam_get_f64(bs, mut off)?
+    let lp_pull = gcam_get_f64(bs, mut off)?
+    let lp_sh = gcam_get_f64(bs, mut off)?
+    let lp_modes = gcam_get_u32(bs, mut off)?
+    // `TraumaShake`
+    let sh_seed = gcam_get_u32(bs, mut off)?
+    let sh_time = gcam_get_f64(bs, mut off)?
+    let sh_trauma = gcam_get_f64(bs, mut off)?
+    let sh_decay = gcam_get_f64(bs, mut off)?
+    let sh_power = gcam_get_f64(bs, mut off)?
+    let sh_max_p = gcam_get_f64(bs, mut off)?
+    let sh_max_y = gcam_get_f64(bs, mut off)?
+    let sh_max_r = gcam_get_f64(bs, mut off)?
+    let sh_max_t = gcam_get_dvec3(bs, mut off)?
+    let sh_freq = gcam_get_f64(bs, mut off)?
+    let layer_count = gcam_checked_count(bs, mut off, 77u64, 65_536u64, "shake.layers")?
+    let layers = Vec.with_capacity<ShakeLayer>(layer_count)
+    for _ in 0u64..layer_count {
+        let frequency_hz = gcam_get_f64(bs, mut off)?
+        let rot_amp_pitch_rad = gcam_get_f64(bs, mut off)?
+        let rot_amp_yaw_rad = gcam_get_f64(bs, mut off)?
+        let rot_amp_roll_rad = gcam_get_f64(bs, mut off)?
+        let trans_amp_x_m = gcam_get_f64(bs, mut off)?
+        let trans_amp_y_m = gcam_get_f64(bs, mut off)?
+        let trans_amp_z_m = gcam_get_f64(bs, mut off)?
+        let baseline_weight = gcam_get_f64(bs, mut off)?
+        let phase_offset = gcam_get_f64(bs, mut off)?
+        let seed_salt = gcam_get_u32(bs, mut off)?
+        let enabled = gcam_get_u8(bs, mut off)? != 0u8
+        layers.push(ShakeLayer {
+            frequency_hz, rot_amp_pitch_rad, rot_amp_yaw_rad, rot_amp_roll_rad,
+            trans_amp_x_m, trans_amp_y_m, trans_amp_z_m, baseline_weight,
+            phase_offset, seed_salt, enabled,
+        })
+    }
+    // `entries` (min 256 B per entry: id>=4, header/blends=66, runtime=185, mode>=1)
+    let entry_count = gcam_checked_count(bs, mut off, 256u64, 65_536u64, "camera_stack.entries")?
+    let entries = Vec.with_capacity<CameraStackEntry>(entry_count)
+    for _ in 0u64..entry_count {
+        let id = gcam_get_str(bs, mut off)?
+        let priority = gcam_get_u32(bs, mut off)?.to_i32()
+        let push_order = gcam_get_u64(bs, mut off)?
+        let blend_curve = gcam_blend_curve_from_tag(gcam_get_u8(bs, mut off)?)?
+        let blend_duration_sec = gcam_get_f64(bs, mut off)?
+        let blend_elapsed_sec = gcam_get_f64(bs, mut off)?
+        let blend_weight = gcam_get_f64(bs, mut off)?
+        let blending_out = gcam_get_u8(bs, mut off)? != 0u8
+        let out_curve = gcam_blend_curve_from_tag(gcam_get_u8(bs, mut off)?)?
+        let out_duration_sec = gcam_get_f64(bs, mut off)?
+        let out_elapsed_sec = gcam_get_f64(bs, mut off)?
+        let out_start_weight = gcam_get_f64(bs, mut off)?
+        let prune_when_covered = gcam_get_u8(bs, mut off)? != 0u8
+        let rt = CameraModeRuntime {
+            initialized: gcam_get_u8(bs, mut off)? != 0u8
+            yaw_rad: gcam_get_f64(bs, mut off)?
+            pitch_rad: gcam_get_f64(bs, mut off)?
+            smoothed_pivot: gcam_get_dvec3(bs, mut off)?
+            smoothed_lead: gcam_get_dvec3(bs, mut off)?
+            current_arm_length_m: gcam_get_f64(bs, mut off)?
+            arm_recovery_vel: gcam_get_f64(bs, mut off)?
+            current_fov_deg: gcam_get_f64(bs, mut off)?
+            recoil_pitch_rad: gcam_get_f64(bs, mut off)?
+            recoil_yaw_rad: gcam_get_f64(bs, mut off)?
+            recoil_roll_rad: gcam_get_f64(bs, mut off)?
+            recoil_kickback_m: gcam_get_f64(bs, mut off)?
+            recoil_pitch_vel: gcam_get_f64(bs, mut off)?
+            recoil_yaw_vel: gcam_get_f64(bs, mut off)?
+            recoil_roll_vel: gcam_get_f64(bs, mut off)?
+            recoil_kickback_vel: gcam_get_f64(bs, mut off)?
+            breath_time_sec: gcam_get_f64(bs, mut off)?
+            rail_u: gcam_get_f64(bs, mut off)?
+            rail_distance_m: gcam_get_f64(bs, mut off)?
+            last_collision_fraction: gcam_get_f64(bs, mut off)?
+        }
+        let mtag = gcam_get_u8(bs, mut off)?
+        let mode: CameraModeConfig = match mtag {
+            0u8 => .ThirdPersonOrbit {
+                cfg: ThirdPersonOrbitConfig {
+                    pivot_offset: gcam_get_dvec3(bs, mut off)?
+                    shoulder_offset: gcam_get_dvec3(bs, mut off)?
+                    arm_length_m: gcam_get_f64(bs, mut off)?
+                    min_arm_length_m: gcam_get_f64(bs, mut off)?
+                    initial_yaw_rad: gcam_get_f64(bs, mut off)?
+                    initial_pitch_rad: gcam_get_f64(bs, mut off)?
+                    min_pitch_rad: gcam_get_f64(bs, mut off)?
+                    max_pitch_rad: gcam_get_f64(bs, mut off)?
+                    position_lag_rate: gcam_get_f64(bs, mut off)?
+                    velocity_lead_sec: gcam_get_f64(bs, mut off)?
+                    max_lead_distance_m: gcam_get_f64(bs, mut off)?
+                    lead_lag_rate: gcam_get_f64(bs, mut off)?
+                    probe_radius_m: gcam_get_f64(bs, mut off)?
+                    wall_margin_m: gcam_get_f64(bs, mut off)?
+                    recovery_omega: gcam_get_f64(bs, mut off)?
+                    fov_deg: gcam_get_f64(bs, mut off)?
+                    aperture: gcam_get_f64(bs, mut off)?
+                    dof_blur_scale: gcam_get_f64(bs, mut off)?
+                    near_clip_m: gcam_get_f64(bs, mut off)?
+                    far_clip_m: gcam_get_f64(bs, mut off)?
+                }
+            }
+            1u8 => {
+                let ph = gcam_get_f64(bs, mut off)?
+                let th = gcam_get_f64(bs, mut off)?
+                let sb0 = gcam_get_f64(bs, mut off)?
+                let sb1 = gcam_get_f64(bs, mut off)?
+                let sb2 = gcam_get_f64(bs, mut off)?
+                let sb3 = gcam_get_f64(bs, mut off)?
+                .TargetLockOn {
+                    cfg: TargetLockOnConfig {
+                        player_height_offset_m: ph
+                        target_height_offset_m: th
+                        safe_box: [sb0, sb1, sb2, sb3]
+                        target_focus_bias: gcam_get_f64(bs, mut off)?
+                        shoulder_offset: gcam_get_dvec3(bs, mut off)?
+                        base_arm_length_m: gcam_get_f64(bs, mut off)?
+                        max_arm_length_m: gcam_get_f64(bs, mut off)?
+                        min_arm_length_m: gcam_get_f64(bs, mut off)?
+                        pitch_offset_rad: gcam_get_f64(bs, mut off)?
+                        min_pitch_rad: gcam_get_f64(bs, mut off)?
+                        max_pitch_rad: gcam_get_f64(bs, mut off)?
+                        tracking_rate: gcam_get_f64(bs, mut off)?
+                        fov_adapt_rate: gcam_get_f64(bs, mut off)?
+                        min_fov_deg: gcam_get_f64(bs, mut off)?
+                        max_fov_deg: gcam_get_f64(bs, mut off)?
+                        base_fov_deg: gcam_get_f64(bs, mut off)?
+                        probe_radius_m: gcam_get_f64(bs, mut off)?
+                        wall_margin_m: gcam_get_f64(bs, mut off)?
+                        recovery_omega: gcam_get_f64(bs, mut off)?
+                        aperture: gcam_get_f64(bs, mut off)?
+                        dof_blur_scale: gcam_get_f64(bs, mut off)?
+                        near_clip_m: gcam_get_f64(bs, mut off)?
+                        far_clip_m: gcam_get_f64(bs, mut off)?
+                    }
+                }
+            }
+            2u8 => .AimDownSights {
+                cfg: AimDownSightsConfig {
+                    eye_pivot_offset: gcam_get_dvec3(bs, mut off)?
+                    shoulder_offset: gcam_get_dvec3(bs, mut off)?
+                    arm_length_m: gcam_get_f64(bs, mut off)?
+                    initial_yaw_rad: gcam_get_f64(bs, mut off)?
+                    initial_pitch_rad: gcam_get_f64(bs, mut off)?
+                    min_pitch_rad: gcam_get_f64(bs, mut off)?
+                    max_pitch_rad: gcam_get_f64(bs, mut off)?
+                    fov_deg: gcam_get_f64(bs, mut off)?
+                    focus_distance_m: gcam_get_f64(bs, mut off)?
+                    aperture: gcam_get_f64(bs, mut off)?
+                    dof_blur_scale: gcam_get_f64(bs, mut off)?
+                    recoil_recovery_omega: gcam_get_f64(bs, mut off)?
+                    recoil_damping_ratio: gcam_get_f64(bs, mut off)?
+                    breath_hz: gcam_get_f64(bs, mut off)?
+                    breath_pitch_amp_rad: gcam_get_f64(bs, mut off)?
+                    breath_yaw_amp_rad: gcam_get_f64(bs, mut off)?
+                    breath_roll_amp_rad: gcam_get_f64(bs, mut off)?
+                    breath_vertical_amp_m: gcam_get_f64(bs, mut off)?
+                    near_clip_m: gcam_get_f64(bs, mut off)?
+                    far_clip_m: gcam_get_f64(bs, mut off)?
+                }
+            }
+            3u8 => .FixedRail { cfg: gcam_get_rail_cfg(bs, mut off)? }
+            4u8 => .SplineFollow { cfg: gcam_get_rail_cfg(bs, mut off)? }
+            5u8 => {
+                let eye = gcam_get_dvec3(bs, mut off)?
+                let target = gcam_get_dvec3(bs, mut off)?
+                let has_rot = gcam_get_u8(bs, mut off)? != 0u8
+                let explicit_rotation: Option<pe_math.DQuat> = if has_rot {
+                    .Some(gcam_get_dquat(bs, mut off)?)
+                } else {
+                    .None
+                }
+                .CutsceneOverride {
+                    cfg: CutsceneOverrideConfig {
+                        eye, target, explicit_rotation,
+                        fov_deg: gcam_get_f64(bs, mut off)?
+                        focus_distance_m: gcam_get_f64(bs, mut off)?
+                        aperture: gcam_get_f64(bs, mut off)?
+                        dof_blur_scale: gcam_get_f64(bs, mut off)?
+                        roll_rad: gcam_get_f64(bs, mut off)?
+                        near_clip_m: gcam_get_f64(bs, mut off)?
+                        far_clip_m: gcam_get_f64(bs, mut off)?
+                    }
+                }
+            }
+            _ => fail cin_err("W15C invalid CameraModeConfig tag")
+        }
+        entries.push(CameraStackEntry {
+            id: move id, priority, push_order, mode: move mode, runtime: move rt,
+            blend_curve, blend_duration_sec, blend_elapsed_sec, blend_weight,
+            blending_out, out_curve, out_duration_sec, out_elapsed_sec,
+            out_start_weight, prune_when_covered,
+        })
+    }
+
+    GameplayCameraStack {
+        entries: move entries
+        next_push_order
+        shake: TraumaShake {
+            seed: sh_seed
+            time_sec: sh_time
+            trauma: sh_trauma
+            decay_rate_per_sec: sh_decay
+            trauma_power: sh_power
+            max_pitch_rad: sh_max_p
+            max_yaw_rad: sh_max_y
+            max_roll_rad: sh_max_r
+            max_translation_m: sh_max_t
+            perlin_frequency_hz: sh_freq
+            layers: move layers
+        }
+        last_pose: GameplayCameraPose {
+            active: lp_active
+            eye: lp_eye, target: lp_target, rotation: lp_rot
+            fov_deg: lp_fov, focus_distance_m: lp_focus, aperture: lp_aperture
+            dof_blur_scale: lp_dof, near_clip_m: lp_near, far_clip_m: lp_far
+            roll_rad: lp_roll, collision_pull_in: lp_pull, shake_intensity: lp_sh
+            active_mode_count: lp_modes
+        }
+        pruned_count
+        step_count
+    }
+}
