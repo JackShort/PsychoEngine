@@ -952,6 +952,63 @@ test "packed animation clips parse precision and pack smoothly within skin error
     }
 }
 
+/// An arm of four joints with the clips from `from` to `to`, each of another length and motion. The last curve
+/// of every third clip has steps, which stay exact.
+priv fn arm_with_clips(from: u64, to: u64) -> ModelFile {
+    let mf = ModelFile { model: Model.none(), stream: VisualStream.new(), detail: VisualStream.new(), maps: [] }
+    mf.model.source = "arm.glb"
+    for at in [[0.0f32, 0.0f32, 0.0f32], [0.8f32, 0.0f32, 0.0f32], [0.4f32, 0.8f32, 0.0f32]] {
+        mf.stream.vertices.push(ModelVertex.new(pe_math.Vec3.from_array(at), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()))
+    }
+    for i in 0u32..3u32 { mf.stream.indices.push(i) }
+    for n in 0u64..4u64 {
+        mf.model.pieces.push(Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [0.8f32, 0.8f32, 0.0f32], node: .Some(n) })
+        mf.model.rig.nodes.push(world.RigNode { name: "joint ${n}", parent: if n == 0u64 { .None } else { .Some(n - 1u64) }, rest: world.BoneTrs.identity(), matrix: .None })
+    }
+    for c in from..to {
+        let count = 31u64 + 30u64 * (c % 5u64)
+        let channels: Vec<world.RigChannel> = []
+        for n in 0u64..4u64 {
+            let steps = n == 3u64 && c % 3u64 == 0u64
+            channels.push(world.RigChannel { node: n, path: .Rotation, curve: if steps { .Step } else { .Linear }, first: mf.stream.keys.len(), count })
+            for k in 0u64..count {
+                let t = k.to_f32() / 30.0f32
+                let turn = std.f32.sin(t * (1.0f32 + c.to_f32() * 0.37f32) + n.to_f32()) * (0.2f32 + 0.1f32 * n.to_f32())
+                mf.stream.keys.push(world.RigKey { time: t, value: pe_math.Quat.from_rotation_z(turn).to_array() })
+            }
+        }
+        mf.model.rig.clips.push(world.RigClip { name: "clip ${c}", length: (count - 1u64).to_f32() / 30.0f32, channels: move channels })
+    }
+    mf
+}
+
+test "clips packed together are the same as clips packed alone" {
+    let prec = ClipPrecisionSpec { error: 5e-4f32, exact: ["clip 7"] }
+    let all = arm_with_clips(0u64, 12u64)
+    let .Ok(whole) = all.pack_clips(prec) else { assert false; return }
+    std.test.assert_eq("packed clips", whole.packed_clips, 11u64)
+    let worst: f32 = 0.0f32
+    for c in 0u64..12u64 {
+        let one = arm_with_clips(c, c + 1u64)
+        // A model without the exact clip may not name it.
+        let own = ClipPrecisionSpec { error: 5e-4f32, exact: if c == 7u64 { ["clip 7"] } else { [] } }
+        let .Ok(alone) = one.pack_clips(own) else { assert false; return }
+        worst = pe_math.f32_max(worst, alone.error)
+        std.test.assert_eq("curves of clip ${c}", all.model.rig.clips[c].channels.len(), one.model.rig.clips[0u64].channels.len())
+        for i in 0u64..one.model.rig.clips[0u64].channels.len() {
+            let a = all.model.rig.clips[c].channels[i]
+            let b = one.model.rig.clips[0u64].channels[i]
+            assert a.node == b.node && a.path == b.path && a.curve == b.curve && a.count == b.count
+            for k in 0u64..a.count { assert all.stream.keys[a.first + k] == one.stream.keys[b.first + k] }
+        }
+        if c == 7u64 { continue }
+        let at = all.model.rig.packed[c]
+        std.test.assert_eq("words of clip ${c}", at[1u64].to_u64(), one.stream.packed.len())
+        for i in 0u64..one.stream.packed.len() { assert all.stream.packed[at[0u64].to_u64() + i] == one.stream.packed[i] }
+    }
+    std.test.assert_eq("the largest error", whole.error, worst)
+}
+
 /// Two placements with different slots. The changed mesh is named first
 /// by lexical order and placed second, just like a recook after an edit.
 priv fn draft_test_scene(

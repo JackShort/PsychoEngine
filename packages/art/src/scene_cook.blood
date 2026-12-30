@@ -889,7 +889,8 @@ priv fn SceneKitchen.lay_light(
 // ---------------------------------------------------------------------------
 
 /// The models that the looks of the scene name. All threads read them, since the boxes of a large
-/// one take a while.
+/// one take a while. Their clips come after that, model by model, each of them on all threads: one
+/// figure often has more clips than all other models together.
 priv fn scene_models(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, native: bool) -> pe_codec.SortedMap<Result<SceneModel, str>> {
     let wanted = pe_codec.SortedMap.new<bool>()
     for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].visual is .Some(v) { scene_assets_of(v, mut wanted) } }
@@ -901,6 +902,13 @@ priv fn scene_models(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8
         std.sync.SimPool.par_chunks_mut<Result<SceneModel, str>>(mut made.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [Result<SceneModel, str>]| {
             slot[0u64] = scene_model(p, sources, names[i], native)
         })
+    }
+    for i in 0u64..n {
+        let one = std.mem.replace(mut made[i], .Err(""))
+        made[i] = match move one {
+            .Ok(m) => SceneModel.with_packed_clips(move m)
+            .Err(why) => .Err(move why)
+        }
     }
     pe_codec.SortedMap.from_sorted(move names, move made)
 }
@@ -915,8 +923,8 @@ priv fn scene_model(p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>
     }
 }
 
-/// Reads a model, names its mesh, puts its vertices on the grid of their groups, packs its
-/// animation clips (`ModelFile.pack_clips`), and finds its bounce-light boxes.
+/// Reads a model, names its mesh, puts its vertices on the grid of their groups and finds its
+/// bounce-light boxes. `SceneModel.with_packed_clips` comes next.
 priv fn SceneModel.of(bytes: [u8], _native: bool, settings_text: str) -> Result<SceneModel, str> fails { ArtError } {
     let ModelFile { model, stream, detail, maps } = ModelFile.read(bytes)?
     // The file contains its own base triangles. Page numbers are local
@@ -933,16 +941,20 @@ priv fn SceneModel.of(bytes: [u8], _native: bool, settings_text: str) -> Result<
         single.push(model.alone(stream, detail, i))
         model.find_boxes(stream, detail, i)
     }
-    // Bit-pack animation clips within `settings.clipPrecision` tolerance (`visual/clips.rs`).
-    let settings_val = parse_settings_json(settings_text)
-    let prec = match ClipPrecisionSpec.read(settings_val) {
-        .Ok(pr) => move pr
+    .Ok(SceneModel { model: move model, stream: move stream, detail: move detail, maps: move maps, single: move single, settings: settings_text.clone() })
+}
+
+/// Bit-packs the animation clips within the `clipPrecision` of its settings (`visual/clips.rs`).
+priv fn SceneModel.with_packed_clips(move m: SceneModel) -> Result<SceneModel, str> {
+    let SceneModel { model, stream, detail, maps, single, settings } = move m
+    let prec = match ClipPrecisionSpec.read(parse_settings_json(settings)) {
+        .Ok(p) => move p
         .Err(why) => return .Err("${why}")
     }
-    let mf = ModelFile { model: move model, stream: move stream, detail: move detail, maps: move maps }
-    if mf.pack_clips(prec) is .Err(why) { return .Err("${why}") }
-    let ModelFile { model: m2, stream: s2, detail: d2, maps: mp2 } = move mf
-    .Ok(SceneModel { model: move m2, stream: move s2, detail: move d2, maps: move mp2, single: move single, settings: settings_text.clone() })
+    let file = ModelFile { model: move model, stream: move stream, detail: move detail, maps: move maps }
+    if file.pack_clips(prec) is .Err(why) { return .Err("${why}") }
+    let ModelFile { model: m2, stream: s2, detail: d2, maps: mp2 } = move file
+    .Ok(SceneModel { model: move m2, stream: move s2, detail: move d2, maps: move mp2, single: move single, settings: move settings })
 }
 
 /// Whether one joint alone carries each triangle of a piece, at all levels.

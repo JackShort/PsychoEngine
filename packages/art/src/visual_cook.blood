@@ -2450,8 +2450,8 @@ priv fn clip_plan_build(body: ClipBody, m: ModelFile, tracks: world.RigTracks, c
 }
 
 @deterministic
-priv fn clip_plan_solve_segment(plan: ClipPlan, body: ClipBody, rig: world.Rig, tracks: world.RigTracks, clip_idx: u64, seg: u64, limit: f32) -> Vec<u32> {
-    let clip = rig.clips[clip_idx]
+priv fn clip_plan_solve_segment(plan: ClipPlan, body: ClipBody, rig: world.Rig, tracks: world.RigTracks, seg: u64, limit: f32) -> Vec<u32> {
+    let clip: view world.RigClip = rig.clips[0u64]
     let (r_from, r_end) = plan.draft.range(seg)
     let n_frames = r_end - r_from
     let n_nodes = rig.nodes.len()
@@ -2618,22 +2618,20 @@ priv fn clip_plan_solve_segment(plan: ClipPlan, body: ClipBody, rig: world.Rig, 
     counts
 }
 
+/// A rig that knows one clip only, with these curves. Names do not matter here, and neither do skins.
 @deterministic
-priv fn clip_trial_rig(rig: world.Rig, clip_idx: u64, plan: ClipPlan, words_len: u64) -> world.Rig {
-    let clip = rig.clips[clip_idx]
-    let channels = Vec.with_capacity<world.RigChannel>(plan.exact.len())
-    for i in 0u64..plan.exact.len() { channels.push(clip.channels[plan.exact[i]]) }
+priv fn clip_alone(rig: world.Rig, clip_idx: u64, move channels: Vec<world.RigChannel>, words_len: u64) -> world.Rig {
     let nodes = Vec.with_capacity<world.RigNode>(rig.nodes.len())
     for i in 0u64..rig.nodes.len() {
-        let n = rig.nodes[i]
+        let n: view world.RigNode = rig.nodes[i]
         nodes.push(world.RigNode { name: "", parent: n.parent, rest: n.rest, matrix: n.matrix })
     }
     let morphs = Vec.with_capacity<world.MorphRow>(rig.morphs.len())
     for i in 0u64..rig.morphs.len() {
-        let row = rig.morphs[i]
+        let row: view world.MorphRow = rig.morphs[i]
         let ts = Vec.with_capacity<world.MorphTarget>(row.targets.len())
         for j in 0u64..row.targets.len() {
-            let tg = row.targets[j]
+            let tg: view world.MorphTarget = row.targets[j]
             ts.push(world.MorphTarget { name: "", weight: tg.weight, wrinkle: tg.wrinkle })
         }
         morphs.push(world.MorphRow { node: row.node, targets: move ts })
@@ -2641,15 +2639,33 @@ priv fn clip_trial_rig(rig: world.Rig, clip_idx: u64, plan: ClipPlan, words_len:
     world.Rig {
         nodes: move nodes
         skins: []
-        clips: [world.RigClip { name: clip.name.clone(), length: clip.length, channels: move channels }]
-        packed: [[0u32, words_len.to_u32()]]
+        clips: [world.RigClip { name: "", length: rig.clips[clip_idx].length, channels: move channels }]
+        packed: if words_len == 0u64 { [] } else { [[0u32, words_len.to_u32()]] }
         morphs: move morphs
     }
 }
 
+/// The keys of one clip in a table of their own, and its curves with their places in there. All that
+/// is measured on the clip reads these, so that a model with many clips costs no more per clip.
+priv fn clip_own_keys(clip: world.RigClip, tracks: world.RigTracks) -> (Vec<world.RigChannel>, world.RigTracks) {
+    let channels = Vec.with_capacity<world.RigChannel>(clip.channels.len())
+    let exact = Vec.new<world.RigKey>()
+    for i in 0u64..clip.channels.len() {
+        let c = clip.channels[i]
+        let n = clip_channel_records(c)
+        let first = exact.len()
+        for k in c.first..c.first + n { exact.push(tracks.exact[k]) }
+        c.first = first
+        channels.push(c)
+    }
+    (move channels, world.RigTracks { exact: move exact, packed: [] })
+}
+
+/// The largest error of a segment. `own` is the clip as it was, `trial` as it would be. Both read
+/// `tracks`: the exact curves its keys, the others its packed words, and `own` has none of those.
 @deterministic
-priv fn clip_measure_segment(body: ClipBody, rig: world.Rig, tracks: world.RigTracks, clip_idx: u64, plan: ClipPlan, trial: world.Rig, words: [u32], seg: u64) -> f32 {
-    let clip = rig.clips[clip_idx]
+priv fn clip_measure_segment(body: ClipBody, own: world.Rig, tracks: world.RigTracks, plan: ClipPlan, trial: world.Rig, seg: u64) -> f32 {
+    let clip: view world.RigClip = own.clips[0u64]
     let times = Vec.new<f32>()
     if plan.draft.segments() == 0u64 {
         for k in 0u64..13u64 { times.push(clip.length * k.to_f32() / 12.0f32) }
@@ -2680,16 +2696,13 @@ priv fn clip_measure_segment(body: ClipBody, rig: world.Rig, tracks: world.RigTr
         }
         times = move dedup
     }
-    let trial_tracks = world.RigTracks { exact: [], packed: [] }
-    for i in 0u64..tracks.exact.len() { trial_tracks.exact.push(tracks.exact[i]) }
-    for i in 0u64..words.len() { trial_tracks.packed.push(words[i]) }
     let pose_a = world.RigPose.none()
     let pose_b = world.RigPose.none()
     let worst: f32 = 0.0f32
     for ti in 0u64..times.len() {
         let t = times[ti]
-        pose_a.turn_to(rig, tracks, .Some(clip_idx), t, false)
-        pose_b.turn_to(trial, trial_tracks, .Some(0u64), t, false)
+        pose_a.turn_to(own, tracks, .Some(0u64), t, false)
+        pose_b.turn_to(trial, tracks, .Some(0u64), t, false)
         for ni in 0u64..pose_a.nodes.len() {
             let d = body.off(ni, body.base.mul_mat4(pose_a.nodes[ni]), body.base.mul_mat4(pose_b.nodes[ni]))
             if d > worst { worst = d }
@@ -2703,6 +2716,61 @@ priv fn clip_measure_segment(body: ClipBody, rig: world.Rig, tracks: world.RigTr
         }
     }
     worst
+}
+
+/// A clip that got smaller: the curves that stay exact, the packed words of the others, and the largest
+/// error at the skin.
+priv struct PackedClip {
+    exact: Vec<u64>
+    words: Vec<u32>
+    error: f32
+}
+
+/// Packs one clip, or leaves it when that saves nothing or strays too far.
+priv fn clip_packed(m: ModelFile, body: ClipBody, all: world.RigTracks, prec: ClipPrecisionSpec, ci: u64) -> Option<PackedClip> {
+    let rig: view world.Rig = m.model.rig
+    let clip: view world.RigClip = rig.clips[ci]
+    for ei in 0u64..prec.exact.len() { if prec.exact[ei] == clip.name { return .None } }
+    let .Some(plan) = clip_plan_build(body, m, all, ci, prec.error) else { return .None }
+    let (channels, tracks) = clip_own_keys(clip, all)
+    let kept = [channels[i] for i in plan.exact]
+    let own = clip_alone(rig, ci, move channels, 0u64)
+    let n_seg = plan.draft.segments()
+    let n_mov = plan.draft.moving.len()
+    let counts = Vec.filled<u32>(n_seg * n_mov, 0u32)
+    let checks = max_u64(n_seg, 1u64)
+    let shares = Vec.filled<f32>(checks, 0.97f32)
+    let dirty = Vec.filled<bool>(checks, true)
+    for _ in 0u64..5u64 {
+        for s in 0u64..n_seg {
+            if !dirty[s] { continue }
+            let bits = clip_plan_solve_segment(plan, body, own, tracks, s, plan.limit * shares[s])
+            for k in 0u64..n_mov { counts[s * n_mov + k] = bits[k] }
+        }
+        tracks.packed = plan.draft.write(counts.view_of())
+        let trial = clip_alone(rig, ci, kept.clone(), tracks.packed.len())
+        let over = false
+        let most: f32 = 0.0f32
+        for s in 0u64..checks {
+            let w = clip_measure_segment(body, own, tracks, plan, trial, s)
+            dirty[s] = w > plan.limit
+            if w > most { most = w }
+            if dirty[s] {
+                over = true
+                shares[s] = shares[s] * pe_math.f32_clamp(plan.limit / w, 0.5f32, 0.97f32)
+            }
+        }
+        if !over {
+            let before: u64 = 0u64
+            for k in 0u64..clip.channels.len() { before += clip_channel_records(clip.channels[k]) }
+            let left: u64 = 0u64
+            for c in kept { left += clip_channel_records(c) }
+            if tracks.packed.len() * 4u64 + left * VISUAL_KEY_BYTES >= before * VISUAL_KEY_BYTES { return .None }
+            return .Some(PackedClip { exact: plan.exact.clone(), words: std.mem.take(mut tracks.packed), error: most })
+        }
+        if n_seg == 0u64 { break }
+    }
+    .None
 }
 
 /// Replaces exact animation clip keys with bit-packed `world.PackedDraft` blocks wherever smaller
@@ -2720,85 +2788,30 @@ pub fn ModelFile.pack_clips(mut m: ModelFile, prec: ClipPrecisionSpec) -> Result
         return .Ok(report)
     }
     prec.check(m.model.rig)?
-    let tracks = world.RigTracks { exact: [], packed: [] }
-    for i in 0u64..m.stream.keys.len() { tracks.exact.push(m.stream.keys[i]) }
+    let tracks = world.RigTracks { exact: m.stream.keys.clone(), packed: [] }
     let body = ClipBody.build(m)
     let n_clips = m.model.rig.clips.len()
-    let plans = Vec.with_capacity<Option<ClipPlan>>(n_clips)
-    for ci in 0u64..n_clips {
-        let skip = false
-        for ei in 0u64..prec.exact.len() {
-            if prec.exact[ei] == m.model.rig.clips[ci].name { skip = true; break }
-        }
-        if skip {
-            plans.push(.None)
-        } else {
-            plans.push(clip_plan_build(body, m, tracks, ci, prec.error))
-        }
-    }
-    let done_clips = Vec.with_capacity<Option<(Vec<u64>, Vec<u32>)>>(n_clips)
+    let done_clips = Vec.with_capacity<Option<PackedClip>>(n_clips)
     for _ in 0u64..n_clips { done_clips.push(.None) }
-    let worst_err: f32 = 0.0f32
-    for ci in 0u64..n_clips {
-        let .Some(plan) = plans[ci] else { continue }
-        let n_seg = plan.draft.segments()
-        let n_mov = plan.draft.moving.len()
-        let counts = Vec.filled<u32>(n_seg * n_mov, 0u32)
-        let seg_shares = Vec.filled<f32>(max_u64(n_seg, 1u64), 0.97f32)
-        let seg_dirty = Vec.filled<bool>(max_u64(n_seg, 1u64), true)
-        let accepted = false
-        let final_words = Vec.new<u32>()
-        let clip_err: f32 = 0.0f32
-        for _ in 0u64..5u64 {
-            for s in 0u64..n_seg {
-                if !seg_dirty[s] { continue }
-                let own = clip_plan_solve_segment(plan, body, m.model.rig, tracks, ci, s, plan.limit * seg_shares[s])
-                for k in 0u64..n_mov { counts[s * n_mov + k] = own[k] }
-                seg_dirty[s] = false
-            }
-            let words = plan.draft.write(counts.view_of())
-            let tr = clip_trial_rig(m.model.rig, ci, plan, words.len())
-            let checks = max_u64(n_seg, 1u64)
-            let any_over = false
-            let max_w: f32 = 0.0f32
-            for s in 0u64..checks {
-                let w = clip_measure_segment(body, m.model.rig, tracks, ci, plan, tr, words.view_of(), s)
-                if w > max_w { max_w = w }
-                if w > plan.limit {
-                    any_over = true
-                    seg_shares[s] = seg_shares[s] * pe_math.f32_clamp(plan.limit / w, 0.5f32, 0.97f32)
-                    seg_dirty[s] = true
-                }
-            }
-            if !any_over {
-                accepted = true
-                final_words = move words
-                clip_err = max_w
-                break
-            }
-            if n_seg == 0u64 { break }
-        }
-        if accepted {
-            if clip_err > worst_err { worst_err = clip_err }
-            let chs = m.model.rig.clips[ci].channels.view_of()
-            let before_rec: u64 = 0u64
-            for k in 0u64..chs.len() { before_rec += clip_channel_records(chs[k]) }
-            let kept_rec: u64 = 0u64
-            for k in 0u64..plan.exact.len() { kept_rec += clip_channel_records(chs[plan.exact[k]]) }
-            if final_words.len() * 4u64 + kept_rec * VISUAL_KEY_BYTES < before_rec * VISUAL_KEY_BYTES {
-                let ex_copy = Vec.with_capacity<u64>(plan.exact.len())
-                for k in 0u64..plan.exact.len() { ex_copy.push(plan.exact[k]) }
-                done_clips[ci] = .Some((move ex_copy, move final_words))
-            }
-        }
+    if n_clips > 0u64 {
+        // Every clip stands alone. Within the work of another part they follow one after the other.
+        let file: view ModelFile = m
+        std.sync.SimPool.par_chunks_mut<Option<PackedClip>>(mut done_clips.items.slice_mut(0u64, n_clips), 1u64, |ci: u64, mut slot: [Option<PackedClip>]| {
+            slot[0u64] = clip_packed(file, body, tracks, prec, ci)
+        })
     }
+    let worst_err: f32 = 0.0f32
+    for ci in 0u64..n_clips { if done_clips[ci] is .Some(c) && c.error > worst_err { worst_err = c.error } }
     let any_packed = false
     for ci in 0u64..n_clips { if done_clips[ci] is .Some(_) { any_packed = true; break } }
     if !any_packed { return .Ok(report) }
     let old_keys = std.mem.take(mut m.stream.keys)
     for ci in 0u64..n_clips {
         let span: [u32; 2] = [0u32, 0u32]
-        if done_clips[ci] is .Some((kept, words)) {
+        let done: view Option<PackedClip> = done_clips[ci]
+        if done is .Some(packed) {
+            let kept: view Vec<u64> = packed.exact
+            let words: view Vec<u32> = packed.words
             let new_chs = Vec.with_capacity<world.RigChannel>(kept.len())
             for k in 0u64..kept.len() { new_chs.push(m.model.rig.clips[ci].channels[kept[k]]) }
             m.model.rig.clips[ci].channels = move new_chs
