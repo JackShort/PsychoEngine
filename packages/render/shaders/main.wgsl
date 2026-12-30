@@ -1695,6 +1695,12 @@ const NEAR_FACES=67108864u;
 // same buffer. See decals.rs for the layout.
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
+// Bit 26 only has meaning in a packed shape. The old float 1 (disc)
+// also sets that bit. Positive faces look toward the projector's +Y.
+fn decal_facing(raw_shape:u32,sn:vec3f,along:vec3f)->f32{
+    let cosine=dot(sn,normalize(along));
+    return select(abs(cosine),cosine,(raw_shape&0x84000000u)==0x84000000u);
+}
 // Words per row and rows kept. Match ROW_WORDS and MAX in decals.rs.
 const DECAL_ROW_WORDS=24u;
 const DECAL_ROWS=4096u;
@@ -1730,9 +1736,11 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         let along=decal_row(row+4u);
         let ahead=decal_row(row+8u);
         let sp=select(p,local_p,is_local);
-        let sn=select(n,normalize(local_n+vec3f(1e-12,0.,0.)),is_local);
+        let sn=select(n,normalize(local_n),is_local);
         let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
         if any(abs(q)>vec3f(1.)){continue;}
+        let facing=decal_facing(raw_shape,sn,along.xyz);
+        if facing<0.{continue;}
         let tint=decal_row(row+12u);
         let form=decal_row(row+16u);
         let more=decal_row(row+20u);
@@ -1740,7 +1748,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         // Fade toward the ends of the projection and on a surface that
         // runs along it, where the footprint would smear.
         var a=tint.a*(1.-smoothstep(1.-max(form.y,.001),1.,rim))*(1.-smoothstep(.8,1.,abs(q.y)))
-            *smoothstep(.15,.45,abs(dot(sn,normalize(along.xyz))));
+            *smoothstep(.15,.45,facing);
         var color=tint.rgb;
         var paint_rough=form.z;
         var paint_metal=more.w;
@@ -2466,7 +2474,9 @@ fn eval_surface_material(v:Varying,model_slot:bool,skin:bool,deep:bool,dx:vec3f,
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
    if takes_light&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u&&(v.custom_mat.z&NO_DECALS)==0u{
-       let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
+       // On a two-sided sheet use the same side in bind space as in the world.
+       let bind_n=(v.local_n+vec3f(1e-12,0.,0.))*select(1.,-1.,dot(gn,v.n)<0.);
+       let paint=decals(v.p,gn,n,base,rough,dx,dy,v.local_p,bind_n,ldx,ldy,u32(round(v.data.x)));
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
        n=paint.normal;painted_glow=paint.glow;

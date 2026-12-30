@@ -1,0 +1,35 @@
+namespace pe.ffi.wgpu
+
+priv fn inspect_decal_text(label: str, source: str) needs { WgslRaw, std.test.Asserts } {
+    let report = Vec.filled<u8>(8192u64, 0u8)
+    let status = 99u32
+    let n = WgslRaw.specialize(source, mut report.items.slice_mut(0u64, 8192u64), mut status)
+    if status != 0u32 {
+        let message = std.text.from_utf8_lossy(report.items.slice(0u64, std.num.min(n, 8192u64)))
+        std.test.assert_eq(label, message, "")
+    }
+    assert status == 0u32 && n > 0u64
+}
+
+test "Tint resolves directional decals in custom and lit materials without a device" {
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("ink", r#"{"surface":"var o=oe_surface(p); o.base=vec3f(.5); return o;"}"#)
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues)
+    assert issues.is_empty()
+    let m = lib.shader_of("ink") catch { _ => { assert false; return } }
+    for tiles in [false,true] {
+        let config = pe_render.ForwardText { detail: true, tiles, pictures: true }
+        let signals = pe_render.Signals { normals: true, scatter: true, feedback: tiles, glossy: true, indirect: true }
+        let hosts = pe_render.MaterialHosts.new(config, signals, .None) catch { _ => { assert false; return } }
+        let thin = hosts.thin_text(m) catch { _ => { assert false; return } }
+        let lit = hosts.lit_text(m, false) catch { _ => { assert false; return } }
+        for shader in [thin.clone(), lit.clone()] {
+            assert shader.contains("fn decal_facing(") && shader.contains("fn virtual_decal(") == tiles
+        }
+        provide { WgslRaw } {
+            inspect_decal_text("thin ${tiles}", thin)
+            inspect_decal_text("lit ${tiles}", lit)
+        }
+    }
+}

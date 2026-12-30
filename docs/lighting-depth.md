@@ -291,6 +291,7 @@ entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3
 | `color` | sRGB hex triplet | required | Base colour painted inside the footprint |
 | `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
 | `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
+| `oneSided` | boolean | `false` | Paints only surfaces facing the brush's local +Y when enabled |
 | `edge` | 0 to 1 | 0.1 | Fraction of the footprint, from the rim inward, over which the decal fades |
 | `roughness` | 0 to 1 | surface's own, or the texture's | Replaces the roughness under the decal by the same coverage |
 | `texture` | surface asset ID | none | Paints the surface's colour times `color`, with its opacity, normal, roughness and metalness |
@@ -299,7 +300,7 @@ entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3
 | `emission` | 0 to 128 | 0 | Light the decal gives off, as a multiple of its colour, or of the colour of `emissive` |
 | `emissive` | surface asset ID | none | A second surface whose colour, times `color`, is the light the decal gives off |
 
-The box projects along the entity's local Y axis, which the transform's rotation turns: a decal on a wall needs a rotation that points Y into the wall. The decal also fades over the outer tenth of its depth at each end of that axis, and on surfaces that run along the axis, where a footprint would smear into a streak. A surface takes the full decal where its normal is within 63° of the axis and none past 81°. A flat decal takes the metalness of a covered surface away by the same share; one with `metallic` or a texture replaces it. Baked lightmap light on a covered model takes the same change of colour. Glass and the glowing meshes of lamps are unchanged, and decals do not reach the sky, water or particles. A Visual with [`receivesDecals`](models.md)`:false` is unchanged too: set it on whatever walks or drives over marked ground.
+The box projects along local −Y. On a wall, rotate the brush so its +Y points along the wall's outward normal. By default both faces can receive paint. With `oneSided: true`, the reverse face receives no colour, glow, normal or material change. The decal fades over the outer tenth of its depth at each end of that axis, and on surfaces that run along the axis, where a footprint would smear into a streak. A surface takes the full decal where its normal is within 63° of the axis and none past 81°. A flat decal takes the metalness of a covered surface away by the same share. One with `metallic` or a texture replaces it. Baked lightmap light on a covered model takes the same change of colour. Glass and the glowing meshes of lamps are unchanged, and decals do not reach the sky, water or particles. Set [`receivesDecals`](models.md) to `false` on a Visual that should ignore all decals.
 
 **Textured decals.** `texture` names a surface asset, imported as a PNG or a map archive with `settings.kind:"surface"`. The texture spans the box: its top edge toward the box's −Z and its left toward −X, before the entity's rotation. Its opacity multiplies the decal's, its normal map bends the covered surface's normal in the box's own frame, scaled by `normal`, and its roughness and metalness replace the surface's unless `roughness` or `metallic` is set. `emissive` adds light from a second surface, times `color` and `emission`; without it, `emission` makes the decal's own colour glow. The mip level comes from how the box's coordinates change across the pixel, worked out from the surface's position, not from a difference between neighbouring pixels, so the level holds right up to the decal's edge and where the box crosses a corner. A decal whose surface is missing paints its flat colour, and `missingSurfaces` names it.
 
@@ -314,6 +315,14 @@ Decals follow their entities. A running game moves, hides and fades a decal with
 - `bone`: names an animated rig bone or socket (`1–128` bytes) on `attach` so the decal follows that bone's interpolated world transform.
 - `targetOnly`: restricts projection strictly to fragments belonging to the attached entity (zero spillover onto adjacent floors, walls, props, or colliding characters).
 - `localSpace`: projects in the attached mesh's undeformed bind/local vertex space (while culling against the actor's or bone's live world position) so scorch marks, cuts, and impacts deform cleanly across animated skinned joints. Implies `targetOnly`.
+
+Use `oneSided` on a scene `Decal` or a `spawn` or `set` item passed to `pe.Frame.decals`. For a skinned impact with `localSpace`, supply the brush position and rotation in the mesh's bind pose. This example paints the upward-facing side of a sleeve at a known bind-pose position.
+
+```json
+{"spawn":[{"id":"ink","attach":"sleeve","localSpace":true,"oneSided":true,"translation":[0.2,1.3,0],"size":[0.08,0.03,0.08],"shape":"disc","color":"#523229"}]}
+```
+
+Send `{"set":{"ink":{"oneSided":false}}}` to restore two-sided projection. Omitting the field in a patch keeps its current value. The flag tests facing, so keep the box shallow when several layers face the same way. Use `targetOnly` or `localSpace` to keep marks off other actors.
 
 A frame draws up to 4096 decals: the scene's, of which the nearest to the camera focus stay when there are more, and up to 2048 that a running game spawned. The scene's come first: the spawned ones get the rows that are left, and the newest stay. A scene with 4096 visible decals of its own leaves none. Validation reports `decal.bounds` for a field out of range.
 

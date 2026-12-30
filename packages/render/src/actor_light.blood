@@ -405,7 +405,7 @@ priv fn LitTask.put(
             let worn = part.wears(i, count)
             let covered = l.covers(number.to_u64(), i)
             let room = if l.limit == 0u64 { shapes[m].pieces[i].probe_budget(world, 0u64, l.compact_room) } else { l.limit }
-            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room }
+            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room, movable: shown[actor].movable }
             let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], st, l, own, i, poses[m].shapes[i], pose, posed, marks)
             asks = made.0
             split = made.1
@@ -425,6 +425,7 @@ priv fn ActorLight.covers(l: ActorLight, part: u64, piece: u64) -> bool {
 @derive(Copy)
 priv struct PieceStand {
     place: pe_math.Mat4
+    movable: bool
     /// Where its part is
     world: pe_math.Mat4
     tag: u32
@@ -443,6 +444,13 @@ priv struct LeafDress {
     leafy: bool
     covered: bool
     skinned: bool
+    probe_mover: bool
+}
+
+/// Rig and foliage tags occupy red and green. Mark a small rigid mover with
+/// the sign bit of blue, preserving the full reflectance even for black.
+fn probe_mover_blue(blue: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(blue) | 0x8000_0000u32)
 }
 
 /// Adds the box that holds `b`, of which so much stops light. A rigid one that is thin or long gets the
@@ -456,6 +464,7 @@ priv fn LitTask.leaf(mut t: LitTask, b: BoxSpan, covers: f32, d: LeafDress, own:
     if d.covered { proxy.max[3u64] = -1.0f32 - proxy.max[3u64] }
     if d.leafy { proxy = proxy.leaves() }
     if d.skinned { proxy = proxy.envelope(d.tag) }
+    if d.probe_mover && !ground { proxy.albedo[2u64] = probe_mover_blue(proxy.albedo[2u64]) }
     if covers >= 1.0f32 {
         if stance is .Some(s) {
             if s.planes(own, middle, mut proxy) is .Some(row) { t.planes.push(PlaneRow { index: t.boxes.len() - from, row }) }
@@ -519,6 +528,10 @@ priv fn LitTask.piece(
     let d = LeafDress {
         color: pe_math.Vec3.from_array(light.albedo).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power: light.power, tag: stand.tag, leafy: light.leafy, covered: stand.covered
         skinned: shape.skinned
+        probe_mover: compact_probe_mover(
+            stand.movable && !shape.skinned && !shape.ground && !light.leafy && shape.wind is .None,
+            solid.hi.sub(solid.lo), light.power
+        )
     }
     let joints: [SkinBox] = if l.limit == 0u64 { shape.compact_joints.view_of() } else { shape.joints.view_of() }
     let parts = if shape.skinned { joints.len() } else { shape.solids.len() }

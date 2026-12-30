@@ -47,6 +47,8 @@ pub struct DecalPaint {
     pub opacity: f32 = 1.0f32
     /// A disc in place of a box
     pub disc: bool = false
+    /// Paint only the side facing the brush (+Y in projector space).
+    pub one_sided: bool = false
     /// Share of the half width over which it fades out
     pub edge: f32 = 0.1f32
     pub roughness: Option<f32> = .None
@@ -334,17 +336,6 @@ priv fn all_finite(m: pe_math.Mat4) -> bool {
     m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
 }
 
-/// Whether the word of the shape holds a tag. Without it the word is the number 0 for a box and 1
-/// for a disc.
-priv const SHAPE_PACKED: u32 = 0x8000_0000u32
-priv const SHAPE_DISC: u32   = 1u32
-priv const SHAPE_LOCAL: u32  = 2u32
-
-priv fn shape_word(disc: bool, local_space: bool, tag: u32) -> u32 {
-    if tag == 0u32 && !local_space { return std.f32.to_bits(if disc { 1.0f32 } else { 0.0f32 }) }
-    SHAPE_PACKED | ((tag & 0x00ff_ffffu32) << 2u32) | (if local_space { SHAPE_LOCAL } else { 0u32 }) | (if disc { SHAPE_DISC } else { 0u32 })
-}
-
 /// What one decal comes to: the box it projects in, the box that finds it, and its opacity.
 priv struct Projected { box: pe_math.Mat4, found: pe_math.Mat4, opacity: f32, tag: u32 }
 
@@ -588,7 +579,8 @@ pub fn GroundDecals.update(
         let d = scene[if crowded { g.order[k] } else { k }]
         let b = scene_box(d)
         let inverse = box_inverse(b.box)
-        g.pack(d.paint, b, enabled && b.opacity > 0.0f32 && all_finite(inverse), shape_word(d.paint.disc, false, 0u32), inverse, maps)
+        let shape = pack_decal_shape_word(d.paint.disc, false, 0u32, d.paint.one_sided)
+        g.pack(d.paint, b, enabled && b.opacity > 0.0f32 && all_finite(inverse), shape, inverse, maps)
     }
     g.order.clear()
     if g.projections.len() < marks.len() {
@@ -612,7 +604,8 @@ pub fn GroundDecals.update(
         b.opacity = pe_math.f32_clamp(d.paint.opacity, 0.0f32, 1.0f32) * mark_left(d, tick) * b.opacity
         let inverse = match kept { .Some(still) => still.inverse, .None => box_inverse(b.box) }
         let shown = enabled && b.opacity > 0.0f32 && all_finite(inverse) && all_finite(b.found)
-        g.pack(d.paint, b, shown, shape_word(d.paint.disc, d.local_space, b.tag), inverse, maps)
+        let shape = pack_decal_shape_word(d.paint.disc, d.local_space, b.tag, d.paint.one_sided)
+        g.pack(d.paint, b, shown, shape, inverse, maps)
     }
     let grids = column_grids(focus)
     let settled = alike_grids(grids, g.columns.grids)
@@ -636,7 +629,7 @@ priv fn alike_grids(a: [pe_math.Vec4; 2], b: [pe_math.Vec4; 2]) -> bool {
 /// Whether a decal that shows lies in the space of an actor.
 pub fn GroundDecals.sticks(g: GroundDecals) -> bool {
     if !g.enabled { return false }
-    for r in g.rows { if r.shape & SHAPE_PACKED != 0u32 && r.shape & SHAPE_LOCAL != 0u32 && r.tint[3u64] > 0.0f32 { return true } }
+    for r in g.rows { if r.shape & DECAL_PACKED_FLAG != 0u32 && r.shape & DECAL_PACKED_LOCAL != 0u32 && r.tint[3u64] > 0.0f32 { return true } }
     false
 }
 

@@ -3606,6 +3606,13 @@ priv fn LiveWindowPicture.reload_live(
     .Ok(())
 }
 
+// A failed stage can otherwise look like a running game with all its actors stuck in the
+// initial pose. The cook notes identify the source asset even for a generic stage error.
+fn live_stage_error(why: str, notes: Vec<str>) -> str {
+    let detail = if notes.is_empty() { "" } else { "\n${std.text.join(notes, "\n")}" }
+    "could not open live scene: ${why}${detail}"
+}
+
 priv fn LiveWindowPicture.open_project(
     root: str,
     project: world.Project,
@@ -3724,13 +3731,16 @@ priv fn LiveWindowPicture.open_project(
                             }
                         }
                     }
-                    .Err(_) => art.PackFiles.close(move files)
+                    .Err(why) => {
+                        art.PackFiles.close(move files)
+                        return .Err(live_stage_error(why, lacks))
+                    }
                 }
             }
-            .Err(_) => {}
+            .Err(why) => return .Err("could not cook live scene: ${why}")
         }
     }
-    // Fallback to `opening_picture` + upgraded `ShownScene.open` (which still updates camera & weather live).
+    // A static opening picture suffices only when there is no running simulation.
     let scoped_fb = project.clone_project()
     desktop_scope_project_for_level(mut scoped_fb, a_opt, raw_game, active_level, true)
     let rp = resolve_desktop_pools(backend, scoped_fb, profile, scripted)

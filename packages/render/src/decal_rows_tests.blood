@@ -300,12 +300,60 @@ test "a decal names the slots of its surfaces, and without maps paints its colou
     assert g.update(true, false, [0.0f32, 0.0f32], scene, [], [], 0.0f32) && g.rows[0u64].texture == 0.0f32 && g.textured == 0u64
 }
 
+/// The angular rejection of the packed row, before sampling a texture.
+priv fn decal_receives(r: DecalRow, normal: pe_math.Vec3) -> bool {
+    let y = pe_math.Vec4.from_array(r.along).truncate().normalize()
+    let cosine = normal.dot(y)
+    let mask = DECAL_PACKED_FLAG | DECAL_PACKED_ONE_SIDED
+    (if (r.shape & mask) == mask { cosine } else { std.f32.abs(cosine) }) > 0.15f32
+}
+
+test "one-sided decals reject the reverse wall and bind face without stealing tag bits" {
+    assert pack_decal_shape_word(false, false, 0u32) == 0u32
+    assert pack_decal_shape_word(true, false, 0u32) == std.f32.to_bits(1.0f32)
+    assert pack_decal_shape_word(false, false, 0u32, true) == 0x8400_0000u32
+    assert pack_decal_shape_word(true, true, 0x00ff_ffffu32, true) == 0x87ff_ffffu32
+    let .Ok(d) = world.RuntimeDecal.authored(r##"{"color":"#884433","size":[1,0.1,1],"shape":"disc","oneSided":true}"##) else { assert false; return }
+    let slots = DecalSurfaceSlots.new()
+    let missing = pe_codec.SortedMap.new<bool>()
+    let paint = DecalSites.none().paint(mut slots, d, mut missing)
+    let wall = scene_decal([0.0f32; 3], d.size, paint)
+    let stain = mark_at(0u32, 0.0f32, 0.0f32, 0.1f32)
+    stain.paint = paint
+    stain.bearer = .Some(0u32)
+    stain.local_space = true
+    stain.rotation = pe_math.Quat { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    let actor = DecalBearer { drawn: .Some(DrawnBearer { tag: 2042u32, mesh_world: pe_math.Mat4.identity() }) }
+    let up = pe_math.Vec3.unit_y()
+    let down = up.scale(-1.0f32)
+    let g = GroundDecals.new(false)
+    assert g.update(true, true, [0.0f32; 2], [wall], [stain], [actor], 1.0f32)
+    assert g.rows[0u64].shape == 0x8400_0001u32
+    assert g.rows[1u64].shape == (0x8400_0003u32 | (2042u32 << 2u32)) && g.sticks()
+    // Both faces lie in the projector. Only the side facing +Y receives paint.
+    for n in [up, down] { assert inside_box(g, 0u64, n.scale(0.01f32)) }
+    assert decal_receives(g.rows[0u64], up) && !decal_receives(g.rows[0u64], down)
+    assert !decal_receives(g.rows[0u64], pe_math.Vec3.unit_x())
+    assert !decal_receives(g.rows[1u64], up) && decal_receives(g.rows[1u64], down)
+    // A set operation can change only the flag. This must still refresh the rows.
+    wall.paint.one_sided = false
+    stain.paint.one_sided = false
+    assert g.update(true, true, [0.0f32; 2], [wall], [stain], [actor], 1.0f32)
+    assert g.rows[0u64].shape == std.f32.to_bits(1.0f32)
+    assert g.rows[1u64].shape == (0x8000_0003u32 | (2042u32 << 2u32))
+    for r in g.rows { assert decal_receives(r, up) && decal_receives(r, down) }
+}
+
 test "the shaders read rows and links where they are written" {
     for shader in [WGSL_MAIN, WGSL_CUSTOM_GBUF] {
+        assert shader.contains("select(abs(cosine),cosine,(raw_shape&0x84000000u)==0x84000000u)")
+        assert shader.contains("let facing=decal_facing(raw_shape,sn,along.xyz);")
+        assert shader.contains("if facing<0.{continue;}") && shader.contains("smoothstep(.15,.45,facing)")
         for text in ["const DECAL_ROW_WORDS=${ROW}u;", "const DECAL_ROWS=${DECAL_ROWS}u;", "const DECAL_SIDE=${ACROSS}u;", "const DECAL_COUNT_BITS=${LENGTH_BITS}u;"] {
             assert place(shader, text) is .Some(_)
         }
     }
+    assert WGSL_MATERIAL_VIRTUAL.contains("decal_facing(raw_shape,sn,along.xyz)<.15")
     assert place(WGSL_MAIN, "DECAL_ROWS*DECAL_ROW_WORDS+2u*slot") is .Some(_)
 }
 
@@ -379,7 +427,8 @@ test "a mark sticks to a bone or lies in the space of the mesh, and names its ac
     let bearers = [DecalBearer { drawn: .Some(boned) }, DecalBearer { drawn: .Some(actor) }]
     assert g.update(true, true, [8.0f32, -4.0f32], [], [scorch, cut], bearers, 1.0f32) && g.active == 2u64
     assert inside_box(g, 0u64, pe_math.vec3(8.0f32, 1.6f32, -4.0f32)) && !inside_box(g, 0u64, pe_math.vec3(0.0f32, 0.1f32, 0.0f32))
-    assert g.rows[0u64].shape == (SHAPE_PACKED | SHAPE_DISC | (2042u32 << 2u32)) && g.rows[1u64].shape == (SHAPE_PACKED | SHAPE_LOCAL | (2042u32 << 2u32))
+    assert g.rows[0u64].shape == (DECAL_PACKED_FLAG | DECAL_PACKED_DISC | (2042u32 << 2u32))
+    assert g.rows[1u64].shape == (DECAL_PACKED_FLAG | DECAL_PACKED_LOCAL | (2042u32 << 2u32))
     assert inside_box(g, 1u64, pe_math.vec3(0.0f32, 1.2f32, 0.0f32)) && !inside_box(g, 1u64, pe_math.vec3(8.0f32, 1.2f32, -4.0f32))
     assert lists(g, 8.0f32, -4.0f32, 1u64) && g.sticks()
     // An actor that is posed and not drawn gives its own tag. Without a tag nothing is painted.
@@ -387,7 +436,7 @@ test "a mark sticks to a bone or lies in the space of the mesh, and names its ac
     let nameless = posed
     nameless.tag = 0u32
     assert g.update(true, true, [8.0f32, -4.0f32], [], [cut], [nameless, posed], 1.0f32) && g.active == 1u64
-    assert g.rows[0u64].shape == (SHAPE_PACKED | SHAPE_LOCAL | (2003u32 << 2u32))
+    assert g.rows[0u64].shape == (DECAL_PACKED_FLAG | DECAL_PACKED_LOCAL | (2003u32 << 2u32))
     assert g.update(true, true, [8.0f32, -4.0f32], [], [cut], [posed, nameless], 1.0f32) && g.active == 0u64
 }
 

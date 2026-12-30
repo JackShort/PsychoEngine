@@ -39,6 +39,24 @@ test "runtime decals spawn update expire attach rebase and snapshot" {
     assert decal_wire(original) == before && original.decals.view().len() == 2u64
 }
 
+test "one-sided decals stay optional across spawn, set and snapshots" {
+    let poses = Poses.new()
+    poses.set("coat", ActorPose.new(Presentation.default()))
+    let rt = ArcadeRuntime.empty()
+    let spawn = r#"{"spawn":[{"id":"drop","size":[0.1,0.04,0.1],"attach":"coat","localSpace":true,"oneSided":true},{"id":"both","size":[1,1,1]}]}"#
+    assert rt.apply_decal_json(spawn, 1u32, poses) is .Ok(_)
+    assert rt.decals.view()[0u64].view().one_sided && !rt.decals.view()[1u64].view().one_sided
+    let old = rt.clone()
+    assert rt.apply_decal_json(r#"{"set":{"drop":{"opacity":0.5}}}"#, 2u32, poses) is .Ok(_)
+    assert decal_wire(rt).contains("\"oneSided\":true")
+    assert rt.apply_decal_json(r#"{"set":{"drop":{"oneSided":false}}}"#, 3u32, poses) is .Ok(_)
+    assert !decal_wire(rt).contains("oneSided") && decal_wire(old).contains("\"oneSided\":true")
+    assert rt.apply_decal_json(r#"{"set":{"both":{"oneSided":true}}}"#, 4u32, poses) is .Ok(_)
+    assert rt.decals.view()[1u64].view().one_sided
+    assert RuntimeDecal.authored(r##"{"size":[1,1,1],"color":"#ffffff"}"##) is .Ok(d) && !d.one_sided
+    assert RuntimeDecal.authored(r##"{"size":[1,1,1],"color":"#ffffff","oneSided":"true"}"##) is .Err(_)
+}
+
 test "runtime decals reject invalid changes atomically including late set and clear" {
     let poses = Poses.new()
     let rt = ArcadeRuntime.empty()
@@ -51,6 +69,8 @@ test "runtime decals reject invalid changes atomically including late set and cl
         "{\"spawn\":[{\"size\":[1,1,1],\"bone\":\"Chest\"}]}",
         "{\"spawn\":[{\"size\":[1,1,1],\"targetOnly\":true}]}",
         "{\"spawn\":[{\"size\":[1,1,1],\"localSpace\":true}]}",
+        "{\"spawn\":[{\"size\":[1,1,1],\"oneSided\":1}]}",
+        "{\"set\":{\"mark\":{\"opacity\":0.1,\"oneSided\":\"yes\"}}}",
         "{\"spawn\":[{\"size\":[1,1,1],\"ttlTicks\":0}]}",
         "{\"spawn\":[{\"size\":[1,1,1],\"rotation\":[0,0,0,0]}]}",
         "{\"spawn\":[{\"size\":[65,1,1]}]}",

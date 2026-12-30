@@ -150,6 +150,9 @@ fn mesh_shadow(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32)->bool{
     }
     return false;
 }
+// Set only by diffuse probe rays. Other consumers trace to the original
+// near plane, including lamp visibility and local specular reflections.
+var<private> probe_mover_near:f32=0.;
 // Register-lean closest-hit walk: keeps only 7 scalars live inside the nested
 // BVH loop (down from 28 VGPRs), uses FMA slabs and division-free Moller-Trumbore,
 // and reconstructs normal/albedo/emission/rich-hit once for the single winner.
@@ -174,8 +177,12 @@ fn mesh_closest(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32)->MeshHit{
         let a=fma(n_lo.xyz,inv,neg_o_inv);
         let b=fma(n_hi.xyz,inv,neg_o_inv);
         let c=min(a,b);let e=max(a,b);
-        if max(max(c.x,c.y),max(c.z,tmin))>min(min(e.x,e.y),min(e.z,h.t)){i=u32(n_lo.w);continue;}
+        let entry=max(max(c.x,c.y),max(c.z,tmin));
+        if entry>min(min(e.x,e.y),min(e.z,h.t)){i=u32(n_lo.w);continue;}
         if n_hi.w==0.{i++;continue;}
+        // Continue at the next placement. Treating the closest hit as sky
+        // would discard real geometry behind the moving object.
+        if entry<probe_mover_near && nodes[i+2u].hi.z>0.{i=u32(n_lo.w);continue;}
         // An instance: its inverse world rows, then its triangle tree range.
         let m=nodes[i+1u];
         let range=nodes[i+2u].hi.xy;

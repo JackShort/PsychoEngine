@@ -266,8 +266,10 @@ struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:b
 // The box around a part of a rigged model has a negative red. Its whole number
 // stands for the model (BoxProxy::envelope). That around leaves has a negative green.
 fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
+// Read the sign bit so black carries the marker too (negative zero).
+fn box_probe_mover(node:OESceneNode)->bool{return (bitcast<u32>(node.reflectance.z)&0x80000000u)!=0u;}
 fn box_albedo(node:OESceneNode)->vec3f{
-    let c=vec3f(node.reflectance.x,abs(node.reflectance.y),node.reflectance.z);
+    let c=vec3f(node.reflectance.x,abs(node.reflectance.yz));
     return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
 }
 // Whether a box stands for the ground, or a branch of the tree has such a box:
@@ -277,6 +279,15 @@ fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.
 // rig envelopes beyond that support, capped on the large grids so distant
 // shadows still count. The same footprint protects placement and tracing.
 fn rig_footprint(step_size:f32)->f32{return min(2.5*step_size,3.5);}
+// A wheel or similar small prop passing through a probe should neither
+// relocate it nor fill the cell with its own colour. Fade the outer shell
+// by ray direction so a model's overlapping pieces agree on coverage.
+fn probe_mesh(o:vec3f,d:vec3f,near:f32,far:f32,mover_near:f32)->MeshHit{
+    probe_mover_near=mover_near;
+    let hit=mesh_trace(o,d,near,far,f.mesh.w,false);
+    probe_mover_near=0.;
+    return hit;
+}
 // Objects count within `range`. The ground counts within `ground`, also where
 // boxes stand for it, so a ray from a high floor meets the street and one along
 // a valley meets the far hill rather than the sky.
@@ -287,6 +298,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission.
     let traced=mesh_enabled(MESH_PROBES);
+    let mover_near=footprint*(.6+.4*hash2(d.xy*145.1+d.z*631.7));
     var far=ground;
     let soil=ground_hit(o,d,ground);
     if soil.t<ground{far=soil.t;h.d=min(range,soil.t);h.n=soil.n;h.albedo=soil.albedo;}
@@ -304,6 +316,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
         let near=select(min(h.d,range),far,box_ground(node));
         if entry>near||exit<max(.009,entry){i=max(i+1u,u32(node.lo.w));continue;}
         if node.hi.w>0.{
+           if mover_near>0.&&entry<mover_near&&box_probe_mover(node){i++;continue;}
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
            if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
@@ -342,7 +355,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     if traced{
         // Ground may be a mesh too, so traced surfaces count as far as the ground.
         let end=select(h.d,far,h.d>=range);
-        let m=mesh_trace(o,d,.009,end,f.mesh.w,false);
+        let m=probe_mesh(o,d,.009,end,mover_near);
         if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true,false,m.emissive_rgb);far=h.d;}
     }
     // No object lies in range: the ground beyond, or nothing.
@@ -372,7 +385,7 @@ fn hollow(n:OESceneNode)->bool{
     let i=gid.x;
     if i>=f.counts.y||!mesh_enabled(MESH_PROBES){return;}
     let a=nodes[i];
-    if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||a.reflectance.w>=0.{return;}
+    if a.hi.w<.999||a.reflectance.x<0.||box_probe_mover(a)||box_ground(a)||a.reflectance.w>=0.{return;}
     let widest=max(grid_spacing(0u).x,max(grid_spacing(1u).x,grid_spacing(2u).x));
     if any(a.hi.xz-a.lo.xz>=vec2f(.5*widest)){return;}
     updates[f.trace.z+i]=select(0u,1u,hollow(a));
@@ -399,7 +412,7 @@ fn husk_around(p:vec3f,step_size:f32)->Husk{
             if any(a.lo.xyz>hi)||any(a.hi.xyz<lo){i=max(i+1u,u32(a.lo.w));continue;}
             i++;
             // Leaves, the boxes of rigged models and the ground don't count.
-            if a.hi.w<.999||a.reflectance.x<0.||box_ground(a)||husk_holds(h,a){continue;}
+            if a.hi.w<.999||a.reflectance.x<0.||box_probe_mover(a)||box_ground(a)||husk_holds(h,a){continue;}
             let small=all(a.hi.xz-a.lo.xz<vec2f(.5*step_size))&&!box_hollow(i-1u,a);
             if first{
                 if !small||max(a.reflectance.w,-1.-a.reflectance.w)>.02{continue;}
@@ -434,7 +447,7 @@ fn husk_exit(h:Husk,o:vec3f,d:vec3f)->f32{
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));
         if entry>way||min(e.x,min(e.y,e.z))<max(0.,entry){i=max(i+1u,u32(node.lo.w));continue;}
-        if node.hi.w>=.999&&entry>0.&&!husk_holds(h,node){way=max(0.,entry-.01);}
+        if node.hi.w>=.999&&entry>0.&&!box_probe_mover(node)&&!husk_holds(h,node){way=max(0.,entry-.01);}
         i++;
     }
     return way;
@@ -457,7 +470,7 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        let deep=min(d0,d1);
        if any(deep<vec3f(-gap)){i=max(i+1u,u32(a.lo.w));continue;}
-       if a.hi.w>0.&&husk_holds(husk,a){i++;continue;}
+       if a.hi.w>0.&&(box_probe_mover(a)||husk_holds(husk,a)){i++;continue;}
        if any(deep<vec3f(0.)){
           // Something small fills too little of the view to matter.
           let large=any(a.hi.xz-a.lo.xz>vec2f(.5*step_size));
@@ -476,7 +489,7 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
        // A covered box stands for a traced mesh, which may be hollow. Leave
        // the probe unless a ray from it leaves the mesh through a back face.
        if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
-          let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
+          let m=probe_mesh(q,vec3f(0.,1.,0.),.001,1e4,rig_footprint(step_size));
           if m.t>=1e4||m.front{i++;continue;}
        }
        if a.hi.w>=.999{
@@ -510,7 +523,7 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     // Deep in a mountain the rays of a wide probe end before they meet its
     // slopes. A look straight up tells that it is buried.
     if traced&&valid>0.&&step_size>15.{
-       let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
+       let m=probe_mesh(q,vec3f(0.,1.,0.),.001,1e4,rig_footprint(step_size));
        if m.t<1e4&&!m.front{valid=0.;}
     }
     // The way out of one box of a mountain can end in the next. Such a probe is black,

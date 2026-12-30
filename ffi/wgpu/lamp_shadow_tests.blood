@@ -131,6 +131,9 @@ test "lamp tiles drawn in parts are those drawn whole" {
         let (filled, copied, updates, compositions, kept, edges) = (0u32, 0u32, 0u64, 0u64, 0u64, Vec.new<u32>())
         // Tiles that got half their size with an atlas, and hold the nearest of four texels since.
         let halved = Vec.new<pe_render.LampTile>()
+        // Tiles that went to another place with one. Drawn anew there, an edge can round to the texel
+        // beside it.
+        let moved = Vec.new<pe_render.LampTile>()
         for step in 1u32..221u32 {
             if step % 4u32 == 0u32 {
                 let at = roll(mut seed, 60u32).to_u64()
@@ -149,11 +152,13 @@ test "lamp tiles drawn in parts are those drawn whole" {
             let e = pe_gpu_abi.CommandEncoder.new()
             let before = [maps.plan.entries[i].tile for i in 0u64..maps.plan.entries.len()]
             if maps.resize(mut k, mut e)? {
-                let after = Vec.new<pe_render.LampTile>()
+                let (after, there) = (Vec.new<pe_render.LampTile>(), Vec.new<pe_render.LampTile>())
                 for i in 0u64..maps.plan.entries.len() {
                     if maps.plan.entries[i].tile is .Some(now) && before[i] is .Some(old) && (now.size != old.size || halved.contains(old)) { after.push(now) }
+                    if maps.plan.entries[i].tile is .Some(now) && before[i] is .Some(old) && (now != old || moved.contains(old)) { there.push(now) }
                 }
                 halved = move after
+                moved = move there
                 edges.push(maps.plan.edge)
                 k.let_go([compare_group.lease])
                 compare_group = k.dev.create_bind_group(tiles.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [seen(0u32, maps.atlas), seen(1u32, truth_view), whole(4u32, found_at), whole(5u32, tiles_at)])?
@@ -168,6 +173,7 @@ test "lamp tiles drawn in parts are those drawn whole" {
             for i in 0u64..maps.plan.updates.len() {
                 let fresh = maps.plan.updates[i].tile
                 halved.retain { t: pe_render.LampTile => t != fresh }
+                moved.retain { t: pe_render.LampTile => t != fresh }
             }
             k.dev.queue_write_buffer(stills_at, 0u32, cast_bytes(stills.view_of()).view_of())?
             if !movers.is_empty() { k.dev.queue_write_buffer(movers_at, 0u32, cast_bytes(movers.view_of()).view_of())? }
@@ -235,7 +241,7 @@ test "lamp tiles drawn in parts are those drawn whole" {
             let sent = k.submit(e)?
             send(ctx, mut k.dev)
             let found = answer(ctx, step, 4u64)
-            std.test.assert_eq("texels that differ in picture ${step}", found[0u64], 0u32)
+            if moved.is_empty() { std.test.assert_eq("texels that differ in picture ${step}", found[0u64], 0u32) } else { assert found[0u64] <= moved.len().to_u32() }
             std.test.assert_eq("texels for plugins that differ in picture ${step}", found[2u64], 0u32)
             filled += found[1u64]
             copied += found[3u64]
