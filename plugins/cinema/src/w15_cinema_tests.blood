@@ -1326,3 +1326,169 @@ test "w15_audit_p1_anim_mixer_priority_override_loop_wrap_root_rotation_and_once
     assert w15_approx(once_mx.evaluate_at(40.0).bones[1u64].translation.x, 0.0, 1e-9)
     assert w15_approx(hold_mx.evaluate_at(40.0).bones[1u64].translation.x, 5.0, 1e-9)
 }
+
+// ============================================================================
+// Wave W15C-LIVE-WIRING: Live `CinemaSimPlugin.post_physics` Wiring & Dormancy
+// ============================================================================
+
+test "w15c_live_post_physics_drives_cameras_anim_mixer_take_recorder_and_proves_dormancy" {
+    let plugin = CinemaSimPlugin {}
+    let m_info = world.methods_of<SimState, world.NoPlugins, CinemaSimPlugin>(plugin)
+    std.test.assert_eq("WorldPlugin method count strictly 7", m_info.methods.len(), 7u64)
+
+    // 1. Prove 0-alloc O(1) dormancy across 30 ticks when all 3 CoWs are `.None`
+    //    AND byte-identical dormant PECN & PECS snapshots!
+    let dorm_sim = CinemaSimState.dormant(7u32)
+    let dorm_world = SimState.dormant(7u32)
+    let snap_pecn_0 = pe_plugin.PluginState.snapshot(dorm_sim)
+    let snap_pecs_0 = pe_plugin.PluginState.snapshot(dorm_world)
+    let terrain = world.Terrain.default()
+    let physics = world.Physics.default()
+    let empty_poses = world.Poses.new()
+
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=30u32 {
+        let sctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(plugin, mut dorm_sim, sctx) catch { _ => { assert false; return } }
+        let wctx = world.PluginTick.at(t, 7u32, -10.0f32)
+        world.WorldPlugin.post_physics(plugin, mut dorm_world, wctx, terrain, world.NoPlugins {}, mut physics, mut empty_poses) catch { _ => { assert false; return } }
+    }
+    let alloc1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs across 30 dormant SimPlugin+WorldPlugin ticks", alloc1 - alloc0, 0u64)
+    assert pe_plugin.PluginState.snapshot(dorm_sim) == snap_pecn_0
+    assert pe_plugin.PluginState.snapshot(dorm_world) == snap_pecs_0
+
+    // 2. Drive `SimPlugin.post_physics` across 30 live ticks with mounted `GameplayCameraStack`
+    //    + `AnimMixerEvaluator` + active `TakeRecorder` -> auto-captures live camera & actors!
+    let live = CinemaSimState.dormant(42u32)
+    let hero_ent = SceneEntity.default_entity("hero")
+    hero_ent.has_driver = true
+    let guard_ent = SceneEntity.default_entity("guard")
+    guard_ent.has_driver = true
+    guard_ent.translation = [-3.0f32, 0.0f32, 2.0f32]
+    let hero_idx = live.scene.entities.len()
+    live.scene.entities.push(move hero_ent)
+    let guard_idx = live.scene.entities.len()
+    live.scene.entities.push(move guard_ent)
+
+    live.ensure_w15_runtime(2u64)
+    live.set_w15_camera_follow_entity(.Some("hero"))
+    live.set_w15_anim_mixer_actor(.Some("hero"))
+
+    if std.mem.replace(mut live.gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+        let gc = move gc_in
+        let own = gc.edit()
+        own[0u64].push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+        live.gameplay_cameras = .Some(move gc)
+    }
+    if std.mem.replace(mut live.anim_mixer, Option<std.Cow<AnimMixerEvaluator>>.None) is .Some(am_in) {
+        let am = move am_in
+        let own = am.edit()
+        let clip = AnimClip.new("run", 2u64, 30.0)
+        let f0 = w15_make_bone_pose(2u64)
+        let f30 = w15_make_bone_pose(2u64)
+        f30[1u64] = AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.5, z: 0.0 }, dquat_from_rotation_y(0.5), pe_math.DVec3.one())
+        clip.push_keyframe(0.0, move f0)
+        clip.push_keyframe(30.0, move f30)
+        own[0u64].register_clip(move clip)
+        let tr = AnimMixerTrack.new("t_run", "run", 1.0, 40.0, .Override)
+        tr.loop_mode = .Loop
+        own[0u64].add_track(move tr)
+        live.anim_mixer = .Some(move am)
+    }
+    if std.mem.replace(mut live.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        let own = tc.edit()
+        own[0u64].start("live_post_physics_take", 1u32, [60u32, 1u32], TakeCompressionConfig.default())
+        live.take_recorder = .Some(move tc)
+    }
+
+    for step in 0u32..30u32 {
+        let tick = 1u32 + step
+        let sf = step.to_f32()
+        // Move hero forward every tick and slide guard along Z
+        live.scene.entities[hero_idx].translation = [sf * 0.25f32, 0.0f32, sf * 0.1f32]
+        live.scene.entities[guard_idx].translation = [-3.0f32, 0.0f32, 2.0f32 + sf * 0.05f32]
+        let sctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(plugin, mut live, sctx) catch { _ => { assert false; return } }
+    }
+
+    // Verify GameplayCameraStack stepped 30 times and AnimMixer evaluated live pose!
+    if live.gameplay_cameras is .Some(gc) {
+        let gv = gc.view()
+        std.test.assert_eq("gameplay_cameras stepped 30 ticks", gv.step_count, 30u64)
+        assert gv.last_pose.active
+        assert gv.last_pose.eye.x > 1.0
+    } else {
+        assert false
+    }
+    if live.last_anim_pose is .Some(ap) {
+        std.test.assert_eq("anim_mixer active track count", ap.active_track_count, 1u32)
+        assert ap.bones.len() == 2u64
+        assert ap.bones[1u64].translation.y > 0.1
+    } else {
+        assert false
+    }
+
+    // Finalize recorded take and export directly to validated `pe_cinema.Sequence` JSON!
+    let .Some(take) = live.stop_w15_take() else { assert false; return }
+    std.test.assert_eq("recorded 30 live ticks", take.total_recorded_ticks, 30u32)
+    std.test.assert_eq("captured 1 live gameplay camera track", take.camera_tracks.len(), 1u64)
+    std.test.assert_eq("captured 2 live actor tracks", take.actor_tracks.len(), 2u64)
+    std.test.assert_eq("captured 1 live skeleton track", take.skeleton_tracks.len(), 1u64)
+    assert take.camera_tracks[0u64].keyframes.len() >= 10u64
+    assert take.actor_tracks[0u64].keyframes.len() >= 10u64
+
+    let seq_json = export_cinema_sequence_json(take)
+    let parsed_v = parse_json_str(seq_json)?
+    let seq = Sequence.from_json(parsed_v)?
+    std.test.assert_eq("exported sequence title", seq.title, "live_post_physics_take")
+    assert seq.shots.len() == 1u64
+    assert seq.shots[0u64].tracks.contains("eye")
+    assert seq.shots[0u64].tracks.contains("rotation")
+    assert seq.shots[0u64].actors.contains("hero")
+    assert seq.shots[0u64].actors.contains("guard")
+    seq.validate(live.scene, false)?
+    seq.validate(live.scene, true)?
+
+    // 3. Also verify `world.WorldPlugin.post_physics` auto-captures live `world.Poses`!
+    let w_state = SimState.dormant(99u32)
+    {
+        let sm_box = w_state.sim.edit()
+        sm_box[0u64].ensure_gameplay_cameras()
+        sm_box[0u64].ensure_take_recorder()
+        sm_box[0u64].set_w15_camera_follow_entity(.Some("runner"))
+        if std.mem.replace(mut sm_box[0u64].gameplay_cameras, Option<std.Cow<GameplayCameraStack>>.None) is .Some(gc_in) {
+            let gc = move gc_in
+            let own = gc.edit()
+            own[0u64].push_mode("orbit", 10i32, .ThirdPersonOrbit { cfg: ThirdPersonOrbitConfig.default() }, 0.0, .Linear)
+            sm_box[0u64].gameplay_cameras = .Some(move gc)
+        }
+        if std.mem.replace(mut sm_box[0u64].take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+            let tc = move tc_in
+            let own = tc.edit()
+            own[0u64].start("world_poses_take", 1u32, [60u32, 1u32], TakeCompressionConfig.default())
+            sm_box[0u64].take_recorder = .Some(move tc)
+        }
+    }
+    let runner_pose = world.ActorPose.new(world.Presentation {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    let live_poses = world.Poses.of(["runner"], [.Some(move runner_pose)])
+    let .Some(runner_id) = live_poses.ref_of("runner") else { assert false; return }
+    for step in 0u32..10u32 {
+        let tick = 1u32 + step
+        let _ = live_poses.place(runner_id, [step.to_f32() * 0.5f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let wctx = world.PluginTick.at(tick, 99u32, -10.0f32)
+        world.WorldPlugin.post_physics(plugin, mut w_state, wctx, terrain, world.NoPlugins {}, mut physics, mut live_poses) catch { _ => { assert false; return } }
+    }
+    let sm_box2 = w_state.sim.edit()
+    let .Some(wtake) = sm_box2[0u64].stop_w15_take() else { assert false; return }
+    std.test.assert_eq("world poses take recorded 10 ticks", wtake.total_recorded_ticks, 10u32)
+    std.test.assert_eq("world poses captured runner actor", wtake.actor_tracks.len(), 1u64)
+    std.test.assert_eq("world poses actor id", wtake.actor_tracks[0u64].actor_id, "runner")
+    assert wtake.actor_tracks[0u64].keyframes.len() == 10u64
+    std.test.assert_eq("world poses captured gameplay camera", wtake.camera_tracks.len(), 1u64)
+}

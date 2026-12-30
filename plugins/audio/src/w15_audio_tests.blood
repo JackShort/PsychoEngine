@@ -1521,3 +1521,160 @@ test "w15_audit_p2_soundscape_palette_fade_out_dhi_zero_and_sim_smooth_gain" {
     assert st.soundscape_active_voice_count() == 0u64
 }
 
+// ============================================================================
+// Wave W15C-LIVE-WIRING: Live Mixer PCM -> Sidechain Ducking + MetaSoundBank
+// ============================================================================
+
+test "w15c_live_mixer_pcm_tap_ducks_outgoing_music_and_live_metasound_mix_block" {
+    assert audio_world_methods().len() == 18u64
+
+    // 1. O(1) Dormancy & byte-identical dormant PEAU snapshot when modulation & metasounds are `.None`
+    let dormant = AudioState.default()
+    assert !pe_plugin.AudioPcmTap.is_active(dormant)
+    assert dormant.metasound_count() == 0u64
+    let dl = Vec.filled<f32>(128u64, 0.0f32)
+    let dr = Vec.filled<f32>(128u64, 0.0f32)
+    let dorm_alloc0 = std.perf.heap_allocs()
+    assert dormant.render_metasound_mix_block(mut dl.view_of_mut(), mut dr.view_of_mut()) == 0u64
+    assert std.perf.heap_allocs() == dorm_alloc0
+    let snap_dormant = pe_plugin.PluginState.snapshot(dormant)
+    let restored_dormant = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored_dormant, snap_dormant.view_of())).is_ok()
+    assert pe_plugin.PluginState.snapshot(restored_dormant) == snap_dormant
+
+    // 2. Live 48 kHz `sound.Mixer` playing dialogue -> `AudioPcmTap` feeds `AudioState.modulation`
+    //    sidechain -> ducks outgoing `"music"` `AudioCommand.Sound` gain smoothly -> releases cleanly!
+    let state = AudioState.default()
+    let mat = ModulationMatrix.new()
+    let _ = mat.add_bus(ControlBus.normalized("music", 1.0f32, 10.0f32, 30.0f32))
+    let _ = mat.add_bus(ControlBus.decibels("sfx", -60.0f32, 6.0f32, -6.0206f32, 0.0f32, 0.0f32))
+    mat.add_generator(ModulationGenerator.ducker(
+        "vox_duck", "dialogue", "music", 0.25f32, 12.0f32, 80.0f32, 0.04f32, 0.22f32,
+    ))
+    state.enable_modulation(move mat)
+    assert pe_plugin.AudioPcmTap.is_active(state)
+
+    // Configure live 48 kHz `sound.Mixer` with loud dialogue voice
+    let mixer = sound.Mixer.new(RATE_F64, 0.0f32)
+    mixer.exact = true
+    mixer.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+    mixer.turn(.Level { bus: .Dialogue }, 0u64, sound.Turn.Set { level: 1.0f32 })
+    let v_vox = sound.Voice.new(1u64, .Dialogue)
+    v_vox.gain = sound.Param.new(0.85f32)
+    let src_vox = sound.Source.new(sound.Origin.Tone { wave: .Sine }, 0u64)
+    src_vox.hz = [300.0f32, 300.0f32]
+    src_vox.level = 1.0f32
+    v_vox.sources.push(move src_vox)
+    mixer.start(move v_vox)
+
+    let no_hrtf = pe_plugin.NoHrtfSpatializer {}
+    let mix_buf = Vec.filled<f32>(sound.PART * 2u64, 0.0f32)
+
+    // Prime 1 block, then verify 0 steady-state heap allocs inside `sound.Mixer` + `AudioState` AudioPcmTap!
+    mixer.mix_with_extensions(mut mix_buf.view_of_mut(), 2u64, mut state, mut no_hrtf)
+    let tap_alloc0 = std.perf.heap_allocs()
+    for _ in 0u64..8u64 {
+        mixer.mix_with_extensions(mut mix_buf.view_of_mut(), 2u64, mut state, mut no_hrtf)
+    }
+    assert std.perf.heap_allocs() == tap_alloc0
+
+    let music_trig_args = jparse_str("{\"id\":\"bgm_main\",\"instance\":\"bgm_1\",\"bus\":\"music\",\"gain\":1.0}")?
+    let sfx_trig_args = jparse_str("{\"id\":\"hit_fx\",\"instance\":\"fx_1\",\"bus\":\"effects\",\"gain\":1.0}")?
+
+    // Run 18 live ticks while dialogue plays: outgoing "music" AudioCommand gain ducks smoothly <= 0.35!
+    let ducked_music_gain = 1.0f32
+    let modulated_sfx_gain = 1.0f32
+    for t in 1u32..=18u32 {
+        for _ in 0u64..3u64 {
+            mixer.mix_with_extensions(mut mix_buf.view_of_mut(), 2u64, mut state, mut no_hrtf)
+        }
+        state.pre_physics_tick(t)
+        let _ = state.script_command("trigger", music_trig_args, t, AudioScene.empty(), .None, .None, .None, .None)?
+        let _ = state.script_command("trigger", sfx_trig_args, t, AudioScene.empty(), .None, .None, .None, .None)?
+        state.post_physics_tick(t, AudioScene.empty(), .None, .None, .None, .None)?
+        for ci in 0u64..state.last_commands.len() {
+            if state.last_commands[ci] is .Sound { bus, gain: .Some(g), .. } {
+                if bus == "music" { ducked_music_gain = g }
+                if bus == "effects" { modulated_sfx_gain = g }
+            }
+        }
+    }
+    assert ducked_music_gain < 0.35f32 && ducked_music_gain >= 0.24f32
+    // `-6.0206 dB` on `"sfx"` bus cleanly maps onto `"effects"` AudioCommand gain (~0.50)!
+    assert std.f32.abs(modulated_sfx_gain - 0.5f32) < 0.02f32
+
+    // Silence dialogue -> run 45 live ticks -> outgoing "music" AudioCommand gain releases back near 1.0!
+    mixer.turn(.Level { bus: .Dialogue }, 0u64, sound.Turn.Set { level: 0.0f32 })
+    let released_music_gain = ducked_music_gain
+    for t in 19u32..=63u32 {
+        for _ in 0u64..3u64 {
+            mixer.mix_with_extensions(mut mix_buf.view_of_mut(), 2u64, mut state, mut no_hrtf)
+        }
+        state.pre_physics_tick(t)
+        let _ = state.script_command("trigger", music_trig_args, t, AudioScene.empty(), .None, .None, .None, .None)?
+        state.post_physics_tick(t, AudioScene.empty(), .None, .None, .None, .None)?
+        for ci in 0u64..state.last_commands.len() {
+            if state.last_commands[ci] is .Sound { bus, gain: .Some(g), .. } {
+                if bus == "music" { released_music_gain = g }
+            }
+        }
+    }
+    assert released_music_gain > 0.90f32 && released_music_gain <= 1.001f32
+
+    // 3. Live mounted `MetaSoundBank` on `AudioState`: trigger + float param + 0-alloc stereo render
+    //    + lossless PEAU `"MSBK"` rollback snapshot parity!
+    let g = MetaSoundGraph.default_48k()
+    g.add_trigger_param("note_on")
+    g.add_float_param("freq", 220.0f32)
+    g.add_node("osc", MetaSoundNodeKind.wave_osc(.PolyBlepSaw, 220.0f32, 0.7f32))
+    g.add_node("env", MetaSoundNodeKind.adsr(0.005f32, 0.05f32, 0.8f32, 0.1f32, .Linear, 0.0f32))
+    g.add_node("svf", MetaSoundNodeKind.svf(.LowPass, 2400.0f32, 1.2f32, 0.0f32))
+    g.add_node("out", MetaSoundNodeKind.audio_out(0.9f32, true))
+    g.bind_param("note_on", "env", "trigger")
+    g.bind_param("freq", "osc", "freq")
+    g.connect(port_ref("osc", "out"), port_ref("env", "in"))
+    g.connect(port_ref("env", "out"), port_ref("svf", "in"))
+    g.connect(port_ref("svf", "out"), port_ref("out", "in_l"))
+    let compiled = match g.compile() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+
+    let _ = state.mount_metasound("synth_lead", move compiled, "music", 0.85f32, true)
+    assert state.metasound_count() == 1u64
+    assert state.trigger_metasound("synth_lead", "note_on", 0u32)
+    assert state.set_metasound_float("synth_lead", "freq", 440.0f32)
+
+    let out_l = Vec.filled<f32>(256u64, 0.0f32)
+    let out_r = Vec.filled<f32>(256u64, 0.0f32)
+    // Prime 1 block, then verify 0 steady-state heap allocations across 20 blocks!
+    let _ = state.render_metasound_mix_block(mut out_l.view_of_mut(), mut out_r.view_of_mut())
+    let ms_alloc0 = std.perf.heap_allocs()
+    let energy = 0.0
+    for _ in 0u64..20u64 {
+        for i in 0u64..256u64 { out_l[i] = 0.0f32; out_r[i] = 0.0f32 }
+        let n = state.render_metasound_mix_block(mut out_l.view_of_mut(), mut out_r.view_of_mut())
+        assert n == 256u64
+        for i in 0u64..256u64 {
+            assert std.f32.is_finite(out_l[i]) && std.f32.is_finite(out_r[i])
+            energy += (out_l[i] * out_l[i] + out_r[i] * out_r[i]).to_f64()
+        }
+    }
+    assert std.perf.heap_allocs() == ms_alloc0
+    assert energy > 10.0
+
+    // Snapshot & restore full AudioState with `"MSBK"` + `"MODM"` -> bit-exact PCM continuation!
+    let snap_full = pe_plugin.PluginState.snapshot(state)
+    let restored = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap_full.view_of())).is_ok()
+    assert restored.metasound_count() == 1u64
+
+    let l_a = Vec.filled<f32>(256u64, 0.0f32)
+    let r_a = Vec.filled<f32>(256u64, 0.0f32)
+    let l_b = Vec.filled<f32>(256u64, 0.0f32)
+    let r_b = Vec.filled<f32>(256u64, 0.0f32)
+    assert state.render_metasound_mix_block(mut l_a.view_of_mut(), mut r_a.view_of_mut()) == 256u64
+    assert restored.render_metasound_mix_block(mut l_b.view_of_mut(), mut r_b.view_of_mut()) == 256u64
+    for i in 0u64..256u64 {
+        assert std.f32.to_bits(l_a[i]) == std.f32.to_bits(l_b[i])
+        assert std.f32.to_bits(r_a[i]) == std.f32.to_bits(r_b[i])
+    }
+}
+

@@ -46,7 +46,7 @@ priv fn hg_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, st
     k.dev.begin_frame()
 }
 
-priv fn hg_capsule_signed_dist(pt: pe_math.Vec3, cap: pe_render.HairColliderCapsuleGpu) -> f32 {
+priv fn hg_capsule_signed_dist(pt: pe_math.Vec3, cap: pe_hair.HairColliderCapsuleGpu) -> f32 {
     let aa = cap.a_radius.to_array()
     let ba = cap.b_radius.to_array()
     let pa = pe_math.Vec3.new(aa[0u64], aa[1u64], aa[2u64])
@@ -79,8 +79,8 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
         let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
 
         // 1. Build real 100,000-strand x 8-CV groom (800,000 vertices, 700,000 segments, 1,024 guides)
-        let cfg = pe_render.HairGroomGenConfig.default_100k()
-        let asset = pe_render.HairGroomBuilder.build_scalp_groom(cfg)
+        let cfg = pe_hair.HairGroomGenConfig.default_100k()
+        let asset = pe_hair.HairGroomBuilder.build_scalp_groom(cfg)
         assert asset.strand_count == 100_000u32 && asset.total_cvs == 800_000u32 && asset.total_segments == 700_000u32
 
         // 2. Upload all buffers & compile all 6 compute pipelines on real Apple M2 Max Metal GPU
@@ -88,7 +88,7 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
         k.dev.set_features(info.features)
         assert k.dev.leases.live_count() == 0u64
 
-        let stage = pe_render.HairGroomGpuStage.create(mut k, asset, 512u32)?
+        let stage = pe_hair.HairGroomGpuStage.create(mut k, asset, 512u32)?
         // Create 12-slot hardware timestamp query set (6 compute passes x begin/end) + resolve/readback buffers
         let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
             .Some(k.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 12u32)?)
@@ -111,7 +111,7 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
         let dsm_front_rb = k.buffer(.Rest, "hg_dsm_front_rb", dsm_front_bytes, gpu.BUF_MAP_READ)?
 
         // Configure strong gravity + cross-wind + turbulence to verify real XPBD physics deformation
-        let sim_u = pe_render.HairSimParamsGpu.default_for(
+        let sim_u = pe_hair.HairSimParamsGpu.default_for(
             asset.guide_count,
             asset.cvs_per_strand,
             asset.strand_count,
@@ -124,18 +124,18 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
         // interior strands (`0.05 < T < 0.75`), AND Marschner TT transmission are strongly exercised!
         let light_dir = pe_math.Vec3.new(0.10f32, 0.42f32, -0.902f32).normalize()
         let cam_pos = pe_math.Vec3.new(0.0f32, 1.55f32, 1.15f32)
-        let (light_vp, depth_range_m, texel_world_m) = pe_render.hair_dsm_ortho_light_matrix(
+        let (light_vp, depth_range_m, texel_world_m) = pe_hair.hair_dsm_ortho_light_matrix(
             asset.bounds_min, asset.bounds_max, light_dir, 512u32,
         )
-        let dsm_u = pe_render.HairDsmParamsGpu {
+        let dsm_u = pe_hair.HairDsmParamsGpu {
             light_view_proj: pe_render.Mat4Gpu.from_mat4(light_vp)
             dsm_dims: std.simd.u32x4.from_array([512u32, 512u32, asset.strand_count, asset.total_cvs])
             dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
         }
         stage.update_dsm_params(mut k, dsm_u)?
 
-        let mat_blonde = pe_render.HairMaterialParamsGpu.from_preset(.Blonde, light_dir, cam_pos)
-        let mat_dark = pe_render.HairMaterialParamsGpu.from_preset(.DarkBrown, light_dir, cam_pos)
+        let mat_blonde = pe_hair.HairMaterialParamsGpu.from_preset(.Blonde, light_dir, cam_pos)
+        let mat_dark = pe_hair.HairMaterialParamsGpu.from_preset(.DarkBrown, light_dir, cam_pos)
         stage.update_material_params(mut k, mat_blonde)?
 
         // 3. Step 12 frames of XPBD physics + 100k strand interpolation (11 warmup + 1 timed full 4-stage frame!)
@@ -325,7 +325,7 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
 
                 // Spot-check CPU-vs-Metal-GPU parity on Marschner TT & R lobes!
                 if sj % 1000u64 == 0u64 && k_cv == 3u64 {
-                    let cpu_s = pe_render.hair_eval_marschner_dual_scatter(
+                    let cpu_s = pe_hair.hair_eval_marschner_dual_scatter(
                         pe_math.Vec3.new(tx, ty, tz),
                         cam_pos.sub(pos),
                         light_dir,
@@ -342,7 +342,7 @@ test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner D
                 let r_diff = std.f32.abs(b_rl - d_rl)
                 if r_diff > r_lobe_max_diff { r_lobe_max_diff = r_diff }
 
-                if f_bits < pe_render.HAIR_DSM_DEPTH_CLEAR_BITS {
+                if f_bits < pe_hair.HAIR_DSM_DEPTH_CLEAR_BITS {
                     if dz_m < 0.005f32 {
                         front_t_sum += bt.to_f64()
                         front_n += 1u64

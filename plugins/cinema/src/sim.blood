@@ -58,6 +58,11 @@ pub struct CinemaSimState {
     pub anim_mixer: Option<std.Cow<AnimMixerEvaluator>> = .None
     /// Opt-in Wave W15-2 Live Deterministic Take Recorder (independent CoW; `.None` = O(1) dormant, 0 bytes).
     pub take_recorder: Option<std.Cow<TakeRecorder>> = .None
+    /// Transient per-tick gameplay camera input & live follow/mixer bindings (not serialized in dormant PECN).
+    pub live_camera_input: Option<GameplayCameraInput> = .None
+    pub camera_follow_entity: Option<str> = .None
+    pub last_anim_pose: Option<MixedSkeletonPose> = .None
+    pub anim_mixer_actor_id: Option<str> = .None
 }
 
 pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
@@ -78,6 +83,10 @@ pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
         gameplay_cameras: .None
         anim_mixer: .None
         take_recorder: .None
+        live_camera_input: .None
+        camera_follow_entity: .None
+        last_anim_pose: .None
+        anim_mixer_actor_id: .None
     }
 }
 
@@ -138,6 +147,50 @@ pub fn CinemaSimState.has_w15_runtime(s: CinemaSimState) -> bool {
     s.gameplay_cameras is .Some(_) || s.anim_mixer is .Some(_) || s.take_recorder is .Some(_)
 }
 
+/// Strictly O(1) liveness check: `true` iff at least one mounted W15 subsystem has active
+/// live work on this tick (non-dormant camera stack, non-dormant anim mixer, or active take recording).
+@deterministic
+@inline
+pub fn CinemaSimState.has_w15_live_work(s: CinemaSimState) -> bool {
+    if s.gameplay_cameras is .Some(gc) {
+        let gv = gc.view()
+        if !gv.is_dormant() { return true }
+    }
+    if s.anim_mixer is .Some(am) {
+        let av = am.view()
+        if !av.is_dormant() { return true }
+    }
+    if s.take_recorder is .Some(tr) {
+        let tv = tr.view()
+        if tv.is_recording() { return true }
+    }
+    false
+}
+
+/// Sets the live per-tick `GameplayCameraInput` consumed by `CinemaSimPlugin.post_physics`.
+@deterministic
+pub fn CinemaSimState.set_w15_camera_input(mut s: CinemaSimState, move inp: GameplayCameraInput) {
+    s.live_camera_input = .Some(move inp)
+}
+
+/// Binds an optional entity ID whose live transform drives `GameplayCameraInput.player_pos`/`player_rot`.
+@deterministic
+pub fn CinemaSimState.set_w15_camera_follow_entity(mut s: CinemaSimState, entity_id: Option<str>) {
+    s.camera_follow_entity = match entity_id {
+        .Some(id) => .Some(id.clone())
+        .None => .None
+    }
+}
+
+/// Binds an optional actor ID for recording live `anim_mixer` skeleton poses into `take_recorder`.
+@deterministic
+pub fn CinemaSimState.set_w15_anim_mixer_actor(mut s: CinemaSimState, actor_id: Option<str>) {
+    s.anim_mixer_actor_id = match actor_id {
+        .Some(id) => .Some(id.clone())
+        .None => .None
+    }
+}
+
 /// Detaches individual or all opt-in Wave W15-2 subsystems, returning to 0-alloc O(1) dormancy.
 @deterministic
 pub fn CinemaSimState.clear_gameplay_cameras(mut s: CinemaSimState) { s.gameplay_cameras = .None }
@@ -153,6 +206,294 @@ pub fn CinemaSimState.clear_w15_runtime(mut s: CinemaSimState) {
     s.gameplay_cameras = .None
     s.anim_mixer = .None
     s.take_recorder = .None
+    s.live_camera_input = .None
+    s.camera_follow_entity = .None
+    s.last_anim_pose = .None
+    s.anim_mixer_actor_id = .None
+}
+
+@deterministic
+priv fn w15_focal_mm_from_fov_y(fov_deg: f64) -> f64 {
+    let clamped = pe_math.f64_clamp(fov_deg, 1.0, 170.0)
+    let tan_half = std.f64.tan(f64_to_radians(clamped) * 0.5)
+    20.25 / (2.0 * pe_math.f64_max(tan_half, 1e-4))
+}
+
+/// Live per-tick step for mounted opt-in W15 subsystems (`gameplay_cameras`, `anim_mixer`,
+/// `take_recorder`), sampling `s.scene.entities` for actors and active `gameplay_cameras.last_pose`.
+/// Strictly O(1) zero-alloc when all 3 CoWs are `.None` or dormant!
+@deterministic
+pub fn CinemaSimState.step_w15_tick(mut s: CinemaSimState, tick: u32, dt: f32) {
+    if !s.has_w15_live_work() { return }
+    s.tick = tick
+    let dt_f64 = pe_math.f64_max(dt.to_f64(), 0.0)
+
+    // 1. Gameplay Cameras stack (independent CoW: never touches anim_mixer or take_recorder)
+    if s.gameplay_cameras is .Some(_) {
+        let needs_cam = match s.gameplay_cameras {
+            .Some(gc) => !gc.view().is_dormant()
+            .None => false
+        }
+        if needs_cam {
+            let inp = match s.live_camera_input {
+                .Some(ci) => ci.clone_input()
+                .None => GameplayCameraInput.default()
+            }
+            if s.camera_follow_entity is .Some(fid) {
+                for ei in 0u64..s.scene.entities.len() {
+                    let ent = s.scene.entities[ei]
+                    if ent.id == fid {
+                        inp.player_pos = pe_math.DVec3 {
+                            x: ent.translation[0u64].to_f64(),
+                            y: ent.translation[1u64].to_f64(),
+                            z: ent.translation[2u64].to_f64(),
+                        }
+                        inp.player_rot = pe_math.DQuat {
+                            x: ent.rotation[0u64].to_f64(),
+                            y: ent.rotation[1u64].to_f64(),
+                            z: ent.rotation[2u64].to_f64(),
+                            w: ent.rotation[3u64].to_f64(),
+                        }
+                        break
+                    }
+                }
+            }
+            let pose = s.step_w15_camera_with_probe<NoCollisionProbe>(dt_f64, inp, NoCollisionProbe {})
+            if !s.playing && pose.active {
+                s.last_pose = FramePoseSummary {
+                    frame: tick
+                    tick
+                    ok: true
+                    eye: pose.eye
+                    target: pose.target
+                    fov: pose.fov_deg
+                    focal: w15_focal_mm_from_fov_y(pose.fov_deg)
+                    focus: pose.focus_distance_m
+                    aperture: pose.aperture
+                    shutter: 1.0 / 48.0
+                    roll: pose.roll_rad
+                    exposure: 0.0
+                }
+            }
+        }
+    }
+
+    // 2. Anim Mixer read-only evaluation (never detaches/clones anim_mixer CoW!)
+    if s.anim_mixer is .Some(am) {
+        let av = am.view()
+        if !av.is_dormant() {
+            let cur_t = tick.to_f64()
+            let prev_t: Option<f64> = if tick > 0u32 { .Some((tick - 1u32).to_f64()) } else { .None }
+            let mixed = av.evaluate_at_with_prev(cur_t, prev_t)
+            s.last_anim_pose = .Some(move mixed)
+        }
+    }
+
+    // 3. Live Take Recorder capture (independent CoW: never detaches gameplay_cameras or anim_mixer)
+    if s.take_recorder is .Some(_) {
+        let is_rec = match s.take_recorder {
+            .Some(tr) => tr.view().is_recording()
+            .None => false
+        }
+        if is_rec {
+            if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+                let tc = move tc_in
+                let own = tc.edit()
+                own[0u64].begin_live_tick(tick)
+                // Capture active gameplay camera pose (preferred) or sequence camera pose
+                let captured_cam = false
+                if s.gameplay_cameras is .Some(gc) {
+                    let gv = gc.view()
+                    if gv.last_pose.active {
+                        let cp = gv.last_pose
+                        own[0u64].record_camera(
+                            tick, "gameplay_camera",
+                            cp.eye, cp.rotation, cp.fov_deg, cp.focus_distance_m, cp.aperture,
+                        )
+                        captured_cam = true
+                    }
+                }
+                if !captured_cam && s.last_pose.ok {
+                    let lp = s.last_pose
+                    let fwd = match dvec3_try_normalize(lp.target.sub(lp.eye)) {
+                        .Some(f) => f
+                        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+                    }
+                    let rot = gcam_look_rotation(fwd, lp.roll)
+                    own[0u64].record_camera(
+                        tick, "cinema_camera",
+                        lp.eye, rot, lp.fov, lp.focus, lp.aperture,
+                    )
+                }
+                // Capture live scene actor transforms directly (0 intermediate Vec allocations);
+                // skip scene camera entities since cameras are captured in `camera_tracks`.
+                for ei in 0u64..s.scene.entities.len() {
+                    let ent = s.scene.entities[ei]
+                    if ent.camera is .Some(_) { continue }
+                    let t = ent.translation
+                    let r = ent.rotation
+                    let sc = ent.scale
+                    own[0u64].record_actor(
+                        tick, ent.id,
+                        pe_math.DVec3 { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() },
+                        pe_math.DQuat { x: r[0u64].to_f64(), y: r[1u64].to_f64(), z: r[2u64].to_f64(), w: r[3u64].to_f64() },
+                        pe_math.DVec3 { x: sc[0u64].to_f64(), y: sc[1u64].to_f64(), z: sc[2u64].to_f64() },
+                    )
+                }
+                // Capture live mixed skeleton pose if AnimMixer produced active tracks
+                if s.last_anim_pose is .Some(ap) {
+                    if ap.active_track_count > 0u32 && !ap.bones.is_empty() {
+                        let sk_id = match s.anim_mixer_actor_id {
+                            .Some(aid) => aid.clone()
+                            .None => "anim_mixer"
+                        }
+                        own[0u64].record_skeleton(tick, sk_id, ap.bones.view_of(), [], [])
+                    }
+                }
+                s.take_recorder = .Some(move tc)
+            }
+        }
+    }
+}
+
+/// Live per-tick step for mounted opt-in W15 subsystems wired to live `world.Poses`
+/// (called from `WorldPlugin.post_physics`). Automatically reads live actor transforms
+/// from `poses` (falling back to `s.scene.entities` if `poses` is empty) and active
+/// `gameplay_cameras.last_pose`. Strictly O(1) zero-alloc when all 3 CoWs are `.None` or dormant!
+@deterministic
+pub fn CinemaSimState.step_w15_tick_with_poses(mut s: CinemaSimState, tick: u32, dt: f32, poses: world.Poses) {
+    if !s.has_w15_live_work() { return }
+    s.tick = tick
+    let dt_f64 = pe_math.f64_max(dt.to_f64(), 0.0)
+
+    // 1. Gameplay Cameras stack (independent CoW)
+    if s.gameplay_cameras is .Some(_) {
+        let needs_cam = match s.gameplay_cameras {
+            .Some(gc) => !gc.view().is_dormant()
+            .None => false
+        }
+        if needs_cam {
+            let inp = match s.live_camera_input {
+                .Some(ci) => ci.clone_input()
+                .None => GameplayCameraInput.default()
+            }
+            if s.camera_follow_entity is .Some(fid) {
+                if poses.get_view(fid) is .Some(ap) {
+                    let t = ap.at.translation
+                    let r = ap.at.rotation
+                    inp.player_pos = pe_math.DVec3 { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() }
+                    inp.player_rot = pe_math.DQuat { x: r[0u64].to_f64(), y: r[1u64].to_f64(), z: r[2u64].to_f64(), w: r[3u64].to_f64() }
+                }
+            }
+            let pose = s.step_w15_camera_with_probe<NoCollisionProbe>(dt_f64, inp, NoCollisionProbe {})
+            if !s.playing && pose.active {
+                s.last_pose = FramePoseSummary {
+                    frame: tick
+                    tick
+                    ok: true
+                    eye: pose.eye
+                    target: pose.target
+                    fov: pose.fov_deg
+                    focal: w15_focal_mm_from_fov_y(pose.fov_deg)
+                    focus: pose.focus_distance_m
+                    aperture: pose.aperture
+                    shutter: 1.0 / 48.0
+                    roll: pose.roll_rad
+                    exposure: 0.0
+                }
+            }
+        }
+    }
+
+    // 2. Anim Mixer read-only evaluation (never detaches CoW)
+    if s.anim_mixer is .Some(am) {
+        let av = am.view()
+        if !av.is_dormant() {
+            let cur_t = tick.to_f64()
+            let prev_t: Option<f64> = if tick > 0u32 { .Some((tick - 1u32).to_f64()) } else { .None }
+            let mixed = av.evaluate_at_with_prev(cur_t, prev_t)
+            s.last_anim_pose = .Some(move mixed)
+        }
+    }
+
+    // 3. Live Take Recorder capture from live `world.Poses` + active `gameplay_cameras.last_pose`
+    if s.take_recorder is .Some(_) {
+        let is_rec = match s.take_recorder {
+            .Some(tr) => tr.view().is_recording()
+            .None => false
+        }
+        if is_rec {
+            if std.mem.replace(mut s.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+                let tc = move tc_in
+                let own = tc.edit()
+                own[0u64].begin_live_tick(tick)
+                let captured_cam = false
+                if s.gameplay_cameras is .Some(gc) {
+                    let gv = gc.view()
+                    if gv.last_pose.active {
+                        let cp = gv.last_pose
+                        own[0u64].record_camera(
+                            tick, "gameplay_camera",
+                            cp.eye, cp.rotation, cp.fov_deg, cp.focus_distance_m, cp.aperture,
+                        )
+                        captured_cam = true
+                    }
+                }
+                if !captured_cam && s.last_pose.ok {
+                    let lp = s.last_pose
+                    let fwd = match dvec3_try_normalize(lp.target.sub(lp.eye)) {
+                        .Some(f) => f
+                        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+                    }
+                    let rot = gcam_look_rotation(fwd, lp.roll)
+                    own[0u64].record_camera(
+                        tick, "cinema_camera",
+                        lp.eye, rot, lp.fov, lp.focus, lp.aperture,
+                    )
+                }
+                let n_poses = poses.len()
+                if n_poses > 0u64 {
+                    for pi in 0u64..n_poses {
+                        if poses.key_at(pi) is .Some(aid) && poses.val_at_view(pi) is .Some(ap) {
+                            let t = ap.at.translation
+                            let r = ap.at.rotation
+                            let sc = ap.at.scale
+                            own[0u64].record_actor(
+                                tick, aid.to_owned(),
+                                pe_math.DVec3 { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() },
+                                pe_math.DQuat { x: r[0u64].to_f64(), y: r[1u64].to_f64(), z: r[2u64].to_f64(), w: r[3u64].to_f64() },
+                                pe_math.DVec3 { x: sc[0u64].to_f64(), y: sc[1u64].to_f64(), z: sc[2u64].to_f64() },
+                            )
+                        }
+                    }
+                } else {
+                    for ei in 0u64..s.scene.entities.len() {
+                        let ent = s.scene.entities[ei]
+                        if ent.camera is .Some(_) { continue }
+                        let t = ent.translation
+                        let r = ent.rotation
+                        let sc = ent.scale
+                        own[0u64].record_actor(
+                            tick, ent.id,
+                            pe_math.DVec3 { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() },
+                            pe_math.DQuat { x: r[0u64].to_f64(), y: r[1u64].to_f64(), z: r[2u64].to_f64(), w: r[3u64].to_f64() },
+                            pe_math.DVec3 { x: sc[0u64].to_f64(), y: sc[1u64].to_f64(), z: sc[2u64].to_f64() },
+                        )
+                    }
+                }
+                if s.last_anim_pose is .Some(ap) {
+                    if ap.active_track_count > 0u32 && !ap.bones.is_empty() {
+                        let sk_id = match s.anim_mixer_actor_id {
+                            .Some(aid) => aid.clone()
+                            .None => "anim_mixer"
+                        }
+                        own[0u64].record_skeleton(tick, sk_id, ap.bones.view_of(), [], [])
+                    }
+                }
+                s.take_recorder = .Some(move tc)
+            }
+        }
+    }
 }
 
 /// Steps ONLY the mounted `gameplay_cameras` CoW with a collision probe (O(1) dormant when unmounted;
@@ -790,6 +1131,10 @@ impl pe_plugin.PluginState for CinemaSimState {
         s.gameplay_cameras = move cam_opt
         s.anim_mixer = move mix_opt
         s.take_recorder = move rec_opt
+        s.live_camera_input = .None
+        s.camera_follow_entity = .None
+        s.last_anim_pose = .None
+        s.anim_mixer_actor_id = .None
         s.sync_anchor()
     }
 }
@@ -839,9 +1184,14 @@ impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
     }
 
     fn post_physics(_p: CinemaSimPlugin, mut state: CinemaSimState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
-        if !state.active { return }
-        state.step(ctx.tick, ctx.dt) catch {
-            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        if !state.active && !state.has_w15_runtime() { return }
+        if state.active {
+            state.step(ctx.tick, ctx.dt) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if state.has_w15_live_work() {
+            state.step_w15_tick(ctx.tick, ctx.dt)
         }
     }
 

@@ -5248,7 +5248,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for CinemaSimPlugin
         mut _physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        if !state.active { return }
+        let has_w15 = state.sim.view().has_w15_runtime()
+        if !state.active && !has_w15 { return }
         state.tick = ctx.tick
         if state.sim.view().active && state.sim.view().playing {
             let sm_box = state.sim.edit()
@@ -5257,68 +5258,76 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for CinemaSimPlugin
             }
         }
         let n_rigs = state.rigs.view().len()
-        if n_rigs == 0u64 { return }
-        let any_active = false
-        let rigs_ro = state.rigs.view()
-        for i in 0u64..n_rigs {
-            let rv = rigs_ro[i].view()
-            if rv.active { any_active = true; break }
+        if n_rigs > 0u64 {
+            let any_active = false
+            let rigs_ro = state.rigs.view()
+            for i in 0u64..n_rigs {
+                let rv = rigs_ro[i].view()
+                if rv.active { any_active = true; break }
+            }
+            if any_active {
+                let dt_f64 = pe_math.f64_max(ctx.dt.to_f64(), 0.0)
+                let rigs_box = state.rigs.edit()
+                for i in 0u64..rigs_box[0u64].len() {
+                    if !rigs_box[0u64][i].view().active { continue }
+                    let e_box = rigs_box[0u64][i].edit()
+                    let target_override: Option<pe_math.DVec3> = match e_box[0u64].follow_target {
+                        .Some(tid) => match poses.get_view(tid) {
+                            .Some(p) => .Some(pe_math.DVec3 {
+                                x: p.at.translation[0u64].to_f64(),
+                                y: p.at.translation[1u64].to_f64(),
+                                z: p.at.translation[2u64].to_f64(),
+                            })
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    let focus_pt_override: Option<pe_math.DVec3> = match e_box[0u64].focus_target {
+                        .Some(fid) => match poses.get_view(fid) {
+                            .Some(p) => .Some(pe_math.DVec3 {
+                                x: p.at.translation[0u64].to_f64(),
+                                y: p.at.translation[1u64].to_f64(),
+                                z: p.at.translation[2u64].to_f64(),
+                            })
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    let sample = e_box[0u64].rig.evaluate_step_with_focus(
+                        dt_f64, target_override, e_box[0u64].focus_distance, focus_pt_override,
+                    )
+                    e_box[0u64].last_eye = [sample.eye.x, sample.eye.y, sample.eye.z]
+                    e_box[0u64].last_target = [sample.target.x, sample.target.y, sample.target.z]
+                    e_box[0u64].last_rotation = [sample.rotation.x, sample.rotation.y, sample.rotation.z, sample.rotation.w]
+                    e_box[0u64].last_focus_m = sample.optics.focus_distance_m
+                    e_box[0u64].last_focal_mm = sample.optics.effective_focal_mm
+                    e_box[0u64].last_fov_y_deg = sample.optics.effective_fov_y_deg
+                    e_box[0u64].last_trauma = sample.shake.trauma
+                    e_box[0u64].last_rail_s = sample.rail_normalized_s
+                    e_box[0u64].step_count += 1u64
+                    let who_opt: Option<world.ActorId> = match e_box[0u64].actor_id {
+                        .Some(w) => .Some(w)
+                        .None => {
+                            let found = poses.ref_of(e_box[0u64].entity_id)
+                            e_box[0u64].actor_id = found
+                            found
+                        }
+                    }
+                    if who_opt is .Some(who) {
+                        let _ = poses.place(
+                            who,
+                            [sample.eye.x.to_f32(), sample.eye.y.to_f32(), sample.eye.z.to_f32()],
+                            [sample.rotation.x.to_f32(), sample.rotation.y.to_f32(), sample.rotation.z.to_f32(), sample.rotation.w.to_f32()],
+                        )
+                    }
+                }
+            }
         }
-        if !any_active { return }
-        let dt_f64 = pe_math.f64_max(ctx.dt.to_f64(), 0.0)
-        let rigs_box = state.rigs.edit()
-        for i in 0u64..rigs_box[0u64].len() {
-            if !rigs_box[0u64][i].view().active { continue }
-            let e_box = rigs_box[0u64][i].edit()
-            let target_override: Option<pe_math.DVec3> = match e_box[0u64].follow_target {
-                .Some(tid) => match poses.get_view(tid) {
-                    .Some(p) => .Some(pe_math.DVec3 {
-                        x: p.at.translation[0u64].to_f64(),
-                        y: p.at.translation[1u64].to_f64(),
-                        z: p.at.translation[2u64].to_f64(),
-                    })
-                    .None => .None
-                }
-                .None => .None
-            }
-            let focus_pt_override: Option<pe_math.DVec3> = match e_box[0u64].focus_target {
-                .Some(fid) => match poses.get_view(fid) {
-                    .Some(p) => .Some(pe_math.DVec3 {
-                        x: p.at.translation[0u64].to_f64(),
-                        y: p.at.translation[1u64].to_f64(),
-                        z: p.at.translation[2u64].to_f64(),
-                    })
-                    .None => .None
-                }
-                .None => .None
-            }
-            let sample = e_box[0u64].rig.evaluate_step_with_focus(
-                dt_f64, target_override, e_box[0u64].focus_distance, focus_pt_override,
-            )
-            e_box[0u64].last_eye = [sample.eye.x, sample.eye.y, sample.eye.z]
-            e_box[0u64].last_target = [sample.target.x, sample.target.y, sample.target.z]
-            e_box[0u64].last_rotation = [sample.rotation.x, sample.rotation.y, sample.rotation.z, sample.rotation.w]
-            e_box[0u64].last_focus_m = sample.optics.focus_distance_m
-            e_box[0u64].last_focal_mm = sample.optics.effective_focal_mm
-            e_box[0u64].last_fov_y_deg = sample.optics.effective_fov_y_deg
-            e_box[0u64].last_trauma = sample.shake.trauma
-            e_box[0u64].last_rail_s = sample.rail_normalized_s
-            e_box[0u64].step_count += 1u64
-            let who_opt: Option<world.ActorId> = match e_box[0u64].actor_id {
-                .Some(w) => .Some(w)
-                .None => {
-                    let found = poses.ref_of(e_box[0u64].entity_id)
-                    e_box[0u64].actor_id = found
-                    found
-                }
-            }
-            if who_opt is .Some(who) {
-                let _ = poses.place(
-                    who,
-                    [sample.eye.x.to_f32(), sample.eye.y.to_f32(), sample.eye.z.to_f32()],
-                    [sample.rotation.x.to_f32(), sample.rotation.y.to_f32(), sample.rotation.z.to_f32(), sample.rotation.w.to_f32()],
-                )
-            }
+        // Tick opt-in W15 subsystems (`gameplay_cameras`, `anim_mixer`, `take_recorder`) ONLY when live;
+        // O(1) 0-alloc skip when all 3 CoWs are `.None` or dormant!
+        if has_w15 && state.sim.view().has_w15_live_work() {
+            let sm_box = state.sim.edit()
+            sm_box[0u64].step_w15_tick_with_poses(ctx.tick, ctx.dt, poses)
         }
     }
 
@@ -5327,9 +5336,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for CinemaSimPlugin
         mut state: SimState,
         delta: [f32; 3],
     ) fails { pe_plugin.PluginError } {
-        if !state.active { return }
+        let has_w15 = state.sim.view().has_w15_runtime()
+        if !state.active && !has_w15 { return }
         let dvec = pe_math.Vec3.from_array(delta)
-        if state.sim.view().active {
+        if state.sim.view().active || has_w15 {
             let sm_box = state.sim.edit()
             sm_box[0u64].shift_origin(dvec)
         }

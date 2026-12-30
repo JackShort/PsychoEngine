@@ -193,9 +193,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? items:array slice?:object gpuPlan?:boolean|object higen?:boolean|object limit?:integer cursor?"
+        signature: "revision? items:array slice?:object gpuPlan?:boolean|object higen?:boolean|object biomeConfig?:object limit?:integer cursor?"
         result: "revision rows:array total:integer"
-        summary: "Preview seeded scatter in XZ bounds. Constrain spacing, slope, grade, water, terrain paths, polygon regions, body clearance or collision masks. Use slice {offset,limit} to read accepted placements, or optional gpuPlan / higen to cook GPU DrawIndexedIndirect descriptors or 3-tier Hi-Gen cells."
+        summary: "Preview seeded scatter in XZ bounds. Constrain spacing, slope, grade, water, terrain paths, polygon regions, body clearance or collision masks. Use slice {offset,limit} to read accepted placements, or optional gpuPlan / higen / biomeConfig to cook GPU DrawIndexedIndirect descriptors, 3-tier Hi-Gen cells, or deterministic multi-species Biome Core scatter."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.instance"
@@ -220,9 +220,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Stage)
         effect: .Edit
-        signature: "base id recipe?:object restoreRemoved?:boolean higen?:boolean|object hlod?:boolean|object gpuPlan?:boolean|object"
+        signature: "base id recipe?:object restoreRemoved?:boolean higen?:boolean|object hlod?:boolean|object gpuPlan?:boolean|object biomeConfig?:object"
         result: "revision details:object"
-        summary: "Run a flat declarative deterministic PCG graph (sample -> filter -> transform / merge -> spawnPrefab) emitting flat or nested Scene Graph prefab instances with 3-way override preservation and tombstones, plus optional 3-tier Hi-Gen streaming (higen), 3-tier QEM cell HLOD baking (hlod), and GPU DrawIndexedIndirect descriptor cooking (gpuPlan)."
+        summary: "Run a flat declarative deterministic PCG graph (sample -> filter -> transform / merge -> spawnPrefab) or opt-in Biome Core scatter (biomeConfig) emitting flat or nested Scene Graph prefab instances with 3-way override preservation and tombstones, plus optional 3-tier Hi-Gen streaming (higen), 3-tier QEM cell HLOD baking (hlod), and GPU DrawIndexedIndirect descriptor cooking (gpuPlan)."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.layer"
@@ -301,9 +301,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? items:array buffers?:boolean slice?:object hlod?:boolean|object limit?:integer cursor?"
+        signature: "revision? items:array buffers?:boolean slice?:object hlod?:boolean|object vegetation?:object limit?:integer cursor?"
         result: "revision rows:array total:integer"
-        summary: "Build or transform indexed triangle meshes, generate normals and UVs, bend repeated meshes along curves or connect junction mouths. Per item choose mesh, sweep, repeat, polygon or junction, with optional transform and optional 3-tier QEM hlod baking."
+        summary: "Build or transform indexed triangle meshes, generate normals and UVs, bend repeated meshes along curves, connect junction mouths, or grow multi-LOD procedural vegetation trees (vegetation). Per item choose mesh, sweep, repeat, polygon, junction or vegetation, with optional transform and optional 3-tier QEM hlod baking."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.generate"
@@ -1208,6 +1208,168 @@ priv fn serialize_updated_scene_str(h: HydratedProject) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+priv fn pcg_w15_wrap_rows(revision: str, move rows: Vec<std.json.Value>, total: u64) -> std.json.Value {
+    let o = JObj.with_capacity(6u64)
+    o.push_unique("cursor", jnull())
+    o.push_unique("offset", ju64(0u64))
+    o.push_unique("revision", jstr(revision))
+    o.push_unique("rows", jlist(move rows))
+    o.push_unique("total", ju64(total))
+    o.push_unique("truncated", jbool(false))
+    o.build()
+}
+
+priv fn pcg_try_vegetation_mesh_read(revision: str, args: std.json.Value) -> Option<std.json.Value> fails { PcgError } {
+    let include_buffers = jget_flag(args, "buffers")
+    if jget(args, "vegetation") is .Some(vspec) && vspec.is_object() {
+        let rows = Vec.with_capacity<std.json.Value>(1u64)
+        rows.push(evaluate_vegetation_json(vspec, include_buffers)?)
+        return .Some(pcg_w15_wrap_rows(revision, move rows, 1u64))
+    }
+    if jget(args, "items") is .Some(.List { items }) {
+        let has_veg = for i in 0u64..items.len() {
+            if jget(items[i], "vegetation") is .Some(v) && v.is_object() { break true }
+        } else { false }
+        if has_veg {
+            let rows = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                if jget(items[i], "vegetation") is .Some(vspec) && vspec.is_object() {
+                    rows.push(evaluate_vegetation_json(vspec, include_buffers)?)
+                } else {
+                    fail pcg_err("geometry.mesh vegetation mode requires vegetation object on every item")
+                }
+            }
+            let tot = rows.len()
+            return .Some(pcg_w15_wrap_rows(revision, move rows, tot))
+        }
+    }
+    .None
+}
+
+priv fn pcg_try_biome_scatter_read(
+    revision: str,
+    terrain: Terrain,
+    args: std.json.Value,
+) -> Option<std.json.Value> fails { PcgError } {
+    let slice_opt = jget(args, "slice")
+    if jget(args, "biomeConfig") is .Some(bspec) && bspec.is_object() {
+        let rows = Vec.with_capacity<std.json.Value>(1u64)
+        rows.push(evaluate_biome_scatter_json(bspec, terrain, slice_opt)?)
+        return .Some(pcg_w15_wrap_rows(revision, move rows, 1u64))
+    }
+    if jget(args, "items") is .Some(.List { items }) {
+        let has_biome = for i in 0u64..items.len() {
+            if jget(items[i], "biomeConfig") is .Some(v) && v.is_object() { break true }
+        } else { false }
+        if has_biome {
+            let rows = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                if jget(items[i], "biomeConfig") is .Some(bspec) && bspec.is_object() {
+                    rows.push(evaluate_biome_scatter_json(bspec, terrain, slice_opt)?)
+                } else {
+                    fail pcg_err("geometry.scatter biomeConfig mode requires biomeConfig object on every item")
+                }
+            }
+            let tot = rows.len()
+            return .Some(pcg_w15_wrap_rows(revision, move rows, tot))
+        }
+    }
+    .None
+}
+
+priv fn pcg_apply_biome_edit(mut project: PcgProject, args: std.json.Value, bspec: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.pcg biomeConfig requires id") }
+    let name = check_pcg_id(raw_id)?
+    let (cfg, cells) = BiomeWorldConfig.from_json(bspec, project.terrain)?
+    let eval = BiomeEvaluator.new(move cfg)?
+    let batch = eval.evaluate_tiles(cells.view_of())?
+    let max_spawn = jget_u64(bspec, "maxInstances") ?? 4096u64
+    let prefix = "${name}_biome_"
+    // Remove prior entities emitted by this recipe id cleanly
+    let kept = Vec.with_capacity<Entity>(project.entities.len())
+    for i in 0u64..project.entities.len() {
+        if !str_starts_with(project.entities[i].id, prefix) {
+            kept.push(project.entities[i].clone_entity())
+        }
+    }
+    let spawn_n = min_u64(batch.instances.len(), max_spawn)
+    for i in 0u64..spawn_n {
+        let inst = batch.instances[i]
+        let eid = "${prefix}${i}"
+        let comps = Components.default()
+        comps.transform = inst.transform
+        let vis = Visual.default()
+        vis.kind = "box"
+        vis.size = [0.6f32, 1.8f32, 0.6f32]
+        comps.visual = .Some(move vis)
+        let tags = Vec.with_capacity<str>(inst.tags.len() + 3u64)
+        tags.push("pcg:biome")
+        tags.push("biome:${inst.biome_id}")
+        tags.push("species:${inst.species_id}")
+        for ti in 0u64..inst.tags.len() { tags.push(inst.tags[ti].clone()) }
+        kept.push(Entity {
+            id: move eid
+            name: inst.prefab.clone()
+            parent: .None
+            tags: move tags
+            components: move comps
+        })
+    }
+    project.entities = move kept
+    let rec_o = JObj.new()
+    rec_o.put("kind", jstr("pcg"))
+    rec_o.put("mode", jstr("biomeCore"))
+    rec_o.put("biomeDigest", jstr(batch.digest_hex))
+    rec_o.put("spawned", ju64(spawn_n))
+    rec_o.put("biomeConfig", jclone(bspec))
+    let _ = project.recipes.insert(recipe_key(name), rec_o.build())
+
+    let out = JObj.new()
+    out.put("id", jstr(name))
+    out.put("mode", jstr("biomeCore"))
+    out.put("biomeDigest", jstr(batch.digest_hex))
+    out.put("tileCount", ju64(batch.tiles.len()))
+    out.put("totalInstances", ju64(batch.instances.len()))
+    out.put("spawned", ju64(spawn_n))
+    out.build()
+}
+
+priv fn pcg_apply_vegetation_generate(mut project: PcgProject, args: std.json.Value, vspec: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(raw_id) = jget_str(args, "id") else { fail pcg_err("geometry.generate vegetation requires id") }
+    let name = check_pcg_id(raw_id)?
+    let veg_res = evaluate_vegetation_json(vspec, false)?
+    let kept = Vec.with_capacity<Entity>(project.entities.len())
+    for i in 0u64..project.entities.len() {
+        if project.entities[i].id != name {
+            kept.push(project.entities[i].clone_entity())
+        }
+    }
+    let comps = Components.default()
+    let vis = Visual.default()
+    vis.kind = "box"
+    vis.size = [2.0f32, 8.0f32, 2.0f32]
+    comps.visual = .Some(move vis)
+    let tags = Vec.with_capacity<str>(2u64)
+    tags.push("pcg:vegetation")
+    if jget_str(veg_res, "speciesId") is .Some(sid) { tags.push("species:${sid}") }
+    kept.push(Entity {
+        id: name.clone()
+        name: name.clone()
+        parent: .None
+        tags: move tags
+        components: move comps
+    })
+    project.entities = move kept
+
+    let rec_o = JObj.new()
+    rec_o.put("kind", jstr("geometry"))
+    rec_o.put("mode", jstr("vegetation"))
+    rec_o.put("vegetation", jclone(vspec))
+    let _ = project.recipes.insert(recipe_key(name), rec_o.build())
+
+    jset(veg_res, "id", jstr(name))
+}
+
 pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
     fn id(_p: PcgAuthorPlugin) -> pe_plugin.PluginId {
         pe_plugin.PluginId { raw: PCG_PLUGIN_ID }
@@ -1291,6 +1453,14 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
                     PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
                 }
             }
+            if cmd == "geometry.mesh" && args_json.contains("\"vegetation\"") {
+                let veg_opt = pcg_try_vegetation_mesh_read(ctx.revision, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if veg_opt is .Some(vres) {
+                    return jencode_canonical(vres)
+                }
+            }
             let needs_terrain = !jget_is_null(args, "level") || args_json.contains("\"conform\"")
             if !needs_terrain {
                 let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
@@ -1328,6 +1498,14 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             } else {
                 parse_json_str(args_json) catch {
                     PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+                }
+            }
+            if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
+                let bio_opt = pcg_try_biome_scatter_read(ctx.revision, Terrain.default(), args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if bio_opt is .Some(bres) {
+                    return jencode_canonical(bres)
                 }
             }
             let res = inspect_at(PcgProject.blank(), ctx.revision, cmd, args) catch {
@@ -1422,8 +1600,42 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             } else {
                 .None
             }
-            let details = edit_op(mut hydrated.project, cmd, args) catch {
-                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            let w15_details: Option<std.json.Value> = if cmd == "geometry.pcg" && args_json.contains("\"biomeConfig\"") {
+                let bspec_opt: Option<std.json.Value> = match jget(args, "biomeConfig") {
+                    .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                    _ => match jget(jget(args, "recipe") ?? jnull(), "biomeConfig") {
+                        .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                        _ => Option<std.json.Value>.None
+                    }
+                }
+                match bspec_opt {
+                    .Some(bspec) => .Some(pcg_apply_biome_edit(mut hydrated.project, args, bspec) catch {
+                        PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    })
+                    .None => .None
+                }
+            } else if cmd == "geometry.generate" && args_json.contains("\"vegetation\"") {
+                let vspec_opt: Option<std.json.Value> = match jget(args, "vegetation") {
+                    .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                    _ => match jget(jget(args, "recipe") ?? jnull(), "vegetation") {
+                        .Some(v) if v.is_object() => Option<std.json.Value>.Some(v)
+                        _ => Option<std.json.Value>.None
+                    }
+                }
+                match vspec_opt {
+                    .Some(vspec) => .Some(pcg_apply_vegetation_generate(mut hydrated.project, args, vspec) catch {
+                        PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    })
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let details = match w15_details {
+                .Some(d) => move d
+                .None => edit_op(mut hydrated.project, cmd, args) catch {
+                    PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
             }
             let next_scene_txt = serialize_updated_scene_str(hydrated)
             ctx.write(scene_path, next_scene_txt)
@@ -1441,6 +1653,14 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             return out
         }
 
+        if cmd == "geometry.scatter" && args_json.contains("\"biomeConfig\"") {
+            let bio_opt = pcg_try_biome_scatter_read(ctx.revision, hydrated.project.terrain, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            if bio_opt is .Some(bres) {
+                return jencode_canonical(bres)
+            }
+        }
         let res = inspect_at(hydrated.project, ctx.revision, cmd, args) catch {
             PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
         }

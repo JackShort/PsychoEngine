@@ -1242,3 +1242,147 @@ pub fn build_vegetation_lods(
 
     VegetationLodSet { lod0: move lod0, lod1: move lod1, lod2: move lod2 }
 }
+
+// ============================================================================
+// Declarative Authoring JSON Bridge (`geometry.mesh` & `geometry.generate`)
+// ============================================================================
+
+/// Parses declarative JSON `vegetation` species parameters (starting from `"oak"` or `"pine"` preset).
+pub fn BotanicalSpeciesParams.from_json(v: std.json.Value) -> BotanicalSpeciesParams fails { PcgError } {
+    if !v.is_object() { fail pcg_err("vegetation spec must be a JSON object") }
+    let seed = match jget_u64(v, "seed") { .Some(u) => u.to_u32(), .None => 42u32 }
+    let preset = jget_str(v, "preset") ?? (jget_str(v, "species") ?? "oak")
+    let p = if preset == "pine" || preset == "conifer" || preset == "pinus_conifer" || preset == "spruce" {
+        BotanicalSpeciesParams.pine(seed)
+    } else {
+        BotanicalSpeciesParams.oak(seed)
+    }
+    if jget_str(v, "speciesId") is .Some(sid) && !sid.is_empty() { p.species_id = move sid }
+    if jget_f32(v, "trunkHeight") is .Some(x) { p.trunk_height_m = x }
+    if jget_f32(v, "trunkRadius") is .Some(x) { p.trunk_radius_m = x }
+    if jget_f32(v, "trunkTaper") is .Some(x) { p.trunk_taper = x }
+    if jget_f32(v, "apicalDominance") is .Some(x) { p.apical_dominance = x }
+    if jget_f32(v, "internodeLength") is .Some(x) { p.internode_length_m = x }
+    if jget_f32(v, "phyllotaxisAngleDeg") is .Some(x) { p.phyllotaxis_angle_deg = x }
+    if jget_f32(v, "branchAngleDeg") is .Some(x) { p.branch_angle_deg = x }
+    if jget_u64(v, "maxOrder") is .Some(u) { p.max_order = if u > 5u64 { 5u8 } else { u.to_u8() } }
+    if jget_f32(v, "phototropism") is .Some(x) { p.phototropism = x }
+    if jget_f32(v, "gravitropism") is .Some(x) { p.gravitropism = x }
+    if jget(v, "windLean") is .Some(wv) {
+        if j_as_vec3_f32(wv) is .Some(wl) { p.wind_lean = wl }
+    }
+    if jget_f32(v, "selfShadingClearance") is .Some(x) { p.self_shading_clearance_m = x }
+    if jget_f32(v, "crownEnvelopeRadius") is .Some(x) { p.crown_envelope_radius_m = x }
+    if jget_f32(v, "crownBaseRatio") is .Some(x) { p.crown_base_ratio = x }
+    if jget_u64(v, "attractionPointCount") is .Some(u) { p.attraction_point_count = u.to_u32() }
+    if jget_f32(v, "attractionInfluence") is .Some(x) { p.attraction_influence_m = x }
+    if jget_f32(v, "attractionKill") is .Some(x) { p.attraction_kill_m = x }
+    if jget_f32(v, "gnarlStrength") is .Some(x) { p.gnarl_strength = x }
+    p.validate()?
+    p
+}
+
+/// Parses optional declarative `leaves` leaf-card parameters.
+pub fn LeafCardParams.from_json(v: std.json.Value) -> LeafCardParams {
+    let lp = LeafCardParams.default()
+    if !v.is_object() { return lp }
+    if jget_f32(v, "clusterDensity") is .Some(x) { lp.cluster_density = x }
+    if jget_f32(v, "cardWidth") is .Some(x) { lp.card_width_m = x }
+    if jget_f32(v, "cardHeight") is .Some(x) { lp.card_height_m = x }
+    if jget_f32(v, "droopBias") is .Some(x) { lp.droop_bias = x }
+    if jget_f32(v, "flutterAmplitude") is .Some(x) { lp.flutter_amplitude = x }
+    if jget_u64(v, "minBranchOrder") is .Some(u) { lp.min_branch_order = if u > 5u64 { 5u8 } else { u.to_u8() } }
+    lp
+}
+
+/// Serializes one `VegetationMesh` LOD into canonical authoring JSON with watertight diagnostics.
+pub fn vegetation_mesh_to_json(m: VegetationMesh, include_buffers: bool) -> std.json.Value {
+    let wt = m.check_branch_watertight()
+    let wto = JObj.new()
+    wto.put("isWatertight", jbool(wt.is_watertight))
+    wto.put("branchTriangles", ju64(wt.branch_triangles))
+    wto.put("boundaryEdges", ju64(wt.boundary_edges))
+    wto.put("nonManifoldEdges", ju64(wt.non_manifold_edges))
+    wto.put("signedVolume", jf64(wt.signed_volume))
+
+    let o = JObj.new()
+    o.put("lodLevel", ju32(m.lod_level.to_u32()))
+    o.put("vertexCount", ju64(m.positions.len()))
+    o.put("branchTriangles", ju64(m.branch_triangles()))
+    o.put("leafTriangles", ju64(m.leaf_triangles()))
+    o.put("totalTriangles", ju64(m.total_triangles()))
+    o.put("boundsMin", jvec3(m.bounds_min))
+    o.put("boundsMax", jvec3(m.bounds_max))
+    o.put("watertight", wto.build())
+
+    if include_buffers {
+        let pos_l = Vec.with_capacity<std.json.Value>(m.positions.len())
+        for i in 0u64..m.positions.len() { pos_l.push(jvec3(m.positions[i])) }
+        let nrm_l = Vec.with_capacity<std.json.Value>(m.normals.len())
+        for i in 0u64..m.normals.len() { nrm_l.push(jvec3(m.normals[i])) }
+        let uv_l = Vec.with_capacity<std.json.Value>(m.uvs.len())
+        for i in 0u64..m.uvs.len() { uv_l.push(jvec2(m.uvs[i])) }
+        let ww_l = Vec.with_capacity<std.json.Value>(m.wind_weights.len())
+        for i in 0u64..m.wind_weights.len() { ww_l.push(jvec4(m.wind_weights[i])) }
+        o.put("positions", jlist(move pos_l))
+        o.put("normals", jlist(move nrm_l))
+        o.put("uvs", jlist(move uv_l))
+        o.put("windWeights", jlist(move ww_l))
+        o.put("branchIndices", ju32_list(m.branch_indices.view_of()))
+        o.put("leafIndices", ju32_list(m.leaf_indices.view_of()))
+    }
+    o.build()
+}
+
+/// Evaluates a declarative JSON `vegetation` growth request, producing skeleton stats and
+/// 3-tier LOD procedural tree meshes (`LOD0 > LOD1 > LOD2`) with watertight branch checks.
+pub fn evaluate_vegetation_json(spec: std.json.Value, include_buffers: bool) -> std.json.Value fails { PcgError } {
+    let params = BotanicalSpeciesParams.from_json(spec)?
+    let age = jget_f32(spec, "age") ?? 0.85f32
+    let radial_segments = match jget_u64(spec, "radialSegments") { .Some(u) => u.to_u32(), .None => 8u32 }
+    let leaf_params = match jget(spec, "leaves") {
+        .Some(lv) => LeafCardParams.from_json(lv)
+        .None => LeafCardParams.default()
+    }
+    let build_all_lods = jget_bool(spec, "lods") ?? true
+
+    let skel = grow_vegetation_skeleton(params, age)?
+    let sk_o = JObj.new()
+    sk_o.put("nodeCount", ju64(skel.nodes.len()))
+    sk_o.put("maxOrderReached", ju32(skel.max_order_reached.to_u32()))
+    sk_o.put("prunedBuds", ju32(skel.pruned_buds))
+    sk_o.put("attractorsConsumed", ju32(skel.attractors_consumed))
+
+    let lod_rows = Vec.new<std.json.Value>()
+    let lod_tris = Vec.new<std.json.Value>()
+    let all_watertight = true
+    if build_all_lods {
+        let lods = build_vegetation_lods(skel, radial_segments, leaf_params)?
+        let w0 = lods.lod0.check_branch_watertight().is_watertight
+        let w1 = lods.lod1.check_branch_watertight().is_watertight
+        let w2 = lods.lod2.check_branch_watertight().is_watertight
+        all_watertight = w0 && w1 && w2
+        lod_tris.push(ju64(lods.lod0.total_triangles()))
+        lod_tris.push(ju64(lods.lod1.total_triangles()))
+        lod_tris.push(ju64(lods.lod2.total_triangles()))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod0, include_buffers))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod1, include_buffers))
+        lod_rows.push(vegetation_mesh_to_json(lods.lod2, include_buffers))
+    } else {
+        let m0 = build_vegetation_mesh(skel, radial_segments, leaf_params)?
+        all_watertight = m0.check_branch_watertight().is_watertight
+        lod_tris.push(ju64(m0.total_triangles()))
+        lod_rows.push(vegetation_mesh_to_json(m0, include_buffers))
+    }
+
+    let o = JObj.new()
+    o.put("mode", jstr("vegetation"))
+    o.put("speciesId", jstr(skel.species_id))
+    o.put("seed", ju32(skel.seed))
+    o.put("age", jf32(skel.age))
+    o.put("branchWatertight", jbool(all_watertight))
+    o.put("lodTriangles", jlist(move lod_tris))
+    o.put("skeleton", sk_o.build())
+    o.put("lods", jlist(move lod_rows))
+    o.build()
+}

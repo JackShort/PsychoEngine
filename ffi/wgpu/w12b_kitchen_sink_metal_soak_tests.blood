@@ -566,28 +566,17 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         atmo_opt.ozone = 1.4f32
         let fluids = pe_fluids.FluidsPresentation {}
 
-        // Mount live `HairGroomGpuStage` with `encode_strand_draw` on `painter.plugin_frame_layout()`!
-        let hair_base_cfg = pe_render.HairGroomGenConfig.default_100k()
-        let hair_cfg = pe_render.HairGroomGenConfig {
+        // Mount live `pe_hair.HairRenderState` via `RenderPlugin` stage hooks on `painter.plugin_frame_layout()`!
+        let hair_base_cfg = pe_hair.HairGroomGenConfig.default_100k()
+        let hair_cfg = pe_hair.HairGroomGenConfig {
             guide_count: 48u32
             strand_count: 1024u32
             cvs_per_strand: 8u32
             ..hair_base_cfg
         }
-        let hair_asset = pe_render.HairGroomBuilder.build_scalp_groom(hair_cfg)
-        let hair_sidecar = pe_render.HairGroomGpuStage.create_with_frame_layout(
-            mut k, hair_asset, 128u32, .Some(painter.plugin_frame_layout()),
-        )?
-        let sun_dir0 = pe_math.vec3(0.38f32, 0.65f32, 0.65f32).normalize()
-        let (hl_vp, hl_range, hl_texel) = pe_render.hair_dsm_ortho_light_matrix(
-            hair_asset.bounds_min, hair_asset.bounds_max, sun_dir0, 128u32,
-        )
-        hair_sidecar.update_dsm_params(mut k, pe_render.HairDsmParamsGpu {
-            light_view_proj: pe_render.Mat4Gpu.from_mat4(hl_vp)
-            dsm_dims: std.simd.u32x4.from_array([128u32, 128u32, hair_asset.strand_count, hair_asset.total_cvs])
-            dsm_optics: std.simd.f32x4.from_array([hl_range, 0.07f32, 0.42f32, hl_texel])
-        })?
-        hair_sidecar.update_material_params(mut k, pe_render.HairMaterialParamsGpu.from_preset(.Blonde, sun_dir0, pic.lens.eye))?
+        let hair_asset = pe_hair.HairGroomBuilder.build_scalp_groom(hair_cfg)
+        let hair = pe_hair.HairRenderState.dormant()
+        hair.install_asset(mut k.dev, hair_asset, 128u32, .Some(painter.plugin_frame_layout()))?
 
         // Mount live `RtTranslucencyStage` (extract from real depth + BVH + encode_composite onto real color_view!)
         let rt_w: u32 = 192u32
@@ -676,7 +665,8 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 up_ext.upscaler.set_policy(mut k.dev, pe_upscalers.CrossVendorUpscalerPolicy { requested: .None }, .None)
                 up_ext.shadow.sync_enabled(mut k.dev, false)
                 pe_plugin.LightingExtension.retire(mut up_ext.lighting, mut k.dev)
-                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu() && !up_ext.lighting.has_any_gpu()
+                hair.retire(mut k.dev)
+                assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.shadow.has_gpu() && !up_ext.lighting.has_any_gpu() && !hair.has_gpu()
                 toggle_flips += 1u32
                 did_toggle = true
             } else if fi == 65u32 || fi == 125u32 || fi == 185u32 || fi == 245u32 {
@@ -689,6 +679,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 }
                 up_ext.upscaler.set_policy(mut k.dev, up_pol, .None)
                 painter.set_render_toggles(mut k, w12bs_all_toggles_on())?
+                hair.install_asset(mut k.dev, hair_asset, 128u32, .Some(painter.plugin_frame_layout()))?
                 toggle_flips += 1u32
                 did_toggle = true
             }
@@ -707,17 +698,18 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 std.test.assert_eq("fluids.prepare_hetero @f${fi}", why, ""); return
             }
 
-            // Step sidecar hair XPBD skeleton groom
+            // Step live `pe_hair.HairRenderState` XPBD skeleton groom
             if w10_enabled {
                 let skel_j = [
                     pe_math.Mat4.identity(),
                     pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.55f32, -3.0f32)),
                 ]
-                hair_sidecar.update_from_skeleton(
-                    mut k, skel_j, 1u64, pe_math.Mat4.identity(),
+                let _ = hair.update_from_skeleton(
+                    mut k.dev, skel_j, 1u64, pe_math.Mat4.identity(),
                     hair_cfg.scalp_radius_m, pe_math.vec3(2.0f32 * pe_math.libm_cos_f32(ang), 0.2f32, 0.5f32),
                     1.0f32 / 60.0f32, pic.lens.seconds,
                 )?
+                assert hair.prepare_from_painter(mut k.dev, painter, pic).is_ok()
             }
 
             let cur_lens_rt = pe_render.Lens { width: rt_w, height: rt_h, ..pic.lens }
@@ -738,14 +730,10 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                     atmo.encode(stage, ctx_s, mut enc, mut dev)
                     // 2. HeterogeneousGpu (.svt1 fire+smoke volume composite on real depth)
                     fluids.encode_with_device(stage, ctx_s, mut enc, mut dev)
-                    // 3. Sidecar HairGroomGpuStage XPBD+DSM+Marschner + `encode_strand_draw` on real targets!
+                    // 3. Live `pe_hair.HairRenderState` XPBD+DSM+Marschner + `encode_strand_draw` on real targets!
                     if w10_enabled {
-                        if stage == .PreCompute {
-                            hair_sidecar.encode_sim_passes(mut enc)
-                            hair_sidecar.encode_dsm_passes(mut enc)
-                            hair_sidecar.encode_resolve_pass(mut enc)
-                        } else if stage == .Opaque {
-                            hair_sidecar.encode_strand_draw(mut enc, ctx_s.frame_group, ctx_s.color_view, ctx_s.motion_view, ctx_s.depth_view)
+                        hair.encode_stage(stage, ctx_s, mut enc, mut dev)
+                        if stage == .Opaque {
                             hair_draws += 1u64
                         } else if stage == .Translucent {
                             last_depth_view = .Some(ctx_s.depth_view)
@@ -803,7 +791,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
                 if painter.uses_ext_lighting() && up_ext.lighting.uses_mega_lights() { saw_megalights = true }
                 if painter.uses_ext_accel() && up_ext.lighting.uses_hwrt_tlas() { saw_hwrt = true }
                 if painter.uses_vis_binned() { saw_vis = true }
-                if painter.uses_hair_groom() { saw_hair = true }
+                if hair.uses_hair_groom() && painter.spine_slot_executed(.Hair) { saw_hair = true }
                 if painter.uses_ext_reflections_translucency() && up_ext.lighting.uses_rt_translucency() { saw_rt_trans = true }
                 if painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt() {
                     if use_pt { saw_restir_pt = true } else { saw_restir_gi = true }
@@ -838,7 +826,7 @@ test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes +
         pe_plugin.RenderExtensions.retire(mut up_ext, mut k.dev)
         atmo.retire_all(mut k.dev)
         fluids.retire_all(mut k.dev)
-        hair_sidecar.give_back(mut k)
+        hair.retire(mut k.dev)
         rt_sidecar.leave(mut k)
         bl_sidecar.retire(mut k)
         painter.leave(mut k)

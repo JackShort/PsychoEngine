@@ -348,7 +348,7 @@ test "W12C-4: unopted LBS crowds allocate 0 deformer opt-ins while opted-in hero
     }
 }
 
-test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter bridges activate automatically" {
+test "W12C-4: authored micro-displacement and upscaler adapter bridges activate automatically" {
     let scene = world.SceneData.new("main")
     let e = world.Entity.new("hero", "Hero")
     let v = world.VisualSpec.default()
@@ -363,8 +363,7 @@ test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter brid
     scene.entities.push(move e)
     let p = world.Project.new(world.Game.default("bridges", "Bridges"), move scene)
     let raw = w12c4_make_skinned_model()
-    let hair_settings = r#"{"hairGroom":{"guideCount":48,"strandCount":512,"scalpRadius":0.11,"dsmRes":128,"headJoint":"head"}}"#
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw.view_of(), hair_settings))
+    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw.view_of(), ""))
     let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let _ = inputs.insert("hero", .Ok(move raw))
     let cooked = art_cook.cook_scene(p, inputs)?
@@ -380,26 +379,12 @@ test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter brid
         let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
         let stage = boxed.view_of_mut()
 
-        // 1. Hair groom bridge installed authored groom BEFORE first draw (replacing synthetic fallback!)
-        assert stage[0u64].has_authored_hair_groom()
-        assert stage[0u64].painter.extras.toggles.hair_groom
-        if stage[0u64].painter.extras.w10.hair_groom is .Some(hg) {
-            assert hg.guide_count == 48u32 && hg.strand_count == 512u32
-        } else {
-            assert false
-        }
-        if stage[0u64].hair_groom is .Some(bind) {
-            assert bind.head_joint_idx == 1u64
-        } else {
-            assert false
-        }
-
-        // 2. Micro-displacement bridge installed real authored scale_m > 0 on ModelVisibility!
+        // 1. Micro-displacement bridge installed real authored scale_m > 0 on ModelVisibility!
         assert stage[0u64].has_authored_micro_disp()
         let scale_m = stage[0u64].painter.vis_micro_disp_scale_m()
         assert std.f32.abs(scale_m - 0.06f32) < 1.0e-5f32
 
-        // 3. Opening auto-seeded real NVIDIA vendor adapter profile from Dawn DLSS feature bit!
+        // 2. Opening auto-seeded real NVIDIA vendor adapter profile from Dawn DLSS feature bit!
         if stage[0u64].painter.extras.w10.upscaler_adapter is .Some(prof) {
             assert prof.vendor_id == pe_render.UPSCALER_VENDOR_NVIDIA
             assert prof.has_dlss()
@@ -420,12 +405,11 @@ test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter brid
             assert false
         }
 
-        // 4. Drawing invokes `Painter.update_hair_from_skeleton` automatically!
+        // 3. Drawing preserves micro-displacement scale!
         let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert stage[0u64].hair_skeleton_updates() >= 1u64
         assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.06f32) < 1.0e-5f32
 
-        // 5. Direct heightmap RGBA8 upload via `Painter.upload_vis_height_alpha_rgba8` updates GPU map & scale!
+        // 4. Direct heightmap RGBA8 upload via `Painter.upload_vis_height_alpha_rgba8` updates GPU map & scale!
         let rgba = Vec.filled<u8>(4u64 * 4u64 * 4u64, 200u8)
         assert stage[0u64].painter.upload_vis_height_alpha_rgba8(
             mut k, 4u32, 4u32, rgba.view_of(), 0.09f32, 0.5f32, pe_math.Vec2.new(2.0f32, 2.0f32), 0.5f32, true,
@@ -437,81 +421,9 @@ test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter brid
 }
 
 // ---------------------------------------------------------------------------
-// W13-WIRE-2 E2E Tests: Live HGRM Hair Asset Loading & Generic Morph/Material Seam
+// W13-WIRE-2 E2E Tests: Generic Morph & Material Parameter Seam
+// (Live HGRM Hair Groom E2E tests live in `plugins/hair/src/stage_bridge.blood`.)
 // ---------------------------------------------------------------------------
-
-priv fn w13w2_push_u32_le(mut dst: Vec<u8>, v: u32) {
-    dst.push((v & 0xffu32).to_u8())
-    dst.push(((v >> 8u32) & 0xffu32).to_u8())
-    dst.push(((v >> 16u32) & 0xffu32).to_u8())
-    dst.push(((v >> 24u32) & 0xffu32).to_u8())
-}
-
-priv fn w13w2_push_f32_le(mut dst: Vec<u8>, v: f32) {
-    w13w2_push_u32_le(mut dst, std.f32.to_bits(v))
-}
-
-priv fn w13w2_build_hgrm_v1(guides: u32, strands: u32, cvs: u32) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    w13w2_push_u32_le(mut out, pe_render.HAIR_HGRM_MAGIC)
-    w13w2_push_u32_le(mut out, pe_render.HAIR_HGRM_VERSION)
-    w13w2_push_u32_le(mut out, guides)
-    w13w2_push_u32_le(mut out, strands)
-    w13w2_push_u32_le(mut out, cvs)
-    w13w2_push_u32_le(mut out, 1u32) // 1 head collider
-    // scalp_center (0, 1.65, 0), scalp_radius_m (0.095)
-    w13w2_push_f32_le(mut out, 0.0f32); w13w2_push_f32_le(mut out, 1.65f32); w13w2_push_f32_le(mut out, 0.0f32)
-    w13w2_push_f32_le(mut out, 0.095f32)
-    // bounds_min, bounds_max
-    w13w2_push_f32_le(mut out, -0.20f32); w13w2_push_f32_le(mut out, 1.30f32); w13w2_push_f32_le(mut out, -0.20f32)
-    w13w2_push_f32_le(mut out, 0.20f32); w13w2_push_f32_le(mut out, 1.85f32); w13w2_push_f32_le(mut out, 0.20f32)
-    let denom = pe_math.f32_max((cvs - 1u32).to_f32(), 1.0f32)
-    // Guide points
-    for gi in 0u32..guides {
-        let ang = gi.to_f32() * 0.9f32
-        let (sa, ca) = std.f32.sin_cos(ang)
-        for k in 0u32..cvs {
-            let s = k.to_f32() / denom
-            w13w2_push_f32_le(mut out, ca * (0.09f32 + 0.03f32 * s))
-            w13w2_push_f32_le(mut out, 1.72f32 - 0.26f32 * s)
-            w13w2_push_f32_le(mut out, sa * (0.09f32 + 0.03f32 * s))
-        }
-    }
-    // Strand points
-    for si in 0u32..strands {
-        let ang = si.to_f32() * 0.31f32
-        let (sa, ca) = std.f32.sin_cos(ang)
-        for k in 0u32..cvs {
-            let s = k.to_f32() / denom
-            w13w2_push_f32_le(mut out, ca * (0.095f32 + 0.035f32 * s))
-            w13w2_push_f32_le(mut out, 1.72f32 - 0.28f32 * s)
-            w13w2_push_f32_le(mut out, sa * (0.095f32 + 0.035f32 * s))
-        }
-    }
-    // Strand widths
-    for _ in 0u32..strands {
-        for k in 0u32..cvs {
-            let s = k.to_f32() / denom
-            w13w2_push_f32_le(mut out, 0.000085f32 * (1.0f32 - 0.65f32 * s))
-        }
-    }
-    // Strand UVs
-    for si in 0u32..strands {
-        w13w2_push_f32_le(mut out, si.to_f32() / strands.to_f32())
-        w13w2_push_f32_le(mut out, 0.25f32)
-    }
-    // Strand attrs
-    for si in 0u32..strands {
-        w13w2_push_f32_le(mut out, 0.35f32)
-        w13w2_push_f32_le(mut out, 0.002f32)
-        w13w2_push_f32_le(mut out, 1.5f32)
-        w13w2_push_u32_le(mut out, si + 100u32)
-    }
-    // 1 collider capsule
-    w13w2_push_f32_le(mut out, 0.0f32); w13w2_push_f32_le(mut out, 1.66f32); w13w2_push_f32_le(mut out, 0.0f32); w13w2_push_f32_le(mut out, 0.09f32)
-    w13w2_push_f32_le(mut out, 0.0f32); w13w2_push_f32_le(mut out, 1.58f32); w13w2_push_f32_le(mut out, 0.0f32); w13w2_push_f32_le(mut out, 0.08f32)
-    out
-}
 
 priv fn w13w2_make_morph_skinned_model() -> Vec<u8> {
     let verts = Vec.new<art.ModelVertex>()
@@ -557,111 +469,6 @@ priv fn w13w2_make_morph_skinned_model() -> Vec<u8> {
         })
     })
     art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
-}
-
-test "W13-WIRE-2: HGRM binary hair asset loads directly into HairGroomGpuStage with exact counts and 0 GPU leaks" {
-    let hgrm = w13w2_build_hgrm_v1(7u32, 28u32, 6u32)
-    let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero", "Hero")
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("hero")
-    e.visual = .Some(move v)
-    e.transform.translation = [0.0f32, 1.0f32, -3.5f32]
-    let _ = e.custom_json.insert("hairGroom", r#"{"asset":"hero_hair","dsmRes":128,"headJoint":"head"}"#)
-    scene.entities.push(move e)
-
-    let p = world.Project.new(world.Game.default("hgrm_stage", "HGRM Stage"), move scene)
-    let raw_model = w12c4_make_skinned_model()
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw_model.view_of(), ""))
-    let _ = p.assets.insert("hero_hair", w12c4_asset("hair", "assets/data/hero_hair.hair", hgrm.view_of(), "{\"strandCount\":28,\"guideCount\":7,\"cvsPerStrand\":6}"))
-
-    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let _ = inputs.insert("hero", .Ok(move raw_model))
-    let cooked = art_cook.cook_scene(p, inputs)?
-    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
-    let manifest = art.PackManifest.of_files(move cooked.files)
-    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
-    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
-
-    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
-    let live_before = k.dev.leases.live_count()
-    provide { std.sys.MemFs } {
-        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
-        let hair_map = pe_codec.SortedMap.new<Vec<u8>>()
-        let _ = hair_map.insert("hero_hair", hgrm.clone())
-        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false, hair_assets: move hair_map }
-        let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
-        let stage = boxed.view_of_mut()
-
-        // Must have decoded EXACT imported HGRM counts (NOT synthetic dome 256/4096/8!)
-        assert stage[0u64].has_authored_hair_groom()
-        assert stage[0u64].hair_groom_is_hgrm()
-        if stage[0u64].painter.extras.w10.hair_groom is .Some(hg) {
-            assert hg.guide_count == 7u32
-            assert hg.strand_count == 28u32
-            assert hg.cvs_per_strand == 6u32
-            assert hg.total_cvs == 168u32
-            assert hg.total_segments == 140u32
-        } else {
-            assert false
-        }
-        // Draws cleanly with live skeleton-driven hair update!
-        let .Ok(f0) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert k.dev.complete_fence(f0)
-        assert stage[0u64].hair_skeleton_updates() >= 1u64
-        // Releasing hair groom + draining Keeper's leaving queue leaves zero GPU leaks!
-        let live_with_hair = k.dev.leases.live_count()
-        stage[0u64].painter.extras.w10.release_hair_groom(mut k)
-        let .Ok(f1) = (try k.submit(pe_gpu_abi.CommandEncoder.new())) else { assert false; return }
-        assert k.dev.complete_fence(f1)
-        let live_after_release = k.dev.leases.live_count()
-        assert live_after_release < live_with_hair
-        // Re-installing + releasing the HGRM asset again must return to the EXACT same live lease count (0 leaks!)
-        assert stage[0u64].install_hair_groom_hgrm(mut k, hgrm.view_of(), "hero", 128u32, 0u64).is_ok()
-        assert k.dev.leases.live_count() == live_with_hair
-        stage[0u64].painter.extras.w10.release_hair_groom(mut k)
-        let .Ok(f2) = (try k.submit(pe_gpu_abi.CommandEncoder.new())) else { assert false; return }
-        assert k.dev.complete_fence(f2)
-        assert k.dev.leases.live_count() == live_after_release
-        assert live_before == 0u64
-    }
-
-    // Also verify base64-embedded HGRM inside `asset.format == "hair"` works with ZERO extra SceneOptions!
-    let hgrm2 = w13w2_build_hgrm_v1(5u32, 15u32, 5u32)
-    let hgrm2_b64 = pe_codec.base64_encode(hgrm2.view_of())
-    let scene2 = world.SceneData.new("main")
-    let e2 = world.Entity.new("hero2", "Hero2")
-    let v2 = world.VisualSpec.default()
-    v2.kind = "model"
-    v2.asset = .Some("hero2")
-    e2.visual = .Some(move v2)
-    scene2.entities.push(move e2)
-    let p2 = world.Project.new(world.Game.default("hgrm_b64", "HGRM B64"), move scene2)
-    let raw_m2 = w12c4_make_skinned_model()
-    let _ = p2.assets.insert("hero2", w12c4_asset("model", "hero_skin.model", raw_m2.view_of(), ""))
-    let _ = p2.assets.insert("hero2_hair", w12c4_asset("hair", "assets/data/hero2_hair.hair", hgrm2.view_of(), "{\"hgrmBase64\":\"${hgrm2_b64}\"}"))
-    let inputs2 = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let _ = inputs2.insert("hero2", .Ok(move raw_m2))
-    let cooked2 = art_cook.cook_scene(p2, inputs2)?
-    let manifest2 = art.PackManifest.of_files(move cooked2.files)
-    let reading2 = world.Reading { project: p2.clone_project(), issues: [], library: world.MaterialLibrary {} }
-    let .Ok(a2) = world.Arcade.at_rest(p2) else { assert false; return }
-    let k2 = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
-    provide { std.sys.MemFs } {
-        let .Ok(pack2) = ScenePack.of(move reading2, manifest2, "", art.BlockFormat.Bc7) else { assert false; return }
-        let opts2 = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
-        let .Ok(boxed2) = RunningScene.open_boxed(mut k2, move pack2, a2, move opts2) else { assert false; return }
-        let st2 = boxed2.view_of_mut()
-        assert st2[0u64].hair_groom_is_hgrm()
-        if st2[0u64].painter.extras.w10.hair_groom is .Some(hg2) {
-            assert hg2.guide_count == 5u32 && hg2.strand_count == 15u32 && hg2.cvs_per_strand == 5u32
-        } else {
-            assert false
-        }
-        let .Ok(_) = st2[0u64].draw(mut k2, a2, 1.0f32) else { assert false; return }
-        st2[0u64].painter.extras.w10.release_hair_groom(mut k2)
-    }
 }
 
 test "pe-stage generic morph overlay & material parameter override seam (0 overhead when dormant)" {
@@ -779,77 +586,6 @@ test "pe-stage generic morph overlay & material parameter override seam (0 overh
         assert !stage[0u64].has_material_param_overrides()
         assert stage[0u64].material_screen_vec4("hero") is .None
         assert stage[0u64].staged_dq_palettes().is_empty()
-    }
-}
-
-test "W13-WIRE-2: packed hair HGRM loads automatically from PackManifest with empty SceneOptions.hair_assets" {
-    let hgrm = w13w2_build_hgrm_v1(9u32, 36u32, 7u32)
-    let hgrm_digest = pe_codec.digest(hgrm.view_of())
-    let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero", "Hero")
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("hero")
-    e.visual = .Some(move v)
-    e.transform.translation = [0.0f32, 1.0f32, -3.5f32]
-    let _ = e.custom_json.insert("hairGroom", r#"{"asset":"hero_hair","dsmRes":128,"headJoint":"head"}"#)
-    scene.entities.push(move e)
-
-    let p = world.Project.new(world.Game.default("hgrm_auto", "HGRM Auto"), move scene)
-    let raw_model = w12c4_make_skinned_model()
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_skin.model", raw_model.view_of(), ""))
-    // Notice: ZERO base64 in settings; HGRM blob lives ONLY in the packed bundle (`assets/hair/hero_hair.hgrm`)!
-    let _ = p.assets.insert("hero_hair", w12c4_asset("hair", "assets/data/${hgrm_digest}.hair", hgrm.view_of(), "{\"strandCount\":36,\"guideCount\":9,\"cvsPerStrand\":7}"))
-
-    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let _ = inputs.insert("hero", .Ok(move raw_model))
-    let cooked = art_cook.cook_scene(p, inputs)?
-    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
-    let hgrm_copy = Vec.with_capacity<u8>(hgrm.len())
-    hgrm_copy.push_bytes(hgrm.view_of())
-    let _ = cooked.files.insert("assets/hair/hero_hair.hgrm", move hgrm_copy)
-    let manifest = art.PackManifest.of_files(move cooked.files)
-    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
-    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
-
-    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
-    provide { std.sys.MemFs } {
-        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
-        // EMPTY SceneOptions.hair_assets!
-        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
-        assert options.hair_assets.is_empty()
-        let .Ok(boxed) = RunningScene.open_boxed_from_manifest(mut k, move pack, manifest, a, move options) else { assert false; return }
-        let stage = boxed.view_of_mut()
-        assert stage[0u64].has_authored_hair_groom()
-        assert stage[0u64].hair_groom_is_hgrm()
-        if stage[0u64].painter.extras.w10.hair_groom is .Some(hg) {
-            assert hg.guide_count == 9u32
-            assert hg.strand_count == 36u32
-            assert hg.cvs_per_strand == 7u32
-            assert hg.total_cvs == 252u32
-            assert hg.total_segments == 216u32
-        } else {
-            assert false
-        }
-        let .Ok(f0) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert k.dev.complete_fence(f0)
-        stage[0u64].painter.extras.w10.release_hair_groom(mut k)
-    }
-
-    // Also verify `.engine/blobs/<digest>` and `assets/data/<digest>.hair` fallback resolution in PackManifest
-    // AND sealed projects where `world.json` omitted `project.assets["hero_hair"]` (only entity `hairGroom.asset` remains)!
-    let p_sealed = p.clone_project()
-    let _ = p_sealed.assets.remove("hero_hair")
-    let blob_files = pe_codec.SortedMap.new<Vec<u8>>()
-    let hgrm_b2 = Vec.with_capacity<u8>(hgrm.len())
-    hgrm_b2.push_bytes(hgrm.view_of())
-    let _ = blob_files.insert("assets/hair/hero_hair.hgrm", move hgrm_b2)
-    let m_sealed = art.PackManifest.of_files(move blob_files)
-    provide { std.sys.MemFs } {
-        let loaded = stage_load_hair_assets_from_manifest(p_sealed, m_sealed, "")
-        assert loaded.contains("hero_hair")
-        let .Some(b) = loaded.get_view("hero_hair") else { assert false; return }
-        assert std.bytes.eq(b.view_of(), hgrm.view_of())
     }
 }
 

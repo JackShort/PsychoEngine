@@ -544,3 +544,51 @@ test "Wave B4-RAY-TRACING: unlinked compile-time stripping removes 100% of pe-ra
         assert !web_off_fx.contains("RayTracingLightingExt")
     }
 }
+
+test "Wave B3-HAIR: unlinked compile-time stripping removes 100% of pe-hair symbols from desktop & web players" {
+    provide { std.sys.SystemFs } {
+        let hair_files: [str; 3] = [
+            "targets/player-desktop/src/desktop_effects.blood",
+            "targets/player-desktop/src/shown_scene.blood",
+            "targets/player-desktop/src/play_project.blood",
+        ]
+        let linked_hair: [str; 1] = ["pe-hair"]
+        for i in 0u64..hair_files.len() {
+            let src = std.sys.Fs.read_text(hair_files[i])?
+            assert src.contains("// #if pe-hair") && src.contains("// #endif pe-hair")
+            let .Ok(stripped) = runtime_for_plugins(src, [], RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert !stripped.contains("pe_hair")
+            assert !stripped.contains("pe-hair")
+            assert !stripped.contains("HairRenderState")
+            assert !stripped.contains("HairStageBridge")
+            assert !stripped.contains("desktop_load_project_hair_assets")
+            let .Ok(kept) = runtime_for_plugins(src, linked_hair, RuntimeFeatures {}) else {
+                assert false; return
+            }
+            assert kept.contains("pe_hair.")
+        }
+
+        // Offline custom desktop & web players carry 0 bytes of `pe-hair`!
+        let .Ok(off) = PlayerFiles.gather(".", [], []) else { assert false; return }
+        let off_ws = text_of(off.files, "workspace.blood")
+        let off_pkg = text_of(off.files, "program/package.blood")
+        let off_fx = text_of(off.files, "program/src/desktop_effects.blood")
+        let off_sc = text_of(off.files, "program/src/shown_scene.blood")
+        let off_pp = text_of(off.files, "program/src/play_project.blood")
+        assert !off_ws.contains("plugins/hair")
+        assert !off_pkg.contains("pe-hair")
+        assert !off_fx.contains("pe_hair") && !off_fx.contains("pe-hair")
+        assert !off_sc.contains("pe_hair") && !off_sc.contains("pe-hair")
+        assert !off_pp.contains("pe_hair") && !off_pp.contains("pe-hair")
+
+        let .Ok(web_off) = PlayerFiles.gather_web(".", [], [], "") else { assert false; return }
+        let web_off_ws = text_of(web_off.files, "workspace.blood")
+        let web_off_pkg = text_of(web_off.files, "program/package.blood")
+        let web_off_fx = text_of(web_off.files, "program/src/web_effects.blood")
+        assert !web_off_ws.contains("plugins/hair")
+        assert !web_off_pkg.contains("pe-hair")
+        assert !web_off_fx.contains("pe_hair") && !web_off_fx.contains("pe-hair")
+    }
+}

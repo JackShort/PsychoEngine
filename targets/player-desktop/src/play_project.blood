@@ -4671,10 +4671,9 @@ priv fn open_window_graphics(
     .Err(choices.verdict())
 }
 
+// #if pe-hair
 priv fn desktop_is_hgrm_bytes(bytes: [u8]) -> bool {
-    bytes.len() >= 64u64
-        && bytes[0u64] == 72u8 && bytes[1u64] == 71u8
-        && bytes[2u64] == 82u8 && bytes[3u64] == 77u8
+    pe_hair.is_hgrm_bytes(bytes)
 }
 
 priv fn desktop_try_read_hgrm_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -4742,6 +4741,7 @@ pub fn desktop_load_project_hair_assets(
     }
     move out
 }
+// #endif pe-hair
 
 priv fn LiveWindowPicture.open_sealed(
     move prepared: LiveSealedScene,
@@ -4764,19 +4764,23 @@ priv fn LiveWindowPicture.open_sealed(
     let _ = keeper.dev.set_allocation_group(1u32)
     let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
     let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
-    let hair_assets = if source_root.is_empty() {
-        pe_stage.stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
+    let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
+    // #if pe-hair
+    hair_assets = if source_root.is_empty() {
+        pe_hair.load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
     } else {
         desktop_load_project_hair_assets(source_root, pack.project)
     }
+    // #endif pe-hair
+    let _ = source_root
     let opts = pe_stage.SceneOptions {
         gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
         pages: .Some(rp.live.geometry_budget),
         notes: backend.material_notes(),
-        hair_assets: move hair_assets, shared_forward,
+        shared_forward,
     }
     let pack_lacks = issue_lines(pack.issues)
-    match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
+    match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins, move hair_assets) {
         .Ok(scene) => {
             scene.mesh_tracing_enabled = mt_enabled
             scene.mesh_tracing_scene_json = move mt_scene_json
@@ -4938,15 +4942,17 @@ priv fn LiveWindowPicture.open_project(
                 let _ = keeper.dev.set_allocation_group(1u32)
                 let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
                 let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
-                let hair_assets = desktop_load_project_hair_assets(root, pack.project)
+                let hair_assets = pe_codec.SortedMap.new<Vec<u8>>()
+                // #if pe-hair
+                hair_assets = desktop_load_project_hair_assets(root, pack.project)
+                // #endif pe-hair
                 let opts = pe_stage.SceneOptions {
                     gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
                     pages: .Some(rp.live.geometry_budget),
                     notes: backend.material_notes(),
-                    hair_assets: move hair_assets,
                     shared_forward: pe_stage.shared_level_forward(project),
                 }
-                match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
+                match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins, move hair_assets) {
                     .Ok(scene) => {
                         scene.mesh_tracing_enabled = mt_enabled
                         scene.mesh_tracing_scene_json = move mt_scene_json
@@ -6947,6 +6953,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
 }
 // #endif pe-network
 
+// #if pe-hair
 test "W13B-6: desktop_load_project_hair_assets loads stored HGRM hair blobs from .engine/blobs and assets/hair" {
     provide { std.sys.SystemFs } {
         let tmp = "/tmp/pe-desktop-w13b6-hair"
@@ -6992,3 +6999,4 @@ test "W13B-6: desktop_load_project_hair_assets loads stored HGRM hair blobs from
         assert std.bytes.eq(b2.view_of(), hgrm2.view_of())
     }
 }
+// #endif pe-hair

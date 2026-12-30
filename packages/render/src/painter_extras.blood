@@ -199,6 +199,8 @@ pub struct PainterExtras {
     pub w13: PainterW13State
     pub video: Option<VideoSurfaceRegistry> = .None
     pub last_stage_mask: u32
+    pub last_opaque_plugin_dispatches: u32 = 0u32
+    pub last_opaque_plugin_draws: u32 = 0u32
     pub last_passes: Vec<str>
     pub last_quality: ShadingQuality
     pub last_glossy_drawn: bool
@@ -1763,9 +1765,10 @@ pub fn Painter.record_finish_and_readback(
 //     (`W10-G1..G7`, `RenderToggles`, 0 VRAM when dormant, 0 leaked leases)
 // ---------------------------------------------------------------------------
 
-/// Optional Wave W10 GPU stages (`W10-G2`, `W10-G3`, `W10-G6`) mounted into `LiveFrameSpine` slots.
+/// Optional Wave W10 GPU stages (`W10-G2`, `W10-G6`) mounted into `LiveFrameSpine` slots.
 /// Hardware RT TLAS, ReSTIR DI/GI/PT, RT Translucency, and NRC live in `plugins/ray-tracing` behind
-/// `pe_plugin.LightingExtension` (0 GPU allocations in core).
+/// `pe_plugin.LightingExtension`; 100k+ Strand Hair Groom lives in `plugins/hair` behind `pe_plugin.RenderPlugin`
+/// (0 GPU allocations in core).
 /// All GPU handles stay `.None` (0 VRAM, 0 GPU leases) until activated via `RenderToggles`
 /// or `game.json`, and release cleanly on toggle-off, resize, or `Painter.give_back`.
 pub struct PainterW10Stages {
@@ -1785,12 +1788,6 @@ pub struct PainterW10Stages {
     pub vis_deferred_stage_a_ready: bool = false
     pub last_vis_binned_used: bool = false
 
-    // W10-G3: 100k+ Hair/Fur Strand Groom XPBD + 4-Layer DSM + Marschner/Zinke (`PreCompute` + `Hair`)
-    pub hair_groom: Option<HairGroomGpuStage> = .None
-    pub hair_dsm_res: u32 = 256u32
-    pub last_hair_sim_used: bool = false
-    pub last_hair_resolve_used: bool = false
-
     // W10-G6: HDR10 PQ Rec.2020 / EDR / HLG + SDR-in-HDR UI Compositing (`DisplayEncode`)
     pub hdr10_config: Hdr10DisplayConfig = Hdr10DisplayConfig.hdr10_1000_nit()
     pub hdr10_display: Option<Hdr10DisplayStage> = .None
@@ -1809,7 +1806,6 @@ pub fn PainterW10Stages.new() -> PainterW10Stages {
 
 pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
     !(w.vis_binned is .None)
-        || !(w.hair_groom is .None)
         || !(w.hdr10_display is .None)
         || !(w.hdr10_target is .None)
 }
@@ -1822,14 +1818,6 @@ fn PainterW10Stages.release_vis_binned(mut w: PainterW10Stages, mut k: Keeper) {
     w.vis_mat_digest = 0u64
     w.vis_deferred_stage_a_ready = false
     w.last_vis_binned_used = false
-}
-
-fn PainterW10Stages.release_hair_groom(mut w: PainterW10Stages, mut k: Keeper) {
-    if std.mem.replace(mut w.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg) {
-        hg.give_back(mut k)
-    }
-    w.last_hair_sim_used = false
-    w.last_hair_resolve_used = false
 }
 
 fn PainterW10Stages.release_hdr10_target(mut w: PainterW10Stages, mut k: Keeper) {
@@ -1857,7 +1845,6 @@ fn PainterW10Stages.on_resize(mut w: PainterW10Stages, mut k: Keeper, drawn_chan
 
 fn PainterW10Stages.give_back(mut w: PainterW10Stages, mut k: Keeper) {
     w.release_vis_binned(mut k)
-    w.release_hair_groom(mut k)
     w.release_hdr10(mut k)
 }
 
@@ -1877,7 +1864,6 @@ pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: Render
         t.set_mega_lights(mut k, toggles.mega_lights)
     }
     if !toggles.vis_binned { t.extras.w10.release_vis_binned(mut k) }
-    if !toggles.hair_groom { t.extras.w10.release_hair_groom(mut k) }
     if !toggles.restir_gi_pt && !t.mega_lights_enabled {
         t.release_w12_compose(mut k)
     }
@@ -1905,37 +1891,7 @@ pub fn Painter.scene_bvh_tri_count(t: Painter) -> u64 {
     }
 }
 pub fn Painter.uses_vis_binned(t: Painter) -> bool { t.extras.w10.last_vis_binned_used }
-pub fn Painter.uses_hair_groom(t: Painter) -> bool { t.extras.w10.last_hair_sim_used && t.extras.w10.last_hair_resolve_used }
 pub fn Painter.uses_hdr10_display(t: Painter) -> bool { t.extras.w10.last_hdr10_used }
-
-/// Installs a custom `HairGroomAsset` (e.g. a full 100k+ strand scalp groom) onto `Painter` for `W10-G3`.
-pub fn Painter.install_hair_groom(mut t: Painter, mut k: Keeper, asset: view HairGroomAsset, dsm_res: u32 = 256u32) fails { KeepError, pe_gpu_abi.AbiError } {
-    t.extras.w10.release_hair_groom(mut k)
-    t.extras.w10.hair_dsm_res = dsm_res
-    t.extras.w10.hair_groom = .Some(HairGroomGpuStage.create_with_frame_layout(mut k, asset, dsm_res, .Some(t.extras.plugin_layout))?)
-}
-
-/// Drives the active `HairGroomGpuStage` head transform & scalp colliders directly from an animated skeleton joint.
-pub fn Painter.update_hair_from_skeleton(
-    mut t: Painter,
-    mut k: Keeper,
-    skeleton_joints: [pe_math.Mat4],
-    head_joint_idx: u64,
-    actor_world: pe_math.Mat4,
-    scalp_radius_m: f32,
-    wind_world: pe_math.Vec3,
-    dt_sec: f32,
-    sim_time_sec: f32,
-) -> bool fails { pe_gpu_abi.AbiError } {
-    if std.mem.replace(mut t.extras.w10.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
-        let hg = move hg_in
-        let res = try hg.update_from_skeleton(mut k, skeleton_joints, head_joint_idx, actor_world, scalp_radius_m, wind_world, dt_sec, sim_time_sec)
-        t.extras.w10.hair_groom = .Some(move hg)
-        if res is .Err(err) { fail err }
-        return true
-    }
-    false
-}
 
 /// Installs an optional hardware `binding_array` bindless texture table onto Deferred Material-Binned VisBuffer.
 pub fn Painter.set_vis_bindless_textures(
@@ -2508,94 +2464,6 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
     t.extras.w10.vsm_caster_verts = move vsm_verts
 }
 
-/// `W10-G3` PreCompute: Hair/Fur Guide XPBD Simulation + Strand Interpolation + 4-Layer DSM (`SpineSlot.PreCompute`).
-fn Painter.record_w10_hair_precompute(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
-    if !t.extras.toggles.hair_groom {
-        t.extras.w10.last_hair_sim_used = false
-        t.extras.spine.record_skipped(.PreCompute, "hair_groom_sim_dsm", "toggle_off", "toggle", "hair_groom", false)
-        return
-    }
-    let before_leases = k.dev.leases.live_count().to_i64()
-    let before_disp = e.stream.compute_dispatches
-    if t.extras.w10.hair_groom is .None {
-        let base_cfg = HairGroomGenConfig.default_100k()
-        let cfg = HairGroomGenConfig {
-            guide_count: 64u32
-            strand_count: 2048u32
-            cvs_per_strand: 8u32
-            scalp_radius_m: 0.35f32
-            strand_length_m: 0.65f32
-            root_width_m: 0.008f32
-            tip_width_m: 0.002f32
-            head_center_x: p.lens.target.x
-            head_center_y: p.lens.target.y + 0.45f32
-            head_center_z: p.lens.target.z
-            ..base_cfg
-        }
-        let asset = HairGroomBuilder.build_scalp_groom(cfg)
-        t.extras.w10.hair_groom = .Some(HairGroomGpuStage.create_with_frame_layout(mut k, asset, t.extras.w10.hair_dsm_res, .Some(t.extras.plugin_layout))?)
-    }
-    if std.mem.replace(mut t.extras.w10.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
-        let hg = move hg_in
-        let sim = HairSimParamsGpu.default_for(hg.guide_count, hg.cvs_per_strand, hg.strand_count, hg.collider_count)
-        let res: Result<(), pe_gpu_abi.AbiError> = try {
-            hg.update_sim_params(mut k, sim)?
-            let sun = p.sky.sun.truncate()
-            let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
-            let dsm_side = t.extras.w10.hair_dsm_res
-            let (light_vp, depth_range_m, texel_world_m) = hair_dsm_ortho_light_matrix(hg.bounds_min, hg.bounds_max, sun_dir, dsm_side)
-            let dsm = HairDsmParamsGpu {
-                light_view_proj: Mat4Gpu.from_mat4(light_vp)
-                dsm_dims: std.simd.u32x4.from_array([dsm_side, dsm_side, hg.strand_count, hg.total_cvs])
-                dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
-            }
-            hg.update_dsm_params(mut k, dsm)?
-        }
-        if res is .Ok(()) {
-            hg.encode_sim_passes(mut e)
-            hg.encode_dsm_passes(mut e)
-        }
-        t.extras.w10.hair_groom = .Some(move hg)
-        if res is .Err(err) { fail err }
-    }
-    t.extras.w10.last_hair_sim_used = true
-    t.extras.last_passes.push("hair groom sim+dsm")
-    let delta = k.dev.leases.live_count().to_i64() - before_leases
-    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
-    t.extras.spine.record_executed(.PreCompute, "hair_groom_sim_dsm", "toggle", "hair_groom", true, delta, dispatches, 0u32)
-}
-
-/// `W10-G3` Hair Slot: Marschner + Zinke Dual-Scattering DSM Hair Resolve + Camera-Facing Strand Ribbon Raster (`SpineSlot.Hair`).
-fn Painter.record_w10_hair_resolve(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { pe_gpu_abi.AbiError } {
-    if !t.extras.toggles.hair_groom {
-        t.extras.w10.last_hair_resolve_used = false
-        t.extras.spine.record_skipped(.Hair, "hair_groom_resolve", "toggle_off", "toggle", "hair_groom", false)
-        return
-    }
-    let before_leases = k.dev.leases.live_count().to_i64()
-    let before_disp = e.stream.compute_dispatches
-    let before_draws = e.stream.draw_calls
-    if std.mem.replace(mut t.extras.w10.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
-        let hg = move hg_in
-        let sun = p.sky.sun.truncate()
-        let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
-        let mat = HairMaterialParamsGpu.from_melanin(0.35f32, 0.25f32, sun_dir, p.lens.eye)
-        let res = try hg.update_material_params(mut k, mat)
-        if res is .Ok(()) {
-            hg.encode_resolve_pass(mut e)
-            hg.encode_strand_draw(mut e, t.extras.plugin_group, t.canvas.color, t.canvas.motion, t.canvas.depth)
-        }
-        t.extras.w10.hair_groom = .Some(move hg)
-        if res is .Err(err) { fail err }
-    }
-    t.extras.w10.last_hair_resolve_used = true
-    t.extras.last_passes.push("hair groom resolve")
-    let delta = k.dev.leases.live_count().to_i64() - before_leases
-    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
-    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
-    t.extras.spine.record_executed(.Hair, "hair_groom_resolve", "toggle", "hair_groom", true, delta, dispatches, draws)
-}
-
 priv fn w12b_look_sort(l: Look) -> u32 {
     if l.transmission > 0.0f32 { 2u32 } else if l.clear() { 1u32 } else { 0u32 }
 }
@@ -2857,8 +2725,12 @@ fn Painter.record_w10_vis_deferred_stage_b(
             enc.draw(3u32, 1u32, 0u32, 0u32)
         },
     )
+    let before_op_disp = e.stream.compute_dispatches
+    let before_op_draws = e.stream.draw_calls
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Opaque.ordinal()
     on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e, mut d)
+    t.extras.last_opaque_plugin_dispatches += std.u32.saturating_sub(e.stream.compute_dispatches, before_op_disp)
+    t.extras.last_opaque_plugin_draws += std.u32.saturating_sub(e.stream.draw_calls, before_op_draws)
     t.extras.last_passes.push("deferred split lighting")
     true
 }
