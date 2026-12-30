@@ -1,4 +1,5 @@
 // Multi-threaded Wasm allocator (A5) and vectorized/word-wide memcmp (C2) tests.
+// tests/bench/wasm-allocator.mjs measures how long the allocator takes.
 // Exercises scripts/wasm_threads.{py,ll} end-to-end by compiling a real Venom
 // freestanding wasm32 cdylib via scripts/wasm_stage.py --custom-threads and
 // stressing it across Node.js worker_threads sharing a WebAssembly.Memory.
@@ -260,6 +261,105 @@ if (!isMainThread) {
       e.t_free(toFree)
     }
     parentPort.postMessage({ok: true, consumed: count})
+  } else if (mode === 'bulk') {
+    // One thread allocates thousands of blocks at once, another checks and frees them.
+    const {rounds, count, tables, doneBuf, produces} = params
+    const state = new Int32Array(doneBuf)
+    const pages = []
+    for (let round = 0; round < rounds; round++) {
+      const slot = round % tables.length
+      while (Atomics.load(state, slot) !== (produces ? 0 : 1)) Atomics.wait(state, slot, produces ? 1 : 0)
+      for (let i = 0; i < count; i++) {
+        const at = (tables[slot] >>> 2) + i
+        const tag = (round * count + i + 1) | 0
+        const size = i & 1 ? 488 : 8 + ((i * 193 + round * 7) % 2100)
+        let words = new Int32Array(memory.buffer)
+        if (produces) {
+          const ptr = e.t_malloc(size) >>> 0
+          if (!ptr || (ptr & 15) !== 0) throw new Error(`bulk alloc bad ptr=0x${ptr.toString(16)}`)
+          words = new Int32Array(memory.buffer)
+          words[ptr >>> 2] = tag
+          words[(ptr >>> 2) + (size >>> 2) - 1] = ~tag
+          words[at] = ptr
+        } else {
+          const ptr = words[at] >>> 0
+          const last = (ptr >>> 2) + (size >>> 2) - 1
+          if (words[last] !== ~tag || (size >= 8 && words[ptr >>> 2] !== tag)) {
+            throw new Error(`bulk block changed round=${round} i=${i} size=${size}`)
+          }
+          e.t_free(ptr)
+        }
+      }
+      Atomics.store(state, slot, produces ? 1 : 0)
+      Atomics.notify(state, slot)
+      pages.push(memory.buffer.byteLength)
+    }
+    parentPort.postMessage({ok: true, pages})
+  } else if (mode === 'exchange') {
+    // Blocks of any size wander between the threads. `ownBuf` has a word for every 16 bytes of
+    // memory: whoever gets a block enters it there, and finds out if somebody still has it.
+    const {iters, boxBuf, ownBuf, top} = params
+    const box = new Int32Array(boxBuf)
+    const own = new Int32Array(ownBuf)
+    const take = (ptr, size) => {
+      const was = Atomics.compareExchange(own, ptr >>> 4, 0, size)
+      if (was !== 0) throw new Error(`block 0x${ptr.toString(16)} handed out twice: ${was} and ${size} bytes`)
+      const u8 = new Uint8Array(memory.buffer)
+      u8.fill((ptr >>> 4) & 0xff, ptr, ptr + size)
+    }
+    const release = ptr => {
+      const size = Atomics.load(own, ptr >>> 4)
+      const u8 = new Uint8Array(memory.buffer)
+      const want = (ptr >>> 4) & 0xff
+      for (let i = 0; i < size; i += size > 600 ? 61 : 1) {
+        if (u8[ptr + i] !== want) throw new Error(`block 0x${ptr.toString(16)} of ${size} bytes changed at ${i}`)
+      }
+      if (u8[ptr + size - 1] !== want) throw new Error(`block 0x${ptr.toString(16)} of ${size} bytes changed at its end`)
+      Atomics.store(own, ptr >>> 4, 0)
+      return size
+    }
+    for (let i = 0; i < iters; i++) {
+      const r = nextRand()
+      // Mostly small, sometimes up to `top`.
+      const size = 1 + ((r >>> 4) % ((r & 15) === 0 ? top : (r & 3) === 0 ? 9000 : 700))
+      const ptr = e.t_malloc(size) >>> 0
+      if (!ptr || (ptr & 15) !== 0) throw new Error(`exchange alloc bad ptr=0x${ptr.toString(16)}`)
+      take(ptr, size)
+      const got = Atomics.exchange(box, nextRand() % box.length, ptr) >>> 0
+      if (!got) continue
+      const old = release(got)
+      if ((r >>> 28) === 0) {
+        const next = 1 + (nextRand() % top)
+        const np = e.t_realloc(got, next) >>> 0
+        if (!np || (np & 15) !== 0) throw new Error(`exchange realloc bad ptr=0x${np.toString(16)}`)
+        const u8 = new Uint8Array(memory.buffer)
+        const want = (got >>> 4) & 0xff
+        const kept = Math.min(old, next)
+        for (let j = 0; j < kept; j += 61) {
+          if (u8[np + j] !== want) throw new Error(`realloc ${old} to ${next} lost byte ${j}`)
+        }
+        take(np, next)
+        release(np)
+        e.t_free(np)
+      } else e.t_free(got)
+    }
+    parentPort.postMessage({ok: true})
+  } else if (mode === 'short') {
+    // A thread that leaves its cache full. `ends` returns it first, as the player's workers do.
+    const {ends} = params
+    for (let round = 0; round < 3; round++) {
+      const ptrs = []
+      for (let size = 8; size <= 8192; size += 24) for (let i = 0; i < 70; i++) ptrs.push(e.t_malloc(size) >>> 0)
+      for (const p of ptrs) e.t_free(p)
+    }
+    if (ends) e.pe_prepare_stopped()
+    parentPort.postMessage({ok: true})
+  } else if (mode === 'twice') {
+    const {ptr} = params
+    let trapped = false
+    try { e.t_free(ptr) } catch (error) { trapped = error instanceof WebAssembly.RuntimeError }
+    e.pe_prepare_stopped()
+    parentPort.postMessage({ok: true, trapped})
   }
   process.exit(0)
 }
@@ -641,6 +741,192 @@ test('4-thread cross-thread producer-consumer alloc -> verify -> realloc -> free
     assert.ok(peakMiB <= 32, `cross-thread stress peak memory bounded (got ${peakMiB.toFixed(2)} MiB)`)
   } finally {
     await Promise.allSettled(workers.map(w => w.terminate()))
+  }
+})
+
+/** Reads the heap block by block from `first`, the first one ever allocated, while nobody uses it. */
+function checkHeap(memory, first) {
+  const words = new Uint32Array(memory.buffer)
+  const seen = {blocks: 0, free: 0, cached: 0}
+  let before = 2 // PREV_USED of the block at hand, as the one before it says
+  for (let at = first - 8; at + 8 < memory.buffer.byteLength;) {
+    const tag = words[at >>> 2]
+    const size = (tag & ~15) >>> 0
+    if (!size) break // nothing was ever allocated from here on
+    const where = `block 0x${(at + 8).toString(16)} of ${size} bytes`
+    assert.equal(tag & 12, 0, where)
+    assert.equal(tag & 2, before, `${where} knows whether the one before it is in use`)
+    seen.blocks++
+    if (tag & 1) {
+      const mark = words[(at >>> 2) + 1]
+      assert.ok(mark === 1110589772 || mark === 0, `${where} is in use or cached`)
+      if (!mark) seen.cached += size
+    } else {
+      assert.equal(before, 2, `${where} is joined with the free one before it`)
+      assert.equal(words[(at + size - 4) >>> 2], size, `${where} has its size at the end`)
+      seen.free += size
+    }
+    before = (tag & 1) << 1
+    at += size
+  }
+  return seen
+}
+
+/** Runs one worker per entry of `jobs`, all from the same moment on, and returns their answers. */
+async function together(memory, e, jobs, mod = wasmO3Mod) {
+  const stacks = allocWorkerStacks(e, jobs.length)
+  const ctrl = new SharedArrayBuffer(16)
+  const barrier = new Int32Array(ctrl)
+  const workers = jobs.map(({mode, params}, i) =>
+    new Worker(new URL(import.meta.url), {workerData: {mod, memory, ...stacks[i], mode, ctrl, params}}))
+  try {
+    const answers = workers.map(w => new Promise((res, rej) => {
+      w.once('message', res)
+      w.once('error', rej)
+    }))
+    while (Atomics.load(barrier, 0) < jobs.length) {
+      Atomics.wait(barrier, 0, Atomics.load(barrier, 0), 10)
+    }
+    Atomics.store(barrier, 1, 1)
+    Atomics.notify(barrier, 1)
+    const results = await Promise.all(answers)
+    await Promise.allSettled(workers.map(w => w.terminate()))
+    for (const s of stacks) {
+      e.t_free(s.stack - 262144)
+      e.t_free(s.tls)
+    }
+    return results
+  } finally {
+    // After a failure a worker may be stopped inside the heap, so nothing is freed here.
+    await Promise.allSettled(workers.map(w => w.terminate()))
+  }
+}
+
+test('one thread allocates thousands of blocks at once and another frees them, in bounded memory', async () => {
+  const {memory, e} = instantiate()
+  const count = 3000
+  const tables = [0, 1, 2, 3].map(() => e.t_calloc(count, 4) >>> 0)
+  const doneBuf = new SharedArrayBuffer(16)
+  const params = {rounds: 300, count, tables, doneBuf}
+  const [made, freed] = await together(memory, e, [
+    {mode: 'bulk', params: {...params, produces: true}},
+    {mode: 'bulk', params: {...params, produces: false}},
+  ])
+  assert.ok(made.ok && freed.ok)
+  // At most four rounds of 2.3 MB are alive. 300 rounds are 700 MB.
+  const mib = Math.max(...made.pages, ...freed.pages) / 1048576
+  assert.ok(mib <= 24, `bulk hand-over keeps its memory bounded (got ${mib.toFixed(1)} MiB)`)
+})
+
+test('blocks of random sizes that wander between 6 threads are never handed out twice', async () => {
+  const {memory, e} = instantiate()
+  const first = e.blood_alloc(100000, 16) >>> 0
+  const boxBuf = new SharedArrayBuffer(700 * 4)
+  const ownBuf = new SharedArrayBuffer(256 * 65536) // a word for each 16 bytes of 256 MiB
+  const params = {iters: 40000, boxBuf, ownBuf, top: 90000}
+  const answers = await together(memory, e, Array.from({length: 6}, () => ({mode: 'exchange', params})))
+  assert.ok(answers.every(r => r.ok))
+  assert.ok(memory.buffer.byteLength <= 128 * 1048576, `got ${memory.buffer.byteLength / 1048576} MiB`)
+  for (const ptr of new Int32Array(boxBuf)) if (ptr) e.t_free(ptr)
+  const seen = checkHeap(memory, first)
+  assert.ok(seen.blocks > 1000 && seen.cached <= 48 * 1048576, JSON.stringify(seen))
+})
+
+test('what is too much for the caches goes back to the heap and is joined again', () => {
+  const {memory, e} = instantiate()
+  const ptrs = []
+  for (let i = 0; i < 200000; i++) ptrs.push(e.t_malloc(i & 1 ? 488 : 1000) >>> 0)
+  const full = memory.buffer.byteLength
+  assert.ok(full >= 140 * 1048576)
+  for (const p of ptrs) e.t_free(p)
+  // 145 MiB were freed. At most 32 MiB may lie on the shelves and 2 MiB in the thread's cache.
+  const large = []
+  for (let i = 0; i < 24; i++) large.push(e.t_malloc(4 * 1048576) >>> 0)
+  assert.ok(large.every(p => p))
+  assert.ok(memory.buffer.byteLength <= full + 4 * 1048576,
+    `96 MiB fit into what was freed (${full / 1048576} to ${memory.buffer.byteLength / 1048576} MiB)`)
+  for (const p of large) e.t_free(p)
+})
+
+test('memory settles when most of the blocks go and others come, again and again', () => {
+  const {memory, e} = instantiate()
+  const first = e.blood_alloc(100000, 16) >>> 0
+  let x = 12345
+  const random = n => {
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    return (x >>> 0) % n
+  }
+  // A quarter of the blocks survives each turn and splits what the others leave.
+  const live = []
+  const mib = []
+  let bytes = 0
+  for (let turn = 0; turn < 120; turn++) {
+    while (bytes < 30e6) {
+      const r = random(100)
+      const size = r < 60 ? 8 + random(120 + 100 * (turn % 5)) : r < 92 ? 100 + random(1400)
+        : r < 98 ? 2000 + random(14000) : 20000 + random(180000)
+      live.push([e.t_malloc(size) >>> 0, size])
+      bytes += size
+    }
+    let kept = 0
+    for (const block of live) {
+      if (random(100) < 25) live[kept++] = block
+      else {
+        e.t_free(block[0])
+        bytes -= block[1]
+      }
+    }
+    live.length = kept
+    mib.push(memory.buffer.byteLength / 1048576)
+  }
+  // 29 MiB of blocks, their headers and rounding, and the 34 MiB that caches and shelves may hold.
+  assert.ok(mib[119] <= 70, `memory stays bounded (got ${mib[119].toFixed(1)} MiB)`)
+  assert.ok(mib[119] - mib[60] <= 6, `memory settles (${mib[60].toFixed(1)} to ${mib[119].toFixed(1)} MiB)`)
+  for (const [ptr] of live) e.t_free(ptr)
+  e.pe_prepare_stopped()
+  const seen = checkHeap(memory, first)
+  assert.ok(seen.cached <= 33 * 1048576, `only the shelves keep blocks: ${JSON.stringify(seen)}`)
+})
+
+test('a second free traps wherever the block lies, and the heap stays open for the others', async () => {
+  for (const size of [8, 64, 488, 2000, 8192, 20000, 65536, 100000]) {
+    // In the thread's cache or the heap.
+    const own = instantiate()
+    const p = own.e.t_malloc(size) >>> 0
+    own.e.t_free(p)
+    assert.throws(() => own.e.t_free(p), WebAssembly.RuntimeError, `second free of ${size} bytes`)
+    assert.throws(() => own.e.t_realloc(p, size * 2), WebAssembly.RuntimeError, `realloc of ${size} freed bytes`)
+    const again = own.e.t_malloc(300000) >>> 0
+    assert.ok(again && own.e.t_malloc(size) >>> 0, 'a trap must not leave the heap locked')
+    own.e.t_free(again)
+  }
+  // On a shelf, freed again by another thread.
+  const {memory, e} = instantiate()
+  const ptrs = Array.from({length: 500}, () => e.t_malloc(488) >>> 0)
+  for (const p of ptrs) e.t_free(p)
+  const [answer] = await together(memory, e, [{mode: 'twice', params: {ptr: ptrs[0]}}])
+  assert.equal(answer.trapped, true)
+  const seen = new Set()
+  for (let i = 0; i < 1000; i++) seen.add(e.t_malloc(488) >>> 0)
+  assert.equal(seen.size, 1000)
+})
+
+test('a thread that ends returns its cache, and one that is stopped loses no more than its cache', async () => {
+  for (const [ends, grown] of [[true, 1], [false, 2.2]]) {
+    const {memory, e} = instantiate()
+    const sizes = []
+    for (let i = 0; i < 14; i++) {
+      const [answer] = await together(memory, e, [{mode: 'short', params: {ends}}])
+      assert.ok(answer.ok)
+      sizes.push(memory.buffer.byteLength / 1048576)
+    }
+    const each = (sizes[13] - sizes[3]) / 10
+    assert.ok(each <= (ends ? 0.1 : grown), `each thread left ${each.toFixed(2)} MiB behind (${sizes.map(m => m.toFixed(1))})`)
+    const p = e.t_malloc(488) >>> 0
+    assert.ok(p)
+    e.t_free(p)
   }
 })
 

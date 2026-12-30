@@ -392,6 +392,8 @@ function pe_worker_queue(queue, consume) {
     }
   } finally {
     Atomics.store(cpu, queue.ready, 0)
+    // Returns the free memory that this worker has cached.
+    e.pe_prepare_stopped()
   }
 }
 

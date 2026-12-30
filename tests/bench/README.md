@@ -34,6 +34,9 @@ python3 -B tests/bench/suites/audio.py --only venom --quick --out target/bench-a
 # 7. Run opt-in Frame-Budget & GPU Upload Attribution guardrails (24,265-entity / 1,000-moving-unit city)
 python3 -B tests/bench/run.py --guards --only venom --quick --out target/bench-frame-budget
 python3 -B tests/bench/run.py --subsystems frame_budget --only venom --quick --out target/bench-frame-budget
+
+# 8. Time the memory allocator of the threaded browser player against an earlier revision
+./scripts/with-env node tests/bench/wasm-allocator.mjs --against HEAD~1
 ```
 
 > **Note on Node.js & Playwright:** `tests/bench/common.py` automatically discovers Node.js, Playwright (`NODE_LIB`), and Chromium (`CHROMIUM`) using the same paths as `scripts/with-env`, so commands work both directly and via `./scripts/with-env python3 -B tests/bench/run.py ...`.

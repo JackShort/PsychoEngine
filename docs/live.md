@@ -25,6 +25,8 @@ Source builds can overlap gameplay and geometry decoding with rendering on machi
 
 Use the pinned Venom compiler from `scripts/get-venom.sh`, Python 3, Node.js, Clang and `wasm-ld`. The standard player has no host imports. The threaded player imports one shared WebAssembly memory. The loader reserves a separate stack for each worker. Idle draw workers can help the simulation update pose clocks and particle trails. GPU submission stays on the player worker.
 
+Each thread keeps the free memory blocks of up to 8 KiB that it used last, at most 2 MiB. What it has too much of goes to shelves that all threads share, at most 32 MiB, and only the rest goes back to the heap, which one thread at a time can use. So blocks that the simulation allocates and the cleanup worker frees go round without waiting. The head of [`scripts/wasm_threads.ll`](../scripts/wasm_threads.ll) describes this, and `scripts/with-env node tests/bench/wasm-allocator.mjs --against <revision>` compares its speed with an earlier version.
+
 - Run `PE_WEB_THREADS=1 scripts/wasm.sh web` to build the stock player into `target/client-threaded`.
 - For custom games run `PE_WEB_THREADS=1 pe build --custom "$PROJECT" --target web --compile --release --output "$OUT"`. Set `PE_WEB_CLIENT` to the absolute `build.threadedClient` directory in the result.
 - Pass `PE_WEB_THREADS=1` and any client override to the engine process that plans and seals the game. Serve the local export with `PE_WEB_THREADS=1 pe serve "$EXPORTED_DIR"`.

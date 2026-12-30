@@ -1,30 +1,57 @@
-; The freestanding Venom runtime has one linear-memory heap. Keep its slow-path
-; coalescing heap behind @pe_heap_gate, and front all small allocations
-; (<= 8 KiB, align <= 16) with cache-line-aligned per-size-class bins using
-; non-blocking trylocks (atomicrmw xchg acquire / store release).
+; The freestanding Venom runtime has one linear-memory heap, which joins free neighbours.
+; Only one thread at a time can use it: @pe_heap_gate. Everything below is there so that
+; few calls need it. A block takes one of three ways:
 ;
-; Hot small size classes (k = 0..127, block sizes 16..2048 B, usable 8..2040 B)
-; are 4-way sharded by (@pe_lane & 3) in shard-major order (slot = (shard << 7) | k,
-; slots 0..511) so peer shards for the same size class sit 8 KiB apart — zero false
-; sharing on both 64-byte x86 and 128-byte ARM64/Apple Silicon cache lines — while
-; misses steal non-blockingly from peer shards (supporting cross-thread
-; producer/consumer flows such as sim -> render -> discard with zero TLS leaks).
-; Medium classes (k = 128..512, block sizes 2064..8208 B, usable 2056..8200 B)
-; use slots 512..896 (1 shard each).
+;   1. The thread's own cache, @pe_cache, for requests up to 8 KiB. No atomics. Each size
+;      class has a list in use and a spare list, which is either full or empty. A full list
+;      is a batch: 32 blocks up to 496 bytes, and half as many for every doubling above
+;      that, so 8 to 16 KiB from 256 bytes on.
+;   2. The shelves, @pe_shelves, which all threads share. A thread with two full lists puts
+;      one there and a thread with none takes one, each with one compare-and-swap however
+;      many blocks it holds. So blocks that one thread allocates and another frees go round
+;      without the heap.
+;   3. The heap. When a shelf is empty, one turn at the gate brings up to a batch, and what is
+;      too much on the shelves goes back one batch per turn.
 ;
-; Total cached physical bytes across all 897 bins are bounded strictly below
-; 16 MiB:
-;   512 hot slots (16..2048 B)    * 16,384 B (16 KiB) = 8.00 MiB (64 KiB / class)
-;   385 medium slots (2064..8208) * 16,416 B (~16 KiB)= 6.03 MiB
-;   Worst-case total                                  = 14.03 MiB < 16 MiB.
+; Requests above 8 KiB and up to 64 KiB have no cache in the thread. They look on the shelf,
+; where a batch is one block for them, and then in the heap. A freed one goes to the shelf
+; while that has fewer than 4 of its class or the heap is busy, and otherwise to the heap, so
+; that it is joined and lists can grow where they lie. Everything larger always goes to the
+; heap.
+;
+; Size classes are the bins of the heap: steps of 16 bytes up to 512 and 16 steps for every
+; doubling above. So a block is at most 1/16 larger than needed. A freed block goes to the
+; class at or below its size.
+;
+; Shelves need no lock. The top of one is a single i64, and a thread that is interrupted in
+; the middle keeps nobody waiting:
+;   bits 0..27   address of the first block of the top batch, divided by 16
+;   bits 28..39  number of batches
+;   bits 40..63  changes with every batch put there, so a swap that is late fails
+; A free block holds the next one in its first word. The first block of a batch on a shelf
+; holds the next batch in its second word. The smallest block has 8 usable bytes.
+;
+; Memory that is free but not in the heap:
+;   shelves       at most 32 MiB in all, counted at the size of the classes (a block can be up
+;                 to 1/16 larger), and while a thread puts a batch there, that one more.
+;                 Above it the class that holds the most gives a batch back. So what a
+;                 finished phase left behind makes room for the present one.
+;   per thread    at most 2 batches of each of 97 classes, 2.0 MiB together, however long the
+;                 thread is idle.
+; @pe_prepare_stopped returns what the calling thread has cached. A thread that is ended from
+; outside takes its cache with it: at most those 2.0 MiB stay unused, and nobody waits for
+; them. An allocation that finds no memory empties the shelves and tries again.
 ;
 ; Header layout at %hdr = %p - 8 (shared with Venom's #11388 8B-header wasm32 runtime):
 ;   [%hdr + 0] = btag (sz | flags: bit0=USED, bit1=PREV_USED, bits2..3=0)
 ;                (neighbor PREV_USED updates are atomized by wasm_threads.py)
-;   [%hdr + 4] = live magic (1110589772 when live; 0 when cached in bin or freed)
-%PeBin = type { i32, ptr, i32, [52 x i8] }
+;   [%hdr + 4] = live magic (1110589772 when live; 0 when cached, on a shelf or freed)
+; For the heap a cached block is in use, so it is never joined with a neighbour.
+%PeCache = type { ptr, i32, ptr, i32 } ; list in use, room left in it, spare list, unused
 @pe_heap_gate = private global i32 0, align 128
-@pe_bins = private global [897 x %PeBin] zeroinitializer, align 128
+@pe_shelves = private global [146 x [16 x i64]] zeroinitializer, align 128
+@pe_shelf_bytes = private global i32 0, align 128
+@pe_cache = private thread_local global [98 x %PeCache] zeroinitializer, align 16
 @pe_cpu = private global [192 x i32] zeroinitializer, align 128
 @pe_lane = private thread_local global i32 0, align 4
 @pe_inside = private thread_local global i32 0, align 4
@@ -43,6 +70,8 @@ declare i32 @llvm.wasm.memory.atomic.wait32(ptr, i32, i64)
 declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32)
 declare i32 @llvm.wasm.anytrue.v16i8(<16 x i8>) nounwind readnone
 
+; A turn in the heap takes up to about a microsecond, and parking a thread takes longer. So a
+; thread looks for about as long before it parks.
 define private void @pe_acquire() nounwind {
 entry:
   %fast = cmpxchg ptr @pe_heap_gate, i32 0, i32 1 acquire monotonic
@@ -59,7 +88,7 @@ retry_fast:
   br i1 %rgot, label %done, label %spin_next
 spin_next:
   %ntries = add nuw i32 %tries, 1
-  %more = icmp ult i32 %ntries, 16
+  %more = icmp ult i32 %ntries, 400
   br i1 %more, label %spin, label %slow
 slow:
   %held = atomicrmw xchg ptr @pe_heap_gate, i32 2 acquire
@@ -70,6 +99,13 @@ park:
   br label %slow
 done:
   ret void
+}
+
+; True when nobody is in the heap. Never waits.
+define private i1 @pe_try_acquire() nounwind {
+  %pair = cmpxchg ptr @pe_heap_gate, i32 0, i32 1 acquire monotonic
+  %got = extractvalue { i32, i1 } %pair, 1
+  ret i1 %got
 }
 
 define private void @pe_unlock() nounwind {
@@ -84,12 +120,55 @@ done:
   ret void
 }
 
-; Lock-free validation of a live binned heap pointer under the 8-byte header
-; layout (%hdr = %p - 8). Neighbor PREV_USED updates on [%hdr + 0] are atomized
-; by wasm_threads.py, so `load atomic i32 monotonic` is race-free; size bits
-; and USED/flag bits are immutable while live. Returns tag = sz >> 4 (1..513)
-; for binned blocks (usable = (tag << 4) - 8), or 0 otherwise.
-define private i32 @pe_read_bin_tag(ptr %p) nounwind {
+; The class at or below a block of %bytes: bytes / 16 up to 511, then 16 classes for every
+; doubling. The same number as @__blood_wasm_bin.
+define private i32 @pe_class(i32 %bytes) nounwind readnone alwaysinline {
+  %wide = or i32 %bytes, 256
+  %zeros = call i32 @llvm.ctlz.i32(i32 %wide, i1 true)
+  %shift = sub nuw i32 27, %zeros
+  %step = lshr i32 %bytes, %shift
+  %octave = sub nuw i32 23, %zeros
+  %base = shl nuw i32 %octave, 4
+  %k = add nuw i32 %base, %step
+  ret i32 %k
+}
+
+; Bytes of a block of class %k, its header included.
+define private i32 @pe_class_bytes(i32 %k) nounwind readnone {
+  %octave = lshr i32 %k, 4
+  %low = and i32 %k, 15
+  %steps = or i32 %low, 16
+  %shift = add nuw i32 %octave, 3
+  %big = shl nuw i32 %steps, %shift
+  %small = shl nuw i32 %k, 4
+  %is_small = icmp ult i32 %k, 16
+  %bytes = select i1 %is_small, i32 %small, i32 %big
+  ret i32 %bytes
+}
+
+; Blocks in a batch of class %k: 32 up to 496 bytes, then half for every doubling, at least 1.
+define private i32 @pe_batch_blocks(i32 %k) nounwind readnone {
+  %octave = lshr i32 %k, 4
+  %first = call i32 @llvm.umax.i32(i32 %octave, i32 1)
+  %halvings = sub nuw i32 %first, 1
+  %blocks = lshr i32 32, %halvings
+  %some = call i32 @llvm.umax.i32(i32 %blocks, i32 1)
+  ret i32 %some
+}
+
+define private i32 @pe_batch_bytes(i32 %k) nounwind readnone {
+  %blocks = call i32 @pe_batch_blocks(i32 %k)
+  %each = call i32 @pe_class_bytes(i32 %k)
+  %bytes = mul nuw i32 %blocks, %each
+  ret i32 %bytes
+}
+
+; Lock-free validation of a live heap pointer under the 8-byte header layout
+; (%hdr = %p - 8). Neighbor PREV_USED updates on [%hdr + 0] are atomized by
+; wasm_threads.py, so `load atomic i32 monotonic` is race-free; size bits and
+; USED/flag bits are immutable while live. Returns the bytes of the block with its
+; header, or 0 for anything that is not a live block. The heap decides about those.
+define private i32 @pe_block_bytes(ptr %p) nounwind {
 entry:
   %ua = ptrtoint ptr %p to i32
   %mis = and i32 %ua, 15
@@ -117,90 +196,659 @@ chk_tag:
   %fl = and i32 %btag, 13
   %ok_fl = icmp eq i32 %fl, 1
   %sz = and i32 %btag, -16
-  %tag = lshr i32 %sz, 4
-  %nz = icmp ne i32 %tag, 0
-  %le513 = icmp ule i32 %tag, 513
-  %ok0 = and i1 %ok_fl, %nz
-  %ok1 = and i1 %ok0, %le513
-  br i1 %ok1, label %good, label %none
-good:
-  ret i32 %tag
+  %bytes = select i1 %ok_fl, i32 %sz, i32 0
+  ret i32 %bytes
 none:
   ret i32 0
 }
 
-define private ptr @pe_slot_take(i32 %slot, i32 %blk_sz) nounwind alwaysinline {
+; Puts a batch on the shelf of class %k. False when the count of the shelf is full.
+define private i1 @pe_shelf_put(i32 %k, ptr %batch) nounwind noinline {
 entry:
-  %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
-  %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
-  %busy = icmp ne i32 %was, 0
-  br i1 %busy, label %miss, label %locked
-locked:
-  %head_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 1
-  %p = load ptr, ptr %head_p, align 4
-  %empty = icmp eq ptr %p, null
-  br i1 %empty, label %unlock_miss, label %pop
-pop:
-  %next = load ptr, ptr %p, align 4
-  store ptr %next, ptr %head_p, align 4
-  %bytes_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 2
-  %cur = load i32, ptr %bytes_p, align 4
-  %rem = sub i32 %cur, %blk_sz
-  store i32 %rem, ptr %bytes_p, align 4
-  store atomic i32 0, ptr %bin release, align 4
-  %mag_p = getelementptr i8, ptr %p, i32 -4
-  store i32 1110589772, ptr %mag_p, align 4
-  ret ptr %p
-unlock_miss:
-  store atomic i32 0, ptr %bin release, align 4
-  br label %miss
-miss:
-  ret ptr null
-}
-
-define private i1 @pe_slot_put(i32 %slot, i32 %blk_sz, i32 %limit, ptr %p) nounwind alwaysinline {
-entry:
-  %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
-  %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
-  %busy = icmp ne i32 %was, 0
-  br i1 %busy, label %fallback, label %locked
-locked:
-  %bytes_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 2
-  %cur = load i32, ptr %bytes_p, align 4
-  %next_bytes = add nuw i32 %cur, %blk_sz
-  %over = icmp ugt i32 %next_bytes, %limit
-  br i1 %over, label %unlock_fallback, label %push
-push:
-  %mag_p = getelementptr i8, ptr %p, i32 -4
-  store i32 0, ptr %mag_p, align 4
-  %head_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 1
-  %old = load ptr, ptr %head_p, align 4
-  store ptr %old, ptr %p, align 4
-  store ptr %p, ptr %head_p, align 4
-  store i32 %next_bytes, ptr %bytes_p, align 4
-  store atomic i32 0, ptr %bin release, align 4
+  %shelf = getelementptr inbounds [146 x [16 x i64]], ptr @pe_shelves, i32 0, i32 %k
+  %below_p = getelementptr inbounds i8, ptr %batch, i32 4
+  %addr = ptrtoint ptr %batch to i32
+  %unit = lshr exact i32 %addr, 4
+  %unit64 = zext i32 %unit to i64
+  %first = load atomic i64, ptr %shelf monotonic, align 8
+  br label %try
+try:
+  %top = phi i64 [ %first, %entry ], [ %seen, %link ]
+  %count = and i64 %top, 1099243192320
+  %full = icmp eq i64 %count, 1099243192320
+  br i1 %full, label %no, label %link
+link:
+  %top32 = trunc i64 %top to i32
+  %below = shl i32 %top32, 4
+  store atomic i32 %below, ptr %below_p monotonic, align 4
+  %rest = and i64 %top, -268435456
+  %more = add i64 %rest, 1099780063232
+  %new = or i64 %more, %unit64
+  %swap = cmpxchg ptr %shelf, i64 %top, i64 %new release monotonic, align 8
+  %seen = extractvalue { i64, i1 } %swap, 0
+  %ok = extractvalue { i64, i1 } %swap, 1
+  br i1 %ok, label %yes, label %try
+yes:
+  %bytes = call i32 @pe_batch_bytes(i32 %k)
+  %was = atomicrmw add ptr @pe_shelf_bytes, i32 %bytes monotonic
   ret i1 true
-unlock_fallback:
-  store atomic i32 0, ptr %bin release, align 4
-  br label %fallback
-fallback:
+no:
   ret i1 false
 }
 
+; Takes a batch from the shelf of class %k, or null. Another thread may take the same batch
+; first and write to it, so %below can be anything. Then the swap fails.
+define private ptr @pe_shelf_take(i32 %k) nounwind noinline {
+entry:
+  %shelf = getelementptr inbounds [146 x [16 x i64]], ptr @pe_shelves, i32 0, i32 %k
+  %first = load atomic i64, ptr %shelf acquire, align 8
+  br label %try
+try:
+  %top = phi i64 [ %first, %entry ], [ %seen, %swap_it ]
+  %top32 = trunc i64 %top to i32
+  %addr = shl i32 %top32, 4
+  %batch = inttoptr i32 %addr to ptr
+  %empty = icmp eq i32 %addr, 0
+  br i1 %empty, label %none, label %swap_it
+swap_it:
+  %below_p = getelementptr inbounds i8, ptr %batch, i32 4
+  %below = load atomic i32, ptr %below_p monotonic, align 4
+  %unit = lshr i32 %below, 4
+  %unit64 = zext i32 %unit to i64
+  %rest = and i64 %top, -268435456
+  %less = sub i64 %rest, 268435456
+  %new = or i64 %less, %unit64
+  %swap = cmpxchg ptr %shelf, i64 %top, i64 %new acquire acquire, align 8
+  %seen = extractvalue { i64, i1 } %swap, 0
+  %ok = extractvalue { i64, i1 } %swap, 1
+  br i1 %ok, label %got, label %try
+got:
+  %bytes = call i32 @pe_batch_bytes(i32 %k)
+  %was = atomicrmw sub ptr @pe_shelf_bytes, i32 %bytes monotonic
+  ret ptr %batch
+none:
+  ret ptr null
+}
+
+; Gives a list of free blocks back to the heap in one turn at the gate.
+define private void @pe_give_back(ptr %list) nounwind cold noinline {
+entry:
+  %none = icmp eq ptr %list, null
+  br i1 %none, label %done, label %open
+open:
+  call void @pe_acquire()
+  br label %each
+each:
+  %p = phi ptr [ %list, %open ], [ %next, %each ]
+  %next = load ptr, ptr %p, align 4
+  %mag_p = getelementptr i8, ptr %p, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  call void @pe_unlocked___blood_wasm_free(ptr %p)
+  %last = icmp eq ptr %next, null
+  br i1 %last, label %close, label %each
+close:
+  call void @pe_unlock()
+  br label %done
+done:
+  ret void
+}
+
+; Takes batches from the class that holds the most, until all shelves together hold at most
+; %limit bytes.
+define private void @pe_trim(i32 %limit) nounwind cold noinline {
+entry:
+  br label %again
+again:
+  %held = load atomic i32, ptr @pe_shelf_bytes monotonic, align 4
+  %over = icmp sgt i32 %held, %limit
+  br i1 %over, label %look, label %done
+look:
+  %k = phi i32 [ 1, %again ], [ %next_k, %look ]
+  %most = phi i32 [ 0, %again ], [ %most2, %look ]
+  %best = phi i32 [ 0, %again ], [ %best2, %look ]
+  %shelf = getelementptr inbounds [146 x [16 x i64]], ptr @pe_shelves, i32 0, i32 %k
+  %top = load atomic i64, ptr %shelf monotonic, align 8
+  %high = lshr i64 %top, 28
+  %high32 = trunc i64 %high to i32
+  %count = and i32 %high32, 4095
+  %each = call i32 @pe_batch_bytes(i32 %k)
+  %bytes = mul nuw i32 %count, %each
+  %larger = icmp ugt i32 %bytes, %most
+  %most2 = select i1 %larger, i32 %bytes, i32 %most
+  %best2 = select i1 %larger, i32 %k, i32 %best
+  %next_k = add nuw i32 %k, 1
+  %more = icmp ult i32 %next_k, 146
+  br i1 %more, label %look, label %chosen
+chosen:
+  %nothing = icmp eq i32 %best2, 0
+  br i1 %nothing, label %done, label %take
+take:
+  %batch = call ptr @pe_shelf_take(i32 %best2)
+  call void @pe_give_back(ptr %batch)
+  br label %again
+done:
+  ret void
+}
+
+; A batch that its thread has no room for.
+define private void @pe_batch_put(i32 %k, ptr %batch) nounwind noinline {
+entry:
+  %kept = call i1 @pe_shelf_put(i32 %k, ptr %batch)
+  br i1 %kept, label %check, label %back
+check:
+  %held = load atomic i32, ptr @pe_shelf_bytes monotonic, align 4
+  %over = icmp sgt i32 %held, 33554432
+  br i1 %over, label %trim, label %done
+trim:
+  tail call void @pe_trim(i32 33554432)
+  ret void
+back:
+  tail call void @pe_give_back(ptr %batch)
+  ret void
+done:
+  ret void
+}
+
+; A block straight from the heap. When there is no memory left, what lies on the shelves goes
+; back first.
 define private ptr @pe_alloc_slow(i32 %size, i32 %align) nounwind cold noinline {
 entry:
   call void @pe_acquire()
   %res = call ptr @pe_unlocked___blood_wasm_alloc(i32 %size, i32 %align)
   call void @pe_unlock()
+  %held = load atomic i32, ptr @pe_shelf_bytes monotonic, align 4
+  %got = icmp ne ptr %res, null
+  %bare = icmp slt i32 %held, 1
+  %settled = or i1 %got, %bare
+  br i1 %settled, label %done, label %again
+again:
+  call void @pe_trim(i32 0)
+  call void @pe_acquire()
+  %second = call ptr @pe_unlocked___blood_wasm_alloc(i32 %size, i32 %align)
+  call void @pe_unlock()
+  ret ptr %second
+done:
   ret ptr %res
 }
 
+; Everything that is not a live block of a class ends here. The trap comes after the gate is
+; open again, so the other threads can go on and report it.
 define private void @pe_free_slow(ptr %p) nounwind cold noinline {
 entry:
   call void @pe_acquire()
+  %blk = call i32 @__blood_wasm_blk_of(ptr %p)
+  %live = icmp ne i32 %blk, 0
+  br i1 %live, label %free, label %bad
+free:
   call void @pe_unlocked___blood_wasm_free(ptr %p)
   call void @pe_unlock()
   ret void
+bad:
+  call void @pe_unlock()
+  call void @__blood_trap_double_free(ptr @.rt_site)
+  unreachable
+}
+
+; Fills the empty list of class %k from the heap and returns one of the blocks as live. Under
+; the gate it only takes runs: as many blocks as are missing, or as fit into the smallest free
+; piece that has room for one. Using the small pieces up first keeps the heap from growing
+; while it has holes. The runs are cut up after the gate is open again: nobody looks at the
+; size of a neighbour in use, and its PREV_USED bit is only changed by atomics. After 16 runs
+; the list stays shorter, so that nobody has to wait long.
+define private ptr @pe_refill_heap(i32 %k, ptr %cache) nounwind cold noinline {
+entry:
+  %blocks = call i32 @pe_batch_blocks(i32 %k)
+  %each = call i32 @pe_class_bytes(i32 %k)
+  call void @pe_acquire()
+  br label %look
+look:
+  %n = phi i32 [ 0, %entry ], [ %n2, %keep ]
+  %runs = phi ptr [ null, %entry ], [ %run, %keep ]
+  %turn = phi i32 [ 0, %entry ], [ %turn1, %keep ]
+  %need = sub nuw i32 %blocks, %n
+  %full = icmp eq i32 %need, 0
+  %long = icmp eq i32 %turn, 16
+  %stop = or i1 %full, %long
+  br i1 %stop, label %leave, label %search
+search:
+  %bin = call i32 @__blood_wasm_find_bin(i32 %k, i32 -1)
+  %no_hole = icmp eq i32 %bin, -1
+  br i1 %no_hole, label %want, label %hole
+hole:
+  %slot = getelementptr inbounds [400 x i32], ptr @__blood_wasm_bins, i32 0, i32 %bin
+  %blk = load i32, ptr %slot, align 4
+  %bp = inttoptr i32 %blk to ptr
+  %btag = load i32, ptr %bp, align 4
+  %bsz = and i32 %btag, -16
+  %room_for = udiv i32 %bsz, %each
+  %fit = call i32 @llvm.umin.i32(i32 %need, i32 %room_for)
+  br label %want
+want:
+  %m = phi i32 [ %need, %search ], [ %fit, %hole ]
+  %bytes = mul nuw i32 %m, %each
+  %usable = sub nuw i32 %bytes, 8
+  %run = call ptr @pe_unlocked___blood_wasm_alloc(i32 %usable, i32 16)
+  %out = icmp eq ptr %run, null
+  br i1 %out, label %leave, label %keep
+keep:
+  %run_m = getelementptr inbounds i8, ptr %run, i32 4
+  store ptr %runs, ptr %run, align 4
+  store i32 %m, ptr %run_m, align 4
+  %n2 = add nuw i32 %n, %m
+  %turn1 = add nuw i32 %turn, 1
+  br label %look
+leave:
+  call void @pe_unlock()
+  %nothing = icmp eq ptr %runs, null
+  br i1 %nothing, label %single, label %each_run
+each_run:
+  %r = phi ptr [ %runs, %leave ], [ %r_next, %cut_first ]
+  %list0 = phi ptr [ null, %leave ], [ %cp, %cut_first ]
+  %r_next = load ptr, ptr %r, align 4
+  %r_m_p = getelementptr inbounds i8, ptr %r, i32 4
+  %r_m = load i32, ptr %r_m_p, align 4
+  br label %cut
+cut:
+  %left = phi i32 [ %r_m, %each_run ], [ %left1, %cut_one ]
+  %list = phi ptr [ %list0, %each_run ], [ %cp, %cut_one ]
+  %left1 = sub nuw i32 %left, 1
+  %off = mul nuw i32 %left1, %each
+  %cp = getelementptr inbounds i8, ptr %r, i32 %off
+  %ch = getelementptr inbounds i8, ptr %cp, i32 -8
+  %cmag = getelementptr inbounds i8, ptr %cp, i32 -4
+  store i32 0, ptr %cmag, align 4
+  store ptr %list, ptr %cp, align 4
+  %is_first = icmp eq i32 %left1, 0
+  br i1 %is_first, label %cut_first, label %cut_one
+cut_one:
+  %ctag = or i32 %each, 3
+  store i32 %ctag, ptr %ch, align 4
+  br label %cut
+cut_first:
+  %behind_m = sub nuw i32 %r_m, 1
+  %behind = mul nuw i32 %behind_m, %each
+  %first_was = atomicrmw sub ptr %ch, i32 %behind monotonic, align 4
+  %more = icmp ne ptr %r_next, null
+  br i1 %more, label %each_run, label %fill
+fill:
+  %rest = load ptr, ptr %cp, align 4
+  store ptr %rest, ptr %cache, align 4
+  %gap = sub nuw i32 %blocks, %n
+  %room = add nuw i32 %gap, 1
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  store i32 %room, ptr %room_p, align 4
+  store i32 1110589772, ptr %cmag, align 4
+  ret ptr %cp
+single:
+  %one_usable = sub nuw i32 %each, 8
+  %one = tail call ptr @pe_alloc_slow(i32 %one_usable, i32 16)
+  ret ptr %one
+}
+
+; The list in use is empty: go on with the spare one, a batch from the shelf or the heap.
+define private ptr @pe_refill(i32 %k, ptr %cache) nounwind noinline {
+entry:
+  %spare_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 2
+  %spare = load ptr, ptr %spare_p, align 4
+  %has = icmp ne ptr %spare, null
+  br i1 %has, label %use_spare, label %shelf
+use_spare:
+  store ptr null, ptr %spare_p, align 4
+  br label %open
+shelf:
+  %batch = call ptr @pe_shelf_take(i32 %k)
+  %got = icmp ne ptr %batch, null
+  br i1 %got, label %open, label %heap
+open:
+  %p = phi ptr [ %spare, %use_spare ], [ %batch, %shelf ]
+  %rest = load ptr, ptr %p, align 4
+  store ptr %rest, ptr %cache, align 4
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  store i32 1, ptr %room_p, align 4
+  %mag_p = getelementptr inbounds i8, ptr %p, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  ret ptr %p
+heap:
+  %res = tail call ptr @pe_refill_heap(i32 %k, ptr %cache)
+  ret ptr %res
+}
+
+; The list in use has no room, or this is the first block of its class in this thread. A full
+; list becomes the spare one, and the spare one goes to the shelf.
+define private void @pe_spill(i32 %k, ptr %cache, ptr %p) nounwind noinline {
+entry:
+  %blocks = call i32 @pe_batch_blocks(i32 %k)
+  %full = load ptr, ptr %cache, align 4
+  %room = sub nuw i32 %blocks, 1
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  store ptr null, ptr %p, align 4
+  store ptr %p, ptr %cache, align 4
+  store i32 %room, ptr %room_p, align 4
+  %first = icmp eq ptr %full, null
+  br i1 %first, label %done, label %swap
+swap:
+  %spare_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 2
+  %spare = load ptr, ptr %spare_p, align 4
+  store ptr %full, ptr %spare_p, align 4
+  %had = icmp ne ptr %spare, null
+  br i1 %had, label %hand_over, label %done
+hand_over:
+  tail call void @pe_batch_put(i32 %k, ptr %spare)
+  ret void
+done:
+  ret void
+}
+
+; Returns everything that the calling thread has cached. The lists start afresh afterwards.
+define private void @pe_cache_empty() nounwind {
+entry:
+  br label %each
+each:
+  %k = phi i32 [ 1, %entry ], [ %next_k, %next ]
+  %cache = getelementptr inbounds [98 x %PeCache], ptr @pe_cache, i32 0, i32 %k
+  %spare_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 2
+  %spare = load ptr, ptr %spare_p, align 4
+  %list = load ptr, ptr %cache, align 4
+  store %PeCache zeroinitializer, ptr %cache, align 4
+  %has = icmp ne ptr %spare, null
+  br i1 %has, label %whole, label %loose
+whole:
+  call void @pe_batch_put(i32 %k, ptr %spare)
+  br label %loose
+loose:
+  call void @pe_give_back(ptr %list)
+  br label %next
+next:
+  %next_k = add nuw i32 %k, 1
+  %more = icmp ult i32 %next_k, 98
+  br i1 %more, label %each, label %done
+done:
+  ret void
+}
+
+; Blocks above 8 KiB and up to 64 KiB of class %k. The first 4 go to the shelf, for the next
+; requests. The heap gets the others when nobody else is in it, so that it can join them and
+; lists can grow where they lie. While it is busy they go to the shelf too.
+define private void @pe_free_large(i32 %k, ptr %p) nounwind noinline {
+entry:
+  %shelf_p = getelementptr inbounds [146 x [16 x i64]], ptr @pe_shelves, i32 0, i32 %k
+  %top = load atomic i64, ptr %shelf_p monotonic, align 8
+  %count = and i64 %top, 1099243192320
+  %few = icmp ult i64 %count, 1073741824
+  br i1 %few, label %shelf, label %many
+many:
+  %mine = call i1 @pe_try_acquire()
+  br i1 %mine, label %heap, label %shelf
+heap:
+  call void @pe_unlocked___blood_wasm_free(ptr %p)
+  call void @pe_unlock()
+  ret void
+shelf:
+  %mag_p = getelementptr inbounds i8, ptr %p, i32 -4
+  store i32 0, ptr %mag_p, align 4
+  store ptr null, ptr %p, align 4
+  tail call void @pe_batch_put(i32 %k, ptr %p)
+  ret void
+}
+
+define private ptr @pe_alloc_large(i32 %k) nounwind noinline {
+entry:
+  %p = call ptr @pe_shelf_take(i32 %k)
+  %got = icmp ne ptr %p, null
+  br i1 %got, label %live, label %heap
+live:
+  %mag_p = getelementptr inbounds i8, ptr %p, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  ret ptr %p
+heap:
+  %each = call i32 @pe_class_bytes(i32 %k)
+  %usable = sub nuw i32 %each, 8
+  %res = tail call ptr @pe_alloc_slow(i32 %usable, i32 16)
+  ret ptr %res
+}
+
+; Alignments above 16. A block of the class serves when it happens to lie right, and the one
+; that such a request had before is the likeliest: it was freed into the same lists. Without
+; this look every such request would add a block of the heap to them.
+define private ptr @pe_alloc_aligned(i32 %size, i32 %align) nounwind cold noinline {
+entry:
+  %al_m1 = sub i32 %align, 1
+  %al_and = and i32 %align, %al_m1
+  %al_p2 = icmp eq i32 %al_and, 0
+  %al_some = icmp ult i32 %al_m1, 4096
+  %sz_ok = icmp ule i32 %size, 65536
+  %ok0 = and i1 %al_p2, %al_some
+  %ok1 = and i1 %ok0, %sz_ok
+  br i1 %ok1, label %classed, label %slow
+classed:
+  %over = add nuw i32 %size, 7
+  %below = call i32 @pe_class(i32 %over)
+  %k = add nuw i32 %below, 1
+  %each = call i32 @pe_class_bytes(i32 %k)
+  %usable = sub nuw i32 %each, 8
+  %cached = icmp ult i32 %k, 98
+  br i1 %cached, label %look, label %large
+look:
+  %cache = getelementptr inbounds [98 x %PeCache], ptr @pe_cache, i32 0, i32 %k
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  %list = load ptr, ptr %cache, align 4
+  %empty = icmp eq ptr %list, null
+  br i1 %empty, label %fetch, label %scan
+fetch:
+  %spare_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 2
+  %spare = load ptr, ptr %spare_p, align 4
+  store ptr null, ptr %spare_p, align 4
+  %has = icmp ne ptr %spare, null
+  br i1 %has, label %open, label %shelf
+shelf:
+  %batch = call ptr @pe_shelf_take(i32 %k)
+  %got = icmp ne ptr %batch, null
+  br i1 %got, label %open, label %heap
+open:
+  %full = phi ptr [ %spare, %fetch ], [ %batch, %shelf ]
+  store ptr %full, ptr %cache, align 4
+  store i32 0, ptr %room_p, align 4
+  br label %scan
+scan:
+  %p = phi ptr [ %list, %look ], [ %full, %open ], [ %next, %on ]
+  %link = phi ptr [ %cache, %look ], [ %cache, %open ], [ %p, %on ]
+  %next = load ptr, ptr %p, align 4
+  %ua = ptrtoint ptr %p to i32
+  %off = and i32 %ua, %al_m1
+  %right = icmp eq i32 %off, 0
+  br i1 %right, label %take, label %on
+on:
+  %end = icmp eq ptr %next, null
+  br i1 %end, label %heap, label %scan
+take:
+  store ptr %next, ptr %link, align 4
+  %room = load i32, ptr %room_p, align 4
+  %room1 = add nuw i32 %room, 1
+  store i32 %room1, ptr %room_p, align 4
+  br label %live
+large:
+  %one = call ptr @pe_shelf_take(i32 %k)
+  %lgot = icmp ne ptr %one, null
+  br i1 %lgot, label %large_look, label %heap
+large_look:
+  %lua = ptrtoint ptr %one to i32
+  %loff = and i32 %lua, %al_m1
+  %lright = icmp eq i32 %loff, 0
+  br i1 %lright, label %live, label %put_back
+put_back:
+  call void @pe_batch_put(i32 %k, ptr %one)
+  br label %heap
+live:
+  %res = phi ptr [ %p, %take ], [ %one, %large_look ]
+  %mag_p = getelementptr inbounds i8, ptr %res, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  ret ptr %res
+heap:
+  %fresh = tail call ptr @pe_alloc_slow(i32 %usable, i32 %align)
+  ret ptr %fresh
+slow:
+  %plain = tail call ptr @pe_alloc_slow(i32 %size, i32 %align)
+  ret ptr %plain
+}
+
+define private ptr @pe_alloc(i32 %size, i32 %align) nounwind {
+entry:
+  %al_m1 = sub i32 %align, 1
+  %al_and = and i32 %align, %al_m1
+  %al_p2 = icmp eq i32 %al_and, 0
+  %al_le16 = icmp ult i32 %al_m1, 16
+  %sz_ok = icmp ule i32 %size, 65536
+  %ok0 = and i1 %al_p2, %al_le16
+  %fast = and i1 %ok0, %sz_ok
+  br i1 %fast, label %classed, label %slow
+classed:
+  %over = add nuw i32 %size, 7
+  %below = call i32 @pe_class(i32 %over)
+  %k = add nuw i32 %below, 1
+  %cached = icmp ult i32 %k, 98
+  br i1 %cached, label %look, label %large
+look:
+  %cache = getelementptr inbounds [98 x %PeCache], ptr @pe_cache, i32 0, i32 %k
+  %p = load ptr, ptr %cache, align 4
+  %empty = icmp eq ptr %p, null
+  br i1 %empty, label %refill, label %pop
+pop:
+  %next = load ptr, ptr %p, align 4
+  store ptr %next, ptr %cache, align 4
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  %room = load i32, ptr %room_p, align 4
+  %room1 = add nuw i32 %room, 1
+  store i32 %room1, ptr %room_p, align 4
+  %mag_p = getelementptr inbounds i8, ptr %p, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  ret ptr %p
+refill:
+  %fresh = tail call ptr @pe_refill(i32 %k, ptr %cache)
+  ret ptr %fresh
+large:
+  %big = tail call ptr @pe_alloc_large(i32 %k)
+  ret ptr %big
+slow:
+  %res = tail call ptr @pe_alloc_aligned(i32 %size, i32 %align)
+  ret ptr %res
+}
+
+; Frees a live block of %bytes with its header, as @pe_block_bytes told them.
+define private void @pe_free_known(ptr %p, i32 %bytes) nounwind alwaysinline {
+entry:
+  %k = call i32 @pe_class(i32 %bytes)
+  %cached = icmp ult i32 %k, 98
+  br i1 %cached, label %look, label %large
+look:
+  %mag_p = getelementptr inbounds i8, ptr %p, i32 -4
+  store i32 0, ptr %mag_p, align 4
+  %cache = getelementptr inbounds [98 x %PeCache], ptr @pe_cache, i32 0, i32 %k
+  %room_p = getelementptr inbounds %PeCache, ptr %cache, i32 0, i32 1
+  %room = load i32, ptr %room_p, align 4
+  %full = icmp eq i32 %room, 0
+  br i1 %full, label %spill, label %push
+push:
+  %old = load ptr, ptr %cache, align 4
+  store ptr %old, ptr %p, align 4
+  store ptr %p, ptr %cache, align 4
+  %room1 = sub nuw i32 %room, 1
+  store i32 %room1, ptr %room_p, align 4
+  ret void
+spill:
+  tail call void @pe_spill(i32 %k, ptr %cache, ptr %p)
+  ret void
+large:
+  %shelved = icmp ult i32 %k, 146
+  br i1 %shelved, label %shelve, label %slow
+shelve:
+  tail call void @pe_free_large(i32 %k, ptr %p)
+  ret void
+slow:
+  tail call void @pe_free_slow(ptr %p)
+  ret void
+}
+
+define private void @pe_free(ptr %p) nounwind {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %check
+check:
+  %bytes = call i32 @pe_block_bytes(ptr %p)
+  %live = icmp ne i32 %bytes, 0
+  br i1 %live, label %known, label %slow
+known:
+  call void @pe_free_known(ptr %p, i32 %bytes)
+  ret void
+slow:
+  tail call void @pe_free_slow(ptr %p)
+  ret void
+done:
+  ret void
+}
+
+; Resizes %p in one turn at the gate: where it lies, or into another block of the heap. The
+; copy comes after the gate is open again, since a large one would keep every other thread
+; waiting for as long. Null when there is no memory, and when the heap is busy, unless
+; %patient. Then %p is as it was. Anything but a live block traps.
+define private ptr @pe_resize(ptr %p, i32 %bytes, i1 %patient) nounwind cold noinline {
+entry:
+  %mine = call i1 @pe_try_acquire()
+  br i1 %mine, label %inside, label %busy
+busy:
+  br i1 %patient, label %queue, label %away
+away:
+  ret ptr null
+queue:
+  call void @pe_acquire()
+  br label %inside
+inside:
+  %blk = call i32 @__blood_wasm_blk_of(ptr %p)
+  %live = icmp ne i32 %blk, 0
+  br i1 %live, label %measure, label %bad
+measure:
+  %bp = inttoptr i32 %blk to ptr
+  %btag = load i32, ptr %bp, align 4
+  %sz = and i32 %btag, -16
+  %p23 = add nuw i32 %bytes, 23
+  %need = and i32 %p23, -16
+  %end = add i32 %blk, %sz
+  %top = load i32, ptr @__blood_wasm_bump, align 4
+  %fits = icmp ule i32 %need, %sz
+  %is_last = icmp eq i32 %end, %top
+  %easy = or i1 %fits, %is_last
+  br i1 %easy, label %here, label %behind
+behind:
+  %np = inttoptr i32 %end to ptr
+  %ntag = load i32, ptr %np, align 4
+  %nused = and i32 %ntag, 1
+  %nfree = icmp eq i32 %nused, 0
+  %nsz = and i32 %ntag, -16
+  %gain = select i1 %nfree, i32 %nsz, i32 0
+  %both = add i32 %sz, %gain
+  %wide = icmp ule i32 %need, %both
+  %both_end = add i32 %blk, %both
+  %both_last = icmp eq i32 %both_end, %top
+  %easy2 = or i1 %wide, %both_last
+  br i1 %easy2, label %here, label %move
+here:
+  %res = call ptr @pe_unlocked_realloc(ptr %p, i32 %bytes)
+  call void @pe_unlock()
+  ret ptr %res
+move:
+  %other = call ptr @pe_unlocked___blood_wasm_alloc(i32 %bytes, i32 16)
+  call void @pe_unlock()
+  %none = icmp eq ptr %other, null
+  br i1 %none, label %away, label %copy
+copy:
+  %use = sub nuw i32 %sz, 8
+  %clen = call i32 @llvm.umin.i32(i32 %use, i32 %bytes)
+  call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %other, ptr nonnull align 16 %p, i32 %clen, i1 false)
+  call void @pe_free_known(ptr %p, i32 %sz)
+  ret ptr %other
+bad:
+  call void @pe_unlock()
+  call void @__blood_trap_double_free(ptr @.rt_site)
+  unreachable
 }
 
 define private ptr @pe_realloc_slow(ptr %p, i32 %bytes) nounwind cold noinline {
@@ -211,203 +859,71 @@ entry:
   ret ptr %res
 }
 
-define private ptr @pe_bin_steal(i32 %k, i32 %s0, i32 %blk_sz) nounwind cold noinline {
-entry:
-  br label %steal_loop
-steal_loop:
-  %step = phi i32 [ 1, %entry ], [ %nstep, %steal_next ]
-  %sum = add nuw i32 %s0, %step
-  %si = and i32 %sum, 3
-  %si_off = shl nuw i32 %si, 7
-  %sloti = or i32 %si_off, %k
-  %pi = call ptr @pe_slot_take(i32 %sloti, i32 %blk_sz)
-  %hiti = icmp ne ptr %pi, null
-  br i1 %hiti, label %ret_pi, label %steal_next
-ret_pi:
-  ret ptr %pi
-steal_next:
-  %nstep = add nuw i32 %step, 1
-  %more = icmp ult i32 %nstep, 4
-  br i1 %more, label %steal_loop, label %miss
-miss:
-  ret ptr null
-}
-
-define private i1 @pe_bin_spill(i32 %k, i32 %s0, i32 %blk_sz, ptr %p) nounwind cold noinline {
-entry:
-  %s1p = add nuw i32 %s0, 1
-  %s1 = and i32 %s1p, 3
-  %s1_off = shl nuw i32 %s1, 7
-  %slot1 = or i32 %s1_off, %k
-  %ok1 = call i1 @pe_slot_put(i32 %slot1, i32 %blk_sz, i32 16384, ptr %p)
-  ret i1 %ok1
-}
-
-define private ptr @pe_bin_take(i32 %k) nounwind {
-entry:
-  %k1 = add nuw i32 %k, 1
-  %blk_sz = shl nuw i32 %k1, 4
-  %hot = icmp ult i32 %k, 128
-  br i1 %hot, label %hot_home, label %med
-hot_home:
-  %lane = load i32, ptr @pe_lane, align 4
-  %s0 = and i32 %lane, 3
-  %s0_off = shl nuw i32 %s0, 7
-  %slot0 = or i32 %s0_off, %k
-  %p0 = call ptr @pe_slot_take(i32 %slot0, i32 %blk_sz)
-  %hit0 = icmp ne ptr %p0, null
-  br i1 %hit0, label %ret_p0, label %steal
-ret_p0:
-  ret ptr %p0
-steal:
-  %ps = tail call ptr @pe_bin_steal(i32 %k, i32 %s0, i32 %blk_sz)
-  ret ptr %ps
-med:
-  %mslot = add nuw i32 %k, 384
-  %pm = call ptr @pe_slot_take(i32 %mslot, i32 %blk_sz)
-  ret ptr %pm
-}
-
-define private i1 @pe_bin_put(i32 %k, ptr %p) nounwind {
-entry:
-  %k1 = add nuw i32 %k, 1
-  %blk_sz = shl nuw i32 %k1, 4
-  %hot = icmp ult i32 %k, 128
-  br i1 %hot, label %hot_home, label %med
-hot_home:
-  %lane = load i32, ptr @pe_lane, align 4
-  %s0 = and i32 %lane, 3
-  %s0_off = shl nuw i32 %s0, 7
-  %slot0 = or i32 %s0_off, %k
-  %ok0 = call i1 @pe_slot_put(i32 %slot0, i32 %blk_sz, i32 16384, ptr %p)
-  br i1 %ok0, label %yes, label %hot_spill
-hot_spill:
-  %ok1 = tail call i1 @pe_bin_spill(i32 %k, i32 %s0, i32 %blk_sz, ptr %p)
-  ret i1 %ok1
-med:
-  %mslot = add nuw i32 %k, 384
-  %okm = call i1 @pe_slot_put(i32 %mslot, i32 %blk_sz, i32 16416, ptr %p)
-  ret i1 %okm
-yes:
-  ret i1 true
-}
-
-define private ptr @pe_alloc(i32 %size, i32 %align) nounwind {
-entry:
-  %al_nz = icmp ne i32 %align, 0
-  %al_m1 = sub i32 %align, 1
-  %al_and = and i32 %align, %al_m1
-  %al_p2 = icmp eq i32 %al_and, 0
-  %al_le16 = icmp ule i32 %align, 16
-  %sz_le8k = icmp ule i32 %size, 8200
-  %ok0 = and i1 %al_nz, %al_p2
-  %ok1 = and i1 %al_le16, %sz_le8k
-  %fast = and i1 %ok0, %ok1
-  br i1 %fast, label %try_bin, label %slow
-try_bin:
-  %req = call i32 @llvm.umax.i32(i32 %size, i32 1)
-  %p23 = add nuw i32 %req, 23
-  %tag = lshr i32 %p23, 4
-  %k = sub nuw i32 %tag, 1
-  %hit = call ptr @pe_bin_take(i32 %k)
-  %got = icmp ne ptr %hit, null
-  br i1 %got, label %done, label %slow
-done:
-  ret ptr %hit
-slow:
-  %res = tail call ptr @pe_alloc_slow(i32 %size, i32 %align)
-  ret ptr %res
-}
-
-define private void @pe_free(ptr %p) nounwind {
-entry:
-  %null = icmp eq ptr %p, null
-  br i1 %null, label %done, label %try_bin
-try_bin:
-  %tag = call i32 @pe_read_bin_tag(ptr %p)
-  %binned = icmp ne i32 %tag, 0
-  br i1 %binned, label %put, label %slow
-put:
-  %k = sub nuw i32 %tag, 1
-  %kept = call i1 @pe_bin_put(i32 %k, ptr %p)
-  br i1 %kept, label %done, label %slow
-slow:
-  tail call void @pe_free_slow(ptr %p)
-  ret void
-done:
-  ret void
-}
-
 define private ptr @pe_realloc(ptr %p, i32 %bytes) nounwind {
 entry:
-  %hi = icmp ugt i32 %bytes, 2147483647
+  %hi = icmp ugt i32 %bytes, 2147483631
   br i1 %hi, label %oom, label %chk_null
 chk_null:
   %null = icmp eq ptr %p, null
-  br i1 %null, label %fresh, label %chk_fast
+  br i1 %null, label %fresh, label %check
 fresh:
   %fp = tail call ptr @pe_alloc(i32 %bytes, i32 16)
   ret ptr %fp
-chk_fast:
-  %le8k = icmp ule i32 %bytes, 8200
-  br i1 %le8k, label %chk_tag, label %slow
-chk_tag:
-  %tag = call i32 @pe_read_bin_tag(ptr %p)
-  %binned = icmp ne i32 %tag, 0
-  br i1 %binned, label %fast_realloc, label %slow
-fast_realloc:
-  %sz = shl nuw i32 %tag, 4
-  %old_use = sub nuw i32 %sz, 8
-  %bz = icmp eq i32 %bytes, 0
-  br i1 %bz, label %move_blk, label %chk_fit
-chk_fit:
-  %le = icmp ule i32 %bytes, %old_use
-  br i1 %le, label %chk_shrink, label %move_blk
-chk_shrink:
-  %sp23 = add nuw i32 %bytes, 23
-  %sneed = and i32 %sp23, -16
-  %srem = sub i32 %sz, %sneed
-  %keep = icmp ult i32 %srem, 32
-  br i1 %keep, label %in_place, label %shrink_move
+check:
+  %sz = call i32 @pe_block_bytes(ptr %p)
+  %in_class = icmp ult i32 %sz, 73728
+  %small = icmp ule i32 %bytes, 65536
+  %live = icmp ne i32 %sz, 0
+  %c0 = and i1 %in_class, %small
+  %c1 = and i1 %c0, %live
+  br i1 %c1, label %classed, label %there
+; Blocks of the classes stay when the new size needs the same class or the one below.
+classed:
+  %old_k = call i32 @pe_class(i32 %sz)
+  %over = add nuw i32 %bytes, 7
+  %below = call i32 @pe_class(i32 %over)
+  %new_k = add nuw i32 %below, 1
+  %spare = sub i32 %old_k, %new_k
+  %near = icmp ule i32 %spare, 1
+  br i1 %near, label %in_place, label %far
+far:
+  %most_k = call i32 @llvm.umax.i32(i32 %old_k, i32 %new_k)
+  %cached = icmp ult i32 %most_k, 98
+  br i1 %cached, label %move, label %there
 in_place:
   ret ptr %p
-shrink_move:
-  %sp = call ptr @pe_alloc(i32 %bytes, i32 16)
-  %snull = icmp eq ptr %sp, null
-  br i1 %snull, label %in_place, label %do_shrink_cp
-do_shrink_cp:
-  call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %sp, ptr nonnull align 16 %p, i32 %bytes, i1 false)
-  %sk = sub nuw i32 %tag, 1
-  %skept = call i1 @pe_bin_put(i32 %sk, ptr %p)
-  br i1 %skept, label %ret_sp, label %shrink_free_slow
-shrink_free_slow:
-  call void @pe_free_slow(ptr %p)
-  br label %ret_sp
-ret_sp:
-  ret ptr %sp
-move_blk:
+; The size is rounded to that of a class, so that a later free finds the one it came from.
+there:
+  %patient = phi i1 [ true, %check ], [ false, %far ]
+  %up = add nuw i32 %bytes, 7
+  %up_below = call i32 @pe_class(i32 %up)
+  %up_k = add nuw i32 %up_below, 1
+  %up_block = call i32 @pe_class_bytes(i32 %up_k)
+  %up_bytes = sub nuw i32 %up_block, 8
+  %goal = select i1 %small, i32 %up_bytes, i32 %bytes
+  %done = call ptr @pe_resize(ptr %p, i32 %goal, i1 %patient)
+  %resized = icmp ne ptr %done, null
+  br i1 %resized, label %ret_done, label %move_big
+ret_done:
+  ret ptr %done
+move_big:
+  %msz = call i32 @pe_block_bytes(ptr %p)
+  br label %move
+move:
+  %old_sz = phi i32 [ %sz, %far ], [ %msz, %move_big ]
+  %old_use = sub i32 %old_sz, 8
   %np = call ptr @pe_alloc(i32 %bytes, i32 16)
   %nnull = icmp eq ptr %np, null
-  br i1 %nnull, label %oom, label %do_cp_chk
-do_cp_chk:
+  br i1 %nnull, label %tight, label %copy
+copy:
   %clen = call i32 @llvm.umin.i32(i32 %old_use, i32 %bytes)
-  %has_c = icmp ne i32 %clen, 0
-  br i1 %has_c, label %do_cp, label %rel_old
-do_cp:
   call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %np, ptr nonnull align 16 %p, i32 %clen, i1 false)
-  br label %rel_old
-rel_old:
-  %ok = sub nuw i32 %tag, 1
-  %kept = call i1 @pe_bin_put(i32 %ok, ptr %p)
-  br i1 %kept, label %ret_np, label %move_free_slow
-move_free_slow:
-  call void @pe_free_slow(ptr %p)
-  br label %ret_np
-ret_np:
+  call void @pe_free_known(ptr %p, i32 %old_sz)
   ret ptr %np
-slow:
-  %res = tail call ptr @pe_realloc_slow(ptr %p, i32 %bytes)
-  ret ptr %res
+; No memory for a second block. The heap may still grow this one into its neighbours.
+tight:
+  %last = tail call ptr @pe_realloc_slow(ptr %p, i32 %bytes)
+  ret ptr %last
 oom:
   ret ptr null
 }
@@ -882,7 +1398,8 @@ done:
   ret void
 }
 
-; Only called in the failing worker, after its callback stack has unwound.
+; Called in a worker that ends or has failed, after its callback stack has unwound. It also
+; returns the free blocks that the worker has cached.
 define void @pe_prepare_stopped() "wasm-export-name"="pe_prepare_stopped" {
 entry:
   %posted = load ptr, ptr @pe_owned
@@ -902,5 +1419,6 @@ fault:
   call void @pe_leave(ptr %base)
   br label %done
 done:
+  call void @pe_cache_empty()
   ret void
 }

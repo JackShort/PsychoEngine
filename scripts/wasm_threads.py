@@ -32,7 +32,30 @@ def checked_once(text, old, new):
     return text.replace(old, new)
 
 
+# The size classes of wasm_threads.ll are the bins of the heap, and it takes blocks from them.
+HEAP_BINS = """define private i32 @__blood_wasm_bin(i32 %sz) readnone #0 {
+entry:
+  %sm = icmp ult i32 %sz, 512
+  br i1 %sm, label %exact, label %tlsf
+exact:
+  %eb = lshr i32 %sz, 4
+  ret i32 %eb
+tlsf:
+  %lz = call i32 @llvm.ctlz.i32(i32 %sz, i1 true)
+  %fl = sub i32 24, %lz
+  %sh = add i32 %fl, 3
+  %sr = lshr i32 %sz, %sh
+  %sl = and i32 %sr, 15
+  %fl4 = shl i32 %fl, 4
+  %b = or i32 %fl4, %sl
+  ret i32 %b
+}"""
+
+
 def lock_runtime(ir):
+    for text in (HEAP_BINS, "@__blood_wasm_bins = private global [400 x i32] zeroinitializer",
+                 "define private i32 @__blood_wasm_find_bin(i32 %start, i32 %fl_ok) #0 {"):
+        checked_once(ir, text, text)
     names = ("__blood_wasm_alloc", "__blood_wasm_free", "realloc")
     wrappers = (
         ("private noalias ptr", "i32 %size, i32 %align", "ptr", "pe_alloc"),
@@ -60,7 +83,7 @@ def lock_runtime(ir):
     ir = ir[:start] + body + ir[end:]
 
     # Atomize the 3 adjacent-block PREV_USED (bit 1) updates so lock-free
-    # `load atomic i32 monotonic` in @pe_read_bin_tag is race-free under #11388's 8B header.
+    # `load atomic i32 monotonic` in @pe_block_bytes is race-free under #11388's 8B header.
     ir = checked_once(
         ir,
         """set_hdr:
@@ -109,7 +132,7 @@ clr_pu:
   %fet_old = atomicrmw or ptr %fep, i32 2 monotonic, align 4
   ret ptr %fnp""",
     )
-    # In threaded builds, another thread can bump and recycle a block into @pe_bins
+    # In threaded builds, another thread can bump and recycle a block into its cache
     # between an unlocked @__blood_wasm_bump load and @__blood_wasm_alloc; always zero.
     ir = checked_once(
         ir,
