@@ -1,0 +1,1050 @@
+/// Adaptive Heightmap / Displacement Micro-Triangle Tessellation (`DicePatchGpu` / `AdaptiveTessStage`)
+/// for PsychoEngine's Nanite 2.0 Visibility Buffer pipeline (W13-2).
+///
+/// Key properties:
+/// - **Screen-space projected edge-length subdivision** (`<= 1.0 px` default target error,
+///   configurable `max_subdiv_level` up to 16x linear = 256 micro-tris per coarse tri).
+/// - **100% crack-free shared-edge continuity**: canonical lexicographic endpoint ordering ensures
+///   adjacent triangles compute bit-identical edge tessellation factors `k(A, B) == k(B, A)` AND
+///   bit-identical displaced boundary vertex coordinates via ring-stitch + uniform inner grid
+///   triangulation (zero T-junctions).
+/// - **Zero allocation when unused**: `AdaptiveTessStage.new_empty()` allocates 0 GPU bytes and
+///   0 GPU leases until displaced clusters are submitted.
+/// - **Direct GPU-to-GPU pipeline**: `nanite_tess_dice_split` takes coarse clusters + RGBA8 or R16
+///   heightmap + displacement scale/bias and emits watertight 64-byte `SwMicroTriGpu` records straight
+///   into `vis_raster.wgsl::vis_raster_micro_tris_single_pass` (`<= 64 px` bbox -> SW, `> 64 px` -> HW indirect).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Constants & Heightmap Mode Flags
+// ---------------------------------------------------------------------------
+
+pub const TESS_HEIGHT_OFF: u32      = 0u32
+pub const TESS_HEIGHT_R16: u32      = 1u32
+pub const TESS_HEIGHT_RGBA8: u32    = 2u32
+pub const TESS_HEIGHT_ANALYTIC: u32 = 3u32
+
+pub const TESS_FLAG_BACKFACE_CULL: u32 = 1u32 << 16u32
+pub const TESS_FLAG_CURVATURE_BOOST: u32 = 1u32 << 17u32
+
+pub const TESS_MAX_SUBDIV_CAP: u32 = 16u32
+pub const TESS_DEFAULT_TARGET_EDGE_PX: f32 = 1.0f32
+
+// ---------------------------------------------------------------------------
+// `@pod` + `@gpu_layout` Structs Locked Against `nanite_tess_dice_wgsl`
+// ---------------------------------------------------------------------------
+
+/// Exact 128-byte `std140` uniform driving `nanite_tess_dice_split`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct TessConfigGpu {
+    pub view_proj: Mat4Gpu         // 64 B: camera view-projection (Reverse-Z)
+    pub screen_focal: simd<f32, 4> // (width_px, height_px, focal_px, target_edge_px)
+    pub disp_ctrl: simd<f32, 4>    // (disp_scale_m, disp_bias, uv_tile_x, uv_tile_y)
+    pub grid_meta: simd<u32, 4>    // (max_subdiv_level, height_w, height_h, height_mode | flags)
+    pub clip_ctrl: simd<f32, 4>    // (near_plane, far_plane, hw_edge_thresh_px, patch_count_as_f32_bits)
+}
+
+pub fn TessConfigGpu.make(
+    view_proj: pe_math.Mat4,
+    width: u32,
+    height: u32,
+    focal_px: f32,
+    target_edge_px: f32,
+    max_subdiv_level: u32,
+    disp_scale_m: f32,
+    disp_bias: f32,
+    uv_tile: pe_math.Vec2,
+    height_w: u32,
+    height_h: u32,
+    height_mode: u32,
+    flags: u32,
+    near_plane: f32,
+    far_plane: f32,
+    patch_count: u32,
+) -> TessConfigGpu {
+    let clamped_max = std.num.clamp(max_subdiv_level, 1u32, TESS_MAX_SUBDIV_CAP)
+    TessConfigGpu {
+        view_proj: Mat4Gpu.from_mat4(view_proj)
+        screen_focal: f32x4(
+            width.to_f32(),
+            height.to_f32(),
+            pe_math.f32_max(focal_px, 1.0f32),
+            pe_math.f32_max(target_edge_px, 0.25f32),
+        )
+        disp_ctrl: f32x4(disp_scale_m, disp_bias, uv_tile.x, uv_tile.y)
+        grid_meta: u32x4(clamped_max, height_w, height_h, (height_mode & 0xffffu32) | (flags & 0xffff_0000u32))
+        clip_ctrl: f32x4(
+            pe_math.f32_max(near_plane, 1.0e-4f32),
+            pe_math.f32_max(far_plane, 1.0f32),
+            SW_SINGLE_PASS_MAX_BBOX_EDGE.to_f32(),
+            std.f32.from_bits(patch_count),
+        )
+    }
+}
+
+/// Exact 64-byte `std430` coarse cluster descriptor submitted to the GPU dice/split stage.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct DicePatchGpu {
+    pub span: simd<u32, 4>           // (first_tri, tri_count, instance_id, material_id)
+    pub disp: simd<f32, 4>           // (disp_scale_m, disp_bias, uv_tile_x, uv_tile_y)
+    pub min_max_subdiv: simd<f32, 4> // (local_min.xyz, bitcast<f32>(max_subdiv_override))
+    pub max_flags: simd<f32, 4>      // (local_max.xyz, bitcast<f32>(height_mode_override | flags))
+}
+
+pub fn DicePatchGpu.make(
+    first_tri: u32,
+    tri_count: u32,
+    instance_id: u32,
+    material_id: u32,
+    disp_scale_m: f32,
+    disp_bias: f32,
+    uv_tile: pe_math.Vec2,
+    bounds_min: pe_math.Vec3,
+    bounds_max: pe_math.Vec3,
+    max_subdiv_override: u32 = 0u32,
+    flags: u32 = 0u32,
+) -> DicePatchGpu {
+    DicePatchGpu {
+        span: u32x4(first_tri, tri_count, instance_id, material_id)
+        disp: f32x4(disp_scale_m, disp_bias, uv_tile.x, uv_tile.y)
+        min_max_subdiv: f32x4(bounds_min.x, bounds_min.y, bounds_min.z, std.f32.from_bits(max_subdiv_override))
+        max_flags: f32x4(bounds_max.x, bounds_max.y, bounds_max.z, std.f32.from_bits(flags))
+    }
+}
+
+/// Exact 32-byte `std430` coarse mesh vertex (position, smooth normal, UV).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct TessCoarseVertGpu {
+    pub pos_u: simd<f32, 4>  // (x, y, z, u)
+    pub norm_v: simd<f32, 4> // (nx, ny, nz, v)
+}
+
+pub fn TessCoarseVertGpu.make(pos: pe_math.Vec3, normal: pe_math.Vec3, uv: pe_math.Vec2) -> TessCoarseVertGpu {
+    let n = normal.normalize()
+    TessCoarseVertGpu {
+        pos_u: f32x4(pos.x, pos.y, pos.z, uv.x)
+        norm_v: f32x4(n.x, n.y, n.z, uv.y)
+    }
+}
+
+/// Exact 32-byte `std430` GPU dice/split telemetry readback record.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct TessStatsGpu {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub emitted_tris: u32
+    pub sw_tris: u32
+    pub hw_tris: u32
+    pub culled_tris: u32
+    pub max_factor_used: u32
+}
+
+pub fn TessStatsGpu.zero() -> TessStatsGpu {
+    TessStatsGpu {
+        dispatch_x: 0u32, dispatch_y: 1u32, dispatch_z: 1u32, emitted_tris: 0u32
+        sw_tris: 0u32, hw_tris: 0u32, culled_tris: 0u32, max_factor_used: 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Mirror (Crack-Free Canonical Edge Metric & Triangulation)
+// ---------------------------------------------------------------------------
+
+priv fn tess_lex_less_cpu(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    a.z < b.z
+}
+
+priv fn tess_fract_cpu(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// Samples a packed heightmap (`TESS_HEIGHT_R16` or `TESS_HEIGHT_RGBA8`) bilinearly with wrap.
+@deterministic
+pub fn tess_sample_height_cpu(words: [u32], width: u32, height: u32, mode: u32, uv: pe_math.Vec2) -> f32 {
+    if mode == TESS_HEIGHT_OFF || width == 0u32 || height == 0u32 || words.is_empty() {
+        return 0.5f32
+    }
+    let tcx = tess_fract_cpu(uv.x) * width.to_f32() - 0.5f32
+    let tcy = tess_fract_cpu(uv.y) * height.to_f32() - 0.5f32
+    let bx = std.f32.floor(tcx)
+    let by = std.f32.floor(tcy)
+    let fx = tcx - bx
+    let fy = tcy - by
+    let wi = width.to_i32()
+    let hi = height.to_i32()
+    let x0 = (((bx.to_i32() % wi) + wi) % wi).to_u32()
+    let y0 = (((by.to_i32() % hi) + hi) % hi).to_u32()
+    let x1 = (x0 + 1u32) % width
+    let y1 = (y0 + 1u32) % height
+    let max_i = words.len() - 1u64
+    let decode = |w: u32| -> f32 {
+        if mode == TESS_HEIGHT_R16 {
+            (w & 0xffffu32).to_f32() / 65535.0f32
+        } else {
+            (w & 0xffu32).to_f32() / 255.0f32
+        }
+    }
+    let h00 = decode(words[std.num.min((y0 * width + x0).to_u64(), max_i)])
+    let h10 = decode(words[std.num.min((y0 * width + x1).to_u64(), max_i)])
+    let h01 = decode(words[std.num.min((y1 * width + x0).to_u64(), max_i)])
+    let h11 = decode(words[std.num.min((y1 * width + x1).to_u64(), max_i)])
+    let top = h00 + (h10 - h00) * fx
+    let bot = h01 + (h11 - h01) * fx
+    top + (bot - top) * fy
+}
+
+/// Canonical edge-midpoint tessellation factor guaranteed to satisfy `factor(a, b) == factor(b, a)`
+/// bit-for-bit across any two adjacent triangles sharing edge `(a, b)`.
+@deterministic
+pub fn tess_canonical_edge_factor(
+    a: pe_math.Vec3,
+    b: pe_math.Vec3,
+    view_proj: pe_math.Mat4,
+    focal_px: f32,
+    near_plane: f32,
+    target_edge_px: f32,
+    max_subdiv: u32,
+) -> u32 {
+    let (p_lo, p_hi) = if tess_lex_less_cpu(a, b) { (a, b) } else { (b, a) }
+    let mid = p_lo.add(p_hi).scale(0.5f32)
+    let edge_len = p_hi.sub(p_lo).length()
+    let cm = view_proj.mul_vec4(pe_math.vec4(mid.x, mid.y, mid.z, 1.0f32))
+    let w_m = pe_math.f32_max(cm.w, pe_math.f32_max(near_plane, 1.0e-4f32))
+    let px_len = (edge_len * focal_px) / w_m
+    let raw = std.f32.ceil(px_len / pe_math.f32_max(target_edge_px, 0.25f32)).to_u32()
+    std.num.clamp(raw, 1u32, std.num.clamp(max_subdiv, 1u32, TESS_MAX_SUBDIV_CAP))
+}
+
+/// Exact micro-triangle count emitted by our watertight ring-stitch + uniform inner grid
+/// triangulation for arbitrary per-edge integer factors `(k01, k12, k20) >= 1`.
+@deterministic
+pub fn tess_watertight_tri_count(k01: u32, k12: u32, k20: u32) -> u32 {
+    if k01 == 1u32 && k12 == 1u32 && k20 == 1u32 { return 1u32 }
+    if k01 == k12 && k12 == k20 { return k01 * k01 }
+    let l_max = std.num.max(k01, std.num.max(k12, k20))
+    let s = if l_max >= 3u32 { l_max - 3u32 } else { 0u32 }
+    if s == 0u32 {
+        return k01 + k12 + k20
+    }
+    s * s + 3u32 * s + k01 + k12 + k20
+}
+
+/// Packs an R16 heightmap (`[u16]`) into 1 `u32` word per texel (`h16 | (0xffff << 16)`).
+pub fn tess_pack_heightmap_r16(samples: [u16]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(samples.len())
+    for i in 0u64..samples.len() {
+        out.push(samples[i].to_u32() | 0xffff_0000u32)
+    }
+    out
+}
+
+/// Packs an RGBA8 heightmap (`[u8]`, 4 bytes/texel) directly into `u32` words (`R | G<<8 | B<<16 | A<<24`).
+pub fn tess_pack_heightmap_rgba8(rgba8: [u8]) -> Vec<u32> {
+    let n = rgba8.len() / 4u64
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let b = i * 4u64
+        let r = rgba8[b].to_u32()
+        let g = rgba8[b + 1u64].to_u32()
+        let bl = rgba8[b + 2u64].to_u32()
+        let a = rgba8[b + 3u64].to_u32()
+        out.push(r | (g << 8u32) | (bl << 16u32) | (a << 24u32))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Real WGSL GPU Compute Dice/Split Stage (`nanite_tess_dice_split`)
+// ---------------------------------------------------------------------------
+
+/// Returns the standalone portable WGSL compute shader for adaptive heightmap micro-triangle
+/// tessellation (`nanite_tess_dice_split`, 7 storage buffers <= WebGPU 8-buffer baseline,
+/// zero `atomic<u64>`, passes all browser WGSL lints).
+pub fn nanite_tess_dice_wgsl() -> str {
+    r#"
+struct TessConfig {
+    view_proj: mat4x4f,
+    screen_focal: vec4f, // (width, height, focal_px, target_edge_px)
+    disp_ctrl: vec4f,    // (disp_scale_m, disp_bias, uv_tile_x, uv_tile_y)
+    grid_meta: vec4u,    // (max_subdiv_level, height_w, height_h, height_mode | flags)
+    clip_ctrl: vec4f,    // (near_plane, far_plane, hw_edge_thresh_px, bitcast<f32>(patch_count))
+}
+struct DicePatch {
+    span: vec4u,           // (first_tri, tri_count, instance_id, material_id)
+    disp: vec4f,           // (disp_scale_m, disp_bias, uv_tile_x, uv_tile_y)
+    min_max_subdiv: vec4f, // (local_min.xyz, bitcast<f32>(max_subdiv_override))
+    max_flags: vec4f,      // (local_max.xyz, bitcast<f32>(height_mode_override | flags))
+}
+struct TessCoarseVert {
+    pos_u: vec4f,
+    norm_v: vec4f,
+}
+struct SwMicroTri {
+    p0_z0: vec4f,
+    p1_z1: vec4f,
+    p2_z2: vec4f,
+    tri_meta: vec4u,
+}
+struct SwMicroTriQueue {
+    dispatch_x: atomic<u32>,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    count: atomic<u32>,
+    items: array<SwMicroTri>,
+}
+struct SwHwIndirectArgs {
+    index_count: atomic<u32>,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    overflow_tris: atomic<u32>,
+    sw_raster_tris: atomic<u32>,
+    culled_tris: atomic<u32>,
+}
+struct TessStats {
+    dispatch_x: atomic<u32>,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    emitted_tris: atomic<u32>,
+    sw_tris: atomic<u32>,
+    hw_tris: atomic<u32>,
+    culled_tris: atomic<u32>,
+    max_factor_used: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> cfg: TessConfig;
+@group(0) @binding(1) var<storage, read> patches: array<DicePatch>;
+@group(0) @binding(2) var<storage, read> coarse_verts: array<TessCoarseVert>;
+@group(0) @binding(3) var<storage, read> coarse_indices: array<u32>;
+@group(0) @binding(4) var<storage, read> heightmap_words: array<u32>;
+@group(0) @binding(5) var<storage, read_write> micro_tris: SwMicroTriQueue;
+@group(0) @binding(6) var<storage, read_write> hw_indirect: SwHwIndirectArgs;
+@group(0) @binding(7) var<storage, read_write> stats: TessStats;
+
+const TESS_HEIGHT_OFF: u32 = 0u;
+const TESS_HEIGHT_R16: u32 = 1u;
+const TESS_HEIGHT_RGBA8: u32 = 2u;
+const TESS_HEIGHT_ANALYTIC: u32 = 3u;
+const TESS_FLAG_BACKFACE_CULL: u32 = 65536u;
+const TESS_FLAG_CURVATURE_BOOST: u32 = 131072u;
+const TESS_VIS_WG_CAP: u32 = 512u;
+
+fn tess_lex_less(a: vec3f, b: vec3f) -> bool {
+    if a.x != b.x { return a.x < b.x; }
+    if a.y != b.y { return a.y < b.y; }
+    return a.z < b.z;
+}
+
+fn tess_decode_height_word(word: u32, mode: u32) -> f32 {
+    if mode == TESS_HEIGHT_R16 {
+        return f32(word & 0xffffu) * (1.0 / 65535.0);
+    }
+    return f32(word & 0xffu) * (1.0 / 255.0);
+}
+
+fn tess_analytic_height(uv: vec2f) -> f32 {
+    let a = sin(uv.x * 12.5663706) * cos(uv.y * 12.5663706);
+    let b = sin(((uv.x + uv.y) * 25.1327412) + 0.7);
+    return clamp(0.5 + ((a * 0.35) + (b * 0.15)), 0.0, 1.0);
+}
+
+fn tess_sample_height(uv: vec2f, mode: u32) -> f32 {
+    if mode == TESS_HEIGHT_OFF { return 0.5; }
+    if mode == TESS_HEIGHT_ANALYTIC { return tess_analytic_height(uv); }
+    let gw = cfg.grid_meta.y;
+    let gh = cfg.grid_meta.z;
+    let cap = arrayLength(&heightmap_words);
+    if (gw == 0u) || (gh == 0u) || (cap == 0u) { return 0.5; }
+    let tc = (fract(uv) * vec2f(f32(gw), f32(gh))) - vec2f(0.5);
+    let base = floor(tc);
+    let fxy = tc - base;
+    let gwi = i32(gw);
+    let ghi = i32(gh);
+    let x0 = u32(((i32(base.x) % gwi) + gwi) % gwi);
+    let y0 = u32(((i32(base.y) % ghi) + ghi) % ghi);
+    let x1 = (x0 + 1u) % gw;
+    let y1 = (y0 + 1u) % gh;
+    let max_i = cap - 1u;
+    let h00 = tess_decode_height_word(heightmap_words[min((y0 * gw) + x0, max_i)], mode);
+    let h10 = tess_decode_height_word(heightmap_words[min((y0 * gw) + x1, max_i)], mode);
+    let h01 = tess_decode_height_word(heightmap_words[min((y1 * gw) + x0, max_i)], mode);
+    let h11 = tess_decode_height_word(heightmap_words[min((y1 * gw) + x1, max_i)], mode);
+    let top = mix(h00, h10, fxy.x);
+    let bot = mix(h01, h11, fxy.x);
+    return mix(top, bot, fxy.y);
+}
+
+fn tess_oct_encode(n_in: vec3f) -> u32 {
+    let n = normalize(n_in + vec3f(0.0, 1e-20, 0.0));
+    var p = n.xy * (1.0 / max((abs(n.x) + abs(n.y)) + abs(n.z), 1e-7));
+    if n.z < 0.0 {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2f((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+    }
+    return pack2x16snorm(clamp(p, vec2f(-1.0), vec2f(1.0)));
+}
+
+// Canonical symmetric edge-midpoint metric: guarantees `k(A, B) == k(B, A)` bit-for-bit across shared edges!
+fn tess_edge_factor(
+    va: TessCoarseVert,
+    vb: TessCoarseVert,
+    disp_scale: f32,
+    uv_tile: vec2f,
+    h_mode: u32,
+    max_subdiv: u32,
+    use_curv: bool,
+) -> u32 {
+    let a_first = tess_lex_less(va.pos_u.xyz, vb.pos_u.xyz);
+    let p_lo = select(vb.pos_u.xyz, va.pos_u.xyz, a_first);
+    let p_hi = select(va.pos_u.xyz, vb.pos_u.xyz, a_first);
+    let uv_lo = select(vec2f(vb.pos_u.w, vb.norm_v.w), vec2f(va.pos_u.w, va.norm_v.w), a_first);
+    let uv_hi = select(vec2f(va.pos_u.w, va.norm_v.w), vec2f(vb.pos_u.w, vb.norm_v.w), a_first);
+    let mid = (p_lo + p_hi) * 0.5;
+    let edge_len = length(p_hi - p_lo);
+    var eff_len = edge_len;
+    if use_curv && (disp_scale != 0.0) && (h_mode != TESS_HEIGHT_OFF) {
+        let h_lo = tess_sample_height(uv_lo * uv_tile, h_mode);
+        let h_hi = tess_sample_height(uv_hi * uv_tile, h_mode);
+        let h_mid = tess_sample_height(((uv_lo + uv_hi) * 0.5) * uv_tile, h_mode);
+        let dh = abs(h_mid - (0.5 * (h_lo + h_hi))) * abs(disp_scale) * 2.0;
+        eff_len = sqrt((edge_len * edge_len) + (dh * dh));
+    }
+    let cm = cfg.view_proj * vec4f(mid, 1.0);
+    let w_m = max(cm.w, cfg.clip_ctrl.x);
+    let px_len = (eff_len * cfg.screen_focal.z) / w_m;
+    let raw_k = u32(ceil(px_len / max(cfg.screen_focal.w, 0.25)));
+    return clamp(raw_k, 1u, max_subdiv);
+}
+
+struct TessEvalVert {
+    world_p: vec3f,
+    world_n: vec3f,
+}
+
+fn tess_eval_point(
+    v0: TessCoarseVert,
+    v1: TessCoarseVert,
+    v2: TessCoarseVert,
+    b: vec3f,
+    disp_scale: f32,
+    disp_bias: f32,
+    uv_tile: vec2f,
+    h_mode: u32,
+) -> TessEvalVert {
+    let p = ((v0.pos_u.xyz * b.x) + (v1.pos_u.xyz * b.y)) + (v2.pos_u.xyz * b.z);
+    let n = normalize((((v0.norm_v.xyz * b.x) + (v1.norm_v.xyz * b.y)) + (v2.norm_v.xyz * b.z)) + vec3f(0.0, 1e-20, 0.0));
+    let uv0 = vec2f(v0.pos_u.w, v0.norm_v.w);
+    let uv1 = vec2f(v1.pos_u.w, v1.norm_v.w);
+    let uv2 = vec2f(v2.pos_u.w, v2.norm_v.w);
+    let uv = ((uv0 * b.x) + (uv1 * b.y)) + (uv2 * b.z);
+    var disp_p = p;
+    if (disp_scale != 0.0) && (h_mode != TESS_HEIGHT_OFF) {
+        let h = tess_sample_height(uv * uv_tile, h_mode);
+        disp_p = p + (n * ((h - disp_bias) * disp_scale));
+    }
+    return TessEvalVert(disp_p, n);
+}
+
+// Canonical symmetric boundary vertex evaluation: guarantees bit-identical displaced 3D positions
+// along any shared edge between adjacent coarse triangles regardless of winding direction!
+fn tess_eval_edge_vert(
+    va: TessCoarseVert,
+    vb: TessCoarseVert,
+    idx: u32,
+    steps: u32,
+    disp_scale: f32,
+    disp_bias: f32,
+    uv_tile: vec2f,
+    h_mode: u32,
+) -> TessEvalVert {
+    let a_first = tess_lex_less(va.pos_u.xyz, vb.pos_u.xyz);
+    var v_lo = vb;
+    var v_hi = va;
+    if a_first {
+        v_lo = va;
+        v_hi = vb;
+    }
+    let sym_i = select(steps - idx, idx, a_first);
+    let s = f32(sym_i) / f32(max(steps, 1u));
+    let p = mix(v_lo.pos_u.xyz, v_hi.pos_u.xyz, s);
+    let n = normalize(mix(v_lo.norm_v.xyz, v_hi.norm_v.xyz, s) + vec3f(0.0, 1e-20, 0.0));
+    let uv_lo = vec2f(v_lo.pos_u.w, v_lo.norm_v.w);
+    let uv_hi = vec2f(v_hi.pos_u.w, v_hi.norm_v.w);
+    let uv = mix(uv_lo, uv_hi, s);
+    var disp_p = p;
+    if (disp_scale != 0.0) && (h_mode != TESS_HEIGHT_OFF) {
+        let h = tess_sample_height(uv * uv_tile, h_mode);
+        disp_p = p + (n * ((h - disp_bias) * disp_scale));
+    }
+    return TessEvalVert(disp_p, n);
+}
+
+fn tess_emit_micro_tri(
+    ea: TessEvalVert,
+    eb: TessEvalVert,
+    ec: TessEvalVert,
+    vis_id: u32,
+    inst_mat: u32,
+    backface_cull: bool,
+) {
+    let near_guard = cfg.clip_ctrl.x * 0.5;
+    let c0 = cfg.view_proj * vec4f(ea.world_p, 1.0);
+    let c1 = cfg.view_proj * vec4f(eb.world_p, 1.0);
+    let c2 = cfg.view_proj * vec4f(ec.world_p, 1.0);
+    if (c0.w <= near_guard) || (c1.w <= near_guard) || (c2.w <= near_guard) {
+        atomicAdd(&stats.culled_tris, 1u);
+        return;
+    }
+    let iw0 = 1.0 / c0.w;
+    let iw1 = 1.0 / c1.w;
+    let iw2 = 1.0 / c2.w;
+    let dim = cfg.screen_focal.xy;
+    let p0 = (((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim;
+    let p1 = (((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim;
+    let p2 = (((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim;
+    let area = ((p1.x - p0.x) * (p2.y - p0.y)) - ((p1.y - p0.y) * (p2.x - p0.x));
+    if backface_cull {
+        if area <= 1e-6 {
+            atomicAdd(&stats.culled_tris, 1u);
+            return;
+        }
+    } else if abs(area) < 1e-6 {
+        atomicAdd(&stats.culled_tris, 1u);
+        return;
+    }
+    let lo = min(p0, min(p1, p2));
+    let hi = max(p0, max(p1, p2));
+    if (hi.x < 0.0) || (hi.y < 0.0) || (lo.x >= dim.x) || (lo.y >= dim.y) {
+        atomicAdd(&stats.culled_tris, 1u);
+        return;
+    }
+    let span = hi - lo;
+    let hw_thr = cfg.clip_ctrl.z;
+    atomicAdd(&stats.emitted_tris, 1u);
+    if (span.x > hw_thr) || (span.y > hw_thr) {
+        atomicAdd(&hw_indirect.index_count, 3u);
+        atomicAdd(&hw_indirect.overflow_tris, 1u);
+        atomicAdd(&stats.hw_tris, 1u);
+        return;
+    }
+    let cap = arrayLength(&micro_tris.items);
+    let slot = atomicAdd(&micro_tris.count, 1u);
+    if slot < cap {
+        let face_n = normalize(((ea.world_n + eb.world_n) + ec.world_n) + vec3f(0.0, 1e-20, 0.0));
+        micro_tris.items[slot] = SwMicroTri(
+            vec4f(p0.x, p0.y, c0.z * iw0, iw0),
+            vec4f(p1.x, p1.y, c1.z * iw1, iw1),
+            vec4f(p2.x, p2.y, c2.z * iw2, iw2),
+            vec4u(vis_id, inst_mat, tess_oct_encode(face_n), 0u),
+        );
+        let wg_need = min(TESS_VIS_WG_CAP, (slot + 64u) / 64u);
+        atomicMax(&micro_tris.dispatch_x, wg_need);
+        atomicMax(&stats.dispatch_x, wg_need);
+        atomicAdd(&stats.sw_tris, 1u);
+    }
+}
+
+fn tess_eval_inner_grid(
+    v0: TessCoarseVert,
+    v1: TessCoarseVert,
+    v2: TessCoarseVert,
+    i0: vec3f,
+    i1: vec3f,
+    i2: vec3f,
+    r: u32,
+    c: u32,
+    s_steps: u32,
+    disp_scale: f32,
+    disp_bias: f32,
+    uv_tile: vec2f,
+    h_mode: u32,
+) -> TessEvalVert {
+    let inv = 1.0 / f32(max(s_steps, 1u));
+    let u = f32(c) * inv;
+    let v = f32(r) * inv;
+    let w = max(0.0, (1.0 - u) - v);
+    let b = ((i0 * w) + (i1 * u)) + (i2 * v);
+    return tess_eval_point(v0, v1, v2, b, disp_scale, disp_bias, uv_tile, h_mode);
+}
+
+fn tess_emit_strip(
+    v0: TessCoarseVert,
+    v1: TessCoarseVert,
+    v2: TessCoarseVert,
+    va: TessCoarseVert,
+    vb: TessCoarseVert,
+    ia: vec3f,
+    ib: vec3f,
+    k_outer: u32,
+    s_inner: u32,
+    disp_scale: f32,
+    disp_bias: f32,
+    uv_tile: vec2f,
+    h_mode: u32,
+    base_vis_id: u32,
+    inst_mat: u32,
+    backface_cull: bool,
+) {
+    var i = 0u;
+    var j = 0u;
+    var sub_id = 0u;
+    let inv_k = 1.0 / f32(max(k_outer, 1u));
+    let inv_s = 1.0 / f32(max(s_inner, 1u));
+    let total_steps = k_outer + s_inner;
+    for (var step = 0u; step < total_steps; step++) {
+        let adv_outer = (j >= s_inner) || ((i < k_outer) && (((f32(i) + 0.5) * inv_k) <= ((f32(j) + 0.5) * inv_s)));
+        let o_cur = tess_eval_edge_vert(va, vb, i, k_outer, disp_scale, disp_bias, uv_tile, h_mode);
+        let p_cur_b = mix(ia, ib, f32(j) * inv_s);
+        let p_cur = tess_eval_point(v0, v1, v2, p_cur_b, disp_scale, disp_bias, uv_tile, h_mode);
+        let vis_id = base_vis_id | (sub_id & 255u);
+        sub_id += 1u;
+        if adv_outer {
+            let o_nxt = tess_eval_edge_vert(va, vb, i + 1u, k_outer, disp_scale, disp_bias, uv_tile, h_mode);
+            tess_emit_micro_tri(o_cur, o_nxt, p_cur, vis_id, inst_mat, backface_cull);
+            i += 1u;
+        } else {
+            let p_nxt_b = mix(ia, ib, f32(j + 1u) * inv_s);
+            let p_nxt = tess_eval_point(v0, v1, v2, p_nxt_b, disp_scale, disp_bias, uv_tile, h_mode);
+            tess_emit_micro_tri(o_cur, p_nxt, p_cur, vis_id, inst_mat, backface_cull);
+            j += 1u;
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let patch_n = min(bitcast<u32>(cfg.clip_ctrl.w), arrayLength(&patches));
+    if wg.x >= patch_n { return; }
+    let dp = patches[wg.x];
+    let tri_n = dp.span.y;
+    let first_tri = dp.span.x;
+    let inst_mat = (dp.span.z & 0xffffu) | ((dp.span.w & 0xffffu) << 16u);
+    let p_flags = bitcast<u32>(dp.max_flags.w);
+    let cfg_mode = cfg.grid_meta.w & 0xffffu;
+    let h_mode = select(p_flags & 0xffffu, cfg_mode, (p_flags & 0xffffu) == 0u);
+    let all_flags = (cfg.grid_meta.w | p_flags) & 0xffff0000u;
+    let backface_cull = (all_flags & TESS_FLAG_BACKFACE_CULL) != 0u;
+    let use_curv = (all_flags & TESS_FLAG_CURVATURE_BOOST) != 0u;
+    let p_max = bitcast<u32>(dp.min_max_subdiv.w);
+    let max_subdiv = clamp(select(cfg.grid_meta.x, p_max, p_max > 0u), 1u, 16u);
+    let disp_scale = select(cfg.disp_ctrl.x, dp.disp.x, dp.disp.x != 0.0);
+    let disp_bias = select(cfg.disp_ctrl.y, dp.disp.y, dp.disp.x != 0.0);
+    let uv_tile = select(cfg.disp_ctrl.zw, dp.disp.zw, (dp.disp.z > 0.0) && (dp.disp.w > 0.0));
+    let idx_cap = arrayLength(&coarse_indices);
+    let vtx_cap = arrayLength(&coarse_verts);
+
+    for (var tri = lane; tri < tri_n; tri += 64u) {
+        let base_i = (first_tri + tri) * 3u;
+        if (base_i + 2u) >= idx_cap { continue; }
+        let i0 = coarse_indices[base_i];
+        let i1 = coarse_indices[base_i + 1u];
+        let i2 = coarse_indices[base_i + 2u];
+        if (i0 >= vtx_cap) || (i1 >= vtx_cap) || (i2 >= vtx_cap) { continue; }
+        let v0 = coarse_verts[i0];
+        let v1 = coarse_verts[i1];
+        let v2 = coarse_verts[i2];
+
+        let k01 = tess_edge_factor(v0, v1, disp_scale, uv_tile, h_mode, max_subdiv, use_curv);
+        let k12 = tess_edge_factor(v1, v2, disp_scale, uv_tile, h_mode, max_subdiv, use_curv);
+        let k20 = tess_edge_factor(v2, v0, disp_scale, uv_tile, h_mode, max_subdiv, use_curv);
+        let k_max = max(k01, max(k12, k20));
+        atomicMax(&stats.max_factor_used, k_max);
+
+        // Unique non-zero base visibility ID encoding (patch + 1, coarse tri, micro-tri index).
+        let base_vis_id = ((((wg.x + 1u) & 0x3fffu) << 18u) | ((tri & 1023u) << 8u));
+
+        // Case 1: unsubdivided coarse triangle (far LOD -> 1 micro-triangle).
+        if k_max <= 1u {
+            let e0 = tess_eval_edge_vert(v0, v1, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
+            let e1 = tess_eval_edge_vert(v1, v2, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
+            let e2 = tess_eval_edge_vert(v2, v0, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
+            tess_emit_micro_tri(e0, e1, e2, base_vis_id | 1u, inst_mat, backface_cull);
+            continue;
+        }
+
+        // Case 2: uniform barycentric grid when all 3 edge factors match (`N^2` micro-tris).
+        if (k01 == k12) && (k12 == k20) {
+            let n = k01;
+            let inv_n = 1.0 / f32(n);
+            var sub_id = 1u;
+            for (var r = 0u; r < n; r++) {
+                let row_cols = n - r;
+                for (var c = 0u; c < row_cols; c++) {
+                    // Bottom-left (r, c), bottom-right (r, c+1), top-left (r+1, c)
+                    var va_e: TessEvalVert;
+                    var vb_e: TessEvalVert;
+                    var vc_e: TessEvalVert;
+                    if r == 0u {
+                        va_e = tess_eval_edge_vert(v0, v1, c, n, disp_scale, disp_bias, uv_tile, h_mode);
+                        vb_e = tess_eval_edge_vert(v0, v1, c + 1u, n, disp_scale, disp_bias, uv_tile, h_mode);
+                    } else {
+                        if c == 0u {
+                            va_e = tess_eval_edge_vert(v2, v0, n - r, n, disp_scale, disp_bias, uv_tile, h_mode);
+                        } else {
+                            let u0 = f32(c) * inv_n; let v_0 = f32(r) * inv_n;
+                            va_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u0) - v_0, u0, v_0), disp_scale, disp_bias, uv_tile, h_mode);
+                        }
+                        if (c + 1u) == row_cols {
+                            vb_e = tess_eval_edge_vert(v1, v2, r, n, disp_scale, disp_bias, uv_tile, h_mode);
+                        } else {
+                            let u1 = f32(c + 1u) * inv_n; let v_1 = f32(r) * inv_n;
+                            vb_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u1) - v_1, u1, v_1), disp_scale, disp_bias, uv_tile, h_mode);
+                        }
+                    }
+                    if c == 0u {
+                        vc_e = tess_eval_edge_vert(v2, v0, n - (r + 1u), n, disp_scale, disp_bias, uv_tile, h_mode);
+                    } else if (c + 1u) == row_cols {
+                        vc_e = tess_eval_edge_vert(v1, v2, r + 1u, n, disp_scale, disp_bias, uv_tile, h_mode);
+                    } else {
+                        let u2 = f32(c) * inv_n; let v_2 = f32(r + 1u) * inv_n;
+                        vc_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u2) - v_2, u2, v_2), disp_scale, disp_bias, uv_tile, h_mode);
+                    }
+                    tess_emit_micro_tri(va_e, vb_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                    sub_id += 1u;
+                    if (c + 1u) < row_cols {
+                        var vd_e: TessEvalVert;
+                        if (c + 2u) == row_cols {
+                            vd_e = tess_eval_edge_vert(v1, v2, r + 1u, n, disp_scale, disp_bias, uv_tile, h_mode);
+                        } else {
+                            let u3 = f32(c + 1u) * inv_n; let v_3 = f32(r + 1u) * inv_n;
+                            vd_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u3) - v_3, u3, v_3), disp_scale, disp_bias, uv_tile, h_mode);
+                        }
+                        tess_emit_micro_tri(vb_e, vd_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                        sub_id += 1u;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Case 3: Watertight ring-stitch triangulation for arbitrary distinct edge factors `(k01, k12, k20)`.
+        let s_inner = select(0u, k_max - 3u, k_max >= 3u);
+        if s_inner == 0u {
+            let center = tess_eval_point(v0, v1, v2, vec3f(1.0 / 3.0), disp_scale, disp_bias, uv_tile, h_mode);
+            var sub_id = 1u;
+            for (var e = 0u; e < k01; e++) {
+                let oa = tess_eval_edge_vert(v0, v1, e, k01, disp_scale, disp_bias, uv_tile, h_mode);
+                let ob = tess_eval_edge_vert(v0, v1, e + 1u, k01, disp_scale, disp_bias, uv_tile, h_mode);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                sub_id += 1u;
+            }
+            for (var e = 0u; e < k12; e++) {
+                let oa = tess_eval_edge_vert(v1, v2, e, k12, disp_scale, disp_bias, uv_tile, h_mode);
+                let ob = tess_eval_edge_vert(v1, v2, e + 1u, k12, disp_scale, disp_bias, uv_tile, h_mode);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                sub_id += 1u;
+            }
+            for (var e = 0u; e < k20; e++) {
+                let oa = tess_eval_edge_vert(v2, v0, e, k20, disp_scale, disp_bias, uv_tile, h_mode);
+                let ob = tess_eval_edge_vert(v2, v0, e + 1u, k20, disp_scale, disp_bias, uv_tile, h_mode);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                sub_id += 1u;
+            }
+            continue;
+        }
+
+        // Inset inner triangle `(I0, I1, I2)` + 3 watertight trapezoid zipper strips.
+        let inv_ring = 1.0 / f32(s_inner + 3u);
+        let major = f32(s_inner + 1u) * inv_ring;
+        let ib0 = vec3f(major, inv_ring, inv_ring);
+        let ib1 = vec3f(inv_ring, major, inv_ring);
+        let ib2 = vec3f(inv_ring, inv_ring, major);
+
+        var sub_id = 1u;
+        for (var r = 0u; r < s_inner; r++) {
+            let row_cols = s_inner - r;
+            for (var c = 0u; c < row_cols; c++) {
+                let ea = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r, c, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
+                let eb = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r, c + 1u, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
+                let ec = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r + 1u, c, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
+                tess_emit_micro_tri(ea, eb, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                sub_id += 1u;
+                if (c + 1u) < row_cols {
+                    let ed = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r + 1u, c + 1u, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
+                    tess_emit_micro_tri(eb, ed, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                    sub_id += 1u;
+                }
+            }
+        }
+        tess_emit_strip(v0, v1, v2, v0, v1, ib0, ib1, k01, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 128u, inst_mat, backface_cull);
+        tess_emit_strip(v0, v1, v2, v1, v2, ib1, ib2, k12, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 192u, inst_mat, backface_cull);
+        tess_emit_strip(v0, v1, v2, v2, v0, ib2, ib0, k20, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 224u, inst_mat, backface_cull);
+    }
+}
+"#
+}
+
+// ---------------------------------------------------------------------------
+// AdaptiveTessStage: Lazy Zero-Allocation GPU Compute Dice/Split Pipeline
+// ---------------------------------------------------------------------------
+
+struct TessGpuResources {
+    cfg_buf: pe_gpu_abi.Buffer
+    patches_buf: pe_gpu_abi.Buffer
+    verts_buf: pe_gpu_abi.Buffer
+    indices_buf: pe_gpu_abi.Buffer
+    heightmap_buf: pe_gpu_abi.Buffer
+    micro_tris_buf: pe_gpu_abi.Buffer
+    hw_indirect_buf: pe_gpu_abi.Buffer
+    stats_buf: pe_gpu_abi.Buffer
+    shader: pe_gpu_abi.ShaderModule
+    dice_pipe: pe_gpu_abi.ComputePipeline
+    dice_bg: pe_gpu_abi.BindGroup
+    max_patches: u32
+    max_verts: u32
+    max_indices: u32
+    max_height_words: u32
+    max_micro_tris: u32
+}
+
+/// GPU Adaptive Micro-Triangle Tessellation stage (`DicePatchGpu` -> `SwMicroTriQueue`).
+/// Strictly holds **0 allocated GPU bytes and 0 leases** whenever no displaced clusters exist!
+pub struct AdaptiveTessStage {
+    pub active_patches: u32 = 0u32
+    pub height_w: u32 = 0u32
+    pub height_h: u32 = 0u32
+    pub height_mode: u32 = TESS_HEIGHT_OFF
+    pub gpu_bytes: u64 = 0u64
+    gpu: Option<TessGpuResources> = .None
+}
+
+pub fn AdaptiveTessStage.new_empty() -> AdaptiveTessStage {
+    AdaptiveTessStage {}
+}
+
+pub fn AdaptiveTessStage.is_allocated(s: view AdaptiveTessStage) -> bool {
+    s.gpu is .Some(_)
+}
+
+pub fn AdaptiveTessStage.micro_tris_buffer(s: view AdaptiveTessStage) -> Option<pe_gpu_abi.Buffer> {
+    match s.gpu {
+        .Some(g) => .Some(g.micro_tris_buf)
+        .None => .None
+    }
+}
+
+pub fn AdaptiveTessStage.hw_indirect_buffer(s: view AdaptiveTessStage) -> Option<pe_gpu_abi.Buffer> {
+    match s.gpu {
+        .Some(g) => .Some(g.hw_indirect_buf)
+        .None => .None
+    }
+}
+
+pub fn AdaptiveTessStage.stats_buffer(s: view AdaptiveTessStage) -> Option<pe_gpu_abi.Buffer> {
+    match s.gpu {
+        .Some(g) => .Some(g.stats_buf)
+        .None => .None
+    }
+}
+
+/// Lazily allocates GPU buffers & compute pipeline ONLY when displaced clusters exist.
+pub fn AdaptiveTessStage.ensure_allocated(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    max_patches: u32,
+    max_verts: u32,
+    max_indices: u32,
+    max_height_words: u32,
+    max_micro_tris: u32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if max_patches == 0u32 { return }
+    let need_alloc = match s.gpu {
+        .None => true
+        .Some(g) => max_patches > g.max_patches
+            || max_verts > g.max_verts
+            || max_indices > g.max_indices
+            || max_height_words > g.max_height_words
+            || max_micro_tris > g.max_micro_tris
+    }
+    if !need_alloc { return }
+    s.leave(mut k)
+
+    let mp = std.num.max(max_patches, 1u32)
+    let mv = std.num.max(max_verts, 3u32)
+    let mi = std.num.max(max_indices, 3u32)
+    let mh = std.num.max(max_height_words, 4u32)
+    let mt = std.num.max(max_micro_tris, 64u32)
+
+    let cfg_bytes = std.Pod.pod_size<TessConfigGpu>()
+    let patch_bytes = mp.to_u64() * std.Pod.pod_size<DicePatchGpu>()
+    let vert_bytes = mv.to_u64() * std.Pod.pod_size<TessCoarseVertGpu>()
+    let idx_bytes = mi.to_u64() * 4u64
+    let hm_bytes = mh.to_u64() * 4u64
+    let mt_bytes = 16u64 + mt.to_u64() * std.Pod.pod_size<SwMicroTriGpu>()
+    let hw_bytes = std.Pod.pod_size<SwHwIndirectArgsGpu>()
+    let st_bytes = std.Pod.pod_size<TessStatsGpu>()
+
+    let cfg_buf = k.buffer(.Rest, "nanite_tess_cfg", cfg_bytes, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let patches_buf = k.buffer(.Geometry, "nanite_tess_patches", patch_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let verts_buf = k.buffer(.Geometry, "nanite_tess_verts", vert_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let indices_buf = k.buffer(.Geometry, "nanite_tess_indices", idx_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let heightmap_buf = k.buffer(.Rest, "nanite_tess_heightmap", hm_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let micro_tris_buf = k.buffer(.Rest, "nanite_tess_micro_tris", mt_bytes, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+    let hw_indirect_buf = k.buffer(.Rest, "nanite_tess_hw_indirect", hw_bytes, gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+    let stats_buf = k.buffer(.Rest, "nanite_tess_stats", st_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+
+    let shader = k.dev.create_shader_module("nanite_tess_dice", nanite_tess_dice_wgsl())?
+    let dice_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_tess_dice_split", false)?
+    let dice_bg = k.dev.create_bind_group(dice_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, cfg_buf),
+        whole(1u32, patches_buf),
+        whole(2u32, verts_buf),
+        whole(3u32, indices_buf),
+        whole(4u32, heightmap_buf),
+        whole(5u32, micro_tris_buf),
+        whole(6u32, hw_indirect_buf),
+        whole(7u32, stats_buf),
+    ])?
+
+    s.gpu_bytes = cfg_bytes + patch_bytes + vert_bytes + idx_bytes + hm_bytes + mt_bytes + hw_bytes + st_bytes
+    s.gpu = .Some(TessGpuResources {
+        cfg_buf, patches_buf, verts_buf, indices_buf, heightmap_buf
+        micro_tris_buf, hw_indirect_buf, stats_buf
+        shader, dice_pipe, dice_bg
+        max_patches: mp, max_verts: mv, max_indices: mi, max_height_words: mh, max_micro_tris: mt
+    })
+}
+
+/// Uploads coarse vertices, indices, and `DicePatchGpu` descriptors (keeps 0 allocation if `patches` is empty).
+pub fn AdaptiveTessStage.upload_scene(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    patches: [DicePatchGpu],
+    verts: [TessCoarseVertGpu],
+    indices: [u32],
+    max_micro_tris: u32,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if patches.is_empty() {
+        s.active_patches = 0u32
+        return
+    }
+    let has_displaced = for i in 0u64..patches.len() {
+        let d = std.simd.f32x4.to_array(patches[i].disp)
+        let mf = std.simd.f32x4.to_array(patches[i].max_flags)
+        let ms = std.simd.f32x4.to_array(patches[i].min_max_subdiv)
+        if d[0u64] != 0.0f32 || std.f32.to_bits(ms[3u64]) > 0u32 || std.f32.to_bits(mf[3u64]) != 0u32 {
+            break true
+        }
+    } else { false }
+    if !has_displaced && s.gpu is .None {
+        s.active_patches = 0u32
+        return
+    }
+    let hm_cap = std.num.max(s.height_w * s.height_h, 4u32)
+    s.ensure_allocated(mut k, patches.len().to_u32(), verts.len().to_u32(), indices.len().to_u32(), hm_cap, max_micro_tris)?
+    let .Some(g) = s.gpu else { return }
+    let p_bytes = std.pod.slice_to_bytes<DicePatchGpu>(patches)
+    k.dev.queue_write_buffer(g.patches_buf, 0u32, p_bytes.view_of())?
+    let v_bytes = std.pod.slice_to_bytes<TessCoarseVertGpu>(verts)
+    k.dev.queue_write_buffer(g.verts_buf, 0u32, v_bytes.view_of())?
+    let idx_pod = Vec.with_capacity<VisBinWordGpu>(indices.len())
+    for i in 0u64..indices.len() { idx_pod.push(VisBinWordGpu { word: indices[i] }) }
+    let i_bytes = std.pod.vec_as_bytes<VisBinWordGpu>(idx_pod)
+    k.dev.queue_write_buffer(g.indices_buf, 0u32, i_bytes)?
+    s.active_patches = patches.len().to_u32()
+}
+
+/// Uploads an R16 heightmap (`[u16]`) to `AdaptiveTessStage`.
+pub fn AdaptiveTessStage.upload_heightmap_r16(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    samples: [u16],
+) fails { pe_gpu_abi.AbiError } {
+    let words = tess_pack_heightmap_r16(samples)
+    s.upload_heightmap_words(mut k, width, height, words.view_of(), TESS_HEIGHT_R16)?
+}
+
+/// Uploads an RGBA8 heightmap (`[u8]`, R = height, A = alpha) to `AdaptiveTessStage`.
+pub fn AdaptiveTessStage.upload_heightmap_rgba8(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    rgba8: [u8],
+) fails { pe_gpu_abi.AbiError } {
+    let words = tess_pack_heightmap_rgba8(rgba8)
+    s.upload_heightmap_words(mut k, width, height, words.view_of(), TESS_HEIGHT_RGBA8)?
+}
+
+priv fn AdaptiveTessStage.upload_heightmap_words(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    words: [u32],
+    mode: u32,
+) fails { pe_gpu_abi.AbiError } {
+    s.height_w = std.num.max(width, 1u32)
+    s.height_h = std.num.max(height, 1u32)
+    s.height_mode = mode
+    let .Some(g) = s.gpu else { return }
+    let n = std.num.min(words.len(), g.max_height_words.to_u64())
+    if n == 0u64 { return }
+    let pod = Vec.with_capacity<VisBinWordGpu>(n)
+    for i in 0u64..n { pod.push(VisBinWordGpu { word: words[i] }) }
+    let bytes = std.pod.vec_as_bytes<VisBinWordGpu>(pod)
+    k.dev.queue_write_buffer(g.heightmap_buf, 0u32, bytes)?
+}
+
+/// Updates the per-frame `TessConfigGpu` uniform and clears queue/stats headers, then dispatches
+/// `nanite_tess_dice_split` on the GPU.
+pub fn AdaptiveTessStage.encode_dice(
+    s: view AdaptiveTessStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: TessConfigGpu,
+) fails { pe_gpu_abi.AbiError } {
+    if s.active_patches == 0u32 { return }
+    let .Some(g) = s.gpu else { return }
+    let cfg_bytes = std.pod.to_bytes<TessConfigGpu>(cfg)
+    k.dev.queue_write_buffer(g.cfg_buf, 0u32, cfg_bytes.view_of())?
+    let q_hdr: Vec<SwMicroTriQueueHeader> = [SwMicroTriQueueHeader {
+        dispatch_x: 0u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 0u32
+    }]
+    k.dev.queue_write_buffer(g.micro_tris_buf, 0u32, std.pod.vec_as_bytes<SwMicroTriQueueHeader>(q_hdr))?
+    let hw_hdr: Vec<SwHwIndirectArgsGpu> = [SwHwIndirectArgsGpu.empty()]
+    k.dev.queue_write_buffer(g.hw_indirect_buf, 0u32, std.pod.vec_as_bytes<SwHwIndirectArgsGpu>(hw_hdr))?
+    let st_hdr: Vec<TessStatsGpu> = [TessStatsGpu.zero()]
+    k.dev.queue_write_buffer(g.stats_buf, 0u32, std.pod.vec_as_bytes<TessStatsGpu>(st_hdr))?
+
+    run_over(mut enc, "nanite_tess_dice_split", g.dice_pipe, g.dice_bg, s.active_patches, 1u32)
+}
+
+/// Releases all GPU buffers, bind groups, pipelines, and shader modules (0 leaked GPU leases).
+pub fn AdaptiveTessStage.leave(mut s: AdaptiveTessStage, mut k: Keeper) {
+    if s.gpu is .Some(g) {
+        k.release_buffer(.Rest, g.cfg_buf)
+        k.release_buffer(.Geometry, g.patches_buf)
+        k.release_buffer(.Geometry, g.verts_buf)
+        k.release_buffer(.Geometry, g.indices_buf)
+        k.release_buffer(.Rest, g.heightmap_buf)
+        k.release_buffer(.Rest, g.micro_tris_buf)
+        k.release_buffer(.Rest, g.hw_indirect_buf)
+        k.release_buffer(.Rest, g.stats_buf)
+        k.let_go([g.dice_bg.lease, g.dice_pipe.lease, g.shader.lease])
+    }
+    s.gpu = .None
+    s.active_patches = 0u32
+    s.gpu_bytes = 0u64
+}
