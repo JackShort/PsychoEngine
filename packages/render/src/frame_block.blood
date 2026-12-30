@@ -90,6 +90,8 @@ pub struct Lens {
     pub viewmodel: Option<bool> = .None
     /// A mono display correction applied after resolving the rig and before drawing.
     pub look_preview: Option<LookPreview> = .None
+    /// The level stands still, as behind a menu. What shows no motion is then a plain average of many pictures.
+    pub still: bool = false
     /// Authored minimum horizontal framing. Tracked displays own their frusta.
     pub reference_aspect: Option<f32> = .None
 }
@@ -307,6 +309,8 @@ pub struct Onward {
     pub fresh: bool = true
     /// Pictures since the last fresh one
     pub settled: u32 = 0u32
+    /// Pictures since the level stands still
+    pub stood: u32 = 0u32
     /// Pictures that bounced light has gathered over
     pub lit: u32 = 0u32
     pub aside: pe_math.Vec2 = pe_math.Vec2.new(0.0f32, 0.0f32)
@@ -325,6 +329,15 @@ pub struct Onward {
 /// Least share of a new picture, `pictures` after a cut. The first ones get a plain average, which
 /// covers every place that the picture moves to once.
 fn settling(pictures: u32, places: u32) -> f32 { if pictures < places { 1.0f32 / (pictures + 1u32).to_f32() } else { 0.0f32 } }
+
+/// Pictures that a still view goes through all its places in, over and over, before new ones no longer count for less.
+const STANDS_FOR: u32 = 128u32
+/// As many pictures the history stands for when a view comes to rest.
+const STOOD_BEFORE: u32 = 10u32
+
+/// The share of a new picture in a view that stands still for so many of them. A thin light that only one
+/// of the places meets then no longer blinks, and edges get as fine as all the places together show them.
+fn still_share(pictures: u32) -> f32 { 1.0f32 / std.num.min(pictures.saturating_add(STOOD_BEFORE), STANDS_FOR).to_f32() }
 
 /// Metres that a camera may move from one picture to the next before it counts as a cut.
 fn jump_limit(sight: f32) -> f32 { pe_math.f32_max(sight * 0.1f32, 8.0f32) }
@@ -363,7 +376,7 @@ fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: Fram
     }
     f.row(OFF_FRAME_OPTICS, pe_math.Vec4.new(optics.x, optics.y * of.shown[1u64].to_f32(), optics.z, optics.w))
     f.row(OFF_FRAME_EXPOSURE_CTRL, now.adapts)
-    f.row(OFF_FRAME_MOTION_CTRL, now.streaks.truncate().extend(settling(of.settled, tsr_jitter_phases(of.scale))))
+    f.row(OFF_FRAME_MOTION_CTRL, now.streaks.truncate().extend(if of.stood > 0u32 { -still_share(of.stood) } else { settling(of.settled, tsr_jitter_phases(of.scale)) }))
     f.word(OFF_FRAME_COUNTS + 12u64, of.lit)
     f.words(OFF_FRAME_SETTINGS, [if of.compact { 1u32 } else { 0u32 }, if of.fresh { 1u32 } else { 0u32 }, of.debug, of.bounce])
     let (before, aim, planes) = (last.row_at(OFF_FRAME_LENS), last.row_at(OFF_FRAME_VIEW).truncate(), last.row_at(OFF_FRAME_CLIP_PLANES))

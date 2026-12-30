@@ -66,17 +66,18 @@ test('the local effects clock follows the camera through interpolation, a tick l
   assert.equal(menu.draw.seconds,3)
 })
 
-test('a level preview holds the subpixel sample and preserves the gameplay camera policy',async()=>{
+test('the picture behind a menu says that the level stands still, and play does not',async()=>{
   const worker=await create('preview')
   worker.setup(request)
   const menu=await worker.frame({menu:true,time:1})
   const next=await worker.frame({menu:true,time:1.1,camera:{...request,jitter:true}})
-  assert.equal(menu.draw.jitter,false)
-  assert.equal(next.draw.jitter,false)
+  assert.equal(menu.draw.still,true)
+  assert.equal(menu.draw.jitter,undefined)
+  assert.equal(next.draw.still,true)
+  assert.equal(next.draw.jitter,true)
   const play=await worker.frame({speed:1,elapsed:1/120})
+  assert.equal(play.draw.still,undefined)
   assert.equal(play.draw.jitter,undefined)
-  const custom=await worker.frame({camera:{...request,jitter:true}})
-  assert.equal(custom.draw.jitter,true)
 })
 
 test('unarmed and menu views never construct an index',async()=>{

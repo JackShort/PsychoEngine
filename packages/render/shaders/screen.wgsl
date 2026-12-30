@@ -1544,6 +1544,13 @@ override holding:bool=true;
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
     }
+    // Behind a menu the level stands still: a plain average over all places the picture moves to,
+    // which no single one of them may cut down.
+    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
+        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
+        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+    }
     let dim=f.screen.zw;
     let inv=1./dim;
     let pos=old*dim;

@@ -1,0 +1,46 @@
+/// A view in which nothing moves, as the level behind a menu, on the real card.
+namespace pe.ffi.wgpu
+
+/// `count` pictures one after the other, half as large as they are shown, after 200 that nobody looks at.
+priv fn pictures_at_rest(ctx: u64, p: pe_render.Picture, count: u32) -> Vec<Vec<u32>> needs { WgpuRaw, std.test.Asserts } {
+    let out: Vec<Vec<u32>> = []
+    let shown = [p.lens.width * 2u32, p.lens.height * 2u32]
+    let k = pe_render.Keeper.new(shown[0u64], shown[1u64], 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions { shown: .Some(shown) }) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return [] } }
+    for i in 0u32..200u32 + count {
+        let sent = match painter.next(mut k, p, pe_render.Onset { cut: i == 0u32, read: i >= 200u32 }) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("picture", why, ""); return [] } }
+        send(ctx, mut k.dev)
+        assert k.dev.complete_fence(sent)
+        if i >= 200u32 { out.push(answer(ctx, pe_render.PICTURE_READBACK, (shown[0u64] * shown[1u64]).to_u64())) }
+    }
+    WgpuRaw.clear_resources(ctx)
+    out
+}
+
+/// How many pixels are ever apart from the first picture by more than `by` in a channel.
+priv fn restless(all: Vec<Vec<u32>>, by: u32) -> u64 needs { std.test.Asserts } {
+    let most = 0u64
+    for i in 1u64..all.len() { most = std.num.max(most, unlike(all[0u64], all[i], by)) }
+    most
+}
+
+test "a thin light does not blink where the level stands still" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let p = boxes_at([pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)])?
+        // Strips far thinner than a pixel, a little aslant, so that they pass between the places of many pixels.
+        for i in 0u32..6u32 {
+            let turn = pe_math.Quat.from_rotation_y(0.07f32 * (i.to_f32() + 1.0f32))
+            p.models.placed.push(pe_render.Placed {
+                mesh: 0u32, tag: 3000u32 + i, look: pe_render.Look { color: pe_math.Vec3.zero(), glow: pe_math.Vec3.splat(6.0f32) }
+                place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.new(12.0f32, 0.012f32, 0.012f32), turn, pe_math.Vec3.new(0.0f32, 0.4f32 + 0.5f32 * i.to_f32(), 2.0f32))
+            })
+        }
+        let usual = restless(pictures_at_rest(ctx, p, 17u32), 10u32)
+        p.lens.still = true
+        let calm = pictures_at_rest(ctx, p, 17u32)
+        std.test.assert_eq("pixels that blink, of ${usual} in play", restless(calm, 10u32), 0u64)
+        assert usual > 0u64
+    }
+}

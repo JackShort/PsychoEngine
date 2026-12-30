@@ -1817,9 +1817,9 @@ async function render(data) {
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
      ...camera,live:true}
-  // A stationary level preview should not cycle subpixel coverage on
-  // narrow lights. Keep the normal sampling policy for play, XR and film.
-  if(data.menu&&!sample&&!stereo)opts.jitter=false
+  // Behind a menu the level stands still. The renderer averages many pictures
+  // there, so that thin lights do not blink and edges stay smooth.
+  if(data.menu&&!sample&&!stereo)opts.still=true
   if(hold)opts.tilesOnly=true
   // Light comes to rest behind the curtain, with all the rays the card can take.
   if(data.curtain)opts.hurry=true
