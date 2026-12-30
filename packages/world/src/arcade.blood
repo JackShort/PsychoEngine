@@ -255,11 +255,12 @@ pub fn authored_world_pose(project: Project, terrain: Terrain, entity_idx: u64) 
 fn stream_member_pose(
     project: Project, terrain: Terrain, live: Option<StreamLive>, grid: Option<CellGrid>,
     entity_idx: u64, parked: Option<(CellAddress, [f32; 4])>,
+    offset: [f32; 3] = [0.0f32; 3],
 ) -> Result<Presentation, str> {
     if live is .Some(st) && grid is .Some(g) {
         return st.member_pose(project, terrain, g, entity_idx, parked)
     }
-    .Ok(authored_world_pose(project, terrain, entity_idx))
+    .Ok(pose_from_root(project, terrain, entity_idx, .None, offset))
 }
 
 fn StreamLive.member_pose(
@@ -287,7 +288,7 @@ fn StreamLive.member_pose(
     .Ok(authored_world_pose(project, terrain, entity_idx))
 }
 
-priv fn pose_from_root(project: Project, terrain: Terrain, entity_idx: u64, root: Option<Presentation>) -> Presentation {
+priv fn pose_from_root(project: Project, terrain: Terrain, entity_idx: u64, root: Option<Presentation>, offset: [f32; 3] = [0.0f32; 3]) -> Presentation {
     let n = project.scene.entities.len()
     let chain = Vec.new<u64>()
     let cur: Option<u64> = .Some(entity_idx)
@@ -311,9 +312,9 @@ priv fn pose_from_root(project: Project, terrain: Terrain, entity_idx: u64, root
                 Presentation { translation: wt, rotation: wq, scale: ws }
             }
             .None => {
-                let x = at.translation[0u64]
-                let y = at.translation[1u64]
-                let z = at.translation[2u64]
+                let x = at.translation[0u64] + offset[0u64]
+                let y = at.translation[1u64] + offset[1u64]
+                let z = at.translation[2u64] + offset[2u64]
                 let rq = pe_math.Quat.from_xyzw(at.rotation[0u64], at.rotation[1u64], at.rotation[2u64], at.rotation[3u64]).normalize()
                 Presentation {
                     translation: [x, y + terrain.height(x, z), z]
@@ -897,6 +898,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     let setup = ActorSetup.read(project, mut sdk)
     // Determine which entities start in the opening level (discrete multi-level OR streamed cells!)
     let level_rt = LevelRuntime.from_project(project)?
+    let placement = if level_rt is .Some(lv) { project.shared_placement(lv.active_level)? } else { SharedPlacement {} }
     let terrain = if level_rt is .Some(lv) && project.game.play is .Some(play) && play.levels is .Some(plan) {
         project.level_ground(plan, lv.active_level, lv.grid, lv.stream)?
     } else { project.game.terrain_or_default() }
@@ -944,7 +946,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         if !setup.roster.includes(e) { continue }
         let wp = match level_rt {
             .Some(lv) if lv.stream is .Some(_) => stream_member_pose(project, terrain, lv.stream, lv.grid, i, .None)?
-            _ => authored_world_pose(project, terrain, i)
+            _ => pose_from_root(project, terrain, i, .None, placement.offset(i))
         }
         let (pose, actor) = setup.instantiate(e, wp)
         let is_pooled = !actor.active
@@ -978,7 +980,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
             let .Some(spec) = e.soft_body else { continue }
             let wp = match level_rt {
                 .Some(lv) if lv.stream is .Some(_) => stream_member_pose(project, terrain, lv.stream, lv.grid, i, .None)?
-                _ => authored_world_pose(project, terrain, i)
+                _ => pose_from_root(project, terrain, i, .None, placement.offset(i))
             }
             let entry = spec.instantiate(e.id, wp, phys)?
             phys.insert_softbody_entry(move entry)?
@@ -1061,7 +1063,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
         let .Some(mcfg) = e.mover else { continue }
         let wp = match a.poses.get_view(e.id) {
             .Some(p) => p.at
-            .None => authored_world_pose(project, a.terrain, idx)
+            .None => pose_from_root(project, a.terrain, idx, .None, placement.offset(idx))
         }
         let yaw = arcade_quat_yaw(wp.rotation)
         let has_capsule = match e.body {
@@ -3212,6 +3214,7 @@ pub fn Arcade.switch_level(
     let phys = Physics.with_body_limit(play.physics.clone_config(), budgets.world.bodies)?
     phys.limit_pairs(budgets.world.pairs)
     let sdk = SdkStore.new(target_level)
+    let placement = project.shared_placement(target_level)?
     let setup = ActorSetup.read(project, mut sdk)
     let spots = pe_codec.SortedMap.new<str>()
     let policies = pe_codec.SortedMap.new<str>()
@@ -3225,7 +3228,7 @@ pub fn Arcade.switch_level(
         let idx = indices[k]
         let e = project.scene.entities[idx]
         if !setup.roster.includes(e) { continue }
-        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None)?
+        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let (pose, actor) = setup.instantiate(e, wp)
         if carried_poses.get_view(e.id) is .Some(cp) {
@@ -3258,7 +3261,7 @@ pub fn Arcade.switch_level(
         let e = project.scene.entities[idx]
         if !setup.roster.includes(e) { continue }
         let .Some(spec) = e.soft_body else { continue }
-        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None)?
+        let wp = stream_member_pose(project, terrain, next_stream_opt, next_grid_opt, idx, .None, placement.offset(idx))?
         if carried_poses.get_view(e.id) is .Some(cp) { wp = cp.at }
         let entry = spec.instantiate(e.id, wp, phys)?
         phys.insert_softbody_entry(move entry)?
@@ -3298,6 +3301,7 @@ pub fn Arcade.switch_level(
         let cam_e = project.scene.entities[indices[ci]]
         if cam_e.camera is .Some(cam) {
             let lens = Lens.opening(project.position(cam_e), cam.target, cam.fov)
+            lens.translate_opening(placement.offset(indices[ci]))
             lens.reference_aspect = cam.reference_aspect
             lens.near_meters = cam.near_meters
             lens.far_meters = cam.far_meters

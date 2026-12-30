@@ -1990,6 +1990,8 @@ pub struct PlaySession {
     view_camera: Option<world.PresentationLens> = .None
     follows_default: bool = true
     camera_cut: bool = true
+    /// A new run may reuse the stage at the same level and tick.
+    stage_replaced: bool = false
     /// Most recently presented listener. Simulation and saves retain the authored camera.
     arm_listener: Option<world.Lens> = .None
     pub root: str
@@ -3674,7 +3676,16 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     let _ = s.progress.attach_run(mut fresh,false,false,now_ns/1_000_000u64)
     s.ticks.forget(mut s.compiled)
     s.run = .Some(move fresh)
+    s.stage_replaced = true
     .Ok(())
+}
+
+/// The fresh run already owns its opening poses. Publish them before play
+/// resumes, even in a menu where the simulation stays at tick zero.
+fn PlaySession.sync_replacement(mut s: PlaySession, mut scene: ShownScene, same_level: bool) {
+    if !s.stage_replaced { return }
+    s.stage_replaced = false
+    if same_level && s.run is .Some(r) { scene.relocate(r.state.play, r.state.tick) }
 }
 
 fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
@@ -5262,9 +5273,13 @@ needs {
         }
         flush_desktop_ops(mut session, project, mut devices, mut speaker, now, false)
         {
-            let a_view_op: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
-            let cur_level_op = desktop_active_level_id(project, a_view_op)
+            let cur_level_op = match session.run {
+                .Some(r) => desktop_active_level_id(project, .Some(r.state.play))
+                .None => desktop_active_level_id(project, .None)
+            }
+            session.sync_replacement(mut shown.scene, cur_level_op == shown.shown_level)
             if cur_level_op != shown.shown_level {
+                let a_view_op: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
                 session.level_id = cur_level_op.clone()
                 let sz_op = picture_size(window.seen)
                 let saved_pretend = shown.pools.pretend_mib

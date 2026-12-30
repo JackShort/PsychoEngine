@@ -33,6 +33,8 @@ pub struct LevelScene {
     pub terrain_json: Option<str> = .None
     /// Complete environment for this discrete scene, resolved on entry.
     pub environment_json: Option<str> = .None
+    /// World-space translation of shared actor roots when this level opens.
+    pub shared_translation: [f32; 3] = [0.0f32; 3]
 }
 
 pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
@@ -45,6 +47,7 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
             tags: s.tags.clone()
             terrain_json: match s.terrain_json { .Some(t) => .Some(t.clone()), .None => .None }
             environment_json: match s.environment_json { .Some(e) => .Some(e.clone()), .None => .None }
+            shared_translation: s.shared_translation
             camera: match s.camera { .Some(c) => .Some(c.clone()), .None => .None }
         })
     }
@@ -80,6 +83,7 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
         let .Some(s) = Fields.of(move v, "${f.path}.scenes.${id}", mut f.found) else { continue }
         p.scenes.push(LevelScene { id: move id, roots: s.texts("roots"), tags: s.texts("tags"), camera: s.maybe_text("camera"),
             environment_json: match move s.maybe("environment") { .Some(e) => .Some(e.encode()), .None => .None },
+            shared_translation: s.triple("sharedTranslation", [0.0f32; 3]),
             terrain_json: match move s.maybe("terrain") { .Some(t) => .Some(t.encode()), .None => .None } })
         s.leave(mut f.found)
     }
@@ -256,6 +260,28 @@ pub fn Project.select_opening_level(mut p: Project, id: str) -> Result<(), str> 
         p.game.play = .Some(move updated)
     }
     .Ok(())
+}
+
+/// Resolve once per entry. Every descendant uses the same translation
+/// as its root. The authored project stays untouched on retries and visits.
+struct SharedPlacement {
+    delta: [f32; 3] = [0.0f32; 3]
+    owners: Vec<str> = []
+}
+
+fn Project.shared_placement(p: Project, level: str) -> Result<SharedPlacement, str> {
+    if p.game.play is .Some(play) && play.levels is .Some(plan) && !plan.streamed && !plan.shared.is_empty() {
+        for scene in plan.scenes {
+            if scene.id == level && scene.shared_translation != [0.0f32; 3] {
+                return .Ok(SharedPlacement { delta: scene.shared_translation, owners: p.level_owners(plan)? })
+            }
+        }
+    }
+    .Ok(SharedPlacement {})
+}
+
+fn SharedPlacement.offset(s: SharedPlacement, index: u64) -> [f32; 3] {
+    if index < s.owners.len() && s.owners[index].is_empty() { s.delta } else { [0.0f32; 3] }
 }
 
 /// The same for any level of a plan.
