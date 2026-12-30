@@ -5,11 +5,49 @@ namespace pe_player_desktop
 priv const OWN_LOOKS_SIZE: [u32; 2] = [320u32, 180u32]
 priv const OWN_GLOWS: [str; 5] = ["red: a box", "green: the ground", "blue: one piece of a model", "yellow: a box that its code cuts", "magenta: a box that its code lifts"]
 
+priv fn own_squares_model(move maps: Vec<Vec<u8>>) -> Vec<u8> {
+    let (base, fine) = (art.VisualStream.new(), art.VisualStream.new())
+    let m = art.Model.none()
+    m.source = "model"
+    let ranges = Vec.new<[u32; 2]>()
+    for k in 0u32..4u32 {
+        let left = k.to_f32() * 1.2f32
+        for (x, y) in [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)] {
+            let v = art.ModelVertex.new(pe_math.Vec3.new(left + x, y, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+            v.color = if k == 3u32 { [255u8, 255u8, 255u8, 0u8] } else { [255u8, 255u8, 255u8, 255u8] }
+            base.vertices.push(v)
+            fine.vertices.push(v)
+        }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { base.indices.push(4u32 * k + i) }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 1u32, 3u32, 1u32, 2u32, 3u32] { fine.indices.push(4u32 * k + i) }
+        ranges.push([12u32 * k, 12u32])
+        let piece = art.Piece { first: 6u32 * k, count: 6u32, min: [left, 0.0f32, 0.0f32], max: [left + 1.0f32, 1.0f32, 0.0f32] }
+        piece.material.roughness = 0.9f32
+        piece.material.color = if k == 1u32 { [1.0f32, 0.0f32, 0.0f32, 1.0f32] } else { [0.0f32, 1.0f32, 0.0f32, 1.0f32] }
+        piece.material.blend = k == 2u32
+        if k == 0u32 { piece.node = .Some(0u64); piece.boxes = [[piece.min, piece.max]] }
+        if k == 1u32 { piece.skin = .Some(0u64) }
+        if k == 0u32 && !maps.is_empty() {
+            piece.material.color = [1.0f32; 4]
+            piece.material.texture = .Some(0u32)
+            piece.material.relief_map = .Some(1u32)
+            piece.material.layer_map = .Some(2u32)
+        }
+        m.pieces.push(move piece)
+    }
+    m.detail = .Some(art.ModelDetail { page: 0u32, threshold: 200.0f32, ranges: move ranges })
+    let up = world.BoneTrs.identity()
+    up.translation = [0.0f32, 2.0f32, 0.0f32]
+    m.rig.nodes = [world.RigNode { name: "top", parent: .None, rest: up, matrix: .None }]
+    m.rig.skins = [world.RigSkin { joints: [0u64], inverse: [pe_math.Mat4.identity()] }]
+    art.ModelFile { model: move m, stream: move base, detail: move fine, maps: move maps }.write()
+}
+
 priv fn own_looks_project(dir: str) -> Result<(), str> needs { std.sys.Fs } {
     let box = |id: str, at: str, material: str| "{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":${at}},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,1,1.5],\"color\":\"#404040\",\"material\":\"${material}\"}}}"
     let model = "{\"id\":\"squares\",\"name\":\"squares\",\"components\":{\"Transform\":{\"translation\":[0.6,0.5,0.5]},\"Visual\":{\"kind\":\"model\",\"asset\":\"squares\",\"materials\":{\"1\":\"paint-blue\"}}}}"
     own_ground_project(dir, ",${box("whole", "[-3,0.5,0]", "paint")},${box("cut", "[-1,0.5,1.5]", "fence")},${box("lifted", "[-1,0.5,-1]", "lift")},${model}")?
-    let file = squares_model([])
+    let file = own_squares_model([])
     let digest = pe_codec.hex_encode(std.hash.blake3(file.view_of()))
     let glows = |color: str| "var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = ${color};\\nreturn o;"
     let texts: [(str, str); 4] = [

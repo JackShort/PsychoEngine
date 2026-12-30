@@ -1,0 +1,142 @@
+/// Authoring-only desktop player entrypoint (`target/native/authoring/psychoengine-player`).
+/// Includes the full GPU Path Tracer, Light Baker, Fluid Studio, diagnostics, and `--preview-worker` session.
+/// Never ships inside exported games (see `scripts/native_player.py`).
+namespace pe_player_authoring
+
+/// Authoring player runner (invoked from `pe_player_authoring.main`).
+/// Lives strictly inside `targets/author-worker`, never linked into shipping `player-desktop`.
+pub fn run_authoring_entry() -> u8
+needs {
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Threads,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    pe.ffi.net_tls.NetTlsRaw,
+    pe_script.GameDlRaw,
+    std.Unsafe,
+}
+fails { std.sys.IoError } {
+    pe.ffi.sdl3.Sdl3Raw.win_attach_console()
+    let raw_args = pe_player_desktop.collect_cli_args()
+    let cli = pe_player_desktop.parse_cli(raw_args.view_of())
+    if cli.mistake is .Some(why) {
+        std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+        return 1u8
+    }
+    if cli.prepare_live is .Some(root) { return pe_player_desktop.run_prepare_live(root, cli.dev_game)? }
+    if cli.live {
+        if pe_player_desktop.run_live() is .Err(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
+        }
+        return 0u8
+    }
+    if cli.route is .Some(_) {
+        let _ = try std.sys.Stdio.write_out(pe_player_desktop.ready_line())
+        if pe_player_desktop.run_route_compiled(cli) is .Err(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
+        }
+        return 0u8
+    }
+    if cli.project is .Some(root) {
+        let _ = try std.sys.Stdio.write_out(pe_player_desktop.ready_line())
+        let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
+        match pe_player_desktop.draw_project(root, to, cli) {
+            .Ok(lacks) => {
+                for i in 0u64..lacks.len() { std.sys.Stdio.eprintln(lacks[i]) }
+                std.sys.Stdio.write_out("project_png=${to}\n")?
+                return 0u8
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+    }
+    if cli.play is .Some(root) {
+        let resolved = match pe_player_desktop.locate_content(.Some(root.clone())) {
+            .Ok(found) => found
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+        match pe_player_desktop.play_project(resolved, cli) {
+            .Ok(code) => return code
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+    }
+    let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
+    if !run_headless {
+        if pe_player_desktop.locate_content(.None) is .Ok(content_dir) {
+            match pe_player_desktop.play_project(content_dir, cli) {
+                .Ok(code) => return code
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+        }
+        match pe_player_desktop.run_interactive_windowed_player(cli) {
+            .Ok(_) => return 0u8
+            .Err(err) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if cli.preview_worker_listen {
+        if cli.preview_worker_dir is .Some(dir) {
+            match pe_player_desktop.run_authoring_preview_worker_listen(cli, dir) {
+                .Ok(_) => return 0u8
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop preview-worker: ${err}")
+                    return 1u8
+                }
+            }
+        }
+    }
+    pe_player_desktop.finish_headless_summary(cli, pe_player_desktop.run_authoring_vertical_slice(cli))?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Threads.Live,
+        pe.ffi.sdl3.Sdl3Raw,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.crash.CrashRaw,
+        pe.ffi.net_tls.NetTlsRaw,
+        pe_script.GameDlRaw,
+        std.Unsafe,
+    } {
+        if pe_player_desktop.try_run_fluid_worker_from_env() is .Some(code) { return code }
+        run_authoring_entry()?
+    }
+}

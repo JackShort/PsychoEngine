@@ -232,7 +232,7 @@ pub struct NativeGpuBackend {
     pub last_stats: NativeDispatchStats
 }
 
-priv fn adapter_name_str(info: pe.ffi.wgpu.PeWgpuAdapterInfo) -> str {
+pub fn adapter_name_str(info: pe.ffi.wgpu.PeWgpuAdapterInfo) -> str {
     let n = info.name_len.to_u64()
     let cap = if n < 96u64 { n } else { 96u64 }
     let b = std.bytes.Bytes.with_capacity(cap)
@@ -1317,4 +1317,65 @@ pub fn NativeGpuBackend.close(mut b: NativeGpuBackend) needs { pe.ffi.wgpu.WgpuR
         pe.ffi.wgpu.WgpuRaw.context_destroy(b.wgpu_ctx)
         b.wgpu_ctx = 0u64
     }
+}
+
+/// Synchronous GPU buffer readback helper over `pe.ffi.wgpu.WgpuRaw.take_readback`.
+pub fn gpu_pt_readback_bytes(ctx: u64, req_id: u32, size: u64) -> Result<Vec<u8>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let out = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let polls = 0u32
+    while got == -3i64 && polls < 20_000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            polls += 1u32
+        }
+    }
+    if got != size.to_i64() {
+        return .Err("GPU path tracer readback ${req_id} failed (got ${got}, wanted ${size}): ${last_words(ctx)}")
+    }
+    .Ok(move out)
+}
+
+/// Initializes a `Painter` on `ctx` with sky, finest textures, and one frame commit so `@group(0)`
+/// (`FrameBlock`, `sky_image`, `OESceneLamp`s, `wear` textures, `surfaces`, `Finish`) is live on GPU.
+pub fn gpu_pt_open_and_prime_painter(
+    ctx: u64,
+    mut keeper: pe_render.Keeper,
+    picture: pe_render.Picture,
+    move air: pe_render.FirstAir,
+    still: Option<StillOptions> = .None,
+) -> Result<pe_render.Painter, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let smooth: pe_render.AntiAliasing = if still is .Some(_) { .Tsr } else { .Off }
+    let jitter = match still { .Some(s) => s.jitter, .None => false }
+    let painter = match pe_render.Painter.open(mut keeper, picture, pe_render.PainterOptions { smooth, skin: false }) {
+        .Ok(p) => move p
+        .Err(why) => return .Err("GPU path tracer painter open failed: ${why}")
+    }
+    if !picture.air.sky.base.is_empty() {
+        if painter.hang_sky(mut keeper, picture.air.sky, picture.tier.is_compact()) is .Err(why) {
+            return .Err("GPU path tracer sky setup failed: ${why}")
+        }
+        while painter.refine_sky(mut keeper)? {
+            let _ = send_and_wait(ctx, mut keeper)?
+        }
+    }
+    if painter.bring_first(mut keeper, picture, mut air) is .Err(why) {
+        return .Err("GPU path tracer air setup failed: ${why}")
+    }
+    for _ in 0u64..(2u64 * picture.textures.all.len() + 1u64) {
+        let more = match painter.load_finest(mut keeper, picture) {
+            .Ok(y) => y
+            .Err(why) => return .Err("GPU path tracer texture load failed: ${why}")
+        }
+        let _ = send_and_wait(ctx, mut keeper)?
+        if !more { break }
+    }
+    painter.fly_first(picture, air)
+    if painter.next(mut keeper, picture, pe_render.Onset { cut: true, jitter }) is .Err(why) {
+        return .Err("GPU path tracer prime frame failed: ${why}")
+    }
+    let _ = send_and_wait(ctx, mut keeper)?
+    .Ok(move painter)
 }

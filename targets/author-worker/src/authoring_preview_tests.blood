@@ -1,0 +1,891 @@
+/// Authoring `--preview-worker` end-to-end GPU tests (request files, diagnostics, path tracer,
+/// light baker, debug-draw, metals/milky parity, and cutscene pictures).
+namespace pe_player_desktop
+
+priv fn test_read_f32_le(b: [u8], off: u64) -> f32 {
+    let w = b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(w)
+}
+
+priv fn test_read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn test_verify_png_header(png: [u8], want_w: u32, want_h: u32) -> bool {
+    if png.len() < 33u64 { return false }
+    if png[0u64] != 137u8 || png[1u64] != 80u8 || png[2u64] != 78u8 || png[3u64] != 71u8 { return false }
+    if png[12u64] != 73u8 || png[13u64] != 72u8 || png[14u64] != 68u8 || png[15u64] != 82u8 { return false }
+    let w = test_read_u32_be(png, 16u64)
+    let h = test_read_u32_be(png, 20u64)
+    w == want_w && h == want_h
+}
+
+test "preview-worker opens request files and renders real GPU PNGs that change with camera, tick, and scene" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.sdl3.Sdl3Raw,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.crash.CrashRaw,
+        pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let wdir = "/tmp/pe-test-pw-reqfile"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let run_req = |req_json: str| -> Result<(DesktopRunSummary, Vec<u8>, str), str> {
+            std.sys.Fs.write("${wdir}/preview_request.json", std.bytes.of_str(req_json)) catch {
+                _ => return .Err("write req failed")
+            }
+            let cli = DesktopCli {
+                headless: true, self_test: false, preview_worker_dir: .Some(wdir.clone())
+                screenshot_path: .None, project: .None, play: .None, live: false
+                graphics_memory_mib: .None, frames: 1u32, max_frames: 0u32
+                width: 240u32, height: 135u32, window_size: usual_window_size()
+                window_mode: .Windowed, mistake: .None
+            }
+            let summary = match run_authoring_vertical_slice(cli) {
+                .Ok(output) => move output
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("preview failed for ${req_json}: ${err}")
+                    return .Err(err)
+                }
+            }
+            let png = std.sys.Fs.read("${wdir}/image.png") catch { _ => return .Err("missing image.png") }
+            let resp = std.sys.Fs.read_text("${wdir}/preview_response.json") catch { _ => return .Err("missing response") }
+            .Ok((move summary, move png, resp))
+        }
+
+        // 1. first-game at tick 0 (box suspended at y = 3)
+        let .Ok((s0, png0, resp0)) = run_req("{\"op\":\"capture\",\"project\":\"tests/fixtures/first-game\",\"tick\":0,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
+            assert false; return
+        }
+        assert !s0.sdl_initialized
+        assert s0.metal_report.gpu_backend != "software-fallback"
+        assert s0.metal_report.non_black_pixels > 15000u32
+        assert s0.metal_report.unique_colors >= 12u32
+        assert test_verify_png_header(png0.view_of(), 240u32, 135u32)
+        assert resp0.contains("\"c5e8b5ca97feb4d10b3848f776385ac229f7cb700c0549b51f96d4a77c97291b\"")
+        let h0 = pe_codec.digest(png0.view_of())
+
+        // 2. Move the camera -> rendered GPU PNG pixels MUST change!
+        let .Ok((_s_cam, png_cam, _)) = run_req("{\"op\":\"capture\",\"project\":\"tests/fixtures/first-game\",\"tick\":0,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1,\"camera\":{\"eye\":[6,5,5],\"target\":[0,1,0],\"fov\":55}}") else {
+            assert false; return
+        }
+        assert test_verify_png_header(png_cam.view_of(), 240u32, 135u32)
+        assert pe_codec.digest(png_cam.view_of()) != h0
+
+        // 3. Advance to tick 60 on first-game -> exact Rust simulation digest updates!
+        let .Ok((_s60, _png60, resp60)) = run_req("{\"op\":\"capture\",\"project\":\"tests/fixtures/first-game\",\"tick\":60,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
+            assert false; return
+        }
+        assert resp60.contains("\"c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73\"")
+
+        // 3b. Dynamic falling visible box (temp project with Visual + dynamic Body) -> tick 0 vs tick 60 GPU PNGs MUST change!
+        let fall_proj = "${wdir}/falling-box"
+        std.sys.Fs.make_dir_all("${fall_proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${fall_proj}/scripts") catch { _ => { assert false; return } }
+        let fg_game = std.sys.Fs.read_text("tests/fixtures/first-game/game.json") catch { _ => { assert false; return } }
+        std.sys.Fs.write("${fall_proj}/game.json", std.bytes.of_str(fg_game)) catch { _ => { assert false; return } }
+        let fg_rules = std.sys.Fs.read("tests/fixtures/first-game/scripts/game.venom") catch { _ => { assert false; return } }
+        std.sys.Fs.write("${fall_proj}/scripts/game.venom", fg_rules) catch { _ => { assert false; return } }
+        let fall_scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}},{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[0,4,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,1.4,1.4],\"color\":\"#e04020\",\"roughness\":0.4},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.7,0.7,0.7]},\"mass\":1}}},{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,1,10],\"color\":\"#506070\",\"roughness\":0.8},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[5,0.5,5]}}}}]}"
+        std.sys.Fs.write("${fall_proj}/scenes/main.scene.json", std.bytes.of_str(fall_scene)) catch { _ => { assert false; return } }
+        let .Ok((_, png_fall0, _)) = run_req("{\"op\":\"capture\",\"project\":\"${fall_proj}\",\"tick\":0,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
+            assert false; return
+        }
+        let .Ok((_, png_fall60, _)) = run_req("{\"op\":\"capture\",\"project\":\"${fall_proj}\",\"tick\":60,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
+            assert false; return
+        }
+        assert pe_codec.digest(png_fall60.view_of()) != pe_codec.digest(png_fall0.view_of())
+
+        // 4. Different project scene (bell-yard) -> rendered GPU PNG MUST differ from first-game!
+        let .Ok((s_by, png_by, _)) = run_req("{\"op\":\"capture\",\"project\":\"tests/fixtures/bell-yard\",\"tick\":0,\"resolution\":[240,135],\"jitter\":false,\"warmup\":1}") else {
+            assert false; return
+        }
+        assert s_by.metal_report.non_black_pixels > 15000u32
+        assert test_verify_png_header(png_by.view_of(), 240u32, 135u32)
+        assert pe_codec.digest(png_by.view_of()) != h0
+    }
+}
+
+test "preview-worker session handles diagnostics, frame.json SHA-256, render.export safety, depth-tested debug-draw, and UI compositing" {
+    provide {
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let base = "/tmp/pe-test-pw-diag"
+        let proj = "${base}/project"
+        let wdir = "${base}/worker"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/ui") catch { _ => { assert false; return } }
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let game_j = "{\"schema\":1,\"id\":\"diag-wall\",\"name\":\"DiagWall\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"sun\":[0.5,0.8,0.6],\"sunStrength\":3.5,\"fog\":0,\"exposure\":1.0,\"wind\":0,\"clouds\":0,\"rain\":0,\"waterY\":-5,\"vegetation\":0},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#48556a\"}}"
+        let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,9]},\"Camera\":{\"target\":[0,1.4,0],\"fov\":50}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,3,0.3],\"color\":\"#475975\",\"roughness\":0.8}}},{\"id\":\"cube\",\"name\":\"Cube\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,1.2,1.2],\"color\":\"#804020\",\"roughness\":0.4,\"metallic\":0.2}}}]}"
+        std.sys.Fs.write("${proj}/game.json", std.bytes.of_str(game_j)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scenes/main.scene.json", std.bytes.of_str(scene_j)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str("rules")) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/ui/config.json", std.bytes.of_str("{\"version\":1}")) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/ui/game.css", std.bytes.of_str("screen{width:100%;height:100%;padding:10px} panel.card{width:180px;height:48px;background:#ff8000} text{font-size:20px;color:#ffffff}")) catch { _ => { assert false; return } }
+
+        let sess = PreviewWorkerSession.open(wdir, 160u32, 90u32, .None)
+        defer { sess.close() }
+
+        // 1. Diagnostics + raw buffers + frame.json SHA-256 + direct+indirect+emission == color
+        let diag_dir = "${wdir}/diag_out"
+        let (d_reply, _) = sess.handle_request_json("{\"op\":\"diagnose\",\"project\":\"${proj}\",\"resolution\":[160,90],\"outDir\":\"${diag_dir}\",\"passes\":[\"beauty\",\"depth\",\"ids\",\"normals\",\"albedo\",\"roughness\",\"position\",\"direct\",\"indirect\",\"emission\",\"color\",\"wireframe\"]}")
+        assert d_reply.contains("\"ok\":true") && d_reply.contains("frame.json")
+
+        let fj_txt = std.sys.Fs.read_text("${diag_dir}/frame.json") catch { _ => { assert false; return } }
+        let sight_z = std.sys.Fs.read("${diag_dir}/sight.bin") catch { _ => { assert false; return } }
+        assert fj_txt.contains(pe_codec.sha256(sight_z.view_of()))
+        let opts = std.compress.deflate.Options { max_out: 160u64 * 90u64 * 16u64 + 64u64, max_blocks: std.u64.MAX, size_hint: 160u64 * 90u64 * 16u64 }
+        let sight_raw = std.compress.deflate.inflate_zlib(sight_z.view_of(), opts) catch { _ => { assert false; return } }
+        assert sight_raw.len() == 160u64 * 90u64 * 16u64
+
+        // Verify direct + indirect + emission == color within 0.002 at center pixel
+        let load_bin = |fname: str| -> Vec<u8> {
+            let z = std.sys.Fs.read("${diag_dir}/${fname}") catch { _ => return Vec.new<u8>() }
+            std.compress.deflate.inflate_zlib(z.view_of(), opts) catch { _ => Vec.new<u8>() }
+        }
+        let b_dir = load_bin("direct.bin")
+        let b_ind = load_bin("indirect.bin")
+        let b_emi = load_bin("emission.bin")
+        let b_col = load_bin("color.bin")
+        assert b_col.len() == 160u64 * 90u64 * 16u64
+        let mid_off = (45u64 * 160u64 + 80u64) * 16u64
+        for ch in 0u64..3u64 {
+            let sum_c = test_read_f32_le(b_dir.view_of(), mid_off + ch * 4u64)
+                + test_read_f32_le(b_ind.view_of(), mid_off + ch * 4u64)
+                + test_read_f32_le(b_emi.view_of(), mid_off + ch * 4u64)
+            let tot_c = test_read_f32_le(b_col.view_of(), mid_off + ch * 4u64)
+            assert std.f32.abs(sum_c - tot_c) < 0.002f32
+        }
+
+        // 2. render.export rejects path traversal with "single directory", accepts valid folder name
+        let (bad_exp, _) = sess.handle_request_json("{\"op\":\"render.export\",\"path\":\"../escape\"}")
+        assert bad_exp.contains("\"ok\":false") && bad_exp.contains("single directory")
+        let (ok_exp, _) = sess.handle_request_json("{\"op\":\"render.export\",\"path\":\"clean-shot\"}")
+        assert ok_exp.contains("\"ok\":true")
+        assert (try std.sys.Fs.read("${wdir}/exports/clean-shot/frame.json")).is_ok()
+
+        // 3. Depth-tested debug draw (matches tests/e2e/debug_draw.py):
+        //    green point behind wall MUST be occluded (0 green px), xray blue behind wall & open blue MUST appear!
+        let (plain_r, _) = sess.handle_request_json("{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[320,180],\"jitter\":false,\"warmup\":1}")
+        assert plain_r.contains("\"ok\":true") && !plain_r.contains("\"debugDraw\":true")
+        let plain_digest = pe_codec.digest(sess.last_report.rgba_pixels.view_of())
+
+        let dd_req = "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[320,180],\"jitter\":false,\"warmup\":1,\"debugDraw\":true,\"debug\":{\"lines\":[{\"from\":[-2,1,0],\"to\":[2,1,0],\"color\":\"#ff00ff\",\"width\":6,\"xray\":true}],\"boxes\":[{\"center\":[0,1,0],\"size\":[1.5,1.5,1.5],\"rotation\":[0,0.3827,0,0.9239],\"color\":\"#00ffff\",\"width\":4,\"xray\":true}],\"spheres\":[{\"center\":[0,1,0],\"radius\":1.4,\"color\":[1,1,0],\"width\":3,\"xray\":true}],\"points\":[{\"at\":[0,1.5,-9],\"size\":24,\"color\":\"#00ff00\"},{\"at\":[2.5,1.5,-9],\"size\":24,\"color\":\"#0000ff\",\"xray\":true},{\"at\":[-2.5,1.5,2],\"size\":24,\"color\":\"#0000ff\"}],\"labels\":[{\"at\":[0,3.0,0],\"text\":\"DEBUG 42\",\"size\":3,\"color\":\"#ffffff\",\"xray\":true}]}}"
+        let (dd_r, _) = sess.handle_request_json(dd_req)
+        assert dd_r.contains("\"ok\":true") && dd_r.contains("\"debugDraw\":true")
+        let dd_px = sess.last_report.rgba_pixels.view_of()
+        let n_mag = 0u32; let n_cyn = 0u32; let n_yel = 0u32; let n_grn = 0u32; let n_blu_l = 0u32; let n_blu_r = 0u32; let n_wht = 0u32
+        for y in 0u64..180u64 {
+            for x in 0u64..320u64 {
+                let o = (y * 320u64 + x) * 4u64
+                let r = dd_px[o]; let g = dd_px[o + 1u64]; let b = dd_px[o + 2u64]
+                if r > 230u8 && g < 40u8 && b > 230u8 { n_mag += 1u32 }
+                if r < 40u8 && g > 230u8 && b > 230u8 { n_cyn += 1u32 }
+                if r > 230u8 && g > 230u8 && b < 40u8 { n_yel += 1u32 }
+                if r < 40u8 && g > 230u8 && b < 40u8 { n_grn += 1u32 }
+                if r < 40u8 && g < 40u8 && b > 230u8 {
+                    if x < 160u64 { n_blu_l += 1u32 } else { n_blu_r += 1u32 }
+                }
+                if r > 250u8 && g > 250u8 && b > 250u8 { n_wht += 1u32 }
+            }
+        }
+        assert n_mag > 150u32 && n_cyn > 100u32 && n_yel > 100u32 && n_wht > 30u32
+        assert n_grn == 0u32 // Non-xray green point hidden behind solid wall!
+        assert n_blu_l > 40u32 && n_blu_r > 40u32 // Open blue left + xray blue behind wall right!
+
+        // Subsequent plain capture MUST have zero leaked debug-draw pixels!
+        let (after_r, _) = sess.handle_request_json("{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[320,180],\"jitter\":false,\"warmup\":1}")
+        assert after_r.contains("\"ok\":true") && !after_r.contains("\"debugDraw\":true")
+        assert pe_codec.digest(sess.last_report.rgba_pixels.view_of()) == plain_digest
+
+        // 4. Interface layer & composite modes produce real UI pixels
+        let (lay_r, _) = sess.handle_request_json("{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[320,180],\"jitter\":false,\"warmup\":1,\"interface\":\"layer\"}")
+        assert lay_r.contains("\"interfaceLayer\"")
+        let (cmp_r, _) = sess.handle_request_json("{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[320,180],\"jitter\":false,\"warmup\":1,\"interface\":\"composite\"}")
+        assert cmp_r.contains("\"ok\":true")
+        assert pe_codec.digest(sess.last_report.rgba_pixels.view_of()) != plain_digest
+    }
+}
+
+test "preview-worker path tracer & light baker compile GPU WGSL, converge deterministically, denoise, and resume" {
+    provide {
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-pw-pathbake"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let sess = PreviewWorkerSession.open(wdir, 64u32, 36u32, .None)
+        defer { sess.close() }
+
+        // 1. Validation rejects samples: 0
+        let (bad_pt, _) = sess.handle_request_json("{\"op\":\"path.start\",\"project\":\"tests/fixtures/first-game\",\"resolution\":[48,27],\"options\":{\"samples\":0}}")
+        assert bad_pt.contains("\"ok\":false")
+
+        // 2. Seed 7 path trace -> step -> show -> pass (`direct + indirect + emission == color`)
+        let (st0, _) = sess.handle_request_json("{\"op\":\"path.start\",\"project\":\"tests/fixtures/first-game\",\"resolution\":[48,27],\"options\":{\"samples\":8,\"bounces\":2,\"seed\":7,\"points\":[[0.5,0.5]],\"passes\":[\"color\",\"direct\",\"indirect\",\"emission\"]}}")
+        assert st0.contains("\"samples\":0") && st0.contains("\"wanted\":8")
+        let (st1, _) = sess.handle_request_json("{\"op\":\"path.step\",\"samples\":8}")
+        assert st1.contains("\"samples\":8") && st1.contains("\"done\":\"samples\"") && st1.contains("\"points\":[")
+        let (sh1, _) = sess.handle_request_json("{\"op\":\"path.show\",\"outputPng\":\"${wdir}/pt7a.png\"}")
+        assert sh1.contains("\"ok\":true")
+        let png7a = std.sys.Fs.read("${wdir}/pt7a.png") catch { _ => { assert false; return } }
+        assert test_verify_png_header(png7a.view_of(), 48u32, 27u32)
+
+        let _ = sess.handle_request_json("{\"op\":\"path.pass\",\"pass\":\"color\"}")
+        let _ = sess.handle_request_json("{\"op\":\"path.pass\",\"pass\":\"direct\"}")
+        let _ = sess.handle_request_json("{\"op\":\"path.pass\",\"pass\":\"indirect\"}")
+        let _ = sess.handle_request_json("{\"op\":\"path.pass\",\"pass\":\"emission\"}")
+        let opts = std.compress.deflate.Options { max_out: 48u64 * 27u64 * 16u64 + 64u64, max_blocks: std.u64.MAX, size_hint: 48u64 * 27u64 * 16u64 }
+        let load_pt = |name: str| -> Vec<u8> {
+            let z = std.sys.Fs.read("${wdir}/path_${name}.bin") catch { _ => return Vec.new<u8>() }
+            std.compress.deflate.inflate_zlib(z.view_of(), opts) catch { _ => Vec.new<u8>() }
+        }
+        let pc = load_pt("color"); let pd = load_pt("direct"); let pi = load_pt("indirect"); let pe = load_pt("emission")
+        let ctr = (13u64 * 48u64 + 24u64) * 16u64
+        for ch in 0u64..3u64 {
+            let s = test_read_f32_le(pd.view_of(), ctr + ch * 4u64) + test_read_f32_le(pi.view_of(), ctr + ch * 4u64) + test_read_f32_le(pe.view_of(), ctr + ch * 4u64)
+            let c = test_read_f32_le(pc.view_of(), ctr + ch * 4u64)
+            assert std.f32.abs(s - c) < 0.002f32
+        }
+
+        // 3. Same seed == bit-identical image; different seed != image; denoise sets denoised:true & denoiseMs
+        let _ = sess.handle_request_json("{\"op\":\"path.start\",\"project\":\"tests/fixtures/first-game\",\"resolution\":[48,27],\"options\":{\"samples\":8,\"bounces\":2,\"seed\":7,\"points\":[[0.5,0.5]]}}")
+        let _ = sess.handle_request_json("{\"op\":\"path.step\",\"samples\":8}")
+        let _ = sess.handle_request_json("{\"op\":\"path.show\",\"outputPng\":\"${wdir}/pt7b.png\"}")
+        let png7b = std.sys.Fs.read("${wdir}/pt7b.png") catch { _ => { assert false; return } }
+        assert pe_codec.digest(png7a.view_of()) == pe_codec.digest(png7b.view_of())
+
+        let _ = sess.handle_request_json("{\"op\":\"path.start\",\"project\":\"tests/fixtures/first-game\",\"resolution\":[48,27],\"options\":{\"samples\":8,\"bounces\":2,\"seed\":99}}")
+        let _ = sess.handle_request_json("{\"op\":\"path.step\",\"samples\":8}")
+        let _ = sess.handle_request_json("{\"op\":\"path.show\",\"outputPng\":\"${wdir}/pt99.png\"}")
+        let png99 = std.sys.Fs.read("${wdir}/pt99.png") catch { _ => { assert false; return } }
+        assert pe_codec.digest(png7a.view_of()) != pe_codec.digest(png99.view_of())
+
+        let _ = sess.handle_request_json("{\"op\":\"path.start\",\"project\":\"tests/fixtures/first-game\",\"resolution\":[48,27],\"options\":{\"samples\":8,\"bounces\":2,\"seed\":7,\"denoise\":true,\"points\":[[0.5,0.5]]}}")
+        let (st_den, _) = sess.handle_request_json("{\"op\":\"path.step\",\"samples\":8}")
+        assert st_den.contains("\"denoised\":true") && st_den.contains("\"denoiseMs\":")
+        let (sh_den, _) = sess.handle_request_json("{\"op\":\"path.show\",\"outputPng\":\"${wdir}/pt_den.png\"}")
+        assert sh_den.contains("\"denoised\":true")
+        let _ = sess.handle_request_json("{\"op\":\"path.stop\"}")
+
+        // 4. Light baker writes state.json + PEBK parts.bin and skips finished parts on resume
+        let bdir = "${wdir}/bake"
+        let (b0, _) = sess.handle_request_json("{\"op\":\"bake.start\",\"project\":\"tests/fixtures/first-game\",\"outDir\":\"${bdir}\",\"samples\":4}")
+        assert b0.contains("\"ok\":true") && b0.contains("\"resumedSkipped\":0")
+        let (b1, _) = sess.handle_request_json("{\"op\":\"bake.step\",\"parts\":1}")
+        assert b1.contains("\"completed\":1")
+        let pbin = std.sys.Fs.read("${bdir}/parts.bin") catch { _ => { assert false; return } }
+        assert pbin.len() > 16u64 && pbin[0u64] == 80u8 && pbin[1u64] == 69u8 && pbin[2u64] == 66u8 && pbin[3u64] == 75u8
+        let _ = sess.handle_request_json("{\"op\":\"bake.stop\"}")
+
+        // Resume skips already-completed part!
+        let (bres, _) = sess.handle_request_json("{\"op\":\"bake.start\",\"project\":\"tests/fixtures/first-game\",\"outDir\":\"${bdir}\",\"samples\":4}")
+        assert bres.contains("\"resumedSkipped\":1")
+        let _ = sess.handle_request_json("{\"op\":\"bake.stop\"}")
+    }
+}
+
+test "pwe_dispatch_request handles exact passes, pathTrace+passes, series sweep, and multi-frame clip" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-pwe-dispatch"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        std.sys.Fs.make_dir_all(wdir) catch { _ => { assert false; return } }
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let sess = PreviewWorkerSession.open(wdir, 128u32, 72u32, .None)
+        defer { sess.close() }
+        let proj = "tests/fixtures/first-game"
+
+        // 1. Real-time capture with exact diagnostic passes -> frame.json with frameStamp, sight.bin, tangentSign, uv
+        let diag_dir = "${wdir}/rt_passes"
+        let (rt_reply, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[128,72],\"tick\":0,\"warmup\":1,\"outDir\":\"${diag_dir}\",\"outputPng\":\"${diag_dir}/beauty.png\",\"passes\":[\"color\",\"direct\",\"indirect\",\"emission\",\"geomNormals\",\"tangentSign\",\"uv\",\"backfaces\",\"depth\",\"ids\"]}",
+        )
+        assert rt_reply.contains("\"ok\":true") && rt_reply.contains("\"frameJson\"") && rt_reply.contains("\"manifest\"")
+        assert !rt_reply.contains("\"debugDraw\"")
+        let fj = std.sys.Fs.read_text("${diag_dir}/frame.json") catch { _ => { assert false; return } }
+        assert fj.contains("\"frameStamp\"") && fj.contains("\"sight.bin\"") && fj.contains("\"tangentSign.bin\"") && fj.contains("\"geomNormals.bin\"")
+
+        // 2. Path-traced capture + passes simultaneously (surface_views.py:213), plus samples:0 rejection
+        let (bad_pt, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[64,36],\"pathTrace\":{\"samples\":0}}",
+        )
+        assert bad_pt.contains("\"ok\":false") && bad_pt.contains("samples")
+
+        let pt_dir = "${wdir}/pt_passes"
+        let (pt_reply, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[64,36],\"outDir\":\"${pt_dir}\",\"outputPng\":\"${pt_dir}/pt.png\",\"passes\":[\"color\",\"direct\",\"indirect\",\"emission\"],\"pathTrace\":{\"samples\":8,\"bounces\":2,\"seed\":7}}",
+        )
+        assert pt_reply.contains("\"ok\":true") && pt_reply.contains("\"pathTrace\":[") && pt_reply.contains("\"frameJson\"")
+        let opts = std.compress.deflate.Options { max_out: 64u64 * 36u64 * 16u64 + 64u64, max_blocks: std.u64.MAX, size_hint: 64u64 * 36u64 * 16u64 }
+        let load_pt_f = |fname: str| -> Vec<u8> {
+            let z = std.sys.Fs.read("${pt_dir}/${fname}") catch { _ => return Vec.new<u8>() }
+            std.compress.deflate.inflate_zlib(z.view_of(), opts) catch { _ => Vec.new<u8>() }
+        }
+        let pc = load_pt_f("color.bin")
+        let pd = load_pt_f("direct.bin")
+        let pi = load_pt_f("indirect.bin")
+        let pe = load_pt_f("emission.bin")
+        assert pc.len() == 64u64 * 36u64 * 16u64
+        let sum_d = 0.0f64; let sum_i = 0.0f64; let sum_e = 0.0f64
+        let n_px = 64u64 * 36u64
+        for p in 0u64..n_px {
+            let off = p * 16u64
+            for ch in 0u64..3u64 {
+                let d = test_read_f32_le(pd.view_of(), off + ch * 4u64)
+                let ind = test_read_f32_le(pi.view_of(), off + ch * 4u64)
+                let em = test_read_f32_le(pe.view_of(), off + ch * 4u64)
+                let tot = test_read_f32_le(pc.view_of(), off + ch * 4u64)
+                assert std.f32.abs((d + ind + em) - tot) <= 0.002f32 * pe_math.f32_max(tot, 0.001f32) + 0.0005f32
+                sum_d += d.to_f64(); sum_i += ind.to_f64(); sum_e += em.to_f64()
+            }
+        }
+        assert (sum_d / n_px.to_f64()) > 1.0e-4 && (sum_i / n_px.to_f64()) > 1.0e-4 && (sum_e / n_px.to_f64()) > 1.0e-4
+
+        // 3. Series sweep with custom columns produces contact sheet PNG + per-tile entries
+        let sw_dir = "${wdir}/sweep_out"
+        let (sw_reply, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"sweep\",\"project\":\"${proj}\",\"resolution\":[128,72],\"columns\":2,\"warmup\":1,\"outDir\":\"${sw_dir}\",\"outputPng\":\"${sw_dir}/sheet.png\",\"series\":[{\"samples\":[{\"tick\":0,\"label\":\"start\"},{\"tick\":5,\"label\":\"mid\"},{\"tick\":10,\"label\":\"end\"}]}]}",
+        )
+        assert sw_reply.contains("\"ok\":true") && sw_reply.contains("\"viewCount\":3") && sw_reply.contains("\"columns\":2")
+        assert sw_reply.contains("\"tile-0.png\"") && sw_reply.contains("\"tile-2.png\"")
+        let sheet_png = std.sys.Fs.read("${sw_dir}/sheet.png") catch { _ => { assert false; return } }
+        // 2 cols * 128 = 256, 2 rows * (72 + 32) = 208
+        assert test_verify_png_header(sheet_png.view_of(), 256u32, 208u32)
+
+        // 4. Multi-frame clip capture writes numbered 000000.png..000002.png frames
+        let clip_dir = "${wdir}/clip_out"
+        let (cl_reply, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[128,72],\"tick\":0,\"frames\":3,\"fps\":24,\"warmup\":1,\"outDir\":\"${clip_dir}\",\"framesDir\":\"${clip_dir}/png\",\"outputPng\":\"${clip_dir}/first.png\"}",
+        )
+        assert cl_reply.contains("\"ok\":true") && cl_reply.contains("\"frames\":3")
+        for fi in 0u32..3u32 {
+            let fp = "${clip_dir}/png/00000${fi}.png"
+            let fpng = std.sys.Fs.read(fp) catch { _ => { assert false; return } }
+            assert test_verify_png_header(fpng.view_of(), 128u32, 72u32)
+        }
+
+        // 5. Baked lightmap loading + staleness fallback (`baked-light.asset.json` -> PELIGHT1):
+        //    holding bake renders distinct baked pixels; moving static entity falls back to live; moving back & description edit hold!
+        let bk_proj = "${wdir}/baked_proj"
+        std.sys.Fs.make_dir_all("${bk_proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${bk_proj}/scripts") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${bk_proj}/assets") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${bk_proj}/.engine/blobs") catch { _ => { assert false; return } }
+        let bk_game = "{\"schema\":1,\"id\":\"bk-test\",\"name\":\"BkTest\",\"description\":\"Room 1\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"exposure\":1.6},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let bk_scene0 = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.5,3]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,1,-1]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2,1]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900,\"radius\":9}}}]}"
+        std.sys.Fs.write("${bk_proj}/game.json", std.bytes.of_str(bk_game)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${bk_proj}/scenes/main.scene.json", std.bytes.of_str(bk_scene0)) catch { _ => { assert false; return } }
+        let stationary = std.sys.Fs.read("${proj}/scripts/game.venom")?
+        std.sys.Fs.write("${bk_proj}/scripts/game.venom", stationary) catch { _ => { assert false; return } }
+
+        let (live_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_live.png\"}")
+        assert live_r.contains("\"ok\":true")
+        let live_png = std.sys.Fs.read("${wdir}/bk_live.png") catch { _ => { assert false; return } }
+
+        // Create a valid holding PELIGHT1 asset with the current `around` map
+        let (rd_bk, rt_bk) = pwe_read_project_with_texts(bk_proj)
+        let gv_bk = std.json.Value.parse(rt_bk.game) catch { _ => { assert false; return } }
+        let sv_bk = std.json.Value.parse(rt_bk.scene) catch { _ => { assert false; return } }
+        let kept = art.KeptLight.new(4u32, art_cook.light_bake_sun(rd_bk.project.game.environment))
+        kept.around = pe_stage.compute_around_map(rd_bk.project, gv_bk, sv_bk, rt_bk.materials, rt_bk.instances, rt_bk.functions, rt_bk.assets)
+        // Empty kept-light packets cannot affect a pixel. Offer the real
+        // static wall, then fill all four layers of its actual unwrap.
+        let fingerprint = pe_stage.fingerprint_around(kept.around)
+        let parts = art.collect_placed_parts(rd_bk.project)
+        let layout = art_cook.LightLayout {}
+        let ask = art_cook.LightRequest.default()
+        for i in 0u64..parts.len() {
+            layout.offer(i, parts[i], world.MaterialLibrary {}, ask, false, art.Model.none(), art.VisualStream.new(), art.VisualStream.new())
+        }
+        let .Ok((_, blocks)) = art_cook.arrange_atlas(layout.entries.view_of(), layout.meshes.view_of(), parts.len(), ask) else { assert false; return }
+        assert blocks.len() == 1u64 && blocks[0u64].entity == "wall"
+        let block = blocks[0u64]
+        let words = Vec.filled<u32>(kept.words(block.size), art.light_pack_rgb9e5([0.125f32, 1.75f32, 0.75f32]))
+        assert kept.push(block.digest, block.size, words.view_of()) is .Ok(_)
+        let kept_bytes = kept.write()
+        let kept_dig = pe_codec.digest(kept_bytes.view_of())
+        std.sys.Fs.write("${bk_proj}/.engine/blobs/${kept_dig}", kept_bytes.clone()) catch { _ => { assert false; return } }
+        let asset_rec = "{\"digest\":\"${kept_dig}\",\"format\":\"light\",\"source\":\"assets/data/${kept_dig}.light\",\"license\":\"Test\",\"author\":\"Test\",\"distribute\":true,\"bytes\":${kept_bytes.len()},\"settings\":{\"around\":\"${fingerprint}\"}}"
+        std.sys.Fs.write("${bk_proj}/assets/baked-light.asset.json", std.bytes.of_str(asset_rec)) catch { _ => { assert false; return } }
+
+        let (baked_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_baked.png\"}")
+        assert baked_r.contains("\"ok\":true")
+        let baked_png = std.sys.Fs.read("${wdir}/bk_baked.png") catch { _ => { assert false; return } }
+        assert pe_codec.digest(baked_png.view_of()) != pe_codec.digest(live_png.view_of())
+
+        // Move static wall -> stale -> falls back to live!
+        let bk_scene_moved = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.5,3]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0.5,1,-1]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2,1]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900,\"radius\":9}}}]}"
+        std.sys.Fs.write("${bk_proj}/scenes/main.scene.json", std.bytes.of_str(bk_scene_moved)) catch { _ => { assert false; return } }
+        let (mv_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_moved.png\"}")
+        assert mv_r.contains("\"ok\":true")
+        let mv_png = std.sys.Fs.read("${wdir}/bk_moved.png") catch { _ => { assert false; return } }
+        assert pe_codec.digest(mv_png.view_of()) != pe_codec.digest(baked_png.view_of())
+
+        // Move wall back AND change game description -> still holds -> bit-exact match with baked!
+        let bk_game2 = "{\"schema\":1,\"id\":\"bk-test\",\"name\":\"BkTest\",\"description\":\"Same room!\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"exposure\":1.6},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        std.sys.Fs.write("${bk_proj}/game.json", std.bytes.of_str(bk_game2)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${bk_proj}/scenes/main.scene.json", std.bytes.of_str(bk_scene0)) catch { _ => { assert false; return } }
+        let (back_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_back.png\"}")
+        assert back_r.contains("\"ok\":true")
+        let back_png = std.sys.Fs.read("${wdir}/bk_back.png") catch { _ => { assert false; return } }
+        assert pe_codec.digest(back_png.view_of()) == pe_codec.digest(baked_png.view_of())
+    }
+}
+
+test "debug_draw_e2e_script_overlays_and_interface_fade_transition_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-debug-draw-e2e"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        let proj = "${wdir}/project"
+        std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/ui") catch { _ => { assert false; return } }
+
+        let game_json = "{\"schema\":1,\"id\":\"dd-e2e\",\"name\":\"DD\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#48556a\"},\"play\":{\"state\":{\"n\":0}}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,9]},\"Camera\":{\"target\":[0,1.4,0],\"fov\":50}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,3,0.3],\"color\":\"#475975\",\"roughness\":0.8}}}]}"
+        let script_src = "function step(f){\n  return {state:{n:f.tick},debug:{\n    lines:[{from:[-2,1,0],to:[2,1,0],color:\"#ff00ff\",width:6,xray:true}],\n    boxes:[{center:[0,1,0],size:[1.5,1.5,1.5],rotation:[0,0.3827,0,0.9239],color:\"#00ffff\",width:4,xray:true}],\n    spheres:[{center:[0,1,0],radius:1.4,color:[1,1,0],width:3,xray:true}],\n    points:[{at:[0,2.9,0],size:24,color:\"#ff00ff\",xray:true},{at:[0,0.6,-9],size:32,color:\"#00ff00\"},\n      {at:[3,0.6,-9],size:32,color:\"#0000ff\",xray:true},{at:[-3,0.6,2],size:32,color:\"#0000ff\"}],\n    labels:[{at:[0,3.2,0],text:\"debug 42\",size:4,color:\"#ffffff\",xray:true}],\n    notes:[{ignored:true}]\n  }}\n}\nreturn {step}\n"
+        let ui_jsx = "function handle(){}\nfunction view(u){\n  const n=u.game.state.n\n  return <screen><text id=\"tick\">{\"Tick \"+n}</text><panel id=\"bar\" class={n>0?\"on\":\"off\"}/></screen>\n}\n"
+        let ui_css = "text{color:#ffffff;font-size:28px}\n#bar{position:absolute;left:0;bottom:0;width:100%;height:60px;background:#ff8000;opacity:0;transition:opacity 400ms linear}\n#bar.on{opacity:1}\n"
+
+        std.sys.Fs.write("${proj}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
+        // Keep the legacy text parser check below separate from the
+        // running project, which executes the same Venom as debug_draw.py.
+        let active_script = std.sys.Fs.read("tests/fixtures/debug-draw.venom")?
+        std.sys.Fs.write("${proj}/scripts/game.venom", active_script) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/ui/config.json", std.bytes.of_str("{\"version\":1}")) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/ui/game.jsx", std.bytes.of_str(ui_jsx)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/ui/game.css", std.bytes.of_str(ui_css)) catch { _ => { assert false; return } }
+
+        // 1. Direct script parser extracts all 5 primitive kinds cleanly
+        let parsed = pwe_parse_script_debug_draw(script_src)
+        assert parsed.lines.len() == 1u64 && parsed.boxes.len() == 1u64 && parsed.spheres.len() == 1u64
+        assert parsed.points.len() == 4u64 && parsed.labels.len() == 1u64
+
+        // 2. End-to-end preview worker captures: plain -> marked -> again
+        let sess = PreviewWorkerSession.open(wdir, 640u32, 360u32, .None)
+        defer { sess.close() }
+        let (r_plain, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[640,360],\"tick\":12,\"jitter\":false,\"warmup\":1,\"outputPng\":\"${wdir}/plain.png\"}")
+        let (r_marked, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[640,360],\"tick\":12,\"jitter\":false,\"warmup\":1,\"debugDraw\":true,\"outputPng\":\"${wdir}/marked.png\"}")
+        let (r_again, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[640,360],\"tick\":12,\"jitter\":false,\"warmup\":1,\"outputPng\":\"${wdir}/again.png\"}")
+        assert r_plain.contains("\"ok\":true") && r_marked.contains("\"debugDraw\":true") && !r_plain.contains("debugDraw") && !r_again.contains("debugDraw")
+
+        let dec_png = |path: str| -> (u32, u32, Vec<u8>) {
+            let raw = std.sys.Fs.read(path) catch { _ => return (0u32, 0u32, Vec.new<u8>()) }
+            let img = try { art.png_decode_rgba(raw.view_of())? } catch { _ => return (0u32, 0u32, Vec.new<u8>()) }
+            (img.width, img.height, move img.rgba)
+        }
+        let (pw, ph, rgba_plain) = dec_png("${wdir}/plain.png")
+        let (_, _, rgba_marked) = dec_png("${wdir}/marked.png")
+        let (_, _, rgba_again) = dec_png("${wdir}/again.png")
+        assert pw == 640u32 && ph == 360u32
+
+        let count_colors = |rgba: [u8]| -> [u64; 7] {
+            // [magenta, cyan, yellow, green, blue, white, left_blue]
+            let c: [u64; 7] = [0u64; 7]
+            let n = rgba.len() / 4u64
+            for i in 0u64..n {
+                let r = rgba[i * 4u64]; let g = rgba[i * 4u64 + 1u64]; let b = rgba[i * 4u64 + 2u64]
+                if r > 230u8 && g < 40u8 && b > 230u8 { c[0u64] += 1u64 }
+                if r < 40u8 && g > 230u8 && b > 230u8 { c[1u64] += 1u64 }
+                if r > 230u8 && g > 230u8 && b < 40u8 { c[2u64] += 1u64 }
+                if r < 40u8 && g > 230u8 && b < 40u8 { c[3u64] += 1u64 }
+                if r < 40u8 && g < 40u8 && b > 230u8 {
+                    c[4u64] += 1u64
+                    if (i % 640u64) < 320u64 { c[6u64] += 1u64 }
+                }
+                if r > 250u8 && g > 250u8 && b > 250u8 { c[5u64] += 1u64 }
+            }
+            c
+        }
+        let c_plain = count_colors(rgba_plain.view_of())
+        let c_marked = count_colors(rgba_marked.view_of())
+        let c_again = count_colors(rgba_again.view_of())
+        assert c_plain[0u64] == 0u64 && c_plain[1u64] == 0u64 && c_plain[2u64] == 0u64 && c_plain[3u64] == 0u64 && c_plain[4u64] == 0u64
+        assert c_again[0u64] == 0u64 && c_again[1u64] == 0u64 && c_again[2u64] == 0u64 && c_again[3u64] == 0u64 && c_again[4u64] == 0u64
+        assert c_marked[0u64] > 800u64
+        assert c_marked[1u64] > 400u64 && c_marked[2u64] > 400u64
+        assert c_marked[5u64] > c_plain[5u64] + 100u64
+        assert c_marked[3u64] == 0u64
+        assert c_marked[4u64] > 200u64
+        assert c_marked[6u64] > 50u64 && c_marked[6u64] + 50u64 < c_marked[4u64]
+
+        // 3. Interface layer + composite transition fade at tick=12 (`debug_draw.py:155-162`)
+        let (r_layer, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[640,360],\"tick\":12,\"jitter\":false,\"warmup\":1,\"interface\":\"layer\",\"outDir\":\"${wdir}/ui_layer\",\"outputPng\":\"${wdir}/ui_layer/scene.png\"}")
+        let (r_comp, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[640,360],\"tick\":12,\"jitter\":false,\"warmup\":1,\"interface\":\"composite\",\"outDir\":\"${wdir}/ui_comp\",\"outputPng\":\"${wdir}/ui_comp/comp.png\"}")
+        assert r_layer.contains("\"ok\":true") && r_comp.contains("\"ok\":true")
+        let (lw, lh, rgba_layer) = dec_png("${wdir}/ui_layer/interface_layer.png")
+        let (_, _, rgba_scene) = dec_png("${wdir}/ui_layer/scene.png")
+        let (_, _, rgba_comp) = dec_png("${wdir}/ui_comp/comp.png")
+        assert lw == 640u32 && lh == 360u32
+        // fade = layer[-10][20] -> y = 350, x = 20
+        let f_off = (350u64 * 640u64 + 20u64) * 4u64
+        assert rgba_layer[f_off] > 250u8
+        assert rgba_layer[f_off + 3u64] > 60u8 && rgba_layer[f_off + 3u64] < 200u8
+        // text pixels in top-left [:60][:200] with a > 200
+        let text_px: u64 = 0u64
+        for y in 0u64..60u64 {
+            for x in 0u64..200u64 {
+                if rgba_layer[(y * 640u64 + x) * 4u64 + 3u64] > 200u8 { text_px += 1u64 }
+            }
+        }
+        assert text_px > 100u64
+        // composite matches layer-over-scene within <= 3
+        let max_err: f32 = 0.0f32
+        for i in 0u64..(640u64 * 360u64) {
+            let off = i * 4u64
+            let a = rgba_layer[off + 3u64].to_f32() / 255.0f32
+            for ch in 0u64..3u64 {
+                let pred = rgba_layer[off + ch].to_f32() * a + rgba_scene[off + ch].to_f32() * (1.0f32 - a)
+                let err = std.f32.abs(pred - rgba_comp[off + ch].to_f32())
+                if err > max_err { max_err = err }
+            }
+        }
+        assert max_err <= 3.0f32
+        let _ = try std.sys.Fs.remove_tree(wdir)
+    }
+}
+
+test "metals_and_milky_traced_vs_live_gpu_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-metals-milky-e2e"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        let proj = "${wdir}/project"
+        std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
+
+        let game_json = "{\"schema\":1,\"id\":\"mm-e2e\",\"name\":\"MM\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,6,1104]},\"Camera\":{\"target\":[0,0,1100],\"fov\":40}}},{\"id\":\"metal_plain\",\"name\":\"mp\",\"components\":{\"Transform\":{\"translation\":[-1.6,0,1100]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,0.1,1.4],\"color\":\"#d0a060\",\"roughness\":0.25,\"metallic\":1}}},{\"id\":\"metal_conductor\",\"name\":\"mc\",\"components\":{\"Transform\":{\"translation\":[0,0,1100]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,0.1,1.4],\"color\":\"#d0a060\",\"roughness\":0.25,\"metallic\":1,\"shading\":{\"family\":\"standard\",\"conductor\":true}}}},{\"id\":\"metal_matte\",\"name\":\"mm\",\"components\":{\"Transform\":{\"translation\":[1.6,0,1100]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,0.1,1.4],\"color\":\"#d0a060\",\"roughness\":0.25,\"metallic\":0,\"shading\":{\"family\":\"standard\",\"conductor\":true}}}},{\"id\":\"metal_lamp\",\"name\":\"ml\",\"components\":{\"Transform\":{\"translation\":[0,3,1102.5]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":6000,\"radius\":30}}},{\"id\":\"milky_floor\",\"name\":\"mf\",\"components\":{\"Transform\":{\"translation\":[0,-1.1,1300]},\"Visual\":{\"kind\":\"box\",\"size\":[12,0.2,12],\"color\":\"#000000\",\"roughness\":1}}},{\"id\":\"milky_0\",\"name\":\"m0\",\"components\":{\"Transform\":{\"translation\":[-1.6,0,1300]},\"Visual\":{\"kind\":\"plane\",\"size\":[1.4,1,1.4],\"color\":\"#e8d9a8\",\"shading\":{\"family\":\"glass\",\"weight\":0.65,\"roughness\":0.15,\"ior\":1.5,\"castsShadow\":false}}}},{\"id\":\"milky_1\",\"name\":\"m1\",\"components\":{\"Transform\":{\"translation\":[0,0,1300]},\"Visual\":{\"kind\":\"plane\",\"size\":[1.4,1,1.4],\"color\":\"#ffffff\",\"shading\":{\"family\":\"glass\",\"weight\":0.65,\"roughness\":0.15,\"ior\":1.5,\"castsShadow\":false}}}},{\"id\":\"milky_2\",\"name\":\"m2\",\"components\":{\"Transform\":{\"translation\":[1.6,0,1300]},\"Visual\":{\"kind\":\"plane\",\"size\":[1.4,1,1.4],\"color\":\"#ff8040\",\"emission\":0.5,\"shading\":{\"family\":\"glass\",\"weight\":0.4,\"roughness\":0.15,\"ior\":1.5,\"castsShadow\":false}}}},{\"id\":\"milky_lamp\",\"name\":\"mkl\",\"components\":{\"Transform\":{\"translation\":[0,3,1302.5]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":6000,\"radius\":30}}}]}"
+        let script_src = "@deterministic\npub fn step(state: str, input: str) -> Result<str, str> {\n    let _ = input\n    .Ok(state)\n}\n"
+        std.sys.Fs.write("${proj}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
+
+        let sess = PreviewWorkerSession.open(wdir, 240u32, 135u32, .None)
+        defer { sess.close() }
+        let dec = |path: str| -> (u32, u32, Vec<u8>) {
+            let raw = std.sys.Fs.read(path) catch { _ => return (0u32, 0u32, Vec.new<u8>()) }
+            let img = try { art.png_decode_rgba(raw.view_of())? } catch { _ => return (0u32, 0u32, Vec.new<u8>()) }
+            (img.width, img.height, move img.rgba)
+        }
+        let proj_uv = |eye: pe_math.Vec3, tgt: pe_math.Vec3, fov: f32, pt: pe_math.Vec3| -> [f32; 2] {
+            let ahead = tgt.sub(eye).normalize()
+            let right = ahead.cross(pe_math.Vec3.unit_y()).normalize()
+            let up = right.cross(ahead)
+            let to = pt.sub(eye)
+            let far = to.dot(ahead)
+            let tall = std.f32.tan(fov * (std.f32.PI / 360.0f32))
+            [0.5f32 + to.dot(right) / (2.0f32 * far * tall * (240.0f32 / 135.0f32)), 0.5f32 - to.dot(up) / (2.0f32 * far * tall)]
+        }
+        let patch_rgb = |rgba: [u8], w: u32, h: u32, uv: [f32; 2]| -> [f32; 3] {
+            let cx = std.f32.round(uv[0u64] * w.to_f32()).to_i32()
+            let cy = std.f32.round(uv[1u64] * h.to_f32()).to_i32()
+            let sum: [f32; 3] = [0.0f32; 3]
+            let cnt = 0.0f32
+            let dy = -2i32
+            while dy <= 2i32 {
+                let dx = -2i32
+                while dx <= 2i32 {
+                    let x = std.num.clamp(cx + dx, 0i32, w.to_i32() - 1i32).to_u64()
+                    let y = std.num.clamp(cy + dy, 0i32, h.to_i32() - 1i32).to_u64()
+                    let off = (y * w.to_u64() + x) * 4u64
+                    sum[0u64] += rgba[off].to_f32()
+                    sum[1u64] += rgba[off + 1u64].to_f32()
+                    sum[2u64] += rgba[off + 2u64].to_f32()
+                    cnt += 1.0f32
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            [sum[0u64] / cnt, sum[1u64] / cnt, sum[2u64] / cnt]
+        }
+
+        // 1. metals: traced vs real-time live (< 8/255 across plain, conductor, matte)
+        let (r_mt, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[240,135],\"tick\":0,\"camera\":{\"eye\":[0,6,1104],\"target\":[0,0,1100],\"fov\":40},\"pathTrace\":{\"samples\":64,\"bounces\":0},\"outputPng\":\"${wdir}/mt.png\"}")
+        let (r_ml, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[240,135],\"tick\":0,\"warmup\":4,\"camera\":{\"eye\":[0,6,1104],\"target\":[0,0,1100],\"fov\":40},\"outputPng\":\"${wdir}/ml.png\"}")
+        assert r_mt.contains("\"ok\":true") && r_ml.contains("\"ok\":true")
+        let (mw, mh, mt_rgba) = dec("${wdir}/mt.png")
+        let (_, _, ml_rgba) = dec("${wdir}/ml.png")
+        let m_eye = pe_math.Vec3.new(0.0f32, 6.0f32, 1104.0f32)
+        let m_tgt = pe_math.Vec3.new(0.0f32, 0.0f32, 1100.0f32)
+        let m_spots: [pe_math.Vec3; 3] = [
+            pe_math.Vec3.new(-1.6f32, 0.05f32, 1100.0f32),
+            pe_math.Vec3.new(0.0f32, 0.05f32, 1100.0f32),
+            pe_math.Vec3.new(1.6f32, 0.05f32, 1100.0f32),
+        ]
+        for i in 0u64..3u64 {
+            let uv = proj_uv(m_eye, m_tgt, 40.0f32, m_spots[i])
+            let a = patch_rgb(mt_rgba.view_of(), mw, mh, uv)
+            let b = patch_rgb(ml_rgba.view_of(), mw, mh, uv)
+            let d = pe_math.f32_max(pe_math.f32_max(std.f32.abs(a[0u64] - b[0u64]), std.f32.abs(a[1u64] - b[1u64])), std.f32.abs(a[2u64] - b[2u64]))
+            std.test.assert_eq("metals spot ${i} diff=${d} (traced=${a[0u64]},${a[1u64]},${a[2u64]} live=${b[0u64]},${b[1u64]},${b[2u64]})", d < 8.0f32, true)
+        }
+
+        // 2. milky: traced vs real-time live (max(live) > 60 && diff < 20/255 across tinted, white, glowing)
+        let (r_kt, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[240,135],\"tick\":0,\"camera\":{\"eye\":[0,6,1304],\"target\":[0,0,1300],\"fov\":40},\"pathTrace\":{\"samples\":64,\"bounces\":0},\"outputPng\":\"${wdir}/kt.png\"}")
+        let (r_kl, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${proj}\",\"resolution\":[240,135],\"tick\":0,\"warmup\":4,\"camera\":{\"eye\":[0,6,1304],\"target\":[0,0,1300],\"fov\":40},\"outputPng\":\"${wdir}/kl.png\"}")
+        assert r_kt.contains("\"ok\":true") && r_kl.contains("\"ok\":true")
+        let (_, _, kt_rgba) = dec("${wdir}/kt.png")
+        let (_, _, kl_rgba) = dec("${wdir}/kl.png")
+        let k_eye = pe_math.Vec3.new(0.0f32, 6.0f32, 1304.0f32)
+        let k_tgt = pe_math.Vec3.new(0.0f32, 0.0f32, 1300.0f32)
+        let k_spots: [pe_math.Vec3; 3] = [
+            pe_math.Vec3.new(-1.6f32, 0.01f32, 1300.0f32),
+            pe_math.Vec3.new(0.0f32, 0.01f32, 1300.0f32),
+            pe_math.Vec3.new(1.6f32, 0.01f32, 1300.0f32),
+        ]
+        for i in 0u64..3u64 {
+            let uv = proj_uv(k_eye, k_tgt, 40.0f32, k_spots[i])
+            let a = patch_rgb(kt_rgba.view_of(), mw, mh, uv)
+            let b = patch_rgb(kl_rgba.view_of(), mw, mh, uv)
+            let bmax = pe_math.f32_max(pe_math.f32_max(b[0u64], b[1u64]), b[2u64])
+            let d = pe_math.f32_max(pe_math.f32_max(std.f32.abs(a[0u64] - b[0u64]), std.f32.abs(a[1u64] - b[1u64])), std.f32.abs(a[2u64] - b[2u64]))
+            std.test.assert_eq("milky spot ${i} live brightness=${bmax}", bmax > 60.0f32, true)
+            std.test.assert_eq("milky spot ${i} diff=${d} (traced=${a[0u64]},${a[1u64]},${a[2u64]} live=${b[0u64]},${b[1u64]},${b[2u64]})", d < 20.0f32, true)
+        }
+        let _ = try std.sys.Fs.remove_tree(wdir)
+    }
+}
+
+test "cutscene_pictures_v1_e2e_gpu_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-cutscene-e2e"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        let proj = "${wdir}/project"
+        std.sys.Fs.make_dir_all("${proj}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${proj}/scripts") catch { _ => { assert false; return } }
+
+        let intro = "{\"version\":1,\"fps\":[60,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,60],\"camera\":\"high\",\"actors\":{\"mover\":{\"tracks\":{\"translation\":{\"keys\":[{\"frame\":0,\"value\":[-4,1,0]},{\"frame\":60,\"value\":[0,1,0]}]}}}}},{\"id\":\"close\",\"range\":[60,120],\"tracks\":{\"eye\":[-2.5,1.6,3.5],\"target\":[0,1.2,-4],\"fov\":40,\"aperture\":1.2,\"focusMeters\":{\"keys\":[{\"frame\":60,\"value\":3.6},{\"frame\":80,\"value\":3.6},{\"frame\":110,\"value\":13}]}},\"actors\":{\"mover\":{\"tracks\":{\"translation\":[-1.2,1,0]}}}},{\"id\":\"turn\",\"range\":[120,150],\"tracks\":{\"eye\":[-2.5,1.6,3.5],\"target\":[-7,1.4,-2],\"fov\":40,\"shutter\":180}},{\"id\":\"along\",\"range\":[150,210],\"follow\":\"mover\",\"lookAt\":\"mover\",\"focusOn\":\"mover\",\"tracks\":{\"eye\":[0,0.4,5],\"fov\":40,\"aperture\":1.2},\"actors\":{\"mover\":{\"tracks\":{\"translation\":{\"keys\":[{\"frame\":150,\"value\":[-4,1,0]},{\"frame\":210,\"value\":[2,1,0]}]}}}}},{\"id\":\"lit\",\"range\":[210,240],\"tracks\":{\"eye\":[0,1.6,6],\"target\":[0,1.2,0],\"fov\":40},\"actors\":{\"mover\":{\"tracks\":{\"translation\":[0,1,0]}}},\"lights\":{\"key\":{\"follow\":\"mover\",\"lookAt\":\"mover\",\"color\":\"#ff3018\",\"tracks\":{\"position\":[2.5,1,3],\"radius\":12,\"lumens\":{\"interpolation\":\"hold\",\"keys\":[{\"frame\":210,\"value\":0},{\"frame\":225,\"value\":900}]}}},\"fill\":{\"cameraRelative\":true,\"color\":\"#2040ff\",\"tracks\":{\"position\":[-3,0,3],\"radius\":12,\"lumens\":{\"interpolation\":\"hold\",\"keys\":[{\"frame\":210,\"value\":0},{\"frame\":225,\"value\":1500}]}}}}},{\"id\":\"over\",\"range\":[240,270],\"stabilization\":{\"version\":1,\"mode\":\"transport\"},\"tracks\":{\"target\":[0,1,0],\"fov\":40,\"eye\":{\"keys\":[{\"frame\":240,\"value\":[0,9,2]},{\"frame\":270,\"value\":[0,9,-2]}]}}},{\"id\":\"both\",\"range\":[270,300],\"framing\":{\"subjects\":[\"mover\",\"post0\"],\"safe\":[0.1,0.1,0.9,0.9]},\"tracks\":{\"eye\":[1,1.4,9],\"target\":[1,1.1,0],\"fov\":40},\"actors\":{\"mover\":{\"tracks\":{\"translation\":{\"keys\":[{\"frame\":270,\"value\":[0,1,0]},{\"frame\":300,\"value\":[-5.5,1,0]}]}}}}}]}"
+        let game_json = "{\"schema\":1,\"id\":\"cut-e2e\",\"name\":\"CutE2E\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#5b6b52\"},\"play\":{\"state\":{},\"sequences\":{\"intro\":${intro}},\"controls\":{\"move\":false,\"actions\":[{\"id\":\"skip\",\"key\":\"Space\"}]}}}"
+        let sb = std.bytes.Bytes.with_capacity(4096u64)
+        sb.push_str("{\"schema\":1,\"scene\":\"main\",\"entities\":[")
+        sb.push_str("{\"id\":\"high\",\"name\":\"high\",\"components\":{\"Transform\":{\"translation\":[9,6,9]},\"Camera\":{\"target\":[-1,1,-1],\"fov\":40}}},")
+        sb.push_str("{\"id\":\"mover\",\"name\":\"mover\",\"components\":{\"Transform\":{\"translation\":[-4,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,2,1.2],\"color\":\"#2fa84f\",\"roughness\":0.6},\"Driver\":{}}},")
+        sb.push_str("{\"id\":\"red\",\"name\":\"red\",\"components\":{\"Transform\":{\"translation\":[-7,2,-2]},\"Visual\":{\"kind\":\"box\",\"size\":[0.6,4,8],\"color\":\"#c23b2e\",\"roughness\":0.6}}},")
+        sb.push_str("{\"id\":\"blue\",\"name\":\"blue\",\"components\":{\"Transform\":{\"translation\":[2,2.5,-9]},\"Visual\":{\"kind\":\"box\",\"size\":[10,5,0.6],\"color\":\"#2f5fc2\",\"roughness\":0.6}}}")
+        for i in 0i32..9i32 {
+            let x = -2.4f32 + i.to_f32()
+            sb.push_str(",{\"id\":\"stripe${i}\",\"name\":\"stripe${i}\",\"components\":{\"Transform\":{\"translation\":[${x},2.5,-8.6]},\"Visual\":{\"kind\":\"box\",\"size\":[0.25,5,0.1],\"color\":\"#f2f2f2\",\"roughness\":0.6}}}")
+        }
+        for i in 0i32..6i32 {
+            let z = 4.0f32 - i.to_f32() * 2.4f32
+            sb.push_str(",{\"id\":\"post${i}\",\"name\":\"post${i}\",\"components\":{\"Transform\":{\"translation\":[3,0.6,${z}]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,1.2,0.2],\"color\":\"#f0b429\",\"roughness\":0.6}}}")
+        }
+        sb.push_str("]}")
+        let dollar = "$"
+        let script_src = "@deterministic\npub fn step(state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.u64_or(\"tick\", 0u64) catch { _ => 0u64 }\n    if tick == 10u64 {\n        return .Ok(\"{\\\"state\\\":${dollar}{state},\\\"camera\\\":{\\\"eye\\\":[0,5,14],\\\"target\\\":[0,1,0],\\\"fov\\\":45},\\\"sequence\\\":{\\\"play\\\":\\\"intro\\\",\\\"blendIn\\\":20,\\\"blendOut\\\":30,\\\"skip\\\":\\\"skip\\\"}}\")\n    }\n    .Ok(\"{\\\"state\\\":${dollar}{state},\\\"camera\\\":{\\\"eye\\\":[0,5,14],\\\"target\\\":[0,1,0],\\\"fov\\\":45}}\")\n}\n"
+
+        std.sys.Fs.write("${proj}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scenes/main.scene.json", std.bytes.of_str(sb.into_str_lossy())) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
+
+        let w = 640u32; let h = 360u32
+        let sess = PreviewWorkerSession.open(wdir, w, h, .None)
+        defer { sess.close() }
+
+        let take_tick = |mut ss: PreviewWorkerSession, prof: str, tk: u32, tag: str| -> Vec<u8> {
+            let outp = "${wdir}/${prof}_${tag}.png"
+            let (rep, _) = pwe_dispatch_request(mut ss, "{\"op\":\"capture\",\"project\":\"${proj}\",\"profile\":\"${prof}\",\"resolution\":[${w},${h}],\"tick\":${tk},\"warmup\":2,\"outputPng\":\"${outp}\"}")
+            assert rep.contains("\"ok\":true")
+            let raw = std.sys.Fs.read(outp) catch { _ => return Vec.new<u8>() }
+            let img = try { art.png_decode_rgba(raw.view_of())? } catch { _ => return Vec.new<u8>() }
+            move img.rgba
+        }
+        let tile_apart = |a: [u8], b: [u8], flip_b: bool| -> f32 {
+            let tx_n = w / 16u32
+            let ty_n = h / 16u32
+            let best = 0.0f32
+            for ty in 0u32..ty_n {
+                for tx in 0u32..tx_n {
+                    let s = 0.0f32
+                    for dy in 0u32..16u32 {
+                        let y = ty * 16u32 + dy
+                        let by = if flip_b { h - 1u32 - y } else { y }
+                        for dx in 0u32..16u32 {
+                            let x = tx * 16u32 + dx
+                            let bx = if flip_b { w - 1u32 - x } else { x }
+                            let oa = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                            let ob = (by.to_u64() * w.to_u64() + bx.to_u64()) * 4u64
+                            for ch in 0u64..3u64 {
+                                s += std.f32.abs(a[oa + ch].to_f32() - b[ob + ch].to_f32())
+                            }
+                        }
+                    }
+                    let v = s / (16.0f32 * 16.0f32 * 3.0f32)
+                    if v > best { best = v }
+                }
+            }
+            best
+        }
+        let sharp = |a: [u8]| -> f32 {
+            let l = w * 21u32 / 100u32; let r = w * 37u32 / 100u32
+            let t = h / 5u32; let bt = h / 2u32
+            let sum = 0.0f32
+            for y in t..bt {
+                for x in l..(r - 1u32) {
+                    let o0 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    let o1 = o0 + 4u64
+                    let d = (a[o0].to_f32() + a[o0 + 1u64].to_f32() + a[o0 + 2u64].to_f32())
+                        - (a[o1].to_f32() + a[o1 + 1u64].to_f32() + a[o1 + 2u64].to_f32())
+                    sum += d * d
+                }
+            }
+            sum / ((bt - t).to_f32() * (r - l).to_f32() * 9.0f32)
+        }
+        let box_rgb = |a: [u8]| -> [f32; 3] {
+            let y0 = h * 2u32 / 5u32; let y1 = h * 3u32 / 5u32
+            let x0 = w * 12u32 / 25u32; let x1 = w * 13u32 / 25u32
+            let sum: [f32; 3] = [0.0f32; 3]
+            let cnt = 0.0f32
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    sum[0u64] += a[o].to_f32(); sum[1u64] += a[o + 1u64].to_f32(); sum[2u64] += a[o + 2u64].to_f32()
+                    cnt += 1.0f32
+                }
+            }
+            [sum[0u64] / cnt, sum[1u64] / cnt, sum[2u64] / cnt]
+        }
+        let green_edges = |a: [u8], hf: f32| -> [f32; 2] {
+            let y = (h.to_f32() * hf).to_u32()
+            let first: i32 = -1i32; let last: i32 = -1i32
+            for x in 0u32..w {
+                let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                let r = a[o].to_f32(); let g = a[o + 1u64].to_f32(); let b = a[o + 2u64].to_f32()
+                if g > 1.2f32 * pe_math.f32_max(r, b) {
+                    if first < 0i32 { first = x.to_i32() }
+                    last = x.to_i32()
+                }
+            }
+            assert first >= 0i32
+            [first.to_f32() / w.to_f32(), (last + 1i32).to_f32() / w.to_f32()]
+        }
+
+        for prof in ["standard", "compact"] {
+            // 1. cut (70 vs 71 vs 76) & turn (130 vs 131 vs 136)
+            let p70 = take_tick(mut sess, prof, 70u32, "c70")
+            let p71 = take_tick(mut sess, prof, 71u32, "c71")
+            let p76 = take_tick(mut sess, prof, 76u32, "c76")
+            let cb = tile_apart(p70.view_of(), p76.view_of(), false)
+            let ca = tile_apart(p71.view_of(), p76.view_of(), false)
+            std.test.assert_eq("${prof} cut before=${cb} > 40", cb > 40.0f32, true)
+            std.test.assert_eq("${prof} cut after=${ca} < 20", ca < 20.0f32, true)
+
+            let p130 = take_tick(mut sess, prof, 130u32, "t130")
+            let p131 = take_tick(mut sess, prof, 131u32, "t131")
+            let p136 = take_tick(mut sess, prof, 136u32, "t136")
+            let tb = tile_apart(p130.view_of(), p136.view_of(), false)
+            let ta = tile_apart(p131.view_of(), p136.view_of(), false)
+            std.test.assert_eq("${prof} turn before=${tb} > 40", tb > 40.0f32, true)
+            std.test.assert_eq("${prof} turn after=${ta} < 20", ta < 20.0f32, true)
+
+            // 2. focus pull near (88) vs far (128)
+            let p_near = take_tick(mut sess, prof, 88u32, "near")
+            let p_far = take_tick(mut sess, prof, 128u32, "far")
+            let s_near = sharp(p_near.view_of())
+            let s_far = sharp(p_far.view_of())
+            std.test.assert_eq("${prof} focus far=${s_far} > near=${s_near} * 1.25", s_far > s_near * 1.25f32, true)
+
+            // 3. shot lights (231 unlit vs 249 lit)
+            let p_dark = take_tick(mut sess, prof, 231u32, "dark")
+            let p_lit = take_tick(mut sess, prof, 249u32, "lit")
+            let dc = box_rgb(p_dark.view_of())
+            let lc = box_rgb(p_lit.view_of())
+            std.test.assert_eq("${prof} lit R (dark=${dc[0u64]} lit=${lc[0u64]})", lc[0u64] > dc[0u64] + 15.0f32, true)
+            std.test.assert_eq("${prof} lit B (dark=${dc[2u64]} lit=${lc[2u64]})", lc[2u64] > dc[2u64] + 5.0f32, true)
+
+            // 4. overhead transport stabilization (264 vs 268)
+            let p_o0 = take_tick(mut sess, prof, 264u32, "o0")
+            let p_o1 = take_tick(mut sess, prof, 268u32, "o1")
+            let ov_same = tile_apart(p_o0.view_of(), p_o1.view_of(), false)
+            let ov_flip = tile_apart(p_o0.view_of(), p_o1.view_of(), true)
+            std.test.assert_eq("${prof} over no flip (${ov_same} vs ${ov_flip})", ov_same < ov_flip * 0.6f32, true)
+
+            // 5. framing both subjects (309)
+            let p_both = take_tick(mut sess, prof, 309u32, "both")
+            let be = green_edges(p_both.view_of(), 0.42f32)
+            std.test.assert_eq("${prof} both edges=[${be[0u64]}, ${be[1u64]}]", be[0u64] > 0.09f32 && be[0u64] < 0.20f32 && be[1u64] < 0.50f32, true)
+
+            // 6. along (171 vs 211)
+            let p_a0 = take_tick(mut sess, prof, 171u32, "a0")
+            let p_a1 = take_tick(mut sess, prof, 211u32, "a1")
+            let ea0 = green_edges(p_a0.view_of(), 0.30f32)
+            let ea1 = green_edges(p_a1.view_of(), 0.30f32)
+            let along_sc = tile_apart(p_a0.view_of(), p_a1.view_of(), false)
+            std.test.assert_eq("${prof} along edges (${ea0[0u64]},${ea0[1u64]} vs ${ea1[0u64]},${ea1[1u64]}) scene=${along_sc}", std.f32.abs(ea0[0u64] - ea1[0u64]) < 0.01f32 && std.f32.abs(ea0[1u64] - ea1[1u64]) < 0.01f32 && along_sc > 40.0f32, true)
+        }
+        let _ = try std.sys.Fs.remove_tree(wdir)
+    }
+}
+

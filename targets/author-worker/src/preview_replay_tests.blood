@@ -1,5 +1,23 @@
 namespace pe_player_desktop
 
+priv fn tape_temp_dir() -> str needs { std.sys.Env } {
+    pe_script.temp_dir()
+}
+
+priv fn tape_typed_live_fixture(root: str, by: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all("${root}/scenes")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${root}/scripts")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${root}/ui")).is_err() { return false }
+    let game = "{\"schema\":1,\"id\":\"typed-live\",\"name\":\"Live Test\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10.0},\"play\":{\"state\":{\"n\":0},\"sdk\":{\"version\":1},\"controls\":{\"move\":false,\"actions\":[]},\"physics\":{\"gravity\":[0,-9.81,0]}}}"
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"crate\",\"name\":\"Crate\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[1,4,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}}]}"
+    let script = "@derive(std.Json)\npub struct State { pub n: i64 = 0i64 }\npub fn step(mut s: State, mut f: pe.Frame) {\n    s.n += ${by}\n    f.event(\"advanced\",s.n)\n}\n"
+    let ui_cfg = "{\"version\":1,\"theme\":\"dark\"}"
+    (try std.sys.Fs.write("${root}/game.json", std.bytes.of_str(game))).is_ok()
+        && (try std.sys.Fs.write("${root}/scenes/main.scene.json", std.bytes.of_str(scene))).is_ok()
+        && (try std.sys.Fs.write("${root}/scripts/game.venom", std.bytes.of_str(script))).is_ok()
+        && (try std.sys.Fs.write("${root}/ui/config.json", std.bytes.of_str(ui_cfg))).is_ok()
+}
+
 priv fn tape_start(project: world.Project) -> Result<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, str> {
     let rules = project.scripts.get_cloned(project.game.rules) ?? ""
     let module = world.VenomScriptModule.for_project(project)
@@ -45,10 +63,10 @@ test "preview tape supports a static asset scene without a playable hero" {
 
 test "preview tape uses the typed guest through seeks and closes every fork" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
-        let root = "${test_temp_dir()}/pe-test-typed-preview-tape"
+        let root = "${tape_temp_dir()}/pe-test-typed-preview-tape"
         let _ = try std.sys.Fs.remove_tree(root)
         defer { let _ = try std.sys.Fs.remove_tree(root) }
-        assert typed_live_fixture(root, "7i64")
+        assert tape_typed_live_fixture(root, "7i64")
         let project = read_folder(root).project
         let request = std.json.Value.parse("{}")?
         let .Ok(live) = PweRun.open(project, 1u32, request, .None, 0u32) else { assert false; return }

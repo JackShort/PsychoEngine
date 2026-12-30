@@ -4,7 +4,7 @@
 /// hardware WGSL + 3D ocean/island rendering, and zero-window `--headless`/`--preview-worker` host).
 namespace pe_player_desktop
 
-priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+pub fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
     let args = Vec.new<str>()
     let i: u64 = 0u64
     loop {
@@ -33,7 +33,7 @@ priv fn walking_plan() -> world.ControlPlan {
 }
 
 /// Real interactive SDL3 window + Metal `CAMetalLayer` render loop (normal desktop play mode).
-priv fn run_interactive_windowed_player(cli: DesktopCli) -> Result<u32, str>
+pub fn run_interactive_windowed_player(cli: DesktopCli) -> Result<u32, str>
 needs {
     std.sys.Stdio,
     pe.ffi.sdl3.Sdl3Raw,
@@ -135,7 +135,7 @@ needs {
     .Ok(frame)
 }
 
-priv fn finish_headless_summary(cli: DesktopCli, res: Result<DesktopRunSummary, str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn finish_headless_summary(cli: DesktopCli, res: Result<DesktopRunSummary, str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     match res {
             .Ok(summary) => {
                 let png_written: Option<str> = .None
@@ -202,16 +202,14 @@ priv fn finish_headless_summary(cli: DesktopCli, res: Result<DesktopRunSummary, 
     }
 }
 
-/// Authoring player runner (invoked from `pe_player_authoring.main`).
-/// Includes the full GPU Path Tracer, Light Baker, diagnostics, and `--preview-worker` session.
-/// Never linked into shipping `pe_player_desktop.main` (`target/native/psychoengine-player`).
-pub fn run_authoring_entry() -> u8
+/// Shipping desktop player runner (invoked from `targets/player-desktop-bin/src/main.blood`).
+pub fn run_desktop_entry() -> u8
 needs {
     std.sys.Env,
-    std.sys.Random,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Clock,
     std.sys.Net,
     std.sys.Poll,
@@ -228,6 +226,8 @@ needs {
     std.Unsafe,
 }
 fails { std.sys.IoError } {
+    // Windows gives a windowed program no output of its own. Started from a terminal it writes
+    // there, and to a file or a pipe where the caller named one.
     pe.ffi.sdl3.Sdl3Raw.win_attach_console()
     let raw_args = collect_cli_args()
     let cli = parse_cli(raw_args.view_of())
@@ -236,6 +236,7 @@ fails { std.sys.IoError } {
         return 1u8
     }
     if cli.prepare_live is .Some(root) { return run_prepare_live(root, cli.dev_game)? }
+
     if cli.live {
         if run_live() is .Err(why) {
             std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
@@ -243,6 +244,7 @@ fails { std.sys.IoError } {
         }
         return 0u8
     }
+
     if cli.route is .Some(_) {
         let _ = try std.sys.Stdio.write_out(ready_line())
         if run_route_compiled(cli) is .Err(why) {
@@ -251,6 +253,7 @@ fails { std.sys.IoError } {
         }
         return 0u8
     }
+
     if cli.project is .Some(root) {
         let _ = try std.sys.Stdio.write_out(ready_line())
         let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
@@ -266,6 +269,7 @@ fails { std.sys.IoError } {
             }
         }
     }
+
     if cli.play is .Some(root) {
         let resolved = match locate_content(.Some(root.clone())) {
             .Ok(found) => found
@@ -282,6 +286,8 @@ fails { std.sys.IoError } {
             }
         }
     }
+
+    // Strictly bypass SDL_Init before touching video when --preview-worker, --headless, or --self-test is set
     let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
     if !run_headless {
         if locate_content(.None) is .Ok(content_dir) {
@@ -301,128 +307,6 @@ fails { std.sys.IoError } {
             }
         }
     }
-    if cli.preview_worker_listen {
-        if cli.preview_worker_dir is .Some(dir) {
-            match run_authoring_preview_worker_listen(cli, dir) {
-                .Ok(_) => return 0u8
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop preview-worker: ${err}")
-                    return 1u8
-                }
-            }
-        }
-    }
-    finish_headless_summary(cli, run_authoring_vertical_slice(cli))?
-}
 
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide {
-        std.sys.Env.Snapshot,
-        std.sys.SystemFs,
-        std.sys.SystemStdio,
-        std.sys.SystemProcess,
-        std.sys.Random.Live,
-        std.sys.Clock.Live,
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        // For the mixer of the sound. Only `main` and tests can provide it.
-        std.sys.Threads.Live,
-        pe.ffi.sdl3.Sdl3Raw,
-        pe.ffi.wgpu.WgpuRaw,
-        pe.ffi.wgpu.MetalVramObjc,
-        objc.Runtime,
-        objc.TryRuntime,
-        objc.ArcRuntime,
-        objc.DarwinArc,
-        pe.ffi.crash.CrashRaw,
-        // #if pe-network
-        pe.ffi.net_tls.NetTlsRaw,
-        // #endif pe-network
-        pe_script.GameDlRaw,
-        std.Unsafe,
-    } {
-        // Windows gives a windowed program no output of its own. Started from a terminal it writes
-        // there, and to a file or a pipe where the caller named one.
-        pe.ffi.sdl3.Sdl3Raw.win_attach_console()
-        let raw_args = collect_cli_args()
-        let cli = parse_cli(raw_args.view_of())
-        if cli.mistake is .Some(why) {
-            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-            return 1u8
-        }
-        if cli.prepare_live is .Some(root) { return run_prepare_live(root, cli.dev_game)? }
-
-        if cli.live {
-            if run_live() is .Err(why) {
-                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                return 1u8
-            }
-            return 0u8
-        }
-
-        if cli.route is .Some(_) {
-            let _ = try std.sys.Stdio.write_out(ready_line())
-            if run_route_compiled(cli) is .Err(why) {
-                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                return 1u8
-            }
-            return 0u8
-        }
-
-        if cli.project is .Some(root) {
-            let _ = try std.sys.Stdio.write_out(ready_line())
-            let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
-            match draw_project(root, to, cli) {
-                .Ok(lacks) => {
-                    for i in 0u64..lacks.len() { std.sys.Stdio.eprintln(lacks[i]) }
-                    std.sys.Stdio.write_out("project_png=${to}\n")?
-                    return 0u8
-                }
-                .Err(why) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                    return 1u8
-                }
-            }
-        }
-
-        if cli.play is .Some(root) {
-            let resolved = match locate_content(.Some(root.clone())) {
-                .Ok(found) => found
-                .Err(why) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                    return 1u8
-                }
-            }
-            match play_project(resolved, cli) {
-                .Ok(code) => return code
-                .Err(why) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                    return 1u8
-                }
-            }
-        }
-
-        // Strictly bypass SDL_Init before touching video when --preview-worker, --headless, or --self-test is set
-        let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
-        if !run_headless {
-            if locate_content(.None) is .Ok(content_dir) {
-                match play_project(content_dir, cli) {
-                    .Ok(code) => return code
-                    .Err(why) => {
-                        std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                        return 1u8
-                    }
-                }
-            }
-            match run_interactive_windowed_player(cli) {
-                .Ok(_) => return 0u8
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
-                    return 1u8
-                }
-            }
-        }
-
-        finish_headless_summary(cli, run_headless_vertical_slice(cli))?
-    }
+    finish_headless_summary(cli, run_headless_vertical_slice(cli))?
 }

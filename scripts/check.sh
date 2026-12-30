@@ -52,17 +52,18 @@ run_fast() {
   python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB"
 
   # The check and the tests also read the files of tests, so only this finds a program that needs one.
-  echo "==> [fast] venom build --release (pe, player-desktop)"
+  echo "==> [fast] venom build --release (pe, player-desktop, author-worker)"
   (cd "$ROOT" && "$VENOM_BIN" build pe.main --release --db "$VENOM_DB" -o "$ROOT/target/check-pe")
   (cd "$ROOT" && "$VENOM_BIN" build pe_player_desktop.main --release --db "$VENOM_DB" -o "$ROOT/target/check-player")
+  (cd "$ROOT" && "$VENOM_BIN" build pe_player_authoring.main --release --db "$VENOM_DB" -o "$ROOT/target/check-author-worker")
 
   echo "==> [fast] library of recipes in the program"
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
   python3 -B "$ROOT/scripts/project_texts.py" --check
 
-  echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop)"
+  echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/author-worker)"
   # That test compiles 17 recipes one after another when the cache of scripts is empty.
-  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop)
+  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker)
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged

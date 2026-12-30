@@ -73,7 +73,7 @@ def run(cmd, env, timeout, cwd=ROOT):
 def run_venom_tier(args, base_env):
     db_dir = Path(base_env.get("VENOM_DB") or ROOT / "target/venom-db")
     db_dir.mkdir(parents=True, exist_ok=True)
-    targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop"]
+    targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/author-worker"]
     cmd = [base_env["VENOM_BIN"], "test", "--release", "--db", str(db_dir), *targets]
     for pat in args.filter:
         cmd.extend(["-k", pat])

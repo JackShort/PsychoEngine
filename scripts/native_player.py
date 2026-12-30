@@ -55,10 +55,11 @@ def target_triple(target, here=None):
     return TARGETS[target]
 
 
-def sources(root=ROOT):
-    """What the copy of the workspace holds that a linked game is built in: the player, every plugin and
-    native library that the game may name, and all that these link by their own manifests."""
-    folders = player_sources.linked(root, player_sources.PLAYER, ("pkg", "plugins", "ffi"))
+def sources(root=ROOT, package=player_sources.PLAYER):
+    """What the copy of the workspace holds that a linked game is built in: the player (or
+    authoring worker), every plugin and native library that the game may name, and all that
+    these link by their own manifests."""
+    folders = player_sources.linked(root, package, ("pkg", "plugins", "ffi"))
     # A package inside the folder of another comes with that one.
     tops = [folder for folder in folders if not any(other in folder.parents for other in folders)]
     return ["workspace.blood", *(folder.relative_to(root).as_posix() for folder in tops)]
@@ -206,9 +207,10 @@ def native(binary, jobs=None, entry=ENTRY):
         # a running player read them from the copy kept below, and the player itself is stripped.
         cmd.append("--symbols")
     # A linked game is built from a staged copy. The mark names the checkout it was copied from.
+    package = "author-worker" if entry == AUTHORING_ENTRY else "player-desktop-bin"
     digests = player_sources.digests(ROOT, [player_sources.PLAYER])
-    print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
-    with link_game.native_workspace(ROOT, sources()) as workspace:
+    print(f"==> [native] Building Venom {package} ({entry} --release --fp-strict)...", file=sys.stderr)
+    with link_game.native_workspace(ROOT, sources(ROOT, package)) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
         db_dir.mkdir(parents=True, exist_ok=True)

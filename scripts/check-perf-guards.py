@@ -110,10 +110,9 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "packages/pe-play": 2,
     "packages/pe-plugin": 1,
     "packages/pe-script": 1,
-    "packages/pe-stage": 4,
     "packages/pe-walk": 2,
     "packages/recipe": 4,
-    "packages/render": 113,
+    "packages/render": 109,
     "packages/sound": 6,
     "packages/world": 47,
     "plugins/atmosphere": 7,
@@ -124,10 +123,10 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "plugins/fluid-studio": 4,
     "plugins/fluids": 7,
     "plugins/importers": 1,
-    "plugins/light-baker": 3,
+    "plugins/light-baker": 2,
     "plugins/ocean": 6,
     "plugins/pcg": 3,
-    "plugins/vehicles": 3,
+    "plugins/vehicles": 2,
 }
 
 # Pre-W6-1/W6-2 known plugin duplicate violations (only exempted when caller
@@ -215,12 +214,9 @@ TEMP_VIEW_SCALAR_METHODS = frozenset({
 # Fixing any legacy site lowers its count and always passes; any new site fails immediately.
 LEGACY_TEMP_VIEW_INDEX_BY_FILE: dict[str, int] = {
     "plugins/audio/src/sim.blood": 8,
-    "plugins/crowds/src/world_plugin.blood": 1,
     "plugins/destruction/src/schema.blood": 2,
-    "plugins/destruction/src/wreck_cache.blood": 1,
     "plugins/fluids/src/observe.blood": 1,
     "plugins/fluids/src/sim.blood": 2,
-    "plugins/ocean/src/hydrology.blood": 1,
     "plugins/terrain/src/render.blood": 2,
 }
 
@@ -256,14 +252,11 @@ AUTHOR_ONLY_PLUGINS = frozenset({
 
 # Frozen Wave B2 baseline of pre-existing author/test deps in stock player manifests.
 # `PLAYER_NEEDS` and `WEB_PLAYER_NEEDS` have a hard ceiling of 0.
+# Wave B2-AUTHOR-WORKER permanently eliminated `test-plugin`, `pe-fluid-studio`,
+# `pe-light-baker`, and `pe-path-tracer` from both shipped player manifests.
 LEGACY_PLAYER_AUTHOR_DEPS: frozenset[tuple[str, str]] = frozenset({
-    ("player-desktop", "test-plugin"),
     ("player-desktop", "pe-terrain"),
     ("player-desktop", "pe-pcg"),
-    ("player-desktop", "pe-fluid-studio"),
-    ("player-desktop", "pe-light-baker"),
-    ("player-desktop", "pe-path-tracer"),
-    ("player-web", "test-plugin"),
     ("player-web", "pe-cinema"),
     ("player-web", "pe-terrain"),
     ("player-web", "pe-pcg"),
@@ -1898,6 +1891,13 @@ def guard_player_manifest_purity(root: Path) -> dict[str, Any]:
             continue
         _, deps = _parse_package_manifest(mp.read_text(encoding="utf-8", errors="replace"))
         _audit_dep_list(target_id, rel, deps)
+
+    # Also audit the root desktop binary wrapper manifest when present (hard ceiling 0).
+    bin_rel = "targets/player-desktop-bin/package.blood"
+    bin_mp = root / bin_rel
+    if bin_mp.is_file():
+        _, bin_deps = _parse_package_manifest(bin_mp.read_text(encoding="utf-8", errors="replace"))
+        _audit_dep_list("player-desktop-bin", bin_rel, bin_deps)
 
     # Parse `PLAYER_NEEDS` and `WEB_PLAYER_NEEDS` across `targets/pe/src/custom_player*.blood`.
     pe_src_dir = root / "targets/pe/src"

@@ -96,8 +96,7 @@ priv fn runtime_web_exports(source: str, ocean: bool) -> Result<str, engine.Engi
     if ocean { text.push(runtime_span(source, "@export(\"pe_integ_ocean_buoyancy\")", "@inline(never)\npriv fn echo_route_main(")?) }
     text.push(runtime_span(source, "@inline(never)\npriv fn echo_route_main(", "@export(\"pe_integ_sim_15_plugins\")")?)
     text.push(runtime_span(source, "@export(\"pe_gpu_cmd_stream_blake3\")", "")?)
-    .Ok(text.replace("test_plugin.run_verify_golden_math(", "run_verify_golden_math(")
-        .replace("test_plugin.run_codec_blake3_hex(", "run_codec_blake3_hex("))
+    .Ok(move text)
 }
 
 /// Target and optional non-`WorldPlugin` runtime features passed to `PlayerFiles.add_runtime_sources`.
@@ -124,15 +123,14 @@ fn PlayerFiles.add_runtime_sources(
     let found_entry = false
     for i in 0u64..names.len() {
         let file = names[i]
-        // Only the game runs in a custom player. Both authoring entrypoints
-        // dispatch GPU workers which are deliberately absent from the export.
+        // Only the game runs in a custom player. Authoring GPU workers live in
+        // `targets/author-worker` and never enter `targets/player-desktop`.
         // Browser gpu_* files implement the production Wasm graphics ABI.
-        if !file.ends_with(".blood") || file=="author_main.blood" || file=="fluid_main.blood"
+        if !file.ends_with(".blood")
             || file=="web_plugins.blood"
             || (web && file=="sequence_session.blood" && !live_cinema)
             || (web && file=="network_client.blood" && !p.in_world.contains("pe-network") && !live_network)
-            || file=="desktop_plugins.blood" || (!web && file.starts_with("gpu_"))
-            || file.starts_with("preview_worker_") { continue }
+            || file=="desktop_plugins.blood" || (!web && file.starts_with("gpu_")) { continue }
         let .Some(bytes) = src.get_view(file) else { continue }
         let text = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
         let body = runtime_for_plugins(text, p.in_world.view_of(), features)?
@@ -175,19 +173,6 @@ fn PlayerFiles.add_runtime_sources(
         p.put("program/src/${dest}", body.replace(stock, ns).replace("pe_stock.DesktopPluginSet","Linked").replace(registry, "Linked"))
     }
     if !found_entry { return .Err(refuse("missing runtime entrypoint in ${path}/src")) }
-    if web {
-        // Reuse just the two pure helpers used by Player.verifyMath and
-        // Player.blake3 without depending on any synthetic test plugins.
-        let helpers = std.sys.Fs.read_text("${root}/packages/test-plugin/src/wasm_entry.blood") catch {
-            _ => return .Err(refuse("missing freestanding math and codec exports"))
-        }
-        let support = "namespace ${ns}\n\n"
-        support.push(runtime_function(helpers,"pub fn run_verify_golden_math(")?)
-        support.push("\n\n")
-        support.push(runtime_function(helpers,"pub fn run_codec_blake3_hex(")?)
-        support.push("\n")
-        p.put("program/src/checks.blood",support)
-    }
     .Ok(())
 }
 
