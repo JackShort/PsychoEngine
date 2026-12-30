@@ -1,12 +1,14 @@
-/// Unit tests for deterministic pre-rendered cutscene & runtime video sync (`cutscene_video.blood`):
+/// Unit tests for deterministic pre-rendered cutscene & runtime video sync (`cutscene_video.blood`)
+/// and `VideoSimPlugin` (`provider.blood`):
 /// tick-to-PTS precision, looping/clamping, pause/resume invariance, multi-seat skip voting
 /// (`one`, `majority`, `all`, custom rational, seat-leave pruning, empty room guard),
-/// `std.Cow` O(1) rollback snapshots, multi-target routing (`Fullscreen`, `UiPanel`, `WorldSurface`),
-/// and deterministic `PEV0` binary container encoding.
-namespace world
+/// `std.Cow` O(1) rollback snapshots, `PluginState` canonical snapshot/restore/digest,
+/// `SimPlugin` O(1) dormancy, multi-target routing (`Fullscreen`, `UiPanel`, `WorldSurface`),
+/// active JSON serialization, and deterministic `PEV0` binary container encoding.
+namespace pe_video
 
-priv fn sample_intro_track() -> CutsceneVideoTrack {
-    CutsceneVideoTrack {
+priv fn sample_intro_track() -> world.CutsceneVideoTrack {
+    world.CutsceneVideoTrack {
         track_id: "intro_cinematic"
         asset_path: "assets/cutscenes/intro.mp4"
         target: .Fullscreen { letterbox: true }
@@ -42,7 +44,7 @@ test "cutscene_video: deterministic tick-to-PTS, frame index, clamping, and loop
     std.test.assert_eq("clamped end pts", st.target_pts_ns(500u32), 2_000_000_000u64)
 
     // Looping in-world TV screen wraps deterministically modulo duration_ticks.
-    let tv_track = CutsceneVideoTrack {
+    let tv_track = world.CutsceneVideoTrack {
         track_id: "lobby_tv"
         asset_path: "assets/videos/news.mp4"
         target: .WorldSurface { entity_id: "monitor_01", material_slot: 2u32 }
@@ -132,7 +134,7 @@ test "cutscene_video: pause/resume continuity and std.Cow O(1) rollback determin
 test "cutscene_video: director multi-target routing and PEV0 deterministic clip encoding" {
     let dir = CutsceneVideoDirector.new()
     dir.play(sample_intro_track(), 10u32, 60u32)
-    dir.play(CutsceneVideoTrack {
+    dir.play(world.CutsceneVideoTrack {
         track_id: "comms_pip"
         asset_path: "assets/ui/comms.mp4"
         target: .UiPanel { widget_id: "hud_comms_box" }
@@ -140,7 +142,7 @@ test "cutscene_video: director multi-target routing and PEV0 deterministic clip 
         duration_ticks: 180u32
         hold_input: false
     }, 10u32, 60u32)
-    dir.play(CutsceneVideoTrack {
+    dir.play(world.CutsceneVideoTrack {
         track_id: "billboard"
         asset_path: "assets/world/ad.mp4"
         target: .WorldSurface { entity_id: "neon_sign", material_slot: 0u32 }
@@ -152,6 +154,11 @@ test "cutscene_video: director multi-target routing and PEV0 deterministic clip 
     }, 10u32, 60u32)
 
     assert dir.is_holding_input(20u32)
+    let json = dir.active_videos_json(20u32, 1u32)
+    assert json.contains("\"trackId\":\"intro_cinematic\"") && json.contains("\"targetMode\":\"fullscreen\"")
+    assert json.contains("\"trackId\":\"comms_pip\"") && json.contains("\"widgetId\":\"hud_comms_box\"")
+    assert json.contains("\"trackId\":\"billboard\"") && json.contains("\"targetMode\":\"world_surface\"")
+
     let snap = dir.snapshot()
     assert dir.vote_skip("intro_cinematic", 0u32, 1u32, 25u32)
     assert !dir.is_holding_input(25u32)
@@ -168,4 +175,83 @@ test "cutscene_video: director multi-target routing and PEV0 deterministic clip 
 
     let split = pev0_encode_split_clip(16u32, 16u32, 30u32, 1u32, [[255u8, 0u8, 0u8, 255u8]], [[0u8, 0u8, 255u8, 255u8]])
     std.test.assert_eq("PEV0 split size", split.len(), 24u64 + 33u64)
+}
+
+test "video_sim_plugin: O(1) dormancy, CoW rollback, multi-seat skip voting, and canonical PluginState snapshot/restore" {
+    let plugin = VideoSimPlugin {}
+    assert pe_plugin.SimPlugin.id(plugin).as_str() == "video"
+
+    // 1. Dormant initialization allocates 0 heap objects during steady-state pre_physics ticks.
+    let dormant = pe_plugin.SimPlugin.init(plugin, 42u32, "{}")?
+    assert dormant.is_dormant()
+    assert dormant.active_videos_json(0u32, 1u32) == "[]"
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..31u32 {
+        pe_plugin.SimPlugin.pre_physics(plugin, mut dormant, pe_plugin.SimTickCtx {
+            tick: t, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero(),
+        })?
+    }
+    std.test.assert_eq("dormant VideoSimPlugin pre_physics heap allocs", std.perf.heap_allocs() - alloc0, 0u64)
+
+    // 2. Active state initialized from `world.CutsceneVideoSpec`s with O(1) CoW rollback + skip voting!
+    let specs: [world.CutsceneVideoSpec; 2] = [
+        world.CutsceneVideoSpec {
+            track: world.CutsceneVideoTrack {
+                track_id: "intro"
+                asset_path: "videos/intro.pev0"
+                target: .Fullscreen { letterbox: true }
+                start_tick: 0u32
+                duration_ticks: 120u32
+                hold_input: true
+                skippable: true
+            }
+            skip_by: "majority"
+            auto_play: true
+        },
+        world.CutsceneVideoSpec {
+            track: world.CutsceneVideoTrack {
+                track_id: "jukebox"
+                asset_path: "videos/jukebox.pev0"
+                target: .WorldSurface { entity_id: "kiosk", material_slot: 0u32 }
+                start_tick: 0u32
+                duration_ticks: 90u32
+                looping: true
+                skippable: false
+                hold_input: false
+            }
+            skip_by: "all"
+            auto_play: false
+        },
+    ]
+    let st = CutsceneVideoState.from_specs(specs, 0u32)
+    assert !st.is_dormant()
+    assert st.is_active("intro", 1u32)
+    assert st.is_holding_input(1u32)
+    assert !st.is_active("jukebox", 1u32)
+
+    // O(1) CoW snapshot shares storage until mutated.
+    let snap = st.snapshot_cow()
+    assert CutsceneVideoState.shares_storage(st, snap)
+    let dig_before = pe_plugin.PluginState.digest(st)
+
+    // 2-seat majority skip vote: 1 vote keeps playing, 2nd skips immediately!
+    assert !st.vote_skip("intro", 0u32, 2u32, 2u32)
+    assert st.is_active("intro", 2u32) && st.is_holding_input(2u32)
+    assert st.vote_skip("intro", 1u32, 2u32, 3u32)
+    assert !st.is_active("intro", 3u32) && !st.is_holding_input(3u32)
+    assert st.play_by_id("jukebox", 3u32) is .Ok(_)
+    assert st.is_active("jukebox", 3u32) && !st.is_holding_input(3u32)
+
+    // Canonical binary `PluginState.snapshot` / `restore` round-trip produces identical BLAKE3 digest!
+    let raw = pe_plugin.PluginState.snapshot(st)
+    let dig_after = pe_plugin.PluginState.digest(st)
+    assert dig_after != dig_before
+    let restored = CutsceneVideoState.dormant()
+    pe_plugin.PluginState.restore(mut restored, raw.view_of())?
+    std.test.assert_eq("PluginState round-trip digest", pe_plugin.PluginState.digest(restored), dig_after)
+    assert !restored.is_active("intro", 3u32) && restored.is_active("jukebox", 3u32)
+
+    // Rolled-back CoW snapshot remained untouched!
+    assert snap.is_active("intro", 1u32) && snap.is_holding_input(1u32)
+    std.test.assert_eq("CoW snapshot digest preserved", pe_plugin.PluginState.digest(snap), dig_before)
 }

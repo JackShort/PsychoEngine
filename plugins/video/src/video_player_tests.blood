@@ -1,10 +1,11 @@
-/// Unit tests for `VideoSurfaceRegistry` & `WGSL_VIDEO_SURFACE` (`video_player.blood`):
-///   - Struct size & std140 layout guarantees (`< 104 B`)
+/// Unit tests for `VideoSurfaceRegistry`, `WGSL_VIDEO_SURFACE`, `VideoRenderPlugin`,
+/// `VideoRenderState`, UI panel video overlay, and `pe_render.TextureStore` external overrides:
+///   - Struct size & std140 layout guarantees (`< 104 B`, 0 `large_copy_struct`)
 ///   - Deterministic aspect-preserving letterbox / pillarbox math
 ///   - All 3 presentation routing modes (`Fullscreen`, `UiPanel`, `WorldSurface` material override)
 ///   - Multi-format pipeline caching (RGBA8, BGRA8, HDR RGBA16Float + UI alpha blend)
-///   - Strict `0` leaked GPU leases after `unregister_surface` & `give_back`
-namespace pe_render
+///   - `VideoRenderPlugin` `.Overlay` O(1) dormancy (0 GPU leases when unused) + idempotent 0-leak `retire`
+namespace pe_video
 
 test "video_player: std140 layout sizes and deterministic letterbox/pillarbox aspect math" {
     assert std.mem.size_of<VideoSurfaceParamsGpu>() == 64u64
@@ -31,7 +32,7 @@ test "video_player: std140 layout sizes and deterministic letterbox/pillarbox as
 }
 
 test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format present + 0 leaked leases" {
-    let k = Keeper.new(1280u32, 720u32, 64u64 << 20u64)
+    let k = pe_render.Keeper.new(1280u32, 720u32, 64u64 << 20u64)
     assert k.dev.leases.live_count() == 0u64
 
     let reg = VideoSurfaceRegistry.create(mut k, pe_gpu_abi.FMT_RGBA8UNORM)?
@@ -86,7 +87,7 @@ test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format
         pe_gpu_abi.VIEW_2D,
     )?
 
-    // Encode Fullscreen SDR blit, UI overlay alpha-blended sub-rect, and HDR-PQ blit
+    // Encode Fullscreen SDR blit, UI overlay alpha-blended sub-rect via `encode_ui_video_panels`, and HDR-PQ blit
     let enc = pe_gpu_abi.CommandEncoder.new()
     assert reg.encode_present(mut k, mut enc, "intro", VideoPresentOptions {
         dst_view_id: dst_sdr_view.id
@@ -96,18 +97,12 @@ test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format
         clear_target: true
         letterbox: true
     })?
-    assert reg.encode_present(mut k, mut enc, "comms", VideoPresentOptions {
-        dst_view_id: dst_sdr_view.id
-        dst_width: 320u32
-        dst_height: 180u32
-        dst_format: pe_gpu_abi.FMT_RGBA8UNORM
-        clear_target: false
-        letterbox: false
-        use_custom_rect: true
-        discard_outside: true
-        custom_rect: [0.70f32, 0.05f32, 0.25f32, 0.25f32]
-        opacity: 0.9f32
-    })?
+    let rects: [(str, [f32; 4]); 1] = [("hud_comms", [0.70f32, 0.05f32, 0.25f32, 0.25f32])]
+    std.test.assert_eq(
+        "UI video panels drawn",
+        encode_ui_video_panels(mut reg, mut k, mut enc, dst_sdr_view.id, 320u32, 180u32, rects, pe_gpu_abi.FMT_RGBA8UNORM)?,
+        1u32,
+    )
     assert reg.encode_present(mut k, mut enc, "billboard", VideoPresentOptions {
         dst_view_id: dst_hdr_view.id
         dst_width: 320u32
@@ -120,12 +115,13 @@ test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format
     })?
     let f1 = k.submit(enc)?
 
-    // Replace an existing surface and unregister another, then retire the entire registry -> 0 leaks!
+    // Replace an existing surface and unregister another, then retire idempotently -> 0 leaks!
     let _ = reg.register_surface(mut k, "comms", .UiPanel { widget_id: "hud_comms" }, 64u32, 64u32)?
     assert reg.unregister_surface(mut k, "billboard")
     assert reg.world_material_override("jumboscreen_01", 2u32) is .None
 
-    reg.give_back(mut k)
+    reg.retire(mut k)
+    reg.retire(mut k) // Idempotent!
     k.let_go([dst_sdr_view.lease, dst_hdr_view.lease])
     k.release(.Rest, dst_sdr)
     k.release(.Rest, dst_hdr)
@@ -134,6 +130,42 @@ test "video_player: Fullscreen, UiPanel, and WorldSurface routing + multi-format
     assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) == .Some(k.dev.stream.cmd_count)
     assert k.dev.complete_fence(f1)
     assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "video_render_plugin: O(1) dormant zero-alloc create/prepare/encode + live .Overlay + idempotent 0-leak retire" {
+    let k = pe_render.Keeper.new(320u32, 180u32, 32u64 << 20u64)
+    let rp = VideoRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(rp).as_str() == "video"
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 1u64 && stages[0u64] == .Overlay
+
+    // 1. Dormant create/prepare/encode: strictly 0 GPU leases allocated!
+    let inst = pe_plugin.RenderPlugin.create(rp, mut k.dev)?
+    assert inst.is_dormant() && !inst.has_gpu_resources()
+    assert k.dev.leases.live_count() == 0u64
+    let sim = CutsceneVideoState.dormant()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut k.dev, sim, pe_plugin.FrameView.default())?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Overlay, mut enc0, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero(),
+    })?
+    assert inst.passes_encoded == 0u64 && k.dev.leases.live_count() == 0u64
+
+    // 2. Register a Fullscreen surface -> lazily allocates GPU resources -> unregister auto-retires -> 0 leaks!
+    let tex_id = inst.register_surface(mut k, "cutscene_1", .Fullscreen { letterbox: false }, 32u32, 32u32)?
+    assert tex_id != 0u32 && inst.has_gpu_resources() && k.dev.leases.live_count() > 0u64
+    assert inst.unregister_surface(mut k, "cutscene_1")
+    assert !inst.has_gpu_resources()
+
+    // 3. Re-register and retire idempotently twice -> 0 leaks!
+    let _ = inst.register_surface(mut k, "cutscene_2", .Fullscreen { letterbox: true }, 32u32, 32u32)?
+    assert inst.has_gpu_resources()
+    inst.retire(mut k)
+    inst.retire(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
     assert k.dev.leases.live_count() == 0u64
     assert k.dev.leases.retired_count() == 0u64
 }

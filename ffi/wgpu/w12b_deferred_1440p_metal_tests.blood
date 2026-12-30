@@ -553,7 +553,6 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             k.dev.max_bindless_textures = max_bl
             let baseline = k.dev.leases.live_count()
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
-            assert !t.has_video_resources()
             assert !t.has_w10_resources()
             w12b_send_checked(ctx, mut k.dev, "e2e_base_open")
             let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
@@ -674,7 +673,7 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_def_vsm_ml")
         }
 
-        // --- 2E. VideoSurfaceRegistry mounted on PainterExtras (0 alloc unused -> pixel delta in .Overlay -> 0 leaks) ---
+        // --- 2E. `pe_video.VideoRenderState` mounted on `Painter.draw_with_stages` (`.Overlay`: 0 alloc unused -> pixel delta -> 0 leaks) ---
         {
             WgpuRaw.clear_resources(ctx)
             let p = w12b_e2e_scene()?
@@ -682,18 +681,23 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             k.dev.features = feats
             let baseline = k.dev.leases.live_count()
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let video = pe_video.VideoRenderState.dormant()
             let leases_before_video = k.dev.leases.live_count()
-            assert !t.has_video_resources()
-            let tex_id = t.register_video_surface(mut k, "cutscene_intro", .Fullscreen { letterbox: false }, 16u32, 16u32)?
-            assert tex_id != 0u32 && t.has_video_resources()
+            assert !video.has_gpu_resources()
+            let tex_id = video.register_surface(mut k, "cutscene_intro", .Fullscreen { letterbox: false }, 16u32, 16u32)?
+            assert tex_id != 0u32 && video.has_gpu_resources()
             assert k.dev.leases.live_count() > leases_before_video
             let vid_bytes = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
             for _ in 0u32..256u32 { vid_bytes.push(255u8); vid_bytes.push(24u8); vid_bytes.push(220u8); vid_bytes.push(255u8) }
-            if t.extras.video is .Some(vreg) {
+            if video.registry is .Some(vreg) {
                 k.dev.write_image(vreg.surfaces[0u64].video_tex, 0u32, [0u32, 0u32, 0u32], [16u32, 16u32, 1u32], 64u32, 16u32, vid_bytes.view_of())?
             }
             w12b_send_checked(ctx, mut k.dev, "e2e_video_open")
-            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let _ = t.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+                { st: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                    video.encode_stage(st, ctx_s, mut enc, mut dev)
+                })?
+            assert video.check().is_ok() && video.last_overlay_draws == 1u32
             w12b_send_checked(ctx, mut k.dev, "e2e_video_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
@@ -701,8 +705,9 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             let diff = w12b_pixel_diff(base_px.view_of(), vid_px.view_of())
             w12b_append_report("E2E_VIDEO_OVERLAY | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)}")
             assert diff.changed_px > 50000u64
-            assert t.unregister_video_surface(mut k, "cutscene_intro")
-            assert !t.has_video_resources()
+            assert video.unregister_surface(mut k, "cutscene_intro")
+            assert !video.has_gpu_resources()
+            video.retire(mut k)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_video")
         }
 

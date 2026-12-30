@@ -1,9 +1,9 @@
 /// Wave W12-WIRE-5 Live World Sim End-to-End Integration Tests:
-/// Proves that `game.json` / `scene.json` containing `videos`, `inputContexts`, `Mover`,
-/// `archetypeEcs`, `SoftBody`, and `environment.renderToggles` loads cleanly into `world.Run`,
-/// steps all 5 live systems deterministically with `Locomotion.sync_from_mover`, blocking cutscene
-/// video input-hold & skip voting, auto-synced `ArchetypeEcs`, O(1) `std.Cow` snapshots,
-/// `RunSnapshot` save/restore & `Run.seek` bit-exact parity, and zero legacy overhead!
+/// Proves that `game.json` / `scene.json` containing `videos` (declarative schema), `inputContexts`,
+/// `Mover`, `archetypeEcs`, `SoftBody`, and `environment.renderToggles` loads cleanly into `world.Run`,
+/// steps core live systems deterministically with `Locomotion.sync_from_mover`, auto-synced
+/// `ArchetypeEcs`, O(1) `std.Cow` snapshots, `RunSnapshot` save/restore & `Run.seek` bit-exact
+/// parity, and zero legacy overhead (runtime cutscene video playback lives in `plugins/video`)!
 namespace world
 
 @derive(Copy)
@@ -201,8 +201,6 @@ test "w12_game_json_loads_all_five_systems_and_render_toggles_into_live_run_with
     assert run.softbody_count() == 1u64
     assert run.mover_count() == 1u64
     assert run.mover_mode("hero") == .Some(.Walking)
-    assert run.video_active("intro")
-    assert run.video_is_holding_input()
     assert run.state.play.archetype_ecs is .Some(_) && run.state.play.ecs_auto_step
 
     // Spawn one ECS mover and bind it to "drone" for automatic per-tick `ecs_sync_to_entities`.
@@ -213,30 +211,14 @@ test "w12_game_json_loads_all_five_systems_and_render_toggles_into_live_run_with
     ) else { assert false; return }
     run.ecs_bind_entity(ecs_ents[0u64], "drone")
 
-    // 2. While blocking fullscreen cutscene video "intro" plays, gameplay input is held!
-    assert run.input(Command.input("blocked-fire", 1u32, 0u32, "{\"fire\":1,\"voters\":[0,1]}")) is .Ok(_)
-    assert run.step() is .Ok(_)
-    assert run.video_active("intro")
-    assert run.video_is_holding_input()
-    assert !run.action_triggered(0u32, "fire")
-
-    // 3. Multi-seat majority skip voting across 2 seats: 1 vote keeps playing, 2nd skips!
-    assert !run.vote_skip_video("intro", 0u32, 2u32)
-    assert run.video_active("intro")
-    assert run.input(Command.input("skip-p2", 2u32, 0u32, "{\"videoSkipP2\":1,\"voters\":[0,1]}")) is .Ok(_)
-    assert run.step() is .Ok(_)
-    assert !run.video_active("intro")
-    assert !run.video_is_holding_input()
-    assert run.count_events("video.skipped") >= 1u64
-
-    // 4. Now gameplay input is live! Enhanced Input fires "fire" (Pressed) and "move" (Axis2D).
-    assert run.input(Command.input("live-fire", 3u32, 0u32, "{\"fire\":1,\"moveX\":0.8,\"moveY\":0.4}")) is .Ok(_)
+    // 2. Gameplay input is live! Enhanced Input fires "fire" (Pressed) and "move" (Axis2D).
+    assert run.input(Command.input("live-fire", 1u32, 0u32, "{\"fire\":1,\"moveX\":0.8,\"moveY\":0.4}")) is .Ok(_)
     assert run.step() is .Ok(_)
     assert run.action_triggered(0u32, "fire")
     let mv = run.action_value(0u32, "move").as_vec3()
     assert mv.x > 0.5f32 && mv.y > 0.2f32
 
-    // 5. Mover 2.0 crouches & walks forward; SoftBody receives impulse; ECS auto-syncs "drone"!
+    // 3. Mover 2.0 crouches & walks forward; SoftBody receives impulse; ECS auto-syncs "drone"!
     let jelly_c0 = match run.softbody_centroid("jelly") { .Some(c) => c, .None => { assert false; return } }
     assert run.apply_softbody_impulse("jelly", [150.0f32, 450.0f32, 0.0f32]) is .Ok(_)
     for _ in 0u32..5u32 {
@@ -255,52 +237,44 @@ test "w12_game_json_loads_all_five_systems_and_render_toggles_into_live_run_with
     let .Some(drone_pose) = run.state.play.poses.get_view("drone") else { assert false; return }
     assert drone_pose.at.translation[0u64] > -2.5f32
 
-    // 6. Save snapshot -> verify O(1) `std.Cow` sharing -> advance -> restore -> bit-exact parity!
-    let snap8 = run.save_snapshot()
-    let d8 = run.digest()
-    match (run.state.play.cutscene_video, snap8.state.play.cutscene_video) {
+    // 4. Save snapshot -> verify O(1) `std.Cow` sharing -> advance -> restore -> bit-exact parity!
+    let snap6 = run.save_snapshot()
+    let d6 = run.digest()
+    match (run.state.play.enhanced_input, snap6.state.play.enhanced_input) {
         (.Some(a), .Some(b)) => assert a.shares(b)
         _ => assert false
     }
-    match (run.state.play.enhanced_input, snap8.state.play.enhanced_input) {
-        (.Some(a), .Some(b)) => assert a.shares(b)
-        _ => assert false
-    }
-    match (run.state.play.archetype_ecs, snap8.state.play.archetype_ecs) {
+    match (run.state.play.archetype_ecs, snap6.state.play.archetype_ecs) {
         (.Some(a), .Some(b)) => assert a.shares(b)
         _ => assert false
     }
 
-    // Push blocking "vehicle" context & start world-surface video "tv_screen" on ticks 9..14.
+    // Push blocking "vehicle" context on ticks 7..12.
     assert run.push_input_context_by_id(0u32, "vehicle", .Some(10i32)) is .Ok(_)
-    assert run.play_video_by_id("tv_screen") is .Ok(_)
-    assert run.input(Command.input("veh-boost", 9u32, 0u32, "{\"fire\":1,\"boost\":1}")) is .Ok(_)
+    assert run.input(Command.input("veh-boost", 7u32, 0u32, "{\"fire\":1,\"boost\":1}")) is .Ok(_)
     for _ in 0u32..6u32 {
         let mi = MoverInput.default()
         mi.move_dir = [1.0f32, 0.0f32, 0.0f32]
         run.set_mover_input("hero", mi)
         assert run.step() is .Ok(_)
     }
-    assert run.video_active("tv_screen")
-    assert !run.video_is_holding_input() // WorldSurface video does NOT hold gameplay input!
     assert run.action_triggered(0u32, "boost")
     assert !run.action_triggered(0u32, "fire") // Blocked by higher-priority "vehicle" context!
 
-    let d14 = run.digest()
-    assert d14 != d8
+    let d12 = run.digest()
+    assert d12 != d6
 
-    // Restore snapshot at tick 8 and replay the exact same operations -> bit-exact digest!
-    let .Ok(rest_d8) = run.restore_snapshot(snap8) else { assert false; return }
-    std.test.assert_eq("restored digest at tick 8", rest_d8, d8)
+    // Restore snapshot at tick 6 and replay the exact same operations -> bit-exact digest!
+    let .Ok(rest_d6) = run.restore_snapshot(snap6) else { assert false; return }
+    std.test.assert_eq("restored digest at tick 6", rest_d6, d6)
     assert run.push_input_context_by_id(0u32, "vehicle", .Some(10i32)) is .Ok(_)
-    assert run.play_video_by_id("tv_screen") is .Ok(_)
     for _ in 0u32..6u32 {
         let mi = MoverInput.default()
         mi.move_dir = [1.0f32, 0.0f32, 0.0f32]
         run.set_mover_input("hero", mi)
         assert run.step() is .Ok(_)
     }
-    std.test.assert_eq("replayed digest at tick 14 matches bit-for-bit", run.digest(), d14)
+    std.test.assert_eq("replayed digest at tick 12 matches bit-for-bit", run.digest(), d12)
 
     // Verify `Run.seek(0)` -> `Run.seek(4)` deterministic replay from tick 0!
     let .Ok(d4_a) = run.seek(4u32) else { assert false; return }
@@ -318,7 +292,6 @@ test "w12_legacy_scene_has_zero_overhead_and_shift_origin_moves_movers" {
     let Reading { project, issues } = read_project_playable(texts)
     assert issues.is_empty()
     let .Ok(run) = Run.from_project(project, "", W12NoopModule {}) else { assert false; return }
-    assert run.state.play.cutscene_video is .None
     assert run.state.play.enhanced_input is .None
     assert run.state.play.movers is .None
     assert run.state.play.archetype_ecs is .None
