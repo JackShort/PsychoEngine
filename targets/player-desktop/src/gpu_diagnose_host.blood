@@ -1102,8 +1102,64 @@ priv fn gd_profile_benchmark_picture(width: u32, height: u32) -> Result<pe_rende
     })
 }
 
-priv fn gd_profile_project_picture(root: str, scene_opt: Option<str>, width: u32, height: u32) -> Result<pe_render.Picture, str> needs { std.sys.Fs } {
+priv fn gd_j_bool_opt(obj: std.json.Value, key: str) -> Option<bool> {
+    match gd_j_get(obj, key) {
+        .Some(v) => v.as_bool()
+        .None => .None
+    }
+}
+
+/// Seeds baseline `pe_render.RenderToggles` from a project's `game.json` `environment`
+/// (`shadowMode`, `megaLights`, `upscaler`, and explicit `environment.renderToggles`).
+priv fn gd_seed_project_toggles(env: world.Environment) -> pe_render.RenderToggles {
+    let out = pe_render.RenderToggles.from_environment(env)
+    if env.render_toggles is .Some(rt) {
+        if rt.vsm is .Some(v) { out.vsm = v }
+        if rt.mega_lights is .Some(v) { out.mega_lights = v }
+        if rt.hwrt_tlas is .Some(v) { out.hwrt_tlas = v }
+        if rt.vis_binned is .Some(v) { out.vis_binned = v }
+        if rt.hair_groom is .Some(v) { out.hair_groom = v }
+        if rt.rt_translucency is .Some(v) { out.rt_translucency = v }
+        if rt.restir_gi_pt is .Some(v) { out.restir_gi_pt = v }
+        if rt.hdr10_display is .Some(v) { out.hdr10_display = v }
+        if rt.cross_vendor_upscale is .Some(v) { out.cross_vendor_upscale = v }
+    }
+    out
+}
+
+/// Layers explicit request/CLI toggle overrides onto `base` without clobbering project defaults.
+priv fn gd_apply_request_toggles(base: pe_render.RenderToggles, req: std.json.Value) -> pe_render.RenderToggles {
+    let out = base
+    if gd_j_bool_opt(req, "lamps") is .Some(v) { out.lamps = v }
+    if gd_j_bool_opt(req, "traces") is .Some(v) { out.traces = v }
+    if gd_j_bool_opt(req, "softShadows") is .Some(v) { out.soft_shadows = v }
+    if gd_j_bool_opt(req, "ddgi") is .Some(v) { out.ddgi = v }
+    if gd_j_bool_opt(req, "clouds") is .Some(v) { out.clouds = v }
+    if gd_j_bool_opt(req, "fog") is .Some(v) { out.fog = v }
+    if gd_j_bool_opt(req, "serializePasses") is .Some(v) { out.serialize_passes = v }
+    if gd_j_bool_opt(req, "vsm") is .Some(v) { out.vsm = v }
+    if gd_j_bool_opt(req, "megaLights") is .Some(v) { out.mega_lights = v }
+    if gd_j_bool_opt(req, "svgfRealtime") is .Some(v) { out.svgf_realtime = v }
+    if gd_j_bool_opt(req, "visBinned") is .Some(v) { out.vis_binned = v }
+    if gd_j_bool_opt(req, "hwrtTlas") is .Some(v) { out.hwrt_tlas = v }
+    if gd_j_bool_opt(req, "hairGroom") is .Some(v) { out.hair_groom = v }
+    if gd_j_bool_opt(req, "rtTranslucency") is .Some(v) { out.rt_translucency = v }
+    if gd_j_bool_opt(req, "restirGiPt") is .Some(v) { out.restir_gi_pt = v }
+    if gd_j_bool_opt(req, "hdr10Display") is .Some(v) { out.hdr10_display = v }
+    if gd_j_bool_opt(req, "crossVendorUpscale") is .Some(v) { out.cross_vendor_upscale = v }
+    out
+}
+
+priv fn gd_profile_project_picture(
+    root: str,
+    scene_opt: Option<str>,
+    card: NativeGpuBackend,
+    width: u32,
+    height: u32,
+) -> Result<(pe_render.Picture, pe_render.RenderToggles, u64, u64, u64, u64), str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let read_proj = read_folder(root)
+    let active_scene_text = text_or("${root}/scenes/${read_proj.project.scene.scene}.scene.json", "")
     if scene_opt is .Some(sname) && !sname.is_empty() && sname != read_proj.project.scene.scene {
         let cand_a = "${root}/scenes/${sname}.scene.json"
         let cand_b = "${root}/scenes/${sname}.json"
@@ -1117,13 +1173,72 @@ priv fn gd_profile_project_picture(root: str, scene_opt: Option<str>, width: u32
         let .Some(scene_raw) = raw_opt else {
             return .Err("scene '${sname}' not found in project '${root}'")
         }
+        active_scene_text = scene_raw.clone()
         let game_raw = text_or("${root}/game.json", "")
-        let texts = world.ProjectTexts.new(game_raw)
-        let _ = texts.scenes.insert(read_proj.project.scene.scene.clone(), scene_raw)
-        read_proj = world.read_project(texts)
+        let scenes_map = texts_in("${root}/scenes", ".scene.json")
+        let _ = scenes_map.insert(read_proj.project.scene.scene.clone(), scene_raw)
+        read_proj = world.read_project_playable(world.ProjectTexts {
+            game: move game_raw
+            scenes: move scenes_map
+            scripts: texts_in("${root}/scripts", ".venom")
+            assets: texts_in("${root}/assets", ".asset.json")
+            material_functions: texts_in("${root}/material-functions", ".json")
+            materials: texts_in("${root}/materials", ".json")
+            material_instances: texts_in("${root}/material-instances", ".json")
+            ui: text_or("${root}/ui/config.json", "")
+        })
     }
-    let (pic, _) = project_picture(read_proj.project, pe_render.Library.none(), width, height)
-    .Ok(move pic)
+
+    let proj = read_proj.project
+    let base_toggles = gd_seed_project_toggles(proj.game.environment)
+
+    // Verify and select any authored baked lightmap matching the project's around-fingerprint.
+    let lightmaps_loaded: u64 = 0u64
+    if art.has_light_record(proj) {
+        let raw_game = std.json.Value.parse(text_or("${root}/game.json", "{}")) catch { _ => .Null }
+        let raw_scene = std.json.Value.parse(if active_scene_text.is_empty() { "{}" } else { active_scene_text }) catch { _ => .Null }
+        let mat_fns = texts_in("${root}/material-functions", ".json")
+        let mats = texts_in("${root}/materials", ".json")
+        let mat_insts = texts_in("${root}/material-instances", ".json")
+        let assets_txt = texts_in("${root}/assets", ".asset.json")
+        let around = art.compute_around(proj, raw_game, raw_scene, mats, mat_insts, mat_fns, assets_txt)
+        art.select_baked_light(mut proj, .None, art.fingerprint_around(around))
+        for i in 0u64..proj.assets.len() {
+            if proj.assets.val_at_view(i) is .Some(a) && a.format == pe_stage.BAKED_LIGHT_FORMAT {
+                if asset_bytes(root, a) is .Ok(lb) {
+                    if art.KeptLight.read(lb.view_of()) is .Ok(_) {
+                        lightmaps_loaded += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // Load REAL imported textures, `.vmd1`/`.glb` models, custom `MaterialLibrary`, fixed scenery, and sky.
+    let missing = Vec.new<world.Issue>()
+    let textures = read_textures(root, proj, card.texture_format(), mut missing)
+    let library = read_models(root, proj, mut textures, mut missing)
+    let models_loaded = library.models.len()
+    let textures_loaded = textures.all.len()
+    let mat_lib = read_proj.library
+    let materials_loaded = mat_lib.masters.len() + mat_lib.instances.len() + mat_lib.functions.len()
+    library.materials = move mat_lib
+
+    let tier = card.level(proj).0.tier
+    let fixed = has_fixed_scenery(proj)
+    let (pic, _) = project_picture(
+        proj, library, width, height, fixed, .None, tier.is_compact(),
+        .None, .None, 1.0f32, 0.0f32, pe_render.PieceSamples {}, card.largest_binding(), false,
+    )
+    pic.tier = tier
+    if fixed {
+        if read_fixed_scenery(root, proj, mut pic, card.largest_binding()) is .Err(why) {
+            pic.recipes.push(.Err(why))
+        }
+    }
+    pic.textures = move textures
+    pic.air.sky = read_sky(root, proj, mut missing)
+    .Ok((move pic, base_toggles, models_loaded, textures_loaded, materials_loaded, lightmaps_loaded))
 }
 
 /// Executes a real-GPU hardware timestamp `profile.gpu [--dissect] [--project DIR] [--scene NAME]`
@@ -1136,40 +1251,137 @@ pub fn handle_gpu_profile_dissect(
     let height = std.num.clamp(gd_j_u32(req, "height", 360u32), 16u32, 2160u32)
     let frames = std.num.clamp(gd_j_u32(req, "frames", 3u32), 1u32, 32u32)
     let dissect = gd_j_bool(req, "dissect", false)
-    let toggles = pe_render.RenderToggles {
-        lamps: gd_j_bool(req, "lamps", true)
-        traces: gd_j_bool(req, "traces", true)
-        soft_shadows: gd_j_bool(req, "softShadows", true)
-        ddgi: gd_j_bool(req, "ddgi", true)
-        clouds: gd_j_bool(req, "clouds", true)
-        fog: gd_j_bool(req, "fog", true)
-        serialize_passes: gd_j_bool(req, "serializePasses", false)
-        vis_binned: gd_j_bool(req, "visBinned", false)
-        hwrt_tlas: gd_j_bool(req, "hwrtTlas", false)
-        hair_groom: gd_j_bool(req, "hairGroom", false)
-        rt_translucency: gd_j_bool(req, "rtTranslucency", false)
-        restir_gi_pt: gd_j_bool(req, "restirGiPt", false)
-        hdr10_display: gd_j_bool(req, "hdr10Display", false)
-        cross_vendor_upscale: gd_j_bool(req, "crossVendorUpscale", false)
-    }
     let root_opt: Option<str> = match gd_j_str(req, "project") {
         .Some(p) => .Some(p)
         .None => gd_j_str(req, "projectDir")
     }
     let scene_opt = gd_j_str(req, "scene")
-    let pic_res = match root_opt {
-        .Some(dir) if !dir.is_empty() => gd_profile_project_picture(dir, scene_opt, width, height)
-        _ => gd_profile_benchmark_picture(width, height)
+    let (pic, base_toggles, models_loaded, textures_loaded, materials_loaded, lightmaps_loaded) = match root_opt {
+        .Some(dir) if !dir.is_empty() => match gd_profile_project_picture(dir, scene_opt, s.backend, width, height) {
+            .Ok(tup) => move tup
+            .Err(why) => return gd_err_reply(why)
+        }
+        _ => match gd_profile_benchmark_picture(width, height) {
+            .Ok(p) => (move p, pe_render.RenderToggles.default(), 0u64, 0u64, 0u64, 0u64)
+            .Err(why) => return gd_err_reply(why)
+        }
     }
-    let pic = match move pic_res {
-        .Ok(p) => move p
-        .Err(why) => return gd_err_reply(why)
-    }
+    let toggles = gd_apply_request_toggles(base_toggles, req)
     match s.backend.profile_gpu_dissect(pic, dissect, toggles, frames) {
         .Ok(json) => {
             s.requests_handled += 1u32
+            let raw: [u8] = json
+            if raw.len() >= 2u64 && raw[raw.len() - 1u64] == 125u8 {
+                let prefix = std.text.from_utf8_lossy(raw[0u64..(raw.len() - 1u64)])
+                let tail = std.json.Writer.new()
+                tail.begin_object()
+                tail.key("loadedAssets")
+                tail.begin_object()
+                tail.field_u64("models", models_loaded)
+                tail.field_u64("textures", textures_loaded)
+                tail.field_u64("materials", materials_loaded)
+                tail.field_u64("lightmaps", lightmaps_loaded)
+                tail.end_object()
+                tail.end_object()
+                let extra = tail.finish()
+                let eb: [u8] = extra
+                if eb.len() >= 2u64 {
+                    let inner = std.text.from_utf8_lossy(eb[1u64..eb.len()])
+                    return "${prefix},${inner}"
+                }
+            }
             json
         }
         .Err(why) => gd_err_reply(why)
+    }
+}
+
+test "w12c5 Metal GPU: profile.gpu --project loads real VMD1 models, custom materials, and game.json renderToggles" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv,
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let stamp = std.perf.now_ns()
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = "${tmp}/pe-w12c5-profile-proj-${stamp}"
+        assert (try std.sys.Fs.make_dir_all("${root}/scenes")) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("${root}/assets")) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("${root}/materials")) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/blobs")) is .Ok(_)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // Build a real valid `VMD1` model file and store it under `.engine/blobs/<digest>` + `assets/spire.asset.json`.
+        let vs = Vec.new<art.ModelVertex>()
+        vs.push(art.ModelVertex { pos: [0.0f32, 2.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [-1.0f32, 0.0f32, -1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [1.0f32, 0.0f32, -1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [0.0f32, 0.0f32, 1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 180u8, 60u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+        let model = art.Model.none()
+        model.pieces.push(art.Piece {
+            first: 0u32, count: 9u32, min: [-1.0f32, 0.0f32, -1.0f32], max: [1.0f32, 2.0f32, 1.0f32]
+            material: art.Finish {
+                color: [0.9f32, 0.7f32, 0.25f32, 1.0f32], roughness: 0.45f32, metallic: 0.2f32, average: [0.9f32, 0.7f32, 0.25f32],
+            }
+        })
+        let stream = art.VisualStream.new()
+        stream.vertices = move vs
+        stream.indices = move idxs
+        let vmd = art.ModelFile.write(art.ModelFile {
+            model: move model
+            stream: move stream
+            detail: art.VisualStream.new()
+            maps: []
+        })
+        let vmd_len = vmd.len()
+        let vmd_dig = pe_codec.hex_encode(std.hash.blake3(vmd.view_of()))
+        assert (try std.sys.Fs.write("${root}/.engine/blobs/${vmd_dig}", vmd)) is .Ok(_)
+        assert (try std.sys.Fs.write("${root}/assets/spire.asset.json", std.bytes.of_str(
+            "{\"digest\":\"${vmd_dig}\",\"format\":\"model\",\"source\":\"assets/spire.model\",\"bytes\":${vmd_len}}"))) is .Ok(_)
+
+        // Author a custom material master under `materials/gold_stone.json`.
+        assert (try std.sys.Fs.write("${root}/materials/gold_stone.json", std.bytes.of_str(
+            r##"{"schema":1,"id":"gold_stone","name":"Gold Stone","domain":"surface","blend":"opaque","shading":"lit","nodes":[{"id":"col","type":"vec3","value":[0.85,0.65,0.22]},{"id":"r","type":"float","value":0.35}],"outputs":{"baseColor":"col","roughness":"r"}}"##))) is .Ok(_)
+
+        // Author `game.json` with explicit `environment.renderToggles` (`vsm: true, megaLights: true, visBinned: true`).
+        assert (try std.sys.Fs.write("${root}/game.json", std.bytes.of_str(
+            r##"{"schema":1,"id":"w12c5-proj","name":"W12C5 Profile Project","scene":"main","seed":7,"tickLimit":600,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"sun":[-0.4,0.8,-0.4],"sunStrength":3.2,"fog":0.2,"exposure":1.0,"clouds":0.2,"vegetation":0.0,"renderToggles":{"vsm":true,"megaLights":true,"visBinned":true}}}"##))) is .Ok(_)
+
+        assert (try std.sys.Fs.write("${root}/scenes/main.scene.json", std.bytes.of_str(
+            r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2.5,6]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"spire_ent","name":"Spire","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"spire","material":"gold_stone"}}}]}"##))) is .Ok(_)
+
+        let b = NativeGpuBackend.open_headless(160u32, 96u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let loaded = match gd_profile_project_picture(root, .None, b, 160u32, 96u32) {
+            .Ok(t) => move t
+            .Err(why) => { std.test.assert_eq("gd_profile_project_picture", why, ""); return }
+        }
+        let (pic, base_toggles, models_n, _tex_n, mats_n, _lm_n) = move loaded
+        assert models_n == 1u64
+        assert mats_n >= 1u64
+        assert !pic.models.meshes.is_empty()
+        assert base_toggles.vsm && base_toggles.mega_lights && base_toggles.vis_binned && !base_toggles.svgf_realtime
+
+        // Request without toggle flags preserves project `renderToggles`; explicit `--svgf-realtime` / `--no-vsm` override cleanly!
+        let req_empty = std.json.Value.parse("{}") catch { _ => { assert false; return } }
+        let t_kept = gd_apply_request_toggles(base_toggles, req_empty)
+        assert t_kept.vsm && t_kept.mega_lights && t_kept.vis_binned && !t_kept.svgf_realtime
+
+        let req_ovr = std.json.Value.parse("{\"svgfRealtime\":true,\"vsm\":false}") catch { _ => { assert false; return } }
+        let t_ovr = gd_apply_request_toggles(base_toggles, req_ovr)
+        assert !t_ovr.vsm && t_ovr.mega_lights && t_ovr.vis_binned && t_ovr.svgf_realtime
+
+        // Run real Metal hardware dissection with loaded assets & seeded toggles -> gpuMeasured=true & leakedLeases=0!
+        let res_json = match b.profile_gpu_dissect(pic, false, t_kept, 2u32) {
+            .Ok(j) => move j
+            .Err(why) => { std.test.assert_eq("profile_gpu_dissect", why, ""); return }
+        }
+        assert res_json.contains("\"gpuMeasured\":true")
+        assert res_json.contains("\"leakedLeases\":0")
+        assert res_json.contains("\"vsm\":true")
+        assert res_json.contains("\"megaLights\":true")
     }
 }

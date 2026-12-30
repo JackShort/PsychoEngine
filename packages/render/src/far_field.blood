@@ -12,6 +12,9 @@ priv const FAR_PROXY_BYTES: u64 = 24u64
 priv const FAR_INSTANCE_BYTES: u64 = 64u64
 priv const FAR_UNIFORM_BYTES: u64 = 8960u64
 priv const FAR_BUILTIN_SHAPES: u64 = 7u64
+priv const FAR_HLOD_MESH_VERT_BYTES: u64 = 40u64
+priv const FAR_HLOD_IMP_INST_BYTES: u64 = 64u64
+pub const FAR_IMP_MAGIC: u32 = 0x31504d49u32 // b"IMP1" LE
 
 priv const FAR_MODE_VISUAL: f32 = 0.0f32
 priv const FAR_MODE_HLOD: f32 = 1.0f32
@@ -173,6 +176,74 @@ pub struct FarHlodCluster {
     pub impostor_asset: Option<str> = .None
     pub impostor_cards: u32 = 0u32
     pub cooked_digest: Option<str> = .None
+    pub octahedral_grid: u32 = 8u32
+    pub min_distance_m: f32 = 0.0f32
+    pub max_distance_m: f32 = 0.0f32
+}
+
+priv struct CookedHlodMeshPayload {
+    vb_bytes: Vec<u8>
+    indices: Vec<u32>
+    bounds_min: [f32; 3]
+    bounds_max: [f32; 3]
+    /// When true, mesh vertices are in local unit/centered space and scale by cluster half-extents;
+    /// when false, mesh vertices are already in cell-local/world metres (scale = [1, 1, 1]).
+    unit_space: bool = false
+    version: u64
+}
+
+priv struct CookedHlodMeshGpu {
+    vb: pe_gpu_abi.Buffer
+    ib: pe_gpu_abi.Buffer
+    index_count: u32
+    version: u64
+}
+
+priv struct CookedImpostorPayload {
+    width: u32
+    height: u32
+    grid_size: u32
+    albedo_rgba8: Vec<u8>
+    normal_rgba8: Vec<u8>
+    version: u64
+}
+
+priv struct CookedImpostorGpu {
+    albedo_tex: pe_gpu_abi.Image
+    albedo_view: pe_gpu_abi.ImageView
+    normal_tex: pe_gpu_abi.Image
+    normal_view: pe_gpu_abi.ImageView
+    bind_group: pe_gpu_abi.BindGroup
+    width: u32
+    height: u32
+    grid_size: u32
+    version: u64
+}
+
+@derive(Copy)
+priv struct FarHlodImpRow {
+    center_grid: [f32; 4]
+    half_fade: [f32; 4]
+    color_rough: [f32; 4]
+    meta: [f32; 4]
+}
+
+priv struct FarHlodDrawRange {
+    asset_key: str
+    first: u32
+    count: u32
+}
+
+priv struct FarHlodPipelines {
+    mesh_near: pe_gpu_abi.RenderPipeline
+    mesh_horizon: pe_gpu_abi.RenderPipeline
+    imp_near: pe_gpu_abi.RenderPipeline
+    imp_horizon: pe_gpu_abi.RenderPipeline
+    imp_layout: pe_gpu_abi.BindGroupLayout
+    imp_pipe_layout: pe_gpu_abi.PipelineLayout
+    imp_sampler: pe_gpu_abi.Sampler
+    format_sig: u64
+    lit: bool
 }
 
 pub struct FarPack {
@@ -227,8 +298,14 @@ priv struct FarFieldGpu {
     terrain_ic: u32
     instances_vb: Option<pe_gpu_abi.Buffer>
     instances_cap: u64
+    hlod_mesh_instances_vb: Option<pe_gpu_abi.Buffer> = .None
+    hlod_mesh_instances_cap: u64 = 0u64
+    hlod_imp_instances_vb: Option<pe_gpu_abi.Buffer> = .None
+    hlod_imp_instances_cap: u64 = 0u64
     uniform_mirror: SentMirror = SentMirror.new(256u64)
     instances_mirror: SentMirror = SentMirror.new(1024u64)
+    hlod_mesh_instances_mirror: SentMirror = SentMirror.new(512u64)
+    hlod_imp_instances_mirror: SentMirror = SentMirror.new(512u64)
     shadow_mat_mirrors: Vec<SentMirror> = []
     shadow_light_mirrors: Vec<SentMirror> = []
     bind_group: Option<pe_gpu_abi.BindGroup>
@@ -243,6 +320,14 @@ pub struct FarField {
     manifests: pe_codec.SortedMap<FarPageManifest>
     bundles: pe_codec.SortedMap<bool>
     packs: pe_codec.SortedMap<FarPack>
+    hlod_meshes: pe_codec.SortedMap<CookedHlodMeshPayload> = pe_codec.SortedMap.new<CookedHlodMeshPayload>()
+    hlod_meshes_gpu: pe_codec.SortedMap<CookedHlodMeshGpu> = pe_codec.SortedMap.new<CookedHlodMeshGpu>()
+    hlod_impostors: pe_codec.SortedMap<CookedImpostorPayload> = pe_codec.SortedMap.new<CookedImpostorPayload>()
+    hlod_impostors_gpu: pe_codec.SortedMap<CookedImpostorGpu> = pe_codec.SortedMap.new<CookedImpostorGpu>()
+    hlod_pipes: Option<FarHlodPipelines> = .None
+    hlod_mesh_ranges: Vec<FarHlodDrawRange> = []
+    hlod_imp_ranges: Vec<FarHlodDrawRange> = []
+    hlod_asset_seq: u64 = 0u64
     gpu: Option<FarFieldGpu>
     pipes: Option<FarFieldPipelines>
     signature: u64
@@ -253,6 +338,9 @@ pub struct FarField {
     vegetation: u64 = 0u64
     clusters: u64 = 0u64
     cooked_hlod_clusters: u64 = 0u64
+    cooked_hlod_mesh_draws: u64 = 0u64
+    cooked_hlod_impostor_draws: u64 = 0u64
+    hlod_proxy_box_fallbacks: u64 = 0u64
     model_visuals: u64 = 0u64
     ground_verts: u64
     ground_tris: u64
@@ -328,6 +416,11 @@ pub fn FarField.invalidate(mut f: FarField) {
     f.vegetation = 0u64
     f.clusters = 0u64
     f.cooked_hlod_clusters = 0u64
+    f.cooked_hlod_mesh_draws = 0u64
+    f.cooked_hlod_impostor_draws = 0u64
+    f.hlod_proxy_box_fallbacks = 0u64
+    f.hlod_mesh_ranges.clear()
+    f.hlod_imp_ranges.clear()
     f.model_visuals = 0u64
     f.ground_verts = 0u64
     f.ground_tris = 0u64
@@ -357,6 +450,263 @@ pub fn FarField.pages_loaded(f: FarField) -> u64 { f.pages.len() }
 pub fn FarField.packs_loaded(f: FarField) -> u64 { f.packs.len() }
 pub fn FarField.manifests_loaded(f: FarField) -> u64 { f.manifests.len() }
 pub fn FarField.cooked_hlod_clusters_drawn(f: FarField) -> u64 { f.cooked_hlod_clusters }
+pub fn FarField.cooked_hlod_mesh_draws_count(f: FarField) -> u64 { f.cooked_hlod_mesh_draws }
+pub fn FarField.cooked_hlod_impostor_draws_count(f: FarField) -> u64 { f.cooked_hlod_impostor_draws }
+pub fn FarField.hlod_proxy_box_fallbacks_count(f: FarField) -> u64 { f.hlod_proxy_box_fallbacks }
+pub fn FarField.attached_hlod_meshes(f: FarField) -> u64 { f.hlod_meshes.len() }
+pub fn FarField.attached_impostor_atlases(f: FarField) -> u64 { f.hlod_impostors.len() }
+
+priv fn far_srgb_byte_to_linear(b: u8) -> f32 {
+    let s = b.to_f32() / 255.0f32
+    s * s
+}
+
+/// Attaches a real cooked `.vmd1` QEM HLOD mesh (`art.ModelFile` binary bytes) under `asset_key`
+/// so matching `FarHlodCluster.hlod1_asset` entries upload real GPU vertex/index buffers and draw
+/// via the instanced cooked HLOD mesh pipeline instead of proxy AABB boxes.
+pub fn FarField.attach_hlod_mesh(mut f: FarField, asset_key: str, vmd1_bytes: [u8]) -> Result<(), str> {
+    if asset_key.is_empty() { return .Err("hlod mesh asset key cannot be empty") }
+    let mf = art.ModelFile.read(vmd1_bytes) catch {
+        e => return .Err("invalid cooked HLOD VMD1 '${asset_key}': ${e}")
+    }
+    let vs = mf.stream.vertices
+    let idxs = mf.stream.indices
+    if vs.is_empty() || idxs.len() < 3u64 {
+        return .Err("cooked HLOD VMD1 '${asset_key}' contains no triangles")
+    }
+    let rough_def = if !mf.model.pieces.is_empty() {
+        pe_math.f32_clamp(mf.model.pieces[0u64].material.roughness, 0.04f32, 1.0f32)
+    } else {
+        0.78f32
+    }
+    let mat_col = if !mf.model.pieces.is_empty() {
+        mf.model.pieces[0u64].material.color
+    } else {
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    }
+    let vb = Vec.with_capacity<u8>(vs.len() * FAR_HLOD_MESH_VERT_BYTES)
+    let bmin = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let bmax = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..vs.len() {
+        let v = vs[i]
+        for ax in 0u64..3u64 {
+            if v.pos[ax] < bmin[ax] { bmin[ax] = v.pos[ax] }
+            if v.pos[ax] > bmax[ax] { bmax[ax] = v.pos[ax] }
+        }
+        let n_raw = pe_math.Vec3.new(
+            v.normal[0u64].to_f32() / 127.0f32,
+            v.normal[1u64].to_f32() / 127.0f32,
+            v.normal[2u64].to_f32() / 127.0f32,
+        )
+        let n = if n_raw.length_squared() > 1e-6f32 { n_raw.normalize() } else { pe_math.Vec3.unit_y() }
+        let cr = far_srgb_byte_to_linear(v.color[0u64]) * mat_col[0u64]
+        let cg = far_srgb_byte_to_linear(v.color[1u64]) * mat_col[1u64]
+        let cb = far_srgb_byte_to_linear(v.color[2u64]) * mat_col[2u64]
+        far_push_f32_le(mut vb, v.pos[0u64]); far_push_f32_le(mut vb, v.pos[1u64]); far_push_f32_le(mut vb, v.pos[2u64])
+        far_push_f32_le(mut vb, n.x); far_push_f32_le(mut vb, n.y); far_push_f32_le(mut vb, n.z)
+        far_push_f32_le(mut vb, cr); far_push_f32_le(mut vb, cg); far_push_f32_le(mut vb, cb); far_push_f32_le(mut vb, rough_def)
+    }
+    let out_idx = Vec.with_capacity<u32>(idxs.len())
+    for i in 0u64..idxs.len() { out_idx.push(idxs[i]) }
+    f.hlod_asset_seq += 1u64
+    let _ = f.hlod_meshes.insert(asset_key.clone(), CookedHlodMeshPayload {
+        vb_bytes: move vb
+        indices: move out_idx
+        bounds_min: bmin
+        bounds_max: bmax
+        unit_space: false
+        version: f.hlod_asset_seq
+    })
+    .Ok(())
+}
+
+/// Attaches raw cooked QEM HLOD mesh vertex/normal/color/index arrays under `asset_key`.
+pub fn FarField.attach_hlod_mesh_raw(
+    mut f: FarField,
+    asset_key: str,
+    positions: [[f32; 3]],
+    normals: [[f32; 3]],
+    colors_rough: [[f32; 4]],
+    indices: [u32],
+    unit_space: bool = false,
+) -> Result<(), str> {
+    if asset_key.is_empty() { return .Err("hlod mesh asset key cannot be empty") }
+    if positions.is_empty() || indices.len() < 3u64 {
+        return .Err("cooked HLOD mesh '${asset_key}' requires >= 1 vertex and >= 3 indices")
+    }
+    let nv = positions.len().to_u32()
+    for i in 0u64..indices.len() {
+        if indices[i] >= nv { return .Err("cooked HLOD mesh '${asset_key}' index out of bounds") }
+    }
+    let vb = Vec.with_capacity<u8>(positions.len() * FAR_HLOD_MESH_VERT_BYTES)
+    let bmin = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let bmax = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..positions.len() {
+        let p = positions[i]
+        for ax in 0u64..3u64 {
+            if p[ax] < bmin[ax] { bmin[ax] = p[ax] }
+            if p[ax] > bmax[ax] { bmax[ax] = p[ax] }
+        }
+        let n_in = if i < normals.len() { pe_math.Vec3.from_array(normals[i]) } else { pe_math.Vec3.unit_y() }
+        let n = if n_in.length_squared() > 1e-6f32 { n_in.normalize() } else { pe_math.Vec3.unit_y() }
+        let c = if i < colors_rough.len() { colors_rough[i] } else { [0.6f32, 0.6f32, 0.6f32, 0.78f32] }
+        far_push_f32_le(mut vb, p[0u64]); far_push_f32_le(mut vb, p[1u64]); far_push_f32_le(mut vb, p[2u64])
+        far_push_f32_le(mut vb, n.x); far_push_f32_le(mut vb, n.y); far_push_f32_le(mut vb, n.z)
+        far_push_f32_le(mut vb, c[0u64]); far_push_f32_le(mut vb, c[1u64]); far_push_f32_le(mut vb, c[2u64]); far_push_f32_le(mut vb, pe_math.f32_clamp(c[3u64], 0.04f32, 1.0f32))
+    }
+    let out_idx = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..indices.len() { out_idx.push(indices[i]) }
+    f.hlod_asset_seq += 1u64
+    let _ = f.hlod_meshes.insert(asset_key.clone(), CookedHlodMeshPayload {
+        vb_bytes: move vb
+        indices: move out_idx
+        bounds_min: bmin
+        bounds_max: bmax
+        unit_space
+        version: f.hlod_asset_seq
+    })
+    .Ok(())
+}
+
+/// Attaches a real octahedral impostor RGBA8 atlas texture (plus optional tangent-space normal atlas)
+/// under `asset_key` so matching `FarHlodCluster.impostor_asset` entries upload real 2D GPU textures
+/// and draw via the camera-facing octahedral billboard pipeline.
+pub fn FarField.attach_impostor_atlas(
+    mut f: FarField,
+    asset_key: str,
+    width: u32,
+    height: u32,
+    grid_size: u32,
+    albedo_rgba8: [u8],
+    normal_rgba8: Option<[u8]> = .None,
+) -> Result<(), str> {
+    if asset_key.is_empty() { return .Err("impostor asset key cannot be empty") }
+    if width == 0u32 || height == 0u32 || grid_size == 0u32 {
+        return .Err("impostor atlas '${asset_key}' requires positive width, height, and grid_size")
+    }
+    let need = width.to_u64() * height.to_u64() * 4u64
+    if albedo_rgba8.len() != need {
+        return .Err("impostor atlas '${asset_key}' albedo byte count ${albedo_rgba8.len()} != ${need}")
+    }
+    let alb = Vec.with_capacity<u8>(need)
+    for i in 0u64..need { alb.push(albedo_rgba8[i]) }
+    let nrm = Vec.with_capacity<u8>(need)
+    match normal_rgba8 {
+        .Some(ns) if ns.len() == need => {
+            for i in 0u64..need { nrm.push(ns[i]) }
+        }
+        _ => {
+            let n_px = width.to_u64() * height.to_u64()
+            for _ in 0u64..n_px {
+                // Default view-facing hemisphere normal (0, 0, +1) -> (128, 128, 255, 255)
+                nrm.push(128u8); nrm.push(128u8); nrm.push(255u8); nrm.push(255u8)
+            }
+        }
+    }
+    f.hlod_asset_seq += 1u64
+    let _ = f.hlod_impostors.insert(asset_key.clone(), CookedImpostorPayload {
+        width
+        height
+        grid_size
+        albedo_rgba8: move alb
+        normal_rgba8: move nrm
+        version: f.hlod_asset_seq
+    })
+    .Ok(())
+}
+
+/// Attaches a cooked `.imp` binary (`IMP1` header + RGBA8 atlas) or JSON octahedral impostor
+/// descriptor under `asset_key`, decoding or synthesizing its octahedral RGBA8 atlas texture.
+pub fn FarField.attach_impostor_imp(mut f: FarField, asset_key: str, imp_bytes: [u8]) -> Result<(), str> {
+    if asset_key.is_empty() { return .Err("impostor asset key cannot be empty") }
+    if imp_bytes.len() >= 20u64 && art.read_u32_le(imp_bytes, 0u64) == FAR_IMP_MAGIC {
+        let w = art.read_u32_le(imp_bytes, 4u64)
+        let h = art.read_u32_le(imp_bytes, 8u64)
+        let grid = art.read_u32_le(imp_bytes, 12u64)
+        let flags = art.read_u32_le(imp_bytes, 16u64)
+        let need = w.to_u64() * h.to_u64() * 4u64
+        if w == 0u32 || h == 0u32 || grid == 0u32 || imp_bytes.len() < 20u64 + need {
+            return .Err("truncated IMP1 payload for '${asset_key}'")
+        }
+        let alb = imp_bytes[20u64..(20u64 + need)]
+        let has_nrm = (flags & 1u32) != 0u32 && imp_bytes.len() >= 20u64 + need * 2u64
+        if has_nrm {
+            return f.attach_impostor_atlas(asset_key, w, h, grid, alb, .Some(imp_bytes[(20u64 + need)..(20u64 + need * 2u64)]))
+        }
+        return f.attach_impostor_atlas(asset_key, w, h, grid, alb, .None)
+    }
+    // JSON `.imp` descriptor fallback (e.g. cooked HLOD2 card metadata): synthesize a real
+    // multi-view octahedral silhouette/normal atlas texture per tile.
+    let txt = std.text.from_utf8_lossy(imp_bytes)
+    let v = std.json.Value.parse(txt) catch { _ => return .Err("unrecognized .imp payload for '${asset_key}'") }
+    let grid = std.num.clamp(far_j_u64(v, "octahedralGridSize", 4u64).to_u32(), 1u32, 16u32)
+    let tile_px = 16u32
+    let side = grid * tile_px
+    let col = far_j_f32_3(v, "dominantAlbedo", [0.45f32, 0.58f32, 0.36f32])
+    let cr = (pe_math.f32_clamp(col[0u64], 0.0f32, 1.0f32) * 255.0f32).to_u32().to_u8()
+    let cg = (pe_math.f32_clamp(col[1u64], 0.0f32, 1.0f32) * 255.0f32).to_u32().to_u8()
+    let cb = (pe_math.f32_clamp(col[2u64], 0.0f32, 1.0f32) * 255.0f32).to_u32().to_u8()
+    let alb = Vec.with_capacity<u8>(side.to_u64() * side.to_u64() * 4u64)
+    let nrm = Vec.with_capacity<u8>(side.to_u64() * side.to_u64() * 4u64)
+    let half_t = tile_px.to_f32() * 0.5f32
+    for py in 0u32..side {
+        let ly = ((py % tile_px).to_f32() + 0.5f32 - half_t) / half_t
+        for px in 0u32..side {
+            let lx = ((px % tile_px).to_f32() + 0.5f32 - half_t) / half_t
+            let r2 = lx * lx + ly * ly
+            if r2 <= 0.85f32 {
+                let nz = std.f32.sqrt(pe_math.f32_max(1.0f32 - r2, 0.01f32))
+                alb.push(cr); alb.push(cg); alb.push(cb); alb.push(255u8)
+                nrm.push(std.f32.round((lx * 0.5f32 + 0.5f32) * 255.0f32).to_u32().to_u8())
+                nrm.push(std.f32.round((-ly * 0.5f32 + 0.5f32) * 255.0f32).to_u32().to_u8())
+                nrm.push(std.f32.round((nz * 0.5f32 + 0.5f32) * 255.0f32).to_u32().to_u8())
+                nrm.push(255u8)
+            } else {
+                alb.push(0u8); alb.push(0u8); alb.push(0u8); alb.push(0u8)
+                nrm.push(128u8); nrm.push(128u8); nrm.push(255u8); nrm.push(0u8)
+            }
+        }
+    }
+    f.attach_impostor_atlas(asset_key, side, side, grid, alb.view_of(), .Some(nrm.view_of()))
+}
+
+/// Retires every GPU buffer, texture, view, sampler, layout, bind group, and pipeline owned by
+/// cooked HLOD meshes & octahedral impostor atlases on `FarField` (0 leaked leases).
+pub fn FarField.retire_hlod_gpu(mut f: FarField, mut k: Keeper) {
+    let old_meshes = std.mem.replace(mut f.hlod_meshes_gpu, pe_codec.SortedMap.new<CookedHlodMeshGpu>())
+    for i in 0u64..old_meshes.len() {
+        if old_meshes.val_at_view(i) is .Some(mg) {
+            k.release_buffer(.Geometry, mg.vb)
+            k.release_buffer(.Geometry, mg.ib)
+        }
+    }
+    let old_imps = std.mem.replace(mut f.hlod_impostors_gpu, pe_codec.SortedMap.new<CookedImpostorGpu>())
+    for i in 0u64..old_imps.len() {
+        if old_imps.val_at_view(i) is .Some(ig) {
+            k.let_go([ig.bind_group.lease, ig.albedo_view.lease, ig.normal_view.lease])
+            k.release(.Rest, ig.albedo_tex)
+            k.release(.Rest, ig.normal_tex)
+        }
+    }
+    if std.mem.replace(mut f.hlod_pipes, Option<FarHlodPipelines>.None) is .Some(hp) {
+        k.let_go([
+            hp.mesh_near.lease, hp.mesh_horizon.lease, hp.imp_near.lease, hp.imp_horizon.lease,
+            hp.imp_pipe_layout.lease, hp.imp_layout.lease, hp.imp_sampler.lease,
+        ])
+    }
+    if std.mem.take(mut f.gpu) is .Some(g_in) {
+        let g = move g_in
+        if std.mem.replace(mut g.hlod_mesh_instances_vb, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+            k.release_buffer(.Geometry, b)
+        }
+        g.hlod_mesh_instances_cap = 0u64
+        if std.mem.replace(mut g.hlod_imp_instances_vb, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+            k.release_buffer(.Geometry, b)
+        }
+        g.hlod_imp_instances_cap = 0u64
+        f.gpu = .Some(move g)
+    }
+}
 
 /// Returns cloned `FarHlodCluster` metadata installed for `cell` (including cooked PCG HLOD
 /// mesh/impostor asset refs, triangle counts, and PBR dominant material values).
@@ -376,6 +726,9 @@ pub fn FarField.pack_hlod_clusters(f: FarField, cell: world.CellCoord) -> Vec<Fa
             impostor_asset: match c.impostor_asset { .Some(s) => .Some(s.clone()), .None => .None }
             impostor_cards: c.impostor_cards
             cooked_digest: match c.cooked_digest { .Some(s) => .Some(s.clone()), .None => .None }
+            octahedral_grid: c.octahedral_grid
+            min_distance_m: c.min_distance_m
+            max_distance_m: c.max_distance_m
         })
     }
     out
@@ -1045,6 +1398,9 @@ priv fn far_parse_pack(v: std.json.Value) -> Result<FarPack, str> {
                     impostor_asset: far_j_opt_str(ci, "impostorAsset")
                     impostor_cards: far_j_u64(ci, "impostorCardCount", 0u64).to_u32()
                     cooked_digest: far_j_opt_str(ci, "cookedDigest")
+                    octahedral_grid: std.num.clamp(far_j_u64(ci, "octahedralGridSize", 8u64).to_u32(), 1u32, 16u32)
+                    min_distance_m: far_j_f32(ci, "minDistanceM", 0.0f32)
+                    max_distance_m: far_j_f32(ci, "maxDistanceM", 0.0f32)
                 })
             }
         }
@@ -1429,6 +1785,9 @@ pub fn FarField.cell_wants_from(
     jw.field_u64("vegetationInstances", f.vegetation)
     jw.field_u64("hlodClusters", f.clusters)
     jw.field_u64("cookedHlodClusters", f.cooked_hlod_clusters)
+    jw.field_u64("cookedHlodMeshDraws", f.cooked_hlod_mesh_draws)
+    jw.field_u64("cookedHlodImpostorDraws", f.cooked_hlod_impostor_draws)
+    jw.field_u64("hlodProxyBoxFallbacks", f.hlod_proxy_box_fallbacks)
     jw.field_u64("modelVisuals", f.model_visuals)
     if !f.stands.is_empty() {
         let models = f.stands[0u64]
@@ -2071,6 +2430,388 @@ priv fn FarFieldPipelines.create(
     }
 }
 
+priv const WGSL_FAR_COOKED_HLOD_MESH: str = r#"
+fn hlod_mesh_vert(
+    p: vec3f, n: vec3f, col_rough: vec4f,
+    off_mode: vec4f, rot: vec4f, scale_col: vec4f, mat: vec4f,
+) -> V {
+    let local = p * scale_col.xyz;
+    let world = off_mode.xyz + rotate(rot, local);
+    let wn = normalize(rotate(rot, select(vec3f(0.0, 1.0, 0.0), n, dot(n, n) > 1e-6)));
+    var v: V;
+    v.pos = u.clip * vec4f(world, 1.0);
+    v.old = u.previous * vec4f(world, 1.0);
+    v.p = world;
+    v.n = wn;
+    v.c = clamp(col_rough.rgb, vec3f(0.0), vec3f(1.0));
+    v.mat = vec4f(clamp(col_rough.w, 0.04, 1.0), clamp(mat.y, 0.0, 1.0), max(mat.z, 0.0), mat.w);
+    v.aux = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.surf = vec4f(1.0, 0.0, 1.0, 0.0);
+    let fill = far_fill(world);
+    v.red = fill.red;
+    v.green = fill.green;
+    v.blue = fill.blue;
+    v.balance = fill.balance;
+    return v;
+}
+
+@vertex fn hlod_mesh(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) col_rough: vec4f,
+    @location(3) off_mode: vec4f,
+    @location(4) rot: vec4f,
+    @location(5) scale_col: vec4f,
+    @location(6) mat: vec4f,
+) -> V {
+    return hlod_mesh_vert(p, n, col_rough, off_mode, rot, scale_col, mat);
+}
+
+@vertex fn hlod_mesh_horizon(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) col_rough: vec4f,
+    @location(3) off_mode: vec4f,
+    @location(4) rot: vec4f,
+    @location(5) scale_col: vec4f,
+    @location(6) mat: vec4f,
+) -> V {
+    return behind(hlod_mesh_vert(p, n, col_rough, off_mode, rot, scale_col, mat));
+}
+"#
+
+priv const WGSL_FAR_COOKED_HLOD_IMPOSTOR: str = r#"
+@group(2) @binding(0) var hlod_imp_albedo: texture_2d<f32>;
+@group(2) @binding(1) var hlod_imp_normal: texture_2d<f32>;
+@group(2) @binding(2) var hlod_imp_sampler: sampler;
+
+struct HlodImpV {
+    @builtin(position) pos: vec4f,
+    @location(0) p: vec3f,
+    @location(1) uv_tile: vec4f,
+    @location(2) old: vec4f,
+    @location(3) tint_rough: vec4f,
+    @location(4) meta_fade: vec4f,
+    @location(5) right: vec3f,
+    @location(6) up: vec3f,
+    @location(7) view_dir: vec3f,
+    @location(8) red: vec4f,
+    @location(9) green: vec4f,
+    @location(10) blue: vec4f,
+    @location(11) balance: f32,
+}
+
+fn hlod_hemi_octa_uv(d_in: vec3f) -> vec2f {
+    let d = normalize(vec3f(d_in.x, max(d_in.y, 0.0), d_in.z));
+    let sum = abs(d.x) + abs(d.y) + abs(d.z);
+    let p = d.xz / max(sum, 1e-5);
+    let oct = vec2f(p.x + p.y, p.x - p.y);
+    return clamp(oct * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.9999));
+}
+
+fn hlod_imp_vert(
+    corner: u32,
+    center_grid: vec4f,
+    half_fade: vec4f,
+    color_rough: vec4f,
+    imp_params: vec4f,
+) -> HlodImpV {
+    let center = center_grid.xyz;
+    let grid = max(round(center_grid.w), 1.0);
+    let to_eye = u.eye.xyz - center;
+    let dist = max(length(to_eye), 1e-4);
+    let view_dir = to_eye / dist;
+    let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(view_dir.y) > 0.98);
+    let right = normalize(cross(up_ref, view_dir));
+    let up = normalize(cross(view_dir, right));
+
+    let cx = f32(corner & 1u) * 2.0 - 1.0;
+    let cy = f32(corner >> 1u) * 2.0 - 1.0;
+    let half_w = max(half_fade.x * abs(right.x) + half_fade.z * abs(right.z) + half_fade.y * abs(right.y), 0.15);
+    let half_h = max(half_fade.x * abs(up.x) + half_fade.z * abs(up.z) + half_fade.y * abs(up.y), 0.15);
+    let world = center + right * (cx * half_w) + up * (cy * half_h);
+
+    let oct_uv = hlod_hemi_octa_uv(view_dir);
+    let cell = floor(oct_uv * grid);
+    let local_uv = vec2f(cx * 0.5 + 0.5, 0.5 - cy * 0.5);
+    let tile_uv = (cell + clamp(local_uv, vec2f(0.02), vec2f(0.98))) / grid;
+
+    var o: HlodImpV;
+    o.pos = u.clip * vec4f(world, 1.0);
+    o.old = u.previous * vec4f(world, 1.0);
+    o.p = world;
+    o.uv_tile = vec4f(tile_uv, cx, cy);
+    o.tint_rough = color_rough;
+    o.meta_fade = vec4f(clamp(imp_params.x, 0.0, 1.0), half_fade.w, 0.0, 0.0);
+    o.right = right;
+    o.up = up;
+    o.view_dir = view_dir;
+    let fill = far_fill(world);
+    o.red = fill.red;
+    o.green = fill.green;
+    o.blue = fill.blue;
+    o.balance = fill.balance;
+    return o;
+}
+
+@vertex fn hlod_impostor(
+    @builtin(vertex_index) corner: u32,
+    @location(0) center_grid: vec4f,
+    @location(1) half_fade: vec4f,
+    @location(2) color_rough: vec4f,
+    @location(3) imp_params: vec4f,
+) -> HlodImpV {
+    return hlod_imp_vert(corner, center_grid, half_fade, color_rough, imp_params);
+}
+
+@vertex fn hlod_impostor_horizon(
+    @builtin(vertex_index) corner: u32,
+    @location(0) center_grid: vec4f,
+    @location(1) half_fade: vec4f,
+    @location(2) color_rough: vec4f,
+    @location(3) imp_params: vec4f,
+) -> HlodImpV {
+    var o = hlod_imp_vert(corner, center_grid, half_fade, color_rough, imp_params);
+    var b: V;
+    b.pos = o.pos;
+    b.p = o.p;
+    o.pos = behind(b).pos;
+    return o;
+}
+
+@fragment fn shade_hlod_impostor(in: HlodImpV) -> Pixel {
+    let fade = in.meta_fade.y;
+    if abs(fade) < 0.999 {
+        if abs(fade) <= 0.001 { discard; }
+        let b = bayer4(vec2u(in.pos.xy));
+        if fade >= 0.0 {
+            if b >= fade { discard; }
+        } else {
+            if b < 1.0 + fade { discard; }
+        }
+    }
+    let tex = textureSampleLevel(hlod_imp_albedo, hlod_imp_sampler, in.uv_tile.xy, 0.0);
+    if tex.a < 0.25 { discard; }
+    let n_tex = textureSampleLevel(hlod_imp_normal, hlod_imp_sampler, in.uv_tile.xy, 0.0).xyz * 2.0 - vec3f(1.0);
+    let wn_raw = in.right * n_tex.x + in.up * n_tex.y + in.view_dir * max(n_tex.z, 0.15);
+    let wn = normalize(select(in.view_dir, wn_raw, dot(wn_raw, wn_raw) > 1e-6));
+    let albedo = srgb(tex.rgb) * in.tint_rough.rgb;
+    let rough = clamp(in.tint_rough.w, 0.05, 1.0);
+    let met = in.meta_fade.x;
+    var v: V;
+    v.pos = in.pos;
+    v.p = in.p;
+    v.n = wn;
+    v.c = albedo;
+    v.old = in.old;
+    v.mat = vec4f(rough, met, 0.0, 1.0);
+    v.aux = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.surf = vec4f(1.0, 0.0, 1.0, 0.0);
+    v.red = in.red;
+    v.green = in.green;
+    v.blue = in.blue;
+    v.balance = in.balance;
+    return light(v, Matter(wn, albedo, rough, met, 0.0, 1.0, 0.96, 0.0));
+}
+"#
+
+priv fn FarHlodPipelines.create(
+    mut k: Keeper,
+    plugin_layout: pe_gpu_abi.BindGroupLayout,
+    own_layout: pe_gpu_abi.BindGroupLayout,
+    pipe_layout: pe_gpu_abi.PipelineLayout,
+    formats: [u32],
+    lit: bool,
+) -> FarHlodPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let mesh_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark.clone() }, WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true })?
+    let imp_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true })?
+    let mesh_mod = k.dev.create_shader_module("far_hlod_mesh", mesh_src)?
+    let imp_mod = k.dev.create_shader_module("far_hlod_impostor", imp_src)?
+
+    let fs = pe_gpu_abi.STAGE_FRAGMENT
+    let imp_layout = k.dev.create_layout([
+        pe_gpu_abi.Slot.texture(0u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.texture(1u32, fs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.sampler(2u32, fs, pe_gpu_abi.SAMPLER_FILTERING)
+    ])?
+    let imp_pipe_layout = k.dev.create_pipeline_layout([plugin_layout, own_layout, imp_layout])?
+    let imp_sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR
+        min: pe_gpu_abi.LINEAR
+    })?
+
+    let mk_targets = || -> Vec<pe_gpu_abi.Target> {
+        let ts = Vec.with_capacity<pe_gpu_abi.Target>(formats.len())
+        for i in 0u64..formats.len() {
+            let wm = if i < 2u64 { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+            ts.push(pe_gpu_abi.Target { format: formats[i], write: wm })
+        }
+        ts
+    }
+    let mk_mesh_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_HLOD_MESH_VERT_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_VERTEX
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 12u32, location: 1u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 24u32, location: 2u32 }
+                ]
+            }
+            pe_gpu_abi.VertexLayout {
+                stride: FAR_INSTANCE_BYTES.to_u32()
+                step: pe_gpu_abi.STEP_INSTANCE
+                attributes: [
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 3u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 4u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 32u32, location: 5u32 }
+                    pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 48u32, location: 6u32 }
+                ]
+            }
+        ]
+    }
+    let mk_imp_bufs = || -> Vec<pe_gpu_abi.VertexLayout> {
+        [pe_gpu_abi.VertexLayout {
+            stride: FAR_HLOD_IMP_INST_BYTES.to_u32()
+            step: pe_gpu_abi.STEP_INSTANCE
+            attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 0u32, location: 0u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 16u32, location: 1u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 32u32, location: 2u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X4, offset: 48u32, location: 3u32 }
+            ]
+        }]
+    }
+    let depth: Option<pe_gpu_abi.DepthState> = .Some(pe_gpu_abi.DepthState {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        write: true
+        compare: pe_gpu_abi.CMP_GREATER_EQUAL
+    })
+
+    let mesh_near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod mesh"
+        layout: pipe_layout.id
+        vertex: mesh_mod, vertex_entry: "hlod_mesh"
+        buffers: mk_mesh_bufs()
+        fragment: .Some(mesh_mod), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let mesh_horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod mesh horizon"
+        layout: pipe_layout.id
+        vertex: mesh_mod, vertex_entry: "hlod_mesh_horizon"
+        buffers: mk_mesh_bufs()
+        fragment: .Some(mesh_mod), fragment_entry: "shade"
+        targets: mk_targets()
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let imp_near = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod impostor"
+        layout: imp_pipe_layout.id
+        vertex: imp_mod, vertex_entry: "hlod_impostor"
+        buffers: mk_imp_bufs()
+        fragment: .Some(imp_mod), fragment_entry: "shade_hlod_impostor"
+        targets: mk_targets()
+        topology: pe_gpu_abi.TRIANGLE_STRIP
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let imp_horizon = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far hlod impostor horizon"
+        layout: imp_pipe_layout.id
+        vertex: imp_mod, vertex_entry: "hlod_impostor_horizon"
+        buffers: mk_imp_bufs()
+        fragment: .Some(imp_mod), fragment_entry: "shade_hlod_impostor"
+        targets: mk_targets()
+        topology: pe_gpu_abi.TRIANGLE_STRIP
+        depth
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    k.let_go([mesh_mod.lease, imp_mod.lease])
+    FarHlodPipelines {
+        mesh_near, mesh_horizon, imp_near, imp_horizon
+        imp_layout, imp_pipe_layout, imp_sampler
+        format_sig: far_format_sig(formats), lit
+    }
+}
+
+priv fn FarField.sync_hlod_meshes_gpu(mut f: FarField, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..f.hlod_meshes.len() {
+        let .Some(key_v) = f.hlod_meshes.key_at(i) else { continue }
+        let .Some(payload) = f.hlod_meshes.val_at_view(i) else { continue }
+        let key = key_v.to_owned()
+        let up_to_date = match f.hlod_meshes_gpu.get_view(key) {
+            .Some(mg) => mg.version == payload.version
+            .None => false
+        }
+        if up_to_date { continue }
+        if f.hlod_meshes_gpu.remove(key) is .Some(old) {
+            k.release_buffer(.Geometry, old.vb)
+            k.release_buffer(.Geometry, old.ib)
+        }
+        let vb = far_upload_buffer(mut k, "far hlod mesh vb", payload.vb_bytes.view_of(), gpu.BUF_VERTEX)?
+        let ib = far_upload_u32s(mut k, "far hlod mesh ib", payload.indices.view_of(), gpu.BUF_INDEX)?
+        let _ = f.hlod_meshes_gpu.insert(move key, CookedHlodMeshGpu {
+            vb, ib, index_count: payload.indices.len().to_u32(), version: payload.version
+        })
+    }
+}
+
+priv fn FarField.sync_hlod_impostors_gpu(
+    mut f: FarField, mut k: Keeper, imp_layout: pe_gpu_abi.BindGroupLayout, imp_sampler: pe_gpu_abi.Sampler,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    for i in 0u64..f.hlod_impostors.len() {
+        let .Some(key_v) = f.hlod_impostors.key_at(i) else { continue }
+        let .Some(payload) = f.hlod_impostors.val_at_view(i) else { continue }
+        let key = key_v.to_owned()
+        let up_to_date = match f.hlod_impostors_gpu.get_view(key) {
+            .Some(ig) => ig.version == payload.version
+            .None => false
+        }
+        if up_to_date { continue }
+        if f.hlod_impostors_gpu.remove(key) is .Some(old) {
+            k.let_go([old.bind_group.lease, old.albedo_view.lease, old.normal_view.lease])
+            k.release(.Rest, old.albedo_tex)
+            k.release(.Rest, old.normal_tex)
+        }
+        let desc = pe_gpu_abi.ImageDesc {
+            width: payload.width, height: payload.height
+            format: pe_gpu_abi.FMT_RGBA8UNORM
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }
+        let (alb_img, alb_view) = k.seen(.Rest, "far hlod imp albedo", desc, pe_gpu_abi.VIEW_2D)?
+        let (nrm_img, nrm_view) = k.seen(.Rest, "far hlod imp normal", desc, pe_gpu_abi.VIEW_2D)?
+        k.dev.write_image(alb_img, 0u32, [0u32, 0u32, 0u32], [payload.width, payload.height, 1u32], payload.width * 4u32, payload.height, payload.albedo_rgba8.view_of())?
+        k.dev.write_image(nrm_img, 0u32, [0u32, 0u32, 0u32], [payload.width, payload.height, 1u32], payload.width * 4u32, payload.height, payload.normal_rgba8.view_of())?
+        let bg = k.dev.create_bind_group(
+            imp_layout.id,
+            pe_gpu_abi.BG_LAYOUT_EXPLICIT,
+            2u32,
+            [
+                view(0u32, alb_view)
+                view(1u32, nrm_view)
+                sampler(2u32, imp_sampler)
+            ],
+        )?
+        let _ = f.hlod_impostors_gpu.insert(move key, CookedImpostorGpu {
+            albedo_tex: alb_img
+            albedo_view: alb_view
+            normal_tex: nrm_img
+            normal_view: nrm_view
+            bind_group: bg
+            width: payload.width
+            height: payload.height
+            grid_size: payload.grid_size
+            version: payload.version
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-Frame Preparation (Terrain Rebuild + Instanced Visuals/Stand-ins)
 // ---------------------------------------------------------------------------
@@ -2174,32 +2915,104 @@ fn far_crossfade(distance: f32, size: f32, load: f32, release: f32, far: f32, cl
     (0.0f32, 1.0f32 - b, b)
 }
 
-priv fn far_clusters(pack: FarPack, off: pe_math.Vec3, fade: f32, complementary: bool, mut rows: Vec<(u64, FarInstanceRow)>) -> (u64, u64) {
-    if fade <= 0.001f32 { return (0u64, 0u64) }
-    let before = rows.len()
+priv fn far_clusters(
+    f: FarField,
+    pack: FarPack,
+    off: pe_math.Vec3,
+    hlod_fade: f32,
+    standin_fade: f32,
+    complementary: bool,
+    mut proxy_rows: Vec<(u64, FarInstanceRow)>,
+    mut mesh_rows: Vec<(str, FarInstanceRow)>,
+    mut imp_rows: Vec<(str, FarHlodImpRow)>,
+) -> (u64, u64, u64, u64, u64, bool) {
+    if hlod_fade <= 0.001f32 && standin_fade <= 0.001f32 { return (0u64, 0u64, 0u64, 0u64, 0u64, false) }
+    let total_clusters: u64 = 0u64
     let cooked: u64 = 0u64
+    let mesh_drawn: u64 = 0u64
+    let imp_drawn: u64 = 0u64
+    let box_fallbacks: u64 = 0u64
+    let covered_standin = false
     for c in pack.hlod {
         let lo = pe_math.Vec3.from_array(c.bounds_min)
         let hi = pe_math.Vec3.from_array(c.bounds_max)
         let half = hi.sub(lo).scale(0.5f32).max(pe_math.Vec3.splat(0.15f32))
         if !half.is_finite() || half.length_squared() < 1e-5f32 { continue }
         let center = lo.add(hi).scale(0.5f32).add(off)
-        if !(c.hlod1_asset is .None) || !(c.impostor_asset is .None) {
-            cooked += 1u64
+        let has_mesh_ref = match c.hlod1_asset { .Some(ref_k) => f.hlod_meshes.contains(ref_k), .None => false }
+        let has_imp_ref = match c.impostor_asset { .Some(ref_k) => f.hlod_impostors.contains(ref_k), .None => false }
+        let is_cooked_meta = !(c.hlod1_asset is .None) || !(c.impostor_asset is .None)
+        let rough = pe_math.f32_clamp(c.roughness, 0.04f32, 1.0f32)
+        let met = pe_math.f32_clamp(c.metallic, 0.0f32, 1.0f32)
+        let rgb_u32 = far_parse_hex_rgb(c.dominant_color)
+
+        // 1. HLOD1 band: draw real cooked `.vmd1` QEM mesh if attached; else real `.imp` impostor if attached;
+        //    fall back to `FAR_SHAPE_BOX` ONLY when no cooked mesh or impostor asset exists.
+        if hlod_fade > 0.001f32 {
+            total_clusters += 1u64
+            if is_cooked_meta { cooked += 1u64 }
+            let signed_fade = if complementary { -hlod_fade } else { hlod_fade }
+            if has_mesh_ref {
+                if c.hlod1_asset is .Some(mk) {
+                    let is_unit = match f.hlod_meshes.get_view(mk) { .Some(mp) => mp.unit_space, .None => false }
+                    let inst_pos = if is_unit { center } else { off }
+                    let inst_scale = if is_unit { [half.x, half.y, half.z] } else { [1.0f32, 1.0f32, 1.0f32] }
+                    mesh_rows.push((mk.clone(), FarInstanceRow {
+                        centre_mode: [inst_pos.x, inst_pos.y, inst_pos.z, FAR_MODE_HLOD]
+                        rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        half_color: [inst_scale[0u64], inst_scale[1u64], inst_scale[2u64], rgb_u32.to_f32()]
+                        material: [rough, met, 0.0f32, signed_fade]
+                    }))
+                    mesh_drawn += 1u64
+                }
+            } else if has_imp_ref {
+                if c.impostor_asset is .Some(ik) {
+                    let grid_f = match f.hlod_impostors.get_view(ik) {
+                        .Some(ip) => ip.grid_size.to_f32()
+                        .None => c.octahedral_grid.to_f32()
+                    }
+                    imp_rows.push((ik.clone(), FarHlodImpRow {
+                        center_grid: [center.x, center.y, center.z, grid_f]
+                        half_fade: [half.x, half.y, half.z, signed_fade]
+                        color_rough: [1.0f32, 1.0f32, 1.0f32, rough]
+                        meta: [met, half.length(), c.impostor_cards.to_f32(), 1.0f32]
+                    }))
+                    imp_drawn += 1u64
+                }
+            } else {
+                proxy_rows.push((FAR_SHAPE_BOX, FarInstanceRow {
+                    centre_mode: [center.x, center.y, center.z, FAR_MODE_HLOD]
+                    rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                    half_color: [half.x, half.y, half.z, rgb_u32.to_f32()]
+                    material: [rough, met, 0.0f32, signed_fade]
+                }))
+                box_fallbacks += 1u64
+            }
         }
-        rows.push((FAR_SHAPE_BOX, FarInstanceRow {
-            centre_mode: [center.x, center.y, center.z, FAR_MODE_HLOD]
-            rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-            half_color: [half.x, half.y, half.z, far_parse_hex_rgb(c.dominant_color).to_f32()]
-            material: [
-                pe_math.f32_clamp(c.roughness, 0.04f32, 1.0f32),
-                pe_math.f32_clamp(c.metallic, 0.0f32, 1.0f32),
-                0.0f32,
-                if complementary { -fade } else { fade },
-            ]
-        }))
+
+        // 2. Far HLOD2 band: draw real camera-facing octahedral impostor billboard if `.imp` atlas is attached.
+        if standin_fade > 0.001f32 && has_imp_ref {
+            if c.impostor_asset is .Some(ik) {
+                let grid_f = match f.hlod_impostors.get_view(ik) {
+                    .Some(ip) => ip.grid_size.to_f32()
+                    .None => c.octahedral_grid.to_f32()
+                }
+                if hlod_fade <= 0.001f32 {
+                    total_clusters += 1u64
+                    if is_cooked_meta { cooked += 1u64 }
+                }
+                imp_rows.push((ik.clone(), FarHlodImpRow {
+                    center_grid: [center.x, center.y, center.z, grid_f]
+                    half_fade: [half.x, half.y, half.z, standin_fade]
+                    color_rough: [1.0f32, 1.0f32, 1.0f32, rough]
+                    meta: [met, half.length(), c.impostor_cards.to_f32(), 1.0f32]
+                }))
+                imp_drawn += 1u64
+                covered_standin = true
+            }
+        }
     }
-    (rows.len() - before, cooked)
+    (total_clusters, cooked, mesh_drawn, imp_drawn, box_fallbacks, covered_standin)
 }
 
 /// Rebuilds the streamed terrain mesh (when pages/packs/origin change) and uploads instanced
@@ -2489,11 +3302,19 @@ priv fn FarField.prepare_stream(
         }
     }
 
-    // 2. Assemble instanced batches: live static visuals, moving actors, and far stand-ins.
+    // 2. Assemble instanced batches: live static visuals, moving actors, cooked HLOD meshes/impostors, and far stand-ins.
+    if !f.hlod_meshes.is_empty() {
+        f.sync_hlod_meshes_gpu(mut k)?
+    }
     let batched = Vec.new<(u64, FarInstanceRow)>()
+    let hlod_mesh_batched = Vec.new<(str, FarInstanceRow)>()
+    let hlod_imp_batched = Vec.new<(str, FarHlodImpRow)>()
     let static_visual_count: u32 = 0u32
     f.clusters = 0u64
     f.cooked_hlod_clusters = 0u64
+    f.cooked_hlod_mesh_draws = 0u64
+    f.cooked_hlod_impostor_draws = 0u64
+    f.hlod_proxy_box_fallbacks = 0u64
     f.model_visuals = f.draws.models
 
     for ci in 0u64..live_cells.len() {
@@ -2502,10 +3323,16 @@ priv fn FarField.prepare_stream(
         let .Some(pack) = f.packs.get_view(ck) else { continue }
         if f.draws.live.contains(ck) { continue }
         let off = cell_offset(c)
-        let (detail, hlod, _) = far_crossfade(off.distance(eye), sf, load, release, far, !pack.hlod.is_empty())
-        let (cl_cnt, ck_cnt) = far_clusters(pack, off, hlod, detail > 0.001f32 && detail < 1.0f32, mut batched)
+        let (detail, hlod, standin) = far_crossfade(off.distance(eye), sf, load, release, far, !pack.hlod.is_empty())
+        let (cl_cnt, ck_cnt, m_cnt, i_cnt, bx_cnt, _) = far_clusters(
+            f, pack, off, hlod, standin, detail > 0.001f32 && detail < 1.0f32,
+            mut batched, mut hlod_mesh_batched, mut hlod_imp_batched,
+        )
         f.clusters += cl_cnt
         f.cooked_hlod_clusters += ck_cnt
+        f.cooked_hlod_mesh_draws += m_cnt
+        f.cooked_hlod_impostor_draws += i_cnt
+        f.hlod_proxy_box_fallbacks += bx_cnt
         if detail <= 0.001f32 { continue }
         if !pack.visuals.is_empty() {
             for vi in 0u64..pack.visuals.len() {
@@ -2555,11 +3382,19 @@ priv fn FarField.prepare_stream(
         let off = cell_offset(c)
         let dist = pe_math.f32_max(release, off.distance(eye))
         let (_, hlod, standin) = far_crossfade(dist, sf, load, release, far, true)
-        if hlod > 0.001f32 {
-            let (cl_cnt, ck_cnt) = far_clusters(pack, off, hlod, standin > 0.001f32, mut batched)
+        if hlod > 0.001f32 || standin > 0.001f32 {
+            let (cl_cnt, ck_cnt, m_cnt, i_cnt, bx_cnt, covered_standin) = far_clusters(
+                f, pack, off, hlod, standin, standin > 0.001f32,
+                mut batched, mut hlod_mesh_batched, mut hlod_imp_batched,
+            )
             f.clusters += cl_cnt
             f.cooked_hlod_clusters += ck_cnt
-            let _ = fading.insert(move key, standin)
+            f.cooked_hlod_mesh_draws += m_cnt
+            f.cooked_hlod_impostor_draws += i_cnt
+            f.hlod_proxy_box_fallbacks += bx_cnt
+            if hlod > 0.001f32 || covered_standin {
+                let _ = fading.insert(move key, if covered_standin { 0.0f32 } else { standin })
+            }
         }
     }
 
@@ -2665,20 +3500,88 @@ priv fn FarField.prepare_stream(
             f.builtin_ranges[key] = (start, idx.to_u32() - start)
         }
     }
-    f.counts = [batched.len().to_u32() + f.draws.count, standins, static_visual_count + f.draws.count]
+    f.counts = [
+        batched.len().to_u32() + f.draws.count + hlod_mesh_batched.len().to_u32() + hlod_imp_batched.len().to_u32(),
+        standins,
+        static_visual_count + f.draws.count,
+    ]
 
-    if !raw_inst.is_empty() {
+    // Group cooked HLOD mesh instances by `asset_key` and pack instance buffer.
+    f.hlod_mesh_ranges.clear()
+    hlod_mesh_batched.sort_by(|a: (str, FarInstanceRow), b: (str, FarInstanceRow)| pe_codec.cmp_str_bytes(a.0, b.0))
+    let raw_hlod_mesh = Vec.with_capacity<u8>(hlod_mesh_batched.len() * FAR_INSTANCE_BYTES)
+    let mi_idx: u64 = 0u64
+    while mi_idx < hlod_mesh_batched.len() {
+        let start = mi_idx.to_u32()
+        let key = hlod_mesh_batched[mi_idx].0.clone()
+        while mi_idx < hlod_mesh_batched.len() && hlod_mesh_batched[mi_idx].0 == key {
+            let r = hlod_mesh_batched[mi_idx].1
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.centre_mode[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.rot[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.half_color[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_mesh, r.material[j]) }
+            mi_idx += 1u64
+        }
+        f.hlod_mesh_ranges.push(FarHlodDrawRange { asset_key: move key, first: start, count: mi_idx.to_u32() - start })
+    }
+
+    // Group cooked HLOD octahedral impostor instances by `asset_key` and pack instance buffer.
+    f.hlod_imp_ranges.clear()
+    hlod_imp_batched.sort_by(|a: (str, FarHlodImpRow), b: (str, FarHlodImpRow)| pe_codec.cmp_str_bytes(a.0, b.0))
+    let raw_hlod_imp = Vec.with_capacity<u8>(hlod_imp_batched.len() * FAR_HLOD_IMP_INST_BYTES)
+    let ii_idx: u64 = 0u64
+    while ii_idx < hlod_imp_batched.len() {
+        let start = ii_idx.to_u32()
+        let key = hlod_imp_batched[ii_idx].0.clone()
+        while ii_idx < hlod_imp_batched.len() && hlod_imp_batched[ii_idx].0 == key {
+            let r = hlod_imp_batched[ii_idx].1
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.center_grid[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.half_fade[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.color_rough[j]) }
+            for j in 0u64..4u64 { far_push_f32_le(mut raw_hlod_imp, r.meta[j]) }
+            ii_idx += 1u64
+        }
+        f.hlod_imp_ranges.push(FarHlodDrawRange { asset_key: move key, first: start, count: ii_idx.to_u32() - start })
+    }
+
+    if !raw_inst.is_empty() || !raw_hlod_mesh.is_empty() || !raw_hlod_imp.is_empty() {
         if std.mem.take(mut f.gpu) is .Some(g_in) {
             let g = move g_in
-            let need_rows = batched.len()
-            if g.instances_vb is .None || g.instances_cap < need_rows {
-                if g.instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
-                let cap = std.num.max(256u64, need_rows)
-                g.instances_vb = .Some(k.buffer(.Geometry, "far proxies", cap * FAR_INSTANCE_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_STORAGE)?)
-                g.instances_cap = cap
+            if !raw_inst.is_empty() {
+                let need_rows = batched.len()
+                if g.instances_vb is .None || g.instances_cap < need_rows {
+                    if g.instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(256u64, need_rows)
+                    g.instances_vb = .Some(k.buffer(.Geometry, "far proxies", cap * FAR_INSTANCE_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_STORAGE)?)
+                    g.instances_cap = cap
+                }
+                if g.instances_vb is .Some(vb) {
+                    g.instances_mirror.send(mut k.dev, vb, raw_inst.view_of())?
+                }
             }
-            if g.instances_vb is .Some(vb) {
-                g.instances_mirror.send(mut k.dev, vb, raw_inst.view_of())?
+            if !raw_hlod_mesh.is_empty() {
+                let need_m = hlod_mesh_batched.len()
+                if g.hlod_mesh_instances_vb is .None || g.hlod_mesh_instances_cap < need_m {
+                    if g.hlod_mesh_instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(64u64, need_m)
+                    g.hlod_mesh_instances_vb = .Some(k.buffer(.Geometry, "far hlod mesh insts", cap * FAR_INSTANCE_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?)
+                    g.hlod_mesh_instances_cap = cap
+                }
+                if g.hlod_mesh_instances_vb is .Some(vb) {
+                    g.hlod_mesh_instances_mirror.send(mut k.dev, vb, raw_hlod_mesh.view_of())?
+                }
+            }
+            if !raw_hlod_imp.is_empty() {
+                let need_i = hlod_imp_batched.len()
+                if g.hlod_imp_instances_vb is .None || g.hlod_imp_instances_cap < need_i {
+                    if g.hlod_imp_instances_vb is .Some(old) { k.release_buffer(.Geometry, old) }
+                    let cap = std.num.max(64u64, need_i)
+                    g.hlod_imp_instances_vb = .Some(k.buffer(.Geometry, "far hlod imp insts", cap * FAR_HLOD_IMP_INST_BYTES, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?)
+                    g.hlod_imp_instances_cap = cap
+                }
+                if g.hlod_imp_instances_vb is .Some(vb) {
+                    g.hlod_imp_instances_mirror.send(mut k.dev, vb, raw_hlod_imp.view_of())?
+                }
             }
             f.gpu = .Some(move g)
         }
@@ -2847,6 +3750,36 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
     let background = t.outlook.sky
     let want_ids: [u32; 4] = [t.light.sun.pair.id, t.light.sun.wide.id, background.id, t.light.bounced.card.probes.id]
     let .Some(pipes) = t.extras.far_field.pipes else { return }
+    let has_cooked_hlod = !t.extras.far_field.hlod_meshes.is_empty()
+        || !t.extras.far_field.hlod_impostors.is_empty()
+        || !t.extras.far_field.hlod_mesh_ranges.is_empty()
+        || !t.extras.far_field.hlod_imp_ranges.is_empty()
+    if has_cooked_hlod {
+        let need_hlod_pipes = match t.extras.far_field.hlod_pipes {
+            .Some(hp) => hp.format_sig != fsig || (lit && !hp.lit)
+            .None => true
+        }
+        if need_hlod_pipes {
+            if std.mem.replace(mut t.extras.far_field.hlod_pipes, Option<FarHlodPipelines>.None) is .Some(old_hp) {
+                k.let_go([
+                    old_hp.mesh_near.lease, old_hp.mesh_horizon.lease, old_hp.imp_near.lease, old_hp.imp_horizon.lease,
+                    old_hp.imp_pipe_layout.lease, old_hp.imp_layout.lease, old_hp.imp_sampler.lease,
+                ])
+            }
+            let new_hp = FarHlodPipelines.create(mut k, t.extras.plugin_layout, pipes.own_layout, pipes.pipe_layout, formats, lit)?
+            t.extras.far_field.hlod_pipes = .Some(move new_hp)
+        }
+        if !t.extras.far_field.hlod_meshes.is_empty() {
+            t.extras.far_field.sync_hlod_meshes_gpu(mut k)?
+        }
+        if !t.extras.far_field.hlod_impostors.is_empty() {
+            if t.extras.far_field.hlod_pipes is .Some(hp) {
+                let imp_layout = hp.imp_layout
+                let imp_sampler = hp.imp_sampler
+                t.extras.far_field.sync_hlod_impostors_gpu(mut k, imp_layout, imp_sampler)?
+            }
+        }
+    }
     if std.mem.take(mut t.extras.far_field.gpu) is .Some(g_in) {
         let g = move g_in
         if !t.extras.far_field.stands.is_empty() {
@@ -2977,11 +3910,10 @@ fn Painter.draw_far_field(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
             e.draw_indexed(g.terrain_ic, 1u32, 0u32, 0i32, 0u32)
         }
         if g.instances_vb is .Some(ivb) {
-            let any_proxy = false
-            for k in 0u64..FAR_BUILTIN_SHAPES {
+            let any_proxy = for k in 0u64..FAR_BUILTIN_SHAPES {
                 if pass_idx > 0u64 && k == FAR_SHAPE_GRASS { continue }
-                if ff.builtin_ranges[k].1 > 0u32 { any_proxy = true; break }
-            }
+                if ff.builtin_ranges[k].1 > 0u32 { break true }
+            } else { false }
             if any_proxy {
                 e.set_render_pipeline(proxy_pipe)
                 e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
@@ -2997,8 +3929,65 @@ fn Painter.draw_far_field(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
                 }
             }
         }
+        if !ff.hlod_mesh_ranges.is_empty() {
+            if ff.hlod_pipes is .Some(hp) && g.hlod_mesh_instances_vb is .Some(mivb) {
+                e.set_render_pipeline(if pass_idx == 0u64 { hp.mesh_near } else { hp.mesh_horizon })
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+                e.set_vertex_buffer(1u32, mivb, 0u32, 0u32)
+                for ri in 0u64..ff.hlod_mesh_ranges.len() {
+                    let range: view FarHlodDrawRange = ff.hlod_mesh_ranges[ri]
+                    if range.count == 0u32 { continue }
+                    if ff.hlod_meshes_gpu.get_view(range.asset_key) is .Some(mg) && mg.index_count >= 3u32 {
+                        e.set_vertex_buffer(0u32, mg.vb, 0u32, 0u32)
+                        e.set_index_buffer(mg.ib, .U32, 0u32, 0u32)
+                        e.draw_indexed(mg.index_count, range.count, 0u32, 0i32, range.first)
+                    }
+                }
+            }
+        }
+        if !ff.hlod_imp_ranges.is_empty() {
+            if ff.hlod_pipes is .Some(hp) && g.hlod_imp_instances_vb is .Some(iivb) {
+                e.set_render_pipeline(if pass_idx == 0u64 { hp.imp_near } else { hp.imp_horizon })
+                e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg, [])
+                e.set_vertex_buffer(0u32, iivb, 0u32, 0u32)
+                for ri in 0u64..ff.hlod_imp_ranges.len() {
+                    let range: view FarHlodDrawRange = ff.hlod_imp_ranges[ri]
+                    if range.count == 0u32 { continue }
+                    if ff.hlod_impostors_gpu.get_view(range.asset_key) is .Some(ig) {
+                        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 2u32, ig.bind_group, [])
+                        e.draw(4u32, range.count, 0u32, range.first)
+                    }
+                }
+            }
+        }
         if !ff.stands.is_empty() { ff.stands[0u64].draw(mut e, bg, pass_idx > 0u64) }
     }
+}
+
+/// Attaches a cooked `.vmd1` QEM HLOD mesh to `Painter`'s `FarField`.
+pub fn Painter.far_field_attach_hlod_mesh(mut t: Painter, asset_key: str, vmd1_bytes: [u8]) -> Result<(), str> {
+    t.extras.far_field.attach_hlod_mesh(asset_key, vmd1_bytes)
+}
+
+/// Attaches raw cooked QEM HLOD mesh vertices/indices to `Painter`'s `FarField`.
+pub fn Painter.far_field_attach_hlod_mesh_raw(
+    mut t: Painter, asset_key: str, positions: [[f32; 3]], normals: [[f32; 3]],
+    colors_rough: [[f32; 4]], indices: [u32], unit_space: bool = false,
+) -> Result<(), str> {
+    t.extras.far_field.attach_hlod_mesh_raw(asset_key, positions, normals, colors_rough, indices, unit_space)
+}
+
+/// Attaches a real octahedral impostor RGBA8 atlas texture to `Painter`'s `FarField`.
+pub fn Painter.far_field_attach_impostor_atlas(
+    mut t: Painter, asset_key: str, width: u32, height: u32, grid_size: u32,
+    albedo_rgba8: [u8], normal_rgba8: Option<[u8]> = .None,
+) -> Result<(), str> {
+    t.extras.far_field.attach_impostor_atlas(asset_key, width, height, grid_size, albedo_rgba8, normal_rgba8)
+}
+
+/// Attaches a cooked `.imp` octahedral impostor payload (`IMP1` binary or JSON descriptor) to `Painter`'s `FarField`.
+pub fn Painter.far_field_attach_impostor_imp(mut t: Painter, asset_key: str, imp_bytes: [u8]) -> Result<(), str> {
+    t.extras.far_field.attach_impostor_imp(asset_key, imp_bytes)
 }
 
 /// Installs streamed cell data (`stream/pages`, `manifests`, `bundles`, `cells`) on `Painter`.
@@ -3143,4 +4132,102 @@ pub fn FarField.trace_cells(f: FarField, a: world.Arcade, eye: pe_math.Vec3) -> 
 pub fn FarField.model_horizon(f: FarField, normal: f32) -> f32 {
     if f.draws.distant.is_empty() { return normal }
     pe_math.f32_max(normal, f.reach * 1.41421356f32)
+}
+
+test "w12c5 FarField cooked HLOD .vmd1 mesh & .imp octahedral impostor shaders, routing, fallback, and 0-leak retire" {
+    // 1. Verify BOTH cooked HLOD shaders link cleanly against WGSL_FAR_FIELD + WGSL_FAR_BOUNCE.
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let mesh_src = match (try linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, dark.clone(), WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true })) {
+        .Ok(s) => move s
+        .Err(e) => { std.test.assert_eq("hlod mesh wgsl link", "${e}", ""); return }
+    }
+    assert mesh_src.contains("@vertex fn hlod_mesh(")
+    assert mesh_src.contains("@vertex fn hlod_mesh_horizon(")
+    let imp_src = match (try linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, dark, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true })) {
+        .Ok(s) => move s
+        .Err(e) => { std.test.assert_eq("hlod impostor wgsl link", "${e}", ""); return }
+    }
+    assert imp_src.contains("@vertex fn hlod_impostor(")
+    assert imp_src.contains("@fragment fn shade_hlod_impostor(")
+
+    // 2. Install a cell pack with cooked HLOD cluster metadata (`hlod1Asset` + `impostorAsset`).
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(4i32, 0i32, 4i32) })
+    cfg.far.cells = 8u32
+    cfg.far.standins = 64u32
+
+    let pack_json = r##"{"cell":[2,0,0],"name":"far_cluster","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-4,0,-4],"boundsMax":[4,8,4],"dominantColor":"#cc3322","roughness":0.55,"metallic":0.1,"hlod1Asset":"hlod/forest/c2_0_hlod1.vmd1","hlod1Triangles":4,"impostorAsset":"hlod/forest/c2_0_hlod2.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+    let ff = FarField.new()
+    assert ff.install_data(pack_json) is .Ok(_)
+
+    let k = Keeper.new(128u32, 128u32, 1u64 << 28u64)
+    let poses = world.Poses.new()
+    let eye = pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32)
+
+    // 3. Before attaching cooked assets: cluster falls back cleanly to proxy box (`hlod_proxy_box_fallbacks == 1`).
+    let prep0: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], eye, poses, 1.0f32)
+    assert prep0 is .Some(_)
+    assert ff.hlod_proxy_box_fallbacks_count() == 1u64
+    assert ff.cooked_hlod_mesh_draws_count() == 0u64
+    assert ff.cooked_hlod_impostor_draws_count() == 0u64
+    assert ff.builtin_ranges[FAR_SHAPE_BOX].1 == 1u32
+
+    // 4. Build a real binary `VMD1` cooked pyramid mesh via `art.ModelFile.write` and attach it!
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 8.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, -4.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, -4.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, 4.0f32], normal: [90i8, 90i8, 90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, 4.0f32], normal: [-90i8, 90i8, 90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 4u32, 0u32, 4u32, 1u32]
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 12u32, min: [-4.0f32, 0.0f32, -4.0f32], max: [4.0f32, 8.0f32, 4.0f32]
+        material: art.Finish {
+            color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.55f32, metallic: 0.1f32, average: [0.8f32, 0.2f32, 0.15f32],
+        }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = move idxs
+    let vmd_bytes = art.ModelFile.write(art.ModelFile {
+        model: move model
+        stream: move stream
+        detail: art.VisualStream.new()
+        maps: []
+    })
+    assert ff.attach_hlod_mesh("hlod/forest/c2_0_hlod1.vmd1", vmd_bytes.view_of()) is .Ok(_)
+    let prep1: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], eye, poses, 1.0f32)
+    assert prep1 is .Some(_)
+    assert ff.cooked_hlod_mesh_draws_count() == 1u64
+    assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    assert ff.builtin_ranges[FAR_SHAPE_BOX].1 == 0u32
+    assert ff.hlod_mesh_ranges.len() == 1u64 && ff.hlod_meshes_gpu.contains("hlod/forest/c2_0_hlod1.vmd1")
+
+    // 5. Attach a real `.imp` octahedral impostor descriptor (`IMP1` binary) and verify far HLOD2 routing!
+    let imp_hdr = Vec.new<u8>()
+    far_push_u32_le(mut imp_hdr, FAR_IMP_MAGIC)
+    far_push_u32_le(mut imp_hdr, 16u32)
+    far_push_u32_le(mut imp_hdr, 16u32)
+    far_push_u32_le(mut imp_hdr, 4u32)
+    far_push_u32_le(mut imp_hdr, 0u32)
+    for _ in 0u64..(16u64 * 16u64) { imp_hdr.push(40u8); imp_hdr.push(200u8); imp_hdr.push(80u8); imp_hdr.push(255u8) }
+    assert ff.attach_impostor_imp("hlod/forest/c2_0_hlod2.imp", imp_hdr.view_of()) is .Ok(_)
+    // Far eye distance pushes `c2_0` into HLOD2 stand-in band -> octahedral impostor billboard!
+    let far_eye = pe_math.Vec3.new(-220.0f32, 12.0f32, 0.0f32)
+    let prep2: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], far_eye, poses, 1.0f32)
+    assert prep2 is .Some(_)
+    assert ff.cooked_hlod_impostor_draws_count() >= 1u64
+    assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    assert ff.hlod_imp_ranges.len() == 1u64
+
+    // 6. Clean HLOD GPU teardown retires all cooked HLOD buffers/textures without leaks.
+    let before_ret = k.dev.leases.live_count()
+    ff.retire_hlod_gpu(mut k)
+    let f_ret = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = k.dev.complete_fence(f_ret)
+    assert k.dev.leases.live_count() < before_ret
+    assert k.dev.leases.retired_count() == 0u64
 }

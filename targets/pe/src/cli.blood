@@ -2663,10 +2663,43 @@ priv fn discover_profile_gpu_player_bin(home: str, project_dir: Option<str>) -> 
     .None
 }
 
+@derive(Copy, Eq)
+priv struct CliProfileGpuOverrides {
+    lamps: Option<bool> = .None
+    traces: Option<bool> = .None
+    soft_shadows: Option<bool> = .None
+    ddgi: Option<bool> = .None
+    clouds: Option<bool> = .None
+    fog: Option<bool> = .None
+    serialize_passes: Option<bool> = .None
+    vsm: Option<bool> = .None
+    mega_lights: Option<bool> = .None
+    svgf_realtime: Option<bool> = .None
+    vis_binned: Option<bool> = .None
+    hwrt_tlas: Option<bool> = .None
+    hair_groom: Option<bool> = .None
+    rt_translucency: Option<bool> = .None
+    restir_gi_pt: Option<bool> = .None
+    hdr10_display: Option<bool> = .None
+    cross_vendor_upscale: Option<bool> = .None
+}
+
+priv fn push_opt_toggle(mut jb: engine.JsonOut, name: str, ov: Option<bool>, val: bool, default_val: bool) {
+    let emit: Option<bool> = match ov {
+        .Some(v) => .Some(v)
+        .None => if val != default_val { .Some(val) } else { .None }
+    }
+    if emit is .Some(v) {
+        jb.push_raw(",\"${name}\":")
+        jb.push_bool(v)
+    }
+}
+
 priv fn profile_gpu_worker_req_json(
     opts: engine.ProfileGpuOptions,
     project_dir: Option<str>,
     scene_name: Option<str>,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
 ) -> str {
     let jb = engine.JsonOut.with_capacity(512u64)
     jb.push_raw("{\"op\":\"profile.gpu\",\"dissect\":")
@@ -2677,34 +2710,25 @@ priv fn profile_gpu_worker_req_json(
     jb.push_u64(opts.height.to_u64())
     jb.push_raw(",\"frames\":")
     jb.push_u64(opts.frames.to_u64())
-    jb.push_raw(",\"lamps\":")
-    jb.push_bool(opts.toggles.lamps)
-    jb.push_raw(",\"traces\":")
-    jb.push_bool(opts.toggles.traces)
-    jb.push_raw(",\"softShadows\":")
-    jb.push_bool(opts.toggles.soft_shadows)
-    jb.push_raw(",\"ddgi\":")
-    jb.push_bool(opts.toggles.ddgi)
-    jb.push_raw(",\"clouds\":")
-    jb.push_bool(opts.toggles.clouds)
-    jb.push_raw(",\"fog\":")
-    jb.push_bool(opts.toggles.fog)
-    jb.push_raw(",\"serializePasses\":")
-    jb.push_bool(opts.toggles.serialize_passes)
-    jb.push_raw(",\"visBinned\":")
-    jb.push_bool(opts.toggles.vis_binned)
-    jb.push_raw(",\"hwrtTlas\":")
-    jb.push_bool(opts.toggles.hwrt_tlas)
-    jb.push_raw(",\"hairGroom\":")
-    jb.push_bool(opts.toggles.hair_groom)
-    jb.push_raw(",\"rtTranslucency\":")
-    jb.push_bool(opts.toggles.rt_translucency)
-    jb.push_raw(",\"restirGiPt\":")
-    jb.push_bool(opts.toggles.restir_gi_pt)
-    jb.push_raw(",\"hdr10Display\":")
-    jb.push_bool(opts.toggles.hdr10_display)
-    jb.push_raw(",\"crossVendorUpscale\":")
-    jb.push_bool(opts.toggles.cross_vendor_upscale)
+    // Only emit explicit / non-default toggle overrides so the host preserves `game.json`
+    // `environment.renderToggles` baselines unless explicitly overridden by CLI/MCP flags.
+    push_opt_toggle(mut jb, "lamps", ov.lamps, opts.toggles.lamps, true)
+    push_opt_toggle(mut jb, "traces", ov.traces, opts.toggles.traces, true)
+    push_opt_toggle(mut jb, "softShadows", ov.soft_shadows, opts.toggles.soft_shadows, true)
+    push_opt_toggle(mut jb, "ddgi", ov.ddgi, opts.toggles.ddgi, true)
+    push_opt_toggle(mut jb, "clouds", ov.clouds, opts.toggles.clouds, true)
+    push_opt_toggle(mut jb, "fog", ov.fog, opts.toggles.fog, true)
+    push_opt_toggle(mut jb, "serializePasses", ov.serialize_passes, opts.toggles.serialize_passes, false)
+    push_opt_toggle(mut jb, "vsm", ov.vsm, opts.toggles.vsm, false)
+    push_opt_toggle(mut jb, "megaLights", ov.mega_lights, opts.toggles.mega_lights, false)
+    push_opt_toggle(mut jb, "svgfRealtime", ov.svgf_realtime, opts.toggles.svgf_realtime, false)
+    push_opt_toggle(mut jb, "visBinned", ov.vis_binned, opts.toggles.vis_binned, false)
+    push_opt_toggle(mut jb, "hwrtTlas", ov.hwrt_tlas, opts.toggles.hwrt_tlas, false)
+    push_opt_toggle(mut jb, "hairGroom", ov.hair_groom, opts.toggles.hair_groom, false)
+    push_opt_toggle(mut jb, "rtTranslucency", ov.rt_translucency, opts.toggles.rt_translucency, false)
+    push_opt_toggle(mut jb, "restirGiPt", ov.restir_gi_pt, opts.toggles.restir_gi_pt, false)
+    push_opt_toggle(mut jb, "hdr10Display", ov.hdr10_display, opts.toggles.hdr10_display, false)
+    push_opt_toggle(mut jb, "crossVendorUpscale", ov.cross_vendor_upscale, opts.toggles.cross_vendor_upscale, false)
     if project_dir is .Some(dir) && !dir.is_empty() {
         jb.push_raw(",\"project\":")
         jb.push_str(dir)
@@ -2726,6 +2750,7 @@ priv fn run_native_profile_gpu(
     project_dir: Option<str>,
     scene_name: Option<str>,
     require_gpu: bool,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
 ) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let player_opt = discover_profile_gpu_player_bin(home, project_dir)
     let .Some(player_bin) = player_opt else {
@@ -2750,7 +2775,7 @@ priv fn run_native_profile_gpu(
     let worker = CinemaWarmNativeWorker.spawn(player_bin, work_dir, opts.width, opts.height)?
     let workers = Vec.with_capacity<CinemaWarmNativeWorker>(1u64)
     workers.push(move worker)
-    let req_json = profile_gpu_worker_req_json(opts, project_dir, scene_name)
+    let req_json = profile_gpu_worker_req_json(opts, project_dir, scene_name, ov)
     let res = cinema_worker_request(mut workers, req_json, 300_000_000_000u64)
     cinema_drop_workers(move workers)
     let reply = res?
@@ -2791,12 +2816,32 @@ priv fn try_mcp_profile_gpu_call(
         .Ok(parsed) => move parsed
         .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
+    let ov = CliProfileGpuOverrides {}
+    if engine.parse_json_obj(payload) is .Ok(pv) {
+        if pv.get_view("vsm") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.vsm = b; ov.vsm = .Some(b) }
+        if pv.get_view("megaLights") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.mega_lights = b; ov.mega_lights = .Some(b) }
+        if pv.get_view("svgfRealtime") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.svgf_realtime = b; ov.svgf_realtime = .Some(b) }
+        if pv.get_view("lamps") is .Some(v) && v.as_bool() is .Some(b) { ov.lamps = .Some(b) }
+        if pv.get_view("traces") is .Some(v) && v.as_bool() is .Some(b) { ov.traces = .Some(b) }
+        if pv.get_view("softShadows") is .Some(v) && v.as_bool() is .Some(b) { ov.soft_shadows = .Some(b) }
+        if pv.get_view("ddgi") is .Some(v) && v.as_bool() is .Some(b) { ov.ddgi = .Some(b) }
+        if pv.get_view("clouds") is .Some(v) && v.as_bool() is .Some(b) { ov.clouds = .Some(b) }
+        if pv.get_view("fog") is .Some(v) && v.as_bool() is .Some(b) { ov.fog = .Some(b) }
+        if pv.get_view("serializePasses") is .Some(v) && v.as_bool() is .Some(b) { ov.serialize_passes = .Some(b) }
+        if pv.get_view("visBinned") is .Some(v) && v.as_bool() is .Some(b) { ov.vis_binned = .Some(b) }
+        if pv.get_view("hwrtTlas") is .Some(v) && v.as_bool() is .Some(b) { ov.hwrt_tlas = .Some(b) }
+        if pv.get_view("hairGroom") is .Some(v) && v.as_bool() is .Some(b) { ov.hair_groom = .Some(b) }
+        if pv.get_view("rtTranslucency") is .Some(v) && v.as_bool() is .Some(b) { ov.rt_translucency = .Some(b) }
+        if pv.get_view("restirGiPt") is .Some(v) && v.as_bool() is .Some(b) { ov.restir_gi_pt = .Some(b) }
+        if pv.get_view("hdr10Display") is .Some(v) && v.as_bool() is .Some(b) { ov.hdr10_display = .Some(b) }
+        if pv.get_view("crossVendorUpscale") is .Some(v) && v.as_bool() is .Some(b) { ov.cross_vendor_upscale = .Some(b) }
+    }
     if proj_opt is .None {
         if svc.folder is .Some(folder) {
             proj_opt = .Some(folder.root.clone())
         }
     }
-    let res = run_native_profile_gpu(home, opts, proj_opt, scene_opt, opts.gpu)
+    let res = run_native_profile_gpu(home, opts, proj_opt, scene_opt, opts.gpu, ov)
     match res {
         .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
         .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
@@ -4546,35 +4591,44 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
 
     // 4b. profile.gpu [--dissect] [--project DIR] [--scene NAME] [--gpu] [--no-gpu]
     //                 [--no-lamps] [--no-traces] [--no-soft-shadows] [--no-ddgi]
-    //                 [--no-clouds] [--no-fog] [--serialize-passes] [--w10-all] [--width W] [--height H] [--frames N]
+    //                 [--no-clouds] [--no-fog] [--serialize-passes]
+    //                 [--vsm] [--no-vsm] [--mega-lights] [--no-mega-lights] [--svgf-realtime] [--no-svgf-realtime]
+    //                 [--w10-all] [--width W] [--height H] [--frames N]
     if op == "profile.gpu" {
         let opts = engine.ProfileGpuOptions {}
+        let ov = CliProfileGpuOverrides {}
         let want_gpu = has_flag(args.view_of(), "--gpu")
         let force_cpu = has_flag(args.view_of(), "--no-gpu")
         opts.gpu = want_gpu
         if has_flag(args.view_of(), "--dissect") { opts.dissect = true }
-        if has_flag(args.view_of(), "--no-lamps") { opts.toggles.lamps = false }
-        if has_flag(args.view_of(), "--no-traces") { opts.toggles.traces = false }
-        if has_flag(args.view_of(), "--no-soft-shadows") { opts.toggles.soft_shadows = false }
-        if has_flag(args.view_of(), "--no-ddgi") { opts.toggles.ddgi = false }
-        if has_flag(args.view_of(), "--no-clouds") { opts.toggles.clouds = false }
-        if has_flag(args.view_of(), "--no-fog") { opts.toggles.fog = false }
-        if has_flag(args.view_of(), "--serialize-passes") { opts.toggles.serialize_passes = true }
-        if has_flag(args.view_of(), "--vis-binned") { opts.toggles.vis_binned = true }
-        if has_flag(args.view_of(), "--hwrt-tlas") { opts.toggles.hwrt_tlas = true }
-        if has_flag(args.view_of(), "--hair-groom") { opts.toggles.hair_groom = true }
-        if has_flag(args.view_of(), "--rt-translucency") { opts.toggles.rt_translucency = true }
-        if has_flag(args.view_of(), "--restir-gi-pt") { opts.toggles.restir_gi_pt = true }
-        if has_flag(args.view_of(), "--hdr10-display") { opts.toggles.hdr10_display = true }
-        if has_flag(args.view_of(), "--cross-vendor-upscale") { opts.toggles.cross_vendor_upscale = true }
+        if has_flag(args.view_of(), "--no-lamps") { opts.toggles.lamps = false; ov.lamps = .Some(false) }
+        if has_flag(args.view_of(), "--no-traces") { opts.toggles.traces = false; ov.traces = .Some(false) }
+        if has_flag(args.view_of(), "--no-soft-shadows") { opts.toggles.soft_shadows = false; ov.soft_shadows = .Some(false) }
+        if has_flag(args.view_of(), "--no-ddgi") { opts.toggles.ddgi = false; ov.ddgi = .Some(false) }
+        if has_flag(args.view_of(), "--no-clouds") { opts.toggles.clouds = false; ov.clouds = .Some(false) }
+        if has_flag(args.view_of(), "--no-fog") { opts.toggles.fog = false; ov.fog = .Some(false) }
+        if has_flag(args.view_of(), "--serialize-passes") { opts.toggles.serialize_passes = true; ov.serialize_passes = .Some(true) }
+        if has_flag(args.view_of(), "--vsm") { opts.toggles.vsm = true; ov.vsm = .Some(true) }
+        if has_flag(args.view_of(), "--no-vsm") { opts.toggles.vsm = false; ov.vsm = .Some(false) }
+        if has_flag(args.view_of(), "--mega-lights") { opts.toggles.mega_lights = true; ov.mega_lights = .Some(true) }
+        if has_flag(args.view_of(), "--no-mega-lights") { opts.toggles.mega_lights = false; ov.mega_lights = .Some(false) }
+        if has_flag(args.view_of(), "--svgf-realtime") { opts.toggles.svgf_realtime = true; ov.svgf_realtime = .Some(true) }
+        if has_flag(args.view_of(), "--no-svgf-realtime") { opts.toggles.svgf_realtime = false; ov.svgf_realtime = .Some(false) }
+        if has_flag(args.view_of(), "--vis-binned") { opts.toggles.vis_binned = true; ov.vis_binned = .Some(true) }
+        if has_flag(args.view_of(), "--hwrt-tlas") { opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true) }
+        if has_flag(args.view_of(), "--hair-groom") { opts.toggles.hair_groom = true; ov.hair_groom = .Some(true) }
+        if has_flag(args.view_of(), "--rt-translucency") { opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true) }
+        if has_flag(args.view_of(), "--restir-gi-pt") { opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true) }
+        if has_flag(args.view_of(), "--hdr10-display") { opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true) }
+        if has_flag(args.view_of(), "--cross-vendor-upscale") { opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true) }
         if has_flag(args.view_of(), "--w10-all") {
-            opts.toggles.vis_binned = true
-            opts.toggles.hwrt_tlas = true
-            opts.toggles.hair_groom = true
-            opts.toggles.rt_translucency = true
-            opts.toggles.restir_gi_pt = true
-            opts.toggles.hdr10_display = true
-            opts.toggles.cross_vendor_upscale = true
+            opts.toggles.vis_binned = true; ov.vis_binned = .Some(true)
+            opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true)
+            opts.toggles.hair_groom = true; ov.hair_groom = .Some(true)
+            opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true)
+            opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true)
+            opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true)
+            opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true)
         }
         if want_gpu {
             opts.width = 640u32
@@ -4605,7 +4659,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
                 },
             )
         } else {
-            run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu)
+            run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu, ov)
         }
         return match out {
             .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
