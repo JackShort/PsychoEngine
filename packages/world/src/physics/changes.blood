@@ -141,8 +141,13 @@ priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3], plane: Option<Plane>) -> 
 fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
     let pl = w.config.plane
     w.entries[idx].view().check_change(change, v, turn, pl, w.step_rate)?
+    let clears_ctrl = match change {
+        .Velocity | .Spin | .Target => w.entries[idx].view().controller is .Some(_)
+        _ => false
+    }
     let own = w.entries[idx].edit()
     own[0u64].make_change(change, v, turn, pl)
+    if clears_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
     .Ok(())
 }
 
@@ -243,6 +248,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         }
         .Teleport { translation, rotation } => {
             check_transform(translation, rotation)?
+            let had_ctrl = w.entries[idx].view().controller is .Some(_)
             let own = w.entries[idx].edit()
             own[0u64].pose.translation = zero3(translation)
             own[0u64].pose.rotation = unit_quat(rotation)
@@ -252,11 +258,14 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             own[0u64].pose.wheels.clear()
             own[0u64].target = .None
             own[0u64].controller = .None
+            if had_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
         }
         .MoveAndSlide { request } => {
             let rate = w.step_rate
+            let had_ctrl = w.entries[idx].view().controller is .Some(_)
             let own = w.entries[idx].edit()
             own[0u64].walk(request, rate)?
+            if !had_ctrl { w.controller_body_count += 1u64 }
         }
         .Wheel { wheel } => {
             if !(w.entries[idx].view().body.view().kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
@@ -266,8 +275,10 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             wheel.validate()?
             let wc = wheel
             wc.canonicalize()
+            let was_empty = w.entries[idx].view().wheels.is_empty()
             let own = w.entries[idx].edit()
             own[0u64].wheels.push(wc)
+            if was_empty { w.wheel_body_count += 1u64 }
         }
         .Frame { frame } => { w.change_frame(idx, frame)? }
         .CollisionFilter { layer, mask, group } => {
@@ -290,6 +301,10 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             w.body_revision += 1u64
         }
         .Enabled { enabled } => {
+            let (had_ctrl, had_wheels) = if !enabled {
+                let e = w.entries[idx].view()
+                (e.controller is .Some(_), !e.wheels.is_empty())
+            } else { (false, false) }
             let own = w.entries[idx].edit()
             own[0u64].pose.enabled = enabled
             own[0u64].pose.movement = .None
@@ -302,6 +317,8 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
                 own[0u64].torque = still
                 own[0u64].target = .None
                 own[0u64].controller = .None
+                if had_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
+                if had_wheels && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
             }
         }
         .Wake => {}

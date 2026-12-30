@@ -960,6 +960,10 @@ pub struct Physics {
     pub sleep_watch: SleepWatch
     /// Optional CoW-backed Neo-Hookean XPBD softbody world (`.None` when a scene has 0 softbodies -> 0 overhead).
     pub softbodies: Option<std.Cow<SoftBodyWorld>> = .None
+    /// Exact count of entries with queued `wheels` actions (O(1) `plan_wheels` dormancy).
+    wheel_body_count: u64 = 0u64
+    /// Exact count of entries with queued `controller` (`CharacterMove`) actions (O(1) `plan_character_moves` dormancy).
+    controller_body_count: u64 = 0u64
 }
 
 pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
@@ -1037,6 +1041,10 @@ pub fn Physics.forget_sleep_groups(mut w: Physics) {
 
 pub fn Physics.len(w: Physics) -> u64 { w.entries.len() }
 pub fn Physics.is_empty(w: Physics) -> bool { w.entries.is_empty() }
+@inline
+pub fn Physics.queued_wheel_bodies(w: Physics) -> u64 { w.wheel_body_count }
+@inline
+pub fn Physics.queued_controller_bodies(w: Physics) -> u64 { w.controller_body_count }
 
 /// A world for at most so many bodies (`crates/world/src/physics.rs::with_body_limit`).
 pub fn Physics.with_body_limit(move config: PhysicsConfig, bodies: u64) -> Result<Physics, str> {
@@ -1421,6 +1429,26 @@ fn BodyEntry.drop_requests(mut e: BodyEntry) {
     e.target = .None
     e.controller = .None
     e.wheels.clear()
+}
+
+/// Drops queued per-tick requests on `entries[idx]` while keeping `wheel_body_count` and
+/// `controller_body_count` exact.
+fn Physics.drop_entry_requests(mut w: Physics, idx: u64) {
+    let (had_ctrl, had_wheels) = {
+        let e = w.entries[idx].view()
+        (e.controller is .Some(_), !e.wheels.is_empty())
+    }
+    let own = w.entries[idx].edit()
+    own[0u64].drop_requests()
+    if had_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
+    if had_wheels && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
+}
+
+/// Adjusts queued request counters before `entries[idx]` is removed or replaced with a fresh entry.
+fn Physics.note_entry_removed(mut w: Physics, idx: u64) {
+    let e = w.entries[idx].view()
+    if e.controller is .Some(_) && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
+    if !e.wheels.is_empty() && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
 }
 
 /// Wakes a body that has changed, and tells everything that ticks and rays keep from one tick to the

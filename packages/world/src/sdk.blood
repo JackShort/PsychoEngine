@@ -98,6 +98,8 @@ pub struct BehaviorDef {
     pub batch: bool
 }
 
+priv const NO_DIRTY_ACTOR: u64 = 18446744073709551615u64
+
 pub struct SdkStore {
     // A level may change without changing the world in an SDK handle.
     scene_id: str
@@ -108,6 +110,12 @@ pub struct SdkStore {
     /// becomes its own. Read with `actor`, write with `edit_actor`.
     actors: std.Cow<Vec<std.Cow<SdkActor>>>
     recipients: u64 = 0u64
+    /// Whether any actor's bindings may contain duplicates and need checking on the next tick.
+    /// Defaults to `true` on fresh/deserialized structs; cleared by `dedup_bindings()`.
+    bindings_dirty: bool = true
+    /// When `!bindings_dirty` and a single actor was mutated via `edit_actor` or registered with
+    /// `>= 2` bindings, tracks its index so `dedup_bindings()` inspects only that actor in O(1).
+    dirty_binding_actor: u64 = 18446744073709551615u64
     pub timers: Vec<SdkTimer>
     pub inbox: Vec<SdkMessage>
     pub behaviors: Vec<BehaviorDef>
@@ -118,6 +126,8 @@ pub fn SdkStore.new(world_id: str) -> SdkStore {
         scene_id: world_id.clone()
         world_id: world_id.clone()
         actors: std.Cow.new(Vec.new<std.Cow<SdkActor>>())
+        bindings_dirty: false
+        dirty_binding_actor: NO_DIRTY_ACTOR
         timers: Vec.new<SdkTimer>()
         inbox: Vec.new<SdkMessage>()
         behaviors: Vec.new<BehaviorDef>()
@@ -136,11 +146,28 @@ pub fn SdkStore.actor(s: SdkStore, i: u64) -> view SdkActor from { s } {
     row.view()
 }
 
+@inline
+priv fn SdkStore.edit_actor_row(mut s: SdkStore, i: u64) -> [SdkActor] from { s } {
+    let all = s.actors.edit()
+    all[0u64][i].edit()
+}
+
+@inline
+priv fn SdkStore.mark_bindings_dirty_at(mut s: SdkStore, i: u64) {
+    if s.bindings_dirty { return }
+    if s.dirty_binding_actor == NO_DIRTY_ACTOR || s.dirty_binding_actor == i {
+        s.dirty_binding_actor = i
+    } else {
+        s.bindings_dirty = true
+        s.dirty_binding_actor = NO_DIRTY_ACTOR
+    }
+}
+
 /// The one row to write to, as `[0]`. A row that a retained copy still holds is copied first.
 @inline
 pub fn SdkStore.edit_actor(mut s: SdkStore, i: u64) -> [SdkActor] from { s } {
-    let all = s.actors.edit()
-    all[0u64][i].edit()
+    s.mark_bindings_dirty_at(i)
+    s.edit_actor_row(i)
 }
 
 pub fn SdkStore.find_actor(s: SdkStore, id: str) -> Option<u64> {
@@ -191,8 +218,11 @@ pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
 
 pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
     if actor.active && actor.receives { s.recipients += 1u64 }
+    let idx = s.actor_count()
+    let multi = actor.bindings.len() > 1u64
     let all = s.actors.edit()
     all[0u64].push(std.Cow.new(move actor))
+    if multi { s.mark_bindings_dirty_at(idx) }
 }
 
 /// The rows for a new store, which can take over those of another one as they are
@@ -201,12 +231,18 @@ fn SdkStore.rows(s: SdkStore) -> [std.Cow<SdkActor>] from { s } { s.actors.view(
 fn SdkStore.set_rows(mut s: SdkStore, move rows: Vec<std.Cow<SdkActor>>) {
     s.actors = std.Cow.new(move rows)
     s.recount_recipients()
+    s.bindings_dirty = true
+    s.dirty_binding_actor = NO_DIRTY_ACTOR
 }
 
 fn SdkStore.forget_actors(mut s: SdkStore, gone: std.Set<str>) {
     let all = s.actors.edit()
     all[0u64].retain(|row: std.Cow<SdkActor>| -> bool { !gone.contains(row.view().id) })
     s.recount_recipients()
+    if s.dirty_binding_actor != NO_DIRTY_ACTOR {
+        s.bindings_dirty = true
+        s.dirty_binding_actor = NO_DIRTY_ACTOR
+    }
 }
 
 /// Keep the live total on the same side of the tick transaction as the
@@ -217,7 +253,7 @@ fn SdkStore.set_active(mut s: SdkStore, i: u64, active: bool) {
         if active { s.recipients += 1u64 }
         else if s.recipients != 0u64 { s.recipients -= 1u64 }
     }
-    let own = s.edit_actor(i)
+    let own = s.edit_actor_row(i)
     own[0u64].active = active
 }
 
@@ -225,7 +261,7 @@ fn SdkStore.set_active(mut s: SdkStore, i: u64, active: bool) {
 /// row itself because a script can have changed it independently of the previous physics pose.
 fn SdkStore.follow_body(mut s: SdkStore, i: u64, at: [f32; 3], turn: [f32; 4]) {
     if same_bits(s.actor(i).translation, at) && same_bits(s.actor(i).rotation, turn) { return }
-    let own = s.edit_actor(i)
+    let own = s.edit_actor_row(i)
     own[0u64].translation = at
     own[0u64].rotation = turn
 }
@@ -247,27 +283,53 @@ pub fn SdkStore.register_behavior(mut s: SdkStore, name: str, batch: bool) {
     s.behaviors.push(BehaviorDef { name: name.clone(), batch: batch })
 }
 
-/// Removes duplicate behavior bindings with the same `name` on any actor (preserving first state).
-pub fn SdkStore.dedup_bindings(mut s: SdkStore) {
-    for ai in 0u64..s.actor_count() {
-        let nb = s.actor(ai).bindings.len()
-        if nb <= 1u64 { continue }
-        let kept = Vec.with_capacity<BehaviorBinding>(nb)
-        {
-            let act = s.actor(ai)
-            for bi in 0u64..nb {
-                let seen = false
-                for ki in 0u64..kept.len() {
-                    if kept[ki].name == act.bindings[bi].name { seen = true; break }
-                }
-                if !seen { kept.push(act.bindings[bi].clone()) }
+priv fn SdkStore.dedup_actor_bindings(mut s: SdkStore, ai: u64) {
+    let nb = s.actor(ai).bindings.len()
+    if nb <= 1u64 { return }
+    let has_dup = {
+        let act = s.actor(ai)
+        for bi in 1u64..nb {
+            let dup = for bj in 0u64..bi {
+                if act.bindings[bj].name == act.bindings[bi].name { break true }
+            } else {
+                false
             }
-        }
-        if kept.len() != nb {
-            let own = s.edit_actor(ai)
-            own[0u64].bindings = move kept
+            if dup { break true }
+        } else {
+            false
         }
     }
+    if !has_dup { return }
+    let kept = Vec.with_capacity<BehaviorBinding>(nb)
+    {
+        let act = s.actor(ai)
+        for bi in 0u64..nb {
+            let seen = for ki in 0u64..kept.len() {
+                if kept[ki].name == act.bindings[bi].name { break true }
+            } else {
+                false
+            }
+            if !seen { kept.push(act.bindings[bi].clone()) }
+        }
+    }
+    let own = s.edit_actor_row(ai)
+    own[0u64].bindings = move kept
+}
+
+/// Removes duplicate behavior bindings with the same `name` on any actor (preserving first state).
+pub fn SdkStore.dedup_bindings(mut s: SdkStore) {
+    if !s.bindings_dirty {
+        if s.dirty_binding_actor == NO_DIRTY_ACTOR { return }
+        let ai = s.dirty_binding_actor
+        s.dirty_binding_actor = NO_DIRTY_ACTOR
+        if ai < s.actor_count() { s.dedup_actor_bindings(ai) }
+        return
+    }
+    for ai in 0u64..s.actor_count() {
+        s.dedup_actor_bindings(ai)
+    }
+    s.bindings_dirty = false
+    s.dirty_binding_actor = NO_DIRTY_ACTOR
 }
 
 pub fn SdkStore.schedule_timer(mut s: SdkStore, owner_actor: str, owner_binding: str, key: str, due_tick: u32, interval: u32, data_json: str) {

@@ -48,14 +48,17 @@ priv struct Pace {
     plays: bool
     /// Its layers or a fade have clocks of their own
     runs: bool
+    /// It carries active `animation.locomotion` (tracked by `Poses.locomotion_count`)
+    locomotes: bool
 }
 
 priv fn Pace.of(pose: ActorPose) -> Pace {
-    let pace = Pace { rate: 1.0f32, plays: pose.clip is .Some(_), runs: false }
+    let pace = Pace { rate: 1.0f32, plays: pose.clip is .Some(_), runs: false, locomotes: false }
     if pose.animation is .Some(shared) {
         let a = shared.view()
         pace.rate = a.rate
         pace.runs = a.runs()
+        pace.locomotes = a.locomotion is .Some(_)
     }
     pace
 }
@@ -108,6 +111,8 @@ pub struct Poses {
     body_places: std.Cow<Vec<u32>>
     /// How often a pose was copied since the world began
     copies: u64
+    /// Exact count of poses whose `animation.locomotion` is `.Some(_)` (O(1) dormancy check).
+    locomotion_count: u64 = 0u64
 }
 
 pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
@@ -175,6 +180,7 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     let clocks = Vec.with_capacity<f32>(n)
     let pace = Vec.with_capacity<Pace>(n)
     let off = Vec.with_capacity<bool>(n)
+    let loco_count = 0u64
     for row in 0u64..p.names.len() {
         let number: u32 = p.names.val(row)
         let .Some(Standing { now: shown, before: was, seconds: at, clock, off: hidden }) =
@@ -182,7 +188,9 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
         places[number.to_u64()] = now.len().to_u32()
         numbers.push(number)
         rows.push(row.to_u32())
-        pace.push(Pace.of(shown.view()))
+        let pc = Pace.of(shown.view())
+        if pc.locomotes { loco_count += 1u64 }
+        pace.push(pc)
         now.push(move shown)
         before.push(move was)
         seconds.push(at)
@@ -202,6 +210,7 @@ priv fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     p.written.clear()
     p.bodies = std.Cow.new(Vec.new<BodyRef>())
     p.body_places = std.Cow.new(Vec.new<u32>())
+    p.locomotion_count = loco_count
 }
 
 // --- Finding an actor
@@ -414,10 +423,30 @@ priv fn Poses.own(mut p: Poses, place: u64) -> [ActorPose] from { p } {
     rows[0u64][place].edit()
 }
 
+/// How many poses currently carry active `animation.locomotion`.
+@inline
+pub fn Poses.locomotion_count(p: Poses) -> u64 { p.locomotion_count }
+
+/// Whether the pose at `place` currently carries active `animation.locomotion`.
+@inline
+fn Poses.locomotes_at(p: Poses, place: u64) -> bool {
+    if place >= p.len() { return false }
+    let paces: view Vec<Pace> = p.pace.view()
+    paces[place].locomotes
+}
+
 /// A pose was written. Its clock may run differently now.
 priv fn Poses.keep_pace(mut p: Poses, place: u64) {
     let pace = Pace.of(p.shown_at(place))
-    if p.pace.view()[place] == pace { return }
+    let old = {
+        let paces: view Vec<Pace> = p.pace.view()
+        paces[place]
+    }
+    if old == pace { return }
+    if old.locomotes != pace.locomotes {
+        if pace.locomotes { p.locomotion_count += 1u64 }
+        else if p.locomotion_count != 0u64 { p.locomotion_count -= 1u64 }
+    }
     let paces = p.pace.edit()
     paces[0u64][place] = pace
 }
