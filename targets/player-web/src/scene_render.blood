@@ -801,6 +801,9 @@ pub struct WebPresentBlit {
 }
 
 fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) -> WebPresentBlit fails { pe_gpu_abi.AbiError } {
+    // Compositing and interface resources belong to the window.
+    let prior_group = k.dev.set_allocation_group(0u32)
+    defer { let _ = k.dev.set_allocation_group(prior_group) }
     let sh = k.dev.create_shader_module("web_present_blit", PRESENT_BLIT_WGSL)?
     let present_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "web_present_blit"
@@ -839,6 +842,8 @@ fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageVie
 
 fn WebPresentBlit.rebind_picture(mut b: WebPresentBlit, mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
     if b.present_src_id == picture_view.id { return }
+    let prior_group = k.dev.set_allocation_group(0u32)
+    defer { let _ = k.dev.set_allocation_group(prior_group) }
     k.let_go([b.present_bg.lease])
     b.present_bg = k.dev.create_bind_group(
         b.present_pipe.id,
@@ -1210,6 +1215,9 @@ pub fn WebScenePainter.register_video_surface(
     height: u32,
     target: world.CutsceneVideoTarget,
 ) -> Result<u32, str> {
+    // A registered surface can span multiple scenes.
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
     if !sp.pending_setup {
         sp.begin_stream()
         sp.pending_setup = true
@@ -1273,6 +1281,8 @@ pub fn WebScenePainter.sync_video_surfaces(mut sp: WebScenePainter) -> Result<u3
     }
     let reg = move reg_in
     let enc = pe_gpu_abi.CommandEncoder.new()
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
     let applied = 0u32
     let rsl = sp.running.view_of_mut()
     let res = try {
@@ -1797,6 +1807,9 @@ priv fn open_keeper_boxed(
 ) -> (std.Box<pe_render.Keeper>, pe_render.RenderBudgets) {
     let (limits, resolved_budgets) = make_web_pool_limits(tier, project, options_json)
     let keeper = pe_render.Keeper.within(rw, rh, limits)
+    // Group zero survives level switches. Alternate the two scene groups so
+    // the incoming picture can still read the outgoing resident textures.
+    let _ = keeper.dev.set_allocation_group(1u32)
     keeper.dev.set_features(gpu_features)
     keeper.dev.set_max_bindless_textures(max_bindless_textures)
     (std.Box.new(move keeper), resolved_budgets)
@@ -2227,6 +2240,8 @@ priv fn WebScenePainter.encode_layer(
 priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) -> Result<(), str> {
     sp.ui_composited = false
     if !ui.loaded || sp.ui_apart { return .Ok(()) }
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
     let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
     defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
     if sp.encode_layer(mut ui, mut enc, false)? == 0u32 { return .Ok(()) }
@@ -3181,6 +3196,8 @@ pub fn WebScenePainter.execute_ui_layer(
         return .Ok(sp.keeper.dev.finish_frame())
     }
     let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
+    let prior_group = sp.keeper.dev.set_allocation_group(0u32)
+    defer { let _ = sp.keeper.dev.set_allocation_group(prior_group) }
     defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
     let _ = sp.encode_layer(mut ui, mut enc, true)?
     if readback {
@@ -3217,6 +3234,35 @@ pub fn WebScenePainter.replace_scene(
         proxies_count, proxies_digest, conventional_json,
     ) = prepare_web_scene_pack_meta(game, manifest_json, base_bytes, coarse_bytes, sky_bytes, sp.block_format)?
     sp.begin_stream()
+    let old = sp.keeper.dev.current_group()
+    let incoming = if old == 1u32 { 2u32 } else { 1u32 }
+    let _ = sp.keeper.dev.set_allocation_group(incoming)
+    let accepted = false
+    defer {
+        if !accepted {
+            let _ = sp.keeper.dev.set_allocation_group(old)
+            let _ = sp.keeper.release_group(incoming)
+        }
+    }
+
+    // Extension bindings also refer to scene views. Leave the old set live
+    // until the complete replacement, including its extensions, succeeds.
+    let effects = WebEffects {}
+    let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, pe_stage.SceneOptions {
+        gpu_cloth: true
+        half_floats: sp.half_floats
+        drawn: sp.drawn
+        shown: sp.shown
+        tier: sp.tier
+        smooth: sp.smooth
+        binding: sp.binding_limit
+        notes: false
+        jitter: sp.smooth.is_temporal()
+        read: false
+    }, mut effects)?
+    effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
+    accepted = true
+    sp.effects = move effects
     sp.live.release_gpu(mut sp.keeper)
     {
         let rsl = sp.running.view_of_mut()
@@ -3229,21 +3275,6 @@ pub fn WebScenePainter.replace_scene(
         csb.release(mut sp.keeper)
     }
 
-    sp.effects.reset_scene_surfaces()
-    let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, pe_stage.SceneOptions {
-        gpu_cloth: true
-        half_floats: sp.half_floats
-        drawn: sp.drawn
-        shown: sp.shown
-        tier: sp.tier
-        smooth: sp.smooth
-        binding: sp.binding_limit
-        notes: false
-        jitter: sp.smooth.is_temporal()
-        read: false
-    }, mut sp.effects)?
-
-    sp.effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
     // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
     {
         let next_sl = next_running.view_of_mut()
@@ -3284,6 +3315,11 @@ pub fn WebScenePainter.replace_scene(
         let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
         sp.present = .Some(move pb)
     }
+
+    // All texture copies have been submitted. Retire the old image, views,
+    // bindings and extension buffers through the normal submission fences.
+    let _ = sp.keeper.release_group(old)
+    let _ = try sp.keeper.submit(pe_gpu_abi.CommandEncoder.new())
 
     let jw = std.json.Writer.new()
     jw.begin_object()

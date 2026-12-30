@@ -167,3 +167,79 @@ test "Level staging validates the committed level, stream identity and dimension
     pe_level_drop(ticket)
     assert !pe_level_matches(handle,ticket,true,960u32,540u32,1280u32,720u32)
 }
+
+// The same three-level cycle exercises both allocation groups and reuses
+// wire IDs. A new lease in a recycled slot must survive the next switch.
+priv const WEB_RETIREMENT_WORLD: str = r#"{
+  "game":{"schema":1,"id":"visits","name":"Visits","scene":"main","seed":7,
+    "tickLimit":600,"rules":"game","environment":{"waterY":-10},
+    "terrain":{"form":"flat","water":"dry"},"play":{
+      "levels":{"version":1,"initial":"a","scenes":{
+        "a":{"camera":"a_cam"},"b":{"camera":"b_cam","tags":["b"]},"c":{"camera":"c_cam","tags":["c"]}}}}},
+  "scene":{"schema":1,"scene":"main","entities":[
+    {"id":"a_cam","name":"A","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+    {"id":"b_cam","name":"B","tags":["b"],"components":{"Transform":{"translation":[2,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+    {"id":"c_cam","name":"C","tags":["c"],"components":{"Transform":{"translation":[-2,3,8]},"Camera":{"target":[0,0,0],"fov":50}}}
+  ]},"scripts":{"game":""},"assets":{}
+}"#
+
+test "web scene retirement releases outgoing leases and keeps presentation on three switches and returns" {
+    let .Ok(g) = WebGameSession.open(WEB_RETIREMENT_WORLD, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    let .Some(present) = sp.present else { assert false; return }
+    let shared = present.present_pipe.lease
+    for _ in 0u64..4u64 { assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_) }
+    let initial_bytes = sp.keeper.total()
+    let initial_count = sp.keeper.dev.leases.live_count()
+    for id in ["b", "c", "a", "b", "a"] {
+        let previous = sp.keeper.dev.current_group()
+        let old = sp.running.view_of()[0u64].painter.picture_view().lease
+        assert sp.replace_scene(g, 99i64, "", [], [], []) is .Err(_)
+        assert sp.replace_scene(g, -1i64, "?", b"?", [], []) is .Err(_)
+        assert sp.keeper.dev.current_group() == previous
+        assert sp.keeper.dev.leases.is_live(old) && sp.keeper.dev.leases.is_live(shared)
+        assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+        assert g.reset(.None, .None, .Some(id.clone())) is .Ok(_)
+        assert sp.replace_scene(g, -1i64, "", [], [], []) is .Ok(_)
+        let current = sp.keeper.dev.current_group()
+        assert current != previous && current != 0u32
+        let picture = sp.running.view_of()[0u64].painter.picture_view()
+        for _ in 0u64..4u64 { assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_) }
+        assert !sp.keeper.dev.leases.is_live(old)
+        assert sp.keeper.dev.inactive_resources(previous).is_empty()
+        assert sp.keeper.dev.leases.is_live(picture.lease) && sp.keeper.dev.leases.is_live(shared)
+        assert sp.present is .Some(blit) && blit.present_src_id == picture.id
+        if id == "a" {
+            assert sp.keeper.total() <= initial_bytes + 1_048_576u64
+            assert sp.keeper.dev.leases.live_count() <= initial_count + 8u64
+        }
+    }
+}
+
+// #if pe-ui
+test "web scene retirement keeps interface texture and readback across replacement" {
+    let .Ok(g) = WebGameSession.open(WEB_RETIREMENT_WORLD, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert ui.load_css("screen{padding:4px}box{width:80px;height:30px;background:#223344}") is .Ok(())
+    assert ui.frame(r#"{"viewport":{"size":[160,90],"pixelRatio":1,"scale":1,"locale":"en"},"timeMs":16,
+        "pieces":[{"tag":"screen","props":{"id":"hud"},"children":[{"tag":"box","props":{"id":"panel"},"children":[],"text":""}],"text":""}]}"#) is .Ok(_)
+    assert sp.execute_ui_layer(mut ui, true, true) is .Ok(_)
+    let .Some(tex) = sp.ui_layer_tex else { assert false; return }
+    let .Some(read) = sp.ui_layer_readback else { assert false; return }
+    for id in ["b", "c", "a"] {
+        assert g.reset(.None, .None, .Some(id.clone())) is .Ok(_)
+        assert sp.replace_scene(g, -1i64, "", [], [], []) is .Ok(_)
+        assert sp.execute_ui_layer(mut ui, true, true) is .Ok(_)
+        assert sp.keeper.dev.leases.is_live(tex.lease)
+        assert sp.keeper.dev.leases.is_live(read.lease)
+        assert sp.ui_layer_tex is .Some(layer) && layer.lease == tex.lease
+    }
+}
+
+// #endif pe-ui
