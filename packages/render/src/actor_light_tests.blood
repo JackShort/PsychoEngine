@@ -884,6 +884,40 @@ test "compact light passes between raised sections of large skins" {
     }
 }
 
+test "covered compact movers stay present throughout a turn and follow real scale changes" {
+    let one = pe_math.Vec3.one()
+    let zero = pe_math.Vec3.zero()
+    let shear = pe_math.Mat4.identity()
+    shear.y_axis.x = -0.75f32
+    shear.z_axis.x = 0.15f32
+    shear.z_axis.y = 0.6f32
+    for h in [pe_math.vec3(0.013f32, 0.08690587f32, 0.12291032f32), pe_math.vec3(0.112f32, 0.076f32, 0.076f32), pe_math.vec3(0.0f32, 0.08f32, 0.08f32)] {
+        let b = BoxSpan { lo: h.neg(), hi: h }
+        assert !keep_covered_proxy(b.radius(), false, b, pe_math.Mat4.identity())
+        assert keep_covered_proxy(b.radius(), true, b, pe_math.Mat4.identity())
+        let small = pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.25f32))
+        assert !keep_covered_proxy(b.moved(small).radius(), true, b, small)
+        let large = pe_math.Mat4.from_scale(pe_math.Vec3.splat(2.0f32))
+        assert keep_covered_proxy(b.moved(large).radius(), false, b, large)
+        let mirror = pe_math.Mat4.from_scale(pe_math.vec3(-1.0f32, 1.0f32, -1.0f32))
+        let uneven = pe_math.Mat4.from_scale(pe_math.vec3(0.0f32, -2.0f32, 0.37f32))
+        for base in [pe_math.Mat4.identity(), mirror, uneven, shear] {
+            let cap = steady_probe_radius(b, base)
+            for i in 0u64..181u64 {
+                let q = pe_math.Quat.from_rotation_x(i.to_f32() * 0.035f32)
+                let m = pe_math.Mat4.from_scale_rotation_translation(one, q, zero).mul_mat4(base)
+                let r = b.moved(m).radius()
+                assert r <= cap + 1e-6f32
+                assert std.f32.abs(steady_probe_radius(b, m) - cap) < 1e-6f32
+                assert keep_covered_proxy(r, true, b, m) == (cap >= 0.159999f32)
+                assert keep_covered_proxy(r, false, b, m) == (r >= 0.16f32)
+            }
+        }
+    }
+    let tiny = BoxSpan { lo: zero, hi: pe_math.Vec3.splat(0.06f32) }
+    assert !keep_covered_proxy(tiny.radius(), true, tiny, pe_math.Mat4.identity())
+}
+
 test "compact probe cells preserve open space on broad scenery and respect the global budget" {
     let g = art.VisualStream.new()
     let piece = lit_triangle(mut g, 0.0f32, 3.0f32, 4.0f32, 0u16)
