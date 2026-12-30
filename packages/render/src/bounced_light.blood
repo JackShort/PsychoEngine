@@ -396,6 +396,18 @@ priv fn BouncedLight.lit_volumes(mut t: BouncedLight, lamps: [art.RadianceLight]
 @inline
 priv fn box_span(b: art.BoxProxy) -> BoxSpan { BoxSpan { lo: xyz_of(b.min), hi: xyz_of(b.max) } }
 
+/// Diffuse rays already skip small, dark movers near the probe. Restarting
+/// the history whenever a tiny one appears or vanishes would replace much
+/// of the surrounding light with a few new rays even for a stationary view.
+/// Keep the proxy for nearer shadows, reflections and normal grid visits.
+@inline
+priv fn quiet_probe_mover(b: art.BoxProxy) -> bool {
+    if (std.f32.to_bits(b.albedo[2]) & 0x8000_0000u32) == 0u32 { return false }
+    if b.max[3] != 0.0f32 && b.max[3] != -1.0f32 { return false }
+    let span = xyz_of(b.max).sub(xyz_of(b.min))
+    span.length_squared() < 0.1225f32
+}
+
 /// Whether two boxes may be the same one at another place.
 @inline
 priv fn same_owner(a: art.BoxProxy, b: art.BoxProxy) -> bool { a.min[3u64] == b.min[3u64] && a.albedo == b.albedo }
@@ -430,7 +442,18 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
     }
     let replaced = Vec.new<art.BoxProxy>()
     if old != now { boxes_came_or_went(mut replaced, t.seen.view_of()[head..old - tail], raw[head..now - tail]) }
-    for b in replaced { moves.boxes.push(box_span(b)) }
+    let arrivals = 0u64
+    let prior_owner = 0.0f32
+    for b in replaced {
+        if quiet_probe_mover(b) { continue }
+        moves.boxes.push(box_span(b))
+        // A single articulated object can occupy hundreds of consecutive
+        // rows. Wake its whole footprint, but don't discard the light of
+        // an entire level just because one such object was re-indexed.
+        let owner = b.min[3]
+        if owner == 0.0f32 || owner != prior_owner { arrivals += 1u64 }
+        prior_owner = owner
+    }
     let stopped = Vec.new<u32>()
     let (steps, moved) = (moves.steps.view_of(), moves.moved.view_of())
     t.going.step(mut stopped, steps, |k: u32| -> Option<u32> {
@@ -441,9 +464,12 @@ priv fn BouncedLight.wake(mut t: BouncedLight, f: FrameBlock, terrain: world.Ter
     // A short move already woke both ends. When its box finally rests,
     // keep that history while taking one last look. Restarting it as a
     // new arrival gives a handful of rays too much weight on a still floor.
-    for i in stopped { moves.passing.push(box_span(raw[i.to_u64()])) }
+    for i in stopped {
+        let b = raw[i.to_u64()]
+        if !quiet_probe_mover(b) { moves.passing.push(box_span(b)) }
+    }
     if !changed {
-        if replaced.len() > BOX_CROWD { t.grids.wake_all(SAMPLES_CHANGED) } else {
+        if arrivals > BOX_CROWD { t.grids.wake_all(SAMPLES_CHANGED) } else {
             let sun = f.read_row(OFF_FRAME_SUN).truncate()
             let void = terrain.form is .Void
             let floor = |x: f32, z: f32| -> f32 { if void { -3.40282347e38f32 } else { terrain.height(x, z) } }
@@ -481,6 +507,9 @@ priv fn BouncedLight.look_at(t: BouncedLight, mut out: BoxMoves, raw: [art.BoxPr
         if turns { if t.chosen.both(i) is .Some(places) { if places.0 < t.last.len() { turned = t.planes.changed(t.last[places.0], t.dynamic[places.1]) } } }
         if !(moved_apart(a.min, b.min) || moved_apart(a.max, b.max) || a.albedo != b.albedo || a.max[3u64] != b.max[3u64] || turned) { continue }
         out.moved.push(i.to_u32())
+        // Keep the last pose up to date, including the transition from
+        // a sub-cell mover into a larger or luminous object and back.
+        if quiet_probe_mover(a) && quiet_probe_mover(b) { continue }
         // Nothing is traced against a box that was left out, wherever it goes.
         if !t.chosen.any(i) { continue }
         let (was, is_at) = (box_span(a), box_span(b))
@@ -537,4 +566,71 @@ test "stopping a nearby proxy keeps its moving probe history" {
         if tick == 14u32 { assert held == SAMPLES_NEAR }
         light.grids.schedule(tick, 12u32, false, [])
     }
+}
+
+test "tiny moving effects keep indirect history through appearance motion and removal" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let cells = k.buffer(.Rest, "test", (FLOOR_WORDS_OFFSET.to_u64() + RELIEF_WORDS) * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) catch { _ => { assert false; return } }
+    let terrain = world.Terrain.default()
+    let ground = ReliefGround { water_y: -10.0f32, painted: false }
+    let light = BouncedLight.new(mut k, cells, terrain, ground, [], [], .High, 256u32, []) catch { _ => { assert false; return } }
+    let frame = FrameBlock.new()
+    let focus = pe_math.vec3(-3.05f32, 1.0f32, 9.86f32)
+    light.grids.follow(focus)
+    let _ = light.wake(frame, terrain, [], [], [], false, false, true)
+    let id = light.grids.offset(1u64) + light.grids.levels[1].slot(grid_cell(-3i32, 1i32, 8i32))
+    for i in 0u64..light.grids.samples.len() { light.grids.samples[i] = 60u8 }
+    let count = BOX_CROWD + 1u64
+    let rows = [art.RowRange { from: 0u64, to: count }]
+    let proxies = Vec.with_capacity<art.BoxProxy>(count)
+    let point = pe_math.vec3(-3.06f32, 1.00f32, 9.62f32)
+    for i in 0u64..count {
+        let offset = pe_math.vec3(0.0003f32 * i.to_f32(), 0.0f32, 0.0f32)
+        let b = art.BoxProxy.bounds(point.add(offset), point.add(offset).add(pe_math.Vec3.splat(0.071f32)),
+            pe_math.Vec3.zero(), i.to_u32() + 1u32, 0.0f32)
+        assert !quiet_probe_mover(b)
+        b.albedo[2] = probe_mover_blue(0.0f32)
+        if i % 2u64 == 0u64 { b.max[3] = -1.0f32 }
+        assert quiet_probe_mover(b)
+        proxies.push(b)
+    }
+    for tick in 0u32..4u32 {
+        if tick == 1u32 { proxies[0].min[1] += 0.04f32; proxies[0].max[1] += 0.04f32 }
+        if tick == 2u32 { proxies[0].min[1] += 1.4f32; proxies[0].max[1] += 1.4f32 }
+        if tick == 3u32 { proxies.clear() }
+        light.chosen.follow(proxies.view_of(), focus, 1000u64)
+        let moved = light.wake(frame, terrain, [], proxies.view_of(), rows, false, false, false)
+        light.chosen.keep()
+        assert !moved && light.grids.samples[id] == 60u8
+        assert light.seen.len() == proxies.len()
+        if tick < 3u32 { assert light.seen[0].min == proxies[0].min }
+    }
+    let big = art.BoxProxy.bounds(point, point.add(pe_math.Vec3.splat(0.38f32)), pe_math.Vec3.one(), 2u32, 0.0f32)
+    big.albedo[2] = probe_mover_blue(1.0f32)
+    assert !quiet_probe_mover(big)
+    let lamp = art.BoxProxy.bounds(point, point.add(pe_math.Vec3.splat(0.02f32)), pe_math.Vec3.one(), 1u32, 0.7f32)
+    lamp.albedo[2] = probe_mover_blue(1.0f32)
+    assert !quiet_probe_mover(lamp)
+    lamp.max[3] = -1.7f32
+    assert !quiet_probe_mover(lamp)
+    let _ = light.wake(frame, terrain, [], [big], [], false, false, false)
+    assert light.grids.levels[1].held(light.grids.samples[id]) == SAMPLES_NEAR
+
+    // Many moving submeshes of one owner in the replacement range should
+    // refresh their neighbours but keep untouched probes across the level.
+    let far = light.grids.offset(1u64) + light.grids.levels[1].slot(grid_cell(10i32, 1i32, 8i32))
+    for i in 0u64..light.grids.samples.len() { light.grids.samples[i] = 60u8 }
+    for i in 0u64..count {
+        let part = big
+        part.min[3] = 920.0f32
+        proxies.push(part)
+    }
+    assert light.wake(frame, terrain, [], proxies.view_of(), [], false, false, false)
+    assert light.grids.levels[1].held(light.grids.samples[id]) == SAMPLES_NEAR
+    assert light.grids.samples[far] == 60u8
+    // An actual crowd of different models still counts.
+    for i in 0u64..count { proxies[i].min[3] = i.to_f32() + 1.0f32 }
+    proxies.push(big)
+    assert light.wake(frame, terrain, [], proxies.view_of(), [], false, false, false)
+    assert light.grids.levels[1].held(light.grids.samples[far]) == SAMPLES_CHANGED
 }
