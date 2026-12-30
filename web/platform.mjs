@@ -700,6 +700,7 @@ function importRecording(replay){
 // Only a session launch asks the host for entropy. Keep the same draw for
 // every restart and pass the resolved numeric seed to the worker.
 let launchSeed
+let menuResets=0
 // Browser handles stay on the page. The player consumes device data and
 // returns the UI and game actions to dispatch in this same user gesture.
 function intent(kind,fields){
@@ -737,7 +738,12 @@ function command(c,list){
       if(next.phase)change(next.phase)
       break
     }
-    case 'menu':leaveSave();send('reset',{id:'menu',seed:game.seed,seat:0,level:d.level});progress.start();break
+    case 'menu':
+      leaveSave()
+      send('reset',{id:'menu',seed:game.seed,seat:0,level:d.level})
+      menuResets++
+      progress.start()
+      break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
     case 'speed':speed=intent('speed',{rate:Number(d.rate)}).speed;break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
@@ -1023,6 +1029,7 @@ function feedbackReceived(packet,list){
    cursorSync()
 }
 function receive({data:d}){
+ if(d.id==='menu'&&(d.type==='reset'||d.type==='invalid')&&menuResets)menuResets--
  switch(d.type){
    case 'world':{
       restoreDisplay(d.presentation?.startup)
@@ -1234,7 +1241,9 @@ function step(time,eyes,after=false){
    if(!eyes&&time<=previous)return 0
  }
  if(!ready||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
- if(busy){busyCallbacks++;return 0}
+ // The worker serializes a menu reset before the next frame. Wait for
+ // its camera list and acknowledgement before taking any queued input.
+ if(busy||menuResets){busyCallbacks++;return 0}
  // The game stands still while a save opens.
  const state=deviceState({time,previous,speed,hz:cadence.selected,eyes:!!eyes,count:eyes?.meta?.inputs?.count})
  const {active,ms,panel:diegeticOn,loading,openingCamera:menu}=state
