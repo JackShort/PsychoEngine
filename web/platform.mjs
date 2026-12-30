@@ -72,6 +72,15 @@ let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],lates
 // The input rules and the devices that feed them, from the first message on.
 let rules,input,pads,haptics
 const xrInput=new XrInput(),levelMetrics=[]
+// Camera names belong to the resident level. Resolve both lenses again
+// whenever it changes, including a restart that returns to the menu.
+function refreshCameras(followDefault){
+  const chosen=intent('lifecycle',{mode:'cameras',opening:presentation.openingCamera,
+    camera:presentation.camera,names:Object.keys(cameras)})
+  menuCamera=cameras[chosen.opening]
+  baseCamera=cameras[chosen.camera]
+  if(followDefault)camera=baseCamera
+}
 function openDevices(){
   input=new ActionQueue((source,binding,down,value)=>{
     device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
@@ -684,7 +693,7 @@ function command(c,list){
       rules.clearMenu();resetInput();events.length=0
       camera=action.camera?cameras[action.camera]:baseCamera
       speed=action.speed;nextId=action.nextId
-      send('reset',{id:'start',seed:action.seed,seat:action.seat})
+      send('reset',{id:'start',seed:action.seed,seat:action.seat,level:d.level})
       progress.start();break
     }
     case 'pause':case 'resume':{
@@ -692,7 +701,7 @@ function command(c,list){
       if(next.phase)change(next.phase)
       break
     }
-    case 'menu':leaveSave();send('reset',{id:'menu',seed:game.seed,seat:0});progress.start();break
+    case 'menu':leaveSave();send('reset',{id:'menu',seed:game.seed,seat:0,level:d.level});progress.start();break
     case 'quit':sample(errors,'Quit is not available in a browser',24);break
     case 'speed':speed=intent('speed',{rate:Number(d.rate)}).speed;break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
@@ -989,10 +998,7 @@ function receive({data:d}){
         catch{bindingState={mode:'default',error:'Saved controls could not be read'}}
       }
       for(const {id,components:c} of d.landmarks)if(c.Camera)cameras[id]={eye:c.Transform.translation,...c.Camera}
-      const chosen=intent('lifecycle',{mode:'cameras',opening:presentation.openingCamera,
-        camera:presentation.camera,names:Object.keys(cameras)})
-      menuCamera=cameras[chosen.opening]
-      camera=baseCamera=cameras[chosen.camera]
+      refreshCameras(true)
       saves=new Saves(game.id,build,d.simulation)
       states=new States(saves)
       progress=new Keeper(new Progress(game.id,build),document=>send('progress',{document}))
@@ -1036,8 +1042,7 @@ function receive({data:d}){
    case 'levelCameras':{
       const followDefault=!camera||camera===baseCamera
       cameras=Object.fromEntries(d.cameras.map(({id,...lens})=>[id,lens]))
-      baseCamera=cameras[presentation.camera]
-      if(followDefault)camera=baseCamera
+      refreshCameras(followDefault)
       cut=true
       break
    }
@@ -1094,6 +1099,7 @@ function receive({data:d}){
       break
    }
    case 'invalid':case 'rejected':{
+      if(d.id==='start'||d.id==='menu')progress.failed()
       const failure=savePlan('failure',{id:d.id,reason:d.reason,external:loads.now?.external})
       if(failure.report){sample(errors,d.reason);break}
       const load=loads.end(d.request)
@@ -1211,7 +1217,7 @@ function step(time,eyes,after=false){
  const shading=compiled.shading
  const model={phase,input:state.showBindings?{...controls,...bindingState}:undefined,title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),controller:pads?.controller??null,display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',...saveView,otherSaves,persistence,opening:loads.model(),progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),controller:pads?.controller??null,display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',...saveView,otherSaves,persistence,opening:loads.model(),progress:progress?.model(phase==='replay')??{mode:'none'},touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view

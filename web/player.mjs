@@ -8031,11 +8031,14 @@ export class Game {
     throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Game copy failed'))
   }
 
-  reset(seed, seat) {
+  reset(seed, seat, level) {
     const e = this._wasm()
     const hasSeed = Number.isInteger(seed) ? 1 : 0
     const hasSeat = Number.isInteger(seat) ? 1 : 0
-    const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
+    if (level !== undefined && (typeof level !== 'string' || !level)) throw new Error('Expected a level id')
+    const ok = level === undefined
+      ? Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
+      : withU8(e, level, (ptr, len) => Number(guardWasmCall(() => e.pe_game_reset_level(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0, ptr, len))))
     if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
     this._saveHint = 8192
     this._installNavigation()
@@ -9028,6 +9031,7 @@ export class ProgressBook extends JournalBridge {
   begin() { return this.call('begin') }
   store(write) { return this.call('store', '', write) }
   status() { return this.call('status') }
+  presentation() { return this.call('presentation') }
   offered() { return Number(this.call('offered')) }
 }
 

@@ -1,5 +1,35 @@
 namespace pe_player_web
 
+test "web level launch preserves the previous run on invalid selection and accepts a later retry" {
+    let source = r#"{
+      "game":{"schema":1,"id":"launch","name":"Launch","scene":"main","seed":7,
+        "tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{
+        "levels":{"version":1,"initial":"a","shared":["common"],
+          "scenes":{"a":{},"b":{"tags":["other"],"camera":"b_cam"}}}}},
+      "scene":{"schema":1,"scene":"main","entities":[
+        {"id":"a_cam","name":"A","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"common","name":"Common","components":{}},
+        {"id":"b_cam","name":"B","tags":["other"],"components":{"Transform":{"translation":[0,2,9]},"Camera":{"target":[0,0,0],"fov":60}}}
+      ]},"scripts":{"game":""},"assets":{}
+    }"#
+    let .Ok(g) = WebGameSession.open(source, []) else { assert false; return }
+    let before = g.level_status_json()
+    assert before.contains(r#""id":"a""#)
+    assert g.reset(.Some(11u32), .Some(1u8), .Some("b")) == .Err("invalid seat")
+    assert g.reset(.Some(11u32), .Some(0u8), .Some("missing")) is .Err(_)
+    assert g.level_status_json() == before && g.run.state.seed == 7u32
+    assert g.reset(.Some(11u32), .Some(0u8), .Some("b")) is .Ok(_)
+    assert g.level_status_json().contains(r#""id":"b""#)
+    assert g.run.state.seed == 11u32
+    assert g.reset(.None, .None) is .Ok(_)
+    assert g.level_status_json().contains(r#""id":"b""#)
+    let .Ok(next) = g.clone_copy() else { assert false; return }
+    assert next.reset(.None, .None) is .Ok(_)
+    assert next.level_status_json().contains(r#""id":"b""#)
+    assert g.reset(.None, .None, .Some("a")) is .Ok(_)
+    assert g.level_status_json().contains(r#""id":"a""#)
+}
+
 priv const LEVEL_STAGE_WORLD: str = """
 {
   "game":{"schema":1,"id":"staging","name":"Staging","scene":"main","seed":4,

@@ -2002,7 +2002,7 @@ async function handle(data) {
       if(typeof videoSurfaces!=='undefined')videoSurfaces?.dispose()
       if(typeof lastAcousticsJson!=='undefined')lastAcousticsJson=''
       saveOpening.leave() // Or its run would take the place of the new one.
-      try{await navigate(next=>next.reset(data.seed,data.seat));if(typeof initEnhancedInput==='function')initEnhancedInput();return send('reset',{id})}
+      try{await navigate(next=>next.reset(data.seed,data.seat,data.level));if(typeof initEnhancedInput==='function')initEnhancedInput();return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
     case 'progress':
       try{g.offerProgress(JSON.stringify(data.document))}
