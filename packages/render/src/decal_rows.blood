@@ -122,7 +122,34 @@ pub struct DrawnBearer {
 
 /// Centre and half extents across the ground of a box, for one that shows.
 @derive(Copy)
-priv struct Footprint { at: pe_math.Vec4, shown: bool, fine: bool = false, target: u32 = 0u32 }
+priv struct Footprint {
+    at: pe_math.Vec4, shown: bool, fine: bool = false, target: u32 = 0u32
+    /// Excluded bins of a compact pre-skinning projector. Zero keeps all.
+    outside: u32 = 0u32
+}
+
+/// A bit is set only when the whole bin lies outside the projection, even
+/// allowing for transform and dot-product roundoff. The end bins cover
+/// every position beyond the grid in either direction.
+priv fn outside_bins(center: f32, radius: f32, scale: f32, bias: f32, last: u32) -> u32 {
+    let lo = std.f32.floor((center - radius - 0.02f32) * scale + bias)
+    let hi = std.f32.floor((center + radius + 0.02f32) * scale + bias)
+    let a = pe_math.f32_clamp(lo, 0.0f32, last.to_f32()).to_u32()
+    let b = pe_math.f32_clamp(hi, 0.0f32, last.to_f32()).to_u32()
+    ((1u32 << a) - 1u32) | ((2u32 << last) - (2u32 << b))
+}
+
+/// The spare twenty assignment bits hold six x, eight y and six z bins
+/// in the original mesh space. Their scale only affects selectivity. Never
+/// take a skinned footprint or bone transform as a bound on that space.
+priv fn outside_local(m: pe_math.Mat4) -> u32 {
+    let center = m.w_axis.truncate()
+    let radius = m.x_axis.truncate().abs().add(m.y_axis.truncate().abs()).add(m.z_axis.truncate().abs())
+    let x = outside_bins(center.x, radius.x, 8.0f32, 3.0f32, 5u32)
+    let y = outside_bins(center.y, radius.y, 4.0f32, 0.5f32, 7u32)
+    let z = outside_bins(center.z, radius.z, 16.0f32, 3.0f32, 5u32)
+    (x << 12u32) | (y << 18u32) | (z << 26u32)
+}
 
 priv fn footprint(m: pe_math.Mat4) -> pe_math.Vec4 {
     pe_math.vec4(
@@ -298,6 +325,11 @@ priv fn PaintColumns.build(mut c: PaintColumns, focus: [f32; 2], prints: Vec<Foo
 /// header]. The ordinary headers still point to sorted decal indices. A
 /// possible target match, including a hash collision, uses the full list.
 priv const FILTERED_COLUMN: u32 = 0x8000_0000u32
+/// A filtered cell with bit 30 set holds a base receiver, the world header
+/// and eight headers for consecutive receiver tags. Empty slots use the
+/// world list. The 17-bit pool offset still fits below both flags.
+priv const RECEIVER_COLUMN: u32 = 0x4000_0000u32
+priv const COLUMN_ADDRESS: u32 = 0x3fff_ffffu32
 
 /// Fold adjacent groups of 32 actor tags. Match all four decal shaders.
 priv fn recipient_bit(tag: u32) -> u32 { 1u32 << ((tag + (tag >> 5u32)) & 31u32) }
@@ -328,6 +360,10 @@ priv fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
             let tags = 0u32
             let attached = 0u64
             let compact = 0u64
+            let low = 0x0100_0000u32
+            let high = 0u32
+            let owners = [0u32; 8]
+            let distinct = 0u64
             for k in first..first + count {
                 let p = prints[c.words[k].of.to_u64()]
                 if p.at.z <= 1.0f32 && p.at.w <= 1.0f32 { compact += 1u64 }
@@ -335,6 +371,11 @@ priv fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
                 if p.target != 0u32 {
                     tags |= recipient_bit(p.target)
                     attached += 1u64
+                    let bin = (p.target & 7u32).to_u64()
+                    if owners[bin] == 0u32 { distinct += 1u64 }
+                    owners[bin] += 1u32
+                    low = std.num.min(low, p.target)
+                    high = std.num.max(high, p.target)
                 } else if p.fine {
                     // Include both sides of a seam and room for f32 projection error.
                     let a = p.at
@@ -393,6 +434,16 @@ priv fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
                     for i in span[0]..span[1] + 1u64 { sizes[j * 8u64 + i] += 1u32 }
                 }
             }
+            // During a close-up a whole screen may see only one of several
+            // marked actors. Separate their rows only when the complete
+            // parent fits, otherwise retain the ordinary two-list encoding.
+            if filter && attached >= 64u64 && distinct >= 2u64 && high - low < 8u32 {
+                let total = 640u64 + used + distinct * (used - 64u64 * attached)
+                if total <= room {
+                    c.receiver_lists(prints, spans.view_of(), first, z * 8u64 * ACROSS + x * 8u64, sizes, low, owners, attached, total)
+                    continue
+                }
+            }
             let next = [0u64; 64]
             let world = [0u64; 64]
             let start = c.finer.len()
@@ -433,6 +484,67 @@ priv fn PaintColumns.refine(mut c: PaintColumns, prints: [Footprint]) {
                             world[slot] += 1u64
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Preserve every world and target overlap in original order. Local marks
+/// stay in all 64 children of the parent regardless of the current pose.
+priv fn PaintColumns.receiver_lists(
+    mut c: PaintColumns, prints: [Footprint], spans: [[u64; 4]], first: u64, origin: u64,
+    sizes: [u32; 64], low: u32, owners: [u32; 8], attached: u64, total: u64,
+) {
+    // One cursor for the world and eight for possible receivers per cell.
+    let next = [0u32; 576]
+    let start = c.finer.len()
+    c.finer.reserve(total)
+    for _ in 0u64..total { c.finer.push(CellWord { of: 0u32 }) }
+    for slot in 0u64..64u64 {
+        let at = origin + (slot / 8u64) * ACROSS + slot % 8u64
+        let n = sizes[slot]
+        let world = n - attached.to_u32()
+        c.finer[at].of = FILTERED_COLUMN | RECEIVER_COLUMN | (start.to_u32() << LENGTH_BITS) | n
+        c.finer[start].of = low
+        let free = ((start + 10u64).to_u32() << LENGTH_BITS) | world
+        c.finer[start + 1u64].of = free
+        next[slot * 9u64] = (start + 10u64).to_u32()
+        let table = start + 2u64
+        start += 10u64 + world.to_u64()
+        for i in 0u64..8u64 {
+            let personal = owners[(low.to_u64() + i) % 8u64]
+            if personal == 0u32 {
+                c.finer[table + i].of = free
+                continue
+            }
+            let count = world + personal
+            c.finer[table + i].of = (start.to_u32() << LENGTH_BITS) | count
+            next[slot * 9u64 + i + 1u64] = start.to_u32()
+            start += count.to_u64()
+        }
+    }
+    for k in 0u64..spans.len() {
+        let id = c.words[first + k].of
+        let target = prints[id.to_u64()].target
+        if target != 0u32 {
+            let offset = 1u64 + (target - low).to_u64()
+            let packed = id | prints[id.to_u64()].outside
+            for slot in 0u64..64u64 {
+                let cursor = slot * 9u64 + offset
+                c.finer[next[cursor].to_u64()].of = packed
+                next[cursor] += 1u32
+            }
+            continue
+        }
+        let span = spans[k]
+        for j in span[2]..span[3] + 1u64 {
+            for i in span[0]..span[1] + 1u64 {
+                let base = 9u64 * (8u64 * j + i)
+                for cursor in base..base + 9u64 {
+                    if next[cursor] == 0u32 { continue }
+                    c.finer[next[cursor].to_u64()].of = id
+                    next[cursor] += 1u32
                 }
             }
         }
@@ -692,7 +804,7 @@ priv fn alike_rows(a: Vec<pe_math.Vec4>, b: Vec<pe_math.Vec4>) -> bool {
 priv fn alike_prints(a: Vec<Footprint>, b: Vec<Footprint>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0u64..a.len() {
-        if a[i].shown != b[i].shown || a[i].fine != b[i].fine || a[i].target != b[i].target { return false }
+        if a[i].shown != b[i].shown || a[i].fine != b[i].fine || a[i].target != b[i].target || a[i].outside != b[i].outside { return false }
         let (p, q) = (a[i].at, b[i].at)
         if a[i].shown && (p.x != q.x || p.y != q.y || p.z != q.z || p.w != q.w) { return false }
     }
@@ -760,6 +872,15 @@ pub fn GroundDecals.update(
         let shown = enabled && b.opacity > 0.0f32 && all_finite(inverse) && all_finite(b.found)
         let shape = pack_decal_shape_word(d.paint.disc, d.local_space, b.tag, d.paint.one_sided, d.paint.pooled)
         g.pack(d.paint, b, shown, shape, inverse, maps)
+        if shown && d.local_space && b.tag != 0u32 && d.translation.abs().max_element() <= 8.0f32 {
+            let size = d.size.abs()
+            let lo = pe_math.f32_min(size.x, pe_math.f32_min(size.y, size.z))
+            let hi = size.max_element()
+            if lo >= 0.008f32 && hi <= 2.0f32 && hi <= lo * 32.0f32 {
+                let at = g.new_prints.len() - 1u64
+                g.new_prints[at].outside = outside_local(local)
+            }
+        }
         // Only compact rigid world projectors use their footprint to reject
         // a fragment. Leave attached, extreme and ill-conditioned marks alone.
         if shown && d.bearer is .None && !d.local_space && d.translation.abs().max_element() <= 2048.0f32 {
@@ -885,7 +1006,7 @@ pub fn GroundDecals.report_json(g: GroundDecals, enabled: bool) -> str {
             largest = std.num.max(largest, count)
             listed += count.to_u64()
             let free = if (header & FILTERED_COLUMN) != 0u32 {
-                g.columns.finer[((header & 0x7fff_ffffu32) >> LENGTH_BITS).to_u64() + 1u64].of & LIST_LIMIT
+                g.columns.finer[((header & COLUMN_ADDRESS) >> LENGTH_BITS).to_u64() + 1u64].of & LIST_LIMIT
             } else { count }
             world_max = std.num.max(world_max, free)
             world_total += free.to_u64()

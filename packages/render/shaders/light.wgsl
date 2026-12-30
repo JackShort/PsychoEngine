@@ -263,7 +263,7 @@ fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
 // follows the receiver's own plane so a wide disk does not shade a slope.
 // `n` is the normal of that plane. The relief of a texture would tilt the
 // disk of every pixel its own way and break the soft edge into streaks.
-fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
+fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f,moving:bool)->f32{
    var slope=vec2f(0.);
    {
       let clip=sun_clip(i);
@@ -289,15 +289,31 @@ fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let bias=(.5*metres+.02)/span;
    let start=vec2f(cos(spin),sin(spin));
    let seen=soft_share(f.soft.y,p);
-   let search=soft_taps(f.cascade.y,seen);
+   // Temporal history trails a fast receiver crossing fine shadows.
+   // Spend more taps in this frame, only inside the detail cascade.
+   // Probe updates and backlighting bypass the filtered lookup.
+   let refine=moving&&i==SUN_DETAIL;
+   let search=soft_taps(select(f.cascade.y,max(64u,f.cascade.y),refine),seen);
    var near=0.;var found=0.;
    var turn=start;
    let per_search=1./f32(search);
-   for(var k=0u;k<search;k++){
-      let o=turn*(disk_reach(k,per_search)*reach);
+   for(var k=0u;k<search;k+=4u){
+      let o0=turn*(disk_reach(k,per_search)*reach);
       turn=golden_turn(turn);
-      let d=sun_depth(i,uv+o);
-      if d<z+clamp(dot(slope,o),-limit,limit)-bias{near+=d;found+=1.;}
+      let o1=turn*(disk_reach(k+1u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_search)*reach);
+      turn=golden_turn(turn);
+      let d0=sun_depth(i,uv+o0);
+      let d1=sun_depth(i,uv+o1);
+      let d2=sun_depth(i,uv+o2);
+      let d3=sun_depth(i,uv+o3);
+      if d0<z+clamp(dot(slope,o0),-limit,limit)-bias{near+=d0;found+=1.;}
+      if k+1u<search&&d1<z+clamp(dot(slope,o1),-limit,limit)-bias{near+=d1;found+=1.;}
+      if k+2u<search&&d2<z+clamp(dot(slope,o2),-limit,limit)-bias{near+=d2;found+=1.;}
+      if k+3u<search&&d3<z+clamp(dot(slope,o3),-limit,limit)-bias{near+=d3;found+=1.;}
    }
    // The search passes over blockers within its own bias, and a small one can
    // stand between its taps. A small fixed filter settles both. Without it the
@@ -310,12 +326,25 @@ fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
    var lit=0.;
    turn=start;
-   let taps=soft_taps(f.cascade.z,seen);
+   let taps=soft_taps(select(f.cascade.z,max(96u,f.cascade.z),refine),seen);
    let per_tap=1./f32(taps);
-   for(var k=0u;k<taps;k++){
-      let o=turn*(disk_reach(k,per_tap)*radius);
+   for(var k=0u;k<taps;k+=4u){
+      let o0=turn*(disk_reach(k,per_tap)*radius);
       turn=golden_turn(turn);
-      lit+=sun_compare(i,uv+o,z+clamp(dot(slope,o),-limit,limit));
+      let o1=turn*(disk_reach(k+1u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let d0=sun_compare(i,uv+o0,z+clamp(dot(slope,o0),-limit,limit));
+      let d1=sun_compare(i,uv+o1,z+clamp(dot(slope,o1),-limit,limit));
+      let d2=sun_compare(i,uv+o2,z+clamp(dot(slope,o2),-limit,limit));
+      let d3=sun_compare(i,uv+o3,z+clamp(dot(slope,o3),-limit,limit));
+      lit+=d0;
+      if k+1u<taps{lit+=d1;}
+      if k+2u<taps{lit+=d2;}
+      if k+3u<taps{lit+=d3;}
    }
    return lit*per_tap;
 }
@@ -339,7 +368,7 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
 }
 // `wide` asks for the filtered lookup: a disk of taps, or four. One alone shows
 // the texels of the map as steps along an edge. Probe updates pass false.
-fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
    let soft=wide&&f.cascade.z>0u;
    if i<2u&&!soft{
       return sun_pair_sample(i,p,n,f.sun.xyz,wide,sun_clip(i),f.cascade_pitch[i]);
@@ -350,7 +379,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    let coord=sun_clip(i)*vec4f(q,1.);
    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
-   if soft{return sun_soft(i,p,uv,coord.z,plane,px);}
+   if soft{return sun_soft(i,p,uv,coord.z,plane,px,moving);}
    if !wide{return sun_compare(i,uv,coord.z);}
    return sun_four(i,uv,coord.z);
 }
@@ -377,6 +406,9 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px)
 // The same for a surface whose normal `n` holds a relief that its own plane,
 // with the normal `plane`, does not have.
 fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+   return surface_umbra(p,n,plane,wide,px,false);
+}
+fn surface_umbra(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
    /*OE_VSM_UMBRA*/
    let count=f.cascade.x;
    var lit=0.;var share=1.;
@@ -392,7 +424,7 @@ fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
             if edge<.985||i+1u==count{break;}
          }
       }
-      let a=sun_cascade(i,p,n,plane,wide,px);
+      let a=sun_cascade(i,p,n,plane,wide,px,moving);
       if edge<=.88||stage==2u{lit+=share*a;break;}
       let fade=smoothstep(.88,.985,edge);
       // The last sphere fades to open sun. The pair alone ends at its square.

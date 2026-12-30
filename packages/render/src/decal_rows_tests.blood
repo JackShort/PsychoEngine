@@ -501,7 +501,7 @@ test "runtime projections follow reused serials and fresh moving attachments (ER
 }
 
 /// Repeat the shader's level selection on the actual frame words.
-priv fn near_candidates(g: GroundDecals, f: FrameBlock, p: pe_math.Vec3, receiver: u32 = 123u32) -> Vec<u64> {
+priv fn near_candidates(g: GroundDecals, f: FrameBlock, p: pe_math.Vec3, receiver: u32 = 123u32, local: Option<pe_math.Vec3> = .None) -> Vec<u64> {
     let levels = f.read_word(OFF_FRAME_DECAL).to_u64()
     let words = if levels == 3u64 { g.columns.finer.view_of() } else { g.columns.words.view_of() }
     for level in 0u64..levels {
@@ -510,15 +510,138 @@ priv fn near_candidates(g: GroundDecals, f: FrameBlock, p: pe_math.Vec3, receive
         let index = level * COLUMNS + column_at(p.z, a.y, a.z, a.w) * ACROSS + column_at(p.x, a.x, a.z, a.w)
         let word = words[index].of
         if (word & 0x8000_0000u32) != 0u32 {
-            let at = ((word & 0x7fff_ffffu32) >> LENGTH_BITS).to_u64()
-            let flag = 1u32 << ((receiver + (receiver >> 5u32)) & 31u32)
-            let possible = receiver != 0u32 && (words[at].of & flag) != 0u32
-            word = words[at + (if possible { 2u64 } else { 1u64 })].of
+            let at = ((word & COLUMN_ADDRESS) >> LENGTH_BITS).to_u64()
+            if (word & RECEIVER_COLUMN) != 0u32 {
+                let low = words[at].of
+                let index = if receiver >= low && receiver < low + 8u32 { 2u64 + (receiver - low).to_u64() } else { 1u64 }
+                word = words[at + index].of
+            } else {
+                let flag = 1u32 << ((receiver + (receiver >> 5u32)) & 31u32)
+                let possible = receiver != 0u32 && (words[at].of & flag) != 0u32
+                word = words[at + (if possible { 2u64 } else { 1u64 })].of
+            }
         }
         let first = (word >> LENGTH_BITS).to_u64()
-        return [words[i].of.to_u64() for i in first..first + (word & LIST_LIMIT).to_u64()]
+        let bits = 0u32
+        if local is .Some(v) {
+            let x = pe_math.f32_clamp(v.x * 8.0f32 + 3.0f32, 0.0f32, 5.0f32).to_u32()
+            let y = pe_math.f32_clamp(v.y * 4.0f32 + 0.5f32, 0.0f32, 7.0f32).to_u32()
+            let z = pe_math.f32_clamp(v.z * 16.0f32 + 3.0f32, 0.0f32, 5.0f32).to_u32()
+            bits = (1u32 << (12u32 + x)) | (1u32 << (18u32 + y)) | (1u32 << (26u32 + z))
+        }
+        return [(words[i].of & LIST_LIMIT).to_u64() for i in first..first + (word & LIST_LIMIT).to_u64() if (words[i].of & bits) == 0u32]
     }
     []
+}
+
+test "packed writer leaves a thousand unmarked actors dormant and in scene order" {
+    let actors = [DecalBearer { tag: i + 2000u32 } for i in 0u32..1000u32]
+    let g = GroundDecals.new(false)
+    let f = FrameBlock.new()
+    assert g.update(true, true, [0.0f32; 2], [], [], actors, 0.0f32)
+    let before = std.perf.heap_allocs()
+    for i in 1u64..16u64 {
+        assert !g.update(true, true, [0.0f32; 2], [], [], actors, i.to_f32())
+        g.enter(mut f)
+        assert f.read_word(OFF_FRAME_DECAL) == 2u32 && f.read_word(OFF_FRAME_DECAL + 12u64) == 0u32
+        assert g.columns.finer.is_empty() && g.columns.words.len() == ALL_COLUMNS
+        assert g.prints.is_empty() && g.rows.is_empty() && g.projections.is_empty() && g.order.is_empty()
+    }
+    assert std.perf.heap_allocs() == before
+    for i in 0u64..actors.len() { assert actors[i].tag == i.to_u32() + 2000u32 }
+}
+
+test "packed writer tests local marks in the undeformed mesh at every bin seam" {
+    let g = GroundDecals.new(false)
+    let f = FrameBlock.new()
+    let marks = Vec.new<GameDecal>()
+    let actors = [DecalBearer { drawn: .Some(DrawnBearer { tag, mesh_world: standing(2.0f32, -3.0f32, 2.0f32) }) } for tag in [2017u32, 2018u32]]
+    let seed = 0x84103a72u32
+    for i in 0u32..224u32 {
+        let m = mark_at(i, 2.0f32, 2.0f32, 0.18f32)
+        if i % 5u32 != 0u32 {
+            m.bearer = .Some(i % 2u32)
+            m.local_space = true
+            m.target_only = true
+            m.translation = pe_math.vec3(
+                drawn_between(mut seed, -0.48f32, 0.48f32), drawn_between(mut seed, 0.0f32, 1.9f32),
+                drawn_between(mut seed, -0.27f32, 0.27f32)
+            )
+            m.rotation = pe_math.Quat.from_rotation_y(drawn_between(mut seed, -3.0f32, 3.0f32))
+            m.size = pe_math.vec3(0.26f32, 0.21f32, 0.112f32)
+        }
+        marks.push(m)
+    }
+    assert g.update(true, true, [0.0f32; 2], [], marks, actors, 300.0f32)
+    g.enter(mut f)
+    let world_point = pe_math.vec3(2.0f32, 0.0f32, 2.0f32)
+    let complete = near_candidates(g, f, world_point, 2017u32)
+    let reduced = false
+    for x in 0u64..7u64 {
+        for y in 0u64..9u64 {
+            for z in 0u64..7u64 {
+                let p = pe_math.vec3(
+                    (x.to_f32() - 3.0f32) * 0.125f32, (y.to_f32() - 0.5f32) * 0.25f32,
+                    (z.to_f32() - 3.0f32) * 0.0625f32
+                )
+                let short = near_candidates(g, f, world_point, 2017u32, .Some(p))
+                if short.len() * 2u64 < complete.len() { reduced = true }
+                let a = [k for k in complete if !marks[k].local_space || inside_box(g, k, p)]
+                let b = [k for k in short if !marks[k].local_space || inside_box(g, k, p)]
+                assert a == b
+            }
+        }
+    }
+    assert reduced
+}
+
+test "packed writer shortens dense receiver lists without losing world order or skinned marks" {
+    let g = GroundDecals.new(false)
+    let f = FrameBlock.new()
+    let marks = Vec.new<GameDecal>()
+    let owners = [2015u32, 2017u32, 2022u32]
+    let actors = [DecalBearer { drawn: .Some(DrawnBearer { tag, mesh_world: pe_math.Mat4.identity() }) } for tag in owners]
+    for i in 0u32..288u32 {
+        let x = 0.25f32 + ((i / 4u32) % 8u32).to_f32() * 0.5f32
+        let z = 0.25f32 + ((i / 32u32) % 8u32).to_f32() * 0.5f32
+        let m = mark_at(i, x, z, 0.19f32)
+        if i % 4u32 != 0u32 {
+            m.bearer = .Some(i % 4u32 - 1u32)
+            m.local_space = true
+            m.target_only = true
+        }
+        marks.push(m)
+    }
+    assert g.update(true, true, [0.0f32; 2], [], marks, actors, 400.0f32)
+    g.enter(mut f)
+    assert f.read_word(OFF_FRAME_DECAL) == 3u32
+    assert g.columns.finer.len() <= COLUMN_WORDS
+    for j in 0u64..8u64 {
+        for i in 0u64..8u64 {
+            let cell = (32u64 + j) * ACROSS + 32u64 + i
+            assert (g.columns.finer[cell].of & RECEIVER_COLUMN) != 0u32
+            let p = pe_math.vec3(i.to_f32() * 0.5f32 + 0.25f32, 0.0f32, j.to_f32() * 0.5f32 + 0.25f32)
+            let old = decals_at(g, p.x, p.z)
+            for receiver in [0u32, 1u32, 2014u32, 2015u32, 2016u32, 2017u32, 2022u32, 2023u32, 0x00ff_ffffu32] {
+                let expected = Vec.new<u64>()
+                for k in old {
+                    if k % 4u64 == 0u64 {
+                        if inside_box(g, k, p) { expected.push(k) }
+                    } else if owners[k % 4u64 - 1u64] == receiver { expected.push(k) }
+                }
+                assert near_candidates(g, f, p, receiver) == expected
+            }
+        }
+    }
+    // A changed recipient that no longer fits the window must drop all
+    // custom table pointers, even though none of the actors moved.
+    actors[2u64].drawn = .Some(DrawnBearer { tag: 4012u32, mesh_world: pe_math.Mat4.identity() })
+    assert g.update(true, true, [0.0f32; 2], [], marks, actors, 401.0f32)
+    g.enter(mut f)
+    let here = pe_math.vec3(0.25f32, 0.0f32, 0.25f32)
+    let old = near_candidates(g, f, here, 4012u32)
+    assert (g.columns.finer[32u64 * ACROSS + 32u64].of & RECEIVER_COLUMN) == 0u32
+    assert old.len() >= 216u64 && near_candidates(g, f, here, 0u32).len() <= 2u64
 }
 
 priv fn near_marks(broad: u32) -> Vec<GameDecal> {

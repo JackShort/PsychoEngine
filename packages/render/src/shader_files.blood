@@ -1730,10 +1730,14 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     let narrow=length(select(dx,dy,across));
     let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
     let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
-    var sum=0.;
-    for(var i=0.;i<steps;i+=1.){
-        sum+=surface_color(slot,uv+sweep*((i+.5)/steps-.5),lod).a;
-    }
+
+
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
     return sum/steps;
 }
 
@@ -1845,13 +1849,23 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
@@ -3364,14 +3378,21 @@ fn df_decals_scenery(p: vec3f, n: vec3f, mapped: vec3f, base: vec3f, rough: f32,
     let c = vec2u(clamp(floor((p.xz - g.xy + g.w) / g.z), vec2f(0.0), vec2f(f32(DF_DECAL_SIDE - 1u))));
     var cell=clusters[f.decal.y+(level*DF_DECAL_SIDE+c.y)*DF_DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DF_DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DF_DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first = f.decal.y + (cell >> DF_DECAL_COUNT_BITS);
     let cnt = extractBits(cell, 0u, DF_DECAL_COUNT_BITS);
     for (var k = 0u; k < cnt; k++) {
-        let row = f.decal.z + clusters[first + k] * DF_DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        let row=f.decal.z+(owner_word&4095u)*DF_DECAL_ROW_WORDS;
         let raw_shape = clusters[row + 16u];
         let tagged = (raw_shape & 0x80000000u) != 0u;
         let target_tag = select(0u, (raw_shape >> 2u) & 0x00ffffffu, tagged);
@@ -9473,7 +9494,7 @@ fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
 
 
 
-fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
+fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f,moving:bool)->f32{
    var slope=vec2f(0.);
    {
       let clip=sun_clip(i);
@@ -9499,15 +9520,31 @@ fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let bias=(.5*metres+.02)/span;
    let start=vec2f(cos(spin),sin(spin));
    let seen=soft_share(f.soft.y,p);
-   let search=soft_taps(f.cascade.y,seen);
+
+
+
+   let refine=moving&&i==SUN_DETAIL;
+   let search=soft_taps(select(f.cascade.y,max(64u,f.cascade.y),refine),seen);
    var near=0.;var found=0.;
    var turn=start;
    let per_search=1./f32(search);
-   for(var k=0u;k<search;k++){
-      let o=turn*(disk_reach(k,per_search)*reach);
+   for(var k=0u;k<search;k+=4u){
+      let o0=turn*(disk_reach(k,per_search)*reach);
       turn=golden_turn(turn);
-      let d=sun_depth(i,uv+o);
-      if d<z+clamp(dot(slope,o),-limit,limit)-bias{near+=d;found+=1.;}
+      let o1=turn*(disk_reach(k+1u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_search)*reach);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_search)*reach);
+      turn=golden_turn(turn);
+      let d0=sun_depth(i,uv+o0);
+      let d1=sun_depth(i,uv+o1);
+      let d2=sun_depth(i,uv+o2);
+      let d3=sun_depth(i,uv+o3);
+      if d0<z+clamp(dot(slope,o0),-limit,limit)-bias{near+=d0;found+=1.;}
+      if k+1u<search&&d1<z+clamp(dot(slope,o1),-limit,limit)-bias{near+=d1;found+=1.;}
+      if k+2u<search&&d2<z+clamp(dot(slope,o2),-limit,limit)-bias{near+=d2;found+=1.;}
+      if k+3u<search&&d3<z+clamp(dot(slope,o3),-limit,limit)-bias{near+=d3;found+=1.;}
    }
 
 
@@ -9520,12 +9557,25 @@ fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let radius=min(reach,clamp(gap*f.soft.x,1.15*metres,f.soft.y)/metres*texel);
    var lit=0.;
    turn=start;
-   let taps=soft_taps(f.cascade.z,seen);
+   let taps=soft_taps(select(f.cascade.z,max(96u,f.cascade.z),refine),seen);
    let per_tap=1./f32(taps);
-   for(var k=0u;k<taps;k++){
-      let o=turn*(disk_reach(k,per_tap)*radius);
+   for(var k=0u;k<taps;k+=4u){
+      let o0=turn*(disk_reach(k,per_tap)*radius);
       turn=golden_turn(turn);
-      lit+=sun_compare(i,uv+o,z+clamp(dot(slope,o),-limit,limit));
+      let o1=turn*(disk_reach(k+1u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o2=turn*(disk_reach(k+2u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let o3=turn*(disk_reach(k+3u,per_tap)*radius);
+      turn=golden_turn(turn);
+      let d0=sun_compare(i,uv+o0,z+clamp(dot(slope,o0),-limit,limit));
+      let d1=sun_compare(i,uv+o1,z+clamp(dot(slope,o1),-limit,limit));
+      let d2=sun_compare(i,uv+o2,z+clamp(dot(slope,o2),-limit,limit));
+      let d3=sun_compare(i,uv+o3,z+clamp(dot(slope,o3),-limit,limit));
+      lit+=d0;
+      if k+1u<taps{lit+=d1;}
+      if k+2u<taps{lit+=d2;}
+      if k+3u<taps{lit+=d3;}
    }
    return lit*per_tap;
 }
@@ -9549,7 +9599,7 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
 }
 
 
-fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
    let soft=wide&&f.cascade.z>0u;
    if i<2u&&!soft{
       return sun_pair_sample(i,p,n,f.sun.xyz,wide,sun_clip(i),f.cascade_pitch[i]);
@@ -9560,7 +9610,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    let coord=sun_clip(i)*vec4f(q,1.);
    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
-   if soft{return sun_soft(i,p,uv,coord.z,plane,px);}
+   if soft{return sun_soft(i,p,uv,coord.z,plane,px,moving);}
    if !wide{return sun_compare(i,uv,coord.z);}
    return sun_four(i,uv,coord.z);
 }
@@ -9587,6 +9637,9 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px)
 
 
 fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+   return surface_umbra(p,n,plane,wide,px,false);
+}
+fn surface_umbra(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f,moving:bool)->f32{
    /*OE_VSM_UMBRA*/
    let count=f.cascade.x;
    var lit=0.;var share=1.;
@@ -9602,7 +9655,7 @@ fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
             if edge<.985||i+1u==count{break;}
          }
       }
-      let a=sun_cascade(i,p,n,plane,wide,px);
+      let a=sun_cascade(i,p,n,plane,wide,px,moving);
       if edge<=.88||stage==2u{lit+=share*a;break;}
       let fade=smoothstep(.88,.985,edge);
 
@@ -10694,6 +10747,8 @@ fn varying_glow_slot(props:vec4u)->u32{
     return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
 }
 
+const RECEIVER_MOTION:u32=512u;
+
 
 fn metal_and_glow(y:f32)->u32{
     let live=y>1.5;
@@ -10758,6 +10813,10 @@ fn metal_and_glow(y:f32)->u32{
     let primary_slot=instance_primary_slot(instance);
     let glow_slot=instance_glow_slot(instance);
     o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+
+
+    let travel=rest_p-rest_old;
+    o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
     if glass_pane(instance.response.w){
@@ -10879,10 +10938,14 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     let narrow=length(select(dx,dy,across));
     let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
     let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
-    var sum=0.;
-    for(var i=0.;i<steps;i+=1.){
-        sum+=surface_color(slot,uv+sweep*((i+.5)/steps-.5),lod).a;
-    }
+
+
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
     return sum/steps;
 }
 
@@ -11737,14 +11800,24 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
 
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
@@ -12613,7 +12686,7 @@ struct LitInput{
    has_coat:bool, coat_w:f32, coat_r_base:f32, coat_f0:f32, coat_tint:vec3f,
    coat_n:vec3f, coat_var:f32, coat_is_cornea:bool,
    irid:vec4f,
-   vel:vec2f, reactive:f32,
+   vel:vec2f, reactive:f32, moving:bool,
    shadow_factor:f32, detail_axis:vec4f, detail_iris:f32,
    cavity:f32, relief:f32, skin_reach:f32,
    flow:vec3f, veil:f32, dye_w:f32, entity_odd:bool,
@@ -12783,7 +12856,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
-               let got=umbra_on(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),gn,!far,s.pos_xy);
+               let got=surface_umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),gn,!far,s.pos_xy,s.moving);
 
                if far{shades.y=got;}else{shades.x=got;}
            }
@@ -13258,7 +13331,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        has_coat, coat_w, coat_r_base, coat_f0, coat_tint,
        coat_n, coat_var, coat_is_cornea,
        irid,
-       velocity, reactive,
+       velocity, reactive, model_slot&&(v.props.y&RECEIVER_MOTION)!=0u,
        s.detail.shadow, s.detail.axis, s.detail.iris,
        s.cavity, s.relief, s.skin_reach,
        v.flow, s.veil, v.dye.w, (u32(v.data.x)&1u)==1u,
@@ -13462,7 +13535,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
        (t.flags&CGBUF_HAS_COAT)!=0u, t.coat_w, t.coat_r, .04, vec3f(1.),
        t.n, t.spec_var, false,
        vec4f(0.),
-       t.vel, t.reactive,
+       t.vel, t.reactive, false,
        1., vec4f(0.), 0.,
        1., 0., 1.,
        vec3f(0.), 1., 0., false,
@@ -14149,14 +14222,24 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,l
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     var code=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);

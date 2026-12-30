@@ -132,14 +132,24 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,l
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     var code=0u;
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);

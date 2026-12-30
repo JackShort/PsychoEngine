@@ -23,6 +23,39 @@ priv fn text_has(haystack: str, needle: str) -> bool {
     !(place(haystack, needle) is .None)
 }
 
+test "forward_perf: cutout casters retain the one to four tap footprint in both passes" {
+    // Custom and built-in shadow casters must test the same coverage.
+    for text in [WGSL_MAIN, WGSL_CUSTOM_GBUF] {
+        assert text.contains("let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);")
+        assert text.contains("let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);")
+        assert text.contains("if steps==1.{return surface_color(slot,uv,lod).a;}")
+        assert text.contains("let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;")
+        assert text.contains("let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;")
+        assert text.contains("if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}")
+        assert text.contains("if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}")
+        assert text.contains("return sum/steps;")
+    }
+}
+
+test "forward_perf: extra sun taps follow moving detail receivers only" {
+    assert WGSL_MAIN.contains("const RECEIVER_MOTION:u32=512u;")
+    assert WGSL_MAIN.contains("let travel=rest_p-rest_old;")
+    assert WGSL_MAIN.contains("dot(travel,travel)>sq(4.*f.soft.w)")
+    assert WGSL_MAIN.contains("model_slot&&(v.props.y&RECEIVER_MOTION)!=0u")
+    assert WGSL_LIGHT.contains("return surface_umbra(p,n,plane,wide,px,false);")
+    assert WGSL_LIGHT.contains("let refine=moving&&i==SUN_DETAIL;")
+    assert WGSL_LIGHT.contains("max(64u,f.cascade.y)")
+    assert WGSL_LIGHT.contains("max(96u,f.cascade.z)")
+    // The tap count after footprint adjustment need not be a multiple of four.
+    for tail in ["k+1u", "k+2u", "k+3u"] {
+        assert WGSL_LIGHT.contains("${tail}<search&&")
+        assert WGSL_LIGHT.contains("${tail}<taps{")
+    }
+    let stripped = Signals { strip_soft_shadows: true }.specialize_linked(WGSL_LIGHT)
+    assert stripped.contains("return sun_four(i,uv,z);")
+    assert !stripped.contains("let refine=moving&&i==SUN_DETAIL;")
+}
+
 test "forward_perf: Early-Z depth compare and non-discarding opaque forward shaders" {
     // 1. Standalone vertical-slice opaque pipeline uses Reverse-Z prepass (GreaterEqual, write=true)
     //    followed by hardware Early-Z opaque pass (Equal, write=false).

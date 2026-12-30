@@ -592,10 +592,14 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     let narrow=length(select(dx,dy,across));
     let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
     let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
-    var sum=0.;
-    for(var i=0.;i<steps;i+=1.){
-        sum+=surface_color(slot,uv+sweep*((i+.5)/steps-.5),lod).a;
-    }
+    // Make the independent lookups visible to the texture scheduler.
+    // Keep the same footprint, mip and order for every tap count.
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
     return sum/steps;
 }
 // The dots of tinted glass are spread evenly over each 4 by 4 texels, so that
@@ -707,13 +711,23 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);

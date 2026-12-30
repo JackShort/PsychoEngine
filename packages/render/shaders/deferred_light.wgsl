@@ -1014,14 +1014,21 @@ fn df_decals_scenery(p: vec3f, n: vec3f, mapped: vec3f, base: vec3f, rough: f32,
     let c = vec2u(clamp(floor((p.xz - g.xy + g.w) / g.z), vec2f(0.0), vec2f(f32(DF_DECAL_SIDE - 1u))));
     var cell=clusters[f.decal.y+(level*DF_DECAL_SIDE+c.y)*DF_DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DF_DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DF_DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first = f.decal.y + (cell >> DF_DECAL_COUNT_BITS);
     let cnt = extractBits(cell, 0u, DF_DECAL_COUNT_BITS);
     for (var k = 0u; k < cnt; k++) {
-        let row = f.decal.z + clusters[first + k] * DF_DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        let row=f.decal.z+(owner_word&4095u)*DF_DECAL_ROW_WORDS;
         let raw_shape = clusters[row + 16u];
         let tagged = (raw_shape & 0x80000000u) != 0u;
         let target_tag = select(0u, (raw_shape >> 2u) & 0x00ffffffu, tagged);

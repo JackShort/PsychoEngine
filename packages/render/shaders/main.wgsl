@@ -598,6 +598,8 @@ fn instance_glow_slot(instance:ModelInstance)->u32{
 fn varying_glow_slot(props:vec4u)->u32{
     return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
 }
+// The high glow slot starts at bit 16. Bit 9 is local to this varying.
+const RECEIVER_MOTION:u32=512u;
 // Metallic in the low byte. Bit 8 marks a glowing piece that is changing,
 // which the CPU stores as an offset of two: see GlowWatch in visual.rs.
 fn metal_and_glow(y:f32)->u32{
@@ -663,6 +665,10 @@ fn metal_and_glow(y:f32)->u32{
     let primary_slot=instance_primary_slot(instance);
     let glow_slot=instance_glow_slot(instance);
     o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
+    // Motion relative to the shadow map, independent of camera travel
+    // and procedural wind. Current and previous poses already include skin.
+    let travel=rest_p-rest_old;
+    o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
     if glass_pane(instance.response.w){
@@ -784,10 +790,14 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     let narrow=length(select(dx,dy,across));
     let steps=clamp(ceil(wide/max(narrow,1e-9)-.25),1.,4.);
     let lod=max(config.y,log2(max(.001,wide/steps*config.w))-.36);
-    var sum=0.;
-    for(var i=0.;i<steps;i+=1.){
-        sum+=surface_color(slot,uv+sweep*((i+.5)/steps-.5),lod).a;
-    }
+    // Make the independent lookups visible to the texture scheduler.
+    // Keep the same footprint, mip and order for every tap count.
+    if steps==1.{return surface_color(slot,uv,lod).a;}
+    let a=surface_color(slot,uv+sweep*(.5/steps-.5),lod).a;
+    let b=surface_color(slot,uv+sweep*(1.5/steps-.5),lod).a;
+    var sum=a+b;
+    if steps>2.{sum+=surface_color(slot,uv+sweep*(2.5/steps-.5),lod).a;}
+    if steps>3.{sum+=surface_color(slot,uv+sweep*(3.5/steps-.5),lod).a;}
     return sum/steps;
 }
 // The dots of tinted glass are spread evenly over each 4 by 4 texels, so that
@@ -1642,14 +1652,24 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
     var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
     if (cell&0x80000000u)!=0u{
-        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
-        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
-        cell=clusters[paint_start+select(1u,2u,possible)];
+        let paint_start=f.decal.y+((cell&0x3fffffffu)>>DECAL_COUNT_BITS);
+        let owners=clusters[paint_start];
+        if (cell&0x40000000u)!=0u{
+            let rel=frag_tag-owners;
+            cell=clusters[paint_start+select(1u,2u+(rel&7u),rel<8u)];
+        }else{
+            let possible=frag_tag!=0u&&(owners&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+            cell=clusters[paint_start+select(1u,2u,possible)];
+        }
     }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
+    let local_bin=vec3u(clamp(local_p*vec3f(8.,4.,16.)+vec3f(3.,.5,3.),vec3f(0.),vec3f(5.,7.,5.)));
+    let local_bits=(1u<<(12u+local_bin.x))|(1u<<(18u+local_bin.y))|(1u<<(26u+local_bin.z));
     // Scene order: a later decal paints over an earlier one.
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
-        let row=f.decal.z+clusters[first+k]*DECAL_ROW_WORDS;
+        let owner_word=clusters[first+k];
+        if (owner_word&local_bits)!=0u{continue;}
+        let row=f.decal.z+(owner_word&4095u)*DECAL_ROW_WORDS;
         let raw_shape=clusters[row+16u];
         let tagged=(raw_shape&0x80000000u)!=0u;
         let target_tag=select(0u,(raw_shape>>2u)&0x00ffffffu,tagged);
@@ -2518,7 +2538,7 @@ struct LitInput{
    has_coat:bool, coat_w:f32, coat_r_base:f32, coat_f0:f32, coat_tint:vec3f,
    coat_n:vec3f, coat_var:f32, coat_is_cornea:bool,
    irid:vec4f,
-   vel:vec2f, reactive:f32,
+   vel:vec2f, reactive:f32, moving:bool,
    shadow_factor:f32, detail_axis:vec4f, detail_iris:f32,
    cavity:f32, relief:f32, skin_reach:f32,
    flow:vec3f, veil:f32, dye_w:f32, entity_odd:bool,
@@ -2688,7 +2708,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            let sides=select(1u,2u,lit_behind);
            for(var side=0u;side<sides;side++){
                let far=side==1u;
-               let got=umbra_on(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),gn,!far,s.pos_xy);
+               let got=surface_umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),gn,!far,s.pos_xy,s.moving);
                // By name: on Vulkan a store to `shades[side]` got lost, and skin and hair stood in no shadow.
                if far{shades.y=got;}else{shades.x=got;}
            }
@@ -3163,7 +3183,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        has_coat, coat_w, coat_r_base, coat_f0, coat_tint,
        coat_n, coat_var, coat_is_cornea,
        irid,
-       velocity, reactive,
+       velocity, reactive, model_slot&&(v.props.y&RECEIVER_MOTION)!=0u,
        s.detail.shadow, s.detail.axis, s.detail.iris,
        s.cavity, s.relief, s.skin_reach,
        v.flow, s.veil, v.dye.w, (u32(v.data.x)&1u)==1u,
@@ -3367,7 +3387,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
        (t.flags&CGBUF_HAS_COAT)!=0u, t.coat_w, t.coat_r, .04, vec3f(1.),
        t.n, t.spec_var, false,
        vec4f(0.),
-       t.vel, t.reactive,
+       t.vel, t.reactive, false,
        1., vec4f(0.), 0.,
        1., 0., 1.,
        vec3f(0.), 1., 0., false,
