@@ -500,7 +500,22 @@ pub fn PlayerSettings.to_json(s: PlayerSettings) -> str {
 
 pub fn PlayerSettings.from_json(text: str) -> PlayerSettings {
     let s = PlayerSettings.default()
-    let parsed = std.json.Value.parse(text) catch { _ => return s }
+    s.restore(text)
+    s
+}
+
+/// What the game opens with (`presentation.display`), until its player chooses otherwise.
+fn PlayerSettings.open_with(mut s: PlayerSettings, display: std.json.Value) {
+    if !display.is_object() { return }
+    if interface.j_get_str(display, "quality") is .Some(mode) { s.quality = mode.clone() }
+    let video = interface.j_set(display, "graphics", display)
+    if interface.j_get_str(display, "resolution") == .Some("auto") { video = interface.j_set(video, "dynamicResolution", interface.j_bool(true)) }
+    s.video.restore(video)
+}
+
+/// What the player had chosen, over what is there.
+fn PlayerSettings.restore(mut s: PlayerSettings, text: str) {
+    let parsed = std.json.Value.parse(text) catch { _ => return }
     if parsed.get_view("soundOn") is .Some(.Bool { value }) { s.sound.on = value }
     if parsed.get_view("volume") is .Some(v) {
         if v.as_f64() is .Some(vol) && std.f64.is_finite(vol) { s.sound.volume = std.f64.clamp(vol, 0.0f64, 1.0f64) }
@@ -531,14 +546,13 @@ pub fn PlayerSettings.from_json(text: str) -> PlayerSettings {
     if parsed.get_view("video") is .Some(video) { s.video.restore(video) }
     if parsed.get_view("locale") is .Some(.Str { value }) { s.locale = value.clone() }
     if parsed.get_view("theme") is .Some(.Str { value }) { s.theme = value.clone() }
-    s
 }
 
-pub fn PlayerSettings.load(folder: SaveFolder, game: str) -> PlayerSettings needs { std.sys.Fs } {
-    match folder.get("game.${game}.settings-v1") {
-        .Some(text) => PlayerSettings.from_json(text)
-        .None => PlayerSettings.default()
-    }
+pub fn PlayerSettings.load(folder: SaveFolder, game: str, display: std.json.Value) -> PlayerSettings needs { std.sys.Fs } {
+    let s = PlayerSettings.default()
+    s.open_with(display)
+    if folder.get("game.${game}.settings-v1") is .Some(text) { s.restore(text) }
+    s
 }
 
 pub fn PlayerSettings.save(s: PlayerSettings, folder: SaveFolder, game: str) -> bool needs { std.sys.Fs } {
@@ -2093,7 +2107,7 @@ pub fn PlaySession.open(
     }
     let ui = PlayerUi.new(read.project)
     let folder = SaveFolder.new(data_dir)
-    let settings = PlayerSettings.load(folder, game_id)
+    let settings = PlayerSettings.load(folder, game_id, interface.j_get(desktop_presentation(root, read.project), "display"))
 
     let project_for_snap = read.project.clone_project()
     let root_is_sealed = std.sys.Fs.exists("${root}/manifest.json") catch { _ => false }

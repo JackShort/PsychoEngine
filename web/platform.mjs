@@ -18,25 +18,27 @@ function preference(key){
 }
 const shadowKey='game.renderer.shadowCacheMiB'
 const graphicsKey='game.renderer.graphics'
-const savedResolution=preference('game.renderer.resolution')
+// What the game opens with where its player has chosen nothing. A phone keeps the choice for its own kind.
+const authored=phone()?{}:JSON.parse(document.querySelector('meta[name=display]')?.content||'{}')
+const savedResolution=preference('game.renderer.resolution')??authored.resolution??null
 // Keep one raw snapshot for the worker and the page. A resize while the
 // worker starts changes the viewport, never the profile it connected with.
 const displayInputs={
   w:Math.max(64,innerWidth),h:Math.max(48,innerHeight),dpr:devicePixelRatio,
   mobile:phone(),cores:navigator.hardwareConcurrency,
   preferences:{
-    quality:preference('game.renderer.profile'),
+    quality:preference('game.renderer.profile')??authored.quality??null,
     resolution:savedResolution==='auto'?'auto':Number(savedResolution),
-    outputResolution:preference('game.renderer.outputResolution'),
-    antiAliasing:preference('game.renderer.antiAliasing'),
-    frameLimit:Number(preference('game.renderer.cadence')),
-    shadowCacheMiB:preference(shadowKey),
+    outputResolution:preference('game.renderer.outputResolution')??authored.outputResolution??null,
+    antiAliasing:preference('game.renderer.antiAliasing')??authored.antiAliasing??null,
+    frameLimit:Number(preference('game.renderer.cadence')??authored.frameLimit),
+    shadowCacheMiB:preference(shadowKey)??authored.shadowCacheMiB??null,
   }
 }
 const resolveProfile=choice=>deviceProfile(choice,phone(),innerWidth,navigator.hardwareConcurrency)
 const resolution=new Resolution()
 const cadence=new Cadence()
-const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey))
+const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey)??JSON.stringify(authored))
 let qualityChoice,profile,outputResolution,antiAliasing,shadowLimit
 let renderFeatures={},reportDisplay=false
 function restoreDisplay(){

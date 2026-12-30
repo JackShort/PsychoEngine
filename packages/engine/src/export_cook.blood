@@ -292,6 +292,34 @@ priv fn validate_ui_startup_options(v: std.json.Value) -> Result<(), EngineFault
     }
 }
 
+/// The settings that a game opens with, until its player chooses others. They have the names and values of
+/// `runtime.graphics`.
+priv fn validate_ui_display_options(v: std.json.Value) -> Result<(), EngineFault> {
+    let refused = |why: str| EngineFault.new("validation_failed", "presentation.display: ${why}")
+    let .Object { keys, values } = v else { return .Err(refused("expected an object")) }
+    let choices: Vec<str> = [one.clone() for one in DISPLAY_CHOICES]
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if values[i] is .Bool { .. } { return .Err(refused("write on or off for ${key}")) }
+        if !choices.contains(key) { return .Err(refused("${key} is not one of ${std.text.join(choices, ", ")}")) }
+    }
+    match validate_live_graphics_args(v) { .Ok(_) => .Ok(()), .Err(why) => .Err(refused(why.message)) }
+}
+
+priv const DISPLAY_CHOICES: [str; 21] = [
+    "quality", "resolution", "outputResolution", "antiAliasing", "frameLimit", "output", "shadowCacheMiB", "vsync",
+    "shadows", "reflections", "geometry", "surfaceDetail", "postProcess", "ambientOcclusion",
+    "bloom", "motionBlur", "depthOfField", "outerSunCascade", "distantCasterLod", "extendedLightGrid", "tsrSharpening",
+]
+
+/// What `presentation.display` of this project says, as text. Without one it is an empty object.
+pub fn opening_display(p: Project) -> str {
+    let .Ok(ui) = parse_json_obj(p.ui_json) else { return "{}" }
+    let .Some(look) = ui.get_view("presentation") else { return "{}" }
+    let .Some(display) = look.get_view("display") else { return "{}" }
+    if display is .Object { .. } { std.json.encode<std.json.Value>(display) } else { "{}" }
+}
+
 priv fn validate_ui_window_options(v: std.json.Value) -> Result<(), EngineFault> {
     match v {
         .Object { keys, values } => {
@@ -358,6 +386,8 @@ pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
                         let val = values[i]
                         if k == "startup" {
                             validate_ui_startup_options(val)?
+                        } else if k == "display" {
+                            validate_ui_display_options(val)?
                         } else if k == "window" {
                             validate_ui_window_options(val)?
                         } else if k == "openingCamera" || k == "camera" {
@@ -388,7 +418,7 @@ pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
                                 return .Err(EngineFault.new("validation_failed", "presentation.${k} must be an object"))
                             }
                         } else {
-                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, window and up to 256 KiB"))
+                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, display, window and up to 256 KiB"))
                         }
                     }
                 }

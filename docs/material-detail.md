@@ -88,13 +88,27 @@ The marked layers go on loading while nobody can see the window or the browser t
 
 Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
+### The settings that a game opens with
+
+A player's own choices win. Until there are any, the engine picks settings for the machine, or those that the project names:
+
+```json
+{
+  "presentation": {
+    "display": { "quality": "compact", "frameLimit": 90, "resolution": 1, "shadows": "medium", "motionBlur": "off" }
+  }
+}
+```
+
+`quality`, `resolution`, `frameLimit`, `antiAliasing`, `outputResolution`, `output`, `vsync`, `shadowCacheMiB` and all options of `runtime.graphics` take the same values as there, with `on` and `off` written as text. The browser and the desktop player know them before they open the graphics card, so the first picture already has them. A menu that sends `quality` when its player starts opens the card a second time instead, which costs seconds. Phones keep their own choice.
+
 ### The first view
 
 The browser player keeps its opening screen up until the first view is whole, so nobody watches models and textures sharpen in a menu. It draws the opening camera behind the screen all the same, because only a picture tells what is missing. The view is whole when
 
 * no model in it shows coarser than its detail limit for want of a page,
 * every texture in it has its base map (512 on Standard, 256 on Compact),
-* bounced light has come to rest. Behind the screen it takes eight times the usual rays.
+* bounced light has taken shape. Behind the screen it takes eight times the usual rays. Lamps that flicker do not hold it up.
 
 Finer 1K and 2K pyramids and virtual tiles come later, as always. Gameplay stands still and takes no input meanwhile. A slow connection does not hold the player up for long: the screen goes after 3,000 ms at the latest and the rest streams in as before. `presentation.startup.viewTimeoutMs` sets another limit from 0 to 60,000 ms. With 0 the first picture shows at once. A project that also waits for marked materials loads those first.
 
