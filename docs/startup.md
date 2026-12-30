@@ -52,6 +52,26 @@ An export also says whether `initialTransferBytes` meets the Standard budget of 
 * Portable games load their complete simulation, coarse geometry and materials, roster, selected sky, interface and controls before the first interactive frame. Close-up pages, texture mips and local sound files begin streaming as the opening controls become usable. Level transitions keep their established stream and cancellation behavior.
 * Where a silent Web Audio context is supported, the browser prepares it with `sinkId: {type: 'none'}` in parallel with renderer creation. It stays disconnected from the mixer until activation. The first keyboard, pointer or accessibility action selects only the default output. No audio input, device enumeration, system volume adjustment or device selection dialog is needed. An unsupported or denied silent context falls back to opening ordinary audio at the user's gesture. A muted game stays muted.
 
+## Shader programs
+
+A browser and a driver read a whole shader module for every program made from it. The engine's texts are linked from shared files, so each module used to bring all lighting along, also for a surface that takes no light. The device (`packages/pe-gpu-abi/src/programs.blood`) now keeps the declarations of all texts once and writes a module per entry point:
+
+* It holds what the entry point reaches, without comments.
+* Branches that hang on a constant of the pipeline are decided first, so a program for unlit smoke has no lighting in it. A condition that calls something that writes stays where it is.
+* A pipeline that takes its layout from the shader keeps every binding of the undecided program.
+* Programs with the same text share a module.
+
+The device makes no module before a pipeline needs one, so a mistake in a function that no entry point reaches goes unnoticed. `GpuDevice.create_whole_module` hands a text over as it is, and `GpuDevice.whole_programs = true` does so for all texts that follow. A text that the reader does not understand goes to the card whole, and so does one with two declarations of the same name or with an unknown entry point. The card then reports the mistake.
+
+The opening of a match with 210 pipelines from 69 texts, made in Chrome 159 on an M3 Max with a warm cache:
+
+| | Characters | All pipelines ready |
+|---|---:|---:|
+| Whole texts | 10.2 million | 3.6 s |
+| One module per entry point, branches decided | 7.4 million | 1.15 s |
+
+Reading all texts takes the device about 30 ms, and writing the modules 10 ms, both measured natively.
+
 ## Reproduction
 
 Use a fresh output directory for each benchmark trial. A trial reads a project and session from an `author.json` receipt. Use the same controller state and current host. The benchmark records the pinned build, transfer counts, startup timestamps, camera and input workload, roster and pacing samples.

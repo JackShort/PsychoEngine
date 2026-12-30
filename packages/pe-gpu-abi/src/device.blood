@@ -506,6 +506,11 @@ pub struct GpuDevice {
     pub leases: gpu.LeaseTracker
     pub upload_ring: gpu.FrameRing
     pub stream: CommandStream
+    /// The texts of all shader modules, see `programs.blood`.
+    programs: Programs = Programs {}
+    /// Whether the card gets every shader text as it is, for tests that read them and to compare.
+    /// It counts for texts that come after.
+    pub whole_programs: bool = false
     priv slot_kinds: Vec<SlotEntry>
     priv slot_pos: Vec<u32>
     priv slot_scratch: str
@@ -721,9 +726,20 @@ pub fn GpuDevice.create_sampler(mut d: GpuDevice, desc: SamplerDesc) -> Sampler 
     Sampler { id, lease }
 }
 
+/// Takes in a shader text. The card gets no module of it before a pipeline is made, and then one with
+/// what its entry points need, see `programs.blood`. Mistakes elsewhere in the text stay unnoticed:
+/// `create_whole_module` shows them.
 pub fn GpuDevice.create_shader_module(mut d: GpuDevice, label: str, wgsl: str) -> ShaderModule fails { AbiError } {
+    if d.whole_programs { return d.create_whole_module(label, std.bytes.of_str(wgsl))? }
+    let (id, lease) = d.alloc_slot(RES_SHADER_TEXT)?
+    d.keep_text(id, label, wgsl)
+    ShaderModule { id, lease }
+}
+
+/// A module with all of a text, made at once.
+pub fn GpuDevice.create_whole_module(mut d: GpuDevice, label: str, wgsl: [u8]) -> ShaderModule fails { AbiError } {
     let (id, lease) = d.alloc_slot(RES_SHADER_MODULE)?
-    let (code_off, code_len) = d.stream.push_payload_str(wgsl)
+    let (code_off, code_len) = d.stream.push_payload_bytes(wgsl)
     let (lbl_off, lbl_len) = d.stream.push_payload_str(label)
     d.stream.push_hdr(OP_CREATE_SHADER_MODULE, 5u32)
     d.stream.push_word(id)
@@ -798,6 +814,7 @@ pub fn GpuDevice.create_render_pipeline(
     async_compile: bool,
 ) -> RenderPipeline fails { AbiError } {
     desc.validate() catch { e => fail AbiError.Gpu { inner: e } }
+    let (module, _) = d.program(shader, vs_entry, fs_entry, [], layout_id == 0u32)?
     let (id, lease) = d.alloc_slot(RES_RENDER_PIPELINE)?
     let (vs_off, vs_len) = d.stream.push_payload_str(vs_entry)
     let (fs_off, fs_len) = d.stream.push_payload_str(fs_entry)
@@ -811,7 +828,7 @@ pub fn GpuDevice.create_render_pipeline(
     d.stream.push_hdr(OP_CREATE_RENDER_PIPELINE, 14u32)
     d.stream.push_word(id)
     d.stream.push_word(layout_id)
-    d.stream.push_word(shader.id)
+    d.stream.push_word(module)
     d.stream.push_word(vs_off)
     d.stream.push_word(vs_len)
     d.stream.push_word(fs_off)
@@ -833,12 +850,13 @@ pub fn GpuDevice.create_compute_pipeline(
     entry: str,
     async_compile: bool,
 ) -> ComputePipeline fails { AbiError } {
+    let (module, _) = d.program(shader, entry, "", [], layout_id == 0u32)?
     let (id, lease) = d.alloc_slot(RES_COMPUTE_PIPELINE)?
     let (e_off, e_len) = d.stream.push_payload_str(entry)
     d.stream.push_hdr(OP_CREATE_COMPUTE_PIPELINE, 6u32)
     d.stream.push_word(id)
     d.stream.push_word(layout_id)
-    d.stream.push_word(shader.id)
+    d.stream.push_word(module)
     d.stream.push_word(e_off)
     d.stream.push_word(e_len)
     d.stream.push_word(if async_compile { 1u32 } else { 0u32 })
@@ -849,10 +867,11 @@ pub fn GpuDevice.create_compute_pipeline(
 /// takes long on some cards. Only for programs that write each place before they read it. A browser
 /// always clears.
 pub fn GpuDevice.create_uncleared_compute(mut d: GpuDevice, shader: ShaderModule, entry: str) -> ComputePipeline fails { AbiError } {
+    let (module, _) = d.program(shader, entry, "", [], true)?
     let (id, lease) = d.alloc_slot(RES_COMPUTE_PIPELINE)?
     let (e_off, e_len) = d.stream.push_payload_str(entry)
     d.stream.push_hdr(OP_CREATE_COMPUTE_PIPELINE, 6u32)
-    for word in [id, 0u32, shader.id, e_off, e_len, 2u32] { d.stream.push_word(word) }
+    for word in [id, 0u32, module, e_off, e_len, 2u32] { d.stream.push_word(word) }
     ComputePipeline { id, lease }
 }
 
@@ -940,7 +959,9 @@ priv fn GpuDevice.remove_slot_at(mut d: GpuDevice, idx: u64) {
     if entry_id < d.slot_pos.len() {
         d.slot_pos[entry_id] = SLOT_NONE
     }
-    if entry.kind == RES_UPSCALER {
+    if entry.kind == RES_SHADER_TEXT {
+        d.drop_text(entry.id) // the card never had it
+    } else if entry.kind == RES_UPSCALER {
         d.stream.push_hdr(OP_DESTROY_UPSCALER, 1u32)
         d.stream.push_word(entry.id)
     } else {

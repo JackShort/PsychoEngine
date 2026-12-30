@@ -477,7 +477,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 
 ### Built-in `oe_*` standard library reference
 
-All 26 helpers are predeclared: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 4 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
+All 28 helpers are predeclared: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 6 helpers (`Fragment only`) require screen-space derivatives, texture sampling or the scene behind a pixel and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
 
 | Category | Signature | Stage | Behavior |
 | --- | --- | --- | --- |

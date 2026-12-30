@@ -473,17 +473,23 @@ pub fn GpuDevice.create_layout(mut d: GpuDevice, slots: [Slot]) -> BindGroupLayo
 }
 
 pub fn GpuDevice.create_wide_pipeline(mut d: GpuDevice, desc: PipelineDesc) -> RenderPipeline fails { AbiError } {
+    let inferred = desc.layout == 0u32
+    let (vertex, vertex_constants) = d.program(desc.vertex, desc.vertex_entry, "", desc.vertex_constants.view_of(), inferred)?
+    let (fragment, fragment_constants) = match desc.fragment {
+        .Some(f) => d.program(f, desc.fragment_entry, "", desc.fragment_constants.view_of(), inferred)?
+        .None => (0u32, Vec.new<Constant>())
+    }
     let (id, lease) = d.alloc_slot(RES_RENDER_PIPELINE)?
     let at = begin_op(mut d.stream)
     d.stream.push_word(id)
     d.stream.push_word(desc.layout)
     push_text(mut d.stream, desc.label)
-    d.stream.push_word(desc.vertex.id)
+    d.stream.push_word(vertex)
     push_text(mut d.stream, desc.vertex_entry)
-    push_constants(mut d.stream, desc.vertex_constants.view_of())
-    d.stream.push_word(match desc.fragment { .Some(f) => f.id, .None => 0u32 })
+    push_constants(mut d.stream, vertex_constants.view_of())
+    d.stream.push_word(fragment)
     push_text(mut d.stream, desc.fragment_entry)
-    push_constants(mut d.stream, desc.fragment_constants.view_of())
+    push_constants(mut d.stream, fragment_constants.view_of())
     d.stream.push_word(desc.topology)
     push_flag(mut d.stream, desc.clockwise)
     d.stream.push_word(desc.cull)
@@ -552,13 +558,14 @@ pub fn GpuDevice.create_wide_compute(
     entry: str,
     constants: [Constant],
 ) -> ComputePipeline fails { AbiError } {
+    let (module, open) = d.program(shader, entry, "", constants, layout == 0u32)?
     let (id, lease) = d.alloc_slot(RES_COMPUTE_PIPELINE)?
     let at = begin_op(mut d.stream)
     d.stream.push_word(id)
     d.stream.push_word(layout)
-    d.stream.push_word(shader.id)
+    d.stream.push_word(module)
     push_text(mut d.stream, entry)
-    push_constants(mut d.stream, constants)
+    push_constants(mut d.stream, open.view_of())
     push_text(mut d.stream, label)
     finish_op(mut d.stream, at, OP_WIDE_COMPUTE_PIPELINE)
     ComputePipeline { id, lease }

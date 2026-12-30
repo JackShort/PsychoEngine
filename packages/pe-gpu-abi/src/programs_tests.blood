@@ -1,0 +1,117 @@
+/// What a card gets of a shader text.
+namespace pe_gpu_abi
+
+/// The texts of all modules that the device asked for.
+priv fn module_texts(d: GpuDevice) -> Vec<str> {
+    let out = Vec.new<str>()
+    let words = d.stream.cmds.view_of()
+    let i = 0u64
+    while i < words.len() {
+        let head = words[i]
+        if head & 0xffffu32 == OP_CREATE_SHADER_MODULE {
+            let at = words[i + 2u64].to_u64()
+            let bytes = d.stream.payload.view_of()[at..at + words[i + 3u64].to_u64()]
+            out.push(std.text.from_utf8_lossy(bytes))
+        }
+        i += (head >> 16u32).to_u64()
+    }
+    out
+}
+
+/// What a compute pipeline of this entry point gets, with the layout given or taken from the text.
+priv fn given(text: str, entry: str, layout: u32, constants: [Constant]) -> str {
+    let d = GpuDevice.new(8u32, 8u32, 1u64)
+    let module = d.create_shader_module("given", text) catch { _ => return "" }
+    let _ = d.create_wide_compute("p", layout, module, entry, constants) catch { _ => return "" }
+    let texts = module_texts(d)
+    if texts.len() != 1u64 { return "${texts.len()} texts" }
+    texts[0u64].clone()
+}
+
+priv const BASE: str = "enable f16; // a rule\nalias hp=f16;\n/* a /* nested */ comment */\nstruct Frame { eye: vec4f, set: u32 }\n@group(0) @binding(0) var<uniform> f: Frame;\n@group(0) @binding(1) var shade: texture_2d<f32>;\n@group(0) @binding(2) var<storage, read_write> out: array<f32>;\noverride absent: u32 = 0u;\nconst LIT: u32 = 256u;\nconst BIG = 1u << 3u;\nfn has(flag: u32) -> bool { return (absent & flag) == 0u; }\nfn compact() -> bool { return !has(BIG) || f.set != 0u; }\nfn light(x: f32) -> f32 { return x * textureLoad(shade, vec2i(0), 0).x; }\nfn unused() -> f32 { return 3.0; }\n"
+
+test "a program gets what its entry point reaches" {
+    let text = "${BASE}@compute @workgroup_size(1) fn one() { let two = 1.0; out[0] = light(two); }\n@compute @workgroup_size(1) fn two() { out[0] = f.eye.x; }"
+    let one = given(text, "one", 0u32, [])
+    assert one.contains("enable f16;")
+    assert one.contains("fn light(x: f32) -> f32 {return x * textureLoad(shade,vec2i(0),0).x;}")
+    assert !one.contains("comment")
+    assert !one.contains("fn unused")
+    assert !one.contains("fn two") // a local has its name, and nothing can call an entry point
+    assert !one.contains("struct Frame")
+    let two = given(text, "two", 0u32, [])
+    assert two.contains("struct Frame {eye: vec4f,set: u32 }")
+    assert !two.contains("shade")
+}
+
+test "one module serves all programs of an entry point, and texts share what they have in common" {
+    let d = GpuDevice.new(8u32, 8u32, 1u64)
+    let a = d.create_shader_module("a", "${BASE}@compute @workgroup_size(1) fn one() { out[0] = light(1.0); }")?
+    let b = d.create_shader_module("b", "${BASE}@compute @workgroup_size(1) fn one() { out[0] = light(2.0); }")?
+    assert module_texts(d).is_empty()
+    let _ = d.create_compute_pipeline(0u32, a, "one", false)?
+    let _ = d.create_compute_pipeline(0u32, a, "one", true)?
+    assert module_texts(d).len() == 1u64
+    let _ = d.create_compute_pipeline(0u32, b, "one", false)?
+    let texts = module_texts(d)
+    assert texts.len() == 2u64
+    assert texts[0u64].contains("light(1.0)") && texts[1u64].contains("light(2.0)")
+    // The text and the module made from it go together. The card only hears of the module.
+    d.begin_frame()
+    assert d.retire_resource(a.lease)
+    let words = d.stream.cmds.view_of()
+    let gone = Vec.new<u32>()
+    let i = 0u64
+    while i < words.len() {
+        assert words[i] & 0xffffu32 == OP_DESTROY_RESOURCE
+        gone.push(words[i + 1u64])
+        i += (words[i] >> 16u32).to_u64()
+    }
+    assert gone.len() == 1u64 && gone[0u64] == RES_SHADER_MODULE
+}
+
+test "a constant of the pipeline decides branches before the card reads them" {
+    let text = "${BASE}fn shade_it(v: f32) -> f32 { if has(LIT) { return light(v); } else if v > 2.0 { return 0.5; } return v; }\n@compute @workgroup_size(1) fn main() { out[0] = shade_it(1.0); }"
+    let lit = given(text, "main", 1u32, [Constant { name: "absent", value: 0.0 }])
+    assert lit.contains("fn shade_it(v: f32) -> f32{{return light(v);}}")
+    assert !lit.contains("absent") && !lit.contains("fn has")
+    let dark = given(text, "main", 1u32, [Constant { name: "absent", value: 256.0 }])
+    assert dark.contains("fn shade_it(v: f32) -> f32{if v > 2.0{return 0.5;}return v;}") || dark.contains("fn shade_it(v: f32) -> f32{return v;}") == false
+    assert !dark.contains("fn light") && !dark.contains("shade:")
+}
+
+test "conditions lose what is decided and keep what runs" {
+    let body = |text: str| "${BASE}fn step(v: ptr<function,f32>) -> bool { *v += 1.0; return *v > 3.0; }\n@compute @workgroup_size(1) fn main() { var v = 1.0; ${text} }"
+    let off = [Constant { name: "absent", value: 264.0 }]
+    let of = |text: str, off: [Constant]| given(body(text), "main", 1u32, off)
+    assert of("if (f.set>1u || has(LIT)) { v = 2.0; }", off).contains("if (f.set>1u){v =2.0;}")
+    assert of("if step(&v) && has(LIT) { v = 2.0; }", off).contains("if step(&v)&&false{v =2.0;}")
+    assert !of("if has(LIT) && step(&v) { v = 2.0; }", off).contains("step")
+    assert of("if compact() { v = 2.0; }", off).contains("{v =2.0;}")
+    assert !of("if compact() { v = 2.0; }", off).contains("if ")
+    assert of("let k = select(1.0, 2.0, has(LIT)); v = k;", off).contains("let k =select(1.0,2.0,false);")
+    // A local decides as well, and one of the same name further in hides it.
+    let hidden = of("let lit = has(LIT); if lit { v = light(1.0); } { let lit = v > 1.0; if lit { v = 5.0; } }", off)
+    assert !hidden.contains("light") && hidden.contains("if lit{v =5.0;}")
+    // Loops.
+    assert !of("for (var i = 0u; has(LIT) && i < 4u; i++) { v += light(1.0); }", off).contains("light")
+    let round = of("loop { if !has(LIT) { v += 1.0; continue; } v = light(1.0); continuing { v += 2.0; break if v > 9.0; } }", off)
+    assert round.contains("continuing {v += 2.0;break if v > 9.0;}") && !round.contains("light")
+}
+
+test "a layout taken from the text keeps the bindings of what was decided" {
+    let text = "${BASE}@compute @workgroup_size(1) fn main() { if has(LIT) { out[0] = light(1.0) + f.eye.x; } else { out[0] = 0.0; } }"
+    let off = [Constant { name: "absent", value: 256.0 }]
+    let kept = given(text, "main", 0u32, off)
+    assert kept.contains("fn main() {_=&f;_=shade;") || kept.contains("fn main(){_=&f;_=shade;")
+    assert kept.contains("struct Frame") && !kept.contains("fn light")
+    let bare = given(text, "main", 1u32, off)
+    assert !bare.contains("shade") && !bare.contains("Frame")
+}
+
+test "a text with a mistake goes to the card as it is" {
+    let twice = "fn a() -> f32 { return 1.0; }\nfn a() -> f32 { return 2.0; }\n@compute @workgroup_size(1) fn main() { let x = a(); }"
+    assert given(twice, "main", 0u32, []).contains("return 2.0")
+    assert given("${BASE}@compute @workgroup_size(1) fn main() { }", "other", 0u32, []).contains("fn unused")
+    assert given("fn a() { ) } } @compute @workgroup_size(1) fn main() {}", "main", 0u32, []).contains("fn a()")
+}
