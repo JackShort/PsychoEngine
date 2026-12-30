@@ -2165,31 +2165,38 @@ priv fn web_resolve_ui_video_rects(
     out
 }
 
+/// The size of the interface. A scene may be drawn smaller than the window and stretched, but letters and
+/// edges get every pixel of the window. Split views have their places in the same pixels.
+priv fn WebScenePainter.interface_size(sp: WebScenePainter) -> [u32; 2] {
+    if sp.has_surface { [sp.surface_width, sp.surface_height] } else { sp.shown }
+}
+
 /// Both paths draw exactly the same per-eye batches. Only explicit layer
 /// capture requests a transparent result when no visible quads survive.
 priv fn WebScenePainter.encode_layer(
     mut sp: WebScenePainter, mut ui: WebUiSession, mut enc: pe_gpu_abi.CommandEncoder, capture: bool,
 ) -> Result<u32, str> {
-    let views = sp.running.view_of()[0u64].painter.interface_views(sp.shown)
+    let size = sp.interface_size()
+    let views = sp.running.view_of()[0u64].painter.interface_views(size)
     if !views.is_empty() { ui.project(views[0u64].vp)? }
     let headset = ui.rig is .Some(_)
     let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
     let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
     defer { ui.atlas = .Some(move atlas) }
     let video_rects = match sp.video_registry {
-        .Some(reg) => web_resolve_ui_video_rects(reg, surf, sp.shown)
+        .Some(reg) => web_resolve_ui_video_rects(reg, surf, size)
         .None => Vec.new<(str, [f32; 4])>()
     }
     if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() && video_rects.is_empty() { return .Ok(0u32) }
-    sp.ensure_ui_layer(sp.shown[0u64], sp.shown[1u64])?
+    sp.ensure_ui_layer(size[0u64], size[1u64])?
     let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
     let n = pe_render.encode_interface_views(
-        mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, sp.shown, views.view_of(), headset, capture,
+        mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, size, views.view_of(), headset, capture,
     )?
     if !video_rects.is_empty() {
         if std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
             let reg = move reg_in
-            let ov = pe_render.UiOverlayView.screen_default(sp.shown[0u64], sp.shown[1u64], 0u32)
+            let ov = pe_render.UiOverlayView.screen_default(size[0u64], size[1u64], 0u32)
             let vc_res = try pe_render.encode_ui_video_panels(
                 mut reg, mut sp.keeper, mut enc, view.id, ov, video_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
             )
@@ -3145,7 +3152,7 @@ pub fn WebScenePainter.execute_ui_layer(
     if !ui.loaded { return .Err("no UI loaded") }
     sp.begin_stream()
     if !show {
-        let views = sp.running.view_of()[0u64].painter.interface_views(sp.shown)
+        let views = sp.running.view_of()[0u64].painter.interface_views(sp.interface_size())
         if !views.is_empty() { ui.project(views[0u64].vp)? }
         return .Ok(sp.keeper.dev.finish_frame())
     }
@@ -4463,6 +4470,7 @@ pub fn WebScenePainter.output_report_json(mut sp: WebScenePainter) -> str {
 /// Emits complete `Renderer.report()` / `frameReport()` JSON directly from `WebScenePainter`,
 /// `Painter`, `Keeper`, `TextureStore`, `ModelPages`, and `Cuts`!
 pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bounded: bool, gpu_fault: str = "") -> str {
+    let ui_size = sp.interface_size()
     let rsl = sp.running.view_of_mut()
     let (frame_num, _, clip_mat, _inv, frame_exp) = rsl[0u64].painter.diag_frame_meta()
     let (drawn_sz, resolved) = rsl[0].painter.primary_display()
@@ -4861,9 +4869,9 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.end_object()
 
     jw.key("interface")
-    let primary=pe_render.UiOverlayView.screen_default(sp.shown[0u64],sp.shown[1u64],0u32)
+    let primary=pe_render.UiOverlayView.screen_default(ui_size[0u64],ui_size[1u64],0u32)
     if ui.loaded {
-        let screens=rsl[0u64].painter.interface_views(sp.shown)
+        let screens=rsl[0u64].painter.interface_views(ui_size)
         if !screens.is_empty() { primary=screens[0u64] }
     }
     ui.write_graphics(mut jw,"interface",sp.ui_pipes,primary)
