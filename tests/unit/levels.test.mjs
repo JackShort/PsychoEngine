@@ -30,6 +30,18 @@ import {Game, policy} from '../runtime/level-player.mjs'
       asset:()=>assert.fail('a resident retry requested a file')
     })
     game.advance(2)
+    assert.equal(stream.canOverlap(game),true)
+    assert.equal(stream.canOverlap({}),false)
+    for(const flags of [1,2,4])assert.equal(stream.canOverlap({levelFlags:()=>flags}),false)
+    stream.warm={}
+    assert.equal(stream.canOverlap(game),false)
+    stream.warm=null
+    stream.job={}
+    assert.equal(stream.canOverlap(game),false)
+    stream.job=null
+    stream.index.stream=true
+    assert.equal(stream.canOverlap(game),false)
+    delete stream.index.stream
     assert.equal(stream.resetResident(game,{seed:11,seat:0,level:'a'}),false)
     assert.equal(stream.resetResident(game,{seed:11,seat:0}),false)
     assert.throws(()=>stream.resetResident(game,{seed:11,seat:1,level:'b'}),/invalid seat/)

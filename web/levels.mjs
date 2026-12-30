@@ -200,6 +200,11 @@ export class LevelStream {
   prepare(renderer,game,bundle){
     return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty)
   }
+  // Only overlap an idle, discrete level. Streaming and activation must
+  // go through step() on the owner, including held and warming frames.
+  canOverlap(game){
+    return !this.index.stream&&!this.warm&&!this.job&&game.levelFlags?.()===0
+  }
   async step(game,renderer,steps,input,pulse,applyControls){
     let remaining=steps,advanced=0,pendingPulse=pulse||null
     while(remaining>0&&!game.ended()){

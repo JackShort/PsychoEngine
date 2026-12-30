@@ -170,7 +170,9 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     c.sent = false
     c.overlap = false
     c.fraction = frame_bound(c.carry, 0.0, 1.0)
-    c.available = !request.stopping && !request.menu && !request.levels && !request.timeline &&
+    // A resident level may hand off due steps, never speculative ones.
+    // The host owns prefetch and the session rechecks its level flags.
+    c.available = !request.stopping && !request.menu && (!request.levels || request.input) && !request.timeline &&
         !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
         !request.ended && request.play && request.speed == 1.0
     let seconds = c.live_elapsed(request)
@@ -615,6 +617,35 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     assert !c.available
     r.pulse = false
     r.stopping = true
+    c.begin(r)
+    assert !c.available
+}
+
+test "A level handoff charges only its accepted prefix and never predicts through a transition" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 44u32, elapsed: 4.25 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: true, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: false, live: false
+    }
+    c.begin(r)
+    assert !c.plan.predict && c.available && c.reserve_batch() == 4u32
+    c.commit(44u32, false, 0u32, false)
+    c.sent = true
+    // Two steps ran before the loader received a new request. The owner
+    // handles activation and explicitly discards the held interval.
+    r.tick = 46u32
+    r.elapsed = 0.0
+    c.begin(r)
+    assert c.carry == 2.25 && c.plan.steps == 2u32
+    c.commit(46u32, false, 0u32, true)
+    assert c.carry == 0.0
+    r.input = false
+    c.begin(r)
+    assert !c.available
+    r.input = true
+    r.pulse = true
     c.begin(r)
     assert !c.available
 }

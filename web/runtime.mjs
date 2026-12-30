@@ -1724,7 +1724,8 @@ async function render(data) {
   const plan=frameClock.begin(data,tickBeforeStep,g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
   if(steps)ticksRetired=false
-  const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
+  const batch=ticks&&renderer._scenePainter&&(!levels||
+    (steps&&!resume&&!levelHeld&&!enhancedInputHandle&&levels.canOverlap(g)))?frameClock.overlap(g):0
   let inputTick=0
   let sampled=false
   if(plan.cancelHold)hold=null
@@ -1737,7 +1738,7 @@ async function render(data) {
       syncSequence('step',JSON.parse(g.sequence_status()))
     }
   }else if(steps){
-    if(levels)level=await stepLevels(data,steps)
+    if(levels&&!batch)level=await stepLevels(data,steps)
     else if(pipeline){
       // A restarted queue cannot predict through an unreleased pulse.
       let left=controlKey===null&&ticks.has_live?.(g)===false?frameClock.unpublished(g.tick(),true):0
@@ -1845,6 +1846,7 @@ async function render(data) {
   }
   syncArcadeVideosBeforeDraw(pictureTick,data)
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
+  if(batch&&levels&&g.levelFlags()!==0)levels.observe(g,JSON.parse(g.levelStatus()))
   // The game has returned to the owner. A drawn picture can predate the
   // completed batch, and a skipped surface can follow synchronous steps.
   inputTick=frameClock.inputTick(g.tick(),inputTick)
