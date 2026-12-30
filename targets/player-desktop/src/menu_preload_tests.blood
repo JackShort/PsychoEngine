@@ -25,7 +25,7 @@ test "menu preload keeps a live preview and routes Enter to the requested level"
         s.mode = "menu"
         let p = MenuPreload {}
         defer { MenuPreload.close(move p) }
-        p.start(dir,s.live_current,"b",.Rgba8)
+        p.start(dir,s.live_current,"b",.Rgba8,.Some(project))
         assert p.work is .Some(_) && s.loading_level.is_empty()
         s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
         p.route(mut s,true)
@@ -36,13 +36,17 @@ test "menu preload keeps a live preview and routes Enter to the requested level"
         assert s.mode=="menu" && desktop_active_level_id(s.launch_template(project),.None)=="a" && s.tick()==0u32
         // Join only in the test. A live window polls the one-shot mailbox.
         let .Some(job) = move p.work.take() else { assert false; return }
-        let MenuCook { thread, done } = move job
+        let MenuCook { thread, done, cancel } = move job
+        std.sync.Shared.release(move cancel)
         std.sys.Thread.join(move thread)
         let message = done.try_recv()
         std.sync.Channel.release(move done)
         let .Ok(result) = move message else { assert false; return }
         assert result.error.is_empty()
-        assert result.packed.len()==1u64
+        assert result.packed.len()==1u64 && result.opening.len()==1u64
+        assert result.opening[0].state.tick==0u32 && result.opening[0].state.play.camera.fov==66.0f32
+        let .Ok(cold) = s.prepare_launch(project,1u32,0u8,"b") else { assert false; return }
+        assert result.opening[0].digest()==cold.digest()
         p.ready = move result
         let ui_only = s.live_current.clone_snap()
         ui_only.build = "new-interface"
@@ -51,6 +55,13 @@ test "menu preload keeps a live preview and routes Enter to the requested level"
         assert p.ready.packed.len()==1u64
         p.route(mut s,true)
         assert s.ops.len()==1u64 && s.loading_level.is_empty()
+        s.keep_opening = true
+        s.ops[0] = .Reset { seed:5u32, seat:0u8, level:"b", menu:false }
+        p.offer_opening(mut s)
+        assert s.parked_opening.is_empty()
+        s.ops[0] = .Reset { seed:1u32, seat:0u8, level:"b", menu:false }
+        p.offer_opening(mut s)
+        assert s.parked_opening.len()==1u64 && p.ready.opening.is_empty()
         flush_desktop_ops(mut s,project,mut devices,mut speaker,2000u64,false)
         assert s.mode=="playing" && s.tick()==0u32 && desktop_active_level_id(s.launch_template(project),.None)=="b"
         assert s.run is .Some(opened) && opened.state.play.camera.fov==66.0f32
@@ -118,5 +129,149 @@ test "menu preload same-course launch restores the original physics and empty ta
         assert clean.digest()==cold.digest()
         assert clean.step_n(3u32) is .Ok(3u32) && cold.step_n(3u32) is .Ok(3u32)
         assert clean.digest()==cold.digest()
+    }
+}
+
+priv fn write_menu_trio(dir: str) -> bool needs { std.sys.Fs } {
+    if !write_menu_pair(dir) { return false }
+    let game = r#"{"schema":1,"id":"menu-pair","name":"Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"fog":0.25},"play":{"levels":{"version":1,"initial":"a","scenes":{"a":{"camera":"cam_a"},"b":{"roots":["cam_b"],"camera":"cam_b"},"c":{"roots":["cam_c"],"camera":"cam_c"}}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"cam_a","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":48}}},
+        {"id":"cam_b","name":"Camera","components":{"Transform":{"translation":[4,6,2]},"Camera":{"target":[0,0,0],"fov":66}}},
+        {"id":"cam_c","name":"Camera","components":{"Transform":{"translation":[8,2,4]},"Camera":{"target":[0,0,0],"fov":56}}}
+    ]}"#
+    (try std.sys.Fs.write("${dir}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok() &&
+        (try std.sys.Fs.write("${dir}/game.json",std.bytes.of_str(game))).is_ok()
+}
+
+test "menu preload only the most recent of three selections can launch" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = fresh_saves("menu-third-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_trio(dir)
+        let project = read_folder(dir).project
+        let s = PlaySession.open(dir,read_folder(dir),"${dir}/data","build",1000u64)
+        assert s.has_started()
+        let speaker = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        let devices = DeviceInput.new(controls_of(project),true)
+        s.mode = "menu"
+        let p = MenuPreload {}
+        defer { MenuPreload.close(move p) }
+        p.start(dir,s.live_current,"b",.Rgba8)
+        s.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        p.route(mut s,true,"b")
+        s.queue_launch("menu",script_step_options(r#"{"level":"a"}"#))
+        s.queue_launch("menu",script_step_options(r#"{"level":"c"}"#))
+        assert s.ops.len()==1u64 && p.requested(s)=="c"
+        p.discard()
+        p.route(mut s,true,"c")
+        assert s.loading_level=="c" && p.requested(s)=="c" && p.pending.len()==1u64
+        s.queue_launch("start",script_step_options(r#"{"level":"a"}"#))
+        p.route(mut s,true,"c")
+        assert p.pending[0u64] is .Reset {menu,level,..} && !menu && level=="c"
+        let .Some(job) = move p.work.take() else { assert false; return }
+        let MenuCook { thread, done, cancel } = move job
+        assert menu_cook_canceled(.Some(cancel))
+        std.sync.Shared.release(move cancel)
+        std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move done)
+        p.level = "c"
+        let .Ok(prepared) = cook_menu_level(dir,"c",.Rgba8) else { assert false; return }
+        p.ready.packed.push(move prepared)
+        p.start(dir,s.live_current,"c",.Rgba8,.Some(project),0u64,true)
+        p.route(mut s,true,"c",true)
+        assert s.ops.is_empty() && s.loading_level=="c" && s.mode=="menu" && s.tick()==0u32
+        let .Some(second) = move p.work.take() else { assert false; return }
+        let MenuCook { thread: opening_thread, done: mail, cancel: stop } = move second
+        std.sync.Shared.release(move stop)
+        std.sys.Thread.join(move opening_thread)
+        let made = mail.try_recv()
+        std.sync.Channel.release(move mail)
+        let .Ok(response) = move made else { assert false; return }
+        assert response.packed.is_empty() && response.opening.len()==1u64
+        p.accept(move response)
+        assert p.ready.packed.len()==1u64 && p.ready.opening.len()==1u64
+        p.route(mut s,true,"c")
+        s.keep_opening = true
+        p.offer_opening(mut s)
+        assert s.parked_opening.len()==1u64 && p.ready.opening.is_empty()
+        flush_desktop_ops(mut s,project,mut devices,mut speaker,2000u64,false)
+        assert s.mode=="playing" && s.loading_level.is_empty() && s.run is .Some(r) &&
+            desktop_active_level_id(project,.Some(r.state.play))=="c" && r.state.play.camera.fov==56.0f32
+        assert p.take_level("b") is .None && p.take_level("c") is .Some(_)
+    }
+}
+
+test "menu preload parks only the last pristine opening for a warm return" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let dir = fresh_saves("menu-fork-pair-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_trio(dir)
+        let project = read_folder(dir).project
+        let s = PlaySession.open(dir,read_folder(dir),"${dir}/data","build",1000u64)
+        let .Some(old) = s.run.take() else { assert false; return }
+        assert old.issue(world.Command.input("move",1u32,0u8,"{}")) is .Ok(_)
+        assert old.step_n(4u32) is .Ok(4u32)
+        s.run = .Some(move old)
+        s.keep_opening = true
+        assert s.restart_with(project,1u32,0u8,2000u64,"b") is .Ok(_)
+        assert s.parked_opening.len()==1u64 && s.parked_opening[0].state.tick==0u32 &&
+            s.parked_opening[0].inputs.commands.is_empty()
+        s.keep_opening = true
+        assert s.take_parked_opening(12u32,0u8,"a") is .None && s.take_parked_opening(1u32,1u8,"a") is .None
+        let stamp = s.live_current.script_sha.clone()
+        s.live_current.script_sha = "another"
+        assert s.take_parked_opening(1u32,0u8,"a") is .None
+        s.live_current.script_sha = move stamp
+        assert s.restart_with(project,1u32,0u8,3000u64,"a") is .Ok(_)
+        assert s.run is .Some(r) && r.state.tick==0u32 && r.inputs.commands.is_empty() && r.state.play.camera.fov==48.0f32
+        assert s.parked_opening.len()==1u64 && s.parked_opening[0].state.play.camera.fov==66.0f32
+        s.keep_opening = true
+        assert s.restart_with(project,1u32,0u8,4000u64,"c") is .Ok(_)
+        assert s.parked_opening.len()==1u64 && s.parked_opening[0].state.play.camera.fov==48.0f32
+        assert s.run is .Some(final_run) && final_run.state.play.camera.fov==56.0f32
+    }
+}
+
+test "menu preload preserves model commands and falls back after a binding change" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let dir = fresh_saves("menu-geometry-${std.sys.Process.pid()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_pair(dir)
+        let scene = r#"{"schema":1,"scene":"main","entities":[
+            {"id":"cam_a","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":48}}},
+            {"id":"cam_b","name":"Camera","components":{"Transform":{"translation":[4,6,2]},"Camera":{"target":[0,0,0],"fov":66}}},
+            {"id":"crate","name":"Crate","components":{"Transform":{"translation":[1,1,0]},"Visual":{"kind":"box"}}}
+        ]}"#
+        assert (try std.sys.Fs.write("${dir}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok()
+        let project = read_folder(dir).project
+        let .Ok(r) = prepare_source_launch(dir,"build",move project,1u32,0u8,"a") else { assert false; return }
+        let reference = pe_gpu_abi.CommandStream.new()
+        for measure in [0u64,134217728u64,67108864u64] {
+            let .Ok(prepared) = cook_menu_level(dir,"a",.Rgba8) else { assert false; return }
+            let LiveSealedScene { pack, .. } = move prepared
+            if measure!=0u64 {
+                let water = pe_stock.DesktopPluginSet.static_water(pack.project)
+                pack.terrain_in_water(false,move water)
+                pack.prepare_model_cast(measure)
+                assert pack.prepared_cast.len()==1u64
+            }
+            let k = pe_render.Keeper.new(320u32,180u32,3072u64*1048576u64)
+            let opts = pe_stage.SceneOptions {
+                drawn:[320u32,180u32], shown:[320u32,180u32], tier:.High, binding:134217728u64
+            }
+            let .Ok(opened) = ShownScene.open_stage(mut k, move pack, r.state.play, move opts, .Some(r.plugins)) else {
+                assert false
+                return
+            }
+            assert opened.is_staged()
+            if measure==0u64 { std.mem.swap(mut reference,mut k.dev.stream) }
+            else {
+                assert reference.cmds==k.dev.stream.cmds
+                assert reference.payload==k.dev.stream.payload
+            }
+        }
     }
 }

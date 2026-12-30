@@ -16,13 +16,17 @@ fn cooked_scene(root: str, move read: world.Reading, format: art.BlockFormat) ->
 
 /// Readers own threads and queues. A background cook can transfer a plain
 /// manifest first and leave opening those readers to the presentation thread.
-fn cooked_manifest(root: str, move read: world.Reading, format: art.BlockFormat) -> Result<(pe_stage.ScenePack, art.PackManifest, Vec<str>), str> needs { std.sys.Fs } {
+fn cooked_manifest(root: str, move read: world.Reading, format: art.BlockFormat,
+    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> Result<(pe_stage.ScenePack, art.PackManifest, Vec<str>), str> needs { std.sys.Fs } {
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     for name in art_cook.scene_assets(read.project) {
+        if menu_cook_canceled(cancel) { return .Err("Selection changed") }
         if read.project.assets.get_view(name) is .Some(a) { let _ = sources.insert(name.clone(), asset_bytes(root, a)) }
     }
     let art_cook.CookedScene { files, faults, lacks } = art_cook.cook_player_scene(read.project, sources, pe_stock.DesktopPluginSet.static_water(read.project), art.scene_cell_patch(read.project), .None, read.library) catch { why => return .Err("the scene cannot be made: ${why}") }
     sources.clear()
+    if menu_cook_canceled(cancel) { return .Err("Selection changed") }
     let lines = issue_lines(faults)
     lines.append_move(issue_lines(lacks))
     let manifest = art.PackManifest.of_files(move files)
