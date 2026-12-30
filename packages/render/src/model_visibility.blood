@@ -180,9 +180,6 @@ pub struct ModelVisibility {
     pub subgroups: bool
     pub int64_atomic: bool
     pub use_single_pass: bool = false
-    pub tess: AdaptiveTessStage = AdaptiveTessStage.new_empty()
-    pub assemblies: NaniteAssemblyStage = NaniteAssemblyStage.new_empty()
-    pub skinned: NaniteSkinnedStage = NaniteSkinnedStage.new_empty()
     pub merge: VisMergeStage = VisMergeStage.new_empty()
     micro_tri_bgs: MicroTriVisBindings = MicroTriVisBindings {}
     groups: Vec<VisibilityBindings> = []
@@ -359,8 +356,8 @@ pub fn ModelVisibility.upload_height_alpha_rgba8(
 }
 
 /// Exposes `ModelVisibility`'s live `(vis_depth, vis_payload)` storage buffers directly so
-/// `Painter` / `PainterExtras` can rasterize `AdaptiveTessStage`, `NaniteAssemblyStage`, and
-/// `NaniteSkinnedStage` straight into the real live visibility buffers instead of unread scratch.
+/// `Painter` and optional Nanite extension plugins (`pe-nanite-ext`) can rasterize directly
+/// into the live visibility buffers without duplicating core VisBuffer pipelines.
 pub fn ModelVisibility.vis_buffers(v: view ModelVisibility) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) {
     (v.depth, v.payload)
 }
@@ -373,7 +370,7 @@ pub fn ModelVisibility.set_single_pass(mut v: ModelVisibility, enabled: bool) {
 }
 
 /// Encodes race-free SW rasterization of watertight micro-triangles (`SwMicroTriQueue`)
-/// emitted by `AdaptiveTessStage` straight into target `(vis_depth, vis_payload)` buffers
+/// emitted by optional Nanite tessellation plugins straight into target `(vis_depth, vis_payload)` buffers
 /// (e.g., `ModelVisibility.vis_buffers()`), caching bind groups with strictly zero leaks:
 /// - `packed == true`: 1-instruction race-free packed 20:12 `atomicMax<u32>` into `vis_depth`.
 /// - `packed == false`: 2-pass tear-free full 32+32-bit (`vis_raster_micro_tris_depth` ->
@@ -502,43 +499,8 @@ pub fn ModelVisibility.encode_merge_vis_to_color(
     v.encode_merge_buffers_to_color(mut k, mut enc, vd, vp, color_view, depth_view, sun_dir, sun_intensity, packed)?
 }
 
-/// Runs `ModelVisibility`'s Adaptive Tessellation dice/split + tear-free 2-pass SW raster into `v.depth`/`v.payload`.
-pub fn ModelVisibility.encode_tess(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    cfg: TessConfigGpu,
-) fails { pe_gpu_abi.AbiError } {
-    v.tess.encode_dice_and_raster(mut k, mut enc, cfg, v.depth, v.payload)?
-}
-
-/// Runs `ModelVisibility`'s Nanite Assembly GPU cull+expand + tear-free 2-pass SW raster into `v.depth`/`v.payload`.
-pub fn ModelVisibility.encode_assemblies(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    cfg: AssemblyCullConfigGpu,
-    hiz_view: pe_gpu_abi.ImageView,
-) fails { pe_gpu_abi.AbiError } {
-    v.assemblies.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, v.depth, v.payload)?
-}
-
-/// Runs `ModelVisibility`'s Nanite Skeletal Mesh GPU DQ-bound cull + tear-free 2-pass SW raster into `v.depth`/`v.payload`.
-pub fn ModelVisibility.encode_skinned(
-    mut v: ModelVisibility,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    cfg: SkinnedCullConfigGpu,
-    hiz_view: pe_gpu_abi.ImageView,
-) fails { pe_gpu_abi.AbiError } {
-    v.skinned.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, v.depth, v.payload)?
-}
-
 /// Releases all GPU buffers, textures, views, and pipelines owned by `ModelVisibility` (`0` leaks).
 pub fn ModelVisibility.leave(mut v: ModelVisibility, mut k: Keeper) {
-    v.tess.leave(mut k)
-    v.assemblies.leave(mut k)
-    v.skinned.leave(mut k)
     v.merge.leave(mut k)
     v.unbind(mut k)
     k.release_buffer(.Rest, v.depth)

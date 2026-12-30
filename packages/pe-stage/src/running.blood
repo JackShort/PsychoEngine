@@ -44,25 +44,10 @@ pub struct SceneOptions {
     pub read: bool = false
 }
 
-/// Authored Nanite 2.0 micro-displacement specification discovered from scene materials,
-/// relief maps, or displacement heightmap textures and applied to `Painter`'s `ModelVisibility`.
-pub struct StageMicroDispSpec {
-    pub scale_m: f32 = 0.0f32
-    pub bias: f32 = 0.5f32
-    pub world_freq: f32 = 4.0f32
-    pub uv_tile: pe_math.Vec2 = pe_math.Vec2.new(1.0f32, 1.0f32)
-    pub alpha_cutoff: f32 = 0.0f32
-    pub hybrid: bool = false
-    pub height_w: u32 = 0u32
-    pub height_h: u32 = 0u32
-    pub height_rgba8: Vec<u8> = []
-}
-
 pub struct RunningScene {
     pub motion: StageMotion = StageMotion {}
     pub lead: StageLead = StageLead {}
     pub directives: pe_render.SceneDirectives = pe_render.SceneDirectives {}
-    pub micro_disp: Option<StageMicroDispSpec> = .None
     decals: pe_render.DecalSites
     /// Hand placements for only the next tracked picture. Neither a
     /// presentation failure nor an ordinary mono draw can retain them.
@@ -700,7 +685,6 @@ priv fn RunningScene.encode_presented<H: StageSurfaceHost>(
 ) -> Result<gpu.Fence, str> {
     let motion = std.mem.replace(mut s.motion,StageMotion {})
     defer { s.motion = move motion }
-    s.ensure_authored_micro_disp(mut k)
     // A camera looking away from an actor must not starve a second camera
     // or a render texture of its cloth. Advance once for all such views.
     let projected = views.len() <= 1u64 && s.picture.targets.is_empty()
@@ -959,55 +943,6 @@ pub fn RunningScene.material_override_count(s: view RunningScene) -> u64 {
 /// Number of live frames where generic material parameter overrides were applied on `RunningScene`.
 pub fn RunningScene.material_param_updates(s: view RunningScene) -> u64 {
     s.motion.material_override_updates
-}
-
-/// Whether authored material micro-displacement (`scale_m > 0`) was bridged onto `Painter`'s `ModelVisibility`.
-pub fn RunningScene.has_authored_micro_disp(s: RunningScene) -> bool {
-    match s.micro_disp {
-        .Some(md) => md.scale_m > 0.0f32
-        .None => false
-    }
-}
-
-/// Re-ensures authored Nanite 2.0 micro-displacement remains active on `Painter`'s `ModelVisibility`.
-priv fn RunningScene.ensure_authored_micro_disp(mut s: RunningScene, mut k: pe_render.Keeper) {
-    if std.mem.replace(mut s.micro_disp, Option<StageMicroDispSpec>.None) is .Some(md_in) {
-        let md = move md_in
-        if md.scale_m > 0.0f32 && s.painter.vis_micro_disp_scale_m() <= 0.0f32 {
-            let vis_ok: Option<bool> = try s.painter.ensure_visibility(mut k)
-            if vis_ok == .Some(true) {
-                let applied: Option<bool> = if md.height_w > 0u32 && md.height_h > 0u32 && !md.height_rgba8.is_empty() {
-                    try s.painter.upload_vis_height_alpha_rgba8(
-                        mut k,
-                        md.height_w,
-                        md.height_h,
-                        md.height_rgba8.view_of(),
-                        md.scale_m,
-                        md.bias,
-                        md.uv_tile,
-                        md.alpha_cutoff,
-                        md.hybrid,
-                    )
-                } else {
-                    let cfg = pe_render.SwMicroDispConfigGpu.analytic_world_uv(
-                        md.scale_m,
-                        md.bias,
-                        md.world_freq,
-                        0.5f32,
-                        md.uv_tile,
-                    )
-                    if md.alpha_cutoff > 0.0f32 {
-                        cfg = cfg.with_alpha_cutout(md.alpha_cutoff, false, 0u32, 0u32)
-                    }
-                    try s.painter.set_vis_micro_disp_config(mut k, cfg)
-                }
-                if applied is .None {
-                    md.scale_m = 0.0f32
-                }
-            }
-        }
-        s.micro_disp = .Some(move md)
-    }
 }
 
 /// True for a camera cut between the last frame shown and this one.
