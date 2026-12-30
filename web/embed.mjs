@@ -118,10 +118,107 @@ export function mount(container, options = {}) {
   const abort = new AbortController()
   const pending = new Map()
   let worker, observer, info, build, busy = false, recovering = false, active = true
-  let shown, support
+  let shown, support, videoModuleUrl
   let size, manual, previous, raf, sequence = 0, nextRequest = 0, cut = true
   let resolveReady, rejectReady, closed
   const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
+  const videoBridge = (() => {
+    let mgr = null, loading = null
+    const tracks = new Map()
+    const loadMgr = () => {
+      if (mgr) return Promise.resolve(mgr)
+      if (!videoModuleUrl) return Promise.resolve(null)
+      loading ??= import(videoModuleUrl)
+        .then(m => m?.VideoSurfaceManager ? (mgr = new m.VideoSurfaceManager()) : null)
+        .catch(() => null)
+      return loading
+    }
+    const sendFrame = (trackId, video, ptsNs) => {
+      const tr = tracks.get(trackId)
+      if (!tr || closed || !worker || !video || video.readyState < 2 || !(video.videoWidth > 0 && video.videoHeight > 0)) return
+      if (typeof VideoFrame === 'function') {
+        try {
+          const frame = new VideoFrame(video)
+          worker.postMessage({ op: 'video', action: 'frame', trackId, frame, width: frame.displayWidth || video.videoWidth, height: frame.displayHeight || video.videoHeight, ptsNs }, [frame])
+        } catch {}
+        return
+      }
+      if (typeof createImageBitmap === 'function' && !tr.capturing) {
+        tr.capturing = true
+        createImageBitmap(video).then(bmp => {
+          tr.capturing = false
+          if (!closed && tracks.get(trackId) === tr && worker) {
+            worker.postMessage({ op: 'video', action: 'frame', trackId, frame: bmp, width: bmp.width, height: bmp.height, ptsNs }, [bmp])
+          } else { try { bmp.close?.() } catch {} }
+        }, () => { tr.capturing = false })
+      }
+    }
+    const syncFallback = (tr, tick, rate, paused, skipped) => {
+      const video = tr.video
+      const targetSec = Math.max(0, (Math.trunc(Number(tick) || 0) - tr.startTick)) / Math.max(1, Math.trunc(Number(rate) || 60))
+      const dur = Number(video.duration), finite = Number.isFinite(dur) && dur > 0
+      if (skipped) { video.pause?.(); if (finite) video.currentTime = dur; return }
+      const clamped = finite ? (tr.loop ? (targetSec % dur) : Math.min(targetSec, dur)) : targetSec
+      const drift = Math.abs((Number(video.currentTime) || 0) - clamped)
+      if (paused || (finite && !tr.loop && targetSec >= dur)) {
+        if (!video.paused) video.pause?.()
+        if (drift > 0.004) video.currentTime = clamped
+      } else {
+        if (drift > 0.045) video.currentTime = clamped
+        if (video.paused) video.play?.().catch(() => { video.muted = true; video.play?.().catch(() => {}) })
+      }
+    }
+    const closeTrack = trackId => {
+      const tr = tracks.get(trackId)
+      if (!tr) return
+      tracks.delete(trackId)
+      if (tr.managed) mgr?.close(trackId)
+      else if (tr.video) { try { tr.video.pause?.(); tr.video.removeAttribute?.('src'); tr.video.load?.() } catch {} }
+    }
+    return {
+      handle(msg) {
+        if (!msg || closed || typeof document === 'undefined') return
+        const { action, trackId } = msg
+        if (action === 'autoOpen' && trackId && msg.url) {
+          closeTrack(trackId)
+          const tr = { trackId, video: null, managed: false, capturing: false, startTick: Math.max(0, Math.trunc(Number(msg.startTick) || 0)), loop: Boolean(msg.loop), lastPtsNs: 0 }
+          tracks.set(trackId, tr)
+          loadMgr().then(m => {
+            if (closed || tracks.get(trackId) !== tr) return
+            let video = null
+            if (m) {
+              try {
+                const entry = m.openVideoElement(trackId, msg.url, { targetMode: msg.targetMode, widgetId: msg.widgetId, entityId: msg.entityId, materialSlot: msg.materialSlot, targetTextureId: msg.targetTextureId, loop: msg.loop, startTick: msg.startTick })
+                video = entry.video; tr.managed = true
+              } catch {}
+            }
+            if (!video) {
+              video = document.createElement('video')
+              video.crossOrigin = 'anonymous'; video.playsInline = true; video.preload = 'auto'
+              video.loop = Boolean(msg.loop); video.src = msg.url
+            }
+            tr.video = video
+            video.addEventListener?.('loadeddata', () => sendFrame(trackId, video, tr.lastPtsNs), { once: true })
+          })
+        } else if (action === 'sync' && trackId) {
+          const tr = tracks.get(trackId)
+          if (!tr || !tr.video) return
+          tr.lastPtsNs = Number(msg.ptsNs) || 0
+          if (tr.managed && mgr) mgr.syncToTick(trackId, msg.tick, msg.tickRateHz || 60, Boolean(msg.paused), Boolean(msg.skipped))
+          else syncFallback(tr, msg.tick, msg.tickRateHz || 60, Boolean(msg.paused), Boolean(msg.skipped))
+          if (!msg.skipped) sendFrame(trackId, tr.video, tr.lastPtsNs)
+        } else if (action === 'autoClose' && trackId) {
+          closeTrack(trackId)
+        } else if (action === 'dispose') {
+          this.dispose()
+        }
+      },
+      dispose() {
+        for (const id of Array.from(tracks.keys())) closeTrack(id)
+        mgr?.dispose()
+      }
+    }
+  })()
   let timeout
   function allow(ms) {
     clearTimeout(timeout)
@@ -134,6 +231,7 @@ export function mount(container, options = {}) {
     closed = error
     clearTimeout(timeout)
     abort.abort()
+    videoBridge.dispose()
     observer?.disconnect()
     if (raf !== undefined) cancelAnimationFrame(raf)
     worker?.terminate()
@@ -209,6 +307,15 @@ export function mount(container, options = {}) {
       case 'canvas':
         renew().catch(fail)
         return
+      case 'video':
+        videoBridge.handle(data)
+        return
+      case 'acoustics':
+        if (data.snapshot) {
+          options.audio?.applyAcousticsSnapshot?.(data.snapshot)
+          options.onAcoustics?.(data.snapshot)
+        }
+        break
       case 'ready':
         shown?.show()
         if (waitDetail && data.embed !== 1) return fail('Runtime cannot report detail readiness')
@@ -273,6 +380,7 @@ export function mount(container, options = {}) {
     if (closed) return
     build = location.build
     support = new URL('support.mjs', location.worker).href
+    videoModuleUrl = new URL('video.mjs', location.worker).href
     worker = new Worker(location.worker, {type: 'module', name: 'Psycho Engine'})
     worker.onmessage = receive
     worker.onerror = e => fail(e.message || 'Game worker failed')

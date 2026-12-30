@@ -572,7 +572,6 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
     if(voipEnabled){
       const voipCfg=typeof manifest?.network?.voip==='object'&&manifest.network.voip!==null?manifest.network.voip:{}
       const audio=effects.mixer
-      audio.enableVoip({localSeat:peer.seat??0,...voipCfg})
       const peerVoip=peer.startVoip({
         ...voipCfg,
         audioContext:audio.ctx??context??null,
@@ -581,10 +580,8 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
           worldPos:seat?.worldPos,gain:seat?.gain,muted:seat?.muted,
         }),
       })
-      if(peerVoip){
-        audio.voip=peerVoip
-        if(voipCfg.autoCapture)peerVoip.startCapture().catch(e=>record(e))
-      }
+      audio.enableVoip({localSeat:peer.seat??0,...voipCfg,...(peerVoip&&{voip:peerVoip})})
+      if(peerVoip&&voipCfg.autoCapture)peerVoip.startCapture().catch(e=>record(e))
     }
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
       surface,entry,mirror:el('semantics'),active,unlock,execute:command,error:record})

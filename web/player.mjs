@@ -6,8 +6,18 @@
 // Zero external dependencies, zero `wasm-bindgen`, and strictly 0 host imports
 // required by the freestanding Venom `wasm32-unknown-unknown` binary.
 
-import { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds } from './video.mjs'
-export { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds }
+export function computeLetterboxRect(videoWidth, videoHeight, targetWidth, targetHeight) {
+  if (!(videoWidth > 0 && videoHeight > 0 && targetWidth > 0 && targetHeight > 0)) return [0, 0, 1, 1]
+  const videoAspect = videoWidth / videoHeight
+  const targetAspect = targetWidth / targetHeight
+  if (Math.abs(videoAspect - targetAspect) < 1e-4) return [0, 0, 1, 1]
+  if (targetAspect > videoAspect) {
+    const w = videoAspect / targetAspect
+    return [(1 - w) * 0.5, 0, w, 1]
+  }
+  const h = targetAspect / videoAspect
+  return [0, (1 - h) * 0.5, 1, h]
+}
 
 export const ABI_VERSION = 2
 export const HEADER_WORDS = 12
@@ -94,6 +104,30 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   let v = (in.uv.y - r.y) / max(r.w, 1e-5);
   if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return params.border_color; }
   return textureSampleBaseClampToEdge(video_tex, video_samp, vec2<f32>(u, v));
+}
+`
+
+const WEB_VIDEO_2D_WGSL = /* wgsl */ `
+struct ExtVideoParams {
+  viewport_rect: vec4<f32>,
+  border_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> params: ExtVideoParams;
+@group(0) @binding(1) var video_tex: texture_2d<f32>;
+@group(0) @binding(2) var video_samp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  let p = pts[i];
+  return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let r = params.viewport_rect;
+  let u = (in.uv.x - r.x) / max(r.z, 1e-5);
+  let v = (in.uv.y - r.y) / max(r.w, 1e-5);
+  let c = textureSampleLevel(video_tex, video_samp, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return params.border_color; }
+  return c;
 }
 `
 
@@ -389,6 +423,10 @@ function attachPlayerWrappers(wasmObj) {
     callSpeakerSpatialMode(wasmObj.exports, speakerOrHandle, mode)
   wasmObj.syncGameAcoustics = (speakerOrHandle, gameOrHandle) =>
     callSpeakerSyncGameAcoustics(wasmObj.exports, speakerOrHandle, gameOrHandle)
+  wasmObj.gameAcousticsSnapshotJson = (gameOrHandle) =>
+    callGameAcousticsSnapshotJson(wasmObj.exports, gameOrHandle)
+  wasmObj.applySpeakerAcousticsJson = (speakerOrHandle, snapshotJson) =>
+    callSpeakerApplyAcousticsJson(wasmObj.exports, speakerOrHandle, snapshotJson)
   wasmObj.enableSpeakerVoip = (speakerOrHandle, order = 1, maxSeats = 16) =>
     callSpeakerVoipEnable(wasmObj.exports, speakerOrHandle, order, maxSeats)
   wasmObj.setSpeakerVoipSeat = (speakerOrHandle, seatId, x, y, z, gain = 1, muted = false) =>
@@ -1575,25 +1613,35 @@ function createGpuExecutor(device, options = {}) {
     return enc
   }
 
-  // Browser <video>/WebCodecs external-texture presenter (`web/video.mjs`)
-  const videoManager = new VideoSurfaceManager()
+  // Browser <video>/WebCodecs external-texture presenter (`web/video.mjs` optional)
+  const videoManager = options.videoManager ?? null
   const extVideoPipes = new Map()
+  const extVideo2dPipes = new Map()
   const extVideoUniformF32 = new Float32Array([0, 0, 1, 1, 0, 0, 0, 1])
   let extVideoMod = null
+  let extVideo2dMod = null
   let extVideoSampler = null
   let extVideoParamsBuf = null
+  let extVideo2dTex = null
+  let extVideo2dView = null
+  let extVideo2dW = 0
+  let extVideo2dH = 0
+
+  function ensureExtVideoCommon() {
+    extVideoSampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    extVideoParamsBuf ??= device.createBuffer({
+      label: 'pe_ext_video_params',
+      size: 32,
+      usage: (globalThis.GPUBufferUsage?.UNIFORM ?? 0x0040) | (globalThis.GPUBufferUsage?.COPY_DST ?? 0x0008),
+    })
+  }
 
   function ensureExtVideoPipe(targetFormat) {
     const fmt = targetFormat || 'bgra8unorm'
     let pipe = extVideoPipes.get(fmt)
     if (pipe) return pipe
+    ensureExtVideoCommon()
     extVideoMod ??= device.createShaderModule({ label: 'pe_ext_video', code: WEB_EXTERNAL_VIDEO_WGSL })
-    extVideoSampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
-    extVideoParamsBuf ??= device.createBuffer({
-      label: 'pe_ext_video_params',
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
     pipe = device.createRenderPipeline({
       label: `pe_ext_video_${fmt}`,
       layout: 'auto',
@@ -1605,18 +1653,48 @@ function createGpuExecutor(device, options = {}) {
     return pipe
   }
 
-  function presentExternalVideo(manager, id, targetOpts = {}) {
-    const mgr = manager ?? videoManager
-    const ext = mgr.acquireExternalTexture(id, device)
-    if (!ext) return false
-    const stats = mgr.getStats(id)
+  function ensureExtVideo2dPipe(targetFormat) {
+    const fmt = targetFormat || 'bgra8unorm'
+    let pipe = extVideo2dPipes.get(fmt)
+    if (pipe) return pipe
+    ensureExtVideoCommon()
+    extVideo2dMod ??= device.createShaderModule({ label: 'pe_ext_video_2d', code: WEB_VIDEO_2D_WGSL })
+    pipe = device.createRenderPipeline({
+      label: `pe_ext_video_2d_${fmt}`,
+      layout: 'auto',
+      vertex: { module: extVideo2dMod, entryPoint: 'vs' },
+      fragment: { module: extVideo2dMod, entryPoint: 'fs', targets: [{ format: fmt }] },
+      primitive: { topology: 'triangle-list' },
+    })
+    extVideo2dPipes.set(fmt, pipe)
+    return pipe
+  }
+
+  function ensureExtVideo2dTexture(w, h) {
+    const nw = Math.max(1, w | 0)
+    const nh = Math.max(1, h | 0)
+    if (extVideo2dTex && extVideo2dW === nw && extVideo2dH === nh) return extVideo2dTex
+    try { extVideo2dTex?.destroy() } catch {}
+    extVideo2dTex = device.createTexture({
+      label: 'pe_ext_video_2d_staging',
+      size: { width: nw, height: nh, depthOrArrayLayers: 1 },
+      format: 'rgba8unorm',
+      usage: (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) |
+        (globalThis.GPUTextureUsage?.COPY_DST ?? 0x02) |
+        (globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10),
+    })
+    extVideo2dView = extVideo2dTex.createView()
+    extVideo2dW = nw
+    extVideo2dH = nh
+    return extVideo2dTex
+  }
+
+  function submitVideoPass(pipe, texResource, srcW, srcH, targetOpts = {}) {
     const dstView = targetOpts.view ?? getSwapchainView()
     if (!dstView) return false
     const dstW = Math.max(1, Number(targetOpts.width) || Number(options.context?.canvas?.width) || 1)
     const dstH = Math.max(1, Number(targetOpts.height) || Number(options.context?.canvas?.height) || 1)
-    const fmt = targetOpts.format ?? options.presentationFormat ?? 'bgra8unorm'
-    const pipe = ensureExtVideoPipe(fmt)
-    const rect = targetOpts.rect ?? computeLetterboxRect(stats?.width || dstW, stats?.height || dstH, dstW, dstH)
+    const rect = targetOpts.rect ?? computeLetterboxRect(srcW || dstW, srcH || dstH, dstW, dstH)
     extVideoUniformF32[0] = rect[0]
     extVideoUniformF32[1] = rect[1]
     extVideoUniformF32[2] = rect[2]
@@ -1626,7 +1704,7 @@ function createGpuExecutor(device, options = {}) {
       layout: pipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: extVideoParamsBuf } },
-        { binding: 1, resource: ext },
+        { binding: 1, resource: texResource },
         { binding: 2, resource: extVideoSampler },
       ],
     })
@@ -1648,10 +1726,68 @@ function createGpuExecutor(device, options = {}) {
     return true
   }
 
-  function copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+  function presentExternalVideo(manager, id, targetOpts = {}) {
+    const fmt = targetOpts.format ?? options.presentationFormat ?? 'bgra8unorm'
+    const directSource = targetOpts?.source ?? null
+    if (directSource) {
+      const srcW = Number(directSource.displayWidth ?? directSource.codedWidth ?? directSource.videoWidth ?? directSource.width) || Number(targetOpts.srcWidth) || 0
+      const srcH = Number(directSource.displayHeight ?? directSource.codedHeight ?? directSource.videoHeight ?? directSource.height) || Number(targetOpts.srcHeight) || 0
+      const isBitmap = typeof ImageBitmap !== 'undefined' && directSource instanceof ImageBitmap
+      if (!isBitmap && typeof device.importExternalTexture === 'function') {
+        let ext = null
+        try { ext = device.importExternalTexture({ source: directSource }) } catch {}
+        if (ext) return submitVideoPass(ensureExtVideoPipe(fmt), ext, srcW, srcH, targetOpts)
+      }
+      if (srcW > 0 && srcH > 0 && typeof device.queue?.copyExternalImageToTexture === 'function') {
+        const tex = ensureExtVideo2dTexture(srcW, srcH)
+        device.queue.copyExternalImageToTexture(
+          { source: directSource, flipY: Boolean(targetOpts.flipY) },
+          { texture: tex, premultipliedAlpha: Boolean(targetOpts.premultipliedAlpha) },
+          [srcW, srcH],
+        )
+        return submitVideoPass(ensureExtVideo2dPipe(fmt), extVideo2dView, srcW, srcH, targetOpts)
+      }
+      return false
+    }
     const mgr = manager ?? videoManager
+    if (!mgr) return false
+    const stats = typeof mgr.getStats === 'function' ? mgr.getStats(id) : null
+    const ext = typeof mgr.acquireExternalTexture === 'function' ? mgr.acquireExternalTexture(id, device) : null
+    if (ext) {
+      return submitVideoPass(ensureExtVideoPipe(fmt), ext, stats?.width || 0, stats?.height || 0, targetOpts)
+    }
+    const fallbackSrc = mgr._entries?.get?.(id)?.activeFrame ?? null
+    if (fallbackSrc) {
+      return presentExternalVideo(null, null, {
+        ...targetOpts,
+        source: fallbackSrc,
+        srcWidth: stats?.width || 0,
+        srcHeight: stats?.height || 0,
+      })
+    }
+    return false
+  }
+
+  function copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
     const tex = getRes(textureResId)
     if (!tex) return false
+    const directSource = copyOpts?.source ?? null
+    if (directSource) {
+      if (!device?.queue || typeof device.queue.copyExternalImageToTexture !== 'function') return false
+      const srcW = Number(directSource.displayWidth ?? directSource.codedWidth ?? directSource.videoWidth ?? directSource.width) || Number(tex.width) || 0
+      const srcH = Number(directSource.displayHeight ?? directSource.codedHeight ?? directSource.videoHeight ?? directSource.height) || Number(tex.height) || 0
+      if (srcW <= 0 || srcH <= 0) return false
+      const copyW = Math.min(srcW, Number(tex.width) || srcW)
+      const copyH = Math.min(srcH, Number(tex.height) || srcH)
+      device.queue.copyExternalImageToTexture(
+        { source: directSource, flipY: Boolean(copyOpts.flipY) },
+        { texture: tex, premultipliedAlpha: Boolean(copyOpts.premultipliedAlpha) },
+        [copyW, copyH],
+      )
+      return true
+    }
+    const mgr = manager ?? videoManager
+    if (!mgr || typeof mgr.copyToTexture2D !== 'function') return false
     return mgr.copyToTexture2D(id, device, tex, copyOpts)
   }
 
@@ -2658,10 +2794,16 @@ function createGpuExecutor(device, options = {}) {
     upscalerDummyMotion = null
     upscalerDummyMotionView = null
     upscalerPipe = null
-    videoManager.dispose()
+    videoManager?.dispose?.()
     try { extVideoParamsBuf?.destroy() } catch {}
     extVideoParamsBuf = null
     extVideoPipes.clear()
+    try { extVideo2dTex?.destroy() } catch {}
+    extVideo2dTex = null
+    extVideo2dView = null
+    extVideo2dW = 0
+    extVideo2dH = 0
+    extVideo2dPipes.clear()
     if (tsSlots) {
       for (const slot of tsSlots) releaseQuerySlot(slot)
       tsSlots = null
@@ -3708,6 +3850,42 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         }
         return
       }
+      case 'presentExternalVideo': {
+        const { sessionId, source, srcWidth, srcHeight, targetOpts } = msg
+        try {
+          const session = sessions.get(sessionId)
+          if (session && !session.closed && !session.lostReason && source) {
+            session.executor?.presentExternalVideo(null, null, {
+              ...(targetOpts || {}),
+              source,
+              srcWidth: srcWidth || targetOpts?.srcWidth || 0,
+              srcHeight: srcHeight || targetOpts?.srcHeight || 0,
+            })
+          }
+        } catch {} finally {
+          if (source && typeof source.close === 'function') {
+            try { source.close() } catch {}
+          }
+        }
+        return
+      }
+      case 'copyVideoToTextureId': {
+        const { sessionId, source, textureResId, copyOpts } = msg
+        try {
+          const session = sessions.get(sessionId)
+          if (session && !session.closed && !session.lostReason && source && textureResId) {
+            session.executor?.copyVideoToTextureId(null, null, textureResId, {
+              ...(copyOpts || {}),
+              source,
+            })
+          }
+        } catch {} finally {
+          if (source && typeof source.close === 'function') {
+            try { source.close() } catch {}
+          }
+        }
+        return
+      }
       case 'resetTimings': {
         const session = sessions.get(msg.sessionId)
         if (session && !session.closed) {
@@ -4419,8 +4597,105 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     pendingReadbackMeta.length = 0
   }
 
+  function extractTransferableVideoSource(manager, id, opts) {
+    if (opts?.source) {
+      const s = opts.source
+      const w = Number(s.displayWidth ?? s.codedWidth ?? s.videoWidth ?? s.width) || Number(opts.srcWidth) || 0
+      const h = Number(s.displayHeight ?? s.codedHeight ?? s.videoHeight ?? s.height) || Number(opts.srcHeight) || 0
+      if (typeof s.clone === 'function') {
+        return { source: s.clone(), transfer: true, owned: true, width: w, height: h }
+      }
+      const isTransferable = (typeof VideoFrame !== 'undefined' && s instanceof VideoFrame) ||
+        (typeof ImageBitmap !== 'undefined' && s instanceof ImageBitmap)
+      return { source: s, transfer: isTransferable, owned: isTransferable, width: w, height: h }
+    }
+    if (!manager) return null
+    if (typeof manager.takeTransferableFrame === 'function') {
+      return manager.takeTransferableFrame(id)
+    }
+    const entry = manager._entries?.get?.(id)
+    if (!entry) return null
+    if (entry.kind === 'webcodecs' && entry.activeFrame) {
+      const f = entry.activeFrame
+      const w = Number(f.displayWidth ?? f.codedWidth ?? f.width) || 0
+      const h = Number(f.displayHeight ?? f.codedHeight ?? f.height) || 0
+      if (typeof f.clone === 'function') {
+        return { source: f.clone(), transfer: true, owned: true, width: w, height: h }
+      }
+      const isBitmap = typeof ImageBitmap !== 'undefined' && f instanceof ImageBitmap
+      if (isBitmap) {
+        entry.activeFrame = null
+        return { source: f, transfer: true, owned: true, width: w, height: h }
+      }
+      return { source: f, transfer: false, owned: false, width: w, height: h }
+    }
+    if (entry.kind === 'video' && entry.video && typeof VideoFrame === 'function') {
+      const video = entry.video
+      if (typeof video.readyState === 'number' && video.readyState < 2) return null
+      try {
+        const vf = new VideoFrame(video)
+        return {
+          source: vf,
+          transfer: true,
+          owned: true,
+          width: vf.displayWidth || Number(video.videoWidth) || 0,
+          height: vf.displayHeight || Number(video.videoHeight) || 0,
+        }
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
   return {
     isWorkerThread: true,
+    videoManager: null,
+    presentExternalVideo(manager, id, targetOpts = {}) {
+      if (closed || lostError) return false
+      const extracted = extractTransferableVideoSource(manager, id, targetOpts)
+      if (!extracted?.source) return false
+      const { source: _ignored, ...cleanOpts } = targetOpts || {}
+      const transfer = extracted.transfer ? [extracted.source] : []
+      try {
+        host.post({
+          type: 'presentExternalVideo',
+          sessionId,
+          source: extracted.source,
+          srcWidth: extracted.width || 0,
+          srcHeight: extracted.height || 0,
+          targetOpts: cleanOpts,
+        }, transfer)
+        return true
+      } catch {
+        if (extracted.owned && typeof extracted.source.close === 'function') {
+          try { extracted.source.close() } catch {}
+        }
+        return false
+      }
+    },
+    copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+      if (closed || lostError || !textureResId) return false
+      const extracted = extractTransferableVideoSource(manager, id, copyOpts)
+      if (!extracted?.source) return false
+      const { source: _ignored, ...cleanOpts } = copyOpts || {}
+      const transfer = extracted.transfer ? [extracted.source] : []
+      try {
+        host.post({
+          type: 'copyVideoToTextureId',
+          sessionId,
+          source: extracted.source,
+          textureResId: textureResId >>> 0,
+          copyOpts: cleanOpts,
+        }, transfer)
+        return true
+      } catch {
+        if (extracted.owned && typeof extracted.source.close === 'function') {
+          try { extracted.source.close() } catch {}
+        }
+        return false
+      }
+    },
     bindGpuFault: faults.bind,
     gpuFault: faults.read,
     headerPtr: () => headerSlot.ptr,
@@ -6920,10 +7195,10 @@ export class Renderer {
     for (const id of manager.ids()) {
       const st = manager.getStats(id)
       if (!st || st.skipped) continue
-      if (st.targetMode === 'fullscreen') {
-        if (exec.presentExternalVideo?.(manager, id, { clear: true })) presented++
-      } else if (st.targetTextureId) {
+      if (st.targetTextureId) {
         if (exec.copyVideoToTextureId?.(manager, id, st.targetTextureId)) presented++
+      } else if (st.targetMode === 'fullscreen') {
+        if (exec.presentExternalVideo?.(manager, id, { clear: true })) presented++
       }
     }
     return presented
@@ -7681,6 +7956,10 @@ export class Game {
         callOutString(e, 'pe_game_bindings', 'pe_game_read_out', 'pe_game_last_error', this._handle, [lPtr, lLen, rPtr, rLen], 4096, true)
       )
     )
+  }
+
+  acousticsSnapshot() {
+    return callGameAcousticsSnapshotJson(this._wasm(), this._handle)
   }
 
   takeProgress() {
@@ -9110,6 +9389,35 @@ function callSpeakerSyncGameAcoustics(e, speakerOrHandle, gameOrHandle) {
   return Boolean(guardWasmCall(() => e.pe_speaker_sync_game_acoustics(h, gh)))
 }
 
+function callGameAcousticsSnapshotJson(e, gameOrHandle) {
+  if (!e || typeof e.pe_game_acoustics_snapshot_json !== 'function') return ''
+  const gh = typeof gameOrHandle === 'bigint'
+    ? gameOrHandle
+    : (gameOrHandle && typeof gameOrHandle === 'object' ? (gameOrHandle._handle ?? 0n) : BigInt(gameOrHandle || 0))
+  if (!gh) return ''
+  const cap = 2048
+  const slot = allocBytes(e, cap, 16)
+  let need = 0
+  try {
+    need = guardWasmCall(() => e.pe_game_acoustics_snapshot_json(gh, slot.ptr, cap)) >>> 0
+    if (need === 0) return ''
+    if (need <= cap) return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, need))
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
+  }
+  return readCachedString(e, 'pe_game_read_out', gh, need)
+}
+
+function callSpeakerApplyAcousticsJson(e, speakerOrHandle, snapshotJson) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_apply_acoustics_json !== 'function') return false
+  const text = typeof snapshotJson === 'string' ? snapshotJson : (snapshotJson ? JSON.stringify(snapshotJson) : '')
+  if (!text) return false
+  return Boolean(withU8(e, text, (p, n) =>
+    guardWasmCall(() => e.pe_speaker_apply_acoustics_json(h, p, n)) >>> 0
+  ))
+}
+
 function callSpeakerVoipEnable(e, speakerOrHandle, order = 1, maxSeats = 16) {
   const h = resolveSpeakerHandle(speakerOrHandle)
   if (!h || !e || typeof e.pe_speaker_voip_enable !== 'function') return false
@@ -9256,6 +9564,12 @@ export function setSpeakerSpatialMode(speakerOrHandle, mode) {
 export function syncGameAcoustics(speakerOrHandle, gameOrHandle) {
   return callSpeakerSyncGameAcoustics(activeWasm?.exports, speakerOrHandle, gameOrHandle)
 }
+export function gameAcousticsSnapshotJson(gameOrHandle) {
+  return callGameAcousticsSnapshotJson(activeWasm?.exports, gameOrHandle)
+}
+export function applySpeakerAcousticsJson(speakerOrHandle, snapshotJson) {
+  return callSpeakerApplyAcousticsJson(activeWasm?.exports, speakerOrHandle, snapshotJson)
+}
 export function enableSpeakerVoip(speakerOrHandle, order = 1, maxSeats = 16) {
   return callSpeakerVoipEnable(activeWasm?.exports, speakerOrHandle, order, maxSeats)
 }
@@ -9336,6 +9650,9 @@ export class SoundPlayer {
   }
   syncGameAcoustics(game) {
     return callSpeakerSyncGameAcoustics(this.e, this.h, game)
+  }
+  applyAcousticsSnapshot(snapshotJson) {
+    return callSpeakerApplyAcousticsJson(this.e, this.h, snapshotJson)
   }
   enableSpeakerVoip(order = 1, maxSeats = 16) {
     return callSpeakerVoipEnable(this.e, this.h, order, maxSeats)

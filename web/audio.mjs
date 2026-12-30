@@ -149,6 +149,20 @@ export class Mixer {
     }
     return false
   }
+  applyAcousticsSnapshot(snapshotJson){
+    const json=typeof snapshotJson==='string'?snapshotJson:(snapshotJson?JSON.stringify(snapshotJson):'')
+    if(!json)return false
+    let ok=false
+    if(this.speakerHandle&&typeof this.wasm?.pe_speaker_apply_acoustics_json==='function'){
+      try{ok=Boolean(callSpeakerU8(this.wasm,json,(p,n)=>this.wasm.pe_speaker_apply_acoustics_json(this.speakerHandle,p,n)))}
+      catch(e){this.error(e?.message??e)}
+    }
+    if(this.worker){
+      this.worker.postMessage({op:'applyAcoustics',snapshot:json})
+      ok=true
+    }
+    return ok
+  }
   enableVoip(options={}){
     const order=(options.order===2||options.order==='second'||this.spatialMode==='ambisonicsSoa')?2:1
     const maxSeats=Math.max(1,(options.maxSeats??16)>>>0)
@@ -157,6 +171,10 @@ export class Mixer {
       catch(e){this.error(e?.message??e)}
     }
     this.worker?.postMessage({op:'voipEnable',order,maxSeats})
+    if(options.voip){
+      this.voip=options.voip
+      return this.voip
+    }
     if(this.voip)return this.voip
     const userOnDecoded=typeof options.onDecodedSeatFrame==='function'?options.onDecodedSeatFrame:null
     const userOnSeatSpatial=typeof options.onRemoteSeatSpatial==='function'?options.onRemoteSeatSpatial:null

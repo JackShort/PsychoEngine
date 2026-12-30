@@ -139,6 +139,102 @@ function inGame(){return !!rules&&deviceState().game}
 function cursorSync(){cursor.sync(inGame())}
 const now=()=>performance.now()
 const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[])
+const videoBridge=(()=>{
+  let mgr=null,loading=null
+  const tracks=new Map()
+  const loadMgr=()=>{
+    if(mgr)return Promise.resolve(mgr)
+    loading??=import(new URL('./video.mjs',import.meta.url).href)
+      .then(m=>m?.VideoSurfaceManager?(mgr=new m.VideoSurfaceManager()):null)
+      .catch(()=>null)
+    return loading
+  }
+  const sendFrame=(trackId,video,ptsNs)=>{
+    const tr=tracks.get(trackId)
+    if(!tr||!video||video.readyState<2||!(video.videoWidth>0&&video.videoHeight>0))return
+    if(typeof VideoFrame==='function'){
+      try{
+        const frame=new VideoFrame(video)
+        send('video',{action:'frame',trackId,frame,width:frame.displayWidth||video.videoWidth,height:frame.displayHeight||video.videoHeight,ptsNs},[frame])
+      }catch{}
+      return
+    }
+    if(typeof createImageBitmap==='function'&&!tr.capturing){
+      tr.capturing=true
+      createImageBitmap(video).then(bmp=>{
+        tr.capturing=false
+        if(tracks.get(trackId)===tr&&worker){
+          send('video',{action:'frame',trackId,frame:bmp,width:bmp.width,height:bmp.height,ptsNs},[bmp])
+        }else{try{bmp.close?.()}catch{}}
+      },()=>{tr.capturing=false})
+    }
+  }
+  const syncFallback=(tr,tick,rate,paused,skipped)=>{
+    const video=tr.video
+    const targetSec=Math.max(0,(Math.trunc(Number(tick)||0)-tr.startTick))/Math.max(1,Math.trunc(Number(rate)||60))
+    const dur=Number(video.duration),finite=Number.isFinite(dur)&&dur>0
+    if(skipped){video.pause?.();if(finite)video.currentTime=dur;return}
+    const clamped=finite?(tr.loop?(targetSec%dur):Math.min(targetSec,dur)):targetSec
+    const drift=Math.abs((Number(video.currentTime)||0)-clamped)
+    if(paused||(finite&&!tr.loop&&targetSec>=dur)){
+      if(!video.paused)video.pause?.()
+      if(drift>0.004)video.currentTime=clamped
+    }else{
+      if(drift>0.045)video.currentTime=clamped
+      if(video.paused)video.play?.().catch(()=>{video.muted=true;video.play?.().catch(()=>{})})
+    }
+  }
+  const closeTrack=trackId=>{
+    const tr=tracks.get(trackId)
+    if(!tr)return
+    tracks.delete(trackId)
+    if(tr.managed)mgr?.close(trackId)
+    else if(tr.video){try{tr.video.pause?.();tr.video.removeAttribute?.('src');tr.video.load?.()}catch{}}
+  }
+  return {
+    handle(msg){
+      if(!msg||typeof document==='undefined')return
+      const {action,trackId}=msg
+      if(action==='autoOpen'&&trackId&&msg.url){
+        closeTrack(trackId)
+        const tr={trackId,video:null,managed:false,capturing:false,startTick:Math.max(0,Math.trunc(Number(msg.startTick)||0)),loop:Boolean(msg.loop),lastPtsNs:0}
+        tracks.set(trackId,tr)
+        loadMgr().then(m=>{
+          if(tracks.get(trackId)!==tr)return
+          let video=null
+          if(m){
+            try{
+              const entry=m.openVideoElement(trackId,msg.url,{targetMode:msg.targetMode,widgetId:msg.widgetId,entityId:msg.entityId,materialSlot:msg.materialSlot,targetTextureId:msg.targetTextureId,loop:msg.loop,startTick:msg.startTick})
+              video=entry.video;tr.managed=true
+            }catch{}
+          }
+          if(!video){
+            video=document.createElement('video')
+            video.crossOrigin='anonymous';video.playsInline=true;video.preload='auto'
+            video.loop=Boolean(msg.loop);video.src=msg.url
+          }
+          tr.video=video
+          video.addEventListener?.('loadeddata',()=>sendFrame(trackId,video,tr.lastPtsNs),{once:true})
+        })
+      }else if(action==='sync'&&trackId){
+        const tr=tracks.get(trackId)
+        if(!tr||!tr.video)return
+        tr.lastPtsNs=Number(msg.ptsNs)||0
+        if(tr.managed&&mgr)mgr.syncToTick(trackId,msg.tick,msg.tickRateHz||60,Boolean(msg.paused),Boolean(msg.skipped))
+        else syncFallback(tr,msg.tick,msg.tickRateHz||60,Boolean(msg.paused),Boolean(msg.skipped))
+        if(!msg.skipped)sendFrame(trackId,tr.video,tr.lastPtsNs)
+      }else if(action==='autoClose'&&trackId){
+        closeTrack(trackId)
+      }else if(action==='dispose'){
+        this.dispose()
+      }
+    },
+    dispose(){
+      for(const id of Array.from(tracks.keys()))closeTrack(id)
+      mgr?.dispose()
+    }
+  }
+})()
 // Keep only the last batch in the Performance timeline. A passive observer
 // can collect longer traces without a development endpoint or a readback.
 let timings=[],lastDisplay=0,firstMenuAt
@@ -172,6 +268,7 @@ function device(event){
   sample(deviceTrace,{frame:currentFrame(),tick,phase,focus:feedback.focus,...event},64)
 }
 function fatal(message){
+  videoBridge.dispose()
   const text=failureText(message,'Unable to continue')
   cursor.release();ready=false;phase='failure';lastError=text.gpu?text.title+': '+String(message?.message??message):text.message
   document.body.dataset.phase=phase;document.body.dataset.reason=text.code;startup.hidden=false
@@ -846,7 +943,7 @@ function actions(){
   document.addEventListener('fullscreenchange',()=>{
     windowError=null;cut=true;resetPresentation();view=size()
   })
-  addEventListener('pagehide',()=>{cursor.release();closeQuietOutput();progress?.flush()})
+  addEventListener('pagehide',()=>{cursor.release();closeQuietOutput();progress?.flush();videoBridge.dispose()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
      loadUnseen()
@@ -934,6 +1031,8 @@ function receive({data:d}){
    case 'canvas':{const canvas=shown.renew();send('canvas',{canvas},[canvas]);break}
    case 'error':fatal(d.reason);break
    case 'level':sample(levelMetrics,d,48);break
+   case 'video':videoBridge.handle(d);break
+   case 'acoustics':if(d.snapshot)audio?.applyAcousticsSnapshot?.(d.snapshot);break
    case 'levelCameras':{
       const followDefault=!camera||camera===baseCamera
       cameras=Object.fromEntries(d.cameras.map(({id,...lens})=>[id,lens]))

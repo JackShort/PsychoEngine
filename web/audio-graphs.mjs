@@ -116,6 +116,16 @@ export function dispatchSpeakerOp(target,data){
     }
     return false
   }
+  if(data.op==='applyAcoustics'){
+    const json=typeof data.snapshot==='string'?data.snapshot:(data.snapshot?JSON.stringify(data.snapshot):'')
+    if(!json)return false
+    if(h&&typeof e?.pe_speaker_apply_acoustics_json==='function'){
+      if(withSpeakerU8(e,json,(p,n)=>e.pe_speaker_apply_acoustics_json(h,p,n)))return true
+    }
+    if(typeof target.applyAcousticsSnapshot==='function')return Boolean(target.applyAcousticsSnapshot(json))
+    if(typeof target.control==='function'){target.control(JSON.stringify({op:'applyAcoustics',snapshot:json}));return true}
+    return false
+  }
   if(data.op==='voipEnable'){
     const order=(data.order===2||data.order==='second')?2:1
     const maxSeats=Math.max(1,(data.maxSeats??16)>>>0)
@@ -189,7 +199,7 @@ globalThis.onmessage=async({data})=>{
     else if(data.line){taps=data.taps;connect(data.line)}
     else if(data.disconnect) {device?.close();device=null;deviceSample=undefined;wake()}
     else if(data.inspect)postMessage({report:JSON.parse(mixer.inspect())})
-    else if(data.op==='spatialMode'||data.op==='syncGameAcoustics'||data.op==='voipEnable'||data.op==='voipSeat'||data.op==='voipSubmit') {
+    else if(data.op==='spatialMode'||data.op==='syncGameAcoustics'||data.op==='applyAcoustics'||data.op==='voipEnable'||data.op==='voipSeat'||data.op==='voipSubmit') {
       dispatchSpeakerOp(mixer,data)
       if(data.op==='spatialMode')postMessage({spatialMode:String(data.mode||'legacy')})
     }
