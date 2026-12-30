@@ -868,6 +868,18 @@ fn ActorSetup.instantiate(mut setup: ActorSetup, e: Entity, wp: Presentation) ->
     (move pose, move actor)
 }
 
+/// RunningScene resolves the sky from live weather every frame. Seed that weather
+/// from the same environment that was used to cook the incoming scene.
+priv fn Arcade.enter_environment(mut a: Arcade, env: Environment) {
+    a.water_y = env.water_y
+    a.weather = TickWeather.of(env)
+    a.render_toggles = env.render_toggles
+    a.atmosphere = match env.atmosphere { .Some(air) => air.clone(), .None => Atmosphere {} }
+    a.day_cycle = env.day_cycle
+    a.runtime.weather_set = false
+    a.runtime.weather_tx = .None
+}
+
 priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     let settings = match project.game.play { .Some(p) => p.physics.clone_config(), .None => PhysicsConfig.default() }
     // A still keeps the project's plane and world settings, but has no
@@ -981,10 +993,11 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     tel.bodies_static = tst
 
     let a = Arcade.bare(move phys, move terrain, project.game.environment.water_y, move sdk)
-    a.weather = TickWeather.of(project.game.environment)
-    a.render_toggles = project.game.environment.render_toggles
-    if project.game.environment.atmosphere is .Some(air) { a.atmosphere = air.clone() }
-    a.day_cycle = project.game.environment.day_cycle
+    let scene_env: Option<Environment> = if level_rt is .Some(lv) && project.game.play is .Some(play) && play.levels is .Some(plan) {
+        plan.scene_environment(lv.active_level)?
+    } else { .None }
+    if scene_env is .Some(env) { a.enter_environment(env) }
+    else { a.enter_environment(project.game.environment) }
     a.sdk_on = setup.enabled
     a.poses = Poses.of(move names, move poses)
     a.open_plant_bends(project, indices)?
@@ -3255,6 +3268,11 @@ pub fn Arcade.switch_level(
         phys.transfer_cell_contacts(a.physics, grid, old.active_level, target_level, carry_ids, old.pending_places)?
     }
 
+    if plan.scene_environment(target_level)? is .Some(env) {
+        a.enter_environment(env)
+    } else if a.runtime.levels is .Some(prev) && plan.scene_environment(prev.active_level)? is .Some(_) {
+        a.enter_environment(project.game.environment)
+    }
     a.physics = move phys
     a.terrain = move terrain
     a.sdk_on = setup.enabled

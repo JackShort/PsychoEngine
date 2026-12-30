@@ -91,6 +91,40 @@ test "the playable reader rejects malformed levels without legacy feature adviso
     assert valid.issues.is_empty()
 }
 
+test "level selection keeps implicit roots at the authored opening" {
+    let game = r#"{"schema":1,"id":"t","name":"T","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"fog":0.25,"exposure":1.25,"waterY":-8},"terrain":{},"play":{"levels":{"version":1,"initial":"a","shared":["common"],"scenes":{"a":{},"b":{"tags":["other"],"camera":"b_cam","environment":{"fog":1.5,"exposure":0.5,"waterY":-15,"sunStrength":2,"sun":[0,1,0]}}}}}}"#
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"a_cam","name":"Camera","components":{"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"common","name":"Shared","components":{}},
+        {"id":"a_only","name":"Door","components":{}},
+        {"id":"b_only","name":"Door","tags":["other"],"components":{}},
+        {"id":"b_cam","name":"Camera","tags":["other"],"components":{"Camera":{"target":[0,0,0],"fov":60}}}
+    ]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let read = read_project_playable(texts)
+    assert read.issues.is_empty()
+    let p = read.project.clone_project()
+    assert p.select_opening_level("b") is .Ok(_)
+    assert p.opening_lens() is .Some(second) && second.fov == 60.0f32
+    let .Ok(live) = Arcade.from_project(p) else { assert false; return }
+    assert live.weather.current().fog == 1.5f32 && live.weather.current().exposure == 0.5f32 && live.water_y == -15.0f32
+    assert live.weather.current().sun[1u64] == 1.0f32 && live.weather.current().sun_strength == 2.0f32
+    assert live.switch_level(p, "a", [], 1u32).is_ok()
+    assert live.weather.current().fog == 0.25f32 && live.weather.current().exposure == 1.25f32 && live.water_y == -8.0f32
+    assert live.switch_level(p, "b", [], 2u32).is_ok()
+    assert live.weather.current().fog == 1.5f32 && live.weather.current().exposure == 0.5f32 && live.water_y == -15.0f32
+    let .Ok(b) = p.opening_entities() else { assert false; return }
+    assert b.len() == 3u64 && b[0u64] == 4u64 && b[1u64] == 1u64 && b[2u64] == 3u64
+    assert p.select_opening_level("unknown").is_err()
+    assert p.opening_entities() is .Ok(check) && check == b
+    assert p.select_opening_level("a") is .Ok(_)
+    assert p.opening_lens() is .Some(first) && first.fov == 50.0f32
+    let .Ok(a) = p.opening_entities() else { assert false; return }
+    assert a.len() == 3u64 && a[0u64] == 0u64 && a[1u64] == 1u64 && a[2u64] == 2u64
+    assert read.project.opening_entities() is .Ok(base) && base == a
+}
+
 test "a game keeps the settings of its sounds and says what cannot play yet" {
     let r = read_playing("{\"audio\":{ \"music\":{\"bpm\":96.50}, \"voiceLimits\":{\"tracked\":4096,\"active\":1}, \"soundEvents\":{}, \"graphs\":{\"g\":{\"duration\":1,\"continuous\":false}} }}")
     assert r.issues.is_empty()

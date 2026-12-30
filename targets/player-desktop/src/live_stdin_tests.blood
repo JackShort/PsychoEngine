@@ -845,6 +845,50 @@ test "live_stdin: quality profile commands preserve pending work and reset graph
     }
 }
 
+test "level selection on menu, start and retry keeps the current run on a bad target" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = fresh_saves("platform-level-selection")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-levels","1","dark")
+        let game = r#"{"schema":1,"id":"ui-levels","name":"Levels","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"fog":0.25},"play":{"levels":{"version":1,"initial":"a","scenes":{"a":{"camera":"cam_a"},"b":{"roots":["cam_b"],"camera":"cam_b","environment":{"fog":1.75,"exposure":0.5}}}}}}"#
+        let scene = r#"{"schema":1,"scene":"main","entities":[
+            {"id":"cam_a","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":48}}},
+            {"id":"cam_b","name":"Camera","components":{"Transform":{"translation":[4,6,2]},"Camera":{"target":[0,0,0],"fov":66}}}
+        ]}"#
+        assert (try std.sys.Fs.write("${dir}/scenes/main.scene.json",std.bytes.of_str(scene))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/game.json",std.bytes.of_str(game))).is_ok()
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        assert session.has_started()
+        let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("menu",script_step_options(r#"{"level":"b"}"#))
+        session.cancel_opening()
+        flush_desktop_ops(mut session,project,mut devices,mut audio,1000u64,false)
+        assert session.mode=="menu" && session.run is .Some(r) && desktop_active_level_id(project,.Some(r.state.play))=="b"
+        assert session.presentation_lens() is .Some(preview) && preview.lens.fov==66.0f32
+        let rendered = project.clone_project()
+        desktop_scope_project_for_level(mut rendered, .None, game, "b", true)
+        assert rendered.game.environment.fog == 1.75f32 && rendered.game.environment.exposure == 0.5f32
+        assert session.run is .Some(preview_run) && preview_run.state.play.weather.current().fog == rendered.game.environment.fog
+        session.refresh_cameras(project,script_step_options(r#"{"openingCamera":"cam_a"}"#))
+        assert session.presentation_lens() is .Some(override_lens) && override_lens.lens.fov==48.0f32
+        session.queue_launch("start",script_step_options(r#"{"level":"a","seed":43}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,2000u64,false)
+        assert session.mode=="playing" && session.run is .Some(s) && s.state.seed==43u32 && desktop_active_level_id(project,.Some(s.state.play))=="a"
+        assert session.run is .Some(opening_run) && opening_run.state.play.weather.current().fog == 0.25f32
+        session.queue_launch("restart",script_step_options(r#"{"level":"b","seat":2}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,3000u64,false)
+        assert session.run is .Some(t) && t.state.player==2u8 && desktop_active_level_id(project,.Some(t.state.play))=="b"
+        assert session.run is .Some(retry_run) && retry_run.state.play.weather.current().exposure == rendered.game.environment.exposure
+        session.queue_launch("menu",script_step_options(r#"{"level":"void"}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,4000u64,false)
+        assert session.mode=="playing" && session.ui.notice.contains("unknown level")
+        assert session.run is .Some(u) && u.state.player==2u8 && desktop_active_level_id(project,.Some(u.state.play))=="b"
+    }
+}
+
 test "live_stdin: start and restart honor seed, seat and speed and reset active commands" {
     let seed = LaunchSeed { entropy: 8299u32 }
     assert seed.select(.Null,42u32)==42u32
