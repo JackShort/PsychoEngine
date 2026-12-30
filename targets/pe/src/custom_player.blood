@@ -34,10 +34,11 @@ pub struct CompileOutcome {
     pub threaded_client: Option<str>
 }
 
-/// Desktop adds platform services to the shared project runtime (zero author-only `pe.ffi.codecs`).
-priv const PLAYER_NEEDS: [str; 7] = [
+/// Desktop adds platform services to the shared project runtime (zero author-only `pe.ffi.codecs`,
+/// and zero OpenSSL/QUIC `pe.ffi.net-tls` unless `pe-network` is explicitly linked).
+priv const PLAYER_NEEDS: [str; 6] = [
     "objc", "pe-project", "pe-script", "pe.ffi.sdl3", "pe.ffi.wgpu",
-    "pe.ffi.crash", "pe.ffi.net-tls",
+    "pe.ffi.crash",
 ]
 
 /// Gathers a custom **`desktop`** player workspace with `chosen` first-party and `outside`
@@ -107,6 +108,8 @@ fn PlayerFiles.gather_runtime(
     }
 
     let live_cinema = false
+    let live_network = false
+    let live_voip = false
     for i in 0u64..chosen.len() {
         let id = chosen[i].0.clone()
         let name = chosen[i].1.clone()
@@ -124,14 +127,26 @@ fn PlayerFiles.gather_runtime(
             p.in_world.push(name.clone())
             specs.push(name)
         } else {
-            // The optional sequence transport is a presentation dependency,
-            // not a world plugin. It owns no simulation state or tick hook.
+            // Optional presentation/transport plugins do not own a world.WorldPlugin SimState.
             if is_web && name == "pe-cinema" {
                 live_cinema = true
+                wanted.push(name.clone())
+            } else if name == "pe-network" {
+                live_network = true
+                wanted.push(name.clone())
+            } else if name == "pe-voip" {
+                live_voip = true
                 wanted.push(name.clone())
             }
             p.not_in_world.push(move id)
         }
+    }
+
+    let has_network = live_network || p.in_world.contains("pe-network")
+    let has_voip = live_voip || p.in_world.contains("pe-voip")
+    if !is_web && has_network {
+        // Gate OpenSSL / QUIC TLS FFI strictly on `pe-network` being linked.
+        wanted.push("pe.ffi.net-tls")
     }
 
     p.copy_transitive_deps(root, known, mut wanted, mut members, is_web)?
@@ -141,18 +156,20 @@ fn PlayerFiles.gather_runtime(
     specs.sort()
 
     p.put("workspace.blood", player_workspace(members.view_of()))
-    p.add_runtime_sources(root, is_web, live_cinema)?
+    p.add_runtime_sources(root, RuntimeFeatures { web: is_web, cinema: live_cinema, network: has_network, voip: has_voip })?
     p.put("program/src/linked.blood", linked_set_for(namespace_of(pkg_name), specs.view_of()))
+    let dependencies = p.in_world.clone()
+    if has_network && !dependencies.contains("pe-network") { dependencies.push("pe-network") }
+    if has_voip && !dependencies.contains("pe-voip") { dependencies.push("pe-voip") }
     if is_web {
-        let dependencies = p.in_world.clone()
-        if live_cinema { dependencies.push("pe-cinema") }
+        if live_cinema && !dependencies.contains("pe-cinema") { dependencies.push("pe-cinema") }
         let manifest = web_player_manifest(dependencies.view_of())
         p.put("package.blood", manifest.clone())
         p.put("program/package.blood", manifest)
         p.put("program/src/lib.blood", web_player_program(p.in_world.view_of()))
     } else {
-        p.put("program/package.blood", player_manifest(p.in_world.view_of()))
-        p.put("program/src/main.blood", player_program(p.in_world.view_of()))
+        p.put("program/package.blood", player_manifest(dependencies.view_of()))
+        p.put("program/src/main.blood", player_program(p.in_world.view_of(), has_network))
     }
     .Ok(move p)
 }

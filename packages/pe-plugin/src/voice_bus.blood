@@ -1,0 +1,118 @@
+/// Domain-agnostic external stereo voice bus seam (`ListenerPose`, `ExternalVoiceBlock`,
+/// `ExternalVoiceBus`, and zero-sized dormant `NoExternalVoiceBus`).
+///
+/// Core `packages/sound` depends ONLY on this narrow interface (never on `plugins/voip`),
+/// allowing spatial VOIP mixers or other external stereo voice producers to mix directly
+/// into `sound.Mixer` / `sound.Booth` / `sound.Playback` before the master bus gain and
+/// limiter with ZERO heap allocations in steady state and O(1) cost when dormant.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_plugin
+
+/// Compact 3D listener world pose and orthonormal head basis (`48 B < 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct ListenerPose {
+    pub pos: [f32; 3]
+    pub forward: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+}
+
+@deterministic
+pub fn ListenerPose.default() -> ListenerPose {
+    ListenerPose {
+        pos: [0.0f32, 0.0f32, 0.0f32]
+        forward: [0.0f32, 0.0f32, -1.0f32]
+        right: [1.0f32, 0.0f32, 0.0f32]
+        up: [0.0f32, 1.0f32, 0.0f32]
+    }
+}
+
+/// Owned pre-mixed stereo PCM block for decoupled sideband submission into `sound.Mixer`
+/// via `Conductor.submit_external_stereo_block` / `Mixer.mix_external_stereo_block`.
+pub struct ExternalVoiceBlock {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+pub fn ExternalVoiceBlock.new(left: [f32], right: [f32]) -> ExternalVoiceBlock {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let l = Vec.with_capacity<f32>(n)
+    let r = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        l.push(left[i])
+        r.push(right[i])
+    }
+    ExternalVoiceBlock { left: move l, right: move r }
+}
+
+pub fn ExternalVoiceBlock.len(b: ExternalVoiceBlock) -> u64 {
+    if b.left.len() < b.right.len() { b.left.len() } else { b.right.len() }
+}
+
+pub fn ExternalVoiceBlock.is_empty(b: ExternalVoiceBlock) -> bool {
+    b.len() == 0u64
+}
+
+/// Narrow zero-allocation external stereo voice bus seam mixed directly into `sound.Mixer`
+/// before the master bus gain and limiter.
+///
+/// Implementations (such as `pe_voip.VoipVoiceBus`) MUST return `false` in O(1) from
+/// `is_active` when dormant and perform ZERO heap allocations inside `mix_add_stereo`.
+pub trait ExternalVoiceBus {
+    /// Returns true only when this voice bus is enabled and ready to contribute audio (O(1)).
+    fn is_active(b: Self) -> bool
+
+    /// Synchronizes the current 3D listener position and head orientation basis.
+    fn set_listener_pose(mut b: Self, pose: ListenerPose)
+
+    /// Mixes up to `frames` stereo samples (typically `<= 240`, e.g. `PART = 128`) and ADDS
+    /// them into `out_left[0..frames]` and `out_right[0..frames]` with ZERO heap allocations.
+    /// Returns true if any non-silent audio was added.
+    fn mix_add_stereo(
+        mut b: Self,
+        frames: u64,
+        mut out_left: [f32],
+        mut out_right: [f32],
+    ) -> bool
+}
+
+/// Zero-sized dormant `ExternalVoiceBus` (`0 B`, 0 heap allocations, O(1) compile-time no-op).
+@derive(Copy, Eq, Show)
+pub struct NoExternalVoiceBus {}
+
+impl ExternalVoiceBus for NoExternalVoiceBus {
+    fn is_active(_b: NoExternalVoiceBus) -> bool { false }
+
+    fn set_listener_pose(mut _b: NoExternalVoiceBus, _pose: ListenerPose) {}
+
+    fn mix_add_stereo(
+        mut _b: NoExternalVoiceBus,
+        _frames: u64,
+        mut _out_left: [f32],
+        mut _out_right: [f32],
+    ) -> bool {
+        false
+    }
+}
+
+test "voice_bus_no_external_voice_bus_is_strictly_dormant_and_zero_alloc" {
+    let bus = NoExternalVoiceBus {}
+    let pose = ListenerPose.default()
+    let left: [f32; 4] = [0.25f32, -0.5f32, 0.125f32, 0.0f32]
+    let right: [f32; 4] = [-0.25f32, 0.5f32, -0.125f32, 0.0f32]
+
+    let alloc0 = std.perf.heap_allocs()
+    assert !ExternalVoiceBus.is_active(bus)
+    ExternalVoiceBus.set_listener_pose(mut bus, pose)
+    let added = ExternalVoiceBus.mix_add_stereo(mut bus, 4u64, mut left, mut right)
+    let alloc1 = std.perf.heap_allocs()
+
+    assert !added
+    assert alloc1 == alloc0
+    assert left[0u64] == 0.25f32 && right[1u64] == 0.5f32
+
+    let blk = ExternalVoiceBlock.new(left, right)
+    assert !blk.is_empty() && blk.len() == 4u64
+    assert blk.left[0u64] == 0.25f32 && blk.right[1u64] == 0.5f32
+}

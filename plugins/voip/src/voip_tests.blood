@@ -1,16 +1,12 @@
-/// Verification tests for 48 kHz Spatial VOIP Ambisonics + Ray-Acoustics Mixer (`voip_mixer.blood`):
-/// 1. Lateral speaker FOA & SOA Ambisonics + HRTF spatial panning:
-///    - Left speaker -> Left vs Right ear energy ratio > 4x!
-///    - Right speaker -> Right vs Left ear energy ratio > 4x (mirror symmetry)!
-///    - Front center speaker -> balanced L == R!
-///    - 180-degree Wigner-D listener head rotation flips Left speaker to Right ear!
-/// 2. Ray-traced room acoustics (`pe_plugin.RayAcousticsResult` fixtures):
-///    - Unoccluded vs behind concrete wall -> dramatic occlusion attenuation + high-frequency LPF rolloff!
-///    - Early reflections + RT60 late reverb tail rings out after dry speech stops!
-/// 3. Master bus `Limiter` prevents clipping above full scale (`peak <= 1.0`).
+/// Verification tests for `pe-voip` (`VoipSpatialMixer` + `VoipVoiceBus` over
+/// `pe_plugin.ExternalVoiceBus` into `sound.Booth` / `sound.Mixer`):
+/// 1. Lateral speaker FOA & SOA Ambisonics + HRTF spatial panning (> 4x energy ratio & 180° head turn).
+/// 2. Ray-traced room acoustics (`pe_plugin.RayAcousticsResult` fixtures): occlusion LPF & RT60 tail.
+/// 3. Master bus `sound.Limiter` prevents clipping above full scale (`peak <= 1.0`).
 /// 4. Strict ZERO heap allocations (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` AND
-///    `std.perf.heap_allocs() == 0`) across steady-state 960-sample (20 ms @ 48 kHz) callbacks!
-namespace sound
+///    `std.perf.heap_allocs() == 0`) in BOTH standalone 960-sample callbacks AND `sound.Booth.mix_with_voice`!
+/// 5. Strictly O(1) zero-alloc dormancy when `VoipVoiceBus` is never enabled.
+namespace pe_voip
 
 priv fn voip_energy(xs: [f32]) -> f64 {
     let s = 0.0f64
@@ -46,7 +42,7 @@ priv fn mix_voip_960_zero_alloc(
 }
 
 test "voip_spatial_mixer_ambisonics_lateral_panning_exceeds_4x_energy_ratio_and_head_tracking" {
-    let orders: [AmbisonicOrder; 2] = [.First, .Second]
+    let orders: [sound.AmbisonicOrder; 2] = [.First, .Second]
     for oi in 0u64..2u64 {
         let order = orders[oi]
 
@@ -125,8 +121,6 @@ test "voip_spatial_mixer_ambisonics_lateral_panning_exceeds_4x_energy_ratio_and_
 }
 
 test "voip_spatial_mixer_ray_acoustics_occlusion_lpf_and_rt60_reverb_tail" {
-    // Construct clear-LOS vs concrete-wall-occluded `pe_plugin.RayAcousticsResult` fixtures
-    // (full BVH ray-trace -> `VoipSpatialMixer` integration is covered in `packages/pe-verify`).
     let listener: [f32; 3] = [0.0f32, 1.7f32, 0.0f32]
     let clear_pos: [f32; 3] = [0.0f32, 1.7f32, -1.5f32]
     let occluded_pos: [f32; 3] = [0.0f32, 1.7f32, -4.0f32]
@@ -260,4 +254,60 @@ test "voip_spatial_mixer_zero_heap_allocs_and_master_limiter" {
         assert std.f32.is_finite(out_l[i]) && std.f32.is_finite(out_r[i])
         assert std.f32.abs(out_l[i]) <= 1.001f32 && std.f32.abs(out_r[i]) <= 1.001f32
     }
+}
+
+test "voip_voice_bus_dormant_zero_alloc_and_booth_external_voice_seam" {
+    // 1. Dormant VoipVoiceBus allocates 0 bytes and incurs 0 heap allocs during sound.Booth.mix_with_voice!
+    let bm0 = sound.Mixer.new(48000.0f64, 0.0f32)
+    bm0.exact = true
+    bm0.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+    let booth0 = sound.Booth.new(move bm0)
+    let dormant = VoipVoiceBus.new()
+    assert !dormant.is_enabled() && !pe_plugin.ExternalVoiceBus.is_active(dormant)
+    booth0.mix_with_voice(mut dormant)
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..4u64 {
+        booth0.mix_with_voice(mut dormant)
+    }
+    assert std.perf.heap_allocs() == a0
+
+    // 2. Active VoipVoiceBus over sound.Booth.mix_with_voice -> ZERO heap allocs + >4x lateral separation!
+    let bm = sound.Mixer.new(48000.0f64, 0.0f32)
+    bm.exact = true
+    bm.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+    let booth = sound.Booth.new(move bm)
+    let voice_bus = VoipVoiceBus.new()
+    voice_bus.enable(.Second, 8u64)
+    voice_bus.set_seat_pose(2u16, [-2.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let dry_ac = VoipAcousticParams.clear_line_of_sight()
+    dry_ac.wet_send = 0.0f32
+    voice_bus.set_seat_acoustics(2u16, dry_ac)
+
+    let voice_960 = Vec.filled<f32>(VOIP_MIX_FRAME, 0.0f32)
+    for i in 0u64..VOIP_MIX_FRAME {
+        let t = i.to_f32() / 48000.0f32
+        voice_960[i] = 0.35f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 900.0f32 * t)
+            + 0.25f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 2100.0f32 * t)
+    }
+    voice_bus.submit_seat_pcm(2u16, voice_960.view_of())
+    voice_bus.submit_seat_pcm(2u16, voice_960.view_of())
+
+    // Prime 1 part, then verify strict ZERO heap allocations on steady-state Booth.mix_with_voice!
+    booth.mix_with_voice(mut voice_bus)
+    let allocs_before = std.perf.heap_allocs()
+    let vl = 0.0f64
+    let vr = 0.0f64
+    for _ in 0u64..10u64 {
+        booth.mix_with_voice(mut voice_bus)
+        for f in 0u64..sound.PART {
+            let l = booth.part[2u64 * f]
+            let r = booth.part[2u64 * f + 1u64]
+            assert std.f32.is_finite(l) && std.f32.is_finite(r)
+            vl += (l * l).to_f64()
+            vr += (r * r).to_f64()
+        }
+    }
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0u64
+    assert vl > 0.5f64 && vl > vr * 4.0f64
 }

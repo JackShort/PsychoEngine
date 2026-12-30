@@ -82,6 +82,9 @@ pub struct WebSoundBank {
     live_ready: bool = false
     pub conductor: sound.Conductor
     pub mixer: sound.Mixer
+    // #if pe-voip
+    pub voip: pe_voip.VoipVoiceBus = pe_voip.VoipVoiceBus.new()
+    // #endif pe-voip
     pub frames_rendered: u64
     pub last_out: str
     pub last_pcm: Vec<f32>
@@ -337,6 +340,7 @@ pub fn WebSoundBank.control(mut b: WebSoundBank, command_json: str) -> Result<st
             }
         }
     }
+    // #if pe-voip
     if op == "voipEnable" {
         let order_n = j_f64_or(v, "order", 1.0).to_u32()
         let max_seats = j_f64_or(v, "maxSeats", 16.0).to_u64()
@@ -376,6 +380,7 @@ pub fn WebSoundBank.control(mut b: WebSoundBank, command_json: str) -> Result<st
         b.last_err = ""
         return .Ok(move out)
     }
+    // #endif pe-voip
     let err = "Unsupported WebSoundBank control op '${op}'"
     b.last_err = err.clone()
     .Err(move err)
@@ -415,36 +420,47 @@ pub fn WebSoundBank.sync_from_plugins(mut b: WebSoundBank, plugins: WebPluginSet
     false
 }
 
-/// Mounts the zero-allocation 48 kHz `VoipSpatialMixer` inside `WebSoundBank.mixer`.
+// #if pe-voip
+/// Mounts the zero-allocation 48 kHz `pe_voip.VoipSpatialMixer` inside `WebSoundBank.voip`.
 pub fn WebSoundBank.enable_voip(mut b: WebSoundBank, order: sound.AmbisonicOrder, max_seats: u64) {
     b.ensure_live()
-    b.mixer.enable_voip(order, max_seats)
+    b.voip.enable(order, max_seats)
 }
 
-/// Updates a remote VOIP seat's 3D world position, gain, and mute state in `WebSoundBank.mixer`.
+/// Updates a remote VOIP seat's 3D world position, gain, and mute state in `WebSoundBank.voip`.
 pub fn WebSoundBank.set_voip_seat_pose(mut b: WebSoundBank, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) {
     b.ensure_live()
-    b.mixer.voip_set_seat_pose(seat_id, world_pos, gain, muted)
+    b.voip.set_seat_pose(seat_id, world_pos, gain, muted)
 }
 
-/// Applies ray-traced acoustics to a remote VOIP seat in `WebSoundBank.mixer`.
+/// Applies ray-traced acoustics to a remote VOIP seat in `WebSoundBank.voip`.
 pub fn WebSoundBank.set_voip_seat_ray_acoustics(mut b: WebSoundBank, seat_id: u16, res: pe_plugin.RayAcousticsResult) {
     b.ensure_live()
-    b.mixer.voip_set_seat_ray_acoustics(seat_id, res)
+    b.voip.set_seat_ray_acoustics(seat_id, res)
 }
 
-/// Submits a decoded 48 kHz mono voice PCM frame into `WebSoundBank.mixer`'s `VoipSpatialMixer` (0 allocs!).
+/// Submits a decoded 48 kHz mono voice PCM frame into `WebSoundBank.voip` (0 allocs!).
 pub fn WebSoundBank.submit_voip_pcm_960(mut b: WebSoundBank, seat_id: u16, pcm: [f32]) {
     b.ensure_live()
-    b.mixer.voip_submit_seat_pcm(seat_id, pcm)
+    b.voip.submit_seat_pcm(seat_id, pcm)
 }
+// #endif pe-voip
 
 /// Renders `frames` of interleaved stereo 48 kHz `f32` PCM (`frames * 2` floats) from `packages/sound.Mixer`.
 pub fn WebSoundBank.render_stereo(mut b: WebSoundBank, frames: u64) -> Vec<f32> {
     b.ensure_live()
     let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
     if frames == 0u64 { return out }
-    b.mixer.render(mut out.items.slice_mut(0u64, out.len()), 2u64)
+    let mixed_ext = false
+    // #if pe-voip
+    if b.voip.is_enabled() {
+        b.mixer.render_with_voice(mut out.items.slice_mut(0u64, out.len()), 2u64, mut b.voip)
+        mixed_ext = true
+    }
+    // #endif pe-voip
+    if !mixed_ext {
+        b.mixer.render(mut out.items.slice_mut(0u64, out.len()), 2u64)
+    }
     b.frames_rendered += frames
     out
 }
@@ -601,6 +617,7 @@ test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
         1u32, 1u64, 1u64, 12u64, "web-hall", [3.0f32, 1.7f32, 0.0f32], [0.0f32, 1.7f32, 0.0f32], move ray_res,
     )
     bank_amb.set_ray_acoustics_probe(probe)
+    // #if pe-voip
     bank_amb.enable_voip(.Second, 8u64)
     bank_amb.set_voip_seat_pose(3u16, [-2.5f32, 0.0f32, 0.0f32], 1.0f32, false)
     let voice = Vec.filled<f32>(960u64, 0.0f32)
@@ -608,6 +625,7 @@ test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
         voice[i] = 0.4f32 * std.f32.sin(6.2831853f32 * 300.0f32 * i.to_f32() / 48000.0f32)
     }
     bank_amb.submit_voip_pcm_960(3u16, voice.view_of())
+    // #endif pe-voip
 
     let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
     let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
@@ -645,9 +663,11 @@ test "w12c_7_web_sound_bank_control_spatial_mode_and_voip" {
     assert bank_ctl.mixer.spatial_mode == .AmbisonicsSoa
     assert bank_ctl.stream.spatial_mode == .AmbisonicsSoa
 
+    // #if pe-voip
     assert bank_ctl.control("{\"op\":\"voipEnable\",\"order\":2,\"maxSeats\":8}") is .Ok(_)
     assert bank_ctl.control("{\"op\":\"voipSeat\",\"seatId\":5,\"worldPos\":[2.0,0.0,0.0],\"gain\":1.0,\"muted\":false}") is .Ok(_)
-    assert bank_ctl.mixer.has_voip()
+    assert bank_ctl.voip.is_enabled()
+    // #endif pe-voip
 
     let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
     let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }

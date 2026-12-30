@@ -1781,6 +1781,7 @@ fn heard_from_view(mut slot: DesktopViewValue, a: world.Arcade) -> sound.SoundSc
     heard_with_hud(a, slot.value)
 }
 
+// #if pe-network
 /// Parses `"127.0.0.1:4433"`, `"localhost:4433"`, or `"https://127.0.0.1:4433/room"` into `(PeNetAddr, sni)`.
 pub fn parse_desktop_net_host(raw: str) -> Option<(pe.ffi.net_tls.PeNetAddr, str)> {
     let s = raw.trim()
@@ -1976,6 +1977,7 @@ pub fn DesktopMultiplayerClient.destroy(mut c: DesktopMultiplayerClient) needs {
     if std.mem.replace(mut c.opus_enc, .None) is .Some(enc) { enc.destroy() }
     if std.mem.replace(mut c.opus_dec, .None) is .Some(dec) { dec.destroy() }
 }
+// #endif pe-network
 
 /// Complete live runtime session for playing a project from disk with:
 /// - Live `world.Run` backed by `world.VenomScriptModule` and ALL 14 runtime `pe_stock.DesktopPluginSet` plugins
@@ -2073,6 +2075,7 @@ pub struct PlaySession {
     dev_last_poll_ns: u64 = 0u64
     /// Audio asset load diagnostics.
     pub audio_errors: Vec<str>
+    // #if pe-network
     /// Opt-in desktop multiplayer client rollback predictor + 48 kHz Opus Spatial VOIP state.
     pub multiplayer: Option<DesktopMultiplayerClient> = .None
     /// Optional live SDL3 48 kHz mono microphone capture handle for multiplayer VOIP (`.None` when off/headless).
@@ -2081,6 +2084,7 @@ pub struct PlaySession {
     pub voip_mic_enabled: bool = false
     /// Tracks whether lazy `AudioMic.open_48k()` was already attempted for this session.
     voip_mic_tried: bool = false
+    // #endif pe-network
 }
 
 /// Opens a project session with disk saves, progress store, crash journal recovery, and settings.
@@ -2385,8 +2389,12 @@ pub fn PlaySession.is_running(s: PlaySession) -> bool {
 }
 
 fn PlaySession.can_retry_fault(s: PlaySession) -> bool {
+    let mp_idle = true
+    // #if pe-network
+    mp_idle = s.multiplayer is .None
+    // #endif pe-network
     !s.fault.is_empty() && (s.mode == "playing" || s.mode == "paused")
-        && s.run is .Some(_) && s.multiplayer is .None && s.replay_until == 0u32
+        && s.run is .Some(_) && mp_idle && s.replay_until == 0u32
 }
 
 /// A failed tick cannot dispatch a game's own restart action. Retry from
@@ -2704,8 +2712,9 @@ fn PlaySession.hear_committed(
     speaker.tick_world(run.state.tick, scene_audio, news.view_of(), run.state.play)
 }
 
+// #if pe-network
 /// Enables live desktop client-side `WorldRollbackPredictor` + 48 kHz Opus Spatial VOIP on `s`
-/// and mounts `VoipSpatialMixer` inside `speaker`.
+/// and mounts `VoipSpatialMixer` inside `speaker` when `pe-voip` is linked.
 pub fn PlaySession.enable_multiplayer_client(
     mut s: PlaySession,
     seat_id: u16,
@@ -2713,12 +2722,15 @@ pub fn PlaySession.enable_multiplayer_client(
     config: pe_network.WorldRollbackConfig,
     mut speaker: SoundOutput,
 ) -> Result<(), str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+    let _ = speaker.mode
     let mp = DesktopMultiplayerClient.new(seat_id, entity_id, config)
     if s.run.take() is .Some(run) {
         mp.rollback.seed_initial(run)
         s.run = .Some(move run)
     }
-    speaker.enable_voip(.First, sound.VOIP_MIX_DEFAULT_MAX_SEATS)
+    // #if pe-voip
+    speaker.enable_voip(.First, pe_voip.VOIP_MIX_DEFAULT_MAX_SEATS)
+    // #endif pe-voip
     if std.mem.replace(mut s.multiplayer, .Some(move mp)) is .Some(old) {
         old.destroy()
     }
@@ -3052,7 +3064,10 @@ priv fn PlaySession.handle_multiplayer_payload(
                     }
                     let gain = match v.get_view("gain") { .Some(g) => (g.as_f64() ?? 1.0).to_f32(), .None => 1.0f32 }
                     let muted = match v.get_view("muted") { .Some(.Bool { value }) => value, _ => false }
+                    let _ = (sid, pos, gain, muted)
+                    // #if pe-voip
                     speaker.set_voip_seat_pose(sid.to_u16(), pos, gain, muted)
+                    // #endif pe-voip
                     return true
                 }
             } else if !kind.is_empty() {
@@ -3304,6 +3319,9 @@ pub fn PlaySession.receive_voip_wire_to_speaker(
     }
     s.multiplayer = .Some(move mp)
 
+    let _ = seat_pos
+    let _ = speaker.mode
+    // #if pe-voip
     speaker.set_voip_seat_pose(sid, seat_pos, 1.0f32, false)
     if s.run.take() is .Some(run) {
         // #if pe-audio
@@ -3322,6 +3340,7 @@ pub fn PlaySession.receive_voip_wire_to_speaker(
     if decoded_ok {
         speaker.submit_voip_pcm_960(sid, pcm_buf.view_of())
     }
+    // #endif pe-voip
     .Ok(decoded_ok)
 }
 
@@ -3331,6 +3350,7 @@ pub fn PlaySession.close_multiplayer_client(mut s: PlaySession) needs { pe.ffi.s
         mp.destroy()
     }
 }
+// #endif pe-network
 
 fn PlaySession.step_with_worker(
     mut s: PlaySession,
@@ -3371,7 +3391,10 @@ fn PlaySession.step_with_worker(
     let .Some(run) = s.run.take() else { return 0u32 }
     let events_before = run.events.len()
     let levels = run.state.play.runtime.levels is .Some(_)
-    let mp_active = s.multiplayer is .Some(_) && s.mode == "playing"
+    let mp_active = false
+    // #if pe-network
+    mp_active = s.multiplayer is .Some(_) && s.mode == "playing"
+    // #endif pe-network
     let room = s.ticks.most(duration.to_f64() * 0.000001f64)
     let most = if levels { std.f64.clamp(30.0f64 * s.speed, 30.0f64, 240.0f64).to_u32() } else { room }
     let due = if moving && s.carry > 0i64 { (s.carry / PLAY_SECOND_NS.to_i64()).to_u32() } else { 0u32 }
@@ -3399,7 +3422,10 @@ fn PlaySession.step_with_worker(
             // beside the next picture. A late input starts a new batch.
             if s.ticks.beside > 0u32 || played >= most { break }
             if s.ticks.active { s.ticks.forget(mut s.compiled) }
+            let handled_mp = false
+            // #if pe-network
             if mp_active {
+                handled_mp = true
                 let pulse = is_first && devices.menu.pending()
                 let stamps = if is_first && devices.focused && !s.ui.is_menu_open() {
                     devices.input.queue.subticks()
@@ -3427,7 +3453,9 @@ fn PlaySession.step_with_worker(
                     s.ticks.here += 1u32
                     s.ticks.measure(std.perf.now_ns() - start)
                 }
-            } else {
+            }
+            // #endif pe-network
+            if !handled_mp {
                 s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, is_first)
                 if first_tick is .None { first_tick = .Some(before + 1u32) }
                 let start = std.perf.now_ns()
@@ -3504,7 +3532,9 @@ fn PlaySession.step_with_worker(
     }
     if !s.fault.is_empty() || !s.is_running() { s.ticks.forget(mut s.compiled) }
     if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
+    // #if pe-network
     s.smooth_multiplayer(duration.to_f32() * 1.0e-9f32)
+    // #endif pe-network
     s.tell_phase(mut speaker)
     played
 }
@@ -3745,7 +3775,9 @@ fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
 /// Clean shutdown: flushes pending progress, saves settings and custom keybindings, clears crash
 /// journal, marks recovery seen when played, and silences rumble motors.
 pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u64) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    // #if pe-network
     s.close_voip_mic()
+    // #endif pe-network
     s.leave_opening()
     close_desktop_guests(mut s.old_guests)
     s.close_compiled_bridge()
@@ -5068,7 +5100,9 @@ needs {
     pe.ffi.wgpu.MetalVramObjc,
     objc.ObjcArc,
     pe.ffi.crash.CrashRaw,
+    // #if pe-network
     pe.ffi.net_tls.NetTlsRaw,
+    // #endif pe-network
     pe_script.GameDlRaw,
     std.Unsafe,
 } {
@@ -5267,6 +5301,7 @@ needs {
     session.settings.apply_to(mut devices, mut speaker)
     session.begin_sound(mut speaker)
 
+    // #if pe-network
     if desktop_multiplayer_target(project_copy) is .Some((mp_host, mp_seat, mp_entity, mp_cfg)) {
         if session.connect_multiplayer(mp_host, mp_seat, mut speaker, mp_entity, mp_cfg) is .Err(why) {
             std.sys.Stdio.eprintln("player-desktop: multiplayer connect (${mp_host}): ${why}")
@@ -5275,6 +5310,7 @@ needs {
             let _ = session.enable_voip_mic()
         }
     }
+    // #endif pe-network
 
     let tick_worker = DesktopTickWorker.start()
     let exit_code = play_until_closed_session(
@@ -5304,7 +5340,9 @@ needs {
     let win_min = (window.seen.flags & pe.ffi.sdl3.SEEN_MINIMIZED) != 0u32
     placement.keep(window.id, settled_win, window.modes.pending() is .Some(_), win_min)
     if move editor is .Some(ed) { LiveStdinEditor.close(move ed) }
+    // #if pe-network
     session.close_multiplayer_client()
+    // #endif pe-network
     if session.mode != "failure" {
         session.close(mut devices, now_end)
     }
@@ -5386,7 +5424,9 @@ needs {
     pe.ffi.wgpu.MetalVramObjc,
     objc.ObjcArc,
     pe.ffi.crash.CrashRaw,
+    // #if pe-network
     pe.ffi.net_tls.NetTlsRaw,
+    // #endif pe-network
 } {
     let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
     let times = FrameTimesTracker.new()
@@ -5756,10 +5796,12 @@ needs {
         } else {
             session.step_turn(dt_ns, mut devices, hold.locked, mut speaker, now)
         }
+        // #if pe-network
         if session.multiplayer is .Some(_) {
             let mp_now_ms = ((now - started_ns) / 1_000_000u64).to_u32()
             let _ = session.pump_multiplayer_transport(mut speaker, mp_now_ms)
         }
+        // #endif pe-network
         let switched_level = false
         if ticks_played > 0u32 {
             let a_view_lvl: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
@@ -6300,6 +6342,7 @@ test "w12c6_desktop_play_session_enhanced_input_auto_bind_and_step" {
     }
 }
 
+// #if pe-network
 test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
         let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
@@ -6401,6 +6444,7 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
         assert session.multiplayer is .None
     }
 }
+// #endif pe-network
 
 test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
@@ -6416,7 +6460,7 @@ test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
             }
         }
         // Authored with standalone `"inputContexts"` and ZERO legacy `play.controls`!
-        let game_json = r##"{
+        let game_json = r#"{
             "schema": 1,
             "id": "w12d3-standalone-ic",
             "name": "W12D3 Standalone InputContexts",
@@ -6447,10 +6491,10 @@ test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
                     ]
                 }
             ]
-        }"##
-        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
-        let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
-"##
+        }"#
+        let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+        let script_src = r#"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
+"#
         std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
@@ -6512,6 +6556,7 @@ test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
     }
 }
 
+// #if pe-network
 test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
         let root = "tests/fixtures/first-game"
@@ -6527,9 +6572,9 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         }
 
         // Verify `desktop_voip_mic_wanted` honors `play.network.voip: true`.
-        let voip_game = r##"{"schema":1,"id":"w12d3-voip-cfg","name":"W12D3 Voip","scene":"main","seed":1,"tickLimit":60,"rules":"","environment":{},"terrain":{"form":"flat"},"play":{"network":{"host":"127.0.0.1:9000","voip":true}}}"##
+        let voip_game = r#"{"schema":1,"id":"w12d3-voip-cfg","name":"W12D3 Voip","scene":"main","seed":1,"tickLimit":60,"rules":"","environment":{},"terrain":{"form":"flat"},"play":{"network":{"host":"127.0.0.1:9000","voip":true}}}"#
         let voip_texts = world.ProjectTexts.new(voip_game)
-        let _ = voip_texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[]}"##)
+        let _ = voip_texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[]}"#)
         let proj_voip = world.read_project_playable(voip_texts).project
         if std.sys.Env.var("PE_VOIP_MIC") is .None {
             assert desktop_voip_mic_wanted(proj_voip)
@@ -6586,6 +6631,7 @@ test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
         assert session.voip_mic is .None && !session.voip_mic_enabled && !session.voip_mic_tried
     }
 }
+// #endif pe-network
 
 test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
@@ -6600,7 +6646,7 @@ test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
                 .Err(_) => {}
             }
         }
-        let game_json = r##"{
+        let game_json = r#"{
             "schema": 1,
             "id": "w12d3-ray-audio",
             "name": "W12D3 RayAcoustics Graphless",
@@ -6619,10 +6665,10 @@ test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
                     }
                 }
             }
-        }"##
-        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
-        let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
-"##
+        }"#
+        let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+        let script_src = r#"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
+"#
         std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
@@ -6643,6 +6689,7 @@ test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
     }
 }
 
+// #if pe-network
 test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopback" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
         let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
@@ -6747,6 +6794,7 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         session.close_multiplayer_client()
     }
 }
+// #endif pe-network
 
 test "W13B-6: desktop_load_project_hair_assets loads stored HGRM hair blobs from .engine/blobs and assets/hair" {
     provide { std.sys.SystemFs } {

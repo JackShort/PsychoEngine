@@ -42,6 +42,9 @@ priv struct SoundDial {
 priv struct SoundBox {
     orders: Vec<sound.Orders>
     spatial: Vec<sound.SpatialSync>
+    // #if pe-voip
+    voip: Vec<pe_voip.VoipSyncBatch>
+    // #endif pe-voip
     /// Voices that came to their end
     ended: Vec<u64>
 }
@@ -49,6 +52,9 @@ priv struct SoundBox {
 /// What the mixing thread owns
 priv struct SoundJob {
     booth: sound.Booth
+    // #if pe-voip
+    voip: pe_voip.VoipVoiceBus
+    // #endif pe-voip
     ring: pe.ffi.sdl3.AudioRing
     dial: std.sync.Shared<SoundDial>
     letters: std.sync.Shared<std.sync.Mutex<SoundBox>>
@@ -80,6 +86,10 @@ pub struct SoundOutput {
     thread: Option<std.sys.Thread<()>>
     /// The mix of a run that goes to a file. One, or none where a thread mixes.
     here: Vec<sound.Booth>
+    // #if pe-voip
+    voip_pending: pe_voip.VoipSyncBatch = pe_voip.VoipSyncBatch.new()
+    voip_here: pe_voip.VoipVoiceBus = pe_voip.VoipVoiceBus.new()
+    // #endif pe-voip
     tape: sound.Tape
     ended: Vec<u64>
     connected: bool
@@ -122,7 +132,11 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
             longest: std.sync.Atomic.new<u64>(0u64), closing: std.sync.Atomic.new<bool>(false)
     })
     let letters = std.sync.Shared.new_mutex<SoundBox>(SoundBox {
-        orders: Vec.new<sound.Orders>(), spatial: Vec.new<sound.SpatialSync>(), ended: Vec.new<u64>()
+        orders: Vec.new<sound.Orders>(), spatial: Vec.new<sound.SpatialSync>(),
+        // #if pe-voip
+        voip: Vec.new<pe_voip.VoipSyncBatch>(),
+        // #endif pe-voip
+        ended: Vec.new<u64>(),
     })
     let here = Vec.new<sound.Booth>()
     let state = "silent"
@@ -130,7 +144,15 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
         here.push(move booth)
         .None
     } else {
-        let job = SoundJob { booth: move booth, ring, dial: std.sync.Shared.share(dial), letters: std.sync.Shared.share(letters) }
+        let job = SoundJob {
+            booth: move booth,
+            // #if pe-voip
+            voip: pe_voip.VoipVoiceBus.new(),
+            // #endif pe-voip
+            ring,
+            dial: std.sync.Shared.share(dial),
+            letters: std.sync.Shared.share(letters),
+        }
         match start_mixing(move job) {
             .Ok(running) => .Some(move running)
             .Err(why) => {
@@ -204,11 +226,22 @@ priv fn start_mixing(move job: SoundJob) -> Result<std.sys.Thread<()>, str> need
 
 /// The mixing thread
 priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
-    let SoundJob { booth, ring, dial, letters } = move job
+    let SoundJob {
+        booth,
+        // #if pe-voip
+        voip,
+        // #endif pe-voip
+        ring,
+        dial,
+        letters,
+    } = move job
     let _ = pe.ffi.sdl3.Sdl3Raw.audio_raise_thread()
     // This list and the one in the box change places, so both keep their memory.
     let inbox = Vec.with_capacity<sound.Orders>(16u64)
     let spatial_inbox = Vec.with_capacity<sound.SpatialSync>(8u64)
+    // #if pe-voip
+    let voip_inbox = Vec.with_capacity<pe_voip.VoipSyncBatch>(8u64)
+    // #endif pe-voip
     while !std.sync.Shared.with(dial, { d => d.closing.load(.Acquire) }) {
         let pace = sound.Pace.numbered(std.sync.Shared.with(dial, { d => d.pace.load(.Acquire) }))
         let look = ring_look(ring)
@@ -217,6 +250,9 @@ priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
         let _ = std.sync.Shared.try_with_mutex(letters, { mut box =>
             std.mem.swap(mut box.orders, mut inbox)
             std.mem.swap(mut box.spatial, mut spatial_inbox)
+            // #if pe-voip
+            std.mem.swap(mut box.voip, mut voip_inbox)
+            // #endif pe-voip
             booth.tell(mut box.ended)
         })
         for i in 0u64..inbox.len() { booth.take(mut inbox[i], look.written) }
@@ -226,9 +262,25 @@ priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
             booth.take_spatial(move sync)
         }
         spatial_inbox.clear()
+        // #if pe-voip
+        for i in 0u64..voip_inbox.len() {
+            let vb = std.mem.replace(mut voip_inbox[i], pe_voip.VoipSyncBatch.new())
+            voip.apply_sync(move vb)
+        }
+        voip_inbox.clear()
+        // #endif pe-voip
         if step.due {
             let start = std.perf.now_ns()
-            booth.mix()
+            let mixed_ext = false
+            // #if pe-voip
+            if voip.is_enabled() {
+                booth.mix_with_voice(mut voip)
+                mixed_ext = true
+            }
+            // #endif pe-voip
+            if !mixed_ext {
+                booth.mix()
+            }
             let took = std.perf.now_ns() - start
             // Only this thread writes it.
             if took > std.sync.Shared.with(dial, { d => d.longest.load(.Relaxed) }) {
@@ -307,12 +359,25 @@ pub fn SoundOutput.tend(mut s: SoundOutput, now: u64, file_hz: u64 = 0u64) needs
     if s.mode == .File {
         s.look()
         s.send()
-        if file_hz > 0u64 {
-            // File mode always opens at 48 kHz. Each 60 Hz picture owns
-            // exactly 800 stereo frames, regardless of readback time.
-            let _ = s.tape.step(mut s.here[0u64].mixer, s.rate.to_u64() / file_hz)
-        } else {
-            let _ = s.tape.advance(mut s.here[0u64].mixer, now)
+        let mixed_ext = false
+        // #if pe-voip
+        if s.voip_here.is_enabled() {
+            if file_hz > 0u64 {
+                let _ = s.tape.step_with_voice(mut s.here[0u64].mixer, s.rate.to_u64() / file_hz, mut s.voip_here)
+            } else {
+                let _ = s.tape.advance_with_voice(mut s.here[0u64].mixer, now, mut s.voip_here)
+            }
+            mixed_ext = true
+        }
+        // #endif pe-voip
+        if !mixed_ext {
+            if file_hz > 0u64 {
+                // File mode always opens at 48 kHz. Each 60 Hz picture owns
+                // exactly 800 stereo frames, regardless of readback time.
+                let _ = s.tape.step(mut s.here[0u64].mixer, s.rate.to_u64() / file_hz)
+            } else {
+                let _ = s.tape.advance(mut s.here[0u64].mixer, now)
+            }
         }
         return
     }
@@ -350,19 +415,32 @@ priv fn SoundOutput.look(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
 priv fn SoundOutput.send(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     let has_orders = !s.conductor.orders.is_empty()
     let has_spatial = !s.conductor.spatial_sync.is_empty()
-    if !has_orders && !has_spatial { return }
+    let has_voip = false
+    // #if pe-voip
+    has_voip = !s.voip_pending.is_empty()
+    // #endif pe-voip
+    if !has_orders && !has_spatial && !has_voip { return }
     if !s.here.is_empty() {
         if has_orders { let _ = s.here[0u64].mixer.obey(mut s.conductor.orders) }
         if has_spatial { s.here[0u64].take_spatial(s.conductor.take_spatial_sync()) }
+        // #if pe-voip
+        if has_voip { s.voip_here.apply_sync(std.mem.replace(mut s.voip_pending, pe_voip.VoipSyncBatch.new())) }
+        // #endif pe-voip
         return
     }
     let orders = if has_orders { std.mem.replace(mut s.conductor.orders, sound.Orders.new()) } else { sound.Orders.new() }
     let spatial = if has_spatial { s.conductor.take_spatial_sync() } else { sound.SpatialSync.new() }
+    // #if pe-voip
+    let voip_batch = if has_voip { std.mem.replace(mut s.voip_pending, pe_voip.VoipSyncBatch.new()) } else { pe_voip.VoipSyncBatch.new() }
+    // #endif pe-voip
     // Nobody empties the box of a thread that never came.
     if s.thread is .None { return }
     std.sync.Shared.with_mutex(s.letters, { mut box =>
         if has_orders { box.orders.push(std.mem.replace(mut orders, sound.Orders.new())) }
         if has_spatial { box.spatial.push(std.mem.replace(mut spatial, sound.SpatialSync.new())) }
+        // #if pe-voip
+        if has_voip { box.voip.push(std.mem.replace(mut voip_batch, pe_voip.VoipSyncBatch.new())) }
+        // #endif pe-voip
     })
     s.ring.wake()
 }
@@ -387,29 +465,31 @@ pub fn SoundOutput.set_ray_acoustics_probe(mut s: SoundOutput, probe: pe_audio.R
 }
 // #endif pe-audio
 
-/// Mounts the zero-allocation 48 kHz `VoipSpatialMixer` inside the live `Booth`/`Mixer`.
+// #if pe-voip
+/// Mounts the zero-allocation 48 kHz `pe_voip.VoipSpatialMixer` inside the live `SoundOutput`.
 pub fn SoundOutput.enable_voip(mut s: SoundOutput, order: sound.AmbisonicOrder, max_seats: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
-    s.conductor.enable_voip(order, max_seats)
+    s.voip_pending.queue_enable(order, max_seats)
     s.send()
 }
 
 /// Updates a remote VOIP seat's 3D world position, gain, and mute state.
 pub fn SoundOutput.set_voip_seat_pose(mut s: SoundOutput, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
-    s.conductor.set_voip_seat_pose(seat_id, world_pos, gain, muted)
+    s.voip_pending.queue_seat_pose(seat_id, world_pos, gain, muted)
     s.send()
 }
 
 /// Updates a remote VOIP seat's ray-traced room acoustics (occlusion LPF + early reflections + RT60).
 pub fn SoundOutput.set_voip_seat_ray_acoustics(mut s: SoundOutput, seat_id: u16, move res: pe_plugin.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
-    s.conductor.set_voip_seat_ray_acoustics(seat_id, move res)
+    s.voip_pending.queue_seat_ray_acoustics(seat_id, move res)
     s.send()
 }
 
-/// Submits a decoded 48 kHz mono voice frame (e.g. 960 samples from Opus) to the mounted `VoipSpatialMixer`.
+/// Submits a decoded 48 kHz mono voice frame (e.g. 960 samples from Opus) to the mounted `pe_voip.VoipVoiceBus`.
 pub fn SoundOutput.submit_voip_pcm_960(mut s: SoundOutput, seat_id: u16, pcm: [f32]) needs { pe.ffi.sdl3.Sdl3Raw } {
-    s.conductor.submit_voip_pcm(seat_id, pcm)
+    s.voip_pending.queue_seat_pcm(seat_id, pcm)
     s.send()
 }
+// #endif pe-voip
 
 /// What a tick lets us hear: where the listener is, and the events that it wrote into the log. `jumped` is
 /// true for a tick that does not follow the last one.
@@ -636,6 +716,7 @@ test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delt
             1u32, 1u64, 1u64, 12u64, "desk-hall", [3.0f32, 1.7f32, 0.0f32], [0.0f32, 1.7f32, 0.0f32], move ray_res,
         )
         out_amb.set_ray_acoustics_probe(probe)
+        // #if pe-voip
         out_amb.enable_voip(.Second, 8u64)
         out_amb.set_voip_seat_pose(4u16, [2.0f32, 0.0f32, 0.0f32], 1.0f32, false)
         let voice = Vec.filled<f32>(960u64, 0.0f32)
@@ -643,6 +724,7 @@ test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delt
             voice[i] = 0.4f32 * std.f32.sin(6.2831853f32 * 330.0f32 * i.to_f32() / 48000.0f32)
         }
         out_amb.submit_voip_pcm_960(4u16, voice.view_of())
+        // #endif pe-voip
 
         let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
         let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-linked pe-menu pe-plugin pe-walk test-plugin unwrap "
             "art world sound interface render pe-stage").split()
 PLUGINS = ("ocean atmosphere vfx cloth deformer fluids vegetation audio character-animation "
-           "vehicles destruction crowds navigation npc ui network cinema terrain pcg").split()
+           "vehicles destruction crowds navigation npc ui network voip cinema terrain pcg").split()
 
 
 def prepare(root, stage):

@@ -408,15 +408,27 @@ pub fn Playback.packet_size(mut s:Playback,queued:u32,missed:u32) -> u32 {
 }
 
 pub fn Playback.render(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
-    s.device_packet(frames,mut output,false)
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    s.device_packet_with_voice(frames,mut output,false,mut no_voice)
+}
+
+/// Renders stereo audio together with an active `pe_plugin.ExternalVoiceBus` (zero allocs!).
+pub fn Playback.render_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],mut voice:V) -> Result<(),str> {
+    s.device_packet_with_voice(frames,mut output,false,mut voice)
 }
 
 /// The master output and one post-fader dry stereo pair per game bus.
 pub fn Playback.render_tap(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
-    s.device_packet(frames,mut output,true)
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    s.device_packet_with_voice(frames,mut output,true,mut no_voice)
 }
 
-priv fn Playback.device_packet(mut s:Playback,frames:u32,mut output:[f32],taps:bool) -> Result<(),str> {
+/// The master output and dry bus taps together with an active `pe_plugin.ExternalVoiceBus`.
+pub fn Playback.render_tap_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],mut voice:V) -> Result<(),str> {
+    s.device_packet_with_voice(frames,mut output,true,mut voice)
+}
+
+priv fn Playback.device_packet_with_voice<V: pe_plugin.ExternalVoiceBus>(mut s:Playback,frames:u32,mut output:[f32],taps:bool,mut voice:V) -> Result<(),str> {
     if !s.started {return .Err("Sound player is not ready")}
     if s.clip is .Some(_) {return .Err("Game capture requires a replay tick")}
     let channels=if taps {12u64} else {2u64}
@@ -431,7 +443,7 @@ priv fn Playback.device_packet(mut s:Playback,frames:u32,mut output:[f32],taps:b
         } else if s.paused is .Some(_) {
             for i in 0u64..output.len() {output[i]=0.0f32}
         } else {
-            s.mixer.packet(mut output,channels,taps,mut s.guest.view_of_mut())
+            s.mixer.packet_with_voice(mut output,channels,taps,mut s.guest.view_of_mut(),mut voice)
         }
         s.delivered+=frames.to_u64()
     }

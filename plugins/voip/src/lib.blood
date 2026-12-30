@@ -1,0 +1,199 @@
+/// Host-owned `VoipVoiceBus` and sideband `VoipSyncBatch` implementing the engine-owned
+/// `pe_plugin.ExternalVoiceBus` seam for `sound.Mixer` / `sound.Booth` / `sound.Playback`.
+///
+/// Strictly O(1) dormant: allocates ZERO buffers and ZERO `VoipSpatialMixer` instances until
+/// `enable(...)` (or first seat pose/PCM submission) is explicitly called.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_voip
+
+/// Compact per-seat VOIP spatial pose update (`24 B < 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipSeatPoseUpdate {
+    pub seat_id: u16
+    pub muted: bool
+    pub _pad0: u8
+    pub gain: f32
+    pub world_pos: [f32; 3]
+}
+
+/// One queued decoded 48 kHz mono VOIP frame routed from the game/network thread into the audio thread.
+pub struct VoipSeatPcmFrame {
+    pub seat_id: u16
+    pub pcm: Vec<f32>
+}
+
+/// Per-seat ray-acoustics snapshot routed into `VoipSpatialMixer`.
+pub struct VoipSeatAcousticsUpdate {
+    pub seat_id: u16
+    pub result: pe_plugin.RayAcousticsResult
+}
+
+/// Sideband VOIP control and PCM batch queued from the game/network thread to the audio thread
+/// OUTSIDE the zero-allocation audio render callback.
+pub struct VoipSyncBatch {
+    pub enable: Option<(sound.AmbisonicOrder, u64)>
+    pub poses: Vec<VoipSeatPoseUpdate>
+    pub acoustics: Vec<VoipSeatAcousticsUpdate>
+    pub frames: Vec<VoipSeatPcmFrame>
+}
+
+pub fn VoipSyncBatch.new() -> VoipSyncBatch {
+    VoipSyncBatch {
+        enable: .None
+        poses: Vec.new<VoipSeatPoseUpdate>()
+        acoustics: Vec.new<VoipSeatAcousticsUpdate>()
+        frames: Vec.new<VoipSeatPcmFrame>()
+    }
+}
+
+pub fn VoipSyncBatch.is_empty(b: VoipSyncBatch) -> bool {
+    b.enable is .None
+        && b.poses.is_empty()
+        && b.acoustics.is_empty()
+        && b.frames.is_empty()
+}
+
+pub fn VoipSyncBatch.queue_enable(mut b: VoipSyncBatch, order: sound.AmbisonicOrder, max_seats: u64) {
+    b.enable = .Some((order, max_seats))
+}
+
+pub fn VoipSyncBatch.queue_seat_pose(
+    mut b: VoipSyncBatch,
+    seat_id: u16,
+    world_pos: [f32; 3],
+    gain: f32,
+    muted: bool,
+) {
+    b.poses.push(VoipSeatPoseUpdate { seat_id, muted, _pad0: 0u8, gain, world_pos })
+}
+
+pub fn VoipSyncBatch.queue_seat_ray_acoustics(
+    mut b: VoipSyncBatch,
+    seat_id: u16,
+    move result: pe_plugin.RayAcousticsResult,
+) {
+    b.acoustics.push(VoipSeatAcousticsUpdate { seat_id, result: move result })
+}
+
+pub fn VoipSyncBatch.queue_seat_pcm(mut b: VoipSyncBatch, seat_id: u16, pcm: [f32]) {
+    let copy = Vec.with_capacity<f32>(pcm.len())
+    for i in 0u64..pcm.len() { copy.push(pcm[i]) }
+    b.frames.push(VoipSeatPcmFrame { seat_id, pcm: move copy })
+}
+
+/// Host-owned lazy `pe_plugin.ExternalVoiceBus` wrapping 0 or 1 `VoipSpatialMixer`.
+/// Dormant cost: 0 heap allocations, O(1) `is_active` check (`inner.is_empty()`).
+pub struct VoipVoiceBus {
+    inner: Vec<VoipSpatialMixer>
+    listener: pe_plugin.ListenerPose
+}
+
+pub fn VoipVoiceBus.new() -> VoipVoiceBus {
+    VoipVoiceBus {
+        inner: Vec.new<VoipSpatialMixer>()
+        listener: pe_plugin.ListenerPose.default()
+    }
+}
+
+@inline
+pub fn VoipVoiceBus.is_enabled(b: VoipVoiceBus) -> bool {
+    !b.inner.is_empty()
+}
+
+/// Mounts the pre-allocated 48 kHz `VoipSpatialMixer` (disabling its internal limiter because
+/// `sound.Mixer`'s master limiter limits the unified output bus).
+pub fn VoipVoiceBus.enable(mut b: VoipVoiceBus, order: sound.AmbisonicOrder, max_seats: u64) {
+    if !b.inner.is_empty() { return }
+    let vm = VoipSpatialMixer.new(order, max_seats)
+    vm.enable_limiter = false
+    vm.set_listener(b.listener.pos, b.listener.forward, b.listener.right, b.listener.up)
+    b.inner.push(move vm)
+}
+
+pub fn VoipVoiceBus.set_listener(
+    mut b: VoipVoiceBus,
+    pos: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) {
+    b.listener = pe_plugin.ListenerPose { pos, forward, right, up }
+    if !b.inner.is_empty() {
+        b.inner[0u64].set_listener(pos, forward, right, up)
+    }
+}
+
+pub fn VoipVoiceBus.set_seat_pose(
+    mut b: VoipVoiceBus,
+    seat_id: u16,
+    world_pos: [f32; 3],
+    gain: f32,
+    muted: bool,
+) {
+    if b.inner.is_empty() { b.enable(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    b.inner[0u64].set_seat_pose(seat_id, world_pos, gain, muted)
+}
+
+pub fn VoipVoiceBus.set_seat_acoustics(
+    mut b: VoipVoiceBus,
+    seat_id: u16,
+    params: VoipAcousticParams,
+) {
+    if b.inner.is_empty() { b.enable(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    b.inner[0u64].set_seat_acoustics(seat_id, params)
+}
+
+pub fn VoipVoiceBus.set_seat_ray_acoustics(
+    mut b: VoipVoiceBus,
+    seat_id: u16,
+    res: pe_plugin.RayAcousticsResult,
+) {
+    if b.inner.is_empty() { b.enable(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    b.inner[0u64].set_seat_ray_acoustics(seat_id, res)
+}
+
+/// Zero-allocation submission of decoded 48 kHz mono voice PCM into the mounted mixer's ring.
+pub fn VoipVoiceBus.submit_seat_pcm(mut b: VoipVoiceBus, seat_id: u16, pcm: [f32]) {
+    if b.inner.is_empty() { b.enable(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    b.inner[0u64].enqueue_seat_pcm(seat_id, pcm)
+}
+
+/// Applies a sideband `VoipSyncBatch` outside the zero-allocation audio render callback.
+pub fn VoipVoiceBus.apply_sync(mut b: VoipVoiceBus, move batch: VoipSyncBatch) {
+    if batch.enable is .Some((order, max_seats)) {
+        b.enable(order, max_seats)
+    }
+    for i in 0u64..batch.poses.len() {
+        let u = batch.poses[i]
+        b.set_seat_pose(u.seat_id, u.world_pos, u.gain, u.muted)
+    }
+    for i in 0u64..batch.acoustics.len() {
+        b.set_seat_ray_acoustics(batch.acoustics[i].seat_id, batch.acoustics[i].result)
+    }
+    for i in 0u64..batch.frames.len() {
+        b.submit_seat_pcm(batch.frames[i].seat_id, batch.frames[i].pcm.view_of())
+    }
+}
+
+impl pe_plugin.ExternalVoiceBus for VoipVoiceBus {
+    fn is_active(b: VoipVoiceBus) -> bool {
+        !b.inner.is_empty()
+    }
+
+    fn set_listener_pose(mut b: VoipVoiceBus, pose: pe_plugin.ListenerPose) {
+        b.listener = pose
+        if !b.inner.is_empty() {
+            b.inner[0u64].set_listener(pose.pos, pose.forward, pose.right, pose.up)
+        }
+    }
+
+    fn mix_add_stereo(
+        mut b: VoipVoiceBus,
+        frames: u64,
+        mut out_left: [f32],
+        mut out_right: [f32],
+    ) -> bool {
+        if b.inner.is_empty() { return false }
+        b.inner[0u64].mix_add_block(frames, mut out_left, mut out_right)
+    }
+}

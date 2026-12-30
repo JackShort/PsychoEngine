@@ -4,6 +4,9 @@ namespace pe_player_web
 
 struct Speaker {
     player:sound.Playback
+    // #if pe-voip
+    voip:pe_voip.VoipVoiceBus = pe_voip.VoipVoiceBus.new()
+    // #endif pe-voip
     response:str = ""
     error:str = ""
 }
@@ -26,8 +29,8 @@ priv fn speaker_config_spatial_mode(config_json: str) -> Option<sound.SpatialMod
     .None
 }
 
-priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Result<str, str> {
-    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return player.control(text) }
+priv fn speaker_control_dispatch(mut speaker: Speaker, text: str) -> Result<str, str> {
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return speaker.player.control(text) }
     let op = match parsed.get_view("op") {
         .Some(.Str { value }) => value.clone()
         _ => ""
@@ -38,10 +41,11 @@ priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Resul
             _ => "legacy"
         }
         let mode = sound.SpatialMode.parse(mode_str)?
-        player.conductor.set_spatial_mode(mode)
-        player.mixer.set_spatial_mode(mode)
+        speaker.player.conductor.set_spatial_mode(mode)
+        speaker.player.mixer.set_spatial_mode(mode)
         return .Ok("{\"spatialMode\":\"${mode.as_str()}\"}")
     }
+    // #if pe-voip
     if op == "voipEnable" {
         let order_n = match parsed.get_view("order") {
             .Some(v) => (v.as_f64() ?? 1.0).to_u32()
@@ -52,7 +56,7 @@ priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Resul
             .None => 16u64
         }
         let ord = if order_n == 2u32 { sound.AmbisonicOrder.Second } else { sound.AmbisonicOrder.First }
-        player.mixer.enable_voip(ord, max_seats)
+        speaker.voip.enable(ord, max_seats)
         return .Ok("{\"voipEnabled\":true,\"order\":${if order_n == 2u32 { 2u32 } else { 1u32 }}}")
     }
     if op == "voipSeat" {
@@ -74,7 +78,7 @@ priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Resul
             pos[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
             pos[2u64] = (items[2u64].as_f64() ?? -1.0).to_f32()
         }
-        player.mixer.voip_set_seat_pose(seat_id, pos, gain, muted)
+        speaker.voip.set_seat_pose(seat_id, pos, gain, muted)
         return .Ok("{\"ok\":true}")
     }
     if op == "voipSubmit" {
@@ -88,19 +92,20 @@ priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Resul
                 pcm.push((items[i].as_f64() ?? 0.0).to_f32())
             }
         }
-        player.mixer.voip_submit_seat_pcm(seat_id, pcm.view_of())
+        speaker.voip.submit_seat_pcm(seat_id, pcm.view_of())
         return .Ok("{\"ok\":true,\"samples\":${pcm.len()}}")
     }
+    // #endif pe-voip
     if op == "applyAcoustics" {
         let applied = match parsed.get_view("snapshot") {
-            .Some(.Str { value }) => speaker_apply_acoustics_str(mut player, value)
-            .Some(obj) => speaker_apply_acoustics_value(mut player, obj)
-            .None => speaker_apply_acoustics_value(mut player, parsed)
+            .Some(.Str { value }) => speaker_apply_acoustics_str(mut speaker.player, value)
+            .Some(obj) => speaker_apply_acoustics_value(mut speaker.player, obj)
+            .None => speaker_apply_acoustics_value(mut speaker.player, parsed)
         }
         if applied { return .Ok("{\"ok\":true}") }
         return .Err("Invalid acoustics snapshot")
     }
-    player.control(text)
+    speaker.player.control(text)
 }
 
 @export("pe_speaker_open")
@@ -132,7 +137,7 @@ pub fn pe_speaker_call(h:u64,op:u32,text:[u8],mut out:[u8]) -> i64 {
     let ans:Result<str,str> = match op {
         0u32 => .Ok(p[0u64].player.requests_json())
         1u32 => p[0u64].player.begin()
-        2u32 => speaker_control_dispatch(mut p[0u64].player, std.text.from_utf8_lossy(text))
+        2u32 => speaker_control_dispatch(mut p[0u64], std.text.from_utf8_lossy(text))
         3u32 => .Ok(p[0u64].player.inspect())
         _ => .Err("Invalid device operation")
     }
@@ -189,7 +194,20 @@ pub fn pe_speaker_render(h:u64,frames:u32,mut out:[f32]) -> i64 {
     let p=b.view_of_mut()
     let count=2u64*frames.to_u64()
     if frames>8192u32 || count>out.len() {p[0u64].error="Audio device packet too large";return -1i64}
-    match p[0u64].player.render(frames,mut out[0u64..count]) {
+    let res: Result<(), str> = .Ok(())
+    let used_ext = false
+    // #if pe-voip
+    if p[0u64].voip.is_enabled() {
+        let voip = std.mem.replace(mut p[0u64].voip, pe_voip.VoipVoiceBus.new())
+        res = p[0u64].player.render_with_voice(frames, mut out[0u64..count], mut voip)
+        p[0u64].voip = move voip
+        used_ext = true
+    }
+    // #endif pe-voip
+    if !used_ext {
+        res = p[0u64].player.render(frames, mut out[0u64..count])
+    }
+    match res {
         .Ok(()) => count.to_i64()
         .Err(e) => {p[0u64].error=e.clone();-1i64}
     }
@@ -216,7 +234,20 @@ pub fn pe_speaker_tap(h:u64,frames:u32,mut out:[f32]) -> i64 {
     let p=b.view_of_mut()
     let count=12u64*frames.to_u64()
     if frames>8192u32 || count>out.len() {p[0u64].error="Audio device packet too large";return -1i64}
-    match p[0u64].player.render_tap(frames,mut out[0u64..count]) {
+    let res: Result<(), str> = .Ok(())
+    let used_ext = false
+    // #if pe-voip
+    if p[0u64].voip.is_enabled() {
+        let voip = std.mem.replace(mut p[0u64].voip, pe_voip.VoipVoiceBus.new())
+        res = p[0u64].player.render_tap_with_voice(frames, mut out[0u64..count], mut voip)
+        p[0u64].voip = move voip
+        used_ext = true
+    }
+    // #endif pe-voip
+    if !used_ext {
+        res = p[0u64].player.render_tap(frames, mut out[0u64..count])
+    }
+    match res {
         .Ok(()) => count.to_i64()
         .Err(e) => {p[0u64].error=e.clone();-1i64}
     }
@@ -465,14 +496,15 @@ pub fn pe_speaker_apply_acoustics_json(speaker_handle: u64, json: [u8]) -> u32 {
     0u32
 }
 
-/// Enables the zero-allocation 48 kHz `VoipSpatialMixer` inside a live `Speaker`.
+// #if pe-voip
+/// Enables the zero-allocation 48 kHz `pe_voip.VoipSpatialMixer` inside a live `Speaker`.
 @export("pe_speaker_voip_enable")
 pub fn pe_speaker_voip_enable(h: u64, order: u32, max_seats: u32) -> bool {
     let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
     defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
     let p = b.view_of_mut()
     let ord = if order == 2u32 { sound.AmbisonicOrder.Second } else { sound.AmbisonicOrder.First }
-    p[0u64].player.mixer.enable_voip(ord, max_seats.to_u64())
+    p[0u64].voip.enable(ord, max_seats.to_u64())
     true
 }
 
@@ -482,17 +514,17 @@ pub fn pe_speaker_voip_seat(h: u64, seat_id: u32, x: f32, y: f32, z: f32, gain: 
     let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
     defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
     let p = b.view_of_mut()
-    p[0u64].player.mixer.voip_set_seat_pose(seat_id.to_u16(), [x, y, z], gain, muted != 0u32)
+    p[0u64].voip.set_seat_pose(seat_id.to_u16(), [x, y, z], gain, muted != 0u32)
     true
 }
 
-/// Submits decoded 48 kHz mono voice PCM directly into `Speaker`'s mounted `VoipSpatialMixer` (0 allocs!).
+/// Submits decoded 48 kHz mono voice PCM directly into `Speaker`'s mounted `pe_voip.VoipVoiceBus` (0 allocs!).
 @export("pe_speaker_voip_submit")
 pub fn pe_speaker_voip_submit(h: u64, seat_id: u32, pcm: [f32]) -> bool {
     let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
     defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
     let p = b.view_of_mut()
-    p[0u64].player.mixer.voip_submit_seat_pcm(seat_id.to_u16(), pcm)
+    p[0u64].voip.submit_seat_pcm(seat_id.to_u16(), pcm)
     true
 }
 
@@ -534,3 +566,4 @@ test "w12c_7_pe_speaker_control_spatial_mode_and_voip_pcm_exports" {
     }
     assert energy > 0.01
 }
+// #endif pe-voip
