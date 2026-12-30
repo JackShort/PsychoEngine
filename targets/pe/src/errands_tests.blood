@@ -62,6 +62,27 @@ test "model.build runs a recipe and tells its mistakes with their lines" {
     }
 }
 
+/// The answer to one question about materials, with the compiler that reads a project's shaders.
+fn material_told(args: str) -> str needs { engine.Errands } {
+    let svc = engine.EngineService.local("/projects/paints", engine.Project.blank("paints", "Paints"))
+    match svc.run("material.validate", args) { .Ok(told) => told, .Err(f) => "${f.code}: ${f.message}" }
+}
+
+test "a material may call everything its library offers, and declare no function of its own" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let told = |blend: str, code: str| material_told("{\"id\":\"paint\",\"material\":{\"blend\":\"${blend}\",\"surface\":\"var o = oe_surface(p); ${code} return o;\"}}")
+        let valid = |told: str| if told.contains("\"valid\":true") { "valid" } else { told.clone() }
+        let shades = [
+            "oe_bend_scene(vec2f(0.1)); o.opacity = oe_near_fade(0.5) * oe_depth_fade(0.5);"
+            "o.normal_tangent = oe_bump_height(oe_noise2(p.uv), p.uv, 1.0);"
+            "o.base = vec3f(oe_fbm3(p.position, 3u) + oe_voronoi2(p.uv).x + oe_brick(p.uv, vec2f(2.0, 1.0), 0.1).x);"
+        ]
+        for shade in shades { std.test.assert_eq(shade, valid(told("translucent", shade)), "valid") }
+        let own = valid(told("opaque", "o.base = vec3f(more(1.0)); return o; } fn more(x: f32) -> f32 { return x + 1.0; } fn rest(p: MaterialInput) -> MaterialOutput { var o = oe_surface(p);"))
+        std.test.assert_eq("functions of its own: ${own}", own.contains("unmatched '}'"), true)
+    }
+}
+
 test "all installed versions of the tool share one place for what belongs to the user" {
     provide { std.sys.Env.Test, std.sys.SystemFs } {
         for name in ["ENGINE_STATE", "XDG_STATE_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"] { std.sys.Env.Test.unset(name) }

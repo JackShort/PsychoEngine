@@ -502,10 +502,6 @@ priv fn analyze_shader_module(ir: std.json.Value, probe: world.ShaderProbe, span
         }
     }
     let .Some(.List { items: functions }) = ir.get_view("functions") else { return .Err(shader_fault("missing shader functions")) }
-    let standard = if probe.vertex { 24u64 } else { 30u64 }
-    if functions.len() != standard + probe.functions.len() {
-        return .Err(shader_fault("only the supplied function body is allowed; extra function declarations are forbidden"))
-    }
     let table = pe_codec.SortedMap.new<u64>()
     let calls = Vec.with_capacity<u64>(functions.len())
     // Naga orders the function arena topologically. A callee must already
@@ -514,7 +510,8 @@ priv fn analyze_shader_module(ir: std.json.Value, probe: world.ShaderProbe, span
         let row = functions[i]
         let name = j_req_str(row,"name")?
         let trusted = shader_standard_function(name,probe.vertex)
-        if !trusted && !probe.functions.contains(name) { return .Err(shader_fault("unexpected function declaration ${name} in material shader")) }
+        // By name, not by number: WGSL refuses a second function of a name, so nothing can hide among them.
+        if !trusted && !probe.functions.contains(name) { return .Err(shader_fault("only the supplied function body is allowed; extra function declarations are forbidden, like ${name}")) }
         let (cost, dynamic) = match analyze_shader_function(row,types,calls.view_of(),trusted,probe.vertex) {
             .Ok(n) => n
             .Err(f) => return .Err(shader_fault("${name}: ${f.message}"))
