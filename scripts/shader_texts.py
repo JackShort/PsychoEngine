@@ -8,12 +8,30 @@ Run it after a change to a file in packages/render/shaders or packages/world/sha
 of the renderer compares both as well.
 """
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "packages/render/src/shader_files.blood"
 FOLDERS = (("", "packages/render/shaders"), ("WORLD_", "packages/world/shaders/illumination"))
 KEPT = ("// oe:", "// pe-authoring-only:")
+# Words that WGSL keeps for later. A shader that names something so is refused by the graphics
+# card only, and with it every picture. `binding_array` is an extension of some of them.
+RESERVED = frozenset("""
+NULL Self abstract active alignas alignof as asm asm_fragment async attribute auto await become
+cast catch class co_await co_return co_yield coherent column_major common compile
+compile_fragment concept const_cast consteval constexpr constinit crate debugger decltype delete
+demote demote_to_helper do dynamic_cast enum explicit export extends extern external fallthrough
+filter final finally friend from fxgroup get goto groupshared highp impl implements import inline
+instanceof interface layout lowp macro macro_rules match mediump meta mod module move mut mutable
+namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null
+nullptr of operator package packoffset partial pass patch pixelfragment precise precision
+premerge priv protected pub public readonly ref regardless register reinterpret_cast require
+resource restrict self set shared sizeof smooth snorm static static_assert static_cast std
+subroutine super target template this thread_local throw trait try type typedef typeid typename
+typeof union unless unorm unsafe unsized use using varying virtual volatile wgsl where with
+writeonly yield
+""".split())
 
 
 def bare(text):
@@ -37,6 +55,15 @@ def bare(text):
     return "".join(out)
 
 
+def reserved(text):
+    """The first reserved word in a shader and its line, or None. Comments may say anything."""
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: "\n" * m.group().count("\n"), text, flags=re.S)
+    for word in re.finditer(r"[A-Za-z_]\w*", code):
+        if word.group() in RESERVED:
+            return word.group(), code.count("\n", 0, word.start()) + 1
+    return None
+
+
 def written(folders=FOLDERS, namespace="pe_render"):
     parts = ["/// The shaders of the renderer without their comments. `scripts/shader_texts.py` writes this\n"
              "/// file from the `.wgsl` files. Change those, then run it.\n"
@@ -46,6 +73,8 @@ def written(folders=FOLDERS, namespace="pe_render"):
         for path in sorted((ROOT / folder).glob("*.wgsl")):
             name = "WGSL_" + prefix + path.stem.replace("-", "_").upper()
             text = bare(path.read_text(encoding="utf-8"))
+            if found := reserved(text):
+                sys.exit(f"{path.relative_to(ROOT)}:{found[1]} uses `{found[0]}`, which WGSL reserves")
             if '"#' in text:
                 sys.exit(f"{path} holds the end mark of a raw string")
             parts.append(f'pub const {name}: str = r#"{text}"#\n')
