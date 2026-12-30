@@ -1431,10 +1431,12 @@ priv fn LiveSession.op_restore(mut s: LiveSession, m: std.json.Value) -> Result<
 }
 
 priv fn LiveSession.op_input(mut s: LiveSession, m: std.json.Value) -> Result<str, LiveRefusal> {
-    let seat_opt = live_whole_in(m, "seat")?
     let tick_opt = live_whole_in(m, "tick")?
     let .Some(run) = s.run.take() else { return .Err(live_refusal("not_started", "this player has no game yet")) }
-    let seat_u32 = match seat_opt { .Some(v) => v, .None => run.state.player.to_u32() }
+    let seat = match world.named_seat(m, run.state.player) {
+        .Ok(own) => own
+        .Err(why) => { s.run = .Some(move run); return .Err(live_refusal("bad_message", why)) }
+    }
     let at_tick = match tick_opt { .Some(v) => v, .None => 0u32 }
     let req_id = live_text_in(m, "requestId")
     if req_id.is_empty() {
@@ -1442,7 +1444,7 @@ priv fn LiveSession.op_input(mut s: LiveSession, m: std.json.Value) -> Result<st
         s.next_input_id += 1u64
     }
     let input_json = build_injected_input_json(m)
-    let cmd = world.Command.input(req_id, at_tick, seat_u32.to_u8(), input_json)
+    let cmd = world.Command.input(req_id, at_tick, seat, input_json)
     match run.issue(move cmd) {
         .Ok(scheduled_tick) => {
             s.drop_future_epochs(run.state.tick)

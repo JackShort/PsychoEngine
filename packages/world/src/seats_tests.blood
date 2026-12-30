@@ -1,0 +1,168 @@
+/// Every seat of a full room counts as much as the first one, and nobody is none of them.
+namespace world
+
+/// The seats around the end of one byte, which a seat was once, and the last one there is.
+priv const EDGE_SEATS: [u32; 4] = [254u32, 255u32, 256u32, 1023u32]
+
+priv fn run_from(seat: u32) -> Result<Run<NoopModule, NoPlugins>, str> {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    Run.new(SimState.new(move arc, 1u32, 600u32, seat), NoopModule.new(), "seats")
+}
+
+/// Three ticks with an input from the seat that plays and one from another.
+priv fn played_from(seat: u32, other: u32) -> Result<Run<NoopModule, NoPlugins>, str> {
+    let run = run_from(seat)?
+    let _ = run.input(Command.input("own", 1u32, seat, "{\"moveX\":0.5}"))?
+    let _ = run.input(Command.input("other", 2u32, other, "{\"moveX\":1}"))?
+    let _ = run.step_n(3u32)?
+    .Ok(move run)
+}
+
+test "a seat is written as its number, nobody as 255 and seat 255 as a word" {
+    let wanted: [(u32, str); 8] = [
+        (0u32, "0"), (253u32, "253"), (254u32, "254"), (255u32, "\"255\"")
+        (256u32, "256"), (1023u32, "1023"), (PLAYER_NONE, "255"), (7u32, "7")
+    ]
+    for (seat, text) in wanted {
+        let out = JsonBuf.with_capacity(8u64)
+        out.push_seat(seat)
+        std.test.assert_eq("pushed", out.into_str(), text)
+        std.test.assert_eq("text", seat_text(seat), text)
+        std.test.assert_eq("value", std.json.encode<std.json.Value>(seat_value(seat)), text)
+        let .Ok(v) = json_parse(text) else { assert false; return }
+        assert seat_of_value(v) == .Some(seat)
+        assert (try seat_at(std.json.Cursor.new(text))) is .Ok(again) && again == seat
+    }
+    // Any seat may come as a word, as the keys of a record name them
+    let .Ok(word) = json_parse("\"12\"") else { assert false; return }
+    assert seat_of_value(word) == .Some(12u32)
+    for wrong in ["1024", "4294967295", "-1", "0.5", "null", "true", "[]", "\"1024\"", "\"\"", "\"x\"", "\"0255\"", "\"+1\""] {
+        let .Ok(v) = json_parse(wrong) else { assert false; return }
+        assert seat_of_value(v) is .None
+        assert (try seat_at(std.json.Cursor.new(wrong))) is .Err(_)
+    }
+}
+
+test "no two seats have the same number in a digest, and nobody keeps the old one" {
+    assert hashed_seat(PLAYER_NONE) == 255u32
+    for i in 0u64..MAX_SEATS {
+        let n = hashed_seat(i.to_u32())
+        assert n != 255u32
+        if i != 255u64 { assert n.to_u64() == i }
+    }
+    assert !is_seat(hashed_seat(255u32)) && !is_seat(PLAYER_NONE) && is_seat(1023u32) && !is_seat(1024u32)
+}
+
+test "a request names its seat, nobody or none at all" {
+    let wanted: [(str, u32); 6] = [
+        ("{}", 9u32), ("{\"seat\":null}", 9u32), ("{\"seat\":255}", PLAYER_NONE)
+        ("{\"seat\":\"255\"}", 255u32), ("{\"seat\":256}", 256u32), ("{\"seat\":0}", 0u32)
+    ]
+    for (text, seat) in wanted {
+        let .Ok(v) = json_parse(text) else { assert false; return }
+        assert named_seat(v, 9u32) == .Ok(seat)
+    }
+    let .Ok(wrong) = json_parse("{\"seat\":1024}") else { assert false; return }
+    assert named_seat(wrong, 9u32) is .Err(_)
+}
+
+test "a run is played, saved and restored from every seat" {
+    for i in 0u64..4u64 {
+        let seat = EDGE_SEATS[i]
+        // The other input comes from the seat that one byte would take for this one, and once from nobody
+        let other = if seat == 255u32 { PLAYER_NONE } else { seat & 255u32 }
+        if other == seat { other = seat - 1u32 }
+        let .Ok(run) = played_from(seat, other) else { assert false; return }
+        assert run.receipts.len() == 2u64
+        assert run.receipts[0u64].accepted && !run.receipts[1u64].accepted
+        assert run.snapshot_json().contains("\"controls\":{\"moveX\":500}")
+        let text = run.recording_text()
+        let .Ok(rec) = read_recording(text) else { assert false; return }
+        assert rec.seat == seat && rec.inputs[0u64].seat == seat && rec.inputs[1u64].seat == other
+        std.test.assert_eq("the text", rec.text(), text)
+        let .Ok(again) = run_from(0u32) else { assert false; return }
+        std.test.assert_eq("restored", again.restore(rec).err() ?? "", "")
+        assert again.state.player == seat && again.initial.player == seat
+        std.test.assert_eq("the state", again.digest(), run.digest())
+        std.test.assert_eq("what is seen", again.seen(), run.seen())
+        std.test.assert_eq("saved again", again.recording_text(), text)
+    }
+}
+
+test "a watched run keeps 255 in its text, and the player in seat 255 is somebody else" {
+    let .Ok(watched) = played_from(PLAYER_NONE, 255u32) else { assert false; return }
+    let .Ok(played) = played_from(255u32, PLAYER_NONE) else { assert false; return }
+    // An input of nobody counts in a run that nobody plays, and that of a player does not
+    assert watched.receipts[0u64].accepted && !watched.receipts[1u64].accepted
+    let old = watched.recording_text()
+    let new = played.recording_text()
+    assert old.contains("\"seat\":255,\"inputs\":[{\"action\":\"input\",\"seat\":255,")
+    assert new.contains("\"seat\":\"255\",\"inputs\":[{\"action\":\"input\",\"seat\":\"255\",")
+    assert watched.seen() != played.seen()
+
+    let .Ok(rec) = read_recording(old) else { assert false; return }
+    assert rec.seat == PLAYER_NONE && rec.inputs[0u64].seat == PLAYER_NONE && rec.inputs[1u64].seat == 255u32
+    let .Ok(again) = run_from(0u32) else { assert false; return }
+    std.test.assert_eq("restored", again.restore(rec).err() ?? "", "")
+    assert again.state.player == PLAYER_NONE
+    std.test.assert_eq("saved again", again.recording_text(), old)
+}
+
+/// What the last version whose seats were bytes saved for a run that nobody plays, with an input of
+/// nobody and one of seat 7. It is that version's own text and not made here.
+priv const SAVED_WITH_BYTE_SEATS: str = r##"{"version":1,"simulation":"a8492c4453e9effab6de07844a2158f618ccff2c884f821ff2022951f7f30fb8","seed":1,"seat":255,"inputs":[{"action":"input","seat":255,"input":{"moveX":0.5},"id":"own","tick":1},{"action":"input","seat":7,"input":{"moveX":1},"id":"other","tick":2}],"ticks":3,"digest":"16a2cda72551b93ebc8a9c19a99e144a665041fbdbb0822bbf0effef3766a2cb","seen":"2a7cd772618ce4eb1786a92c2e0fafec0afb4ae4733ed3ba7f05c84dee3423a8","integrity":"ccdfa88442e4cab67334a577feb7d1d55b62fc19d8fc735625ee0c226386f352"}"##
+
+test "a recording of the version whose seats were bytes still means nobody by 255" {
+    let .Ok(rec) = read_recording(SAVED_WITH_BYTE_SEATS) else { assert false; return }
+    assert rec.seat == PLAYER_NONE && rec.inputs[0u64].seat == PLAYER_NONE && rec.inputs[1u64].seat == 7u32
+    std.test.assert_eq("its text", rec.text(), SAVED_WITH_BYTE_SEATS)
+    let .Ok(run) = run_from(0u32) else { assert false; return }
+    // This plays the inputs again and compares the digests that the old version wrote
+    std.test.assert_eq("restored", run.restore(rec).err() ?? "", "")
+    assert run.state.player == PLAYER_NONE && run.state.tick == 3u32
+    assert run.receipts[0u64].accepted && !run.receipts[1u64].accepted
+    std.test.assert_eq("saved again", run.recording_text(), SAVED_WITH_BYTE_SEATS)
+}
+
+test "every seat of a full room has its own vote" {
+    let rt = CutsceneRuntime.from_sequences_json(r##"{
+        "intro": {"version": 1, "fps": [60, 1], "shots": [{"id": "s", "range": [0, 600], "tracks": {"eye": [0, 2, 5], "target": [0, 0, 0], "fov": 50}}]}
+    }"##)
+    assert rt.command(r##"{"play":"intro","holdInput":true,"skip":"fire","skipBy":"all"}"##, 0u32) is .Ok(_)
+    let poses = Poses.new()
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply("{\"voters\":[1023,256,255,254]}") is .Ok(_)
+    let _ = rt.advance(1u32, c, poses)
+    // Seat 0 is no voter. One byte would have made it of seat 256.
+    c.begin_tick()
+    assert c.apply("{\"v\":2,\"seats\":{\"0\":{\"fire\":1}}}") is .Ok(_)
+    let _ = rt.advance(2u32, c, poses)
+    assert rt.state_json().contains("\"skipVotes\":{\"seats\":[],\"of\":4,\"needed\":4}")
+    let cast = ""
+    for i in 0u64..4u64 {
+        assert rt.is_active()
+        let seat = EDGE_SEATS[i]
+        c.begin_tick()
+        assert c.apply("{\"v\":2,\"seats\":{\"${seat}\":{\"fire\":1}}}") is .Ok(_)
+        let _ = rt.advance(i.to_u32() + 3u32, c, poses)
+        cast = if i == 0u64 { "${seat}" } else { "${cast},${seat}" }
+        if i < 3u64 { assert rt.state_json().contains("\"skipVotes\":{\"seats\":[${cast}],\"of\":4,\"needed\":4}") }
+    }
+    assert !rt.is_active()
+}
+
+test "a network view shows every seat what it owns, and a spectator none of it" {
+    let owned = Vec.new<NetEntitySnapshot>()
+    for i in 0u32..5u32 {
+        owned.push(NetEntitySnapshot {
+            id: "thing_${i}", owner_seat: if i < 4u32 { EDGE_SEATS[i.to_u64()] } else { 0u32 }, team: 0u8
+            visibility: .OwnerOnly, position: [0.0f32, 0.0f32, 0.0f32], importance: 1.0f32
+        })
+    }
+    let cfg = RelevancyConfig { radius_m: 10.0f32, max_entities: 16u32, priority_distance_weight: 1.0f32 }
+    for i in 0u64..4u64 {
+        assert project_network_view(owned.view_of(), EDGE_SEATS[i], 1u8, [0.0f32, 0.0f32, 0.0f32], cfg) == [i]
+    }
+    assert project_network_view(owned.view_of(), PLAYER_NONE, 1u8, [0.0f32, 0.0f32, 0.0f32], cfg).is_empty()
+}

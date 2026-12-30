@@ -1,0 +1,92 @@
+/// Who plays. A run is played from one seat, and in a room each player has one of their own. A seat is a
+/// `u32` everywhere, and packed records hold it as a `u16`.
+///
+/// A seat was one byte once, and nobody was its last value. Texts and scripts still say 255 for nobody, so
+/// that old saves keep their digests and old calls their meaning. What a text says is read and written here
+/// and nowhere else.
+namespace world
+
+/// The seats of a game are 0 to 1023. Nothing that counts, names or asks seats has another limit.
+pub const MAX_SEATS: u64 = 1024u64
+
+/// Nobody: the player of a run that is only watched, or the owner of a thing that has none. It is above
+/// every seat there can ever be, also where a seat is packed into 16 bits.
+pub const PLAYER_NONE: u32 = pe.SEAT_NOBODY
+
+/// Nobody in a packed record.
+pub const PLAYER_NONE_U16: u16 = 65535u16
+
+/// Nobody in texts and to scripts.
+pub const SHOWN_PLAYER_NONE: u32 = pe.SEAT_NOBODY_SEEN
+
+/// Whether somebody can sit there.
+@inline @deterministic
+pub fn is_seat(seat: u32) -> bool { seat.to_u64() < MAX_SEATS }
+
+/// The number that a script sees. Seat 255 has the same as nobody: `pe.Frame.is_played` tells them apart.
+@inline @deterministic
+pub fn shown_seat(seat: u32) -> u32 { if seat == PLAYER_NONE { SHOWN_PLAYER_NONE } else { seat } }
+
+/// The number that goes into a digest. Nobody keeps the one that digests of older versions have, and seat
+/// 255 takes that of nobody, so that no two of them share one.
+@deterministic
+fn hashed_seat(seat: u32) -> u32 {
+    if seat == PLAYER_NONE { SHOWN_PLAYER_NONE } else if seat == SHOWN_PLAYER_NONE { PLAYER_NONE } else { seat }
+}
+
+/// Writes the seat of a run or a command. The number 255 means nobody, so seat 255 is the text "255".
+/// Every other seat is its number.
+pub fn JsonBuf.push_seat(mut out: JsonBuf, seat: u32) {
+    if seat == SHOWN_PLAYER_NONE { out.push_raw("\"255\"") } else { out.push_u32(shown_seat(seat)) }
+}
+
+/// What `push_seat` writes, for texts that are put together in another way.
+pub fn seat_text(seat: u32) -> str {
+    if seat == SHOWN_PLAYER_NONE { "\"255\"" } else { "${shown_seat(seat)}" }
+}
+
+/// What `push_seat` writes, as a value.
+pub fn seat_value(seat: u32) -> std.json.Value {
+    if seat == SHOWN_PLAYER_NONE { std.json.Value.Str { value: "255" } } else { std.json.Value.from_u64(shown_seat(seat).to_u64()) }
+}
+
+/// The seat of a number in a text, or none if there is no such seat.
+@deterministic
+pub fn seat_of_number(n: u64) -> Option<u32> {
+    if n == SHOWN_PLAYER_NONE.to_u64() { .Some(PLAYER_NONE) } else if n < MAX_SEATS { .Some(n.to_u32()) } else { .None }
+}
+
+/// The seat of a word in a text. Any seat may be written as one, only seat 255 has to be.
+priv fn seat_of_word(word: str) -> Option<u32> {
+    let n = word.parse_u64() ?? MAX_SEATS
+    if n < MAX_SEATS && word == "${n}" { .Some(n.to_u32()) } else { .None }
+}
+
+/// Reads what `push_seat` wrote, or what a caller names as a seat.
+pub fn seat_of_value(v: std.json.Value) -> Option<u32> {
+    if v.as_str() is .Some(word) { return seat_of_word(word) }
+    if v.as_u64() is .Some(n) { seat_of_number(n) } else { .None }
+}
+
+/// The same from a text that is being read.
+pub fn seat_at(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let is_word = c.kind()? is .Str
+    let seat = if is_word { seat_of_word(c.as_str()?) } else { seat_of_number(c.as_u64()?) }
+    let .Some(own) = seat else {
+        fail std.json.Bad {
+            at: c.offset(), expected: "a seat below ${MAX_SEATS}, or 255 for nobody"
+            found: if is_word { std.json.Token.Str } else { std.json.Token.Number }
+        }
+    }
+    own
+}
+
+/// The seat that a request names in its field `seat`, or `other` if it has no such field.
+pub fn named_seat(v: std.json.Value, other: u32) -> Result<u32, str> {
+    let .Some(given) = v.get_view("seat") else { return .Ok(other) }
+    if given is .Null { return .Ok(other) }
+    match seat_of_value(given) {
+        .Some(seat) => .Ok(seat)
+        .None => .Err("seat needs to be a whole number below ${MAX_SEATS}, or 255 for nobody")
+    }
+}

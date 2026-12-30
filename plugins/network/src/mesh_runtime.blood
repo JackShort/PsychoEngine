@@ -33,13 +33,13 @@ priv const MESH_ENT_SAME_ORIGIN_OWNER: u8 = 1u8 << 6u8
 priv const MESH_ENT_EPOCH_ONE: u8         = 1u8 << 7u8
 
 @inline
-priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
     out.push((v & 0xFFu16).to_u8())
     out.push(((v >> 8u16) & 0xFFu16).to_u8())
 }
 
 @inline
-priv fn read_u16_le(input: [u8], mut pos: u64) -> u16 fails { NetworkError } {
+fn read_u16_le(input: [u8], mut pos: u64) -> u16 fails { NetworkError } {
     if pos + 2u64 > input.len() { fail net_err("truncated u16 in PMv2 mesh frame") }
     let v = input[pos].to_u16() | (input[pos + 1u64].to_u16() << 8u16)
     pos += 2u64
@@ -113,7 +113,7 @@ pub enum MeshMessage {
         root_global_id: GlobalNetId
         root_id: str
         authority_epoch: u32
-        owner_seat: Option<u16>
+        owner_seat: Option<u32>
         pos_mm: [i32; 3]
         rot: u32
         vel_mm: [i32; 3]
@@ -126,7 +126,7 @@ pub enum MeshMessage {
         new_owner: u16
         new_epoch: u32
         accepted_tick: u32
-        seat: Option<u16>
+        seat: Option<u32>
     }
     Health { health: ShardHealth }
     Intent {
@@ -329,7 +329,7 @@ pub fn encode_mesh_binary_frame(msg: MeshMessage) -> Vec<u8> fails { NetworkErro
             push_u16_le(mut out, root_global_id.origin_shard)
             push_u32_le(mut out, root_global_id.local_id)
             push_u32_le(mut out, authority_epoch)
-            push_u16_le(mut out, owner_seat.unwrap_or(SEAT_NONE_U16))
+            push_u16_le(mut out, packed_seat(owner_seat))
             push_i32_le(mut out, pos_mm[0u64])
             push_i32_le(mut out, pos_mm[1u64])
             push_i32_le(mut out, pos_mm[2u64])
@@ -350,7 +350,7 @@ pub fn encode_mesh_binary_frame(msg: MeshMessage) -> Vec<u8> fails { NetworkErro
             push_u16_le(mut out, new_owner)
             push_u32_le(mut out, new_epoch)
             push_u32_le(mut out, accepted_tick)
-            push_u16_le(mut out, seat.unwrap_or(SEAT_NONE_U16))
+            push_u16_le(mut out, packed_seat(seat))
         }
         .Health { health } => {
             out.push(MESH_MSG_SHARD_HEALTH)
@@ -451,7 +451,7 @@ priv fn decode_pmv1_json_as_mesh_message(text: str) -> MeshMessage fails { Netwo
         let lid = json_u32_field(val, "rootLocalId").unwrap_or(0u32)
         let rid = json_str_field(val, "rootId").unwrap_or("")
         let ep = json_u32_field(val, "authorityEpoch").unwrap_or(1u32)
-        let seat: Option<u16> = match json_u32_field(val, "ownerSeat") { .Some(s) => .Some(s.to_u16()), .None => .None }
+        let seat = mesh_seat(val, "ownerSeat")?
         let bseq = json_u32_field(val, "bufferedSeq").unwrap_or(0u32)
         let pos_f: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         if val.get_view("pos") is .Some(.List { items }) && items.len() == 3u64 {
@@ -472,7 +472,7 @@ priv fn decode_pmv1_json_as_mesh_message(text: str) -> MeshMessage fails { Netwo
         let own = json_u32_field(val, "newOwner").unwrap_or(0u32).to_u16()
         let ep = json_u32_field(val, "newEpoch").unwrap_or(1u32)
         let atick = json_u32_field(val, "acceptedTick").unwrap_or(0u32)
-        let seat: Option<u16> = match json_u32_field(val, "seat") { .Some(s) => .Some(s.to_u16()), .None => .None }
+        let seat = mesh_seat(val, "seat")?
         return .HandoffAck {
             handoff_id: hid, root_global_id: GlobalNetId { origin_shard: os, local_id: lid }
             new_owner: own, new_epoch: ep, accepted_tick: atick, seat
@@ -683,8 +683,7 @@ pub fn decode_mesh_binary_frame(buf: [u8]) -> Option<(MeshMessage, u64)> fails {
         let origin_shard = read_u16_le(payload, mut pos)?
         let local_id = read_u32_le(payload, mut pos)?
         let authority_epoch = read_u32_le(payload, mut pos)?
-        let raw_seat = read_u16_le(payload, mut pos)?
-        let owner_seat: Option<u16> = if raw_seat == SEAT_NONE_U16 { .None } else { .Some(raw_seat) }
+        let owner_seat = unpacked_seat(read_u16_le(payload, mut pos)?)?
         let pos_mm: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
         let rot = read_u32_le(payload, mut pos)?
         let vel_mm: [i32; 3] = [read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?, read_i32_le(payload, mut pos)?]
@@ -710,8 +709,7 @@ pub fn decode_mesh_binary_frame(buf: [u8]) -> Option<(MeshMessage, u64)> fails {
         let new_owner = read_u16_le(payload, mut pos)?
         let new_epoch = read_u32_le(payload, mut pos)?
         let accepted_tick = read_u32_le(payload, mut pos)?
-        let raw_seat = read_u16_le(payload, mut pos)?
-        let seat: Option<u16> = if raw_seat == SEAT_NONE_U16 { .None } else { .Some(raw_seat) }
+        let seat = unpacked_seat(read_u16_le(payload, mut pos)?)?
         return .Some((.HandoffAck {
             handoff_id, root_global_id: GlobalNetId { origin_shard, local_id }
             new_owner, new_epoch, accepted_tick, seat
@@ -840,7 +838,7 @@ pub fn mesh_handoff_offer_json(
     root_local_id: u32,
     root_id: str,
     epoch: u32,
-    seat: Option<u8>,
+    seat: Option<u32>,
     pos: [f32; 3],
     buffered_seq: u32,
 ) -> str {
@@ -855,7 +853,7 @@ pub fn mesh_handoff_ack_json(
     new_owner: u16,
     new_epoch: u32,
     accepted_tick: u32,
-    seat: Option<u8>,
+    seat: Option<u32>,
 ) -> str {
     let s_str = match seat { .Some(s) => "${s}", .None => "null" }
     "{\"type\":\"handoffAck\",\"handoffId\":${handoff_id},\"rootOriginShard\":${root_origin_shard},\"rootLocalId\":${root_local_id},\"newOwner\":${new_owner},\"newEpoch\":${new_epoch},\"acceptedTick\":${accepted_tick},\"seat\":${s_str}}"
@@ -872,6 +870,12 @@ pub fn mesh_slab_frame_json(frame: SlabFrame) -> str {
     }
     ents.push(93u8)
     "{\"type\":\"slabFrame\",\"shard\":${frame.shard},\"tick\":${frame.tick},\"topologyVersion\":${frame.topology_version},\"digest\":${json_str_lit(frame.digest)},\"entities\":${std.text.from_utf8_lossy(ents.view_of())}}"
+}
+
+/// The seat in a field of a JSON message. The field is null for nobody.
+priv fn mesh_seat(v: std.json.Value, key: str) -> Option<u32> fails { NetworkError } {
+    let .Some(seat) = json_u32_field(v, key) else { return .None }
+    .Some(counted_seat(seat.to_u64())?)
 }
 
 pub fn parse_mesh_slab_frame(val: std.json.Value) -> SlabFrame fails { NetworkError } {
@@ -1236,8 +1240,7 @@ pub struct CrossShardIntent {
 pub struct MeshShardEntity {
     pub entity: MeshEntity
     pub ownership: EntityOwnership
-    pub owner_seat: Option<u8>
-    pub owner_seat_u16: Option<u16> = .None
+    pub owner_seat: Option<u32>
 }
 
 pub struct MeshShardNode {
@@ -1270,40 +1273,9 @@ pub fn MeshShardNode.spawn_owned(
     mut n: MeshShardNode,
     id: str,
     pos_m: [f32; 3],
-    owner_seat: Option<u8>,
-) -> GlobalNetId {
-    let gid = GlobalNetId { origin_shard: n.shard_id, local_id: n.next_local_id }
-    n.next_local_id += 1u32
-    let ent = MeshEntity {
-        global_id: gid
-        id: id.clone()
-        owner_shard: n.shard_id
-        authority_epoch: 1u32
-        authoritative: true
-        pos: quantize_pos(pos_m)
-        rot: pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
-        scale: [1000i32, 1000i32, 1000i32]
-        visible: true
-        state_hash: 1u64
-        last_changed_tick: n.tick
-    }
-    n.entities.push(MeshShardEntity {
-        entity: move ent
-        ownership: .Owned
-        owner_seat
-        owner_seat_u16: match owner_seat { .Some(s) => .Some(s.to_u16()), .None => .None }
-    })
-    gid
-}
-
-/// Spawns an owned entity supporting full `u16` (`0..=1023+`) seat IDs, quantized velocity, and raw component slab.
-pub fn MeshShardNode.spawn_owned_u16(
-    mut n: MeshShardNode,
-    id: str,
-    pos_m: [f32; 3],
-    vel_m: [f32; 3],
-    owner_seat: Option<u16>,
-    move component_slab: Vec<u8>,
+    owner_seat: Option<u32>,
+    vel_m: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    move component_slab: Vec<u8> = Vec.new<u8>(),
 ) -> GlobalNetId {
     let gid = GlobalNetId { origin_shard: n.shard_id, local_id: n.next_local_id }
     n.next_local_id += 1u32
@@ -1322,11 +1294,7 @@ pub fn MeshShardNode.spawn_owned_u16(
         vel: quantize_pos(vel_m)
         component_slab: move component_slab
     }
-    let seat_u8: Option<u8> = match owner_seat {
-        .Some(s) => if s < 254u16 { .Some(s.to_u8()) } else { .Some(SEAT_EXTENDED_MARKER) }
-        .None => .None
-    }
-    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat: seat_u8, owner_seat_u16: owner_seat })
+    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat })
     gid
 }
 
@@ -1358,7 +1326,7 @@ pub fn MeshShardNode.emit_ghost_sync(n: MeshShardNode, neighbor_bounds: CellBoun
 }
 
 /// Checks if an owned entity crossed out of `bounds` and transitions it to `Migrating`.
-pub fn MeshShardNode.begin_handoff(mut n: MeshShardNode, gid: GlobalNetId, target_shard: u16) -> Option<(u64, MeshEntity, Option<u8>)> {
+pub fn MeshShardNode.begin_handoff(mut n: MeshShardNode, gid: GlobalNetId, target_shard: u16) -> Option<(u64, MeshEntity, Option<u32>)> {
     let packed = gid.pack()
     for i in 0u64..n.entities.len() {
         if n.entities[i].entity.global_id.pack() == packed && n.entities[i].ownership == .Owned {
@@ -1371,60 +1339,27 @@ pub fn MeshShardNode.begin_handoff(mut n: MeshShardNode, gid: GlobalNetId, targe
     .None
 }
 
-/// Begins a 2-step handoff returning full `Option<u16>` seat ID (`0..=1023+`) for `"PM\x02"` frames.
-pub fn MeshShardNode.begin_handoff_u16(mut n: MeshShardNode, gid: GlobalNetId, target_shard: u16) -> Option<(u64, MeshEntity, Option<u16>)> {
-    let packed = gid.pack()
-    for i in 0u64..n.entities.len() {
-        if n.entities[i].entity.global_id.pack() == packed && n.entities[i].ownership == .Owned {
-            let hid = n.next_handoff_id
-            n.next_handoff_id += 1u64
-            n.entities[i].ownership = .Migrating { target_shard, handoff_id: hid }
-            let seat_u16: Option<u16> = match n.entities[i].owner_seat_u16 {
-                .Some(s) => .Some(s)
-                .None => match n.entities[i].owner_seat { .Some(s8) => .Some(s8.to_u16()), .None => .None }
-            }
-            return .Some((hid, n.entities[i].entity.duplicate(), seat_u16))
-        }
-    }
-    .None
-}
-
 /// Accepts an incoming 2-step atomic handoff on the destination shard, bumping `authority_epoch` by 1!
 pub fn MeshShardNode.accept_handoff(
     mut n: MeshShardNode,
     move ent: MeshEntity,
-    owner_seat: Option<u8>,
-) -> u32 {
-    let s16: Option<u16> = match owner_seat { .Some(s) => .Some(s.to_u16()), .None => .None }
-    n.accept_handoff_u16(move ent, s16)
-}
-
-/// Accepts an incoming 2-step atomic handoff supporting full `u16` (`0..=1023+`) seat IDs.
-pub fn MeshShardNode.accept_handoff_u16(
-    mut n: MeshShardNode,
-    move ent: MeshEntity,
-    owner_seat: Option<u16>,
+    owner_seat: Option<u32>,
 ) -> u32 {
     let new_epoch = ent.authority_epoch + 1u32
     ent.owner_shard = n.shard_id
     ent.authority_epoch = new_epoch
     ent.authoritative = true
     ent.last_changed_tick = n.tick
-    let seat_u8: Option<u8> = match owner_seat {
-        .Some(s) => if s < 254u16 { .Some(s.to_u8()) } else { .Some(SEAT_EXTENDED_MARKER) }
-        .None => .None
-    }
     let packed = ent.global_id.pack()
     for i in 0u64..n.entities.len() {
         if n.entities[i].entity.global_id.pack() == packed {
             n.entities[i].entity = move ent
             n.entities[i].ownership = .Owned
-            n.entities[i].owner_seat = seat_u8
-            n.entities[i].owner_seat_u16 = owner_seat
+            n.entities[i].owner_seat = owner_seat
             return new_epoch
         }
     }
-    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat: seat_u8, owner_seat_u16: owner_seat })
+    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat })
     new_epoch
 }
 

@@ -136,7 +136,7 @@ pub fn net_delta_roundtrip_check(
             server_tick: 2u32
             ack: 0u32
             next_seq: 1u32
-            seat: 0u8
+            seat: .Some(0u32)
             generation: 1u32
             digest: ""
             names: Vec.new<pe_network.WireNameBinding>()
@@ -288,14 +288,14 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
 
     let cfg = pe_network.RoomConfig.default_with_seats(move seats, seed)
     let world = pe_network.SimWorld.new(seed, 2000u32)
-    world.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
-    world.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+    world.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    world.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u32)))
     let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move world)
 
     let clients: [str; 3] = ["c0", "c1", "c2"]
     let joined: [bool; 3] = [false, false, false]
     let disconnected: [bool; 3] = [false, false, false]
-    let peer_seat: [u64; 3] = [0u64, 0u64, 0u64]
+    let peer_seat = [0u32, 0u32, 0u32]
     let peer_gen: [u32; 3] = [0u32, 0u32, 0u32]
 
     let relay = pe_network.RelayRouter.new(.Some("secret"), 2u64)
@@ -309,7 +309,7 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
 
         if kind == 0u8 {
             // Join seat 0 or 1
-            let seat = ((op >> 5u8) & 1u8).to_u64()
+            let seat = ((op >> 5u8) & 1u8).to_u32()
             let imp = pe_network.Impairment.default()
             imp.latency = (op & 3u8).to_u32()
             imp.loss = ((op & 1u8).to_f64()) * 0.15
@@ -360,7 +360,7 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
         } else if kind == 3u8 {
             // Submit seat input (and verify disconnected client is fenced!)
             let axes = pe_codec.SortedMap.new<i16>()
-            let ax_name = if peer_seat[cidx] == 0u64 { "p0" } else { "p1" }
+            let ax_name = if peer_seat[cidx] == 0u32 { "p0" } else { "p1" }
             let val: i16 = if (op & 1u8) == 0u8 { 500i16 } else { -500i16 }
             let _ = axes.insert(ax_name, val)
             let req_tick = room.tick() + 1u32
@@ -445,14 +445,14 @@ pub fn verify_deterministic_network_reconnect_trace() -> bool {
     let s1 = pe_network.SeatConfig.default(); s1.axes.push("p1"); seats.push(move s1)
     let cfg = pe_network.RoomConfig.default_with_seats(move seats, 7u32)
     let w = pe_network.SimWorld.new(7u32, 2000u32)
-    w.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
-    w.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+    w.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    w.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u32)))
     let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move w)
 
     // c0 joins seat 0 (gen 1); c1 tries seat 0 -> seat_occupied; c1 joins seat 1 (gen 1)
-    let .Ok(1u32) = (try room.join("c0", 0u64, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
-    if (try room.join("c1", 0u64, pe_network.Impairment.default(), pe_network.Interest.default())).is_ok() { return false }
-    let .Ok(1u32) = (try room.join("c1", 1u64, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
+    let .Ok(1u32) = (try room.join("c0", 0u32, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
+    if (try room.join("c1", 0u32, pe_network.Impairment.default(), pe_network.Interest.default())).is_ok() { return false }
+    let .Ok(1u32) = (try room.join("c1", 1u32, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
 
     // Set impaired link on c0 (latency 2, jitter 1, loss 20%, retry 3)
     let .Some(i0) = room.find_peer("c0") else { return false }
@@ -494,7 +494,7 @@ pub struct NetFsmState {
 
 @derive(Copy, Eq, Hash, Show)
 pub enum NetFsmAct {
-    Join { client: u8, seat: u8 }
+    Join { client: u8, seat: u32 }
     Disconnect { client: u8 }
     Reconnect { client: u8 }
     Input { client: u8, stale_gen: bool }
@@ -530,8 +530,8 @@ impl verify.Model<NetFsmState, NetFsmAct> for NetFsmModel {
     fn actions(_m: NetFsmModel, s: NetFsmState, mut out: Vec<NetFsmAct>) {
         for c in 0u8..3u8 {
             if s.peer_gen[c.to_u64()] == 0u8 {
-                out.push(.Join { client: c, seat: 0u8 })
-                out.push(.Join { client: c, seat: 1u8 })
+                out.push(.Join { client: c, seat: 0u32 })
+                out.push(.Join { client: c, seat: 1u32 })
             } else {
                 if !s.peer_disc[c.to_u64()] {
                     out.push(.Disconnect { client: c })

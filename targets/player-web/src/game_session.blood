@@ -223,7 +223,7 @@ impl world.GameplayModule for WebGameplayModule {
         mut m: WebGameplayModule,
         mut a: world.Arcade,
         tick: u32,
-        seat: u8,
+        seat: u32,
         seed: u32,
         mut events: Vec<world.SimEvent>,
         mut finish_out: Option<world.MatchEnd>,
@@ -605,8 +605,7 @@ pub fn WebGameSession.command(mut g: WebGameSession, cmd_json: str) -> Result<u3
         while cur.next_field()? is .Some(f) {
             let name = world.member_name(f)?
             if name == "seat" {
-                let n = f.value.as_f64()?
-                seat = pe_math.f64_clamp(n, 0.0, 255.0).to_u8()
+                seat = world.seat_at(f.value)?
             } else if name == "tick" {
                 let n = f.value.as_f64()?
                 tick = if n > 0.0 { n.to_u32() } else { 0u32 }
@@ -654,7 +653,7 @@ fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
 
 /// Whether the run is the new game from `seed` already: it stands at its opening, and nobody has touched it.
 fn WebGameSession.stands_at_opening(g: WebGameSession, seed: u32) -> bool {
-    let still = g.begins_as_opened(seed) && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u8
+    let still = g.begins_as_opened(seed) && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u32
         && g.param_previews.is_empty() && g.program_changes.is_empty() && g.pending_reload.is_empty()
     // #if pe-cinema
     if g.sequence is .Some(_) { return false }
@@ -672,11 +671,11 @@ priv fn WebGameSession.restart_sound(mut g: WebGameSession) {
 
 /// A new game from the start. A run that stands there already stays as it is, with its epoch. So the ticks
 /// that the player computed ahead behind the menu still belong to it.
-pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u8>) -> Result<(), str> {
+pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u32>) -> Result<(), str> {
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
     let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
-    if seat != 0u8 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
+    if seat != 0u32 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
     // PLAYER_NONE is accepted at the boundary. As in State::start, every
     // single-seat game records player zero in the initial and live state.
     if g.stands_at_opening(seed) {
@@ -688,7 +687,7 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
         // models with it. Building all of that again takes a second in a
         // large level, and room for a second world beside the first.
         g.relink(authored)?
-        g.run.reset(seed, 0u8)?
+        g.run.reset(seed, 0u32)?
     } else {
         let (new_run, started) = build_run_for_project(authored, g.script_source, seed)?
         let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
@@ -943,7 +942,7 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     jb.push_raw(",\"seed\":")
     jb.push_u32(g.run.state.seed)
     jb.push_raw(",\"seat\":")
-    jb.push_u8(g.run.state.player)
+    jb.push_seat(g.run.state.player)
     jb.push_raw(",\"tick\":")
     jb.push_u32(g.run.state.tick)
     jb.push_raw(",\"horizon\":")
@@ -1845,7 +1844,7 @@ pub fn WebGameSession.wasm_prepare_step_json(mut g: WebGameSession, ticks: u32) 
     jw.field_u64("tick", g.run.state.tick.to_u64())
     jw.field_u64("ticks", ticks.to_u64())
     jw.field_u64("seed", g.run.state.seed.to_u64())
-    jw.field_u64("seat", g.run.state.player.to_u64())
+    jw.field_raw("seat", world.seat_text(g.run.state.player)) catch { _ => jw.field_null("seat") }
     jw.field_u64("shape", g.wasm_bridge.shape)
     jw.field_raw("controls", g.run.state.play.controls_json()) catch { _ => jw.field_null("controls") }
     jw.field_raw("state", g.wasm_bridge.state_json) catch { _ => jw.field_str("state", "{}") }

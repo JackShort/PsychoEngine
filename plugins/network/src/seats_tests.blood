@@ -1,0 +1,170 @@
+/// Every seat of a full room owns, sends, sees and is saved like the first one.
+namespace pe_network
+
+/// The seats around the end of one byte, which a seat was once, and the last one there is.
+priv const EDGE_SEATS: [u32; 4] = [254u32, 255u32, 256u32, 1023u32]
+
+/// A room of 1,024 seats, each with a body that everybody sees and a hand that only its owner sees. The
+/// four seats at the edge are taken and stand next to each other, the others are far away.
+priv fn full_room() -> Room fails { NetworkError } {
+    let seats = Vec.with_capacity<SeatConfig>(world.MAX_SEATS)
+    let ground = SimWorld.new(5u32, MAX_TICKS)
+    let rules = NetworkRules.new()
+    for i in 0u32..world.MAX_SEATS.to_u32() {
+        let sc = SeatConfig.default()
+        sc.axes.push("moveX")
+        sc.entities.push("body_${i}")
+        let near = i == 1023u32 || (i >= 254u32 && i <= 256u32)
+        let x = if near { (i % 8u32).to_f32() } else { 1000.0f32 + i.to_f32() * 4.0f32 }
+        ground.add_entity(SimEntity.new("body_${i}", [x, 0.0f32, 0.0f32], .Some(i)))
+        if near {
+            sc.entities.push("hand_${i}")
+            let _ = rules.entity_visibility.insert("hand_${i}", .Owner)
+            ground.add_entity(SimEntity.new("hand_${i}", [x, 1.0f32, 0.0f32], .Some(i)))
+        }
+        seats.push(move sc)
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, 5u32)
+    cfg.mode = .Projected
+    cfg.diagnostics = .Off
+    cfg.relevancy.radius = 40.0f32
+    let room = Room.new(move cfg, move rules, move ground)
+    for i in 0u64..4u64 {
+        let _ = room.join("peer_${EDGE_SEATS[i]}", EDGE_SEATS[i], Impairment.default(), Interest.default())?
+    }
+    room
+}
+
+priv fn send_right(mut room: Room, seat: u32, thousandths: i16) fails { NetworkError } {
+    let axes = pe_codec.SortedMap.new<i16>()
+    let _ = axes.insert("moveX", thousandths)
+    let _ = room.submit_input("peer_${seat}", room.tick() + 1u32, 0u32, move axes, .None)?
+}
+
+priv fn x_of(room: Room, id: str) -> f32 {
+    if room.server.world.pose_of(id) is .Some(pose) { pose.at[0u64] } else { -1.0f32 }
+}
+
+test "the seats around 255 and the last one own, send, are saved and see like any other" {
+    let room = full_room()?
+    assert (try room.join("late", 1024u32, Impairment.default(), Interest.default())) is .Err(_)
+    assert (try room.join("late", world.PLAYER_NONE, Impairment.default(), Interest.default())) is .Err(_)
+    // Each seat moves its own body, at its own speed. One byte would give seat 256 the body of seat 0.
+    let speeds: [i16; 4] = [1000i16, -1000i16, 500i16, -250i16]
+    let from = Vec.new<f32>()
+    for i in 0u64..4u64 {
+        assert room.seat_occupied(EDGE_SEATS[i])
+        from.push(x_of(room, "body_${EDGE_SEATS[i]}"))
+        send_right(mut room, EDGE_SEATS[i], speeds[i])?
+    }
+    let _ = room.advance(4u32, true)?
+    let way = Vec.new<f32>()
+    for i in 0u64..4u64 { way.push(x_of(room, "body_${EDGE_SEATS[i]}") - from[i]) }
+    assert way[0u64] > way[2u64] && way[2u64] > 0.0f32
+    assert way[1u64] < way[3u64] && way[3u64] < 0.0f32
+    assert x_of(room, "body_0") == 1000.0f32
+
+    // Saved while one of them holds its control, and restored
+    send_right(mut room, 255u32, 500i16)?
+    let _ = room.advance(2u32, true)?
+    let text = room.transfer_text("net_edge")
+    let doc = match RoomDocument.read(text) { .Ok(d) => move d, .Err(why) => { std.test.assert_eq("read", why, ""); return } }
+    let back = move doc.room
+    assert back.tick() == room.tick() && back.server.world.digest() == room.server.world.digest()
+    for i in 0u64..4u64 {
+        let seat = EDGE_SEATS[i]
+        let .Some(at) = back.find_peer("peer_${seat}") else { assert false; return }
+        assert back.peers[at].seat == seat
+        let .Some(body) = back.server.world.find_entity("body_${seat}") else { assert false; return }
+        assert back.server.world.entities[body].owner_seat == .Some(seat)
+    }
+    let _ = room.advance(3u32, true)?
+    let _ = back.advance(3u32, true)?
+    assert back.server.world.digest() == room.server.world.digest()
+
+    // What each of them is shown: every body near it, its own hand and no other's
+    let shake = back.config.handshake_json()
+    let secret = provide { std.sys.Random.Live } { listener_random()? }
+    let rt = RoomHostRuntime.new("net_edge", move back, Lobby.new(false, .None, 4u64, 0u64), .None, secret)
+    for i in 0u64..4u64 {
+        let seat = EDGE_SEATS[i]
+        let key = rt.invitation_of("peer_${seat}").unwrap_or("")
+        let reply = rt.handle_request(.Message { invitation: key, body: ws_str_to_vec("{\"op\":\"sync\",\"handshake\":${shake}}") }, 1u64)
+        assert reply.status == 200u16
+        let shown = std.text.from_utf8_lossy(reply.body.view_of())
+        for k in 0u64..4u64 {
+            assert shown.contains("\"body_${EDGE_SEATS[k]}\"")
+            assert shown.contains("\"hand_${EDGE_SEATS[k]}\"") == (k == i)
+        }
+    }
+}
+
+/// Whether a message names the seat there: in one byte up to 253 and for nobody, else in three.
+priv fn names_seat(raw: [u8], at: u64, seat: u32) -> bool {
+    if seat == world.PLAYER_NONE { return raw[at] == 255u8 }
+    if seat < 254u32 { return raw[at] == seat.to_u8() }
+    raw[at] == 254u8 && raw[at + 1u64].to_u32() + raw[at + 2u64].to_u32() * 256u32 == seat
+}
+
+test "calls, chat and voice name every seat, and older messages read the same" {
+    for seat in [0u32, 253u32, 254u32, 255u32, 256u32, 1023u32, world.PLAYER_NONE] {
+        let call = encode_rpc_message(RpcMessage {
+            call_id: 3u32, is_reply: false, reliable: true, sender_seat: seat, target_entity: "door", method: "open", payload: []
+        })
+        assert names_seat(call.view_of(), 2u64, seat)
+        assert decode_rpc_message(call.view_of())?.sender_seat == seat
+        let chat = encode_chat_message(ChatMessage { seq: 1u32, sender_seat: seat, channel: "all", text: "hello", tick: 9u32 })
+        assert names_seat(chat.view_of(), 1u64, seat)
+        let heard = decode_chat_message(chat.view_of())?
+        assert heard.sender_seat == seat && heard.text == "hello" && heard.tick == 9u32
+        let voice = encode_voice_frame(VoiceFrame { speaker_seat: seat, seq: 4u32, timestamp_ms: 80u32, opus_bytes: [1u8, 2u8] })
+        assert names_seat(voice.view_of(), 1u64, seat)
+        let spoken = decode_voice_frame(voice.view_of())?
+        assert spoken.speaker_seat == seat && spoken.opus_bytes.len() == 2u64
+    }
+    // No room has seat 1024
+    let chat = encode_chat_message(ChatMessage { seq: 1u32, sender_seat: 1023u32, channel: "all", text: "hello", tick: 9u32 })
+    chat[2u64] = 0u8
+    chat[3u64] = 4u8
+    assert (try decode_chat_message(chat.view_of())) is .Err(_)
+}
+
+test "a hit in the past names its owner in every seat and leaves out the one who shoots" {
+    let hist = LagRewindHistory.default_60hz()
+    let actors = Vec.with_capacity<RewindActorPose>(5u64)
+    for i in 0u64..5u64 {
+        let owner: Option<u32> = if i < 4u64 { .Some(EDGE_SEATS[i]) } else { .None }
+        actors.push(RewindActorPose.from_world(
+            i.to_u32() + 1u32, [i.to_f32() * 10.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [0.4f32, 0.9f32, 0.4f32], REWIND_SHAPE_CAPSULE, owner, 0u16,
+        ))
+    }
+    hist.record_frame(1u32, move actors)
+    for i in 0u64..5u64 {
+        let owner = if i < 4u64 { EDGE_SEATS[i] } else { world.PLAYER_NONE }
+        let from: [f32; 3] = [i.to_f32() * 10.0f32, 1.0f32, -5.0f32]
+        let all = RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: world.PLAYER_NONE, exclude_team: 0u16 }
+        let .Some(hit) = rewind_raycast(hist, 1.0f32, from, [0.0f32, 0.0f32, 1.0f32], 15.0f32, all) else { assert false; return }
+        assert hit.net_id == i.to_u32() + 1u32 && hit.owner_seat == owner
+        if i == 4u64 { continue }
+        let others = RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: owner, exclude_team: 0u16 }
+        assert rewind_raycast(hist, 1.0f32, from, [0.0f32, 0.0f32, 1.0f32], 15.0f32, others) is .None
+    }
+}
+
+test "an actor keeps the seat of its player when another shard takes it" {
+    for i in 0u64..4u64 {
+        let seat = EDGE_SEATS[i]
+        let b = ActorHandoff {
+            version: HANDOFF_VERSION, handoff_id: "h-${seat}", source_shard: "west", target_shard: "east"
+            entity_id: "hero", client_id: "alice", seat, generation: 2u32, next_seq: 15u32, ack_seq: 14u32
+            handoff_tick: 120u32, expires_tick: 720u32, cell: [1i32, 0i32, 0i32]
+            world_pos: [66.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            velocity: [5.0f32, 0.0f32, 0.0f32], digest: ""
+        }
+        let token = SignedHandoff.sign(move b, "super-secret-shard-hmac-key-2026")?.encode_token()
+        let back = SignedHandoff.decode_token(token)?
+        back.verify("super-secret-shard-hmac-key-2026")?
+        assert back.bundle.seat == seat
+    }
+}

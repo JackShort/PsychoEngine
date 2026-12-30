@@ -168,7 +168,7 @@ pub fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
         if pos >= raw.len() { fail net_err("truncated entity visible flag") }
         let visible = raw[pos] != 0u8
         pos += 1u64
-        let (_, owner_opt) = read_wire_seat_opt(raw, mut pos)?
+        let owner_seat = read_wire_seat_opt(raw, mut pos)?
         let parent_id: Option<str> = if ver >= 2u8 {
             let ps = read_len_str(raw, mut pos, 96u64)?
             if ps.is_empty() { .None } else { .Some(move ps) }
@@ -186,17 +186,16 @@ pub fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
             angular_velocity: [0.0f32, 0.0f32, 0.0f32]
             visible
             parent_id: move parent_id
-            owner_seat: match owner_opt { .Some(s) => .Some(s.to_u64()), .None => .None }
+            owner_seat
             components: move comps
         }
         w.add_entity(move ent)
     }
 
     let in_n = read_uvarint(raw, mut pos)?
-    if in_n > MAX_SEATS { fail net_err("too many seat inputs in PESW snapshot") }
+    if in_n > world.MAX_SEATS { fail net_err("too many seat inputs in PESW snapshot") }
     for _ in 0u64..in_n {
-        let (seat_b, seat_opt) = read_wire_seat_opt(raw, mut pos)?
-        let seat_u16 = seat_opt.unwrap_or(0u16)
+        let seat = read_wire_seat(raw, mut pos)?
         let ax_n = read_uvarint(raw, mut pos)?
         if ax_n > MAX_SEAT_AXES { fail net_err("too many seat axes in PESW snapshot") }
         let axes = pe_codec.SortedMap.new<i16>()
@@ -205,7 +204,7 @@ pub fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
             let v = read_ivarint(raw, mut pos)?.to_i16()
             let _ = axes.insert(move k, v)
         }
-        w.set_seat_input(SeatAxisFrame { seat: seat_b, axes: move axes, seat_u16 })
+        w.set_seat_input(SeatAxisFrame { seat, axes: move axes })
     }
     if ver >= 2u8 && pos < raw.len() {
         let ps = read_len_str(raw, mut pos, 4u64 * 1024u64 * 1024u64)?

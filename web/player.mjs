@@ -7053,7 +7053,7 @@ export class Game {
     const e = this._wasm()
     const hasSeed = Number.isInteger(seed) ? 1 : 0
     const hasSeat = Number.isInteger(seat) ? 1 : 0
-    const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
+    const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat >>> 0) : 0)))
     if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
     this._saveHint = 8192
     this._installNavigation()

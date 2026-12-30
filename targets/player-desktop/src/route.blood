@@ -83,25 +83,22 @@ priv fn route_load_script_source(
 priv fn route_parse_command(
     v: std.json.Value,
     default_tick: u32,
-    default_seat: u8,
+    default_seat: u32,
     idx: u64,
-) -> world.Command {
+) -> Result<world.Command, str> {
     let id = opt_str_field(v, "id") ?? "cmd_${idx}"
     let tick = match v.get_view("tick") {
         .Some(tv) => (tv.as_u64() ?? default_tick.to_u64()).to_u32()
         .None => default_tick
     }
-    let seat = match v.get_view("seat") {
-        .Some(sv) => (sv.as_u64() ?? default_seat.to_u64()).to_u8()
-        .None => default_seat
-    }
+    let seat = world.named_seat(v, default_seat)?
     let raw_inp = match v.get_view("input") {
         .Some(.Null) | .None => "{}"
         .Some(.Str { value }) => value.clone()
         .Some(other) => std.json.Value.encode(other)
     }
     let inp = world.portable_json(raw_inp) ?? raw_inp
-    world.Command.input(id, tick, seat, inp)
+    .Ok(world.Command.input(id, tick, seat, inp))
 }
 
 /// Canonical 12-field simulation status JSON matching `packages/engine` (`route_build_status_value`)
@@ -116,7 +113,7 @@ priv fn route_status_json<M: world.GameplayModule, P: world.PluginSet>(
     jb.push_raw(",\"seed\":")
     jb.push_u32(run.state.seed)
     jb.push_raw(",\"seat\":")
-    jb.push_u8(run.state.player)
+    jb.push_seat(run.state.player)
     jb.push_raw(",\"tick\":")
     jb.push_u32(run.state.tick)
     jb.push_raw(",\"horizon\":")
@@ -253,10 +250,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
         .Some(sv) if !sv.is_null() => (sv.as_u64() ?? proj.game.seed.to_u64()).to_u32()
         _ => proj.game.seed
     }
-    let seat: u8 = match route_val.get_view("seat") {
-        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? 255u64).to_u8()
-        _ => 255u8
-    }
+    let seat = world.named_seat(route_val, world.PLAYER_NONE)?
     let ticks: u64 = match route_val.get_view("ticks") {
         .Some(v) if !v.is_null() => v.as_u64() ?? proj.game.tick_limit.to_u64()
         _ => proj.game.tick_limit.to_u64()
@@ -292,7 +286,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
     }
     if items_list is .Some(.List { items }) {
         for i in 0u64..items.len() {
-            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)
+            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)?
             if run.issue(move cmd) is .Err(why) {
                 return .Err("route command failed: ${why}")
             }
@@ -450,10 +444,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
         .Some(sv) if !sv.is_null() => (sv.as_u64() ?? proj.game.seed.to_u64()).to_u32()
         _ => proj.game.seed
     }
-    let seat: u8 = match route_val.get_view("seat") {
-        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? 255u64).to_u8()
-        _ => 255u8
-    }
+    let seat = world.named_seat(route_val, world.PLAYER_NONE)?
     let ticks: u64 = match route_val.get_view("ticks") {
         .Some(v) if !v.is_null() => v.as_u64() ?? proj.game.tick_limit.to_u64()
         _ => proj.game.tick_limit.to_u64()
@@ -491,7 +482,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     }
     if items_list is .Some(.List { items }) {
         for i in 0u64..items.len() {
-            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)
+            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)?
             if run.issue(move cmd) is .Err(why) { return .Err("route command failed: ${why}") }
         }
     }
@@ -599,10 +590,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
         .Some(sv) if !sv.is_null() => (sv.as_u64() ?? proj.game.seed.to_u64()).to_u32()
         _ => proj.game.seed
     }
-    let seat: u8 = match route_val.get_view("seat") {
-        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? 255u64).to_u8()
-        _ => 255u8
-    }
+    let seat = world.named_seat(route_val, world.PLAYER_NONE)?
     let ticks: u64 = match route_val.get_view("ticks") {
         .Some(v) if !v.is_null() => v.as_u64() ?? proj.game.tick_limit.to_u64()
         _ => proj.game.tick_limit.to_u64()
@@ -630,7 +618,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     }
     if items_list is .Some(.List { items }) {
         for i in 0u64..items.len() {
-            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)
+            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)?
             if srun.issue(move cmd) is .Err(why) {
                 srun.close_compiled()
                 return .Err("route command failed: ${why}")

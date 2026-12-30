@@ -15,14 +15,6 @@ pub const SIM_HZ: u32 = 60u32
 pub const SIM_DT: f32 = 1.0f32 / 60.0f32
 pub const MAX_TICKS: u32 = 60u32 * 60u32 * 60u32 // 216,000 ticks (1 hour at 60 Hz)
 
-/// Seats `0..=253` encode in 1 legacy wire byte; seats `254..=1023` use the
-/// `SEAT_EXTENDED_MARKER (254u8) + u16 LE` extended wire prefix while preserving
-/// `PLAYER_NONE = 255u8` (`SEAT_NONE_U16 = 65535u16`) for spectators/none.
-pub const MAX_LEGACY_SEATS: u64 = 254u64
-pub const MAX_SEATS: u64 = 1024u64
-pub const SEAT_EXTENDED_MARKER: u8 = 254u8
-pub const PLAYER_NONE: u8 = 255u8
-pub const SEAT_NONE_U16: u16 = 65535u16
 pub const BASE_SEATS: u64 = 8u64
 pub const DIAGNOSTICS_AUTO_OFF_SEATS: u64 = 16u64
 pub const DEFAULT_DIAGNOSTICS_SAMPLE: u64 = 4u64
@@ -30,7 +22,6 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 pub const INPUT_RECORD_V2: u8 = 2u8
 pub const MAX_V1_FIELDS: u64 = 48u64
-pub const MAX_COMPACT_SEATS: u64 = 1024u64
 pub const MAX_SEAT_AXES: u64 = 32u64
 pub const MAX_TOTAL_AXES: u64 = 8192u64
 pub const MAX_SUBTICK_ACTIONS: u64 = 32u64
@@ -293,9 +284,9 @@ pub fn valid_id(id: str) -> bool {
 @deterministic
 pub fn can_see(
     vis: Visibility,
-    owner_seat: Option<u64>,
+    owner_seat: Option<u32>,
     target_team: Option<str>,
-    viewer_seat: Option<u64>,
+    viewer_seat: Option<u32>,
     viewer_team: Option<str>,
 ) -> bool {
     match vis {
@@ -753,7 +744,7 @@ pub struct NetworkRules {
     pub entity_visibility: pe_codec.SortedMap<Visibility>
     pub component_visibility: pe_codec.SortedMap<Visibility>
     pub state_visibility: pe_codec.SortedMap<Visibility>
-    pub state_owners: pe_codec.SortedMap<u16>
+    pub state_owners: pe_codec.SortedMap<u32>
     pub state_teams: pe_codec.SortedMap<str>
     pub entity_teams: pe_codec.SortedMap<str>
     pub parents: pe_codec.SortedMap<str>
@@ -766,7 +757,7 @@ pub fn NetworkRules.new() -> NetworkRules {
         entity_visibility: pe_codec.SortedMap.new<Visibility>()
         component_visibility: pe_codec.SortedMap.new<Visibility>()
         state_visibility: pe_codec.SortedMap.new<Visibility>()
-        state_owners: pe_codec.SortedMap.new<u16>()
+        state_owners: pe_codec.SortedMap.new<u32>()
         state_teams: pe_codec.SortedMap.new<str>()
         entity_teams: pe_codec.SortedMap.new<str>()
         parents: pe_codec.SortedMap.new<str>()
@@ -965,8 +956,8 @@ pub fn NetworkRules.merge_from_json(mut r: NetworkRules, v: std.json.Value) {
             if val is .Object { keys: ok, values: ov } {
                 for j in 0u64..ok.len() {
                     if ov[j] is .Number { value } {
-                        if (try parse_u64_decimal(value.text)) is .Ok(seat_n) && seat_n < MAX_SEATS {
-                            let _ = r.state_owners.insert(ok[j].clone(), seat_n.to_u16())
+                        if (try parse_u64_decimal(value.text)) is .Ok(seat_n) && seat_n < world.MAX_SEATS {
+                            let _ = r.state_owners.insert(ok[j].clone(), seat_n.to_u32())
                         }
                     }
                 }
@@ -1041,7 +1032,7 @@ pub fn NetworkRules.from_json(v: std.json.Value) -> NetworkRules {
 pub fn NetworkRules.filter_play_state(
     r: NetworkRules,
     state_json: str,
-    viewer_seat: Option<u64>,
+    viewer_seat: Option<u32>,
     viewer_team: Option<str>,
 ) -> str {
     let trimmed = state_json.trim()
@@ -1063,7 +1054,7 @@ pub fn NetworkRules.filter_play_state(
             .ServerOnly => {}
             .Owner => {
                 if r.state_owners.get_view(key) is .Some(ow) {
-                    if viewer_seat == .Some(ow.to_u64()) {
+                    if viewer_seat == .Some(ow) {
                         let _ = out_map.insert(key.clone(), canonical_json_value(val))
                     }
                 } else if viewer_seat is .Some(seat) {
@@ -1273,12 +1264,12 @@ pub fn RoomConfig.effective_checkpoint_ops(c: RoomConfig) -> u64 {
     if c.checkpoint_ops > 0u64 { c.checkpoint_ops } else { c.journal_operations() }
 }
 
-pub fn RoomConfig.has_diagnostic_replica(c: RoomConfig, seat: u64, active_replica_count: u64) -> bool {
+pub fn RoomConfig.has_diagnostic_replica(c: RoomConfig, seat: u32, active_replica_count: u64) -> bool {
     if c.mode == .Projected { return false }
     match c.diagnostics {
         .Off => false
         .All => true
-        .Sampled => seat < c.diagnostics_sample && active_replica_count < c.diagnostics_sample
+        .Sampled => seat.to_u64() < c.diagnostics_sample && active_replica_count < c.diagnostics_sample
     }
 }
 
@@ -1345,8 +1336,8 @@ pub fn RoomConfig.check_handshake(c: RoomConfig, hs: std.json.Value) fails { Net
 }
 
 pub fn seat_count_validate(count: u64) fails { NetworkError } {
-    if count < 1u64 || count > MAX_SEATS {
-        fail net_err("assign one to ${MAX_SEATS} seats")
+    if count < 1u64 || count > world.MAX_SEATS {
+        fail net_err("assign one to ${world.MAX_SEATS} seats")
     }
 }
 

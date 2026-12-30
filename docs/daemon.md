@@ -74,6 +74,7 @@ pe play.actors '{"session":"...","run":"run_1","near":[0,1,0],"radius":5}'
 
 - **Looking.** `play.inspect` shows the state, the interface, the camera, the controls and the contacts of the tick, `play.actors` the actors with their bodies, and `physics.query` asks with a ray, a moving solid or an overlap. `run.events` and `run.query` list what happened. Nothing of that changes the run.
 - **Trying.** `run.snapshot` keeps a run as it is, with the inputs that are still to come, and `run.restore` brings it back. `run.fork` makes a second run from a tick. With `experiment: true` it is only a try, and `run.recording` refuses it.
+- **Seats.** A run starts from seat 0. With `seat: 255` nobody plays it, and it is only watched. A command in `run.input` counts if its `seat` is the one that the run is played from. Seats go from 0 to 1023, and the number 255 means nobody in commands, recordings and states, as it always has. Seat 255 itself is written as the text `"255"`.
 - **Comparing.** `state.diff` plays two runs from their start and names the first tick and the first field that differ. `trace.explain` tells why an input was accepted or rejected.
 - **Two clients, one run.** With `expectedTick` a change fails with `tick_conflict` if somebody else has moved the run. `version` counts the changes, and `stream` how often the run went back.
 - **Nothing of it is saved.** Runs and snapshots live in the memory of the service. They end with it, with `session.close`, and with `run.stop` or `run.forget`. A session keeps 64 snapshots at most.

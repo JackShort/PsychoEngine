@@ -645,7 +645,7 @@ test "deterministic_packer_brotli_roundtrip_zip_tar_browser_and_desktop" {
 test "headless_runner_counterfactual_sweep_preview_and_diagnostics" {
     let host = RunnerHost.new<world.EchoGame>()
     let .Ok(level) = world.echo_build_arcade() else { assert false; return }
-    let .Ok(echo) = world.Run.new(world.SimState.new(move level, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo") else { assert false; return }
+    let .Ok(echo) = world.Run.new(world.SimState.new(move level, 1u32, 3600u32, 0u32), world.EchoGame.new(), "echo") else { assert false; return }
     let (rid, _) = host.add_run("s1", "r_1", move echo)
     let ask = |more: str| object_value("{\"run\":\"${rid}\",${more}}")
     assert host.change("s1", "run.input", ask("\"id\":\"m1\",\"tick\":1,\"input\":{\"moveX\":1,\"record\":1}")) is .Ok(_)
@@ -655,7 +655,7 @@ test "headless_runner_counterfactual_sweep_preview_and_diagnostics" {
     // Counterfactual sweep with 2 variants at tick 88: continue winning vs reverse away!
     let v_win = SweepVariantSpec { name: "continue_win", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: Vec.new<world.Command>() }
     let esc_cmds = Vec.new<world.Command>()
-    esc_cmds.push(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}"))
+    esc_cmds.push(world.Command.input("esc", 89u32, 0u32, "{\"moveX\":-1}"))
     let v_esc = SweepVariantSpec { name: "escape_left", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: move esc_cmds }
     let specs = Vec.new<SweepVariantSpec>()
     specs.push(move v_win)
@@ -703,6 +703,33 @@ test "headless_runner_counterfactual_sweep_preview_and_diagnostics" {
 
     let clip = ClipPlan { id: "flythrough", fps: 30u32, width: 1280u32, height: 720u32, start_tick: 0u32, end_tick: 120u32, keyframes: Vec.new<ClipKeyframe>() }
     assert clip.validate() is .Ok(60u64)
+}
+
+/// Plays a run from a seat with one input of its own and one of another player. The answer is empty if the
+/// run took the first and kept both.
+priv fn played_from(seat: u32) -> str {
+    let host = RunnerHost.new<world.EchoGame>()
+    let level = match world.echo_build_arcade() { .Ok(a) => move a, .Err(why) => return "level: ${why}" }
+    let echo = match world.Run.new(world.SimState.new(move level, 1u32, 3600u32, seat), world.EchoGame.new(), "echo") {
+        .Ok(run) => move run
+        .Err(why) => return "run: ${why}"
+    }
+    let (rid, _) = host.add_run("s1", "r_1", move echo)
+    let own = world.seat_text(seat)
+    if host.change("s1", "run.input", object_value("{\"run\":\"${rid}\",\"id\":\"own\",\"tick\":1,\"seat\":${own},\"input\":{\"moveX\":1}}")) is .Err(_) { return "own input" }
+    if host.change("s1", "run.input", object_value("{\"run\":\"${rid}\",\"id\":\"other\",\"tick\":2,\"seat\":7,\"input\":{\"moveX\":1}}")) is .Err(_) { return "other input" }
+    if host.change("s1", "run.input", object_value("{\"run\":\"${rid}\",\"id\":\"none\",\"tick\":2,\"seat\":1024}")) is .Ok(_) { return "seat 1024 was taken" }
+    if host.change("s1", "run.step", object_value("{\"run\":\"${rid}\",\"ticks\":3}")) is .Err(_) { return "step" }
+    let .Some(kept) = host.run_of("s1", rid) else { return "the run is gone" }
+    if kept.run.receipts.len() != 2u64 { return "${kept.run.receipts.len()} receipts" }
+    if !kept.run.receipts[0u64].accepted || kept.run.receipts[1u64].accepted { return "the wrong input counted" }
+    let rec = match world.read_recording(kept.run.recording_text()) { .Ok(r) => move r, .Err(why) => return why }
+    if rec.seat != seat || rec.inputs[0u64].seat != seat || rec.inputs[1u64].seat != 7u32 { return "saved from seat ${rec.seat}" }
+    ""
+}
+
+test "a run takes inputs from every seat it can be played from, and 255 still means nobody" {
+    for seat in [0u32, 254u32, 255u32, 256u32, 1023u32, world.PLAYER_NONE] { std.test.assert_eq("seat ${seat}", played_from(seat), "") }
 }
 
 // ---------------------------------------------------------------------------

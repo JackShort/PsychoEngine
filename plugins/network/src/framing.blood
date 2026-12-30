@@ -693,7 +693,7 @@ pub struct RpcMessage {
     pub call_id: u32
     pub is_reply: bool
     pub reliable: bool
-    pub sender_seat: u8
+    pub sender_seat: u32
     pub target_entity: str
     pub method: str
     pub payload: Vec<u8>
@@ -704,7 +704,7 @@ pub fn encode_rpc_message(m: RpcMessage) -> Vec<u8> {
     out.push(0xE1u8)
     let flags: u8 = (if m.is_reply { 1u8 } else { 0u8 }) | (if m.reliable { 2u8 } else { 0u8 })
     out.push(flags)
-    out.push(m.sender_seat)
+    write_wire_seat_opt(mut out, .Some(m.sender_seat))
     write_uvarint(mut out, m.call_id.to_u64())
     let eb: [u8] = m.target_entity; write_len_bytes(mut out, eb)
     let mb: [u8] = m.method; write_len_bytes(mut out, mb)
@@ -715,8 +715,8 @@ pub fn encode_rpc_message(m: RpcMessage) -> Vec<u8> {
 pub fn decode_rpc_message(raw: [u8]) -> RpcMessage fails { NetworkError } {
     if raw.len() < 4u64 || raw[0u64] != 0xE1u8 { fail net_err("invalid 0xE1 RPC message") }
     let flags = raw[1u64]
-    let sender_seat = raw[2u64]
-    let pos: u64 = 3u64
+    let pos: u64 = 2u64
+    let sender_seat = read_wire_seat_opt(raw, mut pos)? ?? world.PLAYER_NONE
     let call_id = read_uvarint(raw, mut pos)?.to_u32()
     let target_entity = read_len_str(raw, mut pos, 96u64)?
     let method = read_len_str(raw, mut pos, 96u64)?
@@ -734,7 +734,7 @@ pub fn decode_rpc_message(raw: [u8]) -> RpcMessage fails { NetworkError } {
 
 pub struct ChatMessage {
     pub seq: u32
-    pub sender_seat: u8
+    pub sender_seat: u32
     pub channel: str
     pub text: str
     pub tick: u32
@@ -743,7 +743,7 @@ pub struct ChatMessage {
 pub fn encode_chat_message(m: ChatMessage) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(16u64 + m.text.len())
     out.push(0xE2u8)
-    out.push(m.sender_seat)
+    write_wire_seat_opt(mut out, .Some(m.sender_seat))
     write_uvarint(mut out, m.seq.to_u64())
     write_uvarint(mut out, m.tick.to_u64())
     let cb: [u8] = m.channel; write_len_bytes(mut out, cb)
@@ -753,8 +753,8 @@ pub fn encode_chat_message(m: ChatMessage) -> Vec<u8> {
 
 pub fn decode_chat_message(raw: [u8]) -> ChatMessage fails { NetworkError } {
     if raw.len() < 3u64 || raw[0u64] != 0xE2u8 { fail net_err("invalid 0xE2 chat message") }
-    let sender_seat = raw[1u64]
-    let pos: u64 = 2u64
+    let pos: u64 = 1u64
+    let sender_seat = read_wire_seat_opt(raw, mut pos)? ?? world.PLAYER_NONE
     let seq = read_uvarint(raw, mut pos)?.to_u32()
     let tick = read_uvarint(raw, mut pos)?.to_u32()
     let channel = read_len_str(raw, mut pos, 64u64)?
@@ -763,7 +763,7 @@ pub fn decode_chat_message(raw: [u8]) -> ChatMessage fails { NetworkError } {
 }
 
 pub struct VoiceFrame {
-    pub speaker_seat: u8
+    pub speaker_seat: u32
     pub seq: u32
     pub timestamp_ms: u32
     pub opus_bytes: Vec<u8>
@@ -772,7 +772,7 @@ pub struct VoiceFrame {
 pub fn encode_voice_frame(v: VoiceFrame) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(12u64 + v.opus_bytes.len())
     out.push(0xE3u8)
-    out.push(v.speaker_seat)
+    write_wire_seat_opt(mut out, .Some(v.speaker_seat))
     write_uvarint(mut out, v.seq.to_u64())
     write_uvarint(mut out, v.timestamp_ms.to_u64())
     write_len_bytes(mut out, v.opus_bytes.view_of())
@@ -781,8 +781,8 @@ pub fn encode_voice_frame(v: VoiceFrame) -> Vec<u8> {
 
 pub fn decode_voice_frame(raw: [u8]) -> VoiceFrame fails { NetworkError } {
     if raw.len() < 3u64 || raw[0u64] != 0xE3u8 { fail net_err("invalid 0xE3 voice frame") }
-    let speaker_seat = raw[1u64]
-    let pos: u64 = 2u64
+    let pos: u64 = 1u64
+    let speaker_seat = read_wire_seat_opt(raw, mut pos)? ?? world.PLAYER_NONE
     let seq = read_uvarint(raw, mut pos)?.to_u32()
     let timestamp_ms = read_uvarint(raw, mut pos)?.to_u32()
     let opus_bytes = read_len_bytes(raw, mut pos, 4096u64)?

@@ -216,6 +216,8 @@ priv struct Made { owner: u32, id: Id }
 
 pub struct Frame {
     pub tick: u32
+    /// The seat that the run is played from, 0 for the first. It is 255 if nobody plays. The player in seat
+    /// 255 has the same number, and [[is_played]] tells the two apart.
     pub seat: u32
     pub seed: u32
     /// Seconds in a tick.
@@ -246,7 +248,7 @@ pub struct Frame {
 pub fn Frame.open(move l: Lent, move streams: Vec<Vec<Stream>>) -> Frame {
     let n = l.owners.len()
     Frame {
-        tick: l.call.tick, seat: l.call.seat, seed: l.call.seed, dt: 1.0f32 / 60.0f32, l, at: 0u32
+        tick: l.call.tick, seat: seen_seat(l.call.seat), seed: l.call.seed, dt: 1.0f32 / 60.0f32, l, at: 0u32
         rows: [], data: std.bytes.Bytes.new(), streams, counts: Vec.filled<u32>(n, 0u32), made: []
         taken: Vec.filled<u32>(l.pools.len(), 0u32), calls: 0u32, sites: [], answering: false, boxes: 0u32, places: .None, fault: ""
     }
@@ -721,26 +723,44 @@ priv fn Frame.control(f: Frame, name: str, seat: u32) -> Option<ControlRow> {
     if w == NONE { return .None }
     for c in f.l.controls { if c.name == w && c.seat == seat { break .Some(c) } } else { .None }
 }
+/// The number of a seat for a script.
+priv fn seen_seat(seat: u32) -> u32 { if seat == SEAT_NOBODY { SEAT_NOBODY_SEEN } else { seat } }
+/// The seat in the rows for one that a script names: 255 is nobody, unless a player sits there.
+priv fn Frame.row_seat(f: Frame, seat: u32) -> u32 {
+    if seat != SEAT_NOBODY_SEEN || f.is_played() { return seat }
+    for c in f.l.controls { if c.seat == seat { break seat } } else { SEAT_NOBODY }
+}
+priv fn is_down(c: Option<ControlRow>) -> bool { if c is .Some(row) { row.flags & CONTROL_PRESSED != 0u32 } else { false } }
+priv fn is_up(c: Option<ControlRow>) -> bool { if c is .Some(row) { row.flags & CONTROL_RELEASED != 0u32 } else { false } }
+priv fn how_far(c: Option<ControlRow>) -> f32 { if c is .Some(row) { row.value } else { 0.0f32 } }
+/// Whether somebody plays this run. Nobody does if it is only watched.
+pub fn Frame.is_played(f: Frame) -> bool { f.l.call.seat != SEAT_NOBODY }
 /// How far a control is pressed or moved, from -1 to 1. An unknown one is 0.
-pub fn Frame.input(f: Frame, name: str) -> f32 { f.input_of(f.seat, name) }
+pub fn Frame.input(f: Frame, name: str) -> f32 { how_far(f.control(name, f.l.call.seat)) }
 /// It went down in this tick.
-pub fn Frame.pressed(f: Frame, name: str) -> bool { f.pressed_of(f.seat, name) }
+pub fn Frame.pressed(f: Frame, name: str) -> bool { is_down(f.control(name, f.l.call.seat)) }
 /// It went up in this tick.
-pub fn Frame.released(f: Frame, name: str) -> bool { f.released_of(f.seat, name) }
+pub fn Frame.released(f: Frame, name: str) -> bool { is_up(f.control(name, f.l.call.seat)) }
 /// The same for another player.
-pub fn Frame.input_of(f: Frame, seat: u32, name: str) -> f32 { if f.control(name, seat) is .Some(c) { c.value } else { 0.0f32 } }
-pub fn Frame.pressed_of(f: Frame, seat: u32, name: str) -> bool { if f.control(name, seat) is .Some(c) { c.flags & CONTROL_PRESSED != 0u32 } else { false } }
-pub fn Frame.released_of(f: Frame, seat: u32, name: str) -> bool { if f.control(name, seat) is .Some(c) { c.flags & CONTROL_RELEASED != 0u32 } else { false } }
+pub fn Frame.input_of(f: Frame, seat: u32, name: str) -> f32 { how_far(f.control(name, f.row_seat(seat))) }
+pub fn Frame.pressed_of(f: Frame, seat: u32, name: str) -> bool { is_down(f.control(name, f.row_seat(seat))) }
+pub fn Frame.released_of(f: Frame, seat: u32, name: str) -> bool { is_up(f.control(name, f.row_seat(seat))) }
 /// When in the tick a control went down, from 0 to 1.
 pub fn Frame.subtick(f: Frame, name: str) -> Option<f32> {
-    if f.control(name, f.seat) is .Some(c) && c.flags & CONTROL_TIMED != 0u32 { .Some(c.subtick) } else { .None }
+    if f.control(name, f.l.call.seat) is .Some(c) && c.flags & CONTROL_TIMED != 0u32 { .Some(c.subtick) } else { .None }
 }
 /// The names of all controls of a player.
-pub fn Frame.controls(f: Frame, seat: u32) -> Vec<str> { [f.l.text(c.name) for c in f.l.controls if c.seat == seat] }
+pub fn Frame.controls(f: Frame, seat: u32) -> Vec<str> {
+    let own = f.row_seat(seat)
+    [f.l.text(c.name) for c in f.l.controls if c.seat == own]
+}
 /// The players whose controls the tick knows.
 pub fn Frame.seats(f: Frame) -> Vec<u32> {
     let out: Vec<u32> = []
-    for c in f.l.controls { if !out.contains(c.seat) { out.push(c.seat) } }
+    for c in f.l.controls {
+        let seat = seen_seat(c.seat)
+        if !out.contains(seat) { out.push(seat) }
+    }
     out
 }
 
@@ -1923,6 +1943,11 @@ namespace pe
 /// No word, no actor, no row.
 pub const NONE: u32 = 4294967295u32
 
+/// Nobody where a row names a seat: the run is only watched. No player ever has this seat.
+pub const SEAT_NOBODY: u32 = NONE
+/// Nobody as a script sees it in [[Frame.seat]].
+pub const SEAT_NOBODY_SEEN: u32 = 255u32
+
 /// An actor. The index stays the same as long as a game runs. The generation says which life of a
 /// pooled actor is meant, so an id kept in a state does not reach whoever comes after it.
 @derive(Copy, Eq, Show, std.Json)
@@ -2439,7 +2464,7 @@ pub fn shape() -> u64 {
 }
 
 /// Counts up when a row keeps its size but means something else.
-priv const LAYOUT: u64 = 1u64
+priv const LAYOUT: u64 = 2u64
 
 /// FNV over a text, for the table of words.
 @inline

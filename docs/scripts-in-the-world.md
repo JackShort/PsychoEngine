@@ -33,7 +33,7 @@ The scripts see the world from before the tick, with the input of the tick.
 
 | Field | From | Note |
 | --- | --- | --- |
-| `tick`, `seat` | the tick that runs now, the seat | |
+| `tick`, `seat` | the tick that runs now, the seat | A seat is a `u32` from 0 to 1023, or `world.PLAYER_NONE` if nobody plays the run. A script reads 255 in `Frame.seat` for nobody. Only in a game with a seat 255 does it need `Frame.is_played()` to tell the two apart |
 | `poses[i]: pe.Pose` | `Arcade.poses[id]` | in the world, for parts of other actors too |
 | `bodies[i]: pe.Body` | `Physics` | `velocity, angular_velocity, mass, enabled, sleeping, grounded, support` (number of an actor or `pe.NONE`) |
 | `looks[i]: pe.Look` | `ActorPose` | `clip` is the number that `run.term(clip)` gave, or `pe.NONE` |

@@ -66,7 +66,9 @@ function encodeTestB1Frame({
   writeUvarint(out, serverTick)
   writeUvarint(out, ack)
   writeUvarint(out, next)
-  out.push(seat === null ? 255 : seat)
+  if (seat === null) out.push(255)
+  else if (seat < 254) out.push(seat)
+  else out.push(254, seat & 255, seat >> 8)
   writeUvarint(out, generation)
   // Digest as ASCII bytes (non-64 hex path or 0 length).
   const digBytes = new TextEncoder().encode(digest)
@@ -187,6 +189,12 @@ const STUB_HANDSHAKE = {
   assert.equal(decodedAck.lastAckSeq, 5)
   assert.equal(decodedAck.ackTick, 8)
   assert.ok(Math.abs(decodedAck.entities[0].at[0] - 3.25) < 1e-4)
+}
+
+// Every seat of a room arrives, also those above one byte, and a spectator has none.
+for (const seat of [0, 253, 254, 255, 256, 1023, null]) {
+  const frame = decodeBinaryDelta(encodeTestB1Frame({flags: (1 << 0) | (1 << 6), seat}), {names: new Map(), baselines: new Map()})
+  assert.equal(frame.seat, seat)
 }
 
 // Full style, parent, skeletal pieces, control clocks and lockstep records.

@@ -150,7 +150,7 @@ priv fn explain_input<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins
     let before = std.u32.saturating_sub(r.tick, 1u32)
     let jb = JsonOut.with_capacity(1024u64)
     jb.push_raw("{\"facts\":["); jb.push_raw(first)
-    jb.push_raw(",{\"source\":\"before\",\"tick\":${before},\"seat\":${run.state.player}}")
+    jb.push_raw(",{\"source\":\"before\",\"tick\":${before},\"seat\":${world.seat_text(run.state.player)}}")
     jb.push_raw(",{\"source\":\"receipt\",\"value\":"); jb.push_raw(receipt_json(r))
     jb.push_raw("}],\"cause\":"); jb.push_str(r.reason)
     jb.push_raw(",\"events\":"); jb.push_raw(json_rows(events.view_of()))
@@ -429,23 +429,6 @@ priv fn compare_runs<M: world.GameplayModule + std.Storable>(
 // Live Plugin Run Queries (`npc.spots(run=...)`, Zero `engine -> plugins/*` Dep)
 // ---------------------------------------------------------------------------
 
-priv fn parse_stored_run_cmd(v: std.json.Value, index: u64) -> world.Command {
-    let id = j_opt_str(v, "id") ?? "cmd_${index}"
-    let tick = match v.get_view("tick") {
-        .Some(tv) => (tv.as_u64() ?? 0u64).to_u32()
-        .None => 0u32
-    }
-    let seat = match v.get_view("seat") {
-        .Some(sv) => (sv.as_u64() ?? 0u64).to_u8()
-        .None => 0u8
-    }
-    let input_json = match j_field_json(v, "input") {
-        .Some(s) => s
-        .None => "{}"
-    }
-    world.Command.input(id, tick, seat, input_json)
-}
-
 /// Hydrates a persisted SQLite `RunRecord` into `svc.runner` using `svc.plugins.world_hooks`.
 pub fn EngineService.hydrate_run_with_hooks(mut svc: EngineService, sid: str, run_id: str) -> Result<(), EngineFault> {
     svc.sync_world_hooks()
@@ -464,12 +447,12 @@ pub fn EngineService.hydrate_run_with_hooks(mut svc: EngineService, sid: str, ru
     let stream = (j_opt_u64(v, "stream", 0u64)?).to_u32()
     let experiment = j_opt_bool(v, "experiment", false)
     let origin = j_opt_str(v, "origin")
+    let seat = j_seat(v, 0u32)?
+    let sent = stored_commands(v, seat)?
     let (run, handle) = svc.start_project_with_handle(rr.revision, .Some(seed))?
-    if v.get_view("inputs") is .Some(.List { items }) {
-        for ci in 0u64..items.len() {
-            run.inputs.push(parse_stored_run_cmd(items[ci], ci))
-        }
-    }
+    run.state.player = seat
+    run.initial.player = seat
+    for command in move sent { run.inputs.push(move command) }
     if ticks > 0u32 {
         let cvec = Vec.new<EngineCompiledSession>()
         if step_project_run_n_live(mut run, ticks, svc.plugins.world_hooks, mut handle, mut cvec) is .Err(why) {

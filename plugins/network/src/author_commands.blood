@@ -674,7 +674,7 @@ priv fn room_doc_from_json(raw: str) -> RoomDocument fails { pe_plugin.PluginErr
         for i in 0u64..items.len() {
             let pv = items[i]
             let pid = arg_opt_str(pv, "id").unwrap_or("p${i}")
-            let seat = arg_opt_u64(pv, "seat").unwrap_or(0u64)
+            let seat = counted_seat(arg_opt_u64(pv, "seat").unwrap_or(0u64)) catch { e => fail net_err_to_plugin(e) }
             let gen = arg_opt_u64(pv, "generation").unwrap_or(1u64).to_u32()
             let imp = match arg_opt_val(pv, "link") {
                 .Some(lv) => parse_impairment(lv) catch { _ => Impairment.default() }
@@ -920,7 +920,7 @@ pub fn execute_network_author_command(
             for ei in 0u64..cfg.seats[si].entities.len() {
                 let eid = cfg.seats[si].entities[ei]
                 if world.find_entity(eid) is .None {
-                    world.add_entity(SimEntity.new(eid, [si.to_f32() * 2.0f32, 0.0f32, ei.to_f32()], .Some(si)))
+                    world.add_entity(SimEntity.new(eid, [si.to_f32() * 2.0f32, 0.0f32, ei.to_f32()], .Some(si.to_u32())))
                 }
             }
         }
@@ -994,7 +994,7 @@ pub fn execute_network_author_command(
     if cmd == "network.join" {
         check_doc_version(doc, args)?
         let client = arg_req_str(args, "client")?
-        let seat = arg_opt_u64(args, "seat").unwrap_or(0u64)
+        let seat = counted_seat(arg_opt_u64(args, "seat").unwrap_or(0u64)) catch { e => fail net_err_to_plugin(e) }
         if arg_opt_val(args, "handshake") is .Some(hs) {
             doc.room.config.check_handshake(hs) catch { e => fail net_err_to_plugin(e) }
         }
@@ -1113,7 +1113,7 @@ pub fn execute_network_author_command(
             .None => doc.room.config.link
         }
         let gen = doc.room.reconnect(client, imp) catch { e => fail net_err_to_plugin(e) }
-        let seat = match doc.room.find_peer(client) { .Some(pi) => doc.room.peers[pi].seat, .None => 0u64 }
+        let seat = match doc.room.find_peer(client) { .Some(pi) => doc.room.peers[pi].seat, .None => 0u32 }
         doc.version += 1u64
         ctx.lean = true
         ctx.write(room_record_path(net_id), room_doc_to_json(doc))
@@ -1629,7 +1629,7 @@ pub fn Room.submit_record(mut r: Room, client: str, args: std.json.Value) -> (u3
     for i in 0u64..keys.len() {
         let key = keys[i]
         if key == "uiEvents" {
-            if !r.config.seats[seat].ui { fail net_err("seat ${seat} does not own uiEvents") }
+            if !r.config.seats[seat.to_u64()].ui { fail net_err("seat ${seat} does not own uiEvents") }
             let .List { items } = values[i] else { fail net_err("uiEvents must be a list") }
             if items.len() > 32u64 || std.json.encode<std.json.Value>(values[i]).len() > 8192u64 {
                 fail net_err("seat ${seat} UI event list exceeds per-seat budget")
@@ -1638,7 +1638,7 @@ pub fn Room.submit_record(mut r: Room, client: str, args: std.json.Value) -> (u3
             extended = true
             continue
         }
-        if !r.config.seats[seat].has_axis(key) { fail net_err("seat ${seat} does not own ${key}") }
+        if !r.config.seats[seat.to_u64()].has_axis(key) { fail net_err("seat ${seat} does not own ${key}") }
         if !valid_id(key) || key == "params" || key == "triggers" || key == "subtick" || key == "xr" {
             fail net_err("invalid control")
         }
@@ -1815,9 +1815,9 @@ pub fn RoomConfig.projection(mut cfg: RoomConfig, game_text: Option<str>, scene_
                             }
                         }
                     }
-                    let owner: Option<u64> = .None
+                    let owner: Option<u32> = .None
                     for si in 0u64..cfg.seats.len() {
-                        if cfg.seats[si].owns_entity(eid) { owner = .Some(si); break }
+                        if cfg.seats[si].owns_entity(eid) { owner = .Some(si.to_u32()); break }
                     }
                     let ent = SimEntity {
                         id: move eid

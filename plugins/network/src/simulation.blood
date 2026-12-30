@@ -19,11 +19,11 @@ pub struct SimEntity {
     pub angular_velocity: [f32; 3]
     pub visible: bool
     pub parent_id: Option<str>
-    pub owner_seat: Option<u64>
+    pub owner_seat: Option<u32>
     pub components: ComponentMap
 }
 
-pub fn SimEntity.new(id: str, translation: [f32; 3], owner_seat: Option<u64>) -> SimEntity {
+pub fn SimEntity.new(id: str, translation: [f32; 3], owner_seat: Option<u32>) -> SimEntity {
     SimEntity {
         id: id.clone()
         translation
@@ -65,30 +65,18 @@ pub fn SimEvent.duplicate(e: SimEvent) -> SimEvent {
 }
 
 /// Held axis record for one seat (`axis_name -> quantized milli-unit [-1000..1000]`).
-/// Preserves legacy `seat: u8` (`0..=253`) and extends to `1024+` seats via `seat_u16`.
 pub struct SeatAxisFrame {
-    pub seat: u8
+    pub seat: u32
     pub axes: pe_codec.SortedMap<i16>
     pub raw_input: str = ""
-    pub seat_u16: u16 = 0u16
 }
 
-pub fn SeatAxisFrame.new(seat: u8) -> SeatAxisFrame {
-    SeatAxisFrame { seat, axes: pe_codec.SortedMap.new<i16>(), seat_u16: seat.to_u16() }
+pub fn SeatAxisFrame.new(seat: u32) -> SeatAxisFrame {
+    SeatAxisFrame { seat, axes: pe_codec.SortedMap.new<i16>() }
 }
 
-pub fn SeatAxisFrame.for_seat(seat: u64, move axes: pe_codec.SortedMap<i16>, raw_input: str = "") -> SeatAxisFrame {
-    let s8: u8 = if seat < 254u64 { seat.to_u8() } else { SEAT_EXTENDED_MARKER }
-    SeatAxisFrame { seat: s8, axes: move axes, raw_input: raw_input.clone(), seat_u16: seat.to_u16() }
-}
-
-@inline @deterministic
-pub fn SeatAxisFrame.seat_index(f: SeatAxisFrame) -> u64 {
-    if f.seat == SEAT_EXTENDED_MARKER || f.seat_u16 >= 254u16 {
-        f.seat_u16.to_u64()
-    } else {
-        f.seat.to_u64()
-    }
+pub fn SeatAxisFrame.for_seat(seat: u32, move axes: pe_codec.SortedMap<i16>, raw_input: str = "") -> SeatAxisFrame {
+    SeatAxisFrame { seat, axes: move axes, raw_input: raw_input.clone() }
 }
 
 pub fn SeatAxisFrame.duplicate(f: SeatAxisFrame) -> SeatAxisFrame {
@@ -98,7 +86,7 @@ pub fn SeatAxisFrame.duplicate(f: SeatAxisFrame) -> SeatAxisFrame {
             let _ = m.insert(k.to_owned(), v)
         }
     }
-    SeatAxisFrame { seat: f.seat, axes: move m, raw_input: f.raw_input.clone(), seat_u16: f.seat_u16 }
+    SeatAxisFrame { seat: f.seat, axes: move m, raw_input: f.raw_input.clone() }
 }
 
 /// Compact deterministic simulation state for multiplayer authority, client prediction,
@@ -186,9 +174,8 @@ pub fn SimWorld.pose_of(w: SimWorld, id: str) -> Option<ActorPose> {
 
 pub fn SimWorld.set_seat_input(mut w: SimWorld, move frame: SeatAxisFrame) {
     frame.raw_input = ""
-    let target = frame.seat_index()
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat_index() == target {
+        if w.seat_inputs[i].seat == frame.seat {
             w.seat_inputs[i] = move frame
             return
         }
@@ -196,22 +183,18 @@ pub fn SimWorld.set_seat_input(mut w: SimWorld, move frame: SeatAxisFrame) {
     w.seat_inputs.push(move frame)
 }
 
-pub fn SimWorld.clear_seat_input(mut w: SimWorld, seat: u8) {
-    w.clear_seat_input_u64(seat.to_u64())
-}
-
-pub fn SimWorld.clear_seat_input_u64(mut w: SimWorld, seat: u64) {
+pub fn SimWorld.clear_seat_input(mut w: SimWorld, seat: u32) {
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat_index() == seat {
+        if w.seat_inputs[i].seat == seat {
             w.seat_inputs[i].axes = pe_codec.SortedMap.new<i16>()
             return
         }
     }
 }
 
-priv fn SimWorld.seat_axis_value(w: SimWorld, seat: u64, axis: str) -> f32 {
+priv fn SimWorld.seat_axis_value(w: SimWorld, seat: u32, axis: str) -> f32 {
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat_index() == seat {
+        if w.seat_inputs[i].seat == seat {
             if w.seat_inputs[i].axes.get_view(axis) is .Some(v) {
                 let iv: i16 = v
                 return iv.to_f32() / 1000.0f32
@@ -237,8 +220,8 @@ pub fn SimWorld.step_tick(mut w: SimWorld) {
         let yaw_in: f32 = 0.0f32
         let jump_in: f32 = 0.0f32
         if w.entities[i].owner_seat is .Some(seat) {
-            ax = w.seat_axis_value(seat, "moveX") + w.seat_axis_value(seat, "p${seat + 1u64}x")
-            az = w.seat_axis_value(seat, "moveY") + w.seat_axis_value(seat, "moveZ") + w.seat_axis_value(seat, "p${seat + 1u64}z")
+            ax = w.seat_axis_value(seat, "moveX") + w.seat_axis_value(seat, "p${seat + 1u32}x")
+            az = w.seat_axis_value(seat, "moveY") + w.seat_axis_value(seat, "moveZ") + w.seat_axis_value(seat, "p${seat + 1u32}z")
             yaw_in = w.seat_axis_value(seat, "turn")
             jump_in = w.seat_axis_value(seat, "jump")
         }
@@ -338,10 +321,7 @@ pub fn SimWorld.snapshot_bytes(w: SimWorld) -> Vec<u8> {
         for a in 0u64..3u64 { push_f32_le(mut out, e.scale[a]) }
         for a in 0u64..3u64 { push_f32_le(mut out, e.velocity[a]) }
         out.push(if e.visible { 1u8 } else { 0u8 })
-        match e.owner_seat {
-            .Some(s) => write_wire_seat_opt(mut out, .Some(s.to_u16()))
-            .None => out.push(PLAYER_NONE)
-        }
+        write_wire_seat_opt(mut out, e.owner_seat)
         let pb_str = match e.parent_id { .Some(p) => p, .None => "" }
         let pb: [u8] = pb_str; write_len_bytes(mut out, pb)
         let cb = e.components.to_json_bytes()
@@ -350,7 +330,7 @@ pub fn SimWorld.snapshot_bytes(w: SimWorld) -> Vec<u8> {
     write_uvarint(mut out, w.seat_inputs.len())
     for i in 0u64..w.seat_inputs.len() {
         let si = w.seat_inputs[i]
-        write_wire_seat_opt(mut out, .Some(si.seat_index().to_u16()))
+        write_wire_seat_opt(mut out, .Some(si.seat))
         write_uvarint(mut out, si.axes.len())
         for k in 0u64..si.axes.len() {
             if si.axes.key_at(k) is .Some(ax) && si.axes.val_at_view(k) is .Some(v) {
@@ -413,14 +393,14 @@ pub struct RangeVerdict {
 /// Client input proposal for one seat on one requested tick (`authority.rs::Proposal`).
 pub struct Proposal {
     pub sequence: u32
-    pub seat: u64
+    pub seat: u32
     pub tick: u32
     pub axes: pe_codec.SortedMap<i16>
     pub raw_input: str = ""
     pub condition: Option<RangeCheck>
 }
 
-pub fn Proposal.new(sequence: u32, seat: u64, tick: u32, move axes: pe_codec.SortedMap<i16>) -> Proposal {
+pub fn Proposal.new(sequence: u32, seat: u32, tick: u32, move axes: pe_codec.SortedMap<i16>) -> Proposal {
     Proposal { sequence, seat, tick, axes: move axes, condition: .None }
 }
 
@@ -441,14 +421,14 @@ pub fn Proposal.duplicate(p: Proposal) -> Proposal {
     }
 }
 
-pub fn Proposal.validate(p: Proposal, cfg: RoomConfig, world: SimWorld, owner: u64) fails { NetworkError } {
-    if p.seat != owner || owner >= cfg.seats.len() {
+pub fn Proposal.validate(p: Proposal, cfg: RoomConfig, world: SimWorld, owner: u32) fails { NetworkError } {
+    if p.seat != owner || owner.to_u64() >= cfg.seats.len() {
         fail net_err("seat does not belong to the connection")
     }
     if p.tick == 0u32 || p.tick > world.limit || p.tick > world.tick + 120u32 {
         fail net_err("invalid input tick")
     }
-    let seat_cfg = cfg.seats[owner]
+    let seat_cfg = cfg.seats[owner.to_u64()]
     for i in 0u64..p.axes.len() {
         if p.axes.key_at(i) is .Some(k) {
             if !seat_cfg.has_axis(k) {
@@ -536,8 +516,8 @@ pub fn Authority.rewind_to(a: Authority, cfg: RoomConfig, sample_tick: u32) -> S
 }
 
 /// Evaluates a lag-compensated range check against historical authoritative state (`authority.rs::RangeCheck::check`).
-pub fn Authority.check_range(a: Authority, cfg: RoomConfig, seat: u64, rc: RangeCheck) -> RangeVerdict fails { NetworkError } {
-    if seat >= cfg.seats.len() || !cfg.seats[seat].owns_entity(rc.observer) {
+pub fn Authority.check_range(a: Authority, cfg: RoomConfig, seat: u32, rc: RangeCheck) -> RangeVerdict fails { NetworkError } {
+    if seat.to_u64() >= cfg.seats.len() || !cfg.seats[seat.to_u64()].owns_entity(rc.observer) {
         fail net_err("observer not owned by this seat")
     }
     if !std.f32.is_finite(rc.meters) || rc.meters < 0.0f32 || rc.meters > 100_000.0f32 {
@@ -559,7 +539,7 @@ pub fn Authority.check_range(a: Authority, cfg: RoomConfig, seat: u64, rc: Range
 pub fn Authority.propose(
     mut a: Authority,
     cfg: RoomConfig,
-    owner: u64,
+    owner: u32,
     client: str,
     move p: Proposal,
     after: u32,
@@ -574,7 +554,7 @@ pub fn Authority.propose(
     tick
 }
 
-pub fn Authority.disconnect_client(mut a: Authority, client: str, seat: u64) {
+pub fn Authority.disconnect_client(mut a: Authority, client: str, seat: u32) {
     let kept = Vec.with_capacity<ScheduledDue>(a.scheduled.len())
     for i in 0u64..a.scheduled.len() {
         if a.scheduled[i].client != client {
@@ -598,7 +578,7 @@ pub fn Authority.disconnect_client(mut a: Authority, client: str, seat: u64) {
 pub trait RoomGame {
     /// Poll the connected roster only on a tick collecting skip votes.
     fn voting(_game: Self) -> bool { false }
-    fn voters(mut _game: Self, _cfg: RoomConfig, _present: [u8]) {}
+    fn voters(mut _game: Self, _cfg: RoomConfig, _present: [u32]) {}
     fn commands_json(_game: Self, _tick: u32) -> str { "[]" }
     fn play(mut game: Self, mut w: SimWorld, cfg: RoomConfig, changes: [SeatAxisFrame], track: str) -> Result<(), str>
 }
@@ -875,7 +855,7 @@ fn encode_proposal_wire(p: Proposal) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(32u64)
     out.push(if p.raw_input.is_empty() { 0xA1u8 } else { 0xA3u8 })
     write_uvarint(mut out, p.sequence.to_u64())
-    write_uvarint(mut out, p.seat)
+    write_uvarint(mut out, p.seat.to_u64())
     write_uvarint(mut out, p.tick.to_u64())
     write_uvarint(mut out, p.axes.len())
     for i in 0u64..p.axes.len() {
@@ -903,7 +883,7 @@ fn decode_proposal_wire(raw: [u8]) -> Proposal fails { NetworkError } {
     if raw.len() < 4u64 || (raw[0u64] != 0xA1u8 && raw[0u64] != 0xA3u8) { fail net_err("invalid proposal wire frame") }
     let pos: u64 = 1u64
     let sequence = read_uvarint(raw, mut pos)?.to_u32()
-    let seat = read_uvarint(raw, mut pos)?
+    let seat = counted_seat(read_uvarint(raw, mut pos)?)?
     let tick = read_uvarint(raw, mut pos)?.to_u32()
     let n = read_uvarint(raw, mut pos)?
     let axes = pe_codec.SortedMap.new<i16>()
@@ -947,7 +927,7 @@ fn encode_lockstep_delta_wire(from: u32, to: u32, ack: u32, commits: [AuthCommit
         write_uvarint(mut out, c.seat_frames.len())
         for fi in 0u64..c.seat_frames.len() {
             let sf = c.seat_frames[fi]
-            write_wire_seat_opt(mut out, .Some(sf.seat_index().to_u16()))
+            write_wire_seat_opt(mut out, .Some(sf.seat))
             write_uvarint(mut out, sf.axes.len())
             for ai in 0u64..sf.axes.len() {
                 if sf.axes.key_at(ai) is .Some(k) && sf.axes.val_at_view(ai) is .Some(v) {
@@ -990,8 +970,7 @@ fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { Network
         if sfn > raw.len() - pos { fail net_err("invalid lockstep seat count") }
         let sfs = Vec.with_capacity<SeatAxisFrame>(sfn)
         for _ in 0u64..sfn {
-            let (seat, seat_opt) = read_wire_seat_opt(raw, mut pos)?
-            let seat_u16 = seat_opt.unwrap_or(0u16)
+            let seat = read_wire_seat(raw, mut pos)?
             let an = read_uvarint(raw, mut pos)?
             let axes = pe_codec.SortedMap.new<i16>()
             for _ in 0u64..an {
@@ -1000,7 +979,7 @@ fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { Network
                 let _ = axes.insert(move k, v)
             }
             let raw_input = if raw[0u64] == 0xA4u8 { read_len_str(raw, mut pos, 16384u64)? } else { "" }
-            sfs.push(SeatAxisFrame { seat, axes: move axes, raw_input, seat_u16 })
+            sfs.push(SeatAxisFrame { seat, axes: move axes, raw_input })
         }
         let en = read_uvarint(raw, mut pos)?
         if en > raw.len() - pos { fail net_err("invalid lockstep event count") }
@@ -1017,7 +996,7 @@ fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { Network
 /// snapshot interpolation/extrapolation, fault injection & auto-repair, and per-seat projection.
 pub struct PeerReplica {
     pub id: str
-    pub seat: u64
+    pub seat: u32
     pub generation: u32
     pub interest: Interest
     pub link: SimulatedLinkPair
@@ -1052,7 +1031,7 @@ pub struct PeerReplica {
 
 pub fn PeerReplica.attach(
     id: str,
-    seat: u64,
+    seat: u32,
     generation: u32,
     move interest: Interest,
     impairment: Impairment,
@@ -1071,7 +1050,7 @@ pub fn PeerReplica.attach(
     let vels = pe_codec.SortedMap.new<[f32; 3]>()
     for i in 0u64..conf.entities.len() {
         let e = conf.entities[i]
-        if seat >= cfg.seats.len() || !interest.permits(cfg.seats[seat], e, origin) { continue }
+        if seat.to_u64() >= cfg.seats.len() || !interest.permits(cfg.seats[seat.to_u64()], e, origin) { continue }
         let pose = ActorPose { at: e.translation, rotation: e.rotation }
         let _ = sent.insert(e.id.clone(), pose)
         let _ = cur_p.insert(e.id.clone(), pose)
@@ -1203,8 +1182,8 @@ fn PeerReplica.predict_game<G: RoomGame>(mut p: PeerReplica, cfg: RoomConfig, ta
         }
         p.replica_steps += 1u64
         if replay { p.errors.replayed_ticks += 1u32 }
-        let owned_pos: Option<[f32; 3]> = if p.seat < cfg.seats.len() && !cfg.seats[p.seat].entities.is_empty() {
-            match p.predicted.pose_of(cfg.seats[p.seat].entities[0u64]) {
+        let owned_pos: Option<[f32; 3]> = if p.seat.to_u64() < cfg.seats.len() && !cfg.seats[p.seat.to_u64()].entities.is_empty() {
+            match p.predicted.pose_of(cfg.seats[p.seat.to_u64()].entities[0u64]) {
                 .Some(ap) => .Some(ap.at)
                 .None => .None
             }
@@ -1342,8 +1321,8 @@ fn PeerReplica.receive_game_deltas<G: RoomGame>(
                     p.history.truncate(p.history.len() - 1u64)
 
                     let err_m: f32 = 0.0f32
-                    if f_pos is .Some(pred_p) && p.seat < cfg.seats.len() && !cfg.seats[p.seat].entities.is_empty() {
-                        if p.confirmed.pose_of(cfg.seats[p.seat].entities[0u64]) is .Some(conf_p) {
+                    if f_pos is .Some(pred_p) && p.seat.to_u64() < cfg.seats.len() && !cfg.seats[p.seat.to_u64()].entities.is_empty() {
+                        if p.confirmed.pose_of(cfg.seats[p.seat.to_u64()].entities[0u64]) is .Some(conf_p) {
                             err_m = vec3_distance(conf_p.at, pred_p)
                         }
                     }
@@ -1772,7 +1751,7 @@ pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: S
 /// that the viewer is not allowed to see (`serverOnly`, another seat's `owner`, opposing `team`).
 pub fn Room.ownership_for_viewer_json(
     r: Room,
-    viewer_seat: Option<u64>,
+    viewer_seat: Option<u32>,
     viewer_team: Option<str>,
 ) -> str {
     r.describe_seats(viewer_seat, viewer_team, true)
@@ -1786,7 +1765,7 @@ fn Room.ownership_json(r: Room) -> str {
 
 priv fn Room.describe_seats(
     r: Room,
-    viewer_seat: Option<u64>,
+    viewer_seat: Option<u32>,
     viewer_team: Option<str>,
     redact: bool,
 ) -> str {
@@ -1797,9 +1776,9 @@ priv fn Room.describe_seats(
     let seat_peer = Vec.filled<Option<u64>>(seat_n, .None)
     for pi in 0u64..r.peers.len() {
         let p = r.peers[pi]
-        if p.seat >= seat_n || seat_peer[p.seat] is .Some(_) { continue }
+        if p.seat.to_u64() >= seat_n || seat_peer[p.seat.to_u64()] is .Some(_) { continue }
         let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
-        if alive { seat_peer[p.seat] = .Some(pi) }
+        if alive { seat_peer[p.seat.to_u64()] = .Some(pi) }
     }
     for i in 0u64..seat_n {
         if i > 0u64 { out.push(44u8) }
@@ -1825,7 +1804,7 @@ priv fn Room.describe_seats(
                 let vis = r.rules.effective_entity_visibility(eid)
                 let owner_team: Option<str> = match s.team { .Some(t) => .Some(t.clone()), .None => .None }
                 let ent_team = r.rules.entity_team(eid, owner_team)
-                can_see(vis, .Some(i), ent_team, viewer_seat, viewer_team)
+                can_see(vis, .Some(i.to_u32()), ent_team, viewer_seat, viewer_team)
             } else {
                 true
             }
@@ -1864,7 +1843,7 @@ pub fn Room.active_replica_count(r: Room) -> u64 {
     n
 }
 
-pub fn Room.seat_occupied(r: Room, seat: u64) -> bool {
+pub fn Room.seat_occupied(r: Room, seat: u32) -> bool {
     let t = r.tick()
     for i in 0u64..r.peers.len() {
         let p = r.peers[i]
@@ -1881,7 +1860,7 @@ pub fn Room.seat_occupied(r: Room, seat: u64) -> bool {
 pub fn Room.join(
     mut r: Room,
     client: str,
-    seat: u64,
+    seat: u32,
     impairment: Impairment,
     move interest: Interest,
 ) -> u32 fails { NetworkError } {
@@ -1889,7 +1868,7 @@ pub fn Room.join(
     if !valid_id(client) || client == "server" { fail net_err("invalid client ID") }
     if r.find_peer(client) is .Some(_) { fail net_err("client already exists, use reconnect") }
     if r.peers.len() >= r.config.client_history() { fail net_err("network peer history is full") }
-    if seat >= r.config.seats.len() { fail net_err("unknown seat") }
+    if seat.to_u64() >= r.config.seats.len() { fail net_err("unknown seat") }
     if r.seat_occupied(seat) { fail net_fault("seat_occupied", "Choose an available seat") }
     impairment.validate()?
     interest.validate()?
@@ -1978,9 +1957,9 @@ pub fn Room.advance_game<G: RoomGame>(mut r: Room, ticks: u32, settle: bool, mut
             }
         }
         if game.voting() {
-            let present = Vec.with_capacity<u8>(r.peers.len())
+            let present = Vec.with_capacity<u32>(r.peers.len())
             for i in 0u64..r.peers.len() {
-                if r.peers[i].disconnected_until is .None { present.push(r.peers[i].seat.to_u8()) }
+                if r.peers[i].disconnected_until is .None { present.push(r.peers[i].seat) }
             }
             game.voters(r.config, present.view_of())
         }
@@ -2108,7 +2087,7 @@ priv fn pose_update(mut out: Vec<u8>, p: PeerReplica, cfg: RoomConfig, w: SimWor
     let velocities = pe_codec.SortedMap.new<[f32;3]>()
     for i in 0u64..w.entities.len() {
         let e = w.entities[i]
-        if !p.interest.permits(cfg.seats[p.seat], e, origin) { continue }
+        if !p.interest.permits(cfg.seats[p.seat.to_u64()], e, origin) { continue }
         let pose = ActorPose { at: e.translation, rotation: e.rotation }
         let _ = next.insert(e.id.clone(), pose)
         if p.sent_poses.get_cloned(e.id) != .Some(pose) {

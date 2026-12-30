@@ -146,9 +146,9 @@ priv fn NetworkTrack.project(mut t: NetworkTrack, mut w: pe_network.SimWorld, cf
         let ent = match prior.get_cloned(id) {
             .Some(index) => w.entities[index].duplicate()
             .None => {
-                let seat: Option<u64> = .None
+                let seat: Option<u32> = .None
                 for si in 0u64..cfg.seats.len() {
-                    if cfg.seats[si].owns_entity(id) { seat = .Some(si); break }
+                    if cfg.seats[si].owns_entity(id) { seat = .Some(si.to_u32()); break }
                 }
                 pe_network.SimEntity.new(id.to_owned(), pose.at.translation, seat)
             }
@@ -196,7 +196,7 @@ priv fn NetworkTrack.tick(
     let next = t.run.state.tick + 1u32
     let before = t.run.events.len()
     if !changes.is_empty() {
-        let cmd = world.Command.input("net-${next}", next, 0u8, network_input(w, cfg, changes)?)
+        let cmd = world.Command.input("net-${next}", next, 0u32, network_input(w, cfg, changes)?)
         if cfg.portable_inputs { let _ = t.run.issue(move cmd)? }
         else { let _ = t.run.enqueue(move cmd)? }
     }
@@ -219,8 +219,8 @@ priv fn NetworkGame.replay_to(g: NetworkTrack, name: str, tick: u32, mut session
 
 /// In compact mode the room chooses the player. A flat record names that
 /// player in the axis itself, e.g. fireP3 is seat 2.
-priv fn network_vote_seats(cfg: pe_network.RoomConfig, present: [u8], key: str) -> Vec<u32> {
-    let seen = Vec.filled<bool>(254u64, false)
+priv fn network_vote_seats(cfg: pe_network.RoomConfig, present: [u32], key: str) -> Vec<u32> {
+    let seen = Vec.filled<bool>(world.MAX_SEATS, false)
     for seat in present {
         let index = seat.to_u64()
         if index >= cfg.seats.len() || index >= seen.len() { continue }
@@ -238,7 +238,7 @@ priv fn network_vote_seats(cfg: pe_network.RoomConfig, present: [u8], key: str) 
 impl pe_network.RoomGame for NetworkGame {
     fn voting(g: NetworkGame) -> bool { g.authority.run.voting() is .Some(_) }
 
-    fn voters(mut g: NetworkGame, cfg: pe_network.RoomConfig, present: [u8]) {
+    fn voters(mut g: NetworkGame, cfg: pe_network.RoomConfig, present: [u32]) {
         if g.authority.run.voting() is .Some(key) {
             let seats = network_vote_seats(cfg, present, key)
             g.vote = g.authority.run.name_voters(seats.view_of())
@@ -621,7 +621,7 @@ priv fn network_game_state(track: NetworkTrack, args: std.json.Value) -> Result<
     let outcome = engine.j_field_json(snapshot, "result") ?? "null"
     let error = match run.paused_error { .Some(s) => std.json.encode(s), .None => "null" }
     let fields = network_fields(snapshot, args)?
-    let world_state = "{\"tick\":${run.state.tick},\"seed\":${run.state.seed},\"seat\":${run.state.player},\"limit\":${run.state.limit},\"outcome\":${outcome},\"orders\":${run.state.orders},\"play\":{\"actors\":${play.poses.len()},\"bodies\":${play.physics.len()},\"state\":${data},\"camera\":${camera},\"ui\":${ui}},\"digest\":${std.json.encode(track.digest)},\"simulation\":${std.json.encode(run.simulation)},\"horizon\":${run.horizon},\"events\":${run.events.len()},\"error\":${error}}"
+    let world_state = "{\"tick\":${run.state.tick},\"seed\":${run.state.seed},\"seat\":${world.seat_text(run.state.player)},\"limit\":${run.state.limit},\"outcome\":${outcome},\"orders\":${run.state.orders},\"play\":{\"actors\":${play.poses.len()},\"bodies\":${play.physics.len()},\"state\":${data},\"camera\":${camera},\"ui\":${ui}},\"digest\":${std.json.encode(track.digest)},\"simulation\":${std.json.encode(run.simulation)},\"horizon\":${run.horizon},\"events\":${run.events.len()},\"error\":${error}}"
     .Ok("{\"world\":${world_state}${fields}}")
 }
 
@@ -678,7 +678,7 @@ priv fn NetworkGame.read_track(
             for i in 0u64..p.proposals.len() {
                 let prop = p.proposals.at(i)
                 if prop.tick != next { continue }
-                let frame = pe_network.SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
+                let frame = pe_network.SeatAxisFrame { seat: prop.seat, axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
                 w.set_seat_input(frame.duplicate())
                 changes.push(move frame)
             }
@@ -719,9 +719,9 @@ priv fn network_read_track(
                 let poses = track.run.state.play.poses
                 let .Some(name) = poses.key_at(i) else { continue }
                 let .Some(pose) = poses.val_at_view(i) else { continue }
-                let owner: Option<u64> = for j in 0u64..room.config.seats.len() {
-                    if room.config.seats[j].owns_entity(name) { break Option<u64>.Some(j) }
-                } else { Option<u64>.None }
+                let owner: Option<u32> = for j in 0u64..room.config.seats.len() {
+                    if room.config.seats[j].owns_entity(name) { break Option<u32>.Some(j.to_u32()) }
+                } else { Option<u32>.None }
                 let e = pe_network.SimEntity.new(name.to_owned(), pose.at.translation, owner)
                 e.rotation = pose.at.rotation
                 e.visible = pose.look.visible

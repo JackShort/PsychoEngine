@@ -21,7 +21,7 @@ pub struct SavedRecording {
     pub version: u32
     pub simulation: str
     pub seed: u32
-    pub seat: u8
+    pub seat: u32
     pub inputs: Vec<Command>
     pub ticks: u32
     pub digest: str
@@ -35,7 +35,7 @@ pub fn push_command(mut out: JsonBuf, c: Command) {
     out.push_raw("{\"action\":")
     out.push_str(c.action.name())
     out.push_raw(",\"seat\":")
-    out.push_u8(c.seat)
+    out.push_seat(c.seat)
     if !c.input_json.is_empty() && c.input_json != "null" {
         out.push_raw(",\"input\":")
         push_compact_json_into(mut out, c.input_json)
@@ -108,7 +108,7 @@ priv fn SavedRecording.push_head(r: SavedRecording, mut out: JsonBuf) {
     out.push_raw(",\"seed\":")
     out.push_u32(r.seed)
     out.push_raw(",\"seat\":")
-    out.push_u8(r.seat)
+    out.push_seat(r.seat)
     out.push_raw(",\"inputs\":[")
 }
 
@@ -307,7 +307,7 @@ priv fn recording_of(text: str) -> Result<SavedRecording, str> fails { std.json.
     let all: [u8] = text
     let c = std.json.Cursor.new(all)
     let r = SavedRecording {
-        epochs: Vec.new<RecordingEpoch>(), version: 0u32, simulation: "", seed: 0u32, seat: 0u8
+        epochs: Vec.new<RecordingEpoch>(), version: 0u32, simulation: "", seed: 0u32, seat: 0u32
         inputs: Vec.new<Command>(), ticks: 0u32, digest: "", seen: "", integrity: ""
     }
     // One bit for each field that every recording has.
@@ -317,7 +317,7 @@ priv fn recording_of(text: str) -> Result<SavedRecording, str> fails { std.json.
         if name == "version" { r.version = whole(f.value, "version", std.u32.MAX.to_u64())?.to_u32(); met |= 1u32 }
         else if name == "simulation" { r.simulation = f.value.as_str()?; met |= 2u32 }
         else if name == "seed" { r.seed = whole(f.value, "seed", std.u32.MAX.to_u64())?.to_u32(); met |= 4u32 }
-        else if name == "seat" { r.seat = whole(f.value, "seat", 255u64)?.to_u8(); met |= 8u32 }
+        else if name == "seat" { r.seat = seat_at(f.value)?; met |= 8u32 }
         else if name == "ticks" { r.ticks = whole(f.value, "ticks", std.u32.MAX.to_u64())?.to_u32(); met |= 16u32 }
         else if name == "digest" { r.digest = f.value.as_str()?; met |= 32u32 }
         else if name == "integrity" { r.integrity = f.value.as_str()?; met |= 64u32 }
@@ -375,14 +375,14 @@ priv const REMOVED_INPUT_FIELDS: [str; 7] = ["groups", "controlledSeats", "targe
 
 priv fn command_of(row: std.json.Cursor) -> Result<Command, str> fails { std.json.Bad } {
     let c = row
-    let out = Command { action: .Input, seat: 0u8, input_json: "null", id: "", tick: 0u32 }
+    let out = Command { action: .Input, seat: 0u32, input_json: "null", id: "", tick: 0u32 }
     while c.next_field()? is .Some(f) {
         let name = member_name(f)?
         if name == "action" {
             let action = f.value.as_str()?
             if action != "input" { return .Err("unknown action `${action}` in a recording, expected `input`") }
         }
-        else if name == "seat" { out.seat = whole(f.value, "seat", 255u64)?.to_u8() }
+        else if name == "seat" { out.seat = seat_at(f.value)? }
         else if name == "input" {
             let text = JsonBuf.with_capacity(64u64)
             push_respelled(mut text, f.value, .AsRead)?
@@ -659,7 +659,7 @@ test "SavedRecording.tape_bytes_direct_or_buf matches tape_bytes_into across cac
         version: 1u32
         simulation: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         seed: 7u32
-        seat: 0u8
+        seat: 0u32
         inputs: []
         ticks: 4u32
         digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -667,9 +667,9 @@ test "SavedRecording.tape_bytes_direct_or_buf matches tape_bytes_into across cac
         integrity: ""
     }
     let tape = Tape.new()
-    tape.commands.push(Command.input("c1", 1u32, 0u8, "{\"moveX\":1}"))
-    tape.commands.push(Command.input("c2", 2u32, 0u8, "{\"moveX\":-1}"))
-    tape.commands.push(Command.input("c3", 5u32, 0u8, "{\"jump\":true}"))
+    tape.commands.push(Command.input("c1", 1u32, 0u32, "{\"moveX\":1}"))
+    tape.commands.push(Command.input("c2", 2u32, 0u32, "{\"moveX\":-1}"))
+    tape.commands.push(Command.input("c3", 5u32, 0u32, "{\"jump\":true}"))
 
     // Build WrittenInputs cache for first 2 commands, leaving 3rd command pending.
     let head_buf = JsonBuf.with_capacity(192u64)

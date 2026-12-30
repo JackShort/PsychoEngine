@@ -31,6 +31,7 @@ pub struct RewindActorPose {
     pub shape_kind: u8
     pub flags: u8
     pub team_id: u16
+    /// Packed, `world.PLAYER_NONE_U16` for none
     pub owner_seat: u16
 }
 
@@ -48,7 +49,7 @@ pub fn RewindActorPose.from_world(
     rot: [f32; 4],
     half_extents_m: [f32; 3],
     shape_kind: u8,
-    owner_seat: Option<u16>,
+    owner_seat: Option<u32>,
     team_id: u16,
 ) -> RewindActorPose {
     RewindActorPose {
@@ -63,8 +64,13 @@ pub fn RewindActorPose.from_world(
         shape_kind
         flags: REWIND_FLAG_ACTIVE
         team_id
-        owner_seat: owner_seat.unwrap_or(SEAT_NONE_U16)
+        owner_seat: packed_seat(owner_seat)
     }
+}
+
+@inline @deterministic
+priv fn RewindActorPose.owner(p: RewindActorPose) -> u32 {
+    if p.owner_seat == world.PLAYER_NONE_U16 { world.PLAYER_NONE } else { p.owner_seat.to_u32() }
 }
 
 @inline @deterministic
@@ -145,19 +151,20 @@ pub fn RewindActorPose.interpolate(a: RewindActorPose, b: RewindActorPose, alpha
 @derive(Copy, Eq, Show)
 pub struct RewindQueryFilter {
     pub exclude_net_id: u32
-    pub exclude_seat: u16
+    /// `world.PLAYER_NONE` for none
+    pub exclude_seat: u32
     pub exclude_team: u16
 }
 
 pub fn RewindQueryFilter.none() -> RewindQueryFilter {
-    RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: SEAT_NONE_U16, exclude_team: 0u16 }
+    RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: world.PLAYER_NONE, exclude_team: 0u16 }
 }
 
 @inline @deterministic
 priv fn RewindQueryFilter.allows(f: RewindQueryFilter, actor: RewindActorPose) -> bool {
     if (actor.flags & REWIND_FLAG_ACTIVE) == 0u8 { return false }
     if f.exclude_net_id != 0u32 && actor.net_id == f.exclude_net_id { return false }
-    if f.exclude_seat != SEAT_NONE_U16 && actor.owner_seat == f.exclude_seat { return false }
+    if f.exclude_seat != world.PLAYER_NONE && actor.owner_seat.to_u32() == f.exclude_seat { return false }
     if f.exclude_team != 0u16 && actor.team_id == f.exclude_team { return false }
     true
 }
@@ -166,7 +173,8 @@ priv fn RewindQueryFilter.allows(f: RewindQueryFilter, actor: RewindActorPose) -
 @derive(Copy, Eq, Show)
 pub struct RewindHit {
     pub net_id: u32
-    pub owner_seat: u16
+    /// `world.PLAYER_NONE` for none
+    pub owner_seat: u32
     pub team_id: u16
     pub distance: f32
     pub hit_pos: [f32; 3]
@@ -346,7 +354,7 @@ pub fn LagRewindHistory.record_from_slab(
             shape_kind
             flags: REWIND_FLAG_ACTIVE
             team_id: 0u16
-            owner_seat: SEAT_NONE_U16
+            owner_seat: world.PLAYER_NONE_U16
         })
     }
     h.record_frame(slab.tick, move actors)
@@ -371,11 +379,7 @@ pub fn LagRewindHistory.record_from_world(
             default_half_extents_m[1u64] * pe_math.f32_max(e.scale[1u64], 0.01f32),
             default_half_extents_m[2u64] * pe_math.f32_max(e.scale[2u64], 0.01f32),
         ]
-        let seat_opt: Option<u16> = match e.owner_seat {
-            .Some(s) => .Some(s.to_u16())
-            .None => .None
-        }
-        actors.push(RewindActorPose.from_world(nid, e.translation, e.rotation, he, shape_kind, seat_opt, 0u16))
+        actors.push(RewindActorPose.from_world(nid, e.translation, e.rotation, he, shape_kind, e.owner_seat, 0u16))
     }
     h.record_frame(world.tick, move actors)
 }
@@ -800,7 +804,7 @@ priv fn intersect_actor_ray(
     let hp = o.add(dir.scale(t))
     .Some(RewindHit {
         net_id: actor.net_id
-        owner_seat: actor.owner_seat
+        owner_seat: actor.owner()
         team_id: actor.team_id
         distance: t
         hit_pos: hp.to_array()
@@ -959,7 +963,7 @@ priv fn intersect_actor_sphere(
     let wp = pos.add(q.mul_vec3(surf_local))
     .Some(RewindHit {
         net_id: actor.net_id
-        owner_seat: actor.owner_seat
+        owner_seat: actor.owner()
         team_id: actor.team_id
         distance: surface_dist
         hit_pos: wp.to_array()
@@ -1041,7 +1045,7 @@ priv fn intersect_actor_capsule(
         let wp = pos.add(q.mul_vec3(ln.scale(he[0u64])))
         let wn = q.mul_vec3(ln).normalize_or_zero()
         return .Some(RewindHit {
-            net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+            net_id: actor.net_id, owner_seat: actor.owner(), team_id: actor.team_id
             distance: surf_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
             actor_pos: pos_arr, sample_tick, age_ticks
         })
@@ -1059,7 +1063,7 @@ priv fn intersect_actor_capsule(
         let wp = pos.add(q.mul_vec3(pt_c.add(ln.scale(he[0u64]))))
         let wn = q.mul_vec3(ln).normalize_or_zero()
         return .Some(RewindHit {
-            net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+            net_id: actor.net_id, owner_seat: actor.owner(), team_id: actor.team_id
             distance: surf_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
             actor_pos: pos_arr, sample_tick, age_ticks
         })
@@ -1078,7 +1082,7 @@ priv fn intersect_actor_capsule(
                 let wp = pos.add(q.mul_vec3(box_pt))
                 let wn = q.mul_vec3(ln).normalize_or_zero()
                 return .Some(RewindHit {
-                    net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+                    net_id: actor.net_id, owner_seat: actor.owner(), team_id: actor.team_id
                     distance: pe_math.f32_min(d, radius), hit_pos: wp.to_array(), hit_normal: wn.to_array()
                     actor_pos: pos_arr, sample_tick, age_ticks
                 })
@@ -1101,7 +1105,7 @@ priv fn intersect_actor_capsule(
     let wp = pos.add(q.mul_vec3(best_box))
     let wn = q.mul_vec3(ln).normalize_or_zero()
     .Some(RewindHit {
-        net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+        net_id: actor.net_id, owner_seat: actor.owner(), team_id: actor.team_id
         distance: best_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
         actor_pos: pos_arr, sample_tick, age_ticks
     })

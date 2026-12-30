@@ -1544,7 +1544,7 @@ pub fn new_listener_code(seed: str) -> str fails { NetworkError } {
 
 pub struct PeerInvitation {
     pub client: str
-    pub seat: u64
+    pub seat: u32
     pub generation: u32
     pub key: str
     /// SHA-256 digest of the previous host's invitation when promoted from standby.
@@ -1716,9 +1716,9 @@ pub fn RoomHostRuntime.roster_json(rt: RoomHostRuntime) -> str {
     let seat_peer = Vec.filled<Option<u64>>(seat_count, .None)
     for pi in 0u64..rt.room.peers.len() {
         let p = rt.room.peers[pi]
-        if p.seat >= seat_count || seat_peer[p.seat] is .Some(_) { continue }
+        if p.seat.to_u64() >= seat_count || seat_peer[p.seat.to_u64()] is .Some(_) { continue }
         let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
-        if alive { seat_peer[p.seat] = .Some(pi) }
+        if alive { seat_peer[p.seat.to_u64()] = .Some(pi) }
     }
     let seat_rows = Vec.new<u8>()
     seat_rows.push(91u8)
@@ -1855,11 +1855,9 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                         .None => "player_${rt.invitations.len()}"
                     }
                 }
-                let requested_seat = json_u32_field(val, "seat")
-                let claimed: Option<u64> = match requested_seat {
-                    .Some(rs) => {
-                        let s = rs.to_u64()
-                        if s < rt.room.config.seats.len() && !rt.room.seat_occupied(s) { .Some(s) } else { .None }
+                let claimed: Option<u32> = match json_u32_field(val, "seat") {
+                    .Some(asked) => {
+                        if asked.to_u64() < rt.room.config.seats.len() && !rt.room.seat_occupied(asked) { .Some(asked) } else { .None }
                     }
                     .None => {
                         let sc_n = rt.room.config.seats.len()
@@ -1867,16 +1865,16 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                         let cur_t = rt.room.tick()
                         for pi in 0u64..rt.room.peers.len() {
                             let p = rt.room.peers[pi]
-                            if p.seat < sc_n {
+                            if p.seat.to_u64() < sc_n {
                                 match p.disconnected_until {
-                                    .None => { occ[p.seat] = true }
-                                    .Some(u) => if u > cur_t { occ[p.seat] = true }
+                                    .None => { occ[p.seat.to_u64()] = true }
+                                    .Some(u) => if u > cur_t { occ[p.seat.to_u64()] = true }
                                 }
                             }
                         }
-                        let found: Option<u64> = .None
+                        let found: Option<u32> = .None
                         for s in 0u64..sc_n {
-                            if !occ[s] { found = .Some(s); break }
+                            if !occ[s] { found = .Some(s.to_u32()); break }
                         }
                         found
                     }
@@ -2061,13 +2059,13 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                 let want_bin = json_bool_field(val, "binaryDelta").unwrap_or(rt.invitations[inv_idx].binary_delta)
                 rt.invitations[inv_idx].binary_delta = want_bin
                 rt.invitations[inv_idx].synced_tick = rt.room.tick()
-                let team: Option<str> = if seat < rt.room.config.seats.len() {
-                    match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+                let team: Option<str> = if seat.to_u64() < rt.room.config.seats.len() {
+                    match rt.room.config.seats[seat.to_u64()].team { .Some(t) => .Some(t.clone()), .None => .None }
                 } else { .None }
                 let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
                 let anchor_id: Option<str> = .None
-                if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
-                    let aid = rt.room.config.seats[seat].entities[0u64]
+                if seat.to_u64() < rt.room.config.seats.len() && !rt.room.config.seats[seat.to_u64()].entities.is_empty() {
+                    let aid = rt.room.config.seats[seat.to_u64()].entities[0u64]
                     if rt.room.server.world.pose_of(aid) is .Some(ap) {
                         anchor = ap.at
                         anchor_id = .Some(aid.clone())
@@ -2250,13 +2248,13 @@ pub fn RoomHostRuntime.advance_and_push(mut rt: RoomHostRuntime, host: WsHostHan
         let inv = rt.invitations[i]
         if !host.has_subscriber(inv.key) || !inv.active(rt.room) { continue }
         let seat = inv.seat
-        let team: Option<str> = if seat < rt.room.config.seats.len() {
-            match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+        let team: Option<str> = if seat.to_u64() < rt.room.config.seats.len() {
+            match rt.room.config.seats[seat.to_u64()].team { .Some(t) => .Some(t.clone()), .None => .None }
         } else { .None }
         let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         let anchor_id: Option<str> = .None
-        if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
-            let aid = rt.room.config.seats[seat].entities[0u64]
+        if seat.to_u64() < rt.room.config.seats.len() && !rt.room.config.seats[seat.to_u64()].entities.is_empty() {
+            let aid = rt.room.config.seats[seat.to_u64()].entities[0u64]
             if rt.room.server.world.pose_of(aid) is .Some(ap) {
                 anchor = ap.at
                 anchor_id = .Some(aid.clone())
@@ -2297,7 +2295,7 @@ pub fn RoomHostRuntime.promote_from_standby(
     network_id: str,
     move room: Room,
     move lobby: Lobby,
-    adopted_entries: [(str, u64, u32, str)],
+    adopted_entries: [(str, u32, u32, str)],
     listener_key: str,
 ) -> RoomHostRuntime {
     let rt = RoomHostRuntime.new(network_id, move room, move lobby, .None, listener_key)
@@ -2601,13 +2599,13 @@ priv fn RoomHostRuntime.collect_committed_pushes(
             continue
         }
         let seat = inv.seat
-        let team: Option<str> = if seat < rt.room.config.seats.len() {
-            match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+        let team: Option<str> = if seat.to_u64() < rt.room.config.seats.len() {
+            match rt.room.config.seats[seat.to_u64()].team { .Some(t) => .Some(t.clone()), .None => .None }
         } else { .None }
         let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         let anchor_id: Option<str> = .None
-        if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
-            let aid = rt.room.config.seats[seat].entities[0u64]
+        if seat.to_u64() < rt.room.config.seats.len() && !rt.room.config.seats[seat.to_u64()].entities.is_empty() {
+            let aid = rt.room.config.seats[seat.to_u64()].entities[0u64]
             if rt.room.server.world.pose_of(aid) is .Some(ap) {
                 anchor = ap.at
                 anchor_id = .Some(aid.clone())
@@ -2836,12 +2834,12 @@ pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str, listener_key:
         }
         move d.room
     } else { Room.new(move cfg, move rules, move world) }
-    let adopted = Vec.new<(str, u64, u32, str)>()
+    let adopted = Vec.new<(str, u32, u32, str)>()
     if ws_json_obj_field(val, "invitations") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             let iv = items[i]
             let cli = json_str_field(iv, "client").unwrap_or("p${i}")
-            let seat = ws_json_u64_field(iv, "seat").unwrap_or(0u64)
+            let seat = counted_seat(ws_json_u64_field(iv, "seat").unwrap_or(0u64))?
             let gen = ws_json_u64_field(iv, "generation").unwrap_or(1u64).to_u32()
             let dig = json_str_field(iv, "digest").unwrap_or("")
             if !dig.is_empty() {
@@ -2897,15 +2895,15 @@ test "ws_host_projected_worker_step_0xb1_hotpatch_and_inspect" {
 
     let world = SimWorld.new(7u32, MAX_TICKS)
     world.play_state_json = "{\"publicScore\":0,\"tick\":0}"
-    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
-    world.add_entity(SimEntity.new("p1", [1.0f32, 0.0f32, 0.0f32], .Some(1u64)))
-    let p0h = SimEntity.new("p0Hand", [0.0f32, 0.0f32, 0.0f32], .Some(0u64))
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
+    world.add_entity(SimEntity.new("p1", [1.0f32, 0.0f32, 0.0f32], .Some(1u32)))
+    let p0h = SimEntity.new("p0Hand", [0.0f32, 0.0f32, 0.0f32], .Some(0u32))
     p0h.components.insert("data", "{\"cards\":\"royal-flush\"}")
     world.add_entity(move p0h)
-    let p1h = SimEntity.new("p1Hand", [1.0f32, 0.0f32, 0.0f32], .Some(1u64))
+    let p1h = SimEntity.new("p1Hand", [1.0f32, 0.0f32, 0.0f32], .Some(1u32))
     p1h.components.insert("data", "{\"cards\":\"pair-of-twos\"}")
     world.add_entity(move p1h)
-    let bi = SimEntity.new("blueIntel", [2.0f32, 0.0f32, 0.0f32], .Some(0u64))
+    let bi = SimEntity.new("blueIntel", [2.0f32, 0.0f32, 0.0f32], .Some(0u32))
     bi.components.insert("data", "{\"plan\":\"flank-left\"}")
     world.add_entity(move bi)
     let sv = SimEntity.new("serverVault", [0.0f32, 0.0f32, 0.0f32], .None)
@@ -2921,8 +2919,8 @@ test "ws_host_projected_worker_step_0xb1_hotpatch_and_inspect" {
     world.add_entity(move tt)
 
     let room = Room.new(move cfg, move rules, move world)
-    let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
-    let _ = room.join("bob", 1u64, Impairment.default(), Interest.default())?
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
+    let _ = room.join("bob", 1u32, Impairment.default(), Interest.default())?
     let hs = room.config.handshake_json()
     let rt_secret = provide { std.sys.Random.Live } { listener_random()? }
     let rt = RoomHostRuntime.new("net_proj_test", move room, Lobby.new(false, .None, 4u64, 0u64), .None, rt_secret)
@@ -3045,9 +3043,9 @@ test "ws_host_rejoin_rotates_one_seat_and_replays_only_the_lost_receipt" {
     cfg.seal = "seal-peer-1"
     cfg.grace_ticks = 3u32
     let world = SimWorld.new(11u32, MAX_TICKS)
-    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
     let room = Room.new(move cfg, NetworkRules.new(), move world)
-    let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
     room.peers[0u64].next_seq = 4u32
     let hs = room.config.handshake_json()
     let rt = RoomHostRuntime.new("net_rejoin", move room, Lobby.new(false, .None, 4u64, 1u64), .None, "listener-test")
@@ -3097,9 +3095,9 @@ test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation"
     cfg.build = "build-mig-1"
     cfg.seal = "seal-mig-1"
     let world = SimWorld.new(11u32, MAX_TICKS)
-    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u32)))
     let room = Room.new(move cfg, NetworkRules.new(), move world)
-    let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
+    let _ = room.join("alice", 0u32, Impairment.default(), Interest.default())?
     let hs = room.config.handshake_json()
     let primary_secret = provide { std.sys.Random.Live } { listener_random()? }
     let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"), primary_secret)

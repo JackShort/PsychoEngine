@@ -2,9 +2,9 @@
 
 This page extends [multiplayer](network.md). It covers what bounds the size of a room, how a room survives the loss of its host, the datagram path next to the WebSocket, and `pe host`, a dedicated server that runs a room with no window and no operator.
 
-## Rooms of up to 254 seats
+## Rooms of up to 1,024 seats
 
-`network.open` accepts one to **254 seats**. An army game still gets one seat per authored army, so two to four.
+`network.open` accepts one to **1,024 seats**, numbered 0 to 1023. The limit is `MAX_SEATS` in [seats.blood](../packages/world/src/seats.blood). Each of the seats can own actors, send input, vote on skipping a cutscene, and is saved, restored and shown. In room records, rosters and messages a number is always a seat, and a spectator has `null`. An army game still gets one seat per authored army, so two to four.
 
 ```js
 const seats = Array.from({ length: 64 }, (_, i) => ({ axes: ["p" + i] }))
@@ -17,13 +17,13 @@ const opened = await call("network.open", {
 
 Every scaling bound moved together cleanly while keeping rooms of 1–8 seats and v1 lockstep recordings 100% compatible:
 
-| Bound | Up to 8 seats | 9 to 16 seats | 17 to 254 seats | Why |
+| Bound | Up to 8 seats | 9 to 16 seats | 17 to 1,024 seats | Why |
 |---|---|---|---|---|
-| Seats in `network.open`, `network.listen`, `lobby` service, `pe host --min-ready` | 8 | 16 | 254 | Driven by `MAX_SEATS = 254`. |
-| Client IDs a room remembers | 32 | 36 to 64 | 68 to 1,016 | 4 per seat (min 32) for reconnects & replacements. |
-| WebSocket peers (`ws` / `relay`) & WebTransport datagram sessions | 320 | 320 | 320 | 254 seats and room for spectators and join screens. |
+| Seats in `network.open`, `network.listen`, `lobby` service, `pe host --min-ready` | 8 | 16 | 1,024 | Driven by `MAX_SEATS = 1024`. |
+| Client IDs a room remembers | 32 | 36 to 64 | 68 to 4,096 | 4 per seat (min 32) for reconnects & replacements. |
+| WebSocket peers (`ws` / `relay`) & WebTransport datagram sessions | 320 | 320 | 320 | What one listener admits at a time, players and spectators together. It bounds connections, not seats, so a larger room is not full over one listener. |
 | Live connections (`ws` / WebTransport) | 512 | 512 | 512 | Covers handshakes & short HTTP asset requests. |
-| Control input record | v1 flat (≤ 48 fields) | v1 flat (≤ 48) or v2 compact | v2 per-seat compact (`{"v":2,"seats":{...}}`) | Removes the 48 shared-axis bottleneck (up to 32 axes/seat, 512/tick) while keeping v1 recordings bit-identical. |
+| Control input record | v1 flat (≤ 48 fields) | v1 flat (≤ 48) or v2 compact | v2 per-seat compact (`{"v":2,"seats":{...}}`) | Removes the 48 shared-axis bottleneck (up to 32 axes/seat, 8,192 in a room) while keeping v1 recordings bit-identical. |
 | Host simulation stepping (`diagnostics`) | `all` (default) | `all` (default) | `off` (default; 1 sim/tick) | Optional host diagnostic replicas (`off`, `sampled`, `all`) avoid `2N + 1` host stepping on large rooms, projected rooms, and `pe host`. |
 | Journal storage | 8 MiB / 10,000 ops | 8 MiB / 20,000 ops | Checkpointed ring journal (`checkpointJournal: true`) | Periodic verified zlib state checkpoints + compacted tail survive indefinitely past 8 MiB without stalling; optional `retainRecording: true` archives tails in SQLite. |
 
@@ -277,7 +277,7 @@ In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared `WsMux` list
 | `--diagnostics off\|sampled\|all` | `off` | Host diagnostic replica mode (defaults to `off` on `pe host` for 1 sim/tick). |
 | `--join-code CODE` | generated | The lobby's join code (single-room or `--rooms 1`). |
 | `--spectators N` | 8 | Spectator slots, 0 to 32. |
-| `--min-ready N` | every seat | Ready players that start the match, 1 to 254. |
+| `--min-ready N` | every seat | Ready players that start the match, 1 to 1,024. |
 | `--datagram` | off | Open the [datagram port](#datagram-transport) (shared across rooms in multi-room mode). Direct listener only. |
 | `--standby` | off | Accept a standby for [host migration](#host-migration). |
 | `--no-page` | page on | Skip the browser page. |

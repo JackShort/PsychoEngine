@@ -1,0 +1,55 @@
+/// What a script sees of the seats: nobody is 255 as always, and the player in seat 255 is somebody.
+namespace pe
+
+@derive(std.Json)
+priv struct SeatNotes { text: str = "" }
+
+priv struct SeatGame { root: World<SeatNotes> }
+
+impl Game for SeatGame {
+    fn enter(mut g: SeatGame, move l: Lent) -> i64 {
+        let h = WorldHooks.of<SeatNotes>({ => SeatNotes {} }, { mut s: SeatNotes, mut f: Frame =>
+            let own = f.input("go")
+            let named = f.input_of(f.seat, "go")
+            let last = f.input_of(255u32, "go")
+            s.text = "${f.seat} ${f.is_played()} ${own} ${named} ${last} ${f.controls(f.seat).len()} ${f.seats().len()}"
+        })
+        g.root.enter(move l, h)
+    }
+}
+
+/// The notes of a script after one tick from `seat`, in which the given seats hold a control.
+priv fn seat_notes(seat: u32, held: [(u32, f32)]) -> str {
+    let rows = Blank.new()
+    put_letters(mut rows.texts, "go")
+    rows.words.push(Span { from: 0u32, to: 2u32 })
+    rows.index.push(1u32)
+    put_letters(mut rows.data, "{}")
+    let make = CallRow.new(MODE_MAKE)
+    make.streams = Span { from: 0u32, to: 2u32 }
+    let game = SeatGame { root: World.new<SeatNotes>() }
+    if guest_call(mut game, make, mut rows, []).code != 1i64 { return "not made" }
+    rows.owners.push(OwnerRow {
+        name: NONE, actor: NONE, binding: NONE, slot: 0u32, entropy: 7u32
+        flags: OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED | OWNER_SCHEDULED, version: 1u32, from_version: 1u32
+        due: Span.empty(), messages: Span.empty(), contacts: Span.empty(), markers: Span.empty()
+        timers: Span.empty(), results: Span.empty(), npc: NONE
+    })
+    for (who, value) in held {
+        rows.controls.push(ControlRow { name: 0u32, seat: who, value, subtick: 0.0f32, flags: CONTROL_HELD })
+    }
+    let step = CallRow.new(MODE_STEP)
+    step.tick = 1u32
+    step.seat = seat
+    let done = guest_call(mut game, step, mut rows, [])
+    if done.code < 0i64 { return std.text.from_utf8_lossy(done.data.view_of()) }
+    match game.root.state { .Some(s) => s.text.clone(), .None => "no state" }
+}
+
+test "a script tells nobody from the player in seat 255 and reads the controls of both" {
+    std.test.assert_eq("watched", seat_notes(SEAT_NOBODY, [(SEAT_NOBODY, 0.5f32)]), "255 false 0.5 0.5 0.5 1 1")
+    std.test.assert_eq("seat 255", seat_notes(255u32, [(255u32, 0.25f32)]), "255 true 0.25 0.25 0.25 1 1")
+    std.test.assert_eq("both", seat_notes(SEAT_NOBODY, [(255u32, 0.25f32), (SEAT_NOBODY, 0.5f32)]), "255 false 0.5 0.25 0.25 1 1")
+    std.test.assert_eq("seat 0", seat_notes(0u32, [(0u32, 0.75f32), (255u32, 0.25f32)]), "0 true 0.75 0.75 0.25 1 2")
+    std.test.assert_eq("the last", seat_notes(1023u32, [(1023u32, 0.75f32)]), "1023 true 0.75 0.75 0.0 1 1")
+}
