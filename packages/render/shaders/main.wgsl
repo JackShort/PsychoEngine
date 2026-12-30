@@ -1635,7 +1635,12 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
     }
     let g=f.decal_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(f32(DECAL_SIDE-1u))));
-    let cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    var cell=clusters[f.decal.y+(level*DECAL_SIDE+c.y)*DECAL_SIDE+c.x];
+    if (cell&0x80000000u)!=0u{
+        let paint_start=f.decal.y+((cell&0x7fffffffu)>>DECAL_COUNT_BITS);
+        let possible=frag_tag!=0u&&(clusters[paint_start]&(1u<<((frag_tag+(frag_tag>>5u))&31u)))!=0u;
+        cell=clusters[paint_start+select(1u,2u,possible)];
+    }
     let first=f.decal.y+(cell>>DECAL_COUNT_BITS);
     // Scene order: a later decal paints over an earlier one.
     for(var k=0u;k<extractBits(cell,0u,DECAL_COUNT_BITS);k++){
