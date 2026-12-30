@@ -1,0 +1,77 @@
+/// Reads what the card observed of a finished frame. The preview worker and a playing game share
+/// this, and a custom player has no preview worker, so it stands in a file of its own.
+namespace pe_player_desktop
+
+fn gd_take_readback(ctx: u64, request_id: u32, size: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 2000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    if got != size.to_i64() {
+        return .Err("GPU readback ${request_id} failed (expected ${size} bytes, got ${got}): ${last_words(ctx)}")
+    }
+    .Ok(move bytes)
+}
+
+fn read_capture_batch(ctx: u64, mut k: pe_render.Keeper, move batch: pe_render.GpuDiagBatch) -> Result<Vec<(str, Vec<u8>)>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    defer { batch.release(mut k) }
+    let report = send_and_wait(ctx, mut k)?
+    if report.validation_errors > 0u32 { return .Err("GPU diagnostic validation failed: ${last_words(ctx)}") }
+    let out = Vec.with_capacity<(str, Vec<u8>)>(batch.slots.len())
+    for slot in batch.slots {
+        let data = gd_take_readback(ctx, slot.id, slot.byte_len)?
+        let tight = if slot.row_bytes == 0u32 || slot.row_bytes == slot.tight_row { move data } else {
+            pe_render.diag_unpad_rows(data.view_of(), slot.row_bytes, slot.tight_row, slot.height)
+        }
+        out.push((slot.key.clone(), move tight))
+    }
+    .Ok(move out)
+}
+
+fn pwe_observe_frame(ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, indices: [u32], passes: [str]) -> Result<Vec<(str, Vec<u8>)>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let opts = pe_render.GpuDiagnosticOptions { passes: pwe_device_passes(passes), overlays: [] }
+    let batch = painter.encode_diagnostic_scope(mut k, opts, indices, [])?
+    read_capture_batch(ctx, mut k, move batch)
+}
+
+/// One readback per physical attachment. The label used for display may
+/// instead select a single component or a different visualization of it.
+fn pwe_buffer_key(name: str) -> str {
+    match name {
+        "ids" | "objectIds" | "materialIds" | "depth" | "deviceDepth" => "sight"
+        "roughness" | "metallic" | "ao" => "material"
+        "uvChecker" => "uv"
+        "shadows" => "shadow"
+        _ => name.clone()
+    }
+}
+
+fn pwe_device_passes(passes: [str]) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for name in passes {
+        if name == "beauty" { continue }
+        let key = pwe_buffer_key(name)
+        let duplicate = for prior in keys { if prior == key { break true } } else { false }
+        if !duplicate { keys.push(move key) }
+    }
+    if !keys.is_empty() && !(for key in keys { if key == "sight" { break true } } else { false }) {
+        keys.push("sight")
+    }
+    move keys
+}
+
+fn pwe_pixel_word(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32)
+        | (raw[at + 2u64].to_u32() << 16u32) | (raw[at + 3u64].to_u32() << 24u32)
+}
+
+fn pwe_view_index(views: [(str, Vec<u8>)], name: str) -> Option<u64> {
+    for i in 0u64..views.len() { if views[i].0 == name { return .Some(i) } }
+    .None
+}

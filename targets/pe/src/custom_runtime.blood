@@ -28,6 +28,43 @@ fn runtime_without_effect(source: str, package_name: str) -> Result<str, engine.
     .Ok(move body)
 }
 
+/// Fits a file of the stock player to the plugins that this one links. What stands between
+/// `// #if pe-ocean` and `// #endif pe-ocean` stays only with that plugin, and the state of each
+/// has the place in the slots that `linked_set_for` gave it, in the order of the package names.
+fn runtime_for_plugins(source: str, in_world: [str], live_cinema: bool) -> Result<str, engine.EngineFault> {
+    let body = std.text.with_capacity(source.len())
+    let open = Vec.new<str>()
+    let hidden = 0u64
+    for line in std.text.lines(source) {
+        let mark = line.trim()
+        if mark.starts_with("// #if ") {
+            let name = mark[7u64..mark.len()].clone()
+            if !plugin_linked(name, in_world, live_cinema) { hidden += 1u64 }
+            open.push(move name)
+        } else if mark.starts_with("// #endif ") {
+            let last = open.try_pop() ?? ""
+            if last != mark[10u64..mark.len()] { return .Err(refuse("player source closes '${mark}' after '${last}'")) }
+            if !plugin_linked(last, in_world, live_cinema) { hidden -= 1u64 }
+        } else if hidden == 0u64 {
+            body.push(line)
+            body.push("\n")
+        }
+    }
+    if !open.is_empty() { return .Err(refuse("player source never closes '${open[0u64]}'")) }
+    for i in 0u64..in_world.len() {
+        if !in_world[i].starts_with("pe-") { continue }
+        let field = in_world[i][3u64..in_world[i].len()].clone()
+        body = body.replace("plugins.slots[0u64].${field}", "plugins.slots[0u64].p${i}")
+    }
+    .Ok(move body)
+}
+
+priv fn plugin_linked(name: str, in_world: [str], live_cinema: bool) -> bool {
+    if name == "pe-cinema" { return live_cinema }
+    for one in in_world { if one == name { return true } }
+    false
+}
+
 priv fn runtime_function(text: str, signature: str) -> Result<str, engine.EngineFault> {
     let .Ok(a) = (try std.text.find(text, signature)) else {
         return .Err(refuse("player source is missing '${signature}'"))
@@ -83,11 +120,9 @@ fn PlayerFiles.add_runtime_sources(
             || file=="desktop_plugins.blood" || (!web && file.starts_with("gpu_"))
             || file.starts_with("preview_worker_") { continue }
         let .Some(bytes) = src.get_view(file) else { continue }
-        let body = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
+        let text = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
+        let body = runtime_for_plugins(text, p.in_world.view_of(), live_cinema)?
         let dest = file.clone()
-        if web && (file=="lib.blood" || file=="game_session.blood") && !live_cinema {
-            body = runtime_without_effect(body, "pe-cinema")?
-        }
         if web && file=="lib.blood" {
             body = runtime_web_exports(body,p.in_world.contains("pe-ocean"))?
             dest = "exports.blood"
@@ -101,29 +136,6 @@ fn PlayerFiles.add_runtime_sources(
             body = "namespace ${stock}\n\n${event}\n"
             dest = "events.blood"
             found_entry = true
-        } else if (!web && file=="desktop_effects.blood") || (web && file=="web_effects.blood") {
-            // The stock browser keeps plugin states boxed. Linked owns each
-            // selected state directly in its heap-allocated slots vector.
-            if web {
-                // Keep the pattern binding borrowed. Aliasing an indexed
-                // SimState to a local would duplicate all the live bodies.
-                body = body.replace("        let state = slot.view_of()\n", "")
-                    .replace("state[0u64].", "slot.")
-            }
-            // Linked's slots and in_world both follow package name order.
-            for effect in ["fluids", "destruction", "ocean"] {
-                let package_name = "pe-${effect}"
-                if p.in_world.contains(package_name) {
-                    for j in 0u64..p.in_world.len() {
-                        if p.in_world[j] == package_name {
-                            body = body.replace("plugins.slots[0u64].${effect}", "plugins.slots[0u64].p${j}")
-                            break
-                        }
-                    }
-                } else {
-                    body = runtime_without_effect(body, package_name)?
-                }
-            }
         } else if !web && file=="preview_worker.blood" {
             body = runtime_span(body, "namespace pe_player_desktop","pub struct ArtSliceReport")?
             body = body.replace("pub struct DesktopCli {", "pub struct DesktopCli {\n    pub custom_seed: Option<u32> = .None")

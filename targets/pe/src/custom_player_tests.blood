@@ -116,6 +116,37 @@ test "custom desktop retains debris passes only in a player linked against destr
     }
 }
 
+test "no file of a player names a plugin that the player does not link" {
+    provide { std.sys.SystemFs } {
+        let some: Vec<(str, str)> = [("audio", "pe-audio"), ("character-animation", "pe-animation"), ("ocean", "pe-ocean")]
+        for web in [true, false] {
+            for chosen in [Vec.new<(str, str)>(), some.clone()] {
+                let gathered = if web { PlayerFiles.gather_web(".", chosen, [], "") } else { PlayerFiles.gather(".", chosen, []) }
+                let .Ok(player) = gathered else { assert false; return }
+                assert player.in_world.len() == chosen.len()
+                // The player holds what it links, also what a package brings along, as `sound` does with audio.
+                let linked = std.Set.new<str>()
+                for path in player.files.keys_view() {
+                    if !path.ends_with("/package.blood") { continue }
+                    let parts = text_of(player.files, path).split("name: \"")
+                    if parts.len() > 1u64 { linked.insert(parts[1u64].split("\"")[0u64].clone()) }
+                }
+                for path in player.files.keys_view() {
+                    if !path.starts_with("program/src/") { continue }
+                    let source = without_comments(text_of(player.files, path))
+                    for plugin in plugin_catalog() {
+                        let there = linked.contains(plugin.package_name)
+                        std.test.assert_eq("${path} of web ${web} names ${plugin.id}", there || !source.contains("${plugin.namespace_name}."), true)
+                        // The states have numbers in `Linked`, and never the names of a stock player.
+                        let field = plugin.package_name[3u64..plugin.package_name.len()].clone()
+                        std.test.assert_eq("${path} of web ${web} reads the state of ${plugin.id}", source.contains("slots[0u64].${field} "), false)
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "Realtime sequence code is linked only in web players requesting cinema" {
     provide { std.sys.SystemFs } {
         let .Ok(filter) = PluginFilter.parse_csv("cinema", .Web, false) else { assert false; return }
