@@ -523,6 +523,101 @@ pub fn Tree.has_active_motion(t: Tree, next_time: f32) -> bool {
     false
 }
 
+priv fn transform_offsets(tr: Transform, size: pe_math.Vec2, pos: pe_math.Vec2) -> (pe_math.Vec2, pe_math.Vec2) {
+    let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
+    let translate = pe_math.Vec2.new(
+        pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
+        pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
+    )
+    (pivot, translate)
+}
+
+priv fn node_matrix(parent: Affine2, tr: Transform, pivot: pe_math.Vec2, translate: pe_math.Vec2, px_scale: f32) -> Affine2 {
+    let m = parent
+        .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
+        .mul(Affine2.from_translation(pivot.neg()))
+    if m.is_identity_linear() {
+        m.translation = pe_math.Vec2.new(
+            std.f32.round(m.translation.x * px_scale) / px_scale,
+            std.f32.round(m.translation.y * px_scale) / px_scale,
+        )
+    }
+    m
+}
+
+priv struct LeafMotion {
+    index: u64
+    motion: Motion
+    style: Fields
+    transform: Transform
+    opacity: f32
+    matrix: Affine2
+    bounds: Box2
+    alpha: f32
+    visible: bool
+}
+
+// Called only after the retained key matches. Sample the real timelines and
+// compare both style maps, including properties added or removed at keyframes.
+// Commit nothing until every active node is an independent decorative leaf.
+fn Tree.advance_leaf_motion(mut t: Tree, pkg: Package, now: f32) -> bool {
+    if t.has_spatial() || t.viewport.reduced_motion || t.dirty || t.prior_package != pkg.digest { return false }
+    let pending = Vec.new<LeafMotion>()
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.style.contains("animation") && !n.style.contains("transition") { continue }
+        let .Some(previous) = t.motions.get_view(n.id) else { return false }
+        if !previous.is_active(n.style,t.time,now,false) { continue }
+        let .Some(pi) = n.parent else { return false }
+        if (n.tag != "image" && n.tag != "panel") || n.picking || n.action() ||
+            n.flag("modal") || n.follows || n.paragraph is .Some(_) || opening_owns(n.id) ||
+            !t.prior_layout.nodes[n.layout_handle].children.is_empty() { return false }
+        let motion = previous.clone_m()
+        let base = previous.previous.clone_map()
+        let style = motion.sample(pkg.sheet.view(),base,now,false) catch { _ => return false }
+        let old = n.style.clone_map()
+        let next = style.clone_map()
+        let _ = old.remove("transform")
+        let _ = old.remove("opacity")
+        let _ = next.remove("transform")
+        let _ = next.remove("opacity")
+        if !fields_eq(old,next) { return false }
+        let (_, paint) = compute_style(style,t.viewport,n.tag) catch { _ => return false }
+        let p = t.nodes[pi]
+        let parent = p.matrix.mul(Affine2.from_translation(pe_math.Vec2.new(0.0f32,-p.scroll)))
+        let (pivot,translate) = transform_offsets(paint.transform,n.local.size(),n.layout_pos)
+        let m = node_matrix(parent,paint.transform,pivot,translate,t.viewport.pixel_ratio * t.viewport.scale)
+        let bounds = n.local.transformed(m)
+        let bc = bounds.coords()
+        for ci in 0u64..4u64 {
+            if !std.f32.is_finite(bc[ci]) || std.f32.abs(bc[ci]) > 1.0e10f32 { return false }
+        }
+        let alpha = p.alpha * paint.alpha
+        let visible = n.paint.visible && alpha > 0.001f32 && p.visible && bounds.intersect(n.clip).area() > 0.0f32
+        pending.push(LeafMotion {
+            index: i, motion: move motion, style: move style, transform: paint.transform, opacity: paint.alpha,
+            matrix: m, bounds, alpha, visible
+        })
+    }
+    if pending.is_empty() { return false }
+    while !pending.is_empty() {
+        let sample = pending.pop() catch { _ => return false }
+        let i = sample.index
+        let _ = t.motions.insert(move t.nodes[i].id.clone(),move sample.motion)
+        t.nodes[i].style = move sample.style
+        t.nodes[i].paint.transform = sample.transform
+        t.nodes[i].paint.alpha = sample.opacity
+        t.nodes[i].matrix = sample.matrix
+        t.nodes[i].bounds = sample.bounds
+        t.nodes[i].alpha = sample.alpha
+        t.nodes[i].visible = sample.visible
+    }
+    t.updated = 0u64
+    t.time = now
+    t.version += 1u64
+    true
+}
+
 priv fn default_role_for_tag(tag: str) -> str {
     if tag == "button" { "button" }
     else if tag == "screen" { "region" }
@@ -1059,11 +1154,7 @@ pub fn Tree.resolve(
         }
 
         let tr = tree.nodes[i].paint.transform
-        let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
-        let translate = pe_math.Vec2.new(
-            pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
-            pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
-        )
+        let (pivot, translate) = transform_offsets(tr, size, pos)
         let projected = true
         tree.nodes[i].depth = match parent_opt { .Some(pi) => tree.nodes[pi].depth, .None => .None }
 
@@ -1166,16 +1257,7 @@ pub fn Tree.resolve(
             }
         }
 
-        let m = parent_mat
-            .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
-            .mul(Affine2.from_translation(pivot.neg()))
-        if m.is_identity_linear() {
-            let px_scale = tree.viewport.pixel_ratio * tree.viewport.scale
-            m.translation = pe_math.Vec2.new(
-                std.f32.round(m.translation.x * px_scale) / px_scale,
-                std.f32.round(m.translation.y * px_scale) / px_scale,
-            )
-        }
+        let m = node_matrix(parent_mat, tr, pivot, translate, tree.viewport.pixel_ratio * tree.viewport.scale)
         tree.nodes[i].matrix = m
 
         tree.nodes[i].bounds = match tree.nodes[i].panel_idx {
