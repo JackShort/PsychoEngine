@@ -1,0 +1,967 @@
+/// UE5 Sequencer Multi-Track Anim Mixer (`AnimMixerTrack`, `BoneMask`, `AnimMixerEvaluator`)
+/// inside `pe-cinema` — pure `@deterministic` `f64`, `caps: []`, zero `std.Unsafe`, zero FFI.
+///
+/// Features:
+/// - Layered multi-track animation timeline with clip ID, start/end tick, playback rate
+///   (forward, slow-mo, reverse, hold), loop modes (`Once`, `Loop`, `PingPong`, `HoldLast`),
+///   configurable ease-in / ease-out blend curves, track weight, `Override` / `Additive`
+///   blend modes, and optional per-bone `BoneMask` (upper-body / lower-body / head / branch).
+/// - Pure stateless evaluation at any fractional deterministic tick `t`: guarantees exact
+///   bit-identical arbitrary forward/backward timeline scrubbing!
+/// - Normalized quaternion weighted SLERP / hemisphere-aligned NLERP composition + local
+///   additive delta composition + deterministic root-motion extraction (with loop wrap).
+namespace pe_cinema
+
+// ============================================================================
+// 1. Bone Transform, Masks, Loop & Blend Modes
+// ============================================================================
+
+/// Local-space skeletal bone transform (80 B — move-only, borrow by view).
+@derive(Eq, Show)
+pub struct AnimBoneTransform {
+    pub translation: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+@inline
+pub fn AnimBoneTransform.clone_tr(t: AnimBoneTransform) -> AnimBoneTransform {
+    AnimBoneTransform { translation: t.translation, rotation: t.rotation, scale: t.scale }
+}
+
+@deterministic
+@inline
+pub fn AnimBoneTransform.identity() -> AnimBoneTransform {
+    AnimBoneTransform {
+        translation: pe_math.DVec3.zero()
+        rotation: pe_math.DQuat.identity()
+        scale: pe_math.DVec3.one()
+    }
+}
+
+@deterministic
+pub fn AnimBoneTransform.from_trs(
+    translation: pe_math.DVec3,
+    rotation: pe_math.DQuat,
+    scale: pe_math.DVec3,
+) -> AnimBoneTransform {
+    AnimBoneTransform {
+        translation
+        rotation: amix_quat_norm_safe(rotation)
+        scale
+    }
+}
+
+@deterministic
+priv fn amix_quat_norm_safe(q: pe_math.DQuat) -> pe_math.DQuat {
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { return pe_math.DQuat.identity() }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+@deterministic
+priv fn amix_slerp_shortest(a_in: pe_math.DQuat, b_in: pe_math.DQuat, t_in: f64) -> pe_math.DQuat {
+    let t = pe_math.f64_clamp(t_in, 0.0, 1.0)
+    let a = amix_quat_norm_safe(a_in)
+    let b0 = amix_quat_norm_safe(b_in)
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b0 }
+    let dot_raw = a.dot(b0)
+    let b = if dot_raw < 0.0 { dquat_neg(b0) } else { b0 }
+    let dot = pe_math.f64_clamp(std.f64.abs(dot_raw), 0.0, 1.0)
+    if dot > 0.99995 {
+        return amix_quat_norm_safe(pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        })
+    }
+    let theta = std.f64.acos(dot)
+    let sin_t = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    amix_quat_norm_safe(pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    })
+}
+
+/// Exact translation/scale LERP + shortest-arc quaternion SLERP between two bone transforms.
+@deterministic
+pub fn AnimBoneTransform.lerp(a: AnimBoneTransform, b: AnimBoneTransform, t_in: f64) -> AnimBoneTransform {
+    let t = pe_math.f64_clamp(t_in, 0.0, 1.0)
+    AnimBoneTransform {
+        translation: a.translation.lerp(b.translation, t)
+        rotation: amix_slerp_shortest(a.rotation, b.rotation, t)
+        scale: a.scale.lerp(b.scale, t)
+    }
+}
+
+/// Computes local-space additive delta of `sample` relative to `ref_pose`.
+@deterministic
+pub fn AnimBoneTransform.delta_from(sample: AnimBoneTransform, ref_pose: AnimBoneTransform) -> AnimBoneTransform {
+    let dt = sample.translation.sub(ref_pose.translation)
+    let rq = amix_quat_norm_safe(ref_pose.rotation).conjugate()
+    let dq_raw = amix_quat_norm_safe(rq.mul_quat(amix_quat_norm_safe(sample.rotation)))
+    // Canonicalize delta quaternion onto positive-w hemisphere so zero weight interpolates shortest arc.
+    let dq = if dq_raw.w < 0.0 { dquat_neg(dq_raw) } else { dq_raw }
+    let sx = if std.f64.abs(ref_pose.scale.x) > 1e-9 { sample.scale.x / ref_pose.scale.x } else { 1.0 }
+    let sy = if std.f64.abs(ref_pose.scale.y) > 1e-9 { sample.scale.y / ref_pose.scale.y } else { 1.0 }
+    let sz = if std.f64.abs(ref_pose.scale.z) > 1e-9 { sample.scale.z / ref_pose.scale.z } else { 1.0 }
+    AnimBoneTransform {
+        translation: dt
+        rotation: dq
+        scale: pe_math.DVec3 { x: sx, y: sy, z: sz }
+    }
+}
+
+/// Composes a weighted additive delta onto a base bone transform.
+@deterministic
+pub fn AnimBoneTransform.apply_additive(
+    base: AnimBoneTransform,
+    delta: AnimBoneTransform,
+    weight_in: f64,
+) -> AnimBoneTransform {
+    let w = pe_math.f64_clamp(weight_in, 0.0, 1.0)
+    if w <= 1e-12 { return base.clone_tr() }
+    let scaled_dq = amix_slerp_shortest(pe_math.DQuat.identity(), delta.rotation, w)
+    let rot = amix_quat_norm_safe(amix_quat_norm_safe(base.rotation).mul_quat(scaled_dq))
+    let scale_factor = pe_math.DVec3.one().lerp(delta.scale, w)
+    AnimBoneTransform {
+        translation: base.translation.add(delta.translation.scale(w))
+        rotation: rot
+        scale: base.scale.mul(scale_factor)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimLoopMode {
+    Once
+    Loop
+    PingPong
+    HoldLast
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimBlendMode {
+    Override
+    Additive
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimEaseCurve {
+    Linear
+    SmoothStep
+    CubicInOut
+    Sinusoidal
+}
+
+@deterministic
+pub fn AnimEaseCurve.eval(c: AnimEaseCurve, u_in: f64) -> f64 {
+    let u = pe_math.f64_clamp(u_in, 0.0, 1.0)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    match c {
+        .Linear => u
+        .SmoothStep => u * u * (3.0 - 2.0 * u)
+        .CubicInOut => {
+            if u < 0.5 {
+                4.0 * u * u * u
+            } else {
+                let f = -2.0 * u + 2.0
+                1.0 - (f * f * f) * 0.5
+            }
+        }
+        .Sinusoidal => 0.5 - 0.5 * std.f64.cos(pe_math.PI_F64 * u)
+    }
+}
+
+/// Per-bone weight mask enabling upper-body / lower-body / head / limb split blending.
+pub struct BoneMask {
+    pub name: str
+    pub weights: Vec<f64>
+    pub default_weight: f64
+}
+
+@deterministic
+pub fn BoneMask.full_body(bone_count: u64) -> BoneMask {
+    let ws = Vec.with_capacity<f64>(bone_count)
+    for _ in 0u64..bone_count { ws.push(1.0) }
+    BoneMask { name: "full_body", weights: move ws, default_weight: 1.0 }
+}
+
+@deterministic
+pub fn BoneMask.empty(name: str, bone_count: u64) -> BoneMask {
+    let ws = Vec.with_capacity<f64>(bone_count)
+    for _ in 0u64..bone_count { ws.push(0.0) }
+    BoneMask { name: name.clone(), weights: move ws, default_weight: 0.0 }
+}
+
+@deterministic
+pub fn BoneMask.from_indices(name: str, bone_count: u64, indices: [u64], weight_in: f64) -> BoneMask {
+    let w = pe_math.f64_clamp(weight_in, 0.0, 1.0)
+    let ws = Vec.with_capacity<f64>(bone_count)
+    for _ in 0u64..bone_count { ws.push(0.0) }
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        if idx < bone_count {
+            ws[idx] = w
+        }
+    }
+    BoneMask { name: name.clone(), weights: move ws, default_weight: 0.0 }
+}
+
+@deterministic
+pub fn BoneMask.from_weights(name: str, weights_in: [f64], default_weight: f64) -> BoneMask {
+    let ws = Vec.with_capacity<f64>(weights_in.len())
+    for i in 0u64..weights_in.len() {
+        ws.push(pe_math.f64_clamp(weights_in[i], 0.0, 1.0))
+    }
+    BoneMask { name: name.clone(), weights: move ws, default_weight: pe_math.f64_clamp(default_weight, 0.0, 1.0) }
+}
+
+/// Builds a hierarchical branch mask from `parent_indices` (`-1` = root) covering `branch_root`
+/// and every descendant bone beneath it.
+@deterministic
+pub fn BoneMask.from_branch(
+    name: str,
+    parent_indices: [i32],
+    branch_root: u64,
+    weight_in: f64,
+) -> BoneMask {
+    let n = parent_indices.len()
+    let w = pe_math.f64_clamp(weight_in, 0.0, 1.0)
+    let ws = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let cur: i64 = i.to_i64()
+        let matched = false
+        let guard: u64 = 0u64
+        while cur >= 0i64 && guard <= n {
+            if cur.to_u64() == branch_root {
+                matched = true
+                break
+            }
+            cur = parent_indices[cur.to_u64()].to_i64()
+            guard += 1u64
+        }
+        ws.push(if matched { w } else { 0.0 })
+    }
+    BoneMask { name: name.clone(), weights: move ws, default_weight: 0.0 }
+}
+
+@deterministic
+@inline
+pub fn BoneMask.weight_for(m: BoneMask, bone_index: u64) -> f64 {
+    if bone_index < m.weights.len() { m.weights[bone_index] } else { m.default_weight }
+}
+
+@deterministic
+pub fn BoneMask.clone_mask(m: BoneMask) -> BoneMask {
+    let ws = Vec.with_capacity<f64>(m.weights.len())
+    for i in 0u64..m.weights.len() { ws.push(m.weights[i]) }
+    BoneMask { name: m.name.clone(), weights: move ws, default_weight: m.default_weight }
+}
+
+// ============================================================================
+// 2. Skeletal Animation Clip & Deterministic Sampler
+// ============================================================================
+
+/// One dense or partial keyframe inside an `AnimClip`.
+pub struct AnimClipFrame {
+    pub tick: f64
+    pub bones: Vec<AnimBoneTransform>
+}
+
+@deterministic
+pub fn AnimClipFrame.clone_frame(f: AnimClipFrame) -> AnimClipFrame {
+    let bs = Vec.with_capacity<AnimBoneTransform>(f.bones.len())
+    for i in 0u64..f.bones.len() { bs.push(f.bones[i].clone_tr()) }
+    AnimClipFrame { tick: f.tick, bones: move bs }
+}
+
+/// Deterministic skeletal animation clip indexed by `clip_id`.
+pub struct AnimClip {
+    pub id: str
+    pub bone_count: u64
+    pub duration_ticks: f64
+    pub root_bone_index: u64
+    /// Optional reference pose used as the neutral base for `Additive` delta extraction.
+    pub reference_pose: Vec<AnimBoneTransform>
+    pub keyframes: Vec<AnimClipFrame>
+}
+
+@deterministic
+pub fn AnimClip.new(id: str, bone_count: u64, duration_ticks: f64) -> AnimClip {
+    AnimClip {
+        id: id.clone()
+        bone_count
+        duration_ticks: pe_math.f64_max(duration_ticks, 0.0)
+        root_bone_index: 0u64
+        reference_pose: Vec.new<AnimBoneTransform>()
+        keyframes: Vec.new<AnimClipFrame>()
+    }
+}
+
+@deterministic
+pub fn AnimClip.set_reference_pose(mut clip: AnimClip, move pose: Vec<AnimBoneTransform>) {
+    clip.reference_pose = move pose
+}
+
+/// Inserts a keyframe maintaining sorted ascending `tick` order.
+@deterministic
+pub fn AnimClip.push_keyframe(mut clip: AnimClip, tick: f64, move bones: Vec<AnimBoneTransform>) {
+    let frame = AnimClipFrame { tick, bones: move bones }
+    let n = clip.keyframes.len()
+    if n == 0u64 || tick >= clip.keyframes[n - 1u64].tick {
+        clip.keyframes.push(move frame)
+        if tick > clip.duration_ticks {
+            clip.duration_ticks = tick
+        }
+        return
+    }
+    clip.keyframes.push(move frame)
+    let j = clip.keyframes.len() - 1u64
+    while j > 0u64 && clip.keyframes[j - 1u64].tick > clip.keyframes[j].tick {
+        let placeholder = AnimClipFrame { tick: 0.0, bones: Vec.new<AnimBoneTransform>() }
+        let left = std.mem.replace(mut clip.keyframes[j - 1u64], move placeholder)
+        let right = std.mem.replace(mut clip.keyframes[j], move left)
+        clip.keyframes[j - 1u64] = move right
+        j -= 1u64
+    }
+}
+
+@deterministic
+pub fn AnimClip.clone_clip(c: AnimClip) -> AnimClip {
+    let rp = Vec.with_capacity<AnimBoneTransform>(c.reference_pose.len())
+    for i in 0u64..c.reference_pose.len() { rp.push(c.reference_pose[i].clone_tr()) }
+    let kf = Vec.with_capacity<AnimClipFrame>(c.keyframes.len())
+    for i in 0u64..c.keyframes.len() { kf.push(c.keyframes[i].clone_frame()) }
+    AnimClip {
+        id: c.id.clone()
+        bone_count: c.bone_count
+        duration_ticks: c.duration_ticks
+        root_bone_index: c.root_bone_index
+        reference_pose: move rp
+        keyframes: move kf
+    }
+}
+
+@deterministic
+priv fn amix_clip_bone_at_key(frame: AnimClipFrame, bone_idx: u64) -> AnimBoneTransform {
+    if bone_idx < frame.bones.len() {
+        frame.bones[bone_idx].clone_tr()
+    } else {
+        AnimBoneTransform.identity()
+    }
+}
+
+/// Evaluates one bone of `clip` at deterministic `local_tick` via binary search + SLERP/LERP.
+@deterministic
+pub fn AnimClip.sample_bone(clip: AnimClip, bone_idx: u64, local_tick: f64) -> AnimBoneTransform {
+    let n = clip.keyframes.len()
+    if n == 0u64 { return AnimBoneTransform.identity() }
+    if n == 1u64 || local_tick <= clip.keyframes[0u64].tick {
+        return amix_clip_bone_at_key(clip.keyframes[0u64], bone_idx)
+    }
+    if local_tick >= clip.keyframes[n - 1u64].tick {
+        return amix_clip_bone_at_key(clip.keyframes[n - 1u64], bone_idx)
+    }
+
+    // Binary search for first keyframe with `tick > local_tick`
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if clip.keyframes[mid].tick <= local_tick {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx1 = if lo < n { lo } else { n - 1u64 }
+    let idx0 = if idx1 > 0u64 { idx1 - 1u64 } else { 0u64 }
+    let t0 = clip.keyframes[idx0].tick
+    let t1 = clip.keyframes[idx1].tick
+    let span = t1 - t0
+    if span <= 1e-12 {
+        return amix_clip_bone_at_key(clip.keyframes[idx0], bone_idx)
+    }
+    let alpha = pe_math.f64_clamp((local_tick - t0) / span, 0.0, 1.0)
+    AnimBoneTransform.lerp(
+        amix_clip_bone_at_key(clip.keyframes[idx0], bone_idx),
+        amix_clip_bone_at_key(clip.keyframes[idx1], bone_idx),
+        alpha,
+    )
+}
+
+@deterministic
+priv fn AnimClip.ref_bone(clip: AnimClip, bone_idx: u64) -> AnimBoneTransform {
+    if bone_idx < clip.reference_pose.len() {
+        clip.reference_pose[bone_idx].clone_tr()
+    } else {
+        AnimBoneTransform.identity()
+    }
+}
+
+// ============================================================================
+// 3. AnimMixerTrack & Deterministic Time Mapping
+// ============================================================================
+
+/// Multi-track animation timeline layer matching UE5 Sequencer Anim Mixer.
+pub struct AnimMixerTrack {
+    pub track_id: str
+    pub clip_id: str
+    pub start_tick: f64
+    pub end_tick: f64
+    pub clip_offset_ticks: f64
+    pub playback_rate: f64
+    pub loop_mode: AnimLoopMode
+    pub ease_in_ticks: f64
+    pub ease_out_ticks: f64
+    pub ease_in_curve: AnimEaseCurve
+    pub ease_out_curve: AnimEaseCurve
+    pub weight: f64
+    pub blend_mode: AnimBlendMode
+    pub bone_mask: Option<BoneMask>
+    pub priority: i32
+    pub muted: bool
+    pub extract_root_motion: bool
+}
+
+@deterministic
+pub fn AnimMixerTrack.new(
+    track_id: str,
+    clip_id: str,
+    start_tick: f64,
+    end_tick: f64,
+    blend_mode: AnimBlendMode,
+) -> AnimMixerTrack {
+    AnimMixerTrack {
+        track_id: track_id.clone()
+        clip_id: clip_id.clone()
+        start_tick
+        end_tick: pe_math.f64_max(end_tick, start_tick)
+        clip_offset_ticks: 0.0
+        playback_rate: 1.0
+        loop_mode: .Loop
+        ease_in_ticks: 0.0
+        ease_out_ticks: 0.0
+        ease_in_curve: .SmoothStep
+        ease_out_curve: .SmoothStep
+        weight: 1.0
+        blend_mode
+        bone_mask: .None
+        priority: 0i32
+        muted: false
+        extract_root_motion: false
+    }
+}
+
+@deterministic
+pub fn AnimMixerTrack.clone_track(t: AnimMixerTrack) -> AnimMixerTrack {
+    AnimMixerTrack {
+        track_id: t.track_id.clone()
+        clip_id: t.clip_id.clone()
+        start_tick: t.start_tick
+        end_tick: t.end_tick
+        clip_offset_ticks: t.clip_offset_ticks
+        playback_rate: t.playback_rate
+        loop_mode: t.loop_mode
+        ease_in_ticks: t.ease_in_ticks
+        ease_out_ticks: t.ease_out_ticks
+        ease_in_curve: t.ease_in_curve
+        ease_out_curve: t.ease_out_curve
+        weight: t.weight
+        blend_mode: t.blend_mode
+        bone_mask: match t.bone_mask { .Some(m) => .Some(m.clone_mask()), .None => .None }
+        priority: t.priority
+        muted: t.muted
+        extract_root_motion: t.extract_root_motion
+    }
+}
+
+/// Evaluates the deterministic track blend envelope weight at timeline tick `t`.
+@deterministic
+pub fn AnimMixerTrack.effective_weight_at(tr: AnimMixerTrack, t: f64) -> f64 {
+    if tr.muted || tr.weight <= 0.0 { return 0.0 }
+    if t < tr.start_tick || t > tr.end_tick { return 0.0 }
+    let env = pe_math.f64_clamp(tr.weight, 0.0, 1.0)
+    if tr.ease_in_ticks > 1e-12 {
+        let u_in = (t - tr.start_tick) / tr.ease_in_ticks
+        if u_in < 1.0 {
+            env *= tr.ease_in_curve.eval(u_in)
+        }
+    }
+    if tr.ease_out_ticks > 1e-12 {
+        let rem = tr.end_tick - t
+        let u_out = rem / tr.ease_out_ticks
+        if u_out < 1.0 {
+            env *= tr.ease_out_curve.eval(u_out)
+        }
+    }
+    pe_math.f64_clamp(env, 0.0, 1.0)
+}
+
+/// Pure closed-form mapping from timeline tick `t` to `(local_clip_tick, completed_cycles)`.
+@deterministic
+pub fn AnimMixerTrack.map_time(tr: AnimMixerTrack, t: f64, clip_duration: f64) -> [f64; 2] {
+    let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
+    if clip_duration <= 1e-12 { return [0.0, 0.0] }
+    match tr.loop_mode {
+        .Once | .HoldLast => [pe_math.f64_clamp(raw, 0.0, clip_duration), 0.0]
+        .Loop => {
+            let cycles = std.f64.floor(raw / clip_duration)
+            let wrapped = raw - cycles * clip_duration
+            [pe_math.f64_clamp(wrapped, 0.0, clip_duration), cycles]
+        }
+        .PingPong => {
+            let period = clip_duration * 2.0
+            let cycles = std.f64.floor(raw / period)
+            let m = raw - cycles * period
+            let local = if m <= clip_duration { m } else { period - m }
+            [pe_math.f64_clamp(local, 0.0, clip_duration), cycles]
+        }
+    }
+}
+
+@deterministic
+priv fn AnimMixerTrack.bone_weight(tr: AnimMixerTrack, bone_idx: u64) -> f64 {
+    match tr.bone_mask {
+        .Some(m) => m.weight_for(bone_idx)
+        .None => 1.0
+    }
+}
+
+// ============================================================================
+// 4. Root-Motion Delta, MixedSkeletonPose & AnimMixerEvaluator
+// ============================================================================
+
+/// Extracted root motion for the evaluated pose (88 B — move-only, borrow by view).
+@derive(Eq, Show)
+pub struct RootMotionDelta {
+    pub delta_translation: pe_math.DVec3
+    pub delta_rotation: pe_math.DQuat
+    pub total_translation: pe_math.DVec3
+    pub valid: bool
+}
+
+@deterministic
+@inline
+pub fn RootMotionDelta.clone_rm(r: RootMotionDelta) -> RootMotionDelta {
+    RootMotionDelta {
+        delta_translation: r.delta_translation
+        delta_rotation: r.delta_rotation
+        total_translation: r.total_translation
+        valid: r.valid
+    }
+}
+
+@deterministic
+pub fn RootMotionDelta.zero() -> RootMotionDelta {
+    RootMotionDelta {
+        delta_translation: pe_math.DVec3.zero()
+        delta_rotation: pe_math.DQuat.identity()
+        total_translation: pe_math.DVec3.zero()
+        valid: false
+    }
+}
+
+/// Complete blended skeletal pose emitted by `AnimMixerEvaluator` at tick `t` (non-Copy).
+pub struct MixedSkeletonPose {
+    pub tick: f64
+    pub bones: Vec<AnimBoneTransform>
+    pub root_motion: RootMotionDelta
+    pub active_track_count: u32
+}
+
+@deterministic
+pub fn MixedSkeletonPose.clone_pose(p: MixedSkeletonPose) -> MixedSkeletonPose {
+    let bs = Vec.with_capacity<AnimBoneTransform>(p.bones.len())
+    for i in 0u64..p.bones.len() { bs.push(p.bones[i].clone_tr()) }
+    MixedSkeletonPose {
+        tick: p.tick
+        bones: move bs
+        root_motion: p.root_motion.clone_rm()
+        active_track_count: p.active_track_count
+    }
+}
+
+priv fn amix_push_u64_le(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 {
+        out.push(((v >> (k * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn amix_push_f64_le(mut out: Vec<u8>, v: f64) {
+    // Normalize -0.0 to +0.0 for canonical bit hashing.
+    let c = if v == 0.0 { 0.0 } else { v }
+    amix_push_u64_le(mut out, std.f64.to_bits(c))
+}
+
+/// Canonical 64-hex BLAKE3 digest of all bone transform IEEE-754 bits + root motion.
+/// Used to verify exact bit-identical arbitrary-frame scrubbing determinism.
+@deterministic
+pub fn MixedSkeletonPose.digest(p: MixedSkeletonPose) -> str {
+    let buf = Vec.with_capacity<u8>(p.bones.len() * 80u64 + 128u64)
+    amix_push_f64_le(mut buf, p.tick)
+    amix_push_u64_le(mut buf, p.bones.len())
+    for i in 0u64..p.bones.len() {
+        let b = p.bones[i]
+        amix_push_f64_le(mut buf, b.translation.x)
+        amix_push_f64_le(mut buf, b.translation.y)
+        amix_push_f64_le(mut buf, b.translation.z)
+        amix_push_f64_le(mut buf, b.rotation.x)
+        amix_push_f64_le(mut buf, b.rotation.y)
+        amix_push_f64_le(mut buf, b.rotation.z)
+        amix_push_f64_le(mut buf, b.rotation.w)
+        amix_push_f64_le(mut buf, b.scale.x)
+        amix_push_f64_le(mut buf, b.scale.y)
+        amix_push_f64_le(mut buf, b.scale.z)
+    }
+    amix_push_f64_le(mut buf, p.root_motion.delta_translation.x)
+    amix_push_f64_le(mut buf, p.root_motion.delta_translation.y)
+    amix_push_f64_le(mut buf, p.root_motion.delta_translation.z)
+    amix_push_f64_le(mut buf, p.root_motion.delta_rotation.x)
+    amix_push_f64_le(mut buf, p.root_motion.delta_rotation.y)
+    amix_push_f64_le(mut buf, p.root_motion.delta_rotation.z)
+    amix_push_f64_le(mut buf, p.root_motion.delta_rotation.w)
+    amix_push_f64_le(mut buf, p.root_motion.total_translation.x)
+    amix_push_f64_le(mut buf, p.root_motion.total_translation.y)
+    amix_push_f64_le(mut buf, p.root_motion.total_translation.z)
+    pe_codec.digest(buf.view_of())
+}
+
+/// Stateless, pure-deterministic Sequencer Anim Mixer evaluator.
+pub struct AnimMixerEvaluator {
+    pub bone_count: u64
+    pub root_bone_index: u64
+    pub zero_extracted_root_in_pose: bool
+    pub bind_pose: Vec<AnimBoneTransform>
+    pub clips: pe_codec.SortedMap<AnimClip>
+    pub tracks: Vec<AnimMixerTrack>
+}
+
+@deterministic
+pub fn AnimMixerEvaluator.new(bone_count: u64) -> AnimMixerEvaluator {
+    let bp = Vec.with_capacity<AnimBoneTransform>(bone_count)
+    for _ in 0u64..bone_count { bp.push(AnimBoneTransform.identity()) }
+    AnimMixerEvaluator {
+        bone_count
+        root_bone_index: 0u64
+        zero_extracted_root_in_pose: true
+        bind_pose: move bp
+        clips: pe_codec.SortedMap.new<AnimClip>()
+        tracks: Vec.new<AnimMixerTrack>()
+    }
+}
+
+@deterministic
+pub fn AnimMixerEvaluator.clone_evaluator(e: AnimMixerEvaluator) -> AnimMixerEvaluator {
+    let bp = Vec.with_capacity<AnimBoneTransform>(e.bind_pose.len())
+    for i in 0u64..e.bind_pose.len() { bp.push(e.bind_pose[i].clone_tr()) }
+    let cs = pe_codec.SortedMap.with_capacity<AnimClip>(e.clips.len())
+    for i in 0u64..e.clips.len() {
+        if e.clips.key_at(i) is .Some(k) && e.clips.val_at_view(i) is .Some(v) {
+            let _ = cs.insert(k.to_owned(), v.clone_clip())
+        }
+    }
+    let ts = Vec.with_capacity<AnimMixerTrack>(e.tracks.len())
+    for i in 0u64..e.tracks.len() { ts.push(e.tracks[i].clone_track()) }
+    AnimMixerEvaluator {
+        bone_count: e.bone_count
+        root_bone_index: e.root_bone_index
+        zero_extracted_root_in_pose: e.zero_extracted_root_in_pose
+        bind_pose: move bp
+        clips: move cs
+        tracks: move ts
+    }
+}
+
+@deterministic
+@inline
+pub fn AnimMixerEvaluator.is_dormant(e: AnimMixerEvaluator) -> bool {
+    e.tracks.is_empty()
+}
+
+@deterministic
+pub fn AnimMixerEvaluator.register_clip(mut e: AnimMixerEvaluator, move clip: AnimClip) {
+    let cid = clip.id.clone()
+    let _ = e.clips.insert(move cid, move clip)
+}
+
+@deterministic
+pub fn AnimMixerEvaluator.set_bind_pose(mut e: AnimMixerEvaluator, move pose: Vec<AnimBoneTransform>) {
+    e.bind_pose = move pose
+    if e.bind_pose.len() > e.bone_count {
+        e.bone_count = e.bind_pose.len()
+    }
+}
+
+/// Adds a track and maintains deterministic ascending `(priority, insertion)` order.
+@deterministic
+pub fn AnimMixerEvaluator.add_track(mut e: AnimMixerEvaluator, move track: AnimMixerTrack) {
+    e.tracks.push(move track)
+    let j = e.tracks.len() - 1u64
+    while j > 0u64 && e.tracks[j - 1u64].priority > e.tracks[j].priority {
+        let placeholder = AnimMixerTrack.new("", "", 0.0, 0.0, .Override)
+        let left = std.mem.replace(mut e.tracks[j - 1u64], move placeholder)
+        let right = std.mem.replace(mut e.tracks[j], move left)
+        e.tracks[j - 1u64] = move right
+        j -= 1u64
+    }
+}
+
+@deterministic
+priv fn AnimMixerEvaluator.bind_bone(e: AnimMixerEvaluator, b: u64) -> AnimBoneTransform {
+    if b < e.bind_pose.len() { e.bind_pose[b].clone_tr() } else { AnimBoneTransform.identity() }
+}
+
+/// Evaluates root displacement for one clip at `(local_tick, cycles)` relative to clip start (`0.0`).
+@deterministic
+priv fn amix_clip_cumulative_root(clip: AnimClip, local_t: f64, cycles: f64, loop_mode: AnimLoopMode) -> pe_math.DVec3 {
+    let r_idx = clip.root_bone_index
+    let r0 = clip.sample_bone(r_idx, 0.0).translation
+    let rt = clip.sample_bone(r_idx, local_t).translation
+    let local_disp = rt.sub(r0)
+    match loop_mode {
+        .Loop => {
+            let r_end = clip.sample_bone(r_idx, clip.duration_ticks).translation
+            let cycle_disp = r_end.sub(r0)
+            local_disp.add(cycle_disp.scale(cycles))
+        }
+        _ => local_disp
+    }
+}
+
+/// Evaluates all active tracks at deterministic tick `t` (with optional `prev_t` for step root-motion delta).
+/// Completely stateless wrt `t`: forward/backward arbitrary frame scrubbing is bit-identical!
+@deterministic
+pub fn AnimMixerEvaluator.evaluate_at_with_prev(
+    e: AnimMixerEvaluator,
+    t: f64,
+    prev_t_opt: Option<f64>,
+) -> MixedSkeletonPose {
+    // O(1) dormant short-circuit when no tracks exist
+    if e.tracks.is_empty() {
+        let out_bones = Vec.with_capacity<AnimBoneTransform>(e.bone_count)
+        for b in 0u64..e.bone_count {
+            out_bones.push(e.bind_bone(b))
+        }
+        return MixedSkeletonPose {
+            tick: t
+            bones: move out_bones
+            root_motion: RootMotionDelta.zero()
+            active_track_count: 0u32
+        }
+    }
+
+    // Precompute active track weights & mapped local clip ticks once per evaluation.
+    let tn = e.tracks.len()
+    let tr_env = Vec.with_capacity<f64>(tn)
+    let tr_local = Vec.with_capacity<f64>(tn)
+    let tr_cycles = Vec.with_capacity<f64>(tn)
+    let active_count: u32 = 0u32
+
+    for ti in 0u64..tn {
+        let tr = e.tracks[ti]
+        let ew = tr.effective_weight_at(t)
+        if ew > 1e-12 {
+            if e.clips.get_view(tr.clip_id) is .Some(clip) {
+                let mapped = tr.map_time(t, clip.duration_ticks)
+                tr_env.push(ew)
+                tr_local.push(mapped[0u64])
+                tr_cycles.push(mapped[1u64])
+                active_count += 1u32
+                continue
+            }
+        }
+        tr_env.push(0.0)
+        tr_local.push(0.0)
+        tr_cycles.push(0.0)
+    }
+
+    let out_bones = Vec.with_capacity<AnimBoneTransform>(e.bone_count)
+
+    // Evaluate each bone deterministically:
+    // Pass A: Override layers -> normalized hemisphere-aligned quaternion SLERP/NLERP + LERP
+    // Pass B: Additive layers -> local-space delta composition in priority order
+    for b in 0u64..e.bone_count {
+        let bind = e.bind_bone(b)
+        let ov_w_sum = 0.0
+        let ov_count: u32 = 0u32
+        let acc_pos = pe_math.DVec3.zero()
+        let acc_scale = pe_math.DVec3.zero()
+        let q_ref = pe_math.DQuat.identity()
+        let q_first = pe_math.DQuat.identity()
+        let q_second = pe_math.DQuat.identity()
+        let w_first = 0.0
+        let w_second = 0.0
+        let q_sum_x = 0.0
+        let q_sum_y = 0.0
+        let q_sum_z = 0.0
+        let q_sum_w = 0.0
+
+        for ti in 0u64..tn {
+            let ew = tr_env[ti]
+            if ew <= 1e-12 { continue }
+            let tr = e.tracks[ti]
+            if tr.blend_mode != .Override { continue }
+            let bw = ew * tr.bone_weight(b)
+            if bw <= 1e-12 { continue }
+            let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
+            let samp = clip.sample_bone(b, tr_local[ti])
+            let q = amix_quat_norm_safe(samp.rotation)
+
+            if ov_count == 0u32 {
+                q_ref = q
+                q_first = q
+                w_first = bw
+            } else if ov_count == 1u32 {
+                q_second = q
+                w_second = bw
+            }
+            // Hemisphere alignment against first contributing quaternion!
+            let aligned_q = if q.dot(q_ref) < 0.0 { dquat_neg(q) } else { q }
+            acc_pos = acc_pos.add(samp.translation.scale(bw))
+            acc_scale = acc_scale.add(samp.scale.scale(bw))
+            q_sum_x += aligned_q.x * bw
+            q_sum_y += aligned_q.y * bw
+            q_sum_z += aligned_q.z * bw
+            q_sum_w += aligned_q.w * bw
+            ov_w_sum += bw
+            ov_count += 1u32
+        }
+
+        let cur = if ov_count == 0u32 {
+            bind.clone_tr()
+        } else {
+            let norm_pos = acc_pos.scale(1.0 / ov_w_sum)
+            let norm_scale = acc_scale.scale(1.0 / ov_w_sum)
+            // Exact shortest-arc SLERP for 1-2 active override tracks; hemisphere-aligned normalized
+            // weighted NLERP for 3+ simultaneous override tracks.
+            let norm_rot = if ov_count == 1u32 {
+                q_first
+            } else if ov_count == 2u32 {
+                amix_slerp_shortest(q_first, q_second, w_second / (w_first + w_second))
+            } else {
+                amix_quat_norm_safe(pe_math.DQuat { x: q_sum_x, y: q_sum_y, z: q_sum_z, w: q_sum_w })
+            }
+            let override_pose = AnimBoneTransform {
+                translation: norm_pos
+                rotation: norm_rot
+                scale: norm_scale
+            }
+            // Smoothly blend partial override weight (< 1.0) against bind pose.
+            if ov_w_sum < 1.0 - 1e-12 {
+                AnimBoneTransform.lerp(bind, override_pose, ov_w_sum)
+            } else {
+                override_pose
+            }
+        }
+
+        // Pass B: Additive layers composed in deterministic priority order.
+        for ti in 0u64..tn {
+            let ew = tr_env[ti]
+            if ew <= 1e-12 { continue }
+            let tr = e.tracks[ti]
+            if tr.blend_mode != .Additive { continue }
+            let bw = ew * tr.bone_weight(b)
+            if bw <= 1e-12 { continue }
+            let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
+            let samp = clip.sample_bone(b, tr_local[ti])
+            let ref_b = clip.ref_bone(b)
+            let delta = AnimBoneTransform.delta_from(samp, ref_b)
+            cur = AnimBoneTransform.apply_additive(cur, delta, bw)
+        }
+
+        out_bones.push(move cur)
+    }
+
+    // Pass C: Deterministic root-motion extraction across tracks with `extract_root_motion == true`.
+    let rm_weight_sum = 0.0
+    let rm_total_pos = pe_math.DVec3.zero()
+    let rm_delta_pos = pe_math.DVec3.zero()
+    let rm_delta_rot_x = 0.0
+    let rm_delta_rot_y = 0.0
+    let rm_delta_rot_z = 0.0
+    let rm_delta_rot_w = 0.0
+    let rm_rot_ref = pe_math.DQuat.identity()
+    let rm_has_rot = false
+
+    for ti in 0u64..tn {
+        let ew = tr_env[ti]
+        if ew <= 1e-12 { continue }
+        let tr = e.tracks[ti]
+        if !tr.extract_root_motion { continue }
+        let bw = ew * tr.bone_weight(e.root_bone_index)
+        if bw <= 1e-12 { continue }
+        let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
+
+        let cum_now = amix_clip_cumulative_root(clip, tr_local[ti], tr_cycles[ti], tr.loop_mode)
+        rm_total_pos = rm_total_pos.add(cum_now.scale(bw))
+
+        let step_d = pe_math.DVec3.zero()
+        let step_q = pe_math.DQuat.identity()
+        if prev_t_opt is .Some(prev_t) {
+            let prev_clamped = pe_math.f64_clamp(prev_t, tr.start_tick, tr.end_tick)
+            let pm = tr.map_time(prev_clamped, clip.duration_ticks)
+            let cum_prev = amix_clip_cumulative_root(clip, pm[0u64], pm[1u64], tr.loop_mode)
+            step_d = cum_now.sub(cum_prev)
+            let q_prev = amix_quat_norm_safe(clip.sample_bone(clip.root_bone_index, pm[0u64]).rotation)
+            let q_now = amix_quat_norm_safe(clip.sample_bone(clip.root_bone_index, tr_local[ti]).rotation)
+            step_q = amix_quat_norm_safe(q_prev.conjugate().mul_quat(q_now))
+            if step_q.w < 0.0 { step_q = dquat_neg(step_q) }
+        }
+        rm_delta_pos = rm_delta_pos.add(step_d.scale(bw))
+        if !rm_has_rot {
+            rm_rot_ref = step_q
+            rm_has_rot = true
+        }
+        let al_q = if step_q.dot(rm_rot_ref) < 0.0 { dquat_neg(step_q) } else { step_q }
+        rm_delta_rot_x += al_q.x * bw
+        rm_delta_rot_y += al_q.y * bw
+        rm_delta_rot_z += al_q.z * bw
+        rm_delta_rot_w += al_q.w * bw
+        rm_weight_sum += bw
+    }
+
+    let root_motion = if rm_weight_sum > 1e-12 {
+        let inv = 1.0 / rm_weight_sum
+        let d_rot = amix_quat_norm_safe(pe_math.DQuat {
+            x: rm_delta_rot_x * inv
+            y: rm_delta_rot_y * inv
+            z: rm_delta_rot_z * inv
+            w: rm_delta_rot_w * inv
+        })
+        if e.zero_extracted_root_in_pose && e.root_bone_index < out_bones.len() {
+            let bind_r = e.bind_bone(e.root_bone_index)
+            out_bones[e.root_bone_index].translation = bind_r.translation
+        }
+        RootMotionDelta {
+            delta_translation: rm_delta_pos.scale(inv)
+            delta_rotation: d_rot
+            total_translation: rm_total_pos.scale(inv)
+            valid: true
+        }
+    } else {
+        RootMotionDelta.zero()
+    }
+
+    MixedSkeletonPose {
+        tick: t
+        bones: move out_bones
+        root_motion
+        active_track_count: active_count
+    }
+}
+
+/// Evaluates all active tracks at deterministic tick `t` (pure stateless scrub evaluation).
+@deterministic
+pub fn AnimMixerEvaluator.evaluate_at(e: AnimMixerEvaluator, t: f64) -> MixedSkeletonPose {
+    e.evaluate_at_with_prev(t, .None)
+}

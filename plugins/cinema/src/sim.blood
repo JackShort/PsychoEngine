@@ -8,6 +8,31 @@ namespace pe_cinema
 
 pub const PECN_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 78u8] // "PECN"
 pub const PECN_VERSION: u32 = 1u32
+pub const W15C_TRAILER_MAGIC: [u8; 4] = [87u8, 49u8, 53u8, 67u8] // "W15C"
+pub const W15C_TRAILER_VERSION: u32 = 1u32
+
+/// Opt-in Wave W15-2 live runtime container mounted behind `Option<std.Cow<W15CinemaRuntime>>`.
+/// Holds the Gameplay Cameras priority-blended stack, Sequencer multi-track Anim Mixer,
+/// and Live Deterministic Take Recorder. Strictly O(1) dormant (`.None`) when unused.
+pub struct W15CinemaRuntime {
+    pub camera_stack: GameplayCameraStack
+    pub anim_mixer: AnimMixerEvaluator
+    pub take_recorder: TakeRecorder
+}
+
+@deterministic
+pub fn W15CinemaRuntime.new(seed: u32, skeleton_bone_count: u64) -> W15CinemaRuntime {
+    W15CinemaRuntime {
+        camera_stack: GameplayCameraStack.new(seed)
+        anim_mixer: AnimMixerEvaluator.new(skeleton_bone_count)
+        take_recorder: TakeRecorder.dormant(seed)
+    }
+}
+
+@deterministic
+pub fn W15CinemaRuntime.is_dormant(r: W15CinemaRuntime) -> bool {
+    r.camera_stack.is_dormant() && r.anim_mixer.is_dormant() && !r.take_recorder.is_recording()
+}
 
 /// Activation configuration for live runtime cinema playback.
 @derive(Copy, Eq, Show)
@@ -47,6 +72,9 @@ pub struct CinemaSimState {
     pub sequence: Option<Sequence>
     pub last_pose: FramePoseSummary
     pub fired_events: Vec<FiredCueEvent>
+    /// Opt-in Wave W15-2 runtime (Gameplay Camera Stack, Anim Mixer, Take Recorder).
+    /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocs, 0 extra snapshot bytes.
+    pub w15: Option<std.Cow<W15CinemaRuntime>> = .None
 }
 
 pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
@@ -64,7 +92,50 @@ pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
         sequence: .None
         last_pose: FramePoseSummary.empty()
         fired_events: Vec.new<FiredCueEvent>()
+        w15: .None
     }
+}
+
+/// Ensures the opt-in Wave W15-2 runtime is allocated (no-op if already mounted).
+@deterministic
+pub fn CinemaSimState.ensure_w15_runtime(mut s: CinemaSimState, skeleton_bone_count: u64 = 0u64) {
+    if s.w15 is .None {
+        s.w15 = .Some(std.Cow.new(W15CinemaRuntime.new(s.seed, skeleton_bone_count)))
+    }
+}
+
+/// Returns whether the opt-in Wave W15-2 runtime is currently mounted.
+@deterministic
+@inline
+pub fn CinemaSimState.has_w15_runtime(s: CinemaSimState) -> bool {
+    s.w15 is .Some(_)
+}
+
+/// Detaches the opt-in Wave W15-2 runtime, returning to 0-alloc O(1) dormancy.
+@deterministic
+pub fn CinemaSimState.clear_w15_runtime(mut s: CinemaSimState) {
+    s.w15 = .None
+}
+
+/// Steps the mounted W15 GameplayCameraStack with a collision probe (O(1) dormant when unmounted).
+@deterministic
+pub fn CinemaSimState.step_w15_camera_with_probe<P: CameraCollisionProbe>(
+    mut s: CinemaSimState,
+    dt_sec: f64,
+    inp: GameplayCameraInput,
+    probe: P,
+) -> GameplayCameraPose {
+    if s.w15 is .None { return GameplayCameraPose.dormant() }
+    let out = GameplayCameraPose.dormant()
+    if std.mem.replace(mut s.w15, Option<std.Cow<W15CinemaRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        if !wc.view().camera_stack.is_dormant() {
+            let own = wc.edit()
+            out = own[0u64].camera_stack.step_with_probe<P>(dt_sec, inp, probe)
+        }
+        s.w15 = .Some(move wc)
+    }
+    out
 }
 
 /// Syncs `CinemaWorldAnchor` (`@world_coord`) from all current camera, keyframe, and light world positions.
@@ -326,6 +397,16 @@ pub fn CinemaSimState.shift_origin(mut s: CinemaSimState, delta: pe_math.Vec3) {
         }
         s.sequence = .Some(move seq)
     }
+    if s.w15 is .Some(_) {
+        if std.mem.replace(mut s.w15, Option<std.Cow<W15CinemaRuntime>>.None) is .Some(wc_in) {
+            let wc = move wc_in
+            if !wc.view().camera_stack.is_dormant() || wc.view().camera_stack.last_pose.active {
+                let own = wc.edit()
+                own[0u64].camera_stack.shift_frame(d64)
+            }
+            s.w15 = .Some(move wc)
+        }
+    }
     s.sync_anchor()
 }
 
@@ -389,6 +470,110 @@ priv fn take_str_bin(bs: [u8], mut off: u64) -> str fails { pe_plugin.PluginErro
     s
 }
 
+priv fn match_w15c_magic(bytes: [u8], off: u64) -> bool {
+    bytes.len() >= off + 4u64
+        && bytes[off] == W15C_TRAILER_MAGIC[0u64]
+        && bytes[off + 1u64] == W15C_TRAILER_MAGIC[1u64]
+        && bytes[off + 2u64] == W15C_TRAILER_MAGIC[2u64]
+        && bytes[off + 3u64] == W15C_TRAILER_MAGIC[3u64]
+}
+
+priv fn push_w15_trailer(mut out: Vec<u8>, rt: view W15CinemaRuntime) {
+    for i in 0u64..4u64 { out.push(W15C_TRAILER_MAGIC[i]) }
+    push_u32_le(mut out, W15C_TRAILER_VERSION)
+    // Camera stack core state & telemetry
+    push_u32_le(mut out, rt.camera_stack.shake.seed)
+    push_f64_le(mut out, rt.camera_stack.shake.time_sec)
+    push_f64_le(mut out, rt.camera_stack.shake.trauma)
+    push_u64_le(mut out, rt.camera_stack.next_push_order)
+    push_u64_le(mut out, rt.camera_stack.pruned_count)
+    push_u64_le(mut out, rt.camera_stack.step_count)
+    let lp = rt.camera_stack.last_pose
+    out.push(if lp.active { 1u8 } else { 0u8 })
+    push_f64_le(mut out, lp.eye.x); push_f64_le(mut out, lp.eye.y); push_f64_le(mut out, lp.eye.z)
+    push_f64_le(mut out, lp.target.x); push_f64_le(mut out, lp.target.y); push_f64_le(mut out, lp.target.z)
+    push_f64_le(mut out, lp.rotation.x); push_f64_le(mut out, lp.rotation.y); push_f64_le(mut out, lp.rotation.z); push_f64_le(mut out, lp.rotation.w)
+    push_f64_le(mut out, lp.fov_deg); push_f64_le(mut out, lp.focus_distance_m); push_f64_le(mut out, lp.aperture)
+    push_f64_le(mut out, lp.dof_blur_scale); push_f64_le(mut out, lp.near_clip_m); push_f64_le(mut out, lp.far_clip_m)
+    push_f64_le(mut out, lp.roll_rad); push_f64_le(mut out, lp.collision_pull_in); push_f64_le(mut out, lp.shake_intensity)
+    push_u32_le(mut out, lp.active_mode_count)
+    // Anim mixer bone count & root config
+    push_u64_le(mut out, rt.anim_mixer.bone_count)
+    push_u64_le(mut out, rt.anim_mixer.root_bone_index)
+    out.push(if rt.anim_mixer.zero_extracted_root_in_pose { 1u8 } else { 0u8 })
+    // Take recorder config & status
+    out.push(if rt.take_recorder.recording { 1u8 } else { 0u8 })
+    push_str_bin(mut out, rt.take_recorder.take_name)
+    push_u32_le(mut out, rt.take_recorder.fps[0u64])
+    push_u32_le(mut out, rt.take_recorder.fps[1u64])
+    push_u32_le(mut out, rt.take_recorder.seed)
+    push_u32_le(mut out, rt.take_recorder.start_tick)
+    push_u32_le(mut out, rt.take_recorder.last_tick)
+    push_u32_le(mut out, rt.take_recorder.recorded_ticks)
+    push_u64_le(mut out, rt.take_recorder.raw_samples_submitted)
+}
+
+priv fn take_w15_trailer(bytes: [u8], mut off: u64) -> W15CinemaRuntime fails { pe_plugin.PluginError } {
+    let ver = take_u32(bytes, mut off)?
+    if ver != W15C_TRAILER_VERSION {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported W15C trailer version" }
+    }
+    let sh_seed = take_u32(bytes, mut off)?
+    let sh_time = take_f64(bytes, mut off)?
+    let sh_trauma = take_f64(bytes, mut off)?
+    let next_push = take_u64(bytes, mut off)?
+    let pruned = take_u64(bytes, mut off)?
+    let step_count = take_u64(bytes, mut off)?
+    let lp_active = take_u8(bytes, mut off)? != 0u8
+    let ex = take_f64(bytes, mut off)?; let ey = take_f64(bytes, mut off)?; let ez = take_f64(bytes, mut off)?
+    let tx = take_f64(bytes, mut off)?; let ty = take_f64(bytes, mut off)?; let tz = take_f64(bytes, mut off)?
+    let rx = take_f64(bytes, mut off)?; let ry = take_f64(bytes, mut off)?; let rz = take_f64(bytes, mut off)?; let rw = take_f64(bytes, mut off)?
+    let fov = take_f64(bytes, mut off)?; let foc = take_f64(bytes, mut off)?; let apt = take_f64(bytes, mut off)?
+    let dof = take_f64(bytes, mut off)?; let near_c = take_f64(bytes, mut off)?; let far_c = take_f64(bytes, mut off)?
+    let roll = take_f64(bytes, mut off)?; let pull = take_f64(bytes, mut off)?; let sh_i = take_f64(bytes, mut off)?
+    let active_modes = take_u32(bytes, mut off)?
+    let bone_count = take_u64(bytes, mut off)?
+    let root_idx = take_u64(bytes, mut off)?
+    let zero_root = take_u8(bytes, mut off)? != 0u8
+    let rec_on = take_u8(bytes, mut off)? != 0u8
+    let take_name = take_str_bin(bytes, mut off)?
+    let fps0 = take_u32(bytes, mut off)?
+    let fps1 = take_u32(bytes, mut off)?
+    let rec_seed = take_u32(bytes, mut off)?
+    let rec_start = take_u32(bytes, mut off)?
+    let rec_last = take_u32(bytes, mut off)?
+    let rec_ticks = take_u32(bytes, mut off)?
+    let rec_raw = take_u64(bytes, mut off)?
+
+    let rt = W15CinemaRuntime.new(sh_seed, bone_count)
+    rt.camera_stack.shake.time_sec = sh_time
+    rt.camera_stack.shake.trauma = sh_trauma
+    rt.camera_stack.next_push_order = next_push
+    rt.camera_stack.pruned_count = pruned
+    rt.camera_stack.step_count = step_count
+    rt.camera_stack.last_pose = GameplayCameraPose {
+        active: lp_active
+        eye: pe_math.DVec3 { x: ex, y: ey, z: ez }
+        target: pe_math.DVec3 { x: tx, y: ty, z: tz }
+        rotation: pe_math.DQuat { x: rx, y: ry, z: rz, w: rw }
+        fov_deg: fov, focus_distance_m: foc, aperture: apt
+        dof_blur_scale: dof, near_clip_m: near_c, far_clip_m: far_c
+        roll_rad: roll, collision_pull_in: pull, shake_intensity: sh_i
+        active_mode_count: active_modes
+    }
+    rt.anim_mixer.root_bone_index = root_idx
+    rt.anim_mixer.zero_extracted_root_in_pose = zero_root
+    rt.take_recorder.recording = rec_on
+    rt.take_recorder.take_name = move take_name
+    rt.take_recorder.fps = [fps0, fps1]
+    rt.take_recorder.seed = rec_seed
+    rt.take_recorder.start_tick = rec_start
+    rt.take_recorder.last_tick = rec_last
+    rt.take_recorder.recorded_ticks = rec_ticks
+    rt.take_recorder.raw_samples_submitted = rec_raw
+    rt
+}
+
 impl pe_plugin.PluginState for CinemaSimState {
     fn snapshot(s: CinemaSimState) -> Vec<u8> {
         let out = Vec.with_capacity<u8>(256u64)
@@ -438,6 +623,11 @@ impl pe_plugin.PluginState for CinemaSimState {
             push_str_bin(mut out, s.fired_events[i].kind)
             push_u32_le(mut out, s.fired_events[i].frame)
             push_str_bin(mut out, s.fired_events[i].label)
+        }
+        // Opt-in W15C trailer omitted completely when `w15` is `.None`
+        // so baseline `PECN` v1 snapshots remain 100% byte-identical!
+        if s.w15 is .Some(w15_cow) {
+            push_w15_trailer(mut out, w15_cow.view())
         }
         out
     }
@@ -502,6 +692,12 @@ impl pe_plugin.PluginState for CinemaSimState {
             let lb = take_str_bin(bytes, mut off)?
             events.push(FiredCueEvent { kind: k, frame: fr, label: lb })
         }
+        let w15_opt: Option<std.Cow<W15CinemaRuntime>> = .None
+        if off < bytes.len() && match_w15c_magic(bytes, off) {
+            off += 4u64
+            let rt = take_w15_trailer(bytes, mut off)?
+            w15_opt = .Some(std.Cow.new(move rt))
+        }
         if off != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECN snapshot" }
         }
@@ -521,6 +717,7 @@ impl pe_plugin.PluginState for CinemaSimState {
         }
         s.sequence = move seq_opt
         s.fired_events = move events
+        s.w15 = move w15_opt
         s.sync_anchor()
     }
 }
@@ -584,6 +781,10 @@ impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
         next.last_fired_frame = prev.last_fired_frame
         if prev.sequence is .Some(seq) {
             next.sequence = .Some(seq.clone_seq())
+        }
+        next.w15 = match prev.w15 {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
         }
         next.sync_anchor()
     }

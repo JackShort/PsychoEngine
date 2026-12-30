@@ -1,0 +1,1739 @@
+/// UE5 Live Deterministic Take Recorder (`TakeRecorder`, `RecordedTake`, `TakePlayer`)
+/// inside `pe-cinema` — pure `@deterministic` `f64`, `caps: []`, zero `std.Unsafe`, zero FFI.
+///
+/// Features:
+/// - Tick-by-tick live recording of:
+///   1. Actor transform tracks (position / rotation / scale) with configurable deadband
+///      keyframe compression (skips unchanged/static frames + emits exact hold corners).
+///   2. Camera tracks (position, rotation, vertical FOV, focus distance, aperture).
+///   3. Event / trigger tracks (named gameplay markers, dialogue cues, VFX bursts).
+///   4. Skeletal pose & blendshape tracks (sparse per-bone & per-blendshape delta keyframes).
+/// - Strictly O(1) dormant: when `recording == false`, `record_tick` performs 0 work and 0 allocs.
+/// - `TakePlayer.seek(tick)`: exact `Linear` or `Cubic` (Catmull-Rom) + shortest-arc `DQuat`
+///   SLERP interpolation across sparse keyframes.
+/// - Lossless `TAKE1` binary codec (`encode_take_binary` / `decode_take_binary`) with trailing
+///   32-byte BLAKE3 integrity verification.
+/// - Direct `export_cinema_sequence` / `export_cinema_sequence_json` bridging into `pe-cinema`'s
+///   canonical `Sequence` / `Shot` / `Track` / `Marker` / `AudioCue` / `ActorOverride` schema!
+namespace pe_cinema
+
+pub const TAKE1_MAGIC: [u8; 5] = [84u8, 65u8, 75u8, 69u8, 49u8] // "TAKE1"
+pub const TAKE1_VERSION: u8 = 1u8
+
+// ============================================================================
+// 1. Compression Config, Interpolation Mode & Keyframe Structs (All Copy < 104 B)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TakeInterpolationMode {
+    Linear
+    Cubic
+}
+
+/// Configurable deadband thresholds for sparse delta-keyframe compression (64 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct TakeCompressionConfig {
+    pub position_eps_m: f64
+    pub rotation_eps_rad: f64
+    pub scale_eps: f64
+    pub fov_eps_deg: f64
+    pub optics_eps: f64
+    pub bone_pos_eps_m: f64
+    pub bone_rot_eps_rad: f64
+    pub blendshape_eps: f64
+}
+
+@deterministic
+pub fn TakeCompressionConfig.default() -> TakeCompressionConfig {
+    TakeCompressionConfig {
+        position_eps_m: 1e-4
+        rotation_eps_rad: 1e-4
+        scale_eps: 1e-4
+        fov_eps_deg: 1e-3
+        optics_eps: 1e-3
+        bone_pos_eps_m: 1e-4
+        bone_rot_eps_rad: 1e-4
+        blendshape_eps: 1e-4
+    }
+}
+
+/// Keyframe on an actor transform track (88 B — move-only, borrow by view).
+@derive(Eq, Show)
+pub struct ActorTransformKey {
+    pub tick: u32
+    pub position: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+@inline
+pub fn ActorTransformKey.clone_key(k: ActorTransformKey) -> ActorTransformKey {
+    ActorTransformKey { tick: k.tick, position: k.position, rotation: k.rotation, scale: k.scale }
+}
+
+/// Keyframe on a camera track (88 B — move-only, borrow by view).
+@derive(Eq, Show)
+pub struct CameraTrackKey {
+    pub tick: u32
+    pub position: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+}
+
+@deterministic
+@inline
+pub fn CameraTrackKey.clone_key(k: CameraTrackKey) -> CameraTrackKey {
+    CameraTrackKey {
+        tick: k.tick, position: k.position, rotation: k.rotation,
+        fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+    }
+}
+
+/// Sparse delta keyframe for a single moved bone (88 B — move-only, borrow by view).
+@derive(Eq, Show)
+pub struct SparseBoneKey {
+    pub bone_index: u32
+    pub translation: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+@inline
+pub fn SparseBoneKey.clone_key(k: SparseBoneKey) -> SparseBoneKey {
+    SparseBoneKey { bone_index: k.bone_index, translation: k.translation, rotation: k.rotation, scale: k.scale }
+}
+
+/// Sparse delta keyframe for a single changed blendshape channel (16 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct SparseBlendshapeKey {
+    pub shape_index: u32
+    pub weight: f64
+}
+
+/// Compression telemetry summary (32 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct TakeCompressionStats {
+    pub total_recorded_ticks: u64
+    pub raw_samples_submitted: u64
+    pub stored_keyframes: u64
+    pub compression_ratio: f64
+}
+
+// ============================================================================
+// 2. Recorded Take Tracks & Container
+// ============================================================================
+
+pub struct RecordedActorTrack {
+    pub actor_id: str
+    pub keyframes: Vec<ActorTransformKey>
+}
+
+@deterministic
+pub fn RecordedActorTrack.clone_track(t: RecordedActorTrack) -> RecordedActorTrack {
+    let ks = Vec.with_capacity<ActorTransformKey>(t.keyframes.len())
+    for i in 0u64..t.keyframes.len() { ks.push(t.keyframes[i].clone_key()) }
+    RecordedActorTrack { actor_id: t.actor_id.clone(), keyframes: move ks }
+}
+
+pub struct RecordedCameraTrack {
+    pub camera_id: str
+    pub keyframes: Vec<CameraTrackKey>
+}
+
+@deterministic
+pub fn RecordedCameraTrack.clone_track(t: RecordedCameraTrack) -> RecordedCameraTrack {
+    let ks = Vec.with_capacity<CameraTrackKey>(t.keyframes.len())
+    for i in 0u64..t.keyframes.len() { ks.push(t.keyframes[i].clone_key()) }
+    RecordedCameraTrack { camera_id: t.camera_id.clone(), keyframes: move ks }
+}
+
+pub struct RecordedTakeEvent {
+    pub tick: u32
+    pub category: str
+    pub name: str
+    pub payload_json: str
+}
+
+@deterministic
+pub fn RecordedTakeEvent.clone_event(e: RecordedTakeEvent) -> RecordedTakeEvent {
+    RecordedTakeEvent {
+        tick: e.tick
+        category: e.category.clone()
+        name: e.name.clone()
+        payload_json: e.payload_json.clone()
+    }
+}
+
+pub struct SparseSkeletonKey {
+    pub tick: u32
+    pub bone_deltas: Vec<SparseBoneKey>
+    pub blendshape_deltas: Vec<SparseBlendshapeKey>
+}
+
+@deterministic
+pub fn SparseSkeletonKey.clone_key(k: SparseSkeletonKey) -> SparseSkeletonKey {
+    let bd = Vec.with_capacity<SparseBoneKey>(k.bone_deltas.len())
+    for i in 0u64..k.bone_deltas.len() { bd.push(k.bone_deltas[i].clone_key()) }
+    let bs = Vec.with_capacity<SparseBlendshapeKey>(k.blendshape_deltas.len())
+    for i in 0u64..k.blendshape_deltas.len() { bs.push(k.blendshape_deltas[i]) }
+    SparseSkeletonKey { tick: k.tick, bone_deltas: move bd, blendshape_deltas: move bs }
+}
+
+pub struct RecordedSkeletonTrack {
+    pub actor_id: str
+    pub bone_count: u32
+    pub blendshape_names: Vec<str>
+    pub keyframes: Vec<SparseSkeletonKey>
+}
+
+@deterministic
+pub fn RecordedSkeletonTrack.clone_track(t: RecordedSkeletonTrack) -> RecordedSkeletonTrack {
+    let bns = Vec.with_capacity<str>(t.blendshape_names.len())
+    for i in 0u64..t.blendshape_names.len() { bns.push(t.blendshape_names[i].clone()) }
+    let ks = Vec.with_capacity<SparseSkeletonKey>(t.keyframes.len())
+    for i in 0u64..t.keyframes.len() { ks.push(t.keyframes[i].clone_key()) }
+    RecordedSkeletonTrack {
+        actor_id: t.actor_id.clone()
+        bone_count: t.bone_count
+        blendshape_names: move bns
+        keyframes: move ks
+    }
+}
+
+/// Complete compact, delta-keyframed deterministic recorded gameplay session.
+pub struct RecordedTake {
+    pub take_name: str
+    pub fps: [u32; 2]
+    pub start_tick: u32
+    pub end_tick: u32
+    pub total_recorded_ticks: u32
+    pub seed: u32
+    pub raw_samples_submitted: u64
+    pub actor_tracks: Vec<RecordedActorTrack>
+    pub camera_tracks: Vec<RecordedCameraTrack>
+    pub events: Vec<RecordedTakeEvent>
+    pub skeleton_tracks: Vec<RecordedSkeletonTrack>
+}
+
+@deterministic
+pub fn RecordedTake.empty(take_name: str, seed: u32) -> RecordedTake {
+    RecordedTake {
+        take_name: take_name.clone()
+        fps: [60u32, 1u32]
+        start_tick: 0u32
+        end_tick: 0u32
+        total_recorded_ticks: 0u32
+        seed
+        raw_samples_submitted: 0u64
+        actor_tracks: Vec.new<RecordedActorTrack>()
+        camera_tracks: Vec.new<RecordedCameraTrack>()
+        events: Vec.new<RecordedTakeEvent>()
+        skeleton_tracks: Vec.new<RecordedSkeletonTrack>()
+    }
+}
+
+@deterministic
+pub fn RecordedTake.clone_take(t: RecordedTake) -> RecordedTake {
+    let ats = Vec.with_capacity<RecordedActorTrack>(t.actor_tracks.len())
+    for i in 0u64..t.actor_tracks.len() { ats.push(t.actor_tracks[i].clone_track()) }
+    let cts = Vec.with_capacity<RecordedCameraTrack>(t.camera_tracks.len())
+    for i in 0u64..t.camera_tracks.len() { cts.push(t.camera_tracks[i].clone_track()) }
+    let evs = Vec.with_capacity<RecordedTakeEvent>(t.events.len())
+    for i in 0u64..t.events.len() { evs.push(t.events[i].clone_event()) }
+    let sks = Vec.with_capacity<RecordedSkeletonTrack>(t.skeleton_tracks.len())
+    for i in 0u64..t.skeleton_tracks.len() { sks.push(t.skeleton_tracks[i].clone_track()) }
+    RecordedTake {
+        take_name: t.take_name.clone()
+        fps: t.fps
+        start_tick: t.start_tick
+        end_tick: t.end_tick
+        total_recorded_ticks: t.total_recorded_ticks
+        seed: t.seed
+        raw_samples_submitted: t.raw_samples_submitted
+        actor_tracks: move ats
+        camera_tracks: move cts
+        events: move evs
+        skeleton_tracks: move sks
+    }
+}
+
+@deterministic
+pub fn RecordedTake.stored_keyframe_count(t: RecordedTake) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..t.actor_tracks.len() { count += t.actor_tracks[i].keyframes.len() }
+    for i in 0u64..t.camera_tracks.len() { count += t.camera_tracks[i].keyframes.len() }
+    for i in 0u64..t.skeleton_tracks.len() {
+        let sk = t.skeleton_tracks[i]
+        for ki in 0u64..sk.keyframes.len() {
+            count += sk.keyframes[ki].bone_deltas.len() + sk.keyframes[ki].blendshape_deltas.len()
+        }
+    }
+    count
+}
+
+@deterministic
+pub fn RecordedTake.compression_stats(t: RecordedTake) -> TakeCompressionStats {
+    let stored = t.stored_keyframe_count()
+    let ratio = if stored > 0u64 {
+        t.raw_samples_submitted.to_f64() / stored.to_f64()
+    } else {
+        1.0
+    }
+    TakeCompressionStats {
+        total_recorded_ticks: t.total_recorded_ticks.to_u64()
+        raw_samples_submitted: t.raw_samples_submitted
+        stored_keyframes: stored
+        compression_ratio: ratio
+    }
+}
+
+// ============================================================================
+// 3. Live Deterministic TakeRecorder (Strictly O(1) Dormant When Not Recording)
+// ============================================================================
+
+/// One actor sample submitted on a tick.
+pub struct TakeActorSample {
+    pub actor_id: str
+    pub position: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+/// One camera sample submitted on a tick.
+pub struct TakeCameraSample {
+    pub camera_id: str
+    pub position: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub fov_deg: f64
+    pub focus_distance_m: f64
+    pub aperture: f64
+}
+
+/// One skeletal pose + blendshape sample submitted on a tick.
+pub struct TakeSkeletonSample {
+    pub actor_id: str
+    pub bones: Vec<AnimBoneTransform>
+    pub blendshape_names: Vec<str>
+    pub blendshapes: Vec<f64>
+}
+
+/// Batched per-tick live capture frame fed to `TakeRecorder.record_tick`.
+pub struct TakeTickInput {
+    pub actors: Vec<TakeActorSample>
+    pub cameras: Vec<TakeCameraSample>
+    pub events: Vec<RecordedTakeEvent>
+    pub skeletons: Vec<TakeSkeletonSample>
+}
+
+@deterministic
+pub fn TakeTickInput.empty() -> TakeTickInput {
+    TakeTickInput {
+        actors: Vec.new<TakeActorSample>()
+        cameras: Vec.new<TakeCameraSample>()
+        events: Vec.new<RecordedTakeEvent>()
+        skeletons: Vec.new<TakeSkeletonSample>()
+    }
+}
+
+priv struct ActiveActorTrackBuf {
+    pub track: RecordedActorTrack
+    pub last_emitted: ActorTransformKey
+    pub last_seen: ActorTransformKey
+    pub had_skipped: bool
+}
+
+priv struct ActiveCameraTrackBuf {
+    pub track: RecordedCameraTrack
+    pub last_emitted: CameraTrackKey
+    pub last_seen: CameraTrackKey
+    pub had_skipped: bool
+}
+
+priv struct ActiveSkeletonTrackBuf {
+    pub track: RecordedSkeletonTrack
+    pub last_emitted_bones: Vec<AnimBoneTransform>
+    pub last_seen_bones: Vec<AnimBoneTransform>
+    pub last_emitted_bone_tick: Vec<u32>
+    pub last_seen_bone_tick: Vec<u32>
+    pub bone_skipped: Vec<bool>
+    pub last_emitted_shapes: Vec<f64>
+    pub last_seen_shapes: Vec<f64>
+    pub last_emitted_shape_tick: Vec<u32>
+    pub last_seen_shape_tick: Vec<u32>
+    pub shape_skipped: Vec<bool>
+}
+
+@deterministic
+priv fn trec_quat_norm(q: pe_math.DQuat) -> pe_math.DQuat {
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { return pe_math.DQuat.identity() }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+@deterministic
+priv fn trec_quat_diff_rad(a: pe_math.DQuat, b: pe_math.DQuat) -> f64 {
+    let dot = pe_math.f64_clamp(std.f64.abs(trec_quat_norm(a).dot(trec_quat_norm(b))), 0.0, 1.0)
+    2.0 * std.f64.acos(dot)
+}
+
+@deterministic
+priv fn trec_actor_exceeds_deadband(a: ActorTransformKey, b: ActorTransformKey, cfg: TakeCompressionConfig) -> bool {
+    if a.position.sub(b.position).length() > cfg.position_eps_m { return true }
+    if trec_quat_diff_rad(a.rotation, b.rotation) > cfg.rotation_eps_rad { return true }
+    if a.scale.sub(b.scale).length() > cfg.scale_eps { return true }
+    false
+}
+
+@deterministic
+priv fn trec_camera_exceeds_deadband(a: CameraTrackKey, b: CameraTrackKey, cfg: TakeCompressionConfig) -> bool {
+    if a.position.sub(b.position).length() > cfg.position_eps_m { return true }
+    if trec_quat_diff_rad(a.rotation, b.rotation) > cfg.rotation_eps_rad { return true }
+    if std.f64.abs(a.fov_deg - b.fov_deg) > cfg.fov_eps_deg { return true }
+    if std.f64.abs(a.focus_distance_m - b.focus_distance_m) > cfg.optics_eps { return true }
+    if std.f64.abs(a.aperture - b.aperture) > cfg.optics_eps { return true }
+    false
+}
+
+@deterministic
+priv fn trec_bone_exceeds_deadband(a: AnimBoneTransform, b: AnimBoneTransform, cfg: TakeCompressionConfig) -> bool {
+    if a.translation.sub(b.translation).length() > cfg.bone_pos_eps_m { return true }
+    if trec_quat_diff_rad(a.rotation, b.rotation) > cfg.bone_rot_eps_rad { return true }
+    if a.scale.sub(b.scale).length() > cfg.scale_eps { return true }
+    false
+}
+
+/// Live deterministic gameplay session recorder.
+/// Strictly O(1) dormant when `recording == false` (0 allocations, 0 work).
+pub struct TakeRecorder {
+    pub recording: bool
+    pub take_name: str
+    pub fps: [u32; 2]
+    pub seed: u32
+    pub start_tick: u32
+    pub last_tick: u32
+    pub recorded_ticks: u32
+    pub raw_samples_submitted: u64
+    pub config: TakeCompressionConfig
+    actor_bufs: Vec<ActiveActorTrackBuf>
+    camera_bufs: Vec<ActiveCameraTrackBuf>
+    events: Vec<RecordedTakeEvent>
+    skeleton_bufs: Vec<ActiveSkeletonTrackBuf>
+}
+
+@deterministic
+pub fn TakeRecorder.dormant(seed: u32) -> TakeRecorder {
+    TakeRecorder {
+        recording: false
+        take_name: ""
+        fps: [60u32, 1u32]
+        seed
+        start_tick: 0u32
+        last_tick: 0u32
+        recorded_ticks: 0u32
+        raw_samples_submitted: 0u64
+        config: TakeCompressionConfig.default()
+        actor_bufs: Vec.new<ActiveActorTrackBuf>()
+        camera_bufs: Vec.new<ActiveCameraTrackBuf>()
+        events: Vec.new<RecordedTakeEvent>()
+        skeleton_bufs: Vec.new<ActiveSkeletonTrackBuf>()
+    }
+}
+
+@deterministic
+pub fn TakeRecorder.clone_recorder(r: TakeRecorder) -> TakeRecorder {
+    let abs = Vec.with_capacity<ActiveActorTrackBuf>(r.actor_bufs.len())
+    for i in 0u64..r.actor_bufs.len() {
+        let a = r.actor_bufs[i]
+        abs.push(ActiveActorTrackBuf {
+            track: a.track.clone_track()
+            last_emitted: a.last_emitted.clone_key()
+            last_seen: a.last_seen.clone_key()
+            had_skipped: a.had_skipped
+        })
+    }
+    let cbs = Vec.with_capacity<ActiveCameraTrackBuf>(r.camera_bufs.len())
+    for i in 0u64..r.camera_bufs.len() {
+        let c = r.camera_bufs[i]
+        cbs.push(ActiveCameraTrackBuf {
+            track: c.track.clone_track()
+            last_emitted: c.last_emitted.clone_key()
+            last_seen: c.last_seen.clone_key()
+            had_skipped: c.had_skipped
+        })
+    }
+    let evs = Vec.with_capacity<RecordedTakeEvent>(r.events.len())
+    for i in 0u64..r.events.len() { evs.push(r.events[i].clone_event()) }
+    let sbs = Vec.with_capacity<ActiveSkeletonTrackBuf>(r.skeleton_bufs.len())
+    for i in 0u64..r.skeleton_bufs.len() {
+        let s = r.skeleton_bufs[i]
+        let leb = Vec.with_capacity<AnimBoneTransform>(s.last_emitted_bones.len())
+        for j in 0u64..s.last_emitted_bones.len() { leb.push(s.last_emitted_bones[j].clone_tr()) }
+        let lsb = Vec.with_capacity<AnimBoneTransform>(s.last_seen_bones.len())
+        for j in 0u64..s.last_seen_bones.len() { lsb.push(s.last_seen_bones[j].clone_tr()) }
+        let lebt = Vec.with_capacity<u32>(s.last_emitted_bone_tick.len())
+        for j in 0u64..s.last_emitted_bone_tick.len() { lebt.push(s.last_emitted_bone_tick[j]) }
+        let lsbt = Vec.with_capacity<u32>(s.last_seen_bone_tick.len())
+        for j in 0u64..s.last_seen_bone_tick.len() { lsbt.push(s.last_seen_bone_tick[j]) }
+        let bsk = Vec.with_capacity<bool>(s.bone_skipped.len())
+        for j in 0u64..s.bone_skipped.len() { bsk.push(s.bone_skipped[j]) }
+        let les = Vec.with_capacity<f64>(s.last_emitted_shapes.len())
+        for j in 0u64..s.last_emitted_shapes.len() { les.push(s.last_emitted_shapes[j]) }
+        let lss = Vec.with_capacity<f64>(s.last_seen_shapes.len())
+        for j in 0u64..s.last_seen_shapes.len() { lss.push(s.last_seen_shapes[j]) }
+        let lest = Vec.with_capacity<u32>(s.last_emitted_shape_tick.len())
+        for j in 0u64..s.last_emitted_shape_tick.len() { lest.push(s.last_emitted_shape_tick[j]) }
+        let lsst = Vec.with_capacity<u32>(s.last_seen_shape_tick.len())
+        for j in 0u64..s.last_seen_shape_tick.len() { lsst.push(s.last_seen_shape_tick[j]) }
+        let ssk = Vec.with_capacity<bool>(s.shape_skipped.len())
+        for j in 0u64..s.shape_skipped.len() { ssk.push(s.shape_skipped[j]) }
+        sbs.push(ActiveSkeletonTrackBuf {
+            track: s.track.clone_track()
+            last_emitted_bones: move leb
+            last_seen_bones: move lsb
+            last_emitted_bone_tick: move lebt
+            last_seen_bone_tick: move lsbt
+            bone_skipped: move bsk
+            last_emitted_shapes: move les
+            last_seen_shapes: move lss
+            last_emitted_shape_tick: move lest
+            last_seen_shape_tick: move lsst
+            shape_skipped: move ssk
+        })
+    }
+    TakeRecorder {
+        recording: r.recording
+        take_name: r.take_name.clone()
+        fps: r.fps
+        seed: r.seed
+        start_tick: r.start_tick
+        last_tick: r.last_tick
+        recorded_ticks: r.recorded_ticks
+        raw_samples_submitted: r.raw_samples_submitted
+        config: r.config
+        actor_bufs: move abs
+        camera_bufs: move cbs
+        events: move evs
+        skeleton_bufs: move sbs
+    }
+}
+
+@deterministic
+@inline
+pub fn TakeRecorder.is_recording(r: TakeRecorder) -> bool {
+    r.recording
+}
+
+/// Begins a new recording session (clears prior buffers and sets `recording = true`).
+@deterministic
+pub fn TakeRecorder.start(
+    mut r: TakeRecorder,
+    take_name: str,
+    start_tick: u32,
+    fps: [u32; 2],
+    config: TakeCompressionConfig,
+) {
+    r.recording = true
+    r.take_name = take_name.clone()
+    r.fps = if fps[0u64] == 0u32 || fps[1u64] == 0u32 { [60u32, 1u32] } else { fps }
+    r.start_tick = start_tick
+    r.last_tick = start_tick
+    r.recorded_ticks = 0u32
+    r.raw_samples_submitted = 0u64
+    r.config = config
+    r.actor_bufs.clear()
+    r.camera_bufs.clear()
+    r.events.clear()
+    r.skeleton_bufs.clear()
+}
+
+/// Records a single actor transform sample at `tick` (O(1) no-op if `!r.recording`).
+@deterministic
+pub fn TakeRecorder.record_actor(
+    mut r: TakeRecorder,
+    tick: u32,
+    actor_id: str,
+    position: pe_math.DVec3,
+    rotation: pe_math.DQuat,
+    scale: pe_math.DVec3,
+) {
+    if !r.recording { return }
+    r.raw_samples_submitted += 1u64
+    let key = ActorTransformKey { tick, position, rotation: trec_quat_norm(rotation), scale }
+
+    for i in 0u64..r.actor_bufs.len() {
+        if r.actor_bufs[i].track.actor_id == actor_id {
+            if trec_actor_exceeds_deadband(key, r.actor_bufs[i].last_emitted, r.config) {
+                if r.actor_bufs[i].had_skipped && r.actor_bufs[i].last_seen.tick > r.actor_bufs[i].last_emitted.tick && r.actor_bufs[i].last_seen.tick < tick {
+                    r.actor_bufs[i].track.keyframes.push(r.actor_bufs[i].last_seen.clone_key())
+                }
+                r.actor_bufs[i].track.keyframes.push(key.clone_key())
+                r.actor_bufs[i].last_emitted = key.clone_key()
+                r.actor_bufs[i].last_seen = move key
+                r.actor_bufs[i].had_skipped = false
+            } else {
+                r.actor_bufs[i].last_seen = move key
+                r.actor_bufs[i].had_skipped = true
+            }
+            return
+        }
+    }
+
+    let ks = Vec.with_capacity<ActorTransformKey>(16u64)
+    ks.push(key.clone_key())
+    r.actor_bufs.push(ActiveActorTrackBuf {
+        track: RecordedActorTrack { actor_id: actor_id.clone(), keyframes: move ks }
+        last_emitted: key.clone_key()
+        last_seen: move key
+        had_skipped: false
+    })
+}
+
+/// Records a single camera sample at `tick` (O(1) no-op if `!r.recording`).
+@deterministic
+pub fn TakeRecorder.record_camera(
+    mut r: TakeRecorder,
+    tick: u32,
+    camera_id: str,
+    position: pe_math.DVec3,
+    rotation: pe_math.DQuat,
+    fov_deg: f64,
+    focus_distance_m: f64,
+    aperture: f64,
+) {
+    if !r.recording { return }
+    r.raw_samples_submitted += 1u64
+    let key = CameraTrackKey {
+        tick
+        position
+        rotation: trec_quat_norm(rotation)
+        fov_deg
+        focus_distance_m
+        aperture
+    }
+
+    for i in 0u64..r.camera_bufs.len() {
+        if r.camera_bufs[i].track.camera_id == camera_id {
+            if trec_camera_exceeds_deadband(key, r.camera_bufs[i].last_emitted, r.config) {
+                if r.camera_bufs[i].had_skipped && r.camera_bufs[i].last_seen.tick > r.camera_bufs[i].last_emitted.tick && r.camera_bufs[i].last_seen.tick < tick {
+                    r.camera_bufs[i].track.keyframes.push(r.camera_bufs[i].last_seen.clone_key())
+                }
+                r.camera_bufs[i].track.keyframes.push(key.clone_key())
+                r.camera_bufs[i].last_emitted = key.clone_key()
+                r.camera_bufs[i].last_seen = move key
+                r.camera_bufs[i].had_skipped = false
+            } else {
+                r.camera_bufs[i].last_seen = move key
+                r.camera_bufs[i].had_skipped = true
+            }
+            return
+        }
+    }
+
+    let ks = Vec.with_capacity<CameraTrackKey>(16u64)
+    ks.push(key.clone_key())
+    r.camera_bufs.push(ActiveCameraTrackBuf {
+        track: RecordedCameraTrack { camera_id: camera_id.clone(), keyframes: move ks }
+        last_emitted: key.clone_key()
+        last_seen: move key
+        had_skipped: false
+    })
+}
+
+/// Records a named gameplay event/marker/dialogue/VFX cue at `tick` (O(1) no-op if `!r.recording`).
+@deterministic
+pub fn TakeRecorder.record_event(
+    mut r: TakeRecorder,
+    tick: u32,
+    category: str,
+    name: str,
+    payload_json: str,
+) {
+    if !r.recording { return }
+    r.events.push(RecordedTakeEvent {
+        tick
+        category: category.clone()
+        name: name.clone()
+        payload_json: payload_json.clone()
+    })
+}
+
+/// Records sparse skeletal bone pose + blendshape deltas at `tick` (O(1) no-op if `!r.recording`).
+@deterministic
+pub fn TakeRecorder.record_skeleton(
+    mut r: TakeRecorder,
+    tick: u32,
+    actor_id: str,
+    bones: [AnimBoneTransform],
+    blendshape_names: [str],
+    blendshapes: [f64],
+) {
+    if !r.recording { return }
+    r.raw_samples_submitted += bones.len() + blendshapes.len()
+
+    let found_idx: i64 = -1i64
+    for i in 0u64..r.skeleton_bufs.len() {
+        if r.skeleton_bufs[i].track.actor_id == actor_id {
+            found_idx = i.to_i64()
+            break
+        }
+    }
+
+    if found_idx < 0i64 {
+        // First observation of this skeleton: emit initial baseline keyframe.
+        let bn = Vec.with_capacity<str>(blendshape_names.len())
+        for i in 0u64..blendshape_names.len() { bn.push(blendshape_names[i].clone()) }
+        let bd = Vec.with_capacity<SparseBoneKey>(bones.len())
+        let leb = Vec.with_capacity<AnimBoneTransform>(bones.len())
+        let lsb = Vec.with_capacity<AnimBoneTransform>(bones.len())
+        let lebt = Vec.with_capacity<u32>(bones.len())
+        let lsbt = Vec.with_capacity<u32>(bones.len())
+        let bsk = Vec.with_capacity<bool>(bones.len())
+        for bi in 0u64..bones.len() {
+            let b = AnimBoneTransform.from_trs(bones[bi].translation, bones[bi].rotation, bones[bi].scale)
+            bd.push(SparseBoneKey { bone_index: bi.to_u32(), translation: b.translation, rotation: b.rotation, scale: b.scale })
+            leb.push(b.clone_tr()); lsb.push(move b); lebt.push(tick); lsbt.push(tick); bsk.push(false)
+        }
+        let bs = Vec.with_capacity<SparseBlendshapeKey>(blendshapes.len())
+        let les = Vec.with_capacity<f64>(blendshapes.len())
+        let lss = Vec.with_capacity<f64>(blendshapes.len())
+        let lest = Vec.with_capacity<u32>(blendshapes.len())
+        let lsst = Vec.with_capacity<u32>(blendshapes.len())
+        let ssk = Vec.with_capacity<bool>(blendshapes.len())
+        for si in 0u64..blendshapes.len() {
+            let w = blendshapes[si]
+            bs.push(SparseBlendshapeKey { shape_index: si.to_u32(), weight: w })
+            les.push(w); lss.push(w); lest.push(tick); lsst.push(tick); ssk.push(false)
+        }
+        let kfs = Vec.with_capacity<SparseSkeletonKey>(16u64)
+        kfs.push(SparseSkeletonKey { tick, bone_deltas: move bd, blendshape_deltas: move bs })
+        r.skeleton_bufs.push(ActiveSkeletonTrackBuf {
+            track: RecordedSkeletonTrack {
+                actor_id: actor_id.clone()
+                bone_count: bones.len().to_u32()
+                blendshape_names: move bn
+                keyframes: move kfs
+            }
+            last_emitted_bones: move leb
+            last_seen_bones: move lsb
+            last_emitted_bone_tick: move lebt
+            last_seen_bone_tick: move lsbt
+            bone_skipped: move bsk
+            last_emitted_shapes: move les
+            last_seen_shapes: move lss
+            last_emitted_shape_tick: move lest
+            last_seen_shape_tick: move lsst
+            shape_skipped: move ssk
+        })
+        return
+    }
+
+    let idx = found_idx.to_u64()
+    let cur_bones = Vec.new<SparseBoneKey>()
+    let cur_shapes = Vec.new<SparseBlendshapeKey>()
+    let corner_bones = Vec.new<SparseBoneKey>()
+    let corner_shapes = Vec.new<SparseBlendshapeKey>()
+    let corner_tick: u32 = 0u32
+    let has_corner = false
+
+    let bn_count = pe_math.f64_min(bones.len().to_f64(), r.skeleton_bufs[idx].last_emitted_bones.len().to_f64()).to_u64()
+    for bi in 0u64..bn_count {
+        let b = AnimBoneTransform.from_trs(bones[bi].translation, bones[bi].rotation, bones[bi].scale)
+        if trec_bone_exceeds_deadband(b, r.skeleton_bufs[idx].last_emitted_bones[bi], r.config) {
+            if r.skeleton_bufs[idx].bone_skipped[bi]
+                && r.skeleton_bufs[idx].last_seen_bone_tick[bi] > r.skeleton_bufs[idx].last_emitted_bone_tick[bi]
+                && r.skeleton_bufs[idx].last_seen_bone_tick[bi] < tick
+            {
+                let prev_b = r.skeleton_bufs[idx].last_seen_bones[bi]
+                corner_bones.push(SparseBoneKey {
+                    bone_index: bi.to_u32()
+                    translation: prev_b.translation
+                    rotation: prev_b.rotation
+                    scale: prev_b.scale
+                })
+                corner_tick = r.skeleton_bufs[idx].last_seen_bone_tick[bi]
+                has_corner = true
+            }
+            cur_bones.push(SparseBoneKey {
+                bone_index: bi.to_u32()
+                translation: b.translation
+                rotation: b.rotation
+                scale: b.scale
+            })
+            r.skeleton_bufs[idx].last_emitted_bones[bi] = b.clone_tr()
+            r.skeleton_bufs[idx].last_seen_bones[bi] = move b
+            r.skeleton_bufs[idx].last_emitted_bone_tick[bi] = tick
+            r.skeleton_bufs[idx].last_seen_bone_tick[bi] = tick
+            r.skeleton_bufs[idx].bone_skipped[bi] = false
+        } else {
+            r.skeleton_bufs[idx].last_seen_bones[bi] = move b
+            r.skeleton_bufs[idx].last_seen_bone_tick[bi] = tick
+            r.skeleton_bufs[idx].bone_skipped[bi] = true
+        }
+    }
+
+    let sh_count = pe_math.f64_min(blendshapes.len().to_f64(), r.skeleton_bufs[idx].last_emitted_shapes.len().to_f64()).to_u64()
+    for si in 0u64..sh_count {
+        let w = blendshapes[si]
+        if std.f64.abs(w - r.skeleton_bufs[idx].last_emitted_shapes[si]) > r.config.blendshape_eps {
+            if r.skeleton_bufs[idx].shape_skipped[si]
+                && r.skeleton_bufs[idx].last_seen_shape_tick[si] > r.skeleton_bufs[idx].last_emitted_shape_tick[si]
+                && r.skeleton_bufs[idx].last_seen_shape_tick[si] < tick
+            {
+                corner_shapes.push(SparseBlendshapeKey {
+                    shape_index: si.to_u32()
+                    weight: r.skeleton_bufs[idx].last_seen_shapes[si]
+                })
+                if !has_corner {
+                    corner_tick = r.skeleton_bufs[idx].last_seen_shape_tick[si]
+                    has_corner = true
+                }
+            }
+            cur_shapes.push(SparseBlendshapeKey { shape_index: si.to_u32(), weight: w })
+            r.skeleton_bufs[idx].last_emitted_shapes[si] = w
+            r.skeleton_bufs[idx].last_seen_shapes[si] = w
+            r.skeleton_bufs[idx].last_emitted_shape_tick[si] = tick
+            r.skeleton_bufs[idx].last_seen_shape_tick[si] = tick
+            r.skeleton_bufs[idx].shape_skipped[si] = false
+        } else {
+            r.skeleton_bufs[idx].last_seen_shapes[si] = w
+            r.skeleton_bufs[idx].last_seen_shape_tick[si] = tick
+            r.skeleton_bufs[idx].shape_skipped[si] = true
+        }
+    }
+
+    if has_corner && (!corner_bones.is_empty() || !corner_shapes.is_empty()) {
+        r.skeleton_bufs[idx].track.keyframes.push(SparseSkeletonKey {
+            tick: corner_tick
+            bone_deltas: move corner_bones
+            blendshape_deltas: move corner_shapes
+        })
+    }
+    if !cur_bones.is_empty() || !cur_shapes.is_empty() {
+        r.skeleton_bufs[idx].track.keyframes.push(SparseSkeletonKey {
+            tick
+            bone_deltas: move cur_bones
+            blendshape_deltas: move cur_shapes
+        })
+    }
+}
+
+/// Records one full deterministic gameplay tick (actors, cameras, events, skeletons).
+/// Strictly O(1) dormant: returns immediately with 0 allocs and 0 work when `!r.recording`!
+@deterministic
+pub fn TakeRecorder.record_tick(mut r: TakeRecorder, tick: u32, frame: TakeTickInput) {
+    if !r.recording { return }
+    if r.recorded_ticks == 0u32 {
+        r.start_tick = tick
+    }
+    if tick > r.last_tick {
+        r.last_tick = tick
+    }
+    r.recorded_ticks += 1u32
+
+    for i in 0u64..frame.actors.len() {
+        let a = frame.actors[i]
+        r.record_actor(tick, a.actor_id, a.position, a.rotation, a.scale)
+    }
+    for i in 0u64..frame.cameras.len() {
+        let c = frame.cameras[i]
+        r.record_camera(tick, c.camera_id, c.position, c.rotation, c.fov_deg, c.focus_distance_m, c.aperture)
+    }
+    for i in 0u64..frame.events.len() {
+        let e = frame.events[i]
+        r.record_event(tick, e.category, e.name, e.payload_json)
+    }
+    for i in 0u64..frame.skeletons.len() {
+        let sk = frame.skeletons[i]
+        r.record_skeleton(tick, sk.actor_id, sk.bones.view_of(), sk.blendshape_names.view_of(), sk.blendshapes.view_of())
+    }
+}
+
+/// Stops recording, returns to O(1) dormant state, and finalizes the `RecordedTake`.
+@deterministic
+pub fn TakeRecorder.stop(mut r: TakeRecorder) -> RecordedTake {
+    r.recording = false
+    let actors = Vec.with_capacity<RecordedActorTrack>(r.actor_bufs.len())
+    for i in 0u64..r.actor_bufs.len() {
+        actors.push(r.actor_bufs[i].track.clone_track())
+    }
+    let cameras = Vec.with_capacity<RecordedCameraTrack>(r.camera_bufs.len())
+    for i in 0u64..r.camera_bufs.len() {
+        cameras.push(r.camera_bufs[i].track.clone_track())
+    }
+    let evs = Vec.with_capacity<RecordedTakeEvent>(r.events.len())
+    for i in 0u64..r.events.len() {
+        evs.push(r.events[i].clone_event())
+    }
+    let skels = Vec.with_capacity<RecordedSkeletonTrack>(r.skeleton_bufs.len())
+    for i in 0u64..r.skeleton_bufs.len() {
+        skels.push(r.skeleton_bufs[i].track.clone_track())
+    }
+    let end_tick = if r.recorded_ticks > 0u32 { r.last_tick } else { r.start_tick }
+    let take = RecordedTake {
+        take_name: r.take_name.clone()
+        fps: r.fps
+        start_tick: r.start_tick
+        end_tick
+        total_recorded_ticks: r.recorded_ticks
+        seed: r.seed
+        raw_samples_submitted: r.raw_samples_submitted
+        actor_tracks: move actors
+        camera_tracks: move cameras
+        events: move evs
+        skeleton_tracks: move skels
+    }
+    r.actor_bufs.clear()
+    r.camera_bufs.clear()
+    r.events.clear()
+    r.skeleton_bufs.clear()
+    take
+}
+
+// ============================================================================
+// 4. TakePlayer (`seek(tick)` with Exact Linear / Cubic + SLERP Interpolation)
+// ============================================================================
+
+pub struct PlaybackSkeletonPose {
+    pub actor_id: str
+    pub bones: Vec<AnimBoneTransform>
+    pub blendshapes: Vec<f64>
+}
+
+pub struct TakePlaybackSample {
+    pub tick: f64
+    pub actors: Vec<TakeActorSample>
+    pub cameras: Vec<TakeCameraSample>
+    pub skeletons: Vec<PlaybackSkeletonPose>
+    pub events_at_tick: Vec<RecordedTakeEvent>
+}
+
+pub struct TakePlayer {
+    pub take: RecordedTake
+    pub interpolation: TakeInterpolationMode
+}
+
+@deterministic
+pub fn TakePlayer.new(move take: RecordedTake, interpolation: TakeInterpolationMode) -> TakePlayer {
+    TakePlayer { take: move take, interpolation }
+}
+
+/// Non-uniform Catmull-Rom cubic scalar interpolation over 4 samples `(t0,v0)..(t3,v3)`.
+@deterministic
+priv fn trec_cubic_f64(
+    t0: f64, v0: f64,
+    t1: f64, v1: f64,
+    t2: f64, v2: f64,
+    t3: f64, v3: f64,
+    t: f64,
+) -> f64 {
+    let dt12 = t2 - t1
+    if dt12 <= 1e-12 { return v1 }
+    let u = pe_math.f64_clamp((t - t1) / dt12, 0.0, 1.0)
+    let m1 = if t2 - t0 > 1e-12 { (v2 - v0) / (t2 - t0) } else { (v2 - v1) / dt12 }
+    let m2 = if t3 - t1 > 1e-12 { (v3 - v1) / (t3 - t1) } else { (v2 - v1) / dt12 }
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    h00 * v1 + h10 * (m1 * dt12) + h01 * v2 + h11 * (m2 * dt12)
+}
+
+@deterministic
+priv fn trec_cubic_dvec3(
+    t0: f64, p0: pe_math.DVec3,
+    t1: f64, p1: pe_math.DVec3,
+    t2: f64, p2: pe_math.DVec3,
+    t3: f64, p3: pe_math.DVec3,
+    t: f64,
+) -> pe_math.DVec3 {
+    pe_math.DVec3 {
+        x: trec_cubic_f64(t0, p0.x, t1, p1.x, t2, p2.x, t3, p3.x, t)
+        y: trec_cubic_f64(t0, p0.y, t1, p1.y, t2, p2.y, t3, p3.y, t)
+        z: trec_cubic_f64(t0, p0.z, t1, p1.z, t2, p2.z, t3, p3.z, t)
+    }
+}
+
+@deterministic
+priv fn trec_eval_actor_track(tr: RecordedActorTrack, tick: f64, mode: TakeInterpolationMode) -> TakeActorSample {
+    let n = tr.keyframes.len()
+    if n == 0u64 {
+        return TakeActorSample {
+            actor_id: tr.actor_id.clone()
+            position: pe_math.DVec3.zero()
+            rotation: pe_math.DQuat.identity()
+            scale: pe_math.DVec3.one()
+        }
+    }
+    if n == 1u64 || tick <= tr.keyframes[0u64].tick.to_f64() {
+        let k = tr.keyframes[0u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    if tick >= tr.keyframes[n - 1u64].tick.to_f64() {
+        let k = tr.keyframes[n - 1u64]
+        return TakeActorSample { actor_id: tr.actor_id.clone(), position: k.position, rotation: k.rotation, scale: k.scale }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.keyframes[mid].tick.to_f64() <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i2 = lo
+    let i1 = i2 - 1u64
+    let k1 = tr.keyframes[i1]
+    let k2 = tr.keyframes[i2]
+    let t1 = k1.tick.to_f64()
+    let t2 = k2.tick.to_f64()
+    let u = pe_math.f64_clamp((tick - t1) / pe_math.f64_max(t2 - t1, 1e-12), 0.0, 1.0)
+    let rot = dquat_slerp(k1.rotation, k2.rotation, u).normalize()
+    match mode {
+        .Linear => TakeActorSample {
+            actor_id: tr.actor_id.clone()
+            position: k1.position.lerp(k2.position, u)
+            rotation: rot
+            scale: k1.scale.lerp(k2.scale, u)
+        }
+        .Cubic => {
+            let i0 = if i1 > 0u64 { i1 - 1u64 } else { i1 }
+            let i3 = if i2 + 1u64 < n { i2 + 1u64 } else { i2 }
+            let k0 = tr.keyframes[i0]
+            let k3 = tr.keyframes[i3]
+            TakeActorSample {
+                actor_id: tr.actor_id.clone()
+                position: trec_cubic_dvec3(k0.tick.to_f64(), k0.position, t1, k1.position, t2, k2.position, k3.tick.to_f64(), k3.position, tick)
+                rotation: rot
+                scale: trec_cubic_dvec3(k0.tick.to_f64(), k0.scale, t1, k1.scale, t2, k2.scale, k3.tick.to_f64(), k3.scale, tick)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn trec_eval_camera_track(tr: RecordedCameraTrack, tick: f64, mode: TakeInterpolationMode) -> TakeCameraSample {
+    let n = tr.keyframes.len()
+    if n == 0u64 {
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone()
+            position: pe_math.DVec3.zero()
+            rotation: pe_math.DQuat.identity()
+            fov_deg: 60.0
+            focus_distance_m: 10.0
+            aperture: 4.0
+        }
+    }
+    if n == 1u64 || tick <= tr.keyframes[0u64].tick.to_f64() {
+        let k = tr.keyframes[0u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    if tick >= tr.keyframes[n - 1u64].tick.to_f64() {
+        let k = tr.keyframes[n - 1u64]
+        return TakeCameraSample {
+            camera_id: tr.camera_id.clone(), position: k.position, rotation: k.rotation,
+            fov_deg: k.fov_deg, focus_distance_m: k.focus_distance_m, aperture: k.aperture
+        }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.keyframes[mid].tick.to_f64() <= tick { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i2 = lo
+    let i1 = i2 - 1u64
+    let k1 = tr.keyframes[i1]
+    let k2 = tr.keyframes[i2]
+    let t1 = k1.tick.to_f64()
+    let t2 = k2.tick.to_f64()
+    let u = pe_math.f64_clamp((tick - t1) / pe_math.f64_max(t2 - t1, 1e-12), 0.0, 1.0)
+    let rot = dquat_slerp(k1.rotation, k2.rotation, u).normalize()
+    match mode {
+        .Linear => TakeCameraSample {
+            camera_id: tr.camera_id.clone()
+            position: k1.position.lerp(k2.position, u)
+            rotation: rot
+            fov_deg: k1.fov_deg + (k2.fov_deg - k1.fov_deg) * u
+            focus_distance_m: k1.focus_distance_m + (k2.focus_distance_m - k1.focus_distance_m) * u
+            aperture: k1.aperture + (k2.aperture - k1.aperture) * u
+        }
+        .Cubic => {
+            let i0 = if i1 > 0u64 { i1 - 1u64 } else { i1 }
+            let i3 = if i2 + 1u64 < n { i2 + 1u64 } else { i2 }
+            let k0 = tr.keyframes[i0]
+            let k3 = tr.keyframes[i3]
+            let t0 = k0.tick.to_f64()
+            let t3 = k3.tick.to_f64()
+            TakeCameraSample {
+                camera_id: tr.camera_id.clone()
+                position: trec_cubic_dvec3(t0, k0.position, t1, k1.position, t2, k2.position, t3, k3.position, tick)
+                rotation: rot
+                fov_deg: trec_cubic_f64(t0, k0.fov_deg, t1, k1.fov_deg, t2, k2.fov_deg, t3, k3.fov_deg, tick)
+                focus_distance_m: trec_cubic_f64(t0, k0.focus_distance_m, t1, k1.focus_distance_m, t2, k2.focus_distance_m, t3, k3.focus_distance_m, tick)
+                aperture: trec_cubic_f64(t0, k0.aperture, t1, k1.aperture, t2, k2.aperture, t3, k3.aperture, tick)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn trec_eval_skeleton_track(tr: RecordedSkeletonTrack, tick: f64) -> PlaybackSkeletonPose {
+    let b_count = tr.bone_count.to_u64()
+    let s_count = tr.blendshape_names.len()
+
+    let bones = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let prev_b_val = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let prev_b_t = Vec.with_capacity<f64>(b_count)
+    let has_prev_b = Vec.with_capacity<bool>(b_count)
+    let next_b_val = Vec.with_capacity<AnimBoneTransform>(b_count)
+    let next_b_t = Vec.with_capacity<f64>(b_count)
+    let has_next_b = Vec.with_capacity<bool>(b_count)
+    for _ in 0u64..b_count {
+        bones.push(AnimBoneTransform.identity())
+        prev_b_val.push(AnimBoneTransform.identity()); prev_b_t.push(0.0); has_prev_b.push(false)
+        next_b_val.push(AnimBoneTransform.identity()); next_b_t.push(0.0); has_next_b.push(false)
+    }
+
+    let shapes = Vec.with_capacity<f64>(s_count)
+    let prev_s_val = Vec.with_capacity<f64>(s_count)
+    let prev_s_t = Vec.with_capacity<f64>(s_count)
+    let has_prev_s = Vec.with_capacity<bool>(s_count)
+    let next_s_val = Vec.with_capacity<f64>(s_count)
+    let next_s_t = Vec.with_capacity<f64>(s_count)
+    let has_next_s = Vec.with_capacity<bool>(s_count)
+    for _ in 0u64..s_count {
+        shapes.push(0.0)
+        prev_s_val.push(0.0); prev_s_t.push(0.0); has_prev_s.push(false)
+        next_s_val.push(0.0); next_s_t.push(0.0); has_next_s.push(false)
+    }
+
+    for ki in 0u64..tr.keyframes.len() {
+        let kf = tr.keyframes[ki]
+        let kt = kf.tick.to_f64()
+        let is_le = kt <= tick
+        for di in 0u64..kf.bone_deltas.len() {
+            let bd = kf.bone_deltas[di]
+            let bi = bd.bone_index.to_u64()
+            if bi >= b_count { continue }
+            let val = AnimBoneTransform { translation: bd.translation, rotation: bd.rotation, scale: bd.scale }
+            if is_le {
+                prev_b_val[bi] = move val; prev_b_t[bi] = kt; has_prev_b[bi] = true
+            } else if !has_next_b[bi] {
+                next_b_val[bi] = move val; next_b_t[bi] = kt; has_next_b[bi] = true
+            }
+        }
+        for si in 0u64..kf.blendshape_deltas.len() {
+            let sd = kf.blendshape_deltas[si]
+            let idx = sd.shape_index.to_u64()
+            if idx >= s_count { continue }
+            if is_le {
+                prev_s_val[idx] = sd.weight; prev_s_t[idx] = kt; has_prev_s[idx] = true
+            } else if !has_next_s[idx] {
+                next_s_val[idx] = sd.weight; next_s_t[idx] = kt; has_next_s[idx] = true
+            }
+        }
+    }
+
+    for bi in 0u64..b_count {
+        if has_prev_b[bi] && has_next_b[bi] {
+            let span = next_b_t[bi] - prev_b_t[bi]
+            let u = if span > 1e-12 { pe_math.f64_clamp((tick - prev_b_t[bi]) / span, 0.0, 1.0) } else { 0.0 }
+            bones[bi] = AnimBoneTransform.lerp(prev_b_val[bi], next_b_val[bi], u)
+        } else if has_prev_b[bi] {
+            bones[bi] = prev_b_val[bi].clone_tr()
+        } else if has_next_b[bi] {
+            bones[bi] = next_b_val[bi].clone_tr()
+        }
+    }
+    for si in 0u64..s_count {
+        if has_prev_s[si] && has_next_s[si] {
+            let span = next_s_t[si] - prev_s_t[si]
+            let u = if span > 1e-12 { pe_math.f64_clamp((tick - prev_s_t[si]) / span, 0.0, 1.0) } else { 0.0 }
+            shapes[si] = prev_s_val[si] + (next_s_val[si] - prev_s_val[si]) * u
+        } else if has_prev_s[si] {
+            shapes[si] = prev_s_val[si]
+        } else if has_next_s[si] {
+            shapes[si] = next_s_val[si]
+        }
+    }
+
+    PlaybackSkeletonPose { actor_id: tr.actor_id.clone(), bones: move bones, blendshapes: move shapes }
+}
+
+/// Seeks the `RecordedTake` to any deterministic fractional tick `tick`.
+@deterministic
+pub fn TakePlayer.seek(p: TakePlayer, tick: f64) -> TakePlaybackSample {
+    let actors = Vec.with_capacity<TakeActorSample>(p.take.actor_tracks.len())
+    for i in 0u64..p.take.actor_tracks.len() {
+        actors.push(trec_eval_actor_track(p.take.actor_tracks[i], tick, p.interpolation))
+    }
+    let cameras = Vec.with_capacity<TakeCameraSample>(p.take.camera_tracks.len())
+    for i in 0u64..p.take.camera_tracks.len() {
+        cameras.push(trec_eval_camera_track(p.take.camera_tracks[i], tick, p.interpolation))
+    }
+    let skeletons = Vec.with_capacity<PlaybackSkeletonPose>(p.take.skeleton_tracks.len())
+    for i in 0u64..p.take.skeleton_tracks.len() {
+        skeletons.push(trec_eval_skeleton_track(p.take.skeleton_tracks[i], tick))
+    }
+    let evs = Vec.new<RecordedTakeEvent>()
+    let tick_i = std.f64.floor(tick).to_i64()
+    for i in 0u64..p.take.events.len() {
+        if p.take.events[i].tick.to_i64() == tick_i {
+            evs.push(p.take.events[i].clone_event())
+        }
+    }
+    TakePlaybackSample {
+        tick
+        actors: move actors
+        cameras: move cameras
+        skeletons: move skeletons
+        events_at_tick: move evs
+    }
+}
+
+/// Collects all events with `prev_tick < event.tick <= cur_tick`.
+@deterministic
+pub fn TakePlayer.events_in_range(p: TakePlayer, prev_tick: i64, cur_tick: i64) -> Vec<RecordedTakeEvent> {
+    let out = Vec.new<RecordedTakeEvent>()
+    for i in 0u64..p.take.events.len() {
+        let et = p.take.events[i].tick.to_i64()
+        if et > prev_tick && et <= cur_tick {
+            out.push(p.take.events[i].clone_event())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 5. Lossless `TAKE1` Binary Codec (`encode_take_binary` / `decode_take_binary`)
+// ============================================================================
+
+priv fn trec_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn trec_put_u64(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn trec_put_f64(mut out: Vec<u8>, v: f64) {
+    trec_put_u64(mut out, std.f64.to_bits(v))
+}
+
+priv fn trec_put_dvec3(mut out: Vec<u8>, v: pe_math.DVec3) {
+    trec_put_f64(mut out, v.x); trec_put_f64(mut out, v.y); trec_put_f64(mut out, v.z)
+}
+
+priv fn trec_put_dquat(mut out: Vec<u8>, q: pe_math.DQuat) {
+    trec_put_f64(mut out, q.x); trec_put_f64(mut out, q.y); trec_put_f64(mut out, q.z); trec_put_f64(mut out, q.w)
+}
+
+priv fn trec_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    trec_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn trec_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("TAKE1 truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn trec_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("TAKE1 truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn trec_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = trec_get_u32(bs, mut off)?.to_u64()
+    let hi = trec_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn trec_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    std.f64.from_bits(trec_get_u64(bs, mut off)?)
+}
+
+priv fn trec_get_dvec3(bs: [u8], mut off: u64) -> pe_math.DVec3 fails { CinemaError } {
+    let x = trec_get_f64(bs, mut off)?
+    let y = trec_get_f64(bs, mut off)?
+    let z = trec_get_f64(bs, mut off)?
+    pe_math.DVec3 { x, y, z }
+}
+
+priv fn trec_get_dquat(bs: [u8], mut off: u64) -> pe_math.DQuat fails { CinemaError } {
+    let x = trec_get_f64(bs, mut off)?
+    let y = trec_get_f64(bs, mut off)?
+    let z = trec_get_f64(bs, mut off)?
+    let w = trec_get_f64(bs, mut off)?
+    pe_math.DQuat { x, y, z, w }
+}
+
+priv fn trec_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    let len = trec_get_u32(bs, mut off)?.to_u64()
+    if len > 16_777_216u64 || off + len > bs.len() { fail cin_err("TAKE1 truncated str") }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+/// Encodes a `RecordedTake` into the canonical lossless `TAKE1` binary format with BLAKE3 trailer.
+@deterministic
+pub fn encode_take_binary(take: RecordedTake) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(512u64)
+    for i in 0u64..5u64 { out.push(TAKE1_MAGIC[i]) }
+    out.push(TAKE1_VERSION)
+    trec_put_str(mut out, take.take_name)
+    trec_put_u32(mut out, take.fps[0u64])
+    trec_put_u32(mut out, take.fps[1u64])
+    trec_put_u32(mut out, take.start_tick)
+    trec_put_u32(mut out, take.end_tick)
+    trec_put_u32(mut out, take.total_recorded_ticks)
+    trec_put_u32(mut out, take.seed)
+    trec_put_u64(mut out, take.raw_samples_submitted)
+
+    // 1. Actor transform tracks
+    trec_put_u32(mut out, take.actor_tracks.len().to_u32())
+    for i in 0u64..take.actor_tracks.len() {
+        let tr = take.actor_tracks[i]
+        trec_put_str(mut out, tr.actor_id)
+        trec_put_u32(mut out, tr.keyframes.len().to_u32())
+        for ki in 0u64..tr.keyframes.len() {
+            let k = tr.keyframes[ki]
+            trec_put_u32(mut out, k.tick)
+            trec_put_dvec3(mut out, k.position)
+            trec_put_dquat(mut out, k.rotation)
+            trec_put_dvec3(mut out, k.scale)
+        }
+    }
+
+    // 2. Camera tracks
+    trec_put_u32(mut out, take.camera_tracks.len().to_u32())
+    for i in 0u64..take.camera_tracks.len() {
+        let tr = take.camera_tracks[i]
+        trec_put_str(mut out, tr.camera_id)
+        trec_put_u32(mut out, tr.keyframes.len().to_u32())
+        for ki in 0u64..tr.keyframes.len() {
+            let k = tr.keyframes[ki]
+            trec_put_u32(mut out, k.tick)
+            trec_put_dvec3(mut out, k.position)
+            trec_put_dquat(mut out, k.rotation)
+            trec_put_f64(mut out, k.fov_deg)
+            trec_put_f64(mut out, k.focus_distance_m)
+            trec_put_f64(mut out, k.aperture)
+        }
+    }
+
+    // 3. Events
+    trec_put_u32(mut out, take.events.len().to_u32())
+    for i in 0u64..take.events.len() {
+        let ev = take.events[i]
+        trec_put_u32(mut out, ev.tick)
+        trec_put_str(mut out, ev.category)
+        trec_put_str(mut out, ev.name)
+        trec_put_str(mut out, ev.payload_json)
+    }
+
+    // 4. Sparse skeletal pose & blendshape tracks
+    trec_put_u32(mut out, take.skeleton_tracks.len().to_u32())
+    for i in 0u64..take.skeleton_tracks.len() {
+        let tr = take.skeleton_tracks[i]
+        trec_put_str(mut out, tr.actor_id)
+        trec_put_u32(mut out, tr.bone_count)
+        trec_put_u32(mut out, tr.blendshape_names.len().to_u32())
+        for ni in 0u64..tr.blendshape_names.len() { trec_put_str(mut out, tr.blendshape_names[ni]) }
+        trec_put_u32(mut out, tr.keyframes.len().to_u32())
+        for ki in 0u64..tr.keyframes.len() {
+            let kf = tr.keyframes[ki]
+            trec_put_u32(mut out, kf.tick)
+            trec_put_u32(mut out, kf.bone_deltas.len().to_u32())
+            for bi in 0u64..kf.bone_deltas.len() {
+                let b = kf.bone_deltas[bi]
+                trec_put_u32(mut out, b.bone_index)
+                trec_put_dvec3(mut out, b.translation)
+                trec_put_dquat(mut out, b.rotation)
+                trec_put_dvec3(mut out, b.scale)
+            }
+            trec_put_u32(mut out, kf.blendshape_deltas.len().to_u32())
+            for si in 0u64..kf.blendshape_deltas.len() {
+                let s = kf.blendshape_deltas[si]
+                trec_put_u32(mut out, s.shape_index)
+                trec_put_f64(mut out, s.weight)
+            }
+        }
+    }
+
+    // Trailing 64-byte ASCII BLAKE3 digest for end-to-end corruption detection.
+    let checksum = pe_codec.digest(out.view_of())
+    let cb: [u8] = checksum
+    for i in 0u64..cb.len() { out.push(cb[i]) }
+    out
+}
+
+/// Decodes and integrity-verifies a `TAKE1` binary buffer back into a lossless `RecordedTake`.
+@deterministic
+pub fn decode_take_binary(bytes: [u8]) -> RecordedTake fails { CinemaError } {
+    if bytes.len() < 70u64 {
+        fail cin_err("TAKE1 buffer too short")
+    }
+    for i in 0u64..5u64 {
+        if bytes[i] != TAKE1_MAGIC[i] {
+            fail cin_err("invalid TAKE1 magic")
+        }
+    }
+    let payload_len = bytes.len() - 64u64
+    let expected_hex = std.text.from_utf8_lossy(bytes[payload_len..bytes.len()])
+    let actual_hex = pe_codec.digest(bytes[0u64..payload_len])
+    if actual_hex != expected_hex {
+        fail cin_err("TAKE1 BLAKE3 integrity checksum mismatch")
+    }
+
+    let body = bytes[0u64..payload_len]
+    let off: u64 = 5u64
+    let ver = trec_get_u8(body, mut off)?
+    if ver != TAKE1_VERSION {
+        fail cin_err("unsupported TAKE1 version")
+    }
+    let take_name = trec_get_str(body, mut off)?
+    let fps0 = trec_get_u32(body, mut off)?
+    let fps1 = trec_get_u32(body, mut off)?
+    let start_tick = trec_get_u32(body, mut off)?
+    let end_tick = trec_get_u32(body, mut off)?
+    let total_recorded_ticks = trec_get_u32(body, mut off)?
+    let seed = trec_get_u32(body, mut off)?
+    let raw_samples_submitted = trec_get_u64(body, mut off)?
+
+    // 1. Actor transform tracks
+    let actor_count = trec_get_u32(body, mut off)?.to_u64()
+    let actor_tracks = Vec.with_capacity<RecordedActorTrack>(actor_count)
+    for _ in 0u64..actor_count {
+        let actor_id = trec_get_str(body, mut off)?
+        let kc = trec_get_u32(body, mut off)?.to_u64()
+        let kfs = Vec.with_capacity<ActorTransformKey>(kc)
+        for _ in 0u64..kc {
+            let tick = trec_get_u32(body, mut off)?
+            let position = trec_get_dvec3(body, mut off)?
+            let rotation = trec_get_dquat(body, mut off)?
+            let scale = trec_get_dvec3(body, mut off)?
+            kfs.push(ActorTransformKey { tick, position, rotation, scale })
+        }
+        actor_tracks.push(RecordedActorTrack { actor_id: move actor_id, keyframes: move kfs })
+    }
+
+    // 2. Camera tracks
+    let cam_count = trec_get_u32(body, mut off)?.to_u64()
+    let camera_tracks = Vec.with_capacity<RecordedCameraTrack>(cam_count)
+    for _ in 0u64..cam_count {
+        let camera_id = trec_get_str(body, mut off)?
+        let kc = trec_get_u32(body, mut off)?.to_u64()
+        let kfs = Vec.with_capacity<CameraTrackKey>(kc)
+        for _ in 0u64..kc {
+            let tick = trec_get_u32(body, mut off)?
+            let position = trec_get_dvec3(body, mut off)?
+            let rotation = trec_get_dquat(body, mut off)?
+            let fov_deg = trec_get_f64(body, mut off)?
+            let focus_distance_m = trec_get_f64(body, mut off)?
+            let aperture = trec_get_f64(body, mut off)?
+            kfs.push(CameraTrackKey { tick, position, rotation, fov_deg, focus_distance_m, aperture })
+        }
+        camera_tracks.push(RecordedCameraTrack { camera_id: move camera_id, keyframes: move kfs })
+    }
+
+    // 3. Events
+    let ev_count = trec_get_u32(body, mut off)?.to_u64()
+    let events = Vec.with_capacity<RecordedTakeEvent>(ev_count)
+    for _ in 0u64..ev_count {
+        let tick = trec_get_u32(body, mut off)?
+        let category = trec_get_str(body, mut off)?
+        let name = trec_get_str(body, mut off)?
+        let payload_json = trec_get_str(body, mut off)?
+        events.push(RecordedTakeEvent { tick, category: move category, name: move name, payload_json: move payload_json })
+    }
+
+    // 4. Skeleton tracks
+    let sk_count = trec_get_u32(body, mut off)?.to_u64()
+    let skeleton_tracks = Vec.with_capacity<RecordedSkeletonTrack>(sk_count)
+    for _ in 0u64..sk_count {
+        let actor_id = trec_get_str(body, mut off)?
+        let bone_count = trec_get_u32(body, mut off)?
+        let bnc = trec_get_u32(body, mut off)?.to_u64()
+        let bnames = Vec.with_capacity<str>(bnc)
+        for _ in 0u64..bnc { bnames.push(trec_get_str(body, mut off)?) }
+        let kc = trec_get_u32(body, mut off)?.to_u64()
+        let kfs = Vec.with_capacity<SparseSkeletonKey>(kc)
+        for _ in 0u64..kc {
+            let tick = trec_get_u32(body, mut off)?
+            let bdc = trec_get_u32(body, mut off)?.to_u64()
+            let bds = Vec.with_capacity<SparseBoneKey>(bdc)
+            for _ in 0u64..bdc {
+                let bone_index = trec_get_u32(body, mut off)?
+                let translation = trec_get_dvec3(body, mut off)?
+                let rotation = trec_get_dquat(body, mut off)?
+                let scale = trec_get_dvec3(body, mut off)?
+                bds.push(SparseBoneKey { bone_index, translation, rotation, scale })
+            }
+            let sdc = trec_get_u32(body, mut off)?.to_u64()
+            let sds = Vec.with_capacity<SparseBlendshapeKey>(sdc)
+            for _ in 0u64..sdc {
+                let shape_index = trec_get_u32(body, mut off)?
+                let weight = trec_get_f64(body, mut off)?
+                sds.push(SparseBlendshapeKey { shape_index, weight })
+            }
+            kfs.push(SparseSkeletonKey { tick, bone_deltas: move bds, blendshape_deltas: move sds })
+        }
+        skeleton_tracks.push(RecordedSkeletonTrack {
+            actor_id: move actor_id
+            bone_count
+            blendshape_names: move bnames
+            keyframes: move kfs
+        })
+    }
+
+    if off != body.len() {
+        fail cin_err("TAKE1 trailing bytes in payload")
+    }
+
+    RecordedTake {
+        take_name: move take_name
+        fps: [fps0, fps1]
+        start_tick
+        end_tick
+        total_recorded_ticks
+        seed
+        raw_samples_submitted
+        actor_tracks: move actor_tracks
+        camera_tracks: move camera_tracks
+        events: move events
+        skeleton_tracks: move skeleton_tracks
+    }
+}
+
+// ============================================================================
+// 6. Direct Bridge to `pe-cinema` `Sequence` & Canonical JSON Export
+// ============================================================================
+
+@deterministic
+priv fn trec_fov_to_focal_mm(fov_deg: f64, sensor_height_mm: f64) -> f64 {
+    let clamped = pe_math.f64_clamp(fov_deg, 4.0, 165.0)
+    let t = std.f64.tan(f64_to_radians(clamped) * 0.5)
+    if t <= 1e-6 { return 50.0 }
+    pe_math.f64_clamp(sensor_height_mm / (2.0 * t), 4.0, 800.0)
+}
+
+@deterministic
+priv fn trec_rel_frame(tick: u32, start_tick: u32, max_frame: u32) -> u32 {
+    let f = if tick >= start_tick { tick - start_tick } else { 0u32 }
+    if f > max_frame { max_frame } else { f }
+}
+
+@deterministic
+priv fn trec_keys_to_track(move keys: Vec<Key>, mode: CurveMode) -> Track {
+    if keys.len() == 1u64 {
+        return Track.Constant { value: keys[0u64].value }
+    }
+    Track.Animated { curve: Curve { interpolation: mode, keys: move keys, additive: Vec.new<AdditiveLayer>() } }
+}
+
+/// Converts a `RecordedTake` directly into a validated `pe_cinema.Sequence` with
+/// camera tracks (`eye`, `rotation`, `focalMm`, `focusMeters`, `aperture`),
+/// per-actor transform & skeletal/blendshape `ActorOverride` tracks, `markers`, and `cues`.
+@deterministic
+pub fn export_cinema_sequence(take: RecordedTake) -> Sequence {
+    let title = if take.take_name.is_empty() { "recorded_take" } else { take.take_name }
+    let seq = Sequence.new(title)
+    seq.fps = if take.fps[0u64] == 0u32 || take.fps[1u64] == 0u32 { [60u32, 1u32] } else { take.fps }
+    seq.sensor_mm = 36.0
+    seq.aspect = .Some([16u32, 9u32])
+    seq.start_tick = take.start_tick.to_f64()
+
+    let span = if take.end_tick > take.start_tick { take.end_tick - take.start_tick } else { 0u32 }
+    let end_frame = span + 1u32
+    let shot = Shot.new("take_shot_01", 0u32, end_frame)
+    shot.start_tick = .Some(take.start_tick.to_f64())
+
+    // 1. Primary camera track -> shot.tracks (`eye`, `rotation`, `focalMm`, `focusMeters`, `aperture`)
+    let sensor_height_mm = seq.sensor_mm * 9.0 / 16.0
+    if !take.camera_tracks.is_empty() && !take.camera_tracks[0u64].keyframes.is_empty() {
+        let cam = take.camera_tracks[0u64]
+        let eye_keys = Vec.with_capacity<Key>(cam.keyframes.len())
+        let rot_keys = Vec.with_capacity<Key>(cam.keyframes.len())
+        let foc_keys = Vec.with_capacity<Key>(cam.keyframes.len())
+        let dst_keys = Vec.with_capacity<Key>(cam.keyframes.len())
+        let apt_keys = Vec.with_capacity<Key>(cam.keyframes.len())
+        for ki in 0u64..cam.keyframes.len() {
+            let k = cam.keyframes[ki]
+            let fr = trec_rel_frame(k.tick, take.start_tick, end_frame)
+            let q = trec_quat_norm(k.rotation)
+            eye_keys.push(Key.simple(fr, .Vector { v: [k.position.x, k.position.y, k.position.z] }))
+            rot_keys.push(Key.simple(fr, .Rotation { v: [q.x, q.y, q.z, q.w] }))
+            foc_keys.push(Key.simple(fr, .Scalar { v: trec_fov_to_focal_mm(k.fov_deg, sensor_height_mm) }))
+            dst_keys.push(Key.simple(fr, .Scalar { v: pe_math.f64_max(k.focus_distance_m, 0.1) }))
+            apt_keys.push(Key.simple(fr, .Scalar { v: pe_math.f64_clamp(k.aperture, 0.7, 64.0) }))
+        }
+        let _ = shot.tracks.insert("eye", trec_keys_to_track(move eye_keys, .Cubic))
+        let _ = shot.tracks.insert("rotation", trec_keys_to_track(move rot_keys, .Linear))
+        let _ = shot.tracks.insert("focalMm", trec_keys_to_track(move foc_keys, .Linear))
+        let _ = shot.tracks.insert("focusMeters", trec_keys_to_track(move dst_keys, .Linear))
+        let _ = shot.tracks.insert("aperture", trec_keys_to_track(move apt_keys, .Linear))
+    } else {
+        // Fallback default eye & rotation so exported Sequence is always schema-valid.
+        let _ = shot.tracks.insert("eye", .Constant { value: .Vector { v: [0.0, 2.0, 6.0] } })
+        let _ = shot.tracks.insert("rotation", .Constant { value: .Rotation { v: [0.0, 0.0, 0.0, 1.0] } })
+    }
+
+    // 2. Actor transform tracks -> shot.actors[actor_id].tracks (`translation`, `rotation`, `scale`)
+    for ai in 0u64..take.actor_tracks.len() {
+        let atr = take.actor_tracks[ai]
+        if atr.keyframes.is_empty() { continue }
+        let t_keys = Vec.with_capacity<Key>(atr.keyframes.len())
+        let r_keys = Vec.with_capacity<Key>(atr.keyframes.len())
+        let s_keys = Vec.with_capacity<Key>(atr.keyframes.len())
+        for ki in 0u64..atr.keyframes.len() {
+            let k = atr.keyframes[ki]
+            let fr = trec_rel_frame(k.tick, take.start_tick, end_frame)
+            let q = trec_quat_norm(k.rotation)
+            t_keys.push(Key.simple(fr, .Vector { v: [k.position.x, k.position.y, k.position.z] }))
+            r_keys.push(Key.simple(fr, .Rotation { v: [q.x, q.y, q.z, q.w] }))
+            s_keys.push(Key.simple(fr, .Vector { v: [k.scale.x, k.scale.y, k.scale.z] }))
+        }
+        let tracks = pe_codec.SortedMap.new<Track>()
+        let _ = tracks.insert("translation", trec_keys_to_track(move t_keys, .Cubic))
+        let _ = tracks.insert("rotation", trec_keys_to_track(move r_keys, .Linear))
+        let _ = tracks.insert("scale", trec_keys_to_track(move s_keys, .Linear))
+        let _ = shot.actors.insert(atr.actor_id.clone(), ActorOverride {
+            pose: .None
+            clip: .None
+            tracks: move tracks
+        })
+    }
+
+    // 3. Skeletal pose & blendshape sparse tracks -> PoseTrack joints & morphs on shot.actors
+    for si in 0u64..take.skeleton_tracks.len() {
+        let strk = take.skeleton_tracks[si]
+        if strk.keyframes.is_empty() { continue }
+        let bc = strk.bone_count.to_u64()
+        let joints = Vec.new<PoseJoint>()
+        for bi in 0u64..bc {
+            let jt_keys = Vec.new<Key>()
+            let jr_keys = Vec.new<Key>()
+            let js_keys = Vec.new<Key>()
+            for ki in 0u64..strk.keyframes.len() {
+                let kf = strk.keyframes[ki]
+                let fr = trec_rel_frame(kf.tick, take.start_tick, end_frame)
+                for di in 0u64..kf.bone_deltas.len() {
+                    let bd = kf.bone_deltas[di]
+                    if bd.bone_index.to_u64() == bi {
+                        let q = trec_quat_norm(bd.rotation)
+                        jt_keys.push(Key.simple(fr, .Vector { v: [bd.translation.x, bd.translation.y, bd.translation.z] }))
+                        jr_keys.push(Key.simple(fr, .Rotation { v: [q.x, q.y, q.z, q.w] }))
+                        js_keys.push(Key.simple(fr, .Vector { v: [bd.scale.x, bd.scale.y, bd.scale.z] }))
+                    }
+                }
+            }
+            if !jt_keys.is_empty() && joints.len() < 128u64 {
+                joints.push(PoseJoint {
+                    node: "#${bi}"
+                    translation: .Some(trec_keys_to_track(move jt_keys, .Linear))
+                    rotation: .Some(trec_keys_to_track(move jr_keys, .Linear))
+                    scale: .Some(trec_keys_to_track(move js_keys, .Linear))
+                    weight: .None
+                    additive: false
+                    after_ik: true
+                })
+            }
+        }
+        let morphs = Vec.new<PoseMorph>()
+        for mi in 0u64..strk.blendshape_names.len() {
+            let mw_keys = Vec.new<Key>()
+            for ki in 0u64..strk.keyframes.len() {
+                let kf = strk.keyframes[ki]
+                let fr = trec_rel_frame(kf.tick, take.start_tick, end_frame)
+                for di in 0u64..kf.blendshape_deltas.len() {
+                    let sd = kf.blendshape_deltas[di]
+                    if sd.shape_index.to_u64() == mi {
+                        mw_keys.push(Key.simple(fr, .Scalar { v: sd.weight }))
+                    }
+                }
+            }
+            if !mw_keys.is_empty() && morphs.len() < 64u64 {
+                morphs.push(PoseMorph {
+                    node: "#0"
+                    target: strk.blendshape_names[mi].clone()
+                    weight: trec_keys_to_track(move mw_keys, .Linear)
+                    mix: .None
+                })
+            }
+        }
+        if !joints.is_empty() || !morphs.is_empty() {
+            let pt = PoseTrack {
+                part: "Visual"
+                inherit: true
+                layers: Vec.new<PoseLayer>()
+                joints: move joints
+                look: Vec.new<PoseLook>()
+                ik: Vec.new<PoseIk>()
+                morphs: move morphs
+            }
+            if shot.actors.remove(strk.actor_id) is .Some(existing) {
+                existing.pose = .Some(move pt)
+                let _ = shot.actors.insert(strk.actor_id.clone(), move existing)
+            } else {
+                let _ = shot.actors.insert(strk.actor_id.clone(), ActorOverride {
+                    pose: .Some(move pt)
+                    clip: .None
+                    tracks: pe_codec.SortedMap.new<Track>()
+                })
+            }
+        }
+    }
+
+    seq.shots.push(move shot)
+
+    // 4. Events -> Sequence markers & audio/dialogue cues
+    let max_event_frame = if end_frame > 0u32 { end_frame - 1u32 } else { 0u32 }
+    for ei in 0u64..take.events.len() {
+        let ev = take.events[ei]
+        let fr = trec_rel_frame(ev.tick, take.start_tick, max_event_frame)
+        if (ev.category == "dialogue" || ev.category == "audio" || ev.category == "cue") && pe_plugin.valid_id(ev.name) {
+            seq.cues.push(AudioCue {
+                frame: fr
+                offset_samples: .None
+                cue: ev.name.clone()
+                gain: 1.0
+                pitch: 1.0
+                bus: .Some(if ev.category == "dialogue" { "voice" } else { "sfx" })
+                at: .None
+                caption: if ev.payload_json.is_empty() || ev.payload_json == "{}" { .None } else { .Some(ev.payload_json.clone()) }
+            })
+        } else {
+            let lbl = if ev.category.is_empty() { ev.name.clone() } else { "${ev.category}:${ev.name}" }
+            seq.markers.push(Marker { frame: fr, label: move lbl })
+        }
+    }
+
+    seq
+}
+
+/// Exports a `RecordedTake` directly into canonical Cinema `Sequence` JSON string
+/// loadable via `Sequence.from_json(parse_json_str(...))`.
+pub fn export_cinema_sequence_json(take: RecordedTake) -> str {
+    jencode_canonical(export_cinema_sequence(take).to_json())
+}
