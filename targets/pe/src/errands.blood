@@ -3046,9 +3046,18 @@ fn execute_plugin_job_observed(
             return .Err(engine.EngineFault.new("session_closed", "Session is already closed"))
         }
         sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+        if op=="fab.import" {
+            // Receipt replay is still an actor-scoped request. A previous
+            // import cannot disclose its project metadata after revocation.
+            sess.require_grant(.Stage)?
+            let home=host_project_root(svc)
+            engine.fab_authorized(home,engine.fab_project_id(home)?,sess.actor)?
+        }
         let saves = edits && !dry
         if saves && !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
-        if saves && engine.extract_request_key(args) is .Ok(key) {
+        // An acquisition receipt must pass the same grant and consent
+        // checks as a new request, even after a session has changed.
+        if saves && op != "fab.acquire" && engine.extract_request_key(args) is .Ok(key) {
             if svc.store.check_receipt(svc.actor, op, key, engine.request_hash(payload))? is .Some(prev) {
                 return .Ok(prev)
             }
@@ -3086,13 +3095,27 @@ fn execute_plugin_job_observed(
     ctx.actor = svc.actor.clone()
     ctx.model_reader = svc.plugins.model_reader
     ctx.terrain_reader = svc.plugins.terrain_reader
-    let before = svc.store.author_snapshot(mut ctx, op, args)?
+    // Catalog inspection has no project inputs, even for a large active scene.
+    let fab_read = fab_catalog_op(op)
+    let before: Option<engine.Project> = if fab_read { .None } else { svc.store.author_snapshot(mut ctx, op, args)? }
     if prepare_fluid {
         let _ = ctx.plugin_configs.insert("fluid.prepare", "yes")
     }
     if op == "network.listen" {
         if listener_secret.is_empty() { return .Err(engine.EngineFault.new("missing_host", "network.listen requires a live host")) }
         let _ = ctx.plugin_configs.insert("network.listenerSecret", listener_secret.clone())
+    }
+    if op=="fab.sources" || op=="fab.contents" || op=="fab.import" {
+        let .Some(session)=sess_opt else {
+            return .Err(engine.EngineFault.new("session_required","Fab sources belong to an active project session"))
+        }
+        if !bundle.filter.has(IDX_IMPORTERS) || session.actor!=ctx.actor {
+            return .Err(engine.EngineFault.new("invalid_request","Invalid Fab importer context"))
+        }
+        session.require_grant(if op=="fab.import" { .Stage } else { .Read })?
+        if before is .None { before=.Some(svc.store.read_revision(at)?) }
+        let .Some(project)=before else { return .Err(engine.EngineFault.new("not_found","Missing Fab project")) }
+        engine.fab_cache_prepare(mut ctx,root,project.game.id,op,args)?
     }
     let transient_blobs = pe_codec.SortedMap.new<Vec<u8>>()
     let rev_text_cache: Option<str> = .None
@@ -3143,9 +3166,15 @@ fn execute_plugin_job_observed(
                     let trial = svc.ui_trial_project(at,input)?
                     let cooked = engine.cook_project_interface_pui_disk(trial,root,std.sys.Env.var("ENGINE_HOME"),false)?
                     pe_plugin.Answer.Text {text:svc.play_ui_trial(at,trial,source,move cooked,args)?}
-                } else if ask is .Script { library,source,.. } && library=="fab.catalog" && source==op && fab_catalog_op(op) {
-                    if sess_opt is .None { return .Err(engine.EngineFault.new("session_required", "Fab catalog access needs an active project session.")) }
-                    pe_plugin.Answer.Text {text:fab_catalog_read(op,args)?}
+                } else if ask is .Script { library, source, input } && library == "fab.catalog" {
+                    if !fab_read || !bundle.filter.has(IDX_IMPORTERS) || source != op || input != "{}" {
+                        return .Err(engine.EngineFault.new("invalid_request", "Invalid Fab catalog request"))
+                    }
+                    let .Some(session) = sess_opt else {
+                        return .Err(engine.EngineFault.new("session_required", "Fab catalog reads require an active session"))
+                    }
+                    session.require_grant(.Read)?
+                    pe_plugin.Answer.Text { text: fab_catalog_read(op, args)? }
                 } else if ask is .Script { library,source,input } && library=="fab.audio" && op=="fab.import" {
                     let request = engine.parse_json_obj(input)?
                     let id = engine.j_req_str(request,"id")?
@@ -3153,7 +3182,7 @@ fn execute_plugin_job_observed(
                     let .Some(settings) = request.get_view("settings") else {
                         return .Err(engine.EngineFault.new("invalid_request","missing recording settings"))
                     }
-                    let .Bytes { bytes:raw } = engine.Errands.run(root,.Stored {digest:source.clone(),format:"raw"}) else {
+                    let .Ok(.Some(raw)) = (try ctx.stored(source,"raw")) else {
                         return .Err(engine.EngineFault.new("not_found","missing stored Fab recording"))
                     }
                     if pe_codec.digest(raw.view_of())!=source { return .Err(engine.EngineFault.new("digest_mismatch","recording differs from the source")) }
@@ -3165,6 +3194,23 @@ fn execute_plugin_job_observed(
                     result.push("digest",cli_text(digest))
                     result.push("settings",recording.settings)
                     pe_plugin.Answer.Text {text:std.json.encode<std.json.Value>(result.finish())}
+                } else if ask is .Script { library, source, input } && library == "fab.access" {
+                    if !bundle.filter.has(IDX_IMPORTERS) || source != op || !input.is_empty() ||
+                        (op != "fab.policy" && op != "fab.files" && op != "fab.acquire") {
+                        return .Err(engine.EngineFault.new("invalid_request", "Invalid Fab access request"))
+                    }
+                    let .Some(session) = sess_opt else {
+                        return .Err(engine.EngineFault.new("session_required", "Fab access requires an active session"))
+                    }
+                    if op == "fab.policy" {
+                        session.require_grant(.Read)?
+                        pe_plugin.Answer.Text { text: fab_policy_status(root, session.actor) }
+                    } else {
+                        // Only the native host supplies the original arguments.
+                        // Nothing below edits a revision or rewrites publisher text.
+                        session.require_grant(.Acquire)?
+                        return fab_access(mut svc, session, root, op, args, payload)
+                    }
                 } else if ask is .Script { library, source, input } && library == "cinema.gpu_render" {
                     // Each submission verifies its previously completed work, even
                     // a fresh delivery of an already rendered master.
@@ -3236,6 +3282,9 @@ fn execute_plugin_job_observed(
             .Err(e) => return .Err(engine.plugin_error_to_fault(e))
         }
 
+        // This read has no kept products or edits. In particular, publisher
+        // text resembling a local preview path must survive without rewriting.
+        if fab_read { return .Ok(out) }
         if engine.persist_plugin_config(mut ctx, before, op, args)? is .Some(details) { out = details }
         // Persist kept files to `.engine/blobs/` AND materialize previews/exports (`.engine/previews/`, `dist/`, `.engine/films/`).
         if !dry && (!ctx.kept.is_empty() || op.starts_with("film.")) {

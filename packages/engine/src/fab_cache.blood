@@ -1,0 +1,293 @@
+/// Originals under .engine/fab belong to the private project, outside
+/// both the revision tree and the general blob store. A fresh authorization
+/// is required for the current actor and location on every request.
+namespace engine
+
+priv const FAB_RECORD_BYTES: u64 = 65536u64
+priv const FAB_CATALOG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn vault_fault() -> EngineFault {
+    EngineFault.new("invalid_data", "Fab cache entry has invalid source metadata")
+}
+priv fn vault_io() -> EngineFault {
+    EngineFault.new("io_error", "Cannot access the project's private Fab cache")
+}
+priv fn vault_conflict() -> EngineFault {
+    EngineFault.new("digest_mismatch", "The same content is registered to a different Fab source")
+}
+priv fn vault_digest(s: str) -> bool { is_hex_64(s) && ascii_lower(s)==s }
+
+/// Resolve the project once. A dangling symlink or a link to another
+/// directory within the same project is unsafe at any level.
+priv fn vault_directory(root: str, relative: str, create: bool)
+    -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    let clean=sanitize_rel_path(relative)?
+    if (clean!=".engine" && !clean.starts_with(".engine/")) || clean!=relative || clean.contains(":") {
+        return .Err(EngineFault.new("invalid_request", "Expected a private engine directory"))
+    }
+    let at=fab_location(root)?
+    for leaf in clean.split("/") {
+        at=resolve_project_path(at,leaf)?
+        let info=std.sys.Fs.lstat(at) catch {
+            e => {
+                if !(e.kind is .NotFound) { return .Err(vault_io()) }
+                if !create { return .Ok(.None) }
+                std.sys.Fs.create_dir_mode(at,448u32) catch {
+                    made => { if !(made.kind is .Exists) { return .Err(vault_io()) } }
+                }
+                std.sys.Fs.lstat(at) catch { _ => return .Err(vault_io()) }
+            }
+        }
+        if !(info.kind is .Dir) {
+            return .Err(EngineFault.new("invalid_request", "A Fab cache directory is a link or a non-directory"))
+        }
+    }
+    .Ok(.Some(move at))
+}
+
+pub fn fab_private_dir(root: str, relative: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let .Some(dir)=vault_directory(root,relative,true)? else { return .Err(vault_io()) }
+    .Ok(move dir)
+}
+
+/// None means genuinely absent. A corrupt, linked or oversized item
+/// cannot be mistaken for an empty slot during publication.
+priv fn vault_stat(file: str, limit: u64) -> Result<Option<u64>,EngineFault> needs { std.sys.Fs } {
+    let stat=std.sys.Fs.lstat(file) catch {
+        e => {
+            if e.kind is .NotFound { return .Ok(.None) }
+            return .Err(vault_io())
+        }
+    }
+    if !(stat.kind is .File) || stat.nlink>1u64 {
+        return .Err(EngineFault.new("invalid_request", "Fab cache entries must be regular files without links"))
+    }
+    if stat.len>limit { return .Err(EngineFault.new("file_too_large", "Private Fab file exceeds its byte budget")) }
+    .Ok(.Some(stat.len))
+}
+
+priv fn vault_read(file: str, limit: u64) -> Result<Vec<u8>,EngineFault> needs { std.sys.Fs } {
+    let .Some(size)=vault_stat(file,limit)? else {
+        return .Err(EngineFault.new("not_found", "Private Fab source is missing"))
+    }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(file,size) catch { _ => return .Err(vault_io()) }
+    if data.len()!=size { return .Err(EngineFault.new("digest_mismatch", "Fab cache entry changed size")) }
+    .Ok(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn vault_write(file: str, bytes: [u8]) -> Result<(),EngineFault> needs { std.sys.Fs } {
+    // An exclusive sibling has mode 0600 from its first byte. Never open a
+    // deterministic temporary path, even for a small receipt.
+    let staged=std.sys.AtomicFile.create(file,384u32) catch { _ => return .Err(vault_io()) }
+    if (try std.sys.AtomicFile.write_all(staged,bytes)).is_err() {
+        std.sys.AtomicFile.abort(move staged)
+        return .Err(vault_io())
+    }
+    std.sys.AtomicFile.commit_durable(move staged,.Stable) catch { _ => return .Err(vault_io()) }
+    .Ok(())
+}
+
+priv fn vault_uid(uid: str) -> bool {
+    if uid.len()!=36u64 { return false }
+    let raw: [u8]=uid
+    for i in 0u64..36u64 {
+        let c=raw[i]
+        if i==8u64 || i==13u64 || i==18u64 || i==23u64 {
+            if c!=45u8 { return false }
+        } else if !(c>=48u8 && c<=57u8 || c>=65u8 && c<=70u8 || c>=97u8 && c<=102u8) { return false }
+    }
+    true
+}
+
+/// Validate the complete record on acquisition and reuse. Only listing
+/// fields enter provenance. Never persist a transport response, signed
+/// download URL, local project location or consent record.
+priv fn vault_metadata(record: std.json.Value, hash: str) -> Result<u64,EngineFault> {
+    let .Object {keys,values}=record else { return .Err(vault_fault()) }
+    if keys.len()>18u64 { return .Err(vault_fault()) }
+    for i in 0u64..keys.len() {
+        for j in 0u64..i { if keys[i]==keys[j] { return .Err(vault_fault()) } }
+        let valid=match keys[i] {
+            "provider"|"uid"|"url"|"seller"|"title"|"format"|"license"|"licenseUrl"|"file"|"digest"|"sha256" =>
+                if values[i] is .Str {value} { !value.trim().is_empty() && value.len()<=2048u64 && !has_control_char(value) } else { false }
+            "sellerId"|"licenseId"|"published" => match values[i] {
+                .Null | .Number { .. } => true
+                .Str {value} => value.len()<=512u64 && !has_control_char(value)
+                _ => false
+            }
+            "isAiForbidden"|"isAiGenerated" => values[i] is .Null || values[i] is .Bool { .. }
+            "free" => values[i] is .Bool { .. }
+            "bytes" => values[i].as_u64() is .Some(_)
+            _ => false
+        }
+        if !valid { return .Err(vault_fault()) }
+    }
+    let uid=j_opt_str(record,"uid") ?? ""
+    let url=j_opt_str(record,"url") ?? ""
+    let license=j_opt_str(record,"licenseUrl") ?? ""
+    let format=j_opt_str(record,"format") ?? ""
+    let file=j_opt_str(record,"file") ?? ""
+    if !vault_digest(hash) || !vault_digest(j_opt_str(record,"sha256") ?? "")
+        || (j_opt_str(record,"digest") ?? "")!=hash || (j_opt_str(record,"provider") ?? "")!="Fab"
+        || !j_opt_bool(record,"free",false) || !vault_uid(uid) || !pe_codec.safe_archive_name(file)
+        || !url.starts_with("https://www.fab.com/") || !url.ends_with("/listings/${uid}")
+        || url.contains("?") || url.contains("#") || url.contains("\\") || url.contains("..")
+        || j_opt_str(record,"title") is .None || j_opt_str(record,"seller") is .None || j_opt_str(record,"license") is .None {
+        return .Err(vault_fault())
+    }
+    if license!=FAB_EULA_URL && license!="https://creativecommons.org/licenses/by/4.0/"
+        && license!="https://creativecommons.org/publicdomain/zero/1.0/" { return .Err(vault_fault()) }
+    if format!="texture-set" && format!="gltf" && format!="glb" && format!="fbx" && format!="obj" && format!="additional-files" {
+        return .Err(vault_fault())
+    }
+    let size=j_opt_u64(record,"bytes",0u64)?
+    if size==0u64 || size>FAB_MAX_BYTES { return .Err(vault_fault()) }
+    .Ok(size)
+}
+
+priv fn vault_identity(record: std.json.Value) -> Result<str,EngineFault> {
+    let text=std.json.encode<std.json.Value>(record)
+    if text.len()>FAB_RECORD_BYTES { return .Err(vault_fault()) }
+    let canonical=pe_codec.canonicalize_json(text) catch { _ => return .Err(vault_fault()) }
+    .Ok(move canonical)
+}
+
+priv fn vault_record(dir: str, hash: str) -> Result<std.json.Value,EngineFault> needs { std.sys.Fs } {
+    let bytes=vault_read("${dir}/source.json",FAB_RECORD_BYTES)?
+    let record=std.json.Value.parse_bytes(bytes.view_of()) catch { _ => return .Err(vault_fault()) }
+    let size=vault_metadata(record,hash)?
+    if vault_stat("${dir}/source",FAB_MAX_BYTES)? != .Some(size) {
+        return .Err(EngineFault.new("digest_mismatch","Fab source length does not match the receipt"))
+    }
+    // Rust records have source and source.json. New writes also pin the
+    // complete canonical grant to detect later metadata drift.
+    let seal="${dir}/source.blake3"
+    if vault_stat(seal,64u64)? is .Some(_) {
+        let pin=vault_read(seal,64u64)?
+        let expected=pe_codec.digest_str(vault_identity(record)?)
+        let check: [u8]=expected
+        if !std.bytes.eq(pin.view_of(),check) { return .Err(vault_conflict()) }
+    }
+    .Ok(move record)
+}
+
+priv fn vault_original(dir: str, hash: str, bytes: u64, sha: str)
+    -> Result<Vec<u8>,EngineFault> needs { std.sys.Fs } {
+    if bytes>FAB_TRANSFER_BYTES {
+        return .Err(EngineFault.new("file_too_large","Fab originals above 384 MiB need a streaming importer"))
+    }
+    let raw=vault_read("${dir}/source",bytes)?
+    if raw.len()!=bytes || pe_codec.digest(raw.view_of())!=hash || pe_codec.sha256(raw.view_of())!=sha {
+        return .Err(EngineFault.new("digest_mismatch","Fab source differs from its acquisition receipt"))
+    }
+    .Ok(move raw)
+}
+
+/// The per-digest writer protects the source and its terms as one unit.
+/// Publish the receipt last, after checking any bytes left by a previous
+/// interrupted attempt. Never silently replace conflicting data.
+pub fn fab_cache_store(root: str, project_id: str, actor: str, record: std.json.Value, bytes: [u8])
+    -> Result<std.json.Value,EngineFault> needs { std.sys.Fs } {
+    fab_authorized(root,project_id,actor)?
+    if bytes.is_empty() || bytes.len()>FAB_TRANSFER_BYTES {
+        return .Err(EngineFault.new("file_too_large","Fab source is empty or exceeds 384 MiB"))
+    }
+    let .Some(expected)=record.get_view("bytes") else { return .Err(vault_fault()) }
+    if expected.as_u64()!=.Some(bytes.len()) {
+        return .Err(EngineFault.new("digest_mismatch","Fab download does not match the reported size"))
+    }
+    let hash=pe_codec.digest(bytes)
+    let sha=pe_codec.sha256(bytes)
+    let meta=record.clone()
+    if record.get_view("digest") is .Some(_) && (j_opt_str(record,"digest") ?? "")!=hash { return .Err(vault_conflict()) }
+    if record.get_view("sha256") is .Some(_) && (j_opt_str(record,"sha256") ?? "")!=sha { return .Err(vault_conflict()) }
+    set_member(mut meta,"digest",text_value(hash))
+    set_member(mut meta,"sha256",text_value(sha))
+    let size=vault_metadata(meta,hash)?
+    let canonical=vault_identity(meta)?
+    let encoded: [u8]=canonical
+    let seal_text=pe_codec.digest_str(canonical)
+    let pin: [u8]=seal_text
+    let dir=fab_private_dir(root,".engine/fab/${hash}")?
+    let lock=std.sys.Fs.open("${dir}/publish.lock",.ReadWriteCreateNoFollow) catch { _ => return .Err(vault_io()) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let info=std.sys.Fs.stat_fd(lock) catch { _ => return .Err(vault_io()) }
+    if !(info.kind is .File) || info.nlink>1u64 { return .Err(vault_io()) }
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) catch {
+        _ => return .Err(EngineFault.new("project_in_use","Another writer is publishing this Fab original"))
+    }
+    defer { let _=try std.sys.Fs.lock(lock,.Unlock) }
+    let original="${dir}/source"
+    let receipt="${dir}/source.json"
+    let seal="${dir}/source.blake3"
+    let published=vault_stat(receipt,FAB_RECORD_BYTES)? is .Some(_)
+    if published {
+        let prior=vault_record(dir,hash)?
+        if vault_identity(prior)? != canonical { return .Err(vault_conflict()) }
+    }
+    let pinned=vault_stat(seal,64u64)? is .Some(_)
+    if pinned {
+        let previous=vault_read(seal,64u64)?
+        if !std.bytes.eq(previous.view_of(),pin) { return .Err(vault_conflict()) }
+    }
+    if vault_stat(original,FAB_MAX_BYTES)? is .Some(_) {
+        let _=vault_original(dir,hash,size,sha)?
+    } else {
+        vault_write(original,bytes)?
+    }
+    if !pinned { vault_write(seal,pin)? }
+    if !published { vault_write(receipt,encoded)? }
+    .Ok(move meta)
+}
+
+priv fn vault_list(root: str) -> Result<str,EngineFault> needs { std.sys.Fs } {
+    let .Some(dir)=vault_directory(root,".engine/fab",false)? else { return .Ok("[]") }
+    let entries=std.sys.Fs.list(dir) catch { _ => return .Err(vault_io()) }
+    if entries.len()>65536u64 { return .Err(EngineFault.new("too_many_files","Fab catalogue exceeds the entry budget")) }
+    let out=std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for entry in entries {
+        if !vault_digest(entry.name) { continue }
+        let .Some(slot)=vault_directory(root,".engine/fab/${entry.name}",false)? else { continue }
+        if vault_stat("${slot}/source.json",FAB_RECORD_BYTES)? is .None { continue }
+        let text=vault_identity(vault_record(slot,entry.name)?)?
+        if out.len()+text.len()+2u64>FAB_CATALOG_BYTES {
+            return .Err(EngineFault.new("file_too_large","Fab catalogue exceeds the metadata budget"))
+        }
+        if out.len()>1u64 { out.push_byte(44u8) }
+        out.push_str(text)
+    }
+    out.push_byte(93u8)
+    .Ok(out.into_str_lossy())
+}
+
+pub fn fab_cache_load(root: str, project_id: str, actor: str, hash: str)
+    -> Result<(std.json.Value,Vec<u8>),EngineFault> needs { std.sys.Fs } {
+    fab_authorized(root,project_id,actor)?
+    if !vault_digest(hash) { return .Err(EngineFault.new("invalid_request","Expected a full lowercase Fab source digest")) }
+    let .Some(slot)=vault_directory(root,".engine/fab/${hash}",false)? else {
+        return .Err(EngineFault.new("not_found","No private Fab source with that digest"))
+    }
+    let meta=vault_record(slot,hash)?
+    let size=j_opt_u64(meta,"bytes",0u64)?
+    let bytes=vault_original(slot,hash,size,j_req_str(meta,"sha256")?)?
+    .Ok((move meta,move bytes))
+}
+
+/// Bind the answers for the duration of this one command. The host supplies
+/// exactly one verified original and its public provenance. A project cannot
+/// substitute a text file or a generic raw asset for the private cache.
+pub fn fab_cache_prepare(mut ctx: pe_plugin.AuthorCtx, root: str, project_id: str, op: str, args: std.json.Value)
+    -> Result<(),EngineFault> needs { std.sys.Fs } {
+    if op=="fab.sources" {
+        fab_authorized(root,project_id,ctx.actor)?
+        ctx.answer(.Script {library:"fab.vault",source:"",input:""},.Text {text:vault_list(root)?})
+        return .Ok(())
+    }
+    let hash=j_req_str(args,"digest")?
+    let (meta,bytes)=fab_cache_load(root,project_id,ctx.actor,hash)?
+    let text=vault_identity(meta)?
+    ctx.answer(.Script {library:"fab.vault",source:hash.clone(),input:""},.Text {text})
+    ctx.answer(.Stored {digest:hash.clone(),format:"raw"},.Bytes {bytes})
+    .Ok(())
+}

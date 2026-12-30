@@ -140,8 +140,7 @@ fn read_asset_file_core(
 }
 
 priv fn picture_in(raw: [u8]) -> Result<art.RgbaImage, EngineFault> {
-    let image = art.png_decode_rgba(raw) catch { e => return .Err(art_fault(e)) }
-    if image.width > 16384u32 || image.height > 16384u32 { return .Err(wrong_file("PNG exceeds 16384 pixels on an edge")) }
+    let image = art.png_decode_rgba_bounded(raw, 16384u32) catch { e => return .Err(art_fault(e)) }
     .Ok(move image)
 }
 
@@ -268,10 +267,7 @@ priv fn decode_surface_image(raw: [u8], hint: str) -> Result<art.RgbaImage, Engi
         return picture_in(raw)
     }
     if raw.len() >= 3u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xD8u8 {
-        let img = art.jpeg_decode(raw, .Rgba, false) catch { e => return .Err(art_fault(e)) }
-        if img.width > 16384u32 || img.height > 16384u32 {
-            return .Err(wrong_file("JPEG exceeds 16384 pixels on an edge"))
-        }
+        let img = art.jpeg_decode_bounded(raw, .Rgba, false, 16384u32) catch { e => return .Err(art_fault(e)) }
         return .Ok(art.RgbaImage { width: img.width, height: img.height, rgba: move img.pixels })
     }
     if hint == "webp" || art.webp_signature(raw) {
@@ -432,36 +428,46 @@ priv fn file_ext_lower(path: str) -> str {
 }
 
 priv fn find_archive_map(
-    files: pe_codec.SortedMap<Vec<u8>>,
-    key: str,
-    suffixes: [str],
-    settings: std.json.Value,
+    names: [str], key: str, suffixes: [str], settings: std.json.Value, ktx: bool,
+    load: |u64| -> Result<art.RgbaImage,EngineFault>,
 ) -> Result<Option<art.RgbaImage>, EngineFault> {
     if settings.get_view("maps") is .Some(maps_obj) {
         if maps_obj.get_view(key) is .Some(v) {
             if v.is_null() { return .Ok(.None) }
             let .Some(name) = v.as_str() else { return .Err(wrong_file("map needs a filename")) }
-            let .Some(bytes) = files.get_view(name) else { return .Err(wrong_file("missing ${name}")) }
-            let img = decode_surface_image(bytes.view_of(), file_ext_lower(name))?
-            return .Ok(.Some(move img))
+            for i in 0u64..names.len() {
+                if names[i] == name { return .Ok(.Some(load(i)?)) }
+            }
+            return .Err(wrong_file("missing ${name}"))
         }
     }
-    for si in 0u64..suffixes.len() {
-        let suf = suffixes[si]
-        for fi in 0u64..files.len() {
-            if files.key_at(fi) is .Some(name) && files.val_at_view(fi) is .Some(bytes) {
-                let fname = name.to_owned()
-                let ext = file_ext_lower(fname)
-                if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "tga" && ext != "webp" { continue }
-                let stem = file_stem_lower(fname)
-                if stem.ends_with(suf) && !stem.contains("billboard") {
-                    let img = decode_surface_image(bytes.view_of(), ext)?
-                    return .Ok(.Some(move img))
-                }
-            }
+    for suffix in suffixes {
+        for i in 0u64..names.len() {
+            let ext = file_ext_lower(names[i])
+            if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "tga" && ext != "webp"
+                && !(ktx && ext == "ktx2") { continue }
+            let stem = file_stem_lower(names[i])
+            if stem.ends_with(suffix) && !stem.contains("billboard") { return .Ok(.Some(load(i)?)) }
         }
     }
     .Ok(.None)
+}
+
+/// Local imports and checked Fab archives use the same suffix priority.
+/// Select by name before decoding, so unrelated ZIP members stay compressed.
+priv fn read_archive_maps(
+    names: [str], settings: std.json.Value, ktx: bool, load: |u64| -> Result<art.RgbaImage,EngineFault>,
+) -> Result<SurfaceMaps, EngineFault> {
+    let color = ["_b-o", "_b", "_basecolor", "_base_color", "basiccolor", "_albedo", "_diffuse"]
+    .Ok(SurfaceMaps {
+        color: find_archive_map(names,"color",color,settings,ktx,load)?
+        normal: find_archive_map(names,"normal",["_n","_normal","normal"],settings,ktx,load)?
+        orm: find_archive_map(names,"orm",["_orm"],settings,ktx,load)?
+        roughness: find_archive_map(names,"roughness",["_roughness"],settings,ktx,load)?
+        metallic: find_archive_map(names,"metallic",["_metallic","_metalness"],settings,ktx,load)?
+        ao: find_archive_map(names,"occlusion",["_ao"],settings,ktx,load)?
+        alpha: find_archive_map(names,"alpha",["_opacity","_alpha"],settings,ktx,load)?
+    })
 }
 
 priv fn surface_extent(source: Option<art.RgbaImage>) -> u32 {
@@ -550,22 +556,9 @@ priv fn read_surface_asset(
         if archive.len() > 65536u64 {
             return .Err(wrong_file("too many files in source archive"))
         }
-        let color_sufs: [str; 7] = ["_b-o", "_b", "_basecolor", "_base_color", "basiccolor", "_albedo", "_diffuse"]
-        let norm_sufs: [str; 3] = ["_n", "_normal", "normal"]
-        let orm_sufs: [str; 1] = ["_orm"]
-        let rough_sufs: [str; 1] = ["_roughness"]
-        let metal_sufs: [str; 2] = ["_metallic", "_metalness"]
-        let ao_sufs: [str; 1] = ["_ao"]
-        let alpha_sufs: [str; 2] = ["_opacity", "_alpha"]
-        SurfaceMaps {
-            color: find_archive_map(archive, "color", color_sufs, settings)?
-            normal: find_archive_map(archive, "normal", norm_sufs, settings)?
-            orm: find_archive_map(archive, "orm", orm_sufs, settings)?
-            roughness: find_archive_map(archive, "roughness", rough_sufs, settings)?
-            metallic: find_archive_map(archive, "metallic", metal_sufs, settings)?
-            ao: find_archive_map(archive, "occlusion", ao_sufs, settings)?
-            alpha: find_archive_map(archive, "alpha", alpha_sufs, settings)?
-        }
+        read_archive_maps(archive.keys_view(),settings,false,|i:u64| -> Result<art.RgbaImage,EngineFault> {
+            decode_surface_image(archive.val(i).view_of(),file_ext_lower(archive.keys_view()[i]))
+        })?
     } else {
         SurfaceMaps {
             color: .Some(decode_surface_image(raw, ending)?)
@@ -578,24 +571,7 @@ priv fn read_surface_asset(
         }
     }
 
-    let .Some(base) = maps.color else {
-        return .Err(wrong_file("missing albedo image. Set settings.maps.color to the archive member name"))
-    }
-    let src_w = base.width
-    let src_h = base.height
-    let has_normal = maps.normal is .Some(_)
-    let has_orm = maps.orm is .Some(_)
-    let has_ao = maps.ao is .Some(_)
-    let has_metallic = maps.metallic is .Some(_)
-    let has_roughness = maps.roughness is .Some(_)
-    let has_alpha = maps.alpha is .Some(_)
-    if !has_alpha {
-        let px_n = src_w.to_u64() * src_h.to_u64()
-        for pi in 0u64..px_n {
-            if base.rgba[pi * 4u64 + 3u64] < 255u8 { has_alpha = true; break }
-        }
-    }
-
+    let has_alpha = surface_alpha(maps)?
     let req_slot = requested_surface_slot(settings)?
     let explicit_flags: Option<u32> = if settings.get_view("flags") is .Some(fv) {
         let flags = fv.as_u64() ?? art.MAT_FLAG_MODEL.to_u64()
@@ -622,6 +598,49 @@ priv fn read_surface_asset(
         }
     }
 
+    let (content, report) = cook_surface_maps(maps, slot, flags, settings, has_alpha)?
+    let out_settings = empty_object()
+    set_member(mut out_settings, "slot", std.json.Value.from_u64(slot.to_u64()))
+    set_member(mut out_settings, "flags", std.json.Value.from_u64(flags.to_u64()))
+    set_member(mut out_settings, "sourceDigest", text_value(pe_codec.digest(raw)))
+    set_member(mut out_settings, "recipe", settings.clone())
+    set_member(mut out_settings, "report", report.clone())
+    set_member(mut out_settings, "importer", std.json.Value.from_u64(1u64))
+
+    .Ok(AssetFile {
+        format: "surface"
+        settings: move out_settings
+        report: move report
+        cooked: .Some(move content)
+        importer: 1u64
+    })
+}
+
+priv fn surface_alpha(maps: SurfaceMaps) -> Result<bool, EngineFault> {
+    let .Some(base) = maps.color else {
+        return .Err(wrong_file("missing albedo image. Set settings.maps.color to the archive member name"))
+    }
+    let has_alpha = maps.alpha is .Some(_)
+    if !has_alpha {
+        let px_n = base.width.to_u64() * base.height.to_u64()
+        for pi in 0u64..px_n {
+            if base.rgba[pi * 4u64 + 3u64] < 255u8 { has_alpha = true; break }
+        }
+    }
+    .Ok(has_alpha)
+}
+
+priv fn cook_surface_maps(
+    maps: SurfaceMaps, slot: u32, flags: u32, settings: std.json.Value, has_alpha: bool,
+) -> Result<(Vec<u8>, std.json.Value), EngineFault> {
+    let .Some(base) = maps.color else { return .Err(wrong_file("missing albedo image")) }
+    let src_w = base.width
+    let src_h = base.height
+    let has_normal = maps.normal is .Some(_)
+    let has_orm = maps.orm is .Some(_)
+    let has_ao = maps.ao is .Some(_)
+    let has_metallic = maps.metallic is .Some(_)
+    let has_roughness = maps.roughness is .Some(_)
     let cap = j_opt_u64(settings, "textureEdge", 512u64)?.to_u32()
     if cap != 512u32 && cap != 1024u32 && cap != 2048u32 && cap != 4096u32 && cap != 8192u32 {
         return .Err(wrong_file("textureEdge must be 512, 1024, 2048, 4096 or 8192"))
@@ -682,22 +701,7 @@ priv fn read_surface_asset(
     }
     jb.push_byte(125u8)
     let report = object_value(jb.into_str())
-
-    let out_settings = empty_object()
-    set_member(mut out_settings, "slot", std.json.Value.from_u64(slot.to_u64()))
-    set_member(mut out_settings, "flags", std.json.Value.from_u64(flags.to_u64()))
-    set_member(mut out_settings, "sourceDigest", text_value(pe_codec.digest(raw)))
-    set_member(mut out_settings, "recipe", settings.clone())
-    set_member(mut out_settings, "report", report.clone())
-    set_member(mut out_settings, "importer", std.json.Value.from_u64(1u64))
-
-    .Ok(AssetFile {
-        format: "surface"
-        settings: move out_settings
-        report: move report
-        cooked: .Some(move content)
-        importer: 1u64
-    })
+    .Ok((move content,move report))
 }
 
 // ---------------------------------------------------------------------------

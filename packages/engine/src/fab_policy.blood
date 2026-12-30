@@ -1,0 +1,56 @@
+/// A project revision cannot supply its own acceptance. Only the native
+/// interactive CLI writes a decision, outside the authored file tree.
+namespace engine
+
+// Rust policy ceiling. Transfers that buffer an entire file have a
+// smaller bound until both the digests and importer can stream.
+pub const FAB_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+pub const FAB_TRANSFER_BYTES: u64 = 384u64 * 1024u64 * 1024u64
+
+pub fn fab_project_id(root: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let bytes = read_project_file(root, "game.json", 16u64 * 1024u64 * 1024u64)?
+    let game = std.json.Value.parse_bytes(bytes.view_of()) catch {
+        _ => return .Err(EngineFault.new("invalid_project", "Bad project manifest for Fab"))
+    }
+    check_id(j_req_str(game, "id")?)
+}
+
+pub fn fab_location(root: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(root) catch {
+        _ => return .Err(EngineFault.new("no_folder", "Fab needs a project folder on disk"))
+    }
+    if full.is_empty() || has_control_char(full) {
+        return .Err(EngineFault.new("invalid_project", "Invalid project location for Fab"))
+    }
+    // Match Errands.whole_path, including its Windows extended path handling.
+    .Ok(as_written(full))
+}
+
+priv fn fab_mark(root: str, actor: str) -> Option<FabConsentRecord> needs { std.sys.Fs } {
+    // Use the same regular-file, no-link and bounded reads as the vault.
+    let .Ok(.Some(dir)) = vault_directory(root, ".engine/legal", false) else { return .None }
+    let .Ok(bytes) = vault_read("${dir}/fab-${actor}.json", 16384u64) else { return .None }
+    let .Ok(v) = try std.json.Value.parse_bytes(bytes.view_of()) else { return .None }
+    if !v.is_object() || v.len() != 6u64 { return .None }
+    let stamp = v.get_view("at")?
+    let at = stamp.as_u64()?
+    if at == 0u64 { return .None }
+    .Some(FabConsentRecord {
+        project_id: j_opt_str(v, "project")?
+        location_digest: j_opt_str(v, "location")?
+        actor: j_opt_str(v, "actor")?
+        agreement: j_opt_str(v, "agreement")?
+        accepted: j_opt_bool(v, "accepted", false)
+        at
+    })
+}
+
+pub fn fab_authorized(root: str, project_id: str, actor: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let _ = check_id(actor)?
+    let _ = check_id(project_id)?
+    let full = fab_location(root)?
+    if fab_project_id(full)? != project_id {
+        return verify_fab_consent(.None, project_id, full, actor)
+    }
+    verify_fab_consent(fab_mark(full, actor), project_id, full, actor)
+}

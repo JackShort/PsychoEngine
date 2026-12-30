@@ -6830,6 +6830,44 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 
 
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
+
+
+
+
+
+fn probe_kernel(t:f32,amount:f32)->vec3f{
+   let tent=vec3f(max(0.,.5-t),1.-abs(t-.5),max(0.,t-.5));
+   let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));
+   return mix(tent,quadratic,amount);
+}
+fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair{
+   let coord=(biased-v.origin)/v.spacing+vec3f(.5);
+   let low=vec3u(floor(coord))-1u;
+   let t=fract(coord);
+   let wx=probe_kernel(t.x,amount);
+   let wy=probe_kernel(t.y,amount);
+   let wz=probe_kernel(t.z,amount);
+   let bal_n=balance_share(n);let bal_r=balance_share(r);
+   var along_n=vec4f(0.);var along_r=vec3f(0.);
+   for(var j=0u;j<27u;j++){
+      let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
+      let sp=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if sp<=0.{continue;}
+      let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
+      let pos_u=field[idx].pos;
+      if (pos_u.w&1u)==0u{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{
+         let gp=field_dir_pair(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n,r,bal_r);
+         along_n+=vec4f(gp.n*w,w);
+         along_r+=gp.r*w;
+      }
+   }
+   let inv=1./max(.0001,along_n.w);
+   return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
+}
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    var c:GridCorners;
    var biased:vec3f;
@@ -6839,6 +6877,13 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
       grid_held=0.;
       if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
       biased=p+n*min(.179,.118*v.spacing.x);
+      if level==1u&&!grid_before&&!oe_compact()&&f.aux.x>=0.{
+         let amount=1.-smoothstep(2.4,3.6,distance(p,f.grid_reach[1].xyz));
+         let cell=(biased-v.origin)/v.spacing;
+         if amount>0.&&all(cell>=vec3f(.5))&&all(cell<vec3f(v.dims.xyz)-1.5){
+            return grid_near_pair(v,biased,n,r,amount);
+         }
+      }
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
    }
@@ -14693,8 +14738,13 @@ fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.
 
 
 
+fn rig_footprint(step_size:f32)->f32{return min(2.5*step_size,3.5);}
 
-fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
+
+
+
+
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false,false,vec3f(0.));
 
 
@@ -14722,6 +14772,14 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
 
 
            if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){i++;continue;}
+
+
+
+
+           if node.reflectance.x<0.&&entry<footprint&&max(node.reflectance.w,-1.-node.reflectance.w)<=.02{
+               let coverage=smoothstep(.6*footprint,footprint,entry);
+               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{i++;continue;}
+           }
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
@@ -14919,13 +14977,14 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     }
 
 
-    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.).d<.005{valid=0.;}
+    let footprint=rig_footprint(step_size);
+    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.,footprint).d<.005{valid=0.;}
     let stands=valid>0.&&dot(away,away)>0.;
 
-    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.).d;}
+    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.,footprint).d;}
     let room=min(apart-gap,.52*step_size-length(q-p));
     if stands&&room>0.{
-       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.).d);
+       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.,footprint).d);
     }
     return vec4f(q,valid);
 }
@@ -15107,6 +15166,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
 
     let texel=gid.x-lanes;
     let single=!probe_thread&&texel<f.reflection_counts.z;
+    let footprint=select(rig_footprint(step_size.x),0.,single);
     var own:TexelRay;
     if single{own=texel_ray(texel);}
     let last=select(total,1u,single);
@@ -15119,7 +15179,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
           begin=pos+ray*skip;
           objects=OBJECT_REACH;ground=GROUND_REACH;inside=model;
        }
-       let hit=cast_ray(begin,ray,objects,ground,inside);
+       let hit=cast_ray(begin,ray,objects,ground,inside,footprint);
        let seen=!single||(hit.d<own.reach&&hit.d>.004);
        var c=vec3f(0.);
        if seen{c=ray_color(begin,ray,hit,ground);}

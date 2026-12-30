@@ -4140,6 +4140,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
 } {
     execute_cli_core(
         raw_args,
+        false,
         .None,
         |mut s: engine.EngineService, h: str, op: str, a: str| -> Result<str, engine.EngineFault> {
             if op == "__room_project" || op == "__cinema_replay" { return source_plugin_replay(mut s, h, op, a) }
@@ -4174,6 +4175,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     }
     execute_cli_core(
         raw_args,
+        true,
         stop_sig_fd,
         |mut s: engine.EngineService, h: str, op: str, a: str| -> Result<str, engine.EngineFault> {
             if op == "__room_project" {
@@ -4187,6 +4189,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
 
 priv fn execute_cli_core(
     raw_args: [str],
+    live_cli: bool,
     stop_sig_fd: Option<std.os.BorrowedFd>,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> CliOutcome
@@ -4264,6 +4267,9 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
         } else {
             .None
         }
+    }
+    if op == "fab.accept" && (!live_cli || target_socket is .Some(_)) {
+        return CliOutcome { exit_code: 1u8, output_json: .Some(fab_prompt_error().to_envelope_json(op)), output_text: .None, pretty }
     }
     if target_socket is .Some(sp) {
         if !serves && op != "__resident" {
@@ -5215,7 +5221,13 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     }
 
     // 13. Built-in catalog & direct engine or plugin command invocation
-    let raw_payload = match build_direct_args_json_io(svc.plugins, op, args.view_of()) {
+    // Consent has no JSON, stdin-payload, script, MCP or daemon interface.
+    let parsed_input = if op == "fab.accept" {
+        fab_accept_payload(args.view_of(), lead_session)
+    } else {
+        build_direct_args_json_io(svc.plugins, op, args.view_of())
+    }
+    let raw_payload = match parsed_input {
         .Ok(p) => p
         .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
     }
@@ -5277,6 +5289,18 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
         }
     }
 
+    if op == "fab.accept" {
+        let .Some(db) = direct_db else {
+            let f = engine.EngineFault.new("session_required", "Use an active local session for fab.accept")
+            return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+        let decision = fab_accept_local(svc, direct_proj_dir, payload_json)
+        close_project_database(db, mut svc)
+        return match decision {
+            .Ok(v) => CliOutcome { exit_code: 0u8, output_json: .Some(v), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+    }
     let had_direct_db = direct_db is .Some(_)
     let is_direct_bg = false
     let is_direct_waitms = false

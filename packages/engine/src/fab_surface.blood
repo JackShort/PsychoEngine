@@ -1,0 +1,97 @@
+/// Resolve the slot against the selected revision once. The importer owns
+/// file selection. Both local and Fab surfaces use the same pixel and page
+/// encoder, including the alpha-aware lower levels and virtual tile border.
+namespace engine
+
+fn fab_surface_cooker(p: Project, args: std.json.Value) -> Result<pe_plugin.SurfaceCooker,EngineFault> {
+    let id = check_id(j_req_str(args,"id")?)?
+    let settings = match args.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => empty_object()
+    }
+    if !settings.is_object() { return .Err(wrong_file("settings must be an object")) }
+    if j_opt_bool(args,"rebind",false) {
+        return .Err(wrong_file("rebind pins the rig of a model. Leave it out for a surface asset"))
+    }
+    if settings.get_view("textureEdge") is .Some(v) {
+        let cap = v.as_u64() ?? 0u64
+        if cap != 512u64 && cap != 1024u64 && cap != 2048u64 && cap != 4096u64 && cap != 8192u64 {
+            return .Err(wrong_file("textureEdge must be 512, 1024, 2048, 4096 or 8192"))
+        }
+    }
+    let direct = requested_surface_slot(args)?
+    let nested = requested_surface_slot(settings)?
+    if direct is .Some(a) && nested is .Some(b) && a != b {
+        return .Err(wrong_file("conflicting slot and settings.slot"))
+    }
+    let request = if direct is .Some(_) { direct } else { nested }
+    let explicit: Option<u32> = if settings.get_view("flags") is .Some(f) {
+        let n = f.as_u64() ?? 65536u64
+        if n > 65535u64 { return .Err(wrong_file("invalid surface flags")) }
+        .Some(n.to_u32())
+    } else { .None }
+    let (slot, flags) = surface_slot_binding_with_flags(p,id,request,0u32,explicit)?
+    if j_opt_bool(settings,"visual",false) { flags |= art.MAT_FLAG_MODEL }
+    if !art.valid_material_flags(flags) { return .Err(wrong_file("invalid surface flags")) }
+    let dropped_pin = match p.assets.get_view(id) {
+        .Some(a) => object_value(a.settings_json).get_view(world.POSE_BINDING_FIELD) is .Some(_)
+        .None => false
+    }
+    .Ok(pe_plugin.SurfaceCooker { slot,flags,dropped_pin,encode: encode_fab_surface })
+}
+
+priv fn decode_map_image(
+    bytes: [u8], hint: str, source: pe_plugin.SurfaceFiles,
+) -> Result<art.RgbaImage,EngineFault> {
+    if bytes.len() >= 12u64 && bytes[0] == 0xabu8 &&
+        bytes[1] == 0x4bu8 && bytes[2] == 0x54u8 && bytes[3] == 0x58u8 {
+        let decode = source.ktx
+        let (width,height,rgba) = match decode(bytes) {
+            .Ok((w,h,pixels)) => (w,h,pixels.clone())
+            .Err(message) => return .Err(wrong_file(message.clone()))
+        }
+        if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 ||
+            rgba.len() != width.to_u64()*height.to_u64()*4u64 {
+            return .Err(wrong_file("invalid KTX2 image size"))
+        }
+        return .Ok(art.RgbaImage {width,height,rgba:move rgba})
+    }
+    decode_surface_image(bytes,hint)
+}
+
+priv fn embedded_map(source: pe_plugin.SurfaceFiles, key: str) -> Result<Option<art.RgbaImage>,EngineFault> {
+    let .Some(bytes) = source.images.get_view(key) else { return .Ok(.None) }
+    .Ok(.Some(decode_map_image(bytes.view_of() ,"",source)?))
+}
+
+priv fn encode_fab_surface(
+    slot: u32, flags: u32, settings: std.json.Value, raw: [u8], source: pe_plugin.SurfaceFiles,
+) -> Result<(Vec<u8>,std.json.Value),str> {
+    let decoded = if source.embedded {
+        SurfaceMaps {
+            color: match embedded_map(source,"color") { .Ok(image) => image, .Err(e) => return .Err(e.message) }
+            normal: match embedded_map(source,"normal") { .Ok(image) => image, .Err(e) => return .Err(e.message) }
+            orm: match embedded_map(source,"orm") { .Ok(image) => image, .Err(e) => return .Err(e.message) }
+            roughness: .None
+            metallic: .None
+            ao: .None
+            alpha: .None
+        }
+    } else {
+        let entries = pe_codec.fab_entries(raw)?
+        let names = Vec.with_capacity<str>(entries.len())
+        for entry in entries {
+            // Keep matching indices, excluding all non-data members.
+            names.push(if pe_codec.fab_data_member(entry.name) { entry.name.clone() } else { "" })
+        }
+        match read_archive_maps(names.view_of(),settings,true,|i:u64| -> Result<art.RgbaImage,EngineFault> {
+            let member = entries[i]
+            if names[i].is_empty() { return .Err(wrong_file("invalid surface map name")) }
+            let bytes = match member.decode(raw) { .Ok(data) => data, .Err(why) => return .Err(wrong_file(why)) }
+            decode_map_image(bytes.view_of(),file_ext_lower(member.name),source)
+        }) { .Ok(maps) => maps, .Err(e) => return .Err(e.message) }
+    }
+    let alpha = match surface_alpha(decoded) { .Ok(data) => data, .Err(e) => return .Err(e.message) }
+    let encoded = match cook_surface_maps(decoded,slot,flags,settings,alpha) { .Ok(data) => data, .Err(e) => return .Err(e.message) }
+    .Ok(move encoded)
+}

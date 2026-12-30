@@ -1,0 +1,98 @@
+/// These three operations run only on behalf of the stock importers
+/// plugin. No URL, license assertion or grant comes from the caller.
+namespace pe
+
+priv fn fab_policy_status(root: str, actor: str) -> str needs { std.sys.Fs } {
+    let accepted = false
+    if engine.fab_project_id(root) is .Ok(id) {
+        accepted = engine.fab_authorized(root, id, actor).is_ok()
+    }
+    let status = std.json.object()
+    status.push("accepted", .Bool { value: accepted })
+    status.push("transferBytes", std.json.Value.from_u64(engine.FAB_TRANSFER_BYTES))
+    status.finish().encode()
+}
+
+priv fn fab_gate(svc: engine.EngineService, session: engine.Session, full: str, project: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let active = svc.store.get_session(svc.actor, session.id)?
+    active.grants = pe_plugin.GrantSet { bits: active.grants.bits & svc.allowed_grants.bits }
+    active.require_grant(.Acquire)?
+    engine.fab_authorized(full, project, active.actor)
+}
+
+priv fn fab_file_choice(args: std.json.Value) -> Result<(str, u64), engine.EngineFault> {
+    if args.get_view("file") is .Some(_) {
+        if args.get_view("index") is .Some(_) {
+            return .Err(engine.EngineFault.new("invalid_request", "Choose either file or index"))
+        }
+        let name = engine.j_req_str(args, "file")?
+        if !fab_named(name) || !pe_codec.safe_archive_name(name) {
+            return .Err(engine.EngineFault.new("invalid_request", "Invalid Fab file name"))
+        }
+        return .Ok((name, 0u64))
+    }
+    if args.get_view("index") is .Some(v) {
+        let .Some(index) = v.as_u64() else {
+            return .Err(engine.EngineFault.new("invalid_request", "Expected a nonnegative integer for index"))
+        }
+        return .Ok(("", index))
+    }
+    .Ok(("", 0u64))
+}
+
+priv fn fab_access(mut svc: engine.EngineService, session: engine.Session, root: str, op: str,
+    args: std.json.Value, payload: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if op != "fab.files" && op != "fab.acquire" || args.get_view("dryRun") is .Some(_) {
+        return .Err(engine.EngineFault.new("invalid_request", "Use fab.files to inspect the available files"))
+    }
+    let full = engine.fab_location(root)?
+    let project = engine.fab_project_id(full)?
+    fab_gate(svc, session, full, project)?
+    let uid = engine.j_req_str(args, "uid")?
+    let format = engine.j_req_str(args, "format")?
+    if !fab_uid_ok(uid) || !fab_format_ok(format) {
+        return .Err(engine.EngineFault.new("invalid_request", "Choose a Fab UUID and supported interchange or texture format"))
+    }
+    let (name, index) = fab_file_choice(args)?
+    let key = ""
+    let hash = ""
+    if op == "fab.acquire" {
+        if !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
+        key = engine.extract_request_key(args)?
+        hash = engine.request_hash(payload)
+        if svc.store.check_receipt(svc.actor, op, key, hash)? is .Some(previous) { return .Ok(previous) }
+    }
+    // Inspect the exact requested UID again. Search results, claims in
+    // the payload and previous catalog observations never confer rights.
+    let details = fab_json_get(fab_catalog_url("fab.inspect", args)?)?
+    let record = fab_acquisition_record(details, uid, format)?
+    fab_gate(svc, session, full, project)?
+    let url = "${FAB_AGENT_BASE}listings/${uid}/download-info?asset_format=${format}&user_accepted_eula=true"
+    let info = fab_json_get(url)?
+    let files = fab_options(info)?
+    if op == "fab.files" { return .Ok(fab_rows(move record, files.view_of())) }
+    let selected = index
+    if !name.is_empty() {
+        selected = files.len()
+        for i in 0u64..files.len() {
+            if files[i].name == name { selected = i; break }
+        }
+    }
+    if selected >= files.len() {
+        return .Err(engine.EngineFault.new("invalid_request", "File absent or outside the transfer budget"))
+    }
+    let item = files[selected]
+    fab_gate(svc, session, full, project)?
+    let body = fab_transfer(item.link, item.size)?
+    fab_gate(svc, session, full, project)?
+    cli_set_member(mut record, "file", cli_text(item.name))
+    cli_set_member(mut record, "bytes", std.json.Value.from_u64(item.size))
+    // The shared vault computes BLAKE3 and SHA-256, verifies any existing
+    // source and binds immutable metadata to the actor and project.
+    let stored = engine.fab_cache_store(full, project, session.actor, record, body.view_of())?
+    let receipt = stored.encode()
+    let _ = svc.store.emit_event("fab.acquired", svc.actor, receipt)
+    svc.store.commit_receipt(svc.actor, op, key, hash, receipt)
+}

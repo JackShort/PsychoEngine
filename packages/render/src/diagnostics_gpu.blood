@@ -632,6 +632,138 @@ priv fn diag_schedule_image_readback(
     })
 }
 
+// These entry points share the live composer's bilateral upsampling and
+// depth conventions. Append only to a private module on capture. The normal
+// screen module, frame, cloud history and contact textures stay untouched.
+priv const DIAG_SCREEN_ENTRIES: str = r#"
+@fragment fn diag_visibility(v:Quad)->@location(0) vec4f {
+    let z=textureLoad(depth_map,vec2i(v.pos.xy),0);
+    let d=max(.001,length(camera_ray(v.uv)*camera_axial(z)));
+    if z<=0. || d>=CONTACT_REACH {return vec4f(1.);}
+    return vec4f(sample_contact_bilateral(v.uv,d),0.,1.);
+}
+@fragment fn diag_cloud_history(v:Quad)->@location(0) vec4f {
+    let z=textureLoad(depth_map,vec2i(v.pos.xy),0);
+    let d=max(.001,length(camera_ray(v.uv)*camera_axial(z)));
+    return sample_clouds_bilateral(v.uv,z>0.,d).color;
+}
+"#
+
+pub fn diag_screen_shader_wgsl() -> str fails { ShaderError } {
+    let source = post_process_shader_wgsl(false)?
+    "${source}${DIAG_SCREEN_ENTRIES}"
+}
+
+/// The resolved history has its own dimensions when upscaling. Read the
+/// resolve written this frame, before a possible second particle composite
+/// into the opposite history slot (last_shown_turn).
+pub fn Painter.diag_screen_size(t: Painter, key: str) -> [u32; 2] {
+    if key == "history" {
+        let img = t.canvas.history_images[(t.count % 2u32).to_u64()]
+        return [img.width, img.height]
+    }
+    t.drawn
+}
+
+/// Alias only channels which really share a physical readback. AO here is
+/// local screen-space visibility; material AO stays in the surface scope.
+pub fn diag_screen_key(name: str) -> Option<str> {
+    match name {
+        "ssao" | "contact" => .Some("screenVisibility")
+        "cloud" | "cloudTransmittance" => .Some("cloudHistory")
+        "linear" | "history" => .Some(name.clone())
+        _ => .None
+    }
+}
+
+pub fn Painter.encode_screen_capture(t: Painter, mut k: Keeper, keys: [str]) -> Result<GpuDiagBatch, str> {
+    if t.target_plan is .Some(_) || !t.seats.screens.is_empty() || !t.journal.has(.Occlusion) {
+        return .Err("screen capture requires a completed single-view primary frame")
+    }
+    let remaining = DIAG_READBACK_BUDGET
+    for key in keys {
+        if key != "screenVisibility" && key != "cloudHistory" && key != "linear" && key != "history" {
+            return .Err("unknown screen buffer '${key}'")
+        }
+        let size = t.diag_screen_size(key)
+        let row = (size[0u64].to_u64() * 8u64 + 255u64) / 256u64 * 256u64
+        let h = size[1u64].to_u64()
+        if h == 0u64 || row == 0u64 || row > remaining / h {
+            return .Err("reduce screen passes or viewport to fit 128 MiB of diagnostic readback")
+        }
+        remaining -= row * h
+    }
+    let batch = GpuDiagBatch { slots: [], images: [], buffers: [], leases: [] }
+    diag_screen_inner(t, mut k, mut batch, keys) catch {
+        KeepError.Full { label, wanted, left } => {
+            batch.release(mut k)
+            return .Err("diagnostic ${label} needs ${wanted} bytes of graphics memory (${left} left)")
+        }
+        KeepError.Format { label, format } => {
+            batch.release(mut k)
+            return .Err("diagnostic ${label} has unknown format ${format}")
+        }
+        ShaderError.Mark { mark, found } => {
+            batch.release(mut k)
+            return .Err("diagnostic shader mark ${mark} found ${found} times")
+        }
+        e => {
+            batch.release(mut k)
+            return .Err("screen capture: ${e}")
+        }
+    }
+    .Ok(move batch)
+}
+
+priv fn diag_screen_inner(t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, keys: [str]) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let turn = (t.count % 2u32).to_u64()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let modules = Vec.new<pe_gpu_abi.ShaderModule>()
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let id = DIAG_READBACK_BASE + 128u32 + i.to_u32()
+        if key == "history" || key == "linear" {
+            let img = if key == "history" { t.canvas.history_images[turn] } else { t.canvas.painted }
+            diag_schedule_image_readback(mut k, mut e, mut batch, id, key, img, 8u32)?
+            continue
+        }
+        let (img, target) = k.seen(.Rest, key, pe_gpu_abi.ImageDesc {
+            width: t.drawn[0u64], height: t.drawn[1u64], format: HDR,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+        batch.images.push(img)
+        batch.leases.push(target.lease)
+        let cloud = key == "cloudHistory"
+        if cloud && !t.journal.has(.Clouds) {
+            // A disabled cloud pass can leave valid-looking pixels from a
+            // previous frame. Empty air emits nothing and transmits all.
+            e.begin_wide_pass("no clouds", [pe_gpu_abi.PassColor { view: target.id, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }], .None, pe_gpu_abi.PassExtra {})
+            e.end_render_pass()
+        } else {
+            if modules.is_empty() {
+                let shader = k.dev.create_shader_module("diagnostic screen", diag_screen_shader_wgsl()?)?
+                batch.leases.push(shader.lease)
+                modules.push(shader)
+            }
+            let entry = if cloud { "diag_cloud_history" } else { "diag_visibility" }
+            let pipe = covering(mut k.dev, modules[0u64], entry, HDR)?
+            batch.leases.push(pipe.lease)
+            let bindings: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame), view(3u32, t.canvas.depth)]
+            if cloud {
+                bindings.push(view(48u32, t.outlook.clouds[turn]))
+                bindings.push(view(49u32, t.outlook.behind[turn]))
+            } else {
+                bindings.push(view(7u32, t.contact.seen))
+            }
+            let group = drawing(mut k.dev, pipe, 0u32, bindings.view_of())?
+            batch.leases.push(group.lease)
+            cover(mut e, entry, pipe, [group], target)
+        }
+        diag_schedule_image_readback(mut k, mut e, mut batch, id, key, img, 8u32)?
+    }
+    let _ = k.submit(e)?
+}
+
 priv fn diag_expand_edges_gpu(
     mut k: Keeper,
     mut e: pe_gpu_abi.CommandEncoder,

@@ -1,0 +1,112 @@
+/// Direct CLI only. Never register this as an engine or plugin operation.
+/// Reject answer flags, JSON, redirected input, socket forwarding and an
+/// invisible prompt. Only an authenticated actor with Acquire can proceed.
+namespace pe
+
+priv fn fab_prompt_error() -> engine.EngineFault {
+    engine.EngineFault.new("fab_consent_required", "Use pe fab.accept --session ID at a local terminal. No agreement was recorded.")
+}
+
+priv fn fab_accept_payload(args: [str], leading: Option<str>) -> Result<str, engine.EngineFault>
+needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(2i32) { return .Err(fab_prompt_error()) }
+    let sid = match leading { .Some(id) => id.clone(), .None => "" }
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--pretty" || a == "--json" || a == "--direct" {
+            i += 1u64
+            continue
+        }
+        if a == "--actor" || a == "--grants" || a == "--session" {
+            if i + 1u64 >= args.len() || args[i+1u64].starts_with("-") { return .Err(fab_prompt_error()) }
+            if a == "--session" {
+                if !sid.is_empty() { return .Err(fab_prompt_error()) }
+                sid = args[i+1u64].clone()
+            }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--session=") && sid.is_empty() {
+            sid = a[10u64..a.len()].clone()
+        } else if !a.starts_with("--actor=") && !a.starts_with("--grants=") {
+            return .Err(fab_prompt_error())
+        }
+        i += 1u64
+    }
+    let _ = engine.check_id(sid)?
+    let arg = std.json.object()
+    arg.push("session", cli_text(sid))
+    .Ok(arg.finish().encode())
+}
+
+priv fn fab_ask(full: str, project: str, actor: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(2i32) { return .Err(fab_prompt_error()) }
+    let location = cli_text(full).encode()
+    let prompt = "Project ${project} in ${location}\nActor ${actor}\n${engine.FAB_EULA_ACCEPT}\nType yes or I agree to record this decision for this actor and project. Any other answer declines.\n> "
+    std.sys.Stdio.write_err_bytes(prompt) catch { _ => return .Err(fab_prompt_error()) }
+    let response = std.bytes.Bytes.with_capacity(256u64)
+    while response.len() < 256u64 {
+        let remaining = 256u64 - response.len()
+        let n = std.sys.Stdio.read_in_max(mut response, remaining) catch { _ => return .Err(fab_prompt_error()) }
+        if n == 0u64 { return .Err(fab_prompt_error()) }
+        if response.view_of()[response.len()-1u64] == 10u8 { break }
+    }
+    if response.len() >= 256u64 { return .Err(fab_prompt_error()) }
+    let line = std.text.from_utf8_slice(response.view_of()) catch { _ => return .Err(fab_prompt_error()) }
+    let answer = line.trim()
+    let plain = engine.ascii_lower(answer)
+    if plain != "yes" && plain != "i agree" && answer != engine.FAB_EULA_ACCEPT { return .Err(fab_prompt_error()) }
+    .Ok(())
+}
+
+priv fn fab_accept_local(svc: engine.EngineService, root: str, payload: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !svc.plugins.commands.contains("fab.acquire") {
+        return .Err(engine.EngineFault.new("unknown_operation", "The importers plugin is required for fab.accept"))
+    }
+    let args = engine.parse_json_obj(payload)?
+    let session = svc.store.get_session(svc.actor, engine.j_req_str(args, "session")?)?
+    if !session.active { return .Err(engine.EngineFault.new("session_closed", "Session is already closed")) }
+    session.grants = pe_plugin.GrantSet { bits: session.grants.bits & svc.allowed_grants.bits }
+    session.require_grant(.Acquire)?
+    let actor = engine.check_id(session.actor)?
+    let full = engine.fab_location(root)?
+    let project = engine.fab_project_id(full)?
+    fab_ask(full, project, actor)?
+    // A moved folder or changed manifest requires a new prompt.
+    if engine.fab_location(root)? != full || engine.fab_project_id(full)? != project {
+        return .Err(fab_prompt_error())
+    }
+    let now = std.sys.Clock.wall().ns
+    if now <= 0i64 { return .Err(fab_prompt_error()) }
+    let mark = engine.record_fab_consent(project, full, actor, engine.FAB_EULA_ACCEPT, now.to_u64()/1_000_000_000u64)?
+    let receipt = std.json.object()
+    receipt.push("project", cli_text(mark.project_id))
+    receipt.push("location", cli_text(mark.location_digest))
+    receipt.push("actor", cli_text(mark.actor))
+    receipt.push("agreement", cli_text(mark.agreement))
+    receipt.push("accepted", std.json.Value.Bool { value: mark.accepted })
+    receipt.push("at", std.json.Value.from_u64(mark.at))
+    let encoded = receipt.finish().encode()
+    let dir = engine.fab_private_dir(full, ".engine/legal")?
+    let path = "${dir}/fab-${actor}.json"
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (!(st.kind is .File) || st.nlink > 1u64) {
+        return .Err(fab_prompt_error())
+    }
+    let file = std.sys.AtomicFile.create(path, 384u32) catch { _ => return .Err(fab_prompt_error()) }
+    if (try std.sys.AtomicFile.write_all(file, encoded)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return .Err(fab_prompt_error())
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "Could not confirm the stored Fab decision. Check fab.policy."))
+    }
+    engine.fab_authorized(full, project, actor)?
+    let result = std.json.object()
+    result.push("project", cli_text(project))
+    result.push("agreement", cli_text(mark.agreement))
+    result.push("accepted", std.json.Value.Bool { value: true })
+    .Ok(result.finish().encode())
+}

@@ -1,0 +1,52 @@
+/// The local actor library can keep an acquired original. Restaging it
+/// in another project requires that project's own current agreement.
+namespace engine
+
+priv fn fab_library_path(shelf: str, digest: str, create: bool) -> Result<str, EngineFault>
+needs { std.sys.Fs } {
+    if !vault_digest(digest) { return .Err(vault_fault()) }
+    if create && !own_folder(shelf) { return .Err(library_failed(shelf)) }
+    let base = std.sys.Fs.lstat(shelf) catch { _ => return .Err(library_failed(shelf)) }
+    if !(base.kind is .Dir) { return .Err(library_failed(shelf)) }
+    let content = resolve_project_path(shelf, "content")?
+    if create && !own_folder(content) { return .Err(library_failed(shelf)) }
+    let folder = std.sys.Fs.lstat(content) catch { _ => return .Err(library_failed(shelf)) }
+    if !(folder.kind is .Dir) { return .Err(library_failed(shelf)) }
+    resolve_project_path(content, digest)
+}
+
+priv fn retain_fab_original(root: str, project: str, actor: str, shelf: str, origin: ProvenanceOrigin)
+    -> Result<std.json.Value, EngineFault> needs { std.sys.Fs } {
+    let (meta, bytes) = fab_cache_load(root, project, actor, origin.digest)?
+    if (j_opt_str(meta, "uid") ?? "") != origin.uid ||
+        (!origin.sha256.is_empty() && (j_opt_str(meta, "sha256") ?? "") != origin.sha256) ||
+        (!origin.license_url.is_empty() && (j_opt_str(meta, "licenseUrl") ?? "") != origin.license_url) {
+        return .Err(vault_conflict())
+    }
+    let path = fab_library_path(shelf, origin.digest, true)?
+    if vault_stat(path, FAB_TRANSFER_BYTES)? is .Some(_) {
+        let prior = vault_read(path, bytes.len())?
+        if !std.bytes.eq(prior.view_of(), bytes.view_of()) { return .Err(vault_conflict()) }
+    } else {
+        vault_write(path, bytes.view_of())?
+    }
+    .Ok(move meta)
+}
+
+priv fn restore_fab_original(root: str, project: str, actor: str, shelf: str, meta: std.json.Value)
+    -> Result<bool, EngineFault> needs { std.sys.Fs } {
+    fab_authorized(root, project, actor)?
+    let hash = j_req_str(meta, "digest")?
+    let size = vault_metadata(meta, hash)?
+    if size > FAB_TRANSFER_BYTES { return .Err(EngineFault.new("file_too_large", "Fab transfer exceeds 384 MiB")) }
+    let path = fab_library_path(shelf, hash, false)?
+    let bytes = vault_read(path, size)?
+    let prior = false
+    if vault_directory(root, ".engine/fab/${hash}", false)? is .Some(dir) {
+        prior = vault_stat("${dir}/source.json", FAB_RECORD_BYTES)? is .Some(_)
+    }
+    // The store verifies the exact length, both digests and all existing
+    // metadata before publishing. Raw data never enters the blob store.
+    let _ = fab_cache_store(root, project, actor, meta, bytes.view_of())?
+    .Ok(prior)
+}

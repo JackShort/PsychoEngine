@@ -625,6 +625,44 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 // the direction a glossy lobe gathers from. Both are cosine-weighted
 // radiance, irradiance over pi.
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
+// A moving surface can pass almost exactly through a probe. With a linear
+// footprint that one noisy probe then supplies the whole surface. Near the
+// receiver use a quadratic B-spline, which is continuous through cell centres
+// and keeps contributions from both neighbours. Fade back to the linear
+// footprint before leaving the high detail region.
+fn probe_kernel(t:f32,amount:f32)->vec3f{
+   let tent=vec3f(max(0.,.5-t),1.-abs(t-.5),max(0.,t-.5));
+   let quadratic=vec3f(.5*sq(1.-t),.75-sq(t-.5),.5*sq(t));
+   return mix(tent,quadratic,amount);
+}
+fn grid_near_pair(v:GridView,biased:vec3f,n:vec3f,r:vec3f,amount:f32)->LightPair{
+   let coord=(biased-v.origin)/v.spacing+vec3f(.5);
+   let low=vec3u(floor(coord))-1u;
+   let t=fract(coord);
+   let wx=probe_kernel(t.x,amount);
+   let wy=probe_kernel(t.y,amount);
+   let wz=probe_kernel(t.z,amount);
+   let bal_n=balance_share(n);let bal_r=balance_share(r);
+   var along_n=vec4f(0.);var along_r=vec3f(0.);
+   for(var j=0u;j<27u;j++){
+      let rel=vec3u(j%3u,j/9u,(j/3u)%3u);
+      let sp=wx[rel.x]*wy[rel.y]*wz[rel.z];
+      if sp<=0.{continue;}
+      let idx=grid_at(v,grid_wrap(low+rel,v.shift,v.dims));
+      let pos_u=field[idx].pos;
+      if (pos_u.w&1u)==0u{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{
+         let gp=field_dir_pair(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n,r,bal_r);
+         along_n+=vec4f(gp.n*w,w);
+         along_r+=gp.r*w;
+      }
+   }
+   let inv=1./max(.0001,along_n.w);
+   return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
+}
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    var c:GridCorners;
    var biased:vec3f;
@@ -634,6 +672,13 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
       grid_held=0.;
       if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
       biased=p+n*min(.179,.118*v.spacing.x);
+      if level==1u&&!grid_before&&!oe_compact()&&f.aux.x>=0.{
+         let amount=1.-smoothstep(2.4,3.6,distance(p,f.grid_reach[1].xyz));
+         let cell=(biased-v.origin)/v.spacing;
+         if amount>0.&&all(cell>=vec3f(.5))&&all(cell<vec3f(v.dims.xyz)-1.5){
+            return grid_near_pair(v,biased,n,r,amount);
+         }
+      }
       c=grid_corners(biased,v);
       first=v.first;dx=v.dims.x;dz=v.dims.z;
    }

@@ -1,0 +1,165 @@
+/// Optional PNG views of one committed desktop frame. Diagnostic draws use
+/// the picture's existing uniforms and instance buffers, with private targets.
+namespace pe_player_desktop
+
+fn capture_view_name(name: str) -> str {
+    match name {
+        "lit" => "color"
+        "normal" => "normals"
+        "unlit" => "albedo"
+        "objectIds" | "sight" => "ids"
+        "shadows" => "shadow"
+        _ => name.clone()
+    }
+}
+
+/// Validate before constructing sibling filenames. Keep requested names in
+/// the filenames and resolve aliases only when scheduling the device work.
+fn capture_pass_names(step: std.json.Value) -> Result<Vec<str>, str> {
+    let .Some(value) = step.get_view("passes") else { return .Ok([]) }
+    let .List { items } = value else { return .Err("capture passes must be an array of names") }
+    if items.len() == 0u64 { return .Err("capture passes is empty") }
+    let names = Vec.new<str>()
+    for i in 0u64..items.len() {
+        let .Some(name) = items[i].as_str() else { return .Err("each capture pass must be a name") }
+        let key = pwe_buffer_key(capture_view_name(name))
+        if pe_render.diag_screen_key(name) is .None && key != "sight" && pe_render.diagnostic_channel_bpp(key) is .None {
+            return .Err("unknown capture pass '${name}'")
+        }
+        let duplicate = for prior in names { if prior == name { break true } } else { false }
+        if duplicate {
+            return .Err("duplicate capture pass '${name}'")
+        }
+        names.push(name.clone())
+    }
+    .Ok(move names)
+}
+
+fn capture_pass_path(path: str, name: str) -> str {
+    let end = if path.ends_with(".png") || path.ends_with(".PNG") { path.len() - 4u64 } else { path.len() }
+    let stem = path[0u64..end]
+    "${stem}.${name}.png"
+}
+
+/// One sight buffer is always present. Several views can use one physical
+/// attachment, e.g. the three components of material. Include row padding.
+fn capture_pass_budget(views: [str], size: [u32; 2]) -> Result<u64, str> {
+    let w = size[0u64].to_u64()
+    let h = size[1u64].to_u64()
+    if w == 0u64 || h == 0u64 { return .Err("empty capture viewport") }
+    let pitch = 0u64
+    for key in pwe_device_passes(views) {
+        let bpp = if key == "sight" { 16u64 } else { pe_render.diagnostic_channel_bpp(key) ?? 0u64 }
+        if bpp == 0u64 { return .Err("invalid capture channel '${key}'") }
+        pitch += if key == "cost" { w * bpp } else { (w * bpp + 255u64) / 256u64 * 256u64 }
+    }
+    if pitch > pe_render.DIAG_READBACK_BUDGET / h {
+        return .Err("reduce capture passes or viewport to fit 128 MiB of diagnostic readback")
+    }
+    .Ok(pitch * h)
+}
+
+fn write_capture_png(path: str, size: [u32; 2], rgba: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = encode_rgba8_png(size[0u64], size[1u64], rgba)?
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+    }
+    .Ok(())
+}
+
+/// The shading path stores the ambient share in alpha. A fully direct-lit
+/// surface or an emissive material can be visible with zero ambient share.
+/// The sight buffer supplies actual coverage for all shaded PNGs.
+fn capture_coverage(mut raw: Vec<(str, Vec<u8>)>, pixels: u64) -> Result<(), str> {
+    let .Some(at) = pwe_view_index(raw.view_of(), "sight") else { return .Err("missing capture sight buffer") }
+    if raw[at].1.len() != pixels * 16u64 { return .Err("incomplete capture sight buffer") }
+    let sight = std.mem.take(mut raw[at].1)
+    for n in 0u64..raw.len() {
+        if pe_render.diagnostic_channel_code(raw[n].0) is .None { continue }
+        if raw[n].1.len() != pixels * 8u64 { return .Err("incomplete shaded capture") }
+        for i in 0u64..pixels {
+            let hit = pwe_pixel_word(sight.view_of(), i * 16u64 + 4u64) != 0u32
+            raw[n].1[i * 8u64 + 6u64] = 0u8
+            raw[n].1[i * 8u64 + 7u64] = if hit { 60u8 } else { 0u8 } // binary16 1.0 or 0.0
+        }
+    }
+    raw[at].1 = move sight
+    .Ok(())
+}
+
+fn capture_scene_passes(
+    ctx: u64, mut k: pe_render.Keeper, scene: ShownScene, path: str, names: [str]
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if scene.planar { return .Err("capture passes require a 3D scene") }
+    if !scene.stage.is_empty() {
+        let rs = scene.stage[0u64]
+        return capture_committed_passes(ctx, mut k, rs.painter, rs.picture, path, names)
+    }
+    if scene.painter.is_empty() || scene.picture.is_empty() { return .Err("no scene painter for capture") }
+    capture_committed_passes(ctx, mut k, scene.painter[0u64], scene.picture[0u64], path, names)
+}
+
+fn capture_committed_passes(
+    ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture, path: str, names: [str]
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let (surface, screen) = capture_pass_groups(names)
+    // Release one scope completely before acquiring the next. Each retains
+    // its own readback budget, with no intervening render or simulation.
+    let stamp = painter.diag_state_fingerprint()
+    if !surface.is_empty() { capture_surface_passes(ctx, mut k, painter, picture, path, surface.view_of())? }
+    if !screen.is_empty() {
+        let batch = painter.encode_screen_capture(mut k, screen.view_of())?
+        let raw = read_capture_batch(ctx, mut k, move batch)?
+        let (_, _, _, _, exposure) = painter.diag_frame_meta()
+        for name in names {
+            let .Some(key) = pe_render.diag_screen_key(name) else { continue }
+            let .Some(index) = pwe_view_index(raw.view_of(), key) else { return .Err("missing screen pass '${key}'") }
+            let data = raw[index].1.view_of()
+            let size = painter.diag_screen_size(key)
+            if data.len() != size[0u64].to_u64() * size[1u64].to_u64() * 8u64 {
+                return .Err("incomplete screen pass '${key}'")
+            }
+            let view_name = if name == "cloud" { "cloudHistory" } else { name.clone() }
+            let preview = pe_render.diag_render_preview_rgba(view_name, data, 8u64, size[0u64], exposure, picture.lens.near, picture.lens.far, .None)
+            write_capture_png(capture_pass_path(path, name), size, preview.view_of())?
+        }
+    }
+    if painter.diag_state_fingerprint() != stamp { return .Err("diagnostics changed the committed frame") }
+    .Ok(())
+}
+
+fn capture_pass_groups(names: [str]) -> (Vec<str>, Vec<str>) {
+    let surface = Vec.new<str>()
+    let screen = Vec.new<str>()
+    for name in names {
+        if pe_render.diag_screen_key(name) is .Some(key) {
+            let seen = for prior in screen { if prior == key { break true } } else { false }
+            if !seen { screen.push(key.clone()) }
+        } else {
+            surface.push(name.clone())
+        }
+    }
+    (move surface, move screen)
+}
+
+fn capture_surface_passes(
+    ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture, path: str, names: [str]
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let views = [capture_view_name(name) for name in names]
+    let (_, size, _, _, exposure) = painter.diag_frame_meta()
+    let _ = capture_pass_budget(views.view_of(), size)?
+    let raw = pwe_observe_frame(ctx, mut k, painter, picture.scenery.mesh.indices.view_of(), views.view_of())?
+    let pixels = size[0u64].to_u64() * size[1u64].to_u64()
+    capture_coverage(mut raw, pixels)?
+    for i in 0u64..views.len() {
+        let name = views[i]
+        let key = pwe_buffer_key(name)
+        let .Some(index) = pwe_view_index(raw.view_of(), key) else { return .Err("GPU did not return '${key}'") }
+        let data = raw[index].1.view_of()
+        let stride = if key == "sight" { 16u64 } else { pe_render.diagnostic_channel_bpp(key) ?? 0u64 }
+        if data.len() != pixels * stride { return .Err("incomplete capture pass '${key}'") }
+        let preview = pe_render.diag_render_preview_rgba(name, data, stride, size[0u64], exposure, picture.lens.near, picture.lens.far, .None)
+        write_capture_png(capture_pass_path(path, names[i]), size, preview.view_of())?
+    }
+    .Ok(())
+}

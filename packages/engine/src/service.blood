@@ -92,7 +92,8 @@ pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
     let edits = match svc.plugins.commands.get_view(op) { .Some(def) => def.effect is .Edit, .None => false }
     let saves = edits && !j_opt_bool(args, "dryRun", false)
     if saves { svc.check_hold()? }
-    if saves && extract_request_key(args) is .Ok(key) {
+    // The native Fab host verifies the local decision before reading a receipt.
+    if saves && op != "fab.acquire" && extract_request_key(args) is .Ok(key) {
         if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
     }
     let head = svc.store.branch_head(sess.branch)?
@@ -118,7 +119,12 @@ pub fn ProjectStore.author_snapshot(st: ProjectStore, mut ctx: pe_plugin.AuthorC
         project.bake_inputs(mut ctx)
         return .Ok(.Some(move project))
     }
-    if op == "fluid.bake" {
+    if op == "fab.import" && ctx.grants.has(.Stage) && pe_plugin.fab_surface_request(args) {
+        let project = st.read_revision(ctx.revision)?
+        ctx.surface_cooker = .Some(fab_surface_cooker(project,args)?)
+        return .Ok(.Some(move project))
+    }
+    if op == "fluid.bake" || op == "fab.credits" {
         let project = st.read_revision(ctx.revision)?
         ctx.asset_records = project.asset_records()
         return .Ok(.Some(move project))

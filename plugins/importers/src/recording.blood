@@ -15,17 +15,25 @@ pub fn recording_member(name: str, raw: [u8], settings: std.json.Value, fab: boo
     -> RecordingMember fails { ImportError } {
     let chosen = if fab { mo_json_str(settings,"file","") } else { "" }
     if fab && raw.len()>2u64 && raw[0u64]==80u8 && raw[1u64]==75u8 {
-        let zip = parse_zip_archive(raw,0xffff_ffffu64)?
-        let selected: Option<str> = .None
-        for i in 0u64..zip.files.len() {
-            if zip.files.key_at(i) is .Some(file) && is_recording_name(file)
-                && (chosen.is_empty() || chosen==file) {
+        // Resolve one safe member first. Large textures beside it need no decode.
+        let entries = match pe_codec.fab_entries(raw) {
+            .Ok(found) => move found
+            .Err(reason) => fail .InvalidData { reason }
+        }
+        let selected: Option<u64> = .None
+        for i in 0u64..entries.len() {
+            let file = entries[i].name
+            if is_recording_name(file) && (chosen.is_empty() || chosen==file) {
                 if selected is .Some(_) { fail .InvalidFormat { reason:"multiple compatible files, specify settings.file" } }
-                selected = .Some(file.to_owned())
+                selected = .Some(i)
             }
         }
-        if selected is .Some(file) && zip.files.get_view(file) is .Some(data) {
-            return RecordingMember {name:file.clone(),content:.Some(data.to_owned())}
+        if selected is .Some(at) {
+            let data = match entries[at].decode(raw) {
+                .Ok(decoded) => move decoded
+                .Err(reason) => fail .InvalidData { reason }
+            }
+            return RecordingMember {name:entries[at].name.clone(),content:.Some(move data)}
         }
         fail .InvalidFormat {reason:"recording not found in source archive"}
     }

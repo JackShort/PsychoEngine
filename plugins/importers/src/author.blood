@@ -404,6 +404,15 @@ priv fn write_project_model_record(
 priv fn fab_source_record(
     mut ctx: pe_plugin.AuthorCtx, digest: str, settings: std.json.Value, args: std.json.Value,
 ) -> (std.json.Value,bool) fails { pe_plugin.PluginError } {
+    if ctx.project_backed {
+        let source = fab_vault(mut ctx,digest)?
+        if !source.is_object() || mo_json_str(source,"digest","")!=digest
+            || mo_json_str(source,"provider","")!="Fab" || !mo_json_bool(source,"free",false) {
+            fail pe_plugin.refused("invalid_data","Missing or mismatched private Fab receipt","{}")
+        }
+        return (move source,true)
+    }
+    // Folderless authoring hosts can supply an in-memory source list.
     let original = std.json.object()
     original.push("digest", j_str(digest))
     original.push("file", j_str(mo_json_str(args, "file", mo_json_str(settings, "file", ""))))
@@ -450,16 +459,11 @@ priv fn stage_fab_recording(
     if pe_codec.digest(cooked.view_of())!=cooked_digest { fail pe_plugin.refused("digest_mismatch","recording changed before storage","{}") }
     let packed = std.json.object()
     if reply.get_view("settings") is .Some(.Object { keys,values }) {
-        for i in 0u64..keys.len() { if keys[i]!="provenance" { packed.push(keys[i],values[i]) } }
+        for i in 0u64..keys.len() { if !fab_protected_setting(keys[i]) { packed.push(keys[i],values[i]) } }
     }
     packed.push("provenance",source)
     let author = mo_json_str(source,"seller","")
-    let license = match mo_json_str(source,"license","") {
-        "CC-BY" => "CC BY 4.0"
-        "CC0" | "CC-0" => "CC0 1.0"
-        "MIT" => "MIT"
-        _ => if catalogued { "Fab Standard" } else { "" }
-    }
+    let license = fab_record_license(source,catalogued)
     let rec = imp_build_asset_record_val(cooked_digest,cooked.len(),author,license,catalogued,packed.finish(),"wav")
     let details = std.json.object()
     details.push("id", j_str(id))
@@ -483,7 +487,7 @@ priv fn stage_fab_prototype(
     }
     let (source,catalogued) = fab_source_record(mut ctx,digest,settings,args)?
     let file = mo_json_str(source, "file", "")
-    let result = import_prototype_asset(file, raw, settings) catch {
+    let result = import_prototype_local(file, raw, settings, ctx.project_backed) catch {
         e => fail pe_plugin.refused("import_failed", e.message(), "{}")
     }
     let page = std.json.Value.parse(result.page.json()) catch {
@@ -493,19 +497,14 @@ priv fn stage_fab_prototype(
     if settings is .Object { keys, values } {
         for i in 0u64..keys.len() {
             let k = keys[i]
-            if k != "page" && k != "importer" && k != "provenance" { packed.push(k, values[i]) }
+            if k != "page" && k != "importer" && !fab_protected_setting(k) { packed.push(k, values[i]) }
         }
     }
     packed.push("page", page)
     packed.push("importer", j_u64(1u64))
     packed.push("provenance", source)
     let author = mo_json_str(source, "seller", "")
-    let license = match mo_json_str(source, "license", "") {
-        "CC-BY" => "CC BY 4.0"
-        "CC0" | "CC-0" => "CC0 1.0"
-        "MIT" => "MIT"
-        _ => if catalogued { "Fab Standard" } else { "" }
-    }
+    let license = fab_record_license(source,catalogued)
     let rec = imp_build_asset_record_val(result.page.digest, result.bytes.len(), author, license, catalogued, packed.finish(), "prototype")
     let details = std.json.object()
     details.push("id", j_str(id))
@@ -1644,14 +1643,17 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
         // ====================================================================
         if cmd == "fab.policy" {
             ctx.require_grant(.Read, cmd)?
-            let accepted = false
             let agreement = "https://www.fab.com/eula"
             let prompt = "I have read and agree to the [Fab End User License Agreement](https://www.fab.com/eula)."
-            if ctx.file("fab/policy.json")? is .Some(txt) {
-                if (try std.json.Value.parse(txt)) is .Ok(pv) {
-                    accepted = mo_json_bool(pv, "accepted", false)
-                    agreement = mo_json_str(pv, "agreement", agreement)
-                    prompt = mo_json_str(pv, "prompt", prompt)
+            // The project's own files can neither change the terms nor
+            // prove consent. A detached plugin has no accepted decision.
+            let accepted = false
+            let transfer = 0u64
+            if ctx.project_backed {
+                let reply = ctx.script("fab.access", cmd, "")?
+                if (try std.json.Value.parse(reply)) is .Ok(gate) {
+                    accepted = mo_json_bool(gate, "accepted", false)
+                    transfer = mo_json_u64(gate, "transferBytes", 0u64)
                 }
             }
             let eligible = Vec.with_capacity<std.json.Value>(3u64)
@@ -1677,6 +1679,7 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             o.push("scope", j_str("per actor and project"))
             o.push("mode", j_str("anonymous"))
             o.push("maxBytes", j_u64(4u64 * 1024u64 * 1024u64 * 1024u64))
+            o.push("transferBytes", j_u64(transfer))
             o.push("freeOnly", j_bool(true))
             o.push("eligible", j_list(move eligible))
             o.push("excluded", j_list(move excluded))
@@ -1754,7 +1757,7 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
                     listings.push(imp_json_obj_set(gv, "assets", j_list(move ga)))
                 }
             }
-            if listings.is_empty() {
+            if listings.is_empty() && !ctx.project_backed {
                 if ctx.record("fab/credits.json")? is .Some(txt) {
                     if (try std.json.Value.parse(txt)) is .Ok(cv) {
                         if cv is .List { items } {
@@ -1770,101 +1773,11 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
         }
         if cmd == "fab.sources" {
             ctx.require_grant(.Read, cmd)?
-            let q_lower = std.text.lower(mo_json_str(args, "search", ""))
-            let all_rows = Vec.new<std.json.Value>()
-            if ctx.file("fab/sources.json")? is .Some(txt) {
-                if (try std.json.Value.parse(txt)) is .Ok(sv) {
-                    if sv is .List { items } {
-                        for i in 0u64..items.len() {
-                            if q_lower.is_empty() || std.text.lower(encode_json_val(items[i])).contains(q_lower) {
-                                all_rows.push(items[i].clone())
-                            }
-                        }
-                    }
-                }
-            }
-            all_rows.sort_by(|a: std.json.Value, b: std.json.Value| -> Ordering {
-                pe_codec.cmp_str_bytes(mo_json_str(a, "digest", ""), mo_json_str(b, "digest", ""))
-            })
-            let anchor_str = encode_json_val(j_list(all_rows.clone()))
-            let anchor_b: [u8] = anchor_str
-            let bind = pe_codec.digest(anchor_b)
-            let start: u64 = 0u64
-            if mo_json_opt_str(args, "cursor")? is .Some(cur) {
-                let parts = cur.split(":")
-                if parts.len() != 2u64 {
-                    fail pe_plugin.refused("invalid_request", "invalid cursor", "{}")
-                }
-                if parts[0u64] != bind {
-                    fail pe_plugin.refused("cursor_expired", "Fab source inventory changed", "{\"current\":\"${bind}\"}")
-                }
-                start = std.num.parse_u64(parts[1u64]) catch { _ => fail pe_plugin.refused("invalid_request", "invalid cursor", "{}") }
-                if start > all_rows.len() {
-                    fail pe_plugin.refused("invalid_request", "invalid cursor", "{}")
-                }
-            }
-            let raw_lim = mo_json_opt_i64(args, "limit")? ?? 25i64
-            let lim: u64 = if raw_lim < 1i64 { 1u64 } else if raw_lim > 250i64 { 250u64 } else { raw_lim.to_u64() }
-            let total = all_rows.len()
-            let end = if start + lim < total { start + lim } else { total }
-            let page_rows = Vec.with_capacity<std.json.Value>(end - start)
-            for i in start..end { page_rows.push(all_rows[i].clone()) }
-            let truncated = end < total
-            let o = std.json.object()
-            o.push("rows", j_list(move page_rows))
-            o.push("total", j_u64(total))
-            o.push("source", j_str(bind))
-            o.push("truncated", j_bool(truncated))
-            if truncated {
-                o.push("cursor", j_str("${bind}:${end}"))
-            } else {
-                o.push("cursor", std.json.Value.Null)
-            }
-            return encode_json_val(o.finish())
+            return fab_sources(mut ctx,args)?
         }
         if cmd == "fab.contents" {
             ctx.require_grant(.Read, cmd)?
-            let digest = mo_json_str(args, "digest", "")
-            if digest.is_empty() { fail pe_plugin.refused("invalid_request", "fab.contents requires digest", "{}") }
-            let file = mo_json_str(args, "file", "source.glb")
-            let .Some(raw) = ctx.stored(digest, "raw")? else {
-                fail pe_plugin.refused("not_found", "stored Fab source ${digest} not found", "{}")
-            }
-            let rows = Vec.new<std.json.Value>()
-            if detect_format(file, raw.view_of()) == .Zip {
-                let archive = parse_zip_archive(raw.view_of(), ImportLimits.default().max_file_bytes) catch {
-                    e => fail pe_plugin.refused("invalid_data", e.message(), "{}")
-                }
-                let keys = archive.files.keys_view()
-                for i in 0u64..keys.len() {
-                    let k = keys[i]
-                    let v = archive.files.val(i)
-                    let ro = std.json.object()
-                    ro.push("file", j_str(k))
-                    ro.push("bytes", j_u64(v.len()))
-                    ro.push("format", j_str(detect_format(k, v.view_of()).name()))
-                    rows.push(ro.finish())
-                }
-            } else {
-                let sc = import_scene_auto(file, raw.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {}) catch {
-                    e => fail pe_plugin.refused("invalid_data", e.message(), "{}")
-                }
-                let ro = std.json.object()
-                ro.push("file", j_str(file))
-                ro.push("format", j_str(sc.format.name()))
-                ro.push("nodes", j_u64(sc.nodes.len()))
-                ro.push("meshes", j_u64(sc.meshes.len()))
-                ro.push("triangles", j_u64(sc.total_triangles()))
-                ro.push("materials", j_u64(sc.materials.len()))
-                ro.push("clips", j_u64(sc.animations.len()))
-                ro.push("morphTargets", j_u64(sc.total_morph_targets()))
-                rows.push(ro.finish())
-            }
-            let n = rows.len()
-            let o = std.json.object()
-            o.push("rows", j_list(move rows))
-            o.push("total", j_u64(n))
-            return encode_json_val(o.finish())
+            return fab_contents(mut ctx,args)?
         }
         if cmd == "fab.import" {
             ctx.require_grant(.Stage, cmd)?
@@ -1881,29 +1794,24 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
                 .Some(sv) => sv.to_owned()
                 .None => std.json.object().finish()
             }
+            if pe_plugin.fab_surface_request(args) {
+                return stage_fab_surface(mut ctx,id,digest,raw.view_of(),settings_val,args)?
+            }
             if mo_json_str(args,"kind","")=="audio" {
                 return stage_fab_recording(mut ctx,id,digest,raw.view_of(),settings_val,args)?
             }
             if mo_json_str(args, "kind", "") == "prototype" {
                 return stage_fab_prototype(mut ctx, id, digest, raw.view_of(), settings_val, args)?
             }
-            let cooked = import_model_asset(file, raw.view_of(), std.json.encode<std.json.Value>(settings_val)) catch {
-                e => fail pe_plugin.refused("import_failed", e.message(), "{}")
-            }
-            let blen = cooked.vmd1_bytes.len()
-            let new_dig = ctx.keep("model", move cooked.vmd1_bytes)
-            let asset_rec = write_project_model_record(mut ctx, id, new_dig, blen, "Fab", "Fab Standard", false, settings_val)
-            let rep_v = std.json.Value.parse(cooked.report_json) catch { _ => std.json.object().finish() }
-            let details = std.json.object()
-            details.push("id", j_str(id))
-            details.push("digest", j_str(new_dig))
-            details.push("asset", asset_rec)
-            details.push("report", rep_v)
-            return encode_json_val(details.finish())
+            return stage_fab_model(mut ctx,id,digest,file,raw.view_of(),settings_val,args)?
         }
         if cmd == "fab.acquire" || cmd == "fab.files" {
             ctx.require_grant(.Acquire, cmd)?
-            fail pe_plugin.refused("fab_transport_required", "${cmd} requires host Fab network catalog transport", "{}")
+            let reply = ctx.script("fab.access", cmd, "")?
+            if reply.is_empty() {
+                fail pe_plugin.refused("fab_transport_required", "${cmd} requires the native Fab host", "{}")
+            }
+            return reply
         }
         if cmd == "fab.search" || cmd == "fab.inspect" || cmd == "fab.sellers" {
             ctx.require_grant(.Read, cmd)?

@@ -1,0 +1,109 @@
+/// Bounded transfer for the consent-gated Fab metadata and asset bytes.
+/// Public lookups use the existing anonymous catalog handler.
+/// Never follow links from publisher text or public catalog fields.
+namespace pe
+
+priv const FAB_AGENT_BASE: str = "https://www.fab.com/p/agents/"
+priv const FAB_CATALOG_LIMIT: u64 = 12u64 * 1024u64 * 1024u64
+priv const FAB_URL_LIMIT: u64 = 32768u64
+
+priv fn fab_network_fault() -> engine.EngineFault {
+    engine.EngineFault.new("fab_network", "Fab request failed. Check connectivity, response size and timeout.")
+}
+
+priv fn fab_bad_catalog() -> engine.EngineFault {
+    engine.EngineFault.new("fab_response", "Invalid Fab catalog response")
+}
+
+// Supply a fixed-format config on stdin to avoid leaking queries in argv.
+// The host always reaps the process, including on size, I/O or timeout errors.
+priv fn fab_read_pipe(mut child: std.sys.IoChild, url: str, size: u64) -> Result<std.bytes.Bytes, engine.EngineFault>
+needs { std.sys.Process } {
+    let limit = if size == 0u64 { FAB_CATALOG_LIMIT } else { size }
+    let header = if size == 0u64 { "header = \"Accept: application/json\"\n" } else { "" }
+    let request = "url = \"${url}\"\n${header}"
+    child.write_all(std.bytes.of_str(request).view_of()) catch { _ => return .Err(fab_network_fault()) }
+    child.close_stdin()
+    let body = std.bytes.Bytes.with_capacity(if size == 0u64 { 65536u64 } else { size + 4u64 })
+    let part = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        part.clear()
+        let n = child.read_stdout_some(mut part) catch { _ => return .Err(fab_network_fault()) }
+        if n == 0u64 { break }
+        // Older curl versions cannot bound chunked transfers. Keep the
+        // final status bytes in budget and never grow a binary past it.
+        if n > limit + 4u64 - body.len() { return .Err(fab_network_fault()) }
+        body.push_bytes(part.view_of())
+    }
+    let status = child.wait_within(2_000_000_000u64) catch { _ => return .Err(fab_network_fault()) }
+    if !(status is .Some(std.sys.Exit.Code { code: 0u8 })) { return .Err(fab_network_fault()) }
+    .Ok(move body)
+}
+
+priv fn fab_http_error(code: u64) -> engine.EngineFault {
+    let message = match code {
+        429u64 => "Fab rate limit reached. Back off before another request."
+        403u64 => "Fab declined anonymous access. Check availability, license, age and region restrictions."
+        404u64 => "Fab listing is missing or unavailable."
+        _ => "Fab request failed. Check the search parameters or try again later."
+    }
+    let retry = if code == 429u64 { "backoff" } else { "inspect" }
+    // Remote error pages and publisher text must not be copied into host diagnostics.
+    engine.EngineFault.with_detail("fab_http", message, "{\"status\":${code},\"retry\":\"${retry}\"}")
+}
+
+priv fn fab_http_length(bytes: [u8]) -> Result<u64, engine.EngineFault> {
+    if bytes.len() < 4u64 { return .Err(fab_bad_catalog()) }
+    let end = bytes.len() - 4u64
+    if bytes[end] != 10u8 { return .Err(fab_bad_catalog()) }
+    let code = 0u64
+    for i in (end + 1u64)..bytes.len() {
+        if !std.text.is_ascii_digit(bytes[i]) { return .Err(fab_bad_catalog()) }
+        code = code * 10u64 + (bytes[i] - 48u8).to_u64()
+    }
+    if code != 200u64 { return .Err(fab_http_error(code)) }
+    .Ok(end)
+}
+
+// A zero size denotes JSON on a fixed API route, never an unbounded
+// download. A non-zero size must come from the approved listing's reply.
+priv fn fab_transfer(url: str, size: u64) -> Result<std.bytes.Bytes, engine.EngineFault>
+needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if size == 0u64 {
+        if !url.starts_with(FAB_AGENT_BASE) || url.len() > FAB_URL_LIMIT { return .Err(fab_bad_catalog()) }
+    } else if size > engine.FAB_MAX_BYTES || size > engine.FAB_TRANSFER_BYTES || !fab_delivery_url(url) {
+        return .Err(fab_bad_catalog())
+    }
+    let limit = if size == 0u64 { FAB_CATALOG_LIMIT } else { size }
+    let seconds = if size == 0u64 { 55u64 } else { 480u64 }
+    // Match the native Rust bridge. No shell, credentials, curlrc, redirects or URL globbing.
+    let cmd = fab_http_client()?
+    for arg in [
+        "--disable", "--config", "-", "--silent", "--globoff", "--proto", "=https",
+        "--connect-timeout", "20", "--max-time", "${seconds}", "--max-filesize", "${limit}",
+        "--write-out", "\n%{http_code}"
+    ] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, (seconds + 5u64) * 1_000_000_000u64)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch {
+        _ => return .Err(engine.EngineFault.new("fab_network", "Could not launch the system curl client."))
+    }
+    let result = fab_read_pipe(mut child, url, size)
+    child.abort()
+    let body = result?
+    let length = fab_http_length(body.view_of())?
+    if size != 0u64 && length != size {
+        return .Err(engine.EngineFault.new("fab_response", "File does not match the reported size"))
+    }
+    body.truncate(length)
+    .Ok(move body)
+}
+
+priv fn fab_json_get(url: str) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let body = fab_transfer(url, 0u64)?
+    let data = std.json.Value.parse_bytes(body.view_of()) catch { _ => return .Err(fab_bad_catalog()) }
+    if !data.is_object() { return .Err(fab_bad_catalog()) }
+    .Ok(move data)
+}

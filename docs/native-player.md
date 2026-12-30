@@ -622,12 +622,40 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"capture":"turn.png","passes":["lit","direct","indirect","normal"]}` | Also write `turn.lit.png`, `turn.direct.png`, `turn.indirect.png` and `turn.normal.png` from the same committed 3D frame. |
 | `{"fixedStep": true}` | Advance the simulation clock by one 60 Hz interval per frame, so writing a sequence of PNGs cannot skip gameplay ticks at normal playback speed. Save times, script deadlines and performance counters still follow wall time. Set it to `false` to resume real-time simulation. |
 | `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
 | `{"kill": true}` | End the program at once with code 9. Nothing is saved, as after a crash. |
 
 File names are relative to the script's folder.
+
+### Record lighting passes together
+
+Use one capture step for each output frame. This example records two successive ticks during play.
+
+```json
+[
+  {"fixedStep":true},
+  {"wait":{"tick":120}},
+  {"capture":"a.png","passes":["lit","direct","indirect","normal","unlit","ao"]},
+  {"capture":"b.png","passes":["lit","direct","indirect","normal","unlit","ao"]},
+  {"exit":true}
+]
+```
+
+The plain PNG includes the sky, post-processing and interface at display size. Sibling files show diagnostic shading on scene surfaces at the internal render size. Empty pixels can be black. `lit` is the shaded color before compositing, `unlit` is albedo, `normal` shows surface normals and `ao` shows material ambient occlusion. Other choices include `roughness`, `metallic`, `depth`, `shadow`, `velocity`, `bounce` and `specular`.
+
+You can include screen effects in the same list. Use these views with one gameplay camera.
+
+| Pass | Image |
+| --- | --- |
+| `ssao`, `contact` | Screen-space ambient visibility and contact shadow visibility. White means unoccluded. |
+| `cloud`, `cloudTransmittance` | Filtered cloud radiance and transmittance. Clear air gives black radiance and white transmittance. |
+| `linear` | Preview of the painted scene before temporal resolve, at internal resolution. |
+| `history` | Preview of the resolved history before particle overlays, at the history resolution. This can be larger than the other views when upscaling. |
+
+The PNGs for color buffers are exposure-adjusted previews. The player uses the committed camera, transforms and light data without advancing simulation or temporal history between views. Additional draws, readbacks and PNG encoding increase the time to record a frame. Use `fixedStep` for consecutive ticks and a separate uncaptured run for timing. Surface and screen views use two successive readback batches. Each batch allows up to 128 MiB including row padding. Reduce the window size or request fewer passes if either exceeds that limit.
 
 ## How it is built
 
