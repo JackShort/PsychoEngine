@@ -292,6 +292,7 @@ entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3
 | `opacity` | 0 to 1 | 1 | Share of the surface colour that the decal replaces |
 | `shape` | `box` or `disc` | `box` | `disc` fills the ellipse inside the footprint and leaves its corners |
 | `oneSided` | boolean | `false` | Paints only surfaces facing the brush's local +Y when enabled |
+| `pooled` | boolean | `false` | Combines all wet footprints on the receiver in one film above ordinary paint |
 | `edge` | 0 to 1 | 0.1 | Fraction of the footprint, from the rim inward, over which the decal fades |
 | `roughness` | 0 to 1 | surface's own, or the texture's | Replaces the roughness under the decal by the same coverage |
 | `texture` | surface asset ID | none | Paints the surface's colour times `color`, with its opacity, normal, roughness and metalness |
@@ -299,6 +300,12 @@ entity("tag",[0,.05,4],{Decal:{size:[2,1,2],color:"#c02010",shape:"disc",edge:.3
 | `normal` | 0 to 2 | 1 | Strength of the texture's normal map |
 | `emission` | 0 to 128 | 0 | Light the decal gives off, as a multiple of its colour, or of the colour of `emissive` |
 | `emissive` | surface asset ID | none | A second surface whose colour, times `color`, is the light the decal gives off |
+
+With `pooled` the renderer combines coverage, tint, normal and material at
+each pixel, independent of the order in which impacts arrive. Overlap fills
+gaps between the edges. A thin film retains more of the receiving surface's
+texture than a deep one. The simulation controls the footprint, roughness and
+drying time. Leave `pooled` off for ordinary, ordered layers such as signage.
 
 The box projects along local −Y. On a wall, rotate the brush so its +Y points along the wall's outward normal. By default both faces can receive paint. With `oneSided: true`, the reverse face receives no colour, glow, normal or material change. The decal fades over the outer tenth of its depth at each end of that axis, and on surfaces that run along the axis, where a footprint would smear into a streak. A surface takes the full decal where its normal is within 63° of the axis and none past 81°. A flat decal takes the metalness of a covered surface away by the same share. One with `metallic` or a texture replaces it. Baked lightmap light on a covered model takes the same change of colour. Glass and the glowing meshes of lamps are unchanged, and decals do not reach the sky, water or particles. Set [`receivesDecals`](models.md) to `false` on a Visual that should ignore all decals.
 

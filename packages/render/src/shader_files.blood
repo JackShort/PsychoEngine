@@ -219,7 +219,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     let lo=base_scale-1.;
     let hi=base_scale*r_step-1.;
-    let jittered=f.settings.y==0u&&any(f.lens.yz!=vec2f(0.));
+    let jittered=(f.settings.y&1u)==0u&&any(f.lens.yz!=vec2f(0.));
     let jz=select(.5,fract(hash2(vec2f(id.xy)+f32(id.z)*17.31)+f32(f.counts.w&31u)*.61803399),jittered);
     let dist=mix(lo,hi,jz);
     let p=f.eye.xyz+ray*dist;
@@ -272,7 +272,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     var cur=vec4f(min(scatter,vec3f(64.)),extinction);
 
-    if f.settings.y==0u&&f.prev_eye.w>3.5{
+    if (f.settings.y&1u)==0u&&f.prev_eye.w>3.5{
         let prev_clip=f.previous*vec4f(p_center,1.);
         let prev_uv=uv_for(prev_clip);
         let prev_d=length(p_center-f.prev_eye.xyz);
@@ -1820,6 +1820,15 @@ fn relief_link(slot:u32)->vec2u{
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
 fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
+
+
+
+    var mass=0.;
+    var open_area=1.;
+    var fluid_tint=vec3f(0.);
+    var fluid_glow=vec3f(0.);
+    var fluid_normal=vec3f(0.);
+    var fluid_response=vec3f(0.);
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -1856,6 +1865,8 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         var paint_rough=form.z;
         var paint_metal=more.w;
         var light=color;
+        let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;
+        var wet_normal=mapped;
         if form.w>0.{
             let slot=u32(form.w)-1u;
             let uv=q.xz*.5+.5;
@@ -1881,15 +1892,49 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
                 let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
                 let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
-                out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        if is_fluid{
+
+
+            let volume=a*(.27+.73*a);
+            open_area*=1.-a;
+            mass+=volume;
+            fluid_tint+=volume*color;
+            fluid_glow+=volume*light*more.y;
+            fluid_normal+=volume*wet_normal;
+            fluid_response+=volume*vec3f(max(0.,paint_rough),select(0.,1.,paint_rough>=0.),max(0.,paint_metal));
+            continue;
         }
         out.base=mix(out.base,color,a);
         if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
         out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
         out.glow=mix(out.glow,light*more.y,a);
         out.cover=max(out.cover,a);
+    }
+    if mass>1e-6{
+        let inv=1./mass;
+        let depth=mass/(mass+1.);
+        let coverage=1.-open_area;
+        let fill=smoothstep(.15,1.3,mass);
+
+
+        let normal_sum=fluid_normal*inv;
+        let grain=clamp(dot(out.base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
+        let transmission=mix(grain,1.,.23+.58*depth);
+        let c=fluid_tint*inv*transmission*(1.-.32*depth);
+        let response=fluid_response*inv;
+        let r=response.x+out.rough*max(0.,1.-response.y);
+        let detail=mix(.29,.59,depth);
+        out.normal=normalize(mix(out.normal,normal_sum,coverage*detail)+vec3f(1e-12,0.,0.));
+        out.base=mix(out.base,c,coverage);
+        out.rough=mix(out.rough,r,coverage*(.71+.29*fill));
+        out.metal=mix(out.metal,response.z,coverage);
+        out.glow=mix(out.glow,fluid_glow*inv,coverage);
+        out.cover=max(out.cover,coverage);
     }
     return out;
 }
@@ -8804,6 +8849,15 @@ struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
 
 fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
+
+
+
+    var mass=0.;
+    var open_area=1.;
+    var fluid_tint=vec3f(0.);
+    var fluid_glow=vec3f(0.);
+    var fluid_normal=vec3f(0.);
+    var fluid_response=vec3f(0.);
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -8843,6 +8897,8 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         var paint_rough=form.z;
         var paint_metal=more.w;
         var light=color;
+        let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;
+        var wet_normal=mapped;
         if form.w>0.{
 
 
@@ -8873,15 +8929,49 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
                 let d=s.detail*more.z;
 
                 let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
-                out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        if is_fluid{
+
+
+            let volume=a*(.27+.73*a);
+            open_area*=1.-a;
+            mass+=volume;
+            fluid_tint+=volume*color;
+            fluid_glow+=volume*light*more.y;
+            fluid_normal+=volume*wet_normal;
+            fluid_response+=volume*vec3f(max(0.,paint_rough),select(0.,1.,paint_rough>=0.),max(0.,paint_metal));
+            continue;
         }
         out.base=mix(out.base,color,a);
         if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
         out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
         out.glow=mix(out.glow,light*more.y,a);
         out.cover=max(out.cover,a);
+    }
+    if mass>1e-6{
+        let inv=1./mass;
+        let depth=mass/(mass+1.);
+        let coverage=1.-open_area;
+        let fill=smoothstep(.15,1.3,mass);
+
+
+        let normal_sum=fluid_normal*inv;
+        let grain=clamp(dot(out.base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
+        let transmission=mix(grain,1.,.23+.58*depth);
+        let c=fluid_tint*inv*transmission*(1.-.32*depth);
+        let response=fluid_response*inv;
+        let r=response.x+out.rough*max(0.,1.-response.y);
+        let detail=mix(.29,.59,depth);
+        out.normal=normalize(mix(out.normal,normal_sum,coverage*detail)+vec3f(1e-12,0.,0.));
+        out.base=mix(out.base,c,coverage);
+        out.rough=mix(out.rough,r,coverage*(.71+.29*fill));
+        out.metal=mix(out.metal,response.z,coverage);
+        out.glow=mix(out.glow,fluid_glow*inv,coverage);
+        out.cover=max(out.cover,coverage);
     }
     return out;
 }
@@ -20544,9 +20634,12 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         cur_rgb=clamp(taa_untonemap(clamp(rec_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
-    if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
 
-        return vec4f(cur_rgb,with_state(out_w,select(select(FRESH,0u,f.settings.y>0u),LEFT,moves)));
+
+    let cut_history=(f.settings.y&1u)!=0u;
+    if any(abs(old-.5)>vec2f(.5))||cut_history{
+
+        return vec4f(cur_rgb,with_state(out_w,select(select(FRESH,0u,cut_history),LEFT,moves)));
     }
 
     let dim=f.screen.zw;
@@ -20874,7 +20967,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         let correction=(2.*current.rgb-around.cross_x)*gain.x+(2.*current.rgb-around.cross_y)*gain.y;
         let reach=min(current.rgb*.24+vec3f(.002),(around.cross_hi-around.cross_lo)*.22);
         let delta=clamp(correction*mix(.42,.45,moving),-reach,reach);
-        let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
+        let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),!cut_history&&jittered);
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
@@ -21856,7 +21949,7 @@ fn histogram_adapt(@builtin(local_invocation_index) lid:u32){
     let goal=clamp(key/max(avg_lum,1e-4),f.exposure_ctrl.y,f.exposure_ctrl.z);
     let dt=clamp(abs(f.eye.w-f.view.w),1./120.,.25);
     let rate=1.-exp(-dt*max(.05,f.exposure_ctrl.w));
-    let has_prev=exposure_buf.state.w>.5&&f.settings.y==0u;
+    let has_prev=exposure_buf.state.w>.5&&(f.settings.y&1u)==0u;
     let adapted=select(goal,mix(exposure_buf.state.x,goal,rate),has_prev);
     exposure_buf.state=vec4f(adapted,goal,avg_lum,1.);
 }

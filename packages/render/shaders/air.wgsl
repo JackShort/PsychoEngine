@@ -215,7 +215,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     let lo=base_scale-1.;
     let hi=base_scale*r_step-1.;
-    let jittered=f.settings.y==0u&&any(f.lens.yz!=vec2f(0.));
+    let jittered=(f.settings.y&1u)==0u&&any(f.lens.yz!=vec2f(0.));
     let jz=select(.5,fract(hash2(vec2f(id.xy)+f32(id.z)*17.31)+f32(f.counts.w&31u)*.61803399),jittered);
     let dist=mix(lo,hi,jz);
     let p=f.eye.xyz+ray*dist;
@@ -268,7 +268,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     }
     var cur=vec4f(min(scatter,vec3f(64.)),extinction);
     // Temporal reprojection into previous frame's froxel scatter grid.
-    if f.settings.y==0u&&f.prev_eye.w>3.5{
+    if (f.settings.y&1u)==0u&&f.prev_eye.w>3.5{
         let prev_clip=f.previous*vec4f(p_center,1.);
         let prev_uv=uv_for(prev_clip);
         let prev_d=length(p_center-f.prev_eye.xyz);
