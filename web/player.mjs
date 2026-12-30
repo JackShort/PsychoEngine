@@ -8031,6 +8031,20 @@ export class Game {
     throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Game copy failed'))
   }
 
+  // An explicit level reset builds a complete new run before replacing the
+  // old one. A guest, navigation payload or edit can still fail after that
+  // point, so those callers must retain their ordinary staged copies.
+  resetResident(seed, seat, level) {
+    if (typeof level !== 'string' || !level || this._gameWasm || this._navTiles?.byteLength ||
+        this._programs.length || this._edition || this._instrumented) return false
+    if (JSON.parse(this.levelStatus()).id !== level) return false
+    this.reset(seed, seat, level)
+    this._durations.length = 0
+    this._detailTicks.length = 0
+    this._lastTiming = null
+    return true
+  }
+
   reset(seed, seat, level) {
     const e = this._wasm()
     const hasSeed = Number.isInteger(seed) ? 1 : 0

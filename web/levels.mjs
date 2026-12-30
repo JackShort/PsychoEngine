@@ -304,7 +304,16 @@ export class LevelStream {
     }
   }
 
-  // Reset, restore and seek are two-phase. Decode and replay on a private
+  // No resource transaction is necessary on an explicit retry of the
+  // current discrete level. Keep pending transitions on the staged path.
+  resetResident(game,{seed,seat,level}){
+    if(this.index.stream||this.job||this.warm||typeof level!=='string'||
+       !Object.hasOwn(this.index.scenes,level)||!game.resetResident?.(seed,seat,level))return false
+    this.publish(undefined,game,false)
+    this.observe(game,JSON.parse(game.levelStatus()))
+    return true
+  }
+  // Other resets, restore and seek are two-phase. Decode and replay on a private
   // cursor, then replace the old recorder only after required data is valid.
   async navigate(game,renderer,mutate,beforeCommit){
     const next=game.navigationCopy()

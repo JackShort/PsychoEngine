@@ -1027,9 +1027,10 @@ function publishLevel(bundle,game,kept=false){
   }
   mustRefresh=true;rebuildLevel=true;levelHeld=false;frameClock.reset(true);shownTick=-1;controlKey=null
 }
-async function navigate(mutate,beforeCommit){
-  if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
-  else if(beforeCommit){
+async function navigate(mutate,beforeCommit,restart){
+  if(levels){
+    if(!restart||!levels.resetResident(g,restart))g=await levels.navigate(g,renderer,mutate,beforeCommit)
+  }else if(beforeCommit){
      const next=g.navigationCopy()
      try{mutate(next);beforeCommit()}catch(e){next.free();throw e}
      g.free();g=next
@@ -2002,7 +2003,7 @@ async function handle(data) {
       if(typeof videoSurfaces!=='undefined')videoSurfaces?.dispose()
       if(typeof lastAcousticsJson!=='undefined')lastAcousticsJson=''
       saveOpening.leave() // Or its run would take the place of the new one.
-      try{await navigate(next=>next.reset(data.seed,data.seat,data.level));if(typeof initEnhancedInput==='function')initEnhancedInput();return send('reset',{id})}
+      try{await navigate(next=>next.reset(data.seed,data.seat,data.level),undefined,data);if(typeof initEnhancedInput==='function')initEnhancedInput();return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
     case 'progress':
       try{g.offerProgress(JSON.stringify(data.document))}
