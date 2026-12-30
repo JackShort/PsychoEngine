@@ -3,9 +3,15 @@
 /// Manages ONLY explicitly opted-in hero figures (`actors: Vec<DeformedActor>` — 0 entries,
 /// 0 GPU buffers, 0 shader compiles, and O(1) CPU for unopted LBS crowds of 1,000+ units!).
 ///
-/// Each opted-in figure runs ONE compute pass per picture during `RenderStage.VertexDeform`,
-/// writing model-local deformed `(pos, normal, tangent)` (48 B / vertex) into its dedicated
-/// `SKIN_REPLACED` bank in `LivingModels.motion_buffer()`, which is then read directly by:
+/// Each opted-in figure runs ONE ordered compute sequence per picture during `RenderStage.VertexDeform`:
+///   - Stage 1 (`DEFORM_STAGE_DQ`): Dual-Quaternion GPU compute skinning (`dq_skin_deform`)
+///   - Stage 2A (`DEFORM_STAGE_CORRECTIVE`, optional per actor): GPU Pose-Driven RBF / PSD
+///     Corrective Shapes (`corrective_apply`) updating the bank in-place
+///   - Stage 2B (`DEFORM_STAGE_ML_DEFORMER`, optional per actor): GPU Neural ML Deformer
+///     (direct deltas or 32-mode GPU basis reconstruction via 128 B uniform upload) in-place
+///
+/// All stages write into the exact same per-figure `SKIN_REPLACED` bank in
+/// `LivingModels.motion_buffer()` (48 B / vertex model-local `(pos, normal, tangent)`), read once by:
 ///   - Main forward view (`main.wgsl`, skipping LBS in `deform()`)
 ///   - Depth prepass (`visual_depth`, exact `CMP_EQUAL` parity)
 ///   - Sun & lamp shadows (`caster_point` / `model_shadow`)
@@ -16,19 +22,52 @@ namespace pe_deformer
 
 /// Bitflags selecting which deformer stages run on an opted-in figure.
 pub const DEFORMER_STAGE_DQ: u32 = 1u32
-/// Reserved for Phase B pose-driven corrective shapes (shoulder/elbow).
+/// Stage 2A: GPU pose-driven RBF / PSD corrective shapes (shoulder/elbow/hip).
 pub const DEFORMER_STAGE_CORRECTIVE: u32 = 2u32
-/// Reserved for Phase B Neural ML Deformer.
+/// Stage 2B: GPU Neural ML Deformer corrective vertex deltas / basis reconstruction.
 pub const DEFORMER_STAGE_ML: u32 = 4u32
+
+/// Concise stage-flag aliases matching the UE Deformer Graph / Stage-2 specification.
+pub const DEFORM_STAGE_DQ: u32 = DEFORMER_STAGE_DQ
+pub const DEFORM_STAGE_CORRECTIVE: u32 = DEFORMER_STAGE_CORRECTIVE
+pub const DEFORM_STAGE_ML_DEFORMER: u32 = DEFORMER_STAGE_ML
 
 @derive(Copy, Eq, Show)
 pub struct DeformerStageFlags {
     pub bits: u32 = DEFORMER_STAGE_DQ
 }
 
-pub fn DeformerStageFlags.dq() -> DeformerStageFlags { DeformerStageFlags { bits: DEFORMER_STAGE_DQ } }
+pub fn DeformerStageFlags.dq() -> DeformerStageFlags {
+    DeformerStageFlags { bits: DEFORMER_STAGE_DQ }
+}
 
-pub fn DeformerStageFlags.has(f: DeformerStageFlags, bit: u32) -> bool { (f.bits & bit) != 0u32 }
+pub fn DeformerStageFlags.dq_corrective() -> DeformerStageFlags {
+    DeformerStageFlags { bits: DEFORMER_STAGE_DQ | DEFORMER_STAGE_CORRECTIVE }
+}
+
+pub fn DeformerStageFlags.all() -> DeformerStageFlags {
+    DeformerStageFlags { bits: DEFORMER_STAGE_DQ | DEFORMER_STAGE_CORRECTIVE | DEFORMER_STAGE_ML }
+}
+
+pub fn DeformerStageFlags.with_corrective(f: DeformerStageFlags) -> DeformerStageFlags {
+    DeformerStageFlags { bits: f.bits | DEFORMER_STAGE_CORRECTIVE }
+}
+
+pub fn DeformerStageFlags.with_ml(f: DeformerStageFlags) -> DeformerStageFlags {
+    DeformerStageFlags { bits: f.bits | DEFORMER_STAGE_ML }
+}
+
+pub fn DeformerStageFlags.enable(f: DeformerStageFlags, bit: u32) -> DeformerStageFlags {
+    DeformerStageFlags { bits: f.bits | bit }
+}
+
+pub fn DeformerStageFlags.disable(f: DeformerStageFlags, bit: u32) -> DeformerStageFlags {
+    DeformerStageFlags { bits: f.bits & ~bit }
+}
+
+pub fn DeformerStageFlags.has(f: DeformerStageFlags, bit: u32) -> bool {
+    (f.bits & bit) != 0u32
+}
 
 /// Opt-in registration descriptor for a single actor piece (strictly < 64 B, no large copy).
 pub struct DeformerOptInDesc {
@@ -45,6 +84,7 @@ pub struct DeformerOptInDesc {
 }
 
 /// Per-opted-in-figure GPU deformation state. Allocated ONLY for figures that explicitly opt in.
+/// Stage-2 corrective and ML vectors remain empty (0 heap & 0 GPU buffers) for DQ-only heroes.
 pub struct DeformedActor {
     pub entity_id: str
     pub actor: u64
@@ -69,23 +109,41 @@ pub struct DeformedActor {
     bound_table_id: u32 = 0u32
     bound_joints_id: u32 = 0u32
     bound_dq_id: u32 = 0u32
+    /// 0-or-1 Stage-2A GPU RBF corrective state (empty => 0 GPU buffers allocated).
+    corrective: Vec<ActorCorrectiveState> = []
+    /// 0-or-1 Stage-2B GPU ML Deformer state (empty => 0 GPU buffers allocated).
+    ml: Vec<ActorMlState> = []
 }
 
 priv fn DeformedActor.retire_all(move a: DeformedActor, mut dev: pe_gpu_abi.GpuDevice) {
-    if a.bg is .Some(bg) { let _ = dev.retire_resource(bg.lease) }
-    let _ = dev.retire_resource(a.rest_vb.lease)
-    let _ = dev.retire_resource(a.dq_buf.lease)
-    let _ = dev.retire_resource(a.params_buf.lease)
+    let DeformedActor { bg, rest_vb, dq_buf, params_buf, corrective, ml, .. } = move a
+    for item in move corrective {
+        let c = move item
+        c.retire_all(mut dev)
+    }
+    for item in move ml {
+        let m = move item
+        m.retire_all(mut dev)
+    }
+    if bg is .Some(b) { let _ = dev.retire_resource(b.lease) }
+    let _ = dev.retire_resource(rest_vb.lease)
+    let _ = dev.retire_resource(dq_buf.lease)
+    let _ = dev.retire_resource(params_buf.lease)
 }
 
 /// Host orchestrator managing opted-in mesh deformers (`pe-deformer`) across frames.
 /// Zero GPU allocations, zero heap allocations, and O(1) no-op when `actors.is_empty()`.
 pub struct DeformerHost {
     programs: Option<DqDeformerPrograms> = .None
+    corrective_programs: Option<CorrectiveDeformerPrograms> = .None
+    ml_programs: Option<MlDeformerPrograms> = .None
     pub actors: Vec<DeformedActor> = []
     pub correctives: CorrectiveShapeChain = CorrectiveShapeChain {}
     pub frame_epoch: u32 = 0u32
     pub dispatch_count: u64 = 0u64
+    pub dq_dispatch_count: u64 = 0u64
+    pub corrective_dispatch_count: u64 = 0u64
+    pub ml_dispatch_count: u64 = 0u64
     pub fault: Option<str> = .None
 }
 
@@ -95,7 +153,20 @@ pub fn DeformerHost.new() -> DeformerHost {
 
 /// True when zero figures have opted in and zero GPU shaders/buffers have been allocated.
 pub fn DeformerHost.is_dormant(h: view DeformerHost) -> bool {
-    h.actors.is_empty() && h.programs is .None
+    h.actors.is_empty()
+        && h.programs is .None
+        && h.corrective_programs is .None
+        && h.ml_programs is .None
+}
+
+/// True when the Stage-2A RBF corrective compute shader has been lazily compiled.
+pub fn DeformerHost.has_corrective_programs(h: view DeformerHost) -> bool {
+    h.corrective_programs is .Some(_)
+}
+
+/// True when the Stage-2B ML Deformer compute shader has been lazily compiled.
+pub fn DeformerHost.has_ml_programs(h: view DeformerHost) -> bool {
+    h.ml_programs is .Some(_)
 }
 
 /// Number of `SKIN_REPLACED` `VertexMotion` banks allocated by this host (0 for LBS crowds).
@@ -103,9 +174,43 @@ pub fn DeformerHost.allocated_bank_count(h: view DeformerHost) -> u64 {
     h.actors.len()
 }
 
-/// Number of per-actor GPU buffers owned by this host (`3 * actors.len()`, 0 when dormant).
+/// Number of Stage-2A corrective GPU buffers owned by opted-in figure `slot` (`0` for DQ-only).
+pub fn DeformerHost.actor_corrective_buffer_count(h: view DeformerHost, slot: u64) -> u64 {
+    if slot >= h.actors.len() || h.actors[slot].corrective.is_empty() { return 0u64 }
+    h.actors[slot].corrective[0u64].gpu_buffer_count()
+}
+
+/// Number of Stage-2B ML Deformer GPU buffers owned by opted-in figure `slot` (`0` for DQ-only).
+pub fn DeformerHost.actor_ml_buffer_count(h: view DeformerHost, slot: u64) -> u64 {
+    if slot >= h.actors.len() || h.actors[slot].ml.is_empty() { return 0u64 }
+    h.actors[slot].ml[0u64].gpu_buffer_count()
+}
+
+/// Total per-actor GPU buffers owned by opted-in figure `slot` (`3` for DQ-only; `+3` for corrective; `+2..3` for ML).
+pub fn DeformerHost.actor_gpu_buffer_count(h: view DeformerHost, slot: u64) -> u64 {
+    if slot >= h.actors.len() { return 0u64 }
+    3u64 + h.actor_corrective_buffer_count(slot) + h.actor_ml_buffer_count(slot)
+}
+
+/// Total Stage-2A corrective GPU buffers allocated across all actors (`0` if none attached).
+pub fn DeformerHost.corrective_gpu_buffer_count(h: view DeformerHost) -> u64 {
+    let n = 0u64
+    for i in 0u64..h.actors.len() { n += h.actor_corrective_buffer_count(i) }
+    n
+}
+
+/// Total Stage-2B ML Deformer GPU buffers allocated across all actors (`0` if none attached).
+pub fn DeformerHost.ml_gpu_buffer_count(h: view DeformerHost) -> u64 {
+    let n = 0u64
+    for i in 0u64..h.actors.len() { n += h.actor_ml_buffer_count(i) }
+    n
+}
+
+/// Total per-actor GPU buffers owned by this host (`3 * actors.len()` for DQ-only; `0` when dormant).
 pub fn DeformerHost.gpu_buffer_count(h: view DeformerHost) -> u64 {
-    h.actors.len() * 3u64
+    let n = 0u64
+    for i in 0u64..h.actors.len() { n += h.actor_gpu_buffer_count(i) }
+    n
 }
 
 /// Number of currently active opted-in figures.
@@ -142,6 +247,31 @@ priv fn DeformerHost.ensure_programs(mut h: DeformerHost, mut dev: pe_gpu_abi.Gp
     }
     h.programs = .Some(move made)
     .Ok(())
+}
+
+priv fn DeformerHost.ensure_corrective_programs(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice) -> Result<(), str> {
+    if h.corrective_programs is .Some(_) { return .Ok(()) }
+    let made = CorrectiveDeformerPrograms.create(mut dev) catch {
+        err => return .Err("pe-deformer corrective shader/pipeline compile failed: ${err}")
+    }
+    h.corrective_programs = .Some(move made)
+    .Ok(())
+}
+
+priv fn DeformerHost.ensure_ml_programs(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice) -> Result<(), str> {
+    if h.ml_programs is .Some(_) { return .Ok(()) }
+    let made = MlDeformerPrograms.create(mut dev) catch {
+        err => return .Err("pe-deformer ML shader/pipeline compile failed: ${err}")
+    }
+    h.ml_programs = .Some(move made)
+    .Ok(())
+}
+
+/// Updates the enabled stage mask (`DEFORM_STAGE_DQ`, `DEFORM_STAGE_CORRECTIVE`, `DEFORM_STAGE_ML_DEFORMER`)
+/// for opted-in figure `slot`.
+pub fn DeformerHost.set_actor_stages(mut h: DeformerHost, slot: u64, stages: DeformerStageFlags) {
+    if slot >= h.actors.len() { return }
+    h.actors[slot].stages = stages
 }
 
 /// Opts one skinned actor piece into single-pass GPU Dual-Quaternion skinning using `art.ModelVertex`
@@ -257,6 +387,8 @@ pub fn DeformerHost.opt_in_actor_gpu_verts(
 }
 
 /// Uploads a compact 32 B/joint `DualQuatGpu` palette for opted-in figure `slot` (Mode 0).
+/// When `slot` has Stage-2A RBF corrective shapes attached with `auto_pose_from_dq == true`,
+/// automatically evaluates the RBF weights from `dqs[j].real` (0 cost for DQ-only actors!).
 pub fn DeformerHost.set_actor_dq_palette(
     mut h: DeformerHost,
     mut dev: pe_gpu_abi.GpuDevice,
@@ -284,6 +416,16 @@ pub fn DeformerHost.set_actor_dq_palette(
     h.actors[slot].joint_count = need
     h.actors[slot].use_external_dq = true
     h.actors[slot].active = true
+
+    if !h.actors[slot].corrective.is_empty() && h.actors[slot].corrective[0u64].auto_pose_from_dq {
+        let quats = Vec.with_capacity<pe_math.Quat>(dqs.len())
+        for ji in 0u64..dqs.len() {
+            let r = std.simd.f32x4.to_array(dqs[ji].real)
+            quats.push(pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]))
+        }
+        let next_w = evaluate_driver_specs_cpu(h.actors[slot].corrective[0u64].driver_specs.view_of(), quats.view_of())
+        h.actors[slot].corrective[0u64].weights = move next_w
+    }
     .Ok(())
 }
 
@@ -312,6 +454,259 @@ pub fn DeformerHost.use_living_joints(mut h: DeformerHost, slot: u64) {
     if slot >= h.actors.len() { return }
     h.actors[slot].use_external_dq = false
     h.actors[slot].active = true
+}
+
+// ============================================================================
+// Stage-2A API: GPU Pose-Driven RBF / PSD Corrective Shapes (Pay-For-Play)
+// ============================================================================
+
+/// Attaches pose-driven RBF / PSD corrective shapes to opted-in figure `slot`.
+/// Lazily compiles `CORRECTIVE_APPLY_WGSL` and allocates sparse Vertex-CSR GPU buffers ONLY for
+/// this figure (0 allocations and 0 compute for DQ-only siblings and LBS crowds).
+pub fn DeformerHost.set_actor_corrective_shapes(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    targets: [CorrectiveShapeTarget],
+    global_strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if targets.is_empty() {
+        h.clear_actor_correctives(mut dev, slot)
+        return .Ok(())
+    }
+    h.ensure_corrective_programs(mut dev)?
+    let vcount = h.actors[slot].vertex_count
+    let made = ActorCorrectiveState.create(mut dev, vcount, targets, global_strength, max_delta)?
+    let prev = std.mem.replace(mut h.actors[slot].corrective, Vec.new<ActorCorrectiveState>())
+    for item in move prev {
+        let old = move item
+        old.retire_all(mut dev)
+    }
+    h.actors[slot].corrective.push(move made)
+    h.actors[slot].stages = h.actors[slot].stages.enable(DEFORMER_STAGE_CORRECTIVE)
+    let _ = h.correctives.register(CorrectiveLayerDesc {
+        actor_slot: slot.to_u32()
+        kind: .PoseSpaceShape
+        weight: pe_math.f32_clamp(deformer_sanitize_f32(global_strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        enabled: true
+    })
+    .Ok(())
+}
+
+/// Controls whether `set_actor_dq_palette` automatically drives corrective RBF weights from `dq.real`.
+pub fn DeformerHost.set_actor_corrective_auto_pose_from_dq(mut h: DeformerHost, slot: u64, enabled: bool) {
+    if slot >= h.actors.len() || h.actors[slot].corrective.is_empty() { return }
+    h.actors[slot].corrective[0u64].auto_pose_from_dq = enabled
+}
+
+/// Evaluates all RBF pose drivers for `slot` from explicit joint quaternions and stores the
+/// resulting per-target weights for the next GPU dispatch. Returns the evaluated weight vector.
+pub fn DeformerHost.evaluate_actor_correctives_from_quats(
+    mut h: DeformerHost,
+    slot: u64,
+    joint_quats: [pe_math.Quat],
+) -> Result<Vec<f32>, str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if h.actors[slot].corrective.is_empty() { return .Ok(Vec.new<f32>()) }
+    let w = evaluate_driver_specs_cpu(h.actors[slot].corrective[0u64].driver_specs.view_of(), joint_quats)
+    let ret = Vec.with_capacity<f32>(w.len())
+    for i in 0u64..w.len() { ret.push(w[i]) }
+    h.actors[slot].corrective[0u64].weights = move w
+    .Ok(move ret)
+}
+
+/// Sets explicit per-target corrective shape weights on `slot` (e.g. direct timeline/animation curves).
+/// Pass `global_strength >= 0.0` to also update the actor's corrective global multiplier.
+pub fn DeformerHost.set_actor_corrective_weights(
+    mut h: DeformerHost,
+    slot: u64,
+    weights: [f32],
+    global_strength: f32 = -1.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if h.actors[slot].corrective.is_empty() { return .Err("pe-deformer actor has no corrective shapes") }
+    let tc = h.actors[slot].corrective[0u64].target_count.to_u64()
+    let next = Vec.filled<f32>(tc, 0.0f32)
+    let n = std.num.min(tc, weights.len())
+    for i in 0u64..n {
+        next[i] = pe_math.f32_clamp(deformer_sanitize_f32(weights[i], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH)
+    }
+    h.actors[slot].corrective[0u64].weights = move next
+    if global_strength >= 0.0f32 {
+        h.actors[slot].corrective[0u64].global_strength = pe_math.f32_clamp(deformer_sanitize_f32(global_strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+    }
+    .Ok(())
+}
+
+/// Returns a snapshot of the last evaluated per-target corrective weights for `slot`.
+pub fn DeformerHost.actor_corrective_weights(h: view DeformerHost, slot: u64) -> Vec<f32> {
+    if slot >= h.actors.len() || h.actors[slot].corrective.is_empty() { return Vec.new<f32>() }
+    let src: view Vec<f32> = h.actors[slot].corrective[0u64].weights
+    let out = Vec.with_capacity<f32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+/// Retires all Stage-2A corrective GPU buffers on `slot` and clears `DEFORMER_STAGE_CORRECTIVE`.
+pub fn DeformerHost.clear_actor_correctives(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice, slot: u64) {
+    if slot >= h.actors.len() { return }
+    let prev = std.mem.replace(mut h.actors[slot].corrective, Vec.new<ActorCorrectiveState>())
+    for item in move prev {
+        let old = move item
+        old.retire_all(mut dev)
+    }
+    h.actors[slot].stages = h.actors[slot].stages.disable(DEFORMER_STAGE_CORRECTIVE)
+}
+
+// ============================================================================
+// Stage-2B API: GPU Neural ML Deformer (Direct Deltas + 32-Mode GPU Basis)
+// ============================================================================
+
+/// Uploads pre-evaluated per-vertex neural ML corrective deltas (Mode 0) for opted-in figure `slot`.
+/// Reuses existing Mode-0 GPU buffers in-place when already allocated; lazily compiles
+/// `ML_DEFORMER_APPLY_WGSL` on first use (0 cost for non-ML actors).
+pub fn DeformerHost.set_actor_ml_deltas(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    deltas: [MlVertexDeltaGpu],
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    let vcount = h.actors[slot].vertex_count
+    if deltas.len() < vcount.to_u64() {
+        return .Err("pe-deformer ML deltas must cover actor vertex_count")
+    }
+    h.ensure_ml_programs(mut dev)?
+    // Fast in-place update if already configured in Mode 0 with an allocated direct buffer
+    if !h.actors[slot].ml.is_empty()
+        && h.actors[slot].ml[0u64].ml_mode == ML_MODE_DIRECT_DELTAS
+        && h.actors[slot].ml[0u64].vertex_count == vcount
+    {
+        if h.actors[slot].ml[0u64].direct_or_mean_buf is .Some(buf) {
+            let raw = std.pod.slice_to_bytes<MlVertexDeltaGpu>(deltas[0u64..vcount.to_u64()])
+            dev.queue_write_buffer(buf, 0u32, raw) catch {
+                _ => return .Err("pe-deformer failed to update ML direct deltas")
+            }
+            h.actors[slot].ml[0u64].strength = sanitize_ml_strength(strength)
+            h.actors[slot].ml[0u64].max_delta = sanitize_ml_max_delta(max_delta)
+            h.actors[slot].stages = h.actors[slot].stages.enable(DEFORMER_STAGE_ML)
+            return .Ok(())
+        }
+    }
+    let made = ActorMlState.create_direct(mut dev, vcount, deltas, strength, max_delta)?
+    let prev = std.mem.replace(mut h.actors[slot].ml, Vec.new<ActorMlState>())
+    for item in move prev {
+        let old = move item
+        old.retire_all(mut dev)
+    }
+    h.actors[slot].ml.push(move made)
+    h.actors[slot].stages = h.actors[slot].stages.enable(DEFORMER_STAGE_ML)
+    let _ = h.correctives.register(CorrectiveLayerDesc {
+        actor_slot: slot.to_u32()
+        kind: .MlDeformer
+        weight: sanitize_ml_strength(strength)
+        enabled: true
+    })
+    .Ok(())
+}
+
+/// Uploads static GPU basis-mode neural deformer buffers (`mean_deltas[V]` optional +
+/// `basis_modes[mode_count * V]`) for opted-in figure `slot` (Mode 1).
+/// Subsequent frames call `set_actor_ml_basis_weights` with ONLY a 128-byte uniform upload!
+pub fn DeformerHost.set_actor_ml_basis_model(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    mean_deltas: [MlVertexDeltaGpu],
+    basis_modes: [MlVertexDeltaGpu],
+    mode_count: u32,
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    h.ensure_ml_programs(mut dev)?
+    let vcount = h.actors[slot].vertex_count
+    let made = ActorMlState.create_basis(mut dev, vcount, mean_deltas, basis_modes, mode_count, strength, max_delta)?
+    let prev = std.mem.replace(mut h.actors[slot].ml, Vec.new<ActorMlState>())
+    for item in move prev {
+        let old = move item
+        old.retire_all(mut dev)
+    }
+    h.actors[slot].ml.push(move made)
+    h.actors[slot].stages = h.actors[slot].stages.enable(DEFORMER_STAGE_ML)
+    let _ = h.correctives.register(CorrectiveLayerDesc {
+        actor_slot: slot.to_u32()
+        kind: .MlDeformer
+        weight: sanitize_ml_strength(strength)
+        enabled: true
+    })
+    .Ok(())
+}
+
+/// Uploads ONLY the 128-byte basis weights (`K <= 32` floats) for opted-in figure `slot` (Mode 1).
+/// Zero per-frame CPU vertex loops — full `K * V` basis reconstruction executes directly on GPU!
+pub fn DeformerHost.set_actor_ml_basis_weights(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    weights: [f32],
+    strength: f32 = 1.0f32,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if h.actors[slot].ml.is_empty() { return .Err("pe-deformer actor has no ML basis model attached") }
+    h.actors[slot].ml[0u64].upload_basis_weights(mut dev, weights, strength)
+}
+
+/// Attaches a compact 2-layer pose-to-basis MLP to an actor configured with an ML basis model.
+pub fn DeformerHost.set_actor_ml_pose_mlp(
+    mut h: DeformerHost,
+    slot: u64,
+    move mlp: MlDeformerPoseMlp,
+) -> Result<(), str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if h.actors[slot].ml.is_empty() { return .Err("pe-deformer actor has no ML basis model attached") }
+    h.actors[slot].ml[0u64].pose_mlp = .Some(move mlp)
+    .Ok(())
+}
+
+/// Evaluates the attached `MlDeformerPoseMlp` from `joint_quats` into `K <= 32` basis weights and
+/// uploads ONLY the 128-byte weights buffer to GPU (0 CPU vertex loops!).
+pub fn DeformerHost.evaluate_actor_ml_from_quats(
+    mut h: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+    slot: u64,
+    joint_quats: [pe_math.Quat],
+    strength: f32 = 1.0f32,
+) -> Result<Vec<f32>, str> {
+    if slot >= h.actors.len() { return .Err("unknown pe-deformer actor slot") }
+    if h.actors[slot].ml.is_empty() { return .Err("pe-deformer actor has no ML basis model attached") }
+    let w = match h.actors[slot].ml[0u64].pose_mlp {
+        .Some(ref_mlp) => ref_mlp.evaluate_weights(joint_quats)
+        .None => return .Err("pe-deformer actor has no MlDeformerPoseMlp attached")
+    }
+    h.actors[slot].ml[0u64].upload_basis_weights(mut dev, w.view_of(), strength)?
+    .Ok(move w)
+}
+
+/// Total per-frame basis-weights bytes uploaded to GPU for `slot` (128 B per update).
+pub fn DeformerHost.actor_ml_weights_upload_bytes(h: view DeformerHost, slot: u64) -> u64 {
+    if slot >= h.actors.len() || h.actors[slot].ml.is_empty() { return 0u64 }
+    h.actors[slot].ml[0u64].weights_upload_bytes_total
+}
+
+/// Retires all Stage-2B ML Deformer GPU buffers on `slot` and clears `DEFORMER_STAGE_ML`.
+pub fn DeformerHost.clear_actor_ml_deformer(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice, slot: u64) {
+    if slot >= h.actors.len() { return }
+    let prev = std.mem.replace(mut h.actors[slot].ml, Vec.new<ActorMlState>())
+    for item in move prev {
+        let old = move item
+        old.retire_all(mut dev)
+    }
+    h.actors[slot].stages = h.actors[slot].stages.disable(DEFORMER_STAGE_ML)
 }
 
 /// Retires one opted-in figure's `SKIN_REPLACED` stream (reverts that figure to LBS cleanly).
@@ -356,9 +751,11 @@ pub fn DeformerHost.prepare_frame(
     .Ok(active_count)
 }
 
-/// Enqueues compute `VertexJob`s on `LivingModels` during `RenderStage.VertexDeform`.
-/// Runs ONCE per picture per opted-in figure, feeding main view, depth, shadows, motion vectors,
-/// deferred VisBuffer, AND HWRT BLAS refit from the exact same deformed bank.
+/// Enqueues ordered compute `VertexJob`s on `LivingModels` during `RenderStage.VertexDeform`:
+///   `Stage 1 (DQ Skin)` -> `Stage 2A (RBF Corrective Shapes)` -> `Stage 2B (ML Deformer)`
+/// Runs ONCE per picture per opted-in figure into the exact same `SKIN_REPLACED` bank, feeding
+/// main view, depth, shadows, motion vectors, deferred VisBuffer, AND HWRT BLAS refit with
+/// 0 extra vertex copies and 0 double-skinning.
 /// Strictly O(1) instant return when dormant!
 pub fn DeformerHost.enqueue_vertex_jobs(
     mut h: DeformerHost,
@@ -366,12 +763,33 @@ pub fn DeformerHost.enqueue_vertex_jobs(
     mut k: pe_render.Keeper,
 ) -> bool {
     if h.actors.is_empty() { return true }
-    let .Some(prog) = h.programs else { return true }
+    let (dq_bgl_id, dq_pipe) = match h.programs {
+        .Some(p) => (p.bgl.id, p.pipe)
+        .None => return true
+    }
+    let has_cprog = h.corrective_programs is .Some(_)
+    let (corr_bgl_id, corr_pipe) = match h.corrective_programs {
+        .Some(p) => (p.bgl.id, p.pipe)
+        .None => (0u32, dq_pipe)
+    }
+    let has_mprog = h.ml_programs is .Some(_)
+    let (ml_bgl_id, ml_pipe, ml_dummy_id) = match h.ml_programs {
+        .Some(p) => (p.bgl.id, p.pipe, p.dummy_delta_buf.id)
+        .None => (0u32, dq_pipe, 0u32)
+    }
+
     let table_buf = living.motion_buffer()
     let joints_buf = living.joints_buffer()
     let ok = true
+
     for i in 0u64..h.actors.len() {
         if !h.actors[i].active || !h.actors[i].pending_dispatch { continue }
+        let vcount = h.actors[i].vertex_count
+        let dst_word = h.actors[i].dst_word
+        let groups = (vcount + 63u32) / 64u32
+        let stage1_ok = false
+
+        // --- Stage 1: Dual-Quaternion Compute Skinning ---
         let mode: u32 = if h.actors[i].use_external_dq { DQ_MODE_COMPACT_PALETTE } else { DQ_MODE_LIVING_MATS }
         let jbase = 0u32
         let jcount = h.actors[i].joint_count
@@ -382,7 +800,7 @@ pub fn DeformerHost.enqueue_vertex_jobs(
             }
         }
         let params = DqDeformParamsGpu {
-            counts: std.simd.u32x4.from_array([h.actors[i].vertex_count, h.actors[i].dst_word, jbase, std.num.max(jcount, 1u32)])
+            counts: std.simd.u32x4.from_array([vcount, dst_word, jbase, std.num.max(jcount, 1u32)])
             mode_flags: std.simd.u32x4.from_array([mode, h.actors[i].stages.bits, 0u32, 0u32])
         }
         if (try k.dev.queue_write_buffer(h.actors[i].params_buf, 0u32, std.pod.to_bytes<DqDeformParamsGpu>(params))) is .Err(_) {
@@ -398,7 +816,7 @@ pub fn DeformerHost.enqueue_vertex_jobs(
             if std.mem.replace(mut h.actors[i].bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
                 let _ = k.dev.retire_resource(old_bg.lease)
             }
-            let made_bg = try k.dev.create_bind_group(prog.bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            let made_bg = try k.dev.create_bind_group(dq_bgl_id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
                 pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].params_buf.id, offset: 0u32, size: DQ_DEFORM_PARAMS_BYTES.to_u32() },
                 pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].rest_vb.id, offset: 0u32, size: 0u32 },
                 pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].dq_buf.id, offset: 0u32, size: 0u32 },
@@ -420,16 +838,145 @@ pub fn DeformerHost.enqueue_vertex_jobs(
             }
         }
         if h.actors[i].bg is .Some(bg) {
-            let groups = (h.actors[i].vertex_count + 63u32) / 64u32
             living.register_vertex_job(pe_render.VertexJob {
-                pipe: prog.pipe
+                pipe: dq_pipe
                 data: bg
                 pose: .None
                 groups
             })
             h.actors[i].ever_dispatched = true
             h.actors[i].pending_dispatch = false
+            h.dq_dispatch_count += 1u64
             h.dispatch_count += 1u64
+            stage1_ok = true
+        }
+        if !stage1_ok { continue }
+
+        // --- Stage 2A: GPU Pose-Driven RBF / PSD Corrective Shapes (In-Place) ---
+        if has_cprog
+            && h.actors[i].stages.has(DEFORMER_STAGE_CORRECTIVE)
+            && !h.actors[i].corrective.is_empty()
+            && h.actors[i].corrective[0u64].has_active_weight()
+        {
+            let ubytes = pack_corrective_uniform_bytes(
+                vcount,
+                dst_word,
+                h.actors[i].corrective[0u64].target_count,
+                h.actors[i].corrective[0u64].global_strength,
+                h.actors[i].corrective[0u64].max_delta,
+                h.actors[i].corrective[0u64].weights.view_of(),
+            )
+            if (try k.dev.queue_write_buffer(h.actors[i].corrective[0u64].uniform_buf, 0u32, ubytes.view_of())) is .Err(_) {
+                h.fault = .Some("pe-deformer failed to write corrective uniform")
+                ok = false
+            } else {
+                let need_cbg = h.actors[i].corrective[0u64].bg is .None
+                    || h.actors[i].corrective[0u64].bound_table_id != table_buf.id
+                if need_cbg {
+                    if std.mem.replace(mut h.actors[i].corrective[0u64].bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_cbg) {
+                        let _ = k.dev.retire_resource(old_cbg.lease)
+                    }
+                    let made_cbg = try k.dev.create_bind_group(corr_bgl_id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+                        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].corrective[0u64].uniform_buf.id, offset: 0u32, size: CORRECTIVE_UNIFORM_BYTES.to_u32() },
+                        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].corrective[0u64].ranges_buf.id, offset: 0u32, size: 0u32 },
+                        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].corrective[0u64].entries_buf.id, offset: 0u32, size: 0u32 },
+                        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: table_buf.id, offset: 0u32, size: 0u32 },
+                    ])
+                    match made_cbg {
+                        .Ok(cbg) => {
+                            h.actors[i].corrective[0u64].bg = .Some(cbg)
+                            h.actors[i].corrective[0u64].bound_table_id = table_buf.id
+                        }
+                        .Err(_) => {
+                            h.fault = .Some("pe-deformer failed to create corrective bind group")
+                            ok = false
+                        }
+                    }
+                }
+                if h.actors[i].corrective[0u64].bg is .Some(cbg) {
+                    living.register_vertex_job(pe_render.VertexJob {
+                        pipe: corr_pipe
+                        data: cbg
+                        pose: .None
+                        groups
+                    })
+                    h.corrective_dispatch_count += 1u64
+                    h.correctives.dispatch_count += 1u64
+                    h.dispatch_count += 1u64
+                }
+            }
+        }
+
+        // --- Stage 2B: GPU Neural ML Deformer (Direct Deltas or 32-Mode Basis, In-Place) ---
+        if has_mprog
+            && h.actors[i].stages.has(DEFORMER_STAGE_ML)
+            && !h.actors[i].ml.is_empty()
+            && h.actors[i].ml[0u64].strength > 0.0f32
+        {
+            let ml_hdr = MlHeaderGpu {
+                counts: std.simd.u32x4.from_array([
+                    vcount,
+                    dst_word,
+                    h.actors[i].ml[0u64].mode_count,
+                    h.actors[i].ml[0u64].ml_mode,
+                ])
+                scalars: std.simd.f32x4.from_array([
+                    h.actors[i].ml[0u64].strength,
+                    h.actors[i].ml[0u64].max_delta,
+                    if h.actors[i].ml[0u64].has_mean { 1.0f32 } else { 0.0f32 },
+                    0.0f32,
+                ])
+            }
+            if (try k.dev.queue_write_buffer(h.actors[i].ml[0u64].uniform_buf, 0u32, std.pod.to_bytes<MlHeaderGpu>(ml_hdr))) is .Err(_) {
+                h.fault = .Some("pe-deformer failed to write ML header uniform")
+                ok = false
+            } else {
+                let b1_id = match h.actors[i].ml[0u64].direct_or_mean_buf {
+                    .Some(b) => b.id
+                    .None => ml_dummy_id
+                }
+                let b2_id = match h.actors[i].ml[0u64].basis_modes_buf {
+                    .Some(b) => b.id
+                    .None => ml_dummy_id
+                }
+                let need_mbg = h.actors[i].ml[0u64].bg is .None
+                    || h.actors[i].ml[0u64].bound_table_id != table_buf.id
+                    || h.actors[i].ml[0u64].bound_b1_id != b1_id
+                    || h.actors[i].ml[0u64].bound_b2_id != b2_id
+                if need_mbg {
+                    if std.mem.replace(mut h.actors[i].ml[0u64].bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_mbg) {
+                        let _ = k.dev.retire_resource(old_mbg.lease)
+                    }
+                    let made_mbg = try k.dev.create_bind_group(ml_bgl_id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+                        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: h.actors[i].ml[0u64].uniform_buf.id, offset: 0u32, size: ML_UNIFORM_BYTES.to_u32() },
+                        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b1_id, offset: 0u32, size: 0u32 },
+                        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: b2_id, offset: 0u32, size: 0u32 },
+                        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: table_buf.id, offset: 0u32, size: 0u32 },
+                    ])
+                    match made_mbg {
+                        .Ok(mbg) => {
+                            h.actors[i].ml[0u64].bg = .Some(mbg)
+                            h.actors[i].ml[0u64].bound_table_id = table_buf.id
+                            h.actors[i].ml[0u64].bound_b1_id = b1_id
+                            h.actors[i].ml[0u64].bound_b2_id = b2_id
+                        }
+                        .Err(_) => {
+                            h.fault = .Some("pe-deformer failed to create ML bind group")
+                            ok = false
+                        }
+                    }
+                }
+                if h.actors[i].ml[0u64].bg is .Some(mbg) {
+                    living.register_vertex_job(pe_render.VertexJob {
+                        pipe: ml_pipe
+                        data: mbg
+                        pose: .None
+                        groups
+                    })
+                    h.ml_dispatch_count += 1u64
+                    h.dispatch_count += 1u64
+                }
+            }
         }
     }
     ok
@@ -456,7 +1003,7 @@ pub fn DeformerHost.bind_hwrt_shared_views(
 }
 
 /// Releases every GPU buffer, bind group, shader, layout, and pipeline owned by `DeformerHost`
-/// with zero leaked GPU leases.
+/// (Stage 1 DQ, Stage 2A Corrective, and Stage 2B ML Deformer) with zero leaked GPU leases.
 pub fn DeformerHost.retire_all(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevice) {
     let old_actors = std.mem.replace(mut h.actors, Vec.new<DeformedActor>())
     for item in move old_actors {
@@ -466,6 +1013,14 @@ pub fn DeformerHost.retire_all(mut h: DeformerHost, mut dev: pe_gpu_abi.GpuDevic
     if std.mem.replace(mut h.programs, Option<DqDeformerPrograms>.None) is .Some(p_in) {
         let p = move p_in
         p.retire_all(mut dev)
+    }
+    if std.mem.replace(mut h.corrective_programs, Option<CorrectiveDeformerPrograms>.None) is .Some(cp_in) {
+        let cp = move cp_in
+        cp.retire_all(mut dev)
+    }
+    if std.mem.replace(mut h.ml_programs, Option<MlDeformerPrograms>.None) is .Some(mp_in) {
+        let mp = move mp_in
+        mp.retire_all(mut dev)
     }
     h.correctives.clear()
     h.frame_epoch = 0u32

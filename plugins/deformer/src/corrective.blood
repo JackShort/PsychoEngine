@@ -1,10 +1,32 @@
-/// Stage-2 corrective deformation seam for `pe-deformer` (Phase B extension point).
+/// Stage-2A GPU Pose-Driven RBF / PSD Corrective Shapes for `pe-deformer`.
 ///
-/// Designed so pose-driven shoulder/elbow corrective shapes (`PoseSpaceShape`) and neural
-/// ML Deformer layers (`MlDeformer`) execute directly in-place on the exact same
-/// `SKIN_REPLACED` model-local `(pos, normal, tangent)` stream immediately after Stage-1
-/// DQ skinning — with 0 core shader changes and 0 runtime cost while empty.
+/// Artist-authorable pose-space deformation (UE Pose Space Deformation / RBF Solver equivalent):
+///   - `CorrectivePoseDriver`: tracks driving bone `joint_idx`, target rotation `target_quat`,
+///     angular falloff `radius_rad`, optional swing/twist axis isolation (`CorrectiveAxisMask`),
+///     and RBF falloff kernel (`Smoothstep`, compact `Gaussian`, `Linear`, `Quadratic`).
+///   - `CorrectiveShapeTarget`: supports single or compound multi-driver combinations (`Multiply`,
+///     `Min`, `Max`, `Average`) with sparse or dense model-local `(delta_pos, delta_normal)`.
+///   - Vertex-CSR GPU packing (`CorrectiveVertRangeGpu` + `CorrectiveSparseEntryGpu`): stores
+///     ZERO bytes for unaffected vertices and early-outs untouched vertices on GPU, with ONE
+///     compact per-frame uniform upload (32 B header + 256 B weights for up to 64 targets).
+///   - `CORRECTIVE_APPLY_WGSL`: executes immediately after Stage-1 (`dq_skin_deform`) in the
+///     exact same `LivingModels.deform` compute pass, updating the `SKIN_REPLACED` bank in-place
+///     with Gram-Schmidt `(normal, tangent)` re-orthonormalization preserving `tangent.w` handedness.
+///
+/// 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, zero cost when dormant).
 namespace pe_deformer
+
+/// Maximum number of active pose-driven corrective targets evaluated per actor on GPU.
+pub const CORRECTIVE_MAX_TARGETS: u64 = 64u64
+/// Header bytes (32 B) + 64 f32 weights packed into 16 vec4f (256 B) = 288 B uniform buffer.
+pub const CORRECTIVE_UNIFORM_BYTES: u64 = 288u64
+pub const CORRECTIVE_VERT_RANGE_BYTES: u64 = 8u64
+pub const CORRECTIVE_SPARSE_ENTRY_BYTES: u64 = 32u64
+pub const CORRECTIVE_MAX_STRENGTH: f32 = 4.0f32
+
+// ============================================================================
+// Phase-A Stage-2 Seam Contracts (Preserved for Backwards Compatibility)
+// ============================================================================
 
 /// Kind of Stage-2 corrective deformation layer chained after Stage-1 skinning.
 @derive(Copy, Eq, Show)
@@ -24,7 +46,7 @@ pub struct CorrectiveLayerDesc {
     pub enabled: bool = true
 }
 
-/// Interface for Phase B Stage-2 corrective compute layers operating on a `SKIN_REPLACED` stream.
+/// Interface for Stage-2 corrective compute layers operating on a `SKIN_REPLACED` stream.
 pub trait CorrectiveShapeLayer {
     fn layer_kind(layer: view Self) -> CorrectiveLayerKind
     fn is_active(layer: view Self) -> bool
@@ -37,8 +59,7 @@ pub trait CorrectiveShapeLayer {
     ) -> bool
 }
 
-/// Zero-cost Stage-2 corrective chain placeholder owned by `DeformerHost`.
-/// Allocates 0 GPU buffers and executes in O(1) (`layers.is_empty()`) until Phase B layers attach.
+/// Zero-cost Stage-2 corrective chain registry owned by `DeformerHost`.
 pub struct CorrectiveShapeChain {
     pub layers: Vec<CorrectiveLayerDesc> = []
     pub dispatch_count: u64 = 0u64
@@ -60,4 +81,851 @@ pub fn CorrectiveShapeChain.register(mut c: CorrectiveShapeChain, desc: Correcti
 
 pub fn CorrectiveShapeChain.clear(mut c: CorrectiveShapeChain) {
     c.layers.clear()
+}
+
+// ============================================================================
+// Shared Deterministic Math Helpers (Used by Stage-2A & Stage-2B CPU Reference)
+// ============================================================================
+
+@deterministic
+pub fn deformer_sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@deterministic
+pub fn deformer_sanitize_vec3(v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        deformer_sanitize_f32(v.x, 0.0f32),
+        deformer_sanitize_f32(v.y, 0.0f32),
+        deformer_sanitize_f32(v.z, 0.0f32),
+    )
+}
+
+@deterministic
+pub fn deformer_safe_norm3(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let s = deformer_sanitize_vec3(v)
+    let l2 = s.length_squared()
+    if l2 > 1.0e-12f32 {
+        s.scale(1.0f32 / std.f32.sqrt(l2))
+    } else {
+        let fb = deformer_sanitize_vec3(fallback)
+        let fl2 = fb.length_squared()
+        if fl2 > 1.0e-12f32 { fb.scale(1.0f32 / std.f32.sqrt(fl2)) } else { pe_math.Vec3.unit_y() }
+    }
+}
+
+/// Re-orthonormalizes `(normal, tangent)` via Gram-Schmidt while strictly preserving `tangent.w`
+/// handedness (`+1.0`, `-1.0`, or `0.0` when tangent is absent). Matches WGSL bit-tightly.
+@deterministic
+pub fn deformer_orthonormalize_frame_cpu(
+    normal_in: pe_math.Vec3,
+    delta_normal: pe_math.Vec3,
+    tangent_in: pe_math.Vec4,
+) -> (pe_math.Vec3, pe_math.Vec4) {
+    let dn = deformer_sanitize_vec3(delta_normal)
+    let n_base = deformer_safe_norm3(normal_in, pe_math.Vec3.unit_y())
+    let n_out = if dn.length_squared() > 1.0e-14f32 {
+        deformer_safe_norm3(n_base.add(dn), n_base)
+    } else {
+        n_base
+    }
+    let tw = deformer_sanitize_f32(tangent_in.w, 0.0f32)
+    let t_out = if std.f32.abs(tw) > 0.5f32 {
+        let handed = if tw < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let t_xyz = deformer_sanitize_vec3(pe_math.Vec3.new(tangent_in.x, tangent_in.y, tangent_in.z))
+        let ortho = t_xyz.sub(n_out.scale(n_out.dot(t_xyz)))
+        if ortho.length_squared() > 1.0e-12f32 {
+            let tn = ortho.scale(1.0f32 / std.f32.sqrt(ortho.length_squared()))
+            pe_math.Vec4.new(tn.x, tn.y, tn.z, handed)
+        } else {
+            let up = if std.f32.abs(n_out.y) > 0.9f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+            let fb = deformer_safe_norm3(up.cross(n_out), pe_math.Vec3.unit_x())
+            pe_math.Vec4.new(fb.x, fb.y, fb.z, handed)
+        }
+    } else {
+        pe_math.Vec4.zero()
+    }
+    (n_out, t_out)
+}
+
+// ============================================================================
+// Pose-Driven RBF / PSD Solver Types & Deterministic CPU Evaluation
+// ============================================================================
+
+/// Radial basis falloff kernel over normalized angular distance `u = angle / radius_rad`.
+@derive(Copy, Eq, Show)
+pub enum CorrectiveRbfKernel {
+    /// C1 cubic Hermite smoothstep: `s = 1 - u`, `s*s*(3 - 2*s)`. Exact 1 at u=0, exact 0 at u>=1.
+    Smoothstep
+    /// Compactly supported Gaussian RBF normalized to exact 1 at u=0 and exact 0 at u>=1.
+    Gaussian
+    /// Linear cone falloff `clamp(1 - u, 0, 1)`.
+    Linear
+    /// Smooth quadratic falloff `clamp(1 - u, 0, 1)^2`.
+    Quadratic
+}
+
+/// Optional swing/twist isolation axis for quaternion geodesic angle extraction.
+@derive(Copy, Eq, Show)
+pub enum CorrectiveAxisMask {
+    /// Full 3-DOF geodesic angle `2 * acos(|dot(q, target)|)`.
+    Full
+    /// Isolate pure twist rotation around local X axis.
+    TwistX
+    /// Isolate pure twist rotation around local Y axis.
+    TwistY
+    /// Isolate pure twist rotation around local Z axis.
+    TwistZ
+    /// Isolate swing rotation (removing local X twist).
+    SwingX
+    /// Isolate swing rotation (removing local Y twist).
+    SwingY
+    /// Isolate swing rotation (removing local Z twist).
+    SwingZ
+}
+
+/// Rule for combining multiple `CorrectivePoseDriver` weights on a compound pose target
+/// (e.g. shoulder raise AND forearm twist simultaneously).
+@derive(Copy, Eq, Show)
+pub enum CorrectiveCombineOp {
+    /// Product `w_0 * w_1 * ...` (smooth C1 compound pose activation).
+    Multiply
+    /// Minimum `min(w_0, w_1, ...)` (fuzzy-AND).
+    Min
+    /// Maximum `max(w_0, w_1, ...)` (union).
+    Max
+    /// Arithmetic mean `(w_0 + w_1 + ...) / n`.
+    Average
+}
+
+/// Single pose-space RBF driver (36 bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct CorrectivePoseDriver {
+    pub joint_idx: u32
+    /// Target unit rotation quaternion `[x, y, z, w]`.
+    pub target_quat: [f32; 4]
+    /// Angular falloff radius in radians (`angle >= radius_rad` evaluates to `0.0`).
+    pub radius_rad: f32
+    /// Per-driver weight multiplier clamped to `[0.0, 4.0]`.
+    pub strength: f32 = 1.0f32
+    pub kernel: CorrectiveRbfKernel = .Smoothstep
+    pub axis_mask: CorrectiveAxisMask = .Full
+}
+
+@deterministic
+pub fn CorrectivePoseDriver.new(
+    joint_idx: u32,
+    target_quat: pe_math.Quat,
+    radius_rad: f32,
+    strength: f32 = 1.0f32,
+) -> CorrectivePoseDriver {
+    let qn = target_quat.normalize_or_identity()
+    CorrectivePoseDriver {
+        joint_idx
+        target_quat: qn.to_array()
+        radius_rad
+        strength
+        kernel: .Smoothstep
+        axis_mask: .Full
+    }
+}
+
+@deterministic
+pub fn CorrectivePoseDriver.from_axis_angle(
+    joint_idx: u32,
+    axis: pe_math.Vec3,
+    angle_rad: f32,
+    radius_rad: f32,
+    strength: f32 = 1.0f32,
+) -> CorrectivePoseDriver {
+    let dir = deformer_safe_norm3(axis, pe_math.Vec3.unit_z())
+    let q = pe_math.Quat.from_axis_angle(dir, deformer_sanitize_f32(angle_rad, 0.0f32))
+    CorrectivePoseDriver.new(joint_idx, q, radius_rad, strength)
+}
+
+@deterministic
+pub fn CorrectivePoseDriver.with_kernel(d: CorrectivePoseDriver, kernel: CorrectiveRbfKernel) -> CorrectivePoseDriver {
+    CorrectivePoseDriver { kernel, ..d }
+}
+
+@deterministic
+pub fn CorrectivePoseDriver.with_axis_mask(d: CorrectivePoseDriver, axis_mask: CorrectiveAxisMask) -> CorrectivePoseDriver {
+    CorrectivePoseDriver { axis_mask, ..d }
+}
+
+@deterministic
+priv fn extract_twist_quat(q: pe_math.Quat, axis: pe_math.Vec3) -> pe_math.Quat {
+    let proj = q.x * axis.x + q.y * axis.y + q.z * axis.z
+    let tw = pe_math.Quat.from_xyzw(axis.x * proj, axis.y * proj, axis.z * proj, q.w)
+    if tw.length_squared() > 1.0e-12f32 { tw.normalize() } else { pe_math.Quat.identity() }
+}
+
+@deterministic
+priv fn isolate_pose_quat(q_in: pe_math.Quat, mask: CorrectiveAxisMask) -> pe_math.Quat {
+    let q = q_in.normalize_or_identity()
+    match mask {
+        .Full => q
+        .TwistX => extract_twist_quat(q, pe_math.Vec3.unit_x())
+        .TwistY => extract_twist_quat(q, pe_math.Vec3.unit_y())
+        .TwistZ => extract_twist_quat(q, pe_math.Vec3.unit_z())
+        .SwingX => q.mul_quat(extract_twist_quat(q, pe_math.Vec3.unit_x()).conjugate()).normalize_or_identity()
+        .SwingY => q.mul_quat(extract_twist_quat(q, pe_math.Vec3.unit_y()).conjugate()).normalize_or_identity()
+        .SwingZ => q.mul_quat(extract_twist_quat(q, pe_math.Vec3.unit_z()).conjugate()).normalize_or_identity()
+    }
+}
+
+/// Evaluates the geodesic quaternion angular distance in `[0, PI]` with optional swing/twist isolation.
+@deterministic
+pub fn corrective_geodesic_angle(q_cur: pe_math.Quat, q_target: pe_math.Quat, mask: CorrectiveAxisMask) -> f32 {
+    if !q_cur.is_finite() || !q_target.is_finite() { return pe_math.PI_F32 }
+    let a = isolate_pose_quat(q_cur, mask)
+    let b = isolate_pose_quat(q_target, mask)
+    let d = pe_math.f32_clamp(std.f32.abs(a.dot(b)), 0.0f32, 1.0f32)
+    2.0f32 * pe_math.libm_acos_f32(d)
+}
+
+/// Evaluates a compactly supported RBF kernel over normalized distance `u = angle / radius_rad`.
+@deterministic
+pub fn corrective_rbf_kernel(kernel: CorrectiveRbfKernel, u_in: f32) -> f32 {
+    let u = deformer_sanitize_f32(u_in, 1.0f32)
+    if u <= 1.0e-6f32 { return 1.0f32 }
+    if u >= 1.0f32 - 1.0e-5f32 { return 0.0f32 }
+    let s = 1.0f32 - u
+    match kernel {
+        .Smoothstep => s * s * (3.0f32 - 2.0f32 * s)
+        .Gaussian => {
+            // Compactly supported Gaussian: exact 1.0 at u=0, exact 0.0 at u>=1
+            let e_end = pe_math.libm_exp_f32(-3.0f32)
+            let e_u = pe_math.libm_exp_f32(-3.0f32 * u * u)
+            pe_math.f32_clamp((e_u - e_end) / (1.0f32 - e_end), 0.0f32, 1.0f32)
+        }
+        .Linear => s
+        .Quadratic => s * s
+    }
+}
+
+/// Evaluates one `CorrectivePoseDriver` against a joint rotation slice.
+@deterministic
+pub fn evaluate_corrective_driver_cpu(driver: CorrectivePoseDriver, joint_quats: [pe_math.Quat]) -> f32 {
+    let ji = driver.joint_idx.to_u64()
+    if ji >= joint_quats.len() { return 0.0f32 }
+    let rad = deformer_sanitize_f32(driver.radius_rad, 0.0f32)
+    if rad <= 1.0e-5f32 { return 0.0f32 }
+    let str_clamped = pe_math.f32_clamp(deformer_sanitize_f32(driver.strength, 0.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+    if str_clamped <= 0.0f32 { return 0.0f32 }
+    let target = pe_math.Quat.from_array(driver.target_quat)
+    let angle = corrective_geodesic_angle(joint_quats[ji], target, driver.axis_mask)
+    let u = angle / rad
+    corrective_rbf_kernel(driver.kernel, u) * str_clamped
+}
+
+/// Sparse per-vertex corrective delta record (28 bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct CorrectiveSparseDelta {
+    pub vertex_idx: u32
+    pub delta_pos: [f32; 3]
+    pub delta_normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Artist-authorable corrective shape target with one or more RBF pose drivers and per-vertex
+/// model-local `(delta_pos, delta_normal)` deltas.
+pub struct CorrectiveShapeTarget {
+    pub name: str
+    pub drivers: Vec<CorrectivePoseDriver>
+    pub combine_op: CorrectiveCombineOp = .Multiply
+    pub strength: f32 = 1.0f32
+    pub max_weight: f32 = 1.0f32
+    pub delta_positions: Vec<[f32; 3]>
+    pub delta_normals: Vec<[f32; 3]> = []
+}
+
+/// Builds a `CorrectiveShapeTarget` from sparse affected-vertex deltas (zeroing unaffected vertices).
+pub fn CorrectiveShapeTarget.from_sparse(
+    name: str,
+    vertex_count: u32,
+    drivers: [CorrectivePoseDriver],
+    sparse: [CorrectiveSparseDelta],
+    combine_op: CorrectiveCombineOp = .Multiply,
+    strength: f32 = 1.0f32,
+    max_weight: f32 = 1.0f32,
+) -> CorrectiveShapeTarget {
+    let vc = vertex_count.to_u64()
+    let dpos = Vec.filled<[f32; 3]>(vc, [0.0f32, 0.0f32, 0.0f32])
+    let dnrm = Vec.filled<[f32; 3]>(vc, [0.0f32, 0.0f32, 0.0f32])
+    for i in 0u64..sparse.len() {
+        let vi = sparse[i].vertex_idx.to_u64()
+        if vi < vc {
+            dpos[vi] = sparse[i].delta_pos
+            dnrm[vi] = sparse[i].delta_normal
+        }
+    }
+    let drv = Vec.with_capacity<CorrectivePoseDriver>(drivers.len())
+    for i in 0u64..drivers.len() { drv.push(drivers[i]) }
+    CorrectiveShapeTarget {
+        name: name.clone()
+        drivers: move drv
+        combine_op
+        strength
+        max_weight
+        delta_positions: move dpos
+        delta_normals: move dnrm
+    }
+}
+
+/// Evaluates the combined RBF weight for every `CorrectiveShapeTarget` given current joint rotations.
+@deterministic
+pub fn evaluate_corrective_weights_cpu(
+    targets: [CorrectiveShapeTarget],
+    joint_quats: [pe_math.Quat],
+) -> Vec<f32> {
+    let n = std.num.min(targets.len(), CORRECTIVE_MAX_TARGETS)
+    let out = Vec.with_capacity<f32>(n)
+    for ti in 0u64..n {
+        let t: view CorrectiveShapeTarget = targets[ti]
+        if t.drivers.is_empty() {
+            out.push(0.0f32)
+            continue
+        }
+        let acc = match t.combine_op {
+            .Multiply => 1.0f32
+            .Min => CORRECTIVE_MAX_STRENGTH
+            .Max => 0.0f32
+            .Average => 0.0f32
+        }
+        for di in 0u64..t.drivers.len() {
+            let dw = evaluate_corrective_driver_cpu(t.drivers[di], joint_quats)
+            match t.combine_op {
+                .Multiply => { acc *= dw }
+                .Min => { if dw < acc { acc = dw } }
+                .Max => { if dw > acc { acc = dw } }
+                .Average => { acc += dw }
+            }
+        }
+        if t.combine_op == .Average {
+            acc = acc / t.drivers.len().to_f32()
+        }
+        let gain = pe_math.f32_clamp(deformer_sanitize_f32(t.strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        let cap = pe_math.f32_clamp(deformer_sanitize_f32(t.max_weight, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        out.push(pe_math.f32_clamp(acc * gain, 0.0f32, cap))
+    }
+    move out
+}
+
+/// Exact CPU reference matching `CORRECTIVE_APPLY_WGSL` for bit-tight CPU-vs-GPU parity verification.
+@deterministic
+pub fn apply_corrective_cpu(
+    pos: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    tangent: pe_math.Vec4,
+    vertex_idx: u64,
+    targets: [CorrectiveShapeTarget],
+    weights: [f32],
+    global_strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec4) {
+    let gstr = pe_math.f32_clamp(deformer_sanitize_f32(global_strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+    let mcap = pe_math.f32_clamp(deformer_sanitize_f32(max_delta, 4.0f32), 0.0f32, 16.0f32)
+    let n = std.num.min(std.num.min(targets.len(), weights.len()), CORRECTIVE_MAX_TARGETS)
+    let acc_p = pe_math.Vec3.zero()
+    let acc_n = pe_math.Vec3.zero()
+    for ti in 0u64..n {
+        let w = pe_math.f32_clamp(deformer_sanitize_f32(weights[ti], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH) * gstr
+        if std.f32.abs(w) <= 1.0e-7f32 { continue }
+        let t: view CorrectiveShapeTarget = targets[ti]
+        if vertex_idx < t.delta_positions.len() {
+            let dp = deformer_sanitize_vec3(pe_math.Vec3.from_array(t.delta_positions[vertex_idx]))
+            acc_p = acc_p.add(dp.scale(w))
+        }
+        if vertex_idx < t.delta_normals.len() {
+            let dn = deformer_sanitize_vec3(pe_math.Vec3.from_array(t.delta_normals[vertex_idx]))
+            acc_n = acc_n.add(dn.scale(w))
+        }
+    }
+    if mcap > 0.0f32 {
+        let l2 = acc_p.length_squared()
+        if l2 > mcap * mcap {
+            acc_p = acc_p.scale(mcap / std.f32.sqrt(l2))
+        }
+    }
+    if acc_p.length_squared() == 0.0f32 && acc_n.length_squared() == 0.0f32 {
+        return (pos, normal, tangent)
+    }
+    let p_out = pos.add(acc_p)
+    let (n_out, t_out) = deformer_orthonormalize_frame_cpu(normal, acc_n, tangent)
+    (p_out, n_out, t_out)
+}
+
+// ============================================================================
+// GPU POD Layouts & Vertex-CSR Packing (`@pod @gpu_layout`, < 64 B)
+// ============================================================================
+
+/// 16-byte `std140` weight quad (`vec4<f32>`) used for compact GPU uniform weight tables.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy)
+pub struct DeformerWeightVec4Gpu {
+    pub w: simd<f32, 4>
+}
+
+/// 32-byte `std140` header prefix for `CorrectiveUniform` (followed by 16 vec4f weights = 288 B total).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy)
+pub struct CorrectiveHeaderGpu {
+    /// `(vertex_count, dst_word_offset, target_count, flags)`
+    pub counts: simd<u32, 4>
+    /// `(global_strength, max_delta, pad0, pad1)`
+    pub scalars: simd<f32, 4>
+}
+
+/// 8-byte `std430` per-vertex sparse CSR range `(start_entry, entry_count)`.
+@repr(C, nopad)
+@align(8)
+@pod
+@gpu_layout(std430)
+@derive(Copy)
+pub struct CorrectiveVertRangeGpu {
+    pub start: u32
+    pub count: u32
+}
+
+/// 32-byte `std430` sparse corrective delta entry stored ONLY for affected `(vertex, target)` pairs.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy)
+pub struct CorrectiveSparseEntryGpu {
+    pub dpos_x: f32
+    pub dpos_y: f32
+    pub dpos_z: f32
+    pub target_idx: u32
+    pub dnrm_x: f32
+    pub dnrm_y: f32
+    pub dnrm_z: f32
+    pub pad: u32
+}
+
+/// Packs authored corrective shape targets into compact Vertex-CSR GPU buffers with zero wasted
+/// entries for unaffected vertices. Returns `(ranges, entries, non_zero_entry_count)`.
+pub fn pack_corrective_targets_csr(
+    vertex_count: u32,
+    targets: [CorrectiveShapeTarget],
+) -> (Vec<CorrectiveVertRangeGpu>, Vec<CorrectiveSparseEntryGpu>, u64) {
+    let vc = vertex_count.to_u64()
+    let tc = std.num.min(targets.len(), CORRECTIVE_MAX_TARGETS)
+    let ranges = Vec.with_capacity<CorrectiveVertRangeGpu>(vc)
+    let entries = Vec.new<CorrectiveSparseEntryGpu>()
+    for vi in 0u64..vc {
+        let start = entries.len().to_u32()
+        let cnt = 0u32
+        for ti in 0u64..tc {
+            let t: view CorrectiveShapeTarget = targets[ti]
+            let dp = if vi < t.delta_positions.len() {
+                deformer_sanitize_vec3(pe_math.Vec3.from_array(t.delta_positions[vi]))
+            } else {
+                pe_math.Vec3.zero()
+            }
+            let dn = if vi < t.delta_normals.len() {
+                deformer_sanitize_vec3(pe_math.Vec3.from_array(t.delta_normals[vi]))
+            } else {
+                pe_math.Vec3.zero()
+            }
+            if dp.length_squared() <= 1.0e-14f32 && dn.length_squared() <= 1.0e-14f32 {
+                continue
+            }
+            entries.push(CorrectiveSparseEntryGpu {
+                dpos_x: dp.x, dpos_y: dp.y, dpos_z: dp.z, target_idx: ti.to_u32()
+                dnrm_x: dn.x, dnrm_y: dn.y, dnrm_z: dn.z, pad: 0u32
+            })
+            cnt += 1u32
+        }
+        ranges.push(CorrectiveVertRangeGpu { start, count: cnt })
+    }
+    let non_zero = entries.len()
+    if entries.is_empty() {
+        entries.push(CorrectiveSparseEntryGpu {
+            dpos_x: 0.0f32, dpos_y: 0.0f32, dpos_z: 0.0f32, target_idx: 0u32
+            dnrm_x: 0.0f32, dnrm_y: 0.0f32, dnrm_z: 0.0f32, pad: 0u32
+        })
+    }
+    (move ranges, move entries, non_zero)
+}
+
+/// Packs the 288-byte `CorrectiveUniform` payload (`32 B` header + `256 B` packed vec4f weights).
+pub fn pack_corrective_uniform_bytes(
+    vertex_count: u32,
+    dst_word_offset: u32,
+    target_count: u32,
+    global_strength: f32,
+    max_delta: f32,
+    weights: [f32],
+) -> Vec<u8> {
+    let hdr = CorrectiveHeaderGpu {
+        counts: std.simd.u32x4.from_array([vertex_count, dst_word_offset, target_count, 0u32])
+        scalars: std.simd.f32x4.from_array([
+            pe_math.f32_clamp(deformer_sanitize_f32(global_strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH),
+            pe_math.f32_clamp(deformer_sanitize_f32(max_delta, 4.0f32), 0.0f32, 16.0f32),
+            0.0f32,
+            0.0f32,
+        ])
+    }
+    let out = Vec.with_capacity<u8>(CORRECTIVE_UNIFORM_BYTES)
+    let hdr_bytes = std.pod.to_bytes<CorrectiveHeaderGpu>(hdr)
+    for bi in 0u64..hdr_bytes.len() { out.push(hdr_bytes[bi]) }
+    let w_vecs = Vec.with_capacity<DeformerWeightVec4Gpu>(16u64)
+    for g in 0u64..16u64 {
+        let base = g * 4u64
+        let a = if base + 0u64 < weights.len() { pe_math.f32_clamp(deformer_sanitize_f32(weights[base + 0u64], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH) } else { 0.0f32 }
+        let b = if base + 1u64 < weights.len() { pe_math.f32_clamp(deformer_sanitize_f32(weights[base + 1u64], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH) } else { 0.0f32 }
+        let c = if base + 2u64 < weights.len() { pe_math.f32_clamp(deformer_sanitize_f32(weights[base + 2u64], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH) } else { 0.0f32 }
+        let d = if base + 3u64 < weights.len() { pe_math.f32_clamp(deformer_sanitize_f32(weights[base + 3u64], 0.0f32), -CORRECTIVE_MAX_STRENGTH, CORRECTIVE_MAX_STRENGTH) } else { 0.0f32 }
+        w_vecs.push(DeformerWeightVec4Gpu { w: std.simd.f32x4.from_array([a, b, c, d]) })
+    }
+    let w_bytes = std.pod.vec_as_bytes<DeformerWeightVec4Gpu>(w_vecs)
+    for bi in 0u64..w_bytes.len() { out.push(w_bytes[bi]) }
+    move out
+}
+
+// ============================================================================
+// WGSL Compute Shader (`CORRECTIVE_APPLY_WGSL`) & Lazily Compiled Pipeline
+// ============================================================================
+
+/// Pure-WGSL Stage-2A compute kernel applying pose-driven RBF/PSD corrective shapes in-place
+/// onto `LivingModels.motion_buffer()` (`SKIN_REPLACED`, 12 u32 words = 48 B / vertex).
+pub const CORRECTIVE_APPLY_WGSL: str = """
+struct CorrectiveUniform {
+    counts: vec4<u32>,
+    scalars: vec4<f32>,
+    weights: array<vec4<f32>, 16>,
+};
+
+struct CorrectiveSparseEntry {
+    dpos_x: f32,
+    dpos_y: f32,
+    dpos_z: f32,
+    target_idx: u32,
+    dnrm_x: f32,
+    dnrm_y: f32,
+    dnrm_z: f32,
+    pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: CorrectiveUniform;
+@group(0) @binding(1) var<storage, read> vert_ranges: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> entries: array<CorrectiveSparseEntry>;
+@group(0) @binding(3) var<storage, read_write> out_deltas: array<u32>;
+
+fn corr_finite_f32(x: f32) -> f32 {
+    let exp_bits = bitcast<u32>(x) & 0x7f800000u;
+    return select(0.0, x, exp_bits != 0x7f800000u);
+}
+
+fn corr_finite_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(corr_finite_f32(v.x), corr_finite_f32(v.y), corr_finite_f32(v.z));
+}
+
+fn corr_safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let s = corr_finite_vec3(v);
+    let l2 = dot(s, s);
+    if (l2 > 1e-12) { return s * inverseSqrt(l2); }
+    let fb = corr_finite_vec3(fallback);
+    let fl2 = dot(fb, fb);
+    if (fl2 > 1e-12) { return fb * inverseSqrt(fl2); }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn corr_weight(idx: u32) -> f32 {
+    if (idx >= 64u) { return 0.0; }
+    let v = u.weights[idx >> 2u];
+    let lane = idx & 3u;
+    return select(select(v.x, v.y, lane == 1u), select(v.z, v.w, lane == 3u), lane >= 2u);
+}
+
+fn corr_load_vec4(base: u32) -> vec4<f32> {
+    return vec4<f32>(
+        bitcast<f32>(out_deltas[base + 0u]),
+        bitcast<f32>(out_deltas[base + 1u]),
+        bitcast<f32>(out_deltas[base + 2u]),
+        bitcast<f32>(out_deltas[base + 3u]),
+    );
+}
+
+fn corr_store_vec4(base: u32, v: vec4<f32>) {
+    out_deltas[base + 0u] = bitcast<u32>(v.x);
+    out_deltas[base + 1u] = bitcast<u32>(v.y);
+    out_deltas[base + 2u] = bitcast<u32>(v.z);
+    out_deltas[base + 3u] = bitcast<u32>(v.w);
+}
+
+@compute @workgroup_size(64)
+fn corrective_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let vi = gid.x;
+    let vcount = u.counts.x;
+    if (vi >= vcount) { return; }
+
+    let rng = vert_ranges[vi];
+    if (rng.y == 0u) { return; }
+
+    let gstr = clamp(corr_finite_f32(u.scalars.x), 0.0, 4.0);
+    if (gstr <= 0.0) { return; }
+    let mcap = clamp(corr_finite_f32(u.scalars.y), 0.0, 16.0);
+
+    var acc_p = vec3<f32>(0.0);
+    var acc_n = vec3<f32>(0.0);
+    for (var e = 0u; e < rng.y; e = e + 1u) {
+        let item = entries[rng.x + e];
+        let w = clamp(corr_finite_f32(corr_weight(item.target_idx)), -4.0, 4.0) * gstr;
+        if (abs(w) <= 1e-7) { continue; }
+        acc_p += corr_finite_vec3(vec3<f32>(item.dpos_x, item.dpos_y, item.dpos_z)) * w;
+        acc_n += corr_finite_vec3(vec3<f32>(item.dnrm_x, item.dnrm_y, item.dnrm_z)) * w;
+    }
+
+    if (mcap > 0.0) {
+        let l2 = dot(acc_p, acc_p);
+        if (l2 > mcap * mcap) {
+            acc_p *= mcap * inverseSqrt(l2);
+        }
+    }
+
+    let p_mag2 = dot(acc_p, acc_p);
+    let n_mag2 = dot(acc_n, acc_n);
+    if (p_mag2 == 0.0 && n_mag2 == 0.0) { return; }
+
+    let dst = u.counts.y + vi * 12u;
+    let p_cur = corr_load_vec4(dst + 0u);
+    let n_cur = corr_load_vec4(dst + 4u);
+    let t_cur = corr_load_vec4(dst + 8u);
+
+    let p_out = p_cur.xyz + acc_p;
+    let n_base = corr_safe_norm(n_cur.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    var n_out = n_base;
+    if (n_mag2 > 1e-14) {
+        n_out = corr_safe_norm(n_base + acc_n, n_base);
+    }
+
+    var t_out = vec4<f32>(0.0);
+    let tw = corr_finite_f32(t_cur.w);
+    if (abs(tw) > 0.5) {
+        let handed = select(1.0, -1.0, tw < 0.0);
+        let t_xyz = corr_finite_vec3(t_cur.xyz);
+        let t_ortho = t_xyz - n_out * dot(n_out, t_xyz);
+        let tl2 = dot(t_ortho, t_ortho);
+        if (tl2 > 1e-12) {
+            t_out = vec4<f32>(t_ortho * inverseSqrt(tl2), handed);
+        } else {
+            let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_out.y) > 0.9);
+            let fb = corr_safe_norm(cross(up, n_out), vec3<f32>(1.0, 0.0, 0.0));
+            t_out = vec4<f32>(fb, handed);
+        }
+    }
+
+    corr_store_vec4(dst + 0u, vec4<f32>(p_out, 1.0));
+    corr_store_vec4(dst + 4u, vec4<f32>(n_out, 1.0));
+    corr_store_vec4(dst + 8u, t_out);
+}
+"""
+
+/// Shared GPU compute pipeline for Stage-2A `corrective_apply`. Compiled lazily ONLY when the
+/// first actor attaches corrective shapes (0 shader compiles for DQ-only or LBS scenes).
+pub struct CorrectiveDeformerPrograms {
+    pub shader: pe_gpu_abi.ShaderModule
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pl: pe_gpu_abi.PipelineLayout
+    pub pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn CorrectiveDeformerPrograms.create(mut dev: pe_gpu_abi.GpuDevice) -> CorrectiveDeformerPrograms fails { pe_gpu_abi.AbiError } {
+    let shader = dev.create_shader_module("pe_deformer_corrective_apply", CORRECTIVE_APPLY_WGSL)?
+    let bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let pl = dev.create_pipeline_layout([bgl])?
+    let pipe = dev.create_compute_pipeline(pl.id, shader, "corrective_apply", false)?
+    CorrectiveDeformerPrograms { shader, bgl, pl, pipe }
+}
+
+pub fn CorrectiveDeformerPrograms.retire_all(move p: CorrectiveDeformerPrograms, mut dev: pe_gpu_abi.GpuDevice) {
+    let _ = dev.retire_resource(p.pipe.lease)
+    let _ = dev.retire_resource(p.pl.lease)
+    let _ = dev.retire_resource(p.bgl.lease)
+    let _ = dev.retire_resource(p.shader.lease)
+}
+
+/// Compact pose-driver-only copy retained on CPU per target so RBF weights evaluate in O(T * D)
+/// without retaining dense per-vertex delta arrays on CPU after GPU upload!
+pub struct CorrectiveTargetDriverSpec {
+    pub drivers: Vec<CorrectivePoseDriver>
+    pub combine_op: CorrectiveCombineOp
+    pub strength: f32
+    pub max_weight: f32
+}
+
+/// Evaluates RBF weights from compact driver specs (zero vertex arrays touched on CPU!).
+@deterministic
+pub fn evaluate_driver_specs_cpu(
+    specs: [CorrectiveTargetDriverSpec],
+    joint_quats: [pe_math.Quat],
+) -> Vec<f32> {
+    let n = std.num.min(specs.len(), CORRECTIVE_MAX_TARGETS)
+    let out = Vec.with_capacity<f32>(n)
+    for ti in 0u64..n {
+        let s: view CorrectiveTargetDriverSpec = specs[ti]
+        if s.drivers.is_empty() {
+            out.push(0.0f32)
+            continue
+        }
+        let acc = match s.combine_op {
+            .Multiply => 1.0f32
+            .Min => CORRECTIVE_MAX_STRENGTH
+            .Max => 0.0f32
+            .Average => 0.0f32
+        }
+        for di in 0u64..s.drivers.len() {
+            let dw = evaluate_corrective_driver_cpu(s.drivers[di], joint_quats)
+            match s.combine_op {
+                .Multiply => { acc *= dw }
+                .Min => { if dw < acc { acc = dw } }
+                .Max => { if dw > acc { acc = dw } }
+                .Average => { acc += dw }
+            }
+        }
+        if s.combine_op == .Average {
+            acc = acc / s.drivers.len().to_f32()
+        }
+        let gain = pe_math.f32_clamp(deformer_sanitize_f32(s.strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        let cap = pe_math.f32_clamp(deformer_sanitize_f32(s.max_weight, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        out.push(pe_math.f32_clamp(acc * gain, 0.0f32, cap))
+    }
+    move out
+}
+
+/// Per-actor Stage-2A GPU state. Allocated ONLY for actors that explicitly attach corrective shapes
+/// (3 GPU buffers: `uniform_buf`, `ranges_buf`, `entries_buf`).
+pub struct ActorCorrectiveState {
+    pub vertex_count: u32
+    pub target_count: u32
+    pub non_zero_entries: u64
+    pub global_strength: f32 = 1.0f32
+    pub max_delta: f32 = 4.0f32
+    pub auto_pose_from_dq: bool = true
+    pub driver_specs: Vec<CorrectiveTargetDriverSpec>
+    pub weights: Vec<f32>
+    pub uniform_buf: pe_gpu_abi.Buffer
+    pub ranges_buf: pe_gpu_abi.Buffer
+    pub entries_buf: pe_gpu_abi.Buffer
+    pub bg: Option<pe_gpu_abi.BindGroup> = .None
+    pub bound_table_id: u32 = 0u32
+}
+
+pub fn ActorCorrectiveState.create(
+    mut dev: pe_gpu_abi.GpuDevice,
+    vertex_count: u32,
+    targets: [CorrectiveShapeTarget],
+    global_strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<ActorCorrectiveState, str> {
+    if vertex_count == 0u32 {
+        return .Err("pe-deformer corrective shapes require vertex_count > 0")
+    }
+    if targets.is_empty() {
+        return .Err("pe-deformer corrective shapes require at least one target")
+    }
+    let tc = std.num.min(targets.len(), CORRECTIVE_MAX_TARGETS)
+    let (ranges, entries, non_zero) = pack_corrective_targets_csr(vertex_count, targets)
+    let ranges_bytes = std.pod.vec_as_bytes<CorrectiveVertRangeGpu>(ranges)
+    let entries_bytes = std.pod.vec_as_bytes<CorrectiveSparseEntryGpu>(entries)
+
+    let uniform_buf = dev.create_buffer("pe_deformer_corr_uniform", gpu.BufferDesc {
+        size: CORRECTIVE_UNIFORM_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("pe-deformer failed to allocate corrective uniform buffer") }
+
+    let ranges_buf = dev.create_buffer("pe_deformer_corr_ranges", gpu.BufferDesc {
+        size: std.num.max(ranges_bytes.len(), CORRECTIVE_VERT_RANGE_BYTES)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            return .Err("pe-deformer failed to allocate corrective ranges buffer")
+        }
+    }
+    dev.queue_write_buffer(ranges_buf, 0u32, ranges_bytes) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            let _ = dev.retire_resource(ranges_buf.lease)
+            return .Err("pe-deformer failed to upload corrective ranges")
+        }
+    }
+
+    let entries_buf = dev.create_buffer("pe_deformer_corr_entries", gpu.BufferDesc {
+        size: std.num.max(entries_bytes.len(), CORRECTIVE_SPARSE_ENTRY_BYTES)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            let _ = dev.retire_resource(ranges_buf.lease)
+            return .Err("pe-deformer failed to allocate corrective entries buffer")
+        }
+    }
+    dev.queue_write_buffer(entries_buf, 0u32, entries_bytes) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            let _ = dev.retire_resource(ranges_buf.lease)
+            let _ = dev.retire_resource(entries_buf.lease)
+            return .Err("pe-deformer failed to upload corrective sparse entries")
+        }
+    }
+
+    let driver_specs = Vec.with_capacity<CorrectiveTargetDriverSpec>(tc)
+    for ti in 0u64..tc {
+        let t: view CorrectiveShapeTarget = targets[ti]
+        let drvs = Vec.with_capacity<CorrectivePoseDriver>(t.drivers.len())
+        for di in 0u64..t.drivers.len() { drvs.push(t.drivers[di]) }
+        driver_specs.push(CorrectiveTargetDriverSpec {
+            drivers: move drvs
+            combine_op: t.combine_op
+            strength: t.strength
+            max_weight: t.max_weight
+        })
+    }
+    let weights = Vec.filled<f32>(tc, 0.0f32)
+    .Ok(ActorCorrectiveState {
+        vertex_count
+        target_count: tc.to_u32()
+        non_zero_entries: non_zero
+        global_strength: pe_math.f32_clamp(deformer_sanitize_f32(global_strength, 1.0f32), 0.0f32, CORRECTIVE_MAX_STRENGTH)
+        max_delta: pe_math.f32_clamp(deformer_sanitize_f32(max_delta, 4.0f32), 0.0f32, 16.0f32)
+        driver_specs: move driver_specs
+        weights: move weights
+        uniform_buf, ranges_buf, entries_buf
+    })
+}
+
+/// Returns true if any target weight is active enough to alter vertices on GPU.
+pub fn ActorCorrectiveState.has_active_weight(c: view ActorCorrectiveState) -> bool {
+    if c.non_zero_entries == 0u64 || c.global_strength <= 0.0f32 { return false }
+    for i in 0u64..c.weights.len() {
+        if std.f32.abs(c.weights[i]) * c.global_strength > 1.0e-7f32 { return true }
+    }
+    false
+}
+
+/// Number of GPU buffers owned by this per-actor corrective state (`3`).
+pub fn ActorCorrectiveState.gpu_buffer_count(_c: view ActorCorrectiveState) -> u64 {
+    3u64
+}
+
+pub fn ActorCorrectiveState.retire_all(move c: ActorCorrectiveState, mut dev: pe_gpu_abi.GpuDevice) {
+    if c.bg is .Some(bg) { let _ = dev.retire_resource(bg.lease) }
+    let _ = dev.retire_resource(c.uniform_buf.lease)
+    let _ = dev.retire_resource(c.ranges_buf.lease)
+    let _ = dev.retire_resource(c.entries_buf.lease)
 }

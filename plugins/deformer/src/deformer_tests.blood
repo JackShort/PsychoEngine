@@ -1,13 +1,21 @@
-/// Pure-Venom unit, parity, zero-cost dormancy, and selective opt-in tests for `pe-deformer`.
+/// Pure-Venom unit, parity, zero-cost dormancy, Stage-2 RBF corrective, Stage-2 ML deformer,
+/// and selective opt-in tests for `pe-deformer`.
 namespace pe_deformer
 
 test "pe-deformer: dormant host allocates 0 GPU buffers, 0 shaders, and 0 streams" {
     let host = DeformerHost.new()
     assert host.is_dormant()
+    assert !host.has_corrective_programs()
+    assert !host.has_ml_programs()
     assert host.allocated_bank_count() == 0u64
     assert host.gpu_buffer_count() == 0u64
+    assert host.corrective_gpu_buffer_count() == 0u64
+    assert host.ml_gpu_buffer_count() == 0u64
     assert host.active_figure_count() == 0u64
     assert host.dispatch_count == 0u64
+    assert host.dq_dispatch_count == 0u64
+    assert host.corrective_dispatch_count == 0u64
+    assert host.ml_dispatch_count == 0u64
     assert host.correctives.is_empty()
 }
 
@@ -60,12 +68,35 @@ test "pe-deformer: DQ antipodal hemisphere alignment and Plucker orthogonality" 
     assert p_ref.distance(p_bl) < 1.0e-4f32
 }
 
-test "pe-deformer: GPU struct sizes and WGSL shader integrity" {
+test "pe-deformer: GPU struct sizes, stage flags, and WGSL shader integrity" {
     assert std.mem.size_of<DeformerRestVertexGpu>() == 64u64
     assert std.mem.size_of<DqDeformParamsGpu>() == 32u64
+    assert std.mem.size_of<DeformerWeightVec4Gpu>() == 16u64
+    assert std.mem.size_of<CorrectiveHeaderGpu>() == 32u64
+    assert std.mem.size_of<CorrectiveVertRangeGpu>() == 8u64
+    assert std.mem.size_of<CorrectiveSparseEntryGpu>() == 32u64
+    assert std.mem.size_of<MlHeaderGpu>() == 32u64
+    assert std.mem.size_of<MlVertexDeltaGpu>() == 32u64
+
+    let f_dq = DeformerStageFlags.dq()
+    assert f_dq.has(DEFORM_STAGE_DQ) && !f_dq.has(DEFORM_STAGE_CORRECTIVE) && !f_dq.has(DEFORM_STAGE_ML_DEFORMER)
+    let f_all = DeformerStageFlags.all()
+    assert f_all.has(DEFORM_STAGE_DQ) && f_all.has(DEFORM_STAGE_CORRECTIVE) && f_all.has(DEFORM_STAGE_ML_DEFORMER)
+    assert !f_all.disable(DEFORM_STAGE_CORRECTIVE).has(DEFORM_STAGE_CORRECTIVE)
+
     assert DQ_SKIN_DEFORM_WGSL.contains("fn dq_skin_deform(")
     assert DQ_SKIN_DEFORM_WGSL.contains("let dst = params.counts.y + vi * 12u;")
     assert DQ_SKIN_DEFORM_WGSL.contains("dq_from_mat4")
+    assert CORRECTIVE_APPLY_WGSL.contains("fn corrective_apply(")
+    assert CORRECTIVE_APPLY_WGSL.contains("let dst = u.counts.y + vi * 12u;")
+    assert ML_DEFORMER_APPLY_WGSL.contains("fn ml_deformer_apply(")
+    assert ML_DEFORMER_APPLY_WGSL.contains("let dst = u.counts.y + vi * 12u;")
+    assert ML_DEFORMER_APPLY_WGSL.contains("basis_modes[k * vcount + vi]")
+
+    let corr_u = pack_corrective_uniform_bytes(48u32, 0u32, 2u32, 1.0f32, 4.0f32, [0.5f32, 0.25f32])
+    assert corr_u.len() == CORRECTIVE_UNIFORM_BYTES
+    let ml_w = pack_ml_basis_weights_128b([1.0f32, -0.5f32, 0.25f32])
+    assert ml_w.len() == ML_WEIGHTS_BYTES
 }
 
 test "pe-deformer: Phase B corrective seam stays zero-cost and registers layers cleanly" {
@@ -79,4 +110,158 @@ test "pe-deformer: Phase B corrective seam stays zero-cost and registers layers 
     assert id == 0u64 && !chain.is_empty()
     chain.clear()
     assert chain.is_empty()
+}
+
+test "pe-deformer: Stage-2A RBF pose drivers, kernels, antipodal symmetry, swing/twist, and compound ops" {
+    let half_pi = pe_math.PI_F32 * 0.5f32
+    let q_id = pe_math.Quat.identity()
+    let q_90z = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), half_pi)
+    let q_45z = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), half_pi * 0.5f32)
+    let q_neg_90z = pe_math.Quat.from_xyzw(-q_90z.x, -q_90z.y, -q_90z.z, -q_90z.w)
+
+    // Smoothstep & compact Gaussian kernels: exact 0.0 at rest (90 deg away), exact 1.0 at target (0 deg away)
+    let d_smooth = CorrectivePoseDriver.new(1u32, q_90z, half_pi, 1.0f32).with_kernel(.Smoothstep)
+    let d_gauss = CorrectivePoseDriver.new(1u32, q_90z, half_pi, 1.0f32).with_kernel(.Gaussian)
+    let d_lin = CorrectivePoseDriver.new(1u32, q_90z, half_pi, 1.0f32).with_kernel(.Linear)
+    let d_quad = CorrectivePoseDriver.new(1u32, q_90z, half_pi, 1.0f32).with_kernel(.Quadratic)
+
+    assert evaluate_corrective_driver_cpu(d_smooth, [q_id, q_id]) == 0.0f32
+    assert evaluate_corrective_driver_cpu(d_gauss, [q_id, q_id]) == 0.0f32
+    assert evaluate_corrective_driver_cpu(d_lin, [q_id, q_id]) == 0.0f32
+    assert evaluate_corrective_driver_cpu(d_quad, [q_id, q_id]) == 0.0f32
+
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_smooth, [q_id, q_90z]) - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_gauss, [q_id, q_90z]) - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_lin, [q_id, q_90z]) - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_quad, [q_id, q_90z]) - 1.0f32) < 1.0e-5f32
+
+    // Antipodal -q produces identical RBF activation as +q
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_smooth, [q_id, q_neg_90z]) - 1.0f32) < 1.0e-5f32
+    // Halfway (45 deg): Smoothstep == 0.5, Linear == 0.5, Quadratic == 0.25, Gaussian in (0.3, 0.7)
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_smooth, [q_id, q_45z]) - 0.5f32) < 1.0e-4f32
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_lin, [q_id, q_45z]) - 0.5f32) < 1.0e-4f32
+    assert std.f32.abs(evaluate_corrective_driver_cpu(d_quad, [q_id, q_45z]) - 0.25f32) < 1.0e-4f32
+    let gw_mid = evaluate_corrective_driver_cpu(d_gauss, [q_id, q_45z])
+    assert gw_mid > 0.35f32 && gw_mid < 0.65f32
+
+    // Swing/Twist isolation: compound pose = 90 deg Z swing * 90 deg Y twist
+    let q_90y = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), half_pi)
+    let q_compound = q_90z.mul_quat(q_90y)
+    let d_swing_y = CorrectivePoseDriver.new(1u32, q_90z, half_pi, 1.0f32).with_axis_mask(.SwingY)
+    let d_twist_y = CorrectivePoseDriver.new(1u32, q_90y, half_pi, 1.0f32).with_axis_mask(.TwistY)
+    // Pure twist around Y does NOT activate SwingY driver; pure swing around Z does NOT activate TwistY driver!
+    assert evaluate_corrective_driver_cpu(d_swing_y, [q_id, q_90y]) == 0.0f32
+    assert evaluate_corrective_driver_cpu(d_twist_y, [q_id, q_90z]) == 0.0f32
+    // Compound pose activates BOTH swing and twist drivers to ~1.0!
+    assert evaluate_corrective_driver_cpu(d_swing_y, [q_id, q_compound]) > 0.99f32
+    assert evaluate_corrective_driver_cpu(d_twist_y, [q_id, q_compound]) > 0.99f32
+
+    // Multi-driver Multiply target activates ONLY when both shoulder swing AND twist are present
+    let compound_targets = [CorrectiveShapeTarget.from_sparse(
+        "shoulder_swing_twist", 4u32,
+        [d_swing_y, d_twist_y],
+        [CorrectiveSparseDelta { vertex_idx: 1u32, delta_pos: [0.0f32, 0.2f32, 0.3f32], delta_normal: [0.0f32, 0.2f32, 0.0f32] }],
+        .Multiply, 1.0f32, 1.0f32,
+    )]
+    let w_swing_only = evaluate_corrective_weights_cpu(compound_targets, [q_id, q_90z])
+    let w_twist_only = evaluate_corrective_weights_cpu(compound_targets, [q_id, q_90y])
+    let w_both = evaluate_corrective_weights_cpu(compound_targets, [q_id, q_compound])
+    assert w_swing_only[0u64] == 0.0f32
+    assert w_twist_only[0u64] == 0.0f32
+    assert w_both[0u64] > 0.99f32
+}
+
+test "pe-deformer: Stage-2A sparse CSR strips unaffected vertices and CPU apply preserves tangent frame" {
+    let drv = CorrectivePoseDriver.from_axis_angle(1u32, pe_math.Vec3.unit_z(), pe_math.PI_F32 * 0.5f32, pe_math.PI_F32 * 0.5f32, 1.0f32)
+    let targets = [CorrectiveShapeTarget.from_sparse(
+        "elbow_bulge", 100u32,
+        [drv],
+        [
+            CorrectiveSparseDelta { vertex_idx: 10u32, delta_pos: [0.0f32, 0.0f32, 0.5f32], delta_normal: [0.0f32, 0.4f32, 0.0f32] },
+            CorrectiveSparseDelta { vertex_idx: 25u32, delta_pos: [0.3f32, 0.1f32, 0.0f32], delta_normal: [0.2f32, 0.0f32, 0.0f32] },
+        ],
+    )]
+    let (ranges, entries, non_zero) = pack_corrective_targets_csr(100u32, targets)
+    assert ranges.len() == 100u64
+    assert non_zero == 2u64 && entries.len() == 2u64
+    assert ranges[0u64].count == 0u32
+    assert ranges[10u64].count == 1u32 && ranges[10u64].start == 0u32
+    assert ranges[25u64].count == 1u32 && ranges[25u64].start == 1u32
+
+    let p0 = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+    let n0 = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+    let t0 = pe_math.Vec4.new(-1.0f32, 0.0f32, 0.0f32, -1.0f32)
+
+    // Zero weight -> bit-exact pass-through
+    let (pz, nz, tz) = apply_corrective_cpu(p0, n0, t0, 10u64, targets, [0.0f32])
+    assert pz.distance(p0) == 0.0f32 && nz.distance(n0) == 0.0f32 && tz.w == -1.0f32
+
+    // Full weight -> shifts pos by (0,0,0.5), tilts normal, keeps tangent unit & orthogonal with handedness=-1
+    let (p1, n1, t1) = apply_corrective_cpu(p0, n0, t0, 10u64, targets, [1.0f32])
+    assert p1.distance(pe_math.vec3(0.0f32, 0.0f32, 1.5f32)) < 1.0e-5f32
+    assert n1.y > 0.35f32 && std.f32.abs(n1.length() - 1.0f32) < 1.0e-5f32
+    let t1_xyz = pe_math.vec3(t1.x, t1.y, t1.z)
+    assert std.f32.abs(t1_xyz.length() - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(n1.dot(t1_xyz)) < 1.0e-5f32
+    assert t1.w == -1.0f32
+}
+
+test "pe-deformer: Stage-2B ML Deformer direct deltas, 32-mode basis, pose MLP, clamp [0,4], and NaN safety" {
+    let p0 = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let n0 = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let t0 = pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let d_direct = MlVertexDeltaGpu.new(pe_math.vec3(0.1f32, 0.05f32, 0.0f32), pe_math.vec3(0.0f32, 0.3f32, 0.0f32))
+
+    // Strength clamp: <0 => 0, >4 => 4, NaN => 0
+    let nan = 0.0f32 / 0.0f32
+    assert sanitize_ml_strength(-2.0f32) == 0.0f32
+    assert sanitize_ml_strength(9.5f32) == 4.0f32
+    assert sanitize_ml_strength(nan) == 0.0f32
+    let (p_nan, n_nan, t_nan) = apply_ml_direct_cpu(p0, n0, t0, d_direct, nan)
+    assert p_nan.distance(p0) == 0.0f32 && n_nan.distance(n0) == 0.0f32 && t_nan.w == 1.0f32
+
+    // Strength 5.0 clamps to 4.0 => delta (0.4, 0.2, 0.0)
+    let (p_c, n_c, t_c) = apply_ml_direct_cpu(p0, n0, t0, d_direct, 5.0f32)
+    assert p_c.distance(pe_math.vec3(1.4f32, 0.2f32, 0.0f32)) < 1.0e-5f32
+    assert std.f32.abs(n_c.length() - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(n_c.dot(pe_math.vec3(t_c.x, t_c.y, t_c.z))) < 1.0e-5f32
+    assert t_c.w == 1.0f32
+
+    // 32-mode GPU basis reconstruction CPU reference
+    let vcount = 4u64
+    let modes = 32u64
+    let mean = Vec.filled<MlVertexDeltaGpu>(vcount, MlVertexDeltaGpu.new(pe_math.vec3(0.01f32, 0.0f32, 0.0f32)))
+    let basis = Vec.filled<MlVertexDeltaGpu>(modes * vcount, MlVertexDeltaGpu.zero())
+    let weights = Vec.filled<f32>(modes, 0.0f32)
+    basis[0u64 * vcount + 2u64] = MlVertexDeltaGpu.new(pe_math.vec3(0.0f32, 0.20f32, 0.0f32), pe_math.vec3(0.0f32, 0.25f32, 0.0f32))
+    basis[31u64 * vcount + 2u64] = MlVertexDeltaGpu.new(pe_math.vec3(0.0f32, 0.0f32, 0.10f32), pe_math.vec3(0.0f32, 0.0f32, 0.15f32))
+    weights[0u64] = 1.5f32
+    weights[31u64] = 2.0f32
+    let (pb, nb, tb) = apply_ml_basis_cpu(p0, n0, t0, 2u64, vcount, mean.view_of(), basis.view_of(), weights.view_of(), modes, 1.0f32)
+    assert pb.distance(pe_math.vec3(1.01f32, 0.30f32, 0.20f32)) < 1.0e-5f32
+    assert std.f32.abs(nb.length() - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(nb.dot(pe_math.vec3(tb.x, tb.y, tb.z))) < 1.0e-5f32
+    assert tb.w == 1.0f32
+
+    // Compact 2-layer Pose MLP: zero-bias MLP outputs exact 0 at rest pose & antipodal-invariant at bent pose
+    let mlp = MlDeformerPoseMlp {
+        driver_joints: [1u32]
+        hidden_dim: 2u32
+        mode_count: 2u32
+        activation: .Silu
+        w1: [1.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 0.0f32]
+        b1: [0.0f32, 0.0f32]
+        w2: [0.8f32, -0.2f32, 0.1f32, 0.9f32]
+        b2: [0.0f32, 0.0f32]
+    }
+    let q_id = pe_math.Quat.identity()
+    let q_bent = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), pe_math.PI_F32 * 0.5f32)
+    let q_bent_neg = pe_math.Quat.from_xyzw(-q_bent.x, -q_bent.y, -q_bent.z, -q_bent.w)
+    let w_rest = mlp.evaluate_weights([q_id, q_id])
+    assert std.f32.abs(w_rest[0u64]) < 1.0e-6f32 && std.f32.abs(w_rest[1u64]) < 1.0e-6f32
+    let w_pos = mlp.evaluate_weights([q_id, q_bent])
+    let w_neg = mlp.evaluate_weights([q_id, q_bent_neg])
+    assert std.f32.abs(w_pos[0u64] - w_neg[0u64]) < 1.0e-6f32
+    assert std.f32.abs(w_pos[1u64] - w_neg[1u64]) < 1.0e-6f32
+    assert std.f32.abs(w_pos[0u64]) > 0.05f32 && std.f32.abs(w_pos[1u64]) > 0.05f32
 }

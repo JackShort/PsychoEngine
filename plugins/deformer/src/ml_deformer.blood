@@ -1,0 +1,667 @@
+/// Stage-2B GPU Neural ML Deformer for `pe-deformer`.
+///
+/// Executes directly in model-local space on the exact same `SKIN_REPLACED` `LivingModels.motion_buffer()`
+/// bank immediately after Stage-1 DQ skinning (and optional Stage-2A RBF corrective shapes), with
+/// zero extra vertex copies and zero double-skinning:
+///   - Mode 0 (`ML_MODE_DIRECT_DELTAS`): applies pre-evaluated per-vertex neural `(delta_pos, delta_normal)`.
+///   - Mode 1 (`ML_MODE_BASIS_RECONSTRUCT`): evaluates full GPU basis reconstruction
+///     `delta[v] = mean[v] + sum_{k=0..K-1} basis_weights[k] * basis_modes[k * V + v]`
+///     for up to `K = 32` modes using ONLY a **128-byte uniform upload** of `basis_weights[0..32]`
+///     per frame — ZERO per-frame CPU vertex loops!
+///   - Includes an optional compact pure-Venom `@deterministic` 2-layer pose-to-basis MLP
+///     (`MlDeformerPoseMlp`) so callers can drive the 32 basis weights directly from joint rotations,
+///     plus exact CPU reference evaluators (`apply_ml_direct_cpu`, `apply_ml_basis_cpu`) for
+///     bit-tight CPU-vs-GPU parity verification.
+///   - Enforces `[0.0, 4.0]` strength clamp, IEEE-754 bitcast NaN/Inf safety on GPU & CPU, and
+///     Gram-Schmidt `(normal, tangent)` re-orthonormalization preserving `tangent.w` handedness.
+///
+/// 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, zero cost when dormant).
+namespace pe_deformer
+
+/// Maximum basis modes reconstructed directly in `ML_DEFORMER_APPLY_WGSL` via 128 B uniform upload.
+pub const ML_DEFORMER_MAX_MODES: u64 = 32u64
+/// Mode 0: pre-evaluated per-vertex neural deltas.
+pub const ML_MODE_DIRECT_DELTAS: u32 = 0u32
+/// Mode 1: GPU basis-mode linear/MLP reconstruction (`basis_weights[K] * basis_modes[K * V]`).
+pub const ML_MODE_BASIS_RECONSTRUCT: u32 = 1u32
+/// 32 B header + 128 B basis weights (`array<vec4<f32>, 8>`) = 160 B uniform buffer.
+pub const ML_UNIFORM_BYTES: u64 = 160u64
+pub const ML_WEIGHTS_OFFSET_BYTES: u32 = 32u32
+pub const ML_WEIGHTS_BYTES: u64 = 128u64
+pub const ML_VERTEX_DELTA_BYTES: u64 = 32u64
+pub const ML_MAX_STRENGTH: f32 = 4.0f32
+
+// ============================================================================
+// GPU POD Layouts (`@pod @gpu_layout`, strictly < 64 B)
+// ============================================================================
+
+/// 32-byte `std140` header prefix for `MlDeformerUniform` (followed by 128 B basis weights).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy)
+pub struct MlHeaderGpu {
+    /// `(vertex_count, dst_word_offset, mode_count, ml_mode)`
+    pub counts: simd<u32, 4>
+    /// `(strength, max_delta, has_mean, pad)`
+    pub scalars: simd<f32, 4>
+}
+
+/// 32-byte `std430` per-vertex model-local neural delta pair `(delta_pos, delta_normal)`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy)
+pub struct MlVertexDeltaGpu {
+    /// `(dx, dy, dz, 0.0)`
+    pub dpos_pad: simd<f32, 4>
+    /// `(dnx, dny, dnz, 0.0)`
+    pub dnrm_pad: simd<f32, 4>
+}
+
+@deterministic
+pub fn MlVertexDeltaGpu.zero() -> MlVertexDeltaGpu {
+    MlVertexDeltaGpu {
+        dpos_pad: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        dnrm_pad: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+@deterministic
+pub fn MlVertexDeltaGpu.new(dpos: pe_math.Vec3, dnrm: pe_math.Vec3 = pe_math.Vec3.zero()) -> MlVertexDeltaGpu {
+    let p = deformer_sanitize_vec3(dpos)
+    let n = deformer_sanitize_vec3(dnrm)
+    MlVertexDeltaGpu {
+        dpos_pad: std.simd.f32x4.from_array([p.x, p.y, p.z, 0.0f32])
+        dnrm_pad: std.simd.f32x4.from_array([n.x, n.y, n.z, 0.0f32])
+    }
+}
+
+@deterministic
+pub fn MlVertexDeltaGpu.from_arrays(dpos: [f32; 3], dnrm: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]) -> MlVertexDeltaGpu {
+    MlVertexDeltaGpu.new(pe_math.Vec3.from_array(dpos), pe_math.Vec3.from_array(dnrm))
+}
+
+@deterministic
+pub fn sanitize_ml_strength(strength: f32) -> f32 {
+    pe_math.f32_clamp(deformer_sanitize_f32(strength, 0.0f32), 0.0f32, ML_MAX_STRENGTH)
+}
+
+@deterministic
+pub fn sanitize_ml_max_delta(max_delta: f32) -> f32 {
+    pe_math.f32_clamp(deformer_sanitize_f32(max_delta, 4.0f32), 0.0f32, 16.0f32)
+}
+
+// ============================================================================
+// Optional Compact Deterministic Pose-to-Basis MLP (Evaluates K <= 32 Weights)
+// ============================================================================
+
+/// Activation function for the compact pose-to-basis neural MLP.
+@derive(Copy, Eq, Show)
+pub enum MlMlpActivation {
+    Relu
+    Tanh
+    Silu
+}
+
+@deterministic
+priv fn ml_eval_activation(act: MlMlpActivation, x_in: f32) -> f32 {
+    let x = deformer_sanitize_f32(x_in, 0.0f32)
+    match act {
+        .Relu => if x > 0.0f32 { x } else { 0.0f32 }
+        .Tanh => {
+            let xc = pe_math.f32_clamp(x, -10.0f32, 10.0f32)
+            let e2 = pe_math.libm_exp_f32(2.0f32 * xc)
+            (e2 - 1.0f32) / (e2 + 1.0f32)
+        }
+        .Silu => {
+            let xc = pe_math.f32_clamp(x, -16.0f32, 16.0f32)
+            x / (1.0f32 + pe_math.libm_exp_f32(-xc))
+        }
+    }
+}
+
+/// Compact 2-layer MLP mapping canonical positive-hemisphere bone quaternion deltas
+/// `(qx, qy, qz, qw - 1)` for `driver_joints` to `mode_count <= 32` GPU basis weights.
+/// Produces exact zero input features at rest pose (`identity` rotation -> `(0, 0, 0, 0)`).
+pub struct MlDeformerPoseMlp {
+    pub driver_joints: Vec<u32>
+    pub hidden_dim: u32
+    pub mode_count: u32
+    pub activation: MlMlpActivation = .Silu
+    /// Row-major `[hidden_dim x (4 * driver_joints.len())]`
+    pub w1: Vec<f32>
+    pub b1: Vec<f32>
+    /// Row-major `[mode_count x hidden_dim]`
+    pub w2: Vec<f32>
+    pub b2: Vec<f32>
+}
+
+/// Evaluates `MlDeformerPoseMlp` deterministically into `mode_count` basis weights ready for
+/// the 128-byte GPU uniform upload (zero per-frame CPU vertex loops!).
+@deterministic
+pub fn MlDeformerPoseMlp.evaluate_weights(
+    mlp: view MlDeformerPoseMlp,
+    joint_quats: [pe_math.Quat],
+) -> Vec<f32> {
+    let out_dim = std.num.min(mlp.mode_count.to_u64(), ML_DEFORMER_MAX_MODES)
+    let h_dim = mlp.hidden_dim.to_u64()
+    let in_dim = mlp.driver_joints.len() * 4u64
+    let out = Vec.filled<f32>(out_dim, 0.0f32)
+    if out_dim == 0u64 || h_dim == 0u64 || in_dim == 0u64 { return move out }
+    if mlp.w1.len() < h_dim * in_dim || mlp.b1.len() < h_dim
+        || mlp.w2.len() < out_dim * h_dim || mlp.b2.len() < out_dim
+    {
+        return move out
+    }
+    let feats = Vec.with_capacity<f32>(in_dim)
+    for di in 0u64..mlp.driver_joints.len() {
+        let ji = mlp.driver_joints[di].to_u64()
+        let q = if ji < joint_quats.len() { joint_quats[ji].normalize_or_identity() } else { pe_math.Quat.identity() }
+        // Canonical positive hemisphere so q and -q produce identical neural features
+        let s = if q.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        feats.push(q.x * s)
+        feats.push(q.y * s)
+        feats.push(q.z * s)
+        feats.push(q.w * s - 1.0f32)
+    }
+    let hidden = Vec.with_capacity<f32>(h_dim)
+    for hi in 0u64..h_dim {
+        let acc = deformer_sanitize_f32(mlp.b1[hi], 0.0f32)
+        let row = hi * in_dim
+        for fi in 0u64..in_dim {
+            acc += deformer_sanitize_f32(mlp.w1[row + fi], 0.0f32) * feats[fi]
+        }
+        hidden.push(ml_eval_activation(mlp.activation, acc))
+    }
+    for oi in 0u64..out_dim {
+        let acc = deformer_sanitize_f32(mlp.b2[oi], 0.0f32)
+        let row = oi * h_dim
+        for hi in 0u64..h_dim {
+            acc += deformer_sanitize_f32(mlp.w2[row + hi], 0.0f32) * hidden[hi]
+        }
+        out[oi] = deformer_sanitize_f32(acc, 0.0f32)
+    }
+    move out
+}
+
+// ============================================================================
+// Exact CPU Reference Evaluators (Parity Verification Against GPU Compute)
+// ============================================================================
+
+/// Exact CPU reference for Mode 0 (`ML_MODE_DIRECT_DELTAS`) matching `ML_DEFORMER_APPLY_WGSL`.
+@deterministic
+pub fn apply_ml_direct_cpu(
+    pos: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    tangent: pe_math.Vec4,
+    delta: MlVertexDeltaGpu,
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec4) {
+    let str_c = sanitize_ml_strength(strength)
+    if str_c <= 0.0f32 { return (pos, normal, tangent) }
+    let mcap = sanitize_ml_max_delta(max_delta)
+    let pa = std.simd.f32x4.to_array(delta.dpos_pad)
+    let na = std.simd.f32x4.to_array(delta.dnrm_pad)
+    let acc_p = deformer_sanitize_vec3(pe_math.Vec3.new(pa[0u64], pa[1u64], pa[2u64])).scale(str_c)
+    let acc_n = deformer_sanitize_vec3(pe_math.Vec3.new(na[0u64], na[1u64], na[2u64])).scale(str_c)
+    if mcap > 0.0f32 {
+        let l2 = acc_p.length_squared()
+        if l2 > mcap * mcap { acc_p = acc_p.scale(mcap / std.f32.sqrt(l2)) }
+    }
+    if acc_p.length_squared() == 0.0f32 && acc_n.length_squared() == 0.0f32 {
+        return (pos, normal, tangent)
+    }
+    let p_out = pos.add(acc_p)
+    let (n_out, t_out) = deformer_orthonormalize_frame_cpu(normal, acc_n, tangent)
+    (p_out, n_out, t_out)
+}
+
+/// Exact CPU reference for Mode 1 (`ML_MODE_BASIS_RECONSTRUCT`) matching `ML_DEFORMER_APPLY_WGSL`.
+/// `basis_modes` is mode-major `[mode_count * vertex_count]`.
+@deterministic
+pub fn apply_ml_basis_cpu(
+    pos: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    tangent: pe_math.Vec4,
+    vertex_idx: u64,
+    vertex_count: u64,
+    mean_deltas: [MlVertexDeltaGpu],
+    basis_modes: [MlVertexDeltaGpu],
+    basis_weights: [f32],
+    mode_count: u64,
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> (pe_math.Vec3, pe_math.Vec3, pe_math.Vec4) {
+    let str_c = sanitize_ml_strength(strength)
+    if str_c <= 0.0f32 || vertex_idx >= vertex_count { return (pos, normal, tangent) }
+    let mcap = sanitize_ml_max_delta(max_delta)
+    let acc_p = pe_math.Vec3.zero()
+    let acc_n = pe_math.Vec3.zero()
+    if vertex_idx < mean_deltas.len() {
+        let mp = std.simd.f32x4.to_array(mean_deltas[vertex_idx].dpos_pad)
+        let mn = std.simd.f32x4.to_array(mean_deltas[vertex_idx].dnrm_pad)
+        acc_p = deformer_sanitize_vec3(pe_math.Vec3.new(mp[0u64], mp[1u64], mp[2u64]))
+        acc_n = deformer_sanitize_vec3(pe_math.Vec3.new(mn[0u64], mn[1u64], mn[2u64]))
+    }
+    let km = std.num.min(std.num.min(mode_count, basis_weights.len()), ML_DEFORMER_MAX_MODES)
+    for k in 0u64..km {
+        let w = deformer_sanitize_f32(basis_weights[k], 0.0f32)
+        if std.f32.abs(w) <= 1.0e-7f32 { continue }
+        let idx = k * vertex_count + vertex_idx
+        if idx >= basis_modes.len() { continue }
+        let bp = std.simd.f32x4.to_array(basis_modes[idx].dpos_pad)
+        let bn = std.simd.f32x4.to_array(basis_modes[idx].dnrm_pad)
+        acc_p = acc_p.add(deformer_sanitize_vec3(pe_math.Vec3.new(bp[0u64], bp[1u64], bp[2u64])).scale(w))
+        acc_n = acc_n.add(deformer_sanitize_vec3(pe_math.Vec3.new(bn[0u64], bn[1u64], bn[2u64])).scale(w))
+    }
+    acc_p = acc_p.scale(str_c)
+    acc_n = acc_n.scale(str_c)
+    if mcap > 0.0f32 {
+        let l2 = acc_p.length_squared()
+        if l2 > mcap * mcap { acc_p = acc_p.scale(mcap / std.f32.sqrt(l2)) }
+    }
+    if acc_p.length_squared() == 0.0f32 && acc_n.length_squared() == 0.0f32 {
+        return (pos, normal, tangent)
+    }
+    let p_out = pos.add(acc_p)
+    let (n_out, t_out) = deformer_orthonormalize_frame_cpu(normal, acc_n, tangent)
+    (p_out, n_out, t_out)
+}
+
+/// Packs the 128-byte basis-weights uniform slice (`8 * vec4<f32> = 32 f32` weights).
+pub fn pack_ml_basis_weights_128b(weights: [f32]) -> Vec<u8> {
+    let w_vecs = Vec.with_capacity<DeformerWeightVec4Gpu>(8u64)
+    for g in 0u64..8u64 {
+        let base = g * 4u64
+        let a = if base + 0u64 < weights.len() { deformer_sanitize_f32(weights[base + 0u64], 0.0f32) } else { 0.0f32 }
+        let b = if base + 1u64 < weights.len() { deformer_sanitize_f32(weights[base + 1u64], 0.0f32) } else { 0.0f32 }
+        let c = if base + 2u64 < weights.len() { deformer_sanitize_f32(weights[base + 2u64], 0.0f32) } else { 0.0f32 }
+        let d = if base + 3u64 < weights.len() { deformer_sanitize_f32(weights[base + 3u64], 0.0f32) } else { 0.0f32 }
+        w_vecs.push(DeformerWeightVec4Gpu { w: std.simd.f32x4.from_array([a, b, c, d]) })
+    }
+    let raw = std.pod.vec_as_bytes<DeformerWeightVec4Gpu>(w_vecs)
+    let out = Vec.with_capacity<u8>(ML_WEIGHTS_BYTES)
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    move out
+}
+
+// ============================================================================
+// WGSL Compute Shader (`ML_DEFORMER_APPLY_WGSL`) & Lazily Compiled Pipeline
+// ============================================================================
+
+/// Pure-WGSL Stage-2B compute kernel applying Neural ML Deformer corrective deltas in-place
+/// onto `LivingModels.motion_buffer()` (`SKIN_REPLACED`, 12 u32 words = 48 B / vertex).
+/// Supports BOTH direct pre-evaluated vertex deltas (`ml_mode == 0u`) and GPU basis-mode
+/// reconstruction (`ml_mode == 1u`, up to 32 modes from a 128-byte uniform upload per frame).
+pub const ML_DEFORMER_APPLY_WGSL: str = """
+struct MlDeformerUniform {
+    counts: vec4<u32>,
+    scalars: vec4<f32>,
+    basis_weights: array<vec4<f32>, 8>,
+};
+
+struct MlVertexDelta {
+    dpos_pad: vec4<f32>,
+    dnrm_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: MlDeformerUniform;
+@group(0) @binding(1) var<storage, read> direct_or_mean: array<MlVertexDelta>;
+@group(0) @binding(2) var<storage, read> basis_modes: array<MlVertexDelta>;
+@group(0) @binding(3) var<storage, read_write> out_deltas: array<u32>;
+
+fn ml_finite_f32(x: f32) -> f32 {
+    let exp_bits = bitcast<u32>(x) & 0x7f800000u;
+    return select(0.0, x, exp_bits != 0x7f800000u);
+}
+
+fn ml_finite_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(ml_finite_f32(v.x), ml_finite_f32(v.y), ml_finite_f32(v.z));
+}
+
+fn ml_safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let s = ml_finite_vec3(v);
+    let l2 = dot(s, s);
+    if (l2 > 1e-12) { return s * inverseSqrt(l2); }
+    let fb = ml_finite_vec3(fallback);
+    let fl2 = dot(fb, fb);
+    if (fl2 > 1e-12) { return fb * inverseSqrt(fl2); }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn ml_basis_weight(k: u32) -> f32 {
+    if (k >= 32u) { return 0.0; }
+    let v = u.basis_weights[k >> 2u];
+    let lane = k & 3u;
+    return select(select(v.x, v.y, lane == 1u), select(v.z, v.w, lane == 3u), lane >= 2u);
+}
+
+fn ml_load_vec4(base: u32) -> vec4<f32> {
+    return vec4<f32>(
+        bitcast<f32>(out_deltas[base + 0u]),
+        bitcast<f32>(out_deltas[base + 1u]),
+        bitcast<f32>(out_deltas[base + 2u]),
+        bitcast<f32>(out_deltas[base + 3u]),
+    );
+}
+
+fn ml_store_vec4(base: u32, v: vec4<f32>) {
+    out_deltas[base + 0u] = bitcast<u32>(v.x);
+    out_deltas[base + 1u] = bitcast<u32>(v.y);
+    out_deltas[base + 2u] = bitcast<u32>(v.z);
+    out_deltas[base + 3u] = bitcast<u32>(v.w);
+}
+
+@compute @workgroup_size(64)
+fn ml_deformer_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let vi = gid.x;
+    let vcount = u.counts.x;
+    if (vi >= vcount) { return; }
+
+    let strength = clamp(ml_finite_f32(u.scalars.x), 0.0, 4.0);
+    if (strength <= 0.0) { return; }
+    let mcap = clamp(ml_finite_f32(u.scalars.y), 0.0, 16.0);
+    let mode_count = min(u.counts.z, 32u);
+    let ml_mode = u.counts.w;
+
+    var acc_p = vec3<f32>(0.0);
+    var acc_n = vec3<f32>(0.0);
+
+    if (ml_mode == 0u) {
+        let d = direct_or_mean[vi];
+        acc_p = ml_finite_vec3(d.dpos_pad.xyz) * strength;
+        acc_n = ml_finite_vec3(d.dnrm_pad.xyz) * strength;
+    } else {
+        if (u.scalars.z > 0.5) {
+            let m = direct_or_mean[vi];
+            acc_p = ml_finite_vec3(m.dpos_pad.xyz);
+            acc_n = ml_finite_vec3(m.dnrm_pad.xyz);
+        }
+        for (var k = 0u; k < mode_count; k = k + 1u) {
+            let w = ml_finite_f32(ml_basis_weight(k));
+            if (abs(w) <= 1e-7) { continue; }
+            let b = basis_modes[k * vcount + vi];
+            acc_p += ml_finite_vec3(b.dpos_pad.xyz) * w;
+            acc_n += ml_finite_vec3(b.dnrm_pad.xyz) * w;
+        }
+        acc_p *= strength;
+        acc_n *= strength;
+    }
+
+    if (mcap > 0.0) {
+        let l2 = dot(acc_p, acc_p);
+        if (l2 > mcap * mcap) {
+            acc_p *= mcap * inverseSqrt(l2);
+        }
+    }
+
+    let p_mag2 = dot(acc_p, acc_p);
+    let n_mag2 = dot(acc_n, acc_n);
+    if (p_mag2 == 0.0 && n_mag2 == 0.0) { return; }
+
+    let dst = u.counts.y + vi * 12u;
+    let p_cur = ml_load_vec4(dst + 0u);
+    let n_cur = ml_load_vec4(dst + 4u);
+    let t_cur = ml_load_vec4(dst + 8u);
+
+    let p_out = p_cur.xyz + acc_p;
+    let n_base = ml_safe_norm(n_cur.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    var n_out = n_base;
+    if (n_mag2 > 1e-14) {
+        n_out = ml_safe_norm(n_base + acc_n, n_base);
+    }
+
+    var t_out = vec4<f32>(0.0);
+    let tw = ml_finite_f32(t_cur.w);
+    if (abs(tw) > 0.5) {
+        let handed = select(1.0, -1.0, tw < 0.0);
+        let t_xyz = ml_finite_vec3(t_cur.xyz);
+        let t_ortho = t_xyz - n_out * dot(n_out, t_xyz);
+        let tl2 = dot(t_ortho, t_ortho);
+        if (tl2 > 1e-12) {
+            t_out = vec4<f32>(t_ortho * inverseSqrt(tl2), handed);
+        } else {
+            let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_out.y) > 0.9);
+            let fb = ml_safe_norm(cross(up, n_out), vec3<f32>(1.0, 0.0, 0.0));
+            t_out = vec4<f32>(fb, handed);
+        }
+    }
+
+    ml_store_vec4(dst + 0u, vec4<f32>(p_out, 1.0));
+    ml_store_vec4(dst + 4u, vec4<f32>(n_out, 1.0));
+    ml_store_vec4(dst + 8u, t_out);
+}
+"""
+
+/// Shared GPU compute pipeline for Stage-2B `ml_deformer_apply`. Compiled lazily ONLY when the
+/// first actor attaches an ML Deformer (0 shader compiles for DQ-only, Corrective-only, or LBS).
+pub struct MlDeformerPrograms {
+    pub shader: pe_gpu_abi.ShaderModule
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pl: pe_gpu_abi.PipelineLayout
+    pub pipe: pe_gpu_abi.ComputePipeline
+    pub dummy_delta_buf: pe_gpu_abi.Buffer
+}
+
+pub fn MlDeformerPrograms.create(mut dev: pe_gpu_abi.GpuDevice) -> MlDeformerPrograms fails { pe_gpu_abi.AbiError } {
+    let shader = dev.create_shader_module("pe_deformer_ml_apply", ML_DEFORMER_APPLY_WGSL)?
+    let bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let pl = dev.create_pipeline_layout([bgl])?
+    let pipe = dev.create_compute_pipeline(pl.id, shader, "ml_deformer_apply", false)?
+    let dummy_delta_buf = dev.create_buffer("pe_deformer_ml_dummy_delta", gpu.BufferDesc {
+        size: ML_VERTEX_DELTA_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let zero_delta = MlVertexDeltaGpu.zero()
+    dev.queue_write_buffer(dummy_delta_buf, 0u32, std.pod.to_bytes<MlVertexDeltaGpu>(zero_delta))?
+    MlDeformerPrograms { shader, bgl, pl, pipe, dummy_delta_buf }
+}
+
+pub fn MlDeformerPrograms.retire_all(move p: MlDeformerPrograms, mut dev: pe_gpu_abi.GpuDevice) {
+    let _ = dev.retire_resource(p.dummy_delta_buf.lease)
+    let _ = dev.retire_resource(p.pipe.lease)
+    let _ = dev.retire_resource(p.pl.lease)
+    let _ = dev.retire_resource(p.bgl.lease)
+    let _ = dev.retire_resource(p.shader.lease)
+}
+
+/// Per-actor Stage-2B ML Deformer GPU state. Allocated ONLY for actors that explicitly attach
+/// direct ML deltas or a GPU basis-mode ML deformer model.
+pub struct ActorMlState {
+    pub vertex_count: u32
+    pub ml_mode: u32
+    pub mode_count: u32 = 0u32
+    pub has_mean: bool = false
+    pub strength: f32 = 1.0f32
+    pub max_delta: f32 = 4.0f32
+    pub weights_upload_bytes_total: u64 = 0u64
+    pub uniform_buf: pe_gpu_abi.Buffer
+    pub direct_or_mean_buf: Option<pe_gpu_abi.Buffer> = .None
+    pub basis_modes_buf: Option<pe_gpu_abi.Buffer> = .None
+    pub pose_mlp: Option<MlDeformerPoseMlp> = .None
+    pub bg: Option<pe_gpu_abi.BindGroup> = .None
+    pub bound_table_id: u32 = 0u32
+    pub bound_b1_id: u32 = 0u32
+    pub bound_b2_id: u32 = 0u32
+}
+
+/// Creates or updates per-actor Mode 0 (direct pre-evaluated deltas) GPU buffers.
+pub fn ActorMlState.create_direct(
+    mut dev: pe_gpu_abi.GpuDevice,
+    vertex_count: u32,
+    deltas: [MlVertexDeltaGpu],
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<ActorMlState, str> {
+    if vertex_count == 0u32 || deltas.len() < vertex_count.to_u64() {
+        return .Err("pe-deformer ML direct deltas must cover vertex_count")
+    }
+    let uniform_buf = dev.create_buffer("pe_deformer_ml_uniform", gpu.BufferDesc {
+        size: ML_UNIFORM_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("pe-deformer failed to allocate ML uniform buffer") }
+
+    let vc = vertex_count.to_u64()
+    let raw = std.pod.slice_to_bytes<MlVertexDeltaGpu>(deltas[0u64..vc])
+    let direct_buf = dev.create_buffer("pe_deformer_ml_direct_deltas", gpu.BufferDesc {
+        size: std.num.max(raw.len(), ML_VERTEX_DELTA_BYTES)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            return .Err("pe-deformer failed to allocate ML direct delta buffer")
+        }
+    }
+    dev.queue_write_buffer(direct_buf, 0u32, raw) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            let _ = dev.retire_resource(direct_buf.lease)
+            return .Err("pe-deformer failed to upload ML direct deltas")
+        }
+    }
+    .Ok(ActorMlState {
+        vertex_count
+        ml_mode: ML_MODE_DIRECT_DELTAS
+        mode_count: 0u32
+        has_mean: false
+        strength: sanitize_ml_strength(strength)
+        max_delta: sanitize_ml_max_delta(max_delta)
+        uniform_buf
+        direct_or_mean_buf: .Some(direct_buf)
+        basis_modes_buf: .None
+    })
+}
+
+/// Creates per-actor Mode 1 (GPU basis-mode linear/MLP reconstruction) static GPU buffers.
+/// Once uploaded, per-frame pose updates upload ONLY 128 bytes of basis weights (0 CPU vertex loops!).
+pub fn ActorMlState.create_basis(
+    mut dev: pe_gpu_abi.GpuDevice,
+    vertex_count: u32,
+    mean_deltas: [MlVertexDeltaGpu],
+    basis_modes: [MlVertexDeltaGpu],
+    mode_count: u32,
+    strength: f32 = 1.0f32,
+    max_delta: f32 = 4.0f32,
+) -> Result<ActorMlState, str> {
+    if vertex_count == 0u32 || mode_count == 0u32 || mode_count.to_u64() > ML_DEFORMER_MAX_MODES {
+        return .Err("pe-deformer ML basis model requires vertex_count > 0 and 1 <= mode_count <= 32")
+    }
+    let vc = vertex_count.to_u64()
+    let km = mode_count.to_u64()
+    if basis_modes.len() < km * vc {
+        return .Err("pe-deformer ML basis_modes must contain mode_count * vertex_count entries")
+    }
+    let has_mean = !mean_deltas.is_empty()
+    if has_mean && mean_deltas.len() < vc {
+        return .Err("pe-deformer ML mean_deltas must be empty or cover vertex_count")
+    }
+
+    let uniform_buf = dev.create_buffer("pe_deformer_ml_uniform", gpu.BufferDesc {
+        size: ML_UNIFORM_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => return .Err("pe-deformer failed to allocate ML uniform buffer") }
+    let zero_w = pack_ml_basis_weights_128b([])
+    dev.queue_write_buffer(uniform_buf, ML_WEIGHTS_OFFSET_BYTES, zero_w.view_of()) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            return .Err("pe-deformer failed to initialize ML basis weights")
+        }
+    }
+
+    let mean_buf_opt: Option<pe_gpu_abi.Buffer> = .None
+    if has_mean {
+        let mean_raw = std.pod.slice_to_bytes<MlVertexDeltaGpu>(mean_deltas[0u64..vc])
+        let mean_buf = dev.create_buffer("pe_deformer_ml_mean_deltas", gpu.BufferDesc {
+            size: std.num.max(mean_raw.len(), ML_VERTEX_DELTA_BYTES)
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        }) catch {
+            _ => {
+                let _ = dev.retire_resource(uniform_buf.lease)
+                return .Err("pe-deformer failed to allocate ML mean delta buffer")
+            }
+        }
+        dev.queue_write_buffer(mean_buf, 0u32, mean_raw) catch {
+            _ => {
+                let _ = dev.retire_resource(uniform_buf.lease)
+                let _ = dev.retire_resource(mean_buf.lease)
+                return .Err("pe-deformer failed to upload ML mean deltas")
+            }
+        }
+        mean_buf_opt = .Some(mean_buf)
+    }
+
+    let basis_raw = std.pod.slice_to_bytes<MlVertexDeltaGpu>(basis_modes[0u64..(km * vc)])
+    let basis_buf = dev.create_buffer("pe_deformer_ml_basis_modes", gpu.BufferDesc {
+        size: std.num.max(basis_raw.len(), ML_VERTEX_DELTA_BYTES)
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            if mean_buf_opt is .Some(mb) { let _ = dev.retire_resource(mb.lease) }
+            return .Err("pe-deformer failed to allocate ML basis modes buffer")
+        }
+    }
+    dev.queue_write_buffer(basis_buf, 0u32, basis_raw) catch {
+        _ => {
+            let _ = dev.retire_resource(uniform_buf.lease)
+            if mean_buf_opt is .Some(mb) { let _ = dev.retire_resource(mb.lease) }
+            let _ = dev.retire_resource(basis_buf.lease)
+            return .Err("pe-deformer failed to upload ML basis modes")
+        }
+    }
+
+    .Ok(ActorMlState {
+        vertex_count
+        ml_mode: ML_MODE_BASIS_RECONSTRUCT
+        mode_count
+        has_mean
+        strength: sanitize_ml_strength(strength)
+        max_delta: sanitize_ml_max_delta(max_delta)
+        uniform_buf
+        direct_or_mean_buf: mean_buf_opt
+        basis_modes_buf: .Some(basis_buf)
+    })
+}
+
+/// Uploads ONLY the 128-byte basis weights slice at offset 32 of `uniform_buf` (0 CPU vertex work!).
+pub fn ActorMlState.upload_basis_weights(
+    mut m: ActorMlState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    weights: [f32],
+    strength: f32,
+) -> Result<(), str> {
+    if m.ml_mode != ML_MODE_BASIS_RECONSTRUCT {
+        return .Err("pe-deformer actor ML state is not configured for basis reconstruction")
+    }
+    let packed = pack_ml_basis_weights_128b(weights)
+    dev.queue_write_buffer(m.uniform_buf, ML_WEIGHTS_OFFSET_BYTES, packed.view_of()) catch {
+        _ => return .Err("pe-deformer failed to upload ML basis weights")
+    }
+    m.strength = sanitize_ml_strength(strength)
+    m.weights_upload_bytes_total += ML_WEIGHTS_BYTES
+    .Ok(())
+}
+
+/// Number of GPU buffers owned by this per-actor ML state (`2` or `3`, `0` when actor has no ML).
+pub fn ActorMlState.gpu_buffer_count(m: view ActorMlState) -> u64 {
+    let n = 1u64 // uniform_buf
+    if m.direct_or_mean_buf is .Some(_) { n += 1u64 }
+    if m.basis_modes_buf is .Some(_) { n += 1u64 }
+    n
+}
+
+pub fn ActorMlState.retire_all(move m: ActorMlState, mut dev: pe_gpu_abi.GpuDevice) {
+    if m.bg is .Some(bg) { let _ = dev.retire_resource(bg.lease) }
+    let _ = dev.retire_resource(m.uniform_buf.lease)
+    if m.direct_or_mean_buf is .Some(b) { let _ = dev.retire_resource(b.lease) }
+    if m.basis_modes_buf is .Some(b) { let _ = dev.retire_resource(b.lease) }
+}
