@@ -40,6 +40,12 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 // What the transparent pass drew over the opaque scene: its mean distance
 // times the share of the pixel it hides, and that share.
 @group(1) @binding(2) var veil_map:texture_2d<f32>;
+// W12-WIRE-1 opt-in live MegaLights direct radiance + ReSTIR GI/PT indirect radiance
+// textures and compose control uniform (`compose_lit_w12` ONLY — `compose_lit` keeps
+// its exact 3-entry `@group(1)` layout for `target_pass.blood` and all existing callers).
+@group(1) @binding(3) var w12_megalights_tex:texture_2d<f32>;
+@group(1) @binding(4) var w12_restir_gi_tex:texture_2d<f32>;
+@group(1) @binding(5) var<uniform> w12_compose_u:vec4f;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
@@ -842,6 +848,70 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
    }
    return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy,veil);
 }
+// W12-WIRE-1 Live Lighting & GI Composite entry point: consumes MegaLights resolved surface
+// radiance (`w12_megalights_tex`), ReSTIR GI/PT resolved indirect bounce (`w12_restir_gi_tex`),
+// and MegaLights volumetric froxel scattering (`integrated_medium` via `w12_compose_u.z > 0.5`).
+fn air_before_w12(c:vec3f,uv:vec2f,ray:vec3f,d:f32,px_pos:vec2f,force_medium:bool)->vec3f{
+   if f.air_counts.w!=0u||force_medium{return resolve_medium(c,uv,d);}
+   if f.air_counts.x>0u{return integrate_air(c,ray,d,px_pos);}
+   return c;
+}
+fn compose_atmosphere_w12(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f,veil:vec2f,force_medium:bool)->vec4f{
+   var c=c_in;
+   let hidden=sat(veil.y);
+   let veil_d=select(d,min(d,veil.x/veil.y),hidden>.002);
+   if f.storm.y>0. && !solid {
+      c+=vec3f(.41,.69,1.31)*f.storm.y*(1.-hidden);
+   }
+   if f.cloud_ctrl.x!=0u{
+      let cl_s=sample_clouds_bilateral(uv,solid,d);
+      let cl=cl_s.color;
+      let bg_c=c*cl.a+cl.rgb;
+      if hidden>.002{
+         let cl_v=cloud_layer_to(cl,cl_s.log_depth,f.eye.xyz,ray,near_along(ray),d,solid,veil_d);
+         c=mix(bg_c,c*cl_v.a+cl_v.rgb,hidden);
+      }else{
+         c=bg_c;
+      }
+   }
+   let shaft_mu=dot(ray,f.sun.xyz);
+   if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
+   let lit=c;
+   c=air_before_w12(lit,uv,ray,d,px_pos,force_medium);
+   if hidden>.002{c=mix(c,air_before_w12(lit,uv,ray,veil_d,px_pos,force_medium),hidden);}
+   return vec4f(max(vec3f(0.),c),d);
+}
+@fragment fn compose_lit_w12(v:Quad)->@location(0) vec4f{
+   let uv=v.uv;
+   let ipx=vec2i(v.pos.xy);
+   let z=textureLoad(depth_map,ipx,0);
+   let direction=camera_ray(uv)*camera_axial(z);
+   let p=f.eye.xyz+direction;
+   let d=max(.001,length(direction));
+   let ray=direction/d;
+   let opaque=textureLoad(image,ipx,0);
+   var c=max(opaque.rgb,vec3f(0.));
+   if f.settings.z!=0u{return vec4f(c,d);}
+   let veil=textureLoad(veil_map,ipx,0).xy;
+   let seen=1.-sat(veil.y);
+   let solid=z>0.;
+   if solid{
+      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,seen);
+      if w12_compose_u.x>0.{
+         let ml=max(textureSampleLevel(w12_megalights_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         c+=ml*(w12_compose_u.x*seen);
+      }
+      if w12_compose_u.y>0.{
+         let gi=max(textureSampleLevel(w12_restir_gi_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
+         if ind.valid&&w12_compose_u.w>.5{
+            c=max(vec3f(0.),c-ind.gi_fwd*ind.diffuse_tint*(w12_compose_u.w*seen));
+         }
+         c+=gi*(w12_compose_u.y*seen);
+      }
+   }
+   return compose_atmosphere_w12(c,uv,ray,d,solid,v.pos.xy,veil,w12_compose_u.z>.5);
+}
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);
 }
@@ -1315,7 +1385,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
     let hold_target=mix(.936,.948,upscale_t);
     // Something that moves by itself is no pan. It would leave copies on what it
     // passes, and hold on to grass that has swayed away.
-    let pan=(1.-select(0.,smoothstep(.05,.25,own),upscaling))*select(0.,smoothstep(.03,.48,screen_motion)*
+    let pan=(1.-smoothstep(.05,.25,own))*select(0.,smoothstep(.03,.48,screen_motion)*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
     // The centre sample changes layer with the jitter along a silhouette, and
     // its depth with it. While the layers slip less than the 3x3 footprint,
@@ -1393,6 +1463,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,with_state(out_w,gone));}
     }
     var prev_lo=hist_y;var prev_hi=hist_y;
+    var previous_luma=hist_y.x;
     var hold=0.;
     var replaced=false;
     var shifted=false;
@@ -1412,6 +1483,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         // mean of the neighbourhood tells it, once it is off by more than the
         // detail there explains. A slat that falls between samples shifts it too.
         let usual=.2*(hist_y.x+n.x+s.x+e.x+w.x);
+        previous_luma=.125*(4.*hist_y.x+n.x+s.x+e.x+w.x);
         shifted=parked&&!solid&&abs(mean.x-usual)>.01+max(1.25*sigma.x,.625*(prev_hi.x-prev_lo.x));
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
         // On a still depth edge a bright slat can fall between samples. A
@@ -1470,7 +1542,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
     // the same share, or thin details would follow each one that lands on the
     // pixel in turn. At rest those can count for more, which is sharper. Over a
     // pixel dot(offset,offset) averages 1/6, so the memory stays as long.
-    if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
+    if upscaling&&!stale&&!vm_case&&!moves&&!replaced&&!shifted&&reactive<.30&&mismatch<.35{
         let landing=1.+2.8*stable*(1./6.-dot(sub_off_in,sub_off_in));
         k=1.-(1.-max(k,.95-reactive))*landing;
     }
@@ -1479,6 +1551,25 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
     // slow movement is left alone, because swaying grass would flicker.
     if upscaling&&mismatch>.25&&!vm_case{
         k*=1.-.08*smoothstep(.25,1.,min(mismatch,max(own,own_motion(far_uv))));
+    }
+    // The motion vector on a road follows the road, never a passing shadow.
+    // Compare footprint means, which stay much steadier than a single jittered
+    // tap. A coherent change at both the centre and the footprint is light
+    // travelling over the surface. Depth edges keep their separate treatment.
+    if !vm_case&&jittered{
+        let delta=mean.x-previous_luma;
+        let observed=(c_y.x-hist_y.x)*sign(delta);
+        let signal=min(abs(delta)-.46*sigma.x,observed);
+        let lighting=select(smoothstep(.016,.065,signal/step_seen),0.,edge||solid||moves);
+        let outside=max(off.x,max(off.y,off.z));
+        let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!solid&&(replaced||shifted)));
+        // The nearest motion tap can belong to the other side of a silhouette.
+        // It must not drag a moving sleeve or a spinning spoke onto the ground.
+        let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
+        let conflict=smoothstep(.014,.085,length(hist_y-c_y)/step_seen);
+        let reject=max(changed_light,.84*separates*conflict);
+        hold*=1.-reject;
+        k=min(k,mix(1.,.115,reject));
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);

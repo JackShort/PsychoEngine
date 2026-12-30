@@ -1771,17 +1771,31 @@ pub fn Run.budget_telemetry_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>, 
 }
 
 /// Before the very first tick advances (`tick == 0 && horizon == 0`), mirror any programmatic
-/// tick-0 CoW extensions (`archetype_ecs`, `softbodies`) into `r.initial` with O(1) refcount
-/// sharing so `Run.seek(0)` and early rollback replay cleanly from tick 0 without deep copies.
+/// tick-0 CoW extensions (`archetype_ecs`, `softbodies`, `cutscene_video`, `enhanced_input`,
+/// `movers`) into `r.initial` with O(1) refcount sharing so `Run.seek(0)` and early rollback
+/// replay cleanly from tick 0 without deep copies.
 priv fn Run.sync_initial_extensions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) {
     if r.state.tick != 0u32 || r.horizon != 0u32 { return }
     if r.state.play.archetype_ecs is .Some(_) {
         r.initial.play.archetype_ecs = r.state.play.archetype_ecs.clone()
         r.initial.play.archetype_schedule = r.state.play.archetype_schedule.clone()
         r.initial.play.ecs_auto_step = r.state.play.ecs_auto_step
+        r.initial.play.ecs_entity_bindings = r.state.play.ecs_entity_bindings.clone()
     }
     if r.state.play.physics.softbodies is .Some(_) {
         r.initial.play.physics.softbodies = r.state.play.physics.softbodies.clone()
+    }
+    if r.state.play.cutscene_video is .Some(_) {
+        r.initial.play.cutscene_video = r.state.play.cutscene_video.clone()
+        r.initial.play.video_catalog = r.state.play.video_catalog.clone()
+    }
+    if r.state.play.enhanced_input is .Some(_) {
+        r.initial.play.enhanced_input = r.state.play.enhanced_input.clone()
+        r.initial.play.input_context_catalog = r.state.play.input_context_catalog.clone()
+    }
+    if r.state.play.movers is .Some(_) {
+        r.initial.play.movers = r.state.play.movers.clone()
+        r.initial.play.mover_sync_modes = r.state.play.mover_sync_modes.clone()
     }
 }
 
@@ -1922,4 +1936,122 @@ pub fn Run.ecs_sync_to_entities<M: GameplayModule, P: PluginSet>(
 
 pub fn Run.shift_origin<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, offset: [f32; 3]) -> Result<(), str> {
     r.state.play.shift_origin(offset)
+}
+
+// ---- Live W11-1 Cutscene Video, W11-3 Enhanced Input, W11-4 Mover 2.0 & ECS Binding APIs ----
+
+pub fn Run.play_video<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    move track: CutsceneVideoTrack,
+    skip_by: str = "all",
+) {
+    r.state.play.play_video(move track, r.state.tick, skip_by)
+}
+
+pub fn Run.play_video_by_id<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, track_id: str) -> Result<(), str> {
+    r.state.play.play_video_by_id(track_id, r.state.tick)
+}
+
+pub fn Run.stop_video<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, track_id: str) -> bool {
+    r.state.play.stop_video(track_id)
+}
+
+pub fn Run.vote_skip_video<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    track_id: str,
+    seat_id: u32,
+    total_seats: u32,
+) -> bool {
+    r.state.play.vote_skip_video(track_id, seat_id, total_seats, r.state.tick)
+}
+
+pub fn Run.video_active<M: GameplayModule, P: PluginSet>(r: Run<M, P>, track_id: str) -> bool {
+    r.state.play.video_active(track_id, r.state.tick)
+}
+
+pub fn Run.video_is_holding_input<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> bool {
+    r.state.play.video_is_holding_input(r.state.tick)
+}
+
+pub fn Run.video_sample<M: GameplayModule, P: PluginSet>(
+    r: Run<M, P>,
+    track_id: str,
+    total_seats: u32,
+) -> Option<CutsceneVideoTickSample> {
+    r.state.play.video_sample(track_id, r.state.tick, total_seats)
+}
+
+pub fn Run.push_input_context<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    seat: u32,
+    move ctx: InputMappingContext,
+    priority: i32,
+) {
+    r.state.play.push_input_context(seat, move ctx, priority)
+}
+
+pub fn Run.push_input_context_by_id<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    seat: u32,
+    context_id: str,
+    priority: Option<i32> = .None,
+) -> Result<(), str> {
+    r.state.play.push_input_context_by_id(seat, context_id, priority)
+}
+
+pub fn Run.pop_input_context<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    seat: u32,
+    context_id: str,
+) -> bool {
+    r.state.play.pop_input_context(seat, context_id)
+}
+
+pub fn Run.action_sample<M: GameplayModule, P: PluginSet>(r: Run<M, P>, seat: u32, action_name: str) -> ActionSample {
+    r.state.play.action_sample(seat, action_name)
+}
+
+pub fn Run.action_value<M: GameplayModule, P: PluginSet>(r: Run<M, P>, seat: u32, action_name: str) -> InputValue {
+    r.state.play.action_value(seat, action_name)
+}
+
+pub fn Run.action_triggered<M: GameplayModule, P: PluginSet>(r: Run<M, P>, seat: u32, action_name: str) -> bool {
+    r.state.play.action_triggered(seat, action_name)
+}
+
+pub fn Run.insert_mover<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    id: str,
+    move state: MoverState,
+    sync_mode: RootMotionSyncMode = .PhysicsDriven,
+) {
+    r.state.play.insert_mover(id, move state, sync_mode)
+}
+
+pub fn Run.set_mover_input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, id: str, input: MoverInput) {
+    r.state.play.set_mover_input(id, input)
+}
+
+pub fn Run.set_mover_root_delta<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, id: str, delta: RootMotionDelta) {
+    r.state.play.set_mover_root_delta(id, delta)
+}
+
+pub fn Run.mover_mode<M: GameplayModule, P: PluginSet>(r: Run<M, P>, id: str) -> Option<MoverMode> {
+    r.state.play.mover_mode(id)
+}
+
+pub fn Run.mover_state<M: GameplayModule, P: PluginSet>(r: Run<M, P>, id: str) -> Option<std.Cow<MoverState>> {
+    r.state.play.mover_state(id)
+}
+
+pub fn Run.mover_count<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
+    r.state.play.mover_count()
+}
+
+pub fn Run.ecs_bind_entity<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, entity: EcsEntity, actor_id: str) {
+    r.state.play.ecs_bind_entity(entity, actor_id)
+}
+
+pub fn Run.ecs_bind_entities<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move bindings: Vec<(EcsEntity, str)>) {
+    r.state.play.ecs_bind_entities(move bindings)
 }

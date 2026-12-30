@@ -2764,6 +2764,45 @@ pub fn GpuPathTracer.encode_svgf_frame(
     .Ok(())
 }
 
+/// Restores persisted SVGF temporal history bytes (`3 * width * height * 16` bytes) into
+/// `st.hist_bufs[st.ping_slot]` so multi-frame accumulation continues seamlessly (`force_reset = false`)
+/// across separate `gpu_path_trace_view` submissions without resetting variance convergence.
+pub fn GpuPathTracer.restore_history_bytes(
+    mut pt: GpuPathTracer,
+    mut k: Keeper,
+    kernels: GpuPathTraceKernels,
+    sums_buf: pe_gpu_abi.Buffer,
+    width: u32,
+    height: u32,
+    scene_epoch: u64,
+    frame_index: u32,
+    prev_view_proj: pe_math.Mat4,
+    prev_eye: pe_math.Vec3,
+    hist_bytes: [u8],
+) -> Result<bool, str> {
+    let expected = width.to_u64() * height.to_u64() * 48u64
+    if hist_bytes.len != expected || frame_index == 0u32 {
+        return .Ok(false)
+    }
+    let _ = pt.ensure_svgf(mut k, kernels, sums_buf, width, height, scene_epoch)?
+    let taken = std.mem.replace(mut pt.svgf, Option<GpuSvgfTemporalState>.None)
+    let .Some(st) = taken else { return .Ok(false) }
+    let dst = st.hist_bufs[st.ping_slot.to_u64()]
+    let write_res = try k.dev.queue_write_buffer(dst, 0u32, hist_bytes)
+    if write_res is .Err(err) {
+        pt.svgf = .Some(move st)
+        return .Err("svgf restore history upload: ${err}")
+    }
+    st.frame_index = frame_index
+    pt.frame_counter = frame_index
+    pt.prev_view_proj = prev_view_proj
+    pt.prev_eye = prev_eye
+    pt.has_prev_camera = true
+    pt.pending_reset = false
+    pt.svgf = .Some(move st)
+    .Ok(true)
+}
+
 /// Copies the SVGF denoised linear RGBA output into staging and requests `GPU_PT_SVGF_OUT_READBACK`.
 pub fn GpuPathTracer.encode_readback_out(pt: GpuPathTracer, mut k: Keeper) -> Result<u64, str> {
     let .Some(st) = pt.svgf else { return .Err("svgf temporal state missing") }

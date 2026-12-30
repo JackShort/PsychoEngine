@@ -1643,6 +1643,66 @@ test "live_loopback_standby_failover_and_adopted_invitation_migration" {
     }
 }
 
+/// Peers set a call up through the relay: its servers, an offer, the answer, and a candidate that waits for its seat.
+test "peers find each other for a call through the relay" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r_srv, r_handle) = RelayServer.bind(RelayConfig.local(.Some("tok-rtc")))?
+        defer r_handle.release()
+        let rch = std.sync.Channel.new<RelayServer>(1u64)
+        defer drain_relay_srv(move rch)
+        send_relay_srv(rch, move r_srv)
+        scope {
+            let rt_task = fork {
+                match rch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { r_handle.stop(); rt_task.join_ok() }
+            let host = RelayClient.connect(r_handle.host_ws_url, .Some("tok-rtc"), 60u32, true, true)?
+            defer host.close()
+            let servers = [IceServerConfig.stun("stun:stun.example.com:19302"), IceServerConfig.turn("turn:turn.example.com:3478", "u", "p")]
+            let told = host.configure_ice_servers(servers, .All)?
+            assert told.contains("stun:stun.example.com:19302") && told.contains("turn:turn.example.com:3478")
+
+            let empty_h: [HttpHeader; 0] = []
+            let (a, b) = (WsClient.connect(host.ws_url, empty_h, 3000u64)?, WsClient.connect(host.ws_url, empty_h, 3000u64)?)
+            defer { a.close(); b.close() }
+            a.send_text("{\"op\":\"rtc.ice_servers\"}")?
+            assert relay_said(mut a).contains("stun:stun.example.com:19302")
+            let page = http_call("127.0.0.1", r_handle.port, "GET", "/r/${host.room_id}/ice-servers", empty_h, b"", 2000u64)?
+            assert page.status == 200u16 && page.body_text().contains("turn:turn.example.com:3478")
+
+            // Nobody said yet where they sit, so the second to come has seat 1
+            a.send_text(WebRtcSignalMessage.offer(0u64, 1u64, "v=0\r\ns=Offer\r\n").to_json())?
+            assert relay_said(mut a).contains("\"ok\":true")
+            let offer = relay_said(mut b)
+            assert offer.contains("\"rtc.offer\"") && offer.contains("s=Offer")
+            b.send_text(WebRtcSignalMessage.answer(1u64, 0u64, "v=0\r\ns=Answer\r\n").to_json())?
+            assert relay_said(mut b).contains("\"ok\":true")
+            let answer = relay_said(mut a)
+            assert answer.contains("\"rtc.answer\"") && answer.contains("s=Answer")
+
+            // A seat that another peer has cannot be taken, neither to speak for it nor to listen
+            b.send_text(WebRtcSignalMessage.offer(0u64, 5u64, "v=0\r\n").to_json())?
+            assert relay_said(mut b).contains("\"ok\":false")
+            b.send_text("{\"op\":\"rtc.poll\",\"seat\":0}")?
+            assert relay_said(mut b) == "{\"ok\":false,\"seat\":0,\"signals\":[]}"
+
+            // What is meant for an empty seat waits until somebody sits there
+            a.send_text(WebRtcSignalMessage.ice(0u64, 7u64, "candidate:1 1 UDP 2122252543 127.0.0.1 5555 typ host", "0", 0u32).to_json())?
+            assert relay_said(mut a).contains("\"ok\":true")
+            b.send_text("{\"op\":\"rtc.poll\",\"seat\":7}")?
+            assert relay_said(mut b).contains("candidate:1 1 UDP")
+        }
+    }
+}
+
+priv fn relay_said(mut c: WsClient) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(.Some(frame)) = try c.recv_frame(2000u64) else { return "" }
+    std.text.from_utf8_lossy(frame.payload.view_of())
+}
+
 /// Real OS loopback zero-trust `RelayServer` + `RelayClient` + peer `WsClient` end-to-end:
 /// `/healthz`, bad host token rejection, `host_open`/`host_ready`, `/r/<room>/transport.json`,
 /// peer ping/pong, RPC req/res, JSON push, `0xB1` binary push, and binary media roundtrip!

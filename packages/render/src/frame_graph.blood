@@ -663,9 +663,9 @@ pub fn SpineSlot.from_name(name: str) -> Option<SpineSlot> {
     }
 }
 
-/// Compact per-frame render & Wave W10 GPU stage toggles (`14 B`, `< 64 B`, UE5 `ShowFlags` analog).
+/// Compact per-frame render & Wave W10/W12 GPU stage toggles (`17 B`, `< 64 B`, UE5 `ShowFlags` analog).
 /// Drives shader permutation specialization (`Signals`), pass gating (`Painter.draw`),
-/// W10 stage activation (`W10-G1..G7`), and `pe profile.gpu --dissect` ablations.
+/// W10/W12 stage activation (`VSM`, `MegaLights`, `W10-G1..G7`, real-time `SVGF`), and `pe profile.gpu --dissect` ablations.
 @derive(Copy, Eq, Show)
 pub struct RenderToggles {
     pub lamps: bool = true
@@ -674,6 +674,8 @@ pub struct RenderToggles {
     pub ddgi: bool = true
     pub clouds: bool = true
     pub fog: bool = true
+    pub vsm: bool = false
+    pub mega_lights: bool = false
     pub vis_binned: bool = false
     pub hwrt_tlas: bool = false
     pub hair_groom: bool = false
@@ -681,6 +683,7 @@ pub struct RenderToggles {
     pub restir_gi_pt: bool = false
     pub hdr10_display: bool = false
     pub cross_vendor_upscale: bool = false
+    pub svgf_realtime: bool = false
     pub serialize_passes: bool = false
 }
 
@@ -699,10 +702,40 @@ pub fn RenderToggles.all_w10_enabled() -> RenderToggles {
     }
 }
 
+priv fn parse_toggle_env_bool(raw: Option<str>) -> Option<bool> {
+    let .Some(s) = raw else { return .None }
+    if s == "1" || s == "true" || s == "TRUE" || s == "on" || s == "ON" || s == "yes" { return .Some(true) }
+    if s == "0" || s == "false" || s == "FALSE" || s == "off" || s == "OFF" || s == "no" { return .Some(false) }
+    .None
+}
+
 /// Derives `RenderToggles` defaults from `game.json` / `world.Environment` configuration.
+/// Keeps `RenderToggles.from_environment(world.Environment.default()) == RenderToggles.default()`
+/// (100% backward-compatible defaults) while plumbing `vsm`, `mega_lights`, and `cross_vendor_upscale`.
 pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
     let out = RenderToggles {}
+    if env.shadow_mode == .Vsm { out.vsm = true }
+    if env.mega_lights { out.mega_lights = true }
     if env.upscaler != .Tsr { out.cross_vendor_upscale = true }
+    out
+}
+
+/// Applies explicit environment-variable / CLI toggle overrides (`PE_RENDER_VSM`, `PE_RENDER_MEGALIGHTS`,
+/// `PE_RENDER_HWRT_TLAS`, `PE_RENDER_VIS_BINNED`, `PE_RENDER_HAIR_GROOM`, `PE_RENDER_RT_TRANSLUCENCY`,
+/// `PE_RENDER_RESTIR_GI_PT`, `PE_RENDER_HDR10_DISPLAY`, `PE_RENDER_CROSS_VENDOR_UPSCALE`, `PE_RENDER_SVGF`)
+/// cleanly onto `base`, keeping unset flags untouched.
+pub fn RenderToggles.with_env_overrides(base: RenderToggles, lookup: |str| -> Option<str>) -> RenderToggles {
+    let out = base
+    if parse_toggle_env_bool(lookup("PE_RENDER_VSM")) is .Some(v) { out.vsm = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_MEGALIGHTS")) is .Some(v) { out.mega_lights = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_HWRT_TLAS")) is .Some(v) { out.hwrt_tlas = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_VIS_BINNED")) is .Some(v) { out.vis_binned = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_HAIR_GROOM")) is .Some(v) { out.hair_groom = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_RT_TRANSLUCENCY")) is .Some(v) { out.rt_translucency = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_RESTIR_GI_PT")) is .Some(v) { out.restir_gi_pt = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_HDR10_DISPLAY")) is .Some(v) { out.hdr10_display = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_CROSS_VENDOR_UPSCALE")) is .Some(v) { out.cross_vendor_upscale = v }
+    if parse_toggle_env_bool(lookup("PE_RENDER_SVGF")) is .Some(v) { out.svgf_realtime = v }
     out
 }
 
@@ -735,6 +768,8 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
             ddgi: c.ddgi && base.ddgi
             clouds: c.clouds && base.clouds
             fog: c.fog && base.fog
+            vsm: base.vsm
+            mega_lights: base.mega_lights
             vis_binned: base.vis_binned
             hwrt_tlas: base.hwrt_tlas
             hair_groom: base.hair_groom
@@ -742,6 +777,7 @@ pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, Render
             restir_gi_pt: base.restir_gi_pt
             hdr10_display: base.hdr10_display
             cross_vendor_upscale: base.cross_vendor_upscale
+            svgf_realtime: base.svgf_realtime
             serialize_passes: base.serialize_passes
         }))
     }
@@ -772,6 +808,8 @@ pub fn RenderToggles.to_json(t: RenderToggles) -> str {
     w.field_bool("ddgi", t.ddgi)
     w.field_bool("clouds", t.clouds)
     w.field_bool("fog", t.fog)
+    w.field_bool("vsm", t.vsm)
+    w.field_bool("megaLights", t.mega_lights)
     w.field_bool("visBinned", t.vis_binned)
     w.field_bool("hwrtTlas", t.hwrt_tlas)
     w.field_bool("hairGroom", t.hair_groom)
@@ -779,6 +817,7 @@ pub fn RenderToggles.to_json(t: RenderToggles) -> str {
     w.field_bool("restirGiPt", t.restir_gi_pt)
     w.field_bool("hdr10Display", t.hdr10_display)
     w.field_bool("crossVendorUpscale", t.cross_vendor_upscale)
+    w.field_bool("svgfRealtime", t.svgf_realtime)
     w.field_bool("serializePasses", t.serialize_passes)
     w.end_object()
     w.finish()

@@ -1389,6 +1389,85 @@ pub fn FluidsRenderInst.clear_svt1(mut inst: FluidsRenderInst, mut device: pe_gp
     inst.has_hetero_active = false
 }
 
+/// Updates an already-attached `HeterogeneousGpu` in-place when brick capacities fit, or
+/// reallocates cleanly via `attach_svt1_volume` when capacities grow or none is attached.
+pub fn FluidsRenderInst.update_svt1_volume(
+    mut inst: FluidsRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    svt: RuntimeSvtVolume,
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    let taken = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+    if taken is .Some(hg) {
+        let updated = hg.update_volume_in_place(mut device, svt) catch {
+            e => {
+                inst.hetero = .Some(move hg)
+                return .Err("update heterogeneous volume: ${e}")
+            }
+        }
+        if updated {
+            inst.hetero = .Some(move hg)
+            inst.has_hetero_active = true
+            return .Ok(())
+        }
+        hg.retire_all(mut device)
+    }
+    inst.attach_svt1_volume(mut device, svt, img_width, img_height, cfg)
+}
+
+/// Binds the live scene depth view (such as `ctx.depth_view` / `canvas.depth`) into the
+/// heterogeneous volume `.Translucent` compositor.
+pub fn FluidsRenderInst.bind_hetero_depth(
+    mut inst: FluidsRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    depth_view_id: u32,
+    depth_lease: Option<gpu.ResourceId> = .None,
+) fails { pe_plugin.PluginError } {
+    if !inst.has_hetero_active || depth_view_id == 0u32 { return }
+    let taken = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+    if taken is .Some(hg) {
+        let res = try hg.bind_composite_depth(mut device, depth_view_id, depth_lease)
+        inst.hetero = .Some(move hg)
+        if res is .Err(e) { fail e }
+    }
+}
+
+/// Exposes the heterogeneous volume Deep Opacity Map (`world_shadow_buf`) when active.
+pub fn FluidsRenderInst.hetero_world_shadow_buffer(inst: FluidsRenderInst) -> Option<pe_gpu_abi.Buffer> {
+    match inst.hetero {
+        .Some(h) => .Some(h.world_shadow_buffer())
+        .None => .None
+    }
+}
+
+/// Exposes a ready-to-bind `BindGroupEntry` for `h.world_shadow_buf` at `binding`.
+pub fn FluidsRenderInst.hetero_world_shadow_bind_entry(
+    inst: FluidsRenderInst,
+    binding: u32,
+) -> Option<pe_gpu_abi.BindGroupEntry> {
+    match inst.hetero {
+        .Some(h) => .Some(h.world_shadow_bind_entry(binding))
+        .None => .None
+    }
+}
+
+/// Synchronizes active `HeterogeneousGpu` camera/sun/composite uniforms directly from `FrameView`.
+pub fn FluidsRenderInst.sync_hetero_from_frame(
+    mut inst: FluidsRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    if !inst.has_hetero_active { return }
+    let taken = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+    if taken is .Some(hg) {
+        let res = try hg.sync_from_frame(mut device, frame)
+        inst.hetero = .Some(move hg)
+        if res is .Err(e) { fail e }
+    }
+}
+
 pub fn FluidsRenderInst.keeps_history(_inst: FluidsRenderInst, sim: FluidsState) -> bool {
     sim.has_detail_active
 }
@@ -1779,6 +1858,16 @@ pub fn FluidsRenderInst.encode_with_frame(
                     enc.end_render_pass()
 
                     inst.passes_encoded += 4u64
+                }
+            }
+
+            // 3. Heterogeneous SVT1 volume depth-aware translucent composite pass into `ctx.color_view_id`
+            if inst.has_hetero_active && ctx.color_view_id != 0u32 {
+                let taken_h = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+                if taken_h is .Some(hg) {
+                    hg.encode_translucent_composite(mut enc, ctx.color_view_id)
+                    inst.passes_encoded += 1u64
+                    inst.hetero = .Some(move hg)
                 }
             }
         }

@@ -558,7 +558,12 @@ function prepare(){
 async function attachAndPlay(linkOrInvitation,connectOpts={}){
   const context=openAudio()
   try{
-    peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,{...connectOpts,manifest})
+    const params=new URLSearchParams(location.search)
+    const fullRollback=Boolean(connectOpts?.fullRollback??manifest?.network?.fullRollback??transportInfo?.fullRollback??(params.get('rollback')==='1'))
+    peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,{...connectOpts,manifest,fullRollback})
+    if(transportInfo?.rtcSignaling||manifest?.network?.webrtc){
+      peer.connectWebRtc()
+    }
     description=peer.description
     // Captions and device bindings share this page's compiled player.
     connectInput(networkBindings())
@@ -835,7 +840,9 @@ export function inspect(){
     pushEnabled:peer?.pushEnabled??lobby?.pushEnabled??false,
     transport:peer?.traffic?.transport??lobby?.traffic?.transport??transportInfo?.transport??'http',
     reconciliation:peer?.reconciliation,corrections:peer?.corrections.length,eventGap:peer?.eventGap,
-    prediction:peer?.prediction??null,shard:peer?.shard??null,handoffs:peer?.handoffs??0,
+    prediction:peer?.prediction??null,fullRollback:peer?.fullRollback??false,
+    webrtc:peer?.rtc?.telemetry??null,voip:peer?.voip?.telemetry??null,
+    shard:peer?.shard??null,handoffs:peer?.handoffs??0,
     hotpatches:peer?.hotpatches??null,
     eventOrigin:peer?.eventOrigin,frames,report,receipts,lastReceipt,cameraId,
     ...controls?.report(),effects:effects?.report(),errors,failure:failed})

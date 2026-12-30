@@ -1957,13 +1957,16 @@ pub fn RoomHostRuntime.push_hotpatch_broadcasts(mut rt: RoomHostRuntime, host: W
 }
 
 /// Steps the authoritative `Room` by `ticks` and pushes `0xB1` binary deltas (to binaryDelta peers)
-/// or full projected JSON deltas (to JSON fallback peers) plus pending hotpatch broadcasts over `WsHostHandle`!
+/// or full projected JSON deltas (to JSON fallback peers) plus pending hotpatch & WebRTC signaling
+/// broadcasts over `WsHostHandle`!
 pub fn RoomHostRuntime.advance_and_push(mut rt: RoomHostRuntime, host: WsHostHandle, ticks: u32) -> u32 fails { NetworkError } {
     let _ = rt.push_hotpatch_broadcasts(host)
+    let _ = rt.push_rtc_signals(host)
     let from_tick = rt.room.tick()
     let stepped = rt.room.advance(ticks, true)?
     let to_tick = rt.room.tick()
     let _ = rt.push_hotpatch_broadcasts(host)
+    let _ = rt.push_rtc_signals(host)
     let pidx = ProjectionIndex.build(rt.room.config, rt.room.rules, rt.room.slab)
     let peer_map = pe_codec.SortedMap.new<u64>()
     for pi in 0u64..rt.room.peers.len() {
@@ -2285,12 +2288,47 @@ pub fn RoomHostRuntime.step_game_and_collect<G: RoomGame>(
     rt.collect_committed_pushes(from_tick, move out, subscribed_keys)?
 }
 
+/// Drains pending WebRTC signaling messages from `rt.lobby` into outbound text push frames
+/// addressed to subscribed peers by target seat (re-queueing any undelivered signals cleanly).
+pub fn RoomHostRuntime.drain_rtc_pushes(
+    mut rt: RoomHostRuntime,
+    subscribed_keys: [str],
+) -> Vec<OutboundPeerPush> {
+    let out = Vec.new<OutboundPeerPush>()
+    if rt.lobby.rtc_signals.is_empty() { return out }
+    let remaining = Vec.new<WebRtcSignalMessage>()
+    let queued = std.mem.replace(mut rt.lobby.rtc_signals, Vec.new<WebRtcSignalMessage>())
+    for qi in 0u64..queued.len() {
+        let to_seat = queued[qi].to_seat
+        let delivered = false
+        let frame_txt = "{\"type\":\"push\",\"body\":${queued[qi].to_json()}}"
+        for ii in 0u64..rt.invitations.len() {
+            let key = rt.invitations[ii].key
+            if rt.invitations[ii].seat == to_seat && ws_key_in_list(subscribed_keys, key) && rt.invitations[ii].active(rt.room) {
+                out.push(OutboundPeerPush {
+                    invitation: key.clone()
+                    binary: false
+                    payload: ws_str_to_vec(frame_txt)
+                })
+                delivered = true
+            }
+        }
+        if !delivered {
+            remaining.push(queued[qi].duplicate())
+        }
+    }
+    rt.lobby.rtc_signals = move remaining
+    out
+}
+
 priv fn RoomHostRuntime.collect_committed_pushes(
     mut rt: RoomHostRuntime, from_tick: u32, move out: Vec<OutboundPeerPush>, subscribed_keys: [str],
 ) -> Vec<OutboundPeerPush> fails { NetworkError } {
     let to_tick = rt.room.tick()
     let more_hp = rt.drain_hotpatch_pushes(subscribed_keys)
     for m in move more_hp { out.push(move m) }
+    let rtc_pushes = rt.drain_rtc_pushes(subscribed_keys)
+    for m in move rtc_pushes { out.push(move m) }
 
     // Precompute O(S log S) subscription set, O(P log P) peer index, O(N) ProjectionIndex,
     // and tick events ONCE per tick (zero O(seats^2) scans for 1,024+ seats!).

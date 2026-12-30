@@ -68,6 +68,206 @@ pub struct DestructionPresentation {
     pub gpu_debris_32k: bool = false
     pub max_debris: u32 = DEFAULT_MAX_DEBRIS
     pub sim32k: Option<GpuDebrisSim32k> = .None
+    last_hf_sig: u64 = 0u64
+    last_collider_sig: u64 = 0u64
+    pub synced_heightfield_samples: u32 = 0u32
+    pub synced_colliders: u32 = 0u32
+}
+
+priv const DEBRIS_HF_GRID: u32 = 33u32
+priv const DEBRIS_HF_CELL_M: f32 = 2.0f32
+
+@overflow(wrap)
+priv fn debris_env_hash_u64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15u64)
+    x ^ (x >> 32u64)
+}
+
+@inline
+priv fn debris_env_hash_f32(h: u64, v: f32) -> u64 {
+    let clean = if v == 0.0f32 { 0.0f32 } else { v }
+    debris_env_hash_u64(h, std.f32.to_bits(clean).to_u64())
+}
+
+priv fn debris_focus_center(packets: [DebrisPacket], fallback: [f32; 3]) -> [f32; 3] {
+    if packets.is_empty() { return fallback }
+    let sx = 0.0f32; let sy = 0.0f32; let sz = 0.0f32
+    let count = 0u32
+    for i in 0u64..packets.len() {
+        let r0 = packets[i].rows[0u64]
+        if std.f32.is_finite(r0[0u64]) && std.f32.is_finite(r0[1u64]) && std.f32.is_finite(r0[2u64]) {
+            sx += r0[0u64]; sy += r0[1u64]; sz += r0[2u64]
+            count += 1u32
+        }
+    }
+    if count == 0u32 { return fallback }
+    let inv = 1.0f32 / count.to_f32()
+    [sx * inv, sy * inv, sz * inv]
+}
+
+priv fn debris_collect_box_colliders(
+    boxes: [art.BoxProxy],
+    mut out: Vec<GpuDebrisCollider>,
+) {
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let lx = b.min[0u64]; let ly = b.min[1u64]; let lz = b.min[2u64]
+        let hx = b.max[0u64]; let hy = b.max[1u64]; let hz = b.max[2u64]
+        if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) || !std.f32.is_finite(lz)
+            || !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz)
+        {
+            continue
+        }
+        let ex = 0.5f32 * (hx - lx)
+        let ey = 0.5f32 * (hy - ly)
+        let ez = 0.5f32 * (hz - lz)
+        if ex < 0.01f32 || ey < 0.01f32 || ez < 0.01f32 { continue }
+        // Giant thin ground slabs are already represented with slope normals by the live heightfield.
+        if ex > 80.0f32 && ez > 80.0f32 && ey < 2.0f32 { continue }
+        let center = [0.5f32 * (lx + hx), 0.5f32 * (ly + hy), 0.5f32 * (lz + hz)]
+        out.push(GpuDebrisCollider.obb(
+            center, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [ex, ey, ez], 0.25f32, 0.65f32, false,
+        ))
+    }
+}
+
+/// Synchronizes live terrain heightfield (`sim.set_heightfield`) and static/kinematic scene
+/// colliders (`sim.add_collider`) into `GpuDebrisSim32k`, dirty-checked by signature so
+/// unchanged frames incur zero heightfield re-uploads or collider churn.
+priv fn DestructionPresentation.sync_sim32k_environment(
+    mut p: DestructionPresentation,
+    mut sim: GpuDebrisSim32k,
+    world_terrain: Option<view world.Terrain>,
+    phys_terrain: TerrainSurface,
+    phys_bodies: Option<view pe_codec.SortedMap<BodyRecord>>,
+    static_boxes: [art.BoxProxy],
+    extra_boxes: [art.BoxProxy],
+    focus: [f32; 3],
+    default_floor: f32,
+) {
+    // 1. Live terrain heightfield centered on a 4m-snapped window around debris/camera focus.
+    let snap_x = std.f32.round(focus[0u64] / 4.0f32) * 4.0f32
+    let snap_z = std.f32.round(focus[2u64] / 4.0f32) * 4.0f32
+    let half_span = 0.5f32 * (DEBRIS_HF_GRID - 1u32).to_f32() * DEBRIS_HF_CELL_M
+    let ox = snap_x - half_span
+    let oz = snap_z - half_span
+    let has_phys_slope = std.f32.abs(phys_terrain.slope_x) > 1.0e-5f32
+        || std.f32.abs(phys_terrain.slope_z) > 1.0e-5f32
+    let use_world = match world_terrain {
+        .Some(wt) => wt.form != .Void && !(wt.is_flat_plane() && has_phys_slope)
+        .None => false
+    }
+    let use_phys = !use_world && (has_phys_slope || std.f32.abs(phys_terrain.base_height - default_floor) > 1.0e-5f32)
+
+    let total_samples = (DEBRIS_HF_GRID * DEBRIS_HF_GRID).to_u64()
+    let samples = Vec.with_capacity<f32>(total_samples)
+    let min_h = 1.0e30f32
+    let hf_sig = 0x517cc1b727220a95u64
+    hf_sig = debris_env_hash_f32(hf_sig, ox)
+    hf_sig = debris_env_hash_f32(hf_sig, oz)
+    hf_sig = debris_env_hash_f32(hf_sig, DEBRIS_HF_CELL_M)
+    for iz in 0u32..DEBRIS_HF_GRID {
+        let wz = oz + iz.to_f32() * DEBRIS_HF_CELL_M
+        for ix in 0u32..DEBRIS_HF_GRID {
+            let wx = ox + ix.to_f32() * DEBRIS_HF_CELL_M
+            let h = if use_world {
+                match world_terrain {
+                    .Some(wt) => wt.height(wx, wz)
+                    .None => default_floor
+                }
+            } else if use_phys {
+                phys_terrain.height(wx, wz)
+            } else {
+                default_floor
+            }
+            if !std.f32.is_finite(h) { h = default_floor }
+            if h < min_h { min_h = h }
+            samples.push(h)
+            hf_sig = debris_env_hash_f32(hf_sig, h)
+        }
+    }
+    if min_h > 1.0e20f32 { min_h = default_floor }
+    // Keep the analytical fallback floor strictly below the lowest valley so sloped/valley
+    // heightfields govern all ground contacts cleanly.
+    sim.set_floor(min_h - 4.0f32, 0.65f32)
+    if hf_sig != p.last_hf_sig {
+        sim.set_heightfield(
+            DEBRIS_HF_GRID, DEBRIS_HF_GRID, ox, oz, DEBRIS_HF_CELL_M, DEBRIS_HF_CELL_M, move samples,
+        )
+        p.last_hf_sig = hf_sig
+        p.synced_heightfield_samples = DEBRIS_HF_GRID * DEBRIS_HF_GRID
+    }
+
+    // 2. Live static & kinematic scene colliders (physics world bodies + static scene BoxProxies).
+    let candidates = Vec.new<GpuDebrisCollider>()
+    if phys_bodies is .Some(bodies) {
+        for i in 0u64..bodies.len() {
+            if bodies.val_at_view(i) is .Some(rec) {
+                if !rec.pose.enabled || rec.def.sensor { continue }
+                let is_static = rec.def.kind == .Static
+                let is_kin = rec.def.kind == .Kinematic
+                if !is_static && !is_kin { continue }
+                if !is_static && (rec.piece_owner is .Some(_)) { continue }
+                let he = rec.def.shape.local_half_extents()
+                if he[0u64] < 0.01f32 || he[1u64] < 0.01f32 || he[2u64] < 0.01f32 { continue }
+                candidates.push(GpuDebrisCollider.obb(
+                    rec.pose.translation, rec.pose.rotation, he,
+                    rec.def.restitution, rec.def.friction, is_kin,
+                ))
+            }
+        }
+    }
+    debris_collect_box_colliders(static_boxes, mut candidates)
+    debris_collect_box_colliders(extra_boxes, mut candidates)
+
+    let max_cols = GPU_DEBRIS_MAX_COLLIDERS.to_u64()
+    if candidates.len() > max_cols {
+        // Keep the nearest static/kinematic obstacles to the active debris focus.
+        let order = Vec.with_capacity<u64>(candidates.len())
+        for i in 0u64..candidates.len() { order.push(i) }
+        for a in 1u64..order.len() {
+            let cur = order[a]
+            let ca = candidates[cur].center_fric.to_array()
+            let da = (ca[0u64] - focus[0u64]) * (ca[0u64] - focus[0u64])
+                + (ca[1u64] - focus[1u64]) * (ca[1u64] - focus[1u64])
+                + (ca[2u64] - focus[2u64]) * (ca[2u64] - focus[2u64])
+            let j = a
+            while j > 0u64 {
+                let prev = order[j - 1u64]
+                let cp = candidates[prev].center_fric.to_array()
+                let dp = (cp[0u64] - focus[0u64]) * (cp[0u64] - focus[0u64])
+                    + (cp[1u64] - focus[1u64]) * (cp[1u64] - focus[1u64])
+                    + (cp[2u64] - focus[2u64]) * (cp[2u64] - focus[2u64])
+                if dp > da { order[j] = prev; j -= 1u64 } else { break }
+            }
+            order[j] = cur
+        }
+        let nearest = Vec.with_capacity<GpuDebrisCollider>(max_cols)
+        for i in 0u64..max_cols { nearest.push(candidates[order[i]]) }
+        candidates = move nearest
+    }
+
+    let col_sig = debris_env_hash_u64(0x27d4eb2f165667c5u64, candidates.len())
+    for i in 0u64..candidates.len() {
+        let cf = candidates[i].center_fric.to_array()
+        let q = candidates[i].quat.to_array()
+        let er = candidates[i].extents_rest.to_array()
+        let kf = candidates[i].kind_flags.to_array()
+        for k in 0u64..4u64 {
+            col_sig = debris_env_hash_f32(col_sig, cf[k])
+            col_sig = debris_env_hash_f32(col_sig, q[k])
+            col_sig = debris_env_hash_f32(col_sig, er[k])
+            col_sig = debris_env_hash_u64(col_sig, kf[k].to_u64())
+        }
+    }
+    if col_sig != p.last_collider_sig {
+        sim.clear_colliders()
+        for i in 0u64..candidates.len() {
+            let _ = sim.add_collider(candidates[i])
+        }
+        p.last_collider_sig = col_sig
+        p.synced_colliders = sim.field.colliders.len().to_u32()
+    }
 }
 
 priv fn DestructionPresentation.prune_dead(mut p: DestructionPresentation, d: pe_gpu_abi.GpuDevice) {
@@ -104,6 +304,10 @@ pub fn DestructionPresentation.reset_scene(mut p: DestructionPresentation) {
     p.active_key = .None
     p.active = false
     p.fault = .None
+    p.last_hf_sig = 0u64
+    p.last_collider_sig = 0u64
+    p.synced_heightfield_samples = 0u32
+    p.synced_colliders = 0u32
     if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
         let sim = move taken
         sim.reset()
@@ -120,6 +324,10 @@ pub fn DestructionPresentation.configure_gpu_debris_32k(
     p.max_debris = clamped
     if !enabled || clamped == 0u32 {
         p.sim32k = .None
+        p.last_hf_sig = 0u64
+        p.last_collider_sig = 0u64
+        p.synced_heightfield_samples = 0u32
+        p.synced_colliders = 0u32
         return
     }
     let need_new = match p.sim32k {
@@ -128,6 +336,10 @@ pub fn DestructionPresentation.configure_gpu_debris_32k(
     }
     if need_new {
         p.sim32k = .Some(GpuDebrisSim32k.new(clamped))
+        p.last_hf_sig = 0u64
+        p.last_collider_sig = 0u64
+        p.synced_heightfield_samples = 0u32
+        p.synced_colliders = 0u32
     }
 }
 
@@ -203,6 +415,11 @@ pub fn DestructionPresentation.prepare(
         if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
             let sim = move taken
             let _ = sim.ingest_packets(packets, tick, 0.0f32)
+            let focus = debris_focus_center(packets, picture.lens.target.to_array())
+            p.sync_sim32k_environment(
+                mut sim, .Some(picture.terrain), TerrainSurface.flat(0.0f32), .None,
+                picture.still.view_of(), picture.extra_boxes.view_of(), focus, 0.0f32,
+            )
             let active_now = sim.field.active_count > 0u32
             let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
                 try sim.sync_gpu(mut k.dev, .Some(layout), dt, picture.lens.eye.to_array(), 0.0f32)
@@ -232,16 +449,19 @@ pub fn DestructionPresentation.prepare(
 }
 
 /// Full-state presentation prepare reading `game.config.gpu_debris_32k`, `game.config.max_debris`,
-/// `game.debris_packets`, and `game.runtime_slices`. Automatically upgrades to `GpuDebrisSim32k`
+/// `game.debris_packets`, `game.runtime_slices`, live terrain heightfield (`picture.terrain` /
+/// `game.physics.terrain`), and static/kinematic scene colliders (`game.physics.bodies` +
+/// `picture.still` / `picture.extra_boxes`). Automatically upgrades to `GpuDebrisSim32k`
 /// when `gpuDebris32k: true`, otherwise delegates directly to the legacy packet path.
 pub fn DestructionPresentation.prepare_state(
     mut p: DestructionPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
     picture: pe_render.Picture, game: DestructionState, alpha: f32, binding: u64,
 ) -> Result<(), str> {
+    let pkts_cow: view Vec<DebrisPacket> = game.debris_packets.view()
     let cap32 = game.config.effective_gpu_debris_capacity()
     if cap32 == 0u32 {
         p.gpu_debris_32k = false
-        return p.prepare(mut k, painter, picture, game.tick, game.debris_packets.view().view_of(), alpha, binding)
+        return p.prepare(mut k, painter, picture, game.tick, pkts_cow.view_of(), alpha, binding)
     }
     p.active = false
     p.fault = .None
@@ -251,8 +471,13 @@ pub fn DestructionPresentation.prepare_state(
     let dt = if frame.dt > 1.0e-4f32 { frame.dt } else { 1.0f32 / 60.0f32 }
     if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
         let sim = move taken
-        let _ = sim.ingest_packets(game.debris_packets.view().view_of(), game.tick, game.config.default_floor)
+        let _ = sim.ingest_packets(pkts_cow.view_of(), game.tick, game.config.default_floor)
         let _ = sim.ingest_runtime_slices(game.runtime_slices, game.runtime_slice_seq)
+        let focus = debris_focus_center(pkts_cow.view_of(), picture.lens.target.to_array())
+        p.sync_sim32k_environment(
+            mut sim, .Some(picture.terrain), game.physics.terrain, .Some(game.physics.bodies),
+            picture.still.view_of(), picture.extra_boxes.view_of(), focus, game.config.default_floor,
+        )
         let active_now = sim.field.active_count > 0u32
         let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
             try sim.sync_gpu(mut k.dev, .Some(layout), dt, picture.lens.eye.to_array(), 0.0f32)
@@ -266,7 +491,8 @@ pub fn DestructionPresentation.prepare_state(
     .Ok(())
 }
 
-/// Direct `GpuDevice` preparation for headless / compute-only 32k GPU colliding debris dispatch.
+/// Direct `GpuDevice` preparation for headless / compute-only 32k GPU colliding debris dispatch,
+/// syncing live `game.physics.terrain` heightfield and `game.physics.bodies` colliders.
 pub fn DestructionPresentation.prepare_32k_device(
     mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice,
     frame_layout: Option<pe_gpu_abi.BindGroupLayout>, game: DestructionState, dt: f32, camera_pos: [f32; 3],
@@ -279,10 +505,17 @@ pub fn DestructionPresentation.prepare_32k_device(
         return .Ok(())
     }
     p.configure_gpu_debris_32k(true, cap32)
+    let pkts_cow: view Vec<DebrisPacket> = game.debris_packets.view()
     if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
         let sim = move taken
-        let _ = sim.ingest_packets(game.debris_packets.view().view_of(), game.tick, game.config.default_floor)
+        let _ = sim.ingest_packets(pkts_cow.view_of(), game.tick, game.config.default_floor)
         let _ = sim.ingest_runtime_slices(game.runtime_slices, game.runtime_slice_seq)
+        let focus = debris_focus_center(pkts_cow.view_of(), camera_pos)
+        let empty_boxes: [art.BoxProxy; 0] = []
+        p.sync_sim32k_environment(
+            mut sim, .None, game.physics.terrain, .Some(game.physics.bodies),
+            empty_boxes, empty_boxes, focus, game.config.default_floor,
+        )
         let active_now = sim.field.active_count > 0u32
         let sync_res: Result<(), pe_gpu_abi.AbiError> = if active_now {
             try sim.sync_gpu(mut d, frame_layout, dt, camera_pos, 0.0f32)

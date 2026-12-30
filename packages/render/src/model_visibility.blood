@@ -21,37 +21,53 @@ struct VisibilityBindings {
     lighting: Vec<pe_gpu_abi.BindGroupEntry>
 }
 
-struct ModelVisibility {
-    size: [u32; 2]
-    depth: pe_gpu_abi.Buffer
-    payload: pe_gpu_abi.Buffer
-    args: pe_gpu_abi.Buffer
-    sw_cfg: pe_gpu_abi.Buffer
-    sw_packets: pe_gpu_abi.Buffer
-    sw_height_alpha: pe_gpu_abi.Buffer
-    gbuf0: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
-    gbuf1: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
-    raster_depth_cached: pe_gpu_abi.ComputePipeline
-    raster_payload_cached: pe_gpu_abi.ComputePipeline
-    unpack_displaced: pe_gpu_abi.ComputePipeline
-    raster_foliage_voxels: pe_gpu_abi.ComputePipeline
-    raster_foliage_voxels_payload: pe_gpu_abi.ComputePipeline
-    unpack_voxels: pe_gpu_abi.ComputePipeline
-    resolve: pe_gpu_abi.RenderPipeline
-    module: pe_gpu_abi.ShaderModule
-    absent: u32
-    has_mdi: bool
-    subgroups: bool
+pub struct ModelVisibility {
+    pub size: [u32; 2]
+    pub depth: pe_gpu_abi.Buffer
+    pub payload: pe_gpu_abi.Buffer
+    pub args: pe_gpu_abi.Buffer
+    pub sw_cfg: pe_gpu_abi.Buffer
+    pub sw_packets: pe_gpu_abi.Buffer
+    pub sw_height_alpha: pe_gpu_abi.Buffer
+    pub sw_height_alpha_cap: u64
+    pub micro_disp_cfg: SwMicroDispConfigGpu
+    pub sw_cfg_dirty: bool
+    pub gbuf0: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    pub gbuf1: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    pub raster_depth_cached: pe_gpu_abi.ComputePipeline
+    pub raster_payload_cached: pe_gpu_abi.ComputePipeline
+    pub unpack_displaced: pe_gpu_abi.ComputePipeline
+    pub raster_foliage_voxels: pe_gpu_abi.ComputePipeline
+    pub raster_foliage_voxels_payload: pe_gpu_abi.ComputePipeline
+    pub unpack_voxels: pe_gpu_abi.ComputePipeline
+    pub resolve: pe_gpu_abi.RenderPipeline
+    pub module: pe_gpu_abi.ShaderModule
+    pub absent: u32
+    pub has_mdi: bool
+    pub subgroups: bool
     groups: Vec<VisibilityBindings> = []
 }
 
-fn ModelVisibility.new(
+/// Default live Nanite 2.0 micro-displacement config (analytic world+UV ready with 0.0 m scale
+/// until authored/uploaded so rigid silhouettes stay bit-exact until activated).
+pub fn sw_micro_disp_default_live() -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu.analytic_world_uv(0.0f32, 0.5f32, 1.0f32, 0.5f32, pe_math.Vec2.new(1.0f32, 1.0f32))
+}
+
+pub fn ModelVisibility.new(
     mut k: Keeper, size: [u32; 2], signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32,
+) -> ModelVisibility fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    ModelVisibility.new_with_config(mut k, size, signals, module, absent, sw_micro_disp_default_live())?
+}
+
+pub fn ModelVisibility.new_with_config(
+    mut k: Keeper, size: [u32; 2], signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32,
+    micro_disp_cfg: SwMicroDispConfigGpu,
 ) -> ModelVisibility fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     let texels = size[0u64].to_u64() * size[1u64].to_u64()
     let desc = pe_gpu_abi.ImageDesc {
         width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA32UINT
-        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
     }
     let subgroups = k.dev.has_subgroups()
     let has_mdi = k.dev.has_multi_draw_indirect()
@@ -60,20 +76,27 @@ fn ModelVisibility.new(
     // the instance count and the unpack dispatch dimensions at word four.
     let words: Vec<VisibilityArgs> = [VisibilityArgs { draw: [3u32, 0u32, 0u32, 0u32], unpack: [0u32; 3] }]
     let args = k.filled(.Rest, "visbuffer resolve arguments", gpu.BUF_STORAGE | gpu.BUF_INDIRECT, std.pod.vec_as_bytes<VisibilityArgs>(words))?
-    let cfg_rows: Vec<SwMicroDispConfigGpu> = [SwMicroDispConfigGpu.disabled()]
+    let cfg_rows: Vec<SwMicroDispConfigGpu> = [micro_disp_cfg]
     let sw_cfg = k.filled(.Rest, "visbuffer sw micro-disp cfg", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, std.pod.vec_as_bytes<SwMicroDispConfigGpu>(cfg_rows))?
     // 16B header + compacted single-pixel (16B) and multi-pixel (64B) packet arena.
     let max_pkts = std.num.clamp(texels / 4u64, 4096u64, 65536u64)
     let sw_packets = k.buffer(.Rest, "visbuffer sw packets", 16u64 + max_pkts * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-    let dummy_ha: [u8; 16] = [0u8; 16]
-    let sw_height_alpha = k.filled(.Rest, "visbuffer sw height alpha", gpu.BUF_STORAGE, dummy_ha)?
+    // Default 2x2 neutral height=0.5 / alpha=1.0 field (`0xffff_8000u32`), mutable for live texture uploads.
+    let init_ha_words: Vec<VisBinWordGpu> = [
+        VisBinWordGpu { word: 0xffff_8000u32 }, VisBinWordGpu { word: 0xffff_8000u32 },
+        VisBinWordGpu { word: 0xffff_8000u32 }, VisBinWordGpu { word: 0xffff_8000u32 },
+    ]
+    let sw_height_alpha = k.filled(.Rest, "visbuffer sw height alpha", gpu.BUF_STORAGE | gpu.BUF_COPY_DST, std.pod.vec_as_bytes<VisBinWordGpu>(init_ha_words))?
     let made = ModelVisibility {
         size
-        depth: k.buffer(.Rest, "visbuffer depth u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        payload: k.buffer(.Rest, "visbuffer payload u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        depth: k.buffer(.Rest, "visbuffer depth u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+        payload: k.buffer(.Rest, "visbuffer payload u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
         gbuf0: k.seen(.Rest, "visbuffer gbuf0", desc, pe_gpu_abi.VIEW_2D)?
         gbuf1: k.seen(.Rest, "visbuffer gbuf1", desc, pe_gpu_abi.VIEW_2D)?
         args, sw_cfg, sw_packets, sw_height_alpha
+        sw_height_alpha_cap: 16u64
+        micro_disp_cfg
+        sw_cfg_dirty: false
         raster_depth_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_depth_cached", false)?
         raster_payload_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_payload_cached", false)?
         unpack_displaced: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack_displaced", false)?
@@ -85,6 +108,139 @@ fn ModelVisibility.new(
     }
     k.let_go([raster.lease])
     move made
+}
+
+/// Uploads a live `SwMicroDispConfigGpu` (heightmap, analytic world+UV, hybrid, wind override, or
+/// alpha-cutout config) directly to the active visibility buffer uniform.
+pub fn ModelVisibility.set_micro_disp_config(
+    mut v: ModelVisibility,
+    mut k: Keeper,
+    cfg: SwMicroDispConfigGpu,
+) fails { pe_gpu_abi.AbiError } {
+    v.micro_disp_cfg = cfg
+    v.sw_cfg_dirty = false
+    let bytes = std.pod.to_bytes<SwMicroDispConfigGpu>(cfg)
+    k.dev.queue_write_buffer(v.sw_cfg, 0u32, bytes.view_of())?
+}
+
+/// Uploads a packed height+alpha texture (`(u16_height) | (u16_alpha << 16)` per texel) to
+/// `v.sw_height_alpha`, growing the storage buffer cleanly if needed, and updates `v.sw_cfg`.
+pub fn ModelVisibility.upload_height_alpha_u32(
+    mut v: ModelVisibility,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    packed_words: [u32],
+    scale_m: f32,
+    bias: f32,
+    uv_tile: pe_math.Vec2,
+    alpha_cutoff: f32 = 0.0f32,
+    hybrid: bool = false,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let need_words = w.to_u64() * h.to_u64()
+    let need_bytes = std.num.max(need_words * 4u64, 16u64)
+    if need_bytes > v.sw_height_alpha_cap {
+        let next_buf = k.buffer(.Rest, "visbuffer sw height alpha", need_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        k.release_buffer(.Rest, v.sw_height_alpha)
+        v.sw_height_alpha = next_buf
+        v.sw_height_alpha_cap = need_bytes
+        v.unbind(mut k)
+    }
+    let upload_n = std.num.min(packed_words.len(), need_words)
+    if upload_n > 0u64 {
+        let pod_words = Vec.with_capacity<VisBinWordGpu>(upload_n)
+        for i in 0u64..upload_n { pod_words.push(VisBinWordGpu { word: packed_words[i] }) }
+        let raw = std.pod.vec_as_bytes<VisBinWordGpu>(pod_words)
+        k.dev.queue_write_buffer(v.sw_height_alpha, 0u32, raw)?
+    }
+    let base_cfg = SwMicroDispConfigGpu.heightmap_uv(scale_m, bias, w, h, uv_tile)
+    let gm = std.simd.u32x4.to_array(base_cfg.grid_meta)
+    let mode = if hybrid { SW_DISP_HYBRID } else { SW_DISP_HEIGHTMAP_UV }
+    let cfg = SwMicroDispConfigGpu {
+        params: base_cfg.params
+        wind_ctrl: base_cfg.wind_ctrl
+        grid_meta: u32x4(gm[0u64], gm[1u64], mode, gm[3u64])
+        origin_scale: base_cfg.origin_scale
+    }
+    if alpha_cutoff > 0.0f32 {
+        cfg = cfg.with_alpha_cutout(alpha_cutoff, true, w, h)
+    }
+    v.set_micro_disp_config(mut k, cfg)?
+}
+
+/// Packs an RGBA8 height/alpha image (`R = height [0..255]`, `A = alpha [0..255]`) into
+/// `v.sw_height_alpha` and enables live Nanite 2.0 SW micro-displacement & optional alpha cutout.
+pub fn ModelVisibility.upload_height_alpha_rgba8(
+    mut v: ModelVisibility,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    rgba8: [u8],
+    scale_m: f32,
+    bias: f32,
+    uv_tile: pe_math.Vec2,
+    alpha_cutoff: f32 = 0.0f32,
+    hybrid: bool = false,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let count = w.to_u64() * h.to_u64()
+    let words = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let base = i * 4u64
+        let h8 = if base < rgba8.len() { rgba8[base].to_u32() } else { 128u32 }
+        let a8 = if base + 3u64 < rgba8.len() { rgba8[base + 3u64].to_u32() } else { 255u32 }
+        let h16 = (h8 << 8u32) | h8
+        let a16 = (a8 << 8u32) | a8
+        words.push(h16 | (a16 << 16u32))
+    }
+    v.upload_height_alpha_u32(mut k, w, h, words.view_of(), scale_m, bias, uv_tile, alpha_cutoff, hybrid)?
+}
+
+/// Releases all GPU buffers, textures, views, and pipelines owned by `ModelVisibility` (`0` leaks).
+pub fn ModelVisibility.leave(mut v: ModelVisibility, mut k: Keeper) {
+    v.unbind(mut k)
+    k.release_buffer(.Rest, v.depth)
+    k.release_buffer(.Rest, v.payload)
+    k.release_buffer(.Rest, v.args)
+    k.release_buffer(.Rest, v.sw_cfg)
+    k.release_buffer(.Rest, v.sw_packets)
+    k.release_buffer(.Rest, v.sw_height_alpha)
+    k.let_go([
+        v.gbuf0.1.lease, v.gbuf1.1.lease,
+        v.raster_depth_cached.lease, v.raster_payload_cached.lease, v.unpack_displaced.lease,
+        v.raster_foliage_voxels.lease, v.raster_foliage_voxels_payload.lease, v.unpack_voxels.lease,
+        v.resolve.lease,
+    ])
+    k.release(.Rest, v.gbuf0.0)
+    k.release(.Rest, v.gbuf1.0)
+}
+
+/// Updates live Nanite 2.0 SW micro-displacement settings on `Painter`'s active `ModelVisibility`.
+pub fn Painter.set_vis_micro_disp_config(mut t: Painter, mut k: Keeper, cfg: SwMicroDispConfigGpu) -> bool fails { pe_gpu_abi.AbiError } {
+    if t.visibility.is_empty() { return false }
+    t.visibility[0u64].set_micro_disp_config(mut k, cfg)?
+    true
+}
+
+/// Uploads an RGBA8 height/alpha map to `Painter`'s active `ModelVisibility`.
+pub fn Painter.upload_vis_height_alpha_rgba8(
+    mut t: Painter,
+    mut k: Keeper,
+    width: u32,
+    height: u32,
+    rgba8: [u8],
+    scale_m: f32,
+    bias: f32,
+    uv_tile: pe_math.Vec2,
+    alpha_cutoff: f32 = 0.0f32,
+    hybrid: bool = false,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.visibility.is_empty() { return false }
+    t.visibility[0u64].upload_height_alpha_rgba8(mut k, width, height, rgba8, scale_m, bias, uv_tile, alpha_cutoff, hybrid)?
+    true
 }
 
 priv fn ModelVisibility.unbind(mut v: ModelVisibility, mut k: Keeper) {
@@ -100,22 +256,7 @@ priv fn ModelVisibility.unbind(mut v: ModelVisibility, mut k: Keeper) {
 fn Painter.release_visibility(mut t: Painter, mut k: Keeper) {
     t.visibility_drawn = false
     if t.visibility.is_empty() { return }
-    t.visibility[0u64].unbind(mut k)
-    let v: view ModelVisibility = t.visibility[0u64]
-    k.release_buffer(.Rest, v.depth)
-    k.release_buffer(.Rest, v.payload)
-    k.release_buffer(.Rest, v.args)
-    k.release_buffer(.Rest, v.sw_cfg)
-    k.release_buffer(.Rest, v.sw_packets)
-    k.release_buffer(.Rest, v.sw_height_alpha)
-    k.let_go([
-        v.gbuf0.1.lease, v.gbuf1.1.lease,
-        v.raster_depth_cached.lease, v.raster_payload_cached.lease, v.unpack_displaced.lease,
-        v.raster_foliage_voxels.lease, v.raster_foliage_voxels_payload.lease, v.unpack_voxels.lease,
-        v.resolve.lease,
-    ])
-    k.release(.Rest, v.gbuf0.0)
-    k.release(.Rest, v.gbuf1.0)
+    t.visibility[0u64].leave(mut k)
     t.visibility.clear()
 }
 

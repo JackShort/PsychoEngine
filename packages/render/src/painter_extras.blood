@@ -780,6 +780,7 @@ fn Painter.rebind_lamp_resources(mut t: Painter, mut k: Keeper) fails { KeepErro
     k.let_go([t.bounce.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
     t.bounce = t.light.bounced.card.group(mut k.dev, t.outlook.seen_in(t.bounce_reads.view_of()).view_of())?
     t.compose.1 = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), t.outlook)?
+    t.invalidate_w12_compose_g0(mut k)
     if t.glossy is .Some(both) {
         let (programs, made) = both
         t.glossy = .Some((programs, made.lit_by(mut k, programs, t.outlook.seen_in(t.glossy_reads.view_of()).view_of())?))
@@ -1079,7 +1080,10 @@ pub fn Painter.enable_presentation_sim(mut t: Painter, mut k: Keeper) fails { Sh
 fn Painter.rebuild_forward_module(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
     let overrides = t.surface_overrides()
     let lighting = lit_host(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, t.signals, overrides)?
-    let linked = t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?)
+    let linked = specialize_forward_vsm(
+        t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?),
+        t.vsm_forward_bound,
+    )
     let module = k.dev.create_shader_module("visual and forward", linked)?
     let prior = t.module
     t.module = module
@@ -1823,36 +1827,82 @@ priv fn Painter.ensure_path_kernels(
     .Ok(())
 }
 
-/// Builds a `PathScene` BVH & packed GPU buffers (`nodes`, `triangles`, `mesh`) from the committed
-/// painter geometry (`t.light.traced` or fallback bounding quad so BVH is always valid).
+/// Builds a `PathScene` BVH & packed GPU buffers (`nodes`, `triangles`, `mesh`) from real scene
+/// geometry (`t.extras.w10.scene_bvh`, `t.scenery`, `t.crowd`, `t.light.boxes`), replacing the
+/// 1-triangle fallback with full captured world triangles whenever scene geometry is present.
 priv fn Painter.build_path_scene_buffers(
     t: Painter,
     mut k: Keeper,
 ) -> Result<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, u32), str> {
     let sc = PathScene.new()
-    // Seed from traced scene geometry if available; otherwise insert a minimal ground triangle so BVH is valid.
-    let tris_added = 0u32
     if !t.scenery.runs.is_empty() {
         for i in 0u64..t.scenery.runs.len() {
-            sc.add_chunk_range(t.scenery.runs[i][0u64], t.scenery.runs[i][1u64], 0u32, 0u32)
+            let run = t.scenery.runs[i]
+            sc.add_chunk_range(run[0u64], run[1u64], 0u32, 0u32)
+        }
+    }
+    if !t.crowd.draws.is_empty() {
+        for i in 0u64..t.crowd.draws.len() {
+            let dr = t.crowd.draws[i]
+            sc.add_chunk_range(dr.part[0u64], dr.part[1u64], 1u32, dr.objects[0u64])
+        }
+    }
+    // 1. Populate real world-space triangles from unified scene BVH cache if already built.
+    if t.extras.w10.scene_bvh is .Some(bvh) {
+        let tris: view Vec<GiPtTriangleGpu> = bvh.tris
+        for i in 0u64..tris.len() {
+            let tr = tris[i]
+            let v0a = tr.v0_mat.to_array()
+            let e1a = tr.e1_area.to_array()
+            let e2a = tr.e2_pad.to_array()
+            let v0 = pe_math.vec3(v0a[0u64], v0a[1u64], v0a[2u64])
+            let v1 = v0.add(pe_math.vec3(e1a[0u64], e1a[1u64], e1a[2u64]))
+            let v2 = v0.add(pe_math.vec3(e2a[0u64], e2a[1u64], e2a[2u64]))
+            sc.add_triangle(v0, v1, v2, PT_FLAG_SHADE, 0.0f32)
+        }
+    }
+    // 2. Otherwise populate real scene box proxies (`t.light.boxes.boxes`, 12 triangles per box).
+    if sc.triangles.is_empty() && !t.light.boxes.boxes.is_empty() {
+        let boxes: view Vec<art.BoxProxy> = t.light.boxes.boxes
+        for i in 0u64..boxes.len() {
+            let bx = boxes[i]
+            let lo = pe_math.vec3(bx.min[0u64], bx.min[1u64], bx.min[2u64])
+            let hi = pe_math.vec3(bx.max[0u64], bx.max[1u64], bx.max[2u64])
+            if hi.x <= lo.x + 1.0e-4f32 || hi.y <= lo.y + 1.0e-4f32 || hi.z <= lo.z + 1.0e-4f32 { continue }
+            let c000 = pe_math.vec3(lo.x, lo.y, lo.z); let c100 = pe_math.vec3(hi.x, lo.y, lo.z)
+            let c110 = pe_math.vec3(hi.x, hi.y, lo.z); let c010 = pe_math.vec3(lo.x, hi.y, lo.z)
+            let c001 = pe_math.vec3(lo.x, lo.y, hi.z); let c101 = pe_math.vec3(hi.x, lo.y, hi.z)
+            let c111 = pe_math.vec3(hi.x, hi.y, hi.z); let c011 = pe_math.vec3(lo.x, hi.y, hi.z)
+            sc.add_triangle(c001, c101, c111, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c001, c111, c011, PT_FLAG_SHADE, 0.0f32)
+            sc.add_triangle(c100, c000, c010, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c100, c010, c110, PT_FLAG_SHADE, 0.0f32)
+            sc.add_triangle(c101, c100, c110, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c101, c110, c111, PT_FLAG_SHADE, 0.0f32)
+            sc.add_triangle(c000, c001, c011, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c000, c011, c010, PT_FLAG_SHADE, 0.0f32)
+            sc.add_triangle(c011, c111, c110, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c011, c110, c010, PT_FLAG_SHADE, 0.0f32)
+            sc.add_triangle(c000, c100, c101, PT_FLAG_SHADE, 0.0f32); sc.add_triangle(c000, c101, c001, PT_FLAG_SHADE, 0.0f32)
         }
     }
     if sc.triangles.is_empty() {
-        // Provide a minimal valid ground triangle at y=0 so SAH BVH & GPU storage buffers are always non-empty.
+        // Minimal valid ground quad only when scene is completely empty so SAH BVH is non-empty.
         sc.add_triangle(
             pe_math.Vec3.new(-100.0f32, 0.0f32, -100.0f32),
             pe_math.Vec3.new(100.0f32, 0.0f32, -100.0f32),
-            pe_math.Vec3.new(0.0f32, 0.0f32, 100.0f32),
+            pe_math.Vec3.new(100.0f32, 0.0f32, 100.0f32),
             PT_FLAG_SHADE,
             0.0f32,
         )
-        tris_added = 1u32
+        sc.add_triangle(
+            pe_math.Vec3.new(-100.0f32, 0.0f32, -100.0f32),
+            pe_math.Vec3.new(100.0f32, 0.0f32, 100.0f32),
+            pe_math.Vec3.new(-100.0f32, 0.0f32, 100.0f32),
+            PT_FLAG_SHADE,
+            0.0f32,
+        )
     }
     let _ = sc.build_bvh()
-    let total = std.num.max(sc.triangles.len().to_u32(), tris_added)
+    let total = std.num.max(sc.triangles.len().to_u32(), 1u32)
     let nodes_bytes = std.pod.vec_as_bytes<PathNodeGpu>(sc.bvh_nodes)
     let tris_bytes = std.pod.vec_as_bytes<PathTriangleGpu>(sc.triangles)
-    let mesh_bytes = Vec.filled<u8>(std.num.max(total.to_u64(), 1u64) * PT_TRIANGLE_WORDS * 4u64, 0u8)
+    let mesh_bytes = Vec.filled<u8>(total.to_u64() * PT_TRIANGLE_WORDS * 4u64, 0u8)
     let nodes_buf = keep_filled_buffer(mut k, .Geometry, "path tracer nodes", gpu.BUF_STORAGE, nodes_bytes)?
     let tris_buf = keep_filled_buffer(mut k, .Geometry, "path tracer triangles", gpu.BUF_STORAGE, tris_bytes)?
     let mesh_buf = keep_filled_buffer(mut k, .Geometry, "path tracer mesh", gpu.BUF_STORAGE, mesh_bytes.view_of())?
@@ -2795,7 +2845,14 @@ pub fn Painter.bake_stop(mut t: Painter, mut k: Keeper) {
 pub struct PainterW10Stages {
     // W10-G1: Hardware RT Dynamic TLAS & Skinned Character BLAS Refit (`PreCompute`)
     pub hwrt_tlas: Option<HwrtTlasManager> = .None
+    pub hwrt_scene_digest: u64 = 0u64
     pub last_hwrt_used: bool = false
+
+    // W12-WIRE-1 Unified Real-Scene Triangle BVH + VSM Casters + Emissive/Particle Lights Cache
+    pub scene_bvh: Option<GiPtBvh> = .None
+    pub scene_bvh_digest: u64 = 0u64
+    pub vsm_caster_verts: Vec<[f32; 3]> = []
+    pub emissive_lights: Vec<RestirLight> = []
 
     // W10-G2: Substrate Material-Binned Visibility Buffer Resolve (`VisResolve`)
     pub vis_binned: Option<MaterialBinnedVisResolve> = .None
@@ -2821,6 +2878,8 @@ pub struct PainterW10Stages {
     pub restir_gi_res: Option<RestirGiGpuResources> = .None
     pub restir_pt_pipes: Option<RestirPtPipelines> = .None
     pub restir_pt_res: Option<RestirPtGpuResources> = .None
+    pub restir_bridge: Option<RestirGiPtLiveBridge> = .None
+    pub restir_bvh_digest: u64 = 0u64
     pub restir_scene: Option<GiPtCornellScene> = .None
     pub restir_slot: u32 = 0u32
     pub last_restir_used: bool = false
@@ -2851,6 +2910,7 @@ pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
         || !(w.restir_gi_res is .None)
         || !(w.restir_pt_pipes is .None)
         || !(w.restir_pt_res is .None)
+        || !(w.restir_bridge is .None)
         || !(w.hdr10_display is .None)
         || !(w.hdr10_target is .None)
         || w.cross_upscaler.is_active()
@@ -2861,6 +2921,7 @@ fn PainterW10Stages.release_hwrt_tlas(mut w: PainterW10Stages, mut k: Keeper) {
         let enc = pe_gpu_abi.CommandEncoder.new()
         mgr.release(mut k, mut enc)
     }
+    w.hwrt_scene_digest = 0u64
     w.last_hwrt_used = false
 }
 
@@ -2900,6 +2961,10 @@ fn PainterW10Stages.release_restir(mut w: PainterW10Stages, mut k: Keeper) {
     if std.mem.replace(mut w.restir_pt_pipes, Option<RestirPtPipelines>.None) is .Some(p) {
         p.leave(mut k)
     }
+    if std.mem.replace(mut w.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(b) {
+        b.leave(mut k)
+    }
+    w.restir_bvh_digest = 0u64
     w.restir_scene = .None
     w.restir_slot = 0u32
     w.last_restir_used = false
@@ -2953,12 +3018,22 @@ pub fn Painter.render_toggles(t: Painter) -> RenderToggles { t.extras.toggles }
 /// - Releases any disabled Wave W10 GPU stages immediately (0 retained VRAM / GPU leases).
 /// - Rebuilds `t.module` + forward pipelines when compile-time `Signals` specialization flags change.
 pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: RenderToggles) fails { ShaderError, pe_gpu_abi.AbiError } {
+    let old = t.extras.toggles
     t.extras.toggles = toggles
+    if toggles.vsm != old.vsm {
+        t.set_shadow_mode(mut k, if toggles.vsm { .Vsm } else { .Csm })
+    }
+    if toggles.mega_lights != old.mega_lights {
+        t.set_mega_lights(mut k, toggles.mega_lights)
+    }
     if !toggles.hwrt_tlas { t.extras.w10.release_hwrt_tlas(mut k) }
     if !toggles.vis_binned { t.extras.w10.release_vis_binned(mut k) }
     if !toggles.hair_groom { t.extras.w10.release_hair_groom(mut k) }
     if !toggles.rt_translucency { t.extras.w10.release_rt_translucency(mut k) }
-    if !toggles.restir_gi_pt { t.extras.w10.release_restir(mut k) }
+    if !toggles.restir_gi_pt {
+        t.extras.w10.release_restir(mut k)
+        if !t.mega_lights_enabled { t.release_w12_compose(mut k) }
+    }
     if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
     if !toggles.cross_vendor_upscale { t.extras.w10.release_cross_upscaler(mut k) }
     let next_signals = t.signals.with_toggles(toggles)
@@ -3027,33 +3102,319 @@ pub fn Painter.set_substrate_material_table(mut t: Painter, move tbl: SubstrateM
     t.extras.w10.vis_materials = .Some(move tbl)
 }
 
-/// `W10-G1`: Hardware RT Dynamic TLAS & Skinned Character BLAS Refit (`SpineSlot.PreCompute`).
+/// W12-WIRE-1: Computes a fast deterministic digest of scene geometry (`p.scenery`, `p.models`, `p.still`).
+priv fn w12_scene_geometry_digest(p: Picture) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let sv: view Vec<art.Vertex> = p.scenery.mesh.verts
+    let si: view Vec<u32> = p.scenery.mesh.indices
+    let pm: view Vec<art.PrimitiveMesh> = p.models.meshes
+    let pl: view Vec<Placed> = p.models.placed
+    h = (h ^ sv.len()).wrapping_mul(0x100_0000_01b3u64)
+    h = (h ^ si.len()).wrapping_mul(0x100_0000_01b3u64)
+    h = (h ^ pm.len()).wrapping_mul(0x100_0000_01b3u64)
+    h = (h ^ pl.len()).wrapping_mul(0x100_0000_01b3u64)
+    h = (h ^ p.still.len()).wrapping_mul(0x100_0000_01b3u64)
+    for i in 0u64..pl.len() {
+        let one = pl[i]
+        h = (h ^ one.mesh.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ one.tag.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        let tr = one.place.w_axis
+        h = (h ^ std.f32.to_bits(tr.x).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(tr.y).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(tr.z).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(one.look.color.x).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(one.look.color.y).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(one.look.color.z).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ std.f32.to_bits(one.look.glow.x + one.look.glow.y + one.look.glow.z).to_u64()).wrapping_mul(0x100_0000_01b3u64)
+        h = (h ^ if one.casts { 1u64 } else { 0u64 }).wrapping_mul(0x100_0000_01b3u64)
+    }
+    h
+}
+
+/// W12-WIRE-1: Extracts real world-space triangles, PBR materials, VSM caster triangles, and
+/// emissive triangle lights from `p.scenery` + `p.models` (+ box proxies only when mesh-free)
+/// into one cached unified `GiPtBvh` shared by `VsmLiveStage`, `HwrtTlasManager`, `MegaLightsLiveStage`,
+/// `RestirGi/Pt`, and `build_path_scene_buffers`.
+fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
+    let digest = w12_scene_geometry_digest(p)
+    if t.extras.w10.scene_bvh is .Some(_) && t.extras.w10.scene_bvh_digest == digest {
+        return
+    }
+    let tris = Vec.new<GiPtTriangleGpu>()
+    let mats = Vec.new<GiPtMaterialGpu>()
+    let vsm_verts = Vec.new<[f32; 3]>()
+    let emissive = Vec.new<RestirLight>()
+
+    // 1. Real scenery triangles (`p.scenery.mesh`)
+    let s_verts: view Vec<art.Vertex> = p.scenery.mesh.verts
+    let s_idx: view Vec<u32> = p.scenery.mesh.indices
+    if !s_verts.is_empty() && s_idx.len() >= 3u64 {
+        let s_mat = mats.len().to_u32()
+        let v0c = s_verts[0u64].color
+        let s_alb = pe_math.vec3(
+            pe_math.f32_max(v0c[0u64].to_f32() / 255.0f32, 0.08f32),
+            pe_math.f32_max(v0c[1u64].to_f32() / 255.0f32, 0.08f32),
+            pe_math.f32_max(v0c[2u64].to_f32() / 255.0f32, 0.08f32),
+        )
+        mats.push(GiPtMaterialGpu.new(s_alb, 0.72f32, pe_math.Vec3.zero(), 0.0f32))
+        let xf = p.scenery.mesh.xf
+        let tri_n = s_idx.len() / 3u64
+        for ti in 0u64..tri_n {
+            let i0 = s_idx[ti * 3u64].to_u64()
+            let i1 = s_idx[ti * 3u64 + 1u64].to_u64()
+            let i2 = s_idx[ti * 3u64 + 2u64].to_u64()
+            if i0 >= s_verts.len() || i1 >= s_verts.len() || i2 >= s_verts.len() { continue }
+            let p0 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i0].pos))
+            let p1 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i1].pos))
+            let p2 = xf.transform_point3(pe_math.Vec3.from_array(s_verts[i2].pos))
+            tris.push(GiPtTriangleGpu.new(p0, p1, p2, s_mat, true))
+            vsm_verts.push([p0.x, p0.y, p0.z])
+            vsm_verts.push([p1.x, p1.y, p1.z])
+            vsm_verts.push([p2.x, p2.y, p2.z])
+        }
+    }
+
+    // 2. Real placed model triangles (`p.models.meshes` + `p.models.placed`)
+    let meshes: view Vec<art.PrimitiveMesh> = p.models.meshes
+    let placed: view Vec<Placed> = p.models.placed
+    for pi in 0u64..placed.len() {
+        let one = placed[pi]
+        let midx = one.mesh.to_u64()
+        if midx >= meshes.len() { continue }
+        let mesh: view art.PrimitiveMesh = meshes[midx]
+        let mverts: view Vec<art.ModelVertex> = mesh.vertices
+        let midxs: view Vec<u32> = mesh.indices
+        let part = one.part ?? [0u32, midxs.len().to_u32()]
+        let start = part[0u64].to_u64()
+        let count = part[1u64].to_u64()
+        if count < 3u64 || start + count > midxs.len() { continue }
+        let mat_id = mats.len().to_u32()
+        let glow = one.look.glow
+        let is_emissive = glow.x > 0.01f32 || glow.y > 0.01f32 || glow.z > 0.01f32
+        mats.push(GiPtMaterialGpu.new(one.look.color, one.look.roughness, glow, one.look.metallic))
+        let tri_n = count / 3u64
+        for ti in 0u64..tri_n {
+            let base = start + ti * 3u64
+            let i0 = midxs[base].to_u64()
+            let i1 = midxs[base + 1u64].to_u64()
+            let i2 = midxs[base + 2u64].to_u64()
+            if i0 >= mverts.len() || i1 >= mverts.len() || i2 >= mverts.len() { continue }
+            let w0 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i0].pos))
+            let w1 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i1].pos))
+            let w2 = one.place.transform_point3(pe_math.Vec3.from_array(mverts[i2].pos))
+            tris.push(GiPtTriangleGpu.new(w0, w1, w2, mat_id, true))
+            if one.casts {
+                vsm_verts.push([w0.x, w0.y, w0.z])
+                vsm_verts.push([w1.x, w1.y, w1.z])
+                vsm_verts.push([w2.x, w2.y, w2.z])
+            }
+            if is_emissive && emissive.len() < 512u64 {
+                let peak = pe_math.f32_max(glow.x, pe_math.f32_max(glow.y, glow.z))
+                let range_m = pe_math.f32_clamp(std.f32.sqrt(peak) * 14.0f32, 6.0f32, 64.0f32)
+                emissive.push(RestirLight.triangle(w0, w1, w2, range_m, glow, true, true))
+            }
+        }
+    }
+
+    // 3. Fallback box-proxy triangles ONLY when neither scenery nor models supplied triangles.
+    if tris.is_empty() && !p.still.is_empty() {
+        for bi in 0u64..p.still.len() {
+            let b = p.still[bi]
+            let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
+            let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
+            if hi.x <= lo.x + 1.0e-4f32 || hi.y <= lo.y + 1.0e-4f32 || hi.z <= lo.z + 1.0e-4f32 { continue }
+            let mat_id = mats.len().to_u32()
+            mats.push(GiPtMaterialGpu.new(pe_math.vec3(b.albedo[0u64], b.albedo[1u64], b.albedo[2u64]), 0.65f32, pe_math.Vec3.zero(), 0.0f32))
+            let c000 = pe_math.vec3(lo.x, lo.y, lo.z); let c100 = pe_math.vec3(hi.x, lo.y, lo.z)
+            let c110 = pe_math.vec3(hi.x, hi.y, lo.z); let c010 = pe_math.vec3(lo.x, hi.y, lo.z)
+            let c001 = pe_math.vec3(lo.x, lo.y, hi.z); let c101 = pe_math.vec3(hi.x, lo.y, hi.z)
+            let c111 = pe_math.vec3(hi.x, hi.y, hi.z); let c011 = pe_math.vec3(lo.x, hi.y, hi.z)
+            let push_face = |mut out_t: Vec<GiPtTriangleGpu>, mut out_v: Vec<[f32; 3]>, a: pe_math.Vec3, b0: pe_math.Vec3, c: pe_math.Vec3, d: pe_math.Vec3| {
+                out_t.push(GiPtTriangleGpu.new(a, b0, c, mat_id, true))
+                out_t.push(GiPtTriangleGpu.new(a, c, d, mat_id, true))
+                out_v.push([a.x, a.y, a.z]); out_v.push([b0.x, b0.y, b0.z]); out_v.push([c.x, c.y, c.z])
+                out_v.push([a.x, a.y, a.z]); out_v.push([c.x, c.y, c.z]); out_v.push([d.x, d.y, d.z])
+            }
+            push_face(mut tris, mut vsm_verts, c001, c101, c111, c011)
+            push_face(mut tris, mut vsm_verts, c100, c000, c010, c110)
+            push_face(mut tris, mut vsm_verts, c101, c100, c110, c111)
+            push_face(mut tris, mut vsm_verts, c000, c001, c011, c010)
+            push_face(mut tris, mut vsm_verts, c011, c111, c110, c010)
+            push_face(mut tris, mut vsm_verts, c000, c100, c101, c001)
+        }
+    }
+    if mats.is_empty() {
+        mats.push(GiPtMaterialGpu.new(pe_math.vec3(0.6f32, 0.6f32, 0.6f32), 0.7f32, pe_math.Vec3.zero(), 0.0f32))
+    }
+    let bvh = GiPtBvh.build(tris.view_of(), mats.view_of())
+    t.extras.w10.scene_bvh = .Some(move bvh)
+    t.extras.w10.scene_bvh_digest = digest
+    t.extras.w10.vsm_caster_verts = move vsm_verts
+    t.extras.w10.emissive_lights = move emissive
+}
+
+/// W12-WIRE-1: Collects emissive mesh triangle lights AND live particle lights for MegaLights Everywhere.
+fn Painter.collect_megalights_extra_lights(t: Painter) -> Vec<RestirLight> {
+    let em: view Vec<RestirLight> = t.extras.w10.emissive_lights
+    let out = Vec.with_capacity<RestirLight>(em.len() + 32u64)
+    for i in 0u64..em.len() { out.push(em[i]) }
+    // Live particle emitter & newborn particle point lights from `SceneParticles` (`t.particles`)
+    if !t.particles.is_empty() {
+        let sp: view SceneParticles = t.particles[0u64]
+        let emitters: view Vec<FlightEmitter> = sp.flights.emitters
+        for ei in 0u64..emitters.len() {
+            if out.len() >= 1024u64 { break }
+            let fe = emitters[ei]
+            let col = pe_math.vec3(fe.sub_color[0u64], fe.sub_color[1u64], fe.sub_color[2u64])
+            let power = pe_math.f32_max(fe.sub_color[3u64], 0.0f32)
+            if power > 0.01f32 && (col.x + col.y + col.z) > 0.01f32 {
+                let pos = pe_math.vec3(fe.origin_life[0u64], fe.origin_life[1u64], fe.origin_life[2u64])
+                let range_m = pe_math.f32_clamp(std.f32.sqrt(power) * 8.0f32, 3.0f32, 24.0f32)
+                out.push(RestirLight.point(pos, range_m, col.scale(power * 8.0f32), false))
+            }
+        }
+        let born: view Vec<FlightState> = sp.flights.born
+        let step = if born.len() > 32u64 { born.len() / 32u64 } else { 1u64 }
+        let bi = 0u64
+        while bi < born.len() && out.len() < 1024u64 {
+            let st = born[bi]
+            let life = st.vel_life[3u64]
+            if life > 0.0f32 {
+                let pos = pe_math.vec3(st.pos_age[0u64], st.pos_age[1u64], st.pos_age[2u64])
+                out.push(RestirLight.point(pos, 5.0f32, pe_math.vec3(4.0f32, 2.8f32, 1.4f32), false))
+            }
+            bi += step
+        }
+    }
+    move out
+}
+
+/// `W10-G1` / `W12-WIRE-1`: Hardware RT Dynamic TLAS & Skinned Character BLAS Refit (`SpineSlot.PreCompute`).
+/// Populates REAL static meshes from `p.scenery` + `p.models` AND live skinned characters from
+/// `t.scene[0].living[0]` (`HwrtSkinnedCharacter.upload_pose_mats` + `OP_REFIT_BLAS`), replacing
+/// the synthetic `"spine_hwrt_ground"` single-quad fixture!
 fn Painter.record_w10_hwrt_tlas(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
-    let _ = p
     if !t.extras.toggles.hwrt_tlas {
         t.extras.w10.last_hwrt_used = false
         t.extras.spine.record_skipped(.PreCompute, "hwrt_tlas", "toggle_off", "toggle", "hwrt_tlas", false)
         return
     }
+    t.ensure_real_scene_cache(p)
     let before_leases = k.dev.leases.live_count().to_i64()
     let before_disp = e.stream.compute_dispatches
-    if t.extras.w10.hwrt_tlas is .None {
-        let mgr = HwrtTlasManager.create(mut k, 256u32)?
-        let ground_verts: [[f32; 3]; 4] = [
-            [-40.0f32, 0.0f32, -40.0f32],
-            [ 40.0f32, 0.0f32, -40.0f32],
-            [ 40.0f32, 0.0f32,  40.0f32],
-            [-40.0f32, 0.0f32,  40.0f32],
-        ]
-        let ground_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
-        let mesh_idx = mgr.add_static_mesh(mut k, "spine_hwrt_ground", ground_verts, ground_idx, true)?
-        let _ = mgr.add_static_instance(HwrtStaticInstance {
-            mesh_idx, custom_id: 1u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
-        })
+    let digest = t.extras.w10.scene_bvh_digest
+    let rebuild = t.extras.w10.hwrt_tlas is .None || t.extras.w10.hwrt_scene_digest != digest
+    if rebuild {
+        if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(old_mgr) {
+            old_mgr.release(mut k, mut e)
+        }
+        let meshes: view Vec<art.PrimitiveMesh> = p.models.meshes
+        let placed: view Vec<Placed> = p.models.placed
+        let max_inst = std.num.max((placed.len() + 32u64).to_u32(), 256u32)
+        let mgr = HwrtTlasManager.create(mut k, max_inst)?
+
+        // 1. Add real static scenery mesh (`p.scenery.mesh`) if present.
+        let s_verts: view Vec<art.Vertex> = p.scenery.mesh.verts
+        let s_idx: view Vec<u32> = p.scenery.mesh.indices
+        if !s_verts.is_empty() && s_idx.len() >= 3u64 {
+            let pos = Vec.with_capacity<[f32; 3]>(s_verts.len())
+            for vi in 0u64..s_verts.len() { pos.push(s_verts[vi].pos) }
+            let sm_idx = mgr.add_static_mesh(mut k, "scene_scenery", pos.view_of(), s_idx.view_of(), true)?
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx: sm_idx, custom_id: 1u32, mask: HWRT_MASK_STATIC, world: p.scenery.mesh.xf,
+            })
+        }
+
+        // 2. Add real model static BLASes (`p.models.meshes`) + per-instance TLAS placements (`p.models.placed`)
+        //    and register skinned placed models (`one.joints > 0`) as `HwrtSkinnedCharacter` for GPU BLAS refit!
+        let mesh_to_blas = Vec.filled<Option<u32>>(meshes.len(), .None)
+        for pi in 0u64..placed.len() {
+            let one = placed[pi]
+            let midx = one.mesh.to_u64()
+            if midx >= meshes.len() { continue }
+            let mesh: view art.PrimitiveMesh = meshes[midx]
+            let mverts: view Vec<art.ModelVertex> = mesh.vertices
+            let midxs: view Vec<u32> = mesh.indices
+            if mverts.is_empty() || midxs.len() < 3u64 { continue }
+            if one.joints > 0u32 && !p.models.joints.is_empty() {
+                let rest = Vec.with_capacity<HwrtRestVertexGpu>(mverts.len())
+                for vi in 0u64..mverts.len() {
+                    let mv = mverts[vi]
+                    let nx = mv.normal[0u64].to_f32() / 127.0f32
+                    let ny = mv.normal[1u64].to_f32() / 127.0f32
+                    let nz = mv.normal[2u64].to_f32() / 127.0f32
+                    rest.push(HwrtRestVertexGpu {
+                        pos_u: f32x4(mv.pos[0u64], mv.pos[1u64], mv.pos[2u64], mv.uv[0u64])
+                        nrm_v: f32x4(nx, ny, nz, mv.uv[1u64])
+                        joints: u32x4(mv.joints[0u64].to_u32(), mv.joints[1u64].to_u32(), mv.joints[2u64].to_u32(), mv.joints[3u64].to_u32())
+                        weights: f32x4(mv.weights[0u64].to_f32() / 255.0f32, mv.weights[1u64].to_f32() / 255.0f32, mv.weights[2u64].to_f32() / 255.0f32, mv.weights[3u64].to_f32() / 255.0f32)
+                    })
+                }
+                let j_base = (one.joints - 1u32).to_u64()
+                let j_cnt = if j_base < p.models.joints.len() { std.num.min(p.models.joints.len() - j_base, 128u64).to_u32() } else { 1u32 }
+                let ch_idx = mgr.add_skinned_character(mut k, HwrtSkinnedDesc {
+                    label: "skinned_${pi}", custom_id: one.tag, mask: HWRT_MASK_SKINNED, joint_count: std.num.max(j_cnt, 1u32), world: one.place,
+                }, rest.view_of(), midxs.view_of())?
+                if j_base < p.models.joints.len() {
+                    let end_j = std.num.min(j_base + j_cnt.to_u64(), p.models.joints.len())
+                    let slice_j = [p.models.joints[ji] for ji in j_base..end_j]
+                    mgr.skinned_characters[ch_idx.to_u64()].upload_pose_mats(mut k.dev, slice_j.view_of())?
+                }
+            } else {
+                let blas_id = match mesh_to_blas[midx] {
+                    .Some(id) => id
+                    .None => {
+                        let pos = Vec.with_capacity<[f32; 3]>(mverts.len())
+                        for vi in 0u64..mverts.len() { pos.push(mverts[vi].pos) }
+                        let created = mgr.add_static_mesh(mut k, "scene_model_${midx}", pos.view_of(), midxs.view_of(), !one.look.clear())?
+                        mesh_to_blas[midx] = .Some(created)
+                        created
+                    }
+                }
+                let _ = mgr.add_static_instance(HwrtStaticInstance {
+                    mesh_idx: blas_id, custom_id: one.tag, mask: HWRT_MASK_STATIC, world: one.place,
+                })
+            }
+        }
+
+        // 3. Fallback only if scene truly has zero scenery/model geometry.
+        if mgr.static_instances.is_empty() && mgr.skinned_characters.is_empty() {
+            let ground_verts: [[f32; 3]; 4] = [
+                [-40.0f32, 0.0f32, -40.0f32], [40.0f32, 0.0f32, -40.0f32],
+                [ 40.0f32, 0.0f32,  40.0f32], [-40.0f32, 0.0f32,  40.0f32],
+            ]
+            let ground_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+            let mesh_idx = mgr.add_static_mesh(mut k, "scene_hwrt_fallback", ground_verts, ground_idx, true)?
+            let _ = mgr.add_static_instance(HwrtStaticInstance {
+                mesh_idx, custom_id: 1u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
+            })
+        }
         t.extras.w10.hwrt_tlas = .Some(move mgr)
+        t.extras.w10.hwrt_scene_digest = digest
     }
+
     if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(mgr_in) {
         let mgr = move mgr_in
+        // Live skinned BLAS joint-pose refresh from `LivingModels` when active (`OP_REFIT_BLAS`)!
+        if !t.scene.is_empty() && !t.scene[0u64].living.is_empty() && !mgr.skinned_characters.is_empty() {
+            let liv: view LivingModels = t.scene[0u64].living[0u64]
+            let jrows: view Vec<JointRow> = liv.posed.joints
+            if !jrows.is_empty() {
+                let mats = Vec.with_capacity<pe_math.Mat4>(std.num.min(jrows.len(), 128u64))
+                for ji in 0u64..std.num.min(jrows.len(), 128u64) {
+                    let c = jrows[ji].current
+                    mats.push(pe_math.Mat4.from_cols(
+                        pe_math.vec4(c[0u64], c[1u64], c[2u64], c[3u64]),
+                        pe_math.vec4(c[4u64], c[5u64], c[6u64], c[7u64]),
+                        pe_math.vec4(c[8u64], c[9u64], c[10u64], c[11u64]),
+                        pe_math.vec4(c[12u64], c[13u64], c[14u64], c[15u64]),
+                    ))
+                }
+                for ci in 0u64..mgr.skinned_characters.len() {
+                    let _ = try mgr.skinned_characters[ci].upload_pose_mats(mut k.dev, mats.view_of())
+                }
+            }
+        }
         mgr.encode_frame_update(mut e)
         t.extras.w10.hwrt_tlas = .Some(move mgr)
     }
@@ -3191,51 +3552,97 @@ fn Painter.record_w10_vis_binned(mut t: Painter, mut k: Keeper, mut e: pe_gpu_ab
     t.extras.spine.record_executed(.VisResolve, "vis_material_bin", "toggle", "vis_binned", true, delta, dispatches, 0u32)
 }
 
-/// `W10-G5`: ReSTIR GI / ReSTIR PT Real-Time Indirect Illumination (`SpineSlot.IndirectGI`).
+/// `W10-G5` / `W12-WIRE-1`: ReSTIR GI / ReSTIR PT Real-Time Indirect Illumination (`SpineSlot.IndirectGI`).
+/// Runs at full render resolution (`t.drawn`, zero `16..64` clamp!) using a live GPU G-buffer pack
+/// (`canvas.depth` + normals + `indirect_gbuf` true surface albedo) + real scene triangle BVH2,
+/// outputting an `Rgba16Float` resolved texture (with optional Temporal SVGF) composited into `compose_lit_w12`!
 fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     if !t.extras.toggles.restir_gi_pt {
         t.extras.w10.last_restir_used = false
         t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", "toggle_off", "toggle", "restir_gi_pt", false)
         return
     }
+    t.ensure_real_scene_cache(p)
     let before_leases = k.dev.leases.live_count().to_i64()
     let before_disp = e.stream.compute_dispatches
-    let gw = std.num.clamp(t.drawn[0u64], 16u32, 64u32)
-    let gh = std.num.clamp(t.drawn[1u64], 16u32, 64u32)
+    let gw = std.num.max(t.drawn[0u64], 1u32)
+    let gh = std.num.max(t.drawn[1u64], 1u32)
     let use_pt = t.extras.w10.restir_use_pt
-    if t.extras.w10.restir_scene is .None {
-        t.extras.w10.restir_scene = .Some(restir_gi_pt_build_cornell_scene(gw, gh, use_pt))
-    }
     let slot = t.extras.w10.restir_slot
     let sun = p.sky.sun.truncate()
     let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+    let cur_lens = Lens { width: gw, height: gh, ..p.lens }
+    let prev_cam = t.prev_lens ?? cur_lens
+    let normal_view = if t.signals.normals && !t.canvas.more.is_empty() { t.canvas.more[0u64] } else { t.blank.flat }
+    let normal_mode = if t.signals.normals && !t.canvas.more.is_empty() { 2u32 } else { 0u32 }
+    let indirect_view = t.beside[0u64]
+    let use_svgf = t.extras.toggles.svgf_realtime
+
+    // Ensure live GPU G-buffer pack + radiance texture bridge matches `(gw, gh)`.
+    let bridge_recreate = match t.extras.w10.restir_bridge {
+        .Some(b) => b.width != gw || b.height != gh
+        .None => true
+    }
+    if bridge_recreate {
+        if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(old_b) {
+            old_b.leave(mut k)
+        }
+        t.extras.w10.restir_bridge = .Some(RestirGiPtLiveBridge.create(mut k, gw, gh)?)
+    }
+
+    let scene_digest = t.extras.w10.scene_bvh_digest
+    let (n_tris, n_nodes, n_mats) = match t.extras.w10.scene_bvh {
+        .Some(bvh) => (
+            std.num.max(bvh.tris.len().to_u32(), 1u32),
+            std.num.max(bvh.nodes.len().to_u32(), 1u32),
+            std.num.max(bvh.materials.len().to_u32(), 1u32),
+        )
+        .None => (1u32, 1u32, 1u32)
+    }
+
     if use_pt {
         if t.extras.w10.restir_pt_pipes is .None {
             t.extras.w10.restir_pt_pipes = .Some(RestirPtPipelines.new(mut k.dev)?)
         }
-        if t.extras.w10.restir_pt_res is .None {
+        let need_new_res = match t.extras.w10.restir_pt_res {
+            .Some(r) => r.width != gw || r.height != gh || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+            .None => true
+        }
+        if need_new_res {
+            if std.mem.replace(mut t.extras.w10.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(old_r) {
+                old_r.leave(mut k)
+            }
             if t.extras.w10.restir_pt_pipes is .Some(pipes) {
-                if t.extras.w10.restir_scene is .Some(sc) {
-                    let res = RestirPtGpuResources.new(
-                        mut k, pipes, gw, gh,
-                        std.num.max(sc.bvh.tris.len().to_u32(), 1u32),
-                        std.num.max(sc.bvh.nodes.len().to_u32(), 1u32),
-                        std.num.max(sc.bvh.materials.len().to_u32(), 1u32),
-                    )?
-                    res.upload_scene(mut k.dev, sc.bvh)?
-                    t.extras.w10.restir_pt_res = .Some(move res)
-                }
+                let res = RestirPtGpuResources.new(mut k, pipes, gw, gh, n_tris, n_nodes, n_mats)?
+                t.extras.w10.restir_pt_res = .Some(move res)
+                t.extras.w10.restir_bvh_digest = 0u64
             }
         }
         if t.extras.w10.restir_pt_pipes is .Some(pipes) {
             if t.extras.w10.restir_pt_res is .Some(res) {
-                if t.extras.w10.restir_scene is .Some(sc) {
-                    let params = gipt_make_params(
-                        gw, gh, sc.bvh.tris.len().to_u32(), sc.bvh.nodes.len().to_u32(), sc.bvh.materials.len().to_u32(),
-                        p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
-                    )
-                    res.upload_frame(mut k.dev, params, sc.gbuf.view_of(), slot)?
-                    res.record_passes(pipes, mut e, slot)
+                if t.extras.w10.restir_bvh_digest != scene_digest {
+                    if t.extras.w10.scene_bvh is .Some(bvh) {
+                        res.upload_scene(mut k.dev, bvh)?
+                    }
+                    t.extras.w10.restir_bvh_digest = scene_digest
+                }
+                let tri_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.tris.len().to_u32(), .None => 0u32 }
+                let node_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.nodes.len().to_u32(), .None => 0u32 }
+                let mat_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.materials.len().to_u32(), .None => 0u32 }
+                let params = gipt_make_params(
+                    gw, gh, tri_c, node_c, mat_c,
+                    p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
+                )
+                res.upload_frame(mut k.dev, params, [], slot)?
+                if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(b_in) {
+                    let br = move b_in
+                    let br_res: Result<(), pe_gpu_abi.AbiError> = try {
+                        br.encode_pack_gbuf(mut k, mut e, t.canvas.depth, normal_view, indirect_view, res.gbuf_a, res.gbuf_b, normal_mode, cur_lens, prev_cam, slot)?
+                        res.record_passes(pipes, mut e, slot)
+                        br.encode_resolve_tex(mut k, mut e, res.radiance_buf, use_svgf, fresh)?
+                    }
+                    t.extras.w10.restir_bridge = .Some(move br)
+                    if br_res is .Err(err) { fail err }
                 }
             }
         }
@@ -3243,29 +3650,45 @@ fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_
         if t.extras.w10.restir_gi_pipes is .None {
             t.extras.w10.restir_gi_pipes = .Some(RestirGiPipelines.new(mut k.dev)?)
         }
-        if t.extras.w10.restir_gi_res is .None {
+        let need_new_res = match t.extras.w10.restir_gi_res {
+            .Some(r) => r.width != gw || r.height != gh || r.max_tris < n_tris || r.max_nodes < n_nodes || r.max_mats < n_mats
+            .None => true
+        }
+        if need_new_res {
+            if std.mem.replace(mut t.extras.w10.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(old_r) {
+                old_r.leave(mut k)
+            }
             if t.extras.w10.restir_gi_pipes is .Some(pipes) {
-                if t.extras.w10.restir_scene is .Some(sc) {
-                    let res = RestirGiGpuResources.new(
-                        mut k, pipes, gw, gh,
-                        std.num.max(sc.bvh.tris.len().to_u32(), 1u32),
-                        std.num.max(sc.bvh.nodes.len().to_u32(), 1u32),
-                        std.num.max(sc.bvh.materials.len().to_u32(), 1u32),
-                    )?
-                    res.upload_scene(mut k.dev, sc.bvh)?
-                    t.extras.w10.restir_gi_res = .Some(move res)
-                }
+                let res = RestirGiGpuResources.new(mut k, pipes, gw, gh, n_tris, n_nodes, n_mats)?
+                t.extras.w10.restir_gi_res = .Some(move res)
+                t.extras.w10.restir_bvh_digest = 0u64
             }
         }
         if t.extras.w10.restir_gi_pipes is .Some(pipes) {
             if t.extras.w10.restir_gi_res is .Some(res) {
-                if t.extras.w10.restir_scene is .Some(sc) {
-                    let params = gipt_make_params(
-                        gw, gh, sc.bvh.tris.len().to_u32(), sc.bvh.nodes.len().to_u32(), sc.bvh.materials.len().to_u32(),
-                        p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
-                    )
-                    res.upload_frame(mut k.dev, params, sc.gbuf.view_of(), slot)?
-                    res.record_passes(pipes, mut e, slot)
+                if t.extras.w10.restir_bvh_digest != scene_digest {
+                    if t.extras.w10.scene_bvh is .Some(bvh) {
+                        res.upload_scene(mut k.dev, bvh)?
+                    }
+                    t.extras.w10.restir_bvh_digest = scene_digest
+                }
+                let tri_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.tris.len().to_u32(), .None => 0u32 }
+                let node_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.nodes.len().to_u32(), .None => 0u32 }
+                let mat_c = match t.extras.w10.scene_bvh { .Some(bvh) => bvh.materials.len().to_u32(), .None => 0u32 }
+                let params = gipt_make_params(
+                    gw, gh, tri_c, node_c, mat_c,
+                    p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
+                )
+                res.upload_frame(mut k.dev, params, [], slot)?
+                if std.mem.replace(mut t.extras.w10.restir_bridge, Option<RestirGiPtLiveBridge>.None) is .Some(b_in) {
+                    let br = move b_in
+                    let br_res: Result<(), pe_gpu_abi.AbiError> = try {
+                        br.encode_pack_gbuf(mut k, mut e, t.canvas.depth, normal_view, indirect_view, res.gbuf_a, res.gbuf_b, normal_mode, cur_lens, prev_cam, slot)?
+                        res.record_passes(pipes, mut e, slot)
+                        br.encode_resolve_tex(mut k, mut e, res.radiance_buf, use_svgf, fresh)?
+                    }
+                    t.extras.w10.restir_bridge = .Some(move br)
+                    if br_res is .Err(err) { fail err }
                 }
             }
         }

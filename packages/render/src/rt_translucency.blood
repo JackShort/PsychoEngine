@@ -40,6 +40,42 @@ pub const RT_PARAM_TEMPORAL_RESET: u32  = 32u32
 pub const RT_PARAM_CAUSTICS: u32        = 64u32
 pub const RT_PARAM_DISPERSION: u32      = 128u32
 
+pub const RT_EXTRACT_WATER_PLANE: u32   = 1u32
+pub const RT_EXTRACT_GBUF_GLASS: u32    = 2u32
+pub const RT_EXTRACT_WAVE_PERTURB: u32  = 4u32
+
+/// Exact 64-byte `std140` GPU surface-extraction config (`RtSurfaceExtractConfig` in WGSL).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct RtSurfaceExtractConfigGpu {
+    /// `x = width`, `y = height`, `z = flags (RT_EXTRACT_*)`, `w = material_id`
+    pub dims_flags: simd<u32, 4>
+    /// `x = water_level_y`, `y = roughness`, `z = water_ior`, `w = glass_ior`
+    pub water_optics: simd<f32, 4>
+    /// `xyz = Beer-Lambert sigma_a_rgb`, `w = thickness_m`
+    pub sigma_a_thick: simd<f32, 4>
+    /// `xyz = transmittance tint`, `w = composite_opacity` (`<= 0` uses physical Fresnel/absorption alpha)
+    pub tint_composite: simd<f32, 4>
+}
+
+pub fn RtSurfaceExtractConfigGpu.water_plane(
+    width: u32,
+    height: u32,
+    water_level_y: f32,
+    roughness: f32 = 0.04f32,
+    sigma_a: pe_math.Vec3 = pe_math.Vec3 { x: 0.45f32, y: 0.12f32, z: 0.05f32 },
+) -> RtSurfaceExtractConfigGpu {
+    RtSurfaceExtractConfigGpu {
+        dims_flags: u32x4(width, height, RT_EXTRACT_WATER_PLANE | RT_EXTRACT_WAVE_PERTURB, 1u32)
+        water_optics: f32x4(water_level_y, roughness, RT_WATER_IOR, RT_GLASS_IOR)
+        sigma_a_thick: f32x4(sigma_a.x, sigma_a.y, sigma_a.z, 0.05f32)
+        tint_composite: f32x4(1.0f32, 1.0f32, 1.0f32, 0.0f32)
+    }
+}
+
 pub const RT_WATER_IOR: f32             = 1.333f32
 pub const RT_GLASS_IOR: f32             = 1.52f32
 pub const RT_DEFAULT_DELTA_IOR: f32     = 0.025f32
@@ -1646,6 +1682,208 @@ pub fn rt_translucency_trace_wgsl() -> str {
     join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_TRACE_BODY_WGSL])
 }
 
+/// Returns Pass 1 WGSL with optional hardware `binding_array<texture_2d<f32>, N>` bindless texture
+/// sampling at `@group(1)` when `bindless_slots > 0u32` (portable fallback when `0u32`).
+pub fn rt_translucency_trace_wgsl_bindless(bindless_slots: u32) -> str {
+    if bindless_slots == 0u32 { return rt_translucency_trace_wgsl() }
+    let base = rt_translucency_trace_wgsl()
+    let bindless_hdr = """
+@group(1) @binding(0) var rt_bindless_texs: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(1) @binding(${bindless_slots}) var rt_bindless_samp: sampler;
+
+fn rt_sample_bindless_tint(mat_id: u32, uv: vec2f) -> vec3f {
+    if (mat_id == 0u) { return vec3f(1.0); }
+    let tid = (mat_id - 1u) % ${bindless_slots}u;
+    return textureSampleLevel(rt_bindless_texs[tid], rt_bindless_samp, uv, 0.0).rgb;
+}
+"""
+    // Modulate reflection/refraction tint with bindless material texture when active
+    let hooked = match place(base, "let surf_tint = clamp(surf.tint_dispersion.xyz, vec3f(0.0), vec3f(1.0));") {
+        .Some(pos) => {
+            let needle = "let surf_tint = clamp(surf.tint_dispersion.xyz, vec3f(0.0), vec3f(1.0));"
+            let repl = "let surf_tint = clamp(surf.tint_dispersion.xyz * rt_sample_bindless_tint(surf.flags_meta.y, fract(world_p.xz * 0.25)), vec3f(0.0), vec3f(1.0));"
+            "${base[0u64..pos]}${repl}${base[pos + needle.len..base.len]}"
+        }
+        .None => base
+    }
+    "${hooked}\n${bindless_hdr}"
+}
+
+/// Live GPU Surface Extractor shader (`rt_translucency_extract_surfaces`):
+/// reads live Reverse-Z `scene_depth` + optional `vis_gbuf0`/`vis_gbuf1` + `RtTranslucencyCamera`
+/// and extracts active water-plane and translucent glass surfaces into `rt_surfaces` directly on the GPU!
+pub fn rt_translucency_extract_wgsl() -> str {
+    let body = r#"
+const RT_EXTRACT_WATER_PLANE: u32 = 1u;
+const RT_EXTRACT_GBUF_GLASS: u32 = 2u;
+const RT_EXTRACT_WAVE_PERTURB: u32 = 4u;
+
+struct RtSurfaceExtractConfig {
+    dims_flags: vec4u,
+    water_optics: vec4f,
+    sigma_a_thick: vec4f,
+    tint_composite: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> ext_cfg: RtSurfaceExtractConfig;
+@group(0) @binding(1) var<uniform> ext_cam: RtTranslucencyCamera;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(4) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(5) var<storage, read_write> out_surfaces: array<RtTranslucencySurface>;
+
+fn ext_oct_decode(e: vec2f) -> vec3f {
+    var v = vec3f(e.x, e.y, (1.0 - abs(e.x)) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3f((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return rt_safe_norm(v, vec3f(0.0, 1.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn rt_translucency_extract_surfaces(@builtin(global_invocation_id) gid: vec3u) {
+    let w = ext_cfg.dims_flags.x;
+    let h = ext_cfg.dims_flags.y;
+    if ((gid.x >= w) || (gid.y >= h)) { return; }
+    let idx = (gid.y * w) + gid.x;
+    if (idx >= arrayLength(&out_surfaces)) { return; }
+
+    let flags = ext_cfg.dims_flags.z;
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) / vec2f(f32(max(w, 1u)), f32(max(h, 1u)));
+    let ndc = vec2f((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0));
+
+    let cam_p = ext_cam.cam_pos_time.xyz;
+    let near_h = ext_cam.inv_proj_view * vec4f(ndc, 1.0, 1.0);
+    let far_h = ext_cam.inv_proj_view * vec4f(ndc, 0.001, 1.0);
+    let p_near = near_h.xyz / max(abs(near_h.w), 1e-5);
+    let p_far = far_h.xyz / max(abs(far_h.w), 1e-5);
+    let ray_d = rt_safe_norm(p_far - p_near, vec3f(0.0, -1.0, 0.0));
+
+    // Sample live Reverse-Z scene depth (near=1.0, far=0.0) at corresponding texel
+    let d_dims = textureDimensions(scene_depth);
+    let d_px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), vec2i(d_dims) - vec2i(1));
+    let scene_z = textureLoad(scene_depth, d_px, 0);
+    var scene_dist = 1e6;
+    if (scene_z > 1e-6) {
+        let sp_h = ext_cam.inv_proj_view * vec4f(ndc, scene_z, 1.0);
+        if (abs(sp_h.w) > 1e-5) {
+            scene_dist = length((sp_h.xyz / sp_h.w) - cam_p);
+        }
+    }
+
+    var surf = RtTranslucencySurface(
+        vec4f(0.0),
+        vec4f(0.0, 1.0, 0.0, 1.0),
+        vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0),
+        vec4f(1.0, 1.0, 1.0, 0.0),
+        vec4u(0u),
+    );
+
+    // 1. Live water plane extraction against scene depth (visible where water is closer than seabed/opaque)
+    if ((flags & RT_EXTRACT_WATER_PLANE) != 0u) {
+        let water_y = ext_cfg.water_optics.x;
+        let denom = ray_d.y;
+        if (abs(denom) > 1e-5) {
+            let t_w = (water_y - cam_p.y) / denom;
+            if ((t_w > 0.05) && (t_w < min(scene_dist, 256.0))) {
+                let wp = cam_p + (ray_d * t_w);
+                let sflags = RT_SURF_ACTIVE | RT_SURF_WATER | select(0u, RT_SURF_WAVE_PERTURB, (flags & RT_EXTRACT_WAVE_PERTURB) != 0u);
+                surf = RtTranslucencySurface(
+                    vec4f(wp, t_w),
+                    vec4f(0.0, 1.0, 0.0, ext_cfg.water_optics.z),
+                    vec4f(0.0, 1.0, 0.0, ext_cfg.water_optics.y),
+                    ext_cfg.sigma_a_thick,
+                    vec4f(ext_cfg.tint_composite.xyz, 0.0),
+                    vec4u(sflags, ext_cfg.dims_flags.w, 0u, 0u),
+                );
+            }
+        }
+    }
+
+    // 2. Optional G-buffer translucent/glass extraction from `vis_gbuf0`/`vis_gbuf1`
+    if (((flags & RT_EXTRACT_GBUF_GLASS) != 0u) && ((surf.flags_meta.x & RT_SURF_ACTIVE) == 0u)) {
+        let g_dims = textureDimensions(vis_gbuf0);
+        if ((g_dims.x > 1u) || (g_dims.y > 1u)) {
+            let g_px = clamp(vec2i(uv * vec2f(g_dims)), vec2i(0), vec2i(g_dims) - vec2i(1));
+            let g0 = textureLoad(vis_gbuf0, g_px, 0);
+            if (g0.x != 0u) {
+                let z_g = bitcast<f32>(g0.x);
+                let gp_h = ext_cam.inv_proj_view * vec4f(ndc, z_g, 1.0);
+                if (abs(gp_h.w) > 1e-5) {
+                    let wp = gp_h.xyz / gp_h.w;
+                    let g1 = textureLoad(vis_gbuf1, g_px, 0);
+                    let gn = ext_oct_decode(unpack2x16snorm(g1.x));
+                    let dist_g = length(wp - cam_p);
+                    surf = RtTranslucencySurface(
+                        vec4f(wp, dist_g),
+                        vec4f(gn, ext_cfg.water_optics.w),
+                        vec4f(gn, ext_cfg.water_optics.y),
+                        ext_cfg.sigma_a_thick,
+                        vec4f(ext_cfg.tint_composite.xyz, 0.025),
+                        vec4u(RT_SURF_ACTIVE | RT_SURF_THICK_REFRACTIVE | RT_SURF_DISPERSION, ext_cfg.dims_flags.w, 3u, 0u),
+                    );
+                }
+            }
+        }
+    }
+
+    out_surfaces[idx] = surf;
+}
+"#
+    join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+}
+
+/// Fullscreen compositor shader blending `rt_denoised` (`denoised_buf`) cleanly onto `canvas.color`
+/// / `canvas.composed` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`, alpha-blending active translucent pixels only).
+pub fn rt_translucency_composite_wgsl() -> str {
+    let body = r#"
+@group(0) @binding(0) var<storage, read> rt_params: RtTranslucencyParams;
+@group(0) @binding(1) var<storage, read> rt_surfaces: array<RtTranslucencySurface>;
+@group(0) @binding(2) var<storage, read> rt_denoised: array<vec4f>;
+
+struct RtCompVert {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex
+fn rt_translucency_composite_vs(@builtin(vertex_index) vi: u32) -> RtCompVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    let u = (x * 0.5) + 0.5;
+    let v = 0.5 - (y * 0.5);
+    return RtCompVert(vec4f(x, y, 0.0, 1.0), vec2f(u, v));
+}
+
+@fragment
+fn rt_translucency_composite_fs(in: RtCompVert) -> @location(0) vec4f {
+    let w = max(rt_params.dims_frame_bounces.x, 1u);
+    let h = max(rt_params.dims_frame_bounces.y, 1u);
+    let px = clamp(u32(floor(in.uv.x * f32(w))), 0u, w - 1u);
+    let py = clamp(u32(floor(in.uv.y * f32(h))), 0u, h - 1u);
+    let idx = (py * w) + px;
+    if ((idx >= arrayLength(&rt_surfaces)) || (idx >= arrayLength(&rt_denoised))) {
+        discard;
+    }
+    let surf = rt_surfaces[idx];
+    if ((surf.flags_meta.x & RT_SURF_ACTIVE) == 0u) {
+        discard;
+    }
+    let den = rt_denoised[idx];
+    let fresnel = clamp(den.w, 0.0, 1.0);
+    // Physical water/glass composite alpha: fully replaces water/thick-glass pixels with traced
+    // Fresnel reflection + refracted underwater/background radiance (smooth blend on thin glass).
+    let is_thin = (surf.flags_meta.x & RT_SURF_THIN_GLASS) != 0u;
+    let alpha = select(clamp(0.85 + (0.15 * fresnel), 0.0, 1.0), clamp(0.45 + (0.55 * fresnel), 0.0, 1.0), is_thin);
+    return vec4f(max(den.rgb, vec3f(0.0)), alpha);
+}
+"#
+    join_text([RT_TRANSLUCENCY_COMMON_WGSL, body])
+}
+
 /// Returns the complete WGSL source for Pass 2 (`rt_translucency_denoise`).
 pub fn rt_translucency_denoise_wgsl() -> str {
     join_text([RT_TRANSLUCENCY_COMMON_WGSL, RT_TRANSLUCENCY_DENOISE_BODY_WGSL])
@@ -1666,13 +1904,25 @@ pub struct RtTranslucencyStage {
     pub bvh_base_row: u32
     pub bvh_tree_rows: u32
     pub rc_owned: bool
+    pub bindless_slots: u32
     pub trace_module: pe_gpu_abi.ShaderModule
     pub denoise_module: pe_gpu_abi.ShaderModule
+    pub extract_module: pe_gpu_abi.ShaderModule
+    pub composite_module: pe_gpu_abi.ShaderModule
+    pub trace_bgl: pe_gpu_abi.BindGroupLayout
+    pub bindless_bgl: Option<pe_gpu_abi.BindGroupLayout>
+    pub bindless_bg: Option<pe_gpu_abi.BindGroup>
+    pub trace_pl: pe_gpu_abi.PipelineLayout
     pub trace_pipe: pe_gpu_abi.ComputePipeline
     pub denoise_pipe: pe_gpu_abi.ComputePipeline
+    pub extract_pipe: pe_gpu_abi.ComputePipeline
+    pub composite_bgl: pe_gpu_abi.BindGroupLayout
+    pub composite_pl: pe_gpu_abi.PipelineLayout
+    pub composite_pipe: pe_gpu_abi.RenderPipeline
     pub params_buf: pe_gpu_abi.Buffer
     pub camera_buf: pe_gpu_abi.Buffer
     pub reproj_buf: pe_gpu_abi.Buffer
+    pub extract_cfg_buf: pe_gpu_abi.Buffer
     pub surfaces_buf: pe_gpu_abi.Buffer
     pub nodes_buf: pe_gpu_abi.Buffer
     pub rc_buf: pe_gpu_abi.Buffer
@@ -1681,39 +1931,115 @@ pub struct RtTranslucencyStage {
     pub history_a_buf: pe_gpu_abi.Buffer
     pub history_b_buf: pe_gpu_abi.Buffer
     pub denoised_buf: pe_gpu_abi.Buffer
+    dummy_gbuf_img: pe_gpu_abi.Image
+    dummy_gbuf_view: pe_gpu_abi.ImageView
     trace_bg: pe_gpu_abi.BindGroup
     denoise_bg_a: pe_gpu_abi.BindGroup
     denoise_bg_b: pe_gpu_abi.BindGroup
+    composite_bg: pe_gpu_abi.BindGroup
+    extract_bg: Option<pe_gpu_abi.BindGroup>
+    extract_key: [u32; 3]
 }
 
-/// Creates a unified 2-pass Ray-Traced Water & Translucency compute stage (`rt_water_translucency_trace`
-/// + `rt_translucency_denoise`), optionally sharing an external GI-1.0 `RadianceCache` buffer.
+/// Creates a unified Ray-Traced Water & Translucency stage (GPU surface extraction +
+/// `rt_water_translucency_trace` + `rt_translucency_denoise` + HDR `encode_composite`),
+/// optionally sharing an external GI-1.0 `RadianceCache` buffer.
 pub fn RtTranslucencyStage.new(
     mut k: Keeper,
     cfg: RtTranslucencyConfig,
     max_bvh_rows: u64,
     shared_rc: Option<pe_gpu_abi.Buffer>,
 ) -> RtTranslucencyStage fails { KeepError, pe_gpu_abi.AbiError } {
+    RtTranslucencyStage.new_with_bindless(mut k, cfg, max_bvh_rows, shared_rc, 0u32)?
+}
+
+/// Creates `RtTranslucencyStage` with optional hardware `binding_array` bindless textures
+/// (guarded by `k.dev.has_bindless_textures()` with automatic portable fallback).
+pub fn RtTranslucencyStage.new_with_bindless(
+    mut k: Keeper,
+    cfg: RtTranslucencyConfig,
+    max_bvh_rows: u64,
+    shared_rc: Option<pe_gpu_abi.Buffer>,
+    requested_bindless_slots: u32,
+) -> RtTranslucencyStage fails { KeepError, pe_gpu_abi.AbiError } {
     let w = std.num.max(cfg.width, 1u32)
     let h = std.num.max(cfg.height, 1u32)
     let px_count = w.to_u64() * h.to_u64()
     let bvh_cap = std.num.max(max_bvh_rows, 16u64)
+    let bindless_slots: u32 = if requested_bindless_slots > 0u32 && k.dev.has_bindless_textures() {
+        let cap_hw = if k.dev.max_bindless_textures > 0u32 { k.dev.max_bindless_textures } else { 16u32 }
+        std.num.min(requested_bindless_slots, cap_hw)
+    } else {
+        0u32
+    }
 
-    let trace_module = k.dev.create_shader_module("rt_translucency_trace", rt_translucency_trace_wgsl())?
+    let trace_module = k.dev.create_shader_module("rt_translucency_trace", rt_translucency_trace_wgsl_bindless(bindless_slots))?
     let denoise_module = k.dev.create_shader_module("rt_translucency_denoise", rt_translucency_denoise_wgsl())?
-    let trace_pipe = k.dev.create_compute_pipeline(0u32, trace_module, "rt_water_translucency_trace", false)?
+    let extract_module = k.dev.create_shader_module("rt_translucency_extract", rt_translucency_extract_wgsl())?
+    let composite_module = k.dev.create_shader_module("rt_translucency_composite", rt_translucency_composite_wgsl())?
+
+    let trace_bgl = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let bindless_bgl: Option<pe_gpu_abi.BindGroupLayout> = if bindless_slots > 0u32 {
+        .Some(k.dev.create_layout([
+            pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, bindless_slots),
+            pe_gpu_abi.Slot.sampler(bindless_slots, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLER_FILTERING),
+        ])?)
+    } else {
+        .None
+    }
+    let trace_pl = match bindless_bgl {
+        .Some(bbgl) => k.dev.create_pipeline_layout([trace_bgl, bbgl])?
+        .None => k.dev.create_pipeline_layout([trace_bgl])?
+    }
+
+    let trace_pipe = k.dev.create_compute_pipeline(trace_pl.id, trace_module, "rt_water_translucency_trace", false)?
     let denoise_pipe = k.dev.create_compute_pipeline(0u32, denoise_module, "rt_translucency_denoise", false)?
+    let extract_pipe = k.dev.create_compute_pipeline(0u32, extract_module, "rt_translucency_extract_surfaces", false)?
+
+    let composite_bgl = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let composite_pl = k.dev.create_pipeline_layout([composite_bgl])?
+    let comp_blend = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+    }
+    let composite_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "rt_translucency_composite"
+        layout: composite_pl.id
+        vertex: composite_module
+        vertex_entry: "rt_translucency_composite_vs"
+        fragment: .Some(composite_module)
+        fragment_entry: "rt_translucency_composite_fs"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(comp_blend) }]
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
 
     let params_buf = k.buffer(.Rest, "rt_transl_params", std.GpuLayout.gpu_size<RtTranslucencyParamsGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
     let camera_buf = k.buffer(.Rest, "rt_transl_camera", std.GpuLayout.gpu_size<RtTranslucencyCameraGpu>(), gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
     let reproj_buf = k.buffer(.Rest, "rt_transl_reproj", std.GpuLayout.gpu_size<RtTranslucencyReprojGpu>(), gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
-    let surfaces_buf = k.buffer(.Rest, "rt_transl_surfaces", px_count * std.GpuLayout.gpu_size<RtTranslucencySurfaceGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let extract_cfg_buf = k.buffer(.Rest, "rt_transl_extract_cfg", std.GpuLayout.gpu_size<RtSurfaceExtractConfigGpu>(), gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let surfaces_buf = k.buffer(.Rest, "rt_transl_surfaces", px_count * std.GpuLayout.gpu_size<RtTranslucencySurfaceGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
     let nodes_buf = k.buffer(.Geometry, "rt_transl_bvh_rows", bvh_cap * art.RAY_ROW_BYTES, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
     let hits_buf = k.buffer(.Rest, "rt_transl_hits", px_count * std.GpuLayout.gpu_size<RtTranslucencyHitGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
     let raw_radiance_buf = k.buffer(.Rest, "rt_transl_raw_rad", px_count * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
     let history_a_buf = k.buffer(.Rest, "rt_transl_hist_a", px_count * std.GpuLayout.gpu_size<RtTranslucencyHistoryGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
     let history_b_buf = k.buffer(.Rest, "rt_transl_hist_b", px_count * std.GpuLayout.gpu_size<RtTranslucencyHistoryGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
     let denoised_buf = k.buffer(.Rest, "rt_transl_denoised", px_count * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let (dummy_gbuf_img, dummy_gbuf_view) = k.seen(.Rest, "rt_transl_dummy_gbuf", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_2D)?
 
     let (rc_buf, rc_owned) = match shared_rc {
         .Some(buf) => (buf, false)
@@ -1725,7 +2051,7 @@ pub fn RtTranslucencyStage.new(
     }
 
     let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
-    let trace_bg = k.dev.create_bind_group(trace_pipe.id, cs, 0u32, [
+    let trace_bg = k.dev.create_bind_group(trace_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         whole(0u32, params_buf),
         whole(1u32, camera_buf),
         whole(2u32, surfaces_buf),
@@ -1754,6 +2080,11 @@ pub fn RtTranslucencyStage.new(
         whole(6u32, history_b_buf),
         whole(7u32, denoised_buf),
     ])?
+    let composite_bg = k.dev.create_bind_group(composite_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, params_buf),
+        whole(1u32, surfaces_buf),
+        whole(2u32, denoised_buf),
+    ])?
 
     let norm_cfg = cfg
     norm_cfg.width = w
@@ -1769,25 +2100,82 @@ pub fn RtTranslucencyStage.new(
         bvh_base_row: 0u32
         bvh_tree_rows: 0u32
         rc_owned
-        trace_module
-        denoise_module
-        trace_pipe
-        denoise_pipe
-        params_buf
-        camera_buf
-        reproj_buf
-        surfaces_buf
-        nodes_buf
-        rc_buf
-        hits_buf
-        raw_radiance_buf
-        history_a_buf
-        history_b_buf
-        denoised_buf
-        trace_bg
-        denoise_bg_a
-        denoise_bg_b
+        bindless_slots
+        trace_module, denoise_module, extract_module, composite_module
+        trace_bgl, bindless_bgl, bindless_bg: .None, trace_pl
+        trace_pipe, denoise_pipe, extract_pipe
+        composite_bgl, composite_pl, composite_pipe
+        params_buf, camera_buf, reproj_buf, extract_cfg_buf
+        surfaces_buf, nodes_buf, rc_buf, hits_buf, raw_radiance_buf
+        history_a_buf, history_b_buf, denoised_buf
+        dummy_gbuf_img, dummy_gbuf_view
+        trace_bg, denoise_bg_a, denoise_bg_b, composite_bg
+        extract_bg: .None
+        extract_key: [0u32, 0u32, 0u32]
     }
+}
+
+/// Binds a live hardware `binding_array` of sampled material textures (`> 16` textures) onto
+/// `RtTranslucencyStage` when created with `bindless_slots > 0`.
+pub fn RtTranslucencyStage.set_bindless_textures(
+    mut s: RtTranslucencyStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    texture_views: [u32],
+    sampler_id: u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if s.bindless_slots == 0u32 || texture_views.is_empty() { return false }
+    let .Some(bbgl) = s.bindless_bgl else { return false }
+    let n = s.bindless_slots.to_u64()
+    let padded = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        padded.push(if i < texture_views.len() { texture_views[i] } else { texture_views[0u64] })
+    }
+    if s.bindless_bg is .Some(old_bg) { let _ = d.retire_resource(old_bg.lease) }
+    let bg = d.create_bindless_group(pe_gpu_abi.BindlessTableDesc {
+        layout_id: bbgl.id
+        owner_kind: pe_gpu_abi.BG_LAYOUT_EXPLICIT
+        group_index: 1u32
+        base_binding: 0u32
+        array_count: s.bindless_slots
+        sampler_binding: s.bindless_slots
+        sampler_id
+    }, padded.view_of())?
+    s.bindless_bg = .Some(bg)
+    true
+}
+
+/// Uploads live `TracedScene` BVH rows (`scene.mesh.rows` + `scene.mesh.tree`), automatically
+/// growing `nodes_buf` and rebinding `trace_bg` cleanly when the live scene exceeds prior capacity.
+pub fn RtTranslucencyStage.upload_traced_scene(
+    mut s: RtTranslucencyStage,
+    mut k: Keeper,
+    scene: view TracedScene,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    let total = scene.mesh.rows.len()
+    if total == 0u64 || scene.mesh.tree == 0u32 {
+        s.bvh_base_row = 0u32
+        s.bvh_tree_rows = 0u32
+        return
+    }
+    if total > s.max_bvh_rows {
+        let next_cap = std.num.max(total, s.max_bvh_rows * 2u64)
+        let next_buf = k.buffer(.Geometry, "rt_transl_bvh_rows", next_cap * art.RAY_ROW_BYTES, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        let next_bg = k.dev.create_bind_group(s.trace_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            whole(0u32, s.params_buf),
+            whole(1u32, s.camera_buf),
+            whole(2u32, s.surfaces_buf),
+            whole(3u32, next_buf),
+            whole(4u32, s.rc_buf),
+            whole(5u32, s.hits_buf),
+            whole(6u32, s.raw_radiance_buf),
+        ])?
+        k.let_go([s.trace_bg.lease])
+        k.release_buffer(.Geometry, s.nodes_buf)
+        s.nodes_buf = next_buf
+        s.trace_bg = next_bg
+        s.max_bvh_rows = next_cap
+    }
+    s.upload_scene_rows(mut k.dev, scene.mesh.rows.view_of(), 0u32, scene.mesh.tree)?
 }
 
 /// Uploads `TraceMesh` rows (48-byte `art.RayRow` + optional `RichHitRow` leaves) to `nodes_buf`.
@@ -1820,6 +2208,51 @@ pub fn RtTranslucencyStage.upload_surfaces(
     }
 }
 
+/// Encodes GPU surface extraction directly from live Reverse-Z `depth_view` + optional `vis_gbuf0`/`vis_gbuf1`
+/// into `s.surfaces_buf` (replacing synthetic CPU surface fixtures on live frames!).
+pub fn RtTranslucencyStage.encode_extract_surfaces(
+    mut s: RtTranslucencyStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    gbuf0_opt: Option<pe_gpu_abi.ImageView>,
+    gbuf1_opt: Option<pe_gpu_abi.ImageView>,
+    cam: RtTranslucencyCameraGpu,
+    extract_cfg: RtSurfaceExtractConfigGpu,
+) fails { pe_gpu_abi.AbiError } {
+    let g0 = gbuf0_opt ?? s.dummy_gbuf_view
+    let g1 = gbuf1_opt ?? s.dummy_gbuf_view
+    let key: [u32; 3] = [depth_view.id, g0.id, g1.id]
+    if s.extract_bg is .None || s.extract_key != key {
+        if s.extract_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        let bg = k.dev.create_bind_group(s.extract_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, s.extract_cfg_buf),
+            whole(1u32, s.camera_buf),
+            view(2u32, depth_view),
+            view(3u32, g0),
+            view(4u32, g1),
+            whole(5u32, s.surfaces_buf),
+        ])?
+        s.extract_bg = .Some(bg)
+        s.extract_key = key
+    }
+    let cfg_bytes = std.pod.to_bytes<RtSurfaceExtractConfigGpu>(extract_cfg)
+    let cam_bytes = std.pod.to_bytes<RtTranslucencyCameraGpu>(cam)
+    k.dev.queue_write_buffer(s.extract_cfg_buf, 0u32, cfg_bytes.view_of())?
+    k.dev.queue_write_buffer(s.camera_buf, 0u32, cam_bytes.view_of())?
+
+    if s.extract_bg is .Some(ebg) {
+        let gx = (s.width + 7u32) / 8u32
+        let gy = (s.height + 7u32) / 8u32
+        let no_dyn: [u32; 0] = []
+        enc.begin_compute_pass("rt_translucency_extract_surfaces")
+        enc.set_compute_pipeline(s.extract_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ebg, no_dyn)
+        enc.dispatch_workgroups(gx, gy, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
 /// Encodes BOTH Pass 1 (`rt_water_translucency_trace`) and Pass 2 (`rt_translucency_denoise`)
 /// into `enc`, advancing the frame index and ping-pong temporal history slot cleanly.
 pub fn RtTranslucencyStage.record_frame(
@@ -1831,6 +2264,7 @@ pub fn RtTranslucencyStage.record_frame(
     temporal_reset: bool,
     atrous_step: u32 = 1u32,
 ) fails { pe_gpu_abi.AbiError } {
+    if s.bindless_slots > 0u32 && s.bindless_bg is .None { return }
     let params = RtTranslucencyParamsGpu.from_config(
         s.config, s.frame_index, s.bvh_base_row, s.bvh_tree_rows,
         temporal_reset || (s.frame_index == 0u32), atrous_step,
@@ -1849,6 +2283,9 @@ pub fn RtTranslucencyStage.record_frame(
     enc.begin_compute_pass("rt_water_translucency_trace")
     enc.set_compute_pipeline(s.trace_pipe)
     enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.trace_bg, no_dyn)
+    if s.bindless_bg is .Some(bbg) {
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, bbg, no_dyn)
+    }
     enc.dispatch_workgroups(gx, gy, 1u32)
     enc.end_compute_pass()
 
@@ -1863,6 +2300,26 @@ pub fn RtTranslucencyStage.record_frame(
     s.ping_slot = (s.ping_slot + 1u32) & 1u32
 }
 
+/// Blends `s.denoised_buf` cleanly onto `color_view` (`canvas.color` / `canvas.composed`,
+/// `FMT_RGBA16FLOAT`, `LOAD_KEEP`), discarding non-translucent opaque/sky pixels.
+pub fn RtTranslucencyStage.encode_composite(
+    s: view RtTranslucencyStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view: pe_gpu_abi.ImageView,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_wide_pass(
+        "rt_translucency_composite",
+        [pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_KEEP }],
+        .None,
+        pe_gpu_abi.PassExtra {},
+    )
+    enc.set_render_pipeline(s.composite_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, s.composite_bg, no_dyn)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
 /// Active history buffer most recently written by Pass 2 (`rt_translucency_denoise`).
 pub fn RtTranslucencyStage.latest_history_buf(s: RtTranslucencyStage) -> pe_gpu_abi.Buffer {
     if (s.ping_slot & 1u32) == 1u32 { s.history_a_buf } else { s.history_b_buf }
@@ -1870,9 +2327,10 @@ pub fn RtTranslucencyStage.latest_history_buf(s: RtTranslucencyStage) -> pe_gpu_
 
 /// Total GPU memory footprint (bytes) owned by this stage.
 pub fn RtTranslucencyStage.bytes(s: RtTranslucencyStage) -> u64 {
-    let base = s.params_buf.size + s.camera_buf.size + s.reproj_buf.size
+    let base = s.params_buf.size + s.camera_buf.size + s.reproj_buf.size + s.extract_cfg_buf.size
         + s.surfaces_buf.size + s.nodes_buf.size + s.hits_buf.size
         + s.raw_radiance_buf.size + s.history_a_buf.size + s.history_b_buf.size + s.denoised_buf.size
+        + 16u64 // 1x1 FMT_RGBA32UINT dummy_gbuf_img
     if s.rc_owned { base + s.rc_buf.size } else { base }
 }
 
@@ -1881,6 +2339,7 @@ pub fn RtTranslucencyStage.leave(s: RtTranslucencyStage, mut k: Keeper) {
     k.release_buffer(.Rest, s.params_buf)
     k.release_buffer(.Rest, s.camera_buf)
     k.release_buffer(.Rest, s.reproj_buf)
+    k.release_buffer(.Rest, s.extract_cfg_buf)
     k.release_buffer(.Rest, s.surfaces_buf)
     k.release_buffer(.Geometry, s.nodes_buf)
     k.release_buffer(.Rest, s.hits_buf)
@@ -1889,11 +2348,18 @@ pub fn RtTranslucencyStage.leave(s: RtTranslucencyStage, mut k: Keeper) {
     k.release_buffer(.Rest, s.history_b_buf)
     k.release_buffer(.Rest, s.denoised_buf)
     if s.rc_owned { k.release_buffer(.Rest, s.rc_buf) }
-    k.let_go([
-        s.trace_bg.lease, s.denoise_bg_a.lease, s.denoise_bg_b.lease,
-        s.trace_pipe.lease, s.denoise_pipe.lease,
-        s.trace_module.lease, s.denoise_module.lease,
-    ])
+    k.release(.Rest, s.dummy_gbuf_img)
+    let leases: Vec<gpu.ResourceId> = [
+        s.dummy_gbuf_view.lease,
+        s.trace_bg.lease, s.denoise_bg_a.lease, s.denoise_bg_b.lease, s.composite_bg.lease,
+        s.trace_pipe.lease, s.denoise_pipe.lease, s.extract_pipe.lease, s.composite_pipe.lease,
+        s.trace_pl.lease, s.trace_bgl.lease, s.composite_pl.lease, s.composite_bgl.lease,
+        s.trace_module.lease, s.denoise_module.lease, s.extract_module.lease, s.composite_module.lease,
+    ]
+    if s.bindless_bg is .Some(bbg) { leases.push(bbg.lease) }
+    if s.bindless_bgl is .Some(bbgl) { leases.push(bbgl.lease) }
+    if s.extract_bg is .Some(ebg) { leases.push(ebg.lease) }
+    k.let_go(leases.view_of())
 }
 
 // ---------------------------------------------------------------------------

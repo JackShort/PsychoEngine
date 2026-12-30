@@ -51,7 +51,7 @@ fn air_sun_shadow(p:vec3f)->f32{
     return 1.;
 }
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
-    if f.counts.z==0u{return vec3f(0.);}
+    if f.counts.z==0u||(f.shading.x&(1u<<28u))!=0u{return vec3f(0.);}
     let list=lamp_list(p);
     var light=vec3f(0.);
     for(var i=0u;i<list.count;i++){
@@ -341,4 +341,85 @@ fn restir_di_air_reservoir(light_id:u32,weight_w:f32,p:vec3f,ray:vec3f,sigma:f32
     let phase=medium_phase(dot(ray,wi),phase_g);
     let vis=local_visibility(light_id,lamp,p,vec3f(0.));
     return min(power,vec3f(50.))*(vis*phase*exp(-sigma*dist_v)*weight_w);
+}
+// W12-WIRE-1 MegaLights Froxel Volumetric Integration: reads `MegaLightsLiveStage.froxel_scatter_buf()`
+// alongside `medium_prev` (`air.grid.scatter[turn]`), trilinearly maps MegaLights' [fx, fy, fz] froxel
+// in-scattering into `air.grid.seen`, and integrates front-to-back radiance + transmittance.
+// Uses `@group(1) @binding(1..3)` so existing `inject_medium` (`@binding(0)`) & `integrate_medium`
+// keep 100% identical auto-layouts.
+@group(1) @binding(1) var<storage,read> mega_froxel_scatter:array<vec4f>;
+@group(1) @binding(2) var<uniform> mega_froxel_dims:vec4u;
+@group(1) @binding(3) var<uniform> mega_froxel_params:vec4f;
+fn mega_sample_froxel(uv:vec2f,dist:f32)->vec3f{
+    let fx=mega_froxel_dims.x;
+    let fy=mega_froxel_dims.y;
+    let fz=mega_froxel_dims.z;
+    if fx==0u||fy==0u||fz==0u{return vec3f(0.);}
+    let near_m=max(mega_froxel_params.x,.05);
+    let far_m=max(mega_froxel_params.y,near_m+1.);
+    if dist<near_m||dist>far_m{return vec3f(0.);}
+    let tz=clamp(log2(max(dist,near_m)/near_m)/max(log2(far_m/near_m),1e-4),0.,1.);
+    let cx=clamp(uv.x*f32(fx)-.5,0.,f32(fx-1u));
+    let cy=clamp(uv.y*f32(fy)-.5,0.,f32(fy-1u));
+    let cz=clamp(tz*f32(fz)-.5,0.,f32(fz-1u));
+    let x0=u32(floor(cx));let x1=min(x0+1u,fx-1u);let wx=cx-f32(x0);
+    let y0=u32(floor(cy));let y1=min(y0+1u,fy-1u);let wy=cy-f32(y0);
+    let z0=u32(floor(cz));let z1=min(z0+1u,fz-1u);let wz=cz-f32(z0);
+    let stride_z=fx*fy;
+    let s000=mega_froxel_scatter[z0*stride_z+y0*fx+x0].rgb;
+    let s100=mega_froxel_scatter[z0*stride_z+y0*fx+x1].rgb;
+    let s010=mega_froxel_scatter[z0*stride_z+y1*fx+x0].rgb;
+    let s110=mega_froxel_scatter[z0*stride_z+y1*fx+x1].rgb;
+    let s001=mega_froxel_scatter[z1*stride_z+y0*fx+x0].rgb;
+    let s101=mega_froxel_scatter[z1*stride_z+y0*fx+x1].rgb;
+    let s011=mega_froxel_scatter[z1*stride_z+y1*fx+x0].rgb;
+    let s111=mega_froxel_scatter[z1*stride_z+y1*fx+x1].rgb;
+    let c00=mix(s000,s100,wx);let c10=mix(s010,s110,wx);
+    let c01=mix(s001,s101,wx);let c11=mix(s011,s111,wx);
+    let c0=mix(c00,c10,wy);let c1=mix(c01,c11,wy);
+    return max(mix(c0,c1,wz),vec3f(0.));
+}
+@compute @workgroup_size(8,8)
+fn integrate_medium_megalights(@builtin(global_invocation_id) id:vec3u){
+    let size=textureDimensions(medium_grid);
+    if any(id.xy>=size.xy){return;}
+    let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
+    let start=1.+f.air_reach.x;
+    let step=log2((1.+air_extent())/start)/f32(size.z-1u);
+    var throughput=1.;
+    var radiance=vec3f(0.);
+    var lo=f.air_reach.x;
+    var first=0.;
+    if clip_directed(){
+        first=near_along(normalize(camera_ray(uv)));
+    }
+    let has_base=mega_froxel_dims.w!=0u;
+    let fog_sigma=max(mega_froxel_params.z,0.);
+    let mega_gain=max(mega_froxel_params.w,0.);
+    textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
+    for(var z=1u;z<size.z;z++){
+        let hi=start*exp2(f32(z)*step)-1.;
+        let stride=max(0.,hi-max(lo,first));
+        let mid_d=.5*(max(lo,first)+hi);
+        lo=hi;
+        let base_cell=select(vec4f(0.),textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0),has_base);
+        let unseen=has_base&&(base_cell.a<0.);
+        var sigma=select(max(0.,base_cell.a),0.,unseen);
+        var scatter=select(max(vec3f(0.),base_cell.rgb),vec3f(0.),unseen);
+        if !unseen&&mega_gain>0.{
+            let ml=mega_sample_froxel(uv,mid_d);
+            let eff_sigma=max(sigma,fog_sigma);
+            scatter+=ml*(eff_sigma*mega_gain);
+            sigma=eff_sigma;
+        }
+        if sigma>1e-5&&throughput>.001{
+            let trans=exp(-stride*sigma);
+            radiance+=throughput*(1.-trans)*scatter/sigma;
+            throughput*=trans;
+        }else if throughput>.001{
+            radiance+=throughput*scatter*stride;
+        }
+        textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
+        if unseen{break;}
+    }
 }

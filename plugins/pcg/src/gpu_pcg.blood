@@ -1052,6 +1052,181 @@ pub fn GpuPcgDevicePipeline.encode_indirect_draw(
     enc.draw_indexed_indirect(pipe.indirect_buf, 0u32)
 }
 
+/// Retires every GPU buffer, bind group, layout, shader module, and compute pipeline owned
+/// by `GpuPcgDevicePipeline` so teardown or replanning leaks 0 GPU leases.
+pub fn GpuPcgDevicePipeline.retire_all(pipe: GpuPcgDevicePipeline, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(pipe.bind_group.lease)
+    let _ = d.retire_resource(pipe.scatter_pipe.lease)
+    let _ = d.retire_resource(pipe.prefix_pipe.lease)
+    let _ = d.retire_resource(pipe.compact_pipe.lease)
+    let _ = d.retire_resource(pipe.shader.lease)
+    let _ = d.retire_resource(pipe.pipe_layout.lease)
+    let _ = d.retire_resource(pipe.bgl.lease)
+    let _ = d.retire_resource(pipe.config_buf.lease)
+    let _ = d.retire_resource(pipe.field_buf.lease)
+    let _ = d.retire_resource(pipe.hf_buf.lease)
+    let _ = d.retire_resource(pipe.mask_buf.lease)
+    let _ = d.retire_resource(pipe.excl_buf.lease)
+    let _ = d.retire_resource(pipe.staging_buf.lease)
+    let _ = d.retire_resource(pipe.prefix_buf.lease)
+    let _ = d.retire_resource(pipe.indirect_buf.lease)
+    let _ = d.retire_resource(pipe.instances_buf.lease)
+}
+
+/// Queued GPU compute PCG scatter dispatch request consumed by `PcgScatterPresentation`
+/// inside `DesktopEffects` and `WebEffects`.
+pub struct PcgScatterRequest {
+    pub id: str
+    pub plan: GpuPcgPlan
+}
+
+/// Lazy, zero-allocation-when-idle GPU compute PCG scatter host mounted in `DesktopEffects`
+/// and `WebEffects`. Allocates 0 GPU resources until a scatter request is queued, then
+/// dispatches `WGSL_PCG_SCATTER` (`cs_scatter_eval` -> `cs_prefix_blocks` -> `cs_compact_emit`)
+/// during `.PreCompute`.
+pub struct PcgScatterPresentation {
+    queued: Vec<PcgScatterRequest> = []
+    active_plan: Option<GpuPcgPlan> = .None
+    active_id: str = ""
+    pipeline: Option<GpuPcgDevicePipeline> = .None
+    device_gen: u64 = 0u64
+    pub active: bool = false
+    pub dispatched_count: u64 = 0u64
+    fault: Option<str> = .None
+}
+
+/// Queues a compiled `GpuPcgPlan` for GPU compute dispatch on the next `.PreCompute` stage.
+pub fn PcgScatterPresentation.queue_plan(mut p: PcgScatterPresentation, id: str, move plan: GpuPcgPlan) {
+    p.queued.push(PcgScatterRequest { id: id.clone(), plan: move plan })
+}
+
+/// Compiles a `GpuPcgGraph` with optional heightfield, density mask, and exclusions, and queues
+/// the resulting `GpuPcgPlan` for GPU compute dispatch on the next `.PreCompute` stage.
+pub fn PcgScatterPresentation.queue_graph(
+    mut p: PcgScatterPresentation,
+    id: str,
+    graph: GpuPcgGraph,
+    heightfield: Option<GpuPcgFieldGrid> = .None,
+    density_mask: Option<GpuPcgFieldGrid> = .None,
+    exclusions: [[f32; 4]] = [],
+) -> Result<(), str> {
+    let plan = graph.compile(heightfield, density_mask, exclusions) catch {
+        e => return .Err("compile pcg scatter '${id}': ${e.message}")
+    }
+    p.queue_plan(id, move plan)
+    .Ok(())
+}
+
+/// Whether at least one PCG GPU scatter request is queued and awaiting preparation.
+pub fn PcgScatterPresentation.has_pending(p: PcgScatterPresentation) -> bool {
+    !p.queued.is_empty()
+}
+
+/// Whether GPU pipeline/buffer resources are currently allocated.
+pub fn PcgScatterPresentation.has_gpu(p: PcgScatterPresentation) -> bool {
+    p.pipeline is .Some(_)
+}
+
+/// Allocates/uploads `GpuPcgDevicePipeline` ONLY when a scatter request is queued.
+/// Performs zero GPU allocations when idle.
+pub fn PcgScatterPresentation.prepare(
+    mut p: PcgScatterPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+) -> Result<(), str> {
+    p.fault = .None
+    if p.queued.is_empty() {
+        return .Ok(())
+    }
+    let taken_q = std.mem.replace(mut p.queued, Vec.new<PcgScatterRequest>())
+    let req_opt: Option<PcgScatterRequest> = .None
+    let rest = Vec.with_capacity<PcgScatterRequest>(if taken_q.len() > 1u64 { taken_q.len() - 1u64 } else { 0u64 })
+    let idx: u64 = 0u64
+    for item in move taken_q {
+        if idx == 0u64 {
+            req_opt = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+        idx += 1u64
+    }
+    p.queued = move rest
+    let .Some(req) = move req_opt else { return .Ok(()) }
+
+    if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(old_pipe) {
+        old_pipe.retire_all(mut d)
+    }
+    let pipe = GpuPcgDevicePipeline.create_for_plan(mut d, req.plan) catch {
+        why => {
+            p.fault = .Some("create pcg gpu scatter '${req.id}': ${why}")
+            return .Err("create pcg gpu scatter '${req.id}': ${why}")
+        }
+    }
+    p.pipeline = .Some(move pipe)
+    p.active_plan = .Some(move req.plan)
+    p.active_id = move req.id
+    p.device_gen = d.device_gen
+    p.active = true
+    .Ok(())
+}
+
+/// Dispatches `WGSL_PCG_SCATTER` (`cs_scatter_eval` -> `cs_prefix_blocks` -> `cs_compact_emit`)
+/// on `.PreCompute` whenever a queued PCG scatter request is active.
+pub fn PcgScatterPresentation.encode(
+    mut p: PcgScatterPresentation,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if stage != .PreCompute || !p.active || p.fault is .Some(_) { return }
+    if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(pipe) {
+        let live = move pipe
+        if std.mem.replace(mut p.active_plan, Option<GpuPcgPlan>.None) is .Some(plan) {
+            live.encode_compute(mut enc, plan)
+            p.dispatched_count += 1u64
+            p.active_plan = .Some(move plan)
+        }
+        p.pipeline = .Some(move live)
+    }
+    p.active = false
+}
+
+pub fn PcgScatterPresentation.instances_buffer(p: PcgScatterPresentation) -> Option<pe_gpu_abi.Buffer> {
+    match p.pipeline { .Some(pipe) => .Some(pipe.instances_buf), .None => .None }
+}
+
+pub fn PcgScatterPresentation.indirect_buffer(p: PcgScatterPresentation) -> Option<pe_gpu_abi.Buffer> {
+    match p.pipeline { .Some(pipe) => .Some(pipe.indirect_buf), .None => .None }
+}
+
+pub fn PcgScatterPresentation.active_plan_dispatch(p: PcgScatterPresentation) -> Option<GpuPcgDispatchDims> {
+    match p.active_plan { .Some(plan) => .Some(plan.dispatch), .None => .None }
+}
+
+pub fn PcgScatterPresentation.check(p: PcgScatterPresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Retires all GPU buffers, layouts, shader modules, and pipelines held by `PcgScatterPresentation`.
+pub fn PcgScatterPresentation.retire_all(mut p: PcgScatterPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(pipe) {
+        pipe.retire_all(mut d)
+    }
+    p.active_plan = .None
+    p.queued.clear()
+    p.active = false
+    p.active_id = ""
+}
+
+pub fn PcgScatterPresentation.report_json(p: PcgScatterPresentation) -> std.json.Value {
+    let o = JObj.new()
+    o.put("active", jbool(p.active))
+    o.put("allocated", jbool(p.pipeline is .Some(_)))
+    o.put("queued", ju64(p.queued.len()))
+    o.put("dispatchedCount", ju64(p.dispatched_count))
+    o.put("activeId", jstr(p.active_id))
+    o.build()
+}
+
 // ============================================================================
 // Bit-Exact CPU Reference Oracle (`evaluate_gpu_pcg_cpu` & SimPool Parallel)
 // Identical 32-bit PCG hash, f32 math & 3-pass workgroup scan as `pcg_scatter.wgsl`.

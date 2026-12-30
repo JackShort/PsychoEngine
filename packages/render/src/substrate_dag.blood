@@ -39,6 +39,11 @@ pub const SUBSTRATE_FEAT_MIX: u32            = 1u32 << 11u32
 pub const SUBSTRATE_FEAT_WEIGHT: u32         = 1u32 << 12u32
 pub const SUBSTRATE_FEAT_ADD: u32            = 1u32 << 13u32
 
+/// 1-based bindless texture slot encoding in `SubstrateSlabGpu.info.z` (`0` = no texture, `slot + 1`).
+pub const SUBSTRATE_NO_TEX: u32              = 0u32
+pub const SUBSTRATE_TEX_ALBEDO: u32          = 1u32
+pub const SUBSTRATE_TEX_ORM: u32             = 2u32
+
 priv const SUBSTRATE_PI: f32     = 3.14159265f32
 priv const SUBSTRATE_INV_PI: f32 = 0.31830989f32
 priv const SUBSTRATE_PRUNE_EPS: f32 = 1.0e-6f32
@@ -2245,6 +2250,212 @@ fn eval_substrate_dag(mat: SubstrateMaterial, inp: SubstrateEvalIn) -> Substrate
     return SubstrateEvalOut(rb[root], re[root], rr[root]);
 }
 """
+
+/// Attaches a 0-based hardware bindless texture index to `slab_idx` of a compiled Substrate material
+/// (stored 1-based in `slab.info.z` so `0` preserves exact untextured compatibility).
+pub fn CompiledSubstrateMaterial.with_bindless_tex(
+    mut c: CompiledSubstrateMaterial,
+    slab_idx: u32,
+    tex_slot: u32,
+    tex_flags: u32 = SUBSTRATE_TEX_ALBEDO,
+) -> CompiledSubstrateMaterial {
+    let si = slab_idx.to_u64()
+    if si < SUBSTRATE_MAX_SLABS.to_u64() {
+        let info = std.simd.u32x4.to_array(c.gpu.slabs[si].info)
+        c.gpu.slabs[si].info = u32x4(info[0u64], info[1u64], tex_slot + 1u32, tex_flags)
+    }
+    c
+}
+
+/// Tags a bindless texture slot directly onto an existing entry in `SubstrateMaterialTable`.
+pub fn SubstrateMaterialTable.set_bindless_tex(
+    mut tbl: SubstrateMaterialTable,
+    mat_slot: u32,
+    slab_idx: u32,
+    tex_slot: u32,
+    tex_flags: u32 = SUBSTRATE_TEX_ALBEDO,
+) -> bool {
+    let mi = mat_slot.to_u64()
+    let si = slab_idx.to_u64()
+    if mi >= tbl.materials.len() || si >= SUBSTRATE_MAX_SLABS.to_u64() { return false }
+    let info = std.simd.u32x4.to_array(tbl.materials[mi].slabs[si].info)
+    tbl.materials[mi].slabs[si].info = u32x4(info[0u64], info[1u64], tex_slot + 1u32, tex_flags)
+    true
+}
+
+/// Compiles a live engine `PieceMaterial` into a `CompiledSubstrateMaterial` DAG with automatic
+/// `SubstrateBinClass` classification and optional bindless texture slot binding.
+pub fn SubstrateCompiler.from_piece_material(
+    pm: PieceMaterial,
+    tex_slot_override: Option<u32> = .None,
+) -> CompiledSubstrateMaterial {
+    let base_col = pm.color ?? (match pm.surface { .Some(s) => s.average, .None => [0.75f32, 0.75f32, 0.75f32] })
+    let rough = pe_math.f32_clamp(pm.roughness ?? 0.55f32, 0.04f32, 1.0f32)
+    let metal = pe_math.f32_clamp(pm.metallic ?? 0.0f32, 0.0f32, 1.0f32)
+    let emit = pe_math.f32_max(pm.emission ?? 0.0f32, 0.0f32)
+    let tex_slot: Option<u32> = match tex_slot_override {
+        .Some(ts) => .Some(ts)
+        .None => match pm.surface { .Some(s) => .Some(s.slot), .None => .None }
+    }
+
+    let g = SubstrateGraph.new()
+    let sh = pm.shading ?? world.Shading.default()
+    let root_id: u32 = if emit > 0.01f32 && pm.shading is .None && metal == 0.0f32 && base_col[0u64] + base_col[1u64] + base_col[2u64] > 0.0f32 {
+        // Pure self-emissive material -> fast EmissiveOnly bin (zero BRDF ALU)
+        g.add_leaf(SlabParams.emissive([base_col[0u64] * emit, base_col[1u64] * emit, base_col[2u64] * emit]))
+    } else {
+        let base_id: u32 = match sh.family {
+            .Skin => g.add_leaf(SlabParams.subsurface(base_col, [0.008f32, 0.0028f32, 0.0012f32], 0.30f32, rough, 0.032f32))
+            .Foliage => g.add_leaf(SlabParams.subsurface(base_col, [0.005f32, 0.009f32, 0.002f32], 0.35f32, pe_math.f32_max(rough, 0.45f32), 0.04f32))
+            .Hair => g.add_leaf(SlabParams.hair(0.45f32, rough, 0.035f32, 0.25f32, 0.35f32, base_col))
+            .Eye => g.add_leaf(SlabParams.eye(base_col, [0.92f32, 0.90f32, 0.87f32], sh.ior, 0.04f32, sh.iris ?? world.SHADING_IRIS, sh.depth ?? world.SHADING_IRIS_DEPTH, 0.55f32))
+            .Glass => g.add_leaf(SlabParams.translucent(base_col, sh.ior, [0.12f32, 0.06f32, 0.04f32], rough, 0.05f32))
+            .Fabric => {
+                let s0 = g.add_leaf(SlabParams.standard(base_col, [0.04f32, 0.04f32, 0.04f32], pe_math.f32_max(rough, 0.45f32), 0.0f32, 0.0f32, true))
+                let f0 = g.add_leaf(SlabParams.fuzz(base_col, pe_math.f32_clamp(sh.roughness, 0.15f32, 1.0f32), sh.weight))
+                g.add_horizontal_mix(s0, f0, pe_math.f32_clamp(sh.weight * 0.45f32, 0.05f32, 0.75f32))
+            }
+            .Clearcoat => {
+                let bot = g.add_leaf(SlabParams.standard(base_col, [0.04f32, 0.04f32, 0.04f32], rough, 0.0f32, metal, true))
+                let top = g.add_leaf(SlabParams.clear_coat(sh.ior, pe_math.f32_clamp(sh.roughness, 0.04f32, 0.8f32), [1.0f32, 1.0f32, 1.0f32], sh.weight))
+                g.add_vertical_layer(top, bot, 0.002f32, [0.02f32, 0.02f32, 0.02f32])
+            }
+            .Standard => {
+                if sh.iridescence is .Some(ir) && ir.factor > 0.01f32 {
+                    g.add_leaf(SlabParams.thin_film(base_col, [0.04f32, 0.04f32, 0.04f32], ir.ior, ir.thickness_nm, rough, ir.factor, metal, 1.0f32))
+                } else {
+                    g.add_leaf(SlabParams.standard(base_col, [0.04f32, 0.04f32, 0.04f32], rough, 0.0f32, metal, true))
+                }
+            }
+        }
+        let cur = base_id
+        if sh.sheen is .Some(sn) && sn.weight > 0.01f32 && sh.family != .Fabric {
+            let fz = g.add_leaf(SlabParams.fuzz(sn.color, sn.roughness, sn.weight))
+            cur = g.add_horizontal_mix(cur, fz, pe_math.f32_clamp(sn.weight * 0.4f32, 0.05f32, 0.75f32))
+        }
+        if sh.coat is .Some(ct) && ct.weight > 0.01f32 && sh.family != .Clearcoat {
+            let cc = g.add_leaf(SlabParams.clear_coat(ct.ior, ct.roughness, ct.tint ?? [1.0f32, 1.0f32, 1.0f32], ct.weight))
+            cur = g.add_vertical_layer(cc, cur, 0.002f32, [0.02f32, 0.02f32, 0.02f32])
+        }
+        if emit > 0.01f32 {
+            let em = g.add_leaf(SlabParams.emissive([base_col[0u64] * emit, base_col[1u64] * emit, base_col[2u64] * emit]))
+            cur = g.add_sum(cur, em)
+        }
+        cur
+    }
+    g.set_root(root_id)
+    let compiled = match SubstrateCompiler.compile(g) {
+        .Ok(c) => c
+        .Err(_) => {
+            let fb = SubstrateGraph.new()
+            let _ = fb.add_leaf(SlabParams.standard(base_col, [0.04f32, 0.04f32, 0.04f32], rough, 0.0f32, metal, true))
+            match SubstrateCompiler.compile(fb) {
+                .Ok(fc) => fc
+                .Err(_) => CompiledSubstrateMaterial {
+                    gpu: SubstrateMaterialGpu.zero(), bin: .SimpleOpaque, inst_count: 0u32, slab_count: 0u32
+                    pruned_nodes: 0u32, max_depth: 0u32, feature_flags: 0u32, energy_clamped: false
+                }
+            }
+        }
+    }
+    match tex_slot {
+        .Some(ts) => compiled.with_bindless_tex(0u32, ts, SUBSTRATE_TEX_ALBEDO)
+        .None => compiled
+    }
+}
+
+/// Compiles a placed model `Look` into a `CompiledSubstrateMaterial`.
+pub fn SubstrateCompiler.from_look(look: Look) -> CompiledSubstrateMaterial {
+    let pm = PieceMaterial {
+        color: .Some([look.color.x, look.color.y, look.color.z])
+        roughness: .Some(look.roughness)
+        metallic: .Some(look.metallic)
+        opacity: .Some(look.opacity)
+        emission: if look.glow.max_element() > 1.0e-4f32 { .Some(look.glow.max_element()) } else { .None }
+        surface: if look.texture != NO_TEXTURE { .Some(SurfaceLook { slot: look.texture, average: [look.mean.x, look.mean.y, look.mean.z], cutoff: look.cutoff }) } else { .None }
+    }
+    SubstrateCompiler.from_piece_material(pm)
+}
+
+/// Compiles all live surface looks & named `KnownMaterial` entries from a `MaterialBook` into a
+/// GPU-uploadable `SubstrateMaterialTable` for Material-Binned Visibility Resolve.
+pub fn SubstrateCompiler.from_material_book(book: view MaterialBook, max_slots: u64 = 256u64) -> SubstrateMaterialTable {
+    let cap = std.num.max(max_slots, std.num.max(book.surfaces.len() + book.known.len(), 1u64))
+    let tbl = SubstrateMaterialTable.with_capacity(cap)
+    // Slot 0 default neutral matte fallback in case surface/known slots start > 0
+    let def_c = SubstrateCompiler.from_piece_material(PieceMaterial {})
+    let _ = tbl.set(0u32, def_c)
+    for i in 0u64..book.surfaces.len() {
+        let surf = book.surfaces[i]
+        let slot = surf.slot
+        if slot.to_u64() < cap {
+            let pm = PieceMaterial {
+                color: .Some(surf.average)
+                roughness: .Some(0.55f32)
+                metallic: .Some(0.0f32)
+                surface: .Some(surf)
+            }
+            let _ = tbl.set(slot, SubstrateCompiler.from_piece_material(pm, .Some(slot)))
+        }
+    }
+    for i in 0u64..book.known.len() {
+        let km = book.known[i]
+        let target_slot: u32 = match km.material.surface {
+            .Some(s) => s.slot
+            .None => if km.material.master > 0u32 { km.material.master } else { (i + 1u64).to_u32() }
+        }
+        if target_slot.to_u64() < cap {
+            let _ = tbl.set(target_slot, SubstrateCompiler.from_piece_material(km.material))
+        }
+    }
+    tbl
+}
+
+/// Compiles live `MaterialBook` + optional `SceneMaterials` custom master plans into a
+/// `SubstrateMaterialTable` ready for `MaterialBinnedVisResolve.encode_from_visibility`.
+pub fn SubstrateCompiler.from_scene_materials(
+    book: view MaterialBook,
+    wear: Option<view SceneMaterials>,
+    max_slots: u64 = 256u64,
+) -> SubstrateMaterialTable {
+    let tbl = SubstrateCompiler.from_material_book(book, max_slots)
+    if wear is .Some(sm) {
+        let cap = tbl.materials.len()
+        for i in 0u64..sm.programs.active.len() {
+            let act: view ActiveMaterial = sm.programs.active[i]
+            let slot = act.plan.number
+            if slot.to_u64() >= cap { continue }
+            let pm = PieceMaterial {
+                programmable: true
+                master: slot
+                blend: .Some(match act.plan.blend {
+                    .Opaque => PieceBlend.Opaque
+                    .Masked => PieceBlend.Masked
+                    .Translucent => PieceBlend.Translucent
+                })
+                roughness: .Some(0.45f32)
+                metallic: .Some(0.0f32)
+                shading: if act.plan.blend == .Translucent { .Some(world.Shading { family: .Glass }) } else { .None }
+            }
+            // Only populate master slots that weren't already populated with a richer MaterialBook entry
+            if slot >= tbl.active_count {
+                let _ = tbl.set(slot, SubstrateCompiler.from_piece_material(pm))
+            }
+        }
+    }
+    tbl
+}
+
+/// Compiles a slice of `Look` entries directly into slots `0..looks.len()` of a `SubstrateMaterialTable`.
+pub fn SubstrateCompiler.from_looks(looks: [Look], max_slots: u64 = 256u64) -> SubstrateMaterialTable {
+    let cap = std.num.max(max_slots, std.num.max(looks.len(), 1u64))
+    let tbl = SubstrateMaterialTable.with_capacity(cap)
+    for i in 0u64..looks.len() {
+        if i >= cap { break }
+        let _ = tbl.set(i.to_u32(), SubstrateCompiler.from_look(looks[i]))
+    }
+    tbl
+}
 
 /// Complete compute shader for standalone GPU batch verification of `SUBSTRATE_EVAL_WGSL`
 /// across arbitrary materials & surface samples (`substrate_eval_batch`).

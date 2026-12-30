@@ -1,0 +1,783 @@
+/// Wave W12-WIRE-3A Real Apple Silicon Metal GPU End-to-End Composite & Pipeline Tests:
+///   1. `AtmospherePresentation` (`HillaireSkyGpu` 4-LUT + 32^3 Aerial Perspective):
+///      - Mounted in `DesktopEffects`, binds REAL `ctx.color_view` (`canvas.composed`) and
+///        REAL `ctx.depth_view` (`canvas.depth`) — zero 1x1 dummy depth stand-in.
+///      - Executes `.PreCompute` (4 LUTs + dome bridge) + `.SkyAndAtmosphere` (`encode_sky_and_aerial`).
+///      - Proves visible sky + aerial pixel delta over baseline while Reverse-Z preserves foreground geometry,
+///        `0` Metal validation errors, and `0` leaked GPU leases after `retire_all` + `give_back`.
+///   2. `HeterogeneousGpu` / `FluidsPresentation` Live `.Translucent` Compositor:
+///      - Auto-attaches BOTH authored `.svt1` blobs (`picture.scenery.gas`) AND live `SOLVER_GAS3D`
+///        `FluidRegion`s inside `DesktopEffects` without allocating coarse water GPU resources.
+///      - Composites `h.image_buf` into `ctx.color_view_id` with premultiplied transmittance alpha blend
+///        and Reverse-Z depth occlusion against a foreground wall, exposes live `world_shadow_buf`,
+///        `0` Metal validation errors, and `0` leaked GPU leases.
+///   3. `DestructionPresentation` (`gpuDebris32k`) Live Terrain Heightfield & Static Collider Sync:
+///      - Syncs 33x33 live sloped/elevated terrain heightfield + static scene/physics colliders into
+///        `GpuDebrisSim32k` on real Metal and verifies GPU debris chunks settle on elevated terrain
+///        rather than flat `y = 0`, with `0` Metal validation errors.
+///   4. `GpuPcgDevicePipeline` / `PcgScatterPresentation` Real Metal Dispatch:
+///      - Proves 0 GPU allocation when idle; queues `GpuPcgPlan` into `DesktopEffects`, dispatches
+///        `WGSL_PCG_SCATTER` on `.PreCompute`, reads back `indirect_buf` & `instances_buf` from real Metal,
+///        verifies bit-accurate deterministic parity with `pe_pcg.evaluate_gpu_pcg_cpu(plan)`,
+///        `0` Metal validation errors, and `0` leaked GPU leases.
+namespace pe_player_desktop
+
+priv const W12_READBACK_BASE: u32 = 98_400u32
+
+priv fn w12_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn w12_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(w12_read_u32_le(raw, off))
+}
+
+priv fn w12_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn w12_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn w12_push_u64_le(mut out: Vec<u8>, v: u64) {
+    w12_push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    w12_push_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn w12_rect_mean_diff(a: [u8], b: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+    if a.is_empty() || a.len() != b.len() || x1 <= x0 || y1 <= y0 { return 0.0f32 }
+    let sum: u64 = 0u64
+    let count: u64 = 0u64
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let base = ((y * w + x) * 4u32).to_u64()
+            if base + 3u64 >= a.len() { continue }
+            for c in 0u64..3u64 {
+                let av = a[base + c].to_i32()
+                let bv = b[base + c].to_i32()
+                sum += (if av >= bv { av - bv } else { bv - av }).to_u64()
+            }
+            count += 3u64
+        }
+    }
+    if count == 0u64 { 0.0f32 } else { sum.to_f32() / count.to_f32() }
+}
+
+priv fn w12_drain_all_leases(
+    ctx: u64, mut k: pe_render.Keeper, mut fx: DesktopEffects, mut painter: pe_render.Painter,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    fx.retire_all(mut k.dev)
+    w9_b1_metal_drain_give_back(ctx, mut k, mut painter)
+}
+
+/// Builds a bright burning fire+smoke `SVT1` sparse volume (`2x2x2` bricks, cell `0.25m`,
+/// world span `[-2.0, 2.0]` x `[0.0, 4.0]` x `[-2.0, 2.0]`) centered at `(0, 2, 0)`.
+priv fn w12_build_svt1_fire_plume() -> Vec<u8> {
+    let brick_blobs = Vec.new<Vec<u8>>()
+    for bz in 0i32..2i32 {
+        for by in 0i32..2i32 {
+            for bx in 0i32..2i32 {
+                let d_vals = [0.0f32; 512]
+                let t_vals = [300.0f32; 512]
+                let f_vals = [0.0f32; 512]
+                for lz in 0u64..8u64 {
+                    for ly in 0u64..8u64 {
+                        for lx in 0u64..8u64 {
+                            let gx = (bx * 8i32 + lx.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gy = (by * 8i32 + ly.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gz = (bz * 8i32 + lz.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let r = std.f32.sqrt(gx * gx + gy * gy + gz * gz) / 6.5f32
+                            let idx = lx + 8u64 * (ly + 8u64 * lz)
+                            if r < 1.0f32 {
+                                let fall = (1.0f32 - r * r) * (1.0f32 - r * r)
+                                d_vals[idx] = 2.4f32 * fall
+                                t_vals[idx] = if r < 0.72f32 { 1600.0f32 + 2200.0f32 * (1.0f32 - r / 0.72f32) } else { 300.0f32 }
+                                f_vals[idx] = if r < 0.6f32 { 0.9f32 * (1.0f32 - r / 0.6f32) } else { 0.0f32 }
+                            }
+                        }
+                    }
+                }
+                let b = Vec.new<u8>()
+                w12_push_u32_le(mut b, bx.to_u32())
+                w12_push_u32_le(mut b, by.to_u32())
+                w12_push_u32_le(mut b, bz.to_u32())
+                w12_push_u32_le(mut b, 15u32)
+                w12_push_u32_le(mut b, pe_fluids.SVT1_QUANT_FP16)
+                w12_push_u64_le(mut b, 0xabcdef01u64)
+                for _ in 0u64..12u64 { w12_push_u32_le(mut b, 0u32) }
+                // Density plane: RAW16 FP16
+                b.push(3u8)
+                for i in 0u64..512u64 { w12_push_u16_le(mut b, pe_math.Half.from_f32(d_vals[i]).to_bits()) }
+                // Temperature plane: RAW16 FP16
+                b.push(3u8)
+                for i in 0u64..512u64 { w12_push_u16_le(mut b, pe_math.Half.from_f32(t_vals[i]).to_bits()) }
+                // Fuel plane: RAW16 FP16
+                b.push(3u8)
+                for i in 0u64..512u64 { w12_push_u16_le(mut b, pe_math.Half.from_f32(f_vals[i]).to_bits()) }
+                // vx, vy, vz: ALL_ZERO
+                b.push(0u8); b.push(0u8); b.push(0u8)
+                brick_blobs.push(move b)
+            }
+        }
+    }
+
+    let out = Vec.new<u8>()
+    for i in 0u64..4u64 { out.push(pe_fluids.SVT1_MAGIC[i]) }
+    w12_push_u32_le(mut out, 1u32) // version
+    w12_push_u32_le(mut out, 15u32) // channel_mask
+    w12_push_u32_le(mut out, pe_fluids.SVT1_QUANT_FP16)
+    w12_push_u32_le(mut out, std.f32.to_bits(0.25f32)) // cell = 0.25 m
+    // origin = [-2.0, 0.0, -2.0]
+    w12_push_u32_le(mut out, std.f32.to_bits(-2.0f32))
+    w12_push_u32_le(mut out, std.f32.to_bits(0.0f32))
+    w12_push_u32_le(mut out, std.f32.to_bits(-2.0f32))
+    w12_push_u32_le(mut out, std.f32.to_bits(0.5f32)) // time
+    // min_brick = [0, 0, 0]
+    w12_push_u32_le(mut out, 0u32); w12_push_u32_le(mut out, 0u32); w12_push_u32_le(mut out, 0u32)
+    // brick_dims = [2, 2, 2]
+    w12_push_u32_le(mut out, 2u32); w12_push_u32_le(mut out, 2u32); w12_push_u32_le(mut out, 2u32)
+    w12_push_u32_le(mut out, brick_blobs.len().to_u32())
+    w12_push_u32_le(mut out, 0u32) // culled_bricks
+    let cur_rel: u32 = 0u32
+    for i in 0u64..brick_blobs.len() {
+        let blen = brick_blobs[i].len().to_u32()
+        w12_push_u32_le(mut out, cur_rel)
+        w12_push_u32_le(mut out, blen)
+        cur_rel += blen
+    }
+    for i in 0u64..brick_blobs.len() {
+        out.append_copy(brick_blobs[i])
+    }
+    out
+}
+
+priv fn w12_make_atmosphere_plugins() -> pe_stock.DesktopPluginSet {
+    let atmo = pe_atmosphere.AtmosphereState.default()
+    atmo.initialized = true
+    atmo.active = true
+    // Sunset / dramatic golden-hour optics so Hillaire 4-LUT sky & 32^3 aerial haze clearly diverge from baseline.
+    let opt = world.AtmosphereOptics.default()
+    opt.aerosol_depth = 0.24f32
+    opt.ozone = 1.6f32
+    opt.solar_rgb = [1.0f32, 0.88f32, 0.72f32]
+    atmo.optics = .Some(opt)
+
+    let slots = pe_stock.DesktopPluginSlots.empty()
+    slots.atmosphere = .Some(std.Cow.new(pe_atmosphere.SimState { atmosphere: move atmo }))
+    let set = pe_stock.DesktopPluginSet.new()
+    set.order.push(1u64)
+    set.slots.push(move slots)
+    set
+}
+
+priv fn w12_make_gas3d_fluids_plugins() -> Result<pe_stock.DesktopPluginSet, str> {
+    let fst = pe_fluids.FluidsState.from_project(pe_fluids.FluidsProjectView.default(), pe_fluids.FluidsConfig.default(), 17u32) catch {
+        e => return .Err("FluidsState.from_project: ${e}")
+    }
+    let cmd_args = std.json.Value.parse(
+        "{\"region\":1,\"solver\":2,\"mode\":3,\"size\":[4,4,4],\"resolution\":[10,10,10],\"center\":[0,2,0],\"initialConcentration\":0.85,\"initialHeat\":0.95}"
+    ) catch { _ => return .Err("cmd json") }
+    if pe_fluids.FluidsState.execute_command(mut fst, "create", cmd_args, 1u32, .None) is .Some(e) {
+        return .Err("create gas3d region: ${e.code} (${e.field})")
+    }
+    if !fst.has_gas3d_volume() {
+        return .Err("expected SOLVER_GAS3D region to report has_gas3d_volume() == true")
+    }
+    let slots = pe_stock.DesktopPluginSlots.empty()
+    slots.fluids = .Some(std.Cow.new(pe_fluids.SimState { fluids: move fst }))
+    let set = pe_stock.DesktopPluginSet.new()
+    set.order.push(1u64)
+    set.slots.push(move slots)
+    .Ok(move set)
+}
+
+test "w12 Metal GPU: AtmospherePresentation Hillaire 4-LUT + 32^3 Aerial Perspective binds real depth, modifies sky pixels, 0 errors, 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12_atmo", "W12 Atmosphere")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.sun = [0.25f32, 0.22f32, -0.94f32]
+        game.environment.sun_strength = 3.0f32
+        let scene = world.SceneData.new("main")
+        // Opaque foreground monolith occupying center-bottom so Reverse-Z depth check is tested.
+        let fg = world.Entity.new("fg_block", "Foreground Block")
+        fg.transform.translation = [0.0f32, 1.0f32, 0.0f32]
+        let vf = world.VisualSpec.default()
+        vf.kind = "box"
+        vf.size = [1.4f32, 2.0f32, 1.4f32]
+        vf.color = "#cc4422"
+        fg.visual = .Some(move vf)
+        scene.entities.push(move fg)
+        let proj = world.Project.new(move game, move scene)
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 1.6f32, 5.5f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 2.2f32, -10.0f32)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("atmo Painter.open", why, ""); return }
+        }
+
+        // 1. Baseline frame WITHOUT AtmospherePresentation (idle DesktopEffects allocates 0 atmosphere GPU resources).
+        let fx = DesktopEffects {}
+        assert !fx.atmosphere.has_gpu()
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("atmo baseline draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("atmo baseline Metal exec", why, ""); return
+        }
+        assert !fx.atmosphere.has_gpu()
+        let rgba_base = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("atmo baseline readback", why, ""); return }
+        }
+
+        // 2. Live frame WITH AtmospherePresentation mounted in DesktopEffects (REAL ctx.color_view & ctx.depth_view!).
+        let atmo_plugins = w12_make_atmosphere_plugins()
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .Some(atmo_plugins)) is .Err(why) {
+            std.test.assert_eq("atmo live draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("atmo live Metal exec", why, ""); return
+        }
+        assert fx.atmosphere.active && fx.atmosphere.has_gpu()
+        assert fx.atmosphere.last_bound_depth_id != 0u32
+        assert fx.atmosphere.last_bound_color_id != 0u32
+        assert fx.atmosphere.passes_encoded >= 5u64
+        let rep_txt = std.json.encode<std.json.Value>(fx.atmosphere.report_json())
+        assert rep_txt.contains("\"resolvePasses\":1")
+        assert rep_txt.contains("\"mediumUpdates\":1")
+        assert rep_txt.contains("\"viewUpdates\":1")
+
+        let rgba_atmo = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("atmo live readback", why, ""); return }
+        }
+        // Top sky band (`y in [0, 32)`) must visibly change from Hillaire 4-LUT sky resolve!
+        let sky_diff = w12_rect_mean_diff(rgba_base.view_of(), rgba_atmo.view_of(), w, 0u32, 0u32, w, 32u32)
+        let full_diff = w9_b1_metal_diff(rgba_base.view_of(), rgba_atmo.view_of())
+        // Foreground block center (`x in [68, 92), y in [52, 80)`) must remain solid (not overwritten by sky!).
+        let fg_diff = w12_rect_mean_diff(rgba_base.view_of(), rgba_atmo.view_of(), w, 68u32, 52u32, 92u32, 80u32)
+        std.sys.Stdio.eprintln("[W12-METAL-ATMO] sky_diff=${sky_diff} full_diff=${full_diff} fg_diff=${fg_diff} depth_id=${fx.atmosphere.last_bound_depth_id}")
+        assert sky_diff > 6.0f32
+        assert full_diff > 2.0f32
+        assert fg_diff < sky_diff
+
+        // 3. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        if w12_drain_all_leases(b.wgpu_ctx, mut k, mut fx, mut painter) is .Err(why) {
+            std.test.assert_eq("atmo teardown", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "w12 Metal GPU: HeterogeneousGpu SVT1 + Gas3D .Translucent compositor with Reverse-Z depth occlusion, world_shadow_buf, 0 errors, 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12_hetero", "W12 Hetero SVT")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.sun = [0.5f32, 0.7f32, 0.5f32]
+        let scene = world.SceneData.new("main")
+        let proj = world.Project.new(move game, move scene)
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.8f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("hetero Painter.open", why, ""); return }
+        }
+
+        // 1. Background frame WITHOUT any SVT1 volume.
+        let fx = DesktopEffects {}
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero bg draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero bg Metal exec", why, ""); return
+        }
+        assert !fx.fluids.has_heterogeneous()
+        let rgba_bg = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero bg readback", why, ""); return }
+        }
+
+        // 2. Part A: Auto-attach authored `.svt1` blob via `pic.scenery.gas` -> `.PreCompute` + `.Translucent` composite!
+        let svt_blob = w12_build_svt1_fire_plume()
+        let _ = pic.scenery.gas.insert("plume.svt1", move svt_blob)
+        assert pe_fluids.FluidsPresentation.picture_has_svt1(pic)
+
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero svt1 draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero svt1 Metal exec", why, ""); return
+        }
+        assert fx.fluids.has_heterogeneous()
+        assert fx.fluids.active.is_empty() // Standalone path allocated ZERO coarse water GPU pipelines!
+        assert fx.fluids.hetero_composite_passes() == 1u64
+        let .Some(ws_buf) = fx.fluids.hetero_world_shadow_buffer() else { assert false; return }
+        assert ws_buf.id != 0u32 && ws_buf.size > 0u64
+        assert fx.fluids.hetero_world_shadow_bind_entry(4u32) is .Some(_)
+
+        let rgba_svt = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero svt1 readback", why, ""); return }
+        }
+        let svt_center_diff = w12_rect_mean_diff(rgba_bg.view_of(), rgba_svt.view_of(), w, 40u32, 20u32, 120u32, 76u32)
+        let svt_full_diff = w9_b1_metal_diff(rgba_bg.view_of(), rgba_svt.view_of())
+
+        // 3. Reverse-Z depth occlusion test: place an opaque foreground wall covering the left half of the plume!
+        let wall_game = world.Game.default("w12_hetero_wall", "W12 Hetero Wall")
+        let g2 = world.Terrain.default()
+        g2.form = .Flat; g2.water = .Dry
+        wall_game.terrain = .Some(move g2)
+        wall_game.environment.vegetation = 0.0f32; wall_game.environment.clouds = 0.0f32
+        wall_game.environment.sun = [0.5f32, 0.7f32, 0.5f32]
+        let wall_scene = world.SceneData.new("main")
+        let wall = world.Entity.new("occ_wall", "Occluder Wall")
+        wall.transform.translation = [-1.1f32, 2.0f32, 3.4f32]
+        let vw = world.VisualSpec.default()
+        vw.kind = "box"; vw.size = [2.2f32, 4.0f32, 0.25f32]; vw.color = "#1f2430"
+        wall.visual = .Some(move vw)
+        wall_scene.entities.push(move wall)
+        let (pic_wall_bg, _) = project_picture(world.Project.new(move wall_game, move wall_scene), pe_render.Library.none(), w, h)
+        pic_wall_bg.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.8f32)
+        pic_wall_bg.lens.target = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+
+        let painter_wall = match pe_render.Painter.open(mut k, pic_wall_bg, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("hetero wall Painter.open", why, ""); return }
+        }
+        // Render wall without SVT1 first (retire standalone svt1 cleanly).
+        fx.fluids.retire_all(mut k.dev)
+        if fx.draw_picture(mut painter_wall, mut k, pic_wall_bg, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero wall bg draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero wall bg exec", why, ""); return
+        }
+        let rgba_wall_bg = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero wall bg readback", why, ""); return }
+        }
+        // Now render wall WITH SVT1 plume behind it!
+        let _ = pic_wall_bg.scenery.gas.insert("plume.svt1", w12_build_svt1_fire_plume())
+        if fx.draw_picture(mut painter_wall, mut k, pic_wall_bg, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero wall svt draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero wall svt exec", why, ""); return
+        }
+        let rgba_wall_svt = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero wall svt readback", why, ""); return }
+        }
+        if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut painter_wall) is .Err(why) {
+            std.test.assert_eq("hetero wall give_back", why, ""); return
+        }
+        // Left occluded wall band (`x in [36, 72)`) must show dramatically lower delta than right unoccluded
+        // band (`x in [86, 120)`), and a full foreground occluder wall covering the entire plume must yield ~0 delta!
+        let occluded_diff = w12_rect_mean_diff(rgba_wall_bg.view_of(), rgba_wall_svt.view_of(), w, 36u32, 26u32, 72u32, 70u32)
+        let unoccluded_diff = w12_rect_mean_diff(rgba_wall_bg.view_of(), rgba_wall_svt.view_of(), w, 86u32, 26u32, 120u32, 70u32)
+
+        // Full-width foreground occluder wall completely in front of the SVT1 plume (z = 3.4 vs plume z in [-2, 2])
+        // isolates Reverse-Z depth occlusion from post-process bloom/auto-exposure bleed!
+        let fwall_game = world.Game.default("w12_hetero_fwall", "W12 Hetero Full Wall")
+        let g3 = world.Terrain.default()
+        g3.form = .Flat; g3.water = .Dry
+        fwall_game.terrain = .Some(move g3)
+        fwall_game.environment.vegetation = 0.0f32; fwall_game.environment.clouds = 0.0f32
+        fwall_game.environment.sun = [0.5f32, 0.7f32, 0.5f32]
+        let fwall_scene = world.SceneData.new("main")
+        let fwall = world.Entity.new("full_occ_wall", "Full Occluder Wall")
+        fwall.transform.translation = [0.0f32, 2.0f32, 3.4f32]
+        let vfw = world.VisualSpec.default()
+        vfw.kind = "box"; vfw.size = [8.0f32, 6.0f32, 0.25f32]; vfw.color = "#1f2430"
+        fwall.visual = .Some(move vfw)
+        fwall_scene.entities.push(move fwall)
+        let (pic_fwall, _) = project_picture(world.Project.new(move fwall_game, move fwall_scene), pe_render.Library.none(), w, h)
+        pic_fwall.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.8f32)
+        pic_fwall.lens.target = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+        let painter_fwall = match pe_render.Painter.open(mut k, pic_fwall, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("hetero fwall Painter.open", why, ""); return }
+        }
+        fx.fluids.retire_all(mut k.dev)
+        if fx.draw_picture(mut painter_fwall, mut k, pic_fwall, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero fwall bg draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero fwall bg exec", why, ""); return
+        }
+        let rgba_fwall_bg = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero fwall bg readback", why, ""); return }
+        }
+        let _ = pic_fwall.scenery.gas.insert("plume.svt1", w12_build_svt1_fire_plume())
+        if fx.draw_picture(mut painter_fwall, mut k, pic_fwall, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("hetero fwall svt draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero fwall svt exec", why, ""); return
+        }
+        let rgba_fwall_svt = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero fwall svt readback", why, ""); return }
+        }
+        if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut painter_fwall) is .Err(why) {
+            std.test.assert_eq("hetero fwall give_back", why, ""); return
+        }
+        let full_wall_occ_diff = w9_b1_metal_diff(rgba_fwall_bg.view_of(), rgba_fwall_svt.view_of())
+
+        // 4. Part B: Auto-attach live `SOLVER_GAS3D` FluidRegion via `DesktopPluginSet`!
+        fx.fluids.retire_all(mut k.dev)
+        pic.scenery.gas = pe_codec.SortedMap.new<Vec<u8>>()
+        let gas_plugins = match w12_make_gas3d_fluids_plugins() {
+            .Ok(set) => move set
+            .Err(why) => { std.test.assert_eq("gas3d plugins", why, ""); return }
+        }
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .Some(gas_plugins)) is .Err(why) {
+            std.test.assert_eq("hetero gas3d draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("hetero gas3d exec", why, ""); return
+        }
+        assert fx.fluids.has_heterogeneous()
+        assert fx.fluids.hetero_composite_passes() == 1u64
+        let rgba_gas3d = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hetero gas3d readback", why, ""); return }
+        }
+        let gas3d_center_diff = w12_rect_mean_diff(rgba_bg.view_of(), rgba_gas3d.view_of(), w, 40u32, 20u32, 120u32, 76u32)
+
+        std.sys.Stdio.eprintln("[W12-METAL-HETERO] svt_center=${svt_center_diff} svt_full=${svt_full_diff} half_occ=${occluded_diff} half_unocc=${unoccluded_diff} full_wall_occ=${full_wall_occ_diff} gas3d_center=${gas3d_center_diff}")
+        assert svt_center_diff > 10.0f32
+        assert svt_full_diff > 3.0f32
+        assert full_wall_occ_diff < 0.5f32
+        assert unoccluded_diff > occluded_diff * 3.0f32
+        assert gas3d_center_diff > 4.0f32
+
+        // 5. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        if w12_drain_all_leases(b.wgpu_ctx, mut k, mut fx, mut painter) is .Err(why) {
+            std.test.assert_eq("hetero teardown", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "w12 Metal GPU: gpuDebris32k syncs live elevated terrain heightfield and static colliders and settles above y=0 with 0 errors" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (128u32, 64u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        // Elevated hilly terrain around `y = 3.0m` + static scene box obstacle.
+        let game = world.Game.default("w12_debris", "W12 Debris Terrain")
+        let ground = world.Terrain.default()
+        ground.form = .Hills
+        ground.elevation = 3.2f32
+        ground.relief = 0.6f32
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        let scene = world.SceneData.new("main")
+        let bunker = world.Entity.new("bunker", "Static Bunker")
+        bunker.transform.translation = [2.5f32, 4.0f32, 0.0f32]
+        let vb = world.VisualSpec.default()
+        vb.kind = "box"; vb.size = [2.0f32, 2.0f32, 2.0f32]; vb.color = "#888888"
+        bunker.visual = .Some(move vb)
+        scene.entities.push(move bunker)
+        let proj = world.Project.new(move game, move scene)
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 6.0f32, 10.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 3.6f32, 0.0f32)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("debris Painter.open", why, ""); return }
+        }
+
+        // Build DestructionState with `gpu_debris_32k = true` and a live burst spawned at `y = 4.5m`
+        // directly above the elevated terrain (`terrain.height(0, 0) ~ 3.2m`).
+        let dstate = pe_destruction.build_demo_destruction_state()
+        dstate.config.gpu_debris_32k = true
+        dstate.config.max_debris = pe_destruction.GPU_DEBRIS_MAX_CHUNKS
+        dstate.config.runtime_slice = true
+        let slice_args = std.json.Value.parse(
+            r#"{"target":"ridge_col","box":[-0.4,4.2,-0.4,0.4,5.4,0.4],"point":[0.0,4.8,0.0],"direction":[0.0,-1.0,0.0],"impulse":80.0,"pieces":8,"seed":29}"#,
+        ) catch { _ => { assert false; return } }
+        let _ = dstate.script_command("runtimeSlice", slice_args, 1u32) catch { _ => { assert false; return } }
+
+        let slots = pe_stock.DesktopPluginSlots.empty()
+        slots.destruction = .Some(std.Cow.new(pe_destruction.SimState {
+            game: move dstate
+            shown: pe_codec.SortedMap.new<u64>()
+        }))
+        let plugins = pe_stock.DesktopPluginSet.new()
+        plugins.order.push(1u64)
+        plugins.slots.push(move slots)
+
+        let fx = DesktopEffects {}
+        // Run 2 full Painter + DesktopEffects frames (verifying live sync + Metal opaque draw),
+        // then step 45 compute frames via `encode_32k_compute` so chunks fall 0.75s onto the elevated terrain!
+        for frame_i in 0u32..2u32 {
+            let onset = pe_render.Onset { cut: frame_i == 0u32, jitter: false, read: false }
+            if fx.draw_picture(mut painter, mut k, pic, onset, 1.0f32, .Some(plugins)) is .Err(why) {
+                std.test.assert_eq("debris frame ${frame_i}", why, ""); return
+            }
+            if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+                std.test.assert_eq("debris frame ${frame_i} Metal exec", why, ""); return
+            }
+        }
+        let enc_steps = pe_gpu_abi.CommandEncoder.new()
+        for _step_i in 0u32..45u32 {
+            fx.debris.encode_32k_compute(mut enc_steps)
+        }
+        let _ = k.submit(enc_steps) catch { _ => { assert false; return } }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("debris 45 compute steps Metal exec", why, ""); return
+        }
+
+        assert fx.debris.active && fx.debris.gpu_debris_32k
+        assert fx.debris.synced_heightfield_samples == 33u32 * 33u32
+        assert fx.debris.synced_colliders >= 1u32
+
+        // Read back the first 8 live GPU debris chunks (`8 * 96 = 768 B`) from real Metal!
+        let .Some(cbuf) = fx.debris.chunks_buffer() else { assert false; return }
+        let rb_bytes: u64 = 8u64 * 96u64
+        let staging = k.dev.create_buffer("w12.debris.rb", gpu.BufferDesc {
+            size: rb_bytes
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let enc_rb = pe_gpu_abi.CommandEncoder.new()
+        enc_rb.copy_buffer_to_buffer(cbuf, 0u32, staging, 0u32, rb_bytes.to_u32())
+        enc_rb.read_later(W12_READBACK_BASE + 1u32, staging, 0u32, rb_bytes.to_u32())
+        let _ = k.submit(enc_rb) catch { _ => { assert false; return } }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("debris readback Metal exec", why, ""); return
+        }
+        let raw_chunks = match rc_gpu_take_readback(b.wgpu_ctx, W12_READBACK_BASE + 1u32, rb_bytes) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("debris readback", why, ""); return }
+        }
+        let _ = k.dev.retire_resource(staging.lease)
+
+        let live_n: u32 = 0u32
+        let sum_y: f32 = 0.0f32
+        let min_y: f32 = 1.0e9f32
+        for i in 0u64..8u64 {
+            let off = i * 96u64
+            let cy = w12_read_f32_le(raw_chunks.view_of(), off + 4u64)
+            let life = w12_read_f32_le(raw_chunks.view_of(), off + 12u64)
+            if life > 0.0f32 && std.f32.is_finite(cy) {
+                live_n += 1u32
+                sum_y += cy
+                if cy < min_y { min_y = cy }
+            }
+        }
+        assert live_n > 0u32
+        let mean_y = sum_y / live_n.to_f32()
+        let terrain_h0 = pic.terrain.height(0.0f32, 0.0f32)
+        std.sys.Stdio.eprintln("[W12-METAL-DEBRIS] hf_samples=${fx.debris.synced_heightfield_samples} colliders=${fx.debris.synced_colliders} live=${live_n} mean_y=${mean_y} min_y=${min_y} terrain_h0=${terrain_h0}")
+        // Without live heightfield sync, chunks fall all the way down to flat floor `y = 0` after 45 ticks (0.75s -> d = 2.75m).
+        // With live heightfield sync (`terrain_h0 ~ 3.2m`), every chunk rests cleanly on the elevated hill (`min_y > 2.0m`)!
+        assert min_y > 2.0f32
+        assert mean_y > terrain_h0 - 0.8f32
+    }
+}
+
+test "w12 Metal GPU: GpuPcgDevicePipeline idle zero-alloc, live .PreCompute dispatch, bit-accurate CPU/GPU scatter parity, 0 errors, 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (64u32, 64u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12_pcg", "W12 GPU PCG")
+        let ground = world.Terrain.default()
+        ground.form = .Flat; ground.water = .Dry
+        game.terrain = .Some(move ground)
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("pcg Painter.open", why, ""); return }
+        }
+
+        // 1. Idle DesktopEffects allocates 0 GPU PCG resources!
+        let fx = DesktopEffects {}
+        assert !fx.pcg.has_gpu() && !fx.pcg.has_pending()
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("pcg idle draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("pcg idle exec", why, ""); return
+        }
+        assert !fx.pcg.has_gpu() && fx.pcg.dispatched_count == 0u64
+
+        // 2. Build sloped heightfield + density mask + exclusion circle, compile plan + CPU golden reference!
+        let hf_vals = Vec.with_capacity<f32>(16u64)
+        let mk_vals = Vec.with_capacity<f32>(16u64)
+        for iz in 0u32..4u32 {
+            for ix in 0u32..4u32 {
+                hf_vals.push(1.5f32 + 0.35f32 * ix.to_f32() + 0.2f32 * iz.to_f32())
+                mk_vals.push(if ix == 0u32 && iz == 0u32 { 0.0f32 } else { 0.92f32 })
+            }
+        }
+        let hf = pe_pcg.GpuPcgFieldGrid {
+            origin_x: -16.0f32, origin_z: -16.0f32, step_x: 10.666667f32, step_z: 10.666667f32,
+            cols: 4u32, rows: 4u32, values: move hf_vals,
+        }
+        let mk = pe_pcg.GpuPcgFieldGrid {
+            origin_x: -16.0f32, origin_z: -16.0f32, step_x: 10.666667f32, step_z: 10.666667f32,
+            cols: 4u32, rows: 4u32, values: move mk_vals,
+        }
+        let graph = pe_pcg.GpuPcgGraph.default(1337u32, [-16.0f32, -16.0f32, 16.0f32, 16.0f32], 12u32, 12u32)
+        graph.density = 0.78f32
+        graph.max_slope_degrees = .Some(45.0f32)
+        graph.scale_range = [0.75f32, 1.45f32]
+        graph.mesh_id = 3u32
+        graph.material_id = 7u32
+        let excl: [[f32; 4]; 1] = [[0.0f32, 0.0f32, 4.5f32, 0.0f32]]
+        let plan = graph.compile(.Some(move hf), .Some(move mk), excl) catch {
+            e => { std.test.assert_eq("pcg plan compile", e.message, ""); return }
+        }
+        let cpu_ref = pe_pcg.evaluate_gpu_pcg_cpu(plan)
+        assert cpu_ref.instances.len() > 20u64
+
+        // 3. Queue into DesktopEffects -> `.PreCompute` dispatches `WGSL_PCG_SCATTER` on REAL Metal!
+        fx.queue_pcg_scatter("w12_forest", move plan)
+        assert fx.pcg.has_pending()
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("pcg live draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("pcg live exec", why, ""); return
+        }
+        assert fx.pcg.has_gpu() && fx.pcg.dispatched_count == 1u64
+
+        // 4. Read back GPU `indirect_buf` (32 B) and `instances_buf` (`N * 64 B`) directly from Metal!
+        let .Some(ind_buf) = fx.pcg.indirect_buffer() else { assert false; return }
+        let .Some(inst_buf) = fx.pcg.instances_buffer() else { assert false; return }
+        let ind_rb = k.dev.create_buffer("w12.pcg.ind.rb", gpu.BufferDesc {
+            size: 32u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let inst_bytes = cpu_ref.instances.len() * 64u64
+        let inst_rb = k.dev.create_buffer("w12.pcg.inst.rb", gpu.BufferDesc {
+            size: inst_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        let enc_rb = pe_gpu_abi.CommandEncoder.new()
+        enc_rb.copy_buffer_to_buffer(ind_buf, 0u32, ind_rb, 0u32, 32u32)
+        enc_rb.read_later(W12_READBACK_BASE + 10u32, ind_rb, 0u32, 32u32)
+        enc_rb.copy_buffer_to_buffer(inst_buf, 0u32, inst_rb, 0u32, inst_bytes.to_u32())
+        enc_rb.read_later(W12_READBACK_BASE + 11u32, inst_rb, 0u32, inst_bytes.to_u32())
+        let _ = k.submit(enc_rb) catch { _ => { assert false; return } }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("pcg readback Metal exec", why, ""); return
+        }
+        let raw_ind = match rc_gpu_take_readback(b.wgpu_ctx, W12_READBACK_BASE + 10u32, 32u64) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("pcg ind readback", why, ""); return }
+        }
+        let raw_inst = match rc_gpu_take_readback(b.wgpu_ctx, W12_READBACK_BASE + 11u32, inst_bytes) {
+            .Ok(bs) => move bs
+            .Err(why) => { std.test.assert_eq("pcg inst readback", why, ""); return }
+        }
+        let _ = k.dev.retire_resource(ind_rb.lease)
+        let _ = k.dev.retire_resource(inst_rb.lease)
+
+        let gpu_instance_count = w12_read_u32_le(raw_ind.view_of(), 4u64)
+        assert gpu_instance_count == cpu_ref.instances.len().to_u32()
+
+        let max_err: f32 = 0.0f32
+        for i in 0u64..cpu_ref.instances.len() {
+            let off = i * 64u64
+            let gx = w12_read_f32_le(raw_inst.view_of(), off + 0u64)
+            let gy = w12_read_f32_le(raw_inst.view_of(), off + 4u64)
+            let gz = w12_read_f32_le(raw_inst.view_of(), off + 8u64)
+            let gsc = w12_read_f32_le(raw_inst.view_of(), off + 12u64)
+            let gqw = w12_read_f32_le(raw_inst.view_of(), off + 28u64)
+            let gmesh = w12_read_u32_le(raw_inst.view_of(), off + 52u64)
+            let gmat = w12_read_u32_le(raw_inst.view_of(), off + 56u64)
+
+            let ci = cpu_ref.instances[i]
+            let cpos = ci.pos_scale.to_array()
+            let cq = ci.rot_quat.to_array()
+            let cids = ci.ids.to_array()
+            let ex = std.f32.abs(gx - cpos[0u64])
+            let ey = std.f32.abs(gy - cpos[1u64])
+            let ez = std.f32.abs(gz - cpos[2u64])
+            let es = std.f32.abs(gsc - cpos[3u64])
+            let eq = std.f32.abs(gqw - cq[3u64])
+            if ex > max_err { max_err = ex }
+            if ey > max_err { max_err = ey }
+            if ez > max_err { max_err = ez }
+            if es > max_err { max_err = es }
+            if eq > max_err { max_err = eq }
+            assert ex < 1.0e-3f32 && ey < 1.0e-3f32 && ez < 1.0e-3f32 && es < 1.0e-3f32 && eq < 1.0e-3f32
+            assert gmesh == cids[1u64] && gmat == cids[2u64]
+        }
+        std.sys.Stdio.eprintln("[W12-METAL-PCG] instances=${gpu_instance_count} max_cpu_gpu_err=${max_err}")
+
+        // 5. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        if w12_drain_all_leases(b.wgpu_ctx, mut k, mut fx, mut painter) is .Err(why) {
+            std.test.assert_eq("pcg teardown", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}

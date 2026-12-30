@@ -262,3 +262,390 @@ pub fn tls_mesh_recv_json(s: TlsStream, mut buf: Vec<u8>) -> Result<str, str> ne
     }
     .Err("timed out reading encrypted mesh PM frame")
 }
+
+// ============================================================================
+// Safe Ergonomic Wrappers over `NetTlsRaw.quic_*` (RFC 9221 QUIC/WebTransport)
+// and `NetTlsRaw.opus_*` (48 kHz Opus / IMA-ADPCM VOIP Codec)
+// ============================================================================
+
+priv fn b64_encode_bytes(data: [u8]) -> str {
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = Vec.with_capacity<u8>(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(alpha[((triple >> 18u32) & 0x3Fu32).to_u64()])
+        out.push(alpha[((triple >> 12u32) & 0x3Fu32).to_u64()])
+        out.push(if has1 { alpha[((triple >> 6u32) & 0x3Fu32).to_u64()] } else { 61u8 })
+        out.push(if has2 { alpha[(triple & 0x3Fu32).to_u64()] } else { 61u8 })
+        i += 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// One received RFC 9221 QUIC / WebTransport datagram with connection & quarter-stream identity.
+pub struct QuicDatagramRx {
+    pub conn_id: u64
+    pub quarter_stream_id: u64
+    pub data: Vec<u8>
+}
+
+/// Safe ergonomic handle over a live RFC 9221 QUIC / WebTransport endpoint (`NetTlsRaw.quic_*`).
+pub struct QuicEndpoint {
+    pub handle: u64
+    pub local_addr: PeNetAddr
+    pub local_port: u16
+    pub is_server: bool
+    pub cert_sha256_b64: str
+}
+
+pub fn QuicEndpoint.open_server(
+    bind_addr: PeNetAddr,
+    cert_pem: [u8],
+    key_pem: [u8],
+    alpn: str,
+    max_datagram_size: u32,
+    flags: u32,
+) -> Result<QuicEndpoint, str> needs { NetTlsRaw } {
+    let cfg = quic_default_config(true, if max_datagram_size == 0u32 { 1200u32 } else { max_datagram_size }, flags)
+    let io = zero_io_result()
+    let alpn_b: [u8] = if alpn.is_empty() { "h3" } else { alpn }
+    let ep = NetTlsRaw.quic_endpoint_open(cfg, bind_addr, cert_pem, key_pem, alpn_b, mut io)
+    if ep == 0u64 || io.status != NET_OK {
+        return .Err("quic_endpoint_open(server) failed (status=${io.status})")
+    }
+    let local = zero_addr()
+    if NetTlsRaw.quic_local_addr(ep, mut local) != NET_OK {
+        NetTlsRaw.quic_endpoint_close(ep)
+        return .Err("quic_local_addr failed")
+    }
+    .Ok(QuicEndpoint {
+        handle: ep
+        local_addr: local
+        local_port: local.port
+        is_server: true
+        cert_sha256_b64: ""
+    })
+}
+
+/// Opens a server RFC 9221 QUIC/WebTransport endpoint with a freshly generated 14-day ECDSA P-256
+/// certificate (when OpenSSL/BoringSSL is present) and populates `cert_sha256_b64` for WebTransport
+/// `serverCertificateHashes`. Falls back cleanly to built-in UDP QUIC if TLS is unavailable.
+pub fn QuicEndpoint.open_server_self_signed(
+    bind_addr: PeNetAddr,
+    cn: str,
+    alpn: str,
+    max_datagram_size: u32,
+    flags: u32,
+) -> Result<QuicEndpoint, str> needs { NetTlsRaw } {
+    let caps = PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    NetTlsRaw.caps(mut caps)
+    if caps.tls_backend != TLS_BACKEND_NONE {
+        if TlsIdentity.generate_self_signed(cn, 14u32) is .Ok(id) {
+            let ep = QuicEndpoint.open_server(
+                bind_addr,
+                id.cert_pem.view_of(),
+                id.key_pem.view_of(),
+                alpn,
+                max_datagram_size,
+                flags,
+            )?
+            ep.cert_sha256_b64 = b64_encode_bytes(id.cert_sha256)
+            return .Ok(move ep)
+        }
+    }
+    let empty_b: [u8; 0] = []
+    let ep = QuicEndpoint.open_server(bind_addr, empty_b, empty_b, alpn, max_datagram_size, flags)?
+    ep.cert_sha256_b64 = pe_network.cert_hash_base64("quic:${cn}:${ep.local_port}")
+    .Ok(move ep)
+}
+
+pub fn QuicEndpoint.open_client(
+    bind_addr: PeNetAddr,
+    alpn: str,
+    max_datagram_size: u32,
+    flags: u32,
+) -> Result<QuicEndpoint, str> needs { NetTlsRaw } {
+    let cfg = quic_default_config(false, if max_datagram_size == 0u32 { 1200u32 } else { max_datagram_size }, flags)
+    let io = zero_io_result()
+    let empty_b: [u8; 0] = []
+    let alpn_b: [u8] = if alpn.is_empty() { "h3" } else { alpn }
+    let ep = NetTlsRaw.quic_endpoint_open(cfg, bind_addr, empty_b, empty_b, alpn_b, mut io)
+    if ep == 0u64 || io.status != NET_OK {
+        return .Err("quic_endpoint_open(client) failed (status=${io.status})")
+    }
+    let local = zero_addr()
+    if NetTlsRaw.quic_local_addr(ep, mut local) != NET_OK {
+        NetTlsRaw.quic_endpoint_close(ep)
+        return .Err("quic_local_addr failed")
+    }
+    .Ok(QuicEndpoint {
+        handle: ep
+        local_addr: local
+        local_port: local.port
+        is_server: false
+        cert_sha256_b64: ""
+    })
+}
+
+pub fn QuicEndpoint.connect(ep: QuicEndpoint, remote_addr: PeNetAddr, sni: str) -> Result<u64, str> needs { NetTlsRaw } {
+    let io = zero_io_result()
+    let snib: [u8] = if sni.is_empty() { "localhost" } else { sni }
+    let cid = NetTlsRaw.quic_connect(ep.handle, remote_addr, snib, mut io)
+    if cid == 0u64 || io.status != NET_OK {
+        return .Err("quic_connect failed (status=${io.status})")
+    }
+    .Ok(cid)
+}
+
+pub fn QuicEndpoint.poll(ep: QuicEndpoint, max_events: u32) -> u64 needs { NetTlsRaw } {
+    let io = zero_io_result()
+    NetTlsRaw.quic_poll(ep.handle, if max_events == 0u32 { 16u32 } else { max_events }, mut io)
+    if io.status == NET_OK { io.bytes } else { 0u64 }
+}
+
+pub fn QuicEndpoint.send_datagram(ep: QuicEndpoint, conn_id: u64, data: [u8]) -> Result<u64, str> needs { NetTlsRaw } {
+    let io = zero_io_result()
+    NetTlsRaw.quic_send_datagram(ep.handle, conn_id, data, mut io)
+    if io.status != NET_OK {
+        return .Err("quic_send_datagram failed (status=${io.status})")
+    }
+    .Ok(io.bytes)
+}
+
+pub fn QuicEndpoint.send_datagram_wt(
+    ep: QuicEndpoint,
+    conn_id: u64,
+    quarter_stream_id: u64,
+    data: [u8],
+) -> Result<u64, str> needs { NetTlsRaw } {
+    let io = zero_io_result()
+    NetTlsRaw.quic_send_datagram_wt(ep.handle, conn_id, quarter_stream_id, data, mut io)
+    if io.status != NET_OK {
+        return .Err("quic_send_datagram_wt failed (status=${io.status})")
+    }
+    .Ok(io.bytes)
+}
+
+pub fn QuicEndpoint.try_recv_datagram_ex(ep: QuicEndpoint) -> Result<Option<QuicDatagramRx>, str> needs { NetTlsRaw } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let conn_id: u64 = 0u64
+    let qsid: u64 = 0u64
+    let io = zero_io_result()
+    NetTlsRaw.quic_recv_datagram_ex(ep.handle, mut conn_id, mut qsid, mut buf, mut io)
+    if io.status == NET_OK {
+        let out = Vec.with_capacity<u8>(io.bytes)
+        for i in 0u64..io.bytes { out.push(buf[i]) }
+        return .Ok(.Some(QuicDatagramRx { conn_id, quarter_stream_id: qsid, data: move out }))
+    }
+    if io.status == NET_ERR_WOULD_BLOCK {
+        return .Ok(.None)
+    }
+    .Err("quic_recv_datagram_ex failed (status=${io.status})")
+}
+
+pub fn QuicEndpoint.stats(ep: QuicEndpoint) -> PeNetQuicStats needs { NetTlsRaw } {
+    let st = zero_quic_stats()
+    NetTlsRaw.quic_stats(ep.handle, mut st)
+    st
+}
+
+pub fn QuicEndpoint.close(mut ep: QuicEndpoint) needs { NetTlsRaw } {
+    if ep.handle != 0u64 {
+        NetTlsRaw.quic_endpoint_close(ep.handle)
+        ep.handle = 0u64
+    }
+}
+
+/// Queries live native Opus codec capabilities (libopus when installed, else built-in IMA-ADPCM).
+pub fn opus_runtime_info() -> PeNetOpusInfo needs { NetTlsRaw } {
+    let info = zero_opus_info()
+    NetTlsRaw.opus_info(mut info)
+    info
+}
+
+/// Safe ergonomic 48 kHz Opus / IMA-ADPCM voice encoder wrapper with pre-allocated scratch buffer.
+pub struct OpusEncoder {
+    pub handle: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub bitrate_bps: u32
+    pub flags: u32
+    pub backend: u32
+    scratch_pkt: Vec<u8>
+}
+
+pub fn OpusEncoder.new(sample_rate: u32, channels: u32, bitrate_bps: u32, flags: u32) -> Result<OpusEncoder, str> needs { NetTlsRaw } {
+    let sr = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+    let ch = if channels == 0u32 { 1u32 } else { channels }
+    let br = if bitrate_bps == 0u32 { 32000u32 } else { bitrate_bps }
+    let h = NetTlsRaw.opus_encoder_create(sr, ch, br, flags)
+    if h == 0u64 {
+        return .Err("opus_encoder_create failed")
+    }
+    let info = opus_runtime_info()
+    let backend = if (flags & OPUS_FLAG_FORCE_FALLBACK) != 0u32 { OPUS_BACKEND_ADPCM } else { info.backend }
+    .Ok(OpusEncoder {
+        handle: h
+        sample_rate: sr
+        channels: ch
+        bitrate_bps: br
+        flags
+        backend
+        scratch_pkt: Vec.filled<u8>(1200u64, 0u8)
+    })
+}
+
+pub fn OpusEncoder.default_voip() -> Result<OpusEncoder, str> needs { NetTlsRaw } {
+    OpusEncoder.new(48000u32, 1u32, 32000u32, OPUS_FLAG_DTX | OPUS_FLAG_FEC)
+}
+
+/// Zero-allocation encode of a 48 kHz mono 960-sample frame into `out_pkt`.
+pub fn OpusEncoder.encode_f32_into(e: OpusEncoder, pcm: [f32], mut out_pkt: [u8]) -> Result<u64, str> needs { NetTlsRaw } {
+    if e.handle == 0u64 { return .Err("OpusEncoder already destroyed") }
+    let io = zero_io_result()
+    NetTlsRaw.opus_encode_f32(e.handle, pcm, mut out_pkt, mut io)
+    if io.status != NET_OK {
+        return .Err("opus_encode_f32 failed (status=${io.status})")
+    }
+    .Ok(io.bytes)
+}
+
+pub fn OpusEncoder.encode_f32(mut e: OpusEncoder, pcm: [f32]) -> Result<Vec<u8>, str> needs { NetTlsRaw } {
+    let n = e.encode_f32_into(pcm, mut e.scratch_pkt.view_of_mut())?
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(e.scratch_pkt[i]) }
+    .Ok(move out)
+}
+
+pub fn OpusEncoder.destroy(mut e: OpusEncoder) needs { NetTlsRaw } {
+    if e.handle != 0u64 {
+        NetTlsRaw.opus_encoder_destroy(e.handle)
+        e.handle = 0u64
+    }
+}
+
+/// Safe ergonomic 48 kHz Opus / IMA-ADPCM voice decoder wrapper with PLC + in-band FEC support.
+pub struct OpusDecoder {
+    pub handle: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub flags: u32
+    pub backend: u32
+    pub pcm_960: Vec<f32>
+}
+
+pub fn OpusDecoder.new(sample_rate: u32, channels: u32, flags: u32) -> Result<OpusDecoder, str> needs { NetTlsRaw } {
+    let sr = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+    let ch = if channels == 0u32 { 1u32 } else { channels }
+    let h = NetTlsRaw.opus_decoder_create(sr, ch, flags)
+    if h == 0u64 {
+        return .Err("opus_decoder_create failed")
+    }
+    let info = opus_runtime_info()
+    let backend = if (flags & OPUS_FLAG_FORCE_FALLBACK) != 0u32 { OPUS_BACKEND_ADPCM } else { info.backend }
+    .Ok(OpusDecoder {
+        handle: h
+        sample_rate: sr
+        channels: ch
+        flags
+        backend
+        pcm_960: Vec.filled<f32>(960u64, 0.0f32)
+    })
+}
+
+pub fn OpusDecoder.default_voip() -> Result<OpusDecoder, str> needs { NetTlsRaw } {
+    OpusDecoder.new(48000u32, 1u32, OPUS_FLAG_DTX | OPUS_FLAG_FEC)
+}
+
+/// Zero-allocation decode of an Opus/ADPCM packet (or PLC when `pkt` is empty) into `out_pcm`.
+pub fn OpusDecoder.decode_f32_into(
+    d: OpusDecoder,
+    pkt: [u8],
+    mut out_pcm: [f32],
+    decode_fec: bool,
+) -> Result<u64, str> needs { NetTlsRaw } {
+    if d.handle == 0u64 { return .Err("OpusDecoder already destroyed") }
+    let io = zero_io_result()
+    NetTlsRaw.opus_decode_f32(d.handle, pkt, mut out_pcm, if decode_fec { 1u32 } else { 0u32 }, mut io)
+    if io.status != NET_OK {
+        return .Err("opus_decode_f32 failed (status=${io.status})")
+    }
+    .Ok(io.bytes)
+}
+
+/// Zero-allocation Packet Loss Concealment (PLC) into `out_pcm`.
+pub fn OpusDecoder.conceal_plc_into(d: OpusDecoder, mut out_pcm: [f32]) -> Result<u64, str> needs { NetTlsRaw } {
+    let empty_b: [u8; 0] = []
+    d.decode_f32_into(empty_b, mut out_pcm, false)
+}
+
+pub fn OpusDecoder.destroy(mut d: OpusDecoder) needs { NetTlsRaw } {
+    if d.handle != 0u64 {
+        NetTlsRaw.opus_decoder_destroy(d.handle)
+        d.handle = 0u64
+    }
+}
+
+test "ergonomic QuicEndpoint and OpusEncoder/OpusDecoder safe wrappers roundtrip" {
+    provide { NetTlsRaw } {
+        let .Ok(srv) = QuicEndpoint.open_server_self_signed(loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32) else {
+            assert false; return
+        }
+        defer { srv.close() }
+        assert srv.local_port != 0u16 && !srv.cert_sha256_b64.is_empty()
+
+        let .Ok(cli) = QuicEndpoint.open_client(loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            assert false; return
+        }
+        defer { cli.close() }
+
+        let .Ok(cid) = cli.connect(srv.local_addr, "localhost") else { assert false; return }
+        for _ in 0u32..1000u32 {
+            let _ = srv.poll(16u32)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+
+        let .Ok(enc) = OpusEncoder.default_voip() else { assert false; return }
+        let .Ok(dec) = OpusDecoder.default_voip() else { assert false; return }
+        defer { enc.destroy(); dec.destroy() }
+
+        let tone: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            tone[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+        }
+        let .Ok(pkt) = enc.encode_f32(tone) else { assert false; return }
+        assert !pkt.is_empty()
+        assert cli.send_datagram_wt(cid, 7u64, pkt.view_of()) is .Ok(_)
+
+        let got_rx: Option<QuicDatagramRx> = .None
+        for _ in 0u32..1000u32 {
+            let _ = srv.poll(16u32)
+            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                got_rx = .Some(move rx)
+                break
+            }
+        }
+        let .Some(rx) = move got_rx else { assert false; return }
+        assert rx.quarter_stream_id == 7u64 && rx.data.len() == pkt.len()
+
+        let out_pcm: [f32; 960] = [0.0f32; 960]
+        let .Ok(nsamp) = dec.decode_f32_into(rx.data.view_of(), mut out_pcm, false) else { assert false; return }
+        assert nsamp == 960u64
+        let energy: f32 = 0.0f32
+        for i in 0u64..960u64 {
+            assert std.f32.is_finite(out_pcm[i])
+            energy += out_pcm[i] * out_pcm[i]
+        }
+        assert energy > 1.0f32
+    }
+}

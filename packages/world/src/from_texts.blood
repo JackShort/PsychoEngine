@@ -380,6 +380,13 @@ fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
     if f.object("terrain") is .Some(t) { g.terrain = .Some(read_terrain(move t, mut f.found)) }
     if f.object("play") is .Some(p) { g.play = .Some(read_play_mode(move p, legacy_advisories, mut f.found)) }
     if f.object("budgets") is .Some(b) { g.budgets = .Some(read_budgets(move b, mut f.found)) }
+    if f.maybe("videos") is .Some(vv) {
+        g.videos = read_cutscene_videos(vv, "${f.path}.videos", mut f.found)
+    }
+    if f.maybe("inputContexts") is .Some(iv) {
+        g.input_contexts = read_input_contexts(iv, "${f.path}.inputContexts", mut f.found)
+    }
+    g.archetype_ecs = f.flag("archetypeEcs", false)
     // What an export says about the game. No part of a run
     let _ = f.take("release")
     // From before the battle mode went. An empty list, or the project belongs to it
@@ -433,6 +440,8 @@ priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issue
     if f.object("grade") is .Some(g) { e.grade = .Some(read_grade(move g, mut f.found)) }
     if f.object("lensOptics") is .Some(lo) { e.lens_optics = .Some(read_lens_optics(move lo, mut f.found)) }
     if f.object("colorLut") is .Some(cl) { e.color_lut = .Some(read_color_lut(move cl, mut f.found)) }
+    let has_shadow_mode = f.has("shadowMode")
+    let has_mega_lights = f.has("megaLights")
     let shadow_modes: [ShadowMode; 2] = [.Csm, .Vsm]
     e.shadow_mode = shadow_modes[f.choice("shadowMode", ["csm", "vsm"], 0u64)]
     e.mega_lights = f.flag("megaLights", false)
@@ -440,9 +449,345 @@ priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issue
     e.sky_model = sky_models[f.choice("skyModel", ["legacy", "hillaire"], 0u64)]
     let upscalers: [UpscalerMode; 3] = [.Tsr, .Metalfx, .MetalfxTemporal]
     e.upscaler = upscalers[f.choice("upscaler", ["tsr", "metalfx", "metalfxTemporal"], 0u64)]
+    if f.object("renderToggles") is .Some(rt) {
+        let toggles = read_render_toggles(move rt, mut f.found)
+        if !has_shadow_mode && toggles.vsm == .Some(true) { e.shadow_mode = .Vsm }
+        if !has_mega_lights && toggles.mega_lights is .Some(ml) { e.mega_lights = ml }
+        e.render_toggles = .Some(toggles)
+    }
     e.reflection_probes = f.reflection_probes()
     f.end([], mut issues)
     e
+}
+
+priv fn read_render_toggles(move f: Fields, mut issues: Vec<Issue>) -> RenderToggles {
+    let t = RenderToggles {
+        vsm: f.maybe_flag("vsm")
+        mega_lights: f.maybe_flag("megaLights")
+        hwrt_tlas: f.maybe_flag("hwrtTlas")
+        vis_binned: f.maybe_flag("visBinned")
+        hair_groom: f.maybe_flag("hairGroom")
+        rt_translucency: f.maybe_flag("rtTranslucency")
+        restir_gi_pt: f.maybe_flag("restirGiPt")
+        hdr10_display: f.maybe_flag("hdr10Display")
+        cross_vendor_upscale: f.maybe_flag("crossVendorUpscale")
+    }
+    f.end([], mut issues)
+    t
+}
+
+priv fn read_one_video_spec(move f: Fields, default_id: str, mut issues: Vec<Issue>) -> Option<CutsceneVideoSpec> {
+    let track_id = if f.has("id") {
+        f.text("id", default_id)
+    } else if f.has("trackId") {
+        f.text("trackId", default_id)
+    } else {
+        default_id.clone()
+    }
+    if !valid_id(track_id) {
+        f.issue("id", "needs a valid video track identifier")
+        f.leave(mut issues)
+        return .None
+    }
+    let asset_path = if f.has("source") {
+        f.text("source", "")
+    } else if f.has("uri") {
+        f.text("uri", "")
+    } else if f.has("assetPath") {
+        f.text("assetPath", "")
+    } else {
+        f.text("asset", "")
+    }
+    if asset_path.is_empty() { f.issue("source", "needs a video source URI or asset path") }
+
+    // Support both flat `mode` + target fields and structured `target: { mode, ... }`.
+    let mode_str = "fullscreen"
+    let letterbox = true
+    let widget_id = ""
+    let entity_id = ""
+    let material_slot: u32 = 0u32
+    if f.object("target") is .Some(tf) {
+        mode_str = if tf.has("mode") { tf.text("mode", "fullscreen") } else { tf.text("type", "fullscreen") }
+        letterbox = tf.flag("letterbox", true)
+        widget_id = if tf.has("widgetId") { tf.text("widgetId", "") } else { tf.text("widget", "") }
+        entity_id = if tf.has("entityId") {
+            tf.text("entityId", "")
+        } else if tf.has("entity") {
+            tf.text("entity", "")
+        } else if tf.has("surface") {
+            tf.text("surface", "")
+        } else {
+            tf.text("material", "")
+        }
+        material_slot = if tf.has("materialSlot") { tf.count("materialSlot", 0u32) } else { tf.count("slot", 0u32) }
+        tf.end([], mut f.found)
+    } else {
+        mode_str = f.text("mode", "fullscreen")
+        letterbox = f.flag("letterbox", true)
+        widget_id = if f.has("widgetId") {
+            f.text("widgetId", "")
+        } else if f.has("widget") {
+            f.text("widget", "")
+        } else {
+            f.text("targetWidget", "")
+        }
+        entity_id = if f.has("entityId") {
+            f.text("entityId", "")
+        } else if f.has("entity") {
+            f.text("entity", "")
+        } else if f.has("targetSurface") {
+            f.text("targetSurface", "")
+        } else if f.has("surface") {
+            f.text("surface", "")
+        } else {
+            f.text("targetMaterial", "")
+        }
+        material_slot = if f.has("materialSlot") { f.count("materialSlot", 0u32) } else { f.count("slot", 0u32) }
+    }
+
+    let target: CutsceneVideoTarget = match mode_str {
+        "fullscreen" | "Fullscreen" => .Fullscreen { letterbox }
+        "ui" | "uiPanel" | "UiPanel" => {
+            if widget_id.is_empty() { widget_id = track_id.clone() }
+            .UiPanel { widget_id: move widget_id }
+        }
+        "world" | "worldSurface" | "WorldSurface" => {
+            if entity_id.is_empty() { entity_id = track_id.clone() }
+            .WorldSurface { entity_id: move entity_id, material_slot }
+        }
+        _ => {
+            f.issue("mode", "expected fullscreen, ui, or world")
+            .Fullscreen { letterbox: true }
+        }
+    }
+
+    let start_tick = f.count("startTick", 0u32)
+    let duration_ticks = f.whole("durationTicks", 60i64, 1i64, 2147483647i64).to_u32()
+    let fps_num = f.whole("fpsNum", 60i64, 1i64, 1000i64).to_u32()
+    let fps_den = f.whole("fpsDen", 1i64, 1i64, 1000i64).to_u32()
+    let width = f.whole("width", 1920i64, 1i64, 16384i64).to_u32()
+    let height = f.whole("height", 1080i64, 1i64, 16384i64).to_u32()
+    let looping = f.flag("looping", false)
+    let skippable = f.flag("skippable", true)
+    let hold_input = f.flag("holdInput", match target { .Fullscreen { .. } => true, _ => false })
+    let audio_gain = f.within("audioGain", 1.0f32, 0.0f32, 4.0f32)
+    let hdr_pq = f.flag("hdrPq", false)
+    let auto_play = f.flag("autoPlay", false)
+
+    let skip_by = "all"
+    let skip_num = 1u32
+    let skip_den = 1u32
+    let strict_majority = false
+    if f.has("skipBy") {
+        let sb = f.text("skipBy", "all")
+        if sb == "one" || sb == "majority" || sb == "all" {
+            skip_by = move sb
+        } else {
+            f.issue("skipBy", "expected one, majority, or all")
+        }
+    }
+    if f.maybe("skipThreshold") is .Some(tv) {
+        match tv {
+            .Str { value } => {
+                if value == "one" || value == "majority" || value == "all" {
+                    skip_by = value.clone()
+                } else {
+                    f.issue("skipThreshold", "expected one, majority, all, ratio number, or {num,den}")
+                }
+            }
+            .Number { .. } => {
+                let ratio = tv.as_f64() ?? 1.0
+                if !(ratio > 0.0 && ratio <= 1.0) {
+                    f.issue("skipThreshold", "needs a number in (0, 1]")
+                } else {
+                    skip_by = "ratio"
+                    skip_num = std.num.max(1u32, std.f64.round(ratio * 1000.0).to_u32())
+                    skip_den = 1000u32
+                    strict_majority = false
+                }
+            }
+            .Object { .. } => {
+                if Fields.of(tv.clone(), "${f.path}.skipThreshold", mut f.found) is .Some(sf) {
+                    skip_by = "ratio"
+                    skip_num = sf.whole("num", 1i64, 1i64, 10000i64).to_u32()
+                    skip_den = sf.whole("den", 1i64, 1i64, 10000i64).to_u32()
+                    strict_majority = sf.flag("strictMajority", false)
+                    sf.end([], mut f.found)
+                }
+            }
+            _ => f.issue("skipThreshold", "expected string, number in (0, 1], or {num,den}")
+        }
+    }
+
+    f.end([], mut issues)
+    .Some(CutsceneVideoSpec {
+        track: CutsceneVideoTrack {
+            track_id: move track_id
+            asset_path: move asset_path
+            target: move target
+            start_tick
+            duration_ticks
+            fps_num
+            fps_den
+            width
+            height
+            looping
+            skippable
+            hold_input
+            audio_gain
+            hdr_pq
+        }
+        skip_by: move skip_by
+        skip_threshold_num: skip_num
+        skip_threshold_den: skip_den
+        strict_majority
+        auto_play
+    })
+}
+
+priv fn read_cutscene_videos(v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Vec<CutsceneVideoSpec> {
+    let out = Vec.new<CutsceneVideoSpec>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if Fields.of(items[i].clone(), "${path}[${i}]", mut issues) is .Some(vf) {
+                    if read_one_video_spec(move vf, "", mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if Fields.of(values[i].clone(), "${path}.${keys[i]}", mut issues) is .Some(vf) {
+                    if read_one_video_spec(move vf, keys[i], mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        _ => issues.push(Issue { path: path.clone(), message: "needs a list or map of cutscene video tracks" })
+    }
+    out
+}
+
+priv fn read_mover_component(move f: Fields, mut issues: Vec<Issue>) -> (MoverConfig, RootMotionSyncMode) {
+    let c = MoverConfig.default()
+    c.capsule_radius = f.within("capsuleRadius", c.capsule_radius, 0.05f32, 4.0f32)
+    c.standing_half_height = f.within("standingHalfHeight", c.standing_half_height, 0.05f32, 8.0f32)
+    if f.maybe_within("standingHeight", 0.2f32, 16.0f32) is .Some(sh) {
+        c.standing_half_height = pe_math.f32_max(0.05f32, sh * 0.5f32 - c.capsule_radius)
+    }
+    c.crouch_half_height = f.within("crouchHalfHeight", c.crouch_half_height, 0.05f32, 8.0f32)
+    if f.maybe_within("crouchHeight", 0.2f32, 16.0f32) is .Some(ch) {
+        c.crouch_half_height = pe_math.f32_max(0.05f32, ch * 0.5f32 - c.capsule_radius)
+    }
+    if c.crouch_half_height > c.standing_half_height {
+        f.issue("crouchHeight", "crouch height must not exceed standing height")
+        c.crouch_half_height = c.standing_half_height
+    }
+    c.crouch_resize_rate = f.within("crouchResizeRate", c.crouch_resize_rate, 0.1f32, 60.0f32)
+    c.headroom_margin = f.within("headroomMargin", c.headroom_margin, 0.0f32, 1.0f32)
+
+    c.walk_speed = f.within("walkSpeed", c.walk_speed, 0.1f32, 100.0f32)
+    c.sprint_speed = f.within("sprintSpeed", c.sprint_speed, 0.1f32, 200.0f32)
+    c.crouch_speed_scale = f.within("crouchSpeedScale", c.crouch_speed_scale, 0.05f32, 2.0f32)
+    c.ground_accel = f.within("groundAccel", c.ground_accel, 0.1f32, 500.0f32)
+    c.ground_decel = f.within("groundDecel", c.ground_decel, 0.1f32, 500.0f32)
+    c.air_accel = f.within("airAccel", c.air_accel, 0.0f32, 500.0f32)
+    c.gravity = f.within("gravity", c.gravity, 0.0f32, 200.0f32)
+    c.max_fall_speed = f.within("maxFallSpeed", c.max_fall_speed, 0.5f32, 300.0f32)
+    c.jump_speed = f.within("jumpSpeed", c.jump_speed, 0.0f32, 100.0f32)
+    c.walkable_min_ny = f.within("walkableMinNy", c.walkable_min_ny, 0.0f32, 1.0f32)
+    c.ground_snap_distance = f.within("groundSnapDistance", c.ground_snap_distance, 0.0f32, 2.0f32)
+    c.wall_skin = f.within("wallSkin", c.wall_skin, 0.0f32, 0.2f32)
+    c.wall_probe_distance = f.within("wallProbeDistance", c.wall_probe_distance, 0.05f32, 4.0f32)
+
+    c.min_ledge_height = f.within("minLedgeHeight", c.min_ledge_height, 0.05f32, 10.0f32)
+    c.max_mantle_height = f.within("maxMantleHeight", c.max_mantle_height, 0.1f32, 10.0f32)
+    if f.maybe_within("mantleHeight", 0.1f32, 10.0f32) is .Some(mh) { c.max_mantle_height = mh }
+    c.max_vault_height = f.within("maxVaultHeight", c.max_vault_height, 0.1f32, 10.0f32)
+    c.max_vault_thickness = f.within("maxVaultThickness", c.max_vault_thickness, 0.05f32, 5.0f32)
+    c.ledge_reach = f.within("ledgeReach", c.ledge_reach, 0.1f32, 5.0f32)
+    c.mantle_ticks = f.whole("mantleTicks", c.mantle_ticks.to_i64(), 1i64, 600i64).to_u32()
+    c.vault_ticks = f.whole("vaultTicks", c.vault_ticks.to_i64(), 1i64, 600i64).to_u32()
+    c.mantle_lift_fraction = f.within("mantleLiftFraction", c.mantle_lift_fraction, 0.1f32, 0.9f32)
+    c.vault_lift_fraction = f.within("vaultLiftFraction", c.vault_lift_fraction, 0.1f32, 0.9f32)
+    c.mantle_clearance_y = f.within("mantleClearanceY", c.mantle_clearance_y, 0.0f32, 2.0f32)
+    c.vault_clearance_y = f.within("vaultClearanceY", c.vault_clearance_y, 0.0f32, 2.0f32)
+    c.vault_landing_margin = f.within("vaultLandingMargin", c.vault_landing_margin, 0.0f32, 2.0f32)
+    c.vault_exit_speed = f.within("vaultExitSpeed", c.vault_exit_speed, 0.0f32, 30.0f32)
+
+    let water_swim = f.flag("waterSwim", true)
+    c.swim_entry_depth = f.within("swimEntryDepth", c.swim_entry_depth, 0.05f32, 20.0f32)
+    c.swim_exit_depth = f.within("swimExitDepth", c.swim_exit_depth, 0.0f32, 20.0f32)
+    if !water_swim { c.swim_entry_depth = MOVER_FAR_DIST }
+    c.swim_gravity = f.within("swimGravity", c.swim_gravity, 0.0f32, 100.0f32)
+    c.buoyancy_accel = f.within("buoyancyAccel", c.buoyancy_accel, 0.0f32, 100.0f32)
+    c.swim_quad_drag = f.within("swimQuadDrag", c.swim_quad_drag, 0.0f32, 20.0f32)
+    c.swim_linear_drag = f.within("swimLinearDrag", c.swim_linear_drag, 0.0f32, 20.0f32)
+    c.swim_accel = f.within("swimAccel", c.swim_accel, 0.1f32, 100.0f32)
+    c.swim_max_speed = f.within("swimMaxSpeed", c.swim_max_speed, 0.1f32, 50.0f32)
+    c.swim_vertical_accel = f.within("swimVerticalAccel", c.swim_vertical_accel, 0.0f32, 100.0f32)
+    c.swim_breach_speed = f.within("swimBreachSpeed", c.swim_breach_speed, 0.0f32, 50.0f32)
+
+    let climb_enabled = f.flag("climb", true)
+    c.climb_layer = f.count("climbLayer", c.climb_layer)
+    c.climb_reach = f.within("climbReach", c.climb_reach, 0.0f32, 5.0f32)
+    if !climb_enabled { c.climb_reach = 0.0f32 }
+    c.climb_max_abs_ny = f.within("climbMaxAbsNy", c.climb_max_abs_ny, 0.0f32, 1.0f32)
+    c.climb_speed = f.within("climbSpeed", c.climb_speed, 0.1f32, 30.0f32)
+    c.climb_standoff = f.within("climbStandoff", c.climb_standoff, 0.0f32, 1.0f32)
+    c.climb_reproject_max_step = f.within("climbReprojectMaxStep", c.climb_reproject_max_step, 0.01f32, 2.0f32)
+    c.wall_jump_push_speed = f.within("wallJumpPushSpeed", c.wall_jump_push_speed, 0.0f32, 50.0f32)
+    c.wall_jump_up_speed = f.within("wallJumpUpSpeed", c.wall_jump_up_speed, 0.0f32, 50.0f32)
+    c.wall_jump_lateral_speed = f.within("wallJumpLateralSpeed", c.wall_jump_lateral_speed, 0.0f32, 50.0f32)
+    c.climb_detach_cooldown_ticks = f.whole("climbDetachCooldownTicks", c.climb_detach_cooldown_ticks.to_i64(), 0i64, 600i64).to_u32()
+
+    c.root_motion_gravity = f.flag("rootMotionGravity", c.root_motion_gravity)
+    c.yaw_turn_rate = f.within("yawTurnRate", c.yaw_turn_rate, 0.1f32, 100.0f32)
+
+    let sync_mode: RootMotionSyncMode = .PhysicsDriven
+    if f.maybe("rootMotionSync") is .Some(rv) {
+        match rv {
+            .Bool { value } => {
+                if value { sync_mode = .FullRootMotion }
+            }
+            .Str { value } => {
+                sync_mode = match value {
+                    "physicsDriven" | "physics" => .PhysicsDriven
+                    "fullRootMotion" | "full" => .FullRootMotion
+                    "blendedRootMotion" | "blended" => .BlendedRootMotion { weight: 0.5f32 }
+                    _ => {
+                        f.issue("rootMotionSync", "expected physicsDriven, fullRootMotion, or blendedRootMotion")
+                        .PhysicsDriven
+                    }
+                }
+            }
+            .Number { .. } => {
+                let w = (rv.as_f64() ?? 0.0).to_f32()
+                if w <= 0.0f32 { sync_mode = .PhysicsDriven }
+                else if w >= 1.0f32 { sync_mode = .FullRootMotion }
+                else { sync_mode = .BlendedRootMotion { weight: w } }
+            }
+            .Object { .. } => {
+                if Fields.of(rv.clone(), "${f.path}.rootMotionSync", mut f.found) is .Some(rf) {
+                    let m = rf.text("mode", "blendedRootMotion")
+                    let w = rf.within("weight", 0.5f32, 0.0f32, 1.0f32)
+                    rf.end([], mut f.found)
+                    sync_mode = match m {
+                        "physicsDriven" | "physics" => .PhysicsDriven
+                        "fullRootMotion" | "full" => .FullRootMotion
+                        "blendedRootMotion" | "blended" => .BlendedRootMotion { weight: w }
+                        _ => .PhysicsDriven
+                    }
+                }
+            }
+            _ => f.issue("rootMotionSync", "expected boolean, string, number, or object")
+        }
+    }
+    f.end([], mut issues)
+    (move c, sync_mode)
 }
 
 priv fn read_lens_optics(move f: Fields, mut issues: Vec<Issue>) -> LensOptics {
@@ -667,6 +1012,7 @@ fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issu
     s.prefabs = read_prefabs(mut f)
     s.instances = read_instances(mut f)
     s.recipes = f.raw_texts("recipes")
+    s.archetype_ecs = f.flag("archetypeEcs", false)
     s.check_prefabs(f.path, mut f.found)
     f.end([], mut issues)
     s
@@ -714,6 +1060,11 @@ priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Ent
     }
     if c.object("SoftBody") is .Some(sb) {
         e.soft_body = .Some(read_softbody_spec(move sb, mut c.found))
+    }
+    if c.object("Mover") is .Some(mv) {
+        let (mcfg, msync) = read_mover_component(move mv, mut c.found)
+        e.mover = .Some(move mcfg)
+        e.mover_sync = msync
     }
     // Preserve top-level `Policy` and `Spot` components for `pe-npc` & `tests/e2e/npc_ai.py`!
     if c.maybe("Policy") is .Some(pv) {

@@ -46,6 +46,8 @@ priv struct RelayRoom {
     next_cid: u32
     /// `cid` to connection
     peers: std.Map<u32, u64>
+    /// The seats that peers speak for, with their `cid`. A peer speaks for one at a time.
+    seats: std.Map<u64, u32>
 }
 
 /// What a WebSocket connection is to the relay. Room 0 for a host that has not opened one yet, `cid` 0 for a host.
@@ -53,6 +55,8 @@ priv struct RelayRoom {
 priv struct RelayMember {
     room: u64
     cid: u32
+    /// The seat that it said it has
+    seat: Option<u64> = .None
 }
 
 /// A relay that its owner drives with `step`.
@@ -79,6 +83,8 @@ pub struct Relay {
     /// Hosts that have not opened a room, and until when they may
     priv opening: Vec<(u64, u64)>
     priv events: Vec<SocketEvent>
+    /// The servers that calls between peers go through, and offers, answers and candidates for seats that nobody has yet
+    priv calls: RelayRouter
 }
 
 pub fn Relay.open(cfg: RelayConfig, stop: Option<std.os.BorrowedFd>) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetworkError } {
@@ -103,6 +109,7 @@ pub fn Relay.open(cfg: RelayConfig, stop: Option<std.os.BorrowedFd>) -> Relay ne
         sockets: move sockets, token: match cfg.token { .Some(t) => .Some(t.clone()), .None => .None }
         allow_origins: move allow, secret, rooms: Vec.new<RelayRoom>(), opened: 0u64
         members: std.Map.new<u64, RelayMember>(), opening: Vec.new<(u64, u64)>(), events: Vec.new<SocketEvent>()
+        calls: RelayRouter.new(.None, max_rooms)
     }
 }
 
@@ -176,6 +183,7 @@ priv fn Relay.end_room(mut r: Relay, ri: u64, code: u16) {
         // To a peer it is always the other side that went
         r.sockets.end(peers[i], 1001u16)
     }
+    r.calls.close_room(r.rooms[ri].id)
     let _ = try r.rooms.swap_remove(ri)
 }
 
@@ -185,6 +193,7 @@ priv fn Relay.leave(mut r: Relay, conn: u64) {
     let .Some(ri) = r.room_at(m.room) else { return }
     if m.cid == 0u32 { r.end_room(ri, 1000u16); return }
     let _ = r.rooms[ri].peers.remove(m.cid)
+    if m.seat is .Some(seat) { let _ = r.rooms[ri].seats.remove(seat) }
     let _ = r.sockets.send(r.rooms[ri].host, .Text { text: "{\"type\":\"peer_closed\",\"cid\":${m.cid}}" })
 }
 
@@ -244,9 +253,11 @@ priv fn Relay.answer_in_room(mut r: Relay, conn: u64, request: HttpRequest, ri: 
             r.sockets.upgrade(conn, request, RELAY_MAX_PEER_FRAME)
             let _ = r.sockets.send(r.rooms[ri].host, .Text { text: "{\"type\":\"peer_join\",\"cid\":${cid}}" })
         }
+    } else if request.method == "GET" && rel == "ice-servers" {
+        r.reply(conn, 200u16, "application/json", cors, r.ice_servers(ri))
     } else if request.method == "GET" && rel == "transport.json" {
         let ws_url = "${r.base_ws}/r/${r.rooms[ri].id}/ws"
-        r.reply(conn, 200u16, "application/json", cors, "{\"transport\":\"ws\",\"relay\":true,\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${r.rooms[ri].lobby},\"spectators\":${r.rooms[ri].spectators}}")
+        r.reply(conn, 200u16, "application/json", cors, "{\"transport\":\"ws\",\"relay\":true,\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"iceServersPath\":\"./ice-servers\",\"rtcSignaling\":true,\"push\":true,\"binaryDelta\":true,\"lobby\":${r.rooms[ri].lobby},\"spectators\":${r.rooms[ri].spectators}}")
     } else {
         r.reply(conn, 404u16, "application/json", cors, "{\"message\":\"unknown relay room or route\"}")
     }
@@ -296,9 +307,92 @@ priv fn Relay.open_room(mut r: Relay, conn: u64, move frame: WsFrame, now: u64) 
         lobby: json_bool_field(asked, "lobby").unwrap_or(false)
         spectators: json_bool_field(asked, "spectators").unwrap_or(false)
         host: conn, expires_ns: now + ttl.to_u64() * 1_000_000_000u64, next_cid: 1u32, peers: std.Map.new<u32, u64>()
+        seats: std.Map.new<u64, u32>()
     })
     r.members.insert(conn, RelayMember { room: r.opened, cid: 0u32 })
+    // Nobody else picks ids, so a room under this one cannot be there
+    let _ = try r.calls.open_room(r.rooms[r.rooms.len() - 1u64].id, now / 1_000_000_000u64 + ttl.to_u64(), false, false, .None)
+    r.take_ice_servers(r.rooms.len() - 1u64, asked)
     let _ = r.sockets.send(conn, .Text { text: ready })
+}
+
+/// Takes the servers that the host names for calls. What is wrong with them changes nothing.
+priv fn Relay.take_ice_servers(mut r: Relay, ri: u64, said: std.json.Value) {
+    let .Object { keys, values } = said else { return }
+    let policy = IceTransportPolicy.All
+    let servers: Option<Vec<IceServerConfig>> = .None
+    for i in 0u64..keys.len() {
+        if keys[i] == "iceServers" {
+            servers = (try ice_servers_from_json(values[i])).ok()
+        } else if keys[i] == "iceTransportPolicy" {
+            if values[i] is .Str { value } { if (try IceTransportPolicy.parse(value)) is .Ok(p) { policy = p } }
+        }
+    }
+    if servers is .Some(list) { let _ = try r.calls.set_room_ice_servers(r.rooms[ri].id, move list, policy) }
+}
+
+priv fn Relay.ice_servers(r: Relay, ri: u64) -> str {
+    r.calls.room_ice_servers_json(r.rooms[ri].id) catch { _ => "{\"op\":\"rtc.ice_servers\",\"iceServers\":[],\"iceTransportPolicy\":\"all\"}" }
+}
+
+/// The connection that gets the calls for a seat: that of the peer which said that it has it. Peers that said
+/// nothing yet count through the seats in the order in which they came.
+priv fn Relay.at_seat(r: Relay, ri: u64, seat: u64) -> Option<u64> {
+    if r.rooms[ri].seats.lookup(seat) is .Some(cid) { return r.rooms[ri].peers.lookup(cid) }
+    if seat >= 0xffff_ffffu64 { return .None }
+    let .Some(conn) = r.rooms[ri].peers.lookup(seat.to_u32() + 1u32) else { return .None }
+    let .Some(m) = r.members.lookup(conn) else { return .None }
+    if m.seat is .Some(_) { .None } else { .Some(conn) }
+}
+
+/// Passes an offer, an answer or a candidate on. It waits here for a seat that nobody has.
+priv fn Relay.route_call(mut r: Relay, ri: u64, move sig: WebRtcSignalMessage) -> bool {
+    let seat = sig.to_seat
+    if (try r.calls.route_rtc_signal(r.rooms[ri].id, move sig)).is_err() { return false }
+    let .Some(conn) = r.at_seat(ri, seat) else { return true }
+    let waiting = r.calls.drain_rtc_signals(r.rooms[ri].id, seat) catch { _ => return true }
+    for i in 0u64..waiting.len() {
+        if r.sockets.send(conn, .Text { text: "{\"type\":\"push\",\"body\":${waiting[i].to_json()}}" }) { r.forwarded_frames += 1u64 }
+    }
+    true
+}
+
+/// The peer speaks for this seat from now on, unless another one said that it does.
+priv fn Relay.take_seat(mut r: Relay, ri: u64, conn: u64, seat: u64) -> bool {
+    let .Some(m) = r.members.lookup(conn) else { return false }
+    if r.rooms[ri].seats.lookup(seat) is .Some(other) { return other == m.cid }
+    if m.seat is .Some(old) { let _ = r.rooms[ri].seats.remove(old) }
+    r.rooms[ri].seats.insert(seat, m.cid)
+    r.members.insert(conn, RelayMember { room: m.room, cid: m.cid, seat: .Some(seat) })
+    true
+}
+
+/// What peers say to each other to set a call up. False for anything else.
+priv fn Relay.answer_call(mut r: Relay, ri: u64, conn: u64, op: str, said: std.json.Value) -> bool {
+    if op == "rtc.ice_servers" {
+        let _ = r.sockets.send(conn, .Text { text: r.ice_servers(ri) })
+    } else if op == "rtc.offer" || op == "rtc.answer" || op == "rtc.ice" {
+        let sig = WebRtcSignalMessage.from_json(said, .None) catch { _ => return true }
+        let (from, to) = (sig.from_seat, sig.to_seat)
+        let ok = r.take_seat(ri, conn, from) && r.route_call(ri, move sig)
+        let _ = r.sockets.send(conn, .Text { text: "{\"ok\":${ok},\"op\":${json_str_lit(op)},\"fromSeat\":${from},\"toSeat\":${to}}" })
+    } else if op == "rtc.poll" {
+        let own = match r.members.lookup(conn) { .Some(m) => m.seat ?? (m.cid - 1u32).to_u64(), .None => return true }
+        let seat = match json_u32_field(said, "seat") { .Some(n) => n.to_u64(), .None => own }
+        let ok = r.take_seat(ri, conn, seat)
+        let list = Vec.new<u8>()
+        if ok {
+            let waiting = r.calls.drain_rtc_signals(r.rooms[ri].id, seat) catch { _ => Vec.new<WebRtcSignalMessage>() }
+            for i in 0u64..waiting.len() {
+                if i > 0u64 { list.push(44u8) }
+                push_bytes(mut list, ws_str_to_vec(waiting[i].to_json()).view_of())
+            }
+        }
+        let _ = r.sockets.send(conn, .Text { text: "{\"ok\":${ok},\"seat\":${seat},\"signals\":[${std.text.from_utf8_lossy(list.view_of())}]}" })
+    } else {
+        return false
+    }
+    true
 }
 
 /// A frame of the host for the one peer that it names.
@@ -320,6 +414,15 @@ priv fn Relay.from_host(mut r: Relay, ri: u64, move frame: WsFrame) {
         let .Some(cid) = json_u32_field(said, "cid") else { return }
         let .Some(peer) = r.rooms[ri].peers.lookup(cid) else { return }
         if r.sockets.send(peer, .Text { text: json_with_cid(said, .None) }) { r.forwarded_frames += 1u64 }
+    } else {
+        let op = json_str_field(said, "op").unwrap_or(kind)
+        if op == "rtc.ice_servers" {
+            r.take_ice_servers(ri, said)
+            let _ = r.sockets.send(r.rooms[ri].host, .Text { text: r.ice_servers(ri) })
+        } else if op == "rtc.offer" || op == "rtc.answer" || op == "rtc.ice" {
+            let sig = WebRtcSignalMessage.from_json(said, .None) catch { _ => return }
+            let _ = r.route_call(ri, move sig)
+        }
     }
 }
 
@@ -328,6 +431,8 @@ priv fn Relay.from_peer(mut r: Relay, ri: u64, conn: u64, cid: u32, move frame: 
     if frame.opcode != .Text { r.sockets.end(conn, 1003u16); return }
     let said = std.json.Value.parse(std.text.from_utf8_lossy(frame.payload.view_of())) catch { _ => return }
     let kind = json_str_field(said, "type").unwrap_or("")
+    let op = json_str_field(said, "op").unwrap_or(kind.clone())
+    if r.answer_call(ri, conn, op, said) { return }
     if kind != "req" && kind != "media" && kind != "ping" { return }
     if r.sockets.send(r.rooms[ri].host, .Text { text: json_with_cid(said, .Some(cid)) }) {
         r.forwarded_frames += 1u64
@@ -607,4 +712,16 @@ pub fn RelayClient.push(mut rc: RelayClient, invitation: str, move reply: HostRe
 pub fn RelayClient.close(move rc: RelayClient) needs { std.sys.Net, std.sys.Clock } {
     let RelayClient { ws, room_id: _, url: _, ws_url: _, subscribers: _ } = move rc
     ws.close()
+}
+
+/// Configures STUN/TURN ICE servers on the live relay room over the host tunnel.
+pub fn RelayClient.configure_ice_servers(
+    mut rc: RelayClient,
+    servers: [IceServerConfig],
+    policy: IceTransportPolicy,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let msg = "{\"op\":\"rtc.ice_servers\",\"iceServers\":${ice_servers_to_json(servers)},\"iceTransportPolicy\":${json_str_lit(policy.as_str())}}"
+    rc.ws.send_text(msg)?
+    let .Some(fr) = rc.ws.recv_frame(3000u64)? else { fail net_err("relay closed waiting for rtc.ice_servers ack") }
+    utf8_from_slice(fr.payload.view_of())?
 }

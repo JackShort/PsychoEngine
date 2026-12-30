@@ -267,6 +267,78 @@ pub fn UpscalerMode.name(m: UpscalerMode) -> str {
     match m { .Tsr => "tsr", .Metalfx => "metalfx", .MetalfxTemporal => "metalfxTemporal" }
 }
 
+/// Optional per-scene rendering feature overrides (`game.environment.renderToggles`).
+/// Size: 18 B (`< 104 B`, `@derive(Copy)` safe).
+@derive(Copy, Eq, Show)
+pub struct RenderToggles {
+    pub vsm: Option<bool> = .None
+    pub mega_lights: Option<bool> = .None
+    pub hwrt_tlas: Option<bool> = .None
+    pub vis_binned: Option<bool> = .None
+    pub hair_groom: Option<bool> = .None
+    pub rt_translucency: Option<bool> = .None
+    pub restir_gi_pt: Option<bool> = .None
+    pub hdr10_display: Option<bool> = .None
+    pub cross_vendor_upscale: Option<bool> = .None
+}
+
+pub fn RenderToggles.default() -> RenderToggles {
+    RenderToggles {}
+}
+
+/// Authored cutscene / runtime video track specification in `game.json` (`"videos"`).
+@derive(Eq, Show)
+pub struct CutsceneVideoSpec {
+    pub track: CutsceneVideoTrack
+    /// Skip-voting policy: `"one"`, `"majority"`, `"all"`, or `"ratio"`.
+    pub skip_by: str = "all"
+    pub skip_threshold_num: u32 = 1u32
+    pub skip_threshold_den: u32 = 1u32
+    pub strict_majority: bool = false
+    /// When true, playback starts automatically at world open (beginning at `track.start_tick`).
+    pub auto_play: bool = false
+}
+
+pub fn CutsceneVideoSpec.clone_spec(s: CutsceneVideoSpec) -> CutsceneVideoSpec {
+    CutsceneVideoSpec {
+        track: s.track.clone()
+        skip_by: s.skip_by.clone()
+        skip_threshold_num: s.skip_threshold_num
+        skip_threshold_den: s.skip_threshold_den
+        strict_majority: s.strict_majority
+        auto_play: s.auto_play
+    }
+}
+
+@deterministic
+pub fn CutsceneVideoSpec.into_playback(spec: CutsceneVideoSpec, current_tick: u32) -> CutscenePlaybackState {
+    let st = CutscenePlaybackState.start(spec.track.clone(), current_tick)
+    if spec.skip_by == "one" || spec.skip_by == "majority" || spec.skip_by == "all" {
+        st.with_skip_by(spec.skip_by)
+    } else {
+        st.with_skip_threshold(spec.skip_threshold_num, spec.skip_threshold_den, spec.strict_majority)
+    }
+    st
+}
+
+/// Authored Enhanced Input mapping context entry in `game.json` (`"inputContexts"`).
+@derive(Eq, Show)
+pub struct InputContextSpec {
+    pub context: InputMappingContext
+    pub priority: i32 = 0i32
+    pub auto_enable: bool = true
+    pub seat: Option<u32> = .None
+}
+
+pub fn InputContextSpec.clone_spec(s: InputContextSpec) -> InputContextSpec {
+    InputContextSpec {
+        context: s.context.clone()
+        priority: s.priority
+        auto_enable: s.auto_enable
+        seat: s.seat
+    }
+}
+
 pub struct Environment {
     pub sun: [f32; 3]
     pub sun_strength: f32
@@ -290,6 +362,7 @@ pub struct Environment {
     pub upscaler: UpscalerMode = .Tsr
     pub lens_optics: Option<LensOptics> = .None
     pub color_lut: Option<ColorLutConfig> = .None
+    pub render_toggles: Option<RenderToggles> = .None
 }
 
 pub fn Environment.default() -> Environment {
@@ -315,6 +388,7 @@ pub fn Environment.default() -> Environment {
         upscaler: .Tsr
         lens_optics: .None
         color_lut: .None
+        render_toggles: .None
     }
 }
 
@@ -341,6 +415,7 @@ pub fn Environment.clone_env(e: Environment) -> Environment {
         upscaler: e.upscaler
         lens_optics: e.lens_optics
         color_lut: e.color_lut
+        render_toggles: e.render_toggles
     }
 }
 
@@ -633,6 +708,10 @@ pub struct Entity {
     pub transform: Transform
     pub body: Option<Body>
     pub soft_body: Option<SoftBodySpec> = .None
+    /// Optional Mover 2.0 character controller configuration (`components.Mover`).
+    pub mover: Option<MoverConfig> = .None
+    /// Default root-motion synchronization mode authored on `components.Mover`.
+    pub mover_sync: RootMotionSyncMode = .PhysicsDriven
     pub driver: Option<Driver> = .None
     pub visual: Option<VisualSpec>
     pub light: Option<LightSpec>
@@ -686,6 +765,8 @@ pub fn Entity.clone_entity(e: Entity) -> Entity {
         transform: e.transform
         body: match e.body { .Some(b) => .Some(b.clone_body()), .None => .None }
         soft_body: e.soft_body.clone()
+        mover: e.mover.clone()
+        mover_sync: e.mover_sync
         driver: match e.driver { .Some(d) => .Some(d.clone_driver()), .None => .None }
         visual: match e.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
         light: match e.light { .Some(l) => .Some(l.clone_light()), .None => .None }
@@ -714,6 +795,8 @@ pub struct SceneData {
     pub recipes: pe_codec.SortedMap<str>
     /// The copies of prefabs by the ID of their root
     pub instances: pe_codec.SortedMap<PrefabInstance>
+    /// Opt-in flag enabling `ArchetypeEcs` automatically on this scene.
+    pub archetype_ecs: bool = false
 }
 
 pub fn SceneData.new(name: str) -> SceneData {
@@ -724,6 +807,7 @@ pub fn SceneData.new(name: str) -> SceneData {
         prefabs: pe_codec.SortedMap.new<Prefab>()
         recipes: pe_codec.SortedMap.new<str>()
         instances: pe_codec.SortedMap.new<PrefabInstance>()
+        archetype_ecs: false
     }
 }
 
@@ -745,6 +829,7 @@ pub fn SceneData.clone_scene(s: SceneData) -> SceneData {
         prefabs: move pref
         recipes: s.recipes.clone_map()
         instances: move instances
+        archetype_ecs: s.archetype_ecs
     }
 }
 
@@ -769,6 +854,12 @@ pub struct Game {
     pub play: Option<Play>
     /// Optional custom WGSL material & post-processing graph (`game.gpu`).
     pub gpu: Option<ScreenGraph> = .None
+    /// Optional pre-rendered cutscene & runtime video tracks (`game.videos`).
+    pub videos: Vec<CutsceneVideoSpec> = Vec.new<CutsceneVideoSpec>()
+    /// Optional Enhanced Input mapping contexts (`game.inputContexts`).
+    pub input_contexts: Vec<InputContextSpec> = Vec.new<InputContextSpec>()
+    /// Opt-in flag enabling `ArchetypeEcs` automatically at world start (`game.archetypeEcs`).
+    pub archetype_ecs: bool = false
 }
 
 pub fn Game.default(id: str, name: str) -> Game {
@@ -789,10 +880,17 @@ pub fn Game.default(id: str, name: str) -> Game {
         description: ""
         play: .None
         gpu: .None
+        videos: Vec.new<CutsceneVideoSpec>()
+        input_contexts: Vec.new<InputContextSpec>()
+        archetype_ecs: false
     }
 }
 
 pub fn Game.clone_game(g: Game) -> Game {
+    let videos = Vec.with_capacity<CutsceneVideoSpec>(g.videos.len())
+    for i in 0u64..g.videos.len() { videos.push(g.videos[i].clone_spec()) }
+    let input_contexts = Vec.with_capacity<InputContextSpec>(g.input_contexts.len())
+    for i in 0u64..g.input_contexts.len() { input_contexts.push(g.input_contexts[i].clone_spec()) }
     Game {
         schema: g.schema
         id: g.id.clone()
@@ -810,6 +908,9 @@ pub fn Game.clone_game(g: Game) -> Game {
         description: g.description.clone()
         play: match g.play { .Some(p) => .Some(p.clone_play()), .None => .None }
         gpu: match g.gpu { .Some(sg) => .Some(sg.clone_graph()), .None => .None }
+        videos: move videos
+        input_contexts: move input_contexts
+        archetype_ecs: g.archetype_ecs
     }
 }
 

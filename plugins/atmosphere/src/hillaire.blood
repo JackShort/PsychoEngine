@@ -2120,6 +2120,10 @@ pub struct HillaireSkyGpu {
     pub aerial_volume_tex: pe_gpu_abi.Texture
     pub aerial_volume_view: pe_gpu_abi.TextureView
 
+    pub shader: pe_gpu_abi.ShaderModule
+    pub dome_shader: pe_gpu_abi.ShaderModule
+    pub resolve_shader: pe_gpu_abi.ShaderModule
+
     pub transmittance_pipe: pe_gpu_abi.ComputePipeline
     pub multiscatter_pipe: pe_gpu_abi.ComputePipeline
     pub sky_view_pipe: pe_gpu_abi.ComputePipeline
@@ -2135,6 +2139,10 @@ pub struct HillaireSkyGpu {
     pub dome_bridge_bg: Option<pe_gpu_abi.BindGroup>
     pub aerial_resolve_pipe: pe_gpu_abi.RenderPipeline
     pub aerial_resolve_bg: Option<pe_gpu_abi.BindGroup>
+    pub bound_dome_id: u32
+    pub bound_scene_id: u32
+    pub bound_depth_id: u32
+    pub bound_depth_lease: Option<gpu.ResourceId>
 
     pub last_medium: Option<HillaireMediumGpu>
     pub last_view: Option<HillaireViewGpu>
@@ -2264,13 +2272,72 @@ pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu
         multiscatter_tex, multiscatter_view,
         sky_view_tex, sky_view_view,
         aerial_volume_tex, aerial_volume_view,
+        shader, dome_shader, resolve_shader,
         transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe,
         transmittance_bg, multiscatter_bg, sky_view_bg, aerial_bg,
         dome_bridge_pipe, dome_bridge_bg: .None,
         aerial_resolve_pipe, aerial_resolve_bg: .None,
+        bound_dome_id: 0u32, bound_scene_id: 0u32, bound_depth_id: 0u32, bound_depth_lease: .None,
         last_medium: .None, last_view: .None, last_frustum: HillaireFrustum.default(),
         dirty_medium: false, dirty_view: false, dirty_dome: false,
         medium_updates: 0u32, view_updates: 0u32, dome_updates: 0u32, resolve_passes: 0u32,
+    }
+}
+
+/// Binds raw texture view IDs (including live `PainterStageCtx` `ImageView` IDs such as
+/// `canvas.depth`) for `stormDome` bridging and `.SkyAndAtmosphere` sky + aerial resolve.
+/// Caches bindings by view ID + lease so steady-state frames allocate 0 bind groups.
+pub fn HillaireSkyGpu.bind_output_ids(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    dome_view_id: u32,
+    scene_view_id: u32,
+    depth_view_id: u32,
+    depth_lease: Option<gpu.ResourceId> = .None,
+) fails { pe_plugin.PluginError } {
+    if dome_view_id != 0u32 {
+        let dome_ok = g.bound_dome_id == dome_view_id && (g.dome_bridge_bg is .Some(_))
+        if !dome_ok {
+            if std.mem.replace(mut g.dome_bridge_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_d) {
+                let _ = device.retire_resource(old_d.lease)
+            }
+            let dome_bg = device.create_bind_group(g.dome_bridge_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: dome_view_id, offset: 0u32, size: 0u32 },
+            ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            g.dome_bridge_bg = .Some(dome_bg)
+            g.bound_dome_id = dome_view_id
+            g.dirty_dome = true
+        }
+    }
+    if scene_view_id != 0u32 && depth_view_id != 0u32 {
+        let resolve_ok = g.bound_scene_id == scene_view_id
+            && g.bound_depth_id == depth_view_id
+            && g.bound_depth_lease == depth_lease
+            && (g.aerial_resolve_bg is .Some(_))
+        if !resolve_ok {
+            if std.mem.replace(mut g.aerial_resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_r) {
+                let _ = device.retire_resource(old_r.lease)
+            }
+            let resolve_bg = device.create_bind_group(g.aerial_resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.resolve_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.aerial_volume_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.transmittance_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: scene_view_id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32 },
+            ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            g.aerial_resolve_bg = .Some(resolve_bg)
+            g.bound_scene_id = scene_view_id
+            g.bound_depth_id = depth_view_id
+            g.bound_depth_lease = depth_lease
+        }
     }
 }
 
@@ -2283,29 +2350,47 @@ pub fn HillaireSkyGpu.bind_outputs(
     scene_view: pe_gpu_abi.TextureView,
     depth_view: pe_gpu_abi.TextureView,
 ) fails { pe_plugin.PluginError } {
-    if g.dome_bridge_bg is .Some(old_d) { let _ = device.retire_resource(old_d.lease) }
-    if g.aerial_resolve_bg is .Some(old_r) { let _ = device.retire_resource(old_r.lease) }
-    let dome_bg = device.create_bind_group(g.dome_bridge_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: dome_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let resolve_bg = device.create_bind_group(g.aerial_resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.resolve_buf.id, offset: 0u32, size: 96u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.aerial_volume_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.transmittance_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: scene_view.id, offset: 0u32, size: 0u32 },
-        pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view.id, offset: 0u32, size: 0u32 },
-    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    g.dome_bridge_bg = .Some(dome_bg)
-    g.aerial_resolve_bg = .Some(resolve_bg)
-    g.dirty_dome = true
+    g.bind_output_ids(mut device, dome_view.id, scene_view.id, depth_view.id, .Some(depth_view.lease))?
+}
+
+/// Retires every GPU buffer, texture, texture view, sampler, shader module, pipeline, and
+/// bind group owned by `HillaireSkyGpu` so teardown leaks 0 GPU leases.
+pub fn HillaireSkyGpu.retire_all(mut g: HillaireSkyGpu, mut device: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut g.dome_bridge_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = device.retire_resource(bg.lease)
+    }
+    if std.mem.replace(mut g.aerial_resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = device.retire_resource(bg.lease)
+    }
+    let _ = device.retire_resource(g.transmittance_bg.lease)
+    let _ = device.retire_resource(g.multiscatter_bg.lease)
+    let _ = device.retire_resource(g.sky_view_bg.lease)
+    let _ = device.retire_resource(g.aerial_bg.lease)
+    let _ = device.retire_resource(g.transmittance_pipe.lease)
+    let _ = device.retire_resource(g.multiscatter_pipe.lease)
+    let _ = device.retire_resource(g.sky_view_pipe.lease)
+    let _ = device.retire_resource(g.aerial_pipe.lease)
+    let _ = device.retire_resource(g.dome_bridge_pipe.lease)
+    let _ = device.retire_resource(g.aerial_resolve_pipe.lease)
+    let _ = device.retire_resource(g.shader.lease)
+    let _ = device.retire_resource(g.dome_shader.lease)
+    let _ = device.retire_resource(g.resolve_shader.lease)
+    let _ = device.retire_resource(g.transmittance_view.lease)
+    let _ = device.retire_resource(g.transmittance_tex.lease)
+    let _ = device.retire_resource(g.multiscatter_view.lease)
+    let _ = device.retire_resource(g.multiscatter_tex.lease)
+    let _ = device.retire_resource(g.sky_view_view.lease)
+    let _ = device.retire_resource(g.sky_view_tex.lease)
+    let _ = device.retire_resource(g.aerial_volume_view.lease)
+    let _ = device.retire_resource(g.aerial_volume_tex.lease)
+    let _ = device.retire_resource(g.linear_clamp.lease)
+    let _ = device.retire_resource(g.medium_buf.lease)
+    let _ = device.retire_resource(g.view_buf.lease)
+    let _ = device.retire_resource(g.resolve_buf.lease)
+    g.bound_dome_id = 0u32
+    g.bound_scene_id = 0u32
+    g.bound_depth_id = 0u32
+    g.bound_depth_lease = .None
 }
 
 /// Uploads per-frame camera unprojection & resolve flags for `.SkyAndAtmosphere` compositing.

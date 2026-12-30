@@ -11,7 +11,7 @@
 namespace pe_script
 
 /// Bump when the generated `sdk.invoke` wrapper changes so older cached dylibs are rebuilt.
-priv const SDK_INVOKE_WRAPPER_VERSION: u64 = 1u64
+priv const SDK_INVOKE_WRAPPER_VERSION: u64 = 2u64
 
 /// One registered gameplay library passed to [[invoke_sdk_library]].
 pub struct SdkLibraryFile {
@@ -841,6 +841,7 @@ pub fn compute_sdk_invoke_cache_key(libraries: Vec<SdkLibraryFile>) -> str {
     let all = std.bytes.Bytes.new()
     all.push_str("${VENOM_TOOLCHAIN}\nsdk_invoke:${SDK_INVOKE_WRAPPER_VERSION}\n${host_target_triple()}\n")
     for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    for f in KITS_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
     for l in sorted {
         all.push_str("${std.json.encode(l.id)} ${std.json.encode(l.script_id)} ${pe_codec.digest_str(l.source)}\n")
     }
@@ -1065,14 +1066,16 @@ priv fn write_sdk_invoke_workspace(
     abi_tag: world.ScriptAbiTag,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${cache_dir}/artifacts")?
-    for d in ["pe-play/src", "scripts/src", "entry/src"] {
+    for d in ["pe-play/src", "pe-kits/src", "scripts/src", "entry/src"] {
         std.sys.Fs.make_dir_all("${root}/${d}")?
     }
-    put_text("${root}/workspace.blood", "Workspace { members: [\"pe-play\", \"scripts\", \"entry\"] }\n")?
+    put_text("${root}/workspace.blood", "Workspace { members: [\"pe-play\", \"pe-kits\", \"scripts\", \"entry\"] }\n")?
     for f in PLAY_FILES { put_text("${root}/pe-play/${f.0}", f.1)? }
+    for f in KITS_FILES { put_text("${root}/pe-kits/${f.0}", f.1)? }
     let play = "Dep { name: \"pe-play\", caps: [] }"
-    put_text("${root}/scripts/package.blood", "Package { name: \"scripts\", caps: [], deps: [${play}] }\n")?
-    put_text("${root}/entry/package.blood", "Package { name: \"entry\", caps: [], deps: [${play}, Dep { name: \"scripts\", caps: [] }], ffi: Ffi { symbols: [\"pe_script_abi_tag\", \"pe_script_run\"] } }\n")?
+    let kits = "Dep { name: \"pe-kits\", caps: [] }"
+    put_text("${root}/scripts/package.blood", "Package { name: \"scripts\", caps: [], deps: [${play}, ${kits}] }\n")?
+    put_text("${root}/entry/package.blood", "Package { name: \"entry\", caps: [], deps: [${play}, ${kits}, Dep { name: \"scripts\", caps: [] }], ffi: Ffi { symbols: [\"pe_script_abi_tag\", \"pe_script_run\"] } }\n")?
 
     // Deduplicate script_ids (two library IDs may point at the same script file)
     let kept_files: Vec<str> = []

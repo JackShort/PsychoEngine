@@ -710,7 +710,10 @@ pub fn Frame.sound_clock(f: Frame) -> SoundClock {
     SoundClock { tick: f.tick, sample: f.tick.to_u64() * 800u64, samples_per_tick: 800u32, rate: 48000u32 }
 }
 /// The value of a parameter of the sound.
-pub fn Frame.sound_value(mut f: Frame, name: str, @caller site: std.Site) -> Option<f64> { f.named<f64>(site, VALUE_SOUND_PARAMETERS, name, "sound parameter") }
+pub fn Frame.sound_value(mut f: Frame, name: str, @caller site: std.Site) -> Option<f64> {
+    if name.starts_with("__pe.") { return .None }
+    f.named<f64>(site, VALUE_SOUND_PARAMETERS, name, "sound parameter")
+}
 /// How far a playing sound is.
 pub fn Frame.sound_cursor<T: std.Json>(mut f: Frame, instance: str, @caller site: std.Site) -> Option<T> {
     f.named<T>(site, VALUE_SOUND_CURSORS, instance, "sound cursor")
@@ -823,6 +826,101 @@ pub fn mix(x: u32) -> u32 {
     v = v ^ (v >> 15)
     v = v * 2221713035u32
     v ^ (v >> 16)
+}
+
+// --- Enhanced Input, Mover 2.0, Cutscene Video & ArchetypeEcs Queries
+
+priv fn Frame.bridge_f32(f: Frame, key: str) -> Option<f32> {
+    let w = f.l.word(key)
+    if w == NONE { return .None }
+    let .Some(text) = f.value_text(VALUE_SOUND_PARAMETERS, w) else { return .None }
+    match (try std.json.decode<f64>(text)) {
+        .Ok(n) => .Some(n.to_f32())
+        .Err(_) => .None
+    }
+}
+
+/// Evaluates an Enhanced Input action's 3D value (`[x, y, z]`) for the active seat.
+pub fn Frame.action_value(f: Frame, action: str) -> [f32; 3] {
+    f.action_value_of(f.seat, action)
+}
+
+/// Evaluates an Enhanced Input action's 3D value (`[x, y, z]`) for `seat`.
+pub fn Frame.action_value_of(f: Frame, seat: u32, action: str) -> [f32; 3] {
+    let x = f.bridge_f32("__pe.ei.${seat}.${action}.x") ?? 0.0f32
+    let y = f.bridge_f32("__pe.ei.${seat}.${action}.y") ?? 0.0f32
+    let z = f.bridge_f32("__pe.ei.${seat}.${action}.z") ?? 0.0f32
+    [x, y, z]
+}
+
+/// Evaluates an Enhanced Input 1D / digital action value for the active seat.
+pub fn Frame.action_axis(f: Frame, action: str) -> f32 {
+    f.action_value_of(f.seat, action)[0u64]
+}
+
+/// Evaluates an Enhanced Input 2D action value for the active seat.
+pub fn Frame.action_axis2d(f: Frame, action: str) -> [f32; 2] {
+    let v = f.action_value_of(f.seat, action)
+    [v[0u64], v[1u64]]
+}
+
+/// Returns the [[TRIGGER_NONE]]..[[TRIGGER_CANCELED]] event code for `action` on the active seat.
+pub fn Frame.action_event(f: Frame, action: str) -> u32 {
+    f.action_event_of(f.seat, action)
+}
+
+/// Returns the [[TRIGGER_NONE]]..[[TRIGGER_CANCELED]] event code for `action` on `seat`.
+pub fn Frame.action_event_of(f: Frame, seat: u32, action: str) -> u32 {
+    let v = f.bridge_f32("__pe.ei.${seat}.${action}.ev") ?? 0.0f32
+    if v < 0.0f32 { 0u32 } else { v.to_u32() }
+}
+
+/// Returns true iff Enhanced Input `action` fired [[TRIGGER_TRIGGERED]] this tick on the active seat.
+pub fn Frame.action_triggered(f: Frame, action: str) -> bool {
+    f.action_triggered_of(f.seat, action)
+}
+
+/// Returns true iff Enhanced Input `action` fired [[TRIGGER_TRIGGERED]] this tick on `seat`.
+pub fn Frame.action_triggered_of(f: Frame, seat: u32, action: str) -> bool {
+    f.action_event_of(seat, action) == TRIGGER_TRIGGERED
+}
+
+/// Returns the `[0.0, 1.0]` trigger progress (e.g. Hold / Tap / Pulse) for `action` on the active seat.
+pub fn Frame.action_progress(f: Frame, action: str) -> f32 {
+    f.bridge_f32("__pe.ei.${f.seat}.${action}.p") ?? 0.0f32
+}
+
+/// Returns the active Mover 2.0 locomotion mode code (`MOVER_MODE_*`) for actor `who`,
+/// or [[MOVER_MODE_NONE]] if the actor has no Mover 2.0 controller.
+pub fn Frame.mover_mode<W: Who>(f: Frame, who: W) -> u32 {
+    let id = who.look_up(f)
+    if id.index == NONE { return MOVER_MODE_NONE }
+    let name = f.name(id)
+    let v = f.bridge_f32("__pe.mv.${name}.mode") ?? 0.0f32
+    if v < 0.0f32 { 0u32 } else { v.to_u32() }
+}
+
+/// Canonical string label for a [[Frame.mover_mode]] code (`"walking"`, `"crouching"`, etc.).
+pub fn mover_mode_name(mode: u32) -> str {
+    let names: [str; 9] = ["", "walking", "falling", "crouching", "mantling", "vaulting", "swimming", "climbing", "rootMotionLocked"]
+    if mode.to_u64() < 9u64 { names[mode.to_u64()].clone() } else { "" }
+}
+
+/// Returns true iff cutscene/runtime video `track_id` (or any track when `track_id == ""`) is active.
+pub fn Frame.video_active(f: Frame, track_id: str) -> bool {
+    let key = if track_id.len() == 0u64 { "__pe.vid.any" } else { "__pe.vid.${track_id}.act" }
+    (f.bridge_f32(key) ?? 0.0f32) > 0.5f32
+}
+
+/// Returns true iff a blocking fullscreen cutscene video is currently holding gameplay input.
+pub fn Frame.video_holding_input(f: Frame) -> bool {
+    (f.bridge_f32("__pe.vid.hold") ?? 0.0f32) > 0.5f32
+}
+
+/// Number of live entities currently simulated by `ArchetypeEcs` (`0` when disabled).
+pub fn Frame.ecs_count(f: Frame) -> u64 {
+    let v = f.bridge_f32("__pe.ecs.cnt") ?? 0.0f32
+    if v < 0.0f32 { 0u64 } else { v.to_u64() }
 }
 "#
 
@@ -2473,6 +2571,42 @@ pub fn hash_text(b: [u8]) -> u64 {
     for c in b { h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211u64) }
     h ^ (h >> 29)
 }
+
+/// Enhanced Input trigger event codes exposed via [[Frame.action_event]].
+pub const TRIGGER_NONE: u32 = 0u32
+pub const TRIGGER_STARTED: u32 = 1u32
+pub const TRIGGER_ONGOING: u32 = 2u32
+pub const TRIGGER_TRIGGERED: u32 = 3u32
+pub const TRIGGER_COMPLETED: u32 = 4u32
+pub const TRIGGER_CANCELED: u32 = 5u32
+
+/// Mover 2.0 locomotion mode codes exposed via [[Frame.mover_mode]].
+pub const MOVER_MODE_NONE: u32 = 0u32
+pub const MOVER_MODE_WALKING: u32 = 1u32
+pub const MOVER_MODE_FALLING: u32 = 2u32
+pub const MOVER_MODE_CROUCHING: u32 = 3u32
+pub const MOVER_MODE_MANTLING: u32 = 4u32
+pub const MOVER_MODE_VAULTING: u32 = 5u32
+pub const MOVER_MODE_SWIMMING: u32 = 6u32
+pub const MOVER_MODE_CLIMBING: u32 = 7u32
+pub const MOVER_MODE_ROOT_MOTION_LOCKED: u32 = 8u32
+
+/// Per-tick Mover 2.0 character movement command (`< 104 B`, `@derive(Copy)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct MoverCommand {
+    pub move_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub stick: [f32; 2] = [0.0f32, 0.0f32]
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub jump_pressed: bool = false
+    pub jump_held: bool = false
+    pub crouch: bool = false
+    pub sprint: bool = false
+    pub climb_grab: bool = false
+    pub climb_drop: bool = false
+}
+
+pub fn MoverCommand.default() -> MoverCommand { MoverCommand {} }
 "#
 
 priv const PLAY_TRANSPORT: str = r#"/// A bounded call across two freestanding Wasm instances. Function pointers and
@@ -3510,6 +3644,160 @@ pub fn Frame.span_end(mut f: Frame, name: str) { f.tell(TELL_END, name, std.fuel
 pub fn Frame.counter(mut f: Frame, name: str, delta: f64, unit: str) { f.tell(TELL_COUNTER, name, delta, unit) }
 pub fn Frame.gauge(mut f: Frame, name: str, value: f64, unit: str) { f.tell(TELL_GAUGE, name, value, unit) }
 pub fn Frame.track(mut f: Frame, name: str, value: f64, unit: str) { f.tell(TELL_TRACK, name, value, unit) }
+
+// --- Enhanced Input, Mover 2.0, Cutscene Video, SoftBody & ArchetypeEcs
+
+/// Pushes an authored Enhanced Input mapping context onto the active seat's input stack.
+pub fn Frame.push_input_context(mut f: Frame, context_id: str, priority: i32 = 0i32, @caller site: std.Site) {
+    f.push_input_context_for(f.seat, context_id, priority, site)
+}
+
+/// Pushes an authored Enhanced Input mapping context onto `seat`'s input stack at `priority`.
+pub fn Frame.push_input_context_for(mut f: Frame, seat: u32, context_id: str, priority: i32 = 0i32, @caller site: std.Site) {
+    let payload = "{\"context\":${std.json.encode(context_id)},\"priority\":${priority},\"seat\":${seat}}"
+    f.wish_with(site, OP_EVENT, "__pe.input.push", payload)
+}
+
+/// Pops an Enhanced Input mapping context from the active seat's input stack.
+pub fn Frame.pop_input_context(mut f: Frame, context_id: str, @caller site: std.Site) {
+    f.pop_input_context_for(f.seat, context_id, site)
+}
+
+/// Pops an Enhanced Input mapping context from `seat`'s input stack.
+pub fn Frame.pop_input_context_for(mut f: Frame, seat: u32, context_id: str, @caller site: std.Site) {
+    let payload = "{\"context\":${std.json.encode(context_id)},\"seat\":${seat}}"
+    f.wish_with(site, OP_EVENT, "__pe.input.pop", payload)
+}
+
+/// Supplies this tick's movement input for a Mover 2.0 character actor.
+pub fn Frame.mover_input<W: Who>(
+    mut f: Frame,
+    who: W,
+    move_dir: [f32; 3],
+    yaw: f32 = 0.0f32,
+    jump_pressed: bool = false,
+    crouch: bool = false,
+    sprint: bool = false,
+    @caller site: std.Site,
+) {
+    let cmd = MoverCommand {
+        move_dir
+        yaw
+        jump_pressed
+        jump_held: jump_pressed
+        crouch
+        sprint
+        ..MoverCommand.default()
+    }
+    f.mover_input_cmd<W>(who, cmd, site)
+}
+
+/// Supplies a complete [[MoverCommand]] (including stick, pitch, climb grab/drop) for a Mover 2.0 actor.
+pub fn Frame.mover_input_cmd<W: Who>(mut f: Frame, who: W, cmd: MoverCommand, @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let name = f.name(id)
+    let payload = "{\"id\":${std.json.encode(name)},\"move\":${std.json.encode(cmd.move_dir)},\"stick\":${std.json.encode(cmd.stick)},\"yaw\":${std.json.encode(cmd.yaw)},\"pitch\":${std.json.encode(cmd.pitch)},\"jumpPressed\":${cmd.jump_pressed},\"jumpHeld\":${cmd.jump_held},\"crouch\":${cmd.crouch},\"sprint\":${cmd.sprint},\"climbGrab\":${cmd.climb_grab},\"climbDrop\":${cmd.climb_drop}}"
+    f.wish_with(site, OP_EVENT, "__pe.mover.input", payload)
+}
+
+/// Supplies a [[MoverCommand]] paired with an explicit root-motion sync mode (`"physicsDriven"`,
+/// `"fullRootMotion"`, `"blendedRootMotion"`) and per-tick local root delta `[dx, dy, dz, deltaYaw]`.
+pub fn Frame.mover_root_input<W: Who>(
+    mut f: Frame,
+    who: W,
+    cmd: MoverCommand,
+    sync_mode: str,
+    root_delta: [f32; 4],
+    @caller site: std.Site,
+) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let name = f.name(id)
+    let payload = "{\"id\":${std.json.encode(name)},\"move\":${std.json.encode(cmd.move_dir)},\"stick\":${std.json.encode(cmd.stick)},\"yaw\":${std.json.encode(cmd.yaw)},\"pitch\":${std.json.encode(cmd.pitch)},\"jumpPressed\":${cmd.jump_pressed},\"jumpHeld\":${cmd.jump_held},\"crouch\":${cmd.crouch},\"sprint\":${cmd.sprint},\"climbGrab\":${cmd.climb_grab},\"climbDrop\":${cmd.climb_drop},\"syncMode\":${std.json.encode(sync_mode)},\"rootDelta\":${std.json.encode(root_delta)}}"
+    f.wish_with(site, OP_EVENT, "__pe.mover.input", payload)
+}
+
+/// Starts deterministic cutscene or runtime video playback for `track_id` (using `game.json`
+/// `"videos"` metadata if registered, or a default fullscreen track).
+pub fn Frame.play_video(mut f: Frame, track_id: str, @caller site: std.Site) {
+    let payload = "{\"id\":${std.json.encode(track_id)}}"
+    f.wish_with(site, OP_EVENT, "__pe.video.play", payload)
+}
+
+/// Starts deterministic video playback with explicit asset URI, target mode (`"fullscreen"`,
+/// `"ui"`, `"world"`), duration in ticks, and input-hold policy.
+pub fn Frame.play_video_asset(
+    mut f: Frame,
+    track_id: str,
+    asset_path: str,
+    mode: str = "fullscreen",
+    duration_ticks: u32 = 60u32,
+    hold_input: bool = true,
+    @caller site: std.Site,
+) {
+    let payload = "{\"id\":${std.json.encode(track_id)},\"asset\":${std.json.encode(asset_path)},\"mode\":${std.json.encode(mode)},\"duration\":${duration_ticks},\"holdInput\":${hold_input}}"
+    f.wish_with(site, OP_EVENT, "__pe.video.play", payload)
+}
+
+/// Casts a deterministic cutscene video skip vote for the active seat on `track_id`.
+pub fn Frame.vote_skip_video(mut f: Frame, track_id: str, @caller site: std.Site) {
+    let payload = "{\"id\":${std.json.encode(track_id)},\"seat\":${f.seat}}"
+    f.wish_with(site, OP_EVENT, "__pe.video.vote_skip", payload)
+}
+
+/// Casts a deterministic cutscene video skip vote for `seat` out of `total_seats` on `track_id`.
+pub fn Frame.vote_skip_video_seat(mut f: Frame, track_id: str, seat: u32, total_seats: u32, @caller site: std.Site) {
+    let payload = "{\"id\":${std.json.encode(track_id)},\"seat\":${seat},\"totalSeats\":${total_seats}}"
+    f.wish_with(site, OP_EVENT, "__pe.video.vote_skip", payload)
+}
+
+/// Applies a uniform linear impulse distributed across all dynamic vertices of a live SoftBody actor.
+pub fn Frame.softbody_impulse<W: Who>(mut f: Frame, who: W, impulse: [f32; 3], @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let name = f.name(id)
+    let payload = "{\"id\":${std.json.encode(name)},\"impulse\":${std.json.encode(impulse)}}"
+    f.wish_with(site, OP_EVENT, "__pe.softbody.impulse", payload)
+}
+
+/// Applies a linear impulse directly to vertex `vertex` of a live SoftBody actor.
+pub fn Frame.softbody_vertex_impulse<W: Who>(mut f: Frame, who: W, vertex: u32, impulse: [f32; 3], @caller site: std.Site) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let name = f.name(id)
+    let payload = "{\"id\":${std.json.encode(name)},\"vertex\":${vertex},\"impulse\":${std.json.encode(impulse)}}"
+    f.wish_with(site, OP_EVENT, "__pe.softbody.vertex_impulse", payload)
+}
+
+/// Spawns `count` dynamic movers into `ArchetypeEcs` (auto-enabling ECS if not yet active).
+pub fn Frame.ecs_spawn(
+    mut f: Frame,
+    position: [f32; 3],
+    velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    accel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    count: u32 = 1u32,
+    @caller site: std.Site,
+) {
+    let payload = "{\"count\":${count},\"position\":${std.json.encode(position)},\"velocity\":${std.json.encode(velocity)},\"accel\":${std.json.encode(accel)}}"
+    f.wish_with(site, OP_EVENT, "__pe.ecs.spawn", payload)
+}
+
+/// Spawns a single dynamic mover into `ArchetypeEcs` and auto-syncs its position to scene actor `who`.
+pub fn Frame.ecs_spawn_bound<W: Who>(
+    mut f: Frame,
+    who: W,
+    position: [f32; 3],
+    velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    accel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    @caller site: std.Site,
+) {
+    let id = f.need(site, who)
+    if id.index == NONE { return }
+    let name = f.name(id)
+    let payload = "{\"count\":1,\"position\":${std.json.encode(position)},\"velocity\":${std.json.encode(velocity)},\"accel\":${std.json.encode(accel)},\"bind\":${std.json.encode(name)}}"
+    f.wish_with(site, OP_EVENT, "__pe.ecs.spawn", payload)
+}
 "#
 
 /// Every file above with its place in the package.

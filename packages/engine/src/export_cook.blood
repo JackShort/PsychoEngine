@@ -1954,6 +1954,123 @@ priv struct StreamHlodBucket {
     assets: pe_codec.SortedMap<bool>
     best_vol: f32
     color: str
+    roughness: f32
+    metallic: f32
+    hlod1_asset: str
+    hlod1_triangles: u32
+    impostor_asset: str
+    impostor_cards: u32
+    cooked_digest: str
+}
+
+priv struct StreamCookedHlodEntry {
+    id: str
+    local_min: pe_math.Vec3
+    local_max: pe_math.Vec3
+    color: str
+    roughness: f32
+    metallic: f32
+    hlod1_asset: str
+    hlod1_triangles: u32
+    hlod1_digest: str
+    impostor_asset: str
+    impostor_digest: str
+    impostor_cards: u32
+}
+
+priv fn stream_parse_vec3_json(v: std.json.Value, key: str) -> Option<[f32; 3]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 3u64 { return .None }
+    .Some([
+        (items[0u64].as_f64() ?? 0.0).to_f32(),
+        (items[1u64].as_f64() ?? 0.0).to_f32(),
+        (items[2u64].as_f64() ?? 0.0).to_f32(),
+    ])
+}
+
+priv fn stream_push_cooked_clusters_from_list(
+    items: [std.json.Value],
+    cell: world.CellCoord,
+    cell_size: u32,
+    mut seen: pe_codec.SortedMap<bool>,
+    mut out: Vec<StreamCookedHlodEntry>,
+) {
+    let sf = cell_size.to_f32()
+    let half = 0.5f32 * sf
+    let ox = cell.x.to_f32() * sf
+    let oy = cell.y.to_f32() * sf
+    let oz = cell.z.to_f32() * sf
+    let cell_min_x = ox - half
+    let cell_max_x = ox + half
+    let cell_min_z = oz - half
+    let cell_max_z = oz + half
+
+    for i in 0u64..items.len() {
+        let cv = items[i]
+        let cid = j_opt_str(cv, "id") ?? ""
+        if !cid.is_empty() && seen.contains(cid) { continue }
+        let .Some(wmin) = stream_parse_vec3_json(cv, "boundsMin") else { continue }
+        let .Some(wmax) = stream_parse_vec3_json(cv, "boundsMax") else { continue }
+        let overlaps_xz = wmax[0u64] >= cell_min_x && wmin[0u64] <= cell_max_x
+            && wmax[2u64] >= cell_min_z && wmin[2u64] <= cell_max_z
+        if !overlaps_xz { continue }
+        if !cid.is_empty() { let _ = seen.insert(cid.clone(), true) }
+        let lmin = pe_math.Vec3.new(wmin[0u64] - ox, wmin[1u64] - oy, wmin[2u64] - oz)
+        let lmax = pe_math.Vec3.new(wmax[0u64] - ox, wmax[1u64] - oy, wmax[2u64] - oz)
+        let color = j_opt_str(cv, "dominantColor") ?? "#9aa0a6"
+        let rough = match cv.get_view("roughness") { .Some(rv) => (rv.as_f64() ?? 0.80).to_f32(), .None => 0.80f32 }
+        let metal = match cv.get_view("metallic") { .Some(mv) => (mv.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+        let h1_asset = j_opt_str(cv, "hlod1Asset") ?? ""
+        let h1_tris = match cv.get_view("hlod1Triangles") { .Some(tv) => (tv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        let h1_dig = j_opt_str(cv, "hlod1Digest") ?? ""
+        let imp_asset = j_opt_str(cv, "impostorAsset") ?? ""
+        let imp_dig = j_opt_str(cv, "impostorDigest") ?? ""
+        let imp_cards = match cv.get_view("impostorCardCount") { .Some(nv) => (nv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        out.push(StreamCookedHlodEntry {
+            id: move cid
+            local_min: lmin
+            local_max: lmax
+            color: move color
+            roughness: pe_math.f32_clamp(rough, 0.04f32, 1.0f32)
+            metallic: pe_math.f32_clamp(metal, 0.0f32, 1.0f32)
+            hlod1_asset: move h1_asset
+            hlod1_triangles: h1_tris
+            hlod1_digest: move h1_dig
+            impostor_asset: move imp_asset
+            impostor_digest: move imp_dig
+            impostor_cards: imp_cards
+        })
+    }
+}
+
+/// Scans `p.scene.recipes` for cooked PCG HLOD summaries (`geometry.hlod.*` or
+/// `geometry.output.*.info.hlod.cookedClusters`) overlapping `cell`.
+priv fn stream_collect_cooked_pcg_hlod(
+    p: Project,
+    cell: world.CellCoord,
+    cell_size: u32,
+) -> Vec<StreamCookedHlodEntry> {
+    let out = Vec.new<StreamCookedHlodEntry>()
+    if p.scene.recipes.is_empty() { return out }
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.recipes.len() {
+        let .Some(rk) = p.scene.recipes.key_at(i) else { continue }
+        let .Some(raw) = p.scene.recipes.val_at_view(i) else { continue }
+        if !rk.starts_with("geometry.hlod.") && !rk.starts_with("geometry.output.") { continue }
+        let parsed = std.json.Value.parse(raw) catch { _ => continue }
+        if rk.starts_with("geometry.hlod.") {
+            if parsed.get_view("clusters") is .Some(.List { items }) {
+                stream_push_cooked_clusters_from_list(items.view_of(), cell, cell_size, mut seen, mut out)
+            }
+        } else if parsed.get_view("info") is .Some(info_v) {
+            if info_v.get_view("hlod") is .Some(hlod_v) {
+                if hlod_v.get_view("cookedClusters") is .Some(.List { items }) {
+                    stream_push_cooked_clusters_from_list(items.view_of(), cell, cell_size, mut seen, mut out)
+                }
+            }
+        }
+    }
+    out
 }
 
 priv struct StreamCellBuilt {
@@ -2296,6 +2413,13 @@ priv fn stream_build_cell_package(
             assets: pe_codec.SortedMap.new<bool>()
             best_vol: -1.0f32
             color: ""
+            roughness: 0.80f32
+            metallic: 0.0f32
+            hlod1_asset: ""
+            hlod1_triangles: 0u32
+            impostor_asset: ""
+            impostor_cards: 0u32
+            cooked_digest: ""
         })
     }
     for vi in 0u64..visuals.len() {
@@ -2328,6 +2452,47 @@ priv fn stream_build_cell_package(
             buckets[q].best_vol = vol
             buckets[q].color = v.color.clone()
         }
+    }
+    // Fold persisted cooked PCG HLOD mesh/impostor summaries (`author_ops.blood`) into `StreamHlodBucket`s.
+    let cooked_hlods = stream_collect_cooked_pcg_hlod(p, cell, sw.size)
+    for ci in 0u64..cooked_hlods.len() {
+        let ch = cooked_hlods[ci]
+        let ctr = ch.local_min.add(ch.local_max).scale(0.5f32)
+        let q: u64 = (if ctr.x >= 0.0f32 { 1u64 } else { 0u64 }) | (if ctr.z >= 0.0f32 { 2u64 } else { 0u64 })
+        all_min = all_min.min(ch.local_min)
+        all_max = all_max.max(ch.local_max)
+        if !buckets[q].used {
+            buckets[q].used = true
+            buckets[q].color = ch.color.clone()
+        }
+        buckets[q].min = buckets[q].min.min(ch.local_min)
+        buckets[q].max = buckets[q].max.max(ch.local_max)
+        buckets[q].count += 1u32
+        buckets[q].models += 1u32
+        buckets[q].color = ch.color.clone()
+        buckets[q].roughness = ch.roughness
+        buckets[q].metallic = ch.metallic
+        if !ch.hlod1_asset.is_empty() {
+            buckets[q].hlod1_asset = ch.hlod1_asset.clone()
+            buckets[q].hlod1_triangles = buckets[q].hlod1_triangles.saturating_add(ch.hlod1_triangles)
+            let _ = buckets[q].assets.insert(ch.hlod1_asset.clone(), true)
+            let _ = assets.insert(ch.hlod1_asset.clone(), StreamAssetRef {
+                role: "hlod_mesh", format: "vmd1", digest: ch.hlod1_digest.clone(), instances: 1u32,
+            })
+        }
+        if !ch.impostor_asset.is_empty() {
+            buckets[q].impostor_asset = ch.impostor_asset.clone()
+            buckets[q].impostor_cards = buckets[q].impostor_cards.saturating_add(ch.impostor_cards)
+            let _ = buckets[q].assets.insert(ch.impostor_asset.clone(), true)
+            let _ = assets.insert(ch.impostor_asset.clone(), StreamAssetRef {
+                role: "hlod_impostor", format: "imp", digest: ch.impostor_digest.clone(), instances: 1u32,
+            })
+        }
+        if !ch.hlod1_digest.is_empty() {
+            buckets[q].cooked_digest = ch.hlod1_digest.clone()
+        }
+        static_visuals += 1u32
+        model_visuals += 1u32
     }
     let (hmin, hmax, hrad) = if static_visuals > 0u32 {
         let r = all_max.sub(all_min).scale(0.5f32).length()
@@ -2419,6 +2584,21 @@ priv fn stream_build_cell_package(
         jb.push_raw(",\"modelCount\":"); jb.push_u64(b.models.to_u64())
         jb.push_raw(",\"assets\":"); jb.push_str_list(bassets.view_of())
         jb.push_raw(",\"dominantColor\":"); jb.push_str(b.color)
+        if !b.hlod1_asset.is_empty() || !b.impostor_asset.is_empty() {
+            jb.push_raw(",\"roughness\":"); jb.push_f32(stream_round_mm(b.roughness))
+            jb.push_raw(",\"metallic\":"); jb.push_f32(stream_round_mm(b.metallic))
+            if !b.hlod1_asset.is_empty() {
+                jb.push_raw(",\"hlod1Asset\":"); jb.push_str(b.hlod1_asset)
+                jb.push_raw(",\"hlod1Triangles\":"); jb.push_u64(b.hlod1_triangles.to_u64())
+            }
+            if !b.impostor_asset.is_empty() {
+                jb.push_raw(",\"impostorAsset\":"); jb.push_str(b.impostor_asset)
+                jb.push_raw(",\"impostorCardCount\":"); jb.push_u64(b.impostor_cards.to_u64())
+            }
+            if !b.cooked_digest.is_empty() {
+                jb.push_raw(",\"cookedDigest\":"); jb.push_str(b.cooked_digest)
+            }
+        }
         jb.push_byte(125u8)
     }
     jb.push_raw("]}}")

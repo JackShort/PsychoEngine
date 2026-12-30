@@ -55,7 +55,7 @@ fn air_sun_shadow(p:vec3f)->f32{
     return 1.;
 }
 fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
-    if f.counts.z==0u{return vec3f(0.);}
+    if f.counts.z==0u||(f.shading.x&(1u<<28u))!=0u{return vec3f(0.);}
     let list=lamp_list(p);
     var light=vec3f(0.);
     for(var i=0u;i<list.count;i++){
@@ -345,6 +345,87 @@ fn restir_di_air_reservoir(light_id:u32,weight_w:f32,p:vec3f,ray:vec3f,sigma:f32
     let phase=medium_phase(dot(ray,wi),phase_g);
     let vis=local_visibility(light_id,lamp,p,vec3f(0.));
     return min(power,vec3f(50.))*(vis*phase*exp(-sigma*dist_v)*weight_w);
+}
+
+
+
+
+
+@group(1) @binding(1) var<storage,read> mega_froxel_scatter:array<vec4f>;
+@group(1) @binding(2) var<uniform> mega_froxel_dims:vec4u;
+@group(1) @binding(3) var<uniform> mega_froxel_params:vec4f;
+fn mega_sample_froxel(uv:vec2f,dist:f32)->vec3f{
+    let fx=mega_froxel_dims.x;
+    let fy=mega_froxel_dims.y;
+    let fz=mega_froxel_dims.z;
+    if fx==0u||fy==0u||fz==0u{return vec3f(0.);}
+    let near_m=max(mega_froxel_params.x,.05);
+    let far_m=max(mega_froxel_params.y,near_m+1.);
+    if dist<near_m||dist>far_m{return vec3f(0.);}
+    let tz=clamp(log2(max(dist,near_m)/near_m)/max(log2(far_m/near_m),1e-4),0.,1.);
+    let cx=clamp(uv.x*f32(fx)-.5,0.,f32(fx-1u));
+    let cy=clamp(uv.y*f32(fy)-.5,0.,f32(fy-1u));
+    let cz=clamp(tz*f32(fz)-.5,0.,f32(fz-1u));
+    let x0=u32(floor(cx));let x1=min(x0+1u,fx-1u);let wx=cx-f32(x0);
+    let y0=u32(floor(cy));let y1=min(y0+1u,fy-1u);let wy=cy-f32(y0);
+    let z0=u32(floor(cz));let z1=min(z0+1u,fz-1u);let wz=cz-f32(z0);
+    let stride_z=fx*fy;
+    let s000=mega_froxel_scatter[z0*stride_z+y0*fx+x0].rgb;
+    let s100=mega_froxel_scatter[z0*stride_z+y0*fx+x1].rgb;
+    let s010=mega_froxel_scatter[z0*stride_z+y1*fx+x0].rgb;
+    let s110=mega_froxel_scatter[z0*stride_z+y1*fx+x1].rgb;
+    let s001=mega_froxel_scatter[z1*stride_z+y0*fx+x0].rgb;
+    let s101=mega_froxel_scatter[z1*stride_z+y0*fx+x1].rgb;
+    let s011=mega_froxel_scatter[z1*stride_z+y1*fx+x0].rgb;
+    let s111=mega_froxel_scatter[z1*stride_z+y1*fx+x1].rgb;
+    let c00=mix(s000,s100,wx);let c10=mix(s010,s110,wx);
+    let c01=mix(s001,s101,wx);let c11=mix(s011,s111,wx);
+    let c0=mix(c00,c10,wy);let c1=mix(c01,c11,wy);
+    return max(mix(c0,c1,wz),vec3f(0.));
+}
+@compute @workgroup_size(8,8)
+fn integrate_medium_megalights(@builtin(global_invocation_id) id:vec3u){
+    let size=textureDimensions(medium_grid);
+    if any(id.xy>=size.xy){return;}
+    let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
+    let start=1.+f.air_reach.x;
+    let step=log2((1.+air_extent())/start)/f32(size.z-1u);
+    var throughput=1.;
+    var radiance=vec3f(0.);
+    var lo=f.air_reach.x;
+    var first=0.;
+    if clip_directed(){
+        first=near_along(normalize(camera_ray(uv)));
+    }
+    let has_base=mega_froxel_dims.w!=0u;
+    let fog_sigma=max(mega_froxel_params.z,0.);
+    let mega_gain=max(mega_froxel_params.w,0.);
+    textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
+    for(var z=1u;z<size.z;z++){
+        let hi=start*exp2(f32(z)*step)-1.;
+        let stride=max(0.,hi-max(lo,first));
+        let mid_d=.5*(max(lo,first)+hi);
+        lo=hi;
+        let base_cell=select(vec4f(0.),textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0),has_base);
+        let unseen=has_base&&(base_cell.a<0.);
+        var sigma=select(max(0.,base_cell.a),0.,unseen);
+        var scatter=select(max(vec3f(0.),base_cell.rgb),vec3f(0.),unseen);
+        if !unseen&&mega_gain>0.{
+            let ml=mega_sample_froxel(uv,mid_d);
+            let eff_sigma=max(sigma,fog_sigma);
+            scatter+=ml*(eff_sigma*mega_gain);
+            sigma=eff_sigma;
+        }
+        if sigma>1e-5&&throughput>.001{
+            let trans=exp(-stride*sigma);
+            radiance+=throughput*(1.-trans)*scatter/sigma;
+            throughput*=trans;
+        }else if throughput>.001{
+            radiance+=throughput*scatter*stride;
+        }
+        textureStore(medium_grid,vec3u(id.xy,z),vec4f(min(radiance,vec3f(64.)),throughput));
+        if unseen{break;}
+    }
 }
 "#
 
@@ -6136,6 +6217,8 @@ pub const WGSL_LIGHT: str = r#"
 
 
 @group(0) @binding(39) var sun_pair:texture_depth_2d_array;
+const SHADE_MEGA_LIGHTS:u32=1u<<28u;
+/*OE_VSM_BINDINGS*/
 struct Probe {
 
 
@@ -6187,8 +6270,9 @@ struct Incident{
 
 
 fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
-    let light=lights[index];
     var result:Incident;
+    if ((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&24u)==0u){return result;}
+    let light=lights[index];
     if light.color_watts.w<=0.{return result;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
     let r2=sq(light.pos_radius.w);
@@ -6270,6 +6354,7 @@ fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
 
 
 fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
+    if (f.shading.x&SHADE_MEGA_LIGHTS)!=0u{return 0.;}
     let light=lights[index];
     if light.color_watts.w<=0.{return 0.;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
@@ -6494,6 +6579,7 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{return umbra_on(p,n,n,wide,px)
 
 
 fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
+   /*OE_VSM_UMBRA*/
    let count=f.cascade.x;
    var lit=0.;var share=1.;
    var i=SUN_DETAIL;var edge=1.;
@@ -6968,9 +7054,11 @@ struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 /*OE_MATERIAL_VIRTUAL*/
 /*OE_RTT_DECL*/
 /*OE_BAKED_DECL*/
+/*OE_BINDLESS_DECL*/
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
+    /*OE_BINDLESS_COLOR*/
     return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
 }
 struct SurfaceSample{
@@ -6979,6 +7067,7 @@ struct SurfaceSample{
 fn loaded(slot:u32)->bool{return surfaces.layer[slot].x>0.&&(u32(surfaces.layer[slot].z)&32u)==0u;}
 fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
     /*OE_VIRTUAL_PAIR*/
+    /*OE_BINDLESS_PAIR*/
     let config=surfaces.layer[slot];
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
     var tex:vec4f;
@@ -7322,11 +7411,111 @@ fn model_joint(index:u32,previous:bool)->mat4x4f{
     return model_joints[index].current;
 }
 const JOINT_MASK=0x000fffffu;
+
+
+const SKIN_DQ_FLAG:u32=0x20000000u;
+const SKIN_DQ_COMPACT_FLAG:u32=0x80000000u;
+struct SkinDq{qr:vec4f,qd:vec4f,sc:vec3f}
+fn skin_mat3_to_quat(x:vec3f,y:vec3f,z:vec3f)->vec4f{
+    if z.z<=0.{
+        let most=1.-z.z;let rest=y.y-x.x;
+        if rest<=0.{
+            let four=max(most-rest,1e-12);let k=.5*inverseSqrt(four);
+            return vec4f(four*k,(x.y+y.x)*k,(x.z+z.x)*k,(y.z-z.y)*k);
+        }
+        let four=max(most+rest,1e-12);let k=.5*inverseSqrt(four);
+        return vec4f((x.y+y.x)*k,four*k,(y.z+z.y)*k,(z.x-x.z)*k);
+    }
+    let most=1.+z.z;let rest=y.y+x.x;
+    if rest<=0.{
+        let four=max(most-rest,1e-12);let k=.5*inverseSqrt(four);
+        return vec4f((x.z+z.x)*k,(y.z+z.y)*k,four*k,(x.y-y.x)*k);
+    }
+    let four=max(most+rest,1e-12);let k=.5*inverseSqrt(four);
+    return vec4f((y.z-z.y)*k,(z.x-x.z)*k,(x.y-y.x)*k,four*k);
+}
+fn skin_quat_trans_to_dq(qr:vec4f,t:vec3f)->vec4f{
+    return vec4f(
+        .5*(t.x*qr.w+t.y*qr.z-t.z*qr.y),
+        .5*(-t.x*qr.z+t.y*qr.w+t.z*qr.x),
+        .5*(t.x*qr.y-t.y*qr.x+t.z*qr.w),
+        .5*(-t.x*qr.x-t.y*qr.y-t.z*qr.z),
+    );
+}
+fn skin_mat4_to_dq(m:mat4x4f)->SkinDq{
+    let sx=length(m[0].xyz);let sy=length(m[1].xyz);let sz=length(m[2].xyz);
+    if (sx+sy+sz)<1e-6{return SkinDq(vec4f(0.,0.,0.,1.),vec4f(0.),vec3f(0.));}
+    let rx=m[0].xyz/max(sx,1e-6);
+    let ry=m[1].xyz/max(sy,1e-6);
+    let rz=m[2].xyz/max(sz,1e-6);
+    let det_sign=select(1.,-1.,dot(rx,cross(ry,rz))<0.);
+    let qr=normalize(skin_mat3_to_quat(rx,ry,rz*det_sign));
+    let qd=skin_quat_trans_to_dq(qr,m[3].xyz);
+    return SkinDq(qr,qd,vec3f(sx,sy,sz*det_sign));
+}
+fn skin_read_compact_dq(index:u32,previous:bool)->SkinDq{
+    let pair=model_joints[index>>1u];
+    var raw=pair.current;
+    if (index&1u)!=0u{raw=pair.old;}
+    let qr=select(raw[0],raw[2],previous);
+    let qd=select(raw[1],raw[3],previous);
+    return SkinDq(qr,qd,vec3f(1.));
+}
+fn skin_load_dq(index:u32,previous:bool,compact:bool)->SkinDq{
+    if compact{return skin_read_compact_dq(index,previous);}
+    return skin_mat4_to_dq(model_joint(index,previous));
+}
+fn skin_dq_to_mat4(qr_in:vec4f,qd_in:vec4f,sc:vec3f)->mat4x4f{
+    let len2=dot(qr_in,qr_in);
+    if len2<1e-12{return mat4x4f(vec4f(0.),vec4f(0.),vec4f(0.),vec4f(0.,0.,0.,1.));}
+    let inv_len=inverseSqrt(len2);
+    let nr=qr_in*inv_len;
+    let nd=(qd_in-nr*(dot(qr_in,qd_in)*inv_len*inv_len))*inv_len;
+    let x2=nr.x+nr.x;let y2=nr.y+nr.y;let z2=nr.z+nr.z;
+    let xx=nr.x*x2;let xy=nr.x*y2;let xz=nr.x*z2;
+    let yy=nr.y*y2;let yz=nr.y*z2;let zz=nr.z*z2;
+    let wx=nr.w*x2;let wy=nr.w*y2;let wz=nr.w*z2;
+    let c0=vec4f((1.-(yy+zz))*sc.x,(xy+wz)*sc.x,(xz-wy)*sc.x,0.);
+    let c1=vec4f((xy-wz)*sc.y,(1.-(xx+zz))*sc.y,(yz+wx)*sc.y,0.);
+    let c2=vec4f((xz+wy)*sc.z,(yz-wx)*sc.z,(1.-(xx+yy))*sc.z,0.);
+    let tx=2.*(-nd.w*nr.x+nd.x*nr.w-nd.y*nr.z+nd.z*nr.y);
+    let ty=2.*(-nd.w*nr.y+nd.y*nr.w-nd.z*nr.x+nd.x*nr.z);
+    let tz=2.*(-nd.w*nr.z+nd.z*nr.w-nd.x*nr.y+nd.y*nr.x);
+    return mat4x4f(c0,c1,c2,vec4f(tx,ty,tz,1.));
+}
+fn skin_deform_dq(v:ModelVertex,joint_base:u32,previous:bool,compact:bool)->mat4x4f{
+    let joint=v.joints+vec4u(joint_base-1u);
+    let w=v.weights;
+    let d0=skin_load_dq(joint.x,previous,compact);
+    var br=d0.qr*w.x;
+    var bd=d0.qd*w.x;
+    var sc=d0.sc*w.x;
+    if w.y>0.{
+        let d1=skin_load_dq(joint.y,previous,compact);
+        let s1=select(1.,-1.,dot(d0.qr,d1.qr)<0.);
+        br+=d1.qr*(w.y*s1);bd+=d1.qd*(w.y*s1);sc+=d1.sc*w.y;
+    }
+    if w.z>0.{
+        let d2=skin_load_dq(joint.z,previous,compact);
+        let s2=select(1.,-1.,dot(d0.qr,d2.qr)<0.);
+        br+=d2.qr*(w.z*s2);bd+=d2.qd*(w.z*s2);sc+=d2.sc*w.z;
+    }
+    if w.w>0.{
+        let d3=skin_load_dq(joint.w,previous,compact);
+        let s3=select(1.,-1.,dot(d0.qr,d3.qr)<0.);
+        br+=d3.qr*(w.w*s3);bd+=d3.qd*(w.w*s3);sc+=d3.sc*w.w;
+    }
+    return skin_dq_to_mat4(br,bd,sc);
+}
 fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
     let joint_base=instance.refs.y&JOINT_MASK;
     if joint_base==0u{return m;}
+    let skin_flags=instance.custom_mat.z;
+    if (skin_flags&(SKIN_DQ_FLAG|SKIN_DQ_COMPACT_FLAG))!=0u{
+        return m*skin_deform_dq(v,joint_base,previous,(skin_flags&SKIN_DQ_COMPACT_FLAG)!=0u);
+    }
     let joint=v.joints+vec4u(joint_base-1u);
     let weights=v.weights;
     var skin=model_joint(joint.x,previous)*weights.x;
@@ -16974,6 +17163,8 @@ const RESTIR_PFLAG_WRITE_RADIANCE: u32 = 2u;
 const RESTIR_PFLAG_TEMPORAL_RESET: u32 = 4u;
 const RESTIR_PFLAG_USE_SHADOW_RAYS: u32 = 8u;
 const RESTIR_PFLAG_FORCE_FINAL_VIS: u32 = 16u;
+const RESTIR_PFLAG_USE_SCENE_BVH: u32 = 32u;
+const RESTIR_BVH_LEAF_BIT: u32 = 0x80000000u;
 
 
 struct RestirParams {
@@ -17023,6 +17214,11 @@ struct RestirSurface {
     albedo_metal: vec4f,
     motion_id: vec4f,
 }
+
+
+
+
+
 
 
 struct RestirOccluder {
@@ -17497,6 +17693,85 @@ fn restir_ray_hits_aabb(
     return exit_t >= enter;
 }
 
+fn restir_ray_hits_tri(orig: vec3f, dir: vec3f, t_min: f32, t_max: f32, v0: vec3f, e1: vec3f, e2: vec3f) -> bool {
+    let pvec = cross(dir, e2);
+    let det = dot(e1, pvec);
+    if abs(det) <= 1e-8 {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = orig - v0;
+    let u = dot(tvec, pvec) * inv_det;
+    if (u < 0.0) || (u > 1.0) {
+        return false;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(dir, qvec) * inv_det;
+    if (v < 0.0) || ((u + v) > 1.0) {
+        return false;
+    }
+    let t = dot(e2, qvec) * inv_det;
+    return (t >= t_min) && (t <= t_max);
+}
+
+fn restir_trace_scene_bvh_any_hit(orig: vec3f, dir: vec3f, inv_dir: vec3f, t_min: f32, t_max: f32) -> bool {
+    let total_elems = arrayLength(&restir_occluders);
+    if total_elems < 4u {
+        return false;
+    }
+    let hdr = restir_occluders[0u];
+    let n_nodes = bitcast<u32>(hdr.bmin_pad.x);
+    let n_tris = bitcast<u32>(hdr.bmin_pad.y);
+    let nodes_off = bitcast<u32>(hdr.bmin_pad.z);
+    let tris_off = bitcast<u32>(hdr.bmin_pad.w);
+    if (n_nodes == 0u) || (n_tris == 0u) || (tris_off + (n_tris * 2u) > total_elems) {
+        return false;
+    }
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    stack[0u] = 0u;
+    sp = 1u;
+    for (var step = 0u; step < 512u; step = step + 1u) {
+        if sp == 0u {
+            break;
+        }
+        sp = sp - 1u;
+        let ni = stack[sp];
+        if ni >= n_nodes {
+            continue;
+        }
+        let nd = restir_occluders[nodes_off + ni];
+        if !restir_ray_hits_aabb(orig, inv_dir, t_min, t_max, nd.bmin_pad.xyz, nd.bmax_flags.xyz) {
+            continue;
+        }
+        let rword = bitcast<u32>(nd.bmax_flags.w);
+        if (rword & RESTIR_BVH_LEAF_BIT) != 0u {
+            let first = bitcast<u32>(nd.bmin_pad.w);
+            let cnt = rword & 0x7fffffffu;
+            let end_i = min(first + cnt, n_tris);
+            for (var ti = first; ti < end_i; ti = ti + 1u) {
+                let ta = restir_occluders[tris_off + (ti * 2u)];
+                let tb = restir_occluders[tris_off + (ti * 2u) + 1u];
+                if restir_ray_hits_tri(orig, dir, t_min, t_max, ta.bmin_pad.xyz, ta.bmax_flags.xyz, tb.bmin_pad.xyz) {
+                    return true;
+                }
+            }
+        } else {
+            let left_i = bitcast<u32>(nd.bmin_pad.w);
+            let right_i = rword;
+            if sp < 31u {
+                stack[sp] = right_i;
+                sp = sp + 1u;
+            }
+            if sp < 31u {
+                stack[sp] = left_i;
+                sp = sp + 1u;
+            }
+        }
+    }
+    return false;
+}
+
 fn restir_trace_visibility(
     p: vec3f,
     n: vec3f,
@@ -17507,8 +17782,9 @@ fn restir_trace_visibility(
     if (restir_pflags() & RESTIR_PFLAG_USE_SHADOW_RAYS) == 0u {
         return 1.0;
     }
+    let use_scene_bvh = (restir_pflags() & RESTIR_PFLAG_USE_SCENE_BVH) != 0u;
     let occ_n = restir_occluder_count();
-    if occ_n == 0u {
+    if !use_scene_bvh && (occ_n == 0u) {
         return 1.0;
     }
     let n_lights = restir_params.screen_dims.z;
@@ -17524,10 +17800,11 @@ fn restir_trace_visibility(
     if ev.valid == 0u {
         return 0.0;
     }
-    let orig = select(p + (n * 1e-3), p, is_vol);
+    let bias_n = select(1e-3, 5e-3, use_scene_bvh);
+    let orig = select(p + (n * bias_n), p, is_vol);
     let seg = ev.pos - orig;
     let seg_len = length(seg);
-    if seg_len <= 2e-3 {
+    if seg_len <= (2.0 * bias_n) {
         return 1.0;
     }
     let dir = seg / seg_len;
@@ -17537,7 +17814,13 @@ fn restir_trace_visibility(
         select(dir.z, select(-1e-8, 1e-8, dir.z >= 0.0), abs(dir.z) < 1e-8),
     );
     let inv_dir = vec3f(1.0) / safe_dir;
-    let t_end = seg_len - 1e-3;
+    let t_end = seg_len - bias_n;
+    if use_scene_bvh {
+        if restir_trace_scene_bvh_any_hit(orig, dir, inv_dir, 1e-3, t_end) {
+            return 0.0;
+        }
+        return 1.0;
+    }
     for (var oi = 0u; oi < occ_n; oi = oi + 1u) {
         let box_o = restir_occluders[oi];
         if restir_ray_hits_aabb(orig, inv_dir, 1e-4, t_end, box_o.bmin_pad.xyz, box_o.bmax_flags.xyz) {
@@ -18818,6 +19101,12 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 
 
 @group(1) @binding(2) var veil_map:texture_2d<f32>;
+
+
+
+@group(1) @binding(3) var w12_megalights_tex:texture_2d<f32>;
+@group(1) @binding(4) var w12_restir_gi_tex:texture_2d<f32>;
+@group(1) @binding(5) var<uniform> w12_compose_u:vec4f;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
@@ -19620,6 +19909,70 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
    }
    return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy,veil);
 }
+
+
+
+fn air_before_w12(c:vec3f,uv:vec2f,ray:vec3f,d:f32,px_pos:vec2f,force_medium:bool)->vec3f{
+   if f.air_counts.w!=0u||force_medium{return resolve_medium(c,uv,d);}
+   if f.air_counts.x>0u{return integrate_air(c,ray,d,px_pos);}
+   return c;
+}
+fn compose_atmosphere_w12(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f,veil:vec2f,force_medium:bool)->vec4f{
+   var c=c_in;
+   let hidden=sat(veil.y);
+   let veil_d=select(d,min(d,veil.x/veil.y),hidden>.002);
+   if f.storm.y>0. && !solid {
+      c+=vec3f(.41,.69,1.31)*f.storm.y*(1.-hidden);
+   }
+   if f.cloud_ctrl.x!=0u{
+      let cl_s=sample_clouds_bilateral(uv,solid,d);
+      let cl=cl_s.color;
+      let bg_c=c*cl.a+cl.rgb;
+      if hidden>.002{
+         let cl_v=cloud_layer_to(cl,cl_s.log_depth,f.eye.xyz,ray,near_along(ray),d,solid,veil_d);
+         c=mix(bg_c,c*cl_v.a+cl_v.rgb,hidden);
+      }else{
+         c=bg_c;
+      }
+   }
+   let shaft_mu=dot(ray,f.sun.xyz);
+   if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
+   let lit=c;
+   c=air_before_w12(lit,uv,ray,d,px_pos,force_medium);
+   if hidden>.002{c=mix(c,air_before_w12(lit,uv,ray,veil_d,px_pos,force_medium),hidden);}
+   return vec4f(max(vec3f(0.),c),d);
+}
+@fragment fn compose_lit_w12(v:Quad)->@location(0) vec4f{
+   let uv=v.uv;
+   let ipx=vec2i(v.pos.xy);
+   let z=textureLoad(depth_map,ipx,0);
+   let direction=camera_ray(uv)*camera_axial(z);
+   let p=f.eye.xyz+direction;
+   let d=max(.001,length(direction));
+   let ray=direction/d;
+   let opaque=textureLoad(image,ipx,0);
+   var c=max(opaque.rgb,vec3f(0.));
+   if f.settings.z!=0u{return vec4f(c,d);}
+   let veil=textureLoad(veil_map,ipx,0).xy;
+   let seen=1.-sat(veil.y);
+   let solid=z>0.;
+   if solid{
+      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.,seen);
+      if w12_compose_u.x>0.{
+         let ml=max(textureSampleLevel(w12_megalights_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         c+=ml*(w12_compose_u.x*seen);
+      }
+      if w12_compose_u.y>0.{
+         let gi=max(textureSampleLevel(w12_restir_gi_tex,interpolate_color,uv,0.).rgb,vec3f(0.));
+         let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
+         if ind.valid&&w12_compose_u.w>.5{
+            c=max(vec3f(0.),c-ind.gi_fwd*ind.diffuse_tint*(w12_compose_u.w*seen));
+         }
+         c+=gi*(w12_compose_u.y*seen);
+      }
+   }
+   return compose_atmosphere_w12(c,uv,ray,d,solid,v.pos.xy,veil,w12_compose_u.z>.5);
+}
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);
 }
@@ -20093,7 +20446,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
     let hold_target=mix(.936,.948,upscale_t);
 
 
-    let pan=(1.-select(0.,smoothstep(.05,.25,own),upscaling))*select(0.,smoothstep(.03,.48,screen_motion)*
+    let pan=(1.-smoothstep(.05,.25,own))*select(0.,smoothstep(.03,.48,screen_motion)*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
 
 
@@ -20171,6 +20524,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,with_state(out_w,gone));}
     }
     var prev_lo=hist_y;var prev_hi=hist_y;
+    var previous_luma=hist_y.x;
     var hold=0.;
     var replaced=false;
     var shifted=false;
@@ -20190,6 +20544,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
 
 
         let usual=.2*(hist_y.x+n.x+s.x+e.x+w.x);
+        previous_luma=.125*(4.*hist_y.x+n.x+s.x+e.x+w.x);
         shifted=parked&&!solid&&abs(mean.x-usual)>.01+max(1.25*sigma.x,.625*(prev_hi.x-prev_lo.x));
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
 
@@ -20248,7 +20603,7 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
 
 
 
-    if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
+    if upscaling&&!stale&&!vm_case&&!moves&&!replaced&&!shifted&&reactive<.30&&mismatch<.35{
         let landing=1.+2.8*stable*(1./6.-dot(sub_off_in,sub_off_in));
         k=1.-(1.-max(k,.95-reactive))*landing;
     }
@@ -20257,6 +20612,25 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
 
     if upscaling&&mismatch>.25&&!vm_case{
         k*=1.-.08*smoothstep(.25,1.,min(mismatch,max(own,own_motion(far_uv))));
+    }
+
+
+
+
+    if !vm_case&&jittered{
+        let delta=mean.x-previous_luma;
+        let observed=(c_y.x-hist_y.x)*sign(delta);
+        let signal=min(abs(delta)-.46*sigma.x,observed);
+        let lighting=select(smoothstep(.016,.065,signal/step_seen),0.,edge||solid||moves);
+        let outside=max(off.x,max(off.y,off.z));
+        let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!solid&&(replaced||shifted)));
+
+
+        let separates=smoothstep(.6,2.4,mismatch)*smoothstep(.2,1.4,own);
+        let conflict=smoothstep(.014,.085,length(hist_y-c_y)/step_seen);
+        let reject=max(changed_light,.84*separates*conflict);
+        hold*=1.-reject;
+        k=min(k,mix(1.,.115,reject));
     }
 
     k=min(k,1.-f.motion_ctrl.w);
@@ -23062,8 +23436,138 @@ fn model_joint(index: u32, previous: bool) -> mat4x4f {
     return model_joints[index].current;
 }
 
-fn deform_mat_fast(v: ModelVertex, base_m: mat4x4f, joint_base: u32, previous: bool) -> mat4x4f {
+const SKIN_DQ_FLAG: u32 = 0x20000000u;
+const SKIN_DQ_COMPACT_FLAG: u32 = 0x80000000u;
+
+struct VisSkinDq {
+    qr: vec4f,
+    qd: vec4f,
+    sc: vec3f,
+}
+
+fn vis_skin_mat3_to_quat(x: vec3f, y: vec3f, z: vec3f) -> vec4f {
+    if z.z <= 0. {
+        let most = 1. - z.z;
+        let rest = y.y - x.x;
+        if rest <= 0. {
+            let four = max(most - rest, 1e-12);
+            let k = 0.5 * inverseSqrt(four);
+            return vec4f(four * k, (x.y + y.x) * k, (x.z + z.x) * k, (y.z - z.y) * k);
+        }
+        let four = max(most + rest, 1e-12);
+        let k = 0.5 * inverseSqrt(four);
+        return vec4f((x.y + y.x) * k, four * k, (y.z + z.y) * k, (z.x - x.z) * k);
+    }
+    let most = 1. + z.z;
+    let rest = y.y + x.x;
+    if rest <= 0. {
+        let four = max(most - rest, 1e-12);
+        let k = 0.5 * inverseSqrt(four);
+        return vec4f((x.z + z.x) * k, (y.z + z.y) * k, four * k, (x.y - y.x) * k);
+    }
+    let four = max(most + rest, 1e-12);
+    let k = 0.5 * inverseSqrt(four);
+    return vec4f((y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, four * k);
+}
+
+fn vis_skin_quat_trans_to_dq(qr: vec4f, t: vec3f) -> vec4f {
+    return vec4f(
+        0.5 * ((t.x * qr.w) + (t.y * qr.z) - (t.z * qr.y)),
+        0.5 * ((-t.x * qr.z) + (t.y * qr.w) + (t.z * qr.x)),
+        0.5 * ((t.x * qr.y) - (t.y * qr.x) + (t.z * qr.w)),
+        0.5 * ((-t.x * qr.x) - (t.y * qr.y) - (t.z * qr.z)),
+    );
+}
+
+fn vis_skin_mat4_to_dq(m: mat4x4f) -> VisSkinDq {
+    let sx = length(m[0].xyz);
+    let sy = length(m[1].xyz);
+    let sz = length(m[2].xyz);
+    if ((sx + sy) + sz) < 1e-6 {
+        return VisSkinDq(vec4f(0., 0., 0., 1.), vec4f(0.), vec3f(0.));
+    }
+    let rx = m[0].xyz / max(sx, 1e-6);
+    let ry = m[1].xyz / max(sy, 1e-6);
+    let rz = m[2].xyz / max(sz, 1e-6);
+    let det_sign = select(1., -1., dot(rx, cross(ry, rz)) < 0.);
+    let qr = normalize(vis_skin_mat3_to_quat(rx, ry, rz * det_sign));
+    let qd = vis_skin_quat_trans_to_dq(qr, m[3].xyz);
+    return VisSkinDq(qr, qd, vec3f(sx, sy, sz * det_sign));
+}
+
+fn vis_skin_read_compact_dq(index: u32, previous: bool) -> VisSkinDq {
+    let pair = model_joints[index >> 1u];
+    var raw = pair.current;
+    if (index & 1u) != 0u { raw = pair.old; }
+    let qr = select(raw[0], raw[2], previous);
+    let qd = select(raw[1], raw[3], previous);
+    return VisSkinDq(qr, qd, vec3f(1.));
+}
+
+fn vis_skin_load_dq(index: u32, previous: bool, compact: bool) -> VisSkinDq {
+    if compact { return vis_skin_read_compact_dq(index, previous); }
+    return vis_skin_mat4_to_dq(model_joint(index, previous));
+}
+
+fn vis_skin_dq_to_mat4(qr_in: vec4f, qd_in: vec4f, sc: vec3f) -> mat4x4f {
+    let len2 = dot(qr_in, qr_in);
+    if len2 < 1e-12 {
+        return mat4x4f(vec4f(0.), vec4f(0.), vec4f(0.), vec4f(0., 0., 0., 1.));
+    }
+    let inv_len = inverseSqrt(len2);
+    let nr = qr_in * inv_len;
+    let nd = (qd_in - (nr * ((dot(qr_in, qd_in) * inv_len) * inv_len))) * inv_len;
+    let x2 = nr.x + nr.x;
+    let y2 = nr.y + nr.y;
+    let z2 = nr.z + nr.z;
+    let xx = nr.x * x2; let xy = nr.x * y2; let xz = nr.x * z2;
+    let yy = nr.y * y2; let yz = nr.y * z2; let zz = nr.z * z2;
+    let wx = nr.w * x2; let wy = nr.w * y2; let wz = nr.w * z2;
+    let c0 = vec4f((1. - (yy + zz)) * sc.x, (xy + wz) * sc.x, (xz - wy) * sc.x, 0.);
+    let c1 = vec4f((xy - wz) * sc.y, (1. - (xx + zz)) * sc.y, (yz + wx) * sc.y, 0.);
+    let c2 = vec4f((xz + wy) * sc.z, (yz - wx) * sc.z, (1. - (xx + yy)) * sc.z, 0.);
+    let tx = 2. * (((-nd.w * nr.x) + (nd.x * nr.w)) - (nd.y * nr.z) + (nd.z * nr.y));
+    let ty = 2. * (((-nd.w * nr.y) + (nd.y * nr.w)) - (nd.z * nr.x) + (nd.x * nr.z));
+    let tz = 2. * (((-nd.w * nr.z) + (nd.z * nr.w)) - (nd.x * nr.y) + (nd.y * nr.x));
+    return mat4x4f(c0, c1, c2, vec4f(tx, ty, tz, 1.));
+}
+
+fn vis_skin_deform_dq(v: ModelVertex, joint_base: u32, previous: bool, compact: bool) -> mat4x4f {
+    let joint = v.joints + vec4u(joint_base - 1u);
+    let w = v.weights;
+    let d0 = vis_skin_load_dq(joint.x, previous, compact);
+    var br = d0.qr * w.x;
+    var bd = d0.qd * w.x;
+    var sc = d0.sc * w.x;
+    if w.y > 0. {
+        let d1 = vis_skin_load_dq(joint.y, previous, compact);
+        let s1 = select(1., -1., dot(d0.qr, d1.qr) < 0.);
+        br += d1.qr * (w.y * s1);
+        bd += d1.qd * (w.y * s1);
+        sc += d1.sc * w.y;
+    }
+    if w.z > 0. {
+        let d2 = vis_skin_load_dq(joint.z, previous, compact);
+        let s2 = select(1., -1., dot(d0.qr, d2.qr) < 0.);
+        br += d2.qr * (w.z * s2);
+        bd += d2.qd * (w.z * s2);
+        sc += d2.sc * w.z;
+    }
+    if w.w > 0. {
+        let d3 = vis_skin_load_dq(joint.w, previous, compact);
+        let s3 = select(1., -1., dot(d0.qr, d3.qr) < 0.);
+        br += d3.qr * (w.w * s3);
+        bd += d3.qd * (w.w * s3);
+        sc += d3.sc * w.w;
+    }
+    return vis_skin_dq_to_mat4(br, bd, sc);
+}
+
+fn deform_mat_fast(v: ModelVertex, base_m: mat4x4f, joint_base: u32, skin_flags: u32, previous: bool) -> mat4x4f {
     if joint_base == 0u { return base_m; }
+    if (skin_flags & (SKIN_DQ_FLAG | SKIN_DQ_COMPACT_FLAG)) != 0u {
+        return base_m * vis_skin_deform_dq(v, joint_base, previous, (skin_flags & SKIN_DQ_COMPACT_FLAG) != 0u);
+    }
     let joint = v.joints + vec4u(joint_base - 1u);
     let w = v.weights;
     var skin = model_joint(joint.x, previous) * w.x;
@@ -23076,7 +23580,7 @@ fn deform_mat_fast(v: ModelVertex, base_m: mat4x4f, joint_base: u32, previous: b
 fn deform_mat(v: ModelVertex, instance: ModelInstance, previous: bool) -> mat4x4f {
     var m = affine(instance.mx, instance.my, instance.mz);
     if previous { m = affine(instance.lx, instance.ly, instance.lz); }
-    return deform_mat_fast(v, m, instance.refs.y & JOINT_MASK, previous);
+    return deform_mat_fast(v, m, instance.refs.y & JOINT_MASK, instance.custom_mat.z, previous);
 }
 
 fn transform_normal(m: mat4x4f, n: vec3f) -> vec3f {
@@ -23446,7 +23950,7 @@ fn sw_xform_basic(corner_id: u32, joint_base: u32, has_wind: bool, has_cutout: b
         o.clip = wg_mvp * vec4f(v.pos, 1.);
         return o;
     }
-    let m = deform_mat_fast(v, wg_base_m, joint_base, false);
+    let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
     var wp = (m * vec4f(v.pos, 1.)).xyz;
     if has_wind {
         wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, false, 0., 0., 1., false);
@@ -23476,7 +23980,7 @@ fn sw_xform_displaced(corner_id: u32, joint_base: u32, has_wind: bool, has_cutou
         o.clip = wg_mvp * vec4f(v.pos, 1.);
         return o;
     }
-    let m = deform_mat_fast(v, wg_base_m, joint_base, false);
+    let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
     var wp = (m * vec4f(v.pos, 1.)).xyz;
     if has_disp {
         let wn = transform_normal(m, v.norm.xyz);
@@ -24177,10 +24681,11 @@ fn vis_raster_foliage_voxels(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
     let temp_phase = select(0., fract(f32(f.counts.w & 63u) * 0.61803399), (sw_cfg.grid_meta.w & SW_CFG_VOXEL_TEMPORAL) != 0u);
     let cfg_wind_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
 
+    let max_inst = max(arrayLength(&model_instances), 1u) - 1u;
     for (var brick_idx = wg.x; brick_idx < total; brick_idx += VIS_RASTER_WORKGROUPS) {
         if lane == 0u {
             let br = foliage_voxels.items[brick_idx];
-            let inst = model_instances[br.info.y];
+            let inst = model_instances[min(br.info.y, max_inst)];
             let base_m = affine(inst.mx, inst.my, inst.mz);
             let c_size = (br.aabb_max_cone.xyz - br.aabb_min_area.xyz) * 0.25;
             let mid_local = (br.aabb_min_area.xyz + br.aabb_max_cone.xyz) * 0.5;
@@ -24248,10 +24753,11 @@ fn vis_raster_foliage_voxels_payload(@builtin(workgroup_id) wg: vec3u, @builtin(
     let temp_phase = select(0., fract(f32(f.counts.w & 63u) * 0.61803399), (sw_cfg.grid_meta.w & SW_CFG_VOXEL_TEMPORAL) != 0u);
     let cfg_wind_ovr = ((sw_cfg.grid_meta.w & SW_CFG_WIND_OVERRIDE) != 0u) && (sw_cfg.wind_ctrl.x > 0.);
 
+    let max_inst = max(arrayLength(&model_instances), 1u) - 1u;
     for (var brick_idx = wg.x; brick_idx < total; brick_idx += VIS_RASTER_WORKGROUPS) {
         if lane == 0u {
             let br = foliage_voxels.items[brick_idx];
-            let inst = model_instances[br.info.y];
+            let inst = model_instances[min(br.info.y, max_inst)];
             let base_m = affine(inst.mx, inst.my, inst.mz);
             let c_size = (br.aabb_max_cone.xyz - br.aabb_min_area.xyz) * 0.25;
             let mid_local = (br.aabb_min_area.xyz + br.aabb_max_cone.xyz) * 0.5;
@@ -24337,7 +24843,7 @@ fn vis_unpack_voxels(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let br = foliage_voxels.items[brick_idx];
-    let inst_idx = br.info.y;
+    let inst_idx = min(br.info.y, max(arrayLength(&model_instances), 1u) - 1u);
     let instance = model_instances[inst_idx];
     let base_m = affine(instance.mx, instance.my, instance.mz);
     let old_m = affine(instance.lx, instance.ly, instance.lz);

@@ -41,6 +41,7 @@ priv struct SoundDial {
 /// The box between the game and the mix
 priv struct SoundBox {
     orders: Vec<sound.Orders>
+    spatial: Vec<sound.SpatialSync>
     /// Voices that came to their end
     ended: Vec<u64>
 }
@@ -106,7 +107,9 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
             pace: std.sync.Atomic.new<u32>(sound.Pace.number(.Clock)), frame: std.sync.Atomic.new<u64>(0u64)
             longest: std.sync.Atomic.new<u64>(0u64), closing: std.sync.Atomic.new<bool>(false)
     })
-    let letters = std.sync.Shared.new_mutex<SoundBox>(SoundBox { orders: Vec.new<sound.Orders>(), ended: Vec.new<u64>() })
+    let letters = std.sync.Shared.new_mutex<SoundBox>(SoundBox {
+        orders: Vec.new<sound.Orders>(), spatial: Vec.new<sound.SpatialSync>(), ended: Vec.new<u64>()
+    })
     let here = Vec.new<sound.Booth>()
     let state = "silent"
     let thread: Option<std.sys.Thread<()>> = if mode == .File {
@@ -162,6 +165,7 @@ priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
     let _ = pe.ffi.sdl3.Sdl3Raw.audio_raise_thread()
     // This list and the one in the box change places, so both keep their memory.
     let inbox = Vec.with_capacity<sound.Orders>(16u64)
+    let spatial_inbox = Vec.with_capacity<sound.SpatialSync>(8u64)
     while !std.sync.Shared.with(dial, { d => d.closing.load(.Acquire) }) {
         let pace = sound.Pace.numbered(std.sync.Shared.with(dial, { d => d.pace.load(.Acquire) }))
         let look = ring_look(ring)
@@ -169,10 +173,16 @@ priv fn mix_until_closed(move job: SoundJob) needs { pe.ffi.sdl3.Sdl3Raw } {
         if step.skip is .Some(frame) { ring.skip_to(frame) }
         let _ = std.sync.Shared.try_with_mutex(letters, { mut box =>
             std.mem.swap(mut box.orders, mut inbox)
+            std.mem.swap(mut box.spatial, mut spatial_inbox)
             booth.tell(mut box.ended)
         })
         for i in 0u64..inbox.len() { booth.take(mut inbox[i], look.written) }
         inbox.clear()
+        for i in 0u64..spatial_inbox.len() {
+            let sync = std.mem.replace(mut spatial_inbox[i], sound.SpatialSync.new())
+            booth.take_spatial(move sync)
+        }
+        spatial_inbox.clear()
         if step.due {
             let start = std.perf.now_ns()
             booth.mix()
@@ -288,16 +298,65 @@ priv fn SoundOutput.look(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
 
 /// Hands over what the conductor has ordered, to be heard at once.
 priv fn SoundOutput.send(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
-    if s.conductor.orders.is_empty() { return }
+    let has_orders = !s.conductor.orders.is_empty()
+    let has_spatial = !s.conductor.spatial_sync.is_empty()
+    if !has_orders && !has_spatial { return }
     if !s.here.is_empty() {
-        let _ = s.here[0u64].mixer.obey(mut s.conductor.orders)
+        if has_orders { let _ = s.here[0u64].mixer.obey(mut s.conductor.orders) }
+        if has_spatial { s.here[0u64].take_spatial(s.conductor.take_spatial_sync()) }
         return
     }
-    let orders = std.mem.replace(mut s.conductor.orders, sound.Orders.new())
+    let orders = if has_orders { std.mem.replace(mut s.conductor.orders, sound.Orders.new()) } else { sound.Orders.new() }
+    let spatial = if has_spatial { s.conductor.take_spatial_sync() } else { sound.SpatialSync.new() }
     // Nobody empties the box of a thread that never came.
     if s.thread is .None { return }
-    std.sync.Shared.with_mutex(s.letters, { mut box => box.orders.push(std.mem.replace(mut orders, sound.Orders.new())) })
+    std.sync.Shared.with_mutex(s.letters, { mut box =>
+        if has_orders { box.orders.push(std.mem.replace(mut orders, sound.Orders.new())) }
+        if has_spatial { box.spatial.push(std.mem.replace(mut spatial, sound.SpatialSync.new())) }
+    })
     s.ring.wake()
+}
+
+/// Switches opt-in `Mixer` spatialization mode (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`, `.AmbisonicsSoa`).
+pub fn SoundOutput.set_spatial_mode(mut s: SoundOutput, mode: sound.SpatialMode) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.set_spatial_mode(mode)
+    s.send()
+}
+
+/// Propagates a live ray-traced `pe_audio.RayAcousticsResult` to the mixing thread (`AmbisonicEarlyReflectionRenderer`).
+pub fn SoundOutput.set_ray_acoustics(mut s: SoundOutput, move res: pe_audio.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.set_ray_acoustics(move res)
+    s.send()
+}
+
+/// Propagates `pe_audio.SimState.audio.ray_acoustics` (`RayAcousticsProbeState`) to the live mixer.
+pub fn SoundOutput.set_ray_acoustics_probe(mut s: SoundOutput, probe: pe_audio.RayAcousticsProbeState) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.set_ray_acoustics_probe(probe)
+    s.send()
+}
+
+/// Mounts the zero-allocation 48 kHz `VoipSpatialMixer` inside the live `Booth`/`Mixer`.
+pub fn SoundOutput.enable_voip(mut s: SoundOutput, order: sound.AmbisonicOrder, max_seats: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.enable_voip(order, max_seats)
+    s.send()
+}
+
+/// Updates a remote VOIP seat's 3D world position, gain, and mute state.
+pub fn SoundOutput.set_voip_seat_pose(mut s: SoundOutput, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.set_voip_seat_pose(seat_id, world_pos, gain, muted)
+    s.send()
+}
+
+/// Updates a remote VOIP seat's ray-traced room acoustics (occlusion LPF + early reflections + RT60).
+pub fn SoundOutput.set_voip_seat_ray_acoustics(mut s: SoundOutput, seat_id: u16, move res: pe_audio.RayAcousticsResult) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.set_voip_seat_ray_acoustics(seat_id, move res)
+    s.send()
+}
+
+/// Submits a decoded 48 kHz mono voice frame (e.g. 960 samples from Opus) to the mounted `VoipSpatialMixer`.
+pub fn SoundOutput.submit_voip_pcm_960(mut s: SoundOutput, seat_id: u16, pcm: [f32]) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.conductor.submit_voip_pcm(seat_id, pcm)
+    s.send()
 }
 
 /// What a tick lets us hear: where the listener is, and the events that it wrote into the log. `jumped` is
@@ -495,4 +554,70 @@ pub fn SoundOutput.close(move s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
     ring.close()
     std.sync.Shared.release(move dial)
     std.sync.Shared.release_mutex(move letters)
+}
+
+test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delta" {
+    provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let cfg = r##"{"reverb":0.15,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+        let .Ok(plan_a) = sound.SoundPlan.read(cfg) else { assert false; return }
+        let .Ok(plan_b) = sound.SoundPlan.read(cfg) else { assert false; return }
+
+        let out_leg = SoundOutput.open(.File, move plan_a, sound.SoundPrefs.new())
+        let out_amb = SoundOutput.open(.File, move plan_b, sound.SoundPrefs.new())
+
+        out_amb.set_spatial_mode(.AmbisonicsSoa)
+        let sc = pe_audio.AcousticScene.new()
+        let conc = sc.material_index(.Concrete)
+        let _ = sc.add_room_box([-6.0f32, 0.0f32, -6.0f32], [6.0f32, 4.0f32, 6.0f32], conc, conc, [conc, conc, conc, conc])
+        let bvh = sc.build_bvh()
+        let ray_res = pe_audio.trace_acoustic_probe(
+            bvh,
+            [3.0f32, 1.7f32, 0.0f32],
+            [0.0f32, 1.7f32, 0.0f32],
+            pe_audio.AcousticProbeConfig.default(),
+        )
+        let probe = pe_audio.RayAcousticsProbeState.from_result(
+            1u32, 1u64, 1u64, 12u64, "desk-hall", [3.0f32, 1.7f32, 0.0f32], [0.0f32, 1.7f32, 0.0f32], move ray_res,
+        )
+        out_amb.set_ray_acoustics_probe(probe)
+        out_amb.enable_voip(.Second, 8u64)
+        out_amb.set_voip_seat_pose(4u16, [2.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+        let voice = Vec.filled<f32>(960u64, 0.0f32)
+        for i in 0u64..960u64 {
+            voice[i] = 0.4f32 * std.f32.sin(6.2831853f32 * 330.0f32 * i.to_f32() / 48000.0f32)
+        }
+        out_amb.submit_voip_pcm_960(4u16, voice.view_of())
+
+        let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
+        let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
+        let news = [sound.SoundNews { tick: 1i64, kind: "sound", detail: "{\"cue\":\"ping\",\"at\":[3.0,1.7,0.0]}" }]
+
+        out_leg.phase(.Playing, 0u32)
+        out_amb.phase(.Playing, 0u32)
+        out_leg.tick(1u32, scene, news, false)
+        out_amb.tick(1u32, scene, news, false)
+
+        // Mix 40 ms deterministically into the file tapes
+        let now_t = std.perf.now_ns() + 40_000_000u64
+        out_leg.tend(now_t)
+        out_amb.tend(now_t)
+
+        assert out_leg.tape.samples.len() >= 1024u64 && out_amb.tape.samples.len() >= 1024u64
+        let n = std.num.min(out_leg.tape.samples.len(), out_amb.tape.samples.len())
+        let energy_amb: f64 = 0.0
+        let diff: f64 = 0.0
+        for i in 0u64..n {
+            let a = out_leg.tape.samples[i]
+            let b = out_amb.tape.samples[i]
+            assert std.f32.is_finite(a) && std.f32.is_finite(b)
+            energy_amb += (b * b).to_f64()
+            diff += std.f32.abs(a - b).to_f64()
+        }
+        assert energy_amb > 1.0 && diff > 1.0
+        let wav = out_amb.wav()
+        assert wav.len() > 44u64
+
+        out_leg.close()
+        out_amb.close()
+    }
 }

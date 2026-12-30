@@ -47,6 +47,8 @@ const RESTIR_PFLAG_WRITE_RADIANCE: u32 = 2u;
 const RESTIR_PFLAG_TEMPORAL_RESET: u32 = 4u;
 const RESTIR_PFLAG_USE_SHADOW_RAYS: u32 = 8u;
 const RESTIR_PFLAG_FORCE_FINAL_VIS: u32 = 16u;
+const RESTIR_PFLAG_USE_SCENE_BVH: u32 = 32u;
+const RESTIR_BVH_LEAF_BIT: u32 = 0x80000000u;
 
 // 96-byte uniform parameters (`RestirParamsGpu` in `restir_di.blood`).
 struct RestirParams {
@@ -98,6 +100,11 @@ struct RestirSurface {
 }
 
 // 32-byte shadow AABB occluder (`RestirOccluderGpu` in `restir_di.blood`).
+// When `RESTIR_PFLAG_USE_SCENE_BVH` is set, `restir_occluders` carries a packed
+// real-scene triangle BVH2 (element 0 = header `(n_nodes, n_tris, nodes_off, tris_off)`,
+// elements `[nodes_off .. nodes_off + n_nodes)` = 32-byte BVH2 nodes, and
+// elements `[tris_off + 2*ti .. +2)` = 64-byte `(v0, e1, e2, n)` triangles),
+// keeping module-wide storage buffers strictly at 8 (<= 6 per compute pass!).
 struct RestirOccluder {
     bmin_pad: vec4f,
     bmax_flags: vec4f,
@@ -570,6 +577,85 @@ fn restir_ray_hits_aabb(
     return exit_t >= enter;
 }
 
+fn restir_ray_hits_tri(orig: vec3f, dir: vec3f, t_min: f32, t_max: f32, v0: vec3f, e1: vec3f, e2: vec3f) -> bool {
+    let pvec = cross(dir, e2);
+    let det = dot(e1, pvec);
+    if abs(det) <= 1e-8 {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = orig - v0;
+    let u = dot(tvec, pvec) * inv_det;
+    if (u < 0.0) || (u > 1.0) {
+        return false;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(dir, qvec) * inv_det;
+    if (v < 0.0) || ((u + v) > 1.0) {
+        return false;
+    }
+    let t = dot(e2, qvec) * inv_det;
+    return (t >= t_min) && (t <= t_max);
+}
+
+fn restir_trace_scene_bvh_any_hit(orig: vec3f, dir: vec3f, inv_dir: vec3f, t_min: f32, t_max: f32) -> bool {
+    let total_elems = arrayLength(&restir_occluders);
+    if total_elems < 4u {
+        return false;
+    }
+    let hdr = restir_occluders[0u];
+    let n_nodes = bitcast<u32>(hdr.bmin_pad.x);
+    let n_tris = bitcast<u32>(hdr.bmin_pad.y);
+    let nodes_off = bitcast<u32>(hdr.bmin_pad.z);
+    let tris_off = bitcast<u32>(hdr.bmin_pad.w);
+    if (n_nodes == 0u) || (n_tris == 0u) || (tris_off + (n_tris * 2u) > total_elems) {
+        return false;
+    }
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    stack[0u] = 0u;
+    sp = 1u;
+    for (var step = 0u; step < 512u; step = step + 1u) {
+        if sp == 0u {
+            break;
+        }
+        sp = sp - 1u;
+        let ni = stack[sp];
+        if ni >= n_nodes {
+            continue;
+        }
+        let nd = restir_occluders[nodes_off + ni];
+        if !restir_ray_hits_aabb(orig, inv_dir, t_min, t_max, nd.bmin_pad.xyz, nd.bmax_flags.xyz) {
+            continue;
+        }
+        let rword = bitcast<u32>(nd.bmax_flags.w);
+        if (rword & RESTIR_BVH_LEAF_BIT) != 0u {
+            let first = bitcast<u32>(nd.bmin_pad.w);
+            let cnt = rword & 0x7fffffffu;
+            let end_i = min(first + cnt, n_tris);
+            for (var ti = first; ti < end_i; ti = ti + 1u) {
+                let ta = restir_occluders[tris_off + (ti * 2u)];
+                let tb = restir_occluders[tris_off + (ti * 2u) + 1u];
+                if restir_ray_hits_tri(orig, dir, t_min, t_max, ta.bmin_pad.xyz, ta.bmax_flags.xyz, tb.bmin_pad.xyz) {
+                    return true;
+                }
+            }
+        } else {
+            let left_i = bitcast<u32>(nd.bmin_pad.w);
+            let right_i = rword;
+            if sp < 31u {
+                stack[sp] = right_i;
+                sp = sp + 1u;
+            }
+            if sp < 31u {
+                stack[sp] = left_i;
+                sp = sp + 1u;
+            }
+        }
+    }
+    return false;
+}
+
 fn restir_trace_visibility(
     p: vec3f,
     n: vec3f,
@@ -580,8 +666,9 @@ fn restir_trace_visibility(
     if (restir_pflags() & RESTIR_PFLAG_USE_SHADOW_RAYS) == 0u {
         return 1.0;
     }
+    let use_scene_bvh = (restir_pflags() & RESTIR_PFLAG_USE_SCENE_BVH) != 0u;
     let occ_n = restir_occluder_count();
-    if occ_n == 0u {
+    if !use_scene_bvh && (occ_n == 0u) {
         return 1.0;
     }
     let n_lights = restir_params.screen_dims.z;
@@ -597,10 +684,11 @@ fn restir_trace_visibility(
     if ev.valid == 0u {
         return 0.0;
     }
-    let orig = select(p + (n * 1e-3), p, is_vol);
+    let bias_n = select(1e-3, 5e-3, use_scene_bvh);
+    let orig = select(p + (n * bias_n), p, is_vol);
     let seg = ev.pos - orig;
     let seg_len = length(seg);
-    if seg_len <= 2e-3 {
+    if seg_len <= (2.0 * bias_n) {
         return 1.0;
     }
     let dir = seg / seg_len;
@@ -610,7 +698,13 @@ fn restir_trace_visibility(
         select(dir.z, select(-1e-8, 1e-8, dir.z >= 0.0), abs(dir.z) < 1e-8),
     );
     let inv_dir = vec3f(1.0) / safe_dir;
-    let t_end = seg_len - 1e-3;
+    let t_end = seg_len - bias_n;
+    if use_scene_bvh {
+        if restir_trace_scene_bvh_any_hit(orig, dir, inv_dir, 1e-3, t_end) {
+            return 0.0;
+        }
+        return 1.0;
+    }
     for (var oi = 0u; oi < occ_n; oi = oi + 1u) {
         let box_o = restir_occluders[oi];
         if restir_ray_hits_aabb(orig, inv_dir, 1e-4, t_end, box_o.bmin_pad.xyz, box_o.bmax_flags.xyz) {

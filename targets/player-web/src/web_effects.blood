@@ -3,6 +3,9 @@ namespace pe_player_web
 /// GPU state belongs to the current scene. The game can advance, seek and
 /// restore independently, without putting GPU resources into its snapshots.
 struct WebEffects {
+    // #if pe-atmosphere
+    atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    // #endif pe-atmosphere
     // #if pe-ocean
     ocean: pe_ocean.OceanPresentation = pe_ocean.OceanPresentation {}
     // #endif pe-ocean
@@ -13,7 +16,29 @@ struct WebEffects {
     // #if pe-destruction
     debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
     // #endif pe-destruction
+    // #if pe-pcg
+    pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    // #endif pe-pcg
     ready: bool = false
+}
+
+// #if pe-pcg
+fn WebEffects.queue_pcg_scatter(mut fx: WebEffects, id: str, move plan: pe_pcg.GpuPcgPlan) {
+    fx.pcg.queue_plan(id, move plan)
+}
+// #endif pe-pcg
+
+fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
+    // #if pe-atmosphere
+    fx.atmosphere.retire_all(mut d)
+    // #endif pe-atmosphere
+    // #if pe-fluids
+    fx.fluids.retire_all(mut d)
+    fx.wet = false
+    // #endif pe-fluids
+    // #if pe-pcg
+    fx.pcg.retire_all(mut d)
+    // #endif pe-pcg
 }
 
 fn WebEffects.precompile(
@@ -30,6 +55,16 @@ fn WebEffects.precompile(
 fn WebEffects.prepare(
     mut fx: WebEffects, mut k: pe_render.Keeper, rs: pe_stage.RunningScene, plugins: WebPluginSet, alpha: f32,
 ) -> Result<(), str> {
+    // #if pe-atmosphere
+    let restart_atmo = !fx.atmosphere.active
+    fx.atmosphere.active = false
+    if !plugins.slots.is_empty() && plugins.slots[0u64].atmosphere is .Some(slot) {
+        let state: view pe_atmosphere.SimState = slot.view()
+        if state.atmosphere.has_picture() {
+            fx.atmosphere.prepare(mut k, rs.painter, rs.picture, state.atmosphere, alpha, restart_atmo)?
+        }
+    }
+    // #endif pe-atmosphere
     // #if pe-ocean
     let restart_water = !fx.ocean.active
     fx.ocean.active = false
@@ -43,10 +78,13 @@ fn WebEffects.prepare(
     fx.wet = false
     if !plugins.slots.is_empty() && plugins.slots[0u64].fluids is .Some(slot) {
         let state: view pe_fluids.SimState = slot.view()
-        if state.fluids.has_detail_active || state.fluids.has_coarse_visible {
+        if state.fluids.has_detail_active || state.fluids.has_coarse_visible || state.fluids.has_gas3d_volume() {
             fx.fluids.prepare(mut k, rs.painter, rs.picture, state.fluids, alpha, restart)?
             fx.wet = true
         }
+    } else if pe_fluids.FluidsPresentation.picture_has_svt1(rs.picture) || fx.fluids.has_heterogeneous() {
+        fx.fluids.prepare_hetero(mut k, rs.painter, rs.picture, restart)?
+        if fx.fluids.has_heterogeneous() { fx.wet = true }
     }
     // #endif pe-fluids
     // #if pe-destruction
@@ -56,6 +94,11 @@ fn WebEffects.prepare(
         fx.debris.prepare_state(mut k, rs.painter, rs.picture, state.game, alpha, rs.options.binding)?
     }
     // #endif pe-destruction
+    // #if pe-pcg
+    if fx.pcg.has_pending() {
+        fx.pcg.prepare(mut k.dev)?
+    }
+    // #endif pe-pcg
     fx.ready = true
     .Ok(())
 }
@@ -64,11 +107,17 @@ fn WebEffects.encode(
     mut fx: WebEffects, point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
     mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
+    // #if pe-pcg
+    fx.pcg.encode(point, mut e)
+    // #endif pe-pcg
+    // #if pe-atmosphere
+    fx.atmosphere.encode(point, ctx, mut e, mut d)
+    // #endif pe-atmosphere
     // #if pe-ocean
     fx.ocean.encode(point, ctx, mut e, mut d)
     // #endif pe-ocean
     // #if pe-fluids
-    if fx.wet { fx.fluids.encode(point, ctx, mut e) }
+    if fx.wet { fx.fluids.encode_with_device(point, ctx, mut e, mut d) }
     // #endif pe-fluids
     // #if pe-destruction
     fx.debris.encode(point, ctx, mut e, mut d)
@@ -76,6 +125,9 @@ fn WebEffects.encode(
 }
 
 fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
+    // #if pe-atmosphere
+    if fx.atmosphere.active { fx.atmosphere.check()? }
+    // #endif pe-atmosphere
     // #if pe-ocean
     if fx.ocean.active { fx.ocean.check()? }
     // #endif pe-ocean
@@ -85,6 +137,9 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
     // #if pe-destruction
     if fx.debris.active { fx.debris.check()? }
     // #endif pe-destruction
+    // #if pe-pcg
+    fx.pcg.check()?
+    // #endif pe-pcg
     .Ok(())
 }
 

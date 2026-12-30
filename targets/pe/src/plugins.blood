@@ -1071,6 +1071,7 @@ pub linear struct HostNetworkListener {
     pub ws_url: str
     pub port: u16
     pub datagram_port: u16
+    pub quic_port: u16
     pub datagram_info_json: Option<str>
     pub is_standby: bool
     pub following_url: Option<str>
@@ -1081,6 +1082,8 @@ pub linear struct HostNetworkListener {
     pub rt: pe_network.RoomHostRuntime
     games: Vec<NetworkGame> = Vec.new<NetworkGame>()
     pub tcp_listener: Option<std.os.Fd>
+    pub quic_ep: Option<pe.ffi.net_tls.QuicEndpoint>
+    pub quic_conns: Vec<u64>
     pub udp_peer: Option<pe_network.OsUdpDatagramPeer>
     pub relay_client: Option<pe_network.RelayClient>
 }
@@ -1438,6 +1441,7 @@ pub fn spawn_network_host_listener(
                     ws_url: live_ws
                     port: 0u16
                     datagram_port: 0u16
+                    quic_port: 0u16
                     datagram_info_json: .None
                     is_standby
                     following_url
@@ -1447,6 +1451,8 @@ pub fn spawn_network_host_listener(
                     target_tick: 0u32
                     rt: move rt
                     tcp_listener: .None
+                    quic_ep: .None
+                    quic_conns: Vec.new<u64>()
                     udp_peer: .None
                     relay_client: .Some(move rc)
                 }
@@ -1481,7 +1487,7 @@ pub fn spawn_network_host_listener(
                 live_dg_port = up.local_port
                 let durl = "https://127.0.0.1:${live_dg_port}/${net_id}/wt"
                 let cert_h = pe_network.cert_hash_base64("cert:${lst_id}:${live_dg_port}")
-                live_dg_json = .Some("{\"url\":\"${durl}\",\"port\":${live_dg_port},\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
+                live_dg_json = .Some("{\"url\":\"${durl}\",\"port\":${live_dg_port},\"protocol\":\"udp-d1\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
                 .Some(move up)
             }
             .Err(e) => {
@@ -1510,6 +1516,7 @@ pub fn spawn_network_host_listener(
         ws_url: live_ws
         port: live_port
         datagram_port: live_dg_port
+        quic_port: 0u16
         datagram_info_json: move live_dg_json
         is_standby
         following_url
@@ -1519,8 +1526,76 @@ pub fn spawn_network_host_listener(
         target_tick: 0u32
         rt: move rt
         tcp_listener: .Some(move tcp_fd)
+        quic_ep: .None
+        quic_conns: Vec.new<u64>()
         udp_peer: move udp_peer
         relay_client: .None
+    }
+    .Ok((move listener, patched))
+}
+
+/// Binds a real RFC 9221 QUIC / WebTransport endpoint (`NetTlsRaw.quic_endpoint_open`) on `l`,
+/// updating `l.quic_port`, `l.quic_ep`, and `l.datagram_info_json` while retaining `l.udp_peer`
+/// as an automatic `0xD1` UDP fallback.
+pub fn HostNetworkListener.attach_quic(
+    mut l: HostNetworkListener,
+) -> Result<u16, engine.EngineFault> needs { pe.ffi.net_tls.NetTlsRaw } {
+    if l.quic_ep is .Some(_) && l.quic_port > 0u16 {
+        return .Ok(l.quic_port)
+    }
+    let qep = match pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+        pe.ffi.net_tls.loopback_v4(0u16),
+        "localhost",
+        "h3",
+        pe_network.DATAGRAM_MAX_FRAME.to_u32(),
+        0u32,
+    ) {
+        .Ok(ep) => move ep
+        .Err(why) => return .Err(engine.EngineFault.new("quic_bind_failed", why))
+    }
+    let qport = qep.local_port
+    let cert_h = if !qep.cert_sha256_b64.is_empty() {
+        qep.cert_sha256_b64.clone()
+    } else {
+        pe_network.cert_hash_base64("cert:${l.listener_id}:${qport}")
+    }
+    let durl = "https://127.0.0.1:${qport}/${l.network_id}/wt"
+    l.quic_port = qport
+    l.datagram_info_json = .Some("{\"url\":\"${durl}\",\"port\":${qport},\"udpFallbackPort\":${l.datagram_port},\"protocol\":\"quic-wt-rfc9221\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
+    l.quic_ep = .Some(move qep)
+    .Ok(qport)
+}
+
+/// Spawns a live host network listener AND binds a real RFC 9221 QUIC/WebTransport endpoint
+/// (`NetTlsRaw.quic_endpoint_open`) when `datagram: true` (keeping WS + UDP `0xD1` fallback).
+pub fn spawn_network_host_listener_quic(
+    cmd: str,
+    args_json: str,
+    plugin_reply_json: str,
+    doc_json_opt: Option<str>,
+) -> Result<(HostNetworkListener, str), engine.EngineFault>
+needs { std.sys.Random, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let (listener, patched) = spawn_network_host_listener(cmd, args_json, plugin_reply_json, doc_json_opt)?
+    let want_dg = match engine.parse_json_obj(args_json) {
+        .Ok(av) => engine.j_opt_bool(av, "datagram", false)
+        .Err(_) => false
+    }
+    if want_dg && listener.transport != "relay" {
+        if listener.attach_quic() is .Ok(qport) {
+            let live_dg_copy = match listener.datagram_info_json {
+                .Some(s) => Option<str>.Some(s.clone())
+                .None => Option<str>.None
+            }
+            patched = patch_listener_reply_urls(
+                plugin_reply_json,
+                listener.url,
+                listener.ws_url,
+                live_dg_copy,
+                listener.port,
+                qport,
+                if listener.is_standby { "standby-ws" } else { "ws" },
+            )
+        }
     }
     .Ok((move listener, patched))
 }
@@ -1613,8 +1688,51 @@ priv fn serve_host_network_conn(
     true
 }
 
-/// Pumps pending TCP/HTTP/WS connections, UDP `0xD1` datagrams, and `RelayClient` messages through
-/// `RoomHostRuntime.handle_request` without blocking, returning the number of requests handled.
+priv fn dispatch_host_datagram_payload(
+    mut rt: pe_network.RoomHostRuntime,
+    net_id: str,
+    transport_tag: str,
+    payload: [u8],
+    now_sec: u64,
+) -> Option<str> {
+    let txt = std.text.from_utf8_lossy(payload)
+    let .Ok(v) = engine.parse_json_obj(txt) else { return .None }
+    let kind = engine.j_opt_str(v, "type") ?? ""
+    if kind == "ping" {
+        let t_raw = engine.j_field_json(v, "t") ?? "0"
+        return .Some("{\"type\":\"pong\",\"t\":${t_raw},\"transport\":${std.json.encode(transport_tag)},\"network\":${std.json.encode(net_id)}}")
+    }
+    if kind == "hello" {
+        let inv = engine.j_opt_str(v, "invitation") ?? ""
+        let bound = inv.is_empty() || (rt.find_invitation(inv) is .Some(_))
+        return .Some("{\"type\":\"hello\",\"bound\":${bound},\"ok\":${bound},\"transport\":${std.json.encode(transport_tag)},\"network\":${std.json.encode(net_id)}}")
+    }
+    if kind == "req" {
+        let id_raw = engine.j_field_json(v, "id") ?? "0"
+        let inv = engine.j_opt_str(v, "invitation") ?? ""
+        let msg_json = engine.j_field_json(v, "message") ?? "{}"
+        let mb: [u8] = msg_json
+        let body_vec = Vec.with_capacity<u8>(mb.len())
+        body_vec.push_bytes(mb)
+        let reply = rt.handle_request(
+            pe_network.HostRequest.Message { invitation: inv, body: move body_vec },
+            now_sec,
+        )
+        let body_str = std.text.from_utf8_lossy(reply.body.view_of())
+        let jb_body = if body_str.is_empty() { "null" } else { body_str }
+        return .Some("{\"type\":\"res\",\"id\":${id_raw},\"status\":${reply.status},\"body\":${jb_body}}")
+    }
+    if engine.j_opt_str(v, "op") is .Some(_) {
+        let hreq = pe_network.parse_json_line_request(payload)
+        let reply = rt.handle_request(hreq, now_sec)
+        return .Some(std.text.from_utf8_lossy(reply.body.view_of()))
+    }
+    .Some("{\"type\":\"hello\",\"ok\":true,\"transport\":${std.json.encode(transport_tag)},\"network\":${std.json.encode(net_id)}}")
+}
+
+/// Pumps pending TCP/HTTP/WS connections, RFC 9221 QUIC/WebTransport datagrams, UDP `0xD1`
+/// fallback datagrams, and `RelayClient` messages through `RoomHostRuntime.handle_request`
+/// without blocking, returning the number of requests handled.
 pub fn HostNetworkListener.pump_once(mut l: HostNetworkListener, now_sec: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let handled: u64 = 0u64
     let tcp_opt = std.mem.replace<Option<std.os.Fd>>(mut l.tcp_listener, .None)
@@ -1638,14 +1756,7 @@ pub fn HostNetworkListener.pump_once(mut l: HostNetworkListener, now_sec: u64) -
         .Some(up) => {
             for _ in 0u64..16u64 {
                 let .Some((from_addr, frame)) = up.try_recv_frame() else { break }
-                let txt = std.text.from_utf8_lossy(frame.view_of())
-                if engine.parse_json_obj(txt) is .Ok(v) {
-                    let kind = engine.j_opt_str(v, "type") ?? ""
-                    let rep = if kind == "ping" {
-                        "{\"type\":\"pong\",\"network\":\"${l.network_id}\"}"
-                    } else {
-                        "{\"type\":\"hello\",\"ok\":true,\"network\":\"${l.network_id}\"}"
-                    }
+                if dispatch_host_datagram_payload(mut l.rt, l.network_id, "udp-d1", frame.view_of(), now_sec) is .Some(rep) {
                     let rb: [u8] = rep
                     let _ = up.send_frame(from_addr, rb)
                     handled += 1u64
@@ -1676,6 +1787,72 @@ pub fn HostNetworkListener.pump_once(mut l: HostNetworkListener, now_sec: u64) -
     handled
 }
 
+/// Polls and services the live RFC 9221 QUIC/WebTransport endpoint (`quic_recv_datagram_ex` +
+/// `quic_send_datagram_wt`), including binary 48 kHz VOIP datagram relay and JSON `RoomHostRuntime`
+/// dispatch.
+pub fn HostNetworkListener.pump_quic_once(
+    mut l: HostNetworkListener,
+    now_sec: u64,
+) -> u64 needs { pe.ffi.net_tls.NetTlsRaw } {
+    let handled: u64 = 0u64
+    let quic_opt = std.mem.replace<Option<pe.ffi.net_tls.QuicEndpoint>>(mut l.quic_ep, .None)
+    match move quic_opt {
+        .Some(qep) => {
+            let _ = qep.poll(16u32)
+            for _ in 0u64..32u64 {
+                let rx_opt: Option<pe.ffi.net_tls.QuicDatagramRx> = match qep.try_recv_datagram_ex() { .Ok(v) => move v, .Err(_) => .None }
+                let .Some(rx) = move rx_opt else { break }
+                let seen_conn = false
+                for ci in 0u64..l.quic_conns.len() {
+                    if l.quic_conns[ci] == rx.conn_id { seen_conn = true; break }
+                }
+                if !seen_conn && rx.conn_id != 0u64 { l.quic_conns.push(rx.conn_id) }
+
+                // Route binary 48 kHz VOIP datagrams directly to sibling peers over QUIC-WT!
+                if rx.data.len() >= pe_network.VOIP_HEADER_BYTES
+                    && rx.data[0u64] == pe_network.VOIP_MAGIC_0
+                    && rx.data[1u64] == pe_network.VOIP_MAGIC_1
+                    && rx.data[2u64] == pe_network.VOIP_MAGIC_2
+                    && rx.data[3u64] == pe_network.VOIP_MAGIC_3
+                {
+                    if (try pe_network.decode_voip_packet(rx.data.view_of())).is_ok() {
+                        let relayed: u64 = 0u64
+                        for ci in 0u64..l.quic_conns.len() {
+                            let dst_cid = l.quic_conns[ci]
+                            if dst_cid != rx.conn_id {
+                                let _ = qep.send_datagram_wt(dst_cid, rx.quarter_stream_id, rx.data.view_of())
+                                relayed += 1u64
+                            }
+                        }
+                        if relayed == 0u64 {
+                            let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rx.data.view_of())
+                        }
+                        handled += 1u64
+                    }
+                    continue
+                }
+
+                if dispatch_host_datagram_payload(mut l.rt, l.network_id, "quic-wt", rx.data.view_of(), now_sec) is .Some(rep) {
+                    let rb: [u8] = rep
+                    let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rb)
+                    handled += 1u64
+                }
+            }
+            l.quic_ep = .Some(move qep)
+        }
+        .None => ()
+    }
+    handled
+}
+
+/// Pumps TCP/WS, live RFC 9221 QUIC/WebTransport, UDP `0xD1` fallback, and relay connections.
+pub fn HostNetworkListener.pump_once_quic(
+    mut l: HostNetworkListener,
+    now_sec: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    l.pump_quic_once(now_sec) + l.pump_once(now_sec)
+}
+
 /// Advances the live `RoomHostRuntime` by `ticks` when `network.play` is invoked!
 pub fn HostNetworkListener.play_ticks(mut l: HostNetworkListener, ticks: u32) -> Result<u32, engine.EngineFault> {
     if l.is_standby { return .Err(engine.EngineFault.new("no_listener", "a standby must take over before playing")) }
@@ -1692,11 +1869,13 @@ pub fn HostNetworkListener.play_ticks(mut l: HostNetworkListener, ticks: u32) ->
 }
 
 /// Stops and releases all OS TCP/UDP sockets and relay connections owned by `l`.
+/// Call `close_quic` when a live `QuicEndpoint` was attached via `attach_quic` / `spawn_network_host_listener_quic`.
 pub fn HostNetworkListener.close(move l: HostNetworkListener) needs { std.sys.Net, std.sys.Clock } {
     let HostNetworkListener {
         network_id: _, listener_id: _, transport: _, url: _, ws_url: _, port: _, datagram_port: _,
-        datagram_info_json: _, is_standby: _, following_url: _, standby_token: _, takeover_seconds: _,
-        playing: _, target_tick: _, rt: _, games, tcp_listener, udp_peer, relay_client,
+        quic_port: _, datagram_info_json: _, is_standby: _, following_url: _, standby_token: _,
+        takeover_seconds: _, playing: _, target_tick: _, rt: _, games, tcp_listener, quic_ep: _,
+        quic_conns: _, udp_peer, relay_client,
     } = move l
     for i in 0u64..games.len() { games[i].close() }
     match move tcp_listener {
@@ -1711,6 +1890,16 @@ pub fn HostNetworkListener.close(move l: HostNetworkListener) needs { std.sys.Ne
         .Some(rc) => rc.close()
         .None => ()
     }
+}
+
+/// Stops and releases all OS TCP, live RFC 9221 QUIC/WebTransport, UDP, and relay connections owned by `l`.
+pub fn HostNetworkListener.close_quic(move l: HostNetworkListener) needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let qep_opt = std.mem.replace<Option<pe.ffi.net_tls.QuicEndpoint>>(mut l.quic_ep, .None)
+    if move qep_opt is .Some(qep) {
+        let q = move qep
+        q.close()
+    }
+    l.close()
 }
 
 /// Table of active host-managed `HostNetworkListener` endpoints owned by a project host.
@@ -1813,6 +2002,24 @@ pub fn NetworkListenerHost.pump_all(mut h: NetworkListenerHost, now_sec: u64) ->
         total += h.listeners[i].pump_once(now_sec)
     }
     total
+}
+
+pub fn NetworkListenerHost.pump_all_quic(
+    mut h: NetworkListenerHost,
+    now_sec: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let total: u64 = 0u64
+    for i in 0u64..h.listeners.len() {
+        total += h.listeners[i].pump_once_quic(now_sec)
+    }
+    total
+}
+
+pub fn NetworkListenerHost.close_all_quic(
+    move h: NetworkListenerHost,
+) needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let NetworkListenerHost { listeners } = move h
+    for one in move listeners { one.close_quic() }
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,12 +2296,95 @@ priv fn nw_subscribed_keys(ws_conns: [NwWsConn]) -> Vec<str> {
 
 /// Runs one standalone detached `pe __network <worker_dir>` multiplayer listener / standby
 /// follower process with real RFC 6455 WebSockets, `0xB1` binary deltas, 60 Hz Pure-Venom
-/// script stepping, live hot-patch broadcast/application, UDP `0xD1` datagrams, and automatic
-/// standby failover.
+/// script stepping, live hot-patch broadcast/application, RFC 9221 QUIC/WebTransport + UDP `0xD1`
+/// fallback datagrams, and automatic standby failover.
 pub fn run_network_worker_process(
     args: [str],
     stop_sig_fd: Option<std.os.BorrowedFd>,
     compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> u8
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
+    run_network_worker_core(
+        args,
+        stop_sig_fd,
+        compile,
+        || -> Option<pe.ffi.net_tls.QuicEndpoint> { .None },
+        |_qep: pe.ffi.net_tls.QuicEndpoint, mut _rt: pe_network.RoomHostRuntime, mut _conns: Vec<u64>, _now_sec: u64| -> () {},
+        |mut _qep: pe.ffi.net_tls.QuicEndpoint| -> () {},
+    )
+}
+
+/// Live `pe __network <worker_dir>` worker entrypoint with real RFC 9221 QUIC/WebTransport
+/// (`NetTlsRaw.quic_endpoint_open`, `quic_recv_datagram_ex`, `quic_send_datagram_wt`) + VOIP relay!
+pub fn run_network_worker_process_quic(
+    args: [str],
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> u8
+needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
+    run_network_worker_core(
+        args,
+        stop_sig_fd,
+        compile,
+        || -> Option<pe.ffi.net_tls.QuicEndpoint> {
+            match pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+                pe.ffi.net_tls.loopback_v4(0u16),
+                "localhost",
+                "h3",
+                pe_network.DATAGRAM_MAX_FRAME.to_u32(),
+                0u32,
+            ) {
+                .Ok(qep) => .Some(move qep)
+                .Err(_) => .None
+            }
+        },
+        |qep: pe.ffi.net_tls.QuicEndpoint, mut rt: pe_network.RoomHostRuntime, mut worker_quic_conns: Vec<u64>, now_sec: u64| -> () {
+            let _ = qep.poll(16u32)
+            for _ in 0u64..16u64 {
+                let rx_opt: Option<pe.ffi.net_tls.QuicDatagramRx> = match qep.try_recv_datagram_ex() { .Ok(v) => move v, .Err(_) => .None }
+                let .Some(rx) = move rx_opt else { break }
+                let seen_c = false
+                for ci in 0u64..worker_quic_conns.len() {
+                    if worker_quic_conns[ci] == rx.conn_id { seen_c = true; break }
+                }
+                if !seen_c && rx.conn_id != 0u64 { worker_quic_conns.push(rx.conn_id) }
+                if rx.data.len() >= pe_network.VOIP_HEADER_BYTES
+                    && rx.data[0u64] == pe_network.VOIP_MAGIC_0
+                    && rx.data[1u64] == pe_network.VOIP_MAGIC_1
+                    && rx.data[2u64] == pe_network.VOIP_MAGIC_2
+                    && rx.data[3u64] == pe_network.VOIP_MAGIC_3
+                {
+                    let relayed: u64 = 0u64
+                    for ci in 0u64..worker_quic_conns.len() {
+                        if worker_quic_conns[ci] != rx.conn_id {
+                            let _ = qep.send_datagram_wt(worker_quic_conns[ci], rx.quarter_stream_id, rx.data.view_of())
+                            relayed += 1u64
+                        }
+                    }
+                    if relayed == 0u64 {
+                        let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rx.data.view_of())
+                    }
+                    continue
+                }
+                if dispatch_host_datagram_payload(mut rt, rt.network_id, "quic-wt", rx.data.view_of(), now_sec) is .Some(rep) {
+                    let rb: [u8] = rep
+                    let _ = qep.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rb)
+                }
+            }
+        },
+        |mut qep: pe.ffi.net_tls.QuicEndpoint| -> () {
+            qep.close()
+        },
+    )
+}
+
+priv fn run_network_worker_core(
+    args: [str],
+    stop_sig_fd: Option<std.os.BorrowedFd>,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+    open_quic: || -> Option<pe.ffi.net_tls.QuicEndpoint>,
+    pump_quic: |pe.ffi.net_tls.QuicEndpoint, mut pe_network.RoomHostRuntime, mut Vec<u64>, u64| -> (),
+    close_quic: |mut pe.ffi.net_tls.QuicEndpoint| -> (),
 ) -> u8
 needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe_script.ScriptDlRaw } {
     if args.len() == 0u64 { return 2u8 }
@@ -2166,19 +2456,37 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
     }
 
     let dg_port: u16 = 0u16
+    let worker_quic_port: u16 = 0u16
+    let worker_quic_cert: str = ""
     let dg_json_opt: Option<str> = .None
+    let worker_quic_ep: Option<pe.ffi.net_tls.QuicEndpoint> = .None
+    let worker_quic_conns = Vec.new<u64>()
+    if want_dg {
+        if open_quic() is .Some(qep) {
+            worker_quic_port = qep.local_port
+            worker_quic_cert = qep.cert_sha256_b64.clone()
+            worker_quic_ep = .Some(move qep)
+        }
+    }
     let udp_peer: Option<pe_network.OsUdpDatagramPeer> = if want_dg {
         match try pe_network.OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32) {
             .Ok(up) => {
                 dg_port = up.local_port
-                let durl = "https://127.0.0.1:${dg_port}/${initial_net_id}/wt"
-                let cert_h = pe_network.cert_hash_base64("cert:${lst_id}:${dg_port}")
-                dg_json_opt = .Some("{\"url\":\"${durl}\",\"port\":${dg_port},\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
+                let wt_port = if worker_quic_port > 0u16 { worker_quic_port } else { dg_port }
+                let durl = "https://127.0.0.1:${wt_port}/${initial_net_id}/wt"
+                let cert_h = if !worker_quic_cert.is_empty() {
+                    worker_quic_cert.clone()
+                } else {
+                    pe_network.cert_hash_base64("cert:${lst_id}:${wt_port}")
+                }
+                let proto = if worker_quic_port > 0u16 { "quic-wt-rfc9221" } else { "udp-d1" }
+                dg_json_opt = .Some("{\"url\":\"${durl}\",\"port\":${wt_port},\"udpFallbackPort\":${dg_port},\"protocol\":\"${proto}\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":${pe_network.DATAGRAM_MAX_FRAME}}")
                 .Some(move up)
             }
             .Err(e) => {
                 let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
                 let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
+                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
                 let jb = engine.JsonOut.with_capacity(128u64)
                 jb.push_raw("{\"ready\":false,\"message\":")
                 jb.push_str(e.message)
@@ -2196,6 +2504,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
         .Err(_) => {
             let fd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move fd1)
             let fd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move fd2)
+            if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
             match move udp_peer { .Some(up) => up.close(), .None => () }
             return 1u8
         }
@@ -2224,6 +2533,7 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                 std.sys.Net.close_quiet(move ws)
                 let ctrl = std.os.from_raw(ctrl_listener_raw)
                 std.sys.Net.close_quiet(move ctrl)
+                if move worker_quic_ep is .Some(q) { let q_own = move q; close_quic(mut q_own) }
                 match move udp_peer { .Some(up) => up.close(), .None => () }
                 return 2u8
             }
@@ -2530,6 +2840,11 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
                     if push_roster_after {
                         nw_broadcast_roster(mut poller, mut ws_conns, rt.roster_json(), my_tok)
                     }
+                    if !rt.lobby.rtc_signals.is_empty() {
+                        let sub_keys = nw_subscribed_keys(ws_conns.view_of())
+                        let rtc_pushes = rt.drain_rtc_pushes(sub_keys.view_of())
+                        nw_deliver_pushes(mut poller, mut ws_conns, move rtc_pushes)
+                    }
                 }
                 continue
             }
@@ -2657,20 +2972,21 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
             }
         }
 
-        // Pump optional UDP 0xD1 datagrams
+        // Pump optional RFC 9221 QUIC/WebTransport endpoint
+        worker_quic_ep = match move worker_quic_ep {
+            .Some(qep) => {
+                pump_quic(qep, mut rt, mut worker_quic_conns, now_sec)
+                .Some(move qep)
+            }
+            .None => .None
+        }
+
+        // Pump optional UDP 0xD1 fallback datagrams
         udp_peer = match move udp_peer {
             .Some(up) => {
                 for _ in 0u64..8u64 {
                     let .Some((from_addr, frame)) = up.try_recv_frame() else { break }
-                    let txt = std.text.from_utf8_lossy(frame.view_of())
-                    if engine.parse_json_obj(txt) is .Ok(v) {
-                        let mtype = engine.j_opt_str(v, "type") ?? ""
-                        let rep = if mtype == "ping" {
-                            let t_raw = engine.j_field_json(v, "t") ?? "0"
-                            "{\"type\":\"pong\",\"t\":${t_raw}}"
-                        } else {
-                            "{\"type\":\"hello\",\"ok\":true,\"network\":${std.json.encode(rt.network_id)}}"
-                        }
+                    if dispatch_host_datagram_payload(mut rt, rt.network_id, "udp-d1", frame.view_of(), now_sec) is .Some(rep) {
                         let rb: [u8] = rep
                         let _ = up.send_frame(from_addr, rb)
                     }
@@ -2840,6 +3156,10 @@ needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, s
     let lfd1 = std.os.from_raw(ws_listener_raw); std.sys.Net.close_quiet(move lfd1)
     let lfd2 = std.os.from_raw(ctrl_listener_raw); std.sys.Net.close_quiet(move lfd2)
     let _ = try std.sys.Poll.close(mut poller)
+    if move worker_quic_ep is .Some(qep) {
+        let q_own = move qep
+        close_quic(mut q_own)
+    }
     match move udp_peer { .Some(up) => up.close(), .None => () }
     match move standby_ws { .Some(c) => c.close(), .None => () }
     for i in 0u64..games.len() { games[i].close() }
@@ -3070,4 +3390,96 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     std.test.assert_eq("final cell", final_cell, "c24_0_9")
     assert seen.len() >= 12u64
     assert final_rebases >= 10u64
+}
+
+test "w12_wire_6_host_network_listener_live_quic_webtransport_datagram_and_voip_relay" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let args = "{\"network\":\"room-quic\",\"transport\":\"ws\",\"lobby\":true,\"datagram\":true,\"ttlSeconds\":120}"
+        let reply = "{\"ok\":true,\"network\":\"room-quic\",\"listener\":\"lst-quic\",\"details\":{\"network\":\"room-quic\",\"listener\":\"lst-quic\"}}"
+        let .Ok((listener, patched)) = spawn_network_host_listener_quic("network.listen", args, reply, .None) else {
+            assert false; return
+        }
+        assert listener.quic_port > 0u16 && listener.quic_ep is .Some(_)
+        assert patched.contains("quic-wt-rfc9221")
+
+        let .Ok(cli) = pe.ffi.net_tls.QuicEndpoint.open_client(pe.ffi.net_tls.loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            listener.close_quic(); assert false; return
+        }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(pe.ffi.net_tls.loopback_v4(listener.quic_port), "localhost") else {
+            listener.close_quic(); assert false; return
+        }
+
+        // Complete QUIC handshake via live HostNetworkListener.pump_once_quic
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        assert cli.stats().handshakes_completed >= 1u32
+
+        // 1. Live RFC 9221 WebTransport datagram `hello` -> verifies real server reply
+        let hello_b: [u8] = "{\"type\":\"hello\"}"
+        assert cli.send_datagram_wt(cid, 3u64, hello_b) is .Ok(_)
+        let got_hello = false
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"hello\"") && txt.contains("quic-wt") && txt.contains("room-quic") {
+                    assert rx.quarter_stream_id == 3u64
+                    got_hello = true
+                    break
+                }
+            }
+        }
+        assert got_hello
+
+        // 2. Live 48 kHz Opus VOIP binary datagram echoed/relayed over WebTransport!
+        let .Ok(enc) = pe.ffi.net_tls.OpusEncoder.default_voip() else {
+            listener.close_quic(); assert false; return
+        }
+        defer { enc.destroy() }
+        let tone: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            tone[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+        }
+        let .Ok(opus_bytes) = enc.encode_f32(tone) else {
+            listener.close_quic(); assert false; return
+        }
+        let vpkt = pe_network.VoipPacket {
+            header: pe_network.VoipPacketHeader {
+                seat_id: 2u16
+                seq: 1u16
+                timestamp_48k: 0u32
+                flags: pe_network.VOIP_FLAG_FEC
+                channels: 1u8
+                payload_len: opus_bytes.len().to_u16()
+                _pad: 0u32
+            }
+            payload: move opus_bytes
+        }
+        let .Ok(vwire) = try pe_network.encode_voip_packet(vpkt) else {
+            listener.close_quic(); assert false; return
+        }
+        assert cli.send_datagram_wt(cid, 9u64, vwire.view_of()) is .Ok(_)
+        let got_voip = false
+        for _ in 0u32..800u32 {
+            let _ = listener.pump_once_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                if rx.data.len() == vwire.len() && rx.quarter_stream_id == 9u64 {
+                    if (try pe_network.decode_voip_packet(rx.data.view_of())) is .Ok(dec_pkt) {
+                        if dec_pkt.header.seat_id == 2u16 && dec_pkt.header.seq == 1u16 {
+                            got_voip = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        assert got_voip
+        listener.close_quic()
+    }
 }
