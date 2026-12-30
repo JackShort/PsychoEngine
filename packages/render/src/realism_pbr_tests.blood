@@ -109,6 +109,30 @@ test "turquin_2019_multiscatter_ggx_white_furnace_energy_conservation" {
     assert find_wgsl_lost_stores(fwd).is_empty()
 }
 
+/// The text of one function of a shader, to its closing brace in the first column.
+priv fn wgsl_function(text: str, name: str) -> str {
+    let .Some(from) = text.find("fn ${name}(") else { return "" }
+    let rest = text[from..text.len()]
+    let .Some(to) = rest.find("\n}") else { return "" }
+    rest[0u64..to].clone()
+}
+
+/// The gain is a long polynomial that is compiled in again at each place that asks for it.
+/// Asked for by every lamp of a see-through surface, it cost the graphics card 5 ms for a few hundred pixels.
+test "a surface works out the energy of its highlights once, and no light asks for it again" {
+    for name in ["specular", "gloss_lobe", "gloss_pair", "lamp_gloss", "lamp_light", "area_gloss"] {
+        let body = wgsl_function(WGSL_MAIN, name) + wgsl_function(WGSL_AREA, name)
+        assert !body.is_empty()
+        for costly in ["lobe_gain(", "ggx_ess(", "lobe_share(", "lobe_albedo(", "multiscatter_gain("] {
+            assert !body.contains(costly)
+        }
+    }
+    // The sun and the lamps of a surface take the same gain.
+    let lit = wgsl_function(WGSL_MAIN, "shade_lit_surface")
+    assert lit.contains("gloss_lobe(n,V,f.sun.xyz,f0,spec_rough,gain.lobe)") && lit.contains("Gains(select(gain.lobe,coat_gain,top),gain.broad)")
+    assert lit.contains("vec3f(coat_f0),coat_r,coat_gain)")
+}
+
 test "belcour_barla_2017_thin_film_iridescence_spectral_physics_and_zero_disabled_delta" {
     // 1. Disabled iridescence produces zero slab bits -> 0.0 delta & zero ALU cost on existing materials
     let off = IridescenceSlab.disabled()
