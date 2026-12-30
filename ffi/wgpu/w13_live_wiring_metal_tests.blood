@@ -225,6 +225,7 @@ priv fn w13w_build_scene(
             color: if skin_hero { pe_math.vec3(0.84f32, 0.62f32, 0.50f32) } else { pe_math.vec3(0.68f32, 0.64f32, 0.60f32) }
             roughness: if skin_hero { 0.38f32 } else { 0.42f32 }
             program: if skin_hero { pe_render.SurfaceProgram.Living } else { pe_render.SurfaceProgram.Plain }
+            shading: if skin_hero { world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32 } else { 0u32 }
             weight: if skin_hero { 1.0f32 } else { 0.0f32 }
             glow
         }
@@ -444,9 +445,79 @@ test "W13-WIRE-1-METAL-2: game.json fftBloom:true executes live 2D Stockham FFT 
             if pk > 0.005f32 { hdr_changed += 1u64 }
         }
         let sdr_diff = w13w_pixel_diff(sdr_off.view_of(), sdr_on.view_of())
-        w13w_append_report("W13W_2_FFT_BLOOM | dispatches=${fft_disp} hdr_changed=${hdr_changed} hdr_max_delta=${w13w_fmt2(hdr_max_delta.to_f64())} sdr_changed=${sdr_diff.changed_px} sdr_max=${sdr_diff.max_abs_rgb} leaks=0")
         assert hdr_changed > 50u64 && hdr_max_delta > 0.02f32
         assert sdr_diff.changed_px > 20u64 && sdr_diff.max_abs_rgb >= 4u32
+
+        // Run C (3-frame TAA/TSR enabled `smooth != .Off`!): verify crisp starburst delta on
+        // frames 1..3, ZERO legacy bloom passes, AND ZERO recursive TAA brightness runaway!
+        let taa_off_f1 = Vec.new<u32>()
+        let taa_off_f3 = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":false}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Tsr }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_off_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.016f32
+                let read_now = fi == 0u32 || fi == 2u32
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_off_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                if fi == 0u32 { taa_off_f1 = w13w_read_picture_rgba(ctx, w, h) }
+                if fi == 2u32 { taa_off_f3 = w13w_read_picture_rgba(ctx, w, h) }
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_taa_off")
+        }
+
+        let taa_on_f1 = Vec.new<u32>()
+        let taa_on_f3 = Vec.new<u32>()
+        let legacy_bloom_passes = 0u32
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"fftBloom\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Tsr }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, bright_glow, 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.016f32
+                let read_now = fi == 0u32 || fi == 2u32
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: true, read: read_now })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_fft_taa_on_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert t.has_fft_bloom() && t.uses_fft_bloom()
+                if t.has_frame_pass(.Bloom) || t.has_frame_pass(.Glow) {
+                    legacy_bloom_passes += 1u32
+                }
+                if fi == 0u32 { taa_on_f1 = w13w_read_picture_rgba(ctx, w, h) }
+                if fi == 2u32 { taa_on_f3 = w13w_read_picture_rgba(ctx, w, h) }
+            }
+            assert t.fft_bloom_dispatches() == 3u64
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_fft_taa_on")
+        }
+
+        let taa_d1 = w13w_pixel_diff(taa_off_f1.view_of(), taa_on_f1.view_of())
+        let taa_d3 = w13w_pixel_diff(taa_off_f3.view_of(), taa_on_f3.view_of())
+        let frame1_luma = taa_d1.mean_luma_b
+        let frame3_luma = taa_d3.mean_luma_b
+        w13w_append_report("W13W_2_FFT_BLOOM | dispatches=${fft_disp} hdr_changed=${hdr_changed} hdr_max_delta=${w13w_fmt2(hdr_max_delta.to_f64())} sdr_changed=${sdr_diff.changed_px} sdr_max=${sdr_diff.max_abs_rgb} | taa_f1_changed=${taa_d1.changed_px} taa_f3_changed=${taa_d3.changed_px} taa_luma_f1=${w13w_fmt2(frame1_luma)} taa_luma_f3=${w13w_fmt2(frame3_luma)} legacy_bloom_passes=${legacy_bloom_passes} leaks=0")
+        assert legacy_bloom_passes == 0u32
+        assert taa_d1.changed_px > 20u64 && taa_d3.changed_px > 20u64
+        assert frame3_luma <= frame1_luma * 1.15f64
     }
 }
 
@@ -454,7 +525,29 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
     provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
-        let (w, h) = (256u32, 192u32)
+        let (w, h) = (640u32, 480u32)
+
+        // Run 0 (Zero-Work Skip Proof): pure opaque stone scene with `sssProfiles: true` executes
+        // STRICTLY 0 SSS GPU passes and allocates 0 SSS resources!
+        {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"sssProfiles\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_skip_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            assert !t.has_sss_profiles() && !t.uses_sss_profiles() && t.sss_profile_dispatches() == 0u64
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_skip")
+        }
 
         // Run A: sssProfiles = false (opaque/no Burley SSS LUT) on a close-up portrait sphere with sharp side-grazing terminator
         let px_off = Vec.new<u32>()
@@ -467,8 +560,13 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             k.dev.max_bindless_textures = max_bl
             let baseline = k.dev.leases.live_count()
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
-            p.lens.eye = pe_math.vec3(0.0f32, 1.05f32, -1.05f32)
-            p.lens.target = pe_math.vec3(0.0f32, 1.0f32, -2.5f32)
+            let no_bloom = world.Grade.default()
+            no_bloom.bloom = 0.0f32
+            no_bloom.auto_exposure = .None
+            p.now.display = no_bloom.compile().params
+            p.lens.near = 0.05f32
+            p.lens.eye = pe_math.vec3(0.0f32, 1.02f32, -1.55f32)
+            p.lens.target = pe_math.vec3(0.35f32, 1.0f32, -2.5f32)
             p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
@@ -482,7 +580,7 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_off")
         }
 
-        // Run B: sssProfiles = true via real game.json (2-pass bilateral Burley SSS LUT)
+        // Run B: sssProfiles = true via real game.json (WITHOUT force_foreground -> exact non-SSS isolation!)
         let px_on = Vec.new<u32>()
         let sss_disp = 0u64
         {
@@ -495,12 +593,16 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             k.dev.max_bindless_textures = max_bl
             let baseline = k.dev.leases.live_count()
             let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
-            p.lens.eye = pe_math.vec3(0.0f32, 1.05f32, -1.05f32)
-            p.lens.target = pe_math.vec3(0.0f32, 1.0f32, -2.5f32)
+            let no_bloom = world.Grade.default()
+            no_bloom.bloom = 0.0f32
+            no_bloom.auto_exposure = .None
+            p.now.display = no_bloom.compile().params
+            p.lens.near = 0.05f32
+            p.lens.eye = pe_math.vec3(0.0f32, 1.02f32, -1.55f32)
+            p.lens.target = pe_math.vec3(0.35f32, 1.0f32, -2.5f32)
             p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
             let t = pe_render.Painter.new(mut k, p, opts)?
             t.set_radiance_cache_enabled(mut k, false)?
-            t.set_sss_default_profile(pe_render.SssProfilePreset.HumanSkinCaucasian.mask_id(), true)
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_open")
             let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
             w13w_send_checked(ctx, mut k.dev, "w13w_sss_on_draw")
@@ -513,56 +615,195 @@ test "W13-WIRE-1-METAL-3: game.json sssProfiles:true executes live 2-pass Burley
             w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_on")
         }
 
+        // Verify exact non-SSS pixel isolation in top-right 16x16 sky & bottom-right 16x16 ground/stone corners (0 changed pixels!).
+        let border_changed = 0u64
+        for y in 0u32..16u32 {
+            for x in (w - 16u32)..w {
+                let top_idx = (y * w + x).to_u64()
+                if px_off[top_idx] != px_on[top_idx] { border_changed += 1u64 }
+                let bot_idx = ((h - 16u32 + y) * w + x).to_u64()
+                if px_off[bot_idx] != px_on[bot_idx] { border_changed += 1u64 }
+            }
+        }
         let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
-        w13w_append_report("W13W_3_SSS_PROFILES | dispatches=${sss_disp} changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
-        assert sss_disp == 1u64 && diff.changed_px > 10u64
+
+        // Run C (Deferred VisBuffer Per-Material SSS Profile Classification: Skin + Jade + Marble + Stone isolation!)
+        let df_off = Vec.new<u32>()
+        let df_on = Vec.new<u32>()
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let tog_s = if mode == 0u32 {
+                "\"renderToggles\":{\"visBinned\":true,\"sssProfiles\":false}"
+            } else {
+                "\"renderToggles\":{\"visBinned\":true,\"sssProfiles\":true}"
+            }
+            let env = w13w_parse_game_env(tog_s)
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), W13W_SCENE_SKIN)?
+            // Add a Jade translucent sphere (green-dominant -> profile 5) & Marble sphere (bright white -> profile 4)!
+            p.models.placed.push(pe_render.Placed {
+                mesh: 1u32, tag: 7010u32
+                look: pe_render.Look { color: pe_math.vec3(0.18f32, 0.78f32, 0.42f32), roughness: 0.30f32, program: pe_render.SurfaceProgram.Living, shading: world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32, weight: 1.0f32 }
+                place: pe_math.Mat4.from_translation(pe_math.vec3(-1.05f32, 0.95f32, -2.6f32))
+            })
+            p.models.placed.push(pe_render.Placed {
+                mesh: 1u32, tag: 7011u32
+                look: pe_render.Look { color: pe_math.vec3(0.90f32, 0.89f32, 0.88f32), roughness: 0.28f32, program: pe_render.SurfaceProgram.Living, shading: world.Shading { family: .Skin, weight: 1.0f32 }.packed() << 8u32, weight: 1.0f32 }
+                place: pe_math.Mat4.from_translation(pe_math.vec3(1.05f32, 0.95f32, -2.6f32))
+            })
+            p.lens.eye = pe_math.vec3(0.0f32, 1.05f32, -0.65f32)
+            p.lens.target = pe_math.vec3(0.0f32, 0.95f32, -2.6f32)
+            p.sky.sun = pe_math.vec4(0.95f32, 0.25f32, 0.18f32, 5.5f32)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_open_${mode}")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_sss_df_draw_${mode}")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.uses_sss_profiles()
+                df_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_sss_profiles() && t.uses_sss_profiles() && t.sss_profile_dispatches() == 1u64
+                df_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_sss_df_${mode}")
+        }
+        let df_border_changed = 0u64
+        for y in 0u32..24u32 {
+            for x in 0u32..24u32 {
+                let idx = (y * w + x).to_u64()
+                if df_off[idx] != df_on[idx] { df_border_changed += 1u64 }
+            }
+        }
+        let df_diff = w13w_pixel_diff(df_off.view_of(), df_on.view_of())
+        w13w_append_report("W13W_3_SSS_PROFILES | skip_opaque=0_disp dispatches=${sss_disp} fwd_changed=${diff.changed_px} max_abs=${diff.max_abs_rgb} border_isolated=${border_changed} | deferred_multi_mat_changed=${df_diff.changed_px} df_max_abs=${df_diff.max_abs_rgb} df_border_isolated=${df_border_changed} leaks=0")
+        assert sss_disp == 1u64 && diff.changed_px > 10u64 && border_changed == 0u64
+        assert df_diff.changed_px > 20u64 && df_border_changed == 0u64
     }
 }
 
-test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live across motion, advance pages & ripples, and retire with 0 leaks" {
+test "W13-WIRE-1-METAL-4: game.json rvt:true & weatherSurface:true execute live with REAL final-output SDR pixel deltas & 0 leaks" {
     provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
         let (ctx, feats, max_bl) = w13w_open_ctx()
         defer { WgpuRaw.context_destroy(ctx) }
-        WgpuRaw.clear_resources(ctx)
         let (w, h) = (192u32, 128u32)
 
-        let env = w13w_parse_game_env("\"rain\":0.85,\"renderToggles\":{\"rvt\":true,\"weatherSurface\":true}")
-        let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
-        assert opts.toggles.rvt && opts.toggles.weather_surface
-
-        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
-        k.dev.features = feats
-        k.dev.max_bindless_textures = max_bl
-        let baseline = k.dev.leases.live_count()
-        let p = w13w_build_scene(w, h, env.rain, pe_math.Vec3.zero(), 0u32)?
-        let t = pe_render.Painter.new(mut k, p, opts)?
-        // Compact RVT & Weather grids for fast multi-frame verification while exercising full GPU pipelines
-        t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 4096u32, phys_pages_x: 8u32, phys_pages_y: 8u32, max_bakes_per_frame: 16u32 })
-        t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 256u32, world_extent_m: 32.0f32 })
-        t.push_rvt_decal(pe_render.RvtDecalStampGpu.rect(0.0f32, -2.5f32, 3.0f32, 3.0f32, 0.0f32, pe_math.vec3(0.35f32, 0.25f32, 0.18f32), 0.9f32, 0.6f32, 0.3f32))
-        w13w_send_checked(ctx, mut k.dev, "w13w_rvt_wx_open")
-
-        for fi in 0u32..3u32 {
-            p.lens.seconds = fi.to_f32() * 0.05f32
-            p.lens.eye = pe_math.vec3(fi.to_f32() * 0.6f32, 1.8f32, 3.2f32 - fi.to_f32() * 0.4f32)
-            // Move actor 7001 each frame so automatic boot footprints & rain splashes stamp into WeatherSurfaceStage!
-            p.models.placed[0u64].place = pe_math.Mat4.from_translation(pe_math.vec3(fi.to_f32() * 0.45f32, 1.0f32, -2.5f32))
-            let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false })?
-            w13w_send_checked(ctx, mut k.dev, "w13w_rvt_wx_draw_${fi}")
+        // Sub-proof A (RVT Live Composite Pixel Delta):
+        // Render real scene with `rvt: true` WITHOUT a VT decal vs WITH a bright red/yellow
+        // `push_rvt_decal` stamped on the visible ground -> assert `changed_px > 100` on FINAL SDR OUTPUT!
+        let px_rvt_no_decal = Vec.new<u32>()
+        let px_rvt_with_decal = Vec.new<u32>()
+        let rvt_res_cnt = 0u32
+        let rvt_bakes = 0u64
+        let rvt_decals = 0u32
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env("\"renderToggles\":{\"rvt\":true}")
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            assert opts.toggles.rvt
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 4096u32, phys_pages_x: 8u32, phys_pages_y: 8u32, max_bakes_per_frame: 24u32 })
+            if mode == 1u32 {
+                // Bright yellow-crimson VT decal stamped right on the visible foreground ground!
+                t.push_rvt_decal(pe_render.RvtDecalStampGpu.rect(
+                    0.0f32, -0.5f32, 3.5f32, 3.5f32, 0.0f32,
+                    pe_math.vec3(0.98f32, 0.14f32, 0.04f32), 0.35f32, 0.98f32, 0.0f32,
+                ))
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_rvt_m${mode}_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             assert k.dev.complete_fence(ff)
+            assert t.has_rvt() && t.uses_rvt()
+            if mode == 0u32 {
+                px_rvt_no_decal = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                let .Some(rst) = t.rvt_stats() else { assert false; return }
+                rvt_res_cnt = rst.resident_count
+                rvt_bakes = rst.total_bakes
+                rvt_decals = rst.decal_count
+                px_rvt_with_decal = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_rvt_m${mode}")
         }
+        let rvt_diff = w13w_pixel_diff(px_rvt_no_decal.view_of(), px_rvt_with_decal.view_of())
 
-        assert t.has_rvt() && t.uses_rvt()
-        assert t.has_weather_surface() && t.uses_weather_surface()
-        let .Some(rst) = t.rvt_stats() else { assert false; return }
-        let .Some(wst) = t.weather_surface_stats() else { assert false; return }
-        w13w_append_report("W13W_4_RVT_WEATHER | rvt_resident=${rst.resident_count} rvt_bakes=${rst.total_bakes} rvt_decals=${rst.decal_count} | wx_frames=${wst.frame_index} wet=${w13w_fmt2(wst.wetness_level.to_f64())} puddle=${w13w_fmt2(wst.puddle_fill.to_f64())} fp=${wst.total_footprints} imp=${wst.total_impulses} leaks=0")
-        assert rst.resident_count >= 1u32 && rst.total_bakes >= 1u64 && rst.decal_count == 1u32
-        assert wst.frame_index == 3u32 && wst.wetness_level > 0.0f32 && wst.puddle_fill > 0.0f32
-        assert wst.total_footprints >= 1u64 && wst.total_impulses >= 1u64
+        // Sub-proof B (Weather Surface Live Composite Pixel Delta + Pre-Draw Queue Proof):
+        // Render real scene with `weatherSurface: false` vs `weatherSurface: true` (rain + pre-draw
+        // splash impulse + pre-draw boot footprint!) -> assert `changed_px > 100` on FINAL SDR OUTPUT!
+        let px_wx_off = Vec.new<u32>()
+        let px_wx_on = Vec.new<u32>()
+        let wx_frames = 0u32
+        let wx_wet = 0.0f32
+        let wx_puddle = 0.0f32
+        let wx_fp = 0u64
+        let wx_imp = 0u64
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"rain\":0.90,\"renderToggles\":{\"weatherSurface\":false}"
+            } else {
+                "\"rain\":0.90,\"renderToggles\":{\"weatherSurface\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, env.rain, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            if mode == 1u32 {
+                t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 256u32, world_extent_m: 24.0f32 })
+                // Queue splash impulse & boot footprint BEFORE first `draw()` -> must NEVER be silently dropped!
+                t.push_weather_impulse(pe_render.WeatherImpulseGpu.splash(0.0f32, -0.5f32, 0.55f32, 1.0f32))
+                t.push_weather_footprint(pe_render.FootprintStampGpu.boot(-0.35f32, -0.4f32, 0.35f32, -0.8f32, 0.30f32, 0.14f32))
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_open")
+            for fi in 0u32..3u32 {
+                p.lens.seconds = fi.to_f32() * 0.05f32
+                p.models.placed[0u64].place = pe_math.Mat4.from_translation(pe_math.vec3(fi.to_f32() * 0.35f32, 1.0f32, -2.5f32))
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: fi == 0u32, jitter: false, read: fi == 2u32 })?
+                w13w_send_checked(ctx, mut k.dev, "w13w_wx_m${mode}_f${fi}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+            }
+            if mode == 0u32 {
+                assert !t.has_weather_surface() && !t.uses_weather_surface()
+                px_wx_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_weather_surface() && t.uses_weather_surface()
+                let .Some(wst) = t.weather_surface_stats() else { assert false; return }
+                wx_frames = wst.frame_index
+                wx_wet = wst.wetness_level
+                wx_puddle = wst.puddle_fill
+                wx_fp = wst.total_footprints
+                wx_imp = wst.total_impulses
+                px_wx_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_wx_m${mode}")
+        }
+        let wx_diff = w13w_pixel_diff(px_wx_off.view_of(), px_wx_on.view_of())
 
-        w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_rvt_wx")
+        w13w_append_report("W13W_4_RVT_WEATHER | rvt_resident=${rvt_res_cnt} rvt_bakes=${rvt_bakes} rvt_decals=${rvt_decals} rvt_decal_changed_px=${rvt_diff.changed_px} rvt_max_abs=${rvt_diff.max_abs_rgb} | wx_frames=${wx_frames} wet=${w13w_fmt2(wx_wet.to_f64())} puddle=${w13w_fmt2(wx_puddle.to_f64())} fp=${wx_fp} imp=${wx_imp} wx_changed_px=${wx_diff.changed_px} wx_max_abs=${wx_diff.max_abs_rgb} leaks=0")
+        assert rvt_res_cnt >= 1u32 && rvt_bakes >= 1u64 && rvt_decals == 1u32
+        assert rvt_diff.changed_px > 100u64 && rvt_diff.max_abs_rgb >= 10u32
+        assert wx_frames == 3u32 && wx_wet > 0.0f32 && wx_puddle > 0.0f32
+        assert wx_fp >= 1u64 && wx_imp >= 1u64
+        assert wx_diff.changed_px > 100u64 && wx_diff.max_abs_rgb >= 6u32
     }
 }
 
@@ -716,10 +957,14 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         k.dev.features = feats
         k.dev.max_bindless_textures = max_bl
         let baseline = k.dev.leases.live_count()
-        let p = w13w_build_scene(w, h, env.rain, pe_math.vec3(10.0f32, 6.0f32, 4.0f32), 0u32)?
+        let p = w13w_build_scene(w, h, env.rain, pe_math.vec3(10.0f32, 6.0f32, 4.0f32), W13W_SCENE_SKIN)?
         let t = pe_render.Painter.new(mut k, p, opts)?
         t.set_rvt_config(mut k, pe_render.RvtConfig { virtual_res: 2048u32, phys_pages_x: 4u32, phys_pages_y: 4u32, max_bakes_per_frame: 8u32 })
         t.set_weather_surface_config(mut k, pe_render.WeatherSurfaceConfig { grid_res: 128u32, world_extent_m: 16.0f32 })
+        t.push_eye_instance(
+            pe_math.vec3(-0.9f32, 1.35f32, -0.5f32), 0.28f32,
+            pe_math.vec3(0.15f32, 0.05f32, 1.0f32).normalize(), .OceanBlue,
+        )
 
         // Populate all 3 Nanite 2.0 stages (Adaptive Tessellation + Assemblies + Skinned DQ)
         let t_verts = Vec.new<pe_render.TessCoarseVertGpu>()
@@ -811,5 +1056,110 @@ test "W13-WIRE-1-METAL-7: ALL 7 W13 toggles + eyePhotoreal + Nanite 2.0 (Tess+As
         // Full Painter.leave teardown -> live_count == 0, retired_count == 0, validation_errors == 0!
         w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_all7")
         w13w_append_report("W13W_7_ALL_SEVEN_W13 | rvt=ok weather=ok sss=ok fft=ok eye=ok nrc=ok nanite=tess+asm+skin resize=ok toggle_off=0_res leaks=0 val_errors=0")
+    }
+}
+
+test "W13-WIRE-1-METAL-8: game.json eyePhotoreal:true projects live 5-phenomenon MetaHuman eye onto Painter output with pixel delta & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        let px_off = Vec.new<u32>()
+        let px_on = Vec.new<u32>()
+        let eye_draws = 0u64
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"renderToggles\":{\"eyePhotoreal\":false}"
+            } else {
+                "\"renderToggles\":{\"eyePhotoreal\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            if mode == 1u32 {
+                // Foreground eye in full view + occluded eye behind opaque hero box (Reverse-Z depth tested!)
+                t.push_eye_instance(
+                    pe_math.vec3(0.0f32, 1.35f32, -0.55f32), 0.36f32,
+                    pe_math.vec3(0.0f32, 0.08f32, 1.0f32).normalize(), .OceanBlue,
+                )
+                t.push_eye_instance(
+                    pe_math.vec3(0.0f32, 1.0f32, -4.5f32), 0.30f32,
+                    pe_math.vec3(0.0f32, 0.0f32, 1.0f32), .HazelGreen,
+                )
+                assert t.eye_instance_count() == 2u64
+            }
+            w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_eye_m${mode}_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.has_eye_photoreal() && !t.uses_eye_photoreal()
+                px_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_eye_photoreal() && t.uses_eye_photoreal()
+                eye_draws = t.eye_photoreal_draws()
+                assert eye_draws == 1u64
+                px_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_eye_m${mode}")
+        }
+
+        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
+        w13w_append_report("W13W_8_EYE_PHOTOREAL | draws=${eye_draws} changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
+        assert eye_draws == 1u64 && diff.changed_px > 50u64 && diff.max_abs_rgb >= 16u32
+    }
+}
+
+test "W13-WIRE-1-METAL-9: game.json naniteTessellation:true auto-extracts Picture meshes & composites live pixel delta with 0 manual uploads & 0 leaks" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w13w_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (w, h) = (192u32, 128u32)
+
+        let px_off = Vec.new<u32>()
+        let px_on = Vec.new<u32>()
+        for mode in 0u32..2u32 {
+            WgpuRaw.clear_resources(ctx)
+            let env = w13w_parse_game_env(if mode == 0u32 {
+                "\"renderToggles\":{\"naniteTessellation\":false}"
+            } else {
+                "\"renderToggles\":{\"naniteTessellation\":true}"
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let p = w13w_build_scene(w, h, 0.0f32, pe_math.Vec3.zero(), 0u32)?
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            t.set_radiance_cache_enabled(mut k, false)?
+            // ZERO manual `upload_nanite_*` calls! Painter MUST auto-extract `p.models` and composite live!
+            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_open")
+            let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w13w_send_checked(ctx, mut k.dev, "w13w_nanite_m${mode}_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(ff)
+            if mode == 0u32 {
+                assert !t.has_nanite_tessellation() && !t.uses_nanite_tessellation()
+                px_off = w13w_read_picture_rgba(ctx, w, h)
+            } else {
+                assert t.has_nanite_tessellation() && t.uses_nanite_tessellation()
+                assert t.extras.w13.last_nanite_tess_used && t.extras.w13.last_nanite_asm_used
+                px_on = w13w_read_picture_rgba(ctx, w, h)
+            }
+            w13w_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w13w_nanite_m${mode}")
+        }
+
+        let diff = w13w_pixel_diff(px_off.view_of(), px_on.view_of())
+        w13w_append_report("W13W_9_NANITE_AUTO_LIVE | auto_extract=ok changed_px=${diff.changed_px} max_abs=${diff.max_abs_rgb} leaks=0")
+        assert diff.changed_px > 50u64 && diff.max_abs_rgb >= 8u32
     }
 }

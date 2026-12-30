@@ -76,6 +76,7 @@ const DF_SKIN_DQ_COMPACT_FLAG: u32  = 0x80000000u;
 const DF_VIS_GLASS_BIT: u32         = 0x80000000u;
 const DF_SHADE_VERTEX_TANGENTS: u32 = 8388608u;
 const DF_SHADE_VIEWMODEL: u32       = 2u;
+const DF_SHADE_SSS_PROFILES: u32    = 4u;
 const DF_PLAIN_BOUNCE: vec3f        = vec3f(0.296, 0.321, 0.351);
 const DF_THIN_BOTH: f32             = (1.0 - 0.56) / (1.0 + 0.56);
 const DF_SKIN_SHAPE: vec3f          = vec3f(0.00045, 0.00009, 0.000072);
@@ -2875,11 +2876,15 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
             }
         }
 
-        // Burley screen-space SSS diffusion input (`skin.wgsl`)
-        if (is_flesh && (skin_near_val > 0.0) && (f.settings.z == 0u)) {
+        // Burley screen-space SSS diffusion input (`skin.wgsl` & W13 per-material `SssProfileStage`)
+        let w13_sss_on = (f.shading.y & DF_SHADE_SSS_PROFILES) != 0u;
+        if (is_flesh && ((skin_near_val > 0.0) || w13_sss_on) && (f.settings.z == 0u)) {
             let lamp_diff_est = diffuse * (lamp_sample.a * sheen_t) * beneath;
             let entity_odd = (ext_flags & DF_EXT_ENTITY_ODD) != 0u;
             scatter = vec4f((direct + lamp_diff_est + gi) * through, df_skin_pack(max(1.0, f32(ext.w & 7u)), luma(diffuse), entity_odd));
+        } else if ((canopy || organic) && w13_sss_on && (f.settings.z == 0u)) {
+            let lamp_diff_est = diffuse * (lamp_sample.a * sheen_t) * beneath;
+            scatter = vec4f((direct + lamp_diff_est + gi) * through, 7.0);
         }
 
         let ceiling = select(select(36.0, 256.0, f.settings.z == 9u), 65504.0, (f.aux.x < 0.0) || (f.settings.z >= 20u));

@@ -990,10 +990,22 @@ fn Painter.draw_deformed(
     let flesh = t.compute_flesh_reach(p)
     t.extras.skin.last_reach = flesh
     let spread_skin = if t.signals.scatter && q.has(SHADE_SUBSURFACE) && p.debug == 0u32 {
-        f.leave_skin(flesh)
+        let near_legacy = f.leave_skin(flesh)
+        if !near_legacy && toggles.sss_profiles && flesh > 0.0f32 {
+            f.word(OFF_FRAME_SHADING + 4u64, 1u32)
+            true
+        } else {
+            near_legacy
+        }
     } else {
         f.word(OFF_FRAME_SHADING + 4u64, 0u32)
         false
+    }
+    // Bit 2 (`4u`) of `f.shading.y` signals `deferred_light.wgsl` to populate diffuse-only scatter for
+    // per-material W13 Burley SSS profiles (Skin, Marble, Jade, Wax, Foliage) without touching viewmodel bit 1.
+    if !secondary && !ids && toggles.sss_profiles && p.debug == 0u32 {
+        let cur_sy = frame_word_at(f, OFF_FRAME_SHADING + 4u64)
+        f.word(OFF_FRAME_SHADING + 4u64, cur_sy | 4u32)
     }
     if t.extras.screen.programs is .Some(sp) {
         write_graph_targets(mut f.bytes, sp.graph, t.extras.screen.entities.view_of(), t.extras.screen.moves)
@@ -1074,6 +1086,14 @@ fn Painter.draw_deformed(
             f.enter_target(t.common_light[0u64], plan, mask, t.settled)
         } else { f.words(OFF_FRAME_RTT, [0u32, mask, 0u32, 0u32]) }
     }
+    // W13-4 FFT Bloom Zero-Double-Bloom Invariant: capture `f.display[3].z` (`grade_bloom`) and zero
+    // legacy bloom intensity BEFORE uploading `t.frame` so `Finish.glow`, `Finish.develop` (`t.bloom.record`),
+    // `screen.wgsl::soft_bloom`, AND `Hdr10DisplayStage` run 0 legacy bloom passes when `fft_bloom == true`!
+    let fft_grade_bloom = f.row_at(OFF_FRAME_DISPLAY + 48u64).z
+    if !secondary && !ids && toggles.fft_bloom {
+        let d3 = f.row_at(OFF_FRAME_DISPLAY + 48u64)
+        f.row(OFF_FRAME_DISPLAY + 48u64, pe_math.vec4(d3.x, d3.y, 0.0f32, d3.w))
+    }
     t.frame_mirror.send(mut k.dev, t.frame, f.bytes.view_of())?
     if shadow_primary {
         if !shadow_request || shadow_collect { t.shadow_samples.clear() }
@@ -1099,7 +1119,6 @@ fn Painter.draw_deformed(
     if !secondary && !how.unseen && !p.tiles_only {
         t.record_w10_hwrt_tlas(mut k, mut e, p)?
         t.record_w10_hair_precompute(mut k, mut e, p)?
-        t.record_w13_rvt(mut k, mut e, p)?
         t.record_w13_weather_surface(mut k, mut e, p, fresh)?
         t.record_w13_nanite_tessellation(mut k, mut e, p)?
     }
@@ -1243,11 +1262,18 @@ fn Painter.draw_deformed(
     if !secondary && !ids {
         t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
     }
+    // W13 Live World-Surface Shading Composites (RVT + VT decals, Interactive Weather Puddles/Ripples,
+    // and Nanite 2.0 Reverse-Z Resolve) run directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
+    if !secondary && !ids && !how.unseen && !p.tiles_only {
+        t.record_w13_rvt(mut k, mut e, p)?
+        t.record_w13_weather_surface_composite(mut k, mut e, p)?
+        t.record_w13_nanite_composite(mut k, mut e)?
+    }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count
-    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
+    if !q.offline && !secondary && t.smooth.is_temporal() && !toggles.fft_bloom { t.finish.glow(mut k, mut e, f, turn, t.shown_before())? }
     if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
     // SpineSlot.Reflections: Glossy reflections + W10-G4 RT Reflections/Translucency
     let before_glossy = e.stream.cmd_count
@@ -1452,16 +1478,10 @@ fn Painter.draw_deformed(
         t.journal.add(.ParticleOverlay)
     }
     t.last_shown_turn = from
-    if display && !aloft && !secondary && !ids {
-        t.record_w13_fft_bloom(mut k, mut e, from)?
-    } else if !secondary {
-        t.extras.w13.last_fft_bloom_used = false
-        t.extras.spine.record_skipped(.PostToneMap, "fft_convolution_bloom", if toggles.fft_bloom { "gated" } else { "toggle_off" }, "toggle", "fft_bloom", toggles.fft_bloom)
-    }
     let resolved = from
     if display && !aloft {
         let before_dev = e.stream.draw_calls
-        if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        if !toggles.fft_bloom && f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
         resolved = t.finish.develop(mut k, mut e, f, from)?
         t.extras.spine.record_executed(.PostToneMap, "aces2_agx_lut_optics", "default", "post_tonemap", true, 0i64, 0u32, std.u32.saturating_sub(e.stream.draw_calls, before_dev))
     } else {
@@ -1474,6 +1494,20 @@ fn Painter.draw_deformed(
     if resolved == 2u64 && t.finish.lens is .Some(work) {
         image = work.images[0u64]
         overlay_view = work.blurred
+    }
+    // W13-4 FFT Bloom runs AFTER Finish.develop into its own `st.output_view` (preserving `.a` depth!)
+    // so `t.canvas.history_images[from]` stays 100% pure & bloom-free for next frame's TAA!
+    if display && !aloft && !secondary && !ids {
+        t.record_w13_fft_bloom(mut k, mut e, overlay_view, fft_grade_bloom)?
+    } else if !secondary {
+        t.extras.w13.last_fft_bloom_used = false
+        t.extras.spine.record_skipped(.PostToneMap, "fft_convolution_bloom", if toggles.fft_bloom { "gated" } else { "toggle_off" }, "toggle", "fft_bloom", toggles.fft_bloom)
+    }
+    if t.extras.w13.last_fft_bloom_used {
+        if t.extras.fft_bloom is .Some(st) {
+            image = st.output_img
+            overlay_view = st.output_view
+        }
     }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
     on_stage(.Overlay, t.make_stage_ctx(.Overlay, image, overlay_view, t.shown, turn), mut e, mut k.dev)
@@ -1512,10 +1546,12 @@ fn Painter.draw_deformed(
         } else {
             t.picture_view()
         }
-        if t.seats.active is .Some(i) {
-            t.finish.transfer(mut e, target_view, resolved, .Some(t.seats.screens[i].size.port), i > 0u64)
+        let seat_port: Option<[u32; 4]> = match t.seats.active { .Some(i) => .Some(t.seats.screens[i].size.port), .None => .None }
+        let seat_keep = match t.seats.active { .Some(i) => i > 0u64, .None => false }
+        if t.extras.w13.last_fft_bloom_used {
+            t.transfer_fft_bloom_present(mut k, mut e, target_view, seat_port, seat_keep)?
         } else {
-            t.finish.transfer(mut e, target_view, resolved, .None, false)
+            t.finish.transfer(mut e, target_view, resolved, seat_port, seat_keep)
         }
         t.extras.spine.record_executed(.DisplayEncode, "sdr_present", "default", "present", true, 0i64, 0u32, 1u32)
     } else if skip_sdr_swapchain {
@@ -2122,7 +2158,15 @@ pub fn Painter.encode_view_readback(
         let dims = if resolved { s.size.shown } else { s.size.drawn }
         (if resolved { s.history.1 } else { s.color.1 }, dims[0u64], dims[1u64])
     } else if resolved {
-        (t.canvas.history[t.last_shown_turn], t.shown[0u64], t.shown[1u64])
+        let res_view = if t.extras.w13.last_fft_bloom_used {
+            match t.extras.fft_bloom {
+                .Some(st) => if st.dst_width == t.shown[0u64] && st.dst_height == t.shown[1u64] { st.output_view } else { t.canvas.history[t.last_shown_turn] }
+                .None => t.canvas.history[t.last_shown_turn]
+            }
+        } else {
+            t.canvas.history[t.last_shown_turn]
+        }
+        (res_view, t.shown[0u64], t.shown[1u64])
     } else {
         (t.canvas.color, t.drawn[0u64], t.drawn[1u64])
     }
