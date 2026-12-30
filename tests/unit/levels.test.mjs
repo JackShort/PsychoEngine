@@ -2,7 +2,40 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, finishCellFrame as finish} from '../../web/levels.mjs'
-import {policy} from '../runtime/level-player.mjs'
+import {Game, policy} from '../runtime/level-player.mjs'
+
+// The real worker stages navigation in a copy. This stack crosses multiple
+// session-open/restore frames that a mocked stream sink never exercises.
+{
+  const camera=(id,tags=[])=>({id,name:id,tags,components:{
+    Transform:{translation:[0,3,8]},Camera:{target:[0,0,0],fov:50}
+  }})
+  const game=new Game(JSON.stringify({
+    game:{schema:1,id:'navigation',name:'Navigation',scene:'main',seed:7,
+      tickLimit:600,rules:'game',environment:{},terrain:{},play:{
+        levels:{version:1,initial:'a',shared:['common'],
+          scenes:{a:{},b:{tags:['other'],camera:'b_cam'}}}}},
+    scene:{schema:1,scene:'main',entities:[camera('a_cam'),
+      {id:'common',name:'Common',components:{}},camera('b_cam',['other'])]},
+    scripts:{game:''},assets:{}
+  }))
+  try {
+    assert.throws(()=>game.reset(11,0,'missing'))
+    assert.equal(JSON.parse(game.levelStatus()).id,'a')
+    game.reset(11,0,'b')
+    game.reset()
+    const copy=game.navigationCopy()
+    try {
+      copy.reset()
+      assert.equal(JSON.parse(copy.levelStatus()).id,'b')
+      assert.deepEqual(JSON.parse(copy.levelHeader()).ids,['b_cam','common'])
+      copy.reset(11,0,'a')
+      assert.equal(JSON.parse(copy.levelStatus()).id,'a')
+      assert.equal(JSON.parse(game.levelStatus()).id,'b')
+    } finally {copy.free()}
+  } finally {game.free()}
+  console.log('PASS compiled level navigation, independent restart and copy')
+}
 
 class LevelStream extends Stream {
   constructor(index,files,options){super(index,files,{...options,policy})}

@@ -52,6 +52,7 @@ echo "==> Building 100% pure-Venom FULL 15-plugin freestanding player_web.wasm (
     "$VENOM_BIN" build player-web \
         --emit cdylib \
         --target wasm32-unknown-unknown \
+        --wasm-stack-size 4194304 \
         --opt z \
         --fp-strict \
         --db "$DB_DIR" \

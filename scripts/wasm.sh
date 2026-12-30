@@ -85,7 +85,7 @@ echo "==> [wasm:$mode] Building freestanding Pure-Venom player-web.wasm (--targe
 # shellcheck disable=SC2086
 exec python3 -B "$ROOT/scripts/wasm_stage.py" "$DB_DIR" "$out" "$threaded" "$expect_zero_names" \
   "$VENOM_BIN" build player-web --emit cdylib --target wasm32-unknown-unknown \
-  $opt_flag $sym_flag --fp-strict <<'EOF'
+  --wasm-stack-size 4194304 $opt_flag $sym_flag --fp-strict <<'EOF'
 const fs = require('node:fs');
 const zlib = require('node:zlib');
 const wasmPath = process.argv[2];
