@@ -5672,9 +5672,12 @@ export class Renderer {
     if (!e || typeof e.pe_gpu_hear !== 'function' || !this._handle) return
     const generation = this.cellGeneration
     this._driver.pumpPainterReadbacks((reqId, bytes) => {
-      // The same handle can own a new painter by the time mapAsync resolves.
-      // Its ring slots have the same numbers but different GPU buffers.
-      if (!this._handle || this.cellGeneration !== generation) return
+      // The new painter already owns the slots while its pipelines compile,
+      // before publication increments cellGeneration. A submit worker can
+      // still reply for the old ring then. Never borrow the guarded handle
+      // or return old bytes (including a failed map) to the new owner.
+      if (this._admittingLevel || this.cellGeneration !== generation ||
+          !this._sessionHandle || activeWasm?.exports !== e) return
       this._hearPainterReadback(e, reqId, bytes)
     }, first, live)
   }
@@ -5854,7 +5857,8 @@ export class Renderer {
       ;[w, h, rw, rh] = gpuLayout(e, 'pe_display_targets',
         [w, h, resolveWidth ?? 0, resolveHeight ?? 0, this._info.maxTextureDimension2D], 4)
     }
-    this._driver.resizeCanvas(w, h)
+    // Portable interface sessions have a Wasm viewport without a canvas.
+    this._driver?.resizeCanvas(w, h)
     this._info.width = w
     this._info.height = h
     if (Number.isFinite(scale)) this._info.scale = scale

@@ -20,10 +20,19 @@ test('late feedback cannot release the replacement painter’s mapped readback s
       super._hearPainterReadback(exports, request, bytes)
     }
   }
-  const r = new Observer(handle, {pumpPainterReadbacks: deliver => pending.push(deliver)}, null)
+  const r = new Observer(handle, {pumpPainterReadbacks: deliver => pending.push(deliver), close(){}}, null)
   try {
     r._pumpPainterReadbacks()
+    // An explicit level reset installs a new painter, then waits for its
+    // pipelines before publishing the new generation. Old worker messages
+    // can arrive in that interval, including an empty mapped buffer.
+    r._admittingLevel=true
+    assert.throws(()=>r._handle,/level admission is in progress/)
+    pending[0](40, Uint8Array.of(9))
+    pending[0](41, new Uint8Array(0))
+    assert.deepEqual(answers, [])
     r.cellGeneration++
+    r._admittingLevel=false
     r._pumpPainterReadbacks()
     pending[0](40, Uint8Array.of(1))
     pending[0](41, new Uint8Array(0))
@@ -31,8 +40,12 @@ test('late feedback cannot release the replacement painter’s mapped readback s
     pending[1](40, Uint8Array.of(2))
     pending[1](41, new Uint8Array(0))
     assert.deepEqual(answers, [[40, 2], [41]])
+    r.free()
+    pending[1](40, Uint8Array.of(3))
+    pending[1](41, new Uint8Array(0))
+    assert.deepEqual(answers, [[40, 2], [41]])
   } finally {
-    e.pe_gpu_close(handle)
+    r.free()
   }
 })
 
