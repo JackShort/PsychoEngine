@@ -365,6 +365,10 @@ priv fn amix_clip_bone_at_key(frame: AnimClipFrame, bone_idx: u64) -> AnimBoneTr
 pub fn AnimClip.sample_bone(clip: AnimClip, bone_idx: u64, local_tick: f64) -> AnimBoneTransform {
     let n = clip.keyframes.len()
     if n == 0u64 { return AnimBoneTransform.identity() }
+    if !std.f64.is_finite(local_tick) {
+        let k = if local_tick > 0.0 { clip.keyframes[n - 1u64] } else { clip.keyframes[0u64] }
+        return amix_clip_bone_at_key(k, bone_idx)
+    }
     if n == 1u64 || local_tick <= clip.keyframes[0u64].tick {
         return amix_clip_bone_at_key(clip.keyframes[0u64], bone_idx)
     }
@@ -486,10 +490,28 @@ pub fn AnimMixerTrack.clone_track(t: AnimMixerTrack) -> AnimMixerTrack {
 }
 
 /// Evaluates the deterministic track blend envelope weight at timeline tick `t`.
+/// `Once` returns `0.0` past `end_tick`, whereas `HoldLast` holds its end-of-track weight
+/// (unless explicitly faded out via `ease_out_ticks > 0`).
 @deterministic
 pub fn AnimMixerTrack.effective_weight_at(tr: AnimMixerTrack, t: f64) -> f64 {
-    if tr.muted || tr.weight <= 0.0 { return 0.0 }
-    if t < tr.start_tick || t > tr.end_tick { return 0.0 }
+    if tr.muted || tr.weight <= 0.0 || !std.f64.is_finite(t) { return 0.0 }
+    if t < tr.start_tick { return 0.0 }
+    if t > tr.end_tick {
+        match tr.loop_mode {
+            .HoldLast => {
+                if tr.ease_out_ticks > 1e-12 { return 0.0 }
+                let env_hold = pe_math.f64_clamp(tr.weight, 0.0, 1.0)
+                if tr.ease_in_ticks > 1e-12 {
+                    let u_in = (tr.end_tick - tr.start_tick) / tr.ease_in_ticks
+                    if u_in < 1.0 {
+                        env_hold *= tr.ease_in_curve.eval(u_in)
+                    }
+                }
+                return pe_math.f64_clamp(env_hold, 0.0, 1.0)
+            }
+            _ => return 0.0
+        }
+    }
     let env = pe_math.f64_clamp(tr.weight, 0.0, 1.0)
     if tr.ease_in_ticks > 1e-12 {
         let u_in = (t - tr.start_tick) / tr.ease_in_ticks
@@ -507,19 +529,64 @@ pub fn AnimMixerTrack.effective_weight_at(tr: AnimMixerTrack, t: f64) -> f64 {
     pe_math.f64_clamp(env, 0.0, 1.0)
 }
 
+/// Evaluates effective track weight taking `Once` clip completion into account
+/// (decays / returns zero weight once a `Once` clip completes OR past `end_tick`, distinct from `HoldLast`).
+@deterministic
+priv fn AnimMixerTrack.effective_weight_for_clip(tr: AnimMixerTrack, t: f64, clip_duration: f64) -> f64 {
+    let base_w = tr.effective_weight_at(t)
+    if base_w <= 1e-12 { return 0.0 }
+    if tr.loop_mode != .Once || clip_duration <= 1e-12 {
+        return base_w
+    }
+    let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
+    let eff_end = tr.end_tick
+    if tr.playback_rate > 1e-12 {
+        let clip_end = tr.start_tick + (clip_duration - tr.clip_offset_ticks) / tr.playback_rate
+        if clip_end < eff_end { eff_end = clip_end }
+        if t > eff_end + 1e-12 || raw < -1e-12 { return 0.0 }
+    } else if tr.playback_rate < -1e-12 {
+        let clip_end = tr.start_tick + (0.0 - tr.clip_offset_ticks) / tr.playback_rate
+        if clip_end < eff_end { eff_end = clip_end }
+        if t > eff_end + 1e-12 || raw > clip_duration + 1e-12 { return 0.0 }
+    } else if raw < -1e-12 || raw > clip_duration + 1e-12 {
+        return 0.0
+    }
+    if tr.ease_out_ticks > 1e-12 && eff_end < tr.end_tick {
+        let env = pe_math.f64_clamp(tr.weight, 0.0, 1.0)
+        if tr.ease_in_ticks > 1e-12 {
+            let u_in = (t - tr.start_tick) / tr.ease_in_ticks
+            if u_in < 1.0 { env *= tr.ease_in_curve.eval(u_in) }
+        }
+        let rem = eff_end - t
+        let u_out = rem / tr.ease_out_ticks
+        if u_out < 1.0 { env *= tr.ease_out_curve.eval(u_out) }
+        return pe_math.f64_clamp(env, 0.0, 1.0)
+    }
+    base_w
+}
+
 /// Pure closed-form mapping from timeline tick `t` to `(local_clip_tick, completed_cycles)`.
 @deterministic
 pub fn AnimMixerTrack.map_time(tr: AnimMixerTrack, t: f64, clip_duration: f64) -> [f64; 2] {
-    let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
-    if clip_duration <= 1e-12 { return [0.0, 0.0] }
+    if clip_duration <= 1e-12 || !std.f64.is_finite(t) { return [0.0, 0.0] }
     match tr.loop_mode {
-        .Once | .HoldLast => [pe_math.f64_clamp(raw, 0.0, clip_duration), 0.0]
+        .Once => {
+            let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
+            [pe_math.f64_clamp(raw, 0.0, clip_duration), 0.0]
+        }
+        .HoldLast => {
+            let t_clamped = pe_math.f64_min(t, tr.end_tick)
+            let raw = tr.clip_offset_ticks + (t_clamped - tr.start_tick) * tr.playback_rate
+            [pe_math.f64_clamp(raw, 0.0, clip_duration), 0.0]
+        }
         .Loop => {
+            let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
             let cycles = std.f64.floor(raw / clip_duration)
             let wrapped = raw - cycles * clip_duration
             [pe_math.f64_clamp(wrapped, 0.0, clip_duration), cycles]
         }
         .PingPong => {
+            let raw = tr.clip_offset_ticks + (t - tr.start_tick) * tr.playback_rate
             let period = clip_duration * 2.0
             let cycles = std.f64.floor(raw / period)
             let m = raw - cycles * period
@@ -738,6 +805,71 @@ priv fn amix_clip_cumulative_root(clip: AnimClip, local_t: f64, cycles: f64, loo
     }
 }
 
+/// Computes exact integer power `q^exp` via repeated squaring in O(log exp).
+@deterministic
+priv fn amix_quat_pow(q_in: pe_math.DQuat, exp_in: u64) -> pe_math.DQuat {
+    let res = pe_math.DQuat.identity()
+    let base = amix_quat_norm_safe(q_in)
+    let e = exp_in
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            res = amix_quat_norm_safe(res.mul_quat(base))
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            base = amix_quat_norm_safe(base.mul_quat(base))
+        }
+    }
+    res
+}
+
+/// Evaluates root rotation delta from `(prev_local, prev_cycles)` to `(now_local, now_cycles)`,
+/// cleanly composing `delta_to_end * (delta_full_cycle ^ extra) * delta_from_start` across `Loop` wrap seams.
+@deterministic
+priv fn amix_clip_root_rotation_delta(
+    clip: AnimClip,
+    prev_local: f64,
+    prev_cycles: f64,
+    now_local: f64,
+    now_cycles: f64,
+    loop_mode: AnimLoopMode,
+) -> pe_math.DQuat {
+    let r_idx = clip.root_bone_index
+    let q_prev = amix_quat_norm_safe(clip.sample_bone(r_idx, prev_local).rotation)
+    let q_now = amix_quat_norm_safe(clip.sample_bone(r_idx, now_local).rotation)
+    let cycle_diff = (now_cycles - prev_cycles).to_i64()
+    let step_q = if loop_mode == .Loop && cycle_diff != 0i64 {
+        let q_start = amix_quat_norm_safe(clip.sample_bone(r_idx, 0.0).rotation)
+        let q_end = amix_quat_norm_safe(clip.sample_bone(r_idx, clip.duration_ticks).rotation)
+        if cycle_diff > 0i64 {
+            let delta_to_end = amix_quat_norm_safe(q_prev.conjugate().mul_quat(q_end))
+            let delta_from_start = amix_quat_norm_safe(q_start.conjugate().mul_quat(q_now))
+            let mid_cycles = (cycle_diff - 1i64).to_u64()
+            if mid_cycles > 0u64 {
+                let delta_cycle = amix_quat_norm_safe(q_start.conjugate().mul_quat(q_end))
+                let delta_mid = amix_quat_pow(delta_cycle, mid_cycles)
+                amix_quat_norm_safe(delta_to_end.mul_quat(delta_mid).mul_quat(delta_from_start))
+            } else {
+                amix_quat_norm_safe(delta_to_end.mul_quat(delta_from_start))
+            }
+        } else {
+            let delta_to_start = amix_quat_norm_safe(q_prev.conjugate().mul_quat(q_start))
+            let delta_from_end = amix_quat_norm_safe(q_end.conjugate().mul_quat(q_now))
+            let mid_cycles = (-cycle_diff - 1i64).to_u64()
+            if mid_cycles > 0u64 {
+                let delta_cycle_rev = amix_quat_norm_safe(q_end.conjugate().mul_quat(q_start))
+                let delta_mid = amix_quat_pow(delta_cycle_rev, mid_cycles)
+                amix_quat_norm_safe(delta_to_start.mul_quat(delta_mid).mul_quat(delta_from_end))
+            } else {
+                amix_quat_norm_safe(delta_to_start.mul_quat(delta_from_end))
+            }
+        }
+    } else {
+        amix_quat_norm_safe(q_prev.conjugate().mul_quat(q_now))
+    }
+    if step_q.w < 0.0 { dquat_neg(step_q) } else { step_q }
+}
+
 /// Evaluates all active tracks at deterministic tick `t` (with optional `prev_t` for step root-motion delta).
 /// Completely stateless wrt `t`: forward/backward arbitrary frame scrubbing is bit-identical!
 @deterministic
@@ -760,22 +892,43 @@ pub fn AnimMixerEvaluator.evaluate_at_with_prev(
         }
     }
 
-    // Precompute active track weights & mapped local clip ticks once per evaluation.
+    // Precompute active track weights, mapped local clip ticks, and ascending priority order once per evaluation.
     let tn = e.tracks.len()
     let tr_env = Vec.with_capacity<f64>(tn)
     let tr_local = Vec.with_capacity<f64>(tn)
     let tr_cycles = Vec.with_capacity<f64>(tn)
+    let ov_order = Vec.with_capacity<u64>(tn)
+    let add_order = Vec.with_capacity<u64>(tn)
     let active_count: u32 = 0u32
 
     for ti in 0u64..tn {
         let tr = e.tracks[ti]
-        let ew = tr.effective_weight_at(t)
-        if ew > 1e-12 {
-            if e.clips.get_view(tr.clip_id) is .Some(clip) {
+        if e.clips.get_view(tr.clip_id) is .Some(clip) {
+            let ew = tr.effective_weight_for_clip(t, clip.duration_ticks)
+            if ew > 1e-12 {
                 let mapped = tr.map_time(t, clip.duration_ticks)
                 tr_env.push(ew)
                 tr_local.push(mapped[0u64])
                 tr_cycles.push(mapped[1u64])
+                if tr.blend_mode == .Override {
+                    ov_order.push(ti)
+                    let j = ov_order.len() - 1u64
+                    while j > 0u64 && e.tracks[ov_order[j - 1u64]].priority > e.tracks[ov_order[j]].priority {
+                        let tmp = ov_order[j - 1u64]
+                        ov_order[j - 1u64] = ov_order[j]
+                        ov_order[j] = tmp
+                        j -= 1u64
+                    }
+                } else {
+                    add_order.push(ti)
+                    let j = add_order.len() - 1u64
+                    while j > 0u64 && e.tracks[add_order[j - 1u64]].priority > e.tracks[add_order[j]].priority {
+                        let tmp = add_order[j - 1u64]
+                        add_order[j - 1u64] = add_order[j]
+                        add_order[j] = tmp
+                        j -= 1u64
+                    }
+                }
                 active_count += 1u32
                 continue
             }
@@ -788,89 +941,84 @@ pub fn AnimMixerEvaluator.evaluate_at_with_prev(
     let out_bones = Vec.with_capacity<AnimBoneTransform>(e.bone_count)
 
     // Evaluate each bone deterministically:
-    // Pass A: Override layers -> normalized hemisphere-aligned quaternion SLERP/NLERP + LERP
-    // Pass B: Additive layers -> local-space delta composition in priority order
+    // Pass A: Override layers in ascending priority order with true priority-layered alpha blending
+    //         (equal-priority tracks blend proportionally; higher-priority tracks alpha-override lower pose).
+    // Pass B: Additive layers -> local-space delta composition in ascending priority order.
     for b in 0u64..e.bone_count {
-        let bind = e.bind_bone(b)
-        let ov_w_sum = 0.0
-        let ov_count: u32 = 0u32
-        let acc_pos = pe_math.DVec3.zero()
-        let acc_scale = pe_math.DVec3.zero()
-        let q_ref = pe_math.DQuat.identity()
-        let q_first = pe_math.DQuat.identity()
-        let q_second = pe_math.DQuat.identity()
-        let w_first = 0.0
-        let w_second = 0.0
-        let q_sum_x = 0.0
-        let q_sum_y = 0.0
-        let q_sum_z = 0.0
-        let q_sum_w = 0.0
+        let cur = e.bind_bone(b)
+        let oi: u64 = 0u64
+        while oi < ov_order.len() {
+            let grp_prio = e.tracks[ov_order[oi]].priority
+            let grp_w_sum = 0.0
+            let grp_count: u32 = 0u32
+            let acc_pos = pe_math.DVec3.zero()
+            let acc_scale = pe_math.DVec3.zero()
+            let q_ref = pe_math.DQuat.identity()
+            let q_first = pe_math.DQuat.identity()
+            let q_second = pe_math.DQuat.identity()
+            let w_first = 0.0
+            let w_second = 0.0
+            let q_sum_x = 0.0
+            let q_sum_y = 0.0
+            let q_sum_z = 0.0
+            let q_sum_w = 0.0
 
-        for ti in 0u64..tn {
-            let ew = tr_env[ti]
-            if ew <= 1e-12 { continue }
-            let tr = e.tracks[ti]
-            if tr.blend_mode != .Override { continue }
-            let bw = ew * tr.bone_weight(b)
-            if bw <= 1e-12 { continue }
-            let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
-            let samp = clip.sample_bone(b, tr_local[ti])
-            let q = amix_quat_norm_safe(samp.rotation)
+            while oi < ov_order.len() && e.tracks[ov_order[oi]].priority == grp_prio {
+                let ti = ov_order[oi]
+                oi += 1u64
+                let tr = e.tracks[ti]
+                let bw = tr_env[ti] * tr.bone_weight(b)
+                if bw <= 1e-12 { continue }
+                let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
+                let samp = clip.sample_bone(b, tr_local[ti])
+                let q = amix_quat_norm_safe(samp.rotation)
 
-            if ov_count == 0u32 {
-                q_ref = q
-                q_first = q
-                w_first = bw
-            } else if ov_count == 1u32 {
-                q_second = q
-                w_second = bw
+                if grp_count == 0u32 {
+                    q_ref = q
+                    q_first = q
+                    w_first = bw
+                } else if grp_count == 1u32 {
+                    q_second = q
+                    w_second = bw
+                }
+                // Hemisphere alignment against first contributing quaternion in this priority tier!
+                let aligned_q = if q.dot(q_ref) < 0.0 { dquat_neg(q) } else { q }
+                acc_pos = acc_pos.add(samp.translation.scale(bw))
+                acc_scale = acc_scale.add(samp.scale.scale(bw))
+                q_sum_x += aligned_q.x * bw
+                q_sum_y += aligned_q.y * bw
+                q_sum_z += aligned_q.z * bw
+                q_sum_w += aligned_q.w * bw
+                grp_w_sum += bw
+                grp_count += 1u32
             }
-            // Hemisphere alignment against first contributing quaternion!
-            let aligned_q = if q.dot(q_ref) < 0.0 { dquat_neg(q) } else { q }
-            acc_pos = acc_pos.add(samp.translation.scale(bw))
-            acc_scale = acc_scale.add(samp.scale.scale(bw))
-            q_sum_x += aligned_q.x * bw
-            q_sum_y += aligned_q.y * bw
-            q_sum_z += aligned_q.z * bw
-            q_sum_w += aligned_q.w * bw
-            ov_w_sum += bw
-            ov_count += 1u32
-        }
 
-        let cur = if ov_count == 0u32 {
-            bind.clone_tr()
-        } else {
-            let norm_pos = acc_pos.scale(1.0 / ov_w_sum)
-            let norm_scale = acc_scale.scale(1.0 / ov_w_sum)
-            // Exact shortest-arc SLERP for 1-2 active override tracks; hemisphere-aligned normalized
-            // weighted NLERP for 3+ simultaneous override tracks.
-            let norm_rot = if ov_count == 1u32 {
-                q_first
-            } else if ov_count == 2u32 {
-                amix_slerp_shortest(q_first, q_second, w_second / (w_first + w_second))
-            } else {
-                amix_quat_norm_safe(pe_math.DQuat { x: q_sum_x, y: q_sum_y, z: q_sum_z, w: q_sum_w })
-            }
-            let override_pose = AnimBoneTransform {
-                translation: norm_pos
-                rotation: norm_rot
-                scale: norm_scale
-            }
-            // Smoothly blend partial override weight (< 1.0) against bind pose.
-            if ov_w_sum < 1.0 - 1e-12 {
-                AnimBoneTransform.lerp(bind, override_pose, ov_w_sum)
-            } else {
-                override_pose
+            if grp_count > 0u32 {
+                let norm_pos = acc_pos.scale(1.0 / grp_w_sum)
+                let norm_scale = acc_scale.scale(1.0 / grp_w_sum)
+                // Exact shortest-arc SLERP for 1-2 equal-priority tracks; normalized weighted NLERP for 3+.
+                let norm_rot = if grp_count == 1u32 {
+                    q_first
+                } else if grp_count == 2u32 {
+                    amix_slerp_shortest(q_first, q_second, w_second / (w_first + w_second))
+                } else {
+                    amix_quat_norm_safe(pe_math.DQuat { x: q_sum_x, y: q_sum_y, z: q_sum_z, w: q_sum_w })
+                }
+                let grp_pose = AnimBoneTransform {
+                    translation: norm_pos
+                    rotation: norm_rot
+                    scale: norm_scale
+                }
+                let alpha = pe_math.f64_clamp(grp_w_sum, 0.0, 1.0)
+                cur = AnimBoneTransform.lerp(cur, grp_pose, alpha)
             }
         }
 
-        // Pass B: Additive layers composed in deterministic priority order.
-        for ti in 0u64..tn {
-            let ew = tr_env[ti]
-            if ew <= 1e-12 { continue }
+        // Pass B: Additive layers composed in deterministic ascending priority order.
+        for ai in 0u64..add_order.len() {
+            let ti = add_order[ai]
             let tr = e.tracks[ti]
-            if tr.blend_mode != .Additive { continue }
-            let bw = ew * tr.bone_weight(b)
+            let bw = tr_env[ti] * tr.bone_weight(b)
             if bw <= 1e-12 { continue }
             let .Some(clip) = e.clips.get_view(tr.clip_id) else { continue }
             let samp = clip.sample_bone(b, tr_local[ti])
@@ -912,10 +1060,9 @@ pub fn AnimMixerEvaluator.evaluate_at_with_prev(
             let pm = tr.map_time(prev_clamped, clip.duration_ticks)
             let cum_prev = amix_clip_cumulative_root(clip, pm[0u64], pm[1u64], tr.loop_mode)
             step_d = cum_now.sub(cum_prev)
-            let q_prev = amix_quat_norm_safe(clip.sample_bone(clip.root_bone_index, pm[0u64]).rotation)
-            let q_now = amix_quat_norm_safe(clip.sample_bone(clip.root_bone_index, tr_local[ti]).rotation)
-            step_q = amix_quat_norm_safe(q_prev.conjugate().mul_quat(q_now))
-            if step_q.w < 0.0 { step_q = dquat_neg(step_q) }
+            step_q = amix_clip_root_rotation_delta(
+                clip, pm[0u64], pm[1u64], tr_local[ti], tr_cycles[ti], tr.loop_mode
+            )
         }
         rm_delta_pos = rm_delta_pos.add(step_d.scale(bw))
         if !rm_has_rot {
@@ -941,6 +1088,7 @@ pub fn AnimMixerEvaluator.evaluate_at_with_prev(
         if e.zero_extracted_root_in_pose && e.root_bone_index < out_bones.len() {
             let bind_r = e.bind_bone(e.root_bone_index)
             out_bones[e.root_bone_index].translation = bind_r.translation
+            out_bones[e.root_bone_index].rotation = bind_r.rotation
         }
         RootMotionDelta {
             delta_translation: rm_delta_pos.scale(inv)
@@ -964,4 +1112,291 @@ pub fn AnimMixerEvaluator.evaluate_at_with_prev(
 @deterministic
 pub fn AnimMixerEvaluator.evaluate_at(e: AnimMixerEvaluator, t: f64) -> MixedSkeletonPose {
     e.evaluate_at_with_prev(t, .None)
+}
+
+// ============================================================================
+// 5. Complete Lossless Binary Snapshot / Restore Codec (PECN / W15C Rollback)
+// ============================================================================
+
+priv fn amix_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn amix_put_raw_f64(mut out: Vec<u8>, v: f64) {
+    amix_push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn amix_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    amix_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn amix_put_bone(mut out: Vec<u8>, b: AnimBoneTransform) {
+    amix_put_raw_f64(mut out, b.translation.x)
+    amix_put_raw_f64(mut out, b.translation.y)
+    amix_put_raw_f64(mut out, b.translation.z)
+    amix_put_raw_f64(mut out, b.rotation.x)
+    amix_put_raw_f64(mut out, b.rotation.y)
+    amix_put_raw_f64(mut out, b.rotation.z)
+    amix_put_raw_f64(mut out, b.rotation.w)
+    amix_put_raw_f64(mut out, b.scale.x)
+    amix_put_raw_f64(mut out, b.scale.y)
+    amix_put_raw_f64(mut out, b.scale.z)
+}
+
+priv fn amix_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("W15C anim mixer truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn amix_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("W15C anim mixer truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn amix_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = amix_get_u32(bs, mut off)?.to_u64()
+    let hi = amix_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn amix_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    std.f64.from_bits(amix_get_u64(bs, mut off)?)
+}
+
+priv fn amix_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    let len = amix_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > 1_048_576u64 || len > rem { fail cin_err("W15C anim mixer truncated str") }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+priv fn amix_checked_count(bs: [u8], mut off: u64, min_item_bytes: u64, max_count: u64, label: str) -> u64 fails { CinemaError } {
+    let count = amix_get_u32(bs, mut off)?.to_u64()
+    if count > max_count {
+        fail cin_err("W15C anim mixer count exceeds cap: ${label}")
+    }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    let min_b = if min_item_bytes > 0u64 { min_item_bytes } else { 1u64 }
+    if count > rem / min_b {
+        fail cin_err("W15C anim mixer count exceeds remaining bytes: ${label}")
+    }
+    count
+}
+
+priv fn amix_get_bone(bs: [u8], mut off: u64) -> AnimBoneTransform fails { CinemaError } {
+    let tx = amix_get_f64(bs, mut off)?; let ty = amix_get_f64(bs, mut off)?; let tz = amix_get_f64(bs, mut off)?
+    let rx = amix_get_f64(bs, mut off)?; let ry = amix_get_f64(bs, mut off)?; let rz = amix_get_f64(bs, mut off)?; let rw = amix_get_f64(bs, mut off)?
+    let sx = amix_get_f64(bs, mut off)?; let sy = amix_get_f64(bs, mut off)?; let sz = amix_get_f64(bs, mut off)?
+    AnimBoneTransform {
+        translation: pe_math.DVec3 { x: tx, y: ty, z: tz }
+        rotation: pe_math.DQuat { x: rx, y: ry, z: rz, w: rw }
+        scale: pe_math.DVec3 { x: sx, y: sy, z: sz }
+    }
+}
+
+priv fn amix_ease_tag(c: AnimEaseCurve) -> u8 {
+    match c {
+        .Linear => 0u8
+        .SmoothStep => 1u8
+        .CubicInOut => 2u8
+        .Sinusoidal => 3u8
+    }
+}
+
+priv fn amix_ease_from_tag(t: u8) -> AnimEaseCurve fails { CinemaError } {
+    match t {
+        0u8 => .Linear
+        1u8 => .SmoothStep
+        2u8 => .CubicInOut
+        3u8 => .Sinusoidal
+        _ => fail cin_err("W15C invalid AnimEaseCurve tag")
+    }
+}
+
+/// Serializes the full `AnimMixerEvaluator` losslessly (`bind_pose`, `clips`, `tracks`).
+@deterministic
+pub fn AnimMixerEvaluator.encode_snapshot(e: AnimMixerEvaluator, mut out: Vec<u8>) {
+    amix_push_u64_le(mut out, e.bone_count)
+    amix_push_u64_le(mut out, e.root_bone_index)
+    out.push(if e.zero_extracted_root_in_pose { 1u8 } else { 0u8 })
+    // `bind_pose`
+    amix_put_u32(mut out, e.bind_pose.len().to_u32())
+    for i in 0u64..e.bind_pose.len() { amix_put_bone(mut out, e.bind_pose[i]) }
+    // `clips`
+    let cn = e.clips.len()
+    amix_put_u32(mut out, cn.to_u32())
+    for ci in 0u64..cn {
+        if e.clips.key_at(ci) is .Some(k) && e.clips.val_at_view(ci) is .Some(clip) {
+            amix_put_str(mut out, k)
+            amix_put_str(mut out, clip.id)
+            amix_push_u64_le(mut out, clip.bone_count)
+            amix_put_raw_f64(mut out, clip.duration_ticks)
+            amix_push_u64_le(mut out, clip.root_bone_index)
+            amix_put_u32(mut out, clip.reference_pose.len().to_u32())
+            for ri in 0u64..clip.reference_pose.len() { amix_put_bone(mut out, clip.reference_pose[ri]) }
+            amix_put_u32(mut out, clip.keyframes.len().to_u32())
+            for ki in 0u64..clip.keyframes.len() {
+                let kf = clip.keyframes[ki]
+                amix_put_raw_f64(mut out, kf.tick)
+                amix_put_u32(mut out, kf.bones.len().to_u32())
+                for bi in 0u64..kf.bones.len() { amix_put_bone(mut out, kf.bones[bi]) }
+            }
+        }
+    }
+    // `tracks`
+    amix_put_u32(mut out, e.tracks.len().to_u32())
+    for ti in 0u64..e.tracks.len() {
+        let tr = e.tracks[ti]
+        amix_put_str(mut out, tr.track_id)
+        amix_put_str(mut out, tr.clip_id)
+        amix_put_raw_f64(mut out, tr.start_tick)
+        amix_put_raw_f64(mut out, tr.end_tick)
+        amix_put_raw_f64(mut out, tr.clip_offset_ticks)
+        amix_put_raw_f64(mut out, tr.playback_rate)
+        out.push(match tr.loop_mode {
+            .Once => 0u8
+            .Loop => 1u8
+            .PingPong => 2u8
+            .HoldLast => 3u8
+        })
+        amix_put_raw_f64(mut out, tr.ease_in_ticks)
+        amix_put_raw_f64(mut out, tr.ease_out_ticks)
+        out.push(amix_ease_tag(tr.ease_in_curve))
+        out.push(amix_ease_tag(tr.ease_out_curve))
+        amix_put_raw_f64(mut out, tr.weight)
+        out.push(match tr.blend_mode { .Override => 0u8, .Additive => 1u8 })
+        match tr.bone_mask {
+            .Some(m) => {
+                out.push(1u8)
+                amix_put_str(mut out, m.name)
+                amix_put_raw_f64(mut out, m.default_weight)
+                amix_put_u32(mut out, m.weights.len().to_u32())
+                for wi in 0u64..m.weights.len() { amix_put_raw_f64(mut out, m.weights[wi]) }
+            }
+            .None => { out.push(0u8) }
+        }
+        amix_put_u32(mut out, tr.priority.to_u32())
+        out.push(if tr.muted { 1u8 } else { 0u8 })
+        out.push(if tr.extract_root_motion { 1u8 } else { 0u8 })
+    }
+}
+
+/// Restores a complete `AnimMixerEvaluator` losslessly, validating all counts before allocating.
+@deterministic
+pub fn AnimMixerEvaluator.decode_snapshot(bs: [u8], mut off: u64) -> AnimMixerEvaluator fails { CinemaError } {
+    let bone_count = amix_get_u64(bs, mut off)?
+    if bone_count > 65_536u64 {
+        fail cin_err("W15C anim mixer bone_count exceeds cap")
+    }
+    let root_bone_index = amix_get_u64(bs, mut off)?
+    let zero_extracted_root_in_pose = amix_get_u8(bs, mut off)? != 0u8
+    let bp_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_mixer.bind_pose")?
+    let bind_pose = Vec.with_capacity<AnimBoneTransform>(bp_n)
+    for _ in 0u64..bp_n { bind_pose.push(amix_get_bone(bs, mut off)?) }
+
+    // Min clip bytes: key(>=4) + id(>=4) + bone_count(8) + dur(8) + root(8) + ref_n(4) + kf_n(4) = 40 B
+    let clip_n = amix_checked_count(bs, mut off, 40u64, 1_000_000u64, "anim_mixer.clips")?
+    let clips = pe_codec.SortedMap.with_capacity<AnimClip>(clip_n)
+    for _ in 0u64..clip_n {
+        let map_key = amix_get_str(bs, mut off)?
+        let id = amix_get_str(bs, mut off)?
+        let c_bones = amix_get_u64(bs, mut off)?
+        if c_bones > 65_536u64 { fail cin_err("W15C anim clip bone_count exceeds cap") }
+        let duration_ticks = amix_get_f64(bs, mut off)?
+        let c_root = amix_get_u64(bs, mut off)?
+        let rp_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_clip.reference_pose")?
+        let reference_pose = Vec.with_capacity<AnimBoneTransform>(rp_n)
+        for _ in 0u64..rp_n { reference_pose.push(amix_get_bone(bs, mut off)?) }
+        let kf_n = amix_checked_count(bs, mut off, 12u64, 1_000_000u64, "anim_clip.keyframes")?
+        let keyframes = Vec.with_capacity<AnimClipFrame>(kf_n)
+        for _ in 0u64..kf_n {
+            let tick = amix_get_f64(bs, mut off)?
+            let b_n = amix_checked_count(bs, mut off, 80u64, 65_536u64, "anim_clip_frame.bones")?
+            let bones = Vec.with_capacity<AnimBoneTransform>(b_n)
+            for _ in 0u64..b_n { bones.push(amix_get_bone(bs, mut off)?) }
+            keyframes.push(AnimClipFrame { tick, bones: move bones })
+        }
+        let _ = clips.insert(move map_key, AnimClip {
+            id: move id
+            bone_count: c_bones
+            duration_ticks
+            root_bone_index: c_root
+            reference_pose: move reference_pose
+            keyframes: move keyframes
+        })
+    }
+
+    // Min track bytes: 2 strs(>=8) + 7 f64(56) + 5 tags/bools(5) + prio(4) + 2 bools(2) = 75 B
+    let tr_n = amix_checked_count(bs, mut off, 75u64, 65_536u64, "anim_mixer.tracks")?
+    let tracks = Vec.with_capacity<AnimMixerTrack>(tr_n)
+    for _ in 0u64..tr_n {
+        let track_id = amix_get_str(bs, mut off)?
+        let clip_id = amix_get_str(bs, mut off)?
+        let start_tick = amix_get_f64(bs, mut off)?
+        let end_tick = amix_get_f64(bs, mut off)?
+        let clip_offset_ticks = amix_get_f64(bs, mut off)?
+        let playback_rate = amix_get_f64(bs, mut off)?
+        let lm_tag = amix_get_u8(bs, mut off)?
+        let loop_mode = match lm_tag {
+            0u8 => AnimLoopMode.Once
+            1u8 => AnimLoopMode.Loop
+            2u8 => AnimLoopMode.PingPong
+            3u8 => AnimLoopMode.HoldLast
+            _ => fail cin_err("W15C invalid AnimLoopMode tag")
+        }
+        let ease_in_ticks = amix_get_f64(bs, mut off)?
+        let ease_out_ticks = amix_get_f64(bs, mut off)?
+        let ease_in_curve = amix_ease_from_tag(amix_get_u8(bs, mut off)?)?
+        let ease_out_curve = amix_ease_from_tag(amix_get_u8(bs, mut off)?)?
+        let weight = amix_get_f64(bs, mut off)?
+        let bm_tag = amix_get_u8(bs, mut off)?
+        let blend_mode = match bm_tag {
+            0u8 => AnimBlendMode.Override
+            1u8 => AnimBlendMode.Additive
+            _ => fail cin_err("W15C invalid AnimBlendMode tag")
+        }
+        let has_mask = amix_get_u8(bs, mut off)? != 0u8
+        let bone_mask: Option<BoneMask> = if has_mask {
+            let m_name = amix_get_str(bs, mut off)?
+            let default_weight = amix_get_f64(bs, mut off)?
+            let wn = amix_checked_count(bs, mut off, 8u64, 65_536u64, "bone_mask.weights")?
+            let ws = Vec.with_capacity<f64>(wn)
+            for _ in 0u64..wn { ws.push(amix_get_f64(bs, mut off)?) }
+            .Some(BoneMask { name: move m_name, weights: move ws, default_weight })
+        } else {
+            .None
+        }
+        let priority = amix_get_u32(bs, mut off)?.to_i32()
+        let muted = amix_get_u8(bs, mut off)? != 0u8
+        let extract_root_motion = amix_get_u8(bs, mut off)? != 0u8
+        tracks.push(AnimMixerTrack {
+            track_id: move track_id, clip_id: move clip_id, start_tick, end_tick,
+            clip_offset_ticks, playback_rate, loop_mode, ease_in_ticks, ease_out_ticks,
+            ease_in_curve, ease_out_curve, weight, blend_mode, bone_mask: move bone_mask,
+            priority, muted, extract_root_motion,
+        })
+    }
+
+    AnimMixerEvaluator {
+        bone_count
+        root_bone_index
+        zero_extracted_root_in_pose
+        bind_pose: move bind_pose
+        clips: move clips
+        tracks: move tracks
+    }
 }
