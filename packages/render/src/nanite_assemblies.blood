@@ -501,40 +501,204 @@ fn asm_top_left(a: vec2f, b: vec2f) -> bool {
     return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
 }
 
-fn asm_commit_single_pass(idx: u32, z_bits: u32, payload: u32) {
-    if atomicLoad(&vis_depth[idx]) > z_bits { return; }
-    let prev_z = atomicMax(&vis_depth[idx], z_bits);
-    if prev_z > z_bits { return; }
-    var expected = atomicLoad(&vis_payload[idx]);
-    for (var attempt = 0u; attempt < 8u; attempt++) {
-        if atomicLoad(&vis_depth[idx]) != z_bits { return; }
-        if (prev_z == z_bits) && (expected >= payload) { return; }
-        let cas = atomicCompareExchangeWeak(&vis_payload[idx], expected, payload);
-        if cas.exchanged { return; }
-        expected = cas.old_value;
+struct AsmTriSetup {
+    valid: bool,
+    p0: vec2f,
+    p1: vec2f,
+    p2: vec2f,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    inv_area: f32,
+    min_px: vec2i,
+    max_px: vec2i,
+    tl_mask: u32,
+}
+
+fn asm_setup_tri(
+    world_m: AsmMat3x4,
+    first_tri: u32,
+    tri: u32,
+    dim: vec2f,
+    dim_i: vec2i,
+    near_g: f32,
+    backface_cull: bool,
+    idx_cap: u32,
+    vtx_cap: u32,
+) -> AsmTriSetup {
+    var out: AsmTriSetup;
+    out.valid = false;
+    let bi = (first_tri + tri) * 3u;
+    if (bi + 2u) >= idx_cap { return out; }
+    let i0 = part_indices[bi];
+    let i1 = part_indices[bi + 1u];
+    let i2 = part_indices[bi + 2u];
+    if (i0 >= vtx_cap) || (i1 >= vtx_cap) || (i2 >= vtx_cap) { return out; }
+
+    let w0 = asm_xform_point(world_m, part_verts[i0].pos_u.xyz);
+    let w1 = asm_xform_point(world_m, part_verts[i1].pos_u.xyz);
+    let w2 = asm_xform_point(world_m, part_verts[i2].pos_u.xyz);
+    let c0 = cfg.view_proj * vec4f(w0, 1.0);
+    let c1 = cfg.view_proj * vec4f(w1, 1.0);
+    let c2 = cfg.view_proj * vec4f(w2, 1.0);
+    if (c0.w <= near_g) || (c1.w <= near_g) || (c2.w <= near_g) { return out; }
+    let iw0 = 1.0 / c0.w; let iw1 = 1.0 / c1.w; let iw2 = 1.0 / c2.w;
+    var p0 = round((((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var p1 = round((((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var p2 = round((((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var z0 = c0.z * iw0; var z1 = c1.z * iw1; var z2 = c2.z * iw2;
+    var area = asm_edge(p0, p1, p2);
+    if backface_cull {
+        if area <= 1e-6 { return out; }
+    } else {
+        if abs(area) < 1e-6 { return out; }
+        if area < 0.0 {
+            let tp = p1; p1 = p2; p2 = tp;
+            let tz = z1; z1 = z2; z2 = tz;
+            area = asm_edge(p0, p1, p2);
+            if area <= 1e-6 { return out; }
+        }
     }
+    let lo = min(p0, min(p1, p2));
+    let hi = max(p0, max(p1, p2));
+    let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
+    let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
+    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
+
+    let tl0 = asm_top_left(p1, p2);
+    let tl1 = asm_top_left(p2, p0);
+    let tl2 = asm_top_left(p0, p1);
+    out.valid = true;
+    out.p0 = p0; out.p1 = p1; out.p2 = p2;
+    out.z0 = z0; out.z1 = z1; out.z2 = z2;
+    out.inv_area = 1.0 / area;
+    out.min_px = min_px;
+    out.max_px = max_px;
+    out.tl_mask = select(0u, 1u, tl0) | select(0u, 2u, tl1) | select(0u, 4u, tl2);
+    return out;
 }
 
 var<workgroup> wg_vc: VisibleCluster;
 var<workgroup> wg_asm_vis_n: u32;
 
-// Single-pass SW rasterizer directly consuming GPU-expanded `VisibleCluster` draws + shared VRAM part buffers.
+// Tear-free 2-pass SW rasterizer Pass 1 (depth only, 5 storage buffers <= 8, hierarchical 8x8 tile culling, 0 dropped large tris).
 @compute @workgroup_size(64)
-fn nanite_assembly_sw_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn nanite_assembly_sw_raster_depth(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
     if lane == 0u {
         wg_asm_vis_n = min(atomicLoad(&stats.visible_count), arrayLength(&visible_clusters));
     }
     let vis_n = workgroupUniformLoad(&wg_asm_vis_n);
     if wg.x >= vis_n { return; }
+    let wg_stride = max(num_wg.x, 1u);
     let dim = cfg.screen_focal.xy;
     let dim_i = vec2i(dim);
-    let stride = u32(dim_i.x);
+    let stride = u32(max(dim_i.x, 1));
     let near_g = cfg.screen_focal.w * 0.5;
     let backface_cull = cfg.flags.z != 0u;
     let idx_cap = arrayLength(&part_indices);
     let vtx_cap = arrayLength(&part_verts);
 
-    for (var vc_idx = wg.x; vc_idx < vis_n; vc_idx += ASM_WG_CAP) {
+    for (var vc_idx = wg.x; vc_idx < vis_n; vc_idx += wg_stride) {
+        if lane == 0u {
+            wg_vc = visible_clusters[vc_idx];
+        }
+        workgroupBarrier();
+        let vc = wg_vc;
+        let world_m = AsmMat3x4(vc.world_row0, vc.world_row1, vc.world_row2);
+        let first_tri = vc.draw_meta.y;
+        let tri_n = vc.draw_meta.z;
+
+        for (var tri = lane; tri < tri_n; tri += 64u) {
+            let s = asm_setup_tri(world_m, first_tri, tri, dim, dim_i, near_g, backface_cull, idx_cap, vtx_cap);
+            if !s.valid { continue; }
+            let tl0 = (s.tl_mask & 1u) != 0u;
+            let tl1 = (s.tl_mask & 2u) != 0u;
+            let tl2 = (s.tl_mask & 4u) != 0u;
+            let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+            let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+            let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+            let tx_min = s.min_px.x >> 3u;
+            let ty_min = s.min_px.y >> 3u;
+            let tx_max = s.max_px.x >> 3u;
+            let ty_max = s.max_px.y >> 3u;
+            for (var ty = ty_min; ty <= ty_max; ty++) {
+                let y0 = max(s.min_px.y, ty << 3u);
+                let y1 = min(s.max_px.y, (ty << 3u) + 7);
+                let fy0 = f32(y0) + 0.5;
+                let fy1 = f32(y1) + 0.5;
+                for (var tx = tx_min; tx <= tx_max; tx++) {
+                    let x0 = max(s.min_px.x, tx << 3u);
+                    let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                    let fx0 = f32(x0) + 0.5;
+                    let fx1 = f32(x1) + 0.5;
+                    let r0 = asm_edge(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                    if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                    let r1 = asm_edge(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                    if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                    let r2 = asm_edge(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                    if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                    let ps = vec2f(fx0, fy0);
+                    var ew0_row = asm_edge(s.p1, s.p2, ps);
+                    var ew1_row = asm_edge(s.p2, s.p0, ps);
+                    var ew2_row = asm_edge(s.p0, s.p1, ps);
+                    for (var py = y0; py <= y1; py++) {
+                        var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
+                        let row_off = u32(py) * stride;
+                        for (var px = x0; px <= x1; px++) {
+                            let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
+                            let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
+                            let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
+                            if in0 && in1 && in2 {
+                                let l0 = ew0 * s.inv_area;
+                                let l1 = ew1 * s.inv_area;
+                                let l2 = (1.0 - l0) - l1;
+                                let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                                if (z > 0.0) && (z <= 1.0) {
+                                    let z_bits = bitcast<u32>(z);
+                                    let idx = row_off + u32(px);
+                                    if atomicLoad(&vis_depth[idx]) < z_bits {
+                                        atomicMax(&vis_depth[idx], z_bits);
+                                    }
+                                }
+                            }
+                            ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
+                        }
+                        ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+}
+
+// Tear-free 2-pass SW rasterizer Pass 2 (payload only, 6 storage buffers <= 8).
+// 100% tear-free at any contender count and deterministic on exact depth ties!
+@compute @workgroup_size(64)
+fn nanite_assembly_sw_raster_payload(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    if lane == 0u {
+        wg_asm_vis_n = min(atomicLoad(&stats.visible_count), arrayLength(&visible_clusters));
+    }
+    let vis_n = workgroupUniformLoad(&wg_asm_vis_n);
+    if wg.x >= vis_n { return; }
+    let wg_stride = max(num_wg.x, 1u);
+    let dim = cfg.screen_focal.xy;
+    let dim_i = vec2i(dim);
+    let stride = u32(max(dim_i.x, 1));
+    let near_g = cfg.screen_focal.w * 0.5;
+    let backface_cull = cfg.flags.z != 0u;
+    let idx_cap = arrayLength(&part_indices);
+    let vtx_cap = arrayLength(&part_verts);
+
+    for (var vc_idx = wg.x; vc_idx < vis_n; vc_idx += wg_stride) {
         if lane == 0u {
             wg_vc = visible_clusters[vc_idx];
         }
@@ -544,79 +708,67 @@ fn nanite_assembly_sw_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_in
         let first_tri = vc.draw_meta.y;
         let tri_n = vc.draw_meta.z;
         let mat_id = vc.draw_meta.w & 0x0fffu;
+        // Payload encodes `(visible_cluster + 1) << 12 | material_id` so material override is directly observable!
+        let payload = (((vc_idx + 1u) & 0x000fffffu) << 12u) | mat_id;
 
         for (var tri = lane; tri < tri_n; tri += 64u) {
-            let bi = (first_tri + tri) * 3u;
-            if (bi + 2u) >= idx_cap { continue; }
-            let i0 = part_indices[bi];
-            let i1 = part_indices[bi + 1u];
-            let i2 = part_indices[bi + 2u];
-            if (i0 >= vtx_cap) || (i1 >= vtx_cap) || (i2 >= vtx_cap) { continue; }
-
-            let w0 = asm_xform_point(world_m, part_verts[i0].pos_u.xyz);
-            let w1 = asm_xform_point(world_m, part_verts[i1].pos_u.xyz);
-            let w2 = asm_xform_point(world_m, part_verts[i2].pos_u.xyz);
-            let c0 = cfg.view_proj * vec4f(w0, 1.0);
-            let c1 = cfg.view_proj * vec4f(w1, 1.0);
-            let c2 = cfg.view_proj * vec4f(w2, 1.0);
-            if (c0.w <= near_g) || (c1.w <= near_g) || (c2.w <= near_g) { continue; }
-            let iw0 = 1.0 / c0.w; let iw1 = 1.0 / c1.w; let iw2 = 1.0 / c2.w;
-            var p0 = round((((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var p1 = round((((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var p2 = round((((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var z0 = c0.z * iw0; var z1 = c1.z * iw1; var z2 = c2.z * iw2;
-            var area = asm_edge(p0, p1, p2);
-            if backface_cull {
-                if area <= 1e-6 { continue; }
-            } else {
-                if abs(area) < 1e-6 { continue; }
-                if area < 0.0 {
-                    let tp = p1; p1 = p2; p2 = tp;
-                    let tz = z1; z1 = z2; z2 = tz;
-                    area = asm_edge(p0, p1, p2);
-                    if area <= 1e-6 { continue; }
-                }
-            }
-            let lo = min(p0, min(p1, p2));
-            let hi = max(p0, max(p1, p2));
-            let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
-            let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
-            if (min_px.x > max_px.x) || (min_px.y > max_px.y) { continue; }
-            let span = (max_px - min_px) + vec2i(1);
-            if (span.x * span.y) > 16384 { continue; }
-
-            let inv_area = 1.0 / area;
-            let tl0 = asm_top_left(p1, p2);
-            let tl1 = asm_top_left(p2, p0);
-            let tl2 = asm_top_left(p0, p1);
-            let e0_dx = p1.y - p2.y; let e0_dy = p2.x - p1.x;
-            let e1_dx = p2.y - p0.y; let e1_dy = p0.x - p2.x;
-            let e2_dx = p0.y - p1.y; let e2_dy = p1.x - p0.x;
-            let ps = vec2f(f32(min_px.x) + 0.5, f32(min_px.y) + 0.5);
-            var ew0_row = asm_edge(p1, p2, ps);
-            var ew1_row = asm_edge(p2, p0, ps);
-            var ew2_row = asm_edge(p0, p1, ps);
-            // Payload encodes `(visible_cluster + 1) << 12 | material_id` so material override is directly observable!
-            let payload = (((vc_idx + 1u) & 0x000fffffu) << 12u) | mat_id;
-            for (var py = min_px.y; py <= max_px.y; py++) {
-                var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
-                let row_off = u32(py) * stride;
-                for (var px = min_px.x; px <= max_px.x; px++) {
-                    let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
-                    let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
-                    let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
-                    if in0 && in1 && in2 {
-                        let l0 = ew0 * inv_area;
-                        let l1 = ew1 * inv_area;
-                        let l2 = (1.0 - l0) - l1;
-                        let z = ((l0 * z0) + (l1 * z1)) + (l2 * z2);
-                        if (z > 0.0) && (z <= 1.0) {
-                            asm_commit_single_pass(row_off + u32(px), bitcast<u32>(z), payload);
+            let s = asm_setup_tri(world_m, first_tri, tri, dim, dim_i, near_g, backface_cull, idx_cap, vtx_cap);
+            if !s.valid { continue; }
+            let tl0 = (s.tl_mask & 1u) != 0u;
+            let tl1 = (s.tl_mask & 2u) != 0u;
+            let tl2 = (s.tl_mask & 4u) != 0u;
+            let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+            let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+            let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+            let tx_min = s.min_px.x >> 3u;
+            let ty_min = s.min_px.y >> 3u;
+            let tx_max = s.max_px.x >> 3u;
+            let ty_max = s.max_px.y >> 3u;
+            for (var ty = ty_min; ty <= ty_max; ty++) {
+                let y0 = max(s.min_px.y, ty << 3u);
+                let y1 = min(s.max_px.y, (ty << 3u) + 7);
+                let fy0 = f32(y0) + 0.5;
+                let fy1 = f32(y1) + 0.5;
+                for (var tx = tx_min; tx <= tx_max; tx++) {
+                    let x0 = max(s.min_px.x, tx << 3u);
+                    let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                    let fx0 = f32(x0) + 0.5;
+                    let fx1 = f32(x1) + 0.5;
+                    let r0 = asm_edge(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                    if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                    let r1 = asm_edge(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                    if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                    let r2 = asm_edge(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                    if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                    let ps = vec2f(fx0, fy0);
+                    var ew0_row = asm_edge(s.p1, s.p2, ps);
+                    var ew1_row = asm_edge(s.p2, s.p0, ps);
+                    var ew2_row = asm_edge(s.p0, s.p1, ps);
+                    for (var py = y0; py <= y1; py++) {
+                        var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
+                        let row_off = u32(py) * stride;
+                        for (var px = x0; px <= x1; px++) {
+                            let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
+                            let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
+                            let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
+                            if in0 && in1 && in2 {
+                                let l0 = ew0 * s.inv_area;
+                                let l1 = ew1 * s.inv_area;
+                                let l2 = (1.0 - l0) - l1;
+                                let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                                if (z > 0.0) && (z <= 1.0) {
+                                    let z_bits = bitcast<u32>(z);
+                                    let idx = row_off + u32(px);
+                                    if (z_bits != 0u) && (atomicLoad(&vis_depth[idx]) == z_bits) {
+                                        atomicMax(&vis_payload[idx], payload);
+                                    }
+                                }
+                            }
+                            ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
                         }
+                        ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
                     }
-                    ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
                 }
-                ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
             }
         }
         workgroupBarrier();
@@ -640,9 +792,11 @@ struct AssemblyGpuResources {
     part_indices_buf: pe_gpu_abi.Buffer
     shader: pe_gpu_abi.ShaderModule
     cull_pipe: pe_gpu_abi.ComputePipeline
-    raster_pipe: pe_gpu_abi.ComputePipeline
+    raster_depth_pipe: pe_gpu_abi.ComputePipeline
+    raster_payload_pipe: pe_gpu_abi.ComputePipeline
     cull_bg: Option<pe_gpu_abi.BindGroup>
-    raster_bg: Option<pe_gpu_abi.BindGroup>
+    raster_depth_bg: Option<pe_gpu_abi.BindGroup>
+    raster_payload_bg: Option<pe_gpu_abi.BindGroup>
     bound_hiz_id: u32
     bound_depth_id: u32
     bound_payload_id: u32
@@ -737,13 +891,14 @@ pub fn NaniteAssemblyStage.upload_dag(
 
         let shader = k.dev.create_shader_module("nanite_assemblies", nanite_assembly_wgsl())?
         let cull_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_assembly_cull_expand", false)?
-        let raster_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_assembly_sw_raster", false)?
+        let raster_depth_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_assembly_sw_raster_depth", false)?
+        let raster_payload_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_assembly_sw_raster_payload", false)?
 
         s.gpu_bytes = cfg_b + p_b + n_b + r_b + v_b + st_b + pv_b + pi_b
         s.gpu = .Some(AssemblyGpuResources {
             cfg_buf, parts_buf, nodes_buf, roots_buf, visible_buf, stats_buf
-            part_verts_buf, part_indices_buf, shader, cull_pipe, raster_pipe
-            cull_bg: .None, raster_bg: .None
+            part_verts_buf, part_indices_buf, shader, cull_pipe, raster_depth_pipe, raster_payload_pipe
+            cull_bg: .None, raster_depth_bg: .None, raster_payload_bg: .None
             bound_hiz_id: 0u32, bound_depth_id: 0u32, bound_payload_id: 0u32
             max_parts: mp, max_nodes: mn, max_roots: mr, max_visible: mv_cap, max_verts: mvert, max_indices: midx
         })
@@ -763,8 +918,9 @@ pub fn NaniteAssemblyStage.upload_dag(
     s.max_visible = mv_cap
 }
 
-/// Runs GPU workgroup cull+expand (`nanite_assembly_cull_expand`) followed by single-pass SW raster
-/// (`nanite_assembly_sw_raster`) directly into `(vis_depth, vis_payload)`.
+/// Runs GPU workgroup cull+expand (`nanite_assembly_cull_expand`) followed by tear-free 2-pass SW
+/// rasterization (`nanite_assembly_sw_raster_depth` -> `nanite_assembly_sw_raster_payload`)
+/// directly into `(vis_depth, vis_payload)`.
 pub fn NaniteAssemblyStage.encode_cull_and_raster(
     mut s: NaniteAssemblyStage,
     mut k: Keeper,
@@ -791,9 +947,21 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
         g.cull_bg = .Some(bg)
         g.bound_hiz_id = hiz_view.id
     }
-    if g.raster_bg is .None || g.bound_depth_id != vis_depth.id || g.bound_payload_id != vis_payload.id {
-        if g.raster_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
-        let bg = k.dev.create_bind_group(g.raster_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+    if g.raster_depth_bg is .None
+        || g.raster_payload_bg is .None
+        || g.bound_depth_id != vis_depth.id
+        || g.bound_payload_id != vis_payload.id {
+        if g.raster_depth_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        if g.raster_payload_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        let dbg = k.dev.create_bind_group(g.raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, g.cfg_buf),
+            whole(4u32, g.visible_buf),
+            whole(5u32, g.stats_buf),
+            whole(7u32, g.part_verts_buf),
+            whole(8u32, g.part_indices_buf),
+            whole(9u32, vis_depth),
+        ])?
+        let pbg = k.dev.create_bind_group(g.raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
             whole(0u32, g.cfg_buf),
             whole(4u32, g.visible_buf),
             whole(5u32, g.stats_buf),
@@ -802,12 +970,14 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
             whole(9u32, vis_depth),
             whole(10u32, vis_payload),
         ])?
-        g.raster_bg = .Some(bg)
+        g.raster_depth_bg = .Some(dbg)
+        g.raster_payload_bg = .Some(pbg)
         g.bound_depth_id = vis_depth.id
         g.bound_payload_id = vis_payload.id
     }
 
-    k.dev.queue_write_buffer(g.cfg_buf, 0u32, std.pod.to_bytes<AssemblyCullConfigGpu>(cfg).view_of())?
+    let cfg_bytes = std.pod.to_bytes<AssemblyCullConfigGpu>(cfg)
+    k.dev.queue_write_buffer(g.cfg_buf, 0u32, cfg_bytes.view_of())?
     let z_st: Vec<AssemblyCullStatsGpu> = [AssemblyCullStatsGpu.zero()]
     k.dev.queue_write_buffer(g.stats_buf, 0u32, std.pod.vec_as_bytes<AssemblyCullStatsGpu>(z_st))?
 
@@ -816,16 +986,34 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
     if g.cull_bg is .Some(cbg) {
         run_over(mut enc, "nanite_assembly_cull_expand", g.cull_pipe, cbg, cull_wg, 1u32)
     }
-    if g.raster_bg is .Some(rbg) {
-        run_over(mut enc, "nanite_assembly_sw_raster", g.raster_pipe, rbg, rast_wg, 1u32)
+    if g.raster_depth_bg is .Some(dbg) {
+        run_over(mut enc, "nanite_assembly_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
+    }
+    if g.raster_payload_bg is .Some(pbg) {
+        run_over(mut enc, "nanite_assembly_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
     }
     s.gpu = .Some(g)
+}
+
+/// Runs Nanite Assembly cull+expand + tear-free 2-pass SW raster straight into `ModelVisibility`'s
+/// live `(vis_depth, vis_payload)` buffers (`0` leaks).
+pub fn NaniteAssemblyStage.encode_cull_and_raster_into_vis(
+    mut s: NaniteAssemblyStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: AssemblyCullConfigGpu,
+    hiz_view: pe_gpu_abi.ImageView,
+    vis: view ModelVisibility,
+) fails { pe_gpu_abi.AbiError } {
+    let (vd, vp) = vis.vis_buffers()
+    s.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, vd, vp)?
 }
 
 pub fn NaniteAssemblyStage.leave(mut s: NaniteAssemblyStage, mut k: Keeper) {
     if s.gpu is .Some(g) {
         if g.cull_bg is .Some(bg) { k.let_go([bg.lease]) }
-        if g.raster_bg is .Some(bg) { k.let_go([bg.lease]) }
+        if g.raster_depth_bg is .Some(bg) { k.let_go([bg.lease]) }
+        if g.raster_payload_bg is .Some(bg) { k.let_go([bg.lease]) }
         k.release_buffer(.Rest, g.cfg_buf)
         k.release_buffer(.Geometry, g.parts_buf)
         k.release_buffer(.Geometry, g.nodes_buf)
@@ -834,7 +1022,7 @@ pub fn NaniteAssemblyStage.leave(mut s: NaniteAssemblyStage, mut k: Keeper) {
         k.release_buffer(.Rest, g.stats_buf)
         k.release_buffer(.Geometry, g.part_verts_buf)
         k.release_buffer(.Geometry, g.part_indices_buf)
-        k.let_go([g.cull_pipe.lease, g.raster_pipe.lease, g.shader.lease])
+        k.let_go([g.cull_pipe.lease, g.raster_depth_pipe.lease, g.raster_payload_pipe.lease, g.shader.lease])
     }
     s.gpu = .None
     s.part_count = 0u32
@@ -1271,39 +1459,211 @@ fn skin_top_left(a: vec2f, b: vec2f) -> bool {
     return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
 }
 
-fn skin_commit_single_pass(idx: u32, z_bits: u32, payload: u32) {
-    if atomicLoad(&vis_depth[idx]) > z_bits { return; }
-    let prev_z = atomicMax(&vis_depth[idx], z_bits);
-    if prev_z > z_bits { return; }
-    var expected = atomicLoad(&vis_payload[idx]);
-    for (var attempt = 0u; attempt < 8u; attempt++) {
-        if atomicLoad(&vis_depth[idx]) != z_bits { return; }
-        if (prev_z == z_bits) && (expected >= payload) { return; }
-        let cas = atomicCompareExchangeWeak(&vis_payload[idx], expected, payload);
-        if cas.exchanged { return; }
-        expected = cas.old_value;
+struct SkinTriSetup {
+    valid: bool,
+    p0: vec2f,
+    p1: vec2f,
+    p2: vec2f,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    inv_area: f32,
+    min_px: vec2i,
+    max_px: vec2i,
+    tl_mask: u32,
+}
+
+fn skin_setup_tri(
+    first_tri: u32,
+    tri: u32,
+    j_base: u32,
+    dim: vec2f,
+    dim_i: vec2i,
+    near_g: f32,
+    backface_cull: bool,
+    idx_cap: u32,
+    vtx_cap: u32,
+) -> SkinTriSetup {
+    var out: SkinTriSetup;
+    out.valid = false;
+    let bi = (first_tri + tri) * 3u;
+    if (bi + 2u) >= idx_cap { return out; }
+    let i0 = skin_indices[bi];
+    let i1 = skin_indices[bi + 1u];
+    let i2 = skin_indices[bi + 2u];
+    if (i0 >= vtx_cap) || (i1 >= vtx_cap) || (i2 >= vtx_cap) { return out; }
+
+    let v0 = skin_verts[i0];
+    let v1 = skin_verts[i1];
+    let v2 = skin_verts[i2];
+    let m0 = dq_skin_blend(j_base, v0.joints, v0.weights);
+    let m1 = dq_skin_blend(j_base, v1.joints, v1.weights);
+    let m2 = dq_skin_blend(j_base, v2.joints, v2.weights);
+    let wp0 = (m0 * vec4f(v0.pos_u.xyz, 1.0)).xyz;
+    let wp1 = (m1 * vec4f(v1.pos_u.xyz, 1.0)).xyz;
+    let wp2 = (m2 * vec4f(v2.pos_u.xyz, 1.0)).xyz;
+
+    let c0 = cfg.view_proj * vec4f(wp0, 1.0);
+    let c1 = cfg.view_proj * vec4f(wp1, 1.0);
+    let c2 = cfg.view_proj * vec4f(wp2, 1.0);
+    if (c0.w <= near_g) || (c1.w <= near_g) || (c2.w <= near_g) { return out; }
+    let iw0 = 1.0 / c0.w; let iw1 = 1.0 / c1.w; let iw2 = 1.0 / c2.w;
+    var p0 = round((((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var p1 = round((((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var p2 = round((((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
+    var z0 = c0.z * iw0; var z1 = c1.z * iw1; var z2 = c2.z * iw2;
+    var area = skin_edge(p0, p1, p2);
+    if backface_cull {
+        if area <= 1e-6 { return out; }
+    } else {
+        if abs(area) < 1e-6 { return out; }
+        if area < 0.0 {
+            let tp = p1; p1 = p2; p2 = tp;
+            let tz = z1; z1 = z2; z2 = tz;
+            area = skin_edge(p0, p1, p2);
+            if area <= 1e-6 { return out; }
+        }
     }
+    let lo = min(p0, min(p1, p2));
+    let hi = max(p0, max(p1, p2));
+    let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
+    let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
+    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
+
+    let tl0 = skin_top_left(p1, p2);
+    let tl1 = skin_top_left(p2, p0);
+    let tl2 = skin_top_left(p0, p1);
+    out.valid = true;
+    out.p0 = p0; out.p1 = p1; out.p2 = p2;
+    out.z0 = z0; out.z1 = z1; out.z2 = z2;
+    out.inv_area = 1.0 / area;
+    out.min_px = min_px;
+    out.max_px = max_px;
+    out.tl_mask = select(0u, 1u, tl0) | select(0u, 2u, tl1) | select(0u, 4u, tl2);
+    return out;
 }
 
 var<workgroup> wg_sc: VisibleSkinnedCluster;
 var<workgroup> wg_skin_vis_n: u32;
 
+// Tear-free 2-pass DQ-skinned SW rasterizer Pass 1 (depth only, 6 storage buffers <= 8, hierarchical 8x8 tile culling, 0 dropped large tris).
 @compute @workgroup_size(64)
-fn nanite_skinned_sw_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn nanite_skinned_sw_raster_depth(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
     if lane == 0u {
         wg_skin_vis_n = min(atomicLoad(&stats.visible_count), arrayLength(&visible_clusters));
     }
     let vis_n = workgroupUniformLoad(&wg_skin_vis_n);
     if wg.x >= vis_n { return; }
+    let wg_stride = max(num_wg.x, 1u);
     let dim = cfg.screen_focal.xy;
     let dim_i = vec2i(dim);
-    let stride = u32(dim_i.x);
+    let stride = u32(max(dim_i.x, 1));
     let near_g = cfg.screen_focal.w * 0.5;
     let backface_cull = cfg.flags.x != 0u;
     let idx_cap = arrayLength(&skin_indices);
     let vtx_cap = arrayLength(&skin_verts);
 
-    for (var sc_idx = wg.x; sc_idx < vis_n; sc_idx += SKIN_WG_CAP) {
+    for (var sc_idx = wg.x; sc_idx < vis_n; sc_idx += wg_stride) {
+        if lane == 0u {
+            wg_sc = visible_clusters[sc_idx];
+        }
+        workgroupBarrier();
+        let sc = wg_sc;
+        let first_tri = sc.mesh_span.x;
+        let tri_n = sc.mesh_span.y;
+        let j_base = sc.mesh_span.z;
+
+        for (var tri = lane; tri < tri_n; tri += 64u) {
+            let s = skin_setup_tri(first_tri, tri, j_base, dim, dim_i, near_g, backface_cull, idx_cap, vtx_cap);
+            if !s.valid { continue; }
+            let tl0 = (s.tl_mask & 1u) != 0u;
+            let tl1 = (s.tl_mask & 2u) != 0u;
+            let tl2 = (s.tl_mask & 4u) != 0u;
+            let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+            let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+            let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+            let tx_min = s.min_px.x >> 3u;
+            let ty_min = s.min_px.y >> 3u;
+            let tx_max = s.max_px.x >> 3u;
+            let ty_max = s.max_px.y >> 3u;
+            for (var ty = ty_min; ty <= ty_max; ty++) {
+                let y0 = max(s.min_px.y, ty << 3u);
+                let y1 = min(s.max_px.y, (ty << 3u) + 7);
+                let fy0 = f32(y0) + 0.5;
+                let fy1 = f32(y1) + 0.5;
+                for (var tx = tx_min; tx <= tx_max; tx++) {
+                    let x0 = max(s.min_px.x, tx << 3u);
+                    let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                    let fx0 = f32(x0) + 0.5;
+                    let fx1 = f32(x1) + 0.5;
+                    let r0 = skin_edge(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                    if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                    let r1 = skin_edge(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                    if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                    let r2 = skin_edge(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                    if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                    let ps = vec2f(fx0, fy0);
+                    var ew0_row = skin_edge(s.p1, s.p2, ps);
+                    var ew1_row = skin_edge(s.p2, s.p0, ps);
+                    var ew2_row = skin_edge(s.p0, s.p1, ps);
+                    for (var py = y0; py <= y1; py++) {
+                        var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
+                        let row_off = u32(py) * stride;
+                        for (var px = x0; px <= x1; px++) {
+                            let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
+                            let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
+                            let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
+                            if in0 && in1 && in2 {
+                                let l0 = ew0 * s.inv_area;
+                                let l1 = ew1 * s.inv_area;
+                                let l2 = (1.0 - l0) - l1;
+                                let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                                if (z > 0.0) && (z <= 1.0) {
+                                    let z_bits = bitcast<u32>(z);
+                                    let idx = row_off + u32(px);
+                                    if atomicLoad(&vis_depth[idx]) < z_bits {
+                                        atomicMax(&vis_depth[idx], z_bits);
+                                    }
+                                }
+                            }
+                            ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
+                        }
+                        ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+}
+
+// Tear-free 2-pass DQ-skinned SW rasterizer Pass 2 (payload only, 7 storage buffers <= 8).
+// 100% tear-free at any contender count and deterministic on exact depth ties!
+@compute @workgroup_size(64)
+fn nanite_skinned_sw_raster_payload(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    if lane == 0u {
+        wg_skin_vis_n = min(atomicLoad(&stats.visible_count), arrayLength(&visible_clusters));
+    }
+    let vis_n = workgroupUniformLoad(&wg_skin_vis_n);
+    if wg.x >= vis_n { return; }
+    let wg_stride = max(num_wg.x, 1u);
+    let dim = cfg.screen_focal.xy;
+    let dim_i = vec2i(dim);
+    let stride = u32(max(dim_i.x, 1));
+    let near_g = cfg.screen_focal.w * 0.5;
+    let backface_cull = cfg.flags.x != 0u;
+    let idx_cap = arrayLength(&skin_indices);
+    let vtx_cap = arrayLength(&skin_verts);
+
+    for (var sc_idx = wg.x; sc_idx < vis_n; sc_idx += wg_stride) {
         if lane == 0u {
             wg_sc = visible_clusters[sc_idx];
         }
@@ -1315,83 +1675,64 @@ fn nanite_skinned_sw_raster(@builtin(workgroup_id) wg: vec3u, @builtin(local_inv
         let cluster_id = sc.cull_meta.x;
 
         for (var tri = lane; tri < tri_n; tri += 64u) {
-            let bi = (first_tri + tri) * 3u;
-            if (bi + 2u) >= idx_cap { continue; }
-            let i0 = skin_indices[bi];
-            let i1 = skin_indices[bi + 1u];
-            let i2 = skin_indices[bi + 2u];
-            if (i0 >= vtx_cap) || (i1 >= vtx_cap) || (i2 >= vtx_cap) { continue; }
-
-            let v0 = skin_verts[i0];
-            let v1 = skin_verts[i1];
-            let v2 = skin_verts[i2];
-            let m0 = dq_skin_blend(j_base, v0.joints, v0.weights);
-            let m1 = dq_skin_blend(j_base, v1.joints, v1.weights);
-            let m2 = dq_skin_blend(j_base, v2.joints, v2.weights);
-            let wp0 = (m0 * vec4f(v0.pos_u.xyz, 1.0)).xyz;
-            let wp1 = (m1 * vec4f(v1.pos_u.xyz, 1.0)).xyz;
-            let wp2 = (m2 * vec4f(v2.pos_u.xyz, 1.0)).xyz;
-
-            let c0 = cfg.view_proj * vec4f(wp0, 1.0);
-            let c1 = cfg.view_proj * vec4f(wp1, 1.0);
-            let c2 = cfg.view_proj * vec4f(wp2, 1.0);
-            if (c0.w <= near_g) || (c1.w <= near_g) || (c2.w <= near_g) { continue; }
-            let iw0 = 1.0 / c0.w; let iw1 = 1.0 / c1.w; let iw2 = 1.0 / c2.w;
-            var p0 = round((((c0.xy * iw0) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var p1 = round((((c1.xy * iw1) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var p2 = round((((c2.xy * iw2) * vec2f(0.5, -0.5)) + 0.5) * dim * 256.0) * (1.0 / 256.0);
-            var z0 = c0.z * iw0; var z1 = c1.z * iw1; var z2 = c2.z * iw2;
-            var area = skin_edge(p0, p1, p2);
-            if backface_cull {
-                if area <= 1e-6 { continue; }
-            } else {
-                if abs(area) < 1e-6 { continue; }
-                if area < 0.0 {
-                    let tp = p1; p1 = p2; p2 = tp;
-                    let tz = z1; z1 = z2; z2 = tz;
-                    area = skin_edge(p0, p1, p2);
-                    if area <= 1e-6 { continue; }
-                }
-            }
-            let lo = min(p0, min(p1, p2));
-            let hi = max(p0, max(p1, p2));
-            let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
-            let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
-            if (min_px.x > max_px.x) || (min_px.y > max_px.y) { continue; }
-            let span = (max_px - min_px) + vec2i(1);
-            if (span.x * span.y) > 16384 { continue; }
-
-            let inv_area = 1.0 / area;
-            let tl0 = skin_top_left(p1, p2);
-            let tl1 = skin_top_left(p2, p0);
-            let tl2 = skin_top_left(p0, p1);
-            let e0_dx = p1.y - p2.y; let e0_dy = p2.x - p1.x;
-            let e1_dx = p2.y - p0.y; let e1_dy = p0.x - p2.x;
-            let e2_dx = p0.y - p1.y; let e2_dy = p1.x - p0.x;
-            let ps = vec2f(f32(min_px.x) + 0.5, f32(min_px.y) + 0.5);
-            var ew0_row = skin_edge(p1, p2, ps);
-            var ew1_row = skin_edge(p2, p0, ps);
-            var ew2_row = skin_edge(p0, p1, ps);
+            let s = skin_setup_tri(first_tri, tri, j_base, dim, dim_i, near_g, backface_cull, idx_cap, vtx_cap);
+            if !s.valid { continue; }
+            let tl0 = (s.tl_mask & 1u) != 0u;
+            let tl1 = (s.tl_mask & 2u) != 0u;
+            let tl2 = (s.tl_mask & 4u) != 0u;
+            let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+            let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+            let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
             let payload = ((cluster_id + 1u) << 10u) | (tri & 1023u);
-            for (var py = min_px.y; py <= max_px.y; py++) {
-                var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
-                let row_off = u32(py) * stride;
-                for (var px = min_px.x; px <= max_px.x; px++) {
-                    let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
-                    let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
-                    let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
-                    if in0 && in1 && in2 {
-                        let l0 = ew0 * inv_area;
-                        let l1 = ew1 * inv_area;
-                        let l2 = (1.0 - l0) - l1;
-                        let z = ((l0 * z0) + (l1 * z1)) + (l2 * z2);
-                        if (z > 0.0) && (z <= 1.0) {
-                            skin_commit_single_pass(row_off + u32(px), bitcast<u32>(z), payload);
+            let tx_min = s.min_px.x >> 3u;
+            let ty_min = s.min_px.y >> 3u;
+            let tx_max = s.max_px.x >> 3u;
+            let ty_max = s.max_px.y >> 3u;
+            for (var ty = ty_min; ty <= ty_max; ty++) {
+                let y0 = max(s.min_px.y, ty << 3u);
+                let y1 = min(s.max_px.y, (ty << 3u) + 7);
+                let fy0 = f32(y0) + 0.5;
+                let fy1 = f32(y1) + 0.5;
+                for (var tx = tx_min; tx <= tx_max; tx++) {
+                    let x0 = max(s.min_px.x, tx << 3u);
+                    let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                    let fx0 = f32(x0) + 0.5;
+                    let fx1 = f32(x1) + 0.5;
+                    let r0 = skin_edge(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                    if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                    let r1 = skin_edge(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                    if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                    let r2 = skin_edge(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                    if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                    let ps = vec2f(fx0, fy0);
+                    var ew0_row = skin_edge(s.p1, s.p2, ps);
+                    var ew1_row = skin_edge(s.p2, s.p0, ps);
+                    var ew2_row = skin_edge(s.p0, s.p1, ps);
+                    for (var py = y0; py <= y1; py++) {
+                        var ew0 = ew0_row; var ew1 = ew1_row; var ew2 = ew2_row;
+                        let row_off = u32(py) * stride;
+                        for (var px = x0; px <= x1; px++) {
+                            let in0 = (ew0 > 0.0) || ((ew0 == 0.0) && tl0);
+                            let in1 = (ew1 > 0.0) || ((ew1 == 0.0) && tl1);
+                            let in2 = (ew2 > 0.0) || ((ew2 == 0.0) && tl2);
+                            if in0 && in1 && in2 {
+                                let l0 = ew0 * s.inv_area;
+                                let l1 = ew1 * s.inv_area;
+                                let l2 = (1.0 - l0) - l1;
+                                let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                                if (z > 0.0) && (z <= 1.0) {
+                                    let z_bits = bitcast<u32>(z);
+                                    let idx = row_off + u32(px);
+                                    if (z_bits != 0u) && (atomicLoad(&vis_depth[idx]) == z_bits) {
+                                        atomicMax(&vis_payload[idx], payload);
+                                    }
+                                }
+                            }
+                            ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
                         }
+                        ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
                     }
-                    ew0 += e0_dx; ew1 += e1_dx; ew2 += e2_dx;
                 }
-                ew0_row += e0_dy; ew1_row += e1_dy; ew2_row += e2_dy;
             }
         }
         workgroupBarrier();
@@ -1414,9 +1755,11 @@ struct SkinnedGpuResources {
     indices_buf: pe_gpu_abi.Buffer
     shader: pe_gpu_abi.ShaderModule
     cull_pipe: pe_gpu_abi.ComputePipeline
-    raster_pipe: pe_gpu_abi.ComputePipeline
+    raster_depth_pipe: pe_gpu_abi.ComputePipeline
+    raster_payload_pipe: pe_gpu_abi.ComputePipeline
     cull_bg: Option<pe_gpu_abi.BindGroup>
-    raster_bg: Option<pe_gpu_abi.BindGroup>
+    raster_depth_bg: Option<pe_gpu_abi.BindGroup>
+    raster_payload_bg: Option<pe_gpu_abi.BindGroup>
     bound_hiz_id: u32
     bound_depth_id: u32
     bound_payload_id: u32
@@ -1498,13 +1841,14 @@ pub fn NaniteSkinnedStage.upload_mesh(
 
         let shader = k.dev.create_shader_module("nanite_skinned", nanite_skinned_wgsl())?
         let cull_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_skinned_cluster_cull", false)?
-        let raster_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_skinned_sw_raster", false)?
+        let raster_depth_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_skinned_sw_raster_depth", false)?
+        let raster_payload_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_skinned_sw_raster_payload", false)?
 
         s.gpu_bytes = cfg_b + b_b + dq_b + vis_b + st_b + v_b + i_b
         s.gpu = .Some(SkinnedGpuResources {
             cfg_buf, bounds_buf, dq_joints_buf, visible_buf, stats_buf, verts_buf, indices_buf
-            shader, cull_pipe, raster_pipe
-            cull_bg: .None, raster_bg: .None
+            shader, cull_pipe, raster_depth_pipe, raster_payload_pipe
+            cull_bg: .None, raster_depth_bg: .None, raster_payload_bg: .None
             bound_hiz_id: 0u32, bound_depth_id: 0u32, bound_payload_id: 0u32
             max_clusters: mc, max_joints: mj, max_verts: mv, max_indices: mi
         })
@@ -1534,8 +1878,8 @@ pub fn NaniteSkinnedStage.update_dq_palette(
     bytes.len()
 }
 
-/// Runs live DQ dynamic-bound cull (`nanite_skinned_cluster_cull`) + live DQ single-pass SW raster
-/// (`nanite_skinned_sw_raster`) directly into `(vis_depth, vis_payload)`.
+/// Runs live DQ dynamic-bound cull (`nanite_skinned_cluster_cull`) + tear-free 2-pass DQ SW raster
+/// (`nanite_skinned_sw_raster_depth` -> `nanite_skinned_sw_raster_payload`) directly into `(vis_depth, vis_payload)`.
 pub fn NaniteSkinnedStage.encode_cull_and_raster(
     mut s: NaniteSkinnedStage,
     mut k: Keeper,
@@ -1561,9 +1905,22 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
         g.cull_bg = .Some(bg)
         g.bound_hiz_id = hiz_view.id
     }
-    if g.raster_bg is .None || g.bound_depth_id != vis_depth.id || g.bound_payload_id != vis_payload.id {
-        if g.raster_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
-        let bg = k.dev.create_bind_group(g.raster_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+    if g.raster_depth_bg is .None
+        || g.raster_payload_bg is .None
+        || g.bound_depth_id != vis_depth.id
+        || g.bound_payload_id != vis_payload.id {
+        if g.raster_depth_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        if g.raster_payload_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
+        let dbg = k.dev.create_bind_group(g.raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, g.cfg_buf),
+            whole(2u32, g.dq_joints_buf),
+            whole(3u32, g.visible_buf),
+            whole(4u32, g.stats_buf),
+            whole(6u32, g.verts_buf),
+            whole(7u32, g.indices_buf),
+            whole(8u32, vis_depth),
+        ])?
+        let pbg = k.dev.create_bind_group(g.raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
             whole(0u32, g.cfg_buf),
             whole(2u32, g.dq_joints_buf),
             whole(3u32, g.visible_buf),
@@ -1573,12 +1930,14 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
             whole(8u32, vis_depth),
             whole(9u32, vis_payload),
         ])?
-        g.raster_bg = .Some(bg)
+        g.raster_depth_bg = .Some(dbg)
+        g.raster_payload_bg = .Some(pbg)
         g.bound_depth_id = vis_depth.id
         g.bound_payload_id = vis_payload.id
     }
 
-    k.dev.queue_write_buffer(g.cfg_buf, 0u32, std.pod.to_bytes<SkinnedCullConfigGpu>(cfg).view_of())?
+    let cfg_bytes = std.pod.to_bytes<SkinnedCullConfigGpu>(cfg)
+    k.dev.queue_write_buffer(g.cfg_buf, 0u32, cfg_bytes.view_of())?
     let z_st: Vec<SkinnedCullStatsGpu> = [SkinnedCullStatsGpu.zero()]
     k.dev.queue_write_buffer(g.stats_buf, 0u32, std.pod.vec_as_bytes<SkinnedCullStatsGpu>(z_st))?
 
@@ -1587,16 +1946,34 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
     if g.cull_bg is .Some(cbg) {
         run_over(mut enc, "nanite_skinned_cluster_cull", g.cull_pipe, cbg, cull_wg, 1u32)
     }
-    if g.raster_bg is .Some(rbg) {
-        run_over(mut enc, "nanite_skinned_sw_raster", g.raster_pipe, rbg, rast_wg, 1u32)
+    if g.raster_depth_bg is .Some(dbg) {
+        run_over(mut enc, "nanite_skinned_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
+    }
+    if g.raster_payload_bg is .Some(pbg) {
+        run_over(mut enc, "nanite_skinned_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
     }
     s.gpu = .Some(g)
+}
+
+/// Runs Nanite Skinned DQ cull + tear-free 2-pass SW raster straight into `ModelVisibility`'s
+/// live `(vis_depth, vis_payload)` buffers (`0` leaks).
+pub fn NaniteSkinnedStage.encode_cull_and_raster_into_vis(
+    mut s: NaniteSkinnedStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: SkinnedCullConfigGpu,
+    hiz_view: pe_gpu_abi.ImageView,
+    vis: view ModelVisibility,
+) fails { pe_gpu_abi.AbiError } {
+    let (vd, vp) = vis.vis_buffers()
+    s.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, vd, vp)?
 }
 
 pub fn NaniteSkinnedStage.leave(mut s: NaniteSkinnedStage, mut k: Keeper) {
     if s.gpu is .Some(g) {
         if g.cull_bg is .Some(bg) { k.let_go([bg.lease]) }
-        if g.raster_bg is .Some(bg) { k.let_go([bg.lease]) }
+        if g.raster_depth_bg is .Some(bg) { k.let_go([bg.lease]) }
+        if g.raster_payload_bg is .Some(bg) { k.let_go([bg.lease]) }
         k.release_buffer(.Rest, g.cfg_buf)
         k.release_buffer(.Geometry, g.bounds_buf)
         k.release_buffer(.Geometry, g.dq_joints_buf)
@@ -1604,7 +1981,7 @@ pub fn NaniteSkinnedStage.leave(mut s: NaniteSkinnedStage, mut k: Keeper) {
         k.release_buffer(.Rest, g.stats_buf)
         k.release_buffer(.Geometry, g.verts_buf)
         k.release_buffer(.Geometry, g.indices_buf)
-        k.let_go([g.cull_pipe.lease, g.raster_pipe.lease, g.shader.lease])
+        k.let_go([g.cull_pipe.lease, g.raster_depth_pipe.lease, g.raster_payload_pipe.lease, g.shader.lease])
     }
     s.gpu = .None
     s.cluster_count = 0u32

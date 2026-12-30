@@ -26,6 +26,7 @@ pub const TESS_HEIGHT_ANALYTIC: u32 = 3u32
 
 pub const TESS_FLAG_BACKFACE_CULL: u32 = 1u32 << 16u32
 pub const TESS_FLAG_CURVATURE_BOOST: u32 = 1u32 << 17u32
+pub const TESS_FLAG_RASTER_LARGE_SW: u32 = 1u32 << 18u32
 
 pub const TESS_MAX_SUBDIV_CAP: u32 = 16u32
 pub const TESS_DEFAULT_TARGET_EDGE_PX: f32 = 1.0f32
@@ -338,6 +339,9 @@ struct TessStats {
 @group(0) @binding(5) var<storage, read_write> micro_tris: SwMicroTriQueue;
 @group(0) @binding(6) var<storage, read_write> hw_indirect: SwHwIndirectArgs;
 @group(0) @binding(7) var<storage, read_write> stats: TessStats;
+// Disjoint raster-only bindings for `nanite_tess_raster_depth` (2 storage bufs) & `nanite_tess_raster_payload` (3 storage bufs).
+@group(0) @binding(8) var<storage, read_write> vis_depth: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> vis_payload: array<atomic<u32>>;
 
 const TESS_HEIGHT_OFF: u32 = 0u;
 const TESS_HEIGHT_R16: u32 = 1u;
@@ -345,6 +349,7 @@ const TESS_HEIGHT_RGBA8: u32 = 2u;
 const TESS_HEIGHT_ANALYTIC: u32 = 3u;
 const TESS_FLAG_BACKFACE_CULL: u32 = 65536u;
 const TESS_FLAG_CURVATURE_BOOST: u32 = 131072u;
+const TESS_FLAG_RASTER_LARGE_SW: u32 = 262144u;
 const TESS_VIS_WG_CAP: u32 = 512u;
 
 fn tess_lex_less(a: vec3f, b: vec3f) -> bool {
@@ -505,6 +510,7 @@ fn tess_emit_micro_tri(
     vis_id: u32,
     inst_mat: u32,
     backface_cull: bool,
+    allow_large_sw: bool,
 ) {
     let near_guard = cfg.clip_ctrl.x * 0.5;
     let c0 = cfg.view_proj * vec4f(ea.world_p, 1.0);
@@ -540,7 +546,7 @@ fn tess_emit_micro_tri(
     let span = hi - lo;
     let hw_thr = cfg.clip_ctrl.z;
     atomicAdd(&stats.emitted_tris, 1u);
-    if (span.x > hw_thr) || (span.y > hw_thr) {
+    if (!allow_large_sw) && ((span.x > hw_thr) || (span.y > hw_thr)) {
         atomicAdd(&hw_indirect.index_count, 3u);
         atomicAdd(&hw_indirect.overflow_tris, 1u);
         atomicAdd(&stats.hw_tris, 1u);
@@ -603,6 +609,7 @@ fn tess_emit_strip(
     base_vis_id: u32,
     inst_mat: u32,
     backface_cull: bool,
+    allow_large_sw: bool,
 ) {
     var i = 0u;
     var j = 0u;
@@ -619,12 +626,12 @@ fn tess_emit_strip(
         sub_id += 1u;
         if adv_outer {
             let o_nxt = tess_eval_edge_vert(va, vb, i + 1u, k_outer, disp_scale, disp_bias, uv_tile, h_mode);
-            tess_emit_micro_tri(o_cur, o_nxt, p_cur, vis_id, inst_mat, backface_cull);
+            tess_emit_micro_tri(o_cur, o_nxt, p_cur, vis_id, inst_mat, backface_cull, allow_large_sw);
             i += 1u;
         } else {
             let p_nxt_b = mix(ia, ib, f32(j + 1u) * inv_s);
             let p_nxt = tess_eval_point(v0, v1, v2, p_nxt_b, disp_scale, disp_bias, uv_tile, h_mode);
-            tess_emit_micro_tri(o_cur, p_nxt, p_cur, vis_id, inst_mat, backface_cull);
+            tess_emit_micro_tri(o_cur, p_nxt, p_cur, vis_id, inst_mat, backface_cull, allow_large_sw);
             j += 1u;
         }
     }
@@ -644,6 +651,7 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
     let all_flags = (cfg.grid_meta.w | p_flags) & 0xffff0000u;
     let backface_cull = (all_flags & TESS_FLAG_BACKFACE_CULL) != 0u;
     let use_curv = (all_flags & TESS_FLAG_CURVATURE_BOOST) != 0u;
+    let allow_large_sw = (all_flags & TESS_FLAG_RASTER_LARGE_SW) != 0u;
     let p_max = bitcast<u32>(dp.min_max_subdiv.w);
     let max_subdiv = clamp(select(cfg.grid_meta.x, p_max, p_max > 0u), 1u, 16u);
     let disp_scale = select(cfg.disp_ctrl.x, dp.disp.x, dp.disp.x != 0.0);
@@ -677,7 +685,7 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
             let e0 = tess_eval_edge_vert(v0, v1, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
             let e1 = tess_eval_edge_vert(v1, v2, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
             let e2 = tess_eval_edge_vert(v2, v0, 0u, 1u, disp_scale, disp_bias, uv_tile, h_mode);
-            tess_emit_micro_tri(e0, e1, e2, base_vis_id | 1u, inst_mat, backface_cull);
+            tess_emit_micro_tri(e0, e1, e2, base_vis_id | 1u, inst_mat, backface_cull, allow_large_sw);
             continue;
         }
 
@@ -718,7 +726,7 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
                         let u2 = f32(c) * inv_n; let v_2 = f32(r + 1u) * inv_n;
                         vc_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u2) - v_2, u2, v_2), disp_scale, disp_bias, uv_tile, h_mode);
                     }
-                    tess_emit_micro_tri(va_e, vb_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                    tess_emit_micro_tri(va_e, vb_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                     sub_id += 1u;
                     if (c + 1u) < row_cols {
                         var vd_e: TessEvalVert;
@@ -728,7 +736,7 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
                             let u3 = f32(c + 1u) * inv_n; let v_3 = f32(r + 1u) * inv_n;
                             vd_e = tess_eval_point(v0, v1, v2, vec3f((1.0 - u3) - v_3, u3, v_3), disp_scale, disp_bias, uv_tile, h_mode);
                         }
-                        tess_emit_micro_tri(vb_e, vd_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                        tess_emit_micro_tri(vb_e, vd_e, vc_e, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                         sub_id += 1u;
                     }
                 }
@@ -744,19 +752,19 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
             for (var e = 0u; e < k01; e++) {
                 let oa = tess_eval_edge_vert(v0, v1, e, k01, disp_scale, disp_bias, uv_tile, h_mode);
                 let ob = tess_eval_edge_vert(v0, v1, e + 1u, k01, disp_scale, disp_bias, uv_tile, h_mode);
-                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                 sub_id += 1u;
             }
             for (var e = 0u; e < k12; e++) {
                 let oa = tess_eval_edge_vert(v1, v2, e, k12, disp_scale, disp_bias, uv_tile, h_mode);
                 let ob = tess_eval_edge_vert(v1, v2, e + 1u, k12, disp_scale, disp_bias, uv_tile, h_mode);
-                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                 sub_id += 1u;
             }
             for (var e = 0u; e < k20; e++) {
                 let oa = tess_eval_edge_vert(v2, v0, e, k20, disp_scale, disp_bias, uv_tile, h_mode);
                 let ob = tess_eval_edge_vert(v2, v0, e + 1u, k20, disp_scale, disp_bias, uv_tile, h_mode);
-                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                tess_emit_micro_tri(oa, ob, center, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                 sub_id += 1u;
             }
             continue;
@@ -776,18 +784,233 @@ fn nanite_tess_dice_split(@builtin(workgroup_id) wg: vec3u, @builtin(local_invoc
                 let ea = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r, c, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
                 let eb = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r, c + 1u, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
                 let ec = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r + 1u, c, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
-                tess_emit_micro_tri(ea, eb, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                tess_emit_micro_tri(ea, eb, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                 sub_id += 1u;
                 if (c + 1u) < row_cols {
                     let ed = tess_eval_inner_grid(v0, v1, v2, ib0, ib1, ib2, r + 1u, c + 1u, s_inner, disp_scale, disp_bias, uv_tile, h_mode);
-                    tess_emit_micro_tri(eb, ed, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull);
+                    tess_emit_micro_tri(eb, ed, ec, base_vis_id | (sub_id & 255u), inst_mat, backface_cull, allow_large_sw);
                     sub_id += 1u;
                 }
             }
         }
-        tess_emit_strip(v0, v1, v2, v0, v1, ib0, ib1, k01, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 128u, inst_mat, backface_cull);
-        tess_emit_strip(v0, v1, v2, v1, v2, ib1, ib2, k12, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 192u, inst_mat, backface_cull);
-        tess_emit_strip(v0, v1, v2, v2, v0, ib2, ib0, k20, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 224u, inst_mat, backface_cull);
+        tess_emit_strip(v0, v1, v2, v0, v1, ib0, ib1, k01, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 128u, inst_mat, backface_cull, allow_large_sw);
+        tess_emit_strip(v0, v1, v2, v1, v2, ib1, ib2, k12, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 192u, inst_mat, backface_cull, allow_large_sw);
+        tess_emit_strip(v0, v1, v2, v2, v0, ib2, ib0, k20, s_inner, disp_scale, disp_bias, uv_tile, h_mode, base_vis_id | 224u, inst_mat, backface_cull, allow_large_sw);
+    }
+}
+
+fn tess_edge_2d(a: vec2f, b: vec2f, c: vec2f) -> f32 {
+    return ((b.x - a.x) * (c.y - a.y)) - ((b.y - a.y) * (c.x - a.x));
+}
+
+fn tess_top_left(a: vec2f, b: vec2f) -> bool {
+    return (b.y < a.y) || ((b.y == a.y) && (b.x > a.x));
+}
+
+struct TessRasterTri {
+    valid: bool,
+    p0: vec2f,
+    p1: vec2f,
+    p2: vec2f,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    inv_area: f32,
+    min_px: vec2i,
+    max_px: vec2i,
+    tl_mask: u32,
+    payload: u32,
+}
+
+fn tess_prepare_raster_tri(mt: SwMicroTri, dim_i: vec2i, backface_cull: bool) -> TessRasterTri {
+    var out: TessRasterTri;
+    out.valid = false;
+    let payload = mt.tri_meta.x;
+    if payload == 0u { return out; }
+    var p0 = round(mt.p0_z0.xy * 256.0) * (1.0 / 256.0);
+    var p1 = round(mt.p1_z1.xy * 256.0) * (1.0 / 256.0);
+    var p2 = round(mt.p2_z2.xy * 256.0) * (1.0 / 256.0);
+    var z0 = mt.p0_z0.z;
+    var z1 = mt.p1_z1.z;
+    var z2 = mt.p2_z2.z;
+    var area = tess_edge_2d(p0, p1, p2);
+    if backface_cull {
+        if area <= 1e-6 { return out; }
+    } else {
+        if abs(area) < 1e-6 { return out; }
+        if area < 0.0 {
+            let tp = p1; p1 = p2; p2 = tp;
+            let tz = z1; z1 = z2; z2 = tz;
+            area = tess_edge_2d(p0, p1, p2);
+            if area <= 1e-6 { return out; }
+        }
+    }
+    let lo = min(p0, min(p1, p2));
+    let hi = max(p0, max(p1, p2));
+    let min_px = max(vec2i(0), vec2i(ceil(lo - 0.5)));
+    let max_px = min(dim_i - vec2i(1), vec2i(floor(hi - 0.5)));
+    if (min_px.x > max_px.x) || (min_px.y > max_px.y) { return out; }
+    let tl0 = tess_top_left(p1, p2);
+    let tl1 = tess_top_left(p2, p0);
+    let tl2 = tess_top_left(p0, p1);
+    out.valid = true;
+    out.p0 = p0; out.p1 = p1; out.p2 = p2;
+    out.z0 = z0; out.z1 = z1; out.z2 = z2;
+    out.inv_area = 1.0 / area;
+    out.min_px = min_px;
+    out.max_px = max_px;
+    out.tl_mask = select(0u, 1u, tl0) | select(0u, 2u, tl1) | select(0u, 4u, tl2);
+    out.payload = payload;
+    return out;
+}
+
+// Tear-free 2-pass micro-triangle rasterizer Pass 1 (depth only, 2 storage buffers <= 8).
+@compute @workgroup_size(64)
+fn nanite_tess_raster_depth(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let total = min(atomicLoad(&micro_tris.count), arrayLength(&micro_tris.items));
+    let tid = (wg.x * 64u) + lane;
+    let total_lanes = max(num_wg.x, 1u) * 64u;
+    let dim_i = vec2i(cfg.screen_focal.xy);
+    let stride = u32(max(dim_i.x, 1));
+    let backface_cull = (cfg.grid_meta.w & TESS_FLAG_BACKFACE_CULL) != 0u;
+    for (var i = tid; i < total; i += total_lanes) {
+        let s = tess_prepare_raster_tri(micro_tris.items[i], dim_i, backface_cull);
+        if !s.valid { continue; }
+        let tl0 = (s.tl_mask & 1u) != 0u;
+        let tl1 = (s.tl_mask & 2u) != 0u;
+        let tl2 = (s.tl_mask & 4u) != 0u;
+        let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+        let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+        let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+        let tx_min = s.min_px.x >> 3u;
+        let ty_min = s.min_px.y >> 3u;
+        let tx_max = s.max_px.x >> 3u;
+        let ty_max = s.max_px.y >> 3u;
+        for (var ty = ty_min; ty <= ty_max; ty++) {
+            let y0 = max(s.min_px.y, ty << 3u);
+            let y1 = min(s.max_px.y, (ty << 3u) + 7);
+            let fy0 = f32(y0) + 0.5;
+            let fy1 = f32(y1) + 0.5;
+            for (var tx = tx_min; tx <= tx_max; tx++) {
+                let x0 = max(s.min_px.x, tx << 3u);
+                let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                let fx0 = f32(x0) + 0.5;
+                let fx1 = f32(x1) + 0.5;
+                let r0 = tess_edge_2d(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                let r1 = tess_edge_2d(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                let r2 = tess_edge_2d(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                let t_start = vec2f(fx0, fy0);
+                var w0_row = tess_edge_2d(s.p1, s.p2, t_start);
+                var w1_row = tess_edge_2d(s.p2, s.p0, t_start);
+                var w2_row = tess_edge_2d(s.p0, s.p1, t_start);
+                for (var py = y0; py <= y1; py++) {
+                    var w0 = w0_row; var w1 = w1_row; var w2 = w2_row;
+                    let row_off = u32(py) * stride;
+                    for (var px = x0; px <= x1; px++) {
+                        let in0 = (w0 > 0.0) || ((w0 == 0.0) && tl0);
+                        let in1 = (w1 > 0.0) || ((w1 == 0.0) && tl1);
+                        let in2 = (w2 > 0.0) || ((w2 == 0.0) && tl2);
+                        if in0 && in1 && in2 {
+                            let l0 = w0 * s.inv_area;
+                            let l1 = w1 * s.inv_area;
+                            let l2 = (1.0 - l0) - l1;
+                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                            if (z > 0.0) && (z <= 1.0) {
+                                let z_bits = bitcast<u32>(z);
+                                let idx = row_off + u32(px);
+                                if atomicLoad(&vis_depth[idx]) < z_bits {
+                                    atomicMax(&vis_depth[idx], z_bits);
+                                }
+                            }
+                        }
+                        w0 += e0_dx; w1 += e1_dx; w2 += e2_dx;
+                    }
+                    w0_row += e0_dy; w1_row += e1_dy; w2_row += e2_dy;
+                }
+            }
+        }
+    }
+}
+
+// Tear-free 2-pass micro-triangle rasterizer Pass 2 (payload only, 3 storage buffers <= 8).
+@compute @workgroup_size(64)
+fn nanite_tess_raster_payload(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(num_workgroups) num_wg: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let total = min(atomicLoad(&micro_tris.count), arrayLength(&micro_tris.items));
+    let tid = (wg.x * 64u) + lane;
+    let total_lanes = max(num_wg.x, 1u) * 64u;
+    let dim_i = vec2i(cfg.screen_focal.xy);
+    let stride = u32(max(dim_i.x, 1));
+    let backface_cull = (cfg.grid_meta.w & TESS_FLAG_BACKFACE_CULL) != 0u;
+    for (var i = tid; i < total; i += total_lanes) {
+        let s = tess_prepare_raster_tri(micro_tris.items[i], dim_i, backface_cull);
+        if !s.valid { continue; }
+        let tl0 = (s.tl_mask & 1u) != 0u;
+        let tl1 = (s.tl_mask & 2u) != 0u;
+        let tl2 = (s.tl_mask & 4u) != 0u;
+        let e0_dx = s.p1.y - s.p2.y; let e0_dy = s.p2.x - s.p1.x;
+        let e1_dx = s.p2.y - s.p0.y; let e1_dy = s.p0.x - s.p2.x;
+        let e2_dx = s.p0.y - s.p1.y; let e2_dy = s.p1.x - s.p0.x;
+        let tx_min = s.min_px.x >> 3u;
+        let ty_min = s.min_px.y >> 3u;
+        let tx_max = s.max_px.x >> 3u;
+        let ty_max = s.max_px.y >> 3u;
+        for (var ty = ty_min; ty <= ty_max; ty++) {
+            let y0 = max(s.min_px.y, ty << 3u);
+            let y1 = min(s.max_px.y, (ty << 3u) + 7);
+            let fy0 = f32(y0) + 0.5;
+            let fy1 = f32(y1) + 0.5;
+            for (var tx = tx_min; tx <= tx_max; tx++) {
+                let x0 = max(s.min_px.x, tx << 3u);
+                let x1 = min(s.max_px.x, (tx << 3u) + 7);
+                let fx0 = f32(x0) + 0.5;
+                let fx1 = f32(x1) + 0.5;
+                let r0 = tess_edge_2d(s.p1, s.p2, vec2f(select(fx0, fx1, e0_dx > 0.0), select(fy0, fy1, e0_dy > 0.0)));
+                if (r0 < 0.0) || ((r0 == 0.0) && (!tl0)) { continue; }
+                let r1 = tess_edge_2d(s.p2, s.p0, vec2f(select(fx0, fx1, e1_dx > 0.0), select(fy0, fy1, e1_dy > 0.0)));
+                if (r1 < 0.0) || ((r1 == 0.0) && (!tl1)) { continue; }
+                let r2 = tess_edge_2d(s.p0, s.p1, vec2f(select(fx0, fx1, e2_dx > 0.0), select(fy0, fy1, e2_dy > 0.0)));
+                if (r2 < 0.0) || ((r2 == 0.0) && (!tl2)) { continue; }
+                let t_start = vec2f(fx0, fy0);
+                var w0_row = tess_edge_2d(s.p1, s.p2, t_start);
+                var w1_row = tess_edge_2d(s.p2, s.p0, t_start);
+                var w2_row = tess_edge_2d(s.p0, s.p1, t_start);
+                for (var py = y0; py <= y1; py++) {
+                    var w0 = w0_row; var w1 = w1_row; var w2 = w2_row;
+                    let row_off = u32(py) * stride;
+                    for (var px = x0; px <= x1; px++) {
+                        let in0 = (w0 > 0.0) || ((w0 == 0.0) && tl0);
+                        let in1 = (w1 > 0.0) || ((w1 == 0.0) && tl1);
+                        let in2 = (w2 > 0.0) || ((w2 == 0.0) && tl2);
+                        if in0 && in1 && in2 {
+                            let l0 = w0 * s.inv_area;
+                            let l1 = w1 * s.inv_area;
+                            let l2 = (1.0 - l0) - l1;
+                            let z = ((l0 * s.z0) + (l1 * s.z1)) + (l2 * s.z2);
+                            if (z > 0.0) && (z <= 1.0) {
+                                let z_bits = bitcast<u32>(z);
+                                let idx = row_off + u32(px);
+                                if (z_bits != 0u) && (atomicLoad(&vis_depth[idx]) == z_bits) {
+                                    atomicMax(&vis_payload[idx], s.payload);
+                                }
+                            }
+                        }
+                        w0 += e0_dx; w1 += e1_dx; w2 += e2_dx;
+                    }
+                    w0_row += e0_dy; w1_row += e1_dy; w2_row += e2_dy;
+                }
+            }
+        }
     }
 }
 "#
@@ -809,6 +1032,12 @@ struct TessGpuResources {
     shader: pe_gpu_abi.ShaderModule
     dice_pipe: pe_gpu_abi.ComputePipeline
     dice_bg: pe_gpu_abi.BindGroup
+    raster_depth_pipe: pe_gpu_abi.ComputePipeline
+    raster_payload_pipe: pe_gpu_abi.ComputePipeline
+    raster_depth_bg: Option<pe_gpu_abi.BindGroup>
+    raster_payload_bg: Option<pe_gpu_abi.BindGroup>
+    bound_depth_id: u32
+    bound_payload_id: u32
     max_patches: u32
     max_verts: u32
     max_indices: u32
@@ -904,6 +1133,8 @@ pub fn AdaptiveTessStage.ensure_allocated(
 
     let shader = k.dev.create_shader_module("nanite_tess_dice", nanite_tess_dice_wgsl())?
     let dice_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_tess_dice_split", false)?
+    let raster_depth_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_tess_raster_depth", false)?
+    let raster_payload_pipe = k.dev.create_compute_pipeline(0u32, shader, "nanite_tess_raster_payload", false)?
     let dice_bg = k.dev.create_bind_group(dice_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, cfg_buf),
         whole(1u32, patches_buf),
@@ -920,6 +1151,9 @@ pub fn AdaptiveTessStage.ensure_allocated(
         cfg_buf, patches_buf, verts_buf, indices_buf, heightmap_buf
         micro_tris_buf, hw_indirect_buf, stats_buf
         shader, dice_pipe, dice_bg
+        raster_depth_pipe, raster_payload_pipe
+        raster_depth_bg: .None, raster_payload_bg: .None
+        bound_depth_id: 0u32, bound_payload_id: 0u32
         max_patches: mp, max_verts: mv, max_indices: mi, max_height_words: mh, max_micro_tris: mt
     })
 }
@@ -1031,9 +1265,82 @@ pub fn AdaptiveTessStage.encode_dice(
     run_over(mut enc, "nanite_tess_dice_split", g.dice_pipe, g.dice_bg, s.active_patches, 1u32)
 }
 
+/// Rasterizes micro-triangles emitted by `encode_dice` straight into target `(vis_depth, vis_payload)`
+/// buffers using a tear-free 2-pass compute rasterizer (`nanite_tess_raster_depth` ->
+/// `nanite_tess_raster_payload`) with cached bind groups (`0` leaks).
+pub fn AdaptiveTessStage.encode_micro_tris_into(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    vis_depth: pe_gpu_abi.Buffer,
+    vis_payload: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    if s.active_patches == 0u32 { return }
+    let .Some(g) = s.gpu else { return }
+    if g.raster_depth_bg is .None
+        || g.raster_payload_bg is .None
+        || g.bound_depth_id != vis_depth.id
+        || g.bound_payload_id != vis_payload.id {
+        if g.raster_depth_bg is .Some(old_d) { k.let_go([old_d.lease]) }
+        if g.raster_payload_bg is .Some(old_p) { k.let_go([old_p.lease]) }
+        let dbg = k.dev.create_bind_group(g.raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, g.cfg_buf),
+            whole(5u32, g.micro_tris_buf),
+            whole(8u32, vis_depth),
+        ])?
+        let pbg = k.dev.create_bind_group(g.raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, g.cfg_buf),
+            whole(5u32, g.micro_tris_buf),
+            whole(8u32, vis_depth),
+            whole(9u32, vis_payload),
+        ])?
+        g.raster_depth_bg = .Some(dbg)
+        g.raster_payload_bg = .Some(pbg)
+        g.bound_depth_id = vis_depth.id
+        g.bound_payload_id = vis_payload.id
+    }
+    let wg = std.num.clamp((g.max_micro_tris + 63u32) / 64u32, 1u32, VIS_RASTER_WORKGROUPS)
+    if g.raster_depth_bg is .Some(dbg) {
+        run_over(mut enc, "nanite_tess_raster_depth", g.raster_depth_pipe, dbg, wg, 1u32)
+    }
+    if g.raster_payload_bg is .Some(pbg) {
+        run_over(mut enc, "nanite_tess_raster_payload", g.raster_payload_pipe, pbg, wg, 1u32)
+    }
+    s.gpu = .Some(g)
+}
+
+/// Runs `encode_dice` followed immediately by tear-free 2-pass rasterization directly into
+/// `(vis_depth, vis_payload)` (`0` leaks).
+pub fn AdaptiveTessStage.encode_dice_and_raster(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: TessConfigGpu,
+    vis_depth: pe_gpu_abi.Buffer,
+    vis_payload: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    s.encode_dice(mut k, mut enc, cfg)?
+    s.encode_micro_tris_into(mut k, mut enc, vis_depth, vis_payload)?
+}
+
+/// Runs `encode_dice` and rasterizes emitted micro-triangles straight into `ModelVisibility`'s
+/// live `(vis_depth, vis_payload)` buffers (`0` leaks).
+pub fn AdaptiveTessStage.encode_dice_and_raster_into_vis(
+    mut s: AdaptiveTessStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: TessConfigGpu,
+    vis: view ModelVisibility,
+) fails { pe_gpu_abi.AbiError } {
+    let (vd, vp) = vis.vis_buffers()
+    s.encode_dice_and_raster(mut k, mut enc, cfg, vd, vp)?
+}
+
 /// Releases all GPU buffers, bind groups, pipelines, and shader modules (0 leaked GPU leases).
 pub fn AdaptiveTessStage.leave(mut s: AdaptiveTessStage, mut k: Keeper) {
     if s.gpu is .Some(g) {
+        if g.raster_depth_bg is .Some(bg) { k.let_go([bg.lease]) }
+        if g.raster_payload_bg is .Some(bg) { k.let_go([bg.lease]) }
         k.release_buffer(.Rest, g.cfg_buf)
         k.release_buffer(.Geometry, g.patches_buf)
         k.release_buffer(.Geometry, g.verts_buf)
@@ -1042,7 +1349,7 @@ pub fn AdaptiveTessStage.leave(mut s: AdaptiveTessStage, mut k: Keeper) {
         k.release_buffer(.Rest, g.micro_tris_buf)
         k.release_buffer(.Rest, g.hw_indirect_buf)
         k.release_buffer(.Rest, g.stats_buf)
-        k.let_go([g.dice_bg.lease, g.dice_pipe.lease, g.shader.lease])
+        k.let_go([g.dice_bg.lease, g.dice_pipe.lease, g.raster_depth_pipe.lease, g.raster_payload_pipe.lease, g.shader.lease])
     }
     s.gpu = .None
     s.active_patches = 0u32
