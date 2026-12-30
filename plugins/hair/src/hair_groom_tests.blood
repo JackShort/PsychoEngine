@@ -1,5 +1,6 @@
-/// W10-G3 Pure-Venom Verification Suite for 100k+ Strand Hair Groom, Deep Shadow Maps (DSM),
-/// and Marschner (R, TT, TRT) + Zinke Dual-Scattering Shading (`caps: []`, Wasm32-clean):
+/// W10-G3 & Wave B3-HAIR Pure-Venom Verification Suite for 100k+ Strand Hair Groom,
+/// Deep Shadow Maps (DSM), Marschner (R, TT, TRT) + Zinke Dual-Scattering Shading, and
+/// `HairRenderPlugin` / `HairRenderState` O(1) Dormancy & Zero-Leak Teardown (`caps: []`, Wasm32-clean):
 ///   1. Exact `@pod @gpu_layout(std430|std140)` byte-size lockstep vs `WGSL_HAIR_GROOM` structs
 ///      + all `@derive(Copy)` / `@pod` structs strictly `< 104` bytes
 ///   2. Strict core WGSL 1.0 shader lints (`find_wgsl_hidden_builtins`, `find_wgsl_unclear_operators`,
@@ -9,9 +10,11 @@
 ///   4. Imported Alembic/USD flat curve ingestion (`HairGroomBuilder.import_curves_flat`) + 16-CV strands
 ///   5. Continuous 4-layer DSM piecewise-linear Beer-Lambert transmittance + Marschner (R, TT, TRT) +
 ///      Zinke Dual-Scattering physical laws (blonde vs dark brown TT & dual-scattering contrast,
-///      front `T > 0.85`, deep interior `0.05 < T < 0.75`, `hair.blood::hair_takes` dye alignment)
+///      front `T > 0.85`, deep interior `0.05 < T < 0.75`, `pe_render.hair_takes` dye alignment)
 ///   6. Full `HairGroomGpuStage` 100k-strand `pe_gpu_abi` command encoding + `give_back` proving 0 leaks!
-namespace pe_render
+///   7. `HairRenderPlugin` (`pe_plugin.RenderPlugin`) O(1) dormant creation (0 GPU allocs), `.PreCompute`
+///      + `.Opaque` encoding, resize, toggle-off, and idempotent `retire` proving 0 leaks!
+namespace pe_hair
 
 priv fn hg_delims_balanced(text: str) -> bool {
     let (p, b, s) = (0i32, 0i32, 0i32)
@@ -40,9 +43,9 @@ test "w10_g3: WGSL_HAIR_GROOM passes all lints and 1:1 @pod/@gpu_layout struct l
     assert WGSL_HAIR_GROOM.contains("fn hair_dsm_raster")
     assert WGSL_HAIR_GROOM.contains("fn hair_dsm_resolve_marschner")
     assert hg_delims_balanced(WGSL_HAIR_GROOM)
-    assert find_wgsl_hidden_builtins(WGSL_HAIR_GROOM).is_empty()
-    assert find_wgsl_unclear_operators(WGSL_HAIR_GROOM).is_empty()
-    assert find_wgsl_lost_stores(WGSL_HAIR_GROOM).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(WGSL_HAIR_GROOM).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(WGSL_HAIR_GROOM).is_empty()
+    assert pe_render.find_wgsl_lost_stores(WGSL_HAIR_GROOM).is_empty()
 
     // 2. Exact byte-size lockstep between Venom @pod @gpu_layout structs and WGSL structs
     let checks: [(str, u64, u64); 8] = [
@@ -58,7 +61,7 @@ test "w10_g3: WGSL_HAIR_GROOM passes all lints and 1:1 @pod/@gpu_layout struct l
     for (name, gpu_bytes, want_bytes) in checks {
         assert gpu_bytes == want_bytes
         assert gpu_bytes < 104u64
-        let .Some(layout) = wgsl_struct_layout(WGSL_HAIR_GROOM, name) else { assert false; return }
+        let .Some(layout) = pe_render.wgsl_struct_layout(WGSL_HAIR_GROOM, name) else { assert false; return }
         assert layout.size == gpu_bytes
     }
 
@@ -90,7 +93,6 @@ test "w10_g3: 100,000-strand x 8-CV groom builds cleanly with SimPool parallel g
     assert asset.rest_cvs.len() == 800_000u64
     assert asset.colliders.len() == 4u64
 
-    // Verify guide root pinning (`inv_mass == 0`), free tip CVs (`inv_mass > 0`), and unit tangents
     for gi in [0u64, 17u64, 511u64, 1023u64] {
         let base = gi * 8u64
         let root_g = asset.guides[base]
@@ -107,7 +109,6 @@ test "w10_g3: 100,000-strand x 8-CV groom builds cleanly with SimPool parallel g
         }
     }
 
-    // Verify sampled strands across all 100,000 have valid guide indices, normalized barycentric weights, and finite CVs
     let sample_step = 997u64
     let si = 0u64
     while si < asset.strands.len() {
@@ -128,13 +129,12 @@ test "w10_g3: 100,000-strand x 8-CV groom builds cleanly with SimPool parallel g
         let p7 = cv7.pos_width.to_array()
         assert hg_is_finite(p0[0u64]) && hg_is_finite(p0[1u64]) && hg_is_finite(p0[2u64])
         assert hg_is_finite(p7[0u64]) && hg_is_finite(p7[1u64]) && hg_is_finite(p7[2u64])
-        assert p0[3u64] > p7[3u64] && p7[3u64] > 0.0f32 // root thicker than tip
+        assert p0[3u64] > p7[3u64] && p7[3u64] > 0.0f32
         assert cv0.tan_s.to_array()[3u64] == 0.0f32
         assert std.f32.abs(cv7.tan_s.to_array()[3u64] - 1.0f32) < 1.0e-5f32
         si += sample_step
     }
 
-    // Verify exact compact POD buffer byte sizes (zero padding bloat!)
     assert asset.guides_bytes().len() == 8192u64 * 64u64
     assert asset.strands_bytes().len() == 100_000u64 * 48u64
     assert asset.rest_cvs_bytes().len() == 800_000u64 * 32u64
@@ -145,7 +145,6 @@ test "w10_g3: imported Alembic flat curves support 16 CVs/strand with automatic 
     let builder = HairGroomBuilder.new(16u32)
     let flat_pts = Vec.new<pe_math.Vec3>()
     let counts = Vec.new<u32>()
-    // 60 imported 5-point curves resampled cleanly to 16 CVs each (15 segments/strand)
     for ci in 0u32..60u32 {
         let ang = ci.to_f32() * 0.10471975f32
         let (sa, ca) = std.f32.sin_cos(ang)
@@ -167,7 +166,6 @@ test "w10_g3: imported Alembic flat curves support 16 CVs/strand with automatic 
 }
 
 test "w10_g3: 4-layer DSM Beer-Lambert transmittance and Marschner + Zinke Dual-Scattering physical invariants" {
-    // 1. Continuous 4-layer DSM transmittance monotonicity & front/mid/back bands
     let (t_front, tau_front) = hair_dsm_transmittance_from_layers(0.0f32, 0.06f32, 0.45f32, 0.55f32, 0.40f32, 0.30f32)
     let (t_near, tau_near) = hair_dsm_transmittance_from_layers(0.01f32, 0.06f32, 0.45f32, 0.55f32, 0.40f32, 0.30f32)
     let (t_mid, tau_mid) = hair_dsm_transmittance_from_layers(0.09f32, 0.06f32, 0.45f32, 0.55f32, 0.40f32, 0.30f32)
@@ -178,7 +176,6 @@ test "w10_g3: 4-layer DSM Beer-Lambert transmittance and Marschner + Zinke Dual-
     assert t_back > 0.05f32 && t_back < 0.75f32 && t_back < t_mid
     assert tau_back > tau_mid && tau_mid > tau_near && tau_near > 0.0f32
 
-    // 2. Marschner (R, TT, TRT) + Zinke Dual-Scattering: Blonde vs Dark Brown under identical backlit & interior geometry
     let light_dir = pe_math.Vec3.new(0.0f32, 0.45f32, -0.893f32).normalize()
     let view_dir = pe_math.Vec3.new(0.0f32, 0.15f32, 0.988f32).normalize()
     let tangent = pe_math.Vec3.new(0.05f32, -0.995f32, 0.08f32).normalize()
@@ -195,21 +192,18 @@ test "w10_g3: 4-layer DSM Beer-Lambert transmittance and Marschner + Zinke Dual-
     let b_diag = blonde_mid.diag_terms.to_array()
     let d_diag = dark_mid.diag_terms.to_array()
 
-    // Blonde transmits MUCH more TT energy and scatters MUCH more Zinke dual-scattering energy than dark brown!
-    assert b_diag[1u64] > d_diag[1u64] * 4.0f32   // Marschner TT transmission
-    assert b_diag[2u64] > d_diag[2u64] * 3.0f32   // Zinke Dual-Scattering energy
-    assert b_rad[0u64] > d_rad[0u64] * 2.0f32     // Total red radiance higher for blonde
-    assert b_rad[0u64] > b_rad[2u64]              // Warm golden blonde chromaticity (R > B)
-    assert std.f32.abs(b_diag[0u64] - d_diag[0u64]) < 1.0e-5f32 // Uncolored cuticle R reflection identical!
+    assert b_diag[1u64] > d_diag[1u64] * 4.0f32
+    assert b_diag[2u64] > d_diag[2u64] * 3.0f32
+    assert b_rad[0u64] > d_rad[0u64] * 2.0f32
+    assert b_rad[0u64] > b_rad[2u64]
+    assert std.f32.abs(b_diag[0u64] - d_diag[0u64]) < 1.0e-5f32
 
-    // 3. Dye alignment with `hair.blood::hair_takes`
     let sig_dye = hair_pigment_sigma_a(0.0f32, 0.0f32, pe_math.Vec3.new(0.9f32, 0.7f32, 0.3f32), 1.0f32, 1.0f32)
-    let takes_ref = hair_takes(pe_math.Vec3.new(0.9f32, 0.7f32, 0.3f32)).scale(0.012f32)
+    let takes_ref = pe_render.hair_takes(pe_math.Vec3.new(0.9f32, 0.7f32, 0.3f32)).scale(0.012f32)
     assert std.f32.abs(sig_dye.x - takes_ref.x) < 1.0e-4f32
     assert std.f32.abs(sig_dye.y - takes_ref.y) < 1.0e-4f32
     assert std.f32.abs(sig_dye.z - takes_ref.z) < 1.0e-4f32
 
-    // 4. Monotonic transmission ordering across pigment presets: Silver > Blonde > Chestnut > DarkBrown > JetBlack
     let s_silver = hair_eval_marschner_dual_scatter(tangent, view_dir, light_dir, t_mid, tau_mid, 1.70f32, HairMaterialParamsGpu.from_preset(.Silver, light_dir, cam_pos))
     let s_auburn = hair_eval_marschner_dual_scatter(tangent, view_dir, light_dir, t_mid, tau_mid, 1.70f32, HairMaterialParamsGpu.from_preset(.AuburnRed, light_dir, cam_pos))
     let s_chestnut = hair_eval_marschner_dual_scatter(tangent, view_dir, light_dir, t_mid, tau_mid, 1.70f32, HairMaterialParamsGpu.from_preset(.Chestnut, light_dir, cam_pos))
@@ -218,9 +212,8 @@ test "w10_g3: 4-layer DSM Beer-Lambert transmittance and Marschner + Zinke Dual-
     assert b_diag[1u64] > s_chestnut.diag_terms.to_array()[1u64]
     assert s_chestnut.diag_terms.to_array()[1u64] > d_diag[1u64]
     assert d_diag[1u64] > s_black.diag_terms.to_array()[1u64]
-    assert s_auburn.radiance_t_dsm.to_array()[0u64] > s_auburn.radiance_t_dsm.to_array()[2u64] * 2.0f32 // Auburn strongly red-shifted!
+    assert s_auburn.radiance_t_dsm.to_array()[0u64] > s_auburn.radiance_t_dsm.to_array()[2u64] * 2.0f32
 
-    // 5. Orthographic directional sun & perspective spot-light DSM projection matrices map target cleanly to [0, 1] depth
     let bmin = pe_math.Vec3.new(-0.25f32, 1.25f32, -0.25f32)
     let bmax = pe_math.Vec3.new(0.25f32, 1.85f32, 0.25f32)
     let center = bmin.add(bmax).scale(0.5f32)
@@ -238,7 +231,7 @@ test "w10_g3: 4-layer DSM Beer-Lambert transmittance and Marschner + Zinke Dual-
 }
 
 test "w10_g3: HairGroomGpuStage encodes full 100k-strand 4-stage pipeline cleanly with 0 leaked GPU leases" {
-    let k = Keeper.new(512u32, 512u32, 512u64 << 20u64)
+    let k = pe_render.Keeper.new(512u32, 512u32, 512u64 << 20u64)
     assert k.dev.leases.live_count() == 0u64
 
     let asset = HairGroomBuilder.build_scalp_groom(HairGroomGenConfig.default_100k())
@@ -250,9 +243,8 @@ test "w10_g3: HairGroomGpuStage encodes full 100k-strand 4-stage pipeline cleanl
     assert st0.total_cvs == 800_000u32
     assert st0.total_segments == 700_000u32
     assert st0.dsm_width == 512u32 && st0.dsm_height == 512u32
-    assert st0.total_gpu_bytes > (60u64 << 20u64) // ~87 MB total for 100k strands + 512^2 4-layer DSM + shaded output
+    assert st0.total_gpu_bytes > (60u64 << 20u64)
 
-    // Encode full 4-stage GPU frame: XPBD -> 100k Interp -> 4-Layer DSM -> Marschner+Zinke Dual-Scattering
     let enc = pe_gpu_abi.CommandEncoder.new()
     stage.encode_full_frame(mut enc)
     let fence = k.submit(enc)?
@@ -264,10 +256,58 @@ test "w10_g3: HairGroomGpuStage encodes full 100k-strand 4-stage pipeline cleanl
     assert st1.dsm_dispatches == 1u64
     assert st1.resolve_dispatches == 1u64
 
-    // Full teardown releases EVERY buffer, bind group, compute pipeline, and shader module -> 0 leaked leases!
     stage.give_back(mut k)
     let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
     assert k.dev.complete_fence(f_done)
     assert k.dev.leases.live_count() == 0u64
     assert k.dev.leases.retired_count() == 0u64
+}
+
+test "Wave B3-HAIR: HairRenderPlugin O(1) dormancy, RenderPlugin lifecycle, resize, toggle-off, and idempotent 0-leak retire" {
+    let plugin = HairRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(plugin).as_str() == "hair"
+    assert !pe_plugin.RenderPlugin.draws_overlay(plugin)
+    let stages = pe_plugin.RenderPlugin.stages(plugin)
+    assert stages.len() == 2u64 && stages[0u64] == .PreCompute && stages[1u64] == .Opaque
+
+    let k = pe_render.Keeper.new(128u32, 64u32, 256u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+
+    // 1. Dormant create + prepare + encode: 0 GPU allocations, 0 heap allocations!
+    let state = pe_plugin.RenderPlugin.create(plugin, mut k.dev)?
+    assert state.is_dormant() && !state.has_gpu()
+    let frame = pe_plugin.FrameView.default()
+    pe_plugin.RenderPlugin.prepare(plugin, mut state, mut k.dev, HairFrameInput { enabled: false }, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .PreCompute, mut enc0, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 128u32, height: 64u32, origin: pe_math.Vec3.zero(),
+    })?
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .Opaque, mut enc0, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 128u32, height: 64u32, origin: pe_math.Vec3.zero(),
+    })?
+    assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 0u32
+    assert k.dev.leases.live_count() == 0u64
+
+    // 2. Enable via `RenderPlugin.prepare` -> executes `.PreCompute` (XPBD+DSM) + `.Opaque` (Marschner resolve)
+    pe_plugin.RenderPlugin.prepare(plugin, mut state, mut k.dev, HairFrameInput { enabled: true, dsm_res: 128u32 }, frame)?
+    assert state.active && state.has_gpu() && k.dev.leases.live_count() > 0u64
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 128u32, height: 64u32, origin: pe_math.Vec3.zero(),
+    }
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .PreCompute, mut enc1, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(plugin, mut state, .Opaque, mut enc1, pass_ctx)?
+    assert enc1.stream.compute_dispatches == 6u32
+    let f1 = k.submit(enc1)?
+    assert k.dev.complete_fence(f1)
+    assert state.uses_hair_groom()
+
+    // 3. Resize is leak-free; toggle-off via `prepare(enabled: false)` retires ALL GPU leases!
+    pe_plugin.RenderPlugin.resize(plugin, mut state, mut k.dev, 256u32, 128u32)?
+    pe_plugin.RenderPlugin.prepare(plugin, mut state, mut k.dev, HairFrameInput { enabled: false }, frame)?
+    assert state.is_dormant() && !state.has_gpu()
+    state.retire(mut k.dev) // idempotent!
+    let f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f2)
+    assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
 }

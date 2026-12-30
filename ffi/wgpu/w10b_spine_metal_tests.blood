@@ -376,9 +376,19 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
             lighting: pe_ray_tracing.RayTracingLightingExt.dormant()
         }
 
-        // Frame 1: Cold execution of ALL Wave W10 stages + external `VendorUpscalerProvider` + `RayTracingLightingExt` across all 10 SpineSlots on real Metal!
+        let hair = pe_hair.HairRenderState.dormant()
+        assert hair.is_dormant()
+
+        // Frame 1: Cold execution of ALL Wave W10 stages + external `VendorUpscalerProvider` + `RayTracingLightingExt` + `HairRenderState` across all 10 SpineSlots on real Metal!
         up_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
-        let f1 = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut up_ext) {
+        assert hair.prepare_from_painter(mut k.dev, painter, pic).is_ok()
+        let f1 = match painter.next_with_stages_and_extensions(
+            mut k, pic, pe_render.Onset { cut: true, jitter: true },
+            { st: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                hair.encode_stage(st, ctx_s, mut enc, mut dev)
+            },
+            mut up_ext,
+        ) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f1: ${why}", why, ""); return }
         }
@@ -387,7 +397,7 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
         assert painter.has_w10_resources()
         assert painter.uses_ext_accel() && up_ext.lighting.uses_hwrt_tlas()
         assert painter.uses_vis_binned()
-        assert painter.uses_hair_groom()
+        assert hair.uses_hair_groom() && painter.spine_slot_executed(.Hair)
         assert painter.uses_ext_reflections_translucency() && up_ext.lighting.uses_rt_translucency()
         assert painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt()
         assert painter.uses_hdr10_display()
@@ -399,18 +409,27 @@ test "W10B-SPINE-METAL-2: LiveFrameSpine activates all 7 W10 stages on real Meta
         // Frame 2: Switch ReSTIR GI -> ReSTIR PT and run steady-state frame on Metal!
         up_ext.lighting.set_restir_pt_mode(mut k.dev, true)
         up_ext.lighting.prepare_from_painter(mut k.dev, mut painter, pic)?
-        let f2 = match painter.next_with_extensions(mut k, pic, pe_render.Onset { cut: false, jitter: true }, mut up_ext) {
+        assert hair.prepare_from_painter(mut k.dev, painter, pic).is_ok()
+        let f2 = match painter.next_with_stages_and_extensions(
+            mut k, pic, pe_render.Onset { cut: false, jitter: true },
+            { st: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                hair.encode_stage(st, ctx_s, mut enc, mut dev)
+            },
+            mut up_ext,
+        ) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f2: ${why}", why, ""); return }
         }
         send(ctx, mut k.dev)
         assert k.dev.complete_fence(f2)
         assert painter.uses_ext_lighting() && up_ext.lighting.uses_restir_gi_pt()
+        assert hair.uses_hair_groom()
 
-        // Frame 3: Dynamically toggle ALL W10 stages OFF + retire upscaler & ray-tracing and verify immediate GPU release!
+        // Frame 3: Dynamically toggle ALL W10 stages OFF + retire upscaler, ray-tracing & hair and verify immediate GPU release!
         pe_plugin.RenderExtensions.retire(mut up_ext, mut k.dev)
+        hair.retire(mut k.dev)
         painter.set_render_toggles(mut k, pe_render.RenderToggles.default())?
-        assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.lighting.has_any_gpu()
+        assert !painter.has_w10_resources() && !up_ext.upscaler.has_gpu_resources() && !up_ext.lighting.has_any_gpu() && !hair.has_gpu()
         let f3 = match painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false }) {
             .Ok(f) => f
             .Err(why) => { std.test.assert_eq("draw w10 f3: ${why}", why, ""); return }

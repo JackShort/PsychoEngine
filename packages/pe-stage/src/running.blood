@@ -42,27 +42,6 @@ pub struct SceneOptions {
     pub effects: bool = true
     /// Asks for the pixels of every picture, as `pe_render.PICTURE_READBACK`
     pub read: bool = false
-    /// Optional raw `HGRM` binary hair groom blobs keyed by asset ID, digest, entity ID, or `"*"`.
-    /// Decoded directly via `pe_render.HairGroomAsset.from_hgrm_bytes` during scene opening (0 cost when empty).
-    pub hair_assets: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
-}
-
-/// Authored hair groom binding discovered from scene/actor/model metadata and installed
-/// onto `Painter.install_hair_groom` (replacing the synthetic scalp fallback).
-pub struct StageHairGroomBinding {
-    pub entity_id: str
-    pub asset_id: str = ""
-    pub head_joint_idx: u64 = 0u64
-    pub scalp_radius_m: f32 = 0.095f32
-    pub head_offset: pe_math.Vec3 = pe_math.Vec3.zero()
-    pub fallback_world: pe_math.Mat4 = pe_math.Mat4.identity()
-    pub guide_count: u32 = 256u32
-    pub strand_count: u32 = 4096u32
-    pub cvs_per_strand: u32 = 8u32
-    pub dsm_res: u32 = 256u32
-    pub installed: bool = false
-    pub from_hgrm: bool = false
-    pub skeleton_updates: u64 = 0u64
 }
 
 /// Authored Nanite 2.0 micro-displacement specification discovered from scene materials,
@@ -83,7 +62,6 @@ pub struct RunningScene {
     pub motion: StageMotion = StageMotion {}
     pub lead: StageLead = StageLead {}
     pub directives: pe_render.SceneDirectives = pe_render.SceneDirectives {}
-    pub hair_groom: Option<StageHairGroomBinding> = .None
     pub micro_disp: Option<StageMicroDispSpec> = .None
     decals: pe_render.DecalSites
     /// Hand placements for only the next tracked picture. Neither a
@@ -695,7 +673,6 @@ priv fn RunningScene.sample_presented<H: StageSurfaceHost>(
     if s.painter.extras.lamps.sources is .Some(lamps) {
         for i in 0u64..std.num.min(s.picture.lamps.len(), lamps.current.len()) { s.picture.lamps[i].light = lamps.current[i] }
     }
-    s.update_authored_hair_groom(mut k, a)
     s.motion.begin = .None
     .Ok(())
 }
@@ -902,55 +879,6 @@ pub fn RunningScene.set_upscaler_adapter_info(
     s.painter.set_upscaler_policy(pol, .Some(profile))
 }
 
-/// Whether an authored scene/actor hair groom was discovered and installed via `Painter.install_hair_groom`.
-pub fn RunningScene.has_authored_hair_groom(s: RunningScene) -> bool {
-    match s.hair_groom {
-        .Some(hg) => hg.installed
-        .None => false
-    }
-}
-
-/// Whether the active `HairGroomGpuStage` was decoded directly from an imported `HGRM` binary groom.
-pub fn RunningScene.hair_groom_is_hgrm(s: RunningScene) -> bool {
-    match s.hair_groom {
-        .Some(hg) => hg.installed && hg.from_hgrm
-        .None => false
-    }
-}
-
-/// Installs or hot-swaps a cooked `HGRM` v1 binary hair groom directly onto `Painter`'s `HairGroomGpuStage`
-/// (replacing any synthetic dome fallback with exact imported `.abc`/`.usda` strands).
-pub fn RunningScene.install_hair_groom_hgrm(
-    mut s: RunningScene,
-    mut k: pe_render.Keeper,
-    hgrm_bytes: [u8],
-    entity_id: str = "",
-    dsm_res: u32 = 256u32,
-    head_joint_idx: u64 = 0u64,
-) -> Result<(), str> {
-    let decoded = pe_render.HairGroomAsset.from_hgrm_bytes(hgrm_bytes) catch {
-        e => return .Err("invalid HGRM hair groom asset: ${e.reason}")
-    }
-    let guide_count = decoded.guide_count
-    let strand_count = decoded.strand_count
-    let cvs_per_strand = decoded.cvs_per_strand
-    s.painter.extras.toggles.hair_groom = true
-    s.painter.install_hair_groom(mut k, decoded, dsm_res) catch {
-        _ => return .Err("failed to install HGRM hair groom")
-    }
-    s.hair_groom = .Some(StageHairGroomBinding {
-        entity_id: entity_id.clone()
-        head_joint_idx
-        guide_count
-        strand_count
-        cvs_per_strand
-        dsm_res
-        installed: true
-        from_hgrm: true
-    })
-    .Ok(())
-}
-
 /// Sets or updates generic morph-target weights & named expressions for `entity_id`
 /// forwarded into core GPU morph targets (`world.Poses`). Zero overhead when unused.
 pub fn RunningScene.set_entity_morph_weights(
@@ -1033,67 +961,11 @@ pub fn RunningScene.material_param_updates(s: view RunningScene) -> u64 {
     s.motion.material_override_updates
 }
 
-/// Number of live skeleton-driven hair groom updates dispatched via `Painter.update_hair_from_skeleton`.
-pub fn RunningScene.hair_skeleton_updates(s: RunningScene) -> u64 {
-    match s.hair_groom {
-        .Some(hg) => hg.skeleton_updates
-        .None => 0u64
-    }
-}
-
 /// Whether authored material micro-displacement (`scale_m > 0`) was bridged onto `Painter`'s `ModelVisibility`.
 pub fn RunningScene.has_authored_micro_disp(s: RunningScene) -> bool {
     match s.micro_disp {
         .Some(md) => md.scale_m > 0.0f32
         .None => false
-    }
-}
-
-/// Drives the installed authored hair groom directly from the live actor's world transform and skeleton joints.
-priv fn RunningScene.update_authored_hair_groom(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade) {
-    if std.mem.replace(mut s.hair_groom, Option<StageHairGroomBinding>.None) is .Some(hg_in) {
-        let hg = move hg_in
-        if hg.installed {
-            let actor_world = hg.fallback_world
-            if a.poses.get_view(hg.entity_id) is .Some(pose) {
-                let tr = pose.at.translation
-                let rot = pose.at.rotation
-                let sc = pose.at.scale
-                let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
-                actor_world = pe_math.Mat4.from_scale_rotation_translation(
-                    pe_math.Vec3.from_array(sc),
-                    q,
-                    pe_math.Vec3.from_array(tr),
-                )
-            }
-            let head_shift = pe_math.Mat4.from_translation(hg.head_offset)
-            let eff_world = actor_world.mul_mat4(head_shift)
-            let skel_mats = Vec.new<pe_math.Mat4>()
-            if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
-                let jrows: view Vec<pe_render.JointRow> = s.painter.scene[0u64].living[0u64].posed.joints
-                let n = std.num.min(jrows.len(), 256u64)
-                skel_mats.reserve(n)
-                for ji in 0u64..n {
-                    skel_mats.push(pe_math.Mat4.from_cols_array(jrows[ji].current))
-                }
-            }
-            let wind_world = pe_math.Vec3.new(s.picture.now.weather.x, 0.0f32, 0.0f32)
-            let dt_sec = 1.0f32 / world.HZ.to_f32()
-            let sim_time = s.picture.lens.seconds
-            if (try s.painter.update_hair_from_skeleton(
-                mut k,
-                skel_mats.view_of(),
-                hg.head_joint_idx,
-                eff_world,
-                hg.scalp_radius_m,
-                wind_world,
-                dt_sec,
-                sim_time,
-            )) is .Ok(updated) {
-                if updated { hg.skeleton_updates += 1u64 }
-            }
-        }
-        s.hair_groom = .Some(move hg)
     }
 }
 

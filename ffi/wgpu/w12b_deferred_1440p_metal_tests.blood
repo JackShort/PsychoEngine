@@ -564,7 +564,7 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_base")
         }
 
-        // --- 2B. HairGroomGpuStage.encode_strand_draw on `.Hair` slot -> real pixel delta! ---
+        // --- 2B. `pe_hair.HairRenderState` on `.PreCompute` + `.Opaque`/`.Hair` slot -> real pixel delta! ---
         {
             WgpuRaw.clear_resources(ctx)
             let p = w12b_e2e_scene()?
@@ -575,25 +575,31 @@ test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred Vis
             tog.hair_groom = true
             let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
             w12b_send_checked(ctx, mut k.dev, "e2e_hair_open")
-            let gcfg = pe_render.HairGroomGenConfig {
+            let gcfg = pe_hair.HairGroomGenConfig {
                 guide_count: 64u32, strand_count: 2048u32, cvs_per_strand: 8u32
                 scalp_radius_m: 1.2f32, strand_length_m: 2.2f32
                 root_width_m: 0.04f32, tip_width_m: 0.015f32
                 head_center_x: 0.0f32, head_center_y: 4.5f32, head_center_z: 10.0f32
-                ..pe_render.HairGroomGenConfig.default_100k()
+                ..pe_hair.HairGroomGenConfig.default_100k()
             }
-            let asset = pe_render.HairGroomBuilder.build_scalp_groom(gcfg)
-            t.install_hair_groom(mut k, asset, 128u32)?
-            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            let asset = pe_hair.HairGroomBuilder.build_scalp_groom(gcfg)
+            let hair = pe_hair.HairRenderState.dormant()
+            hair.install_asset(mut k.dev, asset, 128u32, .Some(t.plugin_frame_layout()))?
+            assert hair.prepare_from_painter(mut k.dev, t, p).is_ok()
+            let _ = t.draw_with_stages(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true },
+                { st: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                    hair.encode_stage(st, ctx_s, mut enc, mut dev)
+                })?
             w12b_send_checked(ctx, mut k.dev, "e2e_hair_draw")
             let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
             k.sent(1u64); k.finished(1u64)
             let hair_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
-            assert t.uses_hair_groom()
+            assert hair.uses_hair_groom()
             assert t.spine_slot_executed(.Hair)
             let diff = w12b_pixel_diff(base_px.view_of(), hair_px.view_of())
             w12b_append_report("E2E_HAIR_RASTER | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} max_abs=${diff.max_abs_rgb}")
             assert diff.changed_px > 50u64
+            hair.retire(mut k.dev)
             w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_hair")
         }
 

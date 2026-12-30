@@ -103,6 +103,10 @@ struct DesktopEffects {
     // #if pe-ray-tracing
     ray_tracing: pe_ray_tracing.RayTracingLightingExt = pe_ray_tracing.RayTracingLightingExt.dormant()
     // #endif pe-ray-tracing
+    // #if pe-hair
+    hair: pe_hair.HairRenderState = pe_hair.HairRenderState.dormant()
+    hair_bridge: pe_hair.HairStageBridge = pe_hair.HairStageBridge.new()
+    // #endif pe-hair
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -225,6 +229,10 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #if pe-ray-tracing
     pe_plugin.LightingExtension.retire(mut e.ray_tracing, mut d)
     // #endif pe-ray-tracing
+    // #if pe-hair
+    e.hair.retire(mut d)
+    e.hair_bridge.clear()
+    // #endif pe-hair
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -414,6 +422,12 @@ fn DesktopEffects.prepare(
     }
     if pr_toggles.fft_bloom || pr_toggles.sss_profiles { e.active = true }
     // #endif pe-photoreal
+    // #if pe-hair
+    if painter.render_toggles().hair_groom || e.hair.has_gpu() {
+        e.hair.prepare_from_painter(mut k.dev, painter, picture)?
+        if e.hair.active { e.active = true }
+    }
+    // #endif pe-hair
     .Ok(())
 }
 
@@ -447,6 +461,9 @@ fn DesktopEffects.encode(
     // #if pe-photoreal
     e.photoreal.encode_stage(stage, ctx, mut enc, mut d)
     // #endif pe-photoreal
+    // #if pe-hair
+    e.hair.encode_stage(stage, ctx, mut enc, mut d)
+    // #endif pe-hair
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
@@ -477,6 +494,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-photoreal
     if e.photoreal.active { e.photoreal.check()? }
     // #endif pe-photoreal
+    // #if pe-hair
+    if e.hair.active { e.hair.check()? }
+    // #endif pe-hair
     .Ok(())
 }
 
@@ -585,6 +605,11 @@ fn DesktopEffects.draw_stage(
     let sky_sec = stage.resolved_sky_seconds(alpha)
     e.resolve_sky_for_stage(mut stage, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
     // #endif pe-atmosphere
+    // #if pe-hair
+    if !e.hair_bridge.is_empty() {
+        let _ = e.hair_bridge.update_from_stage(mut e.hair, mut k.dev, stage, a)
+    }
+    // #endif pe-hair
     e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
     // #if pe-atmosphere
     stage.painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())

@@ -1,0 +1,408 @@
+/// `plugins/hair` Engine-Owned `pe_plugin.RenderPlugin` Seam Provider:
+///   - `HairRenderPlugin` (`pe_plugin.RenderPlugin<HairFrameInput, HairRenderState>`)
+///   - `HairRenderState`  (live GPU 100k+ strand groom state, strictly O(1) dormant, 0-leak `retire`)
+///
+/// Stage execution order matching core `Painter`:
+///   - `.PreCompute`: XPBD guide simulation + 100k+ strand interpolation + 4-layer Deep Shadow Map
+///     (`hair_dsm_clear` -> `hair_dsm_front_depth` -> `hair_dsm_raster`).
+///   - `.Opaque`: Marschner (R, TT, TRT) + Zinke Dual-Scattering resolve (`hair_dsm_resolve_marschner`)
+///     + camera-facing strand ribbon rasterization (`hair_groom_strand_draw`) into `ctx.color_view`
+///     and `ctx.motion_view` with Reverse-Z `CMP_GREATER_EQUAL` depth test/write on `ctx.depth_view`.
+///
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations when disabled), idempotent
+/// zero-leak `retire(mut dev)` on toggle-off, resize, and teardown; 100% pure Venom (`caps: []`,
+/// zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_hair
+
+// ---------------------------------------------------------------------------
+// 1. Frame Input & Live Render State
+// ---------------------------------------------------------------------------
+
+/// Per-frame camera, lighting, and target metadata handed to `HairRenderPlugin.prepare`.
+pub struct HairFrameInput {
+    pub enabled: bool = false
+    pub sun_dir: pe_math.Vec3 = pe_math.Vec3.new(0.30f32, 0.72f32, 0.62f32)
+    pub camera_eye: pe_math.Vec3 = pe_math.Vec3.new(0.0f32, 1.65f32, 1.25f32)
+    pub target_pos: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub dsm_res: u32 = 256u32
+    pub eumelanin: f32 = 0.35f32
+    pub pheomelanin: f32 = 0.25f32
+    pub frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None
+    pub frame_group: Option<pe_gpu_abi.BindGroup> = .None
+    pub motion_view_id: u32 = 0u32
+}
+
+/// Live device-owned GPU hair groom state mounted in desktop players, Metal verification suites,
+/// and `HairRenderPlugin`. Allocates ZERO GPU buffers or pipelines until enabled or installed.
+pub struct HairRenderState {
+    pub stage: Option<HairGroomGpuStage> = .None
+    pub dsm_res: u32 = 256u32
+    pub eumelanin: f32 = 0.35f32
+    pub pheomelanin: f32 = 0.25f32
+    pub active: bool = false
+    pub sim_params_staged: bool = false
+    pub last_sim_used: bool = false
+    pub last_resolve_used: bool = false
+    pub frame_group_override: Option<pe_gpu_abi.BindGroup> = .None
+    pub motion_view_id_override: u32 = 0u32
+    pub fault: Option<str> = .None
+}
+
+pub fn HairRenderState.dormant() -> HairRenderState {
+    HairRenderState {}
+}
+
+@inline
+pub fn HairRenderState.has_gpu(s: view HairRenderState) -> bool {
+    !(s.stage is .None)
+}
+
+@inline
+pub fn HairRenderState.is_dormant(s: view HairRenderState) -> bool {
+    !s.active && s.stage is .None
+}
+
+@inline
+pub fn HairRenderState.uses_hair_groom(s: view HairRenderState) -> bool {
+    s.last_sim_used && s.last_resolve_used
+}
+
+pub fn HairRenderState.stats(s: view HairRenderState) -> HairGroomGpuStats {
+    match s.stage {
+        .Some(st) => st.stats()
+        .None => HairGroomGpuStats {}
+    }
+}
+
+pub fn HairRenderState.strand_draws(s: view HairRenderState) -> u64 {
+    match s.stage {
+        .Some(st) => st.strand_draws
+        .None => 0u64
+    }
+}
+
+pub fn HairRenderState.check(s: view HairRenderState) -> Result<(), str> {
+    if s.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Idempotently releases all GPU buffers, bind groups, pipelines, and shader modules with 0 leaks.
+pub fn HairRenderState.retire(mut s: HairRenderState, mut dev: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut s.stage, Option<HairGroomGpuStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.retire(mut dev)
+    }
+    s.active = false
+    s.sim_params_staged = false
+    s.last_sim_used = false
+    s.last_resolve_used = false
+    s.frame_group_override = .None
+    s.motion_view_id_override = 0u32
+    s.fault = .None
+}
+
+pub fn HairRenderState.give_back(mut s: HairRenderState, mut k: pe_render.Keeper) {
+    s.retire(mut k.dev)
+}
+
+/// Installs or hot-swaps a `HairGroomAsset` directly onto `HairRenderState` (retiring any prior
+/// stage cleanly with 0 GPU leaks).
+pub fn HairRenderState.install_asset(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    asset: view HairGroomAsset,
+    dsm_res: u32 = 256u32,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None,
+) fails { pe_gpu_abi.AbiError } {
+    s.retire(mut dev)
+    s.dsm_res = std.num.clamp(dsm_res, 32u32, 2048u32)
+    s.stage = .Some(HairGroomGpuStage.create_on_device(mut dev, asset, s.dsm_res, frame_layout)?)
+    s.active = true
+}
+
+/// Decodes a cooked `HGRM` v1 binary groom and installs it cleanly onto `HairRenderState` (0 leaks).
+pub fn HairRenderState.install_hgrm(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    hgrm_bytes: [u8],
+    dsm_res: u32 = 256u32,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None,
+) -> Result<HairGroomGpuStats, str> {
+    let decoded = HairGroomAsset.from_hgrm_bytes(hgrm_bytes) catch {
+        e => return .Err("invalid HGRM hair groom asset: ${e.reason}")
+    }
+    s.install_asset(mut dev, decoded, dsm_res, frame_layout) catch {
+        err => return .Err("failed to install HGRM hair groom: ${err}")
+    }
+    .Ok(s.stats())
+}
+
+/// Drives the active `HairGroomGpuStage` head transform & anatomical scalp/neck/shoulder capsules
+/// directly from an animated skeleton joint matrix (`actor_world * skeleton_joints[head_joint_idx]`).
+pub fn HairRenderState.update_from_skeleton(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    skeleton_joints: [pe_math.Mat4],
+    head_joint_idx: u64,
+    actor_world: pe_math.Mat4,
+    scalp_radius_m: f32,
+    wind_world: pe_math.Vec3,
+    dt_sec: f32,
+    sim_time_sec: f32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if std.mem.replace(mut s.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+        let hg = move hg_in
+        let res = try hg.update_from_skeleton_on_device(
+            mut dev, skeleton_joints, head_joint_idx, actor_world, scalp_radius_m, wind_world, dt_sec, sim_time_sec,
+        )
+        s.stage = .Some(move hg)
+        if res is .Err(err) { fail err }
+        s.sim_params_staged = true
+        return true
+    }
+    false
+}
+
+priv fn HairRenderState.prepare_core(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    target_pos: pe_math.Vec3,
+    sun_raw: pe_math.Vec3,
+    camera_eye: pe_math.Vec3,
+    dsm_res: u32,
+    eumelanin: f32,
+    pheomelanin: f32,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout>,
+) fails { pe_gpu_abi.AbiError } {
+    s.fault = .None
+    s.last_sim_used = false
+    s.last_resolve_used = false
+    let dsm_side = std.num.clamp(dsm_res, 32u32, 2048u32)
+    s.dsm_res = dsm_side
+    if s.stage is .None {
+        let base_cfg = HairGroomGenConfig.default_100k()
+        let cfg = HairGroomGenConfig {
+            guide_count: 64u32
+            strand_count: 2048u32
+            cvs_per_strand: 8u32
+            scalp_radius_m: 0.35f32
+            strand_length_m: 0.65f32
+            root_width_m: 0.008f32
+            tip_width_m: 0.002f32
+            head_center_x: target_pos.x
+            head_center_y: target_pos.y + 0.45f32
+            head_center_z: target_pos.z
+            ..base_cfg
+        }
+        let asset = HairGroomBuilder.build_scalp_groom(cfg)
+        s.stage = .Some(HairGroomGpuStage.create_on_device(mut dev, asset, dsm_side, frame_layout)?)
+    }
+    if std.mem.replace(mut s.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+        let hg = move hg_in
+        let sun_dir = if sun_raw.length_squared() > 1.0e-6f32 {
+            sun_raw.normalize()
+        } else {
+            pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize()
+        }
+        let res: Result<(), pe_gpu_abi.AbiError> = try {
+            if !s.sim_params_staged {
+                let sim = HairSimParamsGpu.default_for(hg.guide_count, hg.cvs_per_strand, hg.strand_count, hg.collider_count)
+                hg.update_sim_params_on_device(mut dev, sim)?
+            }
+            let (light_vp, depth_range_m, texel_world_m) = hair_dsm_ortho_light_matrix(
+                hg.bounds_min, hg.bounds_max, sun_dir, hg.dsm_width,
+            )
+            let dsm = HairDsmParamsGpu {
+                light_view_proj: pe_render.Mat4Gpu.from_mat4(light_vp)
+                dsm_dims: std.simd.u32x4.from_array([hg.dsm_width, hg.dsm_height, hg.strand_count, hg.total_cvs])
+                dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
+            }
+            hg.update_dsm_params_on_device(mut dev, dsm)?
+            let mat = HairMaterialParamsGpu.from_melanin(eumelanin, pheomelanin, sun_dir, camera_eye)
+            hg.update_material_params_on_device(mut dev, mat)?
+        }
+        s.stage = .Some(move hg)
+        if res is .Err(err) { fail err }
+    }
+    s.active = true
+}
+
+/// Prepares `HairRenderState` directly from a live `Painter` and `Picture`.
+/// Strictly O(1) dormant (`0` GPU allocations, `0` heap allocations) when `toggles.hair_groom == false`.
+pub fn HairRenderState.prepare_from_painter(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    painter: view pe_render.Painter,
+    picture: view pe_render.Picture,
+) -> Result<(), str> {
+    if !painter.render_toggles().hair_groom {
+        if s.has_gpu() { s.retire(mut dev) }
+        s.active = false
+        s.last_sim_used = false
+        s.last_resolve_used = false
+        return .Ok(())
+    }
+    s.prepare_core(
+        mut dev,
+        picture.lens.target,
+        picture.sky.sun.truncate(),
+        picture.lens.eye,
+        s.dsm_res,
+        s.eumelanin,
+        s.pheomelanin,
+        .Some(painter.plugin_frame_layout()),
+    ) catch {
+        err => {
+            let msg = "hair groom prepare: ${err}"
+            s.fault = .Some(msg.clone())
+            return .Err(msg)
+        }
+    }
+    .Ok(())
+}
+
+/// Synchronizes `HairRenderState` with `RenderToggles` (immediately retiring GPU buffers on toggle-off).
+pub fn HairRenderState.sync_render_toggles(
+    mut s: HairRenderState,
+    mut dev: pe_gpu_abi.GpuDevice,
+    toggles: pe_render.RenderToggles,
+) {
+    if !toggles.hair_groom && s.has_gpu() {
+        s.retire(mut dev)
+    }
+}
+
+/// Live `Painter` render-stage hook invoked inside `Painter.draw_with_stages*`:
+/// - `.PreCompute`: XPBD guide sim + 100k+ strand interp + 4-layer DSM baking.
+/// - `.Opaque`: Marschner + Zinke Dual-Scattering resolve + camera-facing Reverse-Z strand ribbon raster.
+pub fn HairRenderState.encode_stage(
+    mut s: HairRenderState,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut _dev: pe_gpu_abi.GpuDevice,
+) {
+    if !s.active || s.fault is .Some(_) || ctx.path_shown { return }
+    if stage == .PreCompute {
+        if std.mem.replace(mut s.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+            let hg = move hg_in
+            hg.encode_sim_passes(mut enc)
+            hg.encode_dsm_passes(mut enc)
+            s.stage = .Some(move hg)
+            s.sim_params_staged = false
+            s.last_sim_used = true
+        }
+        return
+    }
+    if stage == .Opaque {
+        if std.mem.replace(mut s.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+            let hg = move hg_in
+            hg.encode_resolve_pass(mut enc)
+            if ctx.color_view.id != 0u32 && ctx.motion_view.id != 0u32 && ctx.depth_view.id != 0u32 {
+                hg.encode_strand_draw(mut enc, ctx.frame_group, ctx.color_view, ctx.motion_view, ctx.depth_view)
+            }
+            s.stage = .Some(move hg)
+            s.last_resolve_used = true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Engine-Owned `pe_plugin.RenderPlugin` Implementation (`HairRenderPlugin`)
+// ---------------------------------------------------------------------------
+
+/// Engine-owned `pe_plugin.RenderPlugin` contract implementation for `plugins/hair`.
+/// Registers `.PreCompute` (XPBD + 100k strand interp + 4-layer DSM) and `.Opaque`
+/// (Marschner + Zinke Dual-Scattering resolve + Reverse-Z camera-facing strand ribbon draw).
+@derive(Copy, Eq, Show)
+pub struct HairRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<HairFrameInput, HairRenderState> for HairRenderPlugin {
+    fn id(_p: HairRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("hair")
+    }
+
+    fn stages(_p: HairRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        [.PreCompute, .Opaque]
+    }
+
+    fn draws_overlay(_p: HairRenderPlugin) -> bool {
+        false
+    }
+
+    fn create(_p: HairRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> HairRenderState fails { pe_plugin.PluginError } {
+        HairRenderState.dormant()
+    }
+
+    fn prepare(
+        _p: HairRenderPlugin,
+        mut inst: HairRenderState,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: HairFrameInput,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        if !sim.enabled {
+            if inst.has_gpu() { inst.retire(mut device) }
+            inst.active = false
+            inst.last_sim_used = false
+            inst.last_resolve_used = false
+            return
+        }
+        let sun = if sim.sun_dir.length_squared() > 1.0e-6f32 { sim.sun_dir } else { frame.sun_dir }
+        let eye = if sim.camera_eye.length_squared() > 1.0e-6f32 { sim.camera_eye } else { frame.eye }
+        inst.frame_group_override = sim.frame_group
+        inst.motion_view_id_override = sim.motion_view_id
+        inst.prepare_core(
+            mut device, sim.target_pos, sun, eye,
+            sim.dsm_res, sim.eumelanin, sim.pheomelanin, sim.frame_layout,
+        ) catch {
+            err => fail pe_plugin.PluginError.GpuFailed { inner: err }
+        }
+    }
+
+    fn encode(
+        _p: HairRenderPlugin,
+        mut inst: HairRenderState,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if !inst.active { return }
+        if stage == .PreCompute {
+            if std.mem.replace(mut inst.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+                let hg = move hg_in
+                hg.encode_sim_passes(mut enc)
+                hg.encode_dsm_passes(mut enc)
+                inst.stage = .Some(move hg)
+                inst.sim_params_staged = false
+                inst.last_sim_used = true
+            }
+            return
+        }
+        if stage == .Opaque {
+            if std.mem.replace(mut inst.stage, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+                let hg = move hg_in
+                hg.encode_resolve_pass(mut enc)
+                if inst.frame_group_override is .Some(fbg)
+                    && ctx.color_view_id != 0u32
+                    && inst.motion_view_id_override != 0u32
+                    && ctx.depth_view_id != 0u32
+                {
+                    hg.encode_strand_draw_ids(
+                        mut enc, fbg, ctx.color_view_id, inst.motion_view_id_override, ctx.depth_view_id,
+                    )
+                }
+                inst.stage = .Some(move hg)
+                inst.last_resolve_used = true
+            }
+        }
+    }
+
+    fn resize(
+        _p: HairRenderPlugin,
+        mut _inst: HairRenderState,
+        mut _device: pe_gpu_abi.GpuDevice,
+        _width: u32,
+        _height: u32,
+    ) fails { pe_plugin.PluginError } {}
+}

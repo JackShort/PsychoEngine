@@ -759,6 +759,8 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     t.last_ext_lighting_views = [0u32; 3]
     let prepare_ns = world.profile_clock_ns()
     t.extras.last_stage_mask = 0u32
+    t.extras.last_opaque_plugin_dispatches = 0u32
+    t.extras.last_opaque_plugin_draws = 0u32
     t.extras.last_passes.clear()
     t.journal.order.clear()
     let q = p.resolved_shading(t.smooth, t.drawn[1u64].to_f32())
@@ -1067,11 +1069,18 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         ]
     }
 
-    // Stage 0 / SpineSlot.PreCompute: plugin compute + W10-G3 Hair XPBD/DSM + nanite tessellation
+    // Stage 0 / SpineSlot.PreCompute: plugin compute (e.g. `pe-hair` XPBD/DSM, `pe-photoreal` RVT) + nanite tessellation
+    let before_pre_leases = k.dev.leases.live_count().to_i64()
+    let before_pre_disp = e.stream.compute_dispatches
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
     on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !secondary && !how.unseen && !p.tiles_only {
-        t.record_w10_hair_precompute(mut k, mut e, p)?
+        let pre_disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_pre_disp)
+        if toggles.hair_groom && pre_disp > 0u32 {
+            t.extras.spine.record_executed(.PreCompute, "hair_groom_sim_dsm", "plugin", "hair_groom", true, k.dev.leases.live_count().to_i64() - before_pre_leases, pre_disp, 0u32)
+        } else {
+            t.extras.spine.record_skipped(.PreCompute, "hair_groom_sim_dsm", if toggles.hair_groom { "no_provider" } else { "toggle_off" }, "toggle", "hair_groom", toggles.hair_groom)
+        }
         t.record_w13_nanite_tessellation(mut k, mut e, p)?
     }
     // Stage 1: VertexDeform (cloth/hair/deformer compute plugins — writes SKIN_REPLACED banks once per picture)
@@ -1227,9 +1236,15 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     } else if !secondary {
         t.extras.spine.record_skipped(.Reflections, "glossy_reflections", if !toggles.traces { "toggle_off" } else { "inactive" }, "default", "traces", toggles.traces)
     }
-    // SpineSlot.Hair: W10-G3 Marschner + Zinke Dual-Scattering Hair Resolve
+    // SpineSlot.Hair: External `pe-hair` RenderPlugin stage telemetry (drawn during `.Opaque` onto color/motion/depth)
     if !secondary && !ids {
-        t.record_w10_hair_resolve(mut k, mut e, p)?
+        let hair_disp = t.extras.last_opaque_plugin_dispatches
+        let hair_draws = t.extras.last_opaque_plugin_draws
+        if toggles.hair_groom && (hair_disp > 0u32 || hair_draws > 0u32) {
+            t.extras.spine.record_executed(.Hair, "hair_groom_resolve", "plugin", "hair_groom", true, 0i64, hair_disp, hair_draws)
+        } else {
+            t.extras.spine.record_skipped(.Hair, "hair_groom_resolve", if toggles.hair_groom { "no_provider" } else { "toggle_off" }, "toggle", "hair_groom", toggles.hair_groom)
+        }
     }
     // SpineSlot.Reflections & SpineSlot.Translucency: External RT Specular Reflections & Translucent Refraction
     if !secondary && !ids {
@@ -1662,8 +1677,12 @@ priv fn Painter.forward_with_stage(
     e.draw(3u32, 1u32, 0u32, 0u32)
     e.end_render_pass()
     // Stage 3: Opaque plugin passes rendered into color/motion/depth before glossy/skin/transparent
+    let before_op_disp = e.stream.compute_dispatches
+    let before_op_draws = e.stream.draw_calls
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Opaque.ordinal()
     on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e, mut d)
+    t.extras.last_opaque_plugin_dispatches += std.u32.saturating_sub(e.stream.compute_dispatches, before_op_disp)
+    t.extras.last_opaque_plugin_draws += std.u32.saturating_sub(e.stream.draw_calls, before_op_draws)
 }
 
 fn Painter.read(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { KeepError, pe_gpu_abi.AbiError } {
