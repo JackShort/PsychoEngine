@@ -433,16 +433,12 @@ impl pe_plugin.WaterField for PeWorldPluginSet {
 /// Removes non-runtime author plugin keys and pruned `--plugins=...` keys from a cloned project's
 /// `plugin_configs` before calling `world.PluginRoll.order` so headless `pe` never rejects valid
 /// projects carrying author-only plugin configs or selective builds.
-priv fn project_for_filtered_roll(project: world.Project, entered_ids: [str]) -> world.Project {
+priv fn project_for_filtered_roll(project: world.Project, roll: view world.PluginRoll) -> world.Project {
     let cloned = project.clone_project()
     let keys = cloned.game.plugin_configs.keys_cloned()
     for i in 0u64..keys.len() {
         let k = keys[i]
-        let found = false
-        for j in 0u64..entered_ids.len() {
-            if entered_ids[j] == k { found = true; break }
-        }
-        if !found {
+        if !roll.registered(k) {
             let _ = cloned.game.plugin_configs.remove(k)
         }
     }
@@ -456,6 +452,8 @@ priv fn compute_filtered_order(
     mut issues: Vec<world.Issue>,
 ) -> Vec<u64> {
     let roll = world.PluginRoll.new()
+    if filter.has(IDX_SDF) { roll.presentation("sdf", project) }
+    if filter.has(IDX_DEFORMER) { roll.presentation("deformer", project) }
     let slot_map = Vec.with_capacity<u64>(16u64)
     if filter.has(IDX_OCEAN)       { slot_map.push(0u64);  roll.enter<pe_ocean.SimState, PeWorldPluginSet, pe_ocean.Sim<PeWorldPluginSet>>(pe_ocean.Sim {}, project, mut issues) }
     if filter.has(IDX_DESTRUCTION) { slot_map.push(1u64);  roll.enter<pe_destruction.SimState, PeWorldPluginSet, pe_destruction.Sim<PeWorldPluginSet>>(pe_destruction.Sim {}, project, mut issues) }
@@ -474,7 +472,7 @@ priv fn compute_filtered_order(
     if filter.has(IDX_TERRAIN)     { slot_map.push(14u64); roll.enter<pe_terrain.SimState, PeWorldPluginSet, pe_terrain.Sim<PeWorldPluginSet>>(pe_terrain.Sim {}, project, mut issues) }
     if filter.has(IDX_CINEMA)      { slot_map.push(15u64); roll.enter<pe_cinema.SimState, PeWorldPluginSet, pe_cinema.CinemaSimPlugin>(pe_cinema.CinemaSimPlugin {}, project, mut issues) }
 
-    let proj_for_roll = project_for_filtered_roll(project, roll.ids.view_of())
+    let proj_for_roll = project_for_filtered_roll(project, roll)
     let raw_order = roll.order(proj_for_roll, mut issues)
     let mapped = Vec.with_capacity<u64>(raw_order.len())
     for i in 0u64..raw_order.len() {
@@ -506,6 +504,13 @@ priv fn slot_name(slot: u64) -> str {
 }
 
 impl world.PluginSet for PeWorldPluginSet {
+    // #if pe-vegetation
+    fn plant_fitter(s: PeWorldPluginSet) -> Option<world.PlantFitter> {
+        if s.slots.is_empty() || s.slots[0u64].vegetation is .None { return .None }
+        .Some(pe_vegetation.contact_fitter())
+    }
+    // #endif pe-vegetation
+
     fn start(
         like: PeWorldPluginSet,
         project: world.Project,
@@ -1777,6 +1782,9 @@ priv fn hook_session_shift(handle: u64, delta: [f32; 3]) -> Result<(), str> {
 pub fn pe_world_plugin_hooks(filter: PluginFilter) -> engine.WorldPluginHooks {
     engine.WorldPluginHooks {
         filter_bits: filter.bits
+        // #if pe-vegetation
+        plant_fitter: if filter.has(IDX_VEGETATION) { .Some(pe_vegetation.contact_fitter()) } else { .None }
+        // #endif pe-vegetation
         active_plugins: hook_active_plugins
         start_project: hook_start_project
         pre_script: hook_pre_script

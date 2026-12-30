@@ -312,6 +312,11 @@ pub trait PluginSet {
     /// No hook or query runs on it. A stock player can leave it empty.
     fn placeholder(s: Self) -> Self { Self.duplicate(s) }
 
+    // #if pe-vegetation
+    /// A transient presentation service, borrowed only for active contacts.
+    fn plant_fitter(_s: Self) -> Option<PlantFitter> { .None }
+    // #endif pe-vegetation
+
     /// Whether a plugin of the set has water. It takes the place of the ground's.
     fn has_own_water(_s: Self) -> bool { false }
     fn surface_records(_s: Self) -> Vec<u8> { Vec.new<u8>() }
@@ -399,6 +404,25 @@ pub fn PluginRoll.new() -> PluginRoll {
     PluginRoll { ids: Vec.new<str>(), active: Vec.new<bool>(), registry: pe_plugin.SimRegistry.new() }
 }
 
+/// A presentation provider accepts project configuration but owns no
+/// tick slot or checkpoint data. Its name never enters the simulation list.
+pub fn PluginRoll.presentation(mut r: PluginRoll, name: str, project: view Project) {
+    if !project.plugin_enabled(name) { return }
+    if !r.registry.contains(name) {
+        r.registry.register(name, [], []) catch { _ => return }
+    }
+}
+
+/// Includes registered presentation services, which have no simulation slot.
+pub fn PluginRoll.registered(r: view PluginRoll, name: str) -> bool {
+    r.registry.contains(name)
+}
+
+pub fn Project.plugin_enabled(project: view Project, name: str) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view(name) else { return false }
+    !is_switched_off(raw)
+}
+
 /// Enters the plugin of the next field. The caller names the types, since the arguments do not hold
 /// the state's.
 pub fn PluginRoll.enter<S, O, W: WorldPlugin<S, O>>(
@@ -440,13 +464,23 @@ pub fn PluginRoll.order(r: PluginRoll, project: Project, mut issues: Vec<Issue>)
     out
 }
 
-/// `false`, or an object with `"enabled": false`
 priv fn is_switched_off(config: str) -> bool {
     let parsed = std.json.Value.parse(config) catch { _ => return false }
-    match parsed {
-        .Bool { value } => !value
-        .Object { .. } => parsed.get_view("enabled") is .Some(.Bool { value: false })
-        _ => false
+    !plugin_config_enabled(parsed)
+}
+
+/// Both the package selector and project opening must respect the same
+/// opt-out. In particular a disabled provider must not reserve GPU pages.
+pub fn plugin_config_enabled(val: std.json.Value) -> bool {
+    match val {
+        .Null => false
+        .Bool { value } => value
+        .Object { .. } => {
+            if val.get_view("disabled") is .Some(.Bool { value: true }) { return false }
+            if val.get_view("enabled") is .Some(.Bool { value: false }) { return false }
+            true
+        }
+        _ => true
     }
 }
 

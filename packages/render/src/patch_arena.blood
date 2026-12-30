@@ -1,0 +1,132 @@
+/// Mesh patches belong to actors, never to the shared authored model.
+/// Dynamic vertices and indices occupy a stable interval of the ordinary
+/// packed buffers, between permanent catalogue pages and the sliding pool.
+namespace pe_render
+
+// #if pe-mesh-patches
+struct PatchArena {
+    room: [u64; 2] = [0u64; 2]
+    /// Free extents are [start, length] in absolute blocks and index words.
+    blocks: Vec<[u32; 2]> = []
+    words: Vec<[u32; 2]> = []
+}
+
+@derive(Copy)
+struct PatchSpan {
+    slot: u32
+    /// This slot's compact joint boxes within PatchSection.bones.
+    first: u64
+    end: u64
+    crosses: bool
+    low_alpha: bool
+    blocks: [u32; 2] = [0u32; 2]
+    words: [u32; 2] = [0u32; 2]
+}
+
+struct PatchRun {
+    first: u32
+    count: u32
+    state: PieceState = PieceState {}
+}
+
+struct PatchSection {
+    slots: u32 = 0u32
+    extent: f32 = 0.0f32
+    /// Only live slots, ordered by slot number. Each owns one contiguous
+    /// range of boxes so replacing or deleting it can also shrink the bounds.
+    spans: Vec<PatchSpan> = []
+    bones: Vec<(u32, PieceBounds)> = []
+    /// Aligned with bones only on actors participating in bounce lighting.
+    regions: Vec<SkinRegion> = []
+    light: Vec<BouncePiece> = []
+    low_alpha: bool = false
+    /// Adjacent live spans draw in one command. Rebuilt only on edits.
+    draws: Vec<PatchRun> = []
+    epoch: u64 = 0u64
+}
+
+fn PatchArena.reserve(fixed: [u64; 2], bytes: [u64; 2], limit: u64) -> PatchArena fails { PagesRefused } {
+    let out = PatchArena {}
+    if bytes == [0u64; 2] { return move out }
+    let units = [MODEL_BLOCK, 4u64]
+    for i in 0u64..2u64 {
+        let cap = std.num.min(limit, std.u32.MAX.to_u64()) / units[i]
+        if bytes[i] == 0u64 || bytes[i] > std.u32.MAX.to_u64() {
+            fail PagesRefused { why: "patch reservation requires both vertex and index byte sizes" }
+        }
+        let n = (bytes[i] + units[i] - 1u64) / units[i]
+        if fixed[i] > cap || n > cap - fixed[i] {
+            fail PagesRefused { why: "resident geometry and patch reservation exceed the device buffer limit" }
+        }
+        out.room[i] = n
+    }
+    out.blocks.push([fixed[0u64].to_u32(), out.room[0u64].to_u32()])
+    out.words.push([fixed[1u64].to_u32(), out.room[1u64].to_u32()])
+    move out
+}
+
+/// A pending edit only copies allocation records. Old geometry remains
+/// readable until *all* new extents are valid and their writes have succeeded.
+fn PatchArena.plan(a: PatchArena) -> PatchArena {
+    let out = PatchArena { room: a.room }
+    out.blocks.append_copy(a.blocks)
+    out.words.append_copy(a.words)
+    move out
+}
+
+priv fn patch_coalesce(mut list: Vec<[u32; 2]>) {
+    list.sort_unstable_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) })
+    let n = 0u64
+    for i in 0u64..list.len() {
+        let r = list[i]
+        if r[1u64] == 0u32 { continue }
+        if n > 0u64 && list[n - 1u64][0u64] + list[n - 1u64][1u64] == r[0u64] {
+            list[n - 1u64][1u64] += r[1u64]
+        } else {
+            list[n] = r
+            n += 1u64
+        }
+    }
+    list.truncate(n)
+}
+
+priv fn patch_take(mut list: Vec<[u32; 2]>, n: u32) -> [u32; 2] fails { PagesRefused } {
+    for i in 0u64..list.len() {
+        if n > list[i][1u64] { continue }
+        let first = list[i][0u64]
+        list[i] = [first + n, list[i][1u64] - n]
+        return [first, n]
+    }
+    fail PagesRefused { why: "patch reservation exhausted while staging changed mesh slots" }
+}
+
+fn PatchArena.allocate(mut a: PatchArena, blocks: u64, words: u64, mut span: PatchSpan) fails { PagesRefused } {
+    if blocks == 0u64 || words == 0u64 || blocks > a.room[0u64] || words > a.room[1u64] {
+        fail PagesRefused { why: "mesh patch exceeds the reserved geometry region" }
+    }
+    span.blocks = patch_take(mut a.blocks, blocks.to_u32())?
+    span.words = patch_take(mut a.words, words.to_u32())?
+}
+
+fn PatchArena.release(mut a: PatchArena, span: PatchSpan) {
+    a.blocks.push(span.blocks)
+    a.words.push(span.words)
+}
+
+fn PatchArena.merge(mut a: PatchArena) {
+    patch_coalesce(mut a.blocks)
+    patch_coalesce(mut a.words)
+}
+
+fn PatchSection.redraw(mut s: PatchSection) {
+    let live = Vec.with_capacity<[u32; 2]>(s.spans.len())
+    for span in s.spans {
+        live.push(span.words)
+        s.low_alpha = s.low_alpha || span.low_alpha
+    }
+    patch_coalesce(mut live)
+    s.draws.clear()
+    for r in live { s.draws.push(PatchRun { first: r[0u64], count: r[1u64] }) }
+}
+
+// #endif pe-mesh-patches

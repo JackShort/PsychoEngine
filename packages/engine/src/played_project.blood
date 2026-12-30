@@ -39,16 +39,9 @@ pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.
         p.reading.project,
         from,
         ground,
-    )
-    if plugin_check is .Err(plugin_issues) {
-        return .Err(move plugin_issues)
-    }
+    )?
     let full_proj = p.reading.project.clone_project()
-    let start_proj = p.reading.project.clone_project()
-    if !start_proj.game.plugin_configs.is_empty() {
-        start_proj.game.plugin_configs = pe_codec.SortedMap.new<str>()
-    }
-    let run = world.Run.start_with(start_proj, script, world.StillModule.new(), world.NoPlugins {}, from)?
+    let run = open_hosted_game(full_proj, script, from, plugin_check)?
     run.template = .Some(full_proj.clone_project())
     if project_uses_compiled_pe_frame(full_proj) {
         run.simulation = full_proj.program_identity()
@@ -59,6 +52,26 @@ pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.
     hydrate_project_sdk(full_proj, mut run.state.play)
     hydrate_project_sdk(full_proj, mut run.initial.play)
     .Ok(move run)
+}
+
+priv fn open_hosted_game<P: world.PluginSet>(
+    project: world.Project, source: str, seed: u32, checked: P,
+) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
+    // #if pe-vegetation
+    if project.plugin_enabled("vegetation") {
+        // A stripped project would erase the activation needed to position
+        // contact-plane volumes in the tick-zero and replay snapshots.
+        return match world.Run.start_hosted(project, source, world.StillModule.new(), checked, seed) {
+            .Ok(run) => .Ok(move run)
+            .Err(why) => .Err([world.Issue { path: "game", message: why }])
+        }
+    }
+    // #endif pe-vegetation
+    let start_proj = project.clone_project()
+    if !start_proj.game.plugin_configs.is_empty() {
+        start_proj.game.plugin_configs = pe_codec.SortedMap.new<str>()
+    }
+    world.Run.start_with(start_proj, source, world.StillModule.new(), world.NoPlugins {}, seed)
 }
 
 fn find_bytes_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
@@ -118,6 +131,11 @@ fn EngineService.start_project(svc: EngineService, revision: str, seed: Option<u
         .Err(stops) => return .Err(not_playable(stops))
     }
     if svc.plugins.world_hooks is .Some(h) {
+        // #if pe-vegetation
+        if run.state.play.seed_hosted_contacts(h.plant_fitter) is .Err(why) {
+            return .Err(EngineFault.new("not_playable", why))
+        }
+        // #endif pe-vegetation
         if run.template() is .Some(full_proj) && h.has_active(full_proj) {
             match h.call_start_project(full_proj, run.state.seed, run.state.play) {
                 .Ok(init_states) => {
@@ -148,6 +166,11 @@ fn EngineService.start_project_with_handle(
     }
     let handle = 0u64
     if svc.plugins.world_hooks is .Some(h) {
+        // #if pe-vegetation
+        if run.state.play.seed_hosted_contacts(h.plant_fitter) is .Err(why) {
+            return .Err(EngineFault.new("not_playable", why))
+        }
+        // #endif pe-vegetation
         if run.template() is .Some(full_proj) && h.has_active(full_proj) {
             match h.call_open_session(full_proj, run.state.seed, run.state.play) {
                 .Ok((opened, init_states)) => {

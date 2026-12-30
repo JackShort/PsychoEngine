@@ -9,6 +9,13 @@ namespace pe_stage
 
 /// What the window, the card and the player's settings say about the pictures.
 pub struct SceneOptions {
+    /// A stage host which provides skinned replacement streams may collect
+    /// requested pieces at load. Preserve the direct stage API by default.
+    pub discover_skin_streams: bool = true
+    // #if pe-mesh-patches
+    /// The selected runtime mesh provider needs room for edited geometry.
+    pub mesh_patches: bool = false
+    // #endif pe-mesh-patches
     /// A live graphics device can advance untorn cloth in the model pass.
     /// Headless and diagnostic consumers retain access to CPU samples.
     pub gpu_cloth: bool = false
@@ -211,6 +218,7 @@ pub fn RunningScene.tick(mut s: RunningScene, a: world.Arcade) {
 /// a complete pose sample, including actors that already stopped moving.
 pub fn RunningScene.sync_tick(mut s: RunningScene, a: world.Arcade, tick: u32, replaced: bool = false) {
     let jump = replaced || tick <= s.ticks || tick - s.ticks != 1u32
+    if replaced || tick < s.ticks { s.motion.dq_cut_pending = true }
     s.ticks = tick
     if a.terrain.field is .Some(field) && field.window is .Some(w) && w.streamed {
         let same_origin = s.picture.terrain.field is .Some(held) && held.window is .Some(old) && old.origin == w.origin
@@ -336,6 +344,13 @@ priv struct ResolvedCamera {
     previous: Option<pe_render.Conditions>
 }
 
+/// Replacement streams must publish their bank before the draw. Resolve
+/// the same discontinuity as the image being submitted, not the previous one.
+pub fn RunningScene.camera_jump(s: view RunningScene, a: world.Arcade, unseen: bool, lens_cut: bool) -> bool {
+    let missed = !unseen && a.runtime.missed_camera_cut(s.last_shown ?? 0u32, s.ticks)
+    (if unseen { !s.lit } else { s.fresh }) || missed || (lens_cut && s.jumped != .Some(s.ticks))
+}
+
 priv fn RunningScene.resolve_camera(
     mut s: RunningScene, a: world.Arcade, alpha: f32, unseen: bool, seats: bool,
     lens: Option<world.Lens>, reduced_motion: bool, chosen: bool, draws_overlay: bool,
@@ -360,8 +375,7 @@ priv fn RunningScene.resolve_camera(
     }
     // A jump is one for the first picture after its tick, and not for others that follow before the next.
     let shown = s.last_shown ?? 0u32
-    let missed = !unseen && a.runtime.missed_camera_cut(shown, s.ticks)
-    let cut = (if unseen { !s.lit } else { s.fresh }) || missed || (seen.cut && s.jumped != .Some(s.ticks))
+    let cut = s.camera_jump(a, unseen, seen.cut)
     let how = pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read && !unseen, unseen, draws_overlay }
     let views = Vec.new<pe_render.SeatLens>()
     if seats && a.runtime.view_count() > 0u32 {
@@ -505,7 +519,7 @@ priv fn RunningScene.draw_presented<H: StageSurfaceHost>(
 pub struct StageSubmission {
     target: pe_math.Vec3
     previous: Option<pe_render.Conditions> = .None
-    cut: bool
+    pub cut: bool
     how: pe_render.Onset
     display: [u32; 2]
 }
@@ -821,11 +835,50 @@ pub fn RunningScene.vertex_motion_count(s: view RunningScene) -> u64 {
     s.motion.vertex_motion_count()
 }
 
+// #if pe-deformer
+/// Determine eligibility in the same cast as the scene’s motion buffers.
+/// A disabled controller snaps its actor state before presentation. Never
+/// use camera occlusion here: shadow maps and other seats still need it.
+pub fn RunningScene.wants_skin_stream(s: view RunningScene, i: u64) -> bool {
+    let entry: view StageDeformerOptIn = s.motion.deformer_opt_ins[i]
+    if s.painter.scene.is_empty() { return false }
+    let scene: view pe_render.SceneModels = s.painter.scene[0u64]
+    if scene.living.is_empty() { return false }
+    let live: view pe_render.LivingModels = scene.living[0u64]
+    let g = entry.actor / pe_render.ACTORS_PER_GROUP
+    let a = entry.actor % pe_render.ACTORS_PER_GROUP
+    if g >= scene.lists.groups.len() || a >= scene.lists.groups[g].actors.len() { return false }
+    let actor: view pe_render.SceneActor = scene.lists.groups[g].actors[a]
+    if actor.tag != entry.actor_tag || entry.part >= actor.parts.len() || entry.actor >= live.shown.len() { return false }
+    if live.shown[entry.actor].id != entry.entity_id { return false }
+    let part: view pe_render.ActorPart = actor.parts[entry.part]
+    if !part.shown || part.held || part.model != entry.model { return false }
+    // A patch owner has replaced its marker geometry. A live stream cannot
+    // be converted to a patch host, so only check before first registration.
+    if entry.host_slot is .None && live.patch_target(entry.actor) { return false }
+    // A layered exposure may explicitly reveal a hidden controller.
+    if s.directives.actors is .Some(_) { return true }
+    // Match motion_pose before leasing a bank. A visible figure can
+    // have several mutually exclusive versions of the same mesh.
+    let bit = if entry.piece < 32u64 { 1u32 << entry.piece.to_u32() } else { 0u32 }
+    if actor.state is .Some(index) && index.to_u64() < live.states.rows.len() {
+        let state: view pe_render.ActorState = live.states.rows[index.to_u64()]
+        if state.known {
+            if !state.visible || (!actor.direct && !actor.visible) { return false }
+            if state.opacity <= 0.0f32 || (bit != 0u32 && state.sections & bit == 0u32) { return false }
+            if part.broken is .Some(broken) && broken != (state.pieces is .Some(_)) { return false }
+            return true
+        }
+    }
+    actor.visible && !actor.roams && part.broken != .Some(true) && (bit == 0u32 || part.sections & bit != 0u32)
+}
+
 /// Discovered scene-load mesh deformer opt-ins (empty for unopted LBS crowds).
 pub fn RunningScene.deformer_opt_ins(s: view RunningScene) -> [StageDeformerOptIn] from { s } {
     s.motion.deformer_opt_ins.view_of()
 }
 
+// #endif pe-deformer
 /// Currently staged dual-quaternion joint palettes (empty when inactive).
 pub fn RunningScene.staged_dq_palettes(s: view RunningScene) -> [StageDqPalette] from { s } {
     s.motion.dq_palettes.view_of()
@@ -833,7 +886,7 @@ pub fn RunningScene.staged_dq_palettes(s: view RunningScene) -> [StageDqPalette]
 
 /// Strictly O(1) check whether any scene-load deformer opt-in or staged DQ palette is present.
 pub fn RunningScene.has_deformer_work(s: view RunningScene) -> bool {
-    !s.motion.deformer_opt_ins.is_empty() || !s.motion.dq_palettes.is_empty()
+    s.motion.dq_skin_count() != 0u64 || !s.motion.dq_palettes.is_empty()
 }
 
 /// Whether the most recent frame sample requested a cut (no temporal bone velocity blend).
@@ -841,9 +894,13 @@ pub fn RunningScene.dq_cut_pending(s: view RunningScene) -> bool {
     s.motion.dq_cut_pending
 }
 
-/// Records completed GPU deformer dispatches for presentation diagnostics.
+/// Counts jobs enqueued for this image, including streams driven by living joints.
 pub fn RunningScene.note_dq_deform_updates(mut s: RunningScene, count: u64) {
+    // #if pe-deformer
+    s.motion.dq_drawn = count
+    // #endif pe-deformer
     s.motion.dq_updates += count
+    s.motion.dq_cut_pending = false
 }
 
 /// Populates the live Dawn `AdapterInfo` (`vendor_id`, `backend`, `features`) onto `Painter`'s

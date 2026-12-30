@@ -325,6 +325,22 @@ In the Venom player a link can also start with its bodies enabled. Give the skin
 
 For modular characters, add `"skins":["hero.coat","hero.gloves"]` beside `actor`. Give each listed visual its own `Driver`. A model can use just the named joints it needs. The actors share the body's motion while retaining separate visibility, section masks and material overrides. List a body only once and keep the actor and skin IDs distinct across links. Disabling the first body returns the visuals to ordinary animation.
 
+Use `skinDrivers` on the same link when two skins need different poses for a shared joint. For example, an upper section can continue to use a waist weight after the chest separates. If its waist joint rests 26 cm below the chest body's centre, these fields make that joint follow the chest on just the upper section.
+
+```json
+{
+  "skins": ["hero.upper", "hero.lower"],
+  "skinDrivers": [{
+    "skins": ["hero.upper"],
+    "parts": [{"node":"waist","body":"hero.chest","offset":[0,-0.26,0]}]
+  }]
+}
+```
+
+Each group selects at least one secondary skin and one part. Name skins already on this link and choose the target node and source body from its original `parts`. Each skin and node pair can appear only once. The primary actor and unlisted joints keep their original drivers. A replacement can drive several joints. Its `offset` in metres and `nodeRotation` in XYZW order describe the target directly in the replacement body's local frame. Both default to identity transforms.
+
+The player resolves these bindings at scene load. Keep the link's first body active and enable each replacement before showing the corresponding skin. Use the same frame for the new body and its initial visual pose to avoid a jump. Changing the binding itself requires reloading the scene.
+
 The [animation side](animation-graph.md#ragdoll-blending) then decides when the bodies run. When gameplay sends `animation.ragdoll:{active:true}` for the actor, every part is switched on with its node where the animation shows it, moving and turning as that node moved since the previous tick. After every physics step, each part reports its rig node's world rotation and the root part also reports its position, so the blend shows the simulated body. When gameplay lets go, the parts switch off and the animation side holds the last pose. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide, and move it with the body if it should follow. A link needs 1–128 parts, unique bodies and nodes, an actor with unit scale and at most 256 links per world. A body cannot be linked twice. The first part is the root.
 
 Starting from the animated pose needs the actor's model to carry a pose binding, which `plugin.animation.bind` pins. The simulation evaluates it as plugins read bones: through the actor's clip, graph, layers, look targets and IK, at the actor's transform and the model's size and correction. Joint writes from plugins are not applied. Every linked node must be in the bound rig, or the run stops on its first tick. Ensemble actors have no single rig. For them, and for a model without a binding, the parts start from the skeleton's rest pose under the actor's transform and move with the actor's body. Use `blendIn` to ease over the difference.

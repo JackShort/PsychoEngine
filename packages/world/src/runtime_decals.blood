@@ -340,6 +340,48 @@ fn ArcadeRuntime.legacy_decal(mut rt: ArcadeRuntime, dv: std.json.Value, tick: u
     .Ok(())
 }
 
+/// A section change can leave the same cloth in the same bind coordinates
+/// but move the rig bone used to find it. Match on the exact actor and source
+/// bone. World-space projections use bone-relative coordinates and stay put.
+priv fn local_mount(d: RuntimeDecal, moves: std.Map<(str, str), str>) -> Option<str> {
+    if !d.local_space { return .None }
+    let .Some(id) = d.attach else { return .None }
+    let .Some(bone) = d.bone else { return .None }
+    moves.lookup((id.clone(), bone.clone()))
+}
+
+priv fn ArcadeRuntime.remount_decals(mut rt: ArcadeRuntime, items: [std.json.Value], poses: Poses) -> Result<(), str> {
+    if items.is_empty() { return .Ok(()) }
+    let moves = std.Map.new<(str, str), str>()
+    for spec in items {
+        let .Object { keys, values } = spec else { return .Err("decals.remount: expected an object") }
+        let (actor, prior, next) = ("", "", "")
+        for i in 0u64..keys.len() {
+            let name = decal_string(values[i])?
+            if keys[i] == "attach" { actor = move name }
+            else if keys[i] == "oldBone" { prior = move name }
+            else if keys[i] == "bone" { next = move name }
+            else { return .Err("decals.remount: unknown field ${keys[i]}") }
+        }
+        if !valid_id(actor) || !poses.contains(actor) { return .Err("decals.remount: unknown actor") }
+        if prior.is_empty() || prior.len() > 128u64 || next.is_empty() || next.len() > 128u64 {
+            return .Err("decals.remount: both bone names must be 1..=128 bytes")
+        }
+        let key = (move actor, move prior)
+        if moves.lookup(key) is .Some(_) { return .Err("decals.remount: duplicate source") }
+        moves.insert(move key, move next)
+    }
+    // Resolve each original mount exactly once, even when a batch exchanges
+    // two bones. No serials, lifetime changes or re-creation of expired ink.
+    let own = rt.decals.edit()
+    for i in 0u64..own[0u64].len() {
+        let .Some(bone) = local_mount(own[0u64][i].view(), moves) else { continue }
+        let mark = own[0u64][i].edit()
+        mark[0u64].bone = .Some(move bone)
+    }
+    .Ok(())
+}
+
 /// A malformed late patch must not consume serials, evict an older mark or leave half a change.
 pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u32, poses: Poses) -> Result<(), str> {
     let serial = rt.decal_serial
@@ -366,8 +408,8 @@ fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, pose
         if keys[k] == "clear" {
             clear = decal_bool(values[k])?
             if clear { count += 1u64 }
-        } else if keys[k] == "remove" || keys[k] == "spawn" {
-            let .List { items } = values[k] else { return .Err("decals: spawn and remove expect a list") }
+        } else if keys[k] == "remove" || keys[k] == "spawn" || keys[k] == "remount" {
+            let .List { items } = values[k] else { return .Err("decals: spawn, remove and remount expect a list") }
             count += items.len()
         } else if keys[k] == "set" {
             let .Object { keys: names, values: patches } = values[k] else { return .Err("decals: set expects an object") }
@@ -398,6 +440,8 @@ fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, text: str, tick: u32, pose
             if mark[0u64].change_decal(patches[i], false, poses) is .Err(e) { return .Err("decals.set.${id}: ${e}") }
         }
     }
+    // Include marks born earlier on this same tick before the skin was changed.
+    if changes.get_view("remount") is .Some(.List { items }) { rt.remount_decals(items.view_of(), poses)? }
     .Ok(())
 }
 

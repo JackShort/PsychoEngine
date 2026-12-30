@@ -1,0 +1,488 @@
+/// Sparse object-local difference field. Negative values denote removed
+/// material. A cut is immutable and a later cut takes the minimum, so a
+/// shallower overlapping pass can never fill an earlier hole.
+///
+/// Work in bind metres. Batch carve() calls, then extract(). Dirty slots
+/// keep their identity, even when their last face disappears. All positions
+/// and directions in the API are in the same local frame.
+namespace pe_sdf
+
+pub const SCULPT_SIDE: u64 = 8u64
+/// Each brick owns its 512 lower endpoints and their three positive edges.
+/// At most nine cubed incident cells contribute a vertex to this owner.
+pub const SCULPT_MAX_BRICK_VERTICES: u64 = 729u64
+pub const SCULPT_MAX_BRICK_INDICES: u64 = 9216u64
+const SCULPT_NONE: u32 = 0xffff_ffffu32
+const SCULPT_COORD: i32 = 262140i32
+
+/// Keep points with dot(p - point, normal) <= 0. A zero normal disables
+/// this plane. Open planes trim the side wall without closing its mouth.
+@derive(Copy, Eq, Show)
+pub struct SculptPlane {
+    pub point: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub normal: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub open: bool = true
+}
+
+/// Linear sweep of an ellipsoid. ra/rb are the start and end radii along
+/// 'across', projected perpendicular to the sweep. The other radii are
+/// scaled by aspect in (0,1]. Equal endpoints give a point impression.
+/// Leave exit disabled for a round back or set exit.open=false for a flat one.
+pub struct SculptCut {
+    pub a: pe_math.Vec3
+    pub b: pe_math.Vec3
+    pub ra: f32
+    pub rb: f32
+    pub across: pe_math.Vec3 = pe_math.Vec3.unit_x()
+    pub aspect: f32 = 1.0f32
+    pub material: u32 = 0u32
+    pub entry: SculptPlane = SculptPlane {}
+    pub exit: SculptPlane = SculptPlane {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct SculptVertex {
+    pub position: pe_math.Vec3
+    /// Points from intact material into the opening.
+    pub normal: pe_math.Vec3
+    pub material: u32
+    /// Zero-based persistent source number. Unchanged strokes take no slot.
+    pub cut: u32
+    /// Optional sRGB tint supplied by the consumer after extraction.
+    pub tint: [u8; 3] = [255u8; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct SculptHit {
+    /// Segment fraction from the first argument of trace().
+    pub t: f32
+    pub position: pe_math.Vec3
+    pub normal: pe_math.Vec3
+    pub material: u32
+    pub cut: u32
+    pub brick: u32
+}
+
+/// The first counters cover the current edit batch, closed by extract().
+/// Geometry counts and storage cover the whole retained field. Byte counts
+/// include linear payload and lookup key/value pairs. The allocator's own
+/// headers, hash control bytes and spare hash slots are excluded.
+pub struct SculptStats {
+    pub rejected: u64 = 0u64
+    pub visited_bricks: u64 = 0u64
+    pub visited_samples: u64 = 0u64
+    pub changed_samples: u64 = 0u64
+    pub rebuilt_bricks: u64 = 0u64
+    pub changed_bricks: u64 = 0u64
+    pub changed_vertices: u64 = 0u64
+    pub changed_indices: u64 = 0u64
+    pub cuts: u64 = 0u64
+    pub bricks: u64 = 0u64
+    pub vertices: u64 = 0u64
+    pub triangles: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub reserved_bytes: u64 = 0u64
+}
+
+@derive(Copy)
+struct SculptNode {
+    d: f32
+    cut: u32 = SCULPT_NONE
+}
+
+@derive(Copy, Eq)
+struct SculptClip {
+    n: pe_math.Vec3
+    offset: f32
+    open: bool
+}
+
+@derive(Copy, Eq)
+struct SculptTool {
+    origin: pe_math.Vec3
+    across: pe_math.Vec3
+    axis: pe_math.Vec3
+    length: f32
+    radius: f32
+    slope: f32
+    gain: f32
+    squash: f32
+    entry: SculptClip
+    exit: SculptClip
+    material: u32
+}
+
+@derive(Copy)
+struct SculptJob {
+    coord: [i32; 3]
+    slot: u32
+    neighbors: u32 = 0u32
+    reaches: bool = false
+}
+
+pub struct SculptBrick {
+    pub coord: [i32; 3]
+    pub vertices: Vec<SculptVertex> = []
+    pub indices: Vec<u32> = []
+    nodes: Vec<SculptNode>
+    nearby: Vec<u32> = []
+    queued: bool = false
+    inside: u32 = 0u32
+    low: pe_math.Vec3 = pe_math.Vec3.zero()
+    high: pe_math.Vec3 = pe_math.Vec3.zero()
+}
+
+pub struct SculptField {
+    /// Read-only pitch chosen before the first stamp.
+    pub step: f32
+    pub bricks: Vec<SculptBrick> = []
+    pub dirty: Vec<u32> = []
+    pub stats: SculptStats = SculptStats {}
+    lookup: std.Map<u64, u32> = std.Map.new<u64, u32>()
+    tools: Vec<SculptTool> = []
+    jobs: Vec<SculptJob> = []
+    pending: Vec<u32> = []
+    // Stable page indices. A retired slot can accept a new coordinate
+    // after every reader of its former border has been scheduled.
+    vacant: Vec<u32> = []
+    work: SculptWork = SculptWork {}
+    limit: u64
+    editing: bool = false
+    low: pe_math.Vec3 = pe_math.Vec3.zero()
+    high: pe_math.Vec3 = pe_math.Vec3.zero()
+    node_reserve: u64 = 0u64
+    mesh_reserve: u64 = 0u64
+    nearby_reserve: u64 = 0u64
+    nearby_count: u64 = 0u64
+}
+
+pub fn SculptField.new(step: f32 = 0.0025f32, max_bricks: u64 = 65536u64) -> SculptField {
+    let pitch = if std.f32.is_finite(step) && step >= 0.000001f32 && step <= 100.0f32 { step } else { 0.0025f32 }
+    SculptField { step: pitch, limit: std.num.min(max_bricks, 0xffff_fffeu64) }
+}
+
+/// Select a local pitch once per zone. All intersecting strokes in a zone
+/// use a common lattice, including when a narrow stroke revisits a deep one.
+pub fn SculptField.for_feature(width: f32) -> SculptField {
+    SculptField.new(pe_math.f32_clamp(0.25f32 * width, 0.002f32, 0.003f32))
+}
+
+/// Exact compacted vertex and index counts after extract().
+@inline
+pub fn SculptField.capacity_hint(f: view SculptField) -> [u64; 2] {
+    [f.stats.vertices, 3u64 * f.stats.triangles]
+}
+
+@inline
+fn sculpt_key(c: [i32; 3]) -> u64 {
+    (c[0u64] + 1048576i32).to_u64() | ((c[1u64] + 1048576i32).to_u64() << 21u64)
+        | ((c[2u64] + 1048576i32).to_u64() << 42u64)
+}
+
+@inline
+fn sculpt_brick_at(p: pe_math.Vec3, step: f32) -> [i32; 3] {
+    let h = step * 8.0f32
+    [std.f32.floor(p.x / h).to_i32(), std.f32.floor(p.y / h).to_i32(), std.f32.floor(p.z / h).to_i32()]
+}
+
+@inline
+fn sculpt_grid(c: [i32; 3], x: i32, y: i32, z: i32, step: f32) -> pe_math.Vec3 {
+    // Form integer lattice coordinates before conversion. Adjacent owners
+    // must never accumulate a different rounding at the same location.
+    pe_math.vec3((c[0u64] * 8i32 + x).to_f32(), (c[1u64] * 8i32 + y).to_f32(), (c[2u64] * 8i32 + z).to_f32()).scale(step)
+}
+
+@inline
+fn sculpt_slot(f: view SculptField, c: [i32; 3]) -> u32 {
+    f.lookup.get_cloned(sculpt_key(c)) ?? SCULPT_NONE
+}
+
+priv fn sculpt_clip(plane: SculptPlane) -> Option<SculptClip> {
+    if !plane.point.is_finite() || !plane.normal.is_finite() { return .None }
+    if plane.normal == pe_math.Vec3.zero() {
+        return .Some(SculptClip { n: pe_math.Vec3.zero(), offset: -3.0e30f32, open: false })
+    }
+    let n = plane.normal.normalize_or_zero()
+    let d = -n.dot(plane.point)
+    if !std.f32.is_finite(d) || n == pe_math.Vec3.zero() { return .None }
+    .Some(SculptClip { n, offset: d, open: plane.open })
+}
+
+@inline
+fn sculpt_squash(q: pe_math.Vec3, across: pe_math.Vec3, squash: f32) -> pe_math.Vec3 {
+    q.add(across.scale(squash * q.dot(across)))
+}
+
+priv fn sculpt_compile(c: view SculptCut) -> Option<SculptTool> {
+    if !c.a.is_finite() || !c.b.is_finite() || !c.across.is_finite() ||
+        !std.f32.is_finite(c.ra) || !std.f32.is_finite(c.rb) ||
+        !(c.aspect > 0.0f32 && c.aspect <= 1.0f32) || !(c.ra >= 0.0f32 && c.rb >= 0.0f32) ||
+        pe_math.f32_max(c.ra, c.rb) <= 0.0f32 { return .None }
+    let .Some(entry) = sculpt_clip(c.entry) else { return .None }
+    let .Some(exit) = sculpt_clip(c.exit) else { return .None }
+    let travel = c.b.sub(c.a).normalize_or_zero()
+    let projected = c.across.sub(travel.scale(c.across.dot(travel)))
+    let across = projected.normalize_or_zero()
+    if across == pe_math.Vec3.zero() || projected.length_squared() <= 1.0e-10f32 * c.across.length_squared() {
+        across = if travel == pe_math.Vec3.zero() { pe_math.Vec3.unit_x() }
+            else { travel.cross(if std.f32.abs(travel.y) < 0.8f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_z() }).normalize_or_zero() }
+    }
+    let squash = c.aspect - 1.0f32
+    let delta = sculpt_squash(c.b.sub(c.a), across, squash)
+    let length = delta.length()
+    if !std.f32.is_finite(length) { return .None }
+    let ra = c.ra * c.aspect
+    let rb = c.rb * c.aspect
+    let radius = ra
+    let origin = c.a
+    let axis = pe_math.Vec3.zero()
+    let slope = 0.0f32
+    let gain = 0.0f32
+    if length <= std.f32.abs(rb - ra) || length < 1.0e-12f32 {
+        // One swept end contains the entire continuous family of balls.
+        if rb > ra { radius = rb; origin = c.b }
+        length = 0.0f32
+    } else {
+        axis = delta.scale(1.0f32 / length)
+        slope = pe_math.f32_clamp((rb - ra) / length, -1.0f32, 1.0f32)
+        gain = slope / std.f32.sqrt(pe_math.f32_max(1.0e-12f32, 1.0f32 - slope * slope))
+    }
+    .Some(SculptTool { origin, across, axis, length, radius, slope, gain, squash, entry, exit, material: c.material })
+}
+
+/// Minimize |q - t axis| - radius - t slope analytically in transformed
+/// space. In the elliptic case this is a conservative distance bound in
+/// metres, with the correct zero set and an exact sign.
+@inline
+fn sculpt_radial(t: view SculptTool, p: pe_math.Vec3) -> (pe_math.Vec3, f32) {
+    let q = sculpt_squash(p.sub(t.origin), t.across, t.squash)
+    let along = q.dot(t.axis)
+    let foot = along
+    if t.gain != 0.0f32 { foot += t.gain * q.sub(t.axis.scale(along)).length() }
+    foot = pe_math.f32_clamp(foot, 0.0f32, t.length)
+    let v = q.sub(t.axis.scale(foot))
+    (v, v.length() - (t.radius + foot * t.slope))
+}
+
+@inline
+fn SculptClip.value(c: SculptClip, p: pe_math.Vec3) -> f32 { c.n.dot(p) + c.offset }
+
+@budget(max_heap_allocs: 0)
+@inline
+fn SculptTool.value(t: view SculptTool, p: pe_math.Vec3) -> f32 {
+    let (_, d) = sculpt_radial(t, p)
+    pe_math.f32_max(d, pe_math.f32_max(t.entry.value(p), t.exit.value(p)))
+}
+
+fn SculptField.begin_edits(mut f: SculptField) {
+    if f.editing { return }
+    f.editing = true
+    f.dirty.clear()
+    f.stats.rejected = 0u64
+    f.stats.visited_bricks = 0u64
+    f.stats.visited_samples = 0u64
+    f.stats.changed_samples = 0u64
+    f.stats.rebuilt_bricks = 0u64
+    f.stats.changed_bricks = 0u64
+    f.stats.changed_vertices = 0u64
+    f.stats.changed_indices = 0u64
+}
+
+priv fn SculptField.plan_cut(mut f: SculptField, c: view SculptCut, t: view SculptTool) -> bool {
+    let pitch = f.step
+    let aspect = c.aspect
+    // Ellipsoid support along each grid axis, plus three cells in
+    // transformed space. The extra cell guards the broad-phase rounding.
+    let size = pe_math.f32_max(c.ra, c.rb) + 3.0f32 * pitch / aspect
+    let a2 = aspect * aspect
+    let q = t.across.mul(t.across).scale(1.0f32 - a2).add(pe_math.Vec3.splat(a2))
+    let reach = pe_math.vec3(std.f32.sqrt(q.x), std.f32.sqrt(q.y), std.f32.sqrt(q.z)).scale(size).add(pe_math.Vec3.splat(pitch))
+    let low = c.a.min(c.b).sub(reach)
+    let high = c.a.max(c.b).add(reach)
+    if !low.is_finite() || !high.is_finite() || low.abs().max(high.abs()).max_element() >= SCULPT_COORD.to_f32() * pitch * 8.0f32 {
+        return false
+    }
+    let a = sculpt_brick_at(low, pitch)
+    let b = sculpt_brick_at(high, pitch)
+    let nx = (b[0u64] - a[0u64] + 1i32).to_u64()
+    let ny = (b[1u64] - a[1u64] + 1i32).to_u64()
+    let nz = (b[2u64] - a[2u64] + 1i32).to_u64()
+    // Prevent an untrusted extent from reserving an unbounded job list.
+    if nx * ny * nz > 4194304u64 { return false }
+    f.jobs.clear()
+    let needed = f.bricks.len() - f.vacant.len()
+    for z in 0u64..nz {
+        for y in 0u64..ny {
+            for x in 0u64..nx {
+                let coord = [a[0u64] + x.to_i32(), a[1u64] + y.to_i32(), a[2u64] + z.to_i32()]
+                let mid = sculpt_grid(coord, 0i32, 0i32, 0i32, pitch).add(pe_math.Vec3.splat(3.5f32 * pitch))
+                f.stats.visited_bricks += 1u64
+                // A 1-Lipschitz field can move by at most sqrt(3)*3.5
+                // pitches between the centre and any of the 512 nodes.
+                if t.value(mid) > 10.0f32 * pitch { continue }
+                let slot = sculpt_slot(f, coord)
+                if slot == SCULPT_NONE {
+                    needed += 1u64
+                    if needed > f.limit { return false }
+                }
+                f.jobs.push(SculptJob { coord, slot })
+            }
+        }
+    }
+    true
+}
+
+@inline
+fn sculpt_neighbors(x: u64, y: u64, z: u64) -> u32 {
+    // A brick reads nodes [-1..8] in each dimension. Only samples in the
+    // outside layer of its eight cubed storage have any other readers.
+    let flags = 1u32 << 13u32
+    if x == 0u64 { flags |= flags >> 1u32 } else if x == 7u64 { flags |= flags << 1u32 }
+    if y == 0u64 { flags |= flags >> 3u32 } else if y == 7u64 { flags |= flags << 3u32 }
+    if z == 0u64 { flags |= flags >> 9u32 } else if z == 7u64 { flags |= flags << 9u32 }
+    flags
+}
+
+priv fn SculptField.new_brick(mut f: SculptField, c: [i32; 3]) -> u32 {
+    let id = f.bricks.len().to_u32()
+    let start = sculpt_grid(c, -1i32, -1i32, -1i32, f.step)
+    let end = sculpt_grid(c, 8i32, 8i32, 8i32, f.step)
+    if id == 0u32 {
+        f.low = start
+        f.high = end
+    } else {
+        f.low = f.low.min(start)
+        f.high = f.high.max(end)
+    }
+    if !f.vacant.is_empty() {
+        let slot = f.vacant[f.vacant.len() - 1u64]
+        let _ = try f.vacant.pop()
+        f.bricks[slot.to_u64()].coord = c
+        f.lookup.insert(sculpt_key(c), slot)
+        return slot
+    }
+    let nodes = Vec.filled<SculptNode>(512u64, SculptNode { d: f.step * 3.0f32 })
+    f.node_reserve += nodes.cap()
+    f.bricks.push(SculptBrick { coord: c, nodes: move nodes })
+    f.lookup.insert(sculpt_key(c), id)
+    id
+}
+
+priv fn SculptField.apply_cut(mut f: SculptField, n: u64, t: view SculptTool, serial: u32) {
+    let job = f.jobs[n]
+    let pitch = f.step
+    let band = pitch * 3.0f32
+    let changed = 0u64
+    let inside = 0u32
+    for z in 0u64..8u64 {
+        for y in 0u64..8u64 {
+            for x in 0u64..8u64 {
+                let p = sculpt_grid(job.coord, x.to_i32(), y.to_i32(), z.to_i32(), pitch)
+                let d = t.value(p)
+                if d >= band { continue }
+                job.reaches = true
+                if job.slot == SCULPT_NONE { job.slot = f.new_brick(job.coord) }
+                let slot = job.slot.to_u64()
+                let index = x + 8u64 * y + 64u64 * z
+                let old = f.bricks[slot].nodes[index].d
+                // Strict comparison gives a stable first owner for ties.
+                if d >= old { continue }
+                if old >= 0.0f32 && d < 0.0f32 { inside += 1u32 }
+                f.bricks[slot].nodes[index] = SculptNode { d, cut: serial }
+                // A changed value more than a pitch from zero on both
+                // passes cannot participate in a crossing. Use a second
+                // pitch of guard space for rounding and clipped corners.
+                if old >= -2.0f32 * pitch && d <= 2.0f32 * pitch {
+                    job.neighbors |= sculpt_neighbors(x, y, z)
+                }
+                changed += 1u64
+            }
+        }
+    }
+    if inside != 0u32 { f.bricks[job.slot.to_u64()].inside += inside }
+    f.stats.visited_samples += 512u64
+    f.stats.changed_samples += changed
+    f.jobs[n] = job
+}
+
+priv fn SculptField.schedule_cut(mut f: SculptField, job: SculptJob, serial: u32) {
+    if !job.reaches || job.slot == SCULPT_NONE { return }
+    // A point can lie on an open mouth between nodes even when every
+    // rounded grid value there is positive. Keep a local exact touch list.
+    let index = job.slot.to_u64()
+    let before = f.bricks[index].nearby.cap()
+    f.bricks[index].nearby.push(serial)
+    f.nearby_reserve += f.bricks[index].nearby.cap() - before
+    f.nearby_count += 1u64
+    f.schedule_border(job)
+}
+
+fn SculptField.schedule_border(mut f: SculptField, job: SculptJob) {
+    let flags = job.neighbors
+    while flags != 0u32 {
+        let bit = std.u32.trailing_zeros(flags).to_i32()
+        flags &= flags - 1u32
+        let coord = [job.coord[0u64] + bit % 3i32 - 1i32,
+            job.coord[1u64] + (bit / 3i32) % 3i32 - 1i32, job.coord[2u64] + bit / 9i32 - 1i32]
+        let id = if bit == 13i32 { job.slot } else { sculpt_slot(f, coord) }
+        if id == SCULPT_NONE || f.bricks[id.to_u64()].queued { continue }
+        f.bricks[id.to_u64()].queued = true
+        f.pending.push(id)
+    }
+}
+
+/// Returns true for a strict change to the sampled union. Repeated passes
+/// are idempotent. Invalid shapes or a rejected capacity preflight change
+/// no geometry and increment stats.rejected. No rollback is needed.
+pub fn SculptField.carve(mut f: SculptField, cut: view SculptCut) -> bool {
+    f.begin_edits()
+    let .Some(tool) = sculpt_compile(cut) else {
+        f.stats.rejected += 1u64
+        return false
+    }
+    let serial = f.tools.len()
+    if serial != 0u64 && f.tools[serial - 1u64] == tool { return false }
+    if serial >= SCULPT_NONE.to_u64() || !f.plan_cut(cut, tool) {
+        f.stats.rejected += 1u64
+        return false
+    }
+    let before = f.stats.changed_samples
+    for n in 0u64..f.jobs.len() { f.apply_cut(n, tool, serial.to_u32()) }
+    if f.stats.changed_samples == before { return false }
+    f.tools.push(tool)
+    // The complete neighborhood exists before its owners are queued.
+    for n in 0u64..f.jobs.len() {
+        let job = f.jobs[n]
+        f.schedule_cut(job, serial.to_u32())
+    }
+    f.stats.bricks = f.bricks.len() - f.vacant.len()
+    f.stats.cuts = f.tools.len()
+    true
+}
+
+/// Signed field of the retained cuts in their local metric. Outside
+/// distances saturate at one pitch. A full pitch of clearance plus the
+/// diagonal to the nearest lower grid node fits inside the 3h node band.
+pub fn SculptField.sample(f: view SculptField, p: pe_math.Vec3) -> f32 {
+    if f.bricks.is_empty() || !p.is_finite() || p.abs().max_element() >= SCULPT_COORD.to_f32() * f.step * 8.0f32 {
+        return f.step
+    }
+    let id = sculpt_slot(f, sculpt_brick_at(p, f.step))
+    if id == SCULPT_NONE { return f.step }
+    let d = f.step
+    for i in 0u64..f.bricks[id.to_u64()].nearby.len() {
+        let n = f.bricks[id.to_u64()].nearby[i].to_u64()
+        d = pe_math.f32_min(d, f.tools[n].value(p))
+    }
+    d
+}
+
+/// Tests the persistent tool volume including the plane itself. A large
+/// padding query can reach beyond the stored band and visits all strokes.
+pub fn SculptField.touches(f: view SculptField, p: pe_math.Vec3, padding: f32 = 0.0f32) -> bool {
+    if !p.is_finite() || !std.f32.is_finite(padding) { return false }
+    let reach = padding + 0.0001f32 * f.step
+    if reach < f.step { return f.sample(p) <= reach }
+    for i in 0u64..f.tools.len() { if f.tools[i].value(p) <= reach { return true } }
+    false
+}

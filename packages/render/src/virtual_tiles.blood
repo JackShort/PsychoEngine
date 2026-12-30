@@ -200,14 +200,18 @@ pub fn VirtualResidency.table_words(r: VirtualResidency) -> Vec<u32> {
 }
 
 /// Converts per-layer CPU coverage scores for translucent/blended virtual surfaces into feedback bits.
-pub fn VirtualResidency.translucent_bits(r: VirtualResidency, scores: [f32], blended_only: bool) -> (Vec<u32>, bool) {
+pub fn VirtualResidency.translucent_bits(r: VirtualResidency, scores: [f32], blended_only: bool, clear_scores: [f32] = []) -> (Vec<u32>, bool) {
     let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
     let any = false
     if !r.active() { return (move bits, false) }
     for slot in 0u64..art.MAX_LAYERS {
         let .Some(e) = r.entries[slot] else { continue }
-        if blended_only && !r.blended[slot] { continue }
-        let score = if slot < scores.len() { scores[slot] } else { 0.0f32 }
+        // Preserve whole-layer demand for intrinsically blended maps.
+        // Otherwise only the visible see-through draws need a CPU request.
+        let score = if blended_only && !r.blended[slot] {
+            if slot >= clear_scores.len() { continue }
+            clear_scores[slot]
+        } else if slot < scores.len() { scores[slot] } else { 0.0f32 }
         if !std.f32.is_finite(score) || score <= 0.0f32 { continue }
         let target_edge = pe_math.f32_clamp(std.f32.sqrt(score) * 8192.0f32, 1024.0f32, e.edge.to_f32())
         let raw_lvl = std.f32.round(pe_math.f32_max(std.f32.log2(e.edge.to_f32() / target_edge), 0.0f32)).to_u32()
@@ -979,9 +983,9 @@ priv fn VirtualTiles.merged_bits(t: VirtualTiles) -> Vec<u32> {
     out
 }
 
-pub fn VirtualTiles.note_blended_demand(mut t: VirtualTiles, scores: [f32]) {
+pub fn VirtualTiles.note_blended_demand(mut t: VirtualTiles, scores: [f32], clear_scores: [f32] = []) {
     if !t.active() { return }
-    let (bits, any) = t.state.translucent_bits(scores, true)
+    let (bits, any) = t.state.translucent_bits(scores, true, clear_scores)
     if bits != t.translucent_bits || any != t.translucent_active {
         t.translucent_bits = move bits
         t.translucent_active = any

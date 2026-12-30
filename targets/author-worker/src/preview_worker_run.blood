@@ -7,6 +7,9 @@ namespace pe_player_desktop
 struct PweRun {
     script: Vec<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
     linked: Vec<world.Run<world.CompiledProgramModule<DesktopProgram>, pe_stock.DesktopPluginSet>> = []
+    // A private-state game publishes a report into the world run. Keep
+    // its guest beside that run, just as play and --route do.
+    recorded: Vec<DesktopCompiledBridge> = []
 }
 
 /// Preserve the plugin at the requested simulation tick, including compiled guests.
@@ -60,13 +63,36 @@ fn PweRun.open(
     req: std.json.Value,
     commands: Option<std.json.Value>,
     replay_at: u32,
+    root: str = "",
 ) -> Result<PweRun, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let out = PweRun {}
     let folder = pwe_j_str(req, "streamRoot") ?? (pwe_j_str(req, "sceneryRoot") ?? "")
     let tiles = desktop_navigation(folder, proj)?
-    if desktop_project_uses_compiled_pe_frame(proj) {
-        let linked = start_desktop_compiled_game(proj, seed)?
+    // Use only the folder the host loaded. Streaming and recording
+    // inputs can never select executable packages.
+    let sealed = pwe_sealed(root)
+    let link = desktop_uses_dev_game(root, proj, .None, sealed)?
+    let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    let private_state = match link {
+        .Some(dev) => dev.state_mode == .Recorded
+        .None => pe_linked.accepts(proj, source)?
+    }
+    if private_state {
+        let module = world.VenomScriptModule.for_script(source, proj.game.rules)
+        let run = world.Run.preview_with(proj, source, move module, pe_stock.DesktopPluginSet.new(), seed)?
+        if !tiles.is_empty() { let _ = run.install_navigation(tiles.view_of()) }
+        let bridge = DesktopCompiledBridge.open(proj, seed, run.plugins, run.state.play, .None, root, sealed)?
+        run.simulation = bridge.simulation.clone()
+        out.script.push(move run)
+        out.recorded.push(move bridge)
+        if out.load_private(proj, req, commands, replay_at) is .Err(why) {
+            out.close()
+            return .Err(why.clone())
+        }
+    } else if desktop_project_uses_compiled_pe_frame(proj) || link is .Some(_) {
+        let linked = start_desktop_compiled_game(proj, seed, .None, root, sealed)?
+        linked.simulation = desktop_simulation_identity(proj, link)
         if !tiles.is_empty() { let _ = linked.install_navigation(tiles.view_of()) }
         out.linked.push(move linked)
         if out.load_linked(req, commands, replay_at) is .Err(why) {
@@ -74,7 +100,6 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             return .Err(why.clone())
         }
     } else {
-        let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
         let module = world.VenomScriptModule.for_project(proj)
         let run = world.Run.preview_with(proj, source, move module, pe_stock.DesktopPluginSet.new(), seed)?
         if !tiles.is_empty() { let _ = run.install_navigation(tiles.view_of()) }
@@ -82,6 +107,18 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
         out.script.push(move run)
     }
     .Ok(move out)
+}
+
+fn PweRun.load_private(mut r: PweRun, proj: world.Project, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str> {
+    pe_linked.publish_opening(mut r.script[0u64], r.recorded[0u64].module)?
+    if req.get_view("recording") is .Some(value) && !(value is .Null) {
+        let recording = pwe_recording(value)?
+        if replay_at > recording.ticks { return .Err("Requested tick exceeds recording") }
+        route_dev_restore(mut r.script[0u64], mut r.recorded[0u64], recording)?
+        let _ = route_dev_seek(proj, mut r.script[0u64], mut r.recorded[0u64], replay_at)?
+        return .Ok(())
+    }
+    pwe_load_commands(mut r.script[0u64], req, commands)
 }
 
 fn PweRun.load_linked(mut r: PweRun, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str> {
@@ -98,6 +135,7 @@ fn PweRun.load_linked(mut r: PweRun, req: std.json.Value, commands: Option<std.j
 }
 
 fn PweRun.close(mut r: PweRun) {
+    if !r.recorded.is_empty() { r.recorded[0u64].close(); r.recorded.clear() }
     if !r.linked.is_empty() { r.linked[0u64].close_compiled(); r.linked.clear() }
 }
 
@@ -122,9 +160,17 @@ fn PweRun.recording(r: PweRun) -> world.Recording {
 }
 
 fn PweRun.step(mut r: PweRun) -> Result<(), str> {
+    if !r.recorded.is_empty() { return r.script[0u64].step_recorded(mut r.recorded[0u64].module) }
     if !r.linked.is_empty() { r.linked[0u64].step_compiled() } else { r.script[0u64].step() }
 }
 
 fn PweRun.step_n(mut r: PweRun, n: u32) -> Result<u32, str> {
+    if !r.recorded.is_empty() {
+        for _ in 0u32..n {
+            if !(r.script[0u64].state.result is .None) { break }
+            r.step()?
+        }
+        return .Ok(r.script[0u64].state.tick)
+    }
     if !r.linked.is_empty() { r.linked[0u64].step_compiled_n(n) } else { r.script[0u64].step_n(n) }
 }

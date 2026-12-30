@@ -2089,6 +2089,12 @@ def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict
             for eff, _ in effects:
                 runtime_tags.add(eff if eff.startswith("pe-") else f"pe-{eff}")
         cr_clean = _strip_blood_comments_keep_strings(cr_text)
+        # A shared rendering capability can have multiple providers and
+        # no package of its own. Check only named production constants.
+        runtime_tags.update(re.findall(
+            r'\bconst\s+RUNTIME_CAPABILITY_[A-Z0-9_]+\s*:\s*str\s*=\s*"(pe-[A-Za-z0-9_-]+)"',
+            cr_clean,
+        ))
         for m in re.finditer(r'runtime_without_effect\s*\([^,\n]+,\s*"(pe-[A-Za-z0-9_-]+)"\s*\)', cr_clean):
             runtime_tags.add(m.group(1))
 

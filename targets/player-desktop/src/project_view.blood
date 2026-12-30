@@ -6,11 +6,28 @@ namespace pe_player_desktop
 /// Synthesizes an in-memory binding for `rules` when `scripts/<rules>.venom` is absent on disk
 /// but unified auto-discovery finds a project manifest, convention `package.blood`, or `.blood` entry.
 priv fn read_folder_with_dev(root: str, dev_game: Option<str> = .None) -> world.Reading needs { std.sys.Fs } {
-    let game_text = text_or("${root}/game.json", "")
-    let scripts = texts_in("${root}/scripts", ".venom")
+    let texts = world.ProjectTexts {
+        game: text_or("${root}/game.json", "")
+        scenes: texts_in("${root}/scenes", ".scene.json")
+        scripts: texts_in("${root}/scripts", ".venom")
+        assets: texts_in("${root}/assets", ".asset.json")
+        material_functions: texts_in("${root}/material-functions", ".json")
+        materials: texts_in("${root}/materials", ".json")
+        material_instances: texts_in("${root}/material-instances", ".json")
+        ui: text_or("${root}/ui/config.json", "")
+    }
+    desktop_read_source_project(root, move texts, dev_game)
+}
+
+/// Folder play and preview must bind the same rules before validation.
+/// Keep the binding in memory so a preview never creates a scripts file.
+pub fn desktop_read_source_project(
+    root: str, move input: world.ProjectTexts, dev_game: Option<str>,
+) -> world.Reading needs { std.sys.Fs } {
+    let texts = move input
     let rules_id = ""
-    if !game_text.is_empty() {
-        if (try std.json.Value.parse(game_text)) is .Ok(gv) {
+    if !texts.game.is_empty() {
+        if (try std.json.Value.parse(texts.game)) is .Ok(gv) {
             if gv.get_view("rules") is .Some(.Str { value }) && !value.is_empty() {
                 rules_id = value.clone()
             }
@@ -18,23 +35,14 @@ priv fn read_folder_with_dev(root: str, dev_game: Option<str> = .None) -> world.
     }
     let synthesized_directive = ""
     let synthesized_game_script = ""
-    if !rules_id.is_empty() && !scripts.contains(rules_id) {
+    if !rules_id.is_empty() && !texts.scripts.contains(rules_id) {
         if pe_script.DevLink.discover(root, dev_game) is .Ok(.Some(link)) {
             synthesized_directive = link.directive.clone()
             synthesized_game_script = link.game_script()
-            let _ = scripts.insert(rules_id.clone(), synthesized_game_script.clone())
+            let _ = texts.scripts.insert(rules_id.clone(), synthesized_game_script.clone())
         }
     }
-    let reading = world.read_project_playable(world.ProjectTexts {
-        game: move game_text
-        scenes: texts_in("${root}/scenes", ".scene.json")
-        scripts: move scripts
-        assets: texts_in("${root}/assets", ".asset.json")
-        material_functions: texts_in("${root}/material-functions", ".json")
-        materials: texts_in("${root}/materials", ".json")
-        material_instances: texts_in("${root}/material-instances", ".json")
-        ui: text_or("${root}/ui/config.json", "")
-    })
+    let reading = world.read_project_playable(texts)
     if !synthesized_directive.is_empty() {
         // When running a statically linked (`PE_LINK_GAME`) player binary against a zero-stub
         // project folder, adopt the full manifest directive so `pe_linked.accepts` matches.

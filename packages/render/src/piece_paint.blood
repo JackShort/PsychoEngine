@@ -32,6 +32,7 @@ pub enum PieceBlend { Opaque, Masked, Translucent }
 pub struct ProgramRow {
     /// Stable table entry. The packed parameter row can change every picture.
     pub entry: u32 = std.u32.MAX
+    pub actor_values: bool = false
     pub custom: [u32; 4]
     pub params: u64 = 0u64
 }
@@ -48,6 +49,8 @@ pub const PROGRAM_SOLID_FADE: u32 = 65536u32
 pub struct PieceMaterial {
     /// Whether it has a program, and then which that is, or 0 if none could be made.
     pub programmable: bool = false
+    pub local_mask: bool = false
+    pub mask_on_override: bool = false
     pub master: u32 = 0u32
     pub flags: u32 = 0u32
     /// Whether that moves vertices, and how far at most, in metres
@@ -453,14 +456,16 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
     let (mat_color, mat_opacity) = (pe_math.Vec3.one(), 1.0f32)
     let (mat_emission, mat_repeat, mat_shading): (Option<f32>, Option<f32>, Option<world.Shading>) = (.None, .None, .None)
     let masked = false
+    let sleeping = false
     if ask.material is .Some(m) {
+        sleeping = m.mask_on_override && !(ask.program is .Some(row) && row.actor_values)
         if m.surface is .Some(s) {
             texture = .Some(s.slot)
             average = s.average
             roughness = 1.0f32
             metallic = 1.0f32
             if s.cutoff > 0.0f32 { cutoff = s.cutoff }
-        } else if m.for_slot && part.surface is .Some(_) {
+        } else if !m.local_mask && m.for_slot && part.surface is .Some(_) {
             texture = .None
             cutoff = 0.0f32
         }
@@ -475,7 +480,11 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
         if part.emission == 0.0f32 { mat_emission = m.emission }
         if std.f32.abs(part.repeat - 1.0f32) < 0.000001f32 { mat_repeat = m.repeat }
         mat_shading = m.shading
-        if m.blend is .Some(kind) {
+        if m.local_mask {
+            // A local mask is an extra coverage test. A cut must not
+            // reclassify opaque vertex data as alpha or change a map's cutoff.
+            masked = !sleeping
+        } else if m.blend is .Some(kind) {
             blend = kind == .Translucent
             if kind == .Masked { cutoff = pe_math.f32_max(m.cutoff, 0.001f32) }
             if kind == .Translucent { cutoff = 0.0f32 }
@@ -486,7 +495,9 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
     let over = ask.over ?? SlotWear {}
     let program: Option<ProgramRow> = .None
     if ask.material is .Some(m) {
-        if m.programmable { program = if ask.program is .None { m.bare_program() } else { ask.program } }
+        // Drop only the draw's program. The cached source keeps the entry
+        // and lease so a later actor edit can wake this piece.
+        if m.programmable && !sleeping { program = if ask.program is .None { m.bare_program() } else { ask.program } }
     }
     let row = program ?? ProgramRow { custom: [0u32; 4] }
     let says = |bit: u32| row.custom[0u64] != 0u32 && row.custom[2u64] & bit != 0u32
@@ -498,7 +509,7 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
     // The threshold counts for the alpha of material, vertex and texture together. The fading of an
     // actor stays apart from it and even.
     let mask = imported && cutoff > 0.0f32 && !blend
-    if mask && !masked { cutoff = cutoff / pe_math.f32_max(color[3u64], 0.00000001f32) }
+    if mask && (!masked || (ask.material is .Some(m) && m.local_mask)) { cutoff = cutoff / pe_math.f32_max(color[3u64], 0.00000001f32) }
     let emission = mat_emission ?? part.emission
     let glow = if imported { pe_math.Vec3.from_array(own.glow) } else { pe_math.Vec3.zero() }
     let (own_light, power) = (false, emission)

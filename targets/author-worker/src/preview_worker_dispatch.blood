@@ -243,7 +243,7 @@ priv struct PweRawTexts {
     assets: pe_codec.SortedMap<str>
 }
 
-priv fn pwe_read_project_with_texts(root: str) -> (world.Reading, PweRawTexts) needs { std.sys.Fs } {
+priv fn pwe_read_project_with_texts(root: str, dev_game: Option<str> = .None) -> (world.Reading, PweRawTexts) needs { std.sys.Fs } {
     let game = pwe_text_or("${root}/game.json", "")
     let scenes = pwe_texts_in("${root}/scenes", ".scene.json")
     let scripts = pwe_texts_in("${root}/scripts", ".venom")
@@ -269,8 +269,13 @@ priv fn pwe_read_project_with_texts(root: str) -> (world.Reading, PweRawTexts) n
         functions: texts.material_functions.clone_map()
         assets: texts.assets.clone_map()
     }
-    let reading = world.read_project_playable(texts)
+    let reading = if pwe_sealed(root) { world.read_project_playable(texts) }
+        else { desktop_read_source_project(root, move texts, dev_game) }
     (move reading, move raw)
+}
+
+priv fn pwe_sealed(root: str) -> bool needs { std.sys.Fs } {
+    !root.is_empty() && (std.sys.Fs.exists("${root}/manifest.json") catch { _ => true })
 }
 
 priv struct PweFilmPrevious {
@@ -2262,7 +2267,7 @@ priv fn pwe_prepare_scene(
     commands_opt: Option<std.json.Value>,
     load_full_picture: bool,
 ) -> Result<PwePreparedScene, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
-    let (read, raw_texts) = pwe_read_project_with_texts(root)
+    let (read, raw_texts) = pwe_read_project_with_texts(root, desktop_dev_game_path(.None))
     if read.project.scene.entities.is_empty() && !read.issues.is_empty() {
         return .Err("project '${root}' has no scene entities to render")
     }
@@ -2311,7 +2316,7 @@ priv fn pwe_prepare_scene(
     let ocean: Vec<pe_ocean.OceanState> = []
     let debris = pe_destruction.DebrisFrame {}
     lead.close()
-    match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }) {
+    match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }, root) {
         .Ok(run) => {
             defer { run.close() }
             let trig_seq_id: Option<str> = .None
@@ -3017,6 +3022,7 @@ priv fn pwe_read_film_light(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_r
 }
 
 priv fn pwe_draw_with_effects(
+    mut skin: StillSkin,
     mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, a: world.Arcade,
     prep: PwePreparedScene, mut fluids: pe_fluids.FluidsPresentation, mut lead: PweFluidLead,
     mut water: pe_ocean.OceanPresentation,
@@ -3032,13 +3038,13 @@ priv fn pwe_draw_with_effects(
     }
     debris.prepare(mut k, scene.painter, scene.picture, prep.debris.tick, prep.debris.packets.view_of(), prep.alpha, scene.options.binding)?
     let wet = prep.fluids is .Some(_)
-    if !wet && !debris.active && !water.active { return scene.draw(mut k, a, prep.alpha) }
-    let sent = scene.draw_with_stages(mut k, a, prep.alpha,
+    if !wet && !debris.active && !water.active { return skin.draw(mut k, mut scene, a, prep.alpha) }
+    let sent = skin.draw_staged(mut k, mut scene, a, prep.alpha,
         { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
             if wet { fluids.encode(stage, ctx, mut e) }
             water.encode(stage, ctx, mut e, mut d)
             debris.encode(stage, ctx, mut e, mut d)
-        }, .None, false, false, false)?
+        })?
     if wet { fluids.check()? }
     water.check()?
     debris.check()?
@@ -3129,7 +3135,22 @@ priv fn pwe_render_stage_views_once(
     defer { if !keep_warm_gpu && lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
+    // #if pe-sdf
+    let mesh_patches = pack.project.plugin_enabled("sdf")
+    // #endif pe-sdf
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack.project)
+    // #endif pe-vegetation
+    let skin = StillSkin {}
+    let discover_skin_streams = false
+    // #if pe-deformer
+    discover_skin_streams = pack.project.plugin_enabled("deformer")
+    // #endif pe-deformer
     let rs = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
+        discover_skin_streams
+        // #if pe-sdf
+        mesh_patches
+        // #endif pe-sdf
         drawn: size
         shown: size
         tier: prep.picture.tier
@@ -3139,6 +3160,10 @@ priv fn pwe_render_stage_views_once(
         jitter: still.jitter
     })?
     rs.options.pages = .None
+    // #if pe-sdf
+    let sculpts = pe_sdf.SculptSurfaces {}
+    sculpts.present(mut rs.painter, mut keeper, a.poses)?
+    // #endif pe-sdf
     rs.sync_tick(a, prep.tick, true)
     rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
     rs.picture.lens.near = first_v.near ?? prep.picture.lens.near
@@ -3239,7 +3264,7 @@ priv fn pwe_render_stage_views_once(
             let scale = pwe_cut_error_scale(rs)
             while frames_drawn < PAGE_SETTLE_LIMIT && quiet < PAGE_SETTLE_CALM {
                 rs.stream(mut keeper, mut pack_files)?
-                let _ = rs.settle(mut keeper, a)?
+                let _ = skin.draw(mut keeper, mut rs, a, 1.0f32, true)?
                 let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
                 frames_drawn += 1u32
                 let served = pwe_serve_pages(ctx, mut keeper, mut rs, mut pack_files, mut pages_reader)?
@@ -3263,7 +3288,7 @@ priv fn pwe_render_stage_views_once(
             })
         }
 
-        if settle_tiles(ctx, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
+        if settle_tiles(ctx, mut skin, mut keeper, mut rs, a, prep.alpha, mut pack_files, maps_reader, tiles_reader)? is .Some(row) { virtual_tiles.push(row) }
 
         // Let bounced light (and any remaining textures/sky) settle before visible draws.
         let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
@@ -3287,7 +3312,7 @@ priv fn pwe_render_stage_views_once(
                         draws_overlay: false
                     })?
                 } else {
-                    let _ = rs.settle(mut keeper, a)?
+                    let _ = skin.draw(mut keeper, mut rs, a, 1.0f32, true)?
                     if !loading { sampled_view = true }
                 }
                 if !paged && !loading {
@@ -3310,20 +3335,26 @@ priv fn pwe_render_stage_views_once(
                 // In two steps: an element taken straight from the call would be copied with its whole world.
                 let held = boxed.view_of()
                 let previous: view PweFilmPrevious = held[0u64]
+                // #if pe-sdf
+                sculpts.present(mut rs.painter, mut keeper, previous.play.poses)?
+                // #endif pe-sdf
                 rs.sync_tick(previous.play, previous.tick, true)
                 rs.painter.replace_pieces(previous.pieces.rows.view_of(), previous.pieces.names.view_of())
                 rs.picture.lens.film = previous.film
                 if previous.data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
                 else { rs.direct(pe_render.SceneDirectives {}) }
-                let _ = rs.draw_lens(mut keeper, previous.play, previous.alpha, .Some(previous.lens), true)?
+                let _ = skin.draw(mut keeper, mut rs, previous.play, previous.alpha, false, .Some(previous.lens))?
                 let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                // #if pe-sdf
+                sculpts.present(mut rs.painter, mut keeper, a.poses)?
+                // #endif pe-sdf
             }
             rs.sync_tick(a, prep.tick, true)
             rs.painter.replace_pieces(prep.pieces.rows.view_of(), prep.pieces.names.view_of())
             rs.picture.lens.film = prep.film
             if prep.film_data is .Some(data) { rs.direct(pe_render.SceneDirectives.read(data, true)?) }
             else { rs.direct(pe_render.SceneDirectives {}) }
-            let _ = rs.draw_lens(mut keeper, a, prep.alpha, .Some(lens_cam), true)?
+            let _ = skin.draw(mut keeper, mut rs, a, prep.alpha, false, .Some(lens_cam))?
             let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
             let batch = rs.painter.encode_film_motion(mut keeper)?
             let answer = send_and_wait(ctx, mut keeper)?
@@ -3352,7 +3383,7 @@ priv fn pwe_render_stage_views_once(
                     draws_overlay: true
                 })?
             } else {
-                let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+                let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
                 sampled_view = true
             }
             if has_cuts {
@@ -3373,7 +3404,7 @@ priv fn pwe_render_stage_views_once(
             })?
         } else {
             rs.options.read = true
-            let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+            let _ = pwe_draw_with_effects(mut skin, mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
             rs.options.read = false
         }
         let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
@@ -3420,6 +3451,10 @@ priv fn pwe_render_stage_views_once(
             wgpu_ctx: ctx
             size
             rs: move rs
+            skin: move skin
+            // #if pe-sdf
+            sculpts: move sculpts
+            // #endif pe-sdf
             keeper: move keeper
             arcade: move a
             proj_stage: move proj
@@ -4398,7 +4433,7 @@ priv fn pwe_render_clip_audio(
     }
     let wav_path = pwe_j_str(req, "audioOut") ?? (if !worker_dir.is_empty() { "${worker_dir}/mix.wav" } else { "${out_dir}/mix.wav" })
 
-    let (read, raw_texts) = pwe_read_project_with_texts(root)
+    let (read, raw_texts) = pwe_read_project_with_texts(root, desktop_dev_game_path(.None))
     let proj_raw = read.project.clone_project()
     let proj = move read.project
     let audio_json = pwe_extract_play_audio_json(raw_texts.game)
@@ -4428,7 +4463,7 @@ priv fn pwe_render_clip_audio(
         .Some(rv) if rv.is_object() => pwe_j_u32(rv, "seed", proj.game.seed)
         _ => pwe_j_u32(req, "seed", proj.game.seed)
     }
-    let run = PweRun.open(proj, seed, req, .None, base_tick)?
+    let run = PweRun.open(proj, seed, req, .None, base_tick, root)?
     defer { run.close() }
     if run.state().tick < base_tick {
         let _ = run.step_n(base_tick)?

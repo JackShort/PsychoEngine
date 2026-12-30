@@ -33,6 +33,11 @@ pub struct ModelPagesSetup {
     pub keep: bool = true
     /// Bytes that the scene sends after the models, as far as they are known
     pub later: u64 = 0u64
+    // #if pe-mesh-patches
+    /// Optional retained mesh patches in the ordinary vertex and index buffers. Bytes, per buffer.
+    /// Both zero for scenes without runtime geometry. This never borrows the streaming allowance.
+    pub patch_bytes: [u64; 2] = [0u64; 2]
+    // #endif pe-mesh-patches
 }
 
 pub struct PagesRefused { pub why: str }
@@ -53,6 +58,12 @@ pub struct ModelNews {
 
 pub struct ModelPages {
     pub buffers: ModelBuffers
+    // #if pe-mesh-patches
+    /// Blocks and words addressable by resident catalogue pages. The
+    /// shared buffers may have an additional interval ahead of the pool.
+    catalogue_end: [u64; 2]
+    patches: PatchArena = PatchArena {}
+    // #endif pe-mesh-patches
     pub pool: PagePool
     /// What the cells want
     pub wants: ModelWants
@@ -174,6 +185,13 @@ pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, mut base: art.VisualStrea
     for g in c.groups { g.coarse_pages(mut coarse) }
     for page in coarse { pool.tell_coarse(page) }
     let room = pool.size()
+    // #if pe-mesh-patches
+    // The mover preserves this region on a pool resize. Neither streamed pages nor
+    // foundation indices are displaced within their own address spaces.
+    let catalogue_end = fixed
+    let patches = PatchArena.reserve(fixed, setup.patch_bytes, setup.binding)?
+    for i in 0u64..2u64 { fixed[i] += patches.room[i] }
+    // #endif pe-mesh-patches
     let whole = [fixed[0u64] + room[0u64].to_u64(), fixed[1u64] + room[1u64].to_u64()]
     for (what, bytes) in [("vertices", std.u64.saturating_mul(whole[0u64], MODEL_BLOCK)), ("indices", std.u64.saturating_mul(whole[1u64], 4u64))] {
         if bytes > setup.binding || whole[0u64] > art.VISUAL_PACK_MOST_BLOCKS {
@@ -214,6 +232,9 @@ pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, mut base: art.VisualStrea
     if !sizes.is_empty() { for _ in 0u64..count { empty.push([]) } }
     let blocks_most = std.num.min(setup.binding / MODEL_BLOCK, art.VISUAL_PACK_MOST_BLOCKS)
     ModelPages {
+        // #if pe-mesh-patches
+        catalogue_end, patches: move patches
+        // #endif pe-mesh-patches
         buffers, wants, pooled: !sizes.is_empty(), pool, native: setup.native, largest: largest_page, mover
         most: [
             std.num.min(blocks_most - fixed[0u64], std.u32.MAX.to_u64()).to_u32()
@@ -589,7 +610,11 @@ priv fn ModelPages.install_for_good(mut p: ModelPages, mut k: Keeper, c: art.Cat
     if p.finer[at] is .Some(_) { fail PagesRefused { why: "duplicate visual detail page" } }
     let size = card.size()
     let (blocks, words, vertices, deltas) = (p.placed[0u64], p.placed[1u64], p.placed[2u64], p.placed[3u64])
-    if blocks + size[0u64] > p.buffers.fixed[0u64] || words + size[1u64] > p.buffers.fixed[1u64] || deltas + card.stream.deltas.len() > p.deltas {
+    let limit = p.buffers.fixed
+    // #if pe-mesh-patches
+    limit = p.catalogue_end
+    // #endif pe-mesh-patches
+    if blocks + size[0u64] > limit[0u64] || words + size[1u64] > limit[1u64] || deltas + card.stream.deltas.len() > p.deltas {
         fail PagesRefused { why: "model page exceeds allocation" }
     }
     card.settle(blocks.to_u32())

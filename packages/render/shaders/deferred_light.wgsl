@@ -473,47 +473,6 @@ fn df_hair_sun(p: vec3f, n: vec3f, plane: vec3f, dye: vec3f, px: vec2f) -> vec4f
 
 fn df_scene_sun(p: vec3f) -> vec3f { return sunlight() * cloud_shadow(p); }
 
-// Foliage bend stir for TAA reactive mask (1:1 with `main.wgsl::bend_stir`)
-fn df_bend_local(d: vec3f, turn: vec4f) -> vec3f {
-    let t = -2.0 * cross(turn.xyz, d);
-    return d + turn.w * t - cross(turn.xyz, t);
-}
-
-fn df_bend_up(q: vec4f) -> vec3f {
-    return vec3f(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x));
-}
-
-fn df_bend_stir(p: vec3f) -> f32 {
-    if (f.bend.z == 0u) { return 0.0; }
-    let near = p - f.bends[select(64u, 0u, f.bend.x > 0u)].base.xyz;
-    if (dot(near, near) > bitcast<f32>(f.bend.w)) { return 0.0; }
-    let n_now = min(f.bend.x, 64u);
-    let n_old = min(f.bend.y, 64u);
-    if ((n_now | n_old) == 0u) { return 0.0; }
-    var most = 0.0;
-    for (var i = 0u; i < n_now; i++) {
-        let b = f.bends[i];
-        let heat = b.reach.w;
-        if (heat <= most) { continue; }
-        let d = p - b.base.xyz;
-        if (dot(d, d) > 2.0 * b.reach.x + 0.2451) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let gap = length(max(vec3f(abs(q.x) - b.size.x, max(q.y - b.size.y, -q.y), abs(q.z) - b.size.z), vec3f(0.0)));
-        most = max(most, heat * (1.0 - smoothstep(b.size.w, b.size.w + 0.35, gap)));
-    }
-    for (var i = 0u; i < n_old; i++) {
-        let b = f.bends[64u + i];
-        let heat = b.reach.w;
-        if (heat <= most) { continue; }
-        let d = p - b.base.xyz;
-        if (dot(d, d) > 2.0 * b.reach.x + 0.2451) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let gap = length(max(vec3f(abs(q.x) - b.size.x, max(q.y - b.size.y, -q.y), abs(q.z) - b.size.z), vec3f(0.0)));
-        most = max(most, heat * (1.0 - smoothstep(b.size.w, b.size.w + 0.35, gap)));
-    }
-    return most;
-}
-
 // ---------------------------------------------------------------------------
 // Zero-Aliasing Lean G-Buffer Ext Helpers (avoids 60-float struct VGPR bloat!)
 // ---------------------------------------------------------------------------
@@ -665,7 +624,9 @@ fn df_morph_vertex(v: ModelVertex, refs: u32, index: u32) -> DfShapeSample {
         let base = head + (i + 1u) * 4u;
         let first = df_morph_address(df_model_deltas[base], vertex);
         if (first == 0u) { continue; }
-        let scale = bitcast<f32>(df_model_deltas[base + 1u]);
+        // The sign marks a transient target for fitted paint. Only the
+        // weights may reverse displacement in the rendered poses.
+        let scale = abs(bitcast<f32>(df_model_deltas[base + 1u]));
         let weight = bitcast<f32>(df_model_deltas[base + 2u]);
         let prior = bitcast<f32>(df_model_deltas[base + 3u]);
         let xy = unpack2x16snorm(df_model_deltas[first]);
@@ -707,85 +668,12 @@ fn df_slab_displacement(local_p: vec3f, world_n: vec3f, slab: vec4u) -> vec3f {
     return normalize(world_n + vec3f(1e-20)) * (h * scale);
 }
 
-fn df_model_wind(rest_p: vec3f, root: vec3f, norm_w: f32, refs_z: u32, flags: u32, t: f32) -> vec3f {
-    let fam = (refs_z >> 8u) & 7u;
-    if ((fam != 0u) && (fam != 6u)) { return vec3f(0.0); }
-    let amp_bits = (refs_z >> 18u) & 127u;
-    let w = max(0.0, norm_w);
-    let wind = f.weather.x;
-    if ((amp_bits == 0u) || (w <= 0.0) || (wind == 0.0)) { return vec3f(0.0); }
-    let a = f32(amp_bits) / 127.0;
-    let amp = 2.0 * a * a;
-    let fine = (flags >> 8u) & 127u;
-    let flut = f32((refs_z >> 25u) & 15u) * (0.5 / 15.0) + f32(fine) * (1.0 / 7500.0);
-    let freq = 0.5 + f32((refs_z >> 29u) & 7u) * 0.5;
-    let abs_w = abs(wind);
-    let w_mag = min(abs_w, 3.0 + 0.25 * max(0.0, abs_w - 3.0));
-    let w_eff = sign(wind) * w_mag;
-    let gust_dir = vec2f(0.9325048, 0.3611576);
-    let cross_dir = vec2f(-0.3611576, 0.9325048);
-    let site = select(root.xz, rest_p.xz, fine != 0u);
-    let phase = select(vec2f(0.27, 0.19), vec2f(-0.49, 0.37), fine != 0u);
-    let root_phase = dot(site, phase);
-    let front = dot(site, gust_dir) * 0.09;
-    let root_lag = origin_phase(vec3f(phase.x, 0.0, phase.y), 10.0);
-    let front_lag = origin_phase(vec3f(gust_dir.x, 0.0, gust_dir.y) * 0.09, 10.0);
-    let tau_t = t * freq;
-    let primary = sin(tau_t * 1.45 - front + root_phase - (root_lag - front_lag))
-        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + root_phase * 1.7 - (root_lag * 1.7 - front_lag * 1.6));
-    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase(vec3f(0.0, 0.25, 0.0), 1.0)));
-    let lean = 0.35 + 0.65 * primary;
-    let xz = (gust_dir * lean + cross_dir * lateral) * (amp * w * w_eff);
-    let droop = -0.18 * length(xz);
-    let f_phase = rest_p.x * 2.31 + rest_p.y * 1.77 - rest_p.z * 1.93 + root_phase;
-    let f_lag = origin_phase(vec3f(2.31, 1.77, -1.93), 10.0) + root_lag;
-    let flutter = vec3f(
-        sin(tau_t * 4.6 + f_phase - f_lag),
-        0.55 * cos(tau_t * 5.3 + f_phase * 1.3 - f_lag * 1.3),
-        cos(tau_t * 4.1 - f_phase * 0.8 + f_lag * 0.8),
-    ) * (flut * w * w_mag);
-    return vec3f(xz.x, droop, xz.y) + flutter;
-}
+// Match both frames of forward coverage and its reactive mask.
+/*OE_FOLIAGE*/
 
-fn df_foliage_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
-    var p = at;
-    var sweep = vec3f(0.0);
-    var total = 0.0;
-    for (var i = 0u; i < min(count, 64u); i++) {
-        let b = f.bends[first + i];
-        let outward = b.reach.z < 0.0;
-        let d = select(p, at, outward) - b.base.xyz;
-        if (dot(d, d) > b.reach.x) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let drop = q.y + max(0.0, b.reach.z);
-        if (drop <= 0.0) { continue; }
-        let outside = max(vec3f(abs(q.x) - b.size.x, q.y - b.size.y, abs(q.z) - b.size.z), vec3f(0.0));
-        if (dot(outside, outside) >= b.size.w * b.size.w) { continue; }
-        let press = b.base.w * (1.0 - smoothstep(0.0, b.size.w, length(outside))) * min(1.0, weight * b.reach.y);
-        let up = df_bend_up(b.turn);
-        let press_dist = drop * press;
-        if (!outward) { p -= up * press_dist; continue; }
-        let radial = d - up * q.y;
-        let soft = 0.32 * min(b.size.x, b.size.z);
-        let side = radial * inverseSqrt(dot(radial, radial) + soft * soft);
-        let curve = (-b.reach.z) * (0.43 + 0.57 * sqrt(weight));
-        let influence = press_dist * press_dist;
-        sweep += (side * curve - up) * (press_dist * influence);
-        total += influence;
-    }
-    if (total > 0.0) { p += sweep / total; }
-    return p;
-}
-
-fn df_model_foliage(rest_p: vec3f, root: vec3f, norm_w: f32, refs_z: u32, flags: u32, old: bool) -> vec3f {
-    var p = rest_p + df_model_wind(rest_p, root, norm_w, refs_z, flags, select(f.eye.w, f.view.w, old));
-    let count = select(f.bend.x, f.bend.y, old);
-    if ((count == 0u) || (norm_w <= 0.0) || ((flags & 32768u) != 0u)) { return p; }
-    let fam = (refs_z >> 8u) & 7u;
-    if (((fam != 0u) && (fam != 6u)) || (((refs_z >> 18u) & 127u) == 0u)) { return p; }
-    if ((count >= 4u) && outside_pressure(p)) { return p; }
-    let first = select(0u, 64u, old);
-    return df_foliage_press(p, norm_w, first, count);
+fn df_bend_stir(p: vec3f, is_viewmodel: bool) -> f32 {
+    if (is_viewmodel) { return 0.0; }
+    return bend_stir(p);
 }
 
 fn df_plant_normal(n: vec3f, delta: vec3f, height: f32) -> vec3f {
@@ -837,8 +725,8 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
     }
     let rest_p = (m * vec4f(shape.point, 1.0)).xyz + df_slab_displacement(shape.point, disp_n, slab);
     let rest_old = (old_m * vec4f(shape.previous, 1.0)).xyz + df_slab_displacement(shape.previous, old_disp_n, slab);
-    let p = df_model_foliage(rest_p, m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, false);
-    let old_p = df_model_foliage(rest_old, old_m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, true);
+    let p = model_foliage(rest_p, m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, false);
+    let old_p = model_foliage(rest_old, old_m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, true);
     var o: DfVisModelVarying;
     o.pos = f.clip * vec4f(p, 1.0);
     o.old = f.previous * vec4f(old_p, 1.0);
@@ -2557,10 +2445,7 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
     if (model_slot) {
         vel = unpack2x16float(textureLoad(df_vis_gbuf1, px, 0).y);
     }
-    var reactive = select(0.0, 0.64, (flags & DF_GBUF_REACTIVE) != 0u);
-    if ((f.bend.z != 0u) && !is_viewmodel) {
-        reactive = max(reactive, df_bend_stir(p));
-    }
+    let reactive = max(select(0.0, 0.64, (flags & DF_GBUF_REACTIVE) != 0u), df_bend_stir(p, is_viewmodel));
 
     var c = vec3f(0.0);
     var color_alpha = 0.0;

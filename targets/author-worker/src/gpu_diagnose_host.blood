@@ -340,6 +340,7 @@ priv fn gd_prepare_cells(
 
 priv fn gd_draw_step(
     ctx: u64,
+    mut skin: StillSkin,
     mut k: pe_render.Keeper,
     mut running: pe_stage.RunningScene,
     play: world.Arcade,
@@ -363,7 +364,23 @@ priv fn gd_draw_step(
     }
     running.sample_decals(play, alpha)
     running.sample_particles(mut k, play, alpha, .Some(cut))?
-    let _ = running.painter.next(mut k, running.picture, pe_render.Onset { cut, jitter: false, read, unseen })?
+    let how = pe_render.Onset { cut, jitter: false, read, unseen }
+    // #if pe-deformer
+    // Diagnostics have already sampled the exact requested pose and lights.
+    // Preserve those, and publish the job only after the camera's joint upload.
+    if !running.motion.deformer_opt_ins.is_empty() {
+        let _ = prepare_deformers(mut skin.host, mut skin.ml, mut k, mut running, cut)?
+        let dispatched = skin.host.dispatch_count
+        defer { running.note_dq_deform_updates(skin.host.dispatch_count - dispatched) }
+        let _ = running.painter.next_views_deformed(mut k, mut running.picture, how, [], running.options.shown,
+            { _point: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            { mut live: pe_render.LivingModels, mut card: pe_render.Keeper =>
+                skin.host.enqueue_vertex_jobs(mut live, mut card)
+            })?
+        return gd_send_and_hear(ctx, mut k, mut running)
+    }
+    // #endif pe-deformer
+    let _ = running.painter.next(mut k, running.picture, how)?
     gd_send_and_hear(ctx, mut k, mut running)
 }
 
@@ -489,7 +506,22 @@ priv fn gd_run_once(
 
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(tier.is_compact(), move shoreline)
+    // #if pe-sdf
+    let mesh_patches = pack.project.plugin_enabled("sdf")
+    // #endif pe-sdf
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack.project)
+    // #endif pe-vegetation
+    let skin = StillSkin {}
+    let discover_skin_streams = false
+    // #if pe-deformer
+    discover_skin_streams = pack.project.plugin_enabled("deformer")
+    // #endif pe-deformer
     let running = pe_stage.RunningScene.open(mut keeper, move pack, run.state().play, pe_stage.SceneOptions {
+        discover_skin_streams
+        // #if pe-sdf
+        mesh_patches
+        // #endif pe-sdf
         drawn: [width, height]
         shown: [width, height]
         tier
@@ -534,6 +566,10 @@ priv fn gd_run_once(
     running.picture.air.clouds = .Some(planet_clouds(pe_atmosphere.ResolvedClouds.resolve(pe_atmosphere.SkyEnvironment.of(eff_env), weather)))
 
     // Sync initial poses at `prev_tick`
+    // #if pe-sdf
+    let sculpts = pe_sdf.SculptSurfaces {}
+    sculpts.present(mut running.painter, mut keeper, run.state().play.poses)?
+    // #endif pe-sdf
     running.tick(run.state().play)
     running.ticks = prev_tick
     let feed = StreamedCellFeed {}
@@ -544,12 +580,12 @@ priv fn gd_run_once(
     defer { maps.close(); tiles.close(); pages.close() }
     for step_i in 0u32..160u32 {
         running.stream(mut keeper, mut files)?
-        let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, step_i == 0u32, false, true, lights, 1.0f32)?
+        let _ = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, prev_sec, step_i == 0u32, false, true, lights, 1.0f32)?
         let (m_busy, p_busy) = (maps.step(), pages.step())
         let _ = read_wanted(tiles)
         if step_i >= 4u32 && !m_busy && !p_busy && !running.is_loading(files) { break }
     }
-    let waited = settle_tiles(ctx, mut keeper, mut running, run.state().play, 1.0f32, mut files, maps, tiles)?
+    let waited = settle_tiles(ctx, mut skin, mut keeper, mut running, run.state().play, 1.0f32, mut files, maps, tiles)?
 
     // The fields which had placeholders when settling began now see
     // the uploaded mesh pages, including a diagnosis of tick zero.
@@ -562,7 +598,7 @@ priv fn gd_run_once(
     let warm_n = std.num.max(warmup, 1u32)
     for wi in 0u32..warm_n {
         running.stream(mut keeper, mut files)?
-        let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, wi == 0u32, false, false, lights, 1.0f32)?
+        let _ = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, prev_sec, wi == 0u32, false, false, lights, 1.0f32)?
         let _ = maps.step()
         let _ = pages.step()
         let _ = read_wanted(tiles)
@@ -574,6 +610,9 @@ priv fn gd_run_once(
         if run.state().tick != tick {
             return .Err("The run ended before the requested tick ${tick}")
         }
+        // #if pe-sdf
+        sculpts.present(mut running.painter, mut keeper, run.state().play.poses)?
+        // #endif pe-sdf
         running.tick(run.state().play)
         focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
         if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, alpha)? }
@@ -584,7 +623,7 @@ priv fn gd_run_once(
     let pre_cam = run.state().play.camera
 
     let cur_sec = seconds.to_f32()
-    let commit_rep = gd_draw_step(ctx, mut keeper, mut running, run.state().play, cur_sec, false, true, false, lights, alpha)?
+    let commit_rep = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, cur_sec, false, true, false, lights, alpha)?
     let total_val_errs = commit_rep.validation_errors
 
     // Read back committed `presented` RGBA8 frame & write `<out_dir>/presented.png`

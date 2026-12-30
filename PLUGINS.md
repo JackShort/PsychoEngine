@@ -1,12 +1,12 @@
 # PsychoEngine Plugin Developer Guide (Venom v4)
 
-First-party plugins in this repository use the [MIT license](LICENSE) (Copyright (c) 2026 John Osman-Short) and ship compiled directly inside PsychoEngine's **51-package Venom workspace** ([`workspace.blood`](workspace.blood)).
+First-party plugins in this repository use the [MIT license](LICENSE) (Copyright (c) 2026 John Osman-Short) and ship compiled directly inside PsychoEngine's Venom workspace ([`workspace.blood`](workspace.blood)).
 
 ## Two-tier plugin architecture
 
 PsychoEngine has two tiers of extensions, both 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI):
 
-1. **Tier 1 — Compiled Venom Plugin Packages (`plugins/*`)**: High-performance simulation, rendering, and authoring subsystems written in pure Venom and paired with preserved `.wgsl` shaders (`plugins/*/`). Statically compiled into PsychoEngine assembly targets (`targets/pe`, `targets/player-desktop`, `targets/player-web`) with zero secondary VM overhead, zero ABI marshalling, compile-time `@deterministic` and `@gpu_layout` checking, and zero runtime cost when a project does not enable the plugin.
+1. **Tier 1 — Compiled Venom Plugin Packages (`plugins/*`)**: High-performance simulation, rendering, and authoring subsystems written in pure Venom and paired with preserved `.wgsl` shaders (`plugins/*/`). Statically compiled into PsychoEngine assembly targets (`targets/pe`, `targets/player-desktop`, `targets/player-web`) with zero secondary VM overhead, zero ABI marshalling, compile-time `@deterministic` and `@gpu_layout` checking, and build-time selection for custom players.
 2. **Tier 2 — Pure-Venom Kits (`packages/pe-kits/` & `kits/*`)**: Portable, pure-Venom gameplay libraries (`world.GameplayModule`, `caps: []`, `@deterministic`, `--fuel`-metered), component schemas, `.venom` script templates, prefabs, and scenes managed via `pe_kits.KitRegistry` and `kit.*` operations. Kits declare any Tier 1 compiled plugins they depend on via `"requiresPlugins": ["ocean", ...]` in `kit.json`; applying a kit validates that every listed plugin is registered and enabled in `game.pluginConfigs`.
 
 ---
@@ -141,7 +141,7 @@ pub struct WaveParamsGpu {
 - **Project & entity data**: Project configuration lives under `game.pluginConfigs.<id>`; per-entity component payloads live under `entity.components.PluginData["<id>.<Comp>"]` and enter project validation and replay fingerprints.
 - **Topological ordering**: `SimRegistry` sorts all registered plugins canonically by `dependencies()` and `optional_dependencies()`, atomically rejecting cycles on registration and verifying required-dependency closure via `validate_enabled`.
 
-### Native `--plugins=...` pruning (`pe build --custom`)
+### Choosing plugins for a custom player (`pe build --custom`)
 
 ```sh
 # A desktop player with the plugins that game.json names and one that comes with the game
@@ -151,21 +151,31 @@ pub struct WaveParamsGpu {
 ./pe build --custom --target desktop --plugins ocean,atmosphere --output ./dist/player --release
 ```
 
-The output is a workspace that can be built by itself: a small program, copies of the engine's packages that it needs, and the plugins. `custom-build.json` says what became of each plugin. **The player opens no window yet.** `player --about` names its plugins, and `player --check PROJECT` reads a project and starts them. `--force` replaces an older player and nothing else.
+The output is a standalone workspace. `custom-build.json` records the links, presentation providers and simulation slots. Desktop players report their selection with `--about` and accept `--check PROJECT`. Use `--compile` for the executable or WebAssembly build. See `pe build --custom --help` for target options.
 
-`--target web` and `--target pe` only write a manifest and the list of the plugins so far. `--compile` and `--add-plugin` are errors there.
+Keep new generators and simulations under `plugins/`. A basic crowd game should pay for the pose and draw operations it uses. Leave only shared primitives and small data contracts in core. Enclose optional fields, adapters and call sites in paired `// #if pe-<name>` and `// #endif pe-<name>` lines so the custom player can discard them before compilation. A runtime boolean alone leaves the code in the binary.
 
-**A plugin of your own** is a package with two types: `SimState`, and `Sim<O>`, which implements `world.WorldPlugin<SimState, O>`. Its hooks get the project, the ground, the physics, the poses and the services of the other plugins ([`plugin_contract.blood`](packages/world/src/plugin_contract.blood)). [`tests/fixtures/stand-in-units`](tests/fixtures/stand-in-units) is a whole one. A game turns it on in `game.pluginConfigs` by its ID, and a player without that plugin refuses the game. The engine's own plugins do not have this contract yet, so a player lists them under `notInWorld`.
+For example, `pe-sdf` selects a retained surface provider. It uses the ordinary skin palette and render passes and has no tick slot. Configure `pluginConfigs.sdf` and [budget the dynamic geometry](docs/materials.md#local-cut-surfaces) in the game. The two build options are independent.
+
+The custom player resolves the `pe-mesh-patches` capability in [custom_runtime.blood](targets/pe/src/custom_runtime.blood). Core can retain opaque per-actor edits, bind palettes and replace geometry without importing a surface provider. Keep provider code behind its own package guard, such as `// #if pe-sdf`. Another generator can select the same capability without linking the field extractor.
+
+```sh
+./pe build --custom --target desktop --plugins sdf --output ./dist/surfaces --release
+./pe build --custom --target web --plugins destruction --output ./dist/fracture --release
+```
+
+**A plugin of your own** is a package with two types: `SimState`, and `Sim<O>`, which implements `world.WorldPlugin<SimState, O>`. Its hooks get the project, the ground, the physics, the poses and the services of the other plugins ([`plugin_contract.blood`](packages/world/src/plugin_contract.blood)). [`tests/fixtures/stand-in-units`](tests/fixtures/stand-in-units) is a whole one. A game turns it on in `game.pluginConfigs` by its ID, and a player without that plugin refuses the game.
 
 ### Static registration across the 3 Venom assembly targets
 
-- **`targets/pe/` (`pe`, `10.27 MiB`):** Links `engine`, `world`, `art`, `interface`, `pe-script`, `pe.ffi.{codecs,net-tls}`, and **all 22/22 compiled Tier 1 plugins** (`266` plugin commands + `65` core = `331` total commands, `120` schemas, `274` direct MCP tools, `0` GPU dependencies).
-- **`targets/player-desktop/` (`psychoengine-player`, `6.86 MiB`):** Links `art`, `world`, `interface`, full `render`, **15 runtime/visual/network plugins**, and isolated native FFI (`pe.ffi.{sdl3,wgpu,crash,codecs,net-tls}` + `objc`) — zero author-only plugins, zero `engine`, zero `pe-script`.
-- **`targets/player-web/` (`player-web.wasm.br`, `1.28 MiB`):** Freestanding `wasm32-unknown-unknown` `cdylib` linking `art`, `world`, `interface`, full `render`, and **15 runtime/visual/network plugins** — `caps: []`, **`0` FFI**, **`0` Rust staticlibs**, **`0` host imports**, zero author-only plugins.
+- [The CLI](targets/pe/package.blood) owns the authoring catalog and selects simulation and presentation providers.
+- [Desktop](targets/player-desktop/package.blood) and [web](targets/player-web/package.blood) players consume the runtime plugins. Stock players link a broad set for development. Use custom targets to exclude unselected packages from production.
 
-### All 22 compiled Tier 1 Venom plugins (`plugins/*`)
+### Registered Tier 1 Venom plugins
 
-#### Group A — Simulation, rendering & authoring plugins (11)
+The following IDs come from the [CLI registry](targets/pe/src/plugins.blood). Count IDs when checking a selection. Some packages under `plugins/` support other features without a separate menu entry, including [voice chat](plugins/voip/) and [offline path tracing](plugins/path-tracer/).
+
+#### Group A — Simulation, rendering & authoring plugins (12)
 
 | Package | Venom Source | Plugin ID | Preserved WGSL | Cmds / Schemas | Services & Domain |
 | --- | --- | --- | --- | ---: | --- |
@@ -179,6 +189,8 @@ The output is a workspace that can be built by itself: a small program, copies o
 | `pe-animation` | `plugins/character-animation` | `character-animation` (`animation`) | — | `9 / 25` | **`PoseProvider`**: animation graphs, rig IK/FBIK, motion matching, attention, physical puppet, facial speech |
 | `pe-vehicles` | `plugins/vehicles` | `vehicles` | — | `9 / 6` | Modular powertrains, suspension, tires, propulsion, aerofoils, hover, detachable modules |
 | `pe-destruction` | `plugins/destruction` | `destruction` | `plugins/destruction/` (`4`) | `17 / 10` | Structural fracture graphs, support paths, rigid-body handoff, cosmetic debris |
+| `pe-sdf` | [plugins/sdf](plugins/sdf) | `sdf` | — | `0 / 0` | Object-local distance fields, skinned surface extraction and segment queries |
+| `pe-deformer` | [plugins/deformer](plugins/deformer) | `deformer` | — | `0 / 0` | [Dual-quaternion skinning](docs/models.md#dual-quaternion-skinning), soft body surfaces and ML deformation on selected figures |
 | `pe-crowds` | `plugins/crowds` | `crowds` | `plugins/crowds/` (`4`) | `9 / 2` | Crowd steering, formations, flow fields, reservation queues, pedestrian districts, GPU crowds |
 
 #### Group B — Optional runtime & networking plugins (4)
@@ -202,7 +214,7 @@ The output is a workspace that can be built by itself: a small program, copies o
 | `pe-fluid-studio` | `plugins/fluid-studio` | `fluid-studio` | `plugins/fluid-studio/` (`31`) | `4 / 1` | Offline authoring solver & recipe bakery for smoke, fire, steam, and explosion simulations |
 | `pe-light-baker` | `plugins/light-baker` | `light-baker` | — | `2 / 1` | Offline `PELIGHT1` path-traced bounce light baking, probe wall-distance marching, worst-tile inspection |
 
-*(Total: **22 / 22 compiled Tier 1 plugins**, **266 plugin commands**, **120 component schemas**, `0` command or MCP tool collisions.)*
+The **24 registered plugins** provide **266 plugin commands** and **120 component schemas**. No commands or MCP tools share a name.
 
 ---
 

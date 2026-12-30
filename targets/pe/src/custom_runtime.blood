@@ -17,54 +17,118 @@ priv fn runtime_span(text: str, from: str, until: str) -> Result<str, engine.Eng
     .Ok(text[a..b].clone())
 }
 
-fn runtime_without_effect(source: str, package_name: str) -> Result<str, engine.EngineFault> {
-    let marker = "// #if ${package_name}"
-    let end_marker = "// #endif ${package_name}"
-    let body = source.clone()
-    while body.contains(marker) {
-        let section = runtime_span(body, marker, end_marker)?
-        body = body.replace("${section}${end_marker}", "")
+/// Package gates follow the plugin manifests. Only capabilities shared
+/// across providers have a name without a corresponding package.
+priv const RUNTIME_CAPABILITY_MESH_PATCHES: str = "pe-mesh-patches"
+
+/// A directive occupies a comment line by itself. The spelling is exact:
+/// references in prose, longer package names and inline comments are inert.
+priv fn runtime_directive(comment: str) -> Option<(bool, str)> {
+    let close = comment.starts_with("// #endif pe-")
+    if !close && !comment.starts_with("// #if pe-") { return .None }
+    let from = if close { 10u64 } else { 7u64 }
+    let name = comment[from..comment.len()]
+    let bytes: [u8] = name
+    if bytes.len() <= 3u64 { return .None }
+    for i in 3u64..bytes.len() {
+        if bytes[i] != 45u8 && !is_blood_ident_byte(bytes[i]) { return .None }
     }
-    .Ok(move body)
+    .Some((close, name.clone()))
 }
 
-/// Fits a file of the stock player to the plugins that this one links. What stands between
-/// `// #if pe-ocean` and `// #endif pe-ocean` stays only with that plugin, and the state of each
-/// has the place in the slots that `linked_set_for` gave it, in the order of the package names.
-fn runtime_for_plugins(source: str, in_world: [str], features: RuntimeFeatures) -> Result<str, engine.EngineFault> {
-    let body = std.text.with_capacity(source.len())
-    let open = Vec.new<str>()
+@derive(Copy, Eq, Show)
+struct RuntimeFeatures {
+    web: bool = false
+    cinema: bool = false
+    network: bool = false
+    voip: bool = false
+}
+
+/// One pass over the original text, including nested gates. Copy spans of
+/// retained code verbatim. Verify the delimiters even inside a removed block.
+/// A web sequence can be present without a cinema simulation slot.
+fn PlayerFiles.runtime_sections(
+    p: view PlayerFiles, source: str, path: str, live_cinema: bool = false,
+) -> Result<str, engine.EngineFault> {
+    runtime_for_plugins(source, p.in_world.view_of(), RuntimeFeatures { cinema: live_cinema }, false, p.presentation.view_of(), path)
+}
+
+fn runtime_for_plugins(
+    source: str, in_world: [str], features: RuntimeFeatures, remap_slots: bool = true,
+    presenters: [str] = [], path: str = "runtime source",
+) -> Result<str, engine.EngineFault> {
+    if !source.contains("// #if pe-") && !source.contains("// #endif pe-") {
+        if remap_slots { return .Ok(runtime_slots(source, in_world)) }
+        return .Ok(source.clone())
+    }
+    // A core capability is a selection rule, not a package dependency.
+    // Future surface providers opt in here without importing each other.
+    let patches = runtime_slice_contains(presenters, "pe-sdf")
+    let bytes: [u8] = source
+    let out = ""
+    let stack = Vec.new<str>()
     let hidden = 0u64
-    for line in std.text.lines(source) {
-        let mark = line.trim()
-        if mark.starts_with("// #if ") {
-            let name = mark[7u64..mark.len()].clone()
-            if !plugin_linked(name, in_world, features) { hidden += 1u64 }
-            open.push(move name)
-        } else if mark.starts_with("// #endif ") {
-            let last = open.try_pop() ?? ""
-            if last != mark[10u64..mark.len()] { return .Err(refuse("player source closes '${mark}' after '${last}'")) }
-            if !plugin_linked(last, in_world, features) { hidden -= 1u64 }
-        } else if hidden == 0u64 {
-            body.push(line)
-            body.push("\n")
+    let keep = 0u64
+    let at = 0u64
+    while at < bytes.len() {
+        let start = at
+        at = next_blood_token(source, at)
+        if bytes[start] != 47u8 || start + 1u64 >= bytes.len() || bytes[start+1u64] != 47u8 { continue }
+        let line = start
+        while line > 0u64 && (bytes[line-1u64] == 32u8 || bytes[line-1u64] == 9u8) { line -= 1u64 }
+        if line > 0u64 && bytes[line-1u64] != 10u8 { continue }
+        let .Some((close, name)) = runtime_directive(source[start..at].trim()) else { continue }
+        if !close {
+            let active = runtime_slice_contains(in_world, name) || (features.cinema && name == "pe-cinema")
+                || (features.network && name == "pe-network") || (features.voip && name == "pe-voip")
+                || (name != "pe-cinema" && runtime_slice_contains(presenters, name))
+                || (name == RUNTIME_CAPABILITY_MESH_PATCHES && patches)
+            stack.push(move name)
+            if !active && hidden == 0u64 {
+                out.push(source[keep..line])
+                hidden = stack.len()
+            }
+        } else {
+            if stack.is_empty() || stack[stack.len()-1u64] != name {
+                return .Err(refuse("unmatched #endif ${name} in ${path} at byte ${start}"))
+            }
+            if hidden == stack.len() {
+                hidden = 0u64
+                keep = if at < bytes.len() { at + 1u64 } else { at }
+            }
+            let _ = try stack.pop()
         }
     }
-    if !open.is_empty() { return .Err(refuse("player source never closes '${open[0u64]}'")) }
-    for i in 0u64..in_world.len() {
-        if !in_world[i].starts_with("pe-") { continue }
-        let field = in_world[i][3u64..in_world[i].len()].clone()
-        body = body.replace("plugins.slots[0u64].${field}", "plugins.slots[0u64].p${i}")
+    if !stack.is_empty() {
+        let missing = stack[stack.len()-1u64]
+        return .Err(refuse("missing #endif ${missing} in ${path}"))
     }
-    .Ok(move body)
+    if keep == 0u64 { out = source.clone() }
+    else { out.push(source[keep..bytes.len()]) }
+    if remap_slots { return .Ok(runtime_slots(out, in_world)) }
+    .Ok(move out)
 }
 
-/// Sequences, the network and speech aren't part of the world, so they are asked for by themselves.
-priv fn plugin_linked(name: str, in_world: [str], features: RuntimeFeatures) -> bool {
-    if name == "pe-cinema" { return features.cinema }
-    if (name == "pe-network" && features.network) || (name == "pe-voip" && features.voip) { return true }
-    for one in in_world { if one == name { return true } }
+priv fn runtime_slice_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
     false
+}
+
+priv fn runtime_slots(source: str, in_world: [str]) -> str {
+    let body = source.clone()
+    // Target adapters share the generated registry's sorted package
+    // order. Presentation-only packages must never shift a SimState slot.
+    if body.contains("plugins.slots[0u64].") {
+        for j in 0u64..in_world.len() {
+            let package_name = in_world[j]
+            if !package_name.starts_with("pe-") { continue }
+            let field = namespace_of(package_name[3u64..package_name.len()].clone())
+            body = body.replace("plugins.slots[0u64].${field}", "plugins.slots[0u64].p${j}")
+        }
+    }
+    move body
 }
 
 priv fn runtime_function(text: str, signature: str) -> Result<str, engine.EngineFault> {
@@ -99,21 +163,10 @@ priv fn runtime_web_exports(source: str, ocean: bool) -> Result<str, engine.Engi
     .Ok(move text)
 }
 
-/// Target and optional non-`WorldPlugin` runtime features passed to `PlayerFiles.add_runtime_sources`.
-@derive(Copy, Eq, Show)
-struct RuntimeFeatures {
-    web: bool = false
-    cinema: bool = false
-    network: bool = false
-    voip: bool = false
-}
-
 fn PlayerFiles.add_runtime_sources(
-    mut p: PlayerFiles, root: str, features: RuntimeFeatures,
+    mut p: PlayerFiles, root: str, web: bool,
 ) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
-    let web = features.web
-    let live_cinema = features.cinema
-    let live_network = features.network
+    let live_cinema = web && p.presentation.contains("pe-cinema")
     let path = if web { "targets/player-web" } else { "targets/player-desktop" }
     let stock = if web { "pe_player_web" } else { "pe_player_desktop" }
     let ns = namespace_of(if web { WEB_PLAYER_PACKAGE } else { PLAYER_PACKAGE })
@@ -129,12 +182,16 @@ fn PlayerFiles.add_runtime_sources(
         if !file.ends_with(".blood")
             || file=="web_plugins.blood"
             || (web && file=="sequence_session.blood" && !live_cinema)
-            || (web && file=="network_client.blood" && !p.in_world.contains("pe-network") && !live_network)
+            || (web && file=="network_client.blood" && !p.in_world.contains("pe-network") && !p.presentation.contains("pe-network"))
             || file=="desktop_plugins.blood" || (!web && file.starts_with("gpu_")) { continue }
         let .Some(bytes) = src.get_view(file) else { continue }
         let text = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
-        let body = runtime_for_plugins(text, p.in_world.view_of(), features)?
+        let body = text
         let dest = file.clone()
+        // A Web sequence doesn't supply a camera simulation slot.
+        let sequence = live_cinema && (file=="lib.blood" || file=="game_session.blood" || file=="sequence_session.blood")
+        body = runtime_for_plugins(body, p.in_world.view_of(), RuntimeFeatures { web, cinema: sequence }, true,
+            p.presentation.view_of(), "${path}/src/${file}")?
         if web && file=="lib.blood" {
             body = runtime_web_exports(body,p.in_world.contains("pe-ocean"))?
             dest = "exports.blood"

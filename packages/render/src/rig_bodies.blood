@@ -23,12 +23,14 @@ struct BodyRows {
     bodies: std.Map<str, u64>
 }
 
-fn body_rows(c: SceneCast) -> BodyRows {
+fn body_rows(c: SceneCast) -> BodyRows { body_row_map(c.ragdolls, c.controllers) }
+
+fn body_row_map(links: [world.RagdollLink], ids: [str]) -> BodyRows {
     let rows = BodyRows { links: std.Map.new<str, u64>(), bodies: std.Map.new<str, u64>() }
-    if !c.ragdolls.is_empty() {
-        for i in 0u64..c.controllers.len() { rows.bodies.insert(c.controllers[i].clone(), i) }
-        for i in 0u64..c.ragdolls.len() {
-            let link: view world.RagdollLink = c.ragdolls[i]
+    if links.len() > 0u64 {
+        for i in 0u64..ids.len() { rows.bodies.insert(ids[i].clone(), i) }
+        for i in 0u64..links.len() {
+            let link: view world.RagdollLink = links[i]
             rows.links.insert(link.actor.clone(), i)
             for skin in link.skins { rows.links.insert(skin.clone(), i) }
         }
@@ -36,27 +38,68 @@ fn body_rows(c: SceneCast) -> BodyRows {
     move rows
 }
 
+/// A skinned mesh and a bone can share a source label. Keep the normal
+/// node resolver for all unique names and explicit indices. Only a body
+/// binding may break a tie, and only when every matching palette entry
+/// refers to one and the same node.
+priv fn linked_body_node(r: world.Rig, link: view world.RagdollLink, label: str) -> Option<u64> {
+    let ordinary = r.node(label)
+    if ordinary is .Some(_) || label.is_empty() || label.starts_with("#") { return ordinary }
+    // Most unresolved parts are simply absent from an accessory's rig.
+    // Avoid scanning its skin palettes for each of those names.
+    let named = for i in 0u64..r.nodes.len() {
+        if r.nodes[i].name == label { break true }
+    } else { false }
+    if !named { return .None }
+    let found: Option<u64> = .None
+    for skin in r.skins {
+        for i in skin.joints {
+            if i >= r.nodes.len() || r.nodes[i].name != label { continue }
+            if found is .Some(other) && other != i { return .None }
+            found = .Some(i)
+        }
+    }
+    let .Some(joint) = found else { return .None }
+    // Never introduce a second driver at an explicitly addressed node.
+    // RigPose.from_bodies consumes one sorted entry per node.
+    for part in link.parts {
+        if part.node.starts_with("#") && r.node(part.node) == found { return .None }
+    }
+    .Some(joint)
+}
+
 fn rig_bodies(mut rigs: Vec<BodyRig>, c: SceneCast, rows: BodyRows, actor: u64, r: world.Rig) -> Option<u32> {
-    if c.ragdolls.is_empty() || r.nodes.is_empty() { return .None }
-    if rows.links.lookup(c.shown[actor].id) is .Some(k) {
-        let link: view world.RagdollLink = c.ragdolls[k]
+    let .Some(rig) = bind_body_rig(c.ragdolls, rows, c.shown[actor].id, r) else { return .None }
+    let at = rigs.len().to_u32()
+    rigs.push(move rig)
+    .Some(at)
+}
+
+fn bind_body_rig(links: [world.RagdollLink], rows: BodyRows, actor: str, r: world.Rig) -> Option<BodyRig> {
+    if links.len() == 0u64 || r.nodes.is_empty() { return .None }
+    if rows.links.lookup(actor) is .Some(k) {
+        let link: view world.RagdollLink = links[k]
         if link.parts.is_empty() { return .None }
         let .Some(root) = rows.bodies.lookup(link.parts[0].body) else { return .None }
         let drivers = Vec.with_capacity<BodyDriver>(link.parts.len())
         for part in link.parts {
-            let .Some(node) = r.node(part.node) else { continue }
-            let .Some(row) = rows.bodies.lookup(part.body) else { continue }
+            let .Some(node) = linked_body_node(r, link, part.node) else { continue }
+            // Resolve once per visual, keeping the original target node and
+            // the existing interpolated body rows for every sampled pose.
+            let (source, offset, rotation) = match link.skin_driver(actor, part.node) {
+                .Some(pin) => (rows.bodies.lookup(pin.body), pin.offset, pin.node_rotation)
+                .None => (rows.bodies.lookup(part.body), part.offset, part.node_rotation)
+            }
+            let .Some(row) = source else { continue }
             drivers.push(BodyDriver {
-                node, row, offset: pe_math.Vec3.from_array(part.offset)
-                rotation: pe_math.Quat.from_array(part.node_rotation).normalize()
+                node, row, offset: pe_math.Vec3.from_array(offset)
+                rotation: pe_math.Quat.from_array(rotation).normalize()
             })
         }
         if drivers.is_empty() { return .None }
         drivers.sort_by({ a: BodyDriver, b: BodyDriver => a.node.cmp(b.node) })
-        let at = rigs.len().to_u32()
         let bones = Vec.with_capacity<world.DrivenBone>(drivers.len())
-        rigs.push(BodyRig { root, drivers: move drivers, bones: move bones })
-        return .Some(at)
+        return .Some(BodyRig { root, drivers: move drivers, bones: move bones })
     }
     .None
 }

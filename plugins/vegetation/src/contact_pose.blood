@@ -1,0 +1,130 @@
+/// The player borrows the solver while placing or advancing footprints.
+/// No plugin state or procedure is captured by a world checkpoint.
+namespace pe_vegetation
+
+pub fn contact_fitter() -> world.PlantFitter {
+    world.PlantFitter { fit: plant_contact_pose }
+}
+
+/// A short layer at the bottom of a rigid primitive carries its pressure.
+/// Keeping the whole layer, instead of picking the single lowest corner,
+/// lets the footprint roll from heel to sole to toe without jumping.
+@derive(Copy)
+priv struct PlantCap {
+    up: pe_math.Vec3
+    half: pe_math.Vec3
+    reach: f32
+    depth: f32
+    radius: f32 = 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plant_cap(s: world.Shape, up: pe_math.Vec3) -> Option<PlantCap> {
+    match s {
+        .Box { half_extents } => {
+            let half = pe_math.Vec3.from_array(half_extents)
+            .Some(PlantCap { up, half, reach: up.abs().dot(half), depth: half.min_element() * 0.5f32 })
+        }
+        .Capsule { radius, half_height } => .Some(PlantCap {
+            up, half: pe_math.vec3(0.0f32, half_height, 0.0f32), radius
+            reach: radius + half_height * std.f32.abs(up.y), depth: 0.5f32 * radius
+        })
+        .Sphere { radius } => .Some(PlantCap {
+            up, half: pe_math.Vec3.zero(), reach: radius, radius, depth: 0.5f32 * radius
+        })
+        _ => .None
+    }
+}
+
+/// Farthest extent of the clipped solid in one horizontal direction,
+/// measured from the body origin. Both vectors are in the body frame.
+@budget(max_heap_allocs: 0)
+priv fn PlantCap.extent(c: PlantCap, d: pe_math.Vec3) -> f32 {
+    if c.radius > 0.0f32 {
+        // A capsule is a sphere swept along local Y. Above the low end,
+        // the available disc shrinks until the tangent or the other end.
+        let r = c.radius
+        let y = std.f32.abs(c.up.y)
+        let slope = if c.up.y < 0.0f32 { -d.y } else { d.y }
+        let h = c.half.y
+        let along = 0.0f32
+        if slope > 0.0f32 {
+            along = h + h
+            if y > 0.000001f32 {
+                let tangent = r * slope / std.f32.sqrt(y*y + slope*slope)
+                along = pe_math.f32_clamp((tangent - (r - c.depth)) / y, 0.0f32, along)
+            }
+        }
+        let drop = r - c.depth + y*along
+        return (along - h)*slope + std.f32.sqrt(pe_math.f32_max(0.0f32, r*r - drop*drop))
+    }
+    // Intersect the box with up.p <= depth - reach. Minimising the
+    // support of (d - k*up) plus k*(depth - reach) over k >= 0 only
+    // needs the three breakpoints where a component changes sign.
+    let full = d.abs().dot(c.half)
+    let bound = full
+    let a = d.to_array()
+    let n = c.up.to_array()
+    for i in 0u64..3u64 {
+        if a[i]*n[i] <= 0.0f32 { continue }
+        let k = a[i] / n[i]
+        if k*c.depth >= full + full { continue }
+        let box = d.sub(c.up.scale(k)).abs().dot(c.half)
+        bound = pe_math.f32_min(bound, box + k*(c.depth - c.reach))
+    }
+    bound
+}
+
+/// The rectangular footprint is invariant to a half turn. Track the
+/// nearer of the two headings as a limb rolls past vertical. In that
+/// position a round end retains its old heading and a box uses the
+/// horizontal axis of its side face.
+@budget(max_heap_allocs: 0)
+priv fn PlantCap.heading(c: PlantCap, q: pe_math.Quat, prior: Option<pe_math.Quat>) -> pe_math.Vec3 {
+    let up = pe_math.Vec3.unit_y()
+    let old = (prior ?? pe_math.Quat.identity()).mul_vec3(pe_math.Vec3.unit_z())
+    let front = if c.radius > 0.0f32 { q.mul_vec3(up).neg() }
+        else { q.mul_vec3(pe_math.Vec3.unit_x()).cross(up) }
+    front.y = 0.0f32
+    if c.radius == 0.0f32 && front.length_squared() < 0.49f32 {
+        // Crossfade to the long axis as the narrow face rolls on its
+        // side. In this interval the long axis always projects cleanly.
+        let along = q.mul_vec3(pe_math.Vec3.unit_z())
+        along.y = 0.0f32
+        if prior is .Some(_) {
+            if old.dot(along) < 0.0f32 { along = along.neg() }
+            if old.dot(front) < 0.0f32 { front = front.neg() }
+        } else if along.dot(front) < 0.0f32 { along = along.neg() }
+        let t = pe_math.f32_clamp((front.length_squared() - 0.09f32) * 2.5f32, 0.0f32, 1.0f32)
+        front = along.lerp(front, t*t*(3.0f32 - 2.0f32*t))
+    }
+    if front.length_squared() < 0.0001f32 || c.half.length_squared() == 0.0f32 { return old }
+    front = front.normalize()
+    if prior is .None { return front }
+    if old.dot(front) < 0.0f32 { front = front.neg() }
+    if old.dot(front) < 0.69f32 { return old.add(front).normalize() }
+    front
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plant_contact_pose(entry: world.BodyEntry, size: pe_math.Vec3, plane: f32, prior: Option<pe_math.Quat>) -> Option<world.PlantPose> {
+    let center = pe_math.Vec3.from_array(entry.pose.translation)
+    let q = pe_math.Quat.from_array(entry.pose.rotation).normalize_or_identity()
+    let inv = q.conjugate()
+    let up = pe_math.Vec3.unit_y()
+    let .Some(cap) = plant_cap(entry.body.view().shape, inv.mul_vec3(up)) else { return .None }
+    let low = center.y - cap.reach
+    if low >= plane + size.y || center.y + cap.reach < plane { return .None }
+    let front = cap.heading(q, prior)
+    let right = up.cross(front)
+    let x = inv.mul_vec3(right)
+    let z = inv.mul_vec3(front)
+    let (x0, x1) = (-cap.extent(x.neg()), cap.extent(x))
+    let (z0, z1) = (-cap.extent(z.neg()), cap.extent(z))
+    let at = center.add(right.scale(0.5f32 * (x0+x1))).add(front.scale(0.5f32 * (z0+z1)))
+    at.y = pe_math.f32_max(low, plane)
+    let width = pe_math.f32_clamp(x1-x0, 0.001f32, size.x)
+    let length = pe_math.f32_clamp(z1-z0, 0.001f32, size.z)
+    let turn = pe_math.Quat.from_rotation_axes(right, up, front).normalize_or_identity()
+    .Some(world.PlantPose { at, turn, footprint: [width, length] })
+}

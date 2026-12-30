@@ -117,6 +117,7 @@ pub struct DrawnBearer {
     pub bone_world: Option<pe_math.Mat4> = .None
     /// From the mesh at rest to the bone in the world
     pub bone_delta: Option<pe_math.Mat4> = .None
+    pub decal_travel: f32 = 0.0f32
     pub visible: bool = true
 }
 
@@ -602,7 +603,7 @@ priv fn all_finite(m: pe_math.Mat4) -> bool {
 }
 
 /// What one decal comes to: the box it projects in, the box that finds it, and its opacity.
-priv struct Projected { box: pe_math.Mat4, found: pe_math.Mat4, opacity: f32, tag: u32 }
+priv struct Projected { box: pe_math.Mat4, found: pe_math.Mat4, opacity: f32, tag: u32, travel: f32 = 0.0f32 }
 
 priv fn hidden_box(local: pe_math.Mat4, tag: u32) -> Projected { Projected { box: local, found: local, opacity: 0.0f32, tag } }
 
@@ -627,7 +628,8 @@ priv fn stuck(d: GameDecal, local: pe_math.Mat4, b: DecalBearer) -> Projected {
     if wants && tag == 0u32 { return hidden_box(local, tag) }
     let moved = m.mul_mat4(local)
     // In the space of the mesh the box stays with the mesh at rest, and only the search follows.
-    Projected { box: if d.local_space { local } else { moved }, found: moved, opacity, tag }
+    let travel = if d.local_space { if b.drawn is .Some(a) { a.decal_travel } else { 0.0f32 } } else { 0.0f32 }
+    Projected { box: if d.local_space { local } else { moved }, found: moved, opacity, tag, travel }
 }
 
 /// Share of its opacity that a mark has left.
@@ -775,9 +777,14 @@ priv fn GroundDecals.pack(mut g: GroundDecals, paint: DecalPaint, at: Projected,
     // Half the diagonal of the box bounds it at any turn.
     let m = at.found
     let radius = std.f32.sqrt(m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared())
-    g.new_spheres.push(m.w_axis.truncate().extend(if shown { radius } else { 0.0f32 }))
+    // Only expand the search. The inverse above and the projected ink
+    // area stay in fitted coordinates.
+    g.new_spheres.push(m.w_axis.truncate().extend(if shown { radius + at.travel } else { 0.0f32 }))
+    let search = footprint(m)
+    search.z += at.travel
+    search.w += at.travel
     let target = if (shape & DECAL_PACKED_FLAG) != 0u32 { (shape >> 2u32) & 0x00ff_ffffu32 } else { 0u32 }
-    g.new_prints.push(Footprint { at: footprint(m), shown, target })
+    g.new_prints.push(Footprint { at: search, shown, target })
     if shown {
         g.active += 1u64
         if texture > 0.0f32 { g.textured += 1u64 }
@@ -901,10 +908,14 @@ pub fn GroundDecals.update(
     }
     let grids = column_grids(focus)
     let settled = alike_grids(grids, g.columns.grids)
-    if g.built && enabled == g.enabled && settled && std.slice.eq<u8>(std.pod.vec_as_bytes(g.new_rows), std.pod.vec_as_bytes(g.rows)) && alike_rows(g.new_spheres, g.spheres) {
+    // A local decal can rotate with its receiver around a stationary centre.
+    // The local rows and sphere are then identical even as the footprint
+    // reaches different grid columns.
+    let same_columns = settled && fixed == g.fixed && alike_prints(g.new_prints, g.prints)
+    if g.built && enabled == g.enabled && same_columns && std.slice.eq<u8>(std.pod.vec_as_bytes(g.new_rows), std.pod.vec_as_bytes(g.rows)) && alike_rows(g.new_spheres, g.spheres) {
         return false
     }
-    if !settled || fixed != g.fixed || !alike_prints(g.new_prints, g.prints) {
+    if !same_columns {
         g.columns.build(focus, g.new_prints, fixed, g.limit)
         g.columns.refine(g.new_prints.view_of())
     }

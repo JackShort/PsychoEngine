@@ -828,7 +828,7 @@ pub fn RayTracingLightingExt.prepare_from_painter(
 
     // Collect live per-frame dynamic inputs (O(1) empty when unused)
     if want_hwrt {
-        p.staged_deformed_views = painter.collect_living_deformed_blas_views()
+        p.staged_deformed_views.clear()
         p.staged_motion_buf_id = painter.living_motion_buffer_id()
         p.staged_joint_mats = painter.collect_living_joint_mats()
     }
@@ -1041,6 +1041,10 @@ impl pe_plugin.LightingExtension for RayTracingLightingExt {
         p.mega_lights_enabled && p.lamps_enabled
     }
 
+    fn deformed_bank(mut p: RayTracingLightingExt, bank: pe_plugin.DeformedBlasView) {
+        if p.hwrt_tlas_enabled { p.staged_deformed_views.push(bank) }
+    }
+
     fn encode_accel_update(
         mut p: RayTracingLightingExt,
         view: pe_plugin.SceneRenderView,
@@ -1049,6 +1053,7 @@ impl pe_plugin.LightingExtension for RayTracingLightingExt {
     ) -> bool fails { pe_gpu_abi.AbiError } {
         p.hwrt_bound_stages = 0u32
         p.last_hwrt_used = false
+        defer { p.staged_deformed_views.clear() }
         if !p.hwrt_tlas_enabled {
             if !(p.hwrt_tlas is .None) { p.release_hwrt_on_dev(mut dev) }
             return false
@@ -1083,13 +1088,8 @@ impl pe_plugin.LightingExtension for RayTracingLightingExt {
             let mgr = move mgr_in
             let pose_err: Option<pe_gpu_abi.AbiError> = .None
             if !mgr.skinned_characters.is_empty() {
-                // Prefer explicit deformer views when provided, otherwise LivingModels `SKIN_REPLACED` views!
-                let combined = Vec.with_capacity<pe_plugin.DeformedBlasView>(
-                    p.explicit_deformed_views.len() + p.staged_deformed_views.len(),
-                )
-                for i in 0u64..p.explicit_deformed_views.len() { combined.push(p.explicit_deformed_views[i]) }
-                for i in 0u64..p.staged_deformed_views.len() { combined.push(p.staged_deformed_views[i]) }
-                let _ = mgr.bind_deformed_blas_views(combined.view_of(), p.staged_motion_buf_id)
+                let _ = mgr.bind_frame_banks(p.explicit_deformed_views.view_of(),
+                    p.staged_deformed_views.view_of(), p.staged_motion_buf_id)
 
                 if !p.staged_joint_mats.is_empty() {
                     for ci in 0u64..mgr.skinned_characters.len() {

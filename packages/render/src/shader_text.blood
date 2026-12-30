@@ -10,6 +10,23 @@ pub enum ShaderError {
     Mark { mark: str, found: u64 }
 }
 
+/// A substitution at a model vertex hook. An exact count rejects stale
+/// providers before the forward and coverage passes can disagree.
+pub struct VertexTerm {
+    pub mark: str
+    pub code: str
+    pub count: u64 = 1u64
+}
+
+fn Keeper.model_host(k: Keeper, move source: str) -> str fails { ShaderError } {
+    let text = move source
+    for i in 0u64..k.vertex_terms.len() {
+        let term: view VertexTerm = k.vertex_terms[i]
+        text = put_code(text, term.mark, term.code, term.count)?
+    }
+    move text
+}
+
 /// What a scene asks of the forward shader beside what every scene has.
 @derive(Copy, Eq, Show)
 pub struct ForwardText {
@@ -115,14 +132,31 @@ priv fn apply_subgroups(source: str) -> str fails { ShaderError } {
 }
 
 /// A shader with everything that it may read: the frame, and the scene's light if it asks for it.
-pub fn linked_text(source: str, options: TextOptions) -> str fails { ShaderError } {
+pub fn linked_text(source: str, options: TextOptions, bends: Option<BendProgram> = .None) -> str fails { ShaderError } {
     let body = if options.subgroups { apply_subgroups(source)? } else { source.clone() }
+    // The host selects a single contract at scene open. The renderer does
+    // not ship a branch (or an enlarged uniform) to a dormant pipeline.
+    let frame = if bends is .Some(program) {
+        // Keep the splice marker outside the default Frame. The uniform
+        // layout reader parses everything between the two braces as fields.
+        let shared = put_code(WGSL_GLOBAL, "}/*OE_FRAME_GEOMETRY*/", "${program.fields}}", 1u64)?
+        if body.contains("/*OE_BEND_BOUNDS*/") {
+            body = replace_block(body, "/*OE_BEND_BOUNDS*/", "/*OE_BEND_BOUNDS_END*/", program.bounds)?
+        }
+        put_code(shared, "/*OE_GEOMETRY_ACCESS*/", program.access, 1u64)?
+    } else { WGSL_GLOBAL }
+    if body.contains("/*OE_FOLIAGE*/") {
+        let motion = if bends is .Some(program) {
+            replace_block(WGSL_FOLIAGE, "/*OE_BEND_RESPONSE*/", "/*OE_BEND_RESPONSE_END*/", program.response)?
+        } else { WGSL_FOLIAGE }
+        body = put_code(body, "/*OE_FOLIAGE*/", motion, 1u64)?
+    }
     let head = "${if options.half_floats { "enable f16;\n" } else { "" }}${if options.subgroups { "enable subgroups;\n" } else { "" }}${if options.any_uniformity { UNIFORMITY } else { "" }}${if options.half_floats { HALF_ALIASES } else { ALIASES }}"
     // The parts without light stay as empty lines, so that line numbers agree with the Rust build.
     let whole = if options.lighting {
-        join_text([head, WGSL_GLOBAL, native_local(), native_sun(), WGSL_TRACE, body])
+        join_text([head, frame, native_local(), native_sun(), WGSL_TRACE, body])
     } else {
-        join_text([head, WGSL_GLOBAL, "", "", "", body])
+        join_text([head, frame, "", "", "", body])
     }
     if !options.lighting || place(source, "fn baked_air(") is .None { return whole }
     // Probes that a bake left through the air come before the live ones.

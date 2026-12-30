@@ -65,15 +65,16 @@ fn json_string_items(items: [str]) -> str {
 /// `--headless <PROJECT> [--ticks N] [--seed S]`, `--route <PROJECT> <ROUTE_JSON>`, and
 /// interactive SDL3 windowed playback (`<PROJECT> [--max-frames N] [--size WxH] [--seed S]`),
 /// actually ticking `world.Run.start_with` with ONLY the linked `world.PluginSet`.
-fn player_program(linked: [str], with_network: bool = false) -> str {
-    let has_network = with_network || has_name(linked, "pe-network")
+fn player_program(linked: [str], dependencies: [str] = []) -> str {
+    let has_network = has_name(dependencies, "pe-network") || has_name(linked, "pe-network")
     let net_tls_provide = if has_network { " pe.ffi.net_tls.NetTlsRaw," } else { "" }
-    let names = json_string_items(linked)
+    let names = if dependencies.is_empty() { json_string_items(linked) } else { json_string_items(dependencies) }
     PROGRAM_TEXT
         .replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
         .replace("@PACKAGE", PLAYER_PACKAGE)
         .replace("@LINKED", names)
         .replace("@NET_TLS_PROVIDE", net_tls_provide)
+        .replace("@SIMULATIONS", json_string_items(linked))
 }
 
 priv const PROGRAM_TEXT: str = r#"/// Written by `pe build --custom`: custom desktop player with ONLY its chosen plugins.
@@ -169,7 +170,7 @@ pub fn main() -> u8 {
 
 priv const USAGE: str = "Usage: player <PROJECT> [--max-frames N] [--size WxH] [--seed S] | --headless <PROJECT> [--ticks N] [--seed S] | --route <PROJECT> <ROUTE_JSON> | <PROJECT> --route FILE --report FILE | --check <PROJECT> | --about"
 
-priv const ABOUT: str = "{\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"linked\":[@LINKED],\"simPlugins\":[@LINKED],\"plays\":true,\"ready\":true}"
+priv const ABOUT: str = "{\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"linked\":[@LINKED],\"simPlugins\":[@SIMULATIONS],\"plays\":true,\"ready\":true}"
 
 priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
     let out = Vec.new<str>()
@@ -219,7 +220,7 @@ priv fn emit_run_summary<M: world.GameplayModule>(mode: str, frames: u32, run: w
     jb.push_u32(run.state.tick)
     jb.push_raw(",\"digest\":")
     jb.push_str(run.digest())
-    jb.push_raw(",\"linked\":[@LINKED],\"simPlugins\":[@LINKED],\"nativeStates\":")
+    jb.push_raw(",\"linked\":[@LINKED],\"simPlugins\":[@SIMULATIONS],\"nativeStates\":")
     jb.push_raw(states.to_base64_json())
     jb.push_byte(125u8)
     say(jb.into_str())
@@ -301,11 +302,17 @@ fn linked_set(linked: [str]) -> str { linked_set_for(namespace_of(PLAYER_PACKAGE
 
 /// The set of linked `world.WorldPlugin`s in namespace `ns`. Shared by both `desktop` and `web`
 /// custom players so every chosen runtime plugin (first-party or third-party) runs real ticks.
-fn linked_set_for(ns: str, linked: [str]) -> str {
+fn linked_set_for(ns: str, linked: [str], presenters: [str] = []) -> str {
     let fields = ""
     let nothing = ""
     let methods = ""
     let enter = ""
+    for i in 0u64..presenters.len() {
+        let package_name = presenters[i]
+        if !is_presentation_package(package_name) { continue }
+        let id = package_name[3u64..package_name.len()]
+        enter.push("        roll.presentation(\"${id}\", project)\n")
+    }
     let start = ""
     let run = ""
     let refresh = ""
@@ -314,6 +321,7 @@ fn linked_set_for(ns: str, linked: [str]) -> str {
     let profiles = ""
     let shifts = ""
     let scene_route = ""
+    let plant_fitter = ""
     let ask = ""
     let rows = ""
     let tell = ""
@@ -339,6 +347,14 @@ fn linked_set_for(ns: str, linked: [str]) -> str {
     for i in 0u64..linked.len() {
         let pkg = linked[i]
         let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(pkg)) }
+        if pkg == "pe-vegetation" {
+            plant_fitter = of(r#"    fn plant_fitter(s: Linked) -> Option<world.PlantFitter> {
+        if s.slots.is_empty() || s.slots[0u64].p@I is .None { return .None }
+        .Some(@N.contact_fitter())
+    }
+
+"#)
+        }
         fields.push(of("    p@I: Option<std.Cow<@N.SimState>>\n"))
         nothing.push(of(", p@I: .None"))
         methods.push(of("                @Iu64 => out.push(world.methods_of<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}))\n"))
@@ -419,6 +435,7 @@ fn linked_set_for(ns: str, linked: [str]) -> str {
         sims.push("\npriv fn sim${i}() -> ${package}.Sim<Linked> { ${package}.Sim {} }\n")
     }
     SET_TEXT.replace("@NAMESPACE", ns)
+        .replace("@PLANT_FITTER", plant_fitter)
         .replace("@NAMES", names).replace("@ROUTE",scene_route).replace("@SHIFT", shifts).replace("@PROFILES",profiles)
         .replace("@STATIC_FIELD", static_field).replace("@BLANK",nothing)
         .replace("@FIELDS", fields).replace("@NOTHING", nothing)
@@ -736,7 +753,7 @@ impl pe_plugin.WaterField for Linked {
 }
 
 impl world.PluginSet for Linked {
-    fn start(_like: Linked, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<Linked, Vec<world.Issue>> {
+@PLANT_FITTER    fn start(_like: Linked, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<Linked, Vec<world.Issue>> {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
 @ENTER        let s = Linked.new()

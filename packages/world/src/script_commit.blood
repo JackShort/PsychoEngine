@@ -56,6 +56,9 @@ pub fn script_field_kind(field: u32) -> u32 {
 }
 
 pub const FIELD_BILLBOARD: u32 = pe.FIELD_BILLBOARD
+// #if pe-mesh-patches
+pub const FIELD_PATCH: u32 = pe.FIELD_PATCH
+// #endif pe-mesh-patches
 const WORLD_FIELD_COUNT: u32 = pe.FIELD_COUNT
 
 fn world_field_of(name: str) -> Option<u32> { pe.field_of(name) }
@@ -63,6 +66,9 @@ fn world_field_name(field: u32) -> str { pe.field_name(field) }
 
 /// Fields that can go back to what the project says. For the others null means no change.
 priv fn has_null(field: u32) -> bool {
+    // #if pe-mesh-patches
+    if field == FIELD_PATCH { return true }
+    // #endif pe-mesh-patches
     field == pe.FIELD_CLIP || field == pe.FIELD_FLIGHT || field == FIELD_BILLBOARD
         || (field >= pe.FIELD_ROUGHNESS && field <= pe.FIELD_LAYER_BLEND_OFFSET)
         || field == pe.FIELD_FRAME
@@ -70,6 +76,9 @@ priv fn has_null(field: u32) -> bool {
 
 /// The component that a field belongs to, or 0 for those that no command sets.
 priv fn component_of(field: u32) -> u32 {
+    // #if pe-mesh-patches
+    if field == FIELD_PATCH { return pe.component_bit("Visual") }
+    // #endif pe-mesh-patches
     if field == FIELD_BILLBOARD || field == pe.FIELD_SECTION_MASK { return pe.component_bit("Visual") }
     if field == pe.FIELD_FRAME { return pe.component_bit("Body") }
     let name = if field <= pe.FIELD_FLIGHT { "Transform" } else if field <= pe.FIELD_ANIMATION { "Animation" } else if field <= pe.FIELD_MATERIALS { "Visual" }
@@ -327,6 +336,25 @@ fn param_names(key: [u8]) -> (str, str) {
 /// A row of a script as a checked one: the value is where [[script_field_kind]] says, and all numbers are real.
 @inline
 priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.CommandRow, data: [u8]) -> pe.CommandRow fails { ScriptFault } {
+    // #if pe-mesh-patches
+    if r.field == FIELD_PATCH {
+        let out = set_row(r.target, r.field)
+        let present = match patch_has_payload(r, data) {
+            .Ok(v) => v
+            .Err(why) => { fail script_fault(why) }
+        }
+        if !present {
+            out.flags = pe.ROW_NULL
+            return out
+        }
+        let bytes = data[r.data.from.to_u64()..r.data.to.to_u64()]
+        if !std.bytes.is_valid_utf8(bytes) { fail script_fault("modelPatch: invalid UTF-8") }
+        if c.data.len() + bytes.len() > 4294967295u64 { fail script_fault("modelPatch: command data overflow") }
+        out.flags = pe.ROW_JSON
+        out.data = c.keep(bytes)
+        return out
+    }
+    // #endif pe-mesh-patches
     if r.flags & pe.ROW_EXPRESSION != 0u32 {
         if (r.flags != pe.ROW_EXPRESSION && r.flags != (pe.ROW_EXPRESSION | pe.ROW_DIRECT))
             || r.field != pe.FIELD_ANIMATION || r.data.from != r.data.to || r.number != 0u32
@@ -431,6 +459,12 @@ fn checked_actor_field(target: pe.Id, field: u32, v: std.json.Value, place: str,
             } else if !v.is_object() { fail script_fault("${place} expects an object") }
             out.flags = pe.ROW_JSON
             json_write(v, mut data)
+            // #if pe-mesh-patches
+            if field == FIELD_PATCH {
+                if data.len() > 4294967295u64 { fail script_fault("modelPatch: command data overflow") }
+                if data.len() - from.to_u64() > MODEL_PATCH_LIMIT { fail script_fault("modelPatch: payload exceeds 8 MiB") }
+            }
+            // #endif pe-mesh-patches
         }
         out.data = pe.Span { from, to: data.len().to_u32() }
         return out

@@ -82,7 +82,15 @@ pub fn DeformerRestVertexGpu.from_model_vertex(mv: art.ModelVertex) -> DeformerR
     let t_sign = if mv.tangent[3u64] > 0i8 { 1.0f32 } else if mv.tangent[3u64] < 0i8 { -1.0f32 } else { 0.0f32 }
     let t_dir = if t_sign != 0.0f32 { decode_snorm_dir(mv.tangent, pe_math.Vec3.zero()) } else { pe_math.Vec3.zero() }
     let tan = pe_math.Vec4.new(t_dir.x, t_dir.y, t_dir.z, if t_dir.length_squared() > 1.0e-8f32 { t_sign } else { 0.0f32 })
-    DeformerRestVertexGpu.new(pos, nrm, tan, mv.joints, mv.weights)
+    let out = DeformerRestVertexGpu.new(pos, nrm, tan, mv.joints, mv.weights)
+    // model_decode adds signed shape deltas to the unpacked snorm vector
+    // before normalizing. Normalizing the base first changes that sum.
+    out.norm_w = std.simd.f32x4.from_array([
+        pe_math.f32_max(-1.0f32, mv.normal[0u64].to_f32() / 127.0f32),
+        pe_math.f32_max(-1.0f32, mv.normal[1u64].to_f32() / 127.0f32),
+        pe_math.f32_max(-1.0f32, mv.normal[2u64].to_f32() / 127.0f32), 1.0f32
+    ])
+    out
 }
 
 /// 32-byte uniform block passed to `dq_skin_deform`.
@@ -94,7 +102,7 @@ pub fn DeformerRestVertexGpu.from_model_vertex(mv: art.ModelVertex) -> DeformerR
 pub struct DqDeformParamsGpu {
     /// `(vertex_count, dst_word_offset, joint_base, joint_count)`
     pub counts: simd<u32, 4>
-    /// `(mode, flags, pad0, pad1)` (`mode == 0u`: compact `dq_joints`; `mode == 1u`: `model_joints` 4x4)
+    /// `(mode, flags, stream descriptor word, source morph span length)` (`mode == 0u`: compact `dq_joints`; `mode == 1u`: `model_joints` 4x4)
     pub mode_flags: simd<u32, 4>
 }
 
@@ -345,6 +353,50 @@ fn dq_safe_norm(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 
+// Same dense/sparse address as morph_address in main.wgsl. The shape
+// table and packed deltas precede all writable replacement banks.
+fn dq_shape_address(tag: u32, vertex: u32) -> u32 {
+    if ((tag & 0x80000000u) == 0u) { return tag + vertex * 3u; }
+    let first = tag & 0x7fffffffu;
+    let table = first + (vertex >> 6u) * 3u;
+    let high = (vertex & 32u) != 0u;
+    let bit = 1u << (vertex & 31u);
+    let lo = out_deltas[table + 1u];
+    let mask = select(lo, out_deltas[table + 2u], high);
+    if ((mask & bit) == 0u) { return 0u; }
+    let rank = countOneBits(mask & (bit - 1u)) + select(0u, countOneBits(lo), high);
+    return first + (out_deltas[table] + rank) * 3u;
+}
+
+fn dq_shape(v: DeformerRestVertex, vi: u32, stream: u32, vertices: u32) -> DeformerRestVertex {
+    let row = out_deltas[stream + 3u] >> 8u;
+    if (row == 0u) { return v; }
+    let head = (row - 1u) * 4u;
+    // Stream and shape spans are in the original scene vertex space.
+    let vertex = out_deltas[stream] + vi - out_deltas[head];
+    if (vertex >= vertices) { return v; }
+    let count = out_deltas[head + 1u];
+    var point = v.pos_w.xyz;
+    var n = v.norm_w.xyz;
+    for (var i = 0u; i < count; i++) {
+        let base = head + (i + 1u) * 4u;
+        let weight = bitcast<f32>(out_deltas[base + 2u]);
+        if (weight == 0.0) { continue; }
+        let at = dq_shape_address(out_deltas[base], vertex);
+        if (at == 0u) { continue; }
+        // A negative scale excludes a target from the fitted paint chart.
+        // It still deforms the surface, with its original signed weight.
+        let scale = abs(bitcast<f32>(out_deltas[base + 1u]));
+        let xy = unpack2x16snorm(out_deltas[at]);
+        let zx = unpack2x16snorm(out_deltas[at + 1u]);
+        let yz = unpack2x16snorm(out_deltas[at + 2u]);
+        point += vec3f(xy, zx.x) * scale * weight;
+        n += vec3f(zx.y, yz) * (weight * 2.0);
+    }
+    if (dot(n, n) < 1e-12) { n = vec3f(0.0, 1.0, 0.0); }
+    return DeformerRestVertex(vec4f(point, 1.0), vec4f(n, 1.0), v.tan_w, v.skin_packed);
+}
+
 fn store_vec4(base: u32, v: vec4<f32>) {
     out_deltas[base + 0u] = bitcast<u32>(v.x);
     out_deltas[base + 1u] = bitcast<u32>(v.y);
@@ -358,7 +410,10 @@ fn dq_skin_deform(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vcount = params.counts.x;
     if (vi >= vcount) { return; }
 
-    let rv = rest_verts[vi];
+    var rv = rest_verts[vi];
+    if (params.mode_flags.w != 0u) {
+        rv = dq_shape(rv, vi, params.mode_flags.z, params.mode_flags.w);
+    }
     let pk = rv.skin_packed;
     let j0 = pk.x & 0xffffu;
     let j1 = pk.x >> 16u;

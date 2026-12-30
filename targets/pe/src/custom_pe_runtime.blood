@@ -18,11 +18,21 @@ priv fn omit_npc_branches(source: str, branch: str) -> Result<str,engine.EngineF
 }
 
 priv fn pe_runtime_hooks(
-    stock: str, plugins: [str],
+    stock: str, plugins: [str], presenters: [str] = [],
 ) -> Result<str,engine.EngineFault> {
     let linked = linked_set_for("pe",plugins)
     let enter = ""
+    for i in 0u64..presenters.len() {
+        let package_name = presenters[i]
+        if !is_presentation_package(package_name) { continue }
+        let .Some(idx) = lookup_catalog_index(package_name) else {
+            return .Err(refuse("unknown presenter ${package_name}"))
+        }
+        let id = package_name[3u64..package_name.len()]
+        enter.push("    if filter.has(${idx}u64) { roll.presentation(\"${id}\", project) }\n")
+    }
     let slots = ""
+    let catalog = ""
     let restore = ""
     let skip = ""
     let npc_field = ""
@@ -37,6 +47,7 @@ priv fn pe_runtime_hooks(
         enter.push("        slot_map.push(${i}u64)\n")
         enter.push("        roll.enter<${namespace_name}.SimState,Linked,${namespace_name}.Sim<Linked>>(sim${i}(),project,mut issues)\n    }\n")
         slots.push("        ${i}u64 => world.WorldPlugin.id(sim${i}())\n")
+        catalog.push("    if ${guard} { s.order.push(${i}u64) }\n")
         restore.push(RECOVER_PLUGIN.replace("@ID","${i}").replace("@PKG",namespace_name))
         if name=="pe-npc" {
             npc_field = "p${i}"
@@ -55,12 +66,18 @@ priv fn pe_runtime_hooks(
     out.push("\n")
     out.push(runtime_function(stock,"priv fn project_for_filtered_roll(")?)
     out.push("\n\n")
-    out.push(FILTERED_HOOKS.replace("@ENTER",enter).replace("@SLOTS",slots).replace("@RESTORE",restore))
+    out.push(FILTERED_HOOKS.replace("@ENTER",enter)
+        .replace("@SLOTS",slots).replace("@RESTORE",restore))
     out.push(phase)
     out.push("\n\n")
     // Shared hooks hydrate, snapshot, clone and drop sessions, and step
     // both JSON and typed scripts against the same live plugin state.
     let hooks = runtime_span(stock,"pub fn PeWorldPluginSet.snapshot_bytes(", "priv fn multi_plugin_test_project(")?
+    // Runtime packages are sorted and densely numbered. A filtered CLI
+    // cannot index these slots using the stock catalog's fixed order.
+    let original = runtime_function(hooks, "priv fn hook_catalog_methods(")?
+    let fixed_slots = runtime_span(original, "    let slots:", "    world.PluginSet.methods(s)")?
+    hooks = hooks.replace(original, original.replace(fixed_slots, catalog))
     if !npc_field.is_empty() {
         hooks = hooks.replace("set.slots[0u64].npc","set.slots[0u64].${npc_field}")
     } else {
@@ -93,7 +110,7 @@ priv const FILTERED_HOOKS: str = r#"priv fn compute_filtered_order(
 ) -> Vec<u64> {
     let roll = world.PluginRoll.new()
     let slot_map = Vec.new<u64>()
-@ENTER    let pruned = project_for_filtered_roll(project,roll.ids.view_of())
+@ENTER    let pruned = project_for_filtered_roll(project,roll)
     let order = roll.order(pruned,mut issues)
     let out = Vec.with_capacity<u64>(order.len())
     for i in 0u64..order.len() { out.push(slot_map[order[i]]) }

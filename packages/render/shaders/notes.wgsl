@@ -168,7 +168,7 @@ fn note_seen_plain(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->See
         w.uv=uvs[i]*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
         w.blend_v=color.r;
         w.albedo=instance.tint*vec4f(rgb(color.rgb),select(color.a,1.,mask));
-        w.vertex_mask=select(1.,color.a,mask);
+        w.vertex_mask=oe_mask_lane(select(1.,color.a,mask),place[i]);
         note_add(&v,w,s[i]);
         note_add(&vx,w,sx[i]);
         note_add(&vy,w,sy[i]);

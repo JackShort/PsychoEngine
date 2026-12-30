@@ -313,6 +313,16 @@ const rig = {type:"humanoid",zones:[
 
 Use the joint names returned for the selected template. The [character example](characters.md) uses these restrictions to keep a moving arm from distorting the torso of a fitted costume.
 
+#### Dual-quaternion skinning
+
+The desktop and web players use the same project switch for dual-quaternion skinning, soft body surfaces and ML deformation. Leave it off when the scene uses only linear skinning. The player skips all three discovery passes. If a figure uses one of the deformation bridges, enable the plugin even when that figure supplies its own vertex motion.
+
+Use `pe-deformer` on a figure that loses volume when its wrist or shoulder twists. Set `pluginConfigs.deformer` to `{"enabled":true}` in `game.json`. In the level, add `"PluginData":{"deformer":"dq"}` next to that entity’s `Visual` component. Leave `Custom` for gameplay data with a declared component schema. Prefer an entity setting for a single hero who shares a model with a crowd. A model-wide setting can opt every instance into GPU work.
+
+Build with the project path or include `deformer` in the custom player’s plugin list. The receipt lists `pe-deformer` under `presentation`. It has no simulation slot. One compute dispatch per registered piece supplies the skinned surface to the rendering passes. Each registered vertex needs a 64-byte rest record plus two 48-byte output records, in addition to pose data.
+
+Check the wrist, shoulder, shadow and motion during a full twist. Revisit any shape authored to restore volume lost during linear skinning. Gameplay attachments that reconstruct a weighted point on the CPU must use the same blend as the displayed piece. A binding that follows a single bone remains rigid. Keep a dynamically replaced surface on its own carrier, separate from compute-skinned pieces.
+
 #### Copying generated influences
 
 Use `settings.rig.weightCopies` to keep a set of mesh vertices on the same blend of joints. For example, the eight boundary vertices of a panel can follow its centre. The example takes an indexed upright `mesh` with a row-major 3 × 3 grid in `ctx.input.panel`. It works in Psychoscript through `script.run` and directly with the same `models.prepare` arguments.

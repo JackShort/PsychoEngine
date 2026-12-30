@@ -537,7 +537,7 @@ pub fn Painter.over(
     let canvas = Canvas.new(mut k, signals, width, height, shown)?
     let scenery = Scenery.new(mut k, p.scenery)?
     let crowd = Crowd.new(mut k, p.models)?
-    let last = FrameBlock.new()
+    let last = FrameBlock.new(k.frame_bytes())
     let frame = k.buffer(.Rest, "frame", last.bytes.len(), gpu.BUF_UNIFORM)?
     let noise = grain(mut k)?
     let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
@@ -547,7 +547,8 @@ pub fn Painter.over(
 
     let of = ForwardText { detail: wear.has_finer(), tiles: signals.feedback, pictures: !p.targets.is_empty() }
     let lighting = if graph is .Some(_) { lit_host(of, signals, graph)? } else { signals.link(forward_text(of)?)? }
-    let linked = signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?)
+    lighting = k.model_host(move lighting)?
+    let linked = signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true }, k.bend_program)?)
     let module = k.dev.create_shader_module("visual and forward", linked)?
     let screen = k.dev.create_shader_module("image formation", post_process_shader_wgsl(options.half_floats)?)?
     let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
@@ -872,9 +873,13 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     let shadow_primary = !follower && !secondary
     // Advance only once per display. Other eyes and feeds use the same
     // pressure at both instants as the view that owns the shadow maps.
-    if shadow_primary { t.air.bends.load_still(mut f, p.air.bends, fresh) }
-    else { t.air.bends.write(mut f) }
-    t.air.bends.near_motion(mut f)
+    // A new frame already contains zero rows. Drain both instants after
+    // the final release before omitting further contact work.
+    if !p.air.bends.is_empty() || !t.air.bends.rows.is_empty() || !t.air.bends.last.is_empty() {
+        if shadow_primary { t.air.bends.load_still(mut f, p.air.bends, fresh) }
+        else { t.air.bends.write(mut f) }
+        t.air.bends.near_motion(mut f)
+    }
     if !t.scene.is_empty() { t.scene[0u64].lists.frame.plants(t.air.bends) }
     if shadow_primary && t.light.lamps.shadows.resize(mut k, mut e)? {
         t.rebind_lamp_resources(mut k)?
@@ -934,6 +939,9 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
             f.row(OFF_FRAME_GRADE, pe_math.vec4(0.0f32, gr.y, gr.z, gr.w))
         }
         t.update_hillaire_sky(mut k, mut f, p, compact)?
+    }
+    f.plant_origins(p.air.plant_origin, t.last, fresh)
+    if !secondary {
         if follower {
             // These eyes use the primary's tiles. A new plan here would
             // change the book without recording any of its shadow draws.
@@ -971,7 +979,7 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     }
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     let traces_on = q.has(SHADE_MESH_TRACING)
-    let bearers: Vec<DecalBearer> = if secondary { [] } else { p.air.project_bearers(mut t.scene) }
+    let bearers: Vec<DecalBearer> = if secondary { [] } else { p.air.project_bearers(mut t.scene, !k.vertex_terms.is_empty()) }
     let repainted = false
     if !secondary && !follower && moves && !t.scene[0u64].living.is_empty() {
         repainted = t.scene[0u64].look_around_beside(mut t.air.decals, mut k, mut t.light, mut f, p, q, bearers, lamp_ask, lamp_rows.view_of(), relit, traces_on)?
@@ -2162,7 +2170,7 @@ pub fn Painter.reset_capture(mut t: Painter) {
     t.settled = 0u32
     t.lit = 0u32
     t.count = 0u32
-    t.last = FrameBlock.new()
+    t.last = FrameBlock.new(t.frame.size)
     t.last_shown_turn = 0u64
     t.hdr10_swapchain_frame = 0u32
     t.prev_lens = .None

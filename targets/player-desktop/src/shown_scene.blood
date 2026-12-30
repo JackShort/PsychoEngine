@@ -164,20 +164,23 @@ pub fn desktop_cinema_rig_camera(plugins: view pe_stock.DesktopPluginSet) -> Opt
 }
 
 // #if pe-animation
+// #if pe-deformer
 /// Extracts live `pe_animation` Dual-Quaternion skinning palettes (`dq_palettes`) from `DesktopPluginSet`
 /// into `Vec<pe_stage.StageDqPalette>` so `StageMotion.deform` pushes DQ skinning offsets to GPU.
-priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet) -> Vec<pe_stage.StageDqPalette> {
+priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet, selected: [pe_stage.StageDeformerOptIn]) -> Vec<pe_stage.StageDqPalette> {
     let out = Vec.new<pe_stage.StageDqPalette>()
     let _ = plugins
-    // #if pe-animation
     if plugins.slots.is_empty() { return out }
     let .Some(anim_cow) = plugins.slots[0u64].animation else { return out }
     let sim: view pe_animation.SimState = anim_cow.view()
     let dq_map: view pe_codec.SortedMap<std.Cow<pe_animation.ActorDqPalette>> = sim.anim.dq_palettes
-    let n = dq_map.len()
-    for i in 0u64..n {
-        let .Some(key) = dq_map.key_at(i) else { continue }
-        let .Some(val_cow) = dq_map.val_at_view(i) else { continue }
+    if dq_map.is_empty() { return out }
+    // Discovery visits each actor's parts consecutively. Ignore palettes
+    // of actors which have not selected the replacement stream.
+    for i in 0u64..selected.len() {
+        if i != 0u64 && selected[i].actor == selected[i - 1u64].actor { continue }
+        let key: view str = selected[i].entity_id
+        let .Some(val_cow) = dq_map.get_view(key) else { continue }
         let pal: view pe_animation.ActorDqPalette = val_cow.view()
         if pal.dq_blend <= 0.0f32 || pal.current.is_empty() { continue }
         let packed = Vec.with_capacity<[f32; 8]>(pal.current.len())
@@ -194,9 +197,10 @@ priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet) -> 
             dual_quats: move packed
         })
     }
-    // #endif pe-animation
+
     out
 }
+// #endif pe-deformer
 // #endif pe-animation
 
 /// Forwards live `pe_animation` MetaHuman RigLogic facial states (`effects.facial` -> generic
@@ -450,6 +454,16 @@ pub fn ShownScene.open_stage(
 ) -> Result<ShownScene, str> {
     let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     options.retain_arm = true
+    options.discover_skin_streams = false
+    // #if pe-deformer
+    options.discover_skin_streams = pack.project.plugin_enabled("deformer")
+    // #endif pe-deformer
+    // #if pe-sdf
+    options.mesh_patches = pack.project.plugin_enabled("sdf")
+    // #endif pe-sdf
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut k, pack.project)
+    // #endif pe-vegetation
     let gpu_cloth = options.gpu_cloth
     let compact = options.tier.is_compact()
     let open_env = pack.project.game.environment.clone_env()
@@ -480,19 +494,23 @@ pub fn ShownScene.open_stage(
     let sb_bridge = pe_deformer.SoftBodyBridge.new()
     let ml_bridge = pe_deformer.MlDeformerBridge.new()
     // #endif pe-deformer
-    let running = pe_stage.RunningScene.open_surfaces(mut k, move pack, a, move options,
+    let library = std.mem.replace(mut pack.library, world.MaterialLibrary {})
+    let boxed = pe_stage.RunningScene.open_with_vertex_setup(mut k, move pack, a, move options, library,
         { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
-            let out = Vec.new<pe_render.VertexMotion>()
+            let out = pe_render.VertexSetup {}
             // #if pe-cloth
-            out = cloth_host.discover_into(proj, cast, cat, stream, budget)
+            out = cloth_host.discover_setup(proj, cast, cat, stream, budget)
             // #endif pe-cloth
             // #if pe-deformer
-            let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
-            let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
+            if proj.plugin_enabled("deformer") {
+                let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+                let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+            }
             // #endif pe-deformer
             let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
             move out
         })?
+    let running = boxed.take()
     // #if pe-cloth
     if gpu_cloth && !cloth_host.is_empty() && !running.painter.scene.is_empty() && !running.painter.scene[0u64].living.is_empty() {
         cloth_host.attach_gpu(mut running.painter.scene[0u64].living[0u64], mut k)
@@ -810,13 +828,25 @@ fn ShownScene.draw(
 
     if !s.stage.is_empty() {
         refresh_cell_models(mut s.stage[0u64], mut k, a, eye, t)?
+        // #if pe-sdf
+        s.effects.sculpts.present(mut s.stage[0u64].painter, mut k, a.poses)?
+        // #endif pe-sdf
+        // #if pe-deformer
+        if plugins is .None && !s.stage[0u64].staged_dq_palettes().is_empty() {
+            s.stage[0u64].set_dq_palettes([])
+        }
+        // #endif pe-deformer
         if plugins is .Some(active) {
             s.stage[0u64].painter.sample_pieces(active, t, s.fresh || a.poses.reordered())
             // #if pe-animation
-            let dqs = desktop_extract_dq_palettes(active)
-            if !dqs.is_empty() { s.stage[0u64].set_dq_palettes(move dqs) }
-            // #endif pe-animation
+            // #if pe-deformer
+            if !s.stage[0u64].motion.deformer_opt_ins.is_empty() {
+                let dqs = desktop_extract_dq_palettes(active, s.stage[0u64].deformer_opt_ins())
+                s.stage[0u64].set_dq_palettes(move dqs)
+            }
+            // #endif pe-deformer
             desktop_forward_ue6_character_state(active, mut s.effects, mut s.stage[0u64])
+            // #endif pe-animation
         }
         s.stage[0u64].picture.lens.look_preview=preview
         // A menu presents one pose of the simulation again and again.
@@ -846,6 +876,9 @@ fn ShownScene.draw(
             s.painter[0u64].sample_pieces(active, t, s.fresh || a.poses.reordered())
         }
         if !s.painter[0u64].scene.is_empty() {
+            // #if pe-sdf
+            s.effects.sculpts.present(mut s.painter[0u64], mut k, a.poses)?
+            // #endif pe-sdf
             s.painter[0u64].scene[0u64].step_living(a.poses,t,seconds.to_f32(),cut,pivot)
         }
         s.picture[0u64].lens.seconds = seconds.to_f32()

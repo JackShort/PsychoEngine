@@ -1,0 +1,139 @@
+/// Deterministic segment intersection with the last published surface.
+/// Querying triangles instead of sphere tracing avoids treating open
+/// domains as solid caps. Use sample()/touches() for the volume itself.
+namespace pe_sdf
+
+@derive(Copy)
+priv struct SculptRay {
+    a: pe_math.DVec3
+    d: pe_math.DVec3
+}
+
+@derive(Copy)
+priv struct SculptNearest {
+    t: f64 = 1.0
+    normal: pe_math.Vec3 = pe_math.Vec3.zero()
+    material: u32 = 0u32
+    cut: u32 = SCULPT_NONE
+    brick: u32 = SCULPT_NONE
+}
+
+@inline
+priv fn sculpt_slab(ray: view SculptRay, low: pe_math.Vec3, high: pe_math.Vec3, stop: f64) -> (f64, f64) {
+    let p = ray.a.to_array()
+    let d = ray.d.to_array()
+    let lo = low.to_array()
+    let hi = high.to_array()
+    let first = 0.0
+    let last = stop
+    for i in 0u64..3u64 {
+        if d[i] == 0.0 {
+            if p[i] < lo[i].to_f64() || p[i] > hi[i].to_f64() { return (2.0, -1.0) }
+            continue
+        }
+        let left = (lo[i].to_f64() - p[i]) / d[i]
+        let right = (hi[i].to_f64() - p[i]) / d[i]
+        first = pe_math.f64_max(first, pe_math.f64_min(left, right))
+        last = pe_math.f64_min(last, pe_math.f64_max(left, right))
+        if first > last { break }
+    }
+    (first, last)
+}
+
+/// Two-sided, returning the authored inward normal from either direction.
+/// Compute barycentric coordinates in f64 to keep millimetre triangles
+/// reliable at grazing angles. Shared edges resolve by stable slot order.
+@budget(max_heap_allocs: 0)
+priv fn sculpt_probe(b: view SculptBrick, id: u32, ray: view SculptRay, mut best: SculptNearest) {
+    if b.indices.is_empty() { return }
+    let (first, last) = sculpt_slab(ray, b.low, b.high, best.t)
+    if first > last { return }
+    let epsilon = 1.0e-10
+    for i in 0u64..b.indices.len() / 3u64 {
+        let k = i * 3u64
+        let a = b.vertices[b.indices[k].to_u64()]
+        let q = b.vertices[b.indices[k + 1u64].to_u64()]
+        let r = b.vertices[b.indices[k + 2u64].to_u64()]
+        let origin = a.position.as_dvec3()
+        let e = q.position.as_dvec3().sub(origin)
+        let g = r.position.as_dvec3().sub(origin)
+        let h = ray.d.cross(g)
+        let det = e.dot(h)
+        if det == 0.0 { continue }
+        let from = ray.a.sub(origin)
+        let u = from.dot(h) / det
+        if u < -epsilon || u > 1.0 + epsilon { continue }
+        let cross = from.cross(e)
+        let v = ray.d.dot(cross) / det
+        let w = 1.0 - u - v
+        if v < -epsilon || w < -epsilon { continue }
+        let t = g.dot(cross) / det
+        if t < -epsilon || t > best.t + epsilon { continue }
+        if std.f64.abs(t - best.t) <= epsilon && id >= best.brick { continue }
+        let normal = a.normal.scale(w.to_f32()).add(q.normal.scale(u.to_f32())).add(r.normal.scale(v.to_f32())).normalize_or_zero()
+        if normal == pe_math.Vec3.zero() { normal = e.cross(g).normalize_or_zero().as_vec3() }
+        let source = if w >= u && w >= v { a } else if u >= v { q } else { r }
+        best = SculptNearest { t: pe_math.f64_clamp(t, 0.0, 1.0), normal, material: source.material, cut: source.cut, brick: id }
+    }
+}
+
+/// Shift traversal bins back two samples. Geometry owned by brick k lies
+/// in [8k-1,8k+8], so a bin [8i-2,8i+6] needs exactly the two candidate
+/// owners i-1 and i on that axis, with margin for points on a grid plane.
+/// Only four new owners enter at each subsequent axis crossing.
+priv fn sculpt_walk(f: view SculptField, ray: view SculptRay, start: f64, stop: f64, mut best: SculptNearest) {
+    let origin = ray.a.to_array()
+    let dir = ray.d.to_array()
+    let pitch = f.step.to_f64()
+    let unit = 8.0 * pitch
+    let cell = [0i32; 3]
+    let side = [0i32; 3]
+    let boundary = [2.0f64; 3]
+    let stride = [2.0f64; 3]
+    for i in 0u64..3u64 {
+        let p = origin[i] + dir[i] * start
+        cell[i] = std.f64.floor((p + 2.0 * pitch) / unit).to_i32()
+        if dir[i] == 0.0 { continue }
+        side[i] = if dir[i] > 0.0 { 1i32 } else { -1i32 }
+        let edge = if side[i] > 0i32 { cell[i] + 1i32 } else { cell[i] }
+        boundary[i] = (edge.to_f64() * unit - 2.0 * pitch - origin[i]) / dir[i]
+        stride[i] = unit / std.f64.abs(dir[i])
+    }
+    let entered = 3u64
+    while true {
+        for bits in 0u64..8u64 {
+            let offset = [(bits & 1u64).to_i32(), ((bits >> 1u64) & 1u64).to_i32(), (bits >> 2u64).to_i32()]
+            if entered < 3u64 && ((side[entered] > 0i32) != (offset[entered] == 1i32)) { continue }
+            let c = [cell[0u64] + offset[0u64] - 1i32, cell[1u64] + offset[1u64] - 1i32, cell[2u64] + offset[2u64] - 1i32]
+            let id = sculpt_slot(f, c)
+            if id != SCULPT_NONE { sculpt_probe(f.bricks[id.to_u64()], id, ray, mut best) }
+        }
+        let axis = if boundary[1u64] < boundary[0u64] { 1u64 } else { 0u64 }
+        if boundary[2u64] < boundary[axis] { axis = 2u64 }
+        if boundary[axis] > pe_math.f64_min(stop, best.t) { break }
+        cell[axis] += side[axis]
+        boundary[axis] += stride[axis]
+        entered = axis
+    }
+}
+
+pub fn SculptField.trace(f: view SculptField, a: pe_math.Vec3, b: pe_math.Vec3) -> Option<SculptHit> {
+    if f.stats.triangles == 0u64 || !a.is_finite() || !b.is_finite() || a == b { return .None }
+    let ray = SculptRay { a: a.as_dvec3(), d: b.as_dvec3().sub(a.as_dvec3()) }
+    let (first, last) = sculpt_slab(ray, f.low, f.high, 1.0)
+    if first > last { return .None }
+    let best = SculptNearest {}
+    let length = std.f64.abs(ray.d.x) + std.f64.abs(ray.d.y) + std.f64.abs(ray.d.z)
+    let steps = (last - first) * length / (8.0 * f.step.to_f64())
+    if 8.0 + 4.0 * steps > f.bricks.len().to_f64() || length > 1.0e12 * f.step.to_f64() {
+        // Sparse islands separated by large empty intervals favor the
+        // retained bounding boxes over walking all those absent bins.
+        for i in 0u64..f.bricks.len() { sculpt_probe(f.bricks[i], i.to_u32(), ray, mut best) }
+    } else {
+        sculpt_walk(f, ray, first, last, mut best)
+    }
+    if best.brick == SCULPT_NONE { return .None }
+    let position = ray.a.add(ray.d.scale(best.t)).as_vec3()
+    .Some(SculptHit { t: best.t.to_f32(), position, normal: best.normal,
+        material: best.material, cut: best.cut, brick: best.brick })
+}

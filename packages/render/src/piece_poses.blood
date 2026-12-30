@@ -134,7 +134,14 @@ pub fn PoseShape.install(mut p: PoseShape, piece: art.Piece, m: art.Model, s: ar
     if p.span is .None { return }
     if piece.detail_morph is .Some(span) {
         p.include(span, s.deltas)
-        p.detail = .Some(shifted_span(span, vertices, deltas))
+        let fine = shifted_span(span, vertices, deltas)
+        // Retain the projection flags if the detail page arrived after binding.
+        if p.span is .Some(base) {
+            for i in 0u64..std.num.min(fine.scales.len(), base.scales.len()) {
+                if base.scales[i] < 0.0f32 { fine.scales[i] = -fine.scales[i] }
+            }
+        }
+        p.detail = .Some(move fine)
     }
 }
 
@@ -164,6 +171,68 @@ fn PoseShape.offset(p: PoseShape, weights: [f32]) -> PieceBounds {
         hi = hi.add(a.max(z))
     }
     PieceBounds { lo, hi }
+}
+
+/// A provider may exclude selected morphs from a projected material chart.
+/// Tag the renderer's private spans once. Source assets keep their positive
+/// scales and every unbound model uses the ordinary shape upload path.
+pub fn PoseShape.fit_decal_space(mut p: PoseShape, fit: [bool]) -> bool {
+    if fit.len() != p.reach.len() || p.span is .None { return false }
+    let active = false
+    for i in 0u64..fit.len() { if !fit[i] { active = true; break } }
+    if !active { return false }
+    if p.span.take() is .Some(s) {
+        let row = move s
+        tag_target_space(mut row, fit)
+        p.span = .Some(move row)
+    }
+    if p.detail.take() is .Some(s) {
+        let row = move s
+        tag_target_space(mut row, fit)
+        p.detail = .Some(move row)
+    }
+    true
+}
+
+priv fn tag_target_space(mut span: art.MorphSpan, fit: [bool]) {
+    for i in 0u64..std.num.min(fit.len(), span.scales.len()) {
+        if !fit[i] { span.scales[i] = -std.f32.abs(span.scales[i]) }
+    }
+}
+
+/// Maximum additional world-space travel from the fitted decal coordinates.
+/// The reach already includes both the base and fine stream. A weighted
+/// average of joint displacements cannot exceed the largest one.
+priv fn projected_motion(m: pe_math.Mat4, half: pe_math.Vec3) -> f32 {
+    let x = m.x_axis.truncate().abs().scale(half.x)
+    let y = m.y_axis.truncate().abs().scale(half.y)
+    let z = m.z_axis.truncate().abs().scale(half.z)
+    x.add(y).add(z).length()
+}
+
+@budget(max_heap_allocs: 0)
+fn PoseShape.decal_travel(s: view PoseShape, now: view world.RigPose, place: pe_math.Mat4) -> f32 {
+    let .Some(span) = s.span else { return 0.0f32 }
+    let .Some(w) = s.weights else { return 0.0f32 }
+    let (lo, hi) = (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    let weights: [f32] = now.weights[w].view_of()
+    for i in 0u64..std.num.min(weights.len(), s.reach.len()) {
+        if weights[i] == 0.0f32 || span.scales[i] >= 0.0f32 { continue }
+        let a = s.reach[i].lo.scale(weights[i])
+        let z = s.reach[i].hi.scale(weights[i])
+        lo = lo.add(a.min(z))
+        hi = hi.add(a.max(z))
+    }
+    let half = lo.abs().max(hi.abs())
+    if half == pe_math.Vec3.zero() { return 0.0f32 }
+    let .Some(skin) = s.skin else { return projected_motion(place, half) }
+    let start = now.starts[skin]
+    let far = 0.0f32
+    for b in s.bones {
+        let joint = now.joints[start + b.0.to_u64()]
+        if !no_size(joint) { far = pe_math.f32_max(far, projected_motion(place.mul_mat4(joint), half)) }
+    }
+    far
 }
 
 /// Which of `bones` follows a joint of its skin. They lie in the order of the joints.

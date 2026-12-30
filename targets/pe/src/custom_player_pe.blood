@@ -5,8 +5,8 @@
 namespace pe
 
 /// Core non-plugin packages that every custom `pe` tool depends on.
-priv const PE_CORE_NEEDS: [str; 17] = [
-    "abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-plugin", "pe-project", "pe-script",
+priv const PE_CORE_NEEDS: [str; 18] = [
+    "abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-play", "pe-plugin", "pe-project", "pe-script",
     "art", "art-cook", "world", "interface", "engine",
     "pe.ffi.codecs", "pe.ffi.net-tls", "pe.ffi.sqlite", "pe.ffi.pipe", "pe.ffi.wgpu",
 ]
@@ -40,9 +40,9 @@ fn pe_build_words(release: bool) -> Vec<str> {
 fn pe_tool_manifest(chosen_packages: [str], third_party_packages: [str]) -> str {
     let out = "/// Written by `pe build --custom --target pe`.\nPackage {\n    name: \"${PE_TOOL_PACKAGE}\"\n"
     let scheduler = ""
-    for name in chosen_packages { if name == "pe-modeler" { scheduler = ", .Scheduler" } }
+    for name in chosen_packages { if name == "pe-modeler" || name == "pe-cinema" { scheduler = ", .Scheduler" } }
     out.push("    entry: \"pe.main\"\n    caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Net, .Random${scheduler}]\n    ffi: Ffi {}\n    deps: [\n")
-    for name in ["abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-plugin"] {
+    for name in ["abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-play", "pe-plugin"] {
         out.push("        Dep { name: \"${name}\", caps: [] }\n")
     }
     out.push("        Dep { name: \"pe-project\", caps: [.Fs, .Clock] }\n")
@@ -115,7 +115,33 @@ priv fn idx_const_name(idx: u64) -> str {
     if idx == IDX_FLUID_STUDIO { return "IDX_FLUID_STUDIO" }
     if idx == IDX_LIGHT_BAKER { return "IDX_LIGHT_BAKER" }
     if idx == IDX_TERRAIN { return "IDX_TERRAIN" }
+    if idx == IDX_SDF { return "IDX_SDF" }
+    if idx == IDX_DEFORMER { return "IDX_DEFORMER" }
     "0u64"
+}
+
+/// Presenters have no tick hook or indexed field in the WorldPlugin registry.
+fn is_presentation_index(idx: u64) -> bool {
+    idx == IDX_SDF || idx == IDX_DEFORMER
+}
+
+fn is_presentation_package(name: str) -> bool {
+    name == "pe-sdf" || name == "pe-deformer"
+}
+
+/// Shared by stock and generated consoles. A presentation dependency is
+/// visible in the catalog but has no author command, schema or tick slot.
+fn presentation_registration(entry: PluginCatalogEntry) -> RegisteredPluginInfo {
+    RegisteredPluginInfo {
+        index: entry.index
+        id: entry.id.clone()
+        package_name: entry.package_name.clone()
+        commands_added: 0u64
+        schemas_added: 0u64
+        supports_render: entry.supports_render
+        supports_author: false
+        command_names: Vec.new<str>()
+    }
 }
 
 priv fn format_str_array(items: [str]) -> str {
@@ -207,7 +233,9 @@ fn pe_pruned_plugins_blood(filter: PluginFilter, third_party: [ThirdPartyAuthorS
         let auth_s = if e.supports_author { "true" } else { "false" }
         catalog_lines.push("    out.push(mk_entry(${idx_c}, \"${e.id}\", \"${e.alias}\", ${ren_s}, \"${e.package_name}\", \"${e.namespace_name}\", ${auth_s}, \"${e.rel_path}\", ${comp_s}, ${req_arr}, ${opt_arr}))\n")
 
-        if is_on {
+        if is_on && !e.supports_author {
+            reg_lines.push("    if filter.has(${idx_c}) { list.push(presentation_registration(cat[${idx_c}])) }\n")
+        } else if is_on {
             let cmds = command_names_for_plugin(i)
             let ctor = author_plugin_ctor(i)
             cmd_branches.push("    if idx == ${idx_c} {\n        push_literal_names(mut out, ${format_str_array(cmds.view_of())})\n    }\n")
@@ -253,6 +281,7 @@ fn pe_pruned_plugins_blood(filter: PluginFilter, third_party: [ThirdPartyAuthorS
     }
 
     PE_PLUGINS_TEMPLATE
+        .replace("@CATALOG_COUNT", "${cat.len()}u64")
         .replace("@COMPILED_COUNT", "${compiled_count}u64")
         .replace("@CATALOG_LINES", catalog_lines)
         .replace("@CMD_BRANCHES", cmd_branches)
@@ -293,8 +322,10 @@ pub const IDX_MODELER: u64             = 18u64
 pub const IDX_FLUID_STUDIO: u64        = 19u64
 pub const IDX_LIGHT_BAKER: u64         = 20u64
 pub const IDX_TERRAIN: u64             = 21u64
+pub const IDX_SDF: u64                 = 22u64
+pub const IDX_DEFORMER: u64            = 23u64
 
-pub const CATALOG_COUNT: u64 = 22u64
+pub const CATALOG_COUNT: u64 = @CATALOG_COUNT
 pub const COMPILED_PLUGIN_COUNT: u64 = @COMPILED_COUNT
 
 @derive(Copy, Eq, Show)
@@ -348,7 +379,7 @@ pub fn PluginCatalogEntry.supports_target(e: PluginCatalogEntry, target: BuildTa
     match target {
         .Web => e.supports_render || e.index == IDX_CINEMA
         .Desktop => e.supports_render
-        .Pe => e.supports_author
+        .Pe => e.supports_author || is_presentation_index(e.index)
     }
 }
 
@@ -661,6 +692,7 @@ pub fn register_stock_plugins(
     let cmds_before = host.commands.len()
     let schemas_before = host.schemas.len()
 @REG_LINES@TP_REG_LINES    let total_plugins = list.len()
+    host.set_world_hooks(pe_world_plugin_hooks(filter))
     .Ok(PluginRegistrationSummary {
         filter
         plugins: move list

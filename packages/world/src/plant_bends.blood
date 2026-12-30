@@ -6,6 +6,11 @@ namespace world
 pub struct PlantPose {
     pub at: pe_math.Vec3
     pub turn: pe_math.Quat
+    // #if pe-vegetation
+    /// Full projected width and length for a contact-plane volume.
+    /// Each stationary release keeps its own shape as the body rolls on.
+    pub footprint: [f32; 2] = [0.0f32; 2]
+    // #endif pe-vegetation
 }
 
 @derive(Copy)
@@ -25,6 +30,9 @@ pub struct PlantVolume {
     pub strength: f32
     pub mount: PlantPose
     pub active: bool
+    // #if pe-vegetation
+    contact_plane_y: Option<f32> = .None
+    // #endif pe-vegetation
     rise: PlantRate
     fall: PlantRate
 }
@@ -40,6 +48,10 @@ pub struct PlantTrack {
     actor: u64
     anchor: PlantPose
     slot: u64 = 0u64
+    // #if pe-vegetation
+    // Set for newly admitted rows only. Retained rows keep their history.
+    needs_fit: bool = false
+    // #endif pe-vegetation
 }
 
 @derive(Copy)
@@ -83,10 +95,20 @@ priv fn PlantPress.approach(mut p: PlantPress, rate: PlantRate, spring: bool, ta
     }
 }
 
-pub fn PlantVolume.read(text: str, id: str) -> Result<PlantVolume, str> {
+pub fn PlantVolume.read(text: str, id: str, contact_enabled: bool = true) -> Result<PlantVolume, str> {
     let issues = Vec.new<Issue>()
     let .Some(f) = Fields.of_text(text, "${id}.BendVolume", mut issues) else { return .Err("${id}.BendVolume needs an object") }
     f.needs(["size"])
+    if !contact_enabled && f.has("contactPlaneY") {
+        f.leave(mut issues)
+        return .Err("${id}.BendVolume.contactPlaneY requires the vegetation plugin. Enable game.pluginConfigs.vegetation or omit contactPlaneY.")
+    }
+    // #if pe-vegetation
+    let plane = f.maybe_within("contactPlaneY", -100000.0f32, 100000.0f32)
+    if plane is .Some(_) && (f.has("rotation") || f.has("offset")) {
+        f.issue("contactPlaneY", "uses the Body underside in place of an offset or rotation")
+    }
+    // #endif pe-vegetation
     let size = f.triple("size", [0.0f32; 3])
     let offset = f.triple("offset", [0.0f32; 3])
     let turn = pe_math.Quat.from_array(f.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
@@ -109,6 +131,9 @@ pub fn PlantVolume.read(text: str, id: str) -> Result<PlantVolume, str> {
         rise: plant_step(f.within("easeIn", 0.2f32, 0.0f32, 10.0f32))
         fall: plant_step(f.within("easeOut", 0.5f32, 0.0f32, 10.0f32))
         active: f.flag("active", true)
+        // #if pe-vegetation
+        contact_plane_y: plane
+        // #endif pe-vegetation
     }
     f.end([], mut issues)
     if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
@@ -122,7 +147,50 @@ pub fn PlantPose.under(p: PlantPose, translation: [f32; 3], rotation: [f32; 4]) 
     PlantPose { at: pe_math.Vec3.from_array(translation).add(q.mul_vec3(p.at)), turn: q.mul_quat(p.turn).normalize_or_identity() }
 }
 
-priv fn plant_target(v: PlantVolume, actor: u64, sdk: SdkStore, poses: Poses, physics: Physics) -> Option<PlantPose> {
+/// Interpolate the committed footprint alongside its pose. The authored
+/// height is fixed, and ordinary bend boxes keep their full dimensions.
+@budget(max_heap_allocs: 0)
+@inline
+pub fn PlantPose.sample_size(s: PlantPose, before: PlantPose, size: pe_math.Vec3, alpha: f32) -> pe_math.Vec3 {
+    // #if pe-vegetation
+    if s.footprint[0u64] > 0.0f32 {
+        let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+        let projected = size
+        projected.x = before.footprint[0u64] + t * (s.footprint[0u64] - before.footprint[0u64])
+        projected.z = before.footprint[1u64] + t * (s.footprint[1u64] - before.footprint[1u64])
+        return projected
+    }
+    // #endif pe-vegetation
+    size
+}
+
+// #if pe-vegetation
+/// Borrowed from the active plugin set for one pass. A function pointer
+/// must never enter Arcade or its portable checkpoint and worker state.
+@derive(Copy)
+pub struct PlantFitter {
+    pub fit: fn(BodyEntry, pe_math.Vec3, f32, Option<pe_math.Quat>) -> Option<PlantPose>
+}
+
+priv fn plant_contact_shape(s: Shape) -> bool {
+    match s {
+        .Box { .. } | .Sphere { .. } | .Capsule { .. } => true
+        _ => false
+    }
+}
+// #endif pe-vegetation
+
+priv fn plant_target(
+    v: PlantVolume, actor: u64, sdk: SdkStore, poses: Poses, physics: Physics,
+    // #if pe-vegetation
+    fitter: Option<PlantFitter> = .None, origin_y: f32 = 0.0f32, prior: Option<pe_math.Quat> = .None,
+    // #endif pe-vegetation
+) -> Option<PlantPose> {
+    // #if pe-vegetation
+    // Opening a project precedes plugin startup. Wait for the single
+    // fitting pass instead of resolving each opening body twice.
+    if fitter is .None && v.contact_plane_y is .Some(_) { return .None }
+    // #endif pe-vegetation
     let actors: view Vec<std.Cow<SdkActor>> = sdk.actors.view()
     if !v.active || actor >= actors.len() { return .None }
     let act: view SdkActor = actors[actor].view()
@@ -133,8 +201,21 @@ priv fn plant_target(v: PlantVolume, actor: u64, sdk: SdkStore, poses: Poses, ph
     // An enabled collider can drive a separate skinned visual, with the
     // mesh on the collider itself hidden. Pooled or disabled bodies cannot.
     if physics.find_body_present(id) is .Some(index) {
-        if !physics.entries[index].view().pose.enabled { return .None }
-    } else if !p.look.visible { return .None }
+        let entry: view BodyEntry = physics.entries[index].view()
+        if !entry.pose.enabled { return .None }
+        // #if pe-vegetation
+        if v.contact_plane_y is .Some(y) {
+            let .Some(service) = fitter else { return .None }
+            let fit = service.fit
+            return fit(entry, v.size, y - origin_y, prior)
+        }
+        // #endif pe-vegetation
+    } else {
+        // #if pe-vegetation
+        if v.contact_plane_y is .Some(_) { return .None }
+        // #endif pe-vegetation
+        if !p.look.visible { return .None }
+    }
     .Some(v.mount.under(p.at.translation, p.at.rotation))
 }
 
@@ -152,13 +233,27 @@ fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], reta
     if retain {
         for i in 0u64..a.plant_bends.len() { old.insert(a.plant_bends.at(i).key, i) }
     }
+    let contact_enabled = false
+    // #if pe-vegetation
+    contact_enabled = project.plugin_enabled("vegetation")
+    let contacts = false
+    let pending = false
+    // #endif pe-vegetation
     for i in indices {
         let e: view Entity = project.scene.entities[i]
         if !e.has_bend_volume { continue }
         let .Some(text) = e.plugin_data.get_view("world.BendVolume") else { continue }
         if next.len() >= 4096u64 { return .Err("A level may have at most 4096 bend volumes") }
-        let v = PlantVolume.read(text, e.id)?
+        let v = PlantVolume.read(text, e.id, contact_enabled)?
         if !v.active || v.strength <= 0.0f32 { continue }
+        // #if pe-vegetation
+        if v.contact_plane_y is .Some(_) {
+            let .Some(body) = e.body else { return .Err("${e.id}.BendVolume.contactPlaneY needs a Body on the same entity") }
+            if !plant_contact_shape(body.shape) {
+                return .Err("${e.id}.BendVolume.contactPlaneY needs a box, capsule or sphere")
+            }
+        }
+        // #endif pe-vegetation
         let key = plant_key(e.id)
         let actor = i
         for _ in 0u64..project.scene.entities.len() {
@@ -172,14 +267,25 @@ fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], reta
         }
         let .Some(row) = a.poses.ref_of(project.scene.entities[actor].id) else { continue }
         let owner = row.index.to_u64()
+        // #if pe-vegetation
+        let fitted = v.contact_plane_y is .Some(_)
+        if fitted { contacts = true }
+        // #endif pe-vegetation
         if old.lookup(key) is .Some(k) {
             let row: view PlantTrack = a.plant_bends.at(k)
             let held = row.to_owned()
             held.actor = owner
+            // #if pe-vegetation
+            held.needs_fit = fitted && (held.needs_fit || held.volume.contact_plane_y != v.contact_plane_y)
+            if held.needs_fit { pending = true }
+            // #endif pe-vegetation
             held.volume = v
             next.push(move held)
             continue
         }
+        // #if pe-vegetation
+        if fitted { pending = true }
+        // #endif pe-vegetation
         let target = plant_target(v, owner, a.sdk, a.poses, a.physics)
         let pose = target ?? v.mount
         let level = if target is .Some(_) { 1.0f32 } else { 0.0f32 }
@@ -187,12 +293,96 @@ fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], reta
             key, actor: owner, volume: v, anchor: pose, before: pose
             press: PlantPress { pose, level, previous: level }
             trail: [PlantPress { pose }; 3]
+            // #if pe-vegetation
+            needs_fit: fitted
+            // #endif pe-vegetation
         })
     }
     a.plant_bends = move next
+    // #if pe-vegetation
+    a.plant_contacts = contacts
+    a.plant_pending = pending
+    // #endif pe-vegetation
     if !retain { a.plant_origin = a.runtime.effect_origin }
     .Ok(())
 }
+
+// #if pe-vegetation
+fn required_plant_fitter<P: PluginSet>(plugins: P) -> Result<PlantFitter, str> {
+    let .Some(fitter) = PluginSet.plant_fitter(plugins) else {
+        return .Err("BendVolume.contactPlaneY needs a player with an active vegetation plugin")
+    }
+    .Ok(fitter)
+}
+
+/// Stage the first sample before publishing a new level or cell. At this
+/// point the plugin set is live, and the final body and origin agree.
+/// Opening a second set of stamps must not reset already loaded rows.
+fn Arcade.seed_plant_contacts<P: PluginSet>(mut a: Arcade, plugins: P) -> Result<(), str> {
+    if !a.plant_pending { return .Ok(()) }
+    a.seed_hosted_contacts(PluginSet.plant_fitter(plugins))
+}
+
+/// A CLI session lends the same operation through its compiled hook table.
+/// The filter may exclude a provider present in a stock validation build.
+pub fn Arcade.seed_hosted_contacts(mut a: Arcade, service: Option<PlantFitter>) -> Result<(), str> {
+    if !a.plant_contacts { return .Ok(()) }
+    let .Some(fitter) = service else {
+        return .Err("BendVolume.contactPlaneY needs a player with an active vegetation plugin")
+    }
+    if a.plant_pending { a.fit_new_plant_rows(fitter) }
+    .Ok(())
+}
+
+priv fn Arcade.fit_new_plant_rows(mut a: Arcade, fitter: PlantFitter) {
+    let frame = a.effect_frame()
+    for i in 0u64..a.plant_bends.len() {
+        let t: view PlantTrack = a.plant_bends.at(i)
+        if !t.needs_fit { continue }
+        let target = plant_target(t.volume, t.actor, a.sdk, a.poses, a.physics, .Some(fitter), frame[1u64].to_f32())
+        let pose = target ?? t.volume.mount
+        let level = if target is .Some(_) { 1.0f32 } else { 0.0f32 }
+        let own = a.plant_bends.edit(i)
+        own[0u64].needs_fit = false
+        own[0u64].anchor = pose
+        own[0u64].before = pose
+        own[0u64].press = PlantPress { pose, level, previous: level }
+        own[0u64].trail = [PlantPress { pose }; 3]
+    }
+    a.plant_pending = false
+}
+
+/// A live edit can renumber actors, move a sole, or remove the last
+/// contact entirely. Fit new rows against the reconciled physics, after
+/// validating the plugin and before publishing the new scene.
+fn Arcade.swap_plant_contacts(
+    mut a: Arcade, move rows: pe_codec.Pages<PlantTrack>, fitter: Option<PlantFitter>,
+    mode: PoseMode, moved: std.Set<str>,
+) {
+    if mode != .Authored {
+        let old = std.Map.new<u64, u64>()
+        for i in 0u64..a.plant_bends.len() { old.insert(a.plant_bends.at(i).key, i) }
+        for i in 0u64..rows.len() {
+            let row: view PlantTrack = rows.at(i)
+            let .Some(k) = old.lookup(row.key) else { continue }
+            let prev: view PlantTrack = a.plant_bends.at(k)
+            if row.actor >= a.sdk.actor_count() || moved.contains(a.sdk.actor(row.actor).id)
+                || prev.volume.mount != row.volume.mount
+                || prev.volume.contact_plane_y != row.volume.contact_plane_y
+                || prev.volume.size != row.volume.size { continue }
+            let kept = prev.to_owned()
+            kept.actor = row.actor
+            kept.volume = row.volume
+            rows.set(i, move kept)
+        }
+    }
+    a.plant_bends = move rows
+    a.plant_origin = a.runtime.effect_origin
+    a.plant_contacts = fitter is .Some(_)
+    a.plant_pending = false
+    if fitter is .Some(service) { a.fit_new_plant_rows(service) }
+}
+// #endif pe-vegetation
 
 @budget(max_heap_allocs: 0)
 priv fn PlantTrack.advance(mut t: PlantTrack, target: Option<PlantPose>) {
@@ -253,7 +443,12 @@ priv fn PlantTrack.rests(t: PlantTrack, target: Option<PlantPose>) -> bool {
     next == t.press.pose && t.press.settled(1.0f32) && next.at.y >= t.anchor.at.y
 }
 
-fn Arcade.advance_plant_bends(mut a: Arcade) {
+fn Arcade.advance_plant_bends(
+    mut a: Arcade,
+    // #if pe-vegetation
+    fitter: Option<PlantFitter> = .None,
+    // #endif pe-vegetation
+) {
     // Commit the origin and the solved poses together. Until this point a
     // rejected tick can return the original histories without undoing a shift.
     if a.plant_origin != a.runtime.effect_origin {
@@ -261,10 +456,19 @@ fn Arcade.advance_plant_bends(mut a: Arcade) {
         a.shift_plant_bends(pe_math.Vec3.from_array(by))
         a.plant_origin = a.runtime.effect_origin
     }
+    if a.plant_bends.len() == 0u64 { return }
+    // #if pe-vegetation
+    let origin_y = if fitter is .Some(_) { a.effect_frame()[1u64].to_f32() } else { 0.0f32 }
+    // #endif pe-vegetation
     // The rows that lie still stay shared with the tick before.
     for i in 0u64..a.plant_bends.len() {
         let t: view PlantTrack = a.plant_bends.at(i)
-        let target = plant_target(t.volume, t.actor, a.sdk, a.poses, a.physics)
+        let target = plant_target(
+            t.volume, t.actor, a.sdk, a.poses, a.physics,
+            // #if pe-vegetation
+            fitter, origin_y, if t.press.level > 0.0f32 { .Some(t.press.pose.turn) } else { .None },
+            // #endif pe-vegetation
+        )
         if t.rests(target) { continue }
         let own = a.plant_bends.edit(i)
         own[0u64].advance(target)

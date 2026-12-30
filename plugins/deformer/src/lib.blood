@@ -713,6 +713,7 @@ pub fn DeformerHost.clear_actor_ml_deformer(mut h: DeformerHost, mut dev: pe_gpu
 pub fn DeformerHost.retire_actor(mut h: DeformerHost, mut living: pe_render.LivingModels, slot: u64) {
     if slot >= h.actors.len() { return }
     h.actors[slot].active = false
+    h.actors[slot].ever_dispatched = false
     h.actors[slot].pending_dispatch = false
     living.retire_motion(h.actors[slot].stream_index)
 }
@@ -731,8 +732,9 @@ pub fn DeformerHost.prepare_frame(
     let active_count = 0u64
     for i in 0u64..h.actors.len() {
         if !h.actors[i].active {
-            living.retire_motion(h.actors[i].stream_index)
-            h.actors[i].pending_dispatch = false
+            if h.actors[i].ever_dispatched || h.actors[i].pending_dispatch {
+                h.retire_actor(mut living, i)
+            }
             continue
         }
         let is_cut = cut || !h.actors[i].ever_dispatched
@@ -794,14 +796,19 @@ pub fn DeformerHost.enqueue_vertex_jobs(
         let jbase = 0u32
         let jcount = h.actors[i].joint_count
         if mode == DQ_MODE_LIVING_MATS {
-            if living.motion_gpu_joint_slice(h.actors[i].stream_index) is .Some((jb, jc)) {
-                jbase = jb
-                jcount = jc
+            // A view can cull the whole palette. Leave the job pending
+            // for a later view instead of borrowing another actor's row 0.
+            let .Some((jb, jc)) = living.motion_gpu_joint_slice(h.actors[i].stream_index) else {
+                h.actors[i].ever_dispatched = false
+                continue
             }
+            jbase = jb
+            jcount = jc
         }
+        let (stream, vertices) = living.motion_gpu_shape(h.actors[i].stream_index)
         let params = DqDeformParamsGpu {
             counts: std.simd.u32x4.from_array([vcount, dst_word, jbase, std.num.max(jcount, 1u32)])
-            mode_flags: std.simd.u32x4.from_array([mode, h.actors[i].stages.bits, 0u32, 0u32])
+            mode_flags: std.simd.u32x4.from_array([mode, h.actors[i].stages.bits, stream, vertices])
         }
         if (try k.dev.queue_write_buffer(h.actors[i].params_buf, 0u32, std.pod.to_bytes<DqDeformParamsGpu>(params))) is .Err(_) {
             h.fault = .Some("pe-deformer failed to write params uniform")
@@ -838,12 +845,14 @@ pub fn DeformerHost.enqueue_vertex_jobs(
             }
         }
         if h.actors[i].bg is .Some(bg) {
-            living.register_vertex_job(pe_render.VertexJob {
-                pipe: dq_pipe
-                data: bg
-                pose: .None
-                groups: [groups, 1u32]
-            })
+            if !living.register_skin_job(h.actors[i].stream_index, h.frame_epoch,
+                dst_word, vcount, pe_render.VertexJob {
+                    pipe: dq_pipe, data: bg, pose: .None, groups: [groups, 1u32]
+                }) {
+                h.fault = .Some("pe-deformer stale or incomplete destination bank")
+                ok = false
+                continue
+            }
             h.actors[i].ever_dispatched = true
             h.actors[i].pending_dispatch = false
             h.dq_dispatch_count += 1u64
@@ -993,7 +1002,11 @@ pub fn DeformerHost.collect_deformed_blas_views(
     if h.actors.is_empty() { return move out }
     for i in 0u64..h.actors.len() {
         if !h.actors[i].active || h.actors[i].actor_tag == 0u32 { continue }
-        if living.motion_current_bank_view(h.actors[i].stream_index) is .Some((buf, first_v, stride)) {
+        let actor: view DeformedActor = h.actors[i]
+        let bank = if actor.pending_dispatch {
+            living.planned_skin_bank(actor.stream_index, h.frame_epoch, actor.dst_word, actor.vertex_count)
+        } else { living.motion_current_bank_view(actor.stream_index) }
+        if bank is .Some((buf, first_v, stride)) {
             out.push(pe_plugin.DeformedBlasView {
                 actor_tag: h.actors[i].actor_tag
                 buffer: buf

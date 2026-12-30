@@ -131,7 +131,7 @@ pub struct SkinBox {
 }
 
 @derive(Copy)
-priv struct SkinRegion {
+struct SkinRegion {
     span: BoxSpan = BoxSpan { lo: pe_math.Vec3 { x: 3.40282347e38f32, y: 3.40282347e38f32, z: 3.40282347e38f32 }, hi: pe_math.Vec3 { x: -3.40282347e38f32, y: -3.40282347e38f32, z: -3.40282347e38f32 } }
     /// Twice the area, and half of all that one sees of it along the axes
     twice: f32 = 0.0f32
@@ -229,12 +229,18 @@ priv fn BouncePiece.measure_fill(mut b: BouncePiece, p: art.Piece, s: art.Visual
 fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualStream, range: [u32; 2]) {
     let bins = Vec.filled<SkinRegion>(joints, SkinRegion {})
     let first = range[0u64].to_u64()
-    for t in 0u64..range[1u64].to_u64() / 3u64 {
+    measure_skin_regions(mut bins, s.vertices.view_of(), s.indices[first..first + range[1u64].to_u64()])
+    b.finish_skin(bins.view_of())
+}
+
+/// Associate each triangle with the joint that carries the most weight.
+fn measure_skin_regions(mut bins: Vec<SkinRegion>, vertices: [art.ModelVertex], indices: [u32]) {
+    for t in 0u64..indices.len() / 3u64 {
         let votes: [(u64, u32); 12] = [(0u64, 0u32); 12]
         let count = 0u64
         let p: [pe_math.Vec3; 3] = [pe_math.Vec3.zero(); 3]
         for c in 0u64..3u64 {
-            let v = s.vertices[s.indices[first + t * 3u64 + c].to_u64()]
+            let v = vertices[indices[t * 3u64 + c].to_u64()]
             p[c] = pe_math.Vec3.from_array(v.pos)
             for k in 0u64..4u64 {
                 if v.weights[k] == 0u8 { continue }
@@ -258,14 +264,19 @@ fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualStream
         r.span = r.span.with(p[0u64]).with(p[1u64]).with(p[2u64])
         bins[votes[best].0] = r
     }
+}
+
+fn SkinRegion.include(mut total: SkinRegion, r: SkinRegion) {
+    if !(r.twice > 0.0f32) { return }
+    total.span = total.span.with(r.span.lo).with(r.span.hi)
+    total.twice += r.twice
+    total.seen += r.seen
+}
+
+fn BouncePiece.finish_skin(mut b: BouncePiece, bins: [SkinRegion]) {
     // One box takes the place of all where there is no room for them.
     let whole = SkinRegion {}
-    for r in bins {
-        if !(r.twice > 0.0f32) { continue }
-        whole.span = whole.span.with(r.span.lo).with(r.span.hi)
-        whole.twice += r.twice
-        whole.seen += r.seen
-    }
+    for r in bins { whole.include(r) }
     b.covers = whole.covers()
     let large: Vec<u32> = []
     for i in 0u64..bins.len() { if bins[i].twice > 0.005f32 * whole.twice { large.push(i.to_u32()) } }

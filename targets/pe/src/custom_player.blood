@@ -19,6 +19,8 @@ pub struct PlayerFiles {
     pub files: pe_codec.SortedMap<Vec<u8>>
     /// The packages whose `world.WorldPlugin`s run in the world (or `AuthorPlugin`s for `pe`)
     pub in_world: Vec<str>
+    /// Runtime packages used by a presenter with no simulation state or slot.
+    pub presentation: Vec<str> = Vec.new<str>()
     /// Chosen plugins of the engine that lack `WorldPlugin` (`SimState` + `Sim<O>`), by ID
     pub not_in_world: Vec<str>
     /// Maximum relative path length in UTF-16 code units across all files in this workspace
@@ -108,13 +110,22 @@ fn PlayerFiles.gather_runtime(
         specs.push(name)
     }
 
-    let live_cinema = false
-    let live_network = false
-    let live_voip = false
     for i in 0u64..chosen.len() {
         let id = chosen[i].0.clone()
         let name = chosen[i].1.clone()
         let .Some(place) = known.get_view(name) else { return .Err(refuse("the engine has no package '${name}'")) }
+        // Presentation dependencies must never shift simulation slots.
+        if is_presentation_package(name) {
+            if is_web {
+                let decl = std.sys.Fs.read_text("${root}/${place}/package.blood") catch { _ => "" }
+                if check_web_plugin_purity(name, without_comments(decl)) is .Some(why) {
+                    return .Err(refuse(why))
+                }
+            }
+            wanted.push(name.clone())
+            p.presentation.push(move name)
+            continue
+        }
         let own = read_folder_for_build("${root}/${place}/src", true)?
         let ns = namespace_of(name)
         if missing_of_plugin(own, ns) is .None {
@@ -129,22 +140,16 @@ fn PlayerFiles.gather_runtime(
             specs.push(name)
         } else {
             // Optional presentation/transport plugins do not own a world.WorldPlugin SimState.
-            if is_web && name == "pe-cinema" {
-                live_cinema = true
+            if (is_web && name == "pe-cinema") || name == "pe-network" || name == "pe-voip" {
                 wanted.push(name.clone())
-            } else if name == "pe-network" {
-                live_network = true
-                wanted.push(name.clone())
-            } else if name == "pe-voip" {
-                live_voip = true
-                wanted.push(name.clone())
+                p.presentation.push(move name)
+                continue
             }
             p.not_in_world.push(move id)
         }
     }
 
-    let has_network = live_network || p.in_world.contains("pe-network")
-    let has_voip = live_voip || p.in_world.contains("pe-voip")
+    let has_network = p.presentation.contains("pe-network") || p.in_world.contains("pe-network")
     if !is_web && has_network {
         // Gate OpenSSL / QUIC TLS FFI strictly on `pe-network` being linked.
         wanted.push("pe.ffi.net-tls")
@@ -154,29 +159,28 @@ fn PlayerFiles.gather_runtime(
 
     pe_codec.sort_strings(mut members)
     pe_codec.sort_strings(mut p.in_world)
+    pe_codec.sort_strings(mut p.presentation)
     specs.sort()
 
-    p.put("workspace.blood", player_workspace(members.view_of()))
-    p.add_runtime_sources(root, RuntimeFeatures { web: is_web, cinema: live_cinema, network: has_network, voip: has_voip })?
-    p.put("program/src/linked.blood", linked_set_for(namespace_of(pkg_name), specs.view_of()))
     let dependencies = p.in_world.clone()
-    if has_network && !dependencies.contains("pe-network") { dependencies.push("pe-network") }
-    if has_voip && !dependencies.contains("pe-voip") { dependencies.push("pe-voip") }
+    for name in p.presentation { dependencies.push(name.clone()) }
+    pe_codec.sort_strings(mut dependencies)
+    p.put("workspace.blood", player_workspace(members.view_of()))
+    p.add_runtime_sources(root, is_web)?
+    p.put("program/src/linked.blood", linked_set_for(namespace_of(pkg_name), specs.view_of(), p.presentation.view_of()))
     if is_web {
-        if live_cinema && !dependencies.contains("pe-cinema") { dependencies.push("pe-cinema") }
         let manifest = web_player_manifest(dependencies.view_of())
         p.put("package.blood", manifest.clone())
         p.put("program/package.blood", manifest)
-        p.put("program/src/lib.blood", web_player_program(p.in_world.view_of()))
+        p.put("program/src/lib.blood", web_player_program(p.in_world.view_of(), dependencies.view_of()))
     } else {
         p.put("program/package.blood", player_manifest(dependencies.view_of()))
-        p.put("program/src/main.blood", player_program(p.in_world.view_of(), has_network))
+        p.put("program/src/main.blood", player_program(p.in_world.view_of(), dependencies.view_of()))
     }
     .Ok(move p)
 }
 
-/// Gathers a full compilable custom **`pe`** CLI/daemon workspace linking ONLY the chosen
-/// first-party & third-party `AuthorPlugin`s.
+/// Gather a custom `pe` CLI with only the requested authoring plugins and presenters.
 pub fn PlayerFiles.gather_pe(
     engine_root: str,
     filter: PluginFilter,
@@ -203,6 +207,12 @@ pub fn PlayerFiles.gather_pe(
         if filter.has(i) {
             let pkg = cat[i].package_name.clone()
             if !known.contains(pkg) { return .Err(refuse("the engine has no package '${pkg}'")) }
+            if is_presentation_index(i) {
+                wanted.push(pkg.clone())
+                chosen_pkgs.push(pkg.clone())
+                p.presentation.push(move pkg)
+                continue
+            }
             if cat[i].supports_render {
                 let .Some(folder) = known.get_view(pkg) else { return .Err(refuse("missing runtime package ${pkg}")) }
                 let own = read_folder_for_build("${root}/${folder}/src",true)?
@@ -289,7 +299,8 @@ pub fn PlayerFiles.gather_pe(
             }
         } else if rel == "world_plugins.blood" {
             let source = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
-            p.put("program/src/world_plugins.blood", pe_runtime_hooks(source,runtime_specs.view_of())?)
+            let hooks = pe_runtime_hooks(p.runtime_sections(source, rel)?, runtime_specs.view_of(), p.presentation.view_of())?
+            p.put("program/src/world_plugins.blood", hooks)
         } else {
             p.put_bytes("program/src/${rel}", bytes.to_owned())
         }
@@ -335,93 +346,88 @@ pub fn PlayerFiles.gather_pe(
     .Ok(move p)
 }
 
-priv fn is_blood_ident_byte(c: u8) -> bool {
+fn is_blood_ident_byte(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
 }
 
-/// Returns the byte offset immediately after the matching `}` for the `{` at `open_brace`,
-/// properly skipping `//` comments, `r#"..."#` raw strings, `b"..."` byte strings, and
-/// `"..."` interpolated strings (including nested `${ ... }` expressions).
-fn after_blood_block(text: str, open_brace: u64) -> u64 {
+/// Advance over one byte of code, or a complete comment / literal. Use
+/// the same lexer when cutting out functions and selecting plugin blocks.
+/// In particular a whole SDK file inside a raw string is data, not source.
+fn next_blood_token(text: str, start: u64) -> u64 {
     let bytes: [u8] = text
     let n = bytes.len()
-    let i = open_brace
-    let depth = 0u64
-    let in_str = false
-    let str_stack = Vec.new<u64>()
-    while i < n {
-        let c = bytes[i]
-        if in_str {
-            if c == 92u8 {
-                i += 2u64
-                continue
-            }
-            if c == 34u8 {
-                in_str = false
-                i += 1u64
-                continue
-            }
-            if c == 36u8 && i + 1u64 < n && bytes[i + 1u64] == 123u8 {
-                str_stack.push(depth)
-                depth += 1u64
-                in_str = false
-                i += 2u64
-                continue
-            }
-            i += 1u64
-            continue
-        }
-        // Line comment `// ... \n`
-        if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
-            i += 2u64
+    let c = bytes[start]
+    let i = start + 1u64
+    if c == 47u8 && i < n {
+        if bytes[i] == 47u8 {
             while i < n && bytes[i] != 10u8 { i += 1u64 }
-            if i < n { i += 1u64 }
-            continue
+            return i
         }
-        // Raw string `r#"..."#`
-        if c == 114u8 && i + 2u64 < n && bytes[i + 1u64] == 35u8 && bytes[i + 2u64] == 34u8
-            && (i == 0u64 || !is_blood_ident_byte(bytes[i - 1u64]))
-        {
-            i += 3u64
-            while i + 1u64 < n && !(bytes[i] == 34u8 && bytes[i + 1u64] == 35u8) { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 } else { return n }
-            continue
+        if bytes[i] == 42u8 {
+            let depth = 1u64
+            i += 1u64
+            while i + 1u64 < n {
+                if bytes[i] == 47u8 && bytes[i+1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bytes[i] == 42u8 && bytes[i+1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                    if depth == 0u64 { return i }
+                } else { i += 1u64 }
+            }
+            return n
         }
-        // Byte string `b"..."`
-        if c == 98u8 && i + 1u64 < n && bytes[i + 1u64] == 34u8
-            && (i == 0u64 || !is_blood_ident_byte(bytes[i - 1u64]))
-        {
-            i += 2u64
-            while i < n {
-                if bytes[i] == 92u8 { i += 2u64; continue }
-                if bytes[i] == 34u8 { i += 1u64; break }
+    }
+    if c != 34u8 && c != 114u8 && c != 98u8 { return i }
+    if c != 34u8 && start != 0u64 && is_blood_ident_byte(bytes[start-1u64]) { return i }
+    // Raw strings close only on a quote with the opening hash count.
+    if c == 114u8 {
+        let first = i
+        while i < n && bytes[i] == 35u8 { i += 1u64 }
+        if i == n || bytes[i] != 34u8 { return first }
+        let hashes = i - first
+        i += 1u64
+        while i < n {
+            if bytes[i] == 34u8 {
+                let seen = 0u64
                 i += 1u64
-            }
-            continue
+                while seen < hashes && i < n && bytes[i] == 35u8 { i += 1u64; seen += 1u64 }
+                if seen == hashes { return i }
+            } else { i += 1u64 }
         }
-        if c == 34u8 {
-            in_str = true
-            i += 1u64
-            continue
-        }
-        if c == 123u8 {
-            depth += 1u64
-            i += 1u64
-            continue
-        }
-        if c == 125u8 {
-            if depth <= 1u64 && str_stack.is_empty() { return i + 1u64 }
-            if depth > 0u64 { depth -= 1u64 }
-            if !str_stack.is_empty() && str_stack[str_stack.len() - 1u64] == depth {
-                let _ = try str_stack.pop()
-                in_str = true
-            }
-            i += 1u64
-            continue
-        }
+        return n
+    }
+    if c == 98u8 {
+        if i == n || bytes[i] != 34u8 { return i }
         i += 1u64
     }
+    while i < n {
+        let b = bytes[i]
+        i += 1u64
+        if b == 34u8 { return i }
+        if b == 92u8 && i < n { i += 1u64 }
+        else if c == 34u8 && b == 36u8 && i < n && bytes[i] == 123u8 {
+            i = after_blood_block(text, i)
+        }
+    }
     n
+}
+
+/// Offset after the closing brace of a code block or interpolation.
+fn after_blood_block(text: str, open_brace: u64) -> u64 {
+    let bytes: [u8] = text
+    let depth = 1u64
+    let i = open_brace + 1u64
+    while i < bytes.len() {
+        if bytes[i] == 123u8 { depth += 1u64 }
+        if bytes[i] == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 { return i + 1u64 }
+        }
+        i = next_blood_token(text, i)
+    }
+    bytes.len()
 }
 
 /// Finds the byte offset immediately after the closing `}` of the function starting at `fn_start`,
@@ -903,6 +909,9 @@ priv fn PlayerFiles.copy_transitive_deps(
             return .Err(refuse("a package depends on '${name}', which the engine does not have"))
         }
         if p.files.contains("${place}/package.blood") { continue }
+        if is_presentation_package(name) && !p.presentation.contains(name) {
+            return .Err(refuse("a runtime dependency requires ${name} in a player built without it"))
+        }
         if enforce_web_purity {
             if place.starts_with("ffi/") || name == "engine" || name == "pe-project" || name == "pe-script" {
                 return .Err(refuse("custom web target cannot depend on native/author package '${name}'"))
@@ -913,14 +922,66 @@ priv fn PlayerFiles.copy_transitive_deps(
         let has_batches = clean_manifest.contains("batches:")
         let found = read_folder_for_build("${root}/${place}", !has_batches)?
         let stripped = if has_batches { raw_manifest.clone() } else { strip_test_deps(raw_manifest) }
+        // Prune before discovering dependencies. An omitted presentation
+        // must not re-enter the workspace through a shared package.
+        let guarded = name == "pe-stage" || name == "world" || name == "pe-play" || name == "render" || name == "pe-stock" || name == "engine"
+        if guarded {
+            stripped = p.runtime_sections(stripped, "${place}/package.blood")?
+        }
         let deps = deps_of(without_comments(stripped))
         for i in 0u64..deps.len() {
+            if name == "pe-stage" && deps[i].name == "pe-cloth" && !p.in_world.contains("pe-cloth") {
+                return .Err(refuse("unexpected pe-stage deformation dependency"))
+            }
             if deps[i].source is .None { wanted.push(deps[i].name.clone()) }
         }
         p.add_folder(place, found)
-        if !has_batches { p.put("${place}/package.blood", stripped) }
+        if guarded {
+            for file in found.keys_view() {
+                if !file.starts_with("src/") || !file.ends_with(".blood") { continue }
+                let .Some(contents) = found.get_view(file) else { continue }
+                let source = std.text.from_utf8_lossy(contents.view_of())
+                if !source.contains("// #if pe-") && !source.contains("// #endif pe-") { continue }
+                let body = p.runtime_sections(source, "${place}/${file}")?
+                p.put("${place}/${file}", body)
+            }
+        }
+        if guarded || !has_batches { p.put("${place}/package.blood", stripped) }
         members.push(place.to_owned())
     }
+    p.embed_selected_play()
+}
+
+/// The desktop and CLI script compilers install their own copy of pe-play
+/// from PLAY_FILES. Keep its byte content and cache key in sync with this
+/// workspace. Never interpret directives inside a generated raw literal.
+priv fn PlayerFiles.embed_selected_play(mut p: PlayerFiles) -> Result<(), engine.EngineFault> {
+    let target = "packages/pe-script/src/play_files.blood"
+    if !p.files.contains(target) { return .Ok(()) }
+    let prefix = "packages/pe-play/"
+    let files = Vec.new<str>()
+    for name in p.files.keys_view() {
+        if !name.starts_with(prefix) || !name.ends_with(".blood") || name.ends_with("_tests.blood") { continue }
+        let path = name[prefix.len()..name.len()].clone()
+        if path == "package.blood" || path.starts_with("src/") { files.push(move path) }
+    }
+    if !files.contains("package.blood") { return .Err(refuse("missing pe-play manifest for compiled scripts")) }
+    pe_codec.sort_strings(mut files)
+    let body = "namespace pe_script\n\npub const PLAY_FILES: [(str, str); ${files.len()}] = [\n"
+    for path in files {
+        let .Some(bytes) = p.files.get_view("${prefix}${path}") else {
+            return .Err(refuse("missing SDK source ${path}"))
+        }
+        let source = std.text.from_utf8_lossy(bytes.view_of())
+        if source.contains("\"#") || path.contains("\"#") {
+            return .Err(refuse("raw string delimiter in pe-play/${path}"))
+        }
+        body.push("    (r#\"${path}\"#, r#\"")
+        body.push(source)
+        body.push("\"#),\n")
+    }
+    body.push("]\n")
+    p.put(target, body)
     .Ok(())
 }
 
@@ -1590,7 +1651,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
     let words = match target {
         .Desktop => player_build_words(release)
-        .Web => web_build_words(release)
+        .Web => {
+            let decl = std.sys.Fs.read_text("${folder}/program/package.blood") catch { _ => "" }
+            web_build_words(release, decl.contains("name: \"pe-sdf\""))
+        }
         .Pe => pe_build_words(release)
     }
     for i in 0u64..words.len() { std.sys.arg(mut cmd, words[i]) }

@@ -1704,7 +1704,9 @@ priv fn ActorPart.drape(mut part: ActorPart, model: DrawModel, posed: [PosedPiec
         let row: view PosedPiece = posed[at.to_u64()+i]
         if !row.simulated || (i < 32u64 && sections & (1u32 << i.to_u32()) == 0u32) { continue }
         let descriptor = if part.high { row.detail_morph } else { row.morph }
-        if descriptor & MOTION_STREAM != 0u32 { wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius()) }
+        if descriptor & (MOTION_STREAM | MOTION_REPLACEMENT) == MOTION_STREAM {
+            wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius())
+        }
     }
     let across = px * wide / pe_math.f32_max(bounds.radius(), 1.0e-6f32)
     part.draped = filming || drapes(across,part.draped)
@@ -1838,7 +1840,8 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                             let reset = fresh
                             if own.simulated {
                                 let level = if part.high { own.detail_morph } else { own.morph }
-                                sent.simulated = level & MOTION_STREAM != 0u32 && (!f.motion_gate || motion is .Some(_))
+                                sent.simulated = level & MOTION_STREAM != 0u32 &&
+                                    (!f.motion_gate || level & MOTION_REPLACEMENT != 0u32 || motion is .Some(_))
                                 if sent.simulated {
                                     sent.morph = level & MOTION_DESCRIPTOR
                                     anchored = level & MOTION_ANCHORED != 0u32
@@ -2327,6 +2330,102 @@ priv fn ActorLists.retained(mut l: ActorLists, f: ListFrame, who: PieceOwner, no
     let sent = PieceSent { hits, place: world, old: world, bounds: b, reach, joints: made.row.refs[1u64] & ROW_JOINT_MASK }
     l.piece_fields(f, who, now, mut part.pieces[i], mut part.moved, info, model, i, part.made[i], sent)
 }
+
+// #if pe-mesh-patches
+/// Only registered meshes come here. Emit after the ordinary actor pass,
+/// retaining the same pose requests, instance slots and caster machinery.
+fn ActorGroup.emit_patch_host(
+    mut g: ActorGroup, f: ListFrame, states: [ActorState], posed: [PosedPiece], model: DrawModel, mut host: PatchHost
+) {
+    let a = host.actor
+    if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[a].tag) { return }
+    if g.actors[a].hidden { g.actors[a].parts[0u64].withdraw(); return }
+    if f.attribute_sun { g.lists.shadow_actor = g.index.to_u64() * ACTORS_PER_GROUP + a }
+    let stand = g.actors[a].stand(states)
+    if stand.state.billboard is .Some(b) && f.facing is .Some(facing) { facing.place_state(mut stand.state, b) }
+    let parent = g.actors[a].last_parent
+    let who = PieceOwner {
+        group: g.index, tag: g.actors[a].tag, driven: g.actors[a].wanders()
+        sort_offset: stand.state.sort_offset + g.actors[a].parts[0u64].sort_offset
+    }
+    let before = g.lists.stats.submitted
+    g.lists.show_patches(f, who, mut g.actors[a].parts[0u64], model, stand.state, parent, stand.driven, posed, mut host)
+    g.actors[a].audit_drawn = g.lists.stats.submitted - before
+    if g.lists.stats.submitted != before { g.lists.stats.visible += 1u32 }
+}
+
+priv fn ActorLists.show_patches(
+    mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel,
+    state: view ActorState, parent: pe_math.Mat4, driven: bool, posed: [PosedPiece], mut host: PatchHost
+) {
+    let first = host.first
+    l.sizes.push((posed[first].part, .None))
+    if !part.stands(state) || posed[first].joints == 0u32 { part.withdraw(); return }
+    let fresh = f.reset || !part.drawn
+    let world = preview_placement(part.held, f.viewmodel_preview, parent, part.local)
+    if part.pieces.is_empty() { part.pieces = Vec.with_capacity<PieceState>(model.pieces.len()) }
+    while part.pieces.len() < model.pieces.len() { part.pieces.push(PieceState {}) }
+    part.stamped = false
+    let _ = part.measure(f, model, world, false, false, posed, .Some(first.to_u32()))
+    // A cleared section has a pose for history but no surface to project.
+    let (bounds, seen) = (PieceBounds {}, PieceBounds {})
+    for i in 0u64..model.pieces.len() {
+        if host.sections[i].draws.is_empty() { continue }
+        bounds.join(part.pieces[i].bounds)
+        seen.join(part.pieces[i].reach)
+    }
+    if bounds.lo.x > bounds.hi.x { part.withdraw(); return }
+    let projection = part.project(f, model, bounds, seen)
+    let now = l.choose(f, who, mut part, model, state, world, false, driven, projection)
+    l.sizes.push((posed[first].part, .Some(now.px)))
+    let skin_rows: Option<[[f32; 4]; 3]> = .None
+    let skin_prefix: Option<u64> = .None
+    for i in 0u64..model.pieces.len() {
+        let place = part.pieces[i].place
+        let old = if fresh { place } else { part.pieces[i].previous }
+        part.pieces[i].previous = place
+        if host.sections[i].draws.is_empty() || (i < 32u64 && now.sections & (1u32 << i.to_u32()) == 0u32) { continue }
+        let paint: view PiecePaint = part.paints[part.wears(i, model.pieces.len())]
+        let opacity = paint.fades(state.opacity)
+        if opacity <= 0.0f32 || paint.cutoff > 1.0f32 { continue }
+        let color = paint.tinted(state.tint)
+        let shade = paint.shade(color)
+        if now.compact { shade = std.f32.round(shade) }
+        let haze = part.shadow_only && paint.blend && paint.custom[0u64] != 0u32
+        let own: view PosedPiece = posed[first + i]
+        let slab = paint.slab
+        let sent = PieceSent {
+            hits: PieceHits {}, place, old, bounds: part.pieces[i].bounds, reach: part.pieces[i].reach
+            joints: own.joints, morph: slab
+        }
+        if shade > 0.0f32 { sent.hits = now.casts(f, sent.bounds, sent.reach, false, haze) }
+        sent.hits.visible = now.in_view(f, part, sent.reach)
+        if !sent.hits.any() { l.stats.culled += 1u32; continue }
+        let made = part.make(paint, f, who, now, model, i, state, 0u32, place, sent, opacity, color, shade, haze,
+            own.pose, sent.hits.near || sent.hits.sun != 0u32, place == world, (false, 0u8), mut skin_rows, mut skin_prefix)
+        let info = part.emit_info(i)
+        let (objects, placed) = (l.objects.len().to_u32(), l.placed.len().to_u32())
+        for j in 0u64..host.sections[i].draws.len() {
+            let row: MadePiece = made
+            row.start = host.sections[i].draws[j].first
+            row.count = host.sections[i].draws[j].count
+            let key = ShadowFold { value: made.stamp }
+            key.word(host.sections[i].epoch)
+            key.half_word(row.start)
+            key.half_word(row.count)
+            row.stamp = key.value
+            row.place = row.stamp
+            l.piece_fields(f, who, now, mut host.sections[i].draws[j].state, mut part.moved, info, model, i, row, sent)
+        }
+        // Every span of this piece shares one request and the same palette.
+        l.pose_asks.push(PoseAsk {
+            part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab
+            objects: [objects, l.objects.len().to_u32() - objects], placed: [placed, l.placed.len().to_u32() - placed]
+        })
+    }
+    part.drawn = now.visible
+}
+// #endif pe-mesh-patches
 
 /// Puts a piece into every list that draws it.
 priv fn ActorLists.piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: view PartNow, mut part: ActorPart, model: DrawModel, i: u64, made: view MadePiece, sent: view PieceSent) {

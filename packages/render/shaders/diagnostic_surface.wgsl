@@ -14,7 +14,7 @@ struct Seen{
     @location(5) @interpolate(flat) dye:vec4f,
     @location(6) @interpolate(flat) data:vec4f,
     @location(7) old:vec4f,
-    @location(8) vertex_mask:f32,
+    @location(8) vertex_mask:OEMaskLane,
     @location(9) flow:vec3f,
     @location(10) tangent:vec4f,
     @location(11) @interpolate(flat) slab:vec4u,

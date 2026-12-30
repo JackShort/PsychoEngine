@@ -731,6 +731,22 @@ pub fn RagdollLinkPart.clone_part(p: RagdollLinkPart) -> RagdollLinkPart {
     }
 }
 
+/// A bone transform in the frame of an existing part's body. This is a
+/// visual binding only. Mass, joints and drive targets stay on the link.
+@derive(Eq, Show)
+pub struct RagdollSkinPart {
+    pub node: str
+    pub body: str
+    pub offset: [f32; 3] = [0.0f32; 3]
+    pub node_rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+@derive(Eq, Show)
+pub struct RagdollSkinDrivers {
+    pub skins: Vec<str>
+    pub parts: Vec<RagdollSkinPart>
+}
+
 @derive(Eq, Show)
 pub struct RagdollLink {
     pub actor: str
@@ -738,12 +754,32 @@ pub struct RagdollLink {
     /// Other visuals driven by the same parts. Each can carry its own
     /// material overrides, section mask and subset of named bones.
     pub skins: Vec<str> = []
+    /// Overrides on additional skins only. Unlisted nodes keep their normal
+    /// binding. Several nodes may follow one body after a separation.
+    pub skin_drivers: Vec<RagdollSkinDrivers> = []
 }
 
 pub fn RagdollLink.clone_link(l: RagdollLink) -> RagdollLink {
     let ps = Vec.with_capacity<RagdollLinkPart>(l.parts.len())
     for i in 0u64..l.parts.len() { ps.push(l.parts[i].clone_part()) }
-    RagdollLink { actor: l.actor.clone(), parts: move ps, skins: [s.clone() for s in l.skins] }
+    RagdollLink {
+        actor: l.actor.clone(), parts: move ps, skins: [s.clone() for s in l.skins]
+        skin_drivers: [g.clone() for g in l.skin_drivers]
+    }
+}
+
+/// Resolve at binding time. A replacement always names a physical body
+/// directly, so two overrides in the same group cannot redirect each other.
+pub fn RagdollLink.skin_driver(l: RagdollLink, skin: str, node: str) -> Option<view RagdollSkinPart> from { l } {
+    for i in 0u64..l.skin_drivers.len() {
+        let group: view RagdollSkinDrivers = l.skin_drivers[i]
+        let applies = for name in group.skins { if name == skin { break true } } else { false }
+        if !applies { continue }
+        for j in 0u64..group.parts.len() {
+            if group.parts[j].node == node { return .Some(group.parts[j]) }
+        }
+    }
+    .None
 }
 
 pub fn RagdollLink.validate(l: RagdollLink) -> Result<(), str> {
@@ -783,6 +819,50 @@ pub fn RagdollLink.validate(l: RagdollLink) -> Result<(), str> {
         let _ = bodies.insert(p.body.clone(), true)
         let _ = nodes.insert(p.node.clone(), true)
     }
+    if !l.skin_drivers.is_empty() { l.validate_skin_drivers()? }
+    .Ok(())
+}
+
+priv fn RagdollLink.validate_skin_drivers(l: RagdollLink) -> Result<(), str> {
+    // The two dimensions have already been bounded by MAX_RAGDOLL_BONES.
+    // A skin may be in several groups, provided their target nodes differ.
+    let pairs = l.skins.len() * l.parts.len()
+    if l.skin_drivers.len() > pairs {
+        return .Err("ragdolls.${l.actor}.skinDrivers: more groups than linked skin and node pairs")
+    }
+    let used = Vec.filled<bool>(pairs, false)
+    let slots = Vec.with_capacity<u64>(l.parts.len())
+    for i in 0u64..l.skin_drivers.len() {
+        let group: view RagdollSkinDrivers = l.skin_drivers[i]
+        if group.skins.is_empty() || group.parts.is_empty() || group.skins.len() > l.skins.len() || group.parts.len() > l.parts.len() {
+            return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: expected nonempty subsets of the link's skins and parts")
+        }
+        slots.clear()
+        for p in group.parts {
+            let node = for k in 0u64..l.parts.len() { if l.parts[k].node == p.node { break k } } else { l.parts.len() }
+            let body = for part in l.parts { if part.body == p.body { break true } } else { false }
+            if node == l.parts.len() || !body {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: node ${p.node} and body ${p.body} must both belong to the link's parts")
+            }
+            if !bounded3(p.offset, 1000.0f32) || !valid_rotation(p.node_rotation) {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: ${p.node} needs offset within ±1000 m and unit nodeRotation")
+            }
+            slots.push(node)
+        }
+        for skin in group.skins {
+            let which = for k in 0u64..l.skins.len() { if l.skins[k] == skin { break k } } else { l.skins.len() }
+            if which == l.skins.len() {
+                return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: ${skin} must belong to the link's skins")
+            }
+            for node in slots {
+                let pair = which * l.parts.len() + node
+                if used[pair] {
+                    return .Err("ragdolls.${l.actor}.skinDrivers[${i}]: repeated driver for ${skin} node ${l.parts[node].node}")
+                }
+                used[pair] = true
+            }
+        }
+    }
     .Ok(())
 }
 
@@ -795,6 +875,12 @@ pub fn RagdollLink.canonicalize(mut l: RagdollLink) {
         if l.parts[i].inertia is .Some(x) { l.parts[i].inertia = .Some(zero_f32(x)) }
         if l.parts[i].rest_angle is .Some(x) { l.parts[i].rest_angle = .Some(zero_f32(x)) }
         if l.parts[i].damping is .Some(x) { l.parts[i].damping = .Some(zero_f32(x)) }
+    }
+    for i in 0u64..l.skin_drivers.len() {
+        for j in 0u64..l.skin_drivers[i].parts.len() {
+            l.skin_drivers[i].parts[j].offset = zero3(l.skin_drivers[i].parts[j].offset)
+            l.skin_drivers[i].parts[j].node_rotation = zero4(l.skin_drivers[i].parts[j].node_rotation)
+        }
     }
 }
 
@@ -1180,14 +1266,47 @@ priv fn push_ragdoll_link_part_json(mut jb: JsonBuf, p: RagdollLinkPart) {
     jb.push_byte(125u8)
 }
 
+priv fn push_ragdoll_skins(mut jb: JsonBuf, skins: [str]) {
+    jb.push_raw("\"skins\":[")
+    for k in 0u64..skins.len() {
+        if k > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(skins[k])
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn push_skin_drivers_json(mut jb: JsonBuf, group: RagdollSkinDrivers) {
+    jb.push_byte(123u8)
+    push_ragdoll_skins(mut jb, group.skins)
+    jb.push_raw(",\"parts\":[")
+    for j in 0u64..group.parts.len() {
+        let p: view RagdollSkinPart = group.parts[j]
+        if j > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"node\":")
+        jb.push_str(p.node)
+        jb.push_raw(",\"body\":")
+        jb.push_str(p.body)
+        jb.push_raw(",\"offset\":")
+        jb.push_f32_3(p.offset)
+        jb.push_raw(",\"nodeRotation\":")
+        jb.push_f32_4(p.node_rotation)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}
+
 fn push_ragdoll_link_json(mut jb: JsonBuf, l: RagdollLink) {
     jb.push_raw("{\"actor\":")
     jb.push_str(l.actor)
     if !l.skins.is_empty() {
-        jb.push_raw(",\"skins\":[")
-        for k in 0u64..l.skins.len() {
-            if k > 0u64 { jb.push_byte(44u8) }
-            jb.push_str(l.skins[k])
+        jb.push_byte(44u8)
+        push_ragdoll_skins(mut jb, l.skins)
+    }
+    if !l.skin_drivers.is_empty() {
+        jb.push_raw(",\"skinDrivers\":[")
+        for i in 0u64..l.skin_drivers.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_skin_drivers_json(mut jb, l.skin_drivers[i])
         }
         jb.push_byte(93u8)
     }

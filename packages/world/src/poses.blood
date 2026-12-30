@@ -96,6 +96,11 @@ pub struct Poses {
     // --- How they are shown, by place
     ats: std.Cow<Vec<Presentation>>
     looks: pe_codec.Pages<std.Cow<ActorLook>>
+    // #if pe-mesh-patches
+    /// Sparse discrete geometry travels with both snapshots, outside hot pose rows.
+    patch_now: PatchSet = PatchSet {}
+    patch_before: PatchSet = PatchSet {}
+    // #endif pe-mesh-patches
     /// What the clock of each says, and how it runs
     seconds: std.Cow<Vec<f32>>
     pace: std.Cow<Vec<Pace>>
@@ -253,6 +258,9 @@ pub fn Poses.actor_count(p: Poses) -> u64 { p.lives.view().len() }
 /// An actor came out of its pool.
 fn Poses.begin_life(mut p: Poses, index: u64, generation: u32) {
     if index >= p.actor_count() { return }
+    // #if pe-mesh-patches
+    p.forget_patch(index)
+    // #endif pe-mesh-patches
     let lives = p.lives.edit()
     lives[0u64][index] = generation
 }
@@ -515,6 +523,9 @@ fn Poses.jump(mut p: Poses, id: str) {
 
 fn Poses.jump_at(mut p: Poses, place: u64) {
     p.set_before(place, p.ats.view()[place], p.looks.at(place).to_owned(), p.seconds_at(place))
+    // #if pe-mesh-patches
+    p.jump_patch(place)
+    // #endif pe-mesh-patches
 }
 
 /// Equal to the last bit. `==` takes -0 for 0, and the text of the state tells them apart.
@@ -681,6 +692,9 @@ fn Poses.carry(mut p: Poses, place: u64, from: Poses, there: u64) {
     p.keep_pace(place)
     let ats_before = from.ats_before.view()
     p.set_before(place, ats_before[there], from.looks_before.at(there).to_owned(), from.seconds_before(there))
+    // #if pe-mesh-patches
+    p.carry_patch(place, from, there, false)
+    // #endif pe-mesh-patches
 }
 
 /// The clock of an actor goes on here as it ran there.
@@ -690,6 +704,9 @@ fn Poses.carry_clock(mut p: Poses, from: Poses, id: str) {
     let .Some(old) = from.place_of(there) else { return }
     let .Some(place) = p.place_of(here) else { return }
     p.set_clock(place, from.seconds_at(old))
+    // #if pe-mesh-patches
+    p.carry_patch(place, from, old, true)
+    // #endif pe-mesh-patches
     let clocks = p.clocks.edit()
     clocks[0u64][place] = from.seconds_at(old)
 }
@@ -697,6 +714,9 @@ fn Poses.carry_clock(mut p: Poses, from: Poses, id: str) {
 /// Takes the pose of an actor out of both ticks. Its number stays its own.
 fn Poses.remove(mut p: Poses, id: str) {
     let .Some(who) = p.ref_of(id) else { return }
+    // #if pe-mesh-patches
+    p.forget_patch(who.index.to_u64())
+    // #endif pe-mesh-patches
     p.rearrange(who.index.to_u64(), .None)
 }
 
@@ -730,6 +750,9 @@ pub fn Poses.begin_tick(mut p: Poses) { p.begin_with_locks(.None, false) }
 fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animation_locked: bool) {
     p.ats_before = p.ats.clone()
     p.looks_before = p.looks.clone()
+    // #if pe-mesh-patches
+    if !p.patch_before.shares(p.patch_now) { p.patch_before = p.patch_now.clone() }
+    // #endif pe-mesh-patches
     p.clocks = p.seconds.clone()
     p.moved_on = true
     if animation_locked { return }
@@ -917,9 +940,19 @@ priv fn push_pose_map(mut jb: JsonBuf, p: Poses, rt: Option<view ArcadeRuntime>,
             .None => .None
         }
         if before {
-            if p.before_at(place) is .Some(pose) { push_actor_pose_json(mut jb, pose, p.seconds_before(place), slots) }
+            if p.before_at(place) is .Some(pose) {
+                push_actor_pose_json(mut jb, pose, p.seconds_before(place), slots,
+                    // #if pe-mesh-patches
+                    p.patch_at(place, true),
+                    // #endif pe-mesh-patches
+                )
+            }
         } else {
-            push_actor_pose_json(mut jb, p.shown_at(place), p.seconds_at(place), slots)
+            push_actor_pose_json(mut jb, p.shown_at(place), p.seconds_at(place), slots,
+                // #if pe-mesh-patches
+                p.patch_at(place, false),
+                // #endif pe-mesh-patches
+            )
         }
     }
     jb.push_byte(125u8)

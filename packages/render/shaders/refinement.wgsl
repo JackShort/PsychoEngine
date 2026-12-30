@@ -134,6 +134,7 @@ fn world_box(node:PatchNode, place:Placement)->Box{
   let pad=select(.001,.08+.27*abs(f.weather.x),(place.control.y&2u)!=0u);
   return Box(center,extent+vec3f(pad));
 }
+/*OE_BEND_BOUNDS*/
 // A swaying placement's box, grown by as far as the bend volumes can press
 // anything inside it. For culling only: detail is still chosen by the box at
 // rest, so a volume never changes which clusters draw. Match pad in bends.rs.
@@ -166,6 +167,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
   }
   return Box(.5*(low+high),.5*(high-low)+vec3f(sweep));
 }
+/*OE_BEND_BOUNDS_END*/
 fn intersects(box:Box)->bool{
   // Support of each homogeneous clip plane over the world bounding box.
   let axes=transpose(f.clip);

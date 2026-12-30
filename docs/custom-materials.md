@@ -128,6 +128,8 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
 | `functions` | `string[]` | `[]` | `MaterialFunction` IDs imported into this material's WGSL scope (transitive dependencies resolve automatically). |
 | `surface` | ASCII WGSL (`<= 262,144` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
+| `maskSpace` | `"world"` &#124; `"bind"` &#124; `"fitted"` | `"world"` | Coordinate space of `p.position` in both `mask` and `surface`. Local spaces require a masked master with an explicit mask. Bind uses the original model vertex. Fitted includes shape changes before skinning. Both keep the texture's own alpha test and the master's cutoff. Instances inherit the master's blend and cutoff. |
+| `maskOnOverride` | boolean | `false` | A local master can leave the original appearance intact until the actor overrides a parameter. Both fragment hooks activate together. Requires parameters and excludes vertex, unlit and two-sided overrides. |
 | `mask` | ASCII WGSL (`<= 262,144` B) | none | Lightweight cutout mask body `(p: MaterialInput, params: OEParams) -> f32` for coverage and shadow passes when `blend: "masked"`. |
 | `vertex` | ASCII WGSL (`<= 262,144` B) | none | World Position Offset (WPO) vertex body `(v: VertexInput, params: OEParams) -> VertexOutput`. |
 | `maxDisplacementMeters` | `f32` in `[0, 1000]` | none | Maximum WPO displacement radius in metres. Clamps `length(o.offset)` on the GPU and inflates CPU frustum/shadow culling bounds. Overridable on `MaterialInstance` and preview candidates. |
@@ -338,7 +340,7 @@ struct MaterialInput {
     base: vec3f,         // linear base albedo (baseSurface * tint/color)
     normal: vec3f,       // world-space shading normal
     geo_normal: vec3f,   // world-space geometric normal
-    position: vec3f,     // world-space position in metres, see below for streamed worlds
+    position: vec3f,     // world space in metres unless maskSpace selects model coordinates
     uv: vec2f,           // scaled texture coordinates
     view_dir: vec3f,     // unit vector from surface toward camera
     roughness: f32,      // incoming roughness

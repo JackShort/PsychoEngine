@@ -113,7 +113,7 @@ fn RunnerHost.close_plugin_handle<M: world.GameplayModule>(host: RunnerHost<M>, 
 
 /// Closes all live boxed `PluginSet` handles currently held by runs and snapshots in `host`.
 pub fn RunnerHost.close_all_plugin_handles<M: world.GameplayModule>(mut host: RunnerHost<M>) {
-    let hooks = host.world_hooks.clone()
+    let hooks = host.world_hooks
     for i in 0u64..host.runs.len() {
         let handle = host.runs.val(i).plugin_handle
         if handle == 0u64 { continue }
@@ -272,7 +272,7 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule + std.Storable>(
         }
     }
 
-    let hooks = host.world_hooks.clone()
+    let hooks = host.world_hooks
     run_sweep_on(mut host.runs.vals[idx], base_run_id, specs, hooks)
 }
 
@@ -1213,6 +1213,13 @@ priv fn make_hook_arcade(
 impl world.PluginServices for HookedPluginSet {}
 
 impl world.PluginSet for HookedPluginSet {
+    // #if pe-vegetation
+    fn plant_fitter(s: HookedPluginSet) -> Option<world.PlantFitter> {
+        if s.hooks is .Some(h) { return h.plant_fitter }
+        .None
+    }
+    // #endif pe-vegetation
+
     fn require_npc_plan(s: HookedPluginSet) -> bool { s.has_internal_dispatch }
 
     fn start(like: HookedPluginSet, _project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<HookedPluginSet, Vec<world.Issue>> {
@@ -1691,6 +1698,15 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
     // Apply any due level transition BEFORE scripts and physics (exact 1:1 with `Run.step()`).
     let cancel_level = run.level_cancellation()
     let level_switched = run.state.play.activate_pending_level(proj, next_tick, cancel_level)
+    // #if pe-vegetation
+    let plant_fitter: Option<world.PlantFitter> = if hooks is .Some(h) { h.plant_fitter } else { .None }
+    if level_switched && run.state.play.seed_hosted_contacts(plant_fitter) is .Err(why) {
+        return rollback_live_step(
+            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+            hooks, if has_live { plugin_handle } else { 0u64 }, why,
+        )
+    }
+    // #endif pe-vegetation
     if level_switched && has_live {
         if hooks is .Some(h) {
             if h.call_refresh_session(plugin_handle, run.state.play) is .Err(why) {
@@ -1919,6 +1935,14 @@ fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
                 hooks, if has_live { plugin_handle } else { 0u64 }, why,
             )
         }
+        // #if pe-vegetation
+        if run.state.play.seed_hosted_contacts(plant_fitter) is .Err(why) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, why,
+            )
+        }
+        // #endif pe-vegetation
         if has_plugins {
             if run.state.play.runtime.levels is .Some(lv_after) {
                 let d0 = (lv_after.frame_shift[0u64] - shift_before[0u64]).to_f32()

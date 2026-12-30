@@ -386,6 +386,12 @@ pub fn MaterialLibrary.fingerprint(l: MaterialLibrary, m: MasterMaterial) -> Opt
     }
     put_hook(mut h, "surface:", m.surface)
     put_hook(mut h, "mask:", m.mask)
+    // World masks keep their original keys. A local mask specializes the
+    // shader, including its independent threshold.
+    if m.mask_space != .World {
+        h.update_str(if m.mask_space == .Bind { "bind-fragment:" } else { "fit-fragment:" })
+        h.update_u32_le(std.f32.to_bits(m.cutoff ?? 0.5f32))
+    }
     put_hook(mut h, "vertex:", m.vertex)
     .Some(h.finish_bytes())
 }
@@ -416,6 +422,8 @@ pub struct MasterReads {
     pub surface_params: bool = false
     /// The test for coverage reads them.
     pub mask_params: bool = false
+    /// Faded pieces apply the same local mask in their see-through pass.
+    pub local_mask: bool = false
     /// The test for coverage samples surfaces, so it also reads binding 11.
     pub mask_surfaces: bool = false
     /// The surface asks how far the solid scene behind it is.
@@ -428,6 +436,7 @@ pub struct MasterShader {
     pub fingerprint: [u8; 32]
     pub has_surface: bool
     pub has_mask: bool
+    pub mask_space: MaskSpace = .World
     pub has_vertex: bool
     pub reads: MasterReads
     pub decls: str
@@ -452,6 +461,22 @@ pub fn MasterShader.apply(m: MasterShader, shader: str) -> str {
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_SURFACE*/", m.surface)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_MASK*/", m.mask)
     text = std.text.replace(text, "/*OE_CUSTOM_SHADOW_MASK*/", m.shadow_mask)
+    if m.mask_space != .World {
+        if m.mask_space == .Bind {
+            // The mask and the unposed position fit in one smooth location.
+            // Keep the fitted paint point and previous clip point untouched.
+            text = std.text.replace(text, "/*OE_MASK_LANE*/f32", "vec4f")
+            text = std.text.replace(text, "/*OE_MASK_PACK*/alpha", "vec4f(alpha,point)")
+            text = std.text.replace(text, "/*OE_MASK_READ*/", ".x")
+        } else {
+            text = std.text.replace(text, "/*OE_MASK_SHAPE*/bind_mask_shape", "fitted_mask_shape")
+        }
+        text = std.text.replace(text, "/*OE_MASK_SHADOW_FIELD*/", "@location(5) local_p:vec3f,")
+        text = std.text.replace(text, "/*OE_MASK_SHADOW_POINT*/", ",clip.local_p")
+    }
+    // The ordinary world-space blend path already computes its opacity.
+    // A bind or fitted mask also clips its transparent material overlay.
+    text = std.text.replace(text, "/*OE_CUSTOM_BLEND_MASK*/", if m.mask_space == .World { "" } else { m.mask.clone() })
     text = std.text.replace(text, "/*OE_CUSTOM_HAZE*/", m.haze)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", m.vertex_visual)
     text = std.text.replace(text, "/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", m.vertex_depth)
@@ -514,6 +539,32 @@ priv fn expanded(code: Option<str>) -> Option<str> fails { MaterialError } {
     match code { .Some(c) => .Some(expand_repeats(c)?), .None => .None }
 }
 
+/// A seal, stain or exposed material follows the same point as the opening.
+/// Only substitute into engine-owned text. The authored hook is left intact.
+priv fn fragment_point(space: MaskSpace, shadow: bool) -> str {
+    if space == .World { return "opening_place(v.p)" }
+    if !shadow && space == .Bind { "v.vertex_mask.yzw" } else { "v.local_p" }
+}
+
+priv fn surface_hook(space: MaskSpace) -> str {
+    if space == .World { return DRAW_SURFACE }
+    std.text.replace(DRAW_SURFACE, "opening_place(v.p)", fragment_point(space, false))
+}
+
+/// Keep both native alpha tests. Only the input position and cutoff of the
+/// master mask change. Never rewrite anything inside the authored hook.
+priv fn mask_test(space: MaskSpace, threshold: f32, call: str, shadow: bool) -> str {
+    let prefix = if shadow { CUT_SHADOW_BEFORE } else { CUT_BEFORE }
+    let suffix = if shadow { CUT_SHADOW_AFTER } else { CUT_AFTER }
+    if space != .World {
+        let point = fragment_point(space, shadow)
+        prefix = std.text.replace(prefix, "opening_place(v.p)", point)
+        let lane = if shadow { "v.opacity.y" } else { "v.dye.w" }
+        suffix = std.text.replace(suffix, lane, "bitcast<f32>(${std.f32.to_bits(threshold)}u)")
+    }
+    "${prefix}${call}${suffix}"
+}
+
 /// The code of one programmed master.
 pub fn MaterialLibrary.shader_of(l: MaterialLibrary, id: str) -> MasterShader fails { MaterialError } {
     let .Some(m) = l.masters.get_view(id) else { fail .Wrong { message: "unknown material ${in_quotes(id)}" } }
@@ -562,19 +613,22 @@ pub fn MaterialLibrary.shader_of(l: MaterialLibrary, id: str) -> MasterShader fa
     let reads = MasterReads {
         vertex_params: has_vertex && layout.rows > 0u32
         surface_params: surface is .Some(_)
-        mask_params: cuts && layout.rows > 0u32
+        mask_params: cuts && layout.rows > 0u32, local_mask: m.mask_space != .World
         mask_surfaces: match tested { .Some(c) => l.reaches(c, held, ["oe_sample", "oe_sample_grad", "oe_triplanar"]), .None => false }
         scene_depth: match m.surface { .Some(c) => l.reaches(c, held, ["oe_depth_fade"]), .None => false }
     }
     let bends = l.bends_scene(m)
     let nears = match m.surface { .Some(c) => l.reaches(c, held, ["oe_near_fade"]), .None => false }
+    let threshold = m.cutoff ?? 0.5f32
+    let shadow_mask = if cuts { mask_test(m.mask_space, threshold, call, true) } else { "" }
+    let haze = if m.mask_space != .World { shadow_mask.clone() } else if cuts { "${HAZE_BEFORE}${call}${HAZE_AFTER}" } else { "" }
     MasterShader {
+        mask_space: m.mask_space
         id: id.clone(), fingerprint, has_surface: surface is .Some(_), has_mask: mask is .Some(_), has_vertex, reads
         decls: move decls
-        surface: if surface is .Some(_) { DRAW_SURFACE } else { DRAW_PLAIN }
-        mask: if cuts { "${CUT_BEFORE}${call}${CUT_AFTER}" } else { "" }
-        shadow_mask: if cuts { "${CUT_SHADOW_BEFORE}${call}${CUT_SHADOW_AFTER}" } else { "" }
-        haze: if cuts { "${HAZE_BEFORE}${call}${HAZE_AFTER}" } else { "" }
+        surface: if surface is .Some(_) { surface_hook(m.mask_space) } else { DRAW_PLAIN }
+        mask: if cuts { mask_test(m.mask_space, threshold, call, false) } else { "" }
+        shadow_mask, haze
         vertex_visual: if has_vertex { MOVE_VISUAL } else { "" }
         vertex_depth: if has_vertex { MOVE_DEPTH } else { "" }
         vertex_shadow: if has_vertex { MOVE_SHADOW } else { "" }

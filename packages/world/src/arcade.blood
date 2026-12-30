@@ -114,6 +114,12 @@ pub struct Arcade {
     /// Coordinate frame of the last accepted plant samples. A new script
     /// origin can arrive before a tick has committed its physics and poses.
     plant_origin: [f32; 3] = [0.0f32; 3]
+    // #if pe-vegetation
+    // The checkpoint contains only values. No plugin procedures cross a
+    // worker boundary, and dormant worlds never request a fitting pass.
+    plant_contacts: bool = false
+    plant_pending: bool = false
+    // #endif pe-vegetation
     pub weather: TickWeather
     /// Authored media and ephemeris inputs in the opening frame.
     pub atmosphere: Atmosphere = Atmosphere {}
@@ -1990,6 +1996,9 @@ priv fn Arcade.wake_actor(mut a: Arcade, actor: u64, translation: Option<[f32; 3
     for bi in 0u64..own[0u64].bindings.len() {
         own[0u64].bindings[bi].state_json = own[0u64].bindings[bi].initial_state_json.clone()
     }
+    // #if pe-mesh-patches
+    a.wishes.cancel_patch(actor)
+    // #endif pe-mesh-patches
     a.poses.begin_life(actor, own[0u64].generation)
     let spot = a.sdk.edit_spot(actor)
     spot[0u64].visible = true
@@ -2019,6 +2028,9 @@ pub fn Arcade.apply_intents(
                 a.sdk_on = true
                 if a.actor_index(target.id) is .Some(ai) && a.sdk.actor(ai).active {
                     a.sdk.set_active(ai, false)
+                    // #if pe-mesh-patches
+                    a.discard_patch(ai)
+                    // #endif pe-mesh-patches
                     let own = a.sdk.edit_spot(ai)
                     own[0u64].visible = false
                     a.sdk.clear_timers_for(target.id)
@@ -2172,6 +2184,9 @@ priv fn arcade_process_intents<M: GameplayModule>(
                             )?
                         }
                         a.sdk.set_active(ai, false)
+                        // #if pe-mesh-patches
+                        a.discard_patch(ai)
+                        // #endif pe-mesh-patches
                         let own = a.sdk.edit_spot(ai)
                         own[0u64].visible = false
                         a.sdk.clear_timers_for(target.id)
@@ -3003,7 +3018,14 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     }
     a.physics.step_rate = 1.0f32
     a.advance_cells(tick, mut events)?
-    a.advance_plant_bends()
+    // #if pe-vegetation
+    let fitter: Option<PlantFitter> = if a.plant_contacts { .Some(required_plant_fitter(plugins)?) } else { .None }
+    // #endif pe-vegetation
+    a.advance_plant_bends(
+        // #if pe-vegetation
+        fitter,
+        // #endif pe-vegetation
+    )
     a.runtime.note_cuts(tick, a.camera.cut)
     a.effects.end_tick()
     .Ok(())
@@ -3332,6 +3354,9 @@ fn Arcade.stream_project<P: PluginSet>(
 ) -> Result<Option<StreamStepDelta>, str> {
     let .Some(proj) = project else { return .Ok(.None) }
     let delta = a.stream_tick(proj, tick, mut events)?
+    // #if pe-vegetation
+    if a.plant_pending { a.seed_plant_contacts(plugins)? }
+    // #endif pe-vegetation
     if delta is .Some(change) && change.rebased_shift is .Some(d) {
         PluginSet.shift_frame(mut plugins, [-d.x.to_f32(), -d.y.to_f32(), -d.z.to_f32()])?
     }

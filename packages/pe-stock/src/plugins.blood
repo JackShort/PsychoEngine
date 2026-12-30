@@ -3,7 +3,9 @@
 ///  0. `ocean`               (`pe_ocean.Sim<O>` / `pe_ocean.SimState`)
 ///  1. `destruction`         (`pe_destruction.Sim<O>` / `pe_destruction.SimState`)
 ///  2. `atmosphere`          (`pe_atmosphere.Sim<O>` / `pe_atmosphere.SimState`)
+// #if pe-vegetation
 ///  3. `vegetation`          (`pe_vegetation.Sim<O>` / `pe_vegetation.SimState`)
+// #endif pe-vegetation
 ///  4. `fluids`              (`pe_fluids.Sim<O>` / `pe_fluids.SimState`)
 ///  5. `vfx`                 (`pe_vfx.Sim<O>` / `pe_vfx.SimState`)
 ///  6. `vehicles`            (`pe_vehicles.Sim<O>` / `pe_vehicles.SimState`)
@@ -22,7 +24,9 @@ pub struct DesktopPluginSlots {
     pub ocean: Option<std.Cow<pe_ocean.SimState>>
     pub destruction: Option<std.Cow<pe_destruction.SimState>>
     pub atmosphere: Option<std.Cow<pe_atmosphere.SimState>>
+    // #if pe-vegetation
     pub vegetation: Option<std.Cow<pe_vegetation.SimState>>
+    // #endif pe-vegetation
     pub fluids: Option<std.Cow<pe_fluids.SimState>>
     pub vfx: Option<std.Cow<pe_vfx.SimState>>
     pub vehicles: Option<std.Cow<pe_vehicles.SimState>>
@@ -42,7 +46,9 @@ pub fn DesktopPluginSlots.empty() -> DesktopPluginSlots {
         ocean: .None
         destruction: .None
         atmosphere: .None
+        // #if pe-vegetation
         vegetation: .None
+        // #endif pe-vegetation
         fluids: .None
         vfx: .None
         vehicles: .None
@@ -85,7 +91,9 @@ pub fn DesktopPluginSet.active_names(s: DesktopPluginSet) -> Vec<str> {
             0u64  => { if s.slots[0u64].ocean is .Some(_) { out.push("ocean") } }
             1u64  => { if s.slots[0u64].destruction is .Some(_) { out.push("destruction") } }
             2u64  => { if s.slots[0u64].atmosphere is .Some(_) { out.push("atmosphere") } }
+            // #if pe-vegetation
             3u64  => { if s.slots[0u64].vegetation is .Some(_) { out.push("vegetation") } }
+            // #endif pe-vegetation
             4u64  => { if s.slots[0u64].fluids is .Some(_) { out.push("fluids") } }
             5u64  => { if s.slots[0u64].vfx is .Some(_) { out.push("vfx") } }
             6u64  => { if s.slots[0u64].vehicles is .Some(_) { out.push("vehicles") } }
@@ -433,6 +441,13 @@ priv fn desktop_project_for_roll(project: world.Project) -> world.Project {
 }
 
 impl world.PluginSet for DesktopPluginSet {
+    // #if pe-vegetation
+    fn plant_fitter(s: DesktopPluginSet) -> Option<world.PlantFitter> {
+        if s.slots.is_empty() || s.slots[0u64].vegetation is .None { return .None }
+        .Some(pe_vegetation.contact_fitter())
+    }
+    // #endif pe-vegetation
+
     fn start(
         like: DesktopPluginSet,
         project: world.Project,
@@ -451,10 +466,22 @@ impl world.PluginSet for DesktopPluginSet {
     ) -> Result<DesktopPluginSet, Vec<world.Issue>> {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
+        // #if pe-sdf
+        roll.presentation("sdf", project)
+        // #endif pe-sdf
+        // #if pe-deformer
+        roll.presentation("deformer", project)
+        // #endif pe-deformer
         roll.enter<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}, project, mut issues)
         roll.enter<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}, project, mut issues)
         roll.enter<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}, project, mut issues)
+        // A custom editor links only selected slots. The switch arms
+        // below and saved orders always use the stock catalog numbers.
+        let optional_slot = roll.ids.len()
+        // #if pe-vegetation
         roll.enter<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}, project, mut issues)
+        // #endif pe-vegetation
+        let omitted_slot = roll.ids.len() == optional_slot
         roll.enter<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}, project, mut issues)
         roll.enter<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}, project, mut issues)
         roll.enter<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}, project, mut issues)
@@ -471,6 +498,11 @@ impl world.PluginSet for DesktopPluginSet {
         let proj_for_roll = desktop_project_for_roll(project)
         let s = DesktopPluginSet.new()
         s.order = roll.order(proj_for_roll, mut issues)
+        if omitted_slot {
+            for i in 0u64..s.order.len() {
+                if s.order[i] >= optional_slot { s.order[i] += 1u64 }
+            }
+        }
         if !s.order.is_empty() {
             s.slots.push(DesktopPluginSlots.empty())
             for i in 0u64..s.order.len() {
@@ -478,7 +510,9 @@ impl world.PluginSet for DesktopPluginSet {
                     0u64  => { s.slots[0u64].ocean = world.start_shared<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}, project, seed, terrain, mut issues) }
                     1u64  => { s.slots[0u64].destruction = world.start_shared<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}, project, seed, terrain, mut issues) }
                     2u64  => { s.slots[0u64].atmosphere = world.start_shared<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues) }
+                    // #if pe-vegetation
                     3u64  => { s.slots[0u64].vegetation = world.start_shared<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}, project, seed, terrain, mut issues) }
+                    // #endif pe-vegetation
                     4u64  => { s.slots[0u64].fluids = world.start_shared<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}, project, seed, terrain, mut issues) }
                     5u64  => { s.slots[0u64].vfx = world.start_shared<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
                     6u64  => { s.slots[0u64].vehicles = world.start_shared<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
@@ -567,7 +601,9 @@ impl world.PluginSet for DesktopPluginSet {
                 0u64  => out.push(world.methods_of<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}))
                 1u64  => out.push(world.methods_of<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}))
                 2u64  => out.push(world.methods_of<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}))
+                // #if pe-vegetation
                 3u64  => out.push(world.methods_of<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}))
+                // #endif pe-vegetation
                 4u64  => out.push(world.methods_of<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}))
                 5u64  => out.push(world.methods_of<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}))
                 6u64  => out.push(world.methods_of<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}))
@@ -600,7 +636,9 @@ impl world.PluginSet for DesktopPluginSet {
                 0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<std.Cow<pe_ocean.SimState>>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); r? } }
                 1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<std.Cow<pe_destruction.SimState>>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); r? } }
                 2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<std.Cow<pe_atmosphere.SimState>>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); r? } }
+                // #if pe-vegetation
                 3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<std.Cow<pe_vegetation.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); r? } }
+                // #endif pe-vegetation
                 4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<std.Cow<pe_fluids.SimState>>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); r? } }
                 5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<std.Cow<pe_vfx.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); r? } }
                 6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<std.Cow<pe_vehicles.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.run_shared(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); r? } }
@@ -631,7 +669,9 @@ impl world.PluginSet for DesktopPluginSet {
                 0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<std.Cow<pe_ocean.SimState>>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].ocean = .Some(move o); r? } }
                 1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<std.Cow<pe_destruction.SimState>>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].destruction = .Some(move o); r? } }
                 2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<std.Cow<pe_atmosphere.SimState>>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].atmosphere = .Some(move o); r? } }
+                // #if pe-vegetation
                 3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<std.Cow<pe_vegetation.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].vegetation = .Some(move o); r? } }
+                // #endif pe-vegetation
                 4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<std.Cow<pe_fluids.SimState>>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].fluids = .Some(move o); r? } }
                 5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<std.Cow<pe_vfx.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].vfx = .Some(move o); r? } }
                 6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<std.Cow<pe_vehicles.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.refresh_shared(p, mut o, terrain, physics, poses, s); s.slots[0u64].vehicles = .Some(move o); r? } }
@@ -669,7 +709,9 @@ impl world.PluginSet for DesktopPluginSet {
         if s.slots[0u64].ocean is .Some(st) { out.put_state("ocean", st.view()) }
         if s.slots[0u64].destruction is .Some(st) { out.put_state("destruction", st.view()) }
         if s.slots[0u64].atmosphere is .Some(st) { out.put_state("atmosphere", st.view()) }
+        // #if pe-vegetation
         if s.slots[0u64].vegetation is .Some(st) { out.put_state("vegetation", st.view()) }
+        // #endif pe-vegetation
         if s.slots[0u64].fluids is .Some(st) { out.put_state("fluids", st.view()) }
         if s.slots[0u64].vfx is .Some(st) { out.put_state("vfx", st.view()) }
         if s.slots[0u64].vehicles is .Some(st) { out.put_state("vehicles", st.view()) }
@@ -699,7 +741,9 @@ impl world.PluginSet for DesktopPluginSet {
         if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
+        // #if pe-vegetation
         if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
+        // #endif pe-vegetation
         if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; return world.ask_shared(p, st, method, args_json, at, terrain, s, physics, poses) }
@@ -729,7 +773,9 @@ impl world.PluginSet for DesktopPluginSet {
         if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        // #if pe-vegetation
         if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        // #endif pe-vegetation
         if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
         if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; return world.ask_shared_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
@@ -759,7 +805,9 @@ impl world.PluginSet for DesktopPluginSet {
         if id == "ocean" { if std.mem.replace(mut s.slots[0u64].ocean, Option<std.Cow<pe_ocean.SimState>>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); return r } }
         if id == "destruction" { if std.mem.replace(mut s.slots[0u64].destruction, Option<std.Cow<pe_destruction.SimState>>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); return r } }
         if id == "atmosphere" { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<std.Cow<pe_atmosphere.SimState>>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); return r } }
+        // #if pe-vegetation
         if id == "vegetation" { if std.mem.replace(mut s.slots[0u64].vegetation, Option<std.Cow<pe_vegetation.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); return r } }
+        // #endif pe-vegetation
         if id == "fluids" { if std.mem.replace(mut s.slots[0u64].fluids, Option<std.Cow<pe_fluids.SimState>>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); return r } }
         if id == "vfx" { if std.mem.replace(mut s.slots[0u64].vfx, Option<std.Cow<pe_vfx.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); return r } }
         if id == "vehicles" { if std.mem.replace(mut s.slots[0u64].vehicles, Option<std.Cow<pe_vehicles.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.tell_shared(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); return r } }
@@ -788,7 +836,9 @@ pub fn DesktopPluginSet.shift_all(mut s: DesktopPluginSet, delta: [f32; 3]) -> R
             0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<std.Cow<pe_ocean.SimState>>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.shift_shared(p, "ocean", mut o, delta); s.slots[0u64].ocean = .Some(move o); r? } }
             1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<std.Cow<pe_destruction.SimState>>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.shift_shared(p, "destruction", mut o, delta); s.slots[0u64].destruction = .Some(move o); r? } }
             2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<std.Cow<pe_atmosphere.SimState>>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.shift_shared(p, "atmosphere", mut o, delta); s.slots[0u64].atmosphere = .Some(move o); r? } }
+            // #if pe-vegetation
             3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<std.Cow<pe_vegetation.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.shift_shared(p, "vegetation", mut o, delta); s.slots[0u64].vegetation = .Some(move o); r? } }
+            // #endif pe-vegetation
             4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<std.Cow<pe_fluids.SimState>>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.shift_shared(p, "fluids", mut o, delta); s.slots[0u64].fluids = .Some(move o); r? } }
             5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<std.Cow<pe_vfx.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.shift_shared(p, "vfx", mut o, delta); s.slots[0u64].vfx = .Some(move o); r? } }
             6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<std.Cow<pe_vehicles.SimState>>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.shift_shared(p, "vehicles", mut o, delta); s.slots[0u64].vehicles = .Some(move o); r? } }
@@ -827,7 +877,9 @@ pub fn DesktopPluginSet.restore_bytes(mut s: DesktopPluginSet, bytes: [u8]) -> R
     if store.get_bytes("ocean") is .Some(b) { if std.mem.replace(mut s.slots[0u64].ocean, Option<std.Cow<pe_ocean.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("ocean", mut o, b.view_of()); s.slots[0u64].ocean = .Some(move o); r? } }
     if store.get_bytes("destruction") is .Some(b) { if std.mem.replace(mut s.slots[0u64].destruction, Option<std.Cow<pe_destruction.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("destruction", mut o, b.view_of()); s.slots[0u64].destruction = .Some(move o); r? } }
     if store.get_bytes("atmosphere") is .Some(b) { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<std.Cow<pe_atmosphere.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("atmosphere", mut o, b.view_of()); s.slots[0u64].atmosphere = .Some(move o); r? } }
+    // #if pe-vegetation
     if store.get_bytes("vegetation") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vegetation, Option<std.Cow<pe_vegetation.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("vegetation", mut o, b.view_of()); s.slots[0u64].vegetation = .Some(move o); r? } }
+    // #endif pe-vegetation
     if store.get_bytes("fluids") is .Some(b) { if std.mem.replace(mut s.slots[0u64].fluids, Option<std.Cow<pe_fluids.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("fluids", mut o, b.view_of()); s.slots[0u64].fluids = .Some(move o); r? } }
     if store.get_bytes("vfx") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vfx, Option<std.Cow<pe_vfx.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("vfx", mut o, b.view_of()); s.slots[0u64].vfx = .Some(move o); r? } }
     if store.get_bytes("vehicles") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vehicles, Option<std.Cow<pe_vehicles.SimState>>.None) is .Some(t) { let o = move t; let r = world.restore_shared("vehicles", mut o, b.view_of()); s.slots[0u64].vehicles = .Some(move o); r? } }

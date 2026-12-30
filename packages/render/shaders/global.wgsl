@@ -67,7 +67,7 @@ struct Frame {
     ground_layers:array<vec4u,2>, // +1 encoded. ground trail variation rock / shore and 3 cover species
     ground_rates:array<vec4f,2>,
     ground_albedo:array<vec4f,5>,
-    sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
+    sky_diffuse:array<vec4f,9>, // RGB: cosine-weighted, normalized by pi. W[0..2,3..5]: current and previous manual plant origin.
     reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, first layer offset
     reflections:array<ReflectionBox,341>,
     shadow_slots:array<vec4u,256>, // 1024 lamps. 6 4-bit face slots + mode per lamp
@@ -114,7 +114,7 @@ struct Frame {
     pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // rows now and last frame. Moving: pressure^2, stir^2. Still: 0, pressure^2. Centred at the first base.
+    bend:vec4u,          // tracks now and last frame. Moving: pressure^2, stir^2. Still: 0, pressure^2. Centred at the first base.
     bends:array<FoliageBend,128>, // 64 for this frame, then 64 for the last one
     dims2:vec4u,                 // wide probe grid: dimensions, cell count
     grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
@@ -125,8 +125,9 @@ struct Frame {
                          // w: how far away the ground of a streamed world is drawn, 0 in other worlds
     shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, tables of enclosed lamps
     air_reach:vec4f,     // where the grid of the air begins, now and in the frame before, in metres from the eye. It ends at air_counts.z
-}
+}/*OE_FRAME_GEOMETRY*/
 @group(0) @binding(0) var<uniform> f: Frame;
+/*OE_GEOMETRY_ACCESS*/
 // A sequential press can only move a point after the first contact.
 // Before that first hit the swayed position lies in at least one reach
 // sphere. Reject only outside the bound enclosing both complete lists.
@@ -229,7 +230,17 @@ fn hash1(x:f32) -> f32 {return hash2(vec2f(x,x*.9123));}
 // would cost a place its fraction. For a wave along `k` that is a phase, and `turns` full turns
 // have to be a whole number of turns for every multiple of the phase that the wave uses.
 fn origin_phase(k:vec3f,turns:f32)->f32{
-    let phase=dot(f.origin.xyz,k);
+    return origin_phase_at(f.origin.xyz,k,turns);
+}
+fn wind_origin(old:bool)->vec3f{
+    // Streamed shifts translate models into the current local frame.
+    // A manual effect origin instead adds to a point for its opening place.
+    let here=vec3f(f.sky_diffuse[0].w,f.sky_diffuse[1].w,f.sky_diffuse[2].w);
+    let before=vec3f(f.sky_diffuse[3].w,f.sky_diffuse[4].w,f.sky_diffuse[5].w);
+    return f.origin.xyz-select(here,before,old);
+}
+fn origin_phase_at(origin:vec3f,k:vec3f,turns:f32)->f32{
+    let phase=dot(origin,k);
     let period=turns*6.28318531;
     return phase-period*round(phase/period);
 }

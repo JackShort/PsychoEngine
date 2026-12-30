@@ -10,7 +10,7 @@ priv const FAR_SKIRT_M: f32 = 3.0f32
 priv const FAR_TERRAIN_BYTES: u64 = 24u64
 priv const FAR_PROXY_BYTES: u64 = 24u64
 priv const FAR_INSTANCE_BYTES: u64 = 64u64
-priv const FAR_UNIFORM_BYTES: u64 = 8960u64
+priv const FAR_UNIFORM_BYTES: u64 = 752u64
 priv const FAR_BUILTIN_SHAPES: u64 = 7u64
 priv const FAR_HLOD_MESH_VERT_BYTES: u64 = 40u64
 priv const FAR_HLOD_IMP_INST_BYTES: u64 = 64u64
@@ -2433,7 +2433,7 @@ priv fn FarFieldPipelines.create(
     lit: bool,
 ) -> FarFieldPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
     let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
-    let src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }]), TextOptions { lighting: true })?
+    let src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }]), TextOptions { lighting: true }, k.bend_program)?
     let module = k.dev.create_shader_module("far_field", src)?
     let (vs, fs) = (pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.STAGE_FRAGMENT)
     let own_layout = k.dev.create_layout([
@@ -2740,8 +2740,8 @@ priv fn FarHlodPipelines.create(
     lit: bool,
 ) -> FarHlodPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
     let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
-    let mesh_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark.clone() }, WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true })?
-    let imp_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true })?
+    let mesh_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark.clone() }, WGSL_FAR_COOKED_HLOD_MESH]), TextOptions { lighting: true }, k.bend_program)?
+    let imp_src = linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, if lit { WGSL_FAR_LAMPS } else { dark }, WGSL_FAR_COOKED_HLOD_IMPOSTOR]), TextOptions { lighting: true }, k.bend_program)?
     let mesh_mod = k.dev.create_shader_module("far_hlod_mesh", mesh_src)?
     let imp_mod = k.dev.create_shader_module("far_hlod_impostor", imp_src)?
 
@@ -3798,7 +3798,7 @@ fn Painter.ensure_far_field_programs(mut t: Painter, mut k: Keeper, lit: bool) f
     }
 }
 
-/// Ensures `FarFieldPipelines`, `@group(1)` bind group, and the 8960-byte `U` uniform buffer are
+/// Ensures `FarFieldPipelines`, `@group(1)` bind group, and the 752-byte `U` uniform buffer are
 /// up to date for the current `FrameBlock` (`origin/main:crates/render/src/far_field.rs::draw`).
 fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if t.extras.far_field.reach <= 0.0f32 { return }
@@ -3816,7 +3816,7 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
         t.extras.far_field.pipes = .Some(FarFieldPipelines.create(mut k, t.extras.plugin_layout, formats, lit)?)
     }
 
-    // Pack the 8960-byte `U` struct matching `WGSL_FAR_FIELD` byte-for-byte.
+    // Pack the 752-byte `U` struct matching `WGSL_FAR_FIELD` byte-for-byte.
     let u = Vec.filled<u8>(FAR_UNIFORM_BYTES, 0u8)
     let fb = f.bytes.view_of()
     far_copy_bytes(mut u, 0u64, fb, OFF_FRAME_CLIP, 64u64)         // clip
@@ -3835,43 +3835,43 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
     let phase = far_world_phase(t.extras.far_field.origin, t.extras.far_field.cell_size)
     let eye = f.row_at(OFF_FRAME_EYE)
     far_put_vec4(mut u, 224u64, pe_math.Vec4.new(phase[0u64], phase[1u64], phase[2u64], eye.w))
-    far_copy_bytes(mut u, 240u64, fb, OFF_FRAME_BEND_HDR, 16u64)
-    far_copy_bytes(mut u, 256u64, fb, OFF_FRAME_BENDS, 8192u64)
-    // sun_clip[0..5] at offset 8448 (near, far, wide[0..3])
-    far_copy_bytes(mut u, 8448u64, fb, OFF_FRAME_SUN_NEAR, 64u64)
-    far_copy_bytes(mut u, 8512u64, fb, OFF_FRAME_SUN_FAR, 64u64)
-    far_copy_bytes(mut u, 8576u64, fb, OFF_FRAME_SUN_WIDE, 192u64)
-    far_copy_bytes(mut u, 8768u64, fb, OFF_FRAME_CASCADE_PITCH, 16u64)
-    far_copy_bytes(mut u, 8784u64, fb, OFF_FRAME_CASCADE_DEPTH, 16u64)
-    far_copy_bytes(mut u, 8800u64, fb, OFF_FRAME_CASCADE_MID, 16u64)
+    // The vertex and fragment stages already see the complete press history
+    // in group 0. Avoid copying or truncating it in this second uniform.
+    // sun_clip[0..5] at offset 240 (near, far, wide[0..3])
+    far_copy_bytes(mut u, 240u64, fb, OFF_FRAME_SUN_NEAR, 64u64)
+    far_copy_bytes(mut u, 304u64, fb, OFF_FRAME_SUN_FAR, 64u64)
+    far_copy_bytes(mut u, 368u64, fb, OFF_FRAME_SUN_WIDE, 192u64)
+    far_copy_bytes(mut u, 560u64, fb, OFF_FRAME_CASCADE_PITCH, 16u64)
+    far_copy_bytes(mut u, 576u64, fb, OFF_FRAME_CASCADE_DEPTH, 16u64)
+    far_copy_bytes(mut u, 592u64, fb, OFF_FRAME_CASCADE_MID, 16u64)
     let casc0 = frame_word_at(f, OFF_FRAME_CASCADE).to_f32()
     let casc3 = frame_word_at(f, OFF_FRAME_CASCADE + 12u64).to_f32()
     let soft_w = f.row_at(OFF_FRAME_SOFT).w
-    far_put_vec4(mut u, 8816u64, pe_math.Vec4.new(casc0, casc3, soft_w, 0.0f32))
+    far_put_vec4(mut u, 608u64, pe_math.Vec4.new(casc0, casc3, soft_w, 0.0f32))
     let fsky = f.row_at(OFF_FRAME_SKY)
     let cloudy = fsky.x < 0.5f32 && (frame_word_at(f, OFF_FRAME_CLOUD_CTRL + 12u64) & 2u32) != 0u32
-    far_put_vec4(mut u, 8832u64, pe_math.Vec4.new(if cloudy { 2.0f32 } else { 0.0f32 }, fsky.y * std.f32.PI * 2.0f32, fsky.z, fsky.x))
-    far_copy_bytes(mut u, 8848u64, fb, OFF_FRAME_ZENITH, 16u64)
+    far_put_vec4(mut u, 624u64, pe_math.Vec4.new(if cloudy { 2.0f32 } else { 0.0f32 }, fsky.y * std.f32.PI * 2.0f32, fsky.z, fsky.x))
+    far_copy_bytes(mut u, 640u64, fb, OFF_FRAME_ZENITH, 16u64)
     let orig = f.row_at(OFF_FRAME_ORIGIN)
     let wind = f.row_at(OFF_FRAME_WEATHER).x
     let gust = if std.f32.abs(wind) <= 3.0f32 { wind } else {
         let soft = 3.0f32 + 0.25f32 * (std.f32.abs(wind) - 3.0f32)
         if wind < 0.0f32 { -soft } else { soft }
     }
-    far_put_vec4(mut u, 8864u64, pe_math.Vec4.new(orig.x, orig.y, orig.z, gust))
+    far_put_vec4(mut u, 656u64, pe_math.Vec4.new(orig.x, orig.y, orig.z, gust))
     let view_r = f.row_at(OFF_FRAME_VIEW)
-    far_put_vec4(mut u, 8880u64, pe_math.Vec4.new(eye.w, view_r.w, 0.0f32, 0.0f32))
+    far_put_vec4(mut u, 672u64, pe_math.Vec4.new(eye.w, view_r.w, 0.0f32, 0.0f32))
     // The terrain and distant props receive the same wide light grid as the near scene.
-    far_copy_bytes(mut u, 8896u64, fb, OFF_FRAME_GRIDS + 32u64, 16u64)
-    far_copy_bytes(mut u, 8912u64, fb, OFF_FRAME_GRID_REACH + 32u64, 12u64)
-    far_copy_bytes(mut u, 8924u64, fb, OFF_FRAME_GRID_PARAMS + 8u64, 4u64)
-    far_copy_bytes(mut u, 8928u64, fb, OFF_FRAME_DIMS2, 12u64)
-    far_put_u32_le(mut u, 8940u64, frame_word_at(f, OFF_FRAME_DIMS + 12u64) + frame_word_at(f, OFF_FRAME_DIMS + 28u64))
+    far_copy_bytes(mut u, 688u64, fb, OFF_FRAME_GRIDS + 32u64, 16u64)
+    far_copy_bytes(mut u, 704u64, fb, OFF_FRAME_GRID_REACH + 32u64, 12u64)
+    far_copy_bytes(mut u, 716u64, fb, OFF_FRAME_GRID_PARAMS + 8u64, 4u64)
+    far_copy_bytes(mut u, 720u64, fb, OFF_FRAME_DIMS2, 12u64)
+    far_put_u32_le(mut u, 732u64, frame_word_at(f, OFF_FRAME_DIMS + 12u64) + frame_word_at(f, OFF_FRAME_DIMS + 28u64))
     for i in 0u64..3u64 {
-        far_put_u32_le(mut u, 8944u64 + i * 4u64, frame_word_at(f, OFF_FRAME_GRID_SHIFT + 32u64 + i * 4u64) & 0xffffu32)
+        far_put_u32_le(mut u, 736u64 + i * 4u64, frame_word_at(f, OFF_FRAME_GRID_SHIFT + 32u64 + i * 4u64) & 0xffffu32)
     }
     let samples = frame_word_at(f, OFF_FRAME_DIMS2 + 12u64) > 0u32 && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32
-    far_put_u32_le(mut u, 8956u64, if samples { 1u32 } else { 0u32 })
+    far_put_u32_le(mut u, 748u64, if samples { 1u32 } else { 0u32 })
     t.extras.far_field.single_pass = f.row_at(OFF_FRAME_CAMERA_DIR).w > 0.5f32
 
     // The far field samples the sky seen in reflections, including coupled clouds.
@@ -3937,7 +3937,7 @@ fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock)
                 for x in light.truncate().extend(light.w / std.num.max(1.0f32, t.light.sun.side.to_f32())).to_array() { far_push_f32_le(mut row, x) }
                 g.shadow_light_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64 + 64u64, row.view_of())?
             }
-            let at = 8448u64 + c * 64u64
+            let at = 240u64 + c * 64u64
             g.shadow_mat_mirrors[c].send_at(mut k.dev, g.shadow_views, c * 256u64, u[at..at + 64u64])?
         }
         let stale = g.bind_group is .None

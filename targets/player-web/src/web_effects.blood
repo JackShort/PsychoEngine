@@ -95,6 +95,9 @@ struct WebEffects {
     fluids: pe_fluids.FluidsPresentation = pe_fluids.FluidsPresentation {}
     wet: bool = false
     // #endif pe-fluids
+    // #if pe-sdf
+    sculpts: pe_sdf.SculptSurfaces = pe_sdf.SculptSurfaces {}
+    // #endif pe-sdf
     // #if pe-destruction
     debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
     // #endif pe-destruction
@@ -412,53 +415,61 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
 }
 
 // #if pe-deformer
-fn WebEffects.prepare_deformers(
-    mut fx: WebEffects,
+/// Scene slots are stable until the painter is replaced. The cold path
+/// borrows the original mesh once. Parked actors keep their slot, skip
+/// the dispatch and start with fresh history on a subsequent appearance.
+fn prepare_deformers(
+    mut host: pe_deformer.DeformerHost, mut ml: pe_deformer.MlDeformerBridge,
     mut k: pe_render.Keeper,
-    mut rs: pe_stage.RunningScene,
-) -> Result<(), str> {
-    if !rs.has_deformer_work() && fx.deformer.is_dormant() { return .Ok(()) }
-    if rs.painter.scene.is_empty() || rs.painter.scene[0u64].living.is_empty() { return .Ok(()) }
-    let missing = Vec.new<u64>()
-    {
-        let opt_ins = rs.deformer_opt_ins()
-        for oi in 0u64..opt_ins.len() {
-            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
-            if fx.deformer.find_slot(opt.actor, opt.part, opt.piece) is .None { missing.push(oi) }
+    mut stage: pe_stage.RunningScene, jump: bool,
+) -> Result<u64, str> {
+    let n = stage.motion.deformer_opt_ins.len()
+    if n == 0u64 || stage.painter.scene.is_empty() || stage.painter.scene[0u64].living.is_empty() { return .Ok(0u64) }
+    for oi in 0u64..n {
+        let assigned = stage.motion.deformer_opt_ins[oi].host_slot
+        if !stage.wants_skin_stream(oi) {
+            if assigned is .Some(slot) && slot < host.actors.len() && host.actors[slot].active {
+                host.retire_actor(mut stage.painter.scene[0u64].living[0u64], slot)
+            }
+            continue
         }
-    }
-    for mi in 0u64..missing.len() {
-        let oi = missing[mi]
-        let (desc, verts) = {
-            let opt_ins = rs.deformer_opt_ins()
-            let opt: view pe_stage.StageDeformerOptIn = opt_ins[oi]
-            (pe_deformer.DeformerOptInDesc {
-                entity_id: opt.entity_id.clone()
-                actor: opt.actor, part: opt.part, piece: opt.piece
-                first_vertex: opt.first_vertex
-                vertex_count: opt.vertex_count
-                actor_tag: opt.actor_tag
-                joint_count: opt.joint_count
-            }, opt.rest_vertices.clone())
+        let slot = if assigned is .Some(index) && index < host.actors.len() { index } else {
+            let opt: view pe_stage.StageDeformerOptIn = stage.motion.deformer_opt_ins[oi]
+            let desc = pe_deformer.DeformerOptInDesc {
+                entity_id: opt.entity_id.clone(), actor: opt.actor, part: opt.part, piece: opt.piece
+                first_vertex: opt.first_vertex, vertex_count: opt.vertex_count
+                actor_tag: opt.actor_tag, joint_count: opt.joint_count
+            }
+            let added = host.opt_in_actor(mut k, mut stage.painter, desc, opt.rest_vertices.view_of())?
+            stage.motion.deformer_opt_ins[oi].host_slot = .Some(added)
+            added
         }
-        let _ = fx.deformer.opt_in_actor(mut k, mut rs.painter, desc, verts.view_of())?
-    }
-    {
-        let palettes = rs.staged_dq_palettes()
+        // All pieces belonging to this entity need the same live palette.
+        // A detached palette must return to current living joints immediately.
+        let external = false
+        let palettes = stage.staged_dq_palettes()
         for pi in 0u64..palettes.len() {
             let pal: view pe_stage.StageDqPalette = palettes[pi]
-            if fx.deformer.find_by_entity(pal.entity_id) is .Some(slot) {
-                fx.deformer.set_actor_dq_raw(mut k.dev, slot, pal.dual_quats.view_of(), pal.blend)?
+            if pal.entity_id != host.actors[slot].entity_id { continue }
+            if pal.blend > 0.0f32 && pal.dual_quats.len() >= stage.motion.deformer_opt_ins[oi].joint_count.to_u64() {
+                if !host.actors[slot].use_external_dq { host.actors[slot].ever_dispatched = false }
+                host.set_actor_dq_raw(mut k.dev, slot, pal.dual_quats.view_of(), pal.blend)?
+                external = true
             }
+            break
+        }
+        if !external && (host.actors[slot].use_external_dq || !host.actors[slot].active) {
+            host.actors[slot].ever_dispatched = false
+            host.use_living_joints(slot)
         }
     }
-    if !fx.deformer.is_dormant() && fx.surface.ml_deformer.has_staged_deltas() {
-        let _ = fx.surface.ml_deformer.forward_to_gpu_deformer(mut fx.deformer, mut k.dev)?
+    if !host.is_dormant() && ml.has_staged_deltas() {
+        let _ = ml.forward_to_gpu_deformer(mut host, mut k.dev)?
     }
-    let cut = rs.dq_cut_pending()
-    let active = fx.deformer.prepare_frame(mut k, mut rs.painter.scene[0u64].living[0u64], cut)?
-    if active > 0u64 { rs.note_dq_deform_updates(active) }
-    .Ok(())
+    let cut = jump || stage.dq_cut_pending()
+    let active = host.prepare_frame(mut k, mut stage.painter.scene[0u64].living[0u64], cut)?
+    if active == 0u64 { stage.note_dq_deform_updates(0u64) }
+    .Ok(active)
 }
 // #endif pe-deformer
 
@@ -585,9 +596,17 @@ fn WebEffects.camera(
     rs.painter.set_plugin_needs_mapped_lamp_shadows(fx.atmosphere.uses_storm())
     // #endif pe-atmosphere
     // #if pe-deformer
-    fx.prepare_deformers(mut k, mut rs)?
+    if !rs.motion.deformer_opt_ins.is_empty() {
+        let seen = a.camera.interpolated(a.previous_camera, if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) })
+        let cut = rs.camera_jump(a, settle, seen.cut)
+        let _ = prepare_deformers(mut fx.deformer, mut fx.surface.ml_deformer, mut k, mut rs, cut)?
+    }
     let def_host = std.mem.replace(mut fx.deformer, pe_deformer.DeformerHost.new())
-    defer { fx.deformer = move def_host }
+    let dispatched = def_host.dispatch_count
+    defer {
+        if !def_host.is_dormant() { rs.note_dq_deform_updates(def_host.dispatch_count - dispatched) }
+        fx.deformer = move def_host
+    }
     // #endif pe-deformer
     let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
     defer { fx.surface = move surf }

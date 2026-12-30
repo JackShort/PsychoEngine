@@ -23,7 +23,7 @@ EOF
     exit 0
     ;;
   web)
-    opt_flag="--opt z --pkg-opt world=3,art=3,render=3,pe-math=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --lto thin"
+    opt_flag="--opt z --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --lto thin"
     sym_flag=""
     expect_zero_names=1
     ;;

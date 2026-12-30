@@ -559,6 +559,12 @@ pub fn Painter.attach_lamps(
         let _ = k.submit(e)?
         k.release_buffer(.Rest, old_cells)
         t.light.lamps.cells = grown
+        // Direct scenery and crowd keep their own depth groups. Virtual
+        // requests read decal and relief records from the new cells too.
+        if t.signals.feedback {
+            let worn = worn_of(t.reads.view_of())
+            t.rebind_direct_depth(mut k, mut worn, true)?
+        }
         t.extras.lamps.reach_place = .Some(place)
         need_rebind = true
     }
@@ -852,7 +858,7 @@ fn Painter.apply_extra_decals(mut t: Painter, mut k: Keeper, mut f: FrameBlock, 
     for i in 0u64..t.extras.decals.scene.len() { scene.push(t.extras.decals.scene[i]) }
     let marks: Vec<GameDecal> = [p.air.marks[i] for i in 0u64..p.air.marks.len()]
     for i in 0u64..t.extras.decals.marks.len() { marks.push(t.extras.decals.marks[i]) }
-    let bearers = p.air.project_bearers(mut t.scene)
+    let bearers = p.air.project_bearers(mut t.scene, !k.vertex_terms.is_empty())
     for i in 0u64..t.extras.decals.bearers.len() { bearers.push(t.extras.decals.bearers[i]) }
     let tick = pe_math.f32_max(p.air.tick, t.extras.decals.tick)
     let focus = [p.lens.target.x, p.lens.target.z]
@@ -1025,8 +1031,9 @@ pub fn Painter.enable_presentation_sim(mut t: Painter, mut k: Keeper) fails { Sh
 fn Painter.rebuild_forward_module(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
     let overrides = t.surface_overrides()
     let lighting = lit_host(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, t.signals, overrides)?
+    lighting = k.model_host(move lighting)?
     let linked = specialize_forward_vsm(
-        t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?),
+        t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true }, k.bend_program)?),
         t.ext_shadow_bound,
     )
     let module = k.dev.create_shader_module("visual and forward", linked)?
@@ -1130,18 +1137,37 @@ pub fn Painter.install_morph_deltas(
     t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
     let worn = worn_of(t.reads.view_of())
     t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
-    let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
-    t.crowd.entries(mut solid_entries)
-    k.let_go([t.solid.1.lease])
-    t.solid.1 = drawing(mut k.dev, t.solid.0, 0u32, solid_entries.view_of())?
-    if t.pierced is .Some((pierced, old_pg)) {
-        k.let_go([old_pg.lease])
-        solid_entries.append_copy(worn)
-        t.pierced = .Some((pierced, drawing(mut k.dev, pierced, 0u32, solid_entries.view_of())?))
-    }
+    t.rebind_direct_depth(mut k, mut worn, false)?
     if !t.scene.is_empty() {
         t.scene[0u64].geometry.deltas = buf
         t.scene[0u64].unbind(mut k)
+    }
+}
+
+/// Match ForwardDepth.new after a morph buffer or light cell replacement.
+/// Solid coverage reads only the VT table. Masked coverage reads all of
+/// worn, which already includes binding 42.
+priv fn Painter.rebind_direct_depth(
+    mut t: Painter, mut k: Keeper, mut worn: Vec<pe_gpu_abi.BindGroupEntry>, scenery: bool,
+) fails { pe_gpu_abi.AbiError } {
+    let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
+    t.crowd.entries(mut solid_entries)
+    if t.signals.feedback {
+        solid_entries.push(whole(29u32, t.light.lamps.cells))
+        if t.wear.tiles.table_entry() is .Some(te) { solid_entries.push(te) }
+    }
+    k.let_go([t.solid.1.lease])
+    t.solid.1 = drawing(mut k.dev, t.solid.0, 0u32, solid_entries.view_of())?
+    worn.push(whole(0u32, t.frame))
+    if t.signals.feedback { worn.push(whole(29u32, t.light.lamps.cells)) }
+    if scenery {
+        k.let_go([t.coverage.1.lease])
+        t.coverage.1 = drawing(mut k.dev, t.coverage.0, 0u32, worn.view_of())?
+    }
+    if t.pierced is .Some((pierced, old_pg)) {
+        k.let_go([old_pg.lease])
+        t.crowd.entries(mut worn)
+        t.pierced = .Some((pierced, drawing(mut k.dev, pierced, 0u32, worn.view_of())?))
     }
 }
 
@@ -2051,7 +2077,7 @@ priv fn w12_scene_geometry_digest(t: view Painter, p: Picture) -> u64 {
         h = w12_hash_u64(h, sm.living.len())
         let inst_lim = std.num.min(sm.lists.instances.len(), 512u64)
         for ii in 0u64..inst_lim {
-            let row = sm.lists.instances[ii]
+            let row: view ObjectRow = sm.lists.instances[ii]
             h = w12_hash_f32(h, row.current[0u64][0u64])
             h = w12_hash_f32(h, row.current[1u64][1u64])
             h = w12_hash_f32(h, row.current[2u64][2u64])
@@ -2080,6 +2106,9 @@ priv fn w12_scene_geometry_digest(t: view Painter, p: Picture) -> u64 {
         }
         if !sm.living.is_empty() {
             let liv: view LivingModels = sm.living[0u64]
+            // #if pe-mesh-patches
+            if !liv.patch_hosts.is_empty() { h = sm.patch_proxy_digest(h) }
+            // #endif pe-mesh-patches
             h = w12_hash_u64(h, liv.posed.joints.len())
             let jlim = std.num.min(liv.posed.joints.len(), 128u64)
             for ji in 0u64..jlim {
@@ -2136,6 +2165,186 @@ priv fn w12_push_oriented_box(
             vsm_verts.push([a.x, a.y, a.z]); vsm_verts.push([b0.x, b0.y, b0.z]); vsm_verts.push([c.x, c.y, c.z])
             vsm_verts.push([a.x, a.y, a.z]); vsm_verts.push([c.x, c.y, c.z]); vsm_verts.push([d.x, d.y, d.z])
         }
+    }
+}
+
+// #if pe-mesh-patches
+/// The optional unified scene uses one box for a skinned piece. Use its
+/// posed surface bounds here too. Never introduce a box for a retired marker.
+@derive(Copy)
+priv struct PatchProxy {
+    bounds: PieceBounds
+    color: pe_math.Vec3
+    roughness: f32
+    glow: pe_math.Vec3
+    casts: bool
+    gi: bool
+}
+
+priv fn SceneModels.patch_proxy(sm: view SceneModels, host: view PatchHost, i: u64) -> Option<PatchProxy> {
+    if host.sections[i].draws.is_empty() { return .None }
+    let live: view LivingModels = sm.living[0u64]
+    let actor: view SceneActor = sm.lists.groups[host.group].actors[host.actor]
+    let part: view ActorPart = actor.parts[0u64]
+    if !part.gi && !part.casts { return .None }
+    let stand = actor.stand(live.states.rows)
+    if stand.absent || !part.stands(stand.state) { return .None }
+    let sections = if stand.driven { stand.state.sections } else { part.sections }
+    if i < 32u64 && sections & (1u32 << i.to_u32()) == 0u32 { return .None }
+    let row: view PosedPiece = live.posed.pieces[host.first + i]
+    if row.joints == 0u32 { return .None }
+    let paint: view PiecePaint = part.paints[part.wears(i, host.sections.len())]
+    if paint.fades(stand.state.opacity) <= 0.0f32 || paint.cutoff > 1.0f32 { return .None }
+    let b = row.bounds
+    if paint.displaces > 0.0f32 { b = b.grown(paint.displaces) }
+    if paint.swells > 0.0f32 { b = b.grown(paint.swells) }
+    if row.drift is .Some(d) { b = d.around(b) }
+    let color = paint.tinted(stand.state.tint)
+    .Some(PatchProxy {
+        bounds: b, color, roughness: pe_math.f32_clamp(paint.roughness, 0.04f32, 1.0f32)
+        glow: paint.shines(color, stand.state), casts: part.casts, gi: part.gi
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SceneModels.patch_proxy_digest(sm: view SceneModels, initial: u64) -> u64 {
+    let h = initial
+    for host in sm.living[0u64].patch_hosts {
+        h = w12_hash_u64(h, host.actor_index())
+        for i in 0u64..host.sections.len() {
+            let .Some(p) = sm.patch_proxy(host, i) else { continue }
+            h = w12_hash_u64(h, i)
+            h = w12_hash_u64(h, host.sections[i].epoch)
+            h = w12_hash_u64(h, if p.casts { 1u64 } else { 0u64 })
+            h = w12_hash_u64(h, if p.gi { 1u64 } else { 0u64 })
+            h = w12_hash_f32(h, p.roughness)
+            for v in [p.bounds.lo, p.bounds.hi, p.color, p.glow] {
+                h = w12_hash_f32(w12_hash_f32(w12_hash_f32(h, v.x), v.y), v.z)
+            }
+        }
+    }
+    h
+}
+
+priv fn SceneModels.push_patch_proxies(
+    sm: view SceneModels, mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>,
+    mut vsm_verts: Vec<[f32; 3]>
+) -> u64 {
+    // Preserve registration order for the BVH. Find the start of the
+    // actor-order chain in this same walk, even if every piece is hidden.
+    let hosts: view Vec<PatchHost> = sm.living[0u64].patch_hosts
+    let head = 0u64
+    for j in 0u64..hosts.len() {
+        let host: view PatchHost = hosts[j]
+        if host.actor_index() < hosts[head].actor_index() { head = j }
+        for i in 0u64..host.sections.len() {
+            let .Some(p) = sm.patch_proxy(host, i) else { continue }
+            if !p.gi {
+                // The same winding is required in both consumers. Keep only
+                // caster vertices for a surface excluded from indirect light.
+                let mark = tris.len()
+                w12_push_oriented_box(mut tris, mut vsm_verts, p.bounds.lo, p.bounds.hi,
+                    pe_math.Mat4.identity(), 0u32, true)
+                tris.truncate(mark)
+                continue
+            }
+            let id = mats.len().to_u32()
+            mats.push(GiPtMaterialGpu.new(p.color, p.roughness, p.glow, 0.0f32))
+            w12_push_oriented_box(mut tris, mut vsm_verts, p.bounds.lo, p.bounds.hi,
+                pe_math.Mat4.identity(), id, p.casts)
+        }
+    }
+    head
+}
+// #endif pe-mesh-patches
+
+/// One contiguous run of ordinary actors. Both paths use the same extraction
+/// and neither needs a host lookup in the actor, part or piece loop.
+priv fn SceneModels.push_actor_span(
+    sm: view SceneModels, actors: [SceneActor], start: u64, end: u64, extracted_traced_visuals: bool,
+    mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>, mut vsm_verts: Vec<[f32; 3]>,
+) {
+    let dmodels: view Vec<DrawModel> = sm.lists.models
+    for ai in start..end {
+        let a: view SceneActor = actors[ai]
+        if !a.visible { continue }
+        let parent = a.last_parent
+        for pi in 0u64..a.parts.len() {
+            let part: view ActorPart = a.parts[pi]
+            if !part.shown { continue }
+            let midx = part.model.to_u64()
+            if midx >= dmodels.len() { continue }
+            let dm: view DrawModel = dmodels[midx]
+            let is_skinned_model = dm.rigged && !dm.fixed_nodes
+            // When `t.light.traced.mesh` already supplied static/rigid glTF triangles,
+            // still extract skinned characters (which `TracedScene` excludes!).
+            if extracted_traced_visuals && !is_skinned_model { continue }
+            let xf = parent.mul_mat4(part.local)
+            for k in 0u64..dm.pieces.len() {
+                let piece: view ModelPiece = dm.pieces[k]
+                if extracted_traced_visuals && !piece.skinned { continue }
+                let lo = piece.rest.lo
+                let hi = piece.rest.hi
+                if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z { continue }
+                let alb = pe_math.vec3(0.65f32, 0.65f32, 0.65f32)
+                let rough = 0.55f32
+                let glow = pe_math.Vec3.zero()
+                if k < part.paints.len() {
+                    let pt: view PiecePaint = part.paints[k]
+                    alb = pe_math.vec3(pt.tint.x * pt.color.x, pt.tint.y * pt.color.y, pt.tint.z * pt.color.z)
+                    rough = pe_math.f32_clamp(pt.roughness, 0.04f32, 1.0f32)
+                    if pt.power > 0.01f32 { glow = pt.glow.scale(pt.power) }
+                }
+                let mat_id = mats.len().to_u32()
+                mats.push(GiPtMaterialGpu.new(alb, rough, glow, 0.0f32))
+                w12_push_oriented_box(mut tris, mut vsm_verts, lo, hi, xf, mat_id, part.casts)
+            }
+        }
+    }
+}
+
+priv fn SceneModels.push_actor_proxies(
+    sm: view SceneModels, extracted_traced_visuals: bool,
+    mut tris: Vec<GiPtTriangleGpu>, mut mats: Vec<GiPtMaterialGpu>, mut vsm_verts: Vec<[f32; 3]>,
+) {
+    // #if pe-mesh-patches
+    if !sm.living.is_empty() && !sm.living[0u64].patch_hosts.is_empty() {
+        let hosts: view Vec<PatchHost> = sm.living[0u64].patch_hosts
+        let cursor = sm.push_patch_proxies(mut tris, mut mats, mut vsm_verts)
+        for gi in 0u64..sm.lists.groups.len() {
+            let actors: [SceneActor] = sm.lists.groups[gi].actors
+            let start = 0u64
+            while cursor < hosts.len() && hosts[cursor].group == gi {
+                let at = hosts[cursor].actor
+                if start < at {
+                    sm.push_actor_span(actors, start, at, extracted_traced_visuals,
+                        mut tris, mut mats, mut vsm_verts)
+                }
+                start = at + 1u64
+                cursor = hosts[cursor].next_host
+            }
+            if start < actors.len() {
+                sm.push_actor_span(actors, start, actors.len(), extracted_traced_visuals,
+                    mut tris, mut mats, mut vsm_verts)
+            }
+        }
+        return
+    }
+    // #endif pe-mesh-patches
+    for gi in 0u64..sm.lists.groups.len() {
+        let actors: [SceneActor] = sm.lists.groups[gi].actors
+        sm.push_actor_span(actors, 0u64, actors.len(), extracted_traced_visuals,
+            mut tris, mut mats, mut vsm_verts)
+    }
+}
+
+priv fn SceneModels.push_fallback_boxes(
+    sm: view SceneModels, start: u64, end: u64, box_mat: u32, mut tris: Vec<GiPtTriangleGpu>,
+    mut vsm_verts: Vec<[f32; 3]>
+) {
+    for bi in start..end {
+        let pb = sm.lists.boxes[bi]
+        w12_push_oriented_box(mut tris, mut vsm_verts, pb.lo, pb.hi, pe_math.Mat4.identity(), box_mat, true)
     }
 }
 
@@ -2285,55 +2494,32 @@ fn Painter.ensure_real_scene_cache(mut t: Painter, p: Picture) {
     // 4. Extract live `t.scene[0]` (`ScenePages` + `InstanceLists` + `LivingModels`)
     if has_extra_scene && !t.scene.is_empty() {
         let sm: view SceneModels = t.scene[0u64]
-        let dmodels: view Vec<DrawModel> = sm.lists.models
-        let has_joints = !sm.living.is_empty() && !sm.living[0u64].posed.joints.is_empty()
-        for gi in 0u64..sm.lists.groups.len() {
-            let actors: view Vec<SceneActor> = sm.lists.groups[gi].actors
-            for ai in 0u64..actors.len() {
-                let a: view SceneActor = actors[ai]
-                if !a.visible { continue }
-                let parent = a.last_parent
-                for pi in 0u64..a.parts.len() {
-                    let part: view ActorPart = a.parts[pi]
-                    if !part.shown { continue }
-                    let midx = part.model.to_u64()
-                    if midx >= dmodels.len() { continue }
-                    let dm: view DrawModel = dmodels[midx]
-                    let is_skinned_model = dm.rigged && !dm.fixed_nodes
-                    if extracted_traced_visuals && !is_skinned_model { continue }
-                    let xf = parent.mul_mat4(part.local)
-                    for k in 0u64..dm.pieces.len() {
-                        let piece = dm.pieces[k]
-                        if extracted_traced_visuals && !piece.skinned { continue }
-                        let lo = piece.rest.lo
-                        let hi = piece.rest.hi
-                        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z { continue }
-                        let alb = pe_math.vec3(0.65f32, 0.65f32, 0.65f32)
-                        let rough = 0.55f32
-                        let glow = pe_math.Vec3.zero()
-                        if k < part.paints.len() {
-                            let pt = part.paints[k]
-                            alb = pe_math.vec3(pt.tint.x * pt.color.x, pt.tint.y * pt.color.y, pt.tint.z * pt.color.z)
-                            rough = pe_math.f32_clamp(pt.roughness, 0.04f32, 1.0f32)
-                            if pt.power > 0.01f32 { glow = pt.glow.scale(pt.power) }
-                        }
-                        let mat_id = mats.len().to_u32()
-                        mats.push(GiPtMaterialGpu.new(alb, rough, glow, 0.0f32))
-                        w12_push_oriented_box(mut tris, mut vsm_verts, lo, hi, xf, mat_id, part.casts)
-                    }
-                }
-            }
-        }
+        sm.push_actor_proxies(extracted_traced_visuals, mut tris, mut mats, mut vsm_verts)
+        // Also extract live skinned/moving rows when the groups emitted no triangles.
         if !extracted_traced_visuals && tris.is_empty() && !sm.lists.boxes.is_empty() {
             let bn = std.num.min(sm.lists.boxes.len(), 1024u64)
             let box_mat = mats.len().to_u32()
             mats.push(GiPtMaterialGpu.new(pe_math.vec3(0.62f32, 0.62f32, 0.62f32), 0.55f32, pe_math.Vec3.zero(), 0.0f32))
-            for bi in 0u64..bn {
-                let pb = sm.lists.boxes[bi]
-                w12_push_oriented_box(mut tris, mut vsm_verts, pb.lo, pb.hi, pe_math.Mat4.identity(), box_mat, true)
+            let start = 0u64
+            // #if pe-mesh-patches
+            // Solid draws and boxes share row order. Do not reintroduce a
+            // GI-excluded patch (or duplicate its caster) via this fallback.
+            if !sm.living.is_empty() && !sm.living[0u64].patch_hosts.is_empty() {
+                let pages: view ModelPages = sm.pages[0u64].pages
+                for draw in sm.lists.solid.draws {
+                    let at = draw.from.to_u64()
+                    if at >= bn { break }
+                    let word = draw.first.to_u64()
+                    if word < pages.catalogue_end[1u64] || word >= pages.buffers.fixed[1u64] { continue }
+                    if start < at {
+                        sm.push_fallback_boxes(start, at, box_mat, mut tris, mut vsm_verts)
+                    }
+                    start = std.num.min(draw.to.to_u64(), bn)
+                }
             }
+            // #endif pe-mesh-patches
+            sm.push_fallback_boxes(start, bn, box_mat, mut tris, mut vsm_verts)
         }
-        let _ = has_joints
     }
 
     // 5. Fallback box-proxy triangles ONLY when scenery, models, `TracedScene`, and `t.scene[0]` all supplied 0 triangles.
@@ -2486,7 +2672,7 @@ fn Painter.record_w10_vis_binned(mut t: Painter, mut k: Keeper, mut e: pe_gpu_ab
             0u32
         }
         let pipe = MaterialBinnedVisResolve.create_deferred(
-            mut k.dev, vw, vh, 256u32, t.signals, t.ext_shadow_bound, req_bl,
+            mut k.dev, vw, vh, 256u32, t.signals, t.ext_shadow_bound, req_bl, k.bend_program,
         )?
         if !t.extras.w10.vis_bindless_views.is_empty() {
             let _ = pipe.set_deferred_bindless_textures(mut k.dev, t.extras.w10.vis_bindless_views.view_of(), t.extras.w10.vis_bindless_sampler)?

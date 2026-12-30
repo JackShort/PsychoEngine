@@ -75,6 +75,8 @@ pub struct CustomBuildPlan {
     pub manifest_sha256: str
     /// The packages whose plugins are linked into the target world / tool
     pub in_world: Vec<str>
+    /// Presentation providers without a simulation tick.
+    pub presentation: Vec<str> = []
     /// Chosen plugins that lack `world.WorldPlugin` (`SimState` + `Sim<O>`)
     pub not_in_world: Vec<str>
     /// Plugins that the project names and nobody links.
@@ -95,20 +97,7 @@ pub struct CustomBuildPlan {
 /// `crates/engine/src/plugin.rs::is_plugin_enabled`: `null`, `false`, or `{"disabled":true}`
 /// or `{"enabled":false}` are disabled).
 pub fn is_plugin_config_enabled(val: std.json.Value) -> bool {
-    match val {
-        .Null => false
-        .Bool { value } => value
-        .Object { .. } => {
-            if val.get_view("disabled") is .Some(.Bool { value }) {
-                if value { return false }
-            }
-            if val.get_view("enabled") is .Some(.Bool { value }) {
-                return value
-            }
-            true
-        }
-        _ => true
-    }
+    world.plugin_config_enabled(val)
 }
 
 /// Auto-detects enabled plugin IDs from a `game.json` document string.
@@ -201,7 +190,7 @@ pub fn plan_custom_build(
 
     let words = match target {
         .Desktop => player_build_words(req.release)
-        .Web => web_build_words(req.release)
+        .Web => web_build_words(req.release, selected_pkgs.contains("pe-sdf"))
         .Pe => pe_build_words(req.release)
     }
     let vcmd = Vec.with_capacity<str>(words.len() + 1u64)
@@ -299,6 +288,10 @@ pub fn CustomBuildPlan.to_json(plan: CustomBuildPlan, output_dir: str, compiled:
     jb.push_str_list(plan.in_world.view_of())
     jb.push_raw(",\"notInWorld\":")
     jb.push_str_list(plan.not_in_world.view_of())
+    if !plan.presentation.is_empty() {
+        jb.push_raw(",\"presentation\":")
+        jb.push_str_list(plan.presentation.view_of())
+    }
     jb.push_raw(",\"unknownPlugins\":")
     jb.push_str_list(plan.unknown.view_of())
     jb.push_raw(",\"plays\":")
@@ -459,11 +452,12 @@ priv fn CustomBuildPlan.describe_workspace(mut plan: CustomBuildPlan, ws: Player
     }
     plan.entry_rel_path = entry_file
     plan.in_world = ws.in_world.clone()
+    plan.presentation = ws.presentation.clone()
     plan.not_in_world = ws.not_in_world.clone()
     plan.max_rel_len = ws.max_rel_len
     let words = match plan.target {
         .Desktop => player_build_words(release)
-        .Web => web_build_words(release)
+        .Web => web_build_words(release, ws.presentation.contains("pe-sdf"))
         .Pe => pe_build_words(release)
     }
     plan.venom_command = Vec.new<str>()

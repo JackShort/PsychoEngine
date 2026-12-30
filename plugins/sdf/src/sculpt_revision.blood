@@ -1,0 +1,141 @@
+/// Reconcile non-monotonic edits in the optional view. Samples store
+/// the winning tool and bricks retain the exact nearby candidates, so
+/// uncovering an old stroke needs no full volume copy or inverse stamp.
+namespace pe_sdf
+
+// Compare authored operations rather than serial numbers. When a stroke
+// goes away, an operation it formerly covered may now create a surface.
+// Such an operation is absent from accepted and must be applied again.
+priv fn retained_strokes(
+    prev: view SculptPiece, applied: u64, accepted: [u64], next: view SculptPiece,
+    mut serials: Vec<u32>, mut source: Vec<u64>,
+) -> u64 {
+    let common = 0u64
+    let n = std.num.min(applied, next.cuts.len())
+    while common < n && prev.cuts[common] == next.cuts[common] { common += 1u64 }
+    if common == applied { return common }
+    // Skip deleted strokes while keeping a later unchanged cut in its
+    // original relative order. The first new or previously hidden tool
+    // starts a normal append. Unchanged prefix no-ops stay no-ops.
+    let j = common
+    for i in 0u64..accepted.len() {
+        let old = accepted[i]
+        if old < common {
+            serials.push(i.to_u32())
+            source.push(old)
+        } else if j < next.cuts.len() && prev.cuts[old] == next.cuts[j] {
+            serials.push(source.len().to_u32())
+            source.push(j)
+            j += 1u64
+        } else {
+            serials.push(SCULPT_NONE)
+        }
+    }
+    j
+}
+
+fn SculptTrack.revise(mut t: SculptTrack, r: view SculptPiece) {
+    let serials = Vec.new<u32>()
+    let source = Vec.new<u64>()
+    let next = retained_strokes(t.source.view().pieces[t.row], t.applied, t.accepted.view_of(), r,
+        mut serials, mut source)
+    if serials.is_empty() {
+        t.applied = next
+        return
+    }
+    t.field.revise_strokes(serials.view_of(), source.len())
+    t.accepted = move source
+    t.applied = next
+}
+
+priv fn sculpt_restored(tools: [SculptTool], nearby: [u32], p: pe_math.Vec3, pitch: f32) -> SculptNode {
+    let best = SculptNode { d: pitch * 3.0f32 }
+    for id in nearby {
+        let d = tools[id.to_u64()].value(p)
+        if d < best.d { best = SculptNode { d, cut: id } }
+    }
+    best
+}
+
+priv fn SculptBrick.revise_nodes(
+    mut b: SculptBrick, serials: [u32], tools: [SculptTool], pitch: f32,
+) -> (u32, u64) {
+    let flags = 0u32
+    let changed = 0u64
+    for i in 0u64..b.nodes.len() {
+        let old = b.nodes[i]
+        if old.cut == SCULPT_NONE { continue }
+        let mapped = serials[old.cut.to_u64()]
+        if mapped == old.cut { continue }
+        if mapped != SCULPT_NONE {
+            b.nodes[i].cut = mapped
+            continue
+        }
+        let x = i & 7u64
+        let y = (i >> 3u64) & 7u64
+        let z = i >> 6u64
+        let p = sculpt_grid(b.coord, x.to_i32(), y.to_i32(), z.to_i32(), pitch)
+        let next = sculpt_restored(tools, b.nearby.view_of(), p, pitch)
+        if old.d < 0.0f32 && next.d >= 0.0f32 { b.inside -= 1u32 }
+        b.nodes[i] = next
+        changed += 1u64
+        if next.d >= -2.0f32 * pitch && old.d <= 2.0f32 * pitch {
+            flags |= sculpt_neighbors(x, y, z)
+        }
+    }
+    (flags, changed)
+}
+
+fn SculptField.revise_strokes(mut f: SculptField, serials: [u32], count: u64) {
+    if count == f.tools.len() { return }
+    f.begin_edits()
+    let start = 0u64
+    while start < serials.len() && serials[start] == start.to_u32() { start += 1u64 }
+    for i in start..serials.len() {
+        let id = serials[i]
+        if id == SCULPT_NONE { continue }
+        let item = f.tools[i]
+        f.tools[id.to_u64()] = item
+    }
+    f.tools.truncate(count)
+    for k in 0u64..f.bricks.len() {
+        let len = f.bricks[k].nearby.len()
+        if len == 0u64 { continue }
+        let job = SculptJob { slot: k.to_u32(), coord: f.bricks[k].coord }
+        // Vertices can have an owner from the one-cell border. Invalidate
+        // a deleted owner even if the next tool reuses its serial and
+        // makes an identical triangle with a different material.
+        for i in 0u64..f.bricks[k].vertices.len() {
+            let serial = f.bricks[k].vertices[i].cut
+            if serial == SCULPT_NONE || serial.to_u64() < start { continue }
+            let mapped = serials[serial.to_u64()]
+            f.bricks[k].vertices[i].cut = mapped
+            if mapped == SCULPT_NONE { job.neighbors |= 1u32 << 13u32 }
+        }
+        if f.bricks[k].nearby[len - 1u64].to_u64() >= start {
+            let kept = 0u64
+            for i in 0u64..len {
+                let old = f.bricks[k].nearby[i]
+                let mapped = serials[old.to_u64()]
+                if mapped == SCULPT_NONE { continue }
+                f.bricks[k].nearby[kept] = mapped
+                kept += 1u64
+            }
+            f.bricks[k].nearby.truncate(kept)
+            f.nearby_count -= len - kept
+            let (flags, changed) = f.bricks[k].revise_nodes(serials, f.tools.view_of(), f.step)
+            f.stats.visited_bricks += 1u64
+            f.stats.visited_samples += 512u64
+            f.stats.changed_samples += changed
+            job.neighbors |= flags
+            if kept == 0u64 {
+                let _ = f.lookup.remove(sculpt_key(job.coord))
+                f.vacant.push(job.slot)
+                job.neighbors |= 1u32 << 13u32
+            }
+        }
+        if job.neighbors != 0u32 { f.schedule_border(job) }
+    }
+    f.stats.bricks = f.bricks.len() - f.vacant.len()
+    f.stats.cuts = count
+}

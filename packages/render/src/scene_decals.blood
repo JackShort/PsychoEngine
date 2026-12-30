@@ -164,7 +164,7 @@ fn LivingModels.actor_of(mut l: LivingModels, id: str) -> Option<u32> {
 }
 
 /// Called after the current view prepared its visible and hidden model transforms.
-fn SceneModels.decal_attachment(mut m: SceneModels, link: DecalLink) -> Option<DrawnBearer> {
+fn SceneModels.decal_attachment(mut m: SceneModels, link: DecalLink, projected: bool = false) -> Option<DrawnBearer> {
     if m.living.is_empty() { return .None }
     let .Some(index) = m.living[0u64].actor_of(link.actor) else { return .None }
     let row = index.to_u64()
@@ -174,7 +174,27 @@ fn SceneModels.decal_attachment(mut m: SceneModels, link: DecalLink) -> Option<D
     let l: view LivingModels = m.living[0u64]
     if row >= l.shown.len() { return .None }
     let actor: view SceneActor = m.lists.groups[group].actors[place]
-    .Some(decal_drawn(actor, l.shown[row], l.models, l.posed, link.bone))
+    let drawn = decal_drawn(actor, l.shown[row], l.models, l.posed, link.bone)
+    // Only a decal attachment in a scene with alternate coordinates
+    // needs this bound. Ordinary pose rows carry no additional state.
+    if projected && actor.posed is .Some(first) {
+        let at = first
+        for k in 0u64..actor.parts.len() {
+            let n = actor.parts[k].model.to_u64()
+            if n >= l.models.len() { continue }
+            let base = at
+            at += l.models[n].model.pieces.len().to_u32()
+            if n >= l.poses.len() { continue }
+            let .Some(part) = pose_part_for_draw(l.posed.parts, l.posed.pieces, base) else { continue }
+            let .Some(pose) = l.posed.pose_of(part) else { continue }
+            let model: view PoseModel = l.poses[n]
+            for j in 0u64..model.shapes.len() {
+                let piece: view PosedPiece = l.posed.row_view(part, j)
+                drawn.decal_travel = pe_math.f32_max(drawn.decal_travel, model.shapes[j].decal_travel(pose, piece.place))
+            }
+        }
+    }
+    .Some(drawn)
 }
 
 fn decal_drawn(actor: SceneActor, shown: ShownActor, models: [ShownModel], posed: PiecePoses, socket: Option<str>) -> DrawnBearer {
@@ -206,11 +226,11 @@ fn decal_drawn(actor: SceneActor, shown: ShownActor, models: [ShownModel], posed
     drawn
 }
 
-fn PictureAir.project_bearers(air: PictureAir, mut scene: Vec<SceneModels>) -> Vec<DecalBearer> {
+fn PictureAir.project_bearers(air: PictureAir, mut scene: Vec<SceneModels>, projected: bool = false) -> Vec<DecalBearer> {
     let rows: Vec<DecalBearer> = [b for b in air.bearers]
     if !scene.is_empty() {
         for i in 0u64..std.num.min(rows.len(), air.decal_links.len()) {
-            rows[i].drawn = scene[0u64].decal_attachment(air.decal_links[i])
+            rows[i].drawn = scene[0u64].decal_attachment(air.decal_links[i], projected)
         }
     }
     move rows

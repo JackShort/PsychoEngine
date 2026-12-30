@@ -1208,6 +1208,11 @@ fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
 }
 /*OE_CUSTOM_MATERIAL_DECLS*/
 
+
+
+alias OEMaskLane=/*OE_MASK_LANE*/f32;
+fn oe_mask_lane(alpha:f32,point:vec3f)->OEMaskLane{return /*OE_MASK_PACK*/alpha;}
+fn oe_mask_alpha(value:OEMaskLane)->f32{return value/*OE_MASK_READ*/;}
 struct Varying{
    @invariant @builtin(position) pos:vec4f,
    @location(0) p:vec3f,
@@ -1218,7 +1223,7 @@ struct Varying{
    @location(5) @interpolate(flat) dye:vec4f,
    @location(6) @interpolate(flat) data:vec4f,
    @location(7) old:vec4f,
-   @location(8) vertex_mask:f32,
+   @location(8) vertex_mask:OEMaskLane,
    @location(9) flow:vec3f,
    @location(10) tangent:vec4f,
    @location(11) @interpolate(flat) slab:vec4u,
@@ -1255,7 +1260,7 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
 @group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
 @group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
-struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32/*OE_COORD_FIELDS*/}
 /*OE_STREAM_FUNCTIONS*/
 
 fn morph_address(tag:u32,vertex:u32)->u32{
@@ -1271,7 +1276,8 @@ fn morph_address(tag:u32,vertex:u32)->u32{
     return first+(model_deltas[table]+rank)*3u;
 }
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
-    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u/*OE_COORD_INIT*/);
+    /*OE_COORD_BEGIN*/
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
     if row==0u {return result;}
@@ -1283,18 +1289,21 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
         let base=head+(i+1u)*4u;
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
-        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let tagged_scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(tagged_scale);
         let weight=bitcast<f32>(model_deltas[base+2u]);
         let prior=bitcast<f32>(model_deltas[base+3u]);
         let xy=unpack2x16snorm(model_deltas[first]);
         let zx=unpack2x16snorm(model_deltas[first+1u]);
         let yz=unpack2x16snorm(model_deltas[first+2u]);
         let delta=vec3f(xy,zx.x)*scale;
+        /*OE_COORD_STEP*/
         result.point+=delta*weight;
         result.previous+=delta*prior;
         result.normal+=vec3f(zx.y,yz)*(weight*2.);
     }
     if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
+    /*OE_COORD_FINISH*/
     return result;
 }
 fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
@@ -1312,7 +1321,7 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
         if weight==0.{continue;}
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
-        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(bitcast<f32>(model_deltas[base+1u]));
         let xy=unpack2x16snorm(model_deltas[first]);
         let zx=unpack2x16snorm(model_deltas[first+1u]);
         let delta=vec3f(xy,zx.x)*scale;
@@ -1415,127 +1424,10 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
     return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
 }
-fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,t:f32)->vec3f{
-    let fam=(refs_z>>8u)&7u;
-    if fam!=0u&&fam!=6u{return vec3f(0.);}
-    let amp_bits=(refs_z>>18u)&127u;
-    let w=max(0.,norm_w);
-    let wind=f.weather.x;
-    if amp_bits==0u||w<=0.||wind==0.{return vec3f(0.);}
-    let a=f32(amp_bits)/127.;
-    let amp=2.*a*a;
-
-
-    let fine=(flags>>8u)&127u;
-    let flut=f32((refs_z>>25u)&15u)*(.5/15.)+f32(fine)*(1./7500.);
-    let freq=.5+f32((refs_z>>29u)&7u)*.5;
-    let abs_w=abs(wind);
-    let w_mag=min(abs_w,3.+.25*max(0.,abs_w-3.));
-    let w_eff=sign(wind)*w_mag;
-    let gust_dir=vec2f(.9325048,.3611576);
-    let cross_dir=vec2f(-.3611576,.9325048);
-
-
-    let site=select(root.xz,rest_p.xz,fine!=0u);
-    let phase=select(vec2f(.27,.19),vec2f(-.49,.37),fine!=0u);
-    let root_phase=dot(site,phase);
-    let front=dot(site,gust_dir)*.09;
-
-    let root_lag=origin_phase(vec3f(phase.x,0.,phase.y),10.);
-    let front_lag=origin_phase(vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
-    let tau_t=t*freq;
-    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
-    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase(vec3f(0.,.25,0.),1.)));
-    let lean=.35+.65*primary;
-    let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
-    let droop=-.18*length(xz);
-    let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
-    let f_lag=origin_phase(vec3f(2.31,1.77,-1.93),10.)+root_lag;
-    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
-    return vec3f(xz.x,droop,xz.y)+flutter;
-}
-
-
-
-
-fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
-    var p=at;
-    var sweep=vec3f(0.);
-    var total=0.;
-    for(var i=0u;i<min(count,64u);i++){
-        let b=f.bends[first+i];
-        let outward=b.reach.z<0.;
-        let d=select(p,at,outward)-b.base.xyz;
-        if dot(d,d)>b.reach.x{continue;}
-        let q=bend_local(d,b.turn);
-        let drop=q.y+max(0.,b.reach.z);
-        if drop<=0.{continue;}
-        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
-        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
-        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
-        let up=bend_up(b.turn);
-        let distance=drop*press;
-        if !outward{p-=up*distance;continue;}
-        let radial=d-up*q.y;
-
-
-        let soft=.32*min(b.size.x,b.size.z);
-        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
-        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
-        let influence=distance*distance;
-        sweep+=(side*curve-up)*(distance*influence);
-        total+=influence;
-    }
-    if total>0.{p+=sweep/total;}
-    return p;
-}
-fn bend_local(d:vec3f,turn:vec4f)->vec3f{
-    let t=-2.*cross(turn.xyz,d);
-    return d+turn.w*t-cross(turn.xyz,t);
-}
-fn bend_stir(p:vec3f)->f32{
-    if f.bend.z==0u{return 0.;}
-    let near=p-f.bends[select(64u,0u,f.bend.x>0u)].base.xyz;
-    if dot(near,near)>bitcast<f32>(f.bend.w){return 0.;}
-    let n_now=min(f.bend.x,64u);
-    let n_old=min(f.bend.y,64u);
-    if (n_now|n_old)==0u{return 0.;}
-    var most=0.;
-    for(var i=0u;i<n_now;i++){
-        let b=f.bends[i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    for(var i=0u;i<n_old;i++){
-        let b=f.bends[64u+i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    return most;
-}
-fn bend_up(q:vec4f)->vec3f{
-    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
-}
-fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
+/*OE_FOLIAGE*/
+fn gbuf_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
     if PLAIN{return rest_p;}
-    var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,flags,select(f.eye.w,f.view.w,old));
-    let count=select(f.bend.x,f.bend.y,old);
-    if count==0u||norm_w<=0.||(flags&32768u)!=0u{return p;}
-    let fam=(refs_z>>8u)&7u;
-    if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
-    if count>=4u&&outside_pressure(p){return p;}
-    let first=select(0u,64u,old);
-    return foliage_press(p,norm_w,first,count);
+    return model_foliage(rest_p,root,norm_w,refs_z,flags,old);
 }
 
 
@@ -1587,6 +1479,10 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
     var shape=morph_vertex(v,instance.refs.w,index);
+
+
+    o.local_p=/*OE_COORD_POSITION*/shape.point;
+    o.local_n=/*OE_COORD_NORMAL*/shape.normal;
     var tangent=v.tangent;
     var disp_base_n=v.norm.xyz;
     /*OE_STREAM_SKIN_VERTEX*/
@@ -1599,9 +1495,9 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     }
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
-    o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    o.p=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     o.pos=f.clip*vec4f(o.p,1.);
-    var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+    var old_p=gbuf_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
     o.old=f.previous*vec4f(old_p,1.);
     o.n=transform_normal(m,shape.normal);
     if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
@@ -1621,18 +1517,16 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.blend_v=v.color.r;
     visual_alike(&o,inst);
-    o.local_p=shape.point;
-    o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-    o.vertex_mask=select(1.,v.color.a,mask);
+    o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
     if instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);
         o.old+=f.previous*vec4f(strand.shift,0.);
-        o.vertex_mask=strand.cover*-instance.glow.w;
+        o.vertex_mask=oe_mask_lane(strand.cover*-instance.glow.w,v.pos);
         o.albedo.a=instance.tint.a;
         o.data.w=v.color.a;
     }
@@ -1655,12 +1549,25 @@ struct DepthPoint{
     var disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
-    var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    var p=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_DEPTH*/
     /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
     let rtt_tag=instance.refs.x&0x00ffffffu;
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
+}
+
+
+struct MaskShape{point:vec3f,local_p:vec3f}
+fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    let shape=morph_vertex(v,refs,index);
+    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
+}
+fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return MaskShape(morph_point(v,refs,index),v.pos);
+}
+fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
 }
 struct ModelShadow {
     @builtin(position) pos:vec4f,
@@ -1669,6 +1576,7 @@ struct ModelShadow {
     @location(2) opacity:vec4f,
     @location(3) @interpolate(flat) custom_mat:vec4u,
     @location(4) p:vec3f,
+    /*OE_MASK_SHADOW_FIELD*/
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let slab=slab_for(instance.refs.w);
@@ -1676,7 +1584,8 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    var point=morph_point(v,instance.refs.w,index);
+    let clip=mask_shape(v,instance.refs.w,index);
+    var point=clip.point;
     var disp_base_n=v.norm.xyz;
     /*OE_STREAM_SKIN_POINT*/
 
@@ -1690,14 +1599,14 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var disp_n:vec3f;
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
-    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    var swayed=gbuf_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_SHADOW_ANCHOR*/
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
         vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
-        instance.custom_mat,swayed);
+        instance.custom_mat,swayed/*OE_MASK_SHADOW_POINT*/);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
@@ -1770,7 +1679,7 @@ fn coverage_test(v:Varying){
     let kind=v.props.z;
     let ux=dpdx(v.uv);let uy=dpdy(v.uv);
     if kind>=64u{
-        let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
+        let coverage=model_alpha(kind,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
         if v.dye.w<0.{
             if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
         }else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
@@ -2217,7 +2126,7 @@ struct LayerOut{
 }
 @fragment fn custom_layer_model(v:Varying)->LayerOut{
     let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
     let t=told_surface(v,slopes(v));
     var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
     if t.alpha>=0.{alpha=sat(t.alpha);}
@@ -2838,47 +2747,6 @@ fn df_hair_sun(p: vec3f, n: vec3f, plane: vec3f, dye: vec3f, px: vec2f) -> vec4f
 fn df_scene_sun(p: vec3f) -> vec3f { return sunlight() * cloud_shadow(p); }
 
 
-fn df_bend_local(d: vec3f, turn: vec4f) -> vec3f {
-    let t = -2.0 * cross(turn.xyz, d);
-    return d + turn.w * t - cross(turn.xyz, t);
-}
-
-fn df_bend_up(q: vec4f) -> vec3f {
-    return vec3f(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x));
-}
-
-fn df_bend_stir(p: vec3f) -> f32 {
-    if (f.bend.z == 0u) { return 0.0; }
-    let near = p - f.bends[select(64u, 0u, f.bend.x > 0u)].base.xyz;
-    if (dot(near, near) > bitcast<f32>(f.bend.w)) { return 0.0; }
-    let n_now = min(f.bend.x, 64u);
-    let n_old = min(f.bend.y, 64u);
-    if ((n_now | n_old) == 0u) { return 0.0; }
-    var most = 0.0;
-    for (var i = 0u; i < n_now; i++) {
-        let b = f.bends[i];
-        let heat = b.reach.w;
-        if (heat <= most) { continue; }
-        let d = p - b.base.xyz;
-        if (dot(d, d) > 2.0 * b.reach.x + 0.2451) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let gap = length(max(vec3f(abs(q.x) - b.size.x, max(q.y - b.size.y, -q.y), abs(q.z) - b.size.z), vec3f(0.0)));
-        most = max(most, heat * (1.0 - smoothstep(b.size.w, b.size.w + 0.35, gap)));
-    }
-    for (var i = 0u; i < n_old; i++) {
-        let b = f.bends[64u + i];
-        let heat = b.reach.w;
-        if (heat <= most) { continue; }
-        let d = p - b.base.xyz;
-        if (dot(d, d) > 2.0 * b.reach.x + 0.2451) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let gap = length(max(vec3f(abs(q.x) - b.size.x, max(q.y - b.size.y, -q.y), abs(q.z) - b.size.z), vec3f(0.0)));
-        most = max(most, heat * (1.0 - smoothstep(b.size.w, b.size.w + 0.35, gap)));
-    }
-    return most;
-}
-
-
 
 
 fn df_load_ext(flags: u32, px: vec2i, dims_x: u32) -> vec4u {
@@ -3029,7 +2897,9 @@ fn df_morph_vertex(v: ModelVertex, refs: u32, index: u32) -> DfShapeSample {
         let base = head + (i + 1u) * 4u;
         let first = df_morph_address(df_model_deltas[base], vertex);
         if (first == 0u) { continue; }
-        let scale = bitcast<f32>(df_model_deltas[base + 1u]);
+
+
+        let scale = abs(bitcast<f32>(df_model_deltas[base + 1u]));
         let weight = bitcast<f32>(df_model_deltas[base + 2u]);
         let prior = bitcast<f32>(df_model_deltas[base + 3u]);
         let xy = unpack2x16snorm(df_model_deltas[first]);
@@ -3071,85 +2941,12 @@ fn df_slab_displacement(local_p: vec3f, world_n: vec3f, slab: vec4u) -> vec3f {
     return normalize(world_n + vec3f(1e-20)) * (h * scale);
 }
 
-fn df_model_wind(rest_p: vec3f, root: vec3f, norm_w: f32, refs_z: u32, flags: u32, t: f32) -> vec3f {
-    let fam = (refs_z >> 8u) & 7u;
-    if ((fam != 0u) && (fam != 6u)) { return vec3f(0.0); }
-    let amp_bits = (refs_z >> 18u) & 127u;
-    let w = max(0.0, norm_w);
-    let wind = f.weather.x;
-    if ((amp_bits == 0u) || (w <= 0.0) || (wind == 0.0)) { return vec3f(0.0); }
-    let a = f32(amp_bits) / 127.0;
-    let amp = 2.0 * a * a;
-    let fine = (flags >> 8u) & 127u;
-    let flut = f32((refs_z >> 25u) & 15u) * (0.5 / 15.0) + f32(fine) * (1.0 / 7500.0);
-    let freq = 0.5 + f32((refs_z >> 29u) & 7u) * 0.5;
-    let abs_w = abs(wind);
-    let w_mag = min(abs_w, 3.0 + 0.25 * max(0.0, abs_w - 3.0));
-    let w_eff = sign(wind) * w_mag;
-    let gust_dir = vec2f(0.9325048, 0.3611576);
-    let cross_dir = vec2f(-0.3611576, 0.9325048);
-    let site = select(root.xz, rest_p.xz, fine != 0u);
-    let phase = select(vec2f(0.27, 0.19), vec2f(-0.49, 0.37), fine != 0u);
-    let root_phase = dot(site, phase);
-    let front = dot(site, gust_dir) * 0.09;
-    let root_lag = origin_phase(vec3f(phase.x, 0.0, phase.y), 10.0);
-    let front_lag = origin_phase(vec3f(gust_dir.x, 0.0, gust_dir.y) * 0.09, 10.0);
-    let tau_t = t * freq;
-    let primary = sin(tau_t * 1.45 - front + root_phase - (root_lag - front_lag))
-        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + root_phase * 1.7 - (root_lag * 1.7 - front_lag * 1.6));
-    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase(vec3f(0.0, 0.25, 0.0), 1.0)));
-    let lean = 0.35 + 0.65 * primary;
-    let xz = (gust_dir * lean + cross_dir * lateral) * (amp * w * w_eff);
-    let droop = -0.18 * length(xz);
-    let f_phase = rest_p.x * 2.31 + rest_p.y * 1.77 - rest_p.z * 1.93 + root_phase;
-    let f_lag = origin_phase(vec3f(2.31, 1.77, -1.93), 10.0) + root_lag;
-    let flutter = vec3f(
-        sin(tau_t * 4.6 + f_phase - f_lag),
-        0.55 * cos(tau_t * 5.3 + f_phase * 1.3 - f_lag * 1.3),
-        cos(tau_t * 4.1 - f_phase * 0.8 + f_lag * 0.8),
-    ) * (flut * w * w_mag);
-    return vec3f(xz.x, droop, xz.y) + flutter;
-}
 
-fn df_foliage_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
-    var p = at;
-    var sweep = vec3f(0.0);
-    var total = 0.0;
-    for (var i = 0u; i < min(count, 64u); i++) {
-        let b = f.bends[first + i];
-        let outward = b.reach.z < 0.0;
-        let d = select(p, at, outward) - b.base.xyz;
-        if (dot(d, d) > b.reach.x) { continue; }
-        let q = df_bend_local(d, b.turn);
-        let drop = q.y + max(0.0, b.reach.z);
-        if (drop <= 0.0) { continue; }
-        let outside = max(vec3f(abs(q.x) - b.size.x, q.y - b.size.y, abs(q.z) - b.size.z), vec3f(0.0));
-        if (dot(outside, outside) >= b.size.w * b.size.w) { continue; }
-        let press = b.base.w * (1.0 - smoothstep(0.0, b.size.w, length(outside))) * min(1.0, weight * b.reach.y);
-        let up = df_bend_up(b.turn);
-        let press_dist = drop * press;
-        if (!outward) { p -= up * press_dist; continue; }
-        let radial = d - up * q.y;
-        let soft = 0.32 * min(b.size.x, b.size.z);
-        let side = radial * inverseSqrt(dot(radial, radial) + soft * soft);
-        let curve = (-b.reach.z) * (0.43 + 0.57 * sqrt(weight));
-        let influence = press_dist * press_dist;
-        sweep += (side * curve - up) * (press_dist * influence);
-        total += influence;
-    }
-    if (total > 0.0) { p += sweep / total; }
-    return p;
-}
+/*OE_FOLIAGE*/
 
-fn df_model_foliage(rest_p: vec3f, root: vec3f, norm_w: f32, refs_z: u32, flags: u32, old: bool) -> vec3f {
-    var p = rest_p + df_model_wind(rest_p, root, norm_w, refs_z, flags, select(f.eye.w, f.view.w, old));
-    let count = select(f.bend.x, f.bend.y, old);
-    if ((count == 0u) || (norm_w <= 0.0) || ((flags & 32768u) != 0u)) { return p; }
-    let fam = (refs_z >> 8u) & 7u;
-    if (((fam != 0u) && (fam != 6u)) || (((refs_z >> 18u) & 127u) == 0u)) { return p; }
-    if ((count >= 4u) && outside_pressure(p)) { return p; }
-    let first = select(0u, 64u, old);
-    return df_foliage_press(p, norm_w, first, count);
+fn df_bend_stir(p: vec3f, is_viewmodel: bool) -> f32 {
+    if (is_viewmodel) { return 0.0; }
+    return bend_stir(p);
 }
 
 fn df_plant_normal(n: vec3f, delta: vec3f, height: f32) -> vec3f {
@@ -3201,8 +2998,8 @@ fn deferred_vis_models_vs(@location(6) inst: u32, @builtin(vertex_index) corner:
     }
     let rest_p = (m * vec4f(shape.point, 1.0)).xyz + df_slab_displacement(shape.point, disp_n, slab);
     let rest_old = (old_m * vec4f(shape.previous, 1.0)).xyz + df_slab_displacement(shape.previous, old_disp_n, slab);
-    let p = df_model_foliage(rest_p, m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, false);
-    let old_p = df_model_foliage(rest_old, old_m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, true);
+    let p = model_foliage(rest_p, m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, false);
+    let old_p = model_foliage(rest_old, old_m[3].xyz, v.norm.w, instance.refs.z, instance.custom_mat.z, true);
     var o: DfVisModelVarying;
     o.pos = f.clip * vec4f(p, 1.0);
     o.old = f.previous * vec4f(old_p, 1.0);
@@ -4921,10 +4718,7 @@ fn deferred_gi_ibl(q: Quad) -> DfPixel {
     if (model_slot) {
         vel = unpack2x16float(textureLoad(df_vis_gbuf1, px, 0).y);
     }
-    var reactive = select(0.0, 0.64, (flags & DF_GBUF_REACTIVE) != 0u);
-    if ((f.bend.z != 0u) && !is_viewmodel) {
-        reactive = max(reactive, df_bend_stir(p));
-    }
+    let reactive = max(select(0.0, 0.64, (flags & DF_GBUF_REACTIVE) != 0u), df_bend_stir(p, is_viewmodel));
 
     var c = vec3f(0.0);
     var color_alpha = 0.0;
@@ -5747,7 +5541,7 @@ struct Seen{
     @location(5) @interpolate(flat) dye:vec4f,
     @location(6) @interpolate(flat) data:vec4f,
     @location(7) old:vec4f,
-    @location(8) vertex_mask:f32,
+    @location(8) vertex_mask:OEMaskLane,
     @location(9) flow:vec3f,
     @location(10) tangent:vec4f,
     @location(11) @interpolate(flat) slab:vec4u,
@@ -6147,13 +5941,6 @@ pub const WGSL_FAR_FIELD: str = r#"
 
 
 
-
-struct FarBend {
-    base: vec4f,
-    turn: vec4f,
-    size: vec4f,
-    reach: vec4f,
-}
 struct U {
     clip: mat4x4f,
     previous: mat4x4f,
@@ -6164,8 +5951,6 @@ struct U {
     screen: vec4f,
     origin_cell: vec4i,
     world_phase: vec4f,
-    bend: vec4u,
-    bends: array<FarBend, 128>,
 
     sun_clip: array<mat4x4f, 5>,
     sun_pitch: vec4f,
@@ -6380,80 +6165,7 @@ fn rotate(q: vec4f, v: vec3f) -> vec3f {
     return v + q.w * t + cross(q.xyz, t);
 }
 
-
-
-fn bend_local(d:vec3f,turn:vec4f)->vec3f{
-    let t=-2.*cross(turn.xyz,d);
-    return d+turn.w*t-cross(turn.xyz,t);
-}
-
-fn bend_stir(p:vec3f)->f32{
-    if u.bend.z==0u{return 0.;}
-    let near=p-u.bends[select(64u,0u,u.bend.x>0u)].base.xyz;
-    if dot(near,near)>bitcast<f32>(u.bend.w){return 0.;}
-    var most=0.;
-    let cur=min(u.bend.x,64u);
-    let prev=min(u.bend.y,64u);
-    for(var i=0u;i<cur;i++){
-        let b=u.bends[i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    for(var i=0u;i<prev;i++){
-        let b=u.bends[64u+i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    return most;
-}
-fn bend_up(q:vec4f)->vec3f{
-    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
-}
-
-
-
-
-fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
-    var p=at;
-    var sweep=vec3f(0.);
-    var total=0.;
-    for(var i=0u;i<min(count,64u);i++){
-        let b=u.bends[first+i];
-        let outward=b.reach.z<0.;
-        let d=select(p,at,outward)-b.base.xyz;
-        if dot(d,d)>b.reach.x{continue;}
-        let q=bend_local(d,b.turn);
-        let drop=q.y+max(0.,b.reach.z);
-        if drop<=0.{continue;}
-        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
-        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
-        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
-        let up=bend_up(b.turn);
-        let distance=drop*press;
-        if !outward{p-=up*distance;continue;}
-        let radial=d-up*q.y;
-
-
-        let soft=.32*min(b.size.x,b.size.z);
-        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
-        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
-        let influence=distance*distance;
-        sweep+=(side*curve-up)*(distance*influence);
-        total+=influence;
-    }
-    if total>0.{p+=sweep/total;}
-    return p;
-}
+/*OE_FOLIAGE*/
 
 
 
@@ -6527,9 +6239,9 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
     let swayed = centre.xyz + rotate(q, local);
     var world = swayed;
     var before = swayed;
-    if mode > 1.5 && (u.bend.x | u.bend.y) != 0u {
-        world = foliage_press(swayed, blade_h * blade_h, 0u, u.bend.x);
-        before = foliage_press(swayed, blade_h * blade_h, 64u, u.bend.y);
+    if mode > 1.5 && (f.bend.x | f.bend.y) != 0u {
+        world = foliage_press(swayed, blade_h * blade_h, 0u, f.bend.x);
+        before = foliage_press(swayed, blade_h * blade_h, 64u, f.bend.y);
     }
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
     var v: V;
@@ -7281,6 +6993,135 @@ fn frames_around(d: vec3f) -> Around {
 }
 "#
 
+pub const WGSL_FOLIAGE: str = r#"
+
+
+fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
+    let fam=(refs_z>>8u)&7u;
+    if fam!=0u&&fam!=6u{return vec3f(0.);}
+    let amp_bits=(refs_z>>18u)&127u;
+    let w=max(0.,norm_w);
+    let wind=f.weather.x;
+    if amp_bits==0u||w<=0.||wind==0.{return vec3f(0.);}
+    let a=f32(amp_bits)/127.;
+    let amp=2.*a*a;
+
+
+    let fine=(flags>>8u)&127u;
+    let flut=f32((refs_z>>25u)&15u)*(.5/15.)+f32(fine)*(1./7500.);
+    let freq=.5+f32((refs_z>>29u)&7u)*.5;
+    let abs_w=abs(wind);
+    let w_mag=min(abs_w,3.+.25*max(0.,abs_w-3.));
+    let w_eff=sign(wind)*w_mag;
+    let gust_dir=vec2f(.9325048,.3611576);
+    let cross_dir=vec2f(-.3611576,.9325048);
+
+
+    let site=select(root.xz,rest_p.xz,fine!=0u);
+    let phase=select(vec2f(.27,.19),vec2f(-.49,.37),fine!=0u);
+    let root_phase=dot(site,phase);
+    let front=dot(site,gust_dir)*.09;
+
+    let origin=wind_origin(old);
+    let root_lag=origin_phase_at(origin,vec3f(phase.x,0.,phase.y),10.);
+    let front_lag=origin_phase_at(origin,vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
+    let tau_t=select(f.eye.w,f.view.w,old)*freq;
+    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
+    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase_at(origin,vec3f(0.,.25,0.),1.)));
+    let lean=.35+.65*primary;
+    let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
+    let droop=-.18*length(xz);
+    let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
+    let f_lag=origin_phase_at(origin,vec3f(2.31,1.77,-1.93),10.)+root_lag;
+    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
+    return vec3f(xz.x,droop,xz.y)+flutter;
+}
+/*OE_BEND_RESPONSE*/
+
+fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
+    var p=at;
+    var sweep=vec3f(0.);
+    var total=0.;
+    for(var i=0u;i<min(count,64u);i++){
+        let b=f.bends[first+i];
+        let outward=b.reach.z<0.;
+        let d=select(p,at,outward)-b.base.xyz;
+        if dot(d,d)>b.reach.x{continue;}
+        let q=bend_local(d,b.turn);
+        let drop=q.y+max(0.,b.reach.z);
+        if drop<=0.{continue;}
+        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
+        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
+        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
+        let up=bend_up(b.turn);
+        let distance=drop*press;
+        if !outward{p-=up*distance;continue;}
+        let radial=d-up*q.y;
+
+
+        let soft=.32*min(b.size.x,b.size.z);
+        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
+        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
+        let influence=distance*distance;
+        sweep+=(side*curve-up)*(distance*influence);
+        total+=influence;
+    }
+    if total>0.{p+=sweep/total;}
+    return p;
+}
+fn bend_local(d:vec3f,turn:vec4f)->vec3f{
+    let t=-2.*cross(turn.xyz,d);
+    return d+turn.w*t-cross(turn.xyz,t);
+}
+
+
+fn bend_stir(p:vec3f)->f32{
+    if f.bend.z==0u{return 0.;}
+    let near=p-f.bends[select(64u,0u,f.bend.x>0u)].base.xyz;
+    if dot(near,near)>bitcast<f32>(f.bend.w){return 0.;}
+    let n_now=min(f.bend.x,64u);
+    let n_old=min(f.bend.y,64u);
+    if (n_now|n_old)==0u{return 0.;}
+    var most=0.;
+    for(var i=0u;i<n_now;i++){
+        let b=f.bends[i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
+        let d=p-b.base.xyz;
+        if dot(d,d)>2.*b.reach.x+.2451{continue;}
+        let q=bend_local(d,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    for(var i=0u;i<n_old;i++){
+        let b=f.bends[64u+i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
+        let d=p-b.base.xyz;
+        if dot(d,d)>2.*b.reach.x+.2451{continue;}
+        let q=bend_local(d,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    return most;
+}
+/*OE_BEND_RESPONSE_END*/
+fn bend_up(q:vec4f)->vec3f{
+    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+}
+fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
+    var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,flags,old);
+    let count=select(f.bend.x,f.bend.y,old);
+    if count==0u||norm_w<=0.||(flags&32768u)!=0u{return p;}
+
+    let fam=(refs_z>>8u)&7u;
+    if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
+    if count>=4u&&outside_pressure(p){return p;}
+    let first=select(0u,64u,old);
+    return foliage_press(p,norm_w,first,count);
+}
+"#
+
 pub const WGSL_GAS: str = r#"
 
 
@@ -7777,8 +7618,9 @@ struct Frame {
 
     shadow_book:vec4u,
     air_reach:vec4f,
-}
+}/*OE_FRAME_GEOMETRY*/
 @group(0) @binding(0) var<uniform> f: Frame;
+/*OE_GEOMETRY_ACCESS*/
 
 
 
@@ -7881,7 +7723,17 @@ fn hash1(x:f32) -> f32 {return hash2(vec2f(x,x*.9123));}
 
 
 fn origin_phase(k:vec3f,turns:f32)->f32{
-    let phase=dot(f.origin.xyz,k);
+    return origin_phase_at(f.origin.xyz,k,turns);
+}
+fn wind_origin(old:bool)->vec3f{
+
+
+    let here=vec3f(f.sky_diffuse[0].w,f.sky_diffuse[1].w,f.sky_diffuse[2].w);
+    let before=vec3f(f.sky_diffuse[3].w,f.sky_diffuse[4].w,f.sky_diffuse[5].w);
+    return f.origin.xyz-select(here,before,old);
+}
+fn origin_phase_at(origin:vec3f,k:vec3f,turns:f32)->f32{
+    let phase=dot(origin,k);
     let period=turns*6.28318531;
     return phase-period*round(phase/period);
 }
@@ -10250,6 +10102,11 @@ struct ShadePoint{
 fn model_matrix(obj:Object)->mat4x4f{
     return mat4x4f(obj.right,obj.up,obj.front,obj.center);
 }
+
+
+alias OEMaskLane=/*OE_MASK_LANE*/f32;
+fn oe_mask_lane(alpha:f32,point:vec3f)->OEMaskLane{return /*OE_MASK_PACK*/alpha;}
+fn oe_mask_alpha(value:OEMaskLane)->f32{return value/*OE_MASK_READ*/;}
 struct Varying{
    @invariant @builtin(position) pos:vec4f,
    @location(0) p:vec3f,
@@ -10260,7 +10117,7 @@ struct Varying{
    @location(5) @interpolate(flat) dye:vec4f,
    @location(6) @interpolate(flat) data:vec4f,
    @location(7) old:vec4f,
-   @location(8) vertex_mask:f32,
+   @location(8) vertex_mask:OEMaskLane,
    @location(9) flow:vec3f,
    @location(10) tangent:vec4f,
    @location(11) @interpolate(flat) slab:vec4u,
@@ -10323,7 +10180,7 @@ fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
 
     if v.props.z==1u{o.uv.x*=4.;}
     o.dye=dye;o.data=state;
-    o.vertex_mask=v.norm.w;
+    o.vertex_mask=oe_mask_lane(v.norm.w,vec3f(0.));
     o.slab=vec4u(0u);
     o.blend_v=v.color.r;
     o.custom_mat=vec4u(0u);
@@ -10413,7 +10270,7 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
 
 
-struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32/*OE_COORD_FIELDS*/}
 /*OE_STREAM_FUNCTIONS*/
 
 
@@ -10432,7 +10289,8 @@ fn morph_address(tag:u32,vertex:u32)->u32{
     return first+(model_deltas[table]+rank)*3u;
 }
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
-    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u/*OE_COORD_INIT*/);
+    /*OE_COORD_BEGIN*/
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
     if row==0u {return result;}
@@ -10444,18 +10302,21 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
         let base=head+(i+1u)*4u;
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
-        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let tagged_scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(tagged_scale);
         let weight=bitcast<f32>(model_deltas[base+2u]);
         let prior=bitcast<f32>(model_deltas[base+3u]);
         let xy=unpack2x16snorm(model_deltas[first]);
         let zx=unpack2x16snorm(model_deltas[first+1u]);
         let yz=unpack2x16snorm(model_deltas[first+2u]);
         let delta=vec3f(xy,zx.x)*scale;
+        /*OE_COORD_STEP*/
         result.point+=delta*weight;
         result.previous+=delta*prior;
         result.normal+=vec3f(zx.y,yz)*(weight*2.);
     }
     if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
+    /*OE_COORD_FINISH*/
     return result;
 }
 fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
@@ -10473,7 +10334,7 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
         if weight==0.{continue;}
         let first=morph_address(model_deltas[base],vertex);
         if first==0u {continue;}
-        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let scale=/*OE_COORD_SCALE*/(bitcast<f32>(model_deltas[base+1u]));
         let xy=unpack2x16snorm(model_deltas[first]);
         let zx=unpack2x16snorm(model_deltas[first+1u]);
         let delta=vec3f(xy,zx.x)*scale;
@@ -10596,136 +10457,7 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
     return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
 }
-
-
-
-fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,t:f32)->vec3f{
-    let fam=(refs_z>>8u)&7u;
-    if fam!=0u&&fam!=6u{return vec3f(0.);}
-    let amp_bits=(refs_z>>18u)&127u;
-    let w=max(0.,norm_w);
-    let wind=f.weather.x;
-    if amp_bits==0u||w<=0.||wind==0.{return vec3f(0.);}
-    let a=f32(amp_bits)/127.;
-    let amp=2.*a*a;
-
-
-    let fine=(flags>>8u)&127u;
-    let flut=f32((refs_z>>25u)&15u)*(.5/15.)+f32(fine)*(1./7500.);
-    let freq=.5+f32((refs_z>>29u)&7u)*.5;
-    let abs_w=abs(wind);
-    let w_mag=min(abs_w,3.+.25*max(0.,abs_w-3.));
-    let w_eff=sign(wind)*w_mag;
-    let gust_dir=vec2f(.9325048,.3611576);
-    let cross_dir=vec2f(-.3611576,.9325048);
-
-
-    let site=select(root.xz,rest_p.xz,fine!=0u);
-    let phase=select(vec2f(.27,.19),vec2f(-.49,.37),fine!=0u);
-    let root_phase=dot(site,phase);
-    let front=dot(site,gust_dir)*.09;
-
-    let root_lag=origin_phase(vec3f(phase.x,0.,phase.y),10.);
-    let front_lag=origin_phase(vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
-    let tau_t=t*freq;
-    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
-    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase(vec3f(0.,.25,0.),1.)));
-    let lean=.35+.65*primary;
-    let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
-    let droop=-.18*length(xz);
-    let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
-    let f_lag=origin_phase(vec3f(2.31,1.77,-1.93),10.)+root_lag;
-    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
-    return vec3f(xz.x,droop,xz.y)+flutter;
-}
-
-
-
-
-
-
-
-fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
-    var p=at;
-    var sweep=vec3f(0.);
-    var total=0.;
-    for(var i=0u;i<min(count,64u);i++){
-        let b=f.bends[first+i];
-        let outward=b.reach.z<0.;
-        let d=select(p,at,outward)-b.base.xyz;
-        if dot(d,d)>b.reach.x{continue;}
-        let q=bend_local(d,b.turn);
-        let drop=q.y+max(0.,b.reach.z);
-        if drop<=0.{continue;}
-        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
-        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
-        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
-        let up=bend_up(b.turn);
-        let distance=drop*press;
-        if !outward{p-=up*distance;continue;}
-        let radial=d-up*q.y;
-
-
-        let soft=.32*min(b.size.x,b.size.z);
-        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
-        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
-        let influence=distance*distance;
-        sweep+=(side*curve-up)*(distance*influence);
-        total+=influence;
-    }
-    if total>0.{p+=sweep/total;}
-    return p;
-}
-fn bend_local(d:vec3f,turn:vec4f)->vec3f{
-    let t=-2.*cross(turn.xyz,d);
-    return d+turn.w*t-cross(turn.xyz,t);
-}
-
-
-fn bend_stir(p:vec3f)->f32{
-    if f.bend.z==0u{return 0.;}
-    let near=p-f.bends[select(64u,0u,f.bend.x>0u)].base.xyz;
-    if dot(near,near)>bitcast<f32>(f.bend.w){return 0.;}
-    let n_now=min(f.bend.x,64u);
-    let n_old=min(f.bend.y,64u);
-    if (n_now|n_old)==0u{return 0.;}
-    var most=0.;
-    for(var i=0u;i<n_now;i++){
-        let b=f.bends[i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    for(var i=0u;i<n_old;i++){
-        let b=f.bends[64u+i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    return most;
-}
-fn bend_up(q:vec4f)->vec3f{
-    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
-}
-fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,flags:u32,old:bool)->vec3f{
-    var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,flags,select(f.eye.w,f.view.w,old));
-    let count=select(f.bend.x,f.bend.y,old);
-    if count==0u||norm_w<=0.||(flags&32768u)!=0u{return p;}
-
-    let fam=(refs_z>>8u)&7u;
-    if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
-    if count>=4u&&outside_pressure(p){return p;}
-    let first=select(0u,64u,old);
-    return foliage_press(p,norm_w,first,count);
-}
+/*OE_FOLIAGE*/
 
 
 
@@ -10762,6 +10494,10 @@ fn metal_and_glow(y:f32)->u32{
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
     var shape=morph_vertex(v,instance.refs.w,index);
+
+
+    o.local_p=/*OE_COORD_POSITION*/shape.point;
+    o.local_n=/*OE_COORD_NORMAL*/shape.normal;
     var tangent=v.tangent;
     var disp_base_n=v.norm.xyz;
     /*OE_STREAM_SKIN_VERTEX*/
@@ -10803,8 +10539,6 @@ fn metal_and_glow(y:f32)->u32{
     o.slab=slab;
     o.blend_v=v.color.r;
     o.custom_mat=instance.custom_mat;
-    o.local_p=shape.point;
-    o.local_n=shape.normal;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
@@ -10826,14 +10560,14 @@ fn metal_and_glow(y:f32)->u32{
             o.uv=vec2f(v.pos[(axis+1u)%3u],v.pos[(axis+2u)%3u])*instance.uv_xform.xy+instance.uv_xform.zw;
         }else{o.data.y-=.375;}
     }
-    o.vertex_mask=select(1.,v.color.a,mask);
+    o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
 
     if instance.glow.w<0.{
         let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);
         o.old+=f.previous*vec4f(strand.shift,0.);
-        o.vertex_mask=strand.cover*-instance.glow.w;
+        o.vertex_mask=oe_mask_lane(strand.cover*-instance.glow.w,v.pos);
         o.albedo.a=instance.tint.a;
         o.data.w=v.color.a;
     }
@@ -10866,6 +10600,19 @@ struct DepthPoint{
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
 }
+
+
+struct MaskShape{point:vec3f,local_p:vec3f}
+fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    let shape=morph_vertex(v,refs,index);
+    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
+}
+fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return MaskShape(morph_point(v,refs,index),v.pos);
+}
+fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
+}
 struct ModelShadow {
     @builtin(position) pos:vec4f,
     @location(0) uv:vec2f,
@@ -10873,14 +10620,16 @@ struct ModelShadow {
     @location(2) opacity:vec4f,
     @location(3) @interpolate(flat) custom_mat:vec4u,
     @location(4) p:vec3f,
+    /*OE_MASK_SHADOW_FIELD*/
 }
 
 
-struct CasterPoint{projected:vec4f,swayed:vec3f}
+struct CasterPoint{projected:vec4f,swayed:vec3f,local_p:vec3f}
 fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     let m=deform(v,instance,false);
-    var point=morph_point(v,instance.refs.w,index);
+    let shape=mask_shape(v,instance.refs.w,index);
+    var point=shape.point;
     var disp_base_n=v.norm.xyz;
     /*OE_STREAM_SKIN_POINT*/
     var disp_n:vec3f;
@@ -10891,7 +10640,7 @@ fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,sl
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
-    return CasterPoint(projected,swayed);
+    return CasterPoint(projected,swayed,shape.local_p);
 }
 fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
     let slab=slab_for(instance.refs.w);
@@ -10919,7 +10668,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let separate=mask||solid;
     return ModelShadow(clip.projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
         vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
-        instance.custom_mat,clip.swayed);
+        instance.custom_mat,clip.swayed/*OE_MASK_SHADOW_POINT*/);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
@@ -11661,7 +11410,7 @@ fn coverage_test(v:Varying){
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
    if kind>=64u{
-       let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
+       let coverage=model_alpha(kind,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
        if v.dye.w<0.{
 
            if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
@@ -11676,7 +11425,7 @@ fn coverage_test(v:Varying){
        if (u32(config.z)&1u)!=0u{
            let lod=max(config.y,log2(max(.001,span*config.w))-.36);
            let alpha=surface_color(slot,v.uv,lod).a;
-           let coverage=card_alpha(alpha,v.uv,vec2f(v.vertex_mask,v.albedo.a));
+           let coverage=card_alpha(alpha,v.uv,vec2f(oe_mask_alpha(v.vertex_mask),v.albedo.a));
            if coverage<threshold(slot,span){discard;}
        }
    }
@@ -13593,7 +13342,7 @@ struct VisPixel{
    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
    v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
    v.old=vec4f(0.,0.,0.,1.);
-   v.vertex_mask=1.;
+   v.vertex_mask=oe_mask_lane(1.,vec3f(0.));
    v.flow=vec3f(0.);
    v.tangent=tangent;
    v.slab=vec4u(0u);
@@ -13905,7 +13654,8 @@ fn see_through(v:Varying,any_kind:bool)->Veiled{
        thin=all(abs(other)<vec2f(1.));
        if thin&&far_side{discard;}
    }
-   let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+   let coverage=model_alpha(v.props.z,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
+   /*OE_CUSTOM_BLEND_MASK*/
    /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    /*OE_CUSTOM_MATERIAL_UNLIT*/
    let lit=oe_has(oe_lit);
@@ -14533,7 +14283,7 @@ fn note_seen_plain(object:u32,k:vec3u,at:vec2f,ndc:vec2f,hx:vec2f,hy:vec2f)->See
         w.uv=uvs[i]*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
         w.blend_v=color.r;
         w.albedo=instance.tint*vec4f(rgb(color.rgb),select(color.a,1.,mask));
-        w.vertex_mask=select(1.,color.a,mask);
+        w.vertex_mask=oe_mask_lane(select(1.,color.a,mask),place[i]);
         note_add(&v,w,s[i]);
         note_add(&vx,w,sx[i]);
         note_add(&vy,w,sy[i]);
@@ -16459,6 +16209,7 @@ fn world_box(node:PatchNode, place:Placement)->Box{
   let pad=select(.001,.08+.27*abs(f.weather.x),(place.control.y&2u)!=0u);
   return Box(center,extent+vec3f(pad));
 }
+/*OE_BEND_BOUNDS*/
 
 
 
@@ -16491,6 +16242,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
   }
   return Box(.5*(low+high),.5*(high-low)+vec3f(sweep));
 }
+/*OE_BEND_BOUNDS_END*/
 fn intersects(box:Box)->bool{
 
   let axes=transpose(f.clip);
@@ -21943,29 +21695,7 @@ fn is_top_left(a: vec2f, b: vec2f) -> bool {
 
 
 
-fn sw_bend_local(d: vec3f, turn: vec4f) -> vec3f {
-    let t = -2. * cross(turn.xyz, d);
-    return d + turn.w * t - cross(turn.xyz, t);
-}
-
-fn sw_bend_up(q: vec4f) -> vec3f {
-    return vec3f(
-        2. * (q.x * q.y - q.w * q.z),
-        1. - 2. * (q.x * q.x + q.z * q.z),
-        2. * (q.y * q.z + q.w * q.x),
-    );
-}
-
-fn sw_foliage_press(p: vec3f, weight: f32, b: FoliageBend) -> vec3f {
-    let d = p - b.base.xyz;
-    if dot(d, d) > b.reach.x { return p; }
-    let q = sw_bend_local(d, b.turn);
-    let drop = q.y + b.reach.z;
-    if drop <= 0. { return p; }
-    let gap = length(max(vec3f(abs(q.x) - b.size.x, q.y - b.size.y, abs(q.z) - b.size.z), vec3f(0.)));
-    let press = b.base.w * (1. - smoothstep(0., b.size.w, gap)) * min(1., weight * b.reach.y);
-    return p - sw_bend_up(b.turn) * (drop * press);
-}
+/*OE_FOLIAGE*/
 
 fn sw_has_instance_wind(refs_z: u32) -> bool {
     let fam = (refs_z >> 8u) & 7u;
@@ -21975,41 +21705,20 @@ fn sw_has_instance_wind(refs_z: u32) -> bool {
 
 
 
-fn sw_eval_wind_core(
+fn sw_override_wind(
     rest_p: vec3f,
     root: vec3f,
     norm_w: f32,
-    refs_z: u32,
-    t: f32,
-    amp_override: f32,
-    phase_override: f32,
-    freq_override: f32,
-    use_override: bool,
+    old: bool,
+    amp: f32,
+    phase: f32,
+    freq: f32,
 ) -> vec3f {
     let w = max(0., norm_w);
     if w <= 0. { return vec3f(0.); }
-    var amp = 0.;
-    var flut = 0.;
-    var freq = 1.;
-    var wind = f.weather.x;
-    var tau_t = t;
-    if use_override && (amp_override > 0.) {
-        amp = amp_override;
-        flut = amp_override * 0.25;
-        freq = max(freq_override, 0.25);
-        wind = select(wind, 1.0, wind == 0.);
-        tau_t = (t * freq) + phase_override;
-    } else {
-        let fam = (refs_z >> 8u) & 7u;
-        if (fam != 0u) && (fam != 6u) { return vec3f(0.); }
-        let amp_bits = (refs_z >> 18u) & 127u;
-        if (amp_bits == 0u) || (wind == 0.) { return vec3f(0.); }
-        let a = f32(amp_bits) / 127.;
-        amp = 2. * a * a;
-        flut = f32((refs_z >> 25u) & 15u) * (0.5 / 15.);
-        freq = 0.5 + f32((refs_z >> 29u) & 7u) * 0.5;
-        tau_t = t * freq;
-    }
+    let flut = amp * 0.25;
+    let wind = select(f.weather.x, 1.0, f.weather.x == 0.);
+    let tau_t = select(f.eye.w, f.view.w, old) * max(freq, 0.25) + phase;
     let abs_w = abs(wind);
     let w_mag = min(abs_w, 3. + 0.25 * max(0., abs_w - 3.));
     let w_eff = sign(wind) * w_mag;
@@ -22017,16 +21726,17 @@ fn sw_eval_wind_core(
     let cross_dir = vec2f(-0.3611576, 0.9325048);
     let root_phase = root.x * 0.27 + root.z * 0.19;
     let front = dot(root.xz, gust_dir) * 0.09;
-    let root_lag = origin_phase(vec3f(0.27, 0., 0.19), 10.);
-    let front_lag = origin_phase(vec3f(gust_dir.x, 0., gust_dir.y) * 0.09, 10.);
+    let origin = wind_origin(old);
+    let root_lag = origin_phase_at(origin, vec3f(0.27, 0., 0.19), 10.);
+    let front_lag = origin_phase_at(origin, vec3f(gust_dir.x, 0., gust_dir.y) * 0.09, 10.);
     let primary = sin(tau_t * 1.45 - front + root_phase - (root_lag - front_lag))
         + 0.42 * sin(tau_t * 2.73 - front * 1.6 + root_phase * 1.7 - (root_lag * 1.7 - front_lag * 1.6));
-    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase(vec3f(0., 0.25, 0.), 1.)));
+    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase_at(origin, vec3f(0., 0.25, 0.), 1.)));
     let lean = 0.35 + 0.65 * primary;
     let xz = (gust_dir * lean + cross_dir * lateral) * (amp * w * w_eff);
     let droop = -0.18 * length(xz);
     let f_phase = rest_p.x * 2.31 + rest_p.y * 1.77 - rest_p.z * 1.93 + root_phase;
-    let f_lag = origin_phase(vec3f(2.31, 1.77, -1.93), 10.) + root_lag;
+    let f_lag = origin_phase_at(origin, vec3f(2.31, 1.77, -1.93), 10.) + root_lag;
     let flutter = vec3f(
         sin(tau_t * 4.6 + f_phase - f_lag),
         0.55 * cos(tau_t * 5.3 + f_phase * 1.3 - f_lag * 1.3),
@@ -22040,22 +21750,20 @@ fn sw_apply_foliage(
     root: vec3f,
     norm_w: f32,
     refs_z: u32,
+    flags: u32,
     old: bool,
     amp_override: f32,
     phase_override: f32,
     freq_override: f32,
     use_override: bool,
 ) -> vec3f {
-    let t = select(f.eye.w, f.view.w, old);
-    var p = rest_p + sw_eval_wind_core(rest_p, root, norm_w, refs_z, t, amp_override, phase_override, freq_override, use_override);
+    let custom = use_override && (amp_override > 0.);
+    if !custom { return model_foliage(rest_p, root, norm_w, refs_z, flags, old); }
+    let p = rest_p + sw_override_wind(rest_p, root, norm_w, old, amp_override, phase_override, freq_override);
     let count = select(f.bend.x, f.bend.y, old);
-    if (count == 0u) || (norm_w <= 0.) { return p; }
-    if (!use_override) && (!sw_has_instance_wind(refs_z)) { return p; }
-    let first = select(0u, 64u, old);
-    for (var i = 0u; i < min(count, 64u); i++) {
-        p = sw_foliage_press(p, norm_w, f.bends[first + i]);
-    }
-    return p;
+    if (count == 0u) || (norm_w <= 0.) || ((flags & 32768u) != 0u) { return p; }
+    if count >= 4u && outside_pressure(p) { return p; }
+    return foliage_press(p, norm_w, select(0u, 64u, old), count);
 }
 
 
@@ -22291,7 +21999,7 @@ fn sw_xform_basic(corner_id: u32, joint_base: u32, has_wind: bool, has_cutout: b
     let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
     var wp = (m * vec4f(v.pos, 1.)).xyz;
     if has_wind {
-        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, false, 0., 0., 1., false);
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, 0., 0., 1., false);
     }
     o.clip = f.clip * vec4f(wp, 1.);
     return o;
@@ -22329,7 +22037,7 @@ fn sw_xform_displaced(corner_id: u32, joint_base: u32, has_wind: bool, has_cutou
         let w_amp = select(0., sw_cfg.wind_ctrl.x, use_ovr);
         let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
         let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
-        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
     }
     o.clip = f.clip * vec4f(wp, 1.);
     return o;
@@ -23822,7 +23530,7 @@ fn setup_voxel_cell(
         let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
         let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
         let bend_w = (f32(iy) + 0.5) * 0.25;
-        world_c = sw_apply_foliage(world_c, wg_base_m[3].xyz, bend_w, wg_inst.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
+        world_c = sw_apply_foliage(world_c, wg_base_m[3].xyz, bend_w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
         clip_c = f.clip * vec4f(world_c, 1.);
     }
 
@@ -24072,7 +23780,7 @@ fn vis_unpack_voxels(@builtin(global_invocation_id) id: vec3u) {
     let bend_w = (f32(iy) + 0.5) * 0.25;
     var old_p = (old_m * vec4f(local_c, 1.)).xyz;
     if use_ovr || (sw_has_instance_wind(instance.refs.z) && ((f.weather.x != 0.) || (f.bend.y != 0u))) {
-        old_p = sw_apply_foliage(old_p, old_m[3].xyz, bend_w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
+        old_p = sw_apply_foliage(old_p, old_m[3].xyz, bend_w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
     }
     let old_clip = f.previous * vec4f(old_p, 1.);
     let dim = vec2f(dim_u);
@@ -24274,12 +23982,12 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     if sw_has_instance_wind(instance.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u) || (f.bend.y != 0u)) {
         let root = vec3f(instance.mx.w, instance.my.w, instance.mz.w);
         let old_root = vec3f(instance.lx.w, instance.ly.w, instance.lz.w);
-        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, true, 0., 0., 1., false);
-        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, true, 0., 0., 1., false);
-        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, true, 0., 0., 1., false);
+        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
+        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
+        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
     }
     finish_unpack_tri_pixel(id, dim_u, z_bits, cluster, instance, v0, v1, v2, m0, m1, m2, n0, n1, n2, uv0, uv1, uv2, wp0, wp1, wp2, op0, op1, op2);
 }
@@ -24350,12 +24058,12 @@ fn vis_unpack_displaced(@builtin(global_invocation_id) id: vec3u) {
         let w_fq = select(1., cfg.wind_ctrl.z, use_ovr);
         let root = vec3f(instance.mx.w, instance.my.w, instance.mz.w);
         let old_root = vec3f(instance.lx.w, instance.ly.w, instance.lz.w);
-        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
-        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
-        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
+        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
+        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
+        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
     }
     finish_unpack_tri_pixel(id, dim_u, z_bits, cluster, instance, v0, v1, v2, m0, m1, m2, n0, n1, n2, uv0, uv1, uv2, wp0, wp1, wp2, op0, op1, op2);
 }
@@ -25010,7 +24718,7 @@ fn oe_cascade_visibility(p:vec3f,n:vec3f,sun:vec3f,wide:bool,
 "#
 
 /// Every shader above with its file.
-pub const WGSL_FILES: [(str, str); 55] = [
+pub const WGSL_FILES: [(str, str); 56] = [
     ("packages/render/shaders/air.wgsl", WGSL_AIR),
     ("packages/render/shaders/area.wgsl", WGSL_AREA),
     ("packages/render/shaders/baked.wgsl", WGSL_BAKED),
@@ -25035,6 +24743,7 @@ pub const WGSL_FILES: [(str, str); 55] = [
     ("packages/render/shaders/far_proxy_shadow.wgsl", WGSL_FAR_PROXY_SHADOW),
     ("packages/render/shaders/far_stands.wgsl", WGSL_FAR_STANDS),
     ("packages/render/shaders/far_views.wgsl", WGSL_FAR_VIEWS),
+    ("packages/render/shaders/foliage.wgsl", WGSL_FOLIAGE),
     ("packages/render/shaders/gas.wgsl", WGSL_GAS),
     ("packages/render/shaders/global.wgsl", WGSL_GLOBAL),
     ("packages/render/shaders/glossy.wgsl", WGSL_GLOSSY),

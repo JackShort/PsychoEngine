@@ -4,9 +4,10 @@ namespace pe_render
 
 @budget(max_heap_allocs: 0)
 priv fn plant_sample(v: world.PlantVolume, e: world.PlantPress, before: world.PlantPose, key: u64, alpha: f32) -> BendSample {
+    let size = e.pose.sample_size(before, v.size, alpha)
     let row = GameBend {
         at: e.pose.at, turn: e.pose.turn, last_at: before.at, last_turn: before.turn
-        size: v.size, edge: v.edge, flex: v.flex, strength: v.strength
+        size, edge: v.edge, flex: v.flex, strength: v.strength
         level: e.level, last_level: e.previous
     }
     let sample = row.sample(alpha)
@@ -21,18 +22,39 @@ priv fn plant_sample(v: world.PlantVolume, e: world.PlantPress, before: world.Pl
 }
 
 pub fn PictureAir.sample_plants(mut air: PictureAir, a: world.Arcade, alpha: f32) {
+    // Independent of contact. A garden can sway without any bend volumes.
+    air.plant_origin = a.runtime.effect_origin
     air.bends.clear()
+    if a.plant_bends.len() == 0u64 { return }
     for i in 0u64..a.plant_bends.len() {
         let t: view world.PlantTrack = a.plant_bends.at(i)
         if t.press.level > 0.0f32 || t.press.previous > 0.0f32 {
-            air.bends.push(plant_sample(t.volume, t.press, t.before, t.key, alpha))
+            let head = plant_sample(t.volume, t.press, t.before, t.key, alpha)
+            head.track = t.key
+            air.bends.push(head)
         }
-        for k in 0u64..3u64 {
+        for k in 0u64..t.trail.len() {
             let e = t.trail[k]
             if e.level > 0.0f32 || e.previous > 0.0f32 {
-                air.bends.push(plant_sample(t.volume, e, e.pose, t.key + (k + 1u64) * 2u64, alpha))
+                let release = plant_sample(t.volume, e, e.pose, t.key + (k + 1u64) * 2u64, alpha)
+                release.track = t.key
+                air.bends.push(release)
             }
         }
+    }
+}
+
+/// Carry the same two opening-frame offsets as the current and previous
+/// object matrices. Streamed cells already rebase the old matrix and use
+/// Frame.origin. A manual move preserves the old matrix in its own space.
+/// The six W lanes of the RGB irradiance bands are std140 padding. Write
+/// after the sky, before either kind of shadow map copies the frame.
+@budget(max_heap_allocs: 0)
+fn FrameBlock.plant_origins(mut f: FrameBlock, now: [f32; 3], last: FrameBlock, fresh: bool) {
+    for i in 0u64..3u64 {
+        let at = OFF_FRAME_SKY_DIFFUSE + 16u64 * i + 12u64
+        f.float(at, now[i])
+        f.float(at + 48u64, if fresh { now[i] } else { last.read_float(at) })
     }
 }
 

@@ -53,7 +53,7 @@ fn pt_write(o:Varying,tri:u32,corner:u32,skin:bool){
     pt_out[a+2u]=bitcast<u32>(o.uv.y);
     pt_out[a+3u]=pack2x16float(o.albedo.xy);
     pt_out[a+4u]=pack2x16float(o.albedo.zw);
-    pt_out[a+5u]=pack2x16float(vec2f(o.vertex_mask,o.blend_v));
+    pt_out[a+5u]=pack2x16float(vec2f(oe_mask_alpha(o.vertex_mask),o.blend_v));
     let tangent=o.tangent.xyz;
     pt_out[a+6u]=pt_oct15(tangent,select(0.,sign(o.tangent.w),abs(o.tangent.w)>.5));
     if skin{
@@ -174,7 +174,7 @@ fn capture_ground(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         o.p=pt_field_vector(a);
         o.n=n.xyz;
         o.albedo=vec4f(pt_field_color(color.rgb),1.);
-        o.vertex_mask=n.w; // how far the ground bulges
+        o.vertex_mask=oe_mask_lane(n.w,vec3f(0.)); // how far the ground bulges
         // Metres below the edge that a skirt hangs from: grid() in far_field.rs
         // tells the foot of one by its alpha.
         o.blend_v=(1.-color.a)*(3.*255./55.);
@@ -230,7 +230,7 @@ fn capture_copies(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         if plant{o.p=foliage_press(o.p,tip*tip,0u,f.bend.x);}
         o.n=pt_field_turn(copy[1],normalize(pt_field_vector(a+3u)/max(half.xyz,vec3f(.001))));
         o.albedo=vec4f(color,abs(finish.w));
-        o.vertex_mask=tip;
+        o.vertex_mask=oe_mask_lane(tip,vec3f(0.));
         o.blend_v=max(finish.z,0.); // how strongly it glows
         pt_write(o,tri,k,false);
     }

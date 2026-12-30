@@ -142,8 +142,8 @@ pub fn ScenePack.prepare_model_cast(mut pack: ScenePack, binding: u64) {
 priv fn cast_scene(
     mut k: pe_render.Keeper, project: world.Project, c: art.Catalogue, mut s: art.VisualStream,
     ground: art.Geometry, book: pe_render.MaterialBook, traces: bool, mut motion: StageMotion,
-    binding: u64, move prepared: Vec<PreparedCast>, textures: pe_render.Textures,
-    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+    binding: u64, move prepared: Vec<PreparedCast>, textures: pe_render.Textures, skin_streams: bool,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> pe_render.VertexSetup,
 ) -> Result<Troupe, str> fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let tracks = s.take_tracks()
     let measured = if traces && !prepared.is_empty() && prepared[0u64].binding==binding {
@@ -159,14 +159,16 @@ priv fn cast_scene(
     let deltas = s.deltas.len()
     for m in models { for p in m.model.pieces { if p.detail_morph is .Some(d) { deltas += d.count() } } }
     let budget = pe_render.deformation_budget(cast, poses, deltas, binding)
-    let external_bindings = on_discover(project, cast, c, s, budget)
-    motion.discover_with(project, cast, c, s, budget, move external_bindings)
+    let setup = on_discover(project, cast, c, s, budget)
+    let pe_render.VertexSetup { bindings, charts, terms } = move setup
+    motion.discover_with(project, cast, c, s, budget, move bindings, skin_streams)
     cast.require_motion(mut draws, motion.bindings)
     s.pack()
     let pieces = 0u64
     for a in cast.actors { for p in a.parts { pieces += p.paints.len() } }
     let programs = cast.opening_programs(project.scene.entities.view_of())
-    let (living, actors) = pe_render.LivingModels.of(mut k, move cast, move models, move poses, move shapes, move tracks, s.deltas, deltas,motion.bindings,binding)?
+    let (living, actors) = pe_render.LivingModels.of(mut k, move cast, move models, move poses, move shapes, move tracks, s.deltas, deltas,motion.bindings,binding,motion.dq_skin_count())?
+    if !charts.is_empty() && living.fit_charts(charts.view_of()) { k.vertex_terms = move terms }
     living.light.trace(move found)
     .Ok(Troupe { living: move living, lists: pe_render.InstanceLists.new(move draws, move actors), traced: move traced, pieces, programs })
 }
@@ -224,6 +226,20 @@ pub fn RunningScene.open_with_library(
 pub fn RunningScene.open_with_library_surfaces(
     mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
     on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+) -> Result<std.Box<RunningScene>, str> {
+    RunningScene.open_with_vertex_setup(
+        mut k, move pack, a, move options, library,
+        { p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, s: art.VisualStream, budget: u64 =>
+            pe_render.VertexSetup { bindings: on_discover(p, cast, cat, s, budget) }
+        },
+    )
+}
+
+/// Supply optional material coordinates alongside the host's vertex bindings.
+/// Resolve both before packing geometry or compiling any warmed pass.
+pub fn RunningScene.open_with_vertex_setup(
+    mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> pe_render.VertexSetup,
 ) -> Result<std.Box<RunningScene>, str> {
     open_scene(mut k, move pack, a, move options, library, on_discover) catch {
         pe_render.KeepError.Full { label, wanted, left } => .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
@@ -324,7 +340,7 @@ priv fn visual_first_asset(v: world.VisualSpec) -> Option<str> {
 
 priv fn open_scene(
     mut k: pe_render.Keeper, move pack: ScenePack, a: world.Arcade, move options: SceneOptions, library: world.MaterialLibrary,
-    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> Vec<pe_render.VertexMotion>,
+    on_discover: |world.Project, pe_render.SceneCast, art.Catalogue, art.VisualStream, u64| -> pe_render.VertexSetup,
 ) -> Result<std.Box<RunningScene>, str> fails {
     pe_render.CutRefused, pe_render.PagesRefused, world.MaterialError, pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError
 } {
@@ -418,6 +434,7 @@ priv fn open_scene(
     }
     let offsets = pe_render.insert_scenery_pages(mut picture.scenery, scenery_pages.view_of(), options.binding)?
     let motion = StageMotion {}
+    k.vertex_terms = []
     // Link before warming scene surfaces or compiling the game's masters.
     let graph: Option<world.ScreenGraph> = match project.game.gpu {
         .Some(g) => .Some(g.clone_graph())
@@ -430,7 +447,7 @@ priv fn open_scene(
         table.teach(library, mut looks, layer_of)
         if streamed { prepared_cast.clear() }
         let made = cast_scene(mut k, project, catalogue, mut visuals, picture.scenery, looks, traces,
-            mut motion, options.binding, move prepared_cast, picture.textures, on_discover)?
+            mut motion, options.binding, move prepared_cast, picture.textures, options.discover_skin_streams, on_discover)?
         how.presentation_sim = motion.active()
         let Troupe { living, lists, traced: over, pieces, programs } = match move made { .Ok(t) => move t, .Err(why) => return .Err(why) }
         let groups = [g.copied() for g in catalogue.groups]
@@ -440,6 +457,9 @@ priv fn open_scene(
         let geometry = project.budgets().geometry
         let pages = pe_render.ScenePages.new(mut k, move catalogue, prefix.clone(), mut visuals, mut cuts, pe_render.ModelPagesSetup {
             native, budget: options.pages ?? options.tier.geometry_budget(), vertices: geometry.vertices, indices: geometry.indices, binding: options.binding
+            // #if pe-mesh-patches
+            patch_bytes: if options.mesh_patches { [geometry.patch_mib * 1048576u64; 2] } else { [0u64; 2] }
+            // #endif pe-mesh-patches
             // The desktop stage uploads the complete trace into this same
             // command stream immediately after the model foundation.
             keep: options.retain_arm, later: pe_render.gas_upload(picture.scenery.gas) +

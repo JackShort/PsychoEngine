@@ -1083,20 +1083,23 @@ pub fn web_cinema_rig_camera(plugins: view WebPluginSet) -> Option<([f32; 3], [f
 }
 
 // #if pe-animation
+// #if pe-deformer
 /// Extracts live `pe_animation` Dual-Quaternion skinning palettes (`dq_palettes`) from `WebPluginSet`
 /// into `Vec<pe_stage.StageDqPalette>` so `StageMotion.deform` uploads DQ skinning offsets on WebGPU.
-priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.StageDqPalette> {
+priv fn web_extract_dq_palettes(plugins: view WebPluginSet, selected: [pe_stage.StageDeformerOptIn]) -> Vec<pe_stage.StageDqPalette> {
     let out = Vec.new<pe_stage.StageDqPalette>()
     let _ = plugins
-    // #if pe-animation
     if plugins.slots.is_empty() { return out }
     let .Some(anim_cow) = plugins.slots[0u64].animation else { return out }
     let sim: view pe_animation.SimState = anim_cow.view()
     let dq_map: view pe_codec.SortedMap<std.Cow<pe_animation.ActorDqPalette>> = sim.anim.dq_palettes
-    let n = dq_map.len()
-    for i in 0u64..n {
-        let .Some(key) = dq_map.key_at(i) else { continue }
-        let .Some(val_cow) = dq_map.val_at_view(i) else { continue }
+    if dq_map.is_empty() { return out }
+    // Discovery visits each actor's parts consecutively. Ignore palettes
+    // of actors which have not selected the replacement stream.
+    for i in 0u64..selected.len() {
+        if i != 0u64 && selected[i].actor == selected[i - 1u64].actor { continue }
+        let key: view str = selected[i].entity_id
+        let .Some(val_cow) = dq_map.get_view(key) else { continue }
         let pal: view pe_animation.ActorDqPalette = val_cow.view()
         if pal.dq_blend <= 0.0f32 || pal.current.is_empty() { continue }
         let packed = Vec.with_capacity<[f32; 8]>(pal.current.len())
@@ -1113,9 +1116,10 @@ priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.Stag
             dual_quats: move packed
         })
     }
-    // #endif pe-animation
+
     out
 }
+// #endif pe-deformer
 // #endif pe-animation
 
 /// Forwards live `pe_animation` MetaHuman RigLogic facial states (`effects.facial` -> generic
@@ -1598,7 +1602,17 @@ priv fn open_running_scene_boxed(
         opts.shared_forward = pe_stage.shared_level_lamps(authored)
     }
     let open_env = pack_box.view_of()[0u64].project.game.environment.clone_env()
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack_box.view_of()[0u64].project)
+    // #endif pe-vegetation
     let shore = WebPluginSet.static_water(pack_box.view_of()[0u64].project)
+    opts.discover_skin_streams = false
+    // #if pe-deformer
+    opts.discover_skin_streams = pack_box.view_of()[0u64].project.plugin_enabled("deformer")
+    // #endif pe-deformer
+    // #if pe-sdf
+    opts.mesh_patches = pack_box.view_of()[0u64].project.plugin_enabled("sdf")
+    // #endif pe-sdf
     let packs = pack_box.view_of_mut()
     packs[0u64].terrain_in_water(compact, move shore)
     // #if pe-cloth
@@ -1608,16 +1622,18 @@ priv fn open_running_scene_boxed(
     let sb_bridge = pe_deformer.SoftBodyBridge.new()
     let ml_bridge = pe_deformer.MlDeformerBridge.new()
     // #endif pe-deformer
-    let built = pe_stage.RunningScene.open_with_library_surfaces(
+    let built = pe_stage.RunningScene.open_with_vertex_setup(
         mut keeper, pack_box.take(), game.run.state.play, move opts, game.material_library,
         { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
-            let out = Vec.new<pe_render.VertexMotion>()
+            let out = pe_render.VertexSetup {}
             // #if pe-cloth
-            out = cloth_host.discover_into(proj, cast, cat, stream, budget)
+            out = cloth_host.discover_setup(proj, cast, cat, stream, budget)
             // #endif pe-cloth
             // #if pe-deformer
-            let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
-            let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
+            if proj.plugin_enabled("deformer") {
+                let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+                let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out.bindings)
+            }
             // #endif pe-deformer
             let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
             move out
@@ -2768,13 +2784,20 @@ fn WebScenePainter.prepare_picture(
     sp.prepare_streamed_cells(game, eye_ovr ?? base_eye, alpha)?
     {
         let stage = sp.running.view_of_mut()
+        // #if pe-sdf
+        sp.effects.sculpts.present(mut stage[0u64].painter, mut sp.keeper, game.run.state.play.poses)?
+        // #endif pe-sdf
         let jump = game.run.state.play.poses.reordered() || stage[0u64].missed_camera_cut(game.run.state.play)
         stage[0u64].painter.sample_pieces(game.run.plugins, alpha, jump)
         // #if pe-animation
-        let dqs = web_extract_dq_palettes(game.run.plugins)
-        if !dqs.is_empty() { stage[0u64].set_dq_palettes(move dqs) }
-        // #endif pe-animation
+        // #if pe-deformer
+        if !stage[0u64].motion.deformer_opt_ins.is_empty() {
+            let dqs = web_extract_dq_palettes(game.run.plugins, stage[0u64].deformer_opt_ins())
+            stage[0u64].set_dq_palettes(move dqs)
+        }
+        // #endif pe-deformer
         web_forward_ue6_character_state(game.run.plugins, mut sp.effects, mut stage[0u64])
+        // #endif pe-animation
     }
 
     // 2. Step `ModelPages.fit` / `before_cut` before `Painter` draws (for clustered residency & budget changes)
@@ -3071,9 +3094,13 @@ priv fn running_draw_custom_cam(
 ) -> Result<(), str> {
     apply_live_lens(mut effects, mut rs, arcade, weather, eye, target, fov, roll_rad, seconds)?
     // #if pe-deformer
-    effects.prepare_deformers(mut keeper, mut rs)?
+    let _ = prepare_deformers(mut effects.deformer, mut effects.surface.ml_deformer, mut keeper, mut rs, is_cut)?
     let def_host = std.mem.replace(mut effects.deformer, pe_deformer.DeformerHost.new())
-    defer { effects.deformer = move def_host }
+    let dispatched = def_host.dispatch_count
+    defer {
+        if !def_host.is_dormant() { rs.note_dq_deform_updates(def_host.dispatch_count - dispatched) }
+        effects.deformer = move def_host
+    }
     // #endif pe-deformer
     let surf = std.mem.replace(mut effects.surface, WebStageSurface {})
     defer { effects.surface = move surf }
@@ -3249,6 +3276,14 @@ pub fn WebScenePainter.replace_scene(
         }
     }
 
+    // The installed vertex layout belongs to the active painter.
+    // Keep its terms available for rollback just like the resource group.
+    let old_terms = std.mem.take(mut sp.keeper.vertex_terms)
+    defer { if !accepted { std.mem.swap(mut old_terms, mut sp.keeper.vertex_terms) } }
+    // #if pe-vegetation
+    let old_bends = std.mem.take(mut sp.keeper.bend_program)
+    defer { if !accepted { std.mem.swap(mut old_bends, mut sp.keeper.bend_program) } }
+    // #endif pe-vegetation
     // Extension bindings also refer to scene views. Leave the old set live
     // until the complete replacement, including its extensions, succeeds.
     let effects = WebEffects {}
@@ -3299,6 +3334,8 @@ pub fn WebScenePainter.replace_scene(
         sp.keeper.let_go([pending.pipeline.lease])
         sp.later = .None
     }
+    // The new effects own fresh deformation banks and surface bindings.
+    // The old GPU resources retire with their allocation group below.
     sp.running = move next_running
     sp.labels = move labels
     sp.material_layers = move material_layers

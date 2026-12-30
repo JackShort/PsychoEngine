@@ -1,0 +1,378 @@
+/// Incremental surface nets. Every lattice edge belongs to exactly one
+/// brick. An owner needs its own nodes and a single layer on all sides.
+/// Shared cells see the same twelve edges in the same global order, so
+/// independent meshes agree without a mutable inter-brick vertex cache.
+namespace pe_sdf
+
+@derive(Copy)
+struct SculptCrossing {
+    p: pe_math.Vec3
+    n: pe_math.Vec3
+    cut: u32
+    open: bool
+}
+
+@derive(Copy)
+struct SculptCell {
+    address: u32
+    index: u32 = SCULPT_NONE
+    cut: u32 = SCULPT_NONE
+    count: u32 = 0u32
+    position: pe_math.Vec3 = pe_math.Vec3.zero()
+    normal: pe_math.Vec3 = pe_math.Vec3.zero()
+    fallback: pe_math.Vec3 = pe_math.Vec3.zero()
+    rim: pe_math.Vec3 = pe_math.Vec3.zero()
+    plane: pe_math.Vec3 = pe_math.Vec3.zero()
+}
+
+@derive(Copy)
+struct SculptQuad {
+    cells: [u32; 4]
+    inward: pe_math.Vec3
+}
+
+struct SculptWork {
+    nodes: Vec<SculptNode> = []
+    map: Vec<u32> = []
+    cells: Vec<SculptCell> = []
+    quads: Vec<SculptQuad> = []
+    vertices: Vec<SculptVertex> = []
+    indices: Vec<u32> = []
+    low: pe_math.Vec3 = pe_math.Vec3.zero()
+    high: pe_math.Vec3 = pe_math.Vec3.zero()
+}
+
+priv fn SculptWork.reset(mut w: SculptWork) {
+    w.vertices.clear()
+    w.indices.clear()
+    w.quads.clear()
+    for i in 0u64..w.cells.len() { w.map[w.cells[i].address.to_u64()] = SCULPT_NONE }
+    w.cells.clear()
+}
+
+priv fn sculpt_active(f: view SculptField, slot: u64) -> bool {
+    let inside = f.bricks[slot].inside
+    if inside > 0u32 && inside < 512u32 { return true }
+    // A homogeneous brick still owns the positive faces at its far side.
+    for axis in 0u64..3u64 {
+        let next = f.bricks[slot].coord
+        next[axis] += 1i32
+        let id = sculpt_slot(f, next)
+        let count = if id == SCULPT_NONE { 0u32 } else { f.bricks[id.to_u64()].inside }
+        if count != inside { return true }
+    }
+    false
+}
+
+/// Gather 10 cubed values with 27 directory probes. No hash lookup occurs
+/// in the edge walks. Indices 1 through 8 belong to this brick.
+priv fn sculpt_gather(f: view SculptField, c: [i32; 3], mut w: SculptWork) {
+    let blank = SculptNode { d: 3.0f32 * f.step }
+    if w.nodes.is_empty() {
+        w.nodes = Vec.filled<SculptNode>(1000u64, blank)
+        w.map = Vec.filled<u32>(1331u64, SCULPT_NONE)
+    }
+    let range = [0u64, 1u64, 9u64, 10u64]
+    for dz in 0u64..3u64 {
+        for dy in 0u64..3u64 {
+            for dx in 0u64..3u64 {
+                let at = [c[0u64] + dx.to_i32() - 1i32, c[1u64] + dy.to_i32() - 1i32, c[2u64] + dz.to_i32() - 1i32]
+                let id = sculpt_slot(f, at)
+                for z in range[dz]..range[dz + 1u64] {
+                    for y in range[dy]..range[dy + 1u64] {
+                        let offset = 10u64 * y + 100u64 * z
+                        let row = ((y + 7u64) & 7u64) * 8u64 + ((z + 7u64) & 7u64) * 64u64
+                        for x in range[dx]..range[dx + 1u64] {
+                            w.nodes[offset + x] = if id == SCULPT_NONE { blank }
+                                else { f.bricks[id.to_u64()].nodes[row + ((x + 7u64) & 7u64)] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn sculpt_clip_fraction(c: SculptClip, inside: pe_math.Vec3, outside: pe_math.Vec3) -> f32 {
+    let b = c.value(outside)
+    if b < 0.0f32 { return 2.0f32 }
+    let a = c.value(inside)
+    if a >= 0.0f32 { return 2.0f32 }
+    a / (a - b)
+}
+
+/// A cut is convex. Starting at its negative endpoint, a candidate
+/// clip constrains this edge only if the crossing lies inside the tool.
+/// A plane hit contributes a rim constraint even when it emits no face.
+@budget(max_heap_allocs: 0)
+priv fn sculpt_crossing(f: view SculptField, a: SculptNode, b: SculptNode, p: pe_math.Vec3, q: pe_math.Vec3, inward: pe_math.Vec3) -> SculptCrossing {
+    let t = pe_math.f32_clamp(a.d / (a.d - b.d), 0.00001f32, 0.99999f32)
+    let at = p.lerp(q, t)
+    let negative = a.d < 0.0f32
+    let inside = if negative { p } else { q }
+    let outside = if negative { q } else { p }
+    let red = if negative { a.cut } else { b.cut }
+    let other = if negative { b.cut } else { a.cut }
+    let winner = red
+    if other != red && other != SCULPT_NONE && f.tools[other.to_u64()].value(at) < f.tools[red.to_u64()].value(at)
+        && f.tools[other.to_u64()].value(inside) < 0.0f32 {
+        winner = other
+    }
+    let tool: view SculptTool = f.tools[winner.to_u64()]
+    let u = sculpt_clip_fraction(tool.entry, inside, outside)
+    let v = sculpt_clip_fraction(tool.exit, inside, outside)
+    let alpha = pe_math.f32_min(u, v)
+    if alpha <= 1.0f32 {
+        let point = inside.lerp(outside, alpha)
+        let (_, d) = sculpt_radial(tool, point)
+        if d <= 0.00001f32 * f.step {
+            let clip = if u <= v { tool.entry } else { tool.exit }
+            return SculptCrossing { p: point, n: clip.n.neg(), cut: winner, open: clip.open }
+        }
+    }
+    let (radial, _) = sculpt_radial(tool, at)
+    let gradient = sculpt_squash(radial, tool.across, tool.squash).neg().normalize_or_zero()
+    let normal = if gradient == pe_math.Vec3.zero() { inward } else { gradient }
+    SculptCrossing { p: at, n: normal, cut: winner, open: false }
+}
+
+@inline
+priv fn SculptWork.add_crossing(mut w: SculptWork, address: u64, e: SculptCrossing) -> u32 {
+    let id = w.map[address]
+    if id == SCULPT_NONE {
+        id = w.cells.len().to_u32()
+        w.map[address] = id
+        w.cells.push(SculptCell { address: address.to_u32() })
+    }
+    let k = id.to_u64()
+    if e.open {
+        if w.cells[k].plane == pe_math.Vec3.zero() {
+            w.cells[k].rim = e.p
+            w.cells[k].plane = e.n
+        }
+    } else {
+        if w.cells[k].count == 0u32 {
+            w.cells[k].cut = e.cut
+            w.cells[k].fallback = e.n
+        }
+        w.cells[k].position = w.cells[k].position.add(e.p)
+        w.cells[k].normal = w.cells[k].normal.add(e.n)
+        w.cells[k].count += 1u32
+    }
+    id
+}
+
+/// The axes for the two other cell steps are cyclic, giving +X, +Y or +Z
+/// winding. A negative lower endpoint needs the reverse orientation.
+priv fn sculpt_edge(
+    f: view SculptField, mut w: SculptWork, a: SculptNode, b: SculptNode, p: pe_math.Vec3, q: pe_math.Vec3,
+    address: u64, s: u64, t: u64, axis: pe_math.Vec3, owned: bool,
+) {
+    let positive = a.d >= 0.0f32
+    let inward = if positive { axis } else { axis.neg() }
+    let e = sculpt_crossing(f, a, b, p, q, inward)
+    let i = w.add_crossing(address, e)
+    let j = w.add_crossing(address - s, e)
+    let k = w.add_crossing(address - s - t, e)
+    let l = w.add_crossing(address - t, e)
+    if !owned || e.open { return }
+    let corners = if positive { [i, j, k, l] } else { [i, l, k, j] }
+    w.quads.push(SculptQuad { cells: corners, inward })
+}
+
+priv fn sculpt_edges(f: view SculptField, c: [i32; 3], mut w: SculptWork) {
+    for z in 0u64..10u64 {
+        for y in 0u64..10u64 {
+            for x in 0u64..10u64 {
+                let i = x + 10u64 * y + 100u64 * z
+                let a = w.nodes[i]
+                let sign = a.d < 0.0f32
+                let ex = x < 9u64 && (w.nodes[i + 1u64].d < 0.0f32) != sign
+                let ey = y < 9u64 && (w.nodes[i + 10u64].d < 0.0f32) != sign
+                let ez = z < 9u64 && (w.nodes[i + 100u64].d < 0.0f32) != sign
+                if !ex && !ey && !ez { continue }
+                let owned = x > 0u64 && y > 0u64 && z > 0u64 && x < 9u64 && y < 9u64 && z < 9u64
+                // Pad the temporary cell array once more. Unreferenced
+                // cells outside the owned 9-cube never acquire a vertex.
+                let address = 133u64 + x + 11u64 * y + 121u64 * z
+                let ix = x.to_i32() - 1i32
+                let iy = y.to_i32() - 1i32
+                let iz = z.to_i32() - 1i32
+                let p = sculpt_grid(c, ix, iy, iz, f.step)
+                if ex {
+                    let b = w.nodes[i + 1u64]
+                    let q = sculpt_grid(c, ix + 1i32, iy, iz, f.step)
+                    sculpt_edge(f, mut w, a, b, p, q, address, 11u64, 121u64, pe_math.Vec3.unit_x(), owned)
+                }
+                if ey {
+                    let b = w.nodes[i + 10u64]
+                    let q = sculpt_grid(c, ix, iy + 1i32, iz, f.step)
+                    sculpt_edge(f, mut w, a, b, p, q, address, 121u64, 1u64, pe_math.Vec3.unit_y(), owned)
+                }
+                if ez {
+                    let b = w.nodes[i + 100u64]
+                    let q = sculpt_grid(c, ix, iy, iz + 1i32, f.step)
+                    sculpt_edge(f, mut w, a, b, p, q, address, 1u64, 11u64, pe_math.Vec3.unit_z(), owned)
+                }
+            }
+        }
+    }
+}
+
+/// Project a rim vertex onto the actual opening, with an active set of
+/// grid bounds. Every clamped axis leaves one fewer degree of freedom.
+priv fn sculpt_rim(c: view SculptCell, position: pe_math.Vec3, coord: [i32; 3], step: f32) -> pe_math.Vec3 {
+    let address = c.address
+    let x = (address % 11u32).to_i32() - 2i32
+    let y = ((address / 11u32) % 11u32).to_i32() - 2i32
+    let z = (address / 121u32).to_i32() - 2i32
+    let low = sculpt_grid(coord, x, y, z, step)
+    let high = sculpt_grid(coord, x + 1i32, y + 1i32, z + 1i32, step)
+    let p = position
+    let n = c.plane
+    for _ in 0u64..3u64 {
+        let norm = n.length_squared()
+        if norm <= 1.0e-14f32 { break }
+        let next = p.add(n.scale(c.rim.sub(p).dot(c.plane) / norm))
+        p = next.max(low).min(high)
+        if p == next { break }
+        if p.x != next.x { n.x = 0.0f32 }
+        if p.y != next.y { n.y = 0.0f32 }
+        if p.z != next.z { n.z = 0.0f32 }
+    }
+    p
+}
+
+priv fn sculpt_index(f: view SculptField, coord: [i32; 3], mut w: SculptWork, id: u32) -> u32 {
+    let slot = id.to_u64()
+    if w.cells[slot].index != SCULPT_NONE { return w.cells[slot].index }
+    let c = w.cells[slot]
+    let p = c.position.scale(1.0f32 / c.count.to_f32())
+    if c.plane != pe_math.Vec3.zero() { p = sculpt_rim(c, p, coord, f.step) }
+    let n = c.normal.normalize_or_zero()
+    if n == pe_math.Vec3.zero() { n = c.fallback }
+    let next = w.vertices.len().to_u32()
+    w.cells[slot].index = next
+    if next == 0u32 { w.low = p; w.high = p } else { w.low = w.low.min(p); w.high = w.high.max(p) }
+    w.vertices.push(SculptVertex { position: p, normal: n, material: f.tools[c.cut.to_u64()].material, cut: c.cut })
+    next
+}
+
+@inline
+priv fn sculpt_area(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, normal: pe_math.Vec3) -> f32 {
+    b.sub(a).cross(c.sub(a)).dot(normal)
+}
+
+@inline
+priv fn sculpt_triangle(mut w: SculptWork, a: u32, b: u32, c: u32) {
+    w.indices.push(a)
+    w.indices.push(b)
+    w.indices.push(c)
+}
+
+priv fn sculpt_faces(f: view SculptField, coord: [i32; 3], mut w: SculptWork) {
+    // Compact only referenced cells, excluding open caps and all
+    // unreferenced halo cells. One sign-changing edge emits one quad.
+    w.indices.reserve(6u64 * w.quads.len())
+    for k in 0u64..w.quads.len() {
+        let face = w.quads[k]
+        let a = sculpt_index(f, coord, mut w, face.cells[0u64])
+        let b = sculpt_index(f, coord, mut w, face.cells[1u64])
+        let c = sculpt_index(f, coord, mut w, face.cells[2u64])
+        let d = sculpt_index(f, coord, mut w, face.cells[3u64])
+        let p = w.vertices[a.to_u64()].position
+        let q = w.vertices[b.to_u64()].position
+        let r = w.vertices[c.to_u64()].position
+        let s = w.vertices[d.to_u64()].position
+        // Maximize the smaller projected triangle. A concave quad then
+        // chooses the interior diagonal and never changes its winding.
+        let ac = pe_math.f32_min(sculpt_area(p, q, r, face.inward), sculpt_area(p, r, s, face.inward))
+        let bd = pe_math.f32_min(sculpt_area(p, q, s, face.inward), sculpt_area(q, r, s, face.inward))
+        if ac > bd || (ac == bd && p.distance_squared(r) <= q.distance_squared(s)) {
+            sculpt_triangle(mut w, a, b, c)
+            sculpt_triangle(mut w, a, c, d)
+        } else {
+            sculpt_triangle(mut w, a, b, d)
+            sculpt_triangle(mut w, b, c, d)
+        }
+    }
+}
+
+priv fn sculpt_same(b: view SculptBrick, w: view SculptWork) -> bool {
+    if b.vertices.len() != w.vertices.len() || b.indices.len() != w.indices.len() { return false }
+    // The application can tint and classify a retained surface. Keep
+    // those edits when the underlying geometry and owner are identical.
+    for i in 0u64..b.vertices.len() {
+        let a = b.vertices[i]
+        let v = w.vertices[i]
+        if a.position != v.position || a.normal != v.normal || a.cut != v.cut { return false }
+    }
+    for i in 0u64..b.indices.len() { if b.indices[i] != w.indices[i] { return false } }
+    true
+}
+
+priv fn sculpt_mesh_bytes(v: u64, i: u64) -> u64 {
+    v * std.mem.size_of<SculptVertex>() + i * std.mem.size_of<u32>()
+}
+
+priv fn SculptField.accept_mesh(mut f: SculptField, id: u32, mut w: SculptWork) {
+    let k = id.to_u64()
+    if sculpt_same(f.bricks[k], w) { return }
+    f.dirty.push(id)
+    f.stats.changed_bricks += 1u64
+    f.stats.changed_vertices += w.vertices.len()
+    f.stats.changed_indices += w.indices.len()
+    f.stats.vertices = f.stats.vertices - f.bricks[k].vertices.len() + w.vertices.len()
+    f.stats.triangles = f.stats.triangles - f.bricks[k].indices.len() / 3u64 + w.indices.len() / 3u64
+    f.mesh_reserve -= sculpt_mesh_bytes(f.bricks[k].vertices.cap(), f.bricks[k].indices.cap())
+    f.mesh_reserve += sculpt_mesh_bytes(w.vertices.cap(), w.indices.cap())
+    std.mem.swap(mut f.bricks[k].vertices, mut w.vertices)
+    std.mem.swap(mut f.bricks[k].indices, mut w.indices)
+    f.bricks[k].low = w.low
+    f.bricks[k].high = w.high
+}
+
+priv fn sculpt_work_bytes(w: view SculptWork) -> u64 {
+    w.nodes.cap() * std.mem.size_of<SculptNode>() + w.map.cap() * 4u64
+        + w.cells.cap() * std.mem.size_of<SculptCell>() + w.quads.cap() * std.mem.size_of<SculptQuad>()
+        + sculpt_mesh_bytes(w.vertices.cap(), w.indices.cap())
+}
+
+priv fn SculptField.count_storage(mut f: SculptField) {
+    let base = std.mem.size_of<SculptField>() + 12u64 * f.bricks.len()
+    f.stats.bytes = base + f.bricks.len() * (std.mem.size_of<SculptBrick>() + 512u64 * std.mem.size_of<SculptNode>())
+        + f.tools.len() * std.mem.size_of<SculptTool>() + (f.dirty.len() + f.nearby_count) * 4u64
+        + sculpt_mesh_bytes(f.stats.vertices, 3u64 * f.stats.triangles)
+    f.stats.reserved_bytes = base + f.bricks.cap() * std.mem.size_of<SculptBrick>()
+        + f.node_reserve * std.mem.size_of<SculptNode>() + f.tools.cap() * std.mem.size_of<SculptTool>()
+        + f.mesh_reserve + (f.dirty.cap() + f.nearby_reserve + f.pending.cap() + f.vacant.cap()) * 4u64
+        + f.jobs.cap() * std.mem.size_of<SculptJob>() + sculpt_work_bytes(f.work)
+}
+
+/// Commit all edits as one publication. Dirty entries are stable brick
+/// slots. An empty index list retires the old geometry for that slot.
+/// Repeating extract without editing publishes an empty list.
+pub fn SculptField.extract(mut f: SculptField) {
+    f.begin_edits()
+    let work = SculptWork {}
+    std.mem.swap(mut f.work, mut work)
+    for n in 0u64..f.pending.len() {
+        let id = f.pending[n]
+        let k = id.to_u64()
+        f.bricks[k].queued = false
+        work.reset()
+        if !f.bricks[k].nearby.is_empty() && sculpt_active(f, k) {
+            let c = f.bricks[k].coord
+            sculpt_gather(f, c, mut work)
+            sculpt_edges(f, c, mut work)
+            sculpt_faces(f, c, mut work)
+            f.stats.rebuilt_bricks += 1u64
+        }
+        f.accept_mesh(id, mut work)
+    }
+    std.mem.swap(mut f.work, mut work)
+    f.pending.clear()
+    f.editing = false
+    f.count_storage()
+}

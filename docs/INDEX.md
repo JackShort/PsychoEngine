@@ -85,6 +85,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |
 | [model-lod-advice.md](model-lod-advice.md) | Measure and choose startup coarse LOD budgets with `models.prepare`. |
 | [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), relief maps, and 60 Hz actor/per-slot `materials` overrides. |
+| [Local cut surfaces](materials.md#local-cut-surfaces) | Use `pe-sdf` to carve and remesh skinned surfaces. Pair a cut with a [collider edit](physics.md#change-a-collider-while-retaining-its-joints) or [secondary ragdoll skin](physics.md#switch-an-animated-character-into-its-ragdoll). |
 | [custom-materials.md](custom-materials.md) | First-class programmable Master Materials (`Material`) with WGSL `surface`/`mask` and WPO `vertex` displacement (`maxDisplacementMeters`), decoupled 32 B/sample thin G-buffer + unified lighting pass, BLAKE3-cached per-Master pipelines, zero-compile `MaterialInstance`s, `MaterialFunction`s, 9 presets, 60 Hz params, and `material.bake`. |
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |

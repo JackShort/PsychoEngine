@@ -96,6 +96,56 @@ priv fn AnchorPattern.targets(mut pat: AnchorPattern, rig: world.Rig, p: art.Pie
     true
 }
 
+/// Project local paint in the same material coordinates that fit_material
+/// uses to measure the pattern. The model's fit mask is common to all its
+/// placements, but each placement still supplies its own pose and weights.
+fn LiveSurfaces.add_charts(m: view LiveSurfaces, mut setup: pe_render.VertexSetup) {
+    for i in 0u64..m.fabric.len() {
+        let row: view FabricMotion = m.fabric[i]
+        let .Some(pattern) = row.anchored_wrap else { continue }
+        if pattern >= m.anchors.len() || row.index >= m.bindings.len() { continue }
+        let piece = m.bindings[row.index].piece
+        let fit: view Vec<bool> = m.anchors[pattern].fit
+        for j in 0u64..fit.len() {
+            if fit[j] { continue }
+            setup.charts.push(pe_render.VertexChart { model: row.model, piece, fit: fit.to_owned() })
+            break
+        }
+    }
+    if !setup.charts.is_empty() { setup.terms = fitted_coordinates() }
+}
+
+/// Freeze the material chart at the fitted rest position. Dynamic folds
+/// still move the surface and its shadows, without dragging paint through
+/// the fabric. Only a scene with a transient fitted target links this code.
+pub fn fitted_coordinates() -> Vec<pe_render.VertexTerm> {
+    let terms = Vec.new<pe_render.VertexTerm>()
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_FIELDS*/", code: r#",fit_p:vec3f,fit_n:vec3f"# })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_INIT*/", code: r#",v.pos,v.norm.xyz"# })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_BEGIN*/", code: r#"var moving=false;"# })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_SCALE*/", code: r#"abs"#, count: 2u64 })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_STEP*/", code: r#"// The scale sign labels a transient garment target. Take a copy
+        // before the first one that affects this vertex. Fitted targets
+        // may interleave, so include any that come later in source order.
+        if tagged_scale<0. {
+            if !moving {
+                result.fit_p=result.point;
+                result.fit_n=result.normal;
+                moving=true;
+            }
+        }else if moving {
+            result.fit_p+=delta*weight;
+            result.fit_n+=vec3f(zx.y,yz)*(weight*2.);
+        }"# })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_FINISH*/", code: r#"if !moving {
+        result.fit_p=result.point;
+        result.fit_n=result.normal;
+    }else if dot(result.fit_n,result.fit_n)<1e-12 {result.fit_n=vec3f(0.,1.,0.);}"# })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_POSITION*/shape.point", code: r#"shape.fit_p"#, count: 2u64 })
+    terms.push(pe_render.VertexTerm { mark: "/*OE_COORD_NORMAL*/shape.normal", code: r#"shape.fit_n"# })
+    move terms
+}
+
 /// Decode only the control vertices. MorphSpan.delta_at understands both
 /// full rows and the prefix masks of sparse rows. The draw shader uses
 /// normalized signed short positions times the target's own scale.

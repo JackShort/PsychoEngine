@@ -1,0 +1,477 @@
+/// Retained triangle lists on a dedicated skinned actor. Update on the draw
+/// thread before sampling the next picture, with no open encoder.
+namespace pe_render
+
+// #if pe-mesh-patches
+
+/// Fixed actor rows own the registration, never a generation of its geometry.
+/// Only these rows take part in the additional placement and draw work.
+struct PatchHost {
+    group: u64
+    actor: u64
+    model: u64
+    alias: u64
+    first: u64
+    posed: u64
+    sections: Vec<PatchSection>
+    held: Vec<ActorPart> = []
+    /// Next host in actor order. The dense table itself must stay in alias order.
+    next_host: u64 = std.u64.MAX
+}
+
+@inline
+fn PatchHost.actor_index(h: view PatchHost) -> u64 { h.group * ACTORS_PER_GROUP + h.actor }
+
+/// Link only when a host joins. This lets read-only walks skip all registered
+/// actors in order, without sorting on every pose change or indexing the cast.
+@budget(max_heap_allocs: 0)
+priv fn LivingModels.link_patch(mut l: LivingModels, added: u64) {
+    let key = l.patch_hosts[added].actor_index()
+    let (lower, upper) = (0u64, std.u64.MAX)
+    let (before, after) = (std.u64.MAX, std.u64.MAX)
+    for i in 0u64..added {
+        let at = l.patch_hosts[i].actor_index()
+        if at < key && at >= lower { lower = at; before = i }
+        if at > key && at < upper { upper = at; after = i }
+    }
+    if before != std.u64.MAX { l.patch_hosts[before].next_host = added }
+    l.patch_hosts[added].next_host = after
+}
+
+/// After swap_remove, bypass the released node, then remap the former tail.
+/// Both operations can apply to the same edge when the nodes were adjacent.
+@budget(max_heap_allocs: 0)
+priv fn LivingModels.unlink_patch(mut l: LivingModels, removed: u64, after: u64) {
+    let last = l.patch_hosts.len()
+    for i in 0u64..last {
+        let old = l.patch_hosts[i].next_host
+        let next = if old == removed { after } else { old }
+        if next == last { next = removed }
+        if next != old { l.patch_hosts[i].next_host = next }
+    }
+}
+
+@derive(Copy)
+priv struct PatchOwner {
+    host: u64
+    alias: u64
+    first: u64
+    group: u64
+    actor: u64
+    model: u64
+    piece: u64
+    count: u64
+    joints: u64
+    posed: u64
+}
+
+priv fn SceneModels.patch_owner(mut m: SceneModels, id: str, piece: u32) -> PatchOwner fails { PagesRefused } {
+    if m.living.is_empty() || m.pages.is_empty() || m.pages[0u64].pages.patches.room[0u64] == 0u64 {
+        fail PagesRefused { why: "no patch geometry reserved for this scene" }
+    }
+    let .Some(index) = m.living[0u64].actor_of(id) else {
+        fail PagesRefused { why: "unknown patch actor ${id}" }
+    }
+    let g = index.to_u64() / ACTORS_PER_GROUP
+    let a = index.to_u64() % ACTORS_PER_GROUP
+    if g >= m.lists.groups.len() || a >= m.lists.groups[g].actors.len() {
+        fail PagesRefused { why: "unavailable patch actor ${id}" }
+    }
+    let actor: view SceneActor = m.lists.groups[g].actors[a]
+    let live: view LivingModels = m.living[0u64]
+    let .Some(first) = actor.posed else { fail PagesRefused { why: "a patch host needs a posed visual" } }
+    if actor.parts.len() != 1u64 || first.to_u64() >= live.posed.pieces.len() {
+        fail PagesRefused { why: "a patch host needs one posed visual" }
+    }
+    let part: view ActorPart = actor.parts[0u64]
+    let slot = part.model.to_u64()
+    let row = live.posed.pieces[first.to_u64()].part.to_u64()
+    if slot >= m.lists.models.len() || slot >= live.models.len() || slot >= live.poses.len() ||
+        row == 0u64 || row > live.posed.parts.len() || live.posed.parts[row - 1u64].first != first ||
+        live.posed.parts[row - 1u64].model != part.model {
+        fail PagesRefused { why: "missing patch host model or pose" }
+    }
+    let model: view DrawModel = m.lists.models[slot]
+    let source: view art.Model = live.models[slot].model
+    let i = piece.to_u64()
+    let count = model.pieces.len()
+    if i >= count || count > std.u32.MAX.to_u64() || count != source.pieces.len() || count != live.poses[slot].shapes.len() ||
+        first.to_u64() + count > live.posed.pieces.len() || !model.rigged || model.base is .None ||
+        model.leaves || model.fitting || model.tying || model.detail is .Some(_) || !model.steps.is_empty() || part.baked != 0u32 || part.broken is .Some(_) {
+        fail PagesRefused { why: "patch host must be a permanent single-level skin with an existing piece" }
+    }
+    for j in 0u64..count {
+        let placed: view PosedPiece = live.posed.pieces[first.to_u64() + j]
+        if placed.part.to_u64() != row || placed.simulated || placed.travel > 0.0f32 ||
+            !model.pieces[j].posed || !model.pieces[j].skinned || model.pieces[j].wind is .Some(_) || model.pieces[j].hair != .None ||
+            source.pieces[j].morph is .Some(_) || (j < part.jobs.len() && part.jobs[j] is .Some(_)) {
+            fail PagesRefused { why: "patch hosts require dedicated skinned sections without clusters, wind, strands or morphs" }
+        }
+    }
+    // Vertex streams are addressed by the authored vertex numbers, which
+    // do not describe this actor once its markers have been replaced.
+    for motion in live.motion {
+        if motion.binding.actor == index.to_u64() { fail PagesRefused { why: "patch host already has a vertex stream" } }
+    }
+    let .Some(s) = source.pieces[i].skin else { fail PagesRefused { why: "missing patch skin" } }
+    if s >= source.rig.skins.len() || source.rig.skins[s].joints.is_empty() {
+        fail PagesRefused { why: "invalid patch skin" }
+    }
+    if !live.light.can_patch(row - 1u64, index) {
+        fail PagesRefused { why: "a patch host cannot replace a traced or detached part" }
+    }
+    // All three metadata tables share a common suffix. No new catalogue,
+    // rig, controller, palette or draw-instance slots are attached to it.
+    let end = m.lists.models.len()
+    if end != live.models.len() + live.patch_hosts.len() || end != live.poses.len() || end != live.shapes.len() {
+        fail PagesRefused { why: "unaligned patch host metadata" }
+    }
+    let host = live.patch_hosts.find_index(|h| h.group == g && h.actor == a) ?? live.patch_hosts.len()
+    let alias = end
+    if host < live.patch_hosts.len() {
+        let h: view PatchHost = live.patch_hosts[host]
+        if h.model != slot || h.first != first.to_u64() || h.posed != row - 1u64 || h.sections.len() != count || h.alias != live.models.len() + host {
+            fail PagesRefused { why: "patch host changed since registration" }
+        }
+        alias = h.alias
+    } else if end >= std.u32.MAX.to_u64() {
+        fail PagesRefused { why: "too many model slots for another patch host" }
+    }
+    PatchOwner {
+        group: g, actor: a, model: slot, piece: i, count, joints: source.rig.skins[s].joints.len()
+        posed: row - 1u64, first: first.to_u64(), host, alias
+    }
+}
+
+/// Retire all slots of one piece. Registration suppresses every marker of
+/// the dedicated host, including on an empty first clear. Other pieces keep
+/// their ranges, pose histories and shadow keys.
+pub fn Painter.clear_patches(mut t: Painter, actor: str, piece: u32) fails { PagesRefused } {
+    if t.scene.is_empty() { fail PagesRefused { why: "no scene for patch geometry" } }
+    let owner = t.scene[0u64].patch_owner(actor, piece)?
+    t.scene[0u64].retire_patches(owner)
+}
+
+priv fn SceneModels.retire_patches(mut m: SceneModels, o: PatchOwner) {
+    if o.host < m.living[0u64].patch_hosts.len() {
+        let old: view PatchSection = m.living[0u64].patch_hosts[o.host].sections[o.piece]
+        if old.slots == 0u32 { return }
+        for span in old.spans { m.pages[0u64].pages.patches.release(span) }
+        m.pages[0u64].pages.patches.merge()
+    }
+    m.publish_patches(o, PatchSection {}, [])
+}
+
+/// Replace just the supplied slots, in any order. Slot numbers must be
+/// unique and below slots. The slot space can grow. Clear the piece before
+/// shrinking it or changing the common positive bind-space extent.
+/// An empty list does no lookup, staging or upload. Reserve space for the
+/// old and changed geometry together so failed edits leave the old draw intact.
+pub fn Painter.patch_meshes(
+    mut t: Painter, mut k: Keeper, actor: str, piece: u32, slots: u32, extent: f32, patches: [MeshPatch]
+) fails { PagesRefused, pe_gpu_abi.AbiError } {
+    if patches.is_empty() { return }
+    if t.scene.is_empty() { fail PagesRefused { why: "no scene for patch geometry" } }
+    if patches.len() > slots.to_u64() || !std.f32.is_finite(extent) || extent <= 0.0f32 || extent > 65536.0f32 {
+        fail PagesRefused { why: "invalid patch slot count or coordinate extent" }
+    }
+    let owner = t.scene[0u64].patch_owner(actor, piece)?
+    t.scene[0u64].write_patches(mut k, owner, slots, extent, patches)?
+}
+
+/// Copy allocation and joint metadata only. The packed triangles stay put.
+priv fn PatchSection.keep_span(mut next: PatchSection, old: view PatchSection, index: u64) {
+    let span = old.spans[index]
+    let start = next.bones.len()
+    for k in span.first..span.end {
+        next.bones.push(old.bones[k])
+        if !old.regions.is_empty() { next.regions.push(old.regions[k]) }
+    }
+    span.first = start
+    span.end = next.bones.len()
+    next.spans.push(span)
+}
+
+/// Merge against a read-only section before the caller can publish or retire it.
+priv fn PatchSection.stage_meshes(
+    old: view PatchSection, mut plan: PatchArena, mut work: PatchWork, mut uploads: Vec<PatchUpload>
+    slots: u32, extent: f32, patches: [MeshPatch]
+) -> PatchSection fails { PagesRefused } {
+    if old.slots > slots || (old.slots > 0u32 && old.extent != extent) {
+        fail PagesRefused { why: "clear the patch piece before changing its slot space or extent" }
+    }
+    // Never allocate by the largest caller-supplied slot. Merge the live
+    // slots with a sorted list of changed numbers and their source indices.
+    let changes = Vec.with_capacity<[u32; 2]>(patches.len())
+    for i in 0u64..patches.len() {
+        let slot = patches[i].slot
+        if slot >= slots { fail PagesRefused { why: "patch slot out of range" } }
+        changes.push([slot, i.to_u32()])
+    }
+    changes.sort_unstable_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) })
+    let next = PatchSection { slots, extent }
+    let retire = Vec.with_capacity<PatchSpan>(changes.len())
+    let cursor = 0u64
+    for i in 0u64..changes.len() {
+        let slot = changes[i][0u64]
+        if i > 0u64 && changes[i - 1u64][0u64] == slot { fail PagesRefused { why: "duplicate patch slot" } }
+        while cursor < old.spans.len() && old.spans[cursor].slot < slot {
+            next.keep_span(old, cursor)
+            cursor += 1u64
+        }
+        if cursor < old.spans.len() && old.spans[cursor].slot == slot {
+            retire.push(old.spans[cursor])
+            cursor += 1u64
+        }
+        let b: view MeshPatch = patches[changes[i][1u64].to_u64()]
+        if b.vertices.is_empty() && b.indices.is_empty() { continue }
+        let up = work.pack(mut plan, mut next, b)?
+        uploads.push(move up)
+    }
+    while cursor < old.spans.len() {
+        next.keep_span(old, cursor)
+        cursor += 1u64
+    }
+    for span in retire { plan.release(span) }
+    plan.merge()
+    next.redraw()
+    next.finish_light(mut work.regions)
+    move next
+}
+
+priv fn SceneModels.write_patches(
+    mut m: SceneModels, mut k: Keeper, o: PatchOwner, slots: u32, extent: f32, patches: [MeshPatch]
+) fails { PagesRefused, pe_gpu_abi.AbiError } {
+    let plan = m.pages[0u64].pages.patches.plan()
+    let uploads = Vec.with_capacity<PatchUpload>(patches.len())
+    let work = PatchWork { boxes: Vec.filled<PieceBounds>(o.joints, PieceBounds {}) }
+    let part: view ActorPart = m.lists.groups[o.group].actors[o.actor].parts[0u64]
+    if part.gi { work.regions = Vec.filled<SkinRegion>(o.joints, SkinRegion {}) }
+    let next = if o.host == m.living[0u64].patch_hosts.len() {
+        let empty = PatchSection {}
+        empty.stage_meshes(mut plan, mut work, mut uploads, slots, extent, patches)?
+    } else {
+        m.living[0u64].patch_hosts[o.host].sections[o.piece].stage_meshes(mut plan, mut work, mut uploads, slots, extent, patches)?
+    }
+    let buffers = m.pages[0u64].pages.buffers
+    for i in 0u64..uploads.len() {
+        let up: view PatchUpload = uploads[i]
+        buffers.write(mut k, up.at, up.blocks, up.words)?
+    }
+    // Only fresh ranges have been written. No failure above has changed
+    // the live allocator, registered a host or modified a retained pose.
+    m.pages[0u64].pages.patches = move plan
+    m.publish_patches(o, move next, move work.boxes)
+}
+
+priv fn empty_patch_light() -> BouncePiece {
+    BouncePiece {
+        rest: BoxSpan { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }, solids: []
+        skinned: true, wind: .None, ground: false, covers: 0.0f32
+    }
+}
+
+/// Bind a private metadata row for this host. Shared catalogue entries still
+/// supply its rig and materials and are never changed by a triangle edit.
+priv fn LivingModels.register_patch(mut l: LivingModels, mut lists: InstanceLists, o: PatchOwner) {
+    let pieces = Vec.with_capacity<ModelPiece>(o.count)
+    let poses = Vec.with_capacity<PoseShape>(o.count)
+    let light = Vec.with_capacity<BouncePiece>(o.count)
+    let sections = Vec.with_capacity<PatchSection>(o.count)
+    for i in 0u64..o.count {
+        let src: view PoseShape = l.poses[o.model].shapes[i]
+        let rest = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
+        pieces.push(ModelPiece { first: 0u32, count: 0u32, rest, skinned: true, posed: true })
+        poses.push(PoseShape {
+            node: src.node, skin: src.skin, rest, bones: [], weights: .None, span: .None, detail: .None
+            reach: [], wrinkles: []
+        })
+        light.push(empty_patch_light())
+        sections.push(PatchSection {})
+    }
+    lists.models.push(DrawModel {
+        pieces: move pieces, glass: [], steps: [], checked_alpha: true, rigged: true, base: .Some(0u32)
+    })
+    l.poses.push(PoseModel { shapes: move poses })
+    l.shapes.push(BounceModel { pieces: move light })
+    l.light.patch_model(o.posed, o.alias.to_u32())
+    l.patch_hosts.push(PatchHost {
+        group: o.group, actor: o.actor, model: o.model, alias: o.alias
+        first: o.first, posed: o.posed, sections: move sections
+    })
+    l.link_patch(o.host)
+    // All markers disappear on first registration, including untouched pieces.
+    for i in o.first..o.first + o.count {
+        let at = l.posed.pieces[i].place.w_axis.truncate()
+        l.posed.pieces[i].bounds = PieceBounds { lo: at, hi: at }
+    }
+}
+
+priv fn SceneModels.publish_patches(mut m: SceneModels, o: PatchOwner, move next: PatchSection, move bins: Vec<PieceBounds>) {
+    if o.host == m.living[0u64].patch_hosts.len() {
+        m.living[0u64].register_patch(mut m.lists, o)
+        m.lists.groups[o.group].actors[o.actor].rebind_patch()
+    }
+    // Reusing a released host's pose, addresses and triangle counts must
+    // still invalidate its shadow key and optional scene-box cache.
+    m.patch_revision = m.patch_revision.wrapping_add(1u64)
+    next.epoch = m.patch_revision
+    let rest = PieceBounds {}
+    for bone in next.bones {
+        bins[bone.0.to_u64()].join(bone.1)
+        rest.join(bone.1)
+    }
+    if next.bones.is_empty() { rest = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() } }
+    m.lists.models[o.alias].pieces[o.piece].rest = rest
+    m.lists.models[o.alias].pieces[o.piece].low_alpha = next.low_alpha
+    m.lists.groups[o.group].actors[o.actor].parts[0u64].kept = false
+    m.lists.groups[o.group].actors[o.actor].parts[0u64].stamped = false
+    m.lists.groups[o.group].actors[o.actor].forget()
+    m.living[0u64].fit_patches(o, rest, move next, bins.view_of())
+}
+
+priv fn LivingModels.fit_patches(mut l: LivingModels, o: PatchOwner, rest: PieceBounds, move next: PatchSection, bins: [PieceBounds]) {
+    let proxy = next.light.pop() ?? empty_patch_light()
+    l.shapes[o.alias].pieces[o.piece] = move proxy
+    l.poses[o.alias].shapes[o.piece].rest = rest
+    l.poses[o.alias].shapes[o.piece].bind_patches(next, bins)
+    l.patch_hosts[o.host].sections[o.piece] = move next
+    l.light.touch((o.group * ACTORS_PER_GROUP + o.actor).to_u32())
+    // Also refresh a retained pose immediately, without waking or resetting it.
+    l.posed.patch_box(o.posed, o.first + o.piece, l.poses[o.alias].shapes[o.piece])
+}
+
+/// Run after the regular pose workers, before either drawing or light-proxy
+/// preparation. Reuse their exact skin, drift and held-pose frames.
+@budget(max_heap_allocs: 0)
+fn PiecePoses.patch_bounds(mut p: PiecePoses, hosts: [PatchHost], poses: [PoseModel]) {
+    for h in hosts {
+        let shapes: [PoseShape] = poses[h.alias].shapes
+        for i in 0u64..shapes.len() {
+            p.patch_box(h.posed, h.first + i, shapes[i])
+        }
+    }
+}
+
+priv fn PoseShape.bind_patches(mut p: PoseShape, section: view PatchSection, bins: [PieceBounds]) {
+    p.crosses_joints = false
+    for span in section.spans { if span.crosses { p.crosses_joints = true; break } }
+    p.bones.clear()
+    for i in 0u64..bins.len() {
+        if bins[i].lo.x <= bins[i].hi.x { p.bones.push((i.to_u32(), bins[i])) }
+    }
+}
+
+priv fn PiecePoses.patch_box(mut p: PiecePoses, part: u64, at: u64, shape: view PoseShape) {
+    let origin = p.pieces[at].place.w_axis.truncate()
+    let b = p.bound_patch(part, at, shape) ?? PieceBounds { lo: origin, hi: origin }
+    p.pieces[at].bounds = b
+}
+
+priv fn PiecePoses.bound_patch(p: view PiecePoses, part: u64, at: u64, shape: view PoseShape) -> Option<PieceBounds> {
+    let .Some(skin) = shape.skin else { return .None }
+    let .Some(pose) = p.pose_of(part) else { return .None }
+    let start = pose.starts[skin]
+    let end = if skin + 1u64 < pose.starts.len() { pose.starts[skin + 1u64] } else { pose.joints.len() }
+    let place = p.held_at(part) ?? p.pieces[at].place
+    .Some(shape.bounds(place, pose.joints[start..end], PieceBounds {}))
+}
+
+/// Forget the departing mesh's draw history without disturbing the actor's
+/// sampled skeleton, materials, section mask, placement or palette identity.
+priv fn SceneActor.rebind_patch(mut a: SceneActor) {
+    a.forget()
+    a.parts[0u64].withdraw()
+    a.parts[0u64].kept = false
+    a.parts[0u64].stamped = false
+    a.parts[0u64].moved = 0u32
+    for i in 0u64..a.parts[0u64].pieces.len() { a.parts[0u64].pieces[i] = PieceState {} }
+}
+
+/// Refit even a held pose before a subsequent view reads its boxes. Draw,
+/// skin and material ownership never left the original actor and catalogue.
+priv fn SceneModels.restore_patch_host(mut m: SceneModels, h: view PatchHost) {
+    if !m.pages.is_empty() {
+        for s in h.sections { for span in s.spans { m.pages[0u64].pages.patches.release(span) } }
+    }
+    m.lists.groups[h.group].actors[h.actor].rebind_patch()
+    m.living[0u64].light.patch_model(h.posed, h.model.to_u32())
+    m.living[0u64].light.touch(h.actor_index().to_u32())
+    for i in 0u64..h.sections.len() {
+        m.living[0u64].posed.patch_box(h.posed, h.first + i, m.living[0u64].poses[h.model].shapes[i])
+    }
+}
+
+/// Validate both ends of a swap before returning a single interval to the
+/// arena. Only dedicated, fixed cast entries can acquire these aliases.
+priv fn SceneModels.valid_patch_host(m: view SceneModels, i: u64) -> bool {
+    let live: view LivingModels = m.living[0u64]
+    let h: view PatchHost = live.patch_hosts[i]
+    if h.alias != live.models.len() + i || h.model >= live.models.len() || !h.held.is_empty() ||
+        h.group >= m.lists.groups.len() || h.actor >= m.lists.groups[h.group].actors.len() ||
+        h.posed >= live.posed.parts.len() || h.first + h.sections.len() > live.posed.pieces.len() ||
+        h.sections.len() != live.poses[h.model].shapes.len() { return false }
+    let actor: view SceneActor = m.lists.groups[h.group].actors[h.actor]
+    actor.parts.len() == 1u64 && actor.parts[0u64].model.to_u64() == h.model &&
+        actor.posed == .Some(h.first.to_u32()) && live.posed.parts[h.posed].first.to_u64() == h.first &&
+        live.posed.parts[h.posed].model.to_u64() == h.model &&
+        live.light.can_patch(h.posed, h.actor_index().to_u32())
+}
+
+/// Restore an actor's authored model. Unlike clear_patches, this retires
+/// every piece and the registration itself. Safe to repeat after despawn.
+/// Call on the draw thread before sampling a picture, with no open encoder.
+pub fn Painter.release_patch_host(mut t: Painter, actor: str) fails { PagesRefused } {
+    if t.scene.is_empty() { return }
+    t.scene[0u64].release_registered_patch(actor)?
+}
+
+priv fn SceneModels.release_registered_patch(mut m: SceneModels, id: str) fails { PagesRefused } {
+    if m.living.is_empty() || m.living[0u64].patch_hosts.is_empty() { return }
+    let .Some(index) = m.living[0u64].actor_of(id) else { return }
+    let g = index.to_u64() / ACTORS_PER_GROUP
+    let a = index.to_u64() % ACTORS_PER_GROUP
+    let .Some(i) = m.living[0u64].patch_hosts.find_index(|h| h.group == g && h.actor == a) else { return }
+    let last = m.living[0u64].patch_hosts.len() - 1u64
+    let tail = m.living[0u64].models.len() + last
+    if m.pages.is_empty() || m.lists.models.len() != tail + 1u64 ||
+        m.living[0u64].poses.len() != tail + 1u64 || m.living[0u64].shapes.len() != tail + 1u64 ||
+        !m.valid_patch_host(i) || (i != last && !m.valid_patch_host(last)) {
+        fail PagesRefused { why: "patch host metadata changed before release" }
+    }
+    let gone = m.living[0u64].patch_hosts.swap_remove(i) catch {
+        _ => fail PagesRefused { why: "missing patch host during release" }
+    }
+    m.living[0u64].unlink_patch(i, gone.next_host)
+    m.restore_patch_host(gone)
+    m.pages[0u64].pages.patches.merge()
+    // Match swap_remove across the three aligned metadata suffixes. The
+    // moved host keeps all its GPU ranges, epoch, bounds and draw history.
+    let slot = gone.alias
+    if i != last {
+        m.lists.models.swap(slot, tail)
+        m.living[0u64].poses.swap(slot, tail)
+        m.living[0u64].shapes.swap(slot, tail)
+        m.living[0u64].patch_hosts[i].alias = slot
+        let moved = m.living[0u64].patch_hosts[i].posed
+        m.living[0u64].light.patch_model(moved, slot.to_u32())
+    }
+    m.lists.models.truncate(tail)
+    m.living[0u64].poses.truncate(tail)
+    m.living[0u64].shapes.truncate(tail)
+}
+
+/// A live cast or a model-buffer replacement invalidates every registration.
+/// The ordinary scene teardown simply drops the entire arena with its buffers.
+fn SceneModels.drop_patches(mut m: SceneModels) {
+    if m.living.is_empty() || m.living[0u64].patch_hosts.is_empty() { return }
+    let hosts = std.mem.take(mut m.living[0u64].patch_hosts)
+    let start = m.living[0u64].models.len()
+    for h in hosts { m.restore_patch_host(h) }
+    if !m.pages.is_empty() { m.pages[0u64].pages.patches.merge() }
+    m.lists.models.truncate(start)
+    m.living[0u64].poses.truncate(start)
+    m.living[0u64].shapes.truncate(start)
+}
+
+// #endif pe-mesh-patches

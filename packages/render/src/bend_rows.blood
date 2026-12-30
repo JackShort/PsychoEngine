@@ -1,7 +1,6 @@
 /// Foliage bends: boxes that press flexible leaves down under an object. `foliage_press` in
-/// `main.wgsl` and `far_field.wgsl` moves the vertices. This file packs the rows of a frame and
-/// those of the last one behind them, for motion vectors, and tells how far the rows reach, for
-/// culling and for shadows that are kept.
+/// `foliage.wgsl` moves the vertices. Pack both frames for motion vectors, and retain
+/// the individual footprints for culling and shadow cache invalidation.
 ///
 /// Which volumes a scene and its running game have, and how far each has eased, is the caller's
 /// business.
@@ -9,7 +8,7 @@
 /// Port of `crates/render/src/bends.rs`.
 namespace pe_render
 
-/// Rows of a frame.
+/// Independently admitted bend slots per frame.
 pub const BEND_ROWS: u64 = 64u64
 /// Pressed leaves end up this far below the underside, in metres.
 priv const BEND_CLEARANCE: f32 = 0.01f32
@@ -21,6 +20,8 @@ priv const BEND_FULL: f32 = 0.01f32
 pub struct BendSample {
     /// Stable key of a moving component, zero for a still scene.
     pub key: u64 = 0u64
+    /// Consecutive poses of the same world track share a slot. A plain sample owns its slot.
+    pub track: u64 = 0u64
     /// Lateral sweep as a share of the drop. Zero presses straight down.
     pub splay: f32 = 0.0f32
     /// Centre of the underside
@@ -99,7 +100,7 @@ pub fn GameBend.sample(b: GameBend, share: f32) -> BendSample {
     }
 }
 
-/// Match `FoliageBend` in `global.wgsl` and `FarBend` in `far_field.wgsl`.
+/// Match `FoliageBend` in `global.wgsl`.
 @derive(Copy)
 pub struct BendRow {
     /// Centre of the underside, and the eased strength
@@ -133,7 +134,7 @@ priv fn bend_score(s: BendSample, eye: pe_math.Vec3, view: pe_math.Vec3) -> f32 
 }
 
 @derive(Copy)
-priv struct BendCandidate { key: u64, order: u64, sample: BendSample }
+priv struct BendCandidate { key: u64, sample: BendSample }
 
 /// The rows of this frame and of the last, with the keys by which they find each other.
 pub struct FoliageBends {
@@ -147,12 +148,15 @@ pub struct FoliageBends {
     /// Whether anything is pressed otherwise than a frame ago
     pub moving: bool
     candidates: Vec<BendCandidate>
+    // First flat row of each admitted volume in this frame and the last.
     order: Vec<u64>
+    prior_order: Vec<u64>
+    packing: BendPacking = BendPacking {}
 }
 
 pub fn FoliageBends.new() -> FoliageBends {
     FoliageBends {
-        rows: Vec.new(), last: Vec.new(), keys: Vec.new(), last_keys: Vec.new(), stirred: [0u32, 0u32], moving: false, candidates: Vec.new(), order: Vec.new()
+        rows: Vec.new(), last: Vec.new(), keys: Vec.new(), last_keys: Vec.new(), stirred: [0u32, 0u32], moving: false, candidates: Vec.new(), order: Vec.new(), prior_order: Vec.new()
     }
 }
 
@@ -164,26 +168,26 @@ pub fn FoliageBends.shift(mut b: FoliageBends, by: pe_math.Vec3) { for i in 0u64
 priv fn FoliageBends.turn(mut b: FoliageBends) {
     std.mem.swap(mut b.rows, mut b.last)
     std.mem.swap(mut b.keys, mut b.last_keys)
+    if b.packing.width != .One { std.mem.swap(mut b.order, mut b.prior_order) }
     b.rows.clear()
     b.keys.clear()
     b.candidates.clear()
 }
 
-priv fn FoliageBends.offer(mut b: FoliageBends, key: u64, order: u64, sample: BendSample) {
-    if sample.press > 0.0f32 { b.candidates.push(BendCandidate { key, order, sample }) }
+priv fn FoliageBends.offer(mut b: FoliageBends, key: u64, sample: BendSample) {
+    if sample.press > 0.0f32 { b.candidates.push(BendCandidate { key, sample }) }
 }
 
 /// Takes the volumes of a running game `alpha` through its tick, in the order of their names, and
 /// those that still rise where one is gone. `reset` says that nothing moved, as after a cut.
 pub fn FoliageBends.load(mut b: FoliageBends, mut f: FrameBlock, game: [GameBend], fading: [GameBend], alpha: f32, reset: bool) {
     b.turn()
-    for g in game { b.offer(g.key, b.candidates.len(), g.sample(alpha)) }
+    for g in game { b.offer(g.key, g.sample(alpha)) }
     let first = b.candidates.len()
-    for g in fading { b.offer(0u64, b.candidates.len(), g.sample(alpha)) }
+    for g in fading { b.offer(0u64, g.sample(alpha)) }
     // Of the rising ones the strongest come first.
     let rising = b.candidates.slice_mut(first, b.candidates.len())
     rising.sort_by({ x, y => rank_of(y.sample.press).cmp(rank_of(x.sample.press)) })
-    for i in first..b.candidates.len() { b.candidates[i].order = i }
     b.settle(mut f, reset)
 }
 
@@ -192,37 +196,70 @@ pub fn FoliageBends.load_still(mut b: FoliageBends, mut f: FrameBlock, scene: [B
     b.turn()
     for i in 0u64..scene.len() {
         let key = if scene[i].key == 0u64 { (i + 1u64) << 1u64 } else { scene[i].key }
-        b.offer(key, i, scene[i])
+        b.offer(key, scene[i])
     }
     b.settle(mut f, reset)
 }
 
-/// Keeps the volumes that matter most around the camera, and writes both halves of the rows.
+/// Consecutive rows may share one extent and their response parameters.
+/// Split any incompatible samples to keep their original data.
+@budget(max_heap_allocs: 0)
+priv fn after_track(rows: [BendCandidate], first: u64, packing: BendPacking) -> u64 {
+    let width = packing.samples()
+    let end = first + 1u64
+    if width <= 1u64 { return end }
+    let head: view BendSample = rows[first].sample
+    if head.track == 0u64 { return end }
+    let shared = packing.shared.common_dimension(head.size)
+    while end < rows.len() && end - first < width {
+        let next: view BendSample = rows[end].sample
+        if next.track != head.track || packing.shared.common_dimension(next.size) != shared || next.edge != head.edge
+            || next.flex != head.flex || next.splay != head.splay { break }
+        end += 1u64
+    }
+    end
+}
+
+/// Rank whole tracks by their strongest pose. Keep every live release in the original
+/// order for press composition, motion matching, piece bounds and shadow invalidation.
 priv fn FoliageBends.settle(mut b: FoliageBends, mut f: FrameBlock, reset: bool) {
-    let n = b.candidates.len()
     b.order.clear()
-    if n > BEND_ROWS {
+    let first = 0u64
+    while first < b.candidates.len() {
+        b.order.push(first)
+        first = after_track(b.candidates, first, b.packing)
+    }
+    if b.order.len() > BEND_ROWS {
         let eye = f.row_at(OFF_FRAME_EYE).truncate()
         let view = f.row_at(OFF_FRAME_VIEW).truncate()
-        // The highest score first, and of equal ones the first.
-        for i in 0u64..n {
-            let score = bend_score(b.candidates[i].sample, eye, view)
-            b.order.push(((0xffff_ffffu64 - rank_of(score)) << 32u64) | i)
+        for k in 0u64..b.order.len() {
+            let i = b.order[k]
+            let score = 0.0f32
+            for j in i..after_track(b.candidates, i, b.packing) {
+                score = pe_math.f32_max(score, bend_score(b.candidates[j].sample, eye, view))
+            }
+            b.order[k] = ((0xffff_ffffu64 - rank_of(score)) << 32u64) | i
         }
         b.order.sort_unstable()
         b.order.truncate(BEND_ROWS)
         for i in 0u64..BEND_ROWS { b.order[i] = b.order[i] & 0xffff_ffffu64 }
         b.order.sort_unstable()
-    } else {
-        for i in 0u64..n { b.order.push(i) }
     }
-    for i in b.order {
-        b.keys.push(b.candidates[i].key)
-        b.rows.push(bend_row(b.candidates[i].sample))
+    for k in 0u64..b.order.len() {
+        let i = b.order[k]
+        b.order[k] = b.rows.len()
+        for j in i..after_track(b.candidates, i, b.packing) {
+            b.keys.push(b.candidates[j].key)
+            b.rows.push(bend_row(b.candidates[j].sample))
+        }
     }
     if reset {
         b.last.clear()
         b.last_keys.clear()
+        if b.packing.width != .One {
+            b.prior_order.clear()
+            for index in b.order { b.prior_order.push(index) }
+        }
         for i in 0u64..b.rows.len() {
             b.last.push(b.rows[i])
             b.last_keys.push(b.keys[i])
@@ -238,19 +275,30 @@ priv fn FoliageBends.settle(mut b: FoliageBends, mut f: FrameBlock, reset: bool)
 }
 
 fn FoliageBends.write(b: FoliageBends, mut f: FrameBlock) {
-    f.words(OFF_FRAME_BEND_HDR, [b.rows.len().to_u32(), b.last.len().to_u32(), b.stirred[0u64], b.stirred[1u64]])
-    write_bends(mut f, OFF_FRAME_BENDS, b.rows)
-    write_bends(mut f, OFF_FRAME_BENDS + BEND_ROWS * 64u64, b.last)
+    // Ordinary rows map one-to-one. Only grouped rows need an index
+    // from the preceding frame.
+    let previous = if b.packing.width != .One { b.prior_order.len() } else { b.last.len() }
+    f.words(OFF_FRAME_BEND_HDR, [b.order.len().to_u32(), previous.to_u32(), b.stirred[0u64], b.stirred[1u64]])
+    write_bends(mut f, 0u64, b.rows, b.order)
+    write_bends(mut f, BEND_ROWS, b.last, b.prior_order)
+    if b.packing.width != .One {
+        if !b.order.is_empty() { b.packing.write_group(mut f, 0u64, b.rows.view_of(), b.order.view_of()) }
+        if !b.prior_order.is_empty() { b.packing.write_group(mut f, BEND_ROWS, b.last.view_of(), b.prior_order.view_of()) }
+    }
 }
 
-priv fn write_bends(mut f: FrameBlock, at: u64, rows: Vec<BendRow>) {
+@budget(max_heap_allocs: 0)
+priv fn write_bends(mut f: FrameBlock, first: u64, rows: [BendRow], order: [u64]) {
+    let direct = order.is_empty()
+    let count = if direct { rows.len() } else { order.len() }
     for i in 0u64..BEND_ROWS {
-        let r = if i < rows.len() { rows[i] } else { BendRow {} }
-        let to = at + i * 64u64
-        f.row(to, r.base)
-        f.row(to + 16u64, r.turn)
-        f.row(to + 32u64, r.size)
-        f.row(to + 48u64, r.reach)
+        let slot = first + i
+        let head = if i < count { rows[if direct { i } else { order[i] }] } else { BendRow {} }
+        let to = OFF_FRAME_BENDS + slot * 64u64
+        f.row(to, head.base)
+        f.row(to + 16u64, head.turn)
+        f.row(to + 32u64, head.size)
+        f.row(to + 48u64, head.reach)
     }
 }
 

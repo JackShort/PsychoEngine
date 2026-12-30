@@ -3,6 +3,31 @@
 /// and normals for a range of the model's original vertices.
 namespace pe_render
 
+/// Optional load-time provider result. An empty setup needs no storage
+/// beyond the three vector headers and leaves the stock shaders alone.
+pub struct VertexSetup {
+    pub bindings: Vec<VertexMotion> = []
+    pub charts: Vec<VertexChart> = []
+    pub terms: Vec<VertexTerm> = []
+}
+
+/// Per-target inclusion mask for a model piece's material coordinates.
+pub struct VertexChart {
+    pub model: u64
+    pub piece: u64
+    pub fit: Vec<bool>
+}
+
+pub fn LivingModels.fit_charts(mut living: LivingModels, charts: [VertexChart]) -> bool {
+    let active = false
+    for i in 0u64..charts.len() {
+        let c: view VertexChart = charts[i]
+        if c.model >= living.poses.len() || c.piece >= living.poses[c.model].shapes.len() { continue }
+        if living.poses[c.model].shapes[c.piece].fit_decal_space(c.fit) { active = true }
+    }
+    active
+}
+
 /// Stream descriptor flag bits in `model_deltas[h + 4u]`.
 pub const MOTION_FLAG_ADDITIVE: u32 = 1u32
 pub const MOTION_FLAG_DUAL_BANK: u32 = 2u32
@@ -12,6 +37,10 @@ pub const MOTION_FLAG_ANCHORED: u32 = 4u32
 pub const MOTION_FLAG_SKIN_REPLACED: u32 = 8u32
 pub const MOTION_SKIN_REPLACED_WORDS: u32 = 12u32
 pub const MOTION_SKIN_REPLACED_STRIDE: u32 = 48u32
+
+/// CPU-only PosedPiece marker, stripped by MOTION_DESCRIPTOR before upload.
+/// A replacement bank is the skin itself, independent of the cloth cutoff.
+const MOTION_REPLACEMENT: u32 = 32u32
 
 @derive(Copy)
 pub struct VertexMotion {
@@ -40,9 +69,14 @@ struct MotionRow {
     descriptor: u32
     start: u32
     bank: u32
+    /// Packed shape reference beneath a replacement descriptor, excluding its slab fallback.
+    shape: u32 = 0u32
     actor_tag: u32 = 0u32
     submitted: u32 = 0u32
     sent: bool = false
+    /// Publishing an address does not guarantee any vertex has been written.
+    whole_skin: bool = false
+    ready_skin: bool = false
     parity: u32 = 0u32
 }
 
@@ -75,7 +109,9 @@ fn PiecePoses.anchor_start(p: PiecePoses) -> u64 { p.room - 2u64*p.anchors.len()
 /// have its own visibility history without advancing the simulation.
 fn PiecePoses.resolve_anchor(mut p: PiecePoses, refs: u32, inner: u32, fresh: bool) {
     let row = ((refs >> 8u32) & 0x7fffffu32).to_u64() - 1u64
-    if row < p.anchor_start() { return }
+    // A dynamic descriptor is before the anchor span or past all
+    // fixed rows. Neither location belongs to an anchored garment.
+    if row < p.anchor_start() || row >= p.room { return }
     let at = (row - p.anchor_start()) / 2u64
     let words = p.anchors[at].words
     words[2u64] = if fresh { words[1u64] } else { words[6u64] }
@@ -268,57 +304,146 @@ pub fn LivingModels.motion_gpu_joint_slice(l: view LivingModels, index: u64) -> 
     .Some((base + skin_offset, jcount))
 }
 
+/// A replacement uses the same draw-time shape rows as a skinned piece,
+/// including signed chart tags, wrinkles and layered paint. Its stream owns
+/// the outer reference, so the ordinary draw did not request these shapes.
+priv fn LivingModels.skin_shape(mut l: LivingModels, index: u64) -> u32 {
+    let piece = l.motion[index].piece
+    let part = l.posed.pieces[piece].part
+    if part == 0u32 { return 0u32 }
+    let fine = l.motion[index].binding.fine
+    let base = l.posed.pieces[piece].morph
+    let high = l.posed.pieces[piece].detail_morph
+    let detail = fine && high & SHAPES_OF_DETAIL != 0u32
+    let fresh = (if fine { high } else { base }) & MOTION_FRESH != 0u32
+    let active = if fresh { SHAPES_NOW } else { SHAPES_NOW | SHAPES_BEFORE }
+    if (if detail { high } else { base }) & active == 0u32 { return 0u32 }
+    if l.motion_pose(index) is .None { return 0u32 }
+    let ask = PoseAsk {
+        part, piece: l.motion[index].binding.piece.to_u32(), skinned: false, shaped: true, detail, fresh
+        slab: l.motion[index].slab
+    }
+    let (_, shape) = l.posed.send(l.poses, ask)
+    shape
+}
+
+/// Run after the picture has allocated its ordinary shape rows, before the
+/// existing diff upload. Only re-point a descriptor if its inner row moved.
+fn LivingModels.resolve_skin_shapes(mut l: LivingModels, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    for n in 0u64..l.replaced_skin_streams.len() {
+        let i = l.replaced_skin_streams[n]
+        if !l.motion[i].sent { continue }
+        let shape = l.skin_shape(i)
+        if shape == l.motion[i].shape { continue }
+        l.motion_header[0u64].words[3u64] = if shape != 0u32 { shape } else { l.motion[i].slab }
+        let bytes = std.pod.vec_as_bytes<MotionHeader>(l.motion_header)
+        k.dev.queue_write_buffer(l.table.buffer, l.motion[i].descriptor * 16u32 + 12u32, bytes[12u64..16u64])?
+        l.motion[i].shape = shape
+    }
+}
+
+/// Descriptor word offset and source span length for a replacement job.
+/// A slab can occupy the shape header's length word, so supply the real
+/// span length separately. Zero vertices means no morph reads are needed.
+@budget(max_heap_allocs: 0)
+pub fn LivingModels.motion_gpu_shape(l: view LivingModels, index: u64) -> (u32, u32) {
+    if index >= l.motion.len() { return (0u32, 0u32) }
+    let row: view MotionRow = l.motion[index]
+    if !row.sent || row.shape == 0u32 { return (0u32, 0u32) }
+    let piece: view PosedPiece = l.posed.pieces[row.piece]
+    if piece.part == 0u32 { return (0u32, 0u32) }
+    let slot = l.posed.parts[piece.part.to_u64() - 1u64].model.to_u64()
+    let s: view PoseShape = l.poses[slot].shapes[row.binding.piece]
+    if row.binding.fine && piece.detail_morph & SHAPES_OF_DETAIL != 0u32 {
+        if s.detail is .Some(span) { return (row.descriptor * 4u32, span.vertices) }
+    } else if s.span is .Some(span) { return (row.descriptor * 4u32, span.vertices) }
+    (0u32, 0u32)
+}
+
+/// Queue a skin job for the current publication. These jobs are encoded
+/// before HWRT refits. Partial jobs remain usable only for rasterization.
+pub fn LivingModels.register_skin_job(
+    mut l: LivingModels, index: u64, epoch: u32, dst_word: u32, count: u32, move job: VertexJob
+) -> bool {
+    if index >= l.motion.len() || job.groups[0u64] == 0u32 || job.groups[1u64] == 0u32 { return false }
+    let row: view MotionRow = l.motion[index]
+    if !row.sent || !row.binding.replace_skin || row.submitted != epoch || count == 0u32 ||
+        count > row.binding.count || dst_word != (row.start + row.bank * row.parity) / 4u32 { return false }
+    let ready = row.whole_skin && row.binding.count == count
+    l.register_vertex_job(move job)
+    l.motion[index].ready_skin = ready
+    true
+}
+
 /// Returns `(buffer, first_vertex, byte_stride)` pointing at the active current deformed vertex
 /// bank of a `replace_skin` stream for zero-copy HWRT BLAS refit sharing.
 pub fn LivingModels.motion_current_bank_view(l: view LivingModels, index: u64) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
+    if index >= l.motion.len() || !l.motion[index].ready_skin { return .None }
+    l.skin_bank_address(index)
+}
+
+/// A producer can describe its own pending, complete write before the
+/// draw. Other consumers must wait until register_skin_job succeeds.
+pub fn LivingModels.planned_skin_bank(
+    l: view LivingModels, index: u64, epoch: u32, dst_word: u32, count: u32
+) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
     if index >= l.motion.len() { return .None }
     let row: view MotionRow = l.motion[index]
-    if !row.sent || !row.binding.replace_skin { return .None }
-    let now = row.start + row.bank * row.parity
-    .Some((l.table.buffer, now / MOTION_SKIN_REPLACED_STRIDE, MOTION_SKIN_REPLACED_STRIDE))
+    if row.submitted != epoch || row.binding.count != count ||
+        (row.start + row.bank * row.parity) / 4u32 != dst_word { return .None }
+    l.skin_bank_address(index)
+}
+
+priv fn LivingModels.skin_bank_address(l: view LivingModels, index: u64) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
+    let row: view MotionRow = l.motion[index]
+    if !row.sent || !row.whole_skin || !row.binding.replace_skin { return .None }
+    let now = row.start.to_u64() + row.bank.to_u64() * row.parity.to_u64()
+    let stride = MOTION_SKIN_REPLACED_STRIDE.to_u64()
+    if now % stride != 0u64 || row.bank.to_u64() != row.binding.count.to_u64() * stride ||
+        now + row.bank.to_u64() > l.table.buffer.size { return .None }
+    .Some((l.table.buffer, (now / stride).to_u32(), MOTION_SKIN_REPLACED_STRIDE))
 }
 
 /// Strictly O(1) check indicating whether any `SKIN_REPLACED` deformer stream exists.
 pub fn LivingModels.has_replaced_skin_streams(l: view LivingModels) -> bool {
-    l.replaced_skin_streams > 0u32
+    !l.replaced_skin_streams.is_empty()
 }
 
 /// Number of allocated `SKIN_REPLACED` deformer streams (0 for unopted LBS scenes).
 pub fn LivingModels.replaced_skin_stream_count(l: view LivingModels) -> u32 {
-    l.replaced_skin_streams
+    l.replaced_skin_streams.len().to_u32()
 }
 
-/// Looks up the active `SKIN_REPLACED` deformed vertex bank for `actor_tag` (`HwrtSkinnedCharacter.custom_id`).
-/// Returns `.None` in O(1) when no `SKIN_REPLACED` streams exist; otherwise scans only opted-in streams.
-pub fn LivingModels.replaced_skin_bank_for_tag(l: view LivingModels, actor_tag: u32) -> Option<(pe_gpu_abi.Buffer, u32, u32)> {
-    if l.replaced_skin_streams == 0u32 || actor_tag == 0u32 { return .None }
-    for i in 0u64..l.motion.len() {
-        let row: view MotionRow = l.motion[i]
-        if row.sent && row.binding.replace_skin && row.actor_tag == actor_tag {
-            let now = row.start + row.bank * row.parity
-            return .Some((l.table.buffer, now / MOTION_SKIN_REPLACED_STRIDE, MOTION_SKIN_REPLACED_STRIDE))
-        }
+/// Called only on the compact list of opted-in streams, after VertexDeform.
+@budget(max_heap_allocs: 0)
+fn LivingModels.completed_bank(l: view LivingModels, i: u64) -> Option<pe_plugin.DeformedBlasView> {
+    let .Some((buffer, first_vertex, byte_stride)) = l.motion_current_bank_view(i) else { return .None }
+    if l.motion[i].actor_tag == 0u32 { return .None }
+    .Some(pe_plugin.DeformedBlasView {
+        actor_tag: l.motion[i].actor_tag, buffer, first_vertex,
+        vertex_count: l.motion[i].binding.count, byte_stride
+    })
+}
+
+/// Patch hosts use their own vertex numbering until explicitly released,
+/// including while all pieces are clear. Only consulted at registration.
+@budget(max_heap_allocs: 0)
+pub fn LivingModels.patch_target(l: view LivingModels, actor: u64) -> bool {
+    // #if pe-mesh-patches
+    for host in l.patch_hosts {
+        if host.actor_index() == actor { return true }
     }
-    .None
+    // #endif pe-mesh-patches
+    false
 }
 
 /// Collects all active `SKIN_REPLACED` deformed vertex bank descriptors for external acceleration
 /// structure builders (`pe_plugin.DeformedBlasView`). Strictly O(1) zero-alloc when dormant.
 pub fn LivingModels.collect_replaced_skin_blas_views(l: view LivingModels) -> Vec<pe_plugin.DeformedBlasView> {
-    if l.replaced_skin_streams == 0u32 { return Vec.new<pe_plugin.DeformedBlasView>() }
-    let out = Vec.with_capacity<pe_plugin.DeformedBlasView>(l.replaced_skin_streams.to_u64())
-    for i in 0u64..l.motion.len() {
-        let row: view MotionRow = l.motion[i]
-        if row.sent && row.binding.replace_skin && row.actor_tag != 0u32 {
-            let now = row.start + row.bank * row.parity
-            out.push(pe_plugin.DeformedBlasView {
-                actor_tag: row.actor_tag
-                buffer: l.table.buffer
-                first_vertex: now / MOTION_SKIN_REPLACED_STRIDE
-                vertex_count: row.bank / MOTION_SKIN_REPLACED_STRIDE
-                byte_stride: MOTION_SKIN_REPLACED_STRIDE
-            })
-        }
+    if l.replaced_skin_streams.is_empty() { return Vec.new<pe_plugin.DeformedBlasView>() }
+    let out = Vec.with_capacity<pe_plugin.DeformedBlasView>(l.replaced_skin_streams.len())
+    for i in l.replaced_skin_streams {
+        if l.completed_bank(i) is .Some(bank) { out.push(bank) }
     }
     move out
 }
@@ -338,14 +463,24 @@ pub fn LivingModels.allocate_motion_stream_raw(
     if key.count == 0u32 { return .Err("vertex motion stream requires non-zero vertex count") }
     if key.anchored { return .Err("dynamic allocation does not support anchored streams") }
     if piece >= l.posed.pieces.len() { return .Err("posed piece index out of range") }
-    let desc_byte = align_up_16(l.table_tail)
-    let desc_row = desc_byte / TABLE_ROW
+    // There is one descriptor per piece and detail level. Never replace
+    // live cloth, or attach a stream to a host whose vertex numbers change.
+    for other in l.motion {
+        if other.piece == piece && other.binding.fine == key.fine && (key.replace_skin || other.binding.replace_skin) {
+            return .Err("skin replacement conflicts with an existing vertex stream")
+        }
+    }
+    if l.patch_target(key.actor) { return .Err("mesh patches cannot share a host with a vertex stream") }
+    let tail = align_up_16(l.table_tail)
+    let reserved = key.replace_skin && l.skin_header_next < l.skin_header_end
+    let desc_row = if reserved { l.skin_header_next.to_u64() } else { tail / TABLE_ROW }
     if desc_row + 1u64 > 0x7fffffu64 {
         return .Err("model deformation descriptor table limit exceeded")
     }
     let stride = motion_bank_stride(key).to_u64()
     let bank = key.count.to_u64() * stride
-    let bank_start = if key.replace_skin { align_up_48(desc_byte + 32u64) } else { desc_byte + 32u64 }
+    let after_header = if reserved { tail } else { tail + 32u64 }
+    let bank_start = if key.replace_skin { align_up_48(after_header) } else { after_header }
     let new_tail = bank_start + 2u64 * bank
     if new_tail > l.table_limit {
         return .Err("model deformation stream exceeds storage buffer binding limit")
@@ -372,6 +507,8 @@ pub fn LivingModels.allocate_motion_stream_raw(
         k.release_buffer(.Geometry, old_buf)
         l.table = SentRows.over(next_buf, l.posed.room * TABLE_ROW, .Geometry, usage)
     }
+    // A rejected allocation leaves this pair available for the next try.
+    if reserved { l.skin_header_next += 2u32 }
     l.table_tail = align_up_16(new_tail)
     if l.motion_header.is_empty() {
         l.motion_header.push(MotionHeader { words: [0u32; 8] })
@@ -381,7 +518,7 @@ pub fn LivingModels.allocate_motion_stream_raw(
         binding: key, piece, sections, slab, descriptor: desc_row.to_u32()
         start: bank_start.to_u32(), bank: bank.to_u32(), actor_tag
     })
-    if key.replace_skin { l.replaced_skin_streams += 1u32 }
+    if key.replace_skin { l.replaced_skin_streams.push(idx) }
     .Ok(idx)
 }
 
@@ -451,7 +588,9 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     write_bank(mut l,mut k,now,samples) catch {
         _ => return .Err("failed to upload current surface")
     }
-    l.publish_motion(mut k, index, epoch, first, (samples.len()/per_vert).to_u32(), now, old)
+    l.publish_motion(mut k, index, epoch, first, (samples.len()/per_vert).to_u32(), now, old)?
+    if replace_skin { l.motion[index].ready_skin = l.motion[index].whole_skin }
+    .Ok(())
 }
 
 /// Storage used by a compute pass to write the same displacement banks
@@ -474,7 +613,10 @@ pub fn LivingModels.gpu_motion(mut l: LivingModels, mut k: Keeper, index: u64, e
     }
     let current = epoch & 1u32
     let now = start + bank*current
-    let old = if cut || !sent { now } else { start + bank*(1u32-current) }
+    // Compute producers have no explicit prior sample after a missing
+    // exposure. CPU producers may supply one, even on the first frame.
+    let gap = l.motion[index].binding.replace_skin && epoch.wrapping_sub(l.motion[index].submitted) > 1u32
+    let old = if cut || !sent || gap { now } else { start + bank*(1u32-current) }
     l.publish_motion(mut k, index, epoch, first, count, now, old)?
     .Ok(now/4u32)
 }
@@ -498,7 +640,12 @@ priv fn LivingModels.publish_motion(mut l: LivingModels, mut k: Keeper, index: u
     let travel = std.f32.to_bits(binding.travel)
     if binding.replace_skin {
         if l.motion_header.is_empty() { l.motion_header.push(MotionHeader { words: [0u32; 8] }) }
-        l.motion_header[0u64].words = [first,now/4u32,old/4u32,slab,MOTION_FLAG_SKIN_REPLACED,count,0u32,travel]
+        key |= MOTION_REPLACEMENT
+        l.motion[index].whole_skin = first == binding.first && count == binding.count
+        l.motion[index].ready_skin = false
+        if old == now { key |= MOTION_FRESH }
+        let inner = if l.motion[index].shape != 0u32 { l.motion[index].shape } else { slab }
+        l.motion_header[0u64].words = [first,now/4u32,old/4u32,inner,MOTION_FLAG_SKIN_REPLACED,count,0u32,travel]
         k.dev.queue_write_buffer(l.table.buffer,descriptor*16u32,std.pod.vec_as_bytes<MotionHeader>(l.motion_header)) catch {
             _ => return .Err("failed to upload skin-replaced surface descriptor")
         }

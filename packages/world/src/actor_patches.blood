@@ -1,0 +1,244 @@
+namespace world
+
+// #if pe-mesh-patches
+/// The plugin interprets this JSON. Poses only retain the exact bytes and
+/// the actor generation they belong to, independent of presentation order.
+pub struct ActorPatch {
+    pub who: ActorId
+    pub payload: std.Cow<str>
+}
+
+/// Sorted by stable actor number, independent of the changing presentation order.
+/// Both the sparse index and each immutable JSON payload are shared separately.
+struct PatchSet {
+    rows: Option<std.Cow<Vec<ActorPatch>>> = .None
+}
+
+/// An empty set owns no allocation, including inside a fresh checkpoint.
+/// Compare the shared allocation rather than a serial number when seeking
+/// across branches of a recording.
+@budget(max_heap_allocs: 0)
+pub fn Poses.patch_snapshot(p: view Poses) -> Option<std.Cow<Vec<ActorPatch>>> {
+    p.patch_now.rows.clone()
+}
+
+@budget(max_heap_allocs: 0)
+fn PatchSet.shares(s: view PatchSet, other: view PatchSet) -> bool {
+    let .Some(a) = s.rows else { return other.rows is .None }
+    let .Some(b) = other.rows else { return false }
+    a.shares(b)
+}
+
+priv fn patch_lower(rows: view Vec<ActorPatch>, number: u32) -> u64 {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if rows[mid].who.index < number { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn PatchSet.at(s: view PatchSet, number: u32) -> Option<view str> {
+    let .Some(shared) = s.rows else { return .None }
+    let rows: view Vec<ActorPatch> = shared.view()
+    let i = patch_lower(rows, number)
+    if i == rows.len() || rows[i].who.index != number { return .None }
+    .Some(rows[i].payload.view())
+}
+
+priv fn PatchSet.shared(s: view PatchSet, number: u32) -> Option<std.Cow<str>> {
+    let .Some(shared) = s.rows else { return .None }
+    let rows: view Vec<ActorPatch> = shared.view()
+    let i = patch_lower(rows, number)
+    if i == rows.len() || rows[i].who.index != number { return .None }
+    .Some(rows[i].payload.clone())
+}
+
+priv fn PatchSet.put(mut s: PatchSet, who: ActorId, next: Option<std.Cow<str>>) -> bool {
+    let .Some(owned) = s.rows.take() else {
+        let .Some(payload) = next else { return false }
+        s.rows = .Some(std.Cow.new([ActorPatch { who, payload: payload.clone() }]))
+        return true
+    }
+    let rows = move owned
+    let current: view Vec<ActorPatch> = rows.view()
+    let i = patch_lower(current, who.index)
+    let found = i < current.len() && current[i].who.index == who.index
+    let .Some(payload) = next else {
+        if !found { s.rows = .Some(move rows); return false }
+        if current.len() == 1u64 { return true }
+        let items = rows.edit()
+        // lower returned a live row.
+        let _ = items[0u64].remove(i) catch { _ => { s.rows = .Some(move rows); return false } }
+        s.rows = .Some(move rows)
+        return true
+    }
+    if found {
+        let old: view ActorPatch = current[i]
+        if old.who == who && (old.payload.shares(payload) || old.payload.view() == payload.view()) {
+            s.rows = .Some(move rows)
+            return false
+        }
+    }
+    let row = ActorPatch { who, payload: payload.clone() }
+    let items = rows.edit()
+    // lower returns 0..len inclusive, including append.
+    if found { items[0u64][i] = move row }
+    else { items[0u64].insert(i, move row) catch { _ => { s.rows = .Some(move rows); return false } } }
+    s.rows = .Some(move rows)
+    true
+}
+
+priv fn Poses.patch_owner(p: view Poses, place: u64) -> ActorId {
+    let index = p.numbers.view()[place]
+    ActorId { index, generation: p.lives.view()[index.to_u64()] }
+}
+
+fn Poses.patch_at(p: view Poses, place: u64, before: bool) -> Option<view str> {
+    if before {
+        if p.patch_before.rows is .None { return .None }
+        return p.patch_before.at(p.numbers.view()[place])
+    }
+    if p.patch_now.rows is .None { return .None }
+    p.patch_now.at(p.numbers.view()[place])
+}
+
+fn Poses.apply_patch(mut p: Poses, place: u64, next: Option<std.Cow<str>>) {
+    let who = p.patch_owner(place)
+    if p.patch_now.put(who, next) {
+        let _ = p.touch(who)
+    }
+}
+
+/// Reuse never inherits patches from the previous occupant of the slot.
+fn Poses.forget_patch(mut p: Poses, index: u64) {
+    if p.patch_now.rows is .None && p.patch_before.rows is .None { return }
+    let who = ActorId { index: index.to_u32(), generation: p.lives.view()[index] }
+    let .Some(place) = p.place_of(who) else { return }
+    p.apply_patch(place, .None)
+    let _ = p.patch_before.put(who, .None)
+}
+
+fn Poses.jump_patch(mut p: Poses, place: u64) {
+    if p.patch_now.shares(p.patch_before) { return }
+    let who = p.patch_owner(place)
+    let now = p.patch_now.shared(who.index)
+    let _ = p.patch_before.put(who, now)
+}
+
+/// Reloads and level transfers can reassign both numbers and generations.
+/// The caller has already matched the actor by name.
+fn Poses.carry_patch(mut p: Poses, place: u64, from: view Poses, there: u64, jump: bool) {
+    if from.patch_now.rows is .None && from.patch_before.rows is .None
+        && p.patch_now.rows is .None && p.patch_before.rows is .None { return }
+    let who = p.patch_owner(place)
+    let index = from.numbers.view()[there]
+    let now = from.patch_now.shared(index)
+    p.apply_patch(place, now)
+    if jump { let _ = p.patch_before.put(who, now) }
+    else { let _ = p.patch_before.put(who, from.patch_before.shared(index)) }
+}
+
+/// Changes are sparse even in a stock player. A motion-only tick never
+/// reserves or copies a payload slot per actor. Repeated writes coalesce
+/// before touching poses, so a set followed by a clear can be a no-op.
+struct PatchWish {
+    actor: u64
+    payload: Option<std.Cow<str>>
+}
+
+priv fn patch_slot(rows: [PatchWish], actor: u64) -> u64 {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if rows[mid].actor < actor { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// A script can recycle a slot while an earlier edit is still pending.
+fn TickWishes.cancel_patch(mut w: TickWishes, actor: u64) {
+    if w.patches.is_empty() { return }
+    let i = patch_slot(w.patches.view_of(), actor)
+    if i < w.patches.len() && w.patches[i].actor == actor {
+        let _ = w.patches.remove(i) catch { _ => return }
+    }
+}
+
+fn Arcade.discard_patch(mut a: Arcade, actor: u64) {
+    a.wishes.cancel_patch(actor)
+    a.poses.forget_patch(actor)
+}
+
+fn Arcade.wish_patch(mut a: Arcade, actor: u64, move payload: Option<std.Cow<str>>) -> Result<(), str> {
+    if payload is .None && a.poses.patch_now.rows is .None {
+        a.wishes.cancel_patch(actor)
+        return .Ok(())
+    }
+    let i = patch_slot(a.wishes.patches.view_of(), actor)
+    if i < a.wishes.patches.len() && a.wishes.patches[i].actor == actor {
+        a.wishes.patches[i].payload = move payload
+    } else {
+        a.wishes.patches.insert(i, PatchWish { actor, payload: move payload }) catch {
+            _ => return .Err("modelPatch: cannot queue this edit")
+        }
+    }
+    .Ok(())
+}
+
+fn Arcade.apply_patch_wishes(mut a: Arcade, edits: [PatchWish]) -> Result<(), str> {
+    for i in 0u64..edits.len() {
+        let actor = edits[i].actor
+        let act = a.sdk.actor(actor)
+        let id = act.id
+        if a.runtime.locks is .Some(_) {
+            if a.runtime.frozen_actor(id) || (a.runtime.frozen("physics") && a.physics.find_body_present(id) is .Some(_)) { continue }
+        }
+        let .Some(row) = a.poses.driver_place(actor, id) else { return .Err("modelPatch: unknown driver ${id}") }
+        a.poses.apply_patch(row, edits[i].payload.clone())
+    }
+    .Ok(())
+}
+
+const MODEL_PATCH_LIMIT: u64 = 8388608u64
+
+/// Only an object is retained. A typed null row and the literal JSON null
+/// both restore the authored model. Preserve whitespace and number spelling.
+/// Recheck at the public ScriptChanges boundary, which can also be supplied
+/// independently of ScriptCommit. No model-specific schema or DOM here.
+fn patch_has_payload(r: pe.CommandRow, data: [u8]) -> Result<bool, str> {
+    let start = r.data.from.to_u64()
+    let end = r.data.to.to_u64()
+    if start > end || end > data.len() { return .Err("modelPatch: invalid data span") }
+    if r.flags == pe.ROW_NULL || r.flags == (pe.ROW_DIRECT | pe.ROW_NULL) {
+        if start != end { return .Err("modelPatch: null row has data") }
+        return .Ok(false)
+    }
+    if r.flags != pe.ROW_JSON && r.flags != (pe.ROW_DIRECT | pe.ROW_JSON) {
+        return .Err("modelPatch: expected a JSON row or null")
+    }
+    if end - start > MODEL_PATCH_LIMIT { return .Err("modelPatch: payload exceeds 8 MiB") }
+    let bytes = data[start..end]
+    let first = std.json.skip_ws(bytes, 0u64)
+    if first == bytes.len() || (bytes[first] != 123u8 && bytes[first] != 110u8) {
+        return .Err("modelPatch: expected an object or null")
+    }
+    let stop = first
+    std.json.skip_value(bytes, mut stop) catch {
+        std.json.Bad { at, expected, .. } => return .Err("modelPatch: expected ${expected} at byte ${at}")
+    }
+    if std.json.skip_ws(bytes, stop) != bytes.len() { return .Err("modelPatch: trailing data at byte ${stop}") }
+    .Ok(bytes[first] == 123u8)
+}
+
+fn read_patch(r: pe.CommandRow, data: [u8]) -> Result<Option<std.Cow<str>>, str> {
+    let present = patch_has_payload(r, data)?
+    if !present { return .Ok(.None) }
+    let payload = std.bytes.to_str(data[r.data.from.to_u64()..r.data.to.to_u64()]) catch {
+        std.Malformed { at } => return .Err("modelPatch: invalid UTF-8 at byte ${at}")
+    }
+    .Ok(.Some(std.Cow.new(move payload)))
+}
+// #endif pe-mesh-patches

@@ -1,0 +1,115 @@
+/// Build standard MAT1 vertex records from a single changed brick. The packing
+/// grid, joint interpolation and tangent basis depend only on the bind point
+/// and projection, so adjoining bricks never require a shared vertex buffer.
+namespace pe_sdf
+
+@derive(Copy, Eq)
+pub struct SculptSkin {
+    /// Indices into the host piece's skin. hi <= lo selects the first joint rigidly.
+    pub joint: u16 = 0u16
+    pub other: u16 = 0u16
+    pub lo: f32 = 0.0f32
+    pub hi: f32 = 0.0f32
+    /// Optional second non-overlapping blend from other to third.
+    pub third: u16 = 0u16
+    pub third_lo: f32 = 0.0f32
+    pub third_hi: f32 = 0.0f32
+    /// True selects one of four padded quadrants from SculptVertex.material (0..3).
+    /// Each triangle occupies one chart, including triangles that cross materials.
+    pub atlas: bool = false
+    /// UV units per bind metre. The source colour and this multiplier are both RGB8.
+    pub scale: f32 = 1.90f32
+    pub tint: [u8; 3] = [255u8; 3]
+    /// Uniform coordinate envelope. Keep constant for the lifetime of the field.
+    pub extent: f32 = 2.0f32
+}
+
+/// Return both the mirrored coordinate and its derivative sign. Padded charts
+/// turn inside their own island instead of interpolating across atlas boundaries.
+priv fn sculpt_uv(at: f32, atlas: bool, high: bool) -> (f32, f32) {
+    if !atlas { return (at, 1.0f32) }
+    let centre = if high { 0.75f32 } else { 0.25f32 }
+    let x = std.f32.rem_euclid(at + 0.21f32, 0.84f32)
+    if x < 0.42f32 { (centre + x - 0.21f32, 1.0f32) }
+    else { (centre + 0.63f32 - x, -1.0f32) }
+}
+
+priv fn sculpt_corner(v: SculptVertex, skin: SculptSkin, axis: u64, island: u32) -> art.ModelVertex {
+    let p = v.position
+    let n = v.normal.normalize_or_zero()
+    let a = if axis == 0u64 { pe_math.Vec3.unit_z().neg() } else { pe_math.Vec3.unit_x() }
+    let b = if axis == 1u64 { pe_math.Vec3.unit_z().neg() } else { pe_math.Vec3.unit_y() }
+    let (u, du) = sculpt_uv(p.dot(a) * skin.scale, skin.atlas, island & 1u32 != 0u32)
+    let (w, dv) = sculpt_uv(p.dot(b) * skin.scale, skin.atlas, island & 2u32 != 0u32)
+    let out = art.ModelVertex.new(p, n, pe_math.Vec2.new(u, w))
+    for channel in 0u64..3u64 {
+        let c = v.tint[channel].to_u32() * skin.tint[channel].to_u32()
+        out.color[channel] = ((c + 127u32) / 255u32).to_u8()
+    }
+    // Orthogonal to both the scalar V gradient and the smooth surface normal.
+    // Unlike a sum over just this brick's faces, this is identical at both copies of a seam.
+    let t = b.cross(n).normalize_or_zero()
+    if t.length_squared() < 0.5f32 { t = a }
+    if t.dot(a) * du < 0.0f32 { t = t.neg() }
+    out.tangent = [
+        std.f32.round(t.x * 127.0f32).to_i8()
+        std.f32.round(t.y * 127.0f32).to_i8()
+        std.f32.round(t.z * 127.0f32).to_i8()
+        if n.cross(t).dot(b) * dv < 0.0f32 { -127i8 } else { 127i8 }
+    ]
+    let upper = skin.third_hi > skin.third_lo && p.y >= skin.third_lo
+    let (base, target, lo, hi) = if upper { (skin.other, skin.third, skin.third_lo, skin.third_hi) }
+        else { (skin.joint, skin.other, skin.lo, skin.hi) }
+    out.joints[0u64] = base
+    if hi > lo && target != base {
+        let x = pe_math.f32_clamp((p.y - lo) / (hi - lo), 0.0f32, 1.0f32)
+        let weight = std.f32.round(255.0f32 * x * x * (3.0f32 - 2.0f32 * x)).to_u8()
+        if weight == 255u8 { out.joints[0u64] = target }
+        else if weight > 0u8 {
+            out.joints[1u64] = target
+            out.weights = [255u8 - weight, weight, 0u8, 0u8]
+        }
+    }
+    out
+}
+
+fn sculpt_patch(b: view SculptBrick, skin: SculptSkin, slot: u32) -> Result<pe_render.MeshPatch, str> {
+    if b.indices.is_empty() { return .Ok(pe_render.MeshPatch { slot }) }
+    let count = b.vertices.len()
+    if count > SCULPT_MAX_BRICK_VERTICES || b.indices.len() > SCULPT_MAX_BRICK_INDICES ||
+        b.indices.len() % 3u64 != 0u64 {
+        return .Err("invalid sculpt mesh size")
+    }
+    for v in b.vertices {
+        if !v.position.is_finite() || !v.normal.is_finite() || v.normal.length_squared() < 0.000001f32 ||
+            v.position.abs().max_element() > skin.extent || (skin.atlas && v.material > 3u32) {
+            return .Err("invalid sculpt vertex, projection extent or material index")
+        }
+    }
+    let vertices = Vec.with_capacity<art.ModelVertex>(count)
+    let indices = Vec.with_capacity<u32>(b.indices.len())
+    // Three dominant axes and four possible texture islands per shared corner.
+    let corners = Vec.filled<[u32; 12]>(count, [std.u32.MAX; 12])
+    for face in 0u64..b.indices.len() / 3u64 {
+        let k = face * 3u64
+        let ids = [b.indices[k].to_u64(), b.indices[k + 1u64].to_u64(), b.indices[k + 2u64].to_u64()]
+        if ids[0u64] >= count || ids[1u64] >= count || ids[2u64] >= count {
+            return .Err("sculpt index outside its brick")
+        }
+        let a = b.vertices[ids[0u64]]
+        let c = b.vertices[ids[1u64]]
+        let d = b.vertices[ids[2u64]]
+        let n = c.position.sub(a.position).cross(d.position.sub(a.position)).abs()
+        let axis = if n.x > n.y && n.x > n.z { 0u64 } else if n.y > n.z { 1u64 } else { 2u64 }
+        let island = if !skin.atlas { 0u32 } else if c.material == d.material { c.material } else { a.material }
+        let chart = axis + island.to_u64() * 3u64
+        for id in ids {
+            if corners[id][chart] == std.u32.MAX {
+                corners[id][chart] = vertices.len().to_u32()
+                vertices.push(sculpt_corner(b.vertices[id], skin, axis, island))
+            }
+            indices.push(corners[id][chart])
+        }
+    }
+    .Ok(pe_render.MeshPatch { slot, vertices: move vertices, indices: move indices })
+}

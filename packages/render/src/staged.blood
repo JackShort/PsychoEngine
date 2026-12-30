@@ -29,8 +29,32 @@ pub struct PieceSamples {
     pub rows: Vec<world.ShownPieces> = []
 }
 
+/// Full and traced previews can be built from a live sample without a
+/// SceneCast. Use the same interpolation, including hidden physics bodies.
+priv struct SampledRigs {
+    rows: BodyRows
+    states: ActorStates
+}
+
+priv fn sampled_rigs(p: world.Project, sample: Option<view world.Arcade>, alpha: f32) -> Option<SampledRigs> {
+    let .Some(a) = sample else { return .None }
+    let .Some(play) = p.game.play else { return .None }
+    if play.physics.ragdolls.is_empty() { return .None }
+    let ids = Vec.new<str>()
+    for link in play.physics.ragdolls {
+        for part in link.parts { ids.push(part.body.clone()) }
+    }
+    ids.sort_by({ left: str, right: str => left.cmp(right) })
+    let rows = body_row_map(play.physics.ragdolls, ids)
+    let states = ActorStates.new(ids)
+    states.tick(a.poses)
+    let _ = states.blend(alpha)
+    .Some(SampledRigs { rows: move rows, states: move states })
+}
+
 /// The looks of a project while they become models: every shape once, whoever has it.
 priv struct Casting {
+    rigs: Option<SampledRigs> = .None
     seconds: f32 = 0.0f32
     state: ActorState = ActorState {}
     actor: Option<world.ActorPose> = .None
@@ -162,7 +186,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
     // How fine a model is depends on where it is seen from.
     let c = Casting {
         models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), book: move book, own: move own, slabs: SlabRows.new()
-        seconds, finest, issues: undrawn_places(t, env)
+        seconds, finest, issues: undrawn_places(t, env), rigs: sampled_rigs(p, sample, alpha)
     }
     let tiles: Option<GroundTiles> = match t.surfaces {
         .Some(s) => .Some(match materials {
@@ -203,7 +227,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
             }
             let whole = Heir { place: parent, opacity: 1.0f32, casts: true, decals: true, bounces: true }
             c.parts = 0u32
-            c.part(p, library, v, whole, FIRST_TAG + i.to_u32(), "entities.${e.id}.Visual")
+            c.part(p, library, v, whole, FIRST_TAG + i.to_u32(), "entities.${e.id}.Visual", e.id, sample)
         }
     }
     if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
@@ -242,8 +266,20 @@ pub fn undrawn_places(t: world.Terrain, env: world.Environment) -> Vec<world.Iss
     out
 }
 
+priv fn Casting.sample_bones(c: Casting, p: world.Project, sample: Option<view world.Arcade>, actor: str, rig: world.Rig) -> Vec<world.DrivenBone> {
+    if c.actor is .None || rig.nodes.is_empty() { return [] }
+    let .Some(set) = c.rigs else { return [] }
+    let .Some(a) = sample else { return [] }
+    let .Some(play) = p.game.play else { return [] }
+    let .Some(binding) = bind_body_rig(play.physics.ragdolls, set.rows, actor, rig) else { return [] }
+    binding.read(set.states, a.poses)
+    let BodyRig { bones, .. } = move binding
+    move bones
+}
+
 /// One part of a look and those that belong to it.
-fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.VisualSpec, from: Heir, tag: u32, path: str) {
+fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.VisualSpec, from: Heir, tag: u32, path: str,
+    actor: str = "", sample: Option<view world.Arcade> = .None) {
     let here = Heir {
         broken: match v.form { .Some(form) => .Some(form == .Broken), .None => from.broken }
         place: from.place.mul_mat4(visual_local_matrix(v))
@@ -258,7 +294,10 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     if stands && v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
-                .Some(m) => c.model(m, v, here, tag, seat, path)
+                .Some(m) => {
+                    let bones = c.sample_bones(p, sample, actor, m.file.model.rig)
+                    c.model(m, v, here, tag, seat, path, bones)
+                }
                 .None => c.lacks("${path}.asset", "this model could not be read")
             }
         } else {
@@ -267,7 +306,7 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
     }
     for i in 0u64..v.parts.len() {
         // A hidden part hides what belongs to it.
-        if v.parts[i].visible { c.part(p, library, v.parts[i], here, tag, "${path}.parts.${i}") } else { c.parts += parts_of(v.parts[i]) }
+        if v.parts[i].visible { c.part(p, library, v.parts[i], here, tag, "${path}.parts.${i}", actor, sample) } else { c.parts += parts_of(v.parts[i]) }
     }
 }
 
@@ -351,7 +390,7 @@ priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Fi
         wetness: wear.wetness ?? paint.wetness
         shading: paint.bits, slab: if paint.slab == 0u32 { .None } else { .Some(c.slabs.rows[(paint.slab >> 8u32).to_u64()]) }
         program: SurfaceProgram.all()[paint.program.to_u64()], texture: paint.texture ?? NO_TEXTURE, mean: paint.mean, proxy_albedo: gives.proxy_albedo, glow_map: paint.glow_map, glow_mean: gives.glow_mean
-        repeat: paint.repeat, uv: pe_math.Vec4.from_array(paint.uv), cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32, decals: at.decals, blend: paint.blend
+        repeat: paint.repeat, uv: pe_math.Vec4.from_array(paint.uv), cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32 || paint.custom_masked, decals: at.decals, blend: paint.blend
         transmission: paint.transmission, weight: paint.weight, lobe: paint.lobe, glass: (own.shading ?? world.Shading {}).transmission() > 0.0f32
         custom: paint.custom, params: paint.params, masked_blend: paint.masked_blend, deferred: paint.deferred, displaces: paint.displaces, swells: paint.swells
     }
@@ -397,7 +436,7 @@ priv fn material_book(p: world.Project, library: Library, materials: Option<worl
 }
 
 /// A model from a file, at the level for its size in the picture.
-fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, seat: u32, path: str) {
+fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, seat: u32, path: str, bones: [world.DrivenBone]) {
     let model = m.file.model
     let place = at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
@@ -416,8 +455,8 @@ fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir,
         }
     }
     let pose = model.rig.pose(m.tracks, clip, seconds * v.speed, looping)
-    if c.actor is .Some(actor) && (!(actor.look.animation is .None) || !(actor.look.staged is .None)) {
-        let _ = pose.controlled(model.rig, m.tracks, actor.look, place, v.speed, looping)
+    if c.actor is .Some(actor) && (!(actor.look.animation is .None) || !(actor.look.staged is .None) || bones.len() > 0u64) {
+        let _ = pose.controlled(model.rig, m.tracks, actor.look, place, v.speed, looping, bones)
     }
     if at.broken == .Some(true) {
         // ShownPieces is indexed by rig node. A node may be shared by

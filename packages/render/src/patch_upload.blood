@@ -1,0 +1,125 @@
+/// Incremental updates use the same packed vertices and index address space as catalogue models.
+namespace pe_render
+
+// #if pe-mesh-patches
+
+/// One replacement triangle list. Indices are local to this list, positions
+/// are in bind space and joint numbers refer to the host piece's skin.
+/// Two empty arrays remove the slot. No material or pose is stored per slot.
+pub struct MeshPatch {
+    pub slot: u32
+    pub vertices: Vec<art.ModelVertex> = []
+    pub indices: Vec<u32> = []
+}
+
+struct PatchUpload {
+    at: [u64; 2]
+    blocks: Vec<art.CardWord>
+    words: Vec<art.CardWord>
+}
+
+/// Reuse one scratch mesh and one set of joint bins for all replacements.
+struct PatchWork {
+    vertices: Vec<art.ModelVertex> = []
+    boxes: Vec<PieceBounds>
+    regions: Vec<SkinRegion> = []
+    used: Vec<u32> = []
+}
+
+priv fn PatchWork.validate(w: view PatchWork, b: view MeshPatch, extent: f32, room: [u64; 2]) fails { PagesRefused } {
+    let n = b.vertices.len()
+    let count = b.indices.len()
+    if n < 3u64 || count == 0u64 || count % 3u64 != 0u64 || count > room[1u64] ||
+        n > room[0u64] * art.VISUAL_PACK_GROUP || art.pack_most_blocks(n) > art.VISUAL_PACK_MOST_BLOCKS {
+        fail PagesRefused { why: "invalid mesh patch size or triangle count" }
+    }
+    for v in b.vertices {
+        let pos = pe_math.Vec3.from_array(v.pos)
+        if !pos.is_finite() || pos.abs().max_element() > extent ||
+            (v.normal[0u64] == 0i8 && v.normal[1u64] == 0i8 && v.normal[2u64] == 0i8) {
+            fail PagesRefused { why: "invalid patch normal or bind position outside its extent" }
+        }
+        // Leave one exponent for rounding onto the packed power-of-two UV grid.
+        for uv in v.uv {
+            if !std.f32.is_finite(uv) || std.f32.abs(uv) > std.f32.MAX * 0.5f32 {
+                fail PagesRefused { why: "invalid patch texture coordinate" }
+            }
+        }
+        let total = 0u32
+        for j in 0u64..4u64 {
+            if v.joints[j].to_u64() >= w.boxes.len() { fail PagesRefused { why: "patch joint outside the host skin" } }
+            total += v.weights[j].to_u32()
+        }
+        // MAT1 stores three byte weights. The fourth is reconstructed from their sum.
+        if total != 255u32 { fail PagesRefused { why: "patch weights must sum to 255" } }
+    }
+    for index in b.indices {
+        if index.to_u64() >= n { fail PagesRefused { why: "patch index outside its vertex list" } }
+    }
+}
+
+fn PatchWork.pack(
+    mut w: PatchWork, mut arena: PatchArena, mut section: PatchSection, b: view MeshPatch
+) -> PatchUpload fails { PagesRefused } {
+    w.validate(b, section.extent, arena.room)?
+    w.vertices.clear()
+    w.vertices.append_copy(b.vertices)
+    // Adjacent slots must meet even if only one side of a seam was edited.
+    art.pack_snap_to(mut w.vertices, section.extent)
+    let first = section.bones.len()
+    let (crosses, low_alpha) = (false, false)
+    let lead = 0u16
+    for i in 0u64..b.indices.len() {
+        let v: view art.ModelVertex = w.vertices[b.indices[i].to_u64()]
+        if i % 3u64 == 0u64 { lead = v.joints[0u64] }
+        crosses = crosses || v.weights[0u64] != 255u8 || v.joints[0u64] != lead
+        low_alpha = low_alpha || v.color[3u64] < HOLE_ALPHA
+        let at = pe_math.Vec3.from_array(v.pos)
+        for k in 0u64..4u64 {
+            if v.weights[k] == 0u8 { continue }
+            let joint = v.joints[k].to_u64()
+            if w.boxes[joint].lo.x > w.boxes[joint].hi.x { w.used.push(joint.to_u32()) }
+            w.boxes[joint].join(PieceBounds { lo: at, hi: at })
+        }
+    }
+    if !w.regions.is_empty() { measure_skin_regions(mut w.regions, w.vertices.view_of(), b.indices.view_of()) }
+    for joint in w.used {
+        let j = joint.to_u64()
+        section.bones.push((joint, w.boxes[j]))
+        w.boxes[j] = PieceBounds {}
+        if !w.regions.is_empty() {
+            section.regions.push(w.regions[j])
+            w.regions[j] = SkinRegion {}
+        }
+    }
+    w.used.clear()
+    let span = PatchSpan { slot: b.slot, first, end: section.bones.len(), crosses, low_alpha }
+    let (blocks, words) = art.pack_card(w.vertices.view_of(), b.indices.view_of())
+    arena.allocate(blocks.len() / art.VISUAL_PACK_BLOCK, words.len(), mut span)?
+    section.spans.push(span)
+    let offset = span.blocks[0u64] << art.VISUAL_PACK_LOCAL_BITS
+    PatchUpload {
+        at: [span.blocks[0u64].to_u64(), span.words[0u64].to_u64()]
+        blocks: [art.CardWord { of: word } for word in blocks]
+        words: [art.CardWord { of: offset + word } for word in words]
+    }
+}
+
+/// Use the same per-joint area and split-box policy as an authored skin.
+/// Only small additive measurements survive an edit, never a CPU mesh.
+fn PatchSection.finish_light(mut s: PatchSection, mut bins: Vec<SkinRegion>) {
+    if s.regions.is_empty() { return }
+    let rest = PieceBounds {}
+    for i in 0u64..s.bones.len() {
+        let bone = s.bones[i]
+        rest.join(bone.1)
+        bins[bone.0.to_u64()].include(s.regions[i])
+    }
+    let shape = BouncePiece {
+        rest: BoxSpan { lo: rest.lo, hi: rest.hi }, solids: [], skinned: true, ground: false, wind: .None
+    }
+    shape.finish_skin(bins.view_of())
+    s.light.push(move shape)
+}
+
+// #endif pe-mesh-patches

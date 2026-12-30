@@ -856,6 +856,11 @@ pub struct HwrtSkinnedCharacter {
     /// Optional shared deformed vertex view `(buffer, first_vertex, byte_stride)` written by a
     /// `SKIN_REPLACED` compute deformer; skips `skin_to_blas_verts` completely when bound.
     pub external_deformed_vb: Option<(pe_gpu_abi.Buffer, u32, u32)> = .None
+    /// An automatic bank follows its publication, even when the table buffer grows.
+    living_bank: bool = false
+    /// Only the picture builder owns an entry in Models.placed. A manager
+    /// built by the caller retains its own matrix or dual-quaternion palette.
+    placed_source: Option<u64> = .None
     pub blas: pe_gpu_abi.Blas
     pub rest_vb: pe_gpu_abi.Buffer
     pub deformed_vb: pe_gpu_abi.Buffer
@@ -954,6 +959,17 @@ pub fn HwrtSkinnedCharacter.create(
     }
 }
 
+/// Mat4Gpu layout, written straight into the upload stream.
+@budget(max_heap_allocs: 0)
+priv fn hwrt_write_matrices(mut dst: [u8], mats: [pe_math.Mat4]) {
+    for i in 0u64..dst.len() / 64u64 {
+        let values = mats[i].to_cols_array()
+        for j in 0u64..16u64 {
+            art.write_u32_le(mut dst, i * 64u64 + j * 4u64, std.f32.to_bits(values[j]))
+        }
+    }
+}
+
 /// Uploads Linear-Blend bone matrices and switches the character to `.LinearBlend` skinning.
 pub fn HwrtSkinnedCharacter.upload_pose_mats(
     mut ch: HwrtSkinnedCharacter,
@@ -962,12 +978,7 @@ pub fn HwrtSkinnedCharacter.upload_pose_mats(
 ) fails { pe_gpu_abi.AbiError } {
     let n = std.num.min(mats.len(), ch.joint_count.to_u64())
     if n == 0u64 { return }
-    let bytes = Vec.with_capacity<u8>(n * 64u64)
-    for i in 0u64..n {
-        let mb = std.pod.to_bytes<pe_render.Mat4Gpu>(pe_render.Mat4Gpu.from_mat4(mats[i]))
-        for b in 0u64..mb.len() { bytes.push(mb[b]) }
-    }
-    dev.queue_write_buffer(ch.joints_mat_buf, 0u32, bytes.view_of())?
+    dev.queue_write_made(ch.joints_mat_buf, 0u32, n * 64u64, |mut to: [u8]| hwrt_write_matrices(mut to, mats))?
     ch.skin_mode = .LinearBlend
     let params = HwrtSkinParamsGpu {
         counts: u32x4(ch.vertex_count, 0u32, ch.joint_count, 0u32)
@@ -1007,11 +1018,13 @@ pub fn HwrtSkinnedCharacter.bind_external_deformed_vb(
     first_vertex: u32,
     byte_stride: u32,
 ) {
+    ch.living_bank = false
     ch.external_deformed_vb = .Some((buf, first_vertex, byte_stride))
 }
 
 /// Clears any external deformed vertex view, reverting to internal `skin_to_blas_verts`.
 pub fn HwrtSkinnedCharacter.clear_external_deformed_vb(mut ch: HwrtSkinnedCharacter) {
+    ch.living_bank = false
     ch.external_deformed_vb = .None
 }
 
@@ -1117,6 +1130,7 @@ pub struct HwrtTlasManager {
     pub static_meshes: Vec<HwrtStaticMesh>
     pub static_instances: Vec<HwrtStaticInstance>
     pub skinned_characters: Vec<HwrtSkinnedCharacter>
+    living_banks: bool = false
 }
 
 pub fn HwrtTlasManager.create(mut k: pe_render.Keeper, max_instances: u32) -> HwrtTlasManager fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
@@ -1258,23 +1272,64 @@ pub fn HwrtTlasManager.bind_deformed_blas_views(
     views: [pe_plugin.DeformedBlasView],
     motion_buf_id: u32 = 0u32,
 ) -> u32 {
+    mgr.bind_frame_banks(views, views, motion_buf_id)
+}
+
+/// With no piece number on a BLAS, only a unique tag and size can
+/// identify a bank. An explicit view has priority over an automatic one.
+@budget(max_heap_allocs: 0)
+priv fn hwrt_skin_view(views: [pe_plugin.DeformedBlasView], tag: u32, count: u32) -> Option<pe_plugin.DeformedBlasView> {
+    let at = views.len()
+    for i in 0u64..views.len() {
+        if views[i].actor_tag != tag || views[i].vertex_count != count { continue }
+        if at != views.len() { return .None }
+        at = i
+    }
+    if at == views.len() { return .None }
+    let v = views[at]
+    if v.byte_stride < 12u32 || v.byte_stride % 4u32 != 0u32 || !v.buffer.usage.has(gpu.BUF_BLAS_INPUT) { return .None }
+    if v.first_vertex.to_u64() + count.to_u64() > v.buffer.size / v.byte_stride.to_u64() { return .None }
+    .Some(v)
+}
+
+@budget(max_heap_allocs: 0)
+fn HwrtTlasManager.bind_frame_banks(
+    mut mgr: HwrtTlasManager,
+    explicit: [pe_plugin.DeformedBlasView],
+    current: [pe_plugin.DeformedBlasView],
+    motion_buf_id: u32,
+) -> u32 {
+    if !mgr.living_banks && explicit.is_empty() && current.is_empty() { return 0u32 }
     let matched = 0u32
     for ci in 0u64..mgr.skinned_characters.len() {
+        if mgr.skinned_characters[ci].living_bank {
+            mgr.skinned_characters[ci].clear_external_deformed_vb()
+        }
         let cid = mgr.skinned_characters[ci].custom_id
-        let found = for vi in 0u64..views.len() {
-            let v = views[vi]
-            if v.actor_tag != 0u32 && v.actor_tag == cid {
-                mgr.skinned_characters[ci].bind_external_deformed_vb(v.buffer, v.first_vertex, v.byte_stride)
-                matched += 1u32
-                break true
-            }
-        } else { false }
-        if !found && motion_buf_id != 0u32 {
-            if mgr.skinned_characters[ci].external_deformed_vb is .Some((ext_buf, _, _)) && ext_buf.id == motion_buf_id {
-                mgr.skinned_characters[ci].clear_external_deformed_vb()
+        let n = mgr.skinned_characters[ci].vertex_count
+        if cid == 0u32 || n == 0u32 || !mgr.skinned_characters[ci].visible { continue }
+        let active = hwrt_skin_view(explicit, cid, n)
+        if active is .Some(given) && motion_buf_id != 0u32 && given.buffer.id == motion_buf_id {
+            // An address in the rotating buffer is valid only for its frame.
+            active = hwrt_skin_view(current, cid, n)
+        } else if active is .None {
+            if mgr.skinned_characters[ci].external_deformed_vb is .Some(_) { continue }
+            active = hwrt_skin_view(current, cid, n)
+        }
+        let .Some(v) = active else { continue }
+        let unique = true
+        for j in 0u64..mgr.skinned_characters.len() {
+            if j != ci && mgr.skinned_characters[j].custom_id == cid && mgr.skinned_characters[j].vertex_count == n {
+                unique = false
+                break
             }
         }
+        if !unique { continue }
+        mgr.skinned_characters[ci].bind_external_deformed_vb(v.buffer, v.first_vertex, v.byte_stride)
+        mgr.skinned_characters[ci].living_bank = true
+        matched += 1u32
     }
+    mgr.living_banks = matched != 0u32
     matched
 }
 

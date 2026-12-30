@@ -1,0 +1,117 @@
+/// A scene can append groups of full-precision samples to the common
+/// frame. Both the persistent painter and the GPU keeper must be plain
+/// data so a browser can retain the session across hot updates.
+namespace pe_render
+
+/// The common row stores the first sample. A second, third or fourth
+/// sample each occupies three vec4s. Four is the maximum that fits a
+/// 64 KiB uniform binding for both frames.
+@derive(Copy, Eq)
+pub enum BendWidth { One, Two, Three, Four }
+
+@derive(Copy, Eq)
+pub enum BendAxis { X, Y, Z }
+
+@derive(Copy)
+pub struct BendPacking {
+    pub width: BendWidth = .One
+    /// One dimension is common to the group. Store the other two in XYZ order.
+    pub shared: BendAxis = .Y
+    /// Squared radius of the shader's motion query (scale * r² + bias).
+    pub motion_scale: f32 = 1.0f32
+    pub motion_bias: f32 = 0.0f32
+}
+
+pub struct BendProgram {
+    pub packing: BendPacking
+    pub fields: str
+    pub access: str
+    pub response: str
+    pub bounds: str
+}
+
+priv const BEND_GROUP_BOUNDS: u64 = GLOBAL_FRAME_BYTES
+priv const BEND_GROUP_INFO: u64 = BEND_GROUP_BOUNDS + GLOBAL_MAX_FOLIAGE_BENDS * 16u64
+priv const BEND_GROUP_ROWS: u64 = BEND_GROUP_INFO + GLOBAL_MAX_FOLIAGE_BENDS * 16u64
+priv const BEND_SAMPLE_BYTES: u64 = 48u64
+
+@inline fn BendPacking.samples(b: BendPacking) -> u64 {
+    match b.width { .One => 1u64, .Two => 2u64, .Three => 3u64, .Four => 4u64 }
+}
+
+@inline fn BendAxis.common_dimension(a: BendAxis, v: pe_math.Vec3) -> f32 {
+    match a { .X => v.x, .Y => v.y, .Z => v.z }
+}
+
+pub fn Keeper.frame_bytes(k: view Keeper) -> u64 {
+    if k.bend_program is .Some(program) && program.packing.width != .One {
+        return BEND_GROUP_ROWS + GLOBAL_MAX_FOLIAGE_BENDS * (program.packing.samples() - 1u64) * BEND_SAMPLE_BYTES
+    }
+    GLOBAL_FRAME_BYTES
+}
+
+fn FoliageBends.for_scene(k: view Keeper) -> FoliageBends {
+    let bends = FoliageBends.new()
+    if k.bend_program is .Some(program) { bends.packing = program.packing }
+    move bends
+}
+
+/// Two headers describe the complete group, even when only the first
+/// sample is populated. The sign carries the head's displacement mode.
+/// Subsequent rows retain position, strength, quaternion, varying extents,
+/// squared reach and motion. All remaining fields come from the head.
+@budget(max_heap_allocs: 0)
+fn BendPacking.write_group(b: BendPacking, mut f: FrameBlock, first: u64, rows: [BendRow], order: [u64]) {
+    let stride = b.samples() - 1u64
+    for i in 0u64..order.len() {
+        let slot = first + i
+        let head = rows[order[i]]
+        let start = order[i]
+        let end = if i + 1u64 < order.len() { order[i + 1u64] } else { rows.len() }
+        let center = head.base.truncate()
+        let (pressure, stir, heat) = (0.0f32, 0.0f32, 0.0f32)
+        for j in start..end {
+            let r = rows[j]
+            let distance = center.distance(r.base.truncate())
+            let radius = std.f32.sqrt(r.reach.x)
+            pressure = pe_math.f32_max(pressure, distance + radius)
+            if r.reach.w > 0.0f32 {
+                stir = pe_math.f32_max(stir, distance + std.f32.sqrt(b.motion_scale * r.reach.x + b.motion_bias))
+                heat = pe_math.f32_max(heat, r.reach.w)
+            }
+            if j == start { continue }
+            let at = BEND_GROUP_ROWS + (slot * stride + j - start - 1u64) * BEND_SAMPLE_BYTES
+            f.row(at, r.base)
+            f.row(at + 16u64, r.turn)
+            let (u, v) = match b.shared {
+                .X => (r.size.y, r.size.z)
+                .Y => (r.size.x, r.size.z)
+                .Z => (r.size.x, r.size.y)
+            }
+            f.row(at + 32u64, pe_math.vec4(u, v, r.reach.x, r.reach.w))
+        }
+        // Guard against rounding at the outside of a track. The inner per-pose
+        // tests retain their original tighter distances, including the motion halo.
+        pressure = pressure * 1.0001f32 + 0.001f32
+        stir = stir * 1.0001f32 + 0.001f32
+        let squared = pressure * pressure
+        f.row(BEND_GROUP_BOUNDS + slot * 16u64, center.extend(if head.reach.z < 0.0f32 { -squared } else { squared }))
+        f.row(BEND_GROUP_INFO + slot * 16u64, pe_math.vec4(stir * stir, (end - start).to_f32(), heat, 0.0f32))
+    }
+}
+
+/// A retained frame is the next view's previous frame. Shift the same
+/// live half of the history as the common head rows.
+@budget(max_heap_allocs: 0)
+fn BendPacking.shift_groups(b: BendPacking, mut frame: FrameBlock, offset: pe_math.Vec4, tracks: u64) {
+    let samples = b.samples()
+    for i in 0u64..tracks {
+        let bounds = BEND_GROUP_BOUNDS + i * 16u64
+        frame.row(bounds, frame.read_row(bounds).add(offset))
+        let count = std.num.min(samples, frame.read_float(BEND_GROUP_INFO + i * 16u64 + 4u64).to_u64())
+        for j in 1u64..count {
+            let at = BEND_GROUP_ROWS + (i * (samples - 1u64) + j - 1u64) * BEND_SAMPLE_BYTES
+            frame.row(at, frame.read_row(at).add(offset))
+        }
+    }
+}

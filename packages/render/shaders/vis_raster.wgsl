@@ -268,32 +268,10 @@ fn is_top_left(a: vec2f, b: vec2f) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Procedural Wind Sway & Foliage Bend Volumes (Parity with `main.wgsl::model_foliage`)
+// Procedural wind and plant contacts shared with the material passes
 // ---------------------------------------------------------------------------
 
-fn sw_bend_local(d: vec3f, turn: vec4f) -> vec3f {
-    let t = -2. * cross(turn.xyz, d);
-    return d + turn.w * t - cross(turn.xyz, t);
-}
-
-fn sw_bend_up(q: vec4f) -> vec3f {
-    return vec3f(
-        2. * (q.x * q.y - q.w * q.z),
-        1. - 2. * (q.x * q.x + q.z * q.z),
-        2. * (q.y * q.z + q.w * q.x),
-    );
-}
-
-fn sw_foliage_press(p: vec3f, weight: f32, b: FoliageBend) -> vec3f {
-    let d = p - b.base.xyz;
-    if dot(d, d) > b.reach.x { return p; }
-    let q = sw_bend_local(d, b.turn);
-    let drop = q.y + b.reach.z;
-    if drop <= 0. { return p; }
-    let gap = length(max(vec3f(abs(q.x) - b.size.x, q.y - b.size.y, abs(q.z) - b.size.z), vec3f(0.)));
-    let press = b.base.w * (1. - smoothstep(0., b.size.w, gap)) * min(1., weight * b.reach.y);
-    return p - sw_bend_up(b.turn) * (drop * press);
-}
+/*OE_FOLIAGE*/
 
 fn sw_has_instance_wind(refs_z: u32) -> bool {
     let fam = (refs_z >> 8u) & 7u;
@@ -301,43 +279,22 @@ fn sw_has_instance_wind(refs_z: u32) -> bool {
     return ((fam == 0u) || (fam == 6u)) && (amp_bits != 0u);
 }
 
-// Evaluates per-vertex wind sway matching `main.wgsl::model_wind`, with optional
-// explicit `(wind_amp, wind_phase, wind_freq)` override from `SwMicroDispConfig`.
-fn sw_eval_wind_core(
+// Explicit software micro-displacement wind overrides have their own
+// frequency and phase. All ordinary instances share the raster wind model.
+fn sw_override_wind(
     rest_p: vec3f,
     root: vec3f,
     norm_w: f32,
-    refs_z: u32,
-    t: f32,
-    amp_override: f32,
-    phase_override: f32,
-    freq_override: f32,
-    use_override: bool,
+    old: bool,
+    amp: f32,
+    phase: f32,
+    freq: f32,
 ) -> vec3f {
     let w = max(0., norm_w);
     if w <= 0. { return vec3f(0.); }
-    var amp = 0.;
-    var flut = 0.;
-    var freq = 1.;
-    var wind = f.weather.x;
-    var tau_t = t;
-    if use_override && (amp_override > 0.) {
-        amp = amp_override;
-        flut = amp_override * 0.25;
-        freq = max(freq_override, 0.25);
-        wind = select(wind, 1.0, wind == 0.);
-        tau_t = (t * freq) + phase_override;
-    } else {
-        let fam = (refs_z >> 8u) & 7u;
-        if (fam != 0u) && (fam != 6u) { return vec3f(0.); }
-        let amp_bits = (refs_z >> 18u) & 127u;
-        if (amp_bits == 0u) || (wind == 0.) { return vec3f(0.); }
-        let a = f32(amp_bits) / 127.;
-        amp = 2. * a * a;
-        flut = f32((refs_z >> 25u) & 15u) * (0.5 / 15.);
-        freq = 0.5 + f32((refs_z >> 29u) & 7u) * 0.5;
-        tau_t = t * freq;
-    }
+    let flut = amp * 0.25;
+    let wind = select(f.weather.x, 1.0, f.weather.x == 0.);
+    let tau_t = select(f.eye.w, f.view.w, old) * max(freq, 0.25) + phase;
     let abs_w = abs(wind);
     let w_mag = min(abs_w, 3. + 0.25 * max(0., abs_w - 3.));
     let w_eff = sign(wind) * w_mag;
@@ -345,16 +302,17 @@ fn sw_eval_wind_core(
     let cross_dir = vec2f(-0.3611576, 0.9325048);
     let root_phase = root.x * 0.27 + root.z * 0.19;
     let front = dot(root.xz, gust_dir) * 0.09;
-    let root_lag = origin_phase(vec3f(0.27, 0., 0.19), 10.);
-    let front_lag = origin_phase(vec3f(gust_dir.x, 0., gust_dir.y) * 0.09, 10.);
+    let origin = wind_origin(old);
+    let root_lag = origin_phase_at(origin, vec3f(0.27, 0., 0.19), 10.);
+    let front_lag = origin_phase_at(origin, vec3f(gust_dir.x, 0., gust_dir.y) * 0.09, 10.);
     let primary = sin(tau_t * 1.45 - front + root_phase - (root_lag - front_lag))
         + 0.42 * sin(tau_t * 2.73 - front * 1.6 + root_phase * 1.7 - (root_lag * 1.7 - front_lag * 1.6));
-    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase(vec3f(0., 0.25, 0.), 1.)));
+    let lateral = 0.35 * sin(tau_t * 1.91 + root_phase * 2.3 + rest_p.y * 0.25 - (root_lag * 2.3 + origin_phase_at(origin, vec3f(0., 0.25, 0.), 1.)));
     let lean = 0.35 + 0.65 * primary;
     let xz = (gust_dir * lean + cross_dir * lateral) * (amp * w * w_eff);
     let droop = -0.18 * length(xz);
     let f_phase = rest_p.x * 2.31 + rest_p.y * 1.77 - rest_p.z * 1.93 + root_phase;
-    let f_lag = origin_phase(vec3f(2.31, 1.77, -1.93), 10.) + root_lag;
+    let f_lag = origin_phase_at(origin, vec3f(2.31, 1.77, -1.93), 10.) + root_lag;
     let flutter = vec3f(
         sin(tau_t * 4.6 + f_phase - f_lag),
         0.55 * cos(tau_t * 5.3 + f_phase * 1.3 - f_lag * 1.3),
@@ -368,22 +326,20 @@ fn sw_apply_foliage(
     root: vec3f,
     norm_w: f32,
     refs_z: u32,
+    flags: u32,
     old: bool,
     amp_override: f32,
     phase_override: f32,
     freq_override: f32,
     use_override: bool,
 ) -> vec3f {
-    let t = select(f.eye.w, f.view.w, old);
-    var p = rest_p + sw_eval_wind_core(rest_p, root, norm_w, refs_z, t, amp_override, phase_override, freq_override, use_override);
+    let custom = use_override && (amp_override > 0.);
+    if !custom { return model_foliage(rest_p, root, norm_w, refs_z, flags, old); }
+    let p = rest_p + sw_override_wind(rest_p, root, norm_w, old, amp_override, phase_override, freq_override);
     let count = select(f.bend.x, f.bend.y, old);
-    if (count == 0u) || (norm_w <= 0.) { return p; }
-    if (!use_override) && (!sw_has_instance_wind(refs_z)) { return p; }
-    let first = select(0u, 64u, old);
-    for (var i = 0u; i < min(count, 64u); i++) {
-        p = sw_foliage_press(p, norm_w, f.bends[first + i]);
-    }
-    return p;
+    if (count == 0u) || (norm_w <= 0.) || ((flags & 32768u) != 0u) { return p; }
+    if count >= 4u && outside_pressure(p) { return p; }
+    return foliage_press(p, norm_w, select(0u, 64u, old), count);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +575,7 @@ fn sw_xform_basic(corner_id: u32, joint_base: u32, has_wind: bool, has_cutout: b
     let m = deform_mat_fast(v, wg_base_m, joint_base, wg_inst.custom_mat.z, false);
     var wp = (m * vec4f(v.pos, 1.)).xyz;
     if has_wind {
-        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, false, 0., 0., 1., false);
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, 0., 0., 1., false);
     }
     o.clip = f.clip * vec4f(wp, 1.);
     return o;
@@ -657,7 +613,7 @@ fn sw_xform_displaced(corner_id: u32, joint_base: u32, has_wind: bool, has_cutou
         let w_amp = select(0., sw_cfg.wind_ctrl.x, use_ovr);
         let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
         let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
-        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp = sw_apply_foliage(wp, wg_base_m[3].xyz, v.norm.w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
     }
     o.clip = f.clip * vec4f(wp, 1.);
     return o;
@@ -2150,7 +2106,7 @@ fn setup_voxel_cell(
         let w_ph = select(0., sw_cfg.wind_ctrl.y, use_ovr);
         let w_fq = select(1., sw_cfg.wind_ctrl.z, use_ovr);
         let bend_w = (f32(iy) + 0.5) * 0.25;
-        world_c = sw_apply_foliage(world_c, wg_base_m[3].xyz, bend_w, wg_inst.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
+        world_c = sw_apply_foliage(world_c, wg_base_m[3].xyz, bend_w, wg_inst.refs.z, wg_inst.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
         clip_c = f.clip * vec4f(world_c, 1.);
     }
 
@@ -2400,7 +2356,7 @@ fn vis_unpack_voxels(@builtin(global_invocation_id) id: vec3u) {
     let bend_w = (f32(iy) + 0.5) * 0.25;
     var old_p = (old_m * vec4f(local_c, 1.)).xyz;
     if use_ovr || (sw_has_instance_wind(instance.refs.z) && ((f.weather.x != 0.) || (f.bend.y != 0u))) {
-        old_p = sw_apply_foliage(old_p, old_m[3].xyz, bend_w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
+        old_p = sw_apply_foliage(old_p, old_m[3].xyz, bend_w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
     }
     let old_clip = f.previous * vec4f(old_p, 1.);
     let dim = vec2f(dim_u);
@@ -2602,12 +2558,12 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     if sw_has_instance_wind(instance.refs.z) && ((f.weather.x != 0.) || (f.bend.x != 0u) || (f.bend.y != 0u)) {
         let root = vec3f(instance.mx.w, instance.my.w, instance.mz.w);
         let old_root = vec3f(instance.lx.w, instance.ly.w, instance.lz.w);
-        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, false, 0., 0., 1., false);
-        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, true, 0., 0., 1., false);
-        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, true, 0., 0., 1., false);
-        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, true, 0., 0., 1., false);
+        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, instance.custom_mat.z, false, 0., 0., 1., false);
+        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
+        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
+        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, instance.custom_mat.z, true, 0., 0., 1., false);
     }
     finish_unpack_tri_pixel(id, dim_u, z_bits, cluster, instance, v0, v1, v2, m0, m1, m2, n0, n1, n2, uv0, uv1, uv2, wp0, wp1, wp2, op0, op1, op2);
 }
@@ -2678,12 +2634,12 @@ fn vis_unpack_displaced(@builtin(global_invocation_id) id: vec3u) {
         let w_fq = select(1., cfg.wind_ctrl.z, use_ovr);
         let root = vec3f(instance.mx.w, instance.my.w, instance.mz.w);
         let old_root = vec3f(instance.lx.w, instance.ly.w, instance.lz.w);
-        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, false, w_amp, w_ph, w_fq, use_ovr);
-        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
-        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
-        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, true, w_amp, w_ph, w_fq, use_ovr);
+        wp0 = sw_apply_foliage(wp0, root, v0.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp1 = sw_apply_foliage(wp1, root, v1.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        wp2 = sw_apply_foliage(wp2, root, v2.norm.w, instance.refs.z, instance.custom_mat.z, false, w_amp, w_ph, w_fq, use_ovr);
+        op0 = sw_apply_foliage(op0, old_root, v0.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
+        op1 = sw_apply_foliage(op1, old_root, v1.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
+        op2 = sw_apply_foliage(op2, old_root, v2.norm.w, instance.refs.z, instance.custom_mat.z, true, w_amp, w_ph, w_fq, use_ovr);
     }
     finish_unpack_tri_pixel(id, dim_u, z_bits, cluster, instance, v0, v1, v2, m0, m1, m2, n0, n1, n2, uv0, uv1, uv2, wp0, wp1, wp2, op0, op1, op2);
 }

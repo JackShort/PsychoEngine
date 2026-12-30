@@ -2066,7 +2066,7 @@ pub fn VisBinSyntheticScene.five_materials(width: u32, height: u32) -> VisBinSyn
 /// Links `WGSL_DEFERRED_LIGHT` with `global`/`world`/`light`/`area`/`trace`, active `Signals`
 /// output attachments (`sceneNormal`, `scatter`, `glossyNote`, `indirect`), external shadow bindings
 /// (`vsm_forward_bound`), and compile-time `Signals.specialize_linked` stripping.
-pub fn deferred_link_wgsl(signals: Signals, vsm_forward_bound: bool) -> str fails { ShaderError } {
+pub fn deferred_link_wgsl(signals: Signals, vsm_forward_bound: bool, bends: Option<BendProgram> = .None) -> str fails { ShaderError } {
     let text = WGSL_DEFERRED_LIGHT.clone()
     let fields = std.bytes.Bytes.new()
     let tags = std.bytes.Bytes.new()
@@ -2101,7 +2101,7 @@ pub fn deferred_link_wgsl(signals: Signals, vsm_forward_bound: bool) -> str fail
     text = put_code(text, "/*OE_DF_GLOSSY_DITHER*/", glossy_dither, 1u64)?
     text = put_code(text, "/*OE_DF_GLOSSY_OUT*/", if signals.notes_apart() { "o.glossyNote = bitcast<i32>(glossy_note);" } else { "" }, 1u64)?
     text = put_code(text, "/*OE_DF_INDIRECT_OUT*/", if signals.indirect { "o.indirect = indirect_packed;" } else { "" }, 1u64)?
-    let linked = linked_text(text, TextOptions { lighting: true })?
+    let linked = linked_text(text, TextOptions { lighting: true }, bends)?
     let specialized = signals.specialize_linked(linked)
     let df_spec = if signals.strip_lamps {
         replace_wgsl_fn_body(specialized, "fn df_hit_lamps(", "return vec3f(0.0);")
@@ -3931,6 +3931,7 @@ pub fn MaterialBinnedVisResolve.create_deferred(
     signals: Signals,
     vsm_forward_bound: bool,
     requested_bindless_slots: u32 = 0u32,
+    bends: Option<BendProgram> = .None,
 ) -> MaterialBinnedVisResolve fails { ShaderError, pe_gpu_abi.AbiError } {
     let w = if width > 0u32 { width } else { 1u32 }
     let h = if height > 0u32 { height } else { 1u32 }
@@ -4021,7 +4022,7 @@ pub fn MaterialBinnedVisResolve.create_deferred(
     let zero_px: [u8; 8] = [0u8; 8]
     device.write_image(zero_lamp_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 8u32, 1u32, zero_px)?
 
-    let deferred_src = deferred_link_wgsl(signals, vsm_forward_bound)?
+    let deferred_src = deferred_link_wgsl(signals, vsm_forward_bound, bends)?
     let deferred_mod = device.create_shader_module("deferred_light", deferred_src)?
     let classify_gbuf_mod = device.create_shader_module("vis_bin_classify_gbuf", vis_bin_classify_gbuf_wgsl(subgroups))?
     let prefix_mod = device.create_shader_module("vis_df_prefix", vis_bin_build_prefix_indirect_wgsl())?

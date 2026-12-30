@@ -1,0 +1,66 @@
+/// Validate each changed actor once, before editing any draw allocation.
+namespace pe_sdf
+
+
+priv fn valid_sculpt_plane(at: [f32; 3], normal: [f32; 3]) -> bool {
+    let point = pe_math.Vec3.from_array(at)
+    let raw = pe_math.Vec3.from_array(normal)
+    if !point.is_finite() || !raw.is_finite() { return false }
+    if raw == pe_math.Vec3.zero() { return true }
+    let axis = raw.normalize_or_zero()
+    axis != pe_math.Vec3.zero() && std.f32.is_finite(axis.dot(point))
+}
+
+priv fn valid_sculpt_cut(s: view SculptStamp, pitch: f32) -> bool {
+    let a = pe_math.Vec3.from_array(s.a)
+    let b = pe_math.Vec3.from_array(s.b)
+    let across = pe_math.Vec3.from_array(s.across)
+    if !a.is_finite() || !b.is_finite() || !std.f32.is_finite(across.length_squared()) { return false }
+    if !(s.aspect > 0.0f32 && s.aspect <= 1.0f32 && s.ra >= 0.0f32 && s.rb >= 0.0f32) { return false }
+    let radius = pe_math.f32_max(s.ra, s.rb)
+    // The sparse field addresses 262140 bricks per axis either side of zero.
+    // Leave exact ellipsoid support and per-brick budgets to the field.
+    let limit = 262140.0f32 * 8.0f32 * pitch
+    if !(radius > 0.0f32 && radius < limit && 3.0f32 * pitch / s.aspect < limit)
+        || a.abs().max(b.abs()).max_element() >= limit { return false }
+    valid_sculpt_plane(s.entry, s.entry_normal) && valid_sculpt_plane(s.exit, s.exit_normal)
+}
+
+fn decode_sculpt(bytes: str) -> Result<SculptRecipe, str> {
+    // Enough for all 8192 stamps with every scalar at its longest f32 spelling.
+    if bytes.len() > 8388608u64 { return .Err("sculpt: recipe exceeds 8 MiB") }
+    let recipe = std.json.decode<SculptRecipe>(bytes) catch {
+        std.json.Bad { at, expected, .. } => return .Err("sculpt: expected ${expected} at byte ${at}")
+    }
+    if recipe.pieces.len() > 32u64 { return .Err("sculpt: at most 32 pieces") }
+    // A registered piece can have zero cuts to hide its authored marker.
+    for i in 0u64..recipe.pieces.len() {
+        let piece: view SculptPiece = recipe.pieces[i]
+        for j in 0u64..i {
+            if recipe.pieces[j].piece == piece.piece { return .Err("sculpt: repeated piece ${piece.piece}") }
+        }
+        if !(piece.step >= 0.00025f32 && piece.step <= 1.0f32 && piece.scale > 0.0f32)
+            || !std.f32.is_finite(piece.scale) { return .Err("sculpt: step must be 0.00025..1 m and scale positive") }
+        if !std.f32.is_finite(piece.hi - piece.lo) || !std.f32.is_finite(piece.third_hi - piece.third_lo)
+            || (piece.hi > piece.lo && piece.third_hi > piece.third_lo && piece.third_lo < piece.hi) {
+            return .Err("sculpt: non-finite or overlapping skin blends on piece ${piece.piece}")
+        }
+        if piece.layers.len() > 16u64 { return .Err("sculpt: at most 16 layers per piece") }
+        let last = -1.0f32
+        for layer in piece.layers {
+            if !std.f32.is_finite(layer.depth) || layer.depth < 0.0f32 || layer.depth <= last
+                || (piece.atlas && layer.material > 3u32) {
+                return .Err("sculpt: invalid layer depth, order or material on piece ${piece.piece}")
+            }
+            last = layer.depth
+        }
+        if piece.cuts.len() > 256u64 { return .Err("sculpt: at most 256 cuts per piece") }
+        for j in 0u64..piece.cuts.len() {
+            let cut: view SculptStamp = piece.cuts[j]
+            if (piece.atlas && cut.material > 3u32) || !valid_sculpt_cut(cut, piece.step) {
+                return .Err("sculpt: invalid cut ${j} on piece ${piece.piece}")
+            }
+        }
+    }
+    .Ok(move recipe)
+}

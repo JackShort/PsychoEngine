@@ -512,6 +512,30 @@ Twelve runs do not separate nine from six, and the portrait is the view to watch
 
 Time such a stage again before and after a change to these shaders to see whether the figures still hold.
 
+## Local cut surfaces
+
+Enable the [`pe-sdf` plugin](../plugins/sdf/) for a game that edits an object's surface. Select `sdf` when [building a custom player](../PLUGINS.md#choosing-plugins-for-a-custom-player-pe-build---custom). It can run independently of rigid fracture. The following entries in `game.json` give the renderer 16 MiB each for patch vertices and indices. The default is zero. Budget for the largest simultaneous set of visible edits.
+
+```json
+{
+  "pluginConfigs": { "sdf": {} },
+  "budgets": { "geometry": { "patchMiB": 16 } }
+}
+```
+
+`Frame.set_model_patch(actor, recipe)` supplies an interior surface to a model piece. Keep the outside on its original skin, with a [bind-space mask](custom-materials.md) at the mouth of each cut. Use a dedicated skinned carrier for the interior, with one authored piece for each material or atlas. Specify the carrier's piece indices in `pe_sdf.SculptRecipe.pieces`. A registered piece with zero cuts hides its authored marker. Use `Frame.clear_model_patch(actor)` to release all retained edits and restore the model. A hot-reloaded script can use its own serializable types matching the [recipe schema](../plugins/sdf/src/sculpt_wire.blood). Publish the complete object only when it changes.
+
+* Work in bind metres. A `pe_sdf.SculptStamp` sweeps from `a` to `b`, interpolating the primary radius from `ra` to `rb`. The projected `across` vector sets the wide direction. `aspect` scales the narrow radius. Equal endpoints make an impression.
+* Entry and exit planes keep points on the nonpositive side of their normals. A zero normal disables a plane. Keep the entry open where it meets the exterior. Leave the exit normal zero for a rounded floor, or set a plane with `exit_open` false to close a flat floor. Open both planes only for a passage.
+* Choose `step` for the smallest visible detail. The default is 2.5 mm. A piece can use a single joint or blend across two disjoint height ranges. Match those indices and ranges to the outside mesh. `lo..hi` blends `joint` into `other`, and `third_lo..third_hi` blends `other` into `third`. A non-increasing interval disables that blend. Supply up to 16 layers in increasing depth order. With `atlas` enabled, material indices 0 through 3 select texture quadrants.
+* Appending sweeps takes the union of the removed volume. The retained field has eight samples per brick edge. Only changed bricks and their borders need new geometry. Pose changes use the ordinary skin palette.
+* To close a cut, reduce its radii over successive edits and omit it when it closes. Send the complete ordered recipe each time. A smaller sweep appended to the original cannot restore material. Keep the other cuts in their original order, including any currently hidden by a larger cut. The provider reevaluates samples owned by a removed sweep against its remaining neighbors. A previously hidden cut can become visible again. Changing the grid spacing, skin binding or material layers rebuilds the piece.
+* Update the outer mask and the collider with each change in aperture. When the last cut closes, retain the piece with an empty cut list to keep its marker hidden.
+
+Use one permanent, single-level skinned visual for the carrier. The patch path rejects baked or detached parts, traced geometry, and any piece that already uses clusters, morphs, wind, strands or another vertex stream. The outer character can still use those features on a separate visual. For separated skins, [assign independent joint drivers](physics.md#switch-an-animated-character-into-its-ragdoll).
+
+The sculpt command controls the visual. In a package that links `pe-sdf`, use `pe_sdf.SculptField.carve` and `extract` to publish edits, then `trace` to query the extracted triangles in the same local frame. `sample` reads the signed distance to removed material. Rigid bodies keep their current shape until gameplay changes it. For an open passage, [replace the collider](physics.md#change-a-collider-while-retaining-its-joints) and update any secondary contact models in the same tick.
+
 ## Character exports
 
 A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.
@@ -571,6 +595,7 @@ The volume is a box. Its position is the centre of its underside and it reaches 
 | `size` | required | Width, height and length in metres, 0.05 to 16. Make the height reach the tips of the tallest leaves, not only the top of the object |
 | `offset` | `[0,0,0]` | Centre of the underside in the entity's space. The transform's scale is not applied |
 | `rotation` | `[0,0,0,1]` | Unit quaternion that turns the box in the entity's space. A model whose up is +Z takes `[0.7071068,0,0,0.7071068]` |
+| `contactPlaneY` | omitted | Optional world Y of the planting surface in metres. On a box, capsule or sphere Body, track the lower contact area and press vertically as the body rolls. Omit `offset` and `rotation`. The width and length in `size` cap the footprint, and height sets the foliage reach above the plane. |
 | `edge` | 0.15 | Metres outside the box over which the press fades out. Leaves farther out do not move |
 | `strength` | 1 | Share of the way down |
 | `splay` | 0 | Outward sweep as a share of the drop, from 0 to 1. Try 0.72 on a shoe. Moving volumes with splay leave a short trail that recovers over `easeOut` |

@@ -3,13 +3,6 @@
 // layered terrain materials in rebase-invariant world coordinates, analytic
 // heightfield directional horizon self-shadowing, PBR-like sun specular and
 // complementary 4x4 Bayer screen-door cross-fade.
-// Match FoliageBend in global.wgsl.
-struct FarBend {
-    base: vec4f,
-    turn: vec4f,
-    size: vec4f,
-    reach: vec4f,
-}
 struct U {
     clip: mat4x4f,
     previous: mat4x4f,
@@ -20,8 +13,6 @@ struct U {
     screen: vec4f,
     origin_cell: vec4i,
     world_phase: vec4f,
-    bend: vec4u,
-    bends: array<FarBend, 128>,
     // Sun cascades, as in global.wgsl: near, far, two distant, detail.
     sun_clip: array<mat4x4f, 5>,
     sun_pitch: vec4f, // texel size in metres of the first four
@@ -236,80 +227,7 @@ fn rotate(q: vec4f, v: vec3f) -> vec3f {
     return v + q.w * t + cross(q.xyz, t);
 }
 
-// Foliage bend volumes. Match foliage_press in main.wgsl. A tuft's weight is
-// the square of its height above the root, the share the sway uses.
-fn bend_local(d:vec3f,turn:vec4f)->vec3f{
-    let t=-2.*cross(turn.xyz,d);
-    return d+turn.w*t-cross(turn.xyz,t);
-}
-// Match bend_stir in main.wgsl.
-fn bend_stir(p:vec3f)->f32{
-    if u.bend.z==0u{return 0.;}
-    let near=p-u.bends[select(64u,0u,u.bend.x>0u)].base.xyz;
-    if dot(near,near)>bitcast<f32>(u.bend.w){return 0.;}
-    var most=0.;
-    let cur=min(u.bend.x,64u);
-    let prev=min(u.bend.y,64u);
-    for(var i=0u;i<cur;i++){
-        let b=u.bends[i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    for(var i=0u;i<prev;i++){
-        let b=u.bends[64u+i];
-        let heat=b.reach.w;
-        if heat<=most{continue;}
-        let d=p-b.base.xyz;
-        if dot(d,d)>2.*b.reach.x+.2451{continue;}
-        let q=bend_local(d,b.turn);
-        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
-        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
-    }
-    return most;
-}
-fn bend_up(q:vec4f)->vec3f{
-    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
-}
-// Positive clearance keeps the original straight press. A negative
-// value instead gives the lateral sweep, with no drop below the sole.
-// Evaluate each sweep at the original swayed point. Blending by pressure
-// prevents overlapping release samples from flattening the stem repeatedly.
-fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
-    var p=at;
-    var sweep=vec3f(0.);
-    var total=0.;
-    for(var i=0u;i<min(count,64u);i++){
-        let b=u.bends[first+i];
-        let outward=b.reach.z<0.;
-        let d=select(p,at,outward)-b.base.xyz;
-        if dot(d,d)>b.reach.x{continue;}
-        let q=bend_local(d,b.turn);
-        let drop=q.y+max(0.,b.reach.z);
-        if drop<=0.{continue;}
-        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
-        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
-        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
-        let up=bend_up(b.turn);
-        let distance=drop*press;
-        if !outward{p-=up*distance;continue;}
-        let radial=d-up*q.y;
-        // A rounded centre prevents a leaf from snapping through 180
-        // degrees as the foot passes. Tips yield more than the lower stem.
-        let soft=.32*min(b.size.x,b.size.z);
-        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
-        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
-        let influence=distance*distance;
-        sweep+=(side*curve-up)*(distance*influence);
-        total+=influence;
-    }
-    if total>0.{p+=sweep/total;}
-    return p;
-}
+/*OE_FOLIAGE*/
 
 // Instances carry centre + surface mode, quaternion, half extents + 24-bit
 // sRGB colour, and PBR material attributes (roughness, metallic, emission,
@@ -383,9 +301,9 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
     let swayed = centre.xyz + rotate(q, local);
     var world = swayed;
     var before = swayed;
-    if mode > 1.5 && (u.bend.x | u.bend.y) != 0u {
-        world = foliage_press(swayed, blade_h * blade_h, 0u, u.bend.x);
-        before = foliage_press(swayed, blade_h * blade_h, 64u, u.bend.y);
+    if mode > 1.5 && (f.bend.x | f.bend.y) != 0u {
+        world = foliage_press(swayed, blade_h * blade_h, 0u, f.bend.x);
+        before = foliage_press(swayed, blade_h * blade_h, 64u, f.bend.y);
     }
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
     var v: V;

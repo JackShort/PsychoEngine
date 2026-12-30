@@ -46,6 +46,7 @@ pub struct StageMaterialParamOverride {
     pub screen_vec4: Option<[f32; 4]> = .None
 }
 
+// #if pe-deformer
 /// Opt-in skinned piece discovered at scene load for an external mesh deformer plugin
 /// (e.g. `plugins/deformer` DQ skinning). Populated ONLY for entities/assets explicitly
 /// opting in (`"deformer": "dq"` / `"skinning": "dq"` / `"skinDeformer"` / `"dqSkinning"`),
@@ -60,8 +61,12 @@ pub struct StageDeformerOptIn {
     pub actor_tag: u32
     pub joint_count: u32
     pub kind: str = "dq"
+    /// Stable for this scene only. A replacement scene owns a new host.
+    pub model: u32 = 0u32
+    pub host_slot: Option<u64> = .None
     pub rest_vertices: Vec<art.ModelVertex> = []
 }
+// #endif pe-deformer
 
 /// Per-frame presentation timing & mode context passed to host-mounted surface plugins
 /// (e.g. cloth/hair simulation) during `RunningScene.sample_presented` / `advance_film_with`.
@@ -157,17 +162,23 @@ pub struct StageExternalSurfaceReport {
 pub struct StageMotion {
     external_surface: StageExternalSurfaceReport = StageExternalSurfaceReport {}
     bindings: Vec<pe_render.VertexMotion> = []
-    deformer_opt_ins: Vec<StageDeformerOptIn> = []
+    // #if pe-deformer
+    pub deformer_opt_ins: Vec<StageDeformerOptIn> = []
+    // #endif pe-deformer
     dq_palettes: Vec<StageDqPalette> = []
     dq_cut_pending: bool = true
     morph_overlays: Vec<StageMorphOverlay> = []
     material_overrides: Vec<StageMaterialParamOverride> = []
     dq_updates: u64 = 0u64
+    // #if pe-deformer
+    dq_drawn: u64 = 0u64
+    // #endif pe-deformer
     morph_overlay_updates: u64 = 0u64
     material_override_updates: u64 = 0u64
     begin: Option<bool> = .None
 }
 
+// #if pe-deformer
 priv fn stage_deformer_kind_str(s: str) -> Option<str> {
     if s == "dq" || s == "DQ" || s == "dual_quaternion" || s == "dualQuaternion" || s == "dual-quaternion" {
         return .Some("dq")
@@ -197,12 +208,13 @@ priv fn stage_deformer_raw_kind(raw: str) -> Option<str> {
         .Err(_) => .None
     }
 }
+// #endif pe-deformer
 
 @inline(never)
 fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
     stream: art.VisualStream, poses: [pe_render.PoseModel], deltas: u64, binding: u64) {
     let budget = pe_render.deformation_budget(cast, poses, deltas, binding)
-    m.discover_with(p, cast, cat, stream, budget, [])
+    m.discover_with(p, cast, cat, stream, budget, [], p.plugin_enabled("deformer"))
 }
 
 @inline(never)
@@ -214,14 +226,22 @@ fn StageMotion.discover_with(
     stream: art.VisualStream,
     _budget: u64,
     move external_bindings: Vec<pe_render.VertexMotion>,
+    skin_streams: bool,
 ) {
     if !external_bindings.is_empty() {
         m.bindings = move external_bindings
     }
 
+    let _ = p
+    let _ = cast
+    let _ = cat
+    let _ = stream
+    let _ = skin_streams
+    // #if pe-deformer
+    if !skin_streams { return }
     if cat.models.is_empty() || cast.actors.is_empty() { return }
     // Pre-index opt-in deformer assets once in O(M_assets) — NEVER parse JSON inside the entity/actor loop!
-    let deformer_assets = std.Map.new<str, str>()
+    let deformer_assets = std.Map.new<str, bool>()
     for ai in 0u64..p.assets.len() {
         let .Some(aid) = p.assets.key_at(ai) else { continue }
         if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
@@ -230,8 +250,8 @@ fn StageMotion.discover_with(
             if has_def_hint {
                 if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
                     for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
-                        if v.get_view(key) is .Some(sub) && stage_deformer_value_kind(sub) is .Some(dk) {
-                            let _ = deformer_assets.insert(aid.to_owned(), dk)
+                        if v.get_view(key) is .Some(sub) && stage_deformer_value_kind(sub) is .Some(_) {
+                            let _ = deformer_assets.insert(aid.to_owned(), true)
                             break
                         }
                     }
@@ -239,35 +259,22 @@ fn StageMotion.discover_with(
             }
         }
     }
-    let deformer_ids = std.Map.new<str, str>()
+    let deformer_ids = std.Map.new<u32, bool>()
     for ei in 0u64..p.scene.entities.len() {
         let e: view world.Entity = p.scene.entities[ei]
-        let def_kind: Option<str> = .None
-        if !e.custom_json.is_empty() {
-            for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
-                if e.custom_json.get_view(key) is .Some(raw) {
-                    if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
-                }
+        // An explicit actor choice (including false) precedes an asset choice.
+        for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+            if e.custom_json.get_view(key) is .Some(raw) {
+                let _ = deformer_ids.insert(ei.to_u32(), stage_deformer_raw_kind(raw) is .Some(_))
+                break
             }
-        }
-        if def_kind is .None && !e.plugin_data.is_empty() {
-            for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
-                if e.plugin_data.get_view(key) is .Some(raw) {
-                    if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
-                }
+            if e.plugin_data.get_view(key) is .Some(raw) {
+                let _ = deformer_ids.insert(ei.to_u32(), stage_deformer_raw_kind(raw) is .Some(_))
+                break
             }
-        }
-        if def_kind is .None && !deformer_assets.is_empty() && e.visual is .Some(vis) {
-            if visual_first_asset(vis) is .Some(aid) {
-                if deformer_assets.lookup(aid) is .Some(dk) { def_kind = .Some(dk) }
-            }
-        }
-        if def_kind is .Some(dk) {
-            let _ = deformer_ids.insert(e.id.clone(), dk)
         }
     }
-    // Zero-cost dormancy for unopted LBS crowds: exit O(1) when no entity opts into a custom deformer!
-    if deformer_ids.is_empty() { return }
+    if deformer_ids.is_empty() && deformer_assets.is_empty() { return }
     let clusters = std.Map.new<(u64, u64), bool>()
     let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
     for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
@@ -278,7 +285,8 @@ fn StageMotion.discover_with(
 
     for actor in 0u64..cast.actors.len() {
         let entity_id = cast.shown[actor].id
-        let .Some(dk) = deformer_ids.lookup(entity_id) else { continue }
+        let choice: Option<bool> = if deformer_ids.is_empty() { .None } else { deformer_ids.lookup(cast.shown[actor].entity) }
+        if !(choice ?? !deformer_assets.is_empty()) { continue }
         let root: view pe_render.SceneActor = cast.actors[actor]
         for part in 0u64..root.parts.len() {
             let shown: view pe_render.ActorPart = root.parts[part]
@@ -286,6 +294,8 @@ fn StageMotion.discover_with(
             let slot = shown.model.to_u64()
             if slot >= cat.models.len() { continue }
             let model: view art.Model = cat.models[slot]
+            // One actor may reference several skinned assets.
+            if !(choice ?? (deformer_assets.lookup(model.source) ?? false)) { continue }
             for piece in 0u64..model.pieces.len() {
                 let pc: view art.Piece = model.pieces[piece]
                 if clusters.lookup((slot, piece)) is .Some(_) { continue }
@@ -303,7 +313,8 @@ fn StageMotion.discover_with(
                 }
                 if min_v > max_v || max_v.to_u64() >= stream.vertices.len() { continue }
                 let vcount = max_v - min_v + 1u32
-                let jcount = if skin_idx < model.rig.skins.len() { model.rig.skins[skin_idx].joints.len().to_u32() } else { 0u32 }
+                if skin_idx >= model.rig.skins.len() || model.rig.skins[skin_idx].joints.is_empty() { continue }
+                let jcount = model.rig.skins[skin_idx].joints.len().to_u32()
                 let rest = Vec.with_capacity<art.ModelVertex>(vcount.to_u64())
                 for vi in min_v..=max_v {
                     rest.push(stream.vertices[vi.to_u64()])
@@ -315,12 +326,13 @@ fn StageMotion.discover_with(
                     vertex_count: vcount
                     actor_tag: root.tag
                     joint_count: jcount
-                    kind: dk.clone()
+                    model: shown.model
                     rest_vertices: move rest
                 })
             }
         }
     }
+    // #endif pe-deformer
 }
 
 /// Sets or updates generic morph-target weights and named expressions for `entity_id`.
@@ -571,14 +583,20 @@ pub fn StageMotion.active(m: StageMotion) -> bool { !m.bindings.is_empty() }
 
 pub fn StageMotion.vertex_motion_count(m: view StageMotion) -> u64 { m.bindings.len() }
 
-pub fn StageMotion.dq_skin_count(m: StageMotion) -> u64 { m.deformer_opt_ins.len() }
+pub fn StageMotion.dq_skin_count(m: view StageMotion) -> u64 {
+    let count = 0u64
+    // #if pe-deformer
+    count = m.deformer_opt_ins.len()
+    // #endif pe-deformer
+    count
+}
 
 pub fn StageMotion.set_external_surface(mut m: StageMotion, move rep: StageExternalSurfaceReport) {
     m.external_surface = move rep
 }
 
 pub fn StageMotion.has_non_cloth_presentation(m: view StageMotion) -> bool {
-    !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty()
+    m.dq_skin_count() != 0u64 || !m.dq_palettes.is_empty()
         || !m.morph_overlays.is_empty() || !m.material_overrides.is_empty()
 }
 
@@ -624,14 +642,17 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
         return
     }
     let (active_cloth, active_grooms) = m.counts()
-    let active_dq = m.dq_palettes.len()
+    let active_dq = 0u64
+    // #if pe-deformer
+    active_dq = m.dq_drawn
+    // #endif pe-deformer
     w.begin_object()
     w.field_u64("activeCloth", active_cloth)
     w.field_u64("activeGrooms", active_grooms)
     w.field_u64("activeDqSkins", active_dq)
-    w.field_u64("dqSkinCount", m.deformer_opt_ins.len())
+    w.field_u64("dqSkinCount", m.dq_skin_count())
     w.field_u64("dqUpdates", m.dq_updates)
-    w.field_bool("dqGpuMode", !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty())
+    w.field_bool("dqGpuMode", m.dq_skin_count() != 0u64)
     w.field_u64("activeMorphOverlays", m.morph_overlays.len())
     w.field_u64("morphOverlayUpdates", m.morph_overlay_updates)
     w.field_u64("activeMaterialOverrides", m.material_overrides.len())
@@ -668,8 +689,8 @@ pub fn presentation_report(stage: [RunningScene]) -> std.json.Value {
 @inline(never)
 pub fn StageMotion.present(mut m: StageMotion, mut _painter: pe_render.Painter, mut _k: pe_render.Keeper, _a: world.Arcade,
     _picture: pe_render.Picture, _tick: u32, cut: bool, _alpha: f32, advance: bool = false) -> Result<(),str> {
-    if !advance && !m.dq_palettes.is_empty() {
-        m.dq_cut_pending = cut
+    if !advance && m.dq_skin_count() != 0u64 {
+        m.dq_cut_pending = m.dq_cut_pending || cut
     }
     .Ok(())
 }

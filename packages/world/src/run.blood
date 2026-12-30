@@ -340,6 +340,10 @@ priv fn Run.assemble<M: GameplayModule, P: PluginSet + std.Storable>(
     if PluginSet.has_own_water(plugins) {
         initial_state.play.water_records = PluginSet.surface_records(plugins)
     }
+    // #if pe-vegetation
+    // A caller of with_plugins may have built its Arcade independently.
+    if initial_state.play.plant_pending { initial_state.play.seed_plant_contacts(plugins)? }
+    // #endif pe-vegetation
     let init_copy = initial_state.clone()
     let set_copy = PluginSet.duplicate(plugins)
 
@@ -416,8 +420,26 @@ fn opening_runtime<P: PluginSet + std.Storable>(project: Project, like: P, seed:
         .Err(why) => return .Err([Issue { path: "game", message: why }])
     }
     let plugins = PluginSet.start_with_bodies(like, project, seed, arc.terrain, arc.physics)?
+    // #if pe-vegetation
+    if arc.seed_plant_contacts(plugins) is .Err(why) {
+        return .Err([Issue { path: "game.pluginConfigs.vegetation", message: why }])
+    }
+    // #endif pe-vegetation
     .Ok((move arc, move plugins))
 }
+
+// #if pe-vegetation
+/// A host with an external plugin session has already checked and started
+/// its providers. Borrow them for tick zero before the first checkpoint.
+/// Subsequent ticks use the host's live hooks, never a second plugin set.
+pub fn Run.start_hosted<M: GameplayModule + std.Storable, P: PluginSet>(
+    project: Project, source: str, move module: M, plugins: P, seed: u32,
+) -> Result<Run<M, NoPlugins>, str> {
+    let arc = Arcade.from_project(project)?
+    arc.seed_plant_contacts(plugins)?
+    start_of(project, source, move module, NoPlugins {}, move arc, seed)
+}
+// #endif pe-vegetation
 
 /// Start the plugins on the opening ground. The first refresh supplies the
 /// bodies, poses and validated level placements.
@@ -670,6 +692,14 @@ priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet + std.S
     let saved_walk = r.walk.duplicate()
     let saved_plugins = PluginSet.duplicate(r.plugins)
     if r.state.play.activate_pending_level(project, next_tick, cancel) {
+        // #if pe-vegetation
+        if r.state.play.seed_plant_contacts(r.plugins) is .Err(why) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            r.plugins = move saved_plugins
+            return .Err(move why)
+        }
+        // #endif pe-vegetation
         if PluginSet.refresh(mut r.plugins, r.state.play.terrain, r.state.play.physics, r.state.play.poses) is .Err(why) {
             r.state = move saved_state
             r.walk = move saved_walk

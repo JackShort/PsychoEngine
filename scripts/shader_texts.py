@@ -102,6 +102,8 @@ if __name__ == "__main__":
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
                       written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin.replace('-', '_')}")))
+    files.append((ROOT / "plugins/vegetation/src/pressure_shaders.blood",
+                  written((("PRESSURE_", "plugins/vegetation/shaders/pressure"),), "pe_vegetation")))
     for out, text in files:
         if "--check" in sys.argv[1:]:
             # Universal-newline reads hide CRLF inside raw shader strings. The

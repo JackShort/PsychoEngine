@@ -1,0 +1,286 @@
+/// The authoritative pose carries only the authored operations. The retained
+/// surface and page leases belong to this view of the scene. A replay can
+/// advance several ticks between pictures or seek back past the first edit.
+namespace pe_sdf
+
+pub struct SculptSurfaces {
+    last: Option<std.Cow<Vec<world.ActorPatch>>> = .None
+    live: Vec<SculptTrack> = []
+    owners: Vec<SculptBody> = []
+}
+
+struct SculptBody {
+    who: world.ActorId
+    actor: str
+    payload: std.Cow<str>
+    recipe: std.Cow<SculptRecipe>
+}
+
+struct SculptTrack {
+    who: world.ActorId
+    actor: str
+    piece: u32
+    skin: SculptSkin
+    field: SculptField
+    /// Share the immutable command list. Preserve the exact prior prefix
+    /// across seeks without copying a full stroke per edit and per vertex.
+    source: std.Cow<SculptRecipe>
+    row: u64
+    applied: u64 = 0u64
+    /// Effective edit serial to original command index, skipping no-ops.
+    accepted: Vec<u64> = []
+}
+
+priv fn sculpt_skin(r: view SculptPiece) -> SculptSkin {
+    SculptSkin {
+        joint: r.joint, other: r.other, lo: r.lo, hi: r.hi
+        third: r.third, third_lo: r.third_lo, third_hi: r.third_hi
+        atlas: r.atlas, scale: r.scale
+    }
+}
+
+priv fn sculpt_operation(s: view SculptStamp) -> SculptCut {
+    SculptCut {
+        a: pe_math.Vec3.from_array(s.a), b: pe_math.Vec3.from_array(s.b)
+        across: pe_math.Vec3.from_array(s.across)
+        ra: s.ra, rb: s.rb, aspect: s.aspect, material: s.material
+        entry: SculptPlane {
+            point: pe_math.Vec3.from_array(s.entry)
+            normal: pe_math.Vec3.from_array(s.entry_normal), open: s.entry_open
+        }
+        exit: SculptPlane {
+            point: pe_math.Vec3.from_array(s.exit)
+            normal: pe_math.Vec3.from_array(s.exit_normal), open: s.exit_open
+        }
+    }
+}
+
+priv fn SculptTrack.compatible(t: view SculptTrack, r: view SculptPiece) -> bool {
+    if t.field.step != r.step || t.skin != sculpt_skin(r) { return false }
+    let recipe: view SculptRecipe = t.source.view()
+    let prev: view SculptPiece = recipe.pieces[t.row]
+    if prev.layers.len() != r.layers.len() { return false }
+    for j in 0u64..prev.layers.len() { if prev.layers[j] != r.layers[j] { return false } }
+    true
+}
+
+priv fn SculptTrack.current(t: view SculptTrack, owners: [SculptBody]) -> bool {
+    for n in 0u64..owners.len() {
+        let owner: view SculptBody = owners[n]
+        if owner.who.index != t.who.index || owner.who.generation != t.who.generation || owner.actor != t.actor { continue }
+        let pieces = owner.recipe.view().pieces.view_of()
+        for k in 0u64..pieces.len() {
+            let part: view SculptPiece = pieces[k]
+            if part.piece == t.piece { return !part.cuts.is_empty() && t.compatible(part) }
+        }
+        return false
+    }
+    false
+}
+
+/// Depth is measured from the nearest open cut plane. A closed termination
+/// remains an interior. Tint interpolates in the authored colour space,
+/// independently of the discrete texture selection for each depth band.
+priv fn sculpt_paint(mut v: SculptVertex, accepted: [u64], cuts: [SculptStamp], layers: [SculptLayer]) {
+    if v.cut.to_u64() >= accepted.len() || layers.is_empty() { return }
+    let s: view SculptStamp = cuts[accepted[v.cut.to_u64()]]
+    let p = v.position
+    let z = std.f32.MAX
+    if s.entry_open {
+        let n = pe_math.Vec3.from_array(s.entry_normal)
+        if n.length_squared() > 0.000001f32 {
+            z = pe_math.Vec3.from_array(s.entry).sub(p).dot(n.normalize_or_zero())
+        }
+    }
+    if s.exit_open {
+        let n = pe_math.Vec3.from_array(s.exit_normal)
+        if n.length_squared() > 0.000001f32 {
+            z = pe_math.f32_min(z, pe_math.Vec3.from_array(s.exit).sub(p).dot(n.normalize_or_zero()))
+        }
+    }
+    let a = layers[0u64]
+    for k in 1u64..layers.len() {
+        let b = layers[k]
+        if z < b.depth {
+            let width = pe_math.f32_max(1.0e-7f32, b.depth - a.depth)
+            let u = pe_math.f32_clamp((z - a.depth) / width, 0.0f32, 1.0f32)
+            v.material = a.material
+            for i in 0u64..3u64 {
+                v.tint[i] = std.f32.round(a.tint[i].to_f32() + (b.tint[i].to_f32() - a.tint[i].to_f32()) * u).to_u8()
+            }
+            return
+        }
+        a = b
+    }
+    v.material = a.material
+    v.tint = a.tint
+}
+
+priv fn SculptTrack.extend_track(mut t: SculptTrack, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    r: view SculptPiece) -> Result<(), str> {
+    if t.applied == r.cuts.len() && !t.field.editing { return .Ok(()) }
+    for i in t.applied..r.cuts.len() {
+        if t.field.carve(sculpt_operation(r.cuts[i])) {
+            t.accepted.push(i)
+        } else if t.field.stats.rejected > 0u64 {
+            return .Err("Sculpt on ${t.actor} piece ${t.piece} refused operation $i at ${r.step} m spacing")
+        }
+        t.applied = i + 1u64
+    }
+    t.field.extract()
+    if t.field.dirty.is_empty() { return .Ok(()) }
+    if !r.layers.is_empty() {
+        for i in 0u64..t.field.dirty.len() {
+            let n = t.field.dirty[i].to_u64()
+            for j in 0u64..t.field.bricks[n].vertices.len() {
+                sculpt_paint(mut t.field.bricks[n].vertices[j], t.accepted.view_of(), r.cuts.view_of(), r.layers.view_of())
+            }
+        }
+    }
+    let patches = Vec.with_capacity<pe_render.MeshPatch>(t.field.dirty.len())
+    for slot in t.field.dirty {
+        let patch = sculpt_patch(t.field.bricks[slot.to_u64()], t.skin, slot)?
+        patches.push(move patch)
+    }
+    painter.patch_meshes(mut k, t.actor, t.piece, t.field.bricks.len().to_u32(), t.skin.extent, patches.view_of()) catch {
+        pe_render.PagesRefused { why } => return .Err("Sculpt on ${t.actor} piece ${t.piece} failed: ${why}")
+        err => return .Err("The GPU refused a sculpt upload: ${err}")
+    }
+    .Ok(())
+}
+
+
+priv fn clear_region(mut painter: pe_render.Painter, id: str, piece: u32) -> Result<(), str> {
+    painter.clear_patches(id, piece) catch {
+        pe_render.PagesRefused { why } => return .Err(why.clone())
+    }
+    .Ok(())
+}
+
+priv fn SculptSurfaces.apply_piece(mut s: SculptSurfaces, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    id: str, who: world.ActorId, recipe: view std.Cow<SculptRecipe>, row: u64) -> Result<(), str> {
+    let source: view SculptRecipe = recipe.view()
+    let r: view SculptPiece = source.pieces[row]
+    let i = 0u64
+    while i < s.live.len() {
+        if s.live[i].actor == id && s.live[i].piece == r.piece { break }
+        i += 1u64
+    }
+    if i == s.live.len() {
+        // Suppress every marker on registration, even for an empty first operation.
+        clear_region(mut painter, id, r.piece)?
+        if r.cuts.is_empty() { return .Ok(()) }
+        s.live.push(SculptTrack {
+            who, actor: id.clone(), piece: r.piece, skin: sculpt_skin(r)
+            source: recipe.to_owned(), row, field: SculptField.new(r.step)
+        })
+    } else if s.live[i].row != row || !s.live[i].source.shares(recipe) {
+        s.live[i].revise(r)
+        s.live[i].source = recipe.to_owned()
+        s.live[i].row = row
+    }
+    if s.live[i].extend_track(mut painter, mut k, r) is .Err(why) {
+        clear_region(mut painter, id, r.piece)?
+        let _ = s.live.swap_remove(i) catch { _ => return .Err("Sculpt list lost its track") }
+        return .Err(why.clone())
+    }
+    .Ok(())
+}
+
+/// A scene may skip ticks, seek backwards, or recycle an actor between
+/// pictures. Cache immutable author data separately from the generated mesh.
+priv fn SculptSurfaces.decode(s: view SculptSurfaces, entry: view world.ActorPatch) -> Result<std.Cow<SculptRecipe>, str> {
+    for i in 0u64..s.owners.len() {
+        let body: view SculptBody = s.owners[i]
+        if body.payload.shares(entry.payload) { return .Ok(body.recipe.clone()) }
+    }
+    let recipe = decode_sculpt(entry.payload.view())?
+    .Ok(std.Cow.new(move recipe))
+}
+
+/// Call once per painter before sampling any view, with no open encoder.
+/// A failed publication can leave live pieces with no accepted snapshot.
+/// Retry those even when a subsequent edit removed the last recipe.
+@budget(max_heap_allocs: 0)
+priv fn SculptSurfaces.current(s: view SculptSurfaces, next: view Option<std.Cow<Vec<world.ActorPatch>>>) -> bool {
+    let .Some(now) = next else { return s.last is .None && s.live.is_empty() && s.owners.is_empty() }
+    let .Some(before) = s.last else { return false }
+    now.shares(before)
+}
+
+/// A piece with no cuts deliberately hides a marker. A missing owner,
+/// in contrast, gives the whole authored model back to the painter.
+/// Update the local index as each release succeeds so retries never
+/// mistake an already retired GPU allocation for a retained surface.
+priv fn SculptSurfaces.retire(mut s: SculptSurfaces, mut painter: pe_render.Painter,
+    next: [SculptBody]) -> Result<(), str> {
+    let i = 0u64
+    while i < s.owners.len() {
+        let seen = false
+        for j in 0u64..next.len() {
+            if next[j].who == s.owners[i].who && next[j].actor == s.owners[i].actor {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            i += 1u64
+            continue
+        }
+        painter.release_patch_host(s.owners[i].actor) catch {
+            pe_render.PagesRefused { why } => return .Err(why.clone())
+        }
+        let n = 0u64
+        while n < s.live.len() {
+            if s.live[n].actor != s.owners[i].actor { n += 1u64; continue }
+            let _ = s.live.swap_remove(n) catch { _ => return .Err("Sculpt list lost a retired piece") }
+        }
+        let _ = s.owners.swap_remove(i) catch { _ => return .Err("Sculpt list lost a retired owner") }
+    }
+    .Ok(())
+}
+
+/// No scan or allocation on an unchanged frame, including the empty case.
+pub fn SculptSurfaces.present(mut s: SculptSurfaces, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    poses: view world.Poses) -> Result<(), str> {
+    let next = poses.patch_snapshot()
+    if s.current(next) { return .Ok(()) }
+    let owners = Vec.new<SculptBody>()
+    if next is .Some(rows) {
+        owners.reserve(rows.view().len())
+        for j in 0u64..rows.view().len() {
+            let entry: view world.ActorPatch = rows.view()[j]
+            let .Some(place) = poses.place_of(entry.who) else { continue }
+            let .Some(id) = poses.key_at(place) else { continue }
+            let data = s.decode(entry)?
+            if data.view().pieces.is_empty() { continue }
+            owners.push(SculptBody { who: entry.who, actor: id.to_owned(), payload: entry.payload.clone(), recipe: move data })
+        }
+    }
+    // The actor generation and chart must match before reusing slots.
+    // apply_piece compares actual strokes, including edits made on rewind.
+    s.last = .None
+    s.retire(mut painter, owners.view_of())?
+    let i = 0u64
+    while i < s.live.len() {
+        if s.live[i].current(owners.view_of()) {
+            i += 1u64
+        } else {
+            // The host stays registered, but this piece changed or vanished.
+            clear_region(mut painter, s.live[i].actor, s.live[i].piece)?
+            let _ = s.live.swap_remove(i) catch { _ => return .Err("Sculpt list lost its region") }
+        }
+    }
+    // Retain the intended owner list even on a refused upload. Releasing
+    // an owner before its first piece was accepted is a no-op.
+    s.owners = move owners
+    for j in 0u64..s.owners.len() {
+        let who = s.owners[j].who
+        let actor = s.owners[j].actor.clone()
+        let recipe = s.owners[j].recipe.clone()
+        let pieces = recipe.view().pieces.view_of()
+        for n in 0u64..pieces.len() { s.apply_piece(mut painter, mut k, actor, who, recipe, n)? }
+    }
+    s.last = move next
+    .Ok(())
+}

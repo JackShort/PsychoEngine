@@ -309,6 +309,34 @@ pub fn InstanceLists.prepare_posed(
     l.gather()
 }
 
+// #if pe-mesh-patches
+/// Keep ordinary skin projection, lighting and draw workers unaware of
+/// mutable meshes. Lend only each registered host's parts to this pass.
+/// Workers still resolve its visibility, parent and decal frame as usual.
+fn InstanceLists.prepare_patches(
+    mut l: InstanceLists, states: [ActorState], poses: [PoseModel], mut posed: PiecePoses,
+    shapes: [BounceModel], compact: bool, available: u64, mut hosts: Vec<PatchHost>
+) {
+    l.frame.cache_frame()
+    l.frame.motion_gate = posed.motion_gate
+    for i in 0u64..hosts.len() {
+        let (g, a) = (hosts[i].group, hosts[i].actor)
+        std.mem.swap(mut l.groups[g].actors[a].parts, mut hosts[i].held)
+    }
+    posed.prepare_skins(l, states, poses, shapes, compact, available)
+    l.fill(states, posed.pieces, posed.parts, posed.sections)
+    // All workers have joined. No owning copies of actors or parts.
+    for i in 0u64..hosts.len() {
+        let (g, a, slot) = (hosts[i].group, hosts[i].actor, hosts[i].alias)
+        std.mem.swap(mut l.groups[g].actors[a].parts, mut hosts[i].held)
+        l.groups[g].emit_patch_host(l.frame, states, posed.pieces, l.models[slot], mut hosts[i])
+    }
+    posed.open()
+    for g in 0u64..l.groups.len() { l.groups[g].send(poses, mut posed) }
+    l.gather()
+}
+// #endif pe-mesh-patches
+
 priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
     let groups = std.mem.take(mut l.groups)
     let f: view ListFrame = l.frame

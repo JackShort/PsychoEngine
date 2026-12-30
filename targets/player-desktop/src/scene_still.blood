@@ -2,6 +2,58 @@
 /// never exported is cooked for it in memory.
 namespace pe_player_desktop
 
+/// A cold capture and every later warm view share the same streams for
+/// the lifetime of this painter, across residency, lighting and film passes.
+struct StillSkin {
+    // #if pe-deformer
+    host: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
+    ml: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
+}
+
+fn StillSkin.draw(
+    mut skin: StillSkin, mut k: pe_render.Keeper, mut scene: pe_stage.RunningScene,
+    a: world.Arcade, alpha: f32, settle: bool = false, lens: Option<world.Lens> = .None,
+) -> Result<gpu.Fence, str> {
+    // #if pe-deformer
+    if !scene.motion.deformer_opt_ins.is_empty() {
+        return skin.draw_staged(mut k, mut scene, a, alpha,
+            { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _d: pe_gpu_abi.GpuDevice => },
+            settle, lens)
+    }
+    // #endif pe-deformer
+    if settle { return scene.settle(mut k, a) }
+    scene.draw_lens(mut k, a, alpha, lens, lens is .Some(_))
+}
+
+fn StillSkin.draw_staged(
+    mut skin: StillSkin, mut k: pe_render.Keeper, mut scene: pe_stage.RunningScene,
+    a: world.Arcade, alpha: f32,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    settle: bool = false, lens: Option<world.Lens> = .None,
+) -> Result<gpu.Fence, str> {
+    // #if pe-deformer
+    if !scene.motion.deformer_opt_ins.is_empty() {
+        let seen = lens ?? a.camera.interpolated(a.previous_camera, if settle { 1.0f32 } else { pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) })
+        let cut = scene.camera_jump(a, settle, seen.cut)
+        let _ = prepare_deformers(mut skin.host, mut skin.ml, mut k, mut scene, cut)?
+        let dispatched = skin.host.dispatch_count
+        defer { scene.note_dq_deform_updates(skin.host.dispatch_count - dispatched) }
+        if settle {
+            return scene.draw_single_with_stages_deformed(mut k, a, alpha, true, on_stage,
+                { mut live: pe_render.LivingModels, mut card: pe_render.Keeper =>
+                    skin.host.enqueue_vertex_jobs(mut live, mut card)
+                }, false)
+        }
+        return scene.draw_with_stages_deformed(mut k, a, alpha, on_stage,
+            { mut live: pe_render.LivingModels, mut card: pe_render.Keeper =>
+                skin.host.enqueue_vertex_jobs(mut live, mut card)
+            }, lens, lens is .Some(_), false, false)
+    }
+    // #endif pe-deformer
+    scene.draw_with_stages(mut k, a, alpha, on_stage, lens, lens is .Some(_), false, false)
+}
+
 /// Most pictures that a still waits for finer triangles and maps. Nobody sees them.
 priv const STILL_LOADING: u32 = 4000u32
 /// How many of them it takes until a scene with such files has asked for the first ones
@@ -55,14 +107,33 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(tier.is_compact(), move shoreline)
+    // #if pe-sdf
+    let mesh_patches = pack.project.plugin_enabled("sdf")
+    // #endif pe-sdf
+    // #if pe-vegetation
+    pe_vegetation.install_contacts(mut keeper, pack.project)
+    // #endif pe-vegetation
+    let skin = StillSkin {}
+    let discover_skin_streams = false
+    // #if pe-deformer
+    discover_skin_streams = pack.project.plugin_enabled("deformer")
+    // #endif pe-deformer
     let s = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
+        discover_skin_streams
+        // #if pe-sdf
+        mesh_patches
+        // #endif pe-sdf
         drawn: size, shown: size, tier, binding: b.largest_binding(), notes: b.material_notes(), jitter: still.jitter
     })?
+    // #if pe-sdf
+    let sculpts = pe_sdf.SculptSurfaces {}
+    sculpts.present(mut s.painter, mut keeper, a.poses)?
+    // #endif pe-sdf
     let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
     defer { maps.close(); tiles.close(); pages.close() }
     for shown in 1u32..STILL_LOADING {
         s.stream(mut keeper, mut files)?
-        s.settle(mut keeper, a)?
+        skin.draw(mut keeper, mut s, a, 1.0f32, true)?
         let _ = sent_and_heard(ctx, mut keeper, mut s)?
         let (map, page) = (maps.step(), pages.step())
         let _ = read_wanted(tiles)
@@ -70,11 +141,11 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
         if grows && shown < STILL_LOOKS || map || page || s.is_loading(files) { continue }
         if still.warmup < LIGHT_WARMUP || shown >= LIGHT_PICTURES || !s.painter.light_settling() { break }
     }
-    let _ = settle_tiles(ctx, mut keeper, mut s, a, 1.0f32, mut files, maps, tiles)?
+    let _ = settle_tiles(ctx, mut skin, mut keeper, mut s, a, 1.0f32, mut files, maps, tiles)?
     let warm = StillWarmup {}
     let has_cuts = !s.painter.scene.is_empty() && !s.painter.scene[0u64].cuts.is_empty()
     while warm.more(still.warmup) {
-        s.draw(mut keeper, a, 1.0f32)?
+        skin.draw(mut keeper, mut s, a, 1.0f32)?
         if has_cuts {
             let _ = sent_and_heard(ctx, mut keeper, mut s)?
         } else {
@@ -83,7 +154,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
         warm.heard(s.painter.detail_settling())
     }
     s.options.read = true
-    s.draw(mut keeper, a, 1.0f32)?
+    skin.draw(mut keeper, mut s, a, 1.0f32)?
     let report = sent_and_heard(ctx, mut keeper, mut s)?
     let rgba = picture_rows(ctx, size)?
     .Ok(SceneView { width: size[0u64], height: size[1u64], rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
