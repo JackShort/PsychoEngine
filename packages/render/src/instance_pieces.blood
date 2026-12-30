@@ -1439,6 +1439,29 @@ priv fn ActorLists.emit_skin(
     }
 }
 
+/// Whether a part whose vertices a simulation moves takes its detailed form. The camera and all shadows
+/// draw the same form of it. Where no camera sees it, the densest shadow map with it decides, as the
+/// distance says nothing about a map. The simulation then has fewer vertices to move as well.
+fn ActorPart.moved_detail(part: ActorPart, f: ListFrame, model: DrawModel, p: view PartProjection) -> bool {
+    if !p.high || p.visible || p.shadow || p.sun == 0u32 { return p.high }
+    let .Some(detail) = model.detail else { return p.high }
+    let maps: [OrthoFrustum] = f.sun_rows
+    let texels = 0.0f32
+    for k in 0u64..SUN_CASCADES {
+        if p.sun & (1u32 << k.to_u32()) == 0u32 { continue }
+        if maps[k].caster_texels_per_m <= 0.0f32 { return p.high }
+        texels = pe_math.f32_max(texels, maps[k].caster_texels_per_m)
+    }
+    let across = p.diameter * texels / model_threshold(f.sight.views[0u64], f.model_bias)
+    across >= detail.threshold * (if part.high { 0.82f32 } else { 1.0f32 })
+}
+
+priv fn streams_vertices(model: DrawModel, posed: [PosedPiece], first: Option<u32>) -> bool {
+    let .Some(at) = first else { return false }
+    for i in 0u64..model.pieces.len() { if posed[at.to_u64() + i].simulated { return true } }
+    false
+}
+
 /// Finds out where a part is seen and which detail it shows.
 priv fn ActorLists.choose(mut l: ActorLists, f: ListFrame, who: PieceOwner, mut part: ActorPart, model: DrawModel, state: view ActorState, world: pe_math.Mat4, rests: bool, driven: bool, projection: view PartProjection) -> PartNow {
     let fresh = f.reset || !part.drawn
@@ -1721,7 +1744,11 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
         }
         .None => {
             let (bounds, seen) = part.measure(f, model, world, rests, settled, posed, first)
-            (part.project(f, model, bounds, seen), bounds, seen)
+            let projection = part.project(f, model, bounds, seen)
+            if projection.high && !projection.visible && streams_vertices(model, posed, first) {
+                projection.high = part.moved_detail(f, model, projection)
+            }
+            (projection, bounds, seen)
         }
     }
     let now = l.choose(f, who, mut part, model, state, world, rests, driven, projection)

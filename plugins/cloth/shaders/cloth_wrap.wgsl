@@ -1,12 +1,18 @@
-// Moves the meshes of a cloth piece with its simulated coarse mesh.
+// Moves the meshes of cloth pieces with their simulated coarse meshes.
 // ClothWrap supplies static seats. Anchored cloth moves the renderer's live skinned surface.
+//
+// One dispatch serves everyone who wears the same mesh: each wearer has a row of workgroups. A
+// dispatch for each would wait for the one before, which takes longer than the work itself.
 
-struct Params {
-    // x = coarse nodes, y = vertices, z = first word in deltas, w = first triangle word | ANCHORED
+struct Wearer {
+    // x = coarse nodes, y = vertices, z = first word in deltas, w = ANCHORED or zero
     counts: vec4u,
     // x = scale of the model, negative when it is mirrored. yzw = unskinned object origin
     scale: vec4f,
+    // x = first node and y = first word of the fans in the tables of the crew
+    place: vec4u,
 }
+
 // SimNode in sim_xpbd.wgsl.
 struct Node {
     pos_inv_mass: vec4f,
@@ -15,11 +21,14 @@ struct Node {
     pin_rest: vec4f,
 }
 
-@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read> wearers: array<Wearer>;
+// The nodes of the whole crew.
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
-// Where the fan of each node begins, then the fans as node pairs, then the triangles.
+// For the normals the table of the crew: where the fan of each node begins, then the fans as pairs of
+// nodes, all counted through the crew. For the vertices the triangles of the piece, counted from its
+// first node.
 @group(0) @binding(2) var<storage, read> topology: array<u32>;
-// Two normals per node: now and at rest.
+// Two normals per node of the crew: now and at rest.
 @group(0) @binding(3) var<storage, read_write> normals: array<vec4f>;
 // Five words per vertex: triangle, foot, lift and normal. See Seat.
 @group(0) @binding(4) var<storage, read> seats: array<u32>;
@@ -36,16 +45,18 @@ fn unit(v: vec3f) -> vec3f {
 
 @compute @workgroup_size(64)
 fn wrap_normals(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= params.counts.x) {
+    let who = wearers[gid.y];
+    if (gid.x >= who.counts.x) {
         return;
     }
+    let i = who.place.x + gid.x;
+    let fan = who.place.y + gid.x;
     let p = nodes[i].pos_inv_mass.xyz;
     let r = nodes[i].pin_rest.xyz;
     var now = vec3f(0.0);
     var rest = vec3f(0.0);
-    let end = topology[i + 1u];
-    for (var at = topology[i]; at < end; at += 2u) {
+    let end = topology[fan + 1u];
+    for (var at = topology[fan]; at < end; at += 2u) {
         let a = topology[at];
         let b = topology[at + 1u];
         now += cross(nodes[a].pos_inv_mass.xyz - p, nodes[b].pos_inv_mass.xyz - p);
@@ -106,18 +117,19 @@ fn put(at: u32, v: vec4f) {
 @compute @workgroup_size(64)
 fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x;
-    if (i >= params.counts.y) {
+    let who = wearers[gid.y];
+    if (i >= who.counts.y) {
         return;
     }
-    let at = params.counts.z + i * 8u;
+    let at = who.counts.z + i * 8u;
     let seat = i * 5u;
     if (seats[seat] == NONE) {
         put(at, vec4f(0.0));
         put(at + 4u, vec4f(0.0));
         return;
     }
-    let t = (params.counts.w & ~ANCHORED) + seats[seat] * 3u;
-    let ids = vec3u(topology[t], topology[t + 1u], topology[t + 2u]);
+    let t = seats[seat] * 3u;
+    let ids = who.place.x + vec3u(topology[t], topology[t + 1u], topology[t + 2u]);
     let foot = unpack2x16float(seats[seat + 1u]);
     var w = max(vec3f(1.0 - foot.x - foot.y, foot), vec3f(0.0));
     w /= w.x + w.y + w.z;
@@ -125,7 +137,7 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let a = nodes[ids.x].pos_inv_mass;
     let b = nodes[ids.y].pos_inv_mass;
     let c = nodes[ids.z].pos_inv_mass;
-    let anchored = (params.counts.w & ANCHORED) != 0u;
+    let anchored = (who.counts.w & ANCHORED) != 0u;
     let free_weight = dot(w, step(vec3f(1e-20), vec3f(a.w, b.w, c.w)));
     if (anchored && free_weight <= 0.0) {
         put(at, vec4f(0.0));
@@ -160,7 +172,7 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
             }
             q = normalize(mix(q, swing, influence));
         }
-        let pivot = params.scale.yzw;
+        let pivot = who.scale.yzw;
         let moved = base + (solved - base) * influence;
         put(at, vec4f((moved - pivot) - cloth_rotate(q, base - pivot), 1.0));
         put(at + 4u, q);
@@ -172,8 +184,8 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let lift_z_normal_x = unpack2x16float(words.y);
     let normal_yz = unpack2x16float(words.z);
     // A mirrored model turns the winding and with it the normals around.
-    let mirror = vec3f(1.0, 1.0, sign(params.scale.x));
-    let lift = vec3f(lift_xy, lift_z_normal_x.x) * mirror * abs(params.scale.x);
+    let mirror = vec3f(1.0, 1.0, sign(who.scale.x));
+    let lift = vec3f(lift_xy, lift_z_normal_x.x) * mirror * abs(who.scale.x);
 
     // A held edge must not bend with the cloth below it.
     let loose = ROUND * free_weight;

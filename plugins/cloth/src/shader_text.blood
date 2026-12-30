@@ -1141,9 +1141,10 @@ const WG_SH_LOCAL_LINKS: u32 = 3072u;
 var<workgroup> wg_sh_head: array<atomic<u32>, 512>;
 var<workgroup> wg_sh_next: array<u32, 3072>;
 
-// A frame of a small cloth: its settings, and the wind in every substep.
+// A frame of a small cloth: its settings, where its contacts begin, and the wind in every substep.
 struct SmallCloth {
     params: XpbdParams,
+    place: vec4u, // x = first collider row of this frame
     winds: array<vec4f, 32>,
 }
 
@@ -1213,7 +1214,7 @@ var<private> params: XpbdParams;
 @group(0) @binding(4) var<storage, read> strands: array<StrandDescGpu>;
 // Cloth: optional fitted coordinates (three words per control) before the fan starts, fan pairs, then
 // for a small cloth its table: how many batches of distance and of bend constraints there are, its
-// first node, fan and collider, then the first and end of each batch, optional LRA tether pairs
+// first node and fan, then the first and end of each batch, optional LRA tether pairs
 // (anchor_node, bitcast<u32>(max_dist)), and optional crew garment table at the tail.
 @group(0) @binding(4) var<storage, read> fans: array<u32>;
 @group(0) @binding(5) var<storage, read_write> bend_constraints: array<BendConstraintGpu>;
@@ -1648,8 +1649,8 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
     let batches = distances + fans[table + 1u];
     let first = fans[table + 2u];
     let fan = fans[table + 3u];
-    let first_collider = fans[table + 4u];
-    let ranges = table + 5u;
+    let first_collider = crew[group.x].place.x;
+    let ranges = table + 4u;
     let flags = own.strand_cfg.w;
     let use_lra = (flags & CLOTH_FLAG_LRA_TETHERS) != 0u;
     let use_self_col = (flags & CLOTH_FLAG_SELF_COLLISION) != 0u;
@@ -2455,7 +2456,14 @@ struct EmitParams {
 // 4 vec4u per hair vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
 // Sharing one read-only storage binding keeps total compute storage buffers at 5 + 3 = 8 (WebGPU minimum limit).
 
-@group(1) @binding(0) var<uniform> pose_sync: PoseSyncParams;
+// The pose of a garment, and where its nodes lie among those of its crew.
+struct CrewPose {
+    pose: PoseSyncParams,
+    place: vec4u, // x = first node
+}
+
+@group(1) @binding(0) var<storage, read> crew_poses: array<CrewPose>;
+// The controls of the whole crew, numbered like its nodes.
 @group(1) @binding(1) var<storage, read> rest_local: array<vec4f>;
 @group(1) @binding(2) var<uniform> emit_params: EmitParams;
 @group(1) @binding(3) var<storage, read_write> out_deltas: array<u32>;
@@ -2473,12 +2481,15 @@ fn write_delta_vec4(base: u32, v: vec4f) {
     out_deltas[base + 3u] = bitcast<u32>(v.w);
 }
 
+// Every garment of the crew that this frame moves has a row of workgroups. One dispatch for each
+// would wait for the one before, which takes longer than the work itself.
 @compute @workgroup_size(64)
-fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= pose_sync.cfg.x) {
+fn xpbd_sync_poses(@builtin(global_invocation_id) gid: vec3u) {
+    let pose_sync = crew_poses[gid.y].pose;
+    if (gid.x >= pose_sync.cfg.x) {
         return;
     }
+    let i = crew_poses[gid.y].place.x + gid.x;
     var n = nodes[i];
     let rest_w = affine_mul_pt(
         pose_sync.root_x,
@@ -2569,15 +2580,21 @@ fn xpbd_emit_hair_deltas(@builtin(global_invocation_id) gid: vec3u) {
 }
 "#
 
-pub const WGSL_CLOTH_WRAP: str = r#"// Moves the meshes of a cloth piece with its simulated coarse mesh.
+pub const WGSL_CLOTH_WRAP: str = r#"// Moves the meshes of cloth pieces with their simulated coarse meshes.
 // ClothWrap supplies static seats. Anchored cloth moves the renderer's live skinned surface.
+//
+// One dispatch serves everyone who wears the same mesh: each wearer has a row of workgroups. A
+// dispatch for each would wait for the one before, which takes longer than the work itself.
 
-struct Params {
-    // x = coarse nodes, y = vertices, z = first word in deltas, w = first triangle word | ANCHORED
+struct Wearer {
+    // x = coarse nodes, y = vertices, z = first word in deltas, w = ANCHORED or zero
     counts: vec4u,
     // x = scale of the model, negative when it is mirrored. yzw = unskinned object origin
     scale: vec4f,
+    // x = first node and y = first word of the fans in the tables of the crew
+    place: vec4u,
 }
+
 // SimNode in sim_xpbd.wgsl.
 struct Node {
     pos_inv_mass: vec4f,
@@ -2586,11 +2603,14 @@ struct Node {
     pin_rest: vec4f,
 }
 
-@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read> wearers: array<Wearer>;
+// The nodes of the whole crew.
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
-// Where the fan of each node begins, then the fans as node pairs, then the triangles.
+// For the normals the table of the crew: where the fan of each node begins, then the fans as pairs of
+// nodes, all counted through the crew. For the vertices the triangles of the piece, counted from its
+// first node.
 @group(0) @binding(2) var<storage, read> topology: array<u32>;
-// Two normals per node: now and at rest.
+// Two normals per node of the crew: now and at rest.
 @group(0) @binding(3) var<storage, read_write> normals: array<vec4f>;
 // Five words per vertex: triangle, foot, lift and normal. See Seat.
 @group(0) @binding(4) var<storage, read> seats: array<u32>;
@@ -2607,16 +2627,18 @@ fn unit(v: vec3f) -> vec3f {
 
 @compute @workgroup_size(64)
 fn wrap_normals(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= params.counts.x) {
+    let who = wearers[gid.y];
+    if (gid.x >= who.counts.x) {
         return;
     }
+    let i = who.place.x + gid.x;
+    let fan = who.place.y + gid.x;
     let p = nodes[i].pos_inv_mass.xyz;
     let r = nodes[i].pin_rest.xyz;
     var now = vec3f(0.0);
     var rest = vec3f(0.0);
-    let end = topology[i + 1u];
-    for (var at = topology[i]; at < end; at += 2u) {
+    let end = topology[fan + 1u];
+    for (var at = topology[fan]; at < end; at += 2u) {
         let a = topology[at];
         let b = topology[at + 1u];
         now += cross(nodes[a].pos_inv_mass.xyz - p, nodes[b].pos_inv_mass.xyz - p);
@@ -2677,18 +2699,19 @@ fn put(at: u32, v: vec4f) {
 @compute @workgroup_size(64)
 fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x;
-    if (i >= params.counts.y) {
+    let who = wearers[gid.y];
+    if (i >= who.counts.y) {
         return;
     }
-    let at = params.counts.z + i * 8u;
+    let at = who.counts.z + i * 8u;
     let seat = i * 5u;
     if (seats[seat] == NONE) {
         put(at, vec4f(0.0));
         put(at + 4u, vec4f(0.0));
         return;
     }
-    let t = (params.counts.w & ~ANCHORED) + seats[seat] * 3u;
-    let ids = vec3u(topology[t], topology[t + 1u], topology[t + 2u]);
+    let t = seats[seat] * 3u;
+    let ids = who.place.x + vec3u(topology[t], topology[t + 1u], topology[t + 2u]);
     let foot = unpack2x16float(seats[seat + 1u]);
     var w = max(vec3f(1.0 - foot.x - foot.y, foot), vec3f(0.0));
     w /= w.x + w.y + w.z;
@@ -2696,7 +2719,7 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let a = nodes[ids.x].pos_inv_mass;
     let b = nodes[ids.y].pos_inv_mass;
     let c = nodes[ids.z].pos_inv_mass;
-    let anchored = (params.counts.w & ANCHORED) != 0u;
+    let anchored = (who.counts.w & ANCHORED) != 0u;
     let free_weight = dot(w, step(vec3f(1e-20), vec3f(a.w, b.w, c.w)));
     if (anchored && free_weight <= 0.0) {
         put(at, vec4f(0.0));
@@ -2731,7 +2754,7 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
             }
             q = normalize(mix(q, swing, influence));
         }
-        let pivot = params.scale.yzw;
+        let pivot = who.scale.yzw;
         let moved = base + (solved - base) * influence;
         put(at, vec4f((moved - pivot) - cloth_rotate(q, base - pivot), 1.0));
         put(at + 4u, q);
@@ -2743,8 +2766,8 @@ fn wrap_vertices(@builtin(global_invocation_id) gid: vec3u) {
     let lift_z_normal_x = unpack2x16float(words.y);
     let normal_yz = unpack2x16float(words.z);
     // A mirrored model turns the winding and with it the normals around.
-    let mirror = vec3f(1.0, 1.0, sign(params.scale.x));
-    let lift = vec3f(lift_xy, lift_z_normal_x.x) * mirror * abs(params.scale.x);
+    let mirror = vec3f(1.0, 1.0, sign(who.scale.x));
+    let lift = vec3f(lift_xy, lift_z_normal_x.x) * mirror * abs(who.scale.x);
 
     // A held edge must not bend with the cloth below it.
     let loose = ROUND * free_weight;

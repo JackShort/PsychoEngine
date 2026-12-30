@@ -26,9 +26,10 @@ const WG_SH_LOCAL_LINKS: u32 = 3072u;
 var<workgroup> wg_sh_head: array<atomic<u32>, 512>;
 var<workgroup> wg_sh_next: array<u32, 3072>;
 
-// A frame of a small cloth: its settings, and the wind in every substep.
+// A frame of a small cloth: its settings, where its contacts begin, and the wind in every substep.
 struct SmallCloth {
     params: XpbdParams,
+    place: vec4u, // x = first collider row of this frame
     winds: array<vec4f, 32>,
 }
 
@@ -98,7 +99,7 @@ var<private> params: XpbdParams;
 @group(0) @binding(4) var<storage, read> strands: array<StrandDescGpu>;
 // Cloth: optional fitted coordinates (three words per control) before the fan starts, fan pairs, then
 // for a small cloth its table: how many batches of distance and of bend constraints there are, its
-// first node, fan and collider, then the first and end of each batch, optional LRA tether pairs
+// first node and fan, then the first and end of each batch, optional LRA tether pairs
 // (anchor_node, bitcast<u32>(max_dist)), and optional crew garment table at the tail.
 @group(0) @binding(4) var<storage, read> fans: array<u32>;
 @group(0) @binding(5) var<storage, read_write> bend_constraints: array<BendConstraintGpu>;
@@ -533,8 +534,8 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
     let batches = distances + fans[table + 1u];
     let first = fans[table + 2u];
     let fan = fans[table + 3u];
-    let first_collider = fans[table + 4u];
-    let ranges = table + 5u;
+    let first_collider = crew[group.x].place.x;
+    let ranges = table + 4u;
     let flags = own.strand_cfg.w;
     let use_lra = (flags & CLOTH_FLAG_LRA_TETHERS) != 0u;
     let use_self_col = (flags & CLOTH_FLAG_SELF_COLLISION) != 0u;
@@ -1340,7 +1341,14 @@ struct EmitParams {
 // 4 vec4u per hair vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
 // Sharing one read-only storage binding keeps total compute storage buffers at 5 + 3 = 8 (WebGPU minimum limit).
 
-@group(1) @binding(0) var<uniform> pose_sync: PoseSyncParams;
+// The pose of a garment, and where its nodes lie among those of its crew.
+struct CrewPose {
+    pose: PoseSyncParams,
+    place: vec4u, // x = first node
+}
+
+@group(1) @binding(0) var<storage, read> crew_poses: array<CrewPose>;
+// The controls of the whole crew, numbered like its nodes.
 @group(1) @binding(1) var<storage, read> rest_local: array<vec4f>;
 @group(1) @binding(2) var<uniform> emit_params: EmitParams;
 @group(1) @binding(3) var<storage, read_write> out_deltas: array<u32>;
@@ -1358,12 +1366,15 @@ fn write_delta_vec4(base: u32, v: vec4f) {
     out_deltas[base + 3u] = bitcast<u32>(v.w);
 }
 
+// Every garment of the crew that this frame moves has a row of workgroups. One dispatch for each
+// would wait for the one before, which takes longer than the work itself.
 @compute @workgroup_size(64)
-fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= pose_sync.cfg.x) {
+fn xpbd_sync_poses(@builtin(global_invocation_id) gid: vec3u) {
+    let pose_sync = crew_poses[gid.y].pose;
+    if (gid.x >= pose_sync.cfg.x) {
         return;
     }
+    let i = crew_poses[gid.y].place.x + gid.x;
     var n = nodes[i];
     let rest_w = affine_mul_pt(
         pose_sync.root_x,

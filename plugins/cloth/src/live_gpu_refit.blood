@@ -74,15 +74,24 @@ fn ClothRevision.layer(mut rev: ClothRevision, mut k: pe_render.Keeper, shared: 
     rev.enabled = enabled
 }
 
+/// Takes new controls of a garment. Those of the whole crew go to the card together.
+@budget(max_heap_allocs: 0)
+fn ClothRows.control(mut r: ClothRows, first: u64, controls: [ClothVec4fGpu]) {
+    for i in 0u64..controls.len() { r.controls[first+i] = controls[i] }
+    let end = first+controls.len()
+    r.fresh = if r.fresh[1u64] == 0u64 { [first,end] }
+        else { [std.num.min(r.fresh[0u64],first),std.num.max(r.fresh[1u64],end)] }
+}
+
 fn ClothRevision.update(mut rev: ClothRevision, mut k: pe_render.Keeper, mut refit: ClothRefit,
-    shared: view ClothBuffers, gid: u32, g: view GpuFabric, e: FabricMotion) fails { pe_gpu_abi.AbiError } {
+    mut rows: ClothRows, shared: view ClothBuffers, gid: u32, g: view GpuFabric, e: FabricMotion) fails { pe_gpu_abi.AbiError } {
     if e.controls.len() != g.seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
     let changed = rev.fit != e.fit_revision
     if changed {
         refit.upload(mut k,e.surface.sim,g.seat,shared,gid)?
     }
     if changed || rev.pose != e.pose_revision || e.restart {
-        k.dev.queue_write_buffer(g.rest,0u32,std.pod.vec_as_bytes<ClothVec4fGpu>(e.controls))?
+        rows.control(g.seat.first.to_u64(),e.controls)
     }
     rev.fit = e.fit_revision
     rev.pose = e.pose_revision

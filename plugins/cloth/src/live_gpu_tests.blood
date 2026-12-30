@@ -15,14 +15,16 @@ test "live GPU cloth aligns independent garments and remaps every constraint" {
     assert edges > 0u64 && bends > 0u64
     t.append(63u64,sim,5u64)
     let b = t.seats[1u64]
-    assert b.fabric == 63u64 && b.first%4u32 == 0u32 && b.first.to_u64() >= sim.positions.len()
+    assert b.fabric == 63u64 && b.first.to_u64() == sim.positions.len()
     assert b.count.to_u64() == sim.positions.len()
-    assert b.collider.to_u64() == 2u64 + WORLD_ROWS && b.capacity.to_u64() == 5u64 + WORLD_ROWS
-    assert t.colliders == b.collider+b.capacity
+    assert b.capacity.to_u64() == 5u64 + WORLD_ROWS
+    assert t.colliders.to_u64() == 2u64 + WORLD_ROWS + b.capacity.to_u64()
+    assert t.controls.len() == t.nodes.len()
+    assert t.controls[b.first.to_u64()+3u64].v.to_array()[1u64] == sim.rest_positions[3u64].y
     let at = b.table.to_u64()
     let f = t.fans[at+3u64]
-    assert t.fans[at+2u64] == b.first && t.fans[at+4u64] == b.collider
-    assert t.fans[at+5u64].to_u64() == edges
+    assert t.fans[at+2u64] == b.first && f == b.fan
+    assert t.fans[at+4u64].to_u64() == edges
     for i in 0u64..edges {
         assert t.edges[i+edges].a == t.edges[i].a+b.first && t.edges[i+edges].b == t.edges[i].b+b.first
     }
@@ -43,17 +45,20 @@ test "live GPU cloth preserves origin shift, projected iterations and moving con
     p.iterations = 8u32
     p.substeps = 4u32
     p.wind = pe_math.Vec3.new(0.25f32,0.0f32,-0.4f32)
-    let seat = ClothSeat { fabric:8u64,first:4u32,count:10u32,table:20u32,collider:0u32,capacity:32u32 }
-    let pose = cloth_pose(pe_math.Mat4.from_translation(p.wind),p.gravity,seat,true)
+    let seat = ClothSeat { fabric:8u64,first:4u32,count:10u32,table:20u32,capacity:32u32 }
+    let placed = cloth_pose(pe_math.Mat4.from_translation(p.wind),p.gravity,seat,true)
+    let pose = placed.pose
+    assert placed.place.to_array()[0u64] == 4u32
     assert pose.root_x.to_array()[3u64] == 0.25f32 && pose.root_z.to_array()[3u64] == -0.4f32
     assert pose.shift.to_array()[1u64] == p.gravity.y
     assert pose.cfg.to_array() == [10u32,1u32,0u32,0u32]
-    let q = cloth_dispatch(p,1.5f32,1.0f32/30.0f32,seat,3u32,40.0f32)
+    let q = cloth_dispatch(p,1.5f32,1.0f32/30.0f32,seat,[7u32,3u32],40.0f32)
     assert q.params.counts.to_array() == [10u32,20u32,8u32,3u32]
     assert q.params.strand_cfg.to_array()[0u64] == 4u32
-    assert std.pod.to_bytes<SmallClothGpu>(q).len() == 592u64
+    assert q.place.to_array()[0u64] == 7u32
+    assert std.pod.to_bytes<SmallClothGpu>(q).len() == CLOTH_ENTRY_BYTES
     assert q.winds[7u64].to_array()[0u64] == xpbd_cloth_wind(p,1.5f32+1.0f32/30.0f32).x
-    let inactive = cloth_dispatch(p,0.0f32,0.0f32,seat,0u32,100.0f32)
+    let inactive = cloth_dispatch(p,0.0f32,0.0f32,seat,[0u32;2],100.0f32)
     assert inactive.params.counts.to_array()[2u64] == 0u32
     assert inactive.params.strand_cfg.to_array()[0u64] == 8u32
     let panel = display_panel()
@@ -65,6 +70,41 @@ test "live GPU cloth preserves origin shift, projected iterations and moving con
     assert rows.len() == 1u64
     assert rows[0u64].a_radius.to_array() == [0.25f32,0.0f32,-0.4f32,0.3f32]
     assert rows[0u64].a_back.to_array() == [-0.25f32,0.0f32,0.4f32,0.0f32]
+}
+
+test "live GPU cloth gives everyone who wears the same mesh one table" {
+    let m = LiveSurfaces { budget:1048576u64 }
+    let panel = display_panel()
+    for i in 0u64..3u64 { add_panel(mut m,panel,i) }
+    // One of another shape
+    let bent = display_panel()
+    bent.vertices[2u64].pos[2u64] = 0.25f32
+    add_panel(mut m,bent,3u64)
+    let k = pe_render.Keeper.new(96u32,72u32,4194304u64)
+    k.dev.begin_frame()
+    let deltas = k.buffer(.Geometry,"motion",4096u64,gpu.BUF_STORAGE)?
+    let d = ClothDevice {}
+    let r = ClothStorage {}
+    d.build(mut r,mut k,m.fabric,deltas)?
+    assert d.crews.len() == 1u64 && d.crews[0u64].garments.len() == 4u64
+    assert d.crews[0u64].meshes.len() == 2u64
+    assert d.crews[0u64].meshes[0u64].most == 3u64 && d.crews[0u64].meshes[1u64].most == 1u64
+    for i in 0u64..4u64 { assert d.crews[0u64].garments[i].coarse == (if i < 3u64 { 0u64 } else { 1u64 }) }
+    // Three wear the mesh and one of them comes back: four rows. A fourth wearer is a mistake.
+    let seats = [d.crews[0u64].garments[i].seat for i in 0u64..3u64]
+    for i in 0u64..3u64 {
+        let before: Option<u32> = if i == 1u64 { .Some(900u32) } else { .None }
+        d.crews[0u64].meshes[0u64].wear(m.fabric[i],seats[i],100u32*(i.to_u32()+1u32),before)?
+    }
+    let rows: view Vec<ClothWearerGpu> = d.crews[0u64].meshes[0u64].rows
+    assert [row.counts.to_array()[2u64] for row in rows] == [100u32,200u32,900u32,300u32]
+    assert [row.place.to_array()[0u64] for row in rows] == [0u32,4u32,4u32,8u32]
+    // New controls of several garments go up as one range.
+    let four = [ClothVec4fGpu { v:cloth_four(pe_math.Vec3.splat(7.0f32),0.0f32) };4]
+    d.crews[0u64].rows.control(8u64,four)
+    d.crews[0u64].rows.control(4u64,four)
+    assert d.crews[0u64].rows.fresh == [4u64,12u64]
+    assert d.crews[0u64].rows.controls[11u64].v.to_array()[2u64] == 7.0f32
 }
 
 test "live GPU cloth keeps tearing on CPU and returns every allocated buffer" {
@@ -325,7 +365,7 @@ test "live GPU cloth packs LRA tethers, layer metadata, multi-layer hash buffers
     assert d_leg.crews.len() == 1u64
     assert d_leg.crews[0u64].layer_pass is .None
     let leg_seat = d_leg.crews[0u64].garments[0u64].seat
-    let leg_disp = cloth_dispatch(p_leg, 0.0f32, 1.0f32 / 60.0f32, leg_seat, 0u32, 80.0f32)
+    let leg_disp = cloth_dispatch(p_leg, 0.0f32, 1.0f32 / 60.0f32, leg_seat, [0u32; 2], 80.0f32)
     assert leg_disp.params.strand_cfg.to_array()[3u64] == 0u32
     assert leg_disp.params.wind_drag.to_array()[0u64] == 0.0f32
     assert leg_disp.params.damping_fric.to_array()[3u64] == 0.0f32
@@ -360,7 +400,7 @@ test "live GPU cloth packs LRA tethers, layer metadata, multi-layer hash buffers
     let g1_first = t.seats[1u64].first.to_u64()
     assert t.nodes[g1_first].pin_rest.to_array()[3u64] == 258.0f32
     // Verify dispatch flags & payload
-    let ml_disp = cloth_dispatch(m_ml.fabric[1u64].surface.sim.params, 0.0f32, 1.0f32 / 60.0f32, t.seats[1u64], 0u32, 80.0f32)
+    let ml_disp = cloth_dispatch(m_ml.fabric[1u64].surface.sim.params, 0.0f32, 1.0f32 / 60.0f32, t.seats[1u64], [0u32; 2], 80.0f32)
     let fl = ml_disp.params.strand_cfg.to_array()[3u64]
     assert (fl & CLOTH_GPU_FLAG_SELF_COLLISION) != 0u32
     assert (fl & CLOTH_GPU_FLAG_LRA_TETHERS) != 0u32

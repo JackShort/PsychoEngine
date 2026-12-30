@@ -6,6 +6,9 @@ const GPU_CLOTH_TRIANGLES: u64 = 8192u64
 const GPU_CLOTH_BATCH: u64 = 32u64
 const CLOTH_NORMAL_BYTES: u64 = 32u64
 const CLOTH_NODE_BYTES: u64 = 64u64
+const CLOTH_POSE_BYTES: u64 = 144u64
+const CLOTH_WEARER_BYTES: u64 = 48u64
+const CLOTH_ENTRY_BYTES: u64 = 608u64
 const CLOTH_GPU_FLAG_SELF_COLLISION: u32 = 2u32
 const CLOTH_GPU_FLAG_LRA_TETHERS: u32 = 4u32
 const CLOTH_GPU_FLAG_MULTI_LAYER: u32 = 8u32
@@ -19,7 +22,7 @@ struct ClothSeat {
     first: u32
     count: u32
     table: u32
-    collider: u32
+    /// The most collider rows that it can meet in one picture
     capacity: u32
     fan: u32 = 0u32
     anchored: bool = false
@@ -34,6 +37,8 @@ struct ClothSeat {
 struct ClothTables {
     seats: Vec<ClothSeat> = []
     nodes: Vec<SimNodeGpu> = []
+    /// Where an unposed node belongs, one row per node. Anchored garments send theirs with every pose.
+    controls: Vec<ClothVec4fGpu> = []
     edges: Vec<DistanceConstraintGpu> = []
     bends: Vec<BendConstraintGpu> = []
     fans: Vec<u32> = []
@@ -52,16 +57,6 @@ priv fn distance_rows(mut out: Vec<u32>, batches: [ConstraintBatch], before: u64
     for b in batches {
         out.push((before+b.start).to_u32())
         out.push((before+b.start+b.count).to_u32())
-    }
-}
-
-priv fn cloth_sentinel_node() -> SimNodeGpu {
-    // Garment ID 65535 (meta = 0x00ffffff exact in f32) & zero inv_mass: never hashed or moved.
-    SimNodeGpu {
-        pos_inv_mass: std.simd.f32x4.splat(0.0f32)
-        prev_pos_t: std.simd.f32x4.splat(0.0f32)
-        vel_contact: std.simd.f32x4.splat(0.0f32)
-        pin_rest: std.simd.f32x4.from_array([0.0f32,0.0f32,0.0f32,16_777_215.0f32])
     }
 }
 
@@ -98,15 +93,15 @@ fn cloth_gpu_anchor(th: LraTether, first: u32) -> u32 {
 }
 
 fn ClothTables.append(mut t: ClothTables, fabric: u64, s: XpbdClothSim, local: u64, anchored: bool = false) {
-    // A binding for a pose or wrap starts at this garment, whereas the
-    // solver binds the entire batch. Every subrange starts on 256 bytes.
-    while t.nodes.len()%4u64 != 0u64 { t.nodes.push(cloth_sentinel_node()) }
     let gid = t.seats.len().to_u32()
     let layer = s.params.layer & 255u32
     let meta_f32 = ((gid << 8u32) | layer).to_f32()
     let first = t.nodes.len().to_u32()
     let count = s.positions.len()
-    for i in 0u64..count { t.nodes.push(cloth_gpu_node(s,i,meta_f32)) }
+    for i in 0u64..count {
+        t.nodes.push(cloth_gpu_node(s,i,meta_f32))
+        t.controls.push(ClothVec4fGpu { v:cloth_four(if anchored { pe_math.Vec3.zero() } else { s.rest_positions[i] },0.0f32) })
+    }
     // Two folds can touch in the posed mesh even when far apart in the pattern.
     // Keep material coordinates immediately before the fan for both hash kernels.
     let material_start = if anchored && s.params.self_collision {
@@ -127,11 +122,10 @@ fn ClothTables.append(mut t: ClothTables, fabric: u64, s: XpbdClothSim, local: u
     t.fans.push(s.bend_batches.len().to_u32())
     t.fans.push(first)
     t.fans.push(fan)
-    t.fans.push(t.colliders)
     distance_rows(mut t.fans,s.distance_batches,t.edges.len())
     distance_rows(mut t.fans,s.bend_batches,t.bends.len())
     t.seats.push(ClothSeat {
-        fabric,first,count:count.to_u32(),table,collider:t.colliders,capacity,fan,anchored,material_start,
+        fabric,first,count:count.to_u32(),table,capacity,fan,anchored,material_start,
         edge_start:t.edges.len().to_u32(),edge_count:s.distance_constraints.len().to_u32(),
         bend_start:t.bends.len().to_u32(),bend_count:s.bend_constraints.len().to_u32(),
         tether_start:if s.params.lra_tethers { t.fans.len().to_u32() } else { 0xffff_ffffu32 }
@@ -202,8 +196,8 @@ fn ClothTables.finalize(mut t: ClothTables, rows: [FabricMotion]) {
     }
 }
 
+/// Adds what a garment meets in this picture.
 fn cloth_contacts(s: XpbdClothSim, mut rows: Vec<ColliderGpu>) {
-    rows.clear()
     for i in 0u64..s.colliders.len() {
         let (a,b,r) = s.colliders[i].endpoints_radius()
         let before = if i < s.colliders_before.len() { s.colliders_before[i] } else { s.colliders[i] }
@@ -216,11 +210,11 @@ fn cloth_contacts(s: XpbdClothSim, mut rows: Vec<ColliderGpu>) {
     s.around.pack_rows(mut rows)
 }
 
-fn cloth_pose(root: pe_math.Mat4, by: pe_math.Vec3, seat: ClothSeat, reset: bool) -> PoseSyncParamsGpu {
+fn cloth_pose(root: pe_math.Mat4, by: pe_math.Vec3, seat: ClothSeat, reset: bool) -> CrewPoseGpu {
     // Anchored reference rows already live in the renderer's current world frame.
     let m = if seat.anchored { pe_math.Mat4.identity() } else { root.transpose() }
     let flags = (if reset { 1u32 } else { 0u32 }) | (if seat.anchored { 2u32 } else { 0u32 })
-    PoseSyncParamsGpu {
+    let pose = PoseSyncParamsGpu {
         root_x: std.simd.f32x4.from_array(m.x_axis.to_array())
         root_y: std.simd.f32x4.from_array(m.y_axis.to_array())
         root_z: std.simd.f32x4.from_array(m.z_axis.to_array())
@@ -230,9 +224,11 @@ fn cloth_pose(root: pe_math.Mat4, by: pe_math.Vec3, seat: ClothSeat, reset: bool
         shift: cloth_four(by,0.0f32)
         cfg: std.simd.u32x4.from_array([seat.count,flags,0u32,0u32])
     }
+    CrewPoseGpu { pose, place: std.simd.u32x4.from_array([seat.first,0u32,0u32,0u32]) }
 }
 
-fn cloth_dispatch(p: ClothParams, at: f32, dt: f32, seat: ClothSeat, contacts: u32, pixels: f32) -> SmallClothGpu {
+/// `contacts` are the first of its collider rows and how many there are.
+fn cloth_dispatch(p: ClothParams, at: f32, dt: f32, seat: ClothSeat, contacts: [u32;2], pixels: f32) -> SmallClothGpu {
     let n = if dt <= 0.0f32 { 0u32 } else { std.num.min(32u32,xpbd_cloth_substeps(p,dt)) }
     let step = dt/std.num.max(1u32,n).to_f32()
     let all = std.num.max(1u32,std.num.min(16u32,p.iterations))
@@ -255,8 +251,8 @@ fn cloth_dispatch(p: ClothParams, at: f32, dt: f32, seat: ClothSeat, contacts: u
         gravity_dt:cloth_four(p.gravity,step)
         wind_drag:std.simd.f32x4.from_array([self_thick,self_stiff,tether_stiff,p.drag_coeff])
         damping_fric:std.simd.f32x4.from_array([p.damping,p.friction,0.0f32,tether_scale])
-        counts:std.simd.u32x4.from_array([seat.count,seat.table,n,contacts])
+        counts:std.simd.u32x4.from_array([seat.count,seat.table,n,contacts[1u64]])
         strand_cfg:std.simd.u32x4.from_array([iterations,std.f32.to_bits(p.thickness),std.f32.to_bits(p.lift_coeff),flags])
     }
-    SmallClothGpu { params,winds }
+    SmallClothGpu { params,place:std.simd.u32x4.from_array([contacts[0u64],0u32,0u32,0u32]),winds }
 }

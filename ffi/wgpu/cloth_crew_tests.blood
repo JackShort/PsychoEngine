@@ -1,0 +1,162 @@
+/// The cloth programs on the card. One dispatch poses or wraps everyone in a crew, so each
+/// wearer has to find its own rows in the shared tables.
+namespace pe.ffi.wgpu
+
+/// A sheet of three by three nodes, held at the top.
+priv const SHEET: [[u32; 3]; 8] = [
+    [0u32, 3u32, 1u32], [1u32, 3u32, 4u32], [1u32, 4u32, 2u32], [2u32, 4u32, 5u32]
+    [3u32, 6u32, 4u32], [4u32, 6u32, 7u32], [4u32, 7u32, 5u32], [5u32, 7u32, 8u32]
+]
+
+priv fn sheet_node(i: u64, at: pe_math.Vec3) -> pe_math.Vec3 {
+    at.add(pe_math.vec3((i % 3u64).to_f32() * 0.5f32, -0.5f32 * (i / 3u64).to_f32(), 0.0f32))
+}
+
+/// Where the wind has carried a node of a wearer.
+priv fn blown_node(i: u64, who: u64, at: pe_math.Vec3) -> pe_math.Vec3 {
+    let down = (i / 3u64).to_f32()
+    let sway = 0.1f32 * (1.0f32 + who.to_f32()) * down
+    sheet_node(i, at).add(pe_math.vec3(0.05f32 * down, 0.03f32 * (i % 3u64).to_f32() * down, sway))
+}
+
+priv fn put_words(mut words: Vec<u32>, v: pe_math.Vec3, w: f32) {
+    for x in [v.x, v.y, v.z, w] { words.push(std.f32.to_bits(x)) }
+}
+
+test "a crew of cloths is wrapped in one go as each would be on the processor" {
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(0u32) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let rest = [sheet_node(i, pe_math.Vec3.zero()) for i in 0u64..9u64]
+        let pins = [i < 3u64 for i in 0u64..9u64]
+        // The display mesh has more vertices than a workgroup, a little above the sheet.
+        let points = Vec.new<pe_math.Vec3>()
+        for i in 0u64..70u64 {
+            points.push(pe_math.vec3((i % 10u64).to_f32() * 0.1f32 + 0.03f32, -0.14f32 * (i / 10u64).to_f32() - 0.02f32, 0.01f32))
+        }
+        let normals = Vec.filled<pe_math.Vec3>(70u64, pe_math.Vec3.unit_z())
+        let used = Vec.filled<bool>(70u64, true)
+        let .Some(wrap) = pe_cloth.ClothWrap.bind(rest, SHEET, pins, points, normals, used) else { assert false; return }
+        assert wrap.len() == 70u64
+        // The second wearer stands elsewhere and its nodes follow those of the first.
+        let places = [pe_math.Vec3.zero(), pe_math.vec3(4.0f32, 1.0f32, -2.0f32)]
+        let nodes = Vec.new<u32>()
+        let fans = Vec.new<u32>()
+        let own = pe_cloth.cloth_wrap_fans(9u64, SHEET)
+        let rows = Vec.new<u32>()
+        for who in 0u64..2u64 {
+            for i in 0u64..9u64 {
+                put_words(mut nodes, blown_node(i, who, places[who]), if pins[i] { 0.0f32 } else { 1.0f32 })
+                put_words(mut nodes, pe_math.Vec3.zero(), 0.0f32)
+                put_words(mut nodes, pe_math.Vec3.zero(), 0.0f32)
+                put_words(mut nodes, sheet_node(i, places[who]), 0.0f32)
+            }
+            let fan = fans.len().to_u32()
+            for i in 0u64..own.len() { fans.push(own[i] + (if i <= 9u64 { fan } else { 9u32 * who.to_u32() })) }
+            // Its samples follow the other's. Both come back, so the bank before takes the same.
+            for bank in 0u32..2u32 {
+                for w in [9u32, 70u32, (who.to_u32() * 2u32 + bank) * 560u32, 0u32] { rows.push(w) }
+                put_words(mut rows, pe_math.Vec3.unit_x(), 0.0f32)
+                for w in [9u32 * who.to_u32(), fan, 0u32, 0u32] { rows.push(w) }
+            }
+        }
+        let triangles = Vec.new<u32>()
+        for t in SHEET { for k in 0u64..3u64 { triangles.push(t[k]) } }
+        let seats = Vec.new<u32>()
+        for seat in wrap.seats { for w in seat.pack_words() { seats.push(w) } }
+        let turn = c.compute(pe_cloth.WGSL_CLOTH_WRAP, "wrap_normals")?
+        let move_all = c.compute(pe_cloth.WGSL_CLOTH_WRAP, "wrap_vertices")?
+        let wearers = c.buffer(rows, STORED)?
+        let shared = c.buffer(nodes, STORED)?
+        let fan_words = c.buffer(fans, STORED)?
+        let faces = c.buffer(triangles, STORED)?
+        let seat_words = c.buffer(seats, STORED)?
+        let turned = c.buffer(Vec.filled<u32>(18u64 * 8u64, 0u32), STORED)?
+        let out = c.buffer(Vec.filled<u32>(4u64 * 560u64, 7u32), STORED)?
+        let first = c.d.create_bind_group(turn.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, wearers), whole(1u32, shared), whole(2u32, fan_words), whole(3u32, turned)
+        ])?
+        let second = c.d.create_bind_group(move_all.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            whole(0u32, wearers), whole(1u32, shared), whole(2u32, faces), whole(3u32, turned), whole(4u32, seat_words), whole(5u32, out)
+        ])?
+        let none: [u32; 0] = []
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("crew")
+        e.set_compute_pipeline(turn)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, first, none)
+        e.dispatch_workgroups(1u32, 4u32, 1u32)
+        e.set_compute_pipeline(move_all)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, second, none)
+        e.dispatch_workgroups(2u32, 4u32, 1u32)
+        e.end_compute_pass()
+        c.ask(mut e, 190u32, out, 4u32 * 560u32 * 4u32)?
+        let _ = c.d.submit_hidden(e)?
+        c.run()
+        let got = c.answer(190u32, 4u64 * 560u64)
+        let widest = 0.0f32
+        for who in 0u64..2u64 {
+            let now = wrap.pose([blown_node(i, who, places[who]) for i in 0u64..9u64], |_: u64| true)
+            let held = wrap.pose([sheet_node(i, places[who]) for i in 0u64..9u64], |_: u64| true)
+            let want = Vec.new<[f32; 4]>()
+            wrap.apply(now, held, 1.0f32, mut want)
+            assert want.len() == 140u64
+            for bank in 0u64..2u64 {
+                for i in 0u64..560u64 {
+                    let have = std.f32.from_bits(got[(who * 2u64 + bank) * 560u64 + i])
+                    widest = pe_math.f32_max(widest, std.f32.abs(have - want[i / 4u64][i % 4u64]))
+                }
+            }
+        }
+        assert widest < 1.0e-3f32
+        // The two really differ, or a mixed up table would pass.
+        assert got[2u64 * 560u64 + 8u64 * 69u64 + 2u64] != got[8u64 * 69u64 + 2u64]
+    }
+}
+
+test "a crew of cloths takes its poses in one go" {
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(0u32) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        // Nine nodes each, and only the first and the third of three garments move.
+        let nodes = Vec.filled<u32>(27u64 * 16u64, 0u32)
+        let controls = Vec.new<u32>()
+        for i in 0u64..27u64 { put_words(mut controls, pe_math.vec3(i.to_f32(), 1.0f32, 0.0f32), 0.0f32) }
+        let poses = Vec.new<u32>()
+        for who in [0u32, 2u32] {
+            let lift = 10.0f32 * (1.0f32 + who.to_f32())
+            // Rows of the root: it only lifts the garment.
+            put_words(mut poses, pe_math.Vec3.unit_x(), 0.0f32)
+            put_words(mut poses, pe_math.Vec3.unit_y(), lift)
+            put_words(mut poses, pe_math.Vec3.unit_z(), 0.0f32)
+            put_words(mut poses, pe_math.Vec3.unit_x(), 0.0f32)
+            put_words(mut poses, pe_math.Vec3.unit_y(), 0.0f32)
+            put_words(mut poses, pe_math.Vec3.unit_z(), 0.0f32)
+            put_words(mut poses, pe_math.Vec3.zero(), 0.0f32)
+            for w in [9u32, 1u32, 0u32, 0u32, who * 9u32, 0u32, 0u32, 0u32] { poses.push(w) }
+        }
+        let pipe = c.compute(pe_cloth.WGSL_CLOTH_SIM_XPBD, "xpbd_sync_poses")?
+        let node_words = c.buffer(nodes, STORED)?
+        let pose_words = c.buffer(poses, STORED)?
+        let control_words = c.buffer(controls, STORED)?
+        let data = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(1u32, node_words)])?
+        let pose = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [whole(0u32, pose_words), whole(1u32, control_words)])?
+        let none: [u32; 0] = []
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_compute_pass("crew")
+        e.set_compute_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, data, none)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, pose, none)
+        e.dispatch_workgroups(1u32, 2u32, 1u32)
+        e.end_compute_pass()
+        c.ask(mut e, 191u32, node_words, 27u32 * 64u32)?
+        let _ = c.d.submit_hidden(e)?
+        c.run()
+        let got = c.answer(191u32, 27u64 * 16u64)
+        for i in 0u64..27u64 {
+            let at = [std.f32.from_bits(got[i * 16u64 + k]) for k in 0u64..3u64]
+            let want = if i / 9u64 == 1u64 { [0.0f32, 0.0f32, 0.0f32] }
+                else { [i.to_f32(), 1.0f32 + 10.0f32 * (1.0f32 + (i / 9u64).to_f32()), 0.0f32] }
+            for k in 0u64..3u64 { assert at[k] == want[k] }
+        }
+    }
+}
