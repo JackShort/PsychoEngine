@@ -1235,9 +1235,10 @@ priv fn AudioState.step_w15_subsystems(mut s: AudioState, dt_s: f32, mut bus: Co
                 let own = cow.edit()
                 own[0u64].tick(dt_s, s.listener.at)
             }
-            if ev_cnt > 0u64 {
-                let v = cow.view()
-                if v.emit_audio_commands {
+            let emit_cmds = cow.view().emit_audio_commands
+            if emit_cmds {
+                if ev_cnt > 0u64 {
+                    let v = cow.view()
                     for ei in 0u64..ev_cnt {
                         let ev = v.last_events[ei]
                         let inst = "ss_${ev.voice_id}"
@@ -1250,14 +1251,26 @@ priv fn AudioState.step_w15_subsystems(mut s: AudioState, dt_s: f32, mut bus: Co
                                     1u8,
                                     0u32,
                                     .Some(ev.position),
-                                    .Some(ev.base_gain),
+                                    .Some(ev.gain),
                                     .Some(ev.pitch),
                                 )
                             }
                             .Expired => {
+                                bus.emit_param("${inst}_gain", 0.0f32, 0u32)
                                 bus.emit_stop(inst, 0u32)
                             }
                         }
+                    }
+                }
+                let own = cow.edit()
+                let v_len = own[0u64].active_voices.len()
+                for vi in 0u64..v_len {
+                    let cur_g = own[0u64].active_voices[vi].current_gain
+                    let prev_g = own[0u64].active_voices[vi].last_emitted_gain
+                    if std.f32.abs(cur_g - prev_g) > 1.0e-5f32 {
+                        let vid = own[0u64].active_voices[vi].voice_id
+                        bus.emit_param("ss_${vid}_gain", cur_g, 0u32)
+                        own[0u64].active_voices[vi].last_emitted_gain = cur_g
                     }
                 }
             }

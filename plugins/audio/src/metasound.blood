@@ -541,15 +541,17 @@ priv struct CompiledParamSlot {
     pub int_val: i32
     pub bool_val: bool
     pub time_val: f32
-    pub pending_trigger: bool
-    pub pending_trigger_offset: u32
+    pub pending_due: Vec<u64>
+    pub pending_count: u64
 }
 
 priv fn CompiledParamSlot.clone_slot(s: CompiledParamSlot) -> CompiledParamSlot {
+    let pd = Vec.with_capacity<u64>(s.pending_due.len())
+    for i in 0u64..s.pending_due.len() { pd.push(s.pending_due[i]) }
     CompiledParamSlot {
         name: s.name.clone(), port_type: s.port_type, wire_slot: s.wire_slot,
         float_val: s.float_val, int_val: s.int_val, bool_val: s.bool_val, time_val: s.time_val,
-        pending_trigger: s.pending_trigger, pending_trigger_offset: s.pending_trigger_offset,
+        pending_due: move pd, pending_count: s.pending_count,
     }
 }
 
@@ -1171,14 +1173,16 @@ pub fn MetaSoundGraph.compile(g: MetaSoundGraph) -> Result<CompiledMetaSound, Me
 
     // 6. Allocate typed wire slots for every graph parameter and every referenced output port
     let wires = WireAllocCounts { audio: 0u32, float_w: 0u32, int_w: 0u32, bool_w: 0u32, time_w: 0u32, trigger_w: 0u32 }
+    let param_trig_cap = if g.block_size > METASOUND_MAX_TRIG_DELAY_PENDING { g.block_size } else { METASOUND_MAX_TRIG_DELAY_PENDING }
     let param_slots = Vec.with_capacity<CompiledParamSlot>(g.params.len())
     for i in 0u64..g.params.len() {
         let p = g.params[i]
         let slot = wires.alloc(p.port_type)
+        let pd = if p.port_type is .Trigger { Vec.filled<u64>(param_trig_cap, 0u64) } else { Vec.new<u64>() }
         param_slots.push(CompiledParamSlot {
             name: p.name.clone(), port_type: p.port_type, wire_slot: slot,
             float_val: p.float_default, int_val: p.int_default, bool_val: p.bool_default, time_val: p.time_default,
-            pending_trigger: false, pending_trigger_offset: 0u32,
+            pending_due: move pd, pending_count: 0u64,
         })
     }
 
@@ -1291,10 +1295,11 @@ pub fn MetaSoundGraph.compile(g: MetaSoundGraph) -> Result<CompiledMetaSound, Me
             }
             .WaveOsc { wave, freq_hz, pulse_width, phase_offset, gain, seed } => {
                 let rt_idx = osc_rts.len().to_u32()
-                let p0 = phase_offset.to_f64() - std.f64.floor(phase_offset.to_f64())
+                let po = if std.f32.is_finite(phase_offset) { phase_offset.to_f64() } else { 0.0 }
+                let p0 = po - std.f64.floor(po)
                 let init_rng = if seed == 0u32 { 0x27d4_eb2du32 } else { seed }
                 osc_rts.push(OscRt {
-                    phase: p0, tri_state: 0.0, rng_state: init_rng,
+                    phase: p0, tri_state: ms_tri_state_for_phase(p0), rng_state: init_rng,
                     pink_b0: 0.0, pink_b1: 0.0, pink_b2: 0.0, pink_b3: 0.0,
                     pink_b4: 0.0, pink_b5: 0.0, pink_b6: 0.0,
                 })
@@ -1557,11 +1562,16 @@ pub fn CompiledMetaSound.set_time(mut m: CompiledMetaSound, name: str, seconds: 
 
 @deterministic
 pub fn CompiledMetaSound.send_trigger(mut m: CompiledMetaSound, name: str, sample_offset: u32) -> bool {
-    let clamped_off = if sample_offset.to_u64() >= m.block_size { (m.block_size - 1u64).to_u32() } else { sample_offset }
+    let due = sat_add_u64(m.sample_clock, sample_offset.to_u64())
     for i in 0u64..m.params.len() {
         if m.params[i].name == name && m.params[i].port_type is .Trigger {
-            m.params[i].pending_trigger = true
-            m.params[i].pending_trigger_offset = clamped_off
+            let cnt = m.params[i].pending_count
+            for k in 0u64..cnt {
+                if m.params[i].pending_due[k] == due { return true }
+            }
+            if cnt >= m.params[i].pending_due.len() { return false }
+            m.params[i].pending_due[cnt] = due
+            m.params[i].pending_count = cnt + 1u64
             return true
         }
     }
@@ -1587,6 +1597,11 @@ priv fn ms_rng_next_u32(mut state: u32) -> u32 {
 priv fn ms_rng_unit_f32(mut state: u32) -> f32 {
     let u = ms_rng_next_u32(mut state)
     (u >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline
+priv fn ms_tri_state_for_phase(p: f64) -> f64 {
+    1.0 - 4.0 * std.f64.abs(p - 0.5)
 }
 
 @deterministic @inline
@@ -1682,10 +1697,21 @@ priv fn CompiledMetaSound.execute_plan_n(mut m: CompiledMetaSound, n: u64) {
             }
             .Trigger => {
                 for s in 0u64..n { m.trigger_bufs[base + s] = 0u8 }
-                if m.params[pi].pending_trigger {
-                    let off = m.params[pi].pending_trigger_offset.to_u64()
-                    if off < n { m.trigger_bufs[base + off] = 1u8 }
-                    m.params[pi].pending_trigger = false
+                let pcnt = m.params[pi].pending_count
+                if pcnt > 0u64 {
+                    let block_end = sat_add_u64(block_start_sample, n)
+                    let keep: u64 = 0u64
+                    for k in 0u64..pcnt {
+                        let due = m.params[pi].pending_due[k]
+                        if due < block_end {
+                            let off = if due > block_start_sample { due - block_start_sample } else { 0u64 }
+                            if off < n { m.trigger_bufs[base + off] = 1u8 }
+                        } else {
+                            m.params[pi].pending_due[keep] = due
+                            keep += 1u64
+                        }
+                    }
+                    m.params[pi].pending_count = keep
                 }
             }
             .Audio => {}
@@ -1842,7 +1868,7 @@ priv fn CompiledMetaSound.execute_plan_n(mut m: CompiledMetaSound, n: u64) {
                 for s in 0u64..n {
                     if in_sync != METASOUND_NO_WIRE && m.trigger_bufs[in_sync.to_u64() * bs + s] != 0u8 {
                         m.osc_rts[ri].phase = 0.0
-                        m.osc_rts[ri].tri_state = 0.0
+                        m.osc_rts[ri].tri_state = ms_tri_state_for_phase(0.0)
                     }
                     let f_base = if in_freq != METASOUND_NO_WIRE { m.float_bufs[in_freq.to_u64() * bs + s] } else { freq_hz }
                     let fm = if in_fm != METASOUND_NO_WIRE { m.audio_bufs[in_fm.to_u64() * bs + s] } else { 0.0f32 }
@@ -2323,8 +2349,10 @@ pub fn CompiledMetaSound.snapshot_state(m: CompiledMetaSound) -> Vec<u8> {
         w.push_u32_le(p.int_val.to_u32())
         w.push_bool(p.bool_val)
         w.push_f32_le(p.time_val)
-        w.push_bool(p.pending_trigger)
-        w.push_u32_le(p.pending_trigger_offset)
+        w.push_u32_le(p.pending_count.to_u32())
+        for k in 0u64..p.pending_count {
+            w.push_u64_le(p.pending_due[k])
+        }
     }
 
     w.push_u32_le(m.clock_rts.len().to_u32())
@@ -2393,7 +2421,8 @@ pub fn CompiledMetaSound.snapshot_state(m: CompiledMetaSound) -> Vec<u8> {
 }
 
 /// Restores mutable runtime state captured by `snapshot_state()` into a matching
-/// `CompiledMetaSound`, guaranteeing bit-exact PCM continuation.
+/// `CompiledMetaSound`, guaranteeing atomic rollback safety (zero partial mutation on error)
+/// and bit-exact PCM continuation.
 @deterministic
 pub fn CompiledMetaSound.restore_state(mut m: CompiledMetaSound, bytes: [u8]) fails { AudioError } {
     let r = BinReader.new()
@@ -2410,70 +2439,126 @@ pub fn CompiledMetaSound.restore_state(mut m: CompiledMetaSound, bytes: [u8]) fa
     let br = r.u64_le(bytes)?
 
     let pc = r.u32_le(bytes)?.to_u64()
-    if pc != m.params.len() { fail audio_err("MetaSound snapshot param count mismatch") }
+    if pc != m.params.len() || pc > (bytes.len() - r.pos) / 17u64 {
+        fail audio_err("MetaSound snapshot param count mismatch")
+    }
+    let next_params = Vec.with_capacity<CompiledParamSlot>(pc)
     for i in 0u64..pc {
-        m.params[i].float_val = r.f32_le(bytes)?
-        m.params[i].int_val = r.u32_le(bytes)?.to_i32()
-        m.params[i].bool_val = r.bool(bytes)?
-        m.params[i].time_val = r.f32_le(bytes)?
-        m.params[i].pending_trigger = r.bool(bytes)?
-        m.params[i].pending_trigger_offset = r.u32_le(bytes)?
+        let float_val = r.f32_le(bytes)?
+        let int_val = r.u32_le(bytes)?.to_i32()
+        let bool_val = r.bool(bytes)?
+        let time_val = r.f32_le(bytes)?
+        if time_val < 0.0f32 { fail audio_err("MetaSound snapshot negative time param") }
+        let pcnt = r.u32_le(bytes)?.to_u64()
+        let cap = m.params[i].pending_due.len()
+        if pcnt > cap || pcnt > (bytes.len() - r.pos) / 8u64 {
+            fail audio_err("MetaSound snapshot pending trigger count out of bounds")
+        }
+        if !(m.params[i].port_type is .Trigger) && pcnt != 0u64 {
+            fail audio_err("MetaSound snapshot pending triggers on non-trigger param")
+        }
+        let pd = if cap > 0u64 { Vec.filled<u64>(cap, 0u64) } else { Vec.new<u64>() }
+        for k in 0u64..pcnt {
+            pd[k] = r.u64_le(bytes)?
+        }
+        next_params.push(CompiledParamSlot {
+            name: m.params[i].name.clone(),
+            port_type: m.params[i].port_type,
+            wire_slot: m.params[i].wire_slot,
+            float_val, int_val, bool_val, time_val,
+            pending_due: move pd,
+            pending_count: pcnt,
+        })
     }
 
     let cc = r.u32_le(bytes)?.to_u64()
-    if cc != m.clock_rts.len() { fail audio_err("MetaSound snapshot clock count mismatch") }
-    for i in 0u64..cc {
-        m.clock_rts[i].samples_until_next = r.f64_le(bytes)?
-        m.clock_rts[i].cur_step_len = r.f64_le(bytes)?
-        m.clock_rts[i].step_count = r.u64_le(bytes)?
-        m.clock_rts[i].started = r.bool(bytes)?
+    if cc != m.clock_rts.len() || cc > (bytes.len() - r.pos) / 25u64 {
+        fail audio_err("MetaSound snapshot clock count mismatch")
+    }
+    let next_clocks = Vec.with_capacity<ClockRt>(cc)
+    for _ in 0u64..cc {
+        let samples_until_next = r.f64_le(bytes)?
+        let cur_step_len = r.f64_le(bytes)?
+        let step_count = r.u64_le(bytes)?
+        let started = r.bool(bytes)?
+        if samples_until_next < 0.0 || cur_step_len < 1.0 {
+            fail audio_err("MetaSound snapshot invalid clock state")
+        }
+        next_clocks.push(ClockRt { samples_until_next, cur_step_len, step_count, started })
     }
 
     let ctrc = r.u32_le(bytes)?.to_u64()
-    if ctrc != m.counter_rts.len() { fail audio_err("MetaSound snapshot counter count mismatch") }
-    for i in 0u64..ctrc {
-        m.counter_rts[i].value = r.u32_le(bytes)?.to_i32()
-        m.counter_rts[i].triggers_seen = r.u64_le(bytes)?
+    if ctrc != m.counter_rts.len() || ctrc > (bytes.len() - r.pos) / 12u64 {
+        fail audio_err("MetaSound snapshot counter count mismatch")
+    }
+    let next_counters = Vec.with_capacity<CounterRt>(ctrc)
+    for _ in 0u64..ctrc {
+        next_counters.push(CounterRt { value: r.u32_le(bytes)?.to_i32(), triggers_seen: r.u64_le(bytes)? })
     }
 
     let prc = r.u32_le(bytes)?.to_u64()
-    if prc != m.prob_rts.len() { fail audio_err("MetaSound snapshot prob count mismatch") }
-    for i in 0u64..prc { m.prob_rts[i].rng_state = r.u32_le(bytes)? }
+    if prc != m.prob_rts.len() || prc > (bytes.len() - r.pos) / 4u64 {
+        fail audio_err("MetaSound snapshot prob count mismatch")
+    }
+    let next_probs = Vec.with_capacity<ProbRt>(prc)
+    for _ in 0u64..prc { next_probs.push(ProbRt { rng_state: r.u32_le(bytes)? }) }
 
     let tdc = r.u32_le(bytes)?.to_u64()
-    if tdc != m.trig_delay_rts.len() { fail audio_err("MetaSound snapshot trig_delay count mismatch") }
+    if tdc != m.trig_delay_rts.len() || tdc > (bytes.len() - r.pos) / 20u64 {
+        fail audio_err("MetaSound snapshot trig_delay count mismatch")
+    }
+    let next_trig_delays = Vec.with_capacity<TrigDelayRt>(tdc)
     for i in 0u64..tdc {
         let head = r.u64_le(bytes)?
         let cnt = r.u64_le(bytes)?
         let dlen = r.u32_le(bytes)?.to_u64()
-        if dlen != m.trig_delay_rts[i].due_samples.len() || head >= dlen || cnt > dlen {
+        if dlen == 0u64 || dlen != m.trig_delay_rts[i].due_samples.len() || head >= dlen || cnt > dlen || dlen > (bytes.len() - r.pos) / 8u64 {
             fail audio_err("MetaSound snapshot trig_delay bounds mismatch")
         }
-        m.trig_delay_rts[i].head = head
-        m.trig_delay_rts[i].count = cnt
-        for k in 0u64..dlen { m.trig_delay_rts[i].due_samples[k] = r.u64_le(bytes)? }
+        let ds = Vec.with_capacity<u64>(dlen)
+        for _ in 0u64..dlen { ds.push(r.u64_le(bytes)?) }
+        next_trig_delays.push(TrigDelayRt { due_samples: move ds, head, count: cnt })
     }
 
     let oc = r.u32_le(bytes)?.to_u64()
-    if oc != m.osc_rts.len() { fail audio_err("MetaSound snapshot osc count mismatch") }
-    for i in 0u64..oc {
-        m.osc_rts[i].phase = r.f64_le(bytes)?
-        m.osc_rts[i].tri_state = r.f64_le(bytes)?
-        m.osc_rts[i].rng_state = r.u32_le(bytes)?
-        m.osc_rts[i].pink_b0 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b1 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b2 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b3 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b4 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b5 = r.f64_le(bytes)?
-        m.osc_rts[i].pink_b6 = r.f64_le(bytes)?
+    if oc != m.osc_rts.len() || oc > (bytes.len() - r.pos) / 76u64 {
+        fail audio_err("MetaSound snapshot osc count mismatch")
+    }
+    let next_oscs = Vec.with_capacity<OscRt>(oc)
+    for _ in 0u64..oc {
+        let phase = r.f64_le(bytes)?
+        let tri_state = r.f64_le(bytes)?
+        let rng_state = r.u32_le(bytes)?
+        let pink_b0 = r.f64_le(bytes)?
+        let pink_b1 = r.f64_le(bytes)?
+        let pink_b2 = r.f64_le(bytes)?
+        let pink_b3 = r.f64_le(bytes)?
+        let pink_b4 = r.f64_le(bytes)?
+        let pink_b5 = r.f64_le(bytes)?
+        let pink_b6 = r.f64_le(bytes)?
+        if phase < 0.0 || phase >= 1.0
+            || tri_state < -1.25 || tri_state > 1.25
+            || std.f64.abs(pink_b0) > 1.0e6 || std.f64.abs(pink_b1) > 1.0e6
+            || std.f64.abs(pink_b2) > 1.0e6 || std.f64.abs(pink_b3) > 1.0e6
+            || std.f64.abs(pink_b4) > 1.0e6 || std.f64.abs(pink_b5) > 1.0e6
+            || std.f64.abs(pink_b6) > 1.0e6
+        {
+            fail audio_err("MetaSound snapshot oscillator state out of range")
+        }
+        next_oscs.push(OscRt {
+            phase, tri_state, rng_state,
+            pink_b0, pink_b1, pink_b2, pink_b3, pink_b4, pink_b5, pink_b6,
+        })
     }
 
     let ac = r.u32_le(bytes)?.to_u64()
-    if ac != m.adsr_rts.len() { fail audio_err("MetaSound snapshot adsr count mismatch") }
-    for i in 0u64..ac {
+    if ac != m.adsr_rts.len() || ac > (bytes.len() - r.pos) / 34u64 {
+        fail audio_err("MetaSound snapshot adsr count mismatch")
+    }
+    let next_adsrs = Vec.with_capacity<AdsrRt>(ac)
+    for _ in 0u64..ac {
         let st_u8 = r.u8(bytes)?
-        let st: MetaSoundAdsrStage = match st_u8 {
+        let stage: MetaSoundAdsrStage = match st_u8 {
             0u8 => .Idle
             1u8 => .Attack
             2u8 => .Decay
@@ -2481,39 +2566,66 @@ pub fn CompiledMetaSound.restore_state(mut m: CompiledMetaSound, bytes: [u8]) fa
             4u8 => .Release
             _ => fail audio_err("invalid ADSR stage in MetaSound snapshot")
         }
-        m.adsr_rts[i].stage = st
-        m.adsr_rts[i].level = r.f64_le(bytes)?
-        m.adsr_rts[i].start_level = r.f64_le(bytes)?
-        m.adsr_rts[i].stage_elapsed = r.u64_le(bytes)?
-        m.adsr_rts[i].hold_remaining = r.u64_le(bytes)?
-        m.adsr_rts[i].prev_gate = r.bool(bytes)?
+        let level = r.f64_le(bytes)?
+        let start_level = r.f64_le(bytes)?
+        let stage_elapsed = r.u64_le(bytes)?
+        let hold_remaining = r.u64_le(bytes)?
+        let prev_gate = r.bool(bytes)?
+        if level < 0.0 || level > 1.0 || start_level < 0.0 || start_level > 1.0 {
+            fail audio_err("MetaSound snapshot ADSR level out of range")
+        }
+        next_adsrs.push(AdsrRt { stage, level, start_level, stage_elapsed, hold_remaining, prev_gate })
     }
 
     let scnt = r.u32_le(bytes)?.to_u64()
-    if scnt != m.svf_rts.len() { fail audio_err("MetaSound snapshot svf count mismatch") }
-    for i in 0u64..scnt {
-        m.svf_rts[i].ic1eq = r.f64_le(bytes)?
-        m.svf_rts[i].ic2eq = r.f64_le(bytes)?
+    if scnt != m.svf_rts.len() || scnt > (bytes.len() - r.pos) / 16u64 {
+        fail audio_err("MetaSound snapshot svf count mismatch")
+    }
+    let next_svfs = Vec.with_capacity<SvfRt>(scnt)
+    for _ in 0u64..scnt {
+        let ic1eq = r.f64_le(bytes)?
+        let ic2eq = r.f64_le(bytes)?
+        if std.f64.abs(ic1eq) > 1.0e6 || std.f64.abs(ic2eq) > 1.0e6 {
+            fail audio_err("MetaSound snapshot SVF state out of range")
+        }
+        next_svfs.push(SvfRt { ic1eq, ic2eq })
     }
 
     let dc = r.u32_le(bytes)?.to_u64()
-    if dc != m.delay_rts.len() { fail audio_err("MetaSound snapshot delay count mismatch") }
+    if dc != m.delay_rts.len() || dc > (bytes.len() - r.pos) / 28u64 {
+        fail audio_err("MetaSound snapshot delay count mismatch")
+    }
+    let next_delays = Vec.with_capacity<DelayRt>(dc)
     for i in 0u64..dc {
         let wp = r.u64_le(bytes)?
         let dl = r.f64_le(bytes)?
         let dr = r.f64_le(bytes)?
         let blen = r.u32_le(bytes)?.to_u64()
-        if blen != m.delay_rts[i].buf_l.len() || wp >= blen {
+        if blen == 0u64 || blen != m.delay_rts[i].buf_l.len() || wp >= blen
+            || std.f64.abs(dl) > 1.0e6 || std.f64.abs(dr) > 1.0e6
+            || blen > (bytes.len() - r.pos) / 8u64
+        {
             fail audio_err("MetaSound snapshot delay buffer mismatch")
         }
-        m.delay_rts[i].write_pos = wp
-        m.delay_rts[i].damp_l = dl
-        m.delay_rts[i].damp_r = dr
-        for k in 0u64..blen { m.delay_rts[i].buf_l[k] = r.f32_le(bytes)? }
-        for k in 0u64..blen { m.delay_rts[i].buf_r[k] = r.f32_le(bytes)? }
+        let bl = Vec.with_capacity<f32>(blen)
+        let br_buf = Vec.with_capacity<f32>(blen)
+        for _ in 0u64..blen { bl.push(r.f32_le(bytes)?) }
+        for _ in 0u64..blen { br_buf.push(r.f32_le(bytes)?) }
+        next_delays.push(DelayRt { buf_l: move bl, buf_r: move br_buf, write_pos: wp, damp_l: dl, damp_r: dr })
     }
 
     if r.pos != bytes.len() { fail audio_err("trailing bytes in MetaSound state snapshot") }
+
+    // Atomic commit: only mutates `m` after full decode, range checks, and exact EOF succeed!
     m.sample_clock = sc
     m.blocks_rendered = br
+    m.params = move next_params
+    m.clock_rts = move next_clocks
+    m.counter_rts = move next_counters
+    m.prob_rts = move next_probs
+    m.trig_delay_rts = move next_trig_delays
+    m.osc_rts = move next_oscs
+    m.adsr_rts = move next_adsrs
+    m.svf_rts = move next_svfs
+    m.delay_rts = move next_delays
 }

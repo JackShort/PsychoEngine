@@ -932,3 +932,592 @@ test "w15_modulation_all_lfos_peak_follower_auto_duration_and_soundscape_color_g
     assert thunder_cnt >= 2u64
 }
 
+// ============================================================================
+// 7. Wave W15B Audit Regression Tests (P0, P1, P2)
+// ============================================================================
+
+test "w15_audit_p0_modm_and_sdsc_decoder_bounds_oom_and_div_by_zero" {
+    // 1. Crafted MODM OOM DoS headers: huge bus/mix/stage/lfo/follower counts in tiny buffers
+    //    must be rejected BEFORE allocating capacity, with zero panics!
+    let make_modm_header = |bc: u32| -> Vec<u8> {
+        let w = BinWriter.with_capacity(32u64)
+        w.push_u64_le(1u64) // tick_count
+        w.push_bool(false); w.push_bool(false); w.push_bool(false)
+        w.push_u32_le(bc)
+        move w.data
+    }
+    let bad_bc1 = make_modm_header(4096u32)
+    let r1 = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r1, bad_bc1.view_of())).is_err()
+
+    let bad_bc2 = make_modm_header(0xffff_ffffu32)
+    let r2 = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r2, bad_bc2.view_of())).is_err()
+
+    // Crafted huge stage count in tiny payload (0 buses, 0 mixes, sc = 16384)
+    let w_sc = BinWriter.with_capacity(32u64)
+    w_sc.push_u64_le(0u64); w_sc.push_bool(false); w_sc.push_bool(false); w_sc.push_bool(false)
+    w_sc.push_u32_le(0u32); w_sc.push_u32_le(0u32); w_sc.push_u32_le(16384u32)
+    let r_sc = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r_sc, w_sc.data.view_of())).is_err()
+
+    // 2. Crafted MODM with mix stage_start + stage_count > stage_data.len() (both normal OOB & u32 wrap)
+    let make_bad_stage_range = |s_start: u32, s_cnt: u32| -> Vec<u8> {
+        let w = BinWriter.with_capacity(128u64)
+        w.push_u64_le(1u64); w.push_bool(true); w.push_bool(false); w.push_bool(false)
+        w.push_u32_le(0u32) // 0 buses
+        w.push_u32_le(1u32) // 1 mix
+        w.push_str("bad_mix")
+        w.push_u32_le(0u32) // priority
+        w.push_f32_le(0.0f32); w.push_f32_le(0.0f32); w.push_u8(0u8)
+        w.push_f32_le(0.0f32); w.push_f32_le(0.0f32); w.push_bool(true)
+        w.push_f32_le(1.0f32); w.push_f32_le(1.0f32)
+        w.push_u32_le(s_start); w.push_u32_le(s_cnt)
+        w.push_u32_le(0u32) // 0 stages!
+        w.push_u32_le(0u32) // 0 lfos
+        w.push_u32_le(0u32) // 0 followers
+        move w.data
+    }
+    let bad_sr1 = make_bad_stage_range(5u32, 2u32)
+    let r_sr1 = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r_sr1, bad_sr1.view_of())).is_err()
+
+    let bad_sr2 = make_bad_stage_range(0xffff_fffeu32, 10u32)
+    let r_sr2 = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r_sr2, bad_sr2.view_of())).is_err()
+
+    // 3. Crafted MODM with follower knee_range == 0.0 and knee_range < 0.0 (div-by-zero guard!)
+    let make_bad_knee = |kr: f32| -> Vec<u8> {
+        let w = BinWriter.with_capacity(256u64)
+        w.push_u64_le(1u64); w.push_bool(false); w.push_bool(true); w.push_bool(false)
+        w.push_u32_le(0u32) // 0 buses
+        w.push_u32_le(0u32) // 0 mixes
+        w.push_u32_le(0u32) // 0 stages
+        w.push_u32_le(0u32) // 0 lfos
+        w.push_u32_le(1u32) // 1 follower
+        w.push_str("bad_duck"); w.push_str("dlg"); w.push_str("music")
+        w.push_u32_le(MOD_INVALID_BUS)
+        w.push_u8(0u8) // Rms
+        w.push_f32_le(10.0f32); w.push_f32_le(50.0f32)
+        w.push_f32_le(0.05f32); w.push_f32_le(kr)
+        w.push_f32_le(1.0f32); w.push_f32_le(0.25f32)
+        w.push_u8(1u8) // Multiplicative
+        w.push_f32_le(0.0f32); w.push_f32_le(0.0f32)
+        w.push_f64_le(0.0); w.push_u64_le(0u64)
+        w.push_bool(false); w.push_f32_le(0.0f32); w.push_f32_le(1.0f32); w.push_bool(true)
+        move w.data
+    }
+    let bad_kr0 = make_bad_knee(0.0f32)
+    let r_kr0 = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r_kr0, bad_kr0.view_of())).is_err()
+
+    let bad_kr_neg = make_bad_knee(-0.5f32)
+    let r_krn = BinReader.new()
+    assert (try ModulationMatrix.decode_bin(mut r_krn, bad_kr_neg.view_of())).is_err()
+
+    // 4. Corrupted MODM trailer inside full PEAU snapshot fails restore cleanly without mutating state!
+    let sim = AudioSimPlugin {}
+    let st = pe_plugin.SimPlugin.init(sim, 7u32, "") catch { _ => { assert false; return } }
+    let base_snap = pe_plugin.PluginState.snapshot(st)
+    let bad_peau = Vec.with_capacity<u8>(base_snap.len() + 4u64 + bad_sr1.len())
+    for i in 0u64..base_snap.len() { bad_peau.push(base_snap[i]) }
+    // Append "MODM" magic + bad stage-range payload
+    bad_peau.push(77u8); bad_peau.push(79u8); bad_peau.push(68u8); bad_peau.push(77u8)
+    for i in 0u64..bad_sr1.len() { bad_peau.push(bad_sr1[i]) }
+    assert (try pe_plugin.PluginState.restore(mut st, bad_peau.view_of())).is_err()
+    assert st.modulation is .None
+    assert pe_plugin.PluginState.snapshot(st) == base_snap
+
+    // 5. Crafted SDSC OOM DoS header rejected cleanly
+    let w_sc_bad = BinWriter.with_capacity(64u64)
+    w_sc_bad.push_u32_le(1u32); w_sc_bad.push_u32_le(1u32); w_sc_bad.push_u32_le(8u32)
+    w_sc_bad.push_u64_le(1u64); w_sc_bad.push_f64_le(0.0); w_sc_bad.push_bool(true)
+    w_sc_bad.push_u64_le(0u64); w_sc_bad.push_u64_le(0u64); w_sc_bad.push_u32_le(0u32); w_sc_bad.push_bool(false)
+    w_sc_bad.push_u32_le(4096u32) // 4096 tags claimed with 0 remaining bytes!
+    let r_sdsc = BinReader.new()
+    assert (try SoundscapeRuntime.decode_bin(mut r_sdsc, w_sc_bad.data.view_of())).is_err()
+}
+
+test "w15_audit_p1_hertz_bus_convergence_and_dormancy" {
+    let dt = 1.0f32 / 60.0f32
+    let m = ModulationMatrix.new()
+    // High-magnitude Hertz buses where f32 ULP at 20_000 Hz is ~0.00195 (> 1e-6!)
+    let _ = m.add_bus(ControlBus.hertz("sfx_cutoff", 200.0f32, 20_000.0f32, 20_000.0f32, 15.0f32, 30.0f32))
+    let _ = m.add_bus(ControlBus.hertz("slow_cutoff", 200.0f32, 20_000.0f32, 20_000.0f32, 20_000.0f32, 20_000.0f32))
+
+    let uw = ControlBusMix.new("underwater", 10i32, 0.0f32, 0.0f32, .Linear)
+    uw.add_stage("sfx_cutoff", 800.0f32, .Override)
+    uw.add_stage("slow_cutoff", 19_999.0f32, .Override)
+    let _ = m.add_mix(move uw)
+
+    // Pull both buses away from 20_000 Hz, then deactivate mix
+    assert m.activate_mix("underwater")
+    for _ in 0u64..15u64 { m.evaluate(dt) }
+    assert !m.is_dormant()
+    assert m.deactivate_mix("underwater")
+
+    // Step until convergence (previously deadlocked forever with any_slew_pending = true!)
+    for _ in 0u64..120u64 { m.evaluate(dt) }
+    let v_fast = match m.bus_value("sfx_cutoff") { .Some(v) => v, .None => 0.0f32 }
+    let v_slow = match m.bus_value("slow_cutoff") { .Some(v) => v, .None => 0.0f32 }
+    assert v_fast == 20_000.0f32
+    assert v_slow == 20_000.0f32
+    assert m.is_dormant()
+
+    // Once dormant, subsequent evaluate calls are strictly O(1) with frozen tick_count and 0 allocs
+    let ticks_at_dormant = m.tick_count
+    let alloc0 = std.perf.heap_allocs()
+    for _ in 0u64..30u64 { m.evaluate(dt) }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+    assert m.tick_count == ticks_at_dormant
+
+    // Verify 1-ULP stall snap (next == cur with c > 0) AND verify dt == 0 does NOT falsely snap!
+    assert m.set_bus_base("slow_cutoff", 19_990.0f32)
+    assert !m.is_dormant()
+    m.evaluate(0.0f32)
+    let v_after_zero_dt = match m.bus_value("slow_cutoff") { .Some(v) => v, .None => 0.0f32 }
+    assert v_after_zero_dt == 20_000.0f32 // dt == 0 did not prematurely snap
+    assert !m.is_dormant()
+
+    // Now place base 1 ULP away where cur + diff * c rounds back to cur on slow tau
+    assert m.set_bus_base("slow_cutoff", 19_999.998f32)
+    m.evaluate(dt)
+    let v_snapped = match m.bus_value("slow_cutoff") { .Some(v) => v, .None => 0.0f32 }
+    assert std.f32.abs(v_snapped - 19_999.998f32) < 0.01f32
+    assert m.is_dormant()
+}
+
+test "w15_audit_p1_sidechain_nan_immunity_multiblock_accumulation_and_dup_mix" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Sidechain NaN/+Inf/-Inf poison immunity + Multi-block RMS & Peak accumulation
+    let m = ModulationMatrix.new()
+    let _ = m.add_bus(ControlBus.normalized("music_rms", 1.0f32, 0.0f32, 0.0f32))
+    let _ = m.add_bus(ControlBus.normalized("music_pk", 1.0f32, 0.0f32, 0.0f32))
+    // Instant attack/release so follower.envelope directly reflects each tick's evaluated level
+    m.add_generator(ModulationGenerator.envelope_follower(
+        "f_rms", "dialogue", "music_rms", .Rms,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, .Override,
+    ))
+    m.add_generator(ModulationGenerator.envelope_follower(
+        "f_pk", "dialogue", "music_pk", .Peak,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, .Override,
+    ))
+
+    // Feed 6 x 128-sample blocks between a single evaluate(): 5 active blocks (0.5, with 0.9 peak in block 1)
+    // followed by 1 silent block (0.0). Previously the final silent block wiped out blocks 0..4!
+    let blk_loud = Vec.filled<f32>(128u64, 0.5f32)
+    let blk_spike = Vec.filled<f32>(128u64, 0.5f32)
+    blk_spike[10u64] = 0.9f32
+    let blk_silent = Vec.filled<f32>(128u64, 0.0f32)
+
+    m.feed_sidechain_pcm("dialogue", blk_loud.view_of())
+    m.feed_sidechain_pcm("dialogue", blk_spike.view_of())
+    m.feed_sidechain_pcm("dialogue", blk_loud.view_of())
+    m.feed_sidechain_pcm("dialogue", blk_loud.view_of())
+    m.feed_sidechain_pcm("dialogue", blk_loud.view_of())
+    m.feed_sidechain_pcm("dialogue", blk_silent.view_of())
+    m.evaluate(dt)
+
+    let env_rms = match m.follower_envelope("f_rms") { .Some(v) => v, .None => -1.0f32 }
+    let env_pk = match m.follower_envelope("f_pk") { .Some(v) => v, .None => -1.0f32 }
+    // True combined RMS across 768 samples = sqrt((639*0.25 + 0.81) / 768) ~= 0.457
+    assert env_rms > 0.44f32 && env_rms < 0.48f32
+    assert std.f32.abs(env_pk - 0.9f32) < 1.0e-4f32
+
+    // Next tick with NO feed resets accumulators cleanly back to 0.0
+    m.evaluate(dt)
+    assert match m.follower_envelope("f_rms") { .Some(v) => v == 0.0f32, .None => false }
+    assert match m.follower_envelope("f_pk") { .Some(v) => v == 0.0f32, .None => false }
+
+    // Feed NaN / +Inf / -Inf mixed with valid 0.5 samples -> non-finite filtered, envelope stays finite!
+    let zero_f: f32 = 0.0f32
+    let one_f: f32 = 1.0f32
+    let nan_v = zero_f / zero_f
+    let pos_inf = one_f / zero_f
+    let neg_inf = -one_f / zero_f
+    let blk_poison = Vec.filled<f32>(16u64, 0.5f32)
+    blk_poison[0u64] = nan_v
+    blk_poison[1u64] = pos_inf
+    blk_poison[2u64] = neg_inf
+    m.feed_sidechain_pcm("dialogue", blk_poison.view_of())
+    m.evaluate(dt)
+    let env_after_mix = match m.follower_envelope("f_rms") { .Some(v) => v, .None => -1.0f32 }
+    let pk_after_mix = match m.follower_envelope("f_pk") { .Some(v) => v, .None => -1.0f32 }
+    assert std.f32.is_finite(env_after_mix) && std.f32.abs(env_after_mix - 0.5f32) < 1.0e-4f32
+    assert std.f32.is_finite(pk_after_mix) && std.f32.abs(pk_after_mix - 0.5f32) < 1.0e-4f32
+
+    // Feed ALL-NaN/Inf block -> never poisons follower.envelope!
+    let blk_all_bad = Vec.filled<f32>(8u64, nan_v)
+    blk_all_bad[0u64] = pos_inf
+    blk_all_bad[1u64] = neg_inf
+    m.feed_sidechain_pcm("dialogue", blk_all_bad.view_of())
+    m.evaluate(dt)
+    let env_after_all_bad = match m.follower_envelope("f_rms") { .Some(v) => v, .None => -1.0f32 }
+    assert std.f32.is_finite(env_after_all_bad) && env_after_all_bad == 0.0f32
+
+    // 2. Duplicate mix names in add_mix replace cleanly & compact stages without corrupting other mixes
+    let md = ModulationMatrix.new()
+    let _ = md.add_bus(ControlBus.hertz("cutoff", 200.0f32, 20_000.0f32, 18_000.0f32, 0.0f32, 0.0f32))
+    let _ = md.add_bus(ControlBus.normalized("music", 1.0f32, 0.0f32, 0.0f32))
+
+    let combat1 = ControlBusMix.new("combat", 10i32, 0.0f32, 0.0f32, .Linear)
+    combat1.add_stage("cutoff", 8000.0f32, .Override)
+    combat1.add_stage("music", 0.7f32, .Override)
+    let idx_c1 = md.add_mix(move combat1)
+
+    let pause = ControlBusMix.new("pause", 50i32, 0.0f32, 0.0f32, .Linear)
+    pause.add_stage("music", 0.2f32, .Override)
+    let _ = md.add_mix(move pause)
+    assert md.mix_count() == 2u64
+
+    // Replace "combat" with fewer stages (2 -> 1): shifts "pause" stage_start cleanly!
+    let combat2 = ControlBusMix.new("combat", 20i32, 0.0f32, 0.0f32, .Linear)
+    combat2.add_stage("cutoff", 3000.0f32, .Override)
+    let idx_c2 = md.add_mix(move combat2)
+    assert idx_c2 == idx_c1
+    assert md.mix_count() == 2u64
+
+    assert md.activate_mix("combat")
+    md.evaluate(dt)
+    assert std.f32.abs((match md.bus_value("cutoff") { .Some(v) => v, .None => 0.0f32 }) - 3000.0f32) < 1.0f32
+    assert std.f32.abs((match md.bus_value("music") { .Some(v) => v, .None => 0.0f32 }) - 1.0f32) < 1.0e-4f32
+
+    // Verify "pause" still works intact after stage compaction
+    assert md.activate_mix("pause")
+    md.evaluate(dt)
+    assert std.f32.abs((match md.bus_value("music") { .Some(v) => v, .None => 0.0f32 }) - 0.2f32) < 1.0e-4f32
+    assert md.deactivate_mix("combat")
+    assert md.deactivate_mix("pause")
+    md.evaluate(dt)
+    assert md.is_dormant()
+}
+
+test "w15_audit_p1_polyblep_triangle_dc_offset_peak_and_sync" {
+    // Test 50 Hz PolyBlepTriangle at 48 kHz over 200 ms (9600 samples = 75 blocks = 10 cycles)
+    // across initial phase_offset = 0.0, 0.25, 0.5 AND after mid-cycle hard phase sync!
+    let offsets: [f32; 3] = [0.0f32, 0.25f32, 0.5f32]
+    let bl = Vec.filled<f32>(128u64, 0.0f32)
+    let br = Vec.filled<f32>(128u64, 0.0f32)
+
+    for oi in 0u64..3u64 {
+        let g = MetaSoundGraph.default_48k()
+        g.add_trigger_param("sync_trig")
+        g.add_node("osc", MetaSoundNodeKind.WaveOsc {
+            wave: .PolyBlepTriangle,
+            freq_hz: 50.0f32,
+            pulse_width: 0.5f32,
+            phase_offset: offsets[oi],
+            gain: 1.0f32,
+            seed: 1u32,
+        })
+        g.add_node("out", MetaSoundNodeKind.audio_out(1.0f32, false))
+        g.bind_param("sync_trig", "osc", "sync")
+        g.connect(port_ref("osc", "out"), port_ref("out", "in_l"))
+
+        let m = match g.compile() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+
+        // Render 200 ms (75 * 128 = 9600 samples = exact 10 periods at 50 Hz / 48 kHz)
+        let sum: f64 = 0.0
+        let peak_abs: f32 = 0.0f32
+        let min_v: f32 = 10.0f32
+        let max_v: f32 = -10.0f32
+        for _ in 0u64..75u64 {
+            let n = m.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64))
+            assert n == 128u64
+            for s in 0u64..128u64 {
+                let v = bl[s]
+                assert std.f32.is_finite(v)
+                sum = sum + v.to_f64()
+                let a = std.f32.abs(v)
+                if a > peak_abs { peak_abs = a }
+                if v < min_v { min_v = v }
+                if v > max_v { max_v = v }
+            }
+        }
+        let dc_mean = std.f64.abs(sum / 9600.0)
+        assert peak_abs <= 1.05f32
+        assert max_v > 0.90f32 && min_v < -0.90f32
+        assert dc_mean < 0.05
+
+        // Now advance mid-cycle (~300 samples into 960-sample period), fire sync reset, and verify 200 ms again!
+        let _ = m.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64))
+        let _ = m.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64))
+        assert m.send_trigger("sync_trig", 0u32)
+
+        let sum2: f64 = 0.0
+        let peak2: f32 = 0.0f32
+        let min2: f32 = 10.0f32
+        let max2: f32 = -10.0f32
+        for _ in 0u64..75u64 {
+            let _ = m.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64))
+            for s in 0u64..128u64 {
+                let v = bl[s]
+                assert std.f32.is_finite(v)
+                sum2 = sum2 + v.to_f64()
+                let a = std.f32.abs(v)
+                if a > peak2 { peak2 = a }
+                if v < min2 { min2 = v }
+                if v > max2 { max2 = v }
+            }
+        }
+        let dc_mean2 = std.f64.abs(sum2 / 9600.0)
+        assert peak2 <= 1.05f32
+        assert max2 > 0.90f32 && min2 < -0.90f32
+        assert dc_mean2 < 0.05
+    }
+}
+
+test "w15_audit_p2_metasound_atomic_restore_and_send_trigger_partial_multi" {
+    // 1. Atomic restore_state: truncated, trailing bytes, out-of-range phase, and extreme SVF state
+    //    must ALL fail WITHOUT mutating any field of the live CompiledMetaSound!
+    let g_min = MetaSoundGraph.default_48k()
+    g_min.add_node("osc", MetaSoundNodeKind.wave_osc(.Sine, 440.0f32, 0.8f32))
+    g_min.add_node("svf", MetaSoundNodeKind.svf(.LowPass, 1200.0f32, 1.5f32, 0.0f32))
+    g_min.add_node("out", MetaSoundNodeKind.audio_out(1.0f32, false))
+    g_min.connect(port_ref("osc", "out"), port_ref("svf", "in"))
+    g_min.connect(port_ref("svf", "out"), port_ref("out", "in_l"))
+    let ms = match g_min.compile() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+
+    let bl = Vec.filled<f32>(128u64, 0.0f32)
+    let br = Vec.filled<f32>(128u64, 0.0f32)
+    for _ in 0u64..10u64 {
+        let _ = ms.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64))
+    }
+    let orig_snap = ms.snapshot_state()
+
+    // (a) Truncated snapshot
+    assert (try ms.restore_state(orig_snap.items.slice(0u64, orig_snap.len() - 8u64))).is_err()
+    assert ms.snapshot_state() == orig_snap
+
+    // (b) Trailing garbage byte
+    let with_trail = Vec.with_capacity<u8>(orig_snap.len() + 1u64)
+    for i in 0u64..orig_snap.len() { with_trail.push(orig_snap[i]) }
+    with_trail.push(0x42u8)
+    assert (try ms.restore_state(with_trail.view_of())).is_err()
+    assert ms.snapshot_state() == orig_snap
+
+    // (c) Tampered out-of-range oscillator phase (5.5) and extreme SVF state (1e200)
+    //     Layout for g_min (0 params, 0 clocks, 0 counters, 0 probs, 0 trig_delays, 1 osc, 0 adsr, 1 svf, 0 delays):
+    //     Header: 4 + 8 + 8 + 8 + 8 = 36
+    //     5 x u32 zero counts (params, clocks, counters, probs, trig_delays) = 20 -> offset 56
+    //     osc count (4 bytes) -> offset 60 -> osc[0].phase (8 bytes at 60..68)
+    //     osc[0] total = 76 bytes -> offset 136
+    //     adsr count (4 bytes) -> offset 140
+    //     svf count (4 bytes) -> offset 144 -> svf[0].ic1eq (8 bytes at 144..152)
+    let write_f64_at = |mut buf: Vec<u8>, off: u64, val: f64| {
+        let bits = std.f64.to_bits(val)
+        buf[off + 0u64] = (bits & 0xffu64).to_u8()
+        buf[off + 1u64] = ((bits >> 8u64) & 0xffu64).to_u8()
+        buf[off + 2u64] = ((bits >> 16u64) & 0xffu64).to_u8()
+        buf[off + 3u64] = ((bits >> 24u64) & 0xffu64).to_u8()
+        buf[off + 4u64] = ((bits >> 32u64) & 0xffu64).to_u8()
+        buf[off + 5u64] = ((bits >> 40u64) & 0xffu64).to_u8()
+        buf[off + 6u64] = ((bits >> 48u64) & 0xffu64).to_u8()
+        buf[off + 7u64] = ((bits >> 56u64) & 0xffu64).to_u8()
+    }
+    let bad_phase = Vec.with_capacity<u8>(orig_snap.len())
+    for i in 0u64..orig_snap.len() { bad_phase.push(orig_snap[i]) }
+    write_f64_at(mut bad_phase, 60u64, 5.5)
+    assert (try ms.restore_state(bad_phase.view_of())).is_err()
+    assert ms.snapshot_state() == orig_snap
+
+    let bad_svf = Vec.with_capacity<u8>(orig_snap.len())
+    for i in 0u64..orig_snap.len() { bad_svf.push(orig_snap[i]) }
+    write_f64_at(mut bad_svf, 144u64, 1.0e200)
+    assert (try ms.restore_state(bad_svf.view_of())).is_err()
+    assert ms.snapshot_state() == orig_snap
+
+    // 2. send_trigger preserves multiple triggers in the same block AND across partial blocks (0 allocs!)
+    let g_tr = MetaSoundGraph.default_48k()
+    g_tr.add_trigger_param("t")
+    g_tr.add_node("cnt", MetaSoundNodeKind.trigger_counter(0i32, 1i32, 0i32))
+    g_tr.add_node("out", MetaSoundNodeKind.audio_out(1.0f32, false))
+    g_tr.bind_param("t", "cnt", "in")
+
+    let mt = match g_tr.compile() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let alloc0 = std.perf.heap_allocs()
+    // Multiple triggers in the same block (even out-of-order offsets!)
+    assert mt.send_trigger("t", 90u32)
+    assert mt.send_trigger("t", 10u32)
+    assert mt.send_trigger("t", 40u32)
+    assert mt.render_block(mut bl.items.slice_mut(0u64, 128u64), mut br.items.slice_mut(0u64, 128u64)) == 128u64
+    assert mt.counter_triggers_seen(0u64) == 3u64
+
+    // Trigger at offset 80 across TWO 64-sample partial blocks (previously dropped on first partial block!)
+    assert mt.send_trigger("t", 80u32)
+    assert mt.render_block(mut bl.items.slice_mut(0u64, 64u64), mut br.items.slice_mut(0u64, 64u64)) == 64u64
+    assert mt.counter_triggers_seen(0u64) == 3u64 // not due yet, and NOT lost!
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // Snapshot mid-block, restore into clone, and confirm BOTH fire the preserved trigger on the 2nd partial block!
+    let mid_snap = mt.snapshot_state()
+    let mt2 = match g_tr.compile() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert (try mt2.restore_state(mid_snap.view_of())).is_ok()
+
+    assert mt.render_block(mut bl.items.slice_mut(0u64, 64u64), mut br.items.slice_mut(0u64, 64u64)) == 64u64
+    assert mt2.render_block(mut bl.items.slice_mut(0u64, 64u64), mut br.items.slice_mut(0u64, 64u64)) == 64u64
+    assert mt.counter_triggers_seen(0u64) == 4u64
+    assert mt2.counter_triggers_seen(0u64) == 4u64
+}
+
+test "w15_audit_p2_soundscape_palette_fade_out_dhi_zero_and_sim_smooth_gain" {
+    let dt = 1.0f32 / 60.0f32
+    let listener: [f32; 3] = [7.0f32, -2.0f32, 4.0f32]
+
+    // 1. d_hi == 0 clamps vertical offset dy cleanly to 0 (distance stays strictly 0!)
+    let rt0 = SoundscapeRuntime.new(42u32, 4u32)
+    let pal0 = SoundscapePalette.new("point_pal", 4u32, 0.0f32, 0.0f32)
+    pal0.require_tag("at_ear")
+    let c0 = SoundscapeColor.new("ear_hum", "cue.hum")
+    c0.min_interval_s = 0.01f32; c0.max_interval_s = 0.01f32
+    c0.min_distance = 0.0f32; c0.max_distance = 0.0f32
+    c0.min_elevation = 3.0f32; c0.max_elevation = 8.0f32
+    c0.max_voices = 4u32
+    pal0.add_color(move c0)
+    rt0.add_palette(move pal0)
+    rt0.set_tags(["at_ear"])
+    let spawned0: u64 = 0u64
+    for _ in 0u64..15u64 {
+        let evs = rt0.tick(dt, listener)
+        for i in 0u64..evs {
+            let ev = rt0.last_events[i]
+            if ev.kind is .Spawned {
+                spawned0 += 1u64
+                let dx = ev.position[0u64] - listener[0u64]
+                let dy = ev.position[1u64] - listener[1u64]
+                let dz = ev.position[2u64] - listener[2u64]
+                assert dy == 0.0f32
+                assert std.f32.sqrt(dx * dx + dy * dy + dz * dz) < 1.0e-5f32
+            }
+        }
+    }
+    assert spawned0 >= 2u64
+
+    // 2. Honor palette.fade_out_s (0.4s) & pal_w even when color.fade_out_s is much shorter (0.05s)
+    let rt1 = SoundscapeRuntime.new(100u32, 4u32)
+    let pal1 = SoundscapePalette.new("slow_pal", 1u32, 0.0f32, 0.4f32)
+    pal1.require_tag("zone.a")
+    let c1 = SoundscapeColor.new("drone", "cue.drone")
+    c1.min_interval_s = 0.01f32; c1.max_interval_s = 0.01f32
+    c1.min_gain = 0.8f32; c1.max_gain = 0.8f32
+    c1.min_duration_s = 4.0f32; c1.max_duration_s = 4.0f32
+    c1.fade_in_s = 0.0f32; c1.fade_out_s = 0.05f32
+    c1.max_voices = 1u32
+    pal1.add_color(move c1)
+    rt1.add_palette(move pal1)
+    rt1.set_tags(["zone.a"])
+    for _ in 0u64..4u64 { let _ = rt1.tick(dt, listener) }
+    assert rt1.active_voices.len() == 1u64
+    assert std.f32.abs(rt1.active_voices[0u64].current_gain - 0.8f32) < 1.0e-4f32
+
+    // Deactivate palette -> voice must honor palette.fade_out_s = 0.4s (still alive at 0.15s = 9 ticks!)
+    rt1.set_tags([])
+    let prev_gain = 0.8f32
+    for _ in 0u64..9u64 {
+        let _ = rt1.tick(dt, listener)
+        assert rt1.active_voices.len() == 1u64
+        let g = rt1.active_voices[0u64].current_gain
+        assert g < prev_gain && g > 0.0f32
+        prev_gain = g
+    }
+    // At t = 0.15s of 0.4s palette fade-out, pal_w = 0.625 -> gain ~= 0.50
+    assert std.f32.abs(prev_gain - 0.5f32) < 0.03f32
+    // Continue past 0.4s -> voice fades out & expires cleanly
+    for _ in 0u64..20u64 { let _ = rt1.tick(dt, listener) }
+    assert rt1.active_voices.is_empty() && rt1.is_dormant()
+
+    // 3. Instant palette fade_out_s == 0.0 expires voice immediately even if color.fade_out_s == 1.0
+    let rt2 = SoundscapeRuntime.new(101u32, 4u32)
+    let pal2 = SoundscapePalette.new("cut_pal", 1u32, 0.0f32, 0.0f32)
+    pal2.require_tag("zone.b")
+    let c2 = SoundscapeColor.new("long_tail", "cue.tail")
+    c2.min_interval_s = 0.01f32; c2.max_interval_s = 0.01f32
+    c2.fade_in_s = 0.0f32; c2.fade_out_s = 1.0f32
+    c2.min_duration_s = 4.0f32; c2.max_duration_s = 4.0f32
+    c2.max_voices = 1u32
+    pal2.add_color(move c2)
+    rt2.add_palette(move pal2)
+    rt2.set_tags(["zone.b"])
+    for _ in 0u64..4u64 { let _ = rt2.tick(dt, listener) }
+    assert rt2.active_voices.len() == 1u64
+    rt2.set_tags([])
+    let _ = rt2.tick(dt, listener)
+    assert rt2.active_voices.is_empty()
+
+    // 4. sim.blood emits initial faded gain (ev.gain, NOT ev.base_gain) AND smooth per-tick gain updates!
+    let sim = AudioSimPlugin {}
+    let st = pe_plugin.SimPlugin.init(sim, 55u32, "") catch { _ => { assert false; return } }
+    let rt3 = SoundscapeRuntime.new(202u32, 4u32)
+    let pal3 = SoundscapePalette.new("smooth_pal", 1u32, 0.0f32, 0.2f32)
+    pal3.require_tag("zone.smooth")
+    let c3 = SoundscapeColor.new("pad", "cue.pad")
+    c3.min_interval_s = 0.01f32; c3.max_interval_s = 0.01f32
+    c3.min_gain = 0.8f32; c3.max_gain = 0.8f32
+    c3.min_duration_s = 3.0f32; c3.max_duration_s = 3.0f32
+    c3.fade_in_s = 0.1f32; c3.fade_out_s = 0.05f32
+    c3.max_voices = 1u32
+    pal3.add_color(move c3)
+    rt3.add_palette(move pal3)
+    rt3.set_tags(["zone.smooth"])
+    st.enable_soundscape(move rt3)
+
+    let saw_spawn_zero_gain = false
+    let gain_param_id = ""
+    let fade_in_updates: u64 = 0u64
+    let last_in_g: f32 = 0.0f32
+    for t in 1u32..=12u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt, seed: 55u32, origin: pe_math.Vec3.zero() }
+        assert (try pe_plugin.SimPlugin.pre_physics(sim, mut st, ctx)).is_ok()
+        assert (try pe_plugin.SimPlugin.post_physics(sim, mut st, ctx)).is_ok()
+        for ci in 0u64..st.last_commands.len() {
+            match st.last_commands[ci] {
+                .Sound { instance, gain: .Some(g), .. } => {
+                    assert g == 0.0f32 // initial fade_in_s > 0 starts at 0.0, NOT base_gain 0.8!
+                    saw_spawn_zero_gain = true
+                    gain_param_id = "${instance}_gain"
+                }
+                .SoundParameter { id, value, .. } => {
+                    if !gain_param_id.is_empty() && id == gain_param_id {
+                        assert value > last_in_g
+                        last_in_g = value
+                        fade_in_updates += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert saw_spawn_zero_gain
+    assert fade_in_updates >= 4u64
+    assert std.f32.abs(last_in_g - 0.8f32) < 0.01f32
+
+    // Deactivate palette -> smooth decreasing gain param updates down to 0.0 + StopSound!
+    st.set_soundscape_tag("zone.smooth", false)
+    let fade_out_updates: u64 = 0u64
+    let last_out_g = last_in_g
+    let saw_stop = false
+    for t in 13u32..=35u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt, seed: 55u32, origin: pe_math.Vec3.zero() }
+        assert (try pe_plugin.SimPlugin.pre_physics(sim, mut st, ctx)).is_ok()
+        assert (try pe_plugin.SimPlugin.post_physics(sim, mut st, ctx)).is_ok()
+        for ci in 0u64..st.last_commands.len() {
+            match st.last_commands[ci] {
+                .SoundParameter { id, value, .. } => {
+                    if id == gain_param_id {
+                        assert value < last_out_g
+                        last_out_g = value
+                        fade_out_updates += 1u64
+                    }
+                }
+                .StopSound { .. } => { saw_stop = true }
+                _ => {}
+            }
+        }
+    }
+    assert fade_out_updates >= 8u64
+    assert last_out_g == 0.0f32
+    assert saw_stop
+    assert st.soundscape_active_voice_count() == 0u64
+}
+

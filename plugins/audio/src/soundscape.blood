@@ -203,6 +203,8 @@ pub struct ActiveSoundscapeVoice {
     pub releasing: bool
     pub release_elapsed_s: f32
     pub release_start_gain: f32
+    pub release_fade_out_s: f32
+    pub last_emitted_gain: f32
 }
 
 @deterministic
@@ -215,6 +217,7 @@ pub fn ActiveSoundscapeVoice.clone_voice(v: ActiveSoundscapeVoice) -> ActiveSoun
         pitch: v.pitch, elapsed_s: v.elapsed_s, duration_s: v.duration_s,
         fade_in_s: v.fade_in_s, fade_out_s: v.fade_out_s,
         releasing: v.releasing, release_elapsed_s: v.release_elapsed_s, release_start_gain: v.release_start_gain,
+        release_fade_out_s: v.release_fade_out_s, last_emitted_gain: v.last_emitted_gain,
     }
 }
 
@@ -434,18 +437,16 @@ priv fn sc_sample_position(
     min_elevation: f32,
     max_elevation: f32,
 ) -> [f32; 3] {
-    let d_lo = pe_math.f32_max(min_distance, 0.0f32)
-    let d_hi = pe_math.f32_max(max_distance, d_lo)
-    let el_lo = if min_elevation < max_elevation { min_elevation } else { max_elevation }
-    let el_hi = if max_elevation > min_elevation { max_elevation } else { min_elevation }
+    let d_lo = pe_math.f32_max(if std.f32.is_finite(min_distance) { min_distance } else { 0.0f32 }, 0.0f32)
+    let d_hi = pe_math.f32_max(if std.f32.is_finite(max_distance) { max_distance } else { d_lo }, d_lo)
+    let e0 = if std.f32.is_finite(min_elevation) { min_elevation } else { 0.0f32 }
+    let e1 = if std.f32.is_finite(max_elevation) { max_elevation } else { e0 }
+    let el_lo = if e0 < e1 { e0 } else { e1 }
+    let el_hi = if e1 > e0 { e1 } else { e0 }
 
     let dy = sc_rng_range(mut rng, el_lo, el_hi)
-    // Bound vertical offset to [-d_hi, +d_hi] if possible so 3D distance stays strictly in [d_lo, d_hi]
-    let dy_clamped = if d_hi > 0.0f32 && std.f32.abs(dy) > d_hi {
-        pe_math.f32_clamp(dy, -d_hi, d_hi)
-    } else {
-        dy
-    }
+    // Always bound vertical offset to [-d_hi, +d_hi] (including d_hi == 0) so 3D distance stays strictly in [d_lo, d_hi]
+    let dy_clamped = if d_hi <= 0.0f32 { 0.0f32 } else { pe_math.f32_clamp(dy, -d_hi, d_hi) }
     let dy2 = dy_clamped.to_f64() * dy_clamped.to_f64()
     let r_lo_sq = pe_math.f64_max(d_lo.to_f64() * d_lo.to_f64() - dy2, 0.0)
     let r_hi_sq = pe_math.f64_max(d_hi.to_f64() * d_hi.to_f64() - dy2, r_lo_sq)
@@ -517,37 +518,42 @@ pub fn SoundscapeRuntime.tick(mut rt: SoundscapeRuntime, dt_s: f32, listener_pos
                 rt.palettes[pidx].colors[cidx].excluded_tags.view_of(),
             )
         let pal_w = if pidx < rt.palette_states.len() { rt.palette_states[pidx].weight } else { 0.0f32 }
+        let pal_fo = if pidx < rt.palettes.len() { rt.palettes[pidx].fade_out_s } else { 0.0f32 }
 
         rt.active_voices[vi].elapsed_s = rt.active_voices[vi].elapsed_s + dt
+        let el = rt.active_voices[vi].elapsed_s
+        let dur = rt.active_voices[vi].duration_s
+        let fi = rt.active_voices[vi].fade_in_s
+        let v_fo = rt.active_voices[vi].fade_out_s
+        let in_env = if fi > 0.0f32 && el < fi { pe_math.f32_clamp(el / fi, 0.0f32, 1.0f32) } else { 1.0f32 }
+        let rem_s = dur - el
+        let out_env = if v_fo > 0.0f32 && rem_s < v_fo { pe_math.f32_clamp(rem_s / v_fo, 0.0f32, 1.0f32) } else { 1.0f32 }
+        let v_env = if in_env < out_env { in_env } else { out_env }
+
         if !col_active && !rt.active_voices[vi].releasing {
             rt.active_voices[vi].releasing = true
             rt.active_voices[vi].release_elapsed_s = 0.0f32
             rt.active_voices[vi].release_start_gain = rt.active_voices[vi].current_gain
+            rt.active_voices[vi].release_fade_out_s = if !pal_active { pal_fo } else { v_fo }
         }
 
         let expired = false
         if rt.active_voices[vi].releasing {
             rt.active_voices[vi].release_elapsed_s = rt.active_voices[vi].release_elapsed_s + dt
-            let fo = rt.active_voices[vi].fade_out_s
-            if fo <= 0.0f32 || rt.active_voices[vi].release_elapsed_s >= fo {
+            let fo = rt.active_voices[vi].release_fade_out_s
+            if fo <= 0.0f32 || rt.active_voices[vi].release_elapsed_s >= fo || (!pal_active && pal_w <= 0.0f32) || el >= dur {
                 rt.active_voices[vi].current_gain = 0.0f32
                 expired = true
             } else {
-                let rem = 1.0f32 - (rt.active_voices[vi].release_elapsed_s / fo)
-                rt.active_voices[vi].current_gain = rt.active_voices[vi].release_start_gain * pe_math.f32_clamp(rem, 0.0f32, 1.0f32)
+                let rem = pe_math.f32_clamp(1.0f32 - (rt.active_voices[vi].release_elapsed_s / fo), 0.0f32, 1.0f32)
+                let rel_gain = rt.active_voices[vi].release_start_gain * rem
+                let pal_cap = rt.active_voices[vi].base_gain * v_env * pal_w
+                rt.active_voices[vi].current_gain = pe_math.f32_min(rel_gain, pal_cap)
             }
-        } else if rt.active_voices[vi].elapsed_s >= rt.active_voices[vi].duration_s {
+        } else if el >= dur {
             rt.active_voices[vi].current_gain = 0.0f32
             expired = true
         } else {
-            let el = rt.active_voices[vi].elapsed_s
-            let dur = rt.active_voices[vi].duration_s
-            let fi = rt.active_voices[vi].fade_in_s
-            let fo = rt.active_voices[vi].fade_out_s
-            let in_env = if fi > 0.0f32 && el < fi { pe_math.f32_clamp(el / fi, 0.0f32, 1.0f32) } else { 1.0f32 }
-            let rem_s = dur - el
-            let out_env = if fo > 0.0f32 && rem_s < fo { pe_math.f32_clamp(rem_s / fo, 0.0f32, 1.0f32) } else { 1.0f32 }
-            let v_env = if in_env < out_env { in_env } else { out_env }
             rt.active_voices[vi].current_gain = rt.active_voices[vi].base_gain * v_env * pal_w
         }
 
@@ -656,6 +662,7 @@ pub fn SoundscapeRuntime.tick(mut rt: SoundscapeRuntime, dt_s: f32, listener_pos
                 position: pos, base_gain, current_gain: init_gain,
                 pitch, elapsed_s: 0.0f32, duration_s: dur, fade_in_s: fi, fade_out_s: fo,
                 releasing: false, release_elapsed_s: 0.0f32, release_start_gain: 0.0f32,
+                release_fade_out_s: fo, last_emitted_gain: init_gain,
             })
             rt.last_events.push(SoundscapeSpawnEvent {
                 voice_id: vid, palette_id: move pal_id, color_id: move col_id,
@@ -735,6 +742,7 @@ pub fn SoundscapeRuntime.encode_bin(st: view SoundscapeRuntime, mut w: BinWriter
         w.push_f32_le(v.elapsed_s); w.push_f32_le(v.duration_s)
         w.push_f32_le(v.fade_in_s); w.push_f32_le(v.fade_out_s)
         w.push_bool(v.releasing); w.push_f32_le(v.release_elapsed_s); w.push_f32_le(v.release_start_gain)
+        w.push_f32_le(v.release_fade_out_s); w.push_f32_le(v.last_emitted_gain)
     }
 
     w.push_u32_le(st.last_events.len().to_u32())
@@ -764,7 +772,9 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
     let tags_dirty = r.bool(bytes)?
 
     let tag_len = r.u32_le(bytes)?.to_u64()
-    if tag_len > 4096u64 { fail audio_err("soundscape tags exceed limit") }
+    if tag_len > 4096u64 || tag_len > (bytes.len() - r.pos) / 5u64 {
+        fail audio_err("soundscape tags exceed limit or remaining byte budget")
+    }
     let tags = pe_codec.SortedMap.with_capacity<bool>(tag_len)
     for _ in 0u64..tag_len {
         let k = r.string(bytes, 128u64)?
@@ -773,7 +783,9 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
     }
 
     let pal_len = r.u32_le(bytes)?.to_u64()
-    if pal_len > 512u64 { fail audio_err("soundscape palettes exceed limit") }
+    if pal_len > 512u64 || pal_len > (bytes.len() - r.pos) / 37u64 {
+        fail audio_err("soundscape palettes exceed limit or remaining byte budget")
+    }
     let palettes = Vec.with_capacity<SoundscapePalette>(pal_len)
     let palette_states = Vec.with_capacity<SoundscapePaletteRt>(pal_len)
     for _ in 0u64..pal_len {
@@ -781,16 +793,23 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
         let max_voices = r.u32_le(bytes)?
         let fade_in_s = r.f32_le(bytes)?
         let fade_out_s = r.f32_le(bytes)?
+        if fade_in_s < 0.0f32 || fade_out_s < 0.0f32 { fail audio_err("soundscape palette negative fade") }
         let req_len = r.u32_le(bytes)?.to_u64()
-        if req_len > 256u64 { fail audio_err("soundscape palette required_tags exceed limit") }
+        if req_len > 256u64 || req_len > (bytes.len() - r.pos) / 4u64 {
+            fail audio_err("soundscape palette required_tags exceed limit or remaining byte budget")
+        }
         let required_tags = Vec.with_capacity<str>(req_len)
         for _ in 0u64..req_len { required_tags.push(r.string(bytes, 128u64)?) }
         let exc_len = r.u32_le(bytes)?.to_u64()
-        if exc_len > 256u64 { fail audio_err("soundscape palette excluded_tags exceed limit") }
+        if exc_len > 256u64 || exc_len > (bytes.len() - r.pos) / 4u64 {
+            fail audio_err("soundscape palette excluded_tags exceed limit or remaining byte budget")
+        }
         let excluded_tags = Vec.with_capacity<str>(exc_len)
         for _ in 0u64..exc_len { excluded_tags.push(r.string(bytes, 128u64)?) }
         let col_len = r.u32_le(bytes)?.to_u64()
-        if col_len > 256u64 { fail audio_err("soundscape colors exceed limit") }
+        if col_len > 256u64 || col_len > (bytes.len() - r.pos) / 84u64 {
+            fail audio_err("soundscape colors exceed limit or remaining byte budget")
+        }
         let colors = Vec.with_capacity<SoundscapeColor>(col_len)
         for _ in 0u64..col_len {
             let cid = r.string(bytes, 128u64)?
@@ -805,11 +824,15 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
             let c_fi = r.f32_le(bytes)?; let c_fo = r.f32_le(bytes)?
             let density = r.f32_le(bytes)?; let c_max_v = r.u32_le(bytes)?
             let creq_len = r.u32_le(bytes)?.to_u64()
-            if creq_len > 256u64 { fail audio_err("soundscape color required_tags exceed limit") }
+            if creq_len > 256u64 || creq_len > (bytes.len() - r.pos) / 4u64 {
+                fail audio_err("soundscape color required_tags exceed limit or remaining byte budget")
+            }
             let creq = Vec.with_capacity<str>(creq_len)
             for _ in 0u64..creq_len { creq.push(r.string(bytes, 128u64)?) }
             let cexc_len = r.u32_le(bytes)?.to_u64()
-            if cexc_len > 256u64 { fail audio_err("soundscape color excluded_tags exceed limit") }
+            if cexc_len > 256u64 || cexc_len > (bytes.len() - r.pos) / 4u64 {
+                fail audio_err("soundscape color excluded_tags exceed limit or remaining byte budget")
+            }
             let cexc = Vec.with_capacity<str>(cexc_len)
             for _ in 0u64..cexc_len { cexc.push(r.string(bytes, 128u64)?) }
             colors.push(SoundscapeColor {
@@ -822,8 +845,11 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
         }
         let ps_active = r.bool(bytes)?
         let ps_weight = r.f32_le(bytes)?
+        if ps_weight < 0.0f32 || ps_weight > 1.0f32 { fail audio_err("soundscape palette weight out of range") }
         let t_len = r.u32_le(bytes)?.to_u64()
-        if t_len != col_len { fail audio_err("soundscape color_timers length mismatch") }
+        if t_len != col_len || t_len > (bytes.len() - r.pos) / 4u64 {
+            fail audio_err("soundscape color_timers length mismatch")
+        }
         let color_timers = Vec.with_capacity<f32>(t_len)
         for _ in 0u64..t_len { color_timers.push(r.f32_le(bytes)?) }
         palettes.push(SoundscapePalette {
@@ -834,23 +860,42 @@ pub fn SoundscapeRuntime.decode_bin(mut r: BinReader, bytes: [u8]) -> Soundscape
     }
 
     let v_len = r.u32_le(bytes)?.to_u64()
-    if v_len > 4096u64 { fail audio_err("soundscape active_voices exceed limit") }
+    if v_len > 4096u64 || v_len > (bytes.len() - r.pos) / 89u64 {
+        fail audio_err("soundscape active_voices exceed limit or remaining byte budget")
+    }
     let active_voices = Vec.with_capacity<ActiveSoundscapeVoice>(v_len)
     for _ in 0u64..v_len {
+        let voice_id = r.u64_le(bytes)?
+        let palette_idx = r.u32_le(bytes)?
+        let color_idx = r.u32_le(bytes)?
+        let palette_id = r.string(bytes, 128u64)?
+        let color_id = r.string(bytes, 128u64)?
+        let sound_id = r.string(bytes, 128u64)?
+        let bus = r.string(bytes, 32u64)?
+        let position = r.f32x3_le(bytes)?
+        let base_gain = r.f32_le(bytes)?; let current_gain = r.f32_le(bytes)?; let pitch = r.f32_le(bytes)?
+        let elapsed_s = r.f32_le(bytes)?; let duration_s = r.f32_le(bytes)?
+        let fade_in_s = r.f32_le(bytes)?; let fade_out_s = r.f32_le(bytes)?
+        let releasing = r.bool(bytes)?; let release_elapsed_s = r.f32_le(bytes)?; let release_start_gain = r.f32_le(bytes)?
+        let release_fade_out_s = r.f32_le(bytes)?; let last_emitted_gain = r.f32_le(bytes)?
+        if palette_idx.to_u64() >= pal_len || color_idx.to_u64() >= palettes[palette_idx.to_u64()].colors.len() {
+            fail audio_err("soundscape voice palette/color index out of bounds")
+        }
         active_voices.push(ActiveSoundscapeVoice {
-            voice_id: r.u64_le(bytes)?, palette_idx: r.u32_le(bytes)?, color_idx: r.u32_le(bytes)?,
-            palette_id: r.string(bytes, 128u64)?, color_id: r.string(bytes, 128u64)?,
-            sound_id: r.string(bytes, 128u64)?, bus: r.string(bytes, 32u64)?,
-            position: r.f32x3_le(bytes)?,
-            base_gain: r.f32_le(bytes)?, current_gain: r.f32_le(bytes)?, pitch: r.f32_le(bytes)?,
-            elapsed_s: r.f32_le(bytes)?, duration_s: r.f32_le(bytes)?,
-            fade_in_s: r.f32_le(bytes)?, fade_out_s: r.f32_le(bytes)?,
-            releasing: r.bool(bytes)?, release_elapsed_s: r.f32_le(bytes)?, release_start_gain: r.f32_le(bytes)?,
+            voice_id, palette_idx, color_idx,
+            palette_id: move palette_id, color_id: move color_id,
+            sound_id: move sound_id, bus: move bus,
+            position, base_gain, current_gain, pitch,
+            elapsed_s, duration_s, fade_in_s, fade_out_s,
+            releasing, release_elapsed_s, release_start_gain,
+            release_fade_out_s, last_emitted_gain,
         })
     }
 
     let e_len = r.u32_le(bytes)?.to_u64()
-    if e_len > 4096u64 { fail audio_err("soundscape last_events exceed limit") }
+    if e_len > 4096u64 || e_len > (bytes.len() - r.pos) / 65u64 {
+        fail audio_err("soundscape last_events exceed limit or remaining byte budget")
+    }
     let last_events = Vec.with_capacity<SoundscapeSpawnEvent>(e_len)
     for _ in 0u64..e_len {
         let voice_id = r.u64_le(bytes)?
