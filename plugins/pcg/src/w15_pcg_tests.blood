@@ -555,3 +555,126 @@ test "w15_biome_core_three_species_cross_seam_invariance" {
         }
     }
 }
+
+// ============================================================================
+// Wave W15C-LIVE-WIRING: AuthorPlugin Integration (`biomeConfig` & `vegetation`)
+// ============================================================================
+
+priv fn w15c_run_pcg_cmd(
+    plugin: PcgAuthorPlugin,
+    grants: pe_plugin.GrantSet,
+    rev: str,
+    cmd: str,
+    args_json: str,
+    mut records: pe_codec.SortedMap<str>,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(grants, rev)
+    for _step in 0u64..32u64 {
+        match (try pe_plugin.AuthorPlugin.execute_command(plugin, mut ctx, cmd, args_json)) {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without open ask" }
+                }
+                match ask {
+                    .Record { path } => {
+                        let ans: pe_plugin.Answer = match records.get_view(path) {
+                            .Some(t) => .Text { text: t.to_owned() }
+                            .None => .Nothing
+                        }
+                        ctx.answer(.Record { path: path.clone() }, move ans)
+                    }
+                    other => {
+                        ctx.answer(move other, .Nothing)
+                    }
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "pcg command exceeded ask rounds" }
+}
+
+test "w15c_author_biome_core_and_vegetation_growth_integration" {
+    // 1. Registered PCG command count MUST stay strictly 21 (preserving targets/pe 271-command contract!)
+    assert pcg_command_defs().len() == 21u64
+    let plugin = PcgAuthorPlugin.new()
+    let empty_recs = pe_codec.SortedMap.new<str>()
+
+    // 2. `geometry.scatter` with declarative JSON `biomeConfig` (tile-order invariant + road corridor exclusion)
+    let biome_payload_a = r##"{"biomeConfig":{"seed":202607,"tileSize":24,"tiles":[[-1,0],[0,0]],"biomes":[{"id":"forest","priority":10,"elevationBand":[-10,30],"slopeBand":[0,35],"species":[{"speciesId":"oak","prefab":"oak_tree","minSpacing":5.0,"density":0.9,"priority":10,"exclusionRadius":2.0}]}],"splineVolumes":[{"id":"highway","mode":"subtract","points":[[-30,12],[30,12]],"halfWidth":4.0,"falloff":1.0}]}}"##
+    let biome_payload_b = r##"{"biomeConfig":{"seed":202607,"tileSize":24,"tiles":[[0,0],[-1,0]],"biomes":[{"id":"forest","priority":10,"elevationBand":[-10,30],"slopeBand":[0,35],"species":[{"speciesId":"oak","prefab":"oak_tree","minSpacing":5.0,"density":0.9,"priority":10,"exclusionRadius":2.0}]}],"splineVolumes":[{"id":"highway","mode":"subtract","points":[[-30,12],[30,12]],"halfWidth":4.0,"falloff":1.0}]}}"##
+
+    let out_a_str = w15c_run_pcg_cmd(plugin, pe_plugin.GrantSet.empty().with(.Read), "rev-bio-a", "geometry.scatter", biome_payload_a, mut empty_recs)?
+    let out_a = parse_json_str(out_a_str)?
+    let out_b_str = w15c_run_pcg_cmd(plugin, pe_plugin.GrantSet.empty().with(.Read), "rev-bio-b", "geometry.scatter", biome_payload_b, mut empty_recs)?
+    let out_b = parse_json_str(out_b_str)?
+
+    let .Some(.List { items: rows_a }) = jget(out_a, "rows") else { assert false; return }
+    let .Some(.List { items: rows_b }) = jget(out_b, "rows") else { assert false; return }
+    assert rows_a.len() == 1u64 && rows_b.len() == 1u64
+    let ra = rows_a[0u64]
+    let rb = rows_b[0u64]
+    assert jget_str(ra, "mode") == .Some("biomeCore")
+    let dig_a = jget_str(ra, "biomeDigest") ?? ""
+    let dig_b = jget_str(rb, "biomeDigest") ?? ""
+    assert dig_a.len() == 64u64 && dig_a == dig_b
+    let total_inst = jget_u64(ra, "totalInstances") ?? 0u64
+    assert total_inst >= 8u64
+
+    // Verify 0 placements inside road corridor z in [8.0, 16.0] (y=12 +/- 4m half-width)
+    let .Some(.List { items: placements }) = jget(ra, "placements") else { assert false; return }
+    assert placements.len() == total_inst
+    for pi in 0u64..placements.len() {
+        let tr = jget(placements[pi], "transform") ?? jnull()
+        let .Some(pos) = j_as_vec3_f32(jget(tr, "translation") ?? jnull()) else { assert false; return }
+        assert std.f32.abs(pos[2u64] - 12.0f32) >= 3.99f32
+    }
+
+    // 3. `geometry.mesh` with declarative JSON `vegetation` (multi-LOD oak with watertight branches + buffers!)
+    let veg_payload = r##"{"buffers":true,"vegetation":{"preset":"oak","seed":777,"age":0.85,"radialSegments":8,"lods":true,"leaves":{"clusterDensity":2.5}}}"##
+    let veg_out_str = w15c_run_pcg_cmd(plugin, pe_plugin.GrantSet.empty().with(.Read), "rev-veg", "geometry.mesh", veg_payload, mut empty_recs)?
+    let veg_out = parse_json_str(veg_out_str)?
+    let .Some(.List { items: v_rows }) = jget(veg_out, "rows") else { assert false; return }
+    assert v_rows.len() == 1u64
+    let vr = v_rows[0u64]
+    assert jget_str(vr, "mode") == .Some("vegetation")
+    assert jget_bool(vr, "branchWatertight") == .Some(true)
+    let .Some(.List { items: lods }) = jget(vr, "lods") else { assert false; return }
+    assert lods.len() == 3u64
+    let t0 = jget_u64(lods[0u64], "totalTriangles") ?? 0u64
+    let t1 = jget_u64(lods[1u64], "totalTriangles") ?? 0u64
+    let t2 = jget_u64(lods[2u64], "totalTriangles") ?? 0u64
+    assert t0 > t1 && t1 > t2 && t2 > 0u64
+    assert jget_bool(jget(lods[0u64], "watertight") ?? jnull(), "isWatertight") == .Some(true)
+    assert jget_u64(jget(lods[0u64], "watertight") ?? jnull(), "boundaryEdges") == .Some(0u64)
+    let .Some(.List { items: vpos }) = jget(lods[0u64], "positions") else { assert false; return }
+    assert vpos.len() > 20u64
+
+    // 4. Stage `geometry.pcg` with `biomeConfig` + `geometry.generate` with `vegetation` writing real scene JSON!
+    let proj_recs = pe_codec.SortedMap.new<str>()
+    let _ = proj_recs.insert("game.json", "{\"scene\":\"main\",\"terrain\":{\"form\":\"flat\",\"elevation\":0}}")
+    let _ = proj_recs.insert("scenes/main.scene.json", "{\"entities\":[],\"prefabs\":{},\"instances\":{},\"recipes\":{}}")
+    let pcg_edit_payload = r##"{"id":"meadow_bio","biomeConfig":{"seed":99,"tileSize":20,"tiles":[[0,0]],"biomes":[{"id":"meadow","priority":5,"elevationBand":[-5,10],"slopeBand":[0,30],"species":[{"speciesId":"birch","prefab":"birch_tree","minSpacing":6.0,"density":0.95}]}]}}"##
+    let edit_out_str = w15c_run_pcg_cmd(plugin, pe_plugin.GrantSet.all(), "rev-edit", "geometry.pcg", pcg_edit_payload, mut proj_recs)?
+    let edit_out = parse_json_str(edit_out_str)?
+    assert jget_str(edit_out, "mode") == .Some("biomeCore")
+    assert (jget_u64(edit_out, "spawned") ?? 0u64) >= 3u64
+    assert proj_recs.get_view("scenes/main.scene.json") is .Some(sc_txt) && sc_txt.contains("meadow_bio_biome_")
+
+    let gen_payload = r##"{"id":"hero_pine","recipe":{"vegetation":{"preset":"pine","seed":314,"age":0.9,"lods":true}}}"##
+    let gen_out_str = w15c_run_pcg_cmd(plugin, pe_plugin.GrantSet.all(), "rev-gen", "geometry.generate", gen_payload, mut proj_recs)?
+    let gen_out = parse_json_str(gen_out_str)?
+    assert jget_str(gen_out, "id") == .Some("hero_pine")
+    assert jget_bool(gen_out, "branchWatertight") == .Some(true)
+    assert proj_recs.get_view("scenes/main.scene.json") is .Some(sc_txt2) && sc_txt2.contains("hero_pine")
+}

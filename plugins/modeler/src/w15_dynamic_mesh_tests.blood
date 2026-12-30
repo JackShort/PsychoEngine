@@ -526,3 +526,76 @@ test "w15_dynamic_mesh_bevel_non_convex_l_shape_and_valence_4_plus" {
     assert rd.euler_characteristic == 2i64
     assert rd.signed_volume > 0.0 && rd.signed_volume < rd0.signed_volume
 }
+
+// ============================================================================
+// Wave W15C-LIVE-WIRING: `ModelerAuthorPlugin` DynamicMesh CSG/Extrude/PlaneCut
+// ============================================================================
+
+priv fn w15c_run_modeler_cmd(
+    plugin: ModelerAuthorPlugin,
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    for _step in 0u64..32u64 {
+        match (try plugin.execute_command(mut ctx, cmd, args_json)) {
+            .Ok(out) => return out.clone()
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without open ask" }
+                }
+                ctx.answer(move ask, .Nothing)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "modeler command exceeded ask rounds" }
+}
+
+test "w15c_author_model_mesh_and_build_dynamic_mesh_csg_extrude_plane_cut" {
+    // 1. Registered Modeler command count MUST stay strictly 10 (preserving targets/pe 271-command contract!)
+    assert modeler_command_defs().len() == 10u64
+    let plugin = ModelerAuthorPlugin.new()
+
+    // 2. `model.mesh` with opt-in `dynamicMesh` CSG Subtract (2x2x2 box minus centered 1x1x1 hollow + strict watertight)
+    let ctx_csg = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-csg")
+    ctx_csg.actor = "w15c"
+    let csg_args = r##"{"id":"csg_block","strict":true,"dynamicMesh":{"ops":[{"op":"box","center":[0,0,0],"size":[2,2,2]},{"op":"subtract","other":{"ops":[{"op":"box","center":[0,0,0],"size":[1,1,1]}]}}]}}"##
+    let csg_out_str = w15c_run_modeler_cmd(plugin, mut ctx_csg, "model.mesh", csg_args)?
+    let csg_out = std.json.Value.parse(csg_out_str) catch { _ => { assert false; return } }
+    assert text_arg(csg_out, "id") == .Some("csg_block")
+    assert (((csg_out.get_view("triangles") ?? std.json.Value.Null).as_i64()) ?? 0i64) > 12i64
+    assert (((csg_out.get_view("bytes") ?? std.json.Value.Null).as_i64()) ?? 0i64) > 64i64
+    assert !ctx_csg.kept.is_empty() && !ctx_csg.changed.is_empty()
+    let dm_csg = csg_out.get_view("dynamicMesh") ?? std.json.Value.Null
+    assert bool_arg(dm_csg.to_owned(), "isWatertight", false)
+    assert (((dm_csg.get_view("boundaryEdgeCount") ?? std.json.Value.Null).as_i64()) ?? 99i64) == 0i64
+    let csg_vol = (dm_csg.get_view("signedVolume") ?? std.json.Value.Null).as_f64() ?? 0.0
+    assert dm_rel_near(csg_vol, 7.0, 0.01)
+
+    // 3. `model.mesh` with opt-in `dynamicMesh` Extrude + Bevel + PlaneCut (`fillCap: true`) + strict watertight!
+    let ctx_ext = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-ext")
+    ctx_ext.actor = "w15c"
+    let ext_args = r##"{"id":"ext_cut_pillar","strict":true,"dynamicMesh":{"ops":[{"op":"box","center":[0,0.5,0],"size":[1,1,1]},{"op":"extrude","normalDir":[0,1,0],"distance":1.0,"inset":0.0},{"op":"bevel","width":0.08,"angleDeg":30.0},{"op":"planeCut","origin":[0,1.0,0],"normal":[0,1,0],"fillCap":true}]}}"##
+    let ext_out_str = w15c_run_modeler_cmd(plugin, mut ctx_ext, "model.mesh", ext_args)?
+    let ext_out = std.json.Value.parse(ext_out_str) catch { _ => { assert false; return } }
+    assert text_arg(ext_out, "id") == .Some("ext_cut_pillar")
+    assert !ctx_ext.kept.is_empty() && !ctx_ext.changed.is_empty()
+    let dm_ext = ext_out.get_view("dynamicMesh") ?? std.json.Value.Null
+    assert bool_arg(dm_ext.to_owned(), "isWatertight", false)
+    assert (((dm_ext.get_view("boundaryEdgeCount") ?? std.json.Value.Null).as_i64()) ?? 99i64) == 0i64
+    let ext_vol = (dm_ext.get_view("signedVolume") ?? std.json.Value.Null).as_f64() ?? 0.0
+    assert ext_vol > 0.7 && ext_vol < 1.1
+
+    // 4. `model.build` (without source/path) with opt-in `dynamicMesh` CSG Union!
+    let ctx_bld = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-bld")
+    ctx_bld.actor = "w15c"
+    let bld_args = r##"{"id":"union_bracket","strict":true,"dynamicMesh":{"boolean":{"op":"union","a":{"ops":[{"op":"box","center":[0,0,0],"size":[1,1,1]}]},"b":{"ops":[{"op":"box","center":[0.5,0,0],"size":[1,1,1]}]}}}}"##
+    let bld_out_str = w15c_run_modeler_cmd(plugin, mut ctx_bld, "model.build", bld_args)?
+    let bld_out = std.json.Value.parse(bld_out_str) catch { _ => { assert false; return } }
+    assert text_arg(bld_out, "id") == .Some("union_bracket")
+    let dm_bld = bld_out.get_view("dynamicMesh") ?? std.json.Value.Null
+    assert bool_arg(dm_bld.to_owned(), "isWatertight", false)
+    let bld_vol = (dm_bld.get_view("signedVolume") ?? std.json.Value.Null).as_f64() ?? 0.0
+    assert dm_rel_near(bld_vol, 1.5, 0.01)
+}

@@ -279,10 +279,16 @@ pub struct AudioState {
     pub synesthesia: Option<std.Cow<SynesthesiaState>> = .None
     pub sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
 
-    // Opt-in Wave W15-1 Audio Modulation control-bus matrix & Soundscape procedural ambient spawner
-    // (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant, byte-identical PEAU snapshots)
+    // Opt-in Wave W15-1 Audio Modulation control-bus matrix, Soundscape procedural ambient spawner,
+    // and live MetaSoundBank (None by default -> 0 bytes, 0 allocs, O(1) CPU when dormant, byte-identical PEAU snapshots)
     pub modulation: Option<std.Cow<ModulationMatrix>> = .None
     pub soundscape: Option<std.Cow<SoundscapeRuntime>> = .None
+    pub metasounds: Option<std.Cow<MetaSoundBank>> = .None
+
+    // Live PCM tap routing target for Modulation sidechain (`""` = all active followers; transient)
+    pub pcm_tap_sidechain: str = ""
+    // Per-tick cursor of already-modulated commands in `last_commands` (transient; prevents double-modulation)
+    priv modulated_cmd_count: u64 = 0u64
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -314,6 +320,9 @@ pub fn AudioState.default() -> AudioState {
         sofa_hrtf: .None,
         modulation: .None,
         soundscape: .None,
+        metasounds: .None,
+        pcm_tap_sidechain: "",
+        modulated_cmd_count: 0u64,
     }
 }
 
@@ -535,6 +544,9 @@ pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfi
         sofa_hrtf: .None,
         modulation: .None,
         soundscape: .None,
+        metasounds: .None,
+        pcm_tap_sidechain: "",
+        modulated_cmd_count: 0u64,
     }
     state.rebuild_derived()
     state.sync_anchor()
@@ -1214,7 +1226,65 @@ pub fn AudioState.pre_physics_tick(mut s: AudioState, tick: u32) {
     s.tick = tick
     s.tick_queries = 0u32
     s.last_commands.clear()
+    s.modulated_cmd_count = 0u64
     s.stepped_this_tick = false
+}
+
+/// Strictly O(1) check whether `AudioState` has any active `AudioPcmTap` consumer
+/// (`synesthesia` or `modulation` with active sidechain followers).
+@deterministic @inline
+pub fn AudioState.has_active_pcm_tap(s: AudioState) -> bool {
+    if s.synesthesia is .Some(_) { return true }
+    if s.modulation is .Some(mc) {
+        return mc.view().has_active_followers()
+    }
+    false
+}
+
+/// Live `pe_plugin.AudioPcmTap.on_mixed_stereo` router: feeds active `synesthesia` and/or
+/// `modulation` sidechain followers with 0 steady-state allocations (O(1) no-op when dormant).
+@deterministic
+pub fn AudioState.on_mixed_stereo_tap(mut s: AudioState, left: [f32], right: [f32], _sample_rate_hz: u32) {
+    if s.synesthesia is .Some(_) {
+        let _ = s.feed_synesthesia_stereo(left, right)
+    }
+    if s.modulation is .Some(_) {
+        let _ = s.feed_modulation_stereo(left, right)
+    }
+}
+
+/// Applies resolved `AudioState.modulation` bus multipliers/dB gains cleanly to newly emitted
+/// outgoing `AudioCommand.Sound` commands. Strictly O(1) zero-work when `modulation is .None`!
+@deterministic
+priv fn AudioState.apply_modulation_to_commands(mut s: AudioState) {
+    if s.modulation is .None { return }
+    let total = s.last_commands.len()
+    if s.modulated_cmd_count >= total { return }
+    let start = s.modulated_cmd_count
+    if s.modulation is .Some(mc) {
+        let mm = mc.view()
+        if mm.bus_count() > 0u64 {
+            for i in start..total {
+                let mult: f32 = match s.last_commands[i] {
+                    .Sound { bus, .. } => mm.bus_gain_multiplier(bus)
+                    _ => 1.0f32
+                }
+                if std.f32.abs(mult - 1.0f32) > 1.0e-6f32 {
+                    let cmd = s.last_commands[i].clone_cmd()
+                    if cmd is .Sound { cue, instance, bus, priority, offset_samples, start_id, at, gain, pitch } {
+                        let base_g = match gain { .Some(g) => g, .None => 1.0f32 }
+                        let scaled_g = canon_f32(pe_math.f32_clamp(base_g * mult, 0.0f32, 4.0f32))
+                        s.last_commands[i] = AudioCommand.Sound {
+                            cue: move cue, instance: move instance, bus: move bus,
+                            priority, offset_samples, start_id, at,
+                            gain: .Some(scaled_g), pitch,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.modulated_cmd_count = total
 }
 
 /// Steps opt-in W15 Audio Modulation & Soundscape subsystems ONLY when mounted and active (O(1) dormant).
@@ -1300,6 +1370,7 @@ pub fn AudioState.post_physics_world(
     }
     s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
     s.commit_bus(move bus)
+    s.apply_modulation_to_commands()
     s.listener.cut = false
 }
 
@@ -1321,6 +1392,7 @@ pub fn AudioState.post_physics_tick(
     }
     s.step_w15_subsystems(1.0f32 / WORLD_HZ, mut bus)
     s.commit_bus(move bus)
+    s.apply_modulation_to_commands()
     s.listener.cut = false
 }
 
@@ -2231,6 +2303,13 @@ impl pe_plugin.PluginState for AudioState {
             w.push_u8(83u8); w.push_u8(68u8); w.push_u8(83u8); w.push_u8(67u8)
             SoundscapeRuntime.encode_bin(sc_cow.view(), mut w)
         }
+
+        // Optional live MetaSoundBank extension ("MSBK" = 77, 83, 66, 75).
+        // Omitted completely when `.None` so baseline PEAU v1 snapshots remain 100% byte-identical!
+        if s.metasounds is .Some(ms_cow) {
+            w.push_u8(77u8); w.push_u8(83u8); w.push_u8(66u8); w.push_u8(75u8)
+            MetaSoundBank.encode_bin(ms_cow.view(), mut w)
+        }
         move w.data
     }
 
@@ -2493,6 +2572,7 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
     let sofa_hrtf: Option<std.Cow<SofaHrtfCatalog>> = .None
     let modulation: Option<std.Cow<ModulationMatrix>> = .None
     let soundscape: Option<std.Cow<SoundscapeRuntime>> = .None
+    let metasounds: Option<std.Cow<MetaSoundBank>> = .None
     while r.pos < bytes.len() {
         if r.pos + 4u64 > bytes.len() {
             fail audio_err("trailing bytes in pe-audio snapshot")
@@ -2563,12 +2643,17 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
             r.pos += 4u64
             let sc = SoundscapeRuntime.decode_bin(mut r, bytes)?
             soundscape = .Some(std.Cow.new(move sc))
+        } else if b0 == 77u8 && b1 == 83u8 && b2 == 66u8 && b3 == 75u8 && metasounds is .None {
+            r.pos += 4u64
+            let ms = MetaSoundBank.decode_bin(mut r, bytes)?
+            metasounds = .Some(std.Cow.new(move ms))
         } else {
             fail audio_err("trailing bytes in pe-audio snapshot")
         }
     }
     if r.pos != bytes.len() { fail audio_err("trailing bytes in pe-audio snapshot") }
 
+    let restored_cmd_count = last_commands.len()
     s = AudioState {
         tick, world_seed, next_start_id, config: std.Cow.new(move config), listener: move listener,
         listener_auto_room, score: move score, rooms: move rooms, portals: move portals,
@@ -2586,6 +2671,9 @@ priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioEr
         sofa_hrtf: move sofa_hrtf,
         modulation: move modulation,
         soundscape: move soundscape,
+        metasounds: move metasounds,
+        pcm_tap_sidechain: "",
+        modulated_cmd_count: restored_cmd_count,
     }
     s.rebuild_derived()
     s.sync_anchor()
@@ -2648,7 +2736,11 @@ pub fn AudioState.carry_with_extensions(
     if next.soundscape is .None && prev.soundscape is .Some(ssc) {
         next.soundscape = .Some(ssc.clone())
     }
+    if next.metasounds is .None && prev.metasounds is .Some(msc) {
+        next.metasounds = .Some(msc.clone())
+    }
     next.last_commands.clear()
+    next.modulated_cmd_count = 0u64
     next.tick_queries = 0u32
     next.rebuild_derived()
     next.sync_anchor()
@@ -2684,7 +2776,10 @@ priv fn AudioState.is_sim_dormant(s: AudioState) -> bool {
         && s.environment.waterfall_proximity == 0.0f32
         && s.environment.underwater_cutoff_hz == 20_000.0f32
         && s.environment.underwater_gain == 1.0f32
-        && match s.modulation { .None => true, .Some(mc) => mc.view().is_dormant() }
+        && match s.modulation {
+            .None => true
+            .Some(mc) => mc.view().is_dormant() && s.modulated_cmd_count >= s.last_commands.len()
+        }
         && match s.soundscape { .None => true, .Some(sc) => sc.view().is_dormant() }
 }
 

@@ -91,9 +91,9 @@ pub fn modeler_command_defs() -> Vec<pe_plugin.CommandDef> {
             domain: "model"
             grant: .Some(.Stage)
             effect: .Edit
-            signature: "base id mesh?:object pieces?:array materials?:array joints?:array levels?:array author? license? distribute?:boolean"
-            result: "id revision digest bytes:integer triangles:integer vertices:integer materials:array levels:array notices:array anchoredCloth?:object"
-            summary: "Make a model asset from lists of numbers that a script computed: positions, triangles, normals, UVs, colours, skin weights, morph targets, fitted cloth panels and a material for each triangle. Checked, with errors that say what to change. Shapes that a recipe can describe belong in model.build."
+            signature: "base id mesh?:object pieces?:array dynamicMesh?:object materials?:array joints?:array levels?:array strict?:boolean author? license? distribute?:boolean"
+            result: "id revision digest bytes:integer triangles:integer vertices:integer materials:array levels:array notices:array anchoredCloth?:object dynamicMesh?:object"
+            summary: "Make a model asset from lists of numbers that a script computed (positions, triangles, normals, UVs, colours, skin weights, morph targets, fitted cloth panels) or from an opt-in declarative dynamicMesh Geometry Script pipeline (primitives, extrude, bevel, Loop subdivision, planeCut, BSP CSG union/subtract/intersect). Checked, with errors that say what to change."
         }
         pe_plugin.CommandDef {
             name: "scene.lint"
@@ -196,6 +196,38 @@ impl pe_plugin.AuthorPlugin for ModelerAuthorPlugin {
     }
 }
 
+priv fn execute_dynamic_mesh_author_cmd(
+    mut ctx: pe_plugin.AuthorCtx,
+    args: std.json.Value,
+    dm_spec: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let strict = bool_arg(args, "strict", false)
+    let (dm, report) = execute_dynamic_mesh_spec(dm_spec)?
+    if dm.is_empty() {
+        fail pe_plugin.refused("dynamic_mesh_empty", "The dynamicMesh pipeline produced zero triangles.", "{}")
+    }
+    if strict && !report.is_watertight {
+        fail pe_plugin.refused("dynamic_mesh_not_watertight", "Strict dynamicMesh check failed: mesh is not watertight.", "{}")
+    }
+    let raw_mesh = dynamic_mesh_to_raw_mesh_json(dm)
+    let fwd = std.json.object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k != "dynamicMesh" && k != "strict" && k != "mesh" && k != "pieces" {
+                fwd.push(k, values[i])
+            }
+        }
+    }
+    fwd.push("mesh", raw_mesh)
+    let cooked_str = mesh_cmd(mut ctx, std.json.encode(fwd.finish()))?
+    let cooked_val = std.json.Value.parse(cooked_str) catch {
+        std.json.Bad { .. } => return cooked_str
+    }
+    let augmented = mod_json_obj_set(cooked_val, "dynamicMesh", manifold_report_to_json(report))
+    std.json.encode(augmented)
+}
+
 fn model_command(
     mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str,
     mark: |str| -> (),
@@ -203,7 +235,17 @@ fn model_command(
     let reg = pe_plugin.CommandRegistry.new()
     for d in move modeler_command_defs() { reg.register(d)? }
     reg.authorize(ctx, cmd)?
-    if cmd == "model.build" { return cached_build(mut cache, mut ctx, args_json, .None, mark)? }
+    if cmd == "model.build" {
+        if args_json.contains("\"dynamicMesh\"") {
+            if (try std.json.Value.parse(args_json)) is .Ok(args) {
+                let no_recipe = args.get_view("source") is .None && args.get_view("path") is .None
+                if no_recipe && args.get_view("dynamicMesh") is .Some(dm_v) && dm_v.is_object() {
+                    return execute_dynamic_mesh_author_cmd(mut ctx, args, dm_v.to_owned())?
+                }
+            }
+        }
+        return cached_build(mut cache, mut ctx, args_json, .None, mark)?
+    }
     if cmd == "model.inspect" { return cached_inspect_model(mut cache, mut ctx, args_json)? }
     if cmd == "model.camera" { return cached_solve_camera_cmd(mut cache, mut ctx, args_json)? }
     if cmd == "model.parts" { return parts_cmd(mut ctx, args_json)? }
@@ -211,7 +253,16 @@ fn model_command(
     if cmd == "model.levels" { return levels_cmd(mut ctx, args_json)? }
     if cmd == "model.bake" { return bake_cmd(mut ctx, args_json)? }
     if cmd == "model.compare" { return compare_cmd(mut ctx, args_json)? }
-    if cmd == "model.mesh" { return mesh_cmd(mut ctx, args_json)? }
+    if cmd == "model.mesh" {
+        if args_json.contains("\"dynamicMesh\"") {
+            if (try std.json.Value.parse(args_json)) is .Ok(args) {
+                if args.get_view("dynamicMesh") is .Some(dm_v) && dm_v.is_object() {
+                    return execute_dynamic_mesh_author_cmd(mut ctx, args, dm_v.to_owned())?
+                }
+            }
+        }
+        return mesh_cmd(mut ctx, args_json)?
+    }
     if cmd == "scene.lint" { return scene_lint_cmd(mut ctx, args_json)? }
     fail pe_plugin.PluginError.UnknownMethod { plugin: MODELER_PLUGIN_ID, method: cmd.clone() }
 }

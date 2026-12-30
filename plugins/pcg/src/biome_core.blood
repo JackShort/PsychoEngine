@@ -1498,3 +1498,264 @@ pub fn BiomeEvaluator.evaluate_tiles(e: BiomeEvaluator, cells: [[i32; 2]]) -> Bi
         digest_hex: move digest_hex
     }
 }
+
+// ============================================================================
+// Declarative Authoring JSON Bridge (`geometry.scatter` & `geometry.pcg`)
+// ============================================================================
+
+priv fn biome_parse_pair_f32(v: std.json.Value, key: str, fallback: [f32; 2]) -> [f32; 2] fails { PcgError } {
+    let .Some(fv) = jget(v, key) else { return fallback }
+    if fv is .Null { return fallback }
+    let .List { items } = fv else { fail pcg_err("biomeConfig.${key} must be a [min, max] array") }
+    if items.len() != 2u64 { fail pcg_err("biomeConfig.${key} must have 2 elements") }
+    let .Some(a) = j_as_f32(items[0u64]) else { fail pcg_err("biomeConfig.${key}[0] must be a number") }
+    let .Some(b) = j_as_f32(items[1u64]) else { fail pcg_err("biomeConfig.${key}[1] must be a number") }
+    [a, b]
+}
+
+priv fn biome_parse_str_list(v: std.json.Value, key: str) -> Vec<str> fails { PcgError } {
+    let out = Vec.new<str>()
+    let .Some(fv) = jget(v, key) else { return out }
+    if fv is .Null { return out }
+    let .List { items } = fv else { fail pcg_err("biomeConfig.${key} must be an array of strings") }
+    for i in 0u64..items.len() {
+        let .Some(s) = j_as_str(items[i]) else { fail pcg_err("biomeConfig.${key}[${i}] must be a string") }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn biome_parse_override_mode(raw: str) -> BiomeOverrideMode fails { PcgError } {
+    if raw == "subtract" || raw == "Subtract" { return .Subtract }
+    if raw == "force" || raw == "Force" { return .Force }
+    if raw == "blendBoost" || raw == "BlendBoost" { return .BlendBoost }
+    fail pcg_err("unknown biome override mode `${raw}` (expected subtract, force, or blendBoost)")
+}
+
+priv fn biome_parse_species_rule(v: std.json.Value) -> BiomeSpeciesRule fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome species rule must be an object") }
+    let sid = jget_str(v, "speciesId") ?? (jget_str(v, "id") ?? "")
+    if sid.is_empty() { fail pcg_err("biome species rule requires speciesId") }
+    let min_spacing = jget_f32(v, "minSpacing") ?? (jget_f32(v, "spacing") ?? 4.0f32)
+    let r = BiomeSpeciesRule.default(sid, min_spacing)
+    if jget_str(v, "prefab") is .Some(pf) && !pf.is_empty() { r.prefab = move pf }
+    if jget_f32(v, "density") is .Some(d) { r.density = d }
+    r.scale_range = biome_parse_pair_f32(v, "scaleRange", r.scale_range)?
+    r.yaw_jitter_deg = biome_parse_pair_f32(v, "yawJitterDeg", r.yaw_jitter_deg)?
+    if jget_f32(v, "maxTiltDeg") is .Some(t) { r.max_tilt_deg = t }
+    if jget_bool(v, "alignNormal") is .Some(an) { r.align_normal = an }
+    if jget_i64(v, "priority") is .Some(p) { r.priority = p.to_i32() }
+    if jget_f32(v, "exclusionRadius") is .Some(er) { r.exclusion_radius_m = er }
+    if jget_f32(v, "minBiomeWeight") is .Some(mw) { r.min_biome_weight = mw }
+    r.tags = biome_parse_str_list(v, "tags")?
+    r.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    r.validate()?
+    r
+}
+
+priv fn biome_parse_definition(v: std.json.Value) -> BiomeDefinition fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome definition must be an object") }
+    let id = jget_str(v, "id") ?? ""
+    if id.is_empty() { fail pcg_err("biome definition requires id") }
+    let prio = match jget_i64(v, "priority") { .Some(p) => p.to_i32(), .None => 0i32 }
+    let b = BiomeDefinition.default(id, prio)
+    b.elevation_band = biome_parse_pair_f32(v, "elevationBand", b.elevation_band)?
+    b.slope_band = biome_parse_pair_f32(v, "slopeBand", b.slope_band)?
+    b.moisture_range = biome_parse_pair_f32(v, "moistureRange", b.moisture_range)?
+    b.temperature_range = biome_parse_pair_f32(v, "temperatureRange", b.temperature_range)?
+    if jget_f32(v, "blendRadius") is .Some(br) { b.blend_radius = br }
+    b.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    if jget(v, "species") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            b.species.push(biome_parse_species_rule(items[i])?)
+        }
+    }
+    b.validate()?
+    b
+}
+
+priv fn biome_parse_spline_volume(v: std.json.Value) -> BiomeSplineVolume fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biome splineVolume must be an object") }
+    let id = jget_str(v, "id") ?? "volume"
+    let target_biome_id = jget_str(v, "targetBiomeId") ?? ""
+    let mode_s = jget_str(v, "mode") ?? "subtract"
+    let mode = biome_parse_override_mode(mode_s)?
+    let prio = match jget_i64(v, "priority") { .Some(p) => p.to_i32(), .None => 1000i32 }
+    let closed = jget_bool(v, "closed") ?? false
+    let half_w = jget_f32(v, "halfWidth") ?? 0.0f32
+    let falloff = jget_f32(v, "falloff") ?? 0.0f32
+    let subs = match jget_u64(v, "subdivisions") { .Some(u) => u.to_u32(), .None => 1u32 }
+    let strength = jget_f32(v, "strength") ?? 1.0f32
+
+    let pts = Vec.new<[f32; 2]>()
+    let .Some(.List { items: pt_items }) = jget(v, "points") else {
+        fail pcg_err("biome splineVolume `${id}` requires points array [[x, z], ...]")
+    }
+    for i in 0u64..pt_items.len() {
+        let .Some(pt) = j_as_vec2_f32(pt_items[i]) else {
+            fail pcg_err("biome splineVolume `${id}`.points[${i}] must be [x, z]")
+        }
+        pts.push(pt)
+    }
+    if pts.len() < 2u64 {
+        fail pcg_err("biome splineVolume `${id}` requires at least 2 points")
+    }
+
+    let vol = if subs > 1u32 {
+        BiomeSplineVolume.from_catmull_rom(
+            id, target_biome_id, mode, prio, pts.view_of(), closed, subs, half_w, falloff,
+        )
+    } else if closed {
+        BiomeSplineVolume.polygon(id, target_biome_id, mode, prio, move pts, falloff)
+    } else {
+        let r = BiomeSplineVolume.road(id, move pts, half_w, falloff)
+        r.target_biome_id = move target_biome_id
+        r.mode = mode
+        r.priority = prio
+        move r
+    }
+    vol.strength = pe_math.f32_clamp(strength, 0.0f32, 1.0f32)
+    vol.exclude_tags = biome_parse_str_list(v, "excludeTags")?
+    vol
+}
+
+/// Parses a declarative JSON `biomeConfig` object into `(BiomeWorldConfig, requested_tiles)`.
+pub fn BiomeWorldConfig.from_json(
+    v: std.json.Value,
+    default_terrain: Terrain,
+) -> (BiomeWorldConfig, Vec<[i32; 2]>) fails { PcgError } {
+    if !v.is_object() { fail pcg_err("biomeConfig must be a JSON object") }
+    let seed = match jget_u64(v, "seed") { .Some(u) => u.to_u32(), .None => 1u32 }
+    let tile_size = jget_f32(v, "tileSize") ?? 32.0f32
+    let terrain = if jget(v, "terrain") is .Some(tv) && tv.is_object() {
+        Terrain.from_json(tv)?
+    } else {
+        default_terrain.clone_terrain()
+    }
+    let cfg = BiomeWorldConfig.default(seed, tile_size, move terrain)
+    if jget_bool(v, "enabled") is .Some(en) { cfg.enabled = en }
+    if jget_u64(v, "misRounds") is .Some(mr) { cfg.mis_rounds = mr.to_u32() }
+
+    if jget(v, "climate") is .Some(cv) && cv.is_object() {
+        if jget_f32(cv, "baseTemperature") is .Some(x) { cfg.climate.base_temperature = x }
+        if jget_f32(cv, "elevationLapsePer100m") is .Some(x) { cfg.climate.elevation_lapse_per_100m = x }
+        if jget_f32(cv, "temperatureNoiseWavelength") is .Some(x) { cfg.climate.temperature_noise_wavelength_m = x }
+        if jget_f32(cv, "temperatureNoiseAmplitude") is .Some(x) { cfg.climate.temperature_noise_amplitude = x }
+        if jget_f32(cv, "baseMoisture") is .Some(x) { cfg.climate.base_moisture = x }
+        if jget_f32(cv, "moistureNoiseWavelength") is .Some(x) { cfg.climate.moisture_noise_wavelength_m = x }
+        if jget_f32(cv, "moistureNoiseAmplitude") is .Some(x) { cfg.climate.moisture_noise_amplitude = x }
+    }
+
+    if jget(v, "biomes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            cfg.biomes.push(biome_parse_definition(items[i])?)
+        }
+    }
+    if jget(v, "splineVolumes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            cfg.spline_volumes.push(biome_parse_spline_volume(items[i])?)
+        }
+    }
+
+    let cells = Vec.new<[i32; 2]>()
+    if jget(v, "tiles") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .List { items: pair } = items[i] else { fail pcg_err("biomeConfig.tiles[${i}] must be [cx, cz]") }
+            if pair.len() != 2u64 { fail pcg_err("biomeConfig.tiles[${i}] must be [cx, cz]") }
+            let .Some(cx) = j_as_i64(pair[0u64]) else { fail pcg_err("biomeConfig.tiles[${i}][0] must be integer") }
+            let .Some(cz) = j_as_i64(pair[1u64]) else { fail pcg_err("biomeConfig.tiles[${i}][1] must be integer") }
+            cells.push([cx.to_i32(), cz.to_i32()])
+        }
+    } else if jget(v, "bounds") is .Some(.List { items: b_items }) && b_items.len() == 4u64 {
+        let x0 = j_as_f32(b_items[0u64]) ?? 0.0f32
+        let z0 = j_as_f32(b_items[1u64]) ?? 0.0f32
+        let x1 = j_as_f32(b_items[2u64]) ?? tile_size
+        let z1 = j_as_f32(b_items[3u64]) ?? tile_size
+        let inv = 1.0f32 / pe_math.f32_max(cfg.tile_size_m, 2.0f32)
+        let cx0 = std.f32.floor(pe_math.f32_min(x0, x1) * inv).to_i32()
+        let cz0 = std.f32.floor(pe_math.f32_min(z0, z1) * inv).to_i32()
+        let cx1 = std.f32.floor((pe_math.f32_max(x0, x1) - 1.0e-4f32) * inv).to_i32()
+        let cz1 = std.f32.floor((pe_math.f32_max(z0, z1) - 1.0e-4f32) * inv).to_i32()
+        let max_tiles: u64 = 64u64
+        for cz in cz0..(cz1 + 1i32) {
+            for cx in cx0..(cx1 + 1i32) {
+                if cells.len() >= max_tiles { break }
+                cells.push([cx, cz])
+            }
+            if cells.len() >= max_tiles { break }
+        }
+    }
+    if cells.is_empty() {
+        cells.push([0i32, 0i32])
+    }
+    cfg.validate()?
+    (move cfg, move cells)
+}
+
+/// Serializes a `BiomeBatchResult` into canonical authoring JSON with optional paging slice.
+pub fn BiomeBatchResult.to_json(res: BiomeBatchResult, offset: u64, limit: u64) -> std.json.Value {
+    let tile_rows = Vec.with_capacity<std.json.Value>(res.tiles.len())
+    for i in 0u64..res.tiles.len() {
+        let t = res.tiles[i]
+        let to = JObj.new()
+        to.put("cell", jlist([ji32(t.cell_x), ji32(t.cell_z)]))
+        to.put("tileSize", jf32(t.tile_size_m))
+        to.put("count", ju64(t.instances.len()))
+        to.put("digest", jstr(t.digest_hex))
+        tile_rows.push(to.build())
+    }
+    let total = res.instances.len()
+    let start = if offset < total { offset } else { total }
+    let end = min_u64(total, start + limit)
+    let placements = Vec.with_capacity<std.json.Value>(end - start)
+    for i in start..end {
+        let inst = res.instances[i]
+        let tr = JObj.new()
+        tr.put("translation", jvec3(inst.transform.translation))
+        tr.put("rotation", jvec4(inst.transform.rotation))
+        tr.put("scale", jvec3(inst.transform.scale))
+        let io = JObj.new()
+        io.put("tile", jlist([ji32(inst.tile_x), ji32(inst.tile_z)]))
+        io.put("grid", jlist([ji32(inst.grid_x), ji32(inst.grid_z)]))
+        io.put("biomeId", jstr(inst.biome_id))
+        io.put("speciesId", jstr(inst.species_id))
+        io.put("prefab", jstr(inst.prefab))
+        io.put("biomeWeight", jf32(inst.biome_weight))
+        io.put("elevation", jf32(inst.elevation_m))
+        io.put("slopeDegrees", jf32(inst.slope_deg))
+        io.put("exclusionRadius", jf32(inst.exclusion_radius_m))
+        io.put("transform", tr.build())
+        io.put("tags", jstr_list(inst.tags.view_of()))
+        placements.push(io.build())
+    }
+    let o = JObj.new()
+    o.put("mode", jstr("biomeCore"))
+    o.put("biomeDigest", jstr(res.digest_hex))
+    o.put("tileCount", ju64(res.tiles.len()))
+    o.put("totalInstances", ju64(total))
+    o.put("offset", ju64(start))
+    o.put("truncated", jbool(end < total))
+    o.put("tiles", jlist(move tile_rows))
+    o.put("placements", jlist(move placements))
+    o.build()
+}
+
+/// Evaluates a JSON `biomeConfig` scatter request deterministically for `geometry.scatter`.
+pub fn evaluate_biome_scatter_json(
+    v: std.json.Value,
+    default_terrain: Terrain,
+    slice_opt: Option<std.json.Value>,
+) -> std.json.Value fails { PcgError } {
+    let (cfg, cells) = BiomeWorldConfig.from_json(v, default_terrain)?
+    let eval = BiomeEvaluator.new(move cfg)?
+    let batch = eval.evaluate_tiles(cells.view_of())?
+    let offset = match slice_opt {
+        .Some(sv) => jget_u64(sv, "offset") ?? 0u64
+        .None => 0u64
+    }
+    let limit = match slice_opt {
+        .Some(sv) => jget_u64(sv, "limit") ?? 4096u64
+        .None => 4096u64
+    }
+    batch.to_json(offset, limit)
+}
