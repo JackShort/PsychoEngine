@@ -252,6 +252,96 @@ pub fn QueryBvh.build(move items: Vec<QueryBvhItem>) -> QueryBvh {
     QueryBvh { items: move items, nodes: move nodes }
 }
 
+/// Most new items for which `take_over` looks for the best place of each.
+priv const QUERY_BVH_FILLED: u64 = 64u64
+
+/// Gives the bodies of the tree other rows and exchanges some of them. `places` has the new row of every
+/// old one, `NONE_U32` for a body that is gone, and `fresh` are bodies that the tree lacks. Each of them takes the
+/// place of one that is gone, best of all where it stood itself, so the tree keeps its form and only its
+/// bounds are worked out anew. False, and the tree is as it was, where that is not enough: then build another.
+///
+/// The order of the bodies differs from that in a new tree. A walk gives the same ones.
+fn QueryBvh.take_over(mut t: QueryBvh, places: [u32], fresh: [QueryBvhItem]) -> bool {
+    let gone = Vec.new<u64>()
+    for i in 0u64..t.items.len() {
+        if places[t.items[i].entry_idx.to_u64()] == NONE_U32 { gone.push(i) }
+    }
+    if fresh.len() > gone.len() || gone.len() > QUERY_BVH_FILLED { return false }
+    let filled = Vec.with_capacity<bool>(gone.len())
+    for _ in 0u64..gone.len() { filled.push(false) }
+    let at = Vec.with_capacity<u64>(fresh.len())
+    for i in 0u64..fresh.len() {
+        let mid = fresh[i].bounds.min.add(fresh[i].bounds.max)
+        let best = 0u64
+        let least = std.f64.INFINITY
+        for k in 0u64..gone.len() {
+            if filled[k] { continue }
+            let b = t.items[gone[k]].bounds
+            let far = b.min.add(b.max).sub(mid).length_squared()
+            if far < least || filled[best] { best = k; least = far }
+        }
+        filled[best] = true
+        at.push(gone[best])
+    }
+    if fresh.len() < gone.len() && !t.keeps_leaves(gone.view_of(), filled.view_of()) { return false }
+
+    for i in 0u64..t.items.len() {
+        let old = t.items[i].entry_idx.to_u64()
+        if places[old] != NONE_U32 { t.items[i].entry_idx = places[old] }
+    }
+    for i in 0u64..fresh.len() { t.items[at[i]] = fresh[i] }
+    if gone.is_empty() { return true }
+    if fresh.len() < gone.len() {
+        // The leaves lie one after the other, in the order of the nodes.
+        let kept = 0u64
+        let next = 0u64
+        for n in 0u64..t.nodes.len() {
+            let count = t.nodes[n].count.to_u64()
+            if count == 0u64 { continue }
+            let from = t.nodes[n].first.to_u64()
+            t.nodes[n].first = kept.to_u32()
+            for i in from..from + count {
+                while next < gone.len() && gone[next] < i { next += 1u64 }
+                if next < gone.len() && gone[next] == i && !filled[next] { continue }
+                t.items[kept] = t.items[i]
+                kept += 1u64
+            }
+            t.nodes[n].count = kept.to_u32() - t.nodes[n].first
+        }
+        t.items.truncate(kept)
+    }
+    // Every node lies before those below it.
+    let n = t.nodes.len()
+    while n > 0u64 {
+        n -= 1u64
+        let node = t.nodes[n]
+        if node.count == 0u32 {
+            t.nodes[n].bounds = t.nodes[node.first.to_u64()].bounds.union_b(t.nodes[node.right.to_u64()].bounds)
+            continue
+        }
+        let from = node.first.to_u64()
+        let bounds = t.items[from].bounds
+        for i in from + 1u64..from + node.count.to_u64() { bounds = bounds.union_b(t.items[i].bounds) }
+        t.nodes[n].bounds = bounds
+    }
+    true
+}
+
+/// Whether every leaf still has something once the unfilled ones of these places are gone.
+priv fn QueryBvh.keeps_leaves(t: QueryBvh, gone: [u64], filled: [bool]) -> bool {
+    for n in 0u64..t.nodes.len() {
+        let from = t.nodes[n].first.to_u64()
+        let left = t.nodes[n].count.to_u64()
+        if left == 0u64 { continue }
+        let end = from + left
+        for k in 0u64..gone.len() {
+            if gone[k] >= from && gone[k] < end && !filled[k] { left -= 1u64 }
+        }
+        if left == 0u64 { return false }
+    }
+    true
+}
+
 /// Where a walk through a tree has got to.
 struct BvhWalk {
     stack: [u32; 64]
@@ -510,4 +600,55 @@ pub fn build_moving_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane
         items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
     }
     QueryBvh.build(move items)
+}
+
+test "a tree that takes over other bodies finds what a new one finds" {
+    let boxed = |i: u64, size: f64, up: f64| -> Bounds {
+        let x = (i * 37u64 % 101u64).to_f64()
+        let z = (i * 53u64 % 89u64).to_f64()
+        Bounds { min: pe_math.DVec3.new(x, up, z), max: pe_math.DVec3.new(x + size, up + size, z + size) }
+    }
+    let found = |t: QueryBvh, space: Bounds| -> Vec<u32> {
+        let walk = BvhWalk.new()
+        let out = Vec.new<u32>()
+        while t.next_near(space, mut walk) is .Some(row) { out.push(row.to_u32()) }
+        out.sort()
+        out
+    }
+    let count = 150u64
+    // How many go, and how many of those come back with another shape
+    for (go, back) in [(0u64, 0u64), (1u64, 1u64), (9u64, 9u64), (9u64, 4u64), (3u64, 0u64), (2u64, 5u64), (70u64, 70u64)] {
+        let items = Vec.new<QueryBvhItem>()
+        for i in 0u64..count { items.push(QueryBvhItem { bounds: boxed(i, 3.0, 0.0), entry_idx: i.to_u32() }) }
+        let tree = QueryBvh.build(items.clone())
+        // Every seventh one goes. Every row moves up by two, as when two bodies came in front of all.
+        let places = Vec.new<u32>()
+        let fresh = Vec.new<QueryBvhItem>()
+        let all = Vec.new<QueryBvhItem>()
+        let gone = 0u64
+        for i in 0u64..count {
+            let leaves = i % 2u64 == 0u64 && gone < go
+            if leaves { gone += 1u64 }
+            places.push(if leaves { NONE_U32 } else { i.to_u32() + 2u32 })
+            if leaves && gone <= back { fresh.push(QueryBvhItem { bounds: boxed(i, 2.0, 0.5), entry_idx: i.to_u32() + 2u32 }) }
+            if !leaves { all.push(QueryBvhItem { bounds: items[i].bounds, entry_idx: i.to_u32() + 2u32 }) }
+        }
+        for i in gone..back { fresh.push(QueryBvhItem { bounds: boxed(i + 7u64, 2.0, 0.5), entry_idx: (i + count).to_u32() + 2u32 }) }
+        for i in 0u64..fresh.len() { all.push(fresh[i]) }
+        let took = tree.take_over(places.view_of(), fresh.view_of())
+        assert took == (back <= go && go <= QUERY_BVH_FILLED)
+        if !took {
+            // Nothing has changed.
+            assert tree.items.len() == count
+            for i in 0u64..count { assert tree.items[i].bounds == items[tree.items[i].entry_idx.to_u64()].bounds }
+            continue
+        }
+        let other = QueryBvh.build(move all)
+        assert tree.items.len() == other.items.len()
+        for i in 0u64..60u64 {
+            let space = boxed(i, 1.0 + (i % 9u64).to_f64() * 3.0, 0.0)
+            assert found(tree, space) == found(other, space)
+        }
+        assert tree.nodes[0u64].bounds == other.nodes[0u64].bounds
+    }
 }

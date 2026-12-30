@@ -175,13 +175,7 @@ priv fn SleepGroups.remap_rows(
         if e.body.view().kind is .Static { g.disturb(e.footprint(plane)) }
     }
     g.gather()
-    let items = Vec.with_capacity<QueryBvhItem>(count)
-    let before = g.rest_bvh.view().items.view_of()
-    for i in 0u64..before.len() {
-        let old = before[i]
-        let at = places[old.entry_idx.to_u64()]
-        if at != NONE_U32 { items.push(QueryBvhItem { bounds: old.bounds, entry_idx: at }) }
-    }
+    let fresh = Vec.new<QueryBvhItem>()
     remap_list(mut g.active_bodies, places.view_of())
     let ne = g.event_owners.len()
     let nm = g.manifold_owners.len()
@@ -213,7 +207,7 @@ priv fn SleepGroups.remap_rows(
             within.push(false)
             groups.push(NONE_U32)
             if entries[i].view().footprint(plane) is .Some(bounds) {
-                items.push(QueryBvhItem { bounds, entry_idx: i.to_u32() })
+                fresh.push(QueryBvhItem { bounds, entry_idx: i.to_u32() })
             }
         } else {
             // The new mobile participates immediately, on its own until the
@@ -233,7 +227,18 @@ priv fn SleepGroups.remap_rows(
     }
     g.body_group = move groups
     g.within = move within
-    g.rest_bvh = std.Cow.new(QueryBvh.build(move items))
+    // Most edits only move the rows, or put what is left of a wall in its place.
+    let rest = g.rest_bvh.edit()
+    if !rest[0u64].take_over(places.view_of(), fresh.view_of()) {
+        let items = Vec.with_capacity<QueryBvhItem>(count)
+        for i in 0u64..rest[0u64].items.len() {
+            let old = rest[0u64].items[i]
+            let at = places[old.entry_idx.to_u64()]
+            if at != NONE_U32 { items.push(QueryBvhItem { bounds: old.bounds, entry_idx: at }) }
+        }
+        for i in 0u64..fresh.len() { items.push(fresh[i]) }
+        rest[0u64] = QueryBvh.build(move items)
+    }
     g.world_len = count
     g.stale = true
     g.asked = true

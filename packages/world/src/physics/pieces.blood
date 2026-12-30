@@ -20,8 +20,10 @@ pub struct Remains {
     pub rotation: [f32; 4]
 }
 
-/// The body that `replace_all` puts in the place of the one at `at`, made ready beside the others.
+/// A body that `replace_all` puts into the world, made ready beside the others.
 priv struct Remake {
+    /// Which of the remains it is, and where the body stands that it replaces: `NO_PLACE` for a new one
+    of: u64
     at: u64
     body: Body
     translation: [f32; 3]
@@ -29,12 +31,17 @@ priv struct Remake {
     built: std.Cow<Built>
     change: Option<Vec<[[f32; 3]; 2]>>
     fresh: Vec<FreshSolid>
+    /// Why it may not come in
+    wrong: Option<str>
 }
 
-/// Works out what the body is built from, in place of what stands there now.
-priv fn Remake.build(mut m: Remake, now: BodyEntry, recent: RecentSolids) {
+/// Checks the body and works out what it is built from, in place of what stands there now.
+priv fn Remake.build(mut m: Remake, w: Physics) {
+    if m.body.validate() is .Err(why) { m.wrong = .Some(why.clone()); return }
+    if w.check_place(m.body, m.translation, m.rotation) is .Err(why) { m.wrong = .Some(why.clone()); return }
+    if m.at == NO_PLACE { return }
     m.body.canonicalize()
-    let (built, change) = now.remade(m.body, m.translation, m.rotation, recent, mut m.fresh)
+    let (built, change) = w.entries[m.at].view().remade(m.body, m.translation, m.rotation, w.recent_solids, mut m.fresh)
     m.built = move built
     m.change = move change
 }
@@ -234,16 +241,12 @@ priv fn Physics.is_jointed(w: Physics, id: str) -> bool {
     false
 }
 
-/// Whether all of these may take the places of the bodies that are there. Gives a mark for each body
-/// that makes room.
-priv fn Physics.check_remains(w: Physics, all: [Remains]) -> Result<Vec<bool>, str> {
-    for i in 0u64..all.len() {
-        if all[i].body is .Some(b) { b.validate()? }
-    }
+/// Whether all of these, `bodies` of them with a body, may take the places of the bodies that are
+/// there. Gives a mark for each body that makes room.
+priv fn Physics.check_remains(w: Physics, all: [Remains], bodies: u64) -> Result<Vec<bool>, str> {
     let gone = w.no_marks()
     let names = pe_codec.SortedMap.new<bool>()
-    let count = w.entries.len()
-    let ccd = false
+    let count = w.entries.len() + bodies
     for i in 0u64..all.len() {
         let id = all[i].entity
         if !valid_id(id) || names.contains(id) { return .Err("\"${id}\" is no body of its own") }
@@ -253,55 +256,58 @@ priv fn Physics.check_remains(w: Physics, all: [Remains]) -> Result<Vec<bool>, s
             gone[at] = true
             count -= 1u64
         }
-        if all[i].body is .Some(b) {
-            w.check_place(b, all[i].translation, all[i].rotation)?
-            count += 1u64
-            if b.ccd { ccd = true }
-        }
     }
     let limit = w.max_bodies()
     if count > limit { return .Err("Expected at most ${limit} bodies, not ${count}") }
-    let _ = ccd
     .Ok(move gone)
 }
 
 /// All of them or, with an error, none.
 priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<(), str> {
-    let gone = w.check_remains(all.view_of())?
+    // A wall of many solids is much to look through, and no body needs anything of another. Nothing of
+    // the world changes until all of them are known to be good.
+    let made = Vec.new<Remake>()
+    for i in 0u64..all.len() {
+        let next: Option<Body> = all[i].body.take()
+        let .Some(body) = move next else { continue }
+        let (known, at) = w.find_body(all[i].entity)
+        made.push(Remake {
+            of: i, at: if known { at } else { NO_PLACE }
+            body: move body, translation: all[i].translation, rotation: all[i].rotation
+            built: std.Cow.new(Built.None), change: .None, fresh: Vec.new<FreshSolid>(), wrong: .None
+        })
+    }
+    let count = made.len()
+    pe_codec.PreparePool.par_chunks_mut<Remake>(mut made.slice_mut(0u64, count), 1u64, |_: u64, mut some: [Remake]| {
+        for m in mut some { m.build(w) }
+    })
+    for i in 0u64..count {
+        if made[i].wrong is .Some(why) { return .Err(why.clone()) }
+    }
+    let gone = w.check_remains(all.view_of(), count)?
     if all.is_empty() { return .Ok(()) }
     w.let_go(gone.view_of())
     let layout = w.before_body_edits(gone.view_of())
     // Those that get no body leave first, so that there is room for the others
+    let bodies = Vec.filled<bool>(all.len(), false)
+    for i in 0u64..count { bodies[made[i].of] = true }
     let leaves = w.no_marks()
     let any = false
     for i in 0u64..all.len() {
         let (known, at) = w.find_body(all[i].entity)
-        if known && all[i].body is .None {
+        if known && !bodies[i] {
             leaves[at] = true
             any = true
         }
     }
     if any { w.leave(leaves.view_of()) }
 
-    // A wall of many solids is much to look through, and no body needs anything of another.
-    let made = Vec.new<Remake>()
-    for r in mut all {
-        let (known, at) = w.find_body(r.entity)
-        if !known { continue }
-        if r.body.take() is .Some(body) {
-            made.push(Remake {
-                at, body: move body, translation: r.translation, rotation: r.rotation
-                built: w.entries[at].view().built.clone(), change: .None, fresh: Vec.new<FreshSolid>()
-            })
-        }
-    }
-    let count = made.len()
-    pe_codec.PreparePool.par_chunks_mut<Remake>(mut made.slice_mut(0u64, count), 1u64, |_: u64, mut some: [Remake]| {
-        for m in mut some { m.build(w.entries[m.at].view(), w.recent_solids) }
-    })
     // All of them have their places before one that is new here moves the others up.
+    let news = Vec.new<Remake>()
     for m in move made {
-        let Remake { at, body, translation, rotation, built, change, fresh } = move m
+        if m.at == NO_PLACE { news.push(move m); continue }
+        let Remake { of, at, body, translation, rotation, built, change, fresh, wrong: _ } = move m
+        if any { at = w.find_body(all[of].entity).1 }
         if body.ccd { w.holds_ccd = true }
         w.recent_solids.keep(move fresh)
         let entity = w.entries[at].view().id.clone()
@@ -311,19 +317,18 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         w.entries[at] = std.Cow.new(move entry)
         w.remember_change(entity, move change)
     }
-    if count > 0u64 { w.forget_places() }
-    for r in move all {
-        let Remains { entity, body, translation, rotation } = move r
-        if move body is .Some(next) {
-            w.insert(entity, next, translation, rotation)?
-            let (_, at) = w.find_body(entity)
-            let own = w.entries[at].edit()
-            own[0u64].owner = .Some(entity.clone())
-        } else if w.find_body(entity).0 {
-            // One of those above
-            continue
-        }
+    if count > news.len() { w.forget_places() }
+    for m in move news {
+        let Remake { of, at: _, body, translation, rotation, built: _, change: _, fresh: _, wrong: _ } = move m
+        let entity = all[of].entity.clone()
+        w.insert(entity, body, translation, rotation)?
+        let (_, at) = w.find_body(entity)
+        let own = w.entries[at].edit()
+        own[0u64].owner = .Some(entity.clone())
         w.remember_change(entity, .None)
+    }
+    for i in 0u64..all.len() {
+        if !bodies[i] { w.remember_change(all[i].entity, .None) }
     }
     // Removing and reinserting the fractured bodies invalidated the lookup hints.
     // The rest of the tick still has to visit the actors (`physics/pieces.rs`, `4afe466c7`).
@@ -381,6 +386,26 @@ priv fn Physics.no_marks(w: Physics) -> Vec<bool> {
     marks
 }
 
+/// Tells most names of bodies that stay from those of a few that go without looking them up. One
+/// step asks it for every contact, support and hit of a whole battle.
+@derive(Copy)
+priv struct GoneNames { bits: [u64; 4] }
+
+priv fn Physics.gone_names(w: Physics, gone: [bool]) -> GoneNames {
+    let bits = [0u64; 4]
+    for i in 0u64..gone.len() {
+        if !gone[i] { continue }
+        let h = pe.hash_text(w.entries[i].view().id)
+        bits[h >> 6u64 & 3u64] = bits[h >> 6u64 & 3u64] | 1u64 << (h & 63u64)
+    }
+    GoneNames { bits }
+}
+
+priv fn Physics.is_gone(w: Physics, gone: [bool], names: GoneNames, id: str) -> bool {
+    let h = pe.hash_text(id)
+    names.bits[h >> 6u64 & 3u64] >> (h & 63u64) & 1u64 != 0u64 && w.is_marked(gone, id)
+}
+
 priv fn Physics.is_marked(w: Physics, marks: [bool], id: str) -> bool {
     let (known, at) = w.find_body(id)
     known && marks[at]
@@ -430,10 +455,11 @@ fn Physics.resized(mut w: Physics, at: u64) {
 /// Leaves `events` and `contact_impulses` untouched without allocation when no entry references a gone body
 /// (`crates/world/src/physics/rest.rs::retain`).
 priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
+    let names = w.gone_names(gone)
     let drop_ev = false
     let count = if resize { 0u64 } else { w.events.len() }
     for i in 0u64..count {
-        if w.is_marked(gone, w.events[i].a) || w.is_marked(gone, w.events[i].b) {
+        if w.is_gone(gone, names, w.events[i].a) || w.is_gone(gone, names, w.events[i].b) {
             drop_ev = true
             break
         }
@@ -441,7 +467,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     if drop_ev {
         let kept = 0u64
         for i in 0u64..w.events.len() {
-            if !w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b) {
+            if !w.is_gone(gone, names, w.events[i].a) && !w.is_gone(gone, names, w.events[i].b) {
                 if kept != i {
                     w.events.swap(kept, i)
                     if w.has_sleep_groups {
@@ -461,7 +487,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     }
     let drop_imp = false
     for i in 0u64..w.contact_impulses.len() {
-        if w.is_marked(gone, w.contact_impulses[i].view().a) || w.is_marked(gone, w.contact_impulses[i].view().b) {
+        if w.is_gone(gone, names, w.contact_impulses[i].view().a) || w.is_gone(gone, names, w.contact_impulses[i].view().b) {
             drop_imp = true
             break
         }
@@ -469,7 +495,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     if drop_imp {
         let kept = 0u64
         for i in 0u64..w.contact_impulses.len() {
-            if !w.is_marked(gone, w.contact_impulses[i].view().a) && !w.is_marked(gone, w.contact_impulses[i].view().b) {
+            if !w.is_gone(gone, names, w.contact_impulses[i].view().a) && !w.is_gone(gone, names, w.contact_impulses[i].view().b) {
                 if kept != i {
                     w.contact_impulses.swap(kept, i)
                     if w.has_sleep_groups {
@@ -491,21 +517,21 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
     for i in 0u64..gone.len() {
         if gone[i] { continue }
         let stood = false
-        if w.entries[i].view().pose.support is .Some(id) { stood = w.is_marked(gone, id) }
+        if w.entries[i].view().pose.support is .Some(id) { stood = w.is_gone(gone, names, id) }
         if stood {
             let own = w.entries[i].edit()
             own[0u64].pose.support = .None
             own[0u64].pose.grounded = false
         }
         let rode = false
-        if !resize && w.entries[i].view().pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
+        if !resize && w.entries[i].view().pose.frame is .Some(id) { rode = w.is_gone(gone, names, id) }
         if rode {
             let own = w.entries[i].edit()
             own[0u64].pose.frame = .None
         }
         let released = stood || rode
         let next: Option<Movement> = .None
-        if w.entries[i].view().pose.movement is .Some(m) { next = w.movement_without(gone, m) }
+        if w.entries[i].view().pose.movement is .Some(m) { next = w.movement_without(gone, names, m) }
         if next is .Some(_) {
             released = true
             let own = w.entries[i].edit()
@@ -513,7 +539,7 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
         }
         for wi in 0u64..w.entries[i].view().pose.wheels.len() {
             let clear_w = false
-            if w.entries[i].view().pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
+            if w.entries[i].view().pose.wheels[wi].hit is .Some(h) { clear_w = w.is_gone(gone, names, h.id) }
             if clear_w {
                 released = true
                 let own = w.entries[i].edit()
@@ -528,17 +554,19 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
 }
 
 /// The report of a walk without the marked bodies. None if it names none of them.
-priv fn Physics.movement_without(w: Physics, gone: [bool], m: Movement) -> Option<Movement> {
+priv fn Physics.movement_without(w: Physics, gone: [bool], names: GoneNames, m: Movement) -> Option<Movement> {
     let stood = false
-    if m.support is .Some(id) { stood = w.is_marked(gone, id) }
+    if m.support is .Some(id) { stood = w.is_gone(gone, names, id) }
     let changed = stood
-    let stay = Vec.with_capacity<bool>(m.hits.len())
     for i in 0u64..m.hits.len() {
-        let stays = !w.is_marked(gone, m.hits[i].id)
-        if !stays { changed = true }
-        stay.push(stays)
+        if changed { break }
+        changed = w.is_gone(gone, names, m.hits[i].id)
     }
     if !changed { return .None }
+    let stay = Vec.with_capacity<bool>(m.hits.len())
+    for i in 0u64..m.hits.len() {
+        stay.push(!w.is_gone(gone, names, m.hits[i].id))
+    }
     let out = m.clone_movement()
     keep_marked(mut out.hits, stay.view_of())
     if stood {
