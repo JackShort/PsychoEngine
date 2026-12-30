@@ -5,7 +5,7 @@
 ///
 /// 1:1 port of `origin/main:crates/render/src/path_tracer/scene.rs`.
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
-namespace pe_render
+namespace pe_path_tracer
 
 /// Words of a triangle that come back to the CPU (`3 * vec3f + packed flat props`).
 pub const PT_POINT_WORDS: u64 = 10u64
@@ -39,11 +39,11 @@ pub struct PathPropGpu {
 
 pub fn PathPropGpu.from_mat4(model: pe_math.Mat4, info: [f32; 4]) -> PathPropGpu {
     PathPropGpu {
-        col0: f32x4(model.x_axis.x, model.x_axis.y, model.x_axis.z, model.x_axis.w)
-        col1: f32x4(model.y_axis.x, model.y_axis.y, model.y_axis.z, model.y_axis.w)
-        col2: f32x4(model.z_axis.x, model.z_axis.y, model.z_axis.z, model.z_axis.w)
-        col3: f32x4(model.w_axis.x, model.w_axis.y, model.w_axis.z, model.w_axis.w)
-        info: f32x4(info[0u64], info[1u64], info[2u64], info[3u64])
+        col0: pe_render.f32x4(model.x_axis.x, model.x_axis.y, model.x_axis.z, model.x_axis.w)
+        col1: pe_render.f32x4(model.y_axis.x, model.y_axis.y, model.y_axis.z, model.y_axis.w)
+        col2: pe_render.f32x4(model.z_axis.x, model.z_axis.y, model.z_axis.z, model.z_axis.w)
+        col3: pe_render.f32x4(model.w_axis.x, model.w_axis.y, model.w_axis.z, model.w_axis.w)
+        info: pe_render.f32x4(info[0u64], info[1u64], info[2u64], info[3u64])
     }
 }
 
@@ -53,7 +53,7 @@ pub fn PathPropGpu.identity() -> PathPropGpu {
 
 @inline
 pub fn pt_node_zero() -> PathNodeGpu {
-    PathNodeGpu { a: f32x4_zero(), b: f32x4_zero(), c: f32x4_zero(), d: f32x4_zero() }
+    PathNodeGpu { a: pe_render.f32x4_zero(), b: pe_render.f32x4_zero(), c: pe_render.f32x4_zero(), d: pe_render.f32x4_zero() }
 }
 
 @inline
@@ -106,8 +106,8 @@ pub fn pt_node_count2(n: PathNodeGpu) -> u32 {
 
 @inline
 pub fn pt_node_set_child(mut n: PathNodeGpu, right: bool, lo: pe_math.Vec3, hi: pe_math.Vec3, first: u32, count: u32) {
-    let va = f32x4(lo.x, lo.y, lo.z, std.f32.from_bits(first))
-    let vb = f32x4(hi.x, hi.y, hi.z, std.f32.from_bits(count))
+    let va = pe_render.f32x4(lo.x, lo.y, lo.z, std.f32.from_bits(first))
+    let vb = pe_render.f32x4(hi.x, hi.y, hi.z, std.f32.from_bits(count))
     if right {
         n.c = va
         n.d = vb
@@ -119,15 +119,15 @@ pub fn pt_node_set_child(mut n: PathNodeGpu, right: bool, lo: pe_math.Vec3, hi: 
 
 @inline
 pub fn pt_tri_zero() -> PathTriangleGpu {
-    PathTriangleGpu { a: f32x4_zero(), b: f32x4_zero(), c: f32x4_zero() }
+    PathTriangleGpu { a: pe_render.f32x4_zero(), b: pe_render.f32x4_zero(), c: pe_render.f32x4_zero() }
 }
 
 @inline
 pub fn pt_tri_new(a: pe_math.Vec3, id: u32, e1: pe_math.Vec3, flags: u32, e2: pe_math.Vec3, pane: f32) -> PathTriangleGpu {
     PathTriangleGpu {
-        a: f32x4(a.x, a.y, a.z, std.f32.from_bits(id))
-        b: f32x4(e1.x, e1.y, e1.z, std.f32.from_bits(flags))
-        c: f32x4(e2.x, e2.y, e2.z, pane)
+        a: pe_render.f32x4(a.x, a.y, a.z, std.f32.from_bits(id))
+        b: pe_render.f32x4(e1.x, e1.y, e1.z, std.f32.from_bits(flags))
+        c: pe_render.f32x4(e2.x, e2.y, e2.z, pane)
     }
 }
 
@@ -233,7 +233,7 @@ pub struct PathEye {
 /// Emits `(first, count, page)` where `page == 0` for plain prototype and foundation indices and `base / 3 + 1` for packed pages.
 pub fn path_scene_cut_records(
     start: u32,
-    nodes: [CutRecord],
+    nodes: [pe_render.CutRecord],
     offsets: [[u32; 2]],
     apex: [[u32; 3]],
     matrix: pe_math.Mat4,
@@ -319,7 +319,7 @@ pub fn path_scene_cut_records(
 
 /// Convenience wrapper matching `scene.rs::cut` directly on a `Cuts` table.
 pub fn path_scene_cut(
-    cuts: Cuts,
+    cuts: pe_render.Cuts,
     groups: [art.ClusterGroup],
     element: u64,
     matrix: pe_math.Mat4,
@@ -351,7 +351,7 @@ pub struct PathPrototype {
 pub fn path_scene_scenery(
     ranges: [art.Cluster],
     prototypes: [PathPrototype],
-    prototype_cuts: Option<Cuts>,
+    prototype_cuts: Option<pe_render.Cuts>,
     prototype_hierarchy: [art.ClusterGroup],
     eye: PathEye,
     mut props: Vec<PathPropGpu>,
@@ -1187,11 +1187,11 @@ pub fn path_lobe_table() -> Vec<[f32; 2]> {
 /// Packs the 256-entry `[f32; 2]` lobe table into the `128 × vec4f` uniform array of `PathRun.energy`.
 @deterministic
 pub fn path_lobe_table_vec4(table: [[f32; 2]]) -> [simd<f32, 4>; 128] {
-    let out: [simd<f32, 4>; 128] = [f32x4_zero(); 128]
+    let out: [simd<f32, 4>; 128] = [pe_render.f32x4_zero(); 128]
     for i in 0u64..128u64 {
         let a = if i * 2u64 < table.len() { table[i * 2u64] } else { [0.0f32, 0.0f32] }
         let b = if i * 2u64 + 1u64 < table.len() { table[i * 2u64 + 1u64] } else { [0.0f32, 0.0f32] }
-        out[i] = f32x4(a[0u64], a[1u64], b[0u64], b[1u64])
+        out[i] = pe_render.f32x4(a[0u64], a[1u64], b[0u64], b[1u64])
     }
     out
 }

@@ -158,7 +158,7 @@ priv fn gpu_pt_repose_if_animated(
         let .Ok(bytes) = asset_bytes(project_root, a) else { continue }
         let _ = lib.add(nm, bytes.view_of(), mut tex) catch { _ => false }
     }
-    pe_render.gpu_pt_pose_picture_models(mut picture, proj, lib, seconds)
+    pe_path_tracer.gpu_pt_pose_picture_models(mut picture, proj, lib, seconds)
 }
 
 fn gpu_pt_is_cancelled(cancel_path: Option<str>) -> bool needs { std.sys.Fs } {
@@ -199,11 +199,11 @@ pub struct GpuInteractivePathSession {
     pub ctx: u64
     pub keeper: pe_render.Keeper
     pub painter: pe_render.Painter
-    pub kernels: pe_render.GpuPathTraceKernels
-    pub scene: pe_render.GpuPathScene
-    pub session: pe_render.GpuPathTraceSession
-    pub pt: pe_render.GpuPathTracer
-    pub req: pe_render.PathTraceRequest
+    pub kernels: pe_path_tracer.GpuPathTraceKernels
+    pub scene: pe_path_tracer.GpuPathScene
+    pub session: pe_path_tracer.GpuPathTraceSession
+    pub pt: pe_path_tracer.GpuPathTracer
+    pub req: pe_path_tracer.PathTraceRequest
     pub width: u32
     pub height: u32
     pub samples: u32
@@ -220,7 +220,7 @@ pub fn GpuInteractivePathSession.start(
     proj: world.Project,
     limits_in: pe_render.PoolLimits,
     move air_in: pe_render.FirstAir,
-    move req_in: pe_render.PathTraceRequest,
+    move req_in: pe_path_tracer.PathTraceRequest,
 ) -> Result<GpuInteractivePathSession, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
         return .Err("hardware GPU (Metal/Vulkan/DX12) is required for GPU path.start")
@@ -234,15 +234,15 @@ pub fn GpuInteractivePathSession.start(
     let needed_mem = block_bytes * (req.blocks() + 10u64) + 128u64 * 1024u64 * 1024u64
     let limits = gpu_pt_pool_limits(limits_in, needed_mem)
     let keeper = pe_render.Keeper.within(width, height, limits)
-    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
     let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in, .None)?
-    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), .None, [], picture.models, false)?
-    let cap = pe_render.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, [])?
+    let kernels = pe_path_tracer.GpuPathTraceKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), .None, [], picture.models, false)?
+    let cap = pe_path_tracer.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, [])?
     let r_cap = send_and_wait(ctx, mut keeper)?
-    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
-    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
-    let session = pe_render.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .None)?
-    let pt = pe_render.GpuPathTracer.default_interactive()
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+    let session = pe_path_tracer.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .None)?
+    let pt = pe_path_tracer.GpuPathTracer.default_interactive()
     let scene_epoch = std.num.max(gpu_scene.total_tris.to_u64(), 1u64)
     let _ = pt.apply_camera_lens(mut painter.last, picture.lens, scene_epoch)
     let wanted = std.num.max(req.core.samples, 1u32)
@@ -316,7 +316,7 @@ pub fn gpu_path_trace_scene(
     materials: Option<world.MaterialLibrary>,
     limits_in: pe_render.PoolLimits,
     move air_in: pe_render.FirstAir,
-    req_in: pe_render.PathTraceRequest,
+    req_in: pe_path_tracer.PathTraceRequest,
     extra_passes: [str],
     cancel_path: Option<str>,
 ) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
@@ -336,7 +336,7 @@ pub fn gpu_path_trace_scene_persistent(
     materials: Option<world.MaterialLibrary>,
     limits_in: pe_render.PoolLimits,
     move air_in: pe_render.FirstAir,
-    req_in: pe_render.PathTraceRequest,
+    req_in: pe_path_tracer.PathTraceRequest,
     extra_passes: [str],
     cancel_path: Option<str>,
 ) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
@@ -380,7 +380,7 @@ priv fn gpu_path_trace_view(
     materials: Option<world.MaterialLibrary>,
     limits_in: pe_render.PoolLimits,
     move air_in: pe_render.FirstAir,
-    req_in: pe_render.PathTraceRequest,
+    req_in: pe_path_tracer.PathTraceRequest,
     extra_passes: [str],
     cancel_path: Option<str>,
     stream_root: Option<str>,
@@ -409,13 +409,13 @@ priv fn gpu_path_trace_view(
         let ep = requested[pi]
         let known = false
         for j in 0u64..merged_passes.len() { if merged_passes[j] == ep { known = true; break } }
-        if !known && (ep == "color" || ep == "direct" || ep == "indirect" || ep == "emission" || !(pe_render.path_view_code(ep) is .None)) {
+        if !known && (ep == "color" || ep == "direct" || ep == "indirect" || ep == "emission" || !(pe_path_tracer.path_view_code(ep) is .None)) {
             merged_passes.push(ep.clone())
         }
     }
     let merged_pts = Vec.with_capacity<[f32; 2]>(req_in.points.len())
     for j in 0u64..req_in.points.len() { merged_pts.push(req_in.points[j]) }
-    let req = pe_render.PathTraceRequest {
+    let req = pe_path_tracer.PathTraceRequest {
         core: req_in.core
         has_clamp: req_in.has_clamp
         points: move merged_pts
@@ -423,7 +423,7 @@ priv fn gpu_path_trace_view(
     }
     req.core.keep_parts = req.parts()
 
-    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
 
     let block_bytes = width.to_u64() * height.to_u64() * 16u64
     let needed_mem = block_bytes * (req.blocks() + 8u64) + 128u64 * 1024u64 * 1024u64
@@ -502,7 +502,7 @@ priv fn gpu_path_trace_view(
     }
 
     // 2. Compile REAL linked WGSL path tracer shaders (`path_capture`, `path_trace`, `path_show`, `path_clean`)
-    let volumes = pe_render.PathVolumes.new()
+    let volumes = pe_path_tracer.PathVolumes.new()
     if fluids is .Some(sim) {
         gather_gpu_fluids(backend, mut lead, painter, mut keeper, picture, sim, mut volumes, mut solver)?
     }
@@ -511,7 +511,7 @@ priv fn gpu_path_trace_view(
     for surface in surfaces { plugin_tris += surface.count }
     let unshown_plugins = Vec.new<str>()
     if fluids is .Some(_) && volumes.shown.is_empty() { unshown_plugins.push("fluids") }
-    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, volumes.code.view_of(), picture.models, !surfaces.is_empty())?
+    let kernels = pe_path_tracer.GpuPathTraceKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), materials, volumes.code.view_of(), picture.models, !surfaces.is_empty())?
 
     if gpu_pt_is_cancelled(cancel_path) {
         return .Err("path-traced picture cancelled")
@@ -519,21 +519,21 @@ priv fn gpu_path_trace_view(
 
     // 3. Execute REAL GPU `capture_models` + `capture_props` -> read back world corners -> build SAH BVH + solid/pane marks
     let capture_start = std.perf.now_ns()
-    let cap = pe_render.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, surfaces.view_of())?
+    let cap = pe_path_tracer.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, surfaces.view_of())?
     let r_cap = send_and_wait(ctx, mut keeper)?
     total_val_errs += r_cap.validation_errors
     total_dispatches += r_cap.compute_dispatches
-    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
     let captured = std.perf.now_ns()
-    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
     let capture_ms = (captured - capture_start).to_f64() / 1_000_000.0f64
     let hierarchy_ms = (std.perf.now_ns() - captured).to_f64() / 1_000_000.0f64
 
     // 4. Create `GpuPathTraceSession` buffers & bind groups
-    let session = pe_render.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .Some(volumes))?
+    let session = pe_path_tracer.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .Some(volumes))?
 
     // 5. Progressive tiled GPU `path_trace.wgsl` dispatch loop with wall-clock `timeLimit`, GPU `path_noise`, & instant cancel checks
-    let pace = pe_render.PathPace.new([width, height])
+    let pace = pe_path_tracer.PathPace.new([width, height])
     let strips = pace.cost.len()
     let groups_x_total = (width + 7u32) / 8u32
     let wanted = req.core.samples
@@ -554,7 +554,7 @@ priv fn gpu_path_trace_view(
             if gpu_pt_is_cancelled(cancel_path) {
                 return .Err("path-traced picture cancelled")
             }
-            let (take, est) = pace.next(strip, pe_render.PT_JOB_MS)
+            let (take, est) = pace.next(strip, pe_path_tracer.PT_JOB_MS)
             let count = if wanted >= 2048u32 && samples == 0u32 { 1u64 } else { std.num.max(take, 1u64) }
             let row_start = (strip * pace.rows.to_u64()).to_u32()
             let row_end = std.num.min(((strip + count) * pace.rows.to_u64()).to_u32(), height)
@@ -606,9 +606,9 @@ priv fn gpu_path_trace_view(
                 let r_n = send_and_wait(ctx, mut keeper)?
                 total_val_errs += r_n.validation_errors
                 total_dispatches += r_n.compute_dispatches
-                let nraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_NOISE_READBACK, session.noise_bytes)?
-                let blocks = pe_render.gpu_pt_bytes_to_vec4f(nraw.view_of())
-                let nv = pe_render.compute_path_noise(blocks.view_of())
+                let nraw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_NOISE_READBACK, session.noise_bytes)?
+                let blocks = pe_path_tracer.gpu_pt_bytes_to_vec4f(nraw.view_of())
+                let nv = pe_path_tracer.compute_path_noise(blocks.view_of())
                 measured_noise = .Some(nv)
                 last_measured = samples
                 if nv <= target {
@@ -627,17 +627,17 @@ priv fn gpu_path_trace_view(
         let r_n2 = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_n2.validation_errors
         total_dispatches += r_n2.compute_dispatches
-        let nraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_NOISE_READBACK, session.noise_bytes)?
-        let blocks = pe_render.gpu_pt_bytes_to_vec4f(nraw.view_of())
-        measured_noise = .Some(pe_render.compute_path_noise(blocks.view_of()))
+        let nraw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_NOISE_READBACK, session.noise_bytes)?
+        let blocks = pe_path_tracer.gpu_pt_bytes_to_vec4f(nraw.view_of())
+        measured_noise = .Some(pe_path_tracer.compute_path_noise(blocks.view_of()))
     }
 
     // 6. Read back unfiltered `sums` block 0 (for `points` and `color` pass) + optional light parts
     session.encode_read_block(mut keeper, 0u64, false)?
     let r_b0 = send_and_wait(ctx, mut keeper)?
     total_val_errs += r_b0.validation_errors
-    let sums_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?
-    let sums = pe_render.gpu_pt_bytes_to_vec4f(sums_raw.view_of())
+    let sums_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?
+    let sums = pe_path_tracer.gpu_pt_bytes_to_vec4f(sums_raw.view_of())
 
     let direct = Vec.new<[f32; 4]>()
     let indirect = Vec.new<[f32; 4]>()
@@ -647,17 +647,17 @@ priv fn gpu_path_trace_view(
         session.encode_read_block(mut keeper, first_blk, false)?
         let r_bd = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_bd.validation_errors
-        direct = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+        direct = pe_path_tracer.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
 
         session.encode_read_block(mut keeper, first_blk + 1u64, false)?
         let r_bi = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_bi.validation_errors
-        indirect = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+        indirect = pe_path_tracer.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
 
         session.encode_read_block(mut keeper, first_blk + 2u64, false)?
         let r_be = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_be.validation_errors
-        emission = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+        emission = pe_path_tracer.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
     }
 
     // 7. Run REAL GPU denoiser:
@@ -669,10 +669,10 @@ priv fn gpu_path_trace_view(
     //      `req.core.temporal_denoise == false && req.core.denoise == true && samples >= 2`.
     let denoised = false
     let denoise_ms = 0.0
-    let svgf_pt: Option<pe_render.GpuPathTracer> = .None
+    let svgf_pt: Option<pe_path_tracer.GpuPathTracer> = .None
     if req.core.temporal_denoise && samples >= 1u32 {
         let t_dn0 = std.perf.now_ns()
-        let pt = pe_render.GpuPathTracer.default_interactive()
+        let pt = pe_path_tracer.GpuPathTracer.default_interactive()
         let aov_base: u32 = if req.core.denoise { 3u32 } else { 1u32 }
         let scene_epoch = (gpu_scene.total_tris.to_u64() << 32u64) | gpu_scene.node_count.to_u64()
         let can_resume = svgf_hist.width == width
@@ -707,7 +707,7 @@ priv fn gpu_path_trace_view(
         if pt.encode_readback_history(mut keeper) is .Ok(hb_len) {
             let r_hb = send_and_wait(ctx, mut keeper)?
             total_val_errs += r_hb.validation_errors
-            if gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SVGF_HIST_READBACK, hb_len) is .Ok(hraw) {
+            if gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SVGF_HIST_READBACK, hb_len) is .Ok(hraw) {
                 svgf_hist.width = width
                 svgf_hist.height = height
                 svgf_hist.scene_epoch = scene_epoch
@@ -749,7 +749,7 @@ priv fn gpu_path_trace_view(
             session.encode_read_block(mut keeper, 0u64, true)?
             let clean = send_and_wait(ctx, mut keeper)?
             total_val_errs += clean.validation_errors
-            let filtered = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?
+            let filtered = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SUMS_READBACK, session.block_bytes)?
             gpu_views.push(("color", move filtered))
             break
         }
@@ -758,17 +758,17 @@ priv fn gpu_path_trace_view(
         let pname = requested[pi]
         let known = for item in gpu_views { if item.0 == pname { break true } } else { false }
         if known { continue }
-        if pe_render.path_view_code(pname) is .Some(vcode) {
+        if pe_path_tracer.path_view_code(pname) is .Some(vcode) {
             session.encode_view_pass(mut keeper, kernels, vcode)?
             let r_vp = send_and_wait(ctx, mut keeper)?
             total_val_errs += r_vp.validation_errors
             total_dispatches += r_vp.compute_dispatches
-            let vraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_PASS_READBACK, session.block_bytes)?
+            let vraw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_PASS_READBACK, session.block_bytes)?
             gpu_views.push((pname.clone(), move vraw))
         }
     }
 
-    if std.mem.replace(mut svgf_pt, Option<pe_render.GpuPathTracer>.None) is .Some(pt) {
+    if std.mem.replace(mut svgf_pt, Option<pe_path_tracer.GpuPathTracer>.None) is .Some(pt) {
         pt.release(mut keeper)
     }
     lead.end_picture(ctx, move keeper, move solver)?
@@ -806,7 +806,7 @@ pub fn gpu_path_trace_scene_with_retry(
     materials: Option<world.MaterialLibrary>,
     limits_in: pe_render.PoolLimits,
     move air_in: pe_render.FirstAir,
-    req_in: pe_render.PathTraceRequest,
+    req_in: pe_path_tracer.PathTraceRequest,
     extra_passes: [str],
     cancel_path: Option<str>,
     stream_root: Option<str>,
@@ -868,8 +868,8 @@ pub struct GpuBakeHostSession {
     pub project_root: str
     pub ctx: u64
     pub keeper: pe_render.Keeper
-    pub kernels: pe_render.GpuPathBakeKernels
-    pub bake: pe_render.GpuPathBakeSession
+    pub kernels: pe_path_tracer.GpuPathBakeKernels
+    pub bake: pe_path_tracer.GpuPathBakeSession
     /// The leaf of each triangle of the baker that texels lie on, by its number there
     pub leaves: Vec<u32>
     pub sample_ids_buf: pe_gpu_abi.Buffer
@@ -882,7 +882,7 @@ pub struct GpuBakeHostSession {
 priv fn gpu_pt_alloc_sample_ids_buf(mut keeper: pe_render.Keeper, count: u32) -> Result<pe_gpu_abi.Buffer, str> {
     let words = Vec.with_capacity<u32>(count.to_u64())
     for i in 0u32..count { words.push(i) }
-    let bytes = pe_render.gpu_pt_u32_to_bytes(words.view_of())
+    let bytes = pe_path_tracer.gpu_pt_u32_to_bytes(words.view_of())
     let buf = keeper.filled(.Rest, "pt sample ids", gpu.BUF_COPY_SRC, bytes.view_of()) catch {
         _ => return .Err("failed allocating GPU sample-id table")
     }
@@ -903,12 +903,12 @@ priv fn part_shows(v: world.VisualSpec, wanted: u32, above: bool, mut count: u32
 
 /// The leaf for each triangle of the baker, by its number there. Both have the triangles of a piece in the
 /// order of its mesh. Nobody sees the light of a hidden part, so that one gets the first leaf.
-priv fn bake_leaves(p: world.Project, asked: pe_light_baker.GpuBakeScenePacket, stands: [pe_render.PathStand], leaf_of: [u32], lacks: Vec<str>) -> Result<Vec<u32>, str> {
+priv fn bake_leaves(p: world.Project, asked: pe_light_baker.GpuBakeScenePacket, stands: [pe_path_tracer.PathStand], leaf_of: [u32], lacks: Vec<str>) -> Result<Vec<u32>, str> {
     let known = pe_codec.SortedMap.new<u64>()
     for i in 0u64..stands.len() { let _ = known.insert("${stands[i].tag} ${stands[i].seat[0u64]} ${stands[i].seat[1u64]}", i) }
     let out = Vec.filled<u32>(asked.triangles.to_u64(), 0u32)
     let last: Option<(u32, u32)> = .None
-    let stand: Option<pe_render.PathStand> = .None
+    let stand: Option<pe_path_tracer.PathStand> = .None
     for f in asked.faces {
         let part = asked.parts[f.part.to_u64()]
         if last != .Some((f.part, f.seat[0u64])) {
@@ -952,7 +952,7 @@ pub fn gpu_bake_host_init(
     let tier = pe_render.QualityTier.of(world.film_tier(proj.named_tier(), .None)?)
     let (picture, base_limits, lacks) = opening_picture(project_root, proj, backend, tier, 64u32, 64u32, .None, library, .None, 1.0f32, 0.0f32, pe_render.PieceSamples {}, true)
     let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
-    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
 
     let ctx = backend.wgpu_ctx
     let limits = gpu_pt_pool_limits(base_limits, 256u64 * 1024u64 * 1024u64)
@@ -961,14 +961,14 @@ pub fn gpu_bake_host_init(
 
     let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air)?
     let no_plugins: [(str, str); 0] = []
-    let kernels = pe_render.GpuPathBakeKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), library, no_plugins, picture.models)?
+    let kernels = pe_path_tracer.GpuPathBakeKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), library, no_plugins, picture.models)?
 
-    let cap = pe_render.gpu_pt_encode_bake_capture(painter, mut keeper, kernels, picture, proj, graph)?
+    let cap = pe_path_tracer.gpu_pt_encode_bake_capture(painter, mut keeper, kernels, picture, proj, graph)?
     if send_and_wait(ctx, mut keeper)?.validation_errors > 0u32 { return .Err("the capture for baked light failed: ${last_words(ctx)}") }
-    let corners = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
-    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, corners.view_of(), kernels.params, true)?
+    let corners = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, corners.view_of(), kernels.params, true)?
     let leaves = bake_leaves(proj, asked, cap.stands.view_of(), gpu_scene.leaf_of.view_of(), lacks)?
-    let bake_sess = pe_render.GpuPathBakeSession.create(mut keeper, kernels, move gpu_scene, 8u64 * 1024u64 * 1024u64)?
+    let bake_sess = pe_path_tracer.GpuPathBakeSession.create(mut keeper, kernels, move gpu_scene, 8u64 * 1024u64 * 1024u64)?
     let sample_ids_buf = gpu_pt_alloc_sample_ids_buf(mut keeper, 65_536u32)?
     let _ = send_and_wait(ctx, mut keeper)?
 
@@ -1095,7 +1095,7 @@ pub fn gpu_bake_host_dispatch_chunk(
         run.places = std.simd.u32x4.from_array([host.bake.scene.flat_words, 0u32, 0u32, 0u32])
         run.limits = std.simd.f32x4.from_array([clamp_v, 0.0f32, 0.0f32, 0.0f32])
         run.world = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, reach])
-        host.keeper.dev.queue_write_buffer(host.bake.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(run).view_of()) catch {
+        host.keeper.dev.queue_write_buffer(host.bake.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(run).view_of()) catch {
             err => return .Err("bake run base upload: ${err}")
         }
 
@@ -1140,7 +1140,7 @@ pub fn gpu_bake_host_dispatch_chunk(
     host.bake.encode_readback(mut host.keeper, bytes)?
     let r_rb = send_and_wait(host.ctx, mut host.keeper)?
     val_errs += r_rb.validation_errors
-    let out_raw = gpu_pt_readback_bytes(host.ctx, pe_render.GPU_PT_BAKE_READBACK, bytes)?
+    let out_raw = gpu_pt_readback_bytes(host.ctx, pe_path_tracer.GPU_PT_BAKE_READBACK, bytes)?
     let gpu_ms = pe_math.f64_max((std.perf.now_ns() - t0).to_f64() / 1_000_000.0, 0.05)
 
     let final_bytes = if rep_k == 1u64 {
@@ -1213,7 +1213,7 @@ pub fn gpu_path_render_baked_scene(
         return .Err("invalid baked-view resolution ${width}x${height}")
     }
 
-    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
     let needed_mem = width.to_u64() * height.to_u64() * 64u64 + 192u64 * 1024u64 * 1024u64
     let limits = gpu_pt_pool_limits(limits_in, needed_mem)
     let keeper = pe_render.Keeper.within(width, height, limits)
@@ -1226,24 +1226,24 @@ pub fn gpu_path_render_baked_scene(
 
     let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in)?
     let no_plugins: [(str, str); 0] = []
-    let kernels = pe_render.GpuPathBakedKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, no_plugins, picture.models)?
+    let kernels = pe_path_tracer.GpuPathBakedKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), materials, no_plugins, picture.models)?
 
-    let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
+    let cap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
         painter, mut keeper, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, picture, proj, graph, false,
     )?
     let r_cap = send_and_wait(ctx, mut keeper)?
     total_val_errs += r_cap.validation_errors
     total_dispatches += r_cap.compute_dispatches
-    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
     let total_tris = cap.total_tris
-    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+    let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
 
-    let baked_bufs = pe_render.gpu_pt_upload_baked_buffers(
+    let baked_bufs = pe_path_tracer.gpu_pt_upload_baked_buffers(
         mut keeper, pts_raw.view_of(), total_tris, kept, uv_sidecar_bytes,
         proj.game.environment.reflection_probes.view_of(),
     )?
     let matched_tris = baked_bufs.matched_tris
-    let session = pe_render.GpuPathBakedSession.create(painter, mut keeper, kernels, gpu_scene, baked_bufs, width, height)?
+    let session = pe_path_tracer.GpuPathBakedSession.create(painter, mut keeper, kernels, gpu_scene, baked_bufs, width, height)?
     session.encode_render_and_finish(mut painter, mut keeper, kernels)?
     let r_disp = send_and_wait(ctx, mut keeper)?
     total_val_errs += r_disp.validation_errors
@@ -1345,28 +1345,28 @@ pub fn gpu_bake_compare_views(
         pic.lens.fov = cameras[0u64].fov
         pic.lens.reference_aspect = .None
         let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
-        let graph = pe_render.gpu_pt_compile_screen_graph(proj)
-        let ids = pe_render.gpu_pt_entity_ids(proj)
+        let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
+        let ids = pe_path_tracer.gpu_pt_entity_ids(proj)
         let lim = gpu_pt_pool_limits(base_lim, 256u64 * 1024u64 * 1024u64)
         let keeper = pe_render.Keeper.within(sw, sh, lim)
 
         pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
         let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, pic, move air)?
         let no_plugins: [(str, str); 0] = []
-        let t_kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins, pic.models)?
+        let t_kernels = pe_path_tracer.GpuPathTraceKernels.create(painter, mut keeper, pe_path_tracer.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins, pic.models)?
 
-        let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
+        let cap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
             painter, mut keeper, t_kernels.capture_models, t_kernels.movers.view_of(), t_kernels.capture_props, pic, proj, graph, false,
         )?
         let r_cap = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_cap.validation_errors
-        let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
-        let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), t_kernels.params, false)?
-        let pt_req = pe_render.PathTraceRequest.default()
+        let pts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+        let gpu_scene = pe_path_tracer.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), t_kernels.params, false)?
+        let pt_req = pe_path_tracer.PathTraceRequest.default()
         pt_req.core.samples = std.num.max(small_samples, 4u32)
         pt_req.core.bounces = bounces
         pt_req.core.denoise = true
-        let trace_sess = pe_render.GpuPathTraceSession.create(painter, mut keeper, t_kernels, gpu_scene, pt_req, sw, sh)?
+        let trace_sess = pe_path_tracer.GpuPathTraceSession.create(painter, mut keeper, t_kernels, gpu_scene, pt_req, sw, sh)?
         let cmp_sids = gpu_pt_alloc_sample_ids_buf(mut keeper, std.num.max(pt_req.core.samples, 64u32))?
         let gx_all = (sw + 7u32) / 8u32
         let gy_all = (sh + 7u32) / 8u32
@@ -1379,7 +1379,7 @@ pub fn gpu_bake_compare_views(
             if painter.next(mut keeper, pic, pe_render.Onset { cut: true, jitter: false }) is .Err(why) {
                 return .Err("compare small view ${vi} next failed: ${why}")
             }
-            let fb = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+            let fb = pe_path_tracer.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
             keeper.dev.queue_write_buffer(gpu_scene.frame_buf, 0u32, fb.bytes.view_of()) catch {
                 e => return .Err("compare frame write: ${e}")
             }
@@ -1390,7 +1390,7 @@ pub fn gpu_bake_compare_views(
             let tr_run = trace_sess.run_base
             tr_run.size = std.simd.u32x4.from_array([sw, sh, 0u32, sh & 0xffffu32])
             tr_run.places = std.simd.u32x4.from_array([trace_sess.flat_words, trace_sess.switches, trace_sess.first_sample, 0u32])
-            keeper.dev.queue_write_buffer(trace_sess.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(tr_run).view_of()) catch {
+            keeper.dev.queue_write_buffer(trace_sess.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(tr_run).view_of()) catch {
                 e => return .Err("compare trace run write: ${e}")
             }
             let ce = pe_gpu_abi.CommandEncoder.new()
@@ -1433,7 +1433,7 @@ pub fn gpu_bake_compare_views(
     lpic.lens.fov = best_cam.fov
     lpic.lens.reference_aspect = .None
     let lair = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
-    let lgraph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let lgraph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
     let llim = gpu_pt_pool_limits(lbase_lim, 256u64 * 1024u64 * 1024u64)
     let lkeeper = pe_render.Keeper.within(lw, lh, llim)
 
@@ -1441,20 +1441,20 @@ pub fn gpu_bake_compare_views(
     defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
     let lpainter = gpu_pt_open_and_prime_painter(ctx, mut lkeeper, lpic, move lair)?
     let no_plugins2: [(str, str); 0] = []
-    let lt_kernels = pe_render.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_render.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2, lpic.models)?
+    let lt_kernels = pe_path_tracer.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_path_tracer.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2, lpic.models)?
 
-    let lcap = pe_render.gpu_pt_encode_capture_with_pipelines(
+    let lcap = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
         lpainter, mut lkeeper, lt_kernels.capture_models, lt_kernels.movers.view_of(), lt_kernels.capture_props, lpic, proj, lgraph, false,
     )?
     let r_lcap = send_and_wait(ctx, mut lkeeper)?
     total_val_errs += r_lcap.validation_errors
-    let lpts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, lcap.points_bytes)?
-    let lgpu_scene = pe_render.gpu_pt_finish_capture(lpainter, mut lkeeper, lcap, lpts_raw.view_of(), lt_kernels.params, false)?
-    let lpt_req = pe_render.PathTraceRequest.default()
+    let lpts_raw = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, lcap.points_bytes)?
+    let lgpu_scene = pe_path_tracer.gpu_pt_finish_capture(lpainter, mut lkeeper, lcap, lpts_raw.view_of(), lt_kernels.params, false)?
+    let lpt_req = pe_path_tracer.PathTraceRequest.default()
     lpt_req.core.samples = std.num.max(large_samples, 8u32)
     lpt_req.core.bounces = bounces
     lpt_req.core.denoise = true
-    let ltrace_sess = pe_render.GpuPathTraceSession.create(lpainter, mut lkeeper, lt_kernels, lgpu_scene, lpt_req, lw, lh)?
+    let ltrace_sess = pe_path_tracer.GpuPathTraceSession.create(lpainter, mut lkeeper, lt_kernels, lgpu_scene, lpt_req, lw, lh)?
     let lcmp_sids = gpu_pt_alloc_sample_ids_buf(mut lkeeper, std.num.max(lpt_req.core.samples, 64u32))?
     let lgx_all = (lw + 7u32) / 8u32
     let lgy_all = (lh + 7u32) / 8u32
@@ -1462,7 +1462,7 @@ pub fn gpu_bake_compare_views(
     let ltr_run = ltrace_sess.run_base
     ltr_run.size = std.simd.u32x4.from_array([lw, lh, 0u32, lh & 0xffffu32])
     ltr_run.places = std.simd.u32x4.from_array([ltrace_sess.flat_words, ltrace_sess.switches, ltrace_sess.first_sample, 0u32])
-    lkeeper.dev.queue_write_buffer(ltrace_sess.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(ltr_run).view_of()) catch {
+    lkeeper.dev.queue_write_buffer(ltrace_sess.run_buf, 0u32, std.pod.to_bytes<pe_path_tracer.PathRunGpu>(ltr_run).view_of()) catch {
         e => return .Err("compare large trace run write: ${e}")
     }
     let ls_base = 0u32
@@ -1560,12 +1560,12 @@ test "w9_r2_gpu_temporal_svgf_interactive_2spp_metal" {
         let proj = move read.project
         let (pic, limits, _) = opening_picture(wdir, proj, backend, .Standard, w, h)
         let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
-        let req = pe_render.PathTraceRequest {
-            core: pe_render.PathTraceOptions {
+        let req = pe_path_tracer.PathTraceRequest {
+            core: pe_path_tracer.PathTraceOptions {
                 samples: 2u32, bounces: 4u32, seed: 11u32, denoise: false, temporal_denoise: true
-                ..pe_render.PathTraceOptions {}
+                ..pe_path_tracer.PathTraceOptions {}
             }
-            ..pe_render.PathTraceRequest {}
+            ..pe_path_tracer.PathTraceRequest {}
         }
         let .Ok(out) = gpu_path_trace_scene(mut backend, pic, proj, .None, limits, move air, req, ["filmColor"], .None) else {
             std.sys.Stdio.eprintln("w9_r2 SVGF 2-SPP host render failed")
@@ -1593,20 +1593,20 @@ test "w9_r2_gpu_temporal_svgf_interactive_2spp_metal" {
         let k = pe_render.Keeper.within(w, h, lim2)
         let air2 = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
         let .Ok(painter) = gpu_pt_open_and_prime_painter(ctx, mut k, pic, move air2) else { assert false; return }
-        let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+        let graph = pe_path_tracer.gpu_pt_compile_screen_graph(proj)
         let no_plugins: [(str, str); 0] = []
-        let .Ok(kernels) = pe_render.GpuPathTraceKernels.create(painter, mut k, pe_render.gpu_pt_clone_screen_graph(graph), .None, no_plugins, pic.models) else { assert false; return }
-        let .Ok(cap) = pe_render.gpu_pt_encode_capture_with_pipelines(
+        let .Ok(kernels) = pe_path_tracer.GpuPathTraceKernels.create(painter, mut k, pe_path_tracer.gpu_pt_clone_screen_graph(graph), .None, no_plugins, pic.models) else { assert false; return }
+        let .Ok(cap) = pe_path_tracer.gpu_pt_encode_capture_with_pipelines(
             painter, mut k, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, pic, proj, graph, false,
         ) else { assert false; return }
         let .Ok(r_cap) = send_and_wait(ctx, mut k) else { assert false; return }
         assert r_cap.validation_errors == 0u32
-        let .Ok(pts_raw) = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes) else { assert false; return }
-        let .Ok(gpu_scene) = pe_render.gpu_pt_finish_capture(painter, mut k, cap, pts_raw.view_of(), kernels.params, false) else { assert false; return }
-        let .Ok(sess) = pe_render.GpuPathTraceSession.create(painter, mut k, kernels, gpu_scene, req, w, h) else { assert false; return }
-        let pt = pe_render.GpuPathTracer.default_interactive()
-        let ids = pe_render.gpu_pt_entity_ids(proj)
-        let fb = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+        let .Ok(pts_raw) = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_CAPTURE_READBACK, cap.points_bytes) else { assert false; return }
+        let .Ok(gpu_scene) = pe_path_tracer.gpu_pt_finish_capture(painter, mut k, cap, pts_raw.view_of(), kernels.params, false) else { assert false; return }
+        let .Ok(sess) = pe_path_tracer.GpuPathTraceSession.create(painter, mut k, kernels, gpu_scene, req, w, h) else { assert false; return }
+        let pt = pe_path_tracer.GpuPathTracer.default_interactive()
+        let ids = pe_path_tracer.gpu_pt_entity_ids(proj)
+        let fb = pe_path_tracer.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
 
         let f0_var = 0.0f64
         let f5_var = 0.0f64
@@ -1619,8 +1619,8 @@ test "w9_r2_gpu_temporal_svgf_interactive_2spp_metal" {
                 let .Ok(nb) = pt.encode_readback_out(mut k) else { assert false; return }
                 let .Ok(rrb) = send_and_wait(ctx, mut k) else { assert false; return }
                 assert rrb.validation_errors == 0u32
-                let .Ok(raw) = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SVGF_OUT_READBACK, nb) else { assert false; return }
-                let pix = pe_render.gpu_pt_bytes_to_vec4f(raw.view_of())
+                let .Ok(raw) = gpu_pt_readback_bytes(ctx, pe_path_tracer.GPU_PT_SVGF_OUT_READBACK, nb) else { assert false; return }
+                let pix = pe_path_tracer.gpu_pt_bytes_to_vec4f(raw.view_of())
                 // Compute mean absolute neighbor luma delta across center crop (finite + converges!)
                 let acc = 0.0f64
                 let cnt = 0u64
@@ -1771,8 +1771,8 @@ test "w9_r2_gpu_nanite2_cached_sw_raster_bit_exact_and_foliage_voxels_metal" {
         let cfg_off: Vec<pe_render.SwMicroDispConfigGpu> = [pe_render.SwMicroDispConfigGpu.disabled()]
         k.dev.queue_write_buffer(vis.sw_cfg_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroDispConfigGpu>(cfg_off))?
         k.dev.queue_write_buffer(vis.instances_buf, 0u32, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(insts))?
-        k.dev.queue_write_buffer(vis.vertices_buf, 0u32, pe_render.gpu_pt_u32_to_bytes(packed_verts.view_of()).view_of())?
-        k.dev.queue_write_buffer(vis.indices_buf, 0u32, pe_render.gpu_pt_u32_to_bytes(box_mesh.indices.view_of()).view_of())?
+        k.dev.queue_write_buffer(vis.vertices_buf, 0u32, pe_path_tracer.gpu_pt_u32_to_bytes(packed_verts.view_of()).view_of())?
+        k.dev.queue_write_buffer(vis.indices_buf, 0u32, pe_path_tracer.gpu_pt_u32_to_bytes(box_mesh.indices.view_of()).view_of())?
 
         let tri_count = (box_mesh.indices.len() / 3u64).to_u32()
         let hdr: Vec<pe_render.SwQueueHeader> = [pe_render.SwQueueHeader { dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 1u32 }]

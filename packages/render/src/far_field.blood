@@ -3592,9 +3592,9 @@ priv fn FarField.prepare_stream(
         let key = batched[idx].0
         while idx < batched.len() && batched[idx].0 == key {
             let r = batched[idx].1
-            let flags = PT_FLAG_SHADE
-            if std.f32.abs(r.material[3u64]) < 0.999f32 { flags |= PT_FLAG_TEST }
-            if r.centre_mode[3u64] > 1.5f32 { flags |= PT_FLAG_LEAF }
+            let flags = FAR_CAPTURE_FLAG_SHADE
+            if std.f32.abs(r.material[3u64]) < 0.999f32 { flags |= FAR_CAPTURE_FLAG_ALPHA_TEST }
+            if r.centre_mode[3u64] > 1.5f32 { flags |= FAR_CAPTURE_FLAG_LEAF }
             f.instance_flags.push(flags)
             if key < FAR_SHAPE_GRASS {
                 let center = pe_math.Vec3.new(r.centre_mode[0], r.centre_mode[1], r.centre_mode[2])
@@ -3711,39 +3711,48 @@ priv fn FarField.prepare_stream(
 // Painter Integration: Uniform Packing & Forward-Pass Recording
 // ---------------------------------------------------------------------------
 
-/// A range on the same vertex, index and instance buffers as the forward
-/// pass. Both renderers see the current origin, fading stand-ins and skirts.
-struct FarPathPart {
-    vertices: pe_gpu_abi.Buffer
-    /// Plugin surfaces are already given as flat non-indexed triangle corners.
-    indices: Option<pe_gpu_abi.Buffer>
-    copies: Option<pe_gpu_abi.Buffer>
-    phase: [f32; 2]
-    list: PathChunkList
+/// Domain-agnostic capture flags recorded on far-field stand-in instances for offline capture plugins.
+pub const FAR_CAPTURE_FLAG_SHADE: u32      = 1u32
+pub const FAR_CAPTURE_FLAG_ALPHA_TEST: u32 = 2u32
+pub const FAR_CAPTURE_FLAG_LEAF: u32       = 4u32
+
+/// Read-only view of resident far-field GPU buffers for opt-in offline capture plugins.
+pub struct FarFieldCaptureMesh {
+    pub vertices: pe_gpu_abi.Buffer
+    pub indices: pe_gpu_abi.Buffer
+    pub index_count: u32
+    pub copies: Option<pe_gpu_abi.Buffer>
+    pub first_instance: u32
+    pub instance_count: u32
+    pub phase: [f32; 2]
 }
 
-fn FarField.path_parts(f: FarField, mut next: u32) -> Vec<FarPathPart> {
-    let parts = Vec.new<FarPathPart>()
+pub fn FarField.capture_meshes(f: FarField) -> Vec<FarFieldCaptureMesh> {
+    let parts = Vec.new<FarFieldCaptureMesh>()
     let .Some(g) = f.gpu else { return parts }
     let world_phase = far_world_phase(f.origin, f.cell_size)
     let phase = [world_phase[0u64], world_phase[2u64]]
     if g.terrain_vb is .Some(vb) && g.terrain_ib is .Some(ib) && g.terrain_ic >= 3u32 {
-        let list = PathChunkList.new()
-        list.add(0u32, g.terrain_ic, 0u32, PT_FLAG_SHADE, mut next)
-        parts.push(FarPathPart { vertices: vb, indices: .Some(ib), copies: .None, phase, list: move list })
+        parts.push(FarFieldCaptureMesh {
+            vertices: vb, indices: ib, index_count: g.terrain_ic, copies: .None
+            first_instance: 0u32, instance_count: 1u32, phase
+        })
     }
     if g.instances_vb is .Some(rows) {
         for k in 0u64..FAR_BUILTIN_SHAPES {
             let (first, count) = f.builtin_ranges[k]
             if count == 0u32 { continue }
-            let list = PathChunkList.new()
-            for i in first..(first + count) {
-                list.add(0u32, g.shapes_ic[k], i, f.instance_flags[i.to_u64()], mut next)
-            }
-            parts.push(FarPathPart { vertices: g.shapes_vb[k], indices: .Some(g.shapes_ib[k]), copies: .Some(rows), phase, list: move list })
+            parts.push(FarFieldCaptureMesh {
+                vertices: g.shapes_vb[k], indices: g.shapes_ib[k], index_count: g.shapes_ic[k], copies: .Some(rows)
+                first_instance: first, instance_count: count, phase
+            })
         }
     }
     parts
+}
+
+pub fn FarField.capture_instance_flags(f: FarField) -> [u32] from { f } {
+    f.instance_flags.view_of()
 }
 
 priv fn far_world_phase(origin: world.CellCoord, cell_size: u32) -> [f32; 3] {

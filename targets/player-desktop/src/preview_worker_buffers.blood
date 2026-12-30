@@ -228,7 +228,7 @@ pub fn PwCamera.project(c: PwCamera, p: pe_math.Vec3) -> Option<(f32, f32, f32)>
 }
 
 // ---------------------------------------------------------------------------
-// World-Space Scene Triangle Extraction & SAH BVH (`pe_render.PathScene`)
+// World-Space Scene Triangle Extraction & SAH BVH (`pe_path_tracer.PathScene`)
 // ---------------------------------------------------------------------------
 
 pub struct PwTriAttr {
@@ -265,7 +265,7 @@ pub struct PwLamp {
 }
 
 pub struct PwSceneGeom {
-    pub path_scene: pe_render.PathScene
+    pub path_scene: pe_path_tracer.PathScene
     pub attrs: Vec<PwTriAttr>
     pub lamps: Vec<PwLamp>
     pub sky_horizon: pe_math.Vec3
@@ -318,9 +318,9 @@ priv fn pw_tri_tangent(
 }
 
 /// Extracts all triangles from a staged `pe_render.Picture` (scenery ground + placed models + lamps)
-/// into a real SAH BVH (`pe_render.PathScene`) ready for exact diagnostics, depth tests, path tracing, and baking.
+/// into a real SAH BVH (`pe_path_tracer.PathScene`) ready for exact diagnostics, depth tests, path tracing, and baking.
 pub fn PwSceneGeom.from_picture(pic: pe_render.Picture) -> PwSceneGeom {
-    let ps = pe_render.PathScene.new()
+    let ps = pe_path_tracer.PathScene.new()
     let attrs = Vec.with_capacity<PwTriAttr>(1024u64)
     let part_ranges = Vec.new<(str, u64, u64)>()
 
@@ -355,7 +355,7 @@ pub fn PwSceneGeom.from_picture(pic: pe_render.Picture) -> PwSceneGeom {
         )
         let rough = pe_math.f32_clamp(a.finish[0u64].to_f32() / 255.0f32, 0.05f32, 1.0f32)
         let metal = pe_math.f32_clamp(a.finish[1u64].to_f32() / 255.0f32, 0.0f32, 1.0f32)
-        ps.add_triangle(v0, v1, v2, pe_render.PT_FLAG_SHADE, 0.0f32)
+        ps.add_triangle(v0, v1, v2, pe_path_tracer.PT_FLAG_SHADE, 0.0f32)
         attrs.push(PwTriAttr {
             v0, v1, v2, n0, n1, n2, geom_n: gn, tan, bitan, tan_sign: tsign, tan_turn: tturn
             uv0, uv1, uv2, albedo: alb, emission: pe_math.Vec3.zero()
@@ -407,7 +407,7 @@ pub fn PwSceneGeom.from_picture(pic: pe_render.Picture) -> PwSceneGeom {
             let tan = pw_xform_dir(m, tan_l)
             let bitan = gn.cross(tan).scale(tsign)
             let bitan_n = if bitan.length_squared() > 1.0e-8f32 { bitan.normalize() } else { pe_math.Vec3.unit_z() }
-            let flags = if pl.casts { pe_render.PT_FLAG_SHADE } else { 0u32 }
+            let flags = if pl.casts { pe_path_tracer.PT_FLAG_SHADE } else { 0u32 }
             ps.add_triangle(v0, v1, v2, flags, 0.0f32)
             attrs.push(PwTriAttr {
                 v0, v1, v2, n0, n1, n2, geom_n: gn, tan, bitan: bitan_n, tan_sign: tsign, tan_turn: tturn
@@ -472,7 +472,7 @@ pub struct PwHit {
 }
 
 pub fn PwSceneGeom.trace_ray(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t_min: f32, t_max: f32) -> Option<PwHit> {
-    let .Some((t, tri_idx)) = pe_render.path_scene_nearest(
+    let .Some((t, tri_idx)) = pe_path_tracer.path_scene_nearest(
         g.path_scene.bvh_nodes.view_of(),
         g.path_scene.triangles.view_of(),
         o,
@@ -481,7 +481,7 @@ pub fn PwSceneGeom.trace_ray(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t
         t_max,
     ) else { return .None }
     let tri = g.path_scene.triangles[tri_idx]
-    let attr_idx = pe_render.pt_tri_id(tri).to_u64()
+    let attr_idx = pe_path_tracer.pt_tri_id(tri).to_u64()
     if attr_idx >= g.attrs.len() { return .None }
     let a = g.attrs[attr_idx]
     // Compute exact barycentrics (u, v) on (v0, v1, v2)
@@ -512,7 +512,7 @@ pub fn PwSceneGeom.trace_ray(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t
 }
 
 pub fn PwSceneGeom.is_occluded(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3, t_max: f32) -> bool {
-    match pe_render.path_scene_nearest(
+    match pe_path_tracer.path_scene_nearest(
         g.path_scene.bvh_nodes.view_of(),
         g.path_scene.triangles.view_of(),
         o,
@@ -521,7 +521,7 @@ pub fn PwSceneGeom.is_occluded(g: PwSceneGeom, o: pe_math.Vec3, d: pe_math.Vec3,
         t_max,
     ) {
         .Some((_, tri_idx)) => {
-            let aid = pe_render.pt_tri_id(g.path_scene.triangles[tri_idx]).to_u64()
+            let aid = pe_path_tracer.pt_tri_id(g.path_scene.triangles[tri_idx]).to_u64()
             if aid < g.attrs.len() { g.attrs[aid].casts_shadow } else { true }
         }
         .None => false
@@ -566,7 +566,7 @@ priv fn is_sight_pass(name: str) -> bool {
 @overflow(wrap)
 priv fn pw_hash_color_u32(v: u32) -> [u8; 3] {
     if v == 0u32 { return [0u8, 0u8, 0u8] }
-    let h = pe_render.pt_hash(v * 2654435761u32 + 17u32)
+    let h = pe_path_tracer.pt_hash(v * 2654435761u32 + 17u32)
     let r = (64u32 + (h & 191u32)).to_u8()
     let g = (64u32 + ((h >> 8u32) & 191u32)).to_u8()
     let b = (64u32 + ((h >> 16u32) & 191u32)).to_u8()
@@ -1326,7 +1326,7 @@ pub fn compose_sweep_sheet_rgba8(tiles: [Vec<u8>], labels: [str], tw: u32, th: u
 pub struct PwPathTracer {
     pub geom: PwSceneGeom
     pub cam: PwCamera
-    pub req: pe_render.PathTraceRequest
+    pub req: pe_path_tracer.PathTraceRequest
     pub width: u32
     pub height: u32
     pub samples: u32
@@ -1341,7 +1341,7 @@ pub struct PwPathTracer {
     pub noise: Option<f64>
     pub done: Option<str>
     pub gpu_wgsl_compiled: u32
-    pub gaps: Vec<pe_render.PathGap>
+    pub gaps: Vec<pe_path_tracer.PathGap>
 }
 
 priv fn pw_cosine_hemisphere(n: pe_math.Vec3, u1: f32, u2: f32) -> pe_math.Vec3 {
@@ -1362,14 +1362,14 @@ pub fn compile_path_tracer_wgsl_on_gpu(backend: NativeGpuBackend) -> Result<u32,
     if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
         return .Err("hardware GPU required to compile path tracer WGSL")
     }
-    let forward = pe_render.path_forward_source(false, false, false, pe_render.Signals {}, .None)?
-    let cap_raw = pe_render.path_capture_source(forward.clone())?
+    let forward = pe_path_tracer.path_forward_source(false, false, false, pe_render.Signals {}, .None)?
+    let cap_raw = pe_path_tracer.path_capture_source(forward.clone())?
     let cap_wgsl = pe_render.linked_text(cap_raw, pe_render.TextOptions { lighting: true }) catch { _ => return .Err("path capture link failed") }
     let no_plugins: [(str, str); 0] = []
-    let (trace_raw, _) = pe_render.path_trace_source(forward, false, .None, no_plugins)?
+    let (trace_raw, _) = pe_path_tracer.path_trace_source(forward, false, .None, no_plugins)?
     let trace_wgsl = pe_render.linked_text(trace_raw, pe_render.TextOptions { lighting: true }) catch { _ => return .Err("path trace link failed") }
-    let show_wgsl = pe_render.linked_text(pe_render.path_show_source(), pe_render.TextOptions {}) catch { _ => return .Err("path show link failed") }
-    let clean_wgsl = pe_render.linked_text(pe_render.path_clean_source(), pe_render.TextOptions {}) catch { _ => return .Err("path clean link failed") }
+    let show_wgsl = pe_render.linked_text(pe_path_tracer.path_show_source(), pe_render.TextOptions {}) catch { _ => return .Err("path show link failed") }
+    let clean_wgsl = pe_render.linked_text(pe_path_tracer.path_clean_source(), pe_render.TextOptions {}) catch { _ => return .Err("path clean link failed") }
 
     let ok: u32 = 0u32
     if backend.compile_wgsl_shader("pt_show", std.bytes.of_str(show_wgsl).view_of()) { ok += 1u32 } else { return .Err("GPU rejected path_show WGSL") }
@@ -1382,7 +1382,7 @@ pub fn compile_path_tracer_wgsl_on_gpu(backend: NativeGpuBackend) -> Result<u32,
 pub fn PwPathTracer.start(
     move geom: PwSceneGeom,
     cam: PwCamera,
-    move req: pe_render.PathTraceRequest,
+    move req: pe_path_tracer.PathTraceRequest,
     gpu_wgsl_compiled: u32,
 ) -> PwPathTracer {
     let n = cam.width.to_u64() * cam.height.to_u64()
@@ -1404,7 +1404,7 @@ pub fn PwPathTracer.start(
         noise: .None
         done: .None
         gpu_wgsl_compiled
-        gaps: pe_render.path_collect_gaps(pe_render.PathGapInputs {})
+        gaps: pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {})
     }
 }
 
@@ -1428,8 +1428,8 @@ pub fn PwPathTracer.step(mut pt: PwPathTracer, count: u32) {
                 let px_idx = y.to_u64() * w.to_u64() + x.to_u64()
                 let xy_mix = std.u32.wrapping_add(x, std.u32.wrapping_mul(y, 65537u32))
                 let sd_mix = std.u32.wrapping_add(std.u32.wrapping_mul(pt.req.core.seed, 1664525u32), 1013904223u32)
-                let pseed = pe_render.pt_hash(xy_mix ^ sd_mix)
-                let j = pe_render.pt_sobol_pair(s_idx, pseed, 0u32)
+                let pseed = pe_path_tracer.pt_hash(xy_mix ^ sd_mix)
+                let j = pe_path_tracer.pt_sobol_pair(s_idx, pseed, 0u32)
                 let ro = pt.cam.eye
                 let rd = pt.cam.ray_dir(x, y, j.x, j.y)
 
@@ -1478,7 +1478,7 @@ pub fn PwPathTracer.step(mut pt: PwPathTracer, count: u32) {
                             }
 
                             if b >= max_bounces { break }
-                            let rnd = pe_render.pt_sobol_pair(s_idx, pseed, b + 1u32)
+                            let rnd = pe_path_tracer.pt_sobol_pair(s_idx, pseed, b + 1u32)
                             let next_dir = if a.metallic > 0.5f32 && a.roughness < 0.3f32 {
                                 // Glossy / mirror reflection
                                 let refl = rd.sub(n.scale(2.0f32 * rd.dot(n)))
@@ -1534,7 +1534,7 @@ pub fn PwPathTracer.step(mut pt: PwPathTracer, count: u32) {
     let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
     pt.trace_ms += pe_math.f64_max(dt_ms, 0.01)
 
-    // Compute real 16x16 block noise (`pe_render.compute_path_noise`) once samples >= 2
+    // Compute real 16x16 block noise (`pe_path_tracer.compute_path_noise`) once samples >= 2
     if pt.samples >= 2u32 {
         let bx = (w + 15u32) / 16u32
         let by = (h + 15u32) / 16u32
@@ -1563,7 +1563,7 @@ pub fn PwPathTracer.step(mut pt: PwPathTracer, count: u32) {
                 blocks.push([sum_v, sum_l, cnt, 0.0f32])
             }
         }
-        pt.noise = .Some(pe_render.compute_path_noise(blocks.view_of()))
+        pt.noise = .Some(pe_path_tracer.compute_path_noise(blocks.view_of()))
     }
 
     // Check stopping criteria
@@ -1678,15 +1678,15 @@ pub fn PwPathTracer.export_light_pass_zlib(pt: PwPathTracer, pass_name: str) -> 
     .Ok(std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8))
 }
 
-/// Formats path-tracer status JSON using `pe_render.format_path_status_json` (+ `denoiseMs`).
+/// Formats path-tracer status JSON using `pe_path_tracer.format_path_status_json` (+ `denoiseMs`).
 pub fn PwPathTracer.status_json(pt: PwPathTracer) -> str {
-    let pts = pe_render.sample_path_points(
+    let pts = pe_path_tracer.sample_path_points(
         pt.sums.view_of(),
         [pt.width, pt.height],
         std.num.max(pt.samples, 1u32),
         pt.req.points.view_of(),
     )
-    let base = pe_render.format_path_status_json(
+    let base = pe_path_tracer.format_path_status_json(
         [pt.width, pt.height],
         pt.samples,
         pt.req,
@@ -1783,7 +1783,7 @@ pub fn PwLightBaker.start(
     })
 }
 
-/// Bakes up to `part_count` pending mesh parts using `pe_render.path_bake_fit` + SAH BVH rays,
+/// Bakes up to `part_count` pending mesh parts using `pe_path_tracer.path_bake_fit` + SAH BVH rays,
 /// persisting `state.json` and binary `parts.bin` after each step.
 pub fn PwLightBaker.step(mut bk: PwLightBaker, part_count: u64) -> Result<bool, str> needs { std.sys.Fs } {
     let limit = std.num.max(part_count, 1u64)
@@ -1793,7 +1793,7 @@ pub fn PwLightBaker.step(mut bk: PwLightBaker, part_count: u64) -> Result<bool, 
         if !bk.parts[idx].finished {
             let t0 = bk.parts[idx].tri_start
             let t1 = bk.parts[idx].tri_end
-            // 7 f32 words per baked surface element (`pe_render.PB_WORDS_PER_TEXEL` = 7: rgb0 + dir_rgb + along)
+            // 7 f32 words per baked surface element (`pe_path_tracer.PB_WORDS_PER_TEXEL` = 7: rgb0 + dir_rgb + along)
             let buf = Vec.with_capacity<u8>((t1 - t0) * 28u64)
             let s_cnt = bk.samples
             for ti in t0..t1 {
@@ -1804,9 +1804,9 @@ pub fn PwLightBaker.step(mut bk: PwLightBaker, part_count: u64) -> Result<bool, 
                 let irr = pe_math.Vec3.zero()
                 let along_sum = 0.0f32
                 for si in 0u32..s_cnt {
-                    let u = pe_render.pt_sobol_pair(si, pe_render.pt_hash(ti.to_u32() + 13u32), 0u32)
+                    let u = pe_path_tracer.pt_sobol_pair(si, pe_path_tracer.pt_hash(ti.to_u32() + 13u32), 0u32)
                     let dir = pw_cosine_hemisphere(n, u.x, u.y)
-                    let fit = pe_render.path_bake_fit(pe_math.f32_max(n.dot(dir), 0.0f32))
+                    let fit = pe_path_tracer.path_bake_fit(pe_math.f32_max(n.dot(dir), 0.0f32))
                     let rad = match bk.geom.trace_ray(o, dir, 1.0e-3f32, bk.cam.far) {
                         .None => pw_eval_sky(bk.geom, bk.cam, dir)
                         .Some(hit) => {

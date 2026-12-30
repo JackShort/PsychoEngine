@@ -7,7 +7,14 @@
 /// 1:1 port of `origin/main:crates/render/src/path_tracer.rs` locked byte-for-byte against
 /// `packages/render/shaders/path_*.wgsl` and `surface_views.wgsl` (ZERO stand-in shaders!).
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
-namespace pe_render
+namespace pe_path_tracer
+
+const HDR: u32 = pe_gpu_abi.FMT_RGBA16FLOAT
+
+fn place(text: str, mark: str) -> Option<u64> {
+    let at = text.find(mark) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
 
 pub const PT_TRIANGLE_WORDS: u64 = 29u64
 pub const PT_OWN_WORDS: u64      = 12u64
@@ -516,7 +523,7 @@ pub fn path_retarget(forward: str, edits: [(str, str)]) -> Result<str, str> {
     for i in 0u64..edits.len() {
         let from = edits[i].0
         let to = edits[i].1
-        if count_marks(code, from) != 1u64 {
+        if pe_render.count_marks(code, from) != 1u64 {
             return .Err("the path tracer no longer matches main.wgsl at `${from}`")
         }
         code = std.text.replace(code, from, to)
@@ -529,19 +536,19 @@ pub fn path_forward_source(
     detail: bool,
     tiles: bool,
     rtt: bool,
-    signals0: Signals,
+    signals0: pe_render.Signals,
     graph: Option<world.ScreenGraph>,
 ) -> Result<str, str> {
     let s = signals0
     s.baked = false
-    let base = forward_text(ForwardText { detail, tiles, pictures: rtt }) catch {
-        ShaderError.Mark { mark, found } => return .Err("forward_text mark `${mark}` found ${found} times")
+    let base = pe_render.forward_text(pe_render.ForwardText { detail, tiles, pictures: rtt }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("forward_text mark `${mark}` found ${found} times")
     }
-    let with_g = with_graph_surfaces(base, graph) catch {
-        ShaderError.Mark { mark, found } => return .Err("graph surfaces mark `${mark}` found ${found} times")
+    let with_g = pe_render.with_graph_surfaces(base, graph) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("graph surfaces mark `${mark}` found ${found} times")
     }
     let linked = s.link(with_g) catch {
-        ShaderError.Mark { mark, found } => return .Err("signals.link mark `${mark}` found ${found} times")
+        pe_render.ShaderError.Mark { mark, found } => return .Err("signals.link mark `${mark}` found ${found} times")
     }
     .Ok(move linked)
 }
@@ -559,7 +566,7 @@ pub fn path_capture_source(forward: str) -> Result<str, str> {
             "fn scenery(v:Vertex,obj:Object)->Varying{",
         ),
     ])?
-    .Ok(join_text([code, WGSL_PATH_CAPTURE]))
+    .Ok(pe_render.join_text([code, WGSL_PATH_CAPTURE]))
 }
 
 /// Whether any material in `materials` reads the custom parameter table in surface/mask code (`path_tracer.rs::own_params`).
@@ -600,11 +607,11 @@ pub fn path_trace_source(
         ""
     }
     let surface = std.text.replace(WGSL_PATH_SURFACE, "/*PT_PICTURE*/", picture)
-    let air = match pt_split_before(WGSL_AIR, "// Local sources scatter") {
+    let air = match pt_split_before(pe_render.WGSL_AIR, "// Local sources scatter") {
         .Ok(s) => move s
-        .Err(_) => pt_split_before(WGSL_AIR, "fn air_sun_shadow(")?
+        .Err(_) => pt_split_before(pe_render.WGSL_AIR, "fn air_sun_shadow(")?
     }
-    let ground = match pt_split_before(WGSL_FAR_FIELD, "// ---- End of what is shared ----") {
+    let ground = match pt_split_before(pe_render.WGSL_FAR_FIELD, "// ---- End of what is shared ----") {
         .Ok(ground_head) => {
             let .Some(g_start) = place(ground_head, "// ---- Shared with the path tracer") else {
                 return .Err("the path tracer no longer finds the streamed ground")
@@ -616,14 +623,14 @@ pub fn path_trace_source(
             }
         }
         .Err(_) => {
-            let ground_head = pt_split_before(WGSL_FAR_FIELD, "fn bayer4(")?
+            let ground_head = pt_split_before(pe_render.WGSL_FAR_FIELD, "fn bayer4(")?
             let .Some(g_start) = place(ground_head, "fn hash2p(") else {
                 return .Err("the path tracer no longer finds the streamed ground")
             }
             ground_head[g_start..ground_head.len].clone()
         }
     }
-    let joined = join_text([
+    let joined = pe_render.join_text([
         code,
         ground,
         surface,
@@ -631,7 +638,7 @@ pub fn path_trace_source(
         WGSL_PATH_MEDIA,
         path_volume_source(plugins),
         WGSL_PATH_DRY,
-        WGSL_SURFACE_VIEWS,
+        pe_render.WGSL_SURFACE_VIEWS,
         WGSL_PATH_TRACE,
     ])
     let has_own = match materials {
@@ -642,7 +649,7 @@ pub fn path_trace_source(
         return .Ok(path_slopes_give(joined))
     }
     let .Some(lib) = materials else { return .Ok(path_slopes_give(joined)) }
-    let with_custom = join_text([joined, WGSL_PATH_CUSTOM])
+    let with_custom = pe_render.join_text([joined, WGSL_PATH_CUSTOM])
     let with_mats = std.text.replace(
         lib.apply_all(with_custom),
         "/*PT_CUSTOM_OPEN*/",
@@ -653,7 +660,7 @@ pub fn path_trace_source(
     }
     let head = with_mats[0u64..at].clone()
     let tail = with_mats[at..with_mats.len].clone()
-    if count_marks(tail, "{ discard; }") != 1u64 {
+    if pe_render.count_marks(tail, "{ discard; }") != 1u64 {
         return .Err("the path tracer no longer finds the cut-out of a custom material")
     }
     let fixed_tail = std.text.replace(tail, "{ discard; }", "{ return true; }")
@@ -1100,21 +1107,21 @@ pub fn PathTracerKernels.create(
     graph: Option<world.ScreenGraph> = .None,
 ) -> Result<PathTracerKernels, str> {
     let cap_raw = path_capture_source(forward)?
-    let cap_wgsl = linked_text(cap_raw, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
+    let cap_wgsl = pe_render.linked_text(cap_raw, pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
     }
     let (trace_raw, level) = path_trace_source(forward, rtt, materials, plugins)?
-    let trace_wgsl = linked_text(trace_raw.clone(), TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
+    let trace_wgsl = pe_render.linked_text(trace_raw, pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
     }
-    let bake_wgsl = linked_text(path_bake_source(trace_raw.clone()), TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
+    let bake_wgsl = pe_render.linked_text(path_bake_source(trace_raw), pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
     }
-    let show_wgsl = linked_text(path_show_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("show shader mark `${mark}` found ${found} times")
+    let show_wgsl = pe_render.linked_text(path_show_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("show shader mark `${mark}` found ${found} times")
     }
-    let clean_wgsl = linked_text(path_clean_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
+    let clean_wgsl = pe_render.linked_text(path_clean_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
     }
 
     let cap_sm = d.create_shader_module("path tracer capture", cap_wgsl) catch { e => return .Err("capture module: ${e}") }
@@ -1208,7 +1215,7 @@ pub fn PathTracerPipelines.create(
         size: std.Pod.pod_size<PathShowUniformGpu>(), usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
     })?
 
-    let forward = match path_forward_source(false, false, false, Signals {}, .None) {
+    let forward = match path_forward_source(false, false, false, pe_render.Signals {}, .None) {
         .Ok(s) => move s
         .Err(_) => fail .InvalidPassState
     }
@@ -1229,10 +1236,10 @@ pub fn PathTracerPipelines.create(
     let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
     let pipe_layout = device.create_pipeline_layout(bgls)?
     let bg = device.create_bind_group(kernels.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-        whole(0u32, bvh_buf), whole(1u32, tri_buf), whole(2u32, mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
+        pe_render.whole(0u32, bvh_buf), pe_render.whole(1u32, tri_buf), pe_render.whole(2u32, mesh_buf), pe_render.whole(3u32, sums_buf), pe_render.whole(4u32, run_buf),
     ])?
     let show_bg = device.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(1u32, sums_buf), whole(2u32, show_buf),
+        pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, show_buf),
     ])?
     PathTracerPipelines {
         run_buf, bvh_buf, tri_buf, mesh_buf, sums_buf, show_buf, bgl, pipe_layout, bg, show_bg

@@ -1267,10 +1267,10 @@ priv fn pwe_load_stage_assets(
     root: str,
     proj: world.Project,
     asset_texts: pe_codec.SortedMap<str>,
-) -> (pe_codec.SortedMap<art.ModelFile>, pe_codec.SortedMap<pe_stage.StageNormalMap>, pe_codec.SortedMap<pe_stage.StageColorMap>, Option<[pe_math.Vec4; 9]>) needs { std.sys.Fs } {
+) -> (pe_codec.SortedMap<art.ModelFile>, pe_codec.SortedMap<pe_path_tracer.StageNormalMap>, pe_codec.SortedMap<pe_path_tracer.StageColorMap>, Option<[pe_math.Vec4; 9]>) needs { std.sys.Fs } {
     let models = pe_codec.SortedMap.new<art.ModelFile>()
-    let normals = pe_codec.SortedMap.new<pe_stage.StageNormalMap>()
-    let colors = pe_codec.SortedMap.new<pe_stage.StageColorMap>()
+    let normals = pe_codec.SortedMap.new<pe_path_tracer.StageNormalMap>()
+    let colors = pe_codec.SortedMap.new<pe_path_tracer.StageColorMap>()
     let sky_sh: Option<[pe_math.Vec4; 9]> = .None
 
     for i in 0u64..proj.assets.len() {
@@ -1280,16 +1280,16 @@ priv fn pwe_load_stage_assets(
             if asset_bytes(root, a) is .Ok(bytes) {
                 if (try art.ModelFile.read(bytes.view_of())) is .Ok(mf) {
                     // 1. Check embedded MAT1 response & color tiles
-                    let found_nm: Option<pe_stage.StageNormalMap> = .None
-                    let found_cm: Option<pe_stage.StageColorMap> = .None
+                    let found_nm: Option<pe_path_tracer.StageNormalMap> = .None
+                    let found_cm: Option<pe_path_tracer.StageColorMap> = .None
                     for mi in 0u64..mf.maps.len() {
                         if found_nm is .None {
-                            if pe_stage.decode_normal_map_from_mat1(mf.maps[mi].view_of()) is .Some(nm) {
+                            if pe_path_tracer.decode_normal_map_from_mat1(mf.maps[mi].view_of()) is .Some(nm) {
                                 found_nm = .Some(move nm)
                             }
                         }
                         if found_cm is .None {
-                            if pe_stage.decode_color_map_from_mat1(mf.maps[mi].view_of()) is .Some(cm) {
+                            if pe_path_tracer.decode_color_map_from_mat1(mf.maps[mi].view_of()) is .Some(cm) {
                                 found_cm = .Some(move cm)
                             }
                         }
@@ -1301,8 +1301,8 @@ priv fn pwe_load_stage_assets(
                                 if pwe_j_get(av, "settings") is .Some(sv) {
                                     if pwe_j_str(sv, "sourceDigest") is .Some(sdig) && !sdig.is_empty() {
                                         if (try std.sys.Fs.read("${root}/.engine/blobs/${sdig}")) is .Ok(gb) {
-                                            if found_nm is .None { found_nm = pe_stage.decode_normal_map_from_glb(gb.view_of()) }
-                                            if found_cm is .None { found_cm = pe_stage.decode_color_map_from_glb(gb.view_of()) }
+                                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
                                         }
                                     }
                                 }
@@ -1312,8 +1312,8 @@ priv fn pwe_load_stage_assets(
                     // 3. Fallback to staged source file `assets/<id>.glb`
                     if found_nm is .None || found_cm is .None {
                         if (try std.sys.Fs.read("${root}/assets/${aid}.glb")) is .Ok(gb) {
-                            if found_nm is .None { found_nm = pe_stage.decode_normal_map_from_glb(gb.view_of()) }
-                            if found_cm is .None { found_cm = pe_stage.decode_color_map_from_glb(gb.view_of()) }
+                            if found_nm is .None { found_nm = pe_path_tracer.decode_normal_map_from_glb(gb.view_of()) }
+                            if found_cm is .None { found_cm = pe_path_tracer.decode_color_map_from_glb(gb.view_of()) }
                         }
                     }
                     if found_nm is .Some(nm) {
@@ -4554,7 +4554,7 @@ priv fn pwe_view_index(views: [(str, Vec<u8>)], name: str) -> Option<u64> {
 
 priv fn pwe_is_surface(view: str) -> bool {
     let key = pwe_buffer_key(view)
-    key == "wireframe" || !(pe_render.path_view_code(key) is .None)
+    key == "wireframe" || !(pe_path_tracer.path_view_code(key) is .None)
 }
 
 priv fn pwe_write_buffer(out_dir: str, file: str, raw: [u8]) -> Result<str, str> needs { std.sys.Fs } {
@@ -5926,7 +5926,7 @@ priv fn pwe_render_clip_audio(
 priv fn pwe_trace_picture(
     mut s: PreviewWorkerSession, req: std.json.Value, proj_root: str, out_dir: str,
     move prep: PwePreparedScene, width: u32, height: u32, passes: Vec<str>,
-    pt_req: pe_render.PathTraceRequest, cancel_opt: Option<str>, still: StillOptions,
+    pt_req: pe_path_tracer.PathTraceRequest, cancel_opt: Option<str>, still: StillOptions,
 ) -> Result<(Vec<u8>, str, u64), str>
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let mat_opt: Option<world.MaterialLibrary> = if !prep.library.masters.is_empty() { .Some(prep.library) } else { .None }
@@ -5961,14 +5961,14 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
         .Ok(r) => move r
         .Err(e) => return .Err(e)
     }
-    let gaps = pe_render.path_collect_gaps(pe_render.PathGapInputs {
+    let gaps = pe_path_tracer.path_collect_gaps(pe_path_tracer.PathGapInputs {
         clouds_active: tr.clouds_active
         particles_airborne: prep.has_emitters
         level_materials: tr.level_materials.clone()
         unshown_plugins: move tr.unshown_plugins
         volume_left_out: move tr.volume_left_out
         broken_triangles: tr.broken_tris
-        ..pe_render.PathGapInputs {}
+        ..pe_path_tracer.PathGapInputs {}
     })
     let rgba = move tr.rgba
     if !passes.is_empty() {
@@ -5983,10 +5983,10 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
             .Err(e) => return .Err(e)
         }
     }
-    let pts = pe_render.sample_path_points(
+    let pts = pe_path_tracer.sample_path_points(
         tr.sums.view_of(), [width, height], std.num.max(tr.samples, 1u32), pt_req.points.view_of(),
     )
-    let pt_base = pe_render.format_path_status_json(
+    let pt_base = pe_path_tracer.format_path_status_json(
         [width, height], tr.samples, pt_req, height, tr.denoised, tr.noise, tr.trace_ms, .Some(tr.done), gaps.view_of(), pts.view_of(),
     )
     let head = pt_base[0u64..(pt_base.len() - 1u64)]
@@ -6032,7 +6032,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         s.clear_warm_stage()
         if frames == 0u32 { return pwe_err_json("A capture needs at least one frame") }
         let cancel_opt = pwe_j_str(req, "cancelFile")
-        let pt: Option<pe_render.PathTraceRequest> = if has_pt {
+        let pt: Option<pe_path_tracer.PathTraceRequest> = if has_pt {
             let pt_str = match pwe_j_get(req, "pathTrace") {
                 .Some(.Bool { value: true }) => "{}"
                 .Some(.Object { keys, values }) => {
@@ -6053,7 +6053,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                 .Some(v) => v.encode()
                 .None => "{}"
             }
-            let options = match pe_render.PathTraceRequest.from_json(pt_str) {
+            let options = match pe_path_tracer.PathTraceRequest.from_json(pt_str) {
                 .Ok(r) => move r
                 .Err(e) => return pwe_err_json(e)
             }

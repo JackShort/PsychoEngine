@@ -10,7 +10,7 @@
 /// 5. Dynamic lighting convergence without ghosting via variance-aware YCoCg 3x3 clamping
 /// 6. Interactive `GpuPathTracer` ping-pong buffer swap, camera `prev_view_proj` chaining,
 ///    and automatic temporal reset on scene/resolution change.
-namespace pe_render
+namespace pe_path_tracer
 
 priv fn svgf_test_is_finite_img(img: [[f32; 4]]) -> bool {
     for i in 0u64..img.len() {
@@ -77,12 +77,12 @@ test "path_svgf: shaders link cleanly, 64B uniform layout, options and block cou
     assert std.text.contains(clean_src, "fn pt_filter_moments(")
     assert std.text.contains(clean_src, "fn pt_atrous_wavelet(")
 
-    let fwd = match path_forward_source(false, false, false, Signals {}, .None) {
+    let fwd = match path_forward_source(false, false, false, pe_render.Signals {}, .None) {
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
     let no_vols: [(str, str); 0] = []
-    let (trace_src, _) = match path_trace_source(fwd.clone(), false, .None, no_vols) {
+    let (trace_src, _) = match path_trace_source(fwd, false, .None, no_vols) {
         .Ok(pair) => pair
         .Err(_) => { assert false; return }
     }
@@ -344,25 +344,25 @@ test "path_svgf: temporal stability reduces frame-to-frame flicker sharply vs sp
 }
 
 test "path_svgf: GpuPathTracer ping-pong history, prev_view_proj chaining, and auto-reset on scene or resolution change" {
-    let lens0 = Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
-    let lens1 = Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
-    let lens2 = Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 96u32, height: 48u32 }
+    let lens0 = pe_render.Lens { eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
+    let lens1 = pe_render.Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 64u32, height: 32u32 }
+    let lens2 = pe_render.Lens { eye: pe_math.Vec3.new(0.5f32, 2.0f32, 4.9f32), target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 200.0f32, width: 96u32, height: 48u32 }
     let (none, gray) = (pe_math.Vec4.zero(), pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32))
-    let pic = Picture {
-        lens: lens0, scenery: art.Geometry.new(), models: Models.none(), absent: 0u32
-        sky: SkyLight {
+    let pic = pe_render.Picture {
+        lens: lens0, scenery: art.Geometry.new(), models: pe_render.Models.none(), absent: 0u32
+        sky: pe_render.SkyLight {
             sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 3.0f32), direct: gray, solar: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), lunar: none, aerial: none, ambient_gain: 1.0f32
             ambient: pe_math.Vec3.one(), diffuse: [none; 9], table: Vec.filled<u8>(256u64, 0u8), table_size: [8u32, 4u32]
         }
-        now: Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray }
+        now: pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray }
     }
-    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
-    let painter = match Painter.open(mut k, pic, PainterOptions {}) {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
         .Ok(p) => p
         .Err(why) => { std.test.assert_eq_str("painter", why, ""); return }
     }
     let no_vols: [(str, str); 0] = []
-    let kernels = match GpuPathTraceKernels.create(painter, mut k, .None, .None, no_vols, Models.none(), false) {
+    let kernels = match GpuPathTraceKernels.create(painter, mut k, .None, .None, no_vols, pe_render.Models.none(), false) {
         .Ok(kn) => kn
         .Err(why) => { std.test.assert_eq_str("gpu_kernels", why, ""); return }
     }
@@ -370,13 +370,13 @@ test "path_svgf: GpuPathTracer ping-pong history, prev_view_proj chaining, and a
     let sums96 = k.buffer(.Rest, "svgf_test_sums96", 96u64 * 48u64 * 16u64 * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
 
     let gpt = GpuPathTracer.default_interactive()
-    let fb = FrameBlock.new()
+    let fb = pe_render.FrameBlock.new()
 
     // Frame 0: initial camera sets reset=true and `previous == clip`
     assert gpt.apply_camera_lens(mut fb, lens0, 1u64)
     let clip0 = lens0.sight().clip
-    assert fb.row_at(OFF_FRAME_CLIP) == clip0.x_axis && fb.row_at(OFF_FRAME_CLIP + 48u64) == clip0.w_axis
-    assert fb.row_at(OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
+    assert fb.row_at(pe_render.OFF_FRAME_CLIP) == clip0.x_axis && fb.row_at(pe_render.OFF_FRAME_CLIP + 48u64) == clip0.w_axis
+    assert fb.row_at(pe_render.OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(pe_render.OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
     assert gpt.encode_svgf_frame(mut k, kernels, sums64, 1u32, 2u32, 64u32, 32u32, 1u64, false) is .Ok(())
     assert gpt.frame_counter == 1u32
     let slot_after_0 = match gpt.svgf { .Some(st) => st.ping_slot, .None => 99u32 }
@@ -385,8 +385,8 @@ test "path_svgf: GpuPathTracer ping-pong history, prev_view_proj chaining, and a
     // Frame 1: camera orbits smoothly -> reset=false, `previous == clip0`, `clip == clip1`, ping_slot flips to 0!
     assert !gpt.apply_camera_lens(mut fb, lens1, 1u64)
     let clip1 = lens1.sight().clip
-    assert fb.row_at(OFF_FRAME_CLIP) == clip1.x_axis && fb.row_at(OFF_FRAME_CLIP + 48u64) == clip1.w_axis
-    assert fb.row_at(OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
+    assert fb.row_at(pe_render.OFF_FRAME_CLIP) == clip1.x_axis && fb.row_at(pe_render.OFF_FRAME_CLIP + 48u64) == clip1.w_axis
+    assert fb.row_at(pe_render.OFF_FRAME_PREVIOUS) == clip0.x_axis && fb.row_at(pe_render.OFF_FRAME_PREVIOUS + 48u64) == clip0.w_axis
     assert gpt.encode_svgf_frame(mut k, kernels, sums64, 1u32, 2u32, 64u32, 32u32, 1u64, false) is .Ok(())
     assert gpt.frame_counter == 2u32
     let slot_after_1 = match gpt.svgf { .Some(st) => st.ping_slot, .None => 99u32 }

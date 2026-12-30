@@ -4,7 +4,7 @@
 ///
 /// Consumed exclusively by authoring hosts (`targets/player-desktop/src/gpu_path_tracer_host.blood`),
 /// NEVER referenced from shipping `targets/player-desktop/src/main.blood`.
-namespace pe_render
+namespace pe_path_tracer
 
 // ---------------------------------------------------------------------------
 // Readback Request IDs (distinct from `PICTURE_READBACK`, `PATH_*_READBACK`)
@@ -55,14 +55,14 @@ pub fn gpu_pt_bytes_to_vec4f(raw: [u8]) -> Vec<[f32; 4]> {
 /// Packs little-endian `f32` slice into upload bytes.
 pub fn gpu_pt_f32_to_bytes(vals: [f32]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(vals.len() * 4u64)
-    for i in 0u64..vals.len() { push_word(mut out, std.f32.to_bits(vals[i])) }
+    for i in 0u64..vals.len() { pe_render.push_word(mut out, std.f32.to_bits(vals[i])) }
     out
 }
 
 /// Packs little-endian `u32` slice into upload bytes.
 pub fn gpu_pt_u32_to_bytes(vals: [u32]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(vals.len() * 4u64)
-    for i in 0u64..vals.len() { push_word(mut out, vals[i]) }
+    for i in 0u64..vals.len() { pe_render.push_word(mut out, vals[i]) }
     out
 }
 
@@ -92,8 +92,8 @@ pub fn gpu_pt_make_clean_uniform(width: u32, height: u32, first_row: u32, rows: 
     let second = s / 2u32
     let first = s - second
     PathCleanUniformGpu {
-        size: u32x4(width, height, first_row, rows)
-        count: f32x4(first.to_f32(), second.to_f32(), s.to_f32(), 0.0f32)
+        size: pe_render.u32x4(width, height, first_row, rows)
+        count: pe_render.f32x4(first.to_f32(), second.to_f32(), s.to_f32(), 0.0f32)
     }
 }
 
@@ -111,10 +111,10 @@ pub fn gpu_pt_make_svgf_uniform(
 ) -> PathSvgfUniformGpu {
     let eff_flags = flags | (if cfg.firefly_clamp { SVGF_FLAG_FIREFLY_CLAMP } else { 0u32 })
     PathSvgfUniformGpu {
-        size: u32x4(width, height, aov_base_block, eff_flags)
-        step: u32x4(std.num.max(samples, 1u32), std.num.max(step_size, 1u32), frame_index, std.num.max(cfg.history_cap, 1u32))
-        weights: f32x4(cfg.min_alpha, cfg.moments_alpha, cfg.phi_luma, cfg.phi_normal)
-        thresholds: f32x4(cfg.phi_depth, cfg.normal_dot_min, cfg.depth_rel_max, cfg.clamp_sigma)
+        size: pe_render.u32x4(width, height, aov_base_block, eff_flags)
+        step: pe_render.u32x4(std.num.max(samples, 1u32), std.num.max(step_size, 1u32), frame_index, std.num.max(cfg.history_cap, 1u32))
+        weights: pe_render.f32x4(cfg.min_alpha, cfg.moments_alpha, cfg.phi_luma, cfg.phi_normal)
+        thresholds: pe_render.f32x4(cfg.phi_depth, cfg.normal_dot_min, cfg.depth_rel_max, cfg.clamp_sigma)
     }
 }
 
@@ -123,12 +123,12 @@ pub fn gpu_pt_make_svgf_uniform(
 pub fn gpu_pt_make_show_uniform(width: u32, height: u32, samples: u32, already_averaged: bool) -> PathShowUniformGpu {
     let n = pe_math.f32_max(samples.to_f32(), 1.0f32)
     let sc = if already_averaged {
-        f32x4(1.0f32, 1.0f32, 0.0f32, 0.0f32)
+        pe_render.f32x4(1.0f32, 1.0f32, 0.0f32, 0.0f32)
     } else {
-        f32x4(1.0f32 / n, n, 0.0f32, 0.0f32)
+        pe_render.f32x4(1.0f32 / n, n, 0.0f32, 0.0f32)
     }
     PathShowUniformGpu {
-        size: u32x4(width, height, 0u32, 0u32)
+        size: pe_render.u32x4(width, height, 0u32, 0u32)
         scale: sc
     }
 }
@@ -148,9 +148,9 @@ priv fn gpu_pt_visual_local(v: world.VisualSpec) -> pe_math.Mat4 {
 /// 1:1!) so skinned rigs (like `bar.glb` at `tick = 60` -> `seconds = 1.0`) and node-animated
 /// models are captured by `capture_models` in their exact posed transforms!
 pub fn gpu_pt_pose_picture_models(
-    mut picture: Picture,
+    mut picture: pe_render.Picture,
     p: world.Project,
-    library: Library,
+    library: pe_render.Library,
     seconds: f32,
 ) {
     if seconds <= 1.0e-6f32 || picture.models.placed.is_empty() { return }
@@ -173,10 +173,10 @@ pub fn gpu_pt_pose_picture_models(
 }
 
 priv fn gpu_pt_pose_walk(
-    mut picture: Picture,
+    mut picture: pe_render.Picture,
     mut joints_out: Vec<pe_math.Mat4>,
     mut cursor: u64,
-    library: Library,
+    library: pe_render.Library,
     v: world.VisualSpec,
     parent: pe_math.Mat4,
     opacity_in: f32,
@@ -285,7 +285,7 @@ priv fn gpu_pt_entity_moves(p: world.Project, tag: u32) -> bool {
 }
 
 /// Computes glass world-space smallest axis extent clamped to `[0.005, 0.75]` for `Object.response.w`.
-priv fn gpu_pt_glass_depth(one: Placed, meshes: [art.PrimitiveMesh]) -> f32 {
+priv fn gpu_pt_glass_depth(one: pe_render.Placed, meshes: [art.PrimitiveMesh]) -> f32 {
     let m_idx = one.mesh.to_u64()
     if m_idx >= meshes.len() { return 0.25f32 }
     let mesh = meshes[m_idx]
@@ -310,7 +310,7 @@ priv fn gpu_pt_glass_depth(one: Placed, meshes: [art.PrimitiveMesh]) -> f32 {
 /// Pushes one `ModelInstance` (192B) with exact glass-depth `response.w` encoding for `capture_models`.
 priv fn gpu_pt_push_model_instance(
     mut out: Vec<u8>,
-    p: Placed,
+    p: pe_render.Placed,
     row: u32,
     is_glass: bool,
     glass_depth: f32,
@@ -323,30 +323,30 @@ priv fn gpu_pt_push_model_instance(
             pe_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y),
             pe_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z),
         ] {
-            push_word(mut out, std.f32.to_bits(r.x))
-            push_word(mut out, std.f32.to_bits(r.y))
-            push_word(mut out, std.f32.to_bits(r.z))
-            push_word(mut out, std.f32.to_bits(r.w))
+            pe_render.push_word(mut out, std.f32.to_bits(r.x))
+            pe_render.push_word(mut out, std.f32.to_bits(r.y))
+            pe_render.push_word(mut out, std.f32.to_bits(r.z))
+            pe_render.push_word(mut out, std.f32.to_bits(r.w))
         }
     }
     let look = p.look
-    for x in [look.color.x, look.color.y, look.color.z, look.opacity] { push_word(mut out, std.f32.to_bits(x)) }
-    for x in [look.glow.x, look.glow.y, look.glow.z, look.cutoff] { push_word(mut out, std.f32.to_bits(x)) }
+    for x in [look.color.x, look.color.y, look.color.z, look.opacity] { pe_render.push_word(mut out, std.f32.to_bits(x)) }
+    for x in [look.glow.x, look.glow.y, look.glow.z, look.cutoff] { pe_render.push_word(mut out, std.f32.to_bits(x)) }
     // `response.w`: blend (+1) or shadowless opaque (-1), plus `0.25 * glass_depth` for glass (`instance_pieces.blood:1099`).
     let blend_w = if !casts && !look.blend && !is_glass { -1.0f32 } else if look.blend { 1.0f32 } else { 0.0f32 }
     let resp_w = blend_w + if is_glass { 0.25f32 * glass_depth } else { 0.0f32 }
-    for x in [look.roughness, look.metallic, look.repeat, resp_w] { push_word(mut out, std.f32.to_bits(x)) }
+    for x in [look.roughness, look.metallic, look.repeat, resp_w] { pe_render.push_word(mut out, std.f32.to_bits(x)) }
     let dry = std.f32.round((1.0f32 - pe_math.f32_clamp(look.wetness, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
-    push_word(mut out, (p.tag & 0x00ff_ffffu32) | (dry << 24u32))
-    push_word(mut out, p.joints)
-    let slots = slot_words(look.texture, look.glow_map, look.shading, row << 8u32, look.custom[2u64])
-    push_word(mut out, slots[0u64])
-    push_word(mut out, slots[1u64])
-    for x in [look.uv.x, look.uv.y, look.uv.z, look.uv.w] { push_word(mut out, std.f32.to_bits(x)) }
-    push_word(mut out, look.custom[0u64])
-    push_word(mut out, look.custom[1u64])
-    push_word(mut out, slots[2u64] | (if look.decals { 0u32 } else { OBJ_FLAG_NO_DECALS }))
-    push_word(mut out, look.custom[3u64])
+    pe_render.push_word(mut out, (p.tag & 0x00ff_ffffu32) | (dry << 24u32))
+    pe_render.push_word(mut out, p.joints)
+    let slots = pe_render.slot_words(look.texture, look.glow_map, look.shading, row << 8u32, look.custom[2u64])
+    pe_render.push_word(mut out, slots[0u64])
+    pe_render.push_word(mut out, slots[1u64])
+    for x in [look.uv.x, look.uv.y, look.uv.z, look.uv.w] { pe_render.push_word(mut out, std.f32.to_bits(x)) }
+    pe_render.push_word(mut out, look.custom[0u64])
+    pe_render.push_word(mut out, look.custom[1u64])
+    pe_render.push_word(mut out, slots[2u64] | (if look.decals { 0u32 } else { pe_render.OBJ_FLAG_NO_DECALS }))
+    pe_render.push_word(mut out, look.custom[3u64])
 }
 
 // ---------------------------------------------------------------------------
@@ -364,18 +364,18 @@ pub struct PathMover {
 }
 
 /// One capture for each material that moves vertices among those that these models wear.
-priv fn path_movers(mut k: Keeper, forward: str, materials: Option<world.MaterialLibrary>, models: Models) -> Result<Vec<PathMover>, str> {
+priv fn path_movers(mut k: pe_render.Keeper, forward: str, materials: Option<world.MaterialLibrary>, models: pe_render.Models) -> Result<Vec<PathMover>, str> {
     let out = Vec.new<PathMover>()
-    let host = path_capture_source(forward.clone())?
+    let host = path_capture_source(forward)?
     for i in 0u64..models.placed.len() {
         let (own, traits) = (models.placed[i].look.custom[0u64], models.placed[i].look.custom[2u64])
         if own == 0u32 { continue }
         let .Some(l) = materials else { return .Err("the picture shows materials of the project's own, and the path tracer did not get their code") }
-        if traits & PROGRAM_MOVES == 0u32 || !(path_mover_of(out, own) is .None) { continue }
+        if traits & pe_render.PROGRAM_MOVES == 0u32 || !(path_mover_of(out, own) is .None) { continue }
         let .Some(id) = l.master_with(own) else { return .Err("material number ${own} of this picture is not in the project") }
         let shader = l.shader_of(id) catch { world.MaterialError.Wrong { message } => return .Err(message.clone()) }
-        let text = own_text(host, shader, true) catch {
-            ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` of material '${id}' found ${found} times")
+        let text = pe_render.own_text(host, shader, true) catch {
+            pe_render.ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` of material '${id}' found ${found} times")
         }
         let module = k.dev.create_shader_module("path tracer capture of ${id}", text) catch { e => return .Err("capture module of material '${id}': ${e}") }
         let capture = k.dev.create_compute_pipeline(0u32, module, "capture_models", false) catch { e => return .Err("capture_models of material '${id}': ${e}") }
@@ -399,10 +399,10 @@ pub struct PathCapture {
 }
 
 /// `models` are those that it will capture. `given` asks for the capture of surfaces that plugins give.
-priv fn PathCapture.of(mut k: Keeper, forward: str, materials: Option<world.MaterialLibrary>, models: Models, given: bool = false) -> Result<PathCapture, str> {
+priv fn PathCapture.of(mut k: pe_render.Keeper, forward: str, materials: Option<world.MaterialLibrary>, models: pe_render.Models, given: bool = false) -> Result<PathCapture, str> {
     let movers = path_movers(mut k, forward, materials, models)?
-    let text = linked_text(path_capture_source(forward.clone())?, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
+    let text = pe_render.linked_text(path_capture_source(forward)?, pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
     }
     let module = k.dev.create_shader_module("path tracer capture", text) catch { e => return .Err("capture module: ${e}") }
     .Ok(PathCapture {
@@ -412,7 +412,7 @@ priv fn PathCapture.of(mut k: Keeper, forward: str, materials: Option<world.Mate
     })
 }
 
-priv fn path_pipeline(mut k: Keeper, module: pe_gpu_abi.ShaderModule, entry: str) -> Result<pe_gpu_abi.ComputePipeline, str> {
+priv fn path_pipeline(mut k: pe_render.Keeper, module: pe_gpu_abi.ShaderModule, entry: str) -> Result<pe_gpu_abi.ComputePipeline, str> {
     let made = k.dev.create_compute_pipeline(0u32, module, entry, false) catch { e => return .Err("${entry}: ${e}") }
     .Ok(made)
 }
@@ -442,25 +442,25 @@ pub struct GpuPathTraceKernels {
 /// on `k.dev` with exact `Painter` detail/signals/ScreenGraph/MaterialLibrary configuration. `models` are
 /// those that it will capture.
 pub fn GpuPathTraceKernels.create(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     graph: Option<world.ScreenGraph>,
     materials: Option<world.MaterialLibrary>,
     plugins: [(str, str)],
-    models: Models,
+    models: pe_render.Models,
     has_surfaces: bool = false,
 ) -> Result<GpuPathTraceKernels, str> {
-    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
+    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals_config(), graph)?
     let capture = PathCapture.of(mut k, forward, materials, models, has_surfaces)?
     let (trace_raw, level) = path_trace_source(forward, false, materials, plugins)?
-    let trace_wgsl = linked_text(trace_raw, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
+    let trace_wgsl = pe_render.linked_text(trace_raw, pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
     }
-    let show_wgsl = linked_text(path_show_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("show shader mark `${mark}` found ${found} times")
+    let show_wgsl = pe_render.linked_text(path_show_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("show shader mark `${mark}` found ${found} times")
     }
-    let clean_wgsl = linked_text(path_clean_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
+    let clean_wgsl = pe_render.linked_text(path_clean_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
     }
 
     let trace_sm = k.dev.create_shader_module("path tracer", trace_wgsl) catch { e => return .Err("trace module: ${e}") }
@@ -510,18 +510,18 @@ pub struct GpuPathBakeKernels {
 /// Compiles the real `path_bake.wgsl` (`path_bake`, `path_air`, `path_mirror`) compute pipelines on `k.dev`,
 /// and what captures `models` for them.
 pub fn GpuPathBakeKernels.create(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     graph: Option<world.ScreenGraph>,
     materials: Option<world.MaterialLibrary>,
     plugins: [(str, str)],
-    models: Models,
+    models: pe_render.Models,
 ) -> Result<GpuPathBakeKernels, str> {
-    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
+    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals_config(), graph)?
     let capture = PathCapture.of(mut k, forward, materials, models)?
     let (trace_raw, _) = path_trace_source(forward, false, materials, plugins)?
-    let bake_wgsl = linked_text(path_bake_source(trace_raw), TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
+    let bake_wgsl = pe_render.linked_text(path_bake_source(trace_raw), pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
     }
     let bake_sm = k.dev.create_shader_module("light baker", bake_wgsl) catch { e => return .Err("bake module: ${e}") }
     let bake = k.dev.create_compute_pipeline(0u32, bake_sm, "path_bake", false) catch { e => return .Err("path_bake: ${e}") }
@@ -547,20 +547,21 @@ priv fn gpu_pt_in_list(list: [u32], b: u32) -> bool {
 /// substituting our dedicated `frame_buf` at binding 0 and keeping every required `Painter` resource.
 /// `include_params` adds the rows of the project's own materials, which the shader then reads.
 pub fn gpu_pt_scene_entries(
-    t: Painter,
+    t: pe_render.Painter,
     frame_buf: pe_gpu_abi.Buffer,
     include_params: bool,
 ) -> Result<Vec<pe_gpu_abi.BindGroupEntry>, str> {
     let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(20u64)
-    out.push(whole(0u32, frame_buf))
-    for i in 0u64..t.reads.len() {
-        let e = t.reads[i]
+    out.push(pe_render.whole(0u32, frame_buf))
+    let reads = t.scene_reads()
+    for i in 0u64..reads.len() {
+        let e = reads[i]
         if e.binding == 0u32 { continue }
         let keep = gpu_pt_in_list(PT_SCENE_BINDINGS, e.binding)
             || (t.wear.has_finer() && (e.binding == 35u32 || e.binding == 36u32))
         if keep { out.push(e) }
     }
-    if include_params { out.push(whole(16u32, t.own_rows()?)) }
+    if include_params { out.push(pe_render.whole(16u32, t.own_rows()?)) }
     .Ok(move out)
 }
 
@@ -568,19 +569,19 @@ pub fn gpu_pt_scene_entries(
 /// clears `rtt[0]`, enables `SHADE_AREA_LIGHTS | SHADE_VERTEX_TANGENTS | SHADE_LIGHT_PROFILES | SHADE_LOCAL_MAPS`,
 /// and writes `ScreenGraph` entity tags & custom material parameters when present.
 pub fn gpu_pt_make_frame_block(
-    t: Painter,
+    t: pe_render.Painter,
     entity_ids: [str],
     graph: Option<world.ScreenGraph>,
-) -> FrameBlock {
-    let f = FrameBlock { bytes: t.last.bytes.clone() }
-    f.word(OFF_FRAME_RTT, 0u32)
-    let cur_sh = frame_word_at(f, OFF_FRAME_SHADING)
-    let wanted_sh = cur_sh | SHADE_AREA_LIGHTS | SHADE_VERTEX_TANGENTS | SHADE_LIGHT_PROFILES | SHADE_LOCAL_MAPS
-    f.word(OFF_FRAME_SHADING, wanted_sh)
+) -> pe_render.FrameBlock {
+    let f = pe_render.FrameBlock { bytes: t.last.bytes.clone() }
+    f.word(pe_render.OFF_FRAME_RTT, 0u32)
+    let cur_sh = pe_render.frame_word_at(f, pe_render.OFF_FRAME_SHADING)
+    let wanted_sh = cur_sh | pe_render.SHADE_AREA_LIGHTS | pe_render.SHADE_VERTEX_TANGENTS | pe_render.SHADE_LIGHT_PROFILES | pe_render.SHADE_LOCAL_MAPS
+    f.word(pe_render.OFF_FRAME_SHADING, wanted_sh)
     // Terrain-only graphs have no entity IDs but still carry material
     // parameters. Use the same animated endpoints as the live renderer.
     if graph is .Some(g) {
-        write_graph_targets(mut f.bytes, g, entity_ids, t.extras.screen.moves)
+        pe_render.write_graph_targets(mut f.bytes, g, entity_ids, t.extras.screen.moves)
     }
     f
 }
@@ -633,27 +634,86 @@ pub struct GpuPathScene {
     pub scene_entries: Vec<pe_gpu_abi.BindGroupEntry>
 }
 
-priv fn pt_alloc_buf(mut k: Keeper, kind: Pool, label: str, size: u64, usage: u32) -> Result<pe_gpu_abi.Buffer, str> {
+priv fn pt_alloc_buf(mut k: pe_render.Keeper, kind: pe_render.Pool, tag: str, size: u64, usage: u32) -> Result<pe_gpu_abi.Buffer, str> {
     let sz = std.num.max(size, 16u64)
-    let b = k.buffer(kind, label.clone(), sz, usage) catch {
-        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
-        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
-        e => return .Err("${label}: ${e}")
+    let b = k.buffer(kind, tag, sz, usage) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("${tag}: ${e}")
     }
     .Ok(b)
 }
 
-priv fn pt_fill_buf(mut k: Keeper, kind: Pool, label: str, usage: u32, bytes: [u8]) -> Result<pe_gpu_abi.Buffer, str> {
-    let b = k.filled(kind, label.clone(), usage, bytes) catch {
-        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
-        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
-        e => return .Err("${label}: ${e}")
+priv fn pt_fill_buf(mut k: pe_render.Keeper, kind: pe_render.Pool, tag: str, usage: u32, bytes: [u8]) -> Result<pe_gpu_abi.Buffer, str> {
+    let b = k.filled(kind, tag, usage, bytes) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("${tag}: ${e}")
     }
     .Ok(b)
 }
 
 priv fn pt_is_leafy_scenery(kind: u32) -> bool {
     kind == 2u32 || kind == 3u32 || kind == 11u32 || kind == 22u32 || kind == 23u32 || (kind >= 29u32 && kind < 64u32)
+}
+
+priv struct FarPathPart {
+    vertices: pe_gpu_abi.Buffer
+    indices: Option<pe_gpu_abi.Buffer>
+    copies: Option<pe_gpu_abi.Buffer>
+    phase: [f32; 2]
+    list: PathChunkList
+}
+
+priv fn pt_far_field_parts(f: pe_render.FarField, mut next: u32) -> Vec<FarPathPart> {
+    let meshes = f.capture_meshes()
+    let inst_flags = f.capture_instance_flags()
+    let parts = Vec.with_capacity<FarPathPart>(meshes.len())
+    for i in 0u64..meshes.len() {
+        let m = meshes[i]
+        let list = PathChunkList.new()
+        if m.copies is .None {
+            list.add(0u32, m.index_count, 0u32, PT_FLAG_SHADE, mut next)
+        } else {
+            for j in m.first_instance..(m.first_instance + m.instance_count) {
+                let raw = inst_flags[j.to_u64()]
+                let fl = PT_FLAG_SHADE
+                if (raw & pe_render.FAR_CAPTURE_FLAG_ALPHA_TEST) != 0u32 { fl |= PT_FLAG_TEST }
+                if (raw & pe_render.FAR_CAPTURE_FLAG_LEAF) != 0u32 { fl |= PT_FLAG_LEAF }
+                list.add(0u32, m.index_count, j, fl, mut next)
+            }
+        }
+        parts.push(FarPathPart {
+            vertices: m.vertices, indices: .Some(m.indices), copies: m.copies, phase: m.phase, list: move list
+        })
+    }
+    parts
+}
+
+priv fn pt_capture_scenery(
+    t: pe_render.Painter,
+    p: pe_render.Picture,
+    mut props: Vec<PathPropGpu>,
+    mut list: PathChunkList,
+    mut next: u32,
+) {
+    let eye = PathEye { at: p.lens.eye, px: p.lens.sight().pixels, near: p.lens.near, coarser: 1.0f32, limit: p.cluster_error }
+    if !t.has_scenery_props() {
+        path_scene_scenery(p.scenery.clusters.view_of(), [], .None, [], eye, mut props, mut list, mut next)
+        return
+    }
+    let snaps = t.scenery_prop_groups()
+    let protos = Vec.with_capacity<PathPrototype>(snaps.len())
+    for gi in 0u64..snaps.len() {
+        let sg: view pe_render.SceneryPropGroupSnapshot = snaps[gi]
+        let insts = Vec.with_capacity<PathPrototypeInstance>(sg.instances.len())
+        for ii in 0u64..sg.instances.len() {
+            let s: view pe_render.SceneryPropInstanceSnapshot = sg.instances[ii]
+            insts.push(PathPrototypeInstance { matrix: s.matrix, color: s.color, tag: s.tag, shadow: s.shadow })
+        }
+        protos.push(PathPrototype { id: sg.id, instances: move insts })
+    }
+    path_scene_scenery(p.scenery.clusters.view_of(), protos.view_of(), t.scenery_prop_cuts(), t.scenery_prop_hierarchy(), eye, mut props, mut list, mut next)
 }
 
 /// Encodes REAL GPU `capture_models` (and `capture_props` for non-void scenery) on `Painter`,
@@ -666,10 +726,10 @@ pub struct GivenSurface {
 }
 
 pub fn gpu_pt_encode_capture(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
-    picture: Picture,
+    picture: pe_render.Picture,
     proj: world.Project,
     graph: Option<world.ScreenGraph>,
     bake: bool,
@@ -679,18 +739,18 @@ pub fn gpu_pt_encode_capture(
 }
 
 /// The capture of a picture whose light is baked: all but what moves.
-pub fn gpu_pt_encode_bake_capture(t: Painter, mut k: Keeper, kernels: GpuPathBakeKernels, picture: Picture, proj: world.Project, graph: Option<world.ScreenGraph>) -> Result<GpuPathCaptureState, str> {
+pub fn gpu_pt_encode_bake_capture(t: pe_render.Painter, mut k: pe_render.Keeper, kernels: GpuPathBakeKernels, picture: pe_render.Picture, proj: world.Project, graph: Option<world.ScreenGraph>) -> Result<GpuPathCaptureState, str> {
     let c = kernels.capture
     gpu_pt_encode_scene_capture(t, mut k, c.models, c.movers.view_of(), c.props, .Some(c.field), picture, proj, graph, true)
 }
 
 pub fn gpu_pt_encode_capture_with_pipelines(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     capture_models: pe_gpu_abi.ComputePipeline,
     movers: [PathMover],
     capture_props: pe_gpu_abi.ComputePipeline,
-    picture: Picture,
+    picture: pe_render.Picture,
     proj: world.Project,
     graph: Option<world.ScreenGraph>,
     bake: bool,
@@ -699,13 +759,13 @@ pub fn gpu_pt_encode_capture_with_pipelines(
 }
 
 priv fn gpu_pt_encode_scene_capture(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     capture_models: pe_gpu_abi.ComputePipeline,
     movers: [PathMover],
     capture_props: pe_gpu_abi.ComputePipeline,
     capture_field: Option<[pe_gpu_abi.ComputePipeline; 2]>,
-    picture: Picture,
+    picture: pe_render.Picture,
     proj: world.Project,
     graph: Option<world.ScreenGraph>,
     bake: bool,
@@ -718,7 +778,7 @@ priv fn gpu_pt_encode_scene_capture(
 
     // Build per-placement instances buffer (192B each) and capture chunks in `picture.models.placed` order!
     let n_placed = picture.models.placed.len()
-    let instances_bytes = Vec.with_capacity<u8>(std.num.max(n_placed, 1u64) * OBJECT_BYTES)
+    let instances_bytes = Vec.with_capacity<u8>(std.num.max(n_placed, 1u64) * pe_render.OBJECT_BYTES)
     // Each mover has a list of its own, and the last one is for all other models.
     let model_lists = [PathChunkList.new() for _ in 0u64..movers.len() + 1u64]
     let glass_groups = Vec.new<(bool, Vec<u32>)>()
@@ -727,9 +787,12 @@ priv fn gpu_pt_encode_scene_capture(
     let next_tri = 0u32
     let row_count = 0u32
 
+    let crowd_stands = t.crowd_stands()
+    let crowd_glazed = t.crowd_glazed()
+    let crowd_glass = t.crowd_glass()
     for i in 0u64..n_placed {
         let one = picture.models.placed[i]
-        let stand = t.crowd.stands[i]
+        let stand = crowd_stands[i]
         let first_idx = stand[0u64]
         let idx_count = stand[1u64]
         let slab_row = stand[2u64]
@@ -745,10 +808,10 @@ priv fn gpu_pt_encode_scene_capture(
         let casts = if is_glass { gpu_pt_visual_casts_shadow(proj, one.tag) } else { one.casts }
 
         let glass_depth = if is_glass {
-            let gz = t.crowd.glazed[i]
-            if gz > 0u32 && (gz - 1u32).to_u64() < t.crowd.glass.len() {
+            let gz = crowd_glazed[i]
+            if gz > 0u32 && (gz - 1u32).to_u64() < crowd_glass.len() {
                 let sc = pe_math.Vec3.new(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length())
-                match t.crowd.glass[(gz - 1u32).to_u64()].depth {
+                match crowd_glass[(gz - 1u32).to_u64()].depth {
                     .Some(d) => pe_math.f32_clamp(d.at(sc), 0.005f32, 0.75f32)
                     .None => gpu_pt_glass_depth(one, picture.models.meshes.view_of())
                 }
@@ -765,7 +828,7 @@ priv fn gpu_pt_encode_scene_capture(
         let flags = path_model_flags(turned, casts, one.look.blend, one.look.opacity, one.look.cutoff, traits, family, weight_steps.to_f32())
         if one.look.holes { flags |= PT_FLAG_TEST }
         let which = movers.len()
-        if traits & PROGRAM_MOVES != 0u32 {
+        if traits & pe_render.PROGRAM_MOVES != 0u32 {
             let .Some(mover) = path_mover_of(movers, own) else { return .Err("the path tracer has no capture for material number ${own}, which moves vertices") }
             which = mover
         }
@@ -790,12 +853,12 @@ priv fn gpu_pt_encode_scene_capture(
     let scenery_ranges = Vec.new<(u32, u32)>()
     let props = Vec.new<PathPropGpu>()
     let start_terrain = next_tri
-    t.scenery.capture(picture, mut props, mut fixed_list, mut next_tri)
+    pt_capture_scenery(t, picture, mut props, mut fixed_list, mut next_tri)
     if next_tri > start_terrain { scenery_ranges.push((start_terrain, next_tri)) }
 
     let before_field = next_tri
     let field = if capture_field is .Some(_) {
-        t.extras.far_field.path_parts(mut next_tri)
+        pt_far_field_parts(t.extras.far_field, mut next_tri)
     } else { Vec.new<FarPathPart>() }
     let field_tris = next_tri - before_field
     for surface in surfaces {
@@ -850,11 +913,11 @@ priv fn gpu_pt_encode_scene_capture(
             if chunks == 0u32 { continue }
             let pipeline = capture_models
             let scene = [
-                whole(0u32, frame_buf), whole(14u32, t.crowd.joints), whole(15u32, inst_buf), whole(26u32, t.crowd.deltas), whole(60u32, t.crowd.vertices),
+                pe_render.whole(0u32, frame_buf), pe_render.whole(14u32, t.crowd_joints()), pe_render.whole(15u32, inst_buf), pe_render.whole(26u32, t.crowd_deltas()), pe_render.whole(60u32, t.crowd_vertices()),
             ].to_vec()
             if li < movers.len() {
                 pipeline = movers[li].capture
-                if movers[li].params { scene.push(whole(16u32, t.own_rows()?)) }
+                if movers[li].params { scene.push(pe_render.whole(16u32, t.own_rows()?)) }
             }
             k.dev.queue_write_buffer(mesh_buf, listed * 4u32, std.pod.vec_as_bytes<PathChunkGpu>(model_lists[li].chunks)) catch { err => return .Err("model chunks upload: ${err}") }
             let cap_u = PathCaptureUniformGpu {
@@ -864,7 +927,7 @@ priv fn gpu_pt_encode_scene_capture(
             let cap_buf = pt_fill_buf(mut k, .Rest, "path capture models uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
             let g0 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene.view_of()) catch { err => return .Err("capture_models g0: ${err}") }
             let g1 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-                whole(1u32, t.crowd.indices), whole(3u32, points_buf), whole(4u32, mesh_buf), whole(6u32, cap_buf),
+                pe_render.whole(1u32, t.crowd_indices()), pe_render.whole(3u32, points_buf), pe_render.whole(4u32, mesh_buf), pe_render.whole(6u32, cap_buf),
             ]) catch { err => return .Err("capture_models g1: ${err}") }
             encode_path_capture(mut e, pipeline, g0, g1, chunks)
             listed += chunks * PT_CHUNK_WORDS.to_u32()
@@ -872,8 +935,8 @@ priv fn gpu_pt_encode_scene_capture(
     }
 
     if !fixed_list.chunks.is_empty() {
-        let sv_buf = t.scenery.vertices
-        let si_buf = t.scenery.indices
+        let sv_buf = t.scenery_vertices()
+        let si_buf = t.scenery_indices()
         let prop_buf = pt_fill_buf(mut k, .Geometry, "path scenery props", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathPropGpu>(props))?
         let chunk_bytes = std.pod.vec_as_bytes<PathChunkGpu>(fixed_list.chunks)
         k.dev.queue_write_buffer(mesh_buf, listed_fixed * 4u32, chunk_bytes) catch { err => return .Err("scenery chunks upload: ${err}") }
@@ -885,10 +948,10 @@ priv fn gpu_pt_encode_scene_capture(
         }
         let cap_buf = pt_fill_buf(mut k, .Rest, "path capture props uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
         let g0 = k.dev.create_bind_group(capture_props.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, frame_buf),
+            pe_render.whole(0u32, frame_buf),
         ]) catch { err => return .Err("capture_props g0: ${err}") }
         let g1 = k.dev.create_bind_group(capture_props.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-            whole(0u32, sv_buf), whole(1u32, si_buf), whole(3u32, points_buf), whole(4u32, mesh_buf), whole(5u32, prop_buf), whole(6u32, cap_buf),
+            pe_render.whole(0u32, sv_buf), pe_render.whole(1u32, si_buf), pe_render.whole(3u32, points_buf), pe_render.whole(4u32, mesh_buf), pe_render.whole(5u32, prop_buf), pe_render.whole(6u32, cap_buf),
         ]) catch { err => return .Err("capture_props g1: ${err}") }
         encode_path_capture(mut e, capture_props, g0, g1, fixed_list.chunks.len().to_u32())
     }
@@ -912,17 +975,17 @@ priv fn gpu_pt_encode_scene_capture(
             let cap_buf = pt_fill_buf(mut k, .Rest, "path capture field uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathCaptureUniformGpu>(cap_u).view_of())?
             let scene = Vec.new<pe_gpu_abi.BindGroupEntry>()
             let own = Vec.new<pe_gpu_abi.BindGroupEntry>()
-            own.push(whole(0u32, part.vertices))
-            if part.indices is .Some(indices) { own.push(whole(1u32, indices)) }
-            own.push(whole(3u32, points_buf))
-            own.push(whole(4u32, mesh_buf))
-            own.push(whole(6u32, cap_buf))
+            own.push(pe_render.whole(0u32, part.vertices))
+            if part.indices is .Some(indices) { own.push(pe_render.whole(1u32, indices)) }
+            own.push(pe_render.whole(3u32, points_buf))
+            own.push(pe_render.whole(4u32, mesh_buf))
+            own.push(pe_render.whole(6u32, cap_buf))
             let pipeline = pipes[0u64]
             if part.indices is .None && capture_given is .Some(pipe) { pipeline = pipe }
             if part.copies is .Some(rows) {
                 pipeline = pipes[1u64]
-                scene.push(whole(0u32, frame_buf))
-                own.push(whole(7u32, rows))
+                scene.push(pe_render.whole(0u32, frame_buf))
+                own.push(pe_render.whole(7u32, rows))
             }
             let g0 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene.view_of()) catch { err => return .Err("capture_field g0: ${err}") }
             let g1 = k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, own.view_of()) catch { err => return .Err("capture_field g1: ${err}") }
@@ -949,8 +1012,8 @@ priv fn gpu_pt_encode_scene_capture(
 /// paired glass panes (`shell.glb` / thin boxes), closed bodies, builds the 16-bin SAH BVH, and
 /// uploads `pt_nodes` and `pt_tris` to GPU!
 pub fn gpu_pt_finish_capture(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     cap: GpuPathCaptureState,
     points_raw: [u8],
     include_params: bool,
@@ -1079,8 +1142,8 @@ pub struct GpuPathTraceSession {
 }
 
 pub fn GpuPathTraceSession.create(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     scene: GpuPathScene,
     req: PathTraceRequest,
@@ -1104,7 +1167,7 @@ pub fn GpuPathTraceSession.create(
         | (if req.core.temporal_denoise { PT_SWITCH_TEMPORAL } else { 0u32 })
         | (if req.parts() { PT_SWITCH_PARTS } else { 0u32 })
     let (lens_r, lens_f) = match req.core.lens { .Some(l) => (l[0u64], l[1u64]), .None => (0.0f32, 0.0f32) }
-    let focal_px = pe_math.f32_max(t.last.row_at(OFF_FRAME_LENS).x, 1.0f32)
+    let focal_px = pe_math.f32_max(t.last.row_at(pe_render.OFF_FRAME_LENS).x, 1.0f32)
     let clamp_v = if req.has_clamp { req.core.clamp } else { 0.0f32 }
 
     let run_base = gpu_pt_make_run(
@@ -1129,22 +1192,22 @@ pub fn GpuPathTraceSession.create(
         err => return .Err("pt trace g0: ${err}")
     }
     let trace_g1 = k.dev.create_bind_group(kernels.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-        whole(0u32, scene.nodes_buf), whole(1u32, scene.tris_buf), whole(2u32, scene.mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
+        pe_render.whole(0u32, scene.nodes_buf), pe_render.whole(1u32, scene.tris_buf), pe_render.whole(2u32, scene.mesh_buf), pe_render.whole(3u32, sums_buf), pe_render.whole(4u32, run_buf),
     ]) catch {
         err => return .Err("pt trace g1: ${err}")
     }
     let noise_g0 = k.dev.create_bind_group(kernels.noise.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        whole(1u32, sums_buf), whole(2u32, show_buf), whole(3u32, noise_buf),
+        pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, show_buf), pe_render.whole(3u32, noise_buf),
     ]) catch {
         err => return .Err("pt noise g0: ${err}")
     }
     let pic_g0 = k.dev.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(1u32, sums_buf), whole(2u32, show_buf),
+        pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, show_buf),
     ]) catch {
         err => return .Err("pt pic g0: ${err}")
     }
     let resolve_g0 = k.dev.create_bind_group(kernels.resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        view(0u32, t.canvas.composed),
+        pe_render.view(0u32, t.composed_view()),
     ]) catch {
         err => return .Err("pt resolve g0: ${err}")
     }
@@ -1162,13 +1225,13 @@ pub fn GpuPathTraceSession.create(
         let cshow_u = gpu_pt_make_show_uniform(width, height, 1u32, true)
         let cshow_buf = pt_fill_buf(mut k, .Rest, "pt clean show uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathShowUniformGpu>(cshow_u).view_of())?
         let g0 = k.dev.create_bind_group(kernels.clean_ready.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, cu), whole(1u32, sums_buf), whole(2u32, cwork),
+            pe_render.whole(0u32, cu), pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, cwork),
         ]) catch { err => return .Err("pt clean_ready g0: ${err}") }
         let g1 = k.dev.create_bind_group(kernels.clean_picture.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, cu), whole(1u32, sums_buf), whole(2u32, cwork), whole(3u32, cout),
+            pe_render.whole(0u32, cu), pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, cwork), pe_render.whole(3u32, cout),
         ]) catch { err => return .Err("pt clean_picture g0: ${err}") }
         let sg = k.dev.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-            whole(1u32, cout), whole(2u32, cshow_buf),
+            pe_render.whole(1u32, cout), pe_render.whole(2u32, cshow_buf),
         ]) catch { err => return .Err("pt clean show g0: ${err}") }
         clean_u = .Some(cu)
         clean_out = .Some(cout)
@@ -1192,7 +1255,7 @@ pub fn GpuPathTraceSession.create(
 /// Encodes one tiled `path_trace` compute pass (with exact `rows | (first_gx << 16)` packing!).
 pub fn GpuPathTraceSession.encode_sample_band(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sample_idx: u32,
     row_start: u32,
@@ -1201,10 +1264,10 @@ pub fn GpuPathTraceSession.encode_sample_band(
     groups_x: u32,
 ) -> Result<(), str> {
     let run = s.run_base
-    run.size = u32x4(s.width, s.height, row_start, (rows & 0xffffu32) | (first_gx << 16u32))
+    run.size = pe_render.u32x4(s.width, s.height, row_start, (rows & 0xffffu32) | (first_gx << 16u32))
     let sa = std.simd.u32x4.to_array(run.sample)
-    run.sample = u32x4(sample_idx, sa[1u64], sa[2u64], sa[3u64])
-    run.places = u32x4(s.flat_words, s.switches, s.first_sample, 0u32)
+    run.sample = pe_render.u32x4(sample_idx, sa[1u64], sa[2u64], sa[3u64])
+    run.places = pe_render.u32x4(s.flat_words, s.switches, s.first_sample, 0u32)
     k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("pt run write: ${err}")
     }
@@ -1217,7 +1280,7 @@ pub fn GpuPathTraceSession.encode_sample_band(
 /// Encodes the GPU `path_noise` compute shader and copies 16x16 block stats to `noise_staging` (`GPU_PT_NOISE_READBACK`).
 pub fn GpuPathTraceSession.encode_noise(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     samples: u32,
 ) -> Result<(), str> {
@@ -1236,7 +1299,7 @@ pub fn GpuPathTraceSession.encode_noise(
 /// Encodes the REAL 2-pass GPU `path_clean.wgsl` denoiser (`clean_ready` then `clean_picture`).
 pub fn GpuPathTraceSession.encode_clean(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     samples: u32,
 ) -> Result<(), str> {
@@ -1258,7 +1321,7 @@ pub fn GpuPathTraceSession.encode_clean(
 /// into `read_staging` and requests `GPU_PT_SUMS_READBACK`.
 pub fn GpuPathTraceSession.encode_read_block(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     block_idx: u64,
     from_clean: bool,
 ) -> Result<(), str> {
@@ -1279,13 +1342,13 @@ pub fn GpuPathTraceSession.encode_read_block(
 /// and reads back `first_block` (`GPU_PT_PASS_READBACK`).
 pub fn GpuPathTraceSession.encode_view_pass(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     view_code: u32,
 ) -> Result<(), str> {
     let run = s.run_base
-    run.size = u32x4(s.width, s.height, 0u32, s.height)
-    run.places = u32x4(s.flat_words, s.switches, s.first_sample, view_code)
+    run.size = pe_render.u32x4(s.width, s.height, 0u32, s.height)
+    run.places = pe_render.u32x4(s.flat_words, s.switches, s.first_sample, view_code)
     k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("pt view run write: ${err}")
     }
@@ -1302,8 +1365,8 @@ pub fn GpuPathTraceSession.encode_view_pass(
 /// bloom / AgX / ACES grading / sRGB pipeline as real-time `Painter`!) -> `PICTURE_READBACK`.
 pub fn GpuPathTraceSession.encode_display_finish(
     s: GpuPathTraceSession,
-    mut t: Painter,
-    mut k: Keeper,
+    mut t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     samples: u32,
     use_clean: bool,
@@ -1318,26 +1381,9 @@ pub fn GpuPathTraceSession.encode_display_finish(
         s.pic_g0
     }
     let e = pe_gpu_abi.CommandEncoder.new()
-    encode_path_picture(mut e, kernels.picture, pic_bg, t.canvas.composed.id)
-    encode_path_resolve(mut e, kernels.resolve, s.resolve_g0, t.canvas.history[0u64].id)
-    t.finish.record(mut k, mut e, t.last, 0u64, t.canvas.shown) catch {
-        _ => return .Err("pt finish record failed")
-    }
-    let (pw, ph) = (t.shown[0u64], t.shown[1u64])
-    let row_bytes = (pw * 4u32 + 255u32) / 256u32 * 256u32
-    let psize = row_bytes.to_u64() * ph.to_u64()
-    if t.pixels is .None {
-        let pb = pt_alloc_buf(mut k, .Rest, "picture pixels", psize, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
-        t.pixels = .Some(pb)
-    }
-    if t.pixels is .Some(pixels) {
-        e.copy_image(
-            .Image { image: t.canvas.picture.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            .Texels { buffer: pixels.id, offset: 0u32, row_bytes, rows: ph },
-            [pw, ph, 1u32],
-        )
-        e.request_readback(PICTURE_READBACK, pixels, 0u32, psize.to_u32())
-    }
+    encode_path_picture(mut e, kernels.picture, pic_bg, t.composed_view().id)
+    encode_path_resolve(mut e, kernels.resolve, s.resolve_g0, t.history_view(0u64).id)
+    t.record_finish_and_readback(mut k, mut e, 0u64)?
     let _ = k.submit(e) catch { err => return .Err("pt display submit: ${err}") }
     .Ok(())
 }
@@ -1362,7 +1408,7 @@ pub struct GpuPathBakeSession {
 }
 
 pub fn GpuPathBakeSession.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakeKernels,
     move scene: GpuPathScene,
     initial_bytes: u64,
@@ -1382,7 +1428,7 @@ pub fn GpuPathBakeSession.create(
     let run_buf = pt_fill_buf(mut k, .Rest, "bake run uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathRunGpu>(run_base).view_of())?
 
     let own_entries: [pe_gpu_abi.BindGroupEntry; 5] = [
-        whole(0u32, scene.nodes_buf), whole(1u32, scene.tris_buf), whole(2u32, scene.mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
+        pe_render.whole(0u32, scene.nodes_buf), pe_render.whole(1u32, scene.tris_buf), pe_render.whole(2u32, scene.mesh_buf), pe_render.whole(3u32, sums_buf), pe_render.whole(4u32, run_buf),
     ]
     let bake_g0 = k.dev.create_bind_group(kernels.bake.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene.scene_entries.view_of()) catch { err => return .Err("bake g0: ${err}") }
     let bake_g1 = k.dev.create_bind_group(kernels.bake.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, own_entries) catch { err => return .Err("bake g1: ${err}") }
@@ -1400,7 +1446,7 @@ pub fn GpuPathBakeSession.create(
 /// Ensures `sums_buf` & `staging_buf` hold at least `needed_bytes`, rebinding group 1 if grown.
 pub fn GpuPathBakeSession.ensure_capacity(
     mut b: GpuPathBakeSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakeKernels,
     needed_bytes: u64,
 ) -> Result<(), str> {
@@ -1409,7 +1455,7 @@ pub fn GpuPathBakeSession.ensure_capacity(
     let sums_buf = pt_alloc_buf(mut k, .Rest, "bake sums", cap_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)?
     let staging_buf = pt_alloc_buf(mut k, .Rest, "bake readback", cap_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
     let own_entries: [pe_gpu_abi.BindGroupEntry; 5] = [
-        whole(0u32, b.scene.nodes_buf), whole(1u32, b.scene.tris_buf), whole(2u32, b.scene.mesh_buf), whole(3u32, sums_buf), whole(4u32, b.run_buf),
+        pe_render.whole(0u32, b.scene.nodes_buf), pe_render.whole(1u32, b.scene.tris_buf), pe_render.whole(2u32, b.scene.mesh_buf), pe_render.whole(3u32, sums_buf), pe_render.whole(4u32, b.run_buf),
     ]
     b.bake_g1 = k.dev.create_bind_group(kernels.bake.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, own_entries) catch { err => return .Err("bake grow g1: ${err}") }
     b.air_g1 = k.dev.create_bind_group(kernels.air.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, own_entries) catch { err => return .Err("air grow g1: ${err}") }
@@ -1423,7 +1469,7 @@ pub fn GpuPathBakeSession.ensure_capacity(
 /// Uploads initial `pt_sums` rows (`surface`: N*28 floats, `air`: N*36 floats, `mirror`: N*8 floats).
 pub fn GpuPathBakeSession.upload_rows(
     mut b: GpuPathBakeSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakeKernels,
     rows_f32: [f32],
 ) -> Result<u64, str> {
@@ -1439,7 +1485,7 @@ pub fn GpuPathBakeSession.upload_rows(
 /// over `[first .. first + count)` of `total` items!
 pub fn GpuPathBakeSession.encode_dispatch(
     b: GpuPathBakeSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakeKernels,
     kind: u32,
     total: u32,
@@ -1453,11 +1499,11 @@ pub fn GpuPathBakeSession.encode_dispatch(
 ) -> Result<(), str> {
     if count == 0u32 { return .Ok(()) }
     let run = b.run_base
-    run.size = u32x4(total, 0u32, first, count)
-    run.sample = u32x4(sample_idx, bounces, seed, b.scene.total_tris)
-    run.places = u32x4(b.scene.flat_words, 0u32, 0u32, 0u32)
-    run.limits = f32x4(clamp_v, 0.0f32, 0.0f32, 0.0f32)
-    run.world = f32x4(0.0f32, 0.0f32, 0.0f32, reach)
+    run.size = pe_render.u32x4(total, 0u32, first, count)
+    run.sample = pe_render.u32x4(sample_idx, bounces, seed, b.scene.total_tris)
+    run.places = pe_render.u32x4(b.scene.flat_words, 0u32, 0u32, 0u32)
+    run.limits = pe_render.f32x4(clamp_v, 0.0f32, 0.0f32, 0.0f32)
+    run.world = pe_render.f32x4(0.0f32, 0.0f32, 0.0f32, reach)
     k.dev.queue_write_buffer(b.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("bake run upload: ${err}")
     }
@@ -1476,7 +1522,7 @@ pub fn GpuPathBakeSession.encode_dispatch(
 /// Copies `bytes` of accumulated `sums_buf` to `staging_buf` and emits `GPU_PT_BAKE_READBACK`.
 pub fn GpuPathBakeSession.encode_readback(
     b: GpuPathBakeSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     bytes: u64,
 ) -> Result<(), str> {
     if bytes == 0u64 { return .Ok(()) }
@@ -2014,7 +2060,7 @@ fn path_baked_view(@builtin(global_invocation_id) gid:vec3u){
 
 /// Appends `WGSL_PATH_BAKED_VIEW` right after `path_trace.wgsl` (`path_trace_source`).
 pub fn path_baked_view_source(trace_raw: str) -> str {
-    join_text([trace_raw.clone(), WGSL_PATH_BAKED_VIEW])
+    pe_render.join_text([trace_raw.clone(), WGSL_PATH_BAKED_VIEW])
 }
 
 /// Real GPU pipelines for BOTH baked-light rendering (`path_baked_view`) AND path tracing
@@ -2040,25 +2086,25 @@ pub struct GpuPathBakedKernels {
 
 /// Compiles `path_capture`, `path_trace + path_baked_view`, `path_show`, and `path_clean` ONCE on `k.dev`.
 pub fn GpuPathBakedKernels.create(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     graph: Option<world.ScreenGraph>,
     materials: Option<world.MaterialLibrary>,
     plugins: [(str, str)],
-    models: Models,
+    models: pe_render.Models,
 ) -> Result<GpuPathBakedKernels, str> {
-    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
+    let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals_config(), graph)?
     let PathCapture { models: capture_models, movers, props: capture_props, field: capture_field, .. } = PathCapture.of(mut k, forward, materials, models)?
     let (trace_raw, _) = path_trace_source(forward, false, materials, plugins)?
     let combined_raw = path_baked_view_source(trace_raw)
-    let combined_wgsl = linked_text(combined_raw, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("baked view mark `${mark}` found ${found} times")
+    let combined_wgsl = pe_render.linked_text(combined_raw, pe_render.TextOptions { lighting: true }) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("baked view mark `${mark}` found ${found} times")
     }
-    let show_wgsl = linked_text(path_show_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("baked show mark `${mark}` found ${found} times")
+    let show_wgsl = pe_render.linked_text(path_show_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("baked show mark `${mark}` found ${found} times")
     }
-    let clean_wgsl = linked_text(path_clean_source(), TextOptions {}) catch {
-        ShaderError.Mark { mark, found } => return .Err("baked clean mark `${mark}` found ${found} times")
+    let clean_wgsl = pe_render.linked_text(path_clean_source(), pe_render.TextOptions {}) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("baked clean mark `${mark}` found ${found} times")
     }
 
     let comb_sm = k.dev.create_shader_module("baked + trace", combined_wgsl) catch { e => return .Err("baked+trace module: ${e}") }
@@ -2154,7 +2200,7 @@ priv fn gpu_baked_point(raw: [u8], at: u64) -> pe_math.Vec3 {
 /// Uploads `PELIGHT1` lightmaps, `PBUV1` triangle UV mappings, 16-word `Probe` air grid, and
 /// box-projected reflection cubemap pyramids into `@group(2)` storage buffers!
 pub fn gpu_pt_upload_baked_buffers(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     points_raw: [u8],
     total_tris: u32,
     kept: art.KeptLight,
@@ -2285,8 +2331,8 @@ pub struct GpuPathBakedSession {
 }
 
 pub fn GpuPathBakedSession.create(
-    t: Painter,
-    mut k: Keeper,
+    t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakedKernels,
     scene: GpuPathScene,
     baked: GpuBakedBuffers,
@@ -2295,7 +2341,7 @@ pub fn GpuPathBakedSession.create(
 ) -> Result<GpuPathBakedSession, str> {
     let block_bytes = width.to_u64() * height.to_u64() * 16u64
     let sums_buf = pt_alloc_buf(mut k, .Rest, "pb sums", block_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
-    let focal_px = pe_math.f32_max(t.last.row_at(OFF_FRAME_LENS).x, 1.0f32)
+    let focal_px = pe_math.f32_max(t.last.row_at(pe_render.OFF_FRAME_LENS).x, 1.0f32)
     let run_base = gpu_pt_make_run(
         [width, height, 0u32, height],
         [0u32, 0u32, 0u32, scene.total_tris],
@@ -2312,23 +2358,23 @@ pub fn GpuPathBakedSession.create(
         err => return .Err("pb g0: ${err}")
     }
     let g1 = k.dev.create_bind_group(kernels.baked_view.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
-        whole(0u32, scene.nodes_buf), whole(1u32, scene.tris_buf), whole(2u32, scene.mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
+        pe_render.whole(0u32, scene.nodes_buf), pe_render.whole(1u32, scene.tris_buf), pe_render.whole(2u32, scene.mesh_buf), pe_render.whole(3u32, sums_buf), pe_render.whole(4u32, run_buf),
     ]) catch {
         err => return .Err("pb g1: ${err}")
     }
     let g2 = k.dev.create_bind_group(kernels.baked_view.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 2u32, [
-        whole(0u32, baked.tri_uv_buf), whole(1u32, baked.texels_buf),
-        whole(2u32, baked.probes_buf), whole(3u32, baked.cubes_buf),
+        pe_render.whole(0u32, baked.tri_uv_buf), pe_render.whole(1u32, baked.texels_buf),
+        pe_render.whole(2u32, baked.probes_buf), pe_render.whole(3u32, baked.cubes_buf),
     ]) catch {
         err => return .Err("pb g2: ${err}")
     }
     let pic_g0 = k.dev.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(1u32, sums_buf), whole(2u32, show_buf),
+        pe_render.whole(1u32, sums_buf), pe_render.whole(2u32, show_buf),
     ]) catch {
         err => return .Err("pb pic g0: ${err}")
     }
     let resolve_g0 = k.dev.create_bind_group(kernels.resolve.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        view(0u32, t.canvas.composed),
+        pe_render.view(0u32, t.composed_view()),
     ]) catch {
         err => return .Err("pb resolve g0: ${err}")
     }
@@ -2340,13 +2386,13 @@ pub fn GpuPathBakedSession.create(
 /// in ONE single Metal/Vulkan/DX12 command buffer!
 pub fn GpuPathBakedSession.encode_render_and_finish(
     s: GpuPathBakedSession,
-    mut t: Painter,
-    mut k: Keeper,
+    mut t: pe_render.Painter,
+    mut k: pe_render.Keeper,
     kernels: GpuPathBakedKernels,
 ) -> Result<(), str> {
-    let focal_px = pe_math.f32_max(t.last.row_at(OFF_FRAME_LENS).x, 1.0f32)
+    let focal_px = pe_math.f32_max(t.last.row_at(pe_render.OFF_FRAME_LENS).x, 1.0f32)
     let run = s.run_base
-    run.limits = f32x4(0.0f32, 1.0f32 / focal_px, 0.0f32, 0.0f32)
+    run.limits = pe_render.f32x4(0.0f32, 1.0f32 / focal_px, 0.0f32, 0.0f32)
     k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
         err => return .Err("pb run write: ${err}")
     }
@@ -2362,26 +2408,9 @@ pub fn GpuPathBakedSession.encode_render_and_finish(
     e.dispatch_workgroups(gx, gy, 1u32)
     e.end_compute_pass()
 
-    encode_path_picture(mut e, kernels.picture, s.pic_g0, t.canvas.composed.id)
-    encode_path_resolve(mut e, kernels.resolve, s.resolve_g0, t.canvas.history[0u64].id)
-    t.finish.record(mut k, mut e, t.last, 0u64, t.canvas.shown) catch {
-        _ => return .Err("pb finish record failed")
-    }
-    let (pw, ph) = (t.shown[0u64], t.shown[1u64])
-    let row_bytes = (pw * 4u32 + 255u32) / 256u32 * 256u32
-    let psize = row_bytes.to_u64() * ph.to_u64()
-    if t.pixels is .None {
-        let pb = pt_alloc_buf(mut k, .Rest, "picture pixels", psize, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
-        t.pixels = .Some(pb)
-    }
-    if t.pixels is .Some(pixels) {
-        e.copy_image(
-            .Image { image: t.canvas.picture.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            .Texels { buffer: pixels.id, offset: 0u32, row_bytes, rows: ph },
-            [pw, ph, 1u32],
-        )
-        e.request_readback(PICTURE_READBACK, pixels, 0u32, psize.to_u32())
-    }
+    encode_path_picture(mut e, kernels.picture, s.pic_g0, t.composed_view().id)
+    encode_path_resolve(mut e, kernels.resolve, s.resolve_g0, t.history_view(0u64).id)
+    t.record_finish_and_readback(mut k, mut e, 0u64)?
     let _ = k.submit(e) catch { err => return .Err("pb render submit: ${err}") }
     .Ok(())
 }
@@ -2417,7 +2446,7 @@ pub struct GpuSvgfTemporalState {
 }
 
 priv fn gpu_svgf_build_bgs(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
     hist_bufs: [pe_gpu_abi.Buffer; 2],
@@ -2427,26 +2456,26 @@ priv fn gpu_svgf_build_bgs(
     u_temporal: pe_gpu_abi.Buffer,
     u_atrous: [pe_gpu_abi.Buffer; 4],
 ) -> Result<([pe_gpu_abi.BindGroup; 2], [pe_gpu_abi.BindGroup; 2], [[pe_gpu_abi.BindGroup; 4]; 2]), str> {
-    let make_slot = |mut kk: Keeper, read_slot: u64, write_slot: u64| -> Result<(pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup, [pe_gpu_abi.BindGroup; 4]), str> {
+    let make_slot = |mut kk: pe_render.Keeper, read_slot: u64, write_slot: u64| -> Result<(pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup, [pe_gpu_abi.BindGroup; 4]), str> {
         let hr = hist_bufs[read_slot]
         let hw = hist_bufs[write_slot]
         let tbg = kk.dev.create_bind_group(kernels.svgf_temporal.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(1u32, sums_buf), whole(4u32, u_temporal), whole(5u32, hr), whole(6u32, hw),
+            pe_render.whole(1u32, sums_buf), pe_render.whole(4u32, u_temporal), pe_render.whole(5u32, hr), pe_render.whole(6u32, hw),
         ]) catch { err => return .Err("svgf temporal bg: ${err}") }
         let mbg = kk.dev.create_bind_group(kernels.svgf_moments.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(4u32, u_temporal), whole(5u32, hw), whole(7u32, ping_buf),
+            pe_render.whole(4u32, u_temporal), pe_render.whole(5u32, hw), pe_render.whole(7u32, ping_buf),
         ]) catch { err => return .Err("svgf moments bg: ${err}") }
         let a0 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(1u32, sums_buf), whole(4u32, u_atrous[0u64]), whole(5u32, hw), whole(8u32, ping_buf), whole(7u32, pong_buf),
+            pe_render.whole(1u32, sums_buf), pe_render.whole(4u32, u_atrous[0u64]), pe_render.whole(5u32, hw), pe_render.whole(8u32, ping_buf), pe_render.whole(7u32, pong_buf),
         ]) catch { err => return .Err("svgf atrous0 bg: ${err}") }
         let a1 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(1u32, sums_buf), whole(4u32, u_atrous[1u64]), whole(5u32, hw), whole(8u32, pong_buf), whole(7u32, ping_buf),
+            pe_render.whole(1u32, sums_buf), pe_render.whole(4u32, u_atrous[1u64]), pe_render.whole(5u32, hw), pe_render.whole(8u32, pong_buf), pe_render.whole(7u32, ping_buf),
         ]) catch { err => return .Err("svgf atrous1 bg: ${err}") }
         let a2 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(1u32, sums_buf), whole(4u32, u_atrous[2u64]), whole(5u32, hw), whole(8u32, ping_buf), whole(7u32, pong_buf),
+            pe_render.whole(1u32, sums_buf), pe_render.whole(4u32, u_atrous[2u64]), pe_render.whole(5u32, hw), pe_render.whole(8u32, ping_buf), pe_render.whole(7u32, pong_buf),
         ]) catch { err => return .Err("svgf atrous2 bg: ${err}") }
         let a3 = kk.dev.create_bind_group(kernels.svgf_atrous.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(1u32, sums_buf), whole(4u32, u_atrous[3u64]), whole(5u32, hw), whole(8u32, pong_buf), whole(7u32, out_buf),
+            pe_render.whole(1u32, sums_buf), pe_render.whole(4u32, u_atrous[3u64]), pe_render.whole(5u32, hw), pe_render.whole(8u32, pong_buf), pe_render.whole(7u32, out_buf),
         ]) catch { err => return .Err("svgf atrous3 bg: ${err}") }
         .Ok((tbg, mbg, [a0, a1, a2, a3]))
     }
@@ -2456,7 +2485,7 @@ priv fn gpu_svgf_build_bgs(
 }
 
 pub fn GpuSvgfTemporalState.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
     width: u32,
@@ -2480,7 +2509,7 @@ pub fn GpuSvgfTemporalState.create(
     let show_u = gpu_pt_make_show_uniform(width, height, 1u32, true)
     let show_buf = pt_fill_buf(mut k, .Rest, "svgf show uniform", gpu.BUF_UNIFORM, std.pod.to_bytes<PathShowUniformGpu>(show_u).view_of())?
     let show_bg = k.dev.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(1u32, out_buf), whole(2u32, show_buf),
+        pe_render.whole(1u32, out_buf), pe_render.whole(2u32, show_buf),
     ]) catch { err => return .Err("svgf show bg: ${err}") }
 
     let hist_bufs: [pe_gpu_abi.Buffer; 2] = [hist0, hist1]
@@ -2500,7 +2529,7 @@ pub fn GpuSvgfTemporalState.create(
 
 pub fn GpuSvgfTemporalState.rebind_sums(
     mut st: GpuSvgfTemporalState,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
 ) -> Result<(), str> {
@@ -2523,7 +2552,7 @@ pub fn GpuSvgfTemporalState.rebind_sums(
     .Ok(())
 }
 
-pub fn GpuSvgfTemporalState.release(st: GpuSvgfTemporalState, mut k: Keeper) {
+pub fn GpuSvgfTemporalState.release(st: GpuSvgfTemporalState, mut k: pe_render.Keeper) {
     k.let_go([
         st.temporal_bg[0u64].lease, st.temporal_bg[1u64].lease,
         st.moments_bg[0u64].lease, st.moments_bg[1u64].lease,
@@ -2596,7 +2625,7 @@ pub fn GpuPathTracer.reset_temporal(mut pt: GpuPathTracer) {
 /// Returns `true` when temporal history was reset for this frame.
 pub fn GpuPathTracer.apply_camera_reprojection(
     mut pt: GpuPathTracer,
-    mut frame: FrameBlock,
+    mut frame: pe_render.FrameBlock,
     curr_view_proj: pe_math.Mat4,
     curr_eye: pe_math.Vec3,
     curr_jitter: [f32; 2],
@@ -2612,12 +2641,12 @@ pub fn GpuPathTracer.apply_camera_reprojection(
     let prev_vp = if need_reset { curr_view_proj } else { pt.prev_view_proj }
     let prev_e = if need_reset { curr_eye } else { pt.prev_eye }
     let prev_j = if need_reset { curr_jitter } else { pt.prev_jitter }
-    frame.matrix(OFF_FRAME_CLIP, curr_view_proj)
-    frame.matrix(OFF_FRAME_PREVIOUS, prev_vp)
-    let old_prev_eye = frame.row_at(OFF_FRAME_PREV_EYE)
-    frame.row(OFF_FRAME_PREV_EYE, pe_math.Vec4.new(prev_e.x, prev_e.y, prev_e.z, old_prev_eye.w))
-    let old_aux = frame.row_at(OFF_FRAME_AUX)
-    frame.row(OFF_FRAME_AUX, pe_math.Vec4.new(old_aux.x, if need_reset { 1.0f32 } else { 0.0f32 }, prev_j[0u64], prev_j[1u64]))
+    frame.matrix(pe_render.OFF_FRAME_CLIP, curr_view_proj)
+    frame.matrix(pe_render.OFF_FRAME_PREVIOUS, prev_vp)
+    let old_prev_eye = frame.row_at(pe_render.OFF_FRAME_PREV_EYE)
+    frame.row(pe_render.OFF_FRAME_PREV_EYE, pe_math.Vec4.new(prev_e.x, prev_e.y, prev_e.z, old_prev_eye.w))
+    let old_aux = frame.row_at(pe_render.OFF_FRAME_AUX)
+    frame.row(pe_render.OFF_FRAME_AUX, pe_math.Vec4.new(old_aux.x, if need_reset { 1.0f32 } else { 0.0f32 }, prev_j[0u64], prev_j[1u64]))
     pt.prev_view_proj = curr_view_proj
     pt.prev_eye = curr_eye
     pt.prev_jitter = curr_jitter
@@ -2636,20 +2665,20 @@ pub fn GpuPathTracer.apply_camera_reprojection(
 /// deterministically across interactive orbit frames.
 pub fn GpuPathTracer.apply_camera_lens(
     mut pt: GpuPathTracer,
-    mut frame: FrameBlock,
-    lens: Lens,
+    mut frame: pe_render.FrameBlock,
+    lens: pe_render.Lens,
     scene_epoch: u64,
 ) -> bool {
     let s = lens.sight()
     let w_f = lens.width.to_f32()
     let h_f = lens.height.to_f32()
-    frame.matrix(OFF_FRAME_INV_CLIP, s.inverse)
-    frame.row(OFF_FRAME_EYE, lens.eye.extend(lens.seconds))
-    frame.row(OFF_FRAME_VIEW, lens.target.extend(lens.seconds))
-    frame.row(OFF_FRAME_SCREEN, pe_math.Vec4.new(w_f, h_f, w_f, h_f))
-    frame.row(OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
-    frame.row(OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
-    frame.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(if lens.directed_clip { 1.0f32 } else { 0.0f32 }))
+    frame.matrix(pe_render.OFF_FRAME_INV_CLIP, s.inverse)
+    frame.row(pe_render.OFF_FRAME_EYE, lens.eye.extend(lens.seconds))
+    frame.row(pe_render.OFF_FRAME_VIEW, lens.target.extend(lens.seconds))
+    frame.row(pe_render.OFF_FRAME_SCREEN, pe_math.Vec4.new(w_f, h_f, w_f, h_f))
+    frame.row(pe_render.OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
+    frame.row(pe_render.OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
+    frame.row(pe_render.OFF_FRAME_CAMERA_DIR, s.direction.extend(if lens.directed_clip { 1.0f32 } else { 0.0f32 }))
     pt.apply_camera_reprojection(mut frame, s.clip, lens.eye, [0.0f32, 0.0f32], scene_epoch, lens.width, lens.height)
 }
 
@@ -2657,7 +2686,7 @@ pub fn GpuPathTracer.apply_camera_lens(
 /// and resetting automatically on resolution or scene change. Returns `true` if reset occurred.
 pub fn GpuPathTracer.ensure_svgf(
     mut pt: GpuPathTracer,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
     width: u32,
@@ -2696,7 +2725,7 @@ pub fn GpuPathTracer.ensure_svgf(
 /// 4-level `pt_atrous_wavelet` with step sizes `1, 2, 4, 8`) into an existing `CommandEncoder`.
 pub fn GpuPathTracer.encode_svgf_into(
     mut pt: GpuPathTracer,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut e: pe_gpu_abi.CommandEncoder,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
@@ -2748,7 +2777,7 @@ pub fn GpuPathTracer.encode_svgf_into(
 /// Submits a complete 6-pass SVGF frame (temporal + moments + 4-level A-Trous) in one command buffer.
 pub fn GpuPathTracer.encode_svgf_frame(
     mut pt: GpuPathTracer,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
     aov_base_block: u32,
@@ -2769,7 +2798,7 @@ pub fn GpuPathTracer.encode_svgf_frame(
 /// across separate `gpu_path_trace_view` submissions without resetting variance convergence.
 pub fn GpuPathTracer.restore_history_bytes(
     mut pt: GpuPathTracer,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     kernels: GpuPathTraceKernels,
     sums_buf: pe_gpu_abi.Buffer,
     width: u32,
@@ -2804,7 +2833,7 @@ pub fn GpuPathTracer.restore_history_bytes(
 }
 
 /// Copies the SVGF denoised linear RGBA output into staging and requests `GPU_PT_SVGF_OUT_READBACK`.
-pub fn GpuPathTracer.encode_readback_out(pt: GpuPathTracer, mut k: Keeper) -> Result<u64, str> {
+pub fn GpuPathTracer.encode_readback_out(pt: GpuPathTracer, mut k: pe_render.Keeper) -> Result<u64, str> {
     let .Some(st) = pt.svgf else { return .Err("svgf temporal state missing") }
     let e = pe_gpu_abi.CommandEncoder.new()
     e.copy_buffer_to_buffer(st.out_buf, 0u32, st.out_staging, 0u32, st.block_bytes.to_u32())
@@ -2814,7 +2843,7 @@ pub fn GpuPathTracer.encode_readback_out(pt: GpuPathTracer, mut k: Keeper) -> Re
 }
 
 /// Copies the latest written SVGF packed history (`3 * N` `vec4f`) into staging and requests `GPU_PT_SVGF_HIST_READBACK`.
-pub fn GpuPathTracer.encode_readback_history(pt: GpuPathTracer, mut k: Keeper) -> Result<u64, str> {
+pub fn GpuPathTracer.encode_readback_history(pt: GpuPathTracer, mut k: pe_render.Keeper) -> Result<u64, str> {
     let .Some(st) = pt.svgf else { return .Err("svgf temporal state missing") }
     let src = st.last_written_hist()
     let e = pe_gpu_abi.CommandEncoder.new()
@@ -2824,7 +2853,7 @@ pub fn GpuPathTracer.encode_readback_history(pt: GpuPathTracer, mut k: Keeper) -
     .Ok(st.hist_bytes)
 }
 
-pub fn GpuPathTracer.release(mut pt: GpuPathTracer, mut k: Keeper) {
+pub fn GpuPathTracer.release(mut pt: GpuPathTracer, mut k: pe_render.Keeper) {
     let taken = std.mem.replace(mut pt.svgf, Option<GpuSvgfTemporalState>.None)
     if taken is .Some(st) { st.release(mut k) }
     pt.reset_temporal()
@@ -2833,9 +2862,9 @@ pub fn GpuPathTracer.release(mut pt: GpuPathTracer, mut k: Keeper) {
 /// Updates the session's scene `FrameBlock` uniform on GPU for interactive camera orbit without re-capturing BVH.
 pub fn GpuPathTraceSession.update_camera_frame(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     scene: GpuPathScene,
-    frame: FrameBlock,
+    frame: pe_render.FrameBlock,
 ) -> Result<(), str> {
     let _ = s
     k.dev.queue_write_buffer(scene.frame_buf, 0u32, frame.bytes.view_of()) catch {
@@ -2849,11 +2878,11 @@ pub fn GpuPathTraceSession.update_camera_frame(
 /// and runs the full 6-pass spatiotemporal SVGF denoiser.
 pub fn GpuPathTraceSession.encode_interactive_svgf_frame(
     s: GpuPathTraceSession,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut pt: GpuPathTracer,
     kernels: GpuPathTraceKernels,
     scene: GpuPathScene,
-    frame: FrameBlock,
+    frame: pe_render.FrameBlock,
     scene_epoch: u64,
     samples_per_frame: u32,
     force_reset: bool,
@@ -2866,9 +2895,9 @@ pub fn GpuPathTraceSession.encode_interactive_svgf_frame(
     let sa = std.simd.u32x4.to_array(s.run_base.sample)
     for sp in 0u32..spp {
         let run = s.run_base
-        run.size = u32x4(s.width, s.height, 0u32, s.height & 0xffffu32)
-        run.sample = u32x4(base_sample + sp, sa[1u64], sa[2u64], sa[3u64])
-        run.places = u32x4(s.flat_words, switches, base_sample, 0u32)
+        run.size = pe_render.u32x4(s.width, s.height, 0u32, s.height & 0xffffu32)
+        run.sample = pe_render.u32x4(base_sample + sp, sa[1u64], sa[2u64], sa[3u64])
+        run.places = pe_render.u32x4(s.flat_words, switches, base_sample, 0u32)
         k.dev.queue_write_buffer(s.run_buf, 0u32, std.pod.to_bytes<PathRunGpu>(run).view_of()) catch {
             err => return .Err("pt interactive run write: ${err}")
         }

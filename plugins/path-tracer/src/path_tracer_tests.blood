@@ -11,7 +11,7 @@
 /// - `origin/main:crates/render/src/path_tracer/bake/{again,air,finish,mirror,tests,shown}.rs`
 /// - Plus physical regression checks matching `tests/e2e/path_tracer.py` & `tests/e2e/surface_views.py`
 /// - Plus optional `PT_DUMP_WGSL_DIR` export for Naga cross-backend (`every_shader`) validation!
-namespace pe_render
+namespace pe_path_tracer
 
 // ---------------------------------------------------------------------------
 // Shared Test Helpers
@@ -366,7 +366,7 @@ test "pt_slopes: the report names materials by their ids" {
     let issues: Vec<world.Issue> = []
     let library: Option<world.MaterialLibrary> = .Some(world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues))
     assert issues.is_empty()
-    let .Ok(forward) = path_forward_source(true, true, true, Signals {}, .None) else { assert false; return }
+    let .Ok(forward) = path_forward_source(true, true, true, pe_render.Signals {}, .None) else { assert false; return }
     let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
     let volumes: [(str, str); 0] = []
     let .Ok(kernels) = PathTracerKernels.create(mut dev, "steep", forward, false, library, volumes) else { assert false; return }
@@ -439,9 +439,9 @@ test "pt_volumes: storage budget overflow and bind group creation" {
 // ---------------------------------------------------------------------------
 
 test "pt_shaders: capture trace mover bake show and clean link cleanly with real WGSL" {
-    let fwd_plain = path_forward_source(false, false, false, Signals {}, .None)
+    let fwd_plain = path_forward_source(false, false, false, pe_render.Signals {}, .None)
     assert fwd_plain is .Ok(_)
-    let fwd_full = match path_forward_source(true, true, true, Signals {}, .None) {
+    let fwd_full = match path_forward_source(true, true, true, pe_render.Signals {}, .None) {
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
@@ -450,7 +450,7 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
-    let cap_linked = linked_text(cap_raw, TextOptions { lighting: true })?
+    let cap_linked = pe_render.linked_text(cap_raw, pe_render.TextOptions { lighting: true })?
     for ep in ["fn capture_models(", "fn capture_props(", "fn capture_ground(", "fn capture_copies("] {
         assert std.text.contains(cap_linked, ep)
     }
@@ -466,7 +466,7 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
     ]
     for ci in 0u64..4u64 {
         let (detail, tiles, rtt, use_lib) = combos[ci]
-        let fwd = match path_forward_source(detail, tiles, rtt, Signals {}, .None) {
+        let fwd = match path_forward_source(detail, tiles, rtt, pe_render.Signals {}, .None) {
             .Ok(s) => s
             .Err(_) => { assert false; return }
         }
@@ -481,7 +481,7 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
             .Err(why) => { std.test.assert_eq_str("trace_err", why, ""); return }
         }
         assert unsure.is_empty()
-        let linked = linked_text(src.clone(), TextOptions { lighting: true })?
+        let linked = pe_render.linked_text(src, pe_render.TextOptions { lighting: true })?
         assert std.text.contains(linked, "fn path_trace(")
         if use_lib {
             assert !std.text.contains(linked, "/*PT_CUSTOM_OPEN*/")
@@ -491,7 +491,7 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
             assert !std.text.contains(linked[pm_at..linked.len], "{ discard; }")
         }
         if ci == 0u64 {
-            let bake_linked = linked_text(path_bake_source(src), TextOptions { lighting: true })?
+            let bake_linked = pe_render.linked_text(path_bake_source(src), pe_render.TextOptions { lighting: true })?
             assert std.text.contains(bake_linked, "fn path_bake(")
             assert std.text.contains(bake_linked, "fn path_air(")
             assert std.text.contains(bake_linked, "fn path_mirror(")
@@ -509,12 +509,12 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
-    let mover_linked = own_text(mover_host, flag_shader, true)?
+    let mover_linked = pe_render.own_text(mover_host, flag_shader, true)?
     assert std.text.contains(mover_linked, "fn capture_models(")
     assert !std.text.contains(mover_linked, "OE_CUSTOM_MATERIAL_VERTEX_VISUAL")
 
     // Display & denoiser shaders
-    let show_linked = linked_text(path_show_source(), TextOptions {})?
+    let show_linked = pe_render.linked_text(path_show_source(), pe_render.TextOptions {})?
     assert std.text.contains(show_linked, "fn path_picture(")
     assert std.text.contains(show_linked, "fn path_noise(")
     assert std.text.contains(show_linked, "fn path_resolve(")
@@ -523,7 +523,7 @@ test "pt_shaders: capture trace mover bake show and clean link cleanly with real
 }
 
 test "pt_shaders: a changed renderer is refused by name" {
-    let fwd = match path_forward_source(true, true, false, Signals {}, .None) {
+    let fwd = match path_forward_source(true, true, false, pe_render.Signals {}, .None) {
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
@@ -915,7 +915,7 @@ test "pt_gpu: every pipeline opens with real linked WGSL and exact pod layouts" 
 
     let dev = pe_gpu_abi.GpuDevice.new(128u32, 96u32, 1u64)
     let lib = pt_test_own_materials()
-    let fwd_full = match path_forward_source(true, true, true, Signals {}, .None) {
+    let fwd_full = match path_forward_source(true, true, true, pe_render.Signals {}, .None) {
         .Ok(s) => s
         .Err(_) => { assert false; return }
     }
@@ -1507,40 +1507,41 @@ test "pt_bake_e2e: furnace closed room wall-leak and incremental rebake" {
 
 test "pt_naga_wgsl_export_if_requested" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        assert std.text.contains(path_show_source(), "fn path_resolve(")
         let .Some(dir) = std.sys.Env.var("PT_DUMP_WGSL_DIR") else { return }
         std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { assert false; return } }
         let write_wgsl = |name: str, text: str| {
             std.sys.Fs.write("${dir}/${name}.wgsl", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => assert false }
         }
-        let fwd_plain = match path_forward_source(false, false, false, Signals {}, .None) { .Ok(s) => s, .Err(_) => { assert false; return } }
-        let fwd_full = match path_forward_source(true, true, true, Signals {}, .None) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let fwd_plain = match path_forward_source(false, false, false, pe_render.Signals {}, .None) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let fwd_full = match path_forward_source(true, true, true, pe_render.Signals {}, .None) { .Ok(s) => s, .Err(_) => { assert false; return } }
         let cap_raw = match path_capture_source(fwd_full) { .Ok(s) => s, .Err(_) => { assert false; return } }
-        let cap_linked = linked_text(cap_raw, TextOptions { lighting: true })?
+        let cap_linked = pe_render.linked_text(cap_raw, pe_render.TextOptions { lighting: true })?
         write_wgsl("path_capture", cap_linked)
 
         let lib = pt_test_own_materials()
         let flag_sh = match (try lib.shader_of("flag")) { .Ok(ms) => ms, .Err(_) => { assert false; return } }
-        let mover_linked = own_text(cap_raw, flag_sh, true)?
+        let mover_linked = pe_render.own_text(cap_raw, flag_sh, true)?
         write_wgsl("path_capture_mover_flag", mover_linked)
 
         let empty_vols: [(str, str); 0] = []
         let (tr_plain, _) = match path_trace_source(fwd_plain, false, .None, empty_vols) { .Ok(p) => p, .Err(_) => { assert false; return } }
-        let tr_plain_l = linked_text(tr_plain.clone(), TextOptions { lighting: true })?
+        let tr_plain_l = pe_render.linked_text(tr_plain, pe_render.TextOptions { lighting: true })?
         write_wgsl("path_trace_plain", tr_plain_l)
 
         let (tr_full, _) = match path_trace_source(fwd_full, true, .Some(lib), empty_vols) { .Ok(p) => p, .Err(_) => { assert false; return } }
-        let tr_full_l = linked_text(tr_full, TextOptions { lighting: true })?
+        let tr_full_l = pe_render.linked_text(tr_full, pe_render.TextOptions { lighting: true })?
         write_wgsl("path_trace_full_custom", tr_full_l)
 
         let fog_wgsl = "struct Fog{low:vec4f,high:vec4f,look:vec4f,absorption:vec4f}\n@group(2) @binding(0) var<storage,read> fog:Fog;\nfn fog_count()->u32{return 2u;}\nfn fog_next(k:u32,o:vec3f,d:vec3f,start:f32,range:f32)->TracedSpan{return TracedSpan(start,min(range,start+1.),fog.look.x,0.);}\nfn fog_at(k:u32,p:vec3f,straight:bool)->TracedPoint{return TracedPoint(fog.look.x,vec3f(fog.look.y),fog.absorption.rgb,vec3f(fog.look.z));}\n"
         let (tr_vol, _) = match path_trace_source(fwd_plain, false, .None, [("fog", fog_wgsl)]) { .Ok(p) => p, .Err(_) => { assert false; return } }
-        let tr_vol_l = linked_text(tr_vol, TextOptions { lighting: true })?
+        let tr_vol_l = pe_render.linked_text(tr_vol, pe_render.TextOptions { lighting: true })?
         write_wgsl("path_trace_volumes", tr_vol_l)
 
-        let bake_l = linked_text(path_bake_source(tr_plain), TextOptions { lighting: true })?
+        let bake_l = pe_render.linked_text(path_bake_source(tr_plain), pe_render.TextOptions { lighting: true })?
         write_wgsl("path_bake", bake_l)
 
-        let show_l = linked_text(path_show_source(), TextOptions {})?
+        let show_l = pe_render.linked_text(path_show_source(), pe_render.TextOptions {})?
         write_wgsl("path_show", show_l)
         write_wgsl("path_clean", path_clean_source())
     }
@@ -1549,9 +1550,9 @@ test "pt_naga_wgsl_export_if_requested" {
 test "a trace reads clustered scenery from the absolute prototype range" {
     let eye = PathEye { at: pe_math.Vec3.new(0.0f32, 0.0f32, 5.0f32), px: 300.0f32, near: 0.01f32, coarser: 1.0f32, limit: .None }
     let nodes = [
-        CutRecord { mesh: [0u32, 12u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] },
-        CutRecord { mesh: [1u32, 12u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] },
-        CutRecord { mesh: [2u32, 9u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] }
+        pe_render.CutRecord { mesh: [0u32, 12u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] },
+        pe_render.CutRecord { mesh: [1u32, 12u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] },
+        pe_render.CutRecord { mesh: [2u32, 9u32, 6u32, 0u32], tree: [std.u32.MAX, 0u32, 0u32, 0u32] }
     ]
     let offsets = [[0u32, 1u32], [557304u32, 1u32], [101u32, 1u32]]
     let apex = Vec.new<[u32; 3]>()
