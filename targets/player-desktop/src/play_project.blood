@@ -4201,11 +4201,11 @@ priv fn LiveWindowPicture.swap_resident(
 priv fn LiveWindowPicture.add_resident(
     mut g: LiveWindowPicture, mut b: NativeGpuBackend, a: world.Arcade,
     move pack: pe_stage.ScenePack, size: [u32; 2],
-    plugins: pe_stock.DesktopPluginSet,
+    plugins: pe_stock.DesktopPluginSet, shared_forward: u32,
 ) -> Result<(ShownScene, Option<LiveWindowCopy>), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let tier = g.pools.live.tier
     let opts = pe_stage.SceneOptions {
-        gpu_cloth: true, drawn: size, shown: size, tier, binding: b.largest_binding(),
+        gpu_cloth: true, drawn: size, shown: size, tier, binding: b.largest_binding(), shared_forward,
         pages: .Some(g.pools.live.geometry_budget), notes: b.material_notes(),
     }
     let stage = ShownScene.open_stage(mut g.keeper, move pack, a, move opts, .Some(plugins))?
@@ -4354,7 +4354,8 @@ priv fn LiveWindowPicture.select_resident(
     let (pack, files) = move incoming
     let group = g.inactive_group()
     let prior = g.keeper.dev.set_allocation_group(group)
-    let opened = g.add_resident(mut b, r.state.play, move pack, size, r.plugins)
+    let opened = g.add_resident(mut b, r.state.play, move pack, size, r.plugins,
+        pe_stage.shared_level_forward(project))
     let _ = g.keeper.dev.set_allocation_group(prior)
     match move opened {
         .Ok((stage, copy)) => {
@@ -4734,6 +4735,7 @@ priv fn LiveWindowPicture.open_sealed(
     scripted: bool,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
     source_root: str = "",
+    shared_forward: u32 = 0u32,
 ) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let LiveSealedScene { manifest, pack, level } = move prepared
     let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
@@ -4753,7 +4755,7 @@ priv fn LiveWindowPicture.open_sealed(
         gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
         pages: .Some(rp.live.geometry_budget),
         notes: backend.material_notes(),
-        hair_assets: move hair_assets,
+        hair_assets: move hair_assets, shared_forward,
     }
     let pack_lacks = issue_lines(pack.issues)
     match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
@@ -4804,7 +4806,8 @@ priv fn LiveWindowPicture.reload_live(
     let rebuilt = match move staged {
         .Some(pack) => {
             let .Some(a) = active else { return .Err("No active game for the new scene") }
-            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted,plugins_opt)?
+            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted,plugins_opt,
+                "",pe_stage.shared_level_forward(session.launch_template(project)))?
         }
         .None => {
             let proj = session.launch_template(project)
@@ -4863,7 +4866,8 @@ priv fn LiveWindowPicture.open_project(
         let sealed_err = ""
         match move prepare_live_sealed_scene(root, project, a_opt, backend.texture_format()) {
             .Ok(prepared) => {
-                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, profile, pretend_mib, scripted, plugins) {
+                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, profile, pretend_mib, scripted,
+                    plugins, "", pe_stage.shared_level_forward(project)) {
                     .Ok(opened) => return .Ok(move opened)
                     .Err(why) => sealed_err = why
                 }
@@ -4922,6 +4926,7 @@ priv fn LiveWindowPicture.open_project(
                     pages: .Some(rp.live.geometry_budget),
                     notes: backend.material_notes(),
                     hair_assets: move hair_assets,
+                    shared_forward: pe_stage.shared_level_forward(project),
                 }
                 match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
                     .Ok(scene) => {
@@ -5763,7 +5768,8 @@ needs {
                 let rebuilt_op = if !session.live_current.sealed && session.ui.surface.package.config.plane is .None &&
                     warm.key == session.live_current.picture_key() && a_view_op is .Some(a) &&
                     warm.take_level(cur_level_op) is .Some(prepared) {
-                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.settings.profile(), saved_pretend, scripted, plugins_op, session.root)
+                    LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.settings.profile(), saved_pretend, scripted,
+                        plugins_op, session.root, pe_stage.shared_level_forward(active_proj_op))
                 } else {
                     LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
                 }
