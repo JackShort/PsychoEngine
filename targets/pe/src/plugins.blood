@@ -983,8 +983,266 @@ pub fn cook_model_via_importers_parallel(
     }
 }
 
+/// Core pure-Venom metered hair groom cooking helper backing `asset.import` for Alembic `.abc`
+/// `ICurves` and OpenUSD `UsdGeomBasisCurves` -> canonical `HGRM` v1 binary assets.
+pub fn cook_hair_via_importers(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+) -> Result<pe_importers.CookedHairGroomOutput, engine.EngineFault> {
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    let out = pe_importers.cook_hair_groom_hgrm(file, raw, settings_json, limits) catch {
+        e => return .Err(import_error_to_fault(file, e))
+    }
+    .Ok(move out)
+}
+
+priv fn plugins_path_basename_ext(path: str) -> (str, str) {
+    let norm = path.replace("\\", "/")
+    let raw: [u8] = norm
+    let slash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 47u8 { slash = .Some(i) }
+    }
+    let name = match slash {
+        .Some(pos) => std.text.from_utf8_lossy(raw[(pos + 1u64)..raw.len()])
+        .None => norm.clone()
+    }
+    let nraw: [u8] = name
+    let dot: Option<u64> = .None
+    for i in 0u64..nraw.len() {
+        if nraw[i] == 46u8 { dot = .Some(i) }
+    }
+    let ext = match dot {
+        .Some(pos) => std.text.ascii_lower_str(std.text.from_utf8_lossy(nraw[(pos + 1u64)..nraw.len()]))
+        .None => ""
+    }
+    (move name, move ext)
+}
+
+priv fn plugins_resolve_asset_rel_path(root_label: str, raw_path: str) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let norm = raw_path.replace("\\", "/")
+    let home = root_label.replace("\\", "/")
+    let rel = if !home.is_empty() && norm.starts_with(home) {
+        let from = if home.ends_with("/") { home.len() } else { home.len() + 1u64 }
+        if from <= norm.len() { norm[from..norm.len()].clone() } else { norm.clone() }
+    } else {
+        norm.clone()
+    }
+    let clean = match engine.sanitize_rel_path(rel) {
+        .Ok(c) => c
+        .Err(_) => {
+            let full_root = match engine.Errands.whole_path(root_label) {
+                .Ok(fr) => fr.replace("\\", "/")
+                .Err(_) => home.clone()
+            }
+            if !full_root.is_empty() && norm.starts_with(full_root) {
+                let from = if full_root.ends_with("/") { full_root.len() } else { full_root.len() + 1u64 }
+                engine.sanitize_rel_path(norm[from..norm.len()].clone())?
+            } else {
+                return .Err(engine.EngineFault.new("invalid_request", "source must be in this project's assets/ folder"))
+            }
+        }
+    }
+    if !clean.starts_with("assets/") || clean.starts_with("assets/data/") {
+        return .Err(engine.EngineFault.new("invalid_request", "place local sources beneath assets/ outside the immutable data folder"))
+    }
+    .Ok(clean)
+}
+
+priv fn plugins_finish_host_asset_import(
+    mut svc: engine.EngineService,
+    sess: engine.Session,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: engine.Project,
+    next: engine.Project,
+    kept: pe_plugin.KeptFile,
+    details_json: str,
+    skip_validation: bool,
+) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let dry = engine.j_opt_bool(args, "dryRun", false)
+    let staged = engine.j_opt_bool(args, "stage", false)
+    sess.require_grant(.Stage)?
+    if !dry && !staged { sess.require_grant(.Commit)? }
+    let key = if dry { "" } else { engine.extract_request_key(args)? }
+    if !dry {
+        engine.Errands.keep(svc.store.root_label, kept)?
+    }
+    let rows = engine.diff_projects(old, next)?
+    let gone = engine.JsonOut.with_capacity(256u64)
+    let tree_digest = ""
+    if dry {
+        gone.push_raw("\"dryRun\":true")
+        tree_digest = next.fingerprint()
+    } else if staged {
+        let st = svc.store.stage_tree(sess, base, next, .None, skip_validation)?
+        tree_digest = st.tree.clone()
+        gone.push_raw("\"stageId\":"); gone.push_str(st.id)
+    } else if rows.is_empty() {
+        tree_digest = next.fingerprint()
+        gone.push_raw("\"revision\":"); gone.push_str(base); gone.push_raw(",\"unchanged\":true")
+    } else {
+        let message = engine.j_opt_str(args, "message") ?? "asset.import"
+        let rev = svc.store.commit_tree(sess, base, .None, next, message, skip_validation)?
+        tree_digest = rev.tree.clone()
+        gone.push_raw("\"revision\":"); gone.push_str(rev.id)
+        let _ = svc.flush_workspace_on_commit()?
+    }
+    let jb = engine.JsonOut.with_capacity(details_json.len() + 512u64)
+    jb.push_byte(123u8)
+    jb.push_raw(gone.into_str())
+    jb.push_raw(",\"base\":"); jb.push_str(base)
+    jb.push_raw(",\"tree\":"); jb.push_str(tree_digest)
+    jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+    jb.push_raw(",\"invalidated\":"); jb.push_str_list(engine.invalidated_subsystems(old, next, rows.view_of()).view_of())
+    jb.push_raw(",\"details\":"); jb.push_raw(details_json)
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    if !dry {
+        out = svc.store.commit_receipt(svc.actor, "asset.import", key, engine.request_hash(args_json), out)?
+    }
+    .Ok(out)
+}
+
+/// Intercepts `asset.import` requests for Alembic `.abc` (`ICurves` -> `HGRM` `"format":"hair"`,
+/// `IPolyMesh` -> `VMD1` `"format":"model"`) and OpenUSD `UsdGeomBasisCurves` (`HGRM` `"format":"hair"`).
+/// Returns `.Ok(.None)` immediately (zero overhead!) for all other asset types.
+priv fn try_import_hair_or_alembic_host(
+    mut svc: engine.EngineService,
+    args_json: str,
+) -> Result<Option<str>, engine.EngineFault> needs { engine.Errands } {
+    let args = match engine.parse_json_obj(args_json) {
+        .Ok(v) => move v
+        .Err(_) => return .Ok(.None)
+    }
+    let .Some(raw_path) = engine.j_opt_str(args, "path") else { return .Ok(.None) }
+    let (name, ending) = plugins_path_basename_ext(raw_path)
+    if ending != "abc" && ending != "usd" && ending != "usda" && ending != "usdc" && ending != "usdz" {
+        return .Ok(.None)
+    }
+    let settings = match args.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    if !(settings is .Object { .. }) { return .Ok(.None) }
+    if settings.get_view("stream") is .Some(sv) && !(sv is .Null) { return .Ok(.None) }
+    let kind = engine.j_opt_str(settings, "kind") ?? ""
+    if kind == "surface" || kind == "profile" { return .Ok(.None) }
+
+    // Validate session, grants, idempotency receipt, and read raw source bytes
+    let sid = engine.j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    if !sess.active { return .Err(engine.EngineFault.new("session_closed", "Session is already closed")) }
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    sess.require_grant(.Stage)?
+    if !engine.j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, "asset.import", engine.extract_request_key(args)?, engine.request_hash(args_json))? is .Some(prev) {
+            return .Ok(.Some(prev))
+        }
+    }
+    let id = engine.check_id(engine.j_req_str(args, "id")?)?
+    let license = engine.j_req_str(args, "license")?
+    let author = engine.j_req_str(args, "author")?
+    let base = engine.j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let rel_path = plugins_resolve_asset_rel_path(svc.store.root_label, raw_path)?
+    let raw = engine.Errands.bring(svc.store.root_label, rel_path, engine.LOCAL_CONVERSION_BYTES)?
+    let raw_digest = pe_codec.digest(raw.view_of())
+    if engine.j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
+        return .Err(engine.EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
+    }
+
+    let limits = pe_importers.ImportLimits.verified_model(raw.len())
+    let settings_str = std.json.encode<std.json.Value>(settings)
+
+    if pe_importers.is_hair_groom_source(name, raw.view_of(), settings, limits) {
+        let cooked = cook_hair_via_importers(name, raw.view_of(), settings_str)?
+        let hgrm_len = cooked.hgrm_bytes.len()
+        let sha256 = pe_codec.sha256(cooked.hgrm_bytes.view_of())
+        let rep_val = match engine.parse_json_obj(cooked.report_json) {
+            .Ok(v) => move v
+            .Err(_) => std.json.object().finish()
+        }
+        let s_out = std.json.object()
+        if settings is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k != "hairGroom" && k != "report" && k != "sourceDigest" && k != "importer" {
+                    s_out.push(k, values[i])
+                }
+            }
+        }
+        s_out.push("sourceDigest", std.json.Value.Str { value: raw_digest })
+        s_out.push("hairGroom", rep_val)
+        s_out.push("report", rep_val)
+        s_out.push("importer", std.json.Value.from_u64(2u64))
+        let final_settings = s_out.finish()
+        let distribute = engine.j_opt_bool(args, "distribute", false)
+        let source_path = engine.canonical_asset_source(cooked.digest, "hair")
+        let rec_obj = std.json.object()
+        rec_obj.push("digest", std.json.Value.Str { value: cooked.digest.clone() })
+        rec_obj.push("format", std.json.Value.Str { value: "hair" })
+        rec_obj.push("source", std.json.Value.Str { value: source_path })
+        rec_obj.push("license", std.json.Value.Str { value: license })
+        rec_obj.push("author", std.json.Value.Str { value: author })
+        rec_obj.push("distribute", std.json.Value.Bool { value: distribute })
+        rec_obj.push("bytes", std.json.Value.from_u64(hgrm_len))
+        rec_obj.push("settings", final_settings)
+        let asset_val = rec_obj.finish()
+        let rec_json = std.json.encode<std.json.Value>(asset_val)
+        let next = old.clone_project()
+        next.put_record("assets/${id}.asset.json", .Some(rec_json))?
+
+        let det = std.json.object()
+        det.push("id", std.json.Value.Str { value: id })
+        det.push("format", std.json.Value.Str { value: "hair" })
+        det.push("codec", std.json.Value.Str { value: "HGRM" })
+        det.push("strandCount", std.json.Value.from_u64(cooked.strand_count.to_u64()))
+        det.push("guideCount", std.json.Value.from_u64(cooked.guide_count.to_u64()))
+        det.push("cvsPerStrand", std.json.Value.from_u64(cooked.cvs_per_strand.to_u64()))
+        det.push("bytes", std.json.Value.from_u64(hgrm_len))
+        det.push("asset", asset_val)
+        det.push("sha256", std.json.Value.Str { value: sha256 })
+        det.push("report", rep_val)
+        det.push("importer", std.json.Value.from_u64(2u64))
+        let det_json = std.json.encode<std.json.Value>(det.finish())
+        let kept = pe_plugin.KeptFile { digest: cooked.digest.clone(), format: "hair", bytes: move cooked.hgrm_bytes }
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json, true)?))
+    }
+
+    // Alembic `.abc` containing `IPolyMesh`: cook into canonical `VMD1` `"format": "model"`!
+    if ending == "abc" {
+        let cooked = cook_model_via_importers(name, raw.view_of(), settings_str)?
+        let file = engine.package_cooked_model(raw_digest, move settings, move cooked)?
+        let payload = match move file.cooked {
+            .Some(b) => move b
+            .None => return .Err(engine.EngineFault.new("import_failed", "${name}: missing cooked VMD1 payload"))
+        }
+        let stored_digest = pe_codec.digest(payload.view_of())
+        let sha256 = pe_codec.sha256(payload.view_of())
+        let next = old.clone_project()
+        let settings_text = std.json.encode<std.json.Value>(file.settings)
+        let distribute = engine.j_opt_bool(args, "distribute", false)
+        let asset = engine.import_asset_bytes(mut next, id, file.format, payload.view_of(), author, license, distribute, settings_text)?
+        let det = std.json.object()
+        det.push("id", std.json.Value.Str { value: id })
+        det.push("asset", match engine.parse_json_obj(asset.to_json()) { .Ok(v) => move v, .Err(_) => std.json.object().finish() })
+        det.push("sha256", std.json.Value.Str { value: sha256 })
+        det.push("report", file.report)
+        det.push("importer", std.json.Value.from_u64(file.importer))
+        let det_json = std.json.encode<std.json.Value>(det.finish())
+        let kept = pe_plugin.KeptFile { digest: stored_digest, format: asset.format.clone(), bytes: move payload }
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json, false)?))
+    }
+
+    // Regular USD polygonal meshes fall straight through to standard `EngineService.import_asset_with`.
+    .Ok(.None)
+}
+
 /// Host `engine.AssetCooker` layer binding `pe-importers` into `engine`'s zero-plugin-dep
-/// `asset.import` pipeline (`GLB`, `glTF`, `FBX`, `OBJ`, `USD`/`USDA`/`USDC`/`USDZ`, `STL`, `PLY`, `ZIP`).
+/// `asset.import` pipeline (`GLB`, `glTF`, `FBX`, `OBJ`, `ABC`, `USD`/`USDA`/`USDC`/`USDZ`, `STL`, `PLY`, `ZIP`).
 ///
 /// Enforces `pe_importers.ImportLimits` memory & fuel caps (`std.fuel.MemoryBudget` +
 /// `std.fuel.run_metered`) and cooks roundtrip-verified `art.ModelFile` (`VMD1`) bytes +
@@ -996,11 +1254,14 @@ pub layer ImportersAssetCooker: engine.AssetCooker {
 }
 
 /// Host `asset.import` entrypoint binding `pe-importers` via `engine.EngineService.import_asset_with`
-/// (3D models + PNG/SVG/surface/WAV/font/profile; zero `.Ffi` requirement on callers).
+/// (3D models + Alembic/USD `HGRM` hair grooms + PNG/SVG/surface/WAV/font/profile; zero `.Ffi` requirement on callers).
 pub fn import_model_asset_host(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
     // One route for direct, resident, SDK and custom authoring calls.
     // Decoding uses the native codec service only in the child.
     svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
@@ -1052,6 +1313,9 @@ pub fn import_asset_host_full(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands, pe.ffi.codecs.CodecsRaw, engine.AssetCooker } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
     svc.import_asset_with_host(args_json)
 }
 
@@ -3924,5 +4188,115 @@ test "w12d3_cli_run_pe_host_cli_leading_plugins_flag_network_worker_uses_quic" {
         let ready = std.sys.Fs.read_text("${dir}/ready.json") catch { _ => { assert false; return } }
         assert ready.contains("\"ready\":true")
         assert ready.contains("quic-wt-rfc9221")
+    }
+}
+
+test "w13_wire2_asset_import_host_cooks_alembic_and_usd_hair_grooms_to_hgrm_and_abc_mesh_to_vmd1" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live,
+        engine.Errands.Folder(script_libraries()), ImportersAssetCooker,
+    } {
+        let (root, svc, _bundle, sid, _) = hw_setup_project("w13_wire2_hair")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. Real binary Ogawa `.abc` curve groom -> `asset.import` (`import_model_asset_host`) -> stored HGRM `"format": "hair"`!
+        let hair_arch = pe_importers.AlembicArchive.new()
+        let c = pe_importers.AlembicCurves.new("HeroAbcGroom", "/HeroAbcGroom")
+        c.curve_type = .Cubic
+        c.basis = .CatmullRom
+        c.n_vertices = [4u32, 4u32, 5u32, 5u32]
+        for ci in 0u32..4u32 {
+            let nv = c.n_vertices[ci.to_u64()]
+            let ang = ci.to_f32() * 1.4f32
+            let (sa, ca) = std.f32.sin_cos(ang)
+            for k in 0u32..nv {
+                let s = k.to_f32() / pe_math.f32_max((nv - 1u32).to_f32(), 1.0f32)
+                c.points.push([ca * (0.09f32 + 0.03f32 * s), 1.68f32 - 0.25f32 * s, sa * (0.09f32 + 0.03f32 * s)])
+                c.widths.push(0.00009f32 * (1.0f32 - 0.6f32 * s))
+            }
+        }
+        c.bounds_min = [-0.15f32, 1.40f32, -0.15f32]
+        c.bounds_max = [ 0.15f32, 1.72f32,  0.15f32]
+        hair_arch.curves.push(move c)
+        let abc_hair_bytes = pe_importers.write_alembic_ogawa(hair_arch)
+        assert (try std.sys.Fs.write("${root}/assets/in/hero_hair.abc", abc_hair_bytes)).is_ok()
+
+        let h0 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let r_abc = match import_model_asset_host(
+            mut svc,
+            "{\"session\":\"${sid}\",\"base\":\"${h0}\",\"id\":\"hero_hair_abc\",\"path\":\"assets/in/hero_hair.abc\",\"author\":\"GroomArtist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":6,\"childStrandsPerGuide\":3},\"requestKey\":\"w13-abc-hair\"}",
+        ) {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_abc.contains("\"format\":\"hair\"")
+        assert r_abc.contains("\"strandCount\":16")
+        assert r_abc.contains("\"guideCount\":4")
+        assert r_abc.contains("\"cvsPerStrand\":6")
+        let h1 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let p1 = match svc.store.read_revision(h1) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let .Some(rec_abc) = p1.assets.get_view("hero_hair_abc") else { assert false; return }
+        assert rec_abc.format == "hair"
+        let blob_abc = std.sys.Fs.read("${root}/.engine/blobs/${rec_abc.digest}") catch { _ => Vec.new<u8>() }
+        assert blob_abc.len() == rec_abc.bytes && blob_abc.len() >= 64u64
+        assert blob_abc[0u64] == 72u8 && blob_abc[1u64] == 71u8 && blob_abc[2u64] == 82u8 && blob_abc[3u64] == 77u8
+
+        // 2. Real OpenUSD `.usda` `UsdGeomBasisCurves` -> `asset.import` (`import_model_asset_host`) -> stored HGRM `"format": "hair"`!
+        let usda_hair = """
+#usda 1.0
+def BasisCurves "HeroUsdGroom"
+{
+    uniform token type = "cubic"
+    uniform token basis = "catmullRom"
+    int[] curveVertexCounts = [4, 4, 4]
+    point3f[] points = [
+        (0.08, 1.70, 0.00), (0.10, 1.62, 0.00), (0.12, 1.50, 0.00), (0.11, 1.38, 0.00),
+        (-0.08, 1.70, 0.00), (-0.10, 1.62, 0.00), (-0.12, 1.50, 0.00), (-0.11, 1.38, 0.00),
+        (0.00, 1.70, -0.08), (0.00, 1.62, -0.10), (0.00, 1.50, -0.12), (0.00, 1.38, -0.11)
+    ]
+}
+"""
+        assert (try std.sys.Fs.write("${root}/assets/in/hero_hair.usda", std.bytes.of_str(usda_hair))).is_ok()
+        let r_usd = match import_model_asset_host(
+            mut svc,
+            "{\"session\":\"${sid}\",\"base\":\"${h1}\",\"id\":\"hero_hair_usd\",\"path\":\"assets/in/hero_hair.usda\",\"author\":\"GroomArtist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":8,\"childStrandsPerGuide\":2},\"requestKey\":\"w13-usd-hair\"}",
+        ) {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_usd.contains("\"format\":\"hair\"")
+        assert r_usd.contains("\"strandCount\":9")
+        assert r_usd.contains("\"guideCount\":3")
+        assert r_usd.contains("\"cvsPerStrand\":8")
+        let h2 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let p2 = match svc.store.read_revision(h2) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let .Some(rec_usd) = p2.assets.get_view("hero_hair_usd") else { assert false; return }
+        assert rec_usd.format == "hair"
+        let blob_usd = std.sys.Fs.read("${root}/.engine/blobs/${rec_usd.digest}") catch { _ => Vec.new<u8>() }
+        assert blob_usd.len() == rec_usd.bytes && blob_usd.len() >= 64u64
+        assert blob_usd[0u64] == 72u8 && blob_usd[1u64] == 71u8 && blob_usd[2u64] == 82u8 && blob_usd[3u64] == 77u8
+
+        // 3. Real binary Ogawa `.abc` `IPolyMesh` -> `asset.import` cooks into verified `VMD1` `"format": "model"`!
+        let mesh_arch = pe_importers.AlembicArchive.new()
+        let pm = pe_importers.AlembicPolyMesh.new("QuadCap", "/QuadCap")
+        pm.positions = [[-0.5f32, 0.0f32, 0.0f32], [0.5f32, 0.0f32, 0.0f32], [0.5f32, 1.0f32, 0.0f32], [-0.5f32, 1.0f32, 0.0f32]]
+        pm.face_counts = [4i32]
+        pm.face_indices = [0i32, 1i32, 2i32, 3i32]
+        pm.uvs = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+        pm.bounds_min = [-0.5f32, 0.0f32, 0.0f32]
+        pm.bounds_max = [ 0.5f32, 1.0f32, 0.0f32]
+        mesh_arch.meshes.push(move pm)
+        let abc_mesh = pe_importers.write_alembic_ogawa(mesh_arch)
+        assert (try std.sys.Fs.write("${root}/assets/in/cap.abc", abc_mesh)).is_ok()
+        let r_mesh = match import_model_asset_host(
+            mut svc,
+            "{\"session\":\"${sid}\",\"base\":\"${h2}\",\"id\":\"cap_abc\",\"path\":\"assets/in/cap.abc\",\"author\":\"Modeler\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"w13-abc-mesh\"}",
+        ) {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_mesh.contains("\"format\":\"model\"") && r_mesh.contains("\"triangles\":2")
     }
 }
