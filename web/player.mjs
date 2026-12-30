@@ -7488,9 +7488,9 @@ export class FrameClock {
   }
   _read(name, ...args) {
     const e = this._exports, slot = this._slot
-    growScratch(e, slot, 9 * 8)
-    if (!guardWasmCall(() => e[name](this._handle, ...args, slot.ptr, 9))) throw Error(name + ' failed')
-    return new Float64Array(e.memory.buffer, slot.ptr, 9)
+    growScratch(e, slot, 10 * 8)
+    if (!guardWasmCall(() => e[name](this._handle, ...args, slot.ptr, 10))) throw Error(name + ' failed')
+    return new Float64Array(e.memory.buffer, slot.ptr, 10)
   }
   feedback(game, refresh, all) {
     const e = this._exports, slot = this._slot
@@ -7511,12 +7511,12 @@ export class FrameClock {
     }
   }
   begin(data, tick, ended, hold, levels, timeline, play, workers, asynchronous) {
-    const [rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold] =
+    const [rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold, prepare] =
       this._read('pe_frame_begin', tick, Number(data.elapsed) || 0, Number(data.speed) || 0,
         data.stopAtTick !== undefined, data.stopAtTick, !!hold, !!levels, !!timeline,
         !!data.menu, !!data.stereo, !!ended, !!workers, !!workers?.publish_live, !!asynchronous,
         !!play, data.input !== undefined, !!data.pulse, !!workers?.advance_live)
-    return {rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold}
+    return {rate, steps, seconds, predict, pipeline, deferred, controls, pulse, cancelHold, prepare}
   }
   commit(tick, ended, level, spare = 0) {
     return this._read('pe_frame_commit', tick, !!ended, level?.advanced, !!level?.resetCarry, spare)[0]

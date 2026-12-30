@@ -1173,7 +1173,8 @@ async function render(data) {
   // After an interruption there is no submitted prefix to publish. Pay
   // the due ticks in full before resuming speculative playback. Keep
   // uninterrupted pointer sampling on the ordinary one-tick pipeline.
-  const resume=ticks&&ticksRetired
+  // A run that has not begun owes nothing, and its first ticks may take long.
+  const resume=ticks&&ticksRetired&&g.tick()>0
   const worker=ticks?.can_predict(g)&&!resume?ticks:null
   const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
@@ -1182,7 +1183,7 @@ async function render(data) {
   let inputTick=0
   let sampled=false
   if(plan.cancelHold)hold=null
-  if(!predict)ticks?.stop()
+  if(!predict&&!plan.prepare)ticks?.stop()
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
   let level
   if(timeline){
@@ -1367,7 +1368,8 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  frameClock.reset();queuedThrough=0;mustRefresh=true;controlKey=null;shownTick=-1
+  // A new clock owes no time, so no picture has to wait for a tick.
+  frameClock.reset();ticksRetired=false;queuedThrough=0;mustRefresh=true;controlKey=null;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -1378,8 +1380,9 @@ function resolveControls(proposal,init=false){
 }
 async function handle(data) {
   const {op,id}=data
-  // A load, edit or command can change a run at the same tick.
-  if(ticks&&op!=='frame'&&op!=='unseen'){ticks.stop();ticksRetired=true}
+  // A load, edit or command can change a run at the same tick. A reset leaves a run that stands at its
+  // opening alone, and then the ticks that are ready still belong to it.
+  if(ticks&&op!=='frame'&&op!=='unseen'&&op!=='reset'){ticks.stop();ticksRetired=true}
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
@@ -1447,8 +1450,11 @@ async function handle(data) {
     }
     case 'reset':
       saveOpening.leave() // Or its run would take the place of the new one.
-      try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
-      catch(e){return send('invalid',{id,reason:message(e)})}
+      try{
+        await navigate(next=>next.reset(data.seed,data.seat))
+        if(!ticks?.has_live?.(g))ticks?.stop()
+        return send('reset',{id})
+      }catch(e){ticks?.stop();return send('invalid',{id,reason:message(e)})}
     case 'progress':
       try{g.offerProgress(JSON.stringify(data.document))}
       catch(e){send('notice',{text:'Your progress could not be read. '+message(e)})}

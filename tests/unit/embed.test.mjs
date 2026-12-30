@@ -113,7 +113,8 @@ async function renderWorker(id){
 test('snapshots retire predicted work without dropping elapsed time or delaying the next input',async()=>{
   const worker=await renderWorker('resume')
   const samples=[],published=[]
-  let tick=0
+  // A run that has not begun owes no time after an interruption.
+  let tick=1
   worker.setup({
     tick:()=>tick,ended:()=>false,advance_profiled:n=>tick+=n,
     controls:raw=>{samples.push([tick+1,JSON.parse(raw)]);return tick+1},
@@ -136,13 +137,49 @@ test('snapshots retire predicted work without dropping elapsed time or delaying 
   await save()
   await frame(3,14,1)
   await save()
-  assert.deepEqual(worker.messages.filter(x=>x.type==='snapshot').map(x=>x.tick),[1,5,19])
-  assert.deepEqual(samples,[[1,{turn:1}],[2,{turn:0}],[6,{turn:1}]])
+  assert.deepEqual(worker.messages.filter(x=>x.type==='snapshot').map(x=>x.tick),[2,6,20])
+  assert.deepEqual(samples,[[2,{turn:1}],[3,{turn:0}],[7,{turn:1}]])
   assert.deepEqual(published,[])
   await frame(4,1,0)
   await frame(5,1,0)
   assert.deepEqual(published,[1])
-  assert.equal(tick,21)
+  assert.equal(tick,22)
+})
+
+test('a match plays the ticks that were made ready behind its menu',async()=>{
+  const worker=await renderWorker('opening')
+  let tick=0,seed=1,live=false,stops=0
+  const started=[],published=[]
+  worker.setup({
+    tick:()=>tick,ended:()=>false,advance_profiled(){assert.fail('no picture waits for a tick of the game')},
+    controls(){assert.fail('the queue owns the controls')},hud:()=>JSON.stringify({tick}),
+    reset(next){if(next!==seed){seed=next;live=false}}
+  },()=>false)
+  worker.attach({
+    can_predict:()=>true,spare:()=>live?2:0,has_live:()=>live,drained:false,
+    stop(){stops++;live=false},start(_g,n){started.push(n);live=true;return true},
+    publish_live(_g,n){published.push(n);return tick+=n},
+    advance_live(){assert.fail('the interactive queue publishes')},queue_live:()=>3
+  },{pe_cpu_async:()=>true})
+  let sequence=0
+  const frame=menu=>worker.handle({op:'frame',sequence:++sequence,speed:1,elapsed:1/60,menu,
+    width:320,height:180,scale:1,camera:{fov:90},input:{}})
+  await frame(true)
+  await frame(true)
+  assert.deepEqual(started,[2,2])
+  assert.equal(stops,0)
+  await worker.handle({op:'reset',id:'start',seed:1,seat:0})
+  assert.equal(stops,0)
+  await frame(false)
+  assert.deepEqual([tick,published],[0,[]])
+  await frame(false)
+  assert.deepEqual([tick,published],[1,[1]])
+  // Another game drops what was made ready for the old one, and its first picture waits for nothing either.
+  tick=0
+  await worker.handle({op:'reset',id:'start',seed:2,seat:0})
+  assert.equal(stops,1)
+  await frame(false)
+  assert.equal(tick,0)
 })
 
 test('skipped draws acknowledge only the simulation ticks that consumed input', async () => {

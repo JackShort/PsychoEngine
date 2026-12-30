@@ -39,6 +39,8 @@ priv struct WebFramePlan {
     deferred: bool
     controls: bool
     pulse: bool
+    /// The game stands at its opening behind a menu, and its first ticks are made ready there
+    prepare: bool
 }
 
 /// `seconds` of the elapsed time count for the game.
@@ -65,6 +67,8 @@ priv fn WebFrameInput.plan(r: WebFrameInput, mut carry: f64, seconds: f64) -> We
         rate, steps, sequence_seconds: elapsed * rate, predict, pipeline
         deferred: predict && !r.pulse && r.live
         controls, pulse: controls && r.pulse
+        prepare: r.menu && r.tick == 0u32 && r.worker && r.publish && r.asynchronous && r.play &&
+            !r.levels && !r.timeline && !r.stereo && !r.stopping && !r.hold && !r.ended
     }
 }
 
@@ -173,7 +177,7 @@ priv fn WebFrameClock.new() -> WebFrameClock {
         cuts: [.None, .None, .None], tick: 0u32, before: 0u32
         plan: WebFramePlan {
             rate: 0.0, steps: 0u32, sequence_seconds: 0.0, predict: false
-            pipeline: false, deferred: false, controls: false, pulse: false
+            pipeline: false, deferred: false, controls: false, pulse: false, prepare: false
         }
         levels: false, timeline: false, menu: false, play: false
         asynchronous: false, ended: false, depth: 0u32, alpha: 1.0
@@ -185,8 +189,13 @@ priv fn WebFrameClock.new() -> WebFrameClock {
 priv fn WebFrameClock.settle(mut c: WebFrameClock, r: WebFrameInput, live: f64) -> f64 {
     if c.settling == 0u32 { return live }
     // Only a simulation beside the pictures can get ahead of them.
-    if !(r.worker && r.publish && r.asynchronous && r.play && r.input && r.speed == 1.0) || r.ended { return live }
-    if r.stopping || r.hold || r.levels || r.timeline || r.menu || r.stereo { return live }
+    if r.hold || r.menu || r.timeline || r.speed == 0.0 { return live }
+    if !(r.worker && r.publish && r.asynchronous && r.play && r.input && r.speed == 1.0) || r.ended ||
+        r.stopping || r.levels || r.stereo {
+        // The time of the game runs already.
+        c.settling = 0u32
+        return live
+    }
     c.settling -= 1u32
     if c.spare >= SETTLE_TICKS && r.elapsed <= SETTLE_CALM { c.settling = 0u32 }
     // What went by before the game's time began is not owed to it.
@@ -285,6 +294,9 @@ priv fn WebFrameClock.commit(mut c: WebFrameClock, tick: u32, ended: bool, advan
         c.pipelined = true
     }
     if c.plan.predict && !c.plan.pipeline && !ended && c.asynchronous { c.depth = 4u32 }
+    // The first tick of a match can take several times as long as the others. It is done before anyone
+    // presses start, and the picture after that begins to play.
+    if c.plan.prepare { c.depth = SETTLE_TICKS }
 }
 
 /// A drained mailbox may have covered only the speculative prefix. Pay
@@ -474,7 +486,7 @@ pub fn pe_frame_begin(handle: u64, tick: u32, elapsed: f64, speed: f64, stopping
     hold: bool, levels: bool, timeline: bool, menu: bool, stereo: bool, ended: bool,
     worker: bool, publish: bool, asynchronous: bool, play: bool, input: bool, pulse: bool, live: bool,
     mut out: [f64]) -> bool {
-    if out.len() < 9u64 { return false }
+    if out.len() < 10u64 { return false }
     let .Some(b) = std.hot.try_box_take<std.Box<WebFrameClock>>(handle) else { return false }
     defer { std.hot.box_put<std.Box<WebFrameClock>>(handle, move b) }
     let c = b.view_of_mut()
@@ -492,6 +504,7 @@ pub fn pe_frame_begin(handle: u64, tick: u32, elapsed: f64, speed: f64, stopping
     out[6] = frame_bit(p.controls)
     out[7] = frame_bit(p.pulse)
     out[8] = frame_bit(timeline || menu || stereo)
+    out[9] = frame_bit(p.prepare)
     true
 }
 
@@ -883,5 +896,45 @@ test "the time of a game starts once its pictures come in time and ticks are fin
         }
         now.begin(q)
         assert now.plan.steps == 3u32
+    }
+}
+
+test "the first ticks of a match are made ready behind its menu" {
+    let r = WebFrameInput {
+        tick: 0u32, elapsed: 1.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: false, timeline: false, menu: true, stereo: false
+        ended: false, worker: true, publish: true, asynchronous: true
+        play: true, input: true, pulse: false, live: true
+    }
+    let c = WebFrameClock.new()
+    for speed in [0.0, 1.0] {
+        r.speed = speed
+        c.begin(r)
+        assert c.plan.prepare && c.plan.steps == 0u32 && !c.plan.predict && !c.plan.pipeline
+        c.commit(0u32, false, 0u32, false, 2u32)
+        assert c.depth == SETTLE_TICKS
+    }
+    // The start resets the clock. It sees the finished ticks at its first picture and plays from the second.
+    c = WebFrameClock.new()
+    r.menu = false
+    r.speed = 1.0
+    c.begin(r)
+    assert !c.plan.prepare && c.plan.pipeline && c.plan.steps == 0u32
+    c.commit(0u32, false, 0u32, false, 2u32)
+    c.begin(r)
+    assert c.plan.steps == 1u32
+    // A run that has begun, a level load or a player without a second thread prepares nothing.
+    r.menu = true
+    for way in 0u32..4u32 {
+        let q = WebFrameInput {
+            tick: if way == 0u32 { 5u32 } else { 0u32 }, elapsed: 1.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+            hold: false, levels: way == 1u32, timeline: false, menu: true, stereo: false
+            ended: false, worker: way != 2u32, publish: true, asynchronous: way != 3u32
+            play: true, input: true, pulse: false, live: true
+        }
+        c.begin(q)
+        assert !c.plan.prepare
+        c.commit(q.tick, false, 0u32, false, 0u32)
+        assert c.depth == 0u32
     }
 }

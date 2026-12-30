@@ -652,6 +652,26 @@ fn WebGameSession.begins_as_opened(g: WebGameSession, seed: u32) -> bool {
         && g.run.program_epochs.is_empty() && g.run.interventions.is_empty()
 }
 
+/// Whether the run is the new game from `seed` already: it stands at its opening, and nobody has touched it.
+fn WebGameSession.stands_at_opening(g: WebGameSession, seed: u32) -> bool {
+    let still = g.begins_as_opened(seed) && g.run.untouched() && g.run.state.seed == seed && g.run.state.player == 0u8
+        && g.param_previews.is_empty() && g.program_changes.is_empty() && g.pending_reload.is_empty()
+    // #if pe-cinema
+    if g.sequence is .Some(_) { return false }
+    // #endif pe-cinema
+    still
+}
+
+priv fn WebGameSession.restart_sound(mut g: WebGameSession) {
+    if std.mem.take(mut g.sound_bank) is .Some(bank) {
+        bank.reset_stream()
+        g.sound_bank = .Some(move bank)
+        g.sync_sound_after_step(true)
+    }
+}
+
+/// A new game from the start. A run that stands there already stays as it is, with its epoch. So the ticks
+/// that the player computed ahead behind the menu still belong to it.
 pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_opt: Option<u8>) -> Result<(), str> {
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
@@ -659,6 +679,10 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     if seat != 0u8 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
     // PLAYER_NONE is accepted at the boundary. As in State::start, every
     // single-seat game records player zero in the initial and live state.
+    if g.stands_at_opening(seed) {
+        g.restart_sound()
+        return .Ok(())
+    }
     if g.begins_as_opened(seed) {
         // The run kept its opening: collision trees, walk mesh and breakable
         // models with it. Building all of that again takes a second in a
@@ -684,11 +708,7 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     if g.wasm_bridge.abi_version == 2u32 && g.wasm_bridge.attached { g.start_typed()? }
     g.next_cmd_seq = 1u64
     g.log_told = g.run.events.len()
-    if std.mem.take(mut g.sound_bank) is .Some(bank) {
-        bank.reset_stream()
-        g.sound_bank = .Some(move bank)
-        g.sync_sound_after_step(true)
-    }
+    g.restart_sound()
     .Ok(())
 }
 
