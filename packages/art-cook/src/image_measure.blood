@@ -1,5 +1,5 @@
 /// Display-code and linear-light measurements shared by still images and film.
-namespace art
+namespace art_cook
 
 pub struct ImageTone {
     pub luma: f64 = 0.0
@@ -18,7 +18,7 @@ priv fn luminance3(rgb: [f64; 3]) -> f64 {
 }
 
 @inline
-priv fn RgbaImage.luma_code(a: RgbaImage, x: u64, y: u64) -> f64 {
+priv fn image_luma_code(a: art.RgbaImage, x: u64, y: u64) -> f64 {
     let i = (y * a.width.to_u64() + x) * 4u64
     luminance3([a.rgba[i].to_f64(), a.rgba[i + 1u64].to_f64(), a.rgba[i + 2u64].to_f64()])
 }
@@ -40,7 +40,7 @@ priv fn cast_at_grey(rgb: [f64; 3]) -> [f64; 2] {
 }
 
 /// Region is [x,y,width,height] validated by the caller.
-pub fn RgbaImage.image_tone(a: RgbaImage, bounds: [u32; 4]) -> ImageTone {
+pub fn image_tone(a: art.RgbaImage, bounds: [u32; 4]) -> ImageTone {
     let n = bounds[2u64].to_f64() * bounds[3u64].to_f64()
     let curve = [0.0f64; 256]
     for i in 0u64..256u64 {
@@ -56,7 +56,7 @@ pub fn RgbaImage.image_tone(a: RgbaImage, bounds: [u32; 4]) -> ImageTone {
         for col in 0u64..bounds[2u64].to_u64() {
             let x = col + bounds[0u64].to_u64()
             let i = (y * a.width.to_u64() + x) * 4u64
-            let l = a.luma_code(x, y) / 255.0
+            let l = image_luma_code(a, x, y) / 255.0
             sum += l
             square += l * l
             count[std.f64.round(l * 255.0).to_u64()] += 1u64
@@ -100,7 +100,7 @@ pub fn ImageTone.to_json(t: ImageTone) -> str {
 
 /// Wang et al. 11x11 Gaussian-window SSIM. Only the last 11 rows of
 /// horizontal moments are needed. A mask selects window centres within the crop.
-pub fn image_ssim(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], mask: [bool]) -> Option<f64> {
+pub fn image_ssim(a: art.RgbaImage, b: art.RgbaImage, bounds: [u32; 4], mask: [bool]) -> Option<f64> {
     let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
     if w < 11u64 || h < 11u64 || (!mask.is_empty() && mask.len() != w * h) { return .None }
     let weights = [0.0f64; 11]
@@ -119,7 +119,7 @@ pub fn image_ssim(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], mask: [bool]) ->
     for y in 0u64..h {
         for x in 0u64..w {
             let (rx, ry) = (bounds[0u64].to_u64() + x, bounds[1u64].to_u64() + y)
-            let (p, q) = (a.luma_code(rx, ry), b.luma_code(rx, ry))
+            let (p, q) = (image_luma_code(a, rx, ry), image_luma_code(b, rx, ry))
             row[x] = [p, q, p * p, q * q, p * q]
         }
         for x in 0u64..wide {
@@ -147,7 +147,7 @@ pub fn image_ssim(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], mask: [bool]) ->
 pub struct ImageShift { pub x: f64, pub y: f64, pub sure: f64 }
 
 /// Mean-free, Hann-windowed 256x256 sampling for phase correlation.
-priv fn phase_samples(image: RgbaImage, bounds: [u32; 4]) -> Option<Vec<[f64; 2]>> {
+priv fn phase_samples(image: art.RgbaImage, bounds: [u32; 4]) -> Option<Vec<[f64; 2]>> {
     let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
     let samples = Vec.with_capacity<[f64; 2]>(65536u64)
     let mut_mean = 0.0f64
@@ -162,7 +162,7 @@ priv fn phase_samples(image: RgbaImage, bounds: [u32; 4]) -> Option<Vec<[f64; 2]
             let right = std.num.max((i + 1u64) * w / 256u64, left + 1u64)
             let sum = 0.0f64
             for y in top..bottom {
-                for x in left..right { sum += image.luma_code(bounds[0u64].to_u64() + x, bounds[1u64].to_u64() + y) }
+                for x in left..right { sum += image_luma_code(image, bounds[0u64].to_u64() + x, bounds[1u64].to_u64() + y) }
             }
             let value = sum / ((right - left) * (bottom - top)).to_f64()
             samples.push([value, 0.0])
@@ -234,7 +234,7 @@ priv fn phase_offset(center: u64, profile: [f64; 3], span: u64) -> f64 {
     (signed + share) * span.to_f64() / 256.0
 }
 
-pub fn image_shift(a: RgbaImage, b: RgbaImage, bounds: [u32; 4]) -> Option<ImageShift> {
+pub fn image_shift(a: art.RgbaImage, b: art.RgbaImage, bounds: [u32; 4]) -> Option<ImageShift> {
     if bounds[2u64] < 16u32 || bounds[3u64] < 16u32 { return .None }
     let .Some(p) = phase_samples(a, bounds) else { return .None }
     let .Some(q) = phase_samples(b, bounds) else { return .None }
@@ -298,7 +298,7 @@ priv fn im_distance(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
 
 /// Count a pixel as changed if any included channel exceeds the threshold.
 /// RGB noise statistics are independent of opacity and of this threshold.
-pub fn image_codes(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], threshold: f64, alpha: bool) -> ImageCodes {
+pub fn image_codes(a: art.RgbaImage, b: art.RgbaImage, bounds: [u32; 4], threshold: f64, alpha: bool) -> ImageCodes {
     let (x0, y0) = (bounds[0u64].to_u64(), bounds[1u64].to_u64())
     let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
     let hist = [0u64; 256]
@@ -320,11 +320,11 @@ pub fn image_codes(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], threshold: f64,
             if alpha { high = std.num.max(high, opacity) }
             if high.to_f64() > threshold { changed += 1u64 }
             if x + 1u64 < x0 + w && y + 1u64 < y0 + h {
-                let (l, r) = (a.luma_code(x, y) / 255.0, b.luma_code(x, y) / 255.0)
-                let lx = a.luma_code(x + 1u64, y) / 255.0 - l
-                let ly = a.luma_code(x, y + 1u64) / 255.0 - l
-                let rx = b.luma_code(x + 1u64, y) / 255.0 - r
-                let ry = b.luma_code(x, y + 1u64) / 255.0 - r
+                let (l, r) = (image_luma_code(a, x, y) / 255.0, image_luma_code(b, x, y) / 255.0)
+                let lx = image_luma_code(a, x + 1u64, y) / 255.0 - l
+                let ly = image_luma_code(a, x, y + 1u64) / 255.0 - l
+                let rx = image_luma_code(b, x + 1u64, y) / 255.0 - r
+                let ry = image_luma_code(b, x, y + 1u64) / 255.0 - r
                 dot += lx * rx + ly * ry
                 nl += lx * lx + ly * ly
                 nr += rx * rx + ry * ry
@@ -403,8 +403,8 @@ priv fn image_words(
 
 /// Analysis of the left picture relative to the right one. For a constant
 /// surface or a crop too small for alignment, the shift is unavailable.
-pub fn image_difference(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], codes: ImageCodes) -> str {
-    let (p, q) = (a.image_tone(bounds), b.image_tone(bounds))
+pub fn image_difference(a: art.RgbaImage, b: art.RgbaImage, bounds: [u32; 4], codes: ImageCodes) -> str {
+    let (p, q) = (image_tone(a, bounds), image_tone(b, bounds))
     let stops: Option<f64> = if p.light > 1e-5 && q.light > 1e-5 { .Some(std.f64.log2(p.light / q.light)) } else { .None }
     let contrast: Option<f64> = if q.contrast > 1e-6 { .Some(p.contrast / q.contrast) } else { .None }
     let cast = [p.cast[0u64] - q.cast[0u64], p.cast[1u64] - q.cast[1u64]]

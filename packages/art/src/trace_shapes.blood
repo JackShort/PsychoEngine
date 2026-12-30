@@ -838,3 +838,26 @@ pub fn scenery_rays(g: Geometry, budget: u64) -> RayScenery {
     }
     out
 }
+
+priv fn ray_finish(f: Finish, layer: |Option<u32>| -> Option<u32>) -> RayFinish {
+    RayFinish {
+        color: f.color, metallic: f.metallic, shading: f.shading, glow: f.glow, texture: layer(f.texture), emissive_map: layer(f.emissive_map)
+        emissive_average: f.emissive_average, cutoff: f.cutoff, blend: f.blend, repeat: f.repeat, average: f.average, wind: !(f.wind is .None)
+        vertex_layers: f.vertex_layers
+    }
+}
+
+/// Use the same node, material and rigid-piece classification when cooking
+/// and when reconstructing the triangles at load.
+pub fn Model.ray_source(own: Model, tracks: world.RigTracks, layer: |Option<u32>| -> Option<u32>) -> RaySource {
+    let pieces = Vec.with_capacity<RayPiece>(own.pieces.len())
+    for i in 0u64..own.pieces.len() {
+        let p: view Piece = own.pieces[i]
+        let coarse: Option<RayFinish> = if p.level_materials.is_empty() { .None } else { .Some(ray_finish(p.finish(.Base), layer)) }
+        pieces.push(RayPiece {
+            first: p.first, count: p.count, min: p.min, max: p.max, node: match p.node { .Some(n) => .Some(n.to_u32()), .None => .None }
+            skinned: !(p.skin is .None), morphed: !(p.morph is .None), hair: !(p.tress is .None), material: ray_finish(p.material, layer), coarse
+        })
+    }
+    RaySource { pieces: move pieces, rest: own.rig.at_rest(), moved: own.rig.moved_by_clips(tracks), rigged: !own.rig.is_empty(), skinned: !own.rig.skins.is_empty() }
+}

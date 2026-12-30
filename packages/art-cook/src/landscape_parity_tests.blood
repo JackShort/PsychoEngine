@@ -5,13 +5,13 @@
 /// - `crates/art/src/material/tiled.rs` & `surfaces.rs` (virtual material tiles, 4K/8K routing, 4-plane relief, `SimPool`)
 /// - `crates/art/src/refinement/{outer,builder,drafts,pages,tests}.rs` (outer visibility cull, deterministic DAG, skins, cutouts, paging)
 /// - `crates/art/src/visual/{light,kept,glass,pane,bodies,clips}.rs` & `props.rs` (baked light `LBP1`/`PELIGHT1`, glass depth/panes/bodies, props budget/emissive partitioning, packed animation clips)
-namespace art
+namespace art_cook
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-priv fn lp_add_box_mv(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, middle: pe_math.Vec3, half: pe_math.Vec3, out: f32) {
+priv fn lp_add_box_mv(mut verts: Vec<art.ModelVertex>, mut inds: Vec<u32>, middle: pe_math.Vec3, half: pe_math.Vec3, out: f32) {
     let sides: [f32; 2] = [-1.0f32, 1.0f32]
     let corners: [(f32, f32); 4] = [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32)]
     for axis in 0u64..3u64 {
@@ -37,7 +37,7 @@ priv fn lp_add_box_mv(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, middle: p
             for ci in 0u64..4u64 {
                 let (a, b) = corners[ci]
                 let p = middle.add(normal.add(across.scale(a)).add(up.scale(b)).mul(half))
-                verts.push(ModelVertex.new(p, normal.scale(out), pe_math.Vec2.zero()))
+                verts.push(art.ModelVertex.new(p, normal.scale(out), pe_math.Vec2.zero()))
             }
             inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
             inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
@@ -49,8 +49,8 @@ priv fn lp_near(found: f32, right: f32) -> bool {
     std.f32.abs(found / right - 1.0f32) < 0.02f32
 }
 
-priv fn lp_uv_grid(nx: u32, ny: u32) -> (Vec<ModelVertex>, Vec<u32>) {
-    let verts = Vec.new<ModelVertex>()
+priv fn lp_uv_grid(nx: u32, ny: u32) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let verts = Vec.new<art.ModelVertex>()
     let inds = Vec.new<u32>()
     // Left half [0..nx/2], right half [nx/2..nx] separated by a UV seam at x = nx/2.
     let half = nx / 2u32
@@ -68,7 +68,7 @@ priv fn lp_uv_grid(nx: u32, ny: u32) -> (Vec<ModelVertex>, Vec<u32>) {
                 let py = (fy - 0.5f32) * 6.0f32
                 let pz = 0.25f32 * std.f32.sin(fx * pe_math.TAU_F32) * std.f32.cos(fy * pe_math.PI_F32)
                 let u = if side == 0u32 { fx * 0.5f32 } else { 0.55f32 + (fx - 0.5f32) * 0.45f32 }
-                verts.push(ModelVertex.new(pe_math.Vec3.new(px, py, pz), pe_math.Vec3.unit_z(), pe_math.Vec2.new(u, fy)))
+                verts.push(art.ModelVertex.new(pe_math.Vec3.new(px, py, pz), pe_math.Vec3.unit_z(), pe_math.Vec2.new(u, fy)))
             }
         }
         for y in 0u32..ny {
@@ -131,9 +131,9 @@ priv fn lp_tri_height(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, x: f32,
 
 test "landscape rooted cards preserve texture and topology" {
     let d1 = pe_math.Dice.new(1889u32)
-    let lo = landscape_spruce(mut d1, false)
+    let lo = art.landscape_spruce(mut d1, false)
     let d2 = pe_math.Dice.new(1889u32)
-    let hi = landscape_spruce(mut d2, true)
+    let hi = art.landscape_spruce(mut d2, true)
     assert lo.verts.len() > 0u64 && lo.indices.len() > 0u64
     assert hi.verts.len() > lo.verts.len()
     assert hi.indices.len() > lo.indices.len()
@@ -147,17 +147,17 @@ test "landscape rooted cards preserve texture and topology" {
     // Custom tips UV crop preserves exact topology while shifting card UVs.
     let tips: [[f32; 4]; 6] = [[0.1f32, 0.2f32, 0.9f32, 0.8f32]; 6]
     let d3 = pe_math.Dice.new(1889u32)
-    let cropped = landscape_spruce_sheet(mut d3, true, .Some(tips))
+    let cropped = art.landscape_spruce_sheet(mut d3, true, .Some(tips))
     assert cropped.verts.len() == hi.verts.len()
     assert cropped.indices.len() == hi.indices.len()
     // Pine & thicket builders
-    let m_pine = Mesh.new()
+    let m_pine = art.Mesh.new()
     let dp = pe_math.Dice.new(42u32)
-    landscape_pine(mut m_pine, pe_math.Vec3.zero(), 7.0f32, 0x426440u32, mut dp, true)
+    art.landscape_pine(mut m_pine, pe_math.Vec3.zero(), 7.0f32, 0x426440u32, mut dp, true)
     assert m_pine.indices.len() > 100u64
-    let m_th = Mesh.new()
+    let m_th = art.Mesh.new()
     let dt = pe_math.Dice.new(99u32)
-    landscape_thicket(mut m_th, pe_math.Vec3.zero(), 1.58f32, mut dt, true)
+    art.landscape_thicket(mut m_th, pe_math.Vec3.zero(), 1.58f32, mut dt, true)
     assert m_th.indices.len() == 64u64 * 6u64
 }
 
@@ -165,7 +165,7 @@ test "landscape dry ground goes on past the sheet and valley adds mountains" {
     let flat = world.Terrain.default()
     flat.form = .Flat
     flat.water = .Dry
-    let gf = landscape_ground(flat, -10.0f32, false)
+    let gf = art.landscape_ground(flat, -10.0f32, false)
     // 64 inner + 48 outer ring + 4*12 dry-horizon rings = 160 clusters
     assert gf.clusters.len() == 160u64
     let max_x: f32 = 0.0f32
@@ -173,16 +173,16 @@ test "landscape dry ground goes on past the sheet and valley adds mountains" {
         let ax = std.f32.abs(gf.mesh.verts[i].pos[0u64])
         if ax > max_x { max_x = ax }
     }
-    assert max_x > LANDSCAPE_SHEET * 2.0f32
+    assert max_x > art.LANDSCAPE_SHEET * 2.0f32
 
     let val = world.Terrain.default()
     val.form = .Valley
-    let gv = landscape_ground(val, -1.8f32, false)
+    let gv = art.landscape_ground(val, -1.8f32, false)
     // 64 inner + 48 outer ground tiles + 3 mountain layers * 16 seamless wedges = 160 clusters
     assert gv.clusters.len() == 160u64
     let mountain_cnt: u64 = 0u64
     for i in 0u64..gv.clusters.len() {
-        if gv.clusters[i].coarse[2u64] == 1001u32 && (gv.clusters[i].fine[2u64] & SCENE_BACKDROP) != 0u32 {
+        if gv.clusters[i].coarse[2u64] == 1001u32 && (gv.clusters[i].fine[2u64] & art.SCENE_BACKDROP) != 0u32 {
             mountain_cnt += 1u64
         }
     }
@@ -190,26 +190,26 @@ test "landscape dry ground goes on past the sheet and valley adds mountains" {
 
     let void_t = world.Terrain.default()
     void_t.form = .Void
-    assert landscape_ground(void_t, 0.0f32, false).clusters.is_empty()
+    assert art.landscape_ground(void_t, 0.0f32, false).clusters.is_empty()
 }
 
 test "landscape valley cooks mountains outcrops forest cover and river ribbon" {
     let p = lp_make_project()
-    let protos = Vec.new<Prototype>()
-    let g_std = landscape_valley_instanced(p, false, mut protos)
-    let g_cmp = landscape_valley(p, true)
+    let protos = Vec.new<art.Prototype>()
+    let g_std = art.landscape_valley_instanced(p, false, mut protos)
+    let g_cmp = art.landscape_valley(p, true)
     assert g_std.clusters.len() > 160u64
     assert g_cmp.clusters.len() >= 160u64
     assert g_std.mesh.verts.len() > g_cmp.mesh.verts.len()
     // Outcrops must populate river-bank (62) + hillside (109) rock instances minus cleared paths
-    let models = Vec.new<Prototype>()
-    models.push(Prototype { id: 1u32, name: "rock", role: "rock", scatter: true, instances: [] })
-    models.push(Prototype { id: 2u32, name: "spruce", role: "pine", scatter: true, instances: [] })
-    models.push(Prototype { id: 3u32, name: "oak", role: "tree", scatter: true, instances: [] })
+    let models = Vec.new<art.Prototype>()
+    models.push(art.Prototype { id: 1u32, name: "rock", role: "rock", scatter: true, instances: [] })
+    models.push(art.Prototype { id: 2u32, name: "spruce", role: "pine", scatter: true, instances: [] })
+    models.push(art.Prototype { id: 3u32, name: "oak", role: "tree", scatter: true, instances: [] })
     let d_out = pe_math.Dice.new(2025u32)
-    landscape_outcrops(mut models, mut d_out)
+    art.landscape_outcrops(mut models, mut d_out)
     assert models[0u64].instances.len() >= 150u64 && models[0u64].instances.len() <= 171u64
-    let river = landscape_river_ribbon(p.game.environment.water_y, 0x2a6a82u32, 48u32, 8u32)
+    let river = art.landscape_river_ribbon(p.game.environment.water_y, 0x2a6a82u32, 48u32, 8u32)
     assert river.verts.len() == 49u64 * 9u64
     assert river.indices.len() == 48u64 * 8u64 * 6u64
     for i in 0u64..river.verts.len() {
@@ -221,7 +221,7 @@ test "landscape valley cooks mountains outcrops forest cover and river ribbon" {
 // 2. Clearing: Translated & Rotated House Clearing (`crates/art/src/clearing.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn lp_clearings_contain(areas: [ClearingArea], x: f32, z: f32) -> bool {
+priv fn lp_clearings_contain(areas: [art.ClearingArea], x: f32, z: f32) -> bool {
     let p = pe_math.Vec3.new(x, 0.0f32, z)
     for i in 0u64..areas.len() {
         if areas[i].contains(p) { return true }
@@ -238,20 +238,20 @@ test "clearing removes plants inside areas and leaves others bit-identical" {
             world.ClearArea { size: [6.0f32, 12.0f32], center: [5.0f32, 3.0f32] },
         ]
     }
-    let clearings = clearings_from_spec(at, turn, spec)
+    let clearings = art.clearings_from_spec(at, turn, spec)
     assert clearings.len() == 2u64
     assert lp_clearings_contain(clearings.view_of(), at.x, at.z)
     assert !lp_clearings_contain(clearings.view_of(), at.x + 50.0f32, at.z + 50.0f32)
 
     let p = lp_make_project()
     let t = p.game.terrain_or_default()
-    let g_before = Geometry.new()
-    let empty_c: Vec<ClearingArea> = []
+    let g_before = art.Geometry.new()
+    let empty_c: Vec<art.ClearingArea> = []
     let d1 = pe_math.Dice.new(777u32)
-    landscape_grasses(t, TerrainWater { water_y: p.game.environment.water_y }, mut g_before, 12.0f32, -8.0f32, 32.0f32, 1.0f32, mut d1, 1002u32, empty_c.view_of())
-    let g_after = Geometry.new()
+    art.landscape_grasses(t, art.TerrainWater { water_y: p.game.environment.water_y }, mut g_before, 12.0f32, -8.0f32, 32.0f32, 1.0f32, mut d1, 1002u32, empty_c.view_of())
+    let g_after = art.Geometry.new()
     let d2 = pe_math.Dice.new(777u32)
-    landscape_grasses(t, TerrainWater { water_y: p.game.environment.water_y }, mut g_after, 12.0f32, -8.0f32, 32.0f32, 1.0f32, mut d2, 1002u32, clearings.view_of())
+    art.landscape_grasses(t, art.TerrainWater { water_y: p.game.environment.water_y }, mut g_after, 12.0f32, -8.0f32, 32.0f32, 1.0f32, mut d2, 1002u32, clearings.view_of())
 
     let inside_before: u64 = 0u64
     for i in 0u64..g_before.mesh.verts.len() {
@@ -291,19 +291,19 @@ test "live cells keep bit-identical world-space surface near i32 limits" {
     let brush = world.Terrain.default()
     brush.form = .Flat
     brush.turf = 0x325B4Fu32
-    let cfg = CellTilesConfig { segments: 32u32, seed: 719u32, relief: 1.25f32, max_seam: 0.02f32, ridges: 0.0f32 }
+    let cfg = art.CellTilesConfig { segments: 32u32, seed: 719u32, relief: 1.25f32, max_seam: 0.02f32, ridges: 0.0f32 }
     assert cfg.validate(32u32) is .Ok(_)
     let west_origin: [i32; 3] = [1900000000i32, 0i32, -1700000000i32]
     let east_origin: [i32; 3] = [1900000001i32, 0i32, -1700000000i32]
-    let entries: Vec<CellTerrainEntry> = [
-        CellTerrainEntry { name: "west", origin: west_origin, terrain: move west_t },
-        CellTerrainEntry { name: "east", origin: east_origin, terrain: move brush },
+    let entries: Vec<art.CellTerrainEntry> = [
+        art.CellTerrainEntry { name: "west", origin: west_origin, terrain: move west_t },
+        art.CellTerrainEntry { name: "east", origin: east_origin, terrain: move brush },
     ]
-    let .Ok(pw) = cell_patch_build(cfg, base, 32u32, west_origin, 3u32, "west", entries.view_of()) else { assert false; return }
-    let .Ok(pe) = cell_patch_build(cfg, base, 32u32, east_origin, 3u32, "east", entries.view_of()) else { assert false; return }
+    let .Ok(pw) = art.cell_patch_build(cfg, base, 32u32, west_origin, 3u32, "west", entries.view_of()) else { assert false; return }
+    let .Ok(pe) = art.cell_patch_build(cfg, base, 32u32, east_origin, 3u32, "east", entries.view_of()) else { assert false; return }
 
-    let gw = cell_ground(base, pw, -10.0f32)
-    let ge = cell_ground(base, pe, -10.0f32)
+    let gw = art.cell_ground(base, pw, -10.0f32)
+    let ge = art.cell_ground(base, pe, -10.0f32)
     assert gw.clusters.len() == 36u64
     assert gw.mesh.indices.len() == 96u64 * 96u64 * 6u64
     assert gw.mesh.verts.len() == 36u64 * 17u64 * 17u64
@@ -359,24 +359,24 @@ test "live cells keep bit-identical world-space surface near i32 limits" {
 
 test "virtual material layout border wrapping and 4k 8k routing" {
     // 1024 -> 1 level (8x8 = 64 tiles, 4 pages)
-    assert vt_levels(1024u32) == 1u32
-    assert vt_tiles(1024u32, 0u32) == 8u32
-    assert vt_total_tiles(1024u32) == 64u32
-    assert vt_pages(1024u32).len() == 4u64
+    assert art.vt_levels(1024u32) == 1u32
+    assert art.vt_tiles(1024u32, 0u32) == 8u32
+    assert art.vt_total_tiles(1024u32) == 64u32
+    assert art.vt_pages(1024u32).len() == 4u64
     // 4096 -> 3 levels (32x32 + 16x16 + 8x8 = 1344 tiles, 64 + 16 + 4 = 84 pages)
-    assert vt_levels(4096u32) == 3u32
-    assert vt_total_tiles(4096u32) == 1344u32
-    assert vt_pages(4096u32).len() == 84u64
+    assert art.vt_levels(4096u32) == 3u32
+    assert art.vt_total_tiles(4096u32) == 1344u32
+    assert art.vt_pages(4096u32).len() == 84u64
     // 8192 -> 4 levels (64x64 + 32x32 + 16x16 + 8x8 = 5440 tiles, 256 + 64 + 16 + 4 = 340 pages)
-    assert vt_levels(8192u32) == 4u32
-    assert vt_total_tiles(8192u32) == 5440u32
-    assert vt_pages(8192u32).len() == 340u64
+    assert art.vt_levels(8192u32) == 4u32
+    assert art.vt_total_tiles(8192u32) == 5440u32
+    assert art.vt_pages(8192u32).len() == 340u64
 
     // Tile index & page coordinate mapping
-    let (pc, in_page) = vt_page_of_tile(4096u32, 1u32, 5u32, 6u32)
+    let (pc, in_page) = art.vt_page_of_tile(4096u32, 1u32, 5u32, 6u32)
     assert pc.level == 1u32 && pc.x == 1u32 && pc.y == 1u32
     assert in_page == (6u32 % 4u32) * 4u32 + (5u32 % 4u32)
-    assert vt_tile_index(4096u32, 1u32, 5u32, 6u32) == vt_level_offset(4096u32, 1u32) + 6u32 * 16u32 + 5u32
+    assert art.vt_tile_index(4096u32, 1u32, 5u32, 6u32) == art.vt_level_offset(4096u32, 1u32) + 6u32 * 16u32 + 5u32
 
     // Repeating-sampler border wrapping on 128x128 level
     let src = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
@@ -386,68 +386,68 @@ test "virtual material layout border wrapping and 4k 8k routing" {
             src[at] = x.to_u8(); src[at + 1u64] = y.to_u8(); src[at + 2u64] = 200u8; src[at + 3u64] = 255u8
         }
     }
-    let win = vt_window(src.view_of(), 128u32, 0u32, 0u32)
-    assert win.len() == (VT_SLOT * VT_SLOT).to_u64() * 4u64
+    let win = art.vt_window(src.view_of(), 128u32, 0u32, 0u32)
+    assert win.len() == (art.VT_SLOT * art.VT_SLOT).to_u64() * 4u64
     // Top-left gutter (0, 0) wraps to texel (124, 124)
     assert win[0u64] == 124u8 && win[1u64] == 124u8
     // Bottom-right gutter (135, 135) wraps to texel (3, 3)
-    let br = ((VT_SLOT - 1u32) * VT_SLOT + (VT_SLOT - 1u32)).to_u64() * 4u64
+    let br = ((art.VT_SLOT - 1u32) * art.VT_SLOT + (art.VT_SLOT - 1u32)).to_u64() * 4u64
     assert win[br] == 3u8 && win[br + 1u64] == 3u8
 
     // 4K/8K texture edge checks & routing (including alpha-blended textures)
-    assert vt_check_texture_edge(4096u32) is .Ok(4096u32)
-    assert vt_check_texture_edge(8192u32) is .Ok(8192u32)
-    assert vt_check_texture_edge(16384u32) is .Err(_)
-    assert vt_route_edge(4096u32, 4096u32, false, 0u32) == .Some(4096u32)
-    assert vt_route_edge(8192u32, 8192u32, false, MAT_FLAG_ALPHA) == .Some(8192u32)
-    assert vt_route_edge(2048u32, 2048u32, false, 0u32) == .None
-    assert vt_route_edge(2048u32, 2048u32, true, 0u32) == .Some(2048u32)
-    assert vt_detail_edge(2048u32, 2048u32, false, 0u32) == .Some(2048u32)
-    assert vt_detail_edge(4096u32, 4096u32, false, 0u32) == .None
+    assert art.vt_check_texture_edge(4096u32) is .Ok(4096u32)
+    assert art.vt_check_texture_edge(8192u32) is .Ok(8192u32)
+    assert art.vt_check_texture_edge(16384u32) is .Err(_)
+    assert art.vt_route_edge(4096u32, 4096u32, false, 0u32) == .Some(4096u32)
+    assert art.vt_route_edge(8192u32, 8192u32, false, art.MAT_FLAG_ALPHA) == .Some(8192u32)
+    assert art.vt_route_edge(2048u32, 2048u32, false, 0u32) == .None
+    assert art.vt_route_edge(2048u32, 2048u32, true, 0u32) == .Some(2048u32)
+    assert art.vt_detail_edge(2048u32, 2048u32, false, 0u32) == .Some(2048u32)
+    assert art.vt_detail_edge(4096u32, 4096u32, false, 0u32) == .None
 }
 
 test "virtual material stream encodes decodes prepares and validates relief pages" {
     let (col, resp) = lp_pattern_rgba(1024u32, 1024u32, false)
     // Encode a 1024 virtual stream (base 64/256/512 MAT1 + 4 MVP1 pages)
-    let spec = SurfaceEncodeSpec { slot: 3u32, flags: MAT_FLAG_MODEL, texture_edge: 1024u32, force_virtual: true, relief: false }
-    let stream = vt_encode_surface_stream(spec, 1024u32, 1024u32, col.view_of(), resp.view_of())?
-    let mat_tiles = parse_material_stream(stream.view_of())?
+    let spec = art.SurfaceEncodeSpec { slot: 3u32, flags: art.MAT_FLAG_MODEL, texture_edge: 1024u32, force_virtual: true, relief: false }
+    let stream = art.vt_encode_surface_stream(spec, 1024u32, 1024u32, col.view_of(), resp.view_of())?
+    let mat_tiles = art.parse_material_stream(stream.view_of())?
     assert mat_tiles.len() == 3u64
-    let vpages = stream_virtual_pages(stream.view_of())?
+    let vpages = art.stream_virtual_pages(stream.view_of())?
     assert vpages.len() == 4u64
-    assert check_virtual_pages(vpages.view_of(), MAT_FLAG_MODEL)? == .Some(1024u32)
+    assert art.check_virtual_pages(vpages.view_of(), art.MAT_FLAG_MODEL)? == .Some(1024u32)
 
     // Split into scene files and validate whole scene material layout
     let coarse = Vec.new<u8>()
     let files = pe_codec.SortedMap.new<Vec<u8>>()
     // A complete pair of 64 and 256 packets still lacks the required 512 tile.
     let partial = stream.view_of()[0u64..mat_tiles[1u64].packet_end]
-    assert cook_surface_files(3u32, "brick", MAT_FLAG_MODEL, partial, true, mut coarse, mut files) is .Err(_)
+    assert art.cook_surface_files(3u32, "brick", art.MAT_FLAG_MODEL, partial, true, mut coarse, mut files) is .Err(_)
     assert coarse.is_empty() && files.is_empty()
-    let .Ok(layer) = cook_surface_files(3u32, "brick", MAT_FLAG_MODEL, stream.view_of(), true, mut coarse, mut files) else { assert false; return }
+    let .Ok(layer) = art.cook_surface_files(3u32, "brick", art.MAT_FLAG_MODEL, stream.view_of(), true, mut coarse, mut files) else { assert false; return }
     assert layer.virtual_edge == .Some(1024u32)
     let _ = files.insert("materials/coarse.mat", move coarse)
-    let layers: Vec<MaterialLayer> = [move layer]
-    assert validate_scene_material_files(layers.view_of(), files) is .Ok(_)
+    let layers: Vec<art.MaterialLayer> = [move layer]
+    assert art.validate_scene_material_files(layers.view_of(), files) is .Ok(_)
 
     // Prepare first virtual page to BC7 and verify prepared tile count & bounds
-    let p0_name = vt_page_file(3u32, 0u32, 0u32, 0u32)
+    let p0_name = art.vt_page_file(3u32, 0u32, 0u32, 0u32)
     let .Some(p0_bytes) = files.get_view(p0_name) else { assert false; return }
-    let prep = prepare_virtual_page(p0_bytes.view_of(), 0x5u32, .Bc7)?
-    let (hdr, ptiles) = prepared_virtual_tiles(prep.view_of())?
+    let prep = art.prepare_virtual_page(p0_bytes.view_of(), 0x5u32, .Bc7)?
+    let (hdr, ptiles) = art.prepared_virtual_tiles(prep.view_of())?
     assert hdr.edge == 1024u32 && hdr.mask == 0x5u32
     assert ptiles.len() == 2u64
-    assert ptiles[0u64].color.end - ptiles[0u64].color.start == vt_tile_bytes(.Bc7)
+    assert ptiles[0u64].color.end - ptiles[0u64].color.start == art.vt_tile_bytes(.Bc7)
 
     // Relief 4-plane page carries height in response alpha and rejects mixed layouts
-    let r_pages = vt_encode_virtual_pages(1024u32, 0u32, true, 1024u32, 1024u32, col.view_of(), resp.view_of())?
-    let (rp, rp_end) = parse_virtual_page_at(r_pages.view_of(), 0u64)?
-    assert rp.layout == VT_RELIEF_PLANES
-    let (_, dr) = decode_virtual_tile(r_pages.view_of()[0u64..rp_end], rp, 0u32)?
-    assert dr.len() == (VT_SLOT * VT_SLOT).to_u64() * 4u64
+    let r_pages = art.vt_encode_virtual_pages(1024u32, 0u32, true, 1024u32, 1024u32, col.view_of(), resp.view_of())?
+    let (rp, rp_end) = art.parse_virtual_page_at(r_pages.view_of(), 0u64)?
+    assert rp.layout == art.VT_RELIEF_PLANES
+    let (_, dr) = art.decode_virtual_tile(r_pages.view_of()[0u64..rp_end], rp, 0u32)?
+    assert dr.len() == (art.VT_SLOT * art.VT_SLOT).to_u64() * 4u64
     // Truncation must be refused
-    let bad_res: Result<VirtualPage, ArtError> = try {
-        let (p, _) = parse_virtual_page_at(r_pages.view_of()[0u64..(rp_end - 10u64)], 0u64)?
+    let bad_res: Result<art.VirtualPage, art.ArtError> = try {
+        let (p, _) = art.parse_virtual_page_at(r_pages.view_of()[0u64..(rp_end - 10u64)], 0u64)?
         .Ok(p)
     } catch { e => .Err(e) }
     assert bad_res is .Err(_)
@@ -458,13 +458,13 @@ test "virtual material stream encodes decodes prepares and validates relief page
 // ---------------------------------------------------------------------------
 
 test "clustered outer visibility culls hidden box and clumps runs" {
-    let verts = Vec.new<ModelVertex>()
+    let verts = Vec.new<art.ModelVertex>()
     let inds = Vec.new<u32>()
     // Outer closed shell + inner hidden box completely occluded from all 92 views
     lp_add_box_mv(mut verts, mut inds, pe_math.Vec3.zero(), pe_math.Vec3.splat(2.0f32), 1.0f32)
     lp_add_box_mv(mut verts, mut inds, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.5f32), 1.0f32)
     assert inds.len() == 72u64
-    let (kept, closed_cnt) = cluster_outer_arrange(PureQemMeshopt {}, verts.view_of(), inds.view_of(), 0.0f32, true)
+    let (kept, closed_cnt) = cluster_outer_arrange(art.PureQemMeshopt {}, verts.view_of(), inds.view_of(), 0.0f32, true)
     // Inner box (36 indices) is culled; outer box (36 indices) survives as front-only closed shell!
     assert kept.len() == 36u64
     assert closed_cnt == 36u64
@@ -508,49 +508,49 @@ test "clustered deterministic multilevel DAG locks shared edges and validates pa
     assert bd.group.nodes.len() == d1.group.nodes.len()
 
     // Full cook_model_clusters -> check_model_clusters + ClusterContents.verify
-    let stream = VisualStream.new()
+    let stream = art.VisualStream.new()
     for i in 0u64..verts.len() { stream.vertices.push(verts[i]) }
     for i in 0u64..inds.len() { stream.indices.push(inds[i]) }
-    let model = Model.none()
+    let model = art.Model.none()
     model.source = "grid.glb"
-    model.pieces.push(Piece { first: 0u32, count: inds.len().to_u32(), min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32] })
-    let mf = ModelFile { model: move model, stream: move stream, detail: VisualStream.new(), maps: [] }
+    model.pieces.push(art.Piece { first: 0u32, count: inds.len().to_u32(), min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32] })
+    let mf = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }
     let cfg_json = std.json.Value.parse("{\"clustered\":true}") catch { _ => std.json.Value.Null }
     let budget = ClusterBudget.portable()
-    let groups = Vec.new<ClusterGroup>()
-    let pages = std.Map.new<u32, VisualStream>()
-    let .Ok(status) = cook_model_clusters(PureQemMeshopt {}, cfg_json, 0u32, 1u64, 0u32, CLUSTER_FIRST_PAGE, 1000000u64, 4000000u64, mut budget, mut mf, mut groups, mut pages) else { assert false; return }
+    let groups = Vec.new<art.ClusterGroup>()
+    let pages = std.Map.new<u32, art.VisualStream>()
+    let .Ok(status) = cook_model_clusters(art.PureQemMeshopt {}, cfg_json, 0u32, 1u64, 0u32, art.CLUSTER_FIRST_PAGE, 1000000u64, 4000000u64, mut budget, mut mf, mut groups, mut pages) else { assert false; return }
     assert status == "clustered"
     assert groups.len() == 1u64
     assert pages.len() >= 1u64
     // Build ScenePage manifest for validation
-    let manifest_pages = Vec.new<ScenePage>()
-    manifest_pages.push(ScenePage {
+    let manifest_pages = Vec.new<art.ScenePage>()
+    manifest_pages.push(art.ScenePage {
         id: 0u32, name: "foundation", digest: "", vertex_count: 0u32, index_count: 0u32
         visual_vertices: mf.stream.vertices.len().to_u32(), visual_indices: mf.stream.indices.len().to_u32(), visual_blocks: 0u32
         cluster_count: 0u32, bytes: 0u64, sphere: [0.0f32; 4], priority: 0u32, parts: []
     })
-    let pids = cluster_pages(groups.view_of(), manifest_pages.view_of(), true) catch { _ => Vec.new<u32>() }
+    let pids = art.cluster_pages(groups.view_of(), manifest_pages.view_of(), true) catch { _ => Vec.new<u32>() }
     let _ = pids
     // Register every streamed page into manifest_pages and run check_model_clusters + verify
-    let pi = CLUSTER_FIRST_PAGE
+    let pi = art.CLUSTER_FIRST_PAGE
     while pages.contains(pi) {
         let ps = pages.get(pi)?
-        manifest_pages.push(ScenePage {
+        manifest_pages.push(art.ScenePage {
             id: pi, name: "p${pi}", digest: "", vertex_count: 0u32, index_count: 0u32
             visual_vertices: ps.vertices.len().to_u32(), visual_indices: ps.indices.len().to_u32(), visual_blocks: 0u32
             cluster_count: 0u32, bytes: 0u64, sphere: [0.0f32; 4], priority: 0u32, parts: []
         })
         pi += 1u32
     }
-    let cm = ClusterModel {
-        pieces: [ClusterPiece { first: mf.model.pieces[0u64].first, count: mf.model.pieces[0u64].count, textures: [] }]
+    let cm = art.ClusterModel {
+        pieces: [art.ClusterPiece { first: mf.model.pieces[0u64].first, count: mf.model.pieces[0u64].count, textures: [] }]
         placed: true
     }
-    check_model_clusters(groups.view_of(), [cm], manifest_pages.view_of(), mf.stream)?
-    let contents = ClusterContents.new(groups.view_of())
+    art.check_model_clusters(groups.view_of(), [cm], manifest_pages.view_of(), mf.stream)?
+    let contents = art.ClusterContents.new(groups.view_of())
     contents.verify(groups.view_of(), 0u32, mf.stream.vertices.view_of(), mf.stream.indices.view_of())?
-    let pchk = CLUSTER_FIRST_PAGE
+    let pchk = art.CLUSTER_FIRST_PAGE
     while pages.contains(pchk) {
         let ps = pages.get(pchk)?
         contents.verify(groups.view_of(), pchk, ps.vertices.view_of(), ps.indices.view_of())?
@@ -582,12 +582,12 @@ test "clustered skinned nodes bound joints and cutout density measures area" {
     assert dens.leaf_count > 0u64 && dens.mean_triangle_area > 0.0f32
 
     // Prototype scenery clustering (`cook_prototype_clusters`)
-    let high_m = Mesh.new()
+    let high_m = art.Mesh.new()
     for y in 0u32..25u32 {
         for x in 0u32..33u32 {
             let fx = x.to_f32() / 32.0f32; let fy = y.to_f32() / 24.0f32
             let pz = 0.2f32 * std.f32.sin(fx * pe_math.TAU_F32) * std.f32.cos(fy * pe_math.PI_F32)
-            let _ = high_m.vert(pe_math.Vec3.new((fx - 0.5f32) * 8.0f32, (fy - 0.5f32) * 6.0f32, pz), pe_math.Vec3.unit_z(), surface_mat(0x889966u32, MAT_ROCK), pe_math.Vec2.new(fx, fy))
+            let _ = high_m.vert(pe_math.Vec3.new((fx - 0.5f32) * 8.0f32, (fy - 0.5f32) * 6.0f32, pz), pe_math.Vec3.unit_z(), art.surface_mat(0x889966u32, art.MAT_ROCK), pe_math.Vec2.new(fx, fy))
         }
     }
     for y in 0u32..24u32 {
@@ -596,11 +596,11 @@ test "clustered skinned nodes bound joints and cutout density measures area" {
             high_m.face(a, a + 1u32, a + 34u32, a + 33u32)
         }
     }
-    let low_m = Mesh.new()
-    low_m.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.splat(2.0f32), surface_mat(0x889966u32, MAT_ROCK))
+    let low_m = art.Mesh.new()
+    low_m.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.splat(2.0f32), art.surface_mat(0x889966u32, art.MAT_ROCK))
     let p_cfg = std.json.Value.parse("{\"clustered\":true}") catch { _ => std.json.Value.Null }
     let pb = ClusterBudget.portable()
-    let .Ok(.Ok((f_mesh, d_mesh, p_grp))) = cook_prototype_clusters(PureQemMeshopt {}, p_cfg, high_m, low_m, 0x700000u32, 8u32, 4u64, 0u32, 0u32, mut pb, 1000000u64, 4000000u64) else { assert false; return }
+    let .Ok(.Ok((f_mesh, d_mesh, p_grp))) = cook_prototype_clusters(art.PureQemMeshopt {}, p_cfg, high_m, low_m, 0x700000u32, 8u32, 4u64, 0u32, 0u32, mut pb, 1000000u64, 4000000u64) else { assert false; return }
     assert !f_mesh.indices.is_empty() && !d_mesh.indices.is_empty() && p_grp.nodes.len() > p_grp.roots.to_u64()
 }
 
@@ -613,47 +613,47 @@ test "baked light rgb9e5 precision places and LBP1 page rejection" {
     for i in 0u32..4000u32 {
         let x = 1e-4f32 * std.f32.pow(1.0045f32, i.to_f32())
         let c: [f32; 3] = [x, x * 0.37f32, x * 0.81f32]
-        let back = light_unpack_rgb9e5(light_pack_rgb9e5(c))
+        let back = art.light_unpack_rgb9e5(art.light_pack_rgb9e5(c))
         for k in 0u64..3u64 {
             let err = std.f32.abs(back[k] - c[k]) / x
             if err > worst { worst = err }
         }
     }
     assert worst < 1.0f32 / 510.0f32
-    let exact = light_unpack_rgb9e5(light_pack_rgb9e5([0.5f32, 1.0f32, 0.25f32]))
+    let exact = art.light_unpack_rgb9e5(art.light_pack_rgb9e5([0.5f32, 1.0f32, 0.25f32]))
     assert exact[0u64] == 0.5f32 && exact[1u64] == 1.0f32 && exact[2u64] == 0.25f32
-    assert light_pack_rgb9e5([-1.0f32, 0.0f32, 0.0f32 / 0.0f32]) == 0u32
-    let (pg, cr) = light_corner(light_place(14u32, [16383u32, 1u32]))
+    assert art.light_pack_rgb9e5([-1.0f32, 0.0f32, 0.0f32 / 0.0f32]) == 0u32
+    let (pg, cr) = art.light_corner(art.light_place(14u32, [16383u32, 1u32]))
     assert pg == 14u32 && cr[0u64] == 16383u32 && cr[1u64] == 1u32
-    assert light_place(0u32, [0u32, 0u32]) != 0u32
+    assert art.light_place(0u32, [0u32, 0u32]) != 0u32
 
-    let air = LightAirGrid { dims: [2u32, 2u32, 3u32], origin: [0.0f32; 3], step: [1.0f32, 2.0f32, 3.0f32] }
-    let mirror = LightMirrorSpec { side: 8u32, levels: 2u32, captures: [[1.0f32; 3], [2.0f32; 3]] }
+    let air = art.LightAirGrid { dims: [2u32, 2u32, 3u32], origin: [0.0f32; 3], step: [1.0f32, 2.0f32, 3.0f32] }
+    let mirror = art.LightMirrorSpec { side: 8u32, levels: 2u32, captures: [[1.0f32; 3], [2.0f32; 3]] }
     assert mirror.total_texels() == 2u64 * 6u64 * (64u64 + 16u64)
     assert air.place(1u64) == [1.0f32, 0.0f32, 0.0f32]
     assert air.place(2u64) == [0.0f32, 0.0f32, 3.0f32]
     assert air.place(6u64) == [0.0f32, 2.0f32, 0.0f32]
 
-    let light = BakedLight {
+    let light = art.BakedLight {
         page: 32u32, size: [4u32, 2u32], pages: 1u32, layers: 2u32, first: 0u32, count: 3u32
-        places: [light_place(0u32, [0u32, 0u32]), 0u32], sun: [0.0f32; 4]
+        places: [art.light_place(0u32, [0u32, 0u32]), 0u32], sun: [0.0f32; 4]
         air: .Some(air), mirror: .Some(move mirror)
     }
     let tex = Vec.with_capacity<u32>(16u64); for i in 0u32..16u32 { tex.push(i) }
-    let air_w = Vec.with_capacity<u32>(12u64 * LIGHT_PROBE_WORDS); for i in 0u32..(12u32 * 16u32) { air_w.push(i) }
+    let air_w = Vec.with_capacity<u32>(12u64 * art.LIGHT_PROBE_WORDS); for i in 0u32..(12u32 * 16u32) { air_w.push(i) }
     let mir_w = Vec.with_capacity<u32>(960u64); for i in 0u32..960u32 { mir_w.push(i) }
-    let sheet = BakedLightSheet { coordinates: [1u32, 2u32, 3u32], texels: move tex, air: move air_w, mirror: move mir_w }
+    let sheet = art.BakedLightSheet { coordinates: [1u32, 2u32, 3u32], texels: move tex, air: move air_w, mirror: move mir_w }
     let bytes = light.write(sheet)
     let .Ok(back_sheet) = light.read(bytes.view_of()) else { assert false; return }
     assert back_sheet == sheet
     light.check(2u64)?
     assert light.read(bytes.view_of()[4u64..bytes.len()]) is .Err(_)
-    let bad_air = LightAirGrid { dims: [1u32, 2u32, 2u32], origin: [0.0f32; 3], step: [1.0f32; 3] }
+    let bad_air = art.LightAirGrid { dims: [1u32, 2u32, 2u32], origin: [0.0f32; 3], step: [1.0f32; 3] }
     assert bad_air.check() is .Err(_)
 }
 
 test "kept light PELIGHT1 roundtrips and rejects truncation or tampered header" {
-    let kept = KeptLight.new(2u32, [0.0f32, 1.0f32, 0.0f32, 3.0f32])
+    let kept = art.KeptLight.new(2u32, [0.0f32, 1.0f32, 0.0f32, 3.0f32])
     let _ = kept.around.insert("sky", "a")
     let make_l = |n: u32, seed: u32| -> Vec<u32> {
         let out = Vec.with_capacity<u32>(n.to_u64())
@@ -669,22 +669,22 @@ test "kept light PELIGHT1 roundtrips and rejects truncation or tampered header" 
     assert kept.push("one", [5u32, 3u32], l1.view_of()) is .Ok(_)
     assert kept.push("two", [1u32, 7u32], l2.view_of()) is .Ok(_)
     assert kept.push("bad", [2u32, 2u32], lbad.view_of()) is .Err(_)
-    kept.air = .Some(LightAirGrid { dims: [2u32, 3u32, 2u32], origin: [1.0f32, 2.0f32, 3.0f32], step: [1.0f32; 3] })
+    kept.air = .Some(art.LightAirGrid { dims: [2u32, 3u32, 2u32], origin: [1.0f32, 2.0f32, 3.0f32], step: [1.0f32; 3] })
     kept.probes = make_l(12u32 * 16u32, 5u32)
-    kept.mirror = .Some(LightMirrorSpec { side: 8u32, levels: 1u32, captures: [[0.0f32; 3]] })
+    kept.mirror = .Some(art.LightMirrorSpec { side: 8u32, levels: 1u32, captures: [[0.0f32; 3]] })
     kept.cubes = make_l(384u32, 9u32)
 
     let bytes = kept.write()
-    let .Ok(back) = KeptLight.read(bytes.view_of()) else { assert false; return }
+    let .Ok(back) = art.KeptLight.read(bytes.view_of()) else { assert false; return }
     assert back.layers == kept.layers && back.sun == kept.sun
     assert back.blocks.len() == 2u64 && back.texels == kept.texels
     assert back.probes == kept.probes && back.cubes == kept.cubes
-    let .Ok(desc) = KeptLight.describe(bytes.view_of()) else { assert false; return }
+    let .Ok(desc) = art.KeptLight.describe(bytes.view_of()) else { assert false; return }
     assert desc.around.get_view("sky") == .Some("a")
 
     let cuts: [u64; 5] = [0u64, 7u64, 11u64, 40u64, bytes.len() - 3u64]
     for ci in 0u64..5u64 {
-        assert KeptLight.read(bytes.view_of()[0u64..cuts[ci]]) is .Err(_)
+        assert art.KeptLight.read(bytes.view_of()[0u64..cuts[ci]]) is .Err(_)
     }
 }
 
@@ -696,7 +696,7 @@ test "glass depth measures lantern hollow shell solid window ball and sheet" {
     // 4-pane lantern -> depth = 0.003 m (and 0.006 at 2x scale)
     let wide = pe_math.Vec3.new(0.08f32, 0.12f32, 0.0015f32)
     let deep = pe_math.Vec3.new(0.0015f32, 0.12f32, 0.08f32)
-    let lv = Vec.new<ModelVertex>(); let li = Vec.new<u32>()
+    let lv = Vec.new<art.ModelVertex>(); let li = Vec.new<u32>()
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, 0.09f32), wide, 1.0f32)
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, -0.09f32), wide, 1.0f32)
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.09f32, 0.0f32, 0.0f32), deep, 1.0f32)
@@ -706,7 +706,7 @@ test "glass depth measures lantern hollow shell solid window ball and sheet" {
     assert lp_near(ld.at(pe_math.Vec3.splat(2.0f32)), 0.006f32)
 
     // Hollow box shell -> 0.004 m; solid box -> 0.2 m
-    let sv = Vec.new<ModelVertex>(); let si = Vec.new<u32>()
+    let sv = Vec.new<art.ModelVertex>(); let si = Vec.new<u32>()
     lp_add_box_mv(mut sv, mut si, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.1f32), 1.0f32)
     let .Some(solid_d) = GlassDepth.measure(sv.view_of(), si.view_of()) else { assert false; return }
     assert lp_near(solid_d.at(pe_math.Vec3.one()), 0.2f32)
@@ -715,17 +715,17 @@ test "glass depth measures lantern hollow shell solid window ball and sheet" {
     assert lp_near(shell_d.at(pe_math.Vec3.one()), 0.004f32)
 
     // Unit box stretched into window -> 0.02 m
-    let uv = Vec.new<ModelVertex>(); let ui = Vec.new<u32>()
+    let uv = Vec.new<art.ModelVertex>(); let ui = Vec.new<u32>()
     lp_add_box_mv(mut uv, mut ui, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.5f32), 1.0f32)
     let .Some(win_d) = GlassDepth.measure(uv.view_of(), ui.view_of()) else { assert false; return }
     assert lp_near(win_d.at(pe_math.Vec3.new(2.0f32, 1.5f32, 0.02f32)), 0.02f32)
 
     // Bare sheet has 0 depth; empty returns None
-    let sheet: Vec<ModelVertex> = [
-        ModelVertex.new(pe_math.Vec3.new(-1.0f32, -1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
-        ModelVertex.new(pe_math.Vec3.new(1.0f32, -1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
-        ModelVertex.new(pe_math.Vec3.new(1.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
-        ModelVertex.new(pe_math.Vec3.new(-1.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
+    let sheet: Vec<art.ModelVertex> = [
+        art.ModelVertex.new(pe_math.Vec3.new(-1.0f32, -1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
+        art.ModelVertex.new(pe_math.Vec3.new(1.0f32, -1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
+        art.ModelVertex.new(pe_math.Vec3.new(1.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
+        art.ModelVertex.new(pe_math.Vec3.new(-1.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()),
     ]
     let .Some(sh_d) = GlassDepth.measure(sheet.view_of(), [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]) else { assert false; return }
     assert sh_d.at(pe_math.Vec3.one()) == 0.0f32
@@ -735,7 +735,7 @@ test "glass depth measures lantern hollow shell solid window ball and sheet" {
 
 test "glass thin panes detect boxes reject solids and split lantern into four bodies" {
     let pane_half = pe_math.Vec3.new(0.6f32, 0.9f32, 0.003f32)
-    let pv = Vec.new<ModelVertex>(); let pi = Vec.new<u32>()
+    let pv = Vec.new<art.ModelVertex>(); let pi = Vec.new<u32>()
     lp_add_box_mv(mut pv, mut pi, pe_math.Vec3.zero(), pane_half, 1.0f32)
     let .Some(panes) = GlassPanes.find(pv.view_of(), pi.view_of()) else { assert false; return }
     let .Some(found) = panes.at(pe_math.Mat4.identity()) else { assert false; return }
@@ -752,7 +752,7 @@ test "glass thin panes detect boxes reject solids and split lantern into four bo
     // Interleaved 4-pane lantern splits into 4 contiguous 36-index bodies
     let wide = pe_math.Vec3.new(0.08f32, 0.12f32, 0.0015f32)
     let deep = pe_math.Vec3.new(0.0015f32, 0.12f32, 0.08f32)
-    let lv = Vec.new<ModelVertex>(); let li = Vec.new<u32>()
+    let lv = Vec.new<art.ModelVertex>(); let li = Vec.new<u32>()
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, 0.09f32), wide, 1.0f32)
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, -0.09f32), wide, 1.0f32)
     lp_add_box_mv(mut lv, mut li, pe_math.Vec3.new(0.09f32, 0.0f32, 0.0f32), deep, 1.0f32)
@@ -778,7 +778,7 @@ test "glass thin panes detect boxes reject solids and split lantern into four bo
     assert empty_ord.is_empty() && placed.len() == 4u64
 
     // Bottle (inner box inside outer box) merges into 1 body of 72 indices
-    let bv = Vec.new<ModelVertex>(); let bi = Vec.new<u32>()
+    let bv = Vec.new<art.ModelVertex>(); let bi = Vec.new<u32>()
     lp_add_box_mv(mut bv, mut bi, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.096f32), 1.0f32)
     lp_add_box_mv(mut bv, mut bi, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.1f32), 1.0f32)
     let .Some((bb, bo)) = glass_bodies_split(bv.view_of(), bi.view_of()) else { assert false; return }
@@ -793,7 +793,7 @@ test "props builders resident budget emissive partitioning and baked light fill"
     // Exercise every procedural prop builder
     let kinds: [str; 8] = ["arch", "house", "windmill", "tower", "tree", "cart", "wall", "bridge"]
     for ki in 0u64..8u64 {
-        let m = Mesh.new()
+        let m = art.Mesh.new()
         let d = pe_math.Dice.new(100u32 + ki.to_u32())
         prop_build_kind(mut m, PropSpecInput.default(kinds[ki]), true, 0xffffffu32, false, mut d)
         assert m.verts.len() > 20u64 && m.indices.len() > 30u64
@@ -813,18 +813,18 @@ test "props builders resident budget emissive partitioning and baked light fill"
         let _ = e.custom_json.insert("Prop", "{\"kind\":\"shrub\"}")
         p.scene.entities.push(move e)
     }
-    let .Ok((pkg, _)) = cook_scenery_props(p, pe_codec.SortedMap.new<Mesh>()) else { assert false; return }
-    let g0 = Geometry.decode(pkg.index.pages[0u64], pkg.pages[0u64].view_of())?
-    let cap = (256u64 * 1024u64) / (64u64 * (VERTEX_BYTES * 4u64 + 6u64 * 4u64))
+    let .Ok((pkg, _)) = cook_scenery_props(p, pe_codec.SortedMap.new<art.Mesh>()) else { assert false; return }
+    let g0 = art.Geometry.decode(pkg.index.pages[0u64], pkg.pages[0u64].view_of())?
+    let cap = (256u64 * 1024u64) / (64u64 * (art.VERTEX_BYTES * 4u64 + 6u64 * 4u64))
     assert g0.clusters.len() == 40u64
     for i in 0u64..40u64 {
         let c = g0.clusters[i]
         assert c.coarse[2u64] == 2000u32 + i.to_u32()
         assert (c.coarse[3u64] == 0u32) == (i < cap)
-        assert ((c.fine[2u64] & SCENE_PARENT) == 0u32) == (i < cap)
+        assert ((c.fine[2u64] & art.SCENE_PARENT) == 0u32) == (i < cap)
         assert c.coarse[1u64] == (if i < cap { 64u32 * 6u32 } else { 16u32 * 6u32 })
     }
-    let g1 = Geometry.decode(pkg.index.pages[1u64], pkg.pages[1u64].view_of())?
+    let g1 = art.Geometry.decode(pkg.index.pages[1u64], pkg.pages[1u64].view_of())?
     assert g1.clusters.len() == 40u64 - cap
 
     // City lights: emissive-linked lights partition into 0..255; 256th fails cleanly!
@@ -838,7 +838,7 @@ test "props builders resident budget emissive partitioning and baked light fill"
         e.light = .Some(move ls)
         pl.scene.entities.push(move e)
     }
-    let .Ok((pkg_l, _)) = cook_scenery_props(pl, pe_codec.SortedMap.new<Mesh>()) else { assert false; return }
+    let .Ok((pkg_l, _)) = cook_scenery_props(pl, pe_codec.SortedMap.new<art.Mesh>()) else { assert false; return }
     assert pkg_l.index.lights.len() == 300u64
     assert std.f32.abs(pkg_l.index.lights[0u64].pos_radius[0u64] - 299.0f32 * 2.0f32) < 1e-4f32
 
@@ -851,25 +851,25 @@ test "props builders resident budget emissive partitioning and baked light fill"
         e.light = .Some(move ls)
         p_over.scene.entities.push(move e)
     }
-    assert cook_scenery_props(p_over, pe_codec.SortedMap.new<Mesh>()) is .Err(_)
+    assert cook_scenery_props(p_over, pe_codec.SortedMap.new<art.Mesh>()) is .Err(_)
 
     // Baked light lay_kept_light_page integration
-    let kept = KeptLight.new(2u32, [0.0f32, 1.0f32, 0.0f32, 2.0f32])
-    let part_tex = Vec.filled<u32>(2u64 * 2u64 * 2u64, light_pack_rgb9e5([0.8f32, 0.6f32, 0.4f32]))
+    let kept = art.KeptLight.new(2u32, [0.0f32, 1.0f32, 0.0f32, 2.0f32])
+    let part_tex = Vec.filled<u32>(2u64 * 2u64 * 2u64, art.light_pack_rgb9e5([0.8f32, 0.6f32, 0.4f32]))
     assert kept.push("dig_a", [2u32, 2u32], part_tex.view_of()) is .Ok(_)
-    let bl = BakedLight {
+    let bl = art.BakedLight {
         page: 32u32, size: [4u32, 4u32], pages: 1u32, layers: 0u32, first: 0u32, count: 2u32
-        places: [light_place(0u32, [0u32, 0u32]), light_place(0u32, [2u32, 0u32])]
+        places: [art.light_place(0u32, [0u32, 0u32]), art.light_place(0u32, [2u32, 0u32])]
         sun: [0.0f32; 4], air: .None, mirror: .None
     }
     let room = BakedLightRoom {
         coordinates: [10u32, 20u32]
         blocks: [
-            BakedLightRoomBlock { digest: "dig_a", entity: "e0", part: 0u32, slot: 0u32, place: light_place(0u32, [0u32, 0u32]), size: [2u32, 2u32] },
-            BakedLightRoomBlock { digest: "dig_missing", entity: "e1", part: 0u32, slot: 1u32, place: light_place(0u32, [2u32, 0u32]), size: [2u32, 2u32] },
+            BakedLightRoomBlock { digest: "dig_a", entity: "e0", part: 0u32, slot: 0u32, place: art.light_place(0u32, [0u32, 0u32]), size: [2u32, 2u32] },
+            BakedLightRoomBlock { digest: "dig_missing", entity: "e1", part: 0u32, slot: 1u32, place: art.light_place(0u32, [2u32, 0u32]), size: [2u32, 2u32] },
         ]
     }
-    let man = SceneManifest.new()
+    let man = art.SceneManifest.new()
     let bpages = Vec.new<Vec<u8>>()
     let .Ok(missing) = lay_kept_light_page(mut man, mut bpages, mut bl, mut room, kept) else { assert false; return }
     assert missing.len() == 1u64 && missing[0u64].0 == "e1"
@@ -894,14 +894,14 @@ test "packed animation clips parse precision and pack smoothly within skin error
     assert ClipPrecisionSpec.read(v_bad) is .Err(_)
 
     // Build a 2-joint animated model with 61 linear samples at 60 Hz (1.0 s)
-    let mf = ModelFile { model: Model.none(), stream: VisualStream.new(), detail: VisualStream.new(), maps: [] }
+    let mf = art.ModelFile { model: art.Model.none(), stream: art.VisualStream.new(), detail: art.VisualStream.new(), maps: [] }
     mf.model.source = "arm.glb"
-    let v0 = ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
-    let v1 = ModelVertex.new(pe_math.Vec3.new(0.8f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_x())
-    let v2 = ModelVertex.new(pe_math.Vec3.new(0.4f32, 0.8f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_y())
+    let v0 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+    let v1 = art.ModelVertex.new(pe_math.Vec3.new(0.8f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_x())
+    let v2 = art.ModelVertex.new(pe_math.Vec3.new(0.4f32, 0.8f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_y())
     mf.stream.vertices.push(v0); mf.stream.vertices.push(v1); mf.stream.vertices.push(v2)
     mf.stream.indices.push(0u32); mf.stream.indices.push(1u32); mf.stream.indices.push(2u32)
-    mf.model.pieces.push(Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [0.8f32, 0.8f32, 0.0f32], node: .Some(1u64) })
+    mf.model.pieces.push(art.Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [0.8f32, 0.8f32, 0.0f32], node: .Some(1u64) })
     mf.model.rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
     mf.model.rig.nodes.push(world.RigNode { name: "tip", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
 
@@ -937,7 +937,7 @@ test "packed animation clips parse precision and pack smoothly within skin error
     }
 
     let prec = ClipPrecisionSpec { error: 5e-4f32, exact: [] }
-    let .Ok(rep) = mf.pack_clips(prec) else { assert false; return }
+    let .Ok(rep) = pack_model_clips(mut mf, prec) else { assert false; return }
     assert rep.clips == 1u64 && rep.packed_clips == 1u64
     assert rep.bytes < rep.bytes_before
     assert rep.error <= 5e-4f32
@@ -960,7 +960,7 @@ test "packed animation clips parse precision and pack smoothly within skin error
 /// by lexical order and placed second, just like a recook after an edit.
 priv fn draft_test_scene(
     height: f32, mut shelf: pe_codec.SortedMap<Vec<u8>>
-) -> (str, u64, u64) fails { ArtError } {
+) -> (str, u64, u64) fails { art.ArtError } {
     let game = world.Game.default("drafts", "Drafts")
     let t = world.Terrain.default()
     t.form = .Void
@@ -972,13 +972,13 @@ priv fn draft_test_scene(
         if name == "other" {
             for i in 0u64..vertices.len() { vertices[i].pos[2u64] *= height }
         }
-        let m = Model.none()
+        let m = art.Model.none()
         m.source = name.clone()
-        m.pieces.push(Piece { first: 0u32, count: indices.len().to_u32(), min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32] })
-        let stream = VisualStream.new()
+        m.pieces.push(art.Piece { first: 0u32, count: indices.len().to_u32(), min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32] })
+        let stream = art.VisualStream.new()
         stream.vertices = move vertices
         stream.indices = move indices
-        let mf = ModelFile { model: move m, stream: move stream, detail: VisualStream.new(), maps: [] }
+        let mf = art.ModelFile { model: move m, stream: move stream, detail: art.VisualStream.new(), maps: [] }
         let bytes = mf.write()
         let _ = p.assets.insert(name.clone(), world.Asset {
             digest: pe_codec.digest(bytes.view_of()), format: "model", source: "${name}.model"
@@ -1005,7 +1005,7 @@ priv fn draft_test_scene(
         if data.len() <= 2u64 { fail .InvalidData("grid forest is empty") }
         let _ = shelf.insert(keys[i].clone(), move data)
     }
-    let cooked = finish_scene(p, sources, .None, lib, TerrainWater { water_y: p.game.environment.water_y }, false, move scene)?
+    let cooked = finish_scene(p, sources, .None, lib, art.TerrainWater { water_y: p.game.environment.water_y }, false, move scene)?
     if !cooked.faults.is_empty() || cooked.files.len() == 0u64 { fail .InvalidData("grid cook failed") }
     let fingerprint = pe_codec.Blake3Hasher.new()
     for i in 0u64..cooked.files.len() {
@@ -1046,7 +1046,7 @@ test "cluster draft decoding refuses impossible counts, overflowing deltas and t
     assert art_read_index_run(huge.bytes.view_of(), 0u64) is .Err(_)
     let invalid = ArtWorkWriter.new()
     for v in [1u64, 1u64, 0u64, 0u64, 1u64] { invalid.write_varint(v) }
-    push_f32_le(mut invalid.bytes, 1.25f32)
+    art.push_f32_le(mut invalid.bytes, 1.25f32)
     invalid.write_varint(std.u64.MAX)
     assert cluster_draft_read(invalid.bytes.view_of(), 1u64, 1u64) is .None
     assert art_read_index_run([1u8, 1u8], 0u64) is .Err(_)

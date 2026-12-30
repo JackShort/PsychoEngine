@@ -1,0 +1,124 @@
+/// Runtime static/dynamic entity motion and visual placement collection in catalogue slot order.
+namespace art
+
+// Entity Motion, Visual Placement & Surface Eligibility (`room.rs`)
+// ============================================================================
+
+/// Returns true if `e` or any ancestor has a `Driver` or non-`Static` `Body` (`room.rs::moves` 1:1).
+@deterministic
+pub fn entity_moves(p: world.Project, e: world.Entity) -> bool {
+    let cur = e
+    let max_steps = p.scene.entities.len() + 1u64
+    let step: u64 = 0u64
+    while step < max_steps {
+        step += 1u64
+        if cur.driver is .Some(_) { return true }
+        if cur.body is .Some(b) {
+            if b.kind != .Static { return true }
+        }
+        match cur.parent {
+            .Some(pid) => match p.find_entity(pid) {
+                .Some(pi) => { cur = p.scene.entities[pi] }
+                .None => return false
+            }
+            .None => return false
+        }
+    }
+    false
+}
+
+@deterministic
+priv fn project_is_streamed(p: world.Project) -> bool {
+    if p.game.play is .Some(play) {
+        if play.levels is .Some(plan) { return plan.streamed }
+    }
+    false
+}
+
+@deterministic
+pub fn visual_local_matrix(parent: pe_math.Mat4, v: world.VisualSpec) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.from_array(v.translation)
+    let r = pe_math.Quat.from_xyzw(v.rotation[0u64], v.rotation[1u64], v.rotation[2u64], v.rotation[3u64]).normalize()
+    let s = pe_math.Vec3.from_array(v.scale)
+    parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(s, r, t))
+}
+
+pub struct PlacedPart {
+    pub entity: str
+    pub entity_index: u64
+    pub part: u32
+    pub visual: world.VisualSpec
+    pub local: pe_math.Mat4
+    /// `Ok(local)` if eligible for baked light, or `Err(reason)` explaining why left out.
+    pub eligible: Result<pe_math.Mat4, str>
+    /// True if the part belongs to a static entity (so it participates in raytracing even if transparent/glass).
+    pub is_static: bool
+}
+
+priv fn walk_placed(
+    mut out: Vec<PlacedPart>,
+    entity: str,
+    entity_index: u64,
+    v: world.VisualSpec,
+    parent: pe_math.Mat4,
+    still_res: Result<(), str>,
+    is_static: bool,
+    inherited_form: Option<world.PieceForm>,
+    mut count: u32,
+) {
+    let form: Option<world.PieceForm> = match v.form { .Some(f) => .Some(f), .None => inherited_form }
+    let cur_still: Result<(), str> = match still_res {
+        .Err(why) => .Err(why.clone())
+        .Ok(()) => {
+            if form == .Some(.Broken) { .Err("it is a piece of what can break") }
+            else if v.viewmodel { .Err("it is held") }
+            else if v.opacity < 1.0f32 { .Err("it is transparent") }
+            else if v.shadow_only { .Err("only its shadow shows") }
+            else if v.render_target is .Some(_) { .Err("it shows a live picture") }
+            else if v.clip is .Some(_) { .Err("it plays a clip") }
+            else { .Ok(()) }
+        }
+    }
+    let local = visual_local_matrix(parent, v)
+    if v.kind != "group" {
+        let elig: Result<pe_math.Mat4, str> = match cur_still {
+            .Ok(()) => .Ok(local)
+            .Err(w) => .Err(w.clone())
+        }
+        out.push(PlacedPart {
+            entity: entity.clone()
+            entity_index
+            part: count
+            visual: v.clone_visual()
+            local
+            eligible: move elig
+            is_static
+        })
+        count += 1u32
+    }
+    for i in 0u64..v.parts.len() {
+        walk_placed(mut out, entity, entity_index, v.parts[i], local, cur_still, is_static, form, mut count)
+    }
+}
+
+/// Collects every visual part of the scene in catalog slot order (`room.rs::placed` 1:1).
+pub fn collect_placed_parts(p: world.Project) -> Vec<PlacedPart> {
+    let out = Vec.new<PlacedPart>()
+    let streamed = project_is_streamed(p)
+    for ei in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[ei]
+        let .Some(v) = e.visual else { continue }
+        let moves = entity_moves(p, e)
+        let still: Result<(), str> = if moves {
+            .Err("it can move")
+        } else if streamed {
+            .Err("the world is streamed in cells")
+        } else {
+            .Ok(())
+        }
+        let anchor = world.entity_world_matrix(p, e)
+        let cnt: u32 = 0u32
+        walk_placed(mut out, e.id, ei, v, anchor, still, !moves, .None, mut cnt)
+    }
+    out
+}

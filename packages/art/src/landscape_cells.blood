@@ -481,3 +481,48 @@ fn landscape_at_water<W: LandscapeWater>(
     if cell_patch is .Some(patch) { return cell_ground_with_water(t, patch, water) }
     landscape_valley_with_water(project, compact, mut models, water, [])
 }
+
+/// Builds a live streamed `CellTerrainPatch` when `game.play.levels.cells` configures `cells.terrain`.
+pub fn scene_cell_patch(p: world.Project) -> Option<CellTerrainPatch> {
+    let .Some(play) = p.game.play else { return .None }
+    let .Some(plan) = play.levels else { return .None }
+    let .Some(raw) = plan.cells_json else { return .None }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    let .Some(tv) = v.get_view("terrain") else { return .None }
+    if !tv.is_object() { return .None }
+    let base = p.game.terrain_or_default()
+    if base.form == .Void { return .None }
+    let size = match v.get_view("size") {
+        .Some(sv) => match sv.as_f64() { .Some(f) => if f >= 8.0 { f.to_u32() } else { 64u32 }, .None => 64u32 }
+        .None => if plan.cell_size >= 8u32 { plan.cell_size } else { 64u32 }
+    }
+    let cfg = CellTilesConfig.default()
+    if tv.get_view("segments") is .Some(sv) { if sv.as_f64() is .Some(n) { cfg.segments = n.to_u32() } }
+    if tv.get_view("seed") is .Some(sv) { if sv.as_f64() is .Some(n) { cfg.seed = n.to_u32() } }
+    if tv.get_view("relief") is .Some(sv) { if sv.as_f64() is .Some(n) { cfg.relief = n.to_f32() } }
+    if tv.get_view("ridges") is .Some(sv) { if sv.as_f64() is .Some(n) { cfg.ridges = n.to_f32() } }
+    if tv.get_view("maxSeam") is .Some(sv) { if sv.as_f64() is .Some(n) { cfg.max_seam = n.to_f32() } }
+    let cell_terrain = base.clone_terrain()
+    if cell_terrain.form == .Valley { cell_terrain.form = .Flat }
+    let origin: [i32; 3] = [0i32, 0i32, 0i32]
+    let entries = Vec.new<CellTerrainEntry>()
+    let initial = if plan.initial.is_empty() { p.scene.scene.clone() } else { plan.initial.clone() }
+    if v.get_view("origins") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .List { items } && items.len() == 3u64 {
+                let cx = (items[0u64].as_f64() ?? 0.0).to_i32()
+                let cy = (items[1u64].as_f64() ?? 0.0).to_i32()
+                let cz = (items[2u64].as_f64() ?? 0.0).to_i32()
+                if keys[i] == initial { origin = [cx, cy, cz] }
+                entries.push(CellTerrainEntry { name: keys[i].clone(), origin: [cx, cy, cz], terrain: cell_terrain.clone_terrain() })
+            }
+        }
+    }
+    if entries.is_empty() {
+        entries.push(CellTerrainEntry { name: initial.clone(), origin, terrain: cell_terrain.clone_terrain() })
+    }
+    match cell_patch_build(cfg, base, size, origin, 3u32, initial, entries.view_of()) {
+        .Ok(patch) => .Some(move patch)
+        .Err(_) => .None
+    }
+}

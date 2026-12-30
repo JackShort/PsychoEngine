@@ -2,15 +2,15 @@
 /// (2016–2025). MIT license in licenses/ported/meshoptimizer-0.25-mit.txt.
 /// Used if preserving connected shells and collapsing edges both miss the
 /// coarse triangle budget. This path targets a full model extent of error.
-namespace art
+namespace art_cook
 
 priv fn grid_ids(points: [pe_math.Vec3], size: u32, mut ids: Vec<u32>) {
     let scale = (size - 1u32).to_f32()
     for i in 0u64..points.len() {
         let p = points[i]
-        let x = q_fma(p.x, scale, 0.5f32).to_u32()
-        let y = q_fma(p.y, scale, 0.5f32).to_u32()
-        let z = q_fma(p.z, scale, 0.5f32).to_u32()
+        let x = art.q_fma(p.x, scale, 0.5f32).to_u32()
+        let y = art.q_fma(p.y, scale, 0.5f32).to_u32()
+        let z = art.q_fma(p.z, scale, 0.5f32).to_u32()
         ids[i] = (x << 20u32) | (y << 10u32) | z
     }
 }
@@ -31,7 +31,7 @@ priv fn grid_faces(ids: [u32], indices: [u32]) -> u64 {
 // remaining interval. The two endpoints bracket the requested triangle count.
 priv fn grid_guess(y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> u32 {
     let num = (y1 - y) * (x1 - x2) * (x1 - x0) * (y2 - y0)
-    let den = q_fma((y2 - y) * (x1 - x2), y0 - y1, (y0 - y) * (x1 - x0) * (y1 - y2))
+    let den = art.q_fma((y2 - y) * (x1 - x2), y0 - y1, (y0 - y) * (x1 - x0) * (y1 - y2))
     let tip = x1 + num / den
     if !(tip > 0.0f32) { return 0u32 }
     if tip >= 1025.0f32 { return 1025u32 }
@@ -72,26 +72,26 @@ priv fn grid_remap(points: [pe_math.Vec3], indices: [u32], mut cells: Vec<u32>) 
             unique.insert(id, cells[i])
         }
     }
-    let metric = Vec.filled<QForm>(unique.len(), QForm.zero())
+    let metric = Vec.filled<art.QForm>(unique.len(), art.QForm.zero())
     for i in 0u64..indices.len() / 3u64 {
         let j = i * 3u64
         let a = indices[j].to_u64()
         let b = indices[j + 1u64].to_u64()
         let c = indices[j + 2u64].to_u64()
         let one = cells[a] == cells[b] && cells[a] == cells[c]
-        let plane = QForm.triangle(points[a], points[b], points[c], if one { 3.0f32 } else { 1.0f32 })
+        let plane = art.QForm.triangle(points[a], points[b], points[c], if one { 3.0f32 } else { 1.0f32 })
         metric[cells[a].to_u64()].add(plane)
         if !one {
             metric[cells[b].to_u64()].add(plane)
             metric[cells[c].to_u64()].add(plane)
         }
     }
-    let remap = Vec.filled<u32>(unique.len(), Q_NONE)
+    let remap = Vec.filled<u32>(unique.len(), art.Q_NONE)
     let costs = Vec.filled<f32>(unique.len(), 0.0f32)
     for i in 0u64..points.len() {
         let cell = cells[i].to_u64()
         let cost = metric[cell].distance(points[i])
-        if remap[cell] == Q_NONE || costs[cell] > cost {
+        if remap[cell] == art.Q_NONE || costs[cell] > cost {
             remap[cell] = i.to_u32()
             costs[cell] = cost
         }
@@ -107,8 +107,8 @@ priv fn grid_hash(a: u32, b: u32, c: u32) -> u64 {
 // Drop degenerate and repeated faces, retaining the earliest cyclic ordering
 // with the smallest index first. Opposite winding is an independent face.
 fn grid_emit(indices: [u32], cells: [u32], remap: [u32], count: u64) -> Vec<u32> {
-    let size = q_buckets(count)
-    let table = Vec.filled<u32>(size, Q_NONE)
+    let size = art.q_buckets(count)
+    let table = Vec.filled<u32>(size, art.Q_NONE)
     let out = Vec.with_capacity<u32>(count * 3u64)
     for i in 0u64..indices.len() / 3u64 {
         let j = i * 3u64
@@ -120,13 +120,13 @@ fn grid_emit(indices: [u32], cells: [u32], remap: [u32], count: u64) -> Vec<u32>
         else if c < a && c < b { let keep = c; c = b; b = a; a = keep }
         let key = grid_hash(a, b, c) & (size - 1u64)
         let step = 1u64
-        while table[key] != Q_NONE {
+        while table[key] != art.Q_NONE {
             let at = table[key].to_u64()
             if out[at] == a && out[at + 1u64] == b && out[at + 2u64] == c { break }
             key = (key + step) & (size - 1u64)
             step += 1u64
         }
-        if table[key] != Q_NONE { continue }
+        if table[key] != art.Q_NONE { continue }
         table[key] = out.len().to_u32()
         out.push(a)
         out.push(b)
@@ -138,7 +138,7 @@ fn grid_emit(indices: [u32], cells: [u32], remap: [u32], count: u64) -> Vec<u32>
 /// Grid fallback for a mesh whose topology blocks enough edge collapses.
 /// Use one reducer for importer and public mesh calls. Representatives are
 /// always selected from the original vertex array.
-pub fn mesh_grid_reduce(vertices: [ModelVertex], indices: [u32], target_indices: u64) -> Vec<u32> {
+pub fn mesh_grid_reduce(vertices: [art.ModelVertex], indices: [u32], target_indices: u64) -> Vec<u32> {
     if vertices.is_empty() || indices.is_empty() || indices.len() % 3u64 != 0u64 || target_indices < 3u64 { return [] }
     if target_indices >= indices.len() {
         for id in indices { if id.to_u64() >= vertices.len() { return [] } }

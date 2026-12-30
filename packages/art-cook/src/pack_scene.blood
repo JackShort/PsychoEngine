@@ -1,85 +1,19 @@
-/// The files of a scene in an exported game: its catalogue, the geometry that is always there, and
-/// the file of each page. All of this waits for the disk, so it is for the opening.
-///
-/// Port of `page_file` and `foundation` in `crates/desktop/src/bundle.rs`.
-namespace art
-
-/// The file of a page, `prefix` being that of the level.
-pub fn SceneManifest.page_file(m: SceneManifest, prefix: str, id: u32) -> Option<str> {
-    let at = m.page_at(id)?
-    .Some("${prefix}scenery/${m.pages[at].name}.mesh")
-}
-
-/// Reads and checks a file of the list.
-pub fn PackManifest.load(m: PackManifest, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
-    let .Some(pin) = m.pin(name) else { fail .InvalidData("Missing file in this build • ${name}") }
-    match pack_file(name, m.source(name, pin), pin) { .Ok(b) => b, .Err(why) => fail .InvalidData(why) }
-}
-
-/// A file of the foundation in the bytes of all of them
-priv struct FoundationSpan { name: str, model: Option<str>, pin: PackPin, from: u64, to: u64 }
-
-/// The files of the geometry that is always there, one after the other as `Geometry.decode_for`
-/// takes them. Each large model has one of its own. All threads compare the digests, which takes
-/// much longer than to read the files.
-pub fn PackManifest.load_foundation(m: PackManifest, scene: SceneManifest, prefix: str) -> Vec<u8> needs { std.sys.Fs } fails { ArtError } {
-    let none: Vec<FoundationPart> = []
-    let parts = if scene.pages.is_empty() { none.view_of() } else { scene.pages[0u64].parts.view_of() }
-    let out: Vec<u8> = []
-    let spans: Vec<FoundationSpan> = Vec.with_capacity<FoundationSpan>(parts.len() + 1u64)
-    // The first file that could not be read. What is wrong with an earlier one is told instead.
-    let missing: Option<str> = .None
-    let more = 0u64
-    for p in parts { more = std.u64.saturating_add(more, p.bytes) }
-    for i in 0u64..parts.len() + 1u64 {
-        let model: Option<str> = if i == 0u64 { .None } else if parts[i - 1u64].models.is_empty() { .Some("a model") } else { .Some(parts[i - 1u64].models[0u64].clone()) }
-        let name = if i == 0u64 { "${prefix}scenery/foundation.mesh" } else { "${prefix}scenery/${parts[i - 1u64].name}.mesh" }
-        let said: Option<str> = if m.pin(name) is .Some(pin) {
-            match pack_fetch(name, m.source(name, pin), pin) {
-                .Ok(file) => {
-                    let from = out.len()
-                    out.reserve(file.len() + (if i == 0u64 { std.num.min(more, 4294967296u64) } else { 0u64 }))
-                    push_slice(mut out, file.view_of())
-                    spans.push(FoundationSpan { name: name.clone(), model: model.clone(), pin, from, to: out.len() })
-                    .None
-                }
-                .Err(why) => .Some(why)
-            }
-        } else { .Some("Missing file in this build • ${name}") }
-        if said is .Some(why) {
-            missing = .Some(foundation_said(model, why))
-            break
-        }
-    }
-    let faults: Vec<Option<str>> = []
-    for _ in spans { faults.push(.None) }
-    let n = faults.len()
-    if n > 0u64 {
-        std.sync.SimPool.par_chunks_mut<Option<str>>(mut faults.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [Option<str>]| {
-            let s = spans[i]
-            slot[0u64] = s.pin.fault(s.name, out.view_of()[s.from..s.to])
-        })
-    }
-    for i in 0u64..n { if faults[i] is .Some(why) { fail .InvalidData(foundation_said(spans[i].model, why)) } }
-    if missing is .Some(why) { fail .InvalidData(why) }
-    out
-}
-
-priv fn foundation_said(model: Option<str>, why: str) -> str { if model is .Some(name) { "Geometry of ${name} • ${why}" } else { why.clone() } }
+/// Offline procedural prop builders, box proxies, and baked-light room page layout.
+namespace art_cook
 
 // ---------------------------------------------------------------------------
 // Complete Procedural Prop Builders & Scenery Package Cooking (`crates/art/src/props.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn ps_masonry() -> Surface { surface_mat(0x968d7au32, MAT_ROCK) }
-priv fn ps_stone() -> Surface { surface_mat(0xb9ae91u32, MAT_ROCK) }
-priv fn ps_trim() -> Surface { surface_mat(0xd1c5a3u32, MAT_ROCK) }
-priv fn ps_dark() -> Surface { surface_mat(0x49342au32, MAT_WOOD) }
-priv fn ps_oak() -> Surface { surface_mat(0x805136u32, MAT_WOOD) }
-priv fn ps_cloth() -> Surface { surface_mat(0xf4dfb3u32, MAT_FABRIC) }
-priv fn ps_iron() -> Surface { surface_mat(0x494645u32, MAT_METAL) }
-priv fn ps_brass() -> Surface { surface_mat(0xe6b459u32, MAT_METAL) }
-priv fn ps_moss() -> Surface { surface_mat(0x758432u32, MAT_LEAF) }
+priv fn ps_masonry() -> art.Surface { art.surface_mat(0x968d7au32, art.MAT_ROCK) }
+priv fn ps_stone() -> art.Surface { art.surface_mat(0xb9ae91u32, art.MAT_ROCK) }
+priv fn ps_trim() -> art.Surface { art.surface_mat(0xd1c5a3u32, art.MAT_ROCK) }
+priv fn ps_dark() -> art.Surface { art.surface_mat(0x49342au32, art.MAT_WOOD) }
+priv fn ps_oak() -> art.Surface { art.surface_mat(0x805136u32, art.MAT_WOOD) }
+priv fn ps_cloth() -> art.Surface { art.surface_mat(0xf4dfb3u32, art.MAT_FABRIC) }
+priv fn ps_iron() -> art.Surface { art.surface_mat(0x494645u32, art.MAT_METAL) }
+priv fn ps_brass() -> art.Surface { art.surface_mat(0xe6b459u32, art.MAT_METAL) }
+priv fn ps_moss() -> art.Surface { art.surface_mat(0x758432u32, art.MAT_LEAF) }
 
 @inline @deterministic
 priv fn ps_rot_z(angle: f32) -> pe_math.Mat4 {
@@ -93,10 +27,10 @@ priv fn ps_tr(x: f32, y: f32, z: f32) -> pe_math.Mat4 {
 
 /// Procedural timber-framed window (`crates/art/src/props.rs::window`).
 @deterministic
-pub fn prop_window(mut m: Mesh, p: pe_math.Vec3, w: f32, h: f32, detail: bool, on: bool) {
+pub fn prop_window(mut m: art.Mesh, p: pe_math.Vec3, w: f32, h: f32, detail: bool, on: bool) {
     let old = m.push_xf(pe_math.Mat4.from_translation(p))
     m.slab(0.0f32, 0.0f32, 0.0f32, w + 0.1f32, h + 0.15f32, 0.14f32, ps_dark())
-    m.slab(0.0f32, 0.0f32, 0.08f32, w - 0.08f32, h - 0.075f32, 0.05f32, if on { surface_mat(0xffb141u32, MAT_GLOW) } else { surface_mat(0x343029u32, MAT_GLASS) })
+    m.slab(0.0f32, 0.0f32, 0.08f32, w - 0.08f32, h - 0.075f32, 0.05f32, if on { art.surface_mat(0xffb141u32, art.MAT_GLOW) } else { art.surface_mat(0x343029u32, art.MAT_GLASS) })
     if detail {
         m.slab(0.0f32, 0.0f32, 0.117f32, 0.068f32, h, 0.061f32, ps_oak())
         m.slab(0.0f32, 0.02f32, 0.117f32, w, 0.06f32, 0.062f32, ps_oak())
@@ -107,7 +41,7 @@ pub fn prop_window(mut m: Mesh, p: pe_math.Vec3, w: f32, h: f32, detail: bool, o
 
 /// Stone victory arch with voussoirs, stepped cornice and lichen (`crates/art/src/props.rs::arch`).
 @deterministic
-pub fn prop_arch(mut m: Mesh, detail: bool, mut d: pe_math.Dice) {
+pub fn prop_arch(mut m: art.Mesh, detail: bool, mut d: pe_math.Dice) {
     let steps: u32 = if detail { 23u32 } else { 13u32 }
     let spring = 3.92f32
     let signs: [f32; 2] = [-1.0f32, 1.0f32]
@@ -201,11 +135,11 @@ pub fn prop_arch(mut m: Mesh, detail: bool, mut d: pe_math.Dice) {
 
 /// Half-timbered village house with shingled roof, fence, barrels and lamp (`crates/art/src/props.rs::house`).
 @deterministic
-pub fn prop_house(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
+pub fn prop_house(mut m: art.Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
     let plasters: [u32; 4] = [0xe6c595u32, 0xdbccafu32, 0xe3b679u32, 0xd2bf9du32]
     let roofs: [u32; 6] = [0xbc5434u32, 0x844431u32, 0xa95033u32, 0x824136u32, 0xb36a38u32, 0x3d5253u32]
-    let plaster = surface_mat(plasters[(v % 4u32).to_u64()], 27u8)
-    let roof = surface_mat(roofs[(v % 6u32).to_u64()], MAT_SHINGLE)
+    let plaster = art.surface_mat(plasters[(v % 4u32).to_u64()], 27u8)
+    let roof = art.surface_mat(roofs[(v % 6u32).to_u64()], art.MAT_SHINGLE)
     m.slab(0.0f32, 0.12f32, 0.0f32, 4.97f32, 1.58f32, 4.4f32, ps_masonry())
     m.slab(0.0f32, 2.0f32, 0.0f32, 4.77f32, 2.82f32, 4.21f32, plaster)
     let ks: [f32; 2] = [-1.0f32, 1.0f32]
@@ -272,7 +206,7 @@ pub fn prop_house(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
     m.slab(1.33f32, 6.14f32, -1.34f32, 0.83f32, 0.27f32, 0.86f32, ps_stone())
     if detail {
         let old = m.push_xf(ps_tr(-1.57f32, 0.0f32, 3.65f32).mul_mat4(pe_math.Mat4.from_rotation_y(0.08f32)))
-        prop_fence(mut m)
+        art.prop_fence(mut m)
         m.set_xf(old)
         for i in 0u32..3u32 {
             let p = pe_math.Vec3.new(d.f(-2.3f32, -1.1f32), 0.35f32, 2.82f32 + i.to_f32() * 0.42f32)
@@ -280,17 +214,17 @@ pub fn prop_house(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
             let jy: [f32; 2] = [-0.26f32, 0.26f32]
             for ji in 0u64..2u64 { m.cylinder(p.add(pe_math.Vec3.unit_y().scale(jy[ji])), 0.08f32, 0.35f32, ps_iron(), 9u32) }
         }
-        prop_lamp_offset(mut m, pe_math.Vec3.new(1.15f32, 2.05f32, 2.71f32), 0.62f32)
+        art.prop_lamp_offset(mut m, pe_math.Vec3.new(1.15f32, 2.05f32, 2.71f32), 0.62f32)
     }
 }
 
 /// Windmill with four cloth sails, balcony and bush (`crates/art/src/props.rs::mill`).
 @deterministic
-pub fn prop_windmill(mut m: Mesh, detail: bool, mut d: pe_math.Dice) {
-    m.frustum(pe_math.Vec3.new(0.0f32, -0.73f32, 0.0f32), pe_math.Vec3.new(0.0f32, 7.92f32, 0.0f32), 2.74f32, 1.79f32, surface_mat(0xe0c699u32, MAT_ROCK), 14u32)
+pub fn prop_windmill(mut m: art.Mesh, detail: bool, mut d: pe_math.Dice) {
+    m.frustum(pe_math.Vec3.new(0.0f32, -0.73f32, 0.0f32), pe_math.Vec3.new(0.0f32, 7.92f32, 0.0f32), 2.74f32, 1.79f32, art.surface_mat(0xe0c699u32, art.MAT_ROCK), 14u32)
     let ys: [f32; 4] = [1.03f32, 3.41f32, 5.37f32, 7.62f32]
     for yi in 0u64..4u64 { m.cylinder(pe_math.Vec3.unit_y().scale(ys[yi]), 0.23f32, 2.88f32 - ys[yi] * 0.106f32, ps_dark(), 14u32) }
-    m.frustum(pe_math.Vec3.unit_y().scale(7.91f32), pe_math.Vec3.unit_y().scale(11.23f32), 2.42f32, 0.16f32, surface_mat(0xa3482du32, MAT_SHINGLE), 14u32)
+    m.frustum(pe_math.Vec3.unit_y().scale(7.91f32), pe_math.Vec3.unit_y().scale(11.23f32), 2.42f32, 0.16f32, art.surface_mat(0xa3482du32, art.MAT_SHINGLE), 14u32)
     m.slab(0.0f32, 1.13f32, 2.46f32, 1.35f32, 2.4f32, 0.46f32, ps_oak())
     for i in 0u32..7u32 {
         let old = m.push_xf(pe_math.Mat4.from_rotation_y(i.to_f32() * pe_math.TAU_F32 / 7.0f32))
@@ -318,13 +252,13 @@ pub fn prop_windmill(mut m: Mesh, detail: bool, mut d: pe_math.Dice) {
             m.slab(0.0f32, 4.067f32, 3.32f32, 1.81f32, 0.088f32, 0.103f32, ps_oak())
             m.set_xf(old)
         }
-        prop_bush(mut m, pe_math.Vec3.new(-2.0f32, 0.44f32, 1.78f32), pe_math.Vec3.new(1.67f32, 0.86f32, 1.4f32), 0x647d36u32, mut d, true)
+        art.prop_bush(mut m, pe_math.Vec3.new(-2.0f32, 0.44f32, 1.78f32), pe_math.Vec3.new(1.67f32, 0.86f32, 1.4f32), 0x647d36u32, mut d, true)
     }
 }
 
 /// Stone keep tower with battlements, conical shingled spire and banner (`crates/art/src/props.rs::tower`).
 @deterministic
-pub fn prop_tower(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
+pub fn prop_tower(mut m: art.Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
     let old0 = m.push_xf(pe_math.Mat4.from_scale(pe_math.Vec3.splat(if v == 2u32 { 1.53f32 } else { 1.0f32 })))
     m.frustum(pe_math.Vec3.new(0.0f32, -1.22f32, 0.0f32), pe_math.Vec3.new(0.0f32, 9.0f32, 0.0f32), 3.17f32, 2.64f32, ps_masonry(), 14u32)
     let rings: [(f32, f32); 4] = [(1.03f32, 3.24f32), (5.0f32, 3.02f32), (8.7f32, 2.96f32), (9.56f32, 3.36f32)]
@@ -345,7 +279,7 @@ pub fn prop_tower(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
         }
         m.set_xf(old)
     }
-    let roof = surface_mat(if v == 1u32 { 0x49525au32 } else { 0x963e28u32 }, MAT_SHINGLE)
+    let roof = art.surface_mat(if v == 1u32 { 0x49525au32 } else { 0x963e28u32 }, art.MAT_SHINGLE)
     m.cylinder(pe_math.Vec3.new(0.0f32, 10.5f32, 0.0f32), 2.8f32, 2.11f32, ps_stone(), 14u32)
     m.frustum(pe_math.Vec3.unit_y().scale(11.72f32), pe_math.Vec3.unit_y().scale(17.53f32), 2.74f32, 0.07f32, roof, 14u32)
     if detail {
@@ -354,17 +288,17 @@ pub fn prop_tower(mut m: Mesh, detail: bool, v: u32, mut d: pe_math.Dice) {
             m.frustum(pe_math.Vec3.unit_y().scale(11.7f32 + a), pe_math.Vec3.unit_y().scale(12.05f32 + a), 2.84f32 - a * 0.46f32, 2.62f32 - a * 0.46f32, roof.shade_by(0.85f32), 14u32)
         }
     }
-    prop_flag(mut m, pe_math.Vec3.new(0.0f32, 16.9f32, 0.0f32), 4.0f32, if v == 1u32 { 0x477a7au32 } else { 0xad3331u32 })
+    art.prop_flag(mut m, pe_math.Vec3.new(0.0f32, 16.9f32, 0.0f32), 4.0f32, if v == 1u32 { 0x477a7au32 } else { 0xad3331u32 })
     m.set_xf(old0)
 }
 
 /// Broadleaf deciduous tree with branching trunk, roots and leafy crowns (`crates/art/src/props.rs::tree`).
 @deterministic
-pub fn prop_tree(mut m: Mesh, detail: bool, mut d: pe_math.Dice, v: u32) {
+pub fn prop_tree(mut m: art.Mesh, detail: bool, mut d: pe_math.Dice, v: u32) {
     let palette: [u32; 10] = [0x7f9c33u32, 0x9a9e2au32, 0x839d36u32, 0x9aa02eu32, 0x79963bu32, 0xa68327u32, 0x6a9336u32, 0x7b922eu32, 0xb26728u32, 0x758d37u32]
     let color = palette[(v % 10u32).to_u64()]
     let f = d.f(0.81f32, 1.19f32)
-    let wood = surface_mat(0x5c462fu32, MAT_WOOD)
+    let wood = art.surface_mat(0x5c462fu32, art.MAT_WOOD)
     let variant = v % 4u32
     let old = m.push_xf(pe_math.Mat4.from_scale(pe_math.Vec3.splat(f)))
     let lower = pe_math.Vec3.new(-0.13f32, 1.95f32, 0.23f32)
@@ -387,26 +321,26 @@ pub fn prop_tree(mut m: Mesh, detail: bool, mut d: pe_math.Dice, v: u32) {
         m.frustum(lower.add(pe_math.Vec3.unit_y().scale(j.to_f32() * 0.086f32)), mid, 0.23f32, 0.138f32, wood, 6u32)
         m.frustum(mid, tip, 0.145f32, 0.083f32, wood, 5u32)
         let radius = d.f(1.19f32, 1.67f32)
-        crowns.push((tip, pe_math.Vec3.new(radius, radius * d.f(0.74f32, 1.2f32), radius * d.f(0.84f32, 1.2f32)), shade(color, d.f(0.89f32, 1.13f32))))
+        crowns.push((tip, pe_math.Vec3.new(radius, radius * d.f(0.74f32, 1.2f32), radius * d.f(0.84f32, 1.2f32)), art.shade(color, d.f(0.89f32, 1.13f32))))
     }
-    crowns.push((pe_math.Vec3.new(0.16f32, 6.35f32, 0.42f32), pe_math.Vec3.new(2.0f32, 1.64f32, 1.96f32), shade(color, 1.09f32)))
+    crowns.push((pe_math.Vec3.new(0.16f32, 6.35f32, 0.42f32), pe_math.Vec3.new(2.0f32, 1.64f32, 1.96f32), art.shade(color, 1.09f32)))
     for ci in 0u64..crowns.len() {
         let (p, r, c) = crowns[ci]
-        prop_bush(mut m, p, r, c, mut d, detail)
+        art.prop_bush(mut m, p, r, c, mut d, detail)
         if detail {
             for _ in 0u32..4u32 {
                 let off = pe_math.Vec3.new(d.f(-1.0f32, 1.0f32), d.f(-0.4f32, 0.98f32), d.f(-1.0f32, 1.0f32)).normalize_or_zero().mul(r).scale(0.8f32)
-                m.stone(p.add(off), r.scale(d.f(0.32f32, 0.63f32)), surface_mat(shade(c, d.f(0.83f32, 1.17f32)), MAT_LEAF), mut d, 6u32)
+                m.stone(p.add(off), r.scale(d.f(0.32f32, 0.63f32)), art.surface_mat(art.shade(c, d.f(0.83f32, 1.17f32)), art.MAT_LEAF), mut d, 6u32)
             }
         }
     }
-    if detail { prop_bush(mut m, pe_math.Vec3.new(-0.6f32, 0.22f32, 0.54f32), pe_math.Vec3.new(0.83f32, 0.61f32, 0.61f32), 0x718432u32, mut d, true) }
+    if detail { art.prop_bush(mut m, pe_math.Vec3.new(-0.6f32, 0.22f32, 0.54f32), pe_math.Vec3.new(0.83f32, 0.61f32, 0.61f32), 0x718432u32, mut d, true) }
     m.set_xf(old)
 }
 
 /// Wooden cart with four wheels (`crates/art/src/props.rs` `"cart"`).
 @deterministic
-pub fn prop_cart(mut m: Mesh) {
+pub fn prop_cart(mut m: art.Mesh) {
     m.cuboid(pe_math.Vec3.unit_y().scale(0.8f32), pe_math.Vec3.new(1.5f32, 0.85f32, 2.0f32), ps_oak())
     let xs: [f32; 2] = [-0.84f32, 0.84f32]
     let zs: [f32; 2] = [-0.64f32, 0.64f32]
@@ -467,39 +401,39 @@ pub fn prop_spec_of_entity(e: world.Entity) -> Option<PropSpecInput> {
 
 /// Builds any procedural prop kind into `m` matching `crates/art/src/props.rs:223-253`.
 @deterministic
-pub fn prop_build_kind(mut m: Mesh, p: PropSpecInput, detail: bool, rgb: u32, has_oak_leaves: bool, mut d: pe_math.Dice) {
+pub fn prop_build_kind(mut m: art.Mesh, p: PropSpecInput, detail: bool, rgb: u32, has_oak_leaves: bool, mut d: pe_math.Dice) {
     match p.kind {
         "arch" => prop_arch(mut m, detail, mut d)
-        "ruin" => prop_ruin(mut m, detail, mut d)
+        "ruin" => art.prop_ruin(mut m, detail, mut d)
         "tower" => prop_tower(mut m, detail, p.variant, mut d)
-        "wall" => prop_wall(mut m, detail, mut d)
+        "wall" => art.prop_wall(mut m, detail, mut d)
         "house" => prop_house(mut m, detail, p.variant, mut d)
         "tree" => prop_tree(mut m, detail, mut d, p.variant)
-        "pine" => landscape_pine(mut m, pe_math.Vec3.zero(), 7.0f32, 0x426440u32, mut d, detail)
+        "pine" => art.landscape_pine(mut m, pe_math.Vec3.zero(), 7.0f32, 0x426440u32, mut d, detail)
         "shrub" => if has_oak_leaves {
-            landscape_thicket(mut m, pe_math.Vec3.zero(), 1.58f32, mut d, detail)
+            art.landscape_thicket(mut m, pe_math.Vec3.zero(), 1.58f32, mut d, detail)
         } else {
-            prop_bush(mut m, pe_math.Vec3.new(0.0f32, 0.65f32, 0.0f32), pe_math.Vec3.one(), 0x688531u32, mut d, detail)
+            art.prop_bush(mut m, pe_math.Vec3.new(0.0f32, 0.65f32, 0.0f32), pe_math.Vec3.one(), 0x688531u32, mut d, detail)
         }
-        "rock" => prop_rock(mut m, detail, mut d)
-        "tent" => prop_tent(mut m, detail, rgb, p.variant)
-        "bridge" => prop_bridge(mut m, detail)
+        "rock" => art.prop_rock(mut m, detail, mut d)
+        "tent" => art.prop_tent(mut m, detail, rgb, p.variant)
+        "bridge" => art.prop_bridge(mut m, detail)
         "windmill" => prop_windmill(mut m, detail, mut d)
-        "banner" => prop_flag(mut m, pe_math.Vec3.zero(), 3.9f32, rgb)
-        "torch" => prop_lamp(mut m)
-        "fence" => prop_fence(mut m)
+        "banner" => art.prop_flag(mut m, pe_math.Vec3.zero(), 3.9f32, rgb)
+        "torch" => art.prop_lamp(mut m)
+        "fence" => art.prop_fence(mut m)
         "cart" => prop_cart(mut m)
         "water" => {}
-        _ => m.cuboid(pe_math.Vec3.unit_y().scale(0.5f32), pe_math.Vec3.one(), surface_mat(0xffffffu32, MAT_BASE).with_finish(p.roughness, p.metallic))
+        _ => m.cuboid(pe_math.Vec3.unit_y().scale(0.5f32), pe_math.Vec3.one(), art.surface_mat(0xffffffu32, art.MAT_BASE).with_finish(p.roughness, p.metallic))
     }
 }
 
 /// Appends bounce-light `BoxProxy` bounds for a prop (`crates/art/src/props.rs::proxies`).
 @deterministic
-pub fn prop_box_proxies(mut out: Vec<BoxProxy>, m: pe_math.Mat4, kind: str, tint_hex: str, id: u32, mesh: Mesh) {
-    let tint = linear(to_rgb(tint_hex))
+pub fn prop_box_proxies(mut out: Vec<art.BoxProxy>, m: pe_math.Mat4, kind: str, tint_hex: str, id: u32, mesh: art.Mesh) {
+    let tint = art.linear(art.to_rgb(tint_hex))
     let put = |x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, c: u32| {
-        let b = BoxProxy.oriented(m, pe_math.Vec3.new(x, y, z), pe_math.Vec3.new(w, h, d), c, id, 0.0f32)
+        let b = art.BoxProxy.oriented(m, pe_math.Vec3.new(x, y, z), pe_math.Vec3.new(w, h, d), c, id, 0.0f32)
         b.albedo[0u64] = b.albedo[0u64] * tint.x
         b.albedo[1u64] = b.albedo[1u64] * tint.y
         b.albedo[2u64] = b.albedo[2u64] * tint.z
@@ -542,7 +476,7 @@ pub fn prop_box_proxies(mut out: Vec<BoxProxy>, m: pe_math.Mat4, kind: str, tint
                 let pos = pe_math.Vec3.from_array(mesh.verts[i].pos)
                 lo = lo.min(pos); hi = hi.max(pos)
             }
-            out.push(BoxProxy.bounds(lo, hi, tint.scale(0.56f32), id, 0.0f32))
+            out.push(art.BoxProxy.bounds(lo, hi, tint.scale(0.56f32), id, 0.0f32))
         }
         _ => {}
     }
@@ -551,15 +485,15 @@ pub fn prop_box_proxies(mut out: Vec<BoxProxy>, m: pe_math.Mat4, kind: str, tint
 /// Converts a procedural/Fab prototype `Mesh` into a `ModelFile` retaining its material classes and UV repeats
 /// (`crates/art/src/visual/cook.rs::prototype`).
 @deterministic
-pub fn prototype_mesh_to_model(name: str, mesh: Mesh) -> Result<ModelFile, ArtError> {
-    let model = Model.none()
+pub fn prototype_mesh_to_model(name: str, mesh: art.Mesh) -> Result<art.ModelFile, art.ArtError> {
+    let model = art.Model.none()
     model.source = name.clone()
-    let stream = VisualStream.new()
+    let stream = art.VisualStream.new()
     let classes_seen = Vec.filled<bool>(256u64, false)
     for i in 0u64..mesh.verts.len() {
         let v = mesh.verts[i]
-        let rep = max_u32(v.finish[3u64].to_u32(), 1u32).to_f32() / 65535.0f32
-        let mv = ModelVertex.new(
+        let rep = art.max_u32(v.finish[3u64].to_u32(), 1u32).to_f32() / 65535.0f32
+        let mv = art.ModelVertex.new(
             pe_math.Vec3.from_array(v.pos),
             pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()),
             pe_math.Vec2.new(v.uv[0u64].to_f32() * rep, v.uv[1u64].to_f32() * rep),
@@ -587,13 +521,13 @@ pub fn prototype_mesh_to_model(name: str, mesh: Mesh) -> Result<ModelFile, ArtEr
             let p = pe_math.Vec3.from_array(stream.vertices[stream.indices[ii].to_u64()].pos)
             lo = lo.min(p); hi = hi.max(p)
         }
-        let finish = Finish {}
+        let finish = art.Finish {}
         if cls >= 32u64 && cls < 64u64 {
             finish.texture = .Some((cls - 32u64).to_u32())
             finish.roughness = 1.0f32
             finish.metallic = 1.0f32
         }
-        model.pieces.push(Piece {
+        model.pieces.push(art.Piece {
             first: start.to_u32()
             count: (stream.indices.len() - start).to_u32()
             min: [lo.x, lo.y, lo.z]
@@ -601,7 +535,7 @@ pub fn prototype_mesh_to_model(name: str, mesh: Mesh) -> Result<ModelFile, ArtEr
             material: move finish
         })
     }
-    .Ok(ModelFile { model: move model, stream: move stream, detail: VisualStream.new(), maps: [] })
+    .Ok(art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] })
 }
 
 /// One placed block inside a level's baked light room (`visual/room.rs::Block`).
@@ -626,15 +560,15 @@ pub fn BakedLightRoom.empty() -> BakedLightRoom {
 
 /// Appends the `baked-light` `LBP1` page to a scene manifest & page list (`props.rs::Package::fill`).
 pub fn fill_baked_light_page(
-    mut manifest: SceneManifest,
+    mut manifest: art.SceneManifest,
     mut pages: Vec<Vec<u8>>,
-    mut light: BakedLight,
+    mut light: art.BakedLight,
     mut room: BakedLightRoom,
     move texels: Vec<u32>,
     layers: u32,
     sun: [f32; 4],
-    move more: BakedLightMore,
-) -> Result<(), ArtError> {
+    move more: art.BakedLightMore,
+) -> Result<(), art.ArtError> {
     light.layers = if texels.is_empty() { 0u32 } else { layers }
     light.sun = sun
     if texels.len() != light.texels() {
@@ -645,7 +579,7 @@ pub fn fill_baked_light_page(
         .Some((a, probes)) => { light.air = .Some(a); move probes }
         .None => Vec.new<u32>()
     }
-    let want_air = match light.air { .Some(a) => a.count() * LIGHT_PROBE_WORDS, .None => 0u64 }
+    let want_air = match light.air { .Some(a) => a.count() * art.LIGHT_PROBE_WORDS, .None => 0u64 }
     if air.len() != want_air {
         return .Err(.InvalidDimensions("baked light has the wrong number of probes"))
     }
@@ -657,10 +591,10 @@ pub fn fill_baked_light_page(
     if mirror.len() != want_mir {
         return .Err(.InvalidDimensions("the reflections of baked light have the wrong size"))
     }
-    let bytes = light.write(BakedLightSheet { coordinates: move coordinates, texels: move texels, air: move air, mirror: move mirror })
+    let bytes = light.write(art.BakedLightSheet { coordinates: move coordinates, texels: move texels, air: move air, mirror: move mirror })
     let digest = pe_codec.digest(bytes.view_of())
     let n_bytes = bytes.len()
-    manifest.pages.push(ScenePage {
+    manifest.pages.push(art.ScenePage {
         id: light.page
         name: "baked-light"
         digest: move digest
@@ -676,12 +610,12 @@ pub fn fill_baked_light_page(
 /// Lays a project-stored `KeptLight` into the level's atlas and appends the `baked-light` page,
 /// returning `(entity, part)` for any block missing from the kept bake (`props.rs::Package::lay`).
 pub fn lay_kept_light_page(
-    mut manifest: SceneManifest,
+    mut manifest: art.SceneManifest,
     mut pages: Vec<Vec<u8>>,
-    mut light: BakedLight,
+    mut light: art.BakedLight,
     mut room: BakedLightRoom,
-    kept: KeptLight,
-) -> Result<Vec<(str, u32)>, ArtError> {
+    kept: art.KeptLight,
+) -> Result<Vec<(str, u32)>, art.ArtError> {
     light.layers = kept.layers
     let atlas = Vec.filled<u32>(light.texels(), 0u32)
     let unknown = Vec.new<(str, u32)>()
@@ -702,7 +636,7 @@ pub fn lay_kept_light_page(
             unknown.push((b.entity.clone(), b.part))
         }
     }
-    let air_more: Option<(LightAirGrid, Vec<u32>)> = match kept.air {
+    let air_more: Option<(art.LightAirGrid, Vec<u32>)> = match kept.air {
         .Some(a) => {
             let ps = Vec.with_capacity<u32>(kept.probes.len())
             for i in 0u64..kept.probes.len() { ps.push(kept.probes[i]) }
@@ -710,27 +644,27 @@ pub fn lay_kept_light_page(
         }
         .None => .None
     }
-    let mir_more: Option<(LightMirrorSpec, Vec<u32>)> = match kept.mirror {
+    let mir_more: Option<(art.LightMirrorSpec, Vec<u32>)> = match kept.mirror {
         .Some(m) => {
             let cs = Vec.with_capacity<u32>(kept.cubes.len())
             for i in 0u64..kept.cubes.len() { cs.push(kept.cubes[i]) }
-            .Some((LightMirrorSpec { side: m.side, levels: m.levels, captures: m.captures.clone() }, move cs))
+            .Some((art.LightMirrorSpec { side: m.side, levels: m.levels, captures: m.captures.clone() }, move cs))
         }
         .None => .None
     }
-    fill_baked_light_page(mut manifest, mut pages, mut light, mut room, move atlas, kept.layers, kept.sun, BakedLightMore { air: move air_more, mirror: move mir_more })?
+    fill_baked_light_page(mut manifest, mut pages, mut light, mut room, move atlas, kept.layers, kept.sun, art.BakedLightMore { air: move air_more, mirror: move mir_more })?
     .Ok(move unknown)
 }
 
 /// Cooks procedural scenery props, emissive-partitioned lights (0..255 emissive-linked first),
 /// bounce-light `BoxProxy` volumes, and coarse/fine `ART1` pages with the `256 KiB` resident budget
 /// (`crates/art/src/props.rs::cook_lit` scenery portion).
-pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mesh>, selected: [Option<str>] = []) -> Result<(ScenePackage, Vec<(u32, str)>), ArtError> {
-    let manifest = SceneManifest.new()
-    let base = Geometry.new()
-    let detail_pages = Vec.with_capacity<Geometry>(9u64)
+pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<art.Mesh>, selected: [Option<str>] = []) -> Result<(art.ScenePackage, Vec<(u32, str)>), art.ArtError> {
+    let manifest = art.SceneManifest.new()
+    let base = art.Geometry.new()
+    let detail_pages = Vec.with_capacity<art.Geometry>(9u64)
     let detail_used = Vec.filled<bool>(9u64, false)
-    for _ in 0u64..9u64 { detail_pages.push(Geometry.new()) }
+    for _ in 0u64..9u64 { detail_pages.push(art.Geometry.new()) }
     let geom = project.budgets().geometry
     let scenery_vertices = if geom.vertices > 500_000u64 { geom.vertices - 500_000u64 } else { 0u64 }
     let resident_budget: u64 = 256u64 * 1024u64
@@ -739,12 +673,12 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
     labels.push((1002u32, "meadow")); labels.push((1003u32, "forest"))
     // Partition emissive-linked lights first into indices 0..255.
     let emitters = pe_codec.SortedMap.new<u8>()
-    let emissive_lights = Vec.new<RadianceLight>()
-    let regular_lights = Vec.new<RadianceLight>()
+    let emissive_lights = Vec.new<art.RadianceLight>()
+    let regular_lights = Vec.new<art.RadianceLight>()
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         let .Some(l) = e.light else { continue }
-        let lamp = RadianceLight.of_light(l, world.entity_world_matrix(project, e))
+        let lamp = art.RadianceLight.of_light(l, world.entity_world_matrix(project, e))
         if l.emissive is .Some(id) {
             if emissive_lights.len() >= 255u64 {
                 return .Err(.LimitExceeded("a level holds at most 255 emissive-linked lights"))
@@ -776,17 +710,17 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
             "mesh" => 6u32
             _ => 5u32
         }
-        let flags = (if p.casts_shadow { SCENE_CAST } else { 0u32 }) | SCENE_PARENT
+        let flags = (if p.casts_shadow { art.SCENE_CAST } else { 0u32 }) | art.SCENE_PARENT
         let first_vertex = base.mesh.verts.len()
         let parent_idx: Option<u64> = .None
         for pass in 0u64..2u64 {
             let detail = pass == 1u64
-            let mesh = Mesh.new()
+            let mesh = art.Mesh.new()
             mesh.tag = id
             mesh.set_xf(m)
             let seed = ((p.variant.to_u64() * 13u64 + 59u64) & 0xffff_ffffu64).to_u32() ^ ((id.to_u64() * 947u64) & 0xffff_ffffu64).to_u32()
             let d = pe_math.Dice.new(seed)
-            let rgb = to_rgb(p.tint)
+            let rgb = art.to_rgb(p.tint)
             if p.kind == "mesh" {
                 let .Some(key) = p.asset else { return .Err(.InvalidData("Mesh needs an asset")) }
                 let .Some(src) = meshes.get_view(key) else { return .Err(.InvalidData("Missing cooked mesh ${key}")) }
@@ -794,7 +728,7 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
                     let v = src.verts[vi]
                     let c = v.color
                     let crgb = (c[0u64].to_u32() << 16u32) | (c[1u64].to_u32() << 8u32) | c[2u64].to_u32()
-                    let s = surface_mat(crgb, MAT_IMPORTED).with_finish(1.0f32 - v.finish[0u64].to_f32() / 255.0f32, v.finish[1u64].to_f32() / 255.0f32)
+                    let s = art.surface_mat(crgb, art.MAT_IMPORTED).with_finish(1.0f32 - v.finish[0u64].to_f32() / 255.0f32, v.finish[1u64].to_f32() / 255.0f32)
                     let _ = mesh.vert(
                         pe_math.Vec3.from_array(v.pos),
                         pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()),
@@ -807,7 +741,7 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
                 prop_build_kind(mut mesh, p, detail, rgb, has_oak_leaves, mut d)
             }
             if p.kind != "tent" && p.kind != "banner" {
-                let tl = linear(rgb)
+                let tl = art.linear(rgb)
                 let t0 = std.f32.sqrt(tl.x); let t1 = std.f32.sqrt(tl.y); let t2 = std.f32.sqrt(tl.z)
                 let em_slot: u8 = 0u8
                 if emitters.get_view(e.id) is .Some(v) { em_slot = v }
@@ -815,7 +749,7 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
                     mesh.verts[vi].color[0u64] = (mesh.verts[vi].color[0u64].to_f32() * t0).to_u8()
                     mesh.verts[vi].color[1u64] = (mesh.verts[vi].color[1u64].to_f32() * t1).to_u8()
                     mesh.verts[vi].color[2u64] = (mesh.verts[vi].color[2u64].to_f32() * t2).to_u8()
-                    if mesh.verts[vi].finish[2u64] == MAT_GLOW { mesh.verts[vi].finish[3u64] = em_slot }
+                    if mesh.verts[vi].finish[2u64] == art.MAT_GLOW { mesh.verts[vi].finish[3u64] = em_slot }
                     if p.roughness != 0.72f32 { mesh.verts[vi].finish[0u64] = ((1.0f32 - p.roughness) * 255.0f32).to_u8() }
                     if p.metallic != 0.0f32 { mesh.verts[vi].finish[1u64] = (p.metallic * 255.0f32).to_u8() }
                 }
@@ -825,23 +759,23 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
                     let coarse_cnt = base.clusters[k].coarse[1u64].to_u64()
                     if mesh.indices.len() <= coarse_cnt {
                         base.clusters[k].coarse[3u64] = 0u32
-                        base.clusters[k].fine[2u64] = flags & (0xffff_ffffu32 ^ SCENE_PARENT)
+                        base.clusters[k].fine[2u64] = flags & (0xffff_ffffu32 ^ art.SCENE_PARENT)
                         continue
                     }
-                    let bytes = mesh.verts.len() * VERTEX_BYTES + mesh.indices.len() * 4u64
+                    let bytes = mesh.verts.len() * art.VERTEX_BYTES + mesh.indices.len() * 4u64
                     if bytes <= 16u64 * 1024u64 && bytes <= resident_budget {
                         resident_budget -= bytes
                         let c_first = base.clusters[k].coarse[0u64].to_u64()
                         base.mesh.verts.truncate(first_vertex)
                         base.mesh.indices.truncate(c_first)
                         let _ = try base.clusters.pop()
-                        base.add(mesh, id, 0u32, flags & (0xffff_ffffu32 ^ SCENE_PARENT), 0u32)
+                        base.add(mesh, id, 0u32, flags & (0xffff_ffffu32 ^ art.SCENE_PARENT), 0u32)
                     } else {
                         let b = mesh.bounds()
                         let cs = base.clusters[k].sphere
                         let dist = pe_math.Vec3.new(cs[0u64], cs[1u64], cs[2u64]).sub(pe_math.Vec3.new(b[0u64], b[1u64], b[2u64])).length()
                         base.clusters[k].sphere[3u64] = pe_math.f32_max(cs[3u64], b[3u64] + dist)
-                        detail_pages[page.to_u64()].add(mesh, id, page, flags & (0xffff_ffffu32 ^ SCENE_PARENT), 0u32)
+                        detail_pages[page.to_u64()].add(mesh, id, page, flags & (0xffff_ffffu32 ^ art.SCENE_PARENT), 0u32)
                         detail_used[page.to_u64()] = true
                     }
                 }
@@ -857,8 +791,8 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
             if total_v > scenery_vertices { return .Err(.LimitExceeded("geometry exceeds vertex budget")) }
         }
     }
-    if manifest.proxies.len() > MAX_PROXIES {
-        return .Err(.LimitExceeded("a level holds at most ${MAX_PROXIES} bounce light boxes, this one has ${manifest.proxies.len()}"))
+    if manifest.proxies.len() > art.MAX_PROXIES {
+        return .Err(.LimitExceeded("a level holds at most ${art.MAX_PROXIES} bounce light boxes, this one has ${manifest.proxies.len()}"))
     }
     let page_names: [str; 9] = ["foundation", "arcade", "village", "copse-north", "copse-south", "camp", "imports", "canopy", "outcrops"]
     let pages = Vec.new<Vec<u8>>()
@@ -869,5 +803,5 @@ pub fn cook_scenery_props(project: world.Project, meshes: pe_codec.SortedMap<Mes
         let (pp, bb) = detail_pages[pi].encode(pi.to_u32(), page_names[pi], pi.to_u32())
         manifest.pages.push(move pp); pages.push(move bb)
     }
-    .Ok((ScenePackage { index: move manifest, pages: move pages, parts: [] }, move labels))
+    .Ok((art.ScenePackage { index: move manifest, pages: move pages, parts: [] }, move labels))
 }

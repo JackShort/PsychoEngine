@@ -4,7 +4,7 @@
 /// what a rougher and rougher surface mirrors, nine numbers what a matt one gets from all around,
 /// and the alpha of the one that is 128 wide how much of it a surface returns.
 /// Port of `crates/engine/src/radiance.rs`.
-namespace art
+namespace art_cook
 
 /// A sky as a picture of radiance, twice as wide as high.
 priv struct SkyField {
@@ -12,10 +12,10 @@ priv struct SkyField {
     data: Vec<pe_math.Vec3>
 }
 
-priv fn SkyField.decode(bytes: [u8], width: u64) -> SkyField fails { ArtError } {
-    let info = jpeg_probe(bytes)?
+priv fn SkyField.decode(bytes: [u8], width: u64) -> SkyField fails { art.ArtError } {
+    let info = art.jpeg_probe(bytes)?
     if info.width.to_u64() != width || info.height.to_u64() != width / 2u64 { fail .InvalidDimensions("invalid sky dimensions") }
-    let image = jpeg_decode(bytes, .Rgb, false)?
+    let image = art.jpeg_decode(bytes, .Rgb, false)?
     let table = [(std.f32.exp2(i.to_f32() * 15.0f32 / 255.0f32) - 1.0f32) / 512.0f32 for i in 0u32..256u32]
     let data = Vec.with_capacity<pe_math.Vec3>(width * width / 2u64)
     for i in 0u64..(width * width / 2u64) {
@@ -24,7 +24,7 @@ priv fn SkyField.decode(bytes: [u8], width: u64) -> SkyField fails { ArtError } 
     SkyField { width, data: move data }
 }
 
-priv fn SkyField.encoded(f: SkyField) -> Vec<u8> fails { ArtError } {
+priv fn SkyField.encoded(f: SkyField) -> Vec<u8> fails { art.ArtError } {
     let bytes = Vec.with_capacity<u8>(f.data.len() * 3u64)
     for i in 0u64..f.data.len() {
         for c in f.data[i].to_array() {
@@ -32,17 +32,17 @@ priv fn SkyField.encoded(f: SkyField) -> Vec<u8> fails { ArtError } {
             bytes.push(std.f32.round(pe_math.f32_clamp(code, 0.0f32, 1.0f32) * 255.0f32).to_u8())
         }
     }
-    jpeg_encode_baseline(bytes.view_of(), f.width.to_u32(), (f.width / 2u64).to_u32(), 3u8, 98u32)?
+    art.jpeg_encode_baseline(bytes.view_of(), f.width.to_u32(), (f.width / 2u64).to_u32(), 3u8, 98u32)?
 }
 
 /// The direction of a pixel's middle.
 @inline priv fn sky_pixel(width: u64, x: u64, y: u64) -> pe_math.Vec3 {
-    sky_direction((x.to_f32() + 0.5f32) / width.to_f32(), (y.to_f32() + 0.5f32) * 2.0f32 / width.to_f32())
+    art.sky_direction((x.to_f32() + 0.5f32) / width.to_f32(), (y.to_f32() + 0.5f32) * 2.0f32 / width.to_f32())
 }
 
 /// What comes from a direction, between the four nearest pixels.
 priv fn SkyField.sample(f: SkyField, d: pe_math.Vec3) -> pe_math.Vec3 {
-    let at = sky_uv(d)
+    let at = art.sky_uv(d)
     let w = f.width
     let x = at[0u64] * w.to_f32() - 0.5f32
     let y = pe_math.f32_clamp(at[1u64] * (w / 2u64).to_f32() - 0.5f32, 0.0f32, (w / 2u64 - 1u64).to_f32())
@@ -65,7 +65,7 @@ priv fn SkyField.diffuse(f: SkyField) -> [pe_math.Vec4; 9] {
         let weight = std.f64.cos(angle * y.to_f64()) - std.f64.cos(angle * (y + 1u64).to_f64())
         total += weight * w.to_f64()
         for x in 0u64..w {
-            let (c, k) = (f.data[y * w + x], sh_basis(sky_pixel(w, x, y)))
+            let (c, k) = (f.data[y * w + x], art.sh_basis(sky_pixel(w, x, y)))
             let color = [c.x.to_f64() * weight, c.y.to_f64() * weight, c.z.to_f64() * weight]
             for i in 0u64..9u64 {
                 for j in 0u64..3u64 { sums[i][j] += color[j] * k[i].to_f64() }
@@ -149,12 +149,12 @@ priv fn returned(cosine: f32, r: f32, count: u32) -> [f32; 2] {
 
 /// Both of those for every angle and roughness, beside each other.
 pub fn sky_return_table() -> Vec<u8> {
-    let side = SKY_LUT_WIDTH / 2u64
-    let data = Vec.filled<u8>(SKY_LUT_BYTES, 0u8)
+    let side = art.SKY_LUT_WIDTH / 2u64
+    let data = Vec.filled<u8>(art.SKY_LUT_BYTES, 0u8)
     for y in 0u64..side {
         for x in 0u64..side {
             let f = returned(x.to_f32() / (side - 1u64).to_f32(), y.to_f32() / (side - 1u64).to_f32(), 512u32)
-            for i in 0u64..2u64 { data[y * SKY_LUT_WIDTH + i * side + x] = std.f32.round(f[i] * 255.0f32).to_u8() }
+            for i in 0u64..2u64 { data[y * art.SKY_LUT_WIDTH + i * side + x] = std.f32.round(f[i] * 255.0f32).to_u8() }
         }
     }
     data
@@ -162,8 +162,8 @@ pub fn sky_return_table() -> Vec<u8> {
 
 /// The sky of a file with all that surfaces need of it. One that has it stays as it is, and so does
 /// one that is to keep its plain smaller pictures.
-pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
-    let source = read_sky(data)?
+pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { art.ArtError } {
+    let source = art.read_sky(data)?
     let out = Vec.with_capacity<u8>(data.len() + 65536u64)
     if !(source.brdf is .None) || plain {
         if plain && !(source.brdf is .None) { fail .Unsupported("cannot undo a reflection convolution. Use the original sky asset.") }
@@ -171,8 +171,8 @@ pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
         return out
     }
     let level = |i: u64| data[source.levels[i].start..source.levels[i].end]
-    let sharp = SkyField.decode(level(1u64), SKY_TOP / 2u64)?
-    let soft = SkyField.decode(level(3u64), SKY_TOP / 8u64)?
+    let sharp = SkyField.decode(level(1u64), art.SKY_TOP / 2u64)?
+    let soft = SkyField.decode(level(3u64), art.SKY_TOP / 8u64)?
     for c in [68u8, 77u8, 69u8, 50u8] { out.push(c) }
     let bands = sharp.diffuse()
     for i in 0u64..9u64 {
@@ -186,7 +186,7 @@ pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
         for k in 0u64..bytes.len() { out.push(bytes[k]) }
     }
     for (i, count) in [(2u64, 32u32), (3u64, 96u32), (4u64, 256u32), (5u64, 512u32), (6u64, 1024u32)] {
-        let mip = if i <= 2u64 { sharp.filtered(SKY_TOP >> i, sky_roughness(i), count) } else { soft.filtered(SKY_TOP >> i, sky_roughness(i), count) }
+        let mip = if i <= 2u64 { sharp.filtered(art.SKY_TOP >> i, art.sky_roughness(i), count) } else { soft.filtered(art.SKY_TOP >> i, art.sky_roughness(i), count) }
         let bytes = mip.encoded()?
         push_sky_word(mut out, bytes.len().to_u32())
         for k in 0u64..bytes.len() { out.push(bytes[k]) }
@@ -194,28 +194,21 @@ pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { ArtError } {
     out
 }
 
-/// A sky that is ready to be shown.
-pub struct SkyPackage {
-    /// What `read_sky` takes. Empty if there is none.
-    pub base: Vec<u8> = Vec.new<u8>()
-    /// What `decode_backdrop` takes: a finer picture for the sky alone. Empty if there is none.
-    pub finer: Vec<u8> = Vec.new<u8>()
-}
 
 /// `cook_sky` for the file of an asset, which may hold a finer picture of the same sky (`DMB1`).
-pub fn package_sky(data: [u8], plain: bool) -> SkyPackage fails { ArtError } {
-    if !starts_with4(data, 68u8, 77u8, 66u8, 49u8) { return SkyPackage { base: cook_sky(data, plain)? } }
+pub fn package_sky(data: [u8], plain: bool) -> art.SkyPackage fails { art.ArtError } {
+    if !art.starts_with4(data, 68u8, 77u8, 66u8, 49u8) { return art.SkyPackage { base: cook_sky(data, plain)? } }
     if data.len() < 9u64 { fail .Truncated("invalid background source length") }
-    let size = read_u32_le(data, 4u64).to_u64()
+    let size = art.read_u32_le(data, 4u64).to_u64()
     if size > data.len() - 8u64 { fail .Truncated("incomplete base panorama") }
     let raw = data[8u64..8u64 + size]
-    if !starts_with4(raw, 68u8, 77u8, 69u8, 49u8) { fail .InvalidData("expected an unfiltered background source") }
+    if !art.starts_with4(raw, 68u8, 77u8, 69u8, 49u8) { fail .InvalidData("expected an unfiltered background source") }
     let base = cook_sky(raw, plain)?
-    let finer = Vec.with_capacity<u8>(data.len() - size + BACKDROP_HEADER)
+    let finer = Vec.with_capacity<u8>(data.len() - size + art.BACKDROP_HEADER)
     for c in [68u8, 77u8, 68u8, 49u8] { finer.push(c) }
-    push_slice(mut finer, pe_codec.digest_bytes(base.view_of()))
-    push_slice(mut finer, data[8u64 + size..data.len()])
-    SkyPackage { base: move base, finer: move finer }
+    art.push_slice(mut finer, pe_codec.digest_bytes(base.view_of()))
+    art.push_slice(mut finer, data[8u64 + size..data.len()])
+    art.SkyPackage { base: move base, finer: move finer }
 }
 
 priv fn push_sky_word(mut out: Vec<u8>, w: u32) { for i in 0u32..4u32 { out.push((w >> (8u32 * i) & 255u32).to_u8()) } }

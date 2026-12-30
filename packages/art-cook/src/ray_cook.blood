@@ -1,30 +1,5 @@
-/// Cook triangle tree shapes before packing the visual stream, so the player
-/// can fit leaf bounds in one pass. A moving node can have its own tree even
-/// when the rest of the model shares one. See crates/art/src/trace/cook.rs.
-namespace art
-
-priv fn ray_finish(f: Finish, layer: |Option<u32>| -> Option<u32>) -> RayFinish {
-    RayFinish {
-        color: f.color, metallic: f.metallic, shading: f.shading, glow: f.glow, texture: layer(f.texture), emissive_map: layer(f.emissive_map)
-        emissive_average: f.emissive_average, cutoff: f.cutoff, blend: f.blend, repeat: f.repeat, average: f.average, wind: !(f.wind is .None)
-        vertex_layers: f.vertex_layers
-    }
-}
-
-/// Use the same node, material and rigid-piece classification when cooking
-/// and when reconstructing the triangles at load.
-pub fn Model.ray_source(own: Model, tracks: world.RigTracks, layer: |Option<u32>| -> Option<u32>) -> RaySource {
-    let pieces = Vec.with_capacity<RayPiece>(own.pieces.len())
-    for i in 0u64..own.pieces.len() {
-        let p: view Piece = own.pieces[i]
-        let coarse: Option<RayFinish> = if p.level_materials.is_empty() { .None } else { .Some(ray_finish(p.finish(.Base), layer)) }
-        pieces.push(RayPiece {
-            first: p.first, count: p.count, min: p.min, max: p.max, node: match p.node { .Some(n) => .Some(n.to_u32()), .None => .None }
-            skinned: !(p.skin is .None), morphed: !(p.morph is .None), hair: !(p.tress is .None), material: ray_finish(p.material, layer), coarse
-        })
-    }
-    RaySource { pieces: move pieces, rest: own.rig.at_rest(), moved: own.rig.moved_by_clips(tracks), rigged: !own.rig.is_empty(), skinned: !own.rig.skins.is_empty() }
-}
+/// Offline ray-tracing BVH shape and coarse simplification cooker.
+namespace art_cook
 
 priv struct RayUse {
     placements: u64 = 0u64
@@ -40,7 +15,7 @@ priv fn sheer(v: world.VisualSpec, library: world.MaterialLibrary) -> bool {
     resolved.blend == .Translucent && library.master_number(resolved.master) > 0u32
 }
 
-priv fn ray_uses(v: world.VisualSpec, library: world.MaterialLibrary, c: Catalogue, mut pos: u64, parent: pe_math.Mat4, visible: bool, controlled: bool, opacity: f32, root: bool, mut uses: Vec<RayUse>) {
+priv fn ray_uses(v: world.VisualSpec, library: world.MaterialLibrary, c: art.Catalogue, mut pos: u64, parent: pe_math.Mat4, visible: bool, controlled: bool, opacity: f32, root: bool, mut uses: Vec<RayUse>) {
     let local = parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
         pe_math.Vec3.from_array(v.scale), pe_math.Quat.from_array(v.rotation).normalize(), pe_math.Vec3.from_array(v.translation)
     ))
@@ -85,7 +60,7 @@ priv fn add_ray_tree(mut trees: Vec<RayTree>, move pieces: Vec<bool>, spare: boo
     }
 }
 
-priv fn ray_trees(source: RaySource, imported: bool, used: RayUse) -> Vec<RayTree> {
+priv fn ray_trees(source: art.RaySource, imported: bool, used: RayUse) -> Vec<RayTree> {
     let pieces = Vec.with_capacity<bool>(source.pieces.len())
     for p in source.pieces {
         let f = p.material
@@ -93,7 +68,7 @@ priv fn ray_trees(source: RaySource, imported: bool, used: RayUse) -> Vec<RayTre
     }
     let trees = Vec.new<RayTree>()
     for pair in used.masks {
-        let RayShares { still, own, spare, whole } = RayShares.new(source, pieces.view_of(), pair.0)
+        let art.RayShares { still, own, spare, whole } = art.RayShares.new(source, pieces.view_of(), pair.0)
         if move still is .Some(group) { add_ray_tree(mut trees, move group, false) }
         for group in move own { add_ray_tree(mut trees, move group, false) }
         if pair.1 { for group in move spare { add_ray_tree(mut trees, move group, true) } }
@@ -117,18 +92,18 @@ priv struct RayChoice {
     scale: f32
 }
 
-priv fn planned_shape(f: RayChoice, sources: [RaySource], stream: VisualStream, cooked: RayCooked) -> Option<RayPlan> {
+priv fn planned_shape(f: RayChoice, sources: [art.RaySource], stream: art.VisualStream, cooked: art.RayCooked) -> Option<art.RayPlan> {
     let slot = f.slot.to_u64()
-    let coarse: Option<view RayCoarse> = match cooked.coarse_of(slot) {
+    let coarse: Option<view art.RayCoarse> = match cooked.coarse_of(slot) {
         .Some(at) => .Some(cooked.coarse[at])
         .None => .None
     }
-    let geometry = model_rays(sources[slot], stream, f.pieces, f.imported, coarse)
-    if geometry.len() > RAY_MODEL_TRIANGLES { geometry = thin_rays(geometry.view_of(), RAY_COARSE_TRIANGLES).triangles }
-    RayModel.plan(geometry.view_of())
+    let geometry = art.model_rays(sources[slot], stream, f.pieces, f.imported, coarse)
+    if geometry.len() > art.RAY_MODEL_TRIANGLES { geometry = art.thin_rays(geometry.view_of(), art.RAY_COARSE_TRIANGLES).triangles }
+    art.RayModel.plan(geometry.view_of())
 }
 
-fn cook_ray_shapes(p: world.Project, library: world.MaterialLibrary, c: Catalogue, mut stream: VisualStream) -> RayCooked {
+fn cook_ray_shapes(p: world.Project, library: world.MaterialLibrary, c: art.Catalogue, mut stream: art.VisualStream) -> art.RayCooked {
     let uses = [RayUse {} for _ in 0u64..(2u64 * c.models.len())]
     let pos = 0u64
     for i in 0u64..p.scene.entities.len() {
@@ -148,13 +123,13 @@ fn cook_ray_shapes(p: world.Project, library: world.MaterialLibrary, c: Catalogu
         ray_uses(v, library, c, mut pos, world.entity_world_matrix(p, e), v.visible || direct, controlled, 1.0f32, true, mut uses)
     }
     let tracks = stream.take_tracks()
-    let sources = Vec.with_capacity<RaySource>(c.models.len())
+    let sources = Vec.with_capacity<art.RaySource>(c.models.len())
     let all = Vec.new<RayChoice>()
     let spares = Vec.new<RayChoice>()
     for slot in 0u64..c.models.len() {
-        let model: view Model = c.models[slot]
+        let model: view art.Model = c.models[slot]
         if !(model.page is .None) || !model.rig.skins.is_empty() || (uses[2u64 * slot].placements + uses[2u64 * slot + 1u64].placements == 0u64) {
-            sources.push(RaySource { pieces: [], rest: [], moved: [], rigged: false, skinned: false })
+            sources.push(art.RaySource { pieces: [], rest: [], moved: [], rigged: false, skinned: false })
             continue
         }
         sources.push(model.ray_source(tracks, |layer: Option<u32>| layer))
@@ -173,20 +148,20 @@ fn cook_ray_shapes(p: world.Project, library: world.MaterialLibrary, c: Catalogu
     let world.RigTracks { exact, packed } = move tracks
     stream.keys = move exact
     stream.packed = move packed
-    let out = RayCooked.none()
-    out.coarse = fit_ray_models(sources.view_of(), mut stream, all.view_of(), RAY_MODEL_ROWS)
+    let out = art.RayCooked.none()
+    out.coarse = fit_ray_models(sources.view_of(), mut stream, all.view_of(), art.RAY_MODEL_ROWS)
     all.append_move(spares)
     let n = all.len()
-    let plans: Vec<Option<RayPlan>> = [.None for _ in 0u64..n]
+    let plans: Vec<Option<art.RayPlan>> = [.None for _ in 0u64..n]
     if n > 0u64 {
-        std.sync.SimPool.par_chunks_mut<Option<RayPlan>>(mut plans.items.slice_mut(0u64, n), 1u64, |i: u64, mut part: [Option<RayPlan>]| {
+        std.sync.SimPool.par_chunks_mut<Option<art.RayPlan>>(mut plans.items.slice_mut(0u64, n), 1u64, |i: u64, mut part: [Option<art.RayPlan>]| {
             part[0u64] = planned_shape(all[i], sources.view_of(), stream, out)
         })
     }
     let i = 0u64
     for plan in move plans {
         if move plan is .Some(value) {
-            out.models.push(RayCookedModel {
+            out.models.push(art.RayCookedModel {
                 slot: all[i].slot, imported: all[i].imported, pieces: std.mem.take(mut all[i].pieces), plan: move value
             })
         }
@@ -214,10 +189,10 @@ priv struct RayVersion {
 }
 
 priv fn RayLarge.rows(m: RayLarge, n: u64) -> u64 {
-    if n > RAY_MODEL_TRIANGLES { 1u64 << 40u64 } else { m.trees * (n + ((n + 3u64) / 4u64) * 3u64) }
+    if n > art.RAY_MODEL_TRIANGLES { 1u64 << 40u64 } else { m.trees * (n + ((n + 3u64) / 4u64) * 3u64) }
 }
 
-priv fn reduced_run(indices: [u32], stream: VisualStream, error: f32) -> Option<(Vec<u32>, f32)> {
+priv fn reduced_run(indices: [u32], stream: art.VisualStream, error: f32) -> Option<(Vec<u32>, f32)> {
     let original = Vec.new<u32>()
     let local = Vec.with_capacity<u32>(indices.len())
     let points = Vec.new<f32>()
@@ -233,17 +208,17 @@ priv fn reduced_run(indices: [u32], stream: VisualStream, error: f32) -> Option<
             for value in stream.vertices[index.to_u64()].pos { points.push(value) }
         }
     }
-    let spec = MeshoptSimplifySpec {
+    let spec = art.MeshoptSimplifySpec {
         target_index_count: 0u32, target_error: error, vertex_stride: 12u32, vertex_count: original.len().to_u32(), attribute_count: 0u32
-        options: MESHOPT_OPT_LOCK_BORDER | MESHOPT_OPT_ERROR_ABSOLUTE | MESHOPT_OPT_PERMISSIVE
+        options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE | art.MESHOPT_OPT_PERMISSIVE
     }
-    let (run, info) = MeshoptSeam.simplify_with_attributes(PureQemMeshopt {}, local.view_of(), points.view_of(), [], [], [], spec)
+    let (run, info) = art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt {}, local.view_of(), points.view_of(), [], [], [], spec)
     if run.is_empty() || run.len() >= indices.len() || !std.f32.is_finite(info.result_error) { return .None }
     for i in 0u64..run.len() { run[i] = original[run[i].to_u64()] }
     .Some((move run, info.result_error))
 }
 
-priv fn RayLarge.within(m: RayLarge, model: RaySource, stream: VisualStream, bound: f32) -> RayVersion {
+priv fn RayLarge.within(m: RayLarge, model: art.RaySource, stream: art.VisualStream, bound: f32) -> RayVersion {
     if m.triangles < 256u64 { return RayVersion { triangles: m.triangles } }
     let max_error = pe_math.f32_min(bound, m.limit) / m.scale
     let out = RayVersion { runs: [Vec.new<u32>() for _ in 0u64..model.pieces.len()] }
@@ -267,7 +242,7 @@ priv fn RayLarge.within(m: RayLarge, model: RaySource, stream: VisualStream, bou
 // During the search the selected bound is always the larger one. Reuse
 // clipped runs in place and ignore the corresponding trial slots.
 priv fn ray_versions(
-    models: [RayLarge], sources: [RaySource], stream: VisualStream, bound: f32,
+    models: [RayLarge], sources: [art.RaySource], stream: art.VisualStream, bound: f32,
     held: [RayVersion], mut trial: [RayVersion]
 ) -> u64 {
     let n = models.len()
@@ -285,7 +260,7 @@ priv fn ray_versions(
     total
 }
 
-priv fn drawn_closed(model: RaySource, piece: u64, stream: VisualStream) -> bool {
+priv fn drawn_closed(model: art.RaySource, piece: u64, stream: art.VisualStream) -> bool {
     let .Some(run) = model.run(piece, stream, .None) else { return false }
     let triangles = Vec.with_capacity<[pe_math.Vec3; 3]>(run.triangles())
     for k in 0u64..run.triangles() {
@@ -296,10 +271,10 @@ priv fn drawn_closed(model: RaySource, piece: u64, stream: VisualStream) -> bool
             pe_math.Vec3.from_array(stream.vertices[c[2u64]].pos)
         ])
     }
-    ray_closed(triangles.view_of())
+    art.ray_closed(triangles.view_of())
 }
 
-priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: [RayChoice], budget: u64) -> Vec<RayCoarse> {
+priv fn fit_ray_models(sources: [art.RaySource], mut stream: art.VisualStream, choices: [RayChoice], budget: u64) -> Vec<art.RayCoarse> {
     let placements = 0u64
     let by_slot = [RayLarge { slot } for slot in 0u64..sources.len()]
     for f in choices {
@@ -309,11 +284,11 @@ priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: 
         by_slot[slot].scale = pe_math.f32_max(by_slot[slot].scale, f.scale)
     }
     let models = Vec.new<RayLarge>()
-    let spare = budget - std.num.min(budget, placements * RAY_INSTANCE_ROWS)
+    let spare = budget - std.num.min(budget, placements * art.RAY_INSTANCE_ROWS)
     let rows = 0u64
     for m in move by_slot {
         if m.scale <= 0.0f32 || !std.f32.is_finite(m.scale) { continue }
-        let bounds = RayBox.empty()
+        let bounds = art.RayBox.empty()
         for p in sources[m.slot].pieces {
             if p.rigid() { m.triangles += p.count.to_u64() / 3u64 }
             bounds = bounds.with(pe_math.Vec3.from_array(p.min)).with(pe_math.Vec3.from_array(p.max))
@@ -374,7 +349,7 @@ priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: 
             versions[k] = move finer
         }
     }
-    let result = Vec.new<RayCoarse>()
+    let result = Vec.new<art.RayCoarse>()
     for k in 0u64..models.len() {
         if versions[k].runs.is_empty() { continue }
         let slot = models[k].slot
@@ -386,7 +361,7 @@ priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: 
             pieces.push([stream.traced.len().to_u32(), ids.len().to_u32(), if solid { 1u32 } else { 0u32 }])
             for id in ids { stream.traced.push(id) }
         }
-        result.push(RayCoarse { slot: slot.to_u32(), error: versions[k].error, pieces: move pieces })
+        result.push(art.RayCoarse { slot: slot.to_u32(), error: versions[k].error, pieces: move pieces })
     }
     result
 }
@@ -413,10 +388,10 @@ test "ray cook writes one deterministic tree for repeated opaque placements and 
     let cooked = cook_scene(p, sources) catch { _ => { assert false; return } }
     assert cooked.faults.is_empty()
     let .Some(bytes) = cooked.files.get_view("scenery.json") else { assert false; return }
-    let c = Catalogue.read(bytes.view_of()) catch { _ => { assert false; return } }
+    let c = art.Catalogue.read(bytes.view_of()) catch { _ => { assert false; return } }
     assert c.slots.len() == 5u64 && c.slots[1u64] == c.slots[4u64] && c.slots[0u64] != c.slots[1u64]
     assert c.traced.models.len() == 1u64
-    let tree: view RayCookedModel = c.traced.models[0u64]
+    let tree: view art.RayCookedModel = c.traced.models[0u64]
     assert tree.slot == c.slots[1u64] && !tree.imported
     assert tree.plan.order.len() == 12u64
     assert !tree.plan.shape.is_empty()

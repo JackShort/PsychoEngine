@@ -1,6 +1,6 @@
 /// Static parts, their unwrapped meshes and their placement in the light atlas.
 /// The baker and the game cook must agree on every vertex, chart and slot.
-namespace art
+namespace art_cook
 
 pub struct LightRequest {
     pub texels_per_meter: f32
@@ -36,128 +36,6 @@ pub const ROOM_FREE_TRIS: u64 = 3000u64
 pub const ROOM_SCALES: f32 = 4.0f32
 pub const CLUSTERED_REASON: str = "its model is drawn as clusters, which only live light reaches. Set clustered to false to bake it"
 pub const PASSES_REASON: str = "it is glass, leaves or another surface that light passes"
-// ============================================================================
-// Entity Motion, Visual Placement & Surface Eligibility (`room.rs`)
-// ============================================================================
-
-/// Returns true if `e` or any ancestor has a `Driver` or non-`Static` `Body` (`room.rs::moves` 1:1).
-@deterministic
-pub fn entity_moves(p: world.Project, e: world.Entity) -> bool {
-    let cur = e
-    let max_steps = p.scene.entities.len() + 1u64
-    let step: u64 = 0u64
-    while step < max_steps {
-        step += 1u64
-        if cur.driver is .Some(_) { return true }
-        if cur.body is .Some(b) {
-            if b.kind != .Static { return true }
-        }
-        match cur.parent {
-            .Some(pid) => match p.find_entity(pid) {
-                .Some(pi) => { cur = p.scene.entities[pi] }
-                .None => return false
-            }
-            .None => return false
-        }
-    }
-    false
-}
-
-@deterministic
-priv fn project_is_streamed(p: world.Project) -> bool {
-    if p.game.play is .Some(play) {
-        if play.levels is .Some(plan) { return plan.streamed }
-    }
-    false
-}
-
-@deterministic
-pub fn visual_local_matrix(parent: pe_math.Mat4, v: world.VisualSpec) -> pe_math.Mat4 {
-    let t = pe_math.Vec3.from_array(v.translation)
-    let r = pe_math.Quat.from_xyzw(v.rotation[0u64], v.rotation[1u64], v.rotation[2u64], v.rotation[3u64]).normalize()
-    let s = pe_math.Vec3.from_array(v.scale)
-    parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(s, r, t))
-}
-
-pub struct PlacedPart {
-    pub entity: str
-    pub entity_index: u64
-    pub part: u32
-    pub visual: world.VisualSpec
-    pub local: pe_math.Mat4
-    /// `Ok(local)` if eligible for baked light, or `Err(reason)` explaining why left out.
-    pub eligible: Result<pe_math.Mat4, str>
-    /// True if the part belongs to a static entity (so it participates in raytracing even if transparent/glass).
-    pub is_static: bool
-}
-
-priv fn walk_placed(
-    mut out: Vec<PlacedPart>,
-    entity: str,
-    entity_index: u64,
-    v: world.VisualSpec,
-    parent: pe_math.Mat4,
-    still_res: Result<(), str>,
-    is_static: bool,
-    inherited_form: Option<world.PieceForm>,
-    mut count: u32,
-) {
-    let form: Option<world.PieceForm> = match v.form { .Some(f) => .Some(f), .None => inherited_form }
-    let cur_still: Result<(), str> = match still_res {
-        .Err(why) => .Err(why.clone())
-        .Ok(()) => {
-            if form == .Some(.Broken) { .Err("it is a piece of what can break") }
-            else if v.viewmodel { .Err("it is held") }
-            else if v.opacity < 1.0f32 { .Err("it is transparent") }
-            else if v.shadow_only { .Err("only its shadow shows") }
-            else if v.render_target is .Some(_) { .Err("it shows a live picture") }
-            else if v.clip is .Some(_) { .Err("it plays a clip") }
-            else { .Ok(()) }
-        }
-    }
-    let local = visual_local_matrix(parent, v)
-    if v.kind != "group" {
-        let elig: Result<pe_math.Mat4, str> = match cur_still {
-            .Ok(()) => .Ok(local)
-            .Err(w) => .Err(w.clone())
-        }
-        out.push(PlacedPart {
-            entity: entity.clone()
-            entity_index
-            part: count
-            visual: v.clone_visual()
-            local
-            eligible: move elig
-            is_static
-        })
-        count += 1u32
-    }
-    for i in 0u64..v.parts.len() {
-        walk_placed(mut out, entity, entity_index, v.parts[i], local, cur_still, is_static, form, mut count)
-    }
-}
-
-/// Collects every visual part of the scene in catalog slot order (`room.rs::placed` 1:1).
-pub fn collect_placed_parts(p: world.Project) -> Vec<PlacedPart> {
-    let out = Vec.new<PlacedPart>()
-    let streamed = project_is_streamed(p)
-    for ei in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[ei]
-        let .Some(v) = e.visual else { continue }
-        let moves = entity_moves(p, e)
-        let still: Result<(), str> = if moves {
-            .Err("it can move")
-        } else if streamed {
-            .Err("the world is streamed in cells")
-        } else {
-            .Ok(())
-        }
-        let anchor = world.entity_world_matrix(p, e)
-        let cnt: u32 = 0u32
-        walk_placed(mut out, e.id, ei, v, anchor, still, !moves, .None, mut cnt)
-    }
-    out
-}
 
 pub struct ResolvedMatInfo {
     pub blend: world.MaterialBlend
@@ -211,7 +89,7 @@ pub fn covered_surface(lib: world.MaterialLibrary, v: world.VisualSpec) -> Resul
     if solid && ok_fam { .Ok(()) } else { .Err(PASSES_REASON) }
 }
 
-priv fn piece_takes_light(p: Piece) -> bool {
+priv fn piece_takes_light(p: art.Piece) -> bool {
     let m = p.material
     let fam: world.ShadingFamily = match m.shading { .Some(s) => s.family, .None => .Standard }
     !m.blend && m.cutoff == 0.0f32 && m.color[3u64] >= 1.0f32 && m.wind is .None
@@ -258,8 +136,8 @@ priv fn room_exp2_f64(x: f64) -> f64 {
 // ============================================================================
 
 pub struct LitMesh {
-    pub model: Model
-    pub vertices: Vec<ModelVertex>
+    pub model: art.Model
+    pub vertices: Vec<art.ModelVertex>
     pub indices: Vec<u32>
     /// Quantized UV2 per vertex (`q_x | (q_y << 16)` in 1/16 texel units, or `LIGHT_NOWHERE`).
     pub coordinates: Vec<u32>
@@ -356,9 +234,9 @@ priv fn lie_chart(mut chart: unwrap.Chart) {
 
 /// Unwraps a model (or single-piece primitive) into lightmap UV2 charts (`room.rs::lit` 1:1).
 pub fn build_lit_mesh(
-    model: Model,
-    base_stream: VisualStream,
-    detail_stream: VisualStream,
+    model: art.Model,
+    base_stream: art.VisualStream,
+    detail_stream: art.VisualStream,
     steps: [i32; 3],
     ask: LightRequest,
 ) -> Result<LitMesh, str> {
@@ -454,7 +332,7 @@ pub fn build_lit_mesh(
     let (owner, kinds) = room_groups(points.clone(), triangles.clone(), piece_of.view_of())
     let shape = unwrap.Shape.new(move points, move triangles, move owner, move kinds)
 
-    let max_coord_side = (LIGHT_NOWHERE >> 16u32) / LIGHT_STEPS
+    let max_coord_side = (art.LIGHT_NOWHERE >> 16u32) / art.LIGHT_STEPS
     let side_a = if ask.edge < max_coord_side { ask.edge } else { max_coord_side }
     let side = if side_a < 4095u32 { side_a } else { 4095u32 }
 
@@ -512,7 +390,7 @@ pub fn build_lit_mesh(
     }
 
     let tri_count = corners.len()
-    let at_uv = Vec.filled<[u32; 3]>(tri_count, [LIGHT_NOWHERE, LIGHT_NOWHERE, LIGHT_NOWHERE])
+    let at_uv = Vec.filled<[u32; 3]>(tri_count, [art.LIGHT_NOWHERE, art.LIGHT_NOWHERE, art.LIGHT_NOWHERE])
     for ci in 0u64..charts.len() {
         let ch = charts[ci]
         let end = ends[ci]
@@ -527,15 +405,15 @@ pub fn build_lit_mesh(
             let uv = ch.uv[ti]
             let q: [u32; 3] = [0u32; 3]
             for k in 0u64..3u64 {
-                let qx = std.f64.round((fx + uv[k].x * sx) * LIGHT_STEPS.to_f64()).to_u32()
-                let qy = std.f64.round((fy + uv[k].y * sy) * LIGHT_STEPS.to_f64()).to_u32()
+                let qx = std.f64.round((fx + uv[k].x * sx) * art.LIGHT_STEPS.to_f64()).to_u32()
+                let qy = std.f64.round((fy + uv[k].y * sy) * art.LIGHT_STEPS.to_f64()).to_u32()
                 q[k] = qx | (qy << 16u32)
             }
             at_uv[t_idx] = q
         }
     }
 
-    let out_verts = Vec.new<ModelVertex>()
+    let out_verts = Vec.new<art.ModelVertex>()
     let out_inds = Vec.new<u32>()
     let coordinates = Vec.new<u32>()
     let piece_ranges = Vec.with_capacity<[u32; 2]>(model.pieces.len())
@@ -556,7 +434,7 @@ pub fn build_lit_mesh(
                 && corners[next_tri][0u64] == t0
                 && corners[next_tri][1u64] == t1
                 && corners[next_tri][2u64] == t2
-            let uvs = if found { at_uv[next_tri] } else { [LIGHT_NOWHERE, LIGHT_NOWHERE, LIGHT_NOWHERE] }
+            let uvs = if found { at_uv[next_tri] } else { [art.LIGHT_NOWHERE, art.LIGHT_NOWHERE, art.LIGHT_NOWHERE] }
             if found { next_tri += 1u64 }
             let ts: [u32; 3] = [t0, t1, t2]
             for k in 0u64..3u64 {
@@ -596,7 +474,7 @@ pub fn build_lit_mesh(
 
 /// The digest identifies the full wire vertex. A normal, tangent or UV
 /// change alone can change the light returned from a textured surface.
-fn light_mesh_digest(coords: [u32], verts: [ModelVertex], indices: [u32], positions_only: bool) -> str {
+fn light_mesh_digest(coords: [u32], verts: [art.ModelVertex], indices: [u32], positions_only: bool) -> str {
     let h = pe_codec.Blake3Hasher.new()
     for c in coords { h.update_u32_le(c) }
     let bytes = Vec.with_capacity<u8>(44u64*256u64)
@@ -604,7 +482,7 @@ fn light_mesh_digest(coords: [u32], verts: [ModelVertex], indices: [u32], positi
         if positions_only {
             for p in v.pos { h.update_f32_le(p) }
         } else {
-            push_model_vertex_le(mut bytes,v)
+            art.push_model_vertex_le(mut bytes,v)
             if bytes.len() >= 44u64*256u64 {
                 h.update(bytes.view_of())
                 bytes.clear()
@@ -637,7 +515,7 @@ pub fn arrange_atlas(
     meshes: [LitMesh],
     slots: u64,
     ask: LightRequest,
-) -> Result<(BakedLight, Vec<LitBlock>), str> {
+) -> Result<(art.BakedLight, Vec<LitBlock>), str> {
     let n = parts.len()
     let sizes = Vec.with_capacity<[u32; 2]>(n)
     let area: u64 = 0u64
@@ -706,14 +584,14 @@ pub fn arrange_atlas(
         left = move rem
         atlas_size = [ask.edge, ask.edge]
         pages += 1u32
-        if pages > LIGHT_MAX_PAGES {
-            let share = std.f64.sqrt(LIGHT_MAX_PAGES.to_f64() * ask.edge.to_f64() * ask.edge.to_f64() * 0.8 / area.to_f64())
+        if pages > art.LIGHT_MAX_PAGES {
+            let share = std.f64.sqrt(art.LIGHT_MAX_PAGES.to_f64() * ask.edge.to_f64() * ask.edge.to_f64() * 0.8 / area.to_f64())
             let fit_tpm = ask.texels_per_meter.to_f64() * share
-            return .Err("baked light at ${ask.texels_per_meter} texels a metre needs more than ${LIGHT_MAX_PAGES} pages of ${ask.edge}. About ${fit_tpm} texels a metre would fit")
+            return .Err("baked light at ${ask.texels_per_meter} texels a metre needs more than ${art.LIGHT_MAX_PAGES} pages of ${ask.edge}. About ${fit_tpm} texels a metre would fit")
         }
     }
 
-    let out = BakedLight {
+    let out = art.BakedLight {
         page: 0u32, size: atlas_size, pages, layers: 0u32, places: [], first: 0u32, count: 0u32,
         sun: [0.0f32;4], air: .None, mirror: .None
     }
@@ -723,7 +601,7 @@ pub fn arrange_atlas(
     for i in 0u64..n {
         let p = parts[i]
         let m = meshes[p.mesh_idx]
-        let place = light_place(corner_page[i], corner_at[i])
+        let place = art.light_place(corner_page[i], corner_at[i])
         out.places[p.slot.to_u64()] = place
         blocks.push(LitBlock {
             entity: p.entity.clone()
@@ -739,8 +617,8 @@ pub fn arrange_atlas(
     .Ok((move out, move blocks))
 }
 
-priv fn lit_material(f: Finish) -> Finish {
-    Finish {
+priv fn lit_material(f: art.Finish) -> art.Finish {
+    art.Finish {
         color: f.color
         roughness: f.roughness
         metallic: f.metallic
@@ -770,8 +648,8 @@ priv fn lit_material(f: Finish) -> Finish {
 
 /// Re-number the measured pieces after splitting their vertices at chart seams.
 /// Only transforms at rest and the paint survive on static geometry.
-priv fn lit_description(source: Model, vertices: [ModelVertex], indices: [u32], ranges: [[u32;2]]) -> Model {
-    let out = Model.none()
+priv fn lit_description(source: art.Model, vertices: [art.ModelVertex], indices: [u32], ranges: [[u32;2]]) -> art.Model {
+    let out = art.Model.none()
     out.source = source.source.clone()
     out.correction = source.correction
     for n in source.rig.nodes {
@@ -789,7 +667,7 @@ priv fn lit_description(source: Model, vertices: [ModelVertex], indices: [u32], 
                 hi[axis] = pe_math.f32_max(hi[axis],p[axis])
             }
         }
-        out.pieces.push(Piece {
+        out.pieces.push(art.Piece {
             first: range[0], count: range[1], min: lo, max: hi, node: old.node
             material: lit_material(old.material), material_name: old.material_name.clone()
         })
@@ -797,7 +675,7 @@ priv fn lit_description(source: Model, vertices: [ModelVertex], indices: [u32], 
     out
 }
 
-pub fn light_primitive(v: world.VisualSpec) -> Result<(Model, VisualStream), str> {
+pub fn light_primitive(v: world.VisualSpec) -> Result<(art.Model, art.VisualStream), str> {
     let made = scene_shape(v) catch { _ => return .Err("no shape could be built from it") }
     .Ok((move made.model,move made.stream))
 }
@@ -810,8 +688,8 @@ pub struct LightLayout {
 }
 
 pub fn LightLayout.offer(
-    mut book: LightLayout, pi: u64, pl: PlacedPart, lib: world.MaterialLibrary, ask: LightRequest,
-    clustered: bool, model: Model, base: VisualStream, finer: VisualStream,
+    mut book: LightLayout, pi: u64, pl: art.PlacedPart, lib: world.MaterialLibrary, ask: LightRequest,
+    clustered: bool, model: art.Model, base: art.VisualStream, finer: art.VisualStream,
 ) {
     let v = pl.visual
     if !v.visible { return }
@@ -831,14 +709,14 @@ pub fn LightLayout.offer(
         return
     }
     let steps = room_scale_steps(local,v,model.correction)
-    let key = "lit/${scene_mesh_key(v)}/${steps[0]},${steps[1]},${steps[2]}"
+    let key = "lit/${art.scene_mesh_key(v)}/${steps[0]},${steps[1]},${steps[2]}"
     let result: Result<u64,str> = match book.keys.get_view(key) {
         .Some(.Ok(i)) => Result<u64,str>.Ok(i)
         .Some(.Err(w)) => .Err(w.clone())
         .None => {
             let made: Result<LitMesh,str> = match v.asset {
                 .None => match light_primitive(v) {
-                    .Ok((m,s)) => build_lit_mesh(m,s,VisualStream.new(),steps,ask)
+                    .Ok((m,s)) => build_lit_mesh(m,s,art.VisualStream.new(),steps,ask)
                     .Err(w) => .Err(move w)
                 }
                 .Some(_) => if model.pieces.is_empty() { .Err("its model has no mesh bytes") }
