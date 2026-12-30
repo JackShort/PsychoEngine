@@ -1803,6 +1803,97 @@ priv fn cinema_sum_pixels(mut sum: Vec<[f32; 4]>, linear: [[f32; 4]], weight: f3
     }
 }
 
+/// Parses authored MRG `haltonSubframes` sample descriptors from a `cinema.gpu_render` frame item.
+fn cinema_parse_halton_subframes(fitem: std.json.Value, frame_num: u32) -> Vec<pe_cinema.MrgSubframeSample> {
+    let raw_list = cj_val_list(fitem, "haltonSubframes")
+    if raw_list.is_empty() { return Vec.new<pe_cinema.MrgSubframeSample>() }
+    let out = Vec.with_capacity<pe_cinema.MrgSubframeSample>(raw_list.len())
+    let def_w = 1.0 / raw_list.len().to_f64()
+    for si in 0u64..raw_list.len() {
+        let hs = raw_list[si]
+        out.push(pe_cinema.MrgSubframeSample {
+            frame: frame_num
+            temporal_index: cj_u32(hs, "temporalIndex", si.to_u32())
+            spatial_index: cj_u32(hs, "spatialIndex", 0u32)
+            sample_index: cj_u32(hs, "sampleIndex", si.to_u32())
+            subframe_time: cj_f64(hs, "subframeTime", frame_num.to_f64())
+            jitter_x: cj_f64(hs, "jitterX", 0.0)
+            jitter_y: cj_f64(hs, "jitterY", 0.0)
+            weight: cj_f64(hs, "weight", def_w)
+            pupil_u: cj_f64(hs, "pupilU", 0.0)
+            pupil_v: cj_f64(hs, "pupilV", 0.0)
+        })
+    }
+    out
+}
+
+/// Builds the canonical `MrgSubframeSample` metadata for GPU subframe `si`, preferring explicit
+/// `haltonSubframes` entries from the MRG batch request and falling back to deterministic
+/// `Halton(2,3)` jitter + sample weight when no MRG table was supplied.
+fn cinema_build_subframe_sample(
+    frame_num: u32,
+    si: u64,
+    sample_count: u64,
+    s_tick: u32,
+    s_weight: f64,
+    sitem_opt: Option<std.json.Value>,
+    halton_list: [pe_cinema.MrgSubframeSample],
+    seed: u32,
+) -> pe_cinema.MrgSubframeSample {
+    if si < halton_list.len() {
+        let sf = halton_list[si]
+        if sf.weight <= 0.0 && s_weight > 0.0 {
+            sf.weight = s_weight
+        }
+        return sf
+    }
+    let jxy = pe_cinema.mrg_halton_jitter_2_3(si.to_u32(), seed)
+    let jx = jxy[0u64]
+    let jy = jxy[1u64]
+    let pu = 0.0
+    let pv = 0.0
+    let sub_time = if s_tick > 0u32 { s_tick.to_f64() / 60.0 } else { frame_num.to_f64() }
+    let t_idx = si.to_u32()
+    let s_idx = 0u32
+    if sitem_opt is .Some(sitem) {
+        t_idx = cj_u32(sitem, "temporalIndex", t_idx)
+        s_idx = cj_u32(sitem, "spatialIndex", s_idx)
+        sub_time = cj_f64(sitem, "subframeTime", sub_time)
+        if sitem.get_view("jitter") is .Some(.List { items }) && items.len() >= 2u64 {
+            jx = items[0u64].as_f64() ?? jx
+            jy = items[1u64].as_f64() ?? jy
+        } else if sitem.get_view("camera") is .Some(sc) {
+            if sc.get_view("filmShift") is .Some(.List { items }) && items.len() >= 2u64 {
+                jx = items[0u64].as_f64() ?? jx
+                jy = items[1u64].as_f64() ?? jy
+            }
+        }
+        if sitem.get_view("pupil") is .Some(.List { items }) && items.len() >= 2u64 {
+            pu = items[0u64].as_f64() ?? pu
+            pv = items[1u64].as_f64() ?? pv
+        }
+    }
+    let eff_w = if s_weight > 0.0 {
+        s_weight
+    } else if sample_count > 0u64 {
+        1.0 / sample_count.to_f64()
+    } else {
+        1.0
+    }
+    pe_cinema.MrgSubframeSample {
+        frame: frame_num
+        temporal_index: t_idx
+        spatial_index: s_idx
+        sample_index: si.to_u32()
+        subframe_time: sub_time
+        jitter_x: jx
+        jitter_y: jy
+        weight: eff_w
+        pupil_u: pu
+        pupil_v: pv
+    }
+}
+
 // Report the actual samples and omitted features from each shutter view. The
 // worker also returns these for denoised and early-terminated traces.
 priv fn cinema_trace_status(mut traces: Vec<std.json.Value>, reply: std.json.Value) -> Result<(), engine.EngineFault> {
@@ -2131,7 +2222,11 @@ priv fn render_cinema_batch_native(
             .Some(sv) => pe_cinema.jclone(sv)
             .None => pe_cinema.jobj_empty()
         }
-        let frame_work = FilmFrame { number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key }
+        let frame_burn_in = engine.j_opt_str(fitem, "burnIn") ?? ""
+        let frame_work = FilmFrame {
+            number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key,
+            burn_in: move frame_burn_in,
+        }
         let layer = iface_mode == "both" || iface_mode == "separate"
         if frame_work.resume(root, resume, format, layer, passes.view_of()) is .Some(saved) {
             writer.cached(mut job, mut transient_blobs, saved)?
@@ -2239,12 +2334,16 @@ priv fn render_cinema_batch_native(
                     light_sums.push([])
                 }
             }
+            let halton_list = cinema_parse_halton_subframes(fitem, frame_num)
             let weight_sum: f32 = 0.0f32
             let sample_count = if !beauty_samples.is_empty() { beauty_samples.len() } else { views.len() }
+            let gpu_subframes = Vec.with_capacity<Vec<[f32; 4]>>(sample_count)
+            let gpu_subframe_samples = Vec.with_capacity<pe_cinema.MrgSubframeSample>(sample_count)
             for si in 0u64..sample_count {
                 let s_tick = frame_tick
                 let s_weight = 1.0f32 / sample_count.to_f32()
                 let s_cam = pe_cinema.jclone(dom_view)
+                let sitem_opt: Option<std.json.Value> = .None
                 if !beauty_samples.is_empty() {
                     let sitem = beauty_samples[si]
                     s_tick = cj_u32(sitem, "tick", frame_tick)
@@ -2252,11 +2351,17 @@ priv fn render_cinema_batch_native(
                     if sitem.get_view("camera") is .Some(sc) && sc.is_object() {
                         s_cam = pe_cinema.jclone(sc)
                     }
+                    sitem_opt = .Some(pe_cinema.jclone(sitem))
                 } else {
                     s_cam = pe_cinema.jclone(views[si])
                     s_tick = cj_u32(s_cam, "tick", frame_tick)
                     s_weight = cj_f64(s_cam, "weight", s_weight.to_f64()).to_f32()
                 }
+                let sf_sample = cinema_build_subframe_sample(
+                    frame_num, si, sample_count, s_tick, s_weight.to_f64(),
+                    sitem_opt, halton_list.view_of(), seed,
+                )
+                let eff_weight = if sf_sample.weight > 0.0 { sf_sample.weight.to_f32() } else { s_weight }
                 cinema_stage_frame_overrides(
                     stage_dir, base_scene_id, base_game_json, base_rain, base_wind,
                     has_recording_inputs, s_cam, mut base_scenes, mut staged_dirty, mut staged_scene_id,
@@ -2276,14 +2381,16 @@ priv fn render_cinema_batch_native(
                 if engine.j_opt_str(reply, "backend") is .Some(bn) && !bn.is_empty() { gpu_backend_name = bn }
                 if engine.j_opt_str(reply, "adapter") is .Some(an) && !an.is_empty() { gpu_adapter_name = an }
                 let slin = cinema_read_pwe_pass_rgba32f(frame_dir, "color", width, height, dom_far)?
-                cinema_sum_pixels(mut accum, slin.view_of(), s_weight)
-                weight_sum += s_weight
+                cinema_sum_pixels(mut accum, slin.view_of(), eff_weight)
+                gpu_subframes.push(move slin)
+                gpu_subframe_samples.push(sf_sample)
+                weight_sum += eff_weight
                 // Light passes come from the same paths, at every shutter
                 // moment, with the exact same weights as the beauty frame.
                 for pi in 0u64..passes.len() {
                     if !cinema_integrated(passes[pi]) { continue }
                     let plin = cinema_read_pwe_pass_rgba32f(frame_dir, passes[pi], width, height, dom_far)?
-                    cinema_sum_pixels(mut light_sums[pi], plin.view_of(), s_weight)
+                    cinema_sum_pixels(mut light_sums[pi], plin.view_of(), eff_weight)
                 }
             }
             if weight_sum > 0.0f32 && std.f32.abs(weight_sum - 1.0f32) > 1e-4f32 {
@@ -2342,8 +2449,13 @@ priv fn render_cinema_batch_native(
             } else { .None }
             let overlay: Option<Vec<u8>> = if iface_mode == "composite" || iface_mode == "both" { move il_rgba_opt } else { .None }
             let plane = FilmPlane {
-                name: "beauty", pixels: move accum, report: move beauty_rep_json
-                interface_png: move interface_png, overlay: move overlay
+                name: "beauty"
+                pixels: if gpu_subframes.is_empty() { move accum } else { Vec.new<[f32; 4]>() }
+                report: move beauty_rep_json
+                interface_png: move interface_png
+                overlay: move overlay
+                subframes: move gpu_subframes
+                subframe_samples: move gpu_subframe_samples
             }
             writer.submit(mut job, mut transient_blobs, move plane, true)?
         }
@@ -2847,7 +2959,11 @@ priv fn render_cinema_batch_browser(
             .Some(sv) => pe_cinema.jclone(sv)
             .None => pe_cinema.jobj_empty()
         }
-        let frame_work = FilmFrame { number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key }
+        let frame_burn_in = engine.j_opt_str(fitem, "burnIn") ?? ""
+        let frame_work = FilmFrame {
+            number: frame_num, sample: move frame_sample, checkpoint: move receipt, key: move frame_key,
+            burn_in: move frame_burn_in,
+        }
         let layer = iface_mode == "both" || iface_mode == "separate"
         if frame_work.resume(root, resume, format, layer, passes.view_of()) is .Some(saved) {
             browser.left -= std.num.min(browser.left, frame_bytes)
@@ -3442,7 +3558,7 @@ pub fn execute_plugin_with_network_host(
     op: str,
     payload: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let out = if op == "network.listen" {
         execute_plugin_job_loop_with(mut svc, bundle, op, payload, "", source_plugin_replay, new_random_hex()?)?
     } else { execute_plugin_author_loop(mut svc, bundle, op, payload)? }
@@ -3474,7 +3590,7 @@ needs { std.sys.Random, std.sys.Threads, ModelProgress, AuthorCache, engine.Erra
                 }
             }
         }
-        return net.after_network_command(op, payload, out, doc_opt, svc)
+        return net.after_network_command_quic(op, payload, out, doc_opt, svc)
     }
     .Ok(out)
 }

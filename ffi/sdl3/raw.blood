@@ -328,6 +328,14 @@ pub shareable extern service Sdl3Raw {
     fn audio_stats(handle: u64, mut out: PeSdlAudioStats) -> i32 = "pe_sdl_audio_stats"
     fn audio_close(handle: u64) = "pe_sdl_audio_close"
 
+    /// Opens the default recording device as a lock-free 48 kHz mono `f32` capture ring.
+    /// Calls `pe_sdl_mic_open` -> `pe_sdl3_mic_open`; returns `0` gracefully if headless or no mic device.
+    fn mic_open(sample_rate: u32, ring_samples: u32) -> u64 = "pe_sdl_mic_open"
+    /// Drains up to `out.len()` captured mono `f32` samples without blocking (`pe_sdl3_mic_read_samples`).
+    fn mic_read_samples(handle: u64, mut out: [f32]) -> u64 = "pe_sdl_mic_read_samples"
+    /// Closes a recording stream and releases its lock-free ring buffer (`pe_sdl3_mic_close`).
+    fn mic_close(handle: u64) = "pe_sdl_mic_close"
+
     fn win_attach_console() = "pe_sdl_win_attach_console"
     fn win_station_visible() -> u32 = "pe_sdl_win_station_visible"
     fn win_black_backdrop(hwnd: u64) = "pe_sdl_win_black_backdrop"
@@ -359,4 +367,60 @@ pub fn sdl3_abi_header() -> str {
         abi.C.c_decl(s9),
         abi.C.c_decl(s10),
     ])
+}
+
+/// Safe lock-free 48 kHz mono `f32` desktop microphone capture handle backed by SDL3 recording.
+@derive(Copy, Eq, Show)
+pub struct AudioMic {
+    pub handle: u64
+    pub sample_rate: u32
+}
+
+/// Opens the default microphone recording stream at `sample_rate` Hz (0 -> 48000 Hz) with a lock-free
+/// ring of `ring_samples` mono `f32` samples (0 -> 16384). Returns `.None` cleanly in headless CI
+/// or when no recording device is present.
+pub fn AudioMic.open(sample_rate: u32, ring_samples: u32) -> Option<AudioMic> needs { Sdl3Raw } {
+    let hz = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+    let h = Sdl3Raw.mic_open(hz, ring_samples)
+    if h == 0u64 { .None } else { .Some(AudioMic { handle: h, sample_rate: hz }) }
+}
+
+/// Convenience helper opening 48 kHz mono `f32` capture suitable for 960-sample (20 ms) Opus VOIP frames.
+pub fn AudioMic.open_48k() -> Option<AudioMic> needs { Sdl3Raw } {
+    AudioMic.open(48000u32, 16384u32)
+}
+
+/// Non-blocking lock-free drain of captured mono `f32` samples into `out`.
+pub fn AudioMic.read_samples(m: AudioMic, mut out: [f32]) -> u64 needs { Sdl3Raw } {
+    Sdl3Raw.mic_read_samples(m.handle, mut out)
+}
+
+/// Stops capture and frees the microphone recording ring buffer.
+pub fn AudioMic.close(m: AudioMic) needs { Sdl3Raw } {
+    Sdl3Raw.mic_close(m.handle)
+}
+
+test "w12c_7_sdl3_mic_capture_headless_safe_and_live_smoke" {
+    provide { Sdl3Raw } {
+        // Headless bypass: before Sdl3Raw.init, opening a mic MUST return .None without initializing SDL!
+        let buf: [f32; 960] = [0.0f32; 960]
+        assert Sdl3Raw.was_initialized() == 0u32
+        assert AudioMic.open_48k() is .None
+        assert Sdl3Raw.was_initialized() == 0u32
+        assert Sdl3Raw.mic_read_samples(0u64, mut buf) == 0u64
+        Sdl3Raw.mic_close(0u64)
+
+        // After initializing SDL audio, open_48k either opens a real recording stream or returns .None
+        // cleanly on headless hosts / denied mic permission without ever crashing.
+        if Sdl3Raw.init(INIT_AUDIO) == 0i32 {
+            defer { Sdl3Raw.quit() }
+            if AudioMic.open_48k() is .Some(mic) {
+                defer { mic.close() }
+                assert mic.handle > 0u64 && mic.sample_rate == 48000u32
+                let n = mic.read_samples(mut buf)
+                assert n <= 960u64
+                for i in 0u64..n { assert std.f32.is_finite(buf[i]) }
+            }
+        }
+    }
 }

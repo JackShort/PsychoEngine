@@ -45,6 +45,11 @@ pub struct ControlsState {
     pub seat_axes: SeatAxes = SeatAxes.new()
     /// Held state at the start of this tick for seat-specific edge detection.
     previous_seats: SeatAxes = SeatAxes.new()
+    /// Optional raw held physical keys/buttons (e.g. `"KeyW"`, `"Space"`, `"Mouse0"`, `"Gamepad0"`)
+    /// forwarded to Enhanced Input `inputContexts` without duplicating legacy `play.controls`.
+    priv raw_keys: pe_codec.SortedMap<i64> = pe_codec.SortedMap.new<i64>()
+    /// Per-seat raw held physical keys/buttons for multi-seat Enhanced Input.
+    priv raw_seat_keys: SeatAxes = SeatAxes.new()
 }
 
 pub fn ControlsState.default() -> ControlsState {
@@ -57,6 +62,59 @@ pub fn ControlsState.default() -> ControlsState {
         held: pe_codec.SortedMap.new<i64>()
         before: pe_codec.SortedMap.new<i64>()
     }
+}
+
+/// How far a raw physical key/button is held, from -1 to 1 (`0` if resting).
+pub fn ControlsState.raw_axis(c: ControlsState, code: str) -> f32 {
+    ((c.raw_keys.get_cloned(code) ?? 0i64).to_f64() / 1000.0).to_f32()
+}
+
+/// Whether a raw physical key/button is currently held on seat 0.
+pub fn ControlsState.is_raw_held(c: ControlsState, code: str) -> bool {
+    c.raw_keys.contains(code)
+}
+
+/// Sets or releases a raw physical key/button value (`-1..1`) for seat 0 Enhanced Input.
+pub fn ControlsState.set_raw_key(mut c: ControlsState, code: str, value: f32) {
+    let clamped = if !std.f32.is_finite(value) { 0.0f32 }
+        else if value < -1.0f32 { -1.0f32 }
+        else if value > 1.0f32 { 1.0f32 }
+        else { value }
+    let q = std.f64.round(clamped.to_f64() * 1000.0).to_i64()
+    if q == 0i64 {
+        let _ = c.raw_keys.remove(code)
+    } else {
+        let _ = c.raw_keys.insert(code.clone(), q)
+    }
+}
+
+/// Sets or releases a raw physical key/button value (`-1..1`) for a specific `seat`.
+pub fn ControlsState.set_seat_raw_key(mut c: ControlsState, seat: u32, code: str, value: f32) {
+    if seat == 0u32 && c.raw_seat_keys.is_empty() {
+        c.set_raw_key(code, value)
+        return
+    }
+    let clamped = if !std.f32.is_finite(value) { 0.0f32 }
+        else if value < -1.0f32 { -1.0f32 }
+        else if value > 1.0f32 { 1.0f32 }
+        else { value }
+    let q = std.f64.round(clamped.to_f64() * 1000.0).to_i64()
+    let m = match c.raw_seat_keys.get(seat) {
+        .Some(existing) => existing.clone_map()
+        .None => pe_codec.SortedMap.new<i64>()
+    }
+    if q == 0i64 {
+        let _ = m.remove(code)
+    } else {
+        let _ = m.insert(code.clone(), q)
+    }
+    c.raw_seat_keys.set(seat, move m)
+}
+
+/// Clears all held raw physical keys/buttons across all seats.
+pub fn ControlsState.clear_raw_keys(mut c: ControlsState) {
+    c.raw_keys = pe_codec.SortedMap.new<i64>()
+    c.raw_seat_keys = SeatAxes.new()
 }
 
 /// How far a control is held, from -1 to 1. One that rests, or that nobody knows, is 0.
@@ -160,7 +218,10 @@ fn ControlsState.apply_game(mut c: ControlsState, input_json: str, tick: u32,
 priv fn ControlsState.take_input(mut c: ControlsState, move input: InputRecord) -> Result<Option<str>,str> {
     if input.says_controls {
         c.held = move input.held
+        c.raw_keys = move input.raw_keys
         c.sync()
+    } else if input.has_raw_keys {
+        c.raw_keys = move input.raw_keys
     }
     for i in 0u64..input.timed.len() {
         let .Some(name) = input.timed.key_at(i) else { continue }
@@ -204,6 +265,10 @@ priv fn ControlsState.push_state_extra(c: ControlsState, mut jb: JsonBuf) {
         jb.push_raw(",\"subtick\":")
         push_thousandths(mut jb, c.timed)
     }
+    if !c.raw_keys.is_empty() {
+        jb.push_raw(",\"rawKeys\":")
+        push_thousandths(mut jb, c.raw_keys)
+    }
     if c.xr is .Some(xr) {
         jb.push_raw(",\"xr\":")
         xr.write(mut jb, .None, true)
@@ -215,7 +280,7 @@ priv fn ControlsState.push_state_extra(c: ControlsState, mut jb: JsonBuf) {
 fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
     jb.push_raw("\"controls\":")
     push_thousandths(mut jb, c.held)
-    if !c.seat_axes.is_empty() || c.timed.len() > 0u64 || c.xr is .Some(_) {
+    if !c.seat_axes.is_empty() || c.timed.len() > 0u64 || !c.raw_keys.is_empty() || c.xr is .Some(_) {
         c.push_state_extra(mut jb)
     }
 }
@@ -277,6 +342,28 @@ struct InputRecord {
     compact: bool
     /// Per-seat control records (`seats`)
     seat_axes: SeatAxes
+    /// Optional raw physical key/button states (`rawKeys`) for standalone Enhanced Input.
+    raw_keys: pe_codec.SortedMap<i64> = pe_codec.SortedMap.new<i64>()
+    has_raw_keys: bool = false
+}
+
+priv fn valid_raw_key_code(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 96u64 { return false }
+    let first = b[0u64]
+    let ok_first = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !ok_first { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 || c == 45u8 || c == 46u8 || c == 43u8
+        if !ok { return false }
+    }
+    true
 }
 
 fn read_input(input_json: str) -> Result<InputRecord, str> {
@@ -298,6 +385,8 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
     let input_triggers = Vec.new<(str,str)>()
     let xr_update: Option<Option<XrState>> = .None
     let seat_axes = SeatAxes.new()
+    let raw_keys = pe_codec.SortedMap.new<i64>()
+    let has_raw_keys = false
     let axes = 0u64
     let compact = match v.get_view("v") {
         .Some(version) => version.as_u64() == .Some(NET_INPUT_RECORD_V2.to_u64())
@@ -370,6 +459,26 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
                 if k == "xr" {
                     params_only = false
                     xr_update = .Some(XrState.read(values[i])?)
+                    continue
+                }
+                if k == "rawKeys" && values[i] is .Object { keys: rkeys, values: rvals } {
+                    if rkeys.len() > MAX_AXES { return .Err("at most 48 raw keys in an input record") }
+                    has_raw_keys = true
+                    params_only = false
+                    for j in 0u64..rkeys.len() {
+                        let rk = rkeys[j]
+                        let rx = match rvals[j] {
+                            .Number { value } => std.num.parse_f64(value.text) catch { _ => return .Err("input action must be a number") }
+                            .Bool { value } => if value { 1.0 } else { 0.0 }
+                            _ => return .Err("input action must be a number")
+                        }
+                        if !valid_raw_key_code(rk) || !(rx >= -1.0 && rx <= 1.0) {
+                            return .Err("invalid control or range, expected -1..1")
+                        }
+                        let _ = raw_keys.remove(rk)
+                        let rq = std.f64.round(rx * 1000.0).to_i64()
+                        if rq != 0i64 { let _ = raw_keys.insert(rk.clone(), rq) }
+                    }
                     continue
                 }
                 if compact && k == "v" {
@@ -445,6 +554,7 @@ priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputR
         held: move held, says_controls, progress: move progress, timed: move timed, voters: move voters
         ui_events: move ui_events, input_params: move input_params, input_triggers: move input_triggers
         xr_update, seat_axes: move seat_axes
+        raw_keys: move raw_keys, has_raw_keys
     })
 }
 
@@ -483,9 +593,121 @@ priv fn read_voters(v: std.json.Value) -> Result<Vec<u32>, str> {
     .Ok([i.to_u32() for i in 0u64..MAX_SEATS if there[i]])
 }
 
+/// Maps common Enhanced Input raw gamepad button names to standard W3C Gamepad indices (`0..31`).
+priv fn raw_gamepad_button_index(src: str) -> Option<u32> {
+    if src == "PadA" || src == "GamepadA" || src == "South" { return .Some(0u32) }
+    if src == "PadB" || src == "GamepadB" || src == "East" { return .Some(1u32) }
+    if src == "PadX" || src == "GamepadX" || src == "West" { return .Some(2u32) }
+    if src == "PadY" || src == "GamepadY" || src == "North" { return .Some(3u32) }
+    if src == "PadLB" || src == "GamepadLB" || src == "LB" { return .Some(4u32) }
+    if src == "PadRB" || src == "GamepadRB" || src == "RB" { return .Some(5u32) }
+    if src == "PadLT" || src == "GamepadLT" || src == "LT" { return .Some(6u32) }
+    if src == "PadRT" || src == "GamepadRT" || src == "RT" { return .Some(7u32) }
+    if src == "PadBack" || src == "PadSelect" { return .Some(8u32) }
+    if src == "PadStart" { return .Some(9u32) }
+    if src == "PadL3" { return .Some(10u32) }
+    if src == "PadR3" { return .Some(11u32) }
+    if src == "PadUp" || src == "DPadUp" { return .Some(12u32) }
+    if src == "PadDown" || src == "DPadDown" { return .Some(13u32) }
+    if src == "PadLeft" || src == "DPadLeft" { return .Some(14u32) }
+    if src == "PadRight" || src == "DPadRight" { return .Some(15u32) }
+    let prefix_len: u64 = if src.starts_with("Gamepad") { 7u64 }
+        else if src.starts_with("Button") { 6u64 }
+        else { 0u64 }
+    if prefix_len > 0u64 && src.len() > prefix_len {
+        let b: [u8] = src
+        let tail = std.text.from_utf8_lossy(b[prefix_len..b.len()])
+        if (try std.num.parse_u32(tail)).ok() is .Some(idx) && idx <= 31u32 {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn plan_has_binding_id(plan: ControlPlan, id: str) -> bool {
+    for i in 0u64..plan.bindings.len() {
+        if plan.bindings[i].id == id { return true }
+    }
+    false
+}
+
+priv fn plan_claims_chord(plan: ControlPlan, chord: Chord) -> bool {
+    let cname = chord.name()
+    for i in 0u64..plan.bindings.len() {
+        let b = plan.bindings[i]
+        if chord.mouse is .Some(m) && b.mouse == .Some(m) && chord.required.bits == 0u32 {
+            return true
+        }
+        for k in 0u64..b.keys.len() {
+            if b.keys[k].name() == cname { return true }
+        }
+    }
+    false
+}
+
+priv fn plan_claims_button(plan: ControlPlan, btn: u32) -> bool {
+    for i in 0u64..plan.bindings.len() {
+        if plan.bindings[i].button == .Some(btn) { return true }
+    }
+    false
+}
+
+priv fn register_enhanced_source_binding(mut plan: ControlPlan, src: str) {
+    if src.is_empty() || plan_has_binding_id(plan, src) { return }
+    if Chord.parse(src) is .Some(ch) {
+        if plan_claims_chord(plan, ch) { return }
+        let m_opt = ch.mouse
+        plan.bindings.push(Binding {
+            id: src.clone()
+            backwards: false
+            label: src.clone()
+            keys: [move ch]
+            button: .None
+            mouse: m_opt
+            stick: .None
+            is_action: true
+            touch: false
+        })
+        return
+    }
+    if raw_gamepad_button_index(src) is .Some(btn) {
+        if plan_claims_button(plan, btn) { return }
+        plan.bindings.push(Binding {
+            id: src.clone()
+            backwards: false
+            label: src.clone()
+            keys: Vec.new<Chord>()
+            button: .Some(btn)
+            mouse: .None
+            stick: .None
+            is_action: true
+            touch: false
+        })
+    }
+}
+
+/// Augments `plan` with passthrough physical key/mouse/gamepad bindings referenced directly by
+/// standalone `game.json` `"inputContexts"` so Enhanced Input contexts work without duplicating
+/// every binding inside legacy `play.controls` (0 allocations when `specs` is empty).
+pub fn ControlPlan.with_input_context_sources(plan: ControlPlan, specs: [InputContextSpec]) -> ControlPlan {
+    let out = plan.clone_plan()
+    if specs.is_empty() { return out }
+    for si in 0u64..specs.len() {
+        let mappings = specs[si].context.mappings
+        for mi in 0u64..mappings.len() {
+            let m = mappings[mi]
+            register_enhanced_source_binding(mut out, m.source)
+            if m.source_y is .Some(sy) { register_enhanced_source_binding(mut out, sy) }
+            if m.source_z is .Some(sz) { register_enhanced_source_binding(mut out, sz) }
+        }
+    }
+    out
+}
+
 /// Resolves the effective `ControlPlan` for `project`, honoring `game.play.controls`,
-/// falling back to `presentation.controls` inside `project.ui` when present, and applying
-/// player-chosen rebindings (`overrides_json`).
+/// falling back to `presentation.controls` inside `project.ui` when present, augmenting
+/// standalone `game.inputContexts` physical key/button sources, and applying player-chosen
+/// rebindings (`overrides_json`).
 pub fn resolve_project_controls(project: Project, overrides_json: str) -> Result<ControlPlan, str> {
     let base = match project.game.play {
         .Some(p) => p.controls.clone_plan()
@@ -510,6 +732,9 @@ pub fn resolve_project_controls(project: Project, overrides_json: str) -> Result
                 }
             }
         }
+    }
+    if !project.game.input_contexts.is_empty() {
+        base = base.with_input_context_sources(project.game.input_contexts.view_of())
     }
     if overrides_json.is_empty() || overrides_json == "{}" {
         return .Ok(move base)
@@ -684,6 +909,10 @@ fn ControlsState.matches_input(c: ControlsState, input: InputRecord) -> bool {
             }
         }
     }
+    if c.raw_keys.len() != input.raw_keys.len() { return false }
+    for i in 0u64..input.raw_keys.len() {
+        if input.raw_keys.key_at(i) is .Some(name) && c.raw_keys.get_cloned(name) != input.raw_keys.get_cloned(name) { return false }
+    }
     if input.xr_update is .Some(xr) && xr != c.xr { return false }
     input.timed.is_empty() && input.input_params.is_empty() && input.ui_events.is_empty()
         && input.input_triggers.is_empty() && input.progress is .None
@@ -769,8 +998,113 @@ fn ControlsState.visible_rows(c: ControlsState, iso: CutsceneSkipIsolation, seat
     c.script_rows(seat)
 }
 
-/// Bridges this tick's `ControlsState` (flat controls, XR axes, subtick timestamps, or compact
-/// per-seat `SeatAxes`) into an `EnhancedInputFrame` for `seat` at `tick` with zero breaking changes.
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca == cb { continue }
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Checks whether physical/raw key name `held_key` matches a source referenced by an Enhanced
+/// Input mapping (`"KeyW"` <-> `"w"` / `"W"`, `"Digit1"` <-> `"1"`, `"Space"` <-> `"space"`,
+/// `"Mouse0"` <-> `"mouse0"` / `"LMB"`, `"Mouse1"` <-> `"mouse1"` / `"RMB"`, etc.).
+priv fn raw_source_matches_key(source: str, held_key: str) -> bool {
+    if source == held_key || ascii_eq_ignore_case(source, held_key) { return true }
+    let sb: [u8] = source
+    let hb: [u8] = held_key
+    if source.starts_with("Key") && sb.len() == 4u64 && hb.len() == 1u64 {
+        let sc = sb[3u64]
+        let hc = hb[0u64]
+        let ls = if sc >= 65u8 && sc <= 90u8 { sc + 32u8 } else { sc }
+        let lh = if hc >= 65u8 && hc <= 90u8 { hc + 32u8 } else { hc }
+        if ls == lh { return true }
+    }
+    if held_key.starts_with("Key") && hb.len() == 4u64 && sb.len() == 1u64 {
+        let sc = sb[0u64]
+        let hc = hb[3u64]
+        let ls = if sc >= 65u8 && sc <= 90u8 { sc + 32u8 } else { sc }
+        let lh = if hc >= 65u8 && hc <= 90u8 { hc + 32u8 } else { hc }
+        if ls == lh { return true }
+    }
+    if source.starts_with("Digit") && sb.len() == 6u64 && hb.len() == 1u64 && sb[5u64] == hb[0u64] { return true }
+    if held_key.starts_with("Digit") && hb.len() == 6u64 && sb.len() == 1u64 && hb[5u64] == sb[0u64] { return true }
+    if (source == "Mouse0" && (held_key == "LMB" || held_key == "MouseLeft"))
+        || (held_key == "Mouse0" && (source == "LMB" || source == "MouseLeft")) { return true }
+    if (source == "Mouse1" && (held_key == "RMB" || held_key == "MouseRight"))
+        || (held_key == "Mouse1" && (source == "RMB" || source == "MouseRight")) { return true }
+    if (source == "Mouse2" && (held_key == "MMB" || held_key == "MouseMiddle"))
+        || (held_key == "Mouse2" && (source == "MMB" || source == "MouseMiddle")) { return true }
+    if (source == "ShiftLeft" || source == "ShiftRight") && ascii_eq_ignore_case(held_key, "Shift") { return true }
+    if (held_key == "ShiftLeft" || held_key == "ShiftRight") && ascii_eq_ignore_case(source, "Shift") { return true }
+    false
+}
+
+priv fn lookup_raw_source_in_map(m: pe_codec.SortedMap<i64>, source: str) -> Option<f32> {
+    if m.get_cloned(source) is .Some(q) && q != 0i64 {
+        return .Some((q.to_f64() / 1000.0).to_f32())
+    }
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(q) && q != 0i64 {
+            if raw_source_matches_key(source, k) {
+                return .Some((q.to_f64() / 1000.0).to_f32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn merge_raw_map_into_frame(m: pe_codec.SortedMap<i64>, mut frame: EnhancedInputFrame) {
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(name) && m.val_at_view(i) is .Some(q) && q != 0i64 {
+            if !frame.sources.contains(name) {
+                frame.set(name, (q.to_f64() / 1000.0).to_f32())
+            }
+        }
+    }
+}
+
+priv fn ControlsState.resolve_context_source(c: ControlsState, seat: u32, src: str, mut frame: EnhancedInputFrame) {
+    if src.is_empty() || frame.sources.contains(src) { return }
+    if c.raw_seat_keys.get(seat) is .Some(rsm) {
+        if lookup_raw_source_in_map(rsm, src) is .Some(v) {
+            frame.set(src, v)
+            return
+        }
+    }
+    if seat == 0u32 && !c.raw_keys.is_empty() {
+        if lookup_raw_source_in_map(c.raw_keys, src) is .Some(v) {
+            frame.set(src, v)
+            return
+        }
+    }
+    if c.seat_axes.get(seat) is .Some(sm) {
+        if lookup_raw_source_in_map(sm, src) is .Some(v) {
+            frame.set(src, v)
+            return
+        }
+    } else if seat == 0u32 && !c.held.is_empty() {
+        if lookup_raw_source_in_map(c.held, src) is .Some(v) {
+            frame.set(src, v)
+            return
+        }
+    }
+    if seat == 0u32 && c.xr is .Some(_) {
+        let q = xr_axis(c.xr, src)
+        if q != 0i64 { frame.set(src, (q.to_f64() / 1000.0).to_f32()) }
+    }
+}
+
+/// Bridges this tick's `ControlsState` (flat controls, raw held keys/buttons, XR axes, subtick
+/// timestamps, or compact per-seat `SeatAxes`) into an `EnhancedInputFrame` for `seat` at `tick`
+/// with zero breaking changes.
 pub fn ControlsState.enhanced_frame(c: ControlsState, tick: u32, seat: u32) -> EnhancedInputFrame {
     let frame = if seat == 0u32 && c.seat_axes.is_empty() {
         let f = EnhancedInputFrame.new(tick, seat)
@@ -791,6 +1125,12 @@ pub fn ControlsState.enhanced_frame(c: ControlsState, tick: u32, seat: u32) -> E
     } else {
         EnhancedInputFrame.from_seat_axes(c.seat_axes, tick, seat)
     }
+    // Forward raw held keys/buttons (standalone `inputContexts` without legacy `play.controls`).
+    if c.raw_seat_keys.get(seat) is .Some(rsm) {
+        merge_raw_map_into_frame(rsm, mut frame)
+    } else if seat == 0u32 && !c.raw_keys.is_empty() {
+        merge_raw_map_into_frame(c.raw_keys, mut frame)
+    }
     if seat == 0u32 {
         for i in 0u64..c.timed.len() {
             if c.timed.key_at(i) is .Some(name) && c.timed.val_at_view(i) is .Some(q) {
@@ -801,18 +1141,46 @@ pub fn ControlsState.enhanced_frame(c: ControlsState, tick: u32, seat: u32) -> E
     frame
 }
 
+/// Bridges `ControlsState` into an `EnhancedInputFrame` while also resolving any raw held
+/// keys/buttons referenced by active `inputContexts` on `state` (including canonical aliases
+/// such as `KeyW`/`w`, `Space`/`space`, `Mouse0`/`LMB`).
+pub fn ControlsState.enhanced_frame_for_state(c: ControlsState, tick: u32, state: EnhancedInputState) -> EnhancedInputFrame {
+    let seat = state.seat
+    let frame = c.enhanced_frame(tick, seat)
+    let ctxs = state.stack.contexts.view()
+    for ci in 0u64..ctxs.len() {
+        let ctx_v: view InputMappingContext = ctxs[ci].context.view()
+        for mi in 0u64..ctx_v.mappings.len() {
+            let m = ctx_v.mappings[mi]
+            c.resolve_context_source(seat, m.source, mut frame)
+            if m.source_y is .Some(sy) { c.resolve_context_source(seat, sy, mut frame) }
+            if m.source_z is .Some(sz) { c.resolve_context_source(seat, sz, mut frame) }
+        }
+    }
+    frame
+}
+
 /// Returns the sorted seat IDs present in this tick's controls (`[0u32]` for flat single-seat input).
 pub fn ControlsState.active_seats(c: ControlsState) -> Vec<u32> {
-    if c.seat_axes.is_empty() { return [0u32] }
-    let n = c.seat_axes.len()
-    let out = Vec.with_capacity<u32>(n)
-    for i in 0u64..n { out.push(c.seat_axes.at(i).seat) }
+    if c.seat_axes.is_empty() && c.raw_seat_keys.is_empty() { return [0u32] }
+    let out = Vec.new<u32>()
+    for i in 0u64..c.seat_axes.len() {
+        out.push(c.seat_axes.at(i).seat)
+    }
+    for i in 0u64..c.raw_seat_keys.len() {
+        let s = c.raw_seat_keys.at(i).seat
+        let exists = for j in 0u64..out.len() { if out[j] == s { break true } } else { false }
+        if !exists { out.push(s) }
+    }
+    if out.is_empty() { return [0u32] }
+    out.sort_by({ a: u32, b: u32 => a.cmp(b) })
     out
 }
 
-/// Convenience hook: converts `c` for `state.seat` at `tick` and steps `state` in place.
+/// Convenience hook: converts `c` for `state.seat` at `tick` (including active `inputContexts`
+/// raw key/button sources) and steps `state` in place.
 pub fn ControlsState.step_enhanced(c: ControlsState, mut state: EnhancedInputState, tick: u32) {
-    let frame = c.enhanced_frame(tick, state.seat)
+    let frame = c.enhanced_frame_for_state(tick, state)
     state.step(frame)
 }
 
@@ -822,7 +1190,11 @@ pub fn ControlsState.step_enhanced_seats(c: ControlsState, mut seats: EnhancedIn
     let seen = Vec.new<u32>()
     for seat in c.active_seats() {
         seen.push(seat)
-        seats.step_seat(c.enhanced_frame(tick, seat))
+        let frame = match seats.get(seat) {
+            .Some(st) => c.enhanced_frame_for_state(tick, st)
+            .None => c.enhanced_frame(tick, seat)
+        }
+        seats.step_seat(frame)
     }
     // Also advance any already-registered seat that sent no controls this tick so holds/taps resolve cleanly.
     let total = seats.len()
@@ -832,7 +1204,80 @@ pub fn ControlsState.step_enhanced_seats(c: ControlsState, mut seats: EnhancedIn
             if seen[j] == seat { break true }
         } else { false }
         if !already {
-            seats.step_seat(c.enhanced_frame(tick, seat))
+            let frame = match seats.get(seat) {
+                .Some(st) => c.enhanced_frame_for_state(tick, st)
+                .None => c.enhanced_frame(tick, seat)
+            }
+            seats.step_seat(frame)
         }
     }
+}
+
+test "w12c8_enhanced_input_raw_keys_work_standalone_without_legacy_play_controls" {
+    let game = r##"{
+        "schema": 1,
+        "id": "raw-ei-standalone",
+        "name": "Raw EI Standalone",
+        "scene": "main",
+        "seed": 1,
+        "tickLimit": 60,
+        "rules": "",
+        "environment": {},
+        "terrain": { "form": "flat" },
+        "inputContexts": [
+            {
+                "id": "standalone_play",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "Move", "valueKind": "axis2d" },
+                    { "name": "Jump", "valueKind": "digital", "triggers": ["pressed"] },
+                    { "name": "Fire", "valueKind": "digital", "triggers": ["pressed"] }
+                ],
+                "mappings": [
+                    { "action": "Move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+                    { "action": "Move", "source": "KeyS", "modifiers": ["swizzleYXZ", "negate"] },
+                    { "action": "Move", "source": "KeyD" },
+                    { "action": "Move", "source": "KeyA", "modifiers": ["negate"] },
+                    { "action": "Jump", "source": "Space" },
+                    { "action": "Fire", "source": "Mouse0" }
+                ]
+            }
+        ]
+    }"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+
+    // 1. `resolve_project_controls` synthesizes raw key/mouse bindings from standalone `inputContexts`
+    //    even though `game.play.controls` was NEVER declared!
+    let .Ok(plan) = resolve_project_controls(project, "{}") else { assert false; return }
+    let pi = PlayerInput.new(move plan)
+    pi.key_down("KeyW", Modifiers.none())
+    pi.key_down("Space", Modifiers.none())
+    pi.button_down(0u32, Modifiers.none())
+    let offer = pi.offer(InputMoment { playing: true, menu: false, focused: true, locked: false })
+
+    let seats = input_contexts_to_seats(project.game.input_contexts.view_of(), 1u32)
+    let ctrl = ControlsState.default()
+    assert ctrl.apply_full(offer.text(true)) is .Ok(_)
+    ctrl.step_enhanced_seats(mut seats, 1u32)
+    let .Some(s0) = seats.get(0u32) else { assert false; return }
+    assert s0.triggered("Jump")
+    assert s0.triggered("Fire")
+    let mv = s0.value("Move").as_axis2d()
+    assert mv.y > 0.9f32 && std.f32.abs(mv.x) < 1e-4f32
+
+    // 2. Direct `rawKeys` JSON payload + raw key API (`set_raw_key`) also feed `enhanced_frame`!
+    let seats2 = input_contexts_to_seats(project.game.input_contexts.view_of(), 1u32)
+    let ctrl2 = ControlsState.default()
+    assert ctrl2.apply_full("{\"rawKeys\":{\"KeyD\":1,\"Space\":1,\"LMB\":1}}") is .Ok(_)
+    ctrl2.step_enhanced_seats(mut seats2, 1u32)
+    let .Some(st2) = seats2.get(0u32) else { assert false; return }
+    assert st2.triggered("Jump")
+    assert st2.triggered("Fire") // `"LMB"` alias resolved to `"Mouse0"` for active `inputContexts`!
+    let mv2 = st2.value("Move").as_axis2d()
+    assert mv2.x > 0.9f32
 }

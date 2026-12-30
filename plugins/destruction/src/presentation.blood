@@ -297,6 +297,31 @@ priv fn DestructionPresentation.lookup_cached(
     .None
 }
 
+/// Retires every GPU buffer, pipeline, layout, and shader lease held by `DestructionPresentation`.
+pub fn DestructionPresentation.retire_all(mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let sim = move taken
+        sim.retire_all(mut d)
+        p.sim32k = .Some(move sim)
+    }
+    let old_insts = std.mem.replace(mut p.instances, Vec.new<DestructionRenderInst>())
+    for inst in move old_insts {
+        for id in [inst.uniform.lease, inst.rows.pose.lease, inst.rows.draw.lease,
+                   inst.rows.emitters.lease, inst.rows.pieces.lease, inst.rows.alive.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+    let old_cached = std.mem.replace(mut p.cached, Vec.new<CachedDebrisPrograms>())
+    for entry in move old_cached {
+        for id in [entry.programs.pose_pipe.lease, entry.programs.shade_pipe.lease, entry.programs.draw_pipe.lease,
+                   entry.programs.pose_bgl.lease, entry.programs.shade_bgl.lease, entry.programs.draw_bgl.lease] {
+            let _ = d.retire_resource(id)
+        }
+    }
+    p.active_key = .None
+    p.active = false
+}
+
 /// Clears per-scene packet storage across `replace_scene` / level switches while
 /// keeping cached `DebrisPrograms` warm for the same device + `plugin_frame_layout`.
 pub fn DestructionPresentation.reset_scene(mut p: DestructionPresentation) {

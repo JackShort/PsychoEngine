@@ -18,8 +18,13 @@ struct DesktopEffects {
     // #if pe-destruction
     debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
     // #endif pe-destruction
+    // #if pe-terrain
+    terrain: pe_terrain.TerrainPresentation = pe_terrain.TerrainPresentation {}
+    // #endif pe-terrain
     // #if pe-pcg
     pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    pcg_recipe_digest: str = ""
+    pcg_auto_queued_count: u64 = 0u64
     // #endif pe-pcg
 }
 
@@ -27,7 +32,46 @@ struct DesktopEffects {
 fn DesktopEffects.queue_pcg_scatter(mut e: DesktopEffects, id: str, move plan: pe_pcg.GpuPcgPlan) {
     e.pcg.queue_plan(id, move plan)
 }
+
+/// Extracts & auto-queues compiled `GpuPcgPlan`s from `project.scene.recipes` (`pcg.*`,
+/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), keyed by deterministic
+/// recipe+terrain BLAKE3 digest so GPU scatter dispatches once per edit and remains idle otherwise.
+fn DesktopEffects.sync_project_pcg(
+    mut e: DesktopEffects,
+    project: world.Project,
+    terrain_override: Option<view world.Terrain> = .None,
+) -> Result<u64, str> {
+    let terrain = match terrain_override {
+        .Some(t) => t.clone_terrain()
+        .None => project.game.terrain_or_default()
+    }
+    let water_y = project.game.environment.water_y
+    desktop_sync_recipes_pcg(mut e.pcg, mut e.pcg_recipe_digest, mut e.pcg_auto_queued_count, project.scene.recipes, terrain, water_y)
+}
 // #endif pe-pcg
+
+// #if pe-terrain
+/// Drains dirty GPU chunk patches (`drain_gpu_chunk_patches`) directly from a mutable
+/// `pe_terrain.SimState` and updates live GPU vertex/index/heightfield buffers.
+fn DesktopEffects.prepare_terrain_with_drain(
+    mut e: DesktopEffects,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    mut sim: pe_terrain.SimState,
+    alpha: f32,
+) -> Result<u32, str> {
+    let restart_terrain = !e.terrain.active
+    let frame = painter.frame_view(picture, restart_terrain)
+    frame.tick = sim.terrain.tick
+    frame.alpha = alpha
+    frame.restart = restart_terrain
+    frame.origin = picture.origin.truncate()
+    let synced = e.terrain.prepare_with_drain(mut k.dev, mut sim, frame)?
+    if e.terrain.active { e.active = true }
+    .Ok(synced)
+}
+// #endif pe-terrain
 
 fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #if pe-atmosphere
@@ -37,8 +81,15 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     e.fluids.retire_all(mut d)
     e.wet = false
     // #endif pe-fluids
+    // #if pe-destruction
+    e.debris.retire_all(mut d)
+    // #endif pe-destruction
+    // #if pe-terrain
+    e.terrain.retire_all(mut d)
+    // #endif pe-terrain
     // #if pe-pcg
     e.pcg.retire_all(mut d)
+    e.pcg_recipe_digest = ""
     // #endif pe-pcg
 }
 
@@ -50,13 +101,31 @@ fn DesktopEffects.has_destruction(project: world.Project) -> bool {
     active
 }
 
+fn DesktopEffects.has_pcg_recipes(project: world.Project) -> bool {
+    let active = false
+    // #if pe-pcg
+    let recs = project.scene.recipes
+    for i in 0u64..recs.len() {
+        let .Some(k) = recs.key_at(i) else { continue }
+        let .Some(r) = recs.val_at_view(i) else { continue }
+        if pcg_recipe_is_scatter_candidate(k, r) {
+            active = true
+            break
+        }
+    }
+    // #endif pe-pcg
+    active
+}
+
 fn DesktopEffects.precompile(
     mut fx: DesktopEffects, mut k: pe_render.Keeper, painter: pe_render.Painter,
     picture: pe_render.Picture, destruction: bool,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
     let _ = picture
     let _ = plugins
+    let _ = project
     // #if pe-atmosphere
     if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
         fx.atmosphere.prepare(mut k, painter, picture, sim, 0.0f32, true)?
@@ -78,13 +147,31 @@ fn DesktopEffects.precompile(
     // #if pe-destruction
     if destruction { fx.debris.precompile(mut k.dev, painter.plugin_frame_layout())? }
     // #endif pe-destruction
+    // #if pe-terrain
+    if plugins is .Some(set) && desktop_visible_terrain(set) is .Some(sim) {
+        let tframe = painter.frame_view(picture, true)
+        tframe.tick = sim.terrain.tick
+        tframe.alpha = 0.0f32
+        tframe.restart = true
+        tframe.origin = picture.origin.truncate()
+        fx.terrain.prepare(mut k.dev, sim, tframe)?
+        fx.terrain.active = false
+    }
+    // #endif pe-terrain
+    // #if pe-pcg
+    if project is .Some(proj) {
+        let _ = fx.sync_project_pcg(proj, .Some(picture.terrain))?
+    }
+    // #endif pe-pcg
     .Ok(())
 }
 
 fn DesktopEffects.prepare(
     mut e: DesktopEffects, mut k: pe_render.Keeper, painter: pe_render.Painter, picture: pe_render.Picture,
     plugins: Option<view pe_stock.DesktopPluginSet>, alpha: f32, binding: u64,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
+    let _ = project
     e.active = false
     // #if pe-atmosphere
     let restart_atmo = !e.atmosphere.active
@@ -124,9 +211,25 @@ fn DesktopEffects.prepare(
         if e.debris.active { e.active = true }
     }
     // #endif pe-destruction
+    // #if pe-terrain
+    let restart_terrain = !e.terrain.active
+    e.terrain.active = false
+    if plugins is .Some(set) && desktop_visible_terrain(set) is .Some(sim) {
+        let tframe = painter.frame_view(picture, restart_terrain)
+        tframe.tick = sim.terrain.tick
+        tframe.alpha = alpha
+        tframe.restart = restart_terrain
+        tframe.origin = picture.origin.truncate()
+        e.terrain.prepare(mut k.dev, sim, tframe)?
+        if e.terrain.active { e.active = true }
+    }
+    // #endif pe-terrain
     // #if pe-pcg
-    if e.pcg.has_pending() {
-        e.pcg.prepare(mut k.dev)?
+    if project is .Some(proj) {
+        let _ = e.sync_project_pcg(proj, .Some(picture.terrain))?
+    }
+    if e.pcg.has_pending() || e.pcg.has_gpu() {
+        e.pcg.prepare(mut k.dev, .Some(painter.plugin_frame_layout()))?
     }
     if e.pcg.active { e.active = true }
     // #endif pe-pcg
@@ -138,8 +241,11 @@ fn DesktopEffects.encode(
     mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
     // #if pe-pcg
-    e.pcg.encode(stage, mut enc)
+    e.pcg.encode(stage, mut enc, .Some(ctx.pass_ctx), .Some(ctx.frame_group), ctx.path_shown)
     // #endif pe-pcg
+    // #if pe-terrain
+    e.terrain.encode(stage, ctx.pass_ctx, mut enc, ctx.path_shown)
+    // #endif pe-terrain
     // #if pe-atmosphere
     e.atmosphere.encode(stage, ctx, mut enc, mut d)
     // #endif pe-atmosphere
@@ -167,6 +273,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-destruction
     if e.debris.active { e.debris.check()? }
     // #endif pe-destruction
+    // #if pe-terrain
+    if e.terrain.active { e.terrain.check()? }
+    // #endif pe-terrain
     // #if pe-pcg
     e.pcg.check()?
     // #endif pe-pcg
@@ -177,8 +286,9 @@ fn DesktopEffects.draw_stage(
     mut e: DesktopEffects, mut stage: pe_stage.RunningScene, mut k: pe_render.Keeper,
     a: world.Arcade, alpha: f32, camera: world.Lens, chosen: bool, reduced: bool,
     plugins: Option<view pe_stock.DesktopPluginSet>,
+    project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
-    e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding)?
+    e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
     if !e.active { return stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced) }
     let sent = stage.draw_with_stages(mut k, a, alpha,
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
@@ -191,8 +301,9 @@ fn DesktopEffects.draw_stage(
 fn DesktopEffects.draw_picture(
     mut e: DesktopEffects, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
     picture: pe_render.Picture, onset: pe_render.Onset, alpha: f32, plugins: Option<view pe_stock.DesktopPluginSet>,
+    project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
-    e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64)?
+    e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64, project)?
     if !e.active { return painter.next(mut k, picture, onset) }
     let sent = painter.next_with_stages(mut k, picture, onset.with_overlay(false),
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
@@ -242,3 +353,771 @@ fn desktop_visible_debris(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_
     }
 }
 // #endif pe-destruction
+
+// #if pe-terrain
+fn desktop_visible_terrain(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_terrain.SimState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].terrain) else { return .None }
+    if sim.terrain.active && !sim.terrain.chunks.view().is_empty() { .Some(sim) } else { .None }
+}
+// #endif pe-terrain
+
+// #if pe-pcg
+priv fn pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) => .Some(f.to_f32())
+        _ => .None
+    }
+}
+
+priv fn pcg_j_u32(v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) && f >= 0.0 => .Some(f.to_u32())
+        _ => .None
+    }
+}
+
+priv fn pcg_j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_bool()
+}
+
+priv fn pcg_j_bounds4(v: std.json.Value, key: str) -> Option<[f32; 4]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 4u64 { return .None }
+    let x0 = (items[0u64].as_f64() ?? return .None).to_f32()
+    let z0 = (items[1u64].as_f64() ?? return .None).to_f32()
+    let x1 = (items[2u64].as_f64() ?? return .None).to_f32()
+    let z1 = (items[3u64].as_f64() ?? return .None).to_f32()
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1) {
+        return .None
+    }
+    if x0 < x1 && z0 < z1 { .Some([x0, z0, x1, z1]) } else { .None }
+}
+
+priv fn pcg_j_range2(v: std.json.Value, key: str) -> Option<[f32; 2]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 2u64 { return .None }
+    let a = (items[0u64].as_f64() ?? return .None).to_f32()
+    let b = (items[1u64].as_f64() ?? return .None).to_f32()
+    if std.f32.is_finite(a) && std.f32.is_finite(b) && a <= b { .Some([a, b]) } else { .None }
+}
+
+priv fn pcg_recipe_is_scatter_candidate(key: str, raw: str) -> bool {
+    if key.starts_with("pcg.") || key.starts_with("geometry.scatter.") {
+        return !raw.trim().is_empty()
+    }
+    if key.starts_with("geometry.output.") {
+        return raw.contains("\"kind\":\"pcg\"") || raw.contains("\"kind\": \"pcg\"")
+            || raw.contains("\"kind\":\"scatter\"") || raw.contains("\"kind\": \"scatter\"")
+            || raw.contains("\"gpuPlan\"")
+    }
+    false
+}
+
+priv fn pcg_apply_node_filters(node: std.json.Value, mut g: pe_pcg.GpuPcgGraph, mut has_bounds: bool) -> bool {
+    let ntype = match node.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ntype == "sample" || ntype == "scatter" || ntype == "grid" {
+        if pcg_j_bounds4(node, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+        if pcg_j_u32(node, "seed") is .Some(s) { g.seed = s }
+        if pcg_j_u32(node, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+        if pcg_j_u32(node, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+        if pcg_j_u32(node, "count") is .Some(cnt) && cnt > 0u32 {
+            let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+            if pcg_j_u32(node, "gridNx") is .None { g.grid_nx = side }
+            if pcg_j_u32(node, "gridNz") is .None { g.grid_nz = side }
+        }
+        if pcg_j_f32(node, "spacing") is .Some(sp) && sp > 0.05f32 && has_bounds && pcg_j_u32(node, "gridNx") is .None && pcg_j_u32(node, "count") is .None {
+            let nx = std.num.clamp(std.f32.ceil((g.bounds[2u64] - g.bounds[0u64]) / sp).to_u32(), 4u32, 256u32)
+            let nz = std.num.clamp(std.f32.ceil((g.bounds[3u64] - g.bounds[1u64]) / sp).to_u32(), 4u32, 256u32)
+            g.grid_nx = nx
+            g.grid_nz = nz
+        }
+        if pcg_j_f32(node, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+        if pcg_j_f32(node, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+        if pcg_j_f32(node, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    }
+    if pcg_j_range2(node, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if pcg_j_f32(node, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(node, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(node, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if pcg_j_bool(node, "alignNormal") is .Some(an) { g.align_normal = an }
+    if pcg_j_range2(node, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(node, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(node, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if pcg_j_f32(node, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if pcg_j_f32(node, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_f32(node, "offset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_u32(node, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if pcg_j_u32(node, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if pcg_j_u32(node, "materialId") is .Some(mat) { g.material_id = mat }
+    has_bounds
+}
+
+priv fn pcg_compile_recipe_plan(
+    key: str,
+    raw: str,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Option<pe_pcg.GpuPcgPlan> {
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    if !v.is_object() { return .None }
+    // Unwrap nested `gpuPlan`, `recipe`, or `spec` envelopes when present.
+    let spec_v: std.json.Value = match v.get_view("gpuPlan") {
+        .Some(sub) if sub.is_object() => sub.to_owned()
+        _ => match v.get_view("recipe") {
+            .Some(sub) if sub.is_object() => sub.to_owned()
+            _ => match v.get_view("spec") {
+                .Some(sub) if sub.is_object() => sub.to_owned()
+                _ => v
+            }
+        }
+    }
+    let g = pe_pcg.GpuPcgGraph.default(1u32, [-32.0f32, -32.0f32, 32.0f32, 32.0f32], 16u32, 16u32)
+    g.water_y = water_y
+    let has_bounds = false
+    if pcg_j_bounds4(spec_v, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+    if pcg_j_u32(spec_v, "seed") is .Some(s) { g.seed = s }
+    if pcg_j_u32(spec_v, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+    if pcg_j_u32(spec_v, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+    if pcg_j_u32(spec_v, "count") is .Some(cnt) && cnt > 0u32 && pcg_j_u32(spec_v, "gridNx") is .None {
+        let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+        g.grid_nx = side
+        g.grid_nz = side
+    }
+    if pcg_j_f32(spec_v, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+    if pcg_j_f32(spec_v, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if pcg_j_f32(spec_v, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if pcg_j_bool(spec_v, "alignNormal") is .Some(an) { g.align_normal = an }
+    if pcg_j_range2(spec_v, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if pcg_j_f32(spec_v, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(spec_v, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if pcg_j_f32(spec_v, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if pcg_j_range2(spec_v, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(spec_v, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if pcg_j_range2(spec_v, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if pcg_j_f32(spec_v, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if pcg_j_f32(spec_v, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_f32(spec_v, "offset") is .Some(yo) { g.y_offset = yo }
+    if pcg_j_u32(spec_v, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if pcg_j_u32(spec_v, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if pcg_j_u32(spec_v, "materialId") is .Some(mat) { g.material_id = mat }
+    if pcg_j_u32(spec_v, "meshIndexCount") is .Some(mic) && mic > 0u32 { g.mesh_index_count = mic }
+    if pcg_j_u32(spec_v, "firstIndex") is .Some(fi) { g.first_index = fi }
+
+    if spec_v.get_view("nodes") is .Some(.List { items }) {
+        for ni in 0u64..items.len() {
+            has_bounds = pcg_apply_node_filters(items[ni], mut g, mut has_bounds)
+        }
+    }
+    if g.max_instances == 0u32 { g.max_instances = g.grid_nx * g.grid_nz }
+
+    let exclusions = Vec.new<[f32; 4]>()
+    if spec_v.get_view("exclusions") is .Some(.List { items }) {
+        for ei in 0u64..items.len() {
+            if items[ei] is .List { items: row } && row.len() >= 3u64 {
+                let ex = (row[0u64].as_f64() ?? 0.0).to_f32()
+                let ez = (row[1u64].as_f64() ?? 0.0).to_f32()
+                let er = (row[2u64].as_f64() ?? 0.0).to_f32()
+                let ew = if row.len() >= 4u64 { (row[3u64].as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+                if er > 0.0f32 && std.f32.is_finite(ex) && std.f32.is_finite(ez) && std.f32.is_finite(er) {
+                    exclusions.push([ex, ez, er, ew])
+                }
+            }
+        }
+    }
+
+    let hf_res = std.num.clamp(pcg_j_u32(spec_v, "heightfieldRes") ?? 33u32, 2u32, 129u32)
+    let hf_opt: Option<pe_pcg.GpuPcgFieldGrid> = if terrain.form != .Void {
+        match try pe_pcg.bake_terrain_heightfield(pe_pcg.Terrain.from_world(terrain), g.bounds, hf_res, hf_res) {
+            .Ok(hf) => .Some(move hf)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let _ = key
+    match try g.compile(hf_opt, .None, exclusions.view_of()) {
+        .Ok(plan) => .Some(move plan)
+        .Err(_) => .None
+    }
+}
+
+priv fn desktop_sync_recipes_pcg(
+    mut pcg: pe_pcg.PcgScatterPresentation,
+    mut last_digest: str,
+    mut auto_queued_count: u64,
+    recipes: pe_codec.SortedMap<str>,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Result<u64, str> {
+    if recipes.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        return .Ok(0u64)
+    }
+    let matched_keys = Vec.new<str>()
+    let matched_raws = Vec.new<str>()
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.auto_queue.v1")
+    h.update_u32_le(terrain.seed)
+    h.update_f32_le(terrain.elevation)
+    h.update_f32_le(terrain.relief)
+    h.update_f32_le(water_y)
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        let ks = k.to_owned()
+        let rs = r.to_owned()
+        if !pcg_recipe_is_scatter_candidate(ks, rs) { continue }
+        h.update_str(ks)
+        h.update_str(rs)
+        matched_keys.push(move ks)
+        matched_raws.push(move rs)
+    }
+    if matched_keys.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        return .Ok(0u64)
+    }
+    let digest = h.finish_hex()
+    if digest == last_digest {
+        return .Ok(0u64)
+    }
+    let queued: u64 = 0u64
+    for i in 0u64..matched_keys.len() {
+        if pcg_compile_recipe_plan(matched_keys[i], matched_raws[i], terrain, water_y) is .Some(plan) {
+            pcg.queue_plan(matched_keys[i], move plan)
+            queued += 1u64
+        }
+    }
+    last_digest = move digest
+    auto_queued_count += queued
+    .Ok(queued)
+}
+// #endif pe-pcg
+
+fn w12c5_exec_check(ctx: u64, mut kk: pe_render.Keeper) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str>
+    needs { pe.ffi.wgpu.WgpuRaw }
+{
+    let rep = send_and_wait(ctx, mut kk)?
+    if rep.validation_errors != 0u32 {
+        return .Err("Metal validation_errors=${rep.validation_errors} last=${last_words(ctx)}")
+    }
+    .Ok(rep)
+}
+
+fn w12c5_mean_diff(a: [u8], bb: [u8]) -> f32 {
+    if a.is_empty() || a.len() != bb.len() { return 0.0f32 }
+    let sum: u64 = 0u64
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < a.len() {
+        for c in 0u64..3u64 {
+            let av = a[i + c].to_i32()
+            let bv = bb[i + c].to_i32()
+            sum += (if av >= bv { av - bv } else { bv - av }).to_u64()
+        }
+        n += 3u64
+        i += 4u64
+    }
+    if n == 0u64 { 0.0f32 } else { sum.to_f32() / n.to_f32() }
+}
+
+// #if pe-terrain
+test "w12c5 Metal GPU: DesktopEffects TerrainPresentation live crater deforms GPU terrain mesh with 0 errors and 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        // Use `.Void` built-in terrain so `TerrainPresentation`'s live GPU mesh renders unobstructed!
+        let game = world.Game.default("w12c5_terrain", "W12C5 Live Terrain")
+        let void_ground = world.Terrain.default()
+        void_ground.form = .Void
+        void_ground.water = .Dry
+        game.terrain = .Some(move void_ground)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.4f32, 0.78f32, 0.48f32]
+        game.environment.sun_strength = 3.2f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 18.0f32, 26.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("terrain Painter.open", why, ""); return }
+        }
+
+        // 1. Idle DesktopEffects allocates 0 terrain GPU resources!
+        let fx = DesktopEffects {}
+        assert !fx.terrain.has_gpu()
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None) is .Err(why) {
+            std.test.assert_eq("terrain idle draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("terrain idle exec", why, ""); return
+        }
+        assert !fx.terrain.has_gpu() && !fx.terrain.active
+        let px_empty = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("terrain idle readback", why, ""); return }
+        }
+
+        // 2. Mount live active `pe_terrain.SimState` into `DesktopPluginSet` -> draws flat terrain mesh!
+        let spec = match try pe_terrain.terrain_preset("flat_plain") {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("terrain_preset", e.message, ""); return }
+        }
+        let t_sim_inner = match try pe_terrain.TerrainSimState.from_spec(spec, false) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("TerrainSimState.from_spec", e.message, ""); return }
+        }
+        let n_chunks = t_sim_inner.chunks.view().len()
+        assert n_chunks > 0u64
+        let t_sim = pe_terrain.SimState {
+            terrain: move t_sim_inner
+            base_ground: std.Cow.new(world.Terrain.default())
+            authored_ids: std.Cow.new(Vec.new<str>())
+            synced_collider_revisions: std.Cow.new(Vec.filled<u64>(n_chunks, std.u64.MAX))
+            collider_sync_count: 0u64
+        }
+        let slots = pe_stock.DesktopPluginSlots.empty()
+        slots.terrain = .Some(std.Cow.new(move t_sim))
+        let plugins = pe_stock.DesktopPluginSet.new()
+        plugins.order.push(14u64)
+        plugins.slots.push(move slots)
+
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .Some(plugins)) is .Err(why) {
+            std.test.assert_eq("terrain frame1 draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("terrain frame1 exec", why, ""); return
+        }
+        assert fx.terrain.active && fx.terrain.has_gpu()
+        assert fx.terrain.chunk_count() == n_chunks
+        assert fx.terrain.last_synced_chunks == n_chunks.to_u32()
+        assert fx.terrain.total_chunk_draws() == n_chunks.to_u32()
+        let px_flat = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("terrain flat readback", why, ""); return }
+        }
+        let diff_drawn = w12c5_mean_diff(px_empty.view_of(), px_flat.view_of())
+        assert diff_drawn > 5.0f32
+
+        // Frame 2 without edit: 0 chunks re-uploaded!
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: false, jitter: false, read: false }, 1.0f32, .Some(plugins)) is .Err(why) {
+            std.test.assert_eq("terrain frame2 draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("terrain frame2 exec", why, ""); return
+        }
+        assert fx.terrain.last_synced_chunks == 0u32
+
+        // 3. Stamp a deep runtime crater at world (0, 0) -> incremental dirty chunk GPU upload visibly deforms rendered terrain!
+        if std.mem.take(mut plugins.slots[0u64].terrain) is .Some(cow_st) {
+            let st_own = move cow_st
+            let st_mut = st_own.edit()
+            let crater = pe_terrain.DeformStamp.crater(0.0f32, 0.0f32, 14.0f32, 8.0f32, 3.0f32, 4.0f32, 2u16, 1.0f32)
+            assert (try st_mut[0u64].terrain.apply_deform_stamp(crater)) is .Ok(_)
+            assert st_mut[0u64].terrain.dirty_chunk_count() >= 1u64
+            plugins.slots[0u64].terrain = .Some(move st_own)
+        }
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .Some(plugins)) is .Err(why) {
+            std.test.assert_eq("terrain crater draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("terrain crater exec", why, ""); return
+        }
+        assert fx.terrain.last_synced_chunks >= 1u32
+        assert fx.terrain.incremental_uploads >= 1u32
+        assert fx.terrain.heightfield_uploads() >= 2u32
+        let px_crater = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("terrain crater readback", why, ""); return }
+        }
+        let diff_crater = w12c5_mean_diff(px_flat.view_of(), px_crater.view_of())
+        std.sys.Stdio.eprintln("[W12C5-METAL-TERRAIN] chunks=${n_chunks} diff_drawn=${diff_drawn} diff_crater=${diff_crater} inc_uploads=${fx.terrain.incremental_uploads}")
+        assert diff_crater > 0.5f32
+
+        // 4. Also verify `prepare_terrain_with_drain` (`drain_gpu_chunk_patches`) drains dirty flags and updates GPU buffers!
+        if std.mem.take(mut plugins.slots[0u64].terrain) is .Some(cow_st) {
+            let st_own = move cow_st
+            let st_mut = st_own.edit()
+            let crater2 = pe_terrain.DeformStamp.crater(4.0f32, -4.0f32, 6.0f32, 3.0f32, 1.0f32, 2.0f32, 1u16, 0.8f32)
+            assert (try st_mut[0u64].terrain.apply_deform_stamp(crater2)) is .Ok(_)
+            let drained = match fx.prepare_terrain_with_drain(mut k, painter, pic, mut st_mut[0u64], 1.0f32) {
+                .Ok(n) => n
+                .Err(why) => { std.test.assert_eq("prepare_terrain_with_drain", why, ""); return }
+            }
+            assert drained >= 1u32
+            assert st_mut[0u64].terrain.dirty_chunk_count() == 0u64
+            plugins.slots[0u64].terrain = .Some(move st_own)
+        }
+
+        // 5. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        fx.retire_all(mut k.dev)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("terrain teardown exec", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("terrain teardown drain", why, ""); return }
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-terrain
+
+// #if pe-pcg
+test "w12c5 Metal GPU: DesktopEffects auto-queues PCG scatter plans from project.scene.recipes once per edit with 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (64u32, 64u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12c5_pcg_auto", "W12C5 PCG Auto-Queue")
+        let ground = world.Terrain.default()
+        ground.form = .Flat; ground.water = .Dry
+        game.terrain = .Some(move ground)
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("pcg auto Painter.open", why, ""); return }
+        }
+
+        let fx = DesktopEffects {}
+        // 1. Project with NO PCG recipes keeps GPU PCG completely idle (0 GPU allocs).
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("pcg empty draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg empty exec", why, ""); return }
+        assert !fx.pcg.has_gpu() && fx.pcg.dispatched_count == 0u64 && fx.pcg_auto_queued_count == 0u64
+
+        // 2. Add `pcg.forest` and `geometry.scatter.boulders` recipes -> auto-queued & dispatched on Metal!
+        let _ = proj.scene.recipes.insert("pcg.forest",
+            r##"{"seed":101,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8,"maxSlopeDegrees":40}"##)
+        let _ = proj.scene.recipes.insert("geometry.scatter.boulders",
+            r##"{"seed":202,"bounds":[-12,-12,12,12],"count":36,"density":0.75}"##)
+
+        for _frame in 0u32..2u32 {
+            if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+                std.test.assert_eq("pcg auto draw", why, ""); return
+            }
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg auto exec", why, ""); return }
+        }
+        assert fx.pcg.has_gpu() && fx.pcg_auto_queued_count == 2u64 && fx.pcg.dispatched_count == 2u64
+
+        // 3. Unchanged scene on frame 3 does NOT re-dispatch (keyed by recipe digest)!
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: false, jitter: false }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("pcg steady draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg steady exec", why, ""); return }
+        assert fx.pcg.dispatched_count == 2u64
+
+        // 4. Editing recipe updates digest and dispatches updated plan on GPU!
+        let _ = proj.scene.recipes.insert("pcg.forest",
+            r##"{"seed":999,"bounds":[-16,-16,16,16],"gridNx":10,"gridNz":10,"density":0.85}"##)
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: false, jitter: false }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("pcg edited draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg edited exec", why, ""); return }
+        assert fx.pcg.dispatched_count == 3u64
+
+        // 5. Clean teardown -> 0 Metal errors & 0 leaked leases!
+        fx.retire_all(mut k.dev)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg teardown exec", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("pcg teardown drain", why, ""); return }
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-pcg
+
+test "w12c5 Metal GPU: FarField renders real cooked .vmd1 HLOD mesh and .imp octahedral impostor with distinct non-box pixel delta and 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12c5_hlod", "W12C5 Cooked HLOD")
+        let void_g = world.Terrain.default()
+        void_g.form = .Void; void_g.water = .Dry
+        game.terrain = .Some(move void_g)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.35f32, 0.80f32, -0.48f32]
+        game.environment.sun_strength = 3.4f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        // Cluster lives in cell [2, 0, 0] (world center x=128, y=12, z=0) -> look right at it from x=40!
+        pic.lens.eye = pe_math.Vec3.new(40.0f32, 16.0f32, 0.0f32)
+        pic.lens.target = pe_math.Vec3.new(128.0f32, 12.0f32, 0.0f32)
+        pic.lens.near = 0.5f32
+        pic.lens.far = 600.0f32
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("hlod Painter.open", why, ""); return }
+        }
+
+        let grid = world.CellGrid.new(64u32)
+        assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+        let cfg = world.StreamConfig.default()
+        cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(4i32, 0i32, 4i32) })
+        cfg.far.cells = 8u32
+        cfg.far.standins = 64u32
+        let poses = world.Poses.new()
+        let live: [world.CellCoord; 1] = [world.CellCoord.zero()]
+
+        let pack_json = r##"{"cell":[2,0,0],"name":"spire_cell","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-16,0,-16],"boundsMax":[16,28,16],"dominantColor":"#666b70","roughness":0.8,"metallic":0.0,"hlod1Asset":"hlod/demo/spire.vmd1","hlod1Triangles":4,"impostorAsset":"hlod/demo/spire.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+        assert painter.far_field_install(pack_json) is .Ok(_)
+
+        // 1. Baseline WITHOUT cooked assets: draws gray fallback `FAR_SHAPE_BOX`.
+        let prep_box: Option<()> = try painter.far_field_prepare(mut k, grid, cfg, world.CellCoord.zero(), live, pic.lens.eye, poses, 1.0f32)
+        assert prep_box is .Some(_)
+        assert painter.extras.far_field.hlod_proxy_box_fallbacks_count() == 1u64
+        assert painter.extras.far_field.cooked_hlod_mesh_draws_count() == 0u64
+        if painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }) is .Err(why) {
+            std.test.assert_eq("hlod box draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("hlod box exec", why, ""); return }
+        let px_box = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hlod box readback", why, ""); return }
+        }
+
+        // 2. Attach REAL cooked `.vmd1` vivid crimson pyramid spire -> draws via cooked HLOD mesh pipeline (0 box fallbacks)!
+        let vs = Vec.new<art.ModelVertex>()
+        vs.push(art.ModelVertex { pos: [0.0f32, 32.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [255u8, 30u8, 25u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [-16.0f32, 0.0f32, -16.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [255u8, 30u8, 25u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [16.0f32, 0.0f32, -16.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [255u8, 30u8, 25u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [16.0f32, 0.0f32, 16.0f32], normal: [90i8, 90i8, 90i8, 0i8], color: [255u8, 30u8, 25u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [-16.0f32, 0.0f32, 16.0f32], normal: [-90i8, 90i8, 90i8, 0i8], color: [255u8, 30u8, 25u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 4u32, 0u32, 4u32, 1u32]
+        let model = art.Model.none()
+        model.pieces.push(art.Piece {
+            first: 0u32, count: 12u32, min: [-16.0f32, 0.0f32, -16.0f32], max: [16.0f32, 32.0f32, 16.0f32]
+            material: art.Finish {
+                color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.45f32, metallic: 0.0f32, average: [0.95f32, 0.1f32, 0.1f32],
+            }
+        })
+        let stream = art.VisualStream.new()
+        stream.vertices = move vs
+        stream.indices = move idxs
+        let vmd_bytes = art.ModelFile.write(art.ModelFile {
+            model: move model
+            stream: move stream
+            detail: art.VisualStream.new()
+            maps: []
+        })
+        assert painter.far_field_attach_hlod_mesh("hlod/demo/spire.vmd1", vmd_bytes.view_of()) is .Ok(_)
+        let prep_mesh: Option<()> = try painter.far_field_prepare(mut k, grid, cfg, world.CellCoord.zero(), live, pic.lens.eye, poses, 1.0f32)
+        assert prep_mesh is .Some(_)
+        assert painter.extras.far_field.cooked_hlod_mesh_draws_count() == 1u64
+        assert painter.extras.far_field.hlod_proxy_box_fallbacks_count() == 0u64
+        if painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }) is .Err(why) {
+            std.test.assert_eq("hlod mesh draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.sys.Stdio.eprintln("[W12C5-HLOD-ERR] mesh exec: ${why}")
+            std.test.assert_eq("hlod mesh exec", why, ""); return
+        }
+        let px_mesh = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hlod mesh readback", why, ""); return }
+        }
+        let diff_mesh = w12c5_mean_diff(px_box.view_of(), px_mesh.view_of())
+        assert diff_mesh > 1.0f32
+
+        // 3. Install an impostor-only cluster & attach REAL 64x64 4x4 octahedral RGBA8 emerald circular billboard atlas!
+        let imp_pack = r##"{"cell":[2,0,0],"name":"imp_cell","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-16,0,-16],"boundsMax":[16,28,16],"dominantColor":"#666b70","roughness":0.7,"metallic":0.0,"impostorAsset":"hlod/demo/spire.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+        assert painter.far_field_install(imp_pack) is .Ok(_)
+        let side = 64u32
+        let tile = 16u32
+        let alb = Vec.with_capacity<u8>((side * side * 4u32).to_u64())
+        for py in 0u32..side {
+            let ly = ((py % tile).to_f32() + 0.5f32 - 8.0f32) / 8.0f32
+            for px in 0u32..side {
+                let lx = ((px % tile).to_f32() + 0.5f32 - 8.0f32) / 8.0f32
+                if lx * lx + ly * ly <= 0.78f32 {
+                    alb.push(25u8); alb.push(235u8); alb.push(65u8); alb.push(255u8)
+                } else {
+                    alb.push(0u8); alb.push(0u8); alb.push(0u8); alb.push(0u8)
+                }
+            }
+        }
+        assert painter.far_field_attach_impostor_atlas("hlod/demo/spire.imp", side, side, 4u32, alb.view_of(), .None) is .Ok(_)
+        let prep_imp: Option<()> = try painter.far_field_prepare(mut k, grid, cfg, world.CellCoord.zero(), live, pic.lens.eye, poses, 1.0f32)
+        assert prep_imp is .Some(_)
+        assert painter.extras.far_field.cooked_hlod_impostor_draws_count() == 1u64
+        assert painter.extras.far_field.hlod_proxy_box_fallbacks_count() == 0u64
+        if painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }) is .Err(why) {
+            std.test.assert_eq("hlod imp draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.sys.Stdio.eprintln("[W12C5-HLOD-ERR] imp exec: ${why}")
+            std.test.assert_eq("hlod imp exec", why, ""); return
+        }
+        let px_imp = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("hlod imp readback", why, ""); return }
+        }
+        let diff_imp = w12c5_mean_diff(px_box.view_of(), px_imp.view_of())
+        let diff_mesh_vs_imp = w12c5_mean_diff(px_mesh.view_of(), px_imp.view_of())
+        std.sys.Stdio.eprintln("[W12C5-METAL-HLOD] diff_mesh=${diff_mesh} diff_imp=${diff_imp} diff_mesh_vs_imp=${diff_mesh_vs_imp}")
+        assert diff_imp > 1.0f32 && diff_mesh_vs_imp > 1.0f32
+
+        // 4. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        painter.extras.far_field.retire_hlod_gpu(mut k)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("hlod teardown exec", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("hlod teardown drain", why, ""); return }
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+// #if pe-pcg
+test "w12d2 Metal GPU: DesktopEffects live PCG recipe auto-queues compute scatter AND renders visible .Opaque indirect pixel delta with 0 errors and 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12d2_pcg_draw", "W12D2 Live PCG Draw")
+        let void_g = world.Terrain.default()
+        void_g.form = .Void
+        void_g.water = .Dry
+        game.terrain = .Some(move void_g)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.4f32, 0.8f32, 0.45f32]
+        game.environment.sun_strength = 3.2f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 9.0f32, 18.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        pic.lens.near = 0.25f32
+        pic.lens.far = 200.0f32
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("w12d2 pcg Painter.open", why, ""); return }
+        }
+
+        // 1. Baseline with NO PCG scatter recipes: 0 PCG GPU allocations, 0 dispatches, 0 draws!
+        let fx = DesktopEffects {}
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg baseline draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg baseline exec", why, ""); return }
+        assert !fx.pcg.has_gpu() && !fx.pcg.has_draw_gpu() && fx.pcg.dispatched_count == 0u64 && fx.pcg.draws_encoded == 0u64
+        let px_empty = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg baseline readback", why, ""); return }
+        }
+
+        // 2. Insert a live `pcg.monoliths` scatter recipe -> auto-queues, runs `.PreCompute`, AND draws `.Opaque` via `draw_indexed_indirect`!
+        let _ = proj.scene.recipes.insert("pcg.monoliths",
+            r##"{"seed":314,"bounds":[-10,-10,10,10],"gridNx":8,"gridNz":8,"density":0.95,"scaleRange":[1.1,1.6],"meshId":3,"materialId":0}"##)
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg live draw 1", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg live exec 1", why, ""); return }
+        assert fx.pcg.has_gpu() && fx.pcg.has_draw_gpu()
+        assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 1u64
+        let px_pcg1 = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg readback 1", why, ""); return }
+        }
+        let diff_pcg = w12c5_mean_diff(px_empty.view_of(), px_pcg1.view_of())
+        std.sys.Stdio.eprintln("[W12D2-METAL-PCG-DRAW] dispatched=${fx.pcg.dispatched_count} draws=${fx.pcg.draws_encoded} diff_pcg=${diff_pcg}")
+        assert diff_pcg > 2.0f32
+
+        // 3. Steady frame 2 (unchanged recipe): compute does NOT re-dispatch, `.Opaque` STILL renders the scattered props!
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg live draw 2", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg live exec 2", why, ""); return }
+        assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 2u64
+        let px_pcg2 = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg readback 2", why, ""); return }
+        }
+        let diff_pcg2 = w12c5_mean_diff(px_empty.view_of(), px_pcg2.view_of())
+        assert diff_pcg2 > 2.0f32
+
+        // 4. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        fx.retire_all(mut k.dev)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg teardown exec", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg teardown drain", why, ""); return }
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-pcg

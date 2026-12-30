@@ -1304,7 +1304,194 @@ impl pe_plugin.SimPlugin<TerrainSimState> for TerrainSimPlugin {
 // ============================================================================
 
 // Real WGSL shaders are linked from `erosion_wgsl.blood` (`EROSION_SHADERS_WGSL` &
-// `TERRAIN_DRAW_SHADER_WGSL`) — zero stand-in shaders.
+// `TERRAIN_DRAW_SHADER_WGSL`) plus camera-projected `TERRAIN_LIVE_DRAW_WGSL` — zero stand-in shaders.
+
+/// Live camera-projected 4-layer height-blended triplanar PBR shader matching
+/// `TerrainDrawUniformGpu` (`@binding(0)`), `TerrainTriplanarParamsGpu` (`@binding(1)`),
+/// `TerrainCameraUniform` (`@binding(2)`: `clip` + `prev_clip`), per-chunk rebased anchors
+/// (`@binding(3)`), and 44-byte `VIZ3` `ModelVertex` attributes.
+pub const TERRAIN_LIVE_DRAW_WGSL: str = r#"struct TerrainDrawUniform {
+    chunk_origin: vec4f,
+    bounds_y: vec4f,
+    sun_dir_strength: vec4f,
+    camera_eye_time: vec4f,
+    origin_world: vec4f,
+    meta_flags: vec4u,
+}
+
+struct TerrainTriplanarParams {
+    slots: vec4u,
+    color0: vec4f,
+    color1: vec4f,
+    color2: vec4f,
+    color3: vec4f,
+    scales: vec4f,
+    roughness: vec4f,
+    metallic: vec4f,
+    contrast: vec4f,
+    has_tex: vec4f,
+}
+
+struct TerrainCameraUniform {
+    clip: mat4x4f,
+    prev_clip: mat4x4f,
+}
+
+@group(0) @binding(0) var<uniform> draw_u: TerrainDrawUniform;
+@group(0) @binding(1) var<uniform> params: TerrainTriplanarParams;
+@group(0) @binding(2) var<uniform> cam_u: TerrainCameraUniform;
+@group(0) @binding(3) var<storage, read> chunk_anchors: array<vec4f>;
+
+struct VsIn {
+    @location(0) pos: vec3f,
+    @location(1) normal_packed: u32,
+    @location(2) color_packed: u32,
+    @location(3) uv: vec2f,
+}
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) geo_normal: vec3f,
+    @location(2) splat_rgb: vec3f,
+    @location(3) uv: vec2f,
+}
+
+fn unpack_snorm8x4(p: u32) -> vec4f {
+    let sx = f32(i32(p << 24u) >> 24) / 127.0;
+    let sy = f32(i32((p >> 8u) << 24u) >> 24) / 127.0;
+    let sz = f32(i32((p >> 16u) << 24u) >> 24) / 127.0;
+    let sw = f32(i32(p) >> 24) / 127.0;
+    return clamp(vec4f(sx, sy, sz, sw), vec4f(-1.0), vec4f(1.0));
+}
+
+fn unpack_splat_gamma2(p: u32) -> vec3f {
+    let r = f32(p & 255u) / 255.0;
+    let g = f32((p >> 8u) & 255u) / 255.0;
+    let b = f32((p >> 16u) & 255u) / 255.0;
+    return vec3f(r * r, g * g, b * b);
+}
+
+fn terrain_hash3(p: vec3f) -> f32 {
+    var p3 = fract(p * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn terrain_noise3(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = terrain_hash3(i + vec3f(0.0, 0.0, 0.0));
+    let n100 = terrain_hash3(i + vec3f(1.0, 0.0, 0.0));
+    let n010 = terrain_hash3(i + vec3f(0.0, 1.0, 0.0));
+    let n110 = terrain_hash3(i + vec3f(1.0, 1.0, 0.0));
+    let n001 = terrain_hash3(i + vec3f(0.0, 0.0, 1.0));
+    let n101 = terrain_hash3(i + vec3f(1.0, 0.0, 1.0));
+    let n011 = terrain_hash3(i + vec3f(0.0, 1.0, 1.0));
+    let n111 = terrain_hash3(i + vec3f(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn terrain_fbm3(p: vec3f) -> f32 {
+    var q = p;
+    var amp = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < 3u; i += 1u) {
+        sum += amp * terrain_noise3(q);
+        norm += amp;
+        q = q * 2.03 + vec3f(13.7, 29.3, 47.1);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+@vertex
+fn vs_main(v: VsIn, @builtin(instance_index) chunk_id: u32) -> VsOut {
+    let anchor = chunk_anchors[chunk_id].xyz;
+    let local_p = v.pos + anchor;
+    let world_p = local_p + draw_u.origin_world.xyz;
+    let n4 = unpack_snorm8x4(v.normal_packed);
+    let n_len2 = dot(n4.xyz, n4.xyz);
+    let gn = select(vec3f(0.0, 1.0, 0.0), normalize(n4.xyz), n_len2 > 1e-8);
+    var out: VsOut;
+    if (draw_u.meta_flags.w & 2u) != 0u {
+        out.clip_pos = cam_u.clip * vec4f(local_p, 1.0);
+    } else {
+        let rel = local_p - draw_u.camera_eye_time.xyz;
+        let clip_z = clamp(1.0 / max(length(rel), 0.1), 0.0, 1.0);
+        out.clip_pos = vec4f(rel.x * 0.01, rel.y * 0.01, clip_z, 1.0);
+    }
+    out.world_pos = world_p;
+    out.geo_normal = gn;
+    out.splat_rgb = unpack_splat_gamma2(v.color_packed);
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+    let gn_len2 = dot(in.geo_normal, in.geo_normal);
+    let gn = select(vec3f(0.0, 1.0, 0.0), normalize(in.geo_normal), gn_len2 > 1e-12);
+
+    let raw_rgb = max(in.splat_rgb, vec3f(0.0));
+    let raw_w3 = max(0.0, 1.0 - (raw_rgb.x + raw_rgb.y + raw_rgb.z));
+    let raw_vc = vec4f(raw_rgb, raw_w3);
+    let raw_sum = raw_vc.x + raw_vc.y + raw_vc.z + raw_vc.w;
+    let raw_w = select(vec4f(1.0, 0.0, 0.0, 0.0), raw_vc / raw_sum, raw_sum > 1e-5);
+    let masked_w = vec4f(
+        select(0.0, raw_w.x, raw_w.x > 0.003),
+        select(0.0, raw_w.y, raw_w.y > 0.003),
+        select(0.0, raw_w.z, raw_w.z > 0.003),
+        select(0.0, raw_w.w, raw_w.w > 0.003),
+    );
+    let masked_sum = masked_w.x + masked_w.y + masked_w.z + masked_w.w;
+    let w_lin = select(vec4f(1.0, 0.0, 0.0, 0.0), masked_w / masked_sum, masked_sum > 1e-5);
+
+    let macro_h = terrain_fbm3(in.world_pos * 0.18);
+    let m0 = terrain_fbm3(in.world_pos * max(params.scales.x, 0.05) * 2.2 + vec3f(3.1, 7.3, 1.9));
+    let m1 = terrain_fbm3(in.world_pos * max(params.scales.y, 0.05) * 2.2 + vec3f(17.7, 5.1, 13.3));
+    let m2 = terrain_fbm3(in.world_pos * max(params.scales.z, 0.05) * 2.2 + vec3f(29.3, 19.7, 41.1));
+    let m3 = terrain_fbm3(in.world_pos * max(params.scales.w, 0.05) * 2.2 + vec3f(53.9, 11.3, 23.7));
+    let heights = vec4f(0.58 * m0 + 0.42 * macro_h, 0.58 * m1 + 0.42 * macro_h, 0.58 * m2 + 0.42 * macro_h, 0.58 * m3 + 0.42 * macro_h);
+
+    let b0 = clamp(params.color0.rgb * (0.80 + 0.40 * heights.x), vec3f(0.0), vec3f(1.0));
+    let b1 = clamp(params.color1.rgb * (0.80 + 0.40 * heights.y), vec3f(0.0), vec3f(1.0));
+    let b2 = clamp(params.color2.rgb * (0.80 + 0.40 * heights.z), vec3f(0.0), vec3f(1.0));
+    let b3 = clamp(params.color3.rgb * (0.80 + 0.40 * heights.w), vec3f(0.0), vec3f(1.0));
+
+    let c = clamp(params.contrast, vec4f(0.0), vec4f(1.0));
+    let avg_c = clamp(dot(w_lin, c), 0.0, 1.0);
+    let depth = mix(0.45, 0.05, avg_c);
+    let h_gain = smoothstep(vec4f(0.0), vec4f(0.15), w_lin) * (0.20 + 0.55 * c);
+    let scores = w_lin + heights * h_gain;
+    let s0 = select(-1.0, scores.x, w_lin.x > 0.003);
+    let s1 = select(-1.0, scores.y, w_lin.y > 0.003);
+    let s2 = select(-1.0, scores.z, w_lin.z > 0.003);
+    let s3 = select(-1.0, scores.w, w_lin.w > 0.003);
+    let max_s = max(max(s0, s1), max(s2, s3));
+    let cutoff = max_s - depth;
+    let hw = vec4f(
+        select(0.0, max(s0 - cutoff, 0.0), w_lin.x > 0.003),
+        select(0.0, max(s1 - cutoff, 0.0), w_lin.y > 0.003),
+        select(0.0, max(s2 - cutoff, 0.0), w_lin.z > 0.003),
+        select(0.0, max(s3 - cutoff, 0.0), w_lin.w > 0.003),
+    );
+    let hw_sum = hw.x + hw.y + hw.z + hw.w;
+    let bw = mix(w_lin, select(w_lin, hw / hw_sum, hw_sum > 1e-5), clamp(avg_c * 4.0, 0.0, 1.0));
+
+    let albedo = clamp(b0 * bw.x + b1 * bw.y + b2 * bw.z + b3 * bw.w, vec3f(0.0), vec3f(1.0));
+    let ao = clamp(dot(vec4f(0.82) + vec4f(0.18) * heights, bw), 0.2, 1.0);
+    let sun_dir = normalize(select(vec3f(0.3, 0.85, 0.4), draw_u.sun_dir_strength.xyz, dot(draw_u.sun_dir_strength.xyz, draw_u.sun_dir_strength.xyz) > 1e-6));
+    let ndotl = max(dot(gn, sun_dir), 0.0);
+    let lit = albedo * (0.25 * ao + 0.75 * ndotl * max(draw_u.sun_dir_strength.w, 0.25));
+    return vec4f(lit, 1.0);
+}"#
 
 priv fn bgl_entry(binding: u32, vis: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
     pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: vis, kind, aux }
@@ -1321,15 +1508,21 @@ priv fn mk_buf(mut d: pe_gpu_abi.GpuDevice, label: str, size: u64, usage: u32) -
     }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
-priv fn mk_erosion_pipe(
-    mut d: pe_gpu_abi.GpuDevice,
-    label: str,
-    bgl: pe_gpu_abi.BindGroupLayout,
-    entry: str,
-) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
-    let pl = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let sh = d.create_shader_module(label, EROSION_SHADERS_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    d.create_compute_pipeline(pl.id, sh, entry, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+priv fn pack_mat4_le(mut out: Vec<u8>, m: pe_math.Mat4) {
+    let cols: [pe_math.Vec4; 4] = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    for i in 0u64..4u64 {
+        art.push_f32_le(mut out, cols[i].x)
+        art.push_f32_le(mut out, cols[i].y)
+        art.push_f32_le(mut out, cols[i].z)
+        art.push_f32_le(mut out, cols[i].w)
+    }
+}
+
+priv fn pack_camera_uniform_le(clip: pe_math.Mat4, prev_clip: pe_math.Mat4) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128u64)
+    pack_mat4_le(mut out, clip)
+    pack_mat4_le(mut out, prev_clip)
+    out
 }
 
 /// Lazily allocated GPU compute erosion buffers & 6 pipelines matching `shaders.wgsl` bindings 0..=10.
@@ -1348,6 +1541,9 @@ pub struct ErosionGpuResources {
     pub region_mask_buf: pe_gpu_abi.Buffer  // @binding(8) array<f32> (read)
     pub accum_buf: pe_gpu_abi.Buffer        // @binding(9) array<vec4<f32>>
     pub delta_h_buf: pe_gpu_abi.Buffer      // @binding(10) array<f32>
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub shader: pe_gpu_abi.ShaderModule
     pub bind_group: pe_gpu_abi.BindGroup
     pub pipe_rain_and_flux: pe_gpu_abi.ComputePipeline
     pub pipe_water_and_velocity: pe_gpu_abi.ComputePipeline
@@ -1358,6 +1554,35 @@ pub struct ErosionGpuResources {
     pub pending_iterations: u32
     pub current_flags: u32
     pub readback_id: u32
+}
+
+/// Retires every GPU buffer, bind group, layout, shader module, and compute pipeline owned by `ErosionGpuResources`.
+pub fn ErosionGpuResources.retire_all(er: ErosionGpuResources, mut d: pe_gpu_abi.GpuDevice) {
+    for id in [
+        er.bind_group.lease,
+        er.pipe_rain_and_flux.lease,
+        er.pipe_water_and_velocity.lease,
+        er.pipe_erode_and_deposit.lease,
+        er.pipe_advect_and_evaporate.lease,
+        er.pipe_thermal_step.lease,
+        er.pipe_thermal_apply.lease,
+        er.shader.lease,
+        er.pipe_layout.lease,
+        er.bgl.lease,
+        er.uniform_buf.lease,
+        er.height_buf.lease,
+        er.water_buf.lease,
+        er.sediment_buf.lease,
+        er.sediment_next_buf.lease,
+        er.flux_buf.lease,
+        er.vel_buf.lease,
+        er.bedrock_buf.lease,
+        er.region_mask_buf.lease,
+        er.accum_buf.lease,
+        er.delta_h_buf.lease,
+    ] {
+        let _ = d.retire_resource(id)
+    }
 }
 
 pub struct ChunkGpuBuffers {
@@ -1378,10 +1603,18 @@ pub struct TerrainRenderInst {
     pub active: bool
     pub erosion: Option<ErosionGpuResources>
     pub draw_pipe: Option<pe_gpu_abi.RenderPipeline>
+    pub draw_pl: Option<pe_gpu_abi.PipelineLayout>
+    pub draw_shader: Option<pe_gpu_abi.ShaderModule>
     pub draw_bgl: Option<pe_gpu_abi.BindGroupLayout>
     pub draw_bg: Option<pe_gpu_abi.BindGroup>
     pub draw_uniform_buf: Option<pe_gpu_abi.Buffer>
     pub material_params_buf: Option<pe_gpu_abi.Buffer>
+    pub camera_uniform_buf: Option<pe_gpu_abi.Buffer>
+    pub chunk_anchors_buf: Option<pe_gpu_abi.Buffer>
+    pub chunk_anchors_cap: u32
+    pub heightfield_buf: Option<pe_gpu_abi.Buffer>
+    pub heightfield_cap: u32
+    pub heightfield_uploads: u32
     pub chunk_bufs: Vec<ChunkGpuBuffers>
     pub uploaded_digest: str
     pub uploaded_patch_revision: u64
@@ -1389,6 +1622,53 @@ pub struct TerrainRenderInst {
     pub last_synced_patches: u32
     pub total_erosion_dispatches: u32
     pub total_chunk_draws: u32
+}
+
+/// Retires every GPU buffer, pipeline, shader, layout, and bind group owned by `TerrainRenderInst` (0 leaks).
+pub fn TerrainRenderInst.retire_all(mut inst: TerrainRenderInst, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut inst.erosion, Option<ErosionGpuResources>.None) is .Some(er) {
+        er.retire_all(mut d)
+    }
+    if std.mem.replace(mut inst.draw_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = d.retire_resource(bg.lease)
+    }
+    if std.mem.replace(mut inst.draw_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(pipe) {
+        let _ = d.retire_resource(pipe.lease)
+    }
+    if std.mem.replace(mut inst.draw_shader, Option<pe_gpu_abi.ShaderModule>.None) is .Some(sh) {
+        let _ = d.retire_resource(sh.lease)
+    }
+    if std.mem.replace(mut inst.draw_pl, Option<pe_gpu_abi.PipelineLayout>.None) is .Some(pl) {
+        let _ = d.retire_resource(pl.lease)
+    }
+    if std.mem.replace(mut inst.draw_bgl, Option<pe_gpu_abi.BindGroupLayout>.None) is .Some(bgl) {
+        let _ = d.retire_resource(bgl.lease)
+    }
+    if std.mem.replace(mut inst.draw_uniform_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.material_params_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.camera_uniform_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.chunk_anchors_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    if std.mem.replace(mut inst.heightfield_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        let _ = d.retire_resource(b.lease)
+    }
+    let old_chunks = std.mem.replace(mut inst.chunk_bufs, Vec.new<ChunkGpuBuffers>())
+    for ch in move old_chunks {
+        let _ = d.retire_resource(ch.vb.lease)
+        let _ = d.retire_resource(ch.ib.lease)
+    }
+    inst.chunk_anchors_cap = 0u32
+    inst.heightfield_cap = 0u32
+    inst.active = false
+    inst.uploaded_digest = ""
+    inst.uploaded_patch_revision = 0u64
 }
 
 priv fn allocate_erosion_gpu(
@@ -1432,6 +1712,8 @@ priv fn allocate_erosion_gpu(
         bgl_entry(10u32, vis, 2u32, 1u32), // storage rw delta_h
     ]
     let bgl = d.create_bind_group_layout(bgl_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pipe_layout = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shader = d.create_shader_module("terrain.erosion.shaders", EROSION_SHADERS_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let bg_entries: [pe_gpu_abi.BindGroupEntry; 11] = [
         bg_buf_sized(0u32, uniform_buf, u_size.to_u32()),
         bg_buf_sized(1u32, height_buf, 0u32),
@@ -1447,12 +1729,12 @@ priv fn allocate_erosion_gpu(
     ]
     let bind_group = d.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-    let p0 = mk_erosion_pipe(mut d, "terrain.erosion.rain_and_flux", bgl, "rain_and_flux")?
-    let p1 = mk_erosion_pipe(mut d, "terrain.erosion.water_and_velocity", bgl, "water_and_velocity")?
-    let p2 = mk_erosion_pipe(mut d, "terrain.erosion.erode_and_deposit", bgl, "erode_and_deposit")?
-    let p3 = mk_erosion_pipe(mut d, "terrain.erosion.advect_and_evaporate", bgl, "advect_and_evaporate")?
-    let p4 = mk_erosion_pipe(mut d, "terrain.erosion.thermal_step", bgl, "thermal_step")?
-    let p5 = mk_erosion_pipe(mut d, "terrain.erosion.thermal_apply", bgl, "thermal_apply")?
+    let p0 = d.create_compute_pipeline(pipe_layout.id, shader, "rain_and_flux", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p1 = d.create_compute_pipeline(pipe_layout.id, shader, "water_and_velocity", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p2 = d.create_compute_pipeline(pipe_layout.id, shader, "erode_and_deposit", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p3 = d.create_compute_pipeline(pipe_layout.id, shader, "advect_and_evaporate", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p4 = d.create_compute_pipeline(pipe_layout.id, shader, "thermal_step", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let p5 = d.create_compute_pipeline(pipe_layout.id, shader, "thermal_apply", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     ErosionGpuResources {
         cols
@@ -1469,6 +1751,9 @@ priv fn allocate_erosion_gpu(
         region_mask_buf
         accum_buf
         delta_h_buf
+        bgl
+        pipe_layout
+        shader
         bind_group
         pipe_rain_and_flux: p0
         pipe_water_and_velocity: p1
@@ -1537,12 +1822,127 @@ pub fn build_triplanar_params_gpu(spec: TerrainSpec, slots: [u64; 4]) -> Terrain
     }
 }
 
+priv fn TerrainRenderInst.upload_heightfield_gpu(
+    mut inst: TerrainRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    heights: [f32],
+) fails { pe_plugin.PluginError } {
+    if heights.is_empty() { return }
+    let need_bytes = heights.len() * 4u64
+    let need_u32 = need_bytes.to_u32()
+    if inst.heightfield_buf is .None || need_u32 > inst.heightfield_cap {
+        if std.mem.replace(mut inst.heightfield_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(old_hf) {
+            let _ = device.retire_resource(old_hf.lease)
+        }
+        let cap = art.max_u64(need_bytes, 16u64)
+        let hb = mk_buf(mut device, "terrain.live.heightfield", cap, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+        inst.heightfield_buf = .Some(hb)
+        inst.heightfield_cap = cap.to_u32()
+    }
+    if inst.heightfield_buf is .Some(hb) {
+        let bytes = pack_f32_slice_le(heights)
+        device.queue_write_buffer(hb, 0u32, bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        inst.heightfield_uploads += 1u32
+    }
+}
+
+priv fn TerrainRenderInst.ensure_chunk_anchors_buf(
+    mut inst: TerrainRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    chunk_count: u64,
+) fails { pe_plugin.PluginError } {
+    let want_n = art.max_u64(chunk_count, 1u64).to_u32()
+    if inst.chunk_anchors_buf is .Some(_) && want_n <= inst.chunk_anchors_cap {
+        return
+    }
+    if std.mem.replace(mut inst.chunk_anchors_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(old_ab) {
+        let _ = device.retire_resource(old_ab.lease)
+    }
+    let cap_n = art.max_u64(want_n.to_u64(), 4u64)
+    let ab = mk_buf(mut device, "terrain.chunk.anchors", cap_n * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    inst.chunk_anchors_buf = .Some(ab)
+    inst.chunk_anchors_cap = cap_n.to_u32()
+    // Rebind draw bind group so `@binding(3)` points to the resized chunk anchors buffer.
+    if inst.draw_bgl is .Some(bgl) && inst.draw_uniform_buf is .Some(du) && inst.material_params_buf is .Some(mp) && inst.camera_uniform_buf is .Some(cu) {
+        if std.mem.replace(mut inst.draw_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+            let _ = device.retire_resource(old_bg.lease)
+        }
+        let u_draw_size = std.GpuLayout.gpu_size<TerrainDrawUniformGpu>().to_u32()
+        let u_mat_size = std.GpuLayout.gpu_size<TerrainTriplanarParamsGpu>().to_u32()
+        let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            bg_buf_sized(0u32, du, u_draw_size),
+            bg_buf_sized(1u32, mp, u_mat_size),
+            bg_buf_sized(2u32, cu, 128u32),
+            bg_buf_sized(3u32, ab, 0u32),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        inst.draw_bg = .Some(bg)
+    }
+}
+
 /// Pure-Blood WebGPU render plugin encoding compute erosion (`PreCompute`) and
 /// triplanar partition draws (`Opaque`) over `pe-gpu-abi`.
 @derive(Copy, Eq, Show)
 pub struct TerrainRenderPlugin {}
 
-/// Incrementally synchronize GPU vertex/index/material buffers in `inst` from `sim`.
+/// Applies drained `DirtyChunkMeshPatch` records (from `SimState.drain_gpu_chunk_patches()`)
+/// directly to `inst`'s GPU vertex/index/heightfield buffers, reusing allocations in-place.
+pub fn TerrainRenderPlugin.sync_from_patches(
+    mut inst: TerrainRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    patches: [DirtyChunkMeshPatch],
+    spec: Option<TerrainSpec> = .None,
+) -> u32 fails { pe_plugin.PluginError } {
+    if patches.is_empty() { return 0u32 }
+    let uploaded: u32 = 0u32
+    let max_rev = inst.uploaded_patch_revision
+    for pi in 0u64..patches.len() {
+        let p: view DirtyChunkMeshPatch = patches[pi]
+        let ci = p.chunk_index.to_u64()
+        if p.vertex_bytes.is_empty() || p.index_bytes.is_empty() { continue }
+        if ci < inst.chunk_bufs.len() {
+            let vb_len_u32 = p.vertex_bytes.len().to_u32()
+            let ib_len_u32 = p.index_bytes.len().to_u32()
+            if vb_len_u32 > inst.chunk_bufs[ci].vb_capacity {
+                let _ = device.retire_resource(inst.chunk_bufs[ci].vb.lease)
+                let new_cap = art.max_u64(p.vertex_bytes.len(), 16u64)
+                inst.chunk_bufs[ci].vb = mk_buf(mut device, "terrain.chunk.vb", new_cap, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+                inst.chunk_bufs[ci].vb_capacity = new_cap.to_u32()
+            }
+            if ib_len_u32 > inst.chunk_bufs[ci].ib_capacity {
+                let _ = device.retire_resource(inst.chunk_bufs[ci].ib.lease)
+                let new_cap = art.max_u64(p.index_bytes.len(), 16u64)
+                inst.chunk_bufs[ci].ib = mk_buf(mut device, "terrain.chunk.ib", new_cap, gpu.BUF_INDEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+                inst.chunk_bufs[ci].ib_capacity = new_cap.to_u32()
+            }
+            device.queue_write_buffer(inst.chunk_bufs[ci].vb, 0u32, p.vertex_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            device.queue_write_buffer(inst.chunk_bufs[ci].ib, 0u32, p.index_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            inst.chunk_bufs[ci].anchor = p.anchor
+            inst.chunk_bufs[ci].vb_bytes = vb_len_u32
+            inst.chunk_bufs[ci].ib_bytes = ib_len_u32
+            inst.chunk_bufs[ci].index_count = p.index_count
+            inst.chunk_bufs[ci].revision = p.revision
+            if p.revision > max_rev { max_rev = p.revision }
+            if !p.heightfield.heights.is_empty() {
+                inst.upload_heightfield_gpu(mut device, p.heightfield.heights.view_of())?
+            }
+            inst.incremental_chunk_uploads += 1u32
+            uploaded += 1u32
+        }
+    }
+    if uploaded > 0u32 {
+        inst.uploaded_patch_revision = max_rev
+        inst.last_synced_patches = uploaded
+        if spec is .Some(sp) && inst.material_params_buf is .Some(mb) {
+            let slots = patches[0u64].slot_indices
+            let mp = build_triplanar_params_gpu(sp, slots)
+            let mp_bytes = triplanar_params_to_bytes(mp)
+            device.queue_write_buffer(mb, 0u32, mp_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        }
+    }
+    uploaded
+}
+
+/// Incrementally synchronize GPU vertex/index/heightfield/material buffers in `inst` from `sim`.
 /// On initial upload, uploads every active partition; on subsequent crater stamps, undos,
 /// or DataLayer toggles, uploads ONLY partitions whose `chunk_revisions` changed — reusing
 /// existing GPU buffers in-place via `queue_write_buffer` whenever capacity fits!
@@ -1568,7 +1968,11 @@ pub fn TerrainRenderPlugin.sync_from_sim(
 
     let uploaded: u32 = 0u32
     if full_upload {
-        inst.chunk_bufs.clear()
+        let old_chunks = std.mem.replace(mut inst.chunk_bufs, Vec.new<ChunkGpuBuffers>())
+        for ch in move old_chunks {
+            let _ = device.retire_resource(ch.vb.lease)
+            let _ = device.retire_resource(ch.ib.lease)
+        }
         for i in 0u64..n_chunks {
             let ch: view RenderedChunkMesh = chunks_v[i].view()
             let rev = if i < revs_v.len() { revs_v[i] } else { sim.patch_revision }
@@ -1577,8 +1981,8 @@ pub fn TerrainRenderPlugin.sync_from_sim(
             let ib_bytes = pack_u32_slice_le(ch.indices.view_of())
             let vb_cap = art.max_u64(vb_bytes.len(), 16u64)
             let ib_cap = art.max_u64(ib_bytes.len(), 16u64)
-            let vb = mk_buf(mut device, "terrain.chunk.vb", vb_cap, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?
-            let ib = mk_buf(mut device, "terrain.chunk.ib", ib_cap, gpu.BUF_INDEX | gpu.BUF_COPY_DST)?
+            let vb = mk_buf(mut device, "terrain.chunk.vb", vb_cap, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+            let ib = mk_buf(mut device, "terrain.chunk.ib", ib_cap, gpu.BUF_INDEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
             device.queue_write_buffer(vb, 0u32, vb_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
             device.queue_write_buffer(ib, 0u32, ib_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
             inst.chunk_bufs.push(ChunkGpuBuffers {
@@ -1610,13 +2014,15 @@ pub fn TerrainRenderPlugin.sync_from_sim(
             let vb_len_u32 = vb_bytes.len().to_u32()
             let ib_len_u32 = ib_bytes.len().to_u32()
             if vb_len_u32 > inst.chunk_bufs[i].vb_capacity {
+                let _ = device.retire_resource(inst.chunk_bufs[i].vb.lease)
                 let new_cap = art.max_u64(vb_bytes.len(), 16u64)
-                inst.chunk_bufs[i].vb = mk_buf(mut device, "terrain.chunk.vb", new_cap, gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?
+                inst.chunk_bufs[i].vb = mk_buf(mut device, "terrain.chunk.vb", new_cap, gpu.BUF_VERTEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
                 inst.chunk_bufs[i].vb_capacity = new_cap.to_u32()
             }
             if ib_len_u32 > inst.chunk_bufs[i].ib_capacity {
+                let _ = device.retire_resource(inst.chunk_bufs[i].ib.lease)
                 let new_cap = art.max_u64(ib_bytes.len(), 16u64)
-                inst.chunk_bufs[i].ib = mk_buf(mut device, "terrain.chunk.ib", new_cap, gpu.BUF_INDEX | gpu.BUF_COPY_DST)?
+                inst.chunk_bufs[i].ib = mk_buf(mut device, "terrain.chunk.ib", new_cap, gpu.BUF_INDEX | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
                 inst.chunk_bufs[i].ib_capacity = new_cap.to_u32()
             }
             device.queue_write_buffer(inst.chunk_bufs[i].vb, 0u32, vb_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -1632,6 +2038,9 @@ pub fn TerrainRenderPlugin.sync_from_sim(
     }
 
     if uploaded > 0u32 {
+        if sim.field.view() is .Some(fl) {
+            inst.upload_heightfield_gpu(mut device, fl.heights.view_of())?
+        }
         if sim.spec.view() is .Some(sp) {
             let slots: [u64; 4] = if !chunks_v.is_empty() { chunks_v[0u64].view().slot_indices } else { [0u64, 0u64, 0u64, 0u64] }
             let mp = build_triplanar_params_gpu(sp, slots)
@@ -1665,10 +2074,18 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
             active: false
             erosion: .None
             draw_pipe: .None
+            draw_pl: .None
+            draw_shader: .None
             draw_bgl: .None
             draw_bg: .None
             draw_uniform_buf: .None
             material_params_buf: .None
+            camera_uniform_buf: .None
+            chunk_anchors_buf: .None
+            chunk_anchors_cap: 0u32
+            heightfield_buf: .None
+            heightfield_cap: 0u32
+            heightfield_uploads: 0u32
             chunk_bufs: Vec.new<ChunkGpuBuffers>()
             uploaded_digest: ""
             uploaded_patch_revision: 0u64
@@ -1689,52 +2106,102 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
         inst.active = sim.active
         if !sim.active { return }
 
-        // 1. Lazily create terrain triplanar opaque draw pipeline + uniform buffers.
+        // 1. Lazily create terrain triplanar opaque draw pipeline + uniform/anchor buffers.
         if inst.draw_pipe is .None {
             let vis = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
             let u_draw_size = std.GpuLayout.gpu_size<TerrainDrawUniformGpu>()
             let u_mat_size = std.GpuLayout.gpu_size<TerrainTriplanarParamsGpu>()
             let draw_u = mk_buf(mut device, "terrain.draw.uniform", u_draw_size, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
             let mat_u = mk_buf(mut device, "terrain.triplanar.params", u_mat_size, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
-            let bgl = device.create_bind_group_layout([
-                bgl_entry(0u32, vis, 1u32, 0u32),
-                bgl_entry(1u32, vis, 1u32, 0u32),
+            let cam_u = mk_buf(mut device, "terrain.camera.uniform", 128u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+            let anchor_cap = art.max_u64(sim.chunks.view().len(), 4u64)
+            let anchor_b = mk_buf(mut device, "terrain.chunk.anchors", anchor_cap * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+            let bgl = device.create_layout([
+                pe_gpu_abi.Slot.buffer(0u32, vis, pe_gpu_abi.BIND_UNIFORM),
+                pe_gpu_abi.Slot.buffer(1u32, vis, pe_gpu_abi.BIND_UNIFORM),
+                pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_UNIFORM),
+                pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
             ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
             let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
                 bg_buf_sized(0u32, draw_u, u_draw_size.to_u32()),
                 bg_buf_sized(1u32, mat_u, u_mat_size.to_u32()),
+                bg_buf_sized(2u32, cam_u, 128u32),
+                bg_buf_sized(3u32, anchor_b, 0u32),
             ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
             let pl = device.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-            let sh = device.create_shader_module("terrain.triplanar.surface", TERRAIN_DRAW_SHADER_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-            let pipe = device.create_render_pipeline(pl.id, sh, "vs_main", "fs_main", gpu.RenderPipelineDesc {
-                color_format: .Rgba16Float
-                depth_format: .Some(.Depth32Float)
-                vertex_stride: VIZ3_VERTEX_BYTES.to_u32()
-                cull: .Back
-                depth_write: true
-                depth_compare: .GreaterEqual
-                alpha_blend: false
-                samples: 1u32
-            }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            let sh = device.create_shader_module("terrain.triplanar.surface", TERRAIN_LIVE_DRAW_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            let pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+                label: "terrain.triplanar.opaque"
+                layout: pl.id
+                vertex: sh
+                vertex_entry: "vs_main"
+                buffers: [pe_gpu_abi.VertexLayout {
+                    stride: VIZ3_VERTEX_BYTES.to_u32()
+                    step: pe_gpu_abi.STEP_VERTEX
+                    attributes: [
+                        pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 },
+                        pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_UINT32, offset: 12u32, location: 1u32 },
+                        pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_UINT32, offset: 16u32, location: 2u32 },
+                        pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X2, offset: 28u32, location: 3u32 },
+                    ]
+                }]
+                fragment: .Some(sh)
+                fragment_entry: "fs_main"
+                targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+                depth: .Some(pe_gpu_abi.DepthState {
+                    format: pe_gpu_abi.FMT_DEPTH32FLOAT
+                    write: true
+                    compare: pe_gpu_abi.CMP_GREATER_EQUAL
+                })
+                cull: pe_gpu_abi.CULL_NONE
+            }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
             inst.draw_uniform_buf = .Some(draw_u)
             inst.material_params_buf = .Some(mat_u)
+            inst.camera_uniform_buf = .Some(cam_u)
+            inst.chunk_anchors_buf = .Some(anchor_b)
+            inst.chunk_anchors_cap = anchor_cap.to_u32()
             inst.draw_bgl = .Some(bgl)
             inst.draw_bg = .Some(bg)
+            inst.draw_pl = .Some(pl)
+            inst.draw_shader = .Some(sh)
             inst.draw_pipe = .Some(pipe)
         }
 
         // 2. Incrementally sync dirty partition meshes (initial full upload, then dirty-only!).
         let _ = TerrainRenderPlugin.sync_from_sim(mut inst, mut device, sim)?
+        inst.ensure_chunk_anchors_buf(mut device, inst.chunk_bufs.len())?
 
-        // 3. Upload per-frame floating-origin rebased `TerrainDrawUniformGpu` (96B).
+        // 3. Upload per-chunk floating-origin rebased anchors, camera clip matrices, and draw uniform.
+        if inst.chunk_anchors_buf is .Some(ab) {
+            let n_ch = art.max_u64(inst.chunk_bufs.len(), 1u64)
+            let anchor_bytes = Vec.with_capacity<u8>(n_ch * 16u64)
+            if inst.chunk_bufs.is_empty() {
+                art.push_f32_le(mut anchor_bytes, -frame.origin.x)
+                art.push_f32_le(mut anchor_bytes, -frame.origin.y)
+                art.push_f32_le(mut anchor_bytes, -frame.origin.z)
+                art.push_f32_le(mut anchor_bytes, 1.0f32)
+            } else {
+                for i in 0u64..inst.chunk_bufs.len() {
+                    let a = inst.chunk_bufs[i].anchor
+                    art.push_f32_le(mut anchor_bytes, a[0u64] - frame.origin.x)
+                    art.push_f32_le(mut anchor_bytes, a[1u64] - frame.origin.y)
+                    art.push_f32_le(mut anchor_bytes, a[2u64] - frame.origin.z)
+                    art.push_f32_le(mut anchor_bytes, 1.0f32)
+                }
+            }
+            device.queue_write_buffer(ab, 0u32, anchor_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        }
+        if inst.camera_uniform_buf is .Some(cu_buf) {
+            let cu_bytes = pack_camera_uniform_le(frame.clip, frame.previous_clip)
+            device.queue_write_buffer(cu_buf, 0u32, cu_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        }
         if inst.draw_uniform_buf is .Some(du_buf) {
             let chunk_anchor: [f32; 3] = if !inst.chunk_bufs.is_empty() {
                 inst.chunk_bufs[0u64].anchor
             } else {
                 [0.0f32, 0.0f32, 0.0f32]
             }
-            // Rebase chunk origin relative to `frame.origin` for jitter-free floating-origin rendering.
             let rel_x = chunk_anchor[0u64] - frame.origin.x
             let rel_y = chunk_anchor[1u64] - frame.origin.y
             let rel_z = chunk_anchor[2u64] - frame.origin.z
@@ -1742,13 +2209,15 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
                 .Some(sp) => (sp.bounds.min_y, sp.bounds.max_y)
                 .None => (-32.0f32, 160.0f32)
             }
+            let has_clip = frame.clip != pe_math.Mat4.identity()
+            let draw_flags = 1u32 | (if has_clip { 2u32 } else { 0u32 })
             let du = TerrainDrawUniformGpu {
                 chunk_origin: std.simd.f32x4.from_array([rel_x, rel_y, rel_z, 1.0f32])
                 bounds_y: std.simd.f32x4.from_array([min_y, max_y, max_y - min_y, 0.0f32])
                 sun_dir_strength: std.simd.f32x4.from_array([frame.sun_dir.x, frame.sun_dir.y, frame.sun_dir.z, frame.sun_strength])
                 camera_eye_time: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, frame.time_seconds])
                 origin_world: std.simd.f32x4.from_array([frame.origin.x, frame.origin.y, frame.origin.z, 0.0f32])
-                meta_flags: std.simd.u32x4.from_array([inst.chunk_bufs.len().to_u32(), frame.tick, sim.seed, 1u32])
+                meta_flags: std.simd.u32x4.from_array([inst.chunk_bufs.len().to_u32(), frame.tick, sim.seed, draw_flags])
             }
             let du_bytes = draw_uniform_to_bytes(du)
             device.queue_write_buffer(du_buf, 0u32, du_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -1761,6 +2230,9 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
                 .None => true
             }
             if need_alloc {
+                if std.mem.replace(mut inst.erosion, Option<ErosionGpuResources>.None) is .Some(old_er) {
+                    old_er.retire_all(mut device)
+                }
                 let res = allocate_erosion_gpu(mut device, job.cols, job.rows)?
                 let h_bytes = pack_f32_slice_le(job.heights.view_of())
                 let b_bytes = pack_f32_slice_le(job.bedrock.view_of())
@@ -1844,21 +2316,16 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
                 if inst.chunk_bufs.is_empty() { return }
                 let .Some(pipe) = inst.draw_pipe else { return }
                 let .Some(bg) = inst.draw_bg else { return }
-                enc.begin_render_pass("terrain.opaque", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id
-                    color_load: .Load
-                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                    depth_view: ctx.depth_view_id
-                    depth_load: .Load
-                    depth_clear: 0.0f32
-                })
+                let color = [pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP }]
+                let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
+                enc.begin_wide_pass("terrain.opaque", color, .Some(depth), pe_gpu_abi.PassExtra {})
                 enc.set_render_pipeline(pipe)
                 enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
                 for i in 0u64..inst.chunk_bufs.len() {
                     let ch = inst.chunk_bufs[i]
                     enc.set_vertex_buffer(0u32, ch.vb, 0u32, ch.vb_bytes)
                     enc.set_index_buffer(ch.ib, .U32, 0u32, ch.ib_bytes)
-                    enc.draw_indexed(ch.index_count, 1u32, 0u32, 0i32, 0u32)
+                    enc.draw_indexed(ch.index_count, 1u32, 0u32, 0i32, i.to_u32())
                     inst.total_chunk_draws += 1u32
                 }
                 enc.end_render_pass()
@@ -1866,4 +2333,214 @@ impl pe_plugin.RenderPlugin<TerrainSimState, TerrainRenderInst> for TerrainRende
             _ => {}
         }
     }
+}
+
+// ============================================================================
+// Lazy Live `TerrainPresentation` (Mounted in `DesktopEffects` & `WebEffects`)
+// ============================================================================
+
+/// Lazy, zero-allocation-when-dormant GPU terrain presentation mounted in `DesktopEffects`
+/// and `WebEffects`. Allocates 0 GPU resources when the `terrain` plugin is inactive,
+/// incrementally synchronizes dirty heightmap/mesh/splat chunks on runtime craters & edits,
+/// and retires every single GPU lease on `retire_all` (`0` leaks).
+pub struct TerrainPresentation {
+    live: Vec<TerrainRenderInst> = []
+    device_gen: u64 = 0u64
+    pub active: bool = false
+    stepped: bool = false
+    fault: Option<str> = .None
+    pub synced_chunks_total: u64 = 0u64
+    pub last_synced_chunks: u32 = 0u32
+    pub incremental_uploads: u32 = 0u32
+    pub last_patch_revision: u64 = 0u64
+    pub passes_encoded: u64 = 0u64
+}
+
+pub fn TerrainPresentation.has_gpu(p: TerrainPresentation) -> bool {
+    !p.live.is_empty()
+}
+
+pub fn TerrainPresentation.chunk_count(p: TerrainPresentation) -> u64 {
+    if p.live.is_empty() { 0u64 } else { p.live[0u64].chunk_bufs.len() }
+}
+
+pub fn TerrainPresentation.total_chunk_draws(p: TerrainPresentation) -> u32 {
+    if p.live.is_empty() { 0u32 } else { p.live[0u64].total_chunk_draws }
+}
+
+pub fn TerrainPresentation.heightfield_uploads(p: TerrainPresentation) -> u32 {
+    if p.live.is_empty() { 0u32 } else { p.live[0u64].heightfield_uploads }
+}
+
+pub fn TerrainPresentation.chunk_vertex_buffer(p: TerrainPresentation, idx: u64) -> Option<pe_gpu_abi.Buffer> {
+    if p.live.is_empty() || idx >= p.live[0u64].chunk_bufs.len() { return .None }
+    .Some(p.live[0u64].chunk_bufs[idx].vb)
+}
+
+pub fn TerrainPresentation.heightfield_buffer(p: TerrainPresentation) -> Option<pe_gpu_abi.Buffer> {
+    if p.live.is_empty() { return .None }
+    p.live[0u64].heightfield_buf
+}
+
+priv fn TerrainPresentation.ensure_live(
+    mut p: TerrainPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+) -> bool fails { pe_plugin.PluginError } {
+    if !p.live.is_empty() {
+        let pipe_live = match p.live[0u64].draw_pipe {
+            .Some(pipe) => d.leases.is_live(pipe.lease)
+            .None => true
+        }
+        if p.device_gen == d.device_gen && pipe_live {
+            return false
+        }
+        p.retire_all(mut d)
+    }
+    let inst = pe_plugin.RenderPlugin.create(TerrainRenderPlugin {}, mut d)?
+    p.live.push(move inst)
+    p.device_gen = d.device_gen
+    true
+}
+
+/// Prepares live GPU terrain partition buffers, triplanar parameters, camera uniforms, and
+/// optional compute erosion from an immutable `SimState` view (zero allocation when dormant).
+pub fn TerrainPresentation.prepare(
+    mut p: TerrainPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+    sim: SimState,
+    frame: pe_plugin.FrameView,
+) -> Result<(), str> {
+    p.active = false
+    p.stepped = false
+    p.fault = .None
+    p.last_synced_chunks = 0u32
+    if !sim.terrain.active || sim.terrain.chunks.view().is_empty() {
+        return .Ok(())
+    }
+    let _ = p.ensure_live(mut d) catch {
+        why => {
+            p.fault = .Some("create terrain gpu: ${why}")
+            return .Err("create terrain gpu: ${why}")
+        }
+    }
+    pe_plugin.RenderPlugin.prepare(TerrainRenderPlugin {}, mut p.live[0u64], mut d, sim.terrain, frame) catch {
+        why => {
+            p.fault = .Some("prepare terrain gpu: ${why}")
+            return .Err("prepare terrain gpu: ${why}")
+        }
+    }
+    p.last_synced_chunks = p.live[0u64].last_synced_patches
+    p.synced_chunks_total += p.live[0u64].last_synced_patches.to_u64()
+    p.incremental_uploads = p.live[0u64].incremental_chunk_uploads
+    p.last_patch_revision = p.live[0u64].uploaded_patch_revision
+    p.active = p.live[0u64].active && !p.live[0u64].chunk_bufs.is_empty()
+    .Ok(())
+}
+
+/// Drains `sim.drain_gpu_chunk_patches()` from a mutable `SimState`, uploads dirty chunk
+/// vertex/index/heightfield patches to GPU, and prepares uniforms for the upcoming frame.
+pub fn TerrainPresentation.prepare_with_drain(
+    mut p: TerrainPresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut sim: SimState,
+    frame: pe_plugin.FrameView,
+) -> Result<u32, str> {
+    p.active = false
+    p.stepped = false
+    p.fault = .None
+    p.last_synced_chunks = 0u32
+    if !sim.terrain.active || sim.terrain.chunks.view().is_empty() {
+        return .Ok(0u32)
+    }
+    let patches = sim.drain_gpu_chunk_patches()
+    let fresh = p.ensure_live(mut d) catch {
+        why => {
+            p.fault = .Some("create terrain gpu: ${why}")
+            return .Err("create terrain gpu: ${why}")
+        }
+    }
+    let drained_uploads: u32 = 0u32
+    if !fresh && !patches.is_empty() && p.live[0u64].chunk_bufs.len() == sim.terrain.chunks.view().len() {
+        drained_uploads = TerrainRenderPlugin.sync_from_patches(
+            mut p.live[0u64], mut d, patches.view_of(), sim.terrain.spec.view(),
+        ) catch {
+            why => {
+                p.fault = .Some("sync terrain patches: ${why}")
+                return .Err("sync terrain patches: ${why}")
+            }
+        }
+    }
+    pe_plugin.RenderPlugin.prepare(TerrainRenderPlugin {}, mut p.live[0u64], mut d, sim.terrain, frame) catch {
+        why => {
+            p.fault = .Some("prepare terrain gpu: ${why}")
+            return .Err("prepare terrain gpu: ${why}")
+        }
+    }
+    let total_up = drained_uploads + p.live[0u64].last_synced_patches
+    p.last_synced_chunks = total_up
+    p.synced_chunks_total += total_up.to_u64()
+    p.incremental_uploads = p.live[0u64].incremental_chunk_uploads
+    p.last_patch_revision = p.live[0u64].uploaded_patch_revision
+    p.active = p.live[0u64].active && !p.live[0u64].chunk_bufs.is_empty()
+    .Ok(total_up)
+}
+
+/// Encodes `.PreCompute` GPU compute erosion (once per frame) and `.Opaque` live triplanar
+/// terrain chunk draws into the active frame's HDR color & Reverse-Z depth targets.
+pub fn TerrainPresentation.encode(
+    mut p: TerrainPresentation,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_plugin.RenderPassCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    path_shown: bool = false,
+) {
+    if !p.active || p.fault is .Some(_) || p.live.is_empty() || path_shown { return }
+    if stage == .PreCompute {
+        if p.stepped { return }
+        p.stepped = true
+        pe_plugin.RenderPlugin.encode(TerrainRenderPlugin {}, mut p.live[0u64], .PreCompute, mut enc, ctx) catch {
+            why => { p.fault = .Some("encode terrain compute: ${why}") }
+        }
+        return
+    }
+    if stage != .Opaque { return }
+    if ctx.color_view_id == 0u32 || ctx.depth_view_id == 0u32 { return }
+    pe_plugin.RenderPlugin.encode(TerrainRenderPlugin {}, mut p.live[0u64], .Opaque, mut enc, ctx) catch {
+        why => { p.fault = .Some("encode terrain opaque: ${why}"); return }
+    }
+    p.passes_encoded += 1u64
+}
+
+pub fn TerrainPresentation.check(p: TerrainPresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Retires every GPU resource owned by `TerrainPresentation` so teardown leaks 0 GPU leases.
+pub fn TerrainPresentation.retire_all(mut p: TerrainPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    let old = std.mem.replace(mut p.live, Vec.new<TerrainRenderInst>())
+    for item in move old {
+        let inst = move item
+        inst.retire_all(mut d)
+    }
+    p.device_gen = 0u64
+    p.active = false
+    p.stepped = false
+    p.fault = .None
+    p.last_synced_chunks = 0u32
+}
+
+pub fn TerrainPresentation.report_json(p: TerrainPresentation) -> std.json.Value {
+    let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "active", jbool(p.active))
+    jpush_kv(mut ks, mut vs, "allocated", jbool(!p.live.is_empty()))
+    jpush_kv(mut ks, mut vs, "chunks", ju64(p.chunk_count()))
+    jpush_kv(mut ks, mut vs, "syncedChunksTotal", ju64(p.synced_chunks_total))
+    jpush_kv(mut ks, mut vs, "lastSyncedChunks", ju32(p.last_synced_chunks))
+    jpush_kv(mut ks, mut vs, "incrementalUploads", ju32(p.incremental_uploads))
+    jpush_kv(mut ks, mut vs, "lastPatchRevision", ju64(p.last_patch_revision))
+    jpush_kv(mut ks, mut vs, "passesEncoded", ju64(p.passes_encoded))
+    jpush_kv(mut ks, mut vs, "totalChunkDraws", ju32(p.total_chunk_draws()))
+    jpush_kv(mut ks, mut vs, "heightfieldUploads", ju32(p.heightfield_uploads()))
+    jobj(move ks, move vs)
 }

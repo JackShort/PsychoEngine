@@ -14,10 +14,109 @@ priv fn speaker_copy(s:str,mut out:[u8]) -> u32 {
     b.len().to_u32()
 }
 
+priv fn speaker_config_spatial_mode(config_json: str) -> Option<sound.SpatialMode> {
+    if sound.parse_audio_spatial_mode(config_json) is .Some(m) { return .Some(m) }
+    let v = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => return .None }
+    if v.get_view("overlay") is .Some(ov) {
+        if sound.parse_audio_spatial_mode(ov.encode()) is .Some(m) { return .Some(m) }
+    }
+    if v.get_view("base") is .Some(bv) {
+        if sound.parse_audio_spatial_mode(bv.encode()) is .Some(m) { return .Some(m) }
+    }
+    .None
+}
+
+priv fn speaker_control_dispatch(mut player: sound.Playback, text: str) -> Result<str, str> {
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return player.control(text) }
+    let op = match parsed.get_view("op") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    if op == "spatialMode" {
+        let mode_str = match parsed.get_view("mode") {
+            .Some(.Str { value }) => value.clone()
+            _ => "legacy"
+        }
+        let mode = sound.SpatialMode.parse(mode_str)?
+        player.conductor.set_spatial_mode(mode)
+        player.mixer.set_spatial_mode(mode)
+        return .Ok("{\"spatialMode\":\"${mode.as_str()}\"}")
+    }
+    if op == "voipEnable" {
+        let order_n = match parsed.get_view("order") {
+            .Some(v) => (v.as_f64() ?? 1.0).to_u32()
+            .None => 1u32
+        }
+        let max_seats = match parsed.get_view("maxSeats") {
+            .Some(v) => (v.as_f64() ?? 16.0).to_u64()
+            .None => 16u64
+        }
+        let ord = if order_n == 2u32 { sound.AmbisonicOrder.Second } else { sound.AmbisonicOrder.First }
+        player.mixer.enable_voip(ord, max_seats)
+        return .Ok("{\"voipEnabled\":true,\"order\":${if order_n == 2u32 { 2u32 } else { 1u32 }}}")
+    }
+    if op == "voipSeat" {
+        let seat_id = match parsed.get_view("seatId") {
+            .Some(v) => (v.as_f64() ?? 0.0).to_u16()
+            .None => 0u16
+        }
+        let gain = match parsed.get_view("gain") {
+            .Some(v) => (v.as_f64() ?? 1.0).to_f32()
+            .None => 1.0f32
+        }
+        let muted = match parsed.get_view("muted") {
+            .Some(.Bool { value }) => value
+            _ => false
+        }
+        let pos: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+        if parsed.get_view("worldPos") is .Some(.List { items }) && items.len() == 3u64 {
+            pos[0u64] = (items[0u64].as_f64() ?? 0.0).to_f32()
+            pos[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
+            pos[2u64] = (items[2u64].as_f64() ?? -1.0).to_f32()
+        }
+        player.mixer.voip_set_seat_pose(seat_id, pos, gain, muted)
+        return .Ok("{\"ok\":true}")
+    }
+    if op == "voipSubmit" {
+        let seat_id = match parsed.get_view("seatId") {
+            .Some(v) => (v.as_f64() ?? 0.0).to_u16()
+            .None => 0u16
+        }
+        let pcm = Vec.new<f32>()
+        if parsed.get_view("pcm") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                pcm.push((items[i].as_f64() ?? 0.0).to_f32())
+            }
+        }
+        player.mixer.voip_submit_seat_pcm(seat_id, pcm.view_of())
+        return .Ok("{\"ok\":true,\"samples\":${pcm.len()}}")
+    }
+    if op == "applyAcoustics" {
+        let applied = match parsed.get_view("snapshot") {
+            .Some(.Str { value }) => speaker_apply_acoustics_str(mut player, value)
+            .Some(obj) => speaker_apply_acoustics_value(mut player, obj)
+            .None => speaker_apply_acoustics_value(mut player, parsed)
+        }
+        if applied { return .Ok("{\"ok\":true}") }
+        return .Err("Invalid acoustics snapshot")
+    }
+    player.control(text)
+}
+
 @export("pe_speaker_open")
 pub fn pe_speaker_open(config:[u8],mut err:[u8]) -> u64 {
-    match move sound.Playback.open(std.text.from_utf8_lossy(config)) {
-        .Ok(player) => std.hot.box_new<std.Box<Speaker>>(std.Box.new(Speaker {player:move player}))
+    let cfg_str = std.text.from_utf8_lossy(config)
+    match move sound.Playback.open(cfg_str) {
+        .Ok(player) => {
+            if !player.conductor.spatial_sync.is_empty() {
+                player.mixer.apply_spatial_sync(player.conductor.take_spatial_sync())
+            }
+            if speaker_config_spatial_mode(cfg_str) is .Some(sm) {
+                player.conductor.set_spatial_mode(sm)
+                player.mixer.set_spatial_mode(sm)
+            }
+            std.hot.box_new<std.Box<Speaker>>(std.Box.new(Speaker {player:move player}))
+        }
         .Err(e) => {let _=speaker_copy(e,mut err);0u64}
     }
 }
@@ -33,7 +132,7 @@ pub fn pe_speaker_call(h:u64,op:u32,text:[u8],mut out:[u8]) -> i64 {
     let ans:Result<str,str> = match op {
         0u32 => .Ok(p[0u64].player.requests_json())
         1u32 => p[0u64].player.begin()
-        2u32 => p[0u64].player.control(std.text.from_utf8_lossy(text))
+        2u32 => speaker_control_dispatch(mut p[0u64].player, std.text.from_utf8_lossy(text))
         3u32 => .Ok(p[0u64].player.inspect())
         _ => .Err("Invalid device operation")
     }
@@ -227,6 +326,144 @@ pub fn pe_speaker_sync_game_acoustics(h: u64, game_handle: u64) -> bool {
     false
 }
 
+priv fn ac_f32(v: std.json.Value, key: str, fallback: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() { .Some(n) => n.to_f32(), .None => fallback }
+        .None => fallback
+    }
+}
+
+priv fn ac_u32(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 0.0 { n.to_u32() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn ac_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 0.0 { n.to_u64() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn ac_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+priv fn ac_vec3(v: std.json.Value, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    if v.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
+        return [
+            (items[0u64].as_f64() ?? fallback[0u64].to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? fallback[1u64].to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? fallback[2u64].to_f64()).to_f32(),
+        ]
+    }
+    fallback
+}
+
+priv fn speaker_apply_acoustics_value(mut player: sound.Playback, v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let has_fields = v.get_view("rt60") is .Some(_)
+        || v.get_view("directVisible") is .Some(_)
+        || v.get_view("earlyTaps") is .Some(_)
+    if !has_fields { return false }
+
+    let rt60 = match v.get_view("rt60") {
+        .Some(rv) => pe_audio.Rt60Estimate {
+            low: ac_f32(rv, "low", 0.4f32)
+            mid: ac_f32(rv, "mid", 0.35f32)
+            high: ac_f32(rv, "high", 0.25f32)
+            early_to_late_ratio: ac_f32(rv, "earlyToLateRatio", 0.5f32)
+            wet_gain: ac_f32(rv, "wetGain", 0.2f32)
+            mean_free_path: ac_f32(rv, "meanFreePath", 4.0f32)
+            escape_fraction: ac_f32(rv, "escapeFraction", 0.1f32)
+        }
+        .None => pe_audio.Rt60Estimate {
+            low: 0.4f32, mid: 0.35f32, high: 0.25f32,
+            early_to_late_ratio: 0.5f32, wet_gain: 0.2f32,
+            mean_free_path: 4.0f32, escape_fraction: 0.1f32,
+        }
+    }
+
+    let early_taps = Vec.new<pe_audio.EarlyReflectionTap>()
+    if v.get_view("earlyTaps") is .Some(.List { items }) {
+        let cap = if items.len() > 64u64 { 64u64 } else { items.len() }
+        for i in 0u64..cap {
+            let tv = items[i]
+            if !tv.is_object() { continue }
+            early_taps.push(pe_audio.EarlyReflectionTap {
+                delay_s: ac_f32(tv, "delayS", 0.01f32)
+                distance: ac_f32(tv, "distance", 3.43f32)
+                dir: ac_vec3(tv, "dir", [0.0f32, 0.0f32, -1.0f32])
+                gain_low: ac_f32(tv, "gainLow", 0.25f32)
+                gain_mid: ac_f32(tv, "gainMid", 0.22f32)
+                gain_high: ac_f32(tv, "gainHigh", 0.18f32)
+                order: ac_u32(tv, "order", 1u32)
+                group_id: ac_u32(tv, "groupId", 0u32)
+            })
+        }
+    }
+
+    let res = pe_audio.RayAcousticsResult {
+        direct_visible: ac_bool(v, "directVisible", true)
+        direct_distance: ac_f32(v, "directDistance", 1.0f32)
+        direct_delay_s: ac_f32(v, "directDelayS", 0.0f32)
+        direct_dir: ac_vec3(v, "directDir", [0.0f32, 0.0f32, -1.0f32])
+        direct_gain: ac_vec3(v, "directGain", [1.0f32, 1.0f32, 1.0f32])
+        early_taps: move early_taps
+        rt60
+        edc_bin_s: 0.01f32
+        edc_low: Vec.new<f32>()
+        edc_mid: Vec.new<f32>()
+        edc_high: Vec.new<f32>()
+        rays_traced: ac_u32(v, "raysTraced", 0u32)
+        total_bounces: ac_u64(v, "totalBounces", 0u64)
+    }
+
+    if v.get_view("listenerAt") is .Some(.List { items }) && items.len() == 3u64 {
+        player.conductor.spatial_sync.listener_pos = .Some([
+            (items[0u64].as_f64() ?? 0.0).to_f32(),
+            (items[1u64].as_f64() ?? 0.0).to_f32(),
+            (items[2u64].as_f64() ?? 0.0).to_f32(),
+        ])
+    }
+    player.conductor.set_ray_acoustics(move res)
+    player.mixer.apply_spatial_sync(player.conductor.take_spatial_sync())
+    true
+}
+
+priv fn speaker_apply_acoustics_str(mut player: sound.Playback, text: str) -> bool {
+    if text.is_empty() { return false }
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    speaker_apply_acoustics_value(mut player, parsed)
+}
+
+/// Applies a cross-worker serialized `RayAcoustics` snapshot JSON (produced by
+/// `pe_game_acoustics_snapshot_json` on the simulation worker) directly onto `Speaker`'s live
+/// `sound.Conductor` and `sound.Mixer`. Returns `1` on success, `0` on error.
+@export("pe_speaker_apply_acoustics_json")
+pub fn pe_speaker_apply_acoustics_json(speaker_handle: u64, json: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(speaker_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<Speaker>>(speaker_handle, move b) }
+    let p = b.view_of_mut()
+    if json.is_empty() { return 0u32 }
+    if speaker_apply_acoustics_str(mut p[0u64].player, std.text.from_utf8_lossy(json)) {
+        return 1u32
+    }
+    p[0u64].error = "Invalid RayAcoustics snapshot JSON"
+    0u32
+}
+
 /// Enables the zero-allocation 48 kHz `VoipSpatialMixer` inside a live `Speaker`.
 @export("pe_speaker_voip_enable")
 pub fn pe_speaker_voip_enable(h: u64, order: u32, max_seats: u32) -> bool {
@@ -256,4 +493,43 @@ pub fn pe_speaker_voip_submit(h: u64, seat_id: u32, pcm: [f32]) -> bool {
     let p = b.view_of_mut()
     p[0u64].player.mixer.voip_submit_seat_pcm(seat_id.to_u16(), pcm)
     true
+}
+
+test "w12c_7_pe_speaker_control_spatial_mode_and_voip_pcm_exports" {
+    let cfg_b: [u8] = r##"{"rate":48000,"base":{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.2,"gain":0.6,"bus":"effects"}}},"prefs":{"sound":true,"volume":0.8}}"##
+    let err: [u8; 256] = [0u8; 256]
+    let out: [u8; 512] = [0u8; 512]
+    let h = pe_speaker_open(cfg_b, mut err)
+    assert h != 0u64
+    defer { let _ = pe_speaker_close(h) }
+
+    assert pe_speaker_call(h, 1u32, [], mut out) >= 0i64
+    let sm_cmd: [u8] = "{\"op\":\"spatialMode\",\"mode\":\"ambisonicsSoa\"}"
+    let n = pe_speaker_call(h, 2u32, sm_cmd, mut out)
+    assert n > 0i64
+    let reply = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    assert reply.contains("ambisonicsSoa")
+
+    let mode_b: [u8] = "ambisonicsFoa"
+    assert pe_speaker_set_spatial_mode(h, mode_b)
+    assert pe_speaker_voip_enable(h, 2u32, 8u32)
+    assert pe_speaker_voip_seat(h, 3u32, 2.5f32, 0.0f32, -1.0f32, 1.0f32, 0u32)
+
+    let voice = Vec.filled<f32>(960u64, 0.0f32)
+    for i in 0u64..960u64 {
+        voice[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 360.0f32 * i.to_f32() / 48000.0f32)
+    }
+    assert pe_speaker_voip_submit(h, 3u32, voice.view_of())
+
+    let scene_cmd: [u8] = "{\"op\":\"scene\",\"phase\":\"playing\",\"tick\":0}"
+    assert pe_speaker_call(h, 2u32, scene_cmd, mut out) >= 0i64
+    let pcm = Vec.filled<f32>(1024u64, 0.0f32)
+    let rendered = pe_speaker_render(h, 512u32, mut pcm.items.slice_mut(0u64, 1024u64))
+    assert rendered == 1024i64
+    let energy: f64 = 0.0
+    for i in 0u64..1024u64 {
+        assert std.f32.is_finite(pcm[i])
+        energy += (pcm[i] * pcm[i]).to_f64()
+    }
+    assert energy > 0.01
 }

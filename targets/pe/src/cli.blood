@@ -1705,11 +1705,13 @@ priv fn discover_live_node_bin() -> Result<str, engine.EngineFault> needs { std.
         if (std.sys.Fs.exists(n) catch { _ => false }) { return .Ok(n) }
     }
     if std.sys.Env.var("PATH") is .Some(path_env) {
-        let dirs = path_env.split(":")
+        let windows = std.os.target() is .Windows
+        let dirs = path_env.split(if windows { ";" } else { ":" })
+        let exe = if windows { "node.exe" } else { "node" }
         for i in 0u64..dirs.len() {
             let d = dirs[i].trim()
-            if d.is_empty() { continue }
-            let cand = "${d}/node"
+            if d.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), d) { continue }
+            let cand = "${d}/${exe}"
             if (std.sys.Fs.exists(cand) catch { _ => false }) { return .Ok(cand) }
         }
     }
@@ -1726,7 +1728,7 @@ priv fn live_request(
     args_json: str,
     timeout_ms: u64,
 ) -> Result<std.json.Value, engine.EngineFault>
-needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock } {
     let jb = engine.JsonOut.with_capacity(args_json.len() + 128u64)
     jb.push_raw("{\"op\":"); jb.push_str(op)
     jb.push_raw(",\"args\":"); jb.push_raw(args_json)
@@ -1735,6 +1737,15 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let payload = jb.into_str()
     if payload.len() > 16777216u64 {
         return .Err(engine.EngineFault.new("invalid_request", "development request exceeds 16 MiB"))
+    }
+    let max_bytes = match op {
+        "capture" | "selection" => 134217728u64
+        "audioCapture" => 335544320u64
+        _ => 67108864u64
+    }
+    if std.os.target() is .Windows {
+        let line = live_pipe_request(rec.socket, payload, timeout_ms, max_bytes)?
+        return live_decode_response(rec, line)
     }
     let fd = std.sys.Unix.connect(rec.socket) catch {
         _ => return .Err(engine.EngineFault.new("runtime_unavailable", "Development host is unavailable. Check runtime.list"))
@@ -1766,11 +1777,6 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
     let line_opt: Option<str> = .None
-    let max_bytes = match op {
-        "capture" | "selection" => 134217728u64
-        "audioCapture" => 335544320u64
-        _ => 67108864u64
-    }
     let examined = 0u64
     loop {
         let view = rx.view_of()
@@ -1818,6 +1824,10 @@ needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let .Some(line) = line_opt else {
         return .Err(engine.EngineFault.new("runtime_unavailable", "Development host closed connection before replying"))
     }
+    live_decode_response(rec, line)
+}
+
+priv fn live_decode_response(rec: LiveGameDiskRecord, line: str) -> Result<std.json.Value, engine.EngineFault> {
     let resp = engine.parse_json_obj(line)?
     if !engine.j_opt_bool(resp, "ok", false) {
         let emsg = engine.j_opt_str(resp, "error") ?? "Game observation failed"
@@ -1842,7 +1852,7 @@ priv fn live_host_runtime_open(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Execute)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -1937,7 +1947,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std
 
     let instance = "game_${new_random_hex()?}"
     let channel = "local_${new_random_hex()?}"
-    let sock_dir = "/tmp/pe-live-${new_random_hex()?}"
+    let parent = if std.os.target() is .Windows { pe_script.temp_dir() } else { "/tmp" }
+    let sock_dir = "${parent}/pe-live-${new_random_hex()?}"
     std.sys.Fs.create_dir_mode(sock_dir, 448u32) catch {
         _ => return .Err(engine.EngineFault.new("io_error", "cannot create live runtime dir '${sock_dir}'"))
     }
@@ -2026,13 +2037,18 @@ priv fn live_launch_browser(
     sock_dir: str, cfg_path: str, log_path: str,
     move runtime: Option<engine.BrowserPreviewRuntime>,
 ) -> Result<std.json.Value, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
-    let cmd = std.sys.command("/bin/sh")
+needs { std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw } {
+    // Windows has no /bin/sh. Pass each path as a separate argument,
+    // including the host's private diagnostic log.
+    let windows = std.os.target() is .Windows
+    let cmd = std.sys.command(if windows { node_bin.clone() } else { "/bin/sh" })
     if move runtime is .Some(browser) { cmd.env = .Some(move browser.child_env) }
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "exec \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>\"$4\"")
-    std.sys.arg(mut cmd, "_")
-    std.sys.arg(mut cmd, node_bin)
+    if !windows {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "exec \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>\"$4\"")
+        std.sys.arg(mut cmd, "_")
+        std.sys.arg(mut cmd, node_bin)
+    }
     std.sys.arg(mut cmd, host_script)
     std.sys.arg(mut cmd, cfg_path)
     std.sys.arg(mut cmd, log_path)
@@ -2103,7 +2119,7 @@ priv fn live_host_runtime_list(
     mut direct_db: Option<engine.SqliteProjectStore>,
     args: std.json.Value,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Read)?
     let project_root = match svc.folder {
         .Some(f) => f.root.clone()
@@ -2159,7 +2175,7 @@ priv fn live_host_runtime_attach(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Read)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -2223,7 +2239,7 @@ priv fn live_host_runtime_close(
     args: std.json.Value,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let sess = svc.session_with(args, .Execute)?
     let key = engine.extract_request_key(args)?
     let rhash = engine.request_hash(args_json)
@@ -2500,7 +2516,7 @@ priv fn execute_host_runtime_op(
     op: str,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let no_db: Option<engine.SqliteProjectStore> = .None
     execute_host_runtime_op_unlocked("", mut svc, mut no_db, home, op, args_json)
 }
@@ -2513,7 +2529,7 @@ priv fn execute_host_runtime_op_unlocked(
     op: str,
     args_json: str,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
     let args = engine.parse_json_obj(args_json)?
     if op == "runtime.open" { return live_host_runtime_open(pdir, mut svc, mut direct_db, home, args, args_json) }
     if op == "runtime.list" { return live_host_runtime_list(mut svc, mut direct_db, args) }
@@ -2663,10 +2679,43 @@ priv fn discover_profile_gpu_player_bin(home: str, project_dir: Option<str>) -> 
     .None
 }
 
+@derive(Copy, Eq)
+priv struct CliProfileGpuOverrides {
+    lamps: Option<bool> = .None
+    traces: Option<bool> = .None
+    soft_shadows: Option<bool> = .None
+    ddgi: Option<bool> = .None
+    clouds: Option<bool> = .None
+    fog: Option<bool> = .None
+    serialize_passes: Option<bool> = .None
+    vsm: Option<bool> = .None
+    mega_lights: Option<bool> = .None
+    svgf_realtime: Option<bool> = .None
+    vis_binned: Option<bool> = .None
+    hwrt_tlas: Option<bool> = .None
+    hair_groom: Option<bool> = .None
+    rt_translucency: Option<bool> = .None
+    restir_gi_pt: Option<bool> = .None
+    hdr10_display: Option<bool> = .None
+    cross_vendor_upscale: Option<bool> = .None
+}
+
+priv fn push_opt_toggle(mut jb: engine.JsonOut, name: str, ov: Option<bool>, val: bool, default_val: bool) {
+    let emit: Option<bool> = match ov {
+        .Some(v) => .Some(v)
+        .None => if val != default_val { .Some(val) } else { .None }
+    }
+    if emit is .Some(v) {
+        jb.push_raw(",\"${name}\":")
+        jb.push_bool(v)
+    }
+}
+
 priv fn profile_gpu_worker_req_json(
     opts: engine.ProfileGpuOptions,
     project_dir: Option<str>,
     scene_name: Option<str>,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
 ) -> str {
     let jb = engine.JsonOut.with_capacity(512u64)
     jb.push_raw("{\"op\":\"profile.gpu\",\"dissect\":")
@@ -2677,34 +2726,25 @@ priv fn profile_gpu_worker_req_json(
     jb.push_u64(opts.height.to_u64())
     jb.push_raw(",\"frames\":")
     jb.push_u64(opts.frames.to_u64())
-    jb.push_raw(",\"lamps\":")
-    jb.push_bool(opts.toggles.lamps)
-    jb.push_raw(",\"traces\":")
-    jb.push_bool(opts.toggles.traces)
-    jb.push_raw(",\"softShadows\":")
-    jb.push_bool(opts.toggles.soft_shadows)
-    jb.push_raw(",\"ddgi\":")
-    jb.push_bool(opts.toggles.ddgi)
-    jb.push_raw(",\"clouds\":")
-    jb.push_bool(opts.toggles.clouds)
-    jb.push_raw(",\"fog\":")
-    jb.push_bool(opts.toggles.fog)
-    jb.push_raw(",\"serializePasses\":")
-    jb.push_bool(opts.toggles.serialize_passes)
-    jb.push_raw(",\"visBinned\":")
-    jb.push_bool(opts.toggles.vis_binned)
-    jb.push_raw(",\"hwrtTlas\":")
-    jb.push_bool(opts.toggles.hwrt_tlas)
-    jb.push_raw(",\"hairGroom\":")
-    jb.push_bool(opts.toggles.hair_groom)
-    jb.push_raw(",\"rtTranslucency\":")
-    jb.push_bool(opts.toggles.rt_translucency)
-    jb.push_raw(",\"restirGiPt\":")
-    jb.push_bool(opts.toggles.restir_gi_pt)
-    jb.push_raw(",\"hdr10Display\":")
-    jb.push_bool(opts.toggles.hdr10_display)
-    jb.push_raw(",\"crossVendorUpscale\":")
-    jb.push_bool(opts.toggles.cross_vendor_upscale)
+    // Only emit explicit / non-default toggle overrides so the host preserves `game.json`
+    // `environment.renderToggles` baselines unless explicitly overridden by CLI/MCP flags.
+    push_opt_toggle(mut jb, "lamps", ov.lamps, opts.toggles.lamps, true)
+    push_opt_toggle(mut jb, "traces", ov.traces, opts.toggles.traces, true)
+    push_opt_toggle(mut jb, "softShadows", ov.soft_shadows, opts.toggles.soft_shadows, true)
+    push_opt_toggle(mut jb, "ddgi", ov.ddgi, opts.toggles.ddgi, true)
+    push_opt_toggle(mut jb, "clouds", ov.clouds, opts.toggles.clouds, true)
+    push_opt_toggle(mut jb, "fog", ov.fog, opts.toggles.fog, true)
+    push_opt_toggle(mut jb, "serializePasses", ov.serialize_passes, opts.toggles.serialize_passes, false)
+    push_opt_toggle(mut jb, "vsm", ov.vsm, opts.toggles.vsm, false)
+    push_opt_toggle(mut jb, "megaLights", ov.mega_lights, opts.toggles.mega_lights, false)
+    push_opt_toggle(mut jb, "svgfRealtime", ov.svgf_realtime, opts.toggles.svgf_realtime, false)
+    push_opt_toggle(mut jb, "visBinned", ov.vis_binned, opts.toggles.vis_binned, false)
+    push_opt_toggle(mut jb, "hwrtTlas", ov.hwrt_tlas, opts.toggles.hwrt_tlas, false)
+    push_opt_toggle(mut jb, "hairGroom", ov.hair_groom, opts.toggles.hair_groom, false)
+    push_opt_toggle(mut jb, "rtTranslucency", ov.rt_translucency, opts.toggles.rt_translucency, false)
+    push_opt_toggle(mut jb, "restirGiPt", ov.restir_gi_pt, opts.toggles.restir_gi_pt, false)
+    push_opt_toggle(mut jb, "hdr10Display", ov.hdr10_display, opts.toggles.hdr10_display, false)
+    push_opt_toggle(mut jb, "crossVendorUpscale", ov.cross_vendor_upscale, opts.toggles.cross_vendor_upscale, false)
     if project_dir is .Some(dir) && !dir.is_empty() {
         jb.push_raw(",\"project\":")
         jb.push_str(dir)
@@ -2726,6 +2766,7 @@ priv fn run_native_profile_gpu(
     project_dir: Option<str>,
     scene_name: Option<str>,
     require_gpu: bool,
+    ov: CliProfileGpuOverrides = CliProfileGpuOverrides {},
 ) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let player_opt = discover_profile_gpu_player_bin(home, project_dir)
     let .Some(player_bin) = player_opt else {
@@ -2750,7 +2791,7 @@ priv fn run_native_profile_gpu(
     let worker = CinemaWarmNativeWorker.spawn(player_bin, work_dir, opts.width, opts.height)?
     let workers = Vec.with_capacity<CinemaWarmNativeWorker>(1u64)
     workers.push(move worker)
-    let req_json = profile_gpu_worker_req_json(opts, project_dir, scene_name)
+    let req_json = profile_gpu_worker_req_json(opts, project_dir, scene_name, ov)
     let res = cinema_worker_request(mut workers, req_json, 300_000_000_000u64)
     cinema_drop_workers(move workers)
     let reply = res?
@@ -2791,12 +2832,32 @@ priv fn try_mcp_profile_gpu_call(
         .Ok(parsed) => move parsed
         .Err(f) => return .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
     }
+    let ov = CliProfileGpuOverrides {}
+    if engine.parse_json_obj(payload) is .Ok(pv) {
+        if pv.get_view("vsm") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.vsm = b; ov.vsm = .Some(b) }
+        if pv.get_view("megaLights") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.mega_lights = b; ov.mega_lights = .Some(b) }
+        if pv.get_view("svgfRealtime") is .Some(v) && v.as_bool() is .Some(b) { opts.toggles.svgf_realtime = b; ov.svgf_realtime = .Some(b) }
+        if pv.get_view("lamps") is .Some(v) && v.as_bool() is .Some(b) { ov.lamps = .Some(b) }
+        if pv.get_view("traces") is .Some(v) && v.as_bool() is .Some(b) { ov.traces = .Some(b) }
+        if pv.get_view("softShadows") is .Some(v) && v.as_bool() is .Some(b) { ov.soft_shadows = .Some(b) }
+        if pv.get_view("ddgi") is .Some(v) && v.as_bool() is .Some(b) { ov.ddgi = .Some(b) }
+        if pv.get_view("clouds") is .Some(v) && v.as_bool() is .Some(b) { ov.clouds = .Some(b) }
+        if pv.get_view("fog") is .Some(v) && v.as_bool() is .Some(b) { ov.fog = .Some(b) }
+        if pv.get_view("serializePasses") is .Some(v) && v.as_bool() is .Some(b) { ov.serialize_passes = .Some(b) }
+        if pv.get_view("visBinned") is .Some(v) && v.as_bool() is .Some(b) { ov.vis_binned = .Some(b) }
+        if pv.get_view("hwrtTlas") is .Some(v) && v.as_bool() is .Some(b) { ov.hwrt_tlas = .Some(b) }
+        if pv.get_view("hairGroom") is .Some(v) && v.as_bool() is .Some(b) { ov.hair_groom = .Some(b) }
+        if pv.get_view("rtTranslucency") is .Some(v) && v.as_bool() is .Some(b) { ov.rt_translucency = .Some(b) }
+        if pv.get_view("restirGiPt") is .Some(v) && v.as_bool() is .Some(b) { ov.restir_gi_pt = .Some(b) }
+        if pv.get_view("hdr10Display") is .Some(v) && v.as_bool() is .Some(b) { ov.hdr10_display = .Some(b) }
+        if pv.get_view("crossVendorUpscale") is .Some(v) && v.as_bool() is .Some(b) { ov.cross_vendor_upscale = .Some(b) }
+    }
     if proj_opt is .None {
         if svc.folder is .Some(folder) {
             proj_opt = .Some(folder.root.clone())
         }
     }
-    let res = run_native_profile_gpu(home, opts, proj_opt, scene_opt, opts.gpu)
+    let res = run_native_profile_gpu(home, opts, proj_opt, scene_opt, opts.gpu, ov)
     match res {
         .Ok(val) => .Some(mcp_stdio_tool_reply(id_json, val, false))
         .Err(f) => .Some(mcp_stdio_tool_reply(id_json, f.to_envelope_json(tname), true))
@@ -2809,7 +2870,7 @@ priv fn try_mcp_host_runtime_call(
     home: str,
     trimmed: str,
 ) -> Option<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -2855,7 +2916,7 @@ fn execute_host_script(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, payload_json: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     svc.run_script_hosted(payload_json, |mut s: engine.EngineService, cop: str, cargs: str| -> Result<str, engine.EngineFault> {
         if cop == "build.create" && !s.jobs.has_worker && s.folder is .Some(_) {
             execute_sync_build_create(mut s, cargs)
@@ -2919,7 +2980,7 @@ priv fn dispatch_program(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if browser_game_operation(svc, op, payload) {
         execute_host_runtime_op(mut svc, home, op, payload)
     } else if op == "script.run" {
@@ -2977,7 +3038,7 @@ priv fn try_mcp_execution_call(
     trimmed: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Option<str>
-needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Clock, std.sys.Random, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw } {
     if svc.folder is .None { return .None }
     let .Ok(req) = engine.parse_json_obj(trimmed) else { return .None }
     if (engine.j_opt_str(req, "jsonrpc") ?? "") != "2.0" { return .None }
@@ -3241,7 +3302,7 @@ priv fn execute_pe_play_cli(
     args: [str],
 ) -> Result<str, engine.EngineFault>
 needs {
-    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net,
+    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net,
     std.sys.Random, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw,
 } {
     if !svc.allowed_grants.has(.Execute) {
@@ -3518,7 +3579,7 @@ pub fn run_mcp_stdio(
 ) -> Result<(), engine.EngineFault>
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
-    std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
+    std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
     run_mcp_stdio_with(
@@ -3544,7 +3605,7 @@ priv fn run_mcp_stdio_with(
 ) -> Result<(), engine.EngineFault>
 needs {
     std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
-    std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock,
+    std.sys.Unix, pe.ffi.pipe.PipeRaw, std.sys.Net, std.sys.Random, std.sys.Clock,
     pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
 } {
     let mcp = engine.McpServer.compact(domains, initial_session, include_output_schema)
@@ -4302,7 +4363,7 @@ priv fn preserve_leading_session_in_argv(args: [str], lead_session: Option<str>)
 pub fn execute_cli(raw_args: [str]) -> CliOutcome
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
-    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
 } {
     execute_cli_core(
         raw_args,
@@ -4361,7 +4422,7 @@ priv fn execute_cli_core(
 ) -> CliOutcome
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
-    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw,
 } {
     let pretty = has_flag(raw_args, "--pretty")
 
@@ -4546,35 +4607,44 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
 
     // 4b. profile.gpu [--dissect] [--project DIR] [--scene NAME] [--gpu] [--no-gpu]
     //                 [--no-lamps] [--no-traces] [--no-soft-shadows] [--no-ddgi]
-    //                 [--no-clouds] [--no-fog] [--serialize-passes] [--w10-all] [--width W] [--height H] [--frames N]
+    //                 [--no-clouds] [--no-fog] [--serialize-passes]
+    //                 [--vsm] [--no-vsm] [--mega-lights] [--no-mega-lights] [--svgf-realtime] [--no-svgf-realtime]
+    //                 [--w10-all] [--width W] [--height H] [--frames N]
     if op == "profile.gpu" {
         let opts = engine.ProfileGpuOptions {}
+        let ov = CliProfileGpuOverrides {}
         let want_gpu = has_flag(args.view_of(), "--gpu")
         let force_cpu = has_flag(args.view_of(), "--no-gpu")
         opts.gpu = want_gpu
         if has_flag(args.view_of(), "--dissect") { opts.dissect = true }
-        if has_flag(args.view_of(), "--no-lamps") { opts.toggles.lamps = false }
-        if has_flag(args.view_of(), "--no-traces") { opts.toggles.traces = false }
-        if has_flag(args.view_of(), "--no-soft-shadows") { opts.toggles.soft_shadows = false }
-        if has_flag(args.view_of(), "--no-ddgi") { opts.toggles.ddgi = false }
-        if has_flag(args.view_of(), "--no-clouds") { opts.toggles.clouds = false }
-        if has_flag(args.view_of(), "--no-fog") { opts.toggles.fog = false }
-        if has_flag(args.view_of(), "--serialize-passes") { opts.toggles.serialize_passes = true }
-        if has_flag(args.view_of(), "--vis-binned") { opts.toggles.vis_binned = true }
-        if has_flag(args.view_of(), "--hwrt-tlas") { opts.toggles.hwrt_tlas = true }
-        if has_flag(args.view_of(), "--hair-groom") { opts.toggles.hair_groom = true }
-        if has_flag(args.view_of(), "--rt-translucency") { opts.toggles.rt_translucency = true }
-        if has_flag(args.view_of(), "--restir-gi-pt") { opts.toggles.restir_gi_pt = true }
-        if has_flag(args.view_of(), "--hdr10-display") { opts.toggles.hdr10_display = true }
-        if has_flag(args.view_of(), "--cross-vendor-upscale") { opts.toggles.cross_vendor_upscale = true }
+        if has_flag(args.view_of(), "--no-lamps") { opts.toggles.lamps = false; ov.lamps = .Some(false) }
+        if has_flag(args.view_of(), "--no-traces") { opts.toggles.traces = false; ov.traces = .Some(false) }
+        if has_flag(args.view_of(), "--no-soft-shadows") { opts.toggles.soft_shadows = false; ov.soft_shadows = .Some(false) }
+        if has_flag(args.view_of(), "--no-ddgi") { opts.toggles.ddgi = false; ov.ddgi = .Some(false) }
+        if has_flag(args.view_of(), "--no-clouds") { opts.toggles.clouds = false; ov.clouds = .Some(false) }
+        if has_flag(args.view_of(), "--no-fog") { opts.toggles.fog = false; ov.fog = .Some(false) }
+        if has_flag(args.view_of(), "--serialize-passes") { opts.toggles.serialize_passes = true; ov.serialize_passes = .Some(true) }
+        if has_flag(args.view_of(), "--vsm") { opts.toggles.vsm = true; ov.vsm = .Some(true) }
+        if has_flag(args.view_of(), "--no-vsm") { opts.toggles.vsm = false; ov.vsm = .Some(false) }
+        if has_flag(args.view_of(), "--mega-lights") { opts.toggles.mega_lights = true; ov.mega_lights = .Some(true) }
+        if has_flag(args.view_of(), "--no-mega-lights") { opts.toggles.mega_lights = false; ov.mega_lights = .Some(false) }
+        if has_flag(args.view_of(), "--svgf-realtime") { opts.toggles.svgf_realtime = true; ov.svgf_realtime = .Some(true) }
+        if has_flag(args.view_of(), "--no-svgf-realtime") { opts.toggles.svgf_realtime = false; ov.svgf_realtime = .Some(false) }
+        if has_flag(args.view_of(), "--vis-binned") { opts.toggles.vis_binned = true; ov.vis_binned = .Some(true) }
+        if has_flag(args.view_of(), "--hwrt-tlas") { opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true) }
+        if has_flag(args.view_of(), "--hair-groom") { opts.toggles.hair_groom = true; ov.hair_groom = .Some(true) }
+        if has_flag(args.view_of(), "--rt-translucency") { opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true) }
+        if has_flag(args.view_of(), "--restir-gi-pt") { opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true) }
+        if has_flag(args.view_of(), "--hdr10-display") { opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true) }
+        if has_flag(args.view_of(), "--cross-vendor-upscale") { opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true) }
         if has_flag(args.view_of(), "--w10-all") {
-            opts.toggles.vis_binned = true
-            opts.toggles.hwrt_tlas = true
-            opts.toggles.hair_groom = true
-            opts.toggles.rt_translucency = true
-            opts.toggles.restir_gi_pt = true
-            opts.toggles.hdr10_display = true
-            opts.toggles.cross_vendor_upscale = true
+            opts.toggles.vis_binned = true; ov.vis_binned = .Some(true)
+            opts.toggles.hwrt_tlas = true; ov.hwrt_tlas = .Some(true)
+            opts.toggles.hair_groom = true; ov.hair_groom = .Some(true)
+            opts.toggles.rt_translucency = true; ov.rt_translucency = .Some(true)
+            opts.toggles.restir_gi_pt = true; ov.restir_gi_pt = .Some(true)
+            opts.toggles.hdr10_display = true; ov.hdr10_display = .Some(true)
+            opts.toggles.cross_vendor_upscale = true; ov.cross_vendor_upscale = .Some(true)
         }
         if want_gpu {
             opts.width = 640u32
@@ -4605,7 +4675,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
                 },
             )
         } else {
-            run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu)
+            run_native_profile_gpu(home, opts, project_dir, scene_name, want_gpu, ov)
         }
         return match out {
             .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
@@ -7499,9 +7569,9 @@ pub fn HostServer.finish(mut srv: HostServer) -> str needs { std.sys.Poll, std.s
 }
 
 priv fn run_pe_host_cli(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>, pretty: bool) -> CliOutcome
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pe_script.ScriptDlRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pe.ffi.net_tls.NetTlsRaw, pe_script.ScriptDlRaw } {
     if args.len() > 0u64 && args[0u64] == "__network" {
-        let code = run_network_worker_process(args[1u64..args.len()], stop_sig_fd, network_source_only)
+        let code = run_network_worker_process_quic(args[1u64..args.len()], stop_sig_fd, network_source_only)
         return CliOutcome { exit_code: code, output_json: .None, output_text: .None, pretty: false }
     }
     if has_flag(args, "--help") || has_flag(args, "-h") {

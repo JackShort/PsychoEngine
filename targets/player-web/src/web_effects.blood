@@ -16,8 +16,13 @@ struct WebEffects {
     // #if pe-destruction
     debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
     // #endif pe-destruction
+    // #if pe-terrain
+    terrain: pe_terrain.TerrainPresentation = pe_terrain.TerrainPresentation {}
+    // #endif pe-terrain
     // #if pe-pcg
     pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    pcg_recipe_digest: str = ""
+    pcg_auto_queued_count: u64 = 0u64
     // #endif pe-pcg
     ready: bool = false
 }
@@ -26,7 +31,43 @@ struct WebEffects {
 fn WebEffects.queue_pcg_scatter(mut fx: WebEffects, id: str, move plan: pe_pcg.GpuPcgPlan) {
     fx.pcg.queue_plan(id, move plan)
 }
+
+/// Extracts & auto-queues compiled `GpuPcgPlan`s from `project.scene.recipes` (`pcg.*`,
+/// `geometry.scatter.*`, or `geometry.output.*` PCG/scatter specs), keyed by deterministic
+/// recipe+terrain BLAKE3 digest so GPU scatter dispatches once per edit and remains idle otherwise.
+fn WebEffects.sync_project_pcg(
+    mut fx: WebEffects,
+    project: world.Project,
+    terrain_override: Option<view world.Terrain> = .None,
+) -> Result<u64, str> {
+    let terrain = match terrain_override {
+        .Some(t) => t.clone_terrain()
+        .None => project.game.terrain_or_default()
+    }
+    let water_y = project.game.environment.water_y
+    web_sync_recipes_pcg(mut fx.pcg, mut fx.pcg_recipe_digest, mut fx.pcg_auto_queued_count, project.scene.recipes, terrain, water_y)
+}
 // #endif pe-pcg
+
+// #if pe-terrain
+/// Drains dirty GPU chunk patches (`drain_gpu_chunk_patches`) directly from a mutable
+/// `pe_terrain.SimState` and updates live GPU vertex/index/heightfield buffers.
+fn WebEffects.prepare_terrain_with_drain(
+    mut fx: WebEffects,
+    mut k: pe_render.Keeper,
+    rs: pe_stage.RunningScene,
+    mut sim: pe_terrain.SimState,
+    alpha: f32,
+) -> Result<u32, str> {
+    let restart_terrain = !fx.terrain.active
+    let frame = rs.painter.frame_view(rs.picture, restart_terrain)
+    frame.tick = sim.terrain.tick
+    frame.alpha = alpha
+    frame.restart = restart_terrain
+    frame.origin = rs.picture.origin.truncate()
+    fx.terrain.prepare_with_drain(mut k.dev, mut sim, frame)
+}
+// #endif pe-terrain
 
 fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #if pe-atmosphere
@@ -36,25 +77,41 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     fx.fluids.retire_all(mut d)
     fx.wet = false
     // #endif pe-fluids
+    // #if pe-destruction
+    fx.debris.retire_all(mut d)
+    // #endif pe-destruction
+    // #if pe-terrain
+    fx.terrain.retire_all(mut d)
+    // #endif pe-terrain
     // #if pe-pcg
     fx.pcg.retire_all(mut d)
+    fx.pcg_recipe_digest = ""
     // #endif pe-pcg
 }
 
 fn WebEffects.precompile(
     mut fx: WebEffects, mut k: pe_render.Keeper, painter: pe_render.Painter, plugins: WebPluginSet,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
+    let _ = project
     // #if pe-destruction
     if !plugins.slots.is_empty() && plugins.slots[0u64].destruction is .Some(_) {
         fx.debris.precompile(mut k.dev, painter.plugin_frame_layout())?
     }
     // #endif pe-destruction
+    // #if pe-pcg
+    if project is .Some(proj) {
+        let _ = fx.sync_project_pcg(proj, .None)?
+    }
+    // #endif pe-pcg
     .Ok(())
 }
 
 fn WebEffects.prepare(
     mut fx: WebEffects, mut k: pe_render.Keeper, rs: pe_stage.RunningScene, plugins: WebPluginSet, alpha: f32,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
+    let _ = project
     // #if pe-atmosphere
     let restart_atmo = !fx.atmosphere.active
     fx.atmosphere.active = false
@@ -94,9 +151,27 @@ fn WebEffects.prepare(
         fx.debris.prepare_state(mut k, rs.painter, rs.picture, state.game, alpha, rs.options.binding)?
     }
     // #endif pe-destruction
+    // #if pe-terrain
+    let restart_terrain = !fx.terrain.active
+    fx.terrain.active = false
+    if !plugins.slots.is_empty() && plugins.slots[0u64].terrain is .Some(slot) {
+        let state: view pe_terrain.SimState = slot.view()
+        if state.terrain.active && !state.terrain.chunks.view().is_empty() {
+            let tframe = rs.painter.frame_view(rs.picture, restart_terrain)
+            tframe.tick = state.terrain.tick
+            tframe.alpha = alpha
+            tframe.restart = restart_terrain
+            tframe.origin = rs.picture.origin.truncate()
+            fx.terrain.prepare(mut k.dev, state, tframe)?
+        }
+    }
+    // #endif pe-terrain
     // #if pe-pcg
-    if fx.pcg.has_pending() {
-        fx.pcg.prepare(mut k.dev)?
+    if project is .Some(proj) {
+        let _ = fx.sync_project_pcg(proj, .Some(rs.picture.terrain))?
+    }
+    if fx.pcg.has_pending() || fx.pcg.has_gpu() {
+        fx.pcg.prepare(mut k.dev, .Some(rs.painter.plugin_frame_layout()))?
     }
     // #endif pe-pcg
     fx.ready = true
@@ -108,8 +183,11 @@ fn WebEffects.encode(
     mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
     // #if pe-pcg
-    fx.pcg.encode(point, mut e)
+    fx.pcg.encode(point, mut e, .Some(ctx.pass_ctx), .Some(ctx.frame_group), ctx.path_shown)
     // #endif pe-pcg
+    // #if pe-terrain
+    fx.terrain.encode(point, ctx.pass_ctx, mut e, ctx.path_shown)
+    // #endif pe-terrain
     // #if pe-atmosphere
     fx.atmosphere.encode(point, ctx, mut e, mut d)
     // #endif pe-atmosphere
@@ -137,6 +215,9 @@ fn WebEffects.check(fx: WebEffects) -> Result<(), str> {
     // #if pe-destruction
     if fx.debris.active { fx.debris.check()? }
     // #endif pe-destruction
+    // #if pe-terrain
+    if fx.terrain.active { fx.terrain.check()? }
+    // #endif pe-terrain
     // #if pe-pcg
     fx.pcg.check()?
     // #endif pe-pcg
@@ -152,4 +233,347 @@ fn WebEffects.camera(
             fx.encode(point, ctx, mut e, mut d)
         }, false, .Some(seconds))?
     fx.check()
+}
+
+// #if pe-pcg
+priv fn web_pcg_j_f32(v: std.json.Value, key: str) -> Option<f32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) => .Some(f.to_f32())
+        _ => .None
+    }
+}
+
+priv fn web_pcg_j_u32(v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    match x.as_f64() {
+        .Some(f) if std.f64.is_finite(f) && f >= 0.0 => .Some(f.to_u32())
+        _ => .None
+    }
+}
+
+priv fn web_pcg_j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_bool()
+}
+
+priv fn web_pcg_j_bounds4(v: std.json.Value, key: str) -> Option<[f32; 4]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 4u64 { return .None }
+    let x0 = (items[0u64].as_f64() ?? return .None).to_f32()
+    let z0 = (items[1u64].as_f64() ?? return .None).to_f32()
+    let x1 = (items[2u64].as_f64() ?? return .None).to_f32()
+    let z1 = (items[3u64].as_f64() ?? return .None).to_f32()
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1) {
+        return .None
+    }
+    if x0 < x1 && z0 < z1 { .Some([x0, z0, x1, z1]) } else { .None }
+}
+
+priv fn web_pcg_j_range2(v: std.json.Value, key: str) -> Option<[f32; 2]> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    if items.len() < 2u64 { return .None }
+    let a = (items[0u64].as_f64() ?? return .None).to_f32()
+    let b = (items[1u64].as_f64() ?? return .None).to_f32()
+    if std.f32.is_finite(a) && std.f32.is_finite(b) && a <= b { .Some([a, b]) } else { .None }
+}
+
+priv fn web_pcg_recipe_is_scatter_candidate(key: str, raw: str) -> bool {
+    if key.starts_with("pcg.") || key.starts_with("geometry.scatter.") {
+        return !raw.trim().is_empty()
+    }
+    if key.starts_with("geometry.output.") {
+        return raw.contains("\"kind\":\"pcg\"") || raw.contains("\"kind\": \"pcg\"")
+            || raw.contains("\"kind\":\"scatter\"") || raw.contains("\"kind\": \"scatter\"")
+            || raw.contains("\"gpuPlan\"")
+    }
+    false
+}
+
+priv fn web_pcg_apply_node_filters(node: std.json.Value, mut g: pe_pcg.GpuPcgGraph, mut has_bounds: bool) -> bool {
+    let ntype = match node.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ntype == "sample" || ntype == "scatter" || ntype == "grid" {
+        if web_pcg_j_bounds4(node, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+        if web_pcg_j_u32(node, "seed") is .Some(s) { g.seed = s }
+        if web_pcg_j_u32(node, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+        if web_pcg_j_u32(node, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+        if web_pcg_j_u32(node, "count") is .Some(cnt) && cnt > 0u32 {
+            let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+            if web_pcg_j_u32(node, "gridNx") is .None { g.grid_nx = side }
+            if web_pcg_j_u32(node, "gridNz") is .None { g.grid_nz = side }
+        }
+        if web_pcg_j_f32(node, "spacing") is .Some(sp) && sp > 0.05f32 && has_bounds && web_pcg_j_u32(node, "gridNx") is .None && web_pcg_j_u32(node, "count") is .None {
+            let nx = std.num.clamp(std.f32.ceil((g.bounds[2u64] - g.bounds[0u64]) / sp).to_u32(), 4u32, 256u32)
+            let nz = std.num.clamp(std.f32.ceil((g.bounds[3u64] - g.bounds[1u64]) / sp).to_u32(), 4u32, 256u32)
+            g.grid_nx = nx
+            g.grid_nz = nz
+        }
+        if web_pcg_j_f32(node, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+        if web_pcg_j_f32(node, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+        if web_pcg_j_f32(node, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    }
+    if web_pcg_j_range2(node, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if web_pcg_j_f32(node, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if web_pcg_j_f32(node, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if web_pcg_j_f32(node, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if web_pcg_j_bool(node, "alignNormal") is .Some(an) { g.align_normal = an }
+    if web_pcg_j_range2(node, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if web_pcg_j_range2(node, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if web_pcg_j_range2(node, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if web_pcg_j_f32(node, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if web_pcg_j_f32(node, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if web_pcg_j_f32(node, "offset") is .Some(yo) { g.y_offset = yo }
+    if web_pcg_j_u32(node, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if web_pcg_j_u32(node, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if web_pcg_j_u32(node, "materialId") is .Some(mat) { g.material_id = mat }
+    has_bounds
+}
+
+priv fn web_pcg_compile_recipe_plan(
+    key: str,
+    raw: str,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Option<pe_pcg.GpuPcgPlan> {
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    if !v.is_object() { return .None }
+    let spec_v: std.json.Value = match v.get_view("gpuPlan") {
+        .Some(sub) if sub.is_object() => sub.to_owned()
+        _ => match v.get_view("recipe") {
+            .Some(sub) if sub.is_object() => sub.to_owned()
+            _ => match v.get_view("spec") {
+                .Some(sub) if sub.is_object() => sub.to_owned()
+                _ => v
+            }
+        }
+    }
+    let g = pe_pcg.GpuPcgGraph.default(1u32, [-32.0f32, -32.0f32, 32.0f32, 32.0f32], 16u32, 16u32)
+    g.water_y = water_y
+    let has_bounds = false
+    if web_pcg_j_bounds4(spec_v, "bounds") is .Some(b) { g.bounds = b; has_bounds = true }
+    if web_pcg_j_u32(spec_v, "seed") is .Some(s) { g.seed = s }
+    if web_pcg_j_u32(spec_v, "gridNx") is .Some(nx) && nx > 0u32 { g.grid_nx = std.num.clamp(nx, 1u32, 512u32) }
+    if web_pcg_j_u32(spec_v, "gridNz") is .Some(nz) && nz > 0u32 { g.grid_nz = std.num.clamp(nz, 1u32, 512u32) }
+    if web_pcg_j_u32(spec_v, "count") is .Some(cnt) && cnt > 0u32 && web_pcg_j_u32(spec_v, "gridNx") is .None {
+        let side = std.num.clamp(std.f64.ceil(std.f64.sqrt(cnt.to_f64())).to_u32(), 4u32, 256u32)
+        g.grid_nx = side
+        g.grid_nz = side
+    }
+    if web_pcg_j_f32(spec_v, "density") is .Some(dn) { g.density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+    if web_pcg_j_f32(spec_v, "jitter") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if web_pcg_j_f32(spec_v, "jitterFraction") is .Some(jt) { g.jitter_fraction = pe_math.f32_clamp(jt, 0.0f32, 0.5f32) }
+    if web_pcg_j_bool(spec_v, "alignNormal") is .Some(an) { g.align_normal = an }
+    if web_pcg_j_range2(spec_v, "heightRange") is .Some(hr) { g.height_range = .Some(hr) }
+    if web_pcg_j_f32(spec_v, "minSlopeDegrees") is .Some(mn) { g.min_slope_degrees = .Some(pe_math.f32_clamp(mn, 0.0f32, 90.0f32)) }
+    if web_pcg_j_f32(spec_v, "maxSlopeDegrees") is .Some(mx) { g.max_slope_degrees = .Some(pe_math.f32_clamp(mx, 0.0f32, 90.0f32)) }
+    if web_pcg_j_f32(spec_v, "maxWaterDepth") is .Some(wd) && wd >= 0.0f32 { g.max_water_depth = .Some(wd) }
+    if web_pcg_j_range2(spec_v, "scaleRange") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if web_pcg_j_range2(spec_v, "scale") is .Some(sr) && sr[0u64] > 0.0f32 { g.scale_range = sr }
+    if web_pcg_j_range2(spec_v, "yawDegrees") is .Some(yr) { g.yaw_degrees = yr }
+    if web_pcg_j_f32(spec_v, "maxTiltDegrees") is .Some(mt) && mt >= 0.0f32 { g.max_tilt_degrees = mt }
+    if web_pcg_j_f32(spec_v, "yOffset") is .Some(yo) { g.y_offset = yo }
+    if web_pcg_j_f32(spec_v, "offset") is .Some(yo) { g.y_offset = yo }
+    if web_pcg_j_u32(spec_v, "maxInstances") is .Some(mi) && mi > 0u32 { g.max_instances = mi }
+    if web_pcg_j_u32(spec_v, "meshId") is .Some(mid) { g.mesh_id = mid }
+    if web_pcg_j_u32(spec_v, "materialId") is .Some(mat) { g.material_id = mat }
+    if web_pcg_j_u32(spec_v, "meshIndexCount") is .Some(mic) && mic > 0u32 { g.mesh_index_count = mic }
+    if web_pcg_j_u32(spec_v, "firstIndex") is .Some(fi) { g.first_index = fi }
+
+    if spec_v.get_view("nodes") is .Some(.List { items }) {
+        for ni in 0u64..items.len() {
+            has_bounds = web_pcg_apply_node_filters(items[ni], mut g, mut has_bounds)
+        }
+    }
+    if g.max_instances == 0u32 { g.max_instances = g.grid_nx * g.grid_nz }
+
+    let exclusions = Vec.new<[f32; 4]>()
+    if spec_v.get_view("exclusions") is .Some(.List { items }) {
+        for ei in 0u64..items.len() {
+            if items[ei] is .List { items: row } && row.len() >= 3u64 {
+                let ex = (row[0u64].as_f64() ?? 0.0).to_f32()
+                let ez = (row[1u64].as_f64() ?? 0.0).to_f32()
+                let er = (row[2u64].as_f64() ?? 0.0).to_f32()
+                let ew = if row.len() >= 4u64 { (row[3u64].as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+                if er > 0.0f32 && std.f32.is_finite(ex) && std.f32.is_finite(ez) && std.f32.is_finite(er) {
+                    exclusions.push([ex, ez, er, ew])
+                }
+            }
+        }
+    }
+
+    let hf_res = std.num.clamp(web_pcg_j_u32(spec_v, "heightfieldRes") ?? 33u32, 2u32, 129u32)
+    let hf_opt: Option<pe_pcg.GpuPcgFieldGrid> = if terrain.form != .Void {
+        match try pe_pcg.bake_terrain_heightfield(pe_pcg.Terrain.from_world(terrain), g.bounds, hf_res, hf_res) {
+            .Ok(hf) => .Some(move hf)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let _ = key
+    match try g.compile(hf_opt, .None, exclusions.view_of()) {
+        .Ok(plan) => .Some(move plan)
+        .Err(_) => .None
+    }
+}
+
+priv fn web_sync_recipes_pcg(
+    mut pcg: pe_pcg.PcgScatterPresentation,
+    mut last_digest: str,
+    mut auto_queued_count: u64,
+    recipes: pe_codec.SortedMap<str>,
+    terrain: world.Terrain,
+    water_y: f32,
+) -> Result<u64, str> {
+    if recipes.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        return .Ok(0u64)
+    }
+    let matched_keys = Vec.new<str>()
+    let matched_raws = Vec.new<str>()
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe.pcg.auto_queue.v1")
+    h.update_u32_le(terrain.seed)
+    h.update_f32_le(terrain.elevation)
+    h.update_f32_le(terrain.relief)
+    h.update_f32_le(water_y)
+    for i in 0u64..recipes.len() {
+        let .Some(k) = recipes.key_at(i) else { continue }
+        let .Some(r) = recipes.val_at_view(i) else { continue }
+        let ks = k.to_owned()
+        let rs = r.to_owned()
+        if !web_pcg_recipe_is_scatter_candidate(ks, rs) { continue }
+        h.update_str(ks)
+        h.update_str(rs)
+        matched_keys.push(move ks)
+        matched_raws.push(move rs)
+    }
+    if matched_keys.is_empty() {
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
+        return .Ok(0u64)
+    }
+    let digest = h.finish_hex()
+    if digest == last_digest {
+        return .Ok(0u64)
+    }
+    let queued: u64 = 0u64
+    for i in 0u64..matched_keys.len() {
+        if web_pcg_compile_recipe_plan(matched_keys[i], matched_raws[i], terrain, water_y) is .Some(plan) {
+            pcg.queue_plan(matched_keys[i], move plan)
+            queued += 1u64
+        }
+    }
+    last_digest = move digest
+    auto_queued_count += queued
+    .Ok(queued)
+}
+// #endif pe-pcg
+
+test "w12c5 WebEffects mounts TerrainPresentation live crater sync and PCG auto-queue with 0 leaked leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let fx = WebEffects {}
+    // 1. Dormant WebEffects allocates 0 terrain & 0 PCG GPU resources!
+    assert !fx.terrain.has_gpu() && !fx.pcg.has_gpu() && !fx.pcg.has_pending()
+
+    // 2. Active TerrainPresentation syncs initial chunks, skips unchanged frame, syncs dirty crater chunks!
+    let spec = match try pe_terrain.terrain_preset("flat_plain") {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    let t_inner = match try pe_terrain.TerrainSimState.from_spec(spec, false) {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    let n_chunks = t_inner.chunks.view().len()
+    let sim = pe_terrain.SimState {
+        terrain: move t_inner
+        base_ground: std.Cow.new(world.Terrain.default())
+        authored_ids: std.Cow.new(Vec.new<str>())
+        synced_collider_revisions: std.Cow.new(Vec.filled<u64>(n_chunks, std.u64.MAX))
+        collider_sync_count: 0u64
+    }
+    let frame = pe_plugin.FrameView.default()
+    dev.begin_frame()
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.active && fx.terrain.has_gpu() && fx.terrain.last_synced_chunks == n_chunks.to_u32()
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.last_synced_chunks == 0u32
+    let crater = pe_terrain.DeformStamp.crater(0.0f32, 0.0f32, 10.0f32, 4.0f32, 1.5f32, 2.0f32, 1u16, 0.9f32)
+    assert (try sim.terrain.apply_deform_stamp(crater)) is .Ok(_)
+    assert fx.terrain.prepare(mut dev, sim, frame) is .Ok(_)
+    assert fx.terrain.last_synced_chunks >= 1u32 && fx.terrain.incremental_uploads >= 1u32
+
+    // 3. Auto-queue PCG GPU scatter from project.scene.recipes once per edit!
+    let game = world.Game.default("w12c5_web_pcg", "Web PCG")
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    assert fx.sync_project_pcg(proj) == .Ok(0u64)
+    assert !fx.pcg.has_pending()
+    let _ = proj.scene.recipes.insert("pcg.trees", r##"{"seed":77,"bounds":[-16,-16,16,16],"gridNx":8,"gridNz":8,"density":0.8}"##)
+    assert fx.sync_project_pcg(proj) == .Ok(1u64)
+    assert fx.pcg.has_pending()
+    assert fx.pcg.prepare(mut dev) is .Ok(_)
+    assert fx.pcg.active && fx.pcg.has_gpu()
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.pcg.encode(.PreCompute, mut enc)
+    let fence = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(fence)
+    let _ = dev.finish_frame()
+    assert fx.pcg.dispatched_count == 1u64
+    // Unchanged recipe digest -> 0 re-queues!
+    assert fx.sync_project_pcg(proj) == .Ok(0u64)
+
+    // 4. Clean teardown -> 0 leaked leases!
+    fx.retire_all(mut dev)
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == 0u64
+}
+
+test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 leaked GPU leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("web_pcg_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let dummy_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let fx = WebEffects {}
+    let game = world.Game.default("w12d2_web_pcg", "W12D2 Web PCG")
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let _ = proj.scene.recipes.insert("geometry.scatter.rocks", r##"{"seed":55,"bounds":[-12,-12,12,12],"gridNx":6,"gridNz":6,"density":0.9}"##)
+    assert fx.sync_project_pcg(proj) == .Ok(1u64)
+    assert fx.pcg.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    assert fx.pcg.has_gpu() && fx.pcg.has_draw_gpu()
+
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 21u32, depth_view_id: 22u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.pcg.encode(.PreCompute, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    fx.pcg.encode(.Opaque, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 1u64
+    assert enc.stream.compute_dispatches == 3u32 && enc.stream.draw_calls == 1u32
+    let f1 = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    fx.retire_all(mut dev)
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == base_leases
+
+    let _ = dev.retire_resource(dummy_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
+    assert dev.leases.live_count() == 0u64
 }

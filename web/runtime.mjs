@@ -1,11 +1,541 @@
 // One local player per worker. No socket or authoring transport.
-import { VideoSurfaceManager } from './video.mjs'
 let Renderer, PlanarRenderer, pipelineBatch, compileLater, completing=null
 let fixedProducts=true
-const videoSurfaces = new VideoSurfaceManager()
+let videoSurfaces = null
+let videoSurfacesPromise = null
+const autoVideoTracks = new Map()
 let videoPaused = false
 let videoSkipped = false
 let videoTickRateHz = 60
+let enhancedInputHandle = 0n
+let lastEnhancedInput = null
+let speakerHandle = 0n
+let lastAcousticsJson = ''
+const utf8Enc = new TextEncoder()
+
+class BridgedVideoStore {
+  constructor() { this._entries = new Map() }
+  get size() { return this._entries.size }
+  has(id) { return this._entries.has(id) }
+  ids() { return Array.from(this._entries.keys()) }
+  register(id, meta = {}) {
+    const prev = this._entries.get(id)
+    if (prev) {
+      if (meta.targetMode !== undefined) prev.targetMode = meta.targetMode
+      if (meta.targetTextureId !== undefined) prev.targetTextureId = meta.targetTextureId >>> 0
+      if (meta.widgetId !== undefined) prev.widgetId = meta.widgetId
+      if (meta.entityId !== undefined) prev.entityId = meta.entityId
+      if (meta.materialSlot !== undefined) prev.materialSlot = meta.materialSlot >>> 0
+      if (meta.width > 0) prev.width = meta.width
+      if (meta.height > 0) prev.height = meta.height
+      if (meta.skipped !== undefined) prev.skipped = Boolean(meta.skipped)
+      return prev
+    }
+    const entry = {
+      id,
+      kind: 'webcodecs',
+      activeFrame: null,
+      dirty: false,
+      targetMode: meta.targetMode || 'fullscreen',
+      targetTextureId: (meta.targetTextureId || 0) >>> 0,
+      widgetId: meta.widgetId || '',
+      entityId: meta.entityId || '',
+      materialSlot: (meta.materialSlot || 0) >>> 0,
+      width: meta.width || 0,
+      height: meta.height || 0,
+      ptsNs: 0n,
+      skipped: Boolean(meta.skipped),
+    }
+    this._entries.set(id, entry)
+    return entry
+  }
+  ingestFrame(id, frame, width = 0, height = 0, ptsNs = 0) {
+    const entry = this._entries.get(id)
+    if (!entry) {
+      if (frame && typeof frame.close === 'function') { try { frame.close() } catch {} }
+      return false
+    }
+    if (entry.activeFrame && entry.activeFrame !== frame && typeof entry.activeFrame.close === 'function') {
+      try { entry.activeFrame.close() } catch {}
+    }
+    entry.activeFrame = frame
+    entry.dirty = true
+    if (width > 0) entry.width = width
+    if (height > 0) entry.height = height
+    entry.ptsNs = BigInt(Math.max(0, Math.trunc(Number(ptsNs) || 0)))
+    return true
+  }
+  getStats(id) {
+    const e = this._entries.get(id)
+    if (!e) return null
+    const f = e.activeFrame
+    const w = Number(f?.displayWidth ?? f?.codedWidth ?? f?.width) || e.width || 0
+    const h = Number(f?.displayHeight ?? f?.codedHeight ?? f?.height) || e.height || 0
+    return {
+      id: e.id,
+      kind: e.kind,
+      targetMode: e.targetMode,
+      widgetId: e.widgetId,
+      entityId: e.entityId,
+      materialSlot: e.materialSlot,
+      targetTextureId: e.targetTextureId,
+      width: w,
+      height: h,
+      skipped: e.skipped,
+      hasActiveFrame: f !== null,
+      dirty: e.dirty,
+      lastPtsNs: e.ptsNs,
+    }
+  }
+  acquireExternalTexture(id, device) {
+    const e = this._entries.get(id)
+    if (!e || !e.activeFrame || !device || typeof device.importExternalTexture !== 'function') return null
+    if (typeof ImageBitmap !== 'undefined' && e.activeFrame instanceof ImageBitmap) return null
+    try { return device.importExternalTexture({ source: e.activeFrame }) } catch { return null }
+  }
+  copyToTexture2D(id, device, targetTexture, options = {}) {
+    const e = this._entries.get(id)
+    const src = e?.activeFrame
+    if (!src || !targetTexture || !device?.queue || typeof device.queue.copyExternalImageToTexture !== 'function') return false
+    const srcW = Number(src.displayWidth ?? src.codedWidth ?? src.width) || Number(targetTexture.width) || 0
+    const srcH = Number(src.displayHeight ?? src.codedHeight ?? src.height) || Number(targetTexture.height) || 0
+    if (srcW <= 0 || srcH <= 0) return false
+    const copyW = Math.min(srcW, Number(targetTexture.width) || srcW)
+    const copyH = Math.min(srcH, Number(targetTexture.height) || srcH)
+    device.queue.copyExternalImageToTexture(
+      { source: src, flipY: Boolean(options.flipY) },
+      { texture: targetTexture, premultipliedAlpha: Boolean(options.premultipliedAlpha) },
+      [copyW, copyH],
+    )
+    e.dirty = false
+    return true
+  }
+  takeTransferableFrame(id) {
+    const e = this._entries.get(id)
+    const f = e?.activeFrame
+    if (!f) return null
+    const w = Number(f.displayWidth ?? f.codedWidth ?? f.width) || e.width || 0
+    const h = Number(f.displayHeight ?? f.codedHeight ?? f.height) || e.height || 0
+    if (typeof f.clone === 'function') {
+      e.dirty = false
+      return { source: f.clone(), transfer: true, owned: true, width: w, height: h }
+    }
+    e.activeFrame = null
+    e.dirty = false
+    const isTransferable = (typeof ImageBitmap !== 'undefined' && f instanceof ImageBitmap) ||
+      (typeof VideoFrame !== 'undefined' && f instanceof VideoFrame)
+    return { source: f, transfer: isTransferable, owned: true, width: w, height: h }
+  }
+  close(id) {
+    const e = this._entries.get(id)
+    if (!e) return false
+    this._entries.delete(id)
+    if (e.activeFrame && typeof e.activeFrame.close === 'function') {
+      try { e.activeFrame.close() } catch {}
+    }
+    e.activeFrame = null
+    return true
+  }
+  dispose() {
+    for (const id of Array.from(this._entries.keys())) this.close(id)
+  }
+}
+
+const bridgedVideos = new BridgedVideoStore()
+
+async function ensureVideoSurfaces() {
+  if (videoSurfaces) return videoSurfaces
+  videoSurfacesPromise ??= import(new URL('./video.mjs', import.meta.url).href)
+    .then((mod) => {
+      if (mod?.VideoSurfaceManager) videoSurfaces = new mod.VideoSurfaceManager()
+      return videoSurfaces
+    })
+    .catch(() => null)
+  return videoSurfacesPromise
+}
+
+function wasmExports() {
+  return wasm?.exports ?? wasm ?? null
+}
+
+function withWasmBytes(ex, value, fn) {
+  const bytes = typeof value === 'string' ? utf8Enc.encode(value) : value
+  if (!bytes || bytes.byteLength === 0) return fn(0, 0)
+  if (typeof ex?.blood_alloc !== 'function' || typeof ex?.blood_free !== 'function' || !ex?.memory) {
+    return fn(0, 0)
+  }
+  const len = bytes.byteLength
+  const ptr = ex.blood_alloc(len, 16) >>> 0
+  if (!ptr) return fn(0, 0)
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, len).set(bytes)
+    return fn(ptr, len)
+  } finally {
+    ex.blood_free(ptr, len)
+  }
+}
+
+function readWasmOutString(ex, fnName, readOutName, handle, initCap = 2048) {
+  if (!ex || typeof ex[fnName] !== 'function' || !handle) return null
+  if (typeof ex.blood_alloc !== 'function' || typeof ex.blood_free !== 'function' || !ex.memory) return null
+  const slot = ex.blood_alloc(initCap, 16) >>> 0
+  if (!slot) return null
+  try {
+    const need = Number(ex[fnName](handle, slot, initCap)) >>> 0
+    if (need === 0) return ''
+    if (need <= initCap) {
+      return text(new Uint8Array(ex.memory.buffer, slot, need))
+    }
+    if (readOutName && typeof ex[readOutName] === 'function') {
+      const big = ex.blood_alloc(need, 16) >>> 0
+      if (!big) return null
+      try {
+        const got = Number(ex[readOutName](handle, big, need)) >>> 0
+        return text(new Uint8Array(ex.memory.buffer, big, Math.min(got, need)))
+      } finally {
+        ex.blood_free(big, need)
+      }
+    }
+    return null
+  } finally {
+    ex.blood_free(slot, initCap)
+  }
+}
+
+function disposeAutoVideos() {
+  const ex = wasmExports()
+  const gpuHandle = renderer?._handle ?? 0n
+  let hadBridged = false
+  for (const [trackId, meta] of Array.from(autoVideoTracks.entries())) {
+    videoSurfaces?.close(trackId)
+    bridgedVideos.close(trackId)
+    if (!meta.domOpened) hadBridged = true
+    if (ex && typeof ex.pe_gpu_video_unregister === 'function' && gpuHandle) {
+      try {
+        withWasmBytes(ex, trackId, (p, n) => ex.pe_gpu_video_unregister(gpuHandle, p, n))
+      } catch {}
+    }
+    autoVideoTracks.delete(trackId)
+  }
+  bridgedVideos.dispose()
+  if (hadBridged) {
+    send('video', { action: 'dispose' })
+  }
+}
+
+function presentVideoManagerTargets(mgr, { onlyTextures = false, onlyFullscreen = false, onlyIds = null } = {}) {
+  if (!mgr || mgr.size === 0 || !renderer) return 0
+  const exec = renderer._driver?.executor ?? renderer._driver
+  if (!exec) return 0
+  let count = 0
+  for (const id of mgr.ids()) {
+    if (onlyIds && !onlyIds.has(id)) continue
+    const st = mgr.getStats(id)
+    if (!st || st.skipped) continue
+    if (st.targetTextureId) {
+      if (onlyFullscreen) continue
+      const meta = autoVideoTracks.get(id)
+      if (meta && !meta.gpuCreated) continue
+      if (exec.copyVideoToTextureId?.(mgr, id, st.targetTextureId)) count++
+    } else if (st.targetMode === 'fullscreen') {
+      if (onlyTextures) continue
+      if (exec.presentExternalVideo?.(mgr, id, { clear: true })) count++
+    }
+  }
+  return count
+}
+
+function syncArcadeVideosBeforeDraw(pictureTick, data = {}) {
+  const ex = wasmExports()
+  const gameHandle = g?._handle ?? 0n
+  const gpuHandle = renderer?._handle ?? 0n
+  if (ex && typeof ex.pe_game_active_videos_json === 'function' && gameHandle) {
+    const raw = readWasmOutString(ex, 'pe_game_active_videos_json', 'pe_game_read_out', gameHandle, 2048)
+    let activeList = []
+    if (raw && raw !== '[]') {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) activeList = parsed
+      } catch {}
+    }
+    const seenIds = new Set()
+    for (const tr of activeList) {
+      if (!tr || !tr.trackId) continue
+      const trackId = String(tr.trackId)
+      seenIds.add(trackId)
+      const tickRate = Number(tr.tickRateHz) || Number(data.videoTickRateHz) || videoTickRateHz
+      const paused = Boolean(tr.paused || data.videoPaused || videoPaused)
+      const skipped = Boolean(tr.skipped || data.videoSkipped || videoSkipped)
+      const ptsNs = Math.max(0, Math.trunc(Number(tr.ptsNs) || 0))
+      let meta = autoVideoTracks.get(trackId)
+      if (!meta) {
+        let targetTextureId = 0
+        if (typeof ex.pe_gpu_video_register === 'function' && gpuHandle) {
+          const targetKind = Number(tr.targetKind) || (tr.targetMode === 'ui_panel' ? 1 : tr.targetMode === 'world_surface' ? 2 : 0)
+          const targetId = tr.targetMode === 'ui_panel' ? String(tr.widgetId || '') : tr.targetMode === 'world_surface' ? String(tr.entityId || '') : ''
+          try {
+            targetTextureId = withWasmBytes(ex, trackId, (tp, tl) =>
+              withWasmBytes(ex, targetId, (dp, dl) =>
+                ex.pe_gpu_video_register(
+                  gpuHandle, tp, tl,
+                  Math.max(1, Number(tr.width) || 1920) >>> 0,
+                  Math.max(1, Number(tr.height) || 1080) >>> 0,
+                  targetKind >>> 0, dp, dl,
+                  (Number(tr.materialSlot) || 0) >>> 0,
+                  tr.letterbox === false ? 0 : 1,
+                ) >>> 0
+              )
+            )
+          } catch {}
+        }
+        let resolvedUrl = String(tr.assetPath || '')
+        if (resolvedUrl && !/^[a-z]+:/i.test(resolvedUrl)) {
+          try {
+            resolvedUrl = new URL(levelPrefix + resolvedUrl, import.meta.url).href
+          } catch {}
+        }
+        const openOpts = {
+          targetMode: tr.targetMode || 'fullscreen',
+          widgetId: tr.widgetId || '',
+          entityId: tr.entityId || '',
+          materialSlot: Number(tr.materialSlot) || 0,
+          targetTextureId,
+          loop: Boolean(tr.looping),
+          startTick: Number(tr.startTick) || 0,
+        }
+        let domOpened = false
+        if (resolvedUrl && videoSurfaces && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          try {
+            videoSurfaces.openVideoElement(trackId, resolvedUrl, openOpts)
+            domOpened = true
+          } catch {}
+        }
+        if (!domOpened) {
+          bridgedVideos.register(trackId, {
+            ...openOpts,
+            width: Number(tr.width) || 1920,
+            height: Number(tr.height) || 1080,
+            skipped,
+          })
+          send('video', {
+            action: 'autoOpen',
+            trackId,
+            url: resolvedUrl,
+            width: Number(tr.width) || 1920,
+            height: Number(tr.height) || 1080,
+            tickRateHz: tickRate,
+            ...openOpts,
+          })
+        }
+        meta = {
+          targetTextureId,
+          domOpened,
+          gpuCreated: targetTextureId === 0,
+          hasFrame: false,
+          lastSyncTick: -1,
+          lastPaused: paused,
+          lastSkipped: skipped,
+        }
+        autoVideoTracks.set(trackId, meta)
+      }
+      if (meta.domOpened && videoSurfaces?.has(trackId)) {
+        videoSurfaces.syncToTick(trackId, pictureTick, tickRate, paused, skipped)
+      } else {
+        bridgedVideos.register(trackId, { targetTextureId: meta.targetTextureId, skipped })
+        const needsSync = !meta.hasFrame || meta.lastSyncTick !== pictureTick ||
+          meta.lastPaused !== paused || meta.lastSkipped !== skipped
+        if (needsSync) {
+          meta.lastSyncTick = pictureTick
+          meta.lastPaused = paused
+          meta.lastSkipped = skipped
+          send('video', {
+            action: 'sync',
+            trackId,
+            tick: pictureTick,
+            tickRateHz: tickRate,
+            paused,
+            skipped,
+            ptsNs,
+          })
+        }
+      }
+      if (typeof ex.pe_gpu_video_note_frame === 'function' && gpuHandle) {
+        try {
+          withWasmBytes(ex, trackId, (tp, tl) =>
+            ex.pe_gpu_video_note_frame(gpuHandle, tp, tl, BigInt(ptsNs))
+          )
+        } catch {}
+      }
+    }
+    for (const [trackId, meta] of Array.from(autoVideoTracks.entries())) {
+      if (seenIds.has(trackId)) continue
+      videoSurfaces?.close(trackId)
+      bridgedVideos.close(trackId)
+      if (typeof ex.pe_gpu_video_unregister === 'function' && gpuHandle) {
+        try {
+          withWasmBytes(ex, trackId, (tp, tl) => ex.pe_gpu_video_unregister(gpuHandle, tp, tl))
+        } catch {}
+      }
+      if (!meta.domOpened) {
+        send('video', { action: 'autoClose', trackId })
+      }
+      autoVideoTracks.delete(trackId)
+    }
+  }
+  if (videoSurfaces && videoSurfaces.size > 0) {
+    const tickRate = Number(data.videoTickRateHz) || videoTickRateHz
+    for (const tid of videoSurfaces.ids()) {
+      if (!autoVideoTracks.has(tid)) {
+        videoSurfaces.syncToTick(tid, pictureTick, tickRate, Boolean(data.videoPaused ?? videoPaused), Boolean(data.videoSkipped ?? videoSkipped))
+      }
+    }
+    presentVideoManagerTargets(videoSurfaces, { onlyTextures: true })
+  }
+  if (bridgedVideos.size > 0) {
+    presentVideoManagerTargets(bridgedVideos, { onlyTextures: true })
+  }
+}
+
+function syncArcadeVideosAfterDraw(_pictureTick, _data = {}) {
+  let newlyCreated = null
+  for (const [trackId, meta] of autoVideoTracks.entries()) {
+    if (!meta.gpuCreated) {
+      meta.gpuCreated = true
+      newlyCreated ??= new Set()
+      newlyCreated.add(trackId)
+    }
+  }
+  if (newlyCreated) {
+    if (videoSurfaces && videoSurfaces.size > 0) {
+      presentVideoManagerTargets(videoSurfaces, { onlyTextures: true, onlyIds: newlyCreated })
+    }
+    if (bridgedVideos.size > 0) {
+      presentVideoManagerTargets(bridgedVideos, { onlyTextures: true, onlyIds: newlyCreated })
+    }
+  }
+  // Only present directly to swapchain for standalone/planar fullscreen tracks
+  // that do NOT own a registered WebScenePainter `targetTextureId` (never clear over UI!).
+  if (videoSurfaces && videoSurfaces.size > 0) {
+    presentVideoManagerTargets(videoSurfaces, { onlyFullscreen: true })
+  }
+  if (bridgedVideos.size > 0) {
+    presentVideoManagerTargets(bridgedVideos, { onlyFullscreen: true })
+  }
+}
+
+function closeEnhancedInput() {
+  const ex = wasmExports()
+  if (enhancedInputHandle && ex && typeof ex.pe_input_rules_close === 'function') {
+    try { ex.pe_input_rules_close(enhancedInputHandle) } catch {}
+  }
+  enhancedInputHandle = 0n
+  lastEnhancedInput = null
+}
+
+function hasAuthoredInputContexts(contexts) {
+  if (Array.isArray(contexts)) return contexts.length > 0
+  return Boolean(contexts && typeof contexts === 'object' && Object.keys(contexts).length > 0)
+}
+
+function initEnhancedInput() {
+  closeEnhancedInput()
+  const contexts = source?.game?.inputContexts
+  if (!hasAuthoredInputContexts(contexts)) return
+  const ex = wasmExports()
+  if (!ex || typeof ex.pe_input_rules_open !== 'function' || typeof ex.pe_input_bind_enhanced_json !== 'function') return
+  try {
+    const h = ex.pe_input_rules_open()
+    if (!h) return
+    const ok = withWasmBytes(ex, JSON.stringify(contexts), (p, n) => ex.pe_input_bind_enhanced_json(h, p, n) >>> 0)
+    if (ok) {
+      enhancedInputHandle = h
+    } else if (typeof ex.pe_input_rules_close === 'function') {
+      ex.pe_input_rules_close(h)
+    }
+  } catch {}
+}
+
+function stepEnhancedInputOnce(ex, payload, tick) {
+  if (typeof ex.blood_alloc !== 'function' || typeof ex.blood_free !== 'function' || !ex.memory) return null
+  const cap = 2048
+  const slot = ex.blood_alloc(cap, 16) >>> 0
+  if (!slot) return null
+  try {
+    const rawLen = withWasmBytes(ex, payload, (p, n) =>
+      Number(ex.pe_input_step_enhanced_json(enhancedInputHandle, p, n, tick >>> 0, slot, cap))
+    )
+    if (rawLen <= 0) return null
+    let json = ''
+    if (rawLen <= cap) {
+      json = text(new Uint8Array(ex.memory.buffer, slot, rawLen))
+    } else if (typeof ex.pe_input_rules_read_out === 'function') {
+      const big = ex.blood_alloc(rawLen, 16) >>> 0
+      if (!big) return null
+      try {
+        const got = Number(ex.pe_input_rules_read_out(enhancedInputHandle, big, rawLen)) >>> 0
+        json = text(new Uint8Array(ex.memory.buffer, big, Math.min(got, rawLen)))
+      } finally {
+        ex.blood_free(big, rawLen)
+      }
+    }
+    return json ? JSON.parse(json) : null
+  } catch {
+    return null
+  } finally {
+    ex.blood_free(slot, cap)
+  }
+}
+
+function stepEnhancedInput(data, startTick, steps = 1) {
+  if (!enhancedInputHandle || data?.input === undefined || steps <= 0) return null
+  const ex = wasmExports()
+  if (!ex || typeof ex.pe_input_step_enhanced_json !== 'function') return null
+  const basePayload = JSON.stringify(data.input)
+  const pulsePayload = data.pulse ? JSON.stringify({ ...data.input, ...data.pulse }) : basePayload
+  let latest = null
+  const triggered = []
+  for (let i = 0; i < steps; i++) {
+    const t = (startTick + i + 1) >>> 0
+    const evaluated = stepEnhancedInputOnce(ex, i === 0 ? pulsePayload : basePayload, t)
+    if (!evaluated) continue
+    latest = evaluated
+    if (Array.isArray(evaluated.seats)) {
+      for (const s of evaluated.seats) {
+        if (!Array.isArray(s?.events)) continue
+        for (const ev of s.events) {
+          if (ev?.triggered) triggered.push({ tick: t, seat: s.seat, ...ev })
+        }
+      }
+    }
+  }
+  if (latest) {
+    lastEnhancedInput = triggered.length ? { ...latest, triggered } : latest
+    return lastEnhancedInput
+  }
+  return null
+}
+
+function syncSpeakerGameAcoustics() {
+  const ex = wasmExports()
+  const gameHandle = g?._handle ?? 0n
+  if (!gameHandle) return
+  // Direct same-WASM-instance fast path when a host explicitly shares a Speaker handle.
+  if (speakerHandle) {
+    if (typeof wasm?.pe_speaker_sync_game_acoustics === 'function') {
+      try { wasm.pe_speaker_sync_game_acoustics(speakerHandle, gameHandle) } catch {}
+    } else if (typeof ex?.pe_speaker_sync_game_acoustics === 'function') {
+      try { ex.pe_speaker_sync_game_acoustics(speakerHandle, gameHandle) } catch {}
+    }
+  }
+  // Cross-worker JSON bridge: 0 allocations / 0 traffic when RayAcoustics is inactive or unchanged!
+  if (ex && typeof ex.pe_game_acoustics_snapshot_json === 'function') {
+    const snap = readWasmOutString(ex, 'pe_game_acoustics_snapshot_json', 'pe_game_read_out', gameHandle, 2048)
+    if (snap && snap !== lastAcousticsJson) {
+      lastAcousticsJson = snap
+      send('acoustics', { snapshot: snap })
+    }
+  }
+}
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
@@ -609,6 +1139,7 @@ async function connect(lost=!!graphics?.lost) {
   failed.clear()
   if(typeof failedDetails!=='undefined')failedDetails.clear()
   const restoreUI=interfacePack&&renderer?.interface_snapshot()
+  if(typeof disposeAutoVideos==='function')disposeAutoVideos()
   discardArm()
   renderer?.free()
   renderer = null
@@ -788,6 +1319,9 @@ async function start(data) {
     }finally{rules.free()}
   }
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
+  if(data.speakerHandle)speakerHandle=BigInt(data.speakerHandle)
+  lastAcousticsJson=''
+  initEnhancedInput()
   if(gameWasmModule && typeof bindings.instantiateGameWasm==='function'){
     const compiledGame = await bindings.instantiateGameWasm(gameWasmModule)
     g.attachGameWasm?.(compiledGame)
@@ -1196,7 +1730,8 @@ async function render(data) {
   // A run that has not begun owes nothing, and its first ticks may take long.
   const resume=ticks&&ticksRetired&&g.tick()>0
   const worker=ticks?.can_predict(g)&&!resume?ticks:null
-  const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
+  const tickBeforeStep=g.tick()
+  const plan=frameClock.begin(data,tickBeforeStep,g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
   const {rate,steps,predict,pipeline}=plan
   if(steps)ticksRetired=false
   const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
@@ -1254,7 +1789,13 @@ async function render(data) {
       }
     }
   }
-  const depth=frameClock.commit(g.tick(),g.ended(),level,ticks?.spare())
+  const tickAfterStep=g.tick()
+  const depth=frameClock.commit(tickAfterStep,g.ended(),level,ticks?.spare())
+  const simSteps=Math.max(0,tickAfterStep-tickBeforeStep)
+  const enhancedInput=simSteps>0?stepEnhancedInput(data,tickBeforeStep,simSteps):null
+  if(steps>0||simSteps>0){
+    syncSpeakerGameAcoustics()
+  }
   if(depth){
     if(pipeline&&!sampled)inputTick=scheduleLive(data)
     else ticks.start(g,depth)
@@ -1311,6 +1852,7 @@ async function render(data) {
     const submitWait=renderer.waitSubmitReady()
     if(submitWait)await submitWait
   }
+  syncArcadeVideosBeforeDraw(pictureTick,data)
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
   // The game has returned to the owner. A drawn picture can predate the
   // completed batch, and a skipped surface can follow synchronous steps.
@@ -1329,11 +1871,7 @@ async function render(data) {
     send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=pictureTick
-  if(videoSurfaces.size>0){
-    const tickRate=Number(data.videoTickRateHz)||videoTickRateHz
-    videoSurfaces.syncAllToTick(pictureTick,tickRate,Boolean(data.videoPaused??videoPaused),Boolean(data.videoSkipped??videoSkipped))
-    renderer.presentVideoSurfaces?.(videoSurfaces,pictureTick)
-  }
+  syncArcadeVideosAfterDraw(pictureTick,data)
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -1376,7 +1914,7 @@ async function render(data) {
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
   completeLater()
-  send('frame',{matrix,...(pictureState&&{pictureState}),frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:pictureTick,simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+  send('frame',{matrix,...(pictureState&&{pictureState}),...(enhancedInput&&{enhancedInput}),frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:pictureTick,simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(data.curtain&&{view:openingView()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
@@ -1397,6 +1935,7 @@ function checkpoint(id) {
 function changed() {
   armActive=false
   // A new clock owes no time, so no picture has to wait for a tick.
+  lastAcousticsJson=''
   frameClock.reset();ticksRetired=false;queuedThrough=0;mustRefresh=true;controlKey=null;shownTick=-1
   state(true)
 }
@@ -1417,9 +1956,11 @@ async function handle(data) {
     case 'unseen': return streamUnseen(data)
     case 'acoustics':
       // Sound plays without occlusion if this cannot start.
+      if(data.speakerHandle!==undefined)speakerHandle=data.speakerHandle?BigInt(data.speakerHandle):0n
       occlusion?.free()
       try{occlusion=new (await import('./audio.mjs')).Occlusion(SoundProbe,data.config)}
       catch{occlusion=null}
+      syncSpeakerGameAcoustics()
       return
     case 'retryDetail': {
       const entries = [...failedDetails.values()]
@@ -1477,11 +2018,14 @@ async function handle(data) {
       return
     }
     case 'reset':
-      videoSurfaces.dispose()
+      if(typeof disposeAutoVideos==='function')disposeAutoVideos()
+      if(typeof videoSurfaces!=='undefined')videoSurfaces?.dispose()
+      if(typeof lastAcousticsJson!=='undefined')lastAcousticsJson=''
       saveOpening.leave() // Or its run would take the place of the new one.
       try{
         await navigate(next=>next.reset(data.seed,data.seat))
         if(!ticks?.has_live?.(g))ticks?.stop()
+        initEnhancedInput()
         return send('reset',{id})
       }catch(e){ticks?.stop();return send('invalid',{id,reason:message(e)})}
     case 'progress':
@@ -1514,15 +2058,26 @@ async function handle(data) {
     case 'video': {
       const action=data.action||'sync'
       try{
+        if(action==='frame'&&data.trackId){
+          const ok=bridgedVideos.ingestFrame(data.trackId,data.frame,data.width,data.height,data.ptsNs)
+          const meta=autoVideoTracks.get(data.trackId)
+          if(ok&&meta)meta.hasFrame=true
+          return
+        }
         if(action==='open'&&data.trackId){
-          videoSurfaces.openVideoElement(data.trackId,data.source??data.url,data.options||{})
+          const mgr=await ensureVideoSurfaces()
+          if(!mgr)throw Error('Video surface manager unavailable')
+          mgr.openVideoElement(data.trackId,data.source??data.url,data.options||{})
           if(typeof data.tickRateHz==='number'&&data.tickRateHz>0)videoTickRateHz=data.tickRateHz
-          send('video',{id,action,trackId:data.trackId,stats:videoSurfaces.getStats(data.trackId)})
+          send('video',{id,action,trackId:data.trackId,stats:mgr.getStats(data.trackId)})
         }else if(action==='openWebCodecs'&&data.trackId){
-          videoSurfaces.openWebCodecs(data.trackId,data.config||{},data.options||{})
-          send('video',{id,action,trackId:data.trackId,stats:videoSurfaces.getStats(data.trackId)})
+          const mgr=await ensureVideoSurfaces()
+          if(!mgr)throw Error('Video surface manager unavailable')
+          mgr.openWebCodecs(data.trackId,data.config||{},data.options||{})
+          send('video',{id,action,trackId:data.trackId,stats:mgr.getStats(data.trackId)})
         }else if(action==='decodeChunk'&&data.trackId&&data.chunk){
-          const ok=videoSurfaces.decodeChunk(data.trackId,data.chunk)
+          const mgr=await ensureVideoSurfaces()
+          const ok=Boolean(mgr?.decodeChunk(data.trackId,data.chunk))
           send('video',{id,action,trackId:data.trackId,ok})
         }else if(action==='pause'){
           videoPaused=Boolean(data.paused)
@@ -1531,13 +2086,15 @@ async function handle(data) {
           videoSkipped=Boolean(data.skipped)
           send('video',{id,action,skipped:videoSkipped})
         }else if(action==='close'&&data.trackId){
-          const closed=videoSurfaces.close(data.trackId)
+          const closed=Boolean(videoSurfaces?.close(data.trackId))||bridgedVideos.close(data.trackId)
           send('video',{id,action,trackId:data.trackId,closed})
         }else if(action==='dispose'){
-          videoSurfaces.dispose()
+          videoSurfaces?.dispose()
+          bridgedVideos.dispose()
           send('video',{id,action,disposed:true})
         }else if(action==='stats'){
-          const all=videoSurfaces.ids().map(tid=>videoSurfaces.getStats(tid))
+          const all=[...(videoSurfaces?videoSurfaces.ids().map(tid=>videoSurfaces.getStats(tid)):[]),
+            ...bridgedVideos.ids().map(tid=>bridgedVideos.getStats(tid))]
           send('video',{id,action,tracks:all})
         }
       }catch(e){send('invalid',{id,reason:message(e)})}
@@ -1587,7 +2144,9 @@ async function recover(e,request){
 }
 function fatal(reason){
    suspended=true
-   videoSurfaces.dispose()
+   if(typeof disposeAutoVideos==='function')disposeAutoVideos()
+   if(typeof closeEnhancedInput==='function')closeEnhancedInput()
+   if(typeof videoSurfaces!=='undefined')videoSurfaces?.dispose()
    saveOpening.leave()
    if (g) {try {checkpoint('recovery')}catch{}}
    send('error',{reason,tick:g?.tick()??0})

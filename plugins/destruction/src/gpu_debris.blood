@@ -971,6 +971,8 @@ pub struct GpuDebrisGpuResources {
     pub indirect_reset_buf: pe_gpu_abi.Buffer
     pub bgl: pe_gpu_abi.BindGroupLayout
     pub bind_group: pe_gpu_abi.BindGroup
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub shader: pe_gpu_abi.ShaderModule
     pub step_pipeline: pe_gpu_abi.ComputePipeline
     pub reset_pipeline: pe_gpu_abi.ComputePipeline
     pub storage_buffer_count: u32
@@ -1269,7 +1271,8 @@ pub fn GpuDebrisField.init_gpu(
 
     f.gpu = .Some(GpuDebrisGpuResources {
         uniform_buf, chunks_buf, colliders_buf, heightfield_buf, instances_buf,
-        indirect_buf, indirect_reset_buf, bgl, bind_group, step_pipeline, reset_pipeline,
+        indirect_buf, indirect_reset_buf, bgl, bind_group, pipe_layout: layout, shader,
+        step_pipeline, reset_pipeline,
         storage_buffer_count: GPU_DEBRIS_STORAGE_BUFFERS,
     })
     f.upload_gpu(mut d)?
@@ -1512,6 +1515,8 @@ fn debris32k_light(surface: RigidDebrisMat, wi: vec3f, nl: f32) -> vec3f {
 
 pub struct GpuDebrisDrawResources {
     pub draw_pipe: pe_gpu_abi.RenderPipeline
+    pub draw_pipe_layout: pe_gpu_abi.PipelineLayout
+    pub draw_shader: pe_gpu_abi.ShaderModule
     pub draw_bgl: pe_gpu_abi.BindGroupLayout
     pub draw_bg: pe_gpu_abi.BindGroup
     pub cube_indices: pe_gpu_abi.Buffer
@@ -1849,7 +1854,9 @@ priv fn create_debris_draw_32k(
     let linked = pe_render.linked_text("${WGSL_SHAPES}\n${WGSL_DEBRIS_DRAW_32K}", pe_render.TextOptions { lighting: true }) catch {
         _ => fail pe_gpu_abi.AbiError.InvalidLayout
     }
-    let draw_pipe = fragment_render_pipeline(mut d, "pe-destruction.debrisDraw32k", frame, draw_bgl, linked, false)?
+    let (draw_pipe, draw_pipe_layout, draw_shader) = fragment_render_pipeline_with_handles(
+        mut d, "pe-destruction.debrisDraw32k", frame, draw_bgl, linked, false,
+    )?
     let cube_indices = d.create_buffer("pe-destruction.debris32k.indices", gpu.BufferDesc {
         size: 72u64
         usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST)
@@ -1861,7 +1868,7 @@ priv fn create_debris_draw_32k(
     }
     d.queue_write_buffer(cube_indices, 0u32, idx_bytes.view_of())?
     GpuDebrisDrawResources {
-        draw_pipe, draw_bgl, draw_bg, cube_indices
+        draw_pipe, draw_pipe_layout, draw_shader, draw_bgl, draw_bg, cube_indices
         frame_id: frame.id, frame_lease: frame.lease, device_gen: d.device_gen
     }
 }
@@ -1889,7 +1896,7 @@ pub fn GpuDebrisSim32k.sync_gpu(
         .None => true
     }
     if needs_init {
-        s.field.draw_reset_clear_if_needed()
+        s.retire_all(mut d)
         s.field.init_gpu(mut d)?
         s.device_gen = d.device_gen
         s.full_upload_needed = false
@@ -1958,6 +1965,33 @@ pub fn GpuDebrisSim32k.sync_gpu(
             let dr = create_debris_draw_32k(mut d, fl, res.instances_buf)?
             s.draw_res = .Some(move dr)
         }
+    }
+}
+
+/// Retires every GPU compute & instanced draw resource lease owned by `GpuDebrisSim32k` cleanly.
+pub fn GpuDebrisSim32k.retire_all(mut s: GpuDebrisSim32k, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut s.draw_res, Option<GpuDebrisDrawResources>.None) is .Some(dr) {
+        let _ = d.retire_resource(dr.draw_pipe.lease)
+        let _ = d.retire_resource(dr.draw_pipe_layout.lease)
+        let _ = d.retire_resource(dr.draw_shader.lease)
+        let _ = d.retire_resource(dr.draw_bgl.lease)
+        let _ = d.retire_resource(dr.draw_bg.lease)
+        let _ = d.retire_resource(dr.cube_indices.lease)
+    }
+    if std.mem.replace(mut s.field.gpu, Option<GpuDebrisGpuResources>.None) is .Some(res) {
+        let _ = d.retire_resource(res.uniform_buf.lease)
+        let _ = d.retire_resource(res.chunks_buf.lease)
+        let _ = d.retire_resource(res.colliders_buf.lease)
+        let _ = d.retire_resource(res.heightfield_buf.lease)
+        let _ = d.retire_resource(res.instances_buf.lease)
+        let _ = d.retire_resource(res.indirect_buf.lease)
+        let _ = d.retire_resource(res.indirect_reset_buf.lease)
+        let _ = d.retire_resource(res.bgl.lease)
+        let _ = d.retire_resource(res.bind_group.lease)
+        let _ = d.retire_resource(res.pipe_layout.lease)
+        let _ = d.retire_resource(res.shader.lease)
+        let _ = d.retire_resource(res.step_pipeline.lease)
+        let _ = d.retire_resource(res.reset_pipeline.lease)
     }
 }
 

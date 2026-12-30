@@ -273,22 +273,41 @@ void Job::mapTimes(const Buffer &data) {
                           auto &out = rows.data;
                           if (out.size() > 1024 * 1024)
                               out.clear();
+                          const bool boundaryValid = whole && ticks[0] != 0 && ticks[1] > ticks[0] &&
+                                                     (ticks[1] - ticks[0]) <= kMaxValidPassNs;
+                          const Q rawFrameStart = boundaryValid ? ticks[0] : 0u;
+                          const Q rawFrameEnd = boundaryValid ? ticks[1] : 0u;
+                          const Q *passTicks = whole ? (ticks + 2) : ticks;
+                          // Compute the true [frameStart, frameEnd] envelope across the boundary
+                          // markers AND all valid pass intervals BEFORE emitting kFrameSamples
+                          // (0xffffff01). On Apple Metal / async-compute GPUs, the closing
+                          // markBoundary compute pass can retire ahead of a long graphics/compute
+                          // pass; using the full pass union guarantees whole_ms >= max_pass_ms.
+                          Q frameStart = boundaryValid ? rawFrameStart : UINT64_MAX;
+                          Q frameEnd = boundaryValid ? rawFrameEnd : 0u;
+                          U validIntervals = 0;
+                          for (size_t i = 0; i < samples.size(); i++) {
+                              const Q start = passTicks[2 * i];
+                              const Q end = passTicks[2 * i + 1];
+                              if (start > 0 && end >= start && (end - start) <= kMaxValidPassNs) {
+                                  if (start < frameStart)
+                                      frameStart = start;
+                                  if (end > frameEnd)
+                                      frameEnd = end;
+                                  ++validIntervals;
+                              }
+                          }
+                          const bool valid = (boundaryValid || validIntervals > 0) &&
+                                             frameStart != UINT64_MAX && frameEnd >= frameStart;
                           append(out, frameNo);
-                          const bool valid = whole && ticks[0] != 0 && ticks[1] > ticks[0];
-                          const Q rawFrameStart = valid ? ticks[0] : 0u;
-                          const Q rawFrameEnd = valid ? ticks[1] : 0u;
                           append(out, U(valid));
                           append(out, U(samples.size()));
                           append(out, U(valid ? 16 : 0));
                           if (valid) {
-                              append(out, rawFrameStart);
-                              append(out, rawFrameEnd);
+                              append(out, frameStart);
+                              append(out, frameEnd);
                           }
-                          if (whole)
-                              ticks += 2;
-                          Q frameStart = valid ? rawFrameStart : UINT64_MAX;
-                          Q frameEnd = valid ? rawFrameEnd : 0u;
-                          U validIntervals = 0;
+                          ticks = passTicks;
                           for (size_t i = 0; i < samples.size(); i++) {
                               const auto &tag = samples[i];
                               auto start = ticks[2 * i], end = ticks[2 * i + 1];
@@ -307,13 +326,6 @@ void Job::mapTimes(const Buffer &data) {
                                   append(screen.data, tag.stage);
                                   append(screen.data, frameNo);
                                   append(screen.data, float(double(end - start) * 1e-6));
-                              }
-                              if (start > 0 && end >= start && (end - start) <= kMaxValidPassNs) {
-                                  if (start < frameStart)
-                                      frameStart = start;
-                                  if (end > frameEnd)
-                                      frameEnd = end;
-                                  ++validIntervals;
                               }
                           }
                           if (validIntervals > 0 && frameStart != UINT64_MAX && frameEnd >= frameStart) {

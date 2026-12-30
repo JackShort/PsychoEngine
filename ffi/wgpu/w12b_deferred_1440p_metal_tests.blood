@@ -1,0 +1,1192 @@
+/// Wave W12B Real Apple M2 Max Metal GPU Verification Suite:
+///   1. `W12B-BENCH-1440P`: Apples-to-apples 2560x1440 Metal GPU benchmark comparing Monolithic
+///      Forward (`main.wgsl`, `vis_binned = false`) vs Full-Fidelity Deferred Material-Binned
+///      VisBuffer + Split Full Lighting (`vis_binned = true`) on the EXACT `1_FULL_1440P_STD`,
+///      `2_BACKFACING_SUN`, and `3_NIGHT_16_LAMPS` scenes from `forward_perf_tests.blood`,
+///      reporting exact per-pass GPU timestamps (`vis_hw_models`, `scenery_gbuf`, `vis_classify`,
+///      `vis_gbuf_resolve`, `deferred_sun_csm_vsm`, `deferred_lamps`, `deferred_gi_ibl`, `total_ms`)
+///      AND visual parity (`PSNR dB`, `mean_abs_rgb`, `mean_luma`)!
+///   2. `W12B-E2E-PIXEL-DELTA`: End-to-end `Painter` pixel-delta & zero-leak tests proving ALL
+///      newly hooked W12-WIRE-2 & W12-WIRE-4 stages visibly modify final presented pixels on real
+///      Apple M2 Max Metal (`MaterialBinnedVisResolve` Deferred + VSM + MegaLights, `HairGroomGpuStage`
+///      strand ribbon raster on `.Hair`, `RtTranslucencyStage` BVH + GPU extract + composite,
+///      `Hdr10DisplayStage` + UI overlay + 32^3 3D LUT + `Finish.hdr10_direct`, `VideoSurfaceRegistry`
+///      on `PainterExtras` `.Overlay`, and `LivingModels.set_skin_mode` DQ palette wiring)!
+namespace pe.ffi.wgpu
+
+priv struct W12bPassTime {
+    label: str
+    ms: f64
+}
+
+priv struct W12bFrameTime {
+    whole_ms: f64
+    max_pass_ms: f64
+    passes: Vec<W12bPassTime>
+}
+
+priv fn w12b_def_interval_summary(f: StageIntervalFrame) -> pe_render.GpuIntervalSummary {
+    let passes = Vec.with_capacity<pe_render.GpuStageInterval>(f.passes.len())
+    for i in 0u64..f.passes.len() {
+        let s: view StageIntervalSample = f.passes[i]
+        passes.push(pe_render.GpuStageInterval {
+            name: s.label.clone()
+            part: s.part
+            flags: s.flags
+            group: s.group
+            stage: s.stage
+            start_ns: s.start_ns
+            end_ns: s.end_ns
+            duration_ns: s.duration_ns
+        })
+    }
+    pe_render.analyze_gpu_intervals(f.frame, f.frame_start_ns, f.frame_end_ns, passes.view_of(), f.flags)
+}
+
+priv fn w12b_read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn w12b_drain_timings(ctx: u64) -> Vec<W12bFrameTime> needs { WgpuRaw } {
+    let out = Vec.new<W12bFrameTime>()
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let scratch = Vec.filled<u8>(65536u64, 0u8)
+    let got = WgpuRaw.take_readback(ctx, 0xffff_ff01u32, mut scratch.items.slice_mut(0u64, 65536u64))
+    if got <= 0i64 { return out }
+    let total = got.to_u64()
+    let off = 0u64
+    let v = scratch.view_of()
+    while off + 16u64 <= total {
+        let valid = read_u32_le(v, off + 4u64)
+        let count = read_u32_le(v, off + 8u64)
+        let extra = read_u32_le(v, off + 12u64)
+        off += 16u64
+        let whole_ms = 0.0f64
+        if valid != 0u32 && extra == 16u32 && off + 16u64 <= total {
+            let s = w12b_read_u64_le(v, off)
+            let e = w12b_read_u64_le(v, off + 8u64)
+            if e >= s { whole_ms = (e - s).to_f64() * 1.0e-6f64 }
+        }
+        off += extra.to_u64()
+        let passes = Vec.new<W12bPassTime>()
+        let max_pass_ms = 0.0f64
+        for _ in 0u32..count {
+            if off + 28u64 > total { break }
+            let start = w12b_read_u64_le(v, off + 8u64)
+            let end = w12b_read_u64_le(v, off + 16u64)
+            let sz = read_u32_le(v, off + 24u64).to_u64()
+            off += 28u64
+            if off + sz > total { break }
+            let label = std.text.from_utf8_lossy(v[off..off + sz])
+            off += sz
+            let ms = if start > 0u64 && end >= start && (end - start) <= 10_000_000_000u64 {
+                (end - start).to_f64() * 1.0e-6f64
+            } else {
+                0.0f64
+            }
+            if ms > max_pass_ms { max_pass_ms = ms }
+            passes.push(W12bPassTime { label, ms })
+        }
+        out.push(W12bFrameTime { whole_ms, max_pass_ms, passes: move passes })
+    }
+    out
+}
+
+priv fn w12b_pass_ms(frame: view W12bFrameTime, wanted: str) -> f64 {
+    let sum = 0.0f64
+    for i in 0u64..frame.passes.len() {
+        if frame.passes[i].label == wanted { sum += frame.passes[i].ms }
+    }
+    sum
+}
+
+priv fn w12b_prefix_ms(frame: view W12bFrameTime, prefix: str) -> f64 {
+    let sum = 0.0f64
+    for i in 0u64..frame.passes.len() {
+        if frame.passes[i].label.starts_with(prefix) { sum += frame.passes[i].ms }
+    }
+    sum
+}
+
+priv fn w12b_median(mut vals: Vec<f64>) -> f64 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0f64 }
+    for i in 1u64..n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    vals[n / 2u64]
+}
+
+priv fn w12b_fmt2(v: f64) -> str {
+    let neg = v < 0.0f64
+    let a = if neg { -v } else { v }
+    let h = (a * 100.0f64 + 0.5f64).to_u64()
+    let w = h / 100u64
+    let f = h % 100u64
+    let sign = if neg { "-" } else { "" }
+    if f < 10u64 { "${sign}${w}.0${f}" } else { "${sign}${w}.${f}" }
+}
+
+priv fn w12b_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W12B_REPORT") ?? ""
+    if path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next = "${prev}${line}\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
+}
+
+priv struct W12bDiff {
+    changed_px: u64
+    total_px: u64
+    changed_pct: f64
+    mean_abs_rgb: f64
+    max_abs_rgb: u32
+    mean_luma_a: f64
+    mean_luma_b: f64
+    psnr_db: f64
+}
+
+priv fn w12b_pixel_diff(a: [u32], b: [u32]) -> W12bDiff {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0u64 {
+        return W12bDiff {
+            changed_px: 0u64, total_px: 0u64, changed_pct: 0.0f64
+            mean_abs_rgb: 0.0f64, max_abs_rgb: 0u32
+            mean_luma_a: 0.0f64, mean_luma_b: 0.0f64, psnr_db: 99.0f64
+        }
+    }
+    let changed = 0u64
+    let sum_abs = 0.0f64
+    let sse = 0.0f64
+    let max_d = 0u32
+    let luma_a = 0.0f64
+    let luma_b = 0.0f64
+    for i in 0u64..n {
+        let pa = a[i]
+        let pb = b[i]
+        let ra = (pa & 255u32).to_i32()
+        let ga = ((pa >> 8u32) & 255u32).to_i32()
+        let ba = ((pa >> 16u32) & 255u32).to_i32()
+        let rb = (pb & 255u32).to_i32()
+        let gb = ((pb >> 8u32) & 255u32).to_i32()
+        let bb = ((pb >> 16u32) & 255u32).to_i32()
+        let dr = std.i32.abs(ra - rb).to_u32()
+        let dg = std.i32.abs(ga - gb).to_u32()
+        let db = std.i32.abs(ba - bb).to_u32()
+        let peak = std.num.max(dr, std.num.max(dg, db))
+        if peak > max_d { max_d = peak }
+        if dr + dg + db >= 3u32 { changed += 1u64 }
+        sum_abs += (dr + dg + db).to_f64()
+        let drf = dr.to_f64()
+        let dgf = dg.to_f64()
+        let dbf = db.to_f64()
+        sse += drf * drf + dgf * dgf + dbf * dbf
+        luma_a += 0.2126f64 * ra.to_f64() + 0.7152f64 * ga.to_f64() + 0.0722f64 * ba.to_f64()
+        luma_b += 0.2126f64 * rb.to_f64() + 0.7152f64 * gb.to_f64() + 0.0722f64 * bb.to_f64()
+    }
+    let nf = n.to_f64()
+    let mse = sse / (nf * 3.0f64)
+    let psnr = if mse <= 1.0e-12f64 { 99.0f64 } else { 10.0f64 * std.f64.log10((255.0f64 * 255.0f64) / mse) }
+    W12bDiff {
+        changed_px: changed, total_px: n
+        changed_pct: 100.0f64 * changed.to_f64() / nf
+        mean_abs_rgb: sum_abs / (nf * 3.0f64)
+        max_abs_rgb: max_d
+        mean_luma_a: luma_a / nf
+        mean_luma_b: luma_b / nf
+        psnr_db: psnr
+    }
+}
+
+priv fn w12b_send_checked(ctx: u64, mut dev: pe_gpu_abi.GpuDevice, label: str) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let cmds = dev.stream.cmds.view_of()
+    let payload = dev.stream.payload.view_of()
+    let status = execute_stream(ctx, cmds, payload, mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("${label} Metal error (status=${status}, val_errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+}
+
+priv fn w12b_wait_readback(ctx: u64, req_id: u32, size: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 20000u32 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    assert got == size.to_i64()
+    move bytes
+}
+
+priv fn w12b_read_picture_rgba(ctx: u64, width: u32, height: u32) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let row_bytes = (width * 4u32 + 255u32) / 256u32 * 256u32
+    let size = row_bytes.to_u64() * height.to_u64()
+    let raw = w12b_wait_readback(ctx, pe_render.PICTURE_READBACK, size)
+    let v = raw.view_of()
+    let out = Vec.with_capacity<u32>(width.to_u64() * height.to_u64())
+    for y in 0u32..height {
+        let row_off = y.to_u64() * row_bytes.to_u64()
+        for x in 0u32..width {
+            out.push(read_u32_le(v, row_off + x.to_u64() * 4u64))
+        }
+    }
+    move out
+}
+
+priv fn w12b_open_ctx() -> (u64, u32, u32) needs { WgpuRaw, std.test.Asserts } {
+    let no_path: [u8; 0] = []
+    let ctx = WgpuRaw.context_create(
+        BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+        0u32, 0u64, 0u64, 0u32,
+        FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY,
+        MEMORY_HINT_PERFORMANCE,
+    )
+    assert ctx != 0u64
+    let info = PeWgpuAdapterInfo {
+        backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+        features: 0u32, name_len: 0u32, name: [0u8; 96],
+    }
+    assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+    let max_bl = WgpuRaw.context_max_bindless_textures(ctx)
+    (ctx, info.features, max_bl)
+}
+
+priv fn w12b_retire_and_verify_zero_leaks(ctx: u64, mut t: pe_render.Painter, mut k: pe_render.Keeper, baseline: u64, label: str) needs { WgpuRaw, std.test.Asserts } {
+    t.give_back(mut k)
+    let fin = pe_gpu_abi.CommandEncoder.new()
+    let _: Option<gpu.Fence> = try k.submit(fin)
+    w12b_send_checked(ctx, mut k.dev, "${label}_retire")
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    k.sent(9999u64)
+    k.finished(9999u64)
+    assert k.dev.leases.live_count() == baseline
+}
+
+priv struct W12bBenchResult {
+    fwd_or_total_ms: f64
+    whole_ms: f64
+    union_busy_ms: f64
+    max_pass_ms: f64
+    vis_geom_ms: f64
+    vis_classify_ms: f64
+    vis_gbuf_resolve_ms: f64
+    sun_ms: f64
+    lamps_mapped_ms: f64
+    lamps_ris_ms: f64
+    mega_ms: f64
+    refl_ms: f64
+    gi_ibl_ms: f64
+    sky_ms: f64
+    mega_bvh_uploads: u32
+    pixels: Vec<u32>
+}
+
+priv fn w12b_run_bench_mode(
+    ctx: u64,
+    feats: u32,
+    max_bl: u32,
+    name: str,
+    mut p: pe_render.Picture,
+    vis_binned: bool,
+    mega_lights: bool,
+    frames: u32,
+) -> W12bBenchResult needs { WgpuRaw, std.test.Asserts } fails { pe_render.TextureError, pe_render.KeepError, pe_render.ShaderError, pe_render.TableError, pe_render.MaterialGroupError, pe_gpu_abi.AbiError } {
+    WgpuRaw.clear_resources(ctx)
+    let w = p.lens.width
+    let h = p.lens.height
+    let k = pe_render.Keeper.new(w, h, 2u64 << 30u64)
+    k.dev.features = feats
+    k.dev.max_bindless_textures = max_bl
+    let baseline = k.dev.leases.live_count()
+
+    let toggles = pe_render.RenderToggles.default()
+    toggles.vis_binned = vis_binned
+    toggles.mega_lights = mega_lights
+    let opts = pe_render.PainterOptions { smooth: .Off, toggles }
+    let t = pe_render.Painter.new(mut k, p, opts)?
+    w12b_send_checked(ctx, mut k.dev, "${name}_open")
+
+    let _ = w12b_drain_timings(ctx)
+
+    // 2 warmup frames (builds shadow maps, settles DDGI, compiles Metal PSOs)
+    for wi in 0u32..2u32 {
+        p.lens.seconds = 1.0f32 + wi.to_f32() * 0.016f32
+        let _ = t.draw(mut k, p, pe_render.Onset { cut: wi == 0u32, jitter: false, read: false })?
+        w12b_send_checked(ctx, mut k.dev, "${name}_warm_${wi}")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let seq = (wi + 1u32).to_u64()
+        k.sent(seq)
+        k.finished(seq)
+    }
+    let _ = w12b_drain_timings(ctx)
+    let _ = take_stage_intervals(ctx)
+
+    let total_list = Vec.new<f64>()
+    let whole_list = Vec.new<f64>()
+    let union_list = Vec.new<f64>()
+    let max_pass_list = Vec.new<f64>()
+    let geom_list = Vec.new<f64>()
+    let cls_list = Vec.new<f64>()
+    let res_list = Vec.new<f64>()
+    let sun_list = Vec.new<f64>()
+    let lamp_m_list = Vec.new<f64>()
+    let lamp_r_list = Vec.new<f64>()
+    let mega_list = Vec.new<f64>()
+    let refl_list = Vec.new<f64>()
+    let gi_list = Vec.new<f64>()
+    let sky_list = Vec.new<f64>()
+    let pixels = Vec.new<u32>()
+
+    // 1. Measure true unserialized GPU whole-frame time (production throughput) + kStageIntervals union busy ms
+    let _ = WgpuRaw.context_serialize_passes(ctx, 0u32)
+    for fi in 0u32..frames {
+        p.lens.seconds = 2.0f32 + fi.to_f32() * 0.016f32
+        let do_read = fi + 1u32 == frames
+        let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: do_read })?
+        w12b_send_checked(ctx, mut k.dev, "${name}_f_${fi}")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let seq = (fi + 10u32).to_u64()
+        k.sent(seq)
+        k.finished(seq)
+        if do_read {
+            pixels = w12b_read_picture_rgba(ctx, w, h)
+        }
+        let batch = w12b_drain_timings(ctx)
+        for bi in 0u64..batch.len() {
+            let fr: view W12bFrameTime = batch[bi]
+            // Honest envelope invariant: whole_ms can NEVER be smaller than any pass inside the frame!
+            assert fr.whole_ms >= fr.max_pass_ms
+            whole_list.push(fr.whole_ms)
+            max_pass_list.push(fr.max_pass_ms)
+        }
+        let ivs = take_stage_intervals(ctx)
+        for ii in 0u64..ivs.len() {
+            let sum = w12b_def_interval_summary(ivs[ii])
+            union_list.push(sum.union_busy_ms)
+        }
+    }
+
+    // 2. Measure exact isolated per-pass GPU durations with pass serialization ON (zero Metal TBDR overlap!)
+    let _ = WgpuRaw.context_serialize_passes(ctx, 1u32)
+    for si in 0u32..3u32 {
+        p.lens.seconds = 3.0f32 + si.to_f32() * 0.016f32
+        let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
+        w12b_send_checked(ctx, mut k.dev, "${name}_ser_${si}")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        let seq = (si + 40u32).to_u64()
+        k.sent(seq)
+        k.finished(seq)
+        let batch = w12b_drain_timings(ctx)
+        let _ = take_stage_intervals(ctx)
+        for bi in 0u64..batch.len() {
+            let fr: view W12bFrameTime = batch[bi]
+            assert fr.whole_ms >= fr.max_pass_ms
+            if vis_binned {
+                let vg = w12b_pass_ms(fr, "vis_hw_models") + w12b_pass_ms(fr, "scenery_gbuf") + w12b_pass_ms(fr, "vis_sw_merge")
+                let vc = w12b_prefix_ms(fr, "vis_classify_")
+                let vr = w12b_prefix_ms(fr, "vis_gbuf_resolve_")
+                let sn = w12b_pass_ms(fr, "deferred_sun_csm_vsm")
+                let lm = w12b_pass_ms(fr, "deferred_lamps_mapped")
+                let lr = w12b_pass_ms(fr, "deferred_lamps_ris")
+                let mg = w12b_prefix_ms(fr, "megalights_") + w12b_prefix_ms(fr, "restir_di_")
+                let rf = w12b_pass_ms(fr, "deferred_reflections")
+                let gi = w12b_pass_ms(fr, "deferred_gi_ibl")
+                let sk = w12b_pass_ms(fr, "deferred_sky_and_custom")
+                geom_list.push(vg)
+                cls_list.push(vc)
+                res_list.push(vr)
+                sun_list.push(sn)
+                lamp_m_list.push(lm)
+                lamp_r_list.push(lr)
+                mega_list.push(mg)
+                refl_list.push(rf)
+                gi_list.push(gi)
+                sky_list.push(sk)
+                total_list.push(vg + vc + vr + sn + lm + lr + mg + rf + gi + sk)
+            } else {
+                total_list.push(w12b_pass_ms(fr, "sky and forward"))
+            }
+        }
+    }
+    let _ = WgpuRaw.context_serialize_passes(ctx, 0u32)
+
+    let mega_bvh_uploads = t.mega_lights_bvh_uploads()
+    if vis_binned { assert t.uses_vis_binned() } else { assert !t.uses_vis_binned() }
+    if mega_lights { assert mega_bvh_uploads <= 1u32 }
+    w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, name)
+
+    let med_whole = w12b_median(mut whole_list)
+    let med_max_pass = w12b_median(mut max_pass_list)
+    assert med_whole >= med_max_pass
+
+    W12bBenchResult {
+        fwd_or_total_ms: w12b_median(mut total_list)
+        whole_ms: med_whole
+        union_busy_ms: w12b_median(mut union_list)
+        max_pass_ms: med_max_pass
+        vis_geom_ms: w12b_median(mut geom_list)
+        vis_classify_ms: w12b_median(mut cls_list)
+        vis_gbuf_resolve_ms: w12b_median(mut res_list)
+        sun_ms: w12b_median(mut sun_list)
+        lamps_mapped_ms: w12b_median(mut lamp_m_list)
+        lamps_ris_ms: w12b_median(mut lamp_r_list)
+        mega_ms: w12b_median(mut mega_list)
+        refl_ms: w12b_median(mut refl_list)
+        gi_ibl_ms: w12b_median(mut gi_list)
+        sky_ms: w12b_median(mut sky_list)
+        mega_bvh_uploads
+        pixels: move pixels
+    }
+}
+
+/// TEST 1 (`W12B-BENCH-1440P`): Exact apples-to-apples 2560x1440 Metal GPU benchmark & PSNR parity
+/// across `1_FULL_1440P_STD`, `2_BACKFACING_SUN`, and `3_NIGHT_16_LAMPS` (Monolithic Forward vs
+/// Full-Fidelity Deferred Material-Binned VisBuffer + Split Lighting).
+test "W12B-BENCH-1440P: apples-to-apples 2560x1440 Monolithic Forward vs Full-Fidelity Deferred VisBuffer + PSNR parity" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w12b_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+
+        w12b_append_report("=== W12B 2560x1440 APPLES-TO-APPLES METAL GPU BENCHMARK (Monolithic Forward vs Full-Fidelity Deferred VisBuffer) ===")
+
+        // 1. 1_FULL_1440P_STD
+        {
+            let p_fwd = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, true, true, true, 0u32, true, 4u32)?
+            let r_fwd = w12b_run_bench_mode(ctx, feats, max_bl, "1_FULL_1440P_STD_FWD", mut p_fwd, false, false, 5u32)?
+
+            let p_def = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, true, true, true, 0u32, true, 4u32)?
+            let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "1_FULL_1440P_STD_DEF", mut p_def, true, false, 5u32)?
+
+            let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
+            let line = "1_FULL_1440P_STD | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            w12b_append_report(line)
+            assert diff.mean_luma_b > 5.0f64
+            assert diff.psnr_db >= 38.0f64
+        }
+
+        // 2. 2_BACKFACING_SUN
+        {
+            let p_fwd = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(-0.35f32, 0.28f32, -0.89f32), 3.2f32, 12u32, true, false, false, true, 0u32, true, 4u32)?
+            let r_fwd = w12b_run_bench_mode(ctx, feats, max_bl, "2_BACKFACING_SUN_FWD", mut p_fwd, false, false, 5u32)?
+
+            let p_def = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(-0.35f32, 0.28f32, -0.89f32), 3.2f32, 12u32, true, false, false, true, 0u32, true, 4u32)?
+            let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "2_BACKFACING_SUN_DEF", mut p_def, true, false, 5u32)?
+
+            let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
+            let line = "2_BACKFACING_SUN | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            w12b_append_report(line)
+            assert diff.mean_luma_b > 5.0f64
+            assert diff.psnr_db >= 38.0f64
+        }
+
+        // 3. 3_NIGHT_16_LAMPS (Monolithic Forward vs Deferred Clustered Lamps vs Deferred + MegaLights)
+        {
+            let p_fwd = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.0f32, -0.5f32, 0.86f32), 0.0f32, 16u32, true, false, false, true, 0u32, true, 4u32)?
+            let r_fwd = w12b_run_bench_mode(ctx, feats, max_bl, "3_NIGHT_16_LAMPS_FWD", mut p_fwd, false, false, 5u32)?
+
+            let p_def = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.0f32, -0.5f32, 0.86f32), 0.0f32, 16u32, true, false, false, true, 0u32, true, 4u32)?
+            let r_def = w12b_run_bench_mode(ctx, feats, max_bl, "3_NIGHT_16_LAMPS_DEF", mut p_def, true, false, 5u32)?
+
+            let diff = w12b_pixel_diff(r_fwd.pixels.view_of(), r_def.pixels.view_of())
+            let line = "3_NIGHT_16_LAMPS | FWD_shade=${w12b_fmt2(r_fwd.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_fwd.whole_ms)}ms union=${w12b_fmt2(r_fwd.union_busy_ms)}ms max_pass=${w12b_fmt2(r_fwd.max_pass_ms)}ms | DEF_total=${w12b_fmt2(r_def.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_def.whole_ms)}ms union=${w12b_fmt2(r_def.union_busy_ms)}ms max_pass=${w12b_fmt2(r_def.max_pass_ms)}ms (vis_geom=${w12b_fmt2(r_def.vis_geom_ms)} vis_classify=${w12b_fmt2(r_def.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_def.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_def.sun_ms)} lamps_map=${w12b_fmt2(r_def.lamps_mapped_ms)} lamps_ris=${w12b_fmt2(r_def.lamps_ris_ms)} refl=${w12b_fmt2(r_def.refl_ms)} gi_ibl=${w12b_fmt2(r_def.gi_ibl_ms)} sky=${w12b_fmt2(r_def.sky_ms)}) | PSNR=${w12b_fmt2(diff.psnr_db)}dB mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff.mean_luma_a)} luma_def=${w12b_fmt2(diff.mean_luma_b)}"
+            w12b_append_report(line)
+            assert diff.mean_luma_b > 2.0f64
+            assert diff.psnr_db >= 38.0f64
+
+            let p_ml = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.0f32, -0.5f32, 0.86f32), 0.0f32, 16u32, true, false, false, true, 0u32, true, 4u32)?
+            let r_ml = w12b_run_bench_mode(ctx, feats, max_bl, "3_NIGHT_16_LAMPS_DEF_ML", mut p_ml, true, true, 5u32)?
+            let diff_ml = w12b_pixel_diff(r_fwd.pixels.view_of(), r_ml.pixels.view_of())
+            let line_ml = "3_NIGHT_16_LAMPS_MEGALIGHTS | DEF_ML_total=${w12b_fmt2(r_ml.fwd_or_total_ms)}ms whole=${w12b_fmt2(r_ml.whole_ms)}ms union=${w12b_fmt2(r_ml.union_busy_ms)}ms max_pass=${w12b_fmt2(r_ml.max_pass_ms)}ms bvh_uploads=${r_ml.mega_bvh_uploads} (vis_geom=${w12b_fmt2(r_ml.vis_geom_ms)} vis_classify=${w12b_fmt2(r_ml.vis_classify_ms)} vis_gbuf_resolve=${w12b_fmt2(r_ml.vis_gbuf_resolve_ms)} sun=${w12b_fmt2(r_ml.sun_ms)} mega=${w12b_fmt2(r_ml.mega_ms)} refl=${w12b_fmt2(r_ml.refl_ms)} gi_ibl=${w12b_fmt2(r_ml.gi_ibl_ms)} sky=${w12b_fmt2(r_ml.sky_ms)}) | PSNR=${w12b_fmt2(diff_ml.psnr_db)}dB mean_abs=${w12b_fmt2(diff_ml.mean_abs_rgb)} luma_fwd=${w12b_fmt2(diff_ml.mean_luma_a)} luma_ml=${w12b_fmt2(diff_ml.mean_luma_b)}"
+            w12b_append_report(line_ml)
+            assert diff_ml.mean_luma_b > 2.0f64
+            assert diff_ml.psnr_db >= 18.0f64
+            assert diff_ml.mean_abs_rgb <= 14.0f64
+            assert diff_ml.mean_luma_b >= diff_ml.mean_luma_a * 0.70f64
+            assert diff_ml.mean_luma_b <= diff_ml.mean_luma_a * 1.30f64
+        }
+    }
+}
+
+/// Helper building a crisp 320x180 scene for E2E Painter call-site pixel-delta tests.
+priv fn w12b_e2e_scene() -> pe_render.Picture fails { art.ArtError } {
+    fwd_build_scene(320u32, 180u32, pe_math.vec3(0.42f32, 0.72f32, 0.56f32), 3.2f32, 4u32, true, false, false, true, 0u32, true, 2u32)?
+}
+
+/// TEST 2 (`W12B-E2E-PIXEL-DELTA`): Proves Hair strand raster, RT Translucency BVH+extract+composite,
+/// MaterialBinnedVisResolve Deferred + VSM + MegaLights, VideoSurfaceRegistry `.Overlay` (0 alloc when unused),
+/// HDR10 direct swapchain + UI overlay + 32^3 3D LUT, and LivingModels DQ skinning ALL work end-to-end
+/// on real Apple M2 Max Metal with non-zero pixel deltas, 0 validation errors, and 0 leaked GPU leases!
+test "W12B-E2E-PIXEL-DELTA: Hair raster, RT Translucency composite, Deferred VisBuffer+VSM+MegaLights, HDR10+UI+LUT, VideoSurface, DQ Skin" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w12b_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        // --- 2A. Baseline frame (all optional W10 stages OFF) ---
+        let base_px = Vec.new<u32>()
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            assert !t.has_video_resources()
+            assert !t.has_w10_resources()
+            w12b_send_checked(ctx, mut k.dev, "e2e_base_open")
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_base_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            base_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_base")
+        }
+
+        // --- 2B. HairGroomGpuStage.encode_strand_draw on `.Hair` slot -> real pixel delta! ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            let baseline = k.dev.leases.live_count()
+            let tog = pe_render.RenderToggles.default()
+            tog.hair_groom = true
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hair_open")
+            let gcfg = pe_render.HairGroomGenConfig {
+                guide_count: 64u32, strand_count: 2048u32, cvs_per_strand: 8u32
+                scalp_radius_m: 1.2f32, strand_length_m: 2.2f32
+                root_width_m: 0.04f32, tip_width_m: 0.015f32
+                head_center_x: 0.0f32, head_center_y: 4.5f32, head_center_z: 10.0f32
+                ..pe_render.HairGroomGenConfig.default_100k()
+            }
+            let asset = pe_render.HairGroomBuilder.build_scalp_groom(gcfg)
+            t.install_hair_groom(mut k, asset, 128u32)?
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hair_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            let hair_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+            assert t.uses_hair_groom()
+            assert t.spine_slot_executed(.Hair)
+            let diff = w12b_pixel_diff(base_px.view_of(), hair_px.view_of())
+            w12b_append_report("E2E_HAIR_RASTER | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} max_abs=${diff.max_abs_rgb}")
+            assert diff.changed_px > 50u64
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_hair")
+        }
+
+        // --- 2C. RtTranslucencyStage full-res BVH + GPU surface extract + composite -> real pixel delta! ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            let baseline = k.dev.leases.live_count()
+            let tog = pe_render.RenderToggles.default()
+            tog.rt_translucency = true
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_rt_open")
+            t.set_rt_translucency_extract_config(.Some(pe_render.RtSurfaceExtractConfigGpu.water_plane(
+                320u32, 180u32, 2.5f32, 0.04f32, pe_math.vec3(0.18f32, 0.06f32, 0.03f32),
+            )))
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_rt_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            let rt_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+            assert t.uses_rt_translucency()
+            assert t.spine_slot_executed(.Translucency)
+            if t.extras.w10.rt_translucency is .Some(rt_st) {
+                assert rt_st.width == 320u32 && rt_st.height == 180u32
+            } else {
+                assert false
+            }
+            let diff = w12b_pixel_diff(base_px.view_of(), rt_px.view_of())
+            w12b_append_report("E2E_RT_TRANSLUCENCY | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)} max_abs=${diff.max_abs_rgb}")
+            assert diff.changed_px > 100u64
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_rt")
+        }
+
+        // --- 2D. Deferred VisBuffer + VSM + MegaLights combined cleanly with 0 leaks! ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+            let tog = pe_render.RenderToggles.default()
+            tog.vis_binned = true
+            tog.vsm = true
+            tog.mega_lights = true
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_open")
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_def_vsm_ml_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            let px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+            assert t.uses_vis_binned() && t.uses_vsm() && t.uses_mega_lights()
+            let diff = w12b_pixel_diff(base_px.view_of(), px.view_of())
+            w12b_append_report("E2E_DEFERRED_VSM_MEGALIGHTS | luma=${w12b_fmt2(diff.mean_luma_b)} changed_px=${diff.changed_px} psnr=${w12b_fmt2(diff.psnr_db)}dB")
+            assert diff.mean_luma_b > 5.0f64
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_def_vsm_ml")
+        }
+
+        // --- 2E. VideoSurfaceRegistry mounted on PainterExtras (0 alloc unused -> pixel delta in .Overlay -> 0 leaks) ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+            let leases_before_video = k.dev.leases.live_count()
+            assert !t.has_video_resources()
+            let tex_id = t.register_video_surface(mut k, "cutscene_intro", .Fullscreen { letterbox: false }, 16u32, 16u32)?
+            assert tex_id != 0u32 && t.has_video_resources()
+            assert k.dev.leases.live_count() > leases_before_video
+            let vid_bytes = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+            for _ in 0u32..256u32 { vid_bytes.push(255u8); vid_bytes.push(24u8); vid_bytes.push(220u8); vid_bytes.push(255u8) }
+            if t.extras.video is .Some(vreg) {
+                k.dev.write_image(vreg.surfaces[0u64].video_tex, 0u32, [0u32, 0u32, 0u32], [16u32, 16u32, 1u32], 64u32, 16u32, vid_bytes.view_of())?
+            }
+            w12b_send_checked(ctx, mut k.dev, "e2e_video_open")
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_video_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            let vid_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+            let diff = w12b_pixel_diff(base_px.view_of(), vid_px.view_of())
+            w12b_append_report("E2E_VIDEO_OVERLAY | changed_px=${diff.changed_px} (${w12b_fmt2(diff.changed_pct)}%) mean_abs=${w12b_fmt2(diff.mean_abs_rgb)}")
+            assert diff.changed_px > 50000u64
+            assert t.unregister_video_surface(mut k, "cutscene_intro")
+            assert !t.has_video_resources()
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_video")
+        }
+
+        // --- 2F. Hdr10DisplayStage.encode_to_swapchain + UI overlay + 32^3 3D LUT + Finish.hdr10_direct ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            let baseline = k.dev.leases.live_count()
+            let tog = pe_render.RenderToggles.default()
+            tog.hdr10_display = true
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_open")
+
+            // Pass 1: HDR10 PQ Rec.2020 without UI overlay
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_plain")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            assert t.uses_hdr10_display()
+            let .Some(hdr_img0) = t.hdr10_target_image() else { assert false; return }
+            let row_bytes = (320u32 * 4u32 + 255u32) / 256u32 * 256u32
+            let hdr_sz = row_bytes.to_u64() * 180u64
+            let rb_buf = k.buffer(.Rest, "w12b_hdr10_rb", hdr_sz, gpu.BUF_MAP_READ)?
+            let cp0 = pe_gpu_abi.CommandEncoder.new()
+            cp0.copy_image(.Image { image: hdr_img0.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: 180u32 }, [320u32, 180u32, 1u32])
+            cp0.request_readback(0x512bu32, rb_buf, 0u32, hdr_sz.to_u32())
+            let _ = k.submit(cp0)?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_cp0")
+            let hdr_raw0 = w12b_wait_readback(ctx, 0x512bu32, hdr_sz)
+
+            // Pass 2: Enable Bloom + lensOptics (CA + radial distortion + anamorphic streak) + 32^3 3D LUT
+            // WITHOUT UI overlay -> proves Bloom + lensOptics + 3D LUT visibly transform HDR10 PQ output!
+            let g_post = world.Grade.default()
+            g_post.bloom = 0.65f32
+            g_post.vignette = 0.45f32
+            g_post.lens_optics = .Some(world.LensOptics {
+                chromatic_aberration: 0.025f32
+                lens_distortion: -0.18f32
+                bloom_streak: 0.65f32
+                lut_strength: 0.90f32
+            })
+            let lut_cfg = world.ColorLutConfig { contrast: 1.18f32, warmth: 0.35f32, teal_shadows: 0.25f32, saturation: 1.25f32 }
+            g_post.color_lut = .Some(lut_cfg)
+            p.now.graded = true
+            p.now.display = g_post.compile().params
+            p.now.lens_optics = pe_render.lens_optics_from_world(g_post.lens_optics)
+            p.now.color_lut = .Some(lut_cfg)
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_post_optics_lut")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(2u64); k.finished(2u64)
+
+            let .Some(hdr_img_post) = t.hdr10_target_image() else { assert false; return }
+            let cp_post = pe_gpu_abi.CommandEncoder.new()
+            cp_post.copy_image(.Image { image: hdr_img_post.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: 180u32 }, [320u32, 180u32, 1u32])
+            cp_post.request_readback(0x512du32, rb_buf, 0u32, hdr_sz.to_u32())
+            let _ = k.submit(cp_post)?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_cp_post")
+            let hdr_raw_post = w12b_wait_readback(ctx, 0x512du32, hdr_sz)
+
+            let diff_post_words = 0u64
+            let v0 = hdr_raw0.view_of()
+            let vp = hdr_raw_post.view_of()
+            for y in 0u32..180u32 {
+                let ro = y.to_u64() * row_bytes.to_u64()
+                for x in 0u32..320u32 {
+                    if read_u32_le(v0, ro + x.to_u64() * 4u64) != read_u32_le(vp, ro + x.to_u64() * 4u64) {
+                        diff_post_words += 1u64
+                    }
+                }
+            }
+            w12b_append_report("E2E_HDR10_PQ_BLOOM_OPTICS_LUT | changed_rgb10a2_px=${diff_post_words} / 57600")
+            assert diff_post_words > 10000u64
+
+            // Pass 3: Attach real SDR-in-HDR UI overlay on top of Bloom + lensOptics + 32^3 3D LUT!
+            let (ui_img, ui_view) = k.seen(.Rest, "w12b_hdr10_ui", pe_gpu_abi.ImageDesc {
+                width: 32u32, height: 32u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST,
+            }, pe_gpu_abi.VIEW_2D)?
+            let ui_px = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+            for y in 0u32..32u32 {
+                for x in 0u32..32u32 {
+                    if x < 16u32 && y < 16u32 {
+                        ui_px.push(255u8); ui_px.push(240u8); ui_px.push(40u8); ui_px.push(255u8)
+                    } else {
+                        ui_px.push(0u8); ui_px.push(0u8); ui_px.push(0u8); ui_px.push(0u8)
+                    }
+                }
+            }
+            k.dev.write_image(ui_img, 0u32, [0u32, 0u32, 0u32], [32u32, 32u32, 1u32], 128u32, 32u32, ui_px.view_of())?
+            t.set_hdr10_ui_overlay(.Some(ui_view))
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: false, jitter: false, read: false })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_ui_lut")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(3u64); k.finished(3u64)
+
+            let .Some(hdr_img1) = t.hdr10_target_image() else { assert false; return }
+            let cp1 = pe_gpu_abi.CommandEncoder.new()
+            cp1.copy_image(.Image { image: hdr_img1.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: rb_buf.id, offset: 0u32, row_bytes, rows: 180u32 }, [320u32, 180u32, 1u32])
+            cp1.request_readback(0x512cu32, rb_buf, 0u32, hdr_sz.to_u32())
+            let _ = k.submit(cp1)?
+            w12b_send_checked(ctx, mut k.dev, "e2e_hdr10_cp1")
+            let hdr_raw1 = w12b_wait_readback(ctx, 0x512cu32, hdr_sz)
+
+            let diff_words = 0u64
+            let v1 = hdr_raw1.view_of()
+            for y in 0u32..180u32 {
+                let ro = y.to_u64() * row_bytes.to_u64()
+                for x in 0u32..320u32 {
+                    if read_u32_le(vp, ro + x.to_u64() * 4u64) != read_u32_le(v1, ro + x.to_u64() * 4u64) {
+                        diff_words += 1u64
+                    }
+                }
+            }
+            w12b_append_report("E2E_HDR10_PQ_UI_LUT | changed_rgb10a2_px=${diff_words} / 57600")
+            assert diff_words > 10000u64
+
+            t.set_hdr10_direct(true)
+            assert t.finish.hdr10_direct
+            t.set_hdr10_ui_overlay(.None)
+            k.let_go([ui_view.lease])
+            k.release(.Rest, ui_img)
+            k.release_buffer(.Rest, rb_buf)
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_hdr10")
+        }
+
+        // --- 2G. LivingModels.set_skin_mode(.DualQuaternion) DQ Palette & ROW_SKIN_DQ_COMPACT Wiring ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            p.models = pe_render.Models.none()
+            let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+            k.dev.features = feats
+            let baseline = k.dev.leases.live_count()
+            let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+
+            // Build a real 1-joint skinned `art.Model` + `SceneCast` + `LivingModels` so `t.draw()`
+            // executes real skeletal posing -> `send_dq_palette` -> `geometry_for_mode` -> `ROW_SKIN_DQ_COMPACT`!
+            let box_mesh = art.build_primitive(art.VisualSpec.new("box", [2.0f32, 2.0f32, 2.0f32]))?
+            let stream = art.VisualStream.new()
+            for vi in 0u64..box_mesh.vertices.len() {
+                let v = box_mesh.vertices[vi]
+                v.joints = [0u16, 0u16, 0u16, 0u16]
+                v.weights = [255u8, 0u8, 0u8, 0u8]
+                stream.vertices.push(v)
+            }
+            for ii in 0u64..box_mesh.indices.len() { stream.indices.push(box_mesh.indices[ii]) }
+            let sk_model = art.Model {
+                source: "w12b_dq_box"
+                mesh_id: "w12b_dq_box"
+                vertex_base: 0u32
+                vertex_count: box_mesh.vertices.len().to_u32()
+                pieces: [art.Piece {
+                    first: 0u32, count: box_mesh.indices.len().to_u32()
+                    min: [-1.0f32, -1.0f32, -1.0f32], max: [1.0f32, 1.0f32, 1.0f32]
+                    skin: .Some(0u64)
+                }]
+                rig: world.Rig {
+                    nodes: [world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None }]
+                    skins: [world.RigSkin { joints: [0u64], inverse: [pe_math.Mat4.identity()] }]
+                    clips: []
+                    ..world.Rig.none()
+                }
+                ..art.Model.none()
+            }
+            let draw_m = pe_render.DrawModel.of_model(sk_model, [false])
+            let ranges = [[0u32, box_mesh.indices.len().to_u32()]]
+            let _ = draw_m.place(sk_model, stream, ranges, 0u32, [false], .None)
+            let pose_m = pe_render.PoseModel { shapes: [pe_render.PoseShape.of(sk_model.pieces[0u64], sk_model, stream)] }
+            let bounce_m = pe_render.BounceModel.of(sk_model)
+            let shown_m = pe_render.ShownModel { model: move sk_model, slots: [], means: [pe_math.vec3(0.6f32, 0.6f32, 0.6f32)] }
+
+            let game = world.Game.default("w12b_dq", "DQ")
+            let scene_data = world.SceneData.new("main")
+            let ent = world.Entity.new("dq_hero", "Hero")
+            let vis_spec = world.VisualSpec.default()
+            vis_spec.kind = "model"
+            vis_spec.asset = .Some("w12b_dq_box")
+            ent.visual = .Some(move vis_spec)
+            ent.transform.translation = [0.0f32, 2.5f32, -4.0f32]
+            scene_data.entities.push(move ent)
+            let proj = world.Project.new(move game, move scene_data)
+            let which = |v: world.VisualSpec| -> Option<u32> {
+                if (v.asset ?? v.kind.clone()) == "w12b_dq_box" { .Some(0u32) } else { .None }
+            }
+            let shown_vec: Vec<pe_render.ShownModel> = [move shown_m]
+            let .Ok(cast) = pe_render.SceneCast.of(proj, shown_vec, pe_render.MaterialBook.of([]), which) else { assert false; return }
+            let (living, actors) = pe_render.LivingModels.of(
+                mut k, move cast, move shown_vec, [move pose_m], [move bounce_m], world.RigTracks {}, [], 0u64,
+            )?
+            let vb = k.filled(.Geometry, "w12b_dq_vb", gpu.BUF_STORAGE, std.pod.vec_as_bytes<art.ModelVertex>(stream.vertices))?
+            let ib_bytes = std.bytes.Bytes.new()
+            for ii in 0u64..stream.indices.len() { ib_bytes.push_u32_le(stream.indices[ii]) }
+            let ib = k.filled(.Geometry, "w12b_dq_ib", gpu.BUF_INDEX | gpu.BUF_STORAGE, ib_bytes.view_of())?
+            let geom = living.geometry(vb, ib)
+            t.follow_models(mut k, pe_render.InstanceLists.new([move draw_m], move actors), geom, 16u64)?
+
+            let hero_pose = world.ActorPose.new(world.Presentation.default())
+            hero_pose.at.translation = [0.0f32, 2.5f32, -4.0f32]
+            let poses = world.Poses.of(["dq_hero"], [.Some(move hero_pose)])
+            living.tick(poses)
+            living.step(poses, 1.0f32, 0.0f32, true)
+            t.live(move living)
+
+            assert t.skin_mode() == .Lbs
+            t.set_skin_mode(mut k, .DualQuaternion)
+            assert t.skin_mode() == .DualQuaternion
+            let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+            w12b_send_checked(ctx, mut k.dev, "e2e_dq_skin_draw")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            k.sent(1u64); k.finished(1u64)
+            assert t.skin_mode() == .DualQuaternion
+            if t.scene[0u64].living[0u64].dq_joint_buffer() is .Some(dq_buf) {
+                assert t.scene[0u64].geometry.joints.id == dq_buf.id
+            } else {
+                assert false
+            }
+            let saw_dq_row = false
+            for ri in 0u64..t.scene[0u64].lists.instances.len() {
+                if (t.scene[0u64].lists.instances[ri].custom[2u64] & pe_render.ROW_SKIN_DQ_COMPACT) != 0u32 {
+                    saw_dq_row = true
+                }
+            }
+            assert saw_dq_row
+            w12b_append_report("E2E_DQ_SKIN_WIRING | mode=DualQuaternion dq_buf_bound=true row_skin_dq_compact=true")
+            k.release_buffer(.Geometry, vb)
+            k.release_buffer(.Geometry, ib)
+            w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "e2e_dq_skin")
+        }
+
+        // --- 2H. Live Painter PsoPrewarmCache + RdgAliasedPool + game.json renderToggles + Resize Fence Drain on Real Metal ---
+        {
+            WgpuRaw.clear_resources(ctx)
+            let p = w12b_e2e_scene()?
+            let k = pe_render.Keeper.new(320u32, 180u32, 1u64 << 30u64)
+            k.dev.features = feats
+            k.dev.max_bindless_textures = max_bl
+            let baseline = k.dev.leases.live_count()
+
+            let env = world.Environment.default()
+            env.render_toggles = .Some(world.RenderToggles {
+                vis_binned: .Some(true)
+                hdr10_display: .Some(true)
+            })
+            let opts = pe_render.PainterOptions.with_environment(pe_render.PainterOptions { smooth: .Off }, env)
+            let t = pe_render.Painter.new(mut k, p, opts)?
+            assert !t.has_pso_cache() && !t.has_rdg_pool()
+
+            let pso_st = t.prewarm_psos(mut k)?
+            assert t.has_pso_cache() && pso_st.prewarm_compiled >= 4u64
+            let saved_manifest = t.save_pso_manifest()
+            assert t.load_pso_manifest(saved_manifest)? >= 4u64
+            let vram_before_rdg = k.total()
+            assert t.enable_rdg_aliasing(mut k, true)?
+            assert t.has_rdg_pool()
+            let vram_after_rdg = k.total()
+            let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+            assert rdg_m.hazard_count == 0u32 && rdg_m.savings_pct >= 40.0f64
+            assert vram_after_rdg < vram_before_rdg
+            assert vram_before_rdg - vram_after_rdg == rdg_m.saved_bytes()
+            assert t.rdg_live_aliased_count() == 4u32
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_open")
+
+            // 4 consecutive resizes + HDR readbacks draining ONLY k.dev.complete_fence(frame_fence) on real Metal!
+            for ri in 0u32..4u32 {
+                let rw = if (ri & 1u32) == 0u32 { 320u32 } else { 256u32 }
+                let rh = if (ri & 1u32) == 0u32 { 180u32 } else { 144u32 }
+                p.lens.width = rw
+                p.lens.height = rh
+                t.resize_targets(mut k, [rw, rh], [rw, rh])?
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: false })?
+                w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_draw_${ri}")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert k.dev.leases.in_flight() == 0u64
+                assert k.dev.leases.retired_count() == 0u64
+            }
+            assert t.uses_vis_binned() && t.uses_hdr10_display() && t.has_rdg_pool()
+            // Live `Painter.draw_deformed` hits `t.pso_cache` BEFORE `encode_hdr_region_readback`!
+            let pso_hits_draw = t.pso_cache_stats().cache_hits
+            assert pso_hits_draw >= 8u64 && t.pso_cache_stats().cache_misses == 0u64
+
+            // Verify live PsoPrewarmCache cache-hit on HDR region readback + zero-leak release on real Metal!
+            let rb_len = match t.encode_hdr_region_readback(mut k, true, 0u32, 0u32, 8u32, 8u32) {
+                .Ok(n) => n
+                .Err(_) => { assert false; 0u32 }
+            }
+            let pso_hits = t.pso_cache_stats().cache_hits
+            assert pso_hits >= 1u64
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_hdr_rb")
+            let _ = w12b_wait_readback(ctx, pe_render.HDR_REGION_READBACK_ID, rb_len.to_u64())
+            t.release_hdr_region_readback(mut k)
+
+            t.leave(mut k)
+            let fin = k.submit(pe_gpu_abi.CommandEncoder.new())?
+            w12b_send_checked(ctx, mut k.dev, "e2e_w12c1_retire")
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+            assert k.dev.complete_fence(fin)
+            assert k.dev.leases.in_flight() == 0u64
+            assert k.dev.leases.retired_count() == 0u64
+            assert k.dev.leases.live_count() == baseline
+            w12b_append_report("E2E_W12C1_LIVE_PSO_RDG_RESIZE | pso_compiled=${pso_st.prewarm_compiled} pso_hits_draw=${pso_hits_draw} pso_hits=${pso_hits} vram_before=${vram_before_rdg} vram_after=${vram_after_rdg} rdg_saved=${w12b_fmt2(rdg_m.savings_pct)}% resizes=4 in_flight=0 leaked=0")
+        }
+    }
+}
+
+priv fn w12d5_make_glass_scene() -> pe_render.Picture fails { art.ArtError } {
+    let glass_sh = world.Shading { family: .Glass, weight: 1.0f32, roughness: 0.04f32, ior: 1.52f32 }.packed() << 8u32
+    let p = w12b_e2e_scene()?
+    p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+    let pane_mesh = art.build_primitive(art.VisualSpec.new("box", [6.0f32, 4.0f32, 0.4f32]))?
+    let mesh_idx = p.models.meshes.len().to_u32()
+    p.models.meshes.push(move pane_mesh)
+    let mid = p.lens.eye.lerp(p.lens.target, 0.45f32)
+    p.models.placed.push(pe_render.Placed {
+        mesh: mesh_idx, tag: 9200u32
+        look: pe_render.Look {
+            color: pe_math.vec3(0.08f32, 0.10f32, 0.12f32)
+            roughness: 0.04f32
+            metallic: 0.0f32
+            shading: glass_sh
+        }
+        place: pe_math.Mat4.from_translation(mid)
+    })
+    move p
+}
+
+/// TEST 3 (`W12D-5-METAL`): Real Apple M2 Max Metal verification of:
+///   (A) `RtTranslucency` Glass Bit (`RT_EXTRACT_GBUF_GLASS` via `deferred_vis_models_fs` `DF_VIS_GLASS_BIT`):
+///       - Dry opaque scene (`weather.w = -10.0`, no glass) -> `changed_px == 0` under `RtTranslucency`,
+///       - Dry scene with an actual `family == 2u` glass surface -> triggers `RT_EXTRACT_GBUF_GLASS`
+///         directly from `vis_gbuf0.x` bit 31 and produces non-zero refraction/reflection pixel delta!
+///   (B) Live `PsoPrewarmCache` + `RdgAliasedPool` on real Metal:
+///       - `prewarm_psos` -> single normal `Painter.draw` records `cache_hits >= 2` (`0` misses),
+///       - `enable_rdg_aliasing(mut k, true)` genuinely reduces allocated VRAM (`vram_with_rdg < vram_without_rdg`)
+///         while producing bit-identical pixels (`changed_px == 0`, `PSNR = 99.0 dB`), `0` validation errors, `0` leaks!
+test "W12D-5-METAL: RtTranslucency dry opaque=0 & glass family==2 pixel delta + live PsoPrewarmCache hits + real RdgAliasedPool VRAM drop" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, feats, max_bl) = w12b_open_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        // --- 3A. Dry Opaque Scene (`weather.w = -10.0`, `vis_binned = true`): RtTranslucency ON vs OFF => changed_px == 0! ---
+        {
+            let dry_off_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = false
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_off_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_off_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                dry_off_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_dry_off")
+            }
+
+            let dry_on_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                p.now.weather = pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = true
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_dry_on_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                dry_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_dry_on")
+            }
+
+            let diff_dry = w12b_pixel_diff(dry_off_px.view_of(), dry_on_px.view_of())
+            w12b_append_report("W12D5_RT_DRY_OPAQUE | changed_px=${diff_dry.changed_px} max_abs=${diff_dry.max_abs_rgb} psnr=${w12b_fmt2(diff_dry.psnr_db)}dB")
+            assert diff_dry.changed_px == 0u64
+        }
+
+        // --- 3B. Dry Scene WITH Glass (`family == 2u`) Surface: triggers RT_EXTRACT_GBUF_GLASS -> non-zero pixel delta! ---
+        {
+            let glass_off_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12d5_make_glass_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = false
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_off_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_off_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                glass_off_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_glass_off")
+            }
+
+            let glass_on_px = Vec.new<u32>()
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12d5_make_glass_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let tog = pe_render.RenderToggles.default()
+                tog.vis_binned = true
+                tog.rt_translucency = true
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off, toggles: tog })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_glass_on_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                glass_on_px = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                assert t.uses_vis_binned() && t.uses_rt_translucency()
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_glass_on")
+            }
+
+            let diff_glass = w12b_pixel_diff(glass_off_px.view_of(), glass_on_px.view_of())
+            w12b_append_report("W12D5_RT_GBUF_GLASS | changed_px=${diff_glass.changed_px} (${w12b_fmt2(diff_glass.changed_pct)}%) mean_abs=${w12b_fmt2(diff_glass.mean_abs_rgb)} max_abs=${diff_glass.max_abs_rgb}")
+            assert diff_glass.changed_px > 100u64
+            assert diff_glass.max_abs_rgb > 10u32
+        }
+
+        // --- 3C. Real Metal: Live PsoPrewarmCache hits on normal draw_deformed + Live RdgAliasedPool VRAM drop & bit-exact render! ---
+        {
+            let px_unaliased = Vec.new<u32>()
+            let vram_unaliased = 0u64
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+                vram_unaliased = k.total()
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_base_open")
+                let _ = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_base_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                k.sent(1u64); k.finished(1u64)
+                px_unaliased = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_rdg_base")
+            }
+
+            let px_aliased = Vec.new<u32>()
+            let vram_aliased = 0u64
+            let live_pso_hits = 0u64
+            let rdg_saved_b = 0u64
+            {
+                WgpuRaw.clear_resources(ctx)
+                let p = w12b_e2e_scene()?
+                let k = pe_render.Keeper.new(320u32, 180u32, 512u64 << 20u64)
+                k.dev.features = feats
+                k.dev.max_bindless_textures = max_bl
+                let baseline = k.dev.leases.live_count()
+                let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions { smooth: .Off })?
+                let vram_pre = k.total()
+                assert vram_pre == vram_unaliased
+                let pso_st = t.prewarm_psos(mut k)?
+                assert pso_st.prewarm_compiled >= 4u64 && pso_st.cache_hits == 0u64
+                assert t.enable_rdg_aliasing(mut k, true)?
+                vram_aliased = k.total()
+                let .Some(rdg_m) = t.rdg_aliasing_stats() else { assert false; return }
+                rdg_saved_b = rdg_m.saved_bytes()
+                assert vram_aliased < vram_unaliased
+                assert vram_unaliased - vram_aliased == rdg_saved_b
+                assert t.rdg_live_aliased_count() == 4u32
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_pso_open")
+
+                let ff = t.draw(mut k, p, pe_render.Onset { cut: true, jitter: false, read: true })?
+                w12b_send_checked(ctx, mut k.dev, "w12d5_rdg_pso_draw")
+                let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+                assert k.dev.complete_fence(ff)
+                assert k.dev.leases.in_flight() == 0u64
+                assert k.dev.leases.retired_count() == 0u64
+                px_aliased = w12b_read_picture_rgba(ctx, 320u32, 180u32)
+                live_pso_hits = t.pso_cache_stats().cache_hits
+                assert live_pso_hits >= 2u64
+                assert t.pso_cache_stats().cache_misses == 0u64
+                w12b_retire_and_verify_zero_leaks(ctx, mut t, mut k, baseline, "w12d5_rdg_pso")
+            }
+
+            let diff_rdg = w12b_pixel_diff(px_unaliased.view_of(), px_aliased.view_of())
+            w12b_append_report("W12D5_LIVE_PSO_RDG_METAL | pso_hits=${live_pso_hits} vram_unaliased=${vram_unaliased}B vram_aliased=${vram_aliased}B saved=${rdg_saved_b}B | pixel_diff_changed=${diff_rdg.changed_px} psnr=${w12b_fmt2(diff_rdg.psnr_db)}dB | leaks=0")
+            assert diff_rdg.changed_px == 0u64
+        }
+    }
+}

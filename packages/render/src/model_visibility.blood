@@ -30,6 +30,9 @@ pub struct ModelVisibility {
     pub sw_packets: pe_gpu_abi.Buffer
     pub sw_height_alpha: pe_gpu_abi.Buffer
     pub sw_height_alpha_cap: u64
+    pub sw_height_alpha_w: u32 = 0u32
+    pub sw_height_alpha_h: u32 = 0u32
+    sw_height_alpha_words: Vec<u32> = []
     pub micro_disp_cfg: SwMicroDispConfigGpu
     pub sw_cfg_dirty: bool
     pub gbuf0: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
@@ -149,9 +152,16 @@ pub fn ModelVisibility.upload_height_alpha_u32(
         v.unbind(mut k)
     }
     let upload_n = std.num.min(packed_words.len(), need_words)
+    v.sw_height_alpha_w = w
+    v.sw_height_alpha_h = h
+    v.sw_height_alpha_words.clear()
     if upload_n > 0u64 {
+        v.sw_height_alpha_words.reserve(upload_n)
         let pod_words = Vec.with_capacity<VisBinWordGpu>(upload_n)
-        for i in 0u64..upload_n { pod_words.push(VisBinWordGpu { word: packed_words[i] }) }
+        for i in 0u64..upload_n {
+            v.sw_height_alpha_words.push(packed_words[i])
+            pod_words.push(VisBinWordGpu { word: packed_words[i] })
+        }
         let raw = std.pod.vec_as_bytes<VisBinWordGpu>(pod_words)
         k.dev.queue_write_buffer(v.sw_height_alpha, 0u32, raw)?
     }
@@ -216,6 +226,29 @@ pub fn ModelVisibility.leave(mut v: ModelVisibility, mut k: Keeper) {
     ])
     k.release(.Rest, v.gbuf0.0)
     k.release(.Rest, v.gbuf1.0)
+}
+
+/// Ensures `Painter`'s active `ModelVisibility` exists so authored Nanite 2.0 micro-displacement
+/// configs and height+alpha maps can be installed cleanly during scene opening before the first draw.
+pub fn Painter.ensure_visibility(mut t: Painter, mut k: Keeper) -> bool fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if t.visibility.is_empty() {
+        t.visibility.push(ModelVisibility.new(mut k, t.drawn, t.signals, t.module, t.surfaces.absent)?)
+    }
+    !t.visibility.is_empty()
+}
+
+/// Active Nanite 2.0 SW micro-displacement uniform configuration on `Painter`, if visibility is initialized.
+pub fn Painter.vis_micro_disp_config(t: Painter) -> Option<SwMicroDispConfigGpu> {
+    if t.visibility.is_empty() { .None } else { .Some(t.visibility[0u64].micro_disp_cfg) }
+}
+
+/// Active Nanite 2.0 SW micro-displacement amplitude in metres (`0.0` when disabled or uninitialized).
+pub fn Painter.vis_micro_disp_scale_m(t: Painter) -> f32 {
+    if t.visibility.is_empty() {
+        0.0f32
+    } else {
+        std.simd.f32x4.to_array(t.visibility[0u64].micro_disp_cfg.params)[0u64]
+    }
 }
 
 /// Updates live Nanite 2.0 SW micro-displacement settings on `Painter`'s active `ModelVisibility`.
@@ -333,12 +366,33 @@ priv fn ModelVisibility.bind(
 fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if t.scene.is_empty() || !t.scene[0u64].software || t.scene[0u64].cuts.is_empty() { return }
     let absent = t.surfaces.absent
+    let saved_cfg: Option<SwMicroDispConfigGpu> = .None
+    let saved_ha_w = 0u32
+    let saved_ha_h = 0u32
+    let saved_ha_words: Vec<u32> = []
     if !t.visibility.is_empty() && (t.visibility[0u64].size != t.drawn ||
         t.visibility[0u64].module != t.module || (t.visibility[0u64].absent & ~absent) != 0u32) {
+        saved_cfg = .Some(t.visibility[0u64].micro_disp_cfg)
+        saved_ha_w = t.visibility[0u64].sw_height_alpha_w
+        saved_ha_h = t.visibility[0u64].sw_height_alpha_h
+        saved_ha_words = std.mem.take(mut t.visibility[0u64].sw_height_alpha_words)
         t.release_visibility(mut k)
     }
     if t.visibility.is_empty() {
-        t.visibility.push(ModelVisibility.new(mut k, t.drawn, t.signals, t.module, absent)?)
+        let init_cfg = saved_cfg ?? sw_micro_disp_default_live()
+        let vis = ModelVisibility.new_with_config(mut k, t.drawn, t.signals, t.module, absent, init_cfg)?
+        if saved_ha_w > 0u32 && saved_ha_h > 0u32 && !saved_ha_words.is_empty() {
+            let p = std.simd.f32x4.to_array(init_cfg.params)
+            let wc = std.simd.f32x4.to_array(init_cfg.wind_ctrl)
+            let gm = std.simd.u32x4.to_array(init_cfg.grid_meta)
+            vis.upload_height_alpha_u32(
+                mut k, saved_ha_w, saved_ha_h, saved_ha_words.view_of(),
+                p[0u64], p[1u64], pe_math.Vec2.new(p[2u64], p[3u64]),
+                wc[3u64], gm[2u64] == SW_DISP_HYBRID,
+            )?
+            vis.set_micro_disp_config(mut k, init_cfg)?
+        }
+        t.visibility.push(move vis)
     }
     t.visibility[0u64].bind(mut k, t.frame, t.scene[0u64], t.reads.view_of())?
     let cut: view Cuts = t.scene[0u64].cuts[0u64].cut

@@ -30,6 +30,141 @@ fn desktop_control_layout(root:str,presentation:std.json.Value) -> str needs { s
     "null"
 }
 
+priv fn control_binding_slots(b: world.Binding) -> Vec<str> {
+    let slots = Vec.new<str>()
+    for i in 0u64..b.keys.len() {
+        let of_key = b.keys[i].slots()
+        for k in 0u64..of_key.len() {
+            if !slots.contains(of_key[k]) { slots.push(of_key[k].clone()) }
+        }
+    }
+    if b.button is .Some(n) {
+        let s = "button ${n}"
+        if !slots.contains(s) { slots.push(move s) }
+    }
+    if b.mouse is .Some(n) {
+        let s = "mouse ${n}"
+        if !slots.contains(s) { slots.push(move s) }
+    }
+    slots
+}
+
+priv fn apply_extra_binding_override(mut b: world.Binding, proposal: std.json.Value) -> Result<(), str> {
+    let name = b.reference()
+    let .Some(change) = proposal.get_view(name) else { return .Ok(()) }
+    match change {
+        .Null => {}
+        .Str { value } => {
+            let val_s: str = value.clone()
+            let .Some(first) = world.Chord.parse(val_s) else {
+                return .Err("invalid key chord ${val_s}")
+            }
+            let keys = Vec.new<world.Chord>()
+            keys.push(first.clone_chord())
+            for i in 1u64..b.keys.len() {
+                if b.keys[i] != first { keys.push(b.keys[i].clone_chord()) }
+            }
+            b.keys = move keys
+            b.mouse = first.mouse
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                match keys[i] {
+                    "keys" => {
+                        let .List { items } = values[i] else { return .Err("invalid keys for ${name}") }
+                        let next_keys = Vec.new<world.Chord>()
+                        for ki in 0u64..items.len() {
+                            let .Str { value: code } = items[ki] else { return .Err("invalid key chord for ${name}") }
+                            let code_s: str = code.clone()
+                            let .Some(c) = world.Chord.parse(code_s) else { return .Err("invalid key chord ${code_s}") }
+                            let dup = for ei in 0u64..next_keys.len() {
+                                if next_keys[ei] == c { break true }
+                            } else { false }
+                            if !dup { next_keys.push(move c) }
+                        }
+                        b.keys = move next_keys
+                    }
+                    "mouse" | "button" => {
+                        let device = keys[i]
+                        let limit = if device == "mouse" { 4u64 } else { 31u64 }
+                        let n: Option<u32> = .None
+                        if !(values[i] is .Null) {
+                            let .Some(number) = values[i].as_u64() else { return .Err("invalid ${device} for ${name}") }
+                            if number > limit { return .Err("invalid ${device} for ${name}") }
+                            n = .Some(number.to_u32())
+                        }
+                        if device == "mouse" { b.mouse = n } else { b.button = n }
+                    }
+                    _ => return .Err("unknown override on ${name}")
+                }
+            }
+        }
+        _ => return .Err("invalid remap for ${name}")
+    }
+    .Ok(())
+}
+
+priv fn resolve_device_controls_with_contexts(
+    layout: str,
+    base_plan: world.ControlPlan,
+    proposal: std.json.Value,
+) -> Result<world.ControlPlan, str> {
+    let layout_base = match world.ControlPlan.resolve(layout, "{}") {
+        .Ok(p) => move p
+        .Err(_) => return world.ControlPlan.resolve(layout, proposal.encode())
+    }
+    let extra_bindings = Vec.new<world.Binding>()
+    for bi in 0u64..base_plan.bindings.len() {
+        let cand = base_plan.bindings[bi]
+        let in_layout = for li in 0u64..layout_base.bindings.len() {
+            let lb = layout_base.bindings[li]
+            if lb.id == cand.id && lb.backwards == cand.backwards { break true }
+        } else { false }
+        if !in_layout {
+            extra_bindings.push(cand.clone_binding())
+        }
+    }
+    if extra_bindings.is_empty() {
+        return world.ControlPlan.resolve(layout, proposal.encode())
+    }
+    let layout_proposal = interface.j_empty_obj()
+    let extra_proposal = interface.j_empty_obj()
+    if proposal is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let is_extra = for ei in 0u64..extra_bindings.len() {
+                if extra_bindings[ei].reference() == k { break true }
+            } else { false }
+            if is_extra {
+                extra_proposal = interface.j_set(extra_proposal, k, values[i])
+            } else {
+                layout_proposal = interface.j_set(layout_proposal, k, values[i])
+            }
+        }
+    }
+    let plan = world.ControlPlan.resolve(layout, layout_proposal.encode())?
+    let claimed = pe_codec.SortedMap.new<str>()
+    for bi in 0u64..plan.bindings.len() {
+        let slots = control_binding_slots(plan.bindings[bi])
+        for si in 0u64..slots.len() {
+            let _ = claimed.insert(slots[si].clone(), plan.bindings[bi].label.clone())
+        }
+    }
+    for ei in 0u64..extra_bindings.len() {
+        let eb = extra_bindings[ei].clone_binding()
+        apply_extra_binding_override(mut eb, extra_proposal)?
+        let slots = control_binding_slots(eb)
+        for si in 0u64..slots.len() {
+            if claimed.get_cloned(slots[si]) is .Some(other) {
+                return .Err("${slots[si]} cannot be assigned to both ${other} and ${eb.label}")
+            }
+            let _ = claimed.insert(slots[si].clone(), eb.label.clone())
+        }
+        plan.bindings.push(move eb)
+    }
+    .Ok(move plan)
+}
+
 fn DeviceInput.change_controls(mut d:DeviceInput, data:std.json.Value) -> Result<(),str> {
     let reset=interface.j_get_flag(data,"reset")
     let reference=interface.j_get_str(data,"ref") ?? ""
@@ -48,7 +183,7 @@ fn DeviceInput.change_controls(mut d:DeviceInput, data:std.json.Value) -> Result
         let key=interface.j_get(data,"key")
         proposal=if key is .Null { interface.j_remove(proposal,reference) } else { interface.j_set(proposal,reference,key) }
     }
-    let plan=world.ControlPlan.resolve(d.layout,proposal.encode())?
+    let plan=resolve_device_controls_with_contexts(d.layout,d.base_plan,proposal)?
     d.input.bind(move plan)
     d.remap=move proposal
     d.binding_error=""

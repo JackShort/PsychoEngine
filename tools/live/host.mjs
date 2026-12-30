@@ -933,7 +933,14 @@ function sameEntryPath(a,b){
 }
 const isMain=Boolean(process.argv[1])&&sameEntryPath(process.argv[1],fileURLToPath(import.meta.url))
 if(isMain){
-await runHost()
+  try{await runHost()}
+  catch(error){
+    // Windows starts Node directly without a shell to redirect stderr.
+    if(process.platform==='win32'&&process.argv[3]){
+      try{await fs.writeFile(process.argv[3],String(error.stack||error).slice(0,6000),{flag:'wx'})}catch{}
+    }
+    throw error
+  }
 }
 
 async function runHost(){

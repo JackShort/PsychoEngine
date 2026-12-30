@@ -7,6 +7,7 @@
 // them as oe_shadow_a and oe_shadow_b, which native passes leave unbound.
 @group(0) @binding(39) var sun_pair:texture_depth_2d_array;
 const SHADE_MEGA_LIGHTS:u32=1u<<28u;
+const LAMP_ALLOW_MEGA:u32=64u;
 /*OE_VSM_BINDINGS*/
 struct Probe {
    // Exact FP32 world position in .xyz; .w bit-packs:
@@ -56,11 +57,13 @@ struct Incident{
 // thin card, lit from either side, the lookup leaning towards the lamp. 2 is
 // the side `side` names, whichever way the surface turns to the lamp. Modes
 // 1 and 2 keep the sign of the cosine against `side`. Adding 8 asks for the
-// plain shadow comparison, for probe updates. A rectangle or tube returns
-// the direction and radiance that reproduce its irradiance.
+// plain shadow comparison, for probe updates. Adding 16 skips mesh tracing
+// (far/gas). Adding 64 (`LAMP_ALLOW_MEGA`) keeps clustered lamps active under
+// `SHADE_MEGA_LIGHTS` for translucent, water, and plugin surfaces. A rectangle
+// or tube returns the direction and radiance that reproduce its irradiance.
 fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
     var result:Incident;
-    if ((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&24u)==0u){return result;}
+    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&((mode&(8u|16u|LAMP_ALLOW_MEGA))==0u)&&(!on_glass)){return result;}
     let light=lights[index];
     if light.color_watts.w<=0.{return result;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
@@ -143,7 +146,7 @@ fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
 // loop while keeping exact area/profile shading in `lamp_sample_at` for the
 // selected reservoirs (100% unbiased).
 fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
-    if (f.shading.x&SHADE_MEGA_LIGHTS)!=0u{return 0.;}
+    if (((f.shading.x&SHADE_MEGA_LIGHTS)!=0u)&&(!on_glass)){return 0.;}
     let light=lights[index];
     if light.color_watts.w<=0.{return 0.;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
@@ -184,7 +187,9 @@ fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
     return max(1e-4,luma(flux)*ndl);
 }
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
-fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
+// Water, storm particles, and plugin surfaces are never shaded by opaque MegaLights,
+// so `local_light` passes `LAMP_ALLOW_MEGA` to keep full clustered lamp illumination.
+fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,LAMP_ALLOW_MEGA);}
 // Opt-in MegaLights / Spatiotemporal ReSTIR DI reservoir sampling hook for `OESceneLamp` scenes.
 // Pure helper takes resolved reservoir fields (`light_id`, unbiased weight `W`, and flags) so
 // existing `Painter` pipelines keep zero extra `@group(0)` bindings and 100% bit-exact default lighting.
@@ -195,7 +200,7 @@ fn restir_di_unpack_sample_uv(packed:u32)->vec2f{
 fn restir_di_lamp_incident(light_id:u32,weight_w:f32,p:vec3f,n:vec3f,gn:vec3f,mode:u32)->Incident{
    var empty:Incident;
    if (light_id==RESTIR_DI_INVALID_ID)||(light_id>=f.counts.z)||!(weight_w>0.){return empty;}
-   var inc=lamp_sample_at(light_id,p,n,gn,mode|32u,0.);
+   var inc=lamp_sample_at(light_id,p,n,gn,mode|32u|LAMP_ALLOW_MEGA,0.);
    if all(inc.radiance<=vec3f(0.)){return empty;}
    inc.radiance*=weight_w;
    return inc;

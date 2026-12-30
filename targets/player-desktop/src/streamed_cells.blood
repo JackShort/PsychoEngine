@@ -12,10 +12,13 @@ struct StreamedCellFeed {
     names: pe_render.StreamNames = pe_render.StreamNames {}
     archive: pe_render.StreamArchive = pe_render.StreamArchive {}
     bundle_names: std.Map<u32, str> = std.Map.new<u32, str>()
+    hlod_aliases: std.Map<str, str> = std.Map.new<str, str>()
     bytes: u64 = 0u64
     installed: u64 = 0u64
     manifests_loaded: u64 = 0u64
     bundles_loaded: u64 = 0u64
+    hlod_meshes_loaded: u64 = 0u64
+    hlod_impostors_loaded: u64 = 0u64
     wanted: std.json.Value = std.json.Value.Null
     waiting: bool = false
     missing: u64 = 0u64
@@ -37,9 +40,47 @@ priv fn cell_stem(path: str) -> str {
     std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 5u64])
 }
 
+priv fn resolve_hlod_pack_path(files: art.PackFiles, asset_key: str) -> Option<str> {
+    if asset_key.is_empty() { return .None }
+    if files.has(asset_key) { return .Some(asset_key.clone()) }
+    let stream_key = "stream/${asset_key}"
+    if files.has(stream_key) { return .Some(move stream_key) }
+    let assets_key = "assets/${asset_key}"
+    if files.has(assets_key) { return .Some(move assets_key) }
+    .None
+}
+
+priv fn StreamedCellFeed.request_hlod_assets(mut f: StreamedCellFeed, mut files: art.PackFiles, field: pe_render.FarField) {
+    let wanted = field.wanted_hlod_assets()
+    for i in 0u64..wanted.len() {
+        let asset_key = wanted[i]
+        let .Some(pack_path) = resolve_hlod_pack_path(files, asset_key) else { continue }
+        let _ = f.hlod_aliases.insert(pack_path.clone(), asset_key.clone())
+        let id = f.names.key(mut f.book, pack_path)
+        let action = f.book.page(id, CELL_FLIGHTS.to_u32(), true)
+        if action == 2u32 { f.ask(mut files, pack_path) }
+        if f.book.pending(id) {
+            f.missing += 1u64
+            f.waiting = true
+        }
+    }
+}
+
 priv fn StreamedCellFeed.arrive(mut f: StreamedCellFeed, mut field: pe_render.FarField,
                                id: u32, key: str, move raw: Vec<u8>) -> bool {
     f.bytes += raw.len()
+    if key.ends_with(".vmd1") || key.ends_with(".imp") {
+        let canonical = f.hlod_aliases.get_cloned(key) ?? key.clone()
+        if canonical.ends_with(".imp") || key.ends_with(".imp") {
+            if field.attach_impostor_imp(canonical, raw.view_of()) is .Err(_) { return false }
+            f.hlod_impostors_loaded += 1u64
+        } else {
+            if field.attach_hlod_mesh(canonical, raw.view_of()) is .Err(_) { return false }
+            f.hlod_meshes_loaded += 1u64
+        }
+        f.book.finish(id)
+        return true
+    }
     if key.starts_with("stream/bundles/") {
         let page = cell_stem(key)
         if !f.archive.bundle(page, move raw) || !f.book.store(id, 1u32) { return false }
@@ -120,6 +161,7 @@ priv fn StreamedCellFeed.request(mut f: StreamedCellFeed, mut files: art.PackFil
             if f.book.page(id, CELL_FLIGHTS.to_u32(), files.has(key)) == 2u32 { f.ask(mut files, key) }
         }
     }
+    f.request_hlod_assets(mut files, field)
     f.wanted = move want
 }
 
@@ -173,6 +215,8 @@ fn StreamedCellFeed.report(f: StreamedCellFeed) -> Option<std.json.Value> {
     obj.push("failed", interface.j_u64(f.book.failed().to_u64()))
     obj.push("manifestsLoaded", interface.j_u64(f.manifests_loaded))
     obj.push("bundlesLoaded", interface.j_u64(f.bundles_loaded))
+    obj.push("hlodMeshesLoaded", interface.j_u64(f.hlod_meshes_loaded))
+    obj.push("hlodImpostorsLoaded", interface.j_u64(f.hlod_impostors_loaded))
     for i in 0u64..keys.len() { obj.push(keys[i].clone(), values[i].clone()) }
     .Some(obj.finish())
 }
@@ -214,4 +258,124 @@ fn refresh_cell_models(mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper
         e => return .Err("streamed ground could not be prepared: ${e}")
     }
     .Ok(())
+}
+
+priv fn w12d2_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+test "w12d2 StreamedCellFeed live cell loading fetches and attaches cooked .vmd1 and .imp HLOD assets to FarField with 0 box fallbacks and 0 leaks" {
+    provide { std.sys.SystemFs } {
+        // 1. Build a real binary VMD1 pyramid HLOD mesh and IMP1 octahedral impostor atlas.
+        let vs = Vec.new<art.ModelVertex>()
+        vs.push(art.ModelVertex { pos: [0.0f32, 24.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [-10.0f32, 0.0f32, -10.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [10.0f32, 0.0f32, -10.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        vs.push(art.ModelVertex { pos: [0.0f32, 0.0f32, 10.0f32], normal: [0i8, 90i8, 90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+        let model = art.Model.none()
+        model.pieces.push(art.Piece {
+            first: 0u32, count: 9u32, min: [-10.0f32, 0.0f32, -10.0f32], max: [10.0f32, 24.0f32, 10.0f32]
+            material: art.Finish { color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.7f32, metallic: 0.0f32, average: [0.9f32, 0.15f32, 0.12f32] }
+        })
+        let stream = art.VisualStream.new()
+        stream.vertices = move vs
+        stream.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+        let vmd_bytes = art.ModelFile.write(art.ModelFile {
+            model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [],
+        })
+
+        let imp_bytes = Vec.new<u8>()
+        w12d2_push_u32_le(mut imp_bytes, pe_render.FAR_IMP_MAGIC)
+        w12d2_push_u32_le(mut imp_bytes, 16u32)
+        w12d2_push_u32_le(mut imp_bytes, 16u32)
+        w12d2_push_u32_le(mut imp_bytes, 4u32)
+        w12d2_push_u32_le(mut imp_bytes, 0u32)
+        for _ in 0u64..256u64 { imp_bytes.push(30u8); imp_bytes.push(220u8); imp_bytes.push(70u8); imp_bytes.push(255u8) }
+
+        let cell_json = r##"{"cell":[1,0,0],"name":"spire_cell","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-10,0,-10],"boundsMax":[10,24,10],"dominantColor":"#666b70","roughness":0.7,"metallic":0.0,"hlod1Asset":"hlod/demo/spire.vmd1","hlod1Triangles":3,"impostorAsset":"hlod/demo/spire.imp","impostorCardCount":4,"octahedralGridSize":4}]}}"##
+        let cell_bytes = Vec.new<u8>()
+        cell_bytes.push_bytes(std.bytes.of_str(cell_json))
+
+        // 2. Pack cell JSON + cooked `.vmd1` + `.imp` into signed `art.PackFiles`.
+        let pack_map = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = pack_map.insert("stream/cells/c1_0_0.json", move cell_bytes)
+        let _ = pack_map.insert("hlod/demo/spire.vmd1", move vmd_bytes)
+        let _ = pack_map.insert("hlod/demo/spire.imp", move imp_bytes)
+        let files = art.PackFiles.new(art.PackManifest.of_files(move pack_map))
+
+        // 3. Build minimal streamed world Arcade focused near `[0, 0, 0]` (cell `[1, 0, 0]` is in the 3x3 ring!).
+        let game = world.Game.default("w12d2_stream_hlod", "W12D2 Stream HLOD")
+        let flat_ground = world.Terrain.default()
+        flat_ground.form = .Flat
+        flat_ground.water = .Dry
+        flat_ground.elevation = 0.0f32
+        game.terrain = .Some(move flat_ground)
+        let grid = world.CellGrid.new(64u32)
+        assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+        let cfg = world.StreamConfig.default()
+        cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(8i32, 0i32, 4i32) })
+        cfg.far.cells = 8u32
+        cfg.far.standins = 64u32
+        let play_spec = world.Play.default()
+        let lv_scenes = Vec.new<world.LevelScene>()
+        lv_scenes.push(world.LevelScene { id: "start", roots: [], tags: [], camera: .None })
+        play_spec.levels = .Some(world.LevelPlan {
+            version: 1i64
+            initial: "start"
+            scenes: move lv_scenes
+            shared: ["camera"]
+            streamed: true
+            cell_size: 64u32
+            cells_json: .Some(r##"{"size":64,"origins":{"start":[0,0,0]},"terrain":{"segments":8,"seed":1,"relief":0.0,"ridges":0},"stream":{"extent":{"min":[0,0,0],"max":[8,0,4]},"assign":true,"stamps":[],"budget":{"maxLive":9,"loadsPerTick":4,"maxEntities":256,"maxParked":16},"far":{"cells":8,"standins":64}}}"##)
+        })
+        game.play = .Some(move play_spec)
+        let sc_data = world.SceneData.new("main")
+        let cam = world.Entity.new("camera", "Camera")
+        cam.transform.translation = [0.0f32, 8.0f32, 16.0f32]
+        cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+        sc_data.entities.push(move cam)
+        let proj = world.Project.new(move game, move sc_data)
+        let run = match world.Run.start(proj, "", world.StillModule.new(), 1u32) {
+            .Ok(r) => move r
+            .Err(why) => { art.PackFiles.close(move files); std.test.assert_eq("Run.start: ${why}", why, ""); return }
+        }
+
+        // 4. Stream via live `StreamedCellFeed.finish_field` -> automatically loads cell JSON, `.vmd1`, AND `.imp`!
+        let ff = pe_render.FarField.new()
+        let feed = StreamedCellFeed {}
+        let _ = feed.finish_field(mut files, mut ff, run.state.play, [0.0f32, 5.0f32, 0.0f32])
+        art.PackFiles.close(move files)
+
+        assert feed.installed >= 1u64
+        assert feed.hlod_meshes_loaded == 1u64
+        assert feed.hlod_impostors_loaded == 1u64
+        assert ff.attached_hlod_meshes() == 1u64
+        assert ff.attached_impostor_atlases() == 1u64
+
+        // 5. Prepare FarField at HLOD1 distance -> draws real `.vmd1` mesh (0 proxy box fallbacks)!
+        let k = pe_render.Keeper.new(128u32, 96u32, 1u64 << 28u64)
+        let live: [world.CellCoord; 1] = [world.CellCoord.zero()]
+        let prep1: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(-40.0f32, 8.0f32, 0.0f32), run.state.play.poses, 1.0f32)
+        assert prep1 is .Some(_)
+        assert ff.cooked_hlod_mesh_draws_count() == 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+
+        // 6. Prepare FarField at far HLOD2 distance -> draws real `.imp` octahedral impostor (0 proxy box fallbacks)!
+        let prep2: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(-280.0f32, 12.0f32, 0.0f32), run.state.play.poses, 1.0f32)
+        assert prep2 is .Some(_)
+        assert ff.cooked_hlod_impostor_draws_count() >= 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+
+        // 7. Clean HLOD teardown retires all HLOD GPU buffers with 0 leaks.
+        ff.clear_hlod_assets(mut k)
+        let f_end = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        k.sent(1u64)
+        k.finished(1u64)
+        let _ = k.dev.complete_fence(f_end)
+        assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
 }

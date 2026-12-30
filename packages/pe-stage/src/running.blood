@@ -39,10 +39,42 @@ pub struct SceneOptions {
     pub read: bool = false
 }
 
+/// Authored hair groom binding discovered from scene/actor/model metadata and installed
+/// onto `Painter.install_hair_groom` (replacing the synthetic scalp fallback).
+pub struct StageHairGroomBinding {
+    pub entity_id: str
+    pub head_joint_idx: u64 = 0u64
+    pub scalp_radius_m: f32 = 0.095f32
+    pub head_offset: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub fallback_world: pe_math.Mat4 = pe_math.Mat4.identity()
+    pub guide_count: u32 = 256u32
+    pub strand_count: u32 = 4096u32
+    pub cvs_per_strand: u32 = 8u32
+    pub dsm_res: u32 = 256u32
+    pub installed: bool = false
+    pub skeleton_updates: u64 = 0u64
+}
+
+/// Authored Nanite 2.0 micro-displacement specification discovered from scene materials,
+/// relief maps, or displacement heightmap textures and applied to `Painter`'s `ModelVisibility`.
+pub struct StageMicroDispSpec {
+    pub scale_m: f32 = 0.0f32
+    pub bias: f32 = 0.5f32
+    pub world_freq: f32 = 4.0f32
+    pub uv_tile: pe_math.Vec2 = pe_math.Vec2.new(1.0f32, 1.0f32)
+    pub alpha_cutoff: f32 = 0.0f32
+    pub hybrid: bool = false
+    pub height_w: u32 = 0u32
+    pub height_h: u32 = 0u32
+    pub height_rgba8: Vec<u8> = []
+}
+
 pub struct RunningScene {
     pub motion: StageMotion = StageMotion {}
     pub lead: StageLead = StageLead {}
     pub directives: pe_render.SceneDirectives = pe_render.SceneDirectives {}
+    pub hair_groom: Option<StageHairGroomBinding> = .None
+    pub micro_disp: Option<StageMicroDispSpec> = .None
     decals: pe_render.DecalSites
     /// Hand placements for only the next tracked picture. Neither a
     /// presentation failure nor an ordinary mono draw can retain them.
@@ -479,6 +511,7 @@ priv fn RunningScene.sample_presented(
     if s.painter.extras.lamps.sources is .Some(lamps) {
         for i in 0u64..std.num.min(s.picture.lamps.len(), lamps.current.len()) { s.picture.lamps[i].light = lamps.current[i] }
     }
+    s.update_authored_hair_groom(mut k, a)
     s.motion.begin = .None
     .Ok(())
 }
@@ -504,6 +537,10 @@ priv fn RunningScene.encode_presented(
 ) -> Result<gpu.Fence, str> {
     let motion = std.mem.replace(mut s.motion,StageMotion {})
     defer { s.motion = move motion }
+    motion.sync_painter_dq_mode(mut s.painter, mut k)
+    motion.refresh_dq_joint_hints(s.painter)
+    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, true)
+    s.ensure_authored_micro_disp(mut k)
     // A camera looking away from an actor must not starve a second camera
     // or a render texture of its cloth. Advance once for all such views.
     let projected = views.len() <= 1u64 && s.picture.targets.is_empty()
@@ -515,6 +552,8 @@ priv fn RunningScene.encode_presented(
     }
     let sent = s.painter.next_views_deformed(mut k, mut s.picture, how, views, display, on_stage,
         { mut l: pe_render.LivingModels, mut keeper: pe_render.Keeper => motion.deform(mut l,mut keeper,projected) })?
+    motion.refresh_dq_joint_hints(s.painter)
+    motion.sync_hwrt_dq_palettes(mut s.painter, mut k, false)
     if !how.unseen {
         s.last_shown = .Some(s.ticks)
         if cut { s.jumped = .Some(s.ticks) }
@@ -585,9 +624,149 @@ pub fn apply_conditions(mut picture: pe_render.Picture, w: world.Weather, water_
 }
 
 
-/// Supplies live `pe_animation` dual-quaternion joint palettes to `RunningScene`'s stage motion feed.
+/// Supplies live `pe_animation` dual-quaternion joint palettes to `RunningScene` and activates
+/// true single-pass GPU Dual-Quaternion skinning on `LivingModels` (zero double-skinning).
 pub fn RunningScene.set_dq_palettes(mut s: RunningScene, move palettes: Vec<StageDqPalette>) {
+    let has_any = !palettes.is_empty()
+    let was_managed = s.motion.dq_managed_mode
     s.motion.set_dq_palettes(move palettes)
+    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
+        if has_any {
+            s.painter.scene[0u64].living[0u64].set_skin_mode(.DualQuaternion)
+        } else if was_managed {
+            s.painter.scene[0u64].living[0u64].set_skin_mode(.Lbs)
+        }
+    }
+}
+
+/// Populates the live Dawn `AdapterInfo` (`vendor_id`, `backend`, `features`) onto `Painter`'s
+/// cross-vendor upscaler policy so NVIDIA DLSS 4 and Intel XeSS 2 activate on Windows & Linux.
+pub fn RunningScene.set_upscaler_adapter_info(
+    mut s: RunningScene,
+    vendor_id: u32,
+    backend: u32,
+    features: u32,
+) {
+    let profile = pe_render.UpscalerAdapterProfile.from_adapter_info(
+        vendor_id,
+        backend,
+        features | pe_gpu_abi.FEAT_UPSCALE_FSR3,
+    )
+    let pol = s.painter.extras.w10.upscaler_policy
+    s.painter.set_upscaler_policy(pol, .Some(profile))
+}
+
+/// Whether an authored scene/actor hair groom was discovered and installed via `Painter.install_hair_groom`.
+pub fn RunningScene.has_authored_hair_groom(s: RunningScene) -> bool {
+    match s.hair_groom {
+        .Some(hg) => hg.installed
+        .None => false
+    }
+}
+
+/// Number of live skeleton-driven hair groom updates dispatched via `Painter.update_hair_from_skeleton`.
+pub fn RunningScene.hair_skeleton_updates(s: RunningScene) -> u64 {
+    match s.hair_groom {
+        .Some(hg) => hg.skeleton_updates
+        .None => 0u64
+    }
+}
+
+/// Whether authored material micro-displacement (`scale_m > 0`) was bridged onto `Painter`'s `ModelVisibility`.
+pub fn RunningScene.has_authored_micro_disp(s: RunningScene) -> bool {
+    match s.micro_disp {
+        .Some(md) => md.scale_m > 0.0f32
+        .None => false
+    }
+}
+
+/// Drives the installed authored hair groom directly from the live actor's world transform and skeleton joints.
+priv fn RunningScene.update_authored_hair_groom(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade) {
+    if std.mem.replace(mut s.hair_groom, Option<StageHairGroomBinding>.None) is .Some(hg_in) {
+        let hg = move hg_in
+        if hg.installed {
+            let actor_world = hg.fallback_world
+            if a.poses.get_view(hg.entity_id) is .Some(pose) {
+                let tr = pose.at.translation
+                let rot = pose.at.rotation
+                let sc = pose.at.scale
+                let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+                actor_world = pe_math.Mat4.from_scale_rotation_translation(
+                    pe_math.Vec3.from_array(sc),
+                    q,
+                    pe_math.Vec3.from_array(tr),
+                )
+            }
+            let head_shift = pe_math.Mat4.from_translation(hg.head_offset)
+            let eff_world = actor_world.mul_mat4(head_shift)
+            let skel_mats = Vec.new<pe_math.Mat4>()
+            if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
+                let jrows: view Vec<pe_render.JointRow> = s.painter.scene[0u64].living[0u64].posed.joints
+                let n = std.num.min(jrows.len(), 256u64)
+                skel_mats.reserve(n)
+                for ji in 0u64..n {
+                    skel_mats.push(pe_math.Mat4.from_cols_array(jrows[ji].current))
+                }
+            }
+            let wind_world = pe_math.Vec3.new(s.picture.now.weather.x, 0.0f32, 0.0f32)
+            let dt_sec = 1.0f32 / world.HZ.to_f32()
+            let sim_time = s.picture.lens.seconds
+            if (try s.painter.update_hair_from_skeleton(
+                mut k,
+                skel_mats.view_of(),
+                hg.head_joint_idx,
+                eff_world,
+                hg.scalp_radius_m,
+                wind_world,
+                dt_sec,
+                sim_time,
+            )) is .Ok(updated) {
+                if updated { hg.skeleton_updates += 1u64 }
+            }
+        }
+        s.hair_groom = .Some(move hg)
+    }
+}
+
+/// Re-ensures authored Nanite 2.0 micro-displacement remains active on `Painter`'s `ModelVisibility`.
+priv fn RunningScene.ensure_authored_micro_disp(mut s: RunningScene, mut k: pe_render.Keeper) {
+    if std.mem.replace(mut s.micro_disp, Option<StageMicroDispSpec>.None) is .Some(md_in) {
+        let md = move md_in
+        if md.scale_m > 0.0f32 && s.painter.vis_micro_disp_scale_m() <= 0.0f32 {
+            let vis_ok: Option<bool> = try s.painter.ensure_visibility(mut k)
+            if vis_ok == .Some(true) {
+                let applied: Option<bool> = if md.height_w > 0u32 && md.height_h > 0u32 && !md.height_rgba8.is_empty() {
+                    try s.painter.upload_vis_height_alpha_rgba8(
+                        mut k,
+                        md.height_w,
+                        md.height_h,
+                        md.height_rgba8.view_of(),
+                        md.scale_m,
+                        md.bias,
+                        md.uv_tile,
+                        md.alpha_cutoff,
+                        md.hybrid,
+                    )
+                } else {
+                    let cfg = pe_render.SwMicroDispConfigGpu.analytic_world_uv(
+                        md.scale_m,
+                        md.bias,
+                        md.world_freq,
+                        0.5f32,
+                        md.uv_tile,
+                    )
+                    if md.alpha_cutoff > 0.0f32 {
+                        cfg = cfg.with_alpha_cutout(md.alpha_cutoff, false, 0u32, 0u32)
+                    }
+                    try s.painter.set_vis_micro_disp_config(mut k, cfg)
+                }
+                if applied is .None {
+                    md.scale_m = 0.0f32
+                }
+            }
+        }
+        s.micro_disp = .Some(move md)
+    }
 }
 
 /// True for a camera cut between the last frame shown and this one.

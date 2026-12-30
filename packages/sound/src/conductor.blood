@@ -284,7 +284,69 @@ pub fn Conductor.new(move plan: SoundPlan, prefs: SoundPrefs, rate: f64, device_
     if has_zones {
         c.orders.enter_zone(zone_room(rate, bank_zone_impulse().view_of()))
     }
+    if plan_spatial_mode(c.plan) is .Some(sm) && sm != .Legacy {
+        c.set_spatial_mode(sm)
+    }
     c
+}
+
+/// Extracts an opt-in `SpatialMode` from a `play.audio` / `game.json` audio config JSON string.
+/// Checks top-level `spatialMode` / `spatial_mode`, `graphMix.spatialMode` / `graphMix.spatial_mode`,
+/// and `graphMix.spatial.spatialMode` / `graphMix.spatial.panning`.
+pub fn parse_audio_spatial_mode(audio_json: str) -> Option<SpatialMode> {
+    if audio_json.trim().is_empty() { return .None }
+    let v = std.json.Value.parse(audio_json) catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object { .. }) { return .None }
+    if sound_text(v, "spatialMode") is .Some(s) {
+        if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+    }
+    if sound_text(v, "spatial_mode") is .Some(s) {
+        if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+    }
+    let gm = sound_part(v, "graphMix")
+    if gm is .Object { .. } {
+        if sound_text(gm, "spatialMode") is .Some(s) {
+            if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+        }
+        if sound_text(gm, "spatial_mode") is .Some(s) {
+            if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+        }
+        let sp = sound_part(gm, "spatial")
+        if sp is .Object { .. } {
+            if sound_text(sp, "spatialMode") is .Some(s) {
+                if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+            }
+            if sound_text(sp, "spatial_mode") is .Some(s) {
+                if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+            }
+            if sound_text(sp, "panning") is .Some(s) {
+                if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves an opt-in `SpatialMode` from a parsed `SoundPlan` (`graph_source` or `graph_mix.spatial`).
+pub fn plan_spatial_mode(plan: SoundPlan) -> Option<SpatialMode> {
+    if !plan.graph_source.is_empty() {
+        if parse_audio_spatial_mode(plan.graph_source) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if plan.graph_mix.spatial {
+        return .Some(if plan.graph_mix.binaural { SpatialMode.Binaural } else { SpatialMode.Stereo })
+    }
+    .None
+}
+
+/// Parses and applies an opt-in `SpatialMode` from a raw `game.json` `play.audio` config onto `Conductor`.
+pub fn Conductor.apply_audio_config(mut c: Conductor, audio_json: str) -> Option<SpatialMode> {
+    if parse_audio_spatial_mode(audio_json) is .Some(mode) {
+        c.set_spatial_mode(mode)
+        return .Some(mode)
+    }
+    .None
 }
 
 /// Sets opt-in `SpatialMode` (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`, `.AmbisonicsSoa`)
@@ -1616,4 +1678,20 @@ fn Conductor.play_at(mut c: Conductor, ask: SoundAsk, tick: Option<i64>, when: f
         cue: ask.cue.clone(), bus, time: t, tick: tick ?? c.tick.to_i64(), gain, pitch, priority: wanted.priority, recorded: clip is .Some(_)
         offset_samples: a.offset ?? 0u64
     })
+}
+
+test "w12c_7_conductor_parse_and_plan_spatial_mode" {
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"ambisonicsSoa\"}") == .Some(.AmbisonicsSoa)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"ambisonicsFoa\"}") == .Some(.AmbisonicsFoa)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"binaural\"}") == .Some(.Binaural)
+    assert parse_audio_spatial_mode("{\"spatialMode\":\"legacy\"}") == .Some(.Legacy)
+    assert parse_audio_spatial_mode("{\"graphMix\":{\"spatial\":{\"spatialMode\":\"ambisonicsSoa\"}}}") == .Some(.AmbisonicsSoa)
+    assert parse_audio_spatial_mode("{\"graphMix\":{\"spatial\":{\"panning\":\"ambisonicsFoa\"}}}") == .Some(.AmbisonicsFoa)
+    assert parse_audio_spatial_mode("{\"reverb\":0.2}") is .None
+
+    let cfg = r##"{"reverb":0.1,"graphMix":{"spatial":{"spatialMode":"ambisonicsSoa"}},"graphs":{"tone":{"duration":0.1,"nodes":[{"id":"o","type":"oscillator","wave":"sine","hz":440}]}}}"##
+    let .Ok(plan) = SoundPlan.read(cfg) else { assert false; return }
+    assert plan_spatial_mode(plan) == .Some(.AmbisonicsSoa)
+    let cond = Conductor.new(move plan, SoundPrefs.new(), 48000.0f64)
+    assert cond.spatial_sync.spatial_mode == .Some(.AmbisonicsSoa)
 }

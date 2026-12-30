@@ -39,10 +39,13 @@ pub const RT_PARAM_USE_RC: u32          = 16u32
 pub const RT_PARAM_TEMPORAL_RESET: u32  = 32u32
 pub const RT_PARAM_CAUSTICS: u32        = 64u32
 pub const RT_PARAM_DISPERSION: u32      = 128u32
+pub const RT_PARAM_USE_HWRT_TLAS: u32   = 256u32
 
 pub const RT_EXTRACT_WATER_PLANE: u32   = 1u32
 pub const RT_EXTRACT_GBUF_GLASS: u32    = 2u32
 pub const RT_EXTRACT_WAVE_PERTURB: u32  = 4u32
+/// True translucent/glass marker bit in `vis_gbuf0.x` (bit 31 — strictly 0 for 100% of positive Reverse-Z opaque pixels).
+pub const RT_GBUF_GLASS_BIT: u32        = 0x8000_0000u32
 
 /// Exact 64-byte `std140` GPU surface-extraction config (`RtSurfaceExtractConfig` in WGSL).
 @repr(C, nopad)
@@ -72,6 +75,20 @@ pub fn RtSurfaceExtractConfigGpu.water_plane(
         dims_flags: u32x4(width, height, RT_EXTRACT_WATER_PLANE | RT_EXTRACT_WAVE_PERTURB, 1u32)
         water_optics: f32x4(water_level_y, roughness, RT_WATER_IOR, RT_GLASS_IOR)
         sigma_a_thick: f32x4(sigma_a.x, sigma_a.y, sigma_a.z, 0.05f32)
+        tint_composite: f32x4(1.0f32, 1.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+/// Dry-scene extraction config (`RT_EXTRACT_WATER_PLANE` strictly disabled; extracts ONLY tagged glass pixels).
+pub fn RtSurfaceExtractConfigGpu.dry_scene(
+    width: u32,
+    height: u32,
+    enable_glass: bool = true,
+) -> RtSurfaceExtractConfigGpu {
+    RtSurfaceExtractConfigGpu {
+        dims_flags: u32x4(width, height, if enable_glass { RT_EXTRACT_GBUF_GLASS } else { 0u32 }, 2u32)
+        water_optics: f32x4(-1000.0f32, 0.04f32, RT_WATER_IOR, RT_GLASS_IOR)
+        sigma_a_thick: f32x4(0.08f32, 0.04f32, 0.02f32, 0.05f32)
         tint_composite: f32x4(1.0f32, 1.0f32, 1.0f32, 0.0f32)
     }
 }
@@ -557,6 +574,11 @@ struct RtRcBuf {
 @group(0) @binding(4) var<storage, read_write> rt_rc: RtRcBuf;
 @group(0) @binding(5) var<storage, read_write> rt_hits: array<RtTranslucencyHit>;
 @group(0) @binding(6) var<storage, read_write> rt_radiance: array<vec4f>;
+@group(0) @binding(7) var<storage, read> rt_hwrt_tlas: array<u32>;
+
+const RT_PARAM_USE_HWRT_TLAS: u32 = 256u;
+const RT_HWRT_TLAS_MAGIC: u32 = 0x53414c54u;
+const RT_HWRT_TBVH_MAGIC: u32 = 0x54425648u;
 
 const RT_RICH_SMOOTH_NORMALS: u32 = 1u;
 const RT_RICH_VERTEX_ALBEDO: u32 = 2u;
@@ -667,10 +689,118 @@ fn rt_slab(r: RtSceneRow, o: vec3f, inv_d: vec3f) -> vec2f {
     return vec2f(max(lo_v.x, max(lo_v.y, lo_v.z)), min(hi_v.x, min(hi_v.y, hi_v.z)));
 }
 
+fn rt_hwrt_aabb(bmin: vec3f, bmax: vec3f, o: vec3f, inv_d: vec3f, tmin: f32, tmax: f32) -> f32 {
+    let a = (bmin - o) * inv_d;
+    let b = (bmax - o) * inv_d;
+    let lo_v = min(a, b);
+    let hi_v = max(a, b);
+    let enter = max(tmin, max(lo_v.x, max(lo_v.y, lo_v.z)));
+    let exit_t = min(tmax, min(hi_v.x, min(hi_v.y, hi_v.z)));
+    return select(-1.0, enter, exit_t >= enter);
+}
+
+fn rt_hwrt_tlas_trace(o: vec3f, d: vec3f, tmin: f32, tmax: f32) -> RtMeshHit {
+    var h = RtMeshHit(tmax, vec3f(0.0, 1.0, 0.0), vec3f(0.62, 0.62, 0.62), 0.0, true, vec3f(0.0));
+    let n_words = arrayLength(&rt_hwrt_tlas);
+    if ((n_words < 32u) || (rt_hwrt_tlas[0u] != RT_HWRT_TLAS_MAGIC)) {
+        return h;
+    }
+    let used = rt_hwrt_tlas[3u];
+    if (used == 0u) {
+        return h;
+    }
+    let payload_off = 16u + (used * 16u);
+    if (((payload_off + 16u) > n_words) || (rt_hwrt_tlas[payload_off] != RT_HWRT_TBVH_MAGIC)) {
+        return h;
+    }
+    let wmin = vec3f(bitcast<f32>(rt_hwrt_tlas[8u]), bitcast<f32>(rt_hwrt_tlas[9u]), bitcast<f32>(rt_hwrt_tlas[10u]));
+    let wmax = vec3f(bitcast<f32>(rt_hwrt_tlas[12u]), bitcast<f32>(rt_hwrt_tlas[13u]), bitcast<f32>(rt_hwrt_tlas[14u]));
+    let inv_wd = rt_inv_ray(d);
+    if (rt_hwrt_aabb(wmin, wmax, o, inv_wd, tmin, h.t) < 0.0) {
+        return h;
+    }
+    let inst_accel_off = rt_hwrt_tlas[payload_off + 2u];
+    let max_inst = min(used, 256u);
+    for (var ii = 0u; ii < max_inst; ii = ii + 1u) {
+        let ib = inst_accel_off + (ii * 16u);
+        if ((ib + 16u) > n_words) {
+            break;
+        }
+        let n_off = rt_hwrt_tlas[ib + 12u];
+        let n_cnt = rt_hwrt_tlas[ib + 13u];
+        let t_off = rt_hwrt_tlas[ib + 14u];
+        let t_cnt = rt_hwrt_tlas[ib + 15u];
+        if ((n_cnt == 0u) || (t_cnt == 0u) || ((n_off + (n_cnt * 8u)) > n_words) || ((t_off + (t_cnt * 12u)) > n_words)) {
+            continue;
+        }
+        let r0 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 0u]), bitcast<f32>(rt_hwrt_tlas[ib + 1u]), bitcast<f32>(rt_hwrt_tlas[ib + 2u]), bitcast<f32>(rt_hwrt_tlas[ib + 3u]));
+        let r1 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 4u]), bitcast<f32>(rt_hwrt_tlas[ib + 5u]), bitcast<f32>(rt_hwrt_tlas[ib + 6u]), bitcast<f32>(rt_hwrt_tlas[ib + 7u]));
+        let r2 = vec4f(bitcast<f32>(rt_hwrt_tlas[ib + 8u]), bitcast<f32>(rt_hwrt_tlas[ib + 9u]), bitcast<f32>(rt_hwrt_tlas[ib + 10u]), bitcast<f32>(rt_hwrt_tlas[ib + 11u]));
+        let lo = vec3f(dot(r0, vec4f(o, 1.0)), dot(r1, vec4f(o, 1.0)), dot(r2, vec4f(o, 1.0)));
+        let ld = vec3f(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+        let linv = rt_inv_ray(ld);
+        var stk: array<u32, 32>;
+        var sp = 0u;
+        stk[0u] = 0u;
+        sp = 1u;
+        for (var step = 0u; step < 256u; step = step + 1u) {
+            if (sp == 0u) { break; }
+            sp = sp - 1u;
+            let ni = stk[sp];
+            if (ni >= n_cnt) { continue; }
+            let nb = n_off + (ni * 8u);
+            let bmin = vec3f(bitcast<f32>(rt_hwrt_tlas[nb + 0u]), bitcast<f32>(rt_hwrt_tlas[nb + 1u]), bitcast<f32>(rt_hwrt_tlas[nb + 2u]));
+            let bmax = vec3f(bitcast<f32>(rt_hwrt_tlas[nb + 4u]), bitcast<f32>(rt_hwrt_tlas[nb + 5u]), bitcast<f32>(rt_hwrt_tlas[nb + 6u]));
+            if (rt_hwrt_aabb(bmin, bmax, lo, linv, tmin, h.t) < 0.0) { continue; }
+            let left_first = rt_hwrt_tlas[nb + 3u];
+            let tri_cnt = rt_hwrt_tlas[nb + 7u];
+            if (tri_cnt > 0u) {
+                let end_t = min(left_first + tri_cnt, t_cnt);
+                for (var ti = left_first; ti < end_t; ti = ti + 1u) {
+                    let tb = t_off + (ti * 12u);
+                    let v0 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 0u]), bitcast<f32>(rt_hwrt_tlas[tb + 1u]), bitcast<f32>(rt_hwrt_tlas[tb + 2u]));
+                    let e1 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 4u]), bitcast<f32>(rt_hwrt_tlas[tb + 5u]), bitcast<f32>(rt_hwrt_tlas[tb + 6u]));
+                    let e2 = vec3f(bitcast<f32>(rt_hwrt_tlas[tb + 8u]), bitcast<f32>(rt_hwrt_tlas[tb + 9u]), bitcast<f32>(rt_hwrt_tlas[tb + 10u]));
+                    let pv = cross(ld, e2);
+                    let det = dot(e1, pv);
+                    if (abs(det) < 1e-14) { continue; }
+                    let inv_det = 1.0 / det;
+                    let tv = lo - v0;
+                    let u = dot(tv, pv) * inv_det;
+                    if ((u < 0.0) || (u > 1.0)) { continue; }
+                    let qv = cross(tv, e1);
+                    let v = dot(ld, qv) * inv_det;
+                    if ((v < 0.0) || ((u + v) > 1.0)) { continue; }
+                    let ht = dot(e2, qv) * inv_det;
+                    if ((ht <= tmin) || (ht >= h.t)) { continue; }
+                    let local_n = cross(e1, e2);
+                    let world_n = (r0.xyz * local_n.x) + (r1.xyz * local_n.y) + (r2.xyz * local_n.z);
+                    let unit_n = world_n * inverseSqrt(max(dot(world_n, world_n), 1e-30));
+                    h.t = ht;
+                    h.n = select(-unit_n, unit_n, det > 0.0);
+                    h.front = det > 0.0;
+                    h.albedo = vec3f(0.62, 0.62, 0.62);
+                    h.emission = 0.0;
+                    h.emissive_rgb = vec3f(0.0);
+                }
+            } else {
+                let lc = left_first;
+                let rc = left_first + 1u;
+                if ((rc < n_cnt) && (sp < 31u)) { stk[sp] = rc; sp = sp + 1u; }
+                if ((lc < n_cnt) && (sp < 31u)) { stk[sp] = lc; sp = sp + 1u; }
+            }
+        }
+    }
+    return h;
+}
+
 fn rt_mesh_trace(o: vec3f, d: vec3f, tmin: f32, tmax: f32) -> RtMeshHit {
     var h = RtMeshHit(tmax, vec3f(0.0, 1.0, 0.0), vec3f(0.0), 0.0, true, vec3f(0.0));
     let tree = rt_params.scene_bvh.y;
     if (tree == 0u) {
+        if ((rt_params.dims_frame_bounces.w & RT_PARAM_USE_HWRT_TLAS) != 0u) {
+            return rt_hwrt_tlas_trace(o, d, tmin, tmax);
+        }
         return h;
     }
     let total_rows = arrayLength(&rt_nodes);
@@ -783,6 +913,12 @@ fn rt_mesh_trace(o: vec3f, d: vec3f, tmin: f32, tmax: f32) -> RtMeshHit {
     }
     if ((best_rich != 0u) && (best_rich < total_rows)) {
         h = rt_apply_rich_hit(h, rt_nodes[best_rich], best_u, best_v, best_facing, best_m0, best_m1, best_m2, best_tint);
+    }
+    if ((rt_params.dims_frame_bounces.w & RT_PARAM_USE_HWRT_TLAS) != 0u) {
+        let h_hw = rt_hwrt_tlas_trace(o, d, tmin, h.t);
+        if (h_hw.t < h.t) {
+            h = h_hw;
+        }
     }
     return h;
 }
@@ -1803,28 +1939,33 @@ fn rt_translucency_extract_surfaces(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
 
-    // 2. Optional G-buffer translucent/glass extraction from `vis_gbuf0`/`vis_gbuf1`
+    // 2. Optional G-buffer translucent/glass extraction from `vis_gbuf0`/`vis_gbuf1`.
+    // Strictly gated on true glass/translucent bit (`g0.x & 0x80000000u`), NEVER `g0.x != 0u`
+    // (opaque Reverse-Z depth pixels always have bit 31 == 0 and MUST NOT be extracted as glass!).
     if (((flags & RT_EXTRACT_GBUF_GLASS) != 0u) && ((surf.flags_meta.x & RT_SURF_ACTIVE) == 0u)) {
         let g_dims = textureDimensions(vis_gbuf0);
         if ((g_dims.x > 1u) || (g_dims.y > 1u)) {
             let g_px = clamp(vec2i(uv * vec2f(g_dims)), vec2i(0), vec2i(g_dims) - vec2i(1));
             let g0 = textureLoad(vis_gbuf0, g_px, 0);
-            if (g0.x != 0u) {
-                let z_g = bitcast<f32>(g0.x);
-                let gp_h = ext_cam.inv_proj_view * vec4f(ndc, z_g, 1.0);
-                if (abs(gp_h.w) > 1e-5) {
-                    let wp = gp_h.xyz / gp_h.w;
-                    let g1 = textureLoad(vis_gbuf1, g_px, 0);
-                    let gn = ext_oct_decode(unpack2x16snorm(g1.x));
-                    let dist_g = length(wp - cam_p);
-                    surf = RtTranslucencySurface(
-                        vec4f(wp, dist_g),
-                        vec4f(gn, ext_cfg.water_optics.w),
-                        vec4f(gn, ext_cfg.water_optics.y),
-                        ext_cfg.sigma_a_thick,
-                        vec4f(ext_cfg.tint_composite.xyz, 0.025),
-                        vec4u(RT_SURF_ACTIVE | RT_SURF_THICK_REFRACTIVE | RT_SURF_DISPERSION, ext_cfg.dims_flags.w, 3u, 0u),
-                    );
+            if ((g0.x & 0x80000000u) != 0u) {
+                let z_g = bitcast<f32>(g0.x & 0x7fffffffu);
+                if ((z_g > 1e-6) && (z_g <= 1.0)) {
+                    let gp_h = ext_cam.inv_proj_view * vec4f(ndc, z_g, 1.0);
+                    if (abs(gp_h.w) > 1e-5) {
+                        let wp = gp_h.xyz / gp_h.w;
+                        let g1 = textureLoad(vis_gbuf1, g_px, 0);
+                        let gn_raw = ext_oct_decode(unpack2x16snorm(g1.x));
+                        let gn = select(gn_raw, -gn_raw, dot(gn_raw, ray_d) > 0.0);
+                        let dist_g = length(wp - cam_p);
+                        surf = RtTranslucencySurface(
+                            vec4f(wp, dist_g),
+                            vec4f(gn, ext_cfg.water_optics.w),
+                            vec4f(gn, ext_cfg.water_optics.y),
+                            ext_cfg.sigma_a_thick,
+                            vec4f(ext_cfg.tint_composite.xyz, 0.025),
+                            vec4u(RT_SURF_ACTIVE | RT_SURF_THICK_REFRACTIVE | RT_SURF_DISPERSION, ext_cfg.dims_flags.w, 3u, 0u),
+                        );
+                    }
                 }
             }
         }
@@ -1931,6 +2072,9 @@ pub struct RtTranslucencyStage {
     pub history_a_buf: pe_gpu_abi.Buffer
     pub history_b_buf: pe_gpu_abi.Buffer
     pub denoised_buf: pe_gpu_abi.Buffer
+    dummy_tlas_buf: pe_gpu_abi.Buffer
+    pub hwrt_tlas_id: u32
+    pub use_hwrt_tlas: bool
     dummy_gbuf_img: pe_gpu_abi.Image
     dummy_gbuf_view: pe_gpu_abi.ImageView
     trace_bg: pe_gpu_abi.BindGroup
@@ -1986,6 +2130,7 @@ pub fn RtTranslucencyStage.new_with_bindless(
         pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
         pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
         pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.tree(7u32, pe_gpu_abi.STAGE_COMPUTE),
     ])?
     let bindless_bgl: Option<pe_gpu_abi.BindGroupLayout> = if bindless_slots > 0u32 {
         .Some(k.dev.create_layout([
@@ -2037,6 +2182,7 @@ pub fn RtTranslucencyStage.new_with_bindless(
     let history_a_buf = k.buffer(.Rest, "rt_transl_hist_a", px_count * std.GpuLayout.gpu_size<RtTranslucencyHistoryGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
     let history_b_buf = k.buffer(.Rest, "rt_transl_hist_b", px_count * std.GpuLayout.gpu_size<RtTranslucencyHistoryGpu>(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
     let denoised_buf = k.buffer(.Rest, "rt_transl_denoised", px_count * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let dummy_tlas_buf = k.buffer(.Rest, "rt_transl_dummy_tlas", 64u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
     let (dummy_gbuf_img, dummy_gbuf_view) = k.seen(.Rest, "rt_transl_dummy_gbuf", pe_gpu_abi.ImageDesc {
         width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
     }, pe_gpu_abi.VIEW_2D)?
@@ -2059,6 +2205,7 @@ pub fn RtTranslucencyStage.new_with_bindless(
         whole(4u32, rc_buf),
         whole(5u32, hits_buf),
         whole(6u32, raw_radiance_buf),
+        whole(7u32, dummy_tlas_buf),
     ])?
     let denoise_bg_a = k.dev.create_bind_group(denoise_pipe.id, cs, 0u32, [
         whole(0u32, params_buf),
@@ -2108,6 +2255,7 @@ pub fn RtTranslucencyStage.new_with_bindless(
         params_buf, camera_buf, reproj_buf, extract_cfg_buf
         surfaces_buf, nodes_buf, rc_buf, hits_buf, raw_radiance_buf
         history_a_buf, history_b_buf, denoised_buf
+        dummy_tlas_buf, hwrt_tlas_id: 0u32, use_hwrt_tlas: false
         dummy_gbuf_img, dummy_gbuf_view
         trace_bg, denoise_bg_a, denoise_bg_b, composite_bg
         extract_bg: .None
@@ -2144,14 +2292,66 @@ pub fn RtTranslucencyStage.set_bindless_textures(
     true
 }
 
-/// Uploads live `TracedScene` BVH rows (`scene.mesh.rows` + `scene.mesh.tree`), automatically
+priv fn RtTranslucencyStage.rebuild_trace_bg(
+    mut s: RtTranslucencyStage,
+    mut k: Keeper,
+    tlas_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let tlas_entry = if tlas_id != 0u32 {
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: tlas_id, offset: 0u32, size: 0u32 }
+    } else {
+        whole(7u32, s.dummy_tlas_buf)
+    }
+    let next_bg = k.dev.create_bind_group(s.trace_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, s.params_buf),
+        whole(1u32, s.camera_buf),
+        whole(2u32, s.surfaces_buf),
+        whole(3u32, s.nodes_buf),
+        whole(4u32, s.rc_buf),
+        whole(5u32, s.hits_buf),
+        whole(6u32, s.raw_radiance_buf),
+        tlas_entry,
+    ])?
+    k.let_go([s.trace_bg.lease])
+    s.trace_bg = next_bg
+}
+
+/// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) as the hardware-accelerated RT backend for
+/// water/glass reflection & refraction rays (falling back to `TracedScene` BVH when `.None`).
+pub fn RtTranslucencyStage.bind_hwrt_tlas(
+    mut s: RtTranslucencyStage,
+    mut k: Keeper,
+    tlas: Option<pe_gpu_abi.Tlas>,
+) fails { pe_gpu_abi.AbiError } {
+    let want_id = match tlas {
+        .Some(tl) => tl.id
+        .None => 0u32
+    }
+    if s.hwrt_tlas_id == want_id && s.use_hwrt_tlas == (want_id != 0u32) {
+        return
+    }
+    s.rebuild_trace_bg(mut k, want_id)?
+    s.hwrt_tlas_id = want_id
+    s.use_hwrt_tlas = want_id != 0u32
+}
+
+/// Uploads live `TracedScene` BVH rows (`scene.mesh.rows` + `scene.mesh.tree`, or reconstructed
+/// `[tree_rows, pad, model_rows]` if `mesh.rows` was drained by `take_rows()`), automatically
 /// growing `nodes_buf` and rebinding `trace_bg` cleanly when the live scene exceeds prior capacity.
 pub fn RtTranslucencyStage.upload_traced_scene(
     mut s: RtTranslucencyStage,
     mut k: Keeper,
     scene: view TracedScene,
 ) fails { KeepError, pe_gpu_abi.AbiError } {
-    let total = scene.mesh.rows.len()
+    let has_rows = !scene.mesh.rows.is_empty()
+    let cap_u64 = scene.mesh.tree_capacity.to_u64()
+    let total = if has_rows {
+        scene.mesh.rows.len()
+    } else if scene.mesh.tree > 0u32 && !scene.mesh.model_rows.is_empty() {
+        cap_u64 + scene.mesh.model_rows.len()
+    } else {
+        0u64
+    }
     if total == 0u64 || scene.mesh.tree == 0u32 {
         s.bvh_base_row = 0u32
         s.bvh_tree_rows = 0u32
@@ -2160,22 +2360,21 @@ pub fn RtTranslucencyStage.upload_traced_scene(
     if total > s.max_bvh_rows {
         let next_cap = std.num.max(total, s.max_bvh_rows * 2u64)
         let next_buf = k.buffer(.Geometry, "rt_transl_bvh_rows", next_cap * art.RAY_ROW_BYTES, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
-        let next_bg = k.dev.create_bind_group(s.trace_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
-            whole(0u32, s.params_buf),
-            whole(1u32, s.camera_buf),
-            whole(2u32, s.surfaces_buf),
-            whole(3u32, next_buf),
-            whole(4u32, s.rc_buf),
-            whole(5u32, s.hits_buf),
-            whole(6u32, s.raw_radiance_buf),
-        ])?
-        k.let_go([s.trace_bg.lease])
         k.release_buffer(.Geometry, s.nodes_buf)
         s.nodes_buf = next_buf
-        s.trace_bg = next_bg
         s.max_bvh_rows = next_cap
+        s.rebuild_trace_bg(mut k, s.hwrt_tlas_id)?
     }
-    s.upload_scene_rows(mut k.dev, scene.mesh.rows.view_of(), 0u32, scene.mesh.tree)?
+    if has_rows {
+        s.upload_scene_rows(mut k.dev, scene.mesh.rows.view_of(), 0u32, scene.mesh.tree)?
+    } else {
+        let assembled = Vec.with_capacity<art.RayRow>(total)
+        let tree_src = scene.mesh.tree_rows()
+        for i in 0u64..tree_src.len() { assembled.push(tree_src[i]) }
+        while assembled.len() < cap_u64 { assembled.push(art.RayRow.zero()) }
+        for i in 0u64..scene.mesh.model_rows.len() { assembled.push(scene.mesh.model_rows[i]) }
+        s.upload_scene_rows(mut k.dev, assembled.view_of(), 0u32, scene.mesh.tree)?
+    }
 }
 
 /// Uploads `TraceMesh` rows (48-byte `art.RayRow` + optional `RichHitRow` leaves) to `nodes_buf`.
@@ -2269,6 +2468,10 @@ pub fn RtTranslucencyStage.record_frame(
         s.config, s.frame_index, s.bvh_base_row, s.bvh_tree_rows,
         temporal_reset || (s.frame_index == 0u32), atrous_step,
     )
+    if s.use_hwrt_tlas {
+        let dfb = params.dims_frame_bounces.to_array()
+        params.dims_frame_bounces = u32x4(dfb[0u64], dfb[1u64], dfb[2u64], dfb[3u64] | RT_PARAM_USE_HWRT_TLAS)
+    }
     let p_bytes = std.pod.to_bytes<RtTranslucencyParamsGpu>(params)
     let c_bytes = std.pod.to_bytes<RtTranslucencyCameraGpu>(cam)
     let r_bytes = std.pod.to_bytes<RtTranslucencyReprojGpu>(reproj)
@@ -2330,7 +2533,7 @@ pub fn RtTranslucencyStage.bytes(s: RtTranslucencyStage) -> u64 {
     let base = s.params_buf.size + s.camera_buf.size + s.reproj_buf.size + s.extract_cfg_buf.size
         + s.surfaces_buf.size + s.nodes_buf.size + s.hits_buf.size
         + s.raw_radiance_buf.size + s.history_a_buf.size + s.history_b_buf.size + s.denoised_buf.size
-        + 16u64 // 1x1 FMT_RGBA32UINT dummy_gbuf_img
+        + s.dummy_tlas_buf.size + 16u64 // 1x1 FMT_RGBA32UINT dummy_gbuf_img
     if s.rc_owned { base + s.rc_buf.size } else { base }
 }
 
@@ -2347,6 +2550,7 @@ pub fn RtTranslucencyStage.leave(s: RtTranslucencyStage, mut k: Keeper) {
     k.release_buffer(.Rest, s.history_a_buf)
     k.release_buffer(.Rest, s.history_b_buf)
     k.release_buffer(.Rest, s.denoised_buf)
+    k.release_buffer(.Rest, s.dummy_tlas_buf)
     if s.rc_owned { k.release_buffer(.Rest, s.rc_buf) }
     k.release(.Rest, s.dummy_gbuf_img)
     let leases: Vec<gpu.ResourceId> = [
@@ -3243,4 +3447,29 @@ pub fn rt_translucency_build_test_scene() -> TraceMesh {
         }
     }
     assemble_trace([lib], 0u32)
+}
+
+test "W12C-3: RtTranslucencyStage dry_scene disables water plane, glass bit excludes opaque, HWRT TLAS wired" {
+    let dry = RtSurfaceExtractConfigGpu.dry_scene(64u32, 64u32, true)
+    let df = dry.dims_flags.to_array()
+    assert (df[2u64] & RT_EXTRACT_WATER_PLANE) == 0u32
+    assert (df[2u64] & RT_EXTRACT_GBUF_GLASS) != 0u32
+    let ext = rt_translucency_extract_wgsl()
+    assert !(place(ext, "(g0.x & 0x80000000u) != 0u") is .None)
+    assert place(ext, "if (g0.x != 0u)") is .None
+    // W12D-5: VisBuffer writer (`deferred_vis_models_vs/fs`) sets DF_VIS_GLASS_BIT (`0x80000000u`)
+    // on `g0.x` ONLY for glass (`fam == 2u`) pixels so `RT_EXTRACT_GBUF_GLASS` fires on real glass
+    // while opaque pixels keep bit 31 == 0!
+    assert !(place(WGSL_DEFERRED_LIGHT, "const DF_VIS_GLASS_BIT: u32") is .None)
+    assert !(place(WGSL_DEFERRED_LIGHT, "let is_glass = fam == 2u;") is .None)
+    assert !(place(WGSL_DEFERRED_LIGHT, "bitcast<u32>(v.pos.z) | select(0u, DF_VIS_GLASS_BIT, is_glass)") is .None)
+    assert find_wgsl_hidden_builtins(ext).is_empty()
+    assert find_wgsl_unclear_operators(ext).is_empty()
+    assert find_wgsl_lost_stores(ext).is_empty()
+    let tr = rt_translucency_trace_wgsl()
+    assert !(place(tr, "fn rt_hwrt_tlas_trace(") is .None)
+    assert !(place(tr, "rt_hwrt_tlas: array<u32>") is .None)
+    assert find_wgsl_hidden_builtins(tr).is_empty()
+    assert find_wgsl_unclear_operators(tr).is_empty()
+    assert find_wgsl_lost_stores(tr).is_empty()
 }

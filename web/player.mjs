@@ -6,8 +6,18 @@
 // Zero external dependencies, zero `wasm-bindgen`, and strictly 0 host imports
 // required by the freestanding Venom `wasm32-unknown-unknown` binary.
 
-import { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds } from './video.mjs'
-export { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds }
+export function computeLetterboxRect(videoWidth, videoHeight, targetWidth, targetHeight) {
+  if (!(videoWidth > 0 && videoHeight > 0 && targetWidth > 0 && targetHeight > 0)) return [0, 0, 1, 1]
+  const videoAspect = videoWidth / videoHeight
+  const targetAspect = targetWidth / targetHeight
+  if (Math.abs(videoAspect - targetAspect) < 1e-4) return [0, 0, 1, 1]
+  if (targetAspect > videoAspect) {
+    const w = videoAspect / targetAspect
+    return [(1 - w) * 0.5, 0, w, 1]
+  }
+  const h = targetAspect / videoAspect
+  return [0, (1 - h) * 0.5, 1, h]
+}
 
 export const ABI_VERSION = 2
 export const HEADER_WORDS = 12
@@ -94,6 +104,30 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   let v = (in.uv.y - r.y) / max(r.w, 1e-5);
   if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return params.border_color; }
   return textureSampleBaseClampToEdge(video_tex, video_samp, vec2<f32>(u, v));
+}
+`
+
+const WEB_VIDEO_2D_WGSL = /* wgsl */ `
+struct ExtVideoParams {
+  viewport_rect: vec4<f32>,
+  border_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> params: ExtVideoParams;
+@group(0) @binding(1) var video_tex: texture_2d<f32>;
+@group(0) @binding(2) var video_samp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  let p = pts[i];
+  return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let r = params.viewport_rect;
+  let u = (in.uv.x - r.x) / max(r.z, 1e-5);
+  let v = (in.uv.y - r.y) / max(r.w, 1e-5);
+  let c = textureSampleLevel(video_tex, video_samp, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return params.border_color; }
+  return c;
 }
 `
 
@@ -384,6 +418,30 @@ function playerModule(input, memory) {
   return { info: verifyZeroImports(input), imports: memory ? { env: { memory } } : {} }
 }
 
+function attachPlayerWrappers(wasmObj) {
+  wasmObj.setSpeakerSpatialMode = (speakerOrHandle, mode) =>
+    callSpeakerSpatialMode(wasmObj.exports, speakerOrHandle, mode)
+  wasmObj.syncGameAcoustics = (speakerOrHandle, gameOrHandle) =>
+    callSpeakerSyncGameAcoustics(wasmObj.exports, speakerOrHandle, gameOrHandle)
+  wasmObj.gameAcousticsSnapshotJson = (gameOrHandle) =>
+    callGameAcousticsSnapshotJson(wasmObj.exports, gameOrHandle)
+  wasmObj.applySpeakerAcousticsJson = (speakerOrHandle, snapshotJson) =>
+    callSpeakerApplyAcousticsJson(wasmObj.exports, speakerOrHandle, snapshotJson)
+  wasmObj.enableSpeakerVoip = (speakerOrHandle, order = 1, maxSeats = 16) =>
+    callSpeakerVoipEnable(wasmObj.exports, speakerOrHandle, order, maxSeats)
+  wasmObj.setSpeakerVoipSeat = (speakerOrHandle, seatId, x, y, z, gain = 1, muted = false) =>
+    callSpeakerVoipSeat(wasmObj.exports, speakerOrHandle, seatId, x, y, z, gain, muted)
+  wasmObj.submitSpeakerVoipPcm = (speakerOrHandle, seatId, pcm) =>
+    callSpeakerVoipSubmit(wasmObj.exports, speakerOrHandle, seatId, pcm)
+  wasmObj.registerGpuVideo = (rendererOrHandle, trackId, width, height, targetOrOpts) =>
+    callGpuVideoRegister(wasmObj.exports, rendererOrHandle, trackId, width, height, targetOrOpts)
+  wasmObj.unregisterGpuVideo = (rendererOrHandle, trackId) =>
+    callGpuVideoUnregister(wasmObj.exports, rendererOrHandle, trackId)
+  wasmObj.noteGpuVideoFrame = (rendererOrHandle, trackId, ptsNs) =>
+    callGpuVideoNoteFrame(wasmObj.exports, rendererOrHandle, trackId, ptsNs)
+  return wasmObj
+}
+
 /**
  * Synchronous Wasm initialization accepting `{ module }`, `{ module_or_path }`,
  * `WebAssembly.Module`, `Uint8Array`, or `ArrayBuffer`.
@@ -406,7 +464,7 @@ export function initSync(input) {
     exportsObj.__wasm_call_ctors()
   }
   poisoned = false
-  activeWasm = {
+  activeWasm = attachPlayerWrappers({
     module: info.module,
     instance,
     exports: exportsObj,
@@ -414,7 +472,7 @@ export function initSync(input) {
     thread_stack_size: typeof thread_stack_size === 'number' ? thread_stack_size : undefined,
     imports: info.importCount,
     nameSections: info.nameSections,
-  }
+  })
   return activeWasm
 }
 
@@ -433,7 +491,7 @@ async function instantiateAsync(mod, opts = {}) {
     exportsObj.__wasm_call_ctors()
   }
   poisoned = false
-  activeWasm = {
+  activeWasm = attachPlayerWrappers({
     module: info.module,
     instance,
     exports: exportsObj,
@@ -441,7 +499,7 @@ async function instantiateAsync(mod, opts = {}) {
     thread_stack_size: typeof thread_stack_size === 'number' ? thread_stack_size : undefined,
     imports: info.importCount,
     nameSections: info.nameSections,
-  }
+  })
   return activeWasm
 }
 
@@ -1006,8 +1064,9 @@ export function createUploads(device) {
     free.shift()?.destroy()
     return device.createBuffer({ label: 'uploads', size: Math.ceil(need / STAGE_STEP) * STAGE_STEP, usage: MAP_WRITE_COPY_SRC, mappedAtCreation: true })
   }
-  function begin(bytes) {
-    data = bytes
+  // The data of a stream lies in `length` bytes from `base` on.
+  function begin(bytes, base, length) {
+    data = base || length !== bytes.length ? bytes.subarray(base, base + length) : bytes
   }
   function staged() {
     if (stage) return true
@@ -1084,6 +1143,84 @@ export function createUploads(device) {
  * Used identically by both the in-thread `createGpuDriver` and the dedicated
  * GPU Submit Worker (`createGpuSubmitWorkerHost`) with zero duplicated opcode logic.
  */
+const _wideConstF64 = new Float64Array(1)
+const _wideConstU32 = new Uint32Array(_wideConstF64.buffer)
+
+function computeSweepLineGpuPasses(sample) {
+  if (!sample || !sample.raw || !sample.records?.length) return null
+  const { frame, prior = 0, records, raw } = sample
+  const intervals = []
+  let minStart = 0xffffffffffffffffn
+  let maxEnd = 0n
+  let sumRawNs = 0
+  for (let i = 0; i < records.length; i++) {
+    const at = prior + i * 2
+    if (at + 1 >= raw.length) break
+    const a = raw[at]
+    const b = raw[at + 1]
+    if (a === 0n || b < a) continue
+    if (a < minStart) minStart = a
+    if (b > maxEnd) maxEnd = b
+    const dur = Number(b - a)
+    sumRawNs += dur
+    intervals.push({ label: records[i] || `pass_${i}`, a, b, dur })
+  }
+  if (!intervals.length || maxEnd <= minStart) return null
+  const origin = minStart
+  const ptsSet = new Set()
+  const rel = new Array(intervals.length)
+  for (let i = 0; i < intervals.length; i++) {
+    const iv = intervals[i]
+    const s = Number(iv.a - origin)
+    const e = Number(iv.b - origin)
+    rel[i] = { label: iv.label, s, e, dur: iv.dur, exclusive: 0, attributed: 0 }
+    ptsSet.add(s)
+    ptsSet.add(e)
+  }
+  const pts = Array.from(ptsSet).sort((x, y) => x - y)
+  let unionNs = 0
+  const active = []
+  for (let k = 0; k + 1 < pts.length; k++) {
+    const t0 = pts[k], t1 = pts[k + 1]
+    const dt = t1 - t0
+    if (dt <= 0) continue
+    active.length = 0
+    for (let i = 0; i < rel.length; i++) {
+      if (rel[i].s <= t0 && rel[i].e >= t1) active.push(i)
+    }
+    const cnt = active.length
+    if (cnt === 0) continue
+    unionNs += dt
+    if (cnt === 1) {
+      const idx = active[0]
+      rel[idx].exclusive += dt
+      rel[idx].attributed += dt
+    } else {
+      const share = dt / cnt
+      for (let j = 0; j < cnt; j++) rel[active[j]].attributed += share
+    }
+  }
+  const totalMs = Number(maxEnd - origin) * 1e-6
+  const unionMs = unionNs * 1e-6
+  const sumRawMs = sumRawNs * 1e-6
+  const passes = rel.map(p => ({
+    label: p.label,
+    beginMs: p.s * 1e-6,
+    endMs: p.e * 1e-6,
+    rawMs: p.dur * 1e-6,
+    exclusiveMs: p.exclusive * 1e-6,
+    attributedMs: p.attributed * 1e-6,
+  }))
+  return {
+    frame,
+    totalMs,
+    unionMs,
+    sumRawMs,
+    overlapRatio: unionMs > 0 ? sumRawMs / unionMs : 1,
+    passes,
+  }
+}
+
 function createGpuExecutor(device, options = {}) {
   let frameTex = null
   let frameView = null
@@ -1152,17 +1289,71 @@ function createGpuExecutor(device, options = {}) {
   const cache = getDeviceCache(device)
   const uploads = createUploads(device)
   const resources = new Map()
+  const resArr = []
+  const RES_ARR_LIMIT = 65536
+  const isRealGpuDevice = typeof globalThis.GPUDevice === 'function' && device instanceof globalThis.GPUDevice
+  let dynOffsetScratch = null
+  let latestPassSample = null
+  let lastReplayDecodeMs = 0
+  let lastReplaySubmitMs = 0
+
+  function getRes(id) {
+    return id < RES_ARR_LIMIT ? resArr[id] : resources.get(id)
+  }
+  function setRes(id, handle) {
+    resources.set(id, handle)
+    if (id < RES_ARR_LIMIT) resArr[id] = handle
+  }
+  function putObj(resMap, id, handle) {
+    resMap.set(id, handle)
+    if (resMap === resources && id < RES_ARR_LIMIT) resArr[id] = handle
+  }
+
+  // Bounded exact-verified 256-slot FNV-1a ASCII intern table for per-frame pass labels & short strings.
+  const strCache = new Array(256)
+  function readStrFast(u8, base, off, len) {
+    if (len === 0) return ''
+    const start = base + off
+    if (len <= 96 && start + len <= u8.byteLength) {
+      let h = 2166136261 >>> 0
+      let ascii = true
+      for (let i = 0; i < len; i++) {
+        const c = u8[start + i]
+        if (c >= 0x80) { ascii = false; break }
+        h = Math.imul(h ^ c, 16777619) >>> 0
+      }
+      if (ascii) {
+        const slot = h & 255
+        const hit = strCache[slot]
+        if (hit && hit.hash === h && hit.len === len) {
+          const hb = hit.bytes
+          let same = true
+          for (let i = 0; i < len; i++) {
+            if (hb[i] !== u8[start + i]) { same = false; break }
+          }
+          if (same) return hit.str
+        }
+        let str = ''
+        for (let i = 0; i < len; i++) str += String.fromCharCode(u8[start + i])
+        strCache[slot] = { hash: h, len, bytes: u8.slice(start, start + len), str }
+        return str
+      }
+    }
+    return decodePlayerText(u8.subarray(start, start + len))
+  }
+
   const destroyable = new Set()
   const isOwnedKind = options.isOwnedKindFn ?? isOwnedGpuKind
   function bindResource(kind, id, handle) {
-    resources.set(id, handle)
+    setRes(id, handle)
     if (isOwnedKind(kind)) destroyable.add(id)
   }
   function releaseResource(id) {
     pendingPipelines.delete(id)
     uploads.release(id)
-    if (destroyable.delete(id)) resources.get(id)?.destroy()
+    if (destroyable.delete(id)) getRes(id)?.destroy()
     resources.delete(id)
+    if (id < RES_ARR_LIMIT) resArr[id] = undefined
     shaderKeyById.delete(id)
     bglKeyById.delete(id)
     plKeyById.delete(id)
@@ -1189,9 +1380,20 @@ function createGpuExecutor(device, options = {}) {
   const readbacksByToken = new Map()
   let nextReadbackToken = 0
   const pendingErrorScopes = []
-  const seenOpcodes = new Set()
+  const seenOpcodeFlags = new Uint8Array(128)
+  const seenOpcodesHi = new Set()
   let presentedCopy = null
   let closed = false
+
+  function listSeenOpcodes() {
+    const out = []
+    for (let i = 0; i < 128; i++) if (seenOpcodeFlags[i]) out.push(i)
+    if (seenOpcodesHi.size > 0) {
+      for (const op of seenOpcodesHi) out.push(op)
+      out.sort((a, b) => a - b)
+    }
+    return out
+  }
 
   function cacheKey(cmds, ip, payloadU8, layout = 0, vertex = 0, fragment = 0) {
     if (options.cacheKeyFn) return options.cacheKeyFn(cmds, ip, layout, vertex, fragment)
@@ -1208,14 +1410,14 @@ function createGpuExecutor(device, options = {}) {
       entry = { obj, keyId: cache.nextId++ }
       cache.shaders.set(code, entry)
     }
-    resMap.set(id, entry.obj)
+    putObj(resMap, id, entry.obj)
     sKeyMap.set(id, { key: entry.keyId, master: offset ? label.slice(offset) : undefined })
   }
 
   function getOrCreateBgl(id, entries, resMap, bKeyMap, key) {
     if (key === null) {
       cache.stats.bglMisses++
-      resMap.set(id, device.createBindGroupLayout({ entries }))
+      putObj(resMap, id, device.createBindGroupLayout({ entries }))
       bKeyMap.delete(id)
       return
     }
@@ -1228,7 +1430,7 @@ function createGpuExecutor(device, options = {}) {
       entry = { obj, keyId: cache.nextId++ }
       cache.bindGroupLayouts.set(key, entry)
     }
-    resMap.set(id, entry.obj)
+    putObj(resMap, id, entry.obj)
     bKeyMap.set(id, entry.keyId)
   }
 
@@ -1247,32 +1449,28 @@ function createGpuExecutor(device, options = {}) {
         entry = { obj, keyId: cache.nextId++ }
         cache.pipelineLayouts.set(key, entry)
       }
-      resMap.set(id, entry.obj)
+      putObj(resMap, id, entry.obj)
       pKeyMap.set(id, entry.keyId)
       return
     }
     cache.stats.plMisses++
     const bindGroupLayouts = new Array(bglIds.length)
     for (let j = 0; j < bglIds.length; j++) bindGroupLayouts[j] = resMap.get(bglIds[j])
-    resMap.set(id, device.createPipelineLayout({ bindGroupLayouts }))
+    putObj(resMap, id, device.createPipelineLayout({ bindGroupLayouts }))
   }
 
   function fmtName(code) {
     return code === 0 ? preferredFormat : (FORMATS[code] ?? preferredFormat)
   }
 
-  function readStr(buf, payBase, off, len) {
-    return len === 0 ? '' : decodePlayerText(new Uint8Array(buf, payBase + off, len))
-  }
-
-  function makeWideReaders(op, at, end, cmds, f32, buf, payBase, uploadU8) {
+  function makeWideReaders(op, at, end, cmds, f32, uploadU8, uploadPayBase) {
     let cur = at
     const u = () => {
       if (cur >= end) throw new Error(`GPU operation ${op} ends early`)
       return cmds[cur++]
     }
     const f = () => { u(); return f32[cur - 1] }
-    const text = () => { const off = u(); return readStr(buf, payBase, off, u()) }
+    const text = () => { const off = u(); return readStrFast(uploadU8, uploadPayBase, off, u()) }
     const name = (table, code) => {
       const found = table[code]
       if (found === undefined) throw new Error(`GPU operation ${op} holds an unknown code ${code}`)
@@ -1283,8 +1481,9 @@ function createGpuExecutor(device, options = {}) {
       const out = {}
       for (let n = u(); n > 0; n--) {
         const key = text()
-        const bits = new Uint32Array([u(), u()])
-        out[key] = new Float64Array(bits.buffer)[0]
+        _wideConstU32[0] = u()
+        _wideConstU32[1] = u()
+        out[key] = _wideConstF64[0]
       }
       return out
     }
@@ -1428,6 +1627,8 @@ function createGpuExecutor(device, options = {}) {
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
+    const paramsU32 = new Uint32Array(8)
+    const paramsF32 = new Float32Array(paramsU32.buffer)
     upscalers.set(id, {
       ...cfg,
       pipe,
@@ -1436,30 +1637,35 @@ function createGpuExecutor(device, options = {}) {
       stagingOut,
       stagingOutView: stagingOut.createView(),
       paramsBuf,
+      paramsU32,
+      paramsF32,
+      cachedBg: null,
+      cachedColorObj: null,
+      cachedMotionObj: null,
+      cachedOutObj: null,
       hasHistory: false,
     })
   }
 
   function resolveTexView(resId, fallbackView = null) {
     if (!resId) return fallbackView
-    const obj = resources.get(resId)
+    const obj = getRes(resId)
     if (!obj) return fallbackView
     if (typeof obj.createView === 'function') return obj.createView()
     return obj
   }
 
-  function dispatchWebUpscaler(id, args, passes) {
+  function dispatchWebUpscaler(id, args, encoderObj) {
     const inst = upscalers.get(id)
-    if (!inst) return
-    const colorObj = resources.get(args.colorTex)
-    const outObj = resources.get(args.outputTex)
-    if (!colorObj || !outObj) return
-    const colorView = typeof colorObj.createView === 'function' ? colorObj.createView() : colorObj
-    const motionView = resolveTexView(args.motionTex, upscalerDummyMotionView)
+    if (!inst) return encoderObj
+    const colorObj = getRes(args.colorTex)
+    const outObj = getRes(args.outputTex)
+    if (!colorObj || !outObj) return encoderObj
+    const motionObj = args.motionTex ? getRes(args.motionTex) : null
     const isTemporal = inst.kind !== 1 && Boolean(args.motionTex)
     const flags = (isTemporal ? 1 : 0) | ((args.reset || !inst.hasHistory) ? 2 : 0)
-    const u32 = new Uint32Array(8)
-    const f32v = new Float32Array(u32.buffer)
+    const u32 = inst.paramsU32
+    const f32v = inst.paramsF32
     u32[0] = inst.inW >>> 0
     u32[1] = inst.inH >>> 0
     u32[2] = inst.outW >>> 0
@@ -1471,18 +1677,29 @@ function createGpuExecutor(device, options = {}) {
     device.queue.writeBuffer(inst.paramsBuf, 0, u32)
 
     const outCanStore = typeof outObj.createView === 'function' && (outObj.usage & GPUTextureUsage.STORAGE_BINDING) !== 0 && outObj.format === 'rgba16float'
-    const writeView = outCanStore ? outObj.createView() : inst.stagingOutView
-    const bg = device.createBindGroup({
-      layout: inst.pipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: inst.paramsBuf } },
-        { binding: 1, resource: colorView },
-        { binding: 2, resource: inst.historyView },
-        { binding: 3, resource: motionView },
-        { binding: 4, resource: writeView },
-      ],
-    })
-    const enc = passes.encoder()
+    let bg = inst.cachedBg
+    if (!bg || inst.cachedColorObj !== colorObj || inst.cachedMotionObj !== motionObj || inst.cachedOutObj !== outObj) {
+      const colorView = typeof colorObj.createView === 'function' ? colorObj.createView() : colorObj
+      const motionView = motionObj
+        ? (typeof motionObj.createView === 'function' ? motionObj.createView() : motionObj)
+        : upscalerDummyMotionView
+      const writeView = outCanStore ? outObj.createView() : inst.stagingOutView
+      bg = device.createBindGroup({
+        layout: inst.pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: inst.paramsBuf } },
+          { binding: 1, resource: colorView },
+          { binding: 2, resource: inst.historyView },
+          { binding: 3, resource: motionView },
+          { binding: 4, resource: writeView },
+        ],
+      })
+      inst.cachedBg = bg
+      inst.cachedColorObj = colorObj
+      inst.cachedMotionObj = motionObj
+      inst.cachedOutObj = outObj
+    }
+    const enc = encoderObj ?? device.createCommandEncoder()
     const cp = enc.beginComputePass({ label: 'pe_web_upscaler' })
     cp.setPipeline(inst.pipe)
     cp.setBindGroup(0, bg)
@@ -1502,26 +1719,38 @@ function createGpuExecutor(device, options = {}) {
       { width: inst.outW, height: inst.outH, depthOrArrayLayers: 1 },
     )
     inst.hasHistory = true
+    return enc
   }
 
-  // Browser <video>/WebCodecs external-texture presenter (`web/video.mjs`)
-  const videoManager = new VideoSurfaceManager()
+  // Browser <video>/WebCodecs external-texture presenter (`web/video.mjs` optional)
+  const videoManager = options.videoManager ?? null
   const extVideoPipes = new Map()
+  const extVideo2dPipes = new Map()
+  const extVideoUniformF32 = new Float32Array([0, 0, 1, 1, 0, 0, 0, 1])
   let extVideoMod = null
+  let extVideo2dMod = null
   let extVideoSampler = null
   let extVideoParamsBuf = null
+  let extVideo2dTex = null
+  let extVideo2dView = null
+  let extVideo2dW = 0
+  let extVideo2dH = 0
+
+  function ensureExtVideoCommon() {
+    extVideoSampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    extVideoParamsBuf ??= device.createBuffer({
+      label: 'pe_ext_video_params',
+      size: 32,
+      usage: (globalThis.GPUBufferUsage?.UNIFORM ?? 0x0040) | (globalThis.GPUBufferUsage?.COPY_DST ?? 0x0008),
+    })
+  }
 
   function ensureExtVideoPipe(targetFormat) {
     const fmt = targetFormat || 'bgra8unorm'
     let pipe = extVideoPipes.get(fmt)
     if (pipe) return pipe
+    ensureExtVideoCommon()
     extVideoMod ??= device.createShaderModule({ label: 'pe_ext_video', code: WEB_EXTERNAL_VIDEO_WGSL })
-    extVideoSampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
-    extVideoParamsBuf ??= device.createBuffer({
-      label: 'pe_ext_video_params',
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
     pipe = device.createRenderPipeline({
       label: `pe_ext_video_${fmt}`,
       layout: 'auto',
@@ -1533,25 +1762,58 @@ function createGpuExecutor(device, options = {}) {
     return pipe
   }
 
-  function presentExternalVideo(manager, id, targetOpts = {}) {
-    const mgr = manager ?? videoManager
-    const ext = mgr.acquireExternalTexture(id, device)
-    if (!ext) return false
-    const stats = mgr.getStats(id)
+  function ensureExtVideo2dPipe(targetFormat) {
+    const fmt = targetFormat || 'bgra8unorm'
+    let pipe = extVideo2dPipes.get(fmt)
+    if (pipe) return pipe
+    ensureExtVideoCommon()
+    extVideo2dMod ??= device.createShaderModule({ label: 'pe_ext_video_2d', code: WEB_VIDEO_2D_WGSL })
+    pipe = device.createRenderPipeline({
+      label: `pe_ext_video_2d_${fmt}`,
+      layout: 'auto',
+      vertex: { module: extVideo2dMod, entryPoint: 'vs' },
+      fragment: { module: extVideo2dMod, entryPoint: 'fs', targets: [{ format: fmt }] },
+      primitive: { topology: 'triangle-list' },
+    })
+    extVideo2dPipes.set(fmt, pipe)
+    return pipe
+  }
+
+  function ensureExtVideo2dTexture(w, h) {
+    const nw = Math.max(1, w | 0)
+    const nh = Math.max(1, h | 0)
+    if (extVideo2dTex && extVideo2dW === nw && extVideo2dH === nh) return extVideo2dTex
+    try { extVideo2dTex?.destroy() } catch {}
+    extVideo2dTex = device.createTexture({
+      label: 'pe_ext_video_2d_staging',
+      size: { width: nw, height: nh, depthOrArrayLayers: 1 },
+      format: 'rgba8unorm',
+      usage: (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) |
+        (globalThis.GPUTextureUsage?.COPY_DST ?? 0x02) |
+        (globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10),
+    })
+    extVideo2dView = extVideo2dTex.createView()
+    extVideo2dW = nw
+    extVideo2dH = nh
+    return extVideo2dTex
+  }
+
+  function submitVideoPass(pipe, texResource, srcW, srcH, targetOpts = {}) {
     const dstView = targetOpts.view ?? getSwapchainView()
     if (!dstView) return false
     const dstW = Math.max(1, Number(targetOpts.width) || Number(options.context?.canvas?.width) || 1)
     const dstH = Math.max(1, Number(targetOpts.height) || Number(options.context?.canvas?.height) || 1)
-    const fmt = targetOpts.format ?? options.presentationFormat ?? 'bgra8unorm'
-    const pipe = ensureExtVideoPipe(fmt)
-    const rect = targetOpts.rect ?? computeLetterboxRect(stats?.width || dstW, stats?.height || dstH, dstW, dstH)
-    const uniformData = new Float32Array([rect[0], rect[1], rect[2], rect[3], 0, 0, 0, 1])
-    device.queue.writeBuffer(extVideoParamsBuf, 0, uniformData)
+    const rect = targetOpts.rect ?? computeLetterboxRect(srcW || dstW, srcH || dstH, dstW, dstH)
+    extVideoUniformF32[0] = rect[0]
+    extVideoUniformF32[1] = rect[1]
+    extVideoUniformF32[2] = rect[2]
+    extVideoUniformF32[3] = rect[3]
+    device.queue.writeBuffer(extVideoParamsBuf, 0, extVideoUniformF32)
     const bg = device.createBindGroup({
       layout: pipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: extVideoParamsBuf } },
-        { binding: 1, resource: ext },
+        { binding: 1, resource: texResource },
         { binding: 2, resource: extVideoSampler },
       ],
     })
@@ -1573,159 +1835,75 @@ function createGpuExecutor(device, options = {}) {
     return true
   }
 
-  function copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+  function presentExternalVideo(manager, id, targetOpts = {}) {
+    const fmt = targetOpts.format ?? options.presentationFormat ?? 'bgra8unorm'
+    const directSource = targetOpts?.source ?? null
+    if (directSource) {
+      const srcW = Number(directSource.displayWidth ?? directSource.codedWidth ?? directSource.videoWidth ?? directSource.width) || Number(targetOpts.srcWidth) || 0
+      const srcH = Number(directSource.displayHeight ?? directSource.codedHeight ?? directSource.videoHeight ?? directSource.height) || Number(targetOpts.srcHeight) || 0
+      const isBitmap = typeof ImageBitmap !== 'undefined' && directSource instanceof ImageBitmap
+      if (!isBitmap && typeof device.importExternalTexture === 'function') {
+        let ext = null
+        try { ext = device.importExternalTexture({ source: directSource }) } catch {}
+        if (ext) return submitVideoPass(ensureExtVideoPipe(fmt), ext, srcW, srcH, targetOpts)
+      }
+      if (srcW > 0 && srcH > 0 && typeof device.queue?.copyExternalImageToTexture === 'function') {
+        const tex = ensureExtVideo2dTexture(srcW, srcH)
+        device.queue.copyExternalImageToTexture(
+          { source: directSource, flipY: Boolean(targetOpts.flipY) },
+          { texture: tex, premultipliedAlpha: Boolean(targetOpts.premultipliedAlpha) },
+          [srcW, srcH],
+        )
+        return submitVideoPass(ensureExtVideo2dPipe(fmt), extVideo2dView, srcW, srcH, targetOpts)
+      }
+      return false
+    }
     const mgr = manager ?? videoManager
-    const tex = resources.get(textureResId)
+    if (!mgr) return false
+    const stats = typeof mgr.getStats === 'function' ? mgr.getStats(id) : null
+    const ext = typeof mgr.acquireExternalTexture === 'function' ? mgr.acquireExternalTexture(id, device) : null
+    if (ext) {
+      return submitVideoPass(ensureExtVideoPipe(fmt), ext, stats?.width || 0, stats?.height || 0, targetOpts)
+    }
+    const fallbackSrc = mgr._entries?.get?.(id)?.activeFrame ?? null
+    if (fallbackSrc) {
+      return presentExternalVideo(null, null, {
+        ...targetOpts,
+        source: fallbackSrc,
+        srcWidth: stats?.width || 0,
+        srcHeight: stats?.height || 0,
+      })
+    }
+    return false
+  }
+
+  function copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+    const tex = getRes(textureResId)
     if (!tex) return false
+    const directSource = copyOpts?.source ?? null
+    if (directSource) {
+      if (!device?.queue || typeof device.queue.copyExternalImageToTexture !== 'function') return false
+      const srcW = Number(directSource.displayWidth ?? directSource.codedWidth ?? directSource.videoWidth ?? directSource.width) || Number(tex.width) || 0
+      const srcH = Number(directSource.displayHeight ?? directSource.codedHeight ?? directSource.videoHeight ?? directSource.height) || Number(tex.height) || 0
+      if (srcW <= 0 || srcH <= 0) return false
+      const copyW = Math.min(srcW, Number(tex.width) || srcW)
+      const copyH = Math.min(srcH, Number(tex.height) || srcH)
+      device.queue.copyExternalImageToTexture(
+        { source: directSource, flipY: Boolean(copyOpts.flipY) },
+        { texture: tex, premultipliedAlpha: Boolean(copyOpts.premultipliedAlpha) },
+        [copyW, copyH],
+      )
+      return true
+    }
+    const mgr = manager ?? videoManager
+    if (!mgr || typeof mgr.copyToTexture2D !== 'function') return false
     return mgr.copyToTexture2D(id, device, tex, copyOpts)
   }
 
-  function wide(op, at, end, cmds, f32, buf, payBase, uploadU8, passes) {
-    const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase, uploadU8)
-    const { u, f, text, name, format } = r
-    const rest = (n) => n || undefined
-    const place = (n) => (n === 0xffffffff ? undefined : n)
-    const clock = () => {
-      const querySet = resources.get(u())
-      const beginningOfPassWriteIndex = place(u()), endOfPassWriteIndex = place(u())
-      return querySet ? { timestampWrites: { querySet, beginningOfPassWriteIndex, endOfPassWriteIndex } } : {}
-    }
-    const size = () => ({ width: u(), height: u(), depthOrArrayLayers: u() || 1 })
-    const origin = () => ({ x: u(), y: u(), z: u() })
-    const image = () => ({ texture: resources.get(u()), mipLevel: u(), origin: origin() })
-    const texels = () => ({ buffer: resources.get(u()), offset: u(), bytesPerRow: rest(u()), rowsPerImage: rest(u()) })
-    const color = () => ({ r: f(), g: f(), b: f(), a: f() })
-    switch (op) {
-      case OP.WIDE_TEXTURE: {
-        const id = u(), extent = size(), mipLevelCount = u() || 1, sampleCount = u() || 1, own = format(u()), usage = u()
-        const other = own.endsWith('-srgb') ? own.slice(0, -5) : `${own}-srgb`
-        bindResource(OP.CREATE_TEXTURE, id, device.createTexture({
-          size: extent, mipLevelCount, sampleCount, format: own, usage: usage & 0x7fffffff,
-          viewFormats: usage >>> 31 ? [other] : [], dimension: name(W.dimension, u()), label: text(),
-        }))
-        return
-      }
-      case OP.WIDE_VIEW: {
-        const id = u(), texture = resources.get(u()), code = u()
-        resources.set(id, texture.createView({
-          format: code === NONE ? undefined : format(code), dimension: VIEW_DIMS[u()], aspect: name(W.aspect, u()),
-          baseMipLevel: u(), mipLevelCount: rest(u()), baseArrayLayer: u(), arrayLayerCount: rest(u()), usage: rest(u()),
-        }))
-        return
-      }
-      case OP.WIDE_SAMPLER: {
-        const id = u()
-        resources.set(id, device.createSampler({
-          addressModeU: name(ADDRESS_MODES, u()), addressModeV: name(ADDRESS_MODES, u()), addressModeW: name(ADDRESS_MODES, u()),
-          magFilter: name(FILTER_MODES, u()), minFilter: name(FILTER_MODES, u()), mipmapFilter: name(FILTER_MODES, u()),
-          lodMinClamp: f(), lodMaxClamp: f(), compare: COMPARE_OPS[u()], maxAnisotropy: u() || 1,
-        }))
-        return
-      }
-      case OP.WIDE_RENDER_PASS: {
-        const desc = { label: text(), colorAttachments: [] }
-        for (let n = u(); n > 0; n--) {
-          const view = u(), resolve = u()
-          const target = { loadOp: u() === 1 ? 'clear' : 'load', storeOp: u() === 1 ? 'store' : 'discard', clearValue: color() }
-          if (resolve) target.resolveTarget = resources.get(resolve)
-          if (view !== 0xffffffff) target.view = view ? resources.get(view) : getSwapchainView()
-          desc.colorAttachments.push(target.view ? target : null)
-        }
-        const view = resources.get(u()), depthLoad = u(), depthStore = u(), depthClearValue = f()
-        const stencilLoad = u(), stencilStore = u(), stencilClearValue = u()
-        if (view) {
-          const depth = { view, depthClearValue, stencilClearValue }
-          if (depthLoad) Object.assign(depth, { depthLoadOp: name(W.load, depthLoad), depthStoreOp: depthStore ? 'store' : 'discard' })
-          else depth.depthReadOnly = true
-          if (stencilLoad) Object.assign(depth, { stencilLoadOp: name(W.load, stencilLoad), stencilStoreOp: stencilStore ? 'store' : 'discard' })
-          desc.depthStencilAttachment = depth
-        }
-        Object.assign(desc, clock())
-        attachPassTiming(desc, at - 1)
-        const occlusion = resources.get(u())
-        if (occlusion) desc.occlusionQuerySet = occlusion
-        passes.render = passes.encoder().beginRenderPass(desc)
-        return
-      }
-      case OP.WIDE_COMPUTE_PASS: {
-        const desc = { label: text(), ...clock() }
-        attachPassTiming(desc, at - 1)
-        passes.compute = passes.encoder().beginComputePass(desc)
-        return
-      }
-      case OP.IMAGE_TO_BUFFER: {
-        const from = image(), extent = size()
-        from.aspect = name(W.aspect, u())
-        passes.encoder().copyTextureToBuffer(from, texels(), extent)
-        return
-      }
-      case OP.BUFFER_TO_IMAGE: {
-        const from = texels(), to = image(), extent = size()
-        to.aspect = name(W.aspect, u())
-        passes.encoder().copyBufferToTexture(from, to, extent)
-        return
-      }
-      case OP.IMAGE_TO_IMAGE:
-        passes.encoder().copyTextureToTexture(image(), image(), size())
-        return
-      case OP.MULTI_DRAW_INDIRECT: {
-        const indexed = u() !== 0, buffer = resources.get(u()), from = u(), n = u()
-        for (let i = 0; i < n; i++) {
-          if (indexed) passes.render.drawIndexedIndirect(buffer, from + i * 20)
-          else passes.render.drawIndirect(buffer, from + i * 16)
-        }
-        return
-      }
-      case OP.DISPATCH_INDIRECT:
-        passes.compute.dispatchWorkgroupsIndirect(resources.get(u()), u())
-        return
-      case OP.BLEND_CONSTANT:
-        passes.render.setBlendConstant(color())
-        return
-      case OP.STENCIL_REFERENCE:
-        passes.render.setStencilReference(u())
-        return
-      case OP.OCCLUSION_QUERY: {
-        const begins = u() === 1, at = u()
-        if (begins) passes.render.beginOcclusionQuery(at)
-        else passes.render.endOcclusionQuery()
-        return
-      }
-      case OP.WIDE_WRITE_TEXTURE: {
-        const to = image(), extent = size(), bytesPerRow = rest(u()), rowsPerImage = rest(u())
-        to.aspect = name(W.aspect, u())
-        const off = u(), byteLen = u()
-        device.queue.writeTexture(to, uploadU8.subarray(off, off + byteLen), { offset: 0, bytesPerRow, rowsPerImage }, extent)
-        return
-      }
-      case OP.SCENE_READY:
-        return
-      case OP.CREATE_UPSCALER: {
-        const id = u(), kind = u(), inW = Math.max(1, u()), inH = Math.max(1, u())
-        const outW = Math.max(1, u()), outH = Math.max(1, u())
-        const colorFmt = u(), depthFmt = u(), motionFmt = u(), mode = u()
-        createWebUpscaler(id, { kind, inW, inH, outW, outH, colorFmt, depthFmt, motionFmt, mode })
-        return
-      }
-      case OP.DISPATCH_UPSCALER: {
-        const id = u(), colorTex = u(), depthTex = u(), motionTex = u(), exposureTex = u(), outputTex = u()
-        const jitterX = f(), jitterY = f(), reset = u(), sharpness = f()
-        dispatchWebUpscaler(id, { colorTex, depthTex, motionTex, exposureTex, outputTex, jitterX, jitterY, reset, sharpness }, passes)
-        return
-      }
-      case OP.DESTROY_UPSCALER: {
-        destroyWebUpscaler(u())
-        return
-      }
-      case OP.SUBMIT_UNSEEN:
-        passes.submit()
-        return
-      case OP.READBACK_LATER:
-        queueReadback(u(), resources.get(u()), u(), u())
-        return
-      default:
-        throw new Error(`Unhandled WebGPU opcode ${op}`)
-    }
+  function wideCodeName(op, table, code) {
+    const found = table[code]
+    if (found === undefined) throw new Error(`GPU operation ${op} holds an unknown code ${code}`)
+    return found
   }
 
   function makePipeline(id, desc, how, key, asyncAllowed = true) {
@@ -1744,7 +1922,7 @@ function createGpuExecutor(device, options = {}) {
       if (hit !== undefined) {
         if (isRender) cache.stats.renderHits++
         else cache.stats.computeHits++
-        resources.set(id, hit)
+        setRes(id, hit)
         return
       }
     }
@@ -1759,7 +1937,7 @@ function createGpuExecutor(device, options = {}) {
           if (key !== null && key !== undefined) {
             pipeMap.set(key, made)
           }
-          if (!closed && pendingPipelines.get(id) === p) resources.set(id, made)
+          if (!closed && pendingPipelines.get(id) === p) setRes(id, made)
         }
         return made
       }).finally(() => {
@@ -1777,7 +1955,7 @@ function createGpuExecutor(device, options = {}) {
       pipeMap.set(key, made)
       cache.inFlight.delete(key)
     }
-    resources.set(id, made)
+    setRes(id, made)
   }
 
   function prewarmPipeline(desc, how, key, started) {
@@ -1816,7 +1994,7 @@ function createGpuExecutor(device, options = {}) {
   }
 
   function decodeClassicBglEntries(cmds, ip, count) {
-    const entries = []
+    const entries = new Array(count)
     for (let j = 0; j < count; j++) {
       const b = ip + 3 + j * 4
       const binding = cmds[b], visibility = cmds[b + 1], kind = cmds[b + 2]
@@ -1825,15 +2003,15 @@ function createGpuExecutor(device, options = {}) {
       else if (kind === 3) entry.texture = { sampleType: 'float' }
       else if (kind === 4) entry.sampler = { type: 'filtering' }
       else entry.buffer = { type: 'read-only-storage' }
-      entries.push(entry)
+      entries[j] = entry
     }
     return entries
   }
 
-  function decodeClassicRenderPipeline(cmds, ip, buf, payBase, uploadU8, resMap, sKeyMap, pKeyMap) {
+  function decodeClassicRenderPipeline(cmds, ip, uploadU8, uploadPayBase, resMap, sKeyMap, pKeyMap) {
     const id = cmds[ip + 1], layoutId = cmds[ip + 2], shaderId = cmds[ip + 3]
-    const vs = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-    const fs = readStr(buf, payBase, cmds[ip + 6], cmds[ip + 7])
+    const vs = readStrFast(uploadU8, uploadPayBase, cmds[ip + 4], cmds[ip + 5])
+    const fs = readStrFast(uploadU8, uploadPayBase, cmds[ip + 6], cmds[ip + 7])
     const colorFormat = fmtName(cmds[ip + 8])
     const depthCode = cmds[ip + 9]
     const stride = cmds[ip + 10]
@@ -1867,9 +2045,9 @@ function createGpuExecutor(device, options = {}) {
     return { id, desc, key, asyncFlag }
   }
 
-  function decodeClassicComputePipeline(cmds, ip, buf, payBase, uploadU8, resMap, sKeyMap, pKeyMap) {
+  function decodeClassicComputePipeline(cmds, ip, uploadU8, uploadPayBase, resMap, sKeyMap, pKeyMap) {
     const id = cmds[ip + 1], layoutId = cmds[ip + 2], shaderId = cmds[ip + 3]
-    const entryPoint = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
+    const entryPoint = readStrFast(uploadU8, uploadPayBase, cmds[ip + 4], cmds[ip + 5])
     const asyncFlag = cmds[ip + 6] & 1
     const desc = {
       layout: layoutId === 0 ? 'auto' : resMap.get(layoutId),
@@ -1881,37 +2059,46 @@ function createGpuExecutor(device, options = {}) {
     return { id, desc, key, asyncFlag }
   }
 
-  function replayStream(cmds, f32, uploadU8, buf, payBase, started) {
-    uploads.begin(uploadU8)
+  function replayStream(cmds, f32, uploadU8, buf, payBase, started, cmdBase = 0, cmdEnd = cmds.length, uploadPayBase = 0,
+    uploadBytes = uploadU8.length - uploadPayBase) {
+    uploads.begin(uploadU8, uploadPayBase, uploadBytes)
     try {
-      return replayCommands(cmds, f32, uploadU8, buf, payBase, started)
+      return replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase)
     } finally {
       uploads.end()
     }
   }
 
-  function replayCommands(cmds, f32, uploadU8, buf, payBase, started) {
+  function replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase) {
+    const tReplay0 = started ? 0 : (typeof performance !== 'undefined' ? performance.now() : 0)
+    let submitMs = 0
     batchStart = null
     const isShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
     const objects = started ? new Map() : resources
     const modules = started ? new Map() : shaderKeyById
     const groups = started ? new Map() : bglKeyById
     const layouts = started ? new Map() : plKeyById
+    const onStep = options.onStep
     let encoderObj = null
     let computePass = null
     let renderPass = null
-    let ip = 0
+    let ip = cmdBase
     let decoded = 0
-    while (ip < cmds.length) {
-      const op = cmds[ip] & 0xffff
-      const words = cmds[ip] >>> 16
-      if (!started) seenOpcodes.add(op)
-      if ((++decoded & 63) === 0) options.onStep?.()
+    while (ip < cmdEnd) {
+      const hdr = cmds[ip]
+      const op = hdr & 0xffff
+      const words = hdr >>> 16
+      if (!started) {
+        if (op < 128) seenOpcodeFlags[op] = 1
+        else seenOpcodesHi.add(op)
+      }
+      decoded++
+      if (onStep && (decoded & 63) === 0) onStep()
 
       switch (op) {
         case OP.CREATE_BUFFER: {
           const id = cmds[ip + 1], size = cmds[ip + 2], usage = cmds[ip + 3]
-          const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
+          const label = readStrFast(uploadU8, uploadPayBase, cmds[ip + 4], cmds[ip + 5])
           bindResource(OP.CREATE_BUFFER, id, device.createBuffer({ label, size, usage }))
           break
         }
@@ -1932,7 +2119,7 @@ function createGpuExecutor(device, options = {}) {
           const id = cmds[ip + 1], texId = cmds[ip + 2], format = fmtName(cmds[ip + 3])
           const baseMipLevel = cmds[ip + 4], mipLevelCount = cmds[ip + 5]
           const dimension = VIEW_DIMS[cmds[ip + 6]] ?? '2d'
-          resources.set(id, resources.get(texId).createView({ format, baseMipLevel, mipLevelCount, dimension }))
+          setRes(id, getRes(texId).createView({ format, baseMipLevel, mipLevelCount, dimension }))
           break
         }
         case OP.CREATE_SAMPLER: {
@@ -1943,14 +2130,14 @@ function createGpuExecutor(device, options = {}) {
           const cmp = cmds[ip + 5]
           const desc = { addressModeU: addr, addressModeV: addr, addressModeW: addr, magFilter, minFilter }
           if (cmp !== 0xff && COMPARE_OPS[cmp]) desc.compare = COMPARE_OPS[cmp]
-          resources.set(id, device.createSampler(desc))
+          setRes(id, device.createSampler(desc))
           break
         }
         case OP.CREATE_SHADER_MODULE: {
           const id = cmds[ip + 1]
-          const code = readStr(buf, payBase, cmds[ip + 2], cmds[ip + 3])
+          const code = readStrFast(uploadU8, uploadPayBase, cmds[ip + 2], cmds[ip + 3])
           const labelOff = cmds[ip + 4], labelLen = cmds[ip + 5]
-          const label = readStr(buf, payBase, labelOff, labelLen)
+          const label = readStrFast(uploadU8, uploadPayBase, labelOff, labelLen)
           const offset = options.masterOffsetFn
             ? options.masterOffsetFn(payBase, labelOff, labelLen, label)
             : gpuMasterOffset(label)
@@ -1960,7 +2147,7 @@ function createGpuExecutor(device, options = {}) {
         case OP.CREATE_BIND_GROUP_LAYOUT:
         case OP.WIDE_LAYOUT: {
           const { id, entries } = op === OP.WIDE_LAYOUT
-            ? decodeWideLayout(makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8))
+            ? decodeWideLayout(makeWideReaders(op, ip + 1, ip + words, cmds, f32, uploadU8, uploadPayBase))
             : { id: cmds[ip + 1], entries: decodeClassicBglEntries(cmds, ip, cmds[ip + 2]) }
           getOrCreateBgl(id, entries, objects, groups, cacheKey(cmds, ip, uploadU8))
           break
@@ -1976,22 +2163,21 @@ function createGpuExecutor(device, options = {}) {
           const id = cmds[ip + 1], ownerId = cmds[ip + 2], ownerKind = cmds[ip + 3]
           const groupIndex = cmds[ip + 4], count = cmds[ip + 5]
           const layout = ownerKind === 0
-            ? resources.get(ownerId)
-            : resources.get(ownerId).getBindGroupLayout(groupIndex)
-          const entries = []
+            ? getRes(ownerId)
+            : getRes(ownerId).getBindGroupLayout(groupIndex)
+          const entries = new Array(count)
           for (let j = 0; j < count; j++) {
             const b = ip + 6 + j * 5
             const binding = cmds[b], resKind = cmds[b + 1], resId = cmds[b + 2]
-            const offset = cmds[b + 3], size = cmds[b + 4]
-            const obj = resources.get(resId)
+            const obj = getRes(resId)
             if (resKind === 1) {
-              const resource = size > 0 ? { buffer: obj, offset, size } : { buffer: obj, offset }
-              entries.push({ binding, resource })
+              const offset = cmds[b + 3], size = cmds[b + 4]
+              entries[j] = { binding, resource: size > 0 ? { buffer: obj, offset, size } : { buffer: obj, offset } }
             } else {
-              entries.push({ binding, resource: obj })
+              entries[j] = { binding, resource: obj }
             }
           }
-          resources.set(id, device.createBindGroup({ layout, entries }))
+          setRes(id, device.createBindGroup({ layout, entries }))
           break
         }
         case OP.CREATE_RENDER_PIPELINE:
@@ -2003,9 +2189,9 @@ function createGpuExecutor(device, options = {}) {
           const complete = op === OP.WIDE_RENDER_PIPELINE || op === OP.WIDE_COMPUTE_PIPELINE
           const { id, desc, key, asyncFlag = true } = complete
             ? (render ? decodeWideRenderPipeline : decodeWideComputePipeline)(
-              makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8), objects, modules, layouts)
+              makeWideReaders(op, ip + 1, ip + words, cmds, f32, uploadU8, uploadPayBase), objects, modules, layouts)
             : (render ? decodeClassicRenderPipeline : decodeClassicComputePipeline)(
-              cmds, ip, buf, payBase, uploadU8, objects, modules, layouts)
+              cmds, ip, uploadU8, uploadPayBase, objects, modules, layouts)
           if (started) prewarmPipeline(desc, how, key, started)
           else makePipeline(id, desc, how, key, Boolean(asyncFlag))
           break
@@ -2036,25 +2222,34 @@ function createGpuExecutor(device, options = {}) {
         }
         case OP.WRITE_BUFFER: {
           const bufId = cmds[ip + 1], dstOff = cmds[ip + 2], payOff = cmds[ip + 3], byteLen = cmds[ip + 4]
-          uploads.write(bufId, resources.get(bufId), dstOff, payOff, byteLen)
+          uploads.write(bufId, getRes(bufId), dstOff, payOff, byteLen)
           break
         }
         case OP.WRITE_TEXTURE: {
           const texId = cmds[ip + 1], mipLevel = cmds[ip + 2], x = cmds[ip + 3], y = cmds[ip + 4]
           const width = cmds[ip + 5], height = cmds[ip + 6], bytesPerRow = cmds[ip + 7]
-          const payOff = cmds[ip + 8], byteLen = cmds[ip + 9]
+          const payOff = uploadPayBase + cmds[ip + 8], byteLen = cmds[ip + 9]
           const slice = uploadU8.subarray(payOff, payOff + byteLen)
           device.queue.writeTexture(
-            { texture: resources.get(texId), mipLevel, origin: { x, y, z: 0 } },
+            { texture: getRes(texId), mipLevel, origin: { x, y, z: 0 } },
             slice,
             { offset: 0, bytesPerRow, rowsPerImage: height },
             { width, height, depthOrArrayLayers: 1 },
           )
           break
         }
-        case OP.SUBMIT: {
+        case OP.SUBMIT:
+        case OP.SUBMIT_UNSEEN: {
           if (encoderObj) {
+            if (activeTiming && !activeTiming.resolved && activeTiming.used > 0 && activeTiming.at >= activeTiming.plan.length) {
+              const byteLen = activeTiming.used * timestampBytes
+              encoderObj.resolveQuerySet(activeTiming.slot.querySet, 0, activeTiming.used, activeTiming.slot.resolveBuf, 0)
+              encoderObj.copyBufferToBuffer(activeTiming.slot.resolveBuf, 0, activeTiming.slot.readBuf, 0, byteLen)
+              activeTiming.resolved = true
+            }
+            const ts0 = !started && typeof performance !== 'undefined' ? performance.now() : 0
             uploads.submit(encoderObj.finish())
+            if (ts0) submitMs += performance.now() - ts0
             encoderObj = null
           }
           break
@@ -2063,11 +2258,11 @@ function createGpuExecutor(device, options = {}) {
           encoderObj ??= device.createCommandEncoder()
           const cId = cmds[ip + 1], cLoad = cmds[ip + 2]
           const dId = cmds[ip + 7], dLoad = cmds[ip + 8]
-          const label = readStr(buf, payBase, cmds[ip + 10], cmds[ip + 11])
+          const label = readStrFast(uploadU8, uploadPayBase, cmds[ip + 10], cmds[ip + 11])
           const desc = {
             label,
             colorAttachments: [{
-              view: cId === 0 ? getSwapchainView() : resources.get(cId),
+              view: cId === 0 ? getSwapchainView() : getRes(cId),
               loadOp: cLoad ? 'clear' : 'load',
               storeOp: 'store',
               clearValue: { r: f32[ip + 3], g: f32[ip + 4], b: f32[ip + 5], a: f32[ip + 6] },
@@ -2075,27 +2270,114 @@ function createGpuExecutor(device, options = {}) {
           }
           if (dId !== 0) {
             desc.depthStencilAttachment = {
-              view: resources.get(dId),
+              view: getRes(dId),
               depthLoadOp: dLoad ? 'clear' : 'load',
               depthStoreOp: 'store',
               depthClearValue: f32[ip + 9],
             }
           }
-          attachPassTiming(desc, ip)
+          if (activeTiming) attachPassTiming(desc, ip - cmdBase)
           renderPass = encoderObj.beginRenderPass(desc)
           break
         }
         case OP.BEGIN_COMPUTE_PASS: {
           encoderObj ??= device.createCommandEncoder()
-          const label = readStr(buf, payBase, cmds[ip + 1], cmds[ip + 2])
+          const label = readStrFast(uploadU8, uploadPayBase, cmds[ip + 1], cmds[ip + 2])
           const cdesc = { label }
-          attachPassTiming(cdesc, ip)
+          if (activeTiming) attachPassTiming(cdesc, ip - cmdBase)
+          computePass = encoderObj.beginComputePass(cdesc)
+          break
+        }
+        case OP.WIDE_RENDER_PASS: {
+          const end = ip + words
+          let cur = ip + 1
+          if (cur + 3 > end) throw new Error('GPU operation 44 ends early')
+          const label = readStrFast(uploadU8, uploadPayBase, cmds[cur], cmds[cur + 1])
+          cur += 2
+          const colorCount = cmds[cur++]
+          if (cur + colorCount * 8 + 11 > end) throw new Error('GPU operation 44 ends early')
+          const colorAttachments = new Array(colorCount)
+          for (let ci = 0; ci < colorCount; ci++) {
+            const viewId = cmds[cur++], resolveId = cmds[cur++]
+            const isClear = cmds[cur++] === 1
+            const storeOp = cmds[cur++] === 1 ? 'store' : 'discard'
+            const r = f32[cur++], g = f32[cur++], b = f32[cur++], a = f32[cur++]
+            const view = viewId !== 0xffffffff ? (viewId ? getRes(viewId) : getSwapchainView()) : undefined
+            if (view) {
+              const target = isClear
+                ? { view, loadOp: 'clear', storeOp, clearValue: { r, g, b, a } }
+                : { view, loadOp: 'load', storeOp }
+              if (resolveId) target.resolveTarget = getRes(resolveId)
+              colorAttachments[ci] = target
+            } else {
+              colorAttachments[ci] = null
+            }
+          }
+          const desc = { label, colorAttachments }
+          const depthViewId = cmds[cur++], depthLoad = cmds[cur++], depthStore = cmds[cur++]
+          const depthClearValue = f32[cur++]
+          const stencilLoad = cmds[cur++], stencilStore = cmds[cur++], stencilClearValue = cmds[cur++]
+          if (depthViewId) {
+            const depthView = getRes(depthViewId)
+            if (depthView) {
+              const depth = { view: depthView, depthClearValue, stencilClearValue }
+              if (depthLoad) {
+                depth.depthLoadOp = wideCodeName(44, W.load, depthLoad)
+                depth.depthStoreOp = depthStore ? 'store' : 'discard'
+              } else {
+                depth.depthReadOnly = true
+              }
+              if (stencilLoad) {
+                depth.stencilLoadOp = wideCodeName(44, W.load, stencilLoad)
+                depth.stencilStoreOp = stencilStore ? 'store' : 'discard'
+              }
+              desc.depthStencilAttachment = depth
+            }
+          }
+          const qsId = cmds[cur++], tsBegin = cmds[cur++], tsEnd = cmds[cur++]
+          if (qsId) {
+            const qs = getRes(qsId)
+            if (qs) {
+              desc.timestampWrites = {
+                querySet: qs,
+                beginningOfPassWriteIndex: tsBegin === 0xffffffff ? undefined : tsBegin,
+                endOfPassWriteIndex: tsEnd === 0xffffffff ? undefined : tsEnd,
+              }
+            }
+          }
+          if (activeTiming) attachPassTiming(desc, ip - cmdBase)
+          const occId = cmds[cur++]
+          if (occId) {
+            const occ = getRes(occId)
+            if (occ) desc.occlusionQuerySet = occ
+          }
+          encoderObj ??= device.createCommandEncoder()
+          renderPass = encoderObj.beginRenderPass(desc)
+          break
+        }
+        case OP.WIDE_COMPUTE_PASS: {
+          if (ip + 6 > ip + words) throw new Error('GPU operation 45 ends early')
+          const label = readStrFast(uploadU8, uploadPayBase, cmds[ip + 1], cmds[ip + 2])
+          const cdesc = { label }
+          const qsId = cmds[ip + 3]
+          if (qsId) {
+            const qs = getRes(qsId)
+            if (qs) {
+              const tsBegin = cmds[ip + 4], tsEnd = cmds[ip + 5]
+              cdesc.timestampWrites = {
+                querySet: qs,
+                beginningOfPassWriteIndex: tsBegin === 0xffffffff ? undefined : tsBegin,
+                endOfPassWriteIndex: tsEnd === 0xffffffff ? undefined : tsEnd,
+              }
+            }
+          }
+          if (activeTiming) attachPassTiming(cdesc, ip - cmdBase)
+          encoderObj ??= device.createCommandEncoder()
           computePass = encoderObj.beginComputePass(cdesc)
           break
         }
         case OP.END_PASS: {
-          const passKind = cmds[ip + 1]
-          if (passKind === 1) {
+          if (cmds[ip + 1] === 1) {
             computePass.end()
             computePass = null
           } else {
@@ -2107,8 +2389,8 @@ function createGpuExecutor(device, options = {}) {
         case OP.COPY_BUFFER_TO_BUFFER: {
           encoderObj ??= device.createCommandEncoder()
           encoderObj.copyBufferToBuffer(
-            resources.get(cmds[ip + 1]), cmds[ip + 2],
-            resources.get(cmds[ip + 3]), cmds[ip + 4],
+            getRes(cmds[ip + 1]), cmds[ip + 2],
+            getRes(cmds[ip + 3]), cmds[ip + 4],
             cmds[ip + 5],
           )
           break
@@ -2116,8 +2398,8 @@ function createGpuExecutor(device, options = {}) {
         case OP.COPY_TEXTURE_TO_BUFFER: {
           encoderObj ??= device.createCommandEncoder()
           encoderObj.copyTextureToBuffer(
-            { texture: resources.get(cmds[ip + 1]), mipLevel: cmds[ip + 2] },
-            { buffer: resources.get(cmds[ip + 3]), offset: cmds[ip + 4], bytesPerRow: cmds[ip + 5], rowsPerImage: cmds[ip + 6] },
+            { texture: getRes(cmds[ip + 1]), mipLevel: cmds[ip + 2] },
+            { buffer: getRes(cmds[ip + 3]), offset: cmds[ip + 4], bytesPerRow: cmds[ip + 5], rowsPerImage: cmds[ip + 6] },
             { width: cmds[ip + 7], height: cmds[ip + 8], depthOrArrayLayers: 1 },
           )
           break
@@ -2125,51 +2407,63 @@ function createGpuExecutor(device, options = {}) {
         case OP.COPY_TEXTURE_TO_TEXTURE: {
           encoderObj ??= device.createCommandEncoder()
           encoderObj.copyTextureToTexture(
-            { texture: resources.get(cmds[ip + 1]), mipLevel: cmds[ip + 2], origin: { x: cmds[ip + 5], y: cmds[ip + 6], z: 0 } },
-            { texture: resources.get(cmds[ip + 3]), mipLevel: cmds[ip + 4], origin: { x: 0, y: 0, z: 0 } },
+            { texture: getRes(cmds[ip + 1]), mipLevel: cmds[ip + 2], origin: { x: cmds[ip + 5], y: cmds[ip + 6], z: 0 } },
+            { texture: getRes(cmds[ip + 3]), mipLevel: cmds[ip + 4], origin: { x: 0, y: 0, z: 0 } },
             { width: cmds[ip + 7], height: cmds[ip + 8], depthOrArrayLayers: 1 },
           )
           break
         }
         case OP.CLEAR_BUFFER: {
           encoderObj ??= device.createCommandEncoder()
-          encoderObj.clearBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3] || undefined)
+          encoderObj.clearBuffer(getRes(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3] || undefined)
           break
         }
         case OP.RESOLVE_QUERY_SET: {
           encoderObj ??= device.createCommandEncoder()
           encoderObj.resolveQuerySet(
-            resources.get(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3],
-            resources.get(cmds[ip + 4]), cmds[ip + 5],
+            getRes(cmds[ip + 1]), cmds[ip + 2], cmds[ip + 3],
+            getRes(cmds[ip + 4]), cmds[ip + 5],
           )
           break
         }
         case OP.SET_PIPELINE: {
-          const passKind = cmds[ip + 1], pipe = resources.get(cmds[ip + 2])
-          if (passKind === 1) computePass.setPipeline(pipe)
+          const pipe = getRes(cmds[ip + 2])
+          if (cmds[ip + 1] === 1) computePass.setPipeline(pipe)
           else renderPass.setPipeline(pipe)
           break
         }
         case OP.SET_BIND_GROUP: {
-          const passKind = cmds[ip + 1], groupIdx = cmds[ip + 2], bg = resources.get(cmds[ip + 3])
+          const passKind = cmds[ip + 1], groupIdx = cmds[ip + 2], bg = getRes(cmds[ip + 3])
           const dynCount = cmds[ip + 4]
           const pass = passKind === 1 ? computePass : renderPass
           if (dynCount > 0) {
-            const dyn = isShared
-              ? cmds.slice(ip + 5, ip + 5 + dynCount)
-              : cmds.subarray(ip + 5, ip + 5 + dynCount)
-            pass.setBindGroup(groupIdx, bg, dyn)
+            if (isRealGpuDevice) {
+              if (!isShared) {
+                pass.setBindGroup(groupIdx, bg, cmds, ip + 5, dynCount)
+              } else {
+                if (!dynOffsetScratch || dynOffsetScratch.length < dynCount) {
+                  dynOffsetScratch = new Uint32Array(Math.max(16, dynCount))
+                }
+                for (let di = 0; di < dynCount; di++) dynOffsetScratch[di] = cmds[ip + 5 + di]
+                pass.setBindGroup(groupIdx, bg, dynOffsetScratch, 0, dynCount)
+              }
+            } else {
+              const dyn = isShared
+                ? cmds.slice(ip + 5, ip + 5 + dynCount)
+                : cmds.subarray(ip + 5, ip + 5 + dynCount)
+              pass.setBindGroup(groupIdx, bg, dyn)
+            }
           } else {
             pass.setBindGroup(groupIdx, bg)
           }
           break
         }
         case OP.SET_VERTEX_BUFFER: {
-          renderPass.setVertexBuffer(cmds[ip + 1], resources.get(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4] || undefined)
+          renderPass.setVertexBuffer(cmds[ip + 1], getRes(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4] || undefined)
           break
         }
         case OP.SET_INDEX_BUFFER: {
-          renderPass.setIndexBuffer(resources.get(cmds[ip + 1]), cmds[ip + 2] ? 'uint32' : 'uint16', cmds[ip + 3], cmds[ip + 4] || undefined)
+          renderPass.setIndexBuffer(getRes(cmds[ip + 1]), cmds[ip + 2] ? 'uint32' : 'uint16', cmds[ip + 3], cmds[ip + 4] || undefined)
           break
         }
         case OP.SET_VIEWPORT: {
@@ -2189,13 +2483,156 @@ function createGpuExecutor(device, options = {}) {
           break
         }
         case OP.DRAW_INDIRECT: {
-          const indexed = cmds[ip + 1], bufObj = resources.get(cmds[ip + 2]), off = cmds[ip + 3]
-          if (indexed) renderPass.drawIndexedIndirect(bufObj, off)
+          const bufObj = getRes(cmds[ip + 2]), off = cmds[ip + 3]
+          if (cmds[ip + 1]) renderPass.drawIndexedIndirect(bufObj, off)
           else renderPass.drawIndirect(bufObj, off)
           break
         }
         case OP.DISPATCH_WORKGROUPS: {
           computePass.dispatchWorkgroups(cmds[ip + 1], cmds[ip + 2], cmds[ip + 3])
+          break
+        }
+        case OP.MULTI_DRAW_INDIRECT: {
+          if (ip + 5 > ip + words) throw new Error('GPU operation 49 ends early')
+          const indexed = cmds[ip + 1] !== 0, buffer = getRes(cmds[ip + 2]), from = cmds[ip + 3], n = cmds[ip + 4]
+          if (indexed) {
+            for (let i = 0; i < n; i++) renderPass.drawIndexedIndirect(buffer, from + i * 20)
+          } else {
+            for (let i = 0; i < n; i++) renderPass.drawIndirect(buffer, from + i * 16)
+          }
+          break
+        }
+        case OP.DISPATCH_INDIRECT: {
+          if (ip + 3 > ip + words) throw new Error('GPU operation 50 ends early')
+          computePass.dispatchWorkgroupsIndirect(getRes(cmds[ip + 1]), cmds[ip + 2])
+          break
+        }
+        case OP.BLEND_CONSTANT: {
+          if (ip + 5 > ip + words) throw new Error('GPU operation 51 ends early')
+          renderPass.setBlendConstant({ r: f32[ip + 1], g: f32[ip + 2], b: f32[ip + 3], a: f32[ip + 4] })
+          break
+        }
+        case OP.STENCIL_REFERENCE: {
+          if (ip + 2 > ip + words) throw new Error('GPU operation 52 ends early')
+          renderPass.setStencilReference(cmds[ip + 1])
+          break
+        }
+        case OP.OCCLUSION_QUERY: {
+          if (ip + 3 > ip + words) throw new Error('GPU operation 53 ends early')
+          if (cmds[ip + 1] === 1) renderPass.beginOcclusionQuery(cmds[ip + 2])
+          else renderPass.endOcclusionQuery()
+          break
+        }
+        case OP.IMAGE_TO_BUFFER: {
+          if (ip + 14 > ip + words) throw new Error('GPU operation 46 ends early')
+          encoderObj ??= device.createCommandEncoder()
+          encoderObj.copyTextureToBuffer(
+            { texture: getRes(cmds[ip + 1]), mipLevel: cmds[ip + 2], origin: { x: cmds[ip + 3], y: cmds[ip + 4], z: cmds[ip + 5] }, aspect: wideCodeName(46, W.aspect, cmds[ip + 9]) },
+            { buffer: getRes(cmds[ip + 10]), offset: cmds[ip + 11], bytesPerRow: cmds[ip + 12] || undefined, rowsPerImage: cmds[ip + 13] || undefined },
+            { width: cmds[ip + 6], height: cmds[ip + 7], depthOrArrayLayers: cmds[ip + 8] || 1 },
+          )
+          break
+        }
+        case OP.BUFFER_TO_IMAGE: {
+          if (ip + 14 > ip + words) throw new Error('GPU operation 47 ends early')
+          encoderObj ??= device.createCommandEncoder()
+          encoderObj.copyBufferToTexture(
+            { buffer: getRes(cmds[ip + 1]), offset: cmds[ip + 2], bytesPerRow: cmds[ip + 3] || undefined, rowsPerImage: cmds[ip + 4] || undefined },
+            { texture: getRes(cmds[ip + 5]), mipLevel: cmds[ip + 6], origin: { x: cmds[ip + 7], y: cmds[ip + 8], z: cmds[ip + 9] }, aspect: wideCodeName(47, W.aspect, cmds[ip + 13]) },
+            { width: cmds[ip + 10], height: cmds[ip + 11], depthOrArrayLayers: cmds[ip + 12] || 1 },
+          )
+          break
+        }
+        case OP.IMAGE_TO_IMAGE: {
+          if (ip + 14 > ip + words) throw new Error('GPU operation 48 ends early')
+          encoderObj ??= device.createCommandEncoder()
+          encoderObj.copyTextureToTexture(
+            { texture: getRes(cmds[ip + 1]), mipLevel: cmds[ip + 2], origin: { x: cmds[ip + 3], y: cmds[ip + 4], z: cmds[ip + 5] } },
+            { texture: getRes(cmds[ip + 6]), mipLevel: cmds[ip + 7], origin: { x: cmds[ip + 8], y: cmds[ip + 9], z: cmds[ip + 10] } },
+            { width: cmds[ip + 11], height: cmds[ip + 12], depthOrArrayLayers: cmds[ip + 13] || 1 },
+          )
+          break
+        }
+        case OP.WIDE_WRITE_TEXTURE: {
+          if (ip + 14 > ip + words) throw new Error('GPU operation 62 ends early')
+          const to = { texture: getRes(cmds[ip + 1]), mipLevel: cmds[ip + 2], origin: { x: cmds[ip + 3], y: cmds[ip + 4], z: cmds[ip + 5] }, aspect: wideCodeName(62, W.aspect, cmds[ip + 11]) }
+          const extent = { width: cmds[ip + 6], height: cmds[ip + 7], depthOrArrayLayers: cmds[ip + 8] || 1 }
+          const bytesPerRow = cmds[ip + 9] || undefined, rowsPerImage = cmds[ip + 10] || undefined
+          const off = uploadPayBase + cmds[ip + 12], byteLen = cmds[ip + 13]
+          device.queue.writeTexture(to, uploadU8.subarray(off, off + byteLen), { offset: 0, bytesPerRow, rowsPerImage }, extent)
+          break
+        }
+        case OP.WIDE_TEXTURE: {
+          if (ip + 12 > ip + words) throw new Error('GPU operation 40 ends early')
+          const id = cmds[ip + 1]
+          const extent = { width: cmds[ip + 2], height: cmds[ip + 3], depthOrArrayLayers: cmds[ip + 4] || 1 }
+          const mipLevelCount = cmds[ip + 5] || 1, sampleCount = cmds[ip + 6] || 1
+          const fmtCode = cmds[ip + 7]
+          const own = fmtCode === 0 ? preferredFormat : wideCodeName(40, FORMATS, fmtCode)
+          const usage = cmds[ip + 8]
+          const other = own.endsWith('-srgb') ? own.slice(0, -5) : `${own}-srgb`
+          bindResource(OP.CREATE_TEXTURE, id, device.createTexture({
+            size: extent, mipLevelCount, sampleCount, format: own, usage: usage & 0x7fffffff,
+            viewFormats: usage >>> 31 ? [other] : [], dimension: wideCodeName(40, W.dimension, cmds[ip + 9]),
+            label: readStrFast(uploadU8, uploadPayBase, cmds[ip + 10], cmds[ip + 11]),
+          }))
+          break
+        }
+        case OP.WIDE_VIEW: {
+          if (ip + 11 > ip + words) throw new Error('GPU operation 41 ends early')
+          const id = cmds[ip + 1], texture = getRes(cmds[ip + 2]), code = cmds[ip + 3]
+          setRes(id, texture.createView({
+            format: code === NONE ? undefined : (code === 0 ? preferredFormat : wideCodeName(41, FORMATS, code)),
+            dimension: VIEW_DIMS[cmds[ip + 4]], aspect: wideCodeName(41, W.aspect, cmds[ip + 5]),
+            baseMipLevel: cmds[ip + 6], mipLevelCount: cmds[ip + 7] || undefined,
+            baseArrayLayer: cmds[ip + 8], arrayLayerCount: cmds[ip + 9] || undefined, usage: cmds[ip + 10] || undefined,
+          }))
+          break
+        }
+        case OP.WIDE_SAMPLER: {
+          if (ip + 12 > ip + words) throw new Error('GPU operation 42 ends early')
+          const id = cmds[ip + 1]
+          setRes(id, device.createSampler({
+            addressModeU: wideCodeName(42, ADDRESS_MODES, cmds[ip + 2]),
+            addressModeV: wideCodeName(42, ADDRESS_MODES, cmds[ip + 3]),
+            addressModeW: wideCodeName(42, ADDRESS_MODES, cmds[ip + 4]),
+            magFilter: wideCodeName(42, FILTER_MODES, cmds[ip + 5]),
+            minFilter: wideCodeName(42, FILTER_MODES, cmds[ip + 6]),
+            mipmapFilter: wideCodeName(42, FILTER_MODES, cmds[ip + 7]),
+            lodMinClamp: f32[ip + 8], lodMaxClamp: f32[ip + 9],
+            compare: COMPARE_OPS[cmds[ip + 10]], maxAnisotropy: cmds[ip + 11] || 1,
+          }))
+          break
+        }
+        case OP.SCENE_READY:
+          break
+        case OP.CREATE_UPSCALER: {
+          if (ip + 11 > ip + words) throw new Error('GPU operation 69 ends early')
+          createWebUpscaler(cmds[ip + 1], {
+            kind: cmds[ip + 2],
+            inW: Math.max(1, cmds[ip + 3]), inH: Math.max(1, cmds[ip + 4]),
+            outW: Math.max(1, cmds[ip + 5]), outH: Math.max(1, cmds[ip + 6]),
+            colorFmt: cmds[ip + 7], depthFmt: cmds[ip + 8], motionFmt: cmds[ip + 9], mode: cmds[ip + 10],
+          })
+          break
+        }
+        case OP.DISPATCH_UPSCALER: {
+          if (ip + 11 > ip + words) throw new Error('GPU operation 70 ends early')
+          encoderObj = dispatchWebUpscaler(cmds[ip + 1], {
+            colorTex: cmds[ip + 2], depthTex: cmds[ip + 3], motionTex: cmds[ip + 4],
+            exposureTex: cmds[ip + 5], outputTex: cmds[ip + 6],
+            jitterX: f32[ip + 7], jitterY: f32[ip + 8], reset: cmds[ip + 9], sharpness: f32[ip + 10],
+          }, encoderObj)
+          break
+        }
+        case OP.DESTROY_UPSCALER: {
+          if (ip + 2 > ip + words) throw new Error('GPU operation 71 ends early')
+          destroyWebUpscaler(cmds[ip + 1])
+          break
+        }
+        case OP.READBACK_LATER: {
+          if (ip + 5 > ip + words) throw new Error('GPU operation 65 ends early')
+          queueReadback(cmds[ip + 1], getRes(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4])
           break
         }
         case OP.ERROR_SCOPE: {
@@ -2210,23 +2647,21 @@ function createGpuExecutor(device, options = {}) {
           break
         }
         case OP.MAP_ASYNC: {
-          queueReadback(cmds[ip + 1], resources.get(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4])
+          queueReadback(cmds[ip + 1], getRes(cmds[ip + 2]), cmds[ip + 3], cmds[ip + 4])
           break
         }
-        default: {
-          const passes = {
-            encoder: () => (encoderObj ??= device.createCommandEncoder()), render: renderPass, compute: computePass,
-            submit: () => { if (encoderObj) uploads.submit(encoderObj.finish()); encoderObj = null },
-          }
-          wide(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8, passes)
-          renderPass = passes.render
-          computePass = passes.compute
-        }
+        default:
+          throw new Error(`Unhandled WebGPU opcode ${op}`)
       }
       ip += words
     }
 
-    return { decoded, readbacks: pendingReadbacks.length, errorScopes: pendingErrorScopes.length }
+    if (!started && tReplay0) {
+      const totalReplayMs = performance.now() - tReplay0
+      lastReplaySubmitMs = submitMs
+      lastReplayDecodeMs = Math.max(0, totalReplayMs - submitMs)
+    }
+    return { decoded, readbacks: pendingReadbacks.length, errorScopes: pendingErrorScopes.length, decodeMs: lastReplayDecodeMs, submitMs: lastReplaySubmitMs }
   }
 
   function clearPresentedCapture() {
@@ -2258,7 +2693,20 @@ function createGpuExecutor(device, options = {}) {
     }
   }
 
-  function executeBufferStream({ cmds, f32, uploadU8, buf, payBase = 0, timingPlan = null, capturePresented = null, onAfterFrame = null }) {
+  function executeBufferStream({
+    cmds,
+    f32,
+    uploadU8,
+    buf,
+    payBase = 0,
+    cmdBase = 0,
+    cmdEnd = cmds.length,
+    uploadPayBase = 0,
+    uploadBytes = uploadU8.length - uploadPayBase,
+    timingPlan = null,
+    capturePresented = null,
+    onAfterFrame = null,
+  }) {
     if (closed) throw new Error('GPU driver is closed')
     frameTex = null
     frameView = null
@@ -2280,11 +2728,12 @@ function createGpuExecutor(device, options = {}) {
           prior: timingPlan.prior,
           records: [],
           custom: timingPlan.custom,
+          resolved: false,
         }
       }
     }
     try {
-      const replay = replayStream(cmds, f32, uploadU8, buf, payBase, null)
+      const replay = replayStream(cmds, f32, uploadU8, buf, payBase, null, cmdBase, cmdEnd, uploadPayBase, uploadBytes)
       if (capturePresented && frameTex) {
         capturePresentedTexture(frameTex, capturePresented)
       }
@@ -2296,10 +2745,18 @@ function createGpuExecutor(device, options = {}) {
         activeTiming = null
         if (timing.used > 0) {
           const byteLen = timing.used * timestampBytes
-          const tsEnc = device.createCommandEncoder()
-          tsEnc.resolveQuerySet(timing.slot.querySet, 0, timing.used, timing.slot.resolveBuf, 0)
-          tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
-          device.queue.submit([tsEnc.finish()])
+          if (!timing.resolved) {
+            const tsEnc = device.createCommandEncoder()
+            tsEnc.resolveQuerySet(timing.slot.querySet, 0, timing.used, timing.slot.resolveBuf, 0)
+            tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
+            const ts0 = typeof performance !== 'undefined' ? performance.now() : 0
+            device.queue.submit([tsEnc.finish()])
+            if (ts0) {
+              const extraSubmit = performance.now() - ts0
+              lastReplaySubmitMs += extraSubmit
+              replay.submitMs = lastReplaySubmitMs
+            }
+          }
           timing.slot.readBuf.mapAsync(TS_READ_MODE, 0, byteLen).then(() => {
             let raw = null
             try {
@@ -2309,6 +2766,9 @@ function createGpuExecutor(device, options = {}) {
             } finally {
               try { timing.slot.readBuf.unmap() } catch {}
               timing.slot.busy = false
+            }
+            if (raw && !closed && timing.generation === timingGeneration) {
+              latestPassSample = { frame: timing.frame, prior: timing.prior, records: timing.records, raw }
             }
             options.onTimingSample?.({
               slotIndex: timing.slotIndex,
@@ -2454,10 +2914,16 @@ function createGpuExecutor(device, options = {}) {
     upscalerDummyMotion = null
     upscalerDummyMotionView = null
     upscalerPipe = null
-    videoManager.dispose()
+    videoManager?.dispose?.()
     try { extVideoParamsBuf?.destroy() } catch {}
     extVideoParamsBuf = null
     extVideoPipes.clear()
+    try { extVideo2dTex?.destroy() } catch {}
+    extVideo2dTex = null
+    extVideo2dView = null
+    extVideo2dW = 0
+    extVideo2dH = 0
+    extVideo2dPipes.clear()
     if (tsSlots) {
       for (const slot of tsSlots) releaseQuerySlot(slot)
       tsSlots = null
@@ -2471,6 +2937,10 @@ function createGpuExecutor(device, options = {}) {
     readbacksByToken.clear()
     pendingErrorScopes.length = 0
     resources.clear()
+    resArr.length = 0
+    strCache.fill(undefined)
+    latestPassSample = null
+    dynOffsetScratch = null
     shaderKeyById.clear()
     bglKeyById.clear()
     plKeyById.clear()
@@ -2496,9 +2966,14 @@ function createGpuExecutor(device, options = {}) {
     copyVideoToTextureId,
     readPresentedPixels,
     resetTimings(tracesOnly, nextTimingGen, nextTraceGen) {
-      if (!tracesOnly) timingGeneration = nextTimingGen ?? (timingGeneration + 1)
+      if (!tracesOnly) {
+        timingGeneration = nextTimingGen ?? (timingGeneration + 1)
+        latestPassSample = null
+      }
       traceGeneration = nextTraceGen ?? (traceGeneration + 1)
     },
+    latestGpuPassTimings: () => computeSweepLineGpuPasses(latestPassSample),
+    lastReplayTiming: () => ({ decodeMs: lastReplayDecodeMs, submitMs: lastReplaySubmitMs }),
     pendingReadbacks,
     takeReadbackById,
     takeReadbackByToken,
@@ -2508,16 +2983,16 @@ function createGpuExecutor(device, options = {}) {
     flushReadbacksByTokens,
     flushAsyncPipelines,
     flushErrorScopes,
-    getResource: (id) => resources.get(id),
+    getResource: (id) => getRes(id),
     cacheStats: () => ({ ...cache.stats, inFlight: cache.inFlight.size }),
     pipelineProgress: () => ({ waiting: pendingPipelines.size }),
-    getSeenOpcodes: () => [...seenOpcodes].sort((a, b) => a - b),
+    getSeenOpcodes: listSeenOpcodes,
     resourceCount: () => resources.size,
     getStats: () => ({
       resourceCount: resources.size,
       waitingPipelines: pendingPipelines.size,
       cacheStats: { ...cache.stats, inFlight: cache.inFlight.size },
-      seenOpcodes: [...seenOpcodes].sort((a, b) => a - b),
+      seenOpcodes: listSeenOpcodes(),
     }),
     close,
   }
@@ -2593,9 +3068,50 @@ export function createGpuDriver(device, options = {}) {
   const keyScratch = allocBytes(e, 16 * 1024, 16)
   const cmdScratch = { ptr: 0, cap: 0 }
   const payScratch = { ptr: 0, cap: 0 }
+  const tsRawScratch = { ptr: 0, cap: 0 }
+  const tsMetaScratch = { ptr: 0, cap: 0 }
   let activePayPtr = 0
   let activePayCap = 0
   let sharedUploadScratch = null
+  let memBuf = null
+  let memU32 = EMPTY_U32
+  let memF32 = EMPTY_F32
+  let memU8 = EMPTY_U8
+  let memIsShared = false
+  let lastWasmPrepareMs = 0
+  let lastDecodeMs = 0
+  let lastSubmitMs = 0
+
+  function refreshMemoryViews() {
+    const buf = e.memory.buffer
+    if (buf !== memBuf) {
+      memBuf = buf
+      memU32 = new Uint32Array(buf)
+      memF32 = new Float32Array(buf)
+      memU8 = new Uint8Array(buf)
+      memIsShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
+    }
+    return buf
+  }
+
+  function decodeHeaderFast(headerPtr) {
+    refreshMemoryViews()
+    const w = headerPtr >>> 2
+    return {
+      abiVersion: memU32[w],
+      cmdWords: memU32[w + 1],
+      payloadBytes: memU32[w + 2],
+      cmdCount: memU32[w + 3],
+      frameNum: memU32[w + 4],
+      drawCalls: memU32[w + 5],
+      computeDispatches: memU32[w + 6],
+      liveResources: memU32[w + 7],
+      readbackCount: memU32[w + 8],
+      errorScopeCount: memU32[w + 9],
+      flags: memU32[w + 10],
+      checksum: memU32[w + 11],
+    }
+  }
 
   const completedCustom = []
   function flushCustom() {
@@ -2616,7 +3132,9 @@ export function createGpuDriver(device, options = {}) {
       const n = e.pe_gpu_cache_key(cmds.byteOffset + ip * 4, cmds[ip] >>> 16,
         activePayPtr, activePayCap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
       if (!n) return null
-      return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
+      refreshMemoryViews()
+      const base = keyScratch.ptr >>> 2
+      return preferredFormat + '/' + memU32.subarray(base, base + n).join(',')
     },
     onCustomCompile: (ev) => {
       if (closed) return
@@ -2626,9 +3144,25 @@ export function createGpuDriver(device, options = {}) {
     onTimingSample: (sample) => {
       if (closed || !sample.raw || sample.generation !== timingGeneration) return
       const labels = JSON.stringify({ labels: sample.records, prior: sample.prior, custom: sample.custom, slot: sample.slotIndex })
-      withU8(e, sample.raw, p => withU8(e, labels, (q, n) =>
-        e.pe_gpu_timing_submit(meter, sample.frame, p, sample.raw.length, q, n,
-          sample.spans && sample.traceGeneration === traceGeneration)))
+      const rawByteLen = sample.raw.byteLength
+      growScratch(e, tsRawScratch, rawByteLen)
+      const metaMax = labels.length * 3 + 16
+      growScratch(e, tsMetaScratch, metaMax)
+      refreshMemoryViews()
+      memU8.set(new Uint8Array(sample.raw.buffer, sample.raw.byteOffset, rawByteLen), tsRawScratch.ptr)
+      let metaLen = 0
+      if (!memIsShared) {
+        const res = getEncoder().encodeInto(labels, memU8.subarray(tsMetaScratch.ptr, tsMetaScratch.ptr + tsMetaScratch.cap))
+        metaLen = res.written
+      } else {
+        const enc = getEncoder().encode(labels)
+        growScratch(e, tsMetaScratch, enc.byteLength)
+        refreshMemoryViews()
+        memU8.set(enc, tsMetaScratch.ptr)
+        metaLen = enc.byteLength
+      }
+      e.pe_gpu_timing_submit(meter, sample.frame, tsRawScratch.ptr, sample.raw.length, tsMetaScratch.ptr, metaLen,
+        sample.spans && sample.traceGeneration === traceGeneration)
     },
     onTimingAbort: () => {
       if (!closed) e.pe_gpu_query_abort(meter)
@@ -2655,6 +3189,7 @@ export function createGpuDriver(device, options = {}) {
     return sharedUploadScratch.subarray(0, need)
   }
 
+  const planCopy = new Uint32Array(3 + queryCount)
   function buildTimingPlan(frameOpts, cmdPtr, words, payPtr, payloadBytes) {
     const slots = executor.ensureTsSlots()
     if (!slots?.length) return null
@@ -2662,23 +3197,25 @@ export function createGpuDriver(device, options = {}) {
     const index = e.pe_gpu_query_plan(meter, frameOpts.timingFrame, !!frameOpts.spans, busy, slots.length,
       cmdPtr, words, payPtr, payloadBytes, planScratch.ptr, 3 + queryCount)
     if (index < 0) return null
-    const view = new Uint32Array(e.memory.buffer, planScratch.ptr, 3 + queryCount)
-    const plan = view.slice(0, 3 + 2 * view[2])
+    refreshMemoryViews()
+    const base = planScratch.ptr >>> 2
+    const planLen = 3 + 2 * memU32[base + 2]
+    for (let pi = 0; pi < planLen; pi++) planCopy[pi] = memU32[base + pi]
     return {
       slotIndex: index,
       frame: frameOpts.timingFrame,
       generation: timingGeneration,
       traceGeneration,
       spans: !!frameOpts.spans,
-      plan,
-      used: plan[0],
-      prior: plan[1],
+      plan: planCopy.subarray(0, planLen),
+      used: planCopy[0],
+      prior: planCopy[1],
       custom: frameOpts.custom?.map(p => p.id),
     }
   }
 
   function readStreamForReplay(handle, headerPtr, started) {
-    const header = decodeHeader(e.memory.buffer, headerPtr)
+    const header = decodeHeaderFast(headerPtr)
     if (header.abiVersion !== ABI_VERSION) {
       throw new Error(`ABI version mismatch: expected ${ABI_VERSION}, got ${header.abiVersion}`)
     }
@@ -2689,10 +3226,11 @@ export function createGpuDriver(device, options = {}) {
     if (!started && typeof e.pe_gpu_stream_views === 'function') {
       const ok = guardWasmCall(() => e.pe_gpu_stream_views(handle, keyScratch.ptr, 4) >>> 0)
       if (ok) {
-        const meta = new Uint32Array(e.memory.buffer, keyScratch.ptr, 4)
-        if (meta[1] === header.cmdWords && meta[3] === header.payloadBytes) {
-          cmdPtr = meta[0]
-          payPtr = meta[2]
+        refreshMemoryViews()
+        const mb = keyScratch.ptr >>> 2
+        if (memU32[mb + 1] === header.cmdWords && memU32[mb + 3] === header.payloadBytes) {
+          cmdPtr = memU32[mb]
+          payPtr = memU32[mb + 2]
           payCap = header.payloadBytes
           directViews = true
         }
@@ -2726,13 +3264,25 @@ export function createGpuDriver(device, options = {}) {
     const timingPlan = frameOpts?.timingFrame && hasTimestamps
       ? buildTimingPlan(frameOpts, cmdPtr, words, payPtr, header.payloadBytes)
       : null
-    const buf = e.memory.buffer
-    const cmds = words > 0 ? new Uint32Array(buf, cmdPtr, words) : EMPTY_U32
-    const f32 = words > 0 ? new Float32Array(buf, cmdPtr, words) : EMPTY_F32
-    const payloadU8 = header.payloadBytes > 0 ? new Uint8Array(buf, payPtr, header.payloadBytes) : EMPTY_U8
-    const uploadU8 = nonSharedUploadView(payloadU8)
+    const buf = refreshMemoryViews()
+    const cmdBase = words > 0 ? (cmdPtr >>> 2) : 0
+    const cmdEnd = cmdBase + words
+    const cmds = words > 0 ? memU32 : EMPTY_U32
+    const f32 = words > 0 ? memF32 : EMPTY_F32
+    let uploadU8
+    let uploadPayBase
+    if (header.payloadBytes === 0) {
+      uploadU8 = EMPTY_U8
+      uploadPayBase = 0
+    } else if (!memIsShared) {
+      uploadU8 = memU8
+      uploadPayBase = payPtr
+    } else {
+      uploadU8 = nonSharedUploadView(memU8.subarray(payPtr, payPtr + header.payloadBytes))
+      uploadPayBase = 0
+    }
     if (started) {
-      executor.replayStream(cmds, f32, uploadU8, buf, payPtr, started)
+      executor.replayStream(cmds, f32, uploadU8, buf, payPtr, started, cmdBase, cmdEnd, uploadPayBase, header.payloadBytes)
       // Opening a scene uploads all of it. No picture needs that much room again.
       if (payScratch.cap > PAYLOAD_KEPT) {
         freeBytes(e, payScratch.ptr, payScratch.cap)
@@ -2746,10 +3296,16 @@ export function createGpuDriver(device, options = {}) {
       uploadU8,
       buf,
       payBase: payPtr,
+      cmdBase,
+      cmdEnd,
+      uploadPayBase,
+      uploadBytes: header.payloadBytes,
       timingPlan,
       capturePresented: frameOpts?.capturePresented ?? null,
       onAfterFrame: frameOpts?.onAfterFrame ?? null,
     })
+    lastDecodeMs = replay.decodeMs ?? 0
+    lastSubmitMs = replay.submitMs ?? 0
     // Opening a scene uploads all of it. No picture needs that much room again.
     if (payScratch.cap > PAYLOAD_KEPT) {
       freeBytes(e, payScratch.ptr, payScratch.cap)
@@ -2760,7 +3316,9 @@ export function createGpuDriver(device, options = {}) {
 
   function executeSessionFrame(handle, callFn, frameOpts = null) {
     if (closed) throw new Error('GPU driver is closed')
+    const tPrep0 = frameOpts?.isDraw && typeof performance !== 'undefined' ? performance.now() : 0
     const ok = guardWasmCall(() => callFn(handle, headerSlot.ptr, HEADER_WORDS) >>> 0)
+    if (tPrep0) lastWasmPrepareMs = performance.now() - tPrep0
     if (!ok) {
       const msg = typeof e.pe_gpu_last_error === 'function'
         ? readSessionError(e, 'pe_gpu_last_error', handle, 'Wasm GPU frame call returned failure')
@@ -2789,7 +3347,13 @@ export function createGpuDriver(device, options = {}) {
     freeBytes(e, keyScratch.ptr, keyScratch.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)
+    freeBytes(e, tsRawScratch.ptr, tsRawScratch.cap)
+    freeBytes(e, tsMetaScratch.ptr, tsMetaScratch.cap)
     sharedUploadScratch = null
+    memBuf = null
+    memU32 = EMPTY_U32
+    memF32 = EMPTY_F32
+    memU8 = EMPTY_U8
   }
 
   const inFlightPainterReadbacks = new Set()
@@ -2872,6 +3436,8 @@ export function createGpuDriver(device, options = {}) {
     waitSubmitReady: () => null,
     flushSubmit: () => Promise.resolve(),
     hasTimestamps: () => hasTimestamps,
+    lastDrawTiming: () => ({ wasmPrepareMs: lastWasmPrepareMs, decodeMs: lastDecodeMs, submitMs: lastSubmitMs }),
+    latestGpuPassTimings: () => executor.latestGpuPassTimings(),
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
     latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
@@ -3403,6 +3969,42 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
           }, (err) => replyErr(rpcId, err))
         } catch (err) {
           replyErr(rpcId, err)
+        }
+        return
+      }
+      case 'presentExternalVideo': {
+        const { sessionId, source, srcWidth, srcHeight, targetOpts } = msg
+        try {
+          const session = sessions.get(sessionId)
+          if (session && !session.closed && !session.lostReason && source) {
+            session.executor?.presentExternalVideo(null, null, {
+              ...(targetOpts || {}),
+              source,
+              srcWidth: srcWidth || targetOpts?.srcWidth || 0,
+              srcHeight: srcHeight || targetOpts?.srcHeight || 0,
+            })
+          }
+        } catch {} finally {
+          if (source && typeof source.close === 'function') {
+            try { source.close() } catch {}
+          }
+        }
+        return
+      }
+      case 'copyVideoToTextureId': {
+        const { sessionId, source, textureResId, copyOpts } = msg
+        try {
+          const session = sessions.get(sessionId)
+          if (session && !session.closed && !session.lostReason && source && textureResId) {
+            session.executor?.copyVideoToTextureId(null, null, textureResId, {
+              ...(copyOpts || {}),
+              source,
+            })
+          }
+        } catch {} finally {
+          if (source && typeof source.close === 'function') {
+            try { source.close() } catch {}
+          }
         }
         return
       }
@@ -4117,8 +4719,105 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     pendingReadbackMeta.length = 0
   }
 
+  function extractTransferableVideoSource(manager, id, opts) {
+    if (opts?.source) {
+      const s = opts.source
+      const w = Number(s.displayWidth ?? s.codedWidth ?? s.videoWidth ?? s.width) || Number(opts.srcWidth) || 0
+      const h = Number(s.displayHeight ?? s.codedHeight ?? s.videoHeight ?? s.height) || Number(opts.srcHeight) || 0
+      if (typeof s.clone === 'function') {
+        return { source: s.clone(), transfer: true, owned: true, width: w, height: h }
+      }
+      const isTransferable = (typeof VideoFrame !== 'undefined' && s instanceof VideoFrame) ||
+        (typeof ImageBitmap !== 'undefined' && s instanceof ImageBitmap)
+      return { source: s, transfer: isTransferable, owned: isTransferable, width: w, height: h }
+    }
+    if (!manager) return null
+    if (typeof manager.takeTransferableFrame === 'function') {
+      return manager.takeTransferableFrame(id)
+    }
+    const entry = manager._entries?.get?.(id)
+    if (!entry) return null
+    if (entry.kind === 'webcodecs' && entry.activeFrame) {
+      const f = entry.activeFrame
+      const w = Number(f.displayWidth ?? f.codedWidth ?? f.width) || 0
+      const h = Number(f.displayHeight ?? f.codedHeight ?? f.height) || 0
+      if (typeof f.clone === 'function') {
+        return { source: f.clone(), transfer: true, owned: true, width: w, height: h }
+      }
+      const isBitmap = typeof ImageBitmap !== 'undefined' && f instanceof ImageBitmap
+      if (isBitmap) {
+        entry.activeFrame = null
+        return { source: f, transfer: true, owned: true, width: w, height: h }
+      }
+      return { source: f, transfer: false, owned: false, width: w, height: h }
+    }
+    if (entry.kind === 'video' && entry.video && typeof VideoFrame === 'function') {
+      const video = entry.video
+      if (typeof video.readyState === 'number' && video.readyState < 2) return null
+      try {
+        const vf = new VideoFrame(video)
+        return {
+          source: vf,
+          transfer: true,
+          owned: true,
+          width: vf.displayWidth || Number(video.videoWidth) || 0,
+          height: vf.displayHeight || Number(video.videoHeight) || 0,
+        }
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
   return {
     isWorkerThread: true,
+    videoManager: null,
+    presentExternalVideo(manager, id, targetOpts = {}) {
+      if (closed || lostError) return false
+      const extracted = extractTransferableVideoSource(manager, id, targetOpts)
+      if (!extracted?.source) return false
+      const { source: _ignored, ...cleanOpts } = targetOpts || {}
+      const transfer = extracted.transfer ? [extracted.source] : []
+      try {
+        host.post({
+          type: 'presentExternalVideo',
+          sessionId,
+          source: extracted.source,
+          srcWidth: extracted.width || 0,
+          srcHeight: extracted.height || 0,
+          targetOpts: cleanOpts,
+        }, transfer)
+        return true
+      } catch {
+        if (extracted.owned && typeof extracted.source.close === 'function') {
+          try { extracted.source.close() } catch {}
+        }
+        return false
+      }
+    },
+    copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+      if (closed || lostError || !textureResId) return false
+      const extracted = extractTransferableVideoSource(manager, id, copyOpts)
+      if (!extracted?.source) return false
+      const { source: _ignored, ...cleanOpts } = copyOpts || {}
+      const transfer = extracted.transfer ? [extracted.source] : []
+      try {
+        host.post({
+          type: 'copyVideoToTextureId',
+          sessionId,
+          source: extracted.source,
+          textureResId: textureResId >>> 0,
+          copyOpts: cleanOpts,
+        }, transfer)
+        return true
+      } catch {
+        if (extracted.owned && typeof extracted.source.close === 'function') {
+          try { extracted.source.close() } catch {}
+        }
+        return false
+      }
+    },
     bindGpuFault: faults.bind,
     gpuFault: faults.read,
     headerPtr: () => headerSlot.ptr,
@@ -4191,6 +4890,8 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       blockingBackpressure: canBlockingWait,
     }),
     hasTimestamps: () => hasTimestamps,
+    lastDrawTiming: () => null,
+    latestGpuPassTimings: () => null,
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
     latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
@@ -4604,6 +5305,8 @@ export class Renderer {
     this._frameNumber = 0
     this._lastHeader = null
     this._lastDrawMs = 0
+    this._lastDrawTiming = { wasmPrepareMs: 0, decodeMs: 0, submitMs: 0, totalDrawMs: 0 }
+    this._drawOptsSlot = { ptr: 0, cap: 0 }
     this._instrumented = false
     this._scenery = null
     this._liveView = false
@@ -4966,6 +5669,24 @@ export class Renderer {
     } catch {}
   }
 
+  _withDrawOpts(e, text, fn) {
+    if (!text) return fn(0, 0)
+    const strLen = text.length
+    const isShared = typeof SharedArrayBuffer !== 'undefined' && e.memory.buffer instanceof SharedArrayBuffer
+    if (!isShared) {
+      const need = strLen * 3 + 4
+      growScratch(e, this._drawOptsSlot, need)
+      const view = new Uint8Array(e.memory.buffer, this._drawOptsSlot.ptr, this._drawOptsSlot.cap)
+      const enc = getEncoder().encodeInto(text, view)
+      if (enc.read === strLen) return fn(this._drawOptsSlot.ptr, enc.written)
+    }
+    const bytes = getEncoder().encode(text)
+    if (bytes.length === 0) return fn(0, 0)
+    growScratch(e, this._drawOptsSlot, bytes.length)
+    new Uint8Array(e.memory.buffer, this._drawOptsSlot.ptr, bytes.length).set(bytes)
+    return fn(this._drawOptsSlot.ptr, bytes.length)
+  }
+
   /**
    * Supports BOTH direct `draw(dtSec = 1/60)` and host `draw(game, optionsJson)`.
    * 100% real Wasm `pe_render.Painter` + `WebPresentBlit` + `WebLiveInspector` — zero JS shortcuts.
@@ -5035,7 +5756,7 @@ export class Renderer {
       let join
       try {
         res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
-          withU8(e, optsText, (p,n) => {
+          this._withDrawOpts(e, optsText, (p, n) => {
             const picture = e.pe_gpu_stage_picture(h, gameHandle, 1, p, n)
             if (!picture) return 0
             try {
@@ -5053,7 +5774,7 @@ export class Renderer {
       this._scenePainter = true
     } else if (gameHandle && typeof e.pe_gpu_draw_scene === 'function') {
       res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
-        withU8(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, 1, oPtr, oLen, ptr, words)),
+        this._withDrawOpts(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, 1, oPtr, oLen, ptr, words)),
         frameOpts,
       )
       this._scenePainter = true
@@ -5074,8 +5795,29 @@ export class Renderer {
     this._liveView = !!res.live
     this._pumpPainterReadbacks(rbMark, this._liveView)
 
-    this._lastDrawMs = typeof performance !== 'undefined' ? Math.max(0.01, performance.now() - t0) : 0.01
+    const totalDrawMs = typeof performance !== 'undefined' ? Math.max(0.01, performance.now() - t0) : 0.01
+    this._lastDrawMs = totalDrawMs
+    const dt = this._driver?.lastDrawTiming?.()
+    if (dt) {
+      this._lastDrawTiming.wasmPrepareMs = dt.wasmPrepareMs
+      this._lastDrawTiming.decodeMs = dt.decodeMs
+      this._lastDrawTiming.submitMs = dt.submitMs
+      this._lastDrawTiming.totalDrawMs = totalDrawMs
+    } else {
+      this._lastDrawTiming.wasmPrepareMs = totalDrawMs
+      this._lastDrawTiming.decodeMs = 0
+      this._lastDrawTiming.submitMs = 0
+      this._lastDrawTiming.totalDrawMs = totalDrawMs
+    }
     return res
+  }
+
+  lastDrawTiming() {
+    return { ...this._lastDrawTiming }
+  }
+
+  gpuPassTimings() {
+    return this._driver?.latestGpuPassTimings?.() ?? null
   }
 
   drawAll36Demo() {
@@ -6598,22 +7340,42 @@ export class Renderer {
     for (const id of manager.ids()) {
       const st = manager.getStats(id)
       if (!st || st.skipped) continue
-      if (st.targetMode === 'fullscreen') {
-        if (exec.presentExternalVideo?.(manager, id, { clear: true })) presented++
-      } else if (st.targetTextureId) {
+      if (st.targetTextureId) {
         if (exec.copyVideoToTextureId?.(manager, id, st.targetTextureId)) presented++
+      } else if (st.targetMode === 'fullscreen') {
+        if (exec.presentExternalVideo?.(manager, id, { clear: true })) presented++
       }
     }
     return presented
+  }
+
+  registerGpuVideo(trackId, width, height, targetOrOpts) {
+    if (!this._sessionHandle) return 0
+    const e = currentRenderer(this._exports)
+    return callGpuVideoRegister(e, this, trackId, width, height, targetOrOpts)
+  }
+
+  unregisterGpuVideo(trackId) {
+    if (!this._sessionHandle) return false
+    const e = currentRenderer(this._exports)
+    return callGpuVideoUnregister(e, this, trackId)
+  }
+
+  noteGpuVideoFrame(trackId, ptsNs) {
+    if (!this._sessionHandle) return false
+    const e = currentRenderer(this._exports)
+    return callGpuVideoNoteFrame(e, this, trackId, ptsNs)
   }
 
   free() {
     const handle = this._sessionHandle
     if (!handle) return
     const e = this._exports
+    const optsSlot = this._drawOptsSlot
     this._sessionHandle = 0n
     this._exports = null
     this._gameHandle = 0n
+    this._drawOptsSlot = { ptr: 0, cap: 0 }
     this._presentedArmed = false
     if (this._presentedCopy?.buffer) {
       try { this._presentedCopy.buffer.destroy() } catch {}
@@ -6626,8 +7388,13 @@ export class Renderer {
     } finally {
       // A stale renderer still owns resources. Release them in its original
       // module without attributing traps to the newly active player.
-      if (e !== activeWasm?.exports) e.pe_gpu_close(handle)
-      else if (!poisoned) guardWasmCall(() => e.pe_gpu_close(handle))
+      if (e !== activeWasm?.exports) {
+        freeBytes(e, optsSlot.ptr, optsSlot.cap)
+        e.pe_gpu_close(handle)
+      } else if (!poisoned) {
+        freeBytes(e, optsSlot.ptr, optsSlot.cap)
+        guardWasmCall(() => e.pe_gpu_close(handle))
+      }
     }
   }
 }
@@ -7334,6 +8101,10 @@ export class Game {
         callOutString(e, 'pe_game_bindings', 'pe_game_read_out', 'pe_game_last_error', this._handle, [lPtr, lLen, rPtr, rLen], 4096, true)
       )
     )
+  }
+
+  acousticsSnapshot() {
+    return callGameAcousticsSnapshotJson(this._wasm(), this._handle)
   }
 
   takeProgress() {
@@ -8682,6 +9453,288 @@ export class InputRules {
 }
 
 // ---------------------------------------------------------------------------
+// Guarded W12 Audio Spatial/VOIP & GPU Video WASM Export Wrappers
+// ---------------------------------------------------------------------------
+
+function resolveSpeakerHandle(speakerOrHandle) {
+  if (typeof speakerOrHandle === 'bigint') return speakerOrHandle
+  if (typeof speakerOrHandle === 'number' && speakerOrHandle > 0) return BigInt(Math.trunc(speakerOrHandle))
+  if (speakerOrHandle && typeof speakerOrHandle === 'object') {
+    const h = speakerOrHandle.h ?? speakerOrHandle._handle ?? 0n
+    return typeof h === 'bigint' ? h : BigInt(h || 0)
+  }
+  return 0n
+}
+
+function resolveRendererHandleAndDriver(rendererOrHandle) {
+  if (typeof rendererOrHandle === 'bigint') return { handle: rendererOrHandle, driver: null }
+  if (typeof rendererOrHandle === 'number' && rendererOrHandle > 0) return { handle: BigInt(Math.trunc(rendererOrHandle)), driver: null }
+  if (rendererOrHandle && typeof rendererOrHandle === 'object') {
+    const raw = rendererOrHandle._sessionHandle ?? rendererOrHandle._handle ?? 0n
+    return {
+      handle: typeof raw === 'bigint' ? raw : BigInt(raw || 0),
+      driver: rendererOrHandle._driver ?? null,
+    }
+  }
+  return { handle: 0n, driver: null }
+}
+
+function normalizeGpuVideoSpec(trackId, width, height, targetOrOpts) {
+  if (trackId && typeof trackId === 'object') {
+    const o = trackId
+    return normalizeGpuVideoSpec(o.trackId ?? o.id ?? '', o.width ?? 0, o.height ?? 0, o)
+  }
+  const t = typeof targetOrOpts === 'string' ? { mode: targetOrOpts } : (targetOrOpts && typeof targetOrOpts === 'object' ? targetOrOpts : {})
+  const rawMode = String(t.mode ?? t.targetMode ?? 'fullscreen').toLowerCase()
+  let targetKind = 0
+  let targetId = ''
+  let materialSlot = 0
+  let modeName = 'fullscreen'
+  if (rawMode === 'ui' || rawMode === 'uipanel' || rawMode === 'ui_panel') {
+    targetKind = 1
+    modeName = 'uiPanel'
+    targetId = String(t.widgetId ?? t.widget_id ?? t.targetId ?? trackId ?? '')
+  } else if (rawMode === 'world' || rawMode === 'worldsurface' || rawMode === 'world_surface') {
+    targetKind = 2
+    modeName = 'worldSurface'
+    targetId = String(t.entityId ?? t.entity_id ?? t.targetId ?? trackId ?? '')
+    materialSlot = (t.materialSlot ?? t.material_slot ?? t.slot ?? 0) >>> 0
+  } else {
+    targetKind = 0
+    modeName = 'fullscreen'
+    materialSlot = t.letterbox === false ? 0 : 1
+  }
+  return {
+    trackId: String(trackId ?? ''),
+    width: Math.max(0, Number(width) || 0) >>> 0,
+    height: Math.max(0, Number(height) || 0) >>> 0,
+    targetKind,
+    targetId,
+    materialSlot,
+    letterbox: t.letterbox !== false,
+    modeName,
+  }
+}
+
+function callSpeakerSpatialMode(e, speakerOrHandle, mode) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_set_spatial_mode !== 'function') return false
+  return Boolean(withU8(e, String(mode ?? ''), (p, n) =>
+    guardWasmCall(() => e.pe_speaker_set_spatial_mode(h, p, n))
+  ))
+}
+
+function callSpeakerSyncGameAcoustics(e, speakerOrHandle, gameOrHandle) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_sync_game_acoustics !== 'function') return false
+  const gh = typeof gameOrHandle === 'bigint'
+    ? gameOrHandle
+    : (gameOrHandle && typeof gameOrHandle === 'object' ? (gameOrHandle._handle ?? 0n) : BigInt(gameOrHandle || 0))
+  if (!gh) return false
+  return Boolean(guardWasmCall(() => e.pe_speaker_sync_game_acoustics(h, gh)))
+}
+
+function callGameAcousticsSnapshotJson(e, gameOrHandle) {
+  if (!e || typeof e.pe_game_acoustics_snapshot_json !== 'function') return ''
+  const gh = typeof gameOrHandle === 'bigint'
+    ? gameOrHandle
+    : (gameOrHandle && typeof gameOrHandle === 'object' ? (gameOrHandle._handle ?? 0n) : BigInt(gameOrHandle || 0))
+  if (!gh) return ''
+  const cap = 2048
+  const slot = allocBytes(e, cap, 16)
+  let need = 0
+  try {
+    need = guardWasmCall(() => e.pe_game_acoustics_snapshot_json(gh, slot.ptr, cap)) >>> 0
+    if (need === 0) return ''
+    if (need <= cap) return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, need))
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
+  }
+  return readCachedString(e, 'pe_game_read_out', gh, need)
+}
+
+function callSpeakerApplyAcousticsJson(e, speakerOrHandle, snapshotJson) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_apply_acoustics_json !== 'function') return false
+  const text = typeof snapshotJson === 'string' ? snapshotJson : (snapshotJson ? JSON.stringify(snapshotJson) : '')
+  if (!text) return false
+  return Boolean(withU8(e, text, (p, n) =>
+    guardWasmCall(() => e.pe_speaker_apply_acoustics_json(h, p, n)) >>> 0
+  ))
+}
+
+function callSpeakerVoipEnable(e, speakerOrHandle, order = 1, maxSeats = 16) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_voip_enable !== 'function') return false
+  return Boolean(guardWasmCall(() => e.pe_speaker_voip_enable(h, order >>> 0, maxSeats >>> 0)))
+}
+
+function callSpeakerVoipSeat(e, speakerOrHandle, seatId, x, y, z, gain = 1, muted = false) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_voip_seat !== 'function') return false
+  let px, py, pz, g, m
+  if (Array.isArray(x) || ArrayBuffer.isView(x)) {
+    px = Number(x[0]) || 0
+    py = Number(x[1]) || 0
+    pz = Number(x[2]) || 0
+    g = y === undefined ? 1 : (Number(y) || 0)
+    m = Boolean(z)
+  } else {
+    px = Number(x) || 0
+    py = Number(y) || 0
+    pz = Number(z) || 0
+    g = gain === undefined ? 1 : (Number(gain) || 0)
+    m = Boolean(muted)
+  }
+  return Boolean(guardWasmCall(() => e.pe_speaker_voip_seat(h, seatId >>> 0, px, py, pz, g, m ? 1 : 0)))
+}
+
+function callSpeakerVoipSubmit(e, speakerOrHandle, seatId, pcm, scratchSlot = null) {
+  const h = resolveSpeakerHandle(speakerOrHandle)
+  if (!h || !e || typeof e.pe_speaker_voip_submit !== 'function') return false
+  const f32 = pcm instanceof Float32Array ? pcm : new Float32Array(pcm ?? 0)
+  const byteLen = Math.max(4, f32.byteLength)
+  if (scratchSlot) {
+    growScratch(e, scratchSlot, byteLen)
+    if (f32.length > 0) new Float32Array(e.memory.buffer, scratchSlot.ptr, f32.length).set(f32)
+    return Boolean(guardWasmCall(() => e.pe_speaker_voip_submit(h, seatId >>> 0, scratchSlot.ptr, f32.length)))
+  }
+  const slot = allocBytes(e, byteLen, 16)
+  try {
+    if (f32.length > 0) new Float32Array(e.memory.buffer, slot.ptr, f32.length).set(f32)
+    return Boolean(guardWasmCall(() => e.pe_speaker_voip_submit(h, seatId >>> 0, slot.ptr, f32.length)))
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
+  }
+}
+
+function callGpuVideoRegister(e, rendererOrHandle, trackId, width, height, targetOrOpts) {
+  const { handle, driver } = resolveRendererHandleAndDriver(rendererOrHandle)
+  if (!handle || !e || typeof e.pe_gpu_video_register !== 'function') return 0
+  const spec = normalizeGpuVideoSpec(trackId, width, height, targetOrOpts)
+  const fn = e.pe_gpu_video_register
+  const arity = fn.length
+  const targetJson = JSON.stringify({
+    mode: spec.modeName,
+    letterbox: spec.letterbox,
+    widgetId: spec.targetKind === 1 ? spec.targetId : undefined,
+    entityId: spec.targetKind === 2 ? spec.targetId : undefined,
+    materialSlot: spec.targetKind === 2 ? spec.materialSlot : undefined,
+  })
+  let texId = 0
+  if (arity === 3) {
+    const fullJson = JSON.stringify({
+      trackId: spec.trackId, width: spec.width, height: spec.height,
+      mode: spec.modeName, letterbox: spec.letterbox,
+      widgetId: spec.targetKind === 1 ? spec.targetId : undefined,
+      entityId: spec.targetKind === 2 ? spec.targetId : undefined,
+      materialSlot: spec.targetKind === 2 ? spec.materialSlot : undefined,
+    })
+    texId = withU8(e, fullJson, (p, n) => guardWasmCall(() => fn(handle, p, n)) >>> 0)
+  } else if (arity === 5) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height)) >>> 0
+    )
+  } else if (arity === 7) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, targetJson, (jp, jl) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, jp, jl)) >>> 0
+      )
+    )
+  } else if (arity === 9) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, spec.targetId, (ip, il) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot)) >>> 0
+      )
+    )
+  } else if (arity === 10) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, spec.targetId, (ip, il) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot, spec.letterbox ? 1 : 0)) >>> 0
+      )
+    )
+  } else if (arity === 11 && driver?.headerPtr) {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, spec.targetId, (ip, il) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot, driver.headerPtr(), HEADER_WORDS)) >>> 0
+      )
+    )
+    if (texId) driver.replaySessionHeader?.(handle)
+  } else {
+    texId = withU8(e, spec.trackId, (tp, tl) =>
+      withU8(e, spec.targetId, (ip, il) =>
+        guardWasmCall(() => fn(handle, tp, tl, spec.width, spec.height, spec.targetKind, ip, il, spec.materialSlot)) >>> 0
+      )
+    )
+  }
+  return texId >>> 0
+}
+
+function callGpuVideoUnregister(e, rendererOrHandle, trackId) {
+  const { handle, driver } = resolveRendererHandleAndDriver(rendererOrHandle)
+  if (!handle || !e || typeof e.pe_gpu_video_unregister !== 'function') return false
+  const fn = e.pe_gpu_video_unregister
+  if (fn.length === 5 && driver?.headerPtr) {
+    const ok = Boolean(withU8(e, String(trackId ?? ''), (tp, tl) =>
+      guardWasmCall(() => fn(handle, tp, tl, driver.headerPtr(), HEADER_WORDS))
+    ))
+    if (ok) driver.replaySessionHeader?.(handle)
+    return ok
+  }
+  return Boolean(withU8(e, String(trackId ?? ''), (tp, tl) =>
+    guardWasmCall(() => fn(handle, tp, tl))
+  ))
+}
+
+function callGpuVideoNoteFrame(e, rendererOrHandle, trackId, ptsNs) {
+  const { handle } = resolveRendererHandleAndDriver(rendererOrHandle)
+  if (!handle || !e || typeof e.pe_gpu_video_note_frame !== 'function') return false
+  const fn = e.pe_gpu_video_note_frame
+  const ptsBig = typeof ptsNs === 'bigint' ? (ptsNs < 0n ? 0n : ptsNs) : BigInt(Math.max(0, Math.trunc(Number(ptsNs) || 0)))
+  if (fn.length === 5) {
+    const lo = Number(ptsBig & 0xffffffffn) >>> 0
+    const hi = Number((ptsBig >> 32n) & 0xffffffffn) >>> 0
+    return Boolean(withU8(e, String(trackId ?? ''), (tp, tl) =>
+      guardWasmCall(() => fn(handle, tp, tl, lo, hi))
+    ))
+  }
+  return Boolean(withU8(e, String(trackId ?? ''), (tp, tl) =>
+    guardWasmCall(() => fn(handle, tp, tl, ptsBig))
+  ))
+}
+
+export function setSpeakerSpatialMode(speakerOrHandle, mode) {
+  return callSpeakerSpatialMode(activeWasm?.exports, speakerOrHandle, mode)
+}
+export function syncGameAcoustics(speakerOrHandle, gameOrHandle) {
+  return callSpeakerSyncGameAcoustics(activeWasm?.exports, speakerOrHandle, gameOrHandle)
+}
+export function gameAcousticsSnapshotJson(gameOrHandle) {
+  return callGameAcousticsSnapshotJson(activeWasm?.exports, gameOrHandle)
+}
+export function applySpeakerAcousticsJson(speakerOrHandle, snapshotJson) {
+  return callSpeakerApplyAcousticsJson(activeWasm?.exports, speakerOrHandle, snapshotJson)
+}
+export function enableSpeakerVoip(speakerOrHandle, order = 1, maxSeats = 16) {
+  return callSpeakerVoipEnable(activeWasm?.exports, speakerOrHandle, order, maxSeats)
+}
+export function setSpeakerVoipSeat(speakerOrHandle, seatId, x, y, z, gain = 1, muted = false) {
+  return callSpeakerVoipSeat(activeWasm?.exports, speakerOrHandle, seatId, x, y, z, gain, muted)
+}
+export function submitSpeakerVoipPcm(speakerOrHandle, seatId, pcm) {
+  return callSpeakerVoipSubmit(activeWasm?.exports, speakerOrHandle, seatId, pcm)
+}
+export function registerGpuVideo(rendererOrHandle, trackId, width, height, targetOrOpts) {
+  return callGpuVideoRegister(activeWasm?.exports, rendererOrHandle, trackId, width, height, targetOrOpts)
+}
+export function unregisterGpuVideo(rendererOrHandle, trackId) {
+  return callGpuVideoUnregister(activeWasm?.exports, rendererOrHandle, trackId)
+}
+export function noteGpuVideoFrame(rendererOrHandle, trackId, ptsNs) {
+  return callGpuVideoNoteFrame(activeWasm?.exports, rendererOrHandle, trackId, ptsNs)
+}
+
+// ---------------------------------------------------------------------------
 // Real 48 kHz Stereo Audio Bank & Physics-Backed Acoustic Probe (`packages/sound`)
 // ---------------------------------------------------------------------------
 
@@ -8693,6 +9746,7 @@ export class SoundPlayer {
   }
   constructor(config) {
     const e = this.e = activeWasm.exports
+    this._voipSlot = { ptr: 0, cap: 0 }
     const slot = allocBytes(e, 4096, 16)
     try {
       new Uint8Array(e.memory.buffer,slot.ptr,4096).fill(0)
@@ -8736,7 +9790,28 @@ export class SoundPlayer {
   render(frames) {
     return callOutF32(this.e,'pe_speaker_render',null,this.h,[frames],Math.min(frames>>>0,8192)*2,'pe_speaker_error',true)
   }
+  setSpeakerSpatialMode(mode) {
+    return callSpeakerSpatialMode(this.e, this.h, mode)
+  }
+  syncGameAcoustics(game) {
+    return callSpeakerSyncGameAcoustics(this.e, this.h, game)
+  }
+  applyAcousticsSnapshot(snapshotJson) {
+    return callSpeakerApplyAcousticsJson(this.e, this.h, snapshotJson)
+  }
+  enableSpeakerVoip(order = 1, maxSeats = 16) {
+    return callSpeakerVoipEnable(this.e, this.h, order, maxSeats)
+  }
+  setSpeakerVoipSeat(seatId, x, y, z, gain = 1, muted = false) {
+    return callSpeakerVoipSeat(this.e, this.h, seatId, x, y, z, gain, muted)
+  }
+  submitSpeakerVoipPcm(seatId, pcm) {
+    return callSpeakerVoipSubmit(this.e, this.h, seatId, pcm, this._voipSlot)
+  }
   free() {
+    const slot = this._voipSlot
+    this._voipSlot = { ptr: 0, cap: 0 }
+    if (this.e && slot?.ptr) freeBytes(this.e, slot.ptr, slot.cap)
     if (this.h) guardWasmCall(()=>this.e.pe_speaker_close(this.h))
     this.h=0n
   }

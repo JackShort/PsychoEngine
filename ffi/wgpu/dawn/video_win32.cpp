@@ -64,7 +64,19 @@ std::wstring utf8ToWide(const std::string &s) {
     return out;
 }
 
-// Dynamic MediaFoundation loader (zero extra .lib links required on any Windows SDK).
+struct ScopedComInit {
+    bool shouldUninit = false;
+    ScopedComInit() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        shouldUninit = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedComInit() {
+        if (shouldUninit)
+            CoUninitialize();
+    }
+};
+
+// Dynamic MediaFoundation loader (zero extra DLL import .lib links required on any Windows SDK).
 struct WinMfApi {
     bool ready = false;
     HMODULE hMfPlat = nullptr;
@@ -74,13 +86,18 @@ struct WinMfApi {
     HRESULT(WINAPI *pMFShutdown)(void) = nullptr;
     HRESULT(WINAPI *pMFCreateAttributes)(IMFAttributes **, UINT32) = nullptr;
     HRESULT(WINAPI *pMFCreateMediaType)(IMFMediaType **) = nullptr;
+    HRESULT(WINAPI *pMFCreateSample)(IMFSample **) = nullptr;
+    HRESULT(WINAPI *pMFCreateMemoryBuffer)(DWORD, IMFMediaBuffer **) = nullptr;
     HRESULT(WINAPI *pMFCreateSourceReaderFromURL)(LPCWSTR, IMFAttributes *,
                                                   IMFSourceReader **) = nullptr;
+    HRESULT(WINAPI *pMFCreateSinkWriterFromURL)(LPCWSTR, IMFByteStream *, IMFAttributes *,
+                                                IMFSinkWriter **) = nullptr;
 
     static const WinMfApi &get() {
         static WinMfApi api;
         static std::once_flag once;
         std::call_once(once, []() {
+            (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             api.hMfPlat = LoadLibraryW(L"mfplat.dll");
             api.hMfReadWrite = LoadLibraryW(L"mfreadwrite.dll");
             if (!api.hMfPlat || !api.hMfReadWrite)
@@ -93,9 +110,16 @@ struct WinMfApi {
                 GetProcAddress(api.hMfPlat, "MFCreateAttributes"));
             api.pMFCreateMediaType = reinterpret_cast<decltype(api.pMFCreateMediaType)>(
                 GetProcAddress(api.hMfPlat, "MFCreateMediaType"));
+            api.pMFCreateSample = reinterpret_cast<decltype(api.pMFCreateSample)>(
+                GetProcAddress(api.hMfPlat, "MFCreateSample"));
+            api.pMFCreateMemoryBuffer = reinterpret_cast<decltype(api.pMFCreateMemoryBuffer)>(
+                GetProcAddress(api.hMfPlat, "MFCreateMemoryBuffer"));
             api.pMFCreateSourceReaderFromURL =
                 reinterpret_cast<decltype(api.pMFCreateSourceReaderFromURL)>(
                     GetProcAddress(api.hMfReadWrite, "MFCreateSourceReaderFromURL"));
+            api.pMFCreateSinkWriterFromURL =
+                reinterpret_cast<decltype(api.pMFCreateSinkWriterFromURL)>(
+                    GetProcAddress(api.hMfReadWrite, "MFCreateSinkWriterFromURL"));
             if (!api.pMFStartup || !api.pMFShutdown || !api.pMFCreateAttributes ||
                 !api.pMFCreateMediaType || !api.pMFCreateSourceReaderFromURL)
                 return;
@@ -165,6 +189,10 @@ class WinMfDecoder final : public NativeDecoder {
                 std::memcpy(dstBgra.data(), raw, copyBytes);
             }
             buf->Unlock();
+            // MFVideoFormat_RGB32 is BGRX (alpha byte is undefined/0); force opaque alpha 255.
+            const size_t pxCount = dstBgra.size() / 4u;
+            for (size_t i = 0; i < pxCount; ++i)
+                dstBgra[i * 4u + 3u] = 255u;
             outPtsNs = timestamp100Ns > 0 ? Q(timestamp100Ns) * 100ull : 0ull;
             return true;
         }
@@ -181,6 +209,7 @@ class WinMfDecoder final : public NativeDecoder {
     }
 
     bool initFromPath(const std::wstring &wpath, std::string &error) {
+        ScopedComInit com;
         ComPtr<IMFAttributes> attrs;
         if (FAILED(api_.pMFCreateAttributes(&attrs, 2))) {
             error = "MFCreateAttributes failed";
@@ -410,9 +439,135 @@ std::unique_ptr<NativeDecoder> openMemory(Context &, const uint8_t *data, size_t
     return dec;
 }
 
-int writeTestMp4(const std::string &, U, U, U, U, std::string &error) {
-    error = "AVAssetWriter test fixture generator is macOS-only; use PEV0 on Windows";
-    return -2;
+int writeTestMp4(const std::string &path, U width, U height, U frameCount, U fps,
+                 std::string &error) {
+    ScopedComInit com;
+    const auto &api = WinMfApi::get();
+    if (!api.ready || !api.pMFCreateSinkWriterFromURL || !api.pMFCreateSample ||
+        !api.pMFCreateMemoryBuffer) {
+        error = "Windows MediaFoundation IMFSinkWriter API unavailable";
+        return -2;
+    }
+    const U w = std::max<U>(16u, (width + 1u) & ~1u);
+    const U h = std::max<U>(16u, (height + 1u) & ~1u);
+    const U safeFps = std::max<U>(1u, fps);
+    const std::wstring wpath = utf8ToWide(path);
+    if (wpath.empty()) {
+        error = "invalid MP4 output path";
+        return -2;
+    }
+    DeleteFileW(wpath.c_str());
+
+    // Use default/inbox H.264 encoder MFT so tiny test resolutions (e.g. 64x64)
+    // succeed even on GPUs whose hardware encoder enforces larger minimum dimensions.
+    ComPtr<IMFAttributes> writerAttrs;
+    if (SUCCEEDED(api.pMFCreateAttributes(&writerAttrs, 1)) && writerAttrs) {
+        writerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
+    }
+
+    ComPtr<IMFSinkWriter> writer;
+    if (FAILED(api.pMFCreateSinkWriterFromURL(wpath.c_str(), nullptr, writerAttrs.Get(),
+                                              &writer)) ||
+        !writer) {
+        error = "MFCreateSinkWriterFromURL failed";
+        return -3;
+    }
+
+    ComPtr<IMFMediaType> outType;
+    if (FAILED(api.pMFCreateMediaType(&outType)) || !outType) {
+        error = "MFCreateMediaType(H264) failed";
+        return -3;
+    }
+    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    outType->SetUINT32(MF_MT_AVG_BITRATE, 800000u);
+    outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, w, h);
+    MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, safeFps, 1u);
+    MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
+
+    DWORD streamIndex = 0;
+    if (FAILED(writer->AddStream(outType.Get(), &streamIndex))) {
+        error = "IMFSinkWriter::AddStream(H264) failed";
+        return -3;
+    }
+
+    ComPtr<IMFMediaType> inType;
+    if (FAILED(api.pMFCreateMediaType(&inType)) || !inType) {
+        error = "MFCreateMediaType(RGB32) failed";
+        return -3;
+    }
+    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, w, h);
+    MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, safeFps, 1u);
+    MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
+    inType->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 4u);
+
+    if (FAILED(writer->SetInputMediaType(streamIndex, inType.Get(), nullptr))) {
+        error = "IMFSinkWriter::SetInputMediaType(RGB32) failed";
+        return -3;
+    }
+    if (FAILED(writer->BeginWriting())) {
+        error = "IMFSinkWriter::BeginWriting failed";
+        return -3;
+    }
+
+    // Exact same 6-color BGRA palette as video_apple.mm for 1:1 cross-platform H.264 test parity.
+    static constexpr uint8_t kPalette[6][4] = {
+        {20, 20, 240, 255},  // Frame 0: Red    (B=20,  G=20,  R=240)
+        {20, 240, 20, 255},  // Frame 1: Green  (B=20,  G=240, R=20)
+        {240, 20, 20, 255},  // Frame 2: Blue   (B=240, G=20,  R=20)
+        {20, 240, 240, 255}, // Frame 3: Yellow (B=20,  G=240, R=240)
+        {240, 240, 20, 255}, // Frame 4: Cyan   (B=240, G=240, R=20)
+        {240, 20, 240, 255}, // Frame 5: Magenta(B=240, G=20,  R=240)
+    };
+
+    const DWORD frameBytes = w * h * 4u;
+    const LONGLONG frameDur100Ns = 10000000ll / LONGLONG(safeFps);
+
+    for (U fi = 0; fi < frameCount; ++fi) {
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(api.pMFCreateMemoryBuffer(frameBytes, &buf)) || !buf) {
+            error = "MFCreateMemoryBuffer failed";
+            return -4;
+        }
+        BYTE *dst = nullptr;
+        if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) {
+            error = "IMFMediaBuffer::Lock failed";
+            return -4;
+        }
+        const uint8_t *bgra = kPalette[fi % 6u];
+        const size_t pxCount = size_t(w) * size_t(h);
+        for (size_t i = 0; i < pxCount; ++i) {
+            dst[i * 4u + 0u] = bgra[0];
+            dst[i * 4u + 1u] = bgra[1];
+            dst[i * 4u + 2u] = bgra[2];
+            dst[i * 4u + 3u] = bgra[3];
+        }
+        buf->Unlock();
+        buf->SetCurrentLength(frameBytes);
+
+        ComPtr<IMFSample> sample;
+        if (FAILED(api.pMFCreateSample(&sample)) || !sample) {
+            error = "MFCreateSample failed";
+            return -4;
+        }
+        sample->AddBuffer(buf.Get());
+        sample->SetSampleTime(LONGLONG(fi) * frameDur100Ns);
+        sample->SetSampleDuration(frameDur100Ns);
+        if (FAILED(writer->WriteSample(streamIndex, sample.Get()))) {
+            error = "IMFSinkWriter::WriteSample failed";
+            return -4;
+        }
+    }
+
+    if (FAILED(writer->Finalize())) {
+        error = "IMFSinkWriter::Finalize failed";
+        return -5;
+    }
+    return 0;
 }
 
 } // namespace pe::video_platform

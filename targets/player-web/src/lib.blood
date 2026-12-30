@@ -1246,6 +1246,83 @@ pub fn pe_gpu_set_debug_draw(handle: u64, on: u32) -> u32 {
     0u32
 }
 
+/// Registers a GPU video surface on `WebScenePainter.video_registry`.
+/// `target_kind`: `0` = Fullscreen (`letterbox != 0`), `1` = UiPanel (`target_id` = widget_id),
+/// `2` = WorldSurface (`target_id` = entity_id, `material_slot`).
+/// Returns the allocated GPU texture ID (`> 0`) on success, or `0` on failure.
+@export("pe_gpu_video_register")
+pub fn pe_gpu_video_register(
+    handle: u64,
+    track_id: [u8],
+    width: u32,
+    height: u32,
+    target_kind: u32,
+    target_id: [u8],
+    material_slot: u32,
+    letterbox: u32,
+) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let tid = std.text.from_utf8_lossy(track_id)
+    let dst_id = std.text.from_utf8_lossy(target_id)
+    let target: world.CutsceneVideoTarget = match target_kind {
+        1u32 => .UiPanel { widget_id: move dst_id }
+        2u32 => .WorldSurface { entity_id: move dst_id, material_slot }
+        _ => .Fullscreen { letterbox: letterbox != 0u32 }
+    }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].register_video_surface(tid, width, height, target)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(tex_id) => tex_id
+            .Err(why) => {
+                sl[0u64].last_scene_err = move why
+                0u32
+            }
+        }
+    }
+    sl[0u64].last_scene_err = "no active scene painter for video registration"
+    0u32
+}
+
+/// Unregisters a GPU video surface from `WebScenePainter.video_registry` and retires its GPU leases.
+@export("pe_gpu_video_unregister")
+pub fn pe_gpu_video_unregister(handle: u64, track_id: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let removed = {
+            let spl = spb.view_of_mut()
+            spl[0u64].unregister_video_surface(std.text.from_utf8_lossy(track_id))
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return if removed { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+/// Records the latest presented nanosecond PTS for a registered web GPU video surface.
+@export("pe_gpu_video_note_frame")
+pub fn pe_gpu_video_note_frame(handle: u64, track_id: [u8], pts_ns: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let ok = {
+            let spl = spb.view_of_mut()
+            spl[0u64].note_video_frame(std.text.from_utf8_lossy(track_id), pts_ns)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return if ok { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
 @export("pe_gpu_sky")
 pub fn pe_gpu_sky(handle: u64, sky_bytes: [u8], mut header: [u32]) -> u32 {
     if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
@@ -2937,7 +3014,19 @@ pub fn pe_game_camera(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
         return write_str_out(gl[0u64].last_out, mut out)
     }
     // #endif pe-cinema
-    let base_json = gl[0u64].camera_json(alpha)
+    let base_json = if web_cinema_rig_camera(gl[0u64].run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+        let cam = gl[0u64].run.state.play.camera
+        cam.eye = c_eye
+        cam.target = c_target
+        cam.fov = c_fov
+        cam.roll = c_roll
+        cam.arm = .None
+        let jb = world.JsonBuf.with_capacity(256u64)
+        world.push_lens_json(mut jb, cam)
+        jb.into_str()
+    } else {
+        gl[0u64].camera_json(alpha)
+    }
     let .Some(authored) = gl[0u64].run.template else { return 0u32 }
     let script = gl[0u64].run.module.inner.script_source
     let tick = gl[0u64].run.state.tick
@@ -2974,6 +3063,180 @@ pub fn pe_game_camera(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
     let merged = web_merge_camera_look(base_json, grade_opt, optics_opt)
     gl[0u64].last_out = merged.clone()
     write_str_out(merged, mut out)
+}
+
+priv fn video_phase_name(p: world.CutsceneVideoPhase) -> str {
+    match p {
+        .Pending => "pending"
+        .Playing => "playing"
+        .Paused => "paused"
+        .Skipped => "skipped"
+        .Finished => "finished"
+    }
+}
+
+/// Serializes all currently active (non-EOF, started) `Arcade.cutscene_video` tracks on `WebGameSession`
+/// as a JSON array so `web/runtime.mjs` automatically opens/syncs/closes `VideoSurfaceManager` tracks!
+@export("pe_game_active_videos_json")
+pub fn pe_game_active_videos_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let json = {
+        let gv = gb.view_of()
+        let tick = gv[0u64].run.state.tick
+        match gv[0u64].run.state.play.cutscene_video {
+            .None => "[]"
+            .Some(cv) => {
+                let dir = cv.view()
+                if dir.tracks.is_empty() {
+                    "[]"
+                } else {
+                    let seats = gv[0u64].run.state.play.controls.active_seats()
+                    let total_seats = if seats.is_empty() { 1u32 } else { seats.len().to_u32() }
+                    let jw = std.json.Writer.new()
+                    jw.begin_array()
+                    let keys = dir.tracks.keys_view()
+                    let vals = dir.tracks.vals_view()
+                    for i in 0u64..keys.len() {
+                        let st = vals[i]
+                        if st.is_done(tick) || tick < st.start_tick { continue }
+                        let tr = st.track.view()
+                        let smp = st.sample(tick, total_seats)
+                        jw.begin_object()
+                        jw.field_str("trackId", keys[i])
+                        jw.field_str("assetPath", tr.asset_path)
+                        match tr.target {
+                            .Fullscreen { letterbox } => {
+                                jw.field_str("targetMode", "fullscreen")
+                                jw.field_u64("targetKind", 0u64)
+                                jw.field_bool("letterbox", letterbox)
+                                jw.field_str("widgetId", "")
+                                jw.field_str("entityId", "")
+                                jw.field_u64("materialSlot", 0u64)
+                            }
+                            .UiPanel { widget_id } => {
+                                jw.field_str("targetMode", "ui_panel")
+                                jw.field_u64("targetKind", 1u64)
+                                jw.field_bool("letterbox", false)
+                                jw.field_str("widgetId", widget_id)
+                                jw.field_str("entityId", "")
+                                jw.field_u64("materialSlot", 0u64)
+                            }
+                            .WorldSurface { entity_id, material_slot } => {
+                                jw.field_str("targetMode", "world_surface")
+                                jw.field_u64("targetKind", 2u64)
+                                jw.field_bool("letterbox", false)
+                                jw.field_str("widgetId", "")
+                                jw.field_str("entityId", entity_id)
+                                jw.field_u64("materialSlot", material_slot.to_u64())
+                            }
+                        }
+                        jw.field_u64("width", tr.width.to_u64())
+                        jw.field_u64("height", tr.height.to_u64())
+                        jw.field_u64("startTick", st.start_tick.to_u64())
+                        jw.field_u64("durationTicks", st.duration_ticks.to_u64())
+                        jw.field_u64("tickRateHz", st.tick_rate_hz.to_u64())
+                        jw.field_bool("looping", st.looping)
+                        jw.field_bool("paused", st.paused)
+                        jw.field_bool("skipped", st.skipped_at_tick is .Some(_))
+                        jw.field_bool("eof", smp.eof)
+                        jw.field_str("phase", video_phase_name(smp.phase))
+                        jw.field_u64("ptsNs", smp.pts_ns)
+                        jw.field_u64("frameIndex", smp.frame_index)
+                        jw.field_bool("holdInput", tr.hold_input)
+                        jw.field_f64("audioGain", tr.audio_gain.to_f64())
+                        jw.field_bool("hdrPq", tr.hdr_pq)
+                        jw.end_object()
+                    }
+                    jw.end_array()
+                    jw.finish()
+                }
+            }
+        }
+    }
+    let gl = gb.view_of_mut()
+    gl[0u64].last_out = json.clone()
+    gl[0u64].last_out_is_save = false
+    write_str_out(json, mut out)
+}
+
+priv fn write_json_f32_3(mut jw: std.json.Writer, v: [f32; 3]) {
+    jw.begin_array()
+    jw.f64(v[0u64].to_f64())
+    jw.f64(v[1u64].to_f64())
+    jw.f64(v[2u64].to_f64())
+    jw.end_array()
+}
+
+/// Serializes the current live `pe_audio.RayAcousticsProbeState` from `WebGameSession` as compact
+/// JSON for cross-worker delivery to `Speaker` (`pe_speaker_apply_acoustics_json`).
+/// Returns `0` immediately (0 allocs) when `RayAcoustics` is inactive; caches overflow in
+/// `pe_game_read_out` when the returned length exceeds `out.len()`.
+@export("pe_game_acoustics_snapshot_json")
+pub fn pe_game_acoustics_snapshot_json(game_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let json = {
+        let gv = gb.view_of()
+        if gv[0u64].run.plugins.slots.is_empty() { return 0u32 }
+        let .Some(acow) = gv[0u64].run.plugins.slots[0u64].audio else { return 0u32 }
+        let av: view pe_audio.SimState = acow.view()
+        let .Some(ra_cow) = av.audio.ray_acoustics else { return 0u32 }
+        let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
+        let jw = std.json.Writer.new()
+        jw.begin_object()
+        jw.field_u64("lastProbeTick", rv.last_probe_tick.to_u64())
+        jw.field_u64("probeCount", rv.probe_count)
+        jw.field_u64("geomHash", rv.geom_hash)
+        jw.field_u64("activeTriangles", rv.active_triangles)
+        jw.key("sourceAt")
+        write_json_f32_3(mut jw, rv.source_at)
+        jw.key("listenerAt")
+        write_json_f32_3(mut jw, rv.listener_at)
+        jw.field_bool("directVisible", rv.direct_visible)
+        jw.field_f64("directDistance", rv.direct_distance.to_f64())
+        jw.field_f64("directDelayS", rv.direct_delay_s.to_f64())
+        jw.key("directDir")
+        write_json_f32_3(mut jw, rv.direct_dir)
+        jw.key("directGain")
+        write_json_f32_3(mut jw, rv.direct_gain)
+        jw.key("rt60")
+        jw.begin_object()
+        jw.field_f64("low", rv.rt60.low.to_f64())
+        jw.field_f64("mid", rv.rt60.mid.to_f64())
+        jw.field_f64("high", rv.rt60.high.to_f64())
+        jw.field_f64("earlyToLateRatio", rv.rt60.early_to_late_ratio.to_f64())
+        jw.field_f64("wetGain", rv.rt60.wet_gain.to_f64())
+        jw.field_f64("meanFreePath", rv.rt60.mean_free_path.to_f64())
+        jw.field_f64("escapeFraction", rv.rt60.escape_fraction.to_f64())
+        jw.end_object()
+        jw.field_u64("raysTraced", rv.rays_traced.to_u64())
+        jw.field_u64("totalBounces", rv.total_bounces)
+        jw.key("earlyTaps")
+        jw.begin_array()
+        let tap_n = rv.early_taps.len()
+        for ti in 0u64..tap_n {
+            let tap = rv.early_taps[ti]
+            jw.begin_object()
+            jw.field_f64("delayS", tap.delay_s.to_f64())
+            jw.field_f64("distance", tap.distance.to_f64())
+            jw.key("dir")
+            write_json_f32_3(mut jw, tap.dir)
+            jw.field_f64("gainLow", tap.gain_low.to_f64())
+            jw.field_f64("gainMid", tap.gain_mid.to_f64())
+            jw.field_f64("gainHigh", tap.gain_high.to_f64())
+            jw.field_u64("order", tap.order.to_u64())
+            jw.field_u64("groupId", tap.group_id.to_u64())
+            jw.end_object()
+        }
+        jw.end_array()
+        jw.end_object()
+        jw.finish()
+    }
+    let gl = gb.view_of_mut()
+    gl[0u64].last_out = json.clone()
+    gl[0u64].last_out_is_save = false
+    write_str_out(json, mut out)
 }
 
 @export("pe_game_views")
@@ -4022,6 +4285,34 @@ pub fn pe_input_rules_read_out(handle: u64, mut out: [u8]) -> u32 {
     write_str_out(r.last_out, mut out)
 }
 
+/// Binds authored `game.json` `"inputContexts"` onto a live `WebInputRules` session (`1` = ok, `0` = error).
+@export("pe_input_bind_enhanced_json")
+pub fn pe_input_bind_enhanced_json(handle: u64, contexts_json: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.bind_enhanced_json(std.text.from_utf8_lossy(contexts_json)) { 1u32 } else { 0u32 }
+}
+
+/// Steps a bound `WebInputRules` Enhanced Input runtime with one tick's control JSON and writes
+/// the evaluated action events JSON into `out` (also cached in `pe_input_rules_read_out`).
+/// Returns byte length (`>= 0`) on success, or `-1` on error.
+@export("pe_input_step_enhanced_json")
+pub fn pe_input_step_enhanced_json(handle: u64, input_json: [u8], tick: u32, mut out: [u8]) -> i64 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return -1i64 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    match r.step_enhanced_json(std.text.from_utf8_lossy(input_json), tick) {
+        .Ok(stepped) => {
+            let summary = if stepped { r.enhanced_state_json() } else { "{\"bound\":false,\"tick\":0,\"seats\":[]}" }
+            r.last_out = summary.clone()
+            write_str_out(summary, mut out).to_i64()
+        }
+        .Err(why) => {
+            r.last_err = move why
+            -1i64
+        }
+    }
+}
+
 @export("pe_arm_open")
 pub fn pe_arm_open() -> u64 {
     std.hot.box_new<WebCameraArm>(WebCameraArm.new())
@@ -4110,4 +4401,426 @@ pub fn pe_prepare_background(src: [u8], mut out: [u8]) -> i64 {
 @export("pe_encode_blocks")
 pub fn pe_encode_blocks(rgba: [u8], format: u32, width: u32, height: u32, mut out: [u8]) -> i64 {
     art.encode_blocks_into(rgba, format, width, height, mut out)
+}
+
+test "w12c6_web_exports_active_videos_gpu_video_and_enhanced_input" {
+    let world_json = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12c6-web-api",
+        "name": "W12C6 Web API",
+        "scene": "main",
+        "seed": 7,
+        "tickLimit": 600,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } },
+        "pluginConfigs": { "cinema": { "enabled": true } }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "components": {
+              "Transform": { "translation": [-6, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 1, 0], "fov": 50 },
+              "PluginData": {
+                "cinema.CameraRig": {
+                  "kind": "dolly",
+                  "name": "api_dolly",
+                  "durationSec": 2.0,
+                  "lookTarget": [0, 1, 0],
+                  "rail": {
+                    "mode": "catmullRom",
+                    "waypoints": [
+                      { "position": [-6, 3, 8], "bankDeg": 10.0 },
+                      { "position": [6, 3, 8], "bankDeg": 10.0 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "scripts": {
+        "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+      }
+    }"##
+    let wbytes: [u8] = world_json
+    let empty_b: [u8; 0] = []
+    let gh = pe_game_open(wbytes, empty_b)
+    assert gh != 0u64
+    defer { let _ = pe_game_close(gh) }
+
+    // 1. Live CinemaSimPlugin CameraRig feeds pe_game_camera after stepping!
+    let cam_buf0: [u8; 2048] = [0u8; 2048]
+    let n_cam0 = pe_game_camera(gh, 0.0f32, mut cam_buf0)
+    assert n_cam0 > 0u32
+    let cam_str0 = std.text.from_utf8_lossy(cam_buf0[0u64..n_cam0.to_u64()])
+    assert pe_game_advance(gh, 30u32) == 30i64
+    let cam_buf1: [u8; 2048] = [0u8; 2048]
+    let n_cam1 = pe_game_camera(gh, 0.0f32, mut cam_buf1)
+    assert n_cam1 > 0u32
+    let cam_str1 = std.text.from_utf8_lossy(cam_buf1[0u64..n_cam1.to_u64()])
+    assert cam_str1 != cam_str0
+
+    // 2. Arcade.cutscene_video -> pe_game_active_videos_json & EOF auto-pruning!
+    if std.hot.try_box_take<std.Box<WebGameSession>>(gh) is .Some(gb) {
+        let gl = gb.view_of_mut()
+        let cur_tick = gl[0u64].run.state.tick
+        gl[0u64].run.state.play.play_video(world.CutsceneVideoTrack {
+            track_id: "intro_web"
+            asset_path: "videos/intro.webm"
+            target: .Fullscreen { letterbox: true }
+            width: 1280u32
+            height: 720u32
+            fps_num: 30u32
+            fps_den: 1u32
+            duration_ticks: 3u32
+            looping: false
+            skippable: true
+            hold_input: false
+            audio_gain: 1.0f32
+            hdr_pq: false
+        }, cur_tick, "any")
+        gl[0u64].run.state.play.play_video(world.CutsceneVideoTrack {
+            track_id: "hud_panel"
+            asset_path: "videos/hud.webm"
+            target: .UiPanel { widget_id: "vid-box" }
+            width: 320u32
+            height: 180u32
+            fps_num: 30u32
+            fps_den: 1u32
+            duration_ticks: 60u32
+            looping: true
+            skippable: false
+            hold_input: false
+            audio_gain: 1.0f32
+            hdr_pq: false
+        }, cur_tick, "any")
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+    } else {
+        assert false
+        return
+    }
+    let vid_buf: [u8; 4096] = [0u8; 4096]
+    let vn = pe_game_active_videos_json(gh, mut vid_buf)
+    assert vn > 2u32
+    let vjson = std.text.from_utf8_lossy(vid_buf[0u64..vn.to_u64()])
+    assert vjson.contains("\"trackId\":\"intro_web\"") && vjson.contains("\"targetMode\":\"fullscreen\"")
+    assert vjson.contains("\"trackId\":\"hud_panel\"") && vjson.contains("\"widgetId\":\"vid-box\"")
+
+    // Advance 4 ticks past `intro_web` EOF (`durationTicks: 3`): only `hud_panel` remains active!
+    assert pe_game_advance(gh, 4u32) == 34i64
+    let vn2 = pe_game_active_videos_json(gh, mut vid_buf)
+    let vjson2 = std.text.from_utf8_lossy(vid_buf[0u64..vn2.to_u64()])
+    assert !vjson2.contains("\"trackId\":\"intro_web\"") && vjson2.contains("\"trackId\":\"hud_panel\"")
+
+    // 3. pe_gpu_video_register / pe_gpu_video_note_frame / pe_gpu_video_unregister!
+    let hdr: [u32; 16] = [0u32; 16]
+    let opts_b: [u8] = "{}"
+    let rh = pe_gpu_open_scene(
+        gh, empty_b, empty_b, empty_b, empty_b,
+        320u32, 180u32, 320u32, 180u32, 0u32, 0u32, 0u64, 0u32, opts_b, mut hdr,
+    )
+    assert rh != 0u64
+    defer { let _ = pe_gpu_close(rh) }
+    let tid_b: [u8] = "hud_panel"
+    let wid_b: [u8] = "vid-box"
+    let tex_id = pe_gpu_video_register(rh, tid_b, 320u32, 180u32, 1u32, wid_b, 0u32, 0u32)
+    assert tex_id > 0u32
+    assert pe_gpu_video_note_frame(rh, tid_b, 16_666_667u64) == 1u32
+    assert pe_gpu_video_unregister(rh, tid_b) == 1u32
+    assert pe_gpu_video_unregister(rh, tid_b) == 0u32
+
+    // 4. pe_input_bind_enhanced_json & pe_input_step_enhanced_json!
+    let ih = pe_input_rules_open()
+    assert ih != 0u64
+    defer { let _ = pe_input_rules_close(ih) }
+    let enh_ctx: [u8] = "[{\"id\":\"gameplay\",\"priority\":0,\"autoEnable\":true,\"actions\":[{\"name\":\"jump\",\"valueKind\":\"digital\",\"triggers\":[\"pressed\"]}],\"mappings\":[{\"action\":\"jump\",\"source\":\"jump\"}]}]"
+    assert pe_input_bind_enhanced_json(ih, enh_ctx) == 1u32
+    let in_press: [u8] = "{\"jump\":1}"
+    let out_e1: [u8; 1024] = [0u8; 1024]
+    let e1_len = pe_input_step_enhanced_json(ih, in_press, 1u32, mut out_e1)
+    assert e1_len > 0i64
+    let e1_str = std.text.from_utf8_lossy(out_e1[0u64..e1_len.to_u64()])
+    assert e1_str.contains("\"bound\":true") && e1_str.contains("\"jump\"") && e1_str.contains("\"triggered\"")
+    let out_e2: [u8; 1024] = [0u8; 1024]
+    let e2_len = pe_input_step_enhanced_json(ih, in_press, 2u32, mut out_e2)
+    assert e2_len > 0i64
+    let e2_str = std.text.from_utf8_lossy(out_e2[0u64..e2_len.to_u64()])
+    assert !e2_str.contains("\"triggered\"")
+}
+
+test "w12d4_standalone_input_contexts_bindings_json_array_and_object_map" {
+    // 1. Standalone array `inputContexts` with NO `play.controls` synthesizes physical bindings!
+    let world_arr = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12d4-ei-arr",
+        "name": "W12D4 EI Array",
+        "scene": "main",
+        "seed": 1,
+        "tickLimit": 120,
+        "rules": "game",
+        "environment": {},
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "inputContexts": [
+          {
+            "id": "standalone_play",
+            "priority": 0,
+            "autoEnable": true,
+            "actions": [
+              { "name": "Move", "valueKind": "axis2d" },
+              { "name": "Jump", "valueKind": "digital", "triggers": ["pressed"] },
+              { "name": "Fire", "valueKind": "digital", "triggers": ["pressed"] }
+            ],
+            "mappings": [
+              { "action": "Move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+              { "action": "Jump", "source": "Space" },
+              { "action": "Fire", "source": "Mouse0" }
+            ]
+          }
+        ]
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          { "id": "cam", "name": "Cam", "components": { "Transform": { "translation": [0, 2, 5] }, "Camera": { "target": [0, 0, 0], "fov": 50 } } }
+        ]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let wbytes: [u8] = world_arr
+    let empty_b: [u8; 0] = []
+    let gh = pe_game_open(wbytes, empty_b)
+    assert gh != 0u64
+    defer { let _ = pe_game_close(gh) }
+
+    let null_b: [u8] = "null"
+    let empty_obj: [u8] = "{}"
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = pe_game_bindings(gh, null_b, empty_obj, mut out)
+    assert n > 0i64
+    let bjson = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    assert bjson.contains("\"KeyW\"")
+    assert bjson.contains("\"Space\"")
+    assert bjson.contains("\"Mouse0\"")
+
+    // 2. Standalone object-map `inputContexts` with NO `play.controls` ALSO synthesizes physical bindings!
+    let world_map = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12d4-ei-map",
+        "name": "W12D4 EI Map",
+        "scene": "main",
+        "seed": 1,
+        "tickLimit": 120,
+        "rules": "game",
+        "environment": {},
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "inputContexts": {
+          "combat": {
+            "priority": 1,
+            "autoEnable": true,
+            "actions": [
+              { "name": "Dash", "valueKind": "digital", "triggers": ["pressed"] }
+            ],
+            "mappings": [
+              { "action": "Dash", "source": "KeyQ" }
+            ]
+          }
+        }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          { "id": "cam", "name": "Cam", "components": { "Transform": { "translation": [0, 2, 5] }, "Camera": { "target": [0, 0, 0], "fov": 50 } } }
+        ]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let wmap_b: [u8] = world_map
+    let gh2 = pe_game_open(wmap_b, empty_b)
+    assert gh2 != 0u64
+    defer { let _ = pe_game_close(gh2) }
+
+    let out2: [u8; 4096] = [0u8; 4096]
+    let n2 = pe_game_bindings(gh2, null_b, empty_obj, mut out2)
+    assert n2 > 0i64
+    let bjson2 = std.text.from_utf8_lossy(out2[0u64..n2.to_u64()])
+    assert bjson2.contains("\"KeyQ\"")
+
+    // Also verify `pe_input_bind_enhanced_json` accepts object-map `inputContexts`!
+    let ih = pe_input_rules_open()
+    assert ih != 0u64
+    defer { let _ = pe_input_rules_close(ih) }
+    let map_ctx: [u8] = r##"{"combat":{"priority":1,"autoEnable":true,"actions":[{"name":"Dash","valueKind":"digital","triggers":["pressed"]}],"mappings":[{"action":"Dash","source":"KeyQ"}]}}"##
+    assert pe_input_bind_enhanced_json(ih, map_ctx) == 1u32
+    let in_q: [u8] = "{\"KeyQ\":1}"
+    let out_e: [u8; 1024] = [0u8; 1024]
+    let en = pe_input_step_enhanced_json(ih, in_q, 1u32, mut out_e)
+    assert en > 0i64
+    let estr = std.text.from_utf8_lossy(out_e[0u64..en.to_u64()])
+    assert estr.contains("\"Dash\"") && estr.contains("\"triggered\":true")
+}
+
+test "w12d4_cross_worker_ray_acoustics_snapshot_json_round_trip" {
+    let world_json = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12d4-acoustics-rt",
+        "name": "W12D4 Acoustics RT",
+        "scene": "main",
+        "seed": 3,
+        "tickLimit": 120,
+        "rules": "game",
+        "environment": {},
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "pluginConfigs": { "audio": { "enabled": true } }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          { "id": "cam", "name": "Cam", "components": { "Transform": { "translation": [0, 1.7, 0] }, "Camera": { "target": [0, 1.7, -5], "fov": 60 } } }
+        ]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let wbytes: [u8] = world_json
+    let empty_b: [u8; 0] = []
+    let gh = pe_game_open(wbytes, empty_b)
+    assert gh != 0u64
+    defer { let _ = pe_game_close(gh) }
+
+    // 1. Inactive RayAcoustics returns 0 immediately (0 overhead).
+    let buf: [u8; 4096] = [0u8; 4096]
+    assert pe_game_acoustics_snapshot_json(gh, mut buf) == 0u32
+
+    // 2. Populate live `pe_audio.RayAcousticsProbeState` on `WebGameSession` (simulating a ray probe).
+    if std.hot.try_box_take<std.Box<WebGameSession>>(gh) is .Some(gb) {
+        let gl = gb.view_of_mut()
+        if !gl[0u64].run.plugins.slots.is_empty() {
+            if std.mem.take(mut gl[0u64].run.plugins.slots[0u64].audio) is .Some(acow) {
+                let aown = acow.edit()
+                let probe = pe_audio.RayAcousticsProbeState.from_result(
+                    12u32,
+                    4u64,
+                    0x55aa1234u64,
+                    64u64,
+                    "alarm",
+                    [3.0f32, 1.5f32, -4.0f32],
+                    [0.0f32, 1.7f32, 0.0f32],
+                    pe_audio.RayAcousticsResult {
+                        direct_visible: true
+                        direct_distance: 5.0f32
+                        direct_delay_s: 0.0145f32
+                        direct_dir: [0.6f32, 0.0f32, -0.8f32]
+                        direct_gain: [0.85f32, 0.80f32, 0.72f32]
+                        early_taps: [
+                            pe_audio.EarlyReflectionTap {
+                                delay_s: 0.022f32
+                                distance: 7.5f32
+                                dir: [-0.8f32, 0.2f32, -0.56f32]
+                                gain_low: 0.42f32
+                                gain_mid: 0.36f32
+                                gain_high: 0.28f32
+                                order: 1u32
+                                group_id: 2u32
+                            },
+                            pe_audio.EarlyReflectionTap {
+                                delay_s: 0.039f32
+                                distance: 13.4f32
+                                dir: [0.4f32, 0.7f32, -0.59f32]
+                                gain_low: 0.30f32
+                                gain_mid: 0.24f32
+                                gain_high: 0.16f32
+                                order: 2u32
+                                group_id: 3u32
+                            },
+                        ]
+                        rt60: pe_audio.Rt60Estimate {
+                            low: 1.45f32
+                            mid: 1.15f32
+                            high: 0.78f32
+                            early_to_late_ratio: 0.62f32
+                            wet_gain: 0.38f32
+                            mean_free_path: 6.2f32
+                            escape_fraction: 0.08f32
+                        }
+                        edc_bin_s: 0.01f32
+                        edc_low: Vec.new<f32>()
+                        edc_mid: Vec.new<f32>()
+                        edc_high: Vec.new<f32>()
+                        rays_traced: 256u32
+                        total_bounces: 1024u64
+                    },
+                )
+                aown[0u64].audio.ray_acoustics = .Some(std.Cow.new(move probe))
+                gl[0u64].run.plugins.slots[0u64].audio = .Some(move acow)
+            }
+        }
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+    } else {
+        assert false
+        return
+    }
+
+    // 3. Overflow path: tiny buffer returns required byte count and caches full JSON in `pe_game_read_out`!
+    let tiny: [u8; 8] = [0u8; 8]
+    let need = pe_game_acoustics_snapshot_json(gh, mut tiny)
+    assert need > 64u32 && need.to_u64() <= buf.len()
+    let got = pe_game_read_out(gh, mut buf)
+    assert got == need
+    let snap_bytes = buf[0u64..got.to_u64()]
+    let snap_str = std.text.from_utf8_lossy(snap_bytes)
+    assert snap_str.contains("\"earlyTaps\"") && snap_str.contains("\"rt60\"") && snap_str.contains("\"raysTraced\":256")
+
+    // 4. Separate `Speaker` applies snapshot JSON cleanly & renders audible Ambisonics + Early Reflections PCM!
+    let spk_cfg: [u8] = r##"{"rate":48000,"base":{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":440,"seconds":0.25,"gain":0.7,"bus":"effects"}}},"prefs":{"sound":true,"volume":0.9}}"##
+    let err: [u8; 256] = [0u8; 256]
+    let out: [u8; 512] = [0u8; 512]
+    let sh = pe_speaker_open(spk_cfg, mut err)
+    assert sh != 0u64
+    defer { let _ = pe_speaker_close(sh) }
+    assert pe_speaker_call(sh, 1u32, [], mut out) >= 0i64
+
+    // Rejects invalid / empty JSON gracefully.
+    let bad_json: [u8] = "{not-json"
+    assert pe_speaker_apply_acoustics_json(sh, bad_json) == 0u32
+    assert pe_speaker_apply_acoustics_json(sh, empty_b) == 0u32
+
+    // Applies the serialized snapshot from `pe_game_acoustics_snapshot_json`!
+    assert pe_speaker_apply_acoustics_json(sh, snap_bytes) == 1u32
+
+    // Verify `Speaker.player.mixer.has_ray_acoustics()` is now true AND audio renders cleanly!
+    if std.hot.try_box_take<std.Box<Speaker>>(sh) is .Some(sb) {
+        assert sb.view_of()[0u64].player.mixer.has_ray_acoustics()
+        std.hot.box_put<std.Box<Speaker>>(sh, move sb)
+    } else {
+        assert false
+        return
+    }
+
+    let scene_cmd: [u8] = "{\"op\":\"scene\",\"phase\":\"playing\",\"tick\":0}"
+    assert pe_speaker_call(sh, 2u32, scene_cmd, mut out) >= 0i64
+    let play_cmd: [u8] = "{\"op\":\"play\",\"cue\":\"ping\",\"event\":{\"bus\":\"effects\"}}"
+    assert pe_speaker_call(sh, 2u32, play_cmd, mut out) >= 0i64
+    let pcm = Vec.filled<f32>(2048u64, 0.0f32)
+    let rendered = pe_speaker_render(sh, 1024u32, mut pcm.items.slice_mut(0u64, 2048u64))
+    assert rendered == 2048i64
+    let energy: f64 = 0.0
+    for i in 0u64..2048u64 {
+        assert std.f32.is_finite(pcm[i])
+        energy += (pcm[i] * pcm[i]).to_f64()
+    }
+    assert energy > 0.01
 }

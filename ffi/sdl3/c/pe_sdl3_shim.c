@@ -44,6 +44,7 @@
 #define PE_SDL_MAX_WINDOWS 8u
 #define PE_SDL_MAX_PADS    16u
 #define PE_SDL_MAX_AUDIO   4u
+#define PE_SDL_MAX_MICS    4u
 
 typedef struct {
     SDL_Window   *win;
@@ -71,6 +72,26 @@ typedef struct {
     bool             in_use;
 } PeAudioSlot;
 
+/* Lock-free SPSC 48 kHz mono f32 microphone capture ring (`SDL_AUDIO_DEVICE_DEFAULT_RECORDING`). */
+typedef struct {
+    float           *buf;
+    uint32_t         cap_samples; /* power of two */
+    uint32_t         mask;
+    uint32_t         sample_rate;
+    _Atomic uint64_t write_pos;
+    _Atomic uint64_t read_pos;
+    _Atomic uint64_t dropped_samples;
+    SDL_AudioStream *stream;
+    bool             in_use;
+} PeMicSlot;
+
+uint64_t pe_sdl3_mic_open(uint32_t sample_rate, uint32_t ring_samples);
+uint64_t pe_sdl3_mic_read_samples(uint64_t handle, float *out_samples, size_t out_cap);
+void     pe_sdl3_mic_close(uint64_t handle);
+uint64_t pe_sdl_mic_open(uint32_t sample_rate, uint32_t ring_samples);
+uint64_t pe_sdl_mic_read_samples(uint64_t handle, float *out_samples, size_t out_cap);
+void     pe_sdl_mic_close(uint64_t handle);
+
 static _Atomic uint32_t g_sdl_initialized = 0u;
 static _Atomic uint32_t g_system_ending   = 0u;
 #if defined(_WIN32)
@@ -84,6 +105,7 @@ bool pe_sdl_win_fetch(void (*fetch)(void *), void *arg);
 static PeWinSlot        g_wins[PE_SDL_MAX_WINDOWS];
 static PePadSlot        g_pads[PE_SDL_MAX_PADS];
 static PeAudioSlot      g_audio[PE_SDL_MAX_AUDIO];
+static PeMicSlot        g_mics[PE_SDL_MAX_MICS];
 
 /* What is left of a text that did not fit into its event. The next events carry it. */
 static struct {
@@ -228,6 +250,9 @@ int32_t pe_sdl_init(uint32_t flags) {
 }
 
 void pe_sdl_quit(void) {
+    for (uint32_t i = 0u; i < PE_SDL_MAX_MICS; i++) {
+        if (g_mics[i].in_use) pe_sdl3_mic_close((uint64_t)i + 1u);
+    }
     for (uint32_t i = 0u; i < PE_SDL_MAX_AUDIO; i++) {
         if (g_audio[i].in_use) pe_sdl_audio_close((uint64_t)i + 1u);
     }
@@ -1413,6 +1438,141 @@ void pe_sdl_audio_close(uint64_t handle) {
     if (s->news) SDL_DestroySemaphore(s->news);
     free(s->ring.buf);
     memset(s, 0, sizeof(*s));
+}
+
+/* ---- Lock-Free SPSC 48 kHz Mono f32 Microphone Capture ---- */
+
+static PeMicSlot *mic_slot(uint64_t handle) {
+    if (handle == 0u || handle > PE_SDL_MAX_MICS) return NULL;
+    PeMicSlot *s = &g_mics[handle - 1u];
+    return s->in_use ? s : NULL;
+}
+
+static size_t pe_mic_ring_push(PeMicSlot *s, const float *samples, size_t count) {
+    if (!s || !s->buf || !samples || count == 0u) return 0u;
+    uint64_t w = atomic_load_explicit(&s->write_pos, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&s->read_pos, memory_order_acquire);
+    uint64_t used = w >= r ? (w - r) : 0u;
+    uint64_t space = used < (uint64_t)s->cap_samples ? ((uint64_t)s->cap_samples - used) : 0u;
+    size_t put = (size_t)((uint64_t)count < space ? (uint64_t)count : space);
+    if (put < count) {
+        atomic_fetch_add_explicit(&s->dropped_samples, (uint64_t)(count - put), memory_order_relaxed);
+    }
+    for (size_t i = 0u; i < put; i++) {
+        s->buf[(size_t)((w + i) & s->mask)] = samples[i];
+    }
+    if (put > 0u) {
+        atomic_store_explicit(&s->write_pos, w + (uint64_t)put, memory_order_release);
+    }
+    return put;
+}
+
+/* Runs on SDL3's recording audio thread: strictly lock-free and allocation-free. */
+static void SDLCALL pe_mic_rt_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
+    (void)total_amount;
+    PeMicSlot *s = (PeMicSlot *)userdata;
+    if (!s || !stream || additional_amount <= 0) return;
+    float scratch[512];
+    int remaining = additional_amount;
+    while (remaining >= (int)sizeof(float)) {
+        int want = remaining < (int)sizeof(scratch) ? remaining : (int)sizeof(scratch);
+        want -= want % (int)sizeof(float);
+        if (want <= 0) break;
+        int got = SDL_GetAudioStreamData(stream, scratch, want);
+        if (got <= 0) break;
+        size_t n = (size_t)got / sizeof(float);
+        if (n > 0u) {
+            (void)pe_mic_ring_push(s, scratch, n);
+        }
+        remaining -= got;
+    }
+}
+
+uint64_t pe_sdl3_mic_open(uint32_t sample_rate, uint32_t ring_samples) {
+    uint32_t rate = sample_rate == 0u ? 48000u : sample_rate;
+    if (rate < 8000u || rate > 192000u) return 0u;
+    if (!audio_started()) return 0u;
+
+    /* Probe recording devices first so headless CI without a mic exits cleanly without errors. */
+    int rec_count = 0;
+    SDL_AudioDeviceID *devs = SDL_GetAudioRecordingDevices(&rec_count);
+    if (devs) SDL_free(devs);
+    if (rec_count <= 0) return 0u;
+
+    uint32_t idx = PE_SDL_MAX_MICS;
+    for (uint32_t i = 0u; i < PE_SDL_MAX_MICS; i++) {
+        if (!g_mics[i].in_use) { idx = i; break; }
+    }
+    if (idx == PE_SDL_MAX_MICS) return 0u;
+
+    uint32_t want_cap = ring_samples == 0u ? 16384u : ring_samples;
+    if (want_cap > 262144u) want_cap = 262144u;
+    uint32_t cap = next_pow2_u32(want_cap);
+    float *buf = (float *)calloc((size_t)cap, sizeof(float));
+    if (!buf) return 0u;
+
+    PeMicSlot *s = &g_mics[idx];
+    memset(s, 0, sizeof(*s));
+    s->buf         = buf;
+    s->cap_samples = cap;
+    s->mask        = cap - 1u;
+    s->sample_rate = rate;
+    atomic_init(&s->write_pos, 0u);
+    atomic_init(&s->read_pos, 0u);
+    atomic_init(&s->dropped_samples, 0u);
+    s->in_use      = true;
+
+    SDL_AudioSpec spec = {
+        .format   = SDL_AUDIO_F32,
+        .channels = 1,
+        .freq     = (int)rate,
+    };
+    s->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, pe_mic_rt_cb, s);
+    if (!s->stream || !SDL_ResumeAudioStreamDevice(s->stream)) {
+        pe_sdl3_mic_close((uint64_t)idx + 1u);
+        return 0u;
+    }
+    return (uint64_t)idx + 1u;
+}
+
+uint64_t pe_sdl3_mic_read_samples(uint64_t handle, float *out_samples, size_t out_cap) {
+    PeMicSlot *s = mic_slot(handle);
+    if (!s || !s->buf || !out_samples || out_cap == 0u) return 0u;
+    uint64_t r = atomic_load_explicit(&s->read_pos, memory_order_relaxed);
+    uint64_t w = atomic_load_explicit(&s->write_pos, memory_order_acquire);
+    uint64_t avail = w >= r ? (w - r) : 0u;
+    size_t take = (size_t)((uint64_t)out_cap < avail ? (uint64_t)out_cap : avail);
+    for (size_t i = 0u; i < take; i++) {
+        out_samples[i] = s->buf[(size_t)((r + i) & s->mask)];
+    }
+    if (take > 0u) {
+        atomic_store_explicit(&s->read_pos, r + (uint64_t)take, memory_order_release);
+    }
+    return (uint64_t)take;
+}
+
+void pe_sdl3_mic_close(uint64_t handle) {
+    PeMicSlot *s = mic_slot(handle);
+    if (!s) return;
+    if (s->stream) {
+        /* Returns only after the SDL recording callback has exited. */
+        SDL_DestroyAudioStream(s->stream);
+        s->stream = NULL;
+    }
+    free(s->buf);
+    memset(s, 0, sizeof(*s));
+}
+
+uint64_t pe_sdl_mic_open(uint32_t sample_rate, uint32_t ring_samples) {
+    return pe_sdl3_mic_open(sample_rate, ring_samples);
+}
+
+uint64_t pe_sdl_mic_read_samples(uint64_t handle, float *out_samples, size_t out_cap) {
+    return pe_sdl3_mic_read_samples(handle, out_samples, out_cap);
+}
+
+void pe_sdl_mic_close(uint64_t handle) {
+    pe_sdl3_mic_close(handle);
 }
 
 #if !defined(_WIN32)

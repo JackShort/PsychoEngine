@@ -8,6 +8,8 @@ namespace {
 constexpr U kTreeAllowUpdate = 1u;
 constexpr U kBlasMagic = 0x53414c42u; // 'BLAS'
 constexpr U kTlasMagic = 0x53414c54u; // 'TLAS'
+constexpr U kTlasBvhMagic = 0x54425648u; // 'TBVH' (embedded GPU-traversable TLAS+BLAS BVH2 payload)
+constexpr Q kTlasPayloadCapBytes = 16u * 1024u * 1024u;
 
 // High flag bits embedded in bvh[1] and tlas[1] (preserving low bits 0..15 for TREE_* flags).
 constexpr U kFlagHwrtActive = 1u << 16;
@@ -1110,7 +1112,90 @@ int executeTlasBuildOrRefit(Job &j, U tlasId, U used, bool refit) {
         packed[base + 15u] = (*bp)->buildCount + (*bp)->refitCount;
     }
 
-    const Q uploadBytes = Q(packed.size()) * 4u;
+    // Append embedded GPU-traversable TLAS+BLAS BVH2 payload (`kTlasBvhMagic`) right after the
+    // `16 + used*16` table so live compute shaders binding `RES_TLAS` (MegaLights, ReSTIR GI/PT,
+    // RtTranslucency) traverse the live HWRT TLAS + refit skinned BLAS geometry directly on GPU!
+    const Q capWords = tlas.tlasBuffer.GetSize() / 4u;
+    const Q payloadOff = packed.size();
+    const Q instAccelOff = payloadOff + 16u;
+    const Q blasDataStart = instAccelOff + Q(used) * 16u;
+    if (!j.recording && blasDataStart <= capWords) {
+        packed.resize(size_t(blasDataStart), 0u);
+        std::vector<U> blasNodeOff(uniqueBlas.size(), 0u);
+        std::vector<U> blasNodeCnt(uniqueBlas.size(), 0u);
+        std::vector<U> blasTriOff(uniqueBlas.size(), 0u);
+        std::vector<U> blasTriCnt(uniqueBlas.size(), 0u);
+
+        for (size_t uIdx = 0; uIdx < uniqueBlas.size(); ++uIdx) {
+            const auto &b = *uniqueBlas[uIdx];
+            if (b.bvhNodes.empty() || b.triangles.empty())
+                continue;
+            const Q needWords = Q(b.bvhNodes.size()) * 8u + Q(b.triangles.size()) * 12u;
+            if (Q(packed.size()) + needWords > capWords)
+                continue;
+            const U nOff = U(packed.size());
+            const U tOff = nOff + U(b.bvhNodes.size()) * 8u;
+            blasNodeOff[uIdx] = nOff;
+            blasNodeCnt[uIdx] = U(b.bvhNodes.size());
+            blasTriOff[uIdx] = tOff;
+            blasTriCnt[uIdx] = U(b.triangles.size());
+
+            packed.resize(size_t(Q(packed.size()) + needWords), 0u);
+            size_t cur = nOff;
+            for (const auto &n : b.bvhNodes) {
+                packed[cur + 0u] = f32Bits(n.minX);
+                packed[cur + 1u] = f32Bits(n.minY);
+                packed[cur + 2u] = f32Bits(n.minZ);
+                packed[cur + 3u] = n.leftFirst;
+                packed[cur + 4u] = f32Bits(n.maxX);
+                packed[cur + 5u] = f32Bits(n.maxY);
+                packed[cur + 6u] = f32Bits(n.maxZ);
+                packed[cur + 7u] = n.triCount;
+                cur += 8u;
+            }
+            for (const auto &t : b.triangles) {
+                packed[cur + 0u] = f32Bits(t.v0[0]);
+                packed[cur + 1u] = f32Bits(t.v0[1]);
+                packed[cur + 2u] = f32Bits(t.v0[2]);
+                packed[cur + 3u] = t.partIndex;
+                packed[cur + 4u] = f32Bits(t.v1[0] - t.v0[0]);
+                packed[cur + 5u] = f32Bits(t.v1[1] - t.v0[1]);
+                packed[cur + 6u] = f32Bits(t.v1[2] - t.v0[2]);
+                packed[cur + 7u] = t.primitiveIndex;
+                packed[cur + 8u] = f32Bits(t.v2[0] - t.v0[0]);
+                packed[cur + 9u] = f32Bits(t.v2[1] - t.v0[1]);
+                packed[cur + 10u] = f32Bits(t.v2[2] - t.v0[2]);
+                packed[cur + 11u] = t.opaque;
+                cur += 12u;
+            }
+        }
+
+        // Write payload header and per-instance inverse transforms + BLAS BVH2 table offsets.
+        packed[size_t(payloadOff + 0u)] = kTlasBvhMagic;
+        packed[size_t(payloadOff + 1u)] = used;
+        packed[size_t(payloadOff + 2u)] = U(instAccelOff);
+        packed[size_t(payloadOff + 3u)] = U(packed.size());
+        packed[size_t(payloadOff + 4u)] = tlas.hwrtActive ? 1u : 0u;
+        packed[size_t(payloadOff + 5u)] = tlas.hwrtBackend;
+        packed[size_t(payloadOff + 6u)] = tlas.totalTriangles;
+        packed[size_t(payloadOff + 7u)] = U(uniqueBlas.size());
+
+        for (U i = 0; i < used; ++i) {
+            const auto &slot = tlas.slots[i];
+            const size_t ibase = size_t(instAccelOff) + size_t(i) * 16u;
+            float invM[12]{};
+            const bool invOk = invertAffine3x4(slot.rows, invM);
+            for (size_t k = 0; k < 12u; ++k)
+                packed[ibase + k] = f32Bits(invM[k]);
+            const U uIdx = slotBlasIdx[i];
+            packed[ibase + 12u] = invOk ? blasNodeOff[uIdx] : 0u;
+            packed[ibase + 13u] = invOk ? blasNodeCnt[uIdx] : 0u;
+            packed[ibase + 14u] = invOk ? blasTriOff[uIdx] : 0u;
+            packed[ibase + 15u] = invOk ? blasTriCnt[uIdx] : 0u;
+        }
+    }
+
+    const Q uploadBytes = std::min<Q>(Q(packed.size()) * 4u, tlas.tlasBuffer.GetSize());
     BufferDescriptor stageD{};
     stageD.size = uploadBytes;
     stageD.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
@@ -1216,7 +1301,11 @@ DRIVER(create_tlas, U id, U flags, U maxInstances) {
     tlas->maxInstances = maxInstances;
     tlas->slots.resize(maxInstances);
 
-    const Q bufSize = 64u + Q(maxInstances) * 64u;
+    const Q baseSize = 64u + Q(maxInstances) * 64u;
+    const Q extraBytes = (maxInstances <= 4096u)
+                             ? std::min<Q>(std::max<Q>(Q(maxInstances) * 32768u, 256u * 1024u), kTlasPayloadCapBytes)
+                             : 0u;
+    const Q bufSize = baseSize + extraBytes;
     BufferDescriptor bd{};
     bd.label = "pe_rt_tlas_bvh";
     bd.size = bufSize;

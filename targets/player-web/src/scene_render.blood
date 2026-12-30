@@ -928,9 +928,79 @@ pub struct WebScenePainter {
     pub slice_buf: Vec<u8>
     /// Live W11-1 GPU video surface registry for fullscreen, UI panel, and in-world material video.
     pub video_registry: Option<pe_render.VideoSurfaceRegistry> = .None
+    /// Live W12D-2 cooked HLOD `.vmd1`/`.imp` asset count attached to `FarField` & in-memory blob cache.
+    pub hlod_assets_attached: u64 = 0u64
+    priv hlod_cached_blobs: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
     priv opts_cache: WebDrawOptsCache = WebDrawOptsCache {}
     priv last_live_view_default: bool = true
     priv scratch_enc: Option<pe_gpu_abi.CommandEncoder> = .None
+}
+
+/// Computes camera roll (radians) matching `packages/render/src/frame_block.blood::lens_axes`
+/// and `plugins/cinema/src/optics.blood::camera_basis` from a camera world quaternion `[x, y, z, w]`.
+priv fn web_camera_roll_from_quat(eye: [f32; 3], target: [f32; 3], rot: [f64; 4]) -> f32 {
+    let dir = pe_math.Vec3.new(
+        target[0u64] - eye[0u64],
+        target[1u64] - eye[1u64],
+        target[2u64] - eye[2u64],
+    ).normalize_or_zero()
+    if dir.length_squared() <= 1.0e-8f32 { return 0.0f32 }
+    let world_up = if std.f32.abs(dir.y) > 0.99995f32 {
+        pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+    } else {
+        pe_math.Vec3.unit_y()
+    }
+    let side = dir.cross(world_up).normalize_or_zero()
+    if side.length_squared() <= 1.0e-8f32 { return 0.0f32 }
+    let up = side.cross(dir)
+    let q = pe_math.Quat.from_xyzw(
+        rot[0u64].to_f32(),
+        rot[1u64].to_f32(),
+        rot[2u64].to_f32(),
+        rot[3u64].to_f32(),
+    ).normalize()
+    let right_actual = q.mul_vec3(pe_math.Vec3.unit_x())
+    let roll = std.f32.atan2(right_actual.dot(up), right_actual.dot(side))
+    if std.f32.is_finite(roll) { roll } else { 0.0f32 }
+}
+
+/// Extracts the active live `CinemaSimPlugin` `CameraRig` (or active sequencer) camera pose
+/// `(eye, target, fov_deg, roll_rad)` directly from `plugins.slots[0u64].cinema`.
+pub fn web_cinema_rig_camera(plugins: view WebPluginSet) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(cin_cow) = plugins.slots[0u64].cinema else { return .None }
+    let sim = cin_cow.view()
+    if !sim.active { return .None }
+    let rigs = sim.rigs.view()
+    for i in 0u64..rigs.len() {
+        let rv = rigs[i].view()
+        if !rv.active { continue }
+        let eye: [f32; 3] = [
+            rv.last_eye[0u64].to_f32(),
+            rv.last_eye[1u64].to_f32(),
+            rv.last_eye[2u64].to_f32(),
+        ]
+        let target: [f32; 3] = [
+            rv.last_target[0u64].to_f32(),
+            rv.last_target[1u64].to_f32(),
+            rv.last_target[2u64].to_f32(),
+        ]
+        let raw_fov = if rv.last_fov_y_deg > 0.0 { rv.last_fov_y_deg.to_f32() } else { 50.0f32 }
+        let fov = pe_math.f32_clamp(raw_fov, 5.0f32, 155.0f32)
+        let roll = web_camera_roll_from_quat(eye, target, rv.last_rotation)
+        return .Some((eye, target, fov, roll))
+    }
+    let seq = sim.sim.view()
+    if seq.active && seq.last_pose.ok {
+        let lp = seq.last_pose
+        let eye: [f32; 3] = [lp.eye.x.to_f32(), lp.eye.y.to_f32(), lp.eye.z.to_f32()]
+        let target: [f32; 3] = [lp.target.x.to_f32(), lp.target.y.to_f32(), lp.target.z.to_f32()]
+        let raw_fov = if lp.fov > 0.0 { lp.fov.to_f32() } else { 50.0f32 }
+        let fov = pe_math.f32_clamp(raw_fov, 5.0f32, 155.0f32)
+        let roll = if std.f64.is_finite(lp.roll) { lp.roll.to_f32() } else { 0.0f32 }
+        return .Some((eye, target, fov, roll))
+    }
+    .None
 }
 
 // #if pe-animation
@@ -968,6 +1038,7 @@ priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.Stag
 
 /// Registers a GPU-resident video surface texture (`Fullscreen`, `UiPanel`, or `WorldSurface`)
 /// whose texture ID can be written by `web/video.mjs` (`copyExternalImageToTexture` / `importExternalTexture`).
+/// Preserves queued GPU create commands into the next `draw_frame` submission via `pending_setup`.
 pub fn WebScenePainter.register_video_surface(
     mut sp: WebScenePainter,
     track_id: str,
@@ -975,6 +1046,12 @@ pub fn WebScenePainter.register_video_surface(
     height: u32,
     target: world.CutsceneVideoTarget,
 ) -> Result<u32, str> {
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
+    let w = std.num.max<u32>(width, 1u32)
+    let h = std.num.max<u32>(height, 1u32)
     if sp.video_registry is .None {
         let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else { pe_gpu_abi.FMT_BGRA8UNORM }
         let reg = pe_render.VideoSurfaceRegistry.create(mut sp.keeper, dst_fmt) catch {
@@ -986,7 +1063,7 @@ pub fn WebScenePainter.register_video_surface(
         return .Err("web video surface registry unavailable")
     }
     let reg = move reg_in
-    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), width, height)
+    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), w, h)
     sp.video_registry = .Some(move reg)
     match tex_opt {
         .Some(tex_id) => .Ok(tex_id)
@@ -999,9 +1076,17 @@ pub fn WebScenePainter.unregister_video_surface(mut sp: WebScenePainter, track_i
     let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
         return false
     }
+    if !sp.pending_setup {
+        sp.begin_stream()
+        sp.pending_setup = true
+    }
     let reg = move reg_in
     let removed = reg.unregister_surface(mut sp.keeper, track_id)
-    sp.video_registry = .Some(move reg)
+    if reg.surfaces.is_empty() {
+        reg.give_back(mut sp.keeper)
+    } else {
+        sp.video_registry = .Some(move reg)
+    }
     removed
 }
 
@@ -1668,7 +1753,7 @@ pub fn WebScenePainter.open_boxed(
     }
     let effects = WebEffects {}
     let keepers = keeper_box.view_of_mut()
-    effects.precompile(mut keepers[0u64], running.view_of()[0u64].painter, game.run.plugins)?
+    effects.precompile(mut keepers[0u64], running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
     .Ok(finish_web_scene_painter_boxed(
         move keeper_box,
         move running,
@@ -1810,6 +1895,56 @@ priv fn WebScenePainter.ensure_ui_layer(mut sp: WebScenePainter, w: u32, h: u32)
     res
 }
 
+/// Resolves normalized `[x, y, w, h]` screen rects from `surf.tree` for active `UiPanel` video tracks.
+priv fn web_resolve_ui_video_rects(
+    reg: pe_render.VideoSurfaceRegistry,
+    surf: interface.Surface,
+    shown: [u32; 2],
+) -> Vec<(str, [f32; 4])> {
+    let out = Vec.new<(str, [f32; 4])>()
+    let panels = reg.ui_panel_tracks()
+    if panels.is_empty() || surf.tree.nodes.is_empty() { return out }
+    let vp_w = if surf.tree.viewport.size[0u64] > 0.0f32 {
+        surf.tree.viewport.size[0u64]
+    } else {
+        std.num.max<u32>(shown[0u64], 1u32).to_f32()
+    }
+    let vp_h = if surf.tree.viewport.size[1u64] > 0.0f32 {
+        surf.tree.viewport.size[1u64]
+    } else {
+        std.num.max<u32>(shown[1u64], 1u32).to_f32()
+    }
+    for i in 0u64..panels.len() {
+        let tid = panels[i].0
+        let wid = panels[i].1
+        let node_idx: Option<u64> = surf.tree.lookup.get_cloned(wid)
+        if node_idx is .None {
+            for ni in 0u64..surf.tree.nodes.len() {
+                let attr_match = match surf.tree.nodes[ni].attr("videoTrack") {
+                    .Some(vt) => vt == tid
+                    .None => false
+                }
+                if surf.tree.nodes[ni].id == wid || attr_match {
+                    node_idx = .Some(ni)
+                    break
+                }
+            }
+        }
+        let .Some(ni) = node_idx else { continue }
+        if ni >= surf.tree.nodes.len() { continue }
+        let node = surf.tree.nodes[ni]
+        if !node.visible { continue }
+        let nx = pe_math.f32_clamp(node.bounds.x / vp_w, 0.0f32, 1.0f32)
+        let ny = pe_math.f32_clamp(node.bounds.y / vp_h, 0.0f32, 1.0f32)
+        let nw = pe_math.f32_clamp(node.bounds.width / vp_w, 0.0f32, 1.0f32 - nx)
+        let nh = pe_math.f32_clamp(node.bounds.height / vp_h, 0.0f32, 1.0f32 - ny)
+        if nw > 0.0f32 && nh > 0.0f32 {
+            out.push((wid.clone(), [nx, ny, nw, nh]))
+        }
+    }
+    out
+}
+
 /// Both paths draw exactly the same per-eye batches. Only explicit layer
 /// capture requests a transparent result when no visible quads survive.
 priv fn WebScenePainter.encode_layer(
@@ -1821,12 +1956,28 @@ priv fn WebScenePainter.encode_layer(
     let .Some(surf) = ui.surface else { return .Err("interface surface unavailable") }
     let .Some(atlas) = ui.atlas.take() else { return .Err("interface atlas unavailable") }
     defer { ui.atlas = .Some(move atlas) }
-    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() { return .Ok(0u32) }
+    let video_rects = match sp.video_registry {
+        .Some(reg) => web_resolve_ui_video_rects(reg, surf, sp.shown)
+        .None => Vec.new<(str, [f32; 4])>()
+    }
+    if !capture && !headset && !surf.tree.has_spatial() && atlas.quads.is_empty() && video_rects.is_empty() { return .Ok(0u32) }
     sp.ensure_ui_layer(sp.shown[0u64], sp.shown[1u64])?
     let .Some(view) = sp.ui_layer_view else { return .Err("interface layer view unavailable") }
-    pe_render.encode_interface_views(
+    let n = pe_render.encode_interface_views(
         mut sp.keeper, mut enc, mut sp.ui_pipes, surf, mut atlas, view.id, sp.shown, views.view_of(), headset, capture,
-    )
+    )?
+    if !video_rects.is_empty() {
+        if std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
+            let reg = move reg_in
+            let ov = pe_render.UiOverlayView.screen_default(sp.shown[0u64], sp.shown[1u64], 0u32)
+            let vc_res = try pe_render.encode_ui_video_panels(
+                mut reg, mut sp.keeper, mut enc, view.id, ov, video_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
+            )
+            sp.video_registry = .Some(move reg)
+            if vc_res is .Ok(vc) { n += vc }
+        }
+    }
+    .Ok(n)
 }
 
 priv fn WebScenePainter.encode_ui_composite(mut sp: WebScenePainter, mut ui: WebUiSession, to_swapchain: bool) -> Result<(), str> {
@@ -2325,6 +2476,16 @@ fn WebScenePainter.prepare_picture(
     }
 
     let base_lens = interpolate_lens(game.run.state.play.previous_camera, game.run.state.play.camera, alpha)
+    let cinema_rig_active = false
+    if !has_custom_cam && !offline {
+        if web_cinema_rig_camera(game.run.plugins) is .Some((c_eye, c_target, c_fov, c_roll)) {
+            base_lens.eye = c_eye
+            base_lens.target = c_target
+            base_lens.fov = c_fov
+            base_lens.roll = c_roll
+            cinema_rig_active = true
+        }
+    }
     if has_custom_cam || offline {
         fov_ovr = .Some(fov_ovr ?? 49.0f32)
         roll_ovr = .Some(roll_ovr ?? 0.0f32)
@@ -2466,8 +2627,8 @@ fn WebScenePainter.prepare_picture(
         && (match roll_ovr { .Some(v) => std.f32.abs(v - base_lens.roll) <= 1.0e-4f32, .None => true })
     )
 
-    if offline || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
-    sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha)?
+    if offline || cinema_rig_active || primary.active() || reference != base_lens.reference_aspect || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
+    sp.effects.prepare(mut sp.keeper, sp.running.view_of()[0u64], game.run.plugins, alpha, .Some(authored))?
     if settle_ovr {
         let fresh_scene = sp.scene_frames == 0u32 && !sp.settled_any
         let can_use_stage_settle = cam_matches_game && (!clear_gi_ovr || fresh_scene) && (!cut_ovr || !sp.settled_any)
@@ -2774,6 +2935,7 @@ pub fn WebScenePainter.replace_scene(
     sp.live.release_gpu(mut sp.keeper)
     {
         let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.far_field_clear_hlod_assets(mut sp.keeper)
         if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].cuts.is_empty() {
             rsl[0u64].painter.scene[0u64].cuts[0u64].cut.give_back(mut sp.keeper)
         }
@@ -2795,7 +2957,7 @@ pub fn WebScenePainter.replace_scene(
         read: false
     })?
 
-    sp.effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins)?
+    sp.effects.precompile(mut sp.keeper, next_running.view_of()[0u64].painter, game.run.plugins, .Some(authored))?
     // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
     {
         let next_sl = next_running.view_of_mut()
@@ -3276,10 +3438,200 @@ pub fn WebScenePainter.cell_wants_at(mut sp: WebScenePainter, game: WebGameSessi
     res
 }
 
-/// Installs a fetched streamed page, page manifest, cell bundle, or inline cell package (`cellData`).
+/// Installs a fetched streamed page, page manifest, cell bundle, inline cell package, or
+/// cooked HLOD `.vmd1`/`.imp` JSON envelope (`cellData`), attaching embedded or cached cooked
+/// HLOD meshes & octahedral impostors directly onto `FarField`.
 pub fn WebScenePainter.cell_data(mut sp: WebScenePainter, payload: str) -> Result<(), str> {
+    if (try std.json.Value.parse(payload)) is .Ok(v) {
+        if v.is_object() {
+            // 1. Direct cooked HLOD asset envelope: `{"hlodAsset":"...","base64":"..."}` (or `"impJson":{...}`).
+            if v.get_view("hlodAsset") is .Some(ak_v) {
+                if ak_v.as_str() is .Some(asset_key) && !asset_key.is_empty() {
+                    if v.get_view("base64") is .Some(b64_v) {
+                        if b64_v.as_str() is .Some(b64) {
+                            let bytes = pe_codec.base64_decode(b64) catch {
+                                _ => return .Err("invalid base64 hlodAsset payload for '${asset_key}'")
+                            }
+                            return sp.install_hlod_asset(asset_key, bytes.view_of())
+                        }
+                    }
+                    if v.get_view("impJson") is .Some(ij_v) && ij_v.is_object() {
+                        let enc = ij_v.encode()
+                        let raw: [u8] = enc
+                        return sp.install_hlod_impostor(asset_key, raw)
+                    }
+                }
+            }
+            // 2. Standalone `.imp` JSON octahedral descriptor carrying `"asset"` / `"id"` ending in `.imp`.
+            if v.get_view("octahedralGridSize") is .Some(_) && v.get_view("cell") is .None {
+                let key_opt: Option<str> = match v.get_view("asset") {
+                    .Some(av) => av.as_str()
+                    .None => match v.get_view("id") {
+                        .Some(iv) => iv.as_str()
+                        .None => .None
+                    }
+                }
+                if key_opt is .Some(asset_key) && asset_key.ends_with(".imp") {
+                    let raw: [u8] = payload
+                    return sp.install_hlod_impostor(asset_key, raw)
+                }
+            }
+        }
+    }
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.far_field_install(payload)?
+    }
+    sp.attach_embedded_or_cached_hlod(payload)
+    .Ok(())
+}
+
+/// Attaches inline cooked HLOD assets embedded inside a streamed cell JSON (`hlod.assets` /
+/// `hlod.clusters`) as well as any pre-cached HLOD blobs matching resident cell wants.
+priv fn WebScenePainter.attach_embedded_or_cached_hlod(mut sp: WebScenePainter, payload: str) {
+    if (try std.json.Value.parse(payload)) is .Ok(v) {
+        if v.get_view("hlod") is .Some(hlod_v) && hlod_v.is_object() {
+            if hlod_v.get_view("assets") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    let key_opt: Option<str> = match item.get_view("id") {
+                        .Some(iv) => iv.as_str()
+                        .None => match item.get_view("path") {
+                            .Some(pv) => pv.as_str()
+                            .None => .None
+                        }
+                    }
+                    let .Some(asset_key) = key_opt else { continue }
+                    if asset_key.is_empty() { continue }
+                    if item.get_view("vmd1Base64") is .Some(bv) {
+                        if bv.as_str() is .Some(b64) {
+                            if (try pe_codec.base64_decode(b64)) is .Ok(raw) {
+                                let _ = sp.install_hlod_mesh(asset_key, raw.view_of())
+                            }
+                        }
+                    } else if item.get_view("impBase64") is .Some(bv) {
+                        if bv.as_str() is .Some(b64) {
+                            if (try pe_codec.base64_decode(b64)) is .Ok(raw) {
+                                let _ = sp.install_hlod_impostor(asset_key, raw.view_of())
+                            }
+                        }
+                    } else if item.get_view("base64") is .Some(bv) {
+                        if bv.as_str() is .Some(b64) {
+                            if (try pe_codec.base64_decode(b64)) is .Ok(raw) {
+                                let _ = sp.install_hlod_asset(asset_key, raw.view_of())
+                            }
+                        }
+                    } else if item.get_view("impJson") is .Some(ij) && ij.is_object() {
+                        let enc = ij.encode()
+                        let raw: [u8] = enc
+                        let _ = sp.install_hlod_impostor(asset_key, raw)
+                    }
+                }
+            }
+            if hlod_v.get_view("clusters") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let cl = items[i]
+                    if cl.get_view("hlod1Asset") is .Some(ak) {
+                        if ak.as_str() is .Some(mk) && !mk.is_empty() {
+                            if cl.get_view("vmd1Base64") is .Some(bv) {
+                                if bv.as_str() is .Some(b64) {
+                                    if (try pe_codec.base64_decode(b64)) is .Ok(raw) {
+                                        let _ = sp.install_hlod_mesh(mk, raw.view_of())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cl.get_view("impostorAsset") is .Some(ak) {
+                        if ak.as_str() is .Some(ik) && !ik.is_empty() {
+                            if cl.get_view("impBase64") is .Some(bv) {
+                                if bv.as_str() is .Some(b64) {
+                                    if (try pe_codec.base64_decode(b64)) is .Ok(raw) {
+                                        let _ = sp.install_hlod_impostor(ik, raw.view_of())
+                                    }
+                                }
+                            } else if cl.get_view("impostorDescriptor") is .Some(idv) && idv.is_object() {
+                                let enc = idv.encode()
+                                let raw: [u8] = enc
+                                let _ = sp.install_hlod_impostor(ik, raw)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !sp.hlod_cached_blobs.is_empty() {
+        let wanted = sp.wanted_hlod_assets()
+        for i in 0u64..wanted.len() {
+            let key = wanted[i]
+            if sp.hlod_cached_blobs.get_view(key) is .Some(raw) {
+                let rsl = sp.running.view_of_mut()
+                if rsl[0u64].painter.far_field_attach_hlod_asset(key, raw.view_of()) is .Ok(_) {
+                    sp.hlod_assets_attached += 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Returns missing cooked HLOD `.vmd1`/`.imp` asset paths requested by currently installed streamed cells.
+pub fn WebScenePainter.wanted_hlod_assets(sp: WebScenePainter) -> Vec<str> {
+    sp.running.view_of()[0u64].painter.far_field_wanted_hlod_assets()
+}
+
+/// Caches a cooked HLOD `.vmd1`/`.imp` payload for automatic attachment whenever matching streamed
+/// cells load, and attaches it immediately onto the active `FarField`.
+pub fn WebScenePainter.install_hlod_asset(mut sp: WebScenePainter, asset_key: str, bytes: [u8]) -> Result<(), str> {
     let rsl = sp.running.view_of_mut()
-    rsl[0u64].painter.far_field_install(payload)
+    rsl[0u64].painter.far_field_attach_hlod_asset(asset_key, bytes)?
+    let copy = Vec.with_capacity<u8>(bytes.len())
+    copy.push_bytes(bytes)
+    let _ = sp.hlod_cached_blobs.insert(asset_key.clone(), move copy)
+    sp.hlod_assets_attached += 1u64
+    .Ok(())
+}
+
+/// Attaches a cooked `.vmd1` QEM HLOD mesh directly onto the browser painter's `FarField`.
+pub fn WebScenePainter.install_hlod_mesh(mut sp: WebScenePainter, asset_key: str, vmd1_bytes: [u8]) -> Result<(), str> {
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.far_field_attach_hlod_mesh(asset_key, vmd1_bytes)?
+    let copy = Vec.with_capacity<u8>(vmd1_bytes.len())
+    copy.push_bytes(vmd1_bytes)
+    let _ = sp.hlod_cached_blobs.insert(asset_key.clone(), move copy)
+    sp.hlod_assets_attached += 1u64
+    .Ok(())
+}
+
+/// Attaches a cooked `.imp` octahedral impostor payload (`IMP1` binary or JSON descriptor) onto `FarField`.
+pub fn WebScenePainter.install_hlod_impostor(mut sp: WebScenePainter, asset_key: str, imp_bytes: [u8]) -> Result<(), str> {
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.far_field_attach_impostor_imp(asset_key, imp_bytes)?
+    let copy = Vec.with_capacity<u8>(imp_bytes.len())
+    copy.push_bytes(imp_bytes)
+    let _ = sp.hlod_cached_blobs.insert(asset_key.clone(), move copy)
+    sp.hlod_assets_attached += 1u64
+    .Ok(())
+}
+
+/// Detaches one cooked HLOD asset from `FarField` and retires its GPU buffers/textures cleanly.
+pub fn WebScenePainter.detach_hlod_asset(mut sp: WebScenePainter, asset_key: str) -> bool {
+    let _ = sp.hlod_cached_blobs.remove(asset_key)
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.far_field_detach_hlod_asset(mut sp.keeper, asset_key)
+}
+
+/// Detaches and retires GPU resources for any cooked HLOD assets no longer referenced by resident cells.
+pub fn WebScenePainter.prune_hlod_assets(mut sp: WebScenePainter) -> u64 {
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.far_field_prune_hlod_assets(mut sp.keeper)
+}
+
+/// Clears and retires every cooked HLOD asset & GPU lease owned by `FarField` (0 leaks).
+pub fn WebScenePainter.clear_hlod_assets(mut sp: WebScenePainter) {
+    sp.hlod_cached_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let rsl = sp.running.view_of_mut()
+    rsl[0u64].painter.far_field_clear_hlod_assets(mut sp.keeper)
 }
 
 pub fn WebScenePainter.take_released(mut sp: WebScenePainter) -> Vec<u32> {
@@ -4359,4 +4711,278 @@ test "W9-R1 web: open options propagate Subgroups & Bindless to Keeper and grade
     write_web_grade_json(mut jw, parsed)
     let emitted = jw.finish()
     assert emitted.contains("\"agxPunchy\"") && emitted.contains("\"lensOptics\"") && emitted.contains("\"colorLut\"")
+}
+
+test "w12c6_web_cinema_rig_drives_rendered_camera" {
+    let world_json = r##"{
+      "game": {
+        "schema": 1,
+        "id": "w12c6-web-cin",
+        "name": "W12C6 Web Cinema",
+        "scene": "main",
+        "seed": 53,
+        "tickLimit": 600,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } },
+        "pluginConfigs": { "cinema": { "enabled": true } }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "components": {
+              "Transform": { "translation": [-6, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 1, 0], "fov": 50 },
+              "PluginData": {
+                "cinema.CameraRig": {
+                  "kind": "dolly",
+                  "name": "web_live_dolly",
+                  "durationSec": 2.0,
+                  "lookTarget": [0, 1, 0],
+                  "rail": {
+                    "mode": "catmullRom",
+                    "waypoints": [
+                      { "position": [-6, 3, 8], "bankDeg": 15.0 },
+                      { "position": [6, 3, 8], "bankDeg": 15.0 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "scripts": {
+        "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+      }
+    }"##
+    let .Ok(game) = WebGameSession.open_boxed(world_json, []) else { assert false; return }
+    {
+        let gl = game.view_of_mut()
+        assert gl[0u64].run.step_n(30u32) is .Ok(30u32)
+    }
+    let .Some((c_eye, c_target, c_fov, c_roll)) = web_cinema_rig_camera(game.view_of()[0u64].run.plugins) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(c_eye[0u64] - game.view_of()[0u64].run.state.play.camera.eye[0u64]) > 1.0f32
+
+    let empty_b: [u8; 0] = []
+    let .Ok((spb, _)) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        320u32, 180u32, 320u32, 180u32, false, 0u32, 0u64, false, "{}",
+    ) else {
+        assert false
+        return
+    }
+    let ui = WebUiSession.new(320u32, 180u32)
+    let spl = spb.view_of_mut()
+    assert spl[0u64].draw_frame(game.view_of()[0u64], mut ui, 0.0f32, "{}") is .Ok(_)
+    let lens = spl[0u64].running.view_of()[0u64].picture.lens
+    assert std.f32.abs(lens.eye.x - c_eye[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.y - c_eye[1u64]) < 1e-4f32
+    assert std.f32.abs(lens.eye.z - c_eye[2u64]) < 1e-4f32
+    assert std.f32.abs(lens.target.x - c_target[0u64]) < 1e-4f32
+    assert std.f32.abs(lens.fov - c_fov) < 1e-4f32
+    assert std.f32.abs(lens.roll - c_roll) < 1e-4f32
+}
+
+priv fn w12d2_web_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+// #if pe-pcg
+test "w12d2_web_draw_frame_forwards_project_to_pcg_with_zero_idle_alloc_and_live_opaque_indirect_draw" {
+    let empty_b: [u8; 0] = []
+    let idle_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-idle", "name": "W12D2 Web Idle",
+        "scene": "main", "seed": 7, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(g_idle) = WebGameSession.open_boxed(idle_world, []) else { assert false; return }
+    let .Ok((sp_idle, _)) = WebScenePainter.open_boxed(
+        g_idle.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+    let ui0 = WebUiSession.new(128u32, 72u32)
+    {
+        let spl = sp_idle.view_of_mut()
+        assert spl[0u64].draw_frame(g_idle.view_of()[0u64], mut ui0, 0.0f32, "{}") is .Ok(_)
+        assert !spl[0u64].effects.pcg.has_gpu()
+        assert spl[0u64].effects.pcg.dispatched_count == 0u64
+        assert spl[0u64].effects.pcg.draws_encoded == 0u64
+    }
+
+    let pcg_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-pcg", "name": "W12D2 Web PCG",
+        "scene": "main", "seed": 7, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": { "state": {}, "controls": { "move": false } }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "recipes": {
+          "pcg.monoliths": { "seed": 99, "bounds": [-10, -10, 10, 10], "gridNx": 6, "gridNz": 6, "density": 0.9 }
+        },
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(g_pcg) = WebGameSession.open_boxed(pcg_world, []) else { assert false; return }
+    let .Ok((sp_pcg, _)) = WebScenePainter.open_boxed(
+        g_pcg.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+    let ui1 = WebUiSession.new(128u32, 72u32)
+    {
+        let spl = sp_pcg.view_of_mut()
+        assert spl[0u64].draw_frame(g_pcg.view_of()[0u64], mut ui1, 0.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.pcg.has_gpu() && spl[0u64].effects.pcg.has_draw_gpu()
+        assert spl[0u64].effects.pcg.dispatched_count == 1u64
+        assert spl[0u64].effects.pcg.draws_encoded == 1u64
+        // Frame 2 (unchanged recipe): compute does NOT re-run, `.Opaque` indirect draw STILL runs!
+        assert spl[0u64].draw_frame(g_pcg.view_of()[0u64], mut ui1, 0.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.pcg.dispatched_count == 1u64
+        assert spl[0u64].effects.pcg.draws_encoded == 2u64
+        let before_ret = spl[0u64].keeper.dev.leases.live_count()
+        let fx_out = std.mem.replace(mut spl[0u64].effects, WebEffects {})
+        fx_out.retire_all(mut spl[0u64].keeper.dev)
+        spl[0u64].effects = move fx_out
+        let seq = spl[0u64].submit_seq + 2u64
+        spl[0u64].keeper.sent(seq)
+        spl[0u64].keeper.finished(seq)
+        let f_end = spl[0u64].keeper.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        let _ = spl[0u64].keeper.dev.complete_fence(f_end)
+        assert spl[0u64].keeper.dev.leases.live_count() < before_ret
+        assert spl[0u64].keeper.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-pcg
+
+test "w12d2_web_streamed_cells_attach_cooked_vmd1_and_imp_hlod_without_box_fallbacks_and_detach_cleanly" {
+    let empty_b: [u8; 0] = []
+    let streamed_world = r##"{
+      "game": {
+        "schema": 1, "id": "w12d2-web-hlod", "name": "W12D2 Web HLOD",
+        "scene": "main", "seed": 11, "tickLimit": 600, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false },
+          "levels": {
+            "version": 1, "initial": "start", "shared": ["camera"], "references": [],
+            "scenes": { "start": {} },
+            "cells": {
+              "size": 64, "origins": { "start": [0, 0, 0] },
+              "terrain": { "segments": 8, "seed": 1, "relief": 0.0, "ridges": 0 },
+              "stream": {
+                "extent": { "min": [0, 0, 0], "max": [8, 0, 4] },
+                "assign": true, "stamps": [],
+                "budget": { "maxLive": 9, "loadsPerTick": 4, "maxEntities": 256, "maxParked": 16 },
+                "far": { "cells": 8, "standins": 64 }
+              }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "components": { "Transform": { "translation": [0, 8, 16], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [128, 12, 0], "fov": 50 } } }]
+      },
+      "scripts": { "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }" }
+    }"##
+    let .Ok(game) = WebGameSession.open_boxed(streamed_world, []) else { assert false; return }
+    let .Ok((spb, _)) = WebScenePainter.open_boxed(
+        game.view_of()[0u64], empty_b, empty_b, empty_b, empty_b,
+        128u32, 72u32, 128u32, 72u32, false, 0u32, 0u64, false, "{}",
+    ) else { assert false; return }
+
+    // 1. Build real binary VMD1 HLOD mesh and IMP1 octahedral impostor atlas.
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 24.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-10.0f32, 0.0f32, -10.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [10.0f32, 0.0f32, -10.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [0.0f32, 0.0f32, 10.0f32], normal: [0i8, 90i8, 90i8, 0i8], color: [240u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 9u32, min: [-10.0f32, 0.0f32, -10.0f32], max: [10.0f32, 24.0f32, 10.0f32]
+        material: art.Finish { color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.7f32, metallic: 0.0f32, average: [0.9f32, 0.15f32, 0.12f32] }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+    let vmd_bytes = art.ModelFile.write(art.ModelFile {
+        model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [],
+    })
+    let imp_bytes = Vec.new<u8>()
+    w12d2_web_push_u32_le(mut imp_bytes, pe_render.FAR_IMP_MAGIC)
+    w12d2_web_push_u32_le(mut imp_bytes, 16u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 16u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 4u32)
+    w12d2_web_push_u32_le(mut imp_bytes, 0u32)
+    for _ in 0u64..256u64 { imp_bytes.push(30u8); imp_bytes.push(220u8); imp_bytes.push(70u8); imp_bytes.push(255u8) }
+
+    let spl = spb.view_of_mut()
+    let cell_json = r##"{"cell":[2,0,0],"name":"web_spire","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-10,0,-10],"boundsMax":[10,24,10],"dominantColor":"#666b70","roughness":0.7,"metallic":0.0,"hlod1Asset":"hlod/web/spire.vmd1","hlod1Triangles":3,"impostorAsset":"hlod/web/spire.imp","impostorCardCount":4,"octahedralGridSize":4}]}}"##
+    assert spl[0u64].cell_data(cell_json) is .Ok(_)
+
+    // 2. `cell_wants` & `wanted_hlod_assets` advertise both missing cooked HLOD assets.
+    let wants = spl[0u64].cell_wants(game.view_of()[0u64])
+    assert wants.contains("\"hlodAssets\":[\"hlod/web/spire.vmd1\",\"hlod/web/spire.imp\"]")
+    assert spl[0u64].wanted_hlod_assets().len() == 2u64
+
+    // 3. Deliver `.vmd1` via `install_hlod_asset` and `.imp` via JSON `cell_data` base64 envelope!
+    assert spl[0u64].install_hlod_asset("hlod/web/spire.vmd1", vmd_bytes.view_of()) is .Ok(_)
+    let imp_b64 = pe_codec.base64_encode(imp_bytes.view_of())
+    assert spl[0u64].cell_data("{\"hlodAsset\":\"hlod/web/spire.imp\",\"base64\":\"${imp_b64}\"}") is .Ok(_)
+    assert spl[0u64].wanted_hlod_assets().is_empty()
+    assert spl[0u64].hlod_assets_attached == 2u64
+
+    // 4. Prepare streamed cells at HLOD1 distance -> draws real cooked `.vmd1` mesh (0 proxy box fallbacks)!
+    assert spl[0u64].prepare_streamed_cells(game.view_of()[0u64], pe_math.Vec3.new(20.0f32, 10.0f32, 0.0f32), 0.0f32) is .Ok(_)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.cooked_hlod_mesh_draws_count() == 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    }
+
+    // 5. Prepare streamed cells at far HLOD2 distance -> draws real `.imp` octahedral impostor (0 box fallbacks)!
+    assert spl[0u64].prepare_streamed_cells(game.view_of()[0u64], pe_math.Vec3.new(-220.0f32, 12.0f32, 0.0f32), 0.0f32) is .Ok(_)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.cooked_hlod_impostor_draws_count() >= 1u64
+        assert ff.hlod_proxy_box_fallbacks_count() == 0u64
+    }
+
+    // 6. Detach & clear HLOD assets cleanly -> retires all HLOD GPU leases with 0 leaks!
+    let before_clear = spl[0u64].keeper.dev.leases.live_count()
+    spl[0u64].clear_hlod_assets()
+    let seq = spl[0u64].submit_seq + 2u64
+    spl[0u64].keeper.sent(seq)
+    spl[0u64].keeper.finished(seq)
+    let f_end = spl[0u64].keeper.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = spl[0u64].keeper.dev.complete_fence(f_end)
+    {
+        let ff: view pe_render.FarField = spl[0u64].running.view_of()[0u64].painter.extras.far_field
+        assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
+    }
+    assert spl[0u64].keeper.dev.leases.live_count() < before_clear
+    assert spl[0u64].keeper.dev.leases.retired_count() == 0u64
 }

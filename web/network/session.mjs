@@ -560,14 +560,29 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
   try{
     const params=new URLSearchParams(location.search)
     const fullRollback=Boolean(connectOpts?.fullRollback??manifest?.network?.fullRollback??transportInfo?.fullRollback??(params.get('rollback')==='1'))
+    const voipEnabled=Boolean(connectOpts?.voip??manifest?.network?.voip??transportInfo?.voip??(params.get('voip')==='1'))
     peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,{...connectOpts,manifest,fullRollback})
-    if(transportInfo?.rtcSignaling||manifest?.network?.webrtc){
+    if(transportInfo?.rtcSignaling||manifest?.network?.webrtc||voipEnabled){
       peer.connectWebRtc()
     }
     description=peer.description
     // Captions and device bindings share this page's compiled player.
     connectInput(networkBindings())
     effects=new NetworkEffects(peer,manifest,description,context)
+    if(voipEnabled){
+      const voipCfg=typeof manifest?.network?.voip==='object'&&manifest.network.voip!==null?manifest.network.voip:{}
+      const audio=effects.mixer
+      const peerVoip=peer.startVoip({
+        ...voipCfg,
+        audioContext:audio.ctx??context??null,
+        audioMixer:audio,
+        onRemoteSeatSpatial:(seatId,seat)=>audio.setVoipSeatSpatial(seatId,{
+          worldPos:seat?.worldPos,gain:seat?.gain,muted:seat?.muted,
+        }),
+      })
+      audio.enableVoip({localSeat:peer.seat??0,...voipCfg,...(peerVoip&&{voip:peerVoip})})
+      if(peerVoip&&voipCfg.autoCapture)peerVoip.startCapture().catch(e=>record(e))
+    }
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
       surface,entry,mirror:el('semantics'),active,unlock,execute:command,error:record})
     prepare()
