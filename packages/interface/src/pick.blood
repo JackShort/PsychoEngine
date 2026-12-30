@@ -896,14 +896,38 @@ pub fn Surface.script_context(s: Surface, pkg: Package, view: Viewport, time_ms:
 }
 
 /// Mounts & resolves a piece tree for the given viewport, time, and optional camera VP matrix.
-priv fn same_pieces(before: [Piece], now: [Piece]) -> bool {
+// Only plain, explicitly keyed labels and panel paint in ordinary containers
+// can change without remounting. Widgets may derive state from their children.
+priv fn same_pieces(
+    before: [Piece], now: [Piece], tree: Tree,
+    mut labels: Vec<(u64,str)>, mut panels: Vec<(u64,std.json.Value)>,
+) -> bool {
     if before.len()!=now.len() { return false }
     for i in 0u64..before.len() {
         let a=before[i]
         let b=now[i]
-        if a.tag!=b.tag || a.nothing!=b.nothing || a.text!=b.text || a.source!=b.source ||
-            !json_same_order(a.props,b.props) || !json_same_order(a.runs,b.runs) ||
-            !same_pieces(a.children.view_of(),b.children.view_of()) { return false }
+        if a.tag!=b.tag || a.nothing!=b.nothing || a.source!=b.source ||
+            !json_same_order(a.runs,b.runs) { return false }
+        if !json_same_order(a.props,b.props) {
+            if b.nothing || b.tag!=.Some("panel") || !j_has(a.props,"style") ||
+                !json_same_order(j_set(a.props,"style",j_get(b.props,"style")),b.props) { return false }
+            let .Some(id) = j_get_str(b.props,"id") else { return false }
+            let .Some(index) = tree.find_index(id) else { return false }
+            panels.push((index,b.props.clone()))
+        }
+        if a.text!=b.text {
+            if b.nothing || b.tag!=.Some("text") || !b.children.is_empty() || !(b.runs is .Null) ||
+                j_has(b.props,"stringKey") || j_has(b.props,"src") { return false }
+            let .Some(id) = j_get_str(b.props,"id") else { return false }
+            let .Some(index) = tree.find_index(id) else { return false }
+            if tree.nodes[index].text != a.text { return false }
+            labels.push((index,b.text.clone()))
+        }
+        if !a.children.is_empty() || !b.children.is_empty() {
+            let n = labels.len()+panels.len()
+            if !same_pieces(a.children.view_of(),b.children.view_of(),tree,mut labels,mut panels) { return false }
+            if n!=labels.len()+panels.len() && (b.nothing || (b.tag!=.Some("screen") && b.tag!=.Some("panel"))) { return false }
+        }
     }
     true
 }
@@ -921,9 +945,21 @@ pub fn Surface.update_pieces(
     // A script can run and emit the same tree (e.g. waiting after a
     // handler). Keep the resolved pieces through this no-op, while still
     // checking changes to geometry, input, viewport and animation.
-    if s.resolved is .Some(_) && same_pieces(s.roots.view_of(),roots.view_of()) {
-        s.finish_cached_step(view_in,time,matrix)?
-        return
+    let labels = Vec.new<(u64,str)>()
+    let panels = Vec.new<(u64,std.json.Value)>()
+    if s.resolved is .Some(key) && same_pieces(s.roots.view_of(),roots.view_of(),s.tree,mut labels,mut panels) {
+        if labels.is_empty() && panels.is_empty() {
+            s.finish_cached_step(view_in,time,matrix)?
+            return
+        }
+        if key.current(s,s.resolve_viewport(view_in)?,matrix) && s.shown_opening is .None &&
+            s.overlays.is_empty() && s.diegetic is .None &&
+            s.tree.refresh_content(mut s.package,labels.view_of(),panels.view_of(),s.router.input,time) {
+            s.roots = move roots
+            s.last_ms = time
+            s.finish_cached_step(view_in,time,matrix)?
+            return
+        }
     }
     let view = s.resolve_viewport(view_in)?
     s.roots = move roots
