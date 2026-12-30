@@ -4,7 +4,7 @@
 ///      `dissect_cases_from()`, and `from_environment()`
 ///   3. Aggressive compile-time `Signals` WGSL permutation specialization (`strip_lamps`,
 ///      `strip_traces`, `strip_soft_shadows`): default bit-exact identity, function body stripping,
-///      and `BG_LAYOUT_RENDER_AUTO` binding filtering (`omits_binding` / `filter_forward_reads`)
+///      and bindings that stay in the layout
 ///   4. Live `Painter` + `LiveFrameSpine` with all 7 Wave W10 GPU stages (`W10-G1..G7`) dormant
 ///      (0 VRAM / 0 extra GPU leases) vs ALL 7 active simultaneously (`hwrt_tlas`, `vis_binned`,
 ///      `hair_groom`, `rt_translucency`, `restir_gi_pt`, `hdr10_display`, `cross_vendor_upscale`)
@@ -123,31 +123,29 @@ test "w10b_spine_signals_wgsl_specialization_strips_and_preserves_default_identi
     // Default (all strip_* = false) is 100% bit-exact identity!
     assert def_sig.specialize_linked(def_linked) == def_linked
 
-    // 1. strip_lamps = true strips local lamp loops and omits bindings {33, 34, 44, 45, 46} only.
+    // 1. strip_lamps = true strips local lamp loops and still names the bindings {33, 34, 44, 45, 46}.
     let no_lamps_sig = def_sig.with_toggles(RenderToggles { lamps: false })
     assert no_lamps_sig.strip_lamps && !no_lamps_sig.strip_traces && !no_lamps_sig.strip_soft_shadows
-    assert no_lamps_sig.omits_binding(33u32) && no_lamps_sig.omits_binding(34u32)
-    assert no_lamps_sig.omits_binding(44u32) && no_lamps_sig.omits_binding(45u32) && no_lamps_sig.omits_binding(46u32)
-    assert !no_lamps_sig.omits_binding(13u32) && !no_lamps_sig.omits_binding(28u32) && !no_lamps_sig.omits_binding(29u32)
     let stripped_lamps = no_lamps_sig.specialize_linked(def_linked)
     assert stripped_lamps.len < def_linked.len
     assert place(stripped_lamps, "fn lamp_light_plain(") is .Some(_)
-    assert place(stripped_lamps, "{var lit:Reflections;return lit;}") is .Some(_)
-    assert place(stripped_lamps, "{var lit:CoatLamps;return lit;}") is .Some(_)
-    assert place(stripped_lamps, "{var lit:Tress;return lit;}") is .Some(_)
-    assert place(stripped_lamps, "{var empty:Incident;return empty;}") is .Some(_)
+    assert place(stripped_lamps, "{_=local_depth;_=local_filter;_=&lamp_book;_=light_profiles;_=&lamp_tables;var lit:Reflections;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{_=local_depth;_=local_filter;_=&lamp_book;_=light_profiles;_=&lamp_tables;var lit:CoatLamps;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{_=local_depth;_=local_filter;_=&lamp_book;_=light_profiles;_=&lamp_tables;var lit:Tress;return lit;}") is .Some(_)
+    assert place(stripped_lamps, "{_=local_depth;_=local_filter;_=&lamp_book;_=light_profiles;_=&lamp_tables;var empty:Incident;return empty;}") is .Some(_)
 
-    // 2. strip_traces = true replaces trace_walk functions and omits binding {13}.
+    // 2. strip_traces = true replaces trace_walk functions and still names binding {13}.
     let no_traces_sig = def_sig.with_toggles(RenderToggles { traces: false })
-    assert no_traces_sig.strip_traces && no_traces_sig.omits_binding(13u32) && !no_traces_sig.omits_binding(33u32)
+    assert no_traces_sig.strip_traces
     let stripped_traces = no_traces_sig.specialize_linked(def_linked)
     assert stripped_traces.len < def_linked.len
     assert place(stripped_traces, "fn traced_proxy_visibility(") is .Some(_)
+    assert place(stripped_traces, "{_=&nodes;return 1.;}") is .Some(_)
     assert place(stripped_traces, "fn mesh_enabled(use_bit:u32)->bool{return false;}") is .Some(_)
 
     // 3. strip_soft_shadows = true replaces PCSS sun_soft & lamp_soft with lean PCF paths.
     let no_soft_sig = def_sig.with_toggles(RenderToggles { soft_shadows: false })
-    assert no_soft_sig.strip_soft_shadows && !no_soft_sig.omits_binding(33u32) && !no_soft_sig.omits_binding(13u32)
+    assert no_soft_sig.strip_soft_shadows
     let stripped_soft = no_soft_sig.specialize_linked(def_linked)
     assert stripped_soft.len < def_linked.len
     assert place(stripped_soft, "{return sun_four(i,uv,z);}") is .Some(_)

@@ -67,28 +67,10 @@ pub fn Signals.specialization_changed(a: Signals, b: Signals) -> bool {
         || a.strip_soft_shadows != b.strip_soft_shadows
 }
 
-/// Whether `@group(0) @binding(b)` becomes statically unreferenced in the forward shader module
-/// under these specialization flags (so `BG_LAYOUT_RENDER_AUTO` stays 100% validation-clean).
-@inline
-pub fn Signals.omits_binding(s: Signals, binding: u32) -> bool {
-    if s.strip_lamps && (binding == 33u32 || binding == 34u32 || binding == 44u32 || binding == 45u32 || binding == 46u32) {
-        return true
-    }
-    if s.strip_traces && binding == 13u32 {
-        return true
-    }
-    false
-}
-
-/// Filters a forward `@group(0)` bind group entry list for `BG_LAYOUT_RENDER_AUTO` when
-/// compile-time WGSL specialization stripped lamp or trace bindings.
-pub fn Signals.filter_forward_reads(s: Signals, reads: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry> {
-    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(reads.len())
-    for i in 0u64..reads.len() {
-        if !s.omits_binding(reads[i].binding) { out.push(reads[i]) }
-    }
-    out
-}
+/// What the stripped functions read. They go on naming it, which costs nothing, so a layout taken from
+/// the shader stays the same and the groups fit whatever is stripped.
+priv const HELD_BY_LAMPS: str = "_=local_depth;_=local_filter;_=&lamp_book;_=light_profiles;_=&lamp_tables;"
+priv const HELD_BY_TRACES: str = "_=&nodes;"
 
 /// Replaces the brace-delimited body of the first WGSL function matching `fn_prefix` with
 /// `{${new_body}}`. Returns `text` unchanged if `fn_prefix` is absent.
@@ -148,19 +130,19 @@ pub fn Signals.specialize_linked(s: Signals, source: str) -> str {
         }
     }
     if s.strip_traces {
-        text = replace_wgsl_fn_body(text, "fn traced_proxy_visibility(", "return 1.;")
+        text = replace_wgsl_fn_body(text, "fn traced_proxy_visibility(", "${HELD_BY_TRACES}return 1.;")
         text = replace_wgsl_fn_body(text, "fn mesh_enabled(", "return false;")
-        text = replace_wgsl_fn_body(text, "fn mesh_trace(", "return MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));")
+        text = replace_wgsl_fn_body(text, "fn mesh_trace(", "${HELD_BY_TRACES}return MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));")
     }
     if s.strip_lamps {
-        text = replace_wgsl_fn_body(text, "fn lamp_light_plain(", "var lit:Reflections;return lit;")
-        text = replace_wgsl_fn_body(text, "fn lamp_light_coated(", "var lit:CoatLamps;return lit;")
-        text = replace_wgsl_fn_body(text, "fn lamp_light(", "var lit:Tress;return lit;")
-        text = replace_wgsl_fn_body(text, "fn lamps(", "return vec3f(0.);")
-        text = replace_wgsl_fn_body(text, "fn lamp_sample_at(", "var empty:Incident;return empty;")
-        text = replace_wgsl_fn_body(text, "fn lamp_visibility(", "return 1.;")
-        text = replace_wgsl_fn_body(text, "fn lamp_unshaded(", "return 1.;")
-        text = replace_wgsl_fn_body(text, "fn lamp_soft(", "return 1.;")
+        text = replace_wgsl_fn_body(text, "fn lamp_light_plain(", "${HELD_BY_LAMPS}var lit:Reflections;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamp_light_coated(", "${HELD_BY_LAMPS}var lit:CoatLamps;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamp_light(", "${HELD_BY_LAMPS}var lit:Tress;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamps(", "${HELD_BY_LAMPS}return vec3f(0.);")
+        text = replace_wgsl_fn_body(text, "fn lamp_sample_at(", "${HELD_BY_LAMPS}var empty:Incident;return empty;")
+        text = replace_wgsl_fn_body(text, "fn lamp_visibility(", "${HELD_BY_LAMPS}return 1.;")
+        text = replace_wgsl_fn_body(text, "fn lamp_unshaded(", "${HELD_BY_LAMPS}return 1.;")
+        text = replace_wgsl_fn_body(text, "fn lamp_soft(", "${HELD_BY_LAMPS}return 1.;")
     }
     text
 }
