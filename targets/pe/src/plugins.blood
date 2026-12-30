@@ -1060,8 +1060,8 @@ priv fn plugins_finish_host_asset_import(
     next: engine.Project,
     kept: pe_plugin.KeptFile,
     details_json: str,
-    skip_validation: bool,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    next.validate_since(old)?
     let dry = engine.j_opt_bool(args, "dryRun", false)
     let staged = engine.j_opt_bool(args, "stage", false)
     sess.require_grant(.Stage)?
@@ -1077,7 +1077,7 @@ priv fn plugins_finish_host_asset_import(
         gone.push_raw("\"dryRun\":true")
         tree_digest = next.fingerprint()
     } else if staged {
-        let st = svc.store.stage_tree(sess, base, next, .None, skip_validation)?
+        let st = svc.store.stage_tree(sess, base, next, .None, false)?
         tree_digest = st.tree.clone()
         gone.push_raw("\"stageId\":"); gone.push_str(st.id)
     } else if rows.is_empty() {
@@ -1085,7 +1085,7 @@ priv fn plugins_finish_host_asset_import(
         gone.push_raw("\"revision\":"); gone.push_str(base); gone.push_raw(",\"unchanged\":true")
     } else {
         let message = engine.j_opt_str(args, "message") ?? "asset.import"
-        let rev = svc.store.commit_tree(sess, base, .None, next, message, skip_validation)?
+        let rev = svc.store.commit_tree(sess, base, .None, next, message, false)?
         tree_digest = rev.tree.clone()
         gone.push_raw("\"revision\":"); gone.push_str(rev.id)
         let _ = svc.flush_workspace_on_commit()?
@@ -1148,7 +1148,9 @@ priv fn try_import_hair_or_alembic_host(
     let base = engine.j_req_str(args, "base")?
     let old = svc.store.read_revision(base)?
     let rel_path = plugins_resolve_asset_rel_path(svc.store.root_label, raw_path)?
-    let raw = engine.Errands.bring(svc.store.root_label, rel_path, engine.LOCAL_CONVERSION_BYTES)?
+    let max_file = engine.source_allowance(old).max_file_bytes
+    let raw_limit = engine.raw_asset_limit(max_file, ending, kind, false)
+    let raw = engine.Errands.bring(svc.store.root_label, rel_path, raw_limit)?
     let raw_digest = pe_codec.digest(raw.view_of())
     if engine.j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
         return .Err(engine.EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
@@ -1160,6 +1162,9 @@ priv fn try_import_hair_or_alembic_host(
     if pe_importers.is_hair_groom_source(name, raw.view_of(), settings, limits) {
         let cooked = cook_hair_via_importers(name, raw.view_of(), settings_str)?
         let hgrm_len = cooked.hgrm_bytes.len()
+        if hgrm_len > max_file {
+            return .Err(engine.EngineFault.new("file_too_large", "cooked asset exceeds game.budgets.assets.maxFileBytes (${max_file})"))
+        }
         let sha256 = pe_codec.sha256(cooked.hgrm_bytes.view_of())
         let rep_val = match engine.parse_json_obj(cooked.report_json) {
             .Ok(v) => move v
@@ -1179,21 +1184,17 @@ priv fn try_import_hair_or_alembic_host(
         s_out.push("report", rep_val)
         s_out.push("importer", std.json.Value.from_u64(2u64))
         let final_settings = s_out.finish()
+        let settings_text = std.json.encode<std.json.Value>(final_settings)
         let distribute = engine.j_opt_bool(args, "distribute", false)
-        let source_path = engine.canonical_asset_source(cooked.digest, "hair")
-        let rec_obj = std.json.object()
-        rec_obj.push("digest", std.json.Value.Str { value: cooked.digest.clone() })
-        rec_obj.push("format", std.json.Value.Str { value: "hair" })
-        rec_obj.push("source", std.json.Value.Str { value: source_path })
-        rec_obj.push("license", std.json.Value.Str { value: license })
-        rec_obj.push("author", std.json.Value.Str { value: author })
-        rec_obj.push("distribute", std.json.Value.Bool { value: distribute })
-        rec_obj.push("bytes", std.json.Value.from_u64(hgrm_len))
-        rec_obj.push("settings", final_settings)
-        let asset_val = rec_obj.finish()
-        let rec_json = std.json.encode<std.json.Value>(asset_val)
         let next = old.clone_project()
-        next.put_record("assets/${id}.asset.json", .Some(rec_json))?
+        let asset = engine.import_asset_bytes(mut next, id, "hair", cooked.hgrm_bytes.view_of(), author, license, distribute, settings_text)?
+        if !cooked.digest.is_empty() && cooked.digest != asset.digest {
+            return .Err(engine.EngineFault.new("digest_mismatch", "cooked HGRM digest mismatch"))
+        }
+        let asset_val = match engine.parse_json_obj(asset.to_json()) {
+            .Ok(v) => move v
+            .Err(_) => std.json.object().finish()
+        }
 
         let det = std.json.object()
         det.push("id", std.json.Value.Str { value: id })
@@ -1208,8 +1209,8 @@ priv fn try_import_hair_or_alembic_host(
         det.push("report", rep_val)
         det.push("importer", std.json.Value.from_u64(2u64))
         let det_json = std.json.encode<std.json.Value>(det.finish())
-        let kept = pe_plugin.KeptFile { digest: cooked.digest.clone(), format: "hair", bytes: move cooked.hgrm_bytes }
-        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json, true)?))
+        let kept = pe_plugin.KeptFile { digest: asset.digest.clone(), format: "hair", bytes: move cooked.hgrm_bytes }
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json)?))
     }
 
     // Alembic `.abc` containing `IPolyMesh`: cook into canonical `VMD1` `"format": "model"`!
@@ -1219,6 +1220,9 @@ priv fn try_import_hair_or_alembic_host(
         let payload = match move file.cooked {
             .Some(b) => move b
             .None => return .Err(engine.EngineFault.new("import_failed", "${name}: missing cooked VMD1 payload"))
+        }
+        if payload.len() > max_file {
+            return .Err(engine.EngineFault.new("file_too_large", "cooked asset exceeds game.budgets.assets.maxFileBytes (${max_file})"))
         }
         let stored_digest = pe_codec.digest(payload.view_of())
         let sha256 = pe_codec.sha256(payload.view_of())
@@ -1234,7 +1238,7 @@ priv fn try_import_hair_or_alembic_host(
         det.push("importer", std.json.Value.from_u64(file.importer))
         let det_json = std.json.encode<std.json.Value>(det.finish())
         let kept = pe_plugin.KeptFile { digest: stored_digest, format: asset.format.clone(), bytes: move payload }
-        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json, false)?))
+        return .Ok(.Some(plugins_finish_host_asset_import(mut svc, sess, args, args_json, base, old, next, kept, det_json)?))
     }
 
     // Regular USD polygonal meshes fall straight through to standard `EngineService.import_asset_with`.
@@ -4239,6 +4243,7 @@ test "w13_wire2_asset_import_host_cooks_alembic_and_usd_hair_grooms_to_hgrm_and_
         let p1 = match svc.store.read_revision(h1) { .Ok(p) => move p, .Err(_) => { assert false; return } }
         let .Some(rec_abc) = p1.assets.get_view("hero_hair_abc") else { assert false; return }
         assert rec_abc.format == "hair"
+        assert p1.validate().is_ok()
         let blob_abc = std.sys.Fs.read("${root}/.engine/blobs/${rec_abc.digest}") catch { _ => Vec.new<u8>() }
         assert blob_abc.len() == rec_abc.bytes && blob_abc.len() >= 64u64
         assert blob_abc[0u64] == 72u8 && blob_abc[1u64] == 71u8 && blob_abc[2u64] == 82u8 && blob_abc[3u64] == 77u8
@@ -4274,6 +4279,7 @@ def BasisCurves "HeroUsdGroom"
         let p2 = match svc.store.read_revision(h2) { .Ok(p) => move p, .Err(_) => { assert false; return } }
         let .Some(rec_usd) = p2.assets.get_view("hero_hair_usd") else { assert false; return }
         assert rec_usd.format == "hair"
+        assert p2.validate().is_ok()
         let blob_usd = std.sys.Fs.read("${root}/.engine/blobs/${rec_usd.digest}") catch { _ => Vec.new<u8>() }
         assert blob_usd.len() == rec_usd.bytes && blob_usd.len() >= 64u64
         assert blob_usd[0u64] == 72u8 && blob_usd[1u64] == 71u8 && blob_usd[2u64] == 82u8 && blob_usd[3u64] == 77u8
@@ -4298,5 +4304,39 @@ def BasisCurves "HeroUsdGroom"
             .Err(_) => { assert false; "" }
         }
         assert r_mesh.contains("\"format\":\"model\"") && r_mesh.contains("\"triangles\":2")
+
+        // 4. Enforce `game.budgets.assets.maxFileBytes` on cooked HGRM hair imports (no `skip_validation` cheat!)
+        let h3 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let p3 = match svc.store.read_revision(h3) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let sess = match svc.store.get_session(svc.actor, sid) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let tight = p3.clone_project()
+        let game_v = match engine.parse_json_obj(tight.record("game.json") ?? "{}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let tight_obj = std.json.object()
+        if game_v is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] != "budgets" { tight_obj.push(keys[i], values[i]) }
+            }
+        }
+        let b_obj = std.json.object()
+        b_obj.push("target", std.json.Value.Str { value: "web" })
+        let a_obj = std.json.object()
+        a_obj.push("maxFileBytes", std.json.Value.from_u64(128u64))
+        b_obj.push("assets", a_obj.finish())
+        tight_obj.push("budgets", b_obj.finish())
+        assert tight.put_record("game.json", .Some(std.json.encode<std.json.Value>(tight_obj.finish()))).is_ok()
+        let h4 = match svc.store.commit_tree(sess, h3, .None, tight, "tight maxFileBytes", true) {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; return }
+        }
+        let over_abc = import_model_asset_host(
+            mut svc,
+            "{\"session\":\"${sid}\",\"base\":\"${h4}\",\"id\":\"hero_hair_abc_over\",\"path\":\"assets/in/hero_hair.abc\",\"author\":\"GroomArtist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":6,\"childStrandsPerGuide\":3},\"requestKey\":\"w13-abc-hair-over\"}",
+        )
+        assert over_abc is .Err(engine.EngineFault { code: "file_too_large", .. })
+        let over_usd = import_model_asset_host(
+            mut svc,
+            "{\"session\":\"${sid}\",\"base\":\"${h4}\",\"id\":\"hero_hair_usd_over\",\"path\":\"assets/in/hero_hair.usda\",\"author\":\"GroomArtist\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cvsPerStrand\":8,\"childStrandsPerGuide\":2},\"requestKey\":\"w13-usd-hair-over\"}",
+        )
+        assert over_usd is .Err(engine.EngineFault { code: "file_too_large", .. })
     }
 }

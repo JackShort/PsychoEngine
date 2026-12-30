@@ -714,10 +714,40 @@ pub layer ImportersAssetCooker: engine.AssetCooker {
     }
 }
 
+priv fn try_import_hair_or_alembic_host(
+    mut _svc: engine.EngineService,
+    args_json: str,
+) -> Result<Option<str>, engine.EngineFault> needs { engine.Errands } {
+    let args = match engine.parse_json_obj(args_json) {
+        .Ok(v) => move v
+        .Err(_) => return .Ok(.None)
+    }
+    let .Some(raw_path) = engine.j_opt_str(args, "path") else { return .Ok(.None) }
+    let norm = raw_path.replace("\\", "/")
+    let lower = std.text.ascii_lower_str(norm)
+    let is_abc = lower.ends_with(".abc")
+    let is_usd = lower.ends_with(".usd") || lower.ends_with(".usda") || lower.ends_with(".usdc") || lower.ends_with(".usdz")
+    if !is_abc && !is_usd { return .Ok(.None) }
+    let is_hair = match args.get_view("settings") {
+        .Some(s) => (engine.j_opt_str(s, "kind") ?? "") == "hair"
+        .None => false
+    }
+    if is_abc || is_hair {
+        return .Err(engine.EngineFault.new(
+            "plugin_pending",
+            "${raw_path}: Alembic / hair groom cooking requires the 'importers' plugin, which is not compiled into this custom pe binary",
+        ))
+    }
+    .Ok(.None)
+}
+
 pub fn import_model_asset_host(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
     // One route for direct, resident, SDK and custom authoring calls.
     // Decoding uses the native codec service only in the child.
     svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
@@ -742,6 +772,9 @@ pub fn import_asset_host_full(
     mut svc: engine.EngineService,
     args_json: str,
 ) -> Result<str, engine.EngineFault> needs { engine.Errands, pe.ffi.codecs.CodecsRaw, engine.AssetCooker } {
+    if try_import_hair_or_alembic_host(mut svc, args_json)? is .Some(reply) {
+        return .Ok(reply)
+    }
     svc.import_asset_with_host(args_json)
 }
 "#

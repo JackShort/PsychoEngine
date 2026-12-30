@@ -4432,6 +4432,78 @@ priv fn open_window_graphics(
     .Err(choices.verdict())
 }
 
+priv fn desktop_is_hgrm_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 64u64
+        && bytes[0u64] == 72u8 && bytes[1u64] == 71u8
+        && bytes[2u64] == 82u8 && bytes[3u64] == 77u8
+}
+
+priv fn desktop_try_read_hgrm_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(raw) => if desktop_is_hgrm_bytes(raw.view_of()) { .Some(move raw) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Loads all stored `"format": "hair"` (and entity `hairGroom.asset`) `HGRM` blobs from a project
+/// folder on disk (`.engine/blobs/<digest>`, `assets/data/<digest>.hair`, `assets/hair/<id>.hgrm`,
+/// `hair/<id>.hgrm`) so live desktop `pe play` mounts real imported `.abc`/`.usda` grooms!
+pub fn desktop_load_project_hair_assets(
+    root: str,
+    project: world.Project,
+) -> pe_codec.SortedMap<Vec<u8>> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..project.assets.len() {
+        let .Some(a) = project.assets.val_at_view(i) else { continue }
+        if a.format != "hair" { continue }
+        let aid = project.assets.keys_view()[i].clone()
+        if out.contains(aid) { continue }
+        let found: Option<Vec<u8>> = match asset_bytes(root, a) {
+            .Ok(b) => if desktop_is_hgrm_bytes(b.view_of()) { .Some(move b) } else { .None }
+            .Err(_) => .None
+        }
+        if found is .None && !a.digest.is_empty() {
+            found = desktop_try_read_hgrm_file("${root}/.engine/blobs/${a.digest}")
+        }
+        if found is .None && !a.source.is_empty() {
+            found = desktop_try_read_hgrm_file("${root}/${a.source}")
+        }
+        if found is .None {
+            found = desktop_try_read_hgrm_file("${root}/assets/hair/${aid}.hgrm")
+        }
+        if found is .None {
+            found = desktop_try_read_hgrm_file("${root}/hair/${aid}.hgrm")
+        }
+        if move found is .Some(raw) {
+            let _ = out.insert(move aid, move raw)
+        }
+    }
+    for ei in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[ei]
+        for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+            if e.custom_json.get_view(key) is .Some(raw) {
+                if (try std.json.Value.parse(raw)) is .Ok(v) {
+                    if v.get_view("asset") is .Some(av) && av.as_str() is .Some(aid) && !aid.is_empty() && !out.contains(aid) {
+                        let found: Option<Vec<u8>> = desktop_try_read_hgrm_file("${root}/assets/hair/${aid}.hgrm")
+                        if found is .None { found = desktop_try_read_hgrm_file("${root}/hair/${aid}.hgrm") }
+                        if move found is .Some(hb) { let _ = out.insert(aid.clone(), move hb) }
+                    }
+                }
+            }
+            if e.plugin_data.get_view(key) is .Some(raw) {
+                if (try std.json.Value.parse(raw)) is .Ok(v) {
+                    if v.get_view("asset") is .Some(av) && av.as_str() is .Some(aid) && !aid.is_empty() && !out.contains(aid) {
+                        let found: Option<Vec<u8>> = desktop_try_read_hgrm_file("${root}/assets/hair/${aid}.hgrm")
+                        if found is .None { found = desktop_try_read_hgrm_file("${root}/hair/${aid}.hgrm") }
+                        if move found is .Some(hb) { let _ = out.insert(aid.clone(), move hb) }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
 priv fn LiveWindowPicture.open_sealed(
     move prepared: LiveSealedScene,
     mut backend: NativeGpuBackend,
@@ -4450,10 +4522,12 @@ priv fn LiveWindowPicture.open_sealed(
     let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
     let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
     let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
+    let hair_assets = pe_stage.stage_load_hair_assets_from_manifest(pack.project, manifest, pack.prefix)
     let opts = pe_stage.SceneOptions {
         gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
         pages: .Some(rp.live.geometry_budget),
         notes: backend.material_notes(),
+        hair_assets: move hair_assets,
     }
     let pack_lacks = issue_lines(pack.issues)
     match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
@@ -4615,10 +4689,12 @@ priv fn LiveWindowPicture.open_project(
                 let keeper = backend.open_keeper(size[0u64], size[1u64], limits)
                 let traced_preview = build_traced_scene_from_pack(pack, backend.largest_binding(), !rp.choice.tier.is_compact())
                 let (mt_enabled, mt_scene_json, ray_scene_opt) = prepare_ray_queries(mut backend, mut keeper, traced_preview, rp.choice.tier.is_compact())
+                let hair_assets = desktop_load_project_hair_assets(root, pack.project)
                 let opts = pe_stage.SceneOptions {
                     gpu_cloth: true, drawn: size, shown: size, tier: rp.choice.tier, binding: backend.largest_binding(),
                     pages: .Some(rp.live.geometry_budget),
                     notes: backend.material_notes(),
+                    hair_assets: move hair_assets,
                 }
                 match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
                     .Ok(scene) => {
@@ -6546,5 +6622,51 @@ test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopbac
         assert last_rec.ack_tick == 2u32 && last_rec.ack_seq == 2u64
 
         session.close_multiplayer_client()
+    }
+}
+
+test "W13B-6: desktop_load_project_hair_assets loads stored HGRM hair blobs from .engine/blobs and assets/hair" {
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-desktop-w13b6-hair"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        assert (try std.sys.Fs.make_dir_all("${tmp}/.engine/blobs")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${tmp}/assets/hair")).is_ok()
+
+        let hgrm = Vec.filled<u8>(80u64, 0u8)
+        hgrm[0u64] = 72u8; hgrm[1u64] = 71u8; hgrm[2u64] = 82u8; hgrm[3u64] = 77u8
+        hgrm[4u64] = 1u8; hgrm[8u64] = 3u8; hgrm[12u64] = 9u8; hgrm[16u64] = 6u8
+        let dig = pe_codec.hex_encode(std.hash.blake3(hgrm.view_of()))
+        assert (try std.sys.Fs.write("${tmp}/.engine/blobs/${dig}", hgrm)).is_ok()
+
+        let hgrm2 = Vec.filled<u8>(80u64, 0u8)
+        hgrm2[0u64] = 72u8; hgrm2[1u64] = 71u8; hgrm2[2u64] = 82u8; hgrm2[3u64] = 77u8
+        hgrm2[4u64] = 1u8; hgrm2[8u64] = 4u8; hgrm2[12u64] = 12u8; hgrm2[16u64] = 8u8
+        assert (try std.sys.Fs.write("${tmp}/assets/hair/side_hair.hgrm", hgrm2)).is_ok()
+
+        let scene = world.SceneData.new("main")
+        let e = world.Entity.new("hero", "Hero")
+        let _ = e.custom_json.insert("hairGroom", r#"{"asset":"side_hair"}"#)
+        scene.entities.push(move e)
+        let proj = world.Project.new(world.Game.default("desk_hair", "Desk Hair"), move scene)
+        let _ = proj.assets.insert("hero_hair", world.Asset {
+            digest: dig.clone()
+            format: "hair"
+            source: "assets/data/${dig}.hair"
+            license: "CC0-1.0"
+            author: "GroomArtist"
+            distribute: true
+            bytes: hgrm.len()
+            settings: "{}"
+            surface: .None
+        })
+
+        let loaded = desktop_load_project_hair_assets(tmp, proj)
+        assert loaded.contains("hero_hair")
+        assert loaded.contains("side_hair")
+        let .Some(b1) = loaded.get_view("hero_hair") else { assert false; return }
+        let .Some(b2) = loaded.get_view("side_hair") else { assert false; return }
+        assert std.bytes.eq(b1.view_of(), hgrm.view_of())
+        assert std.bytes.eq(b2.view_of(), hgrm2.view_of())
     }
 }

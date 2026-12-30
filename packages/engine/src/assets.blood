@@ -6,7 +6,7 @@ namespace engine
 /// The project's limit still applies to the final bytes put in the project.
 pub const LOCAL_CONVERSION_BYTES: u64 = 384u64 * 1024u64 * 1024u64
 
-fn raw_asset_limit(max_file: u64, ending: str, kind: str, stream: bool) -> u64 {
+pub fn raw_asset_limit(max_file: u64, ending: str, kind: str, stream: bool) -> u64 {
     if stream { return 0xffff_ffffu64 }
     if kind == "surface" || (kind != "profile" && is_model_source_ending(ending)) {
         if max_file < LOCAL_CONVERSION_BYTES { return LOCAL_CONVERSION_BYTES }
@@ -14,7 +14,7 @@ fn raw_asset_limit(max_file: u64, ending: str, kind: str, stream: bool) -> u64 {
     max_file
 }
 
-fn source_allowance(p: Project) -> world.ResolvedAssetBudgets {
+pub fn source_allowance(p: Project) -> world.ResolvedAssetBudgets {
     if p.files.files.get_view("game.json") is .Some(g) { return world.source_asset_budgets(g.text) }
     world.ResolvedBudgets.default().assets
 }
@@ -39,6 +39,7 @@ pub fn is_supported_asset_format(fmt: str) -> bool {
         || fmt == "profile"
         || fmt == "light"
         || fmt == "volume"
+        || fmt == "hair"
 }
 
 // Slots identify packets on disk. Reject fractions, overflow and out-of-range
@@ -179,6 +180,20 @@ pub fn check_distribution_rights(p: Project) -> Result<(), EngineFault> {
             }
         }
     }
+    for e in p.scene.entities {
+        for key in ["hairGroom", "hair_groom", "liveGroom", "groom"] {
+            if e.components.get_view(key) is .Some(raw) {
+                if j_opt_str(object_value(raw), "asset") is .Some(aid) {
+                    if p.assets.get_view(aid) is .Some(a) && !a.distribute {
+                        return .Err(EngineFault.new(
+                            "rights_denied",
+                            "asset '${aid}' lacks permission to distribute with the exported game",
+                        ))
+                    }
+                }
+            }
+        }
+    }
     .Ok(())
 }
 
@@ -312,7 +327,7 @@ test "surface asset validation keeps high slots and rejects aliases and malforme
 test "local conversion file limits honor project budgets separately from stored assets" {
     let web = world.DEFAULT_ASSET_MAX_FILE_BYTES
     let large = 425u64 * 1024u64 * 1024u64
-    for ext in ["glb", "gltf", "obj", "fbx", "usdz", "zip"] {
+    for ext in ["glb", "gltf", "obj", "fbx", "abc", "usdz", "zip"] {
         assert raw_asset_limit(web, ext, "", false) == 384u64 * 1024u64 * 1024u64
         assert raw_asset_limit(large, ext, "", false) == large
     }
@@ -321,4 +336,35 @@ test "local conversion file limits honor project budgets separately from stored 
     assert raw_asset_limit(web, "png", "", false) == web
     assert raw_asset_limit(web, "wav", "", true) == 0xffff_ffffu64
     assert raw_asset_limit(world.UNLIMITED_BYTES, "glb", "", false) == world.UNLIMITED_BYTES
+}
+
+test "W13B-6: hair format and .abc sources are first-class in validation, rights, and build_plan" {
+    assert is_supported_asset_format("hair")
+    assert is_model_source_ending("abc")
+
+    let p = Project.blank("hair-valid", "Hair Valid")
+    let payload = Vec.filled<u8>(80u64, 0u8)
+    payload[0u64] = 72u8; payload[1u64] = 71u8; payload[2u64] = 82u8; payload[3u64] = 77u8
+    payload[4u64] = 1u8
+    let .Ok(rec) = import_asset_bytes(mut p, "hero-hair", "hair", payload.view_of(), "GroomArtist", "CC0-1.0", true, "{\"strandCount\":16}") else {
+        assert false
+        return
+    }
+    assert rec.format == "hair"
+    assert rec.source == canonical_asset_source(rec.digest, "hair")
+    assert validate_assets_list(p).is_empty()
+    assert p.validate().is_ok()
+    assert check_distribution_rights(p).is_ok()
+    let .Ok(plan) = build_plan_memory(p, "r-hair", true) else { assert false; return }
+    assert plan.contains("\"deliverable\":true") && plan.contains("\"hero-hair\"")
+
+    // Referencing a non-distributable hair asset in an entity hairGroom fails distribution rights cleanly.
+    let .Ok(_) = import_asset_bytes(mut p, "private-hair", "hair", payload.view_of(), "GroomArtist", "Proprietary", false, "{}") else {
+        assert false
+        return
+    }
+    let e = EntityDoc.new("hero", "Hero")
+    let _ = e.components.insert("hairGroom", "{\"asset\":\"private-hair\"}")
+    p.scene.entities.push(move e)
+    assert check_distribution_rights(p) is .Err(EngineFault { code: "rights_denied", .. })
 }
