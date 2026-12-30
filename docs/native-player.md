@@ -445,6 +445,7 @@ psychoengine-player [content] [options]
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --live-stdin         Read JSON commands on stdin during interactive play.
+  --prepare-live DIR   Compile and validate source project libraries without opening a window.
   --dev-game PATH      Optional override manifest (`link.json`) or directory
                        (same as `PE_DEV_GAME`); ordinary projects auto-discover.
   --script FILE        Play scripted input, captures and inspections, then exit.
@@ -470,6 +471,14 @@ Start the player with `--live-stdin` to try a new build in the same window while
 ```sh
 target/native/psychoengine-player ./game/dist/native/content --live-stdin --data ./test-saves
 ```
+
+For a trusted **source project**, run the developer player separately before publishing a new folder. This moves the first Venom game and menu compilation out of the interactive window.
+
+```sh
+target/native/psychoengine-player --prepare-live ./game/next
+```
+
+Use the same player, toolchain, developer overrides and `PE_SCRIPT_CACHE` as the running game. The helper reads `game.json`, opens the cached libraries to validate them, then exits without ticking the game or touching saves. A successful call exits with code zero and prints `prepared_live=<build> game=<bool> menu=<bool>`. Each flag indicates whether a dynamic library was prepared. Keep this folder unchanged through the swap. A failure leaves the running player untouched. Sealed builds do not need this step.
 
 Send one UTF-8 JSON object per line on standard input. First send `{"op":"status"}` and copy the reply's `build` into `fromBuild` below. Use an absolute path or a path relative to the player's working directory. Keep each sealed build in a separate folder and leave it there for rollback.
 
