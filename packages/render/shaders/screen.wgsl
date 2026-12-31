@@ -1599,14 +1599,38 @@ override holding:bool=true;
             if vm_has_both{stale=false;edge=true;support=true;hard_disocc=false;}
         }
     }
+    // Native reconstruction takes bilinear taps. At a thin foreground
+    // feature even the nearest tap can mix in sky and appear to uncover
+    // the background. Check the nearest tap's actual centre texel before
+    // rejecting the old layer. A moving or absent surface never qualifies.
+    // Retain zero initial weight until the shared-edge test below passes.
+    if !upscaling&&!vm_case&&jittered&&stale&&!edge&&depth_bend&&world_hd<min_d-tolerance
+        &&max_d-min_d>tolerance&&!moves&&screen_motion<.20&&reactive<.64{
+        let at_px=clamp(vec2i(best_uv*f.screen.xy),vec2i(0),img_max);
+        let exact_d=textureLoad(image,at_px,0).w;
+        if exact_d>0.&&exact_d<=world_hd+max(.06,.046*world_hd){
+            let exact_vel=textureLoad(vectors,at_px,0).xy;
+            let at_uv=(vec2f(at_px)+.5)*px;
+            if length((exact_vel-velocity)*f.screen.xy)<.44&&own_motion_from(at_uv,exact_d,exact_vel)<=.05{
+                min_d=exact_d;
+                support=true;
+            }
+        }
+    }
     let bg_reveal=!vm_case&&world_hd<min_d-tolerance;
     if bg_reveal{
         stale=true;
         support=false;
     }
 
+    // The slope allowance in edge assumes a plane. A thin silhouette
+    // can straddle both neighbours, making its own depth jump look like
+    // a steep slope. Consider that pair for the stationary edge test only
+    // when the old depth is still present within this footprint.
+    let supported_bend=stale&&depth_bend&&support&&!vm_case&&!moves&&screen_motion<.20
+        &&max_d-min_d>tolerance&&world_hd>=min_d-tolerance&&world_hd<=max_d+tolerance;
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
-    if ((edge&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
+    if (((edge||supported_bend)&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
         let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
@@ -1673,7 +1697,7 @@ override holding:bool=true;
     // Stationary thin silhouette edge guard (`!(parked && shared_edge)`) +
     // fine-depth disocclusion so near-wall movers never ghost and stationary
     // silhouettes never shimmer.
-    let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
+    let shared_edge=(edge||supported_bend)&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
         &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
     if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
     let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
@@ -1704,7 +1728,14 @@ override holding:bool=true;
         let delta=mean.x-previous_luma;
         let observed=(c_y.x-hist_y.x)*sign(delta);
         let signal=min(abs(delta)-.46*sigma.x,observed);
-        let lighting=select(smoothstep(.016,.065,signal/step_seen),0.,edge||depth_bend||moves);
+        // A stationary subpixel glint can move the centre and the mean
+        // together. Only the part of the change that the entire current
+        // footprint confirms is evidence of new illumination at rest.
+        // History clipping and the disjoint-neighbourhood test below
+        // still handle a moving shadow crossing a textured surface.
+        let confirmed=select(hist_y.x-hi_y.x,lo_y.x-hist_y.x,delta>0.);
+        let light_signal=select(signal,min(signal,confirmed),parked);
+        let lighting=select(smoothstep(.016,.065,light_signal/step_seen),0.,edge||depth_bend||moves);
         let off=max(lo_y-hist_y,hist_y-hi_y)/step_seen;
         let outside=max(off.x,max(off.y,off.z));
         let changed_light=max(lighting,select(0.,smoothstep(.012,.055,outside),!depth_bend&&(replaced||shifted)));
