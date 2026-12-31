@@ -1,55 +1,6 @@
 /// Authoring preview worker camera rig, environment, V1 track evaluation, and framing solver.
 namespace pe_player_desktop
 
-priv fn pwe_try_load_holding_bake(
-    root: str,
-    prep: PwePreparedScene,
-) -> Option<(art.KeptLight, Option<Vec<u8>>)> needs { std.sys.Fs } {
-    // Locate the project's baked light asset (preferring "baked-light", then any `format == "light"`).
-    let chosen_id: Option<str> = .None
-    let chosen_digest: str = ""
-    let chosen_source: str = ""
-    for i in 0u64..prep.proj_raw.assets.len() {
-        let .Some(aid) = prep.proj_raw.assets.key_at(i) else { continue }
-        let .Some(a) = prep.proj_raw.assets.val_at_view(i) else { continue }
-        if a.format != pe_stage.BAKED_LIGHT_FORMAT { continue }
-        if chosen_id is .None || aid == "baked-light" {
-            chosen_id = .Some(aid.to_owned())
-            chosen_digest = a.digest.clone()
-            chosen_source = a.source.clone()
-        }
-    }
-    let .Some(bake_id) = chosen_id else { return .None }
-    let .Some(bytes) = pwe_read_blob_bytes(root, chosen_digest, chosen_source) else { return .None }
-    let .Ok(kept) = art.KeptLight.read(bytes.view_of()) else { return .None }
-
-    // Verify staleness against unmodified authored scene (`around` fingerprint 1:1 with `scene.bake`)
-    let raw_game = std.json.Value.parse(prep.raw_texts.game) catch { std.json.Bad { .. } => return .None }
-    let raw_scene = std.json.Value.parse(prep.raw_texts.scene) catch { std.json.Bad { .. } => return .None }
-    let cur_around = pe_stage.compute_around_map(
-        prep.proj_raw, raw_game, raw_scene,
-        prep.raw_texts.materials, prep.raw_texts.instances, prep.raw_texts.functions, prep.raw_texts.assets,
-    )
-    if !pe_stage.baked_light_holds(kept, cur_around) {
-        return .None
-    }
-
-    // Load companion PBUV1 UV2 sidecar raw bytes (`settings.uvDigest`) for real GPU `path_baked_view`
-    let uv_bytes: Option<Vec<u8>> = .None
-    if prep.raw_texts.assets.get_view(bake_id) is .Some(atxt) {
-        if (try std.json.Value.parse(atxt)) is .Ok(av) {
-            if pwe_j_get(av, "settings") is .Some(sv) {
-                if pwe_j_str(sv, "uvDigest") is .Some(udig) && !udig.is_empty() {
-                    if (try std.sys.Fs.read("${root}/.engine/blobs/${udig}")) is .Ok(ub) {
-                        uv_bytes = .Some(move ub)
-                    }
-                }
-            }
-        }
-    }
-    .Some((move kept, move uv_bytes))
-}
-
 fn pwe_apply_environment(mut proj: world.Project, cam_opt: Option<std.json.Value>) -> bool {
     let .Some(co) = cam_opt else { return false }
     if !(co is .Object { .. }) { return false }
@@ -125,25 +76,6 @@ fn pwe_shot_light(proj: world.Project, cue: str, position: [f32; 3]) -> world.En
     let light = world.Entity.new(id, "Shot light")
     light.transform.translation = position
     move light
-}
-
-priv fn pwe_merge_json_objs(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
-    let ob = std.json.object()
-    let seen = std.Set.new<str>()
-    if overlay is .Object { keys: ok, values: ov } {
-        for i in 0u64..ok.len() {
-            let _ = seen.insert(ok[i].clone())
-            ob.push(ok[i], ov[i].clone())
-        }
-    }
-    if base is .Object { keys: bk, values: bv } {
-        for i in 0u64..bk.len() {
-            if !seen.contains(bk[i]) {
-                ob.push(bk[i], bv[i].clone())
-            }
-        }
-    }
-    ob.finish()
 }
 
 /// Applies per-level `terrain` and `environment` overrides from `game.play.levels.scenes[level_id]`
@@ -672,4 +604,3 @@ fn pwe_rig_eval_dolly(dolly: std.json.Value, u_in: f32) -> Option<(pe_math.Vec3,
     let curv_bank = pe_math.f32_clamp(acc.dot(lat) * 0.02f32 * auto_bank, -0.55f32, 0.55f32)
     .Some((pos, tang, authored_bank + curv_bank))
 }
-

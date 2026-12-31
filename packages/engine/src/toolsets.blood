@@ -6,32 +6,6 @@ fn is_toolset_command(op: str) -> bool {
     op == "toolset.list" || op == "toolset.schemas" || op == "toolset.load" || op == "toolset.unload" || op == "toolset.refresh"
 }
 
-fn EngineService.toolset_command(mut svc: EngineService, op: str, sess: Session, args: std.json.Value, args_json: str) -> Result<str, EngineFault> {
-    let before = svc.toolsets.domains_for(sess.id)
-    if op == "toolset.list" { return .Ok(std.json.encode<std.json.Value>(toolset_catalog(sess, before))) }
-    if op == "toolset.schemas" { return toolset_schemas(sess, before, args) }
-
-    let key = extract_request_key(args)?
-    let rhash = request_hash(args_json)
-    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-    let domains = j_opt_str_list(args, "domains")
-    let after = if op == "toolset.load" {
-        svc.toolsets.load_domains(sess.id, domains.view_of())?
-    } else if op == "toolset.unload" {
-        svc.toolsets.unload_domains(sess.id, domains.view_of())
-    } else {
-        // Only what this version still has
-        svc.toolsets.unload_domains(sess.id, missing_from(before, all_known_domains()).view_of())
-    }
-    let out = toolset_catalog(sess, after)
-    set_member(mut out, "added", texts_value(missing_from(after, before).view_of()))
-    set_member(mut out, "removed", texts_value(missing_from(before, after).view_of()))
-    let answer = std.json.encode<std.json.Value>(out)
-    let _ = svc.store.emit_event("toolset.changed", svc.actor, answer)
-    answer = svc.store.commit_receipt(svc.actor, op, key, rhash, answer)?
-    .Ok(answer)
-}
-
 /// What each open session had chosen when the service before ended. Replays `toolset.changed`
 /// events first, then overlays authoritative persisted rows from the SQLite `toolsets` table.
 pub fn ToolsetState.of_history(st: ProjectStore) -> ToolsetState {
@@ -62,67 +36,6 @@ pub fn ToolsetState.of_history(st: ProjectStore) -> ToolsetState {
     out
 }
 
-/// Those of `these` that `those` does not have.
-priv fn missing_from(these: Vec<str>, those: Vec<str>) -> Vec<str> {
-    let out = Vec.new<str>()
-    for i in 0u64..these.len() { if !those.contains(these[i]) { out.push(these[i].clone()) } }
-    out
-}
-
 priv fn may_use(sess: Session, c: CommandSpec) -> bool {
     match c.grant { .Some(g) => sess.grants.has(g), .None => true }
-}
-
-priv fn toolset_catalog(sess: Session, loaded: Vec<str>) -> std.json.Value {
-    let cmds = all_core_commands()
-    let names = all_known_domains()
-    let rows = Vec.new<std.json.Value>()
-    for i in 0u64..names.len() {
-        let count = 0u64
-        let permitted = 0u64
-        for k in 0u64..cmds.len() {
-            if cmds[k].domain != names[i] { continue }
-            count += 1u64
-            if may_use(sess, cmds[k]) { permitted += 1u64 }
-        }
-        let row = empty_object()
-        set_member(mut row, "domain", text_value(names[i]))
-        set_member(mut row, "count", std.json.Value.from_u64(count))
-        set_member(mut row, "permitted", std.json.Value.from_u64(permitted))
-        set_member(mut row, "loaded", std.json.Value.Bool { value: loaded.contains(names[i]) })
-        rows.push(move row)
-    }
-    let direct = Vec.new<str>()
-    for i in 0u64..cmds.len() { if is_main_tool(cmds[i].name) { direct.push(cmds[i].name.clone()) } }
-    let schema = registry_schema_digest()
-    let chosen = std.text.join(loaded, ",")
-    let out = empty_object()
-    set_member(mut out, "session", text_value(sess.id))
-    set_member(mut out, "domains", list_value(move rows))
-    set_member(mut out, "loaded", texts_value(loaded.view_of()))
-    set_member(mut out, "missing", texts_value(missing_from(loaded, names).view_of()))
-    set_member(mut out, "schema", text_value(schema))
-    set_member(mut out, "digest", text_value(pe_codec.digest_str("${schema}|${chosen}")))
-    set_member(mut out, "compact", texts_value(direct.view_of()))
-    set_member(mut out, "generic", text_value("call"))
-    move out
-}
-
-/// The commands that the session has as tools, each as `describe` tells it.
-priv fn toolset_schemas(sess: Session, loaded: Vec<str>, args: std.json.Value) -> Result<str, EngineFault> {
-    let cmds = all_core_commands()
-    let rows = Vec.new<str>()
-    for i in 0u64..cmds.len() {
-        let c = cmds[i]
-        if !is_main_tool(c.name) && !loaded.contains(c.domain) { continue }
-        let row = parse_json_obj(describe_topic_json(c.name)?)?
-        set_member(mut row, "mcp", text_value(c.name.replace(".", "_")))
-        set_member(mut row, "permitted", std.json.Value.Bool { value: may_use(sess, c) })
-        rows.push(std.json.encode<std.json.Value>(row))
-    }
-    let out = toolset_catalog(sess, loaded)
-    let digest = j_req_str(out, "digest")?
-    let page = paginate_rows(rows.view_of(), digest, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
-    overlay_json(mut out, parse_json_obj(page.to_json())?)
-    .Ok(std.json.encode<std.json.Value>(out))
 }

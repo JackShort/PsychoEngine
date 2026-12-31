@@ -494,25 +494,6 @@ pub fn gpu_path_trace_scene(
     gpu_path_trace_view(mut backend, mut lead, mut hist, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
 }
 
-/// Runs `gpu_path_trace_scene` while persisting multi-frame Temporal SVGF history across calls
-/// via `svgf_hist` (`force_reset = false` on matching resolution & scene epoch!).
-pub fn gpu_path_trace_scene_persistent(
-    mut backend: NativeGpuBackend,
-    mut svgf_hist: GpuSvgfHostHistory,
-    picture: pe_render.Picture,
-    proj: world.Project,
-    materials: Option<world.MaterialLibrary>,
-    limits_in: pe_render.PoolLimits,
-    move air_in: pe_render.FirstAir,
-    req_in: pe_path_tracer.PathTraceRequest,
-    extra_passes: [str],
-    cancel_path: Option<str>,
-) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
-    let loaded = TraceStream {}
-    let lead = PweFluidLead {}
-    gpu_path_trace_view(mut backend, mut lead, mut svgf_hist, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
-}
-
 /// The film job hands its renderer a private progress file. Publish only
 /// completed samples, throttled so a fast card spends little time on I/O.
 pub struct FilmTraceProgress {
@@ -1300,46 +1281,6 @@ pub fn gpu_path_render_baked_scene(
         compute_dispatches: total_dispatches
         validation_errors: total_val_errs
     })
-}
-
-/// Wrapper around `gpu_path_render_baked_scene` with macOS Metal `broken_off` lost-work retry.
-pub fn gpu_path_render_baked_with_retry(
-    mut s: PreviewWorkerSession,
-    mut picture: pe_render.Picture,
-    project_root: str,
-    proj: world.Project,
-    materials: Option<world.MaterialLibrary>,
-    limits_in: pe_render.PoolLimits,
-    move air_in: pe_render.FirstAir,
-    kept: art.KeptLight,
-    uv_sidecar_bytes: Option<Vec<u8>>,
-    tick: u32,
-    passes: [str] = [],
-) -> Result<GpuPathBakedOutput, str>
-needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
-    gpu_pt_repose_if_animated(mut picture, project_root, proj, s.backend, tick.to_f32() / world.HZ.to_f32())
-    let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
-    let air_slot: Option<pe_render.FirstAir> = .Some(move air_in)
-    for _attempt in 0u32..BROKEN_OFF_TRIES {
-        if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
-            s.backend.close()
-            s.backend = NativeGpuBackend.open_headless(picture.lens.width, picture.lens.height, .None)
-        }
-        let air_cur = match std.mem.replace(mut air_slot, Option<pe_render.FirstAir>.None) {
-            .Some(a) => move a
-            .None => pe_render.FirstAir.none()
-        }
-        let res = gpu_path_render_baked_scene(
-            mut s.backend, picture, proj, materials, limits_in,
-            move air_cur, kept, uv_sidecar_bytes.clone(), passes,
-        )
-        let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
-        if wr.completed_whole(losses_now, false) {
-            return res
-        }
-        s.broken_off_losses += 1u32
-    }
-    .Err(wr.exhausted_error())
 }
 
 /// Compare the rasterized level to the denoised path trace. Share geometry
