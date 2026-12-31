@@ -1381,8 +1381,9 @@ priv fn resolve_browser_component(
     cache_dir: str,
     move asset: ManagedBrowserAsset,
     custom: Option<str>,
-    strict_verify: bool,
-) -> Result<ResolvedBrowserComp, engine.EngineFault> needs { std.sys.Fs } {
+    action: str,
+) -> Result<ResolvedBrowserComp, engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let strict_verify = action != "status"
     let explicit = custom is .Some(_)
     let sha16 = engine.short_digest(asset.sha256, 16u64)
     let folder = "${cache_dir}/v1/${asset.kind}-${asset.version}-${sha16}"
@@ -1395,8 +1396,12 @@ priv fn resolve_browser_component(
     }
     let executable = asset.kind != "playwright"
     if !explicit && strict_verify {
-        if !(std.sys.Fs.exists(folder) catch { _ => false }) {
+        if action == "install" {
+            browser_install(asset, folder)?
+        } else if !(std.sys.Fs.exists(folder) catch { _ => false }) {
             return .Err(engine.EngineFault.new("browser_missing", "${asset.kind} not installed. Run browser install or configure explicit paths"))
+        } else {
+            browser_verify_tree(asset, folder)?
         }
     }
     let present = browser_file_usable(file, executable)
@@ -1457,15 +1462,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         }
         .None => resolve_browser_cache_dir()?
     }
-    let strict = action != "status"
-
-    let c_node = resolve_browser_component(cache_dir, move node_spec, explicit_browser_node(), strict)?
-    let c_pw = resolve_browser_component(cache_dir, move pw_spec, explicit_browser_playwright(), strict)?
+    let c_node = resolve_browser_component(cache_dir, move node_spec, explicit_browser_node(), action)?
+    let c_pw = resolve_browser_component(cache_dir, move pw_spec, explicit_browser_playwright(), action)?
     let chr_custom: Option<str> = match browser_override {
         .Some(b) => .Some(b.clone())
         .None => env_nonempty("CHROMIUM")
     }
-    let c_chr = resolve_browser_component(cache_dir, move chr_spec, chr_custom, strict)?
+    let c_chr = resolve_browser_component(cache_dir, move chr_spec, chr_custom, action)?
 
     let all_ready = c_node.ready && c_pw.ready && c_chr.ready
     let dl_bytes: u64 = 0u64

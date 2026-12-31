@@ -1,0 +1,320 @@
+/// Installs and checks the browser tools that `installation.blood` pins (`pe browser install|verify`).
+///
+/// The table compiled into the engine supplies every URL, size and digest. The system curl moves the
+/// bytes, as for Fab, and is trusted with nothing: an archive counts once its size and SHA-256 are the
+/// pinned ones. Unpacking happens here. No archive program, package manager or install script runs.
+namespace pe
+
+/// Most bytes one component may unpack to.
+priv const BROWSER_UNPACK_LIMIT: u64 = 1024u64 * 1024u64 * 1024u64
+priv const BROWSER_READ_STEP: u64 = 1024u64 * 1024u64
+
+priv fn browser_io_fault(what: str, path: str) -> engine.EngineFault {
+    engine.EngineFault.new("browser_install_failed", "Could not ${what} ${path}")
+}
+
+priv fn browser_archive_fault(what: str) -> engine.EngineFault {
+    engine.EngineFault.new("browser_archive_invalid", "Browser archive refused: ${what}")
+}
+
+/// Accepts normalized relative names only, so no member can leave the folder it is unpacked to.
+fn browser_member_safe(name: str) -> bool {
+    if name.is_empty() || name.contains("\\") || name.contains(":") || name.contains("\0") { return false }
+    let parts = name.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return false }
+    }
+    true
+}
+
+/// The digest of a folder: every file name in byte order with `f` and its SHA-256, or `l` and that of
+/// the target for a link. The same rows as `browser/archive.rs::tree` of the Rust engine.
+fn browser_tree_digest(rows: pe_codec.SortedMap<str>) -> str {
+    let h = pe_codec.Sha256Hasher.new()
+    for i in 0u64..rows.len() {
+        if rows.key_at(i) is .Some(name) && rows.val_at_view(i) is .Some(label) {
+            h.update_str(name)
+            h.update([0u8])
+            h.update_str(label)
+            h.update([10u8])
+        }
+    }
+    h.finish_hex()
+}
+
+/// Size and SHA-256 of a file, read in steps. A browser library alone has 250 MB.
+priv fn browser_file_digest(path: str) -> Result<(u64, str), engine.EngineFault> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => return .Err(browser_io_fault("read", path)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = pe_codec.Sha256Hasher.new()
+    let part = std.bytes.Bytes.with_capacity(BROWSER_READ_STEP)
+    let size = 0u64
+    loop {
+        part.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut part, BROWSER_READ_STEP) catch { _ => return .Err(browser_io_fault("read", path)) }
+        if n == 0u64 { break }
+        h.update(part.view_of())
+        size += n
+    }
+    .Ok((size, h.finish_hex()))
+}
+
+priv fn browser_tree_rows(root: str, below: str, mut rows: pe_codec.SortedMap<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let dir = if below.is_empty() { root.clone() } else { "${root}/${below}" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Err(browser_io_fault("list", dir)) }
+    for i in 0u64..entries.len() {
+        let name = if below.is_empty() { entries[i].name.clone() } else { "${below}/${entries[i].name}" }
+        let path = "${root}/${name}"
+        match entries[i].kind {
+            .Dir => browser_tree_rows(root, name, mut rows)?
+            .File => {
+                let (_, sha) = browser_file_digest(path)?
+                let _ = rows.insert(move name, "f${sha}")
+            }
+            .Symlink => {
+                let target = std.sys.Fs.read_link(path) catch { _ => return .Err(browser_io_fault("read", path)) }
+                let _ = rows.insert(move name, "l${pe_codec.sha256_str(target)}")
+            }
+            .Other => return .Err(browser_archive_fault("unexpected entry ${path}"))
+        }
+    }
+    .Ok(())
+}
+
+/// Hashes every installed file. A changed, missing or added file is refused.
+priv fn browser_verify_tree(asset: ManagedBrowserAsset, folder: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let rows = pe_codec.SortedMap.new<str>()
+    browser_tree_rows(folder, "", mut rows)?
+    if browser_tree_digest(rows) != asset.tree {
+        return .Err(engine.EngineFault.new(
+            "browser_changed",
+            "${asset.kind} does not match its pinned files at ${folder}. Move this folder aside and run browser install again"
+        ))
+    }
+    .Ok(())
+}
+
+/// Puts the pinned archive at `to`, from PSYCHOENGINE_BROWSER_ARCHIVES or its own host.
+priv fn browser_obtain(asset: ManagedBrowserAsset, to: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let parts = asset.url.split("/")
+    let name = parts[parts.len() - 1u64].clone()
+    let from = to.clone()
+    if env_nonempty("PSYCHOENGINE_BROWSER_ARCHIVES") is .Some(dir) {
+        from = "${dir}/${name}"
+        if !browser_file_usable(from, false) {
+            return .Err(engine.EngineFault.new("browser_archive_missing", "Missing pinned archive ${from}"))
+        }
+    } else {
+        if env_flag_truthy("PSYCHOENGINE_BROWSER_OFFLINE") || env_flag_truthy("PSYCHOENGINE_OFFLINE") {
+            return .Err(engine.EngineFault.new(
+                "browser_offline",
+                "${asset.kind} is not installed and downloads are off. Set PSYCHOENGINE_BROWSER_ARCHIVES or run browser install online"
+            ))
+        }
+        let cmd = match fab_http_client() {
+            .Ok(c) => c
+            .Err(_) => return .Err(engine.EngineFault.new(
+                "browser_download_failed",
+                "Downloads need the system curl. Install it or set PSYCHOENGINE_BROWSER_ARCHIVES"
+            ))
+        }
+        for arg in [
+            "--disable", "--silent", "--show-error", "--fail", "--globoff", "--proto", "=https", "--proto-redir", "=https",
+            "--location", "--max-redirs", "3", "--connect-timeout", "25", "--max-time", "600", "--retry", "2",
+            "--max-filesize", "${asset.bytes}", "--output", to.clone(), "--url", asset.url.clone()
+        ] { std.sys.arg(mut cmd, arg) }
+        std.sys.timeout(mut cmd, 1_900_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd) catch {
+            _ => return .Err(engine.EngineFault.new("browser_download_failed", "Could not run the system curl client"))
+        }
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            return .Err(engine.EngineFault.new(
+                "browser_download_failed",
+                "Could not download ${asset.url}: ${out.stderr.trim()}. For offline or managed networks use PSYCHOENGINE_BROWSER_ARCHIVES"
+            ))
+        }
+    }
+    // The bytes are read again from where they will be unpacked, after they stopped moving.
+    if from != to {
+        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {}) catch { _ => return .Err(browser_io_fault("copy", from)) }
+    }
+    let (size, sha) = browser_file_digest(to)?
+    if size != asset.bytes {
+        return .Err(browser_archive_fault("${name} has ${size} bytes in place of ${asset.bytes}"))
+    }
+    if sha != asset.sha256 { return .Err(browser_archive_fault("${name} has another SHA-256 than the pinned one")) }
+    .Ok(())
+}
+
+priv fn browser_u16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) }
+
+priv fn browser_u32(b: [u8], at: u64) -> u64 { browser_u16(b, at) | (browser_u16(b, at + 2u64) << 16u64) }
+
+/// Node comes with npm, which the engine never starts. Only its program and license are kept.
+priv fn browser_keeps(asset: ManagedBrowserAsset, name: str) -> bool {
+    if asset.kind != "node" { return true }
+    let parts = asset.entry.split("/")
+    name == asset.entry || name == "${parts[0u64]}/LICENSE"
+}
+
+priv fn browser_write_member(root: str, name: str, bytes: [u8], runs: bool, mut rows: pe_codec.SortedMap<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let path = "${root}/${name}"
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { _ => return .Err(browser_io_fault("create", path)) }
+    std.sys.Fs.make_dir_all(parent) catch { _ => return .Err(browser_io_fault("create", parent)) }
+    // A name that comes twice fails here, since the file is there already.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, if runs { 448u32 } else { 384u32 }) catch {
+        _ => return .Err(browser_io_fault("create", path))
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { _ => return .Err(browser_io_fault("write", path)) }
+    let _ = rows.insert(name.clone(), "f${pe_codec.sha256(bytes)}")
+    .Ok(())
+}
+
+priv fn browser_unzip(asset: ManagedBrowserAsset, b: [u8], root: str, mut rows: pe_codec.SortedMap<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    if b.len() < 22u64 { return .Err(browser_archive_fault("no ZIP directory")) }
+    // The directory record stands at the end, before a comment of at most 65,535 bytes.
+    let last = b.len() - 22u64
+    let first = if last > 65535u64 { last - 65535u64 } else { 0u64 }
+    let end = last
+    while browser_u32(b, end) != 0x06054b50u64 {
+        if end == first { return .Err(browser_archive_fault("no ZIP directory")) }
+        end -= 1u64
+    }
+    let count = browser_u16(b, end + 10u64)
+    let at = browser_u32(b, end + 16u64)
+    let left = BROWSER_UNPACK_LIMIT
+    let links = Vec.new<(str, str)>()
+    for _ in 0u64..count {
+        if at + 46u64 > end || browser_u32(b, at) != 0x02014b50u64 { return .Err(browser_archive_fault("broken ZIP directory")) }
+        let method = browser_u16(b, at + 10u64)
+        let crc = browser_u32(b, at + 16u64)
+        let packed = browser_u32(b, at + 20u64)
+        let size = browser_u32(b, at + 24u64)
+        let name_len = browser_u16(b, at + 28u64)
+        let mode = browser_u16(b, at + 40u64)
+        let local = browser_u32(b, at + 42u64)
+        let next = at + 46u64 + name_len + browser_u16(b, at + 30u64) + browser_u16(b, at + 32u64)
+        if next > end { return .Err(browser_archive_fault("broken ZIP directory")) }
+        let name = std.text.from_utf8_lossy(b[(at + 46u64)..(at + 46u64 + name_len)])
+        at = next
+        if name.ends_with("/") || !browser_keeps(asset, name) { continue }
+        if !browser_member_safe(name) { return .Err(browser_archive_fault("unsafe member name")) }
+        if size > left { return .Err(browser_archive_fault("it unpacks to more than 1 GiB")) }
+        left -= size
+        if local + 30u64 > b.len() || browser_u32(b, local) != 0x04034b50u64 { return .Err(browser_archive_fault("broken member ${name}")) }
+        let from = local + 30u64 + browser_u16(b, local + 26u64) + browser_u16(b, local + 28u64)
+        if from + packed > b.len() { return .Err(browser_archive_fault("broken member ${name}")) }
+        let raw = b[from..(from + packed)]
+        let inflated = Vec.new<u8>()
+        if method == 8u64 {
+            inflated = std.compress.deflate.inflate_raw(raw, size) catch { _ => return .Err(browser_archive_fault("broken member ${name}")) }
+        } else if method != 0u64 {
+            return .Err(browser_archive_fault("unknown compression of ${name}"))
+        }
+        let bytes = if method == 8u64 { inflated.view_of() } else { raw }
+        if bytes.len() != size || std.hash.crc32_from(0u32, bytes).to_u64() != crc {
+            return .Err(browser_archive_fault("broken member ${name}"))
+        }
+        if (mode & 0o170000u64) == 0o120000u64 {
+            let target = std.text.from_utf8_lossy(bytes)
+            if size >= 4096u64 || !browser_member_safe(target) { return .Err(browser_archive_fault("unsafe link ${name}")) }
+            let _ = rows.insert(name.clone(), "l${pe_codec.sha256(bytes)}")
+            links.push((move name, move target))
+        } else {
+            browser_write_member(root, name, bytes, (mode & 0o111u64) != 0u64, mut rows)?
+        }
+    }
+    // Links come last, so that no file is ever written through one.
+    for i in 0u64..links.len() {
+        let path = "${root}/${links[i].0}"
+        std.sys.Fs.symlink(links[i].1, path) catch { _ => return .Err(browser_io_fault("link", path)) }
+    }
+    .Ok(())
+}
+
+priv fn browser_tar_text(b: [u8], at: u64, most: u64) -> str {
+    let n = 0u64
+    while n < most && b[at + n] != 0u8 { n += 1u64 }
+    std.text.from_utf8_lossy(b[at..(at + n)])
+}
+
+priv fn browser_tar_number(b: [u8], at: u64, most: u64) -> Option<u64> {
+    let v = 0u64
+    let seen = false
+    for i in at..(at + most) {
+        if b[i] >= 48u8 && b[i] <= 55u8 { v = v * 8u64 + (b[i] - 48u8).to_u64(); seen = true }
+        else if seen { break }
+        else if b[i] != 32u8 { return .None }
+    }
+    if seen { .Some(v) } else { .None }
+}
+
+priv fn browser_untar(asset: ManagedBrowserAsset, b: [u8], root: str, mut rows: pe_codec.SortedMap<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let at = 0u64
+    while at + 512u64 <= b.len() && b[at] != 0u8 {
+        let .Some(size) = browser_tar_number(b, at + 124u64, 12u64) else { return .Err(browser_archive_fault("broken TAR header")) }
+        let .Some(mode) = browser_tar_number(b, at + 100u64, 8u64) else { return .Err(browser_archive_fault("broken TAR header")) }
+        let kind = b[at + 156u64]
+        let from = at + 512u64
+        if size > b.len() - from { return .Err(browser_archive_fault("broken TAR member")) }
+        let short = browser_tar_text(b, at, 100u64)
+        let ustar = b[at + 257u64] == 117u8 && b[at + 262u64] == 0u8
+        let above = if ustar { browser_tar_text(b, at + 345u64, 155u64) } else { "" }
+        let name = if above.is_empty() { short } else { "${above}/${short}" }
+        at = from + (size + 511u64) / 512u64 * 512u64
+        if kind == 53u8 || !browser_keeps(asset, name) { continue }
+        // Plain files only. The pinned archives have no other kind among what is kept.
+        if kind != 48u8 && kind != 0u8 { return .Err(browser_archive_fault("unexpected member ${name}")) }
+        if !browser_member_safe(name) { return .Err(browser_archive_fault("unsafe member name")) }
+        browser_write_member(root, name, b[from..(from + size)], (mode & 0o111u64) != 0u64, mut rows)?
+    }
+    .Ok(())
+}
+
+priv fn browser_unpack(asset: ManagedBrowserAsset, archive: str, root: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(archive) catch { _ => return .Err(browser_io_fault("read", archive)) }
+    let rows = pe_codec.SortedMap.new<str>()
+    if asset.url.ends_with(".zip") {
+        browser_unzip(asset, bytes.view_of(), root, mut rows)?
+    } else {
+        let tar = engine.gzip_decompress_bytes(bytes.view_of(), BROWSER_UNPACK_LIMIT)?
+        browser_untar(asset, tar.view_of(), root, mut rows)?
+    }
+    if browser_tree_digest(rows) != asset.tree {
+        return .Err(browser_archive_fault("${asset.kind} unpacked to other files than the pinned ones"))
+    }
+    .Ok(())
+}
+
+/// Installs one component at `folder`, or checks the one that is there. Everything is written beside it
+/// and renamed at the end, so a stopped install leaves nothing that looks installed.
+priv fn browser_install(asset: ManagedBrowserAsset, folder: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shelf = std.path.parent_in(std.path.host_flavor(), folder) catch { _ => return .Err(browser_io_fault("create", folder)) }
+    std.sys.Fs.make_dir_all(shelf) catch { _ => return .Err(browser_io_fault("create", shelf)) }
+    let door = std.sys.Fs.open("${shelf}/install.lock", std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        _ => return .Err(browser_io_fault("open", "${shelf}/install.lock"))
+    }
+    defer std.sys.Fs.close_quiet(move door)
+    std.sys.Fs.lock(door, std.os.FlockMode.Exclusive) catch { _ => return .Err(browser_io_fault("lock", "${shelf}/install.lock")) }
+    // Another install may have finished while this one waited.
+    if (std.sys.Fs.exists(folder) catch { _ => false }) { return browser_verify_tree(asset, folder) }
+    // Only the holder of the lock writes here, so what is there comes from an install that was stopped.
+    let stage = "${shelf}/.install-${asset.kind}"
+    std.sys.Fs.remove_tree(stage) catch { _ => return .Err(browser_io_fault("clear", stage)) }
+    std.sys.Fs.create_dir_mode(stage, 448u32) catch { _ => return .Err(browser_io_fault("create", stage)) }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let archive = "${stage}/download"
+    let unpacked = "${stage}/unpacked"
+    std.sys.Fs.create_dir_mode(unpacked, 448u32) catch { _ => return .Err(browser_io_fault("create", unpacked)) }
+    browser_obtain(asset, archive)?
+    browser_unpack(asset, archive, unpacked)?
+    std.sys.Fs.rename(unpacked, folder) catch { _ => return .Err(browser_io_fault("activate", folder)) }
+    .Ok(())
+}

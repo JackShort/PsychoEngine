@@ -1,0 +1,62 @@
+/// The archives of the browser tools: what is unpacked, and what is refused.
+namespace pe
+
+priv fn test_asset(url: str, tree: str) -> ManagedBrowserAsset {
+    ManagedBrowserAsset { kind: "playwright", version: "1", url: url.clone(), bytes: 0u64, sha256: "", entry: "package/index.mjs", tree: tree.clone() }
+}
+
+priv fn test_rows() -> pe_codec.SortedMap<str> {
+    let rows = pe_codec.SortedMap.new<str>()
+    let _ = rows.insert("package/index.mjs", "f${pe_codec.sha256_str("export {}")}")
+    let _ = rows.insert("package/lib/a.js", "f${pe_codec.sha256_str("let a = 1")}")
+    rows
+}
+
+priv fn test_files() -> pe_codec.SortedMap<Vec<u8>> {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("package/index.mjs", std.bytes.of_str("export {}"))
+    let _ = files.insert("package/lib/a.js", std.bytes.of_str("let a = 1"))
+    files
+}
+
+test "a browser archive cannot name a place outside its folder" {
+    for name in ["../bin", "/tmp/x", "a/./b", "a/../b", "C:/path", "a\\b", "con:stream", "//host", "a//b", ""] {
+        assert !browser_member_safe(name)
+    }
+    assert browser_member_safe("Versions/Current/Resources")
+}
+
+test "a pinned browser archive unpacks, and a changed file is found later" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("browser-unpack")
+        let asset = test_asset("https://example.test/a.zip", browser_tree_digest(test_rows()))
+        let archive = "${root}/a.zip"
+        assert (try std.sys.Fs.write(archive, engine.write_zip_archive(test_files()))).is_ok()
+        let out = "${root}/out"
+        assert browser_unpack(asset, archive, out) is .Ok(_)
+        assert browser_verify_tree(asset, out) is .Ok(_)
+
+        assert (try std.sys.Fs.write("${out}/package/lib/a.js", std.bytes.of_str("let a = 2"))).is_ok()
+        match browser_verify_tree(asset, out) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "browser_changed"
+        }
+    }
+}
+
+test "a browser archive with other files than the pinned ones is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_folder.fresh("browser-refuse")
+        let asset = test_asset("https://example.test/a.zip", browser_tree_digest(test_rows()))
+        let files = test_files()
+        let _ = files.insert("package/more.js", std.bytes.of_str("x"))
+        assert (try std.sys.Fs.write("${root}/more.zip", engine.write_zip_archive(files))).is_ok()
+        assert browser_unpack(asset, "${root}/more.zip", "${root}/more") is .Err(_)
+
+        let escape = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = escape.insert("../escaped.txt", std.bytes.of_str("x"))
+        assert (try std.sys.Fs.write("${root}/escape.zip", engine.write_zip_archive(escape))).is_ok()
+        assert browser_unpack(asset, "${root}/escape.zip", "${root}/in") is .Err(_)
+        assert !(std.sys.Fs.exists("${root}/escaped.txt") catch { _ => true })
+    }
+}
