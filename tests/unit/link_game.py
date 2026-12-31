@@ -281,6 +281,94 @@ pub fn step(mut s: State, mut _f: pe.Frame) { s.x += 1i64 }
         with self.assertRaisesRegex(ValueError, "level"):
             link_game.Link(self.root / "proj/link.json")
 
+    def test_sync_stage_skips_unchanged_files_preserves_mtimes_and_avoids_temp_copy(self):
+        repo = self.root / "repo"
+        stage = self.root / "stage"
+        self.write("repo/workspace.blood", 'Workspace { members: ["packages/*"] }\n')
+        self.write("repo/packages/engine/package.blood", 'Package { name: "engine", caps: [], deps: [] }\n')
+        self.write("repo/packages/engine/src/lib.blood", "namespace engine\npub fn x() -> i64 { 1i64 }\n")
+        self.write("repo/packages/engine/target/ignored.o", "ignored")
+        self.write("repo/packages/pe-linked/package.blood", 'Package { name: "pe-linked", caps: [], deps: [] }\n')
+        self.write("repo/packages/pe-linked/src/source.blood", "namespace pe_linked // stock\n")
+        self.write("repo/packages/pe-linked/src/checkpoint.blood", "namespace pe_linked // stock-cp\n")
+        if os.name != "nt":
+            (repo / "packages/engine/src/alias.blood").symlink_to("lib.blood")
+
+        self.write("game_proj/game.json", json.dumps({"schema": 1, "id": "fast-sync", "rules": "game"}))
+        self.write("game_proj/scripts/game.venom", """pub struct Level { pub n: i64 }
+pub struct State { pub s: i64 }
+pub fn level() -> Level { Level { n: 1i64 } }
+pub fn start(lv: Level) -> State { State { s: lv.n } }
+pub fn step(lv: Level, mut st: State, mut _f: pe.Frame) { st.s += lv.n }
+pub fn report(_lv: Level, st: State) -> str { "${st.s}" }
+""")
+        link = link_game.Link(self.root / "game_proj")
+        entries = ["workspace.blood", "packages/engine", "packages/pe-linked"]
+
+        # First sync copies engine files, writes generated overlays, skips target/ inside engine dir.
+        first = link_game.sync_stage(
+            repo, stage, entries, generated=link.overlay_files(repo), ignore_dirs=("target", ".git", ".cache")
+        )
+        self.assertGreater(first["copied"], 0)
+        self.assertGreater(first["written"], 0)
+        self.assertFalse((stage / "packages/engine/target").exists())
+        self.assertIn('Dep { name: "scripts"', (stage / "packages/pe-linked/package.blood").read_text())
+        self.assertTrue((stage / "packages/pe-linked/src/checkpoint.blood").read_text().startswith("/// Generated"))
+
+        # Preserve compiler state under stage/target and pin custom mtimes on generated files.
+        (stage / "target/linked-player-db").mkdir(parents=True)
+        (stage / "target/linked-player-db/cache").write_text("warm")
+        eng_file = stage / "packages/engine/src/lib.blood"
+        gen_file = stage / "packages/pe-linked/src/source.blood"
+        game_file = stage / "packages/scripts/src/game.venom.blood"
+        os.utime(gen_file, ns=(12345, 12345))
+        os.utime(game_file, ns=(23456, 23456))
+        eng_mtime_before = eng_file.stat().st_mtime_ns
+        self.assertEqual(eng_mtime_before, (repo / "packages/engine/src/lib.blood").stat().st_mtime_ns)
+
+        # Second identical sync: 0 copies, 0 writes, 0 prunes, 0 shutil.copy2 calls, all mtimes preserved!
+        with mock.patch.object(link_game.shutil, "copy2", side_effect=AssertionError("unexpected copy2")) as copy2_spy:
+            second = link_game.sync_stage(
+                repo, stage, entries, generated=link.overlay_files(repo), ignore_dirs=("target", ".git", ".cache")
+            )
+            copy2_spy.assert_not_called()
+        self.assertEqual(second["copied"], 0)
+        self.assertEqual(second["written"], 0)
+        self.assertEqual(second["pruned"], 0)
+        self.assertGreater(second["skipped"], 0)
+        self.assertEqual(eng_file.stat().st_mtime_ns, eng_mtime_before)
+        self.assertEqual(gen_file.stat().st_mtime_ns, 12345)
+        self.assertEqual(game_file.stat().st_mtime_ns, 23456)
+        self.assertEqual((stage / "target/linked-player-db/cache").read_text(), "warm")
+
+        # Editing one engine file copies ONLY that one file; removing an entry prunes stale files cleanly.
+        self.write("repo/packages/engine/src/lib.blood", "namespace engine\npub fn x() -> i64 { 2i64 }\n")
+        os.utime(repo / "packages/engine/src/lib.blood", ns=(eng_mtime_before + 1_000_000, eng_mtime_before + 1_000_000))
+        (stage / "packages/stale/old.blood").parent.mkdir(parents=True)
+        (stage / "packages/stale/old.blood").write_text("stale")
+        third = link_game.sync_stage(
+            repo, stage, entries, generated=link.overlay_files(repo), ignore_dirs=("target", ".git", ".cache")
+        )
+        self.assertEqual(third["copied"], 1)
+        self.assertEqual(third["written"], 0)
+        self.assertGreaterEqual(third["pruned"], 1)
+        self.assertIn("2i64", eng_file.read_text())
+        self.assertFalse((stage / "packages/stale").exists())
+        self.assertEqual(gen_file.stat().st_mtime_ns, 12345)
+        self.assertEqual((stage / "target/linked-player-db/cache").read_text(), "warm")
+
+        # Switching level: True -> False restores stock checkpoint.blood from repo!
+        self.write("game_proj/scripts/game.venom", """@derive(std.Json)
+pub struct State { pub s: i64 = 0i64 }
+pub fn step(mut st: State, mut _f: pe.Frame) { st.s += 1i64 }
+""")
+        link_no_level = link_game.Link(self.root / "game_proj")
+        self.assertFalse(link_no_level.level)
+        link_game.sync_stage(
+            repo, stage, entries, generated=link_no_level.overlay_files(repo), ignore_dirs=("target", ".git", ".cache")
+        )
+        self.assertIn("stock-cp", (stage / "packages/pe-linked/src/checkpoint.blood").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

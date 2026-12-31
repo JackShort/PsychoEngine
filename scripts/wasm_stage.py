@@ -27,17 +27,50 @@ RECORDER_ENTRY = "pe_player_recorder.main"
 RECORDER_FILE = "psychoengine-recorder" + (".exe" if os.name == "nt" else "")
 
 
-def prepare(root, stage):
-    (stage / "workspace.blood").write_text(
-        'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
-    )
+WEB_WORKSPACE_BLOOD = 'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
+
+
+def _web_stage_entries(root):
     # What the manifests link, and nothing else. A list by hand would miss the next package.
     folders = {p.relative_to(root).as_posix() for p in player_sources.linked(root, RECORDER)}
-    for path in ["pkg", *sorted(p for p in folders if not p.startswith("pkg/"))]:
-        shutil.copytree(root / path, stage / path, symlinks=True)
+    entries = ["pkg", *sorted(p for p in folders if not p.startswith("pkg/"))]
     for path in player_sources.PINS[player_sources.WEB_PLAYER]:
-        (stage / path).parent.mkdir(exist_ok=True)
-        shutil.copyfile(root / path, stage / path)
+        if (Path(root) / path).exists():
+            entries.append(path)
+    return entries
+
+
+def prepare(root, stage):
+    from link_game import sync_stage
+    sync_stage(
+        root,
+        stage,
+        _web_stage_entries(root),
+        generated={"workspace.blood": WEB_WORKSPACE_BLOOD.encode("utf-8")},
+        ignore_dirs=("target", ".git", ".cache"),
+    )
+
+
+def _with_linked_pkg_opt(compiler, link):
+    """Append `,{link.package}=3` to `--pkg-opt` for linked games while keeping engine packages cache-identical."""
+    pkg = getattr(link, "package", None) if link is not None else None
+    if not isinstance(pkg, str) or not pkg:
+        return list(compiler)
+    out = list(compiler)
+    for i, arg in enumerate(out):
+        if arg == "--pkg-opt" and i + 1 < len(out):
+            val = out[i + 1]
+            existing = {item.split("=", 1)[0] for item in val.split(",") if item}
+            if pkg not in existing:
+                out[i + 1] = f"{val},{pkg}=3" if val else f"{pkg}=3"
+            return out
+        if arg.startswith("--pkg-opt="):
+            val = arg.split("=", 1)[1]
+            existing = {item.split("=", 1)[0] for item in val.split(",") if item}
+            if pkg not in existing:
+                out[i] = f"--pkg-opt={val},{pkg}=3" if val else f"--pkg-opt={pkg}=3"
+            return out
+    return out
 
 
 def _child_env(command, cwd):
@@ -298,7 +331,7 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
                 fcntl.flock(lock, fcntl.LOCK_EX)
         link = None
         if os.environ.get("PE_LINK_GAME"):
-            from link_game import configured, lasting_stage
+            from link_game import Link, configured, lasting_sync
             link = configured()
         use_direct = bool(direct and link is None and (root / "workspace.blood").is_file())
 
@@ -316,13 +349,25 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
             mark_root = None
             if os.name == "nt":
                 windows_build.forget_killed_build(database / ".player-web.stage", [pending])
-
-            def fill(folder):
-                prepare(root, folder)
-                sources.update(player_sources.digests(folder, [player_sources.WEB_PLAYER]))
-                link.install(folder)
-
-            stage = resources.enter_context(lasting_stage(root, link, "web-threaded" if threaded else "web", fill))
+            # Compute stock engine source digests before link overlays pe-linked / pe-menu / game packages.
+            sources = player_sources.digests(root, [player_sources.WEB_PLAYER])
+            generated = {"workspace.blood": WEB_WORKSPACE_BLOOD.encode("utf-8")}
+            after_sync = None
+            if isinstance(link, Link):
+                generated.update(link.overlay_files(root))
+            else:
+                after_sync = link.install
+            stage = resources.enter_context(
+                lasting_sync(
+                    root,
+                    link,
+                    "web-threaded" if threaded else "web",
+                    _web_stage_entries(root),
+                    generated=generated,
+                    ignore_dirs=("target", ".git", ".cache"),
+                    after_sync=after_sync,
+                )
+            )
         else:
             stage = Path(resources.enter_context(temporary_directory(prefix="pe-player-web-stage.")))
             mark_root = None
@@ -382,24 +427,32 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
                 raw_out=raw_recorder,
             )
 
+        web_compiler = _with_linked_pkg_opt(compiler, link)
+
         def do_web():
             out_target = raw_wasm if raw_wasm is not None else wasm
-            run([*compiler, *web_store_args, "-o", str(out_target)], stage)
+            run([*web_compiler, *web_store_args, "-o", str(out_target)], stage)
             release_env.cleanup_publish_locks(out_target)
             if raw_wasm is not None:
                 release_env.clone_file(raw_wasm, wasm)
 
         can_parallel = (
-            use_direct
+            (use_direct or link is not None)
             and not threaded
-            and link is None
             and os.environ.get("PE_WASM_PARALLEL", "1") != "0"
         )
         if can_parallel:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futs = [pool.submit(fn) for fn in (do_transfer, do_recorder, do_web)]
-                for fut in futs:
-                    fut.result()
+            saved_jobserver = os.environ.get("BLOOD_JOBSERVER")
+            if os.name != "nt" and not saved_jobserver:
+                os.environ["BLOOD_JOBSERVER"] = "1"
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futs = [pool.submit(fn) for fn in (do_transfer, do_recorder, do_web)]
+                    for fut in futs:
+                        fut.result()
+            finally:
+                if os.name != "nt" and not saved_jobserver:
+                    os.environ.pop("BLOOD_JOBSERVER", None)
         else:
             # Compile the bootstrap and recorder before configuring an atomics-only toolchain.
             # The transfer module has to run even when shared memory is unavailable.

@@ -125,10 +125,15 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             self.assertTrue((cwd / "targets/player-desktop/src/main.blood").is_file())
             self.assertFalse((cwd / "targets/author-worker").exists())
             self.assertIn("fixture-pilot", (cwd / "packages/pe-linked/src/source.blood").read_text())
+            self.assertEqual(command[command.index("--opt") + 1], "1")
+            pkg_opt = command[command.index("--pkg-opt") + 1]
+            self.assertTrue(pkg_opt.startswith(player.LOCAL_HOT_PKGS))
+            self.assertIn(",fixture-pilot=3", pkg_opt)
             seen.append(selected)
             Path(command[command.index("-o") + 1]).write_bytes(b"stock image")
 
-        with mock.patch.dict(os.environ, env), mock.patch.object(player, "ROOT", self.root), \
+        clean_opt = {k: "" for k in ("PE_RELEASE_BUILD", "PE_NATIVE_OPT", "PE_BUILD_OPT", "PE_BUILD_LTO")}
+        with mock.patch.dict(os.environ, {**clean_opt, **env}), mock.patch.object(player, "ROOT", self.root), \
                 mock.patch.object(player.release_env, "tool_environment", return_value=env), \
                 mock.patch.object(player.subprocess, "run", side_effect=compile_player):
             with self.assertRaisesRegex(ValueError, "does not contain"):

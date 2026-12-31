@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 
 
@@ -1264,30 +1265,15 @@ pub fn report(s: {st}) -> str {{ {report_call} }}
         lines.append("}")
         return "\n".join(lines) + "\n"
 
-    def install(self, stage):
-        packages = stage / "packages"
-        for name in {key.split("/")[0] for key in self.files}:
-            (packages / name).mkdir(exist_ok=False)
-        for filename, data in self.files.items():
-            out = packages / filename
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data)
-        if self.menu:
-            self.install_menu(packages / "pe-menu")
-        link = packages / "pe-linked"
-        manifest = link / "package.blood"
-        old = manifest.read_text(encoding="utf-8")
+    def _pe_linked_manifest(self, old):
         needle = "deps: ["
         if old.count(needle) != 1:
             raise ValueError("Unexpected pe-linked dependencies")
-        write_utf8_lf(
-            manifest,
-            old.replace(needle, needle + '\n        Dep { name: "' + self.package + '", caps: [] }'),
-        )
+        return old.replace(needle, needle + '\n        Dep { name: "' + self.package + '", caps: [] }')
+
+    def _pe_linked_source(self):
         ns = self.namespace
         state = "Session" if self.level else self._state_type()
-        if self.level and self.state_mode == "recorded" and not self.enter_recorded_raw:
-            self.install_level(link)
         if self.state_mode == "json":
             source_body = self._json_source_body()
         elif self.enter_recorded_raw:
@@ -1310,9 +1296,7 @@ pub fn report(s: {st}) -> str {{ {report_call} }}
                 f"    }}\n"
                 f"}}\n"
             )
-        write_utf8_lf(
-            link / "src/source.blood",
-            f'''/// Generated from the build-time project manifest.
+        return f'''/// Generated from the build-time project manifest.
 namespace pe_linked
 
 priv const GAME: str = "{self.game}"
@@ -1320,14 +1304,11 @@ priv const RULES: str = "{self.rules}"
 priv const DIRECTIVE: str = r#"{self.script().strip()}"#
 
 {self.script()}
-{source_body}''',
-        )
+{source_body}'''
 
-    def install_level(self, root):
+    def _pe_linked_checkpoint(self):
         ns = self.namespace
-        write_utf8_lf(
-            root / "src/checkpoint.blood",
-            f"""/// Generated from the build-time project manifest. Game hooks only
+        return f"""/// Generated from the build-time project manifest. Game hooks only
 /// receive a read-only view of the level. Keep the live level across
 /// checkpoints, including a failed restore. Explicit drops release it.
 namespace pe_linked
@@ -1368,23 +1349,17 @@ fn restore_source(mut program: pe.BuiltIn<Source>, kept: u64) -> bool {{
     put_level(mut program.game, move level)
     ok
 }}
-""",
-        )
+"""
 
-    def install_menu(self, root):
-        manifest = root / "package.blood"
-        old = manifest.read_text(encoding="utf-8")
+    def _pe_menu_manifest(self, old):
         needle = "deps: ["
         if old.count(needle) != 1:
             raise ValueError("Unexpected pe-menu dependencies")
-        write_utf8_lf(
-            manifest,
-            old.replace(needle, needle + '\n        Dep { name: "' + self.menu + '", caps: [] }'),
-        )
+        return old.replace(needle, needle + '\n        Dep { name: "' + self.menu + '", caps: [] }')
+
+    def _pe_menu_linked(self):
         ns = self.menu_namespace
-        write_utf8_lf(
-            root / "src/linked.blood",
-            f'''/// Generated from the build-time project manifest.
+        return f'''/// Generated from the build-time project manifest.
 namespace pe_menu
 
 priv const ENTRY: str = "venom:{self.menu}"
@@ -1398,8 +1373,65 @@ priv fn linked_handle(
 ) -> Vec<std.json.Value> {{
     {ns}.handle(event, game, frame, mut state)
 }}
-''',
+'''
+
+    def overlay_files(self, source_root):
+        """Return `{rel_posix: bytes}` for linked packages and generated glue files.
+
+        Reads the stock `pe-linked` / `pe-menu` manifests from `source_root` without mutating it,
+        enabling direct incremental stage syncs with zero throwaway temp copies.
+        """
+        source_root = Path(source_root)
+        packages = source_root / "packages"
+        for name in {key.split("/")[0] for key in self.files}:
+            if (packages / name).exists():
+                raise FileExistsError(f"Linked package {name} collides with existing engine package")
+        files = {f"packages/{filename}": data for filename, data in self.files.items()}
+        if self.menu:
+            menu_manifest = (packages / "pe-menu/package.blood").read_text(encoding="utf-8")
+            files["packages/pe-menu/package.blood"] = (
+                self._pe_menu_manifest(menu_manifest).replace("\r\n", "\n").encode("utf-8")
+            )
+            files["packages/pe-menu/src/linked.blood"] = (
+                self._pe_menu_linked().replace("\r\n", "\n").encode("utf-8")
+            )
+        linked_manifest = (packages / "pe-linked/package.blood").read_text(encoding="utf-8")
+        files["packages/pe-linked/package.blood"] = (
+            self._pe_linked_manifest(linked_manifest).replace("\r\n", "\n").encode("utf-8")
         )
+        if self.level and self.state_mode == "recorded" and not self.enter_recorded_raw:
+            files["packages/pe-linked/src/checkpoint.blood"] = (
+                self._pe_linked_checkpoint().replace("\r\n", "\n").encode("utf-8")
+            )
+        files["packages/pe-linked/src/source.blood"] = (
+            self._pe_linked_source().replace("\r\n", "\n").encode("utf-8")
+        )
+        return files
+
+    def install(self, stage):
+        packages = stage / "packages"
+        for name in {key.split("/")[0] for key in self.files}:
+            (packages / name).mkdir(exist_ok=False)
+        for filename, data in self.files.items():
+            out = packages / filename
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+        if self.menu:
+            self.install_menu(packages / "pe-menu")
+        link = packages / "pe-linked"
+        manifest = link / "package.blood"
+        write_utf8_lf(manifest, self._pe_linked_manifest(manifest.read_text(encoding="utf-8")))
+        if self.level and self.state_mode == "recorded" and not self.enter_recorded_raw:
+            self.install_level(link)
+        write_utf8_lf(link / "src/source.blood", self._pe_linked_source())
+
+    def install_level(self, root):
+        write_utf8_lf(root / "src/checkpoint.blood", self._pe_linked_checkpoint())
+
+    def install_menu(self, root):
+        manifest = root / "package.blood"
+        write_utf8_lf(manifest, self._pe_menu_manifest(manifest.read_text(encoding="utf-8")))
+        write_utf8_lf(root / "src/linked.blood", self._pe_menu_linked())
 
 
 def configured():
@@ -1429,7 +1461,7 @@ def renew(new, stage):
                 continue
             if old.is_dir() and not old.is_symlink():
                 shutil.rmtree(old)
-            for parent in reversed(rel.parents[:-1]):
+            for parent in reversed(list(rel.parents)[:-1]):
                 if (stage / parent).is_symlink() or (stage / parent).is_file():
                     (stage / parent).unlink()
             old.parent.mkdir(parents=True, exist_ok=True)
@@ -1449,14 +1481,170 @@ def renew(new, stage):
                 path.unlink()
 
 
-@contextlib.contextmanager
-def lasting_stage(root, link, kind, fill):
-    """The folder in which the player of a game is compiled, the same one for every build.
+def _remove_dest(dst):
+    try:
+        st = dst.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(dst)
+    else:
+        try:
+            dst.unlink()
+        except PermissionError:
+            dst.chmod(0o600)
+            dst.unlink()
 
-    Venom keeps what it compiled beside the sources it belongs to, and a stock checkout is no place for a
-    game's. A new folder each time would mean to compile everything again. `fill` writes the sources into an
-    empty folder, and what differs from the last build goes into this one. A second build waits for the first.
+
+def _prepare_parents(stage, rel):
+    for parent in reversed(list(rel.parents)[:-1]):
+        p = stage / parent
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            p.unlink()
+    (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+
+
+def sync_stage(root, stage, entries, *, generated=None, ignore_dirs=()):
+    """Incrementally sync `entries` from `root` plus `generated` overlays directly into `stage`.
+
+    - Regular engine files use an O(stat) `(st_size, st_mtime_ns)` fast path with `shutil.copy2`
+      so unchanged engine files incur 0 bytes read/copied on repeat builds.
+    - Symlinks compare `os.readlink`.
+    - `generated` overlays (`{rel_posix: bytes}`) override any engine path and compare bytes so
+      untouched generated/linked files never bump mtime.
+    - Stale files/dirs in `stage` (excluding top-level `target/`) are pruned.
     """
+    root = Path(root)
+    stage = Path(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+    ignore_set = set(ignore_dirs)
+    generated_map = {Path(rel): data for rel, data in (generated or {}).items()}
+    wanted = set()
+    synced = set()
+    stats = {"copied": 0, "skipped": 0, "written": 0, "pruned": 0}
+
+    def sync_entry_path(src, rel):
+        wanted.add(rel)
+        wanted.update(rel.parents)
+        if rel in generated_map or rel in synced:
+            return
+        synced.add(rel)
+        dst = stage / rel
+        src_st = src.lstat()
+        try:
+            dst_st = dst.lstat()
+        except FileNotFoundError:
+            dst_st = None
+        if stat.S_ISLNK(src_st.st_mode):
+            target = os.readlink(src)
+            if dst_st is not None and stat.S_ISLNK(dst_st.st_mode) and os.readlink(dst) == target:
+                stats["skipped"] += 1
+                return
+            if dst_st is not None:
+                _remove_dest(dst)
+            _prepare_parents(stage, rel)
+            os.symlink(target, dst)
+            stats["copied"] += 1
+            return
+        if (
+            dst_st is not None
+            and stat.S_ISREG(dst_st.st_mode)
+            and dst_st.st_size == src_st.st_size
+            and dst_st.st_mtime_ns == src_st.st_mtime_ns
+        ):
+            stats["skipped"] += 1
+            return
+        if dst_st is not None:
+            _remove_dest(dst)
+        _prepare_parents(stage, rel)
+        shutil.copy2(src, dst)
+        stats["copied"] += 1
+
+    for entry in entries:
+        rel_entry = Path(entry)
+        src_entry = root / rel_entry
+        try:
+            entry_st = src_entry.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(entry_st.st_mode):
+            for folder, dirs, files in os.walk(src_entry):
+                here = Path(folder)
+                rel_dir = here.relative_to(root)
+                wanted.add(rel_dir)
+                wanted.update(rel_dir.parents)
+                dst_dir = stage / rel_dir
+                try:
+                    dst_dir_st = dst_dir.lstat()
+                except FileNotFoundError:
+                    dst_dir_st = None
+                if dst_dir_st is None or not stat.S_ISDIR(dst_dir_st.st_mode):
+                    if dst_dir_st is not None:
+                        _remove_dest(dst_dir)
+                    _prepare_parents(stage, rel_dir)
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                sym_dirs = []
+                next_dirs = []
+                for name in dirs:
+                    if name in ignore_set:
+                        continue
+                    if (here / name).is_symlink():
+                        sym_dirs.append(name)
+                    else:
+                        next_dirs.append(name)
+                dirs[:] = next_dirs
+                for name in (*files, *sym_dirs):
+                    path = here / name
+                    sync_entry_path(path, path.relative_to(root))
+        else:
+            sync_entry_path(src_entry, rel_entry)
+
+    for rel, data in sorted(generated_map.items()):
+        wanted.add(rel)
+        wanted.update(rel.parents)
+        dst = stage / rel
+        try:
+            dst_st = dst.lstat()
+        except FileNotFoundError:
+            dst_st = None
+        if (
+            dst_st is not None
+            and stat.S_ISREG(dst_st.st_mode)
+            and dst_st.st_size == len(data)
+            and dst.read_bytes() == data
+        ):
+            stats["skipped"] += 1
+            continue
+        if dst_st is not None:
+            _remove_dest(dst)
+        _prepare_parents(stage, rel)
+        dst.write_bytes(data)
+        stats["written"] += 1
+
+    for folder, dirs, files in os.walk(stage):
+        here = Path(folder)
+        if here == stage:
+            dirs[:] = [name for name in dirs if name != "target"]
+        for name in [*files, *dirs]:
+            path = here / name
+            if path.relative_to(stage) in wanted:
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+                dirs.remove(name)
+            else:
+                path.unlink()
+            stats["pruned"] += 1
+
+    return stats
+
+
+@contextlib.contextmanager
+def _stage_lock(root, link, kind):
     stage = Path(root) / "target/games" / link.game / "build" / kind
     stage.mkdir(parents=True, exist_ok=True)
     with (stage.parent / f".{kind}.lock").open("a+b") as lock:
@@ -1466,6 +1654,28 @@ def lasting_stage(root, link, kind, fill):
         else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
+        yield stage
+
+
+@contextlib.contextmanager
+def lasting_sync(root, link, kind, entries, *, generated=None, ignore_dirs=(), after_sync=None):
+    """Persistent linked-game build directory synced directly from `root` without a temp copy."""
+    with _stage_lock(root, link, kind) as stage:
+        sync_stage(root, stage, entries, generated=generated, ignore_dirs=ignore_dirs)
+        if after_sync is not None:
+            after_sync(stage)
+        yield stage
+
+
+@contextlib.contextmanager
+def lasting_stage(root, link, kind, fill):
+    """The folder in which the player of a game is compiled, the same one for every build.
+
+    Venom keeps what it compiled beside the sources it belongs to, and a stock checkout is no place for a
+    game's. A new folder each time would mean to compile everything again. `fill` writes the sources into an
+    empty folder, and what differs from the last build goes into this one. A second build waits for the first.
+    """
+    with _stage_lock(root, link, kind) as stage:
         with tempfile.TemporaryDirectory(dir=stage.parent, prefix=f".{kind}.") as new:
             fill(Path(new))
             renew(Path(new), stage)
@@ -1478,22 +1688,17 @@ def native_workspace(root, sources, kind="native"):
     if not link:
         yield root
         return
-
-    def fill(stage):
-        for rel in sources:
-            src = root / rel
-            dest = stage / rel
-            if src.is_file():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dest)
-            elif src.is_dir():
-                # Stage Venom sources and native libraries, skipping large
-                # Cargo outputs and intermediates outside the package graph.
-                shutil.copytree(src, dest, symlinks=True,
-                                ignore=shutil.ignore_patterns("target", ".git", ".cache"))
-        link.install(stage)
-
-    with lasting_stage(root, link, kind, fill) as stage:
+    generated = link.overlay_files(root) if isinstance(link, Link) else None
+    after_sync = None if isinstance(link, Link) else link.install
+    with lasting_sync(
+        root,
+        link,
+        kind,
+        sources,
+        generated=generated,
+        ignore_dirs=("target", ".git", ".cache"),
+        after_sync=after_sync,
+    ) as stage:
         yield stage
 
 

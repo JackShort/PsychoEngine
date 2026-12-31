@@ -130,7 +130,8 @@ run_dev() {
     shift
   done
   "$ROOT/scripts/wgpu.sh"
-  echo "==> [dev] venom check --all-errors (--slot test)"
+  echo "==> [dev] venom load --stage-only + check --all-errors (--slot test)"
+  run_venom_slot test load --stage-only .
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
   if [ "$use_vm" -eq 1 ]; then
     export BLOOD_TEST_VM=1
@@ -282,7 +283,8 @@ run_changed() {
   if [ "$target_count" -gt 0 ] || [ "$lint_count" -gt 0 ]; then
     require_venom
     "$ROOT/scripts/wgpu.sh"
-    echo "==> [changed] venom check --all-errors (packages, plugins, ffi, targets)"
+    echo "==> [changed] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
+    run_venom_slot test load --stage-only .
     run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
     if [ "$lint_count" -gt 0 ]; then
@@ -327,7 +329,7 @@ run_changed() {
       done < "$targets_tmp"
 
       list_rc=0
-      run_venom_slot test test --list --all-reaching "$@" > "$list_out" 2>&1 || list_rc=$?
+      run_venom_slot test test --list --read-only-store --all-reaching "$@" > "$list_out" 2>&1 || list_rc=$?
       if [ "$list_rc" -eq 0 ]; then
         picked=$(sed -n 's/.*picked=\([0-9][0-9]*\).*/\1/p' "$list_out" | tail -n 1)
         echo "==> [changed] venom test --$test_mode --all-reaching (${picked:-?} reaching test(s))"
@@ -372,7 +374,8 @@ run_fast() {
     exit 1
   }
   "$ROOT/scripts/wgpu.sh"
-  echo "==> [fast] venom check --all-errors (packages, plugins, ffi, targets)"
+  echo "==> [fast] venom load --stage-only + check --all-errors (packages, plugins, ffi, targets)"
+  run_venom_slot test load --stage-only .
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
   echo "==> [fast] venom lint correctness & static perf/structural guards (single read-only workspace lint pass)"
@@ -392,31 +395,29 @@ run_fast() {
 
   # The check and the tests also read the files of tests, so only a non-test build finds a program
   # that accidentally depends on `*_tests.blood` or `test_deps` (and verifies native FFI link).
-  # Align flags and persistent `.raw` outputs with `scripts/build.sh` and `scripts/native_player.py`
-  # so `--headless` and repeated checks get ~0.1s `build_product_hit` instead of rebuilding twice,
-  # and run all 3 isolated-slot builds concurrently via `BLOOD_JOBSERVER=1` when `VENOM_DB` is unset.
-  pe_opt_flags="--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off"
-  player_opt_flags="--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3 --fp-strict --lto off"
-  echo "==> [fast] venom build tiered --opt 2 --lto off (pe, player-desktop, author-worker)"
+  # Use `--dev --lto off --fp-strict` (~3x faster, ~5x less RAM) and `.dev.raw` output paths so
+  # release `.raw` caches used by `scripts/build.sh` and `scripts/native.sh` are never overwritten.
+  verify_opt_flags="--dev --lto off --fp-strict"
+  echo "==> [fast] venom build --dev --lto off --fp-strict (pe, player-desktop, author-worker)"
   exe=""
   is_win=0
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) exe=.exe; is_win=1 ;;
   esac
   mkdir -p "$ROOT/target/release" "$ROOT/target/native/authoring"
-  pe_raw="$ROOT/target/release/engine.raw$exe"
-  player_raw="$ROOT/target/native/psychoengine-player.raw$exe"
-  author_raw="$ROOT/target/native/authoring/psychoengine-player.raw$exe"
+  pe_raw="$ROOT/target/release/engine.dev.raw$exe"
+  player_raw="$ROOT/target/native/psychoengine-player.dev.raw$exe"
+  author_raw="$ROOT/target/native/authoring/psychoengine-player.dev.raw$exe"
   if [ "$is_win" -eq 0 ] && [ -z "${VENOM_DB:-}" ] && [ "${PE_CHECK_PARALLEL:-1}" != "0" ]; then
     export BLOOD_JOBSERVER="${BLOOD_JOBSERVER:-1}"
     # shellcheck disable=SC2086
-    run_venom_slot pe build pe.main $pe_opt_flags -o "$pe_raw" &
+    run_venom_slot pe build pe.main $verify_opt_flags -o "$pe_raw" &
     pid_pe=$!
     # shellcheck disable=SC2086
-    run_venom_slot player build pe_player_desktop.main $player_opt_flags -o "$player_raw" &
+    run_venom_slot player build pe_player_desktop.main $verify_opt_flags -o "$player_raw" &
     pid_player=$!
     # shellcheck disable=SC2086
-    run_venom_slot authoring build pe_player_authoring.main $player_opt_flags -o "$author_raw" &
+    run_venom_slot authoring build pe_player_authoring.main $verify_opt_flags -o "$author_raw" &
     pid_auth=$!
     rc_pe=0; rc_player=0; rc_auth=0
     wait "$pid_pe" || rc_pe=$?
@@ -428,11 +429,11 @@ run_fast() {
     if [ "$rc_auth" -ne 0 ]; then exit "$rc_auth"; fi
   else
     # shellcheck disable=SC2086
-    run_venom_slot pe build pe.main $pe_opt_flags -o "$pe_raw"
+    run_venom_slot pe build pe.main $verify_opt_flags -o "$pe_raw"
     # shellcheck disable=SC2086
-    run_venom_slot player build pe_player_desktop.main $player_opt_flags -o "$player_raw"
+    run_venom_slot player build pe_player_desktop.main $verify_opt_flags -o "$player_raw"
     # shellcheck disable=SC2086
-    run_venom_slot authoring build pe_player_authoring.main $player_opt_flags -o "$author_raw"
+    run_venom_slot authoring build pe_player_authoring.main $verify_opt_flags -o "$author_raw"
     rm -f "$pe_raw.publish.lock" "$player_raw.publish.lock" "$author_raw.publish.lock"
   fi
 
@@ -475,7 +476,8 @@ run_verify() {
 
 run_strict_lint() {
   require_venom
-  echo "==> [strict-lint] venom lint across all {packages,plugins,ffi,targets}"
+  echo "==> [strict-lint] venom load --stage-only + lint across all {packages,plugins,ffi,targets}"
+  run_venom_slot test load --stage-only .
   run_venom_lint_ro test packages/ plugins/ ffi/ targets/
 }
 
@@ -492,6 +494,7 @@ run_perf_guards() {
   if [ "$need_json" -eq 1 ]; then
     lint_json=$(mktemp "$ROOT/target/perf-lint-XXXXXX")
     trap 'rm -f "$lint_json"' EXIT INT TERM
+    run_venom_slot test load --stage-only .
     run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
     python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json" "$@"
     rm -f "$lint_json"

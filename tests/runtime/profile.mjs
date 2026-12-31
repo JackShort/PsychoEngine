@@ -189,6 +189,10 @@ export function startupTransfer(manifest,files,firstBytes){
   const wire=valid?Math.max(received+estimated,firstBytes):null
   return {wire,encoding,received,estimated,firstBytes,repeats,direct,estimates,records:files.length}
 }
+export function profileCheck(observed,expected,own=false){
+  return {assert:'profile',observed,pass:own?Boolean(observed):observed===expected}
+}
+
 // `show(label)` takes a picture of the menu and of the running game. A picture holds the page up, so a measurement has none.
 // With `own` the page keeps the quality that it chooses for a visitor.
 export async function profileRelease({page,report,url,manifest,args,transfer,show,own}){
@@ -341,7 +345,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
      const observed=manifest.counts[key]
      checks.push({assert:'counts.'+key,expected,observed,pass:JSON.stringify(expected)===JSON.stringify(observed)})
   }
-  checks.push({assert:'profile',observed:raw.load.profile,pass:raw.load.profile===report.profile})
+  checks.push(profileCheck(raw.load.profile,report.profile,own))
   if(portable){
      const state=await inspect()
      checks.push({assert:'player.errors',observed:[...state.errors,...(state.failure?[state.failure]:[])],pass:!state.errors.length&&!state.failure})

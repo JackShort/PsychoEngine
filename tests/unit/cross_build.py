@@ -338,6 +338,89 @@ def _is_valid_x64_dll(path):
     )
 
 
+def _pe_section_offset(data, sections, count, rva):
+    for i in range(count):
+        start, size, position = struct.unpack_from("<III", data, sections + 40 * i + 12)
+        if start <= rva < start + size:
+            return position + rva - start
+    raise ValueError("Unmapped Windows import table address")
+
+
+def windows_delay_imports(binary):
+    """Extract sorted lower-case delay-loaded DLL names from PE32+ data directory 13."""
+    data = Path(binary).read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise ValueError("Missing Windows executable header")
+    pe = struct.unpack_from("<I", data, 60)[0]
+    header = pe + 24
+    sections = header + struct.unpack_from("<H", data, pe + 20)[0]
+    count = struct.unpack_from("<H", data, pe + 6)[0]
+    num_dirs = struct.unpack_from("<I", data, header + 108)[0]
+    if num_dirs <= 13 or header + 112 + 14 * 8 > len(data):
+        return []
+    ddir, dlen = struct.unpack_from("<II", data, header + 112 + 13 * 8)
+    if not ddir or not dlen:
+        return []
+    dbase = _pe_section_offset(data, sections, count, ddir)
+    dlimit = min(len(data), dbase + max(dlen, 32))
+    dlls = set()
+    pos = dbase
+    while pos + 32 <= dlimit:
+        attrs, name_rva = struct.unpack_from("<II", data, pos)
+        if not name_rva:
+            break
+        if attrs & 1:
+            start = _pe_section_offset(data, sections, count, name_rva)
+            lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
+            dlls.add(lib)
+        pos += 32
+    return sorted(dlls)
+
+
+def plan_ir_smoke(target, package="engine", *, out_dir, env=None):
+    """Plan a `--emit ir --target <triple>` cross-target IR smoke compile command."""
+    cross.require(target in cross.TARGETS, f"Unsupported target: {target}")
+    pkg_key = "web" if target == WASM else package
+    cross.require(pkg_key in cross.PACKAGES, f"Unsupported package: {pkg_key}")
+    e = cross.release_env.tool_environment(os.environ if env is None else env)
+    venom = cross.resolve_venom_bin(e["VENOM_BIN"])
+    triple, _ = cross.TARGETS[target]
+    if target == WIN and cross.host_target() == WIN:
+        triple = "x86_64-pc-windows-msvc"
+    entry, _, _ = cross.PACKAGES[pkg_key]
+    store_args = cross.release_env.venom_store_args(e, slot=f"ir-smoke-{pkg_key}-{target}")
+    cmd = [
+        venom, "build", entry,
+        "--emit", "ir",
+        "--target", triple,
+        "--fp-strict",
+    ]
+    if target == WASM:
+        cmd.extend(["--wasm-stack-size", "4194304"])
+        e.pop("BLOOD_CPU", None)
+    cmd.extend([*store_args, "-o", str(Path(out_dir))])
+    return {
+        "target": target,
+        "triple": triple,
+        "package": pkg_key,
+        "entry": entry,
+        "output": str(Path(out_dir)),
+        "command": cmd,
+        "env": e,
+    }
+
+
+def verify_ir_smoke_dir(ir_dir, expected_triple):
+    """Verify a `--emit ir` output directory contains LLVM IR targeting `expected_triple`."""
+    ir_dir = Path(ir_dir)
+    files = sorted(ir_dir.rglob("*.ll"))
+    cross.require(bool(files), f"No .ll files emitted in {ir_dir}")
+    needle = f'target triple = "{expected_triple}"'
+    matched = [p.relative_to(ir_dir).as_posix() for p in files if needle in p.read_text(encoding="utf-8", errors="replace")]
+    cross.require(bool(matched), f"No emitted IR matched {needle} in {ir_dir}")
+    return {"files": len(files), "matched": len(matched), "triple": expected_triple}
+
+
 def windows_linkage(binary):
     """Inspect compiler runtime imports and linker flags in our PE32+ builds."""
     data = binary.read_bytes()
@@ -347,11 +430,7 @@ def windows_linkage(binary):
     count = struct.unpack_from("<H", data, pe + 6)[0]
 
     def offset(rva):
-        for i in range(count):
-            start, size, position = struct.unpack_from("<III", data, sections + 40 * i + 12)
-            if start <= rva < start + size:
-                return position + rva - start
-        raise ValueError("Unmapped Windows import table address")
+        return _pe_section_offset(data, sections, count, rva)
 
     directory, length = struct.unpack_from("<II", data, header + 120)
     base = offset(directory)
@@ -366,23 +445,8 @@ def windows_linkage(binary):
         lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
         dlls.add(lib)
 
-    # Also read delay-load imports (data directory 13, e.g. SDL3.dll) when present.
-    num_dirs = struct.unpack_from("<I", data, header + 108)[0]
-    if num_dirs > 13 and header + 112 + 14 * 8 <= len(data):
-        ddir, dlen = struct.unpack_from("<II", data, header + 112 + 13 * 8)
-        if ddir and dlen:
-            dbase = offset(ddir)
-            dlimit = min(len(data), dbase + max(dlen, 32))
-            pos = dbase
-            while pos + 32 <= dlimit:
-                attrs, name_rva = struct.unpack_from("<II", data, pos)
-                if not name_rva:
-                    break
-                if attrs & 1:
-                    start = offset(name_rva)
-                    lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
-                    dlls.add(lib)
-                pos += 32
+    delay_libs = windows_delay_imports(binary)
+    dlls.update(delay_libs)
 
     for lib in sorted(dlls):
         if lib.startswith(("libgcc", "libstdc++", "libwinpthread", "libc++")):
@@ -411,6 +475,8 @@ def windows_linkage(binary):
     result = dict(libraries=sorted(dlls), highEntropy=True, dynamicBase=True, nx=True)
     if bundled_runtime:
         result["bundledRuntime"] = bundled_runtime
+    if delay_libs:
+        result["delayLibraries"] = delay_libs
     return result
 
 
@@ -791,6 +857,120 @@ class LinuxGlibcCeilingTests(unittest.TestCase):
         self.assertLess(_compare_glibc_versions("2.2.5", "2.17"), 0)
         self.assertEqual(_compare_glibc_versions("2.39", "2.39.0"), 0)
         self.assertGreater(_compare_glibc_versions("2.39.1", "2.39"), 0)
+
+
+class WindowsDelayImportAndIrSmokeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _write_pe_with_delay_imports(self, path, imports, delay_imports):
+        write_pe(path)
+        body = bytearray(path.read_bytes()) + bytearray(2048)
+        # PE header at offset 64, optional header at 88, 1 section header at 88 + 240 = 328.
+        struct.pack_into("<H", body, 70, 1)
+        struct.pack_into("<H", body, 84, 240)
+        struct.pack_into("<H", body, 88 + 70, 0x160)
+        struct.pack_into("<I", body, 88 + 108, 16)  # NumberOfRvaAndSizes = 16
+        # Section .rdata: RVA 0x1000, size 0x600, raw offset 512.
+        sec = 88 + 240
+        body[sec:sec + 6] = b".rdata"
+        struct.pack_into("<III", body, sec + 12, 0x1000, 0x600, 512)
+        imp_off = 512
+        imp_len = (len(imports) + 1) * 20
+        struct.pack_into("<II", body, 88 + 112 + 1 * 8, 0x1000, imp_len)
+        delay_off = imp_off + imp_len + 16
+        delay_rva = 0x1000 + (delay_off - 512)
+        delay_len = (len(delay_imports) + 1) * 32
+        if delay_imports:
+            struct.pack_into("<II", body, 88 + 112 + 13 * 8, delay_rva, delay_len)
+        str_off = delay_off + delay_len + 16
+        for idx, name in enumerate(imports):
+            enc = name.encode("ascii") + b"\0"
+            body[str_off:str_off + len(enc)] = enc
+            struct.pack_into("<I", body, imp_off + idx * 20 + 12, 0x1000 + (str_off - 512))
+            str_off += len(enc)
+        for idx, name in enumerate(delay_imports):
+            enc = name.encode("ascii") + b"\0"
+            body[str_off:str_off + len(enc)] = enc
+            # ImgDelayDescr: grAttrs=1 (dlattrRva), rvaDLLName
+            struct.pack_into("<II", body, delay_off + idx * 32, 1, 0x1000 + (str_off - 512))
+            str_off += len(enc)
+        path.write_bytes(body)
+
+    def test_windows_delay_imports_require_bundled_valid_dlls_and_reject_runtime_dlls(self):
+        exe = self.root / "psychoengine-player.exe"
+        self._write_pe_with_delay_imports(exe, ["KERNEL32.dll"], ["SDL3.dll", "D3D12.dll"])
+        self.assertEqual(windows_delay_imports(exe), ["d3d12.dll", "sdl3.dll"])
+
+        # Missing SDL3.dll beside executable MUST fail inspection.
+        with self.assertRaisesRegex(ValueError, "Missing bundled runtime DLL beside executable: sdl3.dll"):
+            inspect_binary(WIN, exe)
+
+        # Corrupt / non-PE DLL beside executable MUST also fail inspection.
+        (self.root / "SDL3.dll").write_bytes(b"not-a-dll")
+        with self.assertRaisesRegex(ValueError, "Missing bundled runtime DLL beside executable: sdl3.dll"):
+            inspect_binary(WIN, exe)
+
+        # Valid x64 SDL3.dll beside executable passes (and D3D12.dll is a Windows builtin).
+        write_pe(self.root / "SDL3.dll", dll=True)
+        info = inspect_binary(WIN, exe)
+        self.assertEqual(info["libraries"], ["d3d12.dll", "kernel32.dll", "sdl3.dll"])
+        self.assertEqual(info["delayLibraries"], ["d3d12.dll", "sdl3.dll"])
+
+        # Forbidden compiler runtime DLL in DelayImport table MUST be refused.
+        self._write_pe_with_delay_imports(exe, ["KERNEL32.dll"], ["libstdc++-6.dll"])
+        with self.assertRaisesRegex(ValueError, "Unsatisfied compiler runtime DLL: libstdc\\+\\+-6.dll"):
+            inspect_binary(WIN, exe)
+
+    def test_cross_target_ir_smoke_command_planning_and_triple_verification(self):
+        fake_venom = self.root / "venom"
+        fake_venom.write_bytes(b"#!/bin/sh\n")
+        fake_store = self.root / "std-store"
+        fake_store.mkdir()
+        env = {
+            "VENOM_BIN": str(fake_venom),
+            "BLOOD_STD_STORE": str(fake_store),
+            "BLOOD_CPU": "native",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+        with mock.patch.object(cross.release_env, "tool_environment", side_effect=lambda _: dict(env)), \
+                mock.patch.object(cross, "host_target", return_value=MAC_ARM):
+            for target, (triple, _) in cross.TARGETS.items():
+                out_dir = self.root / "ir" / target
+                p = plan_ir_smoke(target, "desktop", out_dir=out_dir, env=env)
+                cmd = p["command"]
+                self.assertEqual(p["triple"], triple)
+                self.assertEqual(cmd[:2], [str(fake_venom), "build"])
+                self.assertEqual(cmd[cmd.index("--emit") + 1], "ir")
+                self.assertEqual(cmd[cmd.index("--target") + 1], triple)
+                self.assertIn("--fp-strict", cmd)
+                self.assertEqual(cmd[cmd.index("-o") + 1], str(out_dir))
+                slot = cmd[cmd.index("--slot") + 1]
+                self.assertTrue(slot.startswith("ir-smoke-"))
+                if target == WASM:
+                    self.assertEqual(p["entry"], "player-web")
+                    self.assertIn("--wasm-stack-size", cmd)
+                    self.assertNotIn("BLOOD_CPU", p["env"])
+                else:
+                    self.assertEqual(p["entry"], "pe_player_desktop.main")
+
+                # Verify IR output directory validation matches expected triple and rejects wrong triples.
+                out_dir.mkdir(parents=True)
+                (out_dir / "shard0.ll").write_text(f'target triple = "{triple}"\ndefine void @f() {{ ret void }}\n')
+                checked = verify_ir_smoke_dir(out_dir, triple)
+                self.assertEqual(checked, {"files": 1, "matched": 1, "triple": triple})
+                with self.assertRaisesRegex(ValueError, "No emitted IR matched"):
+                    verify_ir_smoke_dir(out_dir, "riscv64-unknown-none")
+
+            # Explicit VENOM_DB overrides --slot cleanly.
+            custom_db = self.root / "ir-db"
+            env_db = dict(env, VENOM_DB=str(custom_db))
+            with mock.patch.object(cross.release_env, "tool_environment", return_value=env_db):
+                p_db = plan_ir_smoke(LINUX_X64, "engine", out_dir=self.root / "ir-linux", env=env_db)
+                self.assertEqual(p_db["command"][p_db["command"].index("--db") + 1], str(custom_db))
+                self.assertNotIn("--slot", p_db["command"])
 
 
 if __name__ == "__main__":

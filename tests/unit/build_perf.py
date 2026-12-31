@@ -121,7 +121,7 @@ class LibLlvmAndExternalCacheTests(unittest.TestCase):
             fake_home.mkdir()
             env = {
                 k: v for k, v in os.environ.items()
-                if k not in ("BLOOD_LIBLLVM", "BLOOD_CACHE_DIR", "BLOOD_DB", "_PE_WITH_ENV")
+                if k not in ("BLOOD_LIBLLVM", "BLOOD_CACHE_DIR", "BLOOD_DB", "BLOOD_CC", "BLOOD_DEV_CC", "_PE_WITH_ENV")
             }
             env["HOME"] = str(fake_home)
             env["XDG_CACHE_HOME"] = str(fake_home / ".cache")
@@ -132,6 +132,7 @@ class LibLlvmAndExternalCacheTests(unittest.TestCase):
                     sys.executable, "-B", "-c",
                     "import json, os; print(json.dumps({"
                     "'libllvm': os.environ.get('BLOOD_LIBLLVM', ''), "
+                    "'dev_cc': os.environ.get('BLOOD_DEV_CC', ''), "
                     "'cache': os.environ.get('BLOOD_CACHE_DIR', ''), "
                     "'has_blood_db': 'BLOOD_DB' in os.environ}))",
                 ],
@@ -147,6 +148,17 @@ class LibLlvmAndExternalCacheTests(unittest.TestCase):
             if sys.platform == "darwin" and Path("/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib").is_file():
                 self.assertTrue(Path(data["libllvm"]).is_file())
                 self.assertNotEqual(Path(data["libllvm"]).name, "libLLVM-C.dylib")
+                self.assertEqual(data["dev_cc"], "libllvm")
+
+            # Explicit BLOOD_DEV_CC or BLOOD_CC must never be overwritten by with-env or tool_environment.
+            if sys.platform == "darwin":
+                with mock.patch.object(release_env, "discover_libllvm", return_value="/fake/libLLVM.dylib"):
+                    t_default = release_env.tool_environment({"HOME": str(fake_home)})
+                    self.assertEqual(t_default.get("BLOOD_DEV_CC"), "libllvm")
+                    t_explicit_dev = release_env.tool_environment({"HOME": str(fake_home), "BLOOD_DEV_CC": "clang"})
+                    self.assertEqual(t_explicit_dev.get("BLOOD_DEV_CC"), "clang")
+                    t_explicit_cc = release_env.tool_environment({"HOME": str(fake_home), "BLOOD_CC": "/usr/bin/clang"})
+                    self.assertNotIn("BLOOD_DEV_CC", t_explicit_cc)
 
 
 class CachePrunerTests(unittest.TestCase):
@@ -352,6 +364,99 @@ class WasmSpeedupTests(unittest.TestCase):
                 rec_calls_3 = [c for c in calls if wasm_stage.RECORDER_ENTRY in c[0]]
                 self.assertEqual(len(rec_calls_3), 2)
 
+    def test_linked_wasm_runs_parallel_with_jobserver_and_appends_game_pkg_opt(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            self._make_minimal_repo(base)
+            for rel, text in (
+                ("packages/pe-linked/package.blood", 'Package { name: "pe-linked", caps: [], deps: [] }\n'),
+                ("packages/pe-linked/src/source.blood", "namespace pe_linked\n"),
+                ("targets/player-web/package.blood",
+                 'Package { name: "player-web", deps: [Dep { name: "math", caps: [] }, Dep { name: "pe-linked", caps: [] }] }\n'),
+                ("game/game.json", json.dumps({"schema": 1, "id": "par-game", "rules": "game"})),
+                ("game/link.json", json.dumps({
+                    "game": "par-game", "rules": "game", "package": "my-game",
+                    "namespace": "my_game", "packages": {"my-game": "my-game"},
+                })),
+                ("game/my-game/package.blood", 'Package { name: "my-game", caps: [], deps: [] }\n'),
+                ("game/my-game/src/lib.blood", "namespace my_game\npub struct State { pub n: i64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += 1i64 }\n"),
+            ):
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+
+            import link_game
+            link = link_game.Link(base / "game/link.json")
+            out = base / "target/games/par-game/client"
+            db = base / "external-locks"
+            fake_venom = base / "venom"
+            fake_venom.write_text("#!/bin/sh\n")
+
+            active = 0
+            peak = 0
+            lock = threading.Lock()
+            seen_web_cmds = []
+            seen_jobserver = []
+
+            def fake_run(cmd, cwd):
+                nonlocal active, peak
+                if wasm_stage.RECORDER_ENTRY in cmd or "player-web" in cmd:
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                        seen_jobserver.append(os.environ.get("BLOOD_JOBSERVER"))
+                    time.sleep(0.05)
+                    try:
+                        out_p = Path(cmd[cmd.index("-o") + 1])
+                        if wasm_stage.RECORDER_ENTRY in cmd:
+                            out_p.write_bytes(b"recorder-bin")
+                        else:
+                            seen_web_cmds.append(list(cmd))
+                            out_p.write_bytes(
+                                b"\x00asm\x01\x00\x00\x00"
+                                + player_sources.empty(player_sources.WEB_PLAYER)
+                                + link.script().strip().encode("utf-8")
+                            )
+                    finally:
+                        with lock:
+                            active -= 1
+
+            def fake_transfer(root, compiler, dest):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    seen_jobserver.append(os.environ.get("BLOOD_JOBSERVER"))
+                time.sleep(0.05)
+                try:
+                    dest.write_bytes(b"\x00asm\x01\x00\x00\x00")
+                finally:
+                    with lock:
+                        active -= 1
+
+            compiler_cmd = [
+                str(fake_venom), "build", "player-web", "--emit", "cdylib",
+                "--target", "wasm32-unknown-unknown", "--opt", "z",
+                "--pkg-opt", "world=3,render=3", "--lto", "thin",
+            ]
+            with mock.patch.object(wasm_stage, "run", side_effect=fake_run), \
+                    mock.patch.object(transfer, "build", side_effect=fake_transfer), \
+                    mock.patch.dict(os.environ, {
+                        "PE_LINK_GAME": str(base / "game/link.json"),
+                        "PE_WASM_PARALLEL": "1",
+                        "PE_RECORDER_NO_CACHE": "1",
+                    }, clear=False):
+                os.environ.pop("BLOOD_JOBSERVER", None)
+                with wasm_stage.build(base, db, out, False, compiler_cmd, direct=False):
+                    pass
+
+            self.assertGreaterEqual(peak, 2)
+            self.assertEqual(len(seen_web_cmds), 1)
+            pkg_opt_val = seen_web_cmds[0][seen_web_cmds[0].index("--pkg-opt") + 1]
+            self.assertEqual(pkg_opt_val, "world=3,render=3,my-game=3")
+            if os.name != "nt":
+                self.assertTrue(all(v == "1" for v in seen_jobserver))
+
     def test_wasm_opt_optional_graceful_skip_and_flags(self):
         with tempfile.TemporaryDirectory() as td:
             wasm = Path(td) / "player_bg.wasm"
@@ -468,7 +573,7 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"PE_LINK_GAME": "", "PE_NATIVE_SYMBOLS": "0", "VENOM_DB": "", "PE_RELEASE_BUILD": "", "PE_NATIVE_OPT": ""},
+                {"PE_LINK_GAME": "", "PE_NATIVE_SYMBOLS": "0", "VENOM_DB": "", "PE_RELEASE_BUILD": "", "PE_NATIVE_OPT": "", "PE_BUILD_OPT": ""},
                 clear=False,
             ), \
                     mock.patch.object(native_player, "ROOT", root), \
@@ -479,24 +584,31 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 native_player.native(out_auth, entry=native_player.AUTHORING_ENTRY)
 
             self.assertEqual(len(seen), 2)
-            # Player used --slot player, --dev, --lto off; local authoring used --slot authoring, tiered --opt 2 --pkg-opt ..., --lto off
+            # Player used --slot player, --dev, --lto off; local authoring used --slot authoring, tiered --opt 1 --pkg-opt ..., --lto off
             self.assertEqual(seen[0][seen[0].index("--slot") + 1], "player")
             self.assertIn("--dev", seen[0])
             self.assertNotIn("--release", seen[0])
             self.assertEqual(seen[0][seen[0].index("--lto") + 1], "off")
             self.assertEqual(seen[1][seen[1].index("--slot") + 1], "authoring")
-            self.assertEqual(seen[1][seen[1].index("--opt") + 1], "2")
+            self.assertEqual(seen[1][seen[1].index("--opt") + 1], "1")
             self.assertEqual(seen[1][seen[1].index("--pkg-opt") + 1], native_player.LOCAL_HOT_PKGS)
             self.assertNotIn("--release", seen[1])
 
-            # Shipping release env (PE_RELEASE_BUILD=1) or PE_NATIVE_OPT=3 or --lto thin uses full --release (-O3).
+            # Shipping release env (PE_RELEASE_BUILD=1), --release, PE_NATIVE_OPT=3, or --lto thin uses full --release (-O3).
             self.assertEqual(native_player._effective_opt(dev=True, lto="off", env={"PE_RELEASE_BUILD": "1"})[0], ["--dev"])
             self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={"PE_RELEASE_BUILD": "1"})[0], ["--release"])
+            self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={}, release=True)[0], ["--release"])
             self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={"PE_NATIVE_OPT": "3"})[0], ["--release"])
+            self.assertEqual(native_player._effective_opt(dev=False, lto="off", env={"PE_BUILD_OPT": "2"})[0], ["--opt", "2"])
             self.assertEqual(native_player._effective_opt(dev=False, lto="thin", env={})[0], ["--release"])
             self.assertEqual(
                 native_player._effective_opt(dev=False, lto="off", env={})[0],
-                ["--opt", "2", "--pkg-opt", native_player.LOCAL_HOT_PKGS],
+                ["--opt", "1", "--pkg-opt", native_player.LOCAL_HOT_PKGS],
+            )
+            fake_link = mock.Mock(package="hero-game")
+            self.assertEqual(
+                native_player._effective_opt(dev=False, lto="off", env={}, link=fake_link)[0],
+                ["--opt", "1", "--pkg-opt", native_player.LOCAL_HOT_PKGS + ",hero-game=3"],
             )
 
             # Raw `.raw` outputs stay preserved and UN-MARKED; final outputs are marked; publish locks removed!
@@ -652,12 +764,21 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             self.assertTrue(plan["checkProjects"])
             self.assertTrue(plan["checkPlay"])
 
-        # Verify check.sh --changed --dry-run and tag wiring stay intact.
+        # Verify check.sh --changed --dry-run, fast dev link-verification, load --stage-only, and tag wiring stay intact.
         check_src = (ROOT / "scripts/check.sh").read_text(encoding="utf-8")
         self.assertIn("--skip-tag soak --skip-tag gpu-bench", check_src)
         self.assertIn("--tag soak", check_src)
         self.assertIn("--tag gpu-bench", check_src)
         self.assertIn("PE_INCLUDE_SOAKS", check_src)
+        self.assertIn('verify_opt_flags="--dev --lto off --fp-strict"', check_src)
+        self.assertIn("engine.dev.raw", check_src)
+        self.assertIn("load --stage-only .", check_src)
+        self.assertIn("--read-only-store", check_src)
+        build_src = (ROOT / "scripts/build.sh").read_text(encoding="utf-8")
+        self.assertIn("--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off", build_src)
+        self.assertIn("--release)", build_src)
+        wasm_src = (ROOT / "scripts/wasm.sh").read_text(encoding="utf-8")
+        self.assertIn("--no-lto)", wasm_src)
         if os.name != "nt":
             out = subprocess.check_output(
                 ["sh", str(ROOT / "scripts/check.sh"), "--changed", "--dry-run", "HEAD"],

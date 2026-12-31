@@ -446,6 +446,8 @@ def tool_environment(env):
         env.setdefault("BLOOD_LIBLLVM", libllvm)
         if os.name == "nt":
             env.setdefault("BLOOD_LLVM_DLL", libllvm)
+        elif sys.platform == "darwin" and not env.get("BLOOD_CC") and not env.get("BLOOD_DEV_CC"):
+            env["BLOOD_DEV_CC"] = "libllvm"
     env["BLOOD_CACHE_DIR"] = str(blood_cache_dir(env))
     return env
 

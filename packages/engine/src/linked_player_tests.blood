@@ -24,7 +24,7 @@ priv fn vault_game(root: str, step: i64) -> Project needs { std.sys.Fs, std.test
 priv fn engine_home(root: str) -> str needs { std.sys.Fs, std.test.Asserts } {
     let build = "set -e\nmkdir -p \"$$OUT\"\ncat next > \"$$OUT/$$FILE\"\necho \"$$NAME $$* $$PE_LINK_GAME\" >> built\n"
     put_linked("${root}/scripts/wasm.sh", "OUT=\"$$PE_CLIENT_OUT\" FILE=player_bg.wasm NAME=web\n${build}")
-    put_linked("${root}/scripts/native.sh", "OUT=\"$$PE_PLAYER_OUT\" FILE=${DesktopTarget.host().player_filename()} NAME=desktop\n${build}")
+    put_linked("${root}/scripts/native.sh", "OUT=\"$$PE_PLAYER_OUT\" FILE=${DesktopTarget.host().player_filename()} NAME=desktop\nprintf '%s\\n' \"$${PE_NATIVE_OPT:-}\" > native_opt\n${build}")
     put_linked("${root}/scripts/player_sources.py", "print(open('digests').read())\n")
     root.clone()
 }
@@ -44,7 +44,7 @@ priv fn outcome(r: Result<str, EngineFault>) -> str { match r { .Ok(folder) => f
 test "an export builds the player of a game in packages once, and again when the packages change" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if web_threads_enabled() { return }
-        for (kind, place, asked) in [(LinkedKind.Web, "client", "web release"), (LinkedKind.Desktop, "native", "desktop --game-only")] {
+        for (kind, place, asked) in [(LinkedKind.Web, "client", "web web"), (LinkedKind.Desktop, "native", "desktop --game-only")] {
             let root = test_folder.fresh("linked-player-${place}")
             let home = engine_home("${root}/home")
             let project = "${root}/project"
@@ -56,6 +56,9 @@ test "an export builds the player of a game in packages once, and again when the
             put_linked("${home}/next", "code ${first.binding} code")
             std.test.assert_eq("built", outcome(first.open(home, p)), "${home}/target/games/vault-game/${place}")
             assert linked_text("${home}/built").starts_with("${asked} /") && linked_text("${home}/built").trim().ends_with("/project/link.json")
+            if kind is .Desktop {
+                std.test.assert_eq("native opt", linked_text("${home}/native_opt").trim(), std.sys.Env.var("PE_NATIVE_OPT") ?? "")
+            }
 
             let again = found_linked(kind, home, project, p)
             assert again.ready && again.open(home, p) is .Ok(_)

@@ -35,7 +35,7 @@ RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
 ENTRY = "pe_player_desktop.main"
 AUTHORING_ENTRY = "pe_player_authoring.main"
-# Hot runtime/render/sim packages kept at -O3 during fast local tiered builds (`--opt 2 --lto off`).
+# Hot runtime/render/sim packages kept at -O3 during fast local tiered builds (`--opt 1 --lto off`).
 LOCAL_HOT_PKGS = "world=3,art=3,render=3,pe-math=3,pe-sdf=3,pe-ocean=3,sound=3,pe-audio=3,pe-codec=3,pe-gpu-abi=3"
 
 # Locked shipping platform matrix (Intel Mac & Linux musl dropped).
@@ -186,19 +186,35 @@ def _effective_lto(lto=None, *, dev=False):
     return raw
 
 
-def _effective_opt(*, dev=False, lto="off", env=None):
+def _effective_opt(*, dev=False, lto="off", env=None, link=None, release=False):
     """Select optimization flags and a stable profile key for receipts.
 
     - `--dev`: true `EmitPurpose.Dev` (`--dev`, -O0).
-    - `PE_RELEASE_BUILD=1`, `PE_NATIVE_OPT=3`, or non-off LTO (`thin`/`full`): full `--release` (-O3).
-    - Default local (`--lto off`): tiered `--opt 2 --pkg-opt <LOCAL_HOT_PKGS>` matching `scripts/build.sh`.
+    - `--release`, `PE_RELEASE_BUILD=1`, `PE_NATIVE_OPT=3`, `PE_BUILD_OPT=3`, or non-off LTO (`thin`/`full`): full `--release` (-O3).
+    - Explicit `PE_NATIVE_OPT` or `PE_BUILD_OPT`: `--opt <level>`.
+    - Default local (`--lto off`): tiered `--opt 1 --pkg-opt <LOCAL_HOT_PKGS>` matching `scripts/build.sh`
+      (appending `,{link.package}=3` when a linked game is present so hot game code compiles at `-O3`
+      while all engine packages hit the stock `native.sh` cache).
     """
     if dev:
         return ["--dev"], "dev"
     e = os.environ if env is None else env
-    if e.get("PE_RELEASE_BUILD") == "1" or e.get("PE_NATIVE_OPT", "").strip() == "3" or lto != "off":
+    explicit_opt = e.get("PE_NATIVE_OPT", "").strip() or e.get("PE_BUILD_OPT", "").strip()
+    if release or e.get("PE_RELEASE_BUILD") == "1" or explicit_opt == "3" or lto != "off":
         return ["--release"], "release:O3"
-    return ["--opt", "2", "--pkg-opt", LOCAL_HOT_PKGS], "local:opt=2:hot"
+    if explicit_opt:
+        require(
+            explicit_opt in ("0", "1", "2", "3", "s", "z"),
+            f"Invalid opt level: {explicit_opt} (expected 0, 1, 2, 3, s, or z)",
+        )
+        return ["--opt", explicit_opt], f"opt={explicit_opt}"
+    pkg_opt = LOCAL_HOT_PKGS
+    pkg_name = getattr(link, "package", None) if link is not None else None
+    if isinstance(pkg_name, str) and pkg_name:
+        existing_pkgs = {item.split("=", 1)[0] for item in pkg_opt.split(",") if item}
+        if pkg_name not in existing_pkgs:
+            pkg_opt = f"{pkg_opt},{pkg_name}=3"
+    return ["--opt", "1", "--pkg-opt", pkg_opt], "local:opt=1:hot"
 
 
 def _want_symbols(is_authoring, *, symbols=None):
@@ -211,7 +227,7 @@ def _want_symbols(is_authoring, *, symbols=None):
     return os.environ.get("PE_NATIVE_SYMBOLS", "0") == "1"
 
 
-def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None):
+def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None, release=False):
     env = release_env.tool_environment(os.environ)
     venom = resolve_venom_bin(env["VENOM_BIN"])
     env["VENOM_BIN"] = venom
@@ -238,7 +254,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None)
     if dsym.exists():
         shutil.rmtree(dsym, ignore_errors=True)
 
-    opt_flags, _ = _effective_opt(dev=dev, lto=eff_lto)
+    opt_flags, _ = _effective_opt(dev=dev, lto=eff_lto, link=link, release=release)
     cmd = [
         venom,
         "build",
@@ -440,7 +456,7 @@ def _authoring_up_to_date(
     return True
 
 
-def build(target, jobs=None, self_test=False, game_only=False, force=False, *, dev=False, lto=None, symbols=None):
+def build(target, jobs=None, self_test=False, game_only=False, force=False, *, dev=False, lto=None, symbols=None, release=False):
     require(
         target in TARGETS,
         f"Unsupported target '{target}'. Locked platform matrix: {', '.join(TARGETS)}",
@@ -462,7 +478,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
     ver = version()
     pin_sha = _compiler_pin_digest()
     eff_lto = _effective_lto(lto, dev=dev)
-    _, eff_opt_profile = _effective_opt(dev=dev, lto=eff_lto)
+    _, eff_opt_profile = _effective_opt(dev=dev, lto=eff_lto, link=link, release=release)
     want_player_symbols = _want_symbols(False, symbols=symbols)
     want_author_symbols = _want_symbols(True)
     (out / RECEIPT).unlink(missing_ok=True)
@@ -471,6 +487,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
     native_extra = {}
     if dev:
         native_extra["dev"] = True
+    if release:
+        native_extra["release"] = True
     if lto is not None:
         native_extra["lto"] = lto
     if symbols is not None:
@@ -651,10 +669,16 @@ def main():
         help="native (default), macos-arm64, linux-x64, linux-arm64, windows-x64, or wasm32",
     )
     parser.add_argument("--jobs", type=int, help="Parallel compile jobs hint")
-    parser.add_argument(
+    opt_group = parser.add_mutually_exclusive_group()
+    opt_group.add_argument(
         "--dev",
         action="store_true",
         help="Fast local dev build (`--dev --lto off`)",
+    )
+    opt_group.add_argument(
+        "--release",
+        action="store_true",
+        help="Full `-O3` release build (`--release`)",
     )
     parser.add_argument(
         "--lto",
@@ -702,6 +726,7 @@ def main():
         dev=args.dev,
         lto=args.lto,
         symbols=args.symbols,
+        release=args.release,
     )))
 
 

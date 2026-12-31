@@ -9,23 +9,25 @@ build_wasm="${PE_BUILD_WASM:-1}"
 force_wasm="${PE_FORCE_WASM:-0}"
 force_cli="${PE_FORCE_CLI:-0}"
 build_dev="${PE_BUILD_DEV:-0}"
+build_release="${PE_RELEASE_BUILD:-0}"
 build_opt="${PE_BUILD_OPT:-}"
 build_lto="${PE_BUILD_LTO:-off}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/build.sh [--dev] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--force] [--no-wasm] [--force-wasm]
+Usage: ./scripts/build.sh [--dev] [--release] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--force] [--no-wasm] [--force-wasm]
 
 Build the native Pure-Venom CLI (`targets/pe` -> `target/release/engine`)
 and freestanding 0-import Wasm32 WebGPU player (`targets/player-web` -> `target/client/`),
 then verify `./pe --version` and `./pe doctor`.
 
-Defaults to `--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --lto off`
-for fast local CLI iteration (`--dev` uses `--dev --lto off`;
-`--lto thin` or `PE_BUILD_LTO=thin` builds full `--release --fp-strict --lto thin`). Both the CLI and
-`target/client/player_bg.wasm` are skipped when already up-to-date (`--force` / `PE_FORCE_CLI=1`
-and `--force-wasm` / `PE_FORCE_WASM=1` force fresh builds).
+Defaults to `--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --lto off`
+for fast local CLI iteration (`--dev` uses `--dev --lto off`; `--opt 2` / `PE_BUILD_OPT=2`
+selects uniform `-O2`; `--release`, `PE_RELEASE_BUILD=1`, `--lto thin`, or `PE_BUILD_LTO=thin`
+builds full `--release --fp-strict --lto <mode>`). Both the CLI and `target/client/player_bg.wasm`
+are skipped when already up-to-date (`--force` / `PE_FORCE_CLI=1` and `--force-wasm` /
+`PE_FORCE_WASM=1` force fresh builds).
 EOF
       exit 0
       ;;
@@ -40,6 +42,9 @@ EOF
       ;;
     --dev)
       build_dev=1
+      ;;
+    --release)
+      build_release=1
       ;;
     --opt=*)
       build_opt="${1#--opt=}"
@@ -93,6 +98,7 @@ if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
     PE_FORCE_WASM="$force_wasm" \
     PE_FORCE_CLI="$force_cli" \
     PE_BUILD_DEV="$build_dev" \
+    PE_RELEASE_BUILD="$build_release" \
     PE_BUILD_OPT="$build_opt" \
     PE_BUILD_LTO="$build_lto" \
     "$ROOT/scripts/with-env" "$0"
@@ -126,10 +132,10 @@ tmp_bin="$ROOT/target/release/engine.new$exe"
 stamp_file="$ROOT/target/release/engine.stamp.json"
 
 # Choose optimization profile:
-# - Release LTO (thin/full): full --release (-O3)
+# - Explicit --opt / PE_BUILD_OPT: --opt <level>
 # - --dev: true EmitPurpose.Dev (`--dev --fp-strict --lto off`, -O0)
-# - Explicit --opt: --opt <level>
-# - Default local (--lto off): --opt 2 with hot packages at -O3
+# - --release, PE_RELEASE_BUILD=1, or non-off LTO (thin/full): full --release (-O3)
+# - Default local (--lto off): --opt 1 with hot packages at -O3
 if [ -n "$build_opt" ]; then
   opt_desc="--opt $build_opt --fp-strict --lto $build_lto"
   profile_key="opt=$build_opt:lto=$build_lto"
@@ -137,12 +143,12 @@ elif [ "$build_dev" = "1" ]; then
   build_lto="off"
   opt_desc="--dev --fp-strict --lto off"
   profile_key="dev:lto=off"
-elif [ "$build_lto" != "off" ]; then
+elif [ "$build_release" = "1" ] || [ "$build_lto" != "off" ]; then
   opt_desc="--release --fp-strict --lto $build_lto"
   profile_key="release:lto=$build_lto"
 else
-  opt_desc="--opt 2 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off"
-  profile_key="local:opt=2:hot=world,art,render,pe-math,pe-sdf:lto=off"
+  opt_desc="--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off"
+  profile_key="local:opt=1:hot=world,art,render,pe-math,pe-sdf:lto=off"
 fi
 
 # The engine carries the digests of both players' sources, and each player its own, so the engine
