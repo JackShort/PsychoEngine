@@ -358,8 +358,72 @@ pub fn JointGradient.after(mut g: JointGradient, mut rows: [JointRow], mut bodie
 // JointWorkspace Orchestrator (`joint_solver.rs`)
 // ---------------------------------------------------------------------------
 
+/// One contiguous joint in forward row order. A pass changes only velocities,
+/// wake flags and impulses. Its leading pin inverse stays valid until the
+/// next row build or skew-hinge refresh, even when the active limits change.
+priv struct JointSpan {
+    pair: LocalPair
+    first: u64
+    end: u64
+    pin: Option<pe_math.DMat3>
+}
+
+@deterministic
+priv fn joint_span(
+    pair: LocalPair, first: u64, end: u64, rows: [JointRow], bodies: [SolverBody],
+) -> JointSpan {
+    let group = rows[first..end]
+    let pin: Option<pe_math.DMat3> = .None
+    if has_pin_3(group) {
+        let a: view SolverBody = bodies[pair.a.to_u64()]
+        let b: view SolverBody = bodies[pair.b.to_u64()]
+        let ma_mb = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
+        pin = rigid_block_inverse(group, 0u64, 1u64, 2u64, ma_mb)
+    }
+    JointSpan { pair, first, end, pin }
+}
+
+/// Match solve_rows_dir's group order and convergence measurement. The scalar,
+/// singular, two-row and non-pin cases keep the general group solver.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn solve_joint_spans(
+    spans: [JointSpan], mut rows: [JointRow], mut bodies: [SolverBody],
+    inv_h: f64, use_bias: bool, forward: bool, measure: bool,
+) -> f64 {
+    let change = 0.0
+    for pass in 0u64..spans.len() {
+        let k = if forward { pass } else { spans.len() - 1u64 - pass }
+        let span: view JointSpan = spans[k]
+        let lo = span.first
+        let hi = span.end
+        if lo == hi { continue }
+        let ai = span.pair.a.to_u64()
+        let bi = span.pair.b.to_u64()
+        let va = solver_vel_load(bodies, ai)
+        let vb = solver_vel_load(bodies, bi)
+        let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+        if span.pin is .Some(inv) {
+            let ms_p = if use_bias { rows[lo].softness.mass_scale } else { 1.0 }
+            apply_rigid_block_3(mut rows[lo..hi], 0u64, 1u64, 2u64, mut va, mut vb, use_bias, inv)
+            let pc = PinCoupling { k_inv: inv, dim: 3u64, ms_p }
+            solve_pin_tail(mut rows[lo..hi], pc, mut va, mut vb, inv_h, use_bias)
+        } else {
+            solve_joint_group_vel(mut rows[lo..hi], mut va, mut vb, inv_h, use_bias)
+        }
+        solver_vel_store(mut bodies, ai, va)
+        solver_vel_store(mut bodies, bi, vb)
+        if measure {
+            let c = pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
+            if c > change { change = c }
+        }
+    }
+    change
+}
+
 pub struct JointWorkspace {
     pub rows: Vec<JointRow>
+    spans: Vec<JointSpan>
     pub tree: JointTree
     pub stubborn: bool
     pub tangled_known: bool
@@ -372,6 +436,7 @@ pub struct JointWorkspace {
 pub fn JointWorkspace.new() -> JointWorkspace {
     JointWorkspace {
         rows: Vec.new<JointRow>()
+        spans: Vec.new<JointSpan>()
         tree: JointTree.new()
         stubborn: false
         tangled_known: false
@@ -384,6 +449,7 @@ pub fn JointWorkspace.new() -> JointWorkspace {
 @deterministic
 pub fn JointWorkspace.clear(mut ws: JointWorkspace) {
     ws.rows.clear()
+    ws.spans.clear()
     ws.stubborn = false
     ws.tangled_known = false
 }
@@ -391,8 +457,32 @@ pub fn JointWorkspace.clear(mut ws: JointWorkspace) {
 @deterministic
 pub fn JointWorkspace.begin(mut ws: JointWorkspace, bodies: [SolverBody]) {
     ws.rows.clear()
+    ws.spans.clear()
     ws.tree.restart(bodies)
     ws.gradient.restart()
+}
+
+@deterministic
+fn JointWorkspace.solve_pass(
+    mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, use_bias: bool, forward: bool, measure: bool,
+) -> f64 {
+    let nr = ws.rows.len()
+    if nr < 4u64 {
+        return solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, use_bias, forward, measure)
+    }
+    if ws.spans.is_empty() {
+        // Six rows per fixed joint. Scalar rows can grow the vector as needed.
+        ws.spans.reserve((nr + 5u64) / 6u64)
+        let at = 0u64
+        while at < nr {
+            let ji = ws.rows[at].joint_index
+            let end = at + 1u64
+            while end < nr && ws.rows[end].joint_index == ji { end += 1u64 }
+            ws.spans.push(joint_span(ws.rows[at].pair, at, end, ws.rows.view_of(), bodies))
+            at = end
+        }
+    }
+    solve_joint_spans(ws.spans.view_of(), mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, use_bias, forward, measure)
 }
 
 @deterministic
@@ -430,18 +520,17 @@ pub fn JointWorkspace.solve_there(mut ws: JointWorkspace, mut bodies: [SolverBod
     } else {
         ws.gradient.interrupt()
     }
-    let nr = ws.rows.len()
-    let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, true, false)
+    let _ = ws.solve_pass(mut bodies, inv_h, true, true, false)
 }
 
 @deterministic
 pub fn JointWorkspace.solve_back(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, pass: u64, passes: JointPasses, alone: bool) -> f64 {
     let nr = ws.rows.len()
     if ws.guided {
-        let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, false)
+        let _ = ws.solve_pass(mut bodies, inv_h, true, false, false)
         return ws.gradient.after(mut ws.rows.slice_mut(0u64, nr), mut bodies)
     }
-    let ch = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, true)
+    let ch = ws.solve_pass(mut bodies, inv_h, true, false, true)
     if !passes.is_settled(ch) && ws.solve_trees(mut bodies, inv_h, true, pass, alone) {
         return 0.0
     }
@@ -450,16 +539,15 @@ pub fn JointWorkspace.solve_back(mut ws: JointWorkspace, mut bodies: [SolverBody
 
 @deterministic
 pub fn JointWorkspace.settle(mut ws: JointWorkspace, mut bodies: [SolverBody], inv_h: f64, first: u64, passes: JointPasses) -> bool {
-    let nr = ws.rows.len()
     if passes.bias <= 1u64 { return false }
     for pass in first..(passes.bias - 1u64) {
         if ws.is_tangled(bodies) {
             ws.solve_there(mut bodies, inv_h, true)
             if passes.is_settled(ws.solve_back(mut bodies, inv_h, pass, passes, true)) { return true }
         } else {
-            let c1 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, true, true)
+            let c1 = ws.solve_pass(mut bodies, inv_h, true, true, true)
             if passes.is_settled(c1) { return true }
-            let c2 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, true, false, true)
+            let c2 = ws.solve_pass(mut bodies, inv_h, true, false, true)
             if passes.is_settled(c2) { return true }
             if ws.solve_trees(mut bodies, inv_h, true, pass, true) { return true }
         }
@@ -476,17 +564,18 @@ pub fn JointWorkspace.relax(mut ws: JointWorkspace, mut bodies: [SolverBody], in
         let pair = ws.rows[i].pair
         ws.rows[i].refresh_hinge(bodies[pair.a.to_u64()], bodies[pair.b.to_u64()])
     }
+    ws.spans.clear()
     for pass in 0u64..passes.relax {
         let done = if guided {
             ws.gradient.before(ws.rows.view_of(), bodies, inv_h, false)
-            let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, false, false)
-            let _ = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, true, false)
+            let _ = ws.solve_pass(mut bodies, inv_h, false, false, false)
+            let _ = ws.solve_pass(mut bodies, inv_h, false, true, false)
             passes.is_settled(ws.gradient.after(mut ws.rows.slice_mut(0u64, nr), mut bodies))
         } else {
-            let c1 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, false, true)
+            let c1 = ws.solve_pass(mut bodies, inv_h, false, false, true)
             if passes.is_settled(c1) { true }
             else {
-                let c2 = solve_rows_dir(mut ws.rows.slice_mut(0u64, nr), mut bodies, inv_h, false, true, true)
+                let c2 = ws.solve_pass(mut bodies, inv_h, false, true, true)
                 passes.is_settled(c2) || ws.solve_trees(mut bodies, inv_h, false, pass, alone)
             }
         }

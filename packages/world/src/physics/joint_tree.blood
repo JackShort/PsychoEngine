@@ -256,9 +256,18 @@ pub fn own_joint_softness(pair: LocalPair, rows: [JointRow], bodies: [SolverBody
     block_softness(held, rows, bodies, true)
 }
 
+/// Within a solver pass only a non-rigid row's impulse can change whether
+/// the row is held. Remember every such row, including currently idle ones.
+@derive(Copy)
+priv struct TreeSelector {
+    row: u32
+    pushing: bool
+}
+
 pub struct JointTree {
     pub held: Vec<HeldJoint>
     pub planned: Vec<HeldJoint>
+    selectors: Vec<TreeSelector>
     pub links: Vec<TreeLink>
     pub all_rigid: bool
     pub has_loops: bool
@@ -274,6 +283,7 @@ pub fn JointTree.new() -> JointTree {
     JointTree {
         held: Vec.new<HeldJoint>()
         planned: Vec.new<HeldJoint>()
+        selectors: Vec.new<TreeSelector>()
         links: Vec.new<TreeLink>()
         all_rigid: true
         has_loops: false
@@ -295,6 +305,7 @@ pub fn JointTree.restart(mut jt: JointTree, bodies: [SolverBody]) {
 @deterministic
 priv fn JointTree.gather(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) {
     jt.held.clear()
+    jt.selectors.clear()
     jt.all_rigid = true
     let nr = rows.len()
     let at: u64 = 0u64
@@ -312,8 +323,12 @@ priv fn JointTree.gather(mut jt: JointTree, rows: [JointRow], bodies: [SolverBod
             count: 0u64
         }
         for k in at..end {
-            if !(rows[k].kind is .Rigid) { jt.all_rigid = false }
-            if rows[k].pushes(bias) && h.count < 8u64 {
+            let pushing = rows[k].pushes(bias)
+            if !(rows[k].kind is .Rigid) {
+                jt.all_rigid = false
+                jt.selectors.push(TreeSelector { row: k.to_u32(), pushing })
+            }
+            if pushing && h.count < 8u64 {
                 h.rows[h.count] = k.to_u32()
                 h.count += 1u64
             }
@@ -324,8 +339,26 @@ priv fn JointTree.gather(mut jt: JointTree, rows: [JointRow], bodies: [SolverBod
 }
 
 @deterministic
+@budget(max_heap_allocs: 0)
+priv fn JointTree.must_gather(jt: JointTree, rows: [JointRow], bias: bool) -> bool {
+    if !jt.ready_has { return true }
+    if jt.all_rigid { return false }
+    // restart covers rebuilt row sets. The transition to relaxation also
+    // refreshes skew hinges, so inspect the full set on a mode change.
+    if jt.ready_bias != bias { return true }
+    for i in 0u64..jt.selectors.len() {
+        let selector = jt.selectors[i]
+        if rows[selector.row.to_u64()].pushes(bias) != selector.pushing { return true }
+    }
+    false
+}
+
+@deterministic
 priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
     jt.links.clear()
+    // Each link holds several dense matrices. Avoid moving them as the
+    // breadth-first traversal appends at most one link per held joint.
+    jt.links.reserve(jt.held.len())
     let start = Vec.with_capacity<u32>(nb + 2u64)
     for _ in 0u64..(nb + 2u64) { start.push(0u32) }
     for k in 0u64..jt.held.len() {
@@ -598,7 +631,7 @@ priv fn tree_link_apply(
 
 @deterministic
 priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBody], bias: bool) -> bool {
-    if !jt.ready_has || !jt.all_rigid {
+    if jt.must_gather(rows, bias) {
         jt.gather(rows, bodies, bias)
         let exact_eq = jt.held.len() == jt.planned.len()
         if exact_eq {

@@ -13,18 +13,43 @@ priv struct SubstepIsland {
     out: SmallBatchOut
 }
 
+/// The contact and joint counts are exact. Leave room for a ground contact beside
+/// the dynamic members. Other shared endpoints are added by small_local_of.
+priv fn SubstepIsland.of(range: IslandRange) -> SubstepIsland {
+    SubstepIsland {
+        range
+        sc: SmallIslandScratch {
+            moving: Vec.with_capacity<SolverBody>(range.b_hi - range.b_lo + 1u64)
+            contacts: Vec.with_capacity<ContactConstraint>(range.t_hi - range.t_lo)
+            joint_states: Vec.with_capacity<JointState>(range.l_hi - range.l_lo)
+        }
+        assemblies: Vec.new<JointAssembly>()
+        out: SmallBatchOut.new()
+    }
+}
+
+/// Only capacity carries to another substep. prepare_small_island clears all three
+/// scratch lists. Release the exported manifold references as soon as they are read.
+priv fn SubstepIsland.retire(mut g: SubstepIsland) {
+    g.assemblies.clear()
+    g.out.obs_outs.clear()
+    g.out.mf_outs.clear()
+    g.out.dyn_supports.clear()
+    g.out.shared_supports.clear()
+}
+
 /// Threads share the groups if all of them have this many points and rows of joints.
 priv const SHARED_WEIGHT: u64 = 128u64
 
 /// Where all bodies are now, by their index. Empty if nobody rides.
 @deterministic
-priv fn ridden_states(bodies: [Rigid]) -> Vec<FrameState> {
-    let out = Vec.new<FrameState>()
+fn ridden_states(bodies: [Rigid]) -> Vec<FrameState> {
     let ridden = false
     for i in 0u64..bodies.len() {
         if bodies[i].frame is .Some(_) { ridden = true; break }
     }
-    if !ridden { return out }
+    if !ridden { return Vec.new<FrameState>() }
+    let out = Vec.with_capacity<FrameState>(bodies.len())
     for i in 0u64..bodies.len() {
         out.push(FrameState { p: bodies[i].p, q: bodies[i].q, v: bodies[i].v, w: bodies[i].w })
     }
@@ -197,7 +222,7 @@ priv fn end_island(
 @deterministic
 priv fn take_speeds(g: SubstepIsland, mut bodies: [Rigid]) {
     for i in 0u64..(g.range.b_hi - g.range.b_lo) {
-        let sb = g.sc.moving[i]
+        let sb: view SolverBody = g.sc.moving[i]
         let b = sb.global.to_u64()
         bodies[b].v = sb.v
         bodies[b].w = sb.w
@@ -270,6 +295,7 @@ priv fn run_substep_after_kick(
     mut peak_push: Vec<f64>,
     mut peak_twist: Vec<f64>,
     mut cache: Vec<std.Cow<CachedManifold>>,
+    mut groups: Vec<SubstepIsland>,
     mut finds: TickFinds,
 ) -> Result<bool, str> {
     let nb_all = bodies.len()
@@ -302,18 +328,20 @@ priv fn run_substep_after_kick(
         mut all.islands.slice_mut(0u64, n_islands), all.island_touches.view_of(), mut unseen,
     )
 
-    let groups = Vec.new<SubstepIsland>()
+    let ng = 0u64
     let weight = 0u64
     for k in 0u64..n_islands {
         let range = all.islands[k]
         if range.dormant { continue }
         for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
         weight += 9u64 * (range.l_hi - range.l_lo)
-        groups.push(SubstepIsland {
-            range: range, sc: SmallIslandScratch.new(), assemblies: Vec.new<JointAssembly>(), out: SmallBatchOut.new(),
-        })
+        if ng == groups.len() {
+            groups.push(SubstepIsland.of(range))
+        } else {
+            groups[ng].range = range
+        }
+        ng += 1u64
     }
-    let ng = groups.len()
     let shared = sp.threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
 
     if shared {
@@ -385,7 +413,7 @@ priv fn run_substep_after_kick(
     for k in 0u64..ng {
         take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all))
         for i in 0u64..groups[k].sc.joint_states.len() {
-            let st = groups[k].sc.joint_states[i]
+            let st: view JointState = groups[k].sc.joint_states[i]
             let li = st.joint_index.to_u64()
             impulses_push[li] = st.push
             impulses_twist[li] = st.twist
@@ -407,6 +435,7 @@ priv fn run_substep_after_kick(
             bodies[m.body_g.to_u64()].mark_support(m.sup_g.to_u64(), m.y)
         }
         for i in 0u64..groups[k].out.shared_supports.len() { marks.push(groups[k].out.shared_supports[i]) }
+        groups[k].retire()
     }
     sort_supports(mut marks)
     for i in 0u64..marks.len() {
@@ -498,13 +527,14 @@ fn solve_substeps<W: pe_plugin.WaterField>(
         // #endif pe-contact-witnesses
     }
     let cache = init_substep_cache(w, is_partial)
+    let groups = Vec.new<SubstepIsland>()
     let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
 
     for s in 0u64..rules.substeps {
         kick_substep(w.entries.view_of(), rules, terrain, field, decks.view_of(), s, mut bodies.slice_mut(0u64, nb_all))?
         if !run_substep_after_kick(
             mut w, sp, terrain, links, excluded, s, mut bodies,
-            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut cache, mut finds,
+            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut cache, mut groups, mut finds,
         )? {
             return .Ok(false)
         }
