@@ -30,6 +30,19 @@ RECORDER_FILE = "psychoengine-recorder" + (".exe" if os.name == "nt" else "")
 WEB_WORKSPACE_BLOOD = 'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
 
 
+def player_adapter(root, wasm, threaded):
+    """Keep the build and the reuse check byte-for-byte identical."""
+    source = (root / "web/player.mjs").read_bytes()
+    if not threaded:
+        return source
+    from wasm_profile import thread_pages
+    pages = thread_pages(wasm.read_bytes())
+    return (source + b"\n// pe-web-threads: 1 (packaged separately via PE_WEB_THREADS=1)\n"
+            b"export const PE_WEB_THREADS = true\n"
+            + f"const PE_SHARED_MIN = {pages}\n".encode()
+            + (root / "web/thread-player.mjs").read_bytes())
+
+
 def _web_stage_entries(root):
     # What the manifests link, and nothing else. A list by hand would miss the next package.
     folders = {p.relative_to(root).as_posix() for p in player_sources.linked(root, RECORDER)}
@@ -409,7 +422,6 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
 
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
-        shutil.copyfile(root / "web/player.mjs", adapter)
         # player.js imports this sibling directly, even for a headless
         # display-policy test that never opens a video.
         video = pending / "video.mjs"
@@ -466,15 +478,9 @@ def build(root, database, output, threaded, compiler, *, direct=False, slot=None
             do_web()
 
         profile = [sys.executable, "-B", root / "scripts/wasm_profile.py", wasm]
+        adapter.write_bytes(player_adapter(root, wasm, threaded))
         if threaded:
-            from wasm_profile import thread_pages
-            pages = thread_pages(wasm.read_bytes())
             profile.append("--threaded")
-            with adapter.open("ab") as f:
-                f.write(b"\n// pe-web-threads: 1 (packaged separately via PE_WEB_THREADS=1)\n"
-                        b"export const PE_WEB_THREADS = true\n")
-                f.write(f"const PE_SHARED_MIN = {pages}\n".encode())
-                f.write((root / "web/thread-player.mjs").read_bytes())
         run(profile, root)
         _maybe_wasm_opt(wasm, threaded=threaded)
         player_sources.mark(wasm, sources, mark_root)

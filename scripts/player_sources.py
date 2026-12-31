@@ -59,6 +59,16 @@ def walk(at):
         yield here, sorted(f for f in files if not f.startswith("."))
 
 
+def manifest(path, text):
+    """Read the same dependency set from a package on disk or a generated overlay."""
+    text = re.sub(r"//.*", "", text)
+    text = re.sub(r"\btest_deps\s*:\s*\[[^\]]*\]", "", re.sub(r"\bcaps\s*:\s*\[[^\]]*\]", "", text))
+    name = re.search(r'\bname\s*:\s*"([^"]+)"', text)
+    require(name, f"{path} has no package name")
+    links = re.findall(r'\bDep\s*\{\s*name\s*:\s*"([^"]+)"', text)
+    return name[1], links
+
+
 def packages(root=ROOT):
     """Read the package manifests: name -> (folder, names of the packages it links)."""
     found = {}
@@ -67,12 +77,8 @@ def packages(root=ROOT):
             if "package.blood" not in files:
                 continue
             path = folder / "package.blood"
-            text = re.sub(r"//.*", "", path.read_text(encoding="utf-8"))
-            text = re.sub(r"\btest_deps\s*:\s*\[[^\]]*\]", "", re.sub(r"\bcaps\s*:\s*\[[^\]]*\]", "", text))
-            name = re.search(r'\bname\s*:\s*"([^"]+)"', text)
-            require(name, f"{path} has no package name")
-            links = re.findall(r'\bDep\s*\{\s*name\s*:\s*"([^"]+)"', text)
-            found[name[1]] = (folder, links)
+            name, links = manifest(path, path.read_text(encoding="utf-8"))
+            found[name] = (folder, links)
     return found
 
 

@@ -49,6 +49,19 @@ A recipe that fails returns `code`, `message`, a `fix`, and the `part` and `line
 
 A running engine, such as `pe mcp` or `pe daemon`, keeps shapes in memory for the session, so a change to one part rebuilds that part. Single command line calls start fresh each time, except for colliders: those are stored with the model and fitted again only for a part whose shape changed. `ms.reused` says how many shapes and colliders were not worked out again.
 
+### Building a project's authoring package
+
+A project with a linked game can keep a trusted offline Venom package next to it. For example, a workshop that calls `pe_modeler.mesh_cmd` can import the same dimensions and joint names as the game. Give the package a `package.blood` with an entry point and a `src/` folder. From the directory containing `project/` and `author/`, set `PE` to the engine checkout and run
+
+```sh
+"$PE/scripts/with-env" python3 -B "$PE/scripts/author_tool.py" --build-only project author
+"$PE/scripts/with-env" python3 -B "$PE/scripts/author_tool.py" project author
+```
+
+The first command prints the executable path. The second builds and runs it, forwarding any arguments after the tool directory. The tool inherits your working directory and environment. Only run source you trust.
+
+Each tool has a stable workspace and compiler slot. The engine updates changed inputs and removes stale sources under the build lock. Venom checks whether the previous executable is still valid. The player and its cache are separate.
+
 ## History
 
 The recipe, its parameters and a table of parts with their joints, sockets and fitted colliders are stored with the asset, inside the project's own revision. Every revision can therefore rebuild its own model, a branch carries its recipes along, and `revision.revert`, `branch.merge` and `revision.diff` work as for anything else. A recipe may be 128 KiB. The recipe and the part table together may be 1 MiB.

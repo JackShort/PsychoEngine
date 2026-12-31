@@ -242,14 +242,17 @@ fi
 need_wasm=0
 if [ "$build_wasm" -eq 1 ]; then
   need_wasm=1
+  # Use the same variant as wasm.sh, even if only one was built locally.
+  web_target=target/client
+  if [ "${PE_WEB_THREADS:-}" = 1 ]; then web_target=target/client-threaded; fi
   if [ "$force_wasm" != "1" ] && [ -z "${PE_LINK_GAME:-}" ]; then
-    if python3 -B - "$ROOT" <<'PY'
+    if python3 -B - "$ROOT" "$web_target" <<'PY'
 import sys
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
 import player_sources
-target = root / "target/client"
+target = root / sys.argv[2]
 binary = target / "player_bg.wasm"
 adapter = target / "player.js"
 video = target / "video.mjs"
@@ -258,11 +261,18 @@ recorder = target / ("psychoengine-recorder.exe" if sys.platform == "win32" else
 if not (binary.is_file() and adapter.is_file() and video.is_file() and decoder.is_file() and recorder.is_file()):
     sys.exit(1)
 built = binary.stat().st_mtime_ns
-others = [root / "scripts" / n for n in ("venom.pin", "wasm.sh", "wasm_stage.py", "transfer.py")]
+others = [root / "scripts" / n for n in ("venom.pin", "wasm.sh", "wasm_stage.py", "wasm_profile.py", "transfer.py")]
+if target.name == "client-threaded":
+    others.append(root / "scripts/wasm_threads.py")
 others += [root / "web/transfer.mjs", *(root / "tools/transfer").rglob("*.blood"), *(root / "targets/player-recorder").rglob("*.blood")]
 if any(p.is_file() and p.stat().st_mtime_ns > built for p in others):
     sys.exit(1)
-if adapter.read_bytes() != (root / "web/player.mjs").read_bytes():
+from wasm_stage import player_adapter
+try:
+    expected = player_adapter(root, binary, target.name == "client-threaded")
+except (ValueError, IndexError):
+    sys.exit(1)
+if adapter.read_bytes() != expected:
     sys.exit(1)
 if video.read_bytes() != (root / "web/video.mjs").read_bytes():
     sys.exit(1)
@@ -270,7 +280,7 @@ sys.exit(0 if player_sources.compare(binary) == "same" else 1)
 PY
     then
       need_wasm=0
-      echo "==> [build] Reusing up-to-date target/client/player_bg.wasm (pass --force-wasm or PE_FORCE_WASM=1 to rebuild)"
+      echo "==> [build] Reusing up-to-date $web_target/player_bg.wasm (pass --force-wasm or PE_FORCE_WASM=1 to rebuild)"
     fi
   fi
 fi
@@ -335,7 +345,11 @@ if [ "$need_cli" -eq 1 ] && [ "$need_wasm" -eq 1 ] && [ "$is_win" -eq 0 ] \
   cli_rc=0
   "$ROOT/scripts/wasm.sh" web &
   wasm_pid=$!
-  build_cli_now || cli_rc=$?
+  # Testing the function with || disables errexit inside it. A failed compiler
+  # or source-mark check must stop before the CLI and its stamp are published.
+  build_cli_now &
+  cli_pid=$!
+  wait "$cli_pid" || cli_rc=$?
   wait "$wasm_pid" || wasm_rc=$?
   if [ "$cli_rc" -ne 0 ]; then exit "$cli_rc"; fi
   if [ "$wasm_rc" -ne 0 ]; then exit "$wasm_rc"; fi

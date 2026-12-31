@@ -634,8 +634,12 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
         record["authoringSymbols"] = want_author_symbols
         if authoring_libraries:
             record["authoringDylibs"] = authoring_libraries
-    elif existing and existing.get("authoringSourceSha256"):
-        # Preserve prior authoring metadata if `--game-only` skipped rebuilding it.
+    elif existing and existing.get("authoringSourceSha256") and not existing.get("linkedGame") and all(
+        existing.get(key) == record[key]
+        for key in ("target", "version", "compilerPinSha256", "sourceSha256", "lto", "dev", "optProfile")
+    ):
+        # --game-only leaves the previous worker untouched. Its metadata is
+        # valid only when the new shared receipt describes that same build.
         for key in ("authoringSourceSha256", "authoringSha256", "authoringSymbols", "authoringDylibs"):
             if key in existing:
                 record[key] = existing[key]
