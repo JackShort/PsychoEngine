@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Put function names into a crash report of an exported game.
+"""Put function names into a crash report or a profile of a game.
 
 A report holds the calls as program and offset, because an exported game has
 no symbols. They are in psychoengine_player.pdb or, for a Mac, in
 psychoengine-player.symbols. scripts/native.sh puts that file beside the
 player. Keep it for each version you ship.
 
+A profile that macOS writes with `sample PID SECONDS -file REPORT` is told
+apart by itself. The functions come first, by the time each spent, then the
+calls of every thread.
+
 Usage: crash_symbols.py REPORT [--symbols FILE]
 """
 import argparse
 import bisect
+import collections
 import ctypes as c
+import functools
 from pathlib import Path
 import re
 import struct
@@ -131,6 +137,56 @@ def explain(text, symbols):
     return "\n".join(out) + "\n"
 
 
+# Where threads wait for work or for each other
+IDLE = re.compile(r"(__ulock_wait|__psynch|semaphore_|mach_msg|kevent|__select|poll\b|__workq_kernreturn|__semwait|swtch|nanosleep|__read_nocancel|start_wqthread)")
+
+
+def profile(text, symbols, rows=60):
+    """What `sample` wrote about the game's own program, with the time each function spent."""
+    image = next((m[1] for m in re.finditer(r"^ +0x[0-9a-f]+ - +0x[0-9a-f]+ \+?(\S+) .*<([0-9A-F-]{36})>", text, re.M)
+                  if m[2].replace("-", "") == symbols.id), None)
+    if image is None:
+        raise ValueError(f"these symbols, {symbols.id}, belong to no program in this profile")
+    # Several threads and calls stand at the same place, and a place has one name.
+    names = functools.lru_cache(None)(lambda at: symbols.name(at) or hex(at))
+    place = re.compile(rf"\?\?\?  \(in {re.escape(image)}\)  load address 0x[0-9a-f]+ \+ 0x([0-9a-f]+)")
+    start, end = text.index("Call graph:"), text.index("Total number in stack")
+    head, tree, out = text[:start], text[start:end].splitlines(), []
+    rows_of = [re.match(r"^([ +!:|]*)(\d+) (.*)$", line) for line in tree]
+    own, whole, threads, stack = collections.Counter(), collections.Counter(), [], []
+    for i, line in enumerate(tree):
+        row = rows_of[i]
+        if not row:
+            out.append(line)
+            continue
+        depth, count = len(row[1]), int(row[2])
+        below = rows_of[i+1] if i + 1 < len(tree) else None
+        # A caller's address is the one after its call.
+        calls = below is not None and len(below[1]) > depth
+        line = place.sub(lambda m: f"{names(int(m[1], 16) - calls)}  (in {image})", line)
+        out.append(line)
+        if re.match(r" *\d+ Thread_", line):
+            threads.append([row[3], count, 0])
+            stack = []
+            continue
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        name = re.sub(r"  \(in .*", "", re.match(r"^[ +!:|]*\d+ (.*)$", line)[1])
+        if name not in (n for _, n in stack):
+            whole[name] += count
+        # What a function spent itself is what its calls leave.
+        for spent, sign in ((name, 1), (stack[-1][1] if stack else None, -1)):
+            if spent and IDLE.match(spent):
+                threads[-1][2] += sign * count
+            elif spent:
+                own[spent] += sign * count
+        stack.append((depth, name))
+    table = [f"Samples of functions at work, {sum(own.values())} in all. A thread that waits is left out.", "", "    own  with calls  function"]
+    table += [f"{count:7}  {whole[name]:10}  {name}" for name, count in own.most_common(rows) if count]
+    table += ["", "   busy  of  thread"] + [f"{count-idle:7}  {count}  {name}" for name, count, idle in threads]
+    return "\n".join([*table, "", head.rstrip(), "", *out]) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("report", type=Path)
@@ -144,7 +200,9 @@ def main():
     if not mac and sys.platform != "win32":
         raise ValueError("reading a PDB needs Windows")
     read = Mach if mac else Pdb
-    sys.stdout.write(explain(args.report.read_text(encoding="utf-8"), read(args.symbols.resolve())))
+    text = args.report.read_text(encoding="utf-8", errors="replace")
+    named = profile if text.startswith("Analysis of sampling") else explain
+    sys.stdout.write(named(text, read(args.symbols.resolve())))
 
 
 if __name__ == "__main__":

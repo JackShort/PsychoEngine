@@ -58,6 +58,23 @@ class CrashSymbols(unittest.TestCase):
         named = symbols.explain(report, table)
         self.assertIn("    0  bell-yard+0x10  early\n    1  bell-yard+0x20  early\n    2  libsystem_c.dylib+0x30  abort\n", named)
 
+    def test_a_profile_names_functions_and_their_time(self):
+        class Names(Table):
+            def name(self, offset):
+                return {0xf: "tick", 0x1f: "solve", 0x20: "solve", 0x30: "push"}.get(offset)
+        at = lambda offset: f"???  (in game)  load address 0x100000000 + {offset}  [0x100000010]"
+        text = "\n".join([
+            "Analysis of sampling game (pid 1) every 1 millisecond", "Call graph:", "    10 Thread_1   main", f"    + 10 {at('0x10')}",
+            f"    +   7 {at('0x20')}", f"    +   ! 2 {at('0x30')}", "    +   3 __ulock_wait2  (in libsystem_kernel.dylib) + 8  [0x1]",
+            "    10 Thread_2", "    + 10 __psynch_cvwait  (in libsystem_kernel.dylib) + 8  [0x1]", "", "Total number in stack (recursive counted multiple, when >=5):",
+            "Binary Images:", f"    0x100000000 - 0x100000fff +game (0) <{ID[:8]}-{ID[8:12]}-{ID[12:16]}-{ID[16:20]}-{ID[20:]}> /game"])
+        named = symbols.profile(text, Names())
+        self.assertIn("      5           7  solve\n      2           2  push\n", named)
+        self.assertIn("      7  10  Thread_1   main\n      0  10  Thread_2\n", named)
+        self.assertIn("    +   ! 2 push  (in game)  [0x100000010]\n", named)
+        with self.assertRaisesRegex(ValueError, "belong to no program"):
+            symbols.profile(text.replace(ID[:8], "00000000"), Names())
+
     def test_rust_names_are_readable(self):
         for name, want in [("RNvMsf_NtCs30y1ZcMSlec_8pe_cloth7recordsNtB5_18EntityClothRecords9load_data", "pe_cloth::records::EntityClothRecords::load_data"),
                            ("_RNvNtCseOER2gvqSyk_11pe_vehicles5parts6update", "pe_vehicles::parts::update"), ("__acrt_rg_country", "__acrt_rg_country"), ("Run", "Run")]:
