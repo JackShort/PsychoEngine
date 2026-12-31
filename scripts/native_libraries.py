@@ -19,6 +19,7 @@ Visual Studio prompt. That needs a computer of the platform itself.
 Exit status: 0 everything is there. 1 something is missing, different or failed.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -207,12 +208,22 @@ def meshoptimizer(name, check):
         flags += ["-fPIC"]
     library = "meshoptimizer.lib" if windows else "libmeshoptimizer.a"
     with tempfile.TemporaryDirectory(prefix="meshoptimizer-") as folder:
-        work, objects = Path(folder), []
-        for path in sorted(source.glob("*.cpp")):
+        work = Path(folder)
+        cpp_sources = sorted(source.glob("*.cpp"))
+
+        def compile_cpp(path):
             made = work / (path.stem + (".obj" if windows else ".o"))
-            subprocess.run([cxx, *flags, path.name, *(["/Fo" + str(made)] if visual else ["-o", str(made)])], cwd=source, check=True,
-                           stdout=subprocess.DEVNULL if visual else None)
-            objects.append(str(made))
+            subprocess.run(
+                [cxx, *flags, path.name, *(["/Fo" + str(made)] if visual else ["-o", str(made)])],
+                cwd=source,
+                check=True,
+                stdout=subprocess.DEVNULL if visual else None,
+            )
+            return str(made)
+
+        workers = min(len(cpp_sources), os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            objects = list(pool.map(compile_cpp, cpp_sources))
         made = work / library
         subprocess.run([archiver, "/nologo", f"/out:{made}", *objects] if windows else [archiver, "rcs", str(made), *objects], check=True)
         place(target, wanted, {"lib/" + library: made.read_bytes()})
@@ -271,8 +282,8 @@ def brotli(name, check, source, offline):
         )
         obj_dir = work / "obj"
         obj_dir.mkdir()
-        objects = []
-        for path in sources:
+
+        def compile_c(path):
             rel = path.relative_to(src_root).as_posix()
             made = obj_dir / (path.parent.name + "_" + path.stem + ".obj")
             subprocess.run(
@@ -281,7 +292,11 @@ def brotli(name, check, source, offline):
                 check=True,
                 stdout=subprocess.DEVNULL if visual else None,
             )
-            objects.append(made.name)
+            return made.name
+
+        workers = min(len(sources), os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            objects = list(pool.map(compile_c, sources))
         made = work / "brotli.lib"
         subprocess.run([archiver, "/nologo", f"/out:{made}", *objects], cwd=obj_dir, check=True)
         contents["lib/brotli.lib"] = made.read_bytes()

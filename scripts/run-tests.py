@@ -71,22 +71,31 @@ def run(cmd, env, timeout, cwd=ROOT):
 
 
 def run_venom_tier(args, base_env):
-    db_dir = Path(base_env.get("VENOM_DB") or ROOT / "target/venom-db")
-    db_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(base_env)
+    env.setdefault("BLOOD_TEST_COHORT", "1")
+    if args.vm:
+        env["BLOOD_TEST_VM"] = "1"
+    store_args = release_env.venom_store_args(env, slot="test")
     targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/author-worker"]
-    cmd = [base_env["VENOM_BIN"], "test", "--release", "--db", str(db_dir), *targets]
+    mode_flag = "--dev" if args.dev else "--release"
+    cmd = [env["VENOM_BIN"], "test", mode_flag, *store_args]
+    if args.engine:
+        cmd.extend(["--engine", args.engine])
+    cmd.extend(targets)
     for pat in args.filter:
         cmd.extend(["-k", pat])
     if args.dry_run:
-        print(" ".join(cmd))
+        prefix = "BLOOD_TEST_VM=1 " if args.vm else ""
+        print(prefix + " ".join(cmd))
         return True
     t0 = time.monotonic()
-    code, out, _ = run(cmd, base_env, max(args.timeout, 600), cwd=ROOT)
+    code, out, _ = run(cmd, env, max(args.timeout, 600), cwd=ROOT)
     dt = time.monotonic() - t0
+    label = f"venom:{'dev' if args.dev else 'release'}" + (":vm" if args.vm or args.engine == "vm" else "")
     if code == 0:
-        print(f"PASS [venom] workspace ({dt:.2f}s)")
+        print(f"PASS [{label}] workspace ({dt:.2f}s)")
         return True
-    print(f"FAIL [venom] workspace (rc={code}, {dt:.2f}s)", file=sys.stderr)
+    print(f"FAIL [{label}] workspace (rc={code}, {dt:.2f}s)", file=sys.stderr)
     for line in out.strip().splitlines()[-20:]:
         print(f"  | {line}", file=sys.stderr)
     return False
@@ -128,6 +137,14 @@ def main():
     parser.add_argument("--list", action="store_true", help="List matching tests and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     parser.add_argument("--fail-fast", action="store_true", help="Stop on first failure.")
+    parser.add_argument("--dev", action="store_true", help="Run Venom tests with --dev (fast MAP_JIT without -O3).")
+    parser.add_argument("--vm", action="store_true", help="Enable BLOOD_TEST_VM=1 fast VM lane for pure Venom tests.")
+    parser.add_argument(
+        "--engine",
+        choices=["native", "vm"],
+        default=None,
+        help="Explicit Venom test execution engine (`--engine vm` for pure caps: [] packages).",
+    )
     parser.add_argument("--timeout", type=int, default=180, help="Per-test timeout in seconds.")
     parser.add_argument("--prepare-player", action="store_true", help="Ensure the browser test player is built, then exit.")
     args = parser.parse_args()

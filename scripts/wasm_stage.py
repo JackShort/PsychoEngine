@@ -1,5 +1,7 @@
 """Stage only the freestanding player dependencies and publish the linked player."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +11,7 @@ import sys
 import tempfile
 
 import player_sources
+import release_env
 
 if os.name == "nt":
     import windows_build
@@ -37,8 +40,31 @@ def prepare(root, stage):
         shutil.copyfile(root / path, stage / path)
 
 
-def wait(command, cwd):
-    child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
+def _child_env(command, cwd):
+    env = dict(os.environ)
+    if env.get("BLOOD_DB") == "":
+        env.pop("BLOOD_DB", None)
+    if "wasm32-unknown-unknown" in command:
+        # Host CPU overrides (e.g. BLOOD_CPU=native) must never leak into wasm32 codegen.
+        env.pop("BLOOD_CPU", None)
+    libllvm = release_env.discover_libllvm(env)
+    if libllvm:
+        env.setdefault("BLOOD_LIBLLVM", libllvm)
+        if os.name == "nt":
+            env.setdefault("BLOOD_LLVM_DLL", libllvm)
+    if not env.get("BLOOD_CACHE_DIR") or release_env._is_within(env["BLOOD_CACHE_DIR"], cwd):
+        env["BLOOD_CACHE_DIR"] = str(release_env.blood_cache_dir(env, root=cwd))
+    return env
+
+
+def wait(command, cwd, env=None):
+    child = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     try:
         return child.wait()
     except BaseException:
@@ -53,7 +79,26 @@ def wait(command, cwd):
 
 
 def run(command, cwd):
-    code = windows_build.run(command, cwd) if os.name == "nt" else wait(command, cwd)
+    env = _child_env(command, cwd)
+    if os.name == "nt":
+        saved = {k: os.environ.get(k) for k in ("BLOOD_CPU", "BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_DB")}
+        try:
+            if "BLOOD_CPU" not in env:
+                os.environ.pop("BLOOD_CPU", None)
+            if "BLOOD_DB" not in env:
+                os.environ.pop("BLOOD_DB", None)
+            for k in ("BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL"):
+                if k in env:
+                    os.environ[k] = env[k]
+            code = windows_build.run(command, cwd)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    else:
+        code = wait(command, cwd, env=env)
     if code:
         raise SystemExit(code if code > 0 else 128 - code)
 
@@ -62,7 +107,6 @@ def configure_threads(root, stage, database):
     # Every support object and LTO shard must agree on atomics. Keep the
     # objects out of the ordinary freestanding build cache, including when
     # only the platform support or its compiler ABI guard has changed.
-    import hashlib
     version = hashlib.sha256()
     # The compiler starts only real programs on Windows. There clang.exe runs clang.py.
     windows = os.name == "nt"
@@ -89,26 +133,152 @@ def configure_threads(root, stage, database):
         wrappers = [windows_build.adapter(stage, name, cc) for name in ("clang", "ld")]
     else:
         wrappers = [stage / "clang", stage / "ld.py"]
+    cache_base = Path(database)
+    if release_env._is_within(cache_base, stage):
+        cache_base = release_env.blood_cache_dir(root=stage)
+    atomic_dir = release_env._ensure_private_dir(cache_base / ("atomic-" + version.hexdigest()[:16]))
     os.environ.update(
         BLOOD_CC=str(wrappers[0]), BLOOD_WASM_LD=str(wrappers[1]),
         PE_THREAD_CC=cc, PE_THREAD_LD=ld,
-        BLOOD_CACHE_DIR=str(database / ("atomic-" + version.hexdigest()[:16])),
+        BLOOD_CACHE_DIR=str(atomic_dir),
     )
 
 
-def build(root, database, output, threaded, compiler):
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _recorder_digest(root, compiler_bin, stage, web_source_digest, link):
+    """Deterministic SHA-256 over player-recorder + player-web sources and toolchain identity."""
+    state = hashlib.sha256()
+    state.update(b"pe-recorder-cache-v1\n")
+    comp_path = Path(compiler_bin)
+    try:
+        st = comp_path.stat()
+        state.update(f"compiler:{comp_path.resolve()}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    except OSError:
+        state.update(f"compiler:{compiler_bin}\n".encode())
+    state.update(f"std_store:{os.environ.get('BLOOD_STD_STORE', '')}\n".encode())
+    state.update(f"web_sources:{web_source_digest}\n".encode())
+    if link is not None:
+        link_digest = getattr(link, "digest", None)
+        if not isinstance(link_digest, str) or not link_digest:
+            return None
+        state.update(f"link:{link_digest}\n".encode())
+    rec_dir = Path(stage) / "targets/player-recorder"
+    if rec_dir.is_dir():
+        for folder, dirs, files in os.walk(rec_dir):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("target", "tests"))
+            here = Path(folder)
+            for name in sorted(files):
+                if name.startswith(".") or name.endswith("_tests.blood"):
+                    continue
+                p = here / name
+                rel = p.relative_to(rec_dir).as_posix()
+                state.update(f"rec:{rel}:{_sha256_bytes(p.read_bytes())}\n".encode())
+    for rel in ("scripts/venom.pin", "scripts/wasm_stage.py"):
+        p = Path(root) / rel
+        if p.is_file():
+            state.update(f"script:{rel}:{_sha256_bytes(p.read_bytes())}\n".encode())
+    return state.hexdigest()
+
+
+def _atomic_copy(src, dst, *, executable=False):
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as pending:
+        tmp = Path(pending) / dst.name
+        shutil.copyfile(src, tmp)
+        if executable and os.name != "nt":
+            tmp.chmod(0o755)
+        os.replace(tmp, dst)
+
+
+def _build_recorder(root, compiler_bin, stage, recorder_out, store_args, web_source_digest, link, raw_out=None):
+    use_cache = os.environ.get("PE_RECORDER_NO_CACHE", "0") != "1"
+    cache_dir = Path(root) / "target/recorder-cache"
+    digest = _recorder_digest(root, compiler_bin, stage, web_source_digest, link) if use_cache else None
+    exe = ".exe" if os.name == "nt" else ""
+    if use_cache and digest:
+        cached = cache_dir / f"{digest}{exe}"
+        receipt = cache_dir / f"{digest}.sha256"
+        if cached.is_file() and receipt.is_file():
+            try:
+                raw = cached.read_bytes()
+                if _sha256_bytes(raw) == receipt.read_text(encoding="utf-8").strip():
+                    _atomic_copy(cached, recorder_out, executable=True)
+                    return True
+            except OSError:
+                pass
+
+    target_out = Path(raw_out) if raw_out is not None else Path(recorder_out)
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    run(
+        [
+            compiler_bin, "build", RECORDER_ENTRY,
+            "--opt", "2", "--lto", "off", "--fp-strict",
+            *store_args,
+            "-o", str(target_out),
+        ],
+        stage,
+    )
+    release_env.cleanup_publish_locks(target_out)
+    if target_out != Path(recorder_out):
+        release_env.clone_file(target_out, recorder_out)
+    if os.name != "nt" and Path(recorder_out).is_file():
+        Path(recorder_out).chmod(0o755)
+    if use_cache and digest and Path(recorder_out).is_file():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / f"{digest}{exe}"
+        receipt = cache_dir / f"{digest}.sha256"
+        _atomic_copy(recorder_out, cached, executable=True)
+        with tempfile.TemporaryDirectory(dir=cache_dir) as pending:
+            tmp_r = Path(pending) / receipt.name
+            tmp_r.write_text(_sha256_bytes(Path(recorder_out).read_bytes()) + "\n", encoding="utf-8")
+            os.replace(tmp_r, receipt)
+    return False
+
+
+def _maybe_wasm_opt(wasm_path, *, threaded=False):
+    if os.environ.get("PE_WASM_OPT", "0") != "1":
+        return False
+    wasm_opt = shutil.which("wasm-opt")
+    if not wasm_opt:
+        print("note: PE_WASM_OPT=1 set, but wasm-opt is not on PATH; skipping Binaryen pass", file=sys.stderr)
+        return False
+    wasm_path = Path(wasm_path)
+    opt_out = wasm_path.with_name(wasm_path.stem + ".opt.wasm")
+    cmd = [
+        wasm_opt, "-Oz",
+        "--strip-debug", "--strip-producers",
+        "--enable-simd", "--enable-bulk-memory",
+        "--enable-nontrapping-float-to-int", "--enable-sign-ext",
+        "--enable-mutable-globals", "--enable-multivalue",
+        "--enable-reference-types",
+    ]
+    if threaded:
+        cmd.append("--enable-threads")
+    cmd.extend([str(wasm_path), "-o", str(opt_out)])
+    run(cmd, wasm_path.parent)
+    os.replace(opt_out, wasm_path)
+    return True
+
+
+def build(root, database, output, threaded, compiler, *, direct=False, slot=None):
     if os.name == "nt":
         windows_build.job()
     else:
         import fcntl
-    database = database.resolve()
-    output = output.resolve()
+    root = Path(root).resolve()
+    database = Path(database).resolve()
+    output = Path(output).resolve()
     database.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     # Venom reuses the recorded checkout while that directory still exists.
     # Release the database lock only after the old checkout is gone. Separate
     # caches publishing into the same destination need an output lock as well.
-    locks = {database / ".player-web.lock", output.parent / f".{output.name}.publish.lock"}
+    lock_name = f".player-web-{slot}.lock" if slot else ".player-web.lock"
+    locks = {database / lock_name, output.parent / f".{output.name}.publish.lock"}
     with ExitStack() as resources:
         for path in sorted(locks):
             lock = resources.enter_context(path.open("a+b"))
@@ -116,26 +286,60 @@ def build(root, database, output, threaded, compiler):
                 windows_build.lock(lock)
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-        stage = Path(resources.enter_context(temporary_directory(prefix="pe-player-web-stage.")))
-        pending = Path(resources.enter_context(temporary_directory(dir=output.parent, prefix=".player-web.")))
-        if os.name == "nt":
-            windows_build.forget_killed_build(database / ".player-web.stage", [stage, pending])
-        prepare(root, stage)
-        # The engine is marked with the same digest, so it can refuse a player that nobody built again.
-        # Taken from the copy that is compiled, before a linked game joins it.
-        sources = player_sources.digests(stage, [player_sources.WEB_PLAYER])
-        # The object cache must live outside the staged checkout. The
-        # compiler database, unlike the cache, records its input checkout.
-        compiler_db = database
         link = None
         if os.environ.get("PE_LINK_GAME"):
             from link_game import configured
             link = configured()
+        use_direct = bool(direct and link is None and (root / "workspace.blood").is_file())
+
+        pending = Path(resources.enter_context(temporary_directory(dir=output.parent, prefix=".player-web.")))
+        if use_direct:
+            stage = root
+            mark_root = root
+            tools_dir = (
+                Path(resources.enter_context(temporary_directory(prefix="pe-wasm-threads-tools.")))
+                if threaded else None
+            )
+        else:
+            stage = Path(resources.enter_context(temporary_directory(prefix="pe-player-web-stage.")))
+            mark_root = None
+            tools_dir = stage
+            if os.name == "nt":
+                windows_build.forget_killed_build(database / ".player-web.stage", [stage, pending])
+            prepare(root, stage)
+
+        # The engine is marked with the same digest, so it can refuse a player that nobody built again.
+        # Taken from the copy that is compiled, before a linked game joins it.
+        sources = player_sources.digests(stage, [player_sources.WEB_PLAYER])
+        web_digest = sources[player_sources.WEB_PLAYER]
+        # The object cache must live outside the staged checkout. The
+        # compiler database, unlike the cache, records its input checkout.
+        if link:
             link.install(stage)
             # A --db associated with an existing stock checkout redirects
             # Venom away from our staged source. Keep linked projects local.
             compiler_db = stage / "target/linked-player-db"
             compiler_db.mkdir(parents=True)
+            web_store_args = ["--db", str(compiler_db)]
+            rec_store_args = ["--db", str(compiler_db.parent / (compiler_db.name + "-recorder"))]
+        elif use_direct and slot:
+            web_store_args = ["--slot", slot]
+            rec_store_args = ["--slot", "recorder"]
+        else:
+            web_store_args = ["--db", str(database)]
+            rec_store_args = ["--db", str(database.parent / (database.name + "-recorder"))]
+
+        # Preserve a persistent un-mutated `.raw` `-o` path in direct mode so Venom's
+        # `build_product_hit` fires in ~40 ms on 0-edit rebuilds instead of missing on output.
+        if use_direct:
+            raw_dir = root / "target/wasm-raw" / output.name
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            raw_wasm = raw_dir / "player_bg.raw.wasm"
+            raw_recorder = raw_dir / (RECORDER_FILE.removesuffix(".exe") + ".raw" + (".exe" if os.name == "nt" else ""))
+        else:
+            raw_wasm = None
+            raw_recorder = None
+
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)
@@ -143,18 +347,49 @@ def build(root, database, output, threaded, compiler):
         # display-policy test that never opens a video.
         video = pending / "video.mjs"
         shutil.copyfile(root / "web/video.mjs", video)
-        # Compile the bootstrap before configuring an atomics-only toolchain.
-        # The transfer module has to run even when shared memory is unavailable.
         from transfer import build as build_transfer
         decoder = pending / "transfer.wasm"
-        build_transfer(root, compiler[0], decoder)
         recorder = pending / RECORDER_FILE
-        native = compiler_db.parent / (compiler_db.name + "-recorder")
-        run([compiler[0], "build", RECORDER_ENTRY, "--opt", "2", "--db", str(native), "-o", str(recorder)], stage)
-        if threaded:
-            configure_threads(root, stage, database)
-        run([*compiler, "--db", str(compiler_db), "-o", str(wasm)], stage)
-        player_sources.mark(wasm, sources, None)
+
+        def do_transfer():
+            build_transfer(root, compiler[0], decoder)
+
+        def do_recorder():
+            _build_recorder(
+                root, compiler[0], stage, recorder, rec_store_args, web_digest, link,
+                raw_out=raw_recorder,
+            )
+
+        def do_web():
+            out_target = raw_wasm if raw_wasm is not None else wasm
+            run([*compiler, *web_store_args, "-o", str(out_target)], stage)
+            release_env.cleanup_publish_locks(out_target)
+            if raw_wasm is not None:
+                release_env.clone_file(raw_wasm, wasm)
+
+        can_parallel = (
+            use_direct
+            and not threaded
+            and link is None
+            and os.environ.get("PE_WASM_PARALLEL", "1") != "0"
+        )
+        if can_parallel:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futs = [pool.submit(fn) for fn in (do_transfer, do_recorder, do_web)]
+                for fut in futs:
+                    fut.result()
+        else:
+            # Compile the bootstrap and recorder before configuring an atomics-only toolchain.
+            # The transfer module has to run even when shared memory is unavailable.
+            do_transfer()
+            do_recorder()
+            if threaded:
+                cache_parent = database
+                if use_direct and release_env._is_within(cache_parent, root):
+                    cache_parent = release_env.blood_cache_dir(root=root)
+                configure_threads(root, tools_dir, cache_parent)
+            do_web()
+
         profile = [sys.executable, "-B", root / "scripts/wasm_profile.py", wasm]
         if threaded:
             from wasm_profile import thread_pages
@@ -166,6 +401,8 @@ def build(root, database, output, threaded, compiler):
                 f.write(f"const PE_SHARED_MIN = {pages}\n".encode())
                 f.write((root / "web/thread-player.mjs").read_bytes())
         run(profile, root)
+        _maybe_wasm_opt(wasm, threaded=threaded)
+        player_sources.mark(wasm, sources, mark_root)
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
         if link:
             link.verify_player(wasm)
@@ -200,9 +437,30 @@ if __name__ == "__main__":
             configure_threads(ROOT, Path(stage), cache)
             run(sys.argv[3:], Path.cwd())
         raise SystemExit(0)
-    out = Path(sys.argv[2])
-    with build(ROOT, Path(sys.argv[1]), out, sys.argv[3] == "1", sys.argv[5:]) as player:
+    args = list(sys.argv[1:])
+    direct_flag = False
+    slot_name = None
+    while args and args[0].startswith("--"):
+        opt = args.pop(0)
+        if opt == "--direct":
+            direct_flag = True
+        elif opt == "--slot":
+            slot_name = args.pop(0)
+        elif opt.startswith("--slot="):
+            slot_name = opt.split("=", 1)[1]
+        else:
+            raise SystemExit(f"Unknown wasm_stage option: {opt}")
+    out = Path(args[1])
+    with build(
+        ROOT,
+        Path(args[0]),
+        out,
+        args[2] == "1",
+        args[4:],
+        direct=direct_flag,
+        slot=slot_name,
+    ) as player:
         if os.name == "nt":
-            windows_build.become("node", "-", str(out / "player_bg.wasm"), sys.argv[4], player)
+            windows_build.become("node", "-", str(out / "player_bg.wasm"), args[3], player)
         os.set_inheritable(player.fileno(), True)
-        os.execlp("node", "node", "-", str(out / "player_bg.wasm"), sys.argv[4], str(player.fileno()))
+        os.execlp("node", "node", "-", str(out / "player_bg.wasm"), args[3], str(player.fileno()))

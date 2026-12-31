@@ -405,8 +405,8 @@ def _build_linux(artifact, sources, root, source, sdk, includes, work, result):
 def _build_windows(artifact, sources, root, source, sdk, includes, work, result):
     cl, lib_exe, vc_env = discover_msvc()
     pathmaps = [f"/pathmap:{src}={dst}" for src, dst in _prefix_pairs(root, work, sdk, vc_env)]
-    objects = []
-    for src in sources:
+
+    def compile_one(src):
         obj = work / f"{src.stem}.obj"
         run(
             cl, "/nologo", "/c", "/std:c++20", "/Zc:preprocessor", "/O2", "/MD", "/EHsc",
@@ -422,7 +422,11 @@ def _build_windows(artifact, sources, root, source, sdk, includes, work, result)
             cwd=work,
             env=vc_env,
         )
-        objects.append(obj)
+        return obj
+
+    workers = min(len(sources), os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        objects = list(pool.map(compile_one, sources))
     dawn_lib = sdk / artifact["dawn_lib"]
     if not dawn_lib.is_file():
         raise ValueError(f"Missing Dawn library in archive: {dawn_lib}")

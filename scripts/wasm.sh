@@ -74,16 +74,30 @@ if ! command -v wasm-ld >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ "$threaded" = 1 ]; then
-  DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm-threaded}"
+# Never leak a host BLOOD_CPU (e.g. native / x86-64 / apple-m3) into wasm32 builds.
+unset BLOOD_CPU
+
+if [ -n "${PE_WASM_DB:-}" ]; then
+  DB_DIR="$PE_WASM_DB"
+  slot_args=""
 else
-  DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm}"
+  if [ "$threaded" = 1 ]; then
+    DB_DIR="$BLOOD_CACHE_DIR"
+    slot_args="--slot wasm-threaded"
+  else
+    DB_DIR="$BLOOD_CACHE_DIR/wasm-state"
+    slot_args="--slot wasm"
+  fi
 fi
-# The disposable pure-Venom checkout must be gone before another build reuses
-# this database. Compression only needs the published bytes.
+
+direct_flag=""
+if [ -z "${PE_LINK_GAME:-}" ]; then
+  direct_flag="--direct"
+fi
+
 echo "==> [wasm:$mode] Building freestanding Pure-Venom player-web.wasm (--target wasm32-unknown-unknown --emit cdylib $opt_flag --fp-strict)..."
 # shellcheck disable=SC2086
-exec python3 -B "$ROOT/scripts/wasm_stage.py" "$DB_DIR" "$out" "$threaded" "$expect_zero_names" \
+exec python3 -B "$ROOT/scripts/wasm_stage.py" $direct_flag $slot_args "$DB_DIR" "$out" "$threaded" "$expect_zero_names" \
   "$VENOM_BIN" build player-web --emit cdylib --target wasm32-unknown-unknown \
   --wasm-stack-size 4194304 $opt_flag $sym_flag --fp-strict <<'EOF'
 const fs = require('node:fs');

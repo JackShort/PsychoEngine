@@ -4,6 +4,8 @@
 # Usage:
 #   ./scripts/check.sh              # Tier 1: fast Venom check, lint, release tests, privacy (default)
 #   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint + perf guards, venom test --release, privacy
+#   ./scripts/check.sh --dev        # Fast local dev loop: venom check + venom test --dev (MAP_JIT, add --vm for pure VM lane)
+#   ./scripts/check.sh --quick      # Alias for --dev
 #   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, shared plugin states, folders of tests)
 #   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits
 #   ./scripts/check.sh --faults     # Mutation-testing guard: verify all 8/8 fail-first verify.breaks gates
@@ -21,9 +23,52 @@ if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
 fi
 
 mode="${1:---fast}"
-VENOM_DB="${VENOM_DB:-$ROOT/target/venom-db}"
-mkdir -p "$ROOT/target/test-state" "$VENOM_DB"
+mkdir -p "$ROOT/target/test-state"
 export ENGINE_STATE="${ENGINE_STATE:-$ROOT/target/test-state}"
+export BLOOD_TEST_COHORT="${BLOOD_TEST_COHORT:-1}"
+
+# Per-entry slot selection under external 0700 BLOOD_CACHE_DIR (honoring explicit VENOM_DB).
+store_flag() {
+  slot="$1"
+  if [ -n "${VENOM_DB:-}" ]; then
+    mkdir -p "$VENOM_DB"
+    printf '%s\n' "--db" "$VENOM_DB"
+  else
+    printf '%s\n' "--slot" "$slot"
+  fi
+}
+
+run_venom_slot() {
+  slot="$1"
+  shift
+  if [ -n "${VENOM_DB:-}" ]; then
+    mkdir -p "$VENOM_DB"
+    (cd "$ROOT" && "$VENOM_BIN" "$@" --db "$VENOM_DB")
+  else
+    (cd "$ROOT" && "$VENOM_BIN" "$@" --slot "$slot")
+  fi
+}
+
+run_venom_lint_ro() {
+  slot="$1"
+  shift
+  if [ -n "${VENOM_DB:-}" ]; then
+    mkdir -p "$VENOM_DB"
+    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --db "$VENOM_DB" "$@"); then
+      return 0
+    fi
+    rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
+    (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" "$@")
+  else
+    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --slot "$slot" "$@"); then
+      return 0
+    fi
+    rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
+    (cd "$ROOT" && "$VENOM_BIN" lint --slot "$slot" "$@")
+  fi
+}
 
 require_venom() {
   if [ ! -x "$VENOM_BIN" ]; then
@@ -36,6 +81,37 @@ require_venom() {
   fi
 }
 
+run_dev() {
+  require_venom
+  shift || true
+  use_vm=0
+  extra_targets=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --vm) use_vm=1 ;;
+      *) extra_targets="$extra_targets $1" ;;
+    esac
+    shift
+  done
+  "$ROOT/scripts/wgpu.sh"
+  echo "==> [dev] venom check --all-errors (--slot test)"
+  run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
+  if [ "$use_vm" -eq 1 ]; then
+    export BLOOD_TEST_VM=1
+    echo "==> [dev] venom test --dev (BLOOD_TEST_VM=1, BLOOD_TEST_COHORT=$BLOOD_TEST_COHORT)"
+  else
+    echo "==> [dev] venom test --dev (BLOOD_TEST_COHORT=$BLOOD_TEST_COHORT)"
+  fi
+  if [ -n "$extra_targets" ]; then
+    # shellcheck disable=SC2086
+    run_venom_slot test test --dev --timeout=300 $extra_targets
+  else
+    run_venom_slot test test --dev --timeout=300 \
+      --timeout="pe.every recipe gives the document that it always gave=400" \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker
+  fi
+}
+
 run_fast() {
   require_venom
   name=$(sed -n 's/^name=//p' "$ROOT/scripts/venom.pin")
@@ -45,17 +121,25 @@ run_fast() {
   }
   "$ROOT/scripts/wgpu.sh"
   echo "==> [fast] venom check --all-errors (packages, plugins, ffi, targets)"
-  (cd "$ROOT" && "$VENOM_BIN" check --all-errors --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)
+  run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
-  echo "==> [fast] venom lint correctness & static perf/structural guards (reusing single workspace lint pass)"
-  (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" targets/ packages/pe-verify packages/pe-examples packages/pe-kits)
-  python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB"
+  echo "==> [fast] venom lint correctness & static perf/structural guards (single read-only workspace lint pass)"
+  run_venom_lint_ro test targets/ packages/pe-verify packages/pe-examples packages/pe-kits
+  lint_json=$(mktemp "$ROOT/target/check-lint-XXXXXX.json")
+  trap 'rm -f "$lint_json"' EXIT INT TERM
+  # `venom lint --format=json` exits 1 when workspace advisories/warnings exist; capture JSON for ratchet check.
+  run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
+  python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json"
+  rm -f "$lint_json"
+  trap - EXIT INT TERM
 
   # The check and the tests also read the files of tests, so only this finds a program that needs one.
-  echo "==> [fast] venom build --release (pe, player-desktop, author-worker)"
-  (cd "$ROOT" && "$VENOM_BIN" build pe.main --release --db "$VENOM_DB" -o "$ROOT/target/check-pe")
-  (cd "$ROOT" && "$VENOM_BIN" build pe_player_desktop.main --release --db "$VENOM_DB" -o "$ROOT/target/check-player")
-  (cd "$ROOT" && "$VENOM_BIN" build pe_player_authoring.main --release --db "$VENOM_DB" -o "$ROOT/target/check-author-worker")
+  # Pass --fp-strict --lto off with per-entry slots and preserved outputs to share host obj cache cleanly.
+  echo "==> [fast] venom build --release --fp-strict --lto off (pe, player-desktop, author-worker)"
+  run_venom_slot pe build pe.main --release --fp-strict --lto off -o "$ROOT/target/check-pe"
+  run_venom_slot player build pe_player_desktop.main --release --fp-strict --lto off -o "$ROOT/target/check-player"
+  run_venom_slot authoring build pe_player_authoring.main --release --fp-strict --lto off -o "$ROOT/target/check-author-worker"
+  rm -f "$ROOT/target/check-pe.publish.lock" "$ROOT/target/check-player.publish.lock" "$ROOT/target/check-author-worker.publish.lock"
 
   echo "==> [fast] library of recipes in the program"
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
@@ -64,7 +148,9 @@ run_fast() {
   echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/author-worker)"
   # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
   # compiles 17 recipes one after another when the cache of scripts is empty.
-  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" --timeout=300 --timeout="pe.every recipe gives the document that it always gave=400" packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker)
+  run_venom_slot test test --release --timeout=300 \
+    --timeout="pe.every recipe gives the document that it always gave=400" \
+    packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/author-worker
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged
@@ -73,23 +159,34 @@ run_fast() {
 run_verify() {
   require_venom
   echo "==> [verify] venom test --release packages/pe-verify packages/pe-examples packages/pe-kits"
-  (cd "$ROOT" && "$VENOM_BIN" test --release --db "$VENOM_DB" packages/pe-verify packages/pe-examples packages/pe-kits)
+  run_venom_slot test test --release packages/pe-verify packages/pe-examples packages/pe-kits
 }
 
 run_strict_lint() {
   require_venom
   echo "==> [strict-lint] venom lint across all {packages,plugins,ffi,targets}"
-  (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)
+  run_venom_lint_ro test packages/ plugins/ ffi/ targets/
 }
 
 run_perf_guards() {
   require_venom
   echo "==> [perf-guards] static perf & structural CI guards"
-  if [ "$#" -gt 1 ]; then
-    shift
-    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB" "$@"
+  shift || true
+  need_json=1
+  for arg in "$@"; do
+    case "$arg" in
+      --lint-json|--lint-json=*|--skip-lint|--self-test) need_json=0 ;;
+    esac
+  done
+  if [ "$need_json" -eq 1 ]; then
+    lint_json=$(mktemp "$ROOT/target/perf-lint-XXXXXX.json")
+    trap 'rm -f "$lint_json"' EXIT INT TERM
+    run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json" "$@"
+    rm -f "$lint_json"
+    trap - EXIT INT TERM
   else
-    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" --db "$VENOM_DB"
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --venom-bin "$VENOM_BIN" "$@"
   fi
 }
 
@@ -284,6 +381,7 @@ run_tasks() {
 
 case "$mode" in
   --fast) run_fast ;;
+  --dev|--quick) run_dev "$@" ;;
   --perf-guards) run_perf_guards "$@" ;;
   --verify) run_verify ;;
   --faults) run_faults "$@" ;;
@@ -292,10 +390,10 @@ case "$mode" in
   --gpu) run_gpu ;;
   --strict-lint) run_strict_lint ;;
   -h|--help)
-    sed -n '2,13p' "$0"
+    sed -n '2,15p' "$0"
     ;;
   *)
-    echo "Unknown mode: $mode (use --fast, --perf-guards, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
+    echo "Unknown mode: $mode (use --fast, --dev, --quick, --perf-guards, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
     exit 2
     ;;
 esac

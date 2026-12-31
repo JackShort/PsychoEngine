@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Unit tests for local build-time, cache, Wasm direct-build, parallel C++, and fast test-lane speedups."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import native_libraries
+import native_player
+import player_sources
+import release_env
+import transfer
+import wasm_stage
+
+
+class LibLlvmAndExternalCacheTests(unittest.TestCase):
+    def test_discover_libllvm_macos_priority_and_skip_c_stub(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            c_stub = base / "libLLVM-C.dylib"
+            v22 = base / "v22" / "libLLVM.dylib"
+            v23 = base / "v23" / "libLLVM.dylib"
+            c_stub.write_bytes(b"stub")
+            v22.parent.mkdir()
+            v22.write_bytes(b"v22")
+            v23.parent.mkdir()
+            v23.write_bytes(b"v23")
+
+            found = release_env.discover_libllvm(
+                {}, platform_name="darwin", search_paths=[c_stub, v23, v22]
+            )
+            self.assertEqual(found, str(v23))
+
+            found2 = release_env.discover_libllvm(
+                {}, platform_name="darwin", search_paths=[c_stub, v22]
+            )
+            self.assertEqual(found2, str(v22))
+
+            # Explicit BLOOD_LIBLLVM always wins.
+            explicit = release_env.discover_libllvm(
+                {"BLOOD_LIBLLVM": "/custom/libLLVM.dylib"},
+                platform_name="darwin",
+                search_paths=[v23],
+            )
+            self.assertEqual(explicit, "/custom/libLLVM.dylib")
+
+    def test_discover_libllvm_windows_env_and_dll(self):
+        with tempfile.TemporaryDirectory() as td:
+            dll = Path(td) / "LLVM-C.dll"
+            dll.write_bytes(b"MZ")
+            self.assertEqual(
+                release_env.discover_libllvm({}, platform_name="win32", search_paths=[dll]),
+                str(dll),
+            )
+            self.assertEqual(
+                release_env.discover_libllvm(
+                    {"BLOOD_LLVM_DLL": r"C:\LLVM\bin\LLVM-C.dll"},
+                    platform_name="win32",
+                    search_paths=[],
+                ),
+                r"C:\LLVM\bin\LLVM-C.dll",
+            )
+
+    def test_external_blood_cache_dir_0700_and_rejects_in_tree_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_root = base / "repo"
+            fake_home = base / "home"
+            fake_root.mkdir()
+            fake_home.mkdir()
+
+            in_tree = fake_root / "target/blood-cache"
+            cache = release_env.blood_cache_dir(
+                {"HOME": str(fake_home), "BLOOD_CACHE_DIR": str(in_tree)},
+                root=fake_root,
+            )
+            self.assertFalse(release_env._is_within(cache, fake_root))
+            self.assertTrue(cache.is_dir())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+
+            external = base / "my-external-cache"
+            honored = release_env.blood_cache_dir(
+                {"HOME": str(fake_home), "BLOOD_CACHE_DIR": str(external)},
+                root=fake_root,
+            )
+            self.assertEqual(honored.resolve(), external.resolve())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(honored.stat().st_mode), 0o700)
+
+    def test_venom_store_args_per_entry_slots_and_explicit_db_override(self):
+        self.assertEqual(release_env.venom_store_args({}, slot="pe"), ["--slot", "pe"])
+        self.assertEqual(release_env.venom_store_args({}, slot="player"), ["--slot", "player"])
+        self.assertEqual(release_env.venom_store_args({}, slot="authoring"), ["--slot", "authoring"])
+        self.assertEqual(release_env.venom_store_args({}, slot="test"), ["--slot", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "explicit-db"
+            self.assertEqual(
+                release_env.venom_store_args({"VENOM_DB": str(db)}, slot="pe"),
+                ["--db", str(db)],
+            )
+            self.assertTrue(db.is_dir())
+
+    def test_with_env_exports_libllvm_and_external_0700_cache_and_unsets_empty_db(self):
+        if os.name == "nt":
+            self.skipTest("POSIX sh test")
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve() / "home"
+            fake_home.mkdir()
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("BLOOD_LIBLLVM", "BLOOD_CACHE_DIR", "BLOOD_DB", "_PE_WITH_ENV")
+            }
+            env["HOME"] = str(fake_home)
+            env["XDG_CACHE_HOME"] = str(fake_home / ".cache")
+            env["BLOOD_DB"] = ""
+            out = subprocess.check_output(
+                [
+                    str(ROOT / "scripts/with-env"),
+                    sys.executable, "-B", "-c",
+                    "import json, os; print(json.dumps({"
+                    "'libllvm': os.environ.get('BLOOD_LIBLLVM', ''), "
+                    "'cache': os.environ.get('BLOOD_CACHE_DIR', ''), "
+                    "'has_blood_db': 'BLOOD_DB' in os.environ}))",
+                ],
+                env=env,
+                text=True,
+            )
+            data = json.loads(out)
+            self.assertFalse(data["has_blood_db"])
+            cache = Path(data["cache"])
+            self.assertTrue(cache.is_dir())
+            self.assertFalse(release_env._is_within(cache, ROOT))
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+            if sys.platform == "darwin" and Path("/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib").is_file():
+                self.assertTrue(Path(data["libllvm"]).is_file())
+                self.assertNotEqual(Path(data["libllvm"]).name, "libLLVM-C.dylib")
+
+
+class CachePrunerTests(unittest.TestCase):
+    def test_prune_targets_bloat_buckets_and_respects_active_locks(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td).resolve() / "cache"
+            cache.mkdir(mode=0o700)
+            # Unlocked workspace with bloated close-cache, k2-tests/bundle, and scratch-*
+            ws_free = cache / "v1/ws/aaaa/f46"
+            for rel, sz in (
+                ("k2-cache/sub/close-cache/m-1.bin", 4096),
+                ("k2-tests/bundle/cohort/c1.bin", 4096),
+                ("k2-objects/scratch-999/tmp.o", 4096),
+                ("k2-reach/r1.bin", 4096),
+            ):
+                p = ws_free / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x" * sz)
+            lock_free = cache / "v1/locks/aaaa.lock"
+            lock_free.parent.mkdir(parents=True, exist_ok=True)
+            lock_free.write_bytes(b"")
+
+            # Locked workspace: must NEVER be pruned while held
+            ws_busy = cache / "v1/ws/bbbb/f46"
+            busy_file = ws_busy / "k2-tests/bundle/cohort/live.bin"
+            busy_file.parent.mkdir(parents=True, exist_ok=True)
+            busy_file.write_bytes(b"y" * 8192)
+            lock_busy = cache / "v1/locks/bbbb.lock"
+            lock_busy.write_bytes(b"")
+
+            busy_fh = lock_busy.open("a+b")
+            self.addCleanup(busy_fh.close)
+            if os.name != "nt":
+                import fcntl
+                fcntl.flock(busy_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # Dry-run reports freed bytes without deleting files
+            with mock.patch.object(release_env, "resolve_venom", return_value=("/nonexistent/venom", "/nonexistent/std")):
+                dry = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=True)
+                self.assertTrue(dry["pruned"])
+                self.assertGreater(dry["freedBytes"], 0)
+                self.assertTrue((ws_free / "k2-cache/sub/close-cache/m-1.bin").is_file())
+
+                real = release_env.prune_blood_cache(cache, max_gb=0.000001, dry_run=False)
+                self.assertTrue(real["pruned"])
+                self.assertIn("k2-store-prune", real["method"])
+                self.assertFalse((ws_free / "k2-cache/sub/close-cache/m-1.bin").exists())
+                self.assertFalse((ws_free / "k2-tests/bundle/cohort/c1.bin").exists())
+                self.assertFalse((ws_free / "k2-objects/scratch-999/tmp.o").exists())
+                self.assertTrue(lock_free.is_file())
+                self.assertTrue(lock_busy.is_file())
+                if os.name != "nt":
+                    self.assertTrue(busy_file.is_file())
+
+                # Auto-prune skips immediately while stamp is fresh
+                skipped = release_env.prune_blood_cache(cache, max_gb=0.000001, auto=True)
+                self.assertEqual(skipped["skipped"], "recent")
+
+
+class WasmSpeedupTests(unittest.TestCase):
+    def _make_minimal_repo(self, base):
+        (base / "workspace.blood").write_text('Workspace { members: ["pkg/*", "packages/*", "targets/*"] }\n')
+        for rel, text in (
+            ("pkg/math/package.blood", 'Package { name: "math", deps: [] }\n'),
+            ("pkg/math/src/lib.blood", "namespace math\n"),
+            ("targets/player-web/package.blood", 'Package { name: "player-web", deps: [Dep { name: "math", caps: [] }] }\n'),
+            ("targets/player-web/src/lib.blood", "namespace pw // v1\n"),
+            ("targets/player-recorder/package.blood", 'Package { name: "player-recorder", deps: [Dep { name: "player-web", caps: [] }] }\n'),
+            ("targets/player-recorder/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+            ("scripts/wasm_profile.py", ""),
+            ("scripts/release_env.py", ""),
+            ("scripts/wasm_threads.ll", ""),
+            ("scripts/wasm_threads.py", ""),
+            ("scripts/venom.pin", "name=venom-v16\n"),
+            ("web/player.mjs", "export const player = 1\n"),
+            ("web/video.mjs", "export const video = 1\n"),
+        ):
+            p = base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+    def test_wasm_env_strips_blood_cpu_and_uses_external_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            with mock.patch.dict(
+                os.environ,
+                {"BLOOD_CPU": "native", "HOME": str(fake_home), "BLOOD_CACHE_DIR": str(base / "repo/target/db")},
+                clear=False,
+            ):
+                env_wasm = wasm_stage._child_env(["venom", "build", "player-web", "--target", "wasm32-unknown-unknown"], base / "repo")
+                self.assertNotIn("BLOOD_CPU", env_wasm)
+                self.assertFalse(release_env._is_within(env_wasm["BLOOD_CACHE_DIR"], base / "repo"))
+
+                env_transfer = transfer._wasm_env(base / "repo")
+                self.assertNotIn("BLOOD_CPU", env_transfer)
+                self.assertFalse(release_env._is_within(env_transfer["BLOOD_CACHE_DIR"], base / "repo"))
+
+    def test_direct_mode_preserves_raw_wasm_uses_per_entry_slots_and_caches_recorder(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            self._make_minimal_repo(base)
+            out = base / "target/client"
+            db = base / "external-locks"
+            fake_venom = base / "venom"
+            fake_venom.write_text("#!/bin/sh\n")
+
+            calls = []
+
+            def fake_run(cmd, cwd):
+                calls.append((list(cmd), Path(cwd).resolve()))
+                if wasm_stage.RECORDER_ENTRY in cmd:
+                    out_p = Path(cmd[cmd.index("-o") + 1])
+                    out_p.write_bytes(b"recorder-bin-" + str(len(calls)).encode())
+                elif "player-web" in cmd:
+                    out_p = Path(cmd[cmd.index("-o") + 1])
+                    out_p.write_bytes(b"\x00asm\x01\x00\x00\x00" + player_sources.empty(player_sources.WEB_PLAYER))
+
+            def fake_transfer(root, compiler, dest):
+                dest.write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+            with mock.patch.object(wasm_stage, "run", side_effect=fake_run), \
+                    mock.patch.object(transfer, "build", side_effect=fake_transfer), \
+                    mock.patch.dict(os.environ, {"PE_WASM_PARALLEL": "0", "PE_LINK_GAME": ""}):
+                with wasm_stage.build(base, db, out, False, [str(fake_venom), "build", "player-web"], direct=True, slot="wasm") as f:
+                    wasm_bytes = f.read()
+                self.assertEqual(player_sources.found(wasm_bytes, player_sources.WEB_PLAYER), player_sources.digest(base, player_sources.WEB_PLAYER))
+
+                # Direct mode ran in cwd=base, used --slot wasm and --slot recorder, and kept .raw.wasm outside target/client!
+                rec_calls = [c for c in calls if wasm_stage.RECORDER_ENTRY in c[0]]
+                web_calls = [c for c in calls if "player-web" in c[0]]
+                self.assertEqual(len(rec_calls), 1)
+                self.assertEqual(len(web_calls), 1)
+                self.assertEqual(rec_calls[0][1], base)
+                self.assertEqual(web_calls[0][1], base)
+                self.assertIn("--slot", rec_calls[0][0])
+                self.assertEqual(rec_calls[0][0][rec_calls[0][0].index("--slot") + 1], "recorder")
+                self.assertIn("--slot", web_calls[0][0])
+                self.assertEqual(web_calls[0][0][web_calls[0][0].index("--slot") + 1], "wasm")
+                raw_wasm = base / "target/wasm-raw/client/player_bg.raw.wasm"
+                self.assertTrue(raw_wasm.is_file())
+                # Raw wasm stays UN-MARKED so Venom's build_product_hit matches on 0-edit rebuilds!
+                self.assertIn(player_sources.empty(player_sources.WEB_PLAYER), raw_wasm.read_bytes())
+                self.assertFalse((out / "player_bg.raw.wasm").exists())
+
+                # Second build with identical sources hits recorder cache (0 new recorder builds)!
+                with wasm_stage.build(base, db, out, False, [str(fake_venom), "build", "player-web"], direct=True, slot="wasm"):
+                    pass
+                rec_calls_2 = [c for c in calls if wasm_stage.RECORDER_ENTRY in c[0]]
+                self.assertEqual(len(rec_calls_2), 1)
+
+                # Editing recorder source invalidates recorder cache and triggers 1 rebuild.
+                (base / "targets/player-recorder/src/main.blood").write_text("pub fn main() -> u8 { 1u8 }\n")
+                with wasm_stage.build(base, db, out, False, [str(fake_venom), "build", "player-web"], direct=True, slot="wasm"):
+                    pass
+                rec_calls_3 = [c for c in calls if wasm_stage.RECORDER_ENTRY in c[0]]
+                self.assertEqual(len(rec_calls_3), 2)
+
+    def test_wasm_opt_optional_graceful_skip_and_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            wasm = Path(td) / "player_bg.wasm"
+            wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            with mock.patch.dict(os.environ, {"PE_WASM_OPT": "1"}), \
+                    mock.patch.object(wasm_stage.shutil, "which", return_value=None):
+                self.assertFalse(wasm_stage._maybe_wasm_opt(wasm))
+
+            seen = []
+
+            def fake_run(cmd, cwd):
+                seen.append(list(cmd))
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x00asm\x01\x00\x00\x00opt")
+
+            with mock.patch.dict(os.environ, {"PE_WASM_OPT": "1"}), \
+                    mock.patch.object(wasm_stage.shutil, "which", return_value="/usr/local/bin/wasm-opt"), \
+                    mock.patch.object(wasm_stage, "run", side_effect=fake_run):
+                self.assertTrue(wasm_stage._maybe_wasm_opt(wasm, threaded=True))
+            self.assertEqual(len(seen), 1)
+            for flag in ("-Oz", "--strip-debug", "--strip-producers", "--enable-simd", "--enable-threads"):
+                self.assertIn(flag, seen[0])
+            self.assertEqual(wasm.read_bytes(), b"\x00asm\x01\x00\x00\x00opt")
+
+
+class ParallelCppAndNativePlayerTests(unittest.TestCase):
+    def test_meshoptimizer_compiles_in_parallel_preserving_object_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "ffi/codecs/vendor/meshoptimizer/src"
+            src.mkdir(parents=True)
+            for name in ("a.cpp", "b.cpp", "c.cpp", "d.cpp"):
+                (src / name).write_text(f"int {name[0]} = 0;\n")
+
+            ar_cmds = []
+            active = 0
+            peak = 0
+            lock = threading.Lock()
+
+            def fake_run(cmd, cwd=None, check=False, stdout=None):
+                nonlocal active, peak
+                if cmd[0] == "fake-cxx":
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                    time.sleep(0.03)
+                    out = Path(cmd[cmd.index("-o") + 1])
+                    out.write_bytes(b"obj")
+                    with lock:
+                        active -= 1
+                elif cmd[0] == "fake-ar":
+                    ar_cmds.append(list(cmd))
+                    Path(cmd[2]).write_bytes(b"LIBMESH")
+                else:
+                    raise AssertionError(cmd)
+
+            with mock.patch.object(native_libraries, "ROOT", root), \
+                    mock.patch.object(native_libraries, "here", return_value="macos-arm64"), \
+                    mock.patch.object(native_libraries, "compiler", return_value=("fake-cxx", "fake-ar")), \
+                    mock.patch.object(native_libraries.subprocess, "run", side_effect=fake_run):
+                self.assertTrue(native_libraries.meshoptimizer("macos-arm64", check=False))
+
+            self.assertGreaterEqual(peak, 2)
+            self.assertEqual(len(ar_cmds), 1)
+            obj_names = [Path(p).name for p in ar_cmds[0][3:]]
+            self.assertEqual(obj_names, ["a.o", "b.o", "c.o", "d.o"])
+
+    def test_native_player_per_entry_slots_raw_output_and_publish_lock_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for rel, text in (
+                ("workspace.blood", 'Workspace { members: ["targets/*"] }\n'),
+                ("targets/player-desktop/package.blood", 'Package { name: "player-desktop", deps: [] }\n'),
+                ("targets/player-desktop/src/main.blood", "pub fn run() {}\n"),
+                ("targets/player-desktop-bin/package.blood", 'Package { name: "player-desktop-bin", deps: [Dep { name: "player-desktop" }] }\n'),
+                ("targets/player-desktop-bin/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+                ("targets/author-worker/package.blood", 'Package { name: "author-worker", deps: [Dep { name: "player-desktop" }] }\n'),
+                ("targets/author-worker/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+
+            env = {
+                "VENOM_BIN": sys.executable,
+                "BLOOD_STD_STORE": str(root),
+                "BLOOD_CACHE_DIR": str(root.parent / "ext-cache"),
+            }
+            seen = []
+
+            def fake_run(cmd, cwd=None, check=False, stdout=None, env=None):
+                seen.append(list(cmd))
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                out_p.write_bytes(b"raw-bin " + player_sources.empty())
+                # Simulate Venom leaving a .publish.lock sidecar beside `-o`.
+                out_p.with_name(out_p.name + ".publish.lock").write_bytes(b"")
+
+            out_player = root / "target/native/psychoengine-player"
+            out_player.parent.mkdir(parents=True, exist_ok=True)
+            out_auth = root / "target/native/authoring/psychoengine-player"
+            out_auth.parent.mkdir(parents=True, exist_ok=True)
+
+            with mock.patch.dict(os.environ, {"PE_LINK_GAME": "", "PE_NATIVE_SYMBOLS": "0", "VENOM_DB": ""}, clear=False), \
+                    mock.patch.object(native_player, "ROOT", root), \
+                    mock.patch.object(native_player.release_env, "tool_environment", return_value=env), \
+                    mock.patch.object(native_player.sys, "platform", "linux"), \
+                    mock.patch.object(native_player.subprocess, "run", side_effect=fake_run):
+                native_player.native(out_player, entry=native_player.ENTRY, dev=True)
+                native_player.native(out_auth, entry=native_player.AUTHORING_ENTRY)
+
+            self.assertEqual(len(seen), 2)
+            # Player used --slot player, --opt 1, --lto off; authoring used --slot authoring, --release, --lto off
+            self.assertEqual(seen[0][seen[0].index("--slot") + 1], "player")
+            self.assertIn("--opt", seen[0])
+            self.assertEqual(seen[0][seen[0].index("--lto") + 1], "off")
+            self.assertEqual(seen[1][seen[1].index("--slot") + 1], "authoring")
+            self.assertIn("--release", seen[1])
+
+            # Raw `.raw` outputs stay preserved and UN-MARKED; final outputs are marked; publish locks removed!
+            raw_player = out_player.with_name("psychoengine-player.raw")
+            self.assertTrue(raw_player.is_file())
+            self.assertIn(player_sources.empty(), raw_player.read_bytes())
+            self.assertFalse(raw_player.with_name(raw_player.name + ".publish.lock").exists())
+            self.assertEqual(player_sources.read(out_player), player_sources.digest(root))
+            self.assertEqual(player_sources.read(out_auth), player_sources.digest(root))
+
+    def test_run_tests_dry_run_dev_vm_and_slot(self):
+        env = {k: v for k, v in os.environ.items() if k != "VENOM_DB"}
+        out_default = subprocess.check_output(
+            [sys.executable, "-B", str(ROOT / "scripts/run-tests.py"), "--tier", "venom", "--dry-run"],
+            env=env,
+            text=True,
+        )
+        self.assertIn(" test --release --slot test ", out_default)
+
+        out_dev_vm = subprocess.check_output(
+            [sys.executable, "-B", str(ROOT / "scripts/run-tests.py"), "--tier", "venom", "--dev", "--vm", "--dry-run"],
+            env=env,
+            text=True,
+        )
+        self.assertIn("BLOOD_TEST_VM=1 ", out_dev_vm)
+        self.assertIn(" test --dev --slot test ", out_dev_vm)
+
+        out_engine = subprocess.check_output(
+            [sys.executable, "-B", str(ROOT / "scripts/run-tests.py"), "--tier", "venom", "--dev", "--engine", "vm", "--dry-run"],
+            env=env,
+            text=True,
+        )
+        self.assertIn("--engine vm", out_engine)
+
+
+if __name__ == "__main__":
+    unittest.main()

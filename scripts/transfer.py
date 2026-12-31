@@ -21,11 +21,46 @@ INPUT_TREES = ("pkg/brotli", "packages/pe-codec", "tools/transfer")
 INPUT_FILES = ("web/transfer.mjs", "scripts/transfer.py", "scripts/venom.pin")
 
 
+def _wasm_env(root=ROOT):
+    """Clean Wasm32 toolchain env: external 0700 BLOOD_CACHE_DIR, no host BLOOD_CPU."""
+    env = dict(os.environ)
+    env.pop("BLOOD_CPU", None)
+    if env.get("BLOOD_DB") == "":
+        env.pop("BLOOD_DB", None)
+    # Never inherit an atomics-only cache or toolchain wrapper from PE_WEB_THREADS.
+    raw_cache = env.get("BLOOD_CACHE_DIR", "")
+    if raw_cache and Path(raw_cache).name.startswith("atomic-"):
+        env.pop("BLOOD_CACHE_DIR", None)
+    env["BLOOD_CACHE_DIR"] = str(release_env.blood_cache_dir(env, root=root))
+    libllvm = release_env.discover_libllvm(env)
+    if libllvm:
+        env.setdefault("BLOOD_LIBLLVM", libllvm)
+        if os.name == "nt":
+            env.setdefault("BLOOD_LLVM_DLL", libllvm)
+    return env
+
+
 def run(command, cwd):
+    env = _wasm_env(ROOT)
     if os.name != "nt":
-        subprocess.run(command, check=True, cwd=cwd, stdin=subprocess.DEVNULL)
-    elif code := windows_build.run(command, cwd):
-        raise subprocess.CalledProcessError(code, command)
+        subprocess.run(command, check=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
+    else:
+        saved = {k: os.environ.get(k) for k in ("BLOOD_CPU", "BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_DB")}
+        try:
+            os.environ.pop("BLOOD_CPU", None)
+            if os.environ.get("BLOOD_DB") == "":
+                os.environ.pop("BLOOD_DB", None)
+            for k in ("BLOOD_CACHE_DIR", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL"):
+                if k in env:
+                    os.environ[k] = env[k]
+            if code := windows_build.run(command, cwd):
+                raise subprocess.CalledProcessError(code, command)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 def _sha256_bytes(data):

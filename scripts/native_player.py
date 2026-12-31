@@ -176,7 +176,25 @@ def posix_sh():
     return "sh"
 
 
-def native(binary, jobs=None, entry=ENTRY):
+def _effective_lto(lto=None, *, dev=False):
+    if dev:
+        return "off"
+    raw = (lto if lto is not None else os.environ.get("PE_BUILD_LTO", "")).strip() or "off"
+    require(raw in ("off", "thin", "full"), f"Invalid LTO mode: {raw} (expected off, thin, or full)")
+    return raw
+
+
+def _want_symbols(is_authoring, *, symbols=None):
+    if sys.platform != "darwin":
+        return False
+    if symbols is not None and not is_authoring:
+        return bool(symbols)
+    if is_authoring:
+        return os.environ.get("PE_AUTHORING_SYMBOLS", "0") == "1"
+    return os.environ.get("PE_NATIVE_SYMBOLS", "0") == "1"
+
+
+def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None):
     env = release_env.tool_environment(os.environ)
     venom = resolve_venom_bin(env["VENOM_BIN"])
     env["VENOM_BIN"] = venom
@@ -187,27 +205,31 @@ def native(binary, jobs=None, entry=ENTRY):
     # database can build that checkout instead of the staged game, even
     # when the compiler's working directory points at the linked sources.
     link = link_game.configured()
-    db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
-
     mac = sys.platform == "darwin"
     is_authoring = entry == AUTHORING_ENTRY
-    want_symbols = mac and (
-        os.environ.get("PE_AUTHORING_SYMBOLS", "0") == "1"
-        if is_authoring
-        else os.environ.get("PE_NATIVE_SYMBOLS", "1") != "0"
-    )
-    built = binary.with_name(binary.stem + ".unstripped" + binary.suffix)
+    want_symbols = _want_symbols(is_authoring, symbols=symbols)
+    eff_lto = _effective_lto(lto, dev=dev)
+
+    # Preserve a persistent un-mutated `.raw` `-o` path for stock builds so Venom's
+    # `build_product_hit` fires in ~0.15 s on 0-edit rebuilds instead of missing on output.
+    if link:
+        built = binary.with_name(binary.stem + ".unstripped" + binary.suffix)
+        built.unlink(missing_ok=True)
+    else:
+        built = binary.with_name(binary.stem + ".raw" + binary.suffix)
     dsym = built.with_name(built.name + ".dSYM")
-    built.unlink(missing_ok=True)
     if dsym.exists():
         shutil.rmtree(dsym, ignore_errors=True)
 
+    opt_flags = ["--opt", "1"] if dev else ["--release"]
     cmd = [
         venom,
         "build",
         entry,
-        "--release",
+        *opt_flags,
         "--fp-strict",
+        "--lto",
+        eff_lto,
         "-o",
         str(built),
     ]
@@ -219,25 +241,34 @@ def native(binary, jobs=None, entry=ENTRY):
     package = "author-worker" if is_authoring else player_sources.DESKTOP_ENTRY
     digests = player_sources.digests(ROOT, [player_sources.PLAYER])
     sym_note = " --symbols" if want_symbols else ""
-    print(f"==> [native] Building Venom {package} ({entry} --release --fp-strict{sym_note})...", file=sys.stderr)
+    slot_name = "authoring" if is_authoring else "player"
+    print(
+        f"==> [native] Building Venom {package} ({entry} {' '.join(opt_flags)} --fp-strict --lto {eff_lto}{sym_note})...",
+        file=sys.stderr,
+    )
     with link_game.native_workspace(ROOT, sources(ROOT, package)) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
-        db_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run([*cmd, "--db", str(db_dir)], cwd=workspace, check=True, stdout=sys.stderr, env=env)
+            db_dir.mkdir(parents=True, exist_ok=True)
+            store_args = ["--db", str(db_dir)]
+        else:
+            store_args = release_env.venom_store_args(env, slot=slot_name)
+        subprocess.run([*cmd, *store_args], cwd=workspace, check=True, stdout=sys.stderr, env=env)
+    release_env.cleanup_publish_locks(built, binary)
     require(built.is_file(), f"Venom build did not produce {built}")
     if link and entry == ENTRY:
         link.verify_player(built)
-    player_sources.mark(built, digests, ROOT)
 
-    if built.suffix == ".exe":
-        release_env.windows_stack(built)
-        release_env.windowed(built)
+    fresh = binary.with_name(binary.stem + ".new" + binary.suffix)
+    release_env.clone_file(built, fresh)
+    player_sources.mark(fresh, digests, ROOT)
+
+    if fresh.suffix == ".exe":
+        release_env.windows_stack(fresh)
+        release_env.windowed(fresh)
     if os.name == "nt":
         shader_compiler.make_way(binary)
 
-    fresh = binary.with_name(binary.stem + ".new" + binary.suffix)
-    shutil.copy2(built, fresh)
     libraries = {}
     if mac:
         import macos_runtime
@@ -245,12 +276,14 @@ def native(binary, jobs=None, entry=ENTRY):
         libraries = macos_runtime.relocate(fresh)
         sym_file = binary.with_name(binary.name + ".symbols")
         if want_symbols:
-            shutil.copy2(built, sym_file)
+            release_env.clone_file(built, sym_file)
         else:
             sym_file.unlink(missing_ok=True)
-    built.unlink(missing_ok=True)
+    if link:
+        built.unlink(missing_ok=True)
     if dsym.exists():
         shutil.rmtree(dsym, ignore_errors=True)
+    release_env.cleanup_publish_locks(built, fresh, binary)
     os.chmod(fresh, 0o755)
     os.replace(fresh, binary)
     return libraries
@@ -321,7 +354,10 @@ def _read_existing_receipt(out):
         return None
 
 
-def _native_up_to_date(binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target):
+def _native_up_to_date(
+    binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target,
+    expected_lto="off", expected_dev=False,
+):
     if not existing or not binary.is_file():
         return False
     if existing.get("linkedGame"):
@@ -332,7 +368,9 @@ def _native_up_to_date(binary, existing, *, expected_source, expected_version, e
         return False
     if existing.get("sourceSha256") != expected_source:
         return False
-    if existing.get("symbols", True) != want_symbols:
+    if existing.get("symbols", False) != want_symbols:
+        return False
+    if existing.get("lto", "off") != expected_lto or existing.get("dev", False) != expected_dev:
         return False
     if want_symbols and sys.platform == "darwin" and not binary.with_name(binary.name + ".symbols").is_file():
         return False
@@ -351,7 +389,10 @@ def _native_up_to_date(binary, existing, *, expected_source, expected_version, e
     return True
 
 
-def _authoring_up_to_date(authoring_binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target):
+def _authoring_up_to_date(
+    authoring_binary, existing, *, expected_source, expected_version, expected_pin, want_symbols, target,
+    expected_lto="off", expected_dev=False,
+):
     if not existing or not authoring_binary.is_file():
         return False
     if existing.get("linkedGame"):
@@ -363,6 +404,8 @@ def _authoring_up_to_date(authoring_binary, existing, *, expected_source, expect
     if existing.get("authoringSourceSha256") != expected_source:
         return False
     if existing.get("authoringSymbols", False) != want_symbols:
+        return False
+    if existing.get("lto", "off") != expected_lto or existing.get("dev", False) != expected_dev:
         return False
     if want_symbols and sys.platform == "darwin" and not authoring_binary.with_name(authoring_binary.name + ".symbols").is_file():
         return False
@@ -376,7 +419,7 @@ def _authoring_up_to_date(authoring_binary, existing, *, expected_source, expect
     return True
 
 
-def build(target, jobs=None, self_test=False, game_only=False, force=False):
+def build(target, jobs=None, self_test=False, game_only=False, force=False, *, dev=False, lto=None, symbols=None):
     require(
         target in TARGETS,
         f"Unsupported target '{target}'. Locked platform matrix: {', '.join(TARGETS)}",
@@ -397,10 +440,19 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
     existing = None if (force or link or target != here) else _read_existing_receipt(out)
     ver = version()
     pin_sha = _compiler_pin_digest()
-    mac = sys.platform == "darwin"
-    want_player_symbols = mac and os.environ.get("PE_NATIVE_SYMBOLS", "1") != "0"
-    want_author_symbols = mac and os.environ.get("PE_AUTHORING_SYMBOLS", "0") == "1"
+    eff_lto = _effective_lto(lto, dev=dev)
+    want_player_symbols = _want_symbols(False, symbols=symbols)
+    want_author_symbols = _want_symbols(True)
     (out / RECEIPT).unlink(missing_ok=True)
+
+    # Pass extra kwargs to `native()` only when explicitly non-default so 3-arg test mocks keep working.
+    native_extra = {}
+    if dev:
+        native_extra["dev"] = True
+    if lto is not None:
+        native_extra["lto"] = lto
+    if symbols is not None:
+        native_extra["symbols"] = symbols
 
     libraries = {}
     runtime_dlls = {}
@@ -413,6 +465,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
         expected_pin=pin_sha,
         want_symbols=want_player_symbols,
         target=target,
+        expected_lto=eff_lto,
+        expected_dev=dev,
     ):
         reused_player = True
         libraries = existing.get("dylibs") or {}
@@ -420,7 +474,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
         print("==> [native] Reusing up-to-date psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
     else:
         if target == here:
-            libraries = native(binary, jobs, entry=ENTRY)
+            libraries = native(binary, jobs, entry=ENTRY, **native_extra)
         else:
             cross(target, binary, jobs)
 
@@ -491,6 +545,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
             expected_pin=pin_sha,
             want_symbols=want_author_symbols,
             target=target,
+            expected_lto=eff_lto,
+            expected_dev=dev,
         ):
             authoring_libraries = existing.get("authoringDylibs") or {}
             print("==> [native] Reusing up-to-date authoring/psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
@@ -502,7 +558,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
                     if os.name == "nt":
                         shader_compiler.make_way(dst_sdl)
                     shutil.copy2(sdl_dll, dst_sdl)
-            authoring_libraries = native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
+            authoring_extra = {k: v for k, v in native_extra.items() if k != "symbols"}
+            authoring_libraries = native(authoring_binary, jobs, entry=AUTHORING_ENTRY, **authoring_extra)
             release_env.verify(authoring_binary)
             if target.startswith("windows-"):
                 subprocess.run(
@@ -526,6 +583,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False):
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     record["compilerPinSha256"] = pin_sha
     record["symbols"] = want_player_symbols
+    record["lto"] = eff_lto
+    record["dev"] = bool(dev)
     if authoring_binary is not None and authoring_source is not None:
         record["authoringSourceSha256"] = authoring_source
         record["authoringSha256"] = sha(authoring_binary.read_bytes())
@@ -568,6 +627,31 @@ def main():
     )
     parser.add_argument("--jobs", type=int, help="Parallel compile jobs hint")
     parser.add_argument(
+        "--dev",
+        action="store_true",
+        help="Fast local dev build (`--opt 1 --lto off`)",
+    )
+    parser.add_argument(
+        "--lto",
+        choices=["off", "thin", "full"],
+        default=None,
+        help="LLVM LTO mode (default: PE_BUILD_LTO or off for local dev)",
+    )
+    sym_group = parser.add_mutually_exclusive_group()
+    sym_group.add_argument(
+        "--symbols",
+        dest="symbols",
+        action="store_true",
+        default=None,
+        help="Preserve unstripped macOS `.symbols` sidecar (or set PE_NATIVE_SYMBOLS=1)",
+    )
+    sym_group.add_argument(
+        "--no-symbols",
+        dest="symbols",
+        action="store_false",
+        help="Skip macOS `.symbols` sidecar (default for local dev)",
+    )
+    parser.add_argument(
         "--game-only",
         action="store_true",
         help="Build only the shipping player-desktop binary (skip authoring/psychoengine-player)",
@@ -584,7 +668,16 @@ def main():
     )
     args = parser.parse_args()
     target = host() if args.target == "native" else args.target
-    print(json.dumps(build(target, args.jobs, self_test=args.self_test, game_only=args.game_only, force=args.force)))
+    print(json.dumps(build(
+        target,
+        args.jobs,
+        self_test=args.self_test,
+        game_only=args.game_only,
+        force=args.force,
+        dev=args.dev,
+        lto=args.lto,
+        symbols=args.symbols,
+    )))
 
 
 if __name__ == "__main__":

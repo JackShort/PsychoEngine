@@ -71,17 +71,17 @@ if [ -x "$VENOM_BIN" ]; then
   prepend_path "$(dirname -- "$VENOM_BIN")"
 fi
 
-# Locate LLVM/LLD (clang, lld-link, wasm-ld).
+# Locate LLVM/LLD (clang, lld-link, wasm-ld) and in-process libLLVM (BLOOD_LIBLLVM).
 if [ "$is_win" -eq 1 ]; then
+  scoop_llvm=""
+  if [ -n "${USERPROFILE:-}" ]; then
+    scoop_llvm="$(cygpath -u "$USERPROFILE")/scoop/apps/llvm/current/bin"
+  fi
+  # A linked worktree lies elsewhere, so look beside the main checkout as well.
+  main_home=$home
+  common=$(git -C "$home" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  if [ -n "$common" ]; then main_home=$(dirname -- "$(cygpath -u "$common")"); fi
   if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
-    scoop_llvm=""
-    if [ -n "${USERPROFILE:-}" ]; then
-      scoop_llvm="$(cygpath -u "$USERPROFILE")/scoop/apps/llvm/current/bin"
-    fi
-    # A linked worktree lies elsewhere, so look beside the main checkout as well.
-    main_home=$home
-    common=$(git -C "$home" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-    if [ -n "$common" ]; then main_home=$(dirname -- "$(cygpath -u "$common")"); fi
     for dir in \
       "$home/../PsychoEngine-tools"/llvm-*/bin \
       "$home/../PsychoEngine-tools/llvm/bin" \
@@ -100,20 +100,128 @@ if [ "$is_win" -eq 1 ]; then
       fi
     done
   fi
-elif ! command -v wasm-ld >/dev/null 2>&1; then
-  for dir in \
-    "/opt/homebrew/opt/lld@22/bin" \
-    "/opt/homebrew/opt/lld/bin" \
-    "/opt/homebrew/opt/llvm@22/bin" \
-    "/opt/homebrew/opt/llvm/bin" \
-    "/usr/local/opt/lld/bin" \
-    "/usr/local/opt/llvm/bin" \
-    /usr/lib/llvm-*/bin; do
-    if [ -x "$dir/wasm-ld" ]; then
-      prepend_path "$dir"
-      break
+  if [ -z "${BLOOD_LIBLLVM:-}" ]; then
+    if [ -n "${BLOOD_LLVM_DLL:-}" ]; then
+      export BLOOD_LIBLLVM="$BLOOD_LLVM_DLL"
+    else
+      clang_dir=""
+      if clang_path=$(command -v clang 2>/dev/null); then
+        clang_dir=$(dirname -- "$clang_path")
+      fi
+      for dir in \
+        "$clang_dir" \
+        "$home/../PsychoEngine-tools"/llvm-*/bin \
+        "$home/../PsychoEngine-tools/llvm/bin" \
+        "$main_home/../PsychoEngine-tools"/llvm-*/bin \
+        "$main_home/../PsychoEngine-tools/llvm/bin" \
+        "/c/Program Files/LLVM/bin" \
+        "$scoop_llvm"; do
+        if [ -n "$dir" ] && [ -f "$dir/LLVM-C.dll" ]; then
+          llvm_dll=$(cygpath -m "$dir/LLVM-C.dll")
+          export BLOOD_LLVM_DLL="${BLOOD_LLVM_DLL:-$llvm_dll}"
+          export BLOOD_LIBLLVM="$llvm_dll"
+          break
+        fi
+      done
     fi
-  done
+  fi
+else
+  if ! command -v wasm-ld >/dev/null 2>&1; then
+    for dir in \
+      "/opt/homebrew/opt/lld@22/bin" \
+      "/opt/homebrew/opt/lld/bin" \
+      "/opt/homebrew/opt/llvm@22/bin" \
+      "/opt/homebrew/opt/llvm/bin" \
+      "/usr/local/opt/lld/bin" \
+      "/usr/local/opt/llvm/bin" \
+      /usr/lib/llvm-*/bin; do
+      if [ -x "$dir/wasm-ld" ]; then
+        prepend_path "$dir"
+        break
+      fi
+    done
+  fi
+  if [ -z "${BLOOD_LIBLLVM:-}" ]; then
+    if [ "$(uname -s)" = Darwin ]; then
+      for cand in \
+        "/opt/homebrew/opt/llvm@23/lib/libLLVM.dylib" \
+        /opt/homebrew/opt/llvm@23/lib/libLLVM-*.dylib \
+        "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib" \
+        "/opt/homebrew/opt/llvm/lib/libLLVM.dylib" \
+        "/usr/local/opt/llvm@23/lib/libLLVM.dylib" \
+        /usr/local/opt/llvm@23/lib/libLLVM-*.dylib \
+        "/usr/local/opt/llvm@22/lib/libLLVM.dylib" \
+        "/usr/local/opt/llvm/lib/libLLVM.dylib"; do
+        case "$cand" in
+          *-C.dylib) continue ;;
+        esac
+        if [ -f "$cand" ]; then
+          export BLOOD_LIBLLVM="$cand"
+          break
+        fi
+      done
+    else
+      for cand in \
+        "/usr/lib/llvm-23/lib/libLLVM.so" \
+        /usr/lib/llvm-23/lib/libLLVM-*.so* \
+        "/usr/lib/llvm-22/lib/libLLVM.so" \
+        /usr/lib/llvm-22/lib/libLLVM-*.so* \
+        /usr/lib/llvm-*/lib/libLLVM.so \
+        /usr/lib/x86_64-linux-gnu/libLLVM-23.so* \
+        /usr/lib/x86_64-linux-gnu/libLLVM-22.so* \
+        /usr/lib/aarch64-linux-gnu/libLLVM-23.so* \
+        /usr/lib/aarch64-linux-gnu/libLLVM-22.so* \
+        /usr/lib64/libLLVM.so*; do
+        if [ -f "$cand" ]; then
+          export BLOOD_LIBLLVM="$cand"
+          break
+        fi
+      done
+    fi
+  fi
+fi
+
+# Keep Blood's cache (v1/ws, objs, thinlto) OUTSIDE the git worktree with mode 0700
+# so Blood never disables BLOOD_OBJ_CACHE and shares objects across all targets & worktrees.
+if [ "${BLOOD_DB+x}" = "x" ] && [ -z "$BLOOD_DB" ]; then
+  unset BLOOD_DB
+fi
+if [ "$is_win" -eq 1 ]; then
+  need_cache=0
+  if [ -z "${BLOOD_CACHE_DIR:-}" ]; then
+    need_cache=1
+  else
+    cache_u=$(cygpath -u "$BLOOD_CACHE_DIR" 2>/dev/null || printf '%s' "$BLOOD_CACHE_DIR")
+    case "$cache_u" in
+      "$home"|"$home"/*) need_cache=1 ;;
+    esac
+  fi
+  if [ "$need_cache" -eq 1 ]; then
+    cache_base=$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/psychoengine-blood
+    mkdir -p "$cache_base" 2>/dev/null || true
+    export BLOOD_CACHE_DIR=$(cygpath -m "$cache_base")
+  fi
+else
+  need_cache=0
+  if [ -z "${BLOOD_CACHE_DIR:-}" ]; then
+    need_cache=1
+  else
+    case "$BLOOD_CACHE_DIR" in
+      "$home"|"$home"/*) need_cache=1 ;;
+    esac
+  fi
+  if [ "$need_cache" -eq 1 ]; then
+    pe_blood_cache="${XDG_CACHE_HOME:-$HOME/.cache}/psychoengine-blood"
+    case "$pe_blood_cache" in
+      "$home"|"$home"/*) pe_blood_cache="$HOME/.cache/psychoengine-blood" ;;
+    esac
+    case "$pe_blood_cache" in
+      "$home"|"$home"/*) pe_blood_cache="${TMPDIR:-/tmp}/psychoengine-blood-$(id -u)" ;;
+    esac
+    export BLOOD_CACHE_DIR="$pe_blood_cache"
+  fi
+  mkdir -m 0700 -p "$BLOOD_CACHE_DIR" 2>/dev/null || true
+  chmod 0700 "$BLOOD_CACHE_DIR" 2>/dev/null || true
 fi
 
 # The source CLI resolves its own pinned runtime and honors explicit overrides.

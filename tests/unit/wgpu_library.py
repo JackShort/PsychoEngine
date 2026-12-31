@@ -149,6 +149,47 @@ class DawnBuildMetadata(unittest.TestCase):
             self.assertIsNone(re.search(r"\bcargo\b", text, re.I), rel)
             self.assertNotIn("Cargo.toml", text, rel)
 
+    def test_windows_dawn_build_compiles_in_parallel_with_deterministic_lib_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            source = base / "src"
+            work = base / "work"
+            sdk = work / "sdk"
+            includes = sdk / "include"
+            (sdk / "lib").mkdir(parents=True)
+            (sdk / "lib/webgpu_dawn.lib").write_bytes(b"dawn")
+            source.mkdir()
+            includes.mkdir()
+            sources = []
+            for name in ("a.cpp", "b.cpp", "c.cpp", "d.cpp"):
+                p = source / name
+                p.write_text(f"int fn_{p.stem}() {{ return 0; }}\n", encoding="utf-8")
+                sources.append(p)
+            result = work / "pe_wgpu.lib"
+
+            lib_cmds = []
+            compile_calls = []
+
+            def fake_run(*args, cwd=None, env=None, input_text=None):
+                if args[0] == "fake-cl.exe":
+                    compile_calls.append(Path(args[-1]).name)
+                elif args[0] == "fake-lib.exe":
+                    lib_cmds.append(list(args))
+                else:
+                    raise AssertionError(args)
+
+            with patch.object(dawn_build, "discover_msvc", return_value=("fake-cl.exe", "fake-lib.exe", {})), \
+                    patch.object(dawn_build, "run", side_effect=fake_run):
+                dawn_build._build_windows(
+                    dawn_build.ARTIFACTS["windows-x64"],
+                    sources, base, source, sdk, includes, work, result,
+                )
+
+            self.assertEqual(sorted(compile_calls), ["a.cpp", "b.cpp", "c.cpp", "d.cpp"])
+            self.assertEqual(len(lib_cmds), 1)
+            objs = [a for a in lib_cmds[0] if a.endswith(".obj")]
+            self.assertEqual(objs, ["a.obj", "b.obj", "c.obj", "d.obj"])
+
 
 class DawnBuildLocalPathScrubbing(unittest.TestCase):
     def setUp(self):
