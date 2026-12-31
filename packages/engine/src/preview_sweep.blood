@@ -121,7 +121,8 @@ priv fn prepare_render_sweep(
 
     let head_rev = svc.store.branch_head(sess.branch)?
     let selected_rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev.clone() }
-    let proj = svc.store.read_revision(selected_rev)?
+    check_series(args)?
+    let proj = with_candidate(svc.store.read_revision(selected_rev)?, args)?
     let settings = RenderCaptureSettings.parse("render.sweep", args, env_backend)?
     if settings.frames != 1u32 || settings.audio || settings.pass_code != 0u32 {
         return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
@@ -188,6 +189,8 @@ priv fn stage_render_sweep(
     req_jb.push_u64(plan.settings.height.to_u64())
     req_jb.push_raw("],\"warmup\":")
     req_jb.push_u64(plan.settings.warmup.to_u64())
+    req_jb.push_raw(",\"jitter\":")
+    req_jb.push_bool(plan.settings.jitter)
     if plan.columns > 0u32 {
         req_jb.push_raw(",\"columns\":")
         req_jb.push_u64(plan.columns.to_u64())
@@ -291,10 +294,43 @@ priv fn build_sweep_response_json(
     out_jb.push_raw(std.json.encode<std.json.Value>(list_value(move tiles_out)))
     out_jb.push_raw(",\"series\":")
     out_jb.push_raw(std.json.encode<std.json.Value>(list_value(move series_out)))
+    if candidate_json(plan.args) is .Some(tried) {
+        out_jb.push_raw(",\"candidate\":")
+        out_jb.push_raw(tried)
+    }
     out_jb.push_raw(",\"diagnostics\":")
     out_jb.push_str_list(diags)
     out_jb.push_byte(125u8)
     out_jb.into_str()
+}
+
+/// What a tile keeps about the request and the player, which `view.compare` checks before it judges two pictures.
+fn sweep_tile_meta(plan: RenderSweepPlan, answer: std.json.Value, tile: std.json.Value, index: u64, label: str, tick: u64) -> str {
+    let settings = plan.settings
+    let kept = |from: std.json.Value, key: str| match from.get_view(key) { .Some(value) => value.to_owned(), .None => std.json.Value.Null }
+    let profile = empty_object()
+    set_member(mut profile, "quality", text_value(settings.profile))
+    set_member(mut profile, "warmup", std.json.Value.from_u64(settings.warmup.to_u64()))
+    let capture = empty_object()
+    set_member(mut capture, "profile", move profile)
+    set_member(mut capture, "device", kept(answer, "adapter"))
+    set_member(mut capture, "browser", text_value("native-wgpu/${j_opt_str(answer, "backend") ?? "unknown"}"))
+    set_member(mut capture, "jitter", std.json.Value.Bool { value: settings.jitter })
+    set_member(mut capture, "resolution", object_value("[${settings.width},${settings.height}]"))
+    set_member(mut capture, "exposure", kept(tile, "exposure"))
+    let sample = empty_object()
+    set_member(mut sample, "label", text_value(label))
+    set_member(mut sample, "tick", std.json.Value.from_u64(tick))
+    for key in ["lens", "seed", "seat", "commandDigest", "digest", "sha256"] { set_member(mut sample, key, kept(tile, key)) }
+    let out = empty_object()
+    set_member(mut out, "operation", text_value("render.sweep"))
+    set_member(mut out, "tile", std.json.Value.from_u64(index))
+    set_member(mut out, "revision", text_value(plan.selected_rev))
+    set_member(mut out, "build", text_value(plan.build_id))
+    if candidate_json(plan.args) is .Some(tried) { set_member(mut out, "candidate", object_value(tried)) }
+    set_member(mut out, "capture", move capture)
+    set_member(mut out, "sample", move sample)
+    out.encode()
 }
 
 @inline(never)
@@ -343,7 +379,7 @@ priv fn finish_render_sweep(
             set_member(mut row, "tick", std.json.Value.from_u64(ttick))
             set_member(mut row, "stageKey", text_value(plan.stage_key))
             if (try std.sys.Fs.read("${plan.sweep_dir}/${tfile}")) is .Ok(tb) {
-                let tmeta = "{\"operation\":\"render.sweep\",\"tile\":${ti},\"label\":${std.json.encode<str>(tlabel)},\"tick\":${ttick}}"
+                let tmeta = sweep_tile_meta(plan, wr, t, ti, tlabel, ttick)
                 let (tev, tpath) = keep_evidence(
                     mut svc,
                     plan.selected_rev,

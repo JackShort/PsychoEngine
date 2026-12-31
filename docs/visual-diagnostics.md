@@ -182,7 +182,7 @@ Keep the `image` artifact ID of each `render.sweep` tile. Pass two of them to `v
 
 `material.measure` gives the same tone numbers for one picture. `film.compare` adds `summary`, `psnr`, `ssim` and the others to each display frame that is not equal.
 
-Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat and commands. `sweep` in the reply gives the build, candidate, simulation digest and frame of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
+Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat, opening state and commands. `sweep` in the reply gives the build, candidate and simulation digest of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
 
 ## Reproduce the check
 
