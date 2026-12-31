@@ -90,6 +90,50 @@ class InstalledVenom(unittest.TestCase):
         self.assertIn("venom-test is not installed", ran.stderr)
         self.assertNotIn("another Venom", ran.stderr)
 
+    def test_prebuilt_tarball_installs_when_sha256_matches_and_rejects_mismatch(self):
+        import hashlib
+        import platform
+        import tarfile
+
+        shutil.rmtree(self.folder)
+        sys_tag = {"Darwin": "macos", "Linux": "linux"}.get(platform.system(), "unknown")
+        arch_tag = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(
+            platform.machine().lower(), "unknown"
+        )
+        plat = f"{sys_tag}-{arch_tag}"
+        archive_dir = self.home / "release"
+        archive_dir.mkdir()
+        stage = self.home / "stage-prebuilt"
+        (stage / "std-store").mkdir(parents=True)
+        (stage / "std-store/sysroot.k2").write_text("ok\n")
+        fake_bin = stage / "venom"
+        fake_bin.write_text("#!/bin/sh\necho 'blood 0.0.28 (#prebuilt)'\n")
+        fake_bin.chmod(0o755)
+        tar_path = archive_dir / f"venom-venom-test-{plat}.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(fake_bin, arcname="venom")
+            tf.add(stage / "std-store", arcname="std-store")
+        good_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+
+        # Tampered SHA-256 fails closed before installing.
+        bad_pin = PIN + f"sha256.{plat}={'0' * 64}\n"
+        (self.home / "scripts/venom.pin").write_text(bad_pin)
+        env = dict(os.environ, HOME=str(self.home), VENOM_RELEASE_BASE=archive_dir.as_uri())
+        env.pop("VENOM_SRC", None)
+        bad_run = subprocess.run(["sh", self.home / "scripts/get-venom.sh"], env=env, text=True, capture_output=True, timeout=60)
+        self.assertNotEqual(bad_run.returncode, 0)
+        self.assertIn("expected " + "0" * 64, bad_run.stderr)
+        self.assertFalse(self.folder.exists())
+
+        # Matching SHA-256 unpacks and stamps compiler cleanly in seconds.
+        good_pin = PIN + f"sha256.{plat}={good_sha}\n"
+        (self.home / "scripts/venom.pin").write_text(good_pin)
+        good_run = subprocess.run(["sh", self.home / "scripts/get-venom.sh"], env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual((good_run.returncode, good_run.stderr), (0, ""))
+        self.assertIn("[prebuilt]", good_run.stdout)
+        self.assertEqual((self.folder / "compiler").read_text().strip(), "44dd55ee66ff")
+        self.assertTrue((self.folder / "std-store/sysroot.k2").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
