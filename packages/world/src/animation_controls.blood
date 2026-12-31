@@ -1,0 +1,174 @@
+/// The parts of `animation` that move bones after the clips, and the names of all its fields. What the
+/// simulation cannot do is refused by its name, so that no script waits for an effect that never comes.
+namespace world
+
+fn check_animation_fields(v: std.json.Value) -> Result<(), str> {
+    let .Object { keys, values } = v else { return .Err("animation must be an object or null") }
+    for i in 0u64..keys.len() {
+        if values[i] is .Null { continue }
+        let key = keys[i]
+        match key {
+            "fade" | "fadeMode" | "rate" | "layers" | "look" | "ik" | "fbik" | "constraints" | "morphs" | "expressions" | "locomotion" => {}
+            // Only to read. A script may send back what it has read.
+            "clip" | "clipTime" | "clipDuration" | "clipEnded" | "rootDelta" | "markers" | "transition" | "history" | "inertialize" => {}
+            "graph" | "graphParams" => return .Err("animation.${key}: the simulation does not play animation graphs. Choose the clip in the script, with animation.fade for the blend and animation.layers for clips on top")
+            "ragdoll" => return .Err("animation.ragdoll: the simulation does not blend ragdolls. Link the bodies under play.physics.ragdolls and set `enabled` of each body, and the model follows them")
+            _ => return .Err("unknown field animation.${key}. It has fade, fadeMode, rate, layers, look, ik, fbik, constraints, morphs, expressions, locomotion")
+        }
+    }
+    .Ok(())
+}
+
+/// Whether a key is one of the names of a list like "node, target"
+priv fn is_listed(names: str, key: str) -> bool {
+    let bytes: [u8] = names
+    let from = 0u64
+    for i in 0u64..(bytes.len() + 1u64) {
+        if i < bytes.len() && bytes[i] != 44u8 { continue }
+        if names[from..i] == key { return true }
+        from = i + 2u64
+    }
+    false
+}
+
+priv fn only_fields(v: std.json.Value, what: str, known: str, missing: str) -> Result<(), str> {
+    let .Object { keys, .. } = v else { return .Err("${what} must be an object") }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if is_listed(known, key) { continue }
+        if is_listed(missing, key) { return .Err("${what}.${key} is not supported. It has ${known}") }
+        return .Err("unknown field ${what}.${key}. It has ${known}")
+    }
+    .Ok(())
+}
+
+priv fn number_in(v: std.json.Value, what: str, field: str, else_is: f32, low: f32, high: f32) -> Result<f32, str> {
+    let .Some(x) = v.get_view(field) else { return .Ok(else_is) }
+    if x is .Null { return .Ok(else_is) }
+    let n = x.as_f64() ?? std.f64.NAN
+    if !(n >= low.to_f64() && n <= high.to_f64()) { return .Err("${what}.${field} must be a number from ${low} to ${high}") }
+    .Ok(n.to_f32())
+}
+
+priv fn name_in(v: std.json.Value, what: str, field: str) -> Result<str, str> {
+    if v.get_view(field) is .Some(.Str { value }) && !value.trim().is_empty() { return .Ok(value.clone()) }
+    .Err("${what} needs ${field}, the name of a node of the model")
+}
+
+priv fn point_in(v: std.json.Value, what: str, field: str) -> Result<[f32; 3], str> {
+    if v.get_view(field) is .Some(x) && parse_vec3_val(x) is .Some(p) { return .Ok(p) }
+    .Err("${what}.${field} must be three numbers")
+}
+
+/// Goals for chains of bones, as a list of chains or as one body with its effectors
+fn read_fbik(v: std.json.Value) -> Result<Vec<FabrikTarget>, str> {
+    let out: Vec<FabrikTarget> = []
+    if v is .List { items } {
+        for i in 0u64..items.len() {
+            let what = "animation.fbik[${i}]"
+            only_fields(items[i], what, "chain, target, weight, iterations", "")?
+            let chain: Vec<str> = []
+            if items[i].get_view("chain") is .Some(.List { items: names }) {
+                for k in 0u64..names.len() { if names[k] is .Str { value } { chain.push(value.clone()) } }
+            }
+            if chain.len() < 2u64 { return .Err("${what}.chain needs the names of its first and last node at least") }
+            out.push(FabrikTarget {
+                chain, target: point_in(items[i], what, "target")?
+                weight: number_in(items[i], what, "weight", 1.0f32, 0.0f32, 1.0f32)?
+                iterations: number_in(items[i], what, "iterations", 8.0f32, 1.0f32, 64.0f32)?.to_u32()
+            })
+        }
+        return .Ok(out)
+    }
+    if v.get_view("enabled") is .Some(.Bool { value: false }) { return .Ok(out) }
+    let what = "animation.fbik"
+    only_fields(v, what, "enabled, root, effectors, iterations, weight", "damping, pelvisShift, pelvisTwist, limits, tolerance")?
+    let weight = number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)?
+    let iterations = number_in(v, what, "iterations", 8.0f32, 1.0f32, 64.0f32)?.to_u32()
+    let .Some(.List { items }) = v.get_view("effectors") else { return .Err("animation.fbik needs effectors, a list of {node, target}") }
+    for i in 0u64..items.len() {
+        let one = "animation.fbik.effectors[${i}]"
+        only_fields(items[i], one, "node, chainRoot, target, weight", "rotation, rotationWeight, pole, pull, priority")?
+        let from = if items[i].get_view("chainRoot") is .Some(.Str { .. }) { name_in(items[i], one, "chainRoot")? } else { name_in(v, what, "root")? }
+        out.push(FabrikTarget {
+            chain: [from, name_in(items[i], one, "node")?], target: point_in(items[i], one, "target")?
+            weight: weight * number_in(items[i], one, "weight", 1.0f32, 0.0f32, 1.0f32)?, iterations
+        })
+    }
+    .Ok(out)
+}
+
+fn read_rig_constraints(rows: std.json.Value) -> Result<Vec<RigConstraint>, str> {
+    let .List { items } = rows else { return .Err("animation.constraints must be a list") }
+    let out = Vec.with_capacity<RigConstraint>(items.len())
+    for i in 0u64..items.len() {
+        let v = items[i]
+        let what = "animation.constraints[${i}]"
+        only_fields(v, what, "type, node, target, axis, limit, weight, kind, source, maxRad",
+            "upAxis, worldUp, translate, rotate, scale, additive, space, factor, offset")?
+        let kind = match v.get_view(if v.get_view("type") is .Some(_) { "type" } else { "kind" }) {
+            .Some(.Str { value }) => value.clone()
+            _ => "cone"
+        }
+        match kind {
+            "cone" | "limit" | "aim" | "copyRotation" | "coupled" => {}
+            "parentSpace" | "twist" | "copyTransform" | "clamp" => return .Err("${what}: ${kind} is not supported. There are aim, cone, which limits the turn from the rest pose, and copyRotation")
+            _ => return .Err("${what}: unknown type ${kind}. There are aim, cone and copyRotation")
+        }
+        let target = ""
+        if kind != "cone" && kind != "limit" {
+            target = match v.get_view(if v.get_view("target") is .Some(_) { "target" } else { "source" }) {
+                .Some(.Str { value }) => value.clone()
+                .Some(.Object { keys, values }) if keys.len() == 1u64 && keys[0u64] == "node" => values[0u64].as_str() ?? ""
+                .Some(.List { .. }) if kind == "aim" => return .Err("${what}.target must be the name of a node. Use animation.look to turn a node toward a point")
+                _ => ""
+            }
+            if target.is_empty() { return .Err("${what} needs target, the name of a node of the model") }
+        }
+        let axis = if v.get_view("axis") is .Some(.List { .. }) { point_in(v, what, "axis")? } else { [0.0f32, 0.0f32, 1.0f32] }
+        let limit = number_in(v, what, if v.get_view("limit") is .Some(_) { "limit" } else { "maxRad" }, 1.5707964f32, 0.0f32, 3.1415927f32)?
+        out.push(RigConstraint {
+            kind, node: name_in(v, what, "node")?, target, axis, max_rad: limit
+            weight: number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)?
+        })
+    }
+    .Ok(out)
+}
+
+fn push_bone_controls(mut jb: JsonBuf, a: Animation, whole: bool) {
+    if !a.constraints.is_empty() {
+        jb.push_raw(",\"constraints\":[")
+        for i in 0u64..a.constraints.len() {
+            let c = a.constraints[i]
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"kind\":")
+            jb.push_str(c.kind)
+            jb.push_raw(",\"node\":")
+            jb.push_str(c.node)
+            push_field(mut jb, ",\"weight\":", c.weight)
+            if whole {
+                if !c.target.is_empty() { jb.push_raw(",\"target\":"); jb.push_str(c.target) }
+                push_place(mut jb, ",\"axis\":", c.axis)
+                push_field(mut jb, ",\"maxRad\":", c.max_rad)
+            }
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    if a.fbik.is_empty() { return }
+    jb.push_raw(",\"fbik\":[")
+    for i in 0u64..a.fbik.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"target\":")
+        jb.push_f32_3(a.fbik[i].target)
+        push_field(mut jb, ",\"weight\":", a.fbik[i].weight)
+        if whole {
+            jb.push_raw(",\"chain\":")
+            jb.push_raw(std.json.encode(a.fbik[i].chain))
+            jb.push_raw(",\"iterations\":")
+            jb.push_u32(a.fbik[i].iterations)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+}

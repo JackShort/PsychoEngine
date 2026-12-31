@@ -366,9 +366,7 @@ Each group selects at least one secondary skin and one part. Name skins already 
 
 The player resolves these bindings at scene load. Keep the link's first body active and enable each replacement before showing the corresponding skin. Use the same frame for the new body and its initial visual pose to avoid a jump. Changing the binding itself requires reloading the scene.
 
-The [animation side](animation-graph.md#ragdoll-blending) then decides when the bodies run. When gameplay sends `animation.ragdoll:{active:true}` for the actor, every part is switched on with its node where the animation shows it, moving and turning as that node moved since the previous tick. After every physics step, each part reports its rig node's world rotation and the root part also reports its position, so the blend shows the simulated body. When gameplay lets go, the parts switch off and the animation side holds the last pose. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide, and move it with the body if it should follow. A link needs 1–128 parts, unique bodies and nodes, an actor with unit scale and at most 256 links per world. A body cannot be linked twice. The first part is the root.
-
-Starting from the animated pose needs the actor's model to carry a pose binding, which `plugin.animation.bind` pins. The simulation evaluates it as plugins read bones: through the actor's clip, graph, layers, look targets and IK, at the actor's transform and the model's size and correction. Joint writes from plugins are not applied. Every linked node must be in the bound rig, or the run stops on its first tick. Ensemble actors have no single rig. For them, and for a model without a binding, the parts start from the skeleton's rest pose under the actor's transform and move with the actor's body. Use `blendIn` to ease over the difference.
+A script switches the ragdoll on with `f.set_enabled` for each of its bodies, after it has put them where the character is with `f.set_translation` and `f.set_rotation`. The bones follow the bodies in the next picture. There is no blend between the clip and the bodies, so `animation.ragdoll` in a script stops the tick with a message. [Ragdoll blending](animation-graph.md#ragdoll-blending) describes how the blend is meant to work. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide.
 
 In the engine, an animation system uses these calls of [`ragdoll_link.blood`](../packages/world/src/physics/ragdoll_link.blood) and keeps ownership of the skeleton.
 
@@ -385,37 +383,7 @@ An animation system can drive the parts directly. It has `pose` for the simulate
 
 ### Active (powered) ragdolls, partial-body blending and impact triggers
 
-Active ragdolls, per-bone/per-region physics weights and deterministic impact triggers can be configured either declaratively on the scene entity under `components.Ragdoll` or dynamically from gameplay under `animation.ragdoll`:
-
-```json
-{
-  "Ragdoll": {
-    "blendIn": 0.1,
-    "blendOut": 0.4,
-    "drive": {
-      "frequency": 10.0,
-      "dampingRatio": 0.85,
-      "maxAcceleration": 80.0,
-      "regions": {"upperArm": {"frequency": 2.0, "dampingRatio": 0.5}},
-      "bones": {"Head": {"frequency": 14.0, "dampingRatio": 1.0}}
-    },
-    "weights": {
-      "default": 0.0,
-      "regions": {"chest": 0.7, "upperArm": 1.0}
-    },
-    "impactTrigger": {
-      "impulse": 12.0,
-      "regions": ["chest", "head"],
-      "blendIn": 0.05,
-      "impulseScale": 0.75
-    }
-  }
-}
-```
-
-- **Powered motor springs (`drive`)**: On every tick while `phase` is `simulated`, the simulation evaluates the actor's pure animated pose (without the ragdoll overlay) and calls `RagdollLink.drive`, tuning each linked ragdoll joint's implicit angular spring (`frequency` in Hz `0..=30`, `dampingRatio` `0..=100`, optional `maxAcceleration` in rad/s² `0..=1000000`) to track that animated pose dynamically. Per-region (`pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin`, `foot`) and per-bone overrides allow hit reactions or limp limbs while the rest of the body fights gravity. Set `"drive": null` to go completely limp.
-- **Partial-body physics blend (`weights`)**: Multiplies the ragdoll's overall blend weight per region or bone (`0..=1`) during pose evaluation. Legs can remain 100% animated (`default: 0`) while an upper body or injured arm blends into simulated physics (`regions: {"upperArm": 1.0}`).
-- **Deterministic impact triggers (`impactTrigger`)**: When an entity carries `components.Ragdoll` or arms `animation.ragdoll.impactTrigger` (with `phase:"armed"`), the simulation inspects every contact after `step_bodies`. If a non-sensor contact on the actor (or any linked ragdoll part matching `regions`/`bones`) exceeds `impulse` N·s (`0.001..=1000000`), the simulation automatically activates the ragdoll from the actor's animated pose with inherited bone velocities, applies the impact impulse scaled by `impulseScale` (`0..=2`) to the nearest hit part, records `lastImpact` in actor state, and emits a deterministic `ragdoll.impact` event (`{actor, other, impulse, region, node, point, normal}`) visible in `run.events`. All active drive, weight and impact state is stored in actor snapshots for bit-for-bit seek, restore and native/Wasm replay.
+The simulation has no motors, weights or impact triggers for the ragdoll of an actor yet. `animation.ragdoll` in a script is refused, and `components.Ragdoll` of an entity is stored but has no effect. A script can do the same with what there is: tune the springs of the named joints with `f.tune_joint`, and switch the bodies on when a [contact](#motion-and-contacts) of the actor in `f.contacts` has a large enough `impulse`.
 
 A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
 
