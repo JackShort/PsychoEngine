@@ -142,6 +142,9 @@ def run_venom_tier(args, base_env):
         env.setdefault("BLOOD_DEV_BACKEND", "llvm")
         if env.get("BLOOD_LIBLLVM") and not env.get("BLOOD_CC"):
             env.setdefault("BLOOD_TEST_CC", "libllvm")
+    elif not args.dev:
+        # Venom v18 supports opt-in release verdict caching for pure tests.
+        env.setdefault("BLOOD_TEST_RELEASE_VERDICTS", "1")
     if args.vm:
         env["BLOOD_TEST_VM"] = "1"
     store_args = release_env.venom_store_args(env, slot="test")

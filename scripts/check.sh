@@ -25,6 +25,8 @@ fi
 mode="${1:---fast}"
 mkdir -p "$ROOT/target/test-state"
 export ENGINE_STATE="${ENGINE_STATE:-$ROOT/target/test-state}"
+# Venom v18 supports opt-in release verdict caching for pure tests (overridable via BLOOD_TEST_RELEASE_VERDICTS=0).
+export BLOOD_TEST_RELEASE_VERDICTS="${BLOOD_TEST_RELEASE_VERDICTS:-1}"
 
 # Per-entry slot selection under external 0700 BLOOD_CACHE_DIR (honoring explicit VENOM_DB).
 store_flag() {
