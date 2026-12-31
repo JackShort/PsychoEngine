@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import changed_targets
 import native_libraries
 import native_player
 import player_sources
@@ -569,6 +570,107 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
                 p2 = cross_build.plan(cross_build.parse(["--target", "macos-arm64", "--output", str(root / "pe")]))
                 self.assertEqual(p2["command"][p2["command"].index("--db") + 1], str(explicit_db))
                 self.assertNotIn("--slot", p2["command"])
+
+    def test_changed_targets_mapping_and_check_sh_tag_wiring(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            # Minimal repo layout covering packages, plugins, shaders, ffi, and unit tests.
+            for rel in (
+                "packages/pe-script/package.blood",
+                "packages/pe-script/src/compile.blood",
+                "packages/pe-script/src/play_files.blood",
+                "packages/render/package.blood",
+                "packages/render/src/shader_files.blood",
+                "packages/render/src/particle_shader_files.blood",
+                "packages/render/shaders/main.wgsl",
+                "packages/world/package.blood",
+                "packages/world/src/game_material_texts.blood",
+                "packages/world/shaders/stdlib.wgsl",
+                "packages/engine/package.blood",
+                "packages/engine/src/new_project_files.blood",
+                "plugins/vfx/package.blood",
+                "plugins/vfx/src/shader_files.blood",
+                "plugins/vfx/shaders/particles.wgsl",
+                "plugins/vegetation/package.blood",
+                "plugins/vegetation/src/pressure_shaders.blood",
+                "plugins/vegetation/shaders/pressure/fields.wgsl",
+                "ffi/wgpu/package.blood",
+                "ffi/wgpu/raw.blood",
+                "ffi/wgpu/commands.blood",
+                "ffi/wgpu/wgpu_tests.blood",
+                "ffi/wgpu/shim.cpp",
+                "tests/unit/build_perf.py",
+                "scripts/venom.pin",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+
+            plan = changed_targets.plan_changed_targets(
+                root,
+                [
+                    "packages/pe-script/src/compile.blood",
+                    "packages/pe-script/package.blood",
+                    "packages/pe-script/src/deleted_file.blood",
+                    "packages/render/shaders/main.wgsl",
+                    "packages/world/shaders/stdlib.wgsl",
+                    "plugins/vfx/shaders/particles.wgsl",
+                    "plugins/vegetation/shaders/pressure/fields.wgsl",
+                    "ffi/wgpu/shim.cpp",
+                    "examples/programs/demo/game.json",
+                    "packages/pe-play/src/api.blood",
+                    "scripts/venom.pin",
+                    "tests/unit/build_perf.py",
+                ],
+                base_ref="origin/main",
+            )
+            # Never pass package.blood or deleted .blood directly to venom test/lint.
+            self.assertNotIn("packages/pe-script/package.blood", plan["testTargets"])
+            self.assertNotIn("packages/pe-script/src/deleted_file.blood", plan["testTargets"])
+            self.assertIn("packages/pe-script", plan["testTargets"])
+            self.assertIn("packages/pe-script/src/compile.blood", plan["testTargets"])
+            self.assertEqual(plan["lintFiles"], ["packages/pe-script/src/compile.blood"])
+            # Shaders map to their generated .blood embeds.
+            self.assertIn("packages/render/src/shader_files.blood", plan["testTargets"])
+            self.assertIn("packages/world/src/game_material_texts.blood", plan["testTargets"])
+            self.assertIn("packages/render/src/particle_shader_files.blood", plan["testTargets"])
+            self.assertIn("plugins/vfx/src/shader_files.blood", plan["testTargets"])
+            self.assertIn("plugins/vegetation/src/pressure_shaders.blood", plan["testTargets"])
+            # Native FFI C++ maps to ffi/wgpu package + non-test .blood entry points.
+            self.assertIn("ffi/wgpu", plan["testTargets"])
+            self.assertIn("ffi/wgpu/raw.blood", plan["testTargets"])
+            self.assertIn("ffi/wgpu/commands.blood", plan["testTargets"])
+            self.assertNotIn("ffi/wgpu/wgpu_tests.blood", plan["testTargets"])
+            # Embedded project/play sources and unit tests are flagged.
+            self.assertIn("packages/engine/src/new_project_files.blood", plan["testTargets"])
+            self.assertIn("packages/pe-script/src/play_files.blood", plan["testTargets"])
+            self.assertEqual(plan["unitTests"], ["tests/unit/build_perf.py"])
+            self.assertTrue(plan["checkPin"])
+            self.assertTrue(plan["toolchainChanged"])
+            self.assertTrue(plan["checkShaders"])
+            self.assertTrue(plan["checkParticleShaders"])
+            self.assertTrue(plan["checkProjects"])
+            self.assertTrue(plan["checkPlay"])
+
+        # Verify check.sh --changed --dry-run and tag wiring stay intact.
+        check_src = (ROOT / "scripts/check.sh").read_text(encoding="utf-8")
+        self.assertIn("--skip-tag soak --skip-tag gpu-bench", check_src)
+        self.assertIn("--tag soak", check_src)
+        self.assertIn("--tag gpu-bench", check_src)
+        self.assertIn("PE_INCLUDE_SOAKS", check_src)
+        if os.name != "nt":
+            out = subprocess.check_output(
+                ["sh", str(ROOT / "scripts/check.sh"), "--changed", "--dry-run", "HEAD"],
+                cwd=ROOT,
+                text=True,
+            )
+            self.assertIn("==> [changed]", out)
+            help_out = subprocess.check_output(
+                ["sh", str(ROOT / "scripts/check.sh"), "--help"],
+                cwd=ROOT,
+                text=True,
+            )
+            self.assertIn("--changed", help_out)
 
 
 if __name__ == "__main__":

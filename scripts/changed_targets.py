@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Resolve git-changed files into Venom `--all-reaching` test and lint targets."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Iterable
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOTS = ("packages", "plugins", "ffi", "targets")
+NATIVE_FFI_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".m", ".mm")
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=check,
+    )
+
+
+def _git_ref_exists(root: Path, ref: str) -> bool:
+    proc = _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    return proc.returncode == 0
+
+
+def resolve_base_ref(root: Path, requested: str | None = None) -> tuple[str, str]:
+    """Return `(base_ref, merge_base_sha)` for git diff comparison."""
+    if requested:
+        if not _git_ref_exists(root, requested):
+            raise SystemExit(f"error: unknown git base ref: {requested}")
+        mb = _git(root, "merge-base", requested, "HEAD", check=False)
+        if mb.returncode == 0:
+            sha = mb.stdout.decode("utf-8", errors="replace").strip()
+        else:
+            sha = _git(root, "rev-parse", f"{requested}^{{commit}}").stdout.decode("utf-8", errors="replace").strip()
+        return requested, sha
+
+    for candidate in ("origin/main", "main", "HEAD"):
+        if _git_ref_exists(root, candidate):
+            mb = _git(root, "merge-base", candidate, "HEAD", check=False)
+            if mb.returncode == 0:
+                sha = mb.stdout.decode("utf-8", errors="replace").strip()
+            else:
+                sha = _git(root, "rev-parse", f"{candidate}^{{commit}}").stdout.decode("utf-8", errors="replace").strip()
+            return candidate, sha
+    return "", ""
+
+
+def _split_nul_paths(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for chunk in raw.split(b"\x00"):
+        if not chunk:
+            continue
+        p = chunk.decode("utf-8", errors="surrogateescape").replace("\\", "/").lstrip("./")
+        if p:
+            out.append(p)
+    return out
+
+
+def collect_changed_paths(root: Path, base_ref: str | None = None) -> tuple[str, str, list[str]]:
+    """Collect union of committed-vs-base, staged, unstaged, and untracked files."""
+    resolved_base, merge_base = resolve_base_ref(root, base_ref)
+    paths: set[str] = set()
+    if merge_base:
+        proc = _git(root, "diff", "--name-only", "-z", f"{merge_base}...HEAD", check=False)
+        if proc.returncode == 0:
+            paths.update(_split_nul_paths(proc.stdout))
+    for args in (
+        ("diff", "--name-only", "-z"),
+        ("diff", "--cached", "--name-only", "-z"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
+    ):
+        proc = _git(root, *args, check=False)
+        if proc.returncode == 0:
+            paths.update(_split_nul_paths(proc.stdout))
+    return resolved_base, merge_base, sorted(paths)
+
+
+def _owning_package(root: Path, rel: str) -> str | None:
+    parts = rel.split("/")
+    if len(parts) < 2 or parts[0] not in WORKSPACE_ROOTS:
+        return None
+    pkg = f"{parts[0]}/{parts[1]}"
+    if (root / pkg / "package.blood").is_file():
+        return pkg
+    return None
+
+
+def _add_if_file(root: Path, target_set: set[str], rel: str) -> bool:
+    if (root / rel).is_file():
+        target_set.add(rel)
+        return True
+    return False
+
+
+def plan_changed_targets(
+    root: Path,
+    changed_paths: Iterable[str],
+    *,
+    base_ref: str = "",
+    merge_base: str = "",
+) -> dict[str, object]:
+    """Map changed repo paths into Venom test targets, lint files, and fast check flags."""
+    normalized = sorted({str(p).replace("\\", "/").lstrip("./") for p in changed_paths if str(p).strip()})
+    test_targets: set[str] = set()
+    lint_files: set[str] = set()
+    unit_tests: set[str] = set()
+
+    check_pin = False
+    toolchain_changed = False
+    check_shaders = False
+    check_particle_shaders = False
+    check_recipes = False
+    check_projects = False
+    check_play = False
+
+    for rel in normalized:
+        abs_p = root / rel
+        pkg = _owning_package(root, rel)
+
+        if rel in ("scripts/venom.pin", "packages/pe-script/src/compile.blood"):
+            check_pin = True
+        if rel == "scripts/venom.pin":
+            toolchain_changed = True
+        if rel.startswith("examples/programs/"):
+            check_projects = True
+            _add_if_file(root, test_targets, "packages/engine/src/new_project_files.blood")
+        if rel.startswith(("packages/recipe/", "plugins/modeler/", "plugins/fluid-studio/")):
+            check_recipes = True
+        if rel.startswith("packages/pe-play/"):
+            check_play = True
+            _add_if_file(root, test_targets, "packages/pe-script/src/play_files.blood")
+
+        if pkg and rel.endswith(".blood"):
+            if rel == f"{pkg}/package.blood":
+                test_targets.add(pkg)
+            elif abs_p.is_file():
+                test_targets.add(rel)
+                lint_files.add(rel)
+            else:
+                # Deleted .blood source: test the owning package so breakages are caught.
+                test_targets.add(pkg)
+        elif rel.endswith(".wgsl"):
+            check_shaders = True
+            if rel.startswith("packages/world/shaders/"):
+                _add_if_file(root, test_targets, "packages/world/src/game_material_texts.blood")
+            elif rel.startswith("plugins/vegetation/shaders/pressure/"):
+                _add_if_file(root, test_targets, "plugins/vegetation/src/pressure_shaders.blood")
+            elif rel.startswith("plugins/vfx/shaders/"):
+                check_particle_shaders = True
+                _add_if_file(root, test_targets, "packages/render/src/particle_shader_files.blood")
+                _add_if_file(root, test_targets, "plugins/vfx/src/shader_files.blood")
+            elif pkg:
+                if not _add_if_file(root, test_targets, f"{pkg}/src/shader_files.blood"):
+                    test_targets.add(pkg)
+        elif rel.startswith("ffi/") and pkg and rel.endswith(NATIVE_FFI_EXTS):
+            test_targets.add(pkg)
+            pkg_dir = root / pkg
+            for blood_file in sorted(pkg_dir.glob("*.blood")):
+                if blood_file.name == "package.blood" or blood_file.name.endswith("_tests.blood"):
+                    continue
+                test_targets.add(f"{pkg}/{blood_file.name}")
+
+        if rel.startswith("tests/unit/") and rel.endswith((".py", ".mjs")) and abs_p.is_file():
+            unit_tests.add(rel)
+
+    return {
+        "base": base_ref,
+        "mergeBase": merge_base,
+        "changedFiles": normalized,
+        "testTargets": sorted(test_targets),
+        "lintFiles": sorted(lint_files),
+        "unitTests": sorted(unit_tests),
+        "checkPin": check_pin,
+        "toolchainChanged": toolchain_changed,
+        "checkShaders": check_shaders,
+        "checkParticleShaders": check_particle_shaders,
+        "checkRecipes": check_recipes,
+        "checkProjects": check_projects,
+        "checkPlay": check_play,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT, help="Repository root")
+    parser.add_argument("--base", default=None, help="Git base ref (default: origin/main -> main -> HEAD)")
+    parser.add_argument("--json", action="store_true", help="Print plan as JSON")
+    parser.add_argument("--read-plan", type=Path, default=None, help="Read a previously written plan JSON")
+    parser.add_argument("--field", default=None, help="Print one field from the plan (1 line per list entry, 0/1 for bool)")
+    args = parser.parse_args(argv)
+
+    if args.read_plan is not None:
+        plan = json.loads(args.read_plan.read_text(encoding="utf-8"))
+    else:
+        root = args.root.resolve()
+        base_ref, merge_base, changed = collect_changed_paths(root, args.base)
+        plan = plan_changed_targets(root, changed, base_ref=base_ref, merge_base=merge_base)
+
+    if args.field is not None:
+        val = plan.get(args.field)
+        if isinstance(val, bool):
+            print("1" if val else "0")
+        elif isinstance(val, list):
+            for item in val:
+                print(item)
+        elif val is not None:
+            print(val)
+        return 0
+
+    if args.json:
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    print(
+        f"base={plan['base']} changed={len(plan['changedFiles'])} "
+        f"test_targets={len(plan['testTargets'])} lint_files={len(plan['lintFiles'])} "
+        f"unit_tests={len(plan['unitTests'])}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,15 +3,16 @@
 #
 # Usage:
 #   ./scripts/check.sh              # Tier 1: fast Venom check, lint, release tests, privacy (default)
-#   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, venom lint + perf guards, venom test --release, privacy
-#   ./scripts/check.sh --dev        # Fast local dev loop: venom check + venom test --dev (MAP_JIT, add --vm for pure VM lane)
+#   ./scripts/check.sh --fast       # Tier 1: venom check --all-errors, lint + perf guards, release tests (skips @tag("soak")/gpu-bench; PE_INCLUDE_SOAKS=1 for all), privacy
+#   ./scripts/check.sh --changed [ref] [--dev] [--vm] [--all-tags] [--dry-run] # Fast git-diff gate: check + lint + venom test --all-reaching on affected targets only
+#   ./scripts/check.sh --dev        # Fast local dev loop: venom check + venom test --dev (LLVM+libLLVM on macOS, add --vm for pure VM lane; skips soak/gpu-bench unless targets given)
 #   ./scripts/check.sh --quick      # Alias for --dev
 #   ./scripts/check.sh --perf-guards # Static perf & structural CI guards (lint ratchets, Box copy trap, plugin copy, shared plugin states, folders of tests)
-#   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits
+#   ./scripts/check.sh --verify     # Tier 2: pe-verify (4,560+ PBT, 5,378 BFS, 8 mutants) + pe-examples + pe-kits + all @tag("soak") tests
 #   ./scripts/check.sh --faults     # Mutation-testing guard: verify all 8/8 fail-first verify.breaks gates
 #   ./scripts/check.sh --strict-lint # Full Venom lint gate across {packages,plugins,ffi,targets}
-#   ./scripts/check.sh --headless   # --fast + --verify + build.sh + native.sh + live CLI/MCP/desktop/Wasm 27/27 parity
-#   ./scripts/check.sh --gpu        # Tier 3: hardware WebGPU / Playwright browser checks
+#   ./scripts/check.sh --headless   # --fast + @tag("soak") + build.sh + native.sh + live CLI/MCP/desktop/Wasm 27/27 parity
+#   ./scripts/check.sh --gpu        # Tier 3: @tag("gpu-bench") + hardware WebGPU / Playwright browser checks
 #   ./scripts/check.sh --tasks      # Hidden-test benchmark proof
 set -eu
 
@@ -53,21 +54,38 @@ run_venom_slot() {
 run_venom_lint_ro() {
   slot="$1"
   shift
+  err_tmp=$(mktemp "$ROOT/target/lint-ro-err-XXXXXX")
   if [ -n "${VENOM_DB:-}" ]; then
     mkdir -p "$VENOM_DB"
-    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --db "$VENOM_DB" "$@"); then
+    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --db "$VENOM_DB" "$@" 2>"$err_tmp"); then
+      cat "$err_tmp" >&2
+      rm -f "$err_tmp"
       return 0
     fi
     rc=$?
-    [ "$rc" -eq 2 ] || return "$rc"
-    (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" "$@")
+    if [ "$rc" -eq 2 ] || grep -q -- '--read-only-store' "$err_tmp"; then
+      rm -f "$err_tmp"
+      (cd "$ROOT" && "$VENOM_BIN" lint --db "$VENOM_DB" "$@")
+      return $?
+    fi
+    cat "$err_tmp" >&2
+    rm -f "$err_tmp"
+    return "$rc"
   else
-    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --slot "$slot" "$@"); then
+    if (cd "$ROOT" && "$VENOM_BIN" lint --read-only-store --slot "$slot" "$@" 2>"$err_tmp"); then
+      cat "$err_tmp" >&2
+      rm -f "$err_tmp"
       return 0
     fi
     rc=$?
-    [ "$rc" -eq 2 ] || return "$rc"
-    (cd "$ROOT" && "$VENOM_BIN" lint --slot "$slot" "$@")
+    if [ "$rc" -eq 2 ] || grep -q -- '--read-only-store' "$err_tmp"; then
+      rm -f "$err_tmp"
+      (cd "$ROOT" && "$VENOM_BIN" lint --slot "$slot" "$@")
+      return $?
+    fi
+    cat "$err_tmp" >&2
+    rm -f "$err_tmp"
+    return "$rc"
   fi
 }
 
@@ -114,11 +132,212 @@ run_dev() {
   if [ -n "$extra_targets" ]; then
     # shellcheck disable=SC2086
     run_venom_slot test test --dev --timeout=300 $extra_targets
-  else
+  elif [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
     run_venom_slot test test --dev --timeout=300 \
       --timeout="pe.every recipe gives the document that it always gave=400" \
       packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  else
+    run_venom_slot test test --dev --timeout=300 \
+      --skip-tag soak --skip-tag gpu-bench \
+      --timeout="pe.every recipe gives the document that it always gave=400" \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
   fi
+}
+
+run_changed() {
+  shift || true
+  base_ref=""
+  test_mode="release"
+  use_vm=0
+  all_tags=0
+  dry_run=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dev) test_mode="dev" ;;
+      --vm) test_mode="dev"; use_vm=1 ;;
+      --release) test_mode="release" ;;
+      --all-tags) all_tags=1 ;;
+      --dry-run) dry_run=1 ;;
+      --base)
+        shift || { echo "error: --base requires a git ref" >&2; exit 2; }
+        base_ref="$1"
+        ;;
+      --base=*) base_ref="${1#--base=}" ;;
+      -h|--help)
+        echo "Usage: ./scripts/check.sh --changed [base-ref] [--dev] [--vm] [--release] [--all-tags] [--dry-run]"
+        echo "  Resolves changed files relative to base-ref (default: origin/main -> main -> HEAD) plus working tree,"
+        echo "  runs venom check, venom lint on modified .blood files, static perf guards, and venom test --all-reaching."
+        return 0
+        ;;
+      -*)
+        echo "Unknown --changed option: $1 (use --dev, --vm, --release, --all-tags, --base <ref>, or --dry-run)" >&2
+        exit 2
+        ;;
+      *)
+        if [ -n "$base_ref" ]; then
+          echo "error: unexpected extra argument to --changed: $1 (base ref already set to $base_ref)" >&2
+          exit 2
+        fi
+        base_ref="$1"
+        ;;
+    esac
+    shift
+  done
+
+  changed_dir=$(mktemp -d "$ROOT/target/check-changed-XXXXXX")
+  plan_json="$changed_dir/plan.json"
+  list_out="$changed_dir/list.txt"
+  targets_tmp="$changed_dir/targets.txt"
+  lint_tmp="$changed_dir/lint.txt"
+  unit_tmp="$changed_dir/unit.txt"
+  trap 'rm -rf "$changed_dir"' EXIT INT TERM
+
+  if [ -n "$base_ref" ]; then
+    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --base "$base_ref" --json > "$plan_json"
+  else
+    python3 -B "$ROOT/scripts/changed_targets.py" --root "$ROOT" --json > "$plan_json"
+  fi
+
+  resolved_base=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field base)
+  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field testTargets > "$targets_tmp"
+  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field lintFiles > "$lint_tmp"
+  python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field unitTests > "$unit_tmp"
+  changed_count=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field changedFiles | wc -l | tr -d ' ')
+  target_count=$(wc -l < "$targets_tmp" | tr -d ' ')
+  lint_count=$(wc -l < "$lint_tmp" | tr -d ' ')
+  unit_count=$(wc -l < "$unit_tmp" | tr -d ' ')
+
+  check_pin=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPin)
+  toolchain_changed=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field toolchainChanged)
+  check_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkShaders)
+  check_particle_shaders=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkParticleShaders)
+  check_recipes=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkRecipes)
+  check_projects=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkProjects)
+  check_play=$(python3 -B "$ROOT/scripts/changed_targets.py" --read-plan "$plan_json" --field checkPlay)
+
+  skip_soaks=1
+  if [ "$all_tags" -eq 1 ] || [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
+    skip_soaks=0
+  fi
+
+  echo "==> [changed] base=${resolved_base:-HEAD} changed=$changed_count test_targets=$target_count lint_files=$lint_count unit_tests=$unit_count mode=--$test_mode skip_soaks=$skip_soaks"
+  if [ "$dry_run" -eq 1 ]; then
+    cat "$plan_json"
+    rm -rf "$changed_dir"
+    trap - EXIT INT TERM
+    return 0
+  fi
+
+  if [ "$changed_count" -eq 0 ]; then
+    echo "==> [changed] no changes relative to ${resolved_base:-HEAD} (pass e.g. ./scripts/check.sh --changed HEAD~1 to test recent commits)"
+    rm -rf "$changed_dir"
+    trap - EXIT INT TERM
+    return 0
+  fi
+
+  if [ "$check_pin" = "1" ]; then
+    name=$(sed -n 's/^name=//p' "$ROOT/scripts/venom.pin")
+    grep -q "VENOM_TOOLCHAIN: str = \"$name\"" "$ROOT/packages/pe-script/src/compile.blood" || {
+      echo "error: scripts/venom.pin and VENOM_TOOLCHAIN in packages/pe-script name different versions" >&2
+      exit 1
+    }
+    if [ "$toolchain_changed" = "1" ]; then
+      echo "==> [changed] note: scripts/venom.pin changed; run ./scripts/check.sh --fast for full workspace verification"
+    fi
+  fi
+
+  if [ "$check_shaders" = "1" ]; then
+    python3 -B "$ROOT/scripts/shader_texts.py" --check
+  fi
+  if [ "$check_particle_shaders" = "1" ]; then
+    python3 -B "$ROOT/scripts/particle_shader_texts.py" --check
+  fi
+  if [ "$check_recipes" = "1" ]; then
+    python3 -B "$ROOT/scripts/recipe_texts.py" --check
+  fi
+  if [ "$check_projects" = "1" ]; then
+    python3 -B "$ROOT/scripts/project_texts.py" --check
+  fi
+  if [ "$check_play" = "1" ]; then
+    python3 -B "$ROOT/scripts/play_texts.py" --check
+  fi
+
+  if [ "$target_count" -gt 0 ] || [ "$lint_count" -gt 0 ]; then
+    require_venom
+    "$ROOT/scripts/wgpu.sh"
+    echo "==> [changed] venom check --all-errors (packages, plugins, ffi, targets)"
+    run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
+
+    if [ "$lint_count" -gt 0 ]; then
+      echo "==> [changed] venom lint ($lint_count modified .blood file(s))"
+      set --
+      while IFS= read -r item; do
+        [ -n "$item" ] || continue
+        set -- "$@" "$item"
+      done < "$lint_tmp"
+      run_venom_lint_ro test "$@"
+    fi
+
+    echo "==> [changed] static perf & structural guards"
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --skip-lint
+
+    if [ "$target_count" -gt 0 ]; then
+      if [ "$test_mode" = "dev" ]; then
+        if [ "$use_vm" -eq 1 ]; then
+          export BLOOD_TEST_VM=1
+        elif [ "$(uname -s)" = Darwin ]; then
+          export BLOOD_DEV_BACKEND="${BLOOD_DEV_BACKEND:-llvm}"
+          if [ -n "${BLOOD_LIBLLVM:-}" ] && [ -z "${BLOOD_CC:-}" ]; then
+            export BLOOD_TEST_CC="${BLOOD_TEST_CC:-libllvm}"
+          fi
+        fi
+      fi
+
+      set --
+      if [ "$skip_soaks" -eq 1 ]; then
+        set -- --skip-tag soak --skip-tag gpu-bench
+      fi
+      while IFS= read -r item; do
+        [ -n "$item" ] || continue
+        set -- "$@" "$item"
+      done < "$targets_tmp"
+
+      list_rc=0
+      run_venom_slot test test --list --all-reaching "$@" > "$list_out" 2>&1 || list_rc=$?
+      if [ "$list_rc" -eq 0 ]; then
+        picked=$(sed -n 's/.*picked=\([0-9][0-9]*\).*/\1/p' "$list_out" | tail -n 1)
+        echo "==> [changed] venom test --$test_mode --all-reaching (${picked:-?} reaching test(s))"
+        run_venom_slot test test "--$test_mode" --all-reaching --timeout=300 \
+          --timeout="pe.every recipe gives the document that it always gave=400" "$@"
+      elif [ "$list_rc" -eq 2 ] && grep -q '^refused .*: no matching tests$' "$list_out" && ! grep -q 'unknown test target' "$list_out"; then
+        if grep -q '^refused --skip-tag ' "$list_out"; then
+          echo "==> [changed] 0 non-soak/gpu-bench Venom tests reached (only tagged soak/gpu-bench tests matched; re-run with --all-tags to include them)"
+        else
+          echo "==> [changed] 0 Venom tests reach the changed targets (type-checked & linted cleanly)"
+        fi
+      else
+        cat "$list_out" >&2
+        exit "$list_rc"
+      fi
+    fi
+  else
+    echo "==> [changed] no Venom source changes relative to ${resolved_base:-HEAD}; running fast static guards"
+    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --skip-lint
+  fi
+
+  if [ "$unit_count" -gt 0 ]; then
+    echo "==> [changed] running $unit_count modified unit test file(s)"
+    while IFS= read -r ut; do
+      [ -n "$ut" ] || continue
+      case "$ut" in
+        *.py) python3 -B "$ROOT/$ut" ;;
+        *.mjs) node --test "$ROOT/$ut" ;;
+      esac
+    done < "$unit_tmp"
+  fi
+
+  rm -rf "$changed_dir"
+  trap - EXIT INT TERM
 }
 
 run_fast() {
@@ -133,7 +352,7 @@ run_fast() {
   run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
   echo "==> [fast] venom lint correctness & static perf/structural guards (single read-only workspace lint pass)"
-  lint_json=$(mktemp "$ROOT/target/check-lint-XXXXXX.json")
+  lint_json=$(mktemp "$ROOT/target/check-lint-XXXXXX")
   trap 'rm -f "$lint_json"' EXIT INT TERM
   # `venom lint --format=json` exits 1 when workspace warnings exist (0=clean, 2+=tool error).
   lint_rc=0
@@ -218,12 +437,22 @@ PY
   python3 -B "$ROOT/scripts/recipe_texts.py" --check
   python3 -B "$ROOT/scripts/project_texts.py" --check
 
-  echo "==> [fast] venom test --release (packages, plugins, ffi, targets/pe, targets/player-desktop, targets/player-web, targets/kernel-yard, targets/author-worker)"
-  # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
-  # compiles 17 recipes one after another when the cache of scripts is empty.
-  run_venom_slot test test --release --timeout=300 \
-    --timeout="pe.every recipe gives the document that it always gave=400" \
-    packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  if [ "${PE_INCLUDE_SOAKS:-0}" = "1" ]; then
+    echo "==> [fast] venom test --release (all tests including @tag(\"soak\") and @tag(\"gpu-bench\"))"
+    # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
+    # compiles 17 recipes one after another when the cache of scripts is empty.
+    run_venom_slot test test --release --timeout=300 \
+      --timeout="pe.every recipe gives the document that it always gave=400" \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  else
+    echo "==> [fast] venom test --release (skipping @tag(\"soak\") and @tag(\"gpu-bench\"); set PE_INCLUDE_SOAKS=1 to include)"
+    # A test that waits for its turn on the graphics card needs more than the usual 30 seconds. The one that is named
+    # compiles 17 recipes one after another when the cache of scripts is empty.
+    run_venom_slot test test --release --timeout=300 \
+      --skip-tag soak --skip-tag gpu-bench \
+      --timeout="pe.every recipe gives the document that it always gave=400" \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  fi
 
   echo "==> [fast] privacy check (staged tree)"
   python3 -B "$ROOT/scripts/check-privacy.py" --staged
@@ -231,8 +460,14 @@ PY
 
 run_verify() {
   require_venom
+  "$ROOT/scripts/wgpu.sh"
   echo "==> [verify] venom test --release packages/pe-verify packages/pe-examples packages/pe-kits"
-  run_venom_slot test test --release packages/pe-verify packages/pe-examples packages/pe-kits
+  run_venom_slot test test --release --timeout=300 \
+    --skip-tag soak --skip-tag gpu-bench \
+    packages/pe-verify packages/pe-examples packages/pe-kits
+  echo "==> [verify] venom test --release --tag soak (workspace)"
+  run_venom_slot test test --release --timeout=300 --tag soak \
+    packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
 }
 
 run_strict_lint() {
@@ -252,7 +487,7 @@ run_perf_guards() {
     esac
   done
   if [ "$need_json" -eq 1 ]; then
-    lint_json=$(mktemp "$ROOT/target/perf-lint-XXXXXX.json")
+    lint_json=$(mktemp "$ROOT/target/perf-lint-XXXXXX")
     trap 'rm -f "$lint_json"' EXIT INT TERM
     run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || true
     python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$lint_json" "$@"
@@ -411,8 +646,13 @@ EOF
 
 run_headless() {
   # `run_fast` already runs `--release` tests over all of `packages/` (including `pe-verify`,
-  # `pe-examples`, and `pe-kits`), so no duplicate `run_verify` pass is needed here.
+  # `pe-examples`, and `pe-kits`), skipping `@tag("soak")` unless `PE_INCLUDE_SOAKS=1`.
   run_fast
+  if [ "${PE_INCLUDE_SOAKS:-0}" != "1" ]; then
+    echo "==> [headless] venom test --release --tag soak (workspace)"
+    run_venom_slot test test --release --timeout=300 --tag soak \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  fi
 
   echo "==> [headless] build Venom CLI + Wasm32 player"
   "$ROOT/scripts/build.sh"
@@ -429,6 +669,14 @@ run_headless() {
 }
 
 run_gpu() {
+  if [ "${PE_SKIP_GPU_BENCH:-0}" != "1" ]; then
+    require_venom
+    "$ROOT/scripts/wgpu.sh"
+    echo "==> [gpu] venom test --release --tag gpu-bench (workspace)"
+    run_venom_slot test test --release --timeout=300 --tag gpu-bench \
+      packages/ plugins/ ffi/ targets/pe targets/player-desktop targets/player-web targets/kernel-yard targets/author-worker
+  fi
+
   echo "==> [gpu] daemon socket CLI + MCP + browser acceptance"
   python3 -B "$ROOT/tests/e2e/agent.py" --socket --browser
 
@@ -455,6 +703,7 @@ run_tasks() {
 
 case "$mode" in
   --fast) run_fast ;;
+  --changed) run_changed "$@" ;;
   --dev|--quick) run_dev "$@" ;;
   --perf-guards) run_perf_guards "$@" ;;
   --verify) run_verify ;;
@@ -464,10 +713,10 @@ case "$mode" in
   --gpu) run_gpu ;;
   --strict-lint) run_strict_lint ;;
   -h|--help)
-    sed -n '2,15p' "$0"
+    sed -n '2,16p' "$0"
     ;;
   *)
-    echo "Unknown mode: $mode (use --fast, --dev, --quick, --perf-guards, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
+    echo "Unknown mode: $mode (use --fast, --changed, --dev, --quick, --perf-guards, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
     exit 2
     ;;
 esac
