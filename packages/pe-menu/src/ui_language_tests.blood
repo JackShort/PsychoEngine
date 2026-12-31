@@ -289,8 +289,9 @@ test "a value that does not fit stops the interface with its line" {
         ("return <text>{(0.1).toFixed(20)}</text>", "ui/game.jsx:2: toFixed takes 0 to 18 digits here")
         // A long list is no endless loop
         ("let n = 0\nfor (let i = 0; i < 20000; i++) n += i\nreturn <text>{n}</text>", "199990000")
-        ("let n = 0\nwhile (n >= 0) n++", "ui/game.jsx:3: Interface script exceeded the execution budget")
-        ("let n = 0\n\nfor (let i = 0; i < 1; n++) n--", "ui/game.jsx:4: Interface script exceeded the execution budget")
+        ("let n = 0\nwhile (n >= 0) n++", "ui/game.jsx:3: Interface script took more than 1000000 steps")
+        ("let n = 0\n\nfor (let i = 0; i < 1; n++) n--", "ui/game.jsx:4: Interface script took more than 1000000 steps")
+        ("const f = (n) => f(n + 1)\nreturn <text>{f(0)}</text>", "ui/game.jsx:2: Interface script calls functions more than 64 deep")
         // A value that is missing counts as 0, and a part of it is missing too
         ("return <text>{u.none.deep + 1} {5 / 0}</text>", "1 0")
     ]
@@ -298,5 +299,26 @@ test "a value that does not fit stops the interface with its line" {
         let (code, wanted) = cases[i]
         let got = shown("function view(u) {\n${code}\n}")
         std.test.assert_eq("${code}: ${got}", got.starts_with(wanted), true)
+    }
+}
+
+test "stepLimit in ui/config.json says how long a view may work" {
+    let code = made("function view(u) {\nlet n = 0\nfor (let i = 0; i < 2000; i++) n += i\nreturn <text>{n}</text>\n}")
+    for (config, wanted) in [
+        ("{}", "1999000")
+        (r#"{"stepLimit":5000}"#, "ui/game.jsx:3: Interface script took more than 5000 steps")
+        (r#"{"stepLimit":2000000}"#, "1999000")
+    ] {
+        let .Ok(told) = try std.json.Value.parse(config) else { assert false; return }
+        let .Ok(pkg) = try interface.Package.with_program(told, "", std.bytes.of_str(code)) else { assert false; return }
+        let rt = UiScriptRuntime.from_package(pkg)
+        let (pieces, _) = rt.eval_view(interface.j_empty_obj())
+        let got = if rt.error.is_empty() { pieces[0u64].text.clone() } else { rt.told_error() }
+        std.test.assert_eq("${config}: ${got}", got.starts_with(wanted), true)
+    }
+    for bad in ["0", "999", "1000000001", "-5", "1.5", "\"many\"", "null"] {
+        let .Ok(told) = try std.json.Value.parse("{\"stepLimit\":${bad}}") else { assert false; return }
+        let refused = match try interface.Package.with_program(told, "", Vec.new<u8>()) { .Ok(_) => false, .Err(_) => true }
+        std.test.assert_eq(bad, refused, true)
     }
 }
