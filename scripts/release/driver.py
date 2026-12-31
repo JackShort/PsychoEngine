@@ -463,8 +463,16 @@ def tests(out, build_env=None):
         venom, "test", "--release", "--db", str(db_dir),
         "--timeout", "360",
         "--timeout=pe.every recipe gives the document that it always gave=400",
-        "packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/author-worker",
+        "packages/", "plugins/", "targets/pe", "targets/player-desktop", "targets/author-worker",
         env=env,
+    )
+    # Run hardware GPU / native FFI tests serially so Metal/D3D12 timing benchmarks and
+    # multi-frame GPU readbacks never contend with sibling GPU contexts.
+    run(
+        venom, "test", "--release", "--db", str(db_dir),
+        "--timeout", "360",
+        "ffi/",
+        env={**env, "BLOOD_JOBS": "1"},
     )
     run(*PY, "scripts/run-tests.py", "--prepare-player", env=env)
     suite = json.loads((ROOT / "package.json").read_bytes())["scripts"]["test"].split()
