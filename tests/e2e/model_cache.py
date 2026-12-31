@@ -48,28 +48,29 @@ def run(engine, out):
                           views=[], quality="draft", **data)
             assert result["ms"]["reused"].startswith(f"{hits} of 1 shapes"), result["ms"]
             assert result["triangles"] == 12 and result["report"]["ok"], result
-            return result
+            seen = call(session, "model.inspect", id="table", revision=result["revision"])
+            return result | {"digest": seen["digest"]}
 
         rpc("initialize", {})
         made = build(one, first["revision"], "create", 0, source=SOURCE)
         original = made["revision"]
         repeat = build(one, original, "repeat", 1)
-        assert repeat["vmdDigest"] == made["vmdDigest"]
+        assert repeat["digest"] == made["digest"]
         separate = build(two, repeat["revision"], "separate", 0)
-        assert separate["vmdDigest"] == made["vmdDigest"]
+        assert separate["digest"] == made["digest"]
         changed = build(one, separate["revision"], "resize", 0, params={"width": 4})
-        assert changed["vmdDigest"] != made["vmdDigest"]
+        assert changed["digest"] != made["digest"]
         latest = changed["revision"]
         duplicate = build(one, latest, "same", 1)
-        assert duplicate["vmdDigest"] == changed["vmdDigest"]
+        assert duplicate["digest"] == changed["digest"]
         peer = build(two, duplicate["revision"], "new-to-peer", 0)
-        assert peer["vmdDigest"] == changed["vmdDigest"]
+        assert peer["digest"] == changed["digest"]
         older = call(one, "model.inspect", id="table", revision=original)
         newer = call(one, "model.inspect", id="table", revision=latest)
         assert older["digest"] != newer["digest"]
         reverted = call(one, "revision.revert", revision=latest, base=peer["revision"], requestKey="undo")
         restored = build(one, reverted["revision"], "restored", 1)
-        assert restored["vmdDigest"] == made["vmdDigest"]
+        assert restored["digest"] == made["digest"]
         assert call(one, "model.inspect", id="table")["digest"] == older["digest"]
         p.stdin.close()
         assert p.wait(timeout=20) == 0

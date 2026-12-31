@@ -98,6 +98,8 @@ fn grc_make_key(p:vec3f,n:vec3f,cam:vec3f,min_cell:f32,lod_scale:f32)->GlossyRcK
     let key_hi=select(raw_hi,0x5a5aa5a5u,raw_hi==0u);
     return GlossyRcKey(b_hash,key_lo,key_hi,nid,lod);
 }
+// Answers only from what the resolve pass wrote. The sums of this frame are
+// still growing while the rays run, and would answer by who came first.
 fn grc_query(p:vec3f,n:vec3f,cam:vec3f)->GlossyRcQuery{
     if ((glossy_rc.flags&1u)==0u)||(glossy_rc.table_mask==0u){return GlossyRcQuery(vec3f(0.),0.,false);}
     let key=grc_make_key(p,n,cam,bitcast<f32>(glossy_rc.min_cell_bits),bitcast<f32>(glossy_rc.lod_scale_bits));
@@ -111,12 +113,6 @@ fn grc_query(p:vec3f,n:vec3f,cam:vec3f)->GlossyRcQuery{
                 let rg=unpack2x16float(glossy_rc.cells[slot].rad_rg);
                 let bh=unpack2x16float(glossy_rc.cells[slot].rad_bh);
                 if bh.y>0.{return GlossyRcQuery(max(vec3f(rg.x,rg.y,bh.x),vec3f(0.)),bh.y,true);}
-                let an=atomicLoad(&glossy_rc.cells[slot].accum_n);
-                if an>0u{
-                    let inv=1./(f32(an)*GRC_FIXED_SCALE);
-                    let fresh=vec3f(f32(atomicLoad(&glossy_rc.cells[slot].accum_r)),f32(atomicLoad(&glossy_rc.cells[slot].accum_g)),f32(atomicLoad(&glossy_rc.cells[slot].accum_b)))*inv;
-                    return GlossyRcQuery(clamp(fresh,vec3f(0.),vec3f(GRC_MAX_RAD)),.5,true);
-                }
             }
         }
     }

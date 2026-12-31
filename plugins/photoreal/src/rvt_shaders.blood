@@ -269,7 +269,15 @@ struct RvtDecalStamp {
 
 @group(0) @binding(0) var<uniform> rvt_u: RvtUniforms;
 @group(0) @binding(1) var<storage, read> bake_jobs: array<RvtBakeJob>;
-@group(0) @binding(2) var<uniform> terrain_layers: array<RvtTerrainLayer, 64>;
+// Which layers can lie at a height: two words for each of 128 bands. `band_span` is the height
+// where they begin, and how many there are in a metre.
+struct RvtTerrain {
+    layers: array<RvtTerrainLayer, 64>,
+    band_span: vec4<f32>,
+    bands: array<vec4<u32>, 64>,
+};
+
+@group(0) @binding(2) var<uniform> terrain: RvtTerrain;
 @group(0) @binding(3) var<storage, read> decals: array<RvtDecalStamp>;
 @group(0) @binding(4) var<storage, read> tile_decal_indices: array<u32>;
 
@@ -385,7 +393,7 @@ fn fs_rvt_bake(in: BakeVsOut) -> BakeFsOut {
     let slope = clamp(1.0 - normal.y, 0.0, 1.0);
 
     // 1. Evaluate 50+ stacked terrain splat layers via per-tile 64-bit active layer bitmask
-    //    (iterates ONLY overlapping elevation bands via `countTrailingZeros`, constant-cache broadcast!)
+    //    and the layers that can lie at this height (iterates those ONLY, via `countTrailingZeros`)
     var albedo_acc = vec3<f32>(0.0);
     var rough_acc = 0.0;
     var metal_acc = 0.0;
@@ -396,14 +404,17 @@ fn fs_rvt_bake(in: BakeVsOut) -> BakeFsOut {
 
     let n_shared = hg.w;
     let micro = 0.90 + 0.20 * n_shared;
+    let band = u32(clamp((height - terrain.band_span.x) * terrain.band_span.y, 0.0, 127.0));
+    let near_two = terrain.bands[band >> 1u];
+    let near = select(near_two.xy, near_two.zw, (band & 1u) == 1u) & job.layer_mask.xy;
     for (var word_i = 0u; word_i < 2u; word_i = word_i + 1u) {
-        var bits = select(job.layer_mask.x, job.layer_mask.y, word_i == 1u);
+        var bits = select(near.x, near.y, word_i == 1u);
         let base_li = word_i * 32u;
         while (bits != 0u) {
             let bit = countTrailingZeros(bits);
             bits = bits & (bits - 1u);
             let li = base_li + bit;
-            let lay = terrain_layers[li];
+            let lay = terrain.layers[li];
             let hsr = lay.height_slope_range;
             if (slope < hsr.z || slope > hsr.w || height < hsr.x || height > hsr.y) {
                 continue;

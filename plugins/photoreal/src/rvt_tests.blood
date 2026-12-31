@@ -92,3 +92,30 @@ test "W13-3 RVT: RvtStage lifecycle, painter_entries, and 0 leaked GPU leases on
     assert k.dev.leases.live_count() == 0u64
     assert k.dev.leases.retired_count() == 0u64
 }
+
+test "a band of heights holds every layer that can lie in it, and few others" {
+    let layers = rvt_default_terrain_layers()
+    let bytes = rvt_height_bands(layers.view_of())
+    assert bytes.len() == RVT_BANDS_SIZE
+    let begin = std.f32.from_bits(rvt_read_u32_le(bytes.view_of(), 0u64))
+    let per_m = std.f32.from_bits(rvt_read_u32_le(bytes.view_of(), 4u64))
+    let most = 0u32
+    for i in 0u32..4000u32 {
+        let height = -26.0f32 + i.to_f32() * 0.0135f32
+        let band = pe_math.f32_clamp((height - begin) * per_m, 0.0f32, 127.0f32).to_u32().to_u64()
+        let held = 0u32
+        for li in 0u64..layers.len() {
+            let range = layers[li].height_slope_range.to_array()
+            let bit = rvt_read_u32_le(bytes.view_of(), 16u64 + band * 8u64 + li / 32u64 * 4u64) >> (li % 32u64).to_u32() & 1u32
+            assert bit == 1u32 || height < range[0u64] || height > range[1u64]
+            held += bit
+        }
+        most = std.num.max(most, held)
+    }
+    assert most <= 12u32
+
+    // One flat layer leaves nothing to tell apart.
+    let flat = [RvtTerrainLayerGpu.new(pe_math.Vec3.zero(), 0.5f32, 0.0f32, 0.0f32, 3.0f32, 3.0f32, 0.0f32, 1.0f32, 0.1f32, 1.0f32, 1.0f32)]
+    let one = rvt_height_bands(flat)
+    for band in 0u64..RVT_HEIGHT_BANDS.to_u64() { assert rvt_read_u32_le(one.view_of(), 16u64 + band * 8u64) == 1u32 }
+}

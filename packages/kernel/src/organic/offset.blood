@@ -9,22 +9,54 @@ namespace kernel.organic
 /// Of a part's thickness, how much may go.
 priv const DEEPEST: f64 = 0.45
 
+/// A move that was made already.
+priv struct Step {
+    source: Source
+    by: f64
+}
 /// A solid whose surface moved outward by a distance, or inward by one below 0.
+///
+/// Where walls meet, a mesh made from a moved surface can have small faces that are folded over, and the nearest
+/// point on one of those tells the wrong side even far away from it. Which side a place is on is known without
+/// that mesh: the moves before say so, back to the solid that was given.
 priv struct Moved {
     source: Source
     by: f64
+    /// The moves that led to `source`, the first one first.
+    past: Vec<Step> = []
+}
+/// Whether the moves before put a place inside `source`, or none if there were none.
+@deterministic
+priv fn Moved.holds(m: Moved, p: DVec3, mut scratch: Scratch) -> Option<bool> {
+    while scratch.last.len() < m.past.len() { scratch.last.push(Last { triangle: NONE, at: DVec3.ZERO, distance: -kernel.INFINITY }) }
+    let inside: Option<bool> = .None
+    for i in 0..m.past.len() {
+        let (d, t) = m.past[i].source.away(p, scratch.last[i].triangle)
+        scratch.last[i].triangle = t
+        inside = .Some(sided(d, inside) < m.past[i].by)
+    }
+    inside
+}
+/// A distance with the sign of the side that is known.
+@inline @deterministic
+priv fn sided(distance: f64, inside: Option<bool>) -> f64 {
+    match inside { .Some(within) => std.f64.copysign(distance, if within { -1.0f64 } else { 1.0f64 }), .None => distance }
 }
 impl Distance for Moved {
     @deterministic
     fn at(m: Self, p: DVec3, _items: [u32], mut scratch: Scratch) -> Value {
         let .Some(s) = m.source.sample(p, scratch.hint) else { return Value { distance: kernel.INFINITY, normal: DVec3.Y, item: 0, triangle: 0 } }
         scratch.hint = s.triangle
-        Value { distance: s.distance - m.by, normal: s.normal, item: 0, triangle: s.triangle }
+        let distance = sided(s.distance, m.holds(p, mut scratch))
+        // On the wrong side of a fold the way out leads the other way as well.
+        let normal = if (distance < 0.0) == (s.distance < 0.0) { s.normal } else { s.normal * -1.0 }
+        Value { distance: distance - m.by, normal, item: 0, triangle: s.triangle }
     }
     @deterministic
     fn relevant(m: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
         let hint = if items.is_empty() { NONE } else { items[0].hint }
-        let (d, t) = m.source.away(p, hint)
+        let (away, t) = m.source.away(p, hint)
+        let d = sided(away, m.holds(p, mut Scratch.new()))
         if std.f64.abs(d - m.by) > 1.02 * reach + m.source.lift { return .None }
         .Some([Item { source: 0, hint: t }])
     }
@@ -42,8 +74,8 @@ priv fn sound_offset(solid: kernel.Solid, call: str) fails { kernel.Fault } {
 /// The surface that a solid has after it moved by a distance, as it comes from the grid, or none if nothing is
 /// left.
 @deterministic
-priv fn shifted(source: Source, bounds: kernel.Bounds, by: f64, size: f64) -> Option<(Moved, Grid, Web)> fails { kernel.Fault } {
-    let field = Moved { source: source.clone(), by }
+priv fn shifted(source: Source, past: [Step], bounds: kernel.Bounds, by: f64, size: f64) -> Option<(Moved, Grid, Web)> fails { kernel.Fault } {
+    let field = Moved { source: source.clone(), by, past: [s.clone() for s in past] }
     let grid = Grid.new<Moved>(field, bounds, size)
     let (points, triangles) = Contour.new<Moved>(field, grid).mesh(grid)
     if triangles.is_empty() { return .None }
@@ -87,7 +119,7 @@ pub fn inflate(shape: kernel.Shape, by: f64, cell: Option<f64>) -> kernel.Solid 
     let (area, long) = (solid.area(), kernel.max_element(bounds.size()))
     let more = if by > 0.0 { area + 4.0 * by * long + 4.0 * kernel.PI * by * by } else { area }
     let size = cell_for(cell, kernel.max(kernel.min(kernel.min(long / 40.0, std.f64.abs(by) / 2.5), (thick + 2.0 * by) / 4.0), std.f64.sqrt(more / EASY_CELLS)), more, bounds)?
-    let .Some((field, grid, web)) = shifted(source, bounds, by, size)? else {
+    let .Some((field, grid, web)) = shifted(source, [], bounds, by, size)? else {
         fail kernel.Fault.new("inflate_nothing", "Nothing is left after shrinking by ${length_text(-by)}.").with_fix("Shrink it by less.")
     }
     finished(move web, field, grid, source, solid)
@@ -142,11 +174,13 @@ pub fn soften(shape: kernel.Shape, outer: f64, inner: f64, cell: Option<f64>) ->
     // In by one radius, out by both, and back by the other.
     let steps: Vec<f64> = [s for s in [-outer, outer + inner, -inner] if s != 0.0]
     let now = source.clone()
+    let past: Vec<Step> = []
     for i in 0..steps.len() {
-        let .Some((field, grid, web)) = shifted(now, bounds, steps[i], size)? else {
+        let .Some((field, grid, web)) = shifted(now, past, bounds, steps[i], size)? else {
             fail kernel.Fault.new("soften_nothing", "Nothing is left when every corner has a radius of ${length_text(outer)}.").with_fix("Use a smaller one.")
         }
         if i + 1 == steps.len() { return finished(move web, field, grid, source, solid) }
+        past.push(Step { source: now.clone(), by: steps[i] })
         now = Source.of(stepped(field, grid, move web))
     }
     solid.clone()
