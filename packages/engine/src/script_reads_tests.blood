@@ -21,6 +21,11 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     let _ = texts.insert("game.json", READ_GAME.replace("PHYSICS", physics).replace("PLAY", play))
     let _ = texts.insert("scenes/main.scene.json", READ_SCENE.clone())
     let _ = texts.insert("scripts/game.venom", source.clone())
+    state_of_game(texts, ticks)
+}
+
+priv fn state_of_game(texts: pe_codec.SortedMap<str>, ticks: u32) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, Errands } {
     let project = Project.of_files(files_of(texts)) catch { why => return "project: ${why.message}" }
     let svc = EngineService.local("/projects/reads", project)
     let opened = svc.call("session.open", "{}") catch { why => return "session.open: ${why.message}" }
@@ -108,5 +113,59 @@ pub fn step(mut _s: State, mut f: pe.Frame) { f.queries(Asked { a: Kind { r#type
 "###
         let why = read_state("{}", "", source, 2u32)
         assert why.contains("the query a: unknown query type smell. Use one of ray, sweep, overlap, terrain, water,") && why.contains("spots")
+    }
+}
+
+priv const CLIP_GAME: str = r##"{"schema":1,"id":"steps","name":"Steps","scene":"main","seed":1,"tickLimit":300,"rules":"game","environment":{},
+  "terrain":{"form":"flat"},"play":{"state":{},"controls":{"move":false,"actions":[]},"ui":{},"audio":{},"sdk":{"version":1,
+    "events":{"step":{"type":"string"}},"behaviors":{"feet":{"script":"feet","publish":["step"]}}}}}"##
+
+priv const CLIP_SCENE: str = r##"{"schema":1,"scene":"main","entities":[
+  {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+  {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0,0]},"Driver":{"bindings":{"feet":{"module":"feet"}}},
+    "Visual":{"kind":"model","asset":"hero","clip":"walk","looping":false}}}]}"##
+
+priv const CLIP_MOTION: str = r##"{"motion":{"walk":{"seconds":0.5,"markers":[{"name":"left","time":0.1},{"name":"right","time":0.3}],"root":[[0,0,0],[0,0,3]]}}}"##
+
+test "scripts hear the markers of a clip, its time and how far it goes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let texts = pe_codec.SortedMap.new<str>()
+        let _ = texts.insert("game.json", CLIP_GAME.clone())
+        let _ = texts.insert("scenes/main.scene.json", CLIP_SCENE.clone())
+        let _ = texts.insert("assets/hero.asset.json", some_asset("model", CLIP_MOTION))
+        let _ = texts.insert("scripts/feet.venom", r###"@derive(std.Json)
+pub struct State { pub steps: u32 = 0u32 }
+
+pub fn on_marker(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame, n: pe.Note) {
+    me.state.steps += 1u32
+    if f.data<str>(n.data) is .Some(name) { f.send_world("step", "${name} ${me.state.steps}") }
+}
+"###)
+        let _ = texts.insert("scripts/game.venom", r###"@derive(std.Json)
+pub struct State { pub heard: Vec<str> = [], pub way: f32 = 0.0f32, pub end: u32 = 0u32, pub length: f32 = 0.0f32 }
+
+@derive(std.Json)
+struct Clip { clip: str, clipTime: f32, clipDuration: f32, clipEnded: bool, rootDelta: [f32; 3], markers: Vec<str> = [] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    for m in f.messages() { s.heard.push("${f.tick} step ${f.data<str>(m.data) ?? ""}") }
+    let .Some(c) = f.read<str, Clip>("hero", "Animation") else { return }
+    for m in c.markers { s.heard.push("${f.tick} ${m}") }
+    s.way += c.rootDelta[2]
+    s.length = c.clipDuration
+    if c.clipEnded && s.end == 0u32 { s.end = f.tick }
+}
+"###)
+        assert state_of_game(texts, 40u32) == "{\"heard\":[\"7 left\",\"8 step left 1\",\"19 right\",\"20 step right 2\"],\"way\":3.0,\"end\":31,\"length\":0.5}"
+        // A script that takes and gives JSON has the same in its actors
+        let _ = texts.insert("scripts/game.venom", r###"pub fn step(state: str, input: str) -> Result<str, str> {
+    let all = std.json.Value.parse(input) catch { _ => return .Err("no input") }
+    let .Some(actors) = all.get_view("actors") else { return .Err("no actors") }
+    let hero = if actors.get_view("hero") is .Some(h) { std.json.encode(h) } else { "null" }
+    .Ok("{\"state\":{\"hero\":${hero}}}")
+}
+"###)
+        let hero = state_of_game(texts, 7u32)
+        assert hero.contains("\"clip\":\"walk\"") && hero.contains("\"clipDuration\":0.5,\"clipEnded\":false,\"rootDelta\":[0.0,0.0,0.1") && hero.contains("\"markers\":[\"left\"]")
     }
 }
