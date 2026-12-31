@@ -75,13 +75,41 @@ def digest(path):
     return state.hexdigest()
 
 
-def tools_beside_checkout():
-    """PsychoEngine-tools lies beside the main checkout, also when this is another worktree of it."""
+def main_checkout():
+    """The checkout that this worktree belongs to, or this one."""
     try:
         git = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        return ROOT.parent / "PsychoEngine-tools"
-    return Path(git).parent.parent / "PsychoEngine-tools"
+        return ROOT
+    return Path(git).parent
+
+
+def tools_beside_checkout():
+    """PsychoEngine-tools lies beside the main checkout, also when this is another worktree of it."""
+    return main_checkout().parent / "PsychoEngine-tools"
+
+
+def download(entry, kept, name, timeout=60):
+    """Fetch a pinned archive into the folder `kept`. build.sh, native.sh and wasm.sh may start side by side in a
+    fresh checkout, so each writes to a file of its own, and the first complete one stays."""
+    kept.mkdir(parents=True, exist_ok=True)
+    print("downloading " + entry["url"], file=sys.stderr)
+    handle, part = tempfile.mkstemp(prefix=name + ".", suffix=".part", dir=kept)
+    part = Path(part)
+    try:
+        with os.fdopen(handle, "wb") as file, urllib.request.urlopen(entry["url"], timeout=timeout) as answer:
+            shutil.copyfileobj(answer, file)
+        if digest(part) != entry["sha256"]:
+            raise ValueError(f"{name} from the net has another SHA-256 than the fixed version")
+        try:
+            part.replace(kept / name)
+        except OSError:
+            # Windows replaces no file that another build reads. Then that one is the archive.
+            if not (kept / name).is_file() or digest(kept / name) != entry["sha256"]:
+                raise
+    finally:
+        part.unlink(missing_ok=True)
+    return kept / name
 
 
 def archive(entry, given, offline):
@@ -89,7 +117,8 @@ def archive(entry, given, offline):
     name = entry.get("filename") or url_name
     names = (name,) if name == url_name else (name, url_name)
     kept = ROOT / "ffi/.archives"
-    for folder in ([given] if given else []) + [tools_beside_checkout(), kept]:
+    # Another worktree of this checkout need not load again what the main one has
+    for folder in ([given] if given else []) + [tools_beside_checkout(), kept, main_checkout() / "ffi/.archives"]:
         if not folder.is_dir():
             continue
         for candidate in names:
@@ -99,16 +128,7 @@ def archive(entry, given, offline):
                 print(f"{path} has another SHA-256 than the fixed version, so it is not used", file=sys.stderr)
     if offline:
         raise ValueError(f"{name} is not on this computer, and --offline does not download it")
-    kept.mkdir(parents=True, exist_ok=True)
-    print("downloading " + entry["url"], file=sys.stderr)
-    part = kept / (name + ".part")
-    with urllib.request.urlopen(entry["url"], timeout=60) as answer, open(part, "wb") as file:
-        shutil.copyfileobj(answer, file)
-    if digest(part) != entry["sha256"]:
-        part.unlink()
-        raise ValueError(f"{name} from the net has another SHA-256 than the fixed version")
-    part.replace(kept / name)
-    return kept / name
+    return download(entry, kept, name)
 
 
 def current(target, wanted, receipt=RECEIPT):

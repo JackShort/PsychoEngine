@@ -1,4 +1,5 @@
 """scripts/native_libraries.py on made-up archives: what it takes, what it refuses and what it repairs."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import io
@@ -6,6 +7,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import unittest.mock
 import zipfile
@@ -40,6 +42,7 @@ class Libraries(unittest.TestCase):
             ROOT=self.root,
             ARCHIVES={"here": [self.entry]},
             tools_beside_checkout=lambda: Path(temp.name) / "none",
+            main_checkout=lambda: Path(temp.name) / "none",
             meshoptimizer=built,
             codecs_vendor=built,
         ).items():
@@ -105,6 +108,28 @@ class Libraries(unittest.TestCase):
         with unittest.mock.patch.object(libs.urllib.request, "urlopen", side_effect=AssertionError("it is here already")):
             (self.vendor / "lib/f.lib").unlink()
             self.assertEqual(self.run_tool()[0], 0)
+
+    def test_two_builds_can_load_the_same_archive_side_by_side(self):
+        kept = self.root / "ffi/.archives"
+        both = threading.Barrier(2)
+
+        def answer(*_, **__):
+            both.wait(10)
+            return io.BytesIO(self.raw)
+
+        with unittest.mock.patch.object(libs.urllib.request, "urlopen", answer), ThreadPoolExecutor(2) as pool, \
+                contextlib.redirect_stderr(io.StringIO()):
+            paths = list(pool.map(lambda _: libs.download(self.entry, kept, "thing.zip"), range(2)))
+        self.assertEqual([p.read_bytes() for p in paths], [self.raw] * 2)
+        self.assertEqual([p.name for p in kept.iterdir()], ["thing.zip"])
+
+    def test_a_worktree_takes_what_the_main_checkout_has(self):
+        (self.given / "deeper/thing.zip").unlink()
+        main = self.root.parent / "main"
+        (main / "ffi/.archives").mkdir(parents=True)
+        (main / "ffi/.archives/thing.zip").write_bytes(self.raw)
+        with unittest.mock.patch.object(libs, "main_checkout", lambda: main):
+            self.assertEqual(self.run_tool("--offline")[0], 0)
 
     def test_every_archive_is_fixed(self):
         space = self.real_module()

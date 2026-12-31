@@ -336,6 +336,7 @@ run_changed() {
       run_venom_lint_ro test --format=json "$@" > "$changed_dir/lint.json" || lint_rc=$?
       if [ "$lint_rc" -gt 1 ]; then
         echo "error: venom lint failed with exit code $lint_rc" >&2
+        head -c 2000 "$changed_dir/lint.json" >&2
         exit "$lint_rc"
       fi
       strict_lint "$changed_dir/lint.json" show
@@ -434,6 +435,7 @@ run_fast() {
   run_venom_lint_ro test --format=json packages/ plugins/ ffi/ targets/ > "$lint_json" || lint_rc=$?
   if [ "$lint_rc" -gt 1 ]; then
     echo "error: venom lint failed with exit code $lint_rc" >&2
+    head -c 2000 "$lint_json" >&2
     exit "$lint_rc"
   fi
   strict_lint "$lint_json"
