@@ -50,7 +50,7 @@ fn reference_cosine(n:vec3f)->vec3f{
     let r=sqrt(u);
     return reference_basis(n)*vec3f(r*cos(t),r*sin(t),sqrt(max(0.,1.-u)));
 }
-struct ReferenceHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool}
+struct ReferenceHit{t:f32,n:vec3f,material:BoxMaterial,inside:bool}
 
 
 
@@ -59,10 +59,10 @@ struct ReferenceHit{t:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool}
 
 
 fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
-    var h=ReferenceHit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false);
+    var h=ReferenceHit(range,vec3f(0.,1.,0.),BoxMaterial(vec3f(0.),0.,vec3f(0.)),false);
     let traced=f.mesh.y>0u;
     let soil=ground_hit(o,d,range);
-    if soil.t<range{h.t=soil.t;h.n=soil.n;h.albedo=soil.albedo;}
+    if soil.t<range{h.t=soil.t;h.n=soil.n;h.material.matte=soil.albedo;}
     let inv=1./select(vec3f(.00001),d,abs(d)>vec3f(.00001));
     var i=0u;
     for(var step=0u;step<f.counts.y;step++){
@@ -87,8 +87,7 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
            }
            if near<=0.{continue;}
            h.t=max(.001,near);h.n=normal;
-           h.albedo=box_albedo(node);
-           h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
+           h.material=box_material(node);
         }
     }
     if traced{
@@ -97,7 +96,7 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
             let m=mesh_trace(o,d,start,h.t,REFERENCE_VISITS,false);
             if m.t>=h.t{break;}
             if !m.front&&m.t<skin{start=m.t+.003;continue;}
-            h=ReferenceHit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front);
+            h=ReferenceHit(max(.001,m.t),m.n,BoxMaterial(m.albedo,0.,m.albedo*m.emission+m.emissive_rgb),!m.front);
             break;
         }
     }
@@ -204,12 +203,12 @@ fn reference_path(start:vec3f,direction:vec3f,first_skin:f32)->vec3f{
         let h=reference_hit(o,d,REFERENCE_REACH,skin);
         if h.t>=REFERENCE_REACH{total+=weight*sky_light(d);break;}
         if h.inside{break;}
-        let albedo=clamp(h.albedo,vec3f(0.),vec3f(1.));
-        total+=weight*albedo*h.emission;
+        let albedo=clamp(h.material.matte,vec3f(0.),vec3f(1.));
+        total+=weight*h.material.glow;
         let n=select(h.n,-h.n,dot(h.n,d)>0.);
         let p=o+d*h.t+n*.003;
         total+=weight*albedo*(reference_sun(p,n)+reference_lamp(p,n).e)*(1./PI);
-        weight*=albedo;
+        weight*=albedo*(1.+h.material.extra_bounce);
         if bounce>=1u{
             let survive=min(.95,max(weight.x,max(weight.y,weight.z)));
             if reference_random()>=survive{break;}

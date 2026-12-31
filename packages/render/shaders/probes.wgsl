@@ -262,15 +262,27 @@ var<workgroup> prc_wg_key:array<u32,64>;
 }
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool,leafy:bool,emissive_rgb:vec3f}
+struct Hit{d:f32,n:vec3f,albedo:vec3f,extra_bounce:f32,inside:bool,mesh:bool,leafy:bool,emissive_rgb:vec3f}
 // The box around a part of a rigged model has a negative red. Its whole number
 // stands for the model (BoxProxy::envelope). That around leaves has a negative green.
 fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
 // Read the sign bit so black carries the marker too (negative zero).
 fn box_probe_mover(node:OESceneNode)->bool{return (bitcast<u32>(node.reflectance.z)&0x80000000u)!=0u;}
-fn box_albedo(node:OESceneNode)->vec3f{
+struct BoxMaterial{matte:vec3f,extra_bounce:f32,glow:vec3f}
+fn box_material(node:OESceneNode)->BoxMaterial{
     let c=vec3f(node.reflectance.x,abs(node.reflectance.yz));
-    return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
+    let color=select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
+    let power=max(node.reflectance.w,-1.-node.reflectance.w);
+    if c.z<2.{return BoxMaterial(color,0.,color*power);}
+    // glow_leaf_lane keeps the diffuse reflector independent of its
+    // emitted hue. Never multiply a bulb's normalized glow by its lamp.
+    let g=bitcast<u32>(c.y);
+    let b=bitcast<u32>(c.z);
+    let r=((g>>20u)&31u)|(((b>>20u)&31u)<<5u);
+    let gain=((g>>25u)&15u)|(((b>>25u)&15u)<<4u);
+    let matte=vec3f(vec3u(r,(g>>10u)&1023u,(b>>10u)&1023u))*(1./1023.);
+    let glow=vec3f(color.x,vec2f(vec2u(g,b)&vec2u(1023u))*(1./1023.));
+    return BoxMaterial(matte,f32(gain)*(1./255.),glow*power);
 }
 // Whether a box stands for the ground, or a branch of the tree has such a box:
 // see `flatten` in boxes.rs.
@@ -344,9 +356,11 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
            }
            // Below the ground there is no light, though its boxes are open there.
            h.inside=box_ground(node)&&h.n.y<-.05;
-           h.albedo=box_albedo(node);
+           let surface=box_material(node);
+           h.albedo=surface.matte;
+           h.extra_bounce=surface.extra_bounce;
+           h.emissive_rgb=surface.glow;
            h.leafy=node.reflectance.y<0.;
-           h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
         }
     }
@@ -354,7 +368,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
         // Ground may be a mesh too, so traced surfaces count as far as the ground.
         let end=select(h.d,far,h.d>=range);
         let m=probe_mesh(o,d,.009,end,mover_near);
-        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true,false,m.emissive_rgb);far=h.d;}
+        if m.t<end{h=Hit(max(.001,m.t),m.n,m.albedo,0.,!m.front,true,false,m.albedo*m.emission+m.emissive_rgb);far=h.d;}
     }
     // No object lies in range: the ground beyond, or nothing.
     h.d=max(h.d,far);
@@ -586,9 +600,9 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
         if h.mesh{ddgi_field=indirect(p+h.n*.05,h.n);}else{ddgi_field=bounce(p,h.n);}
         // The sky and the ground shine on both sides, too.
         if h.leafy{ddgi_field=(ddgi_field*.64+bounce(p,-h.n)*.36)*vec3f(1.52,1.56,1.43);}
-        incident+=min(vec3f(3.1),ddgi_field);
+        incident+=min(vec3f(3.1),ddgi_field)*(1.+h.extra_bounce);
     }
-    let fresh=min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission+h.emissive_rgb);
+    let fresh=min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.emissive_rgb);
     if !h.leafy{
         let cached=prc_query(p,h.n,f.eye.xyz);
         prc_accumulate(p,h.n,f.eye.xyz,fresh);

@@ -85,6 +85,45 @@ pub fn Painter.wear_materials(mut t: Painter, mut k: Keeper, move table: GameMat
     t.wear_scene_materials(mut k, move table, l, ground, setup, [])?
 }
 
+/// A local mask stays asleep until the first actor edit. Its slot can
+/// inherit the model's skin, hair or relief, even when both the master and
+/// instance have no shading override. Include those forward programs in the
+/// opening batch. The retained pieces are already resolved at every level.
+priv fn SceneModels.plan_sleeping_masks(m: view SceneModels, mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary) {
+    if m.living.is_empty() || plans.is_empty() { return }
+    let has_masks = false
+    for i in 0u64..l.masters.len() {
+        if l.masters.val_at_view(i) is .Some(master) && master.mask_on_override { has_masks = true; break }
+    }
+    if !has_masks { return }
+    for i in 0u64..m.living[0u64].shown.len() {
+        let shown: view ShownActor = m.living[0u64].shown[i]
+        let actor: view SceneActor = m.lists.groups[i / ACTORS_PER_GROUP].actors[i % ACTORS_PER_GROUP]
+        for j in 0u64..shown.parts.len() {
+            let part: view ActorPart = actor.parts[j]
+            if part.shadow_only { continue }
+            let source: view ShownPart = shown.parts[j]
+            let count = source.from.len()
+            for slot in 0u64..count {
+                let .Some(known) = source.from[slot].known else { continue }
+                let master = known.material.master
+                if !known.material.mask_on_override || master == 0u32 || master.to_u64() > plans.len() { continue }
+                let k = master.to_u64() - 1u64
+                let at = slot
+                while at < part.paints.len() {
+                    let paint: view PiecePaint = part.paints[at]
+                    if paint.wake_forward && !paint.blend && paint.transmission <= 0.0f32 {
+                        let program = SurfaceProgram.all()[paint.program.to_u64()]
+                        let range = MaterialRange { master, program, masked: true, deferred: false }
+                        plans[k].need |= range.lit_pass().need()
+                    }
+                    at += count
+                }
+            }
+        }
+    }
+}
+
 /// Include the passes of animated actors in the opening batch. Editors
 /// without authored actors can still provide a stand-alone material table.
 pub fn Painter.wear_scene_materials(mut t: Painter, mut k: Keeper, move table: GameMaterialTable, l: world.MaterialLibrary, ground: str, setup: MaterialSetup, entities: [world.Entity]) fails {
@@ -96,6 +135,7 @@ pub fn Painter.wear_scene_materials(mut t: Painter, mut k: Keeper, move table: G
     }
     let plans = plan_materials(l, ground, [], [])?
     plan_actor_fades(mut plans, l, entities)
+    if !entities.is_empty() && !t.scene.is_empty() { t.scene[0u64].plan_sleeping_masks(mut plans, l) }
     t.wear_planned(mut k, move table, move plans, setup.notes)?
 }
 

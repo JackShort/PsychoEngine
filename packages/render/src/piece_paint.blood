@@ -386,6 +386,8 @@ pub struct PieceBounce {
     /// What it gives off, and the colour of that or of what it reflects
     pub power: f32
     pub albedo: [f32; 3]
+    /// Colour lanes of a probe leaf, including the separate matte response of a luminous piece.
+    pub probe_color: [f32; 3]
     pub sheer: bool
     pub leafy: bool
 }
@@ -393,6 +395,37 @@ pub struct PieceBounce {
 /// Leave the ordinary vertex/texture pair intact for opacity and shadow tests.
 fn proxy_diffuse(color: pe_math.Vec3, paint: pe_math.Vec3, mean: pe_math.Vec3, proxy: Option<pe_math.Vec3>) -> pe_math.Vec3 {
     match proxy { .Some(rgb) => color.mul(rgb), .None => color.mul(paint).mul(mean) }
+}
+
+// Keep the red lane and the sign bits for rig, leaf and mover tags. Green
+// and blue magnitudes in [2, 2^64) carry 29 bits each, always finite.
+// See box_material in probes.wgsl. Ordinary leaves retain their exact RGB.
+priv fn glow_leaf_lane(glow: f32, matte: f32, red: u32, extra: u32) -> f32 {
+    let e = (a_share(glow) * 1023.0f32 + 0.5f32).to_u32()
+    let m = (a_share(matte) * 1023.0f32 + 0.5f32).to_u32()
+    std.f32.from_bits(0x4000_0000u32 | e | (m << 10u32) | ((red & 31u32) << 20u32) | ((extra & 15u32) << 25u32))
+}
+
+fn glowing_leaf(glow: pe_math.Vec3, diffuse: pe_math.Vec3, p: view PiecePaint, stopped: f32) -> pe_math.Vec3 {
+    let matte = diffuse
+    let extra = 0u32
+    if p.screen {
+        matte = pe_math.Vec3.zero()
+    } else if p.transmission > 0.0f32 && stopped > 0.0f32 {
+        // main.wgsl scatters a different fraction of direct and indirect
+        // light in the pane. Integrate pane_haze against 2 cos(theta) dcos
+        // including its .2 floor. The ray already stops with probability
+        // 'stopped', so condition on that hit only once.
+        let w = a_share(p.weight)
+        let rr = p.lobe * p.lobe
+        let a = rr * rr / 0.28f32
+        let haze = 0.22f32 * a * (0.04f32 / (a + 0.04f32) + std.f32.ln((a + 1.0f32) / (a + 0.04f32)))
+        let scatter = (1.0f32 - 0.86f32 * w) * (1.0f32 - w) + w * haze
+        matte = matte.scale(scatter / stopped)
+        if scatter > 0.0f32 { extra = (a_share(0.10f32 * w * (1.0f32 - w) / scatter) * 255.0f32 + 0.5f32).to_u32() }
+    }
+    let red = (a_share(matte.x) * 1023.0f32 + 0.5f32).to_u32()
+    pe_math.vec3(glow.x, glow_leaf_lane(glow.y, matte.y, red, extra), glow_leaf_lane(glow.z, matte.z, red >> 5u32, extra >> 4u32))
 }
 
 pub fn PieceGives.under(g: PieceGives, paint: PiecePaint, state: ActorState) -> PieceBounce {
@@ -406,8 +439,12 @@ pub fn PieceGives.under(g: PieceGives, paint: PiecePaint, state: ActorState) -> 
     }
     let power = emitted.max_element()
     let metallic = match paint.worn(state.wear).metallic { .Some(m) => a_share(m), .None => paint.metallic }
-    let albedo = if power > 0.02f32 { emitted.div(pe_math.Vec3.splat(power)) } else { diffuse.scale(1.0f32 - metallic * 0.25f32) }
-    PieceBounce { coverage: g.covers * paint.blocked(color), power, albedo: albedo.to_array(), sheer: g.sheer && power <= 0.02f32, leafy: g.leafy }
+    let matte = diffuse.scale(1.0f32 - metallic * 0.25f32)
+    let stopped = paint.blocked(color)
+    let albedo = if power > 0.02f32 { emitted.div(pe_math.Vec3.splat(power)) } else { matte }
+    let rgb = albedo.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one())
+    let leaf = if power > 0.02f32 { glowing_leaf(rgb, matte, paint, stopped) } else { rgb }
+    PieceBounce { coverage: g.covers * stopped, power, albedo: albedo.to_array(), probe_color: leaf.to_array(), sheer: g.sheer && power <= 0.02f32, leafy: g.leafy }
 }
 
 /// All that a paint is made from.
@@ -551,7 +588,12 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
     let lightmapped = match emissive { .Some(m) => m.to_u64() < tables.lightmapped.len() && tables.lightmapped[m.to_u64()], .None => false }
     // A material with a program has a shader of its own, which can hold a coat.
     let shaded = SurfaceProgram.of_coated(shading.family.index().to_u32(), !(relief is .None), row.custom[0u64] == 0u32 && shading.coated())
-    let deferred = row.custom[0u64] != 0u32 && shaded == .Plain && !needs_solid_pass(shading) && !lightmapped && screen is .None && second is .None
+    // A sleeping local mask has no custom draw yet. Classify the program it
+    // will wake with the same resolved shading and maps as a live program.
+    // .Coat uses .Plain inside a master, which evaluates the coat itself.
+    let programmed = row.custom[0u64] != 0u32
+    let thin = (programmed || sleeping) && (shaded == .Plain || shaded == .Coat)
+        && !needs_solid_pass(shading) && !lightmapped && screen is .None && second is .None
         && !(shading.family == .Glass && shading.weight > 0.0f32)
     let moved = part.shading ?? (if imported { rest.shading ?? world.Shading {} } else { world.Shading {} })
     let (scale, offset) = (over.uv_scale ?? [1.0f32; 2], over.uv_offset ?? [0.0f32; 2])
@@ -569,7 +611,8 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
         bulges: says(PROGRAM_MOVES), custom_masked: says(PROGRAM_CUTS), masked_blend: masked, solid_fade: says(PROGRAM_SOLID_FADE)
         displaces: pe_math.f32_max(moved.displacement_scale ?? 0.0f32, 0.0f32)
         swells: match ask.material { .Some(m) => if m.has_vertex { pe_math.f32_max(m.max_displacement, 0.0f32) } else { 0.0f32 }, .None => 0.0f32 }
-        family: shading.family.index().to_u32(), weight: shading.weight, lobe: shading.roughness, bits, wind, program: shaded.index().to_u32(), deferred
+        family: shading.family.index().to_u32(), weight: shading.weight, lobe: shading.roughness, bits, wind, program: shaded.index().to_u32()
+        deferred: programmed && thin, wake_forward: sleeping && !thin
         slab: slabs.row(shading), transmission: shading.transmission(), seen: ask.vertex_mean, mean: pe_math.Vec3.from_array(average)
         shadowless: shading.casts_shadow == .Some(false)
     }
