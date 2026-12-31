@@ -22,9 +22,9 @@ No visual editor, no cloud service, no arbitrary host code: agents get compile-t
 
 Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
-## Venom source checkpoint
+## Run from a source checkout
 
-Use the `venom` branch for games written against `pe.Frame`. The Rust engine continues on `main`. The port is in progress. For reproducible source builds, use the compiler named in [scripts/venom.pin](scripts/venom.pin) and the instructions below.
+`main` holds the Venom engine, and all new work lands there. The Rust engine is archived on the `rust` branch, which takes bug fixes only. For reproducible source builds, use the compiler named in [scripts/venom.pin](scripts/venom.pin) and the instructions below.
 
 ```sh
 ./scripts/get-venom.sh       # Once per toolchain version
@@ -196,7 +196,7 @@ The OS user account is the local service boundary. Narrow access with `--root DI
 
 ### Plugins and asset provenance
 
-All **22 first-party Tier 1 plugins** live under `plugins/*` as pure-Venom packages (`caps: []`, zero `std.Unsafe`, zero FFI; preserved `.wgsl` shaders remain intact under `plugins/*/`): VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, navigation, NPCs, portable UI, networking, cinema, procedural content (`pe-pcg`), 3D mesh terrain (`pe-terrain`), importers, procedural modeler (`pe-modeler`), fluid studio (`pe-fluid-studio`), and light baker (`pe-light-baker`). A project that doesn't use a plugin doesn't pay for it, and `pe build --custom --plugins=...` emits pruned Venom targets linking only the plugins a game uses. Pure-Venom Tier 2 kits live in `packages/pe-kits/` (with manifests/assets in `kits/`). See the [plugin guide](PLUGINS.md).
+The **first-party Tier 1 plugins** live under `plugins/*` as pure-Venom packages (`caps: []`, zero `std.Unsafe`, zero FFI; preserved `.wgsl` shaders remain intact under `plugins/*/`): VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, navigation, NPCs, portable UI, networking, cinema, procedural content (`pe-pcg`), 3D mesh terrain (`pe-terrain`), importers, procedural modeler (`pe-modeler`), fluid studio (`pe-fluid-studio`), and light baker (`pe-light-baker`), among others. `pe doctor` counts the ones in your build. A project that doesn't use a plugin doesn't pay for it, and `pe build --custom --plugins=...` emits pruned Venom targets linking only the plugins a game uses. Pure-Venom Tier 2 kits live in `packages/pe-kits/` (with manifests/assets in `kits/`). See the [plugin guide](PLUGINS.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
@@ -234,16 +234,16 @@ Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-
 ./pe --version
 ```
 
-You can also invoke the Venom v4 compiler directly inside `blood/`:
+You can also run the pinned Venom compiler directly from the root of the checkout:
 
 ```sh
-venom load --stage-only .
-venom check --all-errors packages/ plugins/ ffi/ targets/
-venom lint packages/ plugins/ ffi/ targets/
-venom test --release --timeout=300 packages/ plugins/ ffi/ targets/
+./scripts/with-env venom load --stage-only .
+./scripts/with-env venom check --all-errors packages/ plugins/ ffi/ targets/
+./scripts/with-env venom lint packages/ plugins/ ffi/ targets/
+./scripts/with-env venom test --release --timeout=300 packages/ plugins/ ffi/ targets/
 ```
 
-On Windows (`windows-x64`), install the Visual Studio C++ build tools, Venom v4, and Python 3, and run the build scripts in Git Bash. In PowerShell, invoke the compiled `pe` executable in place of `./pe`.
+On Windows (`windows-x64`), install the Visual Studio C++ build tools and Python 3, install Venom with `scripts/get-venom.sh`, and run the build scripts in Git Bash. In PowerShell, invoke the compiled `pe` executable in place of `./pe`.
 
 `./pe` wraps `scripts/with-env` to adapt paths to the checkout and existing toolchain caches without global installs. Point `NODE_LIB` at an existing `node_modules` containing Playwright (or install `package.json` devDependencies) and set `CHROMIUM` if overriding the browser binary. Hardware WebGPU requires a compatible browser, OS, and GPU adapter; CPU checks alone cannot verify image output or frame times. See [local distribution](docs/distribution.md) and [cross-builds](docs/cross-build.md) for release packaging.
 

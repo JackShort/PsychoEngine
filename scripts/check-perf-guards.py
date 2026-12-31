@@ -144,6 +144,61 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "plugins/vehicles": 2,
 }
 
+# Lint rules that find an error that nobody hears of: a catch-all arm that drops it, a `catch` that answers
+# with an empty value, and `let _ = try ...`.
+SWALLOWED_ERROR_RULES: tuple[str, ...] = ("silent_catch", "empty_catch_swallow", "silent_try_discard")
+
+# How many swallowed errors each package had when the cap was set. Many are meant: a missing file that
+# counts as an empty one. The number may only go down. Files of tests (`*_tests.blood`) are not counted,
+# and a package that is not listed may have none.
+SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
+    "packages/art": 2,
+    "packages/art-cook": 1,
+    "packages/engine": 233,
+    "packages/interface": 16,
+    "packages/kernel": 3,
+    "packages/pe-codec": 8,
+    "packages/pe-gpu-abi": 2,
+    "packages/pe-menu": 6,
+    "packages/pe-play": 4,
+    "packages/pe-project": 9,
+    "packages/pe-script": 43,
+    "packages/pe-stage": 8,
+    "packages/pe-verify": 7,
+    "packages/recipe": 1,
+    "packages/render": 39,
+    "packages/sound": 6,
+    "packages/world": 94,
+    "plugins/atmosphere": 3,
+    "plugins/audio": 3,
+    "plugins/cinema": 129,
+    "plugins/cloth": 14,
+    "plugins/crowds": 5,
+    "plugins/destruction": 12,
+    "plugins/fluid-studio": 11,
+    "plugins/fluids": 4,
+    "plugins/importers": 23,
+    "plugins/modeler": 11,
+    "plugins/navigation": 1,
+    "plugins/network": 66,
+    "plugins/npc": 30,
+    "plugins/ocean": 3,
+    "plugins/path-tracer": 23,
+    "plugins/pcg": 2,
+    "plugins/ray-tracing": 4,
+    "plugins/sdf": 2,
+    "plugins/terrain": 3,
+    "plugins/ui": 6,
+    "plugins/vegetation": 2,
+    "plugins/vfx": 1,
+    "targets/author-worker": 64,
+    "targets/kernel-yard": 1,
+    "targets/pe": 413,
+    "targets/player-desktop": 158,
+    "targets/player-recorder": 2,
+    "targets/player-web": 56,
+}
+
 # Pre-W6-1/W6-2 known plugin duplicate violations (only exempted when caller
 # explicitly passes `--allow-known-plugin-dups`; NEVER exempted by default).
 KNOWN_PLUGIN_DUPS = frozenset({
@@ -200,7 +255,7 @@ SHIPPING_PLUGIN_SETS: tuple[dict[str, str], ...] = (
     },
 )
 
-# Guard 5 protected lint rules that must never be suppressed in blood-lint.json.
+# Guard 5 protected lint rules that must never be suppressed in blood-lint.json. Guard 1 cannot count what is not reported.
 PROTECTED_LINT_RULES: tuple[str, ...] = (
     "remove_front_in_loop",
     "large_copy_struct",
@@ -209,6 +264,7 @@ PROTECTED_LINT_RULES: tuple[str, ...] = (
     "clone_then_clear",
     "eager_front_compact",
     "temp_view_clone",
+    *SWALLOWED_ERROR_RULES,
 )
 
 # Guard 6 hot-package static `.view()[...].` scanner (active on both venom-v13 and venom-v14).
@@ -734,6 +790,52 @@ def _in_dir_prefixes(rel_path: str, prefixes: tuple[str, ...]) -> bool:
     return any(fp == pref.rstrip("/") or fp.startswith(pref.rstrip("/") + "/") for pref in prefixes)
 
 
+def _swallowed_errors(findings: list[dict[str, Any]]) -> list[tuple[str, int, dict[str, Any]]]:
+    """The swallowed errors in shipping code, as (file, line, finding)."""
+    out = []
+    for f in findings:
+        span = f.get("span") or {}
+        fp = str(span.get("file", "")).replace("\\", "/")
+        if f.get("rule") in SWALLOWED_ERROR_RULES and not fp.endswith("_tests.blood"):
+            out.append((fp, int(span.get("line", 0)), f))
+    return out
+
+
+def _added_lines(root: Path) -> dict[str, set[int] | None]:
+    """The lines of each `.blood` file that `origin/main` does not have. None stands for a whole new file."""
+    def git(*args: str) -> str:
+        ran = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+        return ran.stdout if ran.returncode == 0 else ""
+
+    base = git("merge-base", "HEAD", "origin/main").strip() or "HEAD"
+    added: dict[str, set[int] | None] = {}
+    current = ""
+    for line in git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-prefix", base, "--", "*.blood").splitlines():
+        if line.startswith("+++ "):
+            current = line[4:].strip()
+        elif m := re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line):
+            start, count = int(m.group(1)), int(m.group(2) or 1)
+            lines = added.setdefault(current, set())
+            if lines is not None:
+                lines.update(range(start, start + count))
+    for fp in git("ls-files", "--others", "--exclude-standard", "--", "*.blood").splitlines():
+        added[fp] = None
+    return added
+
+
+def _on_added_lines(
+    rows: list[tuple[str, int, dict[str, Any]]], added: dict[str, set[int] | None]
+) -> list[tuple[str, int, dict[str, Any]]]:
+    return [r for r in rows if r[0] in added and (added[r[0]] is None or r[1] in (added[r[0]] or ()))]
+
+
+def show_new_swallowed_errors(root: Path, lint_json_path: str) -> None:
+    """Name the swallowed errors on added lines. Only a lint of the whole workspace can hold them to the cap."""
+    data = json.loads(Path(lint_json_path).read_text(encoding="utf-8"))
+    for fp, line, f in _on_added_lines(_swallowed_errors(data.get("findings") or []), _added_lines(root)):
+        print(f"{fp}:{line}: note [{f.get('rule')}]: {f.get('message', '')} (counts toward the cap of {_pkg_of(fp)})")
+
+
 def guard_venom_lint(
     root: Path,
     venom_bin: str | None = None,
@@ -843,6 +945,7 @@ def guard_venom_lint(
     target_warnings = [
         f for f in findings
         if f.get("severity") == "warning"
+        and f.get("rule") not in SWALLOWED_ERROR_RULES  # 1f counts these
         and _in_dir_prefixes((f.get("span") or {}).get("file", ""), clean_dirs)
     ]
     for w in target_warnings:
@@ -1032,6 +1135,31 @@ def guard_venom_lint(
             "message": f.get("message", "temporary .view() projection materializes a deep clone"),
         })
 
+    # 1f. Swallowed errors: no package may get more than it had
+    swallowed = _swallowed_errors(findings)
+    swallowed_by_pkg = Counter(_pkg_of(fp) for fp, _, _ in swallowed)
+    over = {p: n for p, n in sorted(swallowed_by_pkg.items()) if n > SWALLOWED_ERRORS_BY_PKG.get(p, 0)}
+    on_added = _on_added_lines(swallowed, _added_lines(root)) if over else []
+    for pkg, count in over.items():
+        cap = SWALLOWED_ERRORS_BY_PKG.get(pkg, 0)
+        new = [f"{fp}:{line} [{f.get('rule')}]" for fp, line, f in on_added if _pkg_of(fp) == pkg]
+        where = f"on added lines: {', '.join(new[:20])}" if new else "none is on a line that origin/main lacks"
+        violations.append({
+            "rule": "swallowed_error",
+            "file": pkg,
+            "line": 0,
+            "message": (
+                f"package `{pkg}` drops more errors without a word than before: {count} > cap {cap} ({where}). "
+                f"Pass the error on with `?`, report it, or name the failures that are expected in the `catch`"
+            ),
+        })
+    under = {p: n for p, n in SWALLOWED_ERRORS_BY_PKG.items() if swallowed_by_pkg[p] < n}
+    if swallowed and under and not violations:
+        notes.append(
+            f"swallowed errors went down in {', '.join(f'{p} ({swallowed_by_pkg[p]} < {n})' for p, n in sorted(under.items()))}: "
+            f"lower SWALLOWED_ERRORS_BY_PKG in scripts/check-perf-guards.py"
+        )
+
     return {
         "guard": "1_venom_lint_ratchets",
         "ok": len(violations) == 0,
@@ -1051,6 +1179,8 @@ def guard_venom_lint(
             "targets_temp_view_clone": len(tvc_targets),
             "workspace_temp_view_clone": len(tvc_findings),
             "unparsed_large_copy": unparsed_lcs,
+            "workspace_swallowed_errors": len(swallowed),
+            "workspace_swallowed_errors_cap": sum(SWALLOWED_ERRORS_BY_PKG.values()),
         },
     }
 
@@ -1599,7 +1729,7 @@ def guard_shared_plugin_states(
 # ---------------------------------------------------------------------------
 
 def guard_blood_lint_config(root: Path) -> dict[str, Any]:
-    """Ensure `blood-lint.json` never suppresses critical perf lint rules."""
+    """Ensure `blood-lint.json` never suppresses the lint rules that Guard 1 counts."""
     violations: list[dict[str, Any]] = []
     cfg_path = root / "blood-lint.json"
     if not cfg_path.is_file():
@@ -1665,7 +1795,7 @@ def guard_blood_lint_config(root: Path) -> dict[str, Any]:
                 "file": "blood-lint.json",
                 "suppressed_rule": protected,
                 "message": (
-                    f"blood-lint.json suppresses protected performance lint rule `{protected}`"
+                    f"blood-lint.json suppresses protected lint rule `{protected}`"
                 ),
             })
 
@@ -2954,7 +3084,7 @@ def _write_tree(base: Path, files: dict[str, str]) -> None:
 def _clean_synthetic_repo() -> dict[str, str]:
     """Minimal clean synthetic workspace where all 13 guards pass 100%."""
     return {
-        "blood-lint.json": json.dumps({"allow": ["silent_catch", "clone_in_loop"]}, indent=2),
+        "blood-lint.json": json.dumps({"allow": ["sleep_in_test", "clone_in_loop"]}, indent=2),
         "plugins/destruction/package.blood": """
 Package {
     name: "pe-destruction"
@@ -3156,6 +3286,24 @@ def run_self_tests(as_json: bool = False) -> int:
         }
         g1_tvc = guard_venom_lint(clean_dir, lint_data=lint_tvc)
         check("g1_catches_temp_view_clone_finding", not g1_tvc["ok"] and any(v["rule"] == "temp_view_clone" for v in g1_tvc["violations"]))
+
+        # 1f. Guard 1 counts swallowed errors per package, not in tests, and 1b leaves them to that count
+        def swallowed_lint(fp: str, count: int, rule: str = "silent_catch") -> dict[str, Any]:
+            row = {"rule": rule, "tier": "correctness", "severity": "warning", "def_name": "x.y",
+                   "span": {"file": fp, "line": 3}, "message": "catch-all arm drops the failure"}
+            return {"schema_version": 1, "count": count, "errors": 0, "warnings": count, "advice": 0, "findings": [row] * count}
+
+        capped = "targets/pe"
+        cap = SWALLOWED_ERRORS_BY_PKG[capped]
+        at_cap = guard_venom_lint(clean_dir, lint_data=swallowed_lint(f"{capped}/src/a.blood", cap))
+        check("g1_allows_swallowed_errors_at_the_cap", at_cap["ok"], str(at_cap["violations"]))
+        above = guard_venom_lint(clean_dir, lint_data=swallowed_lint(f"{capped}/src/a.blood", cap + 1))
+        check("g1_catches_one_swallowed_error_above_the_cap", [v["rule"] for v in above["violations"]] == ["swallowed_error"], str(above["violations"]))
+        for rule in SWALLOWED_ERROR_RULES:
+            fresh = guard_venom_lint(clean_dir, lint_data=swallowed_lint("plugins/brand-new/src/a.blood", 1, rule))
+            check(f"g1_catches_{rule}_in_an_unlisted_package", [v["rule"] for v in fresh["violations"]] == ["swallowed_error"], str(fresh["violations"]))
+        in_tests = guard_venom_lint(clean_dir, lint_data=swallowed_lint("plugins/brand-new/src/a_tests.blood", 5))
+        check("g1_allows_swallowed_errors_in_tests", in_tests["ok"], str(in_tests["violations"]))
 
         # 1a. Guard 1 catches lint error
         lint_err = {
@@ -3417,11 +3565,11 @@ impl pe_plugin.PluginState for SimState {
         # 5. Guard 5 catches suppressed perf rules in blood-lint.json (including temp_view_clone)
         g5_bad = tmp_root / "g5_bad"
         files = _clean_synthetic_repo()
-        files["blood-lint.json"] = json.dumps({"allow": ["silent_catch", "large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"]})
+        files["blood-lint.json"] = json.dumps({"allow": ["sleep_in_test", "silent_catch", "large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"]})
         _write_tree(g5_bad, files)
         r5_bad = guard_blood_lint_config(g5_bad)
         sup = {v["suppressed_rule"] for v in r5_bad["violations"]}
-        check("g5_catches_suppressed_perf_rules", not r5_bad["ok"] and sup == {"large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"}, str(sup))
+        check("g5_catches_suppressed_perf_rules", not r5_bad["ok"] and sup == {"silent_catch", "large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"}, str(sup))
 
         # 6a. Guard 6 catches `.view()[i].field` in hot packages (packages/interface, world, render, plugins)
         g6_bad = tmp_root / "g6_bad"
@@ -3828,7 +3976,8 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
                 f"rfl={stats.get('targets_remove_front_in_loop', '?')}/0, "
                 f"lcs>=104B={stats.get('targets_large_copy_ge_104', '?')}/0, "
                 f"tvc={stats.get('targets_temp_view_clone', '?')}/0), "
-                f"workspace(rfl={stats.get('workspace_remove_front_in_loop', '?')}/{stats.get('workspace_remove_front_in_loop_cap', '?')}, "
+                f"workspace(swallowed={stats.get('workspace_swallowed_errors', '?')}/{stats.get('workspace_swallowed_errors_cap', '?')}, "
+                f"rfl={stats.get('workspace_remove_front_in_loop', '?')}/{stats.get('workspace_remove_front_in_loop_cap', '?')}, "
                 f"lcs>=104B={stats.get('workspace_large_copy_ge_104', '?')}/{stats.get('workspace_large_copy_ge_104_cap', '?')}, "
                 f"tvc={stats.get('workspace_temp_view_clone', '?')}/0, "
                 f"warnings={stats.get('warnings', '?')}, advice={stats.get('advice', '?')})"
@@ -3918,6 +4067,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", default=None, help="Path to Venom incremental DB directory")
     parser.add_argument("--lint-json", default=None, help="Pre-generated `venom lint --format=json` file")
     parser.add_argument("--skip-lint", action="store_true", help="Skip Guard 1 (venom lint)")
+    parser.add_argument(
+        "--show-swallowed-errors",
+        metavar="LINT_JSON",
+        default=None,
+        help="Name the swallowed errors on lines that origin/main lacks, from a lint report, and exit",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
     parser.add_argument(
         "--strict-plugins",
@@ -3961,6 +4116,9 @@ def main(argv: list[str] | None = None) -> int:
         return run_self_tests(as_json=args.json)
 
     root = args.root.resolve()
+    if args.show_swallowed_errors:
+        show_new_swallowed_errors(root, args.show_swallowed_errors)
+        return 0
     file_cache = _BloodFileCache(root)
     results: list[dict[str, Any]] = []
 
