@@ -316,7 +316,7 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         )
         self.assertEqual(info["version"], "0.1.1")
         self.assertIsNone(info["latestTag"])
-        self.assertIn("packages/engine/src/lib.blood", info["source"])
+        self.assertIn("packages/engine/src/lib.blood", info["source"].replace("\\", "/"))
 
         # Omitted version requires TTY or errors cleanly.
         no_ver = d.options(["engine", "--dry-run"])
@@ -512,35 +512,39 @@ class ReleasePipelineSpeedupAndSafetyTests(unittest.TestCase):
         dist, verified = self._make_distribution_dir(target="macos-arm64", version="0.5.1")
         manifest_bytes = (dist / "distribution.json").read_bytes()
 
-        # Create a fake pigz wrapper that validates exact flags (-n -6) and compresses deterministically.
-        fake_pigz = self.home / "fake-pigz.py"
-        argv_log = self.home / "pigz-argv.txt"
-        fake_pigz.write_text(
-            f"#!{sys.executable}\n"
-            "import gzip, sys\n"
-            f"open({str(argv_log)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
-            "assert sys.argv[1:] == ['-n', '-6'], sys.argv[1:]\n"
-            "data = sys.stdin.buffer.read()\n"
-            "with gzip.GzipFile(filename='', fileobj=sys.stdout.buffer, mode='wb', mtime=0, compresslevel=6) as gz:\n"
-            "    gz.write(data)\n",
-            encoding="utf-8",
-        )
-        fake_pigz.chmod(0o755)
-
-        out_pigz = self.home / "out-pigz"
-        out_pigz.mkdir()
-        with patch.object(signing.shutil, "which", return_value=str(fake_pigz)):
-            art_pigz = signing.archive(dist, out_pigz)
-        self.assertEqual(argv_log.read_text(encoding="utf-8"), "-n -6")
-
         out_gzip = self.home / "out-gzip"
         out_gzip.mkdir()
         with patch.object(signing.shutil, "which", return_value=None):
             art_gzip = signing.archive(dist, out_gzip)
 
+        archives = [("gzip", art_gzip)]
+        art_pigz = None
+        if os.name != "nt":
+            # Create a fake pigz wrapper that validates exact flags (-n -6) and compresses deterministically.
+            fake_pigz = self.home / "fake-pigz.py"
+            argv_log = self.home / "pigz-argv.txt"
+            fake_pigz.write_text(
+                f"#!{sys.executable}\n"
+                "import gzip, sys\n"
+                f"open({str(argv_log)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                "assert sys.argv[1:] == ['-n', '-6'], sys.argv[1:]\n"
+                "data = sys.stdin.buffer.read()\n"
+                "with gzip.GzipFile(filename='', fileobj=sys.stdout.buffer, mode='wb', mtime=0, compresslevel=6) as gz:\n"
+                "    gz.write(data)\n",
+                encoding="utf-8",
+            )
+            fake_pigz.chmod(0o755)
+
+            out_pigz = self.home / "out-pigz"
+            out_pigz.mkdir()
+            with patch.object(signing.shutil, "which", return_value=str(fake_pigz)):
+                art_pigz = signing.archive(dist, out_pigz)
+            self.assertEqual(argv_log.read_text(encoding="utf-8"), "-n -6")
+            archives.insert(0, ("pigz", art_pigz))
+
         # Both archives must be byte-readable by tarfile, have zero gzip FNAME/MTIME header,
         # carry PAX extended headers cleanly, and pass assemble.check_package().
-        for label, art in (("pigz", art_pigz), ("gzip", art_gzip)):
+        for label, art in archives:
             raw = art.read_bytes()
             self.assertEqual(raw[:3], b"\x1f\x8b\x08", label)
             self.assertEqual(raw[3] & 0x08, 0, f"{label} set FNAME header")
@@ -552,19 +556,20 @@ class ReleasePipelineSpeedupAndSafetyTests(unittest.TestCase):
             entries, _ = assemble.check_package(art, manifest_bytes, verified)
             self.assertEqual(entries, verified["entries"] + 1)
 
-        # Deterministic: fake-pigz and gzip fallback produce identical bytes with identical tar stream.
-        self.assertEqual(art_pigz.read_bytes(), art_gzip.read_bytes())
+        if art_pigz is not None:
+            # Deterministic: fake-pigz and gzip fallback produce identical bytes with identical tar stream.
+            self.assertEqual(art_pigz.read_bytes(), art_gzip.read_bytes())
 
-        # Failing pigz cleans up partial archive and raises ValueError.
-        bad_pigz = self.home / "bad-pigz.py"
-        bad_pigz.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n")
-        bad_pigz.chmod(0o755)
-        out_bad = self.home / "out-bad"
-        out_bad.mkdir()
-        with patch.object(signing.shutil, "which", return_value=str(bad_pigz)):
-            with self.assertRaisesRegex(ValueError, "pigz failed"):
-                signing.archive(dist, out_bad)
-        self.assertEqual(list(out_bad.iterdir()), [])
+            # Failing pigz cleans up partial archive and raises ValueError.
+            bad_pigz = self.home / "bad-pigz.py"
+            bad_pigz.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n")
+            bad_pigz.chmod(0o755)
+            out_bad = self.home / "out-bad"
+            out_bad.mkdir()
+            with patch.object(signing.shutil, "which", return_value=str(bad_pigz)):
+                with self.assertRaisesRegex(ValueError, "pigz failed"):
+                    signing.archive(dist, out_bad)
+            self.assertEqual(list(out_bad.iterdir()), [])
 
     def test_parallel_assemble_build_assets_preserves_sorted_keys_and_concurrency(self):
         folder = self.home / "v0.5.1"
@@ -942,10 +947,11 @@ class ReleasePipelineSpeedupAndSafetyTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             d.tests(out, build_env={"HOME": str(fake_home)})
 
-        venom_tests = [cmd for cmd, _ in calls if len(cmd) >= 2 and cmd[1] == "test"]
+        venom_tests = [(cmd, env) for cmd, env in calls if len(cmd) >= 2 and cmd[1] == "test"]
         self.assertEqual(len(venom_tests), 2)
-        for cmd in venom_tests:
+        for cmd, env in venom_tests:
             self.assertIn("--read-only-store", cmd)
+            self.assertNotEqual(env.get("BLOOD_JOBS"), "1")
         prep_calls = [(cmd, env) for cmd, env in calls if "scripts/run-tests.py" in cmd]
         self.assertEqual(len(prep_calls), 1)
         self.assertNotIn("BLOOD_CPU", prep_calls[0][1])

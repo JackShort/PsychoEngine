@@ -600,13 +600,14 @@ def tests(out, build_env=None):
         "targets/author-worker",
         env=env,
     )
-    # Run hardware GPU / native FFI tests serially so Metal/D3D12 timing benchmarks and
-    # multi-frame GPU readbacks never contend with sibling GPU contexts.
+    # `packages/card-turn` (`card_turn.Shared` / `card_turn.Alone`, enforced by Guard 12)
+    # already serializes exclusive GPU benchmarks cleanly without forcing LLVM compilation
+    # of 35+ packages to 1 core via `BLOOD_JOBS=1`.
     run(
         venom, "test", "--release", "--read-only-store", *test_store_args,
         "--timeout", "360",
         "ffi/",
-        env={**env, "BLOOD_JOBS": "1"},
+        env=env,
     )
     wasm_env = stage_host.apply_target_cpu(env, "wasm32")
     run(*PY, "scripts/run-tests.py", "--prepare-player", env=wasm_env)

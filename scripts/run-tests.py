@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Manifest-driven test tier runner for Pure-Venom PsychoEngine."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,16 +41,80 @@ def select_entries(manifest, tiers, patterns):
     return selected
 
 
-def command_for(name, meta):
+def _prepend_path(parts, directory):
+    if not directory:
+        return
+    d = str(directory)
+    if Path(d).is_dir() and d not in parts:
+        parts.insert(0, d)
+
+
+def resolve_test_environment(raw_env):
+    """Resolve Venom, Node, Playwright, and platform tool paths once per runner invocation."""
+    env = release_env.tool_environment(raw_env)
+    home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+
+    if os.name == "nt":
+        env.setdefault("PYTHONUTF8", "1")
+        if (ROOT / "target/native/dxcompiler.dll").is_file():
+            _prepend_path(parts, ROOT / "target/native")
+        if not shutil.which("python3", path=os.pathsep.join(parts)):
+            _prepend_path(parts, ROOT / "scripts/windows")
+        local_app = Path(env.get("LOCALAPPDATA") or (home / "AppData/Local"))
+        win_browser = local_app / "PsychoEngine/browser"
+    else:
+        win_browser = None
+
+    if not shutil.which("node", path=os.pathsep.join(parts)):
+        node_dirs = []
+        if win_browser is not None and win_browser.is_dir():
+            node_dirs.extend(sorted(win_browser.glob("v1/node-*/node-*"), reverse=True))
+        mac_browser = home / "Library/Caches/PsychoEngine/browser"
+        if mac_browser.is_dir():
+            node_dirs.extend(sorted(mac_browser.glob("v1/node-*/node-*/bin"), reverse=True))
+        node_dirs.append(home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin")
+        node_exe = "node.exe" if os.name == "nt" else "node"
+        for cand in node_dirs:
+            if (cand / node_exe).is_file():
+                _prepend_path(parts, cand)
+                break
+
+    env["PATH"] = os.pathsep.join(parts)
+
+    if not env.get("NODE_LIB") and not (ROOT / "node_modules/playwright").is_dir():
+        cached = home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
+        if (cached / "playwright/index.mjs").is_file():
+            env["NODE_LIB"] = str(cached)
+
+    if not env.get("CHROMIUM"):
+        pw_cache = home / "Library/Caches/ms-playwright"
+        if pw_cache.is_dir():
+            apps = sorted(
+                pw_cache.glob(
+                    "chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+                )
+            )
+            for app in reversed(apps):
+                if app.is_file() and os.access(app, os.X_OK):
+                    env["CHROMIUM"] = str(app)
+                    break
+
+    if not env.get("DEFAULT_GPU"):
+        env["DEFAULT_GPU"] = "0" if sys.platform.startswith("linux") else "1"
+
+    env["_PE_WITH_ENV"] = "1"
+    return env
+
+
+def command_for(name, meta, *, node_bin="node"):
     rel = [f"tests/{name}", *meta.get("run", [])]
-    # Windows cannot start a shell script by its path. Git Bash puts sh on PATH.
-    with_env = ["sh", "scripts/with-env"] if os.name == "nt" else ["./scripts/with-env"]
     if name.endswith(".mjs"):
         if meta["tier"] == "unit-node" or name.endswith(".test.mjs"):
-            return [*with_env, "node", "--test", *rel]
-        return [*with_env, "node", *rel]
+            return [node_bin, "--test", *rel]
+        return [node_bin, *rel]
     if name.endswith(".py"):
-        return [*with_env, sys.executable, "-B", *rel]
+        return [sys.executable, "-B", *rel]
     return None
 
 
@@ -72,7 +138,10 @@ def run(cmd, env, timeout, cwd=ROOT):
 
 def run_venom_tier(args, base_env):
     env = dict(base_env)
-    env.setdefault("BLOOD_TEST_COHORT", "1")
+    if args.dev and sys.platform == "darwin":
+        env.setdefault("BLOOD_DEV_BACKEND", "llvm")
+        if env.get("BLOOD_LIBLLVM") and not env.get("BLOOD_CC"):
+            env.setdefault("BLOOD_TEST_CC", "libllvm")
     if args.vm:
         env["BLOOD_TEST_VM"] = "1"
     store_args = release_env.venom_store_args(env, slot="test")
@@ -84,6 +153,10 @@ def run_venom_tier(args, base_env):
     cmd.extend(targets)
     for pat in args.filter:
         cmd.extend(["-k", pat])
+    for tag in args.tag:
+        cmd.extend(["--tag", tag])
+    for tag in args.skip_tag:
+        cmd.extend(["--skip-tag", tag])
     if args.dry_run:
         prefix = "BLOOD_TEST_VM=1 " if args.vm else ""
         print(prefix + " ".join(cmd))
@@ -135,6 +208,18 @@ def main():
         default=[],
         help="Substring or glob filter on filename or Venom test name (may be repeated).",
     )
+    parser.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        help="Include only Venom tests carrying this @tag (may be repeated).",
+    )
+    parser.add_argument(
+        "--skip-tag",
+        action="append",
+        default=[],
+        help="Skip Venom tests carrying this @tag, e.g. soak or gpu-bench (may be repeated).",
+    )
     parser.add_argument("--list", action="store_true", help="List matching tests and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     parser.add_argument("--fail-fast", action="store_true", help="Stop on first failure.")
@@ -147,8 +232,16 @@ def main():
         help="Explicit Venom test execution engine (`--engine vm` for pure caps: [] packages).",
     )
     parser.add_argument("--timeout", type=int, default=180, help="Per-test timeout in seconds.")
+    parser.add_argument(
+        "-j", "--jobs",
+        type=int,
+        default=min(8, os.cpu_count() or 4),
+        help="Parallel workers for unit-node/unit-py tests (1 = strictly serial).",
+    )
     parser.add_argument("--prepare-player", action="store_true", help="Ensure the browser test player is built, then exit.")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     if args.prepare_player:
         return prepare_player(os.environ)
 
@@ -180,7 +273,8 @@ def main():
         print("No tests matched selection.", file=sys.stderr)
         return 2
 
-    base_env = release_env.tool_environment(os.environ)
+    base_env = resolve_test_environment(os.environ)
+    node_bin = shutil.which("node", path=base_env.get("PATH")) or "node"
     if not args.dry_run and any(meta["tier"] == "unit-node" and "wasm-player" in meta["requires"] for _, meta in entries):
         if prepare_player(base_env):
             return 1
@@ -197,18 +291,52 @@ def main():
                 entries = []
 
     if entries:
+        runnable = []
+        for name, meta in entries:
+            cmd = command_for(name, meta, node_bin=node_bin)
+            if cmd is not None:
+                runnable.append((name, meta, cmd))
+
+        # Batch pure unit-node .mjs files into a single `node --test` invocation and run
+        # unit-py in parallel unless serial mode (`-j 1`) or `--fail-fast` is requested.
+        if args.jobs > 1 and not args.fail_fast:
+            batch_node = [
+                (name, meta)
+                for name, meta, _ in runnable
+                if meta["tier"] == "unit-node" and name.endswith(".mjs") and not meta.get("run")
+            ]
+            if len(batch_node) <= 1:
+                batch_node = []
+            batch_names = {name for name, _ in batch_node}
+            parallel_items = [
+                item for item in runnable
+                if item[0] not in batch_names and item[1]["tier"] in ("unit-py", "unit-node")
+            ]
+            serial_items = [
+                item for item in runnable
+                if item[0] not in batch_names and item[1]["tier"] not in ("unit-py", "unit-node")
+            ]
+        else:
+            batch_node = []
+            parallel_items = []
+            serial_items = runnable
+
+        if args.dry_run:
+            if batch_node:
+                conc = max(1, min(args.jobs, len(batch_node)))
+                print(" ".join([node_bin, "--test", f"--test-concurrency={conc}", *(f"tests/{n}" for n, _ in batch_node)]))
+            for _, _, cmd in parallel_items + serial_items:
+                print(" ".join(cmd))
+            return 0
+
         with tempfile.TemporaryDirectory(
             dir=ROOT / "target" if (ROOT / "target").is_dir() else None,
             prefix="pe-run-tests-",
         ) as tmp:
-            for name, meta in entries:
-                cmd = command_for(name, meta)
-                if cmd is None:
-                    continue
-                if args.dry_run:
-                    print(" ".join(cmd))
-                    continue
-                state_dir = Path(tmp) / (name.replace("/", "_").replace(".", "_") + "-state")
+            tmp_path = Path(tmp)
+
+            def _run_one(name, cmd):
+                state_dir = tmp_path / (name.replace("/", "_").replace(".", "_") + "-state")
                 state_dir.mkdir(parents=True, exist_ok=True)
                 env = {
                     **base_env,
@@ -217,7 +345,29 @@ def main():
                 }
                 t0 = time.monotonic()
                 code, out, everything = run(cmd, env, args.timeout)
-                dt = time.monotonic() - t0
+                return code, out, everything, time.monotonic() - t0
+
+            def _run_node_batch(batch):
+                state_dir = tmp_path / "unit-node-batch-state"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                env = {
+                    **base_env,
+                    "ENGINE_STATE": str(state_dir),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                conc = max(1, min(args.jobs, len(batch)))
+                cmd = [
+                    node_bin,
+                    "--test",
+                    f"--test-concurrency={conc}",
+                    *(f"tests/{name}" for name, _ in batch),
+                ]
+                t0 = time.monotonic()
+                code, out, everything = run(cmd, env, max(args.timeout, 300))
+                return code, out, everything, time.monotonic() - t0
+
+            def _report_single(name, meta, code, out, everything, dt):
+                nonlocal passed, partly
                 if code == 0:
                     passed += 1
                     left_out = SKIPPED.findall(everything)
@@ -225,16 +375,69 @@ def main():
                     print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
                     for line in left_out:
                         print(f"  | {line}")
-                else:
-                    failed.append(name)
-                    print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
-                    for line in out.strip().splitlines()[-15:]:
-                        print(f"  | {line}", file=sys.stderr)
-                    if args.fail_fast:
-                        break
+                    return True
+                failed.append(name)
+                print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
+                for line in out.strip().splitlines()[-15:]:
+                    print(f"  | {line}", file=sys.stderr)
+                return False
 
-    if args.dry_run:
-        return 0
+            if batch_node or parallel_items:
+                # Submit longest-pole Python tests first so total wall time tracks the single
+                # longest test while still reporting results in deterministic sorted order.
+                slow_first = {"unit/release_venom.py": 0, "unit/release_driver.py": 1, "unit/cross_build.py": 2}
+                submit_order = sorted(
+                    parallel_items,
+                    key=lambda item: (slow_first.get(item[0], 10), item[0]),
+                )
+                pool_size = min(args.jobs, len(parallel_items) + (1 if batch_node else 0))
+                with ThreadPoolExecutor(max_workers=max(1, pool_size)) as pool:
+                    batch_fut = pool.submit(_run_node_batch, batch_node) if batch_node else None
+                    fut_by_name = {
+                        name: pool.submit(_run_one, name, cmd)
+                        for name, _, cmd in submit_order
+                    }
+                    item_futs = [(name, meta, fut_by_name[name]) for name, meta, _ in parallel_items]
+
+                    if batch_fut is not None:
+                        code, out, everything, dt = batch_fut.result()
+                        if code == 0:
+                            passed += len(batch_node)
+                            left_out = SKIPPED.findall(everything)
+                            partly += bool(left_out)
+                            print(f"PASS [unit-node] {len(batch_node)} files via node --test ({dt:.2f}s)")
+                            for line in left_out:
+                                print(f"  | {line}")
+                        else:
+                            failed_in_batch = []
+                            for bname, _ in batch_node:
+                                rel = f"tests/{bname}"
+                                if (
+                                    f"\u2716 {rel}" in everything
+                                    or f"not ok " in everything and rel in everything
+                                    or f"test at {rel}" in everything
+                                ):
+                                    failed_in_batch.append(bname)
+                            if not failed_in_batch:
+                                failed_in_batch = ["unit-node:batch"]
+                            passed += max(0, len(batch_node) - len(failed_in_batch))
+                            failed.extend(failed_in_batch)
+                            print(
+                                f"FAIL [unit-node] {len(failed_in_batch)}/{len(batch_node)} failed via node --test "
+                                f"(rc={code}, {dt:.2f}s): {', '.join(failed_in_batch)}",
+                                file=sys.stderr,
+                            )
+                            for line in everything.strip().splitlines()[-30:]:
+                                print(f"  | {line}", file=sys.stderr)
+
+                    for name, meta, fut in item_futs:
+                        code, out, everything, dt = fut.result()
+                        _report_single(name, meta, code, out, everything, dt)
+
+            for name, meta, cmd in serial_items:
+                code, out, everything, dt = _run_one(name, cmd)
+                if not _report_single(name, meta, code, out, everything, dt) and args.fail_fast:
+                    break
 
     total_dt = time.monotonic() - start_all
     part = f" ({partly} in part)" if partly else ""

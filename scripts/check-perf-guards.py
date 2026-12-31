@@ -534,6 +534,8 @@ def extract_named_functions(
         + r")[ \t]*(?:<[^>]*>)?[ \t]*\("
     )
     results: list[dict[str, Any]] = []
+    last_pos = 0
+    last_line = 1
     for m in fn_re.finditer(masked):
         fn_pos = masked.find("fn", m.start())
         span = find_fn_body_span(masked, fn_pos)
@@ -541,8 +543,10 @@ def extract_named_functions(
             continue
         body_open, body_end = span
         sig_end = body_open
-        start_line = text.count("\n", 0, fn_pos) + 1
-        body_start_line = text.count("\n", 0, body_open) + 1
+        last_line += text.count("\n", last_pos, fn_pos)
+        last_pos = fn_pos
+        start_line = last_line
+        body_start_line = start_line + text.count("\n", fn_pos, body_open)
         results.append({
             "name": m.group(1),
             "start": fn_pos,
@@ -571,6 +575,78 @@ def extract_struct_body(masked: str, struct_name: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Single-pass workspace file & stripped-source cache
+# ---------------------------------------------------------------------------
+
+class _BloodFileCache:
+    """Single-pass walk + raw/stripped source cache shared across all static guards."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._blood_by_root: dict[str, list[tuple[Path, str]]] = {}
+        self._text: dict[Path, str] = {}
+        self._masked: dict[Path, str] = {}
+        self._comments_stripped: dict[Path, str] = {}
+
+    def blood_files(self, top: str, *, skip_target_dir: bool = False) -> list[tuple[Path, str]]:
+        """Return sorted `(abs_path, rel_posix)` for all `*.blood` under `root / top`."""
+        top_norm = top.strip("/")
+        parts = top_norm.split("/")
+        root_top = parts[0]
+        raw_key = f"{root_top}|0"
+        raw = self._blood_by_root.get(raw_key)
+        if raw is None:
+            base = self.root / root_top
+            found: list[tuple[Path, str]] = []
+            if base.is_dir():
+                for dirpath, dirnames, filenames in os.walk(base):
+                    dirnames.sort()
+                    for fn in filenames:
+                        if fn.endswith(".blood"):
+                            p = Path(dirpath) / fn
+                            rel = p.relative_to(self.root).as_posix()
+                            found.append((p, rel))
+                found.sort(key=lambda item: item[0])
+            self._blood_by_root[raw_key] = found
+            raw = found
+
+        key = f"{top_norm}|{int(skip_target_dir)}"
+        cached = self._blood_by_root.get(key)
+        if cached is not None:
+            return cached
+
+        items = raw
+        if len(parts) > 1:
+            prefix = top_norm + "/"
+            items = [item for item in items if item[1].startswith(prefix)]
+        if skip_target_dir:
+            items = [item for item in items if "target" not in item[1].split("/")]
+        self._blood_by_root[key] = items
+        return items
+
+    def read_text(self, path: Path) -> str:
+        text = self._text.get(path)
+        if text is None:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            self._text[path] = text
+        return text
+
+    def masked(self, path: Path) -> str:
+        m = self._masked.get(path)
+        if m is None:
+            m = strip_blood_comments_and_strings(self.read_text(path))
+            self._masked[path] = m
+        return m
+
+    def comments_stripped(self, path: Path) -> str:
+        c = self._comments_stripped.get(path)
+        if c is None:
+            c = _strip_blood_comments_keep_strings(self.read_text(path))
+            self._comments_stripped[path] = c
+        return c
+
+
+# ---------------------------------------------------------------------------
 # Toolchain resolution
 # ---------------------------------------------------------------------------
 
@@ -581,6 +657,13 @@ def resolve_venom_toolchain(
 ) -> tuple[str, dict[str, str], Path]:
     """Resolve `venom` binary, environment (including `BLOOD_STD_STORE`), and DB dir."""
     env = dict(os.environ)
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import release_env
+        env = release_env.tool_environment(env)
+    except Exception:
+        pass
     venom_bin = (venom_bin_arg or env.get("VENOM_BIN", "")).strip()
     std_store = env.get("BLOOD_STD_STORE", "").strip()
 
@@ -614,6 +697,18 @@ def resolve_venom_toolchain(
     return venom_bin, env, db_dir
 
 
+def _venom_lint_store_args(env: dict[str, str], db_arg: str | None) -> list[str]:
+    if db_arg:
+        p = Path(db_arg)
+        p.mkdir(parents=True, exist_ok=True)
+        return ["--db", str(p)]
+    explicit = env.get("VENOM_DB", "").strip()
+    if explicit:
+        Path(explicit).mkdir(parents=True, exist_ok=True)
+        return ["--db", explicit]
+    return ["--slot", "test"]
+
+
 # ---------------------------------------------------------------------------
 # Guard 1: Venom Lint Performance Ratchets
 # ---------------------------------------------------------------------------
@@ -625,6 +720,11 @@ def _pkg_of(rel_path: str) -> str:
     return parts[0] if parts else ""
 
 
+def _in_dir_prefixes(rel_path: str, prefixes: tuple[str, ...]) -> bool:
+    fp = rel_path.replace("\\", "/")
+    return any(fp == pref.rstrip("/") or fp.startswith(pref.rstrip("/") + "/") for pref in prefixes)
+
+
 def guard_venom_lint(
     root: Path,
     venom_bin: str | None = None,
@@ -632,20 +732,24 @@ def guard_venom_lint(
     lint_json_path: str | None = None,
     lint_data: dict[str, Any] | None = None,
     strict_workspace: bool = False,
+    enforce_clean_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Enforce Venom lint performance ratchets from JSON lint output."""
     violations: list[dict[str, Any]] = []
     notes: list[str] = []
+    clean_dirs: tuple[str, ...] = tuple(
+        dict.fromkeys(["targets/", *(d.replace("\\", "/").rstrip("/") + "/" for d in (enforce_clean_dirs or ()))])
+    )
 
     if lint_data is None:
         if lint_json_path:
             raw = Path(lint_json_path).read_text(encoding="utf-8")
             lint_data = json.loads(raw)
         else:
-            vbin, env, resolved_db = resolve_venom_toolchain(root, venom_bin, db_dir)
-            resolved_db.mkdir(parents=True, exist_ok=True)
+            vbin, env, _ = resolve_venom_toolchain(root, venom_bin, db_dir)
+            store_args = _venom_lint_store_args(env, db_dir)
             cmd = [
-                vbin, "lint", "--db", str(resolved_db), "--format=json",
+                vbin, "lint", *store_args, "--format=json",
                 "packages/", "plugins/", "ffi/", "targets/",
             ]
             try:
@@ -726,11 +830,11 @@ def guard_venom_lint(
                 "message": f"venom lint reported errors={reported_errors}",
             })
 
-    # 1b. Zero warnings on shipping targets/
+    # 1b. Zero warnings on shipping targets/ (and any extra --enforce-clean-dirs)
     target_warnings = [
         f for f in findings
         if f.get("severity") == "warning"
-        and (f.get("span") or {}).get("file", "").replace("\\", "/").startswith("targets/")
+        and _in_dir_prefixes((f.get("span") or {}).get("file", ""), clean_dirs)
     ]
     for w in target_warnings:
         span = w.get("span") or {}
@@ -739,14 +843,14 @@ def guard_venom_lint(
             "file": span.get("file", ""),
             "line": span.get("line", 0),
             "def_name": w.get("def_name", ""),
-            "message": f"warning on shipping target [{w.get('rule')}]: {w.get('message', '')}",
+            "message": f"warning on clean-dir target [{w.get('rule')}]: {w.get('message', '')}",
         })
 
     # 1c. remove_front_in_loop ratchet
     rfl_findings = [f for f in findings if f.get("rule") == "remove_front_in_loop"]
     rfl_targets = [
         f for f in rfl_findings
-        if (f.get("span") or {}).get("file", "").replace("\\", "/").startswith("targets/")
+        if _in_dir_prefixes((f.get("span") or {}).get("file", ""), clean_dirs)
     ]
     rfl_by_key: Counter[tuple[str, str]] = Counter()
     for f in rfl_findings:
@@ -832,7 +936,7 @@ def guard_venom_lint(
             fp = (f.get("span") or {}).get("file", "").replace("\\", "/")
             pkg = _pkg_of(fp)
             lcs_by_pkg[pkg] += 1
-            if fp.startswith("targets/"):
+            if _in_dir_prefixes(fp, clean_dirs):
                 lcs_targets_ge_104.append((size_b, f))
 
     if strict_workspace:
@@ -1043,35 +1147,75 @@ def _is_box_source(src_expr: str, fn_context: str, rel_path: str) -> bool:
     return False
 
 
-def guard_box_value_copy(root: Path) -> dict[str, Any]:
+# Fast prefilter regexes shared by Guard 2 (every 2a/2b/2c/2d match requires `[0]` or `[0u64]`).
+_ZERO_INDEX_RE = re.compile(r"\[[ \t]*0(?:u64)?[ \t]*\]")
+_VIEW0_PREFILTER_RE = re.compile(r"\.view_of(?:_mut)?\(\)[ \t]*\[[ \t]*0(?:u64)?[ \t]*\]")
+
+
+def _iter_step1_view_binds(text: str):
+    """Yield `(slice_var, src_expr, match_end)` for `let <var> = <expr>.view_of()` lines in O(hits)."""
+    pos = 0
+    n = len(text)
+    while True:
+        idx = text.find(".view_of", pos)
+        if idx == -1:
+            break
+        ls = text.rfind("\n", 0, idx) + 1
+        le = text.find("\n", idx)
+        if le == -1:
+            le = n
+        line = text[ls:le]
+        if "let " in line or "let\t" in line:
+            m = STEP1_VIEW_BIND_RE.search(line)
+            if m:
+                yield m.group(1), m.group(2), ls + m.end()
+        pos = le + 1
+
+
+def guard_box_value_copy(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Scan all non-test `.blood` files for Box value-copy traps (45fa6c9bf & 96e448fee)."""
     violations: list[dict[str, Any]] = []
     infos: list[dict[str, Any]] = []
     scanned_files = 0
     seen_keys: set[tuple[str, int, str]] = set()
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
-    blood_files: list[Path] = []
+    blood_files: list[tuple[Path, str]] = []
     for sub in SCAN_ROOTS:
-        base = root / sub
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*.blood")):
+        for p, rel in cache.blood_files(sub):
             if p.name.endswith("_tests.blood"):
                 continue
-            blood_files.append(p)
+            blood_files.append((p, rel))
 
-    for path in blood_files:
+    for path, rel in blood_files:
         scanned_files += 1
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = cache.read_text(path)
         if ".view_of" not in text:
             continue
-        is_plugin_helper = rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood")
-        has_view0 = ".view_of()[0" in text or ".view_of_mut()[0" in text
-        has_step1 = bool(STEP1_VIEW_BIND_RE.search(text))
-        if not has_view0 and not has_step1 and not is_plugin_helper:
+        # Every single rule in 2a/2b/2c/2d requires indexing element `[0]` or `[0u64]`.
+        if "[0" not in text and not _ZERO_INDEX_RE.search(text):
             continue
-        masked = strip_blood_comments_and_strings(text)
+        has_view0 = bool(_VIEW0_PREFILTER_RE.search(text))
+        is_plugin_helper = rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood")
+        file_has_box_kw = (
+            "Box" in text
+            or "try_box_take" in text
+            or (is_plugin_helper and ".Some(" in text)
+        )
+        has_step1 = False
+        for slice_var, src_expr, after_pos in _iter_step1_view_binds(text):
+            leaf = src_expr.split(".")[-1]
+            if not (file_has_box_kw or leaf in KNOWN_BOX_VAR_NAMES):
+                continue
+            if re.compile(rf"\b{re.escape(slice_var)}[ \t]*\[[ \t]*0(?:u64)?[ \t]*\]").search(text, after_pos):
+                has_step1 = True
+                break
+        if not has_view0 and not has_step1:
+            continue
+        masked = cache.masked(path)
         lines = text.splitlines()
         masked_lines = masked.splitlines()
 
@@ -1145,10 +1289,14 @@ def guard_box_value_copy(root: Path) -> dict[str, Any]:
                                     violations.append(rec)
 
         # 2c. Two-step `let held = box.view_of()` -> `let x = held[0u64]` WITHOUT `: view`
-        if has_step1 and STEP1_VIEW_BIND_RE.search(masked):
-            all_fns = extract_named_functions(text, masked, r"[A-Za-z_][A-Za-z0-9_]*")
-        else:
-            all_fns = []
+        all_fns: list[dict[str, Any]] = []
+        if has_step1:
+            step1_masked = list(STEP1_VIEW_BIND_RE.finditer(masked))
+            if any(
+                re.search(rf"\b{re.escape(m.group(1))}[ \t]*\[[ \t]*0(?:u64)?[ \t]*\]", masked[m.end():])
+                for m in step1_masked
+            ):
+                all_fns = extract_named_functions(text, masked, r"[A-Za-z_][A-Za-z0-9_]*")
         for fn in all_fns:
             body_m = fn["body_masked"]
             if "view_of" not in body_m:
@@ -1200,7 +1348,7 @@ def guard_box_value_copy(root: Path) -> dict[str, Any]:
 
         # 2d. PluginSet & world_plugin helper audit: forbid ANY `let ... = <expr>.view_of()[0u64]`
         # inside `clone_*`, `*duplicate*` helpers.
-        if rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood"):
+        if has_view0 and (rel in PLUGIN_HELPER_FILES or rel.endswith("/world_plugin.blood")):
             helper_fns = extract_named_functions(
                 text,
                 masked,
@@ -1255,24 +1403,36 @@ def guard_plugin_copy_purity(
     root: Path,
     strict_plugins: bool = False,
     allow_known_plugin_dups: bool = False,
+    file_cache: _BloodFileCache | None = None,
 ) -> dict[str, Any]:
     """Ensure no plugin's per-tick copy path calls snapshot/restore/rebuild_session/json.parse."""
     violations: list[dict[str, Any]] = []
     advisories: list[dict[str, Any]] = []
     checked_plugins: list[str] = []
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
-    plugins_dir = root / "plugins"
-    world_plugin_files = sorted(plugins_dir.glob("*/src/world_plugin.blood")) if plugins_dir.is_dir() else []
+    world_plugin_files = [
+        (p, rel)
+        for p, rel in cache.blood_files("plugins")
+        if rel.count("/") == 3 and rel.endswith("/src/world_plugin.blood")
+    ]
 
     always_fn_pat = r"(?:duplicate|clone_state)"
     strict_extra_pat = r"(?:clone_sim|clone)"
 
-    for path in world_plugin_files:
+    for path, rel in world_plugin_files:
         plugin_name = path.parent.parent.name
         checked_plugins.append(plugin_name)
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
-        masked = strip_blood_comments_and_strings(text)
+        text = cache.read_text(path)
+        if (
+            "PluginState.snapshot" not in text
+            and "PluginState.restore" not in text
+            and "rebuild_session" not in text
+            and "Value.parse" not in text
+            and "json" not in text
+        ):
+            continue
+        masked = cache.masked(path)
         lines = text.splitlines()
 
         fns = extract_named_functions(text, masked, always_fn_pat)
@@ -1334,16 +1494,20 @@ STATE_FIELD_RE = re.compile(r"\b(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n,
 SHARED_STATE_RE = re.compile(r"^Option\s*<\s*std\.Cow\s*<\s*[A-Za-z_][A-Za-z0-9_]*\.SimState\s*>\s*>$")
 
 
-def guard_shared_plugin_states(root: Path) -> dict[str, Any]:
+def guard_shared_plugin_states(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Every set keeps its plugin states shared, and no second way to copy them exists."""
     violations: list[dict[str, Any]] = []
     shared: dict[str, list[str]] = {}
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
     for spec in SHIPPING_PLUGIN_SETS:
         path = root / spec["path"]
         body = None
         if path.is_file():
-            masked = strip_blood_comments_and_strings(path.read_text(encoding="utf-8", errors="replace"))
+            masked = cache.masked(path)
             body = extract_struct_body(masked, spec["slots_struct"])
         if body is None:
             violations.append({
@@ -1376,27 +1540,35 @@ def guard_shared_plugin_states(root: Path) -> dict[str, Any]:
             })
 
     custom = root / "targets/pe/src/custom_player_text.blood"
-    if not custom.is_file() or "Option<std.Cow<@N.SimState>>" not in custom.read_text(encoding="utf-8", errors="replace"):
+    if not custom.is_file() or "Option<std.Cow<@N.SimState>>" not in cache.read_text(custom):
         violations.append({
             "rule": "custom_player_state_not_shared",
             "file": "targets/pe/src/custom_player_text.blood",
             "message": "the text of a custom player must keep its plugin states as `Option<std.Cow<@N.SimState>>`",
         })
 
-    files = [p for top in ("packages", "plugins", "targets") if (root / top).is_dir() for p in sorted((root / top).glob("*/src/*.blood"))]
-    for path in files:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "_tables" not in text:
-            continue
-        masked = strip_blood_comments_and_strings(text)
-        for m in HANDOVER_RE.finditer(masked):
-            violations.append({
-                "rule": "table_handover",
-                "file": path.relative_to(root).as_posix(),
-                "line": masked.count("\n", 0, m.start()) + 1,
-                "fn": m.group(1),
-                "message": f"`fn {m.group(1)}` hands tables between copies; keep them in `std.Cow` instead",
-            })
+    for top in ("packages", "plugins", "targets"):
+        for path, rel in cache.blood_files(top):
+            parts = rel.split("/")
+            if len(parts) != 4 or parts[2] != "src":
+                continue
+            text = cache.read_text(path)
+            if (
+                "without_tables" not in text
+                and "take_tables" not in text
+                and "move_tables" not in text
+                and "hand_tables" not in text
+            ):
+                continue
+            masked = cache.masked(path)
+            for m in HANDOVER_RE.finditer(masked):
+                violations.append({
+                    "rule": "table_handover",
+                    "file": rel,
+                    "line": masked.count("\n", 0, m.start()) + 1,
+                    "fn": m.group(1),
+                    "message": f"`fn {m.group(1)}` hands tables between copies; keep them in `std.Cow` instead",
+                })
 
     return {
         "guard": "4_shared_plugin_states",
@@ -1501,6 +1673,7 @@ def guard_blood_lint_config(root: Path) -> dict[str, Any]:
 def guard_temp_view_index_projection(
     root: Path,
     strict_temp_view: bool = False,
+    file_cache: _BloodFileCache | None = None,
 ) -> dict[str, Any]:
     """Catch `<expr>.view()[<idx>].<field>` in hot packages (packages/interface, world, render, plugins)."""
     violations: list[dict[str, Any]] = []
@@ -1508,24 +1681,21 @@ def guard_temp_view_index_projection(
     scanned_files = 0
     hits_by_file: Counter[str] = Counter()
     all_hits: list[dict[str, Any]] = []
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
-    blood_files: list[Path] = []
+    blood_files: list[tuple[Path, str]] = []
     for sub in HOT_TEMP_VIEW_ROOTS:
-        base = root / sub
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*.blood")):
+        for p, rel in cache.blood_files(sub):
             if p.name.endswith("_tests.blood"):
                 continue
-            blood_files.append(p)
+            blood_files.append((p, rel))
 
-    for path in blood_files:
+    for path, rel in blood_files:
         scanned_files += 1
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = cache.read_text(path)
         if ".view()[" not in text and ".view() [" not in text:
             continue
-        masked = strip_blood_comments_and_strings(text)
+        masked = cache.masked(path)
         lines = text.splitlines()
         masked_lines = masked.splitlines()
         for idx, mline in enumerate(masked_lines):
@@ -1769,51 +1939,53 @@ def _extract_const_str_array(text: str, const_name: str) -> list[tuple[str, int]
 # Guard 7: Core-to-Plugin Dependency Hygiene (`AGENTS.md` Hard Invariant 1)
 # ---------------------------------------------------------------------------
 
-def guard_core_plugin_dependency_hygiene(root: Path) -> dict[str, Any]:
+def guard_core_plugin_dependency_hygiene(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Ensure core `packages/*` (excl. `pe-stock`, `pe-verify`) never add deps on `plugins/*`."""
     violations: list[dict[str, Any]] = []
     notes: list[str] = []
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
     plugin_names: dict[str, str] = {}
-    plugins_dir = root / "plugins"
-    if plugins_dir.is_dir():
-        for mp in sorted(plugins_dir.glob("*/package.blood")):
-            pkg_name, _ = _parse_package_manifest(mp.read_text(encoding="utf-8", errors="replace"))
+    for mp, rel in cache.blood_files("plugins"):
+        if rel.count("/") == 2 and rel.endswith("/package.blood"):
+            pkg_name, _ = _parse_package_manifest(cache.read_text(mp))
             if pkg_name:
                 plugin_names[pkg_name] = mp.parent.name
 
     scanned_pkgs: set[str] = set()
     legacy_seen: set[tuple[str, str]] = set()
-    packages_dir = root / "packages"
-    if packages_dir.is_dir():
-        for mp in sorted(packages_dir.glob("*/package.blood")):
-            rel = mp.relative_to(root).as_posix()
-            text = mp.read_text(encoding="utf-8", errors="replace")
-            pkg_name, deps = _parse_package_manifest(text)
-            if not pkg_name:
-                pkg_name = mp.parent.name
-            if pkg_name in CORE_PLUGIN_HYGIENE_EXCLUDED or mp.parent.name in CORE_PLUGIN_HYGIENE_EXCLUDED:
+    for mp, rel in cache.blood_files("packages"):
+        if rel.count("/") != 2 or not rel.endswith("/package.blood"):
+            continue
+        text = cache.read_text(mp)
+        pkg_name, deps = _parse_package_manifest(text)
+        if not pkg_name:
+            pkg_name = mp.parent.name
+        if pkg_name in CORE_PLUGIN_HYGIENE_EXCLUDED or mp.parent.name in CORE_PLUGIN_HYGIENE_EXCLUDED:
+            continue
+        scanned_pkgs.add(pkg_name)
+        for dep_name, line_no in deps:
+            if dep_name not in plugin_names:
                 continue
-            scanned_pkgs.add(pkg_name)
-            for dep_name, line_no in deps:
-                if dep_name not in plugin_names:
-                    continue
-                pair = (pkg_name, dep_name)
-                if pair in LEGACY_CORE_TO_PLUGIN_DEPS:
-                    legacy_seen.add(pair)
-                    continue
-                violations.append({
-                    "rule": "core_depends_on_plugin",
-                    "file": rel,
-                    "line": line_no,
-                    "package": pkg_name,
-                    "plugin": dep_name,
-                    "message": (
-                        f"core package `{pkg_name}` must not depend on plugin `{dep_name}` "
-                        f"(plugins/{plugin_names[dep_name]}); see AGENTS.md Hard Invariant 1 "
-                        f"('Core never imports plugins' — communicate via `pe-plugin` traits/services)"
-                    ),
-                })
+            pair = (pkg_name, dep_name)
+            if pair in LEGACY_CORE_TO_PLUGIN_DEPS:
+                legacy_seen.add(pair)
+                continue
+            violations.append({
+                "rule": "core_depends_on_plugin",
+                "file": rel,
+                "line": line_no,
+                "package": pkg_name,
+                "plugin": dep_name,
+                "message": (
+                    f"core package `{pkg_name}` must not depend on plugin `{dep_name}` "
+                    f"(plugins/{plugin_names[dep_name]}); see AGENTS.md Hard Invariant 1 "
+                    f"('Core never imports plugins' — communicate via `pe-plugin` traits/services)"
+                ),
+            })
 
     # Emit tighten notes whenever a legacy Wave B1 core->plugin dep has been eliminated.
     for core_pkg, dep_name in sorted(LEGACY_CORE_TO_PLUGIN_DEPS):
@@ -1842,10 +2014,14 @@ def guard_core_plugin_dependency_hygiene(root: Path) -> dict[str, Any]:
 # Guard 8: Shipped Player Manifest Purity (`AGENTS.md` Hard Invariant 3)
 # ---------------------------------------------------------------------------
 
-def guard_player_manifest_purity(root: Path) -> dict[str, Any]:
+def guard_player_manifest_purity(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Forbid `pe.ffi.codecs` and new author/test plugins in shipped player manifests & NEEDS lists."""
     violations: list[dict[str, Any]] = []
     notes: list[str] = []
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
     checked_targets: set[str] = set()
     legacy_seen: set[tuple[str, str]] = set()
@@ -1911,32 +2087,29 @@ def guard_player_manifest_purity(root: Path) -> dict[str, Any]:
                 "message": f"shipped player manifest `{rel}` not found",
             })
             continue
-        _, deps = _parse_package_manifest(mp.read_text(encoding="utf-8", errors="replace"))
+        _, deps = _parse_package_manifest(cache.read_text(mp))
         _audit_dep_list(target_id, rel, deps)
 
     # Also audit the root desktop binary wrapper manifest when present (hard ceiling 0).
     bin_rel = "targets/player-desktop-bin/package.blood"
     bin_mp = root / bin_rel
     if bin_mp.is_file():
-        _, bin_deps = _parse_package_manifest(bin_mp.read_text(encoding="utf-8", errors="replace"))
+        _, bin_deps = _parse_package_manifest(cache.read_text(bin_mp))
         _audit_dep_list("player-desktop-bin", bin_rel, bin_deps)
 
     # Parse `PLAYER_NEEDS` and `WEB_PLAYER_NEEDS` across `targets/pe/src/custom_player*.blood`.
-    pe_src_dir = root / "targets/pe/src"
     found_consts: set[str] = set()
-    if pe_src_dir.is_dir():
-        for cp in sorted(pe_src_dir.glob("custom_player*.blood")):
-            if cp.name.endswith("_tests.blood"):
+    for cp, rel in cache.blood_files("targets/pe/src"):
+        if rel.count("/") != 3 or not cp.name.startswith("custom_player") or cp.name.endswith("_tests.blood"):
+            continue
+        text = cache.read_text(cp)
+        for const_name in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
+            if const_name not in text:
                 continue
-            rel = cp.relative_to(root).as_posix()
-            text = cp.read_text(encoding="utf-8", errors="replace")
-            for const_name in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
-                if const_name not in text:
-                    continue
-                arr = _extract_const_str_array(text, const_name)
-                if arr is not None:
-                    found_consts.add(const_name)
-                    _audit_dep_list(const_name, rel, arr)
+            arr = _extract_const_str_array(text, const_name)
+            if arr is not None:
+                found_consts.add(const_name)
+                _audit_dep_list(const_name, rel, arr)
 
     for required_const in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
         if required_const not in found_consts:
@@ -2079,11 +2252,15 @@ def _extract_ifdef_markers(text: str) -> list[tuple[str, str, int, str]]:
     return markers
 
 
-def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict[str, Any]]]:
+def _parse_handled_ifdef_tags(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> tuple[set[str], set[str], list[dict[str, Any]]]:
     """Return `(runtime_tags, extra_custom_player_tags, errors)` from `custom_runtime`/`custom_player`."""
     errors: list[dict[str, Any]] = []
     runtime_tags: set[str] = set()
     player_tags: set[str] = set()
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
     cr_path = root / "targets/pe/src/custom_runtime.blood"
     if not cr_path.is_file():
@@ -2093,14 +2270,15 @@ def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict
             "message": "targets/pe/src/custom_runtime.blood not found",
         })
     else:
-        cr_text = cr_path.read_text(encoding="utf-8", errors="replace")
+        cr_text = cache.read_text(cr_path)
         effects = _extract_const_str_array(cr_text, "OPTIONAL_RUNTIME_EFFECTS")
         if effects is None and re.search(r"\bfn runtime_for_plugins\b", cr_text):
             # The markers of any plugin are followed, so a name is right when such a plugin exists.
-            for manifest in sorted((root / "plugins").glob("*/package.blood")):
-                named = re.search(r'name:\s*"(pe-[A-Za-z0-9_-]+)"', manifest.read_text(encoding="utf-8", errors="replace"))
-                if named:
-                    runtime_tags.add(named.group(1))
+            for manifest, rel in cache.blood_files("plugins"):
+                if rel.count("/") == 2 and rel.endswith("/package.blood"):
+                    named = re.search(r'name:\s*"(pe-[A-Za-z0-9_-]+)"', cache.read_text(manifest))
+                    if named:
+                        runtime_tags.add(named.group(1))
         elif effects is None:
             errors.append({
                 "rule": "optional_runtime_effects_missing",
@@ -2110,7 +2288,7 @@ def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict
         else:
             for eff, _ in effects:
                 runtime_tags.add(eff if eff.startswith("pe-") else f"pe-{eff}")
-        cr_clean = _strip_blood_comments_keep_strings(cr_text)
+        cr_clean = cache.comments_stripped(cr_path)
         # A shared rendering capability can have multiple providers and
         # no package of its own. Check only named production constants.
         runtime_tags.update(re.findall(
@@ -2122,7 +2300,7 @@ def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict
 
     cp_path = root / "targets/pe/src/custom_player.blood"
     if cp_path.is_file():
-        cp_clean = _strip_blood_comments_keep_strings(cp_path.read_text(encoding="utf-8", errors="replace"))
+        cp_clean = cache.comments_stripped(cp_path)
         for m in re.finditer(r'runtime_without_effect\s*\([^,\n]+,\s*"(pe-[A-Za-z0-9_-]+)"\s*\)', cp_clean):
             player_tags.add(m.group(1))
         for m in re.finditer(r'"//\s*#if\s+(pe-[A-Za-z0-9_-]+)"', cp_clean):
@@ -2131,10 +2309,14 @@ def _parse_handled_ifdef_tags(root: Path) -> tuple[set[str], set[str], list[dict
     return runtime_tags, player_tags, errors
 
 
-def guard_custom_player_ifdef_completeness(root: Path) -> dict[str, Any]:
+def guard_custom_player_ifdef_completeness(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Verify every `// #if pe-*` block in `packages/` & `targets/` is balanced and handled."""
     violations: list[dict[str, Any]] = []
-    runtime_tags, custom_player_tags, parse_errors = _parse_handled_ifdef_tags(root)
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
+    runtime_tags, custom_player_tags, parse_errors = _parse_handled_ifdef_tags(root, file_cache=cache)
     violations.extend(parse_errors)
     all_handled_tags = runtime_tags | custom_player_tags
 
@@ -2143,15 +2325,11 @@ def guard_custom_player_ifdef_completeness(root: Path) -> dict[str, Any]:
     tags_used: set[str] = set()
 
     for top in ("packages", "targets"):
-        base = root / top
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*.blood")):
+        for path, rel in cache.blood_files(top):
             scanned_files += 1
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if "#if" not in text and "#endif" not in text:
+            text = cache.read_text(path)
+            if "pe-" not in text or ("#if" not in text and "#endif" not in text):
                 continue
-            rel = path.relative_to(root).as_posix()
             markers = _extract_ifdef_markers(text)
             if not markers:
                 continue
@@ -2341,6 +2519,7 @@ def _has_preindexed_asset_map(fn_body_masked: str, loop_start: int, loop_prefix:
 def guard_no_dormant_hot_scans(
     root: Path,
     strict_hot_scans: bool = False,
+    file_cache: _BloodFileCache | None = None,
 ) -> dict[str, Any]:
     """Catch un-pre-indexed `.settings` JSON parses in entity loops and `ObjectRow` loop value copies."""
     violations: list[dict[str, Any]] = []
@@ -2349,27 +2528,24 @@ def guard_no_dormant_hot_scans(
     json_parse_violations = 0
     obj_row_hits_by_key: Counter[tuple[str, str]] = Counter()
     obj_row_sites: list[dict[str, Any]] = []
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
 
-    blood_files: list[Path] = []
+    blood_files: list[tuple[Path, str]] = []
     for sub in DORMANT_HOT_SCAN_ROOTS:
-        base = root / sub
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*.blood")):
+        for p, rel in cache.blood_files(sub):
             if p.name.endswith("_tests.blood"):
                 continue
-            blood_files.append(p)
+            blood_files.append((p, rel))
 
-    for path in blood_files:
+    for path, rel in blood_files:
         scanned_files += 1
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = cache.read_text(path)
         has_parse = "Value.parse" in text and ".settings" in text
         has_inst = "lists.instances[" in text or "lists.instances [" in text
         if not has_parse and not has_inst:
             continue
 
-        masked = _mask_inline_test_blocks(strip_blood_comments_and_strings(text))
+        masked = _mask_inline_test_blocks(cache.masked(path))
         lines = text.splitlines()
         fns = extract_named_functions(text, masked, r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -2545,18 +2721,22 @@ def guard_no_dormant_hot_scans(
 FIXED_TEST_PLACE = re.compile(r'(?:\b(?:let|const)\b[^="]*=\s*\(?|\bFs\.\w+\()b?"(?:/private)?/tmp/')
 
 
-def guard_test_folders(root: Path) -> dict[str, Any]:
+def guard_test_folders(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Tests write into folders of `test_folder`, not into fixed ones that other runs share."""
     violations: list[dict[str, Any]] = []
     scanned = 0
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
     for top in SCAN_ROOTS:
-        for path in sorted((root / top).rglob("*.blood")):
-            rel = path.relative_to(root).as_posix()
-            if "target" in path.relative_to(root).parts:
-                continue
+        for path, rel in cache.blood_files(top, skip_target_dir=True):
             whole = in_test = path.name.endswith("_tests.blood")
             scanned += 1
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            text = cache.read_text(path)
+            if "/tmp/" not in text and (whole or "test_folder.fresh(" not in text):
+                continue
+            for number, line in enumerate(text.splitlines(), 1):
                 if not whole:
                     in_test = line.startswith('test "') or in_test and line != "}"
                 if in_test and not line.lstrip().startswith("//") and FIXED_TEST_PLACE.search(line):
@@ -2594,17 +2774,24 @@ CARD_TURN = re.compile(r"\bcard_turn\.(?:Shared|Alone)\b")
 TEXT_OR_COMMENT = re.compile(r'""".*?"""|^[ \t]*//[^\n]*', re.DOTALL | re.MULTILINE)
 
 
-def guard_card_turns(root: Path) -> dict[str, Any]:
+def guard_card_turns(
+    root: Path,
+    file_cache: _BloodFileCache | None = None,
+) -> dict[str, Any]:
     """Tests that draw wait for their turn, so that those which measure time can have the card alone."""
     violations: list[dict[str, Any]] = []
     tests = 0
+    cache = file_cache if file_cache is not None else _BloodFileCache(root)
     for top in SCAN_ROOTS:
-        for path in sorted((root / top).rglob("*.blood")):
-            if "target" in path.relative_to(root).parts:
+        for path, rel in cache.blood_files(top, skip_target_dir=True):
+            raw_text = cache.read_text(path)
+            if "WgpuRaw" not in raw_text and "discover_native_player_bin(" not in raw_text:
+                continue
+            if '\ntest "' not in raw_text and not raw_text.startswith('test "'):
                 continue
             whole = path.name.endswith("_tests.blood")
             # Shaders and comments keep their line breaks and lose the rest.
-            text = TEXT_OR_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), path.read_text(encoding="utf-8"))
+            text = TEXT_OR_COMMENT.sub(lambda m: "\n" * m[0].count("\n"), raw_text)
             for test in re.finditer(r'^test "([^\n]*)" \{$.*?^\}$', text, re.DOTALL | re.MULTILINE):
                 if not CARD_IN_TEST.search(test[0]):
                     continue
@@ -2613,7 +2800,7 @@ def guard_card_turns(root: Path) -> dict[str, Any]:
                     continue
                 violations.append({
                     "rule": "card_without_turn" if whole else "card_outside_tests",
-                    "file": path.relative_to(root).as_posix(),
+                    "file": rel,
                     "line": text.count("\n", 0, test.start()) + 1,
                     "message": (
                         "this test draws beside those that measure time: provide `card_turn.Shared`, or `card_turn.Alone` if it measures too"
@@ -2920,6 +3107,26 @@ def run_self_tests(as_json: bool = False) -> int:
         }
         g1_strict = guard_venom_lint(clean_dir, lint_data=lint_lcs_strict, strict_workspace=True)
         check("g1_strict_workspace_catches_legacy_large_copy", not g1_strict["ok"])
+
+        lint_clean_dir_warn = {
+            "schema_version": 1, "count": 1, "errors": 0, "warnings": 1, "advice": 0,
+            "findings": [{
+                "rule": "unused_var", "tier": "correctness", "severity": "warning",
+                "def_name": "pe_kits.demo",
+                "span": {"file": "packages/pe-kits/src/demo.blood", "line": 4},
+                "message": "unused variable",
+            }],
+        }
+        g1_cdir_off = guard_venom_lint(clean_dir, lint_data=lint_clean_dir_warn)
+        g1_cdir_on = guard_venom_lint(
+            clean_dir,
+            lint_data=lint_clean_dir_warn,
+            enforce_clean_dirs=["packages/pe-kits"],
+        )
+        check(
+            "g1_enforce_clean_dirs_catches_extra_dir_warning",
+            g1_cdir_off["ok"] and not g1_cdir_on["ok"] and any(v["rule"] == "targets_warning" for v in g1_cdir_on["violations"]),
+        )
 
         # 2a. Guard 2 catches 45fa6c9bf (`let d = b.view_of()[0u64]` in web_plugins.blood)
         g2_45 = tmp_root / "g2_45fa6c9bf"
@@ -3556,6 +3763,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Guard 3 escape hatch (off by default): downgrade pre-W6-1/W6-2 known plugin dups to advisories",
     )
     parser.add_argument(
+        "--enforce-clean-dirs",
+        nargs="+",
+        default=None,
+        help="Guard 1: additional directory prefixes enforced to have 0 warnings, 0 remove_front_in_loop, and 0 large_copy_struct >= 104 B (targets/ is always enforced)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run fail-first synthetic fault-injection tests for all 12 guards and exit",
@@ -3566,6 +3779,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_self_tests(as_json=args.json)
 
     root = args.root.resolve()
+    file_cache = _BloodFileCache(root)
     results: list[dict[str, Any]] = []
 
     if not args.skip_lint:
@@ -3576,35 +3790,39 @@ def main(argv: list[str] | None = None) -> int:
                 db_dir=args.db,
                 lint_json_path=args.lint_json,
                 strict_workspace=args.strict_workspace_lint,
+                enforce_clean_dirs=args.enforce_clean_dirs,
             )
         )
-    results.append(guard_box_value_copy(root))
+    results.append(guard_box_value_copy(root, file_cache=file_cache))
     results.append(
         guard_plugin_copy_purity(
             root,
             strict_plugins=args.strict_plugins,
             allow_known_plugin_dups=args.allow_known_plugin_dups,
+            file_cache=file_cache,
         )
     )
-    results.append(guard_shared_plugin_states(root))
+    results.append(guard_shared_plugin_states(root, file_cache=file_cache))
     results.append(guard_blood_lint_config(root))
     results.append(
         guard_temp_view_index_projection(
             root,
             strict_temp_view=args.strict_temp_view or args.strict_workspace_lint,
+            file_cache=file_cache,
         )
     )
-    results.append(guard_core_plugin_dependency_hygiene(root))
-    results.append(guard_player_manifest_purity(root))
-    results.append(guard_custom_player_ifdef_completeness(root))
+    results.append(guard_core_plugin_dependency_hygiene(root, file_cache=file_cache))
+    results.append(guard_player_manifest_purity(root, file_cache=file_cache))
+    results.append(guard_custom_player_ifdef_completeness(root, file_cache=file_cache))
     results.append(
         guard_no_dormant_hot_scans(
             root,
             strict_hot_scans=args.strict_workspace_lint,
+            file_cache=file_cache,
         )
     )
-    results.append(guard_test_folders(root))
-    results.append(guard_card_turns(root))
+    results.append(guard_test_folders(root, file_cache=file_cache))
+    results.append(guard_card_turns(root, file_cache=file_cache))
 
     all_ok = all(r["ok"] for r in results)
     if args.json:

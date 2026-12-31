@@ -135,20 +135,24 @@ def validate_manifest(discovered: dict[str, list[str]]) -> list[str]:
     return errors
 
 
-def run_venom_test(test_filter: str, db_dir: Path, timeout: int) -> tuple[int, float, str]:
+def run_venom_tests(
+    test_filters: list[str],
+    timeout: int,
+) -> tuple[int, float, dict | None, str]:
     env = release_env.tool_environment(os.environ)
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    store_args = release_env.venom_store_args(env, slot="test")
     venom = env["VENOM_BIN"]
     cmd = [
         venom,
         "test",
         "--release",
-        "--db",
-        str(db_dir),
+        *store_args,
+        "--format=json",
         "packages/pe-verify",
-        "-k",
-        test_filter,
     ]
+    for tf in test_filters:
+        cmd.extend(["-k", tf])
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
@@ -159,8 +163,16 @@ def run_venom_test(test_filter: str, db_dir: Path, timeout: int) -> tuple[int, f
         timeout=timeout,
     )
     dt = time.monotonic() - t0
-    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    return proc.returncode, dt, combined
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    parsed: dict | None = None
+    if stdout.strip():
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            parsed = None
+    combined = stdout + "\n" + stderr
+    return proc.returncode, dt, parsed, combined
 
 
 def main() -> int:
@@ -212,10 +224,7 @@ def main() -> int:
         print("No faults matched selection.", file=sys.stderr)
         return 2
 
-    db_dir = Path(os.environ.get("VENOM_DB") or ROOT / "target/venom-db")
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    # Deduplicate test executions while reporting every individual mutation gate.
+    # Deduplicate test executions and run all selected tests in a single Venom invocation.
     by_test: dict[str, list[dict]] = {}
     for f in selected:
         by_test.setdefault(f["test"], []).append(f)
@@ -225,9 +234,31 @@ def main() -> int:
     t_start = time.monotonic()
 
     print(f"==> Verifying {len(selected)} fail-first Venom verify.breaks mutation gate(s)...")
+    test_filters = list(by_test.keys())
+    rc, dt, parsed, out = run_venom_tests(test_filters, args.timeout)
+    choices = parsed.get("choices", []) if isinstance(parsed, dict) else []
+    batch_ok = (
+        rc == 0
+        and isinstance(parsed, dict)
+        and int(parsed.get("failed", 0)) == 0
+        and int(parsed.get("refused", 0)) == 0
+        and int(parsed.get("executed", 0)) >= len(test_filters)
+    )
+    printed_batch_tail = False
+
     for test_filter, group in by_test.items():
-        rc, dt, out = run_venom_test(test_filter, db_dir, args.timeout)
-        ok = rc == 0 and "failed=0" in out and "executed=0" not in out
+        matched = [c for c in choices if test_filter in str(c.get("name", ""))]
+        if matched:
+            ok = all(
+                not c.get("refusal")
+                and isinstance(c.get("observation"), dict)
+                and c["observation"].get("stop") == "Complete"
+                and int(c["observation"].get("ran", 0)) >= 1
+                for c in matched
+            ) and (batch_ok or rc == 0)
+        else:
+            ok = False
+
         for f in group:
             status = "caught" if ok else "failed"
             results.append(
@@ -248,8 +279,22 @@ def main() -> int:
                 failed += 1
                 print(f"  FAIL   [{f['package']}] {f['name']} (rc={rc}, {dt:.1f}s)", file=sys.stderr)
         if not ok:
-            for line in out.strip().splitlines()[-15:]:
-                print(f"    | {line}", file=sys.stderr)
+            detail_lines = []
+            for c in matched:
+                if c.get("refusal"):
+                    detail_lines.append(f"refused: {c['refusal']}")
+                obs = c.get("observation") or {}
+                for field in ("detail", "stderr", "stdout"):
+                    val = str(obs.get(field) or "").strip()
+                    if val:
+                        detail_lines.extend(val.splitlines()[-10:])
+            if detail_lines:
+                for line in detail_lines[-15:]:
+                    print(f"    | {line}", file=sys.stderr)
+            elif not printed_batch_tail:
+                printed_batch_tail = True
+                for line in out.strip().splitlines()[-15:]:
+                    print(f"    | {line}", file=sys.stderr)
 
     elapsed = time.monotonic() - t_start
     print(f"Fault check complete: {len(selected) - failed}/{len(selected)} caught in {elapsed:.1f}s.")

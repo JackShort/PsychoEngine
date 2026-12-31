@@ -5,10 +5,10 @@ import {spawn} from 'node:child_process'
 
 const harness=new URL('../runtime/harness.mjs',import.meta.url).href
 const start=(code,stdio=['ignore','pipe','inherit'])=>
-  spawn(process.execPath,['--input-type=module','--eval',`import {heartbeat} from '${harness}';const moved=heartbeat('load');${code}`],{stdio})
+  spawn(process.execPath,['--input-type=module','--eval',`import {heartbeat} from '${harness}';const moved=heartbeat('load',50);${code}`],{stdio})
 
 test('a harness tells how far it has got, and its reports keep nothing alive',async()=>{
-  const child=start(`moved('route');moved();setTimeout(()=>console.log('done'),1500)`)
+  const child=start(`moved('route');moved();setTimeout(()=>console.log('done'),130)`)
   let text=''
   child.stdout.setEncoding('utf8').on('data',part=>text+=part)
   const [code]=await once(child,'close')

@@ -1,4 +1,6 @@
 """Comprehensive Pure-Venom release packaging, signing, install.sh, pin & rollback tests."""
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -32,6 +34,20 @@ import signing
 import stage_host
 import tasks
 import trial
+
+
+_SHARED_KEY_DIR = None
+_SHARED_KEY_PATH = None
+
+
+def _shared_fixture_key():
+    """Generate one ephemeral 3072-bit RSA test key per test process instead of per test."""
+    global _SHARED_KEY_DIR, _SHARED_KEY_PATH
+    if _SHARED_KEY_PATH is None or not _SHARED_KEY_PATH.is_file():
+        _SHARED_KEY_DIR = tempfile.TemporaryDirectory(prefix="pe-release-venom-key-")
+        atexit.register(_SHARED_KEY_DIR.cleanup)
+        _SHARED_KEY_PATH = signing.fixture_key(Path(_SHARED_KEY_DIR.name))
+    return _SHARED_KEY_PATH
 
 
 def make_macho_arm64(extra=b""):
@@ -342,8 +358,11 @@ class MacOSRuntimeTests(unittest.TestCase):
                 )
 
             build(common, "int shared(void) { return 21; }")
-            build(enc, "int shared(void); int encode(void) { return shared(); }", common)
-            build(dec, "int shared(void); int decode(void) { return shared(); }", common)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_enc = pool.submit(build, enc, "int shared(void); int encode(void) { return shared(); }", common)
+                f_dec = pool.submit(build, dec, "int shared(void); int decode(void) { return shared(); }", common)
+                f_enc.result()
+                f_dec.result()
             build(player, "int encode(void), decode(void); int main(void) { return encode()+decode()!=42; }", enc, dec)
             with patch.object(macos_runtime, "prefix", side_effect=lambda package: root / package):
                 receipts = macos_runtime.relocate(player)
@@ -488,19 +507,43 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
     def test_full_matrix_assembly_signing_tamper_and_local_install_pin_rollback(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
-            key_dir = base / "keys"
-            key_dir.mkdir()
-            key = signing.fixture_key(key_dir)
+            key = _shared_fixture_key()
 
             release_store = base / "releases"
             release_store.mkdir()
 
-            # 1. Assemble ALL THREE locked shipping targets (macos-arm64, linux-x64 glibc, windows-x64).
-            v1_assets, r1 = self._assemble_version(
-                release_store, key, "0.1.0",
-                targets=("macos-arm64", "linux-x64", "windows-x64"),
-                support_guard=True,
+            host_arch = f"{platform.system()}-{platform.machine()}"
+            host_target = (
+                "macos-arm64" if host_arch == "Darwin-arm64"
+                else "linux-x64" if host_arch == "Linux-x86_64"
+                else None
             )
+
+            # 1. Assemble ALL THREE locked shipping targets (macos-arm64, linux-x64 glibc, windows-x64),
+            # overlapped with v0.2.0 (support_guard=False) when running live POSIX install checks.
+            if host_target is not None:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(
+                        self._assemble_version,
+                        release_store, key, "0.1.0",
+                        targets=("macos-arm64", "linux-x64", "windows-x64"),
+                        support_guard=True,
+                    )
+                    f2 = pool.submit(
+                        self._assemble_version,
+                        release_store, key, "0.2.0",
+                        targets=(host_target,),
+                        support_guard=False,
+                    )
+                    v1_assets, r1 = f1.result()
+                    v2_assets, _ = f2.result()
+            else:
+                v1_assets, r1 = self._assemble_version(
+                    release_store, key, "0.1.0",
+                    targets=("macos-arm64", "linux-x64", "windows-x64"),
+                    support_guard=True,
+                )
+                v2_assets = None
             self.assertEqual(r1["toolchain"], "venom")
             self.assertEqual(sorted(r1["packages"].keys()), ["linux-x64", "macos-arm64", "windows-x64"])
 
@@ -555,17 +598,8 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
                 signing.check(tamper_dir, tamper_dir / "signing-public.pem")
 
             # 2. Live POSIX install.sh into isolated temp HOME (no dev tools on PATH!).
-            host_arch = f"{platform.system()}-{platform.machine()}"
-            if host_arch not in ("Darwin-arm64", "Linux-x86_64"):
+            if host_target is None:
                 return
-            host_target = "macos-arm64" if host_arch == "Darwin-arm64" else "linux-x64"
-
-            # Assemble v2 with support_guard=False to ALSO prove atomic POSIX lockdir fallback works!
-            v2_assets, _ = self._assemble_version(
-                release_store, key, "0.2.0",
-                targets=(host_target,),
-                support_guard=False,
-            )
             (release_store / "latest").write_text("v0.2.0\n", encoding="utf-8")
 
             fake_home = base / "empty home"
@@ -766,8 +800,7 @@ class MultiHostStageAndWindowsPackagingTests(unittest.TestCase):
                 )
 
             # Assemble a fixture windows-x64 zip with native MSVC triple and verify all companion DLLs + authoring worker enter it.
-            (base / "keys").mkdir()
-            key = signing.fixture_key(base / "keys")
+            key = _shared_fixture_key()
             work = base / "inputs"
             player_dir = work / "client"
             player_dir.mkdir(parents=True)

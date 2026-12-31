@@ -14,24 +14,55 @@ priv fn model_build(root: str, args: str) -> str needs { std.sys.Threads, ModelP
     }
 }
 
+priv fn verify_recipe_shard(shard: u64, total_shards: u64)
+needs { std.sys.Fs, pe_script.LibraryScripts, std.test.Asserts } {
+    let folder = "plugins/modeler/recipes"
+    let raw = std.sys.Fs.read_text("$folder/documents.json") catch { _ => { assert false; return } }
+    let known = std.json.Value.parse(raw) catch { _ => { assert false; return } }
+    let library = script_libraries()
+    let wrong: Vec<str> = []
+    let total = 0u64
+    let checked = 0u64
+    if known is .Object { keys, values } {
+        total = keys.len()
+        for i in 0u64..keys.len() {
+            if i % total_shards != shard { continue }
+            let source = std.sys.Fs.read_text("$folder/${keys[i]}.venom") catch { _ => { assert false; return } }
+            let told = match pe_script.LibraryScripts.call(library[0u64], source, "{}") {
+                .Ok(t) => t.clone()
+                .Err(_) => "refused"
+            }
+            let got = "{\"digest\":\"${blake(told)}\",\"bytes\":${told.len()}}"
+            if got != std.json.encode(values[i]) { wrong.push("\"${keys[i]}\":$got") }
+            checked += 1u64
+        }
+    }
+    assert std.text.join(wrong, ",\n") == ""
+    assert total == 17u64
+    assert checked > 0u64
+}
+
 test "every recipe gives the document that it always gave" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live } {
-        let folder = "plugins/modeler/recipes"
-        let known = std.json.Value.parse(std.sys.Fs.read_text("$folder/documents.json")?)?
-        let library = script_libraries()
-        let wrong: Vec<str> = []
-        let count = 0u64
-        if known is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                let source = std.sys.Fs.read_text("$folder/${keys[i]}.venom")?
-                let told = match pe_script.LibraryScripts.call(library[0u64], source, "{}") { .Ok(t) => t.clone(), .Err(_) => "refused" }
-                let got = "{\"digest\":\"${blake(told)}\",\"bytes\":${told.len()}}"
-                if got != std.json.encode(values[i]) { wrong.push("\"${keys[i]}\":$got") }
-                count += 1u64
-            }
-        }
-        assert std.text.join(wrong, ",\n") == ""
-        assert count == 17u64
+        verify_recipe_shard(0u64, 4u64)
+    }
+}
+
+test "every recipe gives the document that it always gave (shard 2/4)" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live } {
+        verify_recipe_shard(1u64, 4u64)
+    }
+}
+
+test "every recipe gives the document that it always gave (shard 3/4)" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live } {
+        verify_recipe_shard(2u64, 4u64)
+    }
+}
+
+test "every recipe gives the document that it always gave (shard 4/4)" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live } {
+        verify_recipe_shard(3u64, 4u64)
     }
 }
 

@@ -12,7 +12,7 @@ function journal(){
   const commit=(message,ops)=>{rows.push({revision:'r'+rows.length,parent:head(),message,ops});return head()}
   const runPe=async(op,args)=>{
     log.push([op,args])
-    await new Promise(r=>setTimeout(r,2))
+    await new Promise(r=>refuse.stepDelay?setTimeout(r,refuse.stepDelay):setImmediate(r))
     if(op==='session.attach')return {revision:head()}
     if(op==='scene.patch'){
       if(args.base!==head())throw Error('revision_conflict')
@@ -154,7 +154,7 @@ test('a newest state that the game cannot show leaves the project and the pictur
 })
 
 test('a hand that meets an agent just then writes on top of it',async()=>{
-  const j=journal()
+  const j=journal();j.refuse.stepDelay=2
   const task=j.act({...move('Moved Desk',1),seen:'r0',was:{desk:{name:'Desk',translation:[0,0,0]}}})
   await new Promise(r=>setTimeout(r,1));j.commit('An agent',[move('',5).ops[0]])
   assert.equal((await task).did,'Moved Desk, after somebody else had moved it')
@@ -194,7 +194,7 @@ test('the list of what can be placed has the models and prefabs, and their sizes
 })
 
 test('edits that come while the game builds are written at once and shown together',async()=>{
-  const j=journal();j.refuse.slow=400
+  const j=journal();j.refuse.slow=50
   const built=()=>j.log.filter(([op])=>op==='build.create').map(([,a])=>a.revision)
   const all=[1,2,3,4].map(x=>j.act(move('Step '+x,x)))
   const undo=j.act({op:'undo'})
@@ -206,7 +206,7 @@ test('edits that come while the game builds are written at once and shown togeth
 
 test('of edits that are shown together only the one that fails goes back',async()=>{
   const j=journal()
-  j.refuse.build='r4';j.refuse.slow=400
+  j.refuse.build='r4';j.refuse.slow=50
   const all=await Promise.all([1,2,3,4].map(x=>j.act(move('Step '+x,x))))
   assert.deepEqual(all.map(r=>Boolean(r.ok)),[true,true,true,false])
   assert.match(all[3].error,/cannot be built/);assert.equal(all[3].rolledBack,true)
@@ -219,13 +219,13 @@ const builds=j=>j.log.filter(([op])=>op==='build.create').map(([,a])=>a.revision
 const applied=j=>j.log.filter(([op])=>op==='runtime.apply').map(([,a])=>a.build)
 
 test('a move shows before its build is finished',async()=>{
-  const j=journal();j.refuse.draft=false;j.refuse.slow=600
+  const j=journal();j.refuse.draft=false;j.refuse.slow=80
   const first=await j.act(move('Moved desk',1))
   assert.equal(first.ok,true);assert.deepEqual(j.live(),{build:'b_r1',revision:'r1'})
   // Two more while the first is built. Only the newest is built after it.
   await j.act(move('Moved desk',2));await j.act(move('Moved desk',3))
   assert.deepEqual(builds(j),['r1'],'one build at a time')
-  await until(()=>builds(j).length===2);await new Promise(r=>setTimeout(r,800))
+  await until(()=>builds(j).length===2);await new Promise(r=>setTimeout(r,120))
   assert.deepEqual(builds(j),['r1','r3']);assert.deepEqual(applied(j),['b_r1','b_r2','b_r3'],'nothing is shown twice')
   assert.deepEqual(j.told,[]);assert.equal(j.rows.length,4)
   // One step for undo each.
@@ -235,8 +235,8 @@ test('a move shows before its build is finished',async()=>{
 
 test('a change goes back if its build fails or gets another ID',async()=>{
   for(const kind of ['build','other']){
-    const j=journal();j.refuse.draft=false;j.refuse.slow=30;j.refuse[kind]='r2'
-    await j.act(move('Moved desk',1));await until(()=>builds(j).length===1);await new Promise(r=>setTimeout(r,60))
+    const j=journal();j.refuse.draft=false;j.refuse.slow=20;j.refuse[kind]='r2'
+    await j.act(move('Moved desk',1));await until(()=>builds(j).length===1);await new Promise(r=>setTimeout(r,40))
     assert.equal((await j.act(move('Moved lamp',2))).ok,true,'it shows first')
     await until(()=>j.told.length===1)
     assert.match(j.told[0].error,kind==='build'?/^"Moved lamp" was taken back, because the project can't be built \(cannot be built\)/:/^"Moved lamp" was taken back, because the project looks different once it is built/)
@@ -261,11 +261,11 @@ test('what others wrote stays in the project if it cannot be built',async()=>{
 })
 
 test('a change that needs its build does not wait for the one behind',async()=>{
-  const j=journal();j.refuse.draft=false;j.refuse.slow=80
+  const j=journal();j.refuse.draft=false;j.refuse.slow=30
   await j.act(move('Moved desk',1))
   j.refuse.draft=true;j.refuse.slow=0;j.refuse.other='r1'
   assert.equal((await j.act(move('Another shape',2))).build,'b_r2')
-  await new Promise(r=>setTimeout(r,150))
+  await new Promise(r=>setTimeout(r,60))
   assert.deepEqual(j.told,[],'a finished build has taken its place');assert.equal(j.rows.length,3)
 })
 

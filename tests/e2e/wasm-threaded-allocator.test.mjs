@@ -5,6 +5,7 @@
 // stressing it across Node.js worker_threads sharing a WebAssembly.Memory.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -409,13 +410,69 @@ pub fn t_str_cmp(a: [u8], b: [u8]) -> i32 {
 }
 `
 
+function resolveBloodCacheDir() {
+  const raw = (process.env.BLOOD_CACHE_DIR || '').trim()
+  if (raw) {
+    const resolved = path.resolve(raw)
+    const rel = path.relative(ROOT, resolved)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return resolved
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir()
+  if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'psychoengine-blood')
+  }
+  const xdg = (process.env.XDG_CACHE_HOME || '').trim()
+  return path.join(xdg || path.join(home, '.cache'), 'psychoengine-blood')
+}
+
+function resolveVenomBinPath() {
+  const explicit = (process.env.VENOM_BIN || '').trim()
+  if (explicit) return explicit
+  const pinPath = path.join(ROOT, 'scripts/venom.pin')
+  if (fs.existsSync(pinPath)) {
+    const nameLine = fs.readFileSync(pinPath, 'utf8').split(/\r?\n/).find(l => l.startsWith('name='))
+    if (nameLine) {
+      const home = process.env.HOME || process.env.USERPROFILE || os.homedir()
+      const exe = process.platform === 'win32' ? 'venom.exe' : 'venom'
+      return path.join(home, '.blood', 'toolchains', nameLine.slice(5).trim(), exe)
+    }
+  }
+  return ''
+}
+
+function fixtureCacheKey(optArgs, outName, pkgManifest) {
+  const h = createHash('sha256')
+  h.update('wasm-threaded-allocator-fixture-v1\n')
+  h.update(`opt=${optArgs}\nout=${outName}\n`)
+  h.update('pkg:\n'); h.update(pkgManifest)
+  h.update('src:\n'); h.update(TEST_SOURCE)
+  for (const rel of [
+    'scripts/wasm_stage.py',
+    'scripts/wasm_threads.py',
+    'scripts/wasm_threads.ll',
+    'scripts/wasm-threads.flags',
+    'scripts/venom.pin',
+  ]) {
+    const fp = path.join(ROOT, rel)
+    if (fs.existsSync(fp)) {
+      h.update(`file:${rel}\n`)
+      h.update(fs.readFileSync(fp))
+    }
+  }
+  const vbin = resolveVenomBinPath()
+  h.update(`venom_bin:${vbin}\n`)
+  if (vbin && fs.existsSync(vbin)) {
+    const st = fs.statSync(vbin)
+    h.update(`venom_stat:${st.size}:${Math.trunc(st.mtimeMs)}\n`)
+  }
+  for (const k of ['BLOOD_STD_STORE', 'BLOOD_LIBLLVM', 'BLOOD_CC', 'BLOOD_WASM_LD', 'PE_WASM_THREADS_FLAGS']) {
+    h.update(`env:${k}=${process.env[k] || ''}\n`)
+  }
+  return h.digest('hex')
+}
+
 function buildFixture(tmpDir, optArgs, outName) {
-  const proj = path.join(tmpDir, 'proj')
-  const db = path.join(tmpDir, 'db-' + outName.replace(/\W+/g, '_'))
-  if (!fs.existsSync(proj)) {
-    fs.mkdirSync(path.join(proj, 'src'), {recursive: true})
-    fs.writeFileSync(path.join(proj, 'workspace.blood'), 'Workspace { members: ["."] }\n')
-    fs.writeFileSync(path.join(proj, 'package.blood'), `Package {
+  const pkgManifest = `Package {
     name: "a5c2test"
     caps: []
     deps: []
@@ -424,7 +481,24 @@ function buildFixture(tmpDir, optArgs, outName) {
         wasm: Link { ld_flags: ["--export-memory"] }
     }
 }
-`)
+`
+  const useCache = process.env.PE_WASM_FIXTURE_CACHE !== '0'
+  let cacheFile = null
+  if (useCache) {
+    const key = fixtureCacheKey(optArgs, outName, pkgManifest)
+    const cacheDir = path.join(resolveBloodCacheDir(), 'wasm-test-fixtures', key)
+    cacheFile = path.join(cacheDir, outName)
+    if (fs.existsSync(cacheFile)) {
+      const cached = fs.readFileSync(cacheFile)
+      if (cached.length >= 8) return cached
+    }
+  }
+  const proj = path.join(tmpDir, 'proj')
+  const db = path.join(tmpDir, 'db-' + outName.replace(/\W+/g, '_'))
+  if (!fs.existsSync(proj)) {
+    fs.mkdirSync(path.join(proj, 'src'), {recursive: true})
+    fs.writeFileSync(path.join(proj, 'workspace.blood'), 'Workspace { members: ["."] }\n')
+    fs.writeFileSync(path.join(proj, 'package.blood'), pkgManifest)
     fs.writeFileSync(path.join(proj, 'src', 'lib.blood'), TEST_SOURCE)
   }
   const outPath = path.join(tmpDir, outName)
@@ -442,7 +516,16 @@ function buildFixture(tmpDir, optArgs, outName) {
     ],
     {cwd: proj, stdio: 'pipe'}
   )
-  return fs.readFileSync(outPath)
+  const bytes = fs.readFileSync(outPath)
+  if (cacheFile) {
+    try {
+      fs.mkdirSync(path.dirname(cacheFile), {recursive: true, mode: 0o700})
+      const tmpCache = `${cacheFile}.tmp-${process.pid}-${Date.now()}`
+      fs.writeFileSync(tmpCache, bytes)
+      fs.renameSync(tmpCache, cacheFile)
+    } catch {}
+  }
+  return bytes
 }
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-wasm-a5c2-test-'))
