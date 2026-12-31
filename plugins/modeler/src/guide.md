@@ -335,6 +335,37 @@ pub fn model() needs { Recipe } {
 - **Triangles** add up: 800 pieces of 80 triangles are 64,000. `reduce` the piece first.
 - For places that you do know, such as tiles in rows, `scatter(shapes, places)` takes a list. For hair, leaves and scales that overlap all over, use a `coat`.
 
+## forms
+
+These work on the distance to a surface, so they take any closed shape, whatever its edges look like. Each gives an even mesh of its own, denser than the exact shapes. Use `bevel`, `cut` and `union` wherever those fit: they are exact, light and quick. Reach for these where edges run every way, or for forms that grow.
+
+```venom
+pub fn model() needs { Recipe } {
+    let clay = material("clay", .Plain, color: "#b5633c", roughness: 0.9)
+    let steel = material("steel", .Steel)
+    // The nose keeps a tight seam and the ear a wide one.
+    let head = blend([
+        sphere(0.1),
+        sphere(0.022).center_at([0.0, 0.0, -0.105]),
+        ellipsoid(0.04, 0.12, 0.08).center_at([0.1, 0.05, 0.0]).mirror(.X),
+    ], 0.04, radii: [0.04, 0.006, 0.04]).reduce(5000)
+    part("head", head.on(ground()).paint(clay))
+    // Edges that no single bevel gets around.
+    let grip = union([box(0.1, 0.03, 0.03), box(0.03, 0.09, 0.03), cylinder(0.012, 0.09, axis: .Z)]).soften(0.004)
+    part("grip", grip.on(ground()).shift([0.3, 0.0, 0.0]).paint(clay))
+    let filter = cylinder(0.05, 0.1).lattice(.Gyroid, 0.03, 0.004).reduce(20000)
+    part("filter", filter.on(ground()).shift([-0.3, 0.0, 0.0]).paint(steel))
+}
+```
+
+- **`blend(shapes, radius, radii: […])`**: one radius for each shape. A seam takes the smaller of its two, so `radius` is for the body and a small one keeps a nose, an eyelid or a nail crisp. `minus: [shape]` melts a hollow in, and `minus_radius` is how soft its rim gets.
+- **`soften(radius)`** rounds every edge, those that stand out and those that go in. `inner: 0.0` leaves the ones that go in sharp, `soften(0.0, inner: 0.01)` rounds only those. The radius must stay under half the thinnest wall and half the narrowest gap, or the build says what fits.
+- **`inflate(by)`** grows the shape by that much on every side, or shrinks it by a number below 0. Outer corners get round when it grows. For padding, snow or a glove: `hand.inflate(0.004)`. For a sheet around something, cut the original out of it.
+- **`lattice(kind, size, wall)`** leaves only a lattice inside the shape, one repeat every `size`. `.Gyroid`, `.Diamond` and `.Bubbles` are curved sheets, `.Bars` and `.Braces` round bars. For bone, sponge, coral, foam and printed parts. Keep `wall` between a twentieth and a fifth of `size`. Its surface is called `lattice`, and the outer faces keep their names. It is by far the heaviest of these: a repeat takes some thousand triangles, so give it large repeats and `reduce` it. For a solid core, fill only a shell and add the core.
+- **`warp(by, size, seed:)`** pushes a shape softly to every side, up to `by` and about `size` from one push to the next. For driftwood, old stone, hand-made pots, tentacles. `by` stays under a quarter of `size`. It bends what is there and adds no bumps, which `displace` does. Names and flat faces survive, but the faces are no longer flat.
+- `cell` is the smallest detail that is kept. Leave it out first. A smaller one costs time and triangles with its square.
+- Plain boxes, balls, cylinders, cones, capsules and rings are measured by formula here, so their number of segments does not matter from 5 on. With 3 or 4 they are prisms and pyramids and stay so. After a `cut`, a `bevel` or a `union` their triangles count, so give round things enough segments first.
+
 ## layers
 
 `wear` and `dirt` are enough for most things. Use layers when you want to say what lies on what, such as paint over primer over steel:
@@ -585,7 +616,7 @@ let body = blend([
 ], 0.08).reduce(9000).paint(fur)
 ```
 
-The radius of `blend` is how wide the fillet between two forms gets. Tail, ears and thick legs belong in the same blend, thin or hard things do not. If a small head on a big body looks faceted, `reduce` to more. Compare `front` and `right` with the photo (`reference`) now, before anything else.
+The radius of `blend` is how wide the fillet between two forms gets, and `radii` gives each form its own (`model forms`). Tail, ears and thick legs belong in the same blend, thin or hard things do not. If a small head on a big body looks faceted, `reduce` to more. Compare `front` and `right` with the photo (`reference`) now, before anything else.
 
 **3. The coat.** `paint` takes a shape as the region: what lies inside it gets the color, with a clean curved border and no step. Later ones win.
 

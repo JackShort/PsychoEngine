@@ -1,0 +1,173 @@
+/// Growing, shrinking and rounding whole solids by distance.
+///
+/// Every place a distance away from a solid is a surface of its own: Rossignac and Requicha, "Offsetting
+/// Operations in Solid Modelling" (1986). Growing makes round corners, shrinking keeps sharp ones. Doing one after
+/// the other by the same distance gives the solid back with its corners rounded: those that stand out when it
+/// shrinks first, those that go in when it grows first.
+namespace kernel.organic
+
+/// Of a part's thickness, how much may go.
+priv const DEEPEST: f64 = 0.45
+
+/// A solid whose surface moved outward by a distance, or inward by one below 0.
+priv struct Moved {
+    source: Source
+    by: f64
+}
+impl Distance for Moved {
+    @deterministic
+    fn at(m: Self, p: DVec3, _items: [u32], mut scratch: Scratch) -> Value {
+        let .Some(s) = m.source.sample(p, scratch.hint) else { return Value { distance: kernel.INFINITY, normal: DVec3.Y, item: 0, triangle: 0 } }
+        scratch.hint = s.triangle
+        Value { distance: s.distance - m.by, normal: s.normal, item: 0, triangle: s.triangle }
+    }
+    @deterministic
+    fn relevant(m: Self, p: DVec3, reach: f64, items: [Item]) -> Option<Vec<Item>> {
+        let hint = if items.is_empty() { NONE } else { items[0].hint }
+        let (d, t) = m.source.away(p, hint)
+        if std.f64.abs(d - m.by) > 1.02 * reach + m.source.lift { return .None }
+        .Some([Item { source: 0, hint: t }])
+    }
+    fn everything(_m: Self) -> Vec<u32> { [0] }
+    @deterministic
+    fn bulge(m: Self) -> f64 { m.source.lift }
+    @deterministic
+    fn loose(m: Self, _items: [u32]) -> f64 { 2.0 * m.source.loose }
+}
+
+@deterministic
+priv fn sound_offset(solid: kernel.Solid, call: str) fails { kernel.Fault } {
+    if solid.is_empty() || !solid.closure().is_closed() { fail kernel.Fault.new("offset_open", "`$call` needs a closed shape with a volume.") }
+}
+/// The surface that a solid has after it moved by a distance, as it comes from the grid, or none if nothing is
+/// left.
+@deterministic
+priv fn shifted(source: Source, bounds: kernel.Bounds, by: f64, size: f64) -> Option<(Moved, Grid, Web)> fails { kernel.Fault } {
+    let field = Moved { source: source.clone(), by }
+    let grid = Grid.new<Moved>(field, bounds, size)
+    let (points, triangles) = Contour.new<Moved>(field, grid).mesh(grid)
+    if triangles.is_empty() { return .None }
+    let .Some(web) = Web.new(move points, move triangles) else {
+        fail kernel.Fault.new("offset_broken", "The surface did not close. This is a fault in the modeler, not in the recipe.").with_fix("Change `cell` slightly.")
+    }
+    .Some((move field, move grid, move web))
+}
+/// The names and materials of a solid as those of a free form, by where its own surface is nearest.
+@deterministic
+priv fn finished(move web: Web, field: Moved, grid: Grid, names: Source, solid: kernel.Solid) -> kernel.Solid {
+    let surfaces: Vec<kernel.Surface> = []
+    let number = take_surfaces(mut surfaces, solid)
+    named<Moved>(move web, move surfaces, field, grid, |p: DVec3, mut s: Scratch| -> u32 {
+        match names.body.nearest(p, names.bound(p, s.hint)) {
+            .Some(n) => {
+                s.hint = n.triangle
+                number[names.surface(n.triangle).to_u64()]
+            }
+            .None => 0
+        }
+    })
+}
+
+/// Move the whole surface outward by a distance, or inward by one below 0.
+@deterministic
+pub fn inflate(shape: kernel.Shape, by: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    let solid = shape.solid
+    sound_offset(solid, "inflate")?
+    if !(std.f64.is_finite(by) && by != 0.0) { fail kernel.Fault.new("inflate_by", "`by` must be a distance above or below 0, not ${kernel.short(by)}.").with_fix("0.01, or -0.01 to shrink it") }
+    let source = Source.of(shape)
+    let found = probes(source)
+    let thick = thinnest(found)
+    if -by > DEEPEST * thick {
+        fail kernel.Fault.new("inflate_too_deep", "Shrinking by ${length_text(-by)} from both sides would eat through parts that are ${length_text(thick)} thick.")
+            .with_fix("Use at least -${length_text(0.4 * thick)}, or shrink the thick part before joining thin ones.")
+    }
+    let .Some(own) = source.bounds(solid) else { fail kernel.Fault.new("empty_input", "The shape has no size.") }
+    let bounds = wider(own, kernel.max(by, 0.0))
+    // A grown surface has at most the area of the one before, the rounds over its edges and those over its corners.
+    let (area, long) = (solid.area(), kernel.max_element(bounds.size()))
+    let more = if by > 0.0 { area + 4.0 * by * long + 4.0 * kernel.PI * by * by } else { area }
+    let size = cell_for(cell, kernel.max(kernel.min(kernel.min(long / 40.0, std.f64.abs(by) / 2.5), (thick + 2.0 * by) / 4.0), std.f64.sqrt(more / EASY_CELLS)), more, bounds)?
+    let .Some((field, grid, web)) = shifted(source, bounds, by, size)? else {
+        fail kernel.Fault.new("inflate_nothing", "Nothing is left after shrinking by ${length_text(-by)}.").with_fix("Shrink it by less.")
+    }
+    finished(move web, field, grid, source, solid)
+}
+
+/// The points of a raw surface put onto the field, so that the next step does not add to this one's error.
+@deterministic
+priv fn stepped(field: Moved, grid: Grid, move web: Web) -> kernel.Shape {
+    let everything = Distance.everything(field)
+    let points = Vec.filled<DVec3>(web.points.len(), DVec3.ZERO)
+    each(mut points, 64, |i: u64, mut s: Scratch| -> DVec3 {
+        let v = read_at<Moved>(field, grid, everything, web.points[i], mut s)
+        web.points[i] - v.normal * v.distance
+    })
+    web.points = move points
+    // Where walls meet in a corner that goes in, points of neighbouring cells land on the same spot.
+    web.drop_slivers(1.0e-3 * grid.cell)
+    let (places, triangles) = web.finish()
+    let out = kernel.Solid.empty()
+    out.owner = Vec.filled<u32>(triangles.len(), 0u32)
+    out.points = move places
+    out.triangles = move triangles
+    out.surfaces.push(kernel.Surface.new("skin", unwrap.SurfaceKind.Free))
+    kernel.Shape.of(move out)
+}
+
+/// Round every edge that stands out by `outer` and every one that goes in by `inner`.
+@deterministic
+pub fn soften(shape: kernel.Shape, outer: f64, inner: f64, cell: Option<f64>) -> kernel.Solid fails { kernel.Fault } {
+    let solid = shape.solid
+    sound_offset(solid, "soften")?
+    if !(std.f64.is_finite(outer + inner) && outer >= 0.0 && inner >= 0.0 && outer + inner > 0.0) {
+        fail kernel.Fault.new("soften_radius", "A radius must be 0 or more, and one of the two above 0, not ${kernel.short(outer)} and ${kernel.short(inner)}.").with_fix("soften(0.01)")
+    }
+    let source = Source.of(shape)
+    let thick = thinnest(probes(source))
+    if outer > DEEPEST * thick {
+        fail kernel.Fault.new("soften_too_thin", "A radius of ${length_text(outer)} does not fit on parts that are ${length_text(thick)} thick. It would round them away.")
+            .with_fix("Use at most ${length_text(0.4 * thick)}, or soften the thick part before joining thin ones.")
+    }
+    if inner > 0.0 {
+        if narrowest(source, 2.0 * inner) is .Some((wide, at)) {
+            fail kernel.Fault.new("soften_fills", "Inner corners of ${length_text(inner)} would close a gap or a hole that is ${length_text(wide)} wide, at ${kernel.shown([kernel.round(x * 1.0e4) / 1.0e4 for x in at.to_array()])}.")
+                .with_fix("inner: ${neat(0.4 * wide)}, or soften the shape before cutting the hole")
+        }
+    }
+    let .Some(own) = source.bounds(solid) else { fail kernel.Fault.new("empty_input", "The shape has no size.") }
+    let bounds = wider(own, inner)
+    let (area, long) = (solid.area(), kernel.max_element(bounds.size()))
+    let least = if outer > 0.0 && (inner == 0.0 || outer < inner) { outer } else { inner }
+    let size = cell_for(cell, kernel.max(kernel.min(kernel.min(long / 40.0, least / 2.5), thick / 4.0), std.f64.sqrt(area / EASY_CELLS)), area, bounds)?
+    // In by one radius, out by both, and back by the other.
+    let steps: Vec<f64> = [s for s in [-outer, outer + inner, -inner] if s != 0.0]
+    let now = source.clone()
+    for i in 0..steps.len() {
+        let .Some((field, grid, web)) = shifted(now, bounds, steps[i], size)? else {
+            fail kernel.Fault.new("soften_nothing", "Nothing is left when every corner has a radius of ${length_text(outer)}.").with_fix("Use a smaller one.")
+        }
+        if i + 1 == steps.len() { return finished(move web, field, grid, source, solid) }
+        now = Source.of(stepped(field, grid, move web))
+    }
+    solid.clone()
+}
+
+/// The narrowest gap between two walls of a solid that face each other, if one is under `limit`, and where.
+@deterministic
+priv fn narrowest(source: Source, limit: f64) -> Option<(f64, DVec3)> {
+    let body = source.body
+    let found = Vec.filled<f64>(body.triangles.len(), kernel.INFINITY)
+    let middle = |t: u64| -> DVec3 {
+        let c = body.corners(t.to_u32())
+        kernel.over(c[0] + c[1] + c[2], 3.0)
+    }
+    each(mut found, 64, |t: u64, mut _s: Scratch| -> f64 {
+        let n = body.normals[t]
+        let .Some(hit) = body.ray(middle(t), n, 1.0e-7, limit) else { return kernel.INFINITY }
+        if hit.triangle != NONE && body.normals[hit.triangle.to_u64()].dot(n) < -0.7 { hit.distance } else { kernel.INFINITY }
+    })
+    let best = 0u64
+    for t in 1..found.len() { if found[t] < found[best] { best = t } }
+    if found.is_empty() || !(found[best] < limit) { return .None }
+    .Some((found[best], middle(best)))
+}

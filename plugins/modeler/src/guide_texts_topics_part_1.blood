@@ -2,6 +2,36 @@
 /// `scripts/recipe_texts.py` writes this file. Change those, then run it.
 namespace pe_modeler
 
+priv const GUIDE_MODEL_LIBRARY: str = r###"Do not model a bolt, hinge, handle, wheel or pipe yourself. `model.parts {"query": "door handle"}` finds one, with a picture. `model.parts {"entry": "stock.hinge"}` gives its parameters, ranges and the line to copy.
+
+```venom
+pub fn model() needs { Recipe } {
+    let stock = use("stock@1")
+    part("frame", box(0.6, 2.0, 0.08).on(ground()))
+    part("hinge", stock.hinge(height: 0.08).shift([0.3, 1.2, 0.0]), parent: "frame", touches: ["frame"])
+    part("bolt", stock.bolt(size: 0.01).on(point([0.1, 0.02, 0.0])), parent: "frame")
+}
+```
+
+An entry is an ordinary shape, or an assembly whose moving pieces become parts of their own: `hinge` and `hinge_leaf`. A model keeps the library version it was built with, in every revision. `model.build {id, update: true}` takes the newest.
+
+Save the following library as `parts/fence.venom` inside the project. The library line declares its stable ID, its Venom receiver type, a three-part version and the license. Each entry starts with a JSON comment and ends at `// end`. Define shared helpers before the first entry.
+
+```venom
+// library {"id":"fence","type":"Fence","version":"1.0.0","license":"MIT","about":"Fence pieces"}
+@derive(Copy)
+pub struct Fence {}
+
+// entry {"name":"post","about":"An oak post","tags":["wood","garden"],"params":{"height":{"value":1.2,"min":0.4,"max":2.5}}}
+pub struct PostSize { height: f64 = 1.2 }
+pub fn Fence.post(_f: Fence, size: PostSize = PostSize {}) -> Shape needs { Recipe } {
+    box(0.09, size.height, 0.09).on(ground()).paint(material("oak", .Wood))
+}
+// end
+```
+
+An entry returns a shape or `assembly(…)` and leaves `part` and `param` to the calling model. Look with `model.parts {path, entry: "post", params}` at the smallest, the usual and the largest values. Then `kit.apply {path}` installs it, and `use("fence@1")` works in every recipe of the project. Raise `version` with every change. `kit.bundle` carries it to another project. A big recipe is best split this way too."###
+
 priv const GUIDE_MODEL_TOGETHER: str = r###"Several agents can work on one model at once. Each opens a session on its own branch with `session.open {project, from: "main"}` and builds the same `id`. Agree who does which parts. Then, from the branch that collects the work:
 
 ```json
@@ -219,6 +249,10 @@ Blend a set of overlapping forms to make a continuous surface.
 
 ```text
 blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}) -> Shape
+Shape.inflate(s: Shape, by: f64, o: CellMore = CellMore {}) -> Shape
+Shape.soften(s: Shape, radius: f64, o: SoftenMore = SoftenMore {}) -> Shape
+Shape.lattice(s: Shape, kind: Lattice, size: f64, wall: f64, o: CellMore = CellMore {}) -> Shape
+Shape.warp(s: Shape, by: f64, size: f64, o: WarpMore = WarpMore {}) -> Shape
 ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}) -> Shape
 limb(points: Vec<[f64; 3]>, radii: Vec<f64>, o: LimbMore = LimbMore {}) -> Shape
 rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
@@ -226,9 +260,27 @@ rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
 struct BlendMore {
     /// The smallest detail that is kept.
     cell: f64 = UNSET
-    /// Shapes that melt away from it.
+    /// Shapes that melt away from it, and how far their rims do, if not by `radius`.
     minus: Vec<Shape> = []
+    minus_radius: f64 = UNSET
+    /// One radius for each shape. A seam takes the smaller of its two, so a small one keeps a nose or an
+    /// eyelid crisp on a soft body.
+    radii: Vec<f64> = []
 }
+
+struct CellMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct SoftenMore {
+    /// The radius of corners that go in, if not `radius`. 0 leaves them sharp.
+    inner: f64 = UNSET
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct WarpMore { seed: u32 = 0 }
 
 struct LimbMore {
     /// Thickness across, as a share of the width.

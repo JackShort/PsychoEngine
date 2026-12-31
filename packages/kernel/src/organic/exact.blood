@@ -1,0 +1,222 @@
+/// The true distance to plain shapes from their formulas. A ball that is measured this way is round however
+/// few facets its solid has, and it takes a few steps in place of a search through triangles.
+///
+/// Boxes, capsules and rings after Hart, "Sphere Tracing" (1996). The nearest point of an ellipsoid is the root
+/// of one falling function, after Eberly, "Distance from a Point to an Ellipse, an Ellipsoid, or a
+/// Hyperellipsoid" (2013).
+namespace kernel.organic
+
+/// More shapes than this in one are found faster among their triangles.
+pub const MOST_EXACT: u64 = 8
+/// With fewer sides than this a round shape is meant to have them: a pyramid is a cone with four. The same
+/// number is where shading stops smoothing them.
+priv const ROUND_FROM: u32 = 5
+/// Two lengths this close to each other, as a share, are the same.
+priv const ALIKE: f64 = 1.0e-9
+
+/// A shape around its own middle. Those with an axis stand along Y.
+@derive(Copy)
+pub enum Form {
+    Block { half: DVec3, round: f64 }
+    Egg { radii: DVec3 }
+    /// Radii at the low and the high end.
+    Column { low: f64, high: f64, half: f64 }
+    /// `half` is half the length between the middles of its round ends.
+    Pill { radius: f64, half: f64 }
+    Ring { radius: f64, tube: f64 }
+}
+/// A form somewhere.
+pub struct Exact {
+    form: Form
+    /// Its axes, each of length one and square to the others.
+    turn: kernel.Mat3
+    at: DVec3
+}
+
+/// The formula of an operation that has one.
+@deterministic
+pub fn exact_of(op: recipe.Op) -> Vec<Exact> {
+    match op {
+        .Box { round, segments, .. } => { if round > 0.0 && segments == .Some(1u32) { return [] } }
+        .Sphere { segments, .. } | .Cylinder { segments, .. } | .Capsule { segments, .. } | .Torus { segments, .. } => {
+            if segments is .Some(n) { if n < ROUND_FROM { return [] } }
+        }
+        _ => {}
+    }
+    let stand = |form: Form, axis: recipe.Axis| -> Vec<Exact> {
+        let turn = match axis {
+            .X => kernel.Mat3.from_cols(DVec3.Y, DVec3.X, DVec3.Z)
+            .Y => kernel.Mat3.IDENTITY
+            .Z => kernel.Mat3.from_cols(DVec3.X, DVec3.Z, DVec3.Y)
+        }
+        [Exact { form, turn, at: DVec3.ZERO }]
+    }
+    match op {
+        .Box { size, round, .. } => stand(Form.Block { half: DVec3.from_array(size) * 0.5, round }, .Y)
+        .Sphere { radius, .. } => stand(Form.Egg { radii: DVec3.splat(radius) }, .Y)
+        .Cylinder { radius, top, height, axis, .. } => stand(Form.Column { low: radius, high: top ?? radius, half: height * 0.5 }, axis)
+        .Capsule { radius, height, axis, .. } => stand(Form.Pill { radius, half: kernel.max(height * 0.5 - radius, 0.0) }, axis)
+        .Torus { radius, tube, axis, .. } => stand(Form.Ring { radius, tube }, axis)
+        _ => []
+    }
+}
+
+/// The same shape after a move, or none if it is no longer one of these.
+@deterministic
+pub fn Exact.moved(e: Exact, m: kernel.Affine) -> Option<Exact> {
+    let (x, y, z) = (m.vector(e.turn.x_axis), m.vector(e.turn.y_axis), m.vector(e.turn.z_axis))
+    let long = DVec3.new(x.length(), y.length(), z.length())
+    if !(kernel.min_element(long) > 0.0 && kernel.is_finite(long)) { return .None }
+    let (x, y, z) = (kernel.over(x, long.x), kernel.over(y, long.y), kernel.over(z, long.z))
+    let slant = kernel.max(kernel.max(std.f64.abs(x.dot(y)), std.f64.abs(y.dot(z))), std.f64.abs(z.dot(x)))
+    if slant > ALIKE { return .None }
+    let alike = |a: f64, b: f64| -> bool { std.f64.abs(a - b) <= ALIKE * kernel.max(a, b) }
+    let even = alike(long.x, long.y) && alike(long.y, long.z)
+    let form: Form = match e.form {
+        .Block { half, round } => {
+            if round > 0.0 && !even { return .None }
+            Form.Block { half: half * long, round: round * long.x }
+        }
+        .Egg { radii } => Form.Egg { radii: radii * long }
+        .Column { low, high, half } => {
+            if !alike(long.x, long.z) { return .None }
+            Form.Column { low: low * long.x, high: high * long.x, half: half * long.y }
+        }
+        .Pill { radius, half } => {
+            if !even { return .None }
+            Form.Pill { radius: radius * long.x, half: half * long.x }
+        }
+        .Ring { radius, tube } => {
+            if !even { return .None }
+            Form.Ring { radius: radius * long.x, tube: tube * long.x }
+        }
+    }
+    .Some(Exact { form, turn: kernel.Mat3.from_cols(x, y, z), at: m.point(e.at) })
+}
+/// All of them after a move, or none at all if one of them has no formula any more.
+@deterministic
+pub fn all_moved(list: [Exact], m: kernel.Affine) -> Vec<Exact> {
+    let out: Vec<Exact> = Vec.with_capacity(list.len())
+    for e in list {
+        let .Some(there) = e.moved(m) else { return [] }
+        out.push(there)
+    }
+    out
+}
+
+/// The box around it.
+@deterministic
+pub fn Exact.bounds(e: Exact) -> kernel.Bounds {
+    let rows = e.turn.transpose()
+    // How far it reaches along a direction given in its own axes.
+    let reach = |way: DVec3| -> f64 {
+        let flat = std.f64.sqrt(kernel.max(1.0 - way.y * way.y, 0.0))
+        match e.form {
+            .Block { half, round } => {
+                let core = half - DVec3.splat(round)
+                std.f64.abs(way.x) * core.x + std.f64.abs(way.y) * core.y + std.f64.abs(way.z) * core.z + round
+            }
+            .Egg { radii } => (way * radii).length()
+            .Column { low, high, half } => kernel.max(way.y * half + flat * high, -way.y * half + flat * low)
+            .Pill { radius, half } => std.f64.abs(way.y) * half + radius
+            .Ring { radius, tube } => flat * radius + tube
+        }
+    }
+    let back = |v: DVec3| -> DVec3 { DVec3.new(-v.x, -v.y, -v.z) }
+    let high = DVec3.new(reach(rows.x_axis), reach(rows.y_axis), reach(rows.z_axis))
+    let low = DVec3.new(reach(back(rows.x_axis)), reach(back(rows.y_axis)), reach(back(rows.z_axis)))
+    kernel.Bounds { min: e.at - low, max: e.at + high }
+}
+
+/// The distance from a point, negative inside, and the way in which it grows.
+@deterministic
+pub fn Exact.sample(e: Exact, p: DVec3) -> Melted {
+    let q = p - e.at
+    let own = DVec3.new(q.dot(e.turn.x_axis), q.dot(e.turn.y_axis), q.dot(e.turn.z_axis))
+    let found = match e.form {
+        .Block { half, round } => to_block(own, half, round)
+        .Egg { radii } => to_egg(own, radii)
+        .Column { low, high, half } => to_column(own, low, high, half)
+        .Pill { radius, half } => to_middle(own - DVec3.new(0.0, kernel.clamp(own.y, -half, half), 0.0), radius)
+        .Ring { radius, tube } => {
+            let side = kernel.unit_or_zero(DVec3.new(own.x, 0.0, own.z))
+            if side == DVec3.ZERO { side = DVec3.X }
+            to_middle(own - side * radius, tube)
+        }
+    }
+    Melted { distance: found.distance, normal: e.turn.vec(found.normal) }
+}
+
+@inline @deterministic
+priv fn to_middle(away: DVec3, radius: f64) -> Melted { Melted { distance: away.length() - radius, normal: kernel.normalize_or(away, DVec3.X) } }
+@inline @deterministic
+priv fn sign_of(x: f64) -> f64 { if x < 0.0 { -1.0f64 } else { 1.0f64 } }
+
+@deterministic
+priv fn to_block(p: DVec3, half: DVec3, round: f64) -> Melted {
+    let sign = DVec3.new(sign_of(p.x), sign_of(p.y), sign_of(p.z))
+    let d = kernel.abs3(p) - half + DVec3.splat(round)
+    let out = kernel.max3(d, DVec3.ZERO)
+    let far = out.length()
+    if far > 1.0e-12 { return Melted { distance: far - round, normal: kernel.over(out * sign, far) } }
+    // Inside, the nearest side counts.
+    let normal = if d.x >= d.y && d.x >= d.z { DVec3.X } else if d.y >= d.z { DVec3.Y } else { DVec3.Z }
+    Melted { distance: kernel.max_element(d) - round, normal: normal * sign }
+}
+
+@deterministic
+priv fn to_egg(p: DVec3, e: DVec3) -> Melted {
+    let least = kernel.min_element(e)
+    if kernel.max_element(e) - least <= ALIKE * least { return to_middle(p, e.x) }
+    let sign = DVec3.new(sign_of(p.x), sign_of(p.y), sign_of(p.z))
+    // A point in a plane of symmetry sits a hair beside it, so that no term is nothing over nothing.
+    let y = kernel.max3(kernel.abs3(p), e * 1.0e-12)
+    let (squared, both) = (e * e, e * y)
+    // The nearest point is e² y / (t + e²), where this is on the surface. Each single term says that the root is
+    // not below this start, and from there every step lands before the root.
+    let t = kernel.max_element(both - squared)
+    for _ in 0u64..64u64 {
+        let below = DVec3.splat(t) + squared
+        let r = DVec3.new(both.x / below.x, both.y / below.y, both.z / below.z)
+        let over = r.dot(r) - 1.0
+        let slope = 2.0 * (r.x * r.x / below.x + r.y * r.y / below.y + r.z * r.z / below.z)
+        let step = over / slope
+        t += step
+        if !(step > 1.0e-15 * (std.f64.abs(t) + least * least)) { break }
+    }
+    let below = DVec3.splat(t) + squared
+    let near = DVec3.new(squared.x * y.x / below.x, squared.y * y.y / below.y, squared.z * y.z / below.z)
+    let normal = kernel.normalize_or(DVec3.new(near.x / squared.x, near.y / squared.y, near.z / squared.z), DVec3.X)
+    let far = kernel.distance(y, near)
+    Melted { distance: if t < 0.0 { -far } else { far }, normal: normal * sign }
+}
+
+/// In the half plane through the axis a column has three edges: its low end, its side and its high end.
+@deterministic
+priv fn to_column(p: DVec3, low: f64, high: f64, half: f64) -> Melted {
+    let across = std.f64.sqrt(p.x * p.x + p.z * p.z)
+    let side = if across > 0.0 { DVec3.new(p.x / across, 0.0, p.z / across) } else { DVec3.X }
+    let q = DVec2.new(across, p.y)
+    let slope = DVec2.new(2.0 * half, low - high) * (1.0 / std.f64.sqrt(4.0 * half * half + (low - high) * (low - high)))
+    let corners: [DVec2; 4] = [DVec2.new(0.0, -half), DVec2.new(low, -half), DVec2.new(high, half), DVec2.new(0.0, half)]
+    let ways: [DVec2; 3] = [DVec2.new(0.0, -1.0), slope, DVec2.new(0.0, 1.0)]
+    let (best, near, way) = (kernel.INFINITY, DVec2.ZERO, ways[0])
+    let inside = true
+    for k in 0u64..3u64 {
+        let (a, along) = (corners[k], corners[k + 1] - corners[k])
+        if (q - a).dot(ways[k]) > 0.0 { inside = false }
+        let long = along.dot(along)
+        let share: f64 = if long > 0.0 { kernel.clamp((q - a).dot(along) / long, 0.0, 1.0) } else { 0.0 }
+        let on = a + along * share
+        let far = (q - on).dot(q - on)
+        if far < best {
+            best = far
+            near = on
+            way = ways[k]
+        }
+    }
+    let far = std.f64.sqrt(best)
+    // Beside an edge the way out leads away from it, and on a face or inside it is the face's own.
+    if !inside && far > 1.0e-12 { way = (q - near) * (1.0 / far) }
+    Melted { distance: if inside { -far } else { far }, normal: side * way.x + DVec3.Y * way.y }
+}

@@ -517,6 +517,10 @@ Blend a set of overlapping forms to make a continuous surface.
 
 ```text
 blend<S: Solids>(shapes: S, radius: f64, o: BlendMore = BlendMore {}) -> Shape
+Shape.inflate(s: Shape, by: f64, o: CellMore = CellMore {}) -> Shape
+Shape.soften(s: Shape, radius: f64, o: SoftenMore = SoftenMore {}) -> Shape
+Shape.lattice(s: Shape, kind: Lattice, size: f64, wall: f64, o: CellMore = CellMore {}) -> Shape
+Shape.warp(s: Shape, by: f64, size: f64, o: WarpMore = WarpMore {}) -> Shape
 ellipsoid(width: f64, height: f64, depth: f64, o: RoundMore = RoundMore {}) -> Shape
 limb(points: Vec<[f64; 3]>, radii: Vec<f64>, o: LimbMore = LimbMore {}) -> Shape
 rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
@@ -524,9 +528,27 @@ rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}) -> Shape
 struct BlendMore {
     /// The smallest detail that is kept.
     cell: f64 = UNSET
-    /// Shapes that melt away from it.
+    /// Shapes that melt away from it, and how far their rims do, if not by `radius`.
     minus: Vec<Shape> = []
+    minus_radius: f64 = UNSET
+    /// One radius for each shape. A seam takes the smaller of its two, so a small one keeps a nose or an
+    /// eyelid crisp on a soft body.
+    radii: Vec<f64> = []
 }
+
+struct CellMore {
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct SoftenMore {
+    /// The radius of corners that go in, if not `radius`. 0 leaves them sharp.
+    inner: f64 = UNSET
+    /// The smallest detail that is kept.
+    cell: f64 = UNSET
+}
+
+struct WarpMore { seed: u32 = 0 }
 
 struct LimbMore {
     /// Thickness across, as a share of the width.

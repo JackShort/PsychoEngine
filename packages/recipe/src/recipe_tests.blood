@@ -320,3 +320,52 @@ test "a scatter without a step, a face or a reach is refused" {
     }
     assert codes(r) == "missing_argument missing_argument missing_argument out_of_range "
 }
+
+test "distance shapes are written down with what they were given" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let (body, nose) = (sphere(0.1), sphere(0.03).center_at([0.0, 0.0, -0.1]))
+        let head = blend([body, nose], 0.03, radii: [0.03, 0.005], minus: [sphere(0.02)], minus_radius: 0.002)
+        let grown = head.inflate(-0.004, cell: 0.002).soften(0.006).soften(0.006, inner: 0.0)
+        part("head", grown.lattice(.Diamond, 0.04, 0.004).warp(0.01, 0.1, seed: 7u32))
+        r = report()
+    }
+    let d = sound_doc(r)
+    let seen = ""
+    for n in d.nodes {
+        match n.op {
+            .Blend { radius, radii, minus_radius, .. } => { assert radius == 0.03 && radii == [0.03, 0.005] && minus_radius == .Some(0.002); seen = "${seen}blend " }
+            .Inflate { by, cell, .. } => { assert by == -0.004 && cell == .Some(0.002); seen = "${seen}inflate " }
+            .Soften { outer, inner, cell, .. } => { assert outer == 0.006 && cell is .None; seen = "${seen}soften $inner " }
+            .Lattice { kind, size, wall, .. } => { assert kind == .Diamond && size == 0.04 && wall == 0.004; seen = "${seen}lattice " }
+            .Warp { by, size, seed, .. } => { assert by == 0.01 && size == 0.1 && seed == 7u32; seen = "${seen}warp" }
+            _ => {}
+        }
+        // Each reads its shapes under other numbers when asked to.
+        let read = n.op.inputs()
+        let moved = n.op.with_inputs([i + 100u32 for i in read])
+        assert moved.inputs() == [i + 100u32 for i in read]
+    }
+    assert seen == "blend inflate soften 0.006 soften 0.0 lattice warp"
+    let text = std.json.encode(d)
+    let back = (try std.json.decode<Doc>(text)).ok() ?? Doc.empty()
+    assert std.json.encode(back) == text
+    // An older document has none of the new fields.
+    assert (try std.json.decode<Op>("{\"op\":\"blend\",\"items\":[0],\"radius\":0.1}")).is_ok()
+}
+
+test "distance shapes that change nothing or fold are refused" {
+    let r = Report {}
+    provide { Recipe.Live(defaults()) } {
+        let ball = sphere(0.1)
+        let one = blend([ball, sphere(0.05)], 0.03, radii: [0.03])
+        let two = blend([ball], 0.03, minus_radius: 0.01)
+        let three = ball.inflate(0.0)
+        let four = ball.soften(0.0)
+        let five = ball.lattice(.Bars, 0.0, 0.01)
+        let six = ball.warp(0.05, 0.1)
+        part("all", union([one, two, three, four, five, six]))
+        r = report()
+    }
+    assert codes(r) == "out_of_range unknown_option out_of_range out_of_range out_of_range out_of_range "
+}
