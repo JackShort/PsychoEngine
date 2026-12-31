@@ -296,6 +296,12 @@ def _build_recorder(root, compiler_bin, stage, recorder_out, store_args, web_sou
 
 
 def _maybe_wasm_opt(wasm_path, *, threaded=False):
+    """Binaryen's -Oz over the finished player, only with PE_WASM_OPT=1.
+
+    Off by default, as it does not pay. Measured on 2026-12-31 (Binaryen 134, M2 Max, Chromium 147):
+    8% fewer raw bytes, but 0.5% more after Brotli, 65 s more to build, 25 ms more CPU time in the
+    first frame and up to 57% more in later ones. -O3 is no better.
+    """
     if os.environ.get("PE_WASM_OPT", "0") != "1":
         return False
     wasm_opt = shutil.which("wasm-opt")
