@@ -169,3 +169,36 @@ pub fn step(mut s: State, mut f: pe.Frame) {
         assert hero.contains("\"clip\":\"walk\"") && hero.contains("\"clipDuration\":0.5,\"clipEnded\":false,\"rootDelta\":[0.0,0.0,0.1") && hero.contains("\"markers\":[\"left\"]")
     }
 }
+
+test "a script sets and removes bend volumes, and a wrong field stops the tick with its name" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, Errands.Folderless } {
+        let source = r###"@derive(std.Json)
+pub struct State { pub done: u32 = 0u32 }
+
+@derive(std.Json)
+struct Rug { translation: [f32; 3], size: [f32; 3], attach: Option<str> = .None }
+@derive(std.Json)
+struct Rugs { rug: Rug }
+@derive(std.Json)
+struct Put { set: Rugs }
+@derive(std.Json)
+struct Drop { remove: Vec<str> }
+@derive(std.Json)
+struct Round { radius: f32 }
+@derive(std.Json)
+struct Rounds { rug: Round }
+@derive(std.Json)
+struct Wrong { set: Rounds }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.tick == 1u32 { f.bends(Put { set: Rugs { rug: Rug { translation: [4.0, 0.0, 2.0], size: [2.0, 0.6, 1.2] } } }) }
+    if f.tick == 2u32 { f.bends(Drop { remove: ["rug"] }) }
+    if f.tick == 5u32 { f.bends(Wrong { set: Rounds { rug: Round { radius: 2.0 } } }) }
+    s.done = f.tick
+}
+"###
+        assert read_state("{}", "", source, 4u32) == "{\"done\":4}"
+        let stopped = read_state("{}", "", source, 6u32)
+        assert stopped.contains("bends.set.rug") && stopped.contains("size")
+    }
+}
