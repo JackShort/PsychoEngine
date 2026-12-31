@@ -416,6 +416,8 @@ pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
                             validate_ui_display_options(val)?
                         } else if k == "window" {
                             validate_ui_window_options(val)?
+                        } else if k == "loading" {
+                            check_loading_folder(val)?
                         } else if k == "openingCamera" || k == "camera" {
                             let cam_id = match val.as_str() {
                                 .Some(s) => s
@@ -444,7 +446,7 @@ pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
                                 return .Err(EngineFault.new("validation_failed", "presentation.${k} must be an object"))
                             }
                         } else {
-                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, display, window and up to 256 KiB"))
+                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, display, window, loading and up to 256 KiB"))
                         }
                     }
                 }
@@ -4181,8 +4183,8 @@ priv fn is_web_asset_ext(name: str) -> bool {
 }
 
 /// Loads the real browser player (`target/client/player_bg.wasm` + `player.js`) and `web/` runtime
-/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`
-/// for browser Cache Storage continuity (commit `498759fe2`), and verifies `THIRD-PARTY-NOTICES.txt`
+/// modules, filters portable vs arcade shell files, strips unused audio modules,
+/// and verifies `THIRD-PARTY-NOTICES.txt`
 /// + zero authoring markers (`pack.rs::frontend` + lines 369-394).
 pub fn load_web_frontend(
     engine_home: str,
@@ -4239,9 +4241,8 @@ fn web_client_sources(
         let _ = raw_files.insert(name.clone(), move bytes)
     }
 
-    // Ensure browser Cache Storage continuity helper (`keep.mjs`, commit 498759fe2) is always present!
-    if !raw_files.contains("keep.mjs") {
-        let _ = raw_files.insert("keep.mjs", std.bytes.of_str(KEEP_MJS_SOURCE))
+    if raw_files.contains("runtime.mjs") && !raw_files.contains("keep.mjs") {
+        return .Err(EngineFault.new("missing_frontend", "missing '${web_dir}/keep.mjs', which the player needs to read its files"))
     }
 
     if raw_files.get_view("runtime.mjs") is .Some(worker) && needs_transfer(worker.view_of()) {
@@ -4258,7 +4259,7 @@ fn web_client_sources(
 
 /// Loads the browser player from `client_dir` (default `target/client` or opt-in threaded
 /// `target/client-threaded` / `PE_WEB_CLIENT` when `threaded` is true, ER-113) and `web/` runtime
-/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`,
+/// modules, filters portable vs arcade shell files, strips unused audio modules,
 /// and verifies `THIRD-PARTY-NOTICES.txt` + zero authoring markers.
 pub fn load_web_frontend_from(
     engine_home: str,

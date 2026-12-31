@@ -227,3 +227,151 @@ test "a flipped last byte in parts.b3 produces a mismatched draft build id even 
         assert j_opt_str(rej_v, "reason") == .Some("the build that runs has another player")
     }
 }
+
+/// Data without a pattern, which no compression makes smaller.
+priv fn packed_noise(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n + 32u64)
+    let seed = "noise"
+    while out.len() < n {
+        seed = pe_codec.sha256_str(seed)
+        // Two digits of the digest are one byte.
+        let text = std.bytes.of_str(seed)
+        for i in 0u64..32u64 { out.push(hex_digit_of(text[2u64 * i]) * 16u8 + hex_digit_of(text[2u64 * i + 1u64])) }
+    }
+    out[0u64..n].to_vec()
+}
+
+priv fn hex_digit_of(c: u8) -> u8 { if c >= 97u8 { c - 87u8 } else { c - 48u8 } }
+
+/// The row of `name` in the manifest of a build.
+priv fn packed_row(manifest: str, name: str) -> std.json.Value {
+    match parse_json_obj(manifest) { .Ok(v) => picture_field(picture_field(v, "files"), name), .Err(_) => .Null }
+}
+
+priv fn piece_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) catch { _ => Vec.new<u8>() } }
+
+priv fn piece_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+priv fn static_host(limit: u64) -> ExportOptions {
+    ExportOptions { compressed_only: true, max_file_bytes: .Some(limit), originals_only: false, enable_brotli: true }
+}
+
+test "a file over the limit of its host lies there in pieces and comes back whole" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-pieces")
+        let limit = 65536u64
+        let raw = packed_noise(200000u64)
+        let seal = pe_codec.sha256(raw.view_of())
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("audio/storm.wav", raw)
+        let .Ok(b) = pack_project_bundle(Project.blank("folder", "Pieces"), extra, static_host(limit)) else { assert false; return }
+        assert verify_packed_bundle(b) is .Ok(_)
+        let dir = "${root}/site"
+        assert b.write_dir(dir) is .Ok(_)
+        let app = "${dir}/app-${b.build_id}"
+        let file = "${app}/audio/storm.wav"
+
+        // Four pieces, all of them as large as the host allows but the last, and nothing beside them.
+        let row = packed_row(b.manifest_json, "audio/storm.wav")
+        assert j_opt_u64(row, "piece", 0u64) == .Ok(limit) && j_opt_u64(row, "bytes", 0u64) == .Ok(200000u64)
+        assert j_opt_str(row, "sha256") == .Some(seal.clone())
+        for i in 0u64..4u64 { assert piece_bytes("${file}.${i}").len() == std.num.min(limit, 200000u64 - i * limit) }
+        for ending in ["", ".4", ".gz", ".br", ".br.0"] { assert !piece_there("${file}${ending}") }
+        let .Ok(back) = read_logical_export_file(app, "audio/storm.wav", .Some(row)) else { assert false; return }
+        assert pe_codec.sha256(back.view_of()) == seal
+
+        // The check for hosts counts the pieces, and none is over the limit.
+        let .Ok(proof) = verify_web_export_dir(dir, .Some(static_host(limit)), true, .None) else { assert false; return }
+        assert proof.hosted && proof.largest_file_bytes == limit
+        assert verify_web_export_dir(dir, .Some(static_host(limit - 1u64)), true, .None) is .Err(EngineFault { code: "size_limit", .. })
+
+        // A copy for a stricter host has more pieces. One without a limit takes over what is there, and nothing of
+        // the first stays behind in the same folder.
+        let copy = "${root}/copy"
+        let there = "${copy}/app-${b.build_id}/audio/storm.wav"
+        assert copy_web_export_dir(dir, copy, static_host(40000u64)) is .Ok(_)
+        assert piece_bytes("${there}.4").len() == 40000u64 && !piece_there("${there}.5")
+        assert copy_web_export_dir(dir, copy, ExportOptions.default()) is .Ok(_)
+        assert piece_bytes("${there}.0").len() == limit && !piece_there("${there}.4")
+        assert verify_web_export_dir(copy, .Some(static_host(limit)), true, .None) is .Ok(_)
+
+        // A changed, a short and a missing piece are noticed, and so is one too many.
+        let first = piece_bytes("${file}.0")
+        let bent = first.clone()
+        bent[7u64] = bent[7u64] ^ 1u8
+        assert (try std.sys.Fs.write("${file}.0", bent)).is_ok()
+        assert verify_web_export_dir(dir, .None, true, .None) is .Err(EngineFault { code: "verify_failed", .. })
+        assert (try std.sys.Fs.write("${file}.0", first[0u64..60000u64].to_vec())).is_ok()
+        assert verify_web_export_dir(dir, .None, true, .None) is .Err(EngineFault { code: "verify_failed", .. })
+        assert (try std.sys.Fs.write("${file}.0", first)).is_ok()
+        assert verify_web_export_dir(dir, .None, true, .None) is .Ok(_)
+        assert (try std.sys.Fs.write("${file}.4", packed_noise(9u64))).is_ok()
+        assert verify_web_export_dir(dir, .None, true, .None) is .Err(EngineFault { code: "verify_failed", .. })
+        assert (try std.sys.Fs.remove("${file}.4")).is_ok() && (try std.sys.Fs.remove("${file}.2")).is_ok()
+        assert verify_web_export_dir(dir, .None, true, .None) is .Err(EngineFault { code: "verify_failed", .. })
+    }
+}
+
+test "a model that stays over the limit when compressed goes out compressed and in pieces" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-pieces-br")
+        // Half of it is noise, so the stream is about half as long as the file.
+        let raw = packed_noise(150000u64)
+        for _ in 0u64..150000u64 { raw.push(0u8) }
+        let seal = pe_codec.sha256(raw.view_of())
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("scenery/hill.mesh", raw)
+        let .Ok(b) = pack_project_bundle(Project.blank("folder", "Hill"), extra, static_host(65536u64)) else { assert false; return }
+        assert verify_packed_bundle(b) is .Ok(_)
+        assert b.write_dir(root) is .Ok(_)
+        let row = packed_row(b.manifest_json, "scenery/hill.mesh")
+        let br = picture_field(row, "brotli")
+        assert j_opt_u64(br, "only", 0u64) == .Ok(1u64) && j_opt_u64(br, "piece", 0u64) == .Ok(65536u64)
+        let app = "${root}/app-${b.build_id}"
+        let file = "${app}/scenery/hill.mesh"
+        for ending in [".br.0", ".br.1", ".br.2"] { assert piece_there("${file}${ending}") }
+        for ending in ["", ".0", ".gz", ".br", ".br.3"] { assert !piece_there("${file}${ending}") }
+        assert verify_web_export_dir(root, .Some(static_host(65536u64)), true, .None) is .Ok(_)
+        let .Ok(back) = read_logical_export_file(app, "scenery/hill.mesh", .Some(row)) else { assert false; return }
+        assert pe_codec.sha256(back.view_of()) == seal
+    }
+}
+
+test "a text over the limit goes out compressed, as no host compresses the pieces of one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = test_folder.fresh("build-text-br")
+        let text = std.bytes.of_str("[\"${"a long street of houses, ".repeat(6000u64)}\"]")
+        let seal = pe_codec.sha256(text.view_of())
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("data/town.json", text.clone())
+        let host = static_host(65536u64)
+        let .Ok(b) = pack_project_bundle(Project.blank("folder", "Text"), extra, host) else { assert false; return }
+        assert verify_packed_bundle(b) is .Ok(_) && b.write_dir(root) is .Ok(_)
+        let row = packed_row(b.manifest_json, "data/town.json")
+        let br = picture_field(row, "brotli")
+        assert j_opt_u64(br, "only", 0u64) == .Ok(1u64) && j_opt_u64(br, "piece", 0u64) == .Ok(0u64)
+        let app = "${root}/app-${b.build_id}"
+        assert piece_there("${app}/data/town.json.br")
+        for ending in ["", ".0", ".gz", ".br.0"] { assert !piece_there("${app}/data/town.json${ending}") }
+        assert verify_web_export_dir(root, .Some(host), true, .None) is .Ok(_)
+        let .Ok(back) = read_logical_export_file(app, "data/town.json", .Some(row)) else { assert false; return }
+        assert pe_codec.sha256(back.view_of()) == seal
+
+        // Below the limit the host does it by itself.
+        let small = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = small.insert("data/town.json", text)
+        let .Ok(whole) = pack_project_bundle(Project.blank("folder", "Text"), small, static_host(1_048_576u64)) else { assert false; return }
+        assert j_opt_u64(picture_field(packed_row(whole.manifest_json, "data/town.json"), "brotli"), "only", 0u64) != .Ok(1u64)
+    }
+}
+
+test "what the browser loads itself is never split" {
+    for name in ["index.html", "main.mjs", "a/style.css", "ui/frame.png", "ui/hud.woff2", "manifest.json", "transfer.wasm"] {
+        std.test.assert_eq(name, can_split(name), false)
+    }
+    for name in ["player_bg.wasm", "scenery/hill.mesh", "materials/town.mat", "audio/storm.wav", "world.json"] {
+        std.test.assert_eq(name, can_split(name), true)
+    }
+    assert stream_files(0u64, 0u64) == 1u64 && stream_files(10u64, 10u64) == 1u64 && stream_files(11u64, 10u64) == 2u64
+    assert stream_files(20u64, 10u64) == 2u64 && stream_files(21u64, 10u64) == 3u64
+}

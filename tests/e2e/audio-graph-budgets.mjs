@@ -29,7 +29,7 @@ function pcm(seconds){
 }
 const originalFetch=globalThis.fetch
 try{
-  copyFileSync(new URL('../../web/audio-graphs.mjs',import.meta.url),join(root,'audio-graphs.mjs'))
+  for(const name of ['audio-graphs.mjs','keep.mjs'])copyFileSync(new URL('../../web/'+name,import.meta.url),join(root,name))
   copyFileSync(join(base,'player.js'),join(root,'player.js'))
   const player=await import(pathToFileURL(join(root,'player.js')))
   const module=new WebAssembly.Module(readFileSync(join(base,'player_bg.wasm')))

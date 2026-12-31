@@ -112,14 +112,13 @@ priv fn player_of_build(dir: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs }
     let id = j_opt_str(manifest, "build") ?? ""
     let .Some(files) = manifest.get_view("files") else { return .None }
     let .Some(item) = files.get_view("player_bg.wasm") else { return .None }
-    let path = "${dir}/app-${id}/player_bg.wasm"
+    let path = "app-${id}/player_bg.wasm"
     let packed = match item.get_view("brotli") { .Some(br) => j_opt_u64(br, "only", 0u64) is .Ok(1u64), .None => false }
-    if !packed {
-        let plain = std.sys.Fs.read(path) catch { _ => return .None }
-        return .Some((move id, move plain))
-    }
     let .Ok(size) = j_opt_u64(item, "bytes", 0u64) else { return .None }
-    let raw = std.sys.Fs.read("${path}.br") catch { _ => return .None }
+    let row = if packed { item.get_view("brotli") ?? item } else { item }
+    let (.Ok(length), .Ok(piece)) = (j_opt_u64(row, "bytes", 0u64), piece_in(row, size)) else { return .None }
+    let .Ok(raw) = read_stream(dir, if packed { "${path}.br" } else { path }, length, piece) else { return .None }
+    if !packed { return .Some((move id, move raw)) }
     let .Some(plain) = pe_codec.transfer_bytes(raw.view_of(), size, 512u64 << 20u64) else { return .None }
     .Some((move id, move plain))
 }

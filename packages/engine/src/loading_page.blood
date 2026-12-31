@@ -1,0 +1,64 @@
+/// The loading page of a game: what a browser shows until the first picture is there.
+///
+/// `presentation.loading` of the interface names a folder of the project. Its `page.html` takes the place of the
+/// plain line and bar, and its `page.css` follows the style of the player. Every other file there goes into the
+/// build. In both texts `{{FILES}}` stands for the address of these files.
+///
+/// All of it becomes part of the template that a build is wrapped in, so a changed loading page is another build.
+namespace engine
+
+/// What the page of the player shows without one.
+priv const PLAIN_LOADING: str = "<span>Loading {{TITLE}}…</span><i></i>"
+const LOADING_FILES: str = "loading/"
+priv const MAX_LOADING_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+fn loading_folder(p: Project) -> Option<str> {
+    let .Ok(ui) = parse_json_obj(p.ui_json) else { return .None }
+    let .Some(look) = ui.get_view("presentation") else { return .None }
+    j_opt_str(look, "loading")
+}
+
+fn check_loading_folder(v: std.json.Value) -> Result<(), EngineFault> {
+    let folder = v.as_str() ?? ""
+    let hidden = folder.starts_with(".") || folder.contains("/.")
+    if hidden || folder.is_empty() || !(sanitize_rel_path(folder) is .Ok(clean) && clean == folder) {
+        return .Err(EngineFault.new("validation_failed", "presentation.loading needs the name of a folder in the project, such as \"loading\""))
+    }
+    .Ok(())
+}
+
+/// The kinds of files that a page can show.
+priv fn on_a_page(name: str) -> bool {
+    let kind = mime_for_path(name)
+    kind.starts_with("image/") || kind.starts_with("font/")
+}
+
+/// Puts the loading page of `p` into the `template` of the player. What it needs besides goes into `files`.
+fn with_loading_page(template: str, root: str, p: Project, mut files: pe_codec.SortedMap<Vec<u8>>) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let .Some(folder) = loading_folder(p) else { return .Ok(template.clone()) }
+    let wrong = |why: str| EngineFault.new("invalid_loading_page", "the loading page in '${folder}' ${why}")
+    if !template.contains(PLAIN_LOADING) || !template.contains("</style>") { return .Err(wrong("does not fit web/${pack_template_name(p)}")) }
+    let dir = resolve_project_path(root, folder)?
+    let html = std.sys.Fs.read_text("${dir}/page.html") catch { _ => return .Err(wrong("needs a page.html")) }
+    let css = if std.sys.Fs.exists("${dir}/page.css") catch { _ => false } {
+        std.sys.Fs.read_text("${dir}/page.css") catch { _ => return .Err(wrong("has a page.css that cannot be read")) }
+    } else { "" }
+    if ascii_lower(css).contains("</style") { return .Err(wrong("closes the style in its page.css")) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Err(wrong("cannot be listed")) }
+    let bytes = html.len() + css.len()
+    for entry in entries {
+        let name = entry.name
+        if name == "page.html" || name == "page.css" || name.starts_with(".") { continue }
+        if !(entry.kind is .File) || !art.is_plain_name(name) || !on_a_page(name) {
+            return .Err(wrong("holds '${name}', but next to page.html and page.css only pictures and fonts can lie"))
+        }
+        let data = std.sys.Fs.read("${dir}/${name}") catch { _ => return .Err(wrong("has a file '${name}' that cannot be read")) }
+        bytes += data.len()
+        let _ = files.insert("${LOADING_FILES}${name}", move data)
+    }
+    if bytes > MAX_LOADING_BYTES { return .Err(wrong("takes ${bytes} bytes. It comes before everything else, so ${MAX_LOADING_BYTES} are the most")) }
+    // The title stands in the page as the player writes it, see pack_html_template.
+    let title = pack_escape_html_title(p.game.name)
+    let filled = |text: str| text.replace("{{FILES}}", "{{APP}}/loading").replace(title, "{{TITLE}}")
+    .Ok(template.replace(PLAIN_LOADING, filled(html).trim()).replace("</style>", "${filled(css)}</style>"))
+}

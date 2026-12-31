@@ -59,7 +59,8 @@ pub fn ExportOptions.from_profile(profile: str, compressed_only: bool, max_overr
         }
     }
     .Ok(ExportOptions {
-        compressed_only
+        // These hosts send models as they are. They compress text only.
+        compressed_only: compressed_only || ceiling is .Some(_)
         max_file_bytes: max_bytes
         originals_only: false
         enable_brotli: true
@@ -118,6 +119,9 @@ pub struct PackedFileEntry {
     pub brotli_only: bool
     pub startup: bool
     pub mime: str
+    /// Size of the pieces in which the file lies on its host, see `pack_pieces`. 0 when it is whole.
+    pub piece: u64 = 0u64
+    pub brotli_piece: u64 = 0u64
 }
 
 pub fn PackedFileEntry.to_json(e: PackedFileEntry) -> str {
@@ -132,6 +136,7 @@ pub fn PackedFileEntry.to_json(e: PackedFileEntry) -> str {
     jb.push_u64(e.raw_bytes)
     jb.push_raw(",\"transfer\":")
     jb.push_u64(e.transfer_bytes)
+    if e.piece > 0u64 { jb.push_raw(",\"piece\":"); jb.push_u64(e.piece) }
     if !e.brotli_only {
         if e.gzip_sha256 is .Some(gs) {
             jb.push_raw(",\"gzipSha256\":")
@@ -145,6 +150,7 @@ pub fn PackedFileEntry.to_json(e: PackedFileEntry) -> str {
         jb.push_str(bs)
         if e.brotli_direct { jb.push_raw(",\"direct\":1") }
         if e.brotli_only { jb.push_raw(",\"only\":1") }
+        if e.brotli_piece > 0u64 { jb.push_raw(",\"piece\":"); jb.push_u64(e.brotli_piece) }
         jb.push_byte(125u8)
     }
     jb.push_raw(",\"startup\":")
@@ -325,7 +331,7 @@ pub fn is_startup_bundle_file(name: str, planar: bool) -> bool {
     if name.starts_with("materials/") && name != "materials/coarse.mat" {
         return false
     }
-    if name.starts_with("audio/") || name.starts_with("levels/") || name.starts_with("stream/") {
+    if name.starts_with("audio/") || name.starts_with("levels/") || name.starts_with("stream/") || name.starts_with(LOADING_FILES) {
         return false
     }
     true
@@ -820,140 +826,144 @@ priv fn check_file_size_limit(name: str, bytes: u64, limit: Option<u64>) -> Resu
     .Ok(())
 }
 
-priv fn emit_logical_into_map(
-    mut emitted: pe_codec.SortedMap<Vec<u8>>,
+/// One file of a build as it goes out: its row in the manifest, and the copies that lie on the host.
+priv struct Packing {
+    entry: PackedFileEntry
+    /// Whether the file itself lies there, and not only its Brotli stream.
+    whole: bool
+    gzip: Option<Vec<u8>> = .None
+    brotli: Option<Vec<u8>> = .None
+}
+
+/// Unpacking costs a visitor time as well. A stream has to save at least an eighth, unless the
+/// file does not fit on its host without.
+priv fn worth_packing(stream: u64, raw: u64) -> bool { stream <= raw - raw / 8u64 }
+
+/// Whether to try and send a file as its Brotli stream alone. A host compresses text by itself, but
+/// not the pieces of a text, so above its limit that is worth a try for everything.
+priv fn may_go_packed(name: str, bytes: u64, opts: ExportOptions) -> bool {
+    if !opts.enable_brotli || opts.originals_only { return false }
+    if bytes > (opts.max_file_bytes ?? std.u64.MAX) { return can_go_packed(name, bytes) }
+    opts.compressed_only && is_standalone_brotli(name, bytes)
+}
+
+/// Decides how one file of a build goes out. `gzip` and `brotli` are its streams where they have
+/// been made already.
+priv fn pack_file(
     lpath: str,
     dpath: str,
     raw: [u8],
+    sha: str,
+    b3: str,
+    move gzip: Option<(Vec<u8>, str)>,
+    move brotli: Option<Vec<u8>>,
     startup: bool,
     opts: ExportOptions,
-) -> Result<PackedFileEntry, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+) -> Result<Packing, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
     let raw_len = raw.len()
-    let sha = pe_codec.sha256(raw)
-    let b3 = pe_codec.digest(raw)
-    let can_only = is_standalone_brotli(lpath, raw_len)
-
-    if opts.compressed_only && opts.enable_brotli && can_only {
-        let stream = wire_brotli_stream(lpath, raw)?
-        if stream.len() < raw_len {
-            let br_path = "${dpath}.br"
-            check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
-            let br_len = stream.len()
-            let br_sha = pe_codec.sha256(stream.view_of())
-            let _ = emitted.insert(br_path, move stream)
-            return .Ok(PackedFileEntry {
-                logical_path: lpath.clone()
-                delivery_path: dpath.clone()
-                sha256: sha
-                blake3: b3
-                raw_bytes: raw_len
-                transfer_bytes: br_len
-                gzip_sha256: .None
-                brotli_bytes: .Some(br_len)
-                brotli_sha256: .Some(br_sha)
-                brotli_direct: true
-                brotli_only: true
-                startup
-                mime: mime_for_path(lpath)
-            })
-        }
-    }
-
-    if opts.originals_only {
-        check_file_size_limit(dpath, raw_len, opts.max_file_bytes)?
-        let raw_copy = Vec.with_capacity<u8>(raw_len)
-        raw_copy.push_bytes(raw)
-        let _ = emitted.insert(dpath.clone(), move raw_copy)
-        return .Ok(PackedFileEntry {
-            logical_path: lpath.clone()
-            delivery_path: dpath.clone()
-            sha256: sha
-            blake3: b3
-            raw_bytes: raw_len
-            transfer_bytes: raw_len
-            gzip_sha256: .None
-            brotli_bytes: .None
-            brotli_sha256: .None
-            brotli_direct: false
-            brotli_only: false
-            startup
-            mime: mime_for_path(lpath)
-        })
-    }
-
-    let gz = gzip_compress_bytes(raw)
-    let over_limit = match opts.max_file_bytes {
-        .Some(lim) => raw_len > lim || gz.len() > lim
-        .None => false
-    }
-    if !opts.compressed_only && opts.enable_brotli && can_only && over_limit {
-        let stream = wire_brotli_stream(lpath, raw)?
-        if stream.len() < raw_len {
-            let br_path = "${dpath}.br"
-            check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
-            let br_len = stream.len()
-            let br_sha = pe_codec.sha256(stream.view_of())
-            let _ = emitted.insert(br_path, move stream)
-            return .Ok(PackedFileEntry {
-                logical_path: lpath.clone()
-                delivery_path: dpath.clone()
-                sha256: sha
-                blake3: b3
-                raw_bytes: raw_len
-                transfer_bytes: br_len
-                gzip_sha256: .None
-                brotli_bytes: .Some(br_len)
-                brotli_sha256: .Some(br_sha)
-                brotli_direct: true
-                brotli_only: true
-                startup
-                mime: mime_for_path(lpath)
-            })
-        }
-    }
-
-    check_file_size_limit(dpath, raw_len, opts.max_file_bytes)?
-    check_file_size_limit("${dpath}.gz", gz.len(), opts.max_file_bytes)?
-    let gz_len = gz.len()
-    let gz_sha = pe_codec.sha256(gz.view_of())
-
-    let raw_copy = Vec.with_capacity<u8>(raw_len)
-    raw_copy.push_bytes(raw)
-    let _ = emitted.insert(dpath.clone(), move raw_copy)
-    let _ = emitted.insert("${dpath}.gz", move gz)
-
-    let br_bytes: Option<u64> = .None
-    let br_sha: Option<str> = .None
-    let br_direct = false
-    let transfer = gz_len
-
-    if opts.enable_brotli && startup && raw_len >= 32768u64 {
-        if wire_brotli_stream(lpath, raw) is .Ok(br) {
-            if br.len() < gz_len {
-                check_file_size_limit("${dpath}.br", br.len(), opts.max_file_bytes)?
-                br_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
-                br_bytes = .Some(br.len())
-                br_sha = .Some(pe_codec.sha256(br.view_of()))
-                let _ = emitted.insert("${dpath}.br", move br)
-            }
-        }
-    }
-
-    .Ok(PackedFileEntry {
+    let limit = opts.max_file_bytes ?? std.u64.MAX
+    let entry = PackedFileEntry {
         logical_path: lpath.clone()
         delivery_path: dpath.clone()
-        sha256: sha
-        blake3: b3
+        sha256: sha.clone()
+        blake3: b3.clone()
         raw_bytes: raw_len
-        transfer_bytes: transfer
-        gzip_sha256: .Some(gz_sha)
-        brotli_bytes: br_bytes
-        brotli_sha256: move br_sha
-        brotli_direct: br_direct
+        transfer_bytes: raw_len
+        gzip_sha256: .None
+        brotli_bytes: .None
+        brotli_sha256: .None
+        brotli_direct: false
         brotli_only: false
         startup
         mime: mime_for_path(lpath)
-    })
+    }
+    if may_go_packed(lpath, raw_len, opts) {
+        let stream = match std.mem.take(mut brotli) { .Some(made) => move made, .None => wire_brotli_stream(lpath, raw)? }
+        let n = stream.len()
+        if worth_packing(n, raw_len) {
+            entry.transfer_bytes = n
+            entry.brotli_bytes = .Some(n)
+            entry.brotli_sha256 = .Some(pe_codec.sha256(stream.view_of()))
+            entry.brotli_direct = true
+            entry.brotli_only = true
+            entry.brotli_piece = piece_size("${dpath}.br", n, limit)?
+            return .Ok(Packing { entry: move entry, whole: false, brotli: .Some(move stream) })
+        }
+        brotli = .Some(move stream)
+    }
+
+    // A file in pieces has no other copies: a host picks those by the name of the file.
+    if opts.originals_only || raw_len > limit {
+        entry.piece = piece_size(dpath, raw_len, limit)?
+        return .Ok(Packing { entry: move entry, whole: true })
+    }
+    let (gz, gz_sha) = match move gzip {
+        .Some(pair) => move pair
+        .None => {
+            let g = gzip_compress_bytes(raw)
+            let s = pe_codec.sha256(g.view_of())
+            (move g, move s)
+        }
+    }
+    let gz_len = gz.len()
+    if gz_len > limit {
+        // What cannot be compressed grows a little.
+        if !can_split(lpath) { return .Err(over_the_limit("${dpath}.gz", gz_len, limit)) }
+        entry.piece = limit
+        return .Ok(Packing { entry: move entry, whole: true })
+    }
+    entry.transfer_bytes = gz_len
+    entry.gzip_sha256 = .Some(gz_sha)
+    let out = Packing { entry: move entry, whole: true, gzip: .Some(move gz) }
+    if opts.enable_brotli && startup && raw_len >= 32768u64 {
+        let made: Option<Vec<u8>> = match std.mem.take(mut brotli) {
+            .Some(made) => .Some(move made)
+            .None => match wire_brotli_stream(lpath, raw) { .Ok(br) => .Some(move br), .Err(_) => .None }
+        }
+        if move made is .Some(br) && br.len() < gz_len {
+            out.entry.brotli_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
+            out.entry.brotli_bytes = .Some(br.len())
+            out.entry.brotli_sha256 = .Some(pe_codec.sha256(br.view_of()))
+            out.brotli = .Some(move br)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Hands out every file that lies on the host.
+priv fn Packing.each(p: Packing, raw: [u8], sink: |str, [u8]| -> Result<(), EngineFault>) -> Result<(), EngineFault> {
+    if p.whole { each_piece(p.entry.delivery_path, raw, p.entry.piece, sink)? }
+    if p.gzip is .Some(gz) { sink("${p.entry.delivery_path}.gz", gz.view_of())? }
+    if p.brotli is .Some(br) { each_piece("${p.entry.delivery_path}.br", br.view_of(), p.entry.brotli_piece, sink)? }
+    .Ok(())
+}
+
+/// Removes what an earlier export with other settings left beside the files of this one.
+priv fn Packing.drop_old(p: Packing, dest: str) needs { std.sys.Fs } {
+    drop_old_copies(
+        dest, p.entry.delivery_path, p.entry.raw_bytes, if p.whole { .Some(p.entry.piece) } else { .None }, p.gzip is .Some(_),
+        p.entry.brotli_bytes ?? 0u64, if p.brotli is .Some(_) { .Some(p.entry.brotli_piece) } else { .None },
+    )
+}
+
+/// `piece` and `br_piece` are .None where the file itself, or its Brotli stream, does not go out.
+priv fn drop_old_copies(
+    dest: str, path: str, bytes: u64, piece: Option<u64>, gzip: bool, br_bytes: u64, br_piece: Option<u64>,
+) needs { std.sys.Fs } {
+    drop_old_files(dest, path, bytes, piece)
+    if !gzip { remove_if_exists_disk(dest, "${path}.gz") }
+    drop_old_files(dest, "${path}.br", br_bytes, br_piece)
+}
+
+priv fn over_the_limit(name: str, bytes: u64, limit: u64) -> EngineFault {
+    EngineFault.new("size_limit", "export file '${name}' (${bytes} bytes) exceeds maxFileBytes (${limit})")
+}
+
+/// The size of the pieces for a stream, or 0 where its host takes it whole.
+priv fn piece_size(name: str, bytes: u64, limit: u64) -> Result<u64, EngineFault> {
+    if bytes <= limit { return .Ok(0u64) }
+    if !can_split(name) || stream_files(bytes, limit) > MAX_PIECES { return .Err(over_the_limit(name, bytes, limit)) }
+    .Ok(limit)
 }
 
 /// Packs a `Project` + optional extra logical payloads (`path -> bytes`) into a deterministic
@@ -1075,8 +1085,15 @@ pub fn pack_project_bundle(
             let lpath = logical.to_owned()
             let dpath = "${app_dir}/${lpath}"
             let startup = is_startup_bundle_file(lpath, is_planar)
-            let entry = emit_logical_into_map(mut emitted, lpath, dpath, data.view_of(), startup, opts)?
-            entries.push(move entry)
+            let raw = data.view_of()
+            let packing = pack_file(lpath, dpath, raw, pe_codec.sha256(raw), pe_codec.digest(raw), .None, .None, startup, opts)?
+            packing.each(raw, |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+                let copy = Vec.with_capacity<u8>(bytes.len())
+                copy.push_bytes(bytes)
+                let _ = emitted.insert(name.clone(), move copy)
+                .Ok(())
+            })?
+            entries.push(move packing.entry)
         }
     }
 
@@ -1192,6 +1209,16 @@ pub fn pack_project_bundle(
     })
 }
 
+/// A stream of the bundle, joined where it goes out in pieces.
+priv fn PackedBundle.stream(b: PackedBundle, path: str, bytes: u64, piece: u64) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(bytes)
+    for i in 0u64..stream_files(bytes, piece) {
+        let .Some(part) = b.files.get_view(stream_file(path, piece, i)) else { return .None }
+        out.push_bytes(part.view_of())
+    }
+    .Some(move out)
+}
+
 /// Verifies every SHA-256 digest, `THIRD-PARTY-NOTICES.txt` link, `scenery.json` foundation parts,
 /// and Brotli/Gzip sidecars (including `brotli.only` entries) in `bundle`.
 pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
@@ -1230,13 +1257,13 @@ pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> ne
             return .Err(EngineFault.new("verify_failed","transfer.wasm must bootstrap without a decoder"))
         }
         if e.brotli_only {
-            if bundle.files.contains(e.delivery_path) || bundle.files.contains("${e.delivery_path}.gz") {
+            if bundle.files.contains(e.delivery_path) || bundle.files.contains("${e.delivery_path}.gz") || bundle.files.contains("${e.delivery_path}.0") {
                 return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${e.delivery_path}'"))
             }
             let .Some(bs) = e.brotli_sha256 else {
                 return .Err(EngineFault.new("verify_failed", "missing brotli digest for compressed-only file '${e.delivery_path}'"))
             }
-            let .Some(br) = bundle.files.get_view("${e.delivery_path}.br") else {
+            let .Some(br) = bundle.stream("${e.delivery_path}.br", e.transfer_bytes, e.brotli_piece) else {
                 return .Err(EngineFault.new("verify_failed", "missing brotli payload for '${e.delivery_path}'"))
             }
             if pe_codec.sha256(br.view_of()) != bs {
@@ -1263,7 +1290,7 @@ pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> ne
             verified += 1u64
             continue
         }
-        let .Some(fbytes) = bundle.files.get_view(e.delivery_path) else {
+        let .Some(fbytes) = bundle.stream(e.delivery_path, e.raw_bytes, e.piece) else {
             return .Err(EngineFault.new("verify_failed", "missing packed file '${e.delivery_path}'"))
         }
         if fbytes.len() != e.raw_bytes || pe_codec.sha256(fbytes.view_of()) != e.sha256 || pe_codec.digest(fbytes.view_of()) != e.blake3 {
@@ -1557,25 +1584,14 @@ priv fn remove_if_exists_disk(root: str, rel: str) needs { std.sys.Fs } {
 /// (`pack.rs::read_logical`).
 pub fn read_logical_export_file(root: str, rel: str, entry_opt: Option<std.json.Value>) -> Result<Vec<u8>, EngineFault>
 needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
-    if entry_opt is .Some(ev) {
-        let is_only = match ev.get_view("brotli") {
-            .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
-            .None => false
-        }
-        if is_only {
-            let expected = j_opt_u64(ev, "bytes", 0u64)?
-            let br_full = resolve_project_path(root, "${rel}.br")?
-            let br_data = std.sys.Fs.read(br_full) catch {
-                _ => return .Err(EngineFault.new("io_error", "cannot read build file '${rel}.br'"))
-            }
-            return brotli_decompress_bytes(br_data.view_of(), expected)
-        }
+    let .Some(ev) = entry_opt else { return read_stream(root, rel, 0u64, 0u64) }
+    let expected = j_opt_u64(ev, "bytes", 0u64)?
+    if ev.get_view("brotli") is .Some(bv) && j_opt_u64(bv, "only", 0u64)? == 1u64 {
+        let packed = j_opt_u64(bv, "bytes", 0u64)?
+        let stream = read_stream(root, "${rel}.br", packed, piece_in(bv, packed)?)?
+        return brotli_decompress_bytes(stream.view_of(), expected)
     }
-    let full = resolve_project_path(root, rel)?
-    let raw = std.sys.Fs.read(full) catch {
-        _ => return .Err(EngineFault.new("io_error", "cannot read build file '${rel}'"))
-    }
-    .Ok(move raw)
+    read_stream(root, rel, expected, piece_in(ev, expected)?)
 }
 
 priv fn collect_dir_files_recursive(base: str, prefix: str, mut out: pe_codec.SortedMap<Vec<u8>>) -> Result<(), EngineFault> needs { std.sys.Fs } {
@@ -1746,6 +1762,13 @@ priv struct FreshSlot {
     gz_sha: str = ""
 }
 
+priv struct PackSlot {
+    input_idx: u64
+    gzip: Option<(Vec<u8>, str)> = .None
+    brotli: Option<Vec<u8>> = .None
+    made: Option<Result<Packing, EngineFault>> = .None
+}
+
 priv fn move_map_into_if_absent(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: pe_codec.SortedMap<Vec<u8>>) {
     let n = src.len()
     for i in 0u64..n {
@@ -1767,165 +1790,6 @@ priv fn move_map_into_overwrite(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: p
             let _ = dst.insert(move key, move payload)
         }
     }
-}
-
-priv fn emit_fresh_to_disk(
-    dest: str,
-    lpath: str,
-    dpath: str,
-    raw: [u8],
-    sha: str,
-    b3: str,
-    move pre_gz: Option<(Vec<u8>, str)>,
-    move pre_br: Option<Vec<u8>>,
-    startup: bool,
-    opts: ExportOptions,
-    player: PlayerTransfer,
-    dest_fresh_empty: bool,
-    mut made_dirs: std.Set<str>,
-) -> Result<PackedFileEntry, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
-    let raw_len = raw.len()
-    let is_disc = lpath == "manifest.json" || lpath == "index.html" || lpath.ends_with("/manifest.json")
-    let can_only = !is_disc && is_standalone_brotli(lpath, raw_len)
-
-    if opts.compressed_only && opts.enable_brotli && can_only {
-        let stream = match std.mem.take(mut pre_br) {
-            .Some(made) => move made
-            .None => player.compress(lpath, raw, sha)?
-        }
-        if stream.len() < raw_len {
-            let br_path = "${dpath}.br"
-            check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
-            if !dest_fresh_empty {
-                remove_if_exists_disk(dest, dpath)
-                remove_if_exists_disk(dest, "${dpath}.gz")
-            }
-            write_pack_member_fast(dest, br_path, stream.view_of(), dest_fresh_empty, mut made_dirs)?
-            let br_len = stream.len()
-            let br_sha = pe_codec.sha256(stream.view_of())
-            return .Ok(PackedFileEntry {
-                logical_path: lpath.clone()
-                delivery_path: dpath.clone()
-                sha256: sha.clone()
-                blake3: b3.clone()
-                raw_bytes: raw_len
-                transfer_bytes: br_len
-                gzip_sha256: .None
-                brotli_bytes: .Some(br_len)
-                brotli_sha256: .Some(br_sha)
-                brotli_direct: true
-                brotli_only: true
-                startup
-                mime: mime_for_path(lpath)
-            })
-        }
-    }
-
-    if opts.originals_only && !is_disc {
-        check_file_size_limit(dpath, raw_len, opts.max_file_bytes)?
-        write_pack_member_fast(dest, dpath, raw, dest_fresh_empty, mut made_dirs)?
-        return .Ok(PackedFileEntry {
-            logical_path: lpath.clone()
-            delivery_path: dpath.clone()
-            sha256: sha.clone()
-            blake3: b3.clone()
-            raw_bytes: raw_len
-            transfer_bytes: raw_len
-            gzip_sha256: .None
-            brotli_bytes: .None
-            brotli_sha256: .None
-            brotli_direct: false
-            brotli_only: false
-            startup
-            mime: mime_for_path(lpath)
-        })
-    }
-
-    let (gz, gz_sha) = match move pre_gz {
-        .Some(pair) => move pair
-        .None => {
-            let g = gzip_compress_bytes(raw)
-            let s = pe_codec.sha256(g.view_of())
-            (move g, move s)
-        }
-    }
-    let over_limit = match opts.max_file_bytes {
-        .Some(lim) => raw_len > lim || gz.len() > lim
-        .None => false
-    }
-    if !opts.compressed_only && opts.enable_brotli && can_only && over_limit {
-        let stream = match std.mem.take(mut pre_br) {
-            .Some(made) => move made
-            .None => player.compress(lpath, raw, sha)?
-        }
-        if stream.len() < raw_len {
-            let br_path = "${dpath}.br"
-            check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
-            if !dest_fresh_empty {
-                remove_if_exists_disk(dest, dpath)
-                remove_if_exists_disk(dest, "${dpath}.gz")
-            }
-            write_pack_member_fast(dest, br_path, stream.view_of(), dest_fresh_empty, mut made_dirs)?
-            let br_len = stream.len()
-            let br_sha = pe_codec.sha256(stream.view_of())
-            return .Ok(PackedFileEntry {
-                logical_path: lpath.clone()
-                delivery_path: dpath.clone()
-                sha256: sha.clone()
-                blake3: b3.clone()
-                raw_bytes: raw_len
-                transfer_bytes: br_len
-                gzip_sha256: .None
-                brotli_bytes: .Some(br_len)
-                brotli_sha256: .Some(br_sha)
-                brotli_direct: true
-                brotli_only: true
-                startup
-                mime: mime_for_path(lpath)
-            })
-        }
-    }
-
-    check_file_size_limit(dpath, raw_len, opts.max_file_bytes)?
-    check_file_size_limit("${dpath}.gz", gz.len(), opts.max_file_bytes)?
-    let gz_len = gz.len()
-    write_pack_member_fast(dest, dpath, raw, dest_fresh_empty, mut made_dirs)?
-    write_pack_member_fast(dest, "${dpath}.gz", gz.view_of(), dest_fresh_empty, mut made_dirs)?
-
-    let br_bytes: Option<u64> = .None
-    let br_sha: Option<str> = .None
-    let br_direct = false
-    if opts.enable_brotli && startup && raw_len >= 32768u64 && !is_disc {
-        let made: Option<Vec<u8>> = match std.mem.take(mut pre_br) {
-            .Some(made) => .Some(move made)
-            .None => match player.compress(lpath, raw, sha) { .Ok(br) => .Some(move br), .Err(_) => .None }
-        }
-        if move made is .Some(br) {
-            if br.len() < gz_len {
-                check_file_size_limit("${dpath}.br", br.len(), opts.max_file_bytes)?
-                br_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
-                br_bytes = .Some(br.len())
-                br_sha = .Some(pe_codec.sha256(br.view_of()))
-                write_pack_member_fast(dest, "${dpath}.br", br.view_of(), dest_fresh_empty, mut made_dirs)?
-            }
-        }
-    }
-
-    .Ok(PackedFileEntry {
-        logical_path: lpath.clone()
-        delivery_path: dpath.clone()
-        sha256: sha.clone()
-        blake3: b3.clone()
-        raw_bytes: raw_len
-        transfer_bytes: gz_len
-        gzip_sha256: .Some(gz_sha)
-        brotli_bytes: br_bytes
-        brotli_sha256: move br_sha
-        brotli_direct: br_direct
-        brotli_only: false
-        startup
-        mime: mime_for_path(lpath)
-    })
 }
 
 pub fn export_web_project(
@@ -1984,7 +1848,7 @@ pub fn export_web_project(
         let client_dir = web_client_dir(home.clone())?
         let threaded = web_threads_enabled()
         let fe = load_target_frontend(home.clone(), client_dir, threaded, p, audio.has_graphs, audio.has_continuous_or_spatial, scenery.is_native_target)?
-        template = fe.template
+        template = with_loading_page(fe.template, req.project_dir, p, mut inputs)?
         has_player_wasm = fe.wasm_bytes > 0u64
         if has_player_wasm && !opts.originals_only && opts.enable_brotli {
             transfer = PlayerTransfer { home: home.clone(), client: client_dir.clone(), state: user_state_folder(home) }
@@ -2131,14 +1995,12 @@ pub fn export_web_project(
     if req.previous_dir is .Some(pdir) {
         let pm = std.sys.Fs.read_text("${pdir}/manifest.json") catch { _ => "" }
         if !pm.is_empty() {
-            if !opts.active() {
-                prev_build = match PreviousBuild.from_manifest_json(pdir, pm, req.reuse_mode) {
-                    .Ok(pb) => .Some(move pb)
-                    .Err(_) => .None
-                }
+            prev_build = match PreviousBuild.from_manifest_json(pdir, pm, req.reuse_mode) {
+                .Ok(pb) => .Some(move pb)
+                .Err(_) => .None
             }
             prev_manifest_for_cache = .Some(move pm)
-        } else if !opts.active() {
+        } else {
             prev_build = PreviousBuild.load_dir(pdir, req.reuse_mode)?
         }
     }
@@ -2165,7 +2027,7 @@ pub fn export_web_project(
                     }
                 }
                 if prev_manifest_for_cache is .None { prev_manifest_for_cache = .Some(old_text.clone()) }
-                if prev_build is .None && !opts.active() {
+                if prev_build is .None {
                     if PreviousBuild.from_manifest_json(req.output_dir, old_text, req.reuse_mode) is .Ok(pb) {
                         prev_build = .Some(move pb)
                     }
@@ -2200,8 +2062,7 @@ pub fn export_web_project(
         let lpath = logical.to_owned()
         let dpath = "${app_dir}/${lpath}"
         let startup = is_startup_bundle_file(lpath, is_planar)
-        let is_disc = lpath == "manifest.json" || lpath == "index.html" || lpath.ends_with("/manifest.json")
-        if !is_disc && !opts.active() {
+        if !opts.active() {
             if reuse.try_install_from_disk(
                 req.output_dir, dpath, lpath, data.len(), hashes[i].sha256, startup, dest_fresh_empty, mut made_dirs,
             ) is .Some((meta, hardlinked)) {
@@ -2227,18 +2088,20 @@ pub fn export_web_project(
             }
         }
         fresh_indices.push(i)
-        let can_only = !is_disc && is_standalone_brotli(lpath, data.len())
-        let needs_gz = !(opts.originals_only && !is_disc) && !(opts.compressed_only && opts.enable_brotli && can_only)
+        let large = match opts.max_file_bytes { .Some(limit) => data.len() > limit, .None => false }
+        let only = may_go_packed(lpath, data.len(), opts)
+        let needs_gz = !opts.originals_only && !only && !large
         if needs_gz {
             if data.len() >= 524288u64 { fresh_gz_large.push(i) } else { fresh_gz_small.push(i) }
         }
-        let needs_br = !is_disc && opts.enable_brotli && !opts.originals_only
-            && (if opts.compressed_only { can_only } else { startup && data.len() >= 32768u64 })
+        let needs_br = !opts.originals_only && opts.enable_brotli && (only || startup && data.len() >= 32768u64)
         if needs_br {
             if data.len() >= 524288u64 { fresh_br_large.push(i) } else { fresh_br_small.push(i) }
         }
     }
 
+    // An export with limits packs files that others leave as they are. It asks the last export for each
+    // stream before it makes one.
     // The slowest first: Brotli of large files, Gzip of large files, then everything small. One
     // core working through the Brotli streams used to take longer than the rest of an export.
     let slots = Vec.with_capacity<FreshSlot>(fresh_br_large.len() + fresh_gz_large.len() + fresh_gz_small.len() + fresh_br_small.len())
@@ -2255,7 +2118,11 @@ pub fn export_web_project(
             let idx = slot[0u64].input_idx
             let (.Some(name), .Some(v)) = (inputs.key_at(idx), inputs.val_at_view(idx)) else { return }
             if slot[0u64].brotli {
-                if transfer.compress(name.to_owned(), v.view_of(), hashes[idx].sha256) is .Ok(br) { slot[0u64].stream = .Some(move br) }
+                slot[0u64].stream = if reuse.lend_stream(name.to_owned(), v.len(), hashes[idx].sha256) is .Some(br) {
+                    .Some(move br)
+                } else if transfer.compress(name.to_owned(), v.view_of(), hashes[idx].sha256) is .Ok(br) {
+                    .Some(move br)
+                } else { .None }
             } else {
                 let g = gzip_compress_bytes(v.view_of())
                 slot[0u64].gz_sha = pe_codec.sha256(g.view_of())
@@ -2264,26 +2131,41 @@ pub fn export_web_project(
         })
     }
 
-    for fi in 0u64..fresh_indices.len() {
-        let i = fresh_indices[fi]
-        let .Some(logical) = inputs.key_at(i) else { continue }
-        let .Some(data) = inputs.val_at_view(i) else { continue }
-        let lpath = logical.to_owned()
-        let dpath = "${app_dir}/${lpath}"
-        let startup = is_startup_bundle_file(lpath, is_planar)
+    // The digests of the streams, and a Gzip copy after all for each file that Brotli saves too little on.
+    let packings = Vec.with_capacity<PackSlot>(fresh_indices.len())
+    for i in fresh_indices {
+        let slot = PackSlot { input_idx: i }
         let sidx = gz_slot_for_input[i]
-        let pre_gz: Option<(Vec<u8>, str)> = .None
         if sidx != none {
-            if std.mem.take(mut slots[sidx].stream) is .Some(g) { pre_gz = .Some((move g, slots[sidx].gz_sha.clone())) }
+            if std.mem.take(mut slots[sidx].stream) is .Some(g) { slot.gzip = .Some((move g, slots[sidx].gz_sha.clone())) }
         }
         let bidx = br_slot_for_input[i]
-        let pre_br: Option<Vec<u8>> = if bidx != none { std.mem.take(mut slots[bidx].stream) } else { .None }
-        let entry = emit_fresh_to_disk(
-            req.output_dir, lpath, dpath, data.view_of(),
-            hashes[i].sha256.clone(), hashes[i].b3_hex.clone(), move pre_gz, move pre_br,
-            startup, opts, transfer, dest_fresh_empty, mut made_dirs,
-        )?
-        entries_opt[i] = .Some(move entry)
+        if bidx != none { slot.brotli = std.mem.take(mut slots[bidx].stream) }
+        packings.push(move slot)
+    }
+    if !packings.is_empty() {
+        std.sync.SimPool.par_chunks_mut<PackSlot>(mut packings.items.slice_mut(0u64, packings.len()), 1u64, |_: u64, mut slot: [PackSlot]| {
+            let i = slot[0u64].input_idx
+            let (.Some(name), .Some(v)) = (inputs.key_at(i), inputs.val_at_view(i)) else { return }
+            let lpath = name.to_owned()
+            slot[0u64].made = .Some(pack_file(
+                lpath, "${app_dir}/${lpath}", v.view_of(), hashes[i].sha256, hashes[i].b3_hex,
+                std.mem.take(mut slot[0u64].gzip), std.mem.take(mut slot[0u64].brotli), is_startup_bundle_file(lpath, is_planar), opts,
+            ))
+        })
+    }
+
+    for k in 0u64..packings.len() {
+        let i = packings[k].input_idx
+        let .Some(data) = inputs.val_at_view(i) else { continue }
+        let .Some(made) = std.mem.take(mut packings[k].made) else { continue }
+        let packing = (move made)?
+        let raw = data.view_of()
+        packing.each(raw, |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+            write_pack_member_fast(req.output_dir, name, bytes, dest_fresh_empty, mut made_dirs)
+        })?
+        if !dest_fresh_empty { packing.drop_old(req.output_dir) }
+        entries_opt[i] = .Some(move packing.entry)
     }
 
     let entries = Vec.with_capacity<PackedFileEntry>(n_inputs)
@@ -2612,6 +2494,18 @@ pub fn verify_web_export_dir(
     verify_web_export_dir_inner(dir, hosted, check_copies, checked_manifest_json, .None)
 }
 
+/// Reads a stream and counts its files. None may be over the limit of the host.
+priv fn check_stream(
+    dir: str, path: str, bytes: u64, piece: u64, limit: Option<u64>, mut files: u64, mut largest: u64,
+) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    check_stream_files(dir, path, bytes, piece)?
+    let size = if piece == 0u64 { bytes } else { std.num.min(piece, bytes) }
+    check_file_size_limit(stream_file(path, piece, 0u64), size, limit)?
+    files += stream_files(bytes, piece)
+    if size > largest { largest = size }
+    read_stream(dir, path, bytes, piece)
+}
+
 priv fn verify_web_export_dir_inner(
     dir: str,
     hosted: Option<ExportOptions>,
@@ -2827,23 +2721,18 @@ priv fn verify_web_export_dir_inner(
                     if item.get_view("gzipSha256") is .Some(_) {
                         return .Err(EngineFault.new("verify_failed", "unexpected gzip digest on compressed-only file '${dpath}'"))
                     }
-                    if !is_standalone_brotli(dpath, expected_bytes) {
+                    if !can_go_packed(dpath, expected_bytes) {
                         return .Err(EngineFault.new("verify_failed", "unsupported compressed-only file '${dpath}'"))
                     }
-                    let raw_exists = std.sys.Fs.exists("${dir}/${dpath}") catch { _ => false }
-                    let gz_exists = std.sys.Fs.exists("${dir}/${dpath}.gz") catch { _ => false }
-                    if raw_exists || gz_exists {
-                        return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${dpath}'"))
+                    for ending in ["", ".gz", ".0"] {
+                        if std.sys.Fs.exists("${dir}/${dpath}${ending}") catch { _ => false } {
+                            return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${dpath}'"))
+                        }
                     }
-                    let br_data = std.sys.Fs.read("${dir}/${dpath}.br") catch {
-                        _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${dpath}.br'"))
-                    }
-                    check_file_size_limit("${dpath}.br", br_data.len(), limit)?
-                    verified_files += 1u64
-                    if br_data.len() > largest { largest = br_data.len() }
-                    comp_only_count += 1u64
                     let br_len = j_opt_u64(br_v, "bytes", 0u64)?
                     let br_sha = j_req_str(br_v, "sha256")?
+                    let br_data = check_stream(dir, "${dpath}.br", br_len, piece_in(br_v, br_len)?, limit, mut verified_files, mut largest)?
+                    comp_only_count += 1u64
                     let transfer = j_opt_u64(item, "transfer", 0u64)?
                     if br_len != br_data.len() || pe_codec.sha256(br_data.view_of()) != br_sha || transfer != br_len {
                         return .Err(EngineFault.new("verify_failed", "Brotli digest mismatch: '${dpath}'"))
@@ -2851,6 +2740,20 @@ priv fn verify_web_export_dir_inner(
                     let decoded = brotli_decompress_bytes(br_data.view_of(), expected_bytes)?
                     if pe_codec.sha256(decoded.view_of()) != expected_sha {
                         return .Err(EngineFault.new("verify_failed", "Brotli source mismatch: '${dpath}'"))
+                    }
+                    continue
+                }
+
+                let piece = piece_in(item, expected_bytes)?
+                if piece > 0u64 {
+                    let copies = item.get_view("gzipSha256") is .Some(_) || item.get_view("brotli") is .Some(_)
+                        || (std.sys.Fs.exists("${dir}/${dpath}.gz") catch { _ => false })
+                    if copies || !can_split(lpath) || j_opt_u64(item, "transfer", 0u64)? != expected_bytes {
+                        return .Err(EngineFault.new("verify_failed", "unsupported file in pieces '${dpath}'"))
+                    }
+                    let data = check_stream(dir, dpath, expected_bytes, piece, limit, mut verified_files, mut largest)?
+                    if pe_codec.sha256(data.view_of()) != expected_sha {
+                        return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
                     }
                     continue
                 }
@@ -3051,6 +2954,68 @@ priv fn verify_web_export_dir_inner(
     })
 }
 
+priv struct CopySlot { made: Option<Result<(str, bool), EngineFault>> = .None }
+
+/// Copies one file of an export, and packs it anew where the options ask for that. Gives its row for
+/// the manifest and whether only its Brotli stream lies on the host.
+priv fn copy_export_file(
+    src_dir: str, dest_dir: str, lpath: str, item: std.json.Value, options: ExportOptions,
+) -> Result<(str, bool), EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let dpath = j_req_str(item, "path")?
+    let raw_len = j_opt_u64(item, "bytes", 0u64)?
+    let sha = j_req_str(item, "sha256")?
+    let piece = piece_in(item, raw_len)?
+    let gz_sha = j_opt_str(item, "gzipSha256")
+    let gz_len = if gz_sha is .Some(_) { j_opt_u64(item, "transfer", 0u64)? } else { 0u64 }
+    let (br_len, br_piece, only, direct) = match item.get_view("brotli") {
+        .Some(bv) => {
+            let n = j_opt_u64(bv, "bytes", 0u64)?
+            (n, piece_in(bv, n)?, j_opt_u64(bv, "only", 0u64)? == 1u64, j_opt_u64(bv, "direct", 0u64)? == 1u64)
+        }
+        .None => (0u64, 0u64, false, false)
+    }
+    let largest = |bytes: u64, piece: u64| -> u64 { if piece == 0u64 { bytes } else { std.num.min(bytes, piece) } }
+    let most = std.num.max(std.num.max(if only { 0u64 } else { largest(raw_len, piece) }, largest(br_len, br_piece)), gz_len)
+    let too_large = match options.max_file_bytes { .Some(limit) => most > limit, .None => false }
+    // What lies there in pieces has been tried before.
+    let pack = !only && piece == 0u64 && may_go_packed(lpath, raw_len, options)
+
+    if !too_large && !pack {
+        let names = Vec.new<str>()
+        if !only { for i in 0u64..stream_files(raw_len, piece) { names.push(stream_file(dpath, piece, i)) } }
+        if gz_len > 0u64 { names.push("${dpath}.gz") }
+        if br_len > 0u64 { for i in 0u64..stream_files(br_len, br_piece) { names.push(stream_file("${dpath}.br", br_piece, i)) } }
+        for name in names {
+            let bytes = read_stream(src_dir, name, 0u64, 0u64)?
+            write_pack_member_disk(dest_dir, name, bytes.view_of())?
+        }
+        drop_old_copies(
+            dest_dir, dpath, raw_len, if only { .None } else { .Some(piece) }, gz_len > 0u64,
+            br_len, if br_len > 0u64 { .Some(br_piece) } else { .None },
+        )
+        return .Ok((std.json.encode<std.json.Value>(item), only))
+    }
+
+    let raw = read_logical_export_file(src_dir, dpath, .Some(item.clone()))?
+    if pe_codec.sha256(raw.view_of()) != sha {
+        return .Err(EngineFault.new("verify_failed", "digest mismatch: '${dpath}'"))
+    }
+    let gzip: Option<(Vec<u8>, str)> = match gz_sha {
+        .Some(seal) => .Some((read_stream(src_dir, "${dpath}.gz", gz_len, 0u64)?, seal.clone()))
+        .None => .None
+    }
+    let brotli: Option<Vec<u8>> = if direct { .Some(read_stream(src_dir, "${dpath}.br", br_len, br_piece)?) } else { .None }
+    let b3 = pe_codec.digest(raw.view_of())
+    let packing = pack_file(
+        lpath, dpath, raw.view_of(), sha, b3, move gzip, move brotli, j_opt_bool(item, "startup", false), options,
+    )?
+    packing.each(raw.view_of(), |name: str, bytes: [u8]| -> Result<(), EngineFault> {
+        write_pack_member_disk(dest_dir, name, bytes)
+    })?
+    packing.drop_old(dest_dir)
+    .Ok((packing.entry.to_json(), packing.entry.brotli_only))
+}
+
 /// Copies a sealed web export from `src_dir` into `dest_dir`, applying `ExportOptions`
 /// (`compressed_only` and/or `max_file_bytes` automatic `.br`-only fallback) and verifying the
 /// resulting export (`pack.rs::copy_export_with_options` 1:1).
@@ -3084,79 +3049,18 @@ pub fn copy_web_export_dir(
 
     match mv.get_view("files") {
         .Some(.Object { keys, values }) => {
+            let slots = Vec.with_capacity<CopySlot>(keys.len())
+            for _ in 0u64..keys.len() { slots.push(CopySlot {}) }
+            if keys.len() > 0u64 {
+                std.sync.SimPool.par_chunks_mut<CopySlot>(mut slots.items.slice_mut(0u64, slots.len()), 1u64, |i: u64, mut slot: [CopySlot]| {
+                    slot[0u64].made = .Some(copy_export_file(src_dir, dest_dir, keys[i], values[i], options))
+                })
+            }
             for i in 0u64..keys.len() {
-                let lpath = keys[i]
-                let item = values[i]
-                let dpath = j_req_str(item, "path")?
-                let startup = j_opt_bool(item, "startup", false)
-                let data = read_logical_export_file(src_dir, dpath, .Some(item.clone()))?
-                let can_only = is_standalone_brotli(dpath, data.len())
-                let already_only = match item.get_view("brotli") {
-                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
-                    .None => false
-                }
-                let transfer = j_opt_u64(item, "transfer", data.len())?
-                let over_limit = match options.max_file_bytes {
-                    .Some(lim) => data.len() > lim || transfer > lim
-                    .None => false
-                }
-
-                if (already_only || options.compressed_only || over_limit) && can_only {
-                    let has_direct = match item.get_view("brotli") {
-                        .Some(bv) => bv.get_view("direct") is .Some(dv) && dv.as_u64() == .Some(1u64)
-                        .None => false
-                    }
-                    let stream = if has_direct {
-                        std.sys.Fs.read("${src_dir}/${dpath}.br") catch {
-                            _ => wire_brotli_stream(dpath, data.view_of())?
-                        }
-                    } else {
-                        wire_brotli_stream(dpath, data.view_of())?
-                    }
-                    if already_only || stream.len() < data.len() {
-                        check_file_size_limit("${dpath}.br", stream.len(), options.max_file_bytes)?
-                        remove_if_exists_disk(dest_dir, dpath)
-                        remove_if_exists_disk(dest_dir, "${dpath}.gz")
-                        write_pack_member_disk(dest_dir, "${dpath}.br", stream.view_of())?
-                        let entry = PackedFileEntry {
-                            logical_path: lpath.clone()
-                            delivery_path: dpath
-                            sha256: pe_codec.sha256(data.view_of())
-                            blake3: pe_codec.digest(data.view_of())
-                            raw_bytes: data.len()
-                            transfer_bytes: stream.len()
-                            gzip_sha256: .None
-                            brotli_bytes: .Some(stream.len())
-                            brotli_sha256: .Some(pe_codec.sha256(stream.view_of()))
-                            brotli_direct: true
-                            brotli_only: true
-                            startup
-                            mime: mime_for_path(lpath)
-                        }
-                        let _ = updated_files.insert(lpath.clone(), entry.to_json())
-                        comp_only_count += 1u64
-                        continue
-                    }
-                }
-
-                // Copy raw + .gz + optional .br
-                check_file_size_limit(dpath, data.len(), options.max_file_bytes)?
-                write_pack_member_disk(dest_dir, dpath, data.view_of())?
-                if item.get_view("gzipSha256") is .Some(_) {
-                    let gz_bytes = std.sys.Fs.read("${src_dir}/${dpath}.gz") catch {
-                        _ => return .Err(EngineFault.new("io_error", "missing '${dpath}.gz' in source export"))
-                    }
-                    check_file_size_limit("${dpath}.gz", gz_bytes.len(), options.max_file_bytes)?
-                    write_pack_member_disk(dest_dir, "${dpath}.gz", gz_bytes.view_of())?
-                }
-                if item.get_view("brotli") is .Some(_) {
-                    let br_bytes = std.sys.Fs.read("${src_dir}/${dpath}.br") catch {
-                        _ => return .Err(EngineFault.new("io_error", "missing '${dpath}.br' in source export"))
-                    }
-                    check_file_size_limit("${dpath}.br", br_bytes.len(), options.max_file_bytes)?
-                    write_pack_member_disk(dest_dir, "${dpath}.br", br_bytes.view_of())?
-                }
-                let _ = updated_files.insert(lpath.clone(), std.json.encode<std.json.Value>(item))
+                let .Some(made) = std.mem.take(mut slots[i].made) else { continue }
+                let (row, only) = (move made)?
+                if only { comp_only_count += 1u64 }
+                let _ = updated_files.insert(keys[i].clone(), move row)
             }
         }
         _ => return .Err(EngineFault.new("verify_failed", "missing asset list"))

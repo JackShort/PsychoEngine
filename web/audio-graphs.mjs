@@ -1,6 +1,7 @@
 // The compiled player runs on its own thread. Only verified I/O, host message
 // delivery and the connection to an AudioWorklet cross this boundary.
 import {initSync,SoundPlayer} from './player.js'
+import {endings} from './keep.mjs'
 
 let device,mixer,ready,taps=false,deviceSample,frames=0,missed=0,generation=0
 let held=false
@@ -34,7 +35,9 @@ async function recording(manifest,{id,limit}) {
   const name='audio/'+id+'.wav', entry=manifest.files?.[name]
   if(!entry?.bytes)throw Error('Missing audio')
   if(entry.bytes>limit)throw Error('Audio budget exceeded')
-  const data=await (await request(name)).arrayBuffer()
+  // One over the limit of its host lies there in pieces.
+  const parts=await Promise.all(endings(entry).map(async part=>(await request(name+part)).blob()))
+  const data=await new Blob(parts).arrayBuffer()
   if(data.byteLength!==entry.bytes)throw Error('Audio length mismatch')
   const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',data))
   if(Array.from(hash,n=>n.toString(16).padStart(2,'0')).join('')!==entry.sha256)throw Error('Audio digest mismatch')

@@ -25,7 +25,7 @@ const manifest={schema:1,build:'fixture',files:{'audio/test.wav':{bytes:original
 let server,browser,ask
 try{
   mkdirSync(join(out,'audio'),{recursive:true})
-  for(const name of ['audio.mjs','audio-graphs.mjs','audio-worklet.mjs','input.mjs'])
+  for(const name of ['audio.mjs','audio-graphs.mjs','audio-worklet.mjs','keep.mjs','input.mjs'])
     copyFileSync(new URL('../../web/'+name,import.meta.url),join(out,name))
   for(const name of ['player_bg.wasm','player.js'])copyFileSync(join(bin,name),join(out,name))
   writeFileSync(join(out,'audio/test.wav'),original)

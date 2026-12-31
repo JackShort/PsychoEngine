@@ -65,7 +65,7 @@ function loadRuntimeHelpers(baseUrl, manifest, fetchImpl, entries=[], decoderFet
     'manifest',
     'performance',
     'fetch',
-    `${snippet}\nreturn { transferFor, asset, setKept(v){kept=v}, setExplicit(v){ explicitTransfer = v } }`
+    `${snippet}\nreturn { transferFor, asset, liesWhole, setKept(v){kept=v}, setExplicit(v){ explicitTransfer = v } }`
   )
   const files = {...manifest.files}
   if (files['transfer.mjs'] && !('transfer.wasm' in files))
@@ -360,4 +360,33 @@ test('a valid pin cannot make a truncated or stale decoder usable',async()=>{
     },[],()=>new Response(decoder))
     await assert.rejects(rt.asset(file),/Missing Brotli decoder/)
   }
+})
+
+test('a compressed file over the limit of its host is joined before it is unpacked',async()=>{
+  const root='https://static.example/game/',file='scenery/foundation.mesh'
+  const plain=Buffer.from('compression algorithm transformation structured dictionary')
+  const packed=Buffer.from('GzkA4KVAyPoQYISBRqpML78UaSyDcpEB','base64')
+  const pin=bytes=>({bytes:bytes.length,sha256:sha(bytes)})
+  const files={
+    'transfer.mjs':{},'transfer.wasm':pin(decoderBytes),
+    [file]:{...pin(plain),brotli:{...pin(packed),direct:1,only:1,piece:10}},
+  }
+  const seen=[]
+  const rt=loadRuntimeHelpers(root,{files},url=>{
+    const name=String(url).slice(root.length+file.length+'.br.'.length)
+    seen.push(String(url).slice(root.length))
+    return new Response(packed.subarray(name*10,name*10+10))
+  },[],()=>new Response(decoderBytes))
+  const room=new Uint8Array(plain.length+8).fill(7)
+  const bytes=await rt.asset(file,false,undefined,null,undefined,room.subarray(4,4+plain.length))
+  assert.deepEqual(Buffer.from(bytes),plain)
+  assert.deepEqual([...room.subarray(0,4),...room.subarray(-4)],Array(8).fill(7))
+  assert.deepEqual(Buffer.from(await rt.asset(file)),plain)
+  assert.deepEqual(seen,[0,1,2,0,1,2].map(i=>file+'.br.'+i))
+})
+
+test('the page takes the first answer for the world only where the world lies whole',()=>{
+  const {liesWhole}=loadRuntimeHelpers('https://static.example/game/',{files:{}},()=>assert.fail('no request'))
+  assert.ok(liesWhole({bytes:9}) && liesWhole({bytes:9,brotli:{bytes:5,direct:1}}))
+  assert.ok(!liesWhole({bytes:9,piece:5}) && !liesWhole({bytes:9,brotli:{bytes:5,direct:1,only:1}}) && !liesWhole(undefined))
 })

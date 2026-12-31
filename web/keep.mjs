@@ -76,12 +76,15 @@ export class Kept{
     }
   }
 }
-// Contents and size of every file of a build, packed ones too.
+// Contents and size of every file of a build, packed ones too. One that lies on its host
+// in pieces is kept in the same pieces.
 export function sizes(files){
   const all=new Map()
-  for(const {sha256,bytes,brotli} of Object.values(files)){
-    all.set(sha256,bytes)
-    if(brotli)all.set(brotli.sha256,brotli.bytes)
+  for(const file of Object.values(files))for(const pin of [file,file.brotli])if(pin){
+    if(!pin.piece)all.set(pin.sha256,pin.bytes)
+    else endings(pin).forEach((part,i)=>all.set(pin.sha256+part,Math.min(pin.piece,pin.bytes-i*pin.piece)))
   }
   return all
 }
+// What the names of the files end in that hold one stream, see the loader in runtime.mjs.
+export const endings=pin=>pin.piece?Array.from({length:Math.ceil(pin.bytes/pin.piece)},(_,i)=>'.'+i):['']

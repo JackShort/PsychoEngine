@@ -107,3 +107,44 @@ test('files that the host sends packed are kept as they came', async()=>{
   const all=sizes({a:{bytes:9,sha256:'x',brotli:{bytes:4,sha256:'y'}}})
   assert.deepEqual([...all],[['x',9],['y',4]])
 })
+test('a file in pieces is read as one, kept in its pieces and loaded again when one is damaged', async()=>{
+  const site=browser(),url='https://game.test/city/app-1/runtime.mjs'
+  const plain='0123456789abcdefghijklmn',manifest={build:'1',files:{'a.mesh':{bytes:plain.length,sha256:sha(plain),piece:10}}}
+  const host={'a.mesh.0':'0123456789','a.mesh.1':'abcdefghij','a.mesh.2':'klmn'}
+  const visit=async(into,all=host)=>{
+    const source=fs.readFileSync('web/runtime.mjs','utf8'),sent=[]
+    const part=source.slice(source.indexOf('let explicitTransfer'),source.indexOf('function nextGeneration()'))
+      .replaceAll('import.meta.url',JSON.stringify(url)).replaceAll('self.location.origin','"https://game.test"')
+    const get=async(address,options={})=>{
+      const name=new URL(address).pathname.split('/').pop()
+      if(options.cache!=='only-if-cached')sent.push(name)
+      const answer=new Response(all[name]??null,{status:all[name]===undefined?404:200});Object.defineProperty(answer,'url',{value:String(address)})
+      return answer
+    }
+    const kept=await openKept(undefined,url,site.caches,site.storage)
+    const asset=new Function('manifest','fetch','store',`${part}\nkept=store\nreturn asset`)(manifest,get,kept)
+    const room=into?new Uint8Array(plain.length):undefined
+    const bytes=await asset('a.mesh',false,undefined,null,undefined,room)
+    if(into)assert.equal(bytes,room)
+    assert.equal(new TextDecoder().decode(bytes),plain)
+    const before=globalThis.fetch;globalThis.fetch=get
+    try{for(let i=0;i<5;i++){kept.write(manifest);await kept.writing}}finally{globalThis.fetch=before}
+    return sent
+  }
+  assert.deepEqual(await visit(false),Object.keys(host))
+  assert.deepEqual([...sizes(manifest.files)],[['.0',10],['.1',10],['.2',4]].map(([end,n])=>[sha(plain)+end,n]))
+  assert.deepEqual(await visit(true),[])
+  assert.deepEqual(await visit(false),[])
+  const store=[...site.stores.values()][0],place='https://game.test/'+sha(plain)+'.1'
+  for(const put of [()=>store.set(place,new Response('abcdefghix')),()=>store.delete(place)]){
+    put()
+    assert.deepEqual(await visit(true),Object.keys(host))
+    assert.equal(await store.get(place).clone().text(),'abcdefghij')
+  }
+  // A piece that is missing, too short or too long is no file.
+  for(const bad of [{...host,'a.mesh.2':undefined},{...host,'a.mesh.1':'abc'},{...host,'a.mesh.2':'klmnopq'}]){
+    site.stores.clear()
+    await assert.rejects(visit(true,bad))
+    await assert.rejects(visit(false,bad))
+  }
+})

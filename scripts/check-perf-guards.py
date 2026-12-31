@@ -285,7 +285,6 @@ DORMANT_HOT_SCAN_ROOTS: tuple[str, ...] = (
 # `packages/render/src/` fails immediately; fixing a legacy site tightens the ratchet toward 0/0.
 LEGACY_OBJECT_ROW_LOOP_COPIES: dict[tuple[str, str], int] = {
     ("packages/render/src/diagnostics_gpu.blood", "Painter.extract_diag_pose_and_visuals"): 1,
-    ("packages/render/src/painter_extras.blood", "w12_scene_geometry_digest"): 1,
     ("packages/render/src/painter_extras.blood", "Painter.ensure_vis_deferred_materials"): 1,
 }
 

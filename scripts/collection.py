@@ -47,6 +47,10 @@ def copy_game(src, dst, manifest):
     for row in items:
         br = row.get("brotli")
         exts = [".br"] if isinstance(br, dict) and br.get("only") == 1 else (["", ".gz", ".br"] if br else ["", ".gz"])
+        # A stream over the host's limit lies there in pieces, and a file in pieces has no other copies.
+        cut = br if exts == [".br"] else row
+        if isinstance(cut, dict) and cut.get("piece"):
+            exts = [exts[0]+"."+str(i) for i in range(-(-cut["bytes"]//cut["piece"]))]
         for ext in exts:
             name = row["path"]+ext
             source = (src/name).resolve(strict=True)

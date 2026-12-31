@@ -1842,23 +1842,17 @@ priv fn export_native_from_web_dir_into(
                 let name = keys[i]
                 if is_browser_only_file(name) { continue }
                 let item = values[i]
-                let is_only = match item.get_view("brotli") {
-                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
-                    .None => false
+                let packed: Option<std.json.Value> = match item.get_view("brotli") {
+                    .Some(bv) => if j_opt_u64(bv, "only", 0u64)? == 1u64 { .Some(bv.to_owned()) } else { .None }
+                    .None => .None
                 }
+                let is_only = packed is .Some(_)
                 let src_rel = if is_only { "${name}.br" } else { name.clone() }
-                let src_full = resolve_project_path("${web_dir}/${app_dir}", src_rel)?
-                let data = std.sys.Fs.read(src_full) catch {
-                    _ => return .Err(EngineFault.new("io_error", "missing sealed file '${src_rel}'"))
-                }
-                let expected_sha = if is_only {
-                    match item.get_view("brotli") {
-                        .Some(bv) => j_req_str(bv, "sha256")?
-                        .None => return .Err(EngineFault.new("invalid_manifest", "missing brotli sha256 for '${name}'"))
-                    }
-                } else {
-                    j_req_str(item, "sha256")?
-                }
+                // A browser build may have the file in pieces. On this computer it is whole.
+                let row = packed ?? item
+                let length = j_opt_u64(row, "bytes", 0u64)?
+                let data = read_stream("${web_dir}/${app_dir}", src_rel, length, piece_in(row, length)?)?
+                let expected_sha = j_req_str(row, "sha256")?
                 if pe_codec.sha256(data.view_of()) != expected_sha {
                     return .Err(EngineFault.new("verify_failed", "sealed '${name}' differs from the build"))
                 }
@@ -1873,9 +1867,9 @@ priv fn export_native_from_web_dir_into(
                 eb.push_raw(",\"bytes\":"); eb.push_u64(raw_bytes)
                 eb.push_raw(",\"type\":"); eb.push_str(mime)
                 if is_only {
-                    if item.get_view("brotli") is .Some(bv) {
-                        eb.push_raw(",\"brotli\":"); eb.push_raw(std.json.encode<std.json.Value>(bv))
-                    }
+                    eb.push_raw(",\"brotli\":{\"bytes\":"); eb.push_u64(length)
+                    eb.push_raw(",\"sha256\":"); eb.push_str(expected_sha)
+                    eb.push_raw(",\"direct\":1,\"only\":1}")
                 }
                 eb.push_byte(125u8)
                 let _ = manifest_entries.insert(name.clone(), eb.into_str())

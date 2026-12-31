@@ -908,39 +908,56 @@ function readCommand(file,pending) {
     | !!explicitTransfer<<2 | hasTransfer(manifest.files)<<3 | !!pending<<4 | !!kept<<5
   return transferPolicy.open[observed]
 }
+// A file over the limit of its host lies there in pieces, `<name>.0`, `<name>.1` and
+// so on, all but the last `piece` bytes long. It comes as that many answers.
+function endings(pin) {
+  return pin.piece ? Array.from({length:Math.ceil(pin.bytes/pin.piece)},(_,i)=>'.'+i) : ['']
+}
+// Whether a file is there under its own name, neither in pieces nor compressed alone.
+function liesWhole(file) { return !!file && !file.piece && file.brotli?.only!==1 }
 // `into` has the room for it already. Otherwise it gets room of its own.
-async function bodyBytes(name, response, size, nearingEnd, into) {
-  if (!Number.isSafeInteger(size) || size<=0 || size>transferPolicy.max || !response.body) throw Error('Invalid transfer • '+name)
+async function bodyBytes(name, answers, size, nearingEnd, into) {
+  if (!Number.isSafeInteger(size) || size<=0 || size>transferPolicy.max || answers.some(answer=>!answer.body)) throw Error('Invalid transfer • '+name)
   const bytes = into || new Uint8Array(size)
   // Where the browser can, one small room is filled again and again. Otherwise every step
   // leaves its bytes behind until the browser clears them away.
-  let reader, room, written = 0
-  try { reader = response.body.getReader({mode:'byob'}); room = new ArrayBuffer(transferPolicy.room) }
-  catch { reader = response.body.getReader() }
+  let room, written = 0, at = 0
   try {
-    for (;;) {
-      const {value,done} = room ? await reader.read(new Uint8Array(room)) : await reader.read()
-      if (done) break
-      if (value.byteLength > size-written) {
-        await reader.cancel().catch(()=>{})
-        throw Error('Oversized file • '+name)
-      }
-      bytes.set(value,written)
-      written += value.byteLength
-      if (room) room = value.buffer
-      if (size-written <= transferPolicy.tail) nearingEnd?.()
+    for (; at < answers.length; at++) {
+      const body = answers[at].body
+      let reader
+      try { reader = body.getReader({mode:'byob'}); room ??= new ArrayBuffer(transferPolicy.room) }
+      catch { reader = body.getReader(); room = null }
+      try {
+        for (;;) {
+          const {value,done} = room ? await reader.read(new Uint8Array(room)) : await reader.read()
+          if (value && room) room = value.buffer
+          if (done) break
+          if (value.byteLength > size-written) {
+            await reader.cancel().catch(()=>{})
+            throw Error('Oversized file • '+name)
+          }
+          bytes.set(value,written)
+          written += value.byteLength
+          if (size-written <= transferPolicy.tail) nearingEnd?.()
+        }
+      } finally { reader.releaseLock() }
     }
-  } finally { reader.releaseLock() }
+  } catch(e) { leave(answers.slice(at+1)); throw e }
   if (written !== size) throw Error('Incomplete file • '+name)
   return bytes
 }
+// What nobody reads any more need not go on arriving.
+function leave(answers) { for (const {body} of answers) body?.cancel().catch(()=>{}) }
 // What the browser has stored is taken in one go. Read in steps, such an answer
 // can give all its bytes and then never say that it has ended.
-async function wholeBytes(name,response,size,into) {
-  const bytes = new Uint8Array(await response.arrayBuffer())
-  if (bytes.byteLength !== size) throw Error('Incomplete file • '+name)
-  if (!into) return bytes
-  into.set(bytes)
+async function wholeBytes(name,answers,size,into) {
+  const parts = await Promise.all(answers.map(async answer=>new Uint8Array(await answer.arrayBuffer())))
+  if (parts.reduce((sum,part)=>sum+part.byteLength,0) !== size) throw Error('Incomplete file • '+name)
+  if (!into && parts.length === 1) return parts[0]
+  into ??= new Uint8Array(size)
+  let at = 0
+  for (const part of parts) { into.set(part,at); at += part.byteLength }
   return into
 }
 // The bytes are in `into`, if it is given and they came unpacked.
@@ -959,25 +976,28 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
   while(step) {
     const [suffix,cache,retry,absent]=transferPolicy.read[step]
     step=retry
-    const sum=(suffix ? file.brotli : file).sha256
+    const pin=suffix ? file.brotli : file, sum=pin.sha256, parts=endings(pin)
     try {
       const early=cache==='default' && pending ? await pending : null
       if(early?.error)throw early.error
-      const stored=cache==='keep' ? await keep.read(sum) : null
+      let stored=cache==='keep' ? await Promise.all(parts.map(part=>keep.read(sum+part))) : null
+      if (stored && !stored.every(Boolean)) { leave(stored.filter(Boolean)); stored=null }
       signal?.throwIfAborted()
       if(cache==='keep' && !stored)continue
-      const res=stored ?? early?.response ?? await fetch(suffix ? url.href+suffix : url,{cache,signal})
-      if(!res.ok) {
-        if(transferPolicy.absent.includes(res.status))step=absent
-        throw Error('Could not load '+name+' ('+res.status+')')
+      const answers=stored ?? (early ? [early.response] : await Promise.all(parts.map(part=>fetch(url.href+suffix+part,{cache,signal}))))
+      const bad=answers.find(answer=>!answer.ok)
+      if(bad) {
+        leave(answers)
+        if(transferPolicy.absent.includes(bad.status))step=absent
+        throw Error('Could not load '+name+' ('+bad.status+')')
       }
-      const packed=suffix && res.headers.get('Content-Encoding')!=='br'
+      const packed=suffix && answers[0].headers.get('Content-Encoding')!=='br'
       if (!packed) nearingEnd?.()
-      const compiled = module && !packed && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(res.clone()).catch(()=>null) : null
+      const compiled = module && !packed && !pin.piece && WebAssembly.compileStreaming ? WebAssembly.compileStreaming(answers[0].clone()).catch(()=>null) : null
       if (stored) nearingEnd?.()
-      let bytes = packed ? await (stored ? wholeBytes(name,res,file.brotli.bytes) : bodyBytes(name,res,file.brotli.bytes,nearingEnd)) :
-        stored && into ? await wholeBytes(name,res,file.bytes,into) :
-        into && res.body ? await bodyBytes(name,res,file.bytes,undefined,into) : await res.arrayBuffer()
+      let bytes = packed ? await (stored ? wholeBytes(name,answers,pin.bytes) : bodyBytes(name,answers,pin.bytes,nearingEnd)) :
+        stored ? await wholeBytes(name,answers,file.bytes,into) :
+        into && answers[0].body || pin.piece ? await bodyBytes(name,answers,file.bytes,undefined,into) : await answers[0].arrayBuffer()
       if (packed) {
         await checked(name+'.br',bytes,file.brotli)
         // A validly pinned but unsupported stream can still be read through
@@ -989,12 +1009,12 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
         } catch(e) { step=absent; throw e }
       }
       await checked(name,bytes,file)
-      if (keep && !stored) keep.add(sum,res.url)
+      if (keep && !stored) answers.forEach((answer,i)=>keep.add(sum+parts[i],answer.url))
       if (module) return (await compiled) || WebAssembly.compile(bytes)
       return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     } catch(e) {
       nearingEnd?.(); if(signal?.aborted)throw e; error = e
-      if (cache==='keep') keep.drop(sum)
+      if (cache==='keep') for (const part of parts) keep.drop(sum+part)
     }
   }
   throw error
@@ -1303,7 +1323,8 @@ async function start(data) {
   kept = store
   progress(.12,'Loading game files')
   const planar=manifest.renderer==='planar'
-  explicitTransfer = transferFor((await pending).response)
+  const early = liesWhole(manifest.files['world.json']) ? pending : null
+  explicitTransfer = transferFor((await early)?.response)
   // Overlap the non-streaming decoder and compilation with the final coarse
   // material bytes. The entire base set remains required for the first frame.
   const coarse = !planar && manifest.files['materials/coarse.mat']
@@ -1316,7 +1337,7 @@ async function start(data) {
     : (manifest.files['scripts/game.wasm'] ? 'scripts/game.wasm' : null)
   const programs = planar ? [] : Object.keys(manifest.files).filter(name=>/^programs\/[\w-]+\.list$/.test(name))
   const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles, gameWasmModule, ...lists] = await Promise.all([
-    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.venom'),
+    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,early),asset('orders.venom'),
     planar?null:asset('scenery.json'),planar?null:readFoundation(manifest.files,'',(key,into)=>asset(key,false,undefined,null,undefined,into)),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,

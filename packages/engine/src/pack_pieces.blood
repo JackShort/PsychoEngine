@@ -1,0 +1,108 @@
+/// How the streams of one game file lie on a host.
+///
+/// A host may refuse files over a certain size. A stream above that limit lies there in pieces,
+/// `<path>.0`, `<path>.1` and so on. All of them have the size that `piece` names in the manifest,
+/// except the last, which has what remains. Length and digest in the manifest are those of the
+/// whole stream. A reader checks what it has joined and needs to know nothing else.
+namespace engine
+
+/// Hosts limit the number of files too.
+pub const MAX_PIECES: u64 = 1000u64
+
+/// The number of files that a stream lies in. One that is whole has no `piece`.
+pub fn stream_files(bytes: u64, piece: u64) -> u64 {
+    if piece == 0u64 || bytes <= piece { 1u64 } else { (bytes - 1u64) / piece + 1u64 }
+}
+
+pub fn stream_file(path: str, piece: u64, i: u64) -> str {
+    if piece == 0u64 { path.clone() } else { "${path}.${i}" }
+}
+
+/// `piece` of a row in the manifest, or of its `brotli`, whose stream is `bytes` long.
+pub fn piece_in(row: std.json.Value, bytes: u64) -> Result<u64, EngineFault> {
+    let .Some(said) = row.get_view("piece") else { return .Ok(0u64) }
+    let piece = said.as_u64() ?? 0u64
+    if piece < 1024u64 || bytes == 0u64 || stream_files(bytes, piece) > MAX_PIECES {
+        return .Err(EngineFault.new("verify_failed", "invalid size of pieces in the manifest"))
+    }
+    .Ok(piece)
+}
+
+/// The browser itself loads the page, its modules and what the page links to. It knows nothing of
+/// pieces, and neither does the start of the Brotli reader.
+pub fn can_split(name: str) -> bool {
+    let kind = mime_for_path(name)
+    !(kind.starts_with("text/") || kind.starts_with("image/") || kind.starts_with("font/"))
+        && name != "transfer.wasm" && !name.ends_with("/transfer.wasm")
+        && name != "manifest.json" && !name.ends_with("/manifest.json")
+}
+
+/// Hands out the files of a stream in order.
+pub fn each_piece(path: str, data: [u8], piece: u64, sink: |str, [u8]| -> Result<(), EngineFault>) -> Result<(), EngineFault> {
+    for i in 0u64..stream_files(data.len(), piece) {
+        let from = i * piece
+        let to = if piece == 0u64 { data.len() } else { std.num.min(from + piece, data.len()) }
+        sink(stream_file(path, piece, i), data[from..to])?
+    }
+    .Ok(())
+}
+
+/// Reads a stream of a game that lies below `root`. Its digest is for the caller to check.
+pub fn read_stream(root: str, path: str, bytes: u64, piece: u64) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    if piece == 0u64 {
+        let full = resolve_project_path(root, path)?
+        return .Ok(std.sys.Fs.read(full) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read build file '${path}'"))
+        })
+    }
+    let out = Vec.with_capacity<u8>(bytes)
+    for i in 0u64..stream_files(bytes, piece) {
+        let name = stream_file(path, piece, i)
+        let full = resolve_project_path(root, name)?
+        let part = std.sys.Fs.read(full) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read build file '${name}'"))
+        }
+        if part.len() != std.num.min(piece, bytes - i * piece) {
+            return .Err(EngineFault.new("verify_failed", "wrong size of '${name}'"))
+        }
+        out.push_bytes(part.view_of())
+    }
+    .Ok(move out)
+}
+
+/// Whether the files of a stream are there with the right sizes. Nothing else of it may be there:
+/// a copy in one file, or a piece too many, is left over from another export.
+pub fn check_stream_files(root: str, path: str, bytes: u64, piece: u64) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let n = stream_files(bytes, piece)
+    for i in 0u64..n {
+        let name = stream_file(path, piece, i)
+        let st = std.sys.Fs.lstat("${root}/${name}") catch {
+            _ => return .Err(EngineFault.new("verify_failed", "cannot read build file '${name}'"))
+        }
+        let size = if piece == 0u64 { bytes } else { std.num.min(piece, bytes - i * piece) }
+        if !(st.kind is .File) || st.len != size {
+            return .Err(EngineFault.new("verify_failed", "wrong size of '${name}'"))
+        }
+    }
+    let next = if piece == 0u64 { 0u64 } else { n }
+    for name in [if piece == 0u64 { "${path}.0" } else { path.clone() }, "${path}.${next}"] {
+        if std.sys.Fs.exists("${root}/${name}") catch { _ => false } {
+            return .Err(EngineFault.new("verify_failed", "unexpected second copy '${name}'"))
+        }
+    }
+    .Ok(())
+}
+
+/// Removes what an earlier export into the same folder left of a stream. `piece` is .None where
+/// the build has no such stream any more.
+pub fn drop_old_files(root: str, path: str, bytes: u64, piece: Option<u64>) needs { std.sys.Fs } {
+    let from = 0u64
+    match piece {
+        .None => { let _ = try std.sys.Fs.remove("${root}/${path}") }
+        .Some(0u64) => {}
+        .Some(size) => { let _ = try std.sys.Fs.remove("${root}/${path}"); from = stream_files(bytes, size) }
+    }
+    for i in from..MAX_PIECES {
+        if (try std.sys.Fs.remove("${root}/${path}.${i}")).is_err() { break }
+    }
+}

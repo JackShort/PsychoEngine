@@ -1,0 +1,58 @@
+namespace engine
+
+priv const PLAYER_PAGE: str = "<title>{{TITLE}}</title><style>a{}</style><div id=\"startup\"><span>Loading {{TITLE}}…</span><i></i></div><script src=\"{{APP}}/main.mjs\">{{BUILD}}</script>"
+
+priv fn with_loading(folder: str) -> Project {
+    let p = Project.blank("pilot", "Pilot & Co")
+    p.ui_json = "{\"presentation\":{\"loading\":${folder}}}"
+    p
+}
+
+test "a game brings its own loading page with its pictures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("loading-page")
+        let dir = "${root}/art/loading"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        assert (try std.sys.Fs.write("${dir}/page.html", std.bytes.of_str("<span>Loading</span><h1>Pilot &amp; Co</h1><img src=\"{{FILES}}/sky.jpg\">\n"))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/page.css", std.bytes.of_str("#startup{background:url({{FILES}}/sky.jpg)}"))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/sky.jpg", std.bytes.of_str("sky"))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/.DS_Store", std.bytes.of_str("x"))).is_ok()
+        let p = with_loading("\"art/loading\"")
+        assert validate_project_ui_spec(p) is .Ok(_)
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+        let .Ok(template) = with_loading_page(PLAYER_PAGE, root, p, mut files) else { assert false; return }
+        assert files.len() == 1u64 && files.contains("loading/sky.jpg")
+        let page = pack_html_page(template, "0123456789abcdef0123", p)
+        let at = "app-0123456789abcdef0123/loading/sky.jpg"
+        assert page.contains("<style>a{}#startup{background:url(${at})}</style>")
+        assert page.contains("<div id=\"startup\"><span>Loading</span><h1>Pilot &amp; Co</h1><img src=\"${at}\"></div>")
+        // A draft finds the template again in the finished page.
+        std.test.assert_eq("template", pack_html_template(page, "0123456789abcdef0123", p), template)
+
+        // Without a word about it everything stays as it is.
+        let none = pe_codec.SortedMap.new<Vec<u8>>()
+        let plain = Project.blank("pilot", "Pilot")
+        assert with_loading_page(PLAYER_PAGE, root, plain, mut none) == .Ok(PLAYER_PAGE.clone()) && none.is_empty()
+
+        // A file that a page cannot show, a missing page and a player with another page are errors.
+        assert (try std.sys.Fs.write("${dir}/notes.txt", std.bytes.of_str("x"))).is_ok()
+        assert with_loading_page(PLAYER_PAGE, root, p, mut none) is .Err(EngineFault { code: "invalid_loading_page", .. })
+        assert (try std.sys.Fs.remove("${dir}/notes.txt")).is_ok()
+        assert with_loading_page("<style></style>", root, p, mut none) is .Err(EngineFault { code: "invalid_loading_page", .. })
+        assert (try std.sys.Fs.remove("${dir}/page.html")).is_ok()
+        assert with_loading_page(PLAYER_PAGE, root, p, mut none) is .Err(EngineFault { code: "invalid_loading_page", .. })
+    }
+}
+
+test "a loading page lies in a folder of the project" {
+    for wrong in ["7", "\"\"", "\"../loading\"", "\"/loading\"", "\".engine\"", "\"art/.hidden\""] {
+        std.test.assert_eq(wrong, validate_project_ui_spec(with_loading(wrong)) is .Err(_), true)
+    }
+}
+
+test "the page of the player has room for a loading page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("web/platform.html") catch { _ => "" }
+        assert page.contains(PLAIN_LOADING) && page.contains("</style>")
+    }
+}
