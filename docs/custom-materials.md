@@ -333,6 +333,8 @@ struct OETexSample {
 }
 ```
 
+`p` holds the surface as the engine would shade it. Where the model or `baseSurface` has maps of its own, their colour, roughness and normal map are in `p` already, and `normal_tangent` is laid on top of `p.normal`. A program that samples the same normal map and returns it there counts it twice, and the relief looks too strong. Leave `normal_tangent` alone in that case, or give the model no surface if the program must sample the maps itself, such as at a place that it has moved.
+
 A [streamed world](streaming.md) moves its origin with the player. `position` and `object_origin` leave that out, so a pattern made from them stays on its wall: they count from where the level opened. To keep their millimetres they start over every 16,384 m, so choose a period that divides it if a pattern must continue there. Don't compare them with a place that a script passes in a parameter, which is in the frame of its tick.
 
 ### World Position Offset (`vertex` & `maxDisplacementMeters`)
