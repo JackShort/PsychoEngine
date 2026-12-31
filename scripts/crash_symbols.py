@@ -138,13 +138,14 @@ def explain(text, symbols):
 
 
 # Where threads wait for work or for each other
-IDLE = re.compile(r"(__ulock_wait|__psynch|semaphore_|mach_msg|kevent|__select|poll\b|__workq_kernreturn|__semwait|swtch|nanosleep|__read_nocancel|start_wqthread)")
+IDLE = re.compile(r"(__ulock_wait|__psynch|semaphore_|mach_msg|kevent|__select|poll\b|__workq_kernreturn|__semwait|swtch|nanosleep|read$|__read_nocancel|start_wqthread)")
 
 
 def profile(text, symbols, rows=60):
     """What `sample` wrote about the game's own program, with the time each function spent."""
-    image = next((m[1] for m in re.finditer(r"^ +0x[0-9a-f]+ - +0x[0-9a-f]+ \+?(\S+) .*<([0-9A-F-]{36})>", text, re.M)
-                  if m[2].replace("-", "") == symbols.id), None)
+    # The list names an app by its bundle, and the calls name its file.
+    image = next((m[2] for m in re.finditer(r"^ +0x[0-9a-f]+ - +0x[0-9a-f]+ .*<([0-9A-F-]{36})> .*?([^/\n]+)$", text, re.M)
+                  if m[1].replace("-", "") == symbols.id), None)
     if image is None:
         raise ValueError(f"these symbols, {symbols.id}, belong to no program in this profile")
     # Several threads and calls stand at the same place, and a place has one name.
