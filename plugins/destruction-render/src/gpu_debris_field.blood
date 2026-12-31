@@ -1,0 +1,435 @@
+/// `GpuDebrisField`: the debris on the graphics card and its compute passes.
+namespace pe_destruction_render
+
+// ============================================================================
+// Pure-Venom WebGPU Host & Compute Pass Encoder (`GpuDebrisField`)
+// ============================================================================
+
+pub struct GpuDebrisGpuResources {
+    pub uniform_buf: pe_gpu_abi.Buffer
+    pub chunks_buf: pe_gpu_abi.Buffer
+    pub colliders_buf: pe_gpu_abi.Buffer
+    pub heightfield_buf: pe_gpu_abi.Buffer
+    pub instances_buf: pe_gpu_abi.Buffer
+    pub indirect_buf: pe_gpu_abi.Buffer
+    pub indirect_reset_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub step_pipeline: pe_gpu_abi.ComputePipeline
+    pub reset_pipeline: pe_gpu_abi.ComputePipeline
+    pub storage_buffer_count: u32
+}
+
+/// What the pieces are moved with. The programs stay when the buffers of a field are made anew.
+pub struct Debris32kPrograms {
+    device_gen: u64
+    bgl: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    step_pipeline: pe_gpu_abi.ComputePipeline
+    reset_pipeline: pe_gpu_abi.ComputePipeline
+}
+
+fn Debris32kPrograms.new(mut d: pe_gpu_abi.GpuDevice) -> Debris32kPrograms fails { pe_gpu_abi.AbiError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ])?
+    let layout = d.create_pipeline_layout([bgl])?
+    let shader = d.create_shader_module("pe-destruction.debris_sim_32k", pe_destruction.WGSL_DEBRIS_SIM_32K)?
+    let step_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_step", false)?
+    let reset_pipeline = d.create_compute_pipeline(layout.id, shader, "cs_reset_indirect", false)?
+    Debris32kPrograms { device_gen: d.device_gen, bgl, layout, shader, step_pipeline, reset_pipeline }
+}
+
+priv fn Debris32kPrograms.fits(p: Debris32kPrograms, d: pe_gpu_abi.GpuDevice) -> bool {
+    p.device_gen == d.device_gen && d.leases.is_live(p.bgl.lease)
+        && d.leases.is_live(p.step_pipeline.lease) && d.leases.is_live(p.reset_pipeline.lease)
+}
+
+/// What the pieces are drawn with. It depends on the frame layout of the scene.
+pub struct Debris32kDrawProgram {
+    device_gen: u64
+    frame_id: u32
+    frame_lease: gpu.ResourceId
+    bgl: pe_gpu_abi.BindGroupLayout
+    layout: pe_gpu_abi.PipelineLayout
+    shader: pe_gpu_abi.ShaderModule
+    pipe: pe_gpu_abi.RenderPipeline
+}
+
+fn Debris32kDrawProgram.new(mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> Debris32kDrawProgram fails { pe_gpu_abi.AbiError } {
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let linked = pe_render.linked_text("${pe_destruction.WGSL_SHAPES}\n${WGSL_DEBRIS_DRAW_32K}", pe_render.TextOptions { lighting: true }) catch {
+        _ => fail pe_gpu_abi.AbiError.InvalidLayout
+    }
+    let (pipe, layout, shader) = fragment_render_pipeline_with_handles(mut d, "pe-destruction.debrisDraw32k", frame, bgl, linked, false)?
+    Debris32kDrawProgram { device_gen: d.device_gen, frame_id: frame.id, frame_lease: frame.lease, bgl, layout, shader, pipe }
+}
+
+fn Debris32kDrawProgram.fits(p: Debris32kDrawProgram, d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> bool {
+    p.device_gen == d.device_gen && p.frame_id == frame.id && p.frame_lease == frame.lease && d.leases.is_live(frame.lease)
+        && d.leases.is_live(p.bgl.lease) && d.leases.is_live(p.pipe.lease)
+}
+
+/// Complete 32,768-chunk colliding rigid debris field owning CPU mirror state,
+/// deterministic spawner, CPU oracle step, and WebGPU compute/indirect-draw encoder.
+pub struct GpuDebrisField {
+    pub capacity: u32
+    pub active_count: u32
+    pub spawn_cursor: u32
+    pub index_count: u32
+    pub params: GpuDebrisParams
+    pub chunks: Vec<GpuDebrisChunk>
+    pub colliders: Vec<GpuDebrisCollider>
+    pub heightfield: Vec<f32>
+    pub instances: Vec<GpuDebrisInstance>
+    pub indirect: GpuDebrisIndirectArgs
+    pub gpu: Option<GpuDebrisGpuResources>
+    programs: Option<Debris32kPrograms> = .None
+    pub steps_encoded: u64
+}
+
+pub fn GpuDebrisField.new(capacity_in: u32) -> GpuDebrisField {
+    let cap0 = if capacity_in == 0u32 { 1u32 } else { capacity_in }
+    let cap = if cap0 > GPU_DEBRIS_MAX_CHUNKS { GPU_DEBRIS_MAX_CHUNKS } else { cap0 }
+    let chunks = Vec.filled<GpuDebrisChunk>(cap.to_u64(), GpuDebrisChunk.dead())
+    let hf = Vec.filled<f32>(4u64, 0.0f32)
+    GpuDebrisField {
+        capacity: cap
+        active_count: 0u32
+        spawn_cursor: 0u32
+        index_count: GPU_DEBRIS_DEFAULT_INDICES
+        params: GpuDebrisParams.default()
+        chunks: move chunks
+        colliders: Vec.new<GpuDebrisCollider>()
+        heightfield: move hf
+        instances: Vec.with_capacity<GpuDebrisInstance>(cap.to_u64())
+        indirect: GpuDebrisIndirectArgs.template(GPU_DEBRIS_DEFAULT_INDICES)
+        gpu: .None
+        steps_encoded: 0u64
+    }
+}
+
+pub fn GpuDebrisField.set_step_config(
+    mut f: GpuDebrisField, dt: f32, gravity_y: f32, linear_damping: f32, angular_damping: f32,
+) {
+    f.params.step_cfg = std.simd.f32x4.from_array([
+        pe_math.f32_clamp(dt, 1.0e-4f32, 0.1f32),
+        gravity_y,
+        pe_math.f32_clamp(linear_damping, 0.0f32, 1.0f32),
+        pe_math.f32_clamp(angular_damping, 0.0f32, 1.0f32),
+    ])
+}
+
+pub fn GpuDebrisField.set_sleep_config(
+    mut f: GpuDebrisField, sleep_lin_speed: f32, sleep_ang_speed: f32, sleep_frames: u32, floor_friction: f32,
+) {
+    let sc = [
+        sleep_lin_speed * sleep_lin_speed,
+        sleep_ang_speed * sleep_ang_speed,
+        pe_math.f32_max(sleep_frames.to_f32(), 1.0f32),
+        pe_math.f32_clamp(floor_friction, 0.0f32, 4.0f32),
+    ]
+    f.params.sleep_cfg = std.simd.f32x4.from_array(sc)
+}
+
+pub fn GpuDebrisField.set_floor_plane(mut f: GpuDebrisField, normal: [f32; 3], plane_d: f32, friction: f32) {
+    let n = debris_v3_norm_arr(normal, [0.0f32, 1.0f32, 0.0f32])
+    f.params.floor_plane = std.simd.f32x4.from_array([n[0u64], n[1u64], n[2u64], plane_d])
+    let sc = f.params.sleep_cfg.to_array()
+    f.params.sleep_cfg = std.simd.f32x4.from_array([sc[0u64], sc[1u64], sc[2u64], pe_math.f32_clamp(friction, 0.0f32, 4.0f32)])
+}
+
+pub fn GpuDebrisField.set_heightfield(
+    mut f: GpuDebrisField,
+    width: u32,
+    height: u32,
+    origin_x: f32,
+    origin_z: f32,
+    cell_x: f32,
+    cell_z: f32,
+    move samples: Vec<f32>,
+) {
+    let need = width.to_u64() * height.to_u64()
+    if width < 2u32 || height < 2u32 || samples.len() < need {
+        let c = f.params.counts.to_array()
+        f.params.counts = std.simd.u32x4.from_array([c[0u64], c[1u64], 0u32, 0u32])
+        return
+    }
+    f.heightfield = move samples
+    let c = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([c[0u64], c[1u64], width, height])
+    f.params.hf_bounds = std.simd.f32x4.from_array([
+        origin_x,
+        origin_z,
+        1.0f32 / pe_math.f32_max(cell_x, 1.0e-4f32),
+        1.0f32 / pe_math.f32_max(cell_z, 1.0e-4f32),
+    ])
+}
+
+pub fn GpuDebrisField.set_cull_camera(mut f: GpuDebrisField, camera_pos: [f32; 3], max_dist: f32) {
+    let d2 = if max_dist > 0.0f32 { max_dist * max_dist } else { 0.0f32 }
+    f.params.cull_camera = std.simd.f32x4.from_array([camera_pos[0u64], camera_pos[1u64], camera_pos[2u64], d2])
+}
+
+pub fn GpuDebrisField.clear_colliders(mut f: GpuDebrisField) {
+    f.colliders.clear()
+    let c = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([c[0u64], 0u32, c[2u64], c[3u64]])
+}
+
+pub fn GpuDebrisField.add_collider(mut f: GpuDebrisField, col: GpuDebrisCollider) -> bool {
+    if f.colliders.len() >= GPU_DEBRIS_MAX_COLLIDERS.to_u64() { return false }
+    f.colliders.push(col)
+    let c = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([c[0u64], f.colliders.len().to_u32(), c[2u64], c[3u64]])
+    true
+}
+
+pub fn GpuDebrisField.spawn_chunk(mut f: GpuDebrisField, chunk: GpuDebrisChunk) -> u32 {
+    let slot = f.spawn_cursor
+    f.chunks[slot.to_u64()] = chunk
+    f.spawn_cursor = (slot + 1u32) % f.capacity
+    if slot + 1u32 > f.active_count { f.active_count = slot + 1u32 }
+    let c = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([f.active_count, c[1u64], c[2u64], c[3u64]])
+    slot
+}
+
+/// Deterministic burst spawner filling up to `count` colliding tumbling chunks around `origin`.
+@deterministic
+@overflow(wrap)
+pub fn GpuDebrisField.spawn_burst(
+    mut f: GpuDebrisField,
+    origin: [f32; 3],
+    base_vel: [f32; 3],
+    spread: f32,
+    count: u32,
+    seed: u32,
+    half_extents: [f32; 3],
+    mass: f32,
+    life: f32,
+    restitution: f32,
+    friction: f32,
+    material_id: u32,
+    style_id: u32,
+) -> u32 {
+    let spawned = 0u32
+    for i in 0u32..count {
+        let s = seed + i * 1447u32
+        let rx = pe_destruction.chip_random(s, 1u32) * 2.0f32 - 1.0f32
+        let ry = pe_destruction.chip_random(s, 2u32) * 2.0f32 - 1.0f32
+        let rz = pe_destruction.chip_random(s, 3u32) * 2.0f32 - 1.0f32
+        let ox = (pe_destruction.chip_random(s, 4u32) * 2.0f32 - 1.0f32) * 0.35f32
+        let oy = pe_destruction.chip_random(s, 5u32) * 0.45f32
+        let oz = (pe_destruction.chip_random(s, 6u32) * 2.0f32 - 1.0f32) * 0.35f32
+        let pos = [origin[0u64] + ox, origin[1u64] + oy, origin[2u64] + oz]
+        let vel = [base_vel[0u64] + rx * spread, base_vel[1u64] + ry * spread, base_vel[2u64] + rz * spread]
+        let ax = pe_destruction.chip_random(s, 7u32) * 2.0f32 - 1.0f32
+        let ay = pe_destruction.chip_random(s, 8u32) * 2.0f32 - 1.0f32
+        let az = pe_destruction.chip_random(s, 9u32) * 2.0f32 - 1.0f32
+        let ang_vel = [ax * 9.0f32, ay * 9.0f32, az * 9.0f32]
+        let q = debris_quat_norm_arr([
+            pe_destruction.chip_random(s, 10u32) * 2.0f32 - 1.0f32,
+            pe_destruction.chip_random(s, 11u32) * 2.0f32 - 1.0f32,
+            pe_destruction.chip_random(s, 12u32) * 2.0f32 - 1.0f32,
+            pe_destruction.chip_random(s, 13u32) * 2.0f32 - 1.0f32,
+        ])
+        let sc = 0.65f32 + 0.70f32 * pe_destruction.chip_random(s, 14u32)
+        let he = [half_extents[0u64] * sc, half_extents[1u64] * sc, half_extents[2u64] * sc]
+        let ch_life = life * (0.8f32 + 0.4f32 * pe_destruction.chip_random(s, 15u32))
+        let _ = f.spawn_chunk(GpuDebrisChunk.new(
+            pos, vel, q, ang_vel, he, mass * sc * sc * sc, ch_life, restitution, friction, material_id, style_id,
+        ))
+        spawned += 1u32
+    }
+    spawned
+}
+
+/// Shift all world-space positions (chunks, colliders, floor plane, heightfield origin, camera)
+/// for floating-origin streaming invariance.
+pub fn GpuDebrisField.shift_frame(mut f: GpuDebrisField, delta: [f32; 3]) {
+    let n = f.active_count.to_u64()
+    for i in 0u64..n {
+        let c = f.chunks[i]
+        let pl = c.pos_life.to_array()
+        c.pos_life = std.simd.f32x4.from_array([pl[0u64] + delta[0u64], pl[1u64] + delta[1u64], pl[2u64] + delta[2u64], pl[3u64]])
+        f.chunks[i] = c
+    }
+    for i in 0u64..f.colliders.len() {
+        let col = f.colliders[i]
+        let cf = col.center_fric.to_array()
+        col.center_fric = std.simd.f32x4.from_array([cf[0u64] + delta[0u64], cf[1u64] + delta[1u64], cf[2u64] + delta[2u64], cf[3u64]])
+        f.colliders[i] = col
+    }
+    let fp = f.params.floor_plane.to_array()
+    let fn_v = [fp[0u64], fp[1u64], fp[2u64]]
+    let new_d = fp[3u64] + debris_v3_dot(delta, fn_v)
+    f.params.floor_plane = std.simd.f32x4.from_array([fp[0u64], fp[1u64], fp[2u64], new_d])
+    let hb = f.params.hf_bounds.to_array()
+    f.params.hf_bounds = std.simd.f32x4.from_array([hb[0u64] + delta[0u64], hb[1u64] + delta[2u64], hb[2u64], hb[3u64]])
+    let cc = f.params.cull_camera.to_array()
+    f.params.cull_camera = std.simd.f32x4.from_array([cc[0u64] + delta[0u64], cc[1u64] + delta[1u64], cc[2u64] + delta[2u64], cc[3u64]])
+    for i in 0u64..f.heightfield.len() {
+        f.heightfield[i] = f.heightfield[i] + delta[1u64]
+    }
+}
+
+/// Runs the bit-exact CPU reference oracle for one tick and updates `f.indirect` & `f.instances`.
+@deterministic
+pub fn GpuDebrisField.step_cpu(mut f: GpuDebrisField) -> GpuDebrisIndirectArgs {
+    let counts = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([f.active_count, f.colliders.len().to_u32(), counts[2u64], counts[3u64]])
+    let cap_u64 = f.chunks.len()
+    let ch_m = f.chunks.items.slice_mut(0u64, cap_u64)
+    let res = step_gpu_debris_cpu(
+        f.params,
+        mut ch_m,
+        f.colliders.view_of(),
+        f.heightfield.view_of(),
+        mut f.instances,
+        f.index_count,
+    )
+    f.indirect = res
+    res
+}
+
+/// Number of compute workgroups (`workgroup_size = 64`) for the active chunk count.
+pub fn GpuDebrisField.workgroups(f: GpuDebrisField) -> u32 {
+    if f.active_count == 0u32 { return 0u32 }
+    (f.active_count + GPU_DEBRIS_WORKGROUP_SIZE - 1u32) / GPU_DEBRIS_WORKGROUP_SIZE
+}
+
+/// Makes the programs if they are not there. Whether they were missing.
+fn GpuDebrisField.make_programs(mut f: GpuDebrisField, mut d: pe_gpu_abi.GpuDevice) -> bool fails { pe_gpu_abi.AbiError } {
+    if f.programs is .Some(made) && made.fits(d) { return false }
+    f.programs = .Some(Debris32kPrograms.new(mut d)?)
+    true
+}
+
+/// Allocates WebGPU buffers and the bind group (1 uniform + 5 storage <= 8 limit), makes the compute
+/// programs (`cs_step` + `cs_reset_indirect`) if they are missing, and uploads the initial state.
+pub fn GpuDebrisField.init_gpu(
+    mut f: GpuDebrisField, mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_gpu_abi.AbiError } {
+    let _ = f.make_programs(mut d)?
+    let .Some(Debris32kPrograms { bgl, step_pipeline, reset_pipeline, .. }) = f.programs else { return }
+
+    let cap64 = f.capacity.to_u64()
+    let uniform_buf = d.create_buffer("pe-destruction.debris32k.params", gpu.BufferDesc {
+        size: std.mem.size_of<GpuDebrisParams>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let chunks_buf = d.create_buffer("pe-destruction.debris32k.chunks", gpu.BufferDesc {
+        size: cap64 * std.mem.size_of<GpuDebrisChunk>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    })?
+    let colliders_buf = d.create_buffer("pe-destruction.debris32k.colliders", gpu.BufferDesc {
+        size: GPU_DEBRIS_MAX_COLLIDERS.to_u64() * std.mem.size_of<GpuDebrisCollider>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let hf_elems = if f.heightfield.len() < 4u64 { 4u64 } else { f.heightfield.len() }
+    let heightfield_buf = d.create_buffer("pe-destruction.debris32k.heightfield", gpu.BufferDesc {
+        size: hf_elems * 4u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let instances_buf = d.create_buffer("pe-destruction.debris32k.instances", gpu.BufferDesc {
+        size: cap64 * std.mem.size_of<GpuDebrisInstance>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+    let indirect_buf = d.create_buffer("pe-destruction.debris32k.indirect", gpu.BufferDesc {
+        size: std.mem.size_of<GpuDebrisIndirectArgs>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    })?
+    let indirect_reset_buf = d.create_buffer("pe-destruction.debris32k.indirect_reset", gpu.BufferDesc {
+        size: std.mem.size_of<GpuDebrisIndirectArgs>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+
+    let bind_group = d.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform_buf.id, offset: 0u32, size: uniform_buf.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: chunks_buf.id, offset: 0u32, size: chunks_buf.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: colliders_buf.id, offset: 0u32, size: colliders_buf.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: heightfield_buf.id, offset: 0u32, size: heightfield_buf.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: instances_buf.id, offset: 0u32, size: instances_buf.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirect_buf.id, offset: 0u32, size: indirect_buf.size.to_u32() },
+    ])?
+
+    let tmpl = std.pod.to_bytes<GpuDebrisIndirectArgs>(GpuDebrisIndirectArgs.template(f.index_count))
+    d.queue_write_buffer(indirect_reset_buf, 0u32, tmpl.view_of())?
+    d.queue_write_buffer(indirect_buf, 0u32, tmpl.view_of())?
+
+    f.gpu = .Some(GpuDebrisGpuResources {
+        uniform_buf, chunks_buf, colliders_buf, heightfield_buf, instances_buf,
+        indirect_buf, indirect_reset_buf, bgl, bind_group,
+        step_pipeline, reset_pipeline,
+        storage_buffer_count: GPU_DEBRIS_STORAGE_BUFFERS,
+    })
+    f.upload_gpu(mut d)?
+}
+
+/// Uploads current params, active chunks, colliders, and heightfield to GPU buffers via zero-unsafe `@pod`.
+pub fn GpuDebrisField.upload_gpu(
+    mut f: GpuDebrisField, mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_gpu_abi.AbiError } {
+    let .Some(res) = f.gpu else { return }
+    let counts = f.params.counts.to_array()
+    f.params.counts = std.simd.u32x4.from_array([f.active_count, f.colliders.len().to_u32(), counts[2u64], counts[3u64]])
+    let u_bytes = std.pod.to_bytes<GpuDebrisParams>(f.params)
+    d.queue_write_buffer(res.uniform_buf, 0u32, u_bytes.view_of())?
+
+    if f.active_count > 0u32 {
+        let c_bytes = std.pod.slice_to_bytes<GpuDebrisChunk>(f.chunks.view_of()[0u64..f.active_count.to_u64()])
+        d.queue_write_buffer(res.chunks_buf, 0u32, c_bytes.view_of())?
+    }
+    if !f.colliders.is_empty() {
+        let col_bytes = std.pod.slice_to_bytes<GpuDebrisCollider>(f.colliders.view_of())
+        d.queue_write_buffer(res.colliders_buf, 0u32, col_bytes.view_of())?
+    }
+    if !f.heightfield.is_empty() && f.heightfield.len() * 4u64 <= res.heightfield_buf.size {
+        let hf_bytes = pack_f32_le_bytes(f.heightfield.view_of())
+        d.queue_write_buffer(res.heightfield_buf, 0u32, hf_bytes.view_of())?
+    }
+}
+
+priv fn pack_f32_le_bytes(xs: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() {
+        let b = std.f32.to_bits(xs[i])
+        out.push((b & 0xffu32).to_u8())
+        out.push(((b >> 8u32) & 0xffu32).to_u8())
+        out.push(((b >> 16u32) & 0xffu32).to_u8())
+        out.push(((b >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+/// Encodes one 60 Hz compute step (reset indirect args + `cs_step` over `ceil(active / 64)` workgroups).
+pub fn GpuDebrisField.encode_step(mut f: GpuDebrisField, mut enc: pe_gpu_abi.CommandEncoder) {
+    let .Some(res) = f.gpu else { return }
+    let wgs = f.workgroups()
+    if wgs == 0u32 { return }
+    let offsets: [u32; 0] = []
+    enc.copy_buffer_to_buffer(res.indirect_reset_buf, 0u32, res.indirect_buf, 0u32, 32u32)
+    enc.begin_compute_pass("pe-destruction.debris_sim_32k")
+    enc.set_compute_pipeline(res.step_pipeline)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.bind_group, offsets)
+    enc.dispatch_workgroups(wgs, 1u32, 1u32)
+    enc.end_compute_pass()
+    f.steps_encoded += 1u64
+}
+
+/// Emits the compacted GPU `DrawIndexedIndirect` draw call consuming `indirect_buf`.
+pub fn GpuDebrisField.encode_draw_indexed_indirect(f: GpuDebrisField, mut enc: pe_gpu_abi.CommandEncoder) {
+    let .Some(res) = f.gpu else { return }
+    if f.active_count == 0u32 { return }
+    enc.draw_indexed_indirect(res.indirect_buf, 0u32)
+}

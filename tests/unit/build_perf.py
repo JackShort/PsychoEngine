@@ -819,7 +819,7 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
         self.assertIn("load --stage-only .", check_src)
         self.assertIn("--read-only-store", check_src)
         build_src = (ROOT / "scripts/build.sh").read_text(encoding="utf-8")
-        self.assertIn("--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off", build_src)
+        self.assertIn("--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off", build_src)
         self.assertIn("--release)", build_src)
         wasm_src = (ROOT / "scripts/wasm.sh").read_text(encoding="utf-8")
         self.assertIn("--no-lto)", wasm_src)

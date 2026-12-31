@@ -1,0 +1,721 @@
+/// The sky tables on the graphics card: resources, pipelines and passes.
+namespace pe_atmosphere_render
+
+/// GPU compute bridge projecting Hillaire 2020 `skyViewLut` (`192x108`) into `stormDome` (`128x64`)
+/// so `stormResolve` puddles, wet surfaces, and clouds sample live GPU multi-scattering sky!
+pub const RAW_WGSL_HILLAIRE_DOME_BRIDGE: str = r#"
+const HIL_B_PI: f32 = 3.14159265359;
+const HIL_B_HALF_PI: f32 = 1.57079632679;
+const HIL_B_TAU: f32 = 6.28318530718;
+
+struct HillaireMediumUniform {
+    radii_scales: vec4f,
+    rayleigh_g: vec4f,
+    mie_scat_oz_alt: vec4f,
+    mie_ext_oz_w: vec4f,
+    ozone_ms: vec4f,
+    ground_sun: vec4f,
+};
+
+struct HillaireViewUniform {
+    sun_dir_alt: vec4f,
+    solar_aerial: vec4f,
+    cam_forward_fovx: vec4f,
+    cam_right_fovy: vec4f,
+    cam_up_pad: vec4f,
+    sun_basis_x_pad: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> medium: HillaireMediumUniform;
+@group(0) @binding(1) var<uniform> view: HillaireViewUniform;
+@group(0) @binding(2) var linearClamp: sampler;
+@group(0) @binding(3) var skyViewLut: texture_2d<f32>;
+@group(0) @binding(4) var stormDomeOut: texture_storage_2d<rgba16float, write>;
+
+fn hil_sky_view_uv(dir: vec3f) -> vec2f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let alt_km = clamp(view.sun_dir_alt.w, 0.001, (rt - rb) - 0.001);
+    let r = rb + alt_km;
+    let dip = acos(clamp(rb / r, 0.0, 1.0));
+    let lat = HIL_B_HALF_PI - acos(clamp(dir.y, -1.0, 1.0));
+    let sun_x = normalize(vec3f(view.sun_basis_x_pad.x, 0.0, view.sun_basis_x_pad.z));
+    let sun_z = cross(vec3f(0.0, 1.0, 0.0), sun_x);
+    let phi = atan2(dot(dir, sun_z), dot(dir, sun_x));
+    let u = fract(phi / HIL_B_TAU + 1.0);
+    var v: f32;
+    if (lat >= -dip) {
+        let s = sqrt(clamp((lat + dip) / max(HIL_B_HALF_PI + dip, 1.0e-4), 0.0, 1.0));
+        v = 0.5 + 0.5 * s;
+    } else {
+        let s = sqrt(clamp((-dip - lat) / max(HIL_B_HALF_PI - dip, 1.0e-4), 0.0, 1.0));
+        v = 0.5 - 0.5 * s;
+    }
+    return vec2f(u, clamp(v, 0.5 / 108.0, 1.0 - 0.5 / 108.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hillaire_to_dome(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= 128u || gid.y >= 64u) {
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(128.0, 64.0);
+    let theta = uv.x * HIL_B_TAU;
+    let y = uv.y;
+    let rh = sqrt(max(0.0, 1.0 - y * y));
+    let dir = vec3f(rh * cos(theta), y, rh * sin(theta));
+    let sv_uv = hil_sky_view_uv(dir);
+    let col = max(textureSampleLevel(skyViewLut, linearClamp, sv_uv, 0.0).rgb, vec3f(0.0));
+    textureStore(stormDomeOut, gid.xy, vec4f(col, 1.0));
+}
+"#
+
+/// GPU `.SkyAndAtmosphere` render pass compositing live Hillaire 2020 `skyViewLut`,
+/// `transmittanceLut` (limb-darkened solar disc), and `32x32x32` `aerialVolumeLut` over scene HDR!
+pub const RAW_WGSL_HILLAIRE_AERIAL_RESOLVE: str = r#"
+const HIL_R_PI: f32 = 3.14159265359;
+const HIL_R_HALF_PI: f32 = 1.57079632679;
+const HIL_R_TAU: f32 = 6.28318530718;
+const HIL_R_AERIAL_RES: f32 = 32.0;
+
+struct HillaireMediumUniform {
+    radii_scales: vec4f,
+    rayleigh_g: vec4f,
+    mie_scat_oz_alt: vec4f,
+    mie_ext_oz_w: vec4f,
+    ozone_ms: vec4f,
+    ground_sun: vec4f,
+};
+
+struct HillaireViewUniform {
+    sun_dir_alt: vec4f,
+    solar_aerial: vec4f,
+    cam_forward_fovx: vec4f,
+    cam_right_fovy: vec4f,
+    cam_up_pad: vec4f,
+    sun_basis_x_pad: vec4f,
+};
+
+struct HillaireResolveUniform {
+    inv_clip: mat4x4f,
+    eye_near: vec4f,
+    screen_flags: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> medium: HillaireMediumUniform;
+@group(0) @binding(1) var<uniform> view: HillaireViewUniform;
+@group(0) @binding(2) var<uniform> resolve_u: HillaireResolveUniform;
+@group(0) @binding(3) var linearClamp: sampler;
+@group(0) @binding(4) var skyViewLut: texture_2d<f32>;
+@group(0) @binding(5) var aerialVolumeLut: texture_2d<f32>;
+@group(0) @binding(6) var transmittanceLut: texture_2d<f32>;
+@group(0) @binding(7) var sceneTex: texture_2d<f32>;
+@group(0) @binding(8) var depthTex: texture_depth_2d;
+
+struct HillaireQuad {
+    @builtin(position) clip: vec4f,
+};
+
+@vertex
+fn vs_hillaire_aerial(@builtin(vertex_index) v: u32) -> HillaireQuad {
+    let verts = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return HillaireQuad(vec4f(verts[v], 0.0, 1.0));
+}
+
+fn hil_sample_trans(r: f32, mu: f32) -> vec3f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let h_max = sqrt(max(0.0, rt * rt - rb * rb));
+    let rho = sqrt(max(0.0, r * r - rb * rb));
+    let disc = r * r * (mu * mu - 1.0) + rt * rt;
+    let d = max(0.0, -r * mu + sqrt(max(0.0, disc)));
+    let d_min = rt - r;
+    let d_max = rho + h_max;
+    let x_mu = clamp((d - d_min) / max(d_max - d_min, 1.0e-5), 0.0, 1.0);
+    let x_r = clamp(rho / max(h_max, 1.0e-5), 0.0, 1.0);
+    let u = 0.5 / 256.0 + x_mu * (1.0 - 1.0 / 256.0);
+    let v = 0.5 / 64.0 + x_r * (1.0 - 1.0 / 64.0);
+    return textureSampleLevel(transmittanceLut, linearClamp, vec2f(u, v), 0.0).rgb;
+}
+
+fn hil_sample_sky_view(dir: vec3f) -> vec3f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let alt_km = clamp(view.sun_dir_alt.w, 0.001, (rt - rb) - 0.001);
+    let r = rb + alt_km;
+    let dip = acos(clamp(rb / r, 0.0, 1.0));
+    let lat = HIL_R_HALF_PI - acos(clamp(dir.y, -1.0, 1.0));
+    let sun_x = normalize(vec3f(view.sun_basis_x_pad.x, 0.0, view.sun_basis_x_pad.z));
+    let sun_z = cross(vec3f(0.0, 1.0, 0.0), sun_x);
+    let phi = atan2(dot(dir, sun_z), dot(dir, sun_x));
+    let u = fract(phi / HIL_R_TAU + 1.0);
+    var v: f32;
+    if (lat >= -dip) {
+        let s = sqrt(clamp((lat + dip) / max(HIL_R_HALF_PI + dip, 1.0e-4), 0.0, 1.0));
+        v = 0.5 + 0.5 * s;
+    } else {
+        let s = sqrt(clamp((-dip - lat) / max(HIL_R_HALF_PI - dip, 1.0e-4), 0.0, 1.0));
+        v = 0.5 - 0.5 * s;
+    }
+    return textureSampleLevel(skyViewLut, linearClamp, vec2f(u, clamp(v, 0.5 / 108.0, 1.0 - 0.5 / 108.0)), 0.0).rgb;
+}
+
+fn hil_sample_aerial(uv: vec2f, dist_km: f32) -> vec4f {
+    let max_d = max(0.5, view.solar_aerial.w);
+    let t_norm = clamp(dist_km / max_d, 0.0, 1.0);
+    let wz = sqrt(t_norm);
+    let fz = clamp(wz * HIL_R_AERIAL_RES - 0.5, 0.0, HIL_R_AERIAL_RES - 1.0);
+    let z0 = floor(fz);
+    let z1 = min(z0 + 1.0, HIL_R_AERIAL_RES - 1.0);
+    let tz = fz - z0;
+    let u_clamped = clamp(uv.x, 0.5 / HIL_R_AERIAL_RES, 1.0 - 0.5 / HIL_R_AERIAL_RES);
+    let y_in_slice = clamp(uv.y * HIL_R_AERIAL_RES, 0.5, HIL_R_AERIAL_RES - 0.5);
+    let v0 = (z0 * HIL_R_AERIAL_RES + y_in_slice) / (HIL_R_AERIAL_RES * HIL_R_AERIAL_RES);
+    let v1 = (z1 * HIL_R_AERIAL_RES + y_in_slice) / (HIL_R_AERIAL_RES * HIL_R_AERIAL_RES);
+    let s0 = textureSampleLevel(aerialVolumeLut, linearClamp, vec2f(u_clamped, v0), 0.0);
+    let s1 = textureSampleLevel(aerialVolumeLut, linearClamp, vec2f(u_clamped, v1), 0.0);
+    let blended = mix(s0, s1, tz);
+    let first_slice_km = max_d / (HIL_R_AERIAL_RES * HIL_R_AERIAL_RES);
+    let fade = clamp(dist_km / max(first_slice_km, 1.0e-5), 0.0, 1.0);
+    return mix(vec4f(0.0, 0.0, 0.0, 1.0), blended, fade);
+}
+
+@fragment
+fn fs_hillaire_aerial(in: HillaireQuad) -> @location(0) vec4f {
+    let screen = max(resolve_u.screen_flags.xy, vec2f(1.0));
+    let uv = clamp(in.clip.xy / screen, vec2f(0.0), vec2f(1.0));
+    let s_dims = max(vec2i(textureDimensions(sceneTex, 0)), vec2i(1));
+    let d_dims = max(vec2i(textureDimensions(depthTex, 0)), vec2i(1));
+    let s_px = clamp(vec2i(uv * vec2f(s_dims)), vec2i(0), s_dims - vec2i(1));
+    let d_px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), d_dims - vec2i(1));
+    let scene = textureLoad(sceneTex, s_px, 0);
+    let z = textureLoad(depthTex, d_px, 0);
+
+    let ndc = uv * 2.0 - 1.0;
+    let fwd = normalize(view.cam_forward_fovx.xyz);
+    let right = normalize(view.cam_right_fovy.xyz);
+    let up = normalize(view.cam_up_pad.xyz);
+    let dir = normalize(fwd + right * (ndc.x * view.cam_forward_fovx.w) + up * (-ndc.y * view.cam_right_fovy.w));
+
+    if (z <= 1.0e-6) {
+        if (resolve_u.screen_flags.z < 0.5) {
+            return scene;
+        }
+        var sky = hil_sample_sky_view(dir);
+        let sun_dir = normalize(view.sun_dir_alt.xyz);
+        let cos_sun = dot(dir, sun_dir);
+        let cos_rad = cos(max(medium.ground_sun.w, 0.001));
+        if (cos_sun >= cos_rad) {
+            let rb = medium.radii_scales.x;
+            let rt = medium.radii_scales.y;
+            let r = rb + clamp(view.sun_dir_alt.w, 0.001, (rt - rb) - 0.001);
+            let limb = smoothstep(cos_rad, min(1.0, cos_rad + 0.0002), cos_sun);
+            sky += hil_sample_trans(r, dir.y) * view.solar_aerial.xyz * (limb * 12.0);
+        }
+        return vec4f(max(sky, vec3f(0.0)), 1.0);
+    }
+
+    if (resolve_u.screen_flags.w < 0.5) {
+        return scene;
+    }
+    let wh = resolve_u.inv_clip * vec4f(ndc.x, -ndc.y, z, 1.0);
+    let wp = wh.xyz / select(1.0, wh.w, abs(wh.w) > 1.0e-6);
+    let dist_km = length(wp - resolve_u.eye_near.xyz) * 0.001;
+    let aerial = hil_sample_aerial(uv, dist_km);
+    let out_rgb = max(scene.rgb * aerial.a + aerial.rgb, vec3f(0.0));
+    return vec4f(out_rgb, scene.a);
+}
+"#
+
+/// GPU pipelines, textures, and dirty-checked uniform state for the 4 Hillaire 2020 LUT passes,
+/// plus live GPU bridges feeding `stormDome` reflections and `.SkyAndAtmosphere` aerial resolve.
+pub struct HillaireSkyGpu {
+    pub medium_buf: pe_gpu_abi.Buffer
+    pub view_buf: pe_gpu_abi.Buffer
+    pub resolve_buf: pe_gpu_abi.Buffer
+    pub linear_clamp: pe_gpu_abi.Sampler
+
+    pub transmittance_tex: pe_gpu_abi.Texture
+    pub transmittance_view: pe_gpu_abi.TextureView
+    pub multiscatter_tex: pe_gpu_abi.Texture
+    pub multiscatter_view: pe_gpu_abi.TextureView
+    pub sky_view_tex: pe_gpu_abi.Texture
+    pub sky_view_view: pe_gpu_abi.TextureView
+    pub aerial_volume_tex: pe_gpu_abi.Texture
+    pub aerial_volume_view: pe_gpu_abi.TextureView
+
+    pub shader: pe_gpu_abi.ShaderModule
+    pub dome_shader: pe_gpu_abi.ShaderModule
+    pub resolve_shader: pe_gpu_abi.ShaderModule
+
+    pub transmittance_pipe: pe_gpu_abi.ComputePipeline
+    pub multiscatter_pipe: pe_gpu_abi.ComputePipeline
+    pub sky_view_pipe: pe_gpu_abi.ComputePipeline
+    pub aerial_pipe: pe_gpu_abi.ComputePipeline
+
+    pub transmittance_bg: pe_gpu_abi.BindGroup
+    pub multiscatter_bg: pe_gpu_abi.BindGroup
+    pub sky_view_bg: pe_gpu_abi.BindGroup
+    pub aerial_bg: pe_gpu_abi.BindGroup
+
+    // Live output bridges feeding `stormDome` and `.SkyAndAtmosphere` sky + aerial perspective
+    pub dome_bridge_pipe: pe_gpu_abi.ComputePipeline
+    pub dome_bridge_bg: Option<pe_gpu_abi.BindGroup>
+    pub aerial_resolve_pipe: pe_gpu_abi.RenderPipeline
+    pub aerial_resolve_bg: Option<pe_gpu_abi.BindGroup>
+    pub bound_dome_id: u32
+    pub bound_scene_id: u32
+    pub bound_depth_id: u32
+    pub bound_depth_lease: Option<gpu.ResourceId>
+
+    pub last_medium: Option<HillaireMediumGpu>
+    pub last_view: Option<HillaireViewGpu>
+    pub last_frustum: pe_atmosphere.HillaireFrustum
+    pub dirty_medium: bool
+    pub dirty_view: bool
+    pub dirty_dome: bool
+    pub medium_updates: u32
+    pub view_updates: u32
+    pub dome_updates: u32
+    pub resolve_passes: u32
+}
+
+priv fn hil_mk_tex(
+    mut d: pe_gpu_abi.GpuDevice,
+    w: u32,
+    h: u32,
+) -> (pe_gpu_abi.Texture, pe_gpu_abi.TextureView) fails { pe_plugin.PluginError } {
+    let tex = d.create_texture(gpu.TextureDesc {
+        width: w, height: h, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = d.create_texture_view(tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (tex, view)
+}
+
+/// What the sky is computed and drawn with. A game whose scripts can bring a sky has them made long
+/// before it does, because the card's compiler needs long for them.
+struct HillairePrograms {
+    device_gen: u64
+    shader: pe_gpu_abi.ShaderModule
+    dome_shader: pe_gpu_abi.ShaderModule
+    resolve_shader: pe_gpu_abi.ShaderModule
+    transmittance_pipe: pe_gpu_abi.ComputePipeline
+    multiscatter_pipe: pe_gpu_abi.ComputePipeline
+    sky_view_pipe: pe_gpu_abi.ComputePipeline
+    aerial_pipe: pe_gpu_abi.ComputePipeline
+    dome_bridge_pipe: pe_gpu_abi.ComputePipeline
+    aerial_resolve_pipe: pe_gpu_abi.RenderPipeline
+}
+
+fn HillairePrograms.new(mut device: pe_gpu_abi.GpuDevice) -> HillairePrograms fails { pe_plugin.PluginError } {
+    let shader = device.create_shader_module("pe-atmosphere.hillaireSky", RAW_WGSL_HILLAIRE_ATMOSPHERE) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // The layouts come from the shader, so the storage images have the exact formats.
+    let transmittance_pipe = device.create_compute_pipeline(0u32, shader, "cs_transmittance_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let multiscatter_pipe = device.create_compute_pipeline(0u32, shader, "cs_multiscatter_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let sky_view_pipe = device.create_compute_pipeline(0u32, shader, "cs_sky_view_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let aerial_pipe = device.create_compute_pipeline(0u32, shader, "cs_aerial_perspective_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    // Bridge Pass A: Sky-View LUT -> stormDome (`128x64` Rgba16Float)
+    let dome_shader = device.create_shader_module("pe-atmosphere.hillaireDomeBridge", RAW_WGSL_HILLAIRE_DOME_BRIDGE) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let dome_bridge_pipe = device.create_compute_pipeline(0u32, dome_shader, "cs_hillaire_to_dome", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Bridge Pass B: `.SkyAndAtmosphere` sky + 32x32x32 aerial perspective resolve render pass
+    let resolve_shader = device.create_shader_module("pe-atmosphere.hillaireAerialResolve", RAW_WGSL_HILLAIRE_AERIAL_RESOLVE) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let aerial_resolve_pipe = device.create_render_pipeline(0u32, resolve_shader, "vs_hillaire_aerial", "fs_hillaire_aerial", gpu.RenderPipelineDesc {
+        color_format: .Rgba16Float
+        depth_format: .None
+        vertex_stride: 0u32
+        cull: .None
+        depth_write: false
+        depth_compare: .Always
+        alpha_blend: false
+        samples: 1u32
+    }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    HillairePrograms {
+        device_gen: device.device_gen
+        shader, dome_shader, resolve_shader, transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe
+        dome_bridge_pipe, aerial_resolve_pipe
+    }
+}
+
+fn HillairePrograms.retire(p: HillairePrograms, mut d: pe_gpu_abi.GpuDevice) {
+    for lease in [
+        p.transmittance_pipe.lease, p.multiscatter_pipe.lease, p.sky_view_pipe.lease, p.aerial_pipe.lease,
+        p.dome_bridge_pipe.lease, p.aerial_resolve_pipe.lease, p.shader.lease, p.dome_shader.lease, p.resolve_shader.lease,
+    ] { let _ = d.retire_resource(lease) }
+}
+
+pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
+    let programs = HillairePrograms.new(mut device)?
+    HillaireSkyGpu.create_with(mut device, programs)?
+}
+
+/// The images and buffers of a sky whose programs are there already.
+fn HillaireSkyGpu.create_with(mut device: pe_gpu_abi.GpuDevice, programs: HillairePrograms) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
+    let HillairePrograms {
+        shader, dome_shader, resolve_shader, transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe
+        dome_bridge_pipe, aerial_resolve_pipe, ..
+    } = programs
+    let medium_buf = device.create_buffer("pe-atmosphere.hillaireMedium", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireMediumGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view_buf = device.create_buffer("pe-atmosphere.hillaireView", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireViewGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let resolve_buf = device.create_buffer("pe-atmosphere.hillaireResolve", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireResolveGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let linear_clamp = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let (transmittance_tex, transmittance_view) = hil_mk_tex(mut device, pe_atmosphere.HILLAIRE_TRANSMITTANCE_W, pe_atmosphere.HILLAIRE_TRANSMITTANCE_H)?
+    let (multiscatter_tex, multiscatter_view) = hil_mk_tex(mut device, pe_atmosphere.HILLAIRE_MULTISCATTER_W, pe_atmosphere.HILLAIRE_MULTISCATTER_H)?
+    let (sky_view_tex, sky_view_view) = hil_mk_tex(mut device, pe_atmosphere.HILLAIRE_SKY_VIEW_W, pe_atmosphere.HILLAIRE_SKY_VIEW_H)?
+    let (aerial_volume_tex, aerial_volume_view) = hil_mk_tex(mut device, pe_atmosphere.HILLAIRE_AERIAL_W, pe_atmosphere.HILLAIRE_AERIAL_H * pe_atmosphere.HILLAIRE_AERIAL_D)?
+
+    // Pass 1: Transmittance LUT (auto-derived layout -> exact storage texture format on Metal/Dawn)
+    let transmittance_bg = device.create_bind_group(transmittance_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 2: Multi-Scattering LUT (bindings 0, 2, 3, 6)
+    let multiscatter_bg = device.create_bind_group(multiscatter_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 3: Sky-View LUT (bindings 0, 1, 2, 3, 4, 7)
+    let sky_view_bg = device.create_bind_group(sky_view_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky_view_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 4: 32x32x32 Aerial Perspective Volume LUT (bindings 0, 1, 2, 3, 4, 8)
+    let aerial_bg = device.create_bind_group(aerial_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: aerial_volume_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    HillaireSkyGpu {
+        medium_buf, view_buf, resolve_buf, linear_clamp,
+        transmittance_tex, transmittance_view,
+        multiscatter_tex, multiscatter_view,
+        sky_view_tex, sky_view_view,
+        aerial_volume_tex, aerial_volume_view,
+        shader, dome_shader, resolve_shader,
+        transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe,
+        transmittance_bg, multiscatter_bg, sky_view_bg, aerial_bg,
+        dome_bridge_pipe, dome_bridge_bg: .None,
+        aerial_resolve_pipe, aerial_resolve_bg: .None,
+        bound_dome_id: 0u32, bound_scene_id: 0u32, bound_depth_id: 0u32, bound_depth_lease: .None,
+        last_medium: .None, last_view: .None, last_frustum: pe_atmosphere.HillaireFrustum.default(),
+        dirty_medium: false, dirty_view: false, dirty_dome: false,
+        medium_updates: 0u32, view_updates: 0u32, dome_updates: 0u32, resolve_passes: 0u32,
+    }
+}
+
+/// Binds raw texture view IDs (including live `PainterStageCtx` `ImageView` IDs such as
+/// `canvas.depth`) for `stormDome` bridging and `.SkyAndAtmosphere` sky + aerial resolve.
+/// Caches bindings by view ID + lease so steady-state frames allocate 0 bind groups.
+pub fn HillaireSkyGpu.bind_output_ids(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    dome_view_id: u32,
+    scene_view_id: u32,
+    depth_view_id: u32,
+    depth_lease: Option<gpu.ResourceId> = .None,
+) fails { pe_plugin.PluginError } {
+    if dome_view_id != 0u32 {
+        let dome_ok = g.bound_dome_id == dome_view_id && (g.dome_bridge_bg is .Some(_))
+        if !dome_ok {
+            if std.mem.replace(mut g.dome_bridge_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_d) {
+                let _ = device.retire_resource(old_d.lease)
+            }
+            let dome_bg = device.create_bind_group(g.dome_bridge_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: dome_view_id, offset: 0u32, size: 0u32 },
+            ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            g.dome_bridge_bg = .Some(dome_bg)
+            g.bound_dome_id = dome_view_id
+            g.dirty_dome = true
+        }
+    }
+    if scene_view_id != 0u32 && depth_view_id != 0u32 {
+        let resolve_ok = g.bound_scene_id == scene_view_id
+            && g.bound_depth_id == depth_view_id
+            && g.bound_depth_lease == depth_lease
+            && (g.aerial_resolve_bg is .Some(_))
+        if !resolve_ok {
+            if std.mem.replace(mut g.aerial_resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_r) {
+                let _ = device.retire_resource(old_r.lease)
+            }
+            let resolve_bg = device.create_bind_group(g.aerial_resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.medium_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.view_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: g.resolve_buf.id, offset: 0u32, size: 96u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: g.linear_clamp.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.sky_view_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.aerial_volume_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: g.transmittance_view.id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: scene_view_id, offset: 0u32, size: 0u32 },
+                pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32 },
+            ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            g.aerial_resolve_bg = .Some(resolve_bg)
+            g.bound_scene_id = scene_view_id
+            g.bound_depth_id = depth_view_id
+            g.bound_depth_lease = depth_lease
+        }
+    }
+}
+
+/// Binds the live `stormDome`, scene HDR copy, and depth texture views so Hillaire LUT outputs
+/// feed both `stormResolve` reflections and `.SkyAndAtmosphere` sky + aerial perspective compositing.
+pub fn HillaireSkyGpu.bind_outputs(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    dome_view: pe_gpu_abi.TextureView,
+    scene_view: pe_gpu_abi.TextureView,
+    depth_view: pe_gpu_abi.TextureView,
+) fails { pe_plugin.PluginError } {
+    g.bind_output_ids(mut device, dome_view.id, scene_view.id, depth_view.id, .Some(depth_view.lease))?
+}
+
+/// Retires every GPU buffer, texture, texture view, sampler, shader module, pipeline, and
+/// bind group owned by `HillaireSkyGpu` so teardown leaks 0 GPU leases.
+pub fn HillaireSkyGpu.retire_all(mut g: HillaireSkyGpu, mut device: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut g.dome_bridge_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = device.retire_resource(bg.lease)
+    }
+    if std.mem.replace(mut g.aerial_resolve_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+        let _ = device.retire_resource(bg.lease)
+    }
+    let _ = device.retire_resource(g.transmittance_bg.lease)
+    let _ = device.retire_resource(g.multiscatter_bg.lease)
+    let _ = device.retire_resource(g.sky_view_bg.lease)
+    let _ = device.retire_resource(g.aerial_bg.lease)
+    let _ = device.retire_resource(g.transmittance_pipe.lease)
+    let _ = device.retire_resource(g.multiscatter_pipe.lease)
+    let _ = device.retire_resource(g.sky_view_pipe.lease)
+    let _ = device.retire_resource(g.aerial_pipe.lease)
+    let _ = device.retire_resource(g.dome_bridge_pipe.lease)
+    let _ = device.retire_resource(g.aerial_resolve_pipe.lease)
+    let _ = device.retire_resource(g.shader.lease)
+    let _ = device.retire_resource(g.dome_shader.lease)
+    let _ = device.retire_resource(g.resolve_shader.lease)
+    let _ = device.retire_resource(g.transmittance_view.lease)
+    let _ = device.retire_resource(g.transmittance_tex.lease)
+    let _ = device.retire_resource(g.multiscatter_view.lease)
+    let _ = device.retire_resource(g.multiscatter_tex.lease)
+    let _ = device.retire_resource(g.sky_view_view.lease)
+    let _ = device.retire_resource(g.sky_view_tex.lease)
+    let _ = device.retire_resource(g.aerial_volume_view.lease)
+    let _ = device.retire_resource(g.aerial_volume_tex.lease)
+    let _ = device.retire_resource(g.linear_clamp.lease)
+    let _ = device.retire_resource(g.medium_buf.lease)
+    let _ = device.retire_resource(g.view_buf.lease)
+    let _ = device.retire_resource(g.resolve_buf.lease)
+    g.bound_dome_id = 0u32
+    g.bound_scene_id = 0u32
+    g.bound_depth_id = 0u32
+    g.bound_depth_lease = .None
+}
+
+/// Uploads per-frame camera unprojection & resolve flags for `.SkyAndAtmosphere` compositing.
+pub fn HillaireSkyGpu.prepare_resolve(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    frame: pe_plugin.FrameView,
+    apply_sky: bool,
+    apply_aerial: bool,
+) fails { pe_plugin.PluginError } {
+    let ru = pack_hillaire_resolve_gpu(frame, apply_sky, apply_aerial)
+    let bytes = std.pod.to_bytes<HillaireResolveGpu>(ru)
+    device.queue_write_buffer(g.resolve_buf, 0u32, bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn same_f32x4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    aa[0u64] == bb[0u64] && aa[1u64] == bb[1u64] && aa[2u64] == bb[2u64] && aa[3u64] == bb[3u64]
+}
+
+priv fn same_hillaire_medium(a: HillaireMediumGpu, b: HillaireMediumGpu) -> bool {
+    same_f32x4(a.radii_scales, b.radii_scales)
+        && same_f32x4(a.rayleigh_g, b.rayleigh_g)
+        && same_f32x4(a.mie_scat_oz_alt, b.mie_scat_oz_alt)
+        && same_f32x4(a.mie_ext_oz_w, b.mie_ext_oz_w)
+        && same_f32x4(a.ozone_ms, b.ozone_ms)
+        && same_f32x4(a.ground_sun, b.ground_sun)
+}
+
+priv fn same_hillaire_view(a: HillaireViewGpu, b: HillaireViewGpu) -> bool {
+    same_f32x4(a.sun_dir_alt, b.sun_dir_alt)
+        && same_f32x4(a.solar_aerial, b.solar_aerial)
+        && same_f32x4(a.cam_forward_fovx, b.cam_forward_fovx)
+        && same_f32x4(a.cam_right_fovy, b.cam_right_fovy)
+        && same_f32x4(a.cam_up_pad, b.cam_up_pad)
+        && same_f32x4(a.sun_basis_x_pad, b.sun_basis_x_pad)
+}
+
+/// Dirty-checked GPU uniform upload. Static frames upload 0 bytes and dispatch 0 LUT passes!
+pub fn HillaireSkyGpu.prepare(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    atmo: pe_atmosphere.PlanetAtmosphere,
+    sun_dir: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: pe_atmosphere.HillaireFrustum,
+    force_reset: bool,
+) fails { pe_plugin.PluginError } {
+    let med = pack_hillaire_medium_gpu(atmo)
+    let vw = pack_hillaire_view_gpu(atmo, sun_dir, altitude_m, frustum)
+    let med_changed = force_reset || match g.last_medium {
+        .Some(prev) => !same_hillaire_medium(prev, med)
+        .None => true
+    }
+    let vw_changed = med_changed || match g.last_view {
+        .Some(prev) => !same_hillaire_view(prev, vw)
+        .None => true
+    }
+    if med_changed {
+        let bytes = std.pod.to_bytes<HillaireMediumGpu>(med)
+        device.queue_write_buffer(g.medium_buf, 0u32, bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        g.last_medium = .Some(med)
+        g.dirty_medium = true
+    }
+    g.last_frustum = frustum
+    if vw_changed {
+        let bytes = std.pod.to_bytes<HillaireViewGpu>(vw)
+        device.queue_write_buffer(g.view_buf, 0u32, bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        g.last_view = .Some(vw)
+        g.dirty_view = true
+        g.dirty_dome = true
+    }
+}
+
+/// Encodes only the dirty Hillaire 2020 compute passes during `.PreCompute`.
+pub fn HillaireSkyGpu.encode_pre_compute(mut g: HillaireSkyGpu, mut enc: pe_gpu_abi.CommandEncoder) -> u64 {
+    let no_dyn: [u32; 0] = []
+    let count: u64 = 0u64
+    if g.dirty_medium {
+        enc.begin_compute_pass("pe-atmosphere.hillaire_transmittance")
+        enc.set_compute_pipeline(g.transmittance_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.transmittance_bg, no_dyn)
+        enc.dispatch_workgroups(pe_atmosphere.HILLAIRE_TRANSMITTANCE_W / 8u32, pe_atmosphere.HILLAIRE_TRANSMITTANCE_H / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("pe-atmosphere.hillaire_multiscatter")
+        enc.set_compute_pipeline(g.multiscatter_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.multiscatter_bg, no_dyn)
+        enc.dispatch_workgroups(pe_atmosphere.HILLAIRE_MULTISCATTER_W, pe_atmosphere.HILLAIRE_MULTISCATTER_H, 1u32)
+        enc.end_compute_pass()
+
+        g.dirty_medium = false
+        g.medium_updates += 1u32
+        count += 2u64
+    }
+    if g.dirty_view {
+        enc.begin_compute_pass("pe-atmosphere.hillaire_sky_view")
+        enc.set_compute_pipeline(g.sky_view_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.sky_view_bg, no_dyn)
+        enc.dispatch_workgroups((pe_atmosphere.HILLAIRE_SKY_VIEW_W + 7u32) / 8u32, (pe_atmosphere.HILLAIRE_SKY_VIEW_H + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("pe-atmosphere.hillaire_aerial_volume")
+        enc.set_compute_pipeline(g.aerial_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.aerial_bg, no_dyn)
+        enc.dispatch_workgroups(pe_atmosphere.HILLAIRE_AERIAL_W / 8u32, pe_atmosphere.HILLAIRE_AERIAL_H / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        g.dirty_view = false
+        g.dirty_dome = true
+        g.view_updates += 1u32
+        count += 2u64
+    }
+    count
+}
+
+/// Projects the GPU Hillaire `skyViewLut` into `stormDome` (`128x64`) when dirty so `stormResolve`
+/// puddles, wet coatings, and clouds consume live multi-scattering sky radiance.
+pub fn HillaireSkyGpu.encode_dome_bridge(mut g: HillaireSkyGpu, mut enc: pe_gpu_abi.CommandEncoder) -> u64 {
+    if !g.dirty_dome { return 0u64 }
+    let .Some(bg) = g.dome_bridge_bg else { return 0u64 }
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("pe-atmosphere.hillaire_to_dome")
+    enc.set_compute_pipeline(g.dome_bridge_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, no_dyn)
+    enc.dispatch_workgroups(16u32, 8u32, 1u32)
+    enc.end_compute_pass()
+    g.dirty_dome = false
+    g.dome_updates += 1u32
+    1u64
+}
+
+/// Composites Hillaire 2020 multi-scattering sky + limb-darkened sun disc + `32x32x32` aerial
+/// perspective volume into `color_view_id` during `.SkyAndAtmosphere`.
+pub fn HillaireSkyGpu.encode_sky_and_aerial(
+    mut g: HillaireSkyGpu,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+) -> u64 {
+    let .Some(bg) = g.aerial_resolve_bg else { return 0u64 }
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe-atmosphere.hillaire_sky_aerial", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(g.aerial_resolve_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, no_dyn)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    g.resolve_passes += 1u32
+    1u64
+}

@@ -1,0 +1,242 @@
+/// WebGPU layout lockstep, `FluidsRenderPlugin` lifecycle, linked shader audit,
+/// path-tracing (`trace.blood`), GPU history (`history`/`resume`), 2-MRT encoding,
+/// and `wasm_session` tests for `pe-fluids-render`.
+namespace pe_fluids_render
+
+priv fn rt_empty_project() -> pe_fluids.FluidsProjectView {
+    pe_fluids.FluidsProjectView.default()
+}
+
+priv fn rt_step_n(mut state: pe_fluids.FluidsState, ticks: u32, _seed: u32, world: Option<pe_fluids.WorldAccess>) {
+    for _ in 0u32..ticks {
+        let next_t = state.tick + 1u32
+        state.step_pre_physics(world)
+        state.step_post_physics(next_t, world)
+    }
+}
+
+priv fn rt_preset_state(name: str, seed: u32) -> pe_fluids.FluidsState fails { pe_fluids.FluidsError } {
+    let raw = pe_fluids.preset(name)?
+    let cfg = pe_fluids.FluidsConfig.from_json(raw)?
+    pe_fluids.FluidsState.from_project(rt_empty_project(), cfg, seed)?
+}
+
+priv fn rt_j_u64(v: std.json.Value, k: str) -> u64 {
+    pe_fluids.j_as_u64_exact(pe_fluids.jget(v, k) ?? pe_fluids.ju64(0u64)) ?? 0u64
+}
+
+test "wgsl_gpu_layout_lockstep_all_16_structs" {
+    assert FLUIDS_ENTRY_SHADER_FILES.len() == 30u64
+
+    assert std.mem.size_of<FluidsUniformGpu>() == 64u64 && std.GpuLayout.gpu_size<FluidsUniformGpu>() == 64u64 && std.GpuLayout.gpu_align<FluidsUniformGpu>() == 16u64
+    assert std.mem.size_of<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_size<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_align<GpuVec4f>() == 16u64
+    assert std.mem.size_of<CoarseFlowHeaderGpu>() == 256u64 && std.GpuLayout.gpu_size<CoarseFlowHeaderGpu>() == 256u64 && std.GpuLayout.gpu_align<CoarseFlowHeaderGpu>() == 16u64
+    assert std.mem.size_of<CoarseCellGpu>() == 32u64 && std.GpuLayout.gpu_size<CoarseCellGpu>() == 32u64 && std.GpuLayout.gpu_align<CoarseCellGpu>() == 16u64
+    assert std.mem.size_of<CoarseParcelGpu>() == 32u64 && std.GpuLayout.gpu_size<CoarseParcelGpu>() == 32u64 && std.GpuLayout.gpu_align<CoarseParcelGpu>() == 16u64
+    assert std.mem.size_of<CoarseDiagnosticProbeGpu>() == 64u64 && std.GpuLayout.gpu_size<CoarseDiagnosticProbeGpu>() == 64u64 && std.GpuLayout.gpu_align<CoarseDiagnosticProbeGpu>() == 16u64
+    assert std.mem.size_of<DetailSpecHeaderGpu>() == 272u64 && std.GpuLayout.gpu_size<DetailSpecHeaderGpu>() == 272u64 && std.GpuLayout.gpu_align<DetailSpecHeaderGpu>() == 16u64
+    assert std.mem.size_of<DetailSourceGpu>() == 80u64 && std.GpuLayout.gpu_size<DetailSourceGpu>() == 80u64 && std.GpuLayout.gpu_align<DetailSourceGpu>() == 16u64
+    assert std.mem.size_of<DetailColliderGpu>() == 80u64 && std.GpuLayout.gpu_size<DetailColliderGpu>() == 80u64 && std.GpuLayout.gpu_align<DetailColliderGpu>() == 16u64
+    assert std.mem.size_of<DetailFieldGpu>() == 64u64 && std.GpuLayout.gpu_size<DetailFieldGpu>() == 64u64 && std.GpuLayout.gpu_align<DetailFieldGpu>() == 16u64
+    assert std.mem.size_of<DetailPoolConfigGpu>() == 16u64 && std.GpuLayout.gpu_size<DetailPoolConfigGpu>() == 16u64 && std.GpuLayout.gpu_align<DetailPoolConfigGpu>() == 16u64
+    assert std.mem.size_of<DetailParticleGpu>() == 32u64 && std.GpuLayout.gpu_size<DetailParticleGpu>() == 32u64 && std.GpuLayout.gpu_align<DetailParticleGpu>() == 16u64
+    assert std.mem.size_of<DetailBrickGpu>() == 64u64 && std.GpuLayout.gpu_size<DetailBrickGpu>() == 64u64 && std.GpuLayout.gpu_align<DetailBrickGpu>() == 16u64
+    assert std.mem.size_of<DetailTallyGpu>() == 128u64 && std.GpuLayout.gpu_size<DetailTallyGpu>() == 128u64 && std.GpuLayout.gpu_align<DetailTallyGpu>() == 16u64
+    assert std.mem.size_of<TraceShownUniformGpu>() == 272u64 && std.GpuLayout.gpu_size<TraceShownUniformGpu>() == 272u64 && std.GpuLayout.gpu_align<TraceShownUniformGpu>() == 16u64
+    assert std.mem.size_of<TraceTriangleGpu>() == 144u64 && std.GpuLayout.gpu_size<TraceTriangleGpu>() == 144u64 && std.GpuLayout.gpu_align<TraceTriangleGpu>() == 16u64
+}
+
+test "render_plugin_lifecycle_coarse_lazy_detail_growth_and_resize" {
+    let rp = FluidsRenderPlugin {}
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 2u64 && stages[0u64] == .PreCompute && stages[1u64] == .Translucent
+
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    assert !inst.has_detail_gpu()
+    let frame = pe_plugin.FrameView.default()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero() }
+
+    // 1. Dormant state encodes 0 passes
+    let dormant = pe_fluids.FluidsState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc0, pctx)?
+    assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 0u32 && !inst.has_detail_gpu()
+
+    // 2. Coarse-only (`flood`) keeps DetailGpu unallocated and encodes 6 compute + 3 draw
+    let flood = rt_preset_state("flood", 41u32)?
+    rt_step_n(mut flood, 2u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, flood, frame)?
+    assert !inst.has_detail_gpu()
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc1, pctx)?
+    assert enc1.stream.compute_dispatches == 6u32 && enc1.stream.draw_calls == 3u32
+
+    // 3. Detailed preset (`campfire`) lazily allocates DetailGpu and encodes 39 PreCompute + 1 march + 3 draw!
+    let camp = rt_preset_state("campfire", 41u32)?
+    rt_step_n(mut camp, 2u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, camp, frame)?
+    assert inst.has_detail_gpu()
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc2, pctx)?
+    assert enc2.stream.compute_dispatches == 40u32 && enc2.stream.draw_calls == 3u32
+
+    // 4. Resize & 4-region dynamic coarse + detail slot growth
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 640u32, 360u32)?
+    assert inst.extent[0u64] == 640u32 && inst.extent[1u64] == 360u32
+
+    let four_cfg = pe_fluids.FluidsConfig.default()
+    four_cfg.detail_bricks = .Some(1024u32)
+    four_cfg.detail_particles = .Some(262_144u32)
+    for i in 1u32..=4u32 {
+        let rc = pe_fluids.RegionConfig.default()
+        rc.id = pe_fluids.IdSpec.Num { num: i }
+        rc.solver = pe_fluids.SolverSpec.Code { code: pe_fluids.SOLVER_GAS3D }
+        rc.size = [3.0f32, 4.0f32, 3.0f32]; rc.resolution = [4u32, 6u32, 4u32]
+        rc.center = [(i * 5u32).to_f32(), 2.0f32, 0.0f32]
+        rc.initial_concentration = 0.5f32; rc.initial_heat = 0.7f32
+        rc.detail = .Some(pe_fluids.DetailConfig.default())
+        four_cfg.regions.push(move rc)
+    }
+    let four_st = pe_fluids.FluidsState.from_project(rt_empty_project(), four_cfg, 23u32)?
+    rt_step_n(mut four_st, 1u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, four_st, frame)?
+    let rep = inst.report_json()
+    assert rt_j_u64(rep, "coarseSlots") == 4u64
+    assert rt_j_u64(rep, "detailSlots") == 4u64
+    assert rt_j_u64(rep, "detailBricks") == 1024u64
+    assert rt_j_u64(rep, "detailParticles") == 262_144u64
+}
+
+test "wasm_session_gpu_harness_smoke_coarse_and_detail" {
+    // Detail session (`campfire`)
+    let hd = fluids_session_open(640u32, 360u32, 5u32)
+    let hdr: [u32; 12] = [0u32; 12]
+    assert fluids_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert fluids_session_has_detail(hd) == 1u32
+    assert hdr[6u64] == 40u32 && hdr[5u64] == 3u32
+    let f1_hex: [u8; 64] = [0u8; 64]
+    assert fluids_session_state_digest(hd, mut f1_hex) == 64u32
+    assert std.text.from_utf8_lossy(f1_hex) == "464c6e472ad44fc2e0251bc4abf61420b04959c1a343812c6258d34ab7965517"
+    assert fluids_session_close(hd)
+
+    // Coarse-only session (`flood`)
+    let hc = fluids_session_open(640u32, 360u32, 1u32)
+    assert fluids_session_frame(hc, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert fluids_session_has_detail(hc) == 0u32
+    assert hdr[6u64] == 6u32 && hdr[5u64] == 3u32
+    assert fluids_session_close(hc)
+}
+
+test "all_33_linked_shaders_are_valid" {
+    // All 30 coarse+detail linked shaders + all 3 path-tracer shaders (0 stand-ins, 0 legacy macros, 0 browser/Vulkan WGSL bugs)
+    let all = all_linked_shaders()
+    assert all.len() == 30u64
+    for i in 0u64..all.len() {
+        let (name, src) = all[i]
+        assert src.len > 1000u64
+        assert !src.contains("oe:repeat")
+        assert !src.contains("oe.screen.zw")
+        // Verify real entry points
+        let is_render = name == "resolve.wgsl" || name == "glints.wgsl" || name == "spray.wgsl"
+            || name == "detail/dim.wgsl" || name == "detail/detail.wgsl" || name == "detail/drops.wgsl"
+        if is_render {
+            assert src.contains("fn vs_main(") && src.contains("fn fs_main(")
+        } else {
+            assert src.contains("fn cs_main(")
+        }
+        // Core-linked translucent shaders embed real global.wgsl Frame + @group(1) fluids bindings
+        let is_linked = is_render || name == "integrate.wgsl" || name == "detail/march.wgsl"
+        if is_linked {
+            assert src.contains("struct Frame") && src.contains("@group(0) @binding(0)")
+            assert src.contains("@group(1) @binding(0)")
+        } else {
+            assert src.contains("@group(0) @binding(0)")
+        }
+        // Static browser & Vulkan WGSL safety checks (`pe_render`)
+        std.test.assert_eq("hidden builtins in ${name}", pe_render.find_wgsl_hidden_builtins(src).len(), 0u64)
+        std.test.assert_eq("unclear ops in ${name}", pe_render.find_wgsl_unclear_operators(src).len(), 0u64)
+        std.test.assert_eq("lost stores in ${name}", pe_render.find_wgsl_lost_stores(src).len(), 0u64)
+    }
+
+    // Path-tracer shaders: bounds, volume, surface (`cs_surface` + `cs_drops`)
+    let tb = wgsl_trace_bounds()
+    let tv = wgsl_trace_volume()
+    let ts = wgsl_trace_surface()
+    assert tb.contains("fn cs_main(") && !tb.contains("oe:repeat")
+    assert tv.contains("fn fluids_next(") && tv.contains("fn fluids_at(") && !tv.contains("oe:repeat")
+    assert ts.contains("fn cs_surface(") && ts.contains("fn cs_drops(") && !ts.contains("oe:repeat")
+    std.test.assert_eq("hidden builtins in trace/bounds", pe_render.find_wgsl_hidden_builtins(tb).len(), 0u64)
+    std.test.assert_eq("hidden builtins in trace/volume", pe_render.find_wgsl_hidden_builtins(tv).len(), 0u64)
+    std.test.assert_eq("hidden builtins in trace/surface", pe_render.find_wgsl_hidden_builtins(ts).len(), 0u64)
+}
+
+test "render_history_resume_and_path_tracing_volumes_and_liquid_meshes" {
+    let rp = FluidsRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    // Real WGSL shaders were uploaded into the command stream (much larger than tiny stubs!)
+    assert dev.stream.payload.len() > 100_000u64
+    assert inst.history().is_empty()
+
+    let frame = pe_plugin.FrameView.default()
+
+    // 1. Dormant trace -> empty FluidsTraced (no volumes, no meshes)
+    let dormant = pe_fluids.FluidsState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let .Some(tr0) = inst.trace(mut dev)? else { assert false; return }
+    assert tr0.volumes is .None && tr0.meshes.is_empty()
+
+    // 2. Detailed gas (`campfire`) -> 8 history resources, trace yields volume + 1 bounds dispatch, 0 meshes
+    let camp = rt_preset_state("campfire", 41u32)?
+    rt_step_n(mut camp, 3u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, camp, frame)?
+    assert inst.keeps_history(camp)
+    assert inst.history().len() == 8u64
+    let .Some(tr_gas) = inst.trace(mut dev)? else { assert false; return }
+    let .Some(vols) = tr_gas.volumes else { assert false; return }
+    assert vols.inputs.len() == 4u64 && vols.code.contains("fn fluids_at(")
+    assert tr_gas.meshes.is_empty() && tr_gas.command_streams.len() == 1u64
+
+    // 3. Resume history with custom size reallocates DetailGpu and preserves tick
+    inst.resume(mut dev, .Some(FluidsKeptHistory { tick: 12u32, size: [4u32, 1024u32, 262_144u32] }))?
+    assert inst.history_size() == [4u32, 1024u32, 262_144u32]
+    assert inst.last_tick == .Some(12u32)
+
+    // 4. Detailed liquid (`burst`) -> trace yields volumes + liquid mesh + 3 dispatches (bounds, cs_surface, cs_drops)
+    let burst = rt_preset_state("burst", 71u32)?
+    rt_step_n(mut burst, 3u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, burst, frame)?
+    let .Some(tr_liq) = inst.trace(mut dev)? else { assert false; return }
+    assert tr_liq.volumes is .Some(_) && tr_liq.meshes.len() == 1u64
+    assert tr_liq.meshes[0u64].most >= 400_000u32
+    assert tr_liq.command_streams.len() == 3u64
+}
+
+test "W7-F1 regression: fluids 2-MRT pipelines & clamped copy_scene" {
+    let rp = FluidsRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let fv = pe_plugin.FrameView.default()
+    let camp = rt_preset_state("campfire", 41u32)?
+    rt_step_n(mut camp, 2u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, camp, fv)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    // Oversized ctx (999x999 > 320x180) must clamp copy_scene cleanly and emit valid wide MRT passes
+    let big_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 999u32, height: 999u32, origin: pe_math.Vec3.zero(),
+    }
+    inst.encode_with_frame(.Translucent, mut enc, big_ctx, .None, .Some(inst.scene_copy.id), inst.scene_copy_view.id)?
+    let fence = dev.queue_submit(enc)?
+    assert dev.complete_fence(fence)
+    let fh = dev.finish_frame()
+    assert fh.draw_calls >= 3u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == fh.cmd_count
+}

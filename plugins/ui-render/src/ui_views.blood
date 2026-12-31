@@ -1,0 +1,122 @@
+/// Shared desktop/browser compositing of world labels, physical panels and
+/// desktop HUD elements. A panel always samples the depth of its own camera.
+namespace pe_ui_render
+
+pub fn interface_views(t: pe_render.Painter, size: [u32; 2]) -> Vec<UiOverlayView> {
+    let cams = t.overlay_camera_views(size)
+    let views = Vec.with_capacity<UiOverlayView>(cams.len())
+    for i in 0u64..cams.len() {
+        views.push(UiOverlayView {
+            vp: cams[i].vp
+            port: cams[i].port
+            depth_view_id: cams[i].depth_view_id
+            depth_offset: cams[i].depth_offset
+            clear_alpha: 0.0f32
+        })
+    }
+    views
+}
+
+/// Bring hit testing and accessibility bounds to the same camera as the
+/// projected draw list. The game has already run its UI handler this tick.
+pub fn project_interface(mut surf: interface.Surface, vp: [f32; 16], changed: bool) -> Result<(), str> {
+    pe_menu.project_interface(mut surf, vp, changed)
+}
+
+/// Draw a sampled orthographic world and its UI into one color target.
+/// Recreate consumed font patches before appending the plane, including
+/// on the first frame after a renderer handoff.
+pub fn encode_planar_interface(
+    mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
+    surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
+    size: [u32; 2], plane: interface.PlaneBatch, ready: Option<UiPrograms> = .None,
+) -> Result<u32, str> {
+    if pipelines is .None { atlas.new_target(surf.package) catch { e => return .Err(e.message()) } }
+    atlas.prepare(surf) catch { e => return .Err(e.message()) }
+    atlas.composite_plane(plane) catch { e => return .Err(e.message()) }
+    let full = UiOverlayView.screen_default(size[0u64],size[1u64],0u32)
+    encode_interface_batch(mut k,mut enc,mut pipelines,mut atlas,target,full,true,ready,true)
+}
+
+priv fn encode_interface_batch(
+    mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder,
+    mut pipelines: Option<UiOverlayPipelines>, mut atlas: interface.Atlas,
+    target: u32, view: UiOverlayView, first: bool, ready: Option<UiPrograms>, planar: bool = false,
+) -> Result<u32, str> {
+    if atlas.quads.is_empty() { return .Ok(0u32) }
+    // Each camera writes the same quad and display buffers. Order the
+    // preceding draw before replacing either buffer for the following eye.
+    if !first {
+        let before = std.mem.replace(mut enc, pe_gpu_abi.CommandEncoder.new())
+        let _ = k.submit(before) catch { e => return .Err("could not submit the preceding UI view: ${e}") }
+    }
+    if pipelines is .None {
+        let made = UiOverlayPipelines.create(mut k.dev, atlas.size[0u64], atlas.size[1u64], atlas.page_count().to_u32(), 512u64, ready) catch {
+            e => return .Err("could not prepare the UI pipeline: ${e}")
+        }
+        pipelines = .Some(move made)
+    }
+    let .Some(up) = std.mem.take(mut pipelines) else { return .Err("UI pipeline unavailable") }
+    defer { pipelines = .Some(move up) }
+    let draw = view.clone_view()
+    draw.clear_alpha = 0.0f32
+    let count = encode_ui_atlas_overlay(mut up, mut k.dev, mut enc, target, draw, mut atlas, planar, first) catch {
+        e => return .Err("could not draw the interface layer: ${e}")
+    }
+    .Ok(count)
+}
+
+/// The images and buffers of the interface are made with the first text. `ready` are its programs if
+/// the scene has had them made before, otherwise they are made here too and the picture waits for them.
+pub fn encode_interface_views(
+    mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
+    surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
+    size: [u32; 2], views: [UiOverlayView], stereo: bool, clear_empty: bool,
+    ready: Option<UiPrograms> = .None,
+) -> Result<u32, str> {
+    if pipelines is .None {
+        atlas.new_target(surf.package) catch { e => return .Err(e.message()) }
+    }
+    let total = 0u32
+    let full = UiOverlayView.screen_default(size[0u64], size[1u64], 0u32)
+    if views.len() > 1u64 || stereo || (!views.is_empty() && views[0u64].port != full.port) {
+        defer { atlas.finish_views() }
+        if stereo || surf.tree.has_spatial() {
+            let density = std.f32.max(surf.tree.viewport.pixel_ratio * surf.tree.viewport.scale, 0.25f32)
+            for i in 0u64..views.len() {
+                let view: view UiOverlayView = views[i]
+                let logical = [
+                    std.f32.max(view.port[2u64].to_f32() / density, 1.0f32),
+                    std.f32.max(view.port[3u64].to_f32() / density, 1.0f32),
+                ]
+                atlas.prepare_for_view(surf.package, surf.tree, surf.router.input.ray_hit, view.vp, logical, .WorldOnly) catch {
+                    e => return .Err(e.message())
+                }
+                total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, view, total == 0u32, ready)?
+            }
+        }
+        // A headset shows game menus only on projected 3D panels. A split
+        // display receives one shared screen-space HUD over all its cameras.
+        if !stereo {
+            atlas.prepare_filtered(surf, .ScreenOnly) catch { e => return .Err(e.message()) }
+            total += encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, total == 0u32, ready)?
+        }
+    } else {
+        atlas.prepare(surf) catch { e => return .Err(e.message()) }
+        if views.is_empty() {
+            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, full, true, ready)?
+        } else {
+            let first_view: view UiOverlayView = views[0u64]
+            total = encode_interface_batch(mut k, mut enc, mut pipelines, mut atlas, target, first_view, true, ready)?
+        }
+    }
+    if total == 0u32 && clear_empty {
+        // An explicit interface_pixels read of a now-empty layer must not
+        // return the preceding frame. Nonempty batches clear on first draw.
+        enc.begin_wide_pass("clear empty interface", [pe_gpu_abi.PassColor {
+            view: target, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32; 4]
+        }], .None, pe_gpu_abi.PassExtra {})
+        enc.end_render_pass()
+    }
+    .Ok(total)
+}

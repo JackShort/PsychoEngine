@@ -588,10 +588,10 @@ test "cloud_shadow_projection_is_orthonormal_and_sun_invariant" {
 }
 
 // ============================================================================
-// 9. WGSL `@gpu_layout` Lockstep Verification Across ALL 15 GPU Structs
+// 9. WGSL `@gpu_layout` Lockstep Verification (Cloud & Sky POD Structs)
 // ============================================================================
 
-test "wgsl_gpu_layout_lockstep_all_15_structs" {
+test "wgsl_gpu_layout_lockstep_cloud_and_sky_structs" {
     // Cloud & Sky GPU structs (`clouds.wgsl` + `global.wgsl`)
     assert std.GpuLayout.gpu_size<CloudGenParamsGpu>() == 16u64
     assert std.GpuLayout.gpu_align<CloudGenParamsGpu>() == 16u64
@@ -612,107 +612,6 @@ test "wgsl_gpu_layout_lockstep_all_15_structs" {
     assert std.GpuLayout.gpu_size<AirCellGpu>() == 64u64
     assert std.GpuLayout.gpu_align<AirCellGpu>() == 16u64
     assert std.mem.size_of<AirCellGpu>() == 64u64
-
-    // Storm GPU structs (`common.wgsl`, `cache.wgsl`, `stormMotion.wgsl`, `stormDraw.wgsl`, `stormCensus.wgsl`)
-    assert std.GpuLayout.gpu_size<GpuVec4f>() == 16u64
-    assert std.GpuLayout.gpu_size<StormHeaderGpu>() == 144u64
-    assert std.GpuLayout.gpu_size<StormRegionGpu>() == 208u64
-    assert std.GpuLayout.gpu_size<StormCloudGpu>() == 96u64
-    assert std.GpuLayout.gpu_size<StormSurfaceGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<StormEventGpu>() == 80u64
-    assert std.GpuLayout.gpu_size<StormTravelRegionGpu>() == 256u64
-    assert std.GpuLayout.gpu_size<StormCacheEntryGpu>() == 80u64
-    assert std.GpuLayout.gpu_size<StormSpriteGpu>() == 48u64
-    assert std.GpuLayout.gpu_size<StormStatsGpu>() == 128u64
-
-    assert std.mem.size_of<StormHeaderGpu>() == 144u64
-    assert std.mem.size_of<StormRegionGpu>() == 208u64
-    assert std.mem.size_of<StormCloudGpu>() == 96u64
-    assert std.mem.size_of<StormSurfaceGpu>() == 64u64
-    assert std.mem.size_of<StormEventGpu>() == 80u64
-    assert std.mem.size_of<StormTravelRegionGpu>() == 256u64
-    assert std.mem.size_of<StormCacheEntryGpu>() == 80u64
-    assert std.mem.size_of<StormSpriteGpu>() == 48u64
-    assert std.mem.size_of<StormStatsGpu>() == 128u64
-
-    // Verify row-packing matches WGSL stride exactness
-    assert StormHeaderGpu_stride_check()
-}
-
-priv fn StormHeaderGpu_stride_check() -> bool {
-    let rows: [[f32; 4]; 9] = [[1.0f32, 2.0f32, 3.0f32, 4.0f32]; 9]
-    let packed = pack_rows_pod_bytes(rows)
-    packed.len() == 144u64
-}
-
-// ============================================================================
-// 10. RenderPlugin Lifecycle: All 10 Storm Passes, Volumetric Clouds, Dormancy & Growth
-// ============================================================================
-
-test "render_plugin_lifecycle_all_10_storm_passes_clouds_dormancy_and_growth" {
-    let rp = AtmosphereRenderPlugin {}
-    let stages = pe_plugin.RenderPlugin.stages(rp)
-    assert stages.len() == 3u64
-
-    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
-    dev.begin_frame()
-    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
-
-    // Dormant state encodes zero GPU dispatches and zero draws!
-    let dormant = AtmosphereState.default()
-    let frame = pe_plugin.FrameView.default()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
-    let enc_d = pe_gpu_abi.CommandEncoder.new()
-    let pass_ctx = pe_plugin.RenderPassCtx {
-        color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero(),
-    }
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc_d, pass_ctx)?
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc_d, pass_ctx)?
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc_d, pass_ctx)?
-    let fence_d = dev.queue_submit(enc_d)?
-    assert dev.complete_fence(fence_d)
-    let fh_d = dev.finish_frame()
-    assert fh_d.compute_dispatches == 0u32 && fh_d.draw_calls == 0u32
-
-    // Active harbour + volumetric clouds encodes all 10 storm passes + cloud noise/shadow/sky/raymarch passes!
-    let cfg = make_preset_strike_cfg("harbour")
-    cfg.sky_clouds = .Some(world.Clouds.default())
-    let proj = AtmosphereProjectView.default()
-    let state = AtmosphereState.from_project(proj, cfg)?
-    state.step_tick(7u32, world.Weather.default(), PoseTable.new())
-
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, state, frame)?
-    let enc = pe_gpu_abi.CommandEncoder.new()
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc, pass_ctx)?
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
-    let fence = dev.queue_submit(enc)?
-    assert dev.complete_fence(fence)
-    let fh = dev.finish_frame()
-    assert fh.compute_dispatches >= 10u32
-    assert fh.draw_calls >= 2u32
-    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == fh.cmd_count
-
-    // Dynamic growth test: 12 regions + 12 clouds grows GPU packet, travel, sprite, and cloud atlas dynamically!
-    let big_cfg = AtmosphereConfig.default()
-    big_cfg.active = true
-    for i in 1u32..=12u32 {
-        let r = RegionConfig.default(); r.id = i; big_cfg.regions.push(move r)
-        let c = CloudConfig.default(); c.id = i; big_cfg.clouds.push(move c)
-    }
-    let big_state = AtmosphereState.from_project(proj, big_cfg)?
-    big_state.step_tick(1u32, world.Weather.default(), PoseTable.new())
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big_state, frame)?
-    assert inst.cloud_atlas_slots >= 12u32
-    assert inst.sprite_capacity > 17_408u32
-    assert inst.storm_bytes >= big_state.p.len() * 16u64
-
-    // Resize updates viewport cleanly
-    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 1920u32, 1080u32)?
-    assert inst.scene_copy_extent[0u64] == 1920u32 && inst.scene_copy_extent[1u64] == 1080u32
-    let _ = dev.finish_frame()
 }
 
 // ============================================================================
@@ -857,7 +756,7 @@ priv fn read_atmo_repo_file(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-test "all_19_wgsl_files_match_disk_verbatim_and_link_cleanly" {
+test "all_19_wgsl_files_match_disk_verbatim" {
     provide { std.sys.SystemFs } {
         assert ALL_RAW_SHADER_FILES.len() == 19u64
         for i in 0u64..ALL_RAW_SHADER_FILES.len() {
@@ -867,27 +766,6 @@ test "all_19_wgsl_files_match_disk_verbatim_and_link_cleanly" {
             std.test.assert_eq("shader disk match ${path}", embedded, on_disk)
         }
     }
-    let linked = all_linked_storm_shaders()
-    assert linked.len() == 10u64
-    for i in 0u64..linked.len() {
-        let (name, src) = linked[i]
-        assert src.len > 400u64
-        if name == "stormResolve.wgsl" || name == "stormDraw.wgsl" {
-            assert src.contains("fn vs_main") && src.contains("fn fs_main")
-        } else {
-            assert src.contains("fn cs_main")
-        }
-    }
-    let clouds_linked = wgsl_clouds()
-    assert clouds_linked.len > 20_000u64
-    assert clouds_linked.contains("fn cloud_bake_shape")
-        && clouds_linked.contains("fn cloud_bake_detail")
-        && clouds_linked.contains("fn cloud_bake_weather")
-        && clouds_linked.contains("fn cloud_shadow_bake")
-        && clouds_linked.contains("fn cloud_sky_bake")
-        && clouds_linked.contains("fn cloud_trace")
-        && clouds_linked.contains("fn cloud_resolve")
-        && clouds_linked.contains("fn cloud_diagnostic")
 }
 
 test "f16_bit_conversion_is_exact_across_all_non_nan_encodings" {
@@ -901,40 +779,6 @@ test "f16_bit_conversion_is_exact_across_all_non_nan_encodings" {
         let rt = f32_to_f16_bits(f)
         assert rt == bits
     }
-}
-
-test "clear_sky_zero_cost_and_compact_budget" {
-    // Port of `origin/main:plugins/atmosphere/src/clouds_tests.rs::clear_sky_zero_cost_and_compact_budget`
-    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
-    dev.begin_frame()
-    let c_std = CloudRenderState.create(mut dev, false)?
-    let c_cmp = CloudRenderState.create(mut dev, true)?
-    let env = SkyEnvironment.default()
-    let clear_w = world.Weather.default()
-    clear_w.clouds = 0.0f32
-    let frame = pe_plugin.FrameView.default()
-
-    // Clear sky stays dormant (zero LUT/shadow/target VRAM allocated, zero compute dispatches!)
-    c_std.prepare(mut dev, env, clear_w, frame)?
-    assert !c_std.active && !c_std.allocated && c_std.vram_bytes() == 0u64
-    let enc_clear = pe_gpu_abi.CommandEncoder.new()
-    c_std.encode_pre_compute(mut enc_clear)
-    c_std.encode_raymarch(mut enc_clear)
-    let f_clear = dev.queue_submit(enc_clear)?
-    assert dev.complete_fence(f_clear)
-    let hdr_clear = dev.finish_frame()
-    assert hdr_clear.compute_dispatches == 0u32
-
-    // Cloudy sky allocates LUTs + shadows + half-res targets; compact uses strictly less VRAM than standard
-    let cloudy_w = world.Weather.default()
-    cloudy_w.clouds = 0.65f32
-    dev.begin_frame()
-    c_std.prepare(mut dev, env, cloudy_w, frame)?
-    c_cmp.prepare(mut dev, env, cloudy_w, frame)?
-    assert c_std.active && c_std.allocated && c_cmp.active && c_cmp.allocated
-    assert c_cmp.vram_bytes() < c_std.vram_bytes()
-    assert c_cmp.vram_bytes() <= 16u64 * 1024u64 * 1024u64
-    let _ = dev.finish_frame()
 }
 
 // ============================================================================
@@ -1217,7 +1061,7 @@ test "verify_pbt_shadow_projection_orthonormality_and_sun_invariance" {
 // 14. Wasm Session Harness Native Smoke & Digest Consistency
 // ============================================================================
 
-test "wasm_session_native_harness_smoke_and_digest_match" {
+test "wasm_session_native_harness_sim_and_sky_digest_match" {
     let h_buf: [u8; 64] = [0u8; 64]
     assert run_atmosphere_sim_digest(0u32, 20u32, mut h_buf) == 64u32
     let h_hex = std.text.from_utf8_slice(h_buf)?
@@ -1230,21 +1074,6 @@ test "wasm_session_native_harness_smoke_and_digest_match" {
 
     let sky_buf: [u8; 64] = [0u8; 64]
     assert run_atmosphere_sky_digest(mut sky_buf) == 64u32
-
-    let handle = atmosphere_session_open(1280u32, 720u32)
-    assert handle != 0u64
-    let hdr: [u32; 12] = [0u32; 12]
-    assert atmosphere_session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
-    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
-    assert hdr[5u64] >= 2u32 // draw_calls (sprites + storm volume; clouds raymarch is compute)
-    assert hdr[6u64] >= 10u32 // compute_dispatches
-    let n_cmds = hdr[1u64].to_u64()
-    let cmds = Vec.filled<u32>(n_cmds, 0u32)
-    assert atmosphere_session_read_cmds(handle, mut cmds.items.slice_mut(0u64, n_cmds)) == hdr[1u64]
-    assert pe_gpu_abi.validate_command_words(cmds.view_of()) is .Some(cnt) && cnt == hdr[3u64]
-    let sess_hex: [u8; 64] = [0u8; 64]
-    assert atmosphere_session_state_digest(handle, mut sess_hex) == 64u32
-    assert atmosphere_session_close(handle)
 }
 
 test "all_remaining_queries_sample_batch_branch_budget_cloud_surface_events_contribution" {
@@ -1372,34 +1201,13 @@ test "W7-F1 regression: pre_physics preserves weather_changed grid rebuild, SkyS
     pe_plugin.PluginState.restore(mut restored, snap_bytes.view_of())?
     assert restored.optics is .Some(_) && restored.sky_clouds is .Some(_)
 
-    // 5. SkySolver is cached across steady frames (only 1 LUT upload across 2 identical frames) + storm_travel growth rebuilds motion_bg
-    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
-    let rp = AtmosphereRenderPlugin {}
-    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
-    let fv = pe_plugin.FrameView.default()
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
-    assert inst.last_sky_updates == 1u32
-    let _ = dev.finish_frame()
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
-    assert inst.last_sky_updates == 1u32
-    let _ = dev.finish_frame()
-    // 6. query_live_atmosphere returns live tick & weather, and inactive fallback when None
+    // 5. query_live_atmosphere returns live tick & weather, and inactive fallback when None
     let live_json = query_live_atmosphere_state(st.atmosphere, 2u32, "{\"points\":[[0,2,0]]}")?
     assert live_json.contains("\"tick\":2") && live_json.contains("\"active\":true")
     let live_via_sim = world.WorldPlugin.query(sim_p, st, "atmosphere_query", "{\"points\":[[0,2,0]]}", at2, world.Terrain.default(), world.NoPlugins {}, phys, poses)?
     assert live_via_sim == live_json
     let none_json = query_live_atmosphere(.None, 15u32, "{\"points\":[[0,2,0]]}")?
     assert none_json.contains("\"tick\":15") && none_json.contains("\"active\":false") && none_json.contains("\"lights\":[]")
-
-    // Growing storm_travel forces bind-group rebuild (updates motion_bg id)
-    let old_motion_bg = inst.motion_bg.id
-    for _ in 0u64..16_000u64 { st.atmosphere.travel.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
-    assert inst.motion_bg.id != old_motion_bg
-    let _ = dev.finish_frame()
 }
 
 // ============================================================================
@@ -1583,54 +1391,4 @@ test "hillaire_2020_orbital_altitudes_0m_to_80000m_simpool_parity_and_dirty_cach
     }
     assert tr1.encode_rgba16f_bytes().len() == 256u64 * 64u64 * 8u64
     assert ms1.encode_rgba16f_bytes().len() == 32u64 * 32u64 * 8u64
-}
-
-test "hillaire_2020_wgsl_disk_parity_gpu_layout_and_cached_render_dispatches" {
-    // 1. Verbatim disk parity for `plugins/atmosphere/shaders/sky/hillaire_atmosphere.wgsl`
-    provide { std.sys.SystemFs } {
-        let on_disk = read_atmo_repo_file("plugins/atmosphere/shaders/sky/hillaire_atmosphere.wgsl")
-        assert !on_disk.is_empty()
-        std.test.assert_eq("hillaire_atmosphere.wgsl disk match", RAW_WGSL_HILLAIRE_ATMOSPHERE, on_disk)
-    }
-    assert RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_transmittance_lut")
-        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_multiscatter_lut")
-        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_sky_view_lut")
-        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_aerial_perspective_lut")
-
-    // 2. GPU uniform layout lockstep (96 B each, strictly < 104 B copy ratchet!)
-    assert std.GpuLayout.gpu_size<HillaireMediumGpu>() == 96u64
-    assert std.GpuLayout.gpu_align<HillaireMediumGpu>() == 16u64
-    assert std.mem.size_of<HillaireMediumGpu>() == 96u64
-    assert std.GpuLayout.gpu_size<HillaireViewGpu>() == 96u64
-    assert std.GpuLayout.gpu_align<HillaireViewGpu>() == 16u64
-    assert std.mem.size_of<HillaireViewGpu>() == 96u64
-
-    // 3. Cached GPU dispatch check: Frame 1 computes all 4 LUTs; Frame 2 static dispatches 0 Hillaire passes!
-    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
-    let rp = AtmosphereRenderPlugin {}
-    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
-    let cfg = make_preset_strike_cfg("harbour")
-    let st = AtmosphereState.from_project(AtmosphereProjectView.default(), cfg)?
-    st.step_tick(1u32, world.Weather.default(), PoseTable.new())
-    let fv = pe_plugin.FrameView.default()
-    let pass_ctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero() }
-
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
-    let enc1 = pe_gpu_abi.CommandEncoder.new()
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)?
-    let _ = dev.queue_submit(enc1)?
-    let _ = dev.finish_frame()
-    assert inst.hillaire_gpu.medium_updates == 1u32 && inst.hillaire_gpu.view_updates == 1u32
-
-    // Static frame 2 -> ZERO Hillaire GPU LUT recomputation!
-    dev.begin_frame()
-    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
-    let enc2 = pe_gpu_abi.CommandEncoder.new()
-    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)?
-    let _ = dev.queue_submit(enc2)?
-    let _ = dev.finish_frame()
-    assert inst.hillaire_gpu.medium_updates == 1u32 && inst.hillaire_gpu.view_updates == 1u32
-    let rep = inst.report_json().encode()
-    assert rep.contains("\"hillaireMediumUpdates\":1") && rep.contains("\"hillaireViewUpdates\":1")
 }

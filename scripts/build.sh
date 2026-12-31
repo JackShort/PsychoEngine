@@ -22,7 +22,7 @@ Build the native Pure-Venom CLI (`targets/pe` -> `target/release/engine`)
 and freestanding 0-import Wasm32 WebGPU player (`targets/player-web` -> `target/client/`),
 then verify `./pe --version` and `./pe doctor`.
 
-Defaults to `--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --lto off`
+Defaults to `--opt 1 --pkg-opt world=3,art=3,pe-math=3 --lto off`
 for fast local CLI iteration (`--dev` uses `--dev --lto off`; `--opt 2` / `PE_BUILD_OPT=2`
 selects uniform `-O2`; `--release`, `PE_RELEASE_BUILD=1`, `--lto thin`, or `PE_BUILD_LTO=thin`
 builds full `--release --fp-strict --lto <mode>`). Both the CLI and `target/client/player_bg.wasm`
@@ -147,8 +147,8 @@ elif [ "$build_release" = "1" ] || [ "$build_lto" != "off" ]; then
   opt_desc="--release --fp-strict --lto $build_lto"
   profile_key="release:lto=$build_lto"
 else
-  opt_desc="--opt 1 --pkg-opt world=3,art=3,render=3,pe-math=3,pe-sdf=3 --fp-strict --lto off"
-  profile_key="local:opt=1:hot=world,art,render,pe-math,pe-sdf:lto=off"
+  opt_desc="--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off"
+  profile_key="local:opt=1:hot=world,art,pe-math:lto=off"
 fi
 
 # The engine carries the digests of both players' sources, and each player its own, so the engine

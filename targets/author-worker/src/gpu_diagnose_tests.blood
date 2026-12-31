@@ -664,3 +664,42 @@ test "w12c5 Metal GPU: profile.gpu --project loads real VMD1 models, custom mate
         assert res_json.contains("\"megaLights\":true")
     }
 }
+
+test "profile.gpu worker CPU recording path handles test picture and project with renderToggles" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        // 1. Built-in test picture dissection on null CPU recording device (`gpu: false`).
+        let test_req = std.json.Value.parse("{\"op\":\"profile.gpu\",\"gpu\":false,\"dissect\":true,\"width\":64,\"height\":32,\"frames\":1}") catch {
+            _ => { assert false; return }
+        }
+        let test_json = match gd_run_profile_gpu_cpu(test_req) {
+            .Ok(j) => move j
+            .Err(why) => { std.test.assert_eq("gd_run_profile_gpu_cpu test picture", why, ""); return }
+        }
+        assert test_json.contains("\"operation\":\"profile.gpu\"")
+        assert test_json.contains("\"mode\":\"dissect\"")
+        assert test_json.contains("\"case\":\"full\"")
+        assert test_json.contains("\"case\":\"base_only\"")
+        assert test_json.contains("\"leakedLeases\":0")
+
+        // 2. Project folder with `game.json` `environment.renderToggles` baseline + request override.
+        let root = test_folder.fresh("worker-profile-gpu-cpu-proj")
+        assert (try std.sys.Fs.make_dir_all("${root}/scenes")) is .Ok(_)
+        assert (try std.sys.Fs.write("${root}/game.json", std.bytes.of_str(
+            r##"{"schema":1,"id":"cpu-prof","name":"CPU Profile","scene":"main","seed":7,"tickLimit":600,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"sun":[-0.4,0.8,-0.4],"sunStrength":3.2,"fog":0.2,"exposure":1.0,"clouds":0.2,"vegetation":0.0,"renderToggles":{"vsm":true,"megaLights":true}}}"##))) is .Ok(_)
+        assert (try std.sys.Fs.write("${root}/scenes/main.scene.json", std.bytes.of_str(
+            r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2.5,6]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"box_ent","name":"Box","components":{"Transform":{"translation":[0,0.5,0]},"Visual":{"kind":"box","size":[1,1,1],"color":"#cc8844"}}}]}"##))) is .Ok(_)
+
+        let proj_req = std.json.Value.parse("{\"op\":\"profile.gpu\",\"gpu\":false,\"dissect\":false,\"project\":${std.json.encode<str>(root)},\"width\":64,\"height\":32,\"frames\":1,\"vsm\":false}") catch {
+            _ => { assert false; return }
+        }
+        let proj_json = match gd_run_profile_gpu_cpu(proj_req) {
+            .Ok(j) => move j
+            .Err(why) => { std.test.assert_eq("gd_run_profile_gpu_cpu project", why, ""); return }
+        }
+        assert proj_json.contains("\"operation\":\"profile.gpu\"")
+        assert proj_json.contains("\"mode\":\"single\"")
+        assert proj_json.contains("\"leakedLeases\":0")
+        assert proj_json.contains("\"vsm\":false")
+        assert proj_json.contains("\"megaLights\":true")
+    }
+}

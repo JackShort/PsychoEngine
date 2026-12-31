@@ -1,0 +1,130 @@
+/// GPU render tests for `pe-ocean-render`:
+/// 1. WGSL layout lockstep across all 14 GPU uniform and storage structs
+/// 2. `OceanRenderPlugin` lazy spectral allocation, PreCompute + Water command stream and resize
+/// 3. SimPool parallel terrain bed evaluator determinism (1T == 4T)
+/// 4. Spectral caustics WGSL linking & WebGPU 16-texture binding validation
+/// 5. Wasm GPU session native smoke test
+namespace pe_ocean_render
+
+test "WGSL layout lockstep across all 14 GPU uniform and storage structs" {
+    assert OCEAN_SHADER_FILES.len() == 15u64
+
+    // 1. OceanUniform (std140, 96 B, align 16) matching common.wgsl
+    assert std.mem.size_of<OceanUniform>() == 96u64
+    assert std.Pod.pod_size<OceanUniform>() == 96u64
+    assert std.GpuLayout.gpu_size<OceanUniform>() == 96u64
+    assert std.GpuLayout.gpu_align<OceanUniform>() == 16u64
+    assert std.GpuLayout.gpu_rule<OceanUniform>() == "std140"
+    let u_opt: Option<OceanUniform> = .None
+    let u_wgsl = abi.Wgsl.wgsl_decl(u_opt)
+    assert u_wgsl.contains("size=96 align=16") && u_wgsl.contains("clock: vec4<f32>, // offset 0") && u_wgsl.contains("moved: vec4<f32>, // offset 80")
+    assert abi.C.c_decl(u_opt).contains("sizeof(OceanUniform) == 96")
+
+    // 2. SprayDropGpu (std430, 64 B, align 16) matching common.wgsl & spray_*.wgsl
+    assert std.mem.size_of<SprayDropGpu>() == 64u64 && std.GpuLayout.gpu_size<SprayDropGpu>() == 64u64
+    let sd_opt: Option<SprayDropGpu> = .None
+    assert abi.Wgsl.wgsl_decl(sd_opt).contains("size=64 align=16")
+
+    // 3. FftRootGpu (8 B), GpuVec4f (16 B), SeaHeaderGpu (128 B), SeaHullRecordGpu (64 B)
+    assert std.mem.size_of<FftRootGpu>() == 8u64 && std.GpuLayout.gpu_size<FftRootGpu>() == 8u64
+    assert std.mem.size_of<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_size<GpuVec4f>() == 16u64
+    assert std.mem.size_of<SeaHeaderGpu>() == 128u64 && std.GpuLayout.gpu_size<SeaHeaderGpu>() == 128u64
+    assert std.mem.size_of<SeaHullRecordGpu>() == 64u64 && std.GpuLayout.gpu_size<SeaHullRecordGpu>() == 64u64
+    assert std.mem.size_of<SeaRockRecordGpu>() == 16u64 && std.GpuLayout.gpu_size<SeaRockRecordGpu>() == 16u64
+    assert std.mem.size_of<SeaShoreRecordGpu>() == 16u64 && std.GpuLayout.gpu_size<SeaShoreRecordGpu>() == 16u64
+
+    // 4. Hydrology GPU records matching bounded_water.wgsl
+    assert std.mem.size_of<HydroHeaderGpu>() == 64u64 && std.GpuLayout.gpu_size<HydroHeaderGpu>() == 64u64
+    assert std.mem.size_of<HydroPatchRecordGpu>() == 80u64 && std.GpuLayout.gpu_size<HydroPatchRecordGpu>() == 80u64
+    assert std.mem.size_of<HydroWaveRecordGpu>() == 32u64 && std.GpuLayout.gpu_size<HydroWaveRecordGpu>() == 32u64
+    assert std.mem.size_of<HydroDryRecordGpu>() == 48u64 && std.GpuLayout.gpu_size<HydroDryRecordGpu>() == 48u64
+    assert std.mem.size_of<HydroWakeRecordGpu>() == 32u64 && std.GpuLayout.gpu_size<HydroWakeRecordGpu>() == 32u64
+    assert std.mem.size_of<SprayStatsGpu>() == 256u64 && std.GpuLayout.gpu_size<SprayStatsGpu>() == 256u64
+}
+
+test "RenderPlugin lazy spectral allocation, PreCompute + Water command stream and resize" {
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 1u64)
+    let rp = OceanRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    // Bounded-only initially: spectral resources (~7.76 MiB) are deferred!
+    assert inst.spectral is .None
+
+    let fv = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 240u32, origin: pe_math.Vec3.zero() }
+
+    // 1. Bounded-only scene keeps spectral deferred!
+    let b_cfg = pe_ocean.OceanConfig.from_json_str("{\"bodies\":[{\"id\":\"bay\",\"kind\":\"ocean\",\"height\":0}]}") catch { _ => { assert false; return } }
+    let b_sim = pe_ocean.OceanState.new(pe_ocean.TerrainSurface.void_dry(), b_cfg, 1u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    dev.begin_frame()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, b_sim, fv)).is_ok()
+    assert inst.spectral is .None && inst.bounded_active && !inst.spectral_active
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Water, mut enc0, pass_ctx)).is_ok()
+    assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 1u32
+    let .Ok(f0) = try dev.queue_submit(enc0) else { assert false; return }
+    let _ = dev.complete_fence(f0)
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 2. Activating spectral lazily creates all 9 compute + 3 spectral render pipelines and encodes PreCompute + Water!
+    let s_cfg = pe_ocean.OceanConfig { spectral: .Some(pe_ocean.SpectralConfig.default()), bodies: Vec.new<pe_ocean.WaterBody>(), dry: Vec.new<pe_ocean.DryDeck>(), ripples: Vec.new<pe_ocean.ScheduledRipple>() }
+    let s_sim = pe_ocean.OceanState.new(pe_ocean.TerrainSurface.flat(-5.0f32, .Sea), s_cfg, 7u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    s_sim.tick = 1u32
+    s_sim.rebuild_derived(.None)
+    dev.begin_frame()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, s_sim, fv)).is_ok()
+    assert inst.spectral is .Some(_) && inst.spectral_active
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Water, mut enc1, pass_ctx)).is_ok()
+    // 1 froth + 2 FFT + 1 floor + 1 force + 4 coast_step + 1 finish + 2 spray = 12 compute dispatches; 3 spectral draws!
+    assert enc1.stream.compute_dispatches == 12u32
+    assert enc1.stream.draw_calls == 3u32
+    let .Ok(f1) = try dev.queue_submit(enc1) else { assert false; return }
+    let _ = dev.complete_fence(f1)
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 3. Resize rebuilds scene_copy + dependent bind groups cleanly
+    assert (try pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 640u32, 480u32)).is_ok()
+    assert inst.scene_copy_extent == [640u32, 480u32]
+}
+
+test "SimPool parallel terrain bed evaluator matches serial bit-for-bit" {
+    let slope = pe_ocean.TerrainSurface.sloped_beach(-1.5f32, 0.04f32, -0.02f32)
+    let bed1 = Vec.filled<f32>(65536u64, 0.0f32)
+    let bed4 = Vec.filled<f32>(65536u64, 0.0f32)
+    std.sync.SimPool.with_threads<()>(1u64, || sample_terrain_bed(mut bed1.items.slice_mut(0u64, 65536u64), slope, [12.0f32, -8.0f32], .None))
+    std.sync.SimPool.with_threads<()>(4u64, || sample_terrain_bed(mut bed4.items.slice_mut(0u64, 65536u64), slope, [12.0f32, -8.0f32], .None))
+    for i in 0u64..65536u64 {
+        assert std.f32.to_bits(bed1[i]) == std.f32.to_bits(bed4[i])
+    }
+}
+
+test "spectral_caustics_wgsl_linking_and_binding_validation" {
+    // WGSL linking + zero extra texture bindings over WebGPU's 16-texture ceiling!
+    let surf_src = pe_render.linked_text(ocean_coast(pe_ocean.WGSL_SURFACE_DRAW), pe_render.TextOptions { lighting: true }) catch {
+        _ => { assert false; return }
+    }
+    let film_src = pe_render.linked_text(ocean_coast(pe_ocean.WGSL_WATER_FILM), pe_render.TextOptions { lighting: true }) catch {
+        _ => { assert false; return }
+    }
+    assert surf_src.contains("fn spectralOceanCaustics")
+        && surf_src.contains("CAUSTIC_ETA_R")
+        && surf_src.contains("CAUSTIC_ETA_G")
+        && surf_src.contains("CAUSTIC_ETA_B")
+        && surf_src.contains("ocean.moved.w")
+    assert film_src.contains("fn spectralOceanCaustics") && film_src.contains("ocean.moved.w")
+}
+
+test "ocean_wasm_session_native_smoke" {
+    let hd = ocean_session_open(320u32, 240u32)
+    assert hd != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert ocean_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] == 4u32 // bounded + surface + film + spray
+    assert hdr[6u64] == 12u32 // 1 froth + 2 FFT + 7 coast + 2 spray
+    let dig: [u8; 64] = [0u8; 64]
+    assert ocean_session_state_digest(hd, mut dig) == 64u32
+    assert ocean_session_close(hd)
+}

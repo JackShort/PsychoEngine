@@ -1,0 +1,159 @@
+/// Optional body replacements for an explicitly fitted garment. Reuse
+/// the existing local collider and sweep slots. The wearer keeps every
+/// gameplay body and every unrelated world contact.
+namespace pe_cloth_render
+
+struct FittedCollider {
+    node: str
+    joint: u64
+    shape: pe_cloth.ClothCollider
+    deltas: Vec<f32> = []
+}
+
+/// Resolve the exact named joint within this piece's skin. Numeric rig
+/// aliases cannot be used as external ragdoll part names.
+priv fn AnchorPattern.fitted_collider(pat: AnchorPattern, rig: world.Rig, obj: std.json.Value) -> Option<FittedCollider> {
+    let .Some(node) = anchor_name(obj,"replaceBody") else { return .None }
+    if node.trim().is_empty() || node.starts_with("#") { return .None }
+    let .Some(id) = rig.node(node) else { return .None }
+    let joint = pat.joint_count
+    for i in 0u64..pat.joint_count {
+        if rig.skins[pat.skin].joints[i] != id { continue }
+        if joint != pat.joint_count { return .None }
+        joint = i
+    }
+    if joint == pat.joint_count { return .None }
+    let .Some(radius) = live_number(obj,"radius") else { return .None }
+    if !std.f32.is_finite(radius) || radius <= 0.0001f32 { return .None }
+    let shape: pe_cloth.ClothCollider = if live_vector(obj,"center") is .Some(center) {
+        if obj.get_view("a") is .Some(_) || obj.get_view("b") is .Some(_) { return .None }
+        .Sphere { center,radius }
+    } else {
+        if obj.get_view("center") is .Some(_) { return .None }
+        let .Some(a) = live_vector(obj,"a") else { return .None }
+        let .Some(b) = live_vector(obj,"b") else { return .None }
+        .Capsule { a,b,radius }
+    }
+    let deltas = Vec.filled<f32>(pat.weight_count,0.0f32)
+    if obj.get_view("radiusDeltas") is .Some(changes) {
+        let .Object { keys,values } = changes else { return .None }
+        for k in 0u64..keys.len() {
+            let .Some(row) = pat.weights else { return .None }
+            let .Some(value) = pe_cloth.j_as_f32(values[k]) else { return .None }
+            if !std.f32.is_finite(value) { return .None }
+            let found = false
+            for t in 0u64..pat.weight_count {
+                if pat.fit[t] && rig.morphs[row].targets[t].name == keys[k] {
+                    deltas[t] = value
+                    found = true
+                    break
+                }
+            }
+            if !found { return .None }
+        }
+    }
+    .Some(FittedCollider { node:move node,joint,shape,deltas:move deltas })
+}
+
+fn AnchorPattern.read_fitted(mut pat: AnchorPattern, rig: world.Rig, params: std.json.Value) -> bool {
+    let .Some(list) = params.get_view("colliders") else { return true }
+    let .List { items } = list else { return false }
+    if items.len() > 64u64 { return false }
+    let shapes = Vec.new<FittedCollider>()
+    for i in 0u64..items.len() {
+        let item: view std.json.Value = items[i]
+        if item.get_view("replaceBody") is .None && item.get_view("radiusDeltas") is .None { continue }
+        let .Some(c) = pat.fitted_collider(rig,item) else { return false }
+        shapes.push(move c)
+    }
+    pat.fitted = move shapes
+    true
+}
+
+/// Match the same link as the renderer. Never infer a body ID from an asset
+/// prefix. All bindings must resolve before excluding even the first solid.
+priv fn AnchorPattern.resolve_bodies(pat: AnchorPattern, project: world.Project, actor: str) -> Option<Vec<str>> {
+    let .Some(play) = project.game.play else { return .None }
+    let match_at: Option<u64> = .None
+    for i in 0u64..play.physics.ragdolls.len() {
+        let link: view world.RagdollLink = play.physics.ragdolls[i]
+        if link.actor != actor && !pe_cloth.str_in_slice(actor,link.skins) { continue }
+        if match_at is .Some(_) { return .None }
+        match_at = .Some(i)
+    }
+    let .Some(i) = match_at else { return .None }
+    let link: view world.RagdollLink = play.physics.ragdolls[i]
+    let ids = Vec.with_capacity<str>(pat.fitted.len())
+    for c in pat.fitted {
+        let count = ids.len()
+        for part in link.parts {
+            if part.node != c.node { continue }
+            let owner = match link.skin_driver(actor, c.node) {
+                .Some(pin) => pin.body.clone()
+                .None => part.body.clone()
+            }
+            let .Some(at) = project.find_entity(owner) else { return .None }
+            if project.scene.entities[at].body is .None { return .None }
+            ids.push(move owner)
+        }
+        if ids.len() != count+1u64 { return .None }
+    }
+    .Some(move ids)
+}
+
+fn AnchorPattern.bind_bodies(pat: AnchorPattern, project: world.Project, actor: str,
+    mut owners: Vec<str>, mut local: Vec<pe_cloth.ClothCollider>) -> bool {
+    if pat.fitted.is_empty() { return true }
+    let .Some(ids) = pat.resolve_bodies(project,actor) else { return false }
+    for id in ids {
+        owners.push(id.clone())
+        local.push(pe_cloth.collider_nowhere())
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FittedCollider.posed(c: FittedCollider, bone: view pe_math.Mat4, weights: [f32]) -> Option<pe_cloth.ClothCollider> {
+    let det = pe_cloth.mat4_det3(bone)
+    if !std.f32.is_finite(det) || std.f32.abs(det) <= 1.0e-8f32 { return .None }
+    let (_,_,base) = c.shape.endpoints_radius()
+    let radius = base
+    for i in 0u64..c.deltas.len() {
+        radius += c.deltas[i]*weights[i]
+    }
+    if !std.f32.is_finite(radius) { return .None }
+    radius = pe_math.f32_max(radius,0.000101f32)
+    let fitted: pe_cloth.ClothCollider = match c.shape {
+        .Sphere { center,.. } => .Sphere { center,radius }
+        .Capsule { a,b,.. } => .Capsule { a,b,radius }
+    }
+    let out = fitted.transform(bone)
+    let (a,b,r) = out.endpoints_radius()
+    if !a.is_finite() || !b.is_finite() || !std.f32.is_finite(r) { return .None }
+    .Some(out)
+}
+
+/// dress() already checked the sampled palette range and refreshed the fit
+/// weights. These model-space shapes receive placement once in update().
+@budget(max_heap_allocs: 0)
+fn FabricMotion.pose_colliders(mut e: FabricMotion, pat: AnchorPattern,
+    pose: world.RigPose, physics: world.Physics) {
+    if e.replacements == 0u64 { return }
+    let first = e.local.len()-e.replacements
+    let start = e.owners.len()-e.replacements
+    let skin = pose.starts[pat.skin]
+    let failed = false
+    for j in 0u64..e.replacements {
+        let c: view FittedCollider = pat.fitted[j]
+        let .Some(at) = physics.find_body_present(e.owners[start+j]) else { failed = true; break }
+        // A pooled wearer can start disabled. Only the pose follows
+        // runtime Enabled commands, including retirement and respawn.
+        if !physics.entries[at].view().pose.enabled { failed = true; break }
+        let .Some(shape) = c.posed(pose.joints[skin+c.joint],e.fit_weights) else { failed = true; break }
+        e.local[first+j] = shape
+    }
+    // Keep the slots, but do not transform stale contacts while a group is
+    // missing. Both loss and recovery must suppress the previous sweep.
+    e.reset_contacts = e.proxy_failure != failed
+    e.proxy_failure = failed
+}

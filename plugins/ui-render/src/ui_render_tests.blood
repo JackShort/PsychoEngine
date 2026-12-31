@@ -1,0 +1,87 @@
+/// GPU render & Wasm session tests moved from `pe-ui` into `pe-ui-render`.
+namespace pe_ui_render
+
+test "ui_wgsl_gpu_layout_lockstep_against_ui_and_ui_surface_wgsl" {
+    assert std.mem.size_of<interface.UiDraw>() == 128u64
+    assert std.GpuLayout.gpu_size<interface.UiDraw>() == 128u64
+    assert std.GpuLayout.gpu_align<interface.UiDraw>() == 16u64
+    assert std.mem.size_of<interface.UiDisplayUniform>() == 32u64
+    assert std.GpuLayout.gpu_size<interface.UiDisplayUniform>() == 32u64
+    assert std.GpuLayout.gpu_align<interface.UiDisplayUniform>() == 16u64
+    assert std.mem.size_of<UiSurfaceRecordGpu>() == 128u64
+    assert std.GpuLayout.gpu_size<UiSurfaceRecordGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<UiSurfaceRecordGpu>() == 16u64
+
+    let entries = ui_bind_group_layout_entries()
+    for i in 0u64..6u64 {
+        assert entries[i].binding == i.to_u32()
+    }
+}
+
+test "ui_render_plugin_dormancy_and_active_overlay_gpu_encoding" {
+    let rp = UiRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(rp).as_str() == "ui"
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 1u64 && stages[0u64] == .Overlay
+    assert !pe_plugin.RenderPlugin.draws_overlay(rp)
+    let reg = pe_plugin.RenderRegistry.new()
+    reg.register("ui", pe_plugin.RenderPlugin.stages(rp), pe_plugin.RenderPlugin.draws_overlay(rp))?
+    reg.register("water", [pe_plugin.RenderStage.Water])?
+    reg.register("hud", [pe_plugin.RenderStage.Overlay])?
+    assert !reg.draws_overlay(["ui", "water"])
+    assert reg.draws_overlay(["ui", "water", "hud"])
+
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    assert !inst.has_gpu_resources()
+    assert inst.gpu_bytes() == 0u64
+    let dormant_sim = pe_ui.UiPluginState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant_sim, pe_plugin.FrameView.default())?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Overlay, mut enc0, pctx)?
+    assert enc0.stream.draw_calls == 0u32
+    assert inst.passes_encoded == 0u64
+
+    let sess = pe_ui.build_sample_menu_session(1280.0f32, 720.0f32, 42u32)?
+    assert sess.atlas.view().quads.len() > 0u64
+    let atlas = sess.atlas.edit()
+    atlas[0u64].patches.push(interface.Patch {
+        page: .Some(0u64)
+        origin: [2u32, 2u32]
+        size: [4u32, 4u32]
+        pixels: Vec.filled<u8>(16u64, 255u8)
+    })
+    dev.begin_frame()
+    inst.prepare_atlas(mut dev, sess.sim, mut atlas[0u64], pe_plugin.FrameView.default(), 1.0f32, false)?
+    assert inst.has_gpu_resources()
+    assert inst.gpu_bytes() > 0u64
+    assert inst.glyph_uploads == 1u64
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Overlay, mut enc1, pctx)?
+    assert enc1.stream.draw_calls == 1u32
+    assert inst.passes_encoded == 1u64
+    let fence = dev.queue_submit(enc1) catch { _ => { assert false; return } }
+    assert dev.complete_fence(fence)
+}
+
+test "ui_wasm_session_native_smoke_and_replay_determinism" {
+    let h1: [u8; 64] = [0u8; 64]
+    let h2: [u8; 64] = [0u8; 64]
+    assert run_ui_replay_digest(1280u32, 720u32, 10u32, mut h1) == 64u32
+    assert run_ui_replay_digest(1280u32, 720u32, 10u32, mut h2) == 64u32
+    assert std.text.from_utf8_lossy(h1) == std.text.from_utf8_lossy(h2)
+
+    let hd = ui_session_open(1280u32, 720u32)
+    assert hd != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert ui_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert ui_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert ui_session_quad_count(hd) > 0u32
+    assert hdr[5u64] == 1u32 // 1 draw call at RenderStage.Overlay
+    let sdig: [u8; 64] = [0u8; 64]
+    let ddig: [u8; 64] = [0u8; 64]
+    assert ui_session_state_digest(hd, mut sdig) == 64u32
+    assert ui_session_draw_digest(hd, mut ddig) == 64u32
+    assert ui_session_close(hd)
+}

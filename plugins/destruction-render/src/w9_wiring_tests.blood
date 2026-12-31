@@ -1,0 +1,245 @@
+/// End-to-end W9-P1 GPU presentation & render wiring tests for `UE6-T3-A`:
+///   - `DestructionPresentation` & `DestructionRenderPlugin` running `GpuDebrisSim32k`
+///     (`debris_sim_32k.wgsl` + `WGSL_DEBRIS_DRAW_32K`) through `pe_render.Painter`, verifying
+///     exposed GPU `instance_buffer` / `indirect_buffer`, incremental chunk upload, 0 WGSL/ABI errors.
+///   - Full 32,768-chunk `GpuDebrisSim32k` scale, ring-wrap, and rewind reset.
+namespace pe_destruction_render
+
+priv fn w9_test_picture(width: u32, height: u32) -> pe_render.Picture {
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.2f32, 5.5f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        near: 0.1f32
+        far: 200.0f32
+        width
+        height
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    pe_render.Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: pe_render.Models.none()
+        absent: 0u32
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.9f32, 0.3f32, 3.0f32)
+            direct: gray
+            solar: pe_math.vec4(0.3f32, 0.9f32, 0.3f32, 1.0f32)
+            lunar: none
+            aerial: none
+            ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8)
+            table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: none
+            fog: 0.0f32
+            land: gray
+            trail: gray
+            lake: gray
+        }
+    }
+}
+
+test "w9_destruction_presentation_and_render_plugin_gpu_debris_32k_end_to_end" {
+    // 1. Linked `WGSL_DEBRIS_DRAW_32K` passes all browser/Vulkan/Metal static WGSL guards!
+    let linked_draw = fragment_source(WGSL_DEBRIS_DRAW_32K, true)?
+    assert !linked_draw.is_empty()
+    assert linked_draw.contains("fn vs_main(") && linked_draw.contains("fn fs_main(")
+    assert pe_render.find_wgsl_hidden_builtins(linked_draw).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(linked_draw).is_empty()
+    assert pe_render.find_wgsl_lost_stores(linked_draw).is_empty()
+
+    // 2. Build live `DestructionState` with `gpuDebris32k: true`, breakable fracture + runtime slice!
+    let state = pe_destruction.build_demo_destruction_state()
+    state.config.gpu_debris_32k = true
+    state.config.max_debris = GPU_DEBRIS_MAX_CHUNKS
+    state.config.runtime_slice = true
+    let sim_plugin = pe_destruction.DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+
+    let blow = pe_destruction.Strike {
+        from: [0.0f32, 0.6f32, 0.0f32]
+        to: [0.0f32, 0.6f32, 0.0f32]
+        radius: 0.9f32
+        damage: 85.0f32
+        impulse: .Some(600.0f32)
+        cause: 1u32
+    }
+    let _ = state.strike(1u32, .Some("pillar"), blow)
+    let _ = state.script_command(
+        "runtimeSlice",
+        pe_destruction.parse_json_str(r#"{"target":"column","box":[-0.4,0.0,-0.4,0.4,2.8,0.4],"point":[0.1,1.4,0.2],"direction":[-0.4,-0.2,-0.89],"impulse":420.0,"pieces":4,"seed":17}"#)?,
+        1u32,
+    )?
+    let tctx1 = pe_plugin.SimTickCtx { tick: 1u32, dt, seed: 42u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim_plugin, mut state, tctx1)?
+    state.physics.step(dt)
+    pe_plugin.SimPlugin.post_physics(sim_plugin, mut state, tctx1)?
+    assert !state.debris_packets.view().is_empty()
+    assert state.runtime_slices.len() == 1u64
+
+    // 3. Open a real `pe_render.Keeper` + `pe_render.Painter` and drive `DestructionPresentation`!
+    let pic = w9_test_picture(128u32, 72u32)
+    let k = pe_render.Keeper.new(128u32, 72u32, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+        .Ok(p) => p
+        .Err(why) => { std.test.assert_eq("painter open", why, ""); return }
+    }
+
+    let fx = DestructionPresentation {}
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    assert fx.active && fx.gpu_debris_32k
+    assert fx.check() is .Ok(())
+
+    // Exposed GPU instance, indirect, and chunk buffers MUST be allocated at full 32k capacity!
+    let .Some(ibuf) = fx.instance_buffer() else { assert false; return }
+    let .Some(indbuf) = fx.indirect_buffer() else { assert false; return }
+    let .Some(cbuf) = fx.chunks_buffer() else { assert false; return }
+    assert ibuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 64u64
+    assert indbuf.size == 32u64
+    assert cbuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 96u64
+
+    let active_f1 = match fx.sim32k { .Some(s) => s.field.active_count, .None => 0u32 }
+    assert active_f1 >= 20u32 // fracture packets + 4 sliced chunks + 16 spall chunks!
+
+    // Encode full `.PreCompute` (`debris_sim_32k.wgsl`) + `.Opaque` (`debrisDraw32k` DrawIndexedIndirect)!
+    let res1 = painter.next_with_stages(
+        mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false },
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            fx.encode(stage, ctx, mut e, mut d)
+        },
+    )
+    assert res1 is .Ok(_)
+    assert fx.check() is .Ok(())
+    let (steps1, draws1) = match fx.sim32k { .Some(s) => (s.field.steps_encoded, s.draws_encoded), .None => (0u64, 0u64) }
+    assert steps1 == 1u64 && draws1 == 1u64
+
+    // Frame 2 with same tick / no new breaks: NO duplicate chunk spawns and NO full chunk re-upload!
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    let (active_f2, dirty_f2, full_f2) = match fx.sim32k {
+        .Some(s) => (s.field.active_count, s.dirty_count, s.full_upload_needed)
+        .None => (0u32, 99u32, true)
+    }
+    assert active_f2 == active_f1 && dirty_f2 == 0u32 && !full_f2
+    let res2 = painter.next_with_stages(
+        mut k, pic, pe_render.Onset { cut: false, jitter: false, read: false },
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            fx.encode(stage, ctx, mut e, mut d)
+        },
+    )
+    assert res2 is .Ok(_)
+    let (steps2, draws2) = match fx.sim32k { .Some(s) => (s.field.steps_encoded, s.draws_encoded), .None => (0u64, 0u64) }
+    assert steps2 == 2u64 && draws2 == 2u64
+
+    // Frame 3: new runtime slice spawns additional colliding chunks incrementally!
+    let _ = state.script_command(
+        "slice",
+        pe_destruction.parse_json_str(r#"{"target":"column2","box":[1.0,0.0,-0.4,1.8,2.4,0.4],"point":[1.4,1.2,0.0],"normal":[0.0,1.0,0.0],"impulse":260.0}"#)?,
+        2u32,
+    )?
+    state.tick = 2u32
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    let active_f3 = match fx.sim32k { .Some(s) => s.field.active_count, .None => 0u32 }
+    assert active_f3 > active_f2
+
+    let .Some(rep) = fx.report() else { assert false; return }
+    assert pe_destruction.jget_bool(rep, "enabled") == .Some(true)
+    assert pe_destruction.jget_u32(rep, "capacity") == .Some(32768u32)
+    assert pe_destruction.jget_u32(rep, "storageBuffers") == .Some(5u32)
+    assert pe_destruction.jget_bool(rep, "hasInstanceBuffer") == .Some(true)
+    assert pe_destruction.jget_bool(rep, "hasIndirectBuffer") == .Some(true)
+
+    // 4. `DestructionRenderPlugin` also upgrades seamlessly when `sim.config.gpu_debris_32k == true`!
+    let rp = DestructionRenderPlugin.new()
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let fv = pe_plugin.FrameView.default()
+    fv.tick = 2u32
+    fv.dt = dt
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, state, fv)?
+    assert inst.gpu_debris_32k
+    assert inst.gpu_debris_instance_buffer() is .Some(rbuf) && rbuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 64u64
+    assert inst.gpu_debris_indirect_buffer() is .Some(rind) && rind.size == 32u64
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 1u32, depth_view_id: 2u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero(),
+    }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pctx)?
+    let fence = dev.queue_submit(enc)?
+    assert dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.compute_dispatches == 1u32 && hdr.draw_calls == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == hdr.cmd_count
+
+    let rrep = inst.report_json()
+    assert pe_destruction.jget_bool(rrep, "gpuDebris32k") == .Some(true)
+    assert pe_destruction.jhas(rrep, "sim32k")
+}
+
+test "w9_gpu_debris_sim32k_full_32768_ring_wrap_and_rewind" {
+    let sim = GpuDebrisSim32k.new(GPU_DEBRIS_MAX_CHUNKS)
+    sim.set_floor(0.0f32, 0.65f32)
+    assert sim.add_collider(GpuDebrisCollider.obb(
+        [0.0f32, 1.0f32, -4.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [6.0f32, 2.5f32, 0.5f32], 0.35f32, 0.55f32, false,
+    ))
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+
+    // Frame 1: spawn 32,700 chunks and sync + dispatch full compute pass.
+    let n1 = sim.spawn_burst(
+        [0.0f32, 4.0f32, 0.0f32], [0.0f32, 1.5f32, -1.0f32], 4.5f32,
+        32700u32, 555u32, [0.07f32, 0.05f32, 0.06f32], 0.9f32, 12.0f32, 0.35f32, 0.6f32, 1u32, 0u32,
+    )
+    assert n1 == 32700u32 && sim.field.active_count == 32700u32
+    dev.begin_frame()
+    sim.sync_gpu(mut dev, .None, 1.0f32 / 60.0f32, [0.0f32, 3.0f32, 10.0f32], 0.0f32)?
+    assert sim.dirty_count == 0u32 && !sim.full_upload_needed
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    sim.encode_compute(mut enc1)
+    let f1 = dev.queue_submit(enc1)?
+    assert dev.complete_fence(f1)
+    let h1 = dev.finish_frame()
+    assert h1.compute_dispatches == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(c1) && c1 == h1.cmd_count
+
+    // Frame 2: spawn 128 more chunks -> wraps ring cursor across 32,768 boundary cleanly!
+    let n2 = sim.spawn_burst(
+        [1.0f32, 3.5f32, 0.5f32], [-1.0f32, 2.0f32, 0.0f32], 3.0f32,
+        128u32, 777u32, [0.08f32, 0.06f32, 0.07f32], 1.1f32, 10.0f32, 0.30f32, 0.65f32, 2u32, 1u32,
+    )
+    assert n2 == 128u32
+    assert sim.field.active_count == 32768u32
+    assert sim.field.spawn_cursor == 60u32
+    assert sim.field.workgroups() == 512u32
+    dev.begin_frame()
+    sim.sync_gpu(mut dev, .None, 1.0f32 / 60.0f32, [0.0f32, 3.0f32, 10.0f32], 0.0f32)?
+    assert sim.dirty_count == 0u32
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    sim.encode_compute(mut enc2)
+    let f2 = dev.queue_submit(enc2)?
+    assert dev.complete_fence(f2)
+    let h2 = dev.finish_frame()
+    assert h2.compute_dispatches == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(c2) && c2 == h2.cmd_count
+
+    // Rewind tick cleanly resets seen packet keys and active count!
+    let pkt = pe_destruction.make_debris_packet(
+        "wall", 1u32, 10u32, [0.0f32, 2.0f32, 0.0f32], [0.5f32, 0.4f32, 0.3f32, 0.0f32],
+        [0.8f32, 0.0f32, 0.0f32, 0.2f32], [0.0f32, 2.0f32, 0.0f32, 3.0f32],
+        [0.08f32, 10.0f32, 9.81f32, 0.35f32], [4.0f32, 0.4f32, 5.0f32, 1.0f32],
+        0.0f32, 24u32, 24u32, 2u32, [0.0f32, 0.0f32, 0.0f32], false, 5.0f32,
+    )
+    assert sim.ingest_packets([pkt], 10u32, 0.0f32) == 24u32
+    assert sim.ingest_packets([pkt], 11u32, 0.0f32) == 0u32 // deduplicated on forward tick
+    // Rewinding to tick 5 resets and re-emits packet cleanly!
+    assert sim.ingest_packets([pkt], 5u32, 0.0f32) == 24u32
+    assert sim.field.active_count == 24u32
+}

@@ -118,5 +118,26 @@ class FileLocRatchet(unittest.TestCase):
         self.assertEqual(guards.LEGACY_MAX_FILE_LOC, {})
 
 
+class AuthoringRenderIsolation(unittest.TestCase):
+    def test_catches_direct_and_transitive_render_leaks_from_pe_engine_and_stock(self):
+        with tempfile.TemporaryDirectory(prefix="pe-auth-render-") as tmp:
+            root = Path(tmp)
+            def write_pkg(rel, body):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+
+            write_pkg("packages/render/package.blood", 'Package { name: "render" deps: [] }\n')
+            write_pkg("plugins/ocean/package.blood", 'Package { name: "pe-ocean" deps: [Dep { name: "render" }] }\n')
+            write_pkg("packages/pe-stock/package.blood", 'Package { name: "pe-stock" deps: [Dep { name: "pe-ocean" }] }\n')
+            write_pkg("packages/engine/package.blood", 'Package { name: "engine" deps: [] test_deps: [Dep { name: "render" }] }\n')
+            write_pkg("targets/pe/package.blood", 'Package { name: "pe" deps: [Dep { name: "pe-stock" }] }\n')
+
+            res = guards.guard_core_plugin_dependency_hygiene(root)
+            self.assertFalse(res["ok"])
+            roots_hit = {v["package"] for v in res["violations"] if v["rule"] == "authoring_pulls_render"}
+            self.assertEqual(roots_hit, {"pe", "engine", "pe-stock"})
+
+
 if __name__ == "__main__":
     unittest.main()
