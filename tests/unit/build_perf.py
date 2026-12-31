@@ -515,6 +515,12 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             text=True,
         )
         self.assertIn(" test --release --slot test ", out_default)
+        out_patient = subprocess.check_output(
+            [sys.executable, "-B", str(ROOT / "scripts/run-tests.py"), "--tier", "venom", "--timeout", "900", "--dry-run"],
+            env=env,
+            text=True,
+        )
+        self.assertIn(" --timeout=900 ", out_patient)
 
         out_dev_vm = subprocess.check_output(
             [sys.executable, "-B", str(ROOT / "scripts/run-tests.py"), "--tier", "venom", "--dev", "--vm", "--dry-run"],

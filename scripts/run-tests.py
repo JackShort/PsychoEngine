@@ -78,7 +78,7 @@ def run_venom_tier(args, base_env):
     store_args = release_env.venom_store_args(env, slot="test")
     targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/player-web", "targets/kernel-yard", "targets/author-worker"]
     mode_flag = "--dev" if args.dev else "--release"
-    cmd = [env["VENOM_BIN"], "test", mode_flag, *store_args]
+    cmd = [env["VENOM_BIN"], "test", mode_flag, *store_args, f"--timeout={args.timeout}"]
     if args.engine:
         cmd.extend(["--engine", args.engine])
     cmd.extend(targets)
@@ -89,7 +89,8 @@ def run_venom_tier(args, base_env):
         print(prefix + " ".join(cmd))
         return True
     t0 = time.monotonic()
-    code, out, _ = run(cmd, env, max(args.timeout, 600), cwd=ROOT)
+    # Venom stops each test by itself. This only ends a run that hangs as a whole.
+    code, out, _ = run(cmd, env, max(4 * args.timeout, 600), cwd=ROOT)
     dt = time.monotonic() - t0
     label = f"venom:{'dev' if args.dev else 'release'}" + (":vm" if args.vm or args.engine == "vm" else "")
     if code == 0:
