@@ -1,0 +1,485 @@
+/// `profile.triage`: where the time of a run, a measurement or a recorded trace went.
+namespace engine
+
+priv const TRIAGE_BUDGET_MS: f64 = 1000.0 / 60.0
+priv const TRIAGE_TRACE_BYTES: u64 = 268_435_456u64
+
+/// A stretch of time in nanoseconds or microseconds. One that lies within another belongs to it.
+priv struct TriageSpan { name: str, start: u64, end: u64 }
+
+/// The milliseconds of one part in every step, with and without what lies within it.
+priv struct TriagePart { all: Vec<f64>, own: Vec<f64> }
+
+/// One processor. Its steps are ticks or frames. The path of a part names everything that it lies in.
+priv struct TriageLane {
+    name: str
+    unit: str
+    steps: Vec<u64> = Vec.new<u64>()
+    totals: Vec<f64> = Vec.new<f64>()
+    parts: pe_codec.SortedMap<TriagePart> = pe_codec.SortedMap.new<TriagePart>()
+}
+
+priv struct TriageSheet {
+    id: str
+    source: str
+    revision: str
+    build: Option<str> = .None
+    lanes: Vec<TriageLane> = Vec.new<TriageLane>()
+}
+
+priv fn triage_error(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+priv fn TriageLane.new(name: str, unit: str) -> TriageLane { TriageLane { name: name.clone(), unit: unit.clone() } }
+
+/// The next step, with the time that all of it took.
+priv fn TriageLane.step(mut lane: TriageLane, id: u64, ms: f64) {
+    lane.steps.push(id)
+    lane.totals.push(ms)
+    let root = lane.name.clone()
+    lane.add(root, ms, ms)
+}
+
+/// Adds time to a part in the newest step.
+priv fn TriageLane.add(mut lane: TriageLane, path: str, all: f64, own: f64) {
+    let part = lane.parts.remove(path) ?? TriagePart { all: Vec.new<f64>(), own: Vec.new<f64>() }
+    while part.all.len() < lane.steps.len() { part.all.push(0.0); part.own.push(0.0) }
+    let at = lane.steps.len() - 1u64
+    part.all[at] += all
+    part.own[at] += own
+    let _ = lane.parts.insert(path.clone(), move part)
+}
+
+/// Adds the stretches of the newest step below each other as they lie in time.
+priv fn TriageLane.nest(mut lane: TriageLane, mut spans: Vec<TriageSpan>, per_ms: f64) {
+    spans.sort_by(|a: TriageSpan, b: TriageSpan| -> Ordering {
+        if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) }
+    })
+    let paths = Vec.new<str>()
+    let ends = Vec.new<u64>()
+    for i in 0u64..spans.len() {
+        let span = spans[i]
+        while !ends.is_empty() && span.start >= ends[ends.len() - 1u64] {
+            ends.truncate(ends.len() - 1u64)
+            paths.truncate(paths.len() - 1u64)
+        }
+        let within = if paths.is_empty() { lane.name.clone() } else { paths[paths.len() - 1u64].clone() }
+        let end = if ends.is_empty() { span.end } else { std.num.min(span.end, ends[ends.len() - 1u64]) }
+        let ms = (std.num.max(end, span.start) - span.start).to_f64() / per_ms
+        let path = "${within};${span.name}"
+        lane.add(path, ms, ms)
+        lane.add(within, 0.0, -ms)
+        paths.push(path)
+        ends.push(end)
+    }
+}
+
+/// The steps to look at: all, or some around one.
+priv fn TriageLane.window(lane: TriageLane, args: std.json.Value) -> Result<[u64; 2], EngineFault> {
+    let n = lane.steps.len()
+    let center: Option<u64> = .None
+    if j_opt_str(args, "spike") is .Some(name) {
+        let best = -1.0
+        for i in 0u64..lane.parts.len() {
+            let path = lane.parts.key_at(i) ?? ""
+            if path != name && !path.ends_with(";${name}") { continue }
+            let part = lane.parts.val(i)
+            for at in 0u64..part.all.len() { if part.all[at] > best { best = part.all[at]; center = .Some(at) } }
+        }
+        if center is .None { return .Ok([0u64, 0u64]) }
+    } else if args.get_view("center") is .Some(_) {
+        let wanted = j_opt_u64(args, "center", 0u64)?
+        for at in 0u64..n { if lane.steps[at] == wanted { center = .Some(at) } }
+        if center is .None { return .Ok([0u64, 0u64]) }
+    }
+    let .Some(at) = center else { return .Ok([0u64, n]) }
+    let radius = j_opt_u64(args, "radius", 12u64)?
+    .Ok([at - std.num.min(at, radius), std.num.min(n, at + radius + 1u64)])
+}
+
+/// Keeps only some steps.
+priv fn TriageLane.cut(mut lane: TriageLane, first: u64, end: u64) {
+    let parts = pe_codec.SortedMap.new<TriagePart>()
+    for i in 0u64..lane.parts.len() {
+        let part = lane.parts.val(i)
+        let kept = TriagePart { all: Vec.new<f64>(), own: Vec.new<f64>() }
+        for at in first..end {
+            kept.all.push(if at < part.all.len() { part.all[at] } else { 0.0 })
+            kept.own.push(if at < part.own.len() { std.f64.max(part.own[at], 0.0) } else { 0.0 })
+        }
+        let _ = parts.insert((lane.parts.key_at(i) ?? "").to_owned(), move kept)
+    }
+    lane.parts = move parts
+    lane.steps = lane.steps.view_of()[first..end].to_vec()
+    lane.totals = lane.totals.view_of()[first..end].to_vec()
+}
+
+priv fn triage_sum(values: [f64]) -> f64 {
+    let sum = 0.0
+    for i in 0u64..values.len() { sum += values[i] }
+    sum
+}
+
+priv fn triage_mean(values: [f64]) -> f64 { if values.is_empty() { 0.0 } else { triage_sum(values) / values.len().to_f64() } }
+
+priv fn triage_percentile(values: [f64], percent: u64) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let sorted = Vec.with_capacity<f64>(values.len())
+    for i in 0u64..values.len() { sorted.push(values[i]) }
+    profile_sort(mut sorted)
+    profile_rank(sorted.view_of(), percent)
+}
+
+/// The time of a run, from a second one that plays the same inputs with clocks.
+priv fn EngineService.triage_run(svc: EngineService, mr: ManagedRun<world.StillModule>) -> Result<TriageSheet, EngineFault> {
+    let replay = ProfileReplay.make(svc, mr)?
+    defer { replay.close() }
+    replay.run.instrument(true)
+    let end = replay.advance(mr.run.state.tick)?
+    if end != mr.run.state.tick || replay.run.digest() != mr.run.digest() {
+        return .Err(EngineFault.new("sim_error", "Measured replay differs from the committed game"))
+    }
+    let profile = replay.run.profile
+    let lane = TriageLane.new("cpu", "tick")
+    let next = 0u64
+    for i in 0u64..profile.ticks.len() {
+        let sample = profile.tick_at(i)
+        lane.step(sample.tick.to_u64(), (std.num.max(sample.moments[6u64], sample.moments[0u64]) - sample.moments[0u64]).to_f64() / 1000000.0)
+        let spans = Vec.new<TriageSpan>()
+        for k in 0u64..sample.phases.len() {
+            let phase = sample.phases[k]
+            spans.push(TriageSpan { name: phase.name.replace("cpu.", ""), start: phase.start_ns, end: phase.end_ns })
+        }
+        while next < profile.row_count() && profile.row(next).tick < sample.tick { next += 1u64 }
+        while next < profile.row_count() && profile.row(next).tick == sample.tick {
+            let row = profile.row(next)
+            if row.kind == "module" { spans.push(TriageSpan { name: "script ${row.module}", start: row.start_ns, end: row.end_ns }) }
+            next += 1u64
+        }
+        lane.nest(mut spans, 1000000.0)
+    }
+    let sheet = TriageSheet { id: mr.id.clone(), source: "run", revision: mr.revision.clone() }
+    sheet.lanes.push(move lane)
+    .Ok(move sheet)
+}
+
+/// One column table of a measurement: a step, the time of all of it, and the parts of that.
+priv fn triage_columns(report: std.json.Value, table: str, name: str, all: str, parts: Option<[str]>) -> TriageLane {
+    let lane = TriageLane.new(name, "frame")
+    let columns = Vec.new<str>()
+    if profile_field(profile_field(report, "columns"), table) is .List { items } {
+        for i in 0u64..items.len() { columns.push(items[i].as_str() ?? "") }
+    }
+    if profile_field(profile_field(report, "samples"), table) is .List { items } {
+        for i in 0u64..items.len() {
+            let .List { items: cells } = items[i] else { continue }
+            let total: Option<f64> = .None
+            for k in 1u64..std.num.min(columns.len(), cells.len()) { if columns[k] == all { total = cells[k].as_f64() } }
+            if cells.len() == 0u64 { continue }
+            let .Some(ms) = total else { continue }
+            lane.step(cells[0u64].as_u64() ?? i, ms)
+            for k in 1u64..std.num.min(columns.len(), cells.len()) {
+                if columns[k] == all { continue }
+                if parts is .Some(wanted) && !(for w in wanted { if w == columns[k] { break true } } else { false }) { continue }
+                if cells[k].as_f64() is .Some(ms) && ms > 0.0 {
+                    lane.add("${name};${columns[k]}", ms, ms)
+                    lane.add(name, 0.0, -ms)
+                }
+            }
+        }
+    }
+    move lane
+}
+
+/// The events of a trace as `runtime.trace` writes them, frame by frame.
+priv fn triage_trace(doc: std.json.Value) -> Vec<TriageLane> {
+    let frames = pe_codec.SortedMap.new<Vec<u64>>()
+    let .List { items: events } = profile_field(doc, "traceEvents") else { return Vec.new<TriageLane>() }
+    for i in 0u64..events.len() {
+        if j_opt_str(events[i], "ph") != .Some("X") { continue }
+        let .Some(frame) = profile_field(profile_field(events[i], "args"), "frame").as_u64() else { continue }
+        let key = "${frame + 1_000_000_000_000u64}"
+        let own = frames.remove(key) ?? Vec.new<u64>()
+        own.push(i)
+        let _ = frames.insert(key, move own)
+    }
+    let cpu = TriageLane.new("cpu", "frame")
+    let gpu = TriageLane.new("gpu", "frame")
+    for f in 0u64..frames.len() {
+        let rows = frames.val(f)
+        let spans = Vec.new<TriageSpan>()
+        let passes = Vec.new<TriageSpan>()
+        let whole = [0.0f64, 0.0]
+        let frame = 0u64
+        for i in 0u64..rows.len() {
+            let event = events[rows[i]]
+            frame = profile_field(profile_field(event, "args"), "frame").as_u64() ?? 0u64
+            let name = j_opt_str(event, "name") ?? ""
+            let start = profile_field(event, "ts").as_u64() ?? 0u64
+            let length = profile_field(event, "dur").as_u64() ?? 0u64
+            let device = profile_field(event, "pid").as_u64() == .Some(2u64)
+            if name == "Worker frame" && !device { whole[0u64] = length.to_f64() / 1000.0; continue }
+            if name == "Device frame" && device { whole[1u64] = length.to_f64() / 1000.0; continue }
+            let shown = if j_opt_str(event, "cat") == .Some("script") { "script ${name}" } else { name }
+            if device { passes.push(TriageSpan { name: shown, start, end: start + length }) }
+            else { spans.push(TriageSpan { name: shown, start, end: start + length }) }
+        }
+        if whole[0u64] > 0.0 { cpu.step(frame, whole[0u64]); cpu.nest(mut spans, 1000.0) }
+        if whole[1u64] > 0.0 {
+            // Passes run at the same time as others, so none lies within another
+            gpu.step(frame, whole[1u64])
+            for i in 0u64..passes.len() {
+                let ms = (passes[i].end - passes[i].start).to_f64() / 1000.0
+                gpu.add("gpu;${passes[i].name}", ms, ms)
+                gpu.add("gpu", 0.0, -ms)
+            }
+        }
+    }
+    let out = Vec.new<TriageLane>()
+    out.push(move cpu)
+    out.push(move gpu)
+    move out
+}
+
+priv fn triage_evidence(es: EvidenceStore, id: str) -> Result<TriageSheet, EngineFault> {
+    let .Some(desc) = es.descriptors.get_view(id) else { return .Err(EngineFault.new("not_found", "there is no run and no evidence '${id}' in this session")) }
+    let .Some(raw) = es.blobs.get_view(desc.digest) else { return .Err(EngineFault.new("not_found", "missing data of evidence '${id}'")) }
+    if pe_codec.digest(raw.view_of()) != desc.digest { return .Err(EngineFault.new("corrupt_evidence", "artifact checksum failed")) }
+    let wrong = "'${id}' is no report of profile.measure and no trace of runtime.trace"
+    if desc.kind == "application/json" {
+        let report = parse_json_obj(std.text.from_utf8_lossy(raw.view_of()))?
+        if j_opt_str(report, "operation") != .Some("profile.measure") { return .Err(triage_error(wrong)) }
+        let sheet = TriageSheet { id: id.clone(), source: "profile.measure", revision: desc.revision.clone(), build: j_opt_str(report, "build") }
+        sheet.lanes.push(triage_columns(report, "frames", "cpu", "worker", .Some(["simulation", "encode", "streaming"])))
+        sheet.lanes.push(triage_columns(report, "gpu", "gpu", "gpu", .None))
+        return .Ok(move sheet)
+    }
+    let n = raw.len()
+    if desc.kind != "application/gzip" || n < 18u64 || raw[0u64] != 31u8 || raw[1u64] != 139u8 || raw[3u64] != 0u8 { return .Err(triage_error(wrong)) }
+    let size = raw[n - 4u64].to_u64() | raw[n - 3u64].to_u64() << 8u64 | raw[n - 2u64].to_u64() << 16u64 | raw[n - 1u64].to_u64() << 24u64
+    if size > TRIAGE_TRACE_BYTES { return .Err(triage_error("the trace '${id}' is too long. Record fewer frames")) }
+    let text = std.compress.deflate.inflate_raw(raw.view_of()[10u64..(n - 8u64)], size) catch {
+        _ => return .Err(EngineFault.new("corrupt_evidence", "the trace '${id}' cannot be unpacked"))
+    }
+    let doc = parse_json_obj(std.text.from_utf8_lossy(text.view_of()))?
+    .Ok(TriageSheet {
+        id: id.clone(), source: "runtime.trace", revision: desc.revision.clone()
+        build: j_opt_str(object_value(desc.metadata_json), "build"), lanes: triage_trace(doc)
+    })
+}
+
+/// Reads a run of this session, or evidence. Only the steps that `args` selects stay.
+priv fn EngineService.triage_sheet(svc: EngineService, sid: str, id: str, args: std.json.Value) -> Result<TriageSheet, EngineFault> {
+    let sheet = if svc.runner.run_of(sid, id) is .Some(mr) {
+        svc.store.get_session(svc.actor, sid)?.require_grant(.Execute)?
+        svc.triage_run(mr)?
+    } else { triage_evidence(svc.evidence, id)? }
+    let kept = Vec.new<TriageLane>()
+    for lane in move sheet.lanes {
+        let found = lane.window(args)?
+        if found[1u64] == found[0u64] { continue }
+        lane.cut(found[0u64], found[1u64])
+        kept.push(move lane)
+    }
+    if kept.is_empty() { return .Err(triage_error("'${id}' has no timed steps that fit. Leave out center and spike to see the names of all parts")) }
+    sheet.lanes = move kept
+    .Ok(move sheet)
+}
+
+priv fn triage_tree(lane: TriageLane, path: str) -> std.json.Value {
+    let node = empty_object()
+    set_member(mut node, "name", text_value(match rsplit_once_byte(path, 59u8) { .Some((_, last)) => last, .None => path.clone() }))
+    if lane.parts.get_view(path) is .Some(part) {
+        set_member(mut node, "ms", profile_value(triage_mean(part.all.view_of())))
+        set_member(mut node, "selfMs", profile_value(triage_mean(part.own.view_of())))
+    }
+    let children = Vec.new<std.json.Value>()
+    for i in 0u64..lane.parts.len() {
+        let key = lane.parts.key_at(i) ?? ""
+        if rsplit_once_byte(key, 59u8) is .Some((parent, _)) && parent == path { children.push(triage_tree(lane, key.to_owned())) }
+    }
+    if !children.is_empty() { set_member(mut node, "children", list_value(move children)) }
+    move node
+}
+
+priv struct TriageRow { lane: str, path: str, value: f64, shown: std.json.Value }
+
+/// The largest rows first.
+priv fn triage_ranked(mut rows: Vec<TriageRow>, top: u64) -> std.json.Value {
+    rows.sort_by(|a: TriageRow, b: TriageRow| -> Ordering {
+        if a.value != b.value { if a.value > b.value { .Less } else { .Greater } }
+        else if a.lane != b.lane { a.lane.cmp(b.lane) } else { a.path.cmp(b.path) }
+    })
+    let out = Vec.new<std.json.Value>()
+    for i in 0u64..std.num.min(rows.len(), top) { out.push(rows[i].shown.clone()) }
+    list_value(move out)
+}
+
+/// What costs most by itself. `slowMs` is the same for the slowest twentieth of the steps.
+priv fn TriageLane.bottlenecks(lane: TriageLane, budget: f64, mut rows: Vec<TriageRow>) {
+    let slow = triage_percentile(lane.totals.view_of(), 95u64)
+    let whole = triage_sum(lane.totals.view_of())
+    for i in 0u64..lane.parts.len() {
+        let path = (lane.parts.key_at(i) ?? "").to_owned()
+        let own = lane.parts.val(i).own.view_of()
+        let mean = triage_mean(own)
+        if mean <= 0.0 { continue }
+        let slowest = Vec.new<f64>()
+        for at in 0u64..own.len() { if lane.totals[at] >= slow { slowest.push(own[at]) } }
+        let row = empty_object()
+        set_member(mut row, "lane", text_value(lane.name))
+        set_member(mut row, "path", text_value(path))
+        set_member(mut row, "selfMs", profile_value(mean))
+        set_member(mut row, "p95Ms", profile_value(triage_percentile(own, 95u64)))
+        set_member(mut row, "slowMs", profile_value(triage_mean(slowest.view_of())))
+        set_member(mut row, "budgetPct", profile_value(100.0 * mean / budget))
+        set_member(mut row, "sharePct", profile_value(if whole > 0.0 { 100.0 * triage_sum(own) / whole } else { 0.0 }))
+        rows.push(TriageRow { lane: lane.name.clone(), path, value: mean, shown: move row })
+    }
+}
+
+/// The slowest steps, and what took longer in them than it does in the middle one.
+priv fn TriageLane.spikes(lane: TriageLane, budget: f64, mut rows: Vec<TriageRow>) {
+    let median = triage_percentile(lane.totals.view_of(), 50u64)
+    let limit = std.f64.min(budget, 2.0 * median)
+    for at in 0u64..lane.steps.len() {
+        if lane.totals[at] <= limit { continue }
+        let grown = Vec.new<TriageRow>()
+        for i in 0u64..lane.parts.len() {
+            let own = lane.parts.val(i).own.view_of()
+            let more = own[at] - triage_percentile(own, 50u64)
+            if more <= 0.0 { continue }
+            let path = (lane.parts.key_at(i) ?? "").to_owned()
+            let part = empty_object()
+            set_member(mut part, "path", text_value(path))
+            set_member(mut part, "selfMs", profile_value(own[at]))
+            set_member(mut part, "moreMs", profile_value(more))
+            grown.push(TriageRow { lane: lane.name.clone(), path, value: more, shown: move part })
+        }
+        let row = empty_object()
+        set_member(mut row, "lane", text_value(lane.name))
+        set_member(mut row, lane.unit, profile_count(lane.steps[at]))
+        set_member(mut row, "ms", profile_value(lane.totals[at]))
+        set_member(mut row, "usualMs", profile_value(median))
+        set_member(mut row, "causes", triage_ranked(mut grown, 3u64))
+        rows.push(TriageRow { lane: lane.name.clone(), path: "${lane.steps[at]}", value: lane.totals[at], shown: move row })
+    }
+}
+
+/// How much longer everything takes than in an earlier sheet.
+priv fn triage_regression(before: TriageSheet, after: TriageSheet, top: u64) -> Result<std.json.Value, EngineFault> {
+    if before.source != after.source { return .Err(triage_error("compare two runs, two reports or two traces. '${before.id}' is a ${before.source}, and '${after.id}' a ${after.source}")) }
+    let lanes = Vec.new<std.json.Value>()
+    let rows = Vec.new<TriageRow>()
+    let (slower, faster) = (false, false)
+    for i in 0u64..after.lanes.len() {
+        let now = after.lanes[i]
+        for k in 0u64..before.lanes.len() {
+            let old = before.lanes[k]
+            if old.name != now.name { continue }
+            let (was, is_now) = (triage_mean(old.totals.view_of()), triage_mean(now.totals.view_of()))
+            let (was95, is95) = (triage_percentile(old.totals.view_of(), 95u64), triage_percentile(now.totals.view_of(), 95u64))
+            // Less than a twentieth is within what one computer varies by itself
+            let noise = std.f64.max(0.05 * was, 0.02)
+            if is_now - was > noise { slower = true } else if was - is_now > noise { faster = true }
+            let lane = empty_object()
+            set_member(mut lane, "lane", text_value(now.name))
+            set_member(mut lane, "beforeMs", profile_value(was))
+            set_member(mut lane, "afterMs", profile_value(is_now))
+            set_member(mut lane, "deltaMs", profile_value(is_now - was))
+            set_member(mut lane, "p95DeltaMs", profile_value(is95 - was95))
+            lanes.push(move lane)
+            let names = pe_codec.SortedMap.new<bool>()
+            for p in 0u64..now.parts.len() { let _ = names.insert((now.parts.key_at(p) ?? "").to_owned(), true) }
+            for p in 0u64..old.parts.len() { let _ = names.insert((old.parts.key_at(p) ?? "").to_owned(), true) }
+            for p in 0u64..names.len() {
+                let path = (names.key_at(p) ?? "").to_owned()
+                let x = match old.parts.get_view(path) { .Some(part) => triage_mean(part.own.view_of()), .None => 0.0 }
+                let y = match now.parts.get_view(path) { .Some(part) => triage_mean(part.own.view_of()), .None => 0.0 }
+                if x == y { continue }
+                let row = empty_object()
+                set_member(mut row, "lane", text_value(now.name))
+                set_member(mut row, "path", text_value(path))
+                set_member(mut row, "beforeMs", profile_value(x))
+                set_member(mut row, "afterMs", profile_value(y))
+                set_member(mut row, "deltaMs", profile_value(y - x))
+                rows.push(TriageRow { lane: now.name.clone(), path, value: std.f64.abs(y - x), shown: move row })
+            }
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "baseline", text_value(before.id))
+    set_member(mut out, "verdict", text_value(if slower { "slower" } else if faster { "faster" } else { "unchanged" }))
+    set_member(mut out, "lanes", list_value(move lanes))
+    set_member(mut out, "changes", triage_ranked(mut rows, top))
+    .Ok(move out)
+}
+
+priv fn triage_report(sheet: TriageSheet, budget: f64, top: u64) -> std.json.Value {
+    let target = empty_object()
+    set_member(mut target, "id", text_value(sheet.id))
+    set_member(mut target, "source", text_value(sheet.source))
+    set_member(mut target, "revision", text_value(sheet.revision))
+    if sheet.build is .Some(build) { set_member(mut target, "build", text_value(build)) }
+    let summary = Vec.new<std.json.Value>()
+    let trees = Vec.new<std.json.Value>()
+    let folded = Vec.new<str>()
+    let costs = Vec.new<TriageRow>()
+    let slow = Vec.new<TriageRow>()
+    let over = 0u64
+    for i in 0u64..sheet.lanes.len() {
+        let lane = sheet.lanes[i]
+        let late = 0u64
+        for at in 0u64..lane.totals.len() { if lane.totals[at] > budget { late += 1u64 } }
+        let row = empty_object()
+        set_member(mut row, "lane", text_value(lane.name))
+        set_member(mut row, "unit", text_value(lane.unit))
+        set_member(mut row, "first", profile_count(lane.steps[0u64]))
+        set_member(mut row, "last", profile_count(lane.steps[lane.steps.len() - 1u64]))
+        set_member(mut row, "steps", profile_count(lane.steps.len()))
+        set_member(mut row, "overBudget", profile_count(late))
+        set_member(mut row, "meanMs", profile_value(triage_mean(lane.totals.view_of())))
+        for percent in [50u64, 95u64, 99u64, 100u64] {
+            set_member(mut row, if percent == 100u64 { "maxMs" } else { "p${percent}Ms" }, profile_value(triage_percentile(lane.totals.view_of(), percent)))
+        }
+        summary.push(move row)
+        over += late
+        trees.push(triage_tree(lane, lane.name))
+        for p in 0u64..lane.parts.len() {
+            let micros = (1000.0 * triage_sum(lane.parts.val(p).own.view_of())).to_u64()
+            if micros > 0u64 { folded.push("${lane.parts.key_at(p) ?? ""} ${micros}") }
+        }
+        lane.bottlenecks(budget, mut costs)
+        lane.spikes(budget, mut slow)
+    }
+    let out = empty_object()
+    set_member(mut out, "target", move target)
+    set_member(mut out, "budgetMs", profile_value(budget))
+    set_member(mut out, "status", text_value(if over > 0u64 { "over_budget" } else { "within_budget" }))
+    set_member(mut out, "summary", list_value(move summary))
+    set_member(mut out, "callTree", list_value(move trees))
+    set_member(mut out, "flamegraph", texts_value(folded.view_of()))
+    set_member(mut out, "bottlenecks", triage_ranked(mut costs, top))
+    set_member(mut out, "spikes", triage_ranked(mut slow, top))
+    move out
+}
+
+fn EngineService.triage(mut svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let named = Vec.new<str>()
+    for key in ["run", "evidence", "target"] { if j_opt_str(args, key) is .Some(id) { named.push(id) } }
+    if named.len() != 1u64 {
+        return .Err(triage_error("name one run, or the evidence of one profile.measure or runtime.trace, in run, evidence or target"))
+    }
+    if args.get_view("center") is .Some(_) && args.get_view("spike") is .Some(_) { return .Err(triage_error("Select center or spike")) }
+    let budget = j_opt_f64(args, "budgetMs", TRIAGE_BUDGET_MS)
+    if !(budget > 0.0 && budget <= 10000.0) { return .Err(triage_error("budgetMs is above 0 and up to 10000")) }
+    let top = j_opt_u64(args, "top", 8u64)?
+    if top == 0u64 || top > 64u64 { return .Err(triage_error("top is 1 to 64")) }
+    svc.hydrate_evidence_from_store()
+    for key in ["run", "target", "baseline"] { if j_opt_str(args, key) is .Some(id) { svc.hydrate_run_from_store(sid, id)? } }
+    let sheet = svc.triage_sheet(sid, named[0u64], args)?
+    let out = triage_report(sheet, budget, top)
+    if j_opt_str(args, "baseline") is .Some(id) {
+        set_member(mut out, "regression", triage_regression(svc.triage_sheet(sid, id, args)?, sheet, top)?)
+    }
+    .Ok(out.encode())
+}
