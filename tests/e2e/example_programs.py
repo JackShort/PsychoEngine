@@ -4,7 +4,8 @@ A program runs with script.run on a project of its own, on the stage of cinema-a
 One that builds something must change the project, and its game must then play for a second without an error. A new file
 under examples/programs or plugins/*/examples runs on a blank project, so it only needs a row here if it wants input.
 The programs and scripts that the engine prints in its guides and descriptions run too, under the name printed.
-Run with scripts/with-env after scripts/build.sh. Names after the options choose single programs.
+Run with scripts/with-env after scripts/build.sh, and after scripts/native.sh for the programs that draw. Names after the
+options choose single programs.
 """
 import argparse
 import json
@@ -27,15 +28,16 @@ LEFT_OUT = {
     "default": "a game script, not an authoring program",
     "audio-loop": "tests/plugins/audio.py",
     "dress-character": "tests/plugins/model_character_script.py",
-    "light-study": "draws with the authoring player",
-    "vfx/sweep": "draws with the authoring player",
-    "vfx/compare": "draws with the authoring player",
     "cinema-cues": "needs a rendered film",
     "cinema-monitor": "needs a rendered film",
     "audio-graph-ab": "needs a game that runs in a player",
     "network-game": "needs an exported build for the browser",
     "network-check": "needs an exported build for the browser",
 }
+
+# Programs that draw. They run when scripts/native.sh has built the authoring player.
+DRAWING = ("light-study", "vfx/sweep", "vfx/compare")
+PLAYER = root / "target/native/authoring/psychoengine-player"
 
 # Programs that work on the film and the take of cinema-arch.venom, with their input.
 ON_STAGE = {
@@ -134,7 +136,7 @@ def check_printed(stage):
         "pub fn step(mut s: State, mut f: pe.Frame) {\n" + controls["script"] + "\n}\n",
         "@derive(std.Json)\npub struct State { pub key: bool = false }\n" + travel,
     ]
-    keys = [{"id": "use", "label": "Use", "key": "KeyE"}, *controls["example"]["value"]["actions"]]
+    keys = [{"id": "use", "label": "Use", "key": "KeyF"}, *controls["example"]["value"]["actions"]]
     for i, source in enumerate(scripts):
         ask("scene.patch", base=stage.head(), requestKey=f"script-{i}", ops=[
             {"op": "script.set", "id": "game", "source": source},
@@ -161,7 +163,7 @@ def check_left_out(found):
         assert name in found, f"{name} is gone, remove it from LEFT_OUT"
         if reason.endswith(".py"):
             assert name in (root / reason).read_text(), f"{reason} does not run {name}"
-    for name in (*ON_STAGE, *IN_GAME, *BUILDERS, *SCENES):
+    for name in (*DRAWING, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES):
         assert name in found, f"{name} is gone, remove it from this test"
 
 
@@ -209,7 +211,7 @@ def run(engine, out, only):
         assert changed, "it left the project as it was"
         stage.plays()
 
-    if not only or only & {"cinema-arch", *ON_STAGE}:
+    if not only or only & {"cinema-arch", "light-study", *ON_STAGE}:
         arch = Stage(engine, folder("arch"))
 
         def stage():
@@ -225,6 +227,37 @@ def run(engine, out, only):
                 # A plan of a film is a document of the project. Nothing else may change.
                 assert answer and changed == ("film.plan" in source), answer
             tried(name, on_stage)
+
+        def light_study():
+            answer, _ = arch.run(found["light-study"].read_text(), {})
+            assert answer["pass"] and answer["checks"], answer
+
+        if PLAYER.exists():
+            tried("light-study", light_study)
+
+    def sweep():
+        answer, changed = Stage(engine, folder("sweep")).run(found["vfx/sweep"].read_text(), {})
+        assert answer["tiles"] == 12 and changed, answer
+
+    def compare():
+        """An effect looks like itself and not like another one, so the pictures show it."""
+        stage = Stage(engine, folder("compare"))
+        for other in ("campfire", "waterfall"):
+            given = {"left": {"preset": "campfire"}, "right": {"preset": other}}
+            answer, _ = stage.run(found["vfx/compare"].read_text(), given)
+            seen = [pair["difference"]["fraction"] for pair in answer["pairs"]]
+            assert answer["pass"] == (other == "campfire") and (max(seen) > 0.005) == (other != "campfire"), (other, seen)
+        # The tiles keep what they were drawn from, so a comparison knows that the last one had another seed.
+        series = [{"seed": seed, "samples": [{"tick": 1, "label": "start"}]} for seed in (1, 1, 2)]
+        tiles = stage.client("render.sweep", series=series, resolution=[160, 90], requestKey="seeds")["tiles"]
+        pairs = [stage.client("view.compare", left=tiles[0]["image"], right=tile["image"]) for tile in tiles[1:]]
+        assert [pair["conditionsMatch"] for pair in pairs] == [True, False], pairs
+
+    if PLAYER.exists():
+        tried("vfx/sweep", sweep)
+        tried("vfx/compare", compare)
+    elif not only or only & {*DRAWING}:
+        print("left out without the authoring player:", ", ".join(DRAWING))
 
     for name, game in IN_GAME.items():
         def in_game(name=name, game=game):
@@ -291,7 +324,7 @@ def run(engine, out, only):
 
     tried("district", district)
 
-    known = {*LEFT_OUT, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES, "cinema-arch", "model-lod", "index-locomotion"}
+    known = {*LEFT_OUT, *DRAWING, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES, "cinema-arch", "model-lod", "index-locomotion"}
     for name in found:
         if name not in known:
             tried(name, lambda name=name: builds(name))
