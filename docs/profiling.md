@@ -1,5 +1,16 @@
 # WebGPU measurements
 
+The browser report lists the fields in `columns.cpu`. A row covers one simulation tick. Use its tick number to compare it with a desktop profile. The four consecutive spans below sum to `simulationTick` in milliseconds. The separate `vm` time falls inside `prePhysics`.
+
+| CPU field | Portion of a tick | Older column name |
+| --- | --- | --- |
+| `prePhysics` | Start through script execution, navigation and pre-physics hooks | `orders` |
+| `physics` | Physics step, including contact and joint solving | `steering` |
+| `commit` | Post-physics work up to the start of publishing the step | `crowd` |
+| `trail` | Publishing, bookkeeping and accepting the result | `resolution` |
+
+The older names remain available under `quantiles`. For render scale use `quantiles.scale`. To estimate how often a player sees a late frame in a fixed replay, use the intervals between frame receipts. Several ticks can arrive with one image.
+
 The `wire` metric counts response bodies on the cold navigation. On a warm profile the first navigation primes the cache and supplies this measurement. `coldTransfer` records bytes received for startup files, direct `.br` requests, repeated transfers and allowances for declared startup items without a request by the menu. Each observed representation is charged at its own size, including retries. Unrequested assets use the negotiated host policy. Wire cost is at least the observed total for the first load. Missing entry or manifest data yields `null`. `observedBytes` measures traffic up to the ready menu on the measured navigation itself. Headers and transport overhead are outside these body counts. See [startup delivery](startup.md) for fallback tests.
 
 `profile.measure` drives a sealed, independent web player over loopback. It clicks a real enabled control from the portable interface, waits for active play, issues declared actions and observes game timing marks. It does not attach development tools, read images or replace the renderer. Each request launches a fresh browser. Set `warm: true` to prime its cache and navigate again before measuring. The test server limits all response streams against one shared wire budget. Standard uses a 1920 × 1080 viewport, 20 Mbit/s and 50 ms latency. Compact uses 1280 × 720, 10 Mbit/s and 80 ms. Report the real viewport, compressed startup bytes, observed bytes through first play and the first accepted input separately.

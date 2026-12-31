@@ -5,7 +5,9 @@ import {readFileSync} from 'node:fs'
 
 const columns={
  frames:['frame','stamp','tick','interval','simulation','encode','streaming','pose','instances','lightingCpu','worker','receipt','hud','wasm','scale','speed','interpolation','sequence','targetHz','displayMs','busyCallbacks','heldCallbacks','submitDelay','resumeDelay'],
- cpu:['tick','simulationTick','vm','orders','steering','crowd','resolution'],
+ // Game._collectTicks measures through stamp 3, then 3→4, 4→5, 5→6.
+ // vm (1→2) is already part of prePhysics.
+ cpu:['tick','simulationTick','vm','prePhysics','physics','commit','trail'],
  gpu:['frame','gpu','culling','shadowNear','shadowFar','giUpdate','forward','pyramid','atmosphere','reconstruct','bloom','transfer']
 }
 function dist(values){
@@ -463,6 +465,11 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
      columns[key].forEach((name,i)=>{quantiles[name]=dist(data.map(r=>r[i]))})
   }
   quantiles.vmActive=dist(cpu.map(r=>r[2]).filter(n=>n>0))
+  // Keep old summary lookups valid when comparing existing captures.
+  quantiles.orders=quantiles.prePhysics
+  quantiles.steering=quantiles.physics
+  quantiles.crowd=quantiles.commit
+  quantiles.resolution=quantiles.trail
   const {interval,simulationTick,vmActive}=quantiles
   const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+(fixed?0:31))
   const gpuBytes=peaks.length?Math.max(...peaks.map(s=>s.bytes)):null
