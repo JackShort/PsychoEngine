@@ -221,31 +221,19 @@ priv fn add_seen(seen: [ObsRec], more: [ObsRec]) -> Vec<ObsRec> {
     out
 }
 
-/// Moves the bodies through a tick, substep by substep. False if the tick has to start over with more
-/// bodies. Until then only copies have changed, so it may stop in any substep.
-fn solve_substeps<W: pe_plugin.WaterField>(
-    mut w: Physics,
-    rules: TickRules,
-    terrain: Terrain,
-    field: W,
-    is_partial: bool,
-    any_ccd: bool,
-    links: [LinkItem],
-    excluded: [BodyPair],
-    mut bodies: Vec<Rigid>,
-    mut impulses_push: Vec<pe_math.DVec3>,
-    mut impulses_twist: Vec<pe_math.DVec3>,
-    mut peak_push: Vec<f64>,
-    mut peak_twist: Vec<f64>,
-    mut finds: TickFinds,
-) -> Result<bool, str> {
-    let nb_all = bodies.len()
-    let n_links = links.len()
-    let threads = std.sync.SimPool.configured_threads()
-    let hertz = w.config.contact_hertz.to_f64()
-    let damping_ratio = w.config.contact_damping_ratio.to_f64()
-    let contact_speed = w.config.contact_speed.to_f64()
-    // Contacts begin a substep with the forces of the one before
+/// Non-generic substep solver config bundled so helpers avoid multiple bool flags.
+priv struct SubstepParams {
+    rules: TickRules
+    is_partial: bool
+    any_ccd: bool
+    threads: u64
+    hertz: f64
+    damping_ratio: f64
+    contact_speed: f64
+}
+
+@inline(never)
+priv fn init_substep_cache(w: Physics, is_partial: bool) -> Vec<std.Cow<CachedManifold>> {
     let cache = Vec.new<std.Cow<CachedManifold>>()
     if is_partial {
         for k in 0u64..w.sleep_groups.view().active_manifolds.len() {
@@ -254,138 +242,167 @@ fn solve_substeps<W: pe_plugin.WaterField>(
     } else {
         for k in 0u64..w.contact_impulses.len() { cache.push(w.contact_impulses[k].clone()) }
     }
+    cache
+}
+
+@inline(never)
+priv fn run_substep_after_kick(
+    mut w: Physics,
+    sp: SubstepParams,
+    terrain: Terrain,
+    links: [LinkItem],
+    excluded: [BodyPair],
+    s: u64,
+    mut bodies: Vec<Rigid>,
+    mut impulses_push: Vec<pe_math.DVec3>,
+    mut impulses_twist: Vec<pe_math.DVec3>,
+    mut peak_push: Vec<f64>,
+    mut peak_twist: Vec<f64>,
+    mut cache: Vec<std.Cow<CachedManifold>>,
+    mut finds: TickFinds,
+) -> Result<bool, str> {
+    let nb_all = bodies.len()
+    let n_links = links.len()
     let nothing: [u32; 0] = []
-    let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
-
-    for s in 0u64..rules.substeps {
-        kick_substep(w.entries.view_of(), rules, terrain, field, decks.view_of(), s, mut bodies.slice_mut(0u64, nb_all))?
-        for i in 0u64..nb_all {
-            bodies[i].has_support = false
-            bodies[i].supported_up = false
-        }
-
-        let candidates = Vec.new<BodyPair>()
-        if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, false, rules.spec, mut candidates)? {
-            return .Ok(false)
-        }
-        let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), rules, terrain, false, any_ccd, rules.spec, candidates.view_of())
-        let Touches { touches, unseen, has_resting_support, pending_sensors: _, pending_kinematic: _ } = collect_touches(
-            w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(), cache.view_of(), nothing, false, false,
-        )
-        wake_sleepers(
-            w.entries.view_of(), w.config.joints.view_of(), links, rules, mut bodies.slice_mut(0u64, nb_all),
-            patches.view_of(), touches.view_of(), has_resting_support.view_of(),
-        )
-        let all = build_islands(
-            links, bodies.view_of(), patches.view_of(), touches.view_of(),
-            mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
-        )
-        let n_islands = all.islands.len()
-        let next = keep_dormant(
-            mut bodies.slice_mut(0u64, nb_all), patches.view_of(), touches.view_of(), cache.view_of(),
-            mut all.islands.slice_mut(0u64, n_islands), all.island_touches.view_of(), mut unseen,
-        )
-
-        let groups = Vec.new<SubstepIsland>()
-        let weight = 0u64
-        for k in 0u64..n_islands {
-            let range = all.islands[k]
-            if range.dormant { continue }
-            for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
-            weight += 9u64 * (range.l_hi - range.l_lo)
-            groups.push(SubstepIsland {
-                range: range, sc: SmallIslandScratch.new(), assemblies: Vec.new<JointAssembly>(), out: SmallBatchOut.new(),
-            })
-        }
-        let ng = groups.len()
-        let shared = threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
-
-        if shared {
-            let b_ro = bodies.view_of()
-            let p_ro = patches.view_of()
-            let t_ro = touches.view_of()
-            let c_ro = cache.view_of()
-            let push_ro = impulses_push.view_of()
-            let twist_ro = impulses_twist.view_of()
-            let j_ro = w.config.joints.view_of()
-            let gs = groups.slice_mut(0u64, ng)
-            std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
-                begin_island(
-                    mut chunk[0u64], b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
-                    hertz, damping_ratio, contact_speed, rules, s == 0u64,
-                )
-            })
-        } else {
-            for k in 0u64..ng {
-                begin_island(
-                    mut groups[k], bodies.view_of(), w.config.joints.view_of(), links, patches.view_of(), touches.view_of(),
-                    cache.view_of(), all, impulses_push.view_of(), impulses_twist.view_of(),
-                    hertz, damping_ratio, contact_speed, rules, s == 0u64,
-                )
-            }
-        }
-        for k in 0u64..ng { take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all)) }
-
-        if any_ccd {
-            if !travel_islands(mut w, rules, terrain, is_partial, links, excluded, mut bodies.slice_mut(0u64, nb_all), mut unseen)? {
-                return .Ok(false)
-            }
-        } else {
-            drift_substep(w.entries.view_of(), rules, mut bodies.slice_mut(0u64, nb_all))?
-        }
-
-        if shared {
-            let e_ro = w.entries.view_of()
-            let b_ro = bodies.view_of()
-            let t_ro = touches.view_of()
-            let c_ro = cache.view_of()
-            let it_ro = all.island_touches.view_of()
-            let gs = groups.slice_mut(0u64, ng)
-            std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
-                end_island(mut chunk[0u64], e_ro, b_ro, t_ro, c_ro, it_ro, rules)
-            })
-        } else {
-            for k in 0u64..ng {
-                end_island(
-                    mut groups[k], w.entries.view_of(), bodies.view_of(), touches.view_of(), cache.view_of(),
-                    all.island_touches.view_of(), rules,
-                )
-            }
-        }
-
-        let marks = Vec.new<SupportMark>()
-        for k in 0u64..ng {
-            take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all))
-            for i in 0u64..groups[k].sc.joint_states.len() {
-                let st = groups[k].sc.joint_states[i]
-                let li = st.joint_index.to_u64()
-                impulses_push[li] = st.push
-                impulses_twist[li] = st.twist
-                if st.peak_push > peak_push[li] { peak_push[li] = st.peak_push }
-                if st.peak_twist > peak_twist[li] { peak_twist[li] = st.peak_twist }
-            }
-            for i in 0u64..groups[k].out.obs_outs.len() { unseen.push(groups[k].out.obs_outs[i].1) }
-            for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone()) }
-            for i in 0u64..groups[k].out.dyn_supports.len() {
-                let m = groups[k].out.dyn_supports[i]
-                bodies[m.body_g.to_u64()].mark_support(m.sup_g.to_u64(), m.y)
-            }
-            for i in 0u64..groups[k].out.shared_supports.len() { marks.push(groups[k].out.shared_supports[i]) }
-        }
-        sort_supports(mut marks)
-        for i in 0u64..marks.len() {
-            let b = marks[i].body_g.to_u64()
-            let up = bodies[b].up
-            bodies[b].mark_support(marks[i].sup_g.to_u64(), marks[i].n.dot(up))
-        }
-
-        let more = merge_seen(mut unseen)
-        finds.seen = add_seen(finds.seen.view_of(), more.view_of())
-        sort_manifolds(mut next)
-        cache = move next
-        finds.patches = move patches
+    for i in 0u64..nb_all {
+        bodies[i].has_support = false
+        bodies[i].supported_up = false
     }
 
+    let candidates = Vec.new<BodyPair>()
+    if !find_pairs(mut w, sp.rules, terrain, sp.is_partial, bodies.view_of(), excluded, false, sp.rules.spec, mut candidates)? {
+        return .Ok(false)
+    }
+    let patches = examine_pairs(w.entries.view_of(), bodies.view_of(), sp.rules, terrain, false, sp.any_ccd, sp.rules.spec, candidates.view_of())
+    let Touches { touches, unseen, has_resting_support, pending_sensors: _, pending_kinematic: _ } = collect_touches(
+        w.entries.view_of(), mut bodies.slice_mut(0u64, nb_all), patches.view_of(), cache.view_of(), nothing, false, false,
+    )
+    wake_sleepers(
+        w.entries.view_of(), w.config.joints.view_of(), links, sp.rules, mut bodies.slice_mut(0u64, nb_all),
+        patches.view_of(), touches.view_of(), has_resting_support.view_of(),
+    )
+    let all = build_islands(
+        links, bodies.view_of(), patches.view_of(), touches.view_of(),
+        mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
+    )
+    let n_islands = all.islands.len()
+    let next = keep_dormant(
+        mut bodies.slice_mut(0u64, nb_all), patches.view_of(), touches.view_of(), cache.view_of(),
+        mut all.islands.slice_mut(0u64, n_islands), all.island_touches.view_of(), mut unseen,
+    )
+
+    let groups = Vec.new<SubstepIsland>()
+    let weight = 0u64
+    for k in 0u64..n_islands {
+        let range = all.islands[k]
+        if range.dormant { continue }
+        for ti in range.t_lo..range.t_hi { weight += touches[all.island_touches[ti].to_u64()].rows.to_u64() }
+        weight += 9u64 * (range.l_hi - range.l_lo)
+        groups.push(SubstepIsland {
+            range: range, sc: SmallIslandScratch.new(), assemblies: Vec.new<JointAssembly>(), out: SmallBatchOut.new(),
+        })
+    }
+    let ng = groups.len()
+    let shared = sp.threads > 1u64 && ng > 1u64 && weight >= SHARED_WEIGHT
+
+    if shared {
+        let b_ro = bodies.view_of()
+        let p_ro = patches.view_of()
+        let t_ro = touches.view_of()
+        let c_ro = cache.view_of()
+        let push_ro = impulses_push.view_of()
+        let twist_ro = impulses_twist.view_of()
+        let j_ro = w.config.joints.view_of()
+        let gs = groups.slice_mut(0u64, ng)
+        std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
+            begin_island(
+                mut chunk[0u64], b_ro, j_ro, links, p_ro, t_ro, c_ro, all, push_ro, twist_ro,
+                sp.hertz, sp.damping_ratio, sp.contact_speed, sp.rules, s == 0u64,
+            )
+        })
+    } else {
+        for k in 0u64..ng {
+            begin_island(
+                mut groups[k], bodies.view_of(), w.config.joints.view_of(), links, patches.view_of(), touches.view_of(),
+                cache.view_of(), all, impulses_push.view_of(), impulses_twist.view_of(),
+                sp.hertz, sp.damping_ratio, sp.contact_speed, sp.rules, s == 0u64,
+            )
+        }
+    }
+    for k in 0u64..ng { take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all)) }
+
+    if sp.any_ccd {
+        if !travel_islands(mut w, sp.rules, terrain, sp.is_partial, links, excluded, mut bodies.slice_mut(0u64, nb_all), mut unseen)? {
+            return .Ok(false)
+        }
+    } else {
+        drift_substep(w.entries.view_of(), sp.rules, mut bodies.slice_mut(0u64, nb_all))?
+    }
+
+    if shared {
+        let e_ro = w.entries.view_of()
+        let b_ro = bodies.view_of()
+        let t_ro = touches.view_of()
+        let c_ro = cache.view_of()
+        let it_ro = all.island_touches.view_of()
+        let gs = groups.slice_mut(0u64, ng)
+        std.sync.SimPool.par_chunks_mut(mut gs, 1u64, |_gi, mut chunk| {
+            end_island(mut chunk[0u64], e_ro, b_ro, t_ro, c_ro, it_ro, sp.rules)
+        })
+    } else {
+        for k in 0u64..ng {
+            end_island(
+                mut groups[k], w.entries.view_of(), bodies.view_of(), touches.view_of(), cache.view_of(),
+                all.island_touches.view_of(), sp.rules,
+            )
+        }
+    }
+
+    let marks = Vec.new<SupportMark>()
+    for k in 0u64..ng {
+        take_speeds(groups[k], mut bodies.slice_mut(0u64, nb_all))
+        for i in 0u64..groups[k].sc.joint_states.len() {
+            let st = groups[k].sc.joint_states[i]
+            let li = st.joint_index.to_u64()
+            impulses_push[li] = st.push
+            impulses_twist[li] = st.twist
+            if st.peak_push > peak_push[li] { peak_push[li] = st.peak_push }
+            if st.peak_twist > peak_twist[li] { peak_twist[li] = st.peak_twist }
+        }
+        for i in 0u64..groups[k].out.obs_outs.len() { unseen.push(groups[k].out.obs_outs[i].1) }
+        for i in 0u64..groups[k].out.mf_outs.len() { next.push(groups[k].out.mf_outs[i].1.clone()) }
+        for i in 0u64..groups[k].out.dyn_supports.len() {
+            let m = groups[k].out.dyn_supports[i]
+            bodies[m.body_g.to_u64()].mark_support(m.sup_g.to_u64(), m.y)
+        }
+        for i in 0u64..groups[k].out.shared_supports.len() { marks.push(groups[k].out.shared_supports[i]) }
+    }
+    sort_supports(mut marks)
+    for i in 0u64..marks.len() {
+        let b = marks[i].body_g.to_u64()
+        let up = bodies[b].up
+        bodies[b].mark_support(marks[i].sup_g.to_u64(), marks[i].n.dot(up))
+    }
+
+    let more = merge_seen(mut unseen)
+    finds.seen = add_seen(finds.seen.view_of(), more.view_of())
+    sort_manifolds(mut next)
+    cache = move next
+    finds.patches = move patches
+    .Ok(true)
+}
+
+@inline(never)
+priv fn finish_substeps_sensors(
+    mut w: Physics,
+    rules: TickRules,
+    terrain: Terrain,
+    is_partial: bool,
+    excluded: [BodyPair],
+    mut bodies: Vec<Rigid>,
+    move cache: Vec<std.Cow<CachedManifold>>,
+    mut finds: TickFinds,
+) -> Result<bool, str> {
     // What sensors and led bodies touch only after the last substep
     let near = Vec.new<BodyPair>()
     if !find_pairs(mut w, rules, terrain, is_partial, bodies.view_of(), excluded, false, PHYS_MARGIN, mut near)? {
@@ -418,4 +435,46 @@ fn solve_substeps<W: pe_plugin.WaterField>(
     finds.seen = add_seen(finds.seen.view_of(), more.view_of())
     finds.next_manifolds = move cache
     .Ok(true)
+}
+
+/// Moves the bodies through a tick, substep by substep. False if the tick has to start over with more
+/// bodies. Until then only copies have changed, so it may stop in any substep.
+fn solve_substeps<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    rules: TickRules,
+    terrain: Terrain,
+    field: W,
+    is_partial: bool,
+    any_ccd: bool,
+    links: [LinkItem],
+    excluded: [BodyPair],
+    mut bodies: Vec<Rigid>,
+    mut impulses_push: Vec<pe_math.DVec3>,
+    mut impulses_twist: Vec<pe_math.DVec3>,
+    mut peak_push: Vec<f64>,
+    mut peak_twist: Vec<f64>,
+    mut finds: TickFinds,
+) -> Result<bool, str> {
+    let nb_all = bodies.len()
+    let sp = SubstepParams {
+        rules, is_partial, any_ccd
+        threads: std.sync.SimPool.configured_threads()
+        hertz: w.config.contact_hertz.to_f64()
+        damping_ratio: w.config.contact_damping_ratio.to_f64()
+        contact_speed: w.config.contact_speed.to_f64()
+    }
+    let cache = init_substep_cache(w, is_partial)
+    let decks = if rules.water_tick is .Some(_) { find_decks(w, field, is_partial) } else { Vec.new<Deck>() }
+
+    for s in 0u64..rules.substeps {
+        kick_substep(w.entries.view_of(), rules, terrain, field, decks.view_of(), s, mut bodies.slice_mut(0u64, nb_all))?
+        if !run_substep_after_kick(
+            mut w, sp, terrain, links, excluded, s, mut bodies,
+            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut cache, mut finds,
+        )? {
+            return .Ok(false)
+        }
+    }
+
+    finish_substeps_sensors(mut w, rules, terrain, is_partial, excluded, mut bodies, move cache, mut finds)
 }

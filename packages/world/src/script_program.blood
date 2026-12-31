@@ -256,8 +256,15 @@ struct ScriptPlaces {
     bodies: Vec<u32> = []
 }
 
+priv fn intern_script_term(mut view: ScriptView, mut terms: pe_codec.SortedMap<u32>, name: str) -> u32 {
+    if terms.get_cloned(name) is .Some(w) { return w }
+    let w = view.lasting_word(name)
+    let _ = terms.insert(name.clone(), w)
+    w
+}
+
 /// The actor whose pose is at `place`, as the script sees it in its row `i`
-priv fn Arcade.see_actor<S>(a: Arcade, mut run: ScriptRun<S>, place: u64, i: u64, mut seen: ScriptSeen) {
+priv fn Arcade.see_actor_core(a: Arcade, mut view: ScriptView, mut terms: pe_codec.SortedMap<u32>, place: u64, i: u64, mut seen: ScriptSeen) {
     if i >= seen.poses.len() { return }
     let p = a.poses.shown_at(place)
     let parts = 0u32
@@ -270,7 +277,7 @@ priv fn Arcade.see_actor<S>(a: Arcade, mut run: ScriptRun<S>, place: u64, i: u64
     }
     seen.poses[i] = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
     let clip_word: u32 = match p.look.clip {
-        .Some(cname) if !cname.is_empty() => run.term(cname)
+        .Some(cname) if !cname.is_empty() => intern_script_term(mut view, mut terms, cname)
         _ => pe.NONE
     }
     seen.looks[i] = pe.Look {
@@ -285,14 +292,21 @@ priv fn Arcade.see_actor<S>(a: Arcade, mut run: ScriptRun<S>, place: u64, i: u64
 fn Arcade.read_script_frame<S>(
     a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u32, mut seen: ScriptSeen, adjacent: bool, mut places: ScriptPlaces,
 ) {
+    a.read_script_frame_core(run.plan, mut run.view, mut run.terms, tick, seat, mut seen, adjacent, mut places)
+}
+
+@inline(never)
+priv fn Arcade.read_script_frame_core(
+    a: Arcade, plan: ScriptPlan, mut view: ScriptView, mut terms: pe_codec.SortedMap<u32>, tick: u32, seat: u32, mut seen: ScriptSeen, adjacent: bool, mut places: ScriptPlaces,
+) {
     let reuse = adjacent && seen.tick > 0u32 && tick > seen.tick && tick - seen.tick == 1u32
-        && seen.poses.len() == run.plan.actors.len() && a.poses.kept_order()
+        && seen.poses.len() == plan.actors.len() && a.poses.kept_order()
         && places.poses.len() == a.poses.len()
     seen.tick = tick
     seen.seat = seat
-    let n = run.plan.actors.len()
+    let n = plan.actors.len()
     if seen.poses.len() != n {
-        seen = ScriptSeen.of(run.plan)
+        seen = ScriptSeen.of(plan)
         seen.tick = tick
         seen.seat = seat
     }
@@ -303,8 +317,8 @@ fn Arcade.read_script_frame<S>(
         for place in 0u64..a.poses.len() {
             let idx = if a.poses.key_at(place) is .Some(id) {
                 let row = a.poses.name_position(place)
-                if row < n && run.plan.actors[row].id == id { row.to_u32() }
-                else { run.plan.names.get_cloned(id) ?? pe.NONE }
+                if row < n && plan.actors[row].id == id { row.to_u32() }
+                else { plan.names.get_cloned(id) ?? pe.NONE }
             } else { pe.NONE }
             places.poses.push(idx)
         }
@@ -319,10 +333,10 @@ fn Arcade.read_script_frame<S>(
             let i = places.poses[place].to_u64()
             if i < n { seen.looks[i].seconds = a.poses.seconds_at(place) }
         }
-        for place in a.poses.changed() { a.see_actor(mut run, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
-        for place in a.poses.touched() { a.see_actor(mut run, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
+        for place in a.poses.changed() { a.see_actor_core(mut view, mut terms, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
+        for place in a.poses.touched() { a.see_actor_core(mut view, mut terms, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
     } else {
-        for place in 0u64..a.poses.len() { a.see_actor(mut run, place, places.poses[place].to_u64(), mut seen) }
+        for place in 0u64..a.poses.len() { a.see_actor_core(mut view, mut terms, place, places.poses[place].to_u64(), mut seen) }
     }
     // A static collider need not have a Driver or a presentation pose.
     // Plugins can reorder physics entries independently. Check the
@@ -331,9 +345,9 @@ fn Arcade.read_script_frame<S>(
     for entry in 0u64..a.physics.entries.len() {
         let be = a.physics.entries[entry].view()
         let hint = if entry < places.bodies.len() { places.bodies[entry].to_u64() } else { n }
-        let i = if hint < n && run.plan.actors[hint].id == be.id { hint }
+        let i = if hint < n && plan.actors[hint].id == be.id { hint }
             else {
-                let idx = run.plan.names.get_cloned(be.id) ?? pe.NONE
+                let idx = plan.names.get_cloned(be.id) ?? pe.NONE
                 if entry >= places.bodies.len() { places.bodies.push(idx) }
                 else { places.bodies[entry] = idx }
                 idx.to_u64()
@@ -341,7 +355,7 @@ fn Arcade.read_script_frame<S>(
         if i >= n { continue }
         seen.parts[i] |= pe.ACTOR_BODY
         let bp = be.pose
-        let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
+        let sup = match bp.support { .Some(sid) => plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
         seen.bodies[i] = pe.Body {
             velocity: bp.velocity, angular_velocity: bp.angular_velocity
             mass: be.body.view().mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
@@ -356,14 +370,14 @@ fn Arcade.read_script_frame<S>(
     for ci in 0u64..a.physics.callback_count() {
         let ce = a.physics.events[ci]
         let phase = match ce.phase { .Begin => pe.PHASE_BEGIN, .Stay => pe.PHASE_STAY, .End => pe.PHASE_END }
-        let idx_a = run.plan.names.get_cloned(ce.a) ?? pe.NONE
-        let idx_b = run.plan.names.get_cloned(ce.b) ?? pe.NONE
-        let other_a = if idx_a == pe.NONE && !ce.a.is_empty() { run.term(ce.a) } else { pe.NONE }
-        let other_b = if idx_b == pe.NONE && !ce.b.is_empty() { run.term(ce.b) } else { pe.NONE }
-        let surf_a = match ce.surface_a { .Some(s) if !s.is_empty() => run.term(s), _ => pe.NONE }
-        let surf_b = match ce.surface_b { .Some(s) if !s.is_empty() => run.term(s), _ => pe.NONE }
-        let la = if idx_a != pe.NONE { run.plan.actors[idx_a.to_u64()].layer } else { a.physics.config.terrain_layer }
-        let lb = if idx_b != pe.NONE { run.plan.actors[idx_b.to_u64()].layer } else { a.physics.config.terrain_layer }
+        let idx_a = plan.names.get_cloned(ce.a) ?? pe.NONE
+        let idx_b = plan.names.get_cloned(ce.b) ?? pe.NONE
+        let other_a = if idx_a == pe.NONE && !ce.a.is_empty() { intern_script_term(mut view, mut terms, ce.a) } else { pe.NONE }
+        let other_b = if idx_b == pe.NONE && !ce.b.is_empty() { intern_script_term(mut view, mut terms, ce.b) } else { pe.NONE }
+        let surf_a = match ce.surface_a { .Some(s) if !s.is_empty() => intern_script_term(mut view, mut terms, s), _ => pe.NONE }
+        let surf_b = match ce.surface_b { .Some(s) if !s.is_empty() => intern_script_term(mut view, mut terms, s), _ => pe.NONE }
+        let la = if idx_a != pe.NONE { plan.actors[idx_a.to_u64()].layer } else { a.physics.config.terrain_layer }
+        let lb = if idx_b != pe.NONE { plan.actors[idx_b.to_u64()].layer } else { a.physics.config.terrain_layer }
         seen.contacts.push(SeenContact {
             a: idx_a, b: idx_b, other_a, other_b
             phase, sensor: ce.sensor, point: ce.point, normal: ce.normal
@@ -455,7 +469,7 @@ fn Arcade.read_script_frame<S>(
         if json_parse(observation) is .Ok(nv) {
             if nv.get_view("agents") is .Some(.Object { keys: ak, values: av }) {
                 for ai in 0u64..ak.len() {
-                    if run.plan.names.get_cloned(ak[ai]) is .Some(actor_idx) {
+                    if plan.names.get_cloned(ak[ai]) is .Some(actor_idx) {
                         seen.people.push(SeenRow { actor: actor_idx, data: std.json.encode<std.json.Value>(av[ai]) })
                         if av[ai].get_view("deciding") is .Some(.Bool { value: true }) || av[ai].get_view("decide") is .Some(.Bool { value: true }) {
                             seen.deciding.push(actor_idx)
@@ -467,7 +481,7 @@ fn Arcade.read_script_frame<S>(
             if nv.get_view(key) is .Some(.List { items }) {
                 for di in 0u64..items.len() {
                     if items[di].as_str() is .Some(aid) {
-                        if run.plan.names.get_cloned(aid) is .Some(actor_idx) {
+                        if plan.names.get_cloned(aid) is .Some(actor_idx) {
                             if !seen.deciding.contains(actor_idx) { seen.deciding.push(actor_idx) }
                         }
                     }

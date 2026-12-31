@@ -1241,6 +1241,62 @@ pub fn Run.step<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>
     .Ok(())
 }
 
+@inline(never)
+priv fn append_stepped_events_receipts(
+    mut events: Vec<SimEvent>,
+    mut receipts: Vec<Receipt>,
+    move st_events: Vec<SimEvent>,
+    move st_receipts: Vec<Receipt>,
+) {
+    for ev in move st_events { events.push(move ev) }
+    for rc in move st_receipts { receipts.push(move rc) }
+}
+
+@inline(never)
+priv fn empty_sim_state_placeholder() -> SimState {
+    SimState.new(Arcade.bare(Physics.default(), Terrain.default(), 0.0f32, SdkStore.new("")), 0u32, 0u32, 0u32)
+}
+
+/// Decouples snapshot cache compaction from `M: GameplayModule` so `M x P` does not duplicate it.
+@inline(never)
+priv fn compact_and_insert_cache<P>(
+    mut cache: Vec<SeekPoint<P>>,
+    mut evicted: RetireBin<Vec<SimState>>,
+    cur: u32,
+    move point: SeekPoint<P>,
+) {
+    let every = snap_interval(cur)
+    let near = if cur > SNAP_NEAR * SNAP_INTERVAL { cur - SNAP_NEAR * SNAP_INTERVAL } else { 0u32 }
+    let first_tick = if cache.len() > 0u64 { cache[0u64].state.tick } else { 0u32 }
+    let kept = 0u64
+    for i in 0u64..cache.len() {
+        let at = cache[i].state.tick
+        let keep = at > cur || (i == 0u64 && at == first_tick) || (at % every == 0u32) || at > near
+        if keep {
+            if kept != i { cache.swap(kept, i) }
+            kept += 1u64
+        }
+    }
+    if kept < cache.len() {
+        if evicted.open && evicted.len() < evicted.limit {
+            let drop_batch = Vec.with_capacity<SimState>(cache.len() - kept)
+            for i in kept..cache.len() {
+                drop_batch.push(std.mem.replace(mut cache[i].state, empty_sim_state_placeholder()))
+            }
+            cache.truncate(kept)
+            let _ = evicted.submit(move drop_batch)
+        } else {
+            cache.truncate(kept)
+        }
+    }
+    cache.push(move point)
+    let pos = cache.len() - 1u64
+    while pos > 0u64 && cache[pos - 1u64].state.tick > cur {
+        cache.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
 /// Publishes one completed step's events, receipts, progress, horizon, and periodic checkpoint
 /// snapshot (`Run.step` and `Run.take_ahead` share this path verbatim).
 fn Run.commit_stepped<M: GameplayModule, P: PluginSet + std.Storable>(
@@ -1251,8 +1307,7 @@ fn Run.commit_stepped<M: GameplayModule, P: PluginSet + std.Storable>(
 ) {
     r.state.play.metrics.stamp(5u64)
     let live = next_tick > r.horizon
-    for ev in move st.events { r.events.push(move ev) }
-    for rc in move st.receipts { r.receipts.push(move rc) }
+    append_stepped_events_receipts(mut r.events, mut r.receipts, move st.events, move st.receipts)
     if live {
         r.keep_progress(next_tick, cmds, std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
         r.horizon = r.state.tick
@@ -1266,50 +1321,17 @@ fn Run.commit_stepped<M: GameplayModule, P: PluginSet + std.Storable>(
     // any state a save opened on, so seeks can still replay from that state or the opening.
     if r.state.tick % SNAP_INTERVAL == 0u32 && keep_seeks {
         let cur = r.state.tick
-        let has_cur = false
-        for i in 0u64..r.cache.len() {
-            if r.cache[i].state.tick == cur { has_cur = true; break }
+        let has_cur = for i in 0u64..r.cache.len() {
+            if r.cache[i].state.tick == cur { break true }
+        } else {
+            false
         }
         if !has_cur {
-            let every = snap_interval(cur)
-            let near = if cur > SNAP_NEAR * SNAP_INTERVAL { cur - SNAP_NEAR * SNAP_INTERVAL } else { 0u32 }
-            let first_tick = if r.cache.len() > 0u64 { r.cache[0u64].state.tick } else { 0u32 }
-            // Compact kept snapshots in place without cloning their `SimState`s; move evicted
-            // snapshots out through the bounded off-frame `RetireBin` (`parallel.rs`, `b1a54a25b`).
-            let kept = 0u64
-            for i in 0u64..r.cache.len() {
-                let at = r.cache[i].state.tick
-                let keep = at > cur || (i == 0u64 && at == first_tick) || (at % every == 0u32) || at > near
-                if keep {
-                    if kept != i { r.cache.swap(kept, i) }
-                    kept += 1u64
-                }
-            }
-            if kept < r.cache.len() {
-                if r.evicted.open && r.evicted.len() < r.evicted.limit {
-                    let drop_batch = Vec.with_capacity<SimState>(r.cache.len() - kept)
-                    for i in kept..r.cache.len() {
-                        let empty = SimState.new(
-                            Arcade.bare(Physics.default(), Terrain.default(), 0.0f32, SdkStore.new("")),
-                            0u32, 0u32, 0u32,
-                        )
-                        drop_batch.push(std.mem.replace(mut r.cache[i].state, move empty))
-                    }
-                    r.cache.truncate(kept)
-                    let _ = r.evicted.submit(move drop_batch)
-                } else {
-                    r.cache.truncate(kept)
-                }
-            }
-            r.cache.push(r.cache_point())
-            let pos = r.cache.len() - 1u64
-            while pos > 0u64 && r.cache[pos - 1u64].state.tick > cur {
-                r.cache.swap(pos - 1u64, pos)
-                pos -= 1u64
-            }
+            let pt = r.cache_point()
+            compact_and_insert_cache(mut r.cache, mut r.evicted, cur, move pt)
         }
     }
-    r.profile.finish(next_tick,mut r.state.play.metrics)
+    r.profile.finish(next_tick, mut r.state.play.metrics)
 }
 
 /// Enables or disables bounded deferred release of evicted replay snapshots (`parallel.rs::retire`, `b1a54a25b`).

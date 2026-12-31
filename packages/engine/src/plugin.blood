@@ -940,30 +940,24 @@ pub fn plugin_error_to_fault(e: pe_plugin.PluginError) -> EngineFault {
     }
 }
 
-/// Registers a compiled `pe_plugin.AuthorPlugin`, validating:
-/// 1. Plugin ID uniqueness
-/// 2. Zero collisions against built-in engine commands and MCP underscore tool names
-/// 3. Valid JSON schemas and non-empty grants on every mutating/live command
-pub fn EnginePluginHost.register_plugin<P: pe_plugin.AuthorPlugin>(
-    mut host: EnginePluginHost,
-    plugin: P,
-) -> Result<u64, EngineFault> {
-    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+@inline(never)
+priv fn EnginePluginHost.check_plugin_unique(host: EnginePluginHost, pid: str) -> Result<(), EngineFault> {
     for i in 0u64..host.plugins.len() {
         if host.plugins[i] == pid {
             return .Err(EngineFault.new("duplicate_plugin", "plugin '${pid}' already registered"))
         }
     }
+    .Ok(())
+}
 
-    // Collect plugin commands into a staging registry to verify built-in collisions first
-    let staged_cmds = pe_plugin.CommandRegistry.new()
-    pe_plugin.AuthorPlugin.register_commands(plugin, mut staged_cmds) catch {
-        err => return .Err(plugin_error_to_fault(err))
-    }
-
+@inline(never)
+priv fn EnginePluginHost.commit_staged_plugin_commands(
+    mut host: EnginePluginHost,
+    pid: str,
+    mut staged_cmds: pe_plugin.CommandRegistry,
+) -> Result<(u64, Vec<str>), EngineFault> {
     // Check against built-in command names and MCP tool names before committing to host
     let builtins = all_core_commands()
-    let added: u64 = 0u64
     for i in 0u64..builtins.len() {
         let bc = builtins[i]
         if staged_cmds.contains(bc.name) {
@@ -988,35 +982,94 @@ pub fn EnginePluginHost.register_plugin<P: pe_plugin.AuthorPlugin>(
         host.commands.register(move def) catch { e => return .Err(plugin_error_to_fault(e)) }
         let _ = host.owners.insert(name.clone(), pid.clone())
     }
+    .Ok((before_count, move reg_names))
+}
+
+@inline(never)
+priv fn EnginePluginHost.prepare_plugin_base_schema(
+    host: EnginePluginHost,
+    pid: str,
+    cname: str,
+) -> Option<(str, Option<std.json.Value>)> {
+    let .Some(pdef) = host.commands.get_view(cname) else { return .None }
+    let base_json = if missing_plugin_for_operation(cname) == .Some(pid.clone()) && published_command(cname) is .Some(spec) {
+        // The authoring backend also uses the editing dispatch path for
+        // acquisition. Only actual edits support dry runs and staging.
+        let edit = spec.effect == "edit"
+        build_input_schema_from_sig(pdef.signature, pdef.grant is .Some(_), edit, edit)
+    } else {
+        build_plugin_input_schema_json(pdef)
+    }
+    match parse_json_obj(base_json) {
+        .Ok(base_val) => .Some((move base_json, .Some(move base_val)))
+        .Err(_) => .Some((move base_json, .None))
+    }
+}
+
+@inline(never)
+priv fn EnginePluginHost.store_plugin_input_schema(
+    mut host: EnginePluginHost,
+    pid: str,
+    cname: str,
+    move out_val: Option<std.json.Value>,
+    move fallback_json: str,
+) {
+    let enriched_json = match move out_val {
+        .Some(v) => std.json.encode<std.json.Value>(v)
+        .None => move fallback_json
+    }
+    let schema = if missing_plugin_for_operation(cname) == .Some(pid.clone()) {
+        apply_schema_detail(enriched_json, published_input(cname))
+    } else {
+        move enriched_json
+    }
+    let _ = host.input_schemas.insert(cname.clone(), move schema)
+}
+
+@inline(never)
+priv fn EnginePluginHost.finish_register_plugin(
+    mut host: EnginePluginHost,
+    move pid: str,
+    before_count: u64,
+) -> u64 {
+    let added = host.commands.len() - before_count
+    host.plugins.push(move pid)
+    added
+}
+
+/// Registers a compiled `pe_plugin.AuthorPlugin`, validating:
+/// 1. Plugin ID uniqueness
+/// 2. Zero collisions against built-in engine commands and MCP underscore tool names
+/// 3. Valid JSON schemas and non-empty grants on every mutating/live command
+pub fn EnginePluginHost.register_plugin<P: pe_plugin.AuthorPlugin>(
+    mut host: EnginePluginHost,
+    plugin: P,
+) -> Result<u64, EngineFault> {
+    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+    host.check_plugin_unique(pid)?
+
+    // Collect plugin commands into a staging registry to verify built-in collisions first
+    let staged_cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut staged_cmds) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    let (before_count, reg_names) = host.commit_staged_plugin_commands(pid, mut staged_cmds)?
+
     pe_plugin.AuthorPlugin.register_schemas(plugin, mut host.schemas) catch {
         err => return .Err(plugin_error_to_fault(err))
     }
     // Materialize enriched JSON Schema `inputSchema` per registered plugin command (`origin/main` parity)
     for i in 0u64..reg_names.len() {
         let cname = reg_names[i]
-        if host.commands.get_view(cname) is .Some(pdef) {
-            let base_json = if missing_plugin_for_operation(cname) == .Some(pid.clone()) && published_command(cname) is .Some(spec) {
-                // The authoring backend also uses the editing dispatch path for
-                // acquisition. Only actual edits support dry runs and staging.
-                let edit = spec.effect == "edit"
-                build_input_schema_from_sig(pdef.signature, pdef.grant is .Some(_), edit, edit)
-            } else { build_plugin_input_schema_json(pdef) }
-            let enriched_json = match parse_json_obj(base_json) {
-                .Ok(base_val) => {
-                    let out_val = pe_plugin.AuthorPlugin.enrich_input_schema(plugin, cname, base_val)
-                    std.json.encode<std.json.Value>(out_val)
-                }
-                .Err(_) => base_json
+        if host.prepare_plugin_base_schema(pid, cname) is .Some((base_json, base_val_opt)) {
+            let enriched_val: Option<std.json.Value> = match move base_val_opt {
+                .Some(base_val) => .Some(pe_plugin.AuthorPlugin.enrich_input_schema(plugin, cname, base_val))
+                .None => .None
             }
-            let schema = if missing_plugin_for_operation(cname) == .Some(pid.clone()) {
-                apply_schema_detail(enriched_json, published_input(cname))
-            } else { move enriched_json }
-            let _ = host.input_schemas.insert(cname.clone(), move schema)
+            host.store_plugin_input_schema(pid, cname, move enriched_val, move base_json)
         }
     }
-    added = host.commands.len() - before_count
-    host.plugins.push(pid)
-    .Ok(added)
+    .Ok(host.finish_register_plugin(move pid, before_count))
 }
 
 /// Indexes a plugin command name under `plugin_id` so MCP `tools/list` & dynamic dispatch discover it.

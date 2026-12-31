@@ -423,21 +423,33 @@ pub fn Project.plugin_enabled(project: view Project, name: str) -> bool {
     !is_switched_off(raw)
 }
 
+@inline(never)
+priv fn PluginRoll.register_entry(
+    mut r: PluginRoll, id: str, move deps: Vec<str>, move opt_deps: Vec<str>, mut issues: Vec<Issue>,
+) {
+    let entered = try r.registry.register(id, move deps, move opt_deps)
+    if entered is .Err(e) { issues.push(Issue { path: "plugins.${id}", message: "cannot be linked: ${e}" }) }
+}
+
+@inline(never)
+priv fn PluginRoll.finish_entry(
+    mut r: PluginRoll, move id: str, active: bool, found: Vec<Issue>, mut issues: Vec<Issue>,
+) {
+    for i in 0u64..found.len() { issues.push(Issue { path: found[i].path.clone(), message: found[i].message.clone() }) }
+    r.ids.push(move id)
+    r.active.push(active)
+}
+
 /// Enters the plugin of the next field. The caller names the types, since the arguments do not hold
 /// the state's.
 pub fn PluginRoll.enter<S, O, W: WorldPlugin<S, O>>(
     mut r: PluginRoll, plugin: W, project: Project, mut issues: Vec<Issue>,
 ) {
     let id = WorldPlugin.id(plugin)
-    let entered = try r.registry.register(id, WorldPlugin.dependencies(plugin), WorldPlugin.optional_dependencies(plugin))
-    if entered is .Err(e) { issues.push(Issue { path: "plugins.${id}", message: "cannot be linked: ${e}" }) }
+    r.register_entry(id, move WorldPlugin.dependencies(plugin), move WorldPlugin.optional_dependencies(plugin), mut issues)
     let active = WorldPlugin.is_active(plugin, project)
-    if active {
-        let found = WorldPlugin.validate_project(plugin, project)
-        for i in 0u64..found.len() { issues.push(Issue { path: found[i].path.clone(), message: found[i].message.clone() }) }
-    }
-    r.ids.push(move id)
-    r.active.push(active)
+    let found = if active { WorldPlugin.validate_project(plugin, project) } else { Vec.new<Issue>() }
+    r.finish_entry(move id, active, found, mut issues)
 }
 
 /// The numbers of the fields whose plugins run, in the order in which they run. Everything that
@@ -491,16 +503,46 @@ fn all_reasons(issues: Vec<Issue>) -> str {
     std.text.join(lines, "; ")
 }
 
+@inline(never)
+priv fn plugin_config_for(project: Project, id: str) -> str {
+    match project.game.plugin_configs.get_view(id) { .Some(text) => text.to_owned(), .None => "null" }
+}
+
+@inline(never)
+priv fn record_plugin_start_error(mut issues: Vec<Issue>, id: str, err: pe_plugin.PluginError) {
+    issues.push(Issue { path: "game.pluginConfigs.${id}", message: "the plugin did not start: ${err}" })
+}
+
+@inline(never)
+priv fn format_plugin_run_err(id: str, phase: pe_plugin.SimPhase, tick: u32, err: pe_plugin.PluginError) -> str {
+    "plugin ${id}.${phase.name()} at tick ${tick}: ${err}"
+}
+
+@inline(never)
+priv fn format_plugin_refresh_err(id: str, err: pe_plugin.PluginError) -> str {
+    "plugin ${id}.refresh: ${err}"
+}
+
+@inline(never)
+priv fn format_plugin_shift_err(name: str, err: pe_plugin.PluginError) -> str {
+    "shift ${name}: ${err}"
+}
+
+@inline(never)
+priv fn format_plugin_restore_err(name: str, err: pe_plugin.PluginError) -> str {
+    "restore ${name}: ${err}"
+}
+
 /// The start state of one plugin. What fails becomes an issue at its settings.
 pub fn start_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, project: Project, seed: u32, terrain: Terrain, mut issues: Vec<Issue>,
 ) -> Option<S> {
     let id = WorldPlugin.id(plugin)
-    let config = match project.game.plugin_configs.get_view(id) { .Some(text) => text.to_owned(), .None => "null" }
+    let config = plugin_config_for(project, id)
     match try WorldPlugin.start(plugin, project, config, seed, terrain) {
         .Ok(state) => .Some(move state)
         .Err(e) => {
-            issues.push(Issue { path: "game.pluginConfigs.${id}", message: "the plugin did not start: ${e}" })
+            record_plugin_start_error(mut issues, id, e)
             .None
         }
     }
@@ -526,7 +568,7 @@ pub fn run_plugin<S, O, W: WorldPlugin<S, O>>(
     }
     match done {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.${phase.name()} at tick ${at.tick}: ${e}")
+        .Err(e) => .Err(format_plugin_run_err(WorldPlugin.id(plugin), phase, at.tick, e))
     }
 }
 
@@ -536,7 +578,7 @@ pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<(), str> {
     match try WorldPlugin.refresh(plugin, mut state, terrain, physics, poses) {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.refresh: ${e}")
+        .Err(e) => .Err(format_plugin_refresh_err(WorldPlugin.id(plugin), e))
     }
 }
 
@@ -546,7 +588,7 @@ pub fn refresh_linked<S, O, W: WorldPlugin<S, O>>(
     refresh_plugin(plugin, mut state, terrain, physics, poses)?
     match try WorldPlugin.refresh_services(plugin, mut state, terrain, physics, others) {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.refresh: ${e}")
+        .Err(e) => .Err(format_plugin_refresh_err(WorldPlugin.id(plugin), e))
     }
 }
 
@@ -596,7 +638,7 @@ pub fn shift_shared<S: std.Clone + std.Storable + std.Portable + std.Shareable, 
     let own = slot.edit()
     match try WorldPlugin.shift_frame(plugin, mut own[0u64], delta) {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err("shift ${name}: ${e}")
+        .Err(e) => .Err(format_plugin_shift_err(name, e))
     }
 }
 
@@ -608,21 +650,25 @@ pub fn restore_shared<S: pe_plugin.PluginState + std.Clone + std.Storable + std.
     let own = slot.edit()
     match try pe_plugin.PluginState.restore(mut own[0u64], bytes) {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err("restore ${name}: ${e}")
+        .Err(e) => .Err(format_plugin_restore_err(name, e))
     }
 }
 
-/// Why a call failed. One that asks with a command, or the other way round, is told so (`main`). It is
-/// looked up only now, since a script may ask thousands of times in a tick.
-priv fn why_no_answer<S, O, W: WorldPlugin<S, O>>(plugin: W, method: str, command: bool, why: str) -> str {
-    let id = WorldPlugin.id(plugin)
-    let known = WorldPlugin.methods(plugin)
+@inline(never)
+priv fn format_why_no_answer(id: str, known: [PluginMethod], method: str, command: bool, why: pe_plugin.PluginError) -> str {
     for i in 0u64..known.len() {
         if known[i].name != method || known[i].command == command { continue }
         if command { return "${id}.${method} is a query, not a command" }
         return "${id}.${method} is a command. Queue a command instead of querying it"
     }
     "${id}.${method}: ${why}"
+}
+
+/// Why a call failed. One that asks with a command, or the other way round, is told so (`main`). It is
+/// looked up only now, since a script may ask thousands of times in a tick.
+priv fn why_no_answer<S, O, W: WorldPlugin<S, O>>(plugin: W, method: str, command: bool, why: pe_plugin.PluginError) -> str {
+    let known = WorldPlugin.methods(plugin)
+    format_why_no_answer(WorldPlugin.id(plugin), known.view_of(), method, command, why)
 }
 
 /// The answer of one plugin to a question of a script, with its name in front of what went wrong
@@ -632,7 +678,7 @@ pub fn ask_plugin<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<str, str> {
     match try WorldPlugin.query(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(answer) => .Ok(answer)
-        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, "${e}"))
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, e))
     }
 }
 
@@ -643,7 +689,7 @@ pub fn ask_plugin_rows<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<PluginRows, str> {
     match try WorldPlugin.query_rows(plugin, state, method, args_json, at, terrain, others, physics, poses) {
         .Ok(rows) => .Ok(move rows)
-        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, "${e}"))
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, false, e))
     }
 }
 
@@ -671,7 +717,7 @@ pub fn tell_plugin<S, O, W: WorldPlugin<S, O>>(
 ) -> Result<str, str> {
     match try WorldPlugin.command(plugin, mut state, method, args_json, at, terrain, others, mut physics, mut poses) {
         .Ok(answer) => .Ok(answer)
-        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, true, "${e}"))
+        .Err(e) => .Err(why_no_answer<S, O, W>(plugin, method, true, e))
     }
 }
 

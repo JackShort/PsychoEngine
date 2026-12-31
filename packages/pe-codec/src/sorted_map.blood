@@ -12,15 +12,41 @@ pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
 }
 
 /// Sorts `xs` in-place in deterministic lexicographical UTF-8 byte order.
+@deterministic
+@inline(never)
 pub fn sort_strings(mut xs: Vec<str>) {
-    let n: u64 = xs.len()
+    sort_by_indexed(mut xs, |a: str, b: str| -> Ordering { cmp_str_bytes(a, b) })
+}
+
+/// Sorts `xs` ascending via non-generic radix sort (zero generic `std.sort_by` IR).
+@deterministic
+@inline(never)
+pub fn sort_u32_asc(mut xs: Vec<u32>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    std.slice.sort_u32(mut xs.slice_mut(0u64, n))
+}
+
+/// Sorts `xs` ascending via non-generic radix sort (zero generic `std.sort_by` IR).
+@deterministic
+@inline(never)
+pub fn sort_u64_asc(mut xs: Vec<u64>) {
+    if xs.len() <= 1u64 { return }
+    xs.sort_u64()
+}
+
+/// Single out-of-line entry point for stable `Vec<u64>.sort_by` so callers across all shards
+/// share one concrete instantiation instead of duplicating `available_externally` sort bodies.
+@deterministic
+@inline(never)
+pub fn sort_u64_by(mut xs: Vec<u64>, cmp: |u64, u64| -> Ordering) {
+    let n = xs.len()
     if n <= 1u64 { return }
     if n <= 16u64 {
-        // Deterministic insertion sort (stable, zero extra allocation, fast for small registries/JSON objects)
         let i: u64 = 1u64
         while i < n {
             let j: u64 = i
-            while j > 0u64 && cmp_str_bytes(xs[j - 1u64], xs[j]) is .Greater {
+            while j > 0u64 && cmp(xs[j - 1u64], xs[j]) is .Greater {
                 xs.swap(j - 1u64, j)
                 j -= 1u64
             }
@@ -28,7 +54,98 @@ pub fn sort_strings(mut xs: Vec<str>) {
         }
         return
     }
-    xs.sort_by(|a: str, b: str| -> Ordering { cmp_str_bytes(a, b) })
+    xs.sort_by(cmp)
+}
+
+/// Stable deterministic sort of `Vec<u32>` sharing `sort_u64_by` (zero `std.Vec.sort_by<u32>` IR).
+@deterministic
+@inline(never)
+pub fn sort_u32_by(mut xs: Vec<u32>, cmp: |u32, u32| -> Ordering) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    if n <= 16u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let j: u64 = i
+            while j > 0u64 && cmp(xs[j - 1u64], xs[j]) is .Greater {
+                xs.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    let tmp = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { tmp.push(xs[i].to_u64()) }
+    sort_u64_by(mut tmp, |a: u64, b: u64| -> Ordering { cmp(a.to_u32(), b.to_u32()) })
+    for i in 0u64..n { xs[i] = tmp[i].to_u32() }
+}
+
+@deterministic
+@inline(never)
+priv fn make_index_vec(n: u64) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    order
+}
+
+/// Stable deterministic sort of `xs` sharing the single `Vec<u64>.sort_by` instantiation
+/// instead of monomorphizing ~105 KiB of `std.sort_by` machinery per element type `T`.
+/// Small vectors (`<= 16` elements) sort in-place via zero-allocation insertion sort.
+@deterministic
+pub fn sort_by_indexed<T>(mut xs: Vec<T>, cmp: |T, T| -> Ordering) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    if n <= 16u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let j: u64 = i
+            while j > 0u64 && cmp(xs[j - 1u64], xs[j]) is .Greater {
+                xs.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    let order = make_index_vec(n)
+    {
+        let items: [T] = xs.view_of()
+        sort_u64_by(mut order, |a: u64, b: u64| -> Ordering { cmp(items[a], items[b]) })
+    }
+    for i in 0u64..n {
+        if order[i] == i { continue }
+        let cur = i
+        while true {
+            let next = order[cur]
+            order[cur] = cur
+            if next == i || next >= n || order[next] == next { break }
+            xs.swap(cur, next)
+            cur = next
+        }
+    }
+}
+
+/// Deterministic lexicographical sort of `(u64, u64)` pairs using `sort_by_indexed`.
+@deterministic
+@inline(never)
+pub fn sort_u64_pairs(mut xs: Vec<(u64, u64)>) {
+    sort_by_indexed(mut xs, |a: (u64, u64), b: (u64, u64)| -> Ordering {
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+}
+
+/// Deterministic lexicographical sort of `(u32, u32)` pairs using `sort_by_indexed`.
+@deterministic
+@inline(never)
+pub fn sort_u32_pairs(mut xs: Vec<(u32, u32)>) {
+    sort_by_indexed(mut xs, |a: (u32, u32), b: (u32, u32)| -> Ordering {
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
 }
 
 /// Deterministic string-keyed map keeping keys in strict lexicographical UTF-8 byte order
@@ -43,13 +160,74 @@ pub struct SortedMap<V> {
     priv vals: std.Cow<Vec<V>>
 }
 
+@inline(never)
+priv fn sorted_keys_new() -> std.Cow<Vec<str>> {
+    std.Cow.new(Vec.new<str>())
+}
+
+@inline(never)
+priv fn sorted_keys_with_capacity(cap: u64) -> std.Cow<Vec<str>> {
+    std.Cow.new(Vec.with_capacity<str>(cap))
+}
+
+@inline(never)
+priv fn sorted_find(keys: [str], key: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match cmp_str_bytes(keys[mid], key) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+@inline(never)
+priv fn sorted_cow_find(keys: std.Cow<Vec<str>>, key: str) -> (bool, u64) {
+    sorted_find(keys.view().view_of(), key)
+}
+
+@inline(never)
+priv fn sorted_keys_insert(mut keys: std.Cow<Vec<str>>, move key: str) -> (bool, u64) {
+    let (found, idx) = sorted_find(keys.view().view_of(), key)
+    if found { return (true, idx) }
+    let own = keys.edit()
+    // `idx` is at most the length, so insert always has a valid slot.
+    own[0u64].insert(idx, move key) catch { NotFound => {} }
+    (false, idx)
+}
+
+@inline(never)
+priv fn sorted_keys_remove(mut keys: std.Cow<Vec<str>>, key: str) -> Option<u64> {
+    let (found, idx) = sorted_find(keys.view().view_of(), key)
+    if !found { return .None }
+    let own = keys.edit()
+    let _ = own[0u64].try_remove(idx)
+    .Some(idx)
+}
+
+@inline(never)
+priv fn sorted_keys_clear(mut keys: std.Cow<Vec<str>>) {
+    let own = keys.edit()
+    own[0u64].clear()
+}
+
+@inline(never)
+priv fn sorted_keys_take(move keys: std.Cow<Vec<str>>) -> Vec<str> {
+    let k = keys.edit()
+    std.mem.replace(mut k[0u64], Vec.new<str>())
+}
+
 pub fn SortedMap.new<V: std.Portable + std.Shareable>() -> SortedMap<V> {
-    SortedMap { keys: std.Cow.new(Vec.new<str>()), vals: std.Cow.new(Vec.new<V>()) }
+    SortedMap { keys: sorted_keys_new(), vals: std.Cow.new(Vec.new<V>()) }
 }
 
 pub fn SortedMap.with_capacity<V: std.Portable + std.Shareable>(cap: u64) -> SortedMap<V> {
     SortedMap {
-        keys: std.Cow.new(Vec.with_capacity<str>(cap))
+        keys: sorted_keys_with_capacity(cap)
         vals: std.Cow.new(Vec.with_capacity<V>(cap))
     }
 }
@@ -66,33 +244,19 @@ pub fn SortedMap.shares<V>(a: SortedMap<V>, b: SortedMap<V>) -> bool {
     a.keys.shares(b.keys) && a.vals.shares(b.vals)
 }
 
-priv fn sorted_find(keys: [str], key: str) -> (bool, u64) {
-    let lo: u64 = 0u64
-    let hi: u64 = keys.len()
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2u64
-        match cmp_str_bytes(keys[mid], key) {
-            .Less => { lo = mid + 1u64 }
-            .Greater => { hi = mid }
-            .Equal => { return (true, mid) }
-        }
-    }
-    (false, lo)
-}
-
 pub fn SortedMap.contains<V>(m: SortedMap<V>, key: str) -> bool {
-    let (found, _idx) = sorted_find(m.keys_view(), key)
+    let (found, _idx) = sorted_cow_find(m.keys, key)
     found
 }
 
 pub fn SortedMap.get_view<V>(m: SortedMap<V>, key: str) -> Option<view V> {
-    let (found, idx) = sorted_find(m.keys_view(), key)
+    let (found, idx) = sorted_cow_find(m.keys, key)
     if !found { return .None }
     m.vals.view().get_view(idx)
 }
 
 pub fn SortedMap.get_cloned<V: std.Clone>(m: SortedMap<V>, key: str) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_view(), key)
+    let (found, idx) = sorted_cow_find(m.keys, key)
     if !found { return .None }
     m.vals.view().get_cloned(idx)
 }
@@ -113,7 +277,7 @@ pub fn SortedMap.val<V>(m: SortedMap<V>, idx: u64) -> view V from { m } {
 
 /// Index of `key` if present.
 pub fn SortedMap.index_of<V>(m: SortedMap<V>, key: str) -> Option<u64> {
-    let (found, idx) = sorted_find(m.keys_view(), key)
+    let (found, idx) = sorted_cow_find(m.keys, key)
     if found { .Some(idx) } else { .None }
 }
 
@@ -137,32 +301,24 @@ pub fn SortedMap.with_val_mut_arg<V: std.Clone + std.Storable + std.Portable + s
 /// Inserts or replaces `key`, preserving strict lexicographical key order.
 /// Returns the previous value if `key` already existed.
 pub fn SortedMap.insert<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>, move key: str, move value: V) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_view(), key)
+    let (found, idx) = sorted_keys_insert(mut m.keys, move key)
     let vals = m.vals.edit()
     if found { return .Some(std.mem.replace(mut vals[0u64][idx], move value)) }
-    let keys = m.keys.edit()
-    // `idx` is at most the length, so both inserts have their place.
-    keys[0u64].insert(idx, move key) catch { NotFound => {} }
     vals[0u64].insert(idx, move value) catch { NotFound => {} }
     .None
 }
 
 /// Removes `key` if present, preserving strict lexicographical order of remaining entries.
 pub fn SortedMap.remove<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>, key: str) -> Option<V> {
-    let (found, idx) = sorted_find(m.keys_view(), key)
-    if !found { return .None }
-    let keys = m.keys.edit()
-    let _ = keys[0u64].try_remove(idx)
+    let .Some(idx) = sorted_keys_remove(mut m.keys, key) else { return .None }
     let vals = m.vals.edit()
-    let gone = vals[0u64].try_remove(idx)
-    move gone
+    vals[0u64].try_remove(idx)
 }
 
 pub fn SortedMap.clear<V: std.Clone + std.Storable + std.Portable + std.Shareable>(mut m: SortedMap<V>) {
     if m.is_empty() { return }
     if m.keys.is_unique() && m.vals.is_unique() {
-        let keys = m.keys.edit()
-        keys[0u64].clear()
+        sorted_keys_clear(mut m.keys)
         let vals = m.vals.edit()
         vals[0u64].clear()
     } else {
@@ -181,9 +337,8 @@ pub fn SortedMap.clone_map<V: std.Clone>(m: SortedMap<V>) -> SortedMap<V> {
 /// The keys and the values, both in the order of the keys. What another map still shares is copied.
 pub fn SortedMap.into_parts<V: std.Clone + std.Storable + std.Portable + std.Shareable>(move m: SortedMap<V>) -> (Vec<str>, Vec<V>) {
     let SortedMap { keys, vals } = move m
-    let k = keys.edit()
+    let names = sorted_keys_take(move keys)
     let v = vals.edit()
-    let names = std.mem.replace(mut k[0u64], Vec.new<str>())
     let values = std.mem.replace(mut v[0u64], Vec.new<V>())
     (move names, move values)
 }

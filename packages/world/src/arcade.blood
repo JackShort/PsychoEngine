@@ -2145,6 +2145,146 @@ pub fn Arcade.apply_intents(
     .Ok(())
 }
 
+@inline(never)
+priv fn arcade_process_plain_intent(
+    mut a: Arcade,
+    tick: u32,
+    intent: ScriptIntent,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    match intent {
+        .Spawn { .. } | .Destroy { .. } => {}
+        .ChangeTranslation { target, translation, .. } => {
+            // Where a body is stands in the physics already
+            let (has_body, _) = a.physics.find_body(target.id)
+            if !has_body { a.sdk_on = true }
+            arcade_apply_actor_translation(mut a, target.id, translation)
+        }
+        .WishActor { actor_id, change, .. } => {
+            if a.actor_index(actor_id) is .Some(ai) {
+                let _ = a.wish_actor(ai, change.clone_change())
+            }
+        }
+        .WriteComponent { target, key, value_json, .. } => {
+            a.sdk_on = true
+            if a.actor_index(target.id) is .Some(ai) {
+                let own = a.sdk.edit_actor(ai)
+                let _ = own[0u64].components.insert(key.clone(), value_json.clone())
+            }
+        }
+        .ScheduleTimer { owner_actor, owner_binding, key, delay, interval, data_json } => {
+            a.sdk_on = true
+            a.sdk.schedule_timer(owner_actor, owner_binding, key, tick + delay, interval, data_json)
+        }
+        .CancelTimer { owner_actor, owner_binding, key } => {
+            if a.sdk.cancel_timer(owner_actor, owner_binding, key) {
+                events.push(SimEvent.new(tick, "timer.cancelled", key))
+            }
+        }
+        .SendMessage { from_actor, target, binding, name, data_json } => {
+            a.sdk_on = true
+            let from_gen: u32 = match a.actor_index(from_actor) {
+                .Some(fi) => a.sdk.actor(fi).generation
+                .None => 0u32
+            }
+            let to_actor: str = match target {
+                .Some(tr) => tr.id.clone()
+                .None => ""
+            }
+            let to_label = if to_actor.len() == 0u64 {
+                "world"
+            } else if binding.len() > 0u64 {
+                let sb = std.bytes.Bytes.with_capacity(to_actor.len() + 1u64 + binding.len())
+                sb.push_str(to_actor); sb.push_byte(47u8); sb.push_str(binding)
+                sb.into_str_lossy()
+            } else {
+                to_actor.clone()
+            }
+            let jb = JsonBuf.with_capacity(128u64)
+            jb.push_raw("{\"from\":")
+            jb.push_str(from_actor)
+            jb.push_raw(",\"to\":")
+            jb.push_str(to_label)
+            jb.push_raw(",\"name\":")
+            jb.push_str(name)
+            jb.push_byte(125u8)
+            events.push(SimEvent.new(tick, "message.sent", jb.into_str()))
+            if a.sdk.serial == std.u32.MAX { return .Err(.Runtime { msg: "message counter exhausted" }) }
+            a.sdk.serial += 1u32
+            a.sdk.inbox.push(SdkMessage {
+                tick, sequence: a.sdk.serial
+                from_actor: from_actor.clone()
+                from_gen: from_gen
+                to_actor: to_actor
+                to_binding: binding.clone()
+                name: name.clone()
+                data_json: data_json.clone()
+            })
+        }
+        .Sound { cue, pitch, gain, .. } => {
+            let call = SoundCall.new(cue)
+            // 1 changes nothing about a cue
+            if pitch != 1.0f32 { call.pitch = .Some(pitch) }
+            if gain != 1.0f32 { call.gain = .Some(gain) }
+            a.effects.sounds.push(move call)
+        }
+        .GameEvent { kind, detail_json, .. } => {
+            a.effects.signals.push(ScriptSignal { kind: kind.clone(), detail_json: detail_json.clone() })
+        }
+        .SetUi { ui_json } => {
+            a.ui_json = ui_json.clone()
+        }
+        .Finish { win, reason } => {
+            finish_out = .Some(MatchEnd {
+                winner: if win { .Some(0u32) } else { .None }
+                reason: reason.clone()
+                tick: tick
+                active: [1u64]
+            })
+        }
+        .WishCamera { lens } => {
+            if a.wish_camera(lens) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .SoundOrder { order_json, .. } => {
+            arcade_enqueue_sound_order(mut a, order_json)
+        }
+        .DebugDraw { debug_json } => {
+            arcade_apply_debug_draw_json(mut a.runtime.debug_draw, debug_json)
+        }
+        .Level { level_json } => {
+            if arcade_apply_level_json(mut a, level_json, tick) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Npc { actor_id, npc_json } => {
+            match actor_id {
+                .Some(aid) => { let _ = a.runtime.npc_actor_orders.insert(aid.clone(), npc_json.clone()) }
+                .None => { a.runtime.npc_world_json = npc_json.clone() }
+            }
+        }
+        .Queries { queries_json } => {
+            a.runtime.queries_json = queries_json.clone()
+        }
+        .PluginCall { owner, key, plugin, method, args_json } => {
+            if a.wish_plugin(owner, key, plugin, method, args_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Weather { weather_json } => {
+            if a.runtime.script_weather(mut a.weather, weather_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .Sequence { sequence_json } => {
+            if a.runtime.sequences.command(sequence_json, tick) is .Err(msg) {
+                return .Err(.Runtime { msg })
+            }
+        }
+        .Progress { progress_json } => {
+            if a.wish_progress(progress_json) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+        .PutArea { area, data_json } => {
+            if arcade_apply_put_area(mut a, area, data_json, tick, mut events) is .Err(msg) { return .Err(.Runtime { msg }) }
+        }
+    }
+    .Ok(())
+}
+
 priv fn arcade_process_intents<M: GameplayModule>(
     mut a: Arcade,
     mut module: M,
@@ -2195,131 +2335,8 @@ priv fn arcade_process_intents<M: GameplayModule>(
                     }
                 }
             }
-            .ChangeTranslation { target, translation, .. } => {
-                // Where a body is stands in the physics already
-                let (has_body, _) = a.physics.find_body(target.id)
-                if !has_body { a.sdk_on = true }
-                arcade_apply_actor_translation(mut a, target.id, translation)
-            }
-            .WishActor { actor_id, change, .. } => {
-                if a.actor_index(actor_id) is .Some(ai) {
-                    let _ = a.wish_actor(ai, change.clone_change())
-                }
-            }
-            .WriteComponent { target, key, value_json, .. } => {
-                a.sdk_on = true
-                if a.actor_index(target.id) is .Some(ai) {
-                    let own = a.sdk.edit_actor(ai)
-                    let _ = own[0u64].components.insert(key.clone(), value_json.clone())
-                }
-            }
-            .ScheduleTimer { owner_actor, owner_binding, key, delay, interval, data_json } => {
-                a.sdk_on = true
-                a.sdk.schedule_timer(owner_actor, owner_binding, key, tick + delay, interval, data_json)
-            }
-            .CancelTimer { owner_actor, owner_binding, key } => {
-                if a.sdk.cancel_timer(owner_actor, owner_binding, key) {
-                    events.push(SimEvent.new(tick, "timer.cancelled", key))
-                }
-            }
-            .SendMessage { from_actor, target, binding, name, data_json } => {
-                a.sdk_on = true
-                let from_gen: u32 = match a.actor_index(from_actor) {
-                    .Some(fi) => a.sdk.actor(fi).generation
-                    .None => 0u32
-                }
-                let to_actor: str = match target {
-                    .Some(tr) => tr.id.clone()
-                    .None => ""
-                }
-                let to_label = if to_actor.len() == 0u64 {
-                    "world"
-                } else if binding.len() > 0u64 {
-                    let sb = std.bytes.Bytes.with_capacity(to_actor.len() + 1u64 + binding.len())
-                    sb.push_str(to_actor); sb.push_byte(47u8); sb.push_str(binding)
-                    sb.into_str_lossy()
-                } else {
-                    to_actor.clone()
-                }
-                let jb = JsonBuf.with_capacity(128u64)
-                jb.push_raw("{\"from\":")
-                jb.push_str(from_actor)
-                jb.push_raw(",\"to\":")
-                jb.push_str(to_label)
-                jb.push_raw(",\"name\":")
-                jb.push_str(name)
-                jb.push_byte(125u8)
-                events.push(SimEvent.new(tick, "message.sent", jb.into_str()))
-                if a.sdk.serial == std.u32.MAX { return .Err(.Runtime { msg: "message counter exhausted" }) }
-                a.sdk.serial += 1u32
-                a.sdk.inbox.push(SdkMessage {
-                    tick, sequence: a.sdk.serial
-                    from_actor: from_actor.clone()
-                    from_gen: from_gen
-                    to_actor: to_actor
-                    to_binding: binding.clone()
-                    name: name.clone()
-                    data_json: data_json.clone()
-                })
-            }
-            .Sound { cue, pitch, gain, .. } => {
-                let call = SoundCall.new(cue)
-                // 1 changes nothing about a cue
-                if pitch != 1.0f32 { call.pitch = .Some(pitch) }
-                if gain != 1.0f32 { call.gain = .Some(gain) }
-                a.effects.sounds.push(move call)
-            }
-            .GameEvent { kind, detail_json, .. } => {
-                a.effects.signals.push(ScriptSignal { kind: kind.clone(), detail_json: detail_json.clone() })
-            }
-            .SetUi { ui_json } => {
-                a.ui_json = ui_json.clone()
-            }
-            .Finish { win, reason } => {
-                finish_out = .Some(MatchEnd {
-                    winner: if win { .Some(0u32) } else { .None }
-                    reason: reason.clone()
-                    tick: tick
-                    active: [1u64]
-                })
-            }
-            .WishCamera { lens } => {
-                if a.wish_camera(lens) is .Err(msg) { return .Err(.Runtime { msg }) }
-            }
-            .SoundOrder { order_json, .. } => {
-                arcade_enqueue_sound_order(mut a, order_json)
-            }
-            .DebugDraw { debug_json } => {
-                arcade_apply_debug_draw_json(mut a.runtime.debug_draw, debug_json)
-            }
-            .Level { level_json } => {
-                if arcade_apply_level_json(mut a, level_json, tick) is .Err(msg) { return .Err(.Runtime { msg }) }
-            }
-            .Npc { actor_id, npc_json } => {
-                match actor_id {
-                    .Some(aid) => { let _ = a.runtime.npc_actor_orders.insert(aid.clone(), npc_json.clone()) }
-                    .None => { a.runtime.npc_world_json = npc_json.clone() }
-                }
-            }
-            .Queries { queries_json } => {
-                a.runtime.queries_json = queries_json.clone()
-            }
-            .PluginCall { owner, key, plugin, method, args_json } => {
-                if a.wish_plugin(owner, key, plugin, method, args_json) is .Err(msg) { return .Err(.Runtime { msg }) }
-            }
-            .Weather { weather_json } => {
-                if a.runtime.script_weather(mut a.weather, weather_json) is .Err(msg) { return .Err(.Runtime { msg }) }
-            }
-            .Sequence { sequence_json } => {
-                if a.runtime.sequences.command(sequence_json, tick) is .Err(msg) {
-                    return .Err(.Runtime { msg })
-                }
-            }
-            .Progress { progress_json } => {
-                if a.wish_progress(progress_json) is .Err(msg) { return .Err(.Runtime { msg }) }
-            }
-            .PutArea { area, data_json } => {
-                if arcade_apply_put_area(mut a, area, data_json, tick, mut events) is .Err(msg) { return .Err(.Runtime { msg }) }
+            _ => {
+                arcade_process_plain_intent(mut a, tick, intents[ii], mut events, mut finish_out)?
             }
         }
     }
@@ -2483,6 +2500,87 @@ priv fn arcade_run_behavior_timer<M: GameplayModule>(
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
 
+@inline(never)
+priv fn take_inbox_batch(mut a: Arcade) -> Vec<SdkMessage> {
+    let batch = Vec.with_capacity<SdkMessage>(a.sdk.inbox.len())
+    for i in 0u64..a.sdk.inbox.len() { batch.push(a.sdk.inbox[i].clone_msg()) }
+    a.sdk.inbox.clear()
+    move batch
+}
+
+@inline(never)
+priv fn make_world_hook_ctx(a: Arcade, tick: u32, seat: u32, seed: u32, id: str, budget: StepBudget) -> HookCtx {
+    let view = arcade_make_view(a, tick, seat, seed)
+    let me = ActorRef { world_id: a.sdk.world_id.clone(), id: id.clone(), generation: 0u32 }
+    HookCtx.new(move view, "", "", move me, budget)
+}
+
+@inline(never)
+priv fn drain_due_timers(mut a: Arcade, tick: u32) -> Vec<SdkTimer> {
+    let due = Vec.new<SdkTimer>()
+    let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
+    for i in 0u64..a.sdk.timers.len() {
+        let t = a.sdk.timers[i]
+        if t.due_tick <= tick {
+            due.push(t.clone_timer())
+            if t.interval > 0u32 {
+                let nt = t.clone_timer()
+                nt.due_tick = tick + t.interval
+                kept.push(move nt)
+            }
+        } else {
+            kept.push(t.clone_timer())
+        }
+    }
+    a.sdk.timers = move kept
+    move due
+}
+
+@inline(never)
+priv fn collect_sensor_contacts(a: Arcade) -> Vec<ContactEvent> {
+    let phys_ev_n = a.physics.callback_count()
+    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
+    for i in 0u64..phys_ev_n {
+        if a.physics.events[i].sensor {
+            ce_list.push(a.physics.events[i].clone_event())
+        }
+    }
+    move ce_list
+}
+
+@inline(never)
+priv fn collect_batch_rows(a: Arcade, mod_name: str) -> (Vec<u64>, Vec<u64>, Vec<BehaviorRow>) {
+    let row_actors = Vec.new<u64>()
+    let row_binds = Vec.new<u64>()
+    let rows = Vec.new<BehaviorRow>()
+    for ai in 0u64..a.sdk.actor_count() {
+        let act = a.sdk.actor(ai)
+        if !act.active { continue }
+        for bi in 0u64..act.bindings.len() {
+            if act.bindings[bi].module == mod_name {
+                row_actors.push(ai)
+                row_binds.push(bi)
+                rows.push(BehaviorRow {
+                    owner_actor: act.id.clone()
+                    owner_binding: act.bindings[bi].name.clone()
+                    me: ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
+                    state_json: act.bindings[bi].state_json.clone()
+                    params_json: act.bindings[bi].params_json.clone()
+                })
+            }
+        }
+    }
+    (move row_actors, move row_binds, move rows)
+}
+
+@inline(never)
+priv fn commit_batch_rows(mut a: Arcade, row_actors: [u64], row_binds: [u64], rows: [BehaviorRow]) {
+    for ri in 0u64..rows.len() {
+        let own = a.sdk.edit_actor(row_actors[ri])
+        own[0u64].bindings[row_binds[ri]].state_json = rows[ri].state_json.clone()
+    }
+}
+
 priv fn arcade_drain_inbox<M: GameplayModule>(
     mut a: Arcade,
     mut module: M,
@@ -2496,9 +2594,7 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
     let guard: u64 = 0u64
     while !a.sdk.inbox.is_empty() && guard < 16u64 {
         guard += 1u64
-        let batch = Vec.with_capacity<SdkMessage>(a.sdk.inbox.len())
-        for i in 0u64..a.sdk.inbox.len() { batch.push(a.sdk.inbox[i].clone_msg()) }
-        a.sdk.inbox.clear()
+        let batch = take_inbox_batch(mut a)
         for mi in 0u64..batch.len() {
             let msg = batch[mi]
             let ev = MessageEvent {
@@ -2507,9 +2603,7 @@ priv fn arcade_drain_inbox<M: GameplayModule>(
                 data_json: msg.data_json.clone()
             }
             if msg.to_actor.len() == 0u64 {
-                let view = arcade_make_view(a, tick, seat, seed)
-                let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
-                let ctx = HookCtx.new(move view, "", "", move me, budget)
+                let ctx = make_world_hook_ctx(a, tick, seat, seed, "world", budget)
                 let hook_start = a.metrics.now_ns()
                 module.on_world_message(mut ctx, ev)?
                 if a.metrics.enabled { a.record_hook("world",tick,"message",1u64,"world",hook_start,budget,ctx.budget) }
@@ -2563,79 +2657,28 @@ priv fn arcade_tell_contacts(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
     }
 }
 
-/// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
-/// — dispatching directly to `ScriptRun<S>` when `module.is_compiled_program()` is true
-/// (`docs/scripts-in-the-world.md` exact order), or running legacy `HookCtx` hooks otherwise.
-pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
+/// Legacy `HookCtx` tick loop separated from `P: PluginSet` so `M x P` does not multiply its IR.
+@inline(never)
+priv fn Arcade.step_tick_legacy<M: GameplayModule>(
     mut a: Arcade,
     mut module: M,
-    mut plugins: P,
     tick: u32,
     seat: u32,
     seed: u32,
-    commands: [Command],
     max_steps: u64,
     mut events: Vec<SimEvent>,
-    mut receipts: Vec<Receipt>,
-) -> Result<Option<MatchEnd>, str> {
-    if a.metrics.native && a.metrics.phases.is_empty() { a.metrics.cut("cpu.dispatch") }
-    let finish_out: Option<MatchEnd> = .None
-    let cutscene_due = a.step_pre_scripts_compiled(tick, seat, commands, mut events, mut receipts)?
-    a.sense_people(mut plugins, tick, seed)?
-    if a.runtime.frozen("scripts") {
-        a.metrics.stamp(1u64)
-        a.metrics.stamp(2u64)
-        a.step_post_scripts(mut plugins, tick, seed, move cutscene_due, false, mut events)?
-        a.last_steps_used = 0u64
-        return .Ok(.None)
-    }
-    if GameplayModule.is_compiled_program(module) {
-        a.metrics.stamp(1u64)
-        let slot = GameplayModule.compiled_plugin_slot(module)
-        if slot != 0u64 { PluginSet.swap_compiled_set(mut plugins, slot) }
-        let completed = GameplayModule.step_compiled_program(mut module, mut a, tick, seat, seed, mut events, mut finish_out)
-        if slot != 0u64 { PluginSet.swap_compiled_set(mut plugins, slot) }
-        if completed is .Err(why) {
-            return .Err(why)
-        }
-        a.metrics.stamp(2u64)
-        let post_res = a.step_post_scripts(mut plugins, tick, seed, move cutscene_due, true, mut events)
-        if post_res is .Err(why) {
-            GameplayModule.rollback_compiled_program(mut module)
-            return .Err(why)
-        }
-        GameplayModule.commit_compiled_program(mut module)
-        a.runtime.note_cuts(tick, a.camera.cut)
-        return .Ok(move finish_out)
-    }
-
+    mut finish_out: Option<MatchEnd>,
+) -> Result<u64, str> {
     let budget = StepBudget.new(max_steps)
     a.metrics.stamp(1u64)
     // 2. Fire due timers (world + active behaviors).
-    let due = Vec.new<SdkTimer>()
-    let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
-    for i in 0u64..a.sdk.timers.len() {
-        let t = a.sdk.timers[i]
-        if t.due_tick <= tick {
-            due.push(t.clone_timer())
-            if t.interval > 0u32 {
-                let nt = t.clone_timer()
-                nt.due_tick = tick + t.interval
-                kept.push(move nt)
-            }
-        } else {
-            kept.push(t.clone_timer())
-        }
-    }
-    a.sdk.timers = move kept
+    let due = drain_due_timers(mut a, tick)
 
     for di in 0u64..due.len() {
         let t = due[di]
         let tev = TimerEvent { key: t.key.clone(), data_json: t.data_json.clone() }
         if t.owner_actor.len() == 0u64 {
-            let view = arcade_make_view(a, tick, seat, seed)
-            let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
-            let ctx = HookCtx.new(move view, "", "", move me, budget)
+            let ctx = make_world_hook_ctx(a, tick, seat, seed, "world", budget)
             let hook_start = a.metrics.now_ns()
             if module.on_world_timer(mut ctx, tev) is .Err(e) { return .Err(e.message()) }
             if a.metrics.enabled { a.record_hook("world",tick,"timer",1u64,"world",hook_start,budget,ctx.budget) }
@@ -2670,16 +2713,10 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         return .Err(e.message())
     }
 
-    // Sensors tell what they felt in the tick before (`onTrigger`). The list is a part of the state, so
-    // a run that goes back hears the same again.
-    let phys_ev_n = a.physics.callback_count()
-    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
-    for i in 0u64..phys_ev_n {
-        ce_list.push(a.physics.events[i].clone_event())
-    }
+    // Sensors tell what they felt in the tick before (`onTrigger`).
+    let ce_list = collect_sensor_contacts(a)
     for ci in 0u64..ce_list.len() {
         let ce = ce_list[ci]
-        if !ce.sensor { continue }
         let sides_self: [str; 2] = [ce.a.clone(), ce.b.clone()]
         let sides_other: [str; 2] = [ce.b.clone(), ce.a.clone()]
         for si in 0u64..2u64 {
@@ -2734,9 +2771,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
 
     // 5. Game `step(ctx)` with direct typed `WorldView`.
     {
-        let view = arcade_make_view(a, tick, seat, seed)
-        let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
-        let ctx = HookCtx.new(move view, "", "", move me, budget)
+        let ctx = make_world_hook_ctx(a, tick, seat, seed, "world", budget)
         let hook_start = a.metrics.now_ns()
         if module.step(mut ctx) is .Err(e) { return .Err(e.message()) }
         if a.metrics.enabled { a.record_hook("world",tick,"step",1u64,"world",hook_start,budget,ctx.budget) }
@@ -2756,30 +2791,9 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     for bdi in 0u64..nb_def {
         if !a.sdk.behaviors[bdi].batch { continue }
         let mod_name = a.sdk.behaviors[bdi].name.clone()
-        let row_actors = Vec.new<u64>()
-        let row_binds = Vec.new<u64>()
-        let rows = Vec.new<BehaviorRow>()
-        for ai in 0u64..a.sdk.actor_count() {
-            let act = a.sdk.actor(ai)
-            if !act.active { continue }
-            for bi in 0u64..act.bindings.len() {
-                if act.bindings[bi].module == mod_name {
-                    row_actors.push(ai)
-                    row_binds.push(bi)
-                    rows.push(BehaviorRow {
-                        owner_actor: act.id.clone()
-                        owner_binding: act.bindings[bi].name.clone()
-                        me: ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
-                        state_json: act.bindings[bi].state_json.clone()
-                        params_json: act.bindings[bi].params_json.clone()
-                    })
-                }
-            }
-        }
+        let (row_actors, row_binds, rows) = collect_batch_rows(a, mod_name)
         if rows.is_empty() { continue }
-        let view = arcade_make_view(a, tick, seat, seed)
-        let me = ActorRef { world_id: a.sdk.world_id.clone(), id: mod_name.clone(), generation: 0u32 }
-        let ctx = HookCtx.new(move view, "", "", move me, budget)
+        let ctx = make_world_hook_ctx(a, tick, seat, seed, mod_name, budget)
         let nr = rows.len()
         let hook_start = a.metrics.now_ns()
         if module.on_behavior_batch(mod_name, mut ctx, mut rows.slice_mut(0u64, nr)) is .Err(e) {
@@ -2787,10 +2801,7 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         }
         if a.metrics.enabled { a.record_hook(mod_name,tick,"batch",nr,"batch",hook_start,budget,ctx.budget) }
         budget = ctx.budget
-        for ri in 0u64..nr {
-            let own = a.sdk.edit_actor(row_actors[ri])
-            own[0u64].bindings[row_binds[ri]].state_json = rows[ri].state_json.clone()
-        }
+        commit_batch_rows(mut a, row_actors.view_of(), row_binds.view_of(), rows.view_of())
         if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
             return .Err(e.message())
         }
@@ -2800,12 +2811,61 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
         return .Err(e.message())
     }
+    .Ok(budget.used)
+}
 
+/// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
+/// — dispatching directly to `ScriptRun<S>` when `module.is_compiled_program()` is true
+/// (`docs/scripts-in-the-world.md` exact order), or running legacy `HookCtx` hooks otherwise.
+pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
+    mut a: Arcade,
+    mut module: M,
+    mut plugins: P,
+    tick: u32,
+    seat: u32,
+    seed: u32,
+    commands: [Command],
+    max_steps: u64,
+    mut events: Vec<SimEvent>,
+    mut receipts: Vec<Receipt>,
+) -> Result<Option<MatchEnd>, str> {
+    if a.metrics.native && a.metrics.phases.is_empty() { a.metrics.cut("cpu.dispatch") }
+    let finish_out: Option<MatchEnd> = .None
+    let cutscene_due = a.step_pre_scripts_compiled(tick, seat, commands, mut events, mut receipts)?
+    a.sense_people(mut plugins, tick, seed)?
+    if a.runtime.frozen("scripts") {
+        a.metrics.stamp(1u64)
+        a.metrics.stamp(2u64)
+        a.step_post_scripts(mut plugins, tick, seed, move cutscene_due, false, mut events)?
+        a.last_steps_used = 0u64
+        return .Ok(.None)
+    }
+    if GameplayModule.is_compiled_program(module) {
+        a.metrics.stamp(1u64)
+        let slot = GameplayModule.compiled_plugin_slot(module)
+        if slot != 0u64 { PluginSet.swap_compiled_set(mut plugins, slot) }
+        let completed = GameplayModule.step_compiled_program(mut module, mut a, tick, seat, seed, mut events, mut finish_out)
+        if slot != 0u64 { PluginSet.swap_compiled_set(mut plugins, slot) }
+        if completed is .Err(why) {
+            return .Err(why)
+        }
+        a.metrics.stamp(2u64)
+        let post_res = a.step_post_scripts(mut plugins, tick, seed, move cutscene_due, true, mut events)
+        if post_res is .Err(why) {
+            GameplayModule.rollback_compiled_program(mut module)
+            return .Err(why)
+        }
+        GameplayModule.commit_compiled_program(mut module)
+        a.runtime.note_cuts(tick, a.camera.cut)
+        return .Ok(move finish_out)
+    }
+
+    let steps_used = a.step_tick_legacy(mut module, tick, seat, seed, max_steps, mut events, mut finish_out)?
     a.metrics.stamp(2u64)
     let need_queries = !a.runtime.queries_json.trim().is_empty() || (!a.hits_json.is_empty() && a.hits_json != "{}")
     a.step_post_scripts(mut plugins, tick, seed, move cutscene_due, need_queries, mut events)?
     a.runtime.note_cuts(tick, a.camera.cut)
-    a.last_steps_used = budget.used
+    a.last_steps_used = steps_used
 
     .Ok(move finish_out)
 }
@@ -2880,19 +2940,22 @@ fn Arcade.step_pre_scripts_compiled(
     .Ok(move seq_due)
 }
 
-/// Shared post-script pipeline (plugin calls -> camera -> audio/events -> clocks -> actor wishes
-/// + hierarchy -> animation graphs -> PrePhysics -> Physics -> follow & hierarchy sync ->
-/// cutscene actor staging -> optional pending queries -> contacts -> Animation -> PostPhysics -> end_tick).
-fn Arcade.step_post_scripts<P: PluginSet>(
+priv struct PostScriptState {
+    physics_locked: bool
+    animation_locked: bool
+    at: PluginTick
+    physics_at: PluginTick
+    run_queries: bool
+}
+
+@inline(never)
+priv fn Arcade.step_post_scripts_begin(
     mut a: Arcade,
-    mut plugins: P,
     tick: u32,
     seed: u32,
-    move cutscene_due: Option<(Lens, Vec<(str, StagedPose)>)>,
-    run_queries: bool,
+    keep_haptics: bool,
     mut events: Vec<SimEvent>,
-    keep_haptics: bool = false,
-) -> Result<(), str> {
+) -> Result<PostScriptState, str> {
     a.telemetry.record_changes(a.wishes.actor_count())?
     a.clear_frame_runtime_bridge()
     a.consume_script_runtime_directives()?
@@ -2900,8 +2963,6 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
     if !keep_haptics { a.runtime.rumble.clear() }
-    // Read before apply_actor_motion consumes this tick's wishes. A hold
-    // leaves input, the camera, script timers and presentation clocks live.
     let rate = a.wishes.physics_time_scale
     let physics_locked = rate == 0.0f32 || a.runtime.frozen("physics")
     let animation_locked = a.runtime.frozen("animation")
@@ -2915,47 +2976,54 @@ fn Arcade.step_post_scripts<P: PluginSet>(
         a.physics.step_rate = rate
         physics_at.dt = rate / HZ.to_f32()
     }
-    a.carry_out_plugin_calls(mut plugins, at)?
-    a.commit_people(mut plugins, at)?
+    .Ok(PostScriptState { physics_locked, animation_locked, at, physics_at, run_queries: false })
+}
 
-    let (cutscene_cam, cutscene_staged): (Option<Lens>, Vec<(str, StagedPose)>) = match move cutscene_due {
-        .Some((clens, slist)) => (.Some(clens), move slist)
-        .None => (.None, Vec.new<(str, StagedPose)>())
-    }
+@inline(never)
+priv fn Arcade.step_post_scripts_camera_sound(
+    mut a: Arcade,
+    tick: u32,
+    st: PostScriptState,
+    cutscene_cam: Option<Lens>,
+    mut events: Vec<SimEvent>,
+) -> Result<(), str> {
     if cutscene_cam is .Some(clens) {
         let _ = a.wish_camera(clens)
     }
     a.carry_out_camera()
-
-    // What the scripts want heard and told stands in the log before anything the physics does.
     if a.runtime.frozen("audio") { a.effects.sounds.clear() }
     a.effects.tell_with_runtime(tick, a.sound_sources, mut a.named_sounds, mut a.runtime.sound_rt, mut events)?
     a.carry_sound_events(tick, mut events)
-
     a.metrics.cut("cpu.applyChanges")
-
-    // The clocks go first, so a clip that begins in this tick stands at its start.
-    a.poses.begin_with_locks(a.runtime.locks, animation_locked)
+    a.poses.begin_with_locks(a.runtime.locks, st.animation_locked)
     a.metrics.cut("cpu.poses")
-    a.carry_out_navigation(mut plugins, at)?
+    .Ok(())
+}
+
+@inline(never)
+priv fn Arcade.step_post_scripts_pre_physics(
+    mut a: Arcade,
+    tick: u32,
+    st: PostScriptState,
+) -> Result<(), str> {
     a.metrics.cut("cpu.navigation")
     a.carry_out_actors(tick)?
-    // Step Mover 2.0 BEFORE animation state machines & pose search so `Locomotion.sync_from_mover`
-    // and animation graph parameters reflect this tick's movement with zero 1-tick lag.
-    if !physics_locked && a.movers is .Some(_) {
-        a.step_movers(physics_at.dt, tick)?
+    if !st.physics_locked && a.movers is .Some(_) {
+        a.step_movers(st.physics_at.dt, tick)?
     }
-    if !animation_locked { a.runtime.step_animation_subsystems(mut a.poses) }
-
+    if !st.animation_locked { a.runtime.step_animation_subsystems(mut a.poses) }
     a.metrics.cut("cpu.actorChanges")
-    if !physics_locked {
-        PluginSet.run(mut plugins, .PrePhysics, physics_at, a.terrain, mut a.physics, mut a.poses)?
-        a.telemetry.bodies_at_edge.clear()
-        a.metrics.stamp(3u64)
-        a.physics.step_locked(plugins, a.terrain, a.water_y, tick, a.runtime.locks)?
-    } else {
-        a.metrics.stamp(3u64)
-    }
+    .Ok(())
+}
+
+@inline(never)
+priv fn Arcade.step_post_scripts_after_physics(
+    mut a: Arcade,
+    tick: u32,
+    st: PostScriptState,
+    cutscene_staged: [(str, StagedPose)],
+    mut events: Vec<SimEvent>,
+) -> Result<(), str> {
     a.metrics.stamp(4u64)
     let (tb, ta, ts, tst) = a.physics.body_counts()
     a.telemetry.bodies = tb
@@ -2963,14 +3031,14 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     a.telemetry.bodies_sleeping = ts
     a.telemetry.bodies_static = tst
     for pi in 0u64..a.physics.entries.len() {
-        if physics_locked { break }
+        if st.physics_locked { break }
         let pe = a.physics.entries[pi].view()
         if !(pe.body.view().kind is .Static) && physics_at_edge(pe.pose.translation) {
             a.telemetry.bodies_at_edge.push(pe.id.clone())
         }
     }
 
-    if !physics_locked {
+    if !st.physics_locked {
         a.poses.follow(a.physics)
         a.sync_hierarchy_after_physics()?
         if a.physics.softbodies is .Some(_) {
@@ -2978,11 +3046,9 @@ fn Arcade.step_post_scripts<P: PluginSet>(
         }
     }
     for i in 0u64..a.physics.entries.len() {
-        if physics_locked { break }
+        if st.physics_locked { break }
         let body = a.physics.entries[i].view()
         if body.body.view().kind is .Static || !body.pose.enabled { continue }
-        // Pose handles can outlive an unloaded cell. An SDK row, however, is
-        // compacted when the member leaves. Only accept a matching hint.
         let .Some(hint) = a.poses.actor_of_body(i) else { continue }
         let hint_ok = if hint < a.sdk.actor_count() {
             let act = a.sdk.actor(hint)
@@ -2992,32 +3058,78 @@ fn Arcade.step_post_scripts<P: PluginSet>(
             else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
         a.sdk.follow_body(ai, body.pose.translation, body.pose.rotation)
     }
-    // Apply cutscene-staged actor poses after `begin_tick` + physics follow and before queries (`arcade.rs:2399`).
     if !a.runtime.frozen("scripts") && (!a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty()) {
-        a.apply_cutscene_staged(cutscene_staged.view_of())
+        a.apply_cutscene_staged(cutscene_staged)
     }
     a.metrics.cut("cpu.follow")
-    if run_queries {
+    if st.run_queries {
         a.evaluate_pending_queries()?
     }
     a.metrics.cut("cpu.queries")
-    if !physics_locked { arcade_tell_contacts(a, tick, mut events) }
-    if !animation_locked { a.timelines.locomote_unlocked(a.terrain, a.physics, mut a.poses, tick, a.runtime.locks)? }
+    if !st.physics_locked { arcade_tell_contacts(a, tick, mut events) }
+    if !st.animation_locked { a.timelines.locomote_unlocked(a.terrain, a.physics, mut a.poses, tick, a.runtime.locks)? }
     a.metrics.cut("cpu.locomotion")
-    if !animation_locked { PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)? }
-    if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, physics_at, a.terrain, mut a.physics, mut a.poses)? }
-    if !physics_locked && a.ecs_auto_step && a.archetype_ecs is .Some(_) {
+    .Ok(())
+}
+
+@inline(never)
+priv fn Arcade.step_post_scripts_finish_before_plants(
+    mut a: Arcade,
+    tick: u32,
+    st: PostScriptState,
+    mut events: Vec<SimEvent>,
+) -> Result<(), str> {
+    if !st.physics_locked && a.ecs_auto_step && a.archetype_ecs is .Some(_) {
         a.ecs_mirror_unaccelerated_bodies()
-        a.ecs_step_parallel(physics_at.dt)?
+        a.ecs_step_parallel(st.physics_at.dt)?
     }
-    if !physics_locked && a.archetype_ecs is .Some(_) && a.ecs_entity_bindings is .Some(binds) {
+    if !st.physics_locked && a.archetype_ecs is .Some(_) && a.ecs_entity_bindings is .Some(binds) {
         let bview = binds.view()
         if !bview.is_empty() {
             let _ = a.ecs_sync_to_entities(bview.view_of())?
         }
     }
     a.physics.step_rate = 1.0f32
-    a.advance_cells(tick, mut events)?
+    a.advance_cells(tick, mut events)
+}
+
+/// Shared post-script pipeline (plugin calls -> camera -> audio/events -> clocks -> actor wishes
+/// + hierarchy -> animation graphs -> PrePhysics -> Physics -> follow & hierarchy sync ->
+/// cutscene actor staging -> optional pending queries -> contacts -> Animation -> PostPhysics -> end_tick).
+fn Arcade.step_post_scripts<P: PluginSet>(
+    mut a: Arcade,
+    mut plugins: P,
+    tick: u32,
+    seed: u32,
+    move cutscene_due: Option<(Lens, Vec<(str, StagedPose)>)>,
+    run_queries: bool,
+    mut events: Vec<SimEvent>,
+    keep_haptics: bool = false,
+) -> Result<(), str> {
+    let st = a.step_post_scripts_begin(tick, seed, keep_haptics, mut events)?
+    st.run_queries = run_queries
+    a.carry_out_plugin_calls(mut plugins, st.at)?
+    a.commit_people(mut plugins, st.at)?
+
+    let (cutscene_cam, cutscene_staged): (Option<Lens>, Vec<(str, StagedPose)>) = match move cutscene_due {
+        .Some((clens, slist)) => (.Some(clens), move slist)
+        .None => (.None, Vec.new<(str, StagedPose)>())
+    }
+    a.step_post_scripts_camera_sound(tick, st, cutscene_cam, mut events)?
+    a.carry_out_navigation(mut plugins, st.at)?
+    a.step_post_scripts_pre_physics(tick, st)?
+    if !st.physics_locked {
+        PluginSet.run(mut plugins, .PrePhysics, st.physics_at, a.terrain, mut a.physics, mut a.poses)?
+        a.telemetry.bodies_at_edge.clear()
+        a.metrics.stamp(3u64)
+        a.physics.step_locked(plugins, a.terrain, a.water_y, tick, a.runtime.locks)?
+    } else {
+        a.metrics.stamp(3u64)
+    }
+    a.step_post_scripts_after_physics(tick, st, cutscene_staged.view_of(), mut events)?
+    if !st.animation_locked { PluginSet.run(mut plugins, .Animation, st.at, a.terrain, mut a.physics, mut a.poses)? }
+    if !st.physics_locked { PluginSet.run(mut plugins, .PostPhysics, st.physics_at, a.terrain, mut a.physics, mut a.poses)? }
+    a.step_post_scripts_finish_before_plants(tick, st, mut events)?
     // #if pe-vegetation
     let fitter: Option<PlantFitter> = if a.plant_contacts { .Some(required_plant_fitter(plugins)?) } else { .None }
     // #endif pe-vegetation
@@ -4267,7 +4379,7 @@ priv fn arcade_set_graph_param(mut list: Vec<NamedWeight>, name: str, value: f32
         }
     }
     list.push(NamedWeight { name: name.clone(), value })
-    list.sort_by(|a: NamedWeight, b: NamedWeight| -> Ordering { pe_codec.cmp_str_bytes(a.name, b.name) })
+    sort_named_weights(mut list)
 }
 
 priv fn Arcade.default_player_mover_input(

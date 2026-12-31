@@ -69,17 +69,22 @@ pub fn EngineService.with_actor_and_grants(
 /// How often a command can ask for something, see [[pe_plugin.Ask]].
 const MOST_ASKS: u64 = 256u64
 
-/// Runs the command of a plugin for a session. What it changes in the project becomes one revision.
-pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
+priv enum PluginCallPrep {
+    TryRead
+    Done { json: str }
+    Run { sess: Session, args: std.json.Value, at: str }
+}
+
+@inline(never)
+priv fn EngineService.prepare_plugin_call(
     mut svc: EngineService,
-    plugin: P,
     op: str,
     args_json: str,
-) -> Result<str, EngineFault> needs { Errands } {
+) -> Result<PluginCallPrep, EngineFault> {
     let args = parse_json_obj(args_json)?
     if args.get_view("session") is .None && svc.plugins.commands.get_view(op) is .Some(def)
         && def.grant is .None && def.effect is .Read {
-        return svc.try_plugin<P>(plugin, op, args_json)
+        return .Ok(.TryRead)
     }
     let sess = svc.store.get_session(svc.actor, j_req_str(args, "session")?)?
     if !sess.active {
@@ -96,13 +101,31 @@ pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
     if saves { svc.check_hold()? }
     // The native Fab host verifies the local decision before reading a receipt.
     if saves && op != "fab.acquire" && extract_request_key(args) is .Ok(key) {
-        if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
+        if svc.store.check_receipt(svc.actor, op, key, request_hash(args_json))? is .Some(prev) {
+            return .Ok(.Done { json: move prev })
+        }
     }
     let head = svc.store.branch_head(sess.branch)?
     let at = j_opt_str(args, if edits { "base" } else { "revision" }) ?? head.clone()
     if saves && at != head { return .Err(branch_advanced(at, head)) }
-    if svc.try_live_plugin_op(op, args_json) is .Some(res) { return res }
-    svc.run_plugin<P>(plugin, .Some(move sess), op, args, args_json, at)
+    if svc.try_live_plugin_op(op, args_json) is .Some(res) {
+        return .Ok(.Done { json: res? })
+    }
+    .Ok(.Run { sess: move sess, args: move args, at: move at })
+}
+
+/// Runs the command of a plugin for a session. What it changes in the project becomes one revision.
+pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
+    mut svc: EngineService,
+    plugin: P,
+    op: str,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    match svc.prepare_plugin_call(op, args_json)? {
+        .TryRead => svc.try_plugin<P>(plugin, op, args_json)
+        .Done { json } => .Ok(move json)
+        .Run { sess, args, at } => svc.run_plugin<P>(plugin, .Some(move sess), op, args, args_json, at)
+    }
 }
 
 /// Runs the command of a plugin without a session, on the newest revision of `main`. It can change nothing.
@@ -178,6 +201,87 @@ pub fn persist_plugin_config(mut ctx: pe_plugin.AuthorCtx, before: Option<Projec
     .Ok(if op.starts_with("water.") { .Some(details) } else { .None })
 }
 
+@inline(never)
+priv fn EngineService.prepare_plugin_run(
+    mut svc: EngineService,
+    sess: Option<Session>,
+    op: str,
+    args: std.json.Value,
+    at: str,
+) -> Result<(str, pe_plugin.AuthorCtx, Option<Project>, u64), EngineFault> {
+    let grants = match sess { .Some(s) => s.grants, .None => svc.allowed_grants }
+    let revision = if op == "ui.test" { svc.ui_trial_revision(sess, at, args)? } else { at.clone() }
+    let ctx = pe_plugin.AuthorCtx.new(grants, revision)
+    ctx.actor = svc.actor.clone()
+    ctx.model_reader = svc.plugins.model_reader
+    ctx.terrain_reader = svc.plugins.terrain_reader
+    let before = svc.store.author_snapshot(mut ctx, op, args)?
+    // 512 candidate models, a coating per candidate and body region,
+    // the body itself and its project budget.
+    let max_reads = if op == "models.character" || op == "models.assemble" { 2052u64 } else { MOST_ASKS }
+    .Ok((move revision, move ctx, move before, max_reads))
+}
+
+@inline(never)
+priv fn EngineService.answer_plugin_waiting(
+    mut svc: EngineService,
+    revision: str,
+    op: str,
+    args: std.json.Value,
+    mut ctx: pe_plugin.AuthorCtx,
+    mut before: Option<Project>,
+) -> Result<(), EngineFault> needs { Errands } {
+    let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
+    let answer = if ask is .Record { path } {
+        if before is .None { before = .Some(svc.store.read_revision(revision)?) }
+        let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
+        match found { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
+    } else if ask is .Script { library, source, input } && library == "ui.test" && op == "ui.test" {
+        pe_plugin.Answer.Text { text: svc.inline_ui_trial(revision, input, source, args)? }
+    } else {
+        Errands.run(svc.store.root_label, ask)
+    }
+    ctx.answer(move ask, move answer)
+    .Ok(())
+}
+
+@inline(never)
+priv fn EngineService.finish_plugin_run(
+    mut svc: EngineService,
+    sess: Option<Session>,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    at: str,
+    mut ctx: pe_plugin.AuthorCtx,
+    move before: Option<Project>,
+    move out: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    if persist_plugin_config(mut ctx, before, op, args)? is .Some(details) { out = details }
+    let dry = j_opt_bool(args, "dryRun", false)
+    // A measured proposal may conclude that no change is needed. It
+    // still belongs to the same dry-run envelope as a publishable one.
+    let measured = dry && (op == "models.prepare" || op == "models.assemble")
+    if ctx.changed.is_empty() && !ctx.lean && !measured {
+        // Persist kept products (`keepProducts: true` / `store: true`) even when the
+        // plugin command modified no project records (matches Rust `service.rs`).
+        if !dry {
+            for f in ctx.kept { Errands.keep(svc.store.root_label, f)? }
+        }
+        return .Ok(move out)
+    }
+    let .Some(s) = sess else {
+        return if dry { .Ok(move out) } else { .Err(EngineFault.new("session_required", "Only a session can change the project. Without one, `dryRun` shows what `$op` would do.")) }
+    }
+    let old = match before.take() { .Some(p) => move p, .None => svc.store.read_revision(at)? }
+    let next = old.clone_project()
+    for c in ctx.changed { next.put_record(c.path, c.text)? }
+    next.validate_since_with_host(old, svc.plugins)?
+    if !dry { svc.check_hold()? }
+    if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
+    svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean, true)
+}
+
 /// Calls the command, tells it what it asks for and calls it again, until it has come to its end.
 priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
     mut svc: EngineService,
@@ -188,59 +292,18 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
     args_json: str,
     at: str,
 ) -> Result<str, EngineFault> needs { Errands } {
-    let grants = match sess { .Some(s) => s.grants, .None => svc.allowed_grants }
-    let revision = if op=="ui.test" { svc.ui_trial_revision(sess,at,args)? } else { at.clone() }
-    let ctx = pe_plugin.AuthorCtx.new(grants, revision)
-    ctx.actor = svc.actor.clone()
-    ctx.model_reader = svc.plugins.model_reader
-    ctx.terrain_reader = svc.plugins.terrain_reader
-    let before = svc.store.author_snapshot(mut ctx, op, args)?
-    // 512 candidate models, a coating per candidate and body region,
-    // the body itself and its project budget.
-    let max_reads = if op == "models.character" || op == "models.assemble" { 2052u64 } else { MOST_ASKS }
+    let (revision, ctx, before, max_reads) = svc.prepare_plugin_run(sess, op, args, at)?
     for _ in 0u64..max_reads {
         let done = try pe_plugin.dispatch_author_command<P>(plugin, svc.plugins.commands, mut ctx, op, args_json)
-        let out = match move done {
-            .Ok(it) => it.clone()
+        match move done {
+            .Ok(it) => {
+                return svc.finish_plugin_run(sess, op, args, args_json, at, mut ctx, move before, it.clone())
+            }
             .Err(.Waiting) => {
-                let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
-                let answer = if ask is .Record { path } {
-                    if before is .None { before = .Some(svc.store.read_revision(revision)?) }
-                    let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
-                    match found { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
-                } else if ask is .Script {library,source,input} && library=="ui.test" && op=="ui.test" {
-                    pe_plugin.Answer.Text {text:svc.inline_ui_trial(revision,input,source,args)?}
-                } else {
-                    Errands.run(svc.store.root_label, ask)
-                }
-                ctx.answer(move ask, move answer)
-                continue
+                svc.answer_plugin_waiting(revision, op, args, mut ctx, mut before)?
             }
             .Err(e) => return .Err(plugin_error_to_fault(e))
         }
-        if persist_plugin_config(mut ctx, before, op, args)? is .Some(details) { out = details }
-        let dry = j_opt_bool(args, "dryRun", false)
-        // A measured proposal may conclude that no change is needed. It
-        // still belongs to the same dry-run envelope as a publishable one.
-        let measured = dry && (op == "models.prepare" || op == "models.assemble")
-        if ctx.changed.is_empty() && !ctx.lean && !measured {
-            // Persist kept products (`keepProducts: true` / `store: true`) even when the
-            // plugin command modified no project records (matches Rust `service.rs`).
-            if !dry {
-                for f in ctx.kept { Errands.keep(svc.store.root_label, f)? }
-            }
-            return .Ok(out)
-        }
-        let .Some(s) = sess else {
-            return if dry { .Ok(out) } else { .Err(EngineFault.new("session_required", "Only a session can change the project. Without one, `dryRun` shows what `$op` would do.")) }
-        }
-        let old = match before.take() { .Some(p) => move p, .None => svc.store.read_revision(at)? }
-        let next = old.clone_project()
-        for c in ctx.changed { next.put_record(c.path, c.text)? }
-        next.validate_since_with_host(old, svc.plugins)?
-        if !dry { svc.check_hold()? }
-        if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
-        return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean, true)
     }
     .Err(EngineFault.new("plugin_error", "`$op` asked for more than $max_reads things."))
 }
@@ -354,11 +417,164 @@ pub fn EngineService.call(
     provide { Errands.Folderless } { svc.call_checked(op, args_json) }
 }
 
+priv enum CallCheckedStep {
+    Done { json: str }
+    NeedsErrandsNoSession { args: std.json.Value }
+    NeedsErrands { sess: Session, args: std.json.Value, head_rev: str, selected_rev: str }
+}
+
+priv enum EditPrep {
+    Cached { json: str }
+    Ready { base: str, old: Project, next: Project, details: str }
+}
+
+@inline(never)
+priv fn EngineService.prepare_batch_edit(
+    svc: EngineService, op: str, args: std.json.Value, args_json: str,
+) -> Result<EditPrep, EngineFault> {
+    if op != "scene.plan" && !j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) {
+            return .Ok(.Cached { json: move prev })
+        }
+    }
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let next = old.clone_project()
+    let details = apply_patch_batch(mut next, args)?
+    .Ok(.Ready { base: move base, old: move old, next: move next, details: move details })
+}
+
+@inline(never)
+priv fn EngineService.prepare_single_edit(
+    svc: EngineService, op: str, args: std.json.Value, args_json: str,
+) -> Result<EditPrep, EngineFault> {
+    if !j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) {
+            return .Ok(.Cached { json: move prev })
+        }
+    }
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let next = old.clone_project()
+    let details = apply_patch_step(mut next, step_of(op, args))?
+    .Ok(.Ready { base: move base, old: move old, next: move next, details: move details })
+}
+
+@inline(never)
+priv fn EngineService.finish_edit_after_preflight(
+    mut svc: EngineService,
+    sess: Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: Project,
+    next: Project,
+    details: str,
+) -> Result<str, EngineFault> {
+    if op == "audio.set" || op == "audio.remove" {
+        svc_validate_audio_edit(old, next, op, args, svc.plugins.dsp_library)?
+    }
+    next.validate_since_with_host(old, svc.plugins)?
+    svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
+}
+
+@inline(never)
+priv fn EngineService.validate_batch_audio_edits(
+    svc: EngineService, old: Project, next: Project, args: std.json.Value,
+) -> Result<(), EngineFault> {
+    if args.get_view("ops") is .Some(.List { items }) {
+        for oi in 0u64..items.len() {
+            let sub_op = j_opt_str(items[oi], "op") ?? ""
+            if sub_op == "audio.set" || sub_op == "audio.remove" {
+                svc_validate_audio_edit(old, next, sub_op, items[oi], svc.plugins.dsp_library)?
+            }
+        }
+    }
+    .Ok(())
+}
+
 /// Hosts pass their compiler through Errands so that edits are checked against
 /// the whole candidate project before any receipt or revision is saved.
+/// Only the small set of Errands-backed operations stay inside this effect-polymorphic wrapper;
+/// all other core operations run in `call_checked_core` (compiled once, zero effect duplication).
 fn EngineService.call_checked(
     mut svc: EngineService, op: str, args_json: str,
 ) -> Result<str, EngineFault> needs { Errands } {
+    match svc.call_checked_core(op, args_json)? {
+        .Done { json } => .Ok(move json)
+        .NeedsErrandsNoSession { args } => {
+            if op == "gpu.validate" {
+                let .Some(gval) = args.get_view("graph") else {
+                    return .Err(EngineFault.new("invalid_request", "gpu.validate requires a graph object"))
+                }
+                return svc_validate_gpu_graph(gval.to_owned())
+            }
+            if op == "material.validate" {
+                if j_opt_str(args, "session") is .None { return validate_material_request(.None, "", args) }
+                let sess = svc.session_with(args, .Read)?
+                let rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => svc.store.branch_head(sess.branch)? }
+                return validate_material_request(.Some(svc.store.read_revision(rev)?), rev, args)
+            }
+            .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
+        }
+        .NeedsErrands { sess, args, head_rev, selected_rev } => {
+            if op == "project.validate" {
+                let p = svc.store.read_revision(selected_rev)?
+                return project_validation_with_hooks(p, selected_rev, svc.plugins.validate_project_hook, svc.plugins.world_hooks)
+            }
+            if op == "branch.merge" || op == "revision.revert" || op == "tx.commit" {
+                return svc.branch_edit(sess, op, args, args_json, head_rev)
+            }
+            if op == "scene.plan" || op == "scene.patch" || op == "tx.stage" {
+                return match svc.prepare_batch_edit(op, args, args_json)? {
+                    .Cached { json } => .Ok(move json)
+                    .Ready { base, old, next, details } => {
+                        preflight_changed_shaders(old, next)?
+                        if args.get_view("ops") is .Some(.List { items }) {
+                            for oi in 0u64..items.len() {
+                                if (j_opt_str(items[oi], "op") ?? "") == "kit.apply" {
+                                    let _ = svc.trial_kit_edit(sess, base, next, items[oi], "{}")?
+                                }
+                            }
+                        }
+                        svc.validate_batch_audio_edits(old, next, args)?
+                        svc.finish_edit_after_preflight(sess, op, args, args_json, base, old, next, details)
+                    }
+                }
+            }
+            if is_edit_step(op) {
+                return match svc.prepare_single_edit(op, args, args_json)? {
+                    .Cached { json } => .Ok(move json)
+                    .Ready { base, old, next, details } => {
+                        if op == "kit.apply" { details = svc.trial_kit_edit(sess, base, next, args, details)? }
+                        preflight_changed_shaders(old, next)?
+                        svc.finish_edit_after_preflight(sess, op, args, args_json, base, old, next, details)
+                    }
+                }
+            }
+            if op == "build.plan" {
+                let p = svc.store.read_revision(selected_rev)?
+                let target = j_opt_str(args, "target") ?? "webgpu"
+                if target != "webgpu" && target != "web" {
+                    return .Err(EngineFault.new("invalid_request", "target must be webgpu"))
+                }
+                return Errands.plan_build(svc.project_root_dir(), p, selected_rev, j_opt_bool(args, "usage", false), svc.plugins.model_reader)
+            }
+            if op == "route.play" { return svc.svc_dispatch_route_play(selected_rev, args, args_json) }
+            if op == "sdk.invoke" { return svc.dispatch_sdk_invoke(selected_rev, args) }
+            if op == "gpu.inspect" { return svc.dispatch_gpu_inspect(selected_rev) }
+            if op == "gpu.install" { return svc.dispatch_gpu_install(sess, args, args_json) }
+            if op == "plugin.animation.bind" { return svc.bind_pose_with_errands(args_json) }
+            .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
+        }
+    }
+}
+
+@inline(never)
+priv fn EngineService.call_checked_core(
+    mut svc: EngineService, op: str, args_json: str,
+) -> Result<CallCheckedStep, EngineFault> {
     let _ = check_id(svc.actor)?
     let args = parse_json_obj(args_json)?
     let .Some(spec) = find_core_command(op) else {
@@ -368,7 +584,7 @@ fn EngineService.call_checked(
             sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
             let key = extract_request_key(args)?
             let rhash = request_hash(args_json)
-            if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+            if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(.Done { json: move prev }) }
             if !svc.jobs.has_worker && svc.jobs.hold.ours {
                 return .Err(EngineFault.new("needs_service", "Nothing here works on jobs, so '${op}' with background=true would never begin. Send it to a running pe serve that works on them"))
             }
@@ -377,7 +593,7 @@ fn EngineService.call_checked(
             let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
             let out = job.to_json()
             out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
-            return .Ok(out)
+            return .Ok(.Done { json: move out })
         }
         if missing_plugin_for_operation(op) is .Some(plugin_id) {
             return .Err(EngineFault.with_detail(
@@ -397,32 +613,23 @@ fn EngineService.call_checked(
     }
     if op == "guide" {
         let topic = match j_opt_str(args, "topic") { .Some(t) => t, .None => "start" }
-        return guide_for_host(svc.plugins, topic)
+        return .Ok(.Done { json: guide_for_host(svc.plugins, topic)? })
     }
     if op == "describe" {
         let name = j_req_str(args, "name")?
-        return describe_core_topic_json(svc.plugins, name)
+        return .Ok(.Done { json: describe_core_topic_json(svc.plugins, name)? })
     }
     if op == "search" {
         let q = match j_opt_str(args, "query") { .Some(s) => s, .None => "" }
         let lim = j_opt_u64(args, "limit", 8u64)?
-        return .Ok(search_core_registry_json(svc.plugins, q, j_opt_str(args, "kind"), lim))
+        return .Ok(.Done { json: search_core_registry_json(svc.plugins, q, j_opt_str(args, "kind"), lim) })
     }
-    if op == "rule.explain" { return .Ok(explain_rule(j_req_str(args, "rule")?)) }
-    if op == "gpu.validate" {
-        let .Some(gval) = args.get_view("graph") else {
-            return .Err(EngineFault.new("invalid_request", "gpu.validate requires a graph object"))
-        }
-        return svc_validate_gpu_graph(gval.to_owned())
-    }
-    if op == "material.validate" {
-        if j_opt_str(args, "session") is .None { return validate_material_request(.None, "", args) }
-        let sess = svc.session_with(args, .Read)?
-        let rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => svc.store.branch_head(sess.branch)? }
-        return validate_material_request(.Some(svc.store.read_revision(rev)?), rev, args)
+    if op == "rule.explain" { return .Ok(.Done { json: explain_rule(j_req_str(args, "rule")?) }) }
+    if op == "gpu.validate" || op == "material.validate" {
+        return .Ok(.NeedsErrandsNoSession { args: move args })
     }
     if op == "material.presets" {
-        return .Ok(material_presets_json())
+        return .Ok(.Done { json: material_presets_json() })
     }
     if op == "capabilities" {
         let gnames = grant_set_names(svc.allowed_grants)
@@ -442,15 +649,15 @@ fn EngineService.call_checked(
         jb.push_raw(",\"language\":\"Venom (pe-script + --fuel)\",\"targets\":[\"webgpu\",\"headless\"],\"authoring\":")
         jb.push_raw(author_budget_profiles_json())
         jb.push_byte(125u8)
-        return .Ok(jb.into_str())
+        return .Ok(.Done { json: jb.into_str() })
     }
     if op == "sdk.types" {
-        return .Ok(sdk_types_json(svc.plugins))
+        return .Ok(.Done { json: sdk_types_json(svc.plugins) })
     }
     if op == "schema.list" {
-        return .Ok(component_list(svc.plugins))
+        return .Ok(.Done { json: component_list(svc.plugins) })
     }
-    if op == "schema.describe" { return describe_component(svc.plugins, j_req_str(args, "name")?) }
+    if op == "schema.describe" { return .Ok(.Done { json: describe_component(svc.plugins, j_req_str(args, "name")?)? }) }
     if op == "session.open" {
         let req_grants = match args.get_view("capabilities") {
             .Some(.List { .. }) => parse_grant_set(j_opt_str_list(args, "capabilities").view_of())?
@@ -469,13 +676,13 @@ fn EngineService.call_checked(
             || args.get_view("request_key") is .Some(_)
         let key = if keyed { extract_request_key(args)? } else { "" }
         let input = if keyed { request_hash(args_json) } else { "" }
-        if keyed && svc.store.check_receipt(svc.actor, op, key, input)? is .Some(old) { return .Ok(old) }
+        if keyed && svc.store.check_receipt(svc.actor, op, key, input)? is .Some(old) { return .Ok(.Done { json: move old }) }
         let branch_opt = j_opt_str(args, "branch")
         let from_branch = j_opt_str(args, "from") ?? "main"
         let revision = j_opt_str(args, "revision")
         let (_sess, info) = svc.store.open_session_at(svc.actor, branch_opt, from_branch, revision, req_grants, svc.allowed_grants)?
-        if keyed { return svc.store.commit_receipt(svc.actor, op, key, input, info) }
-        return .Ok(info)
+        if keyed { return .Ok(.Done { json: svc.store.commit_receipt(svc.actor, op, key, input, info)? }) }
+        return .Ok(.Done { json: move info })
     }
     if op == "session.list" {
         let include_closed = j_opt_bool(args, "closed", false)
@@ -497,7 +704,7 @@ fn EngineService.call_checked(
         jb.push_raw(",\"schemaDigest\":")
         jb.push_str(svc.plugins.catalog_digest())
         jb.push_byte(125u8)
-        return .Ok(jb.into_str())
+        return .Ok(.Done { json: jb.into_str() })
     }
 
     // 2. Session-scoped operations: authenticate session + enforce Grant matrix!
@@ -509,12 +716,12 @@ fn EngineService.call_checked(
     if op == "session.close" {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(.Done { json: move prev }) }
         svc.jobs.cancel_session_jobs(sid)
         let out = svc.store.close_session(svc.actor, sid)?
         svc.runner.close_session(sid)
         out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
-        return .Ok(out)
+        return .Ok(.Done { json: move out })
     }
 
     if spec.grant is .Some(req_g) {
@@ -525,25 +732,47 @@ fn EngineService.call_checked(
     let selected_rev = match j_opt_str(args, "revision") { .Some(r) if !r.is_empty() => r, _ => head_rev.clone() }
 
     if op == "session.attach" {
-        return .Ok(sess.info_json(head_rev))
+        return .Ok(.Done { json: sess.info_json(head_rev) })
     }
 
     // Builds and sweeps must validate and pin their inputs before they enqueue.
     if op != "build.create" && op != "run.sweep" && j_opt_bool(args, "background", false) && JobKind.of_operation(op) is .Some(_) {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
-        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(.Done { json: move prev }) }
         if !svc.jobs.has_worker && svc.jobs.hold.ours {
             return .Err(EngineFault.new("needs_service", "Nothing here works on jobs, so '${op}' with background=true would never begin. Send it to a running pe serve that works on them"))
         }
         let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
         let out = job.to_json()
         out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
-        return .Ok(out)
+        return .Ok(.Done { json: move out })
     }
 
-    if is_toolset_command(op) { return svc.dispatch_toolset_command(op, sess, args, args_json) }
+    if is_toolset_command(op) { return .Ok(.Done { json: svc.dispatch_toolset_command(op, sess, args, args_json)? }) }
 
+    // Operations that require the `Errands` effect bounce back to the thin `call_checked` wrapper.
+    if op == "project.validate" || op == "branch.merge" || op == "revision.revert" || op == "tx.commit"
+        || op == "scene.plan" || op == "scene.patch" || op == "tx.stage" || is_edit_step(op)
+        || op == "build.plan" || op == "route.play" || op == "sdk.invoke"
+        || op == "gpu.inspect" || op == "gpu.install" || op == "plugin.animation.bind"
+    {
+        return .Ok(.NeedsErrands { sess: move sess, args: move args, head_rev: move head_rev, selected_rev: move selected_rev })
+    }
+
+    .Ok(.Done { json: svc.call_checked_session_pure(sid, sess, op, args, args_json, selected_rev)? })
+}
+
+@inline(never)
+priv fn EngineService.call_checked_session_pure(
+    mut svc: EngineService,
+    sid: str,
+    sess: Session,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+    selected_rev: str,
+) -> Result<str, EngineFault> {
     // Store read operations
     if op == "branch.list" {
         return .Ok(svc.store.branches_json())
@@ -562,10 +791,6 @@ fn EngineService.call_checked(
     if op == "project.inspect" {
         let p = svc.store.read_revision(selected_rev)?
         return .Ok(p.inspection_json(selected_rev))
-    }
-    if op == "project.validate" {
-        let p = svc.store.read_revision(selected_rev)?
-        return project_validation_with_hooks(p, selected_rev, svc.plugins.validate_project_hook, svc.plugins.world_hooks)
     }
     if is_dependency_read(op) {
         // Without a host nobody can look into the builds
@@ -648,9 +873,6 @@ fn EngineService.call_checked(
         out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
         return .Ok(out)
     }
-    if op == "branch.merge" || op == "revision.revert" || op == "tx.commit" {
-        return svc.branch_edit(sess,op,args,args_json,head_rev)
-    }
     if op == "branch.undo" {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
@@ -669,54 +891,7 @@ fn EngineService.call_checked(
         out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
         return .Ok(out)
     }
-    if op == "scene.plan" || op == "scene.patch" || op == "tx.stage" {
-        if op != "scene.plan" && !j_opt_bool(args, "dryRun", false) {
-            if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
-        }
-        let base = j_req_str(args, "base")?
-        let old = svc.store.read_revision(base)?
-        let next = old.clone_project()
-        let details = apply_patch_batch(mut next, args)?
-        preflight_changed_shaders(old, next)?
-        if args.get_view("ops") is .Some(.List { items }) {
-            for oi in 0u64..items.len() {
-                let sub_op = j_opt_str(items[oi], "op") ?? ""
-                if sub_op == "kit.apply" {
-                    let _ = svc.trial_kit_edit(sess, base, next, items[oi], "{}")?
-                }
-                if sub_op == "audio.set" || sub_op == "audio.remove" {
-                    svc_validate_audio_edit(old, next, sub_op, items[oi], svc.plugins.dsp_library)?
-                }
-            }
-        }
-        next.validate_since_with_host(old, svc.plugins)?
-        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
-    }
-    if is_edit_step(op) {
-        if !j_opt_bool(args, "dryRun", false) {
-            if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) { return .Ok(prev) }
-        }
-        let base = j_req_str(args, "base")?
-        let old = svc.store.read_revision(base)?
-        let next = old.clone_project()
-        let details = apply_patch_step(mut next, step_of(op, args))?
-        if op == "kit.apply" { details = svc.trial_kit_edit(sess, base, next, args, details)? }
-        preflight_changed_shaders(old, next)?
-        if op == "audio.set" || op == "audio.remove" {
-            svc_validate_audio_edit(old, next, op, args, svc.plugins.dsp_library)?
-        }
-        next.validate_since_with_host(old, svc.plugins)?
-        return svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
-    }
     // Build / jobs
-    if op == "build.plan" {
-        let p = svc.store.read_revision(selected_rev)?
-        let target = j_opt_str(args, "target") ?? "webgpu"
-        if target != "webgpu" && target != "web" {
-            return .Err(EngineFault.new("invalid_request", "target must be webgpu"))
-        }
-        return Errands.plan_build(svc.project_root_dir(), p, selected_rev, j_opt_bool(args, "usage", false), svc.plugins.model_reader)
-    }
     if op == "build.create" {
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
@@ -875,7 +1050,6 @@ fn EngineService.call_checked(
         if j_opt_str(args, "run") is .Some(rid) { svc.hydrate_run_from_store(sid, rid)? }
         return svc.dispatch_play_why(sid, args)
     }
-    if op == "route.play" { return svc.svc_dispatch_route_play(selected_rev, args, args_json) }
 
     if op == "script.run" {
         return svc.dispatch_script_run(sid, selected_rev, args, args_json)
@@ -893,15 +1067,6 @@ fn EngineService.call_checked(
     if op == "sdk.libraries" {
         return svc.dispatch_sdk_libraries(selected_rev)
     }
-    if op == "sdk.invoke" {
-        return svc.dispatch_sdk_invoke(selected_rev, args)
-    }
-    if op == "gpu.inspect" {
-        return svc.dispatch_gpu_inspect(selected_rev)
-    }
-    if op == "gpu.install" {
-        return svc.dispatch_gpu_install(sess, args, args_json)
-    }
     if op == "reflection.inspect" {
         return svc.dispatch_reflection_inspect(selected_rev, args)
     }
@@ -916,9 +1081,6 @@ fn EngineService.call_checked(
     }
     if op == "audio.render" {
         return svc.dispatch_audio_render(sid, selected_rev, args, args_json)
-    }
-    if op == "plugin.animation.bind" {
-        return svc.bind_pose_with_errands(args_json)
     }
     if op == "kit.generate" {
         return svc.dispatch_kit_generate(selected_rev, args)
@@ -3932,7 +4094,6 @@ priv fn EngineService.dispatch_audio_render(
 
     let mix_req_obj = mix_in.clone()
     let source_obj = empty_object()
-    let eff_samples: u64 = 0u64
     let eff_events_count: u64 = 0u64
 
     if run_id_opt is .Some(rid) {
@@ -4299,7 +4460,6 @@ priv fn EngineService.dispatch_audio_render(
             svc_audio_flush_cursor(row, first_tick, eff_stop, eff_stop, bank, mut out_events, mut non_graph)
         }
 
-        eff_samples = req_samples
         eff_events_count = out_events.len()
         let listener_count = out_listeners.len()
         set_member(mut mix_req_obj, "samples", std.json.Value.from_u64(req_samples))
@@ -4334,7 +4494,7 @@ priv fn EngineService.dispatch_audio_render(
             set_member(mut source_obj, "acoustics", move ac_rep)
         }
     } else {
-        eff_samples = j_opt_u64(mix_req_obj, "samples", 48000u64)?
+        let _ = j_opt_u64(mix_req_obj, "samples", 48000u64)?
         eff_events_count = match mix_req_obj.get_view("events") { .Some(.List { items }) => items.len(), _ => 0u64 }
         let li_count = match mix_req_obj.get_view("listeners") { .Some(.List { items }) => items.len(), _ => 0u64 }
         set_member(mut source_obj, "events", std.json.Value.from_u64(eff_events_count))
@@ -5183,21 +5343,27 @@ priv fn svc_route_prepare(p: Project, args: std.json.Value) -> Result<std.json.V
     .Ok(move route_obj)
 }
 
-priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
-    run: world.Run<M, P>,
+@inline(never)
+priv fn svc_route_build_report_core(
+    state: world.SimState,
+    events: [world.SimEvent],
+    receipts: [world.Receipt],
+    digest: str,
+    state_json: str,
+    rec_text: str,
+    move status_obj: std.json.Value,
+    move receipts_arr: std.json.Value,
     target_rev: str,
-    p: Project,
     route_obj: std.json.Value,
     step_count: u64,
 ) -> std.json.Value {
-    let digest = run.digest()
     let checks = Vec.new<std.json.Value>()
     let failures = Vec.new<std.json.Value>()
     if route_obj.get_view("expect") is .Some(.Object { keys, values }) {
-        let state_val = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => empty_object() }
-        let ui_val = std.json.Value.parse(run.state.play.ui_json) catch { _ => empty_object() }
-        let level_val_opt: Option<std.json.Value> = match run.state.play.runtime.levels {
-            .Some(lv) => match try std.json.Value.parse(run.state.play.level_view_json()) {
+        let state_val = std.json.Value.parse(state_json) catch { _ => empty_object() }
+        let ui_val = std.json.Value.parse(state.play.ui_json) catch { _ => empty_object() }
+        let level_val_opt: Option<std.json.Value> = match state.play.runtime.levels {
+            .Some(_) => match try std.json.Value.parse(state.play.level_view_json()) {
                 .Ok(v) => .Some(move v)
                 .Err(_) => .None
             }
@@ -5210,13 +5376,13 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
             let actual_opt: Option<std.json.Value> = if k == "digest" {
                 .Some(text_value(digest))
             } else if k == "tick" {
-                .Some(std.json.Value.from_u64(run.state.tick.to_u64()))
+                .Some(std.json.Value.from_u64(state.tick.to_u64()))
             } else if k == "eventCount" {
-                .Some(std.json.Value.from_u64(run.events.len()))
+                .Some(std.json.Value.from_u64(events.len()))
             } else if k == "ended" || k == "ends" {
-                .Some(std.json.Value.Bool { value: !(run.state.result is .None) })
+                .Some(std.json.Value.Bool { value: !(state.result is .None) })
             } else if k == "winner" {
-                match run.state.result {
+                match state.result {
                     .Some(me) => match me.winner {
                         .Some(w) => .Some(std.json.Value.from_u64(w.to_u64()))
                         .None => .Some(std.json.Value.Null)
@@ -5224,24 +5390,24 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
                     .None => .Some(std.json.Value.Null)
                 }
             } else if k == "objective" {
-                match run.state.result {
+                match state.result {
                     .Some(me) => .Some(text_value(me.reason))
                     .None => .Some(std.json.Value.Null)
                 }
             } else if k == "reason" {
-                if run.receipts.is_empty() {
+                if receipts.is_empty() {
                     .Some(std.json.Value.Null)
                 } else {
-                    .Some(text_value(run.receipts[run.receipts.len() - 1u64].reason))
+                    .Some(text_value(receipts[receipts.len() - 1u64].reason))
                 }
             } else if k == "accepted" {
-                if run.receipts.is_empty() {
+                if receipts.is_empty() {
                     .Some(std.json.Value.Null)
                 } else {
-                    .Some(std.json.Value.Bool { value: run.receipts[run.receipts.len() - 1u64].accepted })
+                    .Some(std.json.Value.Bool { value: receipts[receipts.len() - 1u64].accepted })
                 }
             } else if k == "level" {
-                match run.state.play.runtime.levels {
+                match state.play.runtime.levels {
                     .Some(lv) => .Some(text_value(lv.active_level))
                     .None => .Some(std.json.Value.Null)
                 }
@@ -5259,8 +5425,8 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
             } else if k.starts_with("events/") {
                 let want_kind = k[7u64..k.len()]
                 let count = 0u64
-                for ei in 0u64..run.events.len() {
-                    if run.events[ei].kind == want_kind { count += 1u64 }
+                for ei in 0u64..events.len() {
+                    if events[ei].kind == want_kind { count += 1u64 }
                 }
                 .Some(std.json.Value.from_u64(count))
             } else {
@@ -5293,11 +5459,8 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
         }
     }
 
-    let rec_text = run.recording_text()
     let rec_val = match parse_json_obj(rec_text) { .Ok(v) => move v, .Err(_) => empty_object() }
     let route_id = j_opt_str(route_obj, "id") ?? "inline"
-    let status_obj = route_build_status_value(run, p.scene.entities.len())
-    let receipts_arr = route_build_receipts_value(run)
 
     let out = empty_object()
     set_member(mut out, "verdict", text_value(if failures.is_empty() { "pass" } else { "fail" }))
@@ -5305,12 +5468,12 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
     set_member(mut out, "revision", text_value(target_rev))
     set_member(mut out, "route", text_value(route_id))
     set_member(mut out, "runner", text_value("native"))
-    set_member(mut out, "seed", std.json.Value.from_u64(run.state.seed.to_u64()))
-    set_member(mut out, "ticks", std.json.Value.from_u64(run.state.tick.to_u64()))
+    set_member(mut out, "seed", std.json.Value.from_u64(state.seed.to_u64()))
+    set_member(mut out, "ticks", std.json.Value.from_u64(state.tick.to_u64()))
     set_member(mut out, "steps", std.json.Value.from_u64(step_count))
-    set_member(mut out, "events", std.json.Value.from_u64(run.events.len()))
+    set_member(mut out, "events", std.json.Value.from_u64(events.len()))
     set_member(mut out, "receipts", move receipts_arr)
-    set_member(mut out, "ended", std.json.Value.Bool { value: !(run.state.result is .None) })
+    set_member(mut out, "ended", std.json.Value.Bool { value: !(state.result is .None) })
     set_member(mut out, "digest", text_value(digest))
     set_member(mut out, "status", move status_obj)
     set_member(mut out, "recording", move rec_val)
@@ -5320,6 +5483,33 @@ priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
         set_member(mut out, "failures", list_value(move failures))
     }
     out
+}
+
+priv fn svc_route_build_report<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+    target_rev: str,
+    p: Project,
+    route_obj: std.json.Value,
+    step_count: u64,
+) -> std.json.Value {
+    let state_json = if route_obj.get_view("expect") is .Some(.Object { .. }) {
+        run.module.snapshot_state_json()
+    } else {
+        ""
+    }
+    svc_route_build_report_core(
+        run.state,
+        run.events.view_of(),
+        run.receipts.view_of(),
+        run.digest(),
+        state_json,
+        run.recording_text(),
+        route_build_status_value(run, p.scene.entities.len()),
+        route_build_receipts_value(run),
+        target_rev,
+        route_obj,
+        step_count,
+    )
 }
 
 /// Shows the opening of the guest in a fresh run, and names the run after the code that plays it.

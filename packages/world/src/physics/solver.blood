@@ -2541,6 +2541,45 @@ priv fn Physics.prepare_impulses(mut w: Physics) {
     w.impulse_rate = w.step_rate
 }
 
+@inline(never)
+priv fn finish_held_step(mut w: Physics, move scratch: Physics, keep: [u64]) {
+    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
+
+    // Static pairs disappear from the solver. Retain their old warm starts
+    // and their contact phase without publishing another impact.
+    let impulses = Vec.new<std.Cow<CachedManifold>>()
+    let fresh = std.mem.replace(mut scratch.contact_impulses, Vec.new<std.Cow<CachedManifold>>())
+    for m in move fresh {
+        if !held_pair(w, m.view().a, m.view().b) { impulses.push(move m) }
+    }
+    for m in w.contact_impulses {
+        if held_pair(w, m.view().a, m.view().b) { impulses.push(m.clone()) }
+    }
+    sort_manifolds(mut impulses)
+    scratch.contact_impulses = move impulses
+    let events = Vec.new<ContactEvent>()
+    let next = std.mem.replace(mut scratch.events, Vec.new<ContactEvent>())
+    for e in move next {
+        if !held_pair(w, e.a, e.b) { events.push(move e) }
+    }
+    for e in w.events {
+        if e.phase is .End || !held_pair(w, e.a, e.b) { continue }
+        let contact = e.clone_event()
+        contact.phase = .Stay
+        contact.impulse = 0.0f32
+        contact.tangent_impulse = 0.0f32
+        contact.closing_speed = 0.0f32
+        contact.tangent_speed = 0.0f32
+        events.push(move contact)
+    }
+    pe_codec.sort_by_indexed(mut events, |x: ContactEvent, y: ContactEvent| -> Ordering {
+        cmp_pair_str(x.a, x.b, y.a, y.b)
+    })
+    scratch.events = move events
+    scratch.forget_sleep_groups()
+    w = move scratch
+}
+
 priv fn step_in<W: pe_plugin.WaterField>(
     mut w: Physics,
     terrain: Terrain,
@@ -2587,42 +2626,7 @@ priv fn step_in<W: pe_plugin.WaterField>(
         scratch.finish_fields_post_step(move st, held_step_res is .Ok(_))
     }
     held_step_res?
-    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
-
-    // Static pairs disappear from the solver. Retain their old warm starts
-    // and their contact phase without publishing another impact.
-    let impulses = Vec.new<std.Cow<CachedManifold>>()
-    let fresh = std.mem.replace(mut scratch.contact_impulses, Vec.new<std.Cow<CachedManifold>>())
-    for m in move fresh {
-        if !held_pair(w, m.view().a, m.view().b) { impulses.push(move m) }
-    }
-    for m in w.contact_impulses {
-        if held_pair(w, m.view().a, m.view().b) { impulses.push(m.clone()) }
-    }
-    sort_manifolds(mut impulses)
-    scratch.contact_impulses = move impulses
-    let events = Vec.new<ContactEvent>()
-    let next = std.mem.replace(mut scratch.events, Vec.new<ContactEvent>())
-    for e in move next {
-        if !held_pair(w, e.a, e.b) { events.push(move e) }
-    }
-    for e in w.events {
-        if e.phase is .End || !held_pair(w, e.a, e.b) { continue }
-        let contact = e.clone_event()
-        contact.phase = .Stay
-        contact.impulse = 0.0f32
-        contact.tangent_impulse = 0.0f32
-        contact.closing_speed = 0.0f32
-        contact.tangent_speed = 0.0f32
-        events.push(move contact)
-    }
-    let count = events.len()
-    std.slice.sort_unstable_by(mut events.slice_mut(0u64, count), |x, y| {
-        cmp_pair_str(x.a, x.b, y.a, y.b)
-    })
-    scratch.events = move events
-    scratch.forget_sleep_groups()
-    w = move scratch
+    finish_held_step(mut w, move scratch, keep.view_of())
     .Ok(())
 }
 
@@ -3621,7 +3625,7 @@ priv fn solve_tick(
         for ti in 0u64..n_tasks { lpt_order.push(ti) }
         if n_tasks > 1u64 {
             let tw_v = task_w.view_of()
-            std.slice.sort_unstable_by(mut lpt_order.slice_mut(0u64, n_tasks), |a, b| {
+            pe_codec.sort_u64_by(mut lpt_order, |a: u64, b: u64| -> Ordering {
                 if tw_v[a] > tw_v[b] { Ordering.Less }
                 else if tw_v[a] < tw_v[b] { Ordering.Greater }
                 else if a < b { Ordering.Less }
@@ -3845,17 +3849,36 @@ priv fn solve_tick(
     .Ok(true)
 }
 
-priv fn step_subset<W: pe_plugin.WaterField>(
+/// Non-generic staged working buffers for `step_subset<W>`.
+priv struct SubsetStage {
+    n_entries: u64
+    list: Vec<u32>
+    active_joints: Vec<u32>
+    end: u64
+    rules: TickRules
+    bodies: Vec<Rigid>
+    local_mover: Vec<u32>
+    links: Vec<LinkItem>
+    excluded: Vec<BodyPair>
+    impulses_push: Vec<pe_math.DVec3>
+    impulses_twist: Vec<pe_math.DVec3>
+    peak_push: Vec<f64>
+    peak_twist: Vec<f64>
+    finds: TickFinds
+    needs_ccd_toi: bool
+    use_substeps: bool
+}
+
+@inline(never)
+priv fn prepare_step_subset(
     mut w: Physics,
-    terrain: Terrain,
     water_y: f32,
     water_tick: Option<u32>,
-    field: W,
     is_partial: bool,
     mover_globals: [u32],
     mover_results: [Movement],
     wheel_plan: WheelPlan,
-) -> Result<bool, str> {
+) -> Result<SubsetStage, str> {
     let n_entries = w.entries.len()
     let list = Vec.new<u32>()
     let active_joints = Vec.new<u32>()
@@ -4125,18 +4148,58 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             || deck_pushed
             || needs_bullet_toi(w.entries.view_of(), w.config.joints.view_of(), links.view_of(), excluded.view_of(), rules, bodies.view_of())))
         || (is_partial && w.sleep_groups.view().has_ccd && (is_planar || in_water || deck_pushed))
-    let all_here = if needs_ccd_toi || deck_pushed || in_water || is_planar {
+    let use_substeps = needs_ccd_toi || deck_pushed || in_water || is_planar
+    .Ok(SubsetStage {
+        n_entries, list, active_joints, end, rules, bodies, local_mover, links, excluded
+        impulses_push, impulses_twist, peak_push, peak_twist, finds, needs_ccd_toi, use_substeps
+    })
+}
+
+priv fn step_subset<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    field: W,
+    is_partial: bool,
+    mover_globals: [u32],
+    mover_results: [Movement],
+    wheel_plan: WheelPlan,
+) -> Result<bool, str> {
+    let stage = prepare_step_subset(mut w, water_y, water_tick, is_partial, mover_globals, mover_results, wheel_plan)?
+    let all_here = if stage.use_substeps {
         solve_substeps(
-            mut w, rules, terrain, field, is_partial, needs_ccd_toi, links.view_of(), excluded.view_of(), mut bodies,
-            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
+            mut w, stage.rules, terrain, field, is_partial, stage.needs_ccd_toi,
+            stage.links.view_of(), stage.excluded.view_of(), mut stage.bodies,
+            mut stage.impulses_push, mut stage.impulses_twist, mut stage.peak_push, mut stage.peak_twist, mut stage.finds,
         )?
     } else {
         solve_tick(
-            mut w, rules, terrain, is_partial, links.view_of(), excluded.view_of(), mut bodies,
-            mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
+            mut w, stage.rules, terrain, is_partial,
+            stage.links.view_of(), stage.excluded.view_of(), mut stage.bodies,
+            mut stage.impulses_push, mut stage.impulses_twist, mut stage.peak_push, mut stage.peak_twist, mut stage.finds,
         )?
     }
     if !all_here { return .Ok(false) }
+    finish_step_subset(mut w, terrain, water_y, water_tick, is_partial, mover_results, wheel_plan, move stage)
+}
+
+@inline(never)
+priv fn finish_step_subset(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    is_partial: bool,
+    mover_results: [Movement],
+    wheel_plan: WheelPlan,
+    move stage: SubsetStage,
+) -> Result<bool, str> {
+    let SubsetStage {
+        n_entries, list, active_joints, end, rules, bodies, local_mover, links,
+        impulses_push, impulses_twist, peak_push, peak_twist, finds, ..
+    } = move stage
+    let n_links = links.len()
     let TickFinds { patches, seen, next_manifolds } = move finds
     let nb_all = bodies.len()
     let gravity = rules.gravity
@@ -4363,7 +4426,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
     let n_ord = order.len()
     if n_ord > 1u64 {
         let seen_v = seen.view_of()
-        std.slice.sort_unstable_by(mut order.slice_mut(0u64, n_ord), |x, y| {
+        pe_codec.sort_u64_by(mut order, |x: u64, y: u64| -> Ordering {
             let px = seen_v[x].pair
             let py = seen_v[y].pair
             if px.a < py.a {

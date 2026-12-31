@@ -278,3 +278,65 @@ test "unique SortedMap inserts keep O(log N) allocations and never clone backing
     assert std.perf.buffer_copies() == c_before
     assert m.shares(shared)
 }
+
+test "sort_by_indexed_is_stable_and_matches_direct_sort_across_sizes" {
+    // Small (<=16) and large (>16) arrays with duplicate keys to verify stability & cycle permutation
+    for n in [0u64, 1u64, 2u64, 5u64, 16u64, 17u64, 64u64, 137u64] {
+        let items = Vec.with_capacity<(u32, u64)>(n)
+        let seed = 12345u64 + n * 97u64
+        for i in 0u64..n {
+            seed = (seed * 1664525u64 + 1013904223u64) & 0xffff_ffffu64
+            let key = ((seed >> 16u64) % 11u64).to_u32()
+            items.push((key, i))
+        }
+        sort_by_indexed(mut items, |a: (u32, u64), b: (u32, u64)| -> Ordering {
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        })
+        assert items.len() == n
+        for i in 1u64..n {
+            let prev = items[i - 1u64]
+            let cur = items[i]
+            assert prev.0 < cur.0 || (prev.0 == cur.0 && prev.1 < cur.1)
+        }
+    }
+
+    let u32s: Vec<u32> = [9u32, 1u32, 5u32, 3u32, 5u32, 0u32]
+    sort_u32_asc(mut u32s)
+    assert u32s == [0u32, 1u32, 3u32, 5u32, 5u32, 9u32]
+
+    let u64s: Vec<u64> = [90u64, 10u64, 50u64, 30u64, 50u64, 0u64]
+    sort_u64_asc(mut u64s)
+    assert u64s == [0u64, 10u64, 30u64, 50u64, 50u64, 90u64]
+
+    let pairs = Vec.new<(u64, u64)>()
+    for i in 0u64..24u64 {
+        let rev = 23u64 - i
+        pairs.push((rev % 5u64, rev))
+    }
+    sort_u64_pairs(mut pairs)
+    for i in 1u64..pairs.len() {
+        let a = pairs[i - 1u64]
+        let b = pairs[i]
+        assert a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
+    }
+
+    for n in [0u64, 1u64, 7u64, 16u64, 17u64, 48u64] {
+        let xs = Vec.with_capacity<u32>(n)
+        let ys = Vec.with_capacity<u64>(n)
+        let ss = Vec.with_capacity<str>(n)
+        for i in 0u64..n {
+            let v = ((n - 1u64 - i) * 7u64 + 3u64) % 19u64
+            xs.push(v.to_u32())
+            ys.push(v)
+            ss.push("k_${v}_${i}")
+        }
+        sort_u32_by(mut xs, |a: u32, b: u32| -> Ordering { b.cmp(a) })
+        sort_u64_by(mut ys, |a: u64, b: u64| -> Ordering { b.cmp(a) })
+        sort_strings(mut ss)
+        for i in 1u64..n {
+            assert xs[i - 1u64] >= xs[i]
+            assert ys[i - 1u64] >= ys[i]
+            assert !(cmp_str_bytes(ss[i - 1u64], ss[i]) is .Greater)
+        }
+    }
+}
